@@ -1,0 +1,7 @@
+# Files where host-shaped tokens are code, not hosts: the sources, whose
+# dotted names (a module's, a field's) look like names to the check. One
+# path a line; a path ending in "/" exempts everything below it. The optional
+# names check and the key-shape check still run on every file here.
+
+crates/
+scripts/broker_smoke.py

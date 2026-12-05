@@ -1,0 +1,49 @@
+[package]
+name = "sb-cap-gateway"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The capability gateway of sandbox-broker (`sb-cap`): the one process that stands behind every guest's capability front, judges each call against a menu and a grant, and forwards it to a tool (docs/cap.md)"
+publish.workspace = true
+
+[lib]
+name = "sb_cap_gateway"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sb-cap"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { workspace = true, features = ["full"] }
+hyper = { workspace = true, features = ["http1", "server", "client"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+http-body-util.workspace = true
+bytes = "1"
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["fmt"] }
+libc.workspace = true
+rusqlite = { version = "0.35", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
+ring = "0.17"
+base64 = "0.22"
+zeroize = "1"
+rustls-pki-types = { version = "1", features = ["std"] }
+# The address rule every outbound connection is judged by, and nothing of the proxy (H-15).
+sb-addr = { path = "../addr" }
+
+[dev-dependencies]
+tempfile = "3"
+# The runner's own registration client, so the tests speak register.sock as the runner does.
+# The other direction never holds: the runner links nothing of this crate (H-8).
+sb-runner = { path = "../runner" }
+# The broker's own check of what a session's capability counters may hold, so a test can
+# show that everything the gateway counts is something the broker keeps.
+sandbox-broker = { path = "../broker" }
+rcgen = "0.13"

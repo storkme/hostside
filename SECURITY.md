@@ -1,0 +1,36 @@
+# Security policy
+
+sandbox-broker is alpha software, maintained by one person, and it has had no
+outside security review. There are no promises on response time.
+
+## Reporting a vulnerability
+
+Report it privately through GitHub's private vulnerability reporting: on the
+repository's **Security** tab, choose **Report a vulnerability**
+(<https://github.com/storkme/sandbox-broker/security/advisories/new>). Please
+do not open a public issue or pull request for a vulnerability.
+
+A useful report says which part (broker, runner, guest agent, proxy or
+gateway), what an attacker needs to start with, what they get, and how to
+reproduce it. A sandbox that can reach something the documents say it cannot
+is a vulnerability. A place the documents already list as a known gap is
+not, though a better way to close one is welcome as an issue.
+
+## What it defends, and what it does not
+
+- It defends the host's credentials from a sandbox's code: by default a
+  sandbox holds none and has no network device, and upstream credentials
+  live in one process on the host. An operator can deliberately let named
+  environment variables of a command carry a credential into a guest
+  (`secret_env_allow`, SPEC.md), and then owns that key's risk ([site/security.html](site/security.html), *What a sandbox cannot do*).
+- It defends one agent's sandboxes from another agent: identity is the Unix
+  socket a caller connects to, as the kernel reports it, so there is no key
+  to leak ([site/security.html](site/security.html), *The boundary*).
+- It defends the network: a sandbox reaches only the hostnames its profile
+  lists, over port 443, at public addresses ([docs/runner.md](docs/runner.md)).
+- It does not close every way out for data. An allowed hostname, and any
+  capability that carries free text, is one, and bytes through the proxy are
+  counted, not throttled ([site/security.html](site/security.html), *Known gaps*; [docs/runner.md](docs/runner.md), *Known gaps*).
+- It does not judge what a pushed commit contains, does not tell the
+  processes of one sandbox apart, and puts every upstream credential in one
+  gateway process ([docs/cap.md](docs/cap.md), *Known weaknesses*).

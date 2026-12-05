@@ -1,0 +1,13 @@
+[package]
+name = "sb-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The protocol between the host and the guest agent of sandbox-broker: the frame, the type numbers, the refusal words and the JSON bodies (docs/engine.md). Spoken by the broker through the runner's open, and by the agent"
+publish.workspace = true
+
+[dependencies]
+sb-frame.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true

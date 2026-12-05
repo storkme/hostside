@@ -1,0 +1,43 @@
+# The source tree
+
+Which file does what. [README.md](../README.md) says what the project is and how to
+build and try it; this is the map a reader needs once they open the source. Paths are from the
+repository root.
+
+| | |
+|---|---|
+| `crates/broker/src/config.rs` | config: runners, agents, listeners, cap groups, profiles, sizes |
+| `crates/broker/src/rules.rs` | IDs, create's forced and refused fields, switch rules, the secret-shape check, a client's paths in the guest's terms |
+| `crates/broker/src/api.rs` | the `/v1` API: routing, the sandbox and command objects, create, commands and their lines, waits, logs, files, resume, notices, status |
+| `crates/broker/src/runner.rs` | the runner's client: its calls, `open`, its errors mapped |
+| `crates/broker/src/agent.rs` | the agent's client over `open`: frames, its refusal words mapped |
+| `crates/broker/src/sweep.rs` | the sweep table from SPEC.md |
+| `crates/broker/src/db.rs` | SQLite schema, migrations and queries; the tag and the counters |
+| `crates/broker/src/lib.rs` | caps, the ledger, stop and delete, the watcher and timeouts (and their re-arm), listeners, startup |
+| `crates/broker/src/error.rs` | the refusals: the `broker_*` codes and their bodies (`cap`, `scope`, `reason`, `upstream_status`, `upstream_code`) |
+| `crates/broker/src/metrics.rs` | the Prometheus text: counters, gauges, fixed-bucket histograms |
+| `crates/broker/src/audit.rs` | the private audit's closed words (kinds, outcomes, the proxy's refusal words) and what it keeps of a command's end and a session's names |
+| `crates/broker/src/admin.rs` | `sandbox-broker audit` and `ps`: the database read-only, filters, the table, JSON lines, escaping |
+| `crates/broker/src/main.rs` | `--config`, `--check-config`, `audit`, `ps` |
+| `crates/frame/` | `sb-frame`: the frame header codec, the type numbers and names, `VERSION`; std only. The runner depends on this crate alone (H-8: it links no parser of a guest's bytes); `sb-proto` re-exports it |
+| `crates/proto/` | `sb-proto`: the agent's protocol (frame, types, refusal words, bodies), its one definition: the agent's, the broker's, and (through `sb-frame`) the header codec the runner uses for `ready` and `halt` |
+| `crates/broker/tests/common/` | the fake runner, its fake agent, and the harness |
+| `crates/broker/tests/broker.rs` | the `/v1` front |
+| `crates/broker/tests/sweep.rs` | the sweep and notices |
+| `crates/broker/tests/long_calls.rs` | `long_calls_max`: the cap holds per agent, other agents and the broker's own calls are not counted, every kind of long call takes a slot, a call that ends frees it, a client that hangs up frees it at once, a command whose client hangs up runs on |
+| `crates/broker/tests/taint*.rs` | taint, and its log line |
+| `crates/broker/tests/observe.rs` | what an operator sees: a call's id reaches the runner, every refusal code at 0 from the start, the sweep's last end and its time, a call's time and its steps' |
+| `crates/broker/tests/audit*.rs` | the private audit: its rows, refusals, sessions' names, retention, the admin commands, its metrics; and that none of it is logged |
+| `crates/broker/tests/contract.rs` | the contract/broker recordings |
+| `contract/broker/` | the goldens: agent ↔ broker, one JSON file per scenario |
+| `.github/workflows/` | CI: `test.yml` (the workspace's tests and the static agent build), `scrub.yml` (the scrub check), `pages.yml` (deploys `site/`) |
+| `hooks/` | `pre-commit`, which runs `scripts/scrub.sh --staged`; enable it once per clone with `git config core.hooksPath hooks` |
+| `site/` | the project's web pages: overview, ways out, capabilities, security |
+| `scrub/` | the scrub check's allowlists and its README: what may appear here, and why |
+| `scripts/` | `broker_smoke.py`, a sample agent's flow against a running broker; `scrub.sh`, the scrub check (scrub/README.md); `kvm_proof.sh` and `cap_smoke.py`, the live proof under Firecracker (the broker, the runner, the gateway and a guest); `cap_tool.py`, a tool behind the gateway in a page: the proof's, and the example to copy |
+| `deploy/` | the example configs (`config.toml`, the broker's; `runner.toml`, the runner's; `sb-cap.toml`, the gateway's menu), the systemd units (`sandbox-broker.service`, `sb-runner.service`, `sb-cap.service`) and the tmpfiles.d snippets |
+| `crates/agent/` | the guest agent `sb-agent`: [docs/engine.md](engine.md). `cmdline.rs` the `sb.*` keys; `init.rs` the boot as PID 1 (e2fsck, the resize, the overlay, pivot_root); `conn.rs` the connection, its one writer under a lock (the frame, types, bodies and refusal words are `sb-proto`'s); `serve.rs` the listener; `exec.rs` a command; `cmd.rs` and `cmdlog.rs` detached commands; `files.rs` and `tarput.rs` uploads and file reads; `bridge.rs` the loopback bridge; `halt.rs` the clean end; `vsock.rs` the socket; `state.rs` what every operation shares; `log.rs` the console's lines |
+| `crates/runner/`, `crates/proxy/`, `crates/addr/`, `crates/cap-front/` | the runner, its checking proxy, the address rule both it and the gateway judge by, and its capability front: [docs/runner.md](runner.md) |
+| `crates/cap-gateway/` | the capability gateway `sb-cap`: [docs/cap.md](cap.md). `config.rs` the menu and a grant's limits; `path.rs` the one path form; `table.rs` the slot table (who a uid is, what it holds, what ends its calls); `register.rs` the runner's socket; `serve.rs` one call judged, step by step; `plan.rs` what each kind makes of a call; `scope.rs` and `route.rs` a grant's repositories and a route's template; `gitpkt.rs` a push read and judged; `backend.rs` one exchange with a tool or an upstream; `outbound.rs` how an upstream on a network is reached; `secret.rs`, `github.rs`, `net.rs` the credentials; `quota.rs` and `store.rs` the limits, the day's counts and the private audit; `metrics.rs`; `tests/` end to end, with the runner's own registration client |
+| `image/` | the sandbox image: `Dockerfile`, `build.sh`, `fetch-kernel.sh`, `README.md` |
+| `docs/` | the specs of the guest (`engine.md`) and the host (`runner.md`), the decision records (`decisions/`), proposals and reviews, step 3's plan and a review guide: [docs/README.md](README.md) is the map |

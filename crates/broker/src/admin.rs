@@ -1,0 +1,594 @@
+//! The admin commands, `sandbox-broker audit` and `sandbox-broker ps`
+//! (SPEC.md, *The audit*; README.md, *Oversight*): read on the host, from the
+//! broker's database opened read-only, so they work beside a running broker
+//! (WAL: a reader never holds up its writer). Nothing here writes, logs or
+//! serves: what they print is for the person at the terminal, and every
+//! string of an agent's or a guest's is printed with its control characters
+//! escaped.
+
+use crate::audit::kind;
+use crate::config::Config;
+use crate::{rfc3339, rfc3339_ms, runner};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::Duration;
+
+pub const AUDIT_USAGE: &str = "usage: sandbox-broker audit [--config PATH] [--agent A] [--sandbox NAME] [--kind K] [--since 1h|2d|ISO] [--json]";
+pub const PS_USAGE: &str = "usage: sandbox-broker ps [--config PATH]";
+
+const DEFAULT_CONFIG: &str = "/etc/sandbox-broker/config.toml";
+/// How long `ps` waits for a runner's list.
+const RUNNER_WAIT: Duration = Duration::from_secs(5);
+
+/// The config (for its `db_path`, its agents and runners), and the database
+/// opened read-only.
+fn open(config: &str) -> Result<(Config, Connection), String> {
+    let text = std::fs::read_to_string(config).map_err(|e| format!("{config}: {e}"))?;
+    let cfg = Config::parse(&text).map_err(|e| format!("{config}: {e}"))?;
+    let conn = open_read_only(&cfg.db_path)?;
+    Ok((cfg, conn))
+}
+
+/// The database, read-only: no schema is made, nothing migrated, and the
+/// broker's own writes go on beside it.
+pub fn open_read_only(path: &Path) -> Result<Connection, String> {
+    if !path.is_file() {
+        return Err(format!("{}: no database there", path.display()));
+    }
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    conn.busy_timeout(Duration::from_secs(5)).map_err(|e| e.to_string())?;
+    Ok(conn)
+}
+
+fn has_table(conn: &Connection, name: &str) -> Result<bool, String> {
+    conn.query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1", params![name], |_| Ok(()))
+        .optional()
+        .map(|r| r.is_some())
+        .map_err(|e| e.to_string())
+}
+
+/// Flags and their values; `--json` takes none.
+fn flags(args: &[String], takes: &[&str], usage: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut out = BTreeMap::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--json" && takes.contains(&"--json") {
+            out.insert(a.clone(), String::new());
+            continue;
+        }
+        if !takes.contains(&a.as_str()) || out.contains_key(a) {
+            return Err(usage.to_string());
+        }
+        let v = it.next().ok_or_else(|| usage.to_string())?;
+        out.insert(a.clone(), v.clone());
+    }
+    Ok(out)
+}
+
+// ------------------------------------------------------------------- audit
+
+/// One row as `audit` prints it.
+#[derive(Debug, Clone)]
+pub struct AuditRow {
+    pub id: i64,
+    pub at: i64,
+    pub agent: String,
+    pub sandbox: Option<String>,
+    pub kind: String,
+    pub details: Value,
+}
+
+/// `sandbox-broker audit`: the rows that pass the filters, oldest first (so
+/// the newest is last, by the prompt), as a table or as JSON lines.
+pub fn audit(args: &[String], now_ms: i64) -> Result<String, String> {
+    let f = flags(args, &["--config", "--agent", "--sandbox", "--kind", "--since", "--json"], AUDIT_USAGE)?;
+    let config = f.get("--config").map_or(DEFAULT_CONFIG, String::as_str);
+    if let Some(k) = f.get("--kind") {
+        if !kind::ALL.contains(&k.as_str()) {
+            return Err(format!("--kind is one of {}", kind::ALL.join(", ")));
+        }
+    }
+    let since = match f.get("--since") {
+        Some(s) => Some(since(s, now_ms)?),
+        None => None,
+    };
+    let (_, conn) = open(config)?;
+    if !has_table(&conn, "audit")? {
+        return Err("this database has no audit yet: the broker makes it at its next start".into());
+    }
+    let rows = query(&conn, f.get("--agent").map(String::as_str), f.get("--sandbox").map(String::as_str), f.get("--kind").map(String::as_str), since)?;
+    Ok(if f.contains_key("--json") { json_lines(&rows) } else { table(&rows) })
+}
+
+/// The rows that pass the filters, oldest first.
+pub fn query(conn: &Connection, agent: Option<&str>, sandbox: Option<&str>, kind: Option<&str>, since_ms: Option<i64>) -> Result<Vec<AuditRow>, String> {
+    let mut st = conn
+        .prepare(
+            "SELECT id, at, agent, sandbox, kind, details FROM audit
+             WHERE (?1 IS NULL OR agent = ?1) AND (?2 IS NULL OR sandbox = ?2) AND (?3 IS NULL OR kind = ?3) AND at >= ?4
+             ORDER BY at, id",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = st
+        .query_map(params![agent, sandbox, kind, since_ms.unwrap_or(i64::MIN)], |r| {
+            let details: String = r.get(5)?;
+            Ok(AuditRow {
+                id: r.get(0)?,
+                at: r.get(1)?,
+                agent: r.get(2)?,
+                sandbox: r.get(3)?,
+                kind: r.get(4)?,
+                details: serde_json::from_str(&details).unwrap_or(Value::Null),
+            })
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    Ok(rows)
+}
+
+/// `--since`: `<n>s`, `<n>m`, `<n>h`, `<n>d` or `<n>w` ago; or a UTC time,
+/// `YYYY-MM-DD`, `YYYY-MM-DDTHH:MM`, `YYYY-MM-DDTHH:MM:SS` (a space for the
+/// `T`, and a `Z`, are taken). Unix ms.
+pub fn since(s: &str, now_ms: i64) -> Result<i64, String> {
+    let bad = || format!("--since {s:?}: say 1h, 2d (s, m, h, d, w), or a UTC time like 2026-11-29 or 2026-11-29T14:00");
+    let unit = match s.chars().last() {
+        Some('s') => 1,
+        Some('m') => 60,
+        Some('h') => 3600,
+        Some('d') => 86_400,
+        Some('w') => 7 * 86_400,
+        _ => return iso(s).ok_or_else(bad),
+    };
+    let n: i64 = s[..s.len() - 1].parse().map_err(|_| bad())?;
+    if n < 0 {
+        return Err(bad());
+    }
+    Ok(now_ms.saturating_sub(n.saturating_mul(unit).saturating_mul(1000)))
+}
+
+/// A UTC time as `--since` takes one, to unix ms.
+fn iso(s: &str) -> Option<i64> {
+    let s = s.strip_suffix('Z').unwrap_or(s);
+    let (date, time) = match s.split_once(['T', ' ']) {
+        Some((d, t)) => (d, Some(t)),
+        None => (s, None),
+    };
+    let num = |t: &str, len: usize| (t.len() == len && t.bytes().all(|b| b.is_ascii_digit())).then(|| t.parse::<i64>().ok()).flatten();
+    let mut d = date.split('-');
+    let (y, m, day) = (num(d.next()?, 4)?, num(d.next()?, 2)?, num(d.next()?, 2)?);
+    if d.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let (mut h, mut mi, mut sec) = (0, 0, 0);
+    if let Some(t) = time {
+        let mut p = t.split(':');
+        h = num(p.next()?, 2)?;
+        mi = num(p.next()?, 2)?;
+        if let Some(x) = p.next() {
+            sec = num(x, 2)?;
+        }
+        if p.next().is_some() || h > 23 || mi > 59 || sec > 60 {
+            return None;
+        }
+    }
+    Some((days_from_civil(y, m, day) * 86_400 + h * 3600 + mi * 60 + sec) * 1000)
+}
+
+/// Days since 1970-01-01 of a proleptic Gregorian date (`civil`'s inverse).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// A string of an agent's or a guest's, safe to print: every control
+/// character (an escape, a newline, C1's) and every bidirectional override
+/// escaped, so a row cannot move the cursor, colour the terminal or hide
+/// what follows.
+pub fn clean(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        let bidi = matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+        if c.is_control() || bidi {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// An argv word as a shell would need it, cleaned.
+fn word(s: &str) -> String {
+    let plain = !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./=:,+@%".contains(&b));
+    clean(&if plain { s.to_string() } else { format!("'{}'", s.replace('\'', r"'\''")) })
+}
+
+/// A JSON value as text, cleaned (a string without its quotes).
+fn text(v: &Value) -> String {
+    match v {
+        Value::String(s) => clean(s),
+        Value::Null => "-".into(),
+        v => clean(&v.to_string()),
+    }
+}
+
+/// What a row says, in a line.
+fn what(r: &AuditRow) -> String {
+    let d = &r.details;
+    if let Some(code) = d.get("refused") {
+        return format!("refused: {}", text(code));
+    }
+    let names = |v: &Value| v.as_array().map(|a| a.iter().map(text).collect::<Vec<_>>().join(",")).unwrap_or_default();
+    match r.kind.as_str() {
+        kind::COMMAND => {
+            let argv = d["argv"].as_array().map(|a| a.iter().map(|w| word(w.as_str().unwrap_or(""))).collect::<Vec<_>>().join(" ")).unwrap_or_default();
+            let mut out = format!("{} {}{}{}", text(&d["cmd"]), if d["root"] == true { "[root] " } else { "" }, if d["detach"] == true { "[detach] " } else { "" }, argv);
+            out += &format!("  (cwd {}", text(&d["cwd"]));
+            let env = names(&d["env_names"]);
+            if !env.is_empty() {
+                out += &format!("; env {env}");
+            }
+            out += ")";
+            match d.get("outcome") {
+                None => out += "  running",
+                Some(o) => {
+                    out += &format!("  => {}", text(o));
+                    if let Some(c) = d["exit_code"].as_i64() {
+                        out += &format!(" exit {c}");
+                    }
+                    if let Some(s) = d["signal"].as_str() {
+                        out += &format!(" {}", clean(s));
+                    }
+                    if let Some(ms) = d["duration_ms"].as_i64() {
+                        out += &format!(" in {}", duration(ms));
+                    }
+                }
+            }
+            out
+        }
+        kind::FILES_PUT => format!("put {} ({} bytes)", text(&d["path"]), text(&d["size"])),
+        kind::FILES_GET => format!("get {} ({} bytes)", text(&d["path"]), text(&d["size"])),
+        kind::STREAM => {
+            if let Some(u) = d.get("unix").filter(|v| !v.is_null()) {
+                format!("stream unix {}", text(u))
+            } else {
+                format!("stream port {}", text(&d["port"]))
+            }
+        }
+        kind::PROFILE => format!("{} -> {}", text(&d["from"]), text(&d["to"])),
+        kind::GRANTS => {
+            let list = |v: &Value| {
+                let s = names(v);
+                if s.is_empty() { "[]".to_string() } else { s }
+            };
+            let mut out = format!("{} -> {}", list(&d["from"]), list(&d["to"]));
+            if d["by"] == "control" {
+                out += " (by control)";
+            }
+            out
+        }
+        kind::CREATE => {
+            let mut out = format!(
+                "profile {}, {}{} vcpu, {} MiB, disk {} MiB",
+                text(&d["profile"]),
+                if d["persistent"] == true { "persistent, " } else { "" },
+                text(&d["vcpus"]),
+                text(&d["mem_mb"]),
+                text(&d["disk_mb"])
+            );
+            if let Some(g) = d.get("git").filter(|g| !g.is_null()) {
+                out += &format!(", git {}", text(&g["url"]));
+                if let Some(rev) = g["revision"].as_str() {
+                    out += &format!(" @{}", clean(rev));
+                }
+            }
+            if let Some(from) = d["from"].as_str() {
+                out += &format!(", from {}", clean(from));
+            }
+            let env = names(&d["env_names"]);
+            if !env.is_empty() {
+                out += &format!(", env {env}");
+            }
+            if d["undone"] == true {
+                out += " (undone: its client hung up)";
+            }
+            out
+        }
+        kind::STOP | kind::DELETE => format!("was {}", text(&d["was"])),
+        kind::RESUME => {
+            let mut out = format!("was {}, profile {}", text(&d["was"]), text(&d["profile"]));
+            if let Some(mb) = d["disk_mb"].as_i64() {
+                out += &format!(", disk grown to {mb} MiB");
+            }
+            out
+        }
+        kind::EXTEND => {
+            let until = d["expires_ms"].as_i64().map(rfc3339_ms).unwrap_or_else(|| "-".into());
+            format!("+{} ms (asked {}), until {until}", text(&d["ms"]), text(&d["asked_ms"]))
+        }
+        kind::SESSION => {
+            let u = &d["usage"];
+            let mut out = format!(
+                "{} ended {} ({}): cpu {} ms, {} ms, out {} bytes, in {} bytes",
+                text(&d["session"]),
+                text(&d["end"]),
+                text(&d["runner_reason"]),
+                text(&u["active_cpu_ms"]),
+                text(&u["duration_ms"]),
+                text(&u["egress_bytes"]),
+                text(&u["ingress_bytes"])
+            );
+            let shown: Vec<String> = d["names"]
+                .as_object()
+                .map(|m| {
+                    m.iter()
+                        .map(|(name, c)| {
+                            let refused: Vec<String> = c["refused"].as_object().map(|w| w.iter().map(|(k, n)| format!("{} {}", clean(k), text(n))).collect()).unwrap_or_default();
+                            let mut s = format!("{} {}", clean(name), text(&c["granted"]));
+                            if !refused.is_empty() {
+                                s += &format!(" (refused: {})", refused.join(", "));
+                            }
+                            s
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !shown.is_empty() {
+                out += &format!("; names: {}", shown.join("; "));
+            }
+            out
+        }
+        _ => clean(&d.to_string()),
+    }
+}
+
+/// `1234` ms as `1.2s`, `61000` as `1m01s`, `3723000` as `1h02m`.
+fn duration(ms: i64) -> String {
+    let s = ms / 1000;
+    match s {
+        _ if ms < 60_000 => format!("{:.1}s", ms as f64 / 1000.0),
+        _ if s < 3600 => format!("{}m{:02}s", s / 60, s % 60),
+        _ => format!("{}h{:02}m", s / 3600, s % 3600 / 60),
+    }
+}
+
+/// The rows as a table: time, agent, sandbox, kind, and what.
+pub fn table(rows: &[AuditRow]) -> String {
+    if rows.is_empty() {
+        return "no audit rows\n".into();
+    }
+    let lines: Vec<[String; 5]> = rows
+        .iter()
+        .map(|r| [rfc3339(r.at.div_euclid(1000)), clean(&r.agent), r.sandbox.as_deref().map(clean).unwrap_or_else(|| "-".into()), clean(&r.kind), what(r)])
+        .collect();
+    let head = ["TIME", "AGENT", "SANDBOX", "KIND", "WHAT"].map(String::from);
+    let width = |i: usize| lines.iter().map(|l| l[i].chars().count()).chain([head[i].len()]).max().unwrap_or(0);
+    let w = [width(0), width(1), width(2), width(3)];
+    let mut out = String::new();
+    for l in std::iter::once(&head).chain(lines.iter()) {
+        out += &format!("{:w0$}  {:w1$}  {:w2$}  {:w3$}  {}\n", l[0], l[1], l[2], l[3], l[4], w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3]);
+    }
+    out
+}
+
+/// The rows as JSON lines, oldest first. serde_json escapes the C0 controls;
+/// DEL, C1's and the bidirectional overrides are escaped here too, as JSON
+/// takes them.
+pub fn json_lines(rows: &[AuditRow]) -> String {
+    let mut out = String::new();
+    for r in rows {
+        let v = json!({"id": r.id, "at": rfc3339_ms(r.at), "at_ms": r.at, "agent": r.agent, "sandbox": r.sandbox, "kind": r.kind, "details": r.details});
+        for c in v.to_string().chars() {
+            let bidi = matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+            if c.is_control() || bidi {
+                out += &format!("\\u{:04x}", c as u32);
+            } else {
+                out.push(c);
+            }
+        }
+        out.push('\n');
+    }
+    out
+}
+
+// ---------------------------------------------------------------------- ps
+
+/// `sandbox-broker ps`: every agent's sandboxes that hold a guest (starting,
+/// running, or stopped and kept), with their profile and sizes, and their
+/// running commands with their age; from the table, with each runner's own
+/// list beside it when the runner answers (it admits the broker's uid alone:
+/// run it as that user to see them).
+pub async fn ps(args: &[String], now_ms: i64) -> Result<String, String> {
+    let f = flags(args, &["--config"], PS_USAGE)?;
+    let config = f.get("--config").map_or(DEFAULT_CONFIG, String::as_str);
+    let (cfg, conn) = open(config)?;
+    // Each runner's guests, or why not.
+    let mut live: BTreeMap<String, Result<BTreeMap<String, runner::Guest>, String>> = BTreeMap::new();
+    for (name, r) in &cfg.runners {
+        let client = runner::Runner::new(name, &r.socket);
+        let listed = match tokio::time::timeout(RUNNER_WAIT, client.list()).await {
+            Ok(Ok(vms)) => Ok(vms.into_iter().map(|g| (g.id.clone(), g)).collect()),
+            Ok(Err(runner::RunnerError::Refused { code, .. })) => Err(format!("refused the list ({})", clean(&code))),
+            Ok(Err(runner::RunnerError::Unreachable(why))) => Err(clean(&why)),
+            Err(_) => Err("did not answer in time".into()),
+        };
+        live.insert(name.clone(), listed);
+    }
+    ps_text(&conn, &cfg, &live, now_ms)
+}
+
+/// `ps`'s text, from the table and the runners' lists as they came.
+pub fn ps_text(conn: &Connection, cfg: &Config, live: &BTreeMap<String, Result<BTreeMap<String, runner::Guest>, String>>, now_ms: i64) -> Result<String, String> {
+    type Sandbox = (i64, String, String, String, String, bool, i64, Option<i64>, Option<i64>, i64, Option<String>, Option<String>);
+    let mut st = conn
+        .prepare(
+            "SELECT id, agent, name, status, profile, persistent, vcpus, mem_mb, disk_mb, last_used, vm_id, runner
+             FROM sandboxes WHERE status IN ('starting','running','stopped') ORDER BY agent, id",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows: Vec<Sandbox> = st
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?)))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())?;
+    let audited = has_table(conn, "audit")?;
+    let mut out = String::new();
+    let head = ["AGENT", "SANDBOX", "STATUS", "PROFILE", "VCPUS", "MEM_MB", "DISK_MB", "LAST USED", "ON ITS RUNNER"].map(String::from);
+    let mut lines: Vec<([String; 9], Vec<String>)> = Vec::new();
+    for (id, agent, name, status, profile, persistent, vcpus, mem, disk, last_used, vm, on) in &rows {
+        let runner_says = match (on.as_deref().and_then(|r| live.get(r)), vm) {
+            (Some(Ok(guests)), Some(vm)) => match guests.get(vm) {
+                Some(g) => {
+                    let mut s = clean(&g.state);
+                    if let Some(d) = g.deadline_ms.filter(|_| g.running()) {
+                        s += &format!(", deadline in {}", duration((d - now_ms).max(0)));
+                    }
+                    s += &format!(", {} MiB used", g.disk_used_bytes >> 20);
+                    s
+                }
+                None => "missing".into(),
+            },
+            (Some(Err(_)), _) => "?".into(),
+            _ => "-".into(),
+        };
+        let shown_status = if *persistent && status == "stopped" { "stopped (kept)".to_string() } else { status.clone() };
+        let mut cmds = Vec::new();
+        let mut cst = conn
+            .prepare("SELECT id, started_ms, kind FROM commands WHERE sandbox = ?1 AND status = 'running' ORDER BY rowid")
+            .map_err(|e| e.to_string())?;
+        let running: Vec<(String, Option<i64>, Option<String>)> = cst
+            .query_map(params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<_, _>>()
+            .map_err(|e| e.to_string())?;
+        for (cid, started, kind) in running {
+            let age = started.map(|s| duration((now_ms - s).max(0))).unwrap_or_else(|| "?".into());
+            let argv: Option<String> = if audited {
+                conn.query_row("SELECT details FROM audit WHERE cmd = ?1 AND kind = 'command' ORDER BY id DESC LIMIT 1", params![cid], |r| r.get::<_, String>(0))
+                    .optional()
+                    .map_err(|e| e.to_string())?
+                    .and_then(|d| serde_json::from_str::<Value>(&d).ok())
+                    .and_then(|d| {
+                        let a = d["argv"].as_array()?.iter().map(|w| word(w.as_str().unwrap_or(""))).collect::<Vec<_>>().join(" ");
+                        Some(if d["root"] == true { format!("[root] {a}") } else { a })
+                    })
+            } else {
+                None
+            };
+            cmds.push(format!("    {}  running {age}  {}  {}", clean(&cid), kind.as_deref().unwrap_or("attached"), argv.unwrap_or_else(|| "(no audit row)".into())));
+        }
+        let opt = |v: &Option<i64>| v.map(|x| x.to_string()).unwrap_or_else(|| "-".into());
+        lines.push((
+            [clean(agent), clean(name), shown_status, clean(profile), vcpus.to_string(), opt(mem), opt(disk), rfc3339(*last_used), runner_says],
+            cmds,
+        ));
+    }
+    if lines.is_empty() {
+        out += "no sandboxes\n";
+    } else {
+        let width = |i: usize| lines.iter().map(|(l, _)| l[i].chars().count()).chain([head[i].len()]).max().unwrap_or(0);
+        let w: Vec<usize> = (0..8).map(width).collect();
+        let row = |l: &[String; 9]| {
+            let mut s = String::new();
+            for (i, cell) in l.iter().enumerate().take(8) {
+                s += &format!("{cell:w$}  ", w = w[i]);
+            }
+            s + &l[8] + "\n"
+        };
+        out += &row(&head);
+        for (l, cmds) in &lines {
+            out += &row(l);
+            for c in cmds {
+                out += c;
+                out.push('\n');
+            }
+        }
+    }
+    for name in cfg.runners.keys() {
+        out += &match live.get(name) {
+            Some(Ok(guests)) => {
+                let running = guests.values().filter(|g| g.running()).count();
+                format!("runner {}: {} guests, {running} running\n", clean(name), guests.len())
+            }
+            Some(Err(why)) => format!("runner {}: no list ({why}); it admits the broker's uid alone, so run ps as that user to see it\n", clean(name)),
+            None => format!("runner {}: not asked\n", clean(name)),
+        };
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn since_takes_ages_and_utc_times() {
+        let now = 1_795_000_000_000;
+        assert_eq!(since("90s", now).unwrap(), now - 90_000);
+        assert_eq!(since("1h", now).unwrap(), now - 3_600_000);
+        assert_eq!(since("2d", now).unwrap(), now - 2 * 86_400_000);
+        assert_eq!(since("1w", now).unwrap(), now - 7 * 86_400_000);
+        assert_eq!(since("2026-11-08", now).unwrap(), 1_794_096_000_000);
+        assert_eq!(since("2026-11-08T14:30", now).unwrap(), 1_794_148_200_000);
+        assert_eq!(since("2026-11-08 14:30:00Z", now).unwrap(), 1_794_148_200_000);
+        assert_eq!(since("2000-02-29", now).unwrap(), 951_782_400_000);
+        for bad in ["", "h", "-1h", "1y", "2026-13-01", "2026-11-8", "2026-11-08T25:00", "yesterday", "1.5h"] {
+            assert!(since(bad, now).is_err(), "{bad}");
+        }
+        // The inverse of the broker's own dates.
+        for t in [0, 951_782_400, 1_794_148_200, 1_798_761_599] {
+            assert_eq!(iso(&rfc3339(t)), Some(t * 1000), "{t}");
+        }
+    }
+
+    #[test]
+    fn clean_escapes_what_a_terminal_would_act_on() {
+        assert_eq!(clean("ls -la"), "ls -la");
+        assert_eq!(clean("a\u{1b}[2Jb"), "a\\u{1b}[2Jb");
+        assert_eq!(clean("x\ny\t"), "x\\ny\\t");
+        assert_eq!(clean("\u{9b}31m"), "\\u{9b}31m");
+        assert_eq!(clean("abc\u{202e}fed"), "abc\\u{202e}fed");
+        assert_eq!(word("echo"), "echo");
+        assert_eq!(word("two words"), "'two words'");
+        assert_eq!(word("it's"), r"'it'\''s'");
+        assert_eq!(word(""), "''");
+        let rows = [AuditRow { id: 1, at: 0, agent: "a".into(), sandbox: None, kind: "command".into(), details: json!({"argv": ["\u{1b}]0;x\u{7}", "\u{9b}"]}) }];
+        let j = json_lines(&rows);
+        assert!(!j.chars().any(|c| c.is_control() && c != '\n'), "{j:?}");
+        assert!(j.contains("\\u001b") && j.contains("\\u009b"), "{j}");
+        let v: Value = serde_json::from_str(j.trim()).unwrap();
+        assert_eq!(v["details"]["argv"][1], "\u{9b}", "still the same JSON");
+    }
+
+    #[test]
+    fn durations() {
+        assert_eq!(duration(1234), "1.2s");
+        assert_eq!(duration(61_000), "1m01s");
+        assert_eq!(duration(3_723_000), "1h02m");
+    }
+
+    #[test]
+    fn what_labels_root_commands() {
+        let mk = |details: Value| AuditRow {
+            id: 1,
+            at: 0,
+            agent: "bot".into(),
+            sandbox: Some("sw-bot-1".into()),
+            kind: kind::COMMAND.into(),
+            details,
+        };
+        let root = what(&mk(json!({"cmd": "c-2", "argv": ["id"], "cwd": "/work", "root": true, "detach": false})));
+        assert!(root.starts_with("c-2 [root] id"), "{root}");
+        let sandbox = what(&mk(json!({"cmd": "c-3", "argv": ["id"], "cwd": "/work/sandbox", "root": false, "detach": false})));
+        assert!(sandbox.starts_with("c-3 id "), "{sandbox}");
+    }
+}

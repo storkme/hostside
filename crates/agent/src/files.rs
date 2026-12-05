@@ -1,0 +1,472 @@
+//! Files in and out, over the control connection: `files_put`, a tar to a
+//! directory under `/work`, and `files_get`, one file from under it.
+//!
+//! In: the tar is staged on the workspace under `.sb`, checked whole, then
+//! unpacked and moved in ([`crate::tarput`]); the workspace is where an
+//! upload goes and the only place it may. Out: one regular file, opened
+//! under `/work` with `openat2`'s `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`,
+//! so a symlink of the sandbox's own leads nowhere, and cut off by
+//! [`GET_MAX`] as a refusal before a byte, never as a short file.
+//!
+//! Nothing here reads a path through a symlink the sandbox made, and
+//! nothing of a file is logged.
+
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Component, Path};
+use std::sync::Arc;
+
+use sb_proto::frame;
+use sb_proto::proto::{code, ty, FilesGet, FilesPut, Format};
+
+use crate::conn::{read_frame, Conn};
+use crate::state::{State, Work};
+use crate::tarput::{self, Refusal};
+use crate::vsock::Stream;
+
+/// Where the workspace is mounted, and the agent's own directory on it.
+pub const WORK: &str = sb_proto::proto::WORK;
+pub const STAGE_DIR: &str = "/work/.sb/stage";
+/// The most tar the agent takes, whole: above the broker's own cap on an
+/// upload unpacked (512 MiB), so the broker's caps govern.
+pub const PUT_MAX: u64 = 1 << 30;
+/// The most file the agent sends; over it is a refusal, not a cut.
+pub const GET_MAX: u64 = 64 << 20;
+/// Who an upload's files belong to: the sandbox user.
+pub const USER: (u32, u32) = (1000, 1000);
+
+type Archive = tar::Archive<Box<dyn Read + Send>>;
+
+/// `files_put`: reads the tar from `reader` after the request, answers `ok`
+/// or `error`, and writes nothing unless the whole upload passed.
+pub fn put(conn: &Arc<Conn>, reader: &mut Stream, req: FilesPut, state: &Arc<State>) {
+    match state.work() {
+        Work::None => return conn.refuse(code::WORK_UNAVAILABLE, "no workspace is mounted"),
+        Work::Ro => return conn.refuse(code::WORK_UNAVAILABLE, "the workspace is read-only"),
+        Work::Rw => {}
+    }
+    // The path is judged before a byte is read; the directory is made only
+    // once the upload has passed, so a refused upload leaves nothing.
+    let parts = match dest_parts(&req.path) {
+        Ok(p) => p,
+        Err((c, m)) => return conn.refuse(c, m),
+    };
+    if let Some(size) = req.size {
+        if size > PUT_MAX {
+            return conn.refuse(code::TOO_LARGE, format!("the tar is {size} bytes; the most is {PUT_MAX}"));
+        }
+    }
+    let stage = Path::new(STAGE_DIR);
+    if let Err(e) = std::fs::create_dir_all(stage) {
+        return conn.refuse(code::IO_ERROR, format!("staging directory: {e}"));
+    }
+    let n = state.next_stage();
+    let tar_path = stage.join(format!("{n}.tar"));
+    let tree_path = stage.join(format!("{n}"));
+    let cleanup = |conn: &Arc<Conn>, c: &str, m: String| {
+        let _ = std::fs::remove_file(&tar_path);
+        let _ = std::fs::remove_dir_all(&tree_path);
+        conn.refuse(c, m)
+    };
+
+    // The tar, as it comes, onto the workspace.
+    let total = match receive_tar(reader, &tar_path) {
+        Ok(Some(total)) => total,
+        Ok(None) => {
+            let _ = std::fs::remove_file(&tar_path);
+            return conn.refuse(code::TOO_LARGE, format!("the tar is over {PUT_MAX} bytes"));
+        }
+        Err(Refused::Connection) => {
+            // The host's going, or a frame that is not the protocol's: said
+            // already, and there may be nobody to tell.
+            let _ = std::fs::remove_file(&tar_path);
+            return;
+        }
+        Err(Refused::Disk) => {
+            let _ = std::fs::remove_file(&tar_path);
+            return conn.refuse(code::DISK_FULL, "the workspace has no room for the tar");
+        }
+        Err(Refused::Write(e)) => {
+            let _ = std::fs::remove_file(&tar_path);
+            return conn.refuse(code::IO_ERROR, format!("a write to the workspace: {e}"));
+        }
+    };
+
+    // Pass 1: the whole archive, judged. A gzip stream is capped as it is
+    // expanded, by the same PUT_MAX, so a bomb is refused, not expanded.
+    let (mut archive, hit) = match open_archive(&tar_path, &req.format) {
+        Ok(a) => a,
+        Err(e) => return cleanup(conn, code::IO_ERROR, format!("the staged tar: {}", e.kind())),
+    };
+    let stats = match tarput::validate(&mut archive) {
+        Ok(s) => s,
+        Err(Refusal::Escape) => return cleanup(conn, code::ESCAPE, "an entry would leave the destination".into()),
+        Err(Refusal::Unsupported) => {
+            return cleanup(conn, code::UNSUPPORTED_ENTRY, "an entry is of a kind not taken".into())
+        }
+        Err(Refusal::BadTar) if hit.load(std::sync::atomic::Ordering::SeqCst) => {
+            return cleanup(conn, code::TOO_LARGE, format!("the tar expands past {PUT_MAX} bytes"))
+        }
+        Err(Refusal::BadTar) => return cleanup(conn, code::BAD_REQUEST, "not a tar".into()),
+    };
+    // Pass 2: everything written beside the workspace. The messages are
+    // closed: the tar's own errors name paths.
+    if let Err(e) = std::fs::create_dir(&tree_path) {
+        return cleanup(conn, code::IO_ERROR, format!("staging directory: {}", e.kind()));
+    }
+    let (mut archive, hit) = match open_archive(&tar_path, &req.format) {
+        Ok(a) => a,
+        Err(e) => return cleanup(conn, code::IO_ERROR, format!("the staged tar: {}", e.kind())),
+    };
+    if let Err(e) = tarput::extract(&mut archive, &tree_path, USER) {
+        let c = if hit.load(std::sync::atomic::Ordering::SeqCst) { code::TOO_LARGE } else { code::IO_ERROR };
+        return cleanup(conn, c, format!("unpacking: {}", e.kind()));
+    }
+    let _ = std::fs::remove_file(&tar_path);
+    // Pass 3: into the destination, made now, one component at a time
+    // through a directory's own descriptor: a symlink put in the way by
+    // the sandbox's own code between one step and the next is never walked.
+    let dest = match dest_make(&parts) {
+        Ok(d) => d,
+        Err((c, m)) => {
+            let _ = std::fs::remove_dir_all(&tree_path);
+            return conn.refuse(c, m);
+        }
+    };
+    if let Err(e) = tarput::merge(&tree_path, dest) {
+        let _ = std::fs::remove_dir_all(&tree_path);
+        return conn.refuse(code::IO_ERROR, format!("moving into place: {}", e.kind()));
+    }
+    let files = stats.files + stats.dirs + stats.symlinks;
+    let _ = conn.send_json(ty::OK, &serde_json::json!({ "files": files, "bytes": total }));
+}
+
+/// Why the tar stopped arriving.
+enum Refused {
+    /// The connection is gone, or a frame is not the protocol's.
+    Connection,
+    /// The workspace has no room (ENOSPC, EDQUOT).
+    Disk,
+    /// Another write fault.
+    Write(io::Error),
+}
+
+/// Writes data frames to `path` until the `end` frame. `Ok(None)` is over
+/// the cap.
+fn receive_tar(reader: &mut Stream, path: &Path) -> Result<Option<u64>, Refused> {
+    let mut file = File::create(path).map_err(|e| {
+        crate::log!("files_put: staging file: {}", e.kind());
+        Refused::Write(e)
+    })?;
+    let mut total = 0u64;
+    loop {
+        let (t, payload) = match read_frame(reader) {
+            Ok(Some(f)) => f,
+            Ok(None) | Err(()) => return Err(Refused::Connection),
+        };
+        match t {
+            ty::DATA => {
+                total += payload.len() as u64;
+                if total > PUT_MAX {
+                    return Ok(None);
+                }
+                if let Err(e) = file.write_all(&payload) {
+                    let full = matches!(e.raw_os_error(), Some(libc::ENOSPC) | Some(libc::EDQUOT));
+                    crate::log!("files_put: a write to the workspace failed: {}", e.kind());
+                    return Err(if full { Refused::Disk } else { Refused::Write(e) });
+                }
+            }
+            ty::END => return Ok(Some(total)),
+            _ => {
+                crate::log!(
+                    "refused: {} (a {} frame where data was looked for)",
+                    code::UNKNOWN_FRAME,
+                    ty::name(t)
+                );
+                return Err(Refused::Connection);
+            }
+        }
+    }
+}
+
+type Hit = std::sync::Arc<std::sync::atomic::AtomicBool>;
+
+/// The staged tar as an archive; for `tar.gz`, the stream is expanded under
+/// a cap of [`PUT_MAX`] bytes, and `hit` is set if the cap is met.
+fn open_archive(path: &Path, format: &Format) -> io::Result<(Archive, Hit)> {
+    let file = File::open(path)?;
+    let hit = Hit::default();
+    let read: Box<dyn Read + Send> = match format {
+        Format::Tar => Box::new(file),
+        Format::TarGz => Box::new(Capped { inner: flate2::read::GzDecoder::new(file), left: PUT_MAX, hit: Hit::clone(&hit) }),
+    };
+    Ok((tar::Archive::new(read), hit))
+}
+
+/// A reader over another that fails, once, past a number of bytes: a gzip
+/// bomb's expansion is refused, not spent.
+struct Capped<R> {
+    inner: R,
+    left: u64,
+    hit: Hit,
+}
+
+impl<R: Read> Read for Capped<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let max = buf.len().min(self.left as usize + 1);
+        let n = self.inner.read(&mut buf[..max])?;
+        if n as u64 > self.left {
+            self.hit.store(true, std::sync::atomic::Ordering::SeqCst);
+            return Err(io::Error::other("over the cap"));
+        }
+        self.left -= n as u64;
+        Ok(n)
+    }
+}
+
+/// Opens `name` under the directory `dir`, through no symlink and never
+/// above it (`openat2`: `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`), so a
+/// symlink the sandbox's own code put in the way is refused, not walked.
+/// `mode` is a file's when it is made (`O_CREAT`).
+pub(crate) fn open_beneath(dir: RawFd, name: &std::ffi::CStr, flags: libc::c_int, mode: libc::mode_t) -> io::Result<OwnedFd> {
+    let how = OpenHow { flags: flags as u64, mode: mode as u64, resolve: RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS };
+    let fd = unsafe {
+        libc::syscall(libc::SYS_openat2, dir, name.as_ptr(), &how as *const OpenHow, std::mem::size_of::<OpenHow>())
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
+}
+
+/// Whether an `open_beneath` fault means "a symlink, or not a directory,
+/// is in the way".
+pub(crate) fn is_in_the_way(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR) | Some(libc::EXDEV) | Some(libc::EAGAIN))
+}
+
+/// The destination's components, judged: under `/work`, relative, no `..`,
+/// so an upload is refused before a byte is read.
+fn dest_parts(path: &str) -> Result<Vec<std::ffi::OsString>, (&'static str, String)> {
+    let bad = |c: &'static str, m: &str| Err((c, m.to_string()));
+    let rest = if path == WORK {
+        ""
+    } else if let Some(r) = path.strip_prefix("/work/") {
+        r
+    } else {
+        return bad(code::NOT_UNDER_WORK, "the path is not under /work");
+    };
+    if path.len() > 4096 || path.contains('\0') {
+        return bad(code::BAD_REQUEST, "the path is too long or holds a NUL");
+    }
+    let mut parts = Vec::new();
+    for c in Path::new(std::ffi::OsStr::from_bytes(rest.as_bytes())).components() {
+        match c {
+            Component::Normal(name) => parts.push(name.to_os_string()),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return bad(code::NOT_UNDER_WORK, "the path does not stay under /work")
+            }
+        }
+    }
+    Ok(parts)
+}
+
+/// The directory an upload goes to: made one component at a time from
+/// `/work`, each opened through its parent's descriptor, through no
+/// symlink, an existing component being a directory. The descriptor of the
+/// directory is what comes back: everything after is relative to it.
+fn dest_make(parts: &[std::ffi::OsString]) -> Result<OwnedFd, (&'static str, String)> {
+    let bad = |c: &'static str, m: String| Err((c, m));
+    let work = std::ffi::CString::new(WORK).unwrap();
+    let fd = unsafe { libc::open(work.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return bad(code::IO_ERROR, format!("/work: {}", io::Error::last_os_error().kind()));
+    }
+    let mut cur = unsafe { OwnedFd::from_raw_fd(fd) };
+    for part in parts {
+        let name = match std::ffi::CString::new(part.as_bytes()) {
+            Ok(n) => n,
+            Err(_) => return bad(code::BAD_REQUEST, "the path holds a NUL".into()),
+        };
+        loop {
+            match open_beneath(cur.as_raw_fd(), &name, libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC, 0) {
+                Ok(fd) => {
+                    cur = fd;
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    let rc = unsafe { libc::mkdirat(cur.as_raw_fd(), name.as_ptr(), 0o755) };
+                    if rc < 0 {
+                        let e = io::Error::last_os_error();
+                        if e.kind() == io::ErrorKind::AlreadyExists {
+                            continue; // made by another upload: opened on the next turn
+                        }
+                        return bad(code::IO_ERROR, format!("mkdir: {}", e.kind()));
+                    }
+                    unsafe {
+                        libc::fchownat(cur.as_raw_fd(), name.as_ptr(), USER.0, USER.1, libc::AT_SYMLINK_NOFOLLOW);
+                    }
+                }
+                Err(e) if is_in_the_way(&e) => {
+                    return bad(code::NOT_UNDER_WORK, "a component of the path is not a directory".into())
+                }
+                Err(e) => return bad(code::IO_ERROR, format!("open: {}", e.kind())),
+            }
+        }
+    }
+    Ok(cur)
+}
+
+#[repr(C)]
+struct OpenHow {
+    flags: u64,
+    mode: u64,
+    resolve: u64,
+}
+// linux/openat2.h, as the kernel's header has them.
+const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+const RESOLVE_BENEATH: u64 = 0x08;
+
+/// `files_get`: one file, as `file`, `data` frames and `end`; or a refusal.
+pub fn get(conn: &Arc<Conn>, _reader: &mut Stream, req: FilesGet, state: &Arc<State>) {
+    if state.work() == Work::None {
+        return conn.refuse(code::WORK_UNAVAILABLE, "no workspace is mounted");
+    }
+    let Some(relative) = req.path.strip_prefix("/work/") else {
+        return conn.refuse(code::NOT_UNDER_WORK, "the path is not a file under /work");
+    };
+    if req.path.len() > 4096 || relative.is_empty() {
+        return conn.refuse(code::NOT_UNDER_WORK, "the path is not a file under /work");
+    }
+    if Path::new(relative).components().any(|c| !matches!(c, Component::Normal(_))) {
+        return conn.refuse(code::NOT_UNDER_WORK, "the path does not stay under /work");
+    }
+    let Ok(cpath) = std::ffi::CString::new(relative) else {
+        return conn.refuse(code::BAD_REQUEST, "the path holds a NUL");
+    };
+    let work = std::ffi::CString::new(WORK).unwrap();
+    let dir = unsafe { libc::open(work.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+    if dir < 0 {
+        return conn.refuse(code::IO_ERROR, format!("/work: {}", io::Error::last_os_error().kind()));
+    }
+    let opened = open_beneath(dir, &cpath, libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW, 0);
+    unsafe {
+        libc::close(dir);
+    }
+    let mut file = match opened {
+        Ok(fd) => File::from(fd),
+        Err(e) => {
+            let c = match e.raw_os_error() {
+                Some(libc::ENOENT) | Some(libc::ENOTDIR) => code::NO_SUCH_FILE,
+                Some(libc::ELOOP) => code::SYMLINK,
+                Some(libc::EXDEV) | Some(libc::EAGAIN) => code::NOT_UNDER_WORK,
+                _ => code::IO_ERROR,
+            };
+            return conn.refuse(c, format!("open: {}", e.kind()));
+        }
+    };
+    let Ok(md) = file.metadata() else {
+        return conn.refuse(code::IO_ERROR, "stat");
+    };
+    if !md.is_file() {
+        return conn.refuse(code::NOT_A_FILE, "not a regular file");
+    }
+    let size = md.size();
+    if size > GET_MAX {
+        return conn.refuse(code::TOO_LARGE, format!("the file is {size} bytes; the most is {GET_MAX}"));
+    }
+    if conn.send_json(ty::FILE, &serde_json::json!({ "size": size })).is_err() {
+        return;
+    }
+    // Exactly the announced size is sent, and no more than GET_MAX: a file
+    // that grows is cut at its announced size, one that shrinks ends the
+    // connection without `end` (a broken transfer, never a short file that
+    // looks whole).
+    let want = size.min(GET_MAX);
+    let mut buf = vec![0u8; frame::DATA_MAX];
+    let mut sent = 0u64;
+    while sent < want {
+        let take = buf.len().min((want - sent) as usize);
+        let n = match file.read(&mut buf[..take]) {
+            Ok(0) => {
+                crate::log!("files_get: the file shrank after {sent} bytes; the connection ends");
+                conn.close();
+                return;
+            }
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                crate::log!("files_get: a read failed after {sent} bytes");
+                conn.close();
+                return;
+            }
+        };
+        if conn.send(ty::DATA, &buf[..n]).is_err() {
+            return;
+        }
+        sent += n as u64;
+    }
+    let _ = conn.send(ty::END, &[]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn judged(path: &str) -> Result<Vec<String>, &'static str> {
+        // dest_for's judgement of the path alone, with no workspace.
+        let rest = if path == WORK {
+            ""
+        } else if let Some(r) = path.strip_prefix("/work/") {
+            r
+        } else {
+            return Err(code::NOT_UNDER_WORK);
+        };
+        let mut names = Vec::new();
+        for c in Path::new(rest).components() {
+            match c {
+                Component::Normal(n) => names.push(n.to_string_lossy().into_owned()),
+                Component::CurDir => {}
+                _ => return Err(code::NOT_UNDER_WORK),
+            }
+        }
+        Ok(names)
+    }
+
+    #[test]
+    fn paths_under_work() {
+        assert_eq!(judged("/work").unwrap(), Vec::<String>::new());
+        assert_eq!(judged("/work/a/b").unwrap(), ["a", "b"]);
+        assert_eq!(judged("/work/./a").unwrap(), ["a"]);
+        assert_eq!(judged("/etc"), Err(code::NOT_UNDER_WORK));
+        assert_eq!(judged("/work/../etc"), Err(code::NOT_UNDER_WORK));
+        assert_eq!(judged("/workx"), Err(code::NOT_UNDER_WORK));
+        assert_eq!(judged("work/a"), Err(code::NOT_UNDER_WORK));
+    }
+
+    #[test]
+    fn formats() {
+        assert_eq!(serde_json::from_str::<FilesPut>(r#"{"path":"/work"}"#).unwrap().format, Format::Tar);
+        assert_eq!(
+            serde_json::from_str::<FilesPut>(r#"{"path":"/work","format":"tar.gz"}"#).unwrap().format,
+            Format::TarGz
+        );
+        assert!(serde_json::from_str::<FilesPut>(r#"{"path":"/work","format":"zip"}"#).is_err());
+        assert!(serde_json::from_str::<FilesGet>(r#"{}"#).is_err());
+    }
+
+    #[test]
+    fn an_upload_without_a_work_directory_is_an_io_error() {
+        // `/work` that will not open (here: not there, as on a host without one) is refused in
+        // the protocol's words; its -1 was wrapped as a descriptor, which std panics on.
+        if Path::new(WORK).exists() {
+            return; // a machine with a /work of its own: nothing to show
+        }
+        let refused = dest_make(&["a".into()]).err().map(|(c, _)| c);
+        assert_eq!(refused, Some(code::IO_ERROR));
+    }
+}

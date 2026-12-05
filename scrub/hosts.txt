@@ -1,0 +1,23 @@
+# Hosts the scrub check allows, beyond the reserved ones (example.com,
+# example.org, example.net and every name under them; names ending .test,
+# .invalid, .example or .localhost; localhost). One a line: a name alone, or
+# .name for it and every name below it. Each says why it is here.
+
+github.com             # Cargo.lock: the crates index's source; SPEC.md, README.md and docs/: this repository's and git examples' own address
+crates.io-index        # Cargo.lock: the registry index's name inside the source ids, not a host
+.crates.io             # SPEC.md's hosts table and deploy/config.toml: the deps-rust profile, a public registry
+registry.npmjs.org     # deploy/config.toml: the deps-npm profile, a public registry
+archive.ubuntu.com     # deploy/config.toml: the deps-e2e profile, a public archive
+security.ubuntu.com    # deploy/config.toml: the deps-e2e profile, a public archive
+pypi.org               # deploy/config.toml: the deps-py profile, a public registry
+files.pythonhosted.org # deploy/config.toml: the deps-py profile, a public registry
+api.vercel.com         # SPEC.md and contract/: the recorded Vercel contract, its public API
+pastebin.com           # SPEC.md: a profile example, a public host
+nodejs.org             # image/README.md: where the image's node comes from, public
+sh.rustup.rs           # image/Dockerfile: rustup's own install host, public
+static.rust-lang.org   # image/Dockerfile: the toolchain's host, public
+www.apache.org         # LICENSE-APACHE: the licence's own address
+s3.amazonaws.com       # image/fetch-kernel.sh: firecracker's release bucket, public
+evilexample.org        # docs/runner.md: suffix-matching counterexample (not a real host)
+api.anthropic.com      # deploy/sb-cap.toml and docs/cap.md: the example menu's model API upstream, a public provider
+agents.dev            # scripts/kvm_proof.sh: the TOML table of the held-open stack's agent `dev` (a key path, not a host)

@@ -1,0 +1,413 @@
+//! The private audit (ADR-0009; SPEC.md, *The audit*): what the agents ask
+//! of the broker, kept in its own database (the `audit` table), never logged
+//! and never served over `/v1`, pruned by the sweep after
+//! `audit.retention_days`. Never command output, file contents, env values,
+//! addresses or bytes of a tunnel. A refused call is kept by its kind, agent,
+//! sandbox and code alone.
+//!
+//! This module holds its closed words and what is made of the runner's and
+//! the table's records for it; the rows are written by `App::audit` (and
+//! `Db::audit`), and read on the host by `sandbox-broker audit` and `ps`
+//! (`admin`).
+
+use crate::db::CmdRow;
+use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
+
+/// The kinds of rows, closed.
+pub mod kind {
+    pub const COMMAND: &str = "command";
+    pub const FILES_PUT: &str = "files_put";
+    pub const FILES_GET: &str = "files_get";
+    pub const PROFILE: &str = "profile";
+    pub const GRANTS: &str = "grants";
+    pub const CREATE: &str = "create";
+    pub const STOP: &str = "stop";
+    pub const RESUME: &str = "resume";
+    pub const DELETE: &str = "delete";
+    pub const EXTEND: &str = "extend";
+    pub const SESSION: &str = "session";
+    pub const STREAM: &str = "stream";
+
+    pub const ALL: [&str; 12] = [COMMAND, FILES_PUT, FILES_GET, PROFILE, GRANTS, CREATE, STOP, RESUME, DELETE, EXTEND, SESSION, STREAM];
+}
+
+/// The kind of row a `/v1` call is kept under, by the broker's op: the
+/// calls that ask something of a sandbox. Reads of the table (a sandbox's
+/// GET, the lists, a command's status, its logs) and the notices are not.
+pub fn of_op(op: &str) -> Option<&'static str> {
+    Some(match op {
+        "create" => kind::CREATE,
+        "delete" => kind::DELETE,
+        "stop" => kind::STOP,
+        "resume" => kind::RESUME,
+        "extend" => kind::EXTEND,
+        "profile" => kind::PROFILE,
+        "grants" => kind::GRANTS,
+        "files_put" => kind::FILES_PUT,
+        "files_get" => kind::FILES_GET,
+        "cmd" => kind::COMMAND,
+        "stream" => kind::STREAM,
+        _ => return None,
+    })
+}
+
+/// How a command ended, as `sandbox_broker_commands_total{outcome}` counts
+/// it and its audit row says: closed words.
+pub mod outcome {
+    /// It exited 0.
+    pub const OK: &str = "ok";
+    /// It exited with another code.
+    pub const NONZERO: &str = "nonzero";
+    /// A signal ended it (a kill, a timeout's).
+    pub const SIGNAL: &str = "signal";
+    /// The guest's OOM killer killed while it ran.
+    pub const OOM: &str = "oom";
+    /// Its log reached the agent's cap, and it was killed.
+    pub const CAPPED: &str = "capped";
+    /// The guest ended under it, or its record could not be had.
+    pub const LOST: &str = "lost";
+    /// The agent could not spawn it.
+    pub const SPAWN_FAILED: &str = "spawn_failed";
+
+    pub const ALL: [&str; 7] = [OK, NONZERO, SIGNAL, OOM, CAPPED, LOST, SPAWN_FAILED];
+}
+
+/// The proxy's refusal words, closed (docs/runner.md, *Refusal words*): the
+/// only `word` labels of `sandbox_broker_proxy_refusals_total`, and the only
+/// words a session's row keeps. A word the runner gives that is none of them
+/// is dropped.
+pub const PROXY_WORDS: [&str; 15] = [
+    "greeting",
+    "command",
+    "address_type",
+    "bad_name",
+    "not_allowed",
+    "port",
+    "no_answer",
+    "lookup_timeout",
+    "address_rule",
+    "refused",
+    "unreachable",
+    "handshake_timeout",
+    "policy_changed",
+    "bad_frame",
+    "cap",
+];
+
+/// Closed refusal words for capability grants (`R-11`), used for
+/// `sandbox_broker_cap_refusals_total` and `session` audit rows.
+pub const CAP_WORDS: [&str; 13] = [
+    "not_granted",
+    "scope",
+    "content",
+    "rate_limit",
+    "budget",
+    "quota",
+    "concurrency",
+    "bad_request",
+    "too_large",
+    "revoked",
+    "upstream_error",
+    "upstream_timeout",
+    "other",
+];
+
+/// The proxy's entry for the names past its 256.
+pub const OTHERS: &str = "(others)";
+/// The most names a session's row keeps: the proxy's 256, and `(others)`.
+pub const NAMES_MAX: usize = 257;
+
+/// A command's end, by the table's record: the first that holds of lost,
+/// oom, capped, a signal, an exit code (0 or not); none of them is a command
+/// the agent could not spawn.
+pub fn outcome_of(c: &CmdRow) -> &'static str {
+    if c.status == "lost" {
+        outcome::LOST
+    } else if c.oom {
+        outcome::OOM
+    } else if c.capped {
+        outcome::CAPPED
+    } else if c.signal.is_some() {
+        outcome::SIGNAL
+    } else {
+        match c.exit_code {
+            Some(0) => outcome::OK,
+            Some(_) => outcome::NONZERO,
+            None => outcome::SPAWN_FAILED,
+        }
+    }
+}
+
+/// The most bytes of a command's argv the audit keeps, all its words
+/// together: what a steered client sends is bounded by the JSON body (1 MiB)
+/// alone, and the audit would otherwise grow with it.
+pub const ARGV_MAX: usize = 4096;
+/// The most bytes of any other string an agent supplies that a row keeps
+/// (a cwd, a path, a git URL, a task, an env name).
+pub const STRING_MAX: usize = 1024;
+/// The most env names a row keeps.
+pub const ENV_NAMES_MAX: usize = 64;
+/// A row's details, whatever was put in them, are at most this long as JSON:
+/// the last bound, over the ones above.
+pub const DETAILS_MAX: usize = 32 * 1024;
+
+/// `s` cut to at most `max` bytes, on a char boundary.
+pub fn cut_str(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// A command's argv as the audit keeps it: whole while all its words are
+/// [`ARGV_MAX`] bytes or fewer together; otherwise the words cut there (the
+/// last one on a char boundary, the rest dropped), with `argv_bytes` (its
+/// whole size) and `argv_truncated: true` beside it.
+pub fn argv(argv: &[String]) -> Map<String, Value> {
+    let total: usize = argv.iter().map(String::len).sum();
+    let mut m = Map::new();
+    if total <= ARGV_MAX {
+        m.insert("argv".into(), json!(argv));
+        return m;
+    }
+    let mut left = ARGV_MAX;
+    let mut kept = Vec::new();
+    for w in argv {
+        if left == 0 {
+            break;
+        }
+        let w = cut_str(w, left);
+        left -= w.len();
+        kept.push(w);
+    }
+    m.insert("argv".into(), json!(kept));
+    m.insert("argv_bytes".into(), json!(total));
+    m.insert("argv_truncated".into(), json!(true));
+    m
+}
+
+/// `key: s` into a row's details, `s` cut to [`STRING_MAX`]; if it was cut,
+/// `<key>_bytes` (its whole size) and `<key>_truncated: true` beside it.
+pub fn put(m: &mut Map<String, Value>, key: &str, s: &str) {
+    m.insert(key.into(), json!(cut_str(s, STRING_MAX)));
+    if s.len() > STRING_MAX {
+        m.insert(format!("{key}_bytes"), json!(s.len()));
+        m.insert(format!("{key}_truncated"), json!(true));
+    }
+}
+
+/// [`put`] of an optional string: `null` when there is none.
+pub fn put_opt(m: &mut Map<String, Value>, key: &str, s: Option<&str>) {
+    match s {
+        Some(s) => put(m, key, s),
+        None => {
+            m.insert(key.into(), Value::Null);
+        }
+    }
+}
+
+/// Env names as a row keeps them: at most [`ENV_NAMES_MAX`], each cut to
+/// [`STRING_MAX`]; `env_names_truncated: true` if any were left out.
+pub fn env_names<'a>(names: impl Iterator<Item = &'a String>, m: &mut Map<String, Value>) {
+    let all: Vec<&String> = names.collect();
+    let kept: Vec<&str> = all.iter().take(ENV_NAMES_MAX).map(|n| cut_str(n, STRING_MAX)).collect();
+    m.insert("env_names".into(), json!(kept));
+    if all.len() > ENV_NAMES_MAX {
+        m.insert("env_names_truncated".into(), json!(true));
+        m.insert("env_names_count".into(), json!(all.len()));
+    }
+}
+
+/// The word of a refusal in a command's outcome: the agent's or the
+/// broker's own code, if it is shaped like one (lower-case letters, digits
+/// and underscores, at most 48 bytes), else `other`.
+pub fn refused(code: &str) -> String {
+    let ok = !code.is_empty() && code.len() <= 48 && code.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    format!("refused: {}", if ok { code } else { "other" })
+}
+
+/// The outcome of a command that was sent to the agent and whose answer
+/// never came whole (the connection broke, a frame was bad): it may have run.
+pub const UNKNOWN: &str = "unknown";
+
+/// What a command's row gains at its end.
+pub fn command_end(c: &CmdRow) -> Map<String, Value> {
+    let v = json!({
+        "outcome": outcome_of(c),
+        "ended_ms": c.ended_ms,
+        "duration_ms": c.ended_ms.zip(c.started_ms).map(|(e, s)| e - s),
+        "exit_code": c.exit_code,
+        "signal": c.signal,
+        "oom": c.oom,
+        "capped": c.capped,
+        "log_full": c.log_full,
+        "lost": c.status == "lost",
+    });
+    match v {
+        Value::Object(m) => m,
+        _ => Map::new(),
+    }
+}
+
+/// A name as the proxy counts one: a hostname as it normalises them (ASCII
+/// lower-case letters, digits, hyphens and dots, 1 to 253 bytes, a dot in
+/// it), or its `(others)`. Anything else in a runner's answer (a proxy that
+/// was taken could write any string) is not kept.
+fn name_shaped(s: &str) -> bool {
+    s == OTHERS
+        || (!s.is_empty()
+            && s.len() <= 253
+            && s.contains('.')
+            && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.'))
+}
+
+fn cap_shaped(s: &str) -> bool {
+    s == OTHERS || crate::config::valid_cap_name(s)
+}
+
+fn sanitize_usage_counts(
+    given: &Value,
+    shape: fn(&str) -> bool,
+    allowed_words: &'static [&'static str],
+) -> (Value, BTreeMap<&'static str, u64>) {
+    let mut kept = Map::new();
+    let mut by_word: BTreeMap<&'static str, u64> = BTreeMap::new();
+    let Some(all) = given.as_object() else { return (Value::Object(kept), by_word) };
+    for (name, counts) in all.iter().filter(|(n, _)| shape(n)).take(NAMES_MAX) {
+        let granted = counts.get("granted").and_then(Value::as_u64).unwrap_or(0);
+        let mut refused = Map::new();
+        if let Some(words) = counts.get("refused").and_then(Value::as_object) {
+            for (word, n) in words {
+                let (Some(word), Some(n)) = (allowed_words.iter().find(|w| **w == word), n.as_u64()) else { continue };
+                refused.insert(word.to_string(), json!(n));
+                let sum = by_word.entry(word).or_default();
+                *sum = sum.saturating_add(n);
+            }
+        }
+        kept.insert(name.clone(), json!({"granted": granted, "refused": refused}));
+    }
+    (Value::Object(kept), by_word)
+}
+
+/// A session's names as the runner's `last_end.usage.names` gives them,
+/// kept as the proxy's own shape (`{"<name>": {"granted": n, "refused":
+/// {"<word>": n}}}`), and the refusals summed by word. Only name-shaped
+/// keys, the proxy's closed words and whole counts are kept, at most
+/// [`NAMES_MAX`] names.
+pub fn names(given: &Value) -> (Value, BTreeMap<&'static str, u64>) {
+    sanitize_usage_counts(given, name_shaped, &PROXY_WORDS)
+}
+
+/// A session's capability counters as `last_end.usage.caps` gives them,
+/// bounded at [`NAMES_MAX`] valid capability names (or `"(others)"`) and
+/// closed [`CAP_WORDS`].
+pub fn caps(given: &Value) -> (Value, BTreeMap<&'static str, u64>) {
+    sanitize_usage_counts(given, cap_shaped, &CAP_WORDS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cmd(status: &str, exit: Option<i64>, signal: Option<&str>, oom: bool, capped: bool) -> CmdRow {
+        CmdRow {
+            id: "c-1".into(),
+            sandbox: 1,
+            session: "s-1".into(),
+            created: 0,
+            status: status.into(),
+            started_ms: Some(1000),
+            ended_ms: Some(1500),
+            exit_code: exit,
+            signal: signal.map(String::from),
+            capped,
+            log_full: false,
+            oom,
+            timeout_at: None,
+            kind: "attached".into(),
+        }
+    }
+
+    #[test]
+    fn outcomes() {
+        assert_eq!(outcome_of(&cmd("finished", Some(0), None, false, false)), outcome::OK);
+        assert_eq!(outcome_of(&cmd("finished", Some(3), None, false, false)), outcome::NONZERO);
+        assert_eq!(outcome_of(&cmd("finished", Some(137), Some("SIGKILL"), false, false)), outcome::SIGNAL);
+        assert_eq!(outcome_of(&cmd("finished", Some(137), Some("SIGKILL"), true, false)), outcome::OOM);
+        assert_eq!(outcome_of(&cmd("finished", Some(143), Some("SIGTERM"), false, true)), outcome::CAPPED);
+        assert_eq!(outcome_of(&cmd("lost", None, None, false, false)), outcome::LOST);
+        assert_eq!(outcome_of(&cmd("finished", None, None, false, false)), outcome::SPAWN_FAILED);
+        let end = command_end(&cmd("finished", Some(3), None, false, false));
+        assert_eq!(end["duration_ms"], 500);
+        assert_eq!(end["outcome"], "nonzero");
+        assert_eq!(end["lost"], false);
+    }
+
+    #[test]
+    fn names_keep_the_proxy_s_shape_and_nothing_else() {
+        let given = json!({
+            "github.com": {"granted": 3, "refused": {}},
+            "evil.example.com": {"granted": 0, "refused": {"not_allowed": 2, "port": 1, "no-such-word": 9, "address_rule": -1}},
+            "(others)": {"granted": 1, "refused": {"not_allowed": 5}},
+            "\u{1b}[2J.example.com": {"granted": 1},
+            "UPPER.example.com": {"granted": 1},
+            "nodot": {"granted": 1},
+        });
+        let (kept, by_word) = names(&given);
+        assert_eq!(
+            kept,
+            json!({
+                "github.com": {"granted": 3, "refused": {}},
+                "evil.example.com": {"granted": 0, "refused": {"not_allowed": 2, "port": 1}},
+                "(others)": {"granted": 1, "refused": {"not_allowed": 5}},
+            })
+        );
+        assert_eq!(by_word, [("not_allowed", 7), ("port", 1)].into_iter().collect());
+        assert_eq!(names(&Value::Null).0, json!({}));
+        let many: Map<String, Value> = (0..400).map(|i| (format!("n{i}.example.com"), json!({"granted": 1}))).collect();
+        assert_eq!(names(&Value::Object(many)).0.as_object().unwrap().len(), NAMES_MAX);
+    }
+
+    #[test]
+    fn caps_keep_valid_cap_names_and_closed_words_only() {
+        let given = json!({
+            "gh.read": {"granted": 4, "refused": {"scope": 2, "not_granted": 1, "bogus": 9, "rate_limit": -1}},
+            "(others)": {"granted": 1, "refused": {"other": 3}},
+            "BadCap": {"granted": 1},
+            "-bad": {"granted": 1},
+            "\u{1b}[2J": {"granted": 1},
+            "a".repeat(65): {"granted": 1},
+        });
+        let (kept, by_word) = caps(&given);
+        assert_eq!(
+            kept,
+            json!({
+                "gh.read": {"granted": 4, "refused": {"scope": 2, "not_granted": 1}},
+                "(others)": {"granted": 1, "refused": {"other": 3}},
+            })
+        );
+        assert_eq!(
+            by_word,
+            [("not_granted", 1), ("other", 3), ("scope", 2)].into_iter().collect()
+        );
+        assert_eq!(caps(&Value::Null).0, json!({}));
+        let many: Map<String, Value> = (0..400).map(|i| (format!("cap.{i}"), json!({"granted": 1}))).collect();
+        assert_eq!(caps(&Value::Object(many)).0.as_object().unwrap().len(), NAMES_MAX);
+    }
+
+    #[test]
+    fn kinds_of_ops() {
+        assert_eq!(of_op("cmd"), Some(kind::COMMAND));
+        assert_eq!(of_op("files_get"), Some(kind::FILES_GET));
+        assert_eq!(of_op("stream"), Some(kind::STREAM));
+        assert_eq!(of_op("grants"), Some(kind::GRANTS));
+        for op in ["get", "list", "cmd_list", "cmd_get", "logs", "kill", "notices", "ack", "status", "unknown"] {
+            assert_eq!(of_op(op), None, "{op}");
+        }
+    }
+}

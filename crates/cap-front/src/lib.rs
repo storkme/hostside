@@ -1,0 +1,1932 @@
+//! `sb-cap-front`: per-guest outbound capability front (`R-9`, `P-12`).
+//!
+//! Serves `fd 3` (`v.sock_1081`), unwraps framed guest tunnels
+//! (`sb_frame::ty::TUNNEL_DATA`/`FIN`/`RST`), parses and bounds HTTP/1.1
+//! (`max_headers = 64`, `max_buf_size = 16 KiB`, `header_read_timeout = 30 s`,
+//! `BODY_MAX = 16 MiB`, `REQ_TIMEOUT = 300 s`), strips every guest-supplied
+//! `Capability-*` header, and forwards each request over a fresh Unix socket
+//! connection to `--front` so `SO_PEERCRED.uid` is checked on every call.
+//!
+//! Logs and counters are transport-level only (`G-9`): never capability names,
+//! request paths, headers, or bodies.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::net::UnixListener as StdUnixListener;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use bytes::Bytes;
+use http_body_util::combinators::BoxBody;
+use http_body_util::{BodyExt, Empty, Full};
+use hyper::body::{Body, Frame, Incoming, SizeHint};
+use hyper::service::service_fn;
+use hyper::{Request, Response, StatusCode, Uri};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use sb_frame::ty;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinHandle;
+
+/// Maximum concurrent framed guest tunnels accepted on `fd 3`.
+pub const CONNECTIONS: usize = 64;
+/// Maximum concurrent upstream HTTP requests in flight per guest.
+pub const INFLIGHT_MAX: usize = 16;
+/// Maximum HTTP/1.1 headers accepted per request.
+pub const HEADERS_MAX: usize = 64;
+/// Maximum HTTP/1.1 header buffer size (16 KiB).
+pub const HEADER_BUF_MAX: usize = 16 * 1024;
+/// Timeout for reading an HTTP/1.1 request head.
+pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum HTTP request body size (16 MiB).
+pub const BODY_MAX: usize = 16 << 20;
+/// Maximum wall-clock duration of one capability HTTP request (head + body).
+pub const REQ_TIMEOUT: Duration = Duration::from_secs(300);
+/// Connect timeout to `--front`.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Write-idle timeout when writing response frames to the guest tunnel.
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Linger timeout waiting for the guest to close or send `TUNNEL_FIN`/`TUNNEL_RST`.
+pub const LINGER_TIMEOUT: Duration = Duration::from_secs(30);
+
+const FRAME_HEADER: usize = 5;
+const DATA_FRAME_MAX: usize = sb_frame::DATA_MAX + 1;
+const RST_FRAME: [u8; FRAME_HEADER] = [0, 0, 0, 1, ty::TUNNEL_RST];
+const FIN_FRAME: [u8; FRAME_HEADER] = [0, 0, 0, 1, ty::TUNNEL_FIN];
+
+/// Transport-level counters returned by `counters` and `shutdown` (`G-9`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Counters {
+    pub tunnels_open: u64,
+    pub requests: u64,
+    pub egress_bytes: u64,
+    pub ingress_bytes: u64,
+    pub bad_frame: u64,
+    pub bad_http: u64,
+    pub upstream_err: u64,
+}
+
+#[derive(Default)]
+struct Counts {
+    tunnels_open: AtomicU64,
+    requests: AtomicU64,
+    egress_bytes: AtomicU64,
+    ingress_bytes: AtomicU64,
+    bad_frame: AtomicU64,
+    bad_http: AtomicU64,
+    upstream_err: AtomicU64,
+}
+
+impl Counts {
+    fn snapshot(&self) -> Counters {
+        Counters {
+            tunnels_open: self.tunnels_open.load(Ordering::Relaxed),
+            requests: self.requests.load(Ordering::Relaxed),
+            egress_bytes: self.egress_bytes.load(Ordering::Relaxed),
+            ingress_bytes: self.ingress_bytes.load(Ordering::Relaxed),
+            bad_frame: self.bad_frame.load(Ordering::Relaxed),
+            bad_http: self.bad_http.load(Ordering::Relaxed),
+            upstream_err: self.upstream_err.load(Ordering::Relaxed),
+        }
+    }
+}
+
+struct TunnelHandle {
+    stop_tx: watch::Sender<bool>,
+    done: watch::Sender<bool>,
+}
+
+struct Shared {
+    front: PathBuf,
+    counts: Arc<Counts>,
+    cap: Arc<Semaphore>,
+    inflight: Arc<Semaphore>,
+    tunnels: Mutex<TunnelTable>,
+    stopping: AtomicBool,
+    stop_tx: watch::Sender<bool>,
+    stop_rx: watch::Receiver<bool>,
+}
+
+struct TunnelTable {
+    next_id: u64,
+    live: HashMap<u64, Arc<TunnelHandle>>,
+}
+
+impl Shared {
+    fn new(front: PathBuf) -> Arc<Self> {
+        let (stop_tx, stop_rx) = watch::channel(false);
+        Arc::new(Shared {
+            front,
+            counts: Arc::new(Counts::default()),
+            cap: Arc::new(Semaphore::new(CONNECTIONS)),
+            inflight: Arc::new(Semaphore::new(INFLIGHT_MAX)),
+            tunnels: Mutex::new(TunnelTable { next_id: 0, live: HashMap::new() }),
+            stopping: AtomicBool::new(false),
+            stop_tx,
+            stop_rx,
+        })
+    }
+
+    fn register(&self) -> Option<(u64, Arc<TunnelHandle>)> {
+        let mut table = self.tunnels.lock().unwrap();
+        if self.stopping.load(Ordering::SeqCst) {
+            return None;
+        }
+        let id = table.next_id;
+        table.next_id += 1;
+        let (stop_tx, _) = watch::channel(false);
+        let (done, _) = watch::channel(false);
+        let handle = Arc::new(TunnelHandle { stop_tx, done });
+        table.live.insert(id, Arc::clone(&handle));
+        Some((id, handle))
+    }
+
+    fn unregister(&self, id: u64, handle: &TunnelHandle) {
+        handle.done.send_replace(true);
+        self.tunnels.lock().unwrap().live.remove(&id);
+    }
+
+    async fn abort_all(&self) {
+        let handles: Vec<Arc<TunnelHandle>> = {
+            let table = self.tunnels.lock().unwrap();
+            table.live.values().cloned().collect()
+        };
+        for h in &handles {
+            h.stop_tx.send_replace(true);
+        }
+        let mut set = tokio::task::JoinSet::new();
+        for h in handles {
+            let mut rx = h.done.subscribe();
+            set.spawn(async move {
+                let _ = rx.wait_for(|d| *d).await;
+            });
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            while set.join_next().await.is_some() {}
+        })
+        .await;
+    }
+}
+
+/// Running `sb-cap-front` instance serving a listener socket.
+pub struct CapFront {
+    shared: Arc<Shared>,
+    accept_task: JoinHandle<()>,
+}
+
+impl CapFront {
+    /// Starts serving `listener` (`fd 3` in production) forwarding requests to `front`.
+    pub fn from_listener(listener: StdUnixListener, front: PathBuf) -> io::Result<Self> {
+        listener.set_nonblocking(true)?;
+        let listener = UnixListener::from_std(listener)?;
+        let shared = Shared::new(front);
+        let s2 = Arc::clone(&shared);
+        let accept_task = tokio::spawn(accept_loop(listener, s2));
+        Ok(CapFront { shared, accept_task })
+    }
+
+    /// Aborts all active guest tunnels (`TUNNEL_RST`) and cancels in-flight upstream requests.
+    pub async fn revoke(&self) {
+        self.shared.abort_all().await;
+        tracing::info!("revoked");
+    }
+
+    pub fn counters(&self) -> Counters {
+        self.shared.counts.snapshot()
+    }
+
+    /// Shuts down the accept loop and aborts all active tunnels.
+    pub async fn shutdown(self) {
+        self.shared.stopping.store(true, Ordering::SeqCst);
+        self.shared.stop_tx.send_replace(true);
+        let _ = self.accept_task.await;
+        self.shared.abort_all().await;
+        tracing::info!("shutdown");
+    }
+}
+
+async fn accept_loop(listener: UnixListener, shared: Arc<Shared>) {
+    let mut stop = shared.stop_rx.clone();
+    loop {
+        if *stop.borrow() {
+            return;
+        }
+        let accepted = tokio::select! {
+            _ = stop.changed() => return,
+            r = listener.accept() => r,
+        };
+        let (stream, _) = match accepted {
+            Ok(x) => x,
+            Err(e) => {
+                tracing::warn!(error = %e, "accept");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                continue;
+            }
+        };
+        let Ok(permit) = shared.cap.clone().try_acquire_owned() else {
+            tracing::info!("cap");
+            drop(stream);
+            continue;
+        };
+        let Some((id, handle)) = shared.register() else {
+            drop(stream);
+            continue;
+        };
+        let open_guard = OpenGuard::new(Arc::clone(&shared.counts));
+        let s = Arc::clone(&shared);
+        tokio::spawn(async move {
+            let _permit = permit;
+            let _unregister_guard = UnregisterGuard {
+                shared: Arc::clone(&s),
+                id,
+                handle: Arc::clone(&handle),
+            };
+            let _open_guard = open_guard;
+            run_tunnel(stream, &s, &handle).await;
+        });
+    }
+}
+
+struct UnregisterGuard {
+    shared: Arc<Shared>,
+    id: u64,
+    handle: Arc<TunnelHandle>,
+}
+
+impl Drop for UnregisterGuard {
+    fn drop(&mut self) {
+        self.shared.unregister(self.id, &self.handle);
+    }
+}
+
+struct OpenGuard(Arc<Counts>);
+
+impl OpenGuard {
+    fn new(counts: Arc<Counts>) -> Self {
+        counts.tunnels_open.fetch_add(1, Ordering::Relaxed);
+        Self(counts)
+    }
+}
+
+impl Drop for OpenGuard {
+    fn drop(&mut self) {
+        self.0.tunnels_open.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+struct FrameWriter {
+    stream: UnixStream,
+    mid_frame: bool,
+}
+
+impl FrameWriter {
+    fn new(stream: UnixStream) -> Self {
+        Self { stream, mid_frame: false }
+    }
+
+    async fn write_frame(&mut self, buf: &[u8]) -> io::Result<()> {
+        let mut written = 0;
+        while written < buf.len() {
+            let n = self.stream.write(&buf[written..]).await?;
+            if n == 0 {
+                return Err(io::Error::new(io::ErrorKind::WriteZero, "write zero"));
+            }
+            written += n;
+            if written < buf.len() {
+                self.mid_frame = true;
+            }
+        }
+        self.mid_frame = false;
+        Ok(())
+    }
+}
+
+async fn run_tunnel(guest: UnixStream, shared: &Arc<Shared>, handle: &Arc<TunnelHandle>) {
+    let Ok(guest_r) = dup_unix(&guest) else {
+        let _ = guest.try_write(&RST_FRAME);
+        return;
+    };
+    let guest_w = Arc::new(tokio::sync::Mutex::new(FrameWriter::new(guest)));
+    let (bridge_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (bridge_r, bridge_w) = tokio::io::split(bridge_io);
+
+    let (down_stop_tx, down_stop_rx) = watch::channel(false);
+    let mut up: Option<UpFut> = Some(Box::pin(uplink(guest_r, bridge_w, Arc::clone(&shared.counts))));
+    let mut down: Option<DownFut> = Some(Box::pin(downlink(
+        bridge_r,
+        Arc::clone(&guest_w),
+        Arc::clone(&shared.counts),
+        down_stop_rx,
+    )));
+
+    let svc_shared = Arc::clone(shared);
+    let svc_handle = Arc::clone(handle);
+    let service = service_fn(move |req| {
+        let s = Arc::clone(&svc_shared);
+        let h = Arc::clone(&svc_handle);
+        async move { Ok::<_, std::convert::Infallible>(handle_http(req, s, h).await) }
+    });
+
+    let mut http_fut: Option<HttpFut> = Some(Box::pin(async move {
+        hyper::server::conn::http1::Builder::new()
+            .half_close(true)
+            .max_headers(HEADERS_MAX)
+            .max_buf_size(HEADER_BUF_MAX)
+            .timer(TokioTimer::new())
+            .header_read_timeout(HEADER_READ_TIMEOUT)
+            .serve_connection(TokioIo::new(server_io), service)
+            .await
+    }));
+
+    let mut stop_rx = handle.stop_tx.subscribe();
+    let mut stop = Box::pin(async move {
+        let _ = stop_rx.wait_for(|v| *v).await;
+    });
+    let mut linger: Option<Pin<Box<tokio::time::Sleep>>> = None;
+    let mut guest_fin = false;
+    let mut bad_frame = false;
+    let mut guest_rst = false;
+    let mut stopped = false;
+    let mut http_err = false;
+
+    loop {
+        if down.is_none() && (guest_fin || http_fut.is_none()) && up.is_none() {
+            break;
+        }
+        if down.is_none() && http_fut.is_none() && linger.is_none() {
+            linger = Some(Box::pin(tokio::time::sleep(LINGER_TIMEOUT)));
+        }
+        let next = PollTunnel {
+            stop: &mut stop,
+            up: up.as_mut(),
+            down: down.as_mut(),
+            http: http_fut.as_mut(),
+            linger: linger.as_mut(),
+        }
+        .await;
+        match next {
+            TunnelNext::Stop => {
+                stopped = true;
+                break;
+            }
+            TunnelNext::Linger => {
+                break;
+            }
+            TunnelNext::Http(res) => {
+                http_fut = None;
+                if let Err(e) = res {
+                    tracing::warn!(error = %e, "hyper server error");
+                    if e.is_parse() || e.is_parse_too_large() || e.is_timeout() || e.is_incomplete_message() {
+                        http_err = true;
+                    }
+                }
+                if down.is_none() && up.is_none() {
+                    break;
+                }
+            }
+            TunnelNext::Up((end, reader)) => match end {
+                UpEnd::FinSent => {
+                    guest_fin = true;
+                    up = Some(Box::pin(watch_guest_eof(reader)));
+                    if down.is_none() && http_fut.is_none() {
+                        break;
+                    }
+                }
+                UpEnd::Closed => {
+                    up = None;
+                    if down.is_none() && http_fut.is_none() {
+                        break;
+                    }
+                    if !guest_fin && http_fut.is_some() {
+                        // Guest dropped without FIN while HTTP was in progress.
+                        break;
+                    }
+                }
+                UpEnd::Rst => {
+                    guest_rst = true;
+                    break;
+                }
+                UpEnd::BadFrame => {
+                    bad_frame = true;
+                    break;
+                }
+                UpEnd::BridgeClosed => {
+                    up = Some(Box::pin(drain_guest_frames(reader)));
+                    if down.is_none() && http_fut.is_none() {
+                        break;
+                    }
+                }
+            },
+            TunnelNext::Down(end) => {
+                down = None;
+                match end {
+                    DownEnd::FinSent => {
+                        if guest_fin || up.is_none() {
+                            break;
+                        }
+                    }
+                    DownEnd::Error => {
+                        bad_frame = false;
+                        stopped = true;
+                        break;
+                    }
+                    DownEnd::Stopped => {
+                        stopped = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    drop(http_fut);
+    drop(up);
+    if bad_frame || stopped {
+        down_stop_tx.send_replace(true);
+        if let Some(d) = down.take() {
+            let _ = tokio::time::timeout(Duration::from_millis(200), d).await;
+        }
+    } else {
+        drop(down);
+    }
+
+    if bad_frame {
+        shared.counts.bad_frame.fetch_add(1, Ordering::Relaxed);
+        tracing::info!("bad_frame");
+    } else if http_err && !guest_rst && !stopped {
+        shared.counts.bad_http.fetch_add(1, Ordering::Relaxed);
+        tracing::info!("bad_http");
+    }
+    if bad_frame || stopped {
+        let mut w = guest_w.lock().await;
+        if !w.mid_frame {
+            let _ = tokio::time::timeout(Duration::from_millis(200), w.write_frame(&RST_FRAME)).await;
+        }
+    }
+    drop(guest_w);
+}
+
+type UpFut = Pin<Box<dyn Future<Output = (UpEnd, UnixStream)> + Send>>;
+type DownFut = Pin<Box<dyn Future<Output = DownEnd> + Send>>;
+type HttpFut = Pin<Box<dyn Future<Output = Result<(), hyper::Error>> + Send>>;
+
+enum UpEnd {
+    FinSent,
+    Closed,
+    Rst,
+    BadFrame,
+    BridgeClosed,
+}
+
+enum DownEnd {
+    FinSent,
+    Error,
+    Stopped,
+}
+
+enum TunnelNext {
+    Stop,
+    Linger,
+    Up((UpEnd, UnixStream)),
+    Down(DownEnd),
+    Http(Result<(), hyper::Error>),
+}
+
+struct PollTunnel<'a, S: Future<Output = ()>> {
+    stop: &'a mut Pin<Box<S>>,
+    up: Option<&'a mut UpFut>,
+    down: Option<&'a mut DownFut>,
+    http: Option<&'a mut HttpFut>,
+    linger: Option<&'a mut Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<S: Future<Output = ()>> Future for PollTunnel<'_, S> {
+    type Output = TunnelNext;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<TunnelNext> {
+        let this = self.get_mut();
+        if this.stop.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(TunnelNext::Stop);
+        }
+        if let Some(http) = this.http.as_mut() {
+            if let Poll::Ready(res) = http.as_mut().poll(cx) {
+                return Poll::Ready(TunnelNext::Http(res));
+            }
+        }
+        if let Some(up) = this.up.as_mut() {
+            if let Poll::Ready(x) = up.as_mut().poll(cx) {
+                return Poll::Ready(TunnelNext::Up(x));
+            }
+        }
+        if let Some(down) = this.down.as_mut() {
+            if let Poll::Ready(x) = down.as_mut().poll(cx) {
+                return Poll::Ready(TunnelNext::Down(x));
+            }
+        }
+        if let Some(linger) = this.linger.as_mut() {
+            if linger.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(TunnelNext::Linger);
+            }
+        }
+        Poll::Pending
+    }
+}
+
+enum GotFrame {
+    Data(usize),
+    Fin,
+    Rst,
+}
+
+async fn read_tunnel_frame(guest: &mut UnixStream, buf: &mut [u8]) -> Result<Option<GotFrame>, ()> {
+    let mut read = 0;
+    while read < FRAME_HEADER {
+        match guest.read(&mut buf[read..FRAME_HEADER]).await {
+            Ok(0) => {
+                return if read == 0 { Ok(None) } else { Err(()) };
+            }
+            Ok(n) => read += n,
+            Err(_) => return Err(()),
+        }
+    }
+    let head: [u8; 4] = buf[..4].try_into().expect("4 header bytes");
+    let len = sb_frame::length(head).map_err(|_| ())?;
+    if len > DATA_FRAME_MAX {
+        return Err(());
+    }
+    let frame_ty = buf[4];
+    match frame_ty {
+        ty::TUNNEL_DATA => {
+            let n = len - 1;
+            if guest.read_exact(&mut buf[..n]).await.is_err() {
+                return Err(());
+            }
+            Ok(Some(GotFrame::Data(n)))
+        }
+        ty::TUNNEL_FIN if len == 1 => Ok(Some(GotFrame::Fin)),
+        ty::TUNNEL_RST if len == 1 => Ok(Some(GotFrame::Rst)),
+        _ => Err(()),
+    }
+}
+
+async fn uplink(
+    mut guest: UnixStream,
+    mut bridge_w: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    counts: Arc<Counts>,
+) -> (UpEnd, UnixStream) {
+    let mut buf = vec![0u8; sb_frame::DATA_MAX];
+    loop {
+        match read_tunnel_frame(&mut guest, &mut buf).await {
+            Ok(None) => return (UpEnd::Closed, guest),
+            Err(()) => return (UpEnd::BadFrame, guest),
+            Ok(Some(GotFrame::Fin)) => {
+                let _ = bridge_w.shutdown().await;
+                return (UpEnd::FinSent, guest);
+            }
+            Ok(Some(GotFrame::Rst)) => return (UpEnd::Rst, guest),
+            Ok(Some(GotFrame::Data(n))) => {
+                counts.egress_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                if bridge_w.write_all(&buf[..n]).await.is_err() {
+                    return (UpEnd::BridgeClosed, guest);
+                }
+            }
+        }
+    }
+}
+
+/// Drains valid `TUNNEL_DATA` frames sent by a guest after `hyper` already closed
+/// `server_io` (for example on an early `413`/`4xx` response to a `> 64 KiB` upload),
+/// so `downlink` can finish delivering the error response without tripping `BadFrame`.
+async fn drain_guest_frames(mut guest: UnixStream) -> (UpEnd, UnixStream) {
+    let mut buf = vec![0u8; sb_frame::DATA_MAX];
+    loop {
+        match read_tunnel_frame(&mut guest, &mut buf).await {
+            Ok(None) => return (UpEnd::Closed, guest),
+            Err(()) => return (UpEnd::BadFrame, guest),
+            Ok(Some(GotFrame::Fin)) => return (UpEnd::FinSent, guest),
+            Ok(Some(GotFrame::Rst)) => return (UpEnd::Rst, guest),
+            Ok(Some(GotFrame::Data(_))) => {}
+        }
+    }
+}
+
+async fn watch_guest_eof(guest: UnixStream) -> (UpEnd, UnixStream) {
+    watch_guest_eof_with(guest, None).await
+}
+
+async fn watch_guest_eof_with(mut guest: UnixStream, linger: Option<Duration>) -> (UpEnd, UnixStream) {
+    let mut hdr = [0u8; FRAME_HEADER];
+    let mut read = 0;
+    let read_hdr = async {
+        while read < FRAME_HEADER {
+            match guest.read(&mut hdr[read..]).await {
+                Ok(0) => return if read == 0 { Ok(None) } else { Err(()) },
+                Ok(n) => read += n,
+                Err(_) => return Err(()),
+            }
+        }
+        Ok(Some(hdr))
+    };
+    let res = match linger {
+        Some(limit) => tokio::time::timeout(limit, read_hdr).await,
+        None => Ok(read_hdr.await),
+    };
+    match res {
+        Ok(Ok(None)) | Err(_) => (UpEnd::Closed, guest),
+        Ok(Ok(Some(h))) if h == RST_FRAME => (UpEnd::Rst, guest),
+        Ok(Ok(Some(_))) | Ok(Err(())) => (UpEnd::BadFrame, guest),
+    }
+}
+
+async fn downlink(
+    bridge_r: tokio::io::ReadHalf<tokio::io::DuplexStream>,
+    guest_w: Arc<tokio::sync::Mutex<FrameWriter>>,
+    counts: Arc<Counts>,
+    stop_rx: watch::Receiver<bool>,
+) -> DownEnd {
+    downlink_with(bridge_r, guest_w, counts, stop_rx, WRITE_TIMEOUT).await
+}
+
+async fn downlink_with(
+    mut bridge_r: tokio::io::ReadHalf<tokio::io::DuplexStream>,
+    guest_w: Arc<tokio::sync::Mutex<FrameWriter>>,
+    counts: Arc<Counts>,
+    mut stop_rx: watch::Receiver<bool>,
+    write_timeout: Duration,
+) -> DownEnd {
+    let mut buf = vec![0u8; FRAME_HEADER + sb_frame::DATA_MAX];
+    loop {
+        let read_res = tokio::select! {
+            biased;
+            _ = stop_rx.wait_for(|v| *v) => return DownEnd::Stopped,
+            r = bridge_r.read(&mut buf[FRAME_HEADER..]) => r,
+        };
+        match read_res {
+            Ok(0) => {
+                if *stop_rx.borrow() {
+                    return DownEnd::Stopped;
+                }
+                let mut w = guest_w.lock().await;
+                return match tokio::time::timeout(write_timeout, w.write_frame(&FIN_FRAME)).await {
+                    Ok(Ok(())) => DownEnd::FinSent,
+                    Ok(Err(_)) | Err(_) => DownEnd::Error,
+                };
+            }
+            Ok(n) => {
+                if *stop_rx.borrow() {
+                    return DownEnd::Stopped;
+                }
+                buf[..4].copy_from_slice(&sb_frame::head(n + 1));
+                buf[4] = ty::TUNNEL_DATA;
+                let mut w = guest_w.lock().await;
+                match tokio::time::timeout(write_timeout, w.write_frame(&buf[..FRAME_HEADER + n])).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) | Err(_) => return DownEnd::Error,
+                }
+                counts.ingress_bytes.fetch_add(n as u64, Ordering::Relaxed);
+            }
+            Err(_) => return DownEnd::Error,
+        }
+    }
+}
+
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+async fn handle_http(
+    req: Request<Incoming>,
+    shared: Arc<Shared>,
+    tunnel: Arc<TunnelHandle>,
+) -> Response<BoxBody<Bytes, BoxError>> {
+    shared.counts.requests.fetch_add(1, Ordering::Relaxed);
+
+    for val in req.headers().get_all(hyper::header::CONTENT_LENGTH) {
+        if let Some(cl) = val
+            .to_str()
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+        {
+            if cl > BODY_MAX as u64 {
+                shared.counts.bad_http.fetch_add(1, Ordering::Relaxed);
+                return text_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
+            }
+        }
+    }
+
+    let deadline = tokio::time::Instant::now() + REQ_TIMEOUT;
+    let fut = forward_request(req, Arc::clone(&shared), Arc::clone(&tunnel), deadline);
+    match tokio::time::timeout_at(deadline, fut).await {
+        Ok(resp) => resp,
+        Err(_) => {
+            shared.counts.upstream_err.fetch_add(1, Ordering::Relaxed);
+            tracing::info!("upstream_timeout");
+            text_response(StatusCode::GATEWAY_TIMEOUT, "capability request timed out")
+        }
+    }
+}
+
+struct AbortOnDrop(JoinHandle<()>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn is_close_delimited(resp: &Response<Incoming>, is_head: bool) -> bool {
+    if resp.version() == hyper::Version::HTTP_10 {
+        return true;
+    }
+    let status = resp.status();
+    if is_head
+        || status.is_informational()
+        || status == StatusCode::NO_CONTENT
+        || status == StatusCode::NOT_MODIFIED
+    {
+        return false;
+    }
+    let has_cl = resp.headers().contains_key(hyper::header::CONTENT_LENGTH);
+    let has_chunked = resp
+        .headers()
+        .get_all(hyper::header::TRANSFER_ENCODING)
+        .iter()
+        .any(|v| {
+            v.to_str()
+                .map(|s| s.split(',').any(|t| t.trim().eq_ignore_ascii_case("chunked")))
+                .unwrap_or(false)
+        });
+    !has_cl && !has_chunked
+}
+
+async fn forward_request(
+    req: Request<Incoming>,
+    shared: Arc<Shared>,
+    tunnel: Arc<TunnelHandle>,
+    deadline: tokio::time::Instant,
+) -> Response<BoxBody<Bytes, BoxError>> {
+    let permit = match shared.inflight.clone().acquire_owned().await {
+        Ok(p) => p,
+        Err(_) => {
+            shared.counts.upstream_err.fetch_add(1, Ordering::Relaxed);
+            return text_response(StatusCode::SERVICE_UNAVAILABLE, "shutting down");
+        }
+    };
+
+    let mut stop_rx = tunnel.stop_tx.subscribe();
+    if *stop_rx.borrow() {
+        return text_response(StatusCode::SERVICE_UNAVAILABLE, "revoked");
+    }
+
+    let upstream = match tokio::select! {
+        _ = stop_rx.wait_for(|v| *v) => return text_response(StatusCode::SERVICE_UNAVAILABLE, "revoked"),
+        r = tokio::time::timeout(CONNECT_TIMEOUT, UnixStream::connect(&shared.front)) => r,
+    } {
+        Ok(Ok(s)) => s,
+        Ok(Err(_)) | Err(_) => {
+            shared.counts.upstream_err.fetch_add(1, Ordering::Relaxed);
+            tracing::info!("upstream_connect");
+            return text_response(StatusCode::BAD_GATEWAY, "capability front unreachable");
+        }
+    };
+
+    let (mut sender, conn) = match hyper::client::conn::http1::handshake(TokioIo::new(upstream)).await {
+        Ok(x) => x,
+        Err(_) => {
+            shared.counts.upstream_err.fetch_add(1, Ordering::Relaxed);
+            tracing::info!("upstream_handshake");
+            return text_response(StatusCode::BAD_GATEWAY, "capability upstream handshake failed");
+        }
+    };
+    let conn_guard = AbortOnDrop(tokio::spawn(async move {
+        let _ = conn.await;
+    }));
+
+    let is_head = req.method() == hyper::Method::HEAD;
+    let exceeded = Arc::new(AtomicBool::new(false));
+    let out_req = sanitize_request(req, Arc::clone(&exceeded));
+
+    let resp = tokio::select! {
+        _ = stop_rx.wait_for(|v| *v) => {
+            return text_response(StatusCode::SERVICE_UNAVAILABLE, "revoked");
+        }
+        r = sender.send_request(out_req) => r,
+    };
+
+    let body_stop_rx = tunnel.stop_tx.subscribe();
+    match resp {
+        Ok(r) => {
+            if is_close_delimited(&r, is_head) {
+                shared.counts.upstream_err.fetch_add(1, Ordering::Relaxed);
+                tracing::info!("upstream_close_delimited");
+                return text_response(
+                    StatusCode::BAD_GATEWAY,
+                    "capability upstream close-delimited response",
+                );
+            }
+            r.map(|inner| {
+                GuardedBody::new(
+                    inner,
+                    conn_guard,
+                    permit,
+                    body_stop_rx,
+                    deadline,
+                    Arc::clone(&shared.counts),
+                )
+                .boxed()
+            })
+        }
+        Err(_) => {
+            if exceeded.load(Ordering::SeqCst) {
+                shared.counts.bad_http.fetch_add(1, Ordering::Relaxed);
+                tracing::info!("bad_http");
+                text_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large")
+            } else {
+                shared.counts.upstream_err.fetch_add(1, Ordering::Relaxed);
+                tracing::info!("upstream_err");
+                text_response(StatusCode::BAD_GATEWAY, "capability upstream error")
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ExchangeTimeout;
+
+impl std::fmt::Display for ExchangeTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("capability request timed out")
+    }
+}
+
+impl std::error::Error for ExchangeTimeout {}
+
+/// Response body wrapper that keeps the upstream HTTP/1.1 connection task and the
+/// concurrency semaphore permit alive until the full streaming body finishes or is
+/// dropped, enforces the whole-exchange deadline, and checks `stop_rx` on every frame
+/// poll so `revoke` aborts streaming responses cleanly (`run_tunnel` wakes concurrently
+/// on `stop_tx` and drops `http_fut`).
+struct GuardedBody {
+    inner: Incoming,
+    _conn_guard: AbortOnDrop,
+    _permit: OwnedSemaphorePermit,
+    stop_rx: watch::Receiver<bool>,
+    deadline_sleep: Pin<Box<tokio::time::Sleep>>,
+    counts: Arc<Counts>,
+    timed_out: bool,
+}
+
+impl GuardedBody {
+    fn new(
+        inner: Incoming,
+        conn_guard: AbortOnDrop,
+        permit: OwnedSemaphorePermit,
+        stop_rx: watch::Receiver<bool>,
+        deadline: tokio::time::Instant,
+        counts: Arc<Counts>,
+    ) -> Self {
+        Self {
+            inner,
+            _conn_guard: conn_guard,
+            _permit: permit,
+            stop_rx,
+            deadline_sleep: Box::pin(tokio::time::sleep_until(deadline)),
+            counts,
+            timed_out: false,
+        }
+    }
+}
+
+impl Body for GuardedBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        if *self.stop_rx.borrow() {
+            return Poll::Pending;
+        }
+        if self.deadline_sleep.as_mut().poll(cx).is_ready() {
+            if !self.timed_out {
+                self.timed_out = true;
+                self.counts.upstream_err.fetch_add(1, Ordering::Relaxed);
+                tracing::info!("upstream_timeout");
+            }
+            return Poll::Ready(Some(Err(Box::new(ExchangeTimeout))));
+        }
+        match Pin::new(&mut self.inner).poll_frame(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Ready(Some(Ok(frame))) => Poll::Ready(Some(Ok(frame))),
+            Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(Box::new(e)))),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+/// Strips every guest-supplied `Capability-*` header (case-insensitive) and hop-by-hop headers
+/// (including comma-separated tokens named in any `Connection` header, never stripping `host`),
+/// normalizes the request URI to origin-form, and wraps the body in [`LimitedBody`].
+fn sanitize_request(
+    req: Request<Incoming>,
+    exceeded: Arc<AtomicBool>,
+) -> Request<LimitedBody<Incoming>> {
+    let (mut parts, body) = req.into_parts();
+    let had_host = parts.headers.contains_key(hyper::header::HOST);
+    let authority_host = parts.uri.authority().map(|a| a.to_string());
+
+    let pq = parts
+        .uri
+        .path_and_query()
+        .map(|x| x.as_str())
+        .unwrap_or("/");
+    if let Ok(origin) = Uri::builder().path_and_query(pq).build() {
+        parts.uri = origin;
+    }
+
+    let mut conn_tokens: Vec<String> = Vec::new();
+    for val in parts.headers.get_all(hyper::header::CONNECTION) {
+        if let Ok(s) = val.to_str() {
+            for tok in s.split(',') {
+                let t = tok.trim().to_ascii_lowercase();
+                if !t.is_empty() && t != "host" {
+                    conn_tokens.push(t);
+                }
+            }
+        }
+    }
+
+    let to_remove: Vec<hyper::header::HeaderName> = parts
+        .headers
+        .keys()
+        .filter(|name| {
+            let s = name.as_str();
+            let normalized = s.to_ascii_lowercase().replace('_', "-");
+            normalized.starts_with("capability-")
+                || matches!(
+                    s,
+                    "connection"
+                        | "proxy-connection"
+                        | "proxy-authorization"
+                        | "keep-alive"
+                        | "te"
+                        | "trailer"
+                        | "transfer-encoding"
+                        | "upgrade"
+                )
+                || conn_tokens.iter().any(|t| t == s)
+        })
+        .cloned()
+        .collect();
+    for name in to_remove {
+        parts.headers.remove(&name);
+    }
+
+    if !had_host {
+        if let Some(auth) = authority_host {
+            if let Ok(hv) = hyper::header::HeaderValue::from_str(&auth) {
+                parts.headers.insert(hyper::header::HOST, hv);
+            }
+        }
+    }
+
+    Request::from_parts(parts, LimitedBody::new(body, BODY_MAX, exceeded))
+}
+
+fn text_response(status: StatusCode, msg: &'static str) -> Response<BoxBody<Bytes, BoxError>> {
+    let mut resp = Response::new(
+        Full::new(Bytes::from_static(msg.as_bytes()))
+            .map_err(|never| match never {})
+            .boxed(),
+    );
+    *resp.status_mut() = status;
+    resp
+}
+
+#[allow(dead_code)]
+fn empty_response(status: StatusCode) -> Response<BoxBody<Bytes, BoxError>> {
+    let mut resp = Response::new(
+        Empty::<Bytes>::new()
+            .map_err(|never| match never {})
+            .boxed(),
+    );
+    *resp.status_mut() = status;
+    resp
+}
+
+#[derive(Debug)]
+struct BodyLimitExceeded;
+
+impl std::fmt::Display for BodyLimitExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("request body exceeds limit")
+    }
+}
+
+impl std::error::Error for BodyLimitExceeded {}
+
+struct LimitedBody<B> {
+    inner: B,
+    remaining: usize,
+    exceeded: Arc<AtomicBool>,
+}
+
+impl<B> LimitedBody<B> {
+    fn new(inner: B, limit: usize, exceeded: Arc<AtomicBool>) -> Self {
+        Self { inner, remaining: limit, exceeded }
+    }
+}
+
+impl<B> Body for LimitedBody<B>
+where
+    B: Body<Data = Bytes> + Unpin,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    type Data = Bytes;
+    type Error = Box<dyn std::error::Error + Send + Sync>;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match Pin::new(&mut self.inner).poll_frame(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(e.into()))),
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref() {
+                    if data.len() > self.remaining {
+                        self.exceeded.store(true, Ordering::SeqCst);
+                        return Poll::Ready(Some(Err(Box::new(BodyLimitExceeded))));
+                    }
+                    self.remaining -= data.len();
+                }
+                Poll::Ready(Some(Ok(frame)))
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+fn dup_unix(s: &UnixStream) -> io::Result<UnixStream> {
+    let fd = unsafe { libc::dup(s.as_raw_fd()) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let std_stream = unsafe { std::os::unix::net::UnixStream::from(OwnedFd::from_raw_fd(fd)) };
+    std_stream.set_nonblocking(true)?;
+    UnixStream::from_std(std_stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    use hyper::body::Incoming;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::Notify;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "sb-cap-front-{name}-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    async fn write_frame(s: &mut UnixStream, frame_ty: u8, payload: &[u8]) {
+        let len = payload.len() + 1;
+        s.write_all(&sb_frame::head(len)).await.unwrap();
+        s.write_all(&[frame_ty]).await.unwrap();
+        s.write_all(payload).await.unwrap();
+    }
+
+    async fn read_frame(s: &mut UnixStream) -> Option<(u8, Vec<u8>)> {
+        let mut head = [0u8; 5];
+        if s.read_exact(&mut head).await.is_err() {
+            return None;
+        }
+        let len = sb_frame::length(head[..4].try_into().unwrap()).unwrap();
+        let mut payload = vec![0u8; len - 1];
+        s.read_exact(&mut payload).await.unwrap();
+        Some((head[4], payload))
+    }
+
+    async fn read_all_frames(s: &mut UnixStream) -> (Vec<u8>, bool) {
+        let mut out = Vec::new();
+        let mut got_fin = false;
+        while let Some((t, p)) = read_frame(s).await {
+            match t {
+                ty::TUNNEL_DATA => out.extend_from_slice(&p),
+                ty::TUNNEL_FIN => {
+                    assert!(p.is_empty());
+                    got_fin = true;
+                    break;
+                }
+                ty::TUNNEL_RST => panic!("unexpected TUNNEL_RST"),
+                other => panic!("unexpected frame {other}"),
+            }
+        }
+        (out, got_fin)
+    }
+
+    type SeenHeaders = Arc<Mutex<Vec<Vec<(String, String)>>>>;
+
+    async fn spawn_echo_front(
+        sock_path: PathBuf,
+        seen_headers: SeenHeaders,
+    ) -> JoinHandle<()> {
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let seen = Arc::clone(&seen_headers);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let seen = Arc::clone(&seen);
+                        async move {
+                            let hdrs: Vec<(String, String)> = req
+                                .headers()
+                                .iter()
+                                .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
+                                .collect();
+                            seen.lock().unwrap().push(hdrs);
+                            let method = req.method().as_str().to_string();
+                            let uri = req.uri().to_string();
+                            let body = req.into_body().collect().await.unwrap().to_bytes();
+                            let reply = format!("{method} {uri} len={}", body.len());
+                            Ok::<_, hyper::Error>(Response::new(
+                                Full::new(Bytes::from(reply)),
+                            ))
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn round_trip_get_post_chunked_and_strips_capability_headers() {
+        let dir = temp_dir("roundtrip");
+        let front_sock = dir.join("front.sock");
+        let guest_sock = dir.join("v.sock_1081");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let srv = spawn_echo_front(front_sock.clone(), Arc::clone(&seen)).await;
+
+        let listener = StdUnixListener::bind(&guest_sock).unwrap();
+        let front = CapFront::from_listener(listener, front_sock).unwrap();
+
+        // 1. GET with spoofed Capability-* headers (mixed case), hop-by-hop Connection tokens
+        //    (including `host`, which must be preserved), and Proxy-Authorization + TUNNEL_FIN.
+        let mut g1 = UnixStream::connect(&guest_sock).await.unwrap();
+        let req1 = b"GET /_grants HTTP/1.1\r\nHost: cap\r\nCapability-Principal-Agent: evil\r\ncapability-principal-sandbox: evil-sb\r\nCapability-Foo: bar\r\nConnection: close, x-hop-secret, host\r\nX-Hop-Secret: leak\r\nProxy-Authorization: secret\r\nX-Custom: ok\r\n\r\n";
+        write_frame(&mut g1, ty::TUNNEL_DATA, req1).await;
+        write_frame(&mut g1, ty::TUNNEL_FIN, &[]).await;
+        let (resp1, fin1) = read_all_frames(&mut g1).await;
+        assert!(fin1);
+        let text1 = String::from_utf8(resp1).unwrap();
+        assert!(text1.starts_with("HTTP/1.1 200 OK\r\n"), "{text1}");
+        assert!(text1.ends_with("GET /_grants len=0"), "{text1}");
+
+        // 2. Chunked POST.
+        let mut g2 = UnixStream::connect(&guest_sock).await.unwrap();
+        let req2 = b"POST /call/llm.complete HTTP/1.1\r\nHost: cap\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        write_frame(&mut g2, ty::TUNNEL_DATA, req2).await;
+        write_frame(&mut g2, ty::TUNNEL_FIN, &[]).await;
+        let (resp2, fin2) = read_all_frames(&mut g2).await;
+        assert!(fin2);
+        let text2 = String::from_utf8(resp2).unwrap();
+        assert!(text2.ends_with("POST /call/llm.complete len=11"), "{text2}");
+
+        let hdrs = seen.lock().unwrap().clone();
+        assert_eq!(hdrs.len(), 2);
+        for h in &hdrs[0] {
+            assert!(!h.0.starts_with("capability-"), "leaked capability-* header: {h:?}");
+            assert_ne!(h.0, "x-hop-secret", "leaked Connection hop-by-hop header");
+            assert_ne!(h.0, "proxy-authorization", "leaked Proxy-Authorization header");
+        }
+        assert!(hdrs[0].iter().any(|(k, v)| k == "host" && v == "cap"));
+        assert!(hdrs[0].iter().any(|(k, v)| k == "x-custom" && v == "ok"));
+
+        // tunnels_open returns to 0 once tunnels close (F-3).
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while front.counters().tunnels_open != 0 {
+            assert!(tokio::time::Instant::now() < deadline, "tunnels_open did not return to 0");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let c = front.counters();
+        assert_eq!(c.tunnels_open, 0);
+        assert_eq!(c.requests, 2);
+        assert_eq!(c.bad_frame, 0);
+        assert_eq!(c.bad_http, 0);
+        assert_eq!(c.upstream_err, 0);
+        assert!(c.egress_bytes > 0 && c.ingress_bytes > 0);
+
+        front.shutdown().await;
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn oversized_body_and_bad_http_increment_bad_http() {
+        let dir = temp_dir("oversized");
+        let front_sock = dir.join("front.sock");
+        let guest_sock = dir.join("v.sock_1081");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let srv = spawn_echo_front(front_sock.clone(), seen).await;
+
+        let listener = StdUnixListener::bind(&guest_sock).unwrap();
+        let front = CapFront::from_listener(listener, front_sock).unwrap();
+
+        // 1. Declared Content-Length > BODY_MAX (16 MiB) -> 413, bad_http += 1.
+        let mut g1 = UnixStream::connect(&guest_sock).await.unwrap();
+        let req = format!(
+            "POST /call/x HTTP/1.1\r\nHost: cap\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            BODY_MAX + 1
+        );
+        write_frame(&mut g1, ty::TUNNEL_DATA, req.as_bytes()).await;
+        write_frame(&mut g1, ty::TUNNEL_FIN, &[]).await;
+        let (resp1, _) = read_all_frames(&mut g1).await;
+        let text1 = String::from_utf8(resp1).unwrap();
+        assert!(text1.starts_with("HTTP/1.1 413 "), "{text1}");
+
+        // 2. Chunked body exceeding BODY_MAX -> 413, bad_http += 1.
+        let mut g2 = UnixStream::connect(&guest_sock).await.unwrap();
+        write_frame(
+            &mut g2,
+            ty::TUNNEL_DATA,
+            b"POST /call/x HTTP/1.1\r\nHost: cap\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let chunk = vec![b'a'; 64 * 1024];
+        let chunk_hdr = format!("{:x}\r\n", chunk.len());
+        // Send 257 * 64 KiB (> 16 MiB).
+        for _ in 0..257 {
+            let mut frame_bytes = Vec::with_capacity(chunk_hdr.len() + chunk.len() + 2);
+            frame_bytes.extend_from_slice(chunk_hdr.as_bytes());
+            frame_bytes.extend_from_slice(&chunk);
+            frame_bytes.extend_from_slice(b"\r\n");
+            // Split across <= 64 KiB frames.
+            for part in frame_bytes.chunks(sb_frame::DATA_MAX) {
+                write_frame(&mut g2, ty::TUNNEL_DATA, part).await;
+            }
+        }
+        let mut got_413 = false;
+        while let Some((t, p)) = read_frame(&mut g2).await {
+            if t == ty::TUNNEL_DATA && String::from_utf8_lossy(&p).starts_with("HTTP/1.1 413 ") {
+                got_413 = true;
+            }
+            if t == ty::TUNNEL_FIN || t == ty::TUNNEL_RST {
+                break;
+            }
+        }
+        assert!(got_413);
+        assert_eq!(front.counters().bad_http, 2);
+
+        // 3. Malformed HTTP request head -> 400 and bad_http += 1.
+        let mut g3 = UnixStream::connect(&guest_sock).await.unwrap();
+        write_frame(&mut g3, ty::TUNNEL_DATA, b"NOT A VALID HTTP REQUEST\r\n\r\n").await;
+        write_frame(&mut g3, ty::TUNNEL_FIN, &[]).await;
+        let (resp3, _) = read_all_frames(&mut g3).await;
+        let text3 = String::from_utf8(resp3).unwrap();
+        assert!(text3.starts_with("HTTP/1.1 400 "), "{text3}");
+        assert_eq!(front.counters().bad_http, 3);
+
+        front.shutdown().await;
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn revoke_sends_tunnel_rst_and_cancels_hanging_upstream() {
+        let dir = temp_dir("revoke");
+        let front_sock = dir.join("front.sock");
+        let guest_sock = dir.join("v.sock_1081");
+
+        let upstream_listener = UnixListener::bind(&front_sock).unwrap();
+        let upstream_dropped = Arc::new(Notify::new());
+        let ud2 = Arc::clone(&upstream_dropped);
+        let upstream_started = Arc::new(Notify::new());
+        let us2 = Arc::clone(&upstream_started);
+
+        let srv = tokio::spawn(async move {
+            let (mut s, _) = upstream_listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await;
+            us2.notify_one();
+            // Hang until client drops connection.
+            while let Ok(n) = s.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+            }
+            ud2.notify_one();
+        });
+
+        let listener = StdUnixListener::bind(&guest_sock).unwrap();
+        let front = CapFront::from_listener(listener, front_sock).unwrap();
+
+        let mut g = UnixStream::connect(&guest_sock).await.unwrap();
+        write_frame(
+            &mut g,
+            ty::TUNNEL_DATA,
+            b"GET /call/slow HTTP/1.1\r\nHost: cap\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+
+        upstream_started.notified().await;
+        front.revoke().await;
+
+        // Guest immediately receives TUNNEL_RST.
+        let got = read_frame(&mut g).await;
+        assert_eq!(got, Some((ty::TUNNEL_RST, vec![])));
+        tokio::time::timeout(Duration::from_secs(2), upstream_dropped.notified())
+            .await
+            .expect("upstream socket should be closed immediately on revoke");
+
+        front.shutdown().await;
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bad_frame_sends_tunnel_rst_and_counts() {
+        let dir = temp_dir("badframe");
+        let front_sock = dir.join("front.sock");
+        let guest_sock = dir.join("v.sock_1081");
+
+        let listener = StdUnixListener::bind(&guest_sock).unwrap();
+        let front = CapFront::from_listener(listener, front_sock).unwrap();
+
+        let mut g = UnixStream::connect(&guest_sock).await.unwrap();
+        // Zero-length frame header -> bad_frame.
+        g.write_all(&[0, 0, 0, 0, 0]).await.unwrap();
+        let got = read_frame(&mut g).await;
+        assert_eq!(got, Some((ty::TUNNEL_RST, vec![])));
+        assert_eq!(front.counters().bad_frame, 1);
+
+        front.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn delayed_multi_chunk_streaming_response_completes_cleanly() {
+        let dir = temp_dir("stream-ok");
+        let front_sock = dir.join("front.sock");
+        let guest_sock = dir.join("v.sock_1081");
+
+        let upstream_listener = UnixListener::bind(&front_sock).unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut s, _) = upstream_listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await;
+            s.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            s.write_all(b"6\r\nchunk1\r\n").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            s.write_all(b"7\r\n-chunk2\r\n0\r\n\r\n").await.unwrap();
+        });
+
+        let listener = StdUnixListener::bind(&guest_sock).unwrap();
+        let front = CapFront::from_listener(listener, front_sock).unwrap();
+
+        let mut g = UnixStream::connect(&guest_sock).await.unwrap();
+        write_frame(
+            &mut g,
+            ty::TUNNEL_DATA,
+            b"GET /call/stream HTTP/1.1\r\nHost: cap\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        write_frame(&mut g, ty::TUNNEL_FIN, &[]).await;
+
+        let (resp, got_fin) = read_all_frames(&mut g).await;
+        assert!(got_fin);
+        let text = String::from_utf8(resp).unwrap();
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
+        assert!(text.contains("chunk1") && text.contains("-chunk2"), "{text}");
+        assert_eq!(front.counters().upstream_err, 0);
+
+        front.shutdown().await;
+        srv.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn revoke_mid_streaming_response_aborts_immediately_and_sends_tunnel_rst() {
+        let dir = temp_dir("stream-revoke");
+        let front_sock = dir.join("front.sock");
+        let guest_sock = dir.join("v.sock_1081");
+
+        let upstream_listener = UnixListener::bind(&front_sock).unwrap();
+        let mid_stream = Arc::new(Notify::new());
+        let ms2 = Arc::clone(&mid_stream);
+        let upstream_dropped = Arc::new(Notify::new());
+        let ud2 = Arc::clone(&upstream_dropped);
+
+        let srv = tokio::spawn(async move {
+            let (mut s, _) = upstream_listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await;
+            s.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n6\r\nfirst-\r\n")
+                .await
+                .unwrap();
+            ms2.notify_one();
+            // Pause mid-body until client drops.
+            while let Ok(n) = s.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+            }
+            ud2.notify_one();
+        });
+
+        let listener = StdUnixListener::bind(&guest_sock).unwrap();
+        let front = CapFront::from_listener(listener, front_sock).unwrap();
+
+        let mut g = UnixStream::connect(&guest_sock).await.unwrap();
+        write_frame(
+            &mut g,
+            ty::TUNNEL_DATA,
+            b"GET /call/stream HTTP/1.1\r\nHost: cap\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        write_frame(&mut g, ty::TUNNEL_FIN, &[]).await;
+
+        mid_stream.notified().await;
+        // Read at least the initial headers/chunk so we know the response is mid-body.
+        let mut saw_data = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !saw_data {
+            assert!(tokio::time::Instant::now() < deadline);
+            if let Some((ty::TUNNEL_DATA, p)) = read_frame(&mut g).await {
+                if String::from_utf8_lossy(&p).contains("200 OK") {
+                    saw_data = true;
+                }
+            }
+        }
+
+        front.revoke().await;
+
+        // Guest receives TUNNEL_RST (possibly after an already-queued chunk frame).
+        let mut got_rst = false;
+        while let Some((t, _)) = read_frame(&mut g).await {
+            if t == ty::TUNNEL_RST {
+                got_rst = true;
+                break;
+            }
+        }
+        assert!(got_rst, "expected TUNNEL_RST when revoked mid-stream");
+        tokio::time::timeout(Duration::from_secs(2), upstream_dropped.notified())
+            .await
+            .expect("upstream stream should drop on revoke");
+
+        front.shutdown().await;
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn revoke_with_four_tunnels_completes_quickly() {
+        let dir = temp_dir("revoke-four");
+        let front_sock = dir.join("front.sock");
+        let guest_sock = dir.join("v.sock_1081");
+
+        let listener = StdUnixListener::bind(&guest_sock).unwrap();
+        let front = CapFront::from_listener(listener, front_sock).unwrap();
+
+        let mut guests = Vec::new();
+        for _ in 0..4 {
+            guests.push(UnixStream::connect(&guest_sock).await.unwrap());
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while front.counters().tunnels_open < 4 {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let t0 = tokio::time::Instant::now();
+        front.revoke().await;
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "revoke with 4 idle tunnels took {elapsed:?}"
+        );
+
+        for mut g in guests {
+            assert_eq!(read_frame(&mut g).await, Some((ty::TUNNEL_RST, vec![])));
+        }
+        assert_eq!(front.counters().tunnels_open, 0);
+
+        front.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stop_sent_before_first_poll_is_observed() {
+        let dir = temp_dir("stop-before-poll");
+        let front_sock = dir.join("front.sock");
+        let upstream_hit = Arc::new(AtomicBool::new(false));
+        let hit2 = Arc::clone(&upstream_hit);
+
+        let upstream_listener = UnixListener::bind(&front_sock).unwrap();
+        let srv = tokio::spawn(async move {
+            if let Ok((_s, _)) = upstream_listener.accept().await {
+                hit2.store(true, Ordering::SeqCst);
+            }
+        });
+
+        let shared = Shared::new(front_sock);
+        let (mut guest_client, guest_server) = UnixStream::pair().unwrap();
+        write_frame(
+            &mut guest_client,
+            ty::TUNNEL_DATA,
+            b"GET /_grants HTTP/1.1\r\nHost: cap\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+
+        let (id, handle) = shared.register().unwrap();
+        let open_guard = OpenGuard::new(Arc::clone(&shared.counts));
+        let s2 = Arc::clone(&shared);
+        let h2 = Arc::clone(&handle);
+        let tunnel_task = tokio::spawn(async move {
+            let _unregister = UnregisterGuard {
+                shared: Arc::clone(&s2),
+                id,
+                handle: Arc::clone(&h2),
+            };
+            let _open = open_guard;
+            run_tunnel(guest_server, &s2, &h2).await;
+        });
+
+        // `tunnel_task` has not been polled yet (`stop_tx` has 0 receivers).
+        let t0 = tokio::time::Instant::now();
+        shared.abort_all().await;
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "abort_all took {:?}",
+            t0.elapsed()
+        );
+        tunnel_task.await.unwrap();
+
+        assert_eq!(
+            read_frame(&mut guest_client).await,
+            Some((ty::TUNNEL_RST, vec![]))
+        );
+        assert!(
+            !upstream_hit.load(Ordering::SeqCst),
+            "stopped tunnel must not reach upstream"
+        );
+        assert!(shared.tunnels.lock().unwrap().live.is_empty());
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn data_after_fin_returns_bad_frame_and_unregisters() {
+        let dir = temp_dir("data-after-fin");
+        let front_sock = dir.join("front.sock");
+        let guest_sock = dir.join("v.sock_1081");
+
+        let upstream_listener = UnixListener::bind(&front_sock).unwrap();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut s, _)) = upstream_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                while let Ok(n) = s.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let listener = StdUnixListener::bind(&guest_sock).unwrap();
+        let front = CapFront::from_listener(listener, front_sock).unwrap();
+
+        let mut g = UnixStream::connect(&guest_sock).await.unwrap();
+        write_frame(
+            &mut g,
+            ty::TUNNEL_DATA,
+            b"GET /call/slow HTTP/1.1\r\nHost: cap\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        write_frame(&mut g, ty::TUNNEL_FIN, &[]).await;
+        // 64-byte DATA frame after FIN: exceeds the 5-byte header buffer if passed to read_tunnel_frame.
+        write_frame(&mut g, ty::TUNNEL_DATA, &[b'x'; 64]).await;
+
+        let got = read_frame(&mut g).await;
+        assert_eq!(got, Some((ty::TUNNEL_RST, vec![])));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while front.counters().tunnels_open != 0 {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(front.counters().bad_frame, 1);
+
+        let t0 = tokio::time::Instant::now();
+        front.revoke().await;
+        assert!(
+            t0.elapsed() < Duration::from_millis(200),
+            "subsequent revoke should be instant, took {:?}",
+            t0.elapsed()
+        );
+
+        front.shutdown().await;
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn guarded_body_whole_exchange_deadline_times_out() {
+        let dir = temp_dir("body-deadline");
+        let front_sock = dir.join("front.sock");
+
+        let upstream_listener = UnixListener::bind(&front_sock).unwrap();
+        let upstream_closed = Arc::new(Notify::new());
+        let uc2 = Arc::clone(&upstream_closed);
+        let srv = tokio::spawn(async move {
+            let (mut s, _) = upstream_listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await;
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhello")
+                .await
+                .unwrap();
+            while let Ok(n) = s.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+            }
+            uc2.notify_one();
+        });
+
+        let stream = UnixStream::connect(&front_sock).await.unwrap();
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .unwrap();
+        let conn_guard = AbortOnDrop(tokio::spawn(async move {
+            let _ = conn.await;
+        }));
+        let sem = Arc::new(Semaphore::new(1));
+        let permit = sem.acquire_owned().await.unwrap();
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let counts = Arc::new(Counts::default());
+
+        let req = Request::new(Empty::<Bytes>::new());
+        let resp = sender.send_request(req).await.unwrap();
+        let mut body = GuardedBody::new(
+            resp.into_body(),
+            conn_guard,
+            permit,
+            stop_rx,
+            tokio::time::Instant::now() + Duration::from_millis(50),
+            Arc::clone(&counts),
+        );
+
+        let first = tokio::time::timeout(Duration::from_secs(1), body.frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.into_data().unwrap(), Bytes::from_static(b"hello"));
+
+        let second = tokio::time::timeout(Duration::from_secs(1), body.frame())
+            .await
+            .expect("deadline should fire")
+            .expect("frame option");
+        assert!(second.is_err(), "expected ExchangeTimeout error");
+        assert_eq!(counts.upstream_err.load(Ordering::Relaxed), 1);
+
+        drop(body);
+        tokio::time::timeout(Duration::from_secs(1), upstream_closed.notified())
+            .await
+            .expect("upstream socket should close when GuardedBody drops");
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn downlink_write_timeout_and_linger_timeout_expire_cleanly() {
+        // 1. Stalled guest write hits WRITE_TIMEOUT.
+        let (_guest_r, guest_w) = UnixStream::pair().unwrap();
+        let (bridge_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let (bridge_r, _bridge_w) = tokio::io::split(bridge_io);
+        let writer = Arc::new(tokio::sync::Mutex::new(FrameWriter::new(guest_w)));
+        let counts = Arc::new(Counts::default());
+        let (_stop_tx, stop_rx) = watch::channel(false);
+
+        let down_task = tokio::spawn(downlink_with(
+            bridge_r,
+            writer,
+            counts,
+            stop_rx,
+            Duration::from_millis(50),
+        ));
+        let feeder = tokio::spawn(async move {
+            let chunk = vec![b'a'; 32 * 1024];
+            while server_io.write_all(&chunk).await.is_ok() {}
+        });
+        let down_end = tokio::time::timeout(Duration::from_secs(2), down_task)
+            .await
+            .expect("downlink write timeout should fire")
+            .unwrap();
+        assert!(matches!(down_end, DownEnd::Error));
+        feeder.abort();
+
+        // 2. Silent guest in watch_guest_eof_with hits explicit linger timeout.
+        let (_linger_w, linger_r) = UnixStream::pair().unwrap();
+        let (up_end, _) = tokio::time::timeout(
+            Duration::from_secs(1),
+            watch_guest_eof_with(linger_r, Some(Duration::from_millis(50))),
+        )
+        .await
+        .expect("linger timeout should fire");
+        assert!(matches!(up_end, UpEnd::Closed));
+    }
+
+    #[tokio::test]
+    async fn early_413_on_large_streaming_upload_delivers_response_without_bad_frame() {
+        let dir = temp_dir("early-413");
+        let front_sock = dir.join("front.sock");
+        let guest_sock = dir.join("v.sock_1081");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let srv = spawn_echo_front(front_sock.clone(), Arc::clone(&seen)).await;
+
+        let listener = StdUnixListener::bind(&guest_sock).unwrap();
+        let front = CapFront::from_listener(listener, front_sock).unwrap();
+
+        let mut g = UnixStream::connect(&guest_sock).await.unwrap();
+        let head = format!(
+            "POST /call/git.push/a/b/git-receive-pack HTTP/1.1\r\nHost: cap\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            BODY_MAX + 1024
+        );
+        write_frame(&mut g, ty::TUNNEL_DATA, head.as_bytes()).await;
+        // Stream > 64 KiB (more than duplex capacity) so hyper drops server_io while
+        // guest TUNNEL_DATA frames are still arriving (M-1).
+        let chunk = vec![b'x'; 32 * 1024];
+        for _ in 0..8 {
+            write_frame(&mut g, ty::TUNNEL_DATA, &chunk).await;
+        }
+        write_frame(&mut g, ty::TUNNEL_FIN, &[]).await;
+
+        let (resp, fin) = read_all_frames(&mut g).await;
+        assert!(fin, "expected clean TUNNEL_FIN after 413 response");
+        let text = String::from_utf8(resp).unwrap();
+        assert!(text.starts_with("HTTP/1.1 413 Payload Too Large\r\n"), "got: {text}");
+        assert_eq!(front.counters().bad_frame, 0, "early 413 must not count as bad_frame");
+        assert_eq!(front.counters().bad_http, 1);
+
+        front.shutdown().await;
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn head_response_without_content_length_is_allowed() {
+        let dir = temp_dir("head-ok");
+        let front_sock = dir.join("front.sock");
+        let guest_sock = dir.join("v.sock_1081");
+
+        let upstream_listener = UnixListener::bind(&front_sock).unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut s, _) = upstream_listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await;
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n").await;
+        });
+
+        let listener = StdUnixListener::bind(&guest_sock).unwrap();
+        let front = CapFront::from_listener(listener, front_sock).unwrap();
+
+        let mut g = UnixStream::connect(&guest_sock).await.unwrap();
+        write_frame(
+            &mut g,
+            ty::TUNNEL_DATA,
+            b"HEAD /call/test HTTP/1.1\r\nHost: cap\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        write_frame(&mut g, ty::TUNNEL_FIN, &[]).await;
+        let (resp, fin) = read_all_frames(&mut g).await;
+        assert!(fin);
+        let text = String::from_utf8(resp).unwrap();
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "got: {text}");
+        assert_eq!(front.counters().upstream_err, 0);
+
+        front.shutdown().await;
+        srv.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn rejects_http10_and_close_delimited_upstream_responses() {
+        let dir = temp_dir("close-delim");
+        let front_sock = dir.join("front.sock");
+        let guest_sock = dir.join("v.sock_1081");
+
+        let upstream_listener = UnixListener::bind(&front_sock).unwrap();
+        let srv = tokio::spawn(async move {
+            let replies: [&[u8]; 3] = [
+                b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok",
+                b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nhello",
+                b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n",
+            ];
+            for reply in replies {
+                let (mut s, _) = upstream_listener.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let _ = s.write_all(reply).await;
+            }
+        });
+
+        let listener = StdUnixListener::bind(&guest_sock).unwrap();
+        let front = CapFront::from_listener(listener, front_sock).unwrap();
+
+        for (i, expected_prefix) in [
+            "HTTP/1.1 502 Bad Gateway\r\n",
+            "HTTP/1.1 502 Bad Gateway\r\n",
+            "HTTP/1.1 204 No Content\r\n",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut g = UnixStream::connect(&guest_sock).await.unwrap();
+            write_frame(
+                &mut g,
+                ty::TUNNEL_DATA,
+                b"GET /call/test HTTP/1.1\r\nHost: cap\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+            write_frame(&mut g, ty::TUNNEL_FIN, &[]).await;
+            let (resp, fin) = read_all_frames(&mut g).await;
+            assert!(fin, "case {i}");
+            let text = String::from_utf8(resp).unwrap();
+            assert!(text.starts_with(expected_prefix), "case {i}: {text}");
+        }
+        assert_eq!(front.counters().upstream_err, 2);
+
+        front.shutdown().await;
+        srv.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn strips_capability_underscore_and_hyphen_headers() {
+        let dir = temp_dir("strip-underscore");
+        let front_sock = dir.join("front.sock");
+        let guest_sock = dir.join("v.sock_1081");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let srv = spawn_echo_front(front_sock.clone(), Arc::clone(&seen)).await;
+
+        let listener = StdUnixListener::bind(&guest_sock).unwrap();
+        let front = CapFront::from_listener(listener, front_sock).unwrap();
+
+        let mut g = UnixStream::connect(&guest_sock).await.unwrap();
+        let req = b"GET /_grants HTTP/1.1\r\nHost: cap\r\nCapability-Agent: evil1\r\nCapability_Agent: evil2\r\ncapability_slot: evil3\r\nX-Normal: ok\r\nConnection: close\r\n\r\n";
+        write_frame(&mut g, ty::TUNNEL_DATA, req).await;
+        write_frame(&mut g, ty::TUNNEL_FIN, &[]).await;
+        let (resp, fin) = read_all_frames(&mut g).await;
+        assert!(fin);
+        assert!(String::from_utf8(resp).unwrap().starts_with("HTTP/1.1 200 OK\r\n"));
+
+        let hdrs = seen.lock().unwrap().clone();
+        assert_eq!(hdrs.len(), 1);
+        for (k, _) in &hdrs[0] {
+            let norm = k.to_ascii_lowercase().replace('_', "-");
+            assert!(!norm.starts_with("capability-"), "leaked header: {k}");
+        }
+        assert!(hdrs[0].iter().any(|(k, v)| k == "x-normal" && v == "ok"));
+
+        front.shutdown().await;
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

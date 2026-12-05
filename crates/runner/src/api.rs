@@ -1,0 +1,392 @@
+//! The API: HTTP/1.1 on the Unix socket, JSON bodies of at most 64 KiB, the
+//! broker alone (a peer whose uid is not the configured one is closed before
+//! a byte is read), and `open`, which relays bytes to the agent without
+//! reading them. Handlers call the runtime; nothing here logs a name a
+//! guest asked for, a byte of a body, or a line of a console.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::extract::{DefaultBodyLimit, MatchedPath, Path, State};
+use axum::http::{header, HeaderMap, Request, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post, put};
+use axum::{Json, Router};
+use hyper_util::rt::TokioIo;
+use serde::Deserialize;
+use tokio::io::copy_bidirectional;
+use tokio::net::unix::SocketAddr;
+use tokio::net::{UnixListener, UnixStream};
+use tracing::Instrument;
+
+use crate::cap::Principal;
+use crate::config::Config;
+use crate::error::ApiError;
+use crate::runtime::DiskSpec;
+use crate::proxy::Policy;
+use crate::runtime::{CreateReq, Runtime, StartReq};
+
+/// The most one body may hold.
+pub const BODY_MAX: usize = 64 * 1024;
+
+pub type Shared = Arc<Runtime>;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateBody {
+    pub id: String,
+    pub vcpus: u32,
+    pub mem_mib: u32,
+    pub disk: DiskBody,
+    #[serde(default)]
+    pub names: Vec<String>,
+    #[serde(default)]
+    pub any_name: bool,
+    pub deadline_ms: i64,
+    #[serde(default)]
+    pub daemon_entrypoint: Option<String>,
+    #[serde(default)]
+    pub bundle: Option<String>,
+    #[serde(default)]
+    pub cap_enabled: bool,
+    #[serde(default)]
+    pub principal: Option<Principal>,
+    #[serde(default)]
+    pub grants: serde_json::Value,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum DiskBody {
+    New { new_mib: u32 },
+    Copy { copy_of: String },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StartBody {
+    pub vcpus: u32,
+    pub mem_mib: u32,
+    #[serde(default)]
+    pub names: Vec<String>,
+    #[serde(default)]
+    pub any_name: bool,
+    pub deadline_ms: i64,
+    #[serde(default)]
+    pub daemon_entrypoint: Option<String>,
+    #[serde(default)]
+    pub bundle: Option<String>,
+    #[serde(default)]
+    pub cap_enabled: bool,
+    #[serde(default)]
+    pub principal: Option<Principal>,
+    #[serde(default)]
+    pub grants: serde_json::Value,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeadlineBody {
+    pub deadline_ms: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiskSizeBody {
+    pub new_mib: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NamesBody {
+    #[serde(default)]
+    pub names: Vec<String>,
+    #[serde(default)]
+    pub any_name: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GrantsBody {
+    pub grants: serde_json::Value,
+}
+
+type R = Result<Response, ApiError>;
+type JR<T> = Result<Json<T>, axum::extract::rejection::JsonRejection>;
+
+fn policy(names: Vec<String>, any_name: bool) -> Policy {
+    Policy { names, any_name }
+}
+
+fn created(view: crate::meta::GuestView) -> R {
+    Ok((StatusCode::CREATED, Json(view)).into_response())
+}
+
+fn ok<T: serde::Serialize>(view: T) -> R {
+    Ok(Json(view).into_response())
+}
+
+async fn health(State(rt): State<Shared>) -> R {
+    ok(rt.health())
+}
+
+async fn list(State(rt): State<Shared>) -> R {
+    Ok(Json(serde_json::json!({ "vms": rt.list() })).into_response())
+}
+
+async fn get_vm(State(rt): State<Shared>, Path(id): Path<String>) -> R {
+    ok(rt.get(&id)?.view())
+}
+
+async fn create(State(rt): State<Shared>, body: Result<Json<CreateBody>, axum::extract::rejection::JsonRejection>) -> R {
+    let Json(b) = body.map_err(|e| ApiError::bad_request(format!("the body: {e}")))?;
+    let disk = match b.disk {
+        DiskBody::New { new_mib } => DiskSpec::New(new_mib),
+        DiskBody::Copy { copy_of } => DiskSpec::CopyOf(copy_of),
+    };
+    let req = CreateReq {
+        id: b.id,
+        vcpus: b.vcpus,
+        mem_mib: b.mem_mib,
+        disk,
+        policy: policy(b.names, b.any_name),
+        deadline_ms: b.deadline_ms,
+        daemon_entrypoint: b.daemon_entrypoint,
+        bundle: b.bundle,
+        cap_enabled: b.cap_enabled,
+        principal: b.principal,
+        grants: b.grants,
+    };
+    created(rt.create(req).await?)
+}
+
+async fn start(State(rt): State<Shared>, Path(id): Path<String>, body: JR<StartBody>) -> R {
+    let Json(b) = body.map_err(|e| ApiError::bad_request(format!("the body: {e}")))?;
+    let req = StartReq {
+        vcpus: b.vcpus,
+        mem_mib: b.mem_mib,
+        policy: policy(b.names, b.any_name),
+        deadline_ms: b.deadline_ms,
+        daemon_entrypoint: b.daemon_entrypoint,
+        bundle: b.bundle,
+        cap_enabled: b.cap_enabled,
+        principal: b.principal,
+        grants: b.grants,
+    };
+    ok(rt.start(&id, req).await?)
+}
+
+async fn stop(State(rt): State<Shared>, Path(id): Path<String>) -> R {
+    ok(rt.stop(&id).await?)
+}
+
+/// Step 3: `POST /v1/vms/{id}/disk {"new_mib"}`: a stopped guest's disk grows.
+async fn disk(State(rt): State<Shared>, Path(id): Path<String>, body: JR<DiskSizeBody>) -> R {
+    let Json(b) = body.map_err(|e| ApiError::bad_request(format!("the body: {e}")))?;
+    ok(rt.grow_disk(&id, b.new_mib).await?)
+}
+
+async fn deadline(State(rt): State<Shared>, Path(id): Path<String>, body: JR<DeadlineBody>) -> R {
+    let Json(b) = body.map_err(|e| ApiError::bad_request(format!("the body: {e}")))?;
+    ok(rt.set_deadline(&id, b.deadline_ms).await?)
+}
+
+async fn names(State(rt): State<Shared>, Path(id): Path<String>, body: JR<NamesBody>) -> R {
+    let Json(b) = body.map_err(|e| ApiError::bad_request(format!("the body: {e}")))?;
+    ok(rt.set_names(&id, policy(b.names, b.any_name)).await?)
+}
+
+async fn grants(State(rt): State<Shared>, Path(id): Path<String>, body: JR<GrantsBody>) -> R {
+    let Json(b) = body.map_err(|e| ApiError::bad_request(format!("the body: {e}")))?;
+    ok(rt.set_grants(&id, b.grants).await?)
+}
+
+async fn delete_vm(State(rt): State<Shared>, Path(id): Path<String>) -> R {
+    rt.delete(&id).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// `POST /v1/vms/{id}/open` with `Connection: upgrade` and `Upgrade: sb-agent`: the agent's
+/// connection (the CONNECT handshake done, its `ready` frame left unread), 101, then a relay
+/// that reads nothing of what it carries.
+async fn open(State(rt): State<Shared>, Path(id): Path<String>, mut req: Request<Body>) -> R {
+    let headers = req.headers();
+    let wants_upgrade = headers.get(header::CONNECTION).and_then(|v| v.to_str().ok()).map(|v| v.to_ascii_lowercase().split(',').any(|t| t.trim() == "upgrade")).unwrap_or(false)
+        && headers.get(header::UPGRADE).and_then(|v| v.to_str().ok()).map(|v| v.eq_ignore_ascii_case("sb-agent")).unwrap_or(false);
+    if !wants_upgrade {
+        return Err(ApiError::bad_request("open needs `Connection: upgrade` and `Upgrade: sb-agent`"));
+    }
+    let stream = rt.open(&id).await?;
+    let on_upgrade = hyper::upgrade::on(&mut req);
+    drop(req.into_parts().1); // an upgrade waits for the request's body to be done: dropped, hyper drains it
+    tokio::spawn(async move {
+        match on_upgrade.await {
+            Ok(upgraded) => {
+                let mut upgraded = TokioIo::new(upgraded);
+                let mut agent = stream;
+                let _ = copy_bidirectional(&mut upgraded, &mut agent).await;
+                tracing::debug!("an open relay ended");
+            }
+            Err(e) => tracing::warn!(error = %e, "the upgrade failed"),
+        }
+    });
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+    response.headers_mut().insert(header::CONNECTION, header::HeaderValue::from_static("upgrade"));
+    response.headers_mut().insert(header::UPGRADE, header::HeaderValue::from_static("sb-agent"));
+    Ok(response)
+}
+
+async fn fallback() -> R {
+    Err(ApiError::no_route())
+}
+
+/// Turns the router's own empty 404 and 405 into the API's error body.
+async fn json_errors(req: Request<Body>, next: axum::middleware::Next) -> Response {
+    let is_open = req.uri().path().ends_with("/open") && req.method() == axum::http::Method::POST;
+    let r = next.run(req).await;
+    if is_open || r.status() != StatusCode::NOT_FOUND && r.status() != StatusCode::METHOD_NOT_ALLOWED {
+        return r;
+    }
+    let (parts, body) = r.into_parts();
+    let bytes = http_body_util::BodyExt::collect(body).await.map(|c| c.to_bytes()).unwrap_or_default();
+    if !bytes.is_empty() {
+        return Response::from_parts(parts, Body::from(bytes));
+    }
+    ApiError::no_route().into_response()
+}
+
+/// The header in which the broker names the `/v1` call a request is made for.
+pub const REQUEST_ID_HEADER: &str = "broker-request-id";
+
+/// The broker's id for the call, if the request carries one of its shape: 1 to 64 lower-case
+/// hex (the broker's are 16). Anything else is read as none, so nothing but hex is ever logged.
+fn request_id(headers: &HeaderMap) -> Option<&str> {
+    let v = headers.get(REQUEST_ID_HEADER)?.to_str().ok()?;
+    (!v.is_empty() && v.len() <= 64 && v.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))).then_some(v)
+}
+
+/// The guest a path names (`/v1/vms/<id>…`), when it is an id's shape.
+fn path_id(path: &str) -> Option<&str> {
+    let id = path.strip_prefix("/v1/vms/")?.split('/').next()?;
+    crate::id::valid_id(id).then_some(id)
+}
+
+/// A request that carries the broker's request id is served inside a span that holds it, so
+/// every line the handler logs says which `/v1` call it was for, and its answer is one line
+/// more: the method, the route as the router has it (never the path), the guest's id, the
+/// status and the time. A request without one (the broker's own sweep and watchers) is served
+/// as before, with no line of its own.
+async fn call_log(req: Request<Body>, next: axum::middleware::Next) -> Response {
+    let Some(request_id) = request_id(req.headers()).map(str::to_owned) else {
+        return next.run(req).await;
+    };
+    let method = req.method().clone();
+    let route = req.extensions().get::<MatchedPath>().map(|m| m.as_str().to_owned());
+    let id = path_id(req.uri().path()).map(str::to_owned);
+    let span = tracing::info_span!("call", request_id = %request_id);
+    let began = std::time::Instant::now();
+    let r = next.run(req).instrument(span.clone()).await;
+    let _in = span.enter();
+    tracing::info!(
+        method = %method,
+        route = route.as_deref().unwrap_or("none"),
+        id = id.as_deref().unwrap_or(""),
+        status = r.status().as_u16(),
+        ms = began.elapsed().as_millis() as u64,
+        "answered"
+    );
+    r
+}
+
+pub fn router(rt: Shared) -> Router {
+    Router::new()
+        .route("/v1/health", get(health))
+        .route("/v1/vms", get(list).post(create))
+        .route("/v1/vms/{id}", get(get_vm).delete(delete_vm))
+        .route("/v1/vms/{id}/start", post(start))
+        .route("/v1/vms/{id}/stop", post(stop))
+        .route("/v1/vms/{id}/deadline", post(deadline))
+        .route("/v1/vms/{id}/disk", post(disk))
+        .route("/v1/vms/{id}/names", put(names))
+        .route("/v1/vms/{id}/grants", put(grants))
+        .route("/v1/vms/{id}/open", post(open))
+        .fallback(fallback)
+        .layer(axum::middleware::from_fn(json_errors))
+        .layer(axum::middleware::from_fn(call_log))
+        .layer(DefaultBodyLimit::max(BODY_MAX))
+        .with_state(rt)
+}
+
+/// The listener with the wall: a connection whose peer uid is not the broker's is closed before
+/// a byte is read (SO_PEERCRED, from the kernel, with the connection).
+pub struct CheckedListener {
+    inner: UnixListener,
+    uid: u32,
+    pub refused: Arc<AtomicU64>,
+}
+
+impl axum::serve::Listener for CheckedListener {
+    type Io = UnixStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (UnixStream, SocketAddr) {
+        loop {
+            match self.inner.accept().await {
+                Ok((stream, addr)) => {
+                    let peer = stream.peer_cred().map(|c| c.uid());
+                    match peer {
+                        Ok(uid) if uid == self.uid => return (stream, addr),
+                        Ok(uid) => {
+                            self.refused.fetch_add(1, Ordering::Relaxed);
+                            tracing::warn!(peer_uid = uid, "a connection from another uid: closed unread");
+                        }
+                        Err(e) => {
+                            self.refused.fetch_add(1, Ordering::Relaxed);
+                            tracing::warn!(error = %e, "a connection whose peer is unknown: closed unread");
+                        }
+                    }
+                    drop(stream);
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "accept failed");
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+}
+
+/// Binds the API socket: its parent directory made, a stale socket removed (unless a live
+/// runner answers there), the file the broker's, mode 0600. The file is 0600 from the bind
+/// (root's until the chown): no other uid can connect at any instant, before the listener's own
+/// `SO_PEERCRED` check, as sb-proxy binds its own.
+pub async fn bind(cfg: &Config) -> std::io::Result<CheckedListener> {
+    let path = cfg.listen.path.as_path();
+    let uid = crate::linux::resolve_uid(&cfg.listen.uid)?;
+    let gid = crate::linux::resolve_gid(&cfg.listen.uid, uid)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+        crate::linux::chmod(parent, 0o755)?;
+    }
+    if path.exists() {
+        match UnixStream::connect(path).await {
+            Ok(_) => {
+                return Err(std::io::Error::new(std::io::ErrorKind::AddrInUse, format!("{}: another runner answers there", path.display())));
+            }
+            Err(_) => std::fs::remove_file(path)?,
+        }
+    }
+    let listener = UnixListener::from_std(crate::linux::bind_unix_private(path)?)?;
+    // By the path: the socket's own inode is not the file's, and the path is what is checked.
+    if crate::linux::is_root() {
+        crate::linux::chown(path, uid, gid)?;
+    }
+    tracing::info!(path = %path.display(), uid, "listening for the broker alone");
+    Ok(CheckedListener { inner: listener, uid, refused: Arc::new(AtomicU64::new(0)) })
+}

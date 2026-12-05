@@ -1,0 +1,163 @@
+# Example /etc/sandbox-broker/config.toml. Nothing installs this; copy and
+# edit.
+# `--check-config` refuses a listen uid that is not a user of the host, so
+# this passes only once the users and the tmpfiles directories exist. Every
+# threshold has a default (crates/broker/src/config.rs); the spec's
+# numbers are written out here so they can be read in one place.
+#
+# Every agent listens on a unix socket of its own; the socket and the peer's
+# uid are its identity, and the broker holds no token. A key it does not know
+# (an old config's vercel_api, token_file, egress_proxy, a listener of
+# kind = "tcp") is refused, and `sandbox-broker --check-config` says so.
+
+db_path = "/var/lib/sandbox-broker/broker.db"
+metrics_listen = "127.0.0.1:9473"          # loopback only; pick a free port
+
+# The runners (docs/runner.md): each one's API on its Unix socket, which
+# admits the broker's uid alone. The broker opens a guest's agent through the
+# runner (`open`); it never touches /dev/kvm or a guest's disk.
+[runners.main]
+socket = "/run/sb-runner/api.sock"
+# Disk pressure: when the runner's state filesystem drops below
+# disk_reclaim_below_bytes (or its total disk bytes rise above
+# disks_reclaim_above_bytes), the sweep deletes its stopped, evictable
+# persistent sandboxes, least-recently-used first, until the target is
+# reached (or the pass's cap). 0 = disabled, and the default.
+# disk_reclaim_below_bytes = 1073741824      # reclaim under 1 GiB free
+# disk_reclaim_target_bytes = 2147483648     # until 2 GiB free (0: = below)
+# disks_reclaim_above_bytes = 0              # or: reclaim over this many total disk bytes
+# disks_reclaim_target_bytes = 0             # until at or below it (0: = above)
+# disk_reclaim_min_age_secs = 3600           # never a workspace used more recently than this
+# disk_reclaim_max_per_sweep = 4             # evictions per runner per sweep pass
+
+# The operator's control socket (SPEC.md, *Control socket*), commented out
+# until you want it: `sandbox-broker control ls|revoke <sandbox>|stop
+# <sandbox>` and the warden's fleet list, live revoke and emergency stop.
+# Its uid is the operator's or a dedicated warden account's (root here),
+# never an agent's, and the path is a listener of its own — a path an agent
+# already listens on is refused by `--check-config`. Leave it out and the
+# broker is exactly what it was.
+# [control]
+# listen = { kind = "unix", path = "/run/sandbox-broker/control/api.sock", uid = "root" }
+
+# Extra secret shapes (regex, ASCII, matched over bytes). The built-in list
+# covers common API keys and private key headers (crates/broker/src/rules.rs),
+# plus the broker tokens of the TCP days (sbk_...).
+# secret_patterns_extra = []
+
+[limits]
+stream_byte_cap = 16777216    # per cmd/logs/file-read response
+upload_max_bytes = 33554432   # files tar.gz, 32 MiB
+upload_unpacked_max_bytes = 536870912   # decompressed; a gzip bomb stops here
+snapshot_expiration_max_ms = 604800000  # a kept workspace lives 7 days at most after its stop
+                                        # 0 (the code default) sets no expiry: workspaces are
+                                        # kept until their create's own snapshot_expiry_ms, if it
+                                        # asked for one, or disk pressure reclaims them (above)
+clone_secs = 120              # a create's git clone, before broker_clone_failed
+
+[sweep]
+interval_secs = 120
+idle_secs = 600
+network_open_secs = 900       # wall-clock since the network last left deny-all
+network_warn_secs = 300       # warning this long before the cut
+persistent_unused_secs = 604800         # 0 (the code default) never deletes for idle time alone
+persistent_warn_secs = 86400
+reminder_secs = 82800         # "at least daily", with slack for the interval
+starting_stale_secs = 300
+notice_stale_secs = 86400
+delete_delay_ms = 2000        # after a non-persistent sandbox stops
+
+# The private audit (ADR-0009): what the agents ask of the broker, kept in
+# broker.db and never logged; the sweep prunes rows older than this. Read it
+# with `sandbox-broker audit` and `sandbox-broker ps`.
+[audit]
+retention_days = 30
+
+# Caps live on cap groups; agents share them. Omitted = not capped.
+[cap_groups.assistant]
+max_vcpus = 2
+
+[cap_groups.shared]           # several agents of one client share a group
+max_running = 6               # by memory the example runner admits 5 guests of 512 MiB, or 6 of 384 (deploy/runner.toml)
+max_vcpus = 2
+cpu_ms_month = 9000000        # 150 min
+cpu_ms_day = 1800000          # 30 min, UTC days
+
+[agents.assistant]
+cap_group = "assistant"
+# The directory is made by tmpfiles.d with group assistant-watch (setgid); only
+# the assistant-watch uid may connect. It sends no Authorization header.
+listen = { kind = "unix", path = "/run/sandbox-broker/assistant/api.sock", uid = "assistant-watch" }
+# runner = "main"             # which machine its sandboxes run on (G-10: the
+                              # agent's setting, never the request's); optional while
+                              # one runner is configured
+switch = "tighten-only"
+persistent_allowed = true
+max_persistent = 4
+# evictable = false                      # keep this agent's workspaces out of disk-pressure reclamation
+# persistent_unused_secs = 0             # this agent's own idle expiry, overriding [sweep]'s (0: never)
+timeout_max_ms = 2700000      # 45 min: a session's whole lifetime, extends included
+extend_max_ms = 600000        # per extend
+long_calls_max = 24           # calls a client may hold open at once (an attached command's stream, a wait, a logs stream, a file read); SPEC.md, Long calls
+# Per-agent sizes of a sandbox (MiB): what a create gets, and the most it may ask.
+mem_mb_max = 1024
+mem_mb_default = 512          # small by default, big when asked (the runner admits guests by memory budget)
+disk_mb_max = 4096
+disk_mb_default = 2048
+# workspaces_max = 12         # its sandboxes holding a disk, running or kept; default max_persistent + the running cap
+profiles.deps-npm = { allow = ["registry.npmjs.org"] }
+profiles.deps-e2e = { allow = ["archive.ubuntu.com", "security.ubuntu.com", "registry.npmjs.org"] }
+# A profile may keep the network open longer than [sweep] network_open_secs
+# (60..=86400, and more than network_warn_secs); the warning still comes
+# network_warn_secs before the cut. Absent: the sweep's value.
+# profiles.model-api = { allow = ["api.example.com"], open_secs = 14400 }
+# Env names whose values a command's env may carry past the secret-shape check
+# (a command's env alone: not args, the command, uploads or a create's env).
+# Exact, case-sensitive, at most 16. Everything in that sandbox can read the
+# value; protect it with the key's own spend limit and revocation (SPEC.md).
+# secret_env_allow = ["MODEL_API_KEY"]
+# No allow-all profile for the assistant.
+
+# Two agents of one client, sharing a uid and a cap group: the broker tells
+# them apart by the socket alone, and each client unit sees only its own
+# socket directory (a drop-in on the client's units, kept with the client's
+# deployment; the directories are the tmpfiles example's).
+[agents.chatbot-a]
+cap_group = "shared"
+listen = { kind = "unix", path = "/run/sandbox-broker/chatbot-a/api.sock", uid = "chatbot" }
+runner = "main"
+switch = "own-profiles"
+persistent_allowed = true
+max_persistent = 3
+timeout_max_ms = 1800000      # 30 min, extends included
+extend_max_ms = 600000
+long_calls_max = 24
+mem_mb_max = 1536             # this client builds: more memory and disk than the assistant's; the example runner allows 1536 a guest
+mem_mb_default = 512
+disk_mb_max = 8192
+workspaces_max = 4            # 3 kept + the group's running cap is 6, held to 4
+uploads_taint = false         # it uploads a small work log to every workspace, so taint would mark them all
+profiles.github = { allow = ["github.com"] }   # also the hosts a git source may come from
+profiles.deps-npm = { allow = ["registry.npmjs.org"] }
+profiles.deps-rust = { allow = ["index.crates.io", "static.crates.io"] }
+profiles.deps-py = { allow = ["pypi.org", "files.pythonhosted.org"] }
+
+[agents.chatbot-b]
+cap_group = "shared"
+listen = { kind = "unix", path = "/run/sandbox-broker/chatbot-b/api.sock", uid = "chatbot" }
+runner = "main"
+switch = "own-profiles"
+persistent_allowed = true
+max_persistent = 3
+timeout_max_ms = 1800000
+extend_max_ms = 600000
+long_calls_max = 24
+mem_mb_max = 1536
+mem_mb_default = 512
+disk_mb_max = 8192
+workspaces_max = 4
+uploads_taint = false         # it uploads a small work log to every workspace, so taint would mark them all
+profiles.github = { allow = ["github.com"] }
+profiles.deps-npm = { allow = ["registry.npmjs.org"] }
+profiles.deps-rust = { allow = ["index.crates.io", "static.crates.io"] }
+profiles.deps-py = { allow = ["pypi.org", "files.pythonhosted.org"] }

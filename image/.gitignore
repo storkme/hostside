@@ -1,0 +1,5 @@
+# Build outputs of build.sh.
+/out/
+/sb-agent
+/git-remote-cap
+/sb-cap-relay

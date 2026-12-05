@@ -1,0 +1,1827 @@
+//! The runner's API over a Unix socket, with the fake launcher (no jailer,
+//! no guest): the refusals, the state machine, deadlines, limits, turns,
+//! `copy_of`, the end's reasons, `open`'s relay, the peer-uid wall, and the
+//! reconciliation at a start. The proxy's process is exercised against the
+//! fake proxy binary (`sb-fake-proxy`), fd 3 and all.
+
+#![allow(clippy::field_reassign_with_default)] // a test's limits: the defaults, and the one it moves
+
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use sb_runner::api;
+use sb_runner::config::{Config, Limits};
+use sb_runner::launcher::{fake_agent_socket, FakeLauncher};
+use sb_runner::meta::State;
+use sb_runner::proxy::{Policy, ProxyProcess, ProxySpec};
+use sb_runner::runtime::Runtime;
+use tokio::net::UnixStream;
+
+fn setup(name: &str, limits: Limits, slots: Option<u16>) -> (tempfile::TempDir, Arc<Runtime>, Arc<FakeLauncher>, tokio::task::JoinHandle<()>, PathBuf) {
+    let dir = tempfile::Builder::new().prefix(&format!("sb-runner-{name}-")).tempdir().unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let sock = dir.path().join("api.sock");
+    let mut cfg = Config::for_tests(state, sock.clone(), limits);
+    if let Some(s) = slots {
+        cfg.slots = s;
+    }
+    // Most tests are about slots, not memory: unless one sets a budget, this one is never the limit.
+    if cfg.limits.mem_budget_mib == Limits::default().mem_budget_mib {
+        cfg.limits.mem_budget_mib = 1 << 20;
+    }
+    let cfg = Arc::new(cfg);
+    let fake = Arc::new(FakeLauncher::new());
+    let rt = Runtime::new(cfg, fake.clone() as Arc<dyn sb_runner::launcher::Launcher>, None);
+    rt.reconcile();
+    let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+    let router = api::router(rt.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    (dir, rt, fake, server, sock)
+}
+
+/// A HTTP/1.1 request over the socket, answered with its status, headers and body (by
+/// Content-Length, chunked, or the end of the stream).
+fn http(sock: &Path, method: &str, path: &str, body: Option<&str>, headers: &[(&str, &str)]) -> (u16, Vec<(String, String)>, Vec<u8>) {
+    let mut s = std::os::unix::net::UnixStream::connect(sock).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    let given = |k: &str| headers.iter().any(|(h, _)| h.eq_ignore_ascii_case(k));
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: runner\r\n");
+    if !given("Connection") {
+        req.push_str("Connection: close\r\n");
+    }
+    if !given("Content-Type") {
+        req.push_str("Content-Type: application/json\r\n");
+    }
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if let Some(b) = body {
+        req.push_str(&format!("Content-Length: {}\r\n", b.len()));
+    }
+    req.push_str("\r\n");
+    s.write_all(req.as_bytes()).unwrap();
+    if let Some(b) = body {
+        s.write_all(b.as_bytes()).unwrap();
+    }
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).unwrap();
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").expect("a response came");
+    let head = String::from_utf8_lossy(&raw[..split]).to_string();
+    let mut lines = head.lines();
+    let status: u16 = lines.next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
+    let headers = lines
+        .filter_map(|l| l.split_once(": "))
+        .map(|(k, v)| (k.to_string(), v.trim().to_string()))
+        .collect::<Vec<_>>();
+    let mut body = raw[split + 4..].to_vec();
+    if headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("transfer-encoding") && v.contains("chunked")) {
+        body = unchunk(&body);
+    }
+    (status, headers, body)
+}
+
+fn unchunk(mut b: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        let n = b.windows(2).position(|w| w == b"\r\n").unwrap_or(b.len());
+        let size = usize::from_str_radix(String::from_utf8_lossy(&b[..n]).trim(), 16).unwrap_or(0);
+        b = &b[n + 2..];
+        if size == 0 {
+            break;
+        }
+        out.extend_from_slice(&b[..size]);
+        b = &b[size + 2..];
+    }
+    out
+}
+
+fn json(body: &[u8]) -> serde_json::Value {
+    serde_json::from_slice(body).unwrap_or_else(|e| panic!("not JSON ({e}): {}", String::from_utf8_lossy(body)))
+}
+
+fn now_ms() -> i64 {
+    sb_runner::meta::now_ms()
+}
+
+fn create_body(id: &str, deadline_ms: i64) -> String {
+    format!(r#"{{"id":"{id}","vcpus":1,"mem_mib":1024,"disk":{{"new_mib":64}},"names":["example.com"],"any_name":false,"deadline_ms":{deadline_ms}}}"#)
+}
+
+fn create(sock: &Path, id: &str, deadline_ms: i64) -> (u16, serde_json::Value) {
+    let (status, _, body) = http(sock, "POST", "/v1/vms", Some(&create_body(id, deadline_ms)), &[]);
+    (status, json(&body))
+}
+
+fn get(sock: &Path, id: &str) -> serde_json::Value {
+    let (status, _, body) = http(sock, "GET", &format!("/v1/vms/{id}"), None, &[]);
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    json(&body)
+}
+
+async fn wait_state(sock: &Path, id: &str, state: &str, limit: Duration) -> serde_json::Value {
+    let t0 = Instant::now();
+    loop {
+        let v = get(sock, id);
+        if v["state"] == state {
+            return v;
+        }
+        assert!(t0.elapsed() < limit, "not {state} within {limit:?}: {v}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn health_and_the_refusals() {
+    let (_dir, rt, _fake, server, sock) = setup("refusals", Limits::default(), None);
+    let (status, _, body) = http(&sock, "GET", "/v1/health", None, &[]);
+    assert_eq!(status, 200);
+    let h = json(&body);
+    assert_eq!(h["running"], 0);
+    assert_eq!(h["slots_free"], 2);
+    assert!(h["version"].is_string() && h["state_free_bytes"].is_u64());
+
+    let (status, _, body) = http(&sock, "GET", "/v1/vms/nope", None, &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (404, "not_found"));
+    let (status, _, body) = http(&sock, "GET", "/v1/vms/Bad_Id", None, &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (400, "bad_request"));
+    let (status, _, body) = http(&sock, "POST", "/v1/vms", Some("{not json"), &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (400, "bad_request"));
+    let big = format!(r#"{{"id":"big","pad":"{}"}}"#, "x".repeat(70 * 1024));
+    let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&big), &[]);
+    let text = String::from_utf8_lossy(&body).to_string();
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (400, "bad_request"), "a body over 64 KiB is bad_request: {text}");
+    let (status, _, body) = http(&sock, "POST", "/v1/vms", Some("{}"), &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (400, "bad_request"));
+    let (status, _, body) = http(&sock, "GET", "/v1/nothing", None, &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (404, "not_found"));
+    let (status, _, body) = http(&sock, "GET", "/v1/vms/v-1/stop", None, &[]);
+    assert_eq!(json(&body)["error"]["code"].as_str().unwrap(), "not_found", "a wrong method is the API's error, not an empty {status}");
+    let (status, _, _) = http(&sock, "POST", "/v1/vms/v-1/open", None, &[]);
+    assert_eq!(status, 400, "open without the upgrade headers");
+    server.abort();
+    let _ = rt;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn create_stop_start_delete() {
+    let (dir, rt, fake, server, sock) = setup("lifecycle", Limits::default(), None);
+    let (status, v) = create(&sock, "v-1", now_ms() + 60_000);
+    assert_eq!(status, 201, "{v}");
+    assert_eq!(v["state"], "running");
+    assert_eq!(v["disk_size_bytes"], 64 << 20);
+    assert_eq!(v["vcpus"], 1);
+    assert!(v["boot_ms"].is_u64());
+    assert!(v["last_end"].is_null());
+    assert!(v["deadline_ms"].as_i64().unwrap() > now_ms());
+    let disk = dir.path().join("state/vms/v-1/work.ext4");
+    assert!(disk.exists());
+    assert_eq!(fake.alive(), 1);
+    assert_eq!(rt.slots_held(), vec![Some("v-1".to_string()), None]);
+
+    let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&create_body("v-1", now_ms() + 60_000)), &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (409, "exists"));
+
+    // names: swapped on a running guest; a bad name is refused by its fault word
+    let (status, _, body) = http(&sock, "PUT", "/v1/vms/v-1/names", Some(r#"{"names":["github.com"],"any_name":false}"#), &[]);
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let (status, _, body) = http(&sock, "PUT", "/v1/vms/v-1/names", Some(r#"{"names":["*.com"],"any_name":false}"#), &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (400, "bad_request"));
+    assert!(String::from_utf8_lossy(&body).contains("no_dot"), "a wildcard's suffix needs a dot: {}", String::from_utf8_lossy(&body));
+
+    // the deadline moves
+    let later = now_ms() + 120_000;
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-1/deadline", Some(&format!(r#"{{"deadline_ms":{later}}}"#)), &[]);
+    assert_eq!(status, 200);
+    assert_eq!(json(&body)["deadline_ms"], later);
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-1/deadline", Some(&format!(r#"{{"deadline_ms":{}}}"#, now_ms() - 1)), &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (400, "bad_request"));
+
+    // stop: ended by halt, with its usage; the disk stays
+    fake.burn(1_500_000);
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-1/stop", None, &[]);
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let v = json(&body);
+    assert_eq!(v["state"], "stopped");
+    assert_eq!(v["last_end"]["reason"], "halt");
+    assert_eq!(v["last_end"]["usage"]["cpu_usec"], 1_500_000);
+    assert!(v["last_end"]["usage"]["duration_ms"].as_u64().unwrap() < 60_000);
+    assert!(disk.exists());
+    assert_eq!(fake.alive(), 0);
+    assert_eq!(rt.slots_held(), vec![None, None]);
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-1/stop", None, &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (409, "conflict"));
+
+    // list
+    let (status, _, body) = http(&sock, "GET", "/v1/vms", None, &[]);
+    assert_eq!(status, 200);
+    assert_eq!(json(&body)["vms"].as_array().unwrap().len(), 1);
+
+    // start again, on its disk; then delete
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-1/start", Some(&format!(r#"{{"vcpus":1,"mem_mib":512,"names":[],"any_name":false,"deadline_ms":{}}}"#, now_ms() + 60_000)), &[]);
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let v = json(&body);
+    assert_eq!(v["state"], "running");
+    assert_eq!(v["mem_mib"], 512);
+    assert!(!v["last_end"].is_null(), "the last end stays until a new one");
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-1/start", Some(&format!(r#"{{"vcpus":1,"mem_mib":512,"names":[],"any_name":false,"deadline_ms":{}}}"#, now_ms() + 60_000)), &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (409, "conflict"));
+    let (status, _, body) = http(&sock, "DELETE", "/v1/vms/v-1", None, &[]);
+    assert_eq!(status, 204, "{}", String::from_utf8_lossy(&body));
+    assert!(body.is_empty());
+    assert!(!disk.exists());
+    let (status, _, _) = http(&sock, "GET", "/v1/vms/v-1", None, &[]);
+    assert_eq!(status, 404);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ids_names_and_limits() {
+    let mut limits = Limits::default();
+    limits.vcpus_max = 1;
+    limits.mem_mib_max = 1024;
+    limits.disk_mib_max = 128;
+    limits.disks_max_bytes = 200 << 20;
+    limits.max_lifetime_secs = 3600;
+    let (_dir, rt, _fake, server, sock) = setup("limits", limits, Some(1));
+    let soon = now_ms() + 60_000;
+    for (body, code) in [
+        (create_body("Bad", now_ms() + 60_000), "bad_request"),
+        (r#"{"id":"v-2","vcpus":0,"mem_mib":1024,"disk":{"new_mib":64},"names":[],"any_name":false,"deadline_ms":99999999999999}"#.to_string(), "bad_request"), // the deadline: in the past is checked first? no: sizes first
+
+        (format!(r#"{{"id":"v-2","vcpus":2,"mem_mib":1024,"disk":{{"new_mib":64}},"names":[],"any_name":false,"deadline_ms":{}}}"#, soon), "limit"),
+        (format!(r#"{{"id":"v-2","vcpus":1,"mem_mib":2048,"disk":{{"new_mib":64}},"names":[],"any_name":false,"deadline_ms":{}}}"#, soon), "limit"),
+        (format!(r#"{{"id":"v-2","vcpus":1,"mem_mib":1024,"disk":{{"new_mib":256}},"names":[],"any_name":false,"deadline_ms":{}}}"#, soon), "limit"),
+        (format!(r#"{{"id":"v-2","vcpus":1,"mem_mib":1024,"disk":{{"new_mib":64}},"names":["NoDot"],"any_name":false,"deadline_ms":{}}}"#, soon), "bad_request"),
+        (format!(r#"{{"id":"v-2","vcpus":1,"mem_mib":1024,"disk":{{"new_mib":64}},"names":["127.0.0.1"],"any_name":false,"deadline_ms":{}}}"#, soon), "bad_request"),
+        (format!(r#"{{"id":"v-2","vcpus":1,"mem_mib":1024,"disk":{{"copy_of":"nope"}},"names":[],"any_name":false,"deadline_ms":{}}}"#, now_ms() + 60_000), "not_found"),
+        (format!(r#"{{"id":"v-2","vcpus":1,"mem_mib":1024,"disk":{{"new_mib":64}},"names":[],"any_name":false,"deadline_ms":{}}}"#, now_ms() + 3600 * 1000 + 5_000), "bad_request"),
+    ] {
+        let (status, _, resp) = http(&sock, "POST", "/v1/vms", Some(&body), &[]);
+        let text = String::from_utf8_lossy(&resp).to_string();
+        assert_eq!(json(&resp)["error"]["code"].as_str().unwrap(), code, "{body}: {text}");
+        assert_ne!(status, 201);
+    }
+    assert_eq!(rt.list().len(), 0, "nothing was made");
+    let (status, v) = create(&sock, "v-1", now_ms() + 60_000);
+    assert_eq!(status, 201, "{v}");
+    let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&create_body("v-2", now_ms() + 60_000)), &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (429, "limit"), "one slot");
+    drop(server);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_reserve_and_the_disks_sum() {
+    let mut limits = Limits::default();
+    limits.disks_max_bytes = 100 << 20;
+    let (_dir, _rt, _fake, _server, sock) = setup("disks", limits, None);
+    let (status, _) = create(&sock, "v-1", now_ms() + 60_000);
+    assert_eq!(status, 201);
+    let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&create_body("v-2", now_ms() + 60_000)), &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (429, "limit"), "two 64 MiB disks are over 100 MiB");
+    let (status, _, _) = http(&sock, "DELETE", "/v1/vms/v-1", None, &[]);
+    assert_eq!(status, 204);
+
+    let mut limits = Limits::default();
+    limits.state_reserve_bytes = 1 << 50;
+    let (dir, _rt, _fake, _server, sock) = setup("reserve", limits, None);
+    let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&create_body("v-1", now_ms() + 60_000)), &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (429, "limit"));
+    assert!(!dir.path().join("state/vms/v-1").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deadlines_end_the_guest_whatever_the_broker_does() {
+    let mut limits = Limits::default();
+    limits.halt_grace_secs = 1;
+    let (_dir, rt, _fake, _server, sock) = setup("deadline", limits, None);
+    let (status, v) = create(&sock, "v-1", now_ms() + 1_500);
+    assert_eq!(status, 201, "{v}");
+    let v = wait_state(&sock, "v-1", "stopped", Duration::from_secs(10)).await;
+    assert_eq!(v["last_end"]["reason"], "deadline");
+    assert_eq!(rt.slots_free(), 2);
+
+    // moved further: the guest lives past the first deadline
+    let (status, _) = create(&sock, "v-2", now_ms() + 1_500);
+    assert_eq!(status, 201);
+    let later = now_ms() + 60_000;
+    let (status, _, _) = http(&sock, "POST", "/v1/vms/v-2/deadline", Some(&format!(r#"{{"deadline_ms":{later}}}"#)), &[]);
+    assert_eq!(status, 200);
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    assert_eq!(get(&sock, "v-2")["state"], "running", "the deadline moved");
+    // moved nearer: it ends
+    let (status, _) = create(&sock, "v-3", now_ms() + 60_000);
+    assert_eq!(status, 201);
+    let (status, _, _) = http(&sock, "POST", "/v1/vms/v-3/deadline", Some(&format!(r#"{{"deadline_ms":{}}}"#, now_ms() + 700)), &[]);
+    assert_eq!(status, 200);
+    let v = wait_state(&sock, "v-3", "stopped", Duration::from_secs(10)).await;
+    assert_eq!(v["last_end"]["reason"], "deadline");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_crash_a_killed_guest_and_a_failed_boot() {
+    let mut limits = Limits::default();
+    limits.halt_grace_secs = 1;
+    limits.halt_ack_secs = 1;
+    let (_dir, _rt, fake, _server, sock) = setup("ends", limits, None);
+    fake.set(|b| b.exit_after = Some(Duration::from_millis(400)));
+    let (status, _) = create(&sock, "crash", now_ms() + 60_000);
+    assert_eq!(status, 201);
+    let v = wait_state(&sock, "crash", "stopped", Duration::from_secs(10)).await;
+    assert_eq!(v["last_end"]["reason"], "crash");
+
+    fake.set(|b| {
+        b.exit_after = None;
+        b.ignore_halt = true;
+    });
+    let (status, _) = create(&sock, "stubborn", now_ms() + 60_000);
+    assert_eq!(status, 201);
+    let t0 = Instant::now();
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/stubborn/stop", None, &[]);
+    assert_eq!(status, 200);
+    let v = json(&body);
+    assert_eq!(v["last_end"]["reason"], "killed");
+    assert!(t0.elapsed() >= Duration::from_millis(900) && t0.elapsed() < Duration::from_secs(6), "the grace, then SIGKILL: {:?}", t0.elapsed());
+
+    fake.set(|b| {
+        b.ignore_halt = false;
+        b.fail_boot = true;
+    });
+    let (status, _, resp) = http(&sock, "POST", "/v1/vms", Some(&create_body("noboot", now_ms() + 60_000)), &[]);
+    fake.set(|b| b.fail_boot = false);
+    let text = String::from_utf8_lossy(&resp).to_string();
+    assert_eq!((status, json(&resp)["error"]["code"].as_str().unwrap()), (502, "boot_failed"), "{text}");
+    assert!(text.contains("ready"), "{text}");
+    let (status, _, _) = http(&sock, "GET", "/v1/vms/noboot", None, &[]);
+    assert_eq!(status, 404, "a failed create removes everything it made");
+    let (status, _, _resp) = http(&sock, "POST", "/v1/vms", Some(&create_body("kept", now_ms() + 60_000)), &[]);
+    assert_eq!(status, 201);
+    http(&sock, "POST", "/v1/vms/kept/stop", None, &[]);
+    fake.set(|b| b.fail_boot = true);
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/kept/start", Some(&format!(r#"{{"vcpus":1,"mem_mib":1024,"names":[],"any_name":false,"deadline_ms":{}}}"#, now_ms() + 60_000)), &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (502, "boot_failed"));
+    assert_eq!(get(&sock, "kept")["state"], "stopped", "a failed start leaves the guest stopped, its disk kept");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_guest_that_ends_without_a_status_ends_as_a_crash() {
+    // The waiter's wait gave no status: the process has ended all the same. The guest's task
+    // must end it (it asked again at once, without end), and its end must not take it for a
+    // process that survived SIGKILL.
+    let (_dir, rt, fake, _server, sock) = setup("no-status", Limits::default(), None);
+    fake.set(|b| {
+        b.exit_after = Some(Duration::from_millis(300));
+        b.exit_without_status = true;
+    });
+    let (status, _) = create(&sock, "g", now_ms() + 60_000);
+    assert_eq!(status, 201);
+    let v = wait_state(&sock, "g", "stopped", Duration::from_secs(5)).await;
+    assert_eq!(v["last_end"]["reason"], "crash", "{v}");
+    assert_eq!(rt.slots_free(), 2, "its slot is free again");
+    assert_eq!(fake.state.halts.load(Ordering::SeqCst), 0, "a guest that has ended is not asked to halt");
+    assert_eq!(fake.alive(), 0, "and it was finished");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn copy_of_a_stopped_guest() {
+    let (dir, _rt, _fake, _server, sock) = setup("copy", Limits::default(), None);
+    let (status, _) = create(&sock, "src", now_ms() + 60_000);
+    assert_eq!(status, 201);
+    let body = format!(r#"{{"id":"dst","vcpus":1,"mem_mib":1024,"disk":{{"copy_of":"src"}},"names":[],"any_name":false,"deadline_ms":{}}}"#, now_ms() + 60_000);
+    let (status, _, resp) = http(&sock, "POST", "/v1/vms", Some(&body), &[]);
+    assert_eq!((status, json(&resp)["error"]["code"].as_str().unwrap()), (409, "conflict"), "copy_of of a running guest");
+    let (status, _, _) = http(&sock, "POST", "/v1/vms/src/stop", None, &[]);
+    assert_eq!(status, 200);
+    // the source's bytes: a pattern in its disk file, found in the copy
+    let src = dir.path().join("state/vms/src/work.ext4");
+    let mut f = std::fs::OpenOptions::new().write(true).open(&src).unwrap();
+    use std::io::Seek;
+    f.seek(std::io::SeekFrom::Start(1 << 20)).unwrap();
+    f.write_all(b"the workspace's bytes").unwrap();
+    drop(f);
+    let (status, _, v) = http(&sock, "POST", "/v1/vms", Some(&body), &[]);
+    let text = String::from_utf8_lossy(&v).to_string();
+    assert_eq!(status, 201, "{text}");
+    let v = json(&v);
+    assert_eq!(v["disk_size_bytes"], 64 << 20);
+    let dst = dir.path().join("state/vms/dst/work.ext4");
+    let bytes = std::fs::read(&dst).unwrap();
+    assert_eq!(&bytes[(1 << 20)..(1 << 20) + 21], b"the workspace's bytes");
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(std::fs::metadata(&dst).unwrap().permissions().mode() & 0o777, 0o600);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn open_relays_without_reading() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (dir, _rt, fake, _server, sock) = setup("open", Limits::default(), None);
+    fake_agent_socket(&fake, "relay", dir.path(), |mut s: UnixStream| {
+        tokio::spawn(async move {
+            s.write_all(&[0, 0, 0, 30, 0x01, b'{']).await.unwrap(); // a ready frame's first bytes, the broker's to read
+            let mut buf = [0u8; 1024];
+            loop {
+                let n = match s.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                if s.write_all(&buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+        });
+    });
+    let (status, _) = create(&sock, "relay", now_ms() + 60_000);
+    assert_eq!(status, 201);
+    let mut s = UnixStream::connect(&sock).await.unwrap();
+    s.write_all(b"POST /v1/vms/relay/open HTTP/1.1\r\nHost: runner\r\nConnection: upgrade\r\nUpgrade: sb-agent\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        s.read_exact(&mut byte).await.unwrap();
+        head.push(byte[0]);
+        if head.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+    let head = String::from_utf8(head).unwrap();
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    assert!(head.to_ascii_lowercase().contains("upgrade: sb-agent"), "{head}");
+    let mut got = Vec::new();
+    let mut sent = false;
+    let t0 = Instant::now();
+    while got.len() < 6 + 21 && t0.elapsed() < Duration::from_secs(10) {
+        let mut buf = [0u8; 64];
+        let n = s.read(&mut buf).await.unwrap();
+        assert!(n > 0);
+        got.extend_from_slice(&buf[..n]);
+        if got.len() >= 6 && !sent {
+            sent = true;
+            s.write_all(b"the broker's own bytes\n").await.unwrap();
+        }
+    }
+    assert_eq!(got, [b"\x00\x00\x00\x1e\x01{".to_vec(), b"the broker's own bytes\n".to_vec()].concat());
+    // a stopped guest: conflict
+    http(&sock, "POST", "/v1/vms/relay/stop", None, &[]);
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/relay/open", None, &[("Connection", "close, upgrade"), ("Upgrade", "sb-agent")]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (409, "conflict"));
+    // With the broker's exact headers (no `close`): the refusal still comes, as the broker reads it.
+    let mut s = UnixStream::connect(&sock).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        s.write_all(b"POST /v1/vms/relay/open HTTP/1.1\r\nHost: runner\r\nConnection: upgrade\r\nUpgrade: sb-agent\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+        let mut buf = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            let n = s.read(&mut byte).await.unwrap();
+            assert!(n > 0);
+            buf.push(byte[0]);
+            if buf.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        String::from_utf8(buf).unwrap()
+    })
+    .await
+    .expect("the refusal comes within 5 s");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_uid_is_closed_before_a_byte_is_read() {
+    // The listener admits uid 0 alone; the test runs as another uid, so its connection is closed
+    // unread: an end of stream, not a response.
+    let (dir, rt, _fake, server, _sock) = setup("peer", Limits::default(), None);
+    let mut cfg = (*rt.cfg).clone();
+    cfg.listen.path = dir.path().join("api2.sock");
+    let cfg = Arc::new(cfg);
+    let listener = api::bind(&cfg).await.unwrap();
+    let router = api::router(rt.clone());
+    let refused = listener.refused.clone();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    drop(server);
+    let uid = unsafe { libc::getuid() };
+    if uid == 0 {
+        srv.abort();
+        return; // root is the configured peer here; nothing to show
+    }
+    let mut s = std::os::unix::net::UnixStream::connect(dir.path().join("api2.sock")).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    // The runner may close the connection before this write lands (that is the point): a broken
+    // pipe here is the same refusal seen sooner, not a failure.
+    match s.write_all(b"GET /v1/health HTTP/1.1\r\nHost: x\r\n\r\n") {
+        Ok(()) => {}
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset) => {}
+        Err(e) => panic!("{e}"),
+    }
+    let mut buf = [0u8; 16];
+    let n = s.read(&mut buf).unwrap_or(0);
+    assert_eq!(n, 0, "closed before a byte was read");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while refused.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(refused.load(Ordering::SeqCst), 1);
+    let st = std::fs::metadata(dir.path().join("api2.sock")).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(st.permissions().mode() & 0o777, 0o600);
+    srv.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_finds_what_the_last_runner_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let vms = state.join("vms");
+    std::fs::create_dir_all(vms.join("running-1")).unwrap();
+    std::fs::create_dir_all(vms.join("starting-1")).unwrap();
+    std::fs::create_dir_all(vms.join("stopped-1")).unwrap();
+    std::fs::create_dir_all(vms.join("restarting-1")).unwrap();
+    std::fs::create_dir_all(state.join("jail/firecracker/running-1/root")).unwrap();
+    std::fs::create_dir_all(state.join("jail/firecracker/running-1/root/dev")).unwrap();
+    std::fs::write(state.join("jail/firecracker/running-1/root/vm.json"), "{}").unwrap();
+    for (id, st) in [("running-1", "running"), ("starting-1", "starting"), ("stopped-1", "stopped"), ("restarting-1", "starting")] {
+        std::fs::write(vms.join(id).join("work.ext4"), vec![0u8; 4096]).unwrap();
+        let now = now_ms();
+        // A create that never finished has no `started_ms`; a start that never finished does.
+        let started = if id == "starting-1" { "null".to_string() } else { (now - 4000).to_string() };
+        let text = format!(
+            r#"{{"id":"{id}","state":"{st}","vcpus":1,"mem_mib":1024,"disk_size_bytes":1048576,"session_start_ms":{now},"started_ms":{started},"deadline_ms":{},"boot_ms":1000,"work":"rw","last_end":null,"last_cpu_usec":321000,"slot":1}}"#,
+            now + 60000
+        );
+        std::fs::write(vms.join(id).join("meta.json"), text).unwrap();
+    }
+    let sock = dir.path().join("api.sock");
+    let cfg = Arc::new(Config::for_tests(state.clone(), sock, Limits::default()));
+    let fake = Arc::new(FakeLauncher::new());
+    let rt = Runtime::new(cfg, fake as Arc<dyn sb_runner::launcher::Launcher>, None);
+    rt.reconcile();
+    let v: serde_json::Value = serde_json::to_value(rt.list()).unwrap();
+    assert_eq!(v.as_array().unwrap().len(), 3, "{v}");
+    assert!(v.as_array().unwrap().iter().all(|g| g.get("slot").is_none()), "the record's slot is not the API's: {v}");
+    let r = rt.get("restarting-1").unwrap();
+    assert_eq!(r.state(), State::Stopped, "a start that never finished leaves its guest stopped");
+    assert!(r.meta().last_end.is_none(), "its last end is the one before");
+    assert!(vms.join("restarting-1/work.ext4").exists(), "its disk is kept");
+    assert_eq!(rt.slots_free(), 2, "no stale process: no slot kept");
+    let r = rt.get("running-1").unwrap();
+    assert_eq!(r.state(), State::Stopped);
+    assert_eq!(r.meta().last_end.unwrap().reason, "runner_restart");
+    assert_eq!(r.meta().last_end.unwrap().usage.cpu_usec, 321000, "the last reading stands");
+    let d = r.meta().last_end.unwrap().usage.duration_ms;
+    assert!((3900..=5000).contains(&d), "duration {d}");
+    assert!(r.meta().last_end.unwrap().usage.egress_bytes == 0);
+    assert!(r.meta().last_end.unwrap().usage.names.is_empty(), "no last counters: no names");
+    let s = rt.get("stopped-1").unwrap();
+    assert!(s.meta().last_end.is_none(), "a stopped guest is left as it was");
+    assert!(rt.get("starting-1").is_err(), "a create that never finished goes");
+    assert!(!vms.join("starting-1").exists());
+    assert!(!state.join("jail/firecracker/running-1").exists(), "the stale jail is gone");
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(std::fs::metadata(vms.join("running-1/work.ext4")).unwrap().permissions().mode() & 0o777, 0o600);
+    // the meta on disk says stopped too
+    let text = std::fs::read_to_string(vms.join("running-1/meta.json")).unwrap();
+    assert!(text.contains("\"state\": \"stopped\"") || text.contains("\"state\":\"stopped\""));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_proxy_process_speaks_the_control_protocol() {
+    use std::os::unix::io::AsRawFd;
+    let dir = tempfile::tempdir().unwrap();
+    let (spawner, _thread) = sb_runner::spawner::Spawner::new();
+    let listener = std::os::unix::net::UnixListener::bind(dir.path().join("v.sock_1080")).unwrap();
+    let cgroup = dir.path().join("cgroup.procs");
+    std::fs::write(&cgroup, "").unwrap();
+    let spec = ProxySpec {
+        path: PathBuf::from(env!("CARGO_BIN_EXE_sb-fake-proxy")),
+        own: vec!["10.0.0.0/8".into()],
+        uid: unsafe { libc::getuid() },
+        gid: unsafe { libc::getgid() },
+        listener: listener.as_raw_fd(),
+        cgroup_procs: std::ffi::CString::new(cgroup.as_os_str().as_encoded_bytes()).unwrap(),
+    };
+    let policy = Policy { names: vec!["example.com".into()], any_name: false };
+    let mut p = ProxyProcess::start(&spawner, spec.clone(), &policy).await.expect("the fake proxy starts");
+    p.set_policy(&Policy { names: vec![], any_name: true }).await.expect("ok");
+    let c = p.counters().await.expect("counters");
+    assert_eq!((c.tunnels_open, c.granted, c.egress_bytes, c.ingress_bytes), (0, 0, 0, 0));
+    // The names, as the fake counts its policies: one grant for the start's, and its drop.
+    let example = sb_runner::meta::NameCounts { granted: 1, refused: [("policy_changed".to_string(), 1)].into_iter().collect() };
+    assert_eq!(c.names, [("example.com".to_string(), example.clone())].into_iter().collect());
+    assert_eq!(std::fs::read_to_string(&cgroup).unwrap_or_default(), "0\n", "the proxy joined its cgroup before exec");
+    p.set_policy(&Policy { names: vec!["github.com".into()], any_name: false }).await.expect("ok");
+    let last = p.shutdown().await;
+    assert_eq!((last.tunnels_open, last.granted, last.egress_bytes, last.ingress_bytes), (0, 0, 0, 0));
+    let github = sb_runner::meta::NameCounts { granted: 1, refused: Default::default() };
+    assert_eq!(last.names, [("example.com".to_string(), example), ("github.com".to_string(), github)].into_iter().collect(), "the last counters carry the names");
+    // A line that does not parse ends the proxy: exit 2.
+    let listener2 = std::os::unix::net::UnixListener::bind(dir.path().join("v2.sock_1080")).unwrap();
+    let spec2 = ProxySpec { listener: listener2.as_raw_fd(), ..spec.clone() };
+    let mut p2 = ProxyProcess::start(&spawner, spec2, &policy).await.unwrap();
+    p2.send_raw(b"not a line the proxy knows\n").await.unwrap();
+    let status = p2.exited().await.expect("the proxy ended");
+    assert_eq!(status.code(), Some(2));
+    // stdin's end is a shutdown: dropped without a shutdown line, the proxy exits 0 and is gone.
+    let listener3 = std::os::unix::net::UnixListener::bind(dir.path().join("v3.sock_1080")).unwrap();
+    let spec3 = ProxySpec { listener: listener3.as_raw_fd(), ..spec.clone() };
+    let p3 = ProxyProcess::start(&spawner, spec3, &policy).await.unwrap();
+    let pid = p3.pid();
+    drop(p3);
+    let t0 = Instant::now();
+    while Path::new(&format!("/proc/{pid}")).exists() && t0.elapsed() < Duration::from_secs(5) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!Path::new(&format!("/proc/{pid}")).exists(), "the proxy ended with stdin");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_proxy_that_floods_the_runner_is_killed_and_its_guest_with_it() {
+    use std::os::unix::io::AsRawFd;
+    // The fake proxy started under a name ending in `-flood` writes answers nobody asked for,
+    // without end. The runner queues QUEUE_MAX of them at most, then kills it through its pidfd;
+    // the guest (here a `sleep`, as Firecracker would be) is killed with it.
+    let dir = tempfile::tempdir().unwrap();
+    let flood = dir.path().join("sb-fake-proxy-flood");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_sb-fake-proxy"), &flood).unwrap();
+    let (spawner, _thread) = sb_runner::spawner::Spawner::new();
+    let listener = std::os::unix::net::UnixListener::bind(dir.path().join("v.sock_1080")).unwrap();
+    let cgroup = dir.path().join("cgroup.procs");
+    std::fs::write(&cgroup, "").unwrap();
+    let spec = ProxySpec {
+        path: flood,
+        own: vec![],
+        uid: unsafe { libc::getuid() },
+        gid: unsafe { libc::getgid() },
+        listener: listener.as_raw_fd(),
+        cgroup_procs: std::ffi::CString::new(cgroup.as_os_str().as_encoded_bytes()).unwrap(),
+    };
+    let mut guest = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+    let guest_pidfd = Arc::new(sb_runner::linux::Pidfd::open(guest.id()).unwrap());
+    let (guest_tx, guest_rx) = tokio::sync::watch::channel(None);
+    let waiter = std::thread::spawn(move || {
+        let _ = guest_tx.send(Some(guest.wait().ok()));
+    });
+    let mut p = ProxyProcess::start(&spawner, spec, &Policy::default()).await.expect("ready came first");
+    sb_runner::proxy::end_the_guest_with_its_proxy(p.exit_watch(), guest_rx.clone(), guest_pidfd);
+    use std::os::unix::process::ExitStatusExt;
+    let status = p.exited().await.expect("the flooding proxy was ended");
+    assert_eq!(status.signal(), Some(libc::SIGKILL), "{status:?}");
+    let mut rx = guest_rx;
+    let ended = *tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|s| s.is_some())).await.expect("the guest ended with its proxy").unwrap();
+    assert_eq!(ended.flatten().and_then(|s| s.signal()), Some(libc::SIGKILL));
+    waiter.join().unwrap();
+}
+
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_proxy_whose_start_fails_is_killed_and_reaped_before_the_error() {
+    use std::os::unix::io::AsRawFd;
+    // The fake proxy under a name ending in `-deaf` closes its control channel at once and never
+    // exits on its own: the start fails, and must not leave it running (it would hold its
+    // cgroup, and so its slot's next boot, for ever).
+    let dir = tempfile::tempdir().unwrap();
+    let deaf = dir.path().join("sb-fake-proxy-deaf");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_sb-fake-proxy"), &deaf).unwrap();
+    let (spawner, _thread) = sb_runner::spawner::Spawner::new();
+    let listener = std::os::unix::net::UnixListener::bind(dir.path().join("v.sock_1080")).unwrap();
+    let cgroup = dir.path().join("cgroup.procs");
+    std::fs::write(&cgroup, "").unwrap();
+    let spec = ProxySpec {
+        path: deaf.clone(),
+        own: vec![],
+        uid: unsafe { libc::getuid() },
+        gid: unsafe { libc::getgid() },
+        listener: listener.as_raw_fd(),
+        cgroup_procs: std::ffi::CString::new(cgroup.as_os_str().as_encoded_bytes()).unwrap(),
+    };
+    let t0 = Instant::now();
+    let started = ProxyProcess::start(&spawner, spec, &Policy::default()).await;
+    assert!(started.is_err(), "a proxy that closed its control channel did not start");
+    assert!(t0.elapsed() < Duration::from_secs(8), "it failed at once, not at the ready's limit: {:?}", t0.elapsed());
+    let pid: i32 = std::fs::read_to_string(dir.path().join("sb-fake-proxy-deaf.pid")).unwrap().trim().parse().unwrap();
+    let left = Path::new(&format!("/proc/{pid}")).exists();
+    if left {
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+    assert!(!left, "the proxy is killed and reaped before the start's error comes back");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stopped_and_restarted_guest_is_not_ended_by_the_old_session_s_task() {
+    // The task of the first session sees its process exit (the stop's halt) only after the start
+    // has put a new session in the guest: it must not end that one as a crash.
+    let (_dir, _rt, fake, _server, sock) = setup("aba", Limits::default(), None);
+    let (status, _) = create(&sock, "g", now_ms() + 60_000);
+    assert_eq!(status, 201);
+    let (status, _, _) = http(&sock, "POST", "/v1/vms/g/stop", None, &[]);
+    assert_eq!(status, 200);
+    let (status, _, _) = http(&sock, "POST", "/v1/vms/g/start", Some(&format!(r#"{{"vcpus":1,"mem_mib":512,"names":[],"any_name":false,"deadline_ms":{}}}"#, now_ms() + 60_000)), &[]);
+    assert_eq!(status, 200);
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let v = get(&sock, "g");
+    assert_eq!(v["state"], "running", "{v}");
+    assert_eq!(v["work"], "rw");
+    assert!(v["boot_ms"].is_u64());
+    assert_eq!(fake.alive(), 1);
+    assert_eq!(fake.state.finishes.load(Ordering::SeqCst), 1, "only the first session was finished");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_process_that_survives_sigkill_keeps_its_slot() {
+    let mut limits = Limits::default();
+    limits.halt_grace_secs = 1;
+    limits.halt_ack_secs = 1;
+    let (_dir, rt, fake, _server, sock) = setup("unkillable", limits, Some(1));
+    fake.set(|b| {
+        b.ignore_halt = true;
+        b.ignore_kill = true;
+    });
+    let (status, _) = create(&sock, "g", now_ms() + 60_000);
+    assert_eq!(status, 201);
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/g/stop", None, &[]);
+    assert_eq!(status, 200);
+    let v = json(&body);
+    assert_eq!(v["state"], "stopped");
+    assert_eq!(v["last_end"]["reason"], "killed");
+    let (_, _, body) = http(&sock, "GET", "/v1/health", None, &[]);
+    assert_eq!(json(&body)["slots_free"], 0, "the slot stays taken while the process lives");
+    assert_eq!(fake.alive(), 1, "nothing was finished under the live process");
+    assert_eq!(rt.slots_held(), vec![Some("g".to_string())]);
+    // Another create cannot take that slot.
+    let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&create_body("h", now_ms() + 60_000)), &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (429, "limit"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kept_slot_is_never_freed_by_another_session_and_its_guest_neither_starts_nor_goes() {
+    // Two slots: the one a process that survived SIGKILL keeps, and one free. A start of that
+    // guest would build its jail over the live process's and free the kept slot at its end:
+    // it is refused, and so is a delete (the record says which slot a restart keeps).
+    let mut limits = Limits::default();
+    limits.halt_grace_secs = 1;
+    limits.halt_ack_secs = 1;
+    let (_dir, rt, fake, _server, sock) = setup("kept", limits, Some(2));
+    fake.set(|b| {
+        b.ignore_halt = true;
+        b.ignore_kill = true;
+    });
+    let (status, _) = create(&sock, "g", now_ms() + 60_000);
+    assert_eq!(status, 201);
+    let (status, _, _) = http(&sock, "POST", "/v1/vms/g/stop", None, &[]);
+    assert_eq!(status, 200);
+    fake.set(|b| {
+        b.ignore_halt = false;
+        b.ignore_kill = false;
+    });
+    assert_eq!(rt.slots_held(), vec![Some("g".to_string()), None]);
+    let start = format!(r#"{{"vcpus":1,"mem_mib":512,"names":[],"any_name":false,"deadline_ms":{}}}"#, now_ms() + 60_000);
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/g/start", Some(&start), &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (409, "conflict"), "{}", String::from_utf8_lossy(&body));
+    let (status, _, body) = http(&sock, "DELETE", "/v1/vms/g", None, &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (409, "conflict"));
+    assert!(_dir.path().join("state/vms/g/meta.json").exists(), "the record stays");
+    let text = std::fs::read_to_string(_dir.path().join("state/vms/g/meta.json")).unwrap();
+    assert!(text.contains("\"slot\": 0"), "the record says the slot it keeps: {text}");
+    assert!(get(&sock, "g").get("slot").is_none(), "the slot is the record's, not the API's");
+    // Another guest takes the free slot; its end frees that slot alone.
+    let (status, _) = create(&sock, "h", now_ms() + 60_000);
+    assert_eq!(status, 201);
+    assert_eq!(rt.slots_held(), vec![Some("g".to_string()), Some("h".to_string())]);
+    let (status, _, _) = http(&sock, "POST", "/v1/vms/h/stop", None, &[]);
+    assert_eq!(status, 200);
+    assert_eq!(rt.slots_held(), vec![Some("g".to_string()), None]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_boot_whose_process_survives_keeps_its_slot() {
+    let (_dir, rt, fake, _server, sock) = setup("boot-survives", Limits::default(), Some(3));
+    fake.set(|b| {
+        b.fail_boot = true;
+        b.fail_boot_survives = true;
+    });
+    let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&create_body("c", now_ms() + 60_000)), &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (502, "boot_failed"));
+    assert_eq!(rt.slots_held(), vec![Some("c".to_string()), None, None], "the create's slot stays taken");
+    let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&create_body("c", now_ms() + 60_000)), &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (409, "conflict"), "its id is not made again");
+    // A start whose boot fails so: the guest stays stopped, its slot taken, its record says which.
+    fake.set(|b| b.fail_boot = false);
+    let (status, _) = create(&sock, "s", now_ms() + 60_000);
+    assert_eq!(status, 201);
+    let (status, _, _) = http(&sock, "POST", "/v1/vms/s/stop", None, &[]);
+    assert_eq!(status, 200);
+    fake.set(|b| b.fail_boot = true);
+    let start = format!(r#"{{"vcpus":1,"mem_mib":512,"names":[],"any_name":false,"deadline_ms":{}}}"#, now_ms() + 60_000);
+    let (status, _, _) = http(&sock, "POST", "/v1/vms/s/start", Some(&start), &[]);
+    assert_eq!(status, 502);
+    assert_eq!(get(&sock, "s")["state"], "stopped");
+    assert_eq!(rt.slots_held(), vec![Some("c".to_string()), Some("s".to_string()), None]);
+    assert!(std::fs::read_to_string(_dir.path().join("state/vms/s/meta.json")).unwrap().contains("\"slot\": 1"));
+    fake.set(|b| b.fail_boot = false);
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/s/start", Some(&start), &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (409, "conflict"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_create_whose_process_survives_keeps_its_record_so_a_restart_keeps_its_slot_alone() {
+    // The record is what tells a restart which slot a stale process holds where /proc does not
+    // (ProtectProc=invisible): a failed create whose process survived its SIGKILL keeps it, so
+    // the restart keeps that one slot, not every slot.
+    let (dir, rt, fake, _server, sock) = setup("survivor-record", Limits::default(), Some(3));
+    let (status, _) = create(&sock, "a", now_ms() + 60_000);
+    assert_eq!(status, 201);
+    fake.set(|b| {
+        b.fail_boot = true;
+        b.fail_boot_survives = true;
+    });
+    let (status, _, _) = http(&sock, "POST", "/v1/vms", Some(&create_body("c", now_ms() + 60_000)), &[]);
+    assert_eq!(status, 502);
+    assert_eq!(rt.slots_held(), vec![Some("a".to_string()), Some("c".to_string()), None]);
+    let record = dir.path().join("state/vms/c/meta.json");
+    let text = std::fs::read_to_string(&record).expect("the record is kept");
+    assert!(text.contains("\"slot\": 1") && text.contains("\"starting\""), "{text}");
+    let (status, _, _) = http(&sock, "GET", "/v1/vms/c", None, &[]);
+    assert_eq!(status, 404, "a create that failed is no guest");
+    // A restart with the process still in its cgroup, its uid hidden: its slot alone is kept.
+    let hidden = 0x3fff_fff0;
+    let rt2 = Runtime::new(rt.cfg.clone(), Arc::new(FakeLauncher::new()) as Arc<dyn sb_runner::launcher::Launcher>, None);
+    rt2.reconcile_with_stale_for_test(vec![("c".to_string(), vec![hidden])]);
+    assert_eq!(rt2.slots_held(), vec![None, Some("c".to_string()), None], "that slot, not every slot");
+    assert!(rt2.get("c").is_err(), "still no guest");
+    assert!(rt2.get("a").is_ok());
+    assert!(record.exists(), "and the record stays for the next restart");
+    // A restart once the process is gone: the record goes, and so does the slot.
+    let rt3 = Runtime::new(rt.cfg.clone(), Arc::new(FakeLauncher::new()) as Arc<dyn sb_runner::launcher::Launcher>, None);
+    rt3.reconcile();
+    assert_eq!(rt3.slots_free(), 3);
+    assert!(!dir.path().join("state/vms/c").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn creates_of_one_id_at_once_take_one_slot() {
+    // The id is claimed under the map's write lock before a slot is taken: of creates of one id
+    // at once, one is made and every other is `exists`, none takes a slot or frees another's.
+    let (_dir, rt, fake, _server, sock) = setup("same-id", Limits::default(), Some(3));
+    fake.set(|b| b.boot_delay = Duration::from_millis(300));
+    let barrier = Arc::new(std::sync::Barrier::new(8));
+    let threads: Vec<_> = (0..8)
+        .map(|_| {
+            let (sock, barrier) = (sock.clone(), barrier.clone());
+            std::thread::spawn(move || {
+                barrier.wait();
+                let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&create_body("dup", now_ms() + 60_000)), &[]);
+                (status, json(&body))
+            })
+        })
+        .collect();
+    let answers: Vec<(u16, serde_json::Value)> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+    let made = answers.iter().filter(|(s, _)| *s == 201).count();
+    assert_eq!(made, 1, "{answers:?}");
+    for (status, v) in answers.iter().filter(|(s, _)| *s != 201) {
+        assert_eq!((*status, v["error"]["code"].as_str().unwrap()), (409, "exists"), "{v}");
+    }
+    assert_eq!(rt.slots_held().iter().filter(|s| s.is_some()).count(), 1, "{:?}", rt.slots_held());
+    assert_eq!(get(&sock, "dup")["state"], "running");
+    let (status, _, _) = http(&sock, "POST", "/v1/vms/dup/stop", None, &[]);
+    assert_eq!(status, 200);
+    assert_eq!(rt.slots_free(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_create_refused_for_want_of_a_slot_reserves_nothing() {
+    // One slot and room for two 64 MiB disks: creates refused `no slot free` must not leave
+    // their disks' bytes reserved, or the pool shrinks with every refusal.
+    let mut limits = Limits::default();
+    limits.disks_max_bytes = 150 << 20;
+    let (_dir, _rt, _fake, _server, sock) = setup("leak", limits, Some(1));
+    let (status, _) = create(&sock, "a", now_ms() + 60_000);
+    assert_eq!(status, 201);
+    for id in ["b", "c", "d"] {
+        let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&create_body(id, now_ms() + 60_000)), &[]);
+        assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (429, "limit"));
+        assert!(String::from_utf8_lossy(&body).contains("slot"), "{}", String::from_utf8_lossy(&body));
+    }
+    let (status, _, _) = http(&sock, "DELETE", "/v1/vms/a", None, &[]);
+    assert_eq!(status, 204);
+    let (status, v) = create(&sock, "e", now_ms() + 60_000);
+    assert_eq!(status, 201, "the refusals reserved nothing: {v}");
+    let (_, _, body) = http(&sock, "GET", "/v1/health", None, &[]);
+    assert_eq!(json(&body)["disks_bytes"], 64 << 20);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn open_refuses_a_planted_socket_unwritten_and_ends_the_guest() {
+    // The guest's vsock is served by another process than its Firecracker (a guest that left
+    // its VMM): `open` closes it before a byte is written (no CONNECT line arrives), answers an
+    // error, and ends the guest.
+    let (dir, _rt, fake, _server, sock) = setup("planted", Limits::default(), None);
+    let relayed = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let r2 = relayed.clone();
+    fake_agent_socket(&fake, "p", dir.path(), move |_s: UnixStream| {
+        r2.fetch_add(1, Ordering::SeqCst);
+    });
+    let (status, _) = create(&sock, "p", now_ms() + 60_000);
+    assert_eq!(status, 201);
+    let mut guest = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+    fake.set(|b| b.agent_peer_pid = Some(guest.id()));
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/p/open", None, &[("Connection", "close, upgrade"), ("Upgrade", "sb-agent")]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (500, "internal"), "{}", String::from_utf8_lossy(&body));
+    let v = wait_state(&sock, "p", "stopped", Duration::from_secs(10)).await;
+    assert_eq!(v["last_end"]["reason"], "crash", "{v}");
+    assert!(fake.state.vsock_connections.load(Ordering::SeqCst) >= 1, "the runner did connect");
+    assert_eq!(fake.state.vsock_connect_lines.load(Ordering::SeqCst), 0, "and wrote nothing");
+    assert_eq!(relayed.load(Ordering::SeqCst), 0);
+    let _ = guest.kill();
+    let _ = guest.wait();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stale_process_whose_uid_is_hidden_keeps_its_slot() {
+    // Under the unit's ProtectProc=invisible the runner cannot read another uid's /proc entry:
+    // the slot of a stale process is then its record's, and with no record every slot is kept.
+    let (_dir, rt, _fake, _server, _sock) = setup("hidden", Limits::default(), Some(3));
+    let gone_pid = 0x3fff_fff0; // no such process: its uid cannot be read, as under ProtectProc
+    rt.keep_slots_of_stale_for_test("old-1", &[gone_pid], Some(1), Some(512));
+    assert_eq!(rt.slots_held(), vec![None, Some("old-1".to_string()), None]);
+    rt.keep_slots_of_stale_for_test("old-2", &[gone_pid], None, None);
+    assert_eq!(rt.slots_held(), vec![Some("old-2".to_string()), Some("old-1".to_string()), Some("old-2".to_string())], "fail closed: every slot");
+    // A uid /proc does show, of a slot's: that slot (this test's own uid is none of the slots'
+    // and falls back to the record, which says 2).
+    let (_dir2, rt2, _f, _s, _k) = setup("hidden2", Limits::default(), Some(3));
+    rt2.keep_slots_of_stale_for_test("old-3", &[std::process::id()], Some(2), Some(512));
+    assert_eq!(rt2.slots_held(), vec![None, None, Some("old-3".to_string())]);
+    let (status, _, body) = http(&_k, "POST", "/v1/vms", Some(&create_body("old-3", now_ms() + 60_000)), &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (409, "conflict"), "the id of a kept slot is not made again");
+}
+
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stopped_guest_s_disk_grows_and_never_shrinks() {
+    let mut limits = Limits::default();
+    limits.disk_mib_max = 256;
+    limits.disks_max_bytes = 200 << 20;
+    let (_dir, _rt, _fake, _server, sock) = setup("disk", limits, None);
+    let (status, v) = create(&sock, "g", now_ms() + 60_000);
+    assert_eq!(status, 201, "{v}");
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/g/disk", Some(r#"{"new_mib":128}"#), &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (409, "conflict"), "it runs");
+    let (status, _, _) = http(&sock, "POST", "/v1/vms/g/stop", None, &[]);
+    assert_eq!(status, 200);
+    let disk = _dir.path().join("state/vms/g/work.ext4");
+    let used = |d: &Path| {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(d).map(|m| m.blocks() * 512).unwrap_or(0)
+    };
+    let before = used(&disk);
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/g/disk", Some(r#"{"new_mib":128}"#), &[]);
+    let text = String::from_utf8_lossy(&body).to_string();
+    assert_eq!(status, 200, "{text}");
+    let v = json(&body);
+    assert_eq!(v["disk_size_bytes"], 128 << 20);
+    assert_eq!(std::fs::metadata(&disk).unwrap().len(), 128 << 20, "a sparse truncate");
+    assert!(used(&disk) <= before + 4096, "nothing was written: {}", used(&disk));
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(std::fs::metadata(&disk).unwrap().permissions().mode() & 0o777, 0o600);
+    let (status, _, _) = http(&sock, "POST", "/v1/vms/g/disk", Some(r#"{"new_mib":128}"#), &[]);
+    assert_eq!(status, 200, "the same size is no change");
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/g/disk", Some(r#"{"new_mib":64}"#), &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (400, "bad_request"), "never a shrink");
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/g/disk", Some(r#"{"new_mib":512}"#), &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (429, "limit"), "over disk_mib_max");
+    // 128 MiB held, 200 MiB at most: 250 MiB is over (within disk_mib_max of 256).
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/g/disk", Some(r#"{"new_mib":250}"#), &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (429, "limit"), "over disks_max_bytes");
+    let (status, _, _) = http(&sock, "POST", "/v1/vms/g/start", Some(&format!(r#"{{"vcpus":1,"mem_mib":512,"names":[],"any_name":false,"deadline_ms":{}}}"#, now_ms() + 60_000)), &[]);
+    assert_eq!(status, 200);
+    let (_, _, body) = http(&sock, "GET", "/v1/vms/g", None, &[]);
+    assert_eq!(json(&body)["disk_size_bytes"], 128 << 20, "the record kept it through a start");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wildcard_entries_pass_as_they_are() {
+    let (dir, _rt, fake, _server, sock) = setup("wild", Limits::default(), None);
+    let body = format!(
+        r#"{{"id":"w","vcpus":1,"mem_mib":1024,"disk":{{"new_mib":64}},"names":["*.github.com","github.com"],"any_name":false,"deadline_ms":{}}}"#,
+        now_ms() + 60_000
+    );
+    let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&body), &[]);
+    assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+    for bad in [r#"{"names":["*"],"any_name":false}"#, r#"{"names":["*.com"],"any_name":false}"#, r#"{"names":["*github.com"],"any_name":false}"#, r#"{"names":["a.2b"],"any_name":false}"#] {
+        let (status, _, resp) = http(&sock, "PUT", "/v1/vms/w/names", Some(bad), &[]);
+        let text = String::from_utf8_lossy(&resp).to_string();
+        assert_eq!((status, json(&resp)["error"]["code"].as_str().unwrap()), (400, "bad_request"), "{bad}: {text}");
+    }
+    let (status, _, _) = http(&sock, "PUT", "/v1/vms/w/names", Some(r#"{"names":["*.github.com"],"any_name":false}"#), &[]);
+    assert_eq!(status, 200);
+    let _ = dir;
+    let _ = fake;
+}
+
+/// The proxy's last names reach the guest's `last_end.usage.names`, in the stop's answer, the
+/// guest's object and the list, and a new session's end replaces them (an end the runner did
+/// not see, its own restart, has none: `a_start_finds_what_the_last_runner_left`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_proxy_s_names_are_in_the_session_s_usage() {
+    let (dir, rt, fake, server, sock) = setup("names", Limits::default(), None);
+    let names = |n: u64| -> std::collections::BTreeMap<String, sb_runner::meta::NameCounts> {
+        [
+            ("github.com".to_string(), sb_runner::meta::NameCounts { granted: n, refused: Default::default() }),
+            ("evil.example.com".to_string(), sb_runner::meta::NameCounts { granted: 0, refused: [("not_allowed".to_string(), 2)].into_iter().collect() }),
+        ]
+        .into_iter()
+        .collect()
+    };
+    *fake.state.names.lock().unwrap() = names(3);
+    let (status, v) = create(&sock, "v-1", now_ms() + 60_000);
+    assert_eq!(status, 201, "{v}");
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-1/stop", None, &[]);
+    assert_eq!(status, 200);
+    let want = serde_json::json!({"github.com": {"granted": 3, "refused": {}}, "evil.example.com": {"granted": 0, "refused": {"not_allowed": 2}}});
+    assert_eq!(json(&body)["last_end"]["usage"]["names"], want);
+    assert_eq!(get(&sock, "v-1")["last_end"]["usage"]["names"], want);
+    let (_, _, body) = http(&sock, "GET", "/v1/vms", None, &[]);
+    assert_eq!(json(&body)["vms"][0]["last_end"]["usage"]["names"], want);
+    // The record keeps them (root's), for a restart's answers.
+    let record = std::fs::read_to_string(dir.path().join("state/vms/v-1/meta.json")).unwrap();
+    assert!(record.contains("evil.example.com"), "{record}");
+
+    // A new session's end: its own names.
+    *fake.state.names.lock().unwrap() = names(1);
+    let start = format!(r#"{{"vcpus":1,"mem_mib":512,"names":[],"any_name":false,"deadline_ms":{}}}"#, now_ms() + 60_000);
+    let (status, _, _) = http(&sock, "POST", "/v1/vms/v-1/start", Some(&start), &[]);
+    assert_eq!(status, 200);
+    let (_, _, body) = http(&sock, "POST", "/v1/vms/v-1/stop", None, &[]);
+    assert_eq!(json(&body)["last_end"]["usage"]["names"]["github.com"]["granted"], 1);
+    drop(rt);
+    server.abort();
+}
+
+// ---------------------------------------------------------------- the memory budget
+
+/// What a guest of `mem` MiB takes of the budget with the overheads' defaults (128 and 64).
+fn cost(mem: u64) -> u64 {
+    mem + 128 + 64
+}
+
+fn limits_with_budget(budget: u64, mem_max: u32) -> Limits {
+    let mut l = Limits::default();
+    l.mem_budget_mib = budget as u32;
+    l.mem_mib_max = mem_max;
+    l.halt_grace_secs = 1;
+    l.halt_ack_secs = 1;
+    l
+}
+
+fn create_mem(sock: &Path, id: &str, mem: u32) -> (u16, serde_json::Value) {
+    let body = create_body(id, now_ms() + 60_000).replace("\"mem_mib\":1024", &format!("\"mem_mib\":{mem}"));
+    let (status, _, body) = http(sock, "POST", "/v1/vms", Some(&body), &[]);
+    (status, json(&body))
+}
+
+fn start_body() -> String {
+    format!(r#"{{"vcpus":1,"mem_mib":512,"names":[],"any_name":false,"deadline_ms":{}}}"#, now_ms() + 60_000)
+}
+
+fn health(sock: &Path) -> serde_json::Value {
+    let (status, _, body) = http(sock, "GET", "/v1/health", None, &[]);
+    assert_eq!(status, 200);
+    json(&body)
+}
+
+fn refused_for_memory(status: u16, v: &serde_json::Value) {
+    assert_eq!((status, v["error"]["code"].as_str().unwrap()), (429, "limit"), "{v}");
+    assert!(v["error"]["message"].as_str().unwrap().contains("memory budget"), "{v}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn guests_are_admitted_up_to_the_budget_and_not_over_it() {
+    // Three guests of 512 MiB fill the budget exactly: a fourth is refused with the limit error
+    // and a message that says why, though slots are free; a stop gives its share back.
+    let (dir, rt, _fake, _server, sock) = setup("budget-edge", limits_with_budget(3 * cost(512), 512), Some(12));
+    let h = health(&sock);
+    assert_eq!((h["mem_budget_mib"].as_u64().unwrap(), h["mem_budget_free_mib"].as_u64().unwrap()), (3 * cost(512), 3 * cost(512)));
+    for (i, free) in [(1, 2 * cost(512)), (2, cost(512)), (3, 0)] {
+        let (status, v) = create_mem(&sock, &format!("g-{i}"), 512);
+        assert_eq!(status, 201, "{v}");
+        assert_eq!(health(&sock)["mem_budget_free_mib"], free);
+    }
+    assert!(rt.slots_free() >= 9, "slots are not what binds");
+    let (status, v) = create_mem(&sock, "g-4", 512);
+    refused_for_memory(status, &v);
+    assert!(!dir.path().join("state/vms/g-4").exists(), "nothing of the refused create is left");
+    assert_eq!(rt.guests().len(), 3);
+    assert_eq!(http(&sock, "POST", "/v1/vms/g-2/stop", None, &[]).0, 200);
+    assert_eq!(health(&sock)["mem_budget_free_mib"], cost(512), "released on the end");
+    let (status, v) = create_mem(&sock, "g-4", 512);
+    assert_eq!(status, 201, "{v}");
+    // A start is admitted by the same rule: g-2 is stopped and the budget is full again.
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/g-2/start", Some(&start_body()), &[]);
+    refused_for_memory(status, &json(&body));
+    assert_eq!(get(&sock, "g-2")["state"], "stopped");
+    assert_eq!(health(&sock)["mem_budget_free_mib"], 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mix_of_big_and_small_guests_fits_or_does_not() {
+    // 3600 MiB (not the default, which setup lifts): one of 1536 and two of 512 take 1728 + 704 + 704 = 3136; a third of 512 (704)
+    // would make 3840. Two big ones (3456) leave 144, short of any guest.
+    let (_dir, _rt, _fake, _server, sock) = setup("budget-mix", limits_with_budget(3600, 1536), Some(12));
+    for (id, mem) in [("big", 1536), ("s-1", 512), ("s-2", 512)] {
+        let (status, v) = create_mem(&sock, id, mem);
+        assert_eq!(status, 201, "{v}");
+    }
+    assert_eq!(health(&sock)["mem_budget_free_mib"], 3600 - 3136);
+    let (status, v) = create_mem(&sock, "s-3", 512);
+    refused_for_memory(status, &v);
+    let (status, v) = create_mem(&sock, "tiny", 256);
+    assert_eq!(status, 201, "256 + 192 = 448 fits the 464 left: {v}");
+    assert_eq!(health(&sock)["mem_budget_free_mib"], 16);
+    for id in ["s-1", "s-2", "tiny"] {
+        assert_eq!(http(&sock, "POST", &format!("/v1/vms/{id}/stop"), None, &[]).0, 200);
+    }
+    // 1536 + 1536 fit (3456); nothing more does.
+    let (status, v) = create_mem(&sock, "big-2", 1536);
+    assert_eq!(status, 201, "{v}");
+    assert_eq!(health(&sock)["mem_budget_free_mib"], 144);
+    let (status, v) = create_mem(&sock, "one", 1);
+    refused_for_memory(status, &v);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_budget_comes_back_when_a_boot_fails() {
+    let (_dir, _rt, fake, _server, sock) = setup("budget-undo", limits_with_budget(2 * cost(512), 512), Some(12));
+    fake.set(|b| b.fail_boot = true);
+    assert_eq!(create_mem(&sock, "c", 512).0, 502);
+    assert_eq!(health(&sock)["mem_budget_free_mib"], 2 * cost(512), "a failed create gives its share back");
+    fake.set(|b| b.fail_boot = false);
+    assert_eq!(create_mem(&sock, "s", 512).0, 201);
+    assert_eq!(http(&sock, "POST", "/v1/vms/s/stop", None, &[]).0, 200);
+    assert_eq!(health(&sock)["mem_budget_free_mib"], 2 * cost(512));
+    fake.set(|b| b.fail_boot = true);
+    assert_eq!(http(&sock, "POST", "/v1/vms/s/start", Some(&start_body()), &[]).0, 502);
+    assert_eq!(health(&sock)["mem_budget_free_mib"], 2 * cost(512), "a failed start too");
+    // A guest that ends on its own releases it as well.
+    fake.set(|b| {
+        b.fail_boot = false;
+        b.exit_after = Some(Duration::from_millis(100));
+    });
+    assert_eq!(http(&sock, "POST", "/v1/vms/s/start", Some(&start_body()), &[]).0, 200);
+    wait_state(&sock, "s", "stopped", Duration::from_secs(10)).await;
+    assert_eq!(health(&sock)["mem_budget_free_mib"], 2 * cost(512));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_survivor_keeps_its_budget() {
+    // A process that survives SIGKILL keeps its slot, and the memory it may still use.
+    let (_dir, rt, fake, _server, sock) = setup("budget-survivor", limits_with_budget(3 * cost(512), 512), Some(12));
+    fake.set(|b| {
+        b.ignore_halt = true;
+        b.ignore_kill = true;
+    });
+    assert_eq!(create_mem(&sock, "g", 512).0, 201);
+    assert_eq!(http(&sock, "POST", "/v1/vms/g/stop", None, &[]).0, 200);
+    assert_eq!(health(&sock)["mem_budget_free_mib"], 2 * cost(512), "the stopped guest's survivor still holds its share");
+    // A failed boot whose process lives holds it too.
+    fake.set(|b| {
+        b.ignore_halt = false;
+        b.ignore_kill = false;
+        b.fail_boot = true;
+        b.fail_boot_survives = true;
+    });
+    assert_eq!(create_mem(&sock, "c", 512).0, 502);
+    assert_eq!(health(&sock)["mem_budget_free_mib"], cost(512));
+    assert_eq!(rt.slots_held().iter().filter(|s| s.is_some()).count(), 2);
+    // A restart's stale process: its record's memory, or the most a guest may be where there is
+    // none; with no slot known every slot is kept, and the budget goes with them.
+    let (_d, rt2, _f, _s, sock2) = setup("budget-stale", limits_with_budget(3 * cost(512), 512), Some(3));
+    let gone_pid = 0x3fff_fff0;
+    rt2.keep_slots_of_stale_for_test("old-1", &[gone_pid], Some(1), Some(256));
+    assert_eq!(health(&sock2)["mem_budget_free_mib"], 3 * cost(512) - cost(256));
+    rt2.keep_slots_of_stale_for_test("old-2", &[gone_pid], Some(2), None);
+    assert_eq!(health(&sock2)["mem_budget_free_mib"], 3 * cost(512) - cost(256) - cost(512), "no record of its memory: the most a guest may have");
+    rt2.keep_slots_of_stale_for_test("old-3", &[gone_pid], None, Some(512));
+    assert_eq!(health(&sock2)["mem_budget_free_mib"], 3 * cost(512) - cost(256) - 2 * cost(512), "the one slot left, at the most a guest may be");
+    assert_eq!(health(&sock2)["slots_free"], 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bundle_and_entrypoint_are_validated_and_forwarded() {
+    let dir = tempfile::Builder::new().prefix("sb-runner-bundle-").tempdir().unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let bundle_file = dir.path().join("bot-runtime.ext4");
+    std::fs::write(&bundle_file, b"bundle").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&bundle_file).unwrap().permissions();
+        perms.set_mode(0o444);
+        std::fs::set_permissions(&bundle_file, perms).unwrap();
+    }
+    let sock = dir.path().join("api.sock");
+    let mut cfg = Config::for_tests(state, sock.clone(), Limits::default());
+    cfg.limits.mem_budget_mib = 1 << 20;
+    cfg.bundles.insert("bot-runtime".into(), bundle_file.clone());
+    let cfg = Arc::new(cfg);
+    let fake = Arc::new(FakeLauncher::new());
+    let rt = Runtime::new(cfg, fake.clone() as Arc<dyn sb_runner::launcher::Launcher>, None);
+    rt.reconcile();
+    let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+    let router = api::router(rt.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let deadline = now_ms() + 60_000;
+    // Unknown bundle, invalid daemon_entrypoint, and the withdrawn daemon_isolation key
+    // (proposal 0004, H-14) refused with 400 bad_request.
+    for bad in [
+        format!(r#"{{"id":"v-bad","vcpus":1,"mem_mib":512,"disk":{{"new_mib":64}},"deadline_ms":{deadline},"bundle":"nope"}}"#),
+        format!(r#"{{"id":"v-bad","vcpus":1,"mem_mib":512,"disk":{{"new_mib":64}},"deadline_ms":{deadline},"daemon_entrypoint":"rel/path"}}"#),
+        format!(r#"{{"id":"v-bad","vcpus":1,"mem_mib":512,"disk":{{"new_mib":64}},"deadline_ms":{deadline},"daemon_entrypoint":"/opt/bot daemon"}}"#),
+        format!(r#"{{"id":"v-bad","vcpus":1,"mem_mib":512,"disk":{{"new_mib":64}},"deadline_ms":{deadline},"daemon_entrypoint":"/opt/../bot"}}"#),
+        format!(r#"{{"id":"v-bad","vcpus":1,"mem_mib":512,"disk":{{"new_mib":64}},"deadline_ms":{deadline},"daemon_isolation":true}}"#),
+    ] {
+        let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&bad), &[]);
+        assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (400, "bad_request"), "{bad}");
+    }
+
+    // Valid create forwards daemon_entrypoint and the resolved bundle path.
+    let ok_create = format!(
+        r#"{{"id":"v-iso","vcpus":1,"mem_mib":512,"disk":{{"new_mib":64}},"deadline_ms":{deadline},"daemon_entrypoint":"/opt/bundle/bot-daemon","bundle":"bot-runtime"}}"#
+    );
+    let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&ok_create), &[]);
+    assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(http(&sock, "POST", "/v1/vms/v-iso/stop", None, &[]).0, 200);
+
+    // Invalid start refused before taking a slot.
+    for bad_start in [
+        format!(r#"{{"vcpus":1,"mem_mib":512,"deadline_ms":{deadline},"bundle":"missing"}}"#),
+        format!(r#"{{"vcpus":1,"mem_mib":512,"deadline_ms":{deadline},"daemon_entrypoint":"rel/path"}}"#),
+        format!(r#"{{"vcpus":1,"mem_mib":512,"deadline_ms":{deadline},"daemon_isolation":true}}"#),
+    ] {
+        let (status, _, body) = http(&sock, "POST", "/v1/vms/v-iso/start", Some(&bad_start), &[]);
+        assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (400, "bad_request"));
+    }
+
+    // Valid start forwards them too.
+    let ok_start = format!(
+        r#"{{"vcpus":1,"mem_mib":512,"deadline_ms":{deadline},"daemon_entrypoint":"/opt/bundle/bot-daemon","bundle":"bot-runtime"}}"#
+    );
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-iso/start", Some(&ok_start), &[]);
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+
+    let boots = fake.state.boots.lock().unwrap().clone();
+    assert_eq!(boots.len(), 2);
+    for b in boots {
+        assert_eq!(b.id, "v-iso");
+        assert_eq!(b.daemon_entrypoint.as_deref(), Some("/opt/bundle/bot-daemon"));
+        assert_eq!(b.bundle.as_deref(), Some(bundle_file.as_path()));
+    }
+    server.abort();
+}
+
+// ---------------------------------------------------------------- capability pipe & registration
+
+#[derive(Default)]
+struct StandInCapState {
+    slots: std::collections::BTreeMap<u16, serde_json::Value>,
+    ops: Vec<String>,
+    reject_cap: Option<String>,
+    clear_caps: serde_json::Value,
+    /// How many connections have ended: each end clears every slot.
+    ended: usize,
+}
+
+fn spawn_standin_cap_server(
+    reg_sock: &Path,
+    state: Arc<std::sync::Mutex<StandInCapState>>,
+) -> (tokio::sync::watch::Sender<bool>, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let _ = std::fs::remove_file(reg_sock);
+    let listener = tokio::net::UnixListener::bind(reg_sock).unwrap();
+    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(async move {
+        loop {
+            let accepted = tokio::select! {
+                _ = stop_rx.changed() => break,
+                r = listener.accept() => r,
+            };
+            let Ok((stream, _)) = accepted else { break };
+            let st = Arc::clone(&state);
+            let mut stop = stop_rx.clone();
+            tokio::spawn(async move {
+                let (r, mut w) = stream.into_split();
+                let mut reader = BufReader::new(r);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    let n = tokio::select! {
+                        _ = stop.changed() => break,
+                        r = reader.read_line(&mut line) => r.unwrap_or(0),
+                    };
+                    if n == 0 {
+                        // EOF from sb-runner clears all slots fail-closed.
+                        let mut s = st.lock().unwrap();
+                        s.slots.clear();
+                        s.ended += 1;
+                        break;
+                    }
+                    let v: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                    let op = v["op"].as_str().unwrap().to_string();
+                    let reply = {
+                        let mut s = st.lock().unwrap();
+                        s.ops.push(op.clone());
+                        match op.as_str() {
+                            "sync" => {
+                                s.slots.clear();
+                                for entry in v["slots"].as_array().unwrap() {
+                                    let slot = entry["slot"].as_u64().unwrap() as u16;
+                                    s.slots.insert(slot, entry.clone());
+                                }
+                                serde_json::json!({ "ok": true })
+                            }
+                            "set" => {
+                                if let Some(bad) = &s.reject_cap {
+                                    if v["grants"].get(bad).is_some() {
+                                        serde_json::json!({ "error": format!("unknown capability: {bad}") })
+                                    } else {
+                                        let slot = v["slot"].as_u64().unwrap() as u16;
+                                        s.slots.insert(slot, v);
+                                        serde_json::json!({ "ok": true })
+                                    }
+                                } else {
+                                    let slot = v["slot"].as_u64().unwrap() as u16;
+                                    s.slots.insert(slot, v);
+                                    serde_json::json!({ "ok": true })
+                                }
+                            }
+                            "clear" => {
+                                let slot = v["slot"].as_u64().unwrap() as u16;
+                                s.slots.remove(&slot);
+                                serde_json::json!({ "ok": true, "caps": s.clear_caps })
+                            }
+                            _ => serde_json::json!({ "error": "bad op" }),
+                        }
+                    };
+                    let mut out = serde_json::to_vec(&reply).unwrap();
+                    out.push(b'\n');
+                    if w.write_all(&out).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    (stop_tx, task)
+}
+
+fn setup_with_cap(
+    name: &str,
+    limits: Limits,
+    slots: u16,
+    reg_sock: PathBuf,
+    front_sock: PathBuf,
+) -> (tempfile::TempDir, Arc<Runtime>, Arc<FakeLauncher>, tokio::task::JoinHandle<()>, PathBuf) {
+    let dir = tempfile::Builder::new().prefix(&format!("sb-runner-{name}-")).tempdir().unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let sock = dir.path().join("api.sock");
+    let mut cfg = Config::for_tests(state, sock.clone(), limits);
+    cfg.slots = slots;
+    cfg.cap_front = Some(PathBuf::from("/nonexistent/sb-cap-front"));
+    cfg.cap_uid_base = Some(920000);
+    cfg.cap_front_sock = Some(front_sock);
+    cfg.cap_register_sock = Some(reg_sock);
+    cfg.cap_service_uid = Some(unsafe { libc::geteuid() });
+    let cfg = Arc::new(cfg);
+    let fake = Arc::new(FakeLauncher::new());
+    let rt = Runtime::new(cfg, fake.clone() as Arc<dyn sb_runner::launcher::Launcher>, None);
+    rt.reconcile();
+    let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+    let router = api::router(rt.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    (dir, rt, fake, server, sock)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cap_lifecycle_grants_swap_restart_sync_eof_and_usage_caps() {
+    let cap_dir = tempfile::tempdir().unwrap();
+    let reg_sock = cap_dir.path().join("register.sock");
+    let front_sock = cap_dir.path().join("front.sock");
+    let st = Arc::new(std::sync::Mutex::new(StandInCapState {
+        clear_caps: serde_json::json!({
+            "git.push": { "granted": 3, "refused": { "scope": 1 } }
+        }),
+        ..Default::default()
+    }));
+    let (stop1, t1) = spawn_standin_cap_server(&reg_sock, Arc::clone(&st));
+
+    let mut limits = Limits::default();
+    limits.mem_budget_mib = 1024;
+    limits.halt_grace_secs = 1;
+    limits.halt_ack_secs = 1;
+    let (_dir, rt, fake, server, sock) = setup_with_cap("cap-life", limits, 4, reg_sock.clone(), front_sock);
+
+    let deadline = now_ms() + 60_000;
+    // Empty-grants fast path skips CapRegistry, cap_front, and cap_front_mem_mib (32 MiB).
+    let fast_body = format!(
+        r#"{{"id":"v-fast","vcpus":1,"mem_mib":256,"disk":{{"new_mib":32}},"deadline_ms":{deadline}}}"#
+    );
+    let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&fast_body), &[]);
+    assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(health(&sock)["mem_budget_free_mib"], 1024 - (256 + 128 + 64));
+    assert!(!fake.state.boots.lock().unwrap()[0].cap_enabled);
+    assert!(st.lock().unwrap().slots.is_empty());
+
+    // Cap-enabled guest takes cap_front_mem_mib (32 MiB) and registers slot BEFORE boot.
+    let cap_body = format!(
+        r#"{{"id":"v-cap","vcpus":1,"mem_mib":256,"disk":{{"new_mib":32}},"deadline_ms":{deadline},"cap_enabled":true,"principal":{{"agent":"agent-b","sandbox":"sw-agent-b-1","session":"s-9"}},"grants":{{"git.push":{{"scope":{{"repo":"acme/app"}}}}}}}}"#
+    );
+    let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&cap_body), &[]);
+    assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        health(&sock)["mem_budget_free_mib"],
+        1024 - (256 + 128 + 64) - (256 + 128 + 64 + 32)
+    );
+    assert!(fake.state.boots.lock().unwrap()[1].cap_enabled);
+    {
+        let s = st.lock().unwrap();
+        assert_eq!(s.slots[&1]["uid"], 920001);
+        assert_eq!(s.slots[&1]["generation"], 1);
+        assert_eq!(s.slots[&1]["principal"]["sandbox"], "sw-agent-b-1");
+    }
+
+    // PUT /v1/vms/{id}/grants bumps generation and calls revoke_cap_front().
+    let (status, _, body) = http(
+        &sock,
+        "PUT",
+        "/v1/vms/v-cap/grants",
+        Some(r#"{"grants":{}}"#),
+        &[],
+    );
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(fake.state.cap_revokes.load(Ordering::SeqCst), 1);
+    assert_eq!(st.lock().unwrap().slots[&1]["generation"], 2);
+    assert_eq!(st.lock().unwrap().slots[&1]["grants"], serde_json::json!({}));
+
+    // Calling PUT .../grants on fast-path guest without cap_enabled is refused (409 conflict).
+    let (status, _, _) = http(&sock, "PUT", "/v1/vms/v-fast/grants", Some(r#"{"grants":{}}"#), &[]);
+    assert_eq!(status, 409);
+
+    // Capability service restart triggers sync replay of active slot 1.
+    let _ = stop1.send(true);
+    t1.await.unwrap();
+    st.lock().unwrap().slots.clear();
+    st.lock().unwrap().ops.clear();
+    let (stop2, t2) = spawn_standin_cap_server(&reg_sock, Arc::clone(&st));
+    let t0 = Instant::now();
+    loop {
+        if st.lock().unwrap().slots.contains_key(&1) {
+            break;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(3), "did not sync after cap restart");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(st.lock().unwrap().ops.contains(&"sync".to_string()));
+
+    // Stop v-cap -> clear(1) returns caps into last_end.usage.caps.
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-cap/stop", None, &[]);
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let stopped = json(&body);
+    assert_eq!(
+        stopped["last_end"]["usage"]["caps"]["git.push"],
+        serde_json::json!({ "granted": 3, "refused": { "scope": 1 } })
+    );
+    assert!(!st.lock().unwrap().slots.contains_key(&1));
+
+    // Stop v-fast -> usage has NO "caps" key (G-15).
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-fast/stop", None, &[]);
+    assert_eq!(status, 200);
+    assert!(json(&body)["last_end"]["usage"].get("caps").is_none());
+
+    // Start v-cap again, then stop it and verify a separate CapRegistry drop wipes active slots on EOF.
+    let start_cap = format!(
+        r#"{{"vcpus":1,"mem_mib":256,"deadline_ms":{},"cap_enabled":true,"principal":{{"agent":"agent-b","sandbox":"sw-agent-b-1","session":"s-10"}},"grants":{{"git.push":{{}}}}}}"#,
+        now_ms() + 60_000
+    );
+    let (status, _, _) = http(&sock, "POST", "/v1/vms/v-cap/start", Some(&start_cap), &[]);
+    assert_eq!(status, 200);
+    assert!(st.lock().unwrap().slots.contains_key(&0));
+    assert_eq!(http(&sock, "POST", "/v1/vms/v-cap/stop", None, &[]).0, 200);
+
+    // The runtime's own connection ends some time after these two lines, when the aborted server
+    // lets go of its handle, and its end clears every slot at the stand-in: wait for that end, or
+    // it may come after the next registry's slot is set and take that one with it.
+    let ended = st.lock().unwrap().ended;
+    server.abort();
+    drop(rt);
+    let t0 = Instant::now();
+    while st.lock().unwrap().ended == ended {
+        assert!(t0.elapsed() < Duration::from_secs(3), "the runtime's registry connection did not end");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Drop an active CapRegistry while a slot is registered -> register.sock EOF wipes slots fail-closed.
+    let reg2 = sb_runner::cap::CapRegistry::new(reg_sock.clone(), Some(unsafe { libc::geteuid() }));
+    reg2.set(
+        2,
+        920002,
+        sb_runner::cap::Principal { agent: "agent-b".into(), sandbox: "sw-agent-b-2".into(), session: "s-11".into() },
+        serde_json::json!({"git.push":{}}),
+    )
+    .await
+    .unwrap();
+    assert!(st.lock().unwrap().slots.contains_key(&2));
+    drop(reg2);
+    let t0 = Instant::now();
+    loop {
+        if st.lock().unwrap().slots.is_empty() {
+            break;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(3), "register.sock EOF did not wipe slots");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let _ = stop2.send(true);
+    t2.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cap_menu_refusal_aborts_boot_and_slot_stays_or_cap_front_quarantine_clears_slot() {
+    let cap_dir = tempfile::tempdir().unwrap();
+    let reg_sock = cap_dir.path().join("register.sock");
+    let front_sock = cap_dir.path().join("front.sock");
+    let st = Arc::new(std::sync::Mutex::new(StandInCapState {
+        reject_cap: Some("bad.cap".into()),
+        clear_caps: serde_json::json!({ "git.push": { "granted": 1, "refused": {} } }),
+        ..Default::default()
+    }));
+    let (stop, t) = spawn_standin_cap_server(&reg_sock, Arc::clone(&st));
+
+    let mut limits = Limits::default();
+    limits.mem_budget_mib = 1 << 20;
+    limits.halt_grace_secs = 1;
+    limits.halt_ack_secs = 1;
+    let (dir, rt, fake, server, sock) = setup_with_cap("cap-edge", limits, 4, reg_sock, front_sock);
+
+    // 1. Menu refusal on create aborts boot, leaves no dir, frees slot.
+    let bad_create = format!(
+        r#"{{"id":"v-bad","vcpus":1,"mem_mib":256,"disk":{{"new_mib":32}},"deadline_ms":{},"cap_enabled":true,"principal":{{"agent":"a","sandbox":"s","session":"1"}},"grants":{{"bad.cap":{{}}}}}}"#,
+        now_ms() + 60_000
+    );
+    let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&bad_create), &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (502, "boot_failed"));
+    let body_text = String::from_utf8_lossy(&body);
+    assert!(!body_text.contains("bad.cap") && !body_text.contains("unknown capability"), "F-18 leaked service text: {body_text}");
+    assert!(!dir.path().join("state/vms/v-bad").exists());
+    assert_eq!(rt.slots_free(), 4);
+    assert!(fake.state.boots.lock().unwrap().is_empty());
+
+    // 2. Unconditional clear(slot) even when slot_stays == true (guest survives SIGKILL).
+    fake.set(|b| {
+        b.ignore_halt = true;
+        b.ignore_kill = true;
+    });
+    let ok1 = format!(
+        r#"{{"id":"v-stuck-vm","vcpus":1,"mem_mib":256,"disk":{{"new_mib":32}},"deadline_ms":{},"cap_enabled":true,"principal":{{"agent":"a","sandbox":"s1","session":"1"}},"grants":{{"git.push":{{}}}}}}"#,
+        now_ms() + 60_000
+    );
+    assert_eq!(http(&sock, "POST", "/v1/vms", Some(&ok1), &[]).0, 201);
+    assert!(st.lock().unwrap().slots.contains_key(&0));
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-stuck-vm/stop", None, &[]);
+    assert_eq!(status, 200);
+    assert!(!st.lock().unwrap().slots.contains_key(&0), "slot 0 must be cleared on cap server even when slot_stays == true");
+    assert_eq!(json(&body)["last_end"]["usage"]["caps"]["git.push"]["granted"], 1);
+    assert_eq!(rt.slots_held()[0].as_deref(), Some("v-stuck-vm"));
+
+    // 3. Slot quarantine when cap_front survives SIGKILL (even if VM exited cleanly).
+    fake.set(|b| {
+        b.ignore_halt = false;
+        b.ignore_kill = false;
+        b.cap_front_survives = true;
+    });
+    let ok2 = format!(
+        r#"{{"id":"v-stuck-cf","vcpus":1,"mem_mib":256,"disk":{{"new_mib":32}},"deadline_ms":{},"cap_enabled":true,"principal":{{"agent":"a","sandbox":"s2","session":"2"}},"grants":{{"git.push":{{}}}}}}"#,
+        now_ms() + 60_000
+    );
+    assert_eq!(http(&sock, "POST", "/v1/vms", Some(&ok2), &[]).0, 201);
+    assert!(st.lock().unwrap().slots.contains_key(&1));
+    let (status, _, _) = http(&sock, "POST", "/v1/vms/v-stuck-cf/stop", None, &[]);
+    assert_eq!(status, 200);
+    assert!(!st.lock().unwrap().slots.contains_key(&1));
+    assert_eq!(rt.slots_held()[1].as_deref(), Some("v-stuck-cf"), "slot 1 quarantined while cap_front survives");
+    let meta_text = std::fs::read_to_string(dir.path().join("state/vms/v-stuck-cf/meta.json")).unwrap();
+    assert!(meta_text.contains("\"slot\": 1"), "{meta_text}");
+
+    // 4. Slot quarantine when sb-proxy survives SIGKILL (`Q-1`).
+    fake.set(|b| {
+        b.cap_front_survives = false;
+        b.proxy_survives = true;
+    });
+    let ok3 = format!(
+        r#"{{"id":"v-stuck-px","vcpus":1,"mem_mib":256,"disk":{{"new_mib":32}},"deadline_ms":{},"cap_enabled":true,"principal":{{"agent":"a","sandbox":"s3","session":"3"}},"grants":{{"git.push":{{}}}}}}"#,
+        now_ms() + 60_000
+    );
+    assert_eq!(http(&sock, "POST", "/v1/vms", Some(&ok3), &[]).0, 201);
+    assert!(st.lock().unwrap().slots.contains_key(&2));
+    let (status, _, _) = http(&sock, "POST", "/v1/vms/v-stuck-px/stop", None, &[]);
+    assert_eq!(status, 200);
+    assert!(!st.lock().unwrap().slots.contains_key(&2));
+    assert_eq!(rt.slots_held()[2].as_deref(), Some("v-stuck-px"), "slot 2 quarantined while proxy survives");
+    let meta_text = std::fs::read_to_string(dir.path().join("state/vms/v-stuck-px/meta.json")).unwrap();
+    assert!(meta_text.contains("\"slot\": 2"), "{meta_text}");
+
+    server.abort();
+    drop(rt);
+    let _ = stop.send(true);
+    t.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn end_clears_cap_registry_and_revokes_before_halt_grace() {
+    let cap_dir = tempfile::tempdir().unwrap();
+    let reg_sock = cap_dir.path().join("register.sock");
+    let front_sock = cap_dir.path().join("front.sock");
+    let st = Arc::new(std::sync::Mutex::new(StandInCapState {
+        clear_caps: serde_json::json!({ "git.push": { "granted": 4, "refused": {} } }),
+        ..Default::default()
+    }));
+    let (stop, t) = spawn_standin_cap_server(&reg_sock, Arc::clone(&st));
+
+    let mut limits = Limits::default();
+    limits.mem_budget_mib = 1 << 20;
+    limits.halt_grace_secs = 2;
+    limits.halt_ack_secs = 1;
+    let (_dir, _rt, fake, server, sock) = setup_with_cap("cap-early-clear", limits, 2, reg_sock, front_sock);
+
+    // Guest ignores halt so `end()` spends 2 s in halt_grace before killing & finishing.
+    fake.set(|b| b.ignore_halt = true);
+    let body = format!(
+        r#"{{"id":"v-early","vcpus":1,"mem_mib":256,"disk":{{"new_mib":32}},"deadline_ms":{},"cap_enabled":true,"principal":{{"agent":"agent-a","sandbox":"sb-1","session":"s-1"}},"grants":{{"git.push":{{}}}}}}"#,
+        now_ms() + 60_000
+    );
+    assert_eq!(http(&sock, "POST", "/v1/vms", Some(&body), &[]).0, 201);
+    assert!(st.lock().unwrap().slots.contains_key(&0));
+
+    let sock_stop = sock.clone();
+    let stop_call = tokio::task::spawn_blocking(move || http(&sock_stop, "POST", "/v1/vms/v-early/stop", None, &[]));
+
+    // Well before the 2 s halt_grace finishes, the slot must already be cleared and cap_front revoked.
+    let deadline = Instant::now() + Duration::from_millis(800);
+    loop {
+        let cleared = !st.lock().unwrap().slots.contains_key(&0);
+        let revoked = fake.state.cap_revokes.load(Ordering::SeqCst) >= 1;
+        if cleared && revoked {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "end() did not clear/revoke before halt_grace: cleared={cleared} revoked={revoked}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let (status, _, resp) = stop_call.await.unwrap();
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&resp));
+    assert_eq!(
+        json(&resp)["last_end"]["usage"]["caps"]["git.push"]["granted"],
+        4,
+        "early clear counters must still be preserved in last_end.usage.caps"
+    );
+
+    server.abort();
+    let _ = stop.send(true);
+    t.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn principal_validation_and_set_grants_revoke_semantics_and_f18() {
+    let cap_dir = tempfile::tempdir().unwrap();
+    let reg_sock = cap_dir.path().join("register.sock");
+    let front_sock = cap_dir.path().join("front.sock");
+    let st = Arc::new(std::sync::Mutex::new(StandInCapState {
+        reject_cap: Some("secret.cap".into()),
+        ..Default::default()
+    }));
+    let (stop, t) = spawn_standin_cap_server(&reg_sock, Arc::clone(&st));
+
+    let mut limits = Limits::default();
+    limits.mem_budget_mib = 1 << 20;
+    let (_dir, _rt, fake, server, sock) = setup_with_cap("cap-nits", limits, 2, reg_sock, front_sock);
+    let dl = now_ms() + 60_000;
+
+    // F-22: principal fields reject empty, CR/LF, whitespace, non-ASCII, and > 128 bytes.
+    let overlong = "a".repeat(129);
+    for bad_agent in ["", "bad\nline", "bad\rline", "has space", "café", &overlong] {
+        let bad_body = serde_json::json!({
+            "id": "v-pbad",
+            "vcpus": 1,
+            "mem_mib": 256,
+            "disk": { "new_mib": 32 },
+            "deadline_ms": dl,
+            "cap_enabled": true,
+            "principal": { "agent": bad_agent, "sandbox": "sb-1", "session": "s-1" },
+            "grants": {}
+        })
+        .to_string();
+        let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&bad_body), &[]);
+        assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (400, "bad_request"), "{bad_agent:?}");
+    }
+
+    // Create a valid cap-enabled guest with `git.push`.
+    let ok_body = format!(
+        r#"{{"id":"v-g","vcpus":1,"mem_mib":256,"disk":{{"new_mib":32}},"deadline_ms":{dl},"cap_enabled":true,"principal":{{"agent":"agent-a","sandbox":"sb-1","session":"s-1"}},"grants":{{"git.push":{{"scope":"a"}}}}}}"#
+    );
+    assert_eq!(http(&sock, "POST", "/v1/vms", Some(&ok_body), &[]).0, 201);
+    assert_eq!(fake.state.cap_revokes.load(Ordering::SeqCst), 0);
+
+    // F-18: service refusal on set_grants must not leak capability names in API response.
+    let (status, _, body) = http(&sock, "PUT", "/v1/vms/v-g/grants", Some(r#"{"grants":{"secret.cap":{}}}"#), &[]);
+    assert_eq!(status, 500);
+    let err_msg = String::from_utf8_lossy(&body);
+    assert!(!err_msg.contains("secret.cap") && !err_msg.contains("unknown capability"), "F-18 leaked: {err_msg}");
+    assert!(err_msg.contains("capability registration failed"), "{err_msg}");
+
+    // F-22: pure no-op does NOT revoke cap_front.
+    let (status, _, _) = http(&sock, "PUT", "/v1/vms/v-g/grants", Some(r#"{"grants":{"git.push":{"scope":"a"}}}"#), &[]);
+    assert_eq!(status, 200);
+    assert_eq!(fake.state.cap_revokes.load(Ordering::SeqCst), 0);
+
+    // F-22: pure addition (widening) does NOT revoke cap_front.
+    let (status, _, _) = http(&sock, "PUT", "/v1/vms/v-g/grants", Some(r#"{"grants":{"git.push":{"scope":"a"},"web.fetch":{}}}"#), &[]);
+    assert_eq!(status, 200);
+    assert_eq!(fake.state.cap_revokes.load(Ordering::SeqCst), 0);
+
+    // F-22: changing an existing grant's value DOES revoke cap_front.
+    let (status, _, _) = http(&sock, "PUT", "/v1/vms/v-g/grants", Some(r#"{"grants":{"git.push":{"scope":"b"},"web.fetch":{}}}"#), &[]);
+    assert_eq!(status, 200);
+    assert_eq!(fake.state.cap_revokes.load(Ordering::SeqCst), 1);
+
+    // F-22: removing a previously-present grant DOES revoke cap_front.
+    let (status, _, _) = http(&sock, "PUT", "/v1/vms/v-g/grants", Some(r#"{"grants":{"git.push":{"scope":"b"}}}"#), &[]);
+    assert_eq!(status, 200);
+    assert_eq!(fake.state.cap_revokes.load(Ordering::SeqCst), 2);
+
+    server.abort();
+    let _ = stop.send(true);
+    t.await.unwrap();
+}
+
+#[test]
+fn empty_grants_fast_path_works_without_cap_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let sock = dir.path().join("api.sock");
+    let cfg = Config::for_tests(state, sock.clone(), Limits::default());
+    let rt = Runtime::new(Arc::new(cfg), Arc::new(FakeLauncher::new()), None);
+    rt.reconcile();
+    let rt_handle = tokio::runtime::Runtime::new().unwrap();
+    let listener = rt_handle.block_on(async { tokio::net::UnixListener::bind(&sock).unwrap() });
+    let server = rt_handle.spawn({
+        let rt = rt.clone();
+        async move {
+            let _ = axum::serve(listener, api::router(rt)).await;
+        }
+    });
+
+    // cap_enabled = true fails cleanly when runner has no cap_* configured.
+    let bad = format!(
+        r#"{{"id":"v-nocap","vcpus":1,"mem_mib":256,"disk":{{"new_mib":32}},"deadline_ms":{},"cap_enabled":true,"principal":{{"agent":"a","sandbox":"s","session":"1"}}}}"#,
+        now_ms() + 60_000
+    );
+    assert_eq!(http(&sock, "POST", "/v1/vms", Some(&bad), &[]).0, 400);
+
+    // cap_enabled = false succeeds without cap_* configured.
+    let ok = format!(
+        r#"{{"id":"v-ok","vcpus":1,"mem_mib":256,"disk":{{"new_mib":32}},"deadline_ms":{}}}"#,
+        now_ms() + 60_000
+    );
+    assert_eq!(http(&sock, "POST", "/v1/vms", Some(&ok), &[]).0, 201);
+    assert_eq!(http(&sock, "POST", "/v1/vms/v-ok/stop", None, &[]).0, 200);
+    server.abort();
+}
+
+#[test]
+fn h8_runner_cargo_toml_has_no_proto_proxy_or_cap_front() {
+    let cargo_toml = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap();
+    let deps_section = cargo_toml
+        .split("[dependencies]")
+        .nth(1)
+        .expect("missing [dependencies] section");
+    let deps_only = deps_section.split("\n[").next().unwrap_or(deps_section);
+    for forbidden in ["sb-proto", "sb-proxy", "sb-cap-front"] {
+        assert!(
+            !deps_only.lines().any(|l| {
+                let t = l.trim();
+                !t.starts_with('#') && t.contains(forbidden)
+            }),
+            "H-8 violated: {forbidden} found in crates/runner/Cargo.toml dependencies:\n{deps_only}"
+        );
+    }
+    assert!(deps_only.contains("sb-frame"), "sb-frame must be present");
+}

@@ -1,0 +1,1074 @@
+//! SQLite state. One connection behind the App's mutex; nothing here awaits.
+
+use rusqlite::{params, Connection, OptionalExtension, Row as SqlRow};
+use std::collections::HashMap;
+use std::path::Path;
+
+const SCHEMA: &str = "
+PRAGMA journal_mode = WAL;
+PRAGMA busy_timeout = 5000;
+-- A deleted row's bytes are overwritten, not left in a free page of the
+-- file (the WAL is another matter: `audit_prune` truncates it, ADR-0009).
+PRAGMA secure_delete = ON;
+-- This database's own: its tag (the runner's ids are v-<tag>-<n>), and two
+-- counters that never go back: `counter` for a sandbox's guest and a session,
+-- `cmd_counter` for a command, so no id is ever reused.
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sandboxes (
+    id               INTEGER PRIMARY KEY,
+    name             TEXT UNIQUE,
+    agent            TEXT NOT NULL,
+    task             TEXT,
+    session_id       TEXT,            -- s-<n>: one boot
+    profile          TEXT NOT NULL,
+    persistent       INTEGER NOT NULL,
+    vcpus            INTEGER NOT NULL,
+    created          INTEGER NOT NULL,
+    last_used        INTEGER NOT NULL,
+    -- starting | running | stopped | failed | deleted | gone
+    status           TEXT NOT NULL,
+    net_since        INTEGER,         -- when the network last left deny-all
+    net_warned       INTEGER NOT NULL DEFAULT 0,
+    delete_warned    INTEGER NOT NULL DEFAULT 0,
+    reminded         INTEGER NOT NULL,
+    snapshot_size    INTEGER,         -- the kept workspace's disk_used_bytes at the stop
+    snapshot_expires INTEGER,         -- unix ms: the stop's time + snapshot_expiry_ms
+    cwd              TEXT,            -- /work/sandbox
+    expires_ms       INTEGER,         -- unix ms the running session times out
+    started_ms       INTEGER,         -- unix ms the running session started
+    tainted          INTEGER NOT NULL DEFAULT 0,  -- has had an upload from its agent; never cleared
+    vm_id            TEXT,            -- v-<tag>-<n>, the guest on the runner
+    runner           TEXT,            -- which runner
+    timeout_ms       INTEGER,         -- the create's, clamped: a resume's new lifetime
+    env              TEXT,            -- the create's env, JSON, under every command's
+    mem_mb           INTEGER,
+    disk_mb          INTEGER,
+    snapshot_expiry_ms INTEGER,       -- the create's, clamped (persistent only)
+    work             TEXT,            -- the workspace at the last boot: rw | ro | none
+    grants           TEXT,            -- active capability grant names, JSON array of strings
+    cap_enabled      INTEGER NOT NULL DEFAULT 0, -- whether the guest booted with capabilities enabled
+    revoked          INTEGER NOT NULL DEFAULT 0  -- sticky operator revoke: never widens again
+);
+-- Commands the broker started, by the agent's id (c-<n>), on their sandbox.
+CREATE TABLE IF NOT EXISTS commands (
+    id TEXT PRIMARY KEY, sandbox INTEGER NOT NULL, session TEXT NOT NULL, created INTEGER NOT NULL,
+    status TEXT,                      -- running | finished | lost
+    started_ms INTEGER, ended_ms INTEGER, exit_code INTEGER, signal TEXT,
+    capped INTEGER, log_full INTEGER, oom INTEGER,
+    timeout_at INTEGER,               -- unix ms the broker kills it at
+    kind TEXT                         -- attached | detached
+);
+CREATE INDEX IF NOT EXISTS sandboxes_session ON sandboxes(session_id);
+CREATE INDEX IF NOT EXISTS commands_sandbox ON commands(sandbox);
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY, time INTEGER NOT NULL, agent TEXT NOT NULL, op TEXT NOT NULL,
+    sandbox TEXT, status INTEGER, exit_code INTEGER, bytes_in INTEGER, bytes_out INTEGER
+);
+-- Per agent per UTC day; months are sums of days.
+CREATE TABLE IF NOT EXISTS usage (
+    agent TEXT NOT NULL, day TEXT NOT NULL, cpu_ms INTEGER NOT NULL, PRIMARY KEY (agent, day)
+);
+CREATE TABLE IF NOT EXISTS notices (
+    id INTEGER PRIMARY KEY, agent TEXT NOT NULL, created INTEGER NOT NULL, acked INTEGER,
+    body TEXT NOT NULL, stale_logged INTEGER NOT NULL DEFAULT 0
+);
+-- The private audit (ADR-0009): what the agents asked of the broker, never
+-- logged and never over /v1, pruned after audit.retention_days. Never output,
+-- file contents or env values.
+CREATE TABLE IF NOT EXISTS audit (
+    id      INTEGER PRIMARY KEY,
+    at      INTEGER NOT NULL,         -- unix ms
+    agent   TEXT NOT NULL,
+    sandbox TEXT,                     -- sw-<agent>-<n>; null where the call had none
+    -- command | files_put | files_get | profile | create | stop | resume |
+    -- delete | extend | session
+    kind    TEXT NOT NULL,
+    cmd     TEXT,                     -- a command's row: c-<n>, its end filled in by it
+    details TEXT NOT NULL             -- JSON
+);
+CREATE INDEX IF NOT EXISTS audit_at ON audit(at);
+CREATE INDEX IF NOT EXISTS audit_cmd ON audit(cmd);
+";
+
+/// Columns of `sandboxes` and `commands` added since their first versions
+/// (`CREATE TABLE IF NOT EXISTS` leaves an older table as it was). Added to
+/// an existing database at open.
+const ADDED: &[(&str, &str, &str)] = &[
+    ("sandboxes", "started_ms", "INTEGER"),
+    ("sandboxes", "tainted", "INTEGER NOT NULL DEFAULT 0"),
+    ("sandboxes", "vm_id", "TEXT"),
+    ("sandboxes", "runner", "TEXT"),
+    ("sandboxes", "timeout_ms", "INTEGER"),
+    ("sandboxes", "env", "TEXT"),
+    ("sandboxes", "mem_mb", "INTEGER"),
+    ("sandboxes", "disk_mb", "INTEGER"),
+    ("sandboxes", "snapshot_expiry_ms", "INTEGER"),
+    ("sandboxes", "work", "TEXT"),
+    ("sandboxes", "grants", "TEXT"),
+    ("sandboxes", "cap_enabled", "INTEGER NOT NULL DEFAULT 0"),
+    ("sandboxes", "revoked", "INTEGER NOT NULL DEFAULT 0"),
+    ("commands", "status", "TEXT"),
+    ("commands", "started_ms", "INTEGER"),
+    ("commands", "ended_ms", "INTEGER"),
+    ("commands", "exit_code", "INTEGER"),
+    ("commands", "signal", "TEXT"),
+    ("commands", "capped", "INTEGER"),
+    ("commands", "log_full", "INTEGER"),
+    ("commands", "oom", "INTEGER"),
+    ("commands", "timeout_at", "INTEGER"),
+    ("commands", "kind", "TEXT"),
+];
+
+/// Statuses that mean "this name is ours and may have a guest on a runner".
+pub const LIVE: &str = "status IN ('starting','running','stopped')";
+/// Statuses a client can see: LIVE, plus `gone`.
+pub const VISIBLE: &str = "status IN ('starting','running','stopped','gone')";
+/// Statuses that count against running caps.
+pub const ACTIVE: &str = "status IN ('starting','running')";
+
+#[derive(Debug, Clone)]
+pub struct Row {
+    pub id: i64,
+    pub name: String,
+    pub agent: String,
+    pub task: Option<String>,
+    pub session_id: Option<String>,
+    pub profile: String,
+    pub persistent: bool,
+    pub vcpus: i64,
+    pub created: i64,
+    pub last_used: i64,
+    pub status: String,
+    pub net_since: Option<i64>,
+    pub net_warned: bool,
+    pub delete_warned: bool,
+    pub reminded: i64,
+    pub snapshot_size: Option<i64>,
+    pub snapshot_expires: Option<i64>,
+    pub cwd: Option<String>,
+    pub expires_ms: Option<i64>,
+    pub started_ms: Option<i64>,
+    pub tainted: bool,
+    pub vm_id: Option<String>,
+    pub runner: Option<String>,
+    pub timeout_ms: Option<i64>,
+    pub env: Option<String>,
+    pub mem_mb: Option<i64>,
+    pub disk_mb: Option<i64>,
+    pub snapshot_expiry_ms: Option<i64>,
+    pub work: Option<String>,
+    pub grants: Option<String>,
+    pub cap_enabled: bool,
+    pub revoked: bool,
+}
+
+impl Row {
+    /// The create's `env`, parsed.
+    pub fn env_map(&self) -> serde_json::Map<String, serde_json::Value> {
+        self.env
+            .as_deref()
+            .and_then(|e| serde_json::from_str(e).ok())
+            .unwrap_or_default()
+    }
+
+    /// Active capability grant names, parsed from the stored JSON array of strings.
+    pub fn grant_names(&self) -> Vec<String> {
+        self.grants
+            .as_deref()
+            .and_then(|g| serde_json::from_str::<Vec<String>>(g).ok())
+            .unwrap_or_default()
+    }
+}
+
+const COLS: &str = "id, name, agent, task, session_id, profile, persistent, vcpus, created, last_used, \
+                    status, net_since, net_warned, delete_warned, reminded, snapshot_size, \
+                    snapshot_expires, cwd, expires_ms, started_ms, tainted, vm_id, runner, timeout_ms, \
+                    env, mem_mb, disk_mb, snapshot_expiry_ms, work, grants, cap_enabled, revoked";
+
+fn row(r: &SqlRow) -> rusqlite::Result<Row> {
+    Ok(Row {
+        id: r.get(0)?,
+        name: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+        agent: r.get(2)?,
+        task: r.get(3)?,
+        session_id: r.get(4)?,
+        profile: r.get(5)?,
+        persistent: r.get(6)?,
+        vcpus: r.get(7)?,
+        created: r.get(8)?,
+        last_used: r.get(9)?,
+        status: r.get(10)?,
+        net_since: r.get(11)?,
+        net_warned: r.get(12)?,
+        delete_warned: r.get(13)?,
+        reminded: r.get(14)?,
+        snapshot_size: r.get(15)?,
+        snapshot_expires: r.get(16)?,
+        cwd: r.get(17)?,
+        expires_ms: r.get(18)?,
+        started_ms: r.get(19)?,
+        tainted: r.get(20)?,
+        vm_id: r.get(21)?,
+        runner: r.get(22)?,
+        timeout_ms: r.get(23)?,
+        env: r.get(24)?,
+        mem_mb: r.get(25)?,
+        disk_mb: r.get(26)?,
+        snapshot_expiry_ms: r.get(27)?,
+        work: r.get(28)?,
+        grants: r.get(29)?,
+        cap_enabled: r.get(30)?,
+        revoked: r.get(31)?,
+    })
+}
+
+/// A command as the table keeps it: the broker's record, which outlives the
+/// agent's pruning.
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct CmdRow {
+    pub id: String,
+    pub sandbox: i64,
+    pub session: String,
+    pub created: i64,
+    pub status: String,
+    pub started_ms: Option<i64>,
+    pub ended_ms: Option<i64>,
+    pub exit_code: Option<i64>,
+    pub signal: Option<String>,
+    pub capped: bool,
+    pub log_full: bool,
+    pub oom: bool,
+    pub timeout_at: Option<i64>,
+    pub kind: String,
+}
+
+const CCOLS: &str = "id, sandbox, session, created, COALESCE(status, 'lost'), started_ms, ended_ms, exit_code, \
+                    signal, COALESCE(capped, 0), COALESCE(log_full, 0), COALESCE(oom, 0), timeout_at, \
+                    COALESCE(kind, 'attached')";
+
+fn cmd_row(r: &SqlRow) -> rusqlite::Result<CmdRow> {
+    Ok(CmdRow {
+        id: r.get(0)?,
+        sandbox: r.get(1)?,
+        session: r.get(2)?,
+        created: r.get(3)?,
+        status: r.get(4)?,
+        started_ms: r.get(5)?,
+        ended_ms: r.get(6)?,
+        exit_code: r.get(7)?,
+        signal: r.get(8)?,
+        capped: r.get(9)?,
+        log_full: r.get(10)?,
+        oom: r.get(11)?,
+        timeout_at: r.get(12)?,
+        kind: r.get(13)?,
+    })
+}
+
+pub struct Db {
+    pub conn: Connection,
+    /// Resumes in flight: row id -> (agent, vcpus). They count against caps.
+    pub resuming: HashMap<i64, (String, i64)>,
+    /// Open streams per row; a sandbox with any is not idle.
+    pub inflight: HashMap<i64, u32>,
+}
+
+impl Db {
+    pub fn open(path: &Path) -> rusqlite::Result<Db> {
+        let conn = Connection::open(path)?;
+        private(path);
+        conn.execute_batch(SCHEMA)?;
+        for (table, col, decl) in ADDED {
+            let have: Vec<String> = conn
+                .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            if !have.iter().any(|h| h == col) {
+                conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} {decl}"))?;
+            }
+        }
+        // Commands from before their status was kept: their guests are gone.
+        conn.execute("UPDATE commands SET status = 'lost' WHERE status IS NULL", [])?;
+        // The seven-day default's rows, from a binary before the default
+        // became "never expire" (2026-11-29): a persistent create without an
+        // explicit `snapshot_expiry_ms` stored the config max (7 days), so
+        // every workspace of such a database carries the implicit clock,
+        // renewed at every stop. The fingerprint is exact: an explicit ask
+        // was clamped to 604800000 only when it wanted 7 days or more, and
+        // shorter asks kept their value. Clearing it takes the implicit
+        // clock off the workspaces an upgrade means to keep; an explicit
+        // "exactly 7 days" loses its ask to the new default. Once, by its
+        // meta key.
+        let zeroed: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM meta WHERE key = 'legacy_snapshot_expiry_zeroed'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if zeroed == 0 {
+            conn.execute(
+                "UPDATE sandboxes SET snapshot_expiry_ms = 0, snapshot_expires = NULL
+                 WHERE persistent = 1 AND snapshot_expiry_ms = 604800000",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES ('legacy_snapshot_expiry_zeroed', '2026-11-29')
+                 ON CONFLICT (key) DO NOTHING",
+                [],
+            )?;
+        }
+        // This database's tag, made once; the counter starts at zero.
+        let tag: Option<String> = conn
+            .query_row("SELECT value FROM meta WHERE key = 'tag'", [], |r| r.get(0))
+            .optional()?;
+        if tag.is_none() {
+            let tag = crate::hex(&crate::sha256(&random_bytes()))[..6].to_string();
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES ('tag', ?1), ('counter', '0')
+                 ON CONFLICT (key) DO NOTHING",
+                params![tag],
+            )?;
+        }
+        // Commands count on their own, so a client's first command on a fresh
+        // database is `c-1` (a create's own steps are plain execs, no id).
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('cmd_counter', '0') ON CONFLICT (key) DO NOTHING",
+            [],
+        )?;
+        Ok(Db {
+            conn,
+            resuming: HashMap::new(),
+            inflight: HashMap::new(),
+        })
+    }
+
+    /// This database's tag.
+    pub fn tag(&self) -> String {
+        self.conn
+            .query_row("SELECT value FROM meta WHERE key = 'tag'", [], |r| r.get(0))
+            .unwrap_or_default()
+    }
+
+    /// The next number of the never-reused counter: a sandbox's guest
+    /// (`v-<tag>-<n>`) and a session (`s-<n>`) each take one, so no id ever
+    /// names two things.
+    pub fn next_id(&mut self) -> rusqlite::Result<i64> {
+        self.bump("counter")
+    }
+
+    /// The next number of the commands' own never-reused counter (`c-<n>`,
+    /// also the agent's id of the command).
+    pub fn next_cmd_id(&mut self) -> rusqlite::Result<i64> {
+        self.bump("cmd_counter")
+    }
+
+    fn bump(&mut self, key: &str) -> rusqlite::Result<i64> {
+        let n: i64 = self.conn.query_row(
+            "SELECT CAST(value AS INTEGER) FROM meta WHERE key = ?1",
+            params![key],
+            |r| r.get(0),
+        )?;
+        self.conn.execute(
+            "UPDATE meta SET value = ?1 WHERE key = ?2",
+            params![(n + 1).to_string(), key],
+        )?;
+        Ok(n + 1)
+    }
+
+    pub fn rows(&self, cond: &str, p: impl rusqlite::Params) -> rusqlite::Result<Vec<Row>> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {COLS} FROM sandboxes WHERE {cond} ORDER BY id"
+        ))?;
+        let out = st.query_map(p, row)?.collect();
+        out
+    }
+
+    pub fn one(&self, cond: &str, p: impl rusqlite::Params) -> rusqlite::Result<Option<Row>> {
+        self.conn
+            .query_row(
+                &format!("SELECT {COLS} FROM sandboxes WHERE {cond}"),
+                p,
+                row,
+            )
+            .optional()
+    }
+
+    /// The sandbox by name, on any agent's (the name is unique over all of
+    /// them, `sw-<agent>-<n>`): the control socket's way in.
+    pub fn by_name_any(&self, name: &str) -> rusqlite::Result<Option<Row>> {
+        self.one("name = ?1", params![name])
+    }
+
+    /// Every sandbox but a deleted one, over all agents, newest first: the
+    /// control socket's list of the fleet.
+    pub fn list_active_all(&self) -> rusqlite::Result<Vec<Row>> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {COLS} FROM sandboxes WHERE status != 'deleted' ORDER BY created DESC, id DESC"
+        ))?;
+        let out = st.query_map([], row)?.collect();
+        out
+    }
+
+    /// Writes the row before the runner is asked; the name comes from its
+    /// rowid, the guest's id from the counter.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_starting(
+        &self,
+        agent: &str,
+        task: Option<&str>,
+        session_id: &str,
+        profile: &str,
+        persistent: bool,
+        vcpus: i64,
+        now: i64,
+        vm_id: &str,
+        runner: &str,
+        timeout_ms: i64,
+        env: &str,
+        mem_mb: i64,
+        disk_mb: i64,
+        snapshot_expiry_ms: i64,
+        grants: &[String],
+        cap_enabled: bool,
+        revoked: bool,
+    ) -> rusqlite::Result<(i64, String)> {
+        let grants_json = serde_json::to_string(grants).unwrap_or_else(|_| "[]".into());
+        self.conn.execute(
+            "INSERT INTO sandboxes (agent, task, session_id, profile, persistent, vcpus, created, last_used, status, reminded,
+                                    vm_id, runner, timeout_ms, env, mem_mb, disk_mb, snapshot_expiry_ms, grants, cap_enabled, revoked)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, 'starting', ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            params![agent, task, session_id, profile, persistent, vcpus, now, vm_id, runner, timeout_ms, env,
+                    mem_mb, disk_mb, snapshot_expiry_ms, grants_json, cap_enabled, revoked],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        let name = format!("sw-{agent}-{id}");
+        self.conn.execute(
+            "UPDATE sandboxes SET name = ?1 WHERE id = ?2",
+            params![name, id],
+        )?;
+        Ok((id, name))
+    }
+
+    pub fn set_grants(&self, id: i64, grants: &[String]) -> rusqlite::Result<()> {
+        let json = serde_json::to_string(grants).unwrap_or_else(|_| "[]".into());
+        self.conn.execute(
+            "UPDATE sandboxes SET grants = ?1 WHERE id = ?2",
+            params![json, id],
+        )?;
+        Ok(())
+    }
+
+    /// The command the broker started, by the agent's id on its sandbox.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_command(
+        &self,
+        id: &str,
+        sandbox: i64,
+        session: &str,
+        now: i64,
+        started_ms: i64,
+        timeout_at: Option<i64>,
+        kind: &str,
+    ) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO commands (id, sandbox, session, created, status, started_ms, timeout_at, kind)
+             VALUES (?1, ?2, ?3, ?4, 'running', ?5, ?6, ?7)",
+            params![id, sandbox, session, now, started_ms, timeout_at, kind],
+        )?;
+        Ok(())
+    }
+
+    /// A command by id, on that sandbox alone.
+    pub fn command_on(&self, id: &str, sandbox: i64) -> rusqlite::Result<Option<CmdRow>> {
+        self.conn
+            .query_row(
+                &format!("SELECT {CCOLS} FROM commands WHERE id = ?1 AND sandbox = ?2"),
+                params![id, sandbox],
+                cmd_row,
+            )
+            .optional()
+    }
+
+    /// A sandbox's commands, newest first (by when the row was written: an
+    /// id's text does not sort, `c-10` before `c-9`).
+    pub fn commands_of(&self, sandbox: i64) -> rusqlite::Result<Vec<CmdRow>> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {CCOLS} FROM commands WHERE sandbox = ?1 ORDER BY rowid DESC"
+        ))?;
+        let out = st.query_map(params![sandbox], cmd_row)?.collect();
+        out
+    }
+
+    /// Every command the table has as running.
+    pub fn running_commands(&self) -> rusqlite::Result<Vec<CmdRow>> {
+        let mut st = self
+            .conn
+            .prepare(&format!("SELECT {CCOLS} FROM commands WHERE status = 'running' ORDER BY id"))?;
+        let out = st.query_map([], cmd_row)?.collect();
+        out
+    }
+
+    /// A command the agent never took (it refused the exec): no record, as
+    /// nothing ran. Its id is not given out again.
+    pub fn forget_command(&self, id: &str, sandbox: i64) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "DELETE FROM commands WHERE id = ?1 AND sandbox = ?2 AND status = 'running'",
+            params![id, sandbox],
+        )?;
+        Ok(())
+    }
+
+    /// How many of a sandbox's commands still run.
+    pub fn running_count(&self, sandbox: i64) -> rusqlite::Result<i64> {
+        self.conn.query_row(
+            "SELECT COUNT(*) FROM commands WHERE sandbox = ?1 AND status = 'running'",
+            params![sandbox],
+            |r| r.get(0),
+        )
+    }
+
+    /// Record a running command's end. Returns whether this call did it (a
+    /// watcher and a stream may both see one exit).
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_command(
+        &self,
+        id: &str,
+        ended_ms: i64,
+        exit_code: Option<i64>,
+        signal: Option<&str>,
+        capped: bool,
+        log_full: bool,
+        oom: bool,
+        lost: bool,
+    ) -> rusqlite::Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE commands SET status = ?1, ended_ms = ?2, exit_code = ?3, signal = ?4, capped = ?5,
+             log_full = ?6, oom = ?7 WHERE id = ?8 AND status = 'running'",
+            params![if lost { "lost" } else { "finished" }, ended_ms, exit_code, signal, capped, log_full, oom, id],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// A stop ends every command of the session still running: `lost`, as
+    /// the agent's halt killed them before their exit was written.
+    pub fn lose_commands(&self, sandbox: i64, session: &str, ended_ms: i64) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE commands SET status = 'lost', ended_ms = ?1 WHERE sandbox = ?2 AND session = ?3 AND status = 'running'",
+            params![ended_ms, sandbox, session],
+        )?;
+        Ok(())
+    }
+
+    /// Mark a sandbox tainted; it never comes clear. Returns whether it is newly so.
+    pub fn taint(&self, id: i64) -> rusqlite::Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE sandboxes SET tainted = 1 WHERE id = ?1 AND tainted = 0",
+            params![id],
+        )?;
+        Ok(n == 1)
+    }
+
+    pub fn set_status(&self, id: i64, status: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE sandboxes SET status = ?1 WHERE id = ?2",
+            params![status, id],
+        )?;
+        Ok(())
+    }
+
+    /// running -> stopped, once per session. Returns whether this call made the
+    /// transition, so usage is recorded exactly once whoever notices the stop.
+    pub fn mark_stopped(&self, id: i64, sid: &str, ended_ms: i64) -> rusqlite::Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE sandboxes SET status = 'stopped', net_since = NULL, net_warned = 0
+             WHERE id = ?1 AND session_id = ?2 AND status = 'running'",
+            params![id, sid],
+        )?;
+        if n == 1 {
+            self.lose_commands(id, sid, ended_ms)?;
+        }
+        Ok(n == 1)
+    }
+
+    pub fn touch(&self, id: i64, now: i64) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE sandboxes SET last_used = ?1, delete_warned = 0 WHERE id = ?2",
+            params![now, id],
+        )?;
+        Ok(())
+    }
+
+    /// Running sandboxes and their vCPUs among `agents` (all if `None`),
+    /// counting resumes in flight.
+    pub fn active(&self, agents: Option<&[&str]>) -> rusqlite::Result<(i64, i64)> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT agent, vcpus FROM sandboxes WHERE {ACTIVE}"
+        ))?;
+        let rows: Vec<(String, i64)> = st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mine = |a: &str| agents.is_none_or(|list| list.contains(&a));
+        let all = rows
+            .iter()
+            .map(|(a, v)| (a.as_str(), *v))
+            .chain(self.resuming.values().map(|(a, v)| (a.as_str(), *v)));
+        Ok(all
+            .filter(|(a, _)| mine(a))
+            .fold((0, 0), |(n, s), (_, v)| (n + 1, s + v)))
+    }
+
+    pub fn persistent_count(&self, agent: &str) -> rusqlite::Result<i64> {
+        self.conn.query_row(
+            &format!(
+                "SELECT COUNT(*) FROM sandboxes WHERE {LIVE} AND persistent = 1 AND agent = ?1"
+            ),
+            params![agent],
+            |r| r.get(0),
+        )
+    }
+
+    /// The agent's sandboxes that hold a disk on a runner: running or kept.
+    pub fn workspaces(&self, agent: &str) -> rusqlite::Result<i64> {
+        self.conn.query_row(
+            &format!(
+                "SELECT COUNT(*) FROM sandboxes WHERE {LIVE} AND vm_id IS NOT NULL AND agent = ?1"
+            ),
+            params![agent],
+            |r| r.get(0),
+        )
+    }
+
+    /// Active CPU ms for `agents` over days starting with `prefix`
+    /// (`YYYY-MM` for a month, `YYYY-MM-DD` for a day).
+    pub fn usage(&self, agents: &[&str], prefix: &str) -> rusqlite::Result<i64> {
+        let mut total = 0;
+        for a in agents {
+            total += self.conn.query_row(
+                "SELECT COALESCE(SUM(cpu_ms), 0) FROM usage WHERE agent = ?1 AND substr(day, 1, length(?2)) = ?2",
+                params![a, prefix],
+                |r| r.get::<_, i64>(0),
+            )?;
+        }
+        Ok(total)
+    }
+
+    pub fn add_usage(&self, agent: &str, day: &str, ms: i64) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO usage (agent, day, cpu_ms) VALUES (?1, ?2, ?3)
+             ON CONFLICT (agent, day) DO UPDATE SET cpu_ms = cpu_ms + excluded.cpu_ms",
+            params![agent, day, ms],
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn event(
+        &self,
+        now: i64,
+        agent: &str,
+        op: &str,
+        sandbox: Option<&str>,
+        status: u16,
+        exit_code: Option<i64>,
+        bytes_in: u64,
+        bytes_out: u64,
+    ) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO events (time, agent, op, sandbox, status, exit_code, bytes_in, bytes_out)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                now,
+                agent,
+                op,
+                sandbox,
+                status,
+                exit_code,
+                bytes_in as i64,
+                bytes_out as i64
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_notice(&self, agent: &str, now: i64, body: &Value) -> rusqlite::Result<i64> {
+        self.conn.execute(
+            "INSERT INTO notices (agent, created, body) VALUES (?1, ?2, ?3)",
+            params![agent, now, body.to_string()],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Unacked notices, oldest first, with their stable IDs merged in.
+    pub fn unacked(&self, agent: &str) -> rusqlite::Result<Vec<Value>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, body FROM notices WHERE agent = ?1 AND acked IS NULL ORDER BY id",
+        )?;
+        let out = st
+            .query_map(params![agent], |r| {
+                let (id, body): (i64, String) = (r.get(0)?, r.get(1)?);
+                let mut v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                if let Some(o) = v.as_object_mut() {
+                    o.insert("id".into(), id.into());
+                }
+                Ok(v)
+            })?
+            .collect();
+        out
+    }
+
+    /// An audit row (ADR-0009). Its details are broker-built: never output,
+    /// file contents or env values.
+    pub fn audit(&self, at_ms: i64, agent: &str, sandbox: Option<&str>, kind: &str, cmd: Option<&str>, details: &Value) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO audit (at, agent, sandbox, kind, cmd, details) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![at_ms, agent, sandbox, kind, cmd, details.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// A command's row, its end merged into its details.
+    pub fn audit_end(&self, cmd: &str, end: &serde_json::Map<String, Value>) -> rusqlite::Result<()> {
+        let row: Option<(i64, String)> = self
+            .conn
+            .query_row(
+                "SELECT id, details FROM audit WHERE cmd = ?1 AND kind = 'command' ORDER BY id DESC LIMIT 1",
+                params![cmd],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((id, details)) = row else { return Ok(()) };
+        let mut v: Value = serde_json::from_str(&details).unwrap_or_else(|_| Value::Object(Default::default()));
+        if let Some(o) = v.as_object_mut() {
+            o.extend(end.iter().map(|(k, x)| (k.clone(), x.clone())));
+        }
+        self.conn.execute("UPDATE audit SET details = ?1 WHERE id = ?2", params![v.to_string(), id])?;
+        Ok(())
+    }
+
+    /// Rows older than `before_ms`, gone; how many. `secure_delete` zeroes
+    /// the freed cells of the database file but not the write-ahead log,
+    /// whose frames still hold the pruned rows' earlier pages: after a prune
+    /// that deleted something, the log is checkpointed and truncated, so
+    /// they do not linger in `broker.db-wal`. (A reader holding the log, the
+    /// `audit` command mid-read, can make the truncate partial: the next
+    /// prune that deletes something does it again.)
+    pub fn audit_prune(&self, before_ms: i64) -> rusqlite::Result<usize> {
+        let n = self.conn.execute("DELETE FROM audit WHERE at < ?1", params![before_ms])?;
+        if n > 0 {
+            self.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        }
+        Ok(n)
+    }
+
+    /// The ids of a session's commands still running.
+    pub fn running_of_session(&self, sandbox: i64, session: &str) -> rusqlite::Result<Vec<String>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT id FROM commands WHERE sandbox = ?1 AND session = ?2 AND status = 'running'")?;
+        let out = st.query_map(params![sandbox, session], |r| r.get(0))?.collect();
+        out
+    }
+
+    /// A command and the agent whose sandbox it ran on.
+    pub fn command_and_agent(&self, id: &str) -> rusqlite::Result<Option<(CmdRow, String)>> {
+        let owner: Option<(i64, String)> = self
+            .conn
+            .query_row(
+                "SELECT c.sandbox, s.agent FROM commands c JOIN sandboxes s ON s.id = c.sandbox WHERE c.id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((sandbox, agent)) = owner else { return Ok(None) };
+        Ok(self.command_on(id, sandbox)?.map(|c| (c, agent)))
+    }
+
+    pub fn ack(&self, agent: &str, id: i64, now: i64) -> rusqlite::Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE notices SET acked = COALESCE(acked, ?1) WHERE id = ?2 AND agent = ?3",
+            params![now, id, agent],
+        )?;
+        Ok(n == 1)
+    }
+}
+
+use serde_json::Value;
+
+/// The database and its WAL files, the broker's user's alone (0600): the
+/// audit is in it (ADR-0009). SQLite makes the WAL and shm files with the
+/// database's own mode, so they follow it once it is set.
+fn private(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    for suffix in ["", "-wal", "-shm"] {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        let p = Path::new(&name);
+        if p.is_file() {
+            if let Err(e) = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600)) {
+                tracing::warn!(error = %e, "the database's mode could not be set to 0600");
+            }
+        }
+    }
+}
+
+/// Sixteen bytes for the tag, from the system's randomness.
+fn random_bytes() -> Vec<u8> {
+    use std::io::Read;
+    let mut raw = [0u8; 16];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        let _ = f.read_exact(&mut raw);
+    } else {
+        let nanos: u128 = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        raw = nanos.to_le_bytes();
+    }
+    raw.to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `sandboxes` as the first deployed broker made it (commit fd3f7d9),
+    /// with a running sandbox in it, and `commands` with a Vercel command.
+    const FIRST: &str = "
+CREATE TABLE sandboxes (
+    id               INTEGER PRIMARY KEY,
+    name             TEXT UNIQUE,
+    agent            TEXT NOT NULL,
+    task             TEXT,
+    session_id       TEXT,
+    profile          TEXT NOT NULL,
+    persistent       INTEGER NOT NULL,
+    vcpus            INTEGER NOT NULL,
+    created          INTEGER NOT NULL,
+    last_used        INTEGER NOT NULL,
+    status           TEXT NOT NULL,
+    net_since        INTEGER,
+    net_warned       INTEGER NOT NULL DEFAULT 0,
+    delete_warned    INTEGER NOT NULL DEFAULT 0,
+    reminded         INTEGER NOT NULL,
+    snapshot_id      TEXT,
+    snapshot_size    INTEGER,
+    snapshot_expires INTEGER,
+    cwd              TEXT,
+    expires_ms       INTEGER
+);
+CREATE TABLE commands (
+    id TEXT PRIMARY KEY, sandbox INTEGER NOT NULL, session TEXT NOT NULL, created INTEGER NOT NULL
+);
+INSERT INTO sandboxes (name, agent, session_id, profile, persistent, vcpus, created, last_used,
+                       status, reminded, expires_ms, snapshot_id)
+VALUES ('sw-assistant-1', 'assistant', 'sbx_1', 'deps-npm', 1, 2, 10, 20, 'running', 10, 99000, 'snap_1');
+INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_1', 30);
+";
+
+    #[test]
+    fn a_database_from_before_a_column_gains_it_at_open() {
+        let dir = std::env::temp_dir().join(format!("sbx-migrate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("broker.db");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(FIRST)
+            .unwrap();
+        let mut tag = String::new();
+        for _ in 0..2 {
+            // Opening twice: the second open finds nothing left to add, and
+            // the tag and the counter are made once.
+            let db = Db::open(&path).unwrap();
+            let r = db.one("name = 'sw-assistant-1'", []).unwrap().unwrap();
+            assert_eq!(
+                (
+                    r.status.as_str(),
+                    r.profile.as_str(),
+                    r.expires_ms,
+                    r.started_ms,
+                    r.tainted,
+                    r.cap_enabled,
+                    r.revoked,
+                    r.vm_id.as_deref()
+                ),
+                ("running", "deps-npm", Some(99000), None, false, false, false, None)
+            );
+            assert_eq!(db.tag().len(), 6);
+            if tag.is_empty() {
+                tag = db.tag();
+            } else {
+                assert_eq!(db.tag(), tag);
+            }
+            let c = db.command_on("cmd_old", 1).unwrap().unwrap();
+            assert_eq!((c.status.as_str(), c.kind.as_str()), ("lost", "attached"));
+        }
+        let mut db = Db::open(&path).unwrap();
+        assert_eq!(db.tag(), tag, "the same tag");
+        assert_eq!(db.next_id().unwrap(), 1);
+        assert_eq!(db.next_id().unwrap(), 2, "the counter never goes back");
+        assert_eq!(db.next_id().unwrap(), 3);
+        assert_eq!(db.next_cmd_id().unwrap(), 1, "commands count on their own");
+        assert_eq!(db.next_cmd_id().unwrap(), 2);
+        assert_eq!(db.next_id().unwrap(), 4);
+        db.conn
+            .execute("UPDATE sandboxes SET started_ms = 5", [])
+            .unwrap();
+        assert_eq!(db.rows("1", []).unwrap()[0].started_ms, Some(5));
+        assert_eq!((db.taint(1).unwrap(), db.taint(1).unwrap()), (true, false));
+        assert!(db.rows("1", []).unwrap()[0].tainted);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commands_are_kept_by_sandbox_and_end_once() {
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        let tag = db.tag();
+        db.insert_starting(
+            "assistant",
+            None,
+            "s-3",
+            "deny-all",
+            false,
+            1,
+            0,
+            &format!("v-{tag}-1"),
+            "r",
+            1000,
+            "{}",
+            1024,
+            2048,
+            0,
+            &[],
+            false,
+            false,
+        )
+        .unwrap();
+        db.conn.execute("UPDATE sandboxes SET status = 'running', session_id = 's-3' WHERE id = 1", []).unwrap();
+        db.insert_command("c-2", 1, "s-3", 0, 0, Some(5000), "detached")
+            .unwrap();
+        db.insert_command("c-4", 1, "s-3", 1, 1, None, "attached").unwrap();
+        let all = db.commands_of(1).unwrap();
+        assert_eq!(
+            all.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            ["c-4", "c-2"],
+            "newest first"
+        );
+        assert_eq!(db.running_count(1).unwrap(), 2);
+        assert_eq!(db.running_commands().unwrap().len(), 2);
+        assert!(db
+            .finish_command("c-2", 9, Some(0), None, false, false, true, false)
+            .unwrap());
+        assert!(
+            !db.finish_command("c-2", 10, Some(1), None, false, false, false, false)
+                .unwrap(),
+            "once"
+        );
+        let c = db.command_on("c-2", 1).unwrap().unwrap();
+        assert_eq!(
+            (c.status.as_str(), c.exit_code, c.oom, c.ended_ms),
+            ("finished", Some(0), true, Some(9))
+        );
+        assert!(db.mark_stopped(1, "s-3", 11).unwrap());
+        let c = db.command_on("c-4", 1).unwrap().unwrap();
+        assert_eq!((c.status.as_str(), c.ended_ms), ("lost", Some(11)));
+        assert!(db.command_on("c-2", 2).unwrap().is_none(), "another sandbox's");
+        assert_eq!(db.workspaces("assistant").unwrap(), 1);
+    }
+}
+
+    /// A database of the seven-day-default binary: its persistent rows carry
+    /// the implicit 604800000 (renewed at every stop). The open clears that
+    /// clock once — and only the implicit one: a shorter explicit ask and
+    /// every non-persistent row are left alone, a second open does nothing,
+    /// and a fresh database gets the key without the write.
+    #[test]
+    fn a_database_of_the_seven_day_default_loses_its_implicit_expiry() {
+        let dir = std::env::temp_dir().join(format!("sbx-expiry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("broker.db");
+        let db = Db::open(&path).unwrap();
+        let tag = db.tag();
+        let now = crate::now();
+        let seven = |agent: &str, persistent: bool| {
+            let (_, name) = db
+                .insert_starting(agent, None, "s-1", "deny-all", persistent, 1, now, &format!("v-{tag}-{agent}"), "r", 60000, "{}", 1024, 2048, 604800000, &[], false, false)
+                .unwrap();
+            db.conn
+                .execute(
+                    "UPDATE sandboxes SET status = 'stopped', snapshot_expiry_ms = 604800000,
+                     snapshot_expires = ?2 WHERE name = ?1",
+                    rusqlite::params![name, (now + 3 * 86_400) * 1000],
+                )
+                .unwrap();
+            name
+        };
+        let implicit = seven("assistant", true);
+        let asked = seven("bot", true);
+        let (_, plain) = db
+            .insert_starting("assistant", None, "s-2", "deny-all", false, 1, now, &format!("v-{tag}-np"), "r", 60000, "{}", 1024, 2048, 604800000, &[], false, false)
+            .unwrap();
+        // An explicit ask under the old clamp: three days, kept.
+        db.conn
+            .execute(
+                "UPDATE sandboxes SET snapshot_expiry_ms = ?2 WHERE name = ?1",
+                rusqlite::params![asked, 3 * 86_400_000],
+            )
+            .unwrap();
+        // Rows made by the old binary, then: the first open above had no
+        // rows to migrate and set its key, so take the key back off — the
+        // second open is the upgrade.
+        db.conn
+            .execute("DELETE FROM meta WHERE key = 'legacy_snapshot_expiry_zeroed'", [])
+            .unwrap();
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        {
+        let expiry = |name: &str| {
+            db.one(&format!("name = '{name}'"), [])
+                .unwrap()
+                .unwrap()
+                .snapshot_expiry_ms
+        };
+        let expires = |name: &str| {
+            db.one(&format!("name = '{name}'"), [])
+                .unwrap()
+                .unwrap()
+                .snapshot_expires
+        };
+        assert_eq!(expiry(&implicit), Some(0), "the implicit clock is off");
+        assert_eq!(expires(&implicit), None, "and its stored expiry with it");
+        assert_eq!(expiry(&asked), Some(3 * 86_400_000), "an explicit shorter ask stays");
+        assert_eq!(expiry(&plain), Some(604800000), "non-persistent rows are nobody's business");
+        assert_eq!(
+            db.conn
+                .query_row("SELECT value FROM meta WHERE key = 'legacy_snapshot_expiry_zeroed'", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            "2026-11-29"
+        );
+        }
+        drop(db);
+        // The second open does nothing: the shorter explicit ask is still
+        // there, and the key is found so the update does not run again.
+        let db = Db::open(&path).unwrap();
+        assert_eq!(
+            db.one("name = ?1", rusqlite::params![asked])
+                .unwrap()
+                .unwrap()
+                .snapshot_expiry_ms,
+            Some(3 * 86_400_000)
+        );
+        drop(db);
+        // A fresh database: the key is set, with no rows to write.
+        let fresh = dir.join("fresh.db");
+        Db::open(&fresh).unwrap();
+        assert!(Db::open(&fresh).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }

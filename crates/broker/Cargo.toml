@@ -1,0 +1,33 @@
+[package]
+name = "sandbox-broker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The broker of sandbox-broker: the /v1 API agents call over a Unix socket each, caps and a usage ledger, the sweep, notices and a private audit, in front of the runner (SPEC.md)"
+publish.workspace = true
+
+[dependencies]
+tokio = { workspace = true, features = ["full"] }
+axum.workspace = true
+rusqlite = { version = "0.35", features = ["bundled"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber = { workspace = true, default-features = true, features = ["env-filter"] }
+futures-util = "0.3"
+bytes = "1"
+regex = "1"
+flate2.workspace = true
+libc.workspace = true
+sha2 = "0.10"
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+http-body-util.workspace = true
+sb-proto.workspace = true
+
+[dev-dependencies]
+hyper = { workspace = true, features = ["server", "http1"] }
+tar.workspace = true
+base64 = "0.22"

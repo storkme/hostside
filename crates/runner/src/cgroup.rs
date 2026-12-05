@@ -1,0 +1,346 @@
+//! The runner's cgroup subtree (cgroup v2). At start the runner reads its
+//! own cgroup, moves itself into a leaf `…/supervisor` (a cgroup whose
+//! controllers are enabled for its children may hold no processes), enables
+//! `cpu memory pids` in the subtree, and makes `…/guests` (the jailer's
+//! `--parent-cgroup`, given relative to the cgroup root, as the jailer
+//! requires) and `…/proxies`. A guest's CPU time is read from its cgroup's
+//! `cpu.stat`.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use crate::linux;
+
+pub const ROOT: &str = "/sys/fs/cgroup";
+const CONTROLLERS: &str = "+cpu +memory +pids";
+/// How long to poll `cgroup.events` (`populated 0`) after writing `cgroup.kill`.
+pub const CGROUP_KILL_WAIT: Duration = Duration::from_secs(2);
+/// A proxy's `pids.max`, as docs/runner.md gives it; its `memory.max` is `limits.proxy_mem_mib`.
+pub const PROXY_PIDS_MAX: u64 = 32;
+/// A capability front's `pids.max`; its `memory.max` is `limits.cap_front_mem_mib`.
+pub const CAP_FRONT_PIDS_MAX: u64 = 16;
+
+#[derive(Clone, Debug)]
+pub struct Cgroups {
+    /// The runner's cgroup, relative to the cgroup root (`system.slice/sb-runner.service`, or empty).
+    rel: String,
+    /// `root/rel`: the cgroup systemd (or the container) gave the runner.
+    own: PathBuf,
+}
+
+impl Cgroups {
+    /// Reads `/proc/self/cgroup`, moves the process into `…/supervisor`, enables the controllers,
+    /// and makes `guests` and `proxies`. Every failure says what is missing (usually
+    /// `Delegate=yes`, or a cgroup that still holds a process).
+    pub fn setup() -> io::Result<Cgroups> {
+        let root = Path::new(ROOT);
+        let magic = linux::statfs_magic(root)?;
+        if magic != linux::CGROUP2_SUPER_MAGIC {
+            return Err(io::Error::other(format!("{ROOT} is not a cgroup2 filesystem (magic {magic:#x})")));
+        }
+        let rel = linux::own_cgroup()?;
+        let own = root.join(&rel);
+        if !own.is_dir() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, format!("{}: the runner's own cgroup is not there", own.display())));
+        }
+        let supervisor = own.join("supervisor");
+        fs::create_dir_all(&supervisor)?;
+        let pid = std::process::id();
+        write(&supervisor.join("cgroup.procs"), &format!("{pid}\n"))?;
+        write(&own.join("cgroup.subtree_control"), CONTROLLERS).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!(
+                    "{}: cannot enable cpu, memory and pids for the children ({e}); the cgroup must hold no process of its own, and its parent must delegate the controllers (Delegate=yes)",
+                    own.display()
+                ),
+            )
+        })?;
+        // The controllers once more, one level down: a guest's cgroup (made by the jailer) and a
+        // proxy's (made here) have `memory.max` and `pids.max` only when their parents enable
+        // the controllers for them.
+        let guests = own.join("guests");
+        let proxies = own.join("proxies");
+        let cap_fronts = own.join("cap_fronts");
+        fs::create_dir_all(&guests)?;
+        fs::create_dir_all(&proxies)?;
+        fs::create_dir_all(&cap_fronts)?;
+        write(&guests.join("cgroup.subtree_control"), CONTROLLERS).map_err(|e| {
+            io::Error::new(e.kind(), format!("{}: cannot enable cpu, memory and pids for the guests ({e})", guests.display()))
+        })?;
+        write(&proxies.join("cgroup.subtree_control"), "+memory +pids").map_err(|e| {
+            io::Error::new(e.kind(), format!("{}: cannot enable memory and pids for the proxies ({e})", proxies.display()))
+        })?;
+        write(&cap_fronts.join("cgroup.subtree_control"), "+memory +pids").map_err(|e| {
+            io::Error::new(e.kind(), format!("{}: cannot enable memory and pids for cap_fronts ({e})", cap_fronts.display()))
+        })?;
+        Ok(Cgroups { rel, own })
+    }
+
+    /// The runner's own cgroup (`…/supervisor`).
+    pub fn own(&self) -> &Path {
+        &self.own
+    }
+
+    /// What the jailer is given as `--parent-cgroup`: relative to the cgroup root.
+    pub fn parent_cgroup(&self) -> String {
+        if self.rel.is_empty() {
+            "guests".to_string()
+        } else {
+            format!("{}/guests", self.rel)
+        }
+    }
+
+    pub fn guest_dir(&self, id: &str) -> PathBuf {
+        self.own.join("guests").join(id)
+    }
+
+    pub fn proxies_dir(&self) -> PathBuf {
+        self.own.join("proxies")
+    }
+
+    pub fn cap_fronts_dir(&self) -> PathBuf {
+        self.own.join("cap_fronts")
+    }
+
+    /// Makes `proxies/<id>` with its bounds; returns the path of its `cgroup.procs`, which the
+    /// proxy joins before its exec.
+    pub fn make_proxy_cgroup(&self, id: &str, mem_max: u64) -> io::Result<PathBuf> {
+        let dir = self.proxies_dir().join(id);
+        fs::create_dir(&dir)?;
+        write(&dir.join("memory.max"), &format!("{mem_max}\n"))?;
+        write(&dir.join("pids.max"), &format!("{PROXY_PIDS_MAX}\n"))?;
+        Ok(dir.join("cgroup.procs"))
+    }
+
+    /// Makes `cap_fronts/<id>` with its bounds; returns the path of its `cgroup.procs`.
+    pub fn make_cap_front_cgroup(&self, id: &str, mem_max: u64) -> io::Result<PathBuf> {
+        let dir = self.cap_fronts_dir().join(id);
+        fs::create_dir(&dir)?;
+        write(&dir.join("memory.max"), &format!("{mem_max}\n"))?;
+        write(&dir.join("pids.max"), &format!("{CAP_FRONT_PIDS_MAX}\n"))?;
+        Ok(dir.join("cgroup.procs"))
+    }
+
+    /// `usage_usec` of the guest's cgroup, or None when the cgroup is gone.
+    pub fn cpu_usec(&self, id: &str) -> Option<u64> {
+        let text = fs::read_to_string(self.guest_dir(id).join("cpu.stat")).ok()?;
+        parse_usage_usec(&text)
+    }
+
+    /// Whether a process is still in `cap_fronts/<id>` (`cgroup.events` says `populated 1`).
+    /// Fail closed: a cgroup that exists but cannot be read counts as populated.
+    pub fn cap_front_populated(&self, id: &str) -> bool {
+        dir_populated(&self.cap_fronts_dir().join(id))
+    }
+
+    /// Whether a process is still in `proxies/<id>` (`cgroup.events` says `populated 1`).
+    /// Fail closed: a cgroup that exists but cannot be read counts as populated.
+    pub fn proxy_populated(&self, id: &str) -> bool {
+        dir_populated(&self.proxies_dir().join(id))
+    }
+
+    /// Writes `cgroup.kill` to `cap_fronts/<id>` if populated and waits bounded for `populated 0`.
+    /// Returns `true` when the cgroup is empty or absent, `false` if it remains populated.
+    pub async fn kill_cap_front(&self, id: &str) -> bool {
+        kill_and_wait_dir(&self.cap_fronts_dir().join(id), CGROUP_KILL_WAIT).await
+    }
+
+    /// Writes `cgroup.kill` to `proxies/<id>` if populated and waits bounded for `populated 0`.
+    /// Returns `true` when the cgroup is empty or absent, `false` if it remains populated.
+    pub async fn kill_proxy(&self, id: &str) -> bool {
+        kill_and_wait_dir(&self.proxies_dir().join(id), CGROUP_KILL_WAIT).await
+    }
+
+    /// Whether a process is still in the guest's cgroup, its proxy's, or its cap_front's
+    /// (`cgroup.events` says `populated 1`). Fail closed.
+    pub fn populated(&self, id: &str) -> bool {
+        [
+            self.guest_dir(id),
+            self.proxies_dir().join(id),
+            self.cap_fronts_dir().join(id),
+        ]
+        .iter()
+        .any(|dir| dir_populated(dir))
+    }
+
+    /// Removes a guest's cgroup, its proxy's, and its cap_front's: `rmdir`, which fails if a process is still inside.
+    pub fn remove(&self, id: &str) -> io::Result<()> {
+        let mut first: Option<io::Error> = None;
+        for dir in [
+            self.guest_dir(id),
+            self.proxies_dir().join(id),
+            self.cap_fronts_dir().join(id),
+        ] {
+            if dir.exists() {
+                if let Err(e) = fs::remove_dir(&dir) {
+                    tracing::warn!(id, dir = %dir.display(), error = %e, "cgroup not removed");
+                    first.get_or_insert(e);
+                }
+            }
+        }
+        match first {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// At a start: every guest's, proxy's, and cap_front's cgroup that the last runner left goes. Whatever
+    /// still runs in one is killed through it first (`cgroup.kill`): a guest's parent-death
+    /// signal does not survive the jailer's own `setuid`, so a runner killed outright (where
+    /// no `KillMode=control-group` is there to end its cgroup) leaves its guests running, and
+    /// this is what ends them. Returns how many cgroups went, and for every one that would not
+    /// empty, its guest's id and the pids still in it (a process that survived SIGKILL holds
+    /// its slot's uid: the caller keeps that slot taken).
+    pub fn reconcile(&self) -> (usize, Vec<(String, Vec<u32>)>) {
+        let mut n = 0;
+        let mut left = Vec::new();
+        for parent in [self.own.join("guests"), self.proxies_dir(), self.cap_fronts_dir()] {
+            let Ok(entries) = fs::read_dir(&parent) else { continue };
+            for entry in entries.flatten() {
+                // A cgroup is a directory with a guest's id; the rest of what lies there are the controllers' files.
+                let is_cgroup = entry.file_type().map(|t| t.is_dir()).unwrap_or(false)
+                    && entry.file_name().to_str().map(crate::id::valid_id).unwrap_or(false);
+                if !is_cgroup {
+                    continue;
+                }
+                let dir = entry.path();
+                let procs: Vec<String> = fs::read_to_string(dir.join("cgroup.procs"))
+                    .map(|t| t.lines().filter(|l| !l.trim().is_empty()).map(str::to_string).collect())
+                    .unwrap_or_default();
+                if !procs.is_empty() {
+                    tracing::warn!(dir = %dir.display(), processes = procs.len(), "a cgroup the last runner left still holds processes: killed through it");
+                    if fs::write(dir.join("cgroup.kill"), b"1").is_err() {
+                        tracing::error!(dir = %dir.display(), "cgroup.kill failed");
+                    }
+                    let events = dir.join("cgroup.events");
+                    let t0 = std::time::Instant::now();
+                    while std::time::Instant::now() < t0 + std::time::Duration::from_secs(5)
+                        && fs::read_to_string(&events).map(|e| e.contains("populated 1")).unwrap_or(false)
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                }
+                if fs::remove_dir(&dir).is_ok() {
+                    n += 1;
+                } else {
+                    // Still populated: a process that survived SIGKILL. Its pids are the caller's
+                    // to quarantine (the slot's uid is busy).
+                    let left_here: Vec<u32> = fs::read_to_string(dir.join("cgroup.procs"))
+                        .map(|t| t.lines().filter_map(|l| l.trim().parse().ok()).collect())
+                        .unwrap_or_default();
+                    tracing::warn!(dir = %dir.display(), processes = left_here.len(), "a stale cgroup is not empty: left in place");
+                    left.push((entry.file_name().to_string_lossy().into_owned(), left_here));
+                }
+            }
+        }
+        (n, left)
+    }
+
+    /// What the runner's subtree may still allocate: the service cgroup's `memory.max` less its
+    /// `memory.current`, when a maximum is set (the unit's `MemoryMax`).
+    pub fn memory_available(&self) -> Option<u64> {
+        let max = fs::read_to_string(self.own.join("memory.max")).ok()?;
+        let max: u64 = max.trim().parse().ok()?;
+        let current: u64 = fs::read_to_string(self.own.join("memory.current")).ok()?.trim().parse().ok()?;
+        Some(max.saturating_sub(current))
+    }
+}
+
+fn dir_populated(dir: &Path) -> bool {
+    if fs::symlink_metadata(dir).is_err() {
+        return false;
+    }
+    fs::read_to_string(dir.join("cgroup.events"))
+        .map(|e| e.lines().any(|l| l.trim() == "populated 1"))
+        .unwrap_or(true)
+}
+
+async fn kill_and_wait_dir(dir: &Path, wait: Duration) -> bool {
+    if !dir_populated(dir) {
+        return true;
+    }
+    tracing::warn!(dir = %dir.display(), "cgroup still populated after shutdown: writing cgroup.kill");
+    if let Err(e) = fs::write(dir.join("cgroup.kill"), b"1") {
+        tracing::error!(dir = %dir.display(), error = %e, "cgroup.kill failed");
+    }
+    let deadline = tokio::time::Instant::now() + wait;
+    while dir_populated(dir) {
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    true
+}
+
+fn write(path: &Path, text: &str) -> io::Result<()> {
+    fs::write(path, text.as_bytes())
+}
+
+pub fn parse_usage_usec(text: &str) -> Option<u64> {
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("usage_usec ") {
+            return rest.trim().parse().ok();
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usage_usec_is_read_from_cpu_stat() {
+        let text = "usage_usec 473316\nuser_usec 337001\nsystem_usec 136315\nnr_periods 0\n";
+        assert_eq!(parse_usage_usec(text), Some(473316));
+        assert_eq!(parse_usage_usec("user_usec 1\n"), None);
+    }
+
+    #[test]
+    fn own_cgroup_reads_the_unified_line() {
+        // Only the shape is checked here; the value is the test runner's.
+        let cgroup = linux::own_cgroup().unwrap();
+        assert!(!cgroup.starts_with('/'));
+    }
+
+    #[test]
+    fn parent_cgroup_is_relative() {
+        let cg = Cgroups { rel: "system.slice/sb-runner.service".into(), own: PathBuf::new() };
+        assert_eq!(cg.parent_cgroup(), "system.slice/sb-runner.service/guests");
+        let cg = Cgroups { rel: String::new(), own: PathBuf::new() };
+        assert_eq!(cg.parent_cgroup(), "guests");
+    }
+
+    #[tokio::test]
+    async fn kill_cgroup_writes_kill_and_waits_for_populated_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let cg = Cgroups { rel: String::new(), own: dir.path().to_path_buf() };
+        let cf_dir = cg.cap_fronts_dir().join("g-1");
+        let px_dir = cg.proxies_dir().join("g-1");
+        fs::create_dir_all(&cf_dir).unwrap();
+        fs::create_dir_all(&px_dir).unwrap();
+
+        // Missing cgroup counts as empty immediately.
+        assert!(cg.kill_cap_front("missing").await);
+
+        // Populated cgroup receives `cgroup.kill = 1` and succeeds once `populated 0`.
+        fs::write(cf_dir.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
+        let cf_events = cf_dir.join("cgroup.events");
+        let flipper = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            fs::write(cf_events, "populated 0\nfrozen 0\n").unwrap();
+        });
+        assert!(cg.kill_cap_front("g-1").await);
+        flipper.await.unwrap();
+        assert_eq!(fs::read_to_string(cf_dir.join("cgroup.kill")).unwrap(), "1");
+
+        // A cgroup that stays populated times out bounded and returns false (fail closed).
+        fs::write(px_dir.join("cgroup.events"), "populated 1\n").unwrap();
+        assert!(!kill_and_wait_dir(&px_dir, Duration::from_millis(80)).await);
+        assert_eq!(fs::read_to_string(px_dir.join("cgroup.kill")).unwrap(), "1");
+    }
+}

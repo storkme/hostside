@@ -1,0 +1,188 @@
+//! The `sb-cap` binary (docs/cap.md, *Running it*).
+//!
+//! - `sb-cap --config PATH`: serve.
+//! - `sb-cap --check-config PATH`: every rule of the config at once; exit 0
+//!   if it holds, 1 with each problem on a line if not. Every credential
+//!   file is read, as the start would read it. Binds nothing.
+//! - `sb-cap audit --config PATH [--agent A] [--sandbox S] [--hours N]
+//!   [--limit N]`: the private audit's rows, oldest first.
+//!
+//! `SIGHUP` reads every credential file again and forgets every minted
+//! token (a rotated key or secret, without ending the calls in flight),
+//! and what the ownership rule had learned of any pull request.
+//!
+//! It never runs as root: it is the process that holds the tokens, and
+//! nothing it does needs more than its own files and sockets.
+
+use std::path::PathBuf;
+
+use sb_cap_gateway::config::Config;
+use sb_cap_gateway::store;
+
+const USAGE: &str = "usage: sb-cap --config PATH | --check-config PATH | audit --config PATH [--agent A] [--sandbox S] [--hours N] [--limit N]";
+
+fn main() {
+    std::process::exit(run(std::env::args().skip(1).collect()));
+}
+
+fn load(path: &str) -> Result<Config, i32> {
+    Config::load(&PathBuf::from(path)).map_err(|problems| {
+        for p in problems {
+            eprintln!("sb-cap: {p}");
+        }
+        1
+    })
+}
+
+fn run(args: Vec<String>) -> i32 {
+    let strs: Vec<&str> = args.iter().map(String::as_str).collect();
+    match strs.as_slice() {
+        ["--check-config", path] => match load(path) {
+            Ok(cfg) => {
+                if let Err(problems) = sb_cap_gateway::net::Net::build(&cfg.upstreams) {
+                    for p in problems {
+                        eprintln!("sb-cap: {p}");
+                    }
+                    return 1;
+                }
+                for name in sb_cap_gateway::net::Net::private(&cfg.upstreams) {
+                    eprintln!("sb-cap: WARNING: upstreams.{name} sets allow_private: it is reached without the address rule, and may be reached without TLS");
+                }
+                println!("ok: {} capabilities, {} upstreams, {} host agents", cfg.capabilities.len(), cfg.upstreams.len(), cfg.agents.len());
+                0
+            }
+            Err(code) => code,
+        },
+        ["--config", path] => match load(path) {
+            Ok(cfg) => serve(cfg),
+            Err(code) => code,
+        },
+        ["audit", rest @ ..] => audit(rest),
+        _ => {
+            eprintln!("{USAGE}");
+            2
+        }
+    }
+}
+
+fn serve(cfg: Config) -> i32 {
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("sb-cap: refusing to run as root");
+        return 1;
+    }
+    let _ = tracing_subscriber::fmt().with_writer(std::io::stderr).without_time().with_target(false).with_ansi(false).compact().try_init();
+    let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("sb-cap: {e}");
+            return 1;
+        }
+    };
+    rt.block_on(async move {
+        let running = match sb_cap_gateway::start(&cfg).await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!(error = %e, "could not start");
+                return 1;
+            }
+        };
+        tracing::info!(capabilities = cfg.capabilities.len(), agents = cfg.agents.len(), "serving");
+        let mut term = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(s) => s,
+            Err(_) => return 1,
+        };
+        let mut hup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
+            Ok(s) => s,
+            Err(_) => return 1,
+        };
+        loop {
+            tokio::select! {
+                _ = term.recv() => break,
+                _ = tokio::signal::ctrl_c() => break,
+                _ = hup.recv() => {
+                    let gw = std::sync::Arc::clone(&running.gateway);
+                    // Files are read off the runtime's threads.
+                    let failed = tokio::task::spawn_blocking(move || gw.net.reload()).await.unwrap_or_default();
+                    // What was learned with the old credentials is asked again with the new.
+                    running.gateway.pulls.forget();
+                    for upstream in &failed {
+                        tracing::error!(upstream = upstream.as_str(), "reload: this upstream's credential file did not read; the one held is kept");
+                    }
+                    tracing::info!(failed = failed.len(), "reload: credentials read again; minted tokens and what was learned of pull requests forgotten");
+                }
+            }
+        }
+        running.gateway.store.flush().await;
+        0
+    })
+}
+
+/// A field as a terminal may show it: control characters escaped.
+fn shown(s: &str) -> String {
+    s.chars().flat_map(|c| if c.is_control() { c.escape_default().collect::<Vec<_>>() } else { vec![c] }).collect()
+}
+
+fn audit(args: &[&str]) -> i32 {
+    let mut config = None;
+    let mut q = store::Query { limit: 200, since_ms: store::now_ms() - 24 * 3_600_000, ..Default::default() };
+    let mut it = args.iter();
+    while let Some(flag) = it.next() {
+        let Some(value) = it.next() else {
+            eprintln!("{USAGE}");
+            return 2;
+        };
+        match *flag {
+            "--config" => config = Some(value.to_string()),
+            "--agent" => q.agent = Some(value.to_string()),
+            "--sandbox" => q.sandbox = Some(value.to_string()),
+            "--hours" => match value.parse::<i64>() {
+                Ok(h) if h > 0 => q.since_ms = store::now_ms() - h * 3_600_000,
+                _ => return 2,
+            },
+            "--limit" => match value.parse::<u32>() {
+                Ok(n) if n > 0 => q.limit = n,
+                _ => return 2,
+            },
+            _ => {
+                eprintln!("{USAGE}");
+                return 2;
+            }
+        }
+    }
+    let Some(config) = config else {
+        eprintln!("{USAGE}");
+        return 2;
+    };
+    let cfg = match load(&config) {
+        Ok(cfg) => cfg,
+        Err(code) => return code,
+    };
+    match store::read(&cfg.db_path, &q) {
+        Ok(rows) => {
+            for r in rows {
+                println!(
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{} {}\t{}\t{}\t{}\t{}ms\t{}>\t<{}",
+                    r.ts_ms,
+                    r.caller,
+                    shown(&r.agent),
+                    shown(&r.sandbox),
+                    shown(&r.session),
+                    shown(&r.capability),
+                    shown(&r.method),
+                    shown(&r.target),
+                    shown(&r.outcome),
+                    r.end,
+                    r.status,
+                    r.duration_ms,
+                    r.req_bytes,
+                    r.resp_bytes
+                );
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("sb-cap: {}: {e}", cfg.db_path.display());
+            1
+        }
+    }
+}

@@ -1,0 +1,34 @@
+//! sb-runner: the runner of sandbox-broker (docs/runner.md, *The runner*).
+//! A root service that starts Firecracker guests through the jailer, owns
+//! their workspace disks, enforces their deadlines, starts one proxy
+//! process per guest (it links nothing of the proxy, nor any parser of a
+//! guest's bytes: H-8), measures their usage, and serves the API on a Unix
+//! socket to the broker alone (H-5). Nothing of a sandbox's content is ever
+//! logged (G-9).
+//!
+//! Modules: [`config`] (the TOML and its checks), [`id`] (ids and names),
+//! [`linux`] (the syscalls), [`cgroup`] (the subtree), [`jail`] and
+//! [`vmconfig`] (what the jailer takes), [`agent`] (the ready probe and
+//! `halt`), [`proxy`] (the proxy's process), [`console`] (the serial port),
+//! [`spawner`] (the one thread that forks), [`meta`] (the record),
+//! [`launcher`] (what boots a guest: real and fake), [`runtime`] (turns,
+//! slots, deadlines, the end), [`error`] and [`api`] (the HTTP surface).
+
+pub mod agent;
+pub mod api;
+pub mod cap;
+pub mod cgroup;
+pub mod config;
+pub mod console;
+pub mod error;
+pub mod id;
+pub mod jail;
+pub mod launcher;
+pub mod linux;
+pub mod meta;
+pub mod proxy;
+pub mod runtime;
+pub mod spawner;
+pub mod vmconfig;
+
+pub use runtime::Runtime;

@@ -1,0 +1,683 @@
+# The engine: the sandbox image and the guest agent
+
+*Spec of what is built, 2026-11-28. Proposal 0003 (`docs/proposals/0003-…`)
+is the design's record; this file is the exact shape of its first slice's
+guest half: the image, the agent that is PID 1 of the guest, and the
+protocol and the bridge it serves. Paths, fields, limits and refusal words
+are here as the code has them (`crates/agent`, `image/`). The agent's
+detached commands, step 2 of the proposal's guest half, were added on
+2026-11-29 (*Detached commands*). The runner and the proxy (step 2) are the
+host side of what this file names, ~~and are not built yet~~ (2026-11-29:
+built, and deployed on the broker's host with the rest; their spec is
+`docs/runner.md`).*
+
+*Since 2026-11-29, **this file is the authority for the guest** (the image,
+the boot, the agent's protocol and the bridge); `SPEC.md` is for the broker
+and `docs/runner.md` for the host. Why it is so: `docs/decisions/`, ADR-0002
+(a workspace is a disk), ADR-0003 (our own agent and its framed protocol),
+ADR-0004 (sudo and apt in the image) and ADR-0006 (detached commands).*
+
+## What it is
+
+| | |
+|---|---|
+| engine | Firecracker v1.18.0, in a jail (the runner's; the spike's `06b-jailer-fg.sh` is the pattern) |
+| kernel | Firecracker's CI kernel **6.18.62** (`firecracker-ci/20261125-454a9e84e707-0/x86_64/vmlinux-6.18.62`, SHA-256 `a05918a0…066ddc`), with `overlayfs`, `tmpfs`, `ext4`, `vsock` and `devtmpfs` built in; fetched by `image/fetch-kernel.sh` into `~/.cache/sandbox-broker/kernel/` |
+| base image | `image/out/sandbox-base.ext4`: a 4 GiB ext4 file (sparse; 1.3 GiB on disk), built by `image/build.sh`, mounted by the guest **read-only** as `/dev/vda` |
+| agent | `sb-agent` (`crates/agent`), static musl, 890 KB stripped, at `/usr/local/bin/sb-agent`, started by the kernel as `init` |
+| workspace | a disk of the sandbox's own (`/dev/vdb`), ext4, made by the runner (blank) and formatted, checked and mounted by the agent at `/work` |
+| network | none: no device. The only way out is the bridge on the guest's loopback, over the vsock to the host's proxy |
+| machine | 1 vCPU, 1 GiB (the spike's figures; the runner's choice per sandbox) |
+
+Walls this half keeps, from proposal 0003: **H-6** (no network device;
+every connection is by name to the host's proxy), **H-8** (the host never
+parses a disk or a frame: the check of the workspace is the guest's
+`e2fsck`, and the runner relays bytes), **G-9** (nothing of a sandbox's
+content is logged: not on the console, which is the host's). Two more,
+raised by the bot's side: **the guest knows no
+name of the broker's** (no sandbox name, no task, no agent: the kernel's
+command line carries `sb.*` keys and device names alone, and no frame
+carries one), and **no address of the host's is in the guest**: not in its
+environment (the proxy variables name `127.0.0.1` alone), its command
+line, the agent's messages or replies, or the proxy's reply (the bridge
+forwards the reply *code*, never the bound address; the proxy's own error
+text is the host's to keep address-free). Two rules from the trials, kept
+throughout: nothing is ever typed into the guest, and **an end of a stream
+is a frame, never a socket's half-close**.
+
+## The image
+
+`image/Dockerfile`, context `image/`, built by `image/build.sh`:
+
+```sh
+image/build.sh          # agent (musl) → docker build → docker export → mke2fs -d → e2fsck -fn
+```
+
+| in the image | |
+|---|---|
+| base | `ubuntu:24.04` |
+| apt | `ca-certificates`, `curl`, `e2fsprogs`, `gcc`, `git`, `libc6-dev`, `python3`, `python3-pip`, `sudo`, `xz-utils` (no `build-essential`: `g++` and `make` are a guest's own install; `gcc` and `libc6-dev` are there because `rustc` links through `cc`) |
+| apt's network | `ubuntu.sources` rewritten to `https://archive.ubuntu.com/ubuntu/` and `https://security.ubuntu.com/ubuntu/` (the same hosts); `/etc/apt/apt.conf.d/90sandbox-proxy`: `Acquire::https::Proxy` and `Acquire::http::Proxy` = `http://127.0.0.1:1080`, so apt goes through the bridge even where the proxy variables are not passed (a root login shell, `sudo -i`, `su`; plain `sudo` keeps them for the sandbox user) |
+| git | `/etc/gitconfig`: `user.name = sandbox`, `user.email = sandbox@localhost`, `init.defaultBranch = main`, no credential helper |
+| Rust | rustup 1.29.0 (its installer binary from rustup's archive, SHA-256 checked before it runs and after), toolchain **1.94.0** (minimal), `RUSTUP_HOME=/usr/local/rustup`, `CARGO_HOME=/usr/local/cargo`, both world-readable |
+| Node | **24.22.3** LTS, the official tarball, SHA-256 checked twice, under `/usr/local/node`; npm's prefix `/usr/local` |
+| user | `sandbox`, uid 1000, gid 1000, home `/home/sandbox`; `/etc/sudoers.d/sandbox`: `NOPASSWD: ALL`, `secure_path` with rustup's shims, `env_keep` of the proxy variables and `RUSTUP_HOME` |
+| pip | `/etc/pip.conf`: `break-system-packages = true` (PEP 668) |
+| capability Git helper | `git-remote-cap`: a Git remote helper for `cap::github/<owner>/<repo>` (also accepts `github/<owner>/<repo>`, and one trailing `.git`), using `SB_CAP_SOCK`. It supports `list`, `fetch` and `push`, so `git clone`, `git clone --depth <n>`, `git fetch`, `git pull` and `git push` work; of Git's options it honours `depth` alone. A fetch goes through the `git.fetch` capability and a push through `git.push`, never one for the other. A fetched pack is read as a stream, whatever its size; a push body over **16 MiB** is refused. Protocol v0 and SHA-1 repositories only ([cap.md](cap.md), *Git*) |
+| capability relay | `sb-cap-relay`: listens on `127.0.0.1:<port>` (`--port`, loopback only) and relays each connection byte for byte, streaming, to `SB_CAP_SOCK`, for a client that wants an HTTP base URL on TCP (a coding-agent CLI's). At most 32 connections (`--max-conns`, to 64), a connection idle 330 s closed (`--idle-secs`). The consumer starts it as any detached command ([cap.md](cap.md), *A model API behind the gateway*) |
+| `/work` | empty, root's 0755: the agent mounts the workspace over it |
+| environment | `LANG=C.UTF-8`, `RUSTUP_HOME`, `CARGO_HOME`, `PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`; no proxy variables (the agent sets them per command) |
+| agent | `/usr/local/bin/sb-agent`, 0755, the last layer |
+
+Ubuntu 24.04 ships an `ubuntu` user on uid 1000; the Dockerfile removes it
+first. The export and `mke2fs -d` run as root inside a container of the
+image itself (`build.sh`): the files must keep their owners (setuid
+`sudo`, `shadow`), which only root can untar.
+
+## The boot
+
+The kernel's command line, as the runner writes it:
+
+```
+console=ttyS0 reboot=k panic=1 ro root=/dev/vda init=/usr/local/bin/sb-agent
+sb.work=/dev/vdb sb.port=2500 sb.proxy=1080 sb.bridge=127.0.0.1:1080 sb.cid=2
+sb.cap=1081 sb.bundle=/dev/vdc sb.daemon=/opt/bundle/agent-daemon
+```
+
+| key | default | meaning |
+|---|---|---|
+| `sb.work` | `/dev/vdb` | the workspace disk |
+| `sb.port` | `2500` | the vsock port the agent listens on |
+| `sb.proxy` | `1080` | the vsock port of the host's proxy, at CID `sb.cid` |
+| `sb.cid` | `2` | the host's CID: the only peer the agent obeys |
+| `sb.bridge` | `127.0.0.1:1080` | where the bridge listens; loopback alone |
+| `sb.no_bridge` | | no bridge |
+| `sb.cap` | | the host capability front's vsock port; the guest listener is `/run/sb/cap.sock` |
+| `sb.bundle` | | an absolute block device mounted read-only at `/opt/bundle` |
+| `sb.daemon` | | an absolute entrypoint launched once at boot as uid 1000 |
+
+A value that does not parse ends the guest (the agent says why, waits 10 s,
+reboots): a sandbox with a half-read configuration is not a sandbox.
+
+As PID 1, with no systemd, in order (each step timed on the console):
+
+1. `/proc`, `/sys` mounted (read-only root or not: mounting writes nothing).
+2. The command line read.
+3. **The workspace** (the review's F-1: the check is the guest's, on the
+   guest's kernel; the runner treats the disk as bytes):
+   - a disk with no ext magic at byte 1080 is **blank**: `mke2fs -t ext4`
+     formats it;
+   - otherwise `e2fsck -p`; exit ≥ 4 → `e2fsck -f -y`; exit ≥ 4 still → the
+     disk is mounted **read-only** if it mounts at all; a damaged disk is
+     **never reformatted**;
+   - then, a filesystem the device is larger than (the runner grew the disk
+     while the guest was stopped) is grown to the device by `resize2fs`,
+     **before the mount**: a boot step, logged with the old and new sizes in
+     blocks (`workspace: the device holds N blocks and the filesystem M (of
+     4096 bytes); resize2fs`, then its exit and the size after); a failure is
+     logged and the boot goes on with the filesystem as it was. The sizes
+     are read from the device itself (`BLKGETSIZE64`, the superblock at
+     byte 1024): the host parses nothing;
+   - mounted `ext4` with `noatime` at `/mnt/ws` (on a tmpfs over `/mnt`,
+     since the base root is read-only), moved to `/work` after the pivot.
+   - **`/work` is root's, mode `1777`, like `/tmp`**, at every boot: the
+     sandbox user makes its entries there and renames none but its own,
+     so `/work/.sb`, the agent's directory (root's `0700`: the staging of
+     uploads and the overlay's upper), can never be moved aside for a
+     symlink. A `.sb` that is not a directory of root's is removed and
+     made again. (The review of 2026-11-29: a user who owns `/work` could
+     put a symlink where an upload is staged.)
+   The outcome is `work: rw | ro | none` and is in every `ready` and `pong`.
+4. **A writable root by overlayfs** (the review's F-4): lowerdir `/` (the
+   read-only base), upperdir and workdir on the workspace under
+   `/work/.sb/root/{upper,work}` when it is `rw`, or on a 64 MiB tmpfs when
+   it is `ro` or `none` (then what a command installs lasts the guest, not
+   the workspace). The upper directory is **0755**, because the overlay's
+   root takes its mode from it. Then `pivot_root`, and the old root is
+   detached.
+5. In the new root: `/proc`, `/sys`, `/dev` (devtmpfs, with the links a
+   shell expects made in it: `/dev/fd`, `/dev/stdin`, `/dev/stdout`,
+   `/dev/stderr`), `/dev/pts`,
+   `/dev/shm`, `/dev/mqueue`, `/run` (tmpfs, 64 MiB); `/tmp` stays on the
+   overlay, so it lasts with the workspace and is bounded by its size. `lo`
+   is brought up by ioctl. No cgroupfs is mounted. When `sb.bundle` is set,
+   its device is mounted read-only at `/opt/bundle`, first as ext4 and then
+   as squashfs if ext4 fails.
+6. The bridge, the capability listener, the reaper, the optional boot daemon,
+   then the listener; the accept loop for the life of the guest. The
+   capability listener is `/run/sb/cap.sock`, mode 0600, owned by uid 1000,
+   and relays framed tunnels to host CID `sb.cid`, vsock port 1081. The mode
+   is not a wall: every process in the guest can use the guest's grants
+   (proposal 0004, P-15). The boot daemon is launched once as uid 1000, with
+   its stdio attached to `/dev/null`; it is not restarted if it exits.
+
+A fault in 1 to 6 ends the guest (as above), which the runner sees as the
+VM's exit. The agent's exit is the kernel's panic (`panic=1`): a guest
+cannot outlive its agent.
+
+**Measured** (a desktop, nested, 1 vCPU, 1 GiB; the proofs of
+2026-11-28 and 29): kernel to init 0.92 to 0.96 s; init to `ready` 21 to
+170 ms (a blank disk: `mkfs` 126 ms; a used one: `e2fsck -p` 26 ms);
+Firecracker process to `ready` **0.95 to 1.39 s** (cold caches are the
+slow end); Firecracker RSS at `ready` 74 MB; `halt` to the process's exit
+64 to 118 ms, exit code 0.
+
+## The protocol
+
+One vsock port (`sb.port`), one connection per operation. The agent
+**obeys the host alone**: a connection from any CID but `sb.cid` is closed
+unread, and the peer's CID is read from the socket (`getpeername`), never
+from a frame. At most 256 connections at once.
+
+**The frame**, both ways:
+
+```
+frame = u32_be length | u8 type | payload[length - 1]
+```
+
+`length` counts the type byte and the payload; at most **1 MiB**; a longer
+or empty one is `bad_frame` and the connection is dropped. Data is sent in
+frames of at most **64 KiB** of payload; a receiver takes any frame up to
+the maximum. A connection that returns nothing is **gone**: no operation
+reads an end of stream as a message.
+
+Every connection the agent accepts begins with a `ready` frame from it
+(which is how the runner knows the guest is up: connect, read `ready`,
+close). The host's first frame says what the connection is for.
+
+| type | frame | way | body | then |
+|---|---|---|---|---|
+| `0x01` | `ready` | agent → host | `{"v":3,"agent":"sb-agent","build":"a1b2c3d","work":"rw","boot_ms":n}` | the first frame of every connection; `build` is the agent's build as `image/build.sh` stamped it (the source's short commit, `+dirty` on an unclean tree), absent when cargo built the agent without it |
+| `0x02` | `pong` | agent → host | `{"v":3,"uptime_ms":n,"work":"rw","work_size_bytes":n,"work_free_bytes":n,"orphans":n,"mem_total_bytes":n,"mem_available_bytes":n,"daemon_alive":bool}` | answers `ping`; the two byte counts are the workspace's (`statvfs`), absent without one; `orphans` is the count of processes the reaper has buried since the boot; the two memory counts are the guest's (`MemTotal` and `MemAvailable` of `/proc/meminfo`, in bytes), absent if it cannot be read; `daemon_alive` is present when `sb.daemon` was configured |
+| `0x10` | `exec` | host → agent | `{"argv":["…"],"env":{},"cwd":"/work","uid":1000}`, and for a detached one `"id":"…"`, `"detach":true` | `started`, the streams, `exit` |
+| `0x11` | `started` | agent → host | `{"pid":n}` | |
+| `0x12` | `stdout` | agent → host | bytes | |
+| `0x13` | `stderr` | agent → host | bytes | |
+| `0x14` | `stdin` | host → agent | bytes | written to the command's stdin |
+| `0x15` | `stdin_eof` | host → agent | `{}` | the command's stdin is closed: the end of input as a frame |
+| `0x16` | `exit` | agent → host | `{"code":0}` or `{"signal":"SIGKILL"}` or `{"error":"spawn","message":"…"}` | **the last frame**; the agent then closes |
+| `0x17` | `kill` | host → agent | `{"signal":"SIGTERM"}` | the process group is signalled (`SIGKILL` by default); `exit` follows |
+| `0x18` | `attach` | host → agent | `{"id":"…","offset":n}` or `{"id":"…","tail":n}`; neither: from the first byte | `attached`, then `stdout`/`stderr` from that point (live while it runs), then `exit` |
+| `0x19` | `attached` | agent → host | `{"offset":n,"size":n,"running":bool}` | `offset` is where it starts (for `tail`, the size less `tail`, at least 0) |
+| `0x1a` | `cmds` | host → agent | `{}` | `cmd_list` |
+| `0x1b` | `cmd_list` | agent → host | `{"cmds":[{"id","running","pid","started_ms","bytes","exit":{…}|null}]}` | newest first |
+| `0x1c` | `cmd_kill` | host → agent | `{"id":"…","signal":"SIGTERM"}` | `ok {"running":bool}`; a running command's process group is signalled (`SIGKILL` by default); a finished one is left as it is (`running: false`) |
+| `0x1d` | `cmd_forget` | host → agent | `{"id":"…"}` | `ok {}`; a finished command's directory removed (a running one: `bad_request`) |
+| `0x1e` | `wait` | host → agent | `{"id":"…"}` | `exit` (a detached command's, with the exit file's fields) when the command ends, at once if it has; no output; the host's to close |
+| `0x20` | `ping` | host → agent | `{}` | `pong` |
+| `0x22` | `files_put` | host → agent | `{"path":"/work/x","format":"tar","size":n}` | `data` frames, `end` → `ok` or `error` |
+| `0x23` | `files_get` | host → agent | `{"path":"/work/f"}` | `file`, `data` frames, `end`; or `error` |
+| `0x24` | `file` | agent → host | `{"size":n}` | before a file's `data` |
+| `0x25` | `halt` | host → agent | `{}` | `halting`, then the guest ends |
+| `0x26` | `halting` | agent → host | `{}` | |
+| `0x27` | `ok` | agent → host | `{"files":n,"bytes":n}` | an upload's, `connect`'s, or cmd control's answer |
+| `0x28` | `connect` | host → agent | `{"unix":"/run/..."}` or `{"tcp_port":n}` | `ok {}`, then the connection switches one-way to the framed tunnel (`0x00`/`0x01`/`0x02`); or `error` (`refused` for disallowed targets, `io_error` on dial failure). Unix targets must be absolute printable paths under `/run/` or `/work/`, with no empty or `.` components, no `..`, and no `sb` or `.sb` first component; they are opened with `openat2` beneath the root without symlinks, must be sockets, and the peer PID must not be the agent. TCP targets are loopback only; port 0 and the bridge port are refused; connect timeout is 5 s. |
+| `0x30` | `data` | both | bytes | a tar or a file, in frames of ≤ 64 KiB |
+| `0x31` | `end` | both | `{}` | the last `data` of a stream |
+| `0x40` | `error` | agent → host | `{"code":"…","message":"…"}` | **the last frame** of a failed operation |
+
+Unknown types are `0x00`…`0xff` reserved: one the agent does not know is
+`unknown_frame` (its message names the type and its number), and the
+connection closes. Most often it is an image older than its host (a frame
+the agent has never heard of, which the version below would have named had
+it been bumped); it can also be a frame of this version sent out of turn.
+The broker's answer says the first and what to rebuild, with the agent's
+message. `0x00`, `0x01` and `0x02` are the framed tunnel (`TUNNEL_DATA`,
+`TUNNEL_FIN`, `TUNNEL_RST`) used on the bridge (`sb.bridge`), the outbound
+capability pipe (`sb.cap`, `/run/sb/cap.sock`), and on this port only after
+a `connect` has answered `ok`.
+
+**The version** (`v`, `VERSION` of `sb-frame`, the same in `ready` and
+`pong`) is bumped whenever a frame type is added or a body changes what it
+means (1: the first protocol; 2: `attach`, `cmds`, `cmd_kill`, `cmd_forget`,
+`wait` and `ready.build`; 3: `connect`, `refused`, `sb.cap`, `sb.bundle`,
+`sb.daemon`, and `pong.daemon_alive`), and the agent and the host must be of one: the
+runner's readiness probe ends a guest whose `ready` is of another version
+at its boot, both versions named, and the broker refuses every connection
+to one the same way before a frame is sent (`halt`, which reads `ready`
+first, is no exception: such a guest is ended by the grace and SIGKILL).
+So an image and a host of different builds fail at the create, never at
+the first frame one does not know; the runner logs the agent's `build` at
+the guest's `ready`, so the journal says which image a guest is of.
+
+### exec
+
+- `argv` is required (no NUL in any string); `cwd` is absolute, `/work` by
+  default; `uid` is 1000 by default, with the user's primary group from
+  `/etc/passwd` and no others; a uid the image does not have runs with gid
+  = uid and `HOME=/work`.
+- **The environment**: the image's defaults, under the request's `env`
+  (which overrides key by key; keys may not be empty or hold `=`):
+  `PATH` as the image's, `HOME` the user's, `LANG=C.UTF-8`,
+  `RUSTUP_HOME=/usr/local/rustup`, **`CARGO_HOME=/work/.cargo`,
+  `NPM_CONFIG_CACHE=/work/.npm`, `PIP_CACHE_DIR=/work/.cache/pip`** (the
+  caches live on the workspace, so what a build downloads lasts),
+  `SB_WORK=/work`, and, when `sb.cap` is set, `SB_CAP_SOCK=/run/sb/cap.sock`;
+  with a bridge, `HTTP_PROXY`/`http_proxy`/`HTTPS_PROXY`/`https_proxy`
+  = `http://127.0.0.1:1080`, `ALL_PROXY`/`all_proxy` = `socks5h://127.0.0.1:1080`,
+  `NO_PROXY`/`no_proxy` = `localhost,127.0.0.1,::1`, `GIT_TERMINAL_PROMPT=0`,
+  `GIT_LFS_SKIP_SMUDGE=1`. The image's `/etc/gitconfig` gives a commit its
+  identity (`sandbox <sandbox@localhost>`), `main` as the first branch and
+  no credential helper (a clone never waits on a terminal,
+  never smudges LFS, never holds a credential; depth and submodules are
+  the host's argv).
+- The command is its own process group. A failure before `exec` (the cwd,
+  the program) is one line on stderr as a shell would write it, and the
+  exit is 1 or 127; a failure to fork or pipe is `error spawn`.
+- stdout and stderr are read to their ends and sent as frames; `exit`
+  follows both. **A background child that keeps a stream open holds the
+  connection** until it closes it. `exit` carries
+  `code`, or `signal` when the command was killed.
+- With `"detach": true` and an `id` the command is a **detached** one, the
+  agent's to keep (*Detached commands*): the connection then follows its
+  output and the host's going ends nothing. Its stdin is `/dev/null`.
+- **The host's going ends the command** (a plain exec; a detached one is
+  the exception, below): when the connection closes
+  before `exit` (or a frame is broken), the command's **process group is
+  killed** (`SIGKILL`). A process that left the group (`setsid`) lives on
+  in the guest, as in any machine, until the next `halt`, which ends
+  everything. A command that outlives its connection is a detached one
+  (below, step 2).
+- **PID 1 reaps.** One thread of the agent waits for every child and hands
+  each status to the exec that asked for it; a process whose parent ended
+  before it did is buried there, counted in `pong.orphans`: no zombie
+  outlives a command.
+- `stdin` frames are written to the command's stdin as the command reads
+  them; up to **4 MiB** are held for a command that does not read (the
+  host's going past that ends the command, since nothing is read
+  meanwhile); after `stdin_eof` (or the command's closing its stdin)
+  further `stdin` frames are dropped. `/v1` does not send them yet (slice
+  2); the framing is here.
+- Between `fork` and `exec` the child allocates nothing and takes no lock
+  (a lock another thread held at the fork would never come free): what it
+  uses is built before, and every syscall's answer is checked.
+
+### files_put
+
+`path` is `/work` or under it, `format` is `tar` (default) or `tar.gz`,
+`size` (optional) is the tar's size and is judged before a byte is read.
+The whole tar is at most **1 GiB** (`PUT_MAX`), compressed and expanded
+alike (a gzip stream is capped as it expands: a bomb is `too_large`, not
+spent); over it is `too_large` and nothing is kept. The tar is staged on
+the workspace (`/work/.sb/stage/`, root's alone), never in memory, and
+**judged whole before a byte is written**:
+
+| an entry | taken when |
+|---|---|
+| directory | its path is relative, with no `..` and no root |
+| regular file | the same, and with a name of its own |
+| symlink | the same, and its target, followed lexically from the entry's directory, never climbs above the destination (absolute targets are refused) |
+| anything else | **never**: hard links, devices, fifos, sparse files → `unsupported_entry` |
+
+One bad entry refuses the whole upload (`escape`), and nothing is written.
+A tar that passes is unpacked into a fresh staging directory under `.sb`
+(no symlink of the sandbox's own can be walked there; `tar`'s own checks
+are a second wall), every path written is the sandbox user's (`1000:1000`)
+with the entry's mode and nothing above `0777` (a directory's mode after
+its contents), and the tree is then **moved into the destination**: each
+top-level entry renamed into place and descending where both are
+directories, so a tree already there is merged with, not replaced.
+
+**The destination is reached only through directory descriptors.** Its
+path is judged before a byte is read (under `/work`, relative, no `..`),
+and the directory itself is made after the judgement, one component at a
+time, each opened through its parent's descriptor with `openat2`
+(`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`): a component that exists must be
+a real directory (`not_under_work` otherwise), and every `mkdir`, `rename`
+and `chown` of the move is relative to a descriptor, so a symlink the
+sandbox's own code puts in the way between one step and the next is
+refused, never walked. A file or a symlink in a directory's place is
+replaced (the link itself: `rename` and `unlinkat` follow nothing); a
+directory where the upload has a file is `io_error`.
+
+The `message` of an `error` names the cause in closed words (an I/O kind,
+never a path of the tar's or the workspace's) and is cut at **256 bytes**.
+Refused with `work_unavailable` when the workspace is `none` or `ro`.
+
+### files_get
+
+`path` is a file under `/work` (not `/work` itself, no `..`). It is opened
+relative to `/work` with `openat2` and `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`,
+so a symlink of the sandbox's own leads nowhere (`symlink`). A regular
+file only (`not_a_file`); at most **64 MiB** (`GET_MAX`): over it is
+`too_large`, as a refusal **before a byte**, never a short file that looks
+whole (the broker's cap on a file read, `stream_byte_cap`, cuts the body
+on its side). Then `file {"size":n}`, `data` frames, `end`: **exactly the
+announced size is sent**, no more; a file that shrinks under the read ends
+the connection without `end` (a broken transfer, which the broker sees as
+such).
+
+### halt
+
+`halting` is answered; every process but PID 1 is killed; `sync()`; the
+kernel's restart (`reboot(RB_AUTOBOOT)`, `RB_POWER_OFF` if that fails),
+which Firecracker reports as the guest's exit (code 0). The workspace is
+not unmounted whole (the overlay holds it): its journal is left clean of
+writes for `e2fsck -p` at the next boot. The runner asks for a halt and
+**waits for the process to exit** (the proof: 64 to 118 ms); a SIGKILL of
+Firecracker is the fallback after a grace (the runner's `halt_grace_secs`,
+10 s), never first.
+
+### Refusals
+
+`error {"code","message"}`, the last frame of the operation; `message`
+may say the cause, never content. The log on the console says the code.
+
+| code | when |
+|---|---|
+| `bad_frame` | a frame of a length the protocol does not have, or one cut in two |
+| `unknown_frame` | a type the agent does not know (its number is in the message), or a frame where another was looked for |
+| `bad_request` | a body that does not read; `argv` empty or with a NUL; a cwd that is not absolute; an env key that is empty or holds `=`; not a tar (or not a gzip stream); a detached exec without an id or with one not `^[a-z0-9][a-z0-9-]{0,63}$`, or with an id a command has already; an `attach` with `offset` and `tail` together, or a negative one; a `cmd_forget` of a running command |
+| `not_under_work` | a path not under `/work`, or that does not stay under it; a component that is not a directory |
+| `escape` | an entry or a symlink target that would leave the destination |
+| `unsupported_entry` | an entry of a kind not taken |
+| `too_large` | a tar over 1 GiB (by `size` or as read); a file over 64 MiB |
+| `no_such_file` | nothing at the path (or a path through a file) |
+| `not_a_file` | a directory, a device, a fifo: not a regular file |
+| `symlink` | a symlink on the way to a file |
+| `io_error` | a write, a mount of the staging tree, a move: the message says which |
+| `disk_full` | the workspace had no room for the tar (`ENOSPC`, `EDQUOT`); a command that fills the disk prints the guest's own error |
+| `spawn` | fork or a pipe failed |
+| `work_unavailable` | files asked of a guest with no workspace, or a read-only one; a detached exec, or a `cmd_forget`, without a `rw` workspace |
+| `no_such_command` | `attach`, `wait`, `cmd_kill` or `cmd_forget` of an id the agent does not have |
+| `too_many` | a detached exec while 8 detached commands run |
+
+### Limits
+
+| | |
+|---|---|
+| a frame | 1 MiB whole; data frames ≤ 64 KiB of payload |
+| an upload | 1 GiB of tar (the broker's own caps are lower: 32 MiB gz, 512 MiB unpacked) |
+| a file out | 64 MiB |
+| connections from the host | 256 at once; past it, closed unread |
+| a request's strings | no NUL; a path ≤ 4096 bytes |
+| the bridge | 64 connections at once (past it, closed as accepted); a handshake ≤ 10 s; an HTTP head ≤ 16 KiB; a name ≤ 253 bytes |
+| a command's stdin | 4 MiB held unread; past it the connection ends |
+| a detached command | 8 running at once; its log 16 MiB of output (at it the command is killed); 64 commands' directories kept, and 256 MiB of finished logs |
+| a command's start and end | `started_ms` and `ended_ms` are the guest's wall clock; `oom` is read of `/proc/vmstat` between them |
+| an `error` message | 256 bytes |
+
+## Detached commands
+
+*Built 2026-11-29, step 2 of proposal 0003 (`crates/agent/src/cmd.rs`,
+`cmdlog.rs`); proven in a guest the same day (*The proof*). The same day,
+step 3's asks were added: `wait`, `oom`, the logs pruned by size, and the
+filesystem grown at boot. The owner,
+2026-11-29: "i think we should be able to detach, seems necessary".
+`/v1`'s `detach`, its `cmd_finished` notice and `…/commands/{id}/logs` are in
+`contract/broker/`, and the bot's tool calls are bounded at 25 to 60 s, so a build or a test run must outlive the connection that
+started it. The agent holds it, so a broker that restarts loses nothing.*
+
+A plain `exec` is unchanged: the connection is the command's life. A
+**detached** one is the agent's to keep.
+
+**Starting one.** `exec` takes two more fields: `"id"` (the host's,
+`^[a-z0-9][a-z0-9-]{0,63}$`, so a name of one component and never a path)
+and `"detach": true`. A detached exec needs the workspace `rw`
+(`work_unavailable` otherwise) and an id not already used (`bad_request`:
+one in the agent's table, or one whose directory is under `.sb/cmd`). At
+most **8** detached commands **run** at once in a guest (run: no exit yet);
+one more is `too_many`, judged with the id in one step, so two execs at the
+same moment cannot both pass the count. Its stdin is `/dev/null`: nothing is
+looked for on its connection, and a frame the host sends there is dropped.
+Everything that can fail is done before the fork (the directory, the pipes,
+the three threads of the command), and a fault there is `io_error` or
+`spawn` and leaves nothing: the id stays free, no directory is kept.
+
+**What is kept** is under `/work/.sb/cmd/<id>/`, all root's, reached only
+through directory descriptors: `/work`'s, then `.sb/cmd` by `openat2`
+(`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`, as an upload's destination is),
+then the command's directory and its files by name under it. A symlink is
+never walked, and the sandbox user cannot enter `.sb` (root's `0700`) to
+plant one.
+
+| file | |
+|---|---|
+| `start` | `{"started_ms":n,"seq":n}`, written before the command runs: when, and its number (below) |
+| `log` | the output, as records (below), `0600` |
+| `exit` | the end, by a rename (below) |
+
+**The log** holds the output of both streams, as records of
+`u8 stream (1 stdout, 2 stderr) | u32_be length | bytes`, written by **one
+writer** per command: the two pipes' readers hand it their bytes, so records
+never interleave. A stream's own order is exact; two writes to different
+streams a hair apart may stand the other way in the log, as their readers
+woke. A record is what one read of a pipe returned, at most one data frame
+(64 KiB); a command that writes a byte at a time costs six.
+
+**The exit file** is written when both streams have ended *and* the reaper
+has spoken, **after the log is `fsync`ed**, atomically: `exit.tmp` is
+written and `fsync`ed, renamed over `exit`, and the directory `fsync`ed. So
+an exit is never seen before its output, whole or not at all: a log the
+`fsync` cannot put on the disk whole gets no exit file (the console says so;
+the command is finished in this boot's table, and `lost` at the next boot).
+A command whose output outlives it (a background child holding its pipe) is finished
+only when the pipe closes: `running` means no exit yet. Its body:
+`{"exit_code":n,"code":n}`, `{"exit_code":128+signo,"signal":"…"}`,
+`{"exit_code":null,"error":"spawn","message":"…"}` or (below)
+`{"exit_code":null,"lost":true}`, each with `"ended_ms"` (the guest's wall
+clock, in ms); and `"capped":true` when the log reached its cap,
+`"log_full":true` when the disk had no room for more, `"oom":true` when the
+guest's `oom_kill` count (`/proc/vmstat`) rose between the command's start
+and its end: the OOM killer killed *something* while it ran, which in a
+guest is nearly always the command (PID 1 is never the OOM killer's). The
+`spawn` form is
+the same fallback a plain exec's `error spawn` is (a status that is neither
+an exit nor a signal); a fork, a pipe or a thread that fails is refused
+before anything is kept and writes no exit file.
+
+**The log is capped at 16 MiB** of output (`LOG_MAX`, the broker's
+`stream_byte_cap`): the record that reaches the cap is cut to fit, so a
+capped log holds exactly 16 MiB; then the command's process group is killed
+(`SIGKILL`), and its exit says `capped`. The kill asked for before the pid is
+known waits for it, as a host's signal does. A disk that fills stops the logging,
+not the command (`log_full`); with the disk still full its exit file may
+find no room either (the console says so), and the next boot then finds the
+command `lost`.
+
+**The offset** of a command's output is a count of output bytes, stdout and
+stderr together, in the order the log holds them; record headers are not
+counted. An offset that falls inside a record starts with the rest of that
+record, in its own stream. `size` in `attached` and `bytes` in `cmd_list`
+are output bytes too, never the log file's length. A reader takes a record
+only whole, within the length the writer has committed (the file's after its
+last whole record).
+
+**The exec connection** answers `started {"pid":n}` and then behaves as an
+`attach` from offset 0, without an `attached` frame: the output as it comes,
+then `exit`. **The host's closing it ends nothing.**
+
+**An `attach`** answers `attached` and follows the log from `offset` (an
+offset beyond the output is its end) or from the last `tail` bytes; `offset`
+and `tail` together, or a negative one, is `bad_request`. While the command
+runs the follower is woken by the writer at every record, never by looking
+at the file again and again; records of one stream go together into a frame,
+up to 64 KiB. It ends with `exit` when the command ends. Its connection's
+closing ends nothing, and nothing is looked for on it: a frame is dropped.
+
+**A `wait`** is answered the command's `exit` (the same body as an attach's
+last frame) when the command ends, at once if it has ended; it carries no
+output, so a watcher of commands never reads what a client is not streaming.
+An id the agent does not have is `no_such_command`; the connection's closing
+ends nothing.
+
+**`cmd_kill`** signals the process group of a running command (`SIGKILL` by
+default; a signal asked for before the pid is known is kept for it; the
+command's exit then says the signal, or its own code if it had already ended
+and only its output lived on); a finished one is left as it is and answered
+`ok {"running":false}`. **`cmd_forget`** removes a finished
+command's directory and its entry; a running one is `bad_request` (end it by
+`cmd_kill` first); the workspace must be `rw`.
+
+**The process group, the reaper and the halt** are as for any command: a
+detached command still dies at `halt`, and a guest's stop ends it. No exit
+file is written at a halt (the guest is ending), so the next boot lists the
+command `lost`, whatever the timing.
+
+**At boot**, every command's directory is read into the agent's table. A
+directory without a `start` never ran (the guest ended between the two): it
+is removed. A command with no `exit` file (the guest ended under it) gets
+`{"exit_code":null,"lost":true,"ended_ms":…}` there, the boot's clock, and
+its log is cut back to its last whole record; on a `ro` workspace it is
+`lost` in the table alone, nothing written. The agent keeps the **64** most
+recent commands' directories and **256 MiB** (`LOGS_MAX`) of finished
+commands' logs, and removes the oldest finished ones past either, at boot,
+when one starts and when one ends (so the finished logs stay within the
+bounds at every moment but while a command runs). What is kept is the
+newest: walking from the most recent, the finished logs are kept while they
+are fewer than 64 and their bytes within 256 MiB, and every finished one
+older than the first not kept goes, be it ever so small. A running one is
+never removed or counted, whatever its age or size. The size is the log
+files' on the workspace (headers included: a capped log is 16 778 496 bytes
+at the least, so fifteen fit whole and the sixteenth goes). *Most recent*
+is by the command's **number** (`start.seq`: one more than the highest the
+workspace had at the boot), the clock ordering only the commands of one boot:
+the proof found the guest's clock at a second boot seconds behind the first
+boot's, and what is old must not depend on it.
+
+New frames, each the first frame of its own connection (the table under
+*The protocol* has them with the rest):
+
+| type | frame | way | body | then |
+|---|---|---|---|---|
+| `0x18` | `attach` | host → agent | `{"id","offset":n}` or `{"id","tail":n}` (neither: from the first byte) | `attached`, then `stdout`/`stderr` from that point (live while it runs), then `exit` |
+| `0x19` | `attached` | agent → host | `{"offset":n,"size":n,"running":bool}` | `offset` is where it starts (for `tail`, the size less `tail`, at least 0) |
+| `0x1a` | `cmds` | host → agent | `{}` | `cmd_list` |
+| `0x1b` | `cmd_list` | agent → host | `{"cmds":[{"id","running","pid","started_ms","bytes","exit":{…}|null}]}` | newest first; `pid` is `null` for a command of an earlier boot |
+| `0x1c` | `cmd_kill` | host → agent | `{"id","signal":"SIGTERM"}` | `ok {"running":bool}`; a running command's process group is signalled (`SIGKILL` by default); a finished one is left as it is (`running: false`) |
+| `0x1d` | `cmd_forget` | host → agent | `{"id"}` | `ok {}`; a finished command's directory removed (a running one: `bad_request`) |
+| `0x1e` | `wait` | host → agent | `{"id"}` | `exit` when the command ends, at once if it has; no output; the host's to close |
+
+`attach`, `wait`, `cmd_kill` and `cmd_forget` of an id the agent does not have are
+`no_such_command`, a new refusal word, as is `too_many` (above). An `attach` or a `wait` whose connection closes
+ends nothing. The host's `exit` after an `attach` (and after a detached
+exec) is the same frame as a plain exec's, with the exit file's fields.
+
+`pong` gains the guest's memory: `"mem_total_bytes"` and
+`"mem_available_bytes"`, from `/proc/meminfo`.
+
+**One id, one alphabet.** The ids the broker's own contract shows
+(`contract/broker/`: `cmd_fake0002`) hold an underscore, which the id's
+alphabet here does not take: the broker maps its ids onto this alphabet when
+it speaks to the agent (step 3), or the alphabet grows; that is the
+coordinator's call, noted in the step-2 report. *Settled by step 3
+(2026-11-29): the broker's command ids are `c-<n>` now, within the alphabet,
+and the same id on both sides; the goldens were re-recorded.*
+
+## The bridge
+
+Listens on `sb.bridge` (`127.0.0.1:1080`), loopback alone, and speaks what
+a tool takes from `HTTPS_PROXY` or `ALL_PROXY`:
+
+- **SOCKS5** (RFC 1928): method 0 alone, `CONNECT` alone; an address may be
+  a name (`ATYP 3`), an IPv4 or an IPv6 literal (both forwarded as the
+  literal written as a name); anything else gets RFC 1928's reply (`07`
+  for a command, `08` for an address type, `02` for a port 0 or a name
+  that does not forward).
+- **HTTP `CONNECT`** (RFC 9110): the request head is read to its end and
+  **dropped** (the host's proxy never sees an HTTP byte); `host:port` or
+  `[v6]:port`; success is `200 Connection Established`, a proxy's refusal
+  `502 Bad Gateway`; any other method is **`405`** and the connection
+  ends (plain HTTP is not served: Q-23 stands, and `apt`'s `http://`
+  sources are refused here, as the proof shows).
+
+Every connection is then forwarded **by name**: a new vsock connection to
+(`sb.cid`, `sb.proxy`), a SOCKS5 `CONNECT` with the name as the tool gave
+it (`ATYP 3`), and the proxy's reply code passed through in the tool's own
+dialect (the reply's bound address is never forwarded: it is the host's).
+Whether a name is allowed is the host's judgement alone.
+
+**The tunnel is framed in both directions** after the proxy's grant, with
+the agent's own frame (`u32_be length | type | payload`):
+
+| type | |
+|---|---|
+| `0x00` | data: `payload` is the stream's bytes (≤ 64 KiB) |
+| `0x01` | fin: the sender will send no more; from the host, the tool's read side is ended (`shutdown(SHUT_WR)` on its socket: it reads its end, and may still write) |
+| `0x02` | rst: the receiver resets the tool's connection |
+
+So an end of a stream travels, which a vsock's half-close does not
+(proposal 0003, section 5). The tool's end of writing is a fin from the
+bridge; after the host's fin the bridge goes on carrying the tool's way
+until the tool ends it; the host's close of the connection whole ends
+both of the tool's ways. The host's socket has one writer (a lock), so
+two frames never interleave. A tool's handshake has **10 s**; one that
+does not finish is dropped, so an unfinished one cannot hold a connection
+of the cap.
+
+The bridge logs counts and the proxy's reply codes, never a name.
+
+## What the host does with this (the runner's and the broker's side)
+
+- The vsock's Unix socket (`uds_path`): the host connects to it and sends
+  `CONNECT <sb.port>\n`, reads `OK <port>\n`, and the same socket carries
+  the frames — **one connection per operation**, a fresh one each time.
+  A guest-initiated connection (the bridge's) appears on the host as a
+  connection to a listener at `<uds_path>_<sb.proxy>`: the proxy listens
+  there, one per sandbox.
+- Readiness is a `ready` frame: the runner connects once the guest's
+  process has started (with `--no-api` it boots at once; docs/runner.md),
+  reads it (and `work`), and closes. "Running" means the
+  vsock answers, as the spike found (Firecracker's exit code says nothing
+  of the guest).
+- After `exit`, `ok`, `error`, `pong` or `halting`, the host closes.
+  The host never waits for an end of stream; a close before `exit` kills
+  the command, unless it is a detached one (*Detached commands*).
+- `files_put` from `/v1`'s upload: the broker sends the tar **as it
+  checked it** (`tar.gz` as uploaded, or unpacked); the agent's caps are
+  above the broker's.
+- The console (`serial`) is the host's to keep: it holds the agent's
+  lines and the kernel's, and nothing of a sandbox's content.
+
+## What is logged, and what is never
+
+The console (`/dev/console`, opened with `O_NOCTTY`), one line at a time,
+`sb-agent: [+n ms] …`: the boot's steps with their times and its own
+device and mount points (`/dev/vdb`, `/proc`: the agent's, not a
+sandbox's); the workspace's outcome and `e2fsck`'s exit code; `ready`;
+each refusal's code; the bridge's connections (numbered, dialect, the
+proxy's reply); the reaper's orphans; a detached command's start (with how
+many run), end, the cap reached, a disk without room, a signal from the
+host, a forget, an attach to a running or a finished command, a wait on a
+running command, an end with the guest out of memory; at boot,
+`commands at boot: n kept, n lost, n pruned` and the resize's sizes; `halt`
+with a count. **Never**:
+an argument, a path of the sandbox's, a name asked for, a command's id, a
+byte of a command's output or of a file, a frame's body, an I/O error's text
+where it might hold a path.
+
+## Capability relay
+
+When `sb.cap` is set, `/run/sb/cap.sock` accepts at most **64** connections.
+Each accepted connection is relayed as the same `data`/`fin`/`rst` framed
+tunnel to host CID `sb.cid`, vsock port **1081**. There is no SOCKS greeting.
+The host side is the guest's capability front ([runner.md](runner.md), *The
+capability front*), and behind it the gateway ([cap.md](cap.md)): what a guest
+may ask over this socket, and how, is that document's.
+
+## Not in this slice
+
+- `/v1`'s `stdin` (slice 2): the agent takes `stdin` frames and `stdin_eof`
+  today, and the broker does not send them. `/stream` is built: on the
+  agent's side it is `connect`, and the framed tunnel after it.
+- ~~A detached command and attaching to it again: the connection is the
+  command's life.~~ *2026-11-29: in step 2, see Detached commands.*
+- Memory snapshots and the clock at a restore (the owner: "snapshots optional"):
+  a fresh boot has the hypervisor's clock, within 0.3 s in the trials.
+- The cgroup filesystem, a hostname (`sudo` says "unable to resolve host
+  (none)", harmless), a root command's caches (`sudo cargo` would write to
+  the image's read-only `CARGO_HOME`: the sandbox user's caches are right).
+- `GET_MAX` and `PUT_MAX` are the agent's own; the broker's caps govern.
+- Overlay drift: once a sandbox has run apt, its dpkg database
+  (`/var/lib/dpkg/status`) and any package it upgraded live in the
+  workspace's overlay upper layer, so a patched base image does not fully
+  reach that sandbox.
+
+## The proof
+
+The first spike proved the framed protocol and the agent against a real
+Firecracker guest, with a stand-in for the host's proxy that grants by name
+and echoes the tunnel, run under docker with `/dev/kvm` and
+`/dev/vhost-vsock`. The detached commands were proved the same way, with the
+step-1 harness extended. The raw records of both are not published (see
+[docs/README.md](README.md)).

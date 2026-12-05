@@ -1,0 +1,653 @@
+[
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "body_json": {
+        "persistent": true,
+        "profile": "github",
+        "source": {
+          "git": {
+            "depth": 1,
+            "url": "https://github.com/example/repo"
+          }
+        },
+        "task": "repo-read",
+        "timeout_ms": 600000
+      },
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "created_at": "2026-11-08T12:00:00Z",
+        "cwd": "/work/sandbox",
+        "disk_mb": 2048,
+        "disk_used_bytes": 183500800,
+        "expires_at": "2026-11-08T12:00:00Z",
+        "last_used_at": "2026-11-08T12:00:00Z",
+        "mem_available_bytes": 812851200,
+        "mem_mb": 1024,
+        "name": "sw-chatbot-a-1",
+        "persistent": true,
+        "profile": "github",
+        "snapshot": null,
+        "status": "running",
+        "task": "repo-read",
+        "vcpus": 1,
+        "work_free_bytes": 1963982848
+      },
+      "content_type": "application/json",
+      "status": 201
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "body_json": {
+        "args": [
+          "log",
+          "--oneline",
+          "-5"
+        ],
+        "command": "git",
+        "env": {
+          "GIT_PAGER": "cat"
+        }
+      },
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes/sw-chatbot-a-1/commands",
+      "query": {}
+    },
+    "response": {
+      "content_type": "application/x-ndjson",
+      "ndjson": [
+        {
+          "data": "err\n",
+          "stream": "stderr"
+        },
+        {
+          "data": "out\n",
+          "stream": "stdout"
+        },
+        {
+          "duration_ms": 12,
+          "exit_code": 3
+        }
+      ],
+      "status": 200
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "body_b64": "H4sIAAAAAAAE/+2QOwqAMBBEU3uKXMC4ifkcwUIhYGOtxk4NaLy/Acu0pgjssNWwPIbHFh+ayY79YDt2OJIjEKOlTNCx/o5zwpUwkhtlBBAA0KbVyX+W4rnDfFGahV0AtKbr7s/NVQVsxYloAA2gATTwn4EXLaQ9MAAIAAA=",
+      "listener": "unix",
+      "method": "PUT",
+      "path": "/v1/sandboxes/sw-chatbot-a-1/files",
+      "query": {}
+    },
+    "response": {
+      "status": 204
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "listener": "unix",
+      "method": "GET",
+      "path": "/v1/sandboxes/sw-chatbot-a-1/files",
+      "query": {
+        "path": ".bot/WORKLOG.md"
+      }
+    },
+    "response": {
+      "body_b64": "LSBjbG9uZWQK",
+      "content_type": "application/octet-stream",
+      "status": 200
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "body_json": {
+        "args": [
+          "test"
+        ],
+        "command": "cargo",
+        "detach": true,
+        "timeout_ms": 600000
+      },
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes/sw-chatbot-a-1/commands",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "id": "c-2",
+        "status": "running"
+      },
+      "content_type": "application/json",
+      "status": 200
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "listener": "unix",
+      "method": "GET",
+      "path": "/v1/sandboxes/sw-chatbot-a-1/commands/c-2",
+      "query": {
+        "wait": "1"
+      }
+    },
+    "response": {
+      "body_json": {
+        "capped": false,
+        "ended_at": null,
+        "exit_code": null,
+        "id": "c-2",
+        "log_full": false,
+        "oom": false,
+        "signal": null,
+        "started_at": "2026-11-08T12:00:00Z",
+        "status": "running"
+      },
+      "content_type": "application/json",
+      "status": 200
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "listener": "unix",
+      "method": "GET",
+      "path": "/v1/sandboxes/sw-chatbot-a-1/commands",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "commands": [
+          {
+            "capped": false,
+            "ended_at": null,
+            "exit_code": null,
+            "id": "c-2",
+            "log_full": false,
+            "oom": false,
+            "signal": null,
+            "started_at": "2026-11-08T12:00:00Z",
+            "status": "running"
+          },
+          {
+            "capped": false,
+            "ended_at": "2026-11-08T12:00:00Z",
+            "exit_code": 3,
+            "id": "c-1",
+            "log_full": false,
+            "oom": false,
+            "signal": null,
+            "started_at": "2026-11-08T12:00:00Z",
+            "status": "finished"
+          }
+        ]
+      },
+      "content_type": "application/json",
+      "status": 200
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "listener": "unix",
+      "method": "GET",
+      "path": "/v1/sandboxes/sw-chatbot-a-1/commands/c-2",
+      "query": {
+        "wait": "true"
+      }
+    },
+    "response": {
+      "body_json": {
+        "capped": false,
+        "ended_at": "2026-11-08T12:00:00Z",
+        "exit_code": 0,
+        "id": "c-2",
+        "log_full": false,
+        "oom": false,
+        "signal": null,
+        "started_at": "2026-11-08T12:00:00Z",
+        "status": "finished"
+      },
+      "content_type": "application/json",
+      "status": 200
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "listener": "unix",
+      "method": "GET",
+      "path": "/v1/sandboxes/sw-chatbot-a-1/commands/c-2/logs",
+      "query": {
+        "tail_bytes": "10"
+      }
+    },
+    "response": {
+      "content_type": "application/x-ndjson",
+      "ndjson": [
+        {
+          "data": " 3 passed\n",
+          "stream": "stdout"
+        },
+        {
+          "duration_ms": 12,
+          "exit_code": 0
+        }
+      ],
+      "status": 200
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "body_json": {
+        "profile": "deny-all"
+      },
+      "listener": "unix",
+      "method": "PUT",
+      "path": "/v1/sandboxes/sw-chatbot-a-1/profile",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "created_at": "2026-11-08T12:00:00Z",
+        "cwd": "/work/sandbox",
+        "disk_mb": 2048,
+        "disk_used_bytes": 183500816,
+        "expires_at": "2026-11-08T12:00:00Z",
+        "last_used_at": "2026-11-08T12:00:00Z",
+        "mem_available_bytes": 812851200,
+        "mem_mb": 1024,
+        "name": "sw-chatbot-a-1",
+        "persistent": true,
+        "profile": "deny-all",
+        "snapshot": null,
+        "status": "running",
+        "task": "repo-read",
+        "vcpus": 1,
+        "work_free_bytes": 1963982832
+      },
+      "content_type": "application/json",
+      "status": 200
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "body_json": {
+        "profile": "deps-rust"
+      },
+      "listener": "unix",
+      "method": "PUT",
+      "path": "/v1/sandboxes/sw-chatbot-a-1/profile",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "created_at": "2026-11-08T12:00:00Z",
+        "cwd": "/work/sandbox",
+        "disk_mb": 2048,
+        "disk_used_bytes": 183500816,
+        "expires_at": "2026-11-08T12:00:00Z",
+        "last_used_at": "2026-11-08T12:00:00Z",
+        "mem_available_bytes": 812851200,
+        "mem_mb": 1024,
+        "name": "sw-chatbot-a-1",
+        "persistent": true,
+        "profile": "deps-rust",
+        "snapshot": null,
+        "status": "running",
+        "task": "repo-read",
+        "vcpus": 1,
+        "work_free_bytes": 1963982832
+      },
+      "content_type": "application/json",
+      "status": 200
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "body_json": {
+        "profile": "deny-all"
+      },
+      "listener": "unix",
+      "method": "PUT",
+      "path": "/v1/sandboxes/sw-chatbot-a-1/profile",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "created_at": "2026-11-08T12:00:00Z",
+        "cwd": "/work/sandbox",
+        "disk_mb": 2048,
+        "disk_used_bytes": 183500816,
+        "expires_at": "2026-11-08T12:00:00Z",
+        "last_used_at": "2026-11-08T12:00:00Z",
+        "mem_available_bytes": 812851200,
+        "mem_mb": 1024,
+        "name": "sw-chatbot-a-1",
+        "persistent": true,
+        "profile": "deny-all",
+        "snapshot": null,
+        "status": "running",
+        "task": "repo-read",
+        "vcpus": 1,
+        "work_free_bytes": 1963982832
+      },
+      "content_type": "application/json",
+      "status": 200
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "body_json": {
+        "profile": "allow-all"
+      },
+      "listener": "unix",
+      "method": "PUT",
+      "path": "/v1/sandboxes/sw-chatbot-a-1/profile",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "code": "broker_unknown_profile",
+          "message": "no profile \"allow-all\" for this agent"
+        }
+      },
+      "content_type": "application/json",
+      "status": 400
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes/sw-chatbot-a-1/stop",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "created_at": "2026-11-08T12:00:00Z",
+        "cwd": "/work/sandbox",
+        "disk_mb": 2048,
+        "disk_used_bytes": 183500816,
+        "expires_at": null,
+        "last_used_at": "2026-11-08T12:00:00Z",
+        "mem_mb": 1024,
+        "name": "sw-chatbot-a-1",
+        "persistent": true,
+        "profile": "deny-all",
+        "snapshot": {
+          "expires_at": "2026-11-08T12:00:00Z",
+          "size_bytes": 183500816
+        },
+        "status": "stopped",
+        "task": "repo-read",
+        "usage": {
+          "active_cpu_ms": 1433,
+          "duration_ms": 7498,
+          "egress_bytes": 7555,
+          "ingress_bytes": 12360
+        },
+        "vcpus": 1
+      },
+      "content_type": "application/json",
+      "status": 200
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "listener": "unix",
+      "method": "GET",
+      "path": "/v1/sandboxes/sw-chatbot-a-1",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "created_at": "2026-11-08T12:00:00Z",
+        "cwd": "/work/sandbox",
+        "disk_mb": 2048,
+        "disk_used_bytes": 183500816,
+        "expires_at": null,
+        "last_used_at": "2026-11-08T12:00:00Z",
+        "mem_mb": 1024,
+        "name": "sw-chatbot-a-1",
+        "persistent": true,
+        "profile": "deny-all",
+        "snapshot": {
+          "expires_at": "2026-11-08T12:00:00Z",
+          "size_bytes": 183500816
+        },
+        "status": "stopped",
+        "task": "repo-read",
+        "vcpus": 1
+      },
+      "content_type": "application/json",
+      "status": 200
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "body_json": {
+        "command": "ls"
+      },
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes/sw-chatbot-a-1/commands",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "code": "broker_not_running",
+          "message": "sw-chatbot-a-1 is stopped; resume it first"
+        }
+      },
+      "content_type": "application/json",
+      "status": 409
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "body_json": {
+        "disk_mb": 4096
+      },
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes/sw-chatbot-a-1/resume",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "created_at": "2026-11-08T12:00:00Z",
+        "cwd": "/work/sandbox",
+        "disk_mb": 4096,
+        "disk_used_bytes": 183500816,
+        "expires_at": "2026-11-08T12:00:00Z",
+        "last_used_at": "2026-11-08T12:00:00Z",
+        "mem_available_bytes": 812851200,
+        "mem_mb": 1024,
+        "name": "sw-chatbot-a-1",
+        "persistent": true,
+        "profile": "deny-all",
+        "snapshot": null,
+        "status": "running",
+        "task": "repo-read",
+        "vcpus": 1,
+        "work_free_bytes": 4111466480
+      },
+      "content_type": "application/json",
+      "status": 200
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "body_json": {
+        "ms": 300000
+      },
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes/sw-chatbot-a-1/extend",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "created_at": "2026-11-08T12:00:00Z",
+        "cwd": "/work/sandbox",
+        "disk_mb": 4096,
+        "disk_used_bytes": 183500816,
+        "expires_at": "2026-11-08T12:00:00Z",
+        "last_used_at": "2026-11-08T12:00:00Z",
+        "mem_available_bytes": 812851200,
+        "mem_mb": 1024,
+        "name": "sw-chatbot-a-1",
+        "persistent": true,
+        "profile": "deny-all",
+        "snapshot": null,
+        "status": "running",
+        "task": "repo-read",
+        "vcpus": 1,
+        "work_free_bytes": 4111466480
+      },
+      "content_type": "application/json",
+      "status": 200
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "listener": "unix",
+      "method": "GET",
+      "path": "/v1/sandboxes/sw-chatbot-a-1/files",
+      "query": {
+        "path": "README.md"
+      }
+    },
+    "response": {
+      "body_b64": "IyByZXBvCg==",
+      "content_type": "application/octet-stream",
+      "status": 200
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "listener": "unix",
+      "method": "GET",
+      "path": "/v1/sandboxes",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "sandboxes": [
+          {
+            "created_at": "2026-11-08T12:00:00Z",
+            "cwd": "/work/sandbox",
+            "disk_mb": 4096,
+            "disk_used_bytes": 183500816,
+            "expires_at": "2026-11-08T12:00:00Z",
+            "last_used_at": "2026-11-08T12:00:00Z",
+            "mem_available_bytes": 812851200,
+            "mem_mb": 1024,
+            "name": "sw-chatbot-a-1",
+            "persistent": true,
+            "profile": "deny-all",
+            "snapshot": null,
+            "status": "running",
+            "task": "repo-read",
+            "vcpus": 1,
+            "work_free_bytes": 4111466480
+          }
+        ]
+      },
+      "content_type": "application/json",
+      "status": 200
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "listener": "unix",
+      "method": "DELETE",
+      "path": "/v1/sandboxes/sw-chatbot-a-1",
+      "query": {}
+    },
+    "response": {
+      "status": 204
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "listener": "unix",
+      "method": "GET",
+      "path": "/v1/status",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "agent": "chatbot-a",
+        "cap_group": "bot",
+        "caps": {
+          "cpu_ms_day": 1800000,
+          "cpu_ms_month": 9000000,
+          "cpu_ms_month_pool": null,
+          "disk_mb_max": 8192,
+          "extend_max_ms": 600000,
+          "max_persistent": 3,
+          "mem_mb_max": 2048,
+          "persistent_allowed": true,
+          "running": 2,
+          "stream_byte_cap": 16777216,
+          "timeout_max_ms": 1800000,
+          "upload_max_bytes": 33554432,
+          "vcpus_per_sandbox": 2,
+          "workspaces_max": 5
+        },
+        "default_grant_set": null,
+        "grant_sets": {},
+        "grants": [],
+        "profile_rule": "own-profiles",
+        "profiles": [
+          "deny-all",
+          "deps-npm",
+          "deps-py",
+          "deps-rust",
+          "github"
+        ],
+        "sandboxes": [],
+        "usage": {
+          "cpu_ms": 2866,
+          "disk_bytes": 0,
+          "group_cpu_ms": 2866,
+          "group_cpu_ms_today": 2866,
+          "pool_cpu_ms": 2866,
+          "workspaces": 0
+        }
+      },
+      "content_type": "application/json",
+      "status": 200
+    }
+  }
+]

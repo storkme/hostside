@@ -1,0 +1,315 @@
+# An example /etc/sb-cap/config.toml: the capability gateway's menu (docs/cap.md).
+# Check it with: sb-cap --check-config /etc/sb-cap/config.toml
+#
+# This file, conf_dir and every fragment in it must be root's or the gateway's own user's, and
+# writable by their owner alone: whoever writes the menu decides what every guest may ask.
+
+db_path = "/var/lib/sb-cap/audit.db"
+metrics_listen = "127.0.0.1:9474"        # loopback only; leave out for none
+
+# More [upstreams.*] and [capabilities.*] tables, one file per tool: how a tool that is not this
+# repository's ships its own menu entry. A fragment may add and never replace.
+conf_dir = "/etc/sb-cap/conf.d"
+
+[listen]
+front_sock = "/run/sb-cap/front.sock"
+register_sock = "/run/sb-cap/register.sock"
+runner_uid = "root"                      # the one uid that may register slots
+
+[audit]
+retention_days = 30
+
+# --- Upstreams: where calls go. One kind is built: a tool on a Unix socket of this host. ---
+
+[upstreams.notes]
+kind = "unix"
+socket = "/run/example-tool/cap.sock"      # the tool admits the gateway's uid alone
+timeout_secs = 30                        # for the tool's response head; 1 to 300
+
+# --- The menu. A capability does not exist unless it is here, with a ceiling on everything. ---
+# A capability is named for what its caller needs, not for what its tool offers: reading and
+# writing are two entries on one upstream, and a grant of the first is not a grant of the second.
+
+[capabilities."notes.read"]
+kind = "backend"
+upstream = "notes"
+description = "Read this workspace's notes: GET /call/notes.read/notes/<name>"
+methods = ["GET"]
+allow_prefixes = ["/notes"]              # whole segments: /notes and /notes/x, never /notes-private
+allow_query_keys = ["q"]                 # or allow_query = true for any; by default a query is refused
+ceiling = { per_day = 2000, per_minute = 60, concurrent = 4, body_max_bytes = 1024, response_max_bytes = 1048576 }
+
+[capabilities."notes.write"]
+kind = "backend"
+upstream = "notes"
+description = "Write one of this workspace's notes: PUT /call/notes.write/notes/<name>"
+methods = ["PUT", "DELETE"]
+allow_prefixes = ["/notes"]
+ceiling = { per_day = 200, per_minute = 10, concurrent = 2, body_max_bytes = 65536, response_max_bytes = 4096 }
+
+# --- The kinds with no tool behind them: the gateway reaches the upstream itself, and attaches
+# --- a credential that only it holds (docs/cap.md, Upstreams and Git). Commented out: each
+# --- needs its key or its secret in place, and --check-config reads every one.
+
+# GitHub, as an App. A token is minted for each call's ONE repository with the capability's
+# permissions and no others. Which repositories the App can touch at all is where it is
+# installed: install it only where a pushed branch runs nothing that holds a secret
+# (docs/cap.md, Known weaknesses).
+#[upstreams.github]
+#kind = "github_app"
+#app_id = 123456
+#installations = { "example-org" = 98765432 }     # every owner the gateway acts for, lowercase; no default
+#private_key_file = "/etc/sb-cap/keys/github-app.pem"   # the gateway's user's alone: 0400
+
+#[capabilities."git.fetch"]
+#kind = "git_fetch"
+#upstream = "github"
+#description = "Clone and fetch: git clone cap::github/<owner>/<repo>"
+#permissions = { contents = "read" }
+#ceiling = { per_day = 200, per_minute = 20, concurrent = 4, body_max_bytes = 2097152, response_max_bytes = 268435456 }
+
+#[capabilities."git.push"]
+#kind = "git_push"
+#upstream = "github"
+#description = "Push branches under bot/: git push origin HEAD:bot/<name>"
+#permissions = { contents = "write" }
+#branch_prefix = "bot/"                  # refs/heads/bot/… and nothing else
+#allow_update_existing = true            # a push may move a branch that exists; without it a push may only create one
+## allow_delete = false, allow_tags = false, protected_refs = main and master: the defaults
+#ceiling = { per_day = 100, per_minute = 10, concurrent = 2, pack_max_bytes = 16777216, response_max_bytes = 1048576 }
+
+# One operation of the API: the path matches the template segment for segment, the caller's
+# headers go on only if listed, and the token is for the repository the path names.
+#[capabilities."github.pr"]
+#kind = "http_route"
+#upstream = "github"
+#description = "Open a pull request: POST /call/github.pr/repos/<owner>/<repo>/pulls"
+# contents = "read" as well: on a private repository GitHub answers 422 "not all refs are
+# readable" to a token that holds pull_requests alone (seen 2026-12-04). A route may read
+# contents and never write them.
+#permissions = { pull_requests = "write", contents = "read" }
+#methods = ["POST"]
+#path_template = "/repos/{owner}/{repo}/pulls"
+#github_owner_placeholder = "owner"
+#github_repo_placeholder = "repo"
+#allow_headers = ["content-type", "accept", "x-github-api-version"]
+# The body rules (docs/cap.md, Body rules). The body is one JSON object with these top-level
+# keys and no other, each a string, a number or a boolean; and head is a branch under the
+# prefix, so a pull request is opened from the agent's own branches alone. A grant may narrow
+# the prefix with branch_prefix in its scope, as a push's does. A body the rules refuse is
+# refused "content" (422), or "scope" (403) for a head that is someone else's branch, and
+# never sent; one they pass is sent exactly as it came.
+#body_keys = ["title", "body", "head", "base", "draft"]
+#github_pull_head_prefix = "bot/"        # the head branches that are this capability's own
+#github_pull_head_key = "head"           # which key of the body names the new pull request's head
+# Refuses a title or a body that holds an @ (or &#, or &commat) at all, so nobody can be
+# mentioned: for an agent that writes what strangers ask it to.
+##no_mentions = ["title", "body"]
+#ceiling = { per_day = 50, per_minute = 5, concurrent = 2, body_max_bytes = 65536, response_max_bytes = 1048576 }
+
+# --- Pull requests of one's own (docs/cap.md, the section of that name). Each operation is its
+# --- own capability, so a sandbox can hold the reads without the writes. Every one is under the
+# --- ownership rule: before a call is sent the gateway asks GitHub for the pull request it
+# --- names (once an hour for each), with this capability's own token, and sends the call on
+# --- only if the pull request's head is a branch under github_pull_head_prefix in the
+# --- repository itself (a fork's branch of the same name is not one). Give the prefix of the
+# --- git.push above: the gateway does not tie the two. A grant may narrow it, with
+# --- branch_prefix in its scope, as a push's grant does: that is what holds two agents on one
+# --- menu apart. per_minute is required in each ceiling: a counted call is up to four requests
+# --- to GitHub. What a read returns is other people's text, and a read of a private
+# --- repository sends it to wherever the consumer's model runs.
+
+#[capabilities."github.pr.read"]
+#kind = "http_route"
+#upstream = "github"
+#description = "Read a pull request made from your branches: GET /call/github.pr.read/repos/<owner>/<repo>/pulls/<number>"
+#permissions = { pull_requests = "read" }
+#methods = ["GET"]
+#path_template = "/repos/{owner}/{repo}/pulls/{number}"
+#github_owner_placeholder = "owner"
+#github_repo_placeholder = "repo"
+#github_pull_placeholder = "number"      # which placeholder names a pull request
+#github_pull_head_prefix = "bot/"        # the head branches that make it the caller's; a grant may narrow it
+#allow_headers = ["accept", "x-github-api-version"]
+#ceiling = { per_day = 500, per_minute = 30, concurrent = 2, body_max_bytes = 1, response_max_bytes = 1048576 }
+
+#[capabilities."github.pr.reviews"]
+#kind = "http_route"
+#upstream = "github"
+#description = "List its reviews: GET /call/github.pr.reviews/repos/<owner>/<repo>/pulls/<number>/reviews"
+#permissions = { pull_requests = "read" }
+#methods = ["GET"]
+#path_template = "/repos/{owner}/{repo}/pulls/{number}/reviews"
+#github_owner_placeholder = "owner"
+#github_repo_placeholder = "repo"
+#github_pull_placeholder = "number"
+#github_pull_head_prefix = "bot/"
+#allow_headers = ["accept", "x-github-api-version"]
+#allow_query_keys = ["per_page", "page"]
+#ceiling = { per_day = 500, per_minute = 30, concurrent = 2, body_max_bytes = 1, response_max_bytes = 4194304 }
+
+#[capabilities."github.pr.review-comments"]
+#kind = "http_route"
+#upstream = "github"
+#description = "List its review comments (on lines of the diff): GET /call/github.pr.review-comments/repos/<owner>/<repo>/pulls/<number>/comments"
+#permissions = { pull_requests = "read" }
+#methods = ["GET"]
+#path_template = "/repos/{owner}/{repo}/pulls/{number}/comments"
+#github_owner_placeholder = "owner"
+#github_repo_placeholder = "repo"
+#github_pull_placeholder = "number"
+#github_pull_head_prefix = "bot/"
+#allow_headers = ["accept", "x-github-api-version"]
+#allow_query_keys = ["per_page", "page"]
+#ceiling = { per_day = 500, per_minute = 30, concurrent = 2, body_max_bytes = 1, response_max_bytes = 4194304 }
+
+# The conversation's comments are the issue's. The ownership rule still asks for
+# .../pulls/<number>, so this reaches a pull request and never a plain issue.
+#[capabilities."github.pr.comments"]
+#kind = "http_route"
+#upstream = "github"
+#description = "List its conversation comments: GET /call/github.pr.comments/repos/<owner>/<repo>/issues/<number>/comments"
+#permissions = { pull_requests = "read" }
+#methods = ["GET"]
+#path_template = "/repos/{owner}/{repo}/issues/{number}/comments"
+#github_owner_placeholder = "owner"
+#github_repo_placeholder = "repo"
+#github_pull_placeholder = "number"
+#github_pull_head_prefix = "bot/"
+#allow_headers = ["accept", "x-github-api-version"]
+#allow_query_keys = ["per_page", "page"]
+#ceiling = { per_day = 500, per_minute = 30, concurrent = 2, body_max_bytes = 1, response_max_bytes = 4194304 }
+
+# A comment is speech under the App's name: its one key is body, a string.
+#[capabilities."github.pr.comment"]
+#kind = "http_route"
+#upstream = "github"
+#description = "Comment on it: POST /call/github.pr.comment/repos/<owner>/<repo>/issues/<number>/comments with {\"body\": \"...\"}"
+#permissions = { pull_requests = "write" }
+#methods = ["POST"]
+#path_template = "/repos/{owner}/{repo}/issues/{number}/comments"
+#github_owner_placeholder = "owner"
+#github_repo_placeholder = "repo"
+#github_pull_placeholder = "number"
+#github_pull_head_prefix = "bot/"
+#allow_headers = ["content-type", "accept", "x-github-api-version"]
+#body_keys = ["body"]
+# Refuses a comment that holds an @ (or &#, or &commat) at all, so nobody can be mentioned:
+# for an agent that writes what strangers ask it to.
+##no_mentions = ["body"]
+#ceiling = { per_day = 50, per_minute = 5, concurrent = 2, body_max_bytes = 65536, response_max_bytes = 1048576 }
+
+# PATCH on a pull request can also retitle it, rewrite its body and change its base: body_keys
+# leaves this capability the one field, and body_values the one thing it may say. It closes
+# and does not reopen.
+#[capabilities."github.pr.close"]
+#kind = "http_route"
+#upstream = "github"
+#description = "Close it: PATCH /call/github.pr.close/repos/<owner>/<repo>/pulls/<number> with {\"state\": \"closed\"}"
+#permissions = { pull_requests = "write" }
+#methods = ["PATCH"]
+#path_template = "/repos/{owner}/{repo}/pulls/{number}"
+#github_owner_placeholder = "owner"
+#github_repo_placeholder = "repo"
+#github_pull_placeholder = "number"
+#github_pull_head_prefix = "bot/"
+#allow_headers = ["content-type", "accept", "x-github-api-version"]
+#body_keys = ["state"]
+#body_values = { state = ["closed"] }
+#ceiling = { per_day = 50, per_minute = 5, concurrent = 2, body_max_bytes = 4096, response_max_bytes = 1048576 }
+
+# Deleting one's branches needs no route: allow_delete = true on the git.push above (with
+# allow_update_existing). Deleting the head branch of an open pull request closes it.
+
+# Any other HTTP API, with a static secret.
+#[upstreams.example-api]
+#kind = "http"
+#base = "https://api.example.org/v1"
+#auth = { kind = "bearer_file", file = "/etc/sb-cap/keys/example.token" }
+#[capabilities."example.search"]
+#kind = "http_route"
+#upstream = "example-api"
+#methods = ["GET"]
+#path_template = "/search"
+#allow_query_keys = ["q", "limit"]
+#ceiling = { per_day = 500, per_minute = 30, concurrent = 2, body_max_bytes = 1, response_max_bytes = 1048576 }
+
+# A model API, for a coding-agent CLI that runs in a guest with no network (docs/cap.md,
+# "A model API behind the gateway"). The key is the gateway's alone: the guest holds a dummy
+# one, and the gateway puts the real one in x-api-key for the call it sends on. Two things
+# the operator takes on by adding this, whatever the profile:
+#   * Any process in a sandbox that holds the grant can spend the key, up to the ceilings and
+#     for as long as the grant stands. The gateway counts calls, not tokens or money: put the
+#     spend limit on the key, at the provider (a key of its own, with a monthly cap).
+#   * The prompts, and everything a CLI puts in them (files it read, command output), leave
+#     for the provider, even at the profile deny-all: this is a way out the profile does not
+#     close. Grant it to the sandboxes whose contents may go to that provider.
+# One call is cut 300 s after it began, a long answer's stream with it (the gateway's limit,
+# not this entry's), and an answer is cut at response_max_bytes.
+# Use an API key. A subscription login (an OAuth token) is not for this: Anthropic's terms
+# do not allow routing a subscription's credentials through another service.
+#
+# `timeout_secs` is the wait for the answer's head, not for its end: a streamed answer's head
+# comes at once, an unstreamed one's when it is done.
+#[upstreams.model]
+#kind = "http"
+#base = "https://api.anthropic.com"
+#auth = { kind = "header_file", header = "x-api-key", file = "/etc/sb-cap/keys/anthropic.key" }
+#timeout_secs = 120
+
+# The one operation a CLI needs. allow_headers is the whole list of what rides along from the
+# guest; the guest's own x-api-key / authorization are not on it and never go on:
+#   content-type       the body is JSON
+#   accept             the SDKs say application/json, or text/event-stream for a stream
+#   anthropic-version  the API refuses a call without it, and its value is the client's to choose
+#   anthropic-beta     the client's opt-ins to features; without it a CLI's calls that use one fail
+# (The gateway adds its own user-agent, and the key.) A query is refused unless its key is listed,
+# and Anthropic's CLI asks for POST /v1/messages?beta=true, so `beta` is. The ceilings are
+# per sandbox (concurrent, per_minute) and per agent (per_day), counting calls. body_max_bytes
+# is a whole conversation in one request, read whole before it leaves (the front's cap is 16
+# MiB); response_max_bytes is the longest answer, in bytes of event stream.
+#[capabilities."model.messages"]
+#kind = "http_route"
+#upstream = "model"
+#description = "A model call: POST /call/model.messages/v1/messages. Point a CLI's base URL at http://127.0.0.1:<port>/call/model.messages through sb-cap-relay."
+#methods = ["POST"]
+#path_template = "/v1/messages"
+#allow_headers = ["content-type", "accept", "anthropic-version", "anthropic-beta"]
+#allow_query_keys = ["beta"]
+#ceiling = { per_day = 2000, per_minute = 30, concurrent = 4, body_max_bytes = 4194304, response_max_bytes = 16777216 }
+
+# Counting the tokens of a prompt before sending it: optional for a CLI, and a call of its
+# own, so it has its own entry and its own ceilings (a grant of one is not a grant of the other).
+#[capabilities."model.count_tokens"]
+#kind = "http_route"
+#upstream = "model"
+#description = "Count a prompt's tokens: POST /call/model.count_tokens/v1/messages/count_tokens"
+#methods = ["POST"]
+#path_template = "/v1/messages/count_tokens"
+#allow_headers = ["content-type", "accept", "anthropic-version", "anthropic-beta"]
+#allow_query_keys = ["beta"]
+#ceiling = { per_day = 2000, per_minute = 30, concurrent = 2, body_max_bytes = 4194304, response_max_bytes = 65536 }
+
+# A grant of either (in the broker's [agents.<name>.grants], not here) has no scope.repos: an
+# http upstream's calls name no repository, so a grant that lists some is refused when it is
+# registered. It may carry limits under the ceilings, and `scope = { <placeholder> = [...] }`
+# for a placeholder of the template, of which these two have none. A grant is all or none:
+#   [agents.coder.grants."model.messages"]
+#   limits = { per_day = 500 }
+
+# A guest's grants are not here: they are the broker's ([agents.<name>.grants] in its config),
+# carried by the runner to register.sock. A grant names a capability of this menu; its limits
+# may be under a ceiling and never over one, and one over is refused, not clamped.
+# For the kinds above a grant must say which repositories it reaches, and the gateway holds it
+# to that:  scope = { repos = ["example-org/example-repo"] }   or a whole owner: ["example-org/*"]
+# A push's grant may also tighten the menu's policy:  scope = { repos = […], branch_prefix = "bot/agent-b/" }
+# The same key narrows a route's github_pull_head_prefix, so one scope serves an agent's push and
+# its pull requests.
+
+# --- Agents on the host that call the gateway themselves: a socket each, the peer's uid checked. ---
+
+#[agents.agent-b]
+#listen = { path = "/run/sb-cap/agents/agent-b/api.sock", uid = "agent-b" }
+#[agents.agent-b.grants."notes.read"]
+#scope = { workspace = "shared" }        # handed to the tool as it is, in Capability-Scope
+#limits = { per_day = 100 }

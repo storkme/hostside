@@ -1,0 +1,105 @@
+# The runner of sandbox-broker (docs/runner.md, *Where it runs, and as whom*): root, because
+# the jailer builds each guest's jail (a chroot, mounts, device nodes) and the runner gives every
+# guest and every proxy a uid of its own. Nothing of a sandbox's content passes through it but
+# bytes it never reads. It is an example; the proofs run it under docker instead.
+[Unit]
+Description=sandbox-broker: the runner (Firecracker guests through the jailer)
+After=local-fs.target
+# The broker connects to the runner's socket (/run/sb-runner/api.sock): ordering alone, nothing
+# here starts it, and the broker retries until the runner answers.
+Before=sandbox-broker.service
+
+[Service]
+Type=simple
+ExecStart=/opt/sb-runner/sb-runner --config /etc/sandbox-broker/runner.toml
+Restart=always
+RestartSec=2
+Environment=RUST_LOG=info
+# Records, disks and consoles are root's alone; the broker reads none of them.
+UMask=0077
+# Descriptors: every proxy child gets a soft limit of 65536 within this hard one (a tunnel
+# holds six, 64 tunnels at most, and the lookups too).
+LimitNOFILE=65536
+
+# Its own cgroup subtree: the runner moves itself into a leaf (…/supervisor), enables cpu,
+# memory and pids for the children, and the jailer puts each guest under …/guests. Every guest
+# and every proxy is in the subtree, so the service's end is theirs (H-7: a guest does not
+# outlive its runner); their disks are not.
+Delegate=yes
+KillMode=control-group
+TimeoutStopSec=15
+
+# Below the host's other units: the runner's guests come last.
+# MemoryMax bounds the whole subtree: every guest's Firecracker (mem_mib + vmm_overhead_mib),
+# every proxy (proxy_mem_mib), and the runner itself. The runner admits guests against
+# limits.mem_budget_mib, the sum of those per guest, so the rule is: mem_budget_mib plus what
+# the runner itself needs (and a copy_of's cp) fits MemoryMax. The example runner.toml's 5632 MiB
+# leave 512 MiB of the 6 GiB for the runner. Change the budget with it, not the slots.
+CPUWeight=40
+MemoryMax=6G
+
+# State: /var/lib/sb-runner (vms/<id>/{meta.json,work.ext4,console.log}, jail/, images/).
+# The socket: /run/sb-runner/api.sock, the broker's, 0600.
+StateDirectory=sb-runner
+StateDirectoryMode=0700
+RuntimeDirectory=sb-runner
+RuntimeDirectoryMode=0755
+
+# What the jailer and the runner's own chown, mknod and setuid need, and no more:
+#   CAP_CHOWN        the owner of every disk, socket, jail and link
+#   CAP_DAC_OVERRIDE root's way into a jail that is the guest's 0700
+#   CAP_FOWNER       the jailer's chmod of the jail's root, which the runner made the guest's
+#   CAP_MKNOD        /dev/vhost-vsock in the jail (the jailer makes /dev/kvm)
+#   CAP_SETUID, CAP_SETGID   the proxy's uid, the jailer's drop to the guest's, and the
+#                    guest's filesystem uid and gid on the one thread that connects to its
+#                    v.sock (setfsuid, setfsgid, setgroups: that thread's alone)
+#   CAP_SETPCAP      the proxy's bounding set, emptied before its exec
+#   CAP_KILL         SIGKILL of a guest's or a proxy's process (through its pidfd)
+#   CAP_SYS_ADMIN    the jailer's mount namespace and pivot_root
+# Verified against jailer v1.18.0 under docker (CAP_SYS_CHROOT is not needed: it pivots).
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_MKNOD CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_KILL CAP_SYS_ADMIN
+AmbientCapabilities=
+
+# The filesystem: read-only but the state directory and the socket's. The devices stay as the
+# host has them (no DevicePolicy=closed): the jailer mknods /dev/kvm, /dev/net/tun,
+# /dev/urandom and /dev/userfaultfd inside the jail and Firecracker opens the node the runner
+# made, and a device filter that cuts one of those mknods is a runner that boots nothing (it
+# would also need the m right, not rw alone). Left for a live trial, with the syscalls.
+ProtectSystem=strict
+ReadWritePaths=/var/lib/sb-runner /run/sb-runner -/run/sb-cap
+ProtectHome=true
+PrivateTmp=true
+
+# The kernel's knobs, the clock, the hostname, other users' processes: not the runner's business.
+# The control-group filesystem is: Delegate=yes needs it writable (ProtectControlGroups=no).
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=no
+ProtectClock=true
+ProtectHostname=true
+# Other uids' processes (every guest's and every proxy's) are invisible in the runner's /proc:
+# root without CAP_SYS_PTRACE sees only its own. The runner needs none of theirs: it signals its
+# children through pidfds, checks a vsock's listener with SO_PEERCRED, and a restart that finds
+# a stale process it cannot kill reads that process's slot from the guest's record, and keeps
+# every slot taken where neither /proc nor a record says (fail closed). So invisible, not default.
+ProtectProc=invisible
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+NoNewPrivileges=yes
+
+# Sockets: the API's and the vsock's (AF_UNIX), the proxies' lookups and tunnels (AF_INET,
+# AF_INET6). Namespaces: the jailer's mount namespace alone.
+# AF_NETLINK: each guest's proxy (a child, under this filter) reads the host's interfaces and
+# their on-link prefixes with getifaddrs, which is netlink; found in the live trial, 2026-11-29.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=mnt
+
+# Left for a live trial, with SystemCallLog= before SystemCallFilter=: the jailer mounts and
+# pivots, Firecracker drives KVM and io_uring, and a filter that cuts one of them is a runner
+# that boots nothing. (MemoryDenyWriteExecute is likewise untried with Firecracker.)
+
+[Install]
+WantedBy=multi-user.target

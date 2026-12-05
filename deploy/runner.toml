@@ -1,0 +1,47 @@
+# The runner's configuration (docs/runner.md, *Config*): /etc/sandbox-broker/runner.toml.
+# `sb-runner --check-config [PATH]` validates it and starts nothing. A value that does not
+# parse, a path that is not there, or a firecracker not named so, stops the start.
+
+# HTTP/1.1 on a Unix socket; the broker's uid alone is admitted (the socket is its file, 0600).
+listen = { path = "/run/sb-runner/api.sock", uid = "sandbox-broker" }
+# Records and disks (vms/<id>/), the jails (jail/), and the images: one filesystem, for the
+# jail's hard links. Root's alone (the unit's StateDirectory=, mode 0700).
+state_dir = "/var/lib/sb-runner"
+jailer = "/opt/sb-runner/jailer"
+firecracker = "/opt/sb-runner/firecracker"   # the file must be named `firecracker`: the jailer names the jail after it
+proxy = "/opt/sb-runner/sb-proxy"
+kernel = "/var/lib/sb-runner/images/vmlinux-6.18.62"
+image = "/var/lib/sb-runner/images/sandbox-base.ext4"
+vm_uid_base = 900000          # slot n's guest runs as uid and gid vm_uid_base + n
+proxy_uid_base = 910000       # slot n's proxy runs as uid and gid proxy_uid_base + n
+# Guests are admitted by memory (limits.mem_budget_mib, below); slots is only the size of the
+# pool of uids and vsock CIDs, one per running guest, and rarely what binds.
+slots = 12                    # guests at once, at most
+own_addresses = []            # beyond the interfaces' own prefixes, which are always refused
+
+[limits]
+vcpus_max = 2
+# A create or start is admitted while the sum, over every guest that holds a slot, of
+# mem_mib + vmm_overhead_mib + proxy_mem_mib stays within mem_budget_mib; otherwise it is the
+# `limit` error (the broker's `capacity`). The budget is sized against the unit's MemoryMax=6G
+# (deploy/sb-runner.service), which bounds the whole subtree (every guest's Firecracker, every
+# proxy, and the runner itself): 5632 MiB leaves 512 MiB for the runner (and a copy_of's cp).
+# With the overheads below (192 MiB a guest) that fits 8 guests of 512 MiB (8 x 704 = 5632 exactly),
+# or 9 of 384 (5184), or 3 of 1536 (5184), or 3 of 1536 + 1 of 256 (exactly 5632).
+mem_budget_mib = 5632
+mem_mib_max = 1536            # the most one guest may ask; the default is 2048
+vmm_overhead_mib = 128        # added to a guest's memory for its Firecracker's memory.max
+proxy_mem_mib = 64            # the proxy's memory.max
+disk_mib_max = 16384
+disks_max_bytes = 107374182400      # the sum of every guest's disk size, running or stopped
+state_reserve_bytes = 10737418240   # a create is refused while the state filesystem has less free
+# No deadline further than this after a sandbox's FIRST start (its create): a stop and resume
+# does not reset it, so it also bounds how late a kept workspace can be resumed. Set it no smaller
+# than the longest time the broker keeps a stopped sandbox ([sweep] persistent_unused_secs and
+# snapshot_expiration_max_ms: 7 days in deploy/config.toml), here that plus a day = 8 days. It is
+# not a session length: one session stays bounded by the broker's per-agent timeout_max_ms.
+max_lifetime_secs = 691200
+halt_grace_secs = 10
+halt_ack_secs = 2
+ready_timeout_secs = 30
+console_keep_bytes = 1048576

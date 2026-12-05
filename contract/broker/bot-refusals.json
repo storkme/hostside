@@ -1,0 +1,1025 @@
+[
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "body_json": {
+        "persistent": true,
+        "profile": "github",
+        "task": "one"
+      },
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "created_at": "2026-11-08T12:00:00Z",
+        "cwd": "/work/sandbox",
+        "disk_mb": 2048,
+        "disk_used_bytes": 183500800,
+        "expires_at": "2026-11-08T12:00:00Z",
+        "last_used_at": "2026-11-08T12:00:00Z",
+        "mem_available_bytes": 812851200,
+        "mem_mb": 1024,
+        "name": "sw-chatbot-a-2",
+        "persistent": true,
+        "profile": "github",
+        "snapshot": null,
+        "status": "running",
+        "task": "one",
+        "vcpus": 1,
+        "work_free_bytes": 1963982848
+      },
+      "content_type": "application/json",
+      "status": 201
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "body_json": {
+        "source": {
+          "from": "sw-chatbot-b-1"
+        }
+      },
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "code": "broker_not_owner",
+          "message": "source.from is not one of this agent's persistent sandboxes"
+        }
+      },
+      "content_type": "application/json",
+      "status": 403
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "body_json": {
+        "mem_mb": 4097
+      },
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "cap": "mem",
+          "code": "broker_quota",
+          "message": "4097 MiB of memory is over chatbot-a's mem_mb_max (2048)"
+        }
+      },
+      "content_type": "application/json",
+      "status": 403
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "body_json": {
+        "disk_mb": 99999
+      },
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "cap": "disk",
+          "code": "broker_quota",
+          "message": "99999 MiB of disk is over chatbot-a's disk_mb_max (8192)"
+        }
+      },
+      "content_type": "application/json",
+      "status": 403
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "body_json": {
+        "profile": "github",
+        "source": {
+          "git": {
+            "url": "https://github.com/o/missing"
+          }
+        }
+      },
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "code": "broker_clone_failed",
+          "exit_code": 128,
+          "message": "git clone failed in the sandbox",
+          "stderr_tail": "fatal: repository not found\n"
+        }
+      },
+      "content_type": "application/json",
+      "status": 422
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "body_json": {
+        "task": "two"
+      },
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "created_at": "2026-11-08T12:00:00Z",
+        "cwd": "/work/sandbox",
+        "disk_mb": 2048,
+        "disk_used_bytes": 183500800,
+        "expires_at": "2026-11-08T12:00:00Z",
+        "last_used_at": "2026-11-08T12:00:00Z",
+        "mem_available_bytes": 812851200,
+        "mem_mb": 1024,
+        "name": "sw-chatbot-a-4",
+        "persistent": false,
+        "profile": "deny-all",
+        "snapshot": null,
+        "status": "running",
+        "task": "two",
+        "vcpus": 1,
+        "work_free_bytes": 1963982848
+      },
+      "content_type": "application/json",
+      "status": 201
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "body_json": {
+        "task": "three"
+      },
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "cap": "running",
+          "code": "broker_quota",
+          "message": "cap group bot has 2 running sandboxes; the cap is 2",
+          "scope": "group"
+        }
+      },
+      "content_type": "application/json",
+      "status": 403
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes/sw-chatbot-a-2/stop",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "created_at": "2026-11-08T12:00:00Z",
+        "cwd": "/work/sandbox",
+        "disk_mb": 2048,
+        "disk_used_bytes": 183500800,
+        "expires_at": null,
+        "last_used_at": "2026-11-08T12:00:00Z",
+        "mem_mb": 1024,
+        "name": "sw-chatbot-a-2",
+        "persistent": true,
+        "profile": "github",
+        "snapshot": {
+          "expires_at": "2026-11-08T12:00:00Z",
+          "size_bytes": 183500800
+        },
+        "status": "stopped",
+        "task": "one",
+        "usage": {
+          "active_cpu_ms": 0,
+          "duration_ms": 7498,
+          "egress_bytes": 7555,
+          "ingress_bytes": 12360
+        },
+        "vcpus": 1
+      },
+      "content_type": "application/json",
+      "status": 200
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "body_json": {
+        "task": "four"
+      },
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "cap": "workspaces",
+          "code": "broker_quota",
+          "message": "chatbot-a has 2 sandboxes holding a disk; the cap is 2 (workspaces_max)",
+          "scope": "agent"
+        }
+      },
+      "content_type": "application/json",
+      "status": 403
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "body_b64": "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",
+      "listener": "unix",
+      "method": "PUT",
+      "path": "/v1/sandboxes/sw-chatbot-a-4/files",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "code": "broker_too_large",
+          "message": "uploads are capped at 4096 bytes"
+        }
+      },
+      "content_type": "application/json",
+      "status": 413
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "body_b64": "H4sIAAAAAAAE/+2RwQ1AIQhDGcURikGZ56/w1cTx9eDNMyZGGk4NKeS1k70wlUW2Q9New8QpqrAmjSAAklm3fROjlfr9IZhkXxB6ov8LMPiLTsAJOIHnCAy5cvdMAAgAAA==",
+      "listener": "unix",
+      "method": "PUT",
+      "path": "/v1/sandboxes/sw-chatbot-a-4/files",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "code": "broker_disk_full",
+          "message": "the sandbox's workspace has no room"
+        }
+      },
+      "content_type": "application/json",
+      "status": 507
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "listener": "unix",
+      "method": "GET",
+      "path": "/v1/sandboxes/sw-chatbot-a-4/files",
+      "query": {
+        "path": "dir"
+      }
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "code": "broker_not_a_file",
+          "message": "the path is not a regular file",
+          "reason": "not_a_file"
+        }
+      },
+      "content_type": "application/json",
+      "status": 409
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "listener": "unix",
+      "method": "GET",
+      "path": "/v1/sandboxes/sw-chatbot-a-4/files",
+      "query": {
+        "path": "link"
+      }
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "code": "broker_not_a_file",
+          "message": "the path is a symlink, which the broker does not follow",
+          "reason": "symlink"
+        }
+      },
+      "content_type": "application/json",
+      "status": 409
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "body_json": {
+        "profile": "deny-all"
+      },
+      "listener": "unix",
+      "method": "PUT",
+      "path": "/v1/sandboxes/sw-chatbot-a-4/profile",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "cap": "capacity",
+          "code": "broker_quota",
+          "message": "the host has no room for a profile change now (the runner's limit); wait for a sandbox to end"
+        }
+      },
+      "content_type": "application/json",
+      "status": 403
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "body_json": {
+        "ms": 60000
+      },
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes/sw-chatbot-a-4/extend",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "code": "broker_upstream",
+          "message": "the runner failed an extend (500, internal)",
+          "upstream_code": "internal",
+          "upstream_status": 500
+        }
+      },
+      "content_type": "application/json",
+      "status": 502
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "body_json": {
+        "command": "yes"
+      },
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes/sw-chatbot-a-4/commands",
+      "query": {}
+    },
+    "response": {
+      "content_type": "application/x-ndjson",
+      "ndjson": [
+        {
+          "error": {
+            "code": "broker_stream_cap",
+            "message": "output cut at 4096 bytes; the command was killed"
+          }
+        }
+      ],
+      "status": 200
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "listener": "unix",
+      "method": "GET",
+      "path": "/v1/sandboxes/sw-chatbot-a-4/commands/c-1/logs",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "cap": "long_calls",
+          "code": "broker_quota",
+          "message": "chatbot-a is at its long_calls_max (1): that many calls are already held open (an attached command's stream, a status being waited on, a logs stream, a file read). Wait for one to end."
+        }
+      },
+      "content_type": "application/json",
+      "status": 403
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "body_json": {
+        "args": [
+          "60"
+        ],
+        "command": "sleep",
+        "detach": true
+      },
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes/sw-chatbot-a-4/commands",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "cap": "detached",
+          "code": "broker_quota",
+          "message": "the guest already runs 8 detached commands; the most is 8"
+        }
+      },
+      "content_type": "application/json",
+      "status": 403
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "listener": "unix",
+      "method": "GET",
+      "path": "/v1/sandboxes/sw-chatbot-a-4/commands",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "commands": [
+          {
+            "capped": false,
+            "ended_at": "2026-11-08T12:00:00Z",
+            "exit_code": 3,
+            "id": "c-13",
+            "log_full": false,
+            "oom": false,
+            "signal": null,
+            "started_at": "2026-11-08T12:00:00Z",
+            "status": "finished"
+          },
+          {
+            "capped": false,
+            "ended_at": null,
+            "exit_code": null,
+            "id": "c-12",
+            "log_full": false,
+            "oom": false,
+            "signal": null,
+            "started_at": "2026-11-08T12:00:00Z",
+            "status": "running"
+          },
+          {
+            "capped": false,
+            "ended_at": "2026-11-08T12:00:00Z",
+            "exit_code": 143,
+            "id": "c-10",
+            "log_full": false,
+            "oom": false,
+            "signal": "SIGTERM",
+            "started_at": "2026-11-08T12:00:00Z",
+            "status": "finished"
+          },
+          {
+            "capped": false,
+            "ended_at": "2026-11-08T12:00:00Z",
+            "exit_code": 143,
+            "id": "c-9",
+            "log_full": false,
+            "oom": false,
+            "signal": "SIGTERM",
+            "started_at": "2026-11-08T12:00:00Z",
+            "status": "finished"
+          },
+          {
+            "capped": false,
+            "ended_at": "2026-11-08T12:00:00Z",
+            "exit_code": 143,
+            "id": "c-8",
+            "log_full": false,
+            "oom": false,
+            "signal": "SIGTERM",
+            "started_at": "2026-11-08T12:00:00Z",
+            "status": "finished"
+          },
+          {
+            "capped": false,
+            "ended_at": "2026-11-08T12:00:00Z",
+            "exit_code": 143,
+            "id": "c-7",
+            "log_full": false,
+            "oom": false,
+            "signal": "SIGTERM",
+            "started_at": "2026-11-08T12:00:00Z",
+            "status": "finished"
+          },
+          {
+            "capped": false,
+            "ended_at": "2026-11-08T12:00:00Z",
+            "exit_code": 143,
+            "id": "c-6",
+            "log_full": false,
+            "oom": false,
+            "signal": "SIGTERM",
+            "started_at": "2026-11-08T12:00:00Z",
+            "status": "finished"
+          },
+          {
+            "capped": false,
+            "ended_at": "2026-11-08T12:00:00Z",
+            "exit_code": 143,
+            "id": "c-5",
+            "log_full": false,
+            "oom": false,
+            "signal": "SIGTERM",
+            "started_at": "2026-11-08T12:00:00Z",
+            "status": "finished"
+          },
+          {
+            "capped": false,
+            "ended_at": "2026-11-08T12:00:00Z",
+            "exit_code": 143,
+            "id": "c-4",
+            "log_full": false,
+            "oom": false,
+            "signal": "SIGTERM",
+            "started_at": "2026-11-08T12:00:00Z",
+            "status": "finished"
+          },
+          {
+            "capped": false,
+            "ended_at": "2026-11-08T12:00:00Z",
+            "exit_code": 143,
+            "id": "c-3",
+            "log_full": false,
+            "oom": false,
+            "signal": "SIGTERM",
+            "started_at": "2026-11-08T12:00:00Z",
+            "status": "finished"
+          },
+          {
+            "capped": false,
+            "ended_at": "2026-11-08T12:00:00Z",
+            "exit_code": 0,
+            "id": "c-2",
+            "log_full": false,
+            "oom": false,
+            "signal": null,
+            "started_at": "2026-11-08T12:00:00Z",
+            "status": "finished"
+          },
+          {
+            "capped": false,
+            "ended_at": "2026-11-08T12:00:00Z",
+            "exit_code": 3,
+            "id": "c-1",
+            "log_full": false,
+            "oom": false,
+            "signal": null,
+            "started_at": "2026-11-08T12:00:00Z",
+            "status": "finished"
+          }
+        ]
+      },
+      "content_type": "application/json",
+      "status": 200
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "listener": "unix",
+      "method": "GET",
+      "path": "/v1/sandboxes/sw-chatbot-a-4/commands/c-12",
+      "query": {
+        "wait": "1"
+      }
+    },
+    "response": {
+      "body_json": {
+        "capped": false,
+        "ended_at": null,
+        "exit_code": null,
+        "id": "c-12",
+        "log_full": false,
+        "oom": false,
+        "signal": null,
+        "started_at": "2026-11-08T12:00:00Z",
+        "status": "running"
+      },
+      "content_type": "application/json",
+      "status": 200
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "listener": "unix",
+      "method": "GET",
+      "path": "/v1/sandboxes/sw-chatbot-a-4/commands/c-13/logs",
+      "query": {
+        "tail_bytes": "2"
+      }
+    },
+    "response": {
+      "content_type": "application/x-ndjson",
+      "ndjson": [
+        {
+          "data": "t\n",
+          "stream": "stdout"
+        },
+        {
+          "duration_ms": 12,
+          "exit_code": 3
+        }
+      ],
+      "status": 200
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "listener": "unix",
+      "method": "GET",
+      "path": "/v1/sandboxes/sw-chatbot-a-4/commands/c-13",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "capped": false,
+        "ended_at": "2026-11-08T12:00:00Z",
+        "exit_code": 3,
+        "id": "c-13",
+        "log_full": false,
+        "oom": false,
+        "signal": null,
+        "started_at": "2026-11-08T12:00:00Z",
+        "status": "finished"
+      },
+      "content_type": "application/json",
+      "status": 200
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "listener": "unix",
+      "method": "GET",
+      "path": "/v1/sandboxes/sw-chatbot-a-4/commands/c-12",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "capped": false,
+        "ended_at": null,
+        "exit_code": null,
+        "id": "c-12",
+        "log_full": false,
+        "oom": false,
+        "signal": null,
+        "started_at": "2026-11-08T12:00:00Z",
+        "status": "running"
+      },
+      "content_type": "application/json",
+      "status": 200
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "listener": "unix",
+      "method": "GET",
+      "path": "/v1/sandboxes/sw-chatbot-a-4/commands/c-13/logs",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "code": "broker_logs_gone",
+          "message": "the guest no longer keeps this command's logs (it keeps the 64 most recent, and 256 MiB of them)"
+        }
+      },
+      "content_type": "application/json",
+      "status": 410
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes/sw-chatbot-a-4/stop",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "created_at": "2026-11-08T12:00:00Z",
+        "cwd": "/work/sandbox",
+        "disk_mb": 2048,
+        "disk_used_bytes": 183500800,
+        "expires_at": null,
+        "last_used_at": "2026-11-08T12:00:00Z",
+        "mem_mb": 1024,
+        "name": "sw-chatbot-a-4",
+        "persistent": false,
+        "profile": "deny-all",
+        "snapshot": null,
+        "status": "stopped",
+        "task": "two",
+        "usage": {
+          "active_cpu_ms": 0,
+          "duration_ms": 7498,
+          "egress_bytes": 7555,
+          "ingress_bytes": 12360
+        },
+        "vcpus": 1
+      },
+      "content_type": "application/json",
+      "status": 200
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "listener": "unix",
+      "method": "GET",
+      "path": "/v1/sandboxes/sw-chatbot-a-4/commands/c-12",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "capped": false,
+        "ended_at": "2026-11-08T12:00:00Z",
+        "exit_code": null,
+        "id": "c-12",
+        "log_full": false,
+        "oom": false,
+        "signal": null,
+        "started_at": "2026-11-08T12:00:00Z",
+        "status": "lost"
+      },
+      "content_type": "application/json",
+      "status": 200
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "listener": "unix",
+      "method": "GET",
+      "path": "/v1/sandboxes/sw-chatbot-a-4/commands/c-12/logs",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "code": "broker_not_running",
+          "message": "sw-chatbot-a-4 is stopped; resume it first"
+        }
+      },
+      "content_type": "application/json",
+      "status": 409
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "body_json": {
+        "disk_mb": 4096
+      },
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes/sw-chatbot-a-2/resume",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "created_at": "2026-11-08T12:00:00Z",
+        "cwd": "/work/sandbox",
+        "disk_mb": 4096,
+        "disk_used_bytes": 183500800,
+        "expires_at": "2026-11-08T12:00:00Z",
+        "last_used_at": "2026-11-08T12:00:00Z",
+        "mem_available_bytes": 812851200,
+        "mem_mb": 1024,
+        "name": "sw-chatbot-a-2",
+        "persistent": true,
+        "profile": "github",
+        "snapshot": null,
+        "status": "running",
+        "task": "one",
+        "vcpus": 1,
+        "work_free_bytes": 4111466496
+      },
+      "content_type": "application/json",
+      "status": 200
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes/sw-chatbot-a-2/stop",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "created_at": "2026-11-08T12:00:00Z",
+        "cwd": "/work/sandbox",
+        "disk_mb": 4096,
+        "disk_used_bytes": 183500800,
+        "expires_at": null,
+        "last_used_at": "2026-11-08T12:00:00Z",
+        "mem_mb": 1024,
+        "name": "sw-chatbot-a-2",
+        "persistent": true,
+        "profile": "github",
+        "snapshot": {
+          "expires_at": "2026-11-08T12:00:00Z",
+          "size_bytes": 183500800
+        },
+        "status": "stopped",
+        "task": "one",
+        "usage": {
+          "active_cpu_ms": 0,
+          "duration_ms": 7498,
+          "egress_bytes": 7555,
+          "ingress_bytes": 12360
+        },
+        "vcpus": 1
+      },
+      "content_type": "application/json",
+      "status": 200
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "body_json": {
+        "disk_mb": 1024
+      },
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes/sw-chatbot-a-2/resume",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "code": "broker_bad_request",
+          "message": "disk_mb can only grow"
+        }
+      },
+      "content_type": "application/json",
+      "status": 400
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "body_json": {
+        "ms": 60000
+      },
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes/sw-chatbot-a-5/extend",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "cap": "lifetime",
+          "code": "broker_quota",
+          "message": "sw-chatbot-a-5's session has reached its maximum lifetime of 1800000 ms (timeout_max_ms); a stop and resume starts a new session, but only a persistent sandbox can be resumed"
+        }
+      },
+      "content_type": "application/json",
+      "status": 403
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes/sw-chatbot-a-5/stop",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "created_at": "2026-11-08T12:00:00Z",
+        "cwd": "/work/sandbox",
+        "disk_mb": 2048,
+        "disk_used_bytes": 183500800,
+        "expires_at": null,
+        "last_used_at": "2026-11-08T12:00:00Z",
+        "mem_mb": 1024,
+        "name": "sw-chatbot-a-5",
+        "persistent": false,
+        "profile": "deny-all",
+        "snapshot": null,
+        "status": "stopped",
+        "task": "short",
+        "usage": {
+          "active_cpu_ms": 1433,
+          "duration_ms": 7498,
+          "egress_bytes": 7555,
+          "ingress_bytes": 12360
+        },
+        "vcpus": 1
+      },
+      "content_type": "application/json",
+      "status": 200
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "body_json": {},
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "cap": "cpu_day",
+          "code": "broker_quota",
+          "message": "cap group bot has used 1433 ms of active CPU this day; the cap is 1000",
+          "scope": "group"
+        }
+      },
+      "content_type": "application/json",
+      "status": 403
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "body_json": {
+        "persistent": true,
+        "task": "p4"
+      },
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "cap": "persistent",
+          "code": "broker_quota",
+          "message": "chatbot-a has reached its 3 persistent sandboxes",
+          "scope": "agent"
+        }
+      },
+      "content_type": "application/json",
+      "status": 403
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "body_json": {},
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "cap": "cpu_month",
+          "code": "broker_quota",
+          "message": "cap group bot has used 1433 ms of active CPU this month; the cap is 1000",
+          "scope": "group"
+        }
+      },
+      "content_type": "application/json",
+      "status": 403
+    }
+  }
+]

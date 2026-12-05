@@ -1,0 +1,225 @@
+[
+  {
+    "request": {
+      "agent": "assistant",
+      "body_json": {
+        "task": "e2e"
+      },
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "created_at": "2026-11-08T12:00:00Z",
+        "cwd": "/work/sandbox",
+        "disk_mb": 2048,
+        "disk_used_bytes": 183500800,
+        "expires_at": "2026-11-08T12:00:00Z",
+        "last_used_at": "2026-11-08T12:00:00Z",
+        "mem_available_bytes": 812851200,
+        "mem_mb": 1024,
+        "name": "sw-assistant-1",
+        "persistent": false,
+        "profile": "deny-all",
+        "snapshot": null,
+        "status": "running",
+        "task": "e2e",
+        "vcpus": 1,
+        "work_free_bytes": 1963982848
+      },
+      "content_type": "application/json",
+      "status": 201
+    }
+  },
+  {
+    "request": {
+      "agent": "assistant",
+      "body_json": {
+        "args": [
+          "-lc",
+          "npm run e2e"
+        ],
+        "command": "bash",
+        "detach": true
+      },
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes/sw-assistant-1/commands",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "id": "c-1",
+        "status": "running"
+      },
+      "content_type": "application/json",
+      "status": 200
+    }
+  },
+  {
+    "request": {
+      "agent": "assistant",
+      "listener": "unix",
+      "method": "GET",
+      "path": "/v1/notices",
+      "query": {
+        "wait": "5"
+      }
+    },
+    "response": {
+      "body_json": {
+        "notices": [
+          {
+            "action": "cmd_finished",
+            "at": "2026-11-08T12:00:00Z",
+            "cmd": "c-1",
+            "exit_code": 0,
+            "id": 1,
+            "sandbox": "sw-assistant-1",
+            "type": "done"
+          }
+        ]
+      },
+      "content_type": "application/json",
+      "status": 200
+    }
+  },
+  {
+    "request": {
+      "agent": "assistant",
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/notices/1/ack",
+      "query": {}
+    },
+    "response": {
+      "status": 204
+    }
+  },
+  {
+    "request": {
+      "agent": "assistant",
+      "listener": "unix",
+      "method": "GET",
+      "path": "/v1/sandboxes/sw-assistant-1/commands/c-1",
+      "query": {
+        "wait": "true"
+      }
+    },
+    "response": {
+      "body_json": {
+        "capped": false,
+        "ended_at": "2026-11-08T12:00:00Z",
+        "exit_code": 0,
+        "id": "c-1",
+        "log_full": false,
+        "oom": false,
+        "signal": null,
+        "started_at": "2026-11-08T12:00:00Z",
+        "status": "finished"
+      },
+      "content_type": "application/json",
+      "status": 200
+    }
+  },
+  {
+    "request": {
+      "agent": "assistant",
+      "listener": "unix",
+      "method": "GET",
+      "path": "/v1/sandboxes/sw-assistant-1/commands/c-1/logs",
+      "query": {}
+    },
+    "response": {
+      "content_type": "application/x-ndjson",
+      "ndjson": [
+        {
+          "data": "detached\n",
+          "stream": "stdout"
+        },
+        {
+          "duration_ms": 12,
+          "exit_code": 0
+        }
+      ],
+      "status": 200
+    }
+  },
+  {
+    "request": {
+      "agent": "assistant",
+      "listener": "unix",
+      "method": "GET",
+      "path": "/v1/notices",
+      "query": {
+        "wait": "5"
+      }
+    },
+    "response": {
+      "body_json": {
+        "notices": [
+          {
+            "at": "2026-11-08T12:00:00Z",
+            "id": 2,
+            "idle_min": 11,
+            "persistent": false,
+            "reason": "idle",
+            "sandbox": "sw-assistant-1",
+            "type": "stopped"
+          }
+        ]
+      },
+      "content_type": "application/json",
+      "status": 200
+    }
+  },
+  {
+    "request": {
+      "agent": "assistant",
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/notices/2/ack",
+      "query": {}
+    },
+    "response": {
+      "status": 204
+    }
+  },
+  {
+    "request": {
+      "agent": "assistant",
+      "listener": "unix",
+      "method": "GET",
+      "path": "/v1/notices",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "notices": []
+      },
+      "content_type": "application/json",
+      "status": 200
+    }
+  },
+  {
+    "request": {
+      "agent": "assistant",
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/notices/99/ack",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "code": "broker_not_found",
+          "message": "no such notice for this agent"
+        }
+      },
+      "content_type": "application/json",
+      "status": 404
+    }
+  }
+]

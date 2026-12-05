@@ -1,0 +1,18 @@
+# Files where an IPv4 literal is the subject, not a leak: the proxy's
+# address rules and their tests, which hold the ranges the guest may not
+# reach. One path a line; a path ending in "/" exempts everything below it.
+# An address found anywhere else is a finding.
+
+crates/addr/src/address.rs         # the rules themselves: the ranges a guest may not reach
+crates/addr/src/interfaces.rs      # the host's own prefixes, and their tests
+crates/addr/tests/addresses.txt    # the address rule's test table, edge to edge
+crates/addr/tests/addresses.rs     # the same table's runner
+crates/proxy/src/name.rs           # the proxy's name judgment, tested address by address
+crates/proxy/src/tests.rs          # the proxy's tests: placeholders by the dozen
+crates/agent/src/bridge.rs         # the loopback bridge's tests: placeholder addresses
+crates/proxy/tests/binary.rs       # the proxy binary's tests: placeholder addresses
+crates/runner/src/config.rs        # the runner's own_addresses example values and their tests
+crates/runner/src/id.rs            # a placeholder address in a doc comment
+crates/runner/tests/api.rs         # the runner API's tests: placeholder addresses
+docs/runner.md                     # the config reference's example addresses
+docs/proposals/0003-off-vercel-the-engine-and-the-guest-half.md  # the proposal about the address rule, quoting its ranges (and a kernel version that reads like an address)

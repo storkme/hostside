@@ -1,0 +1,155 @@
+//! `sb-fake-proxy`: the fake proxy the runner's tests and proof start where
+//! the real one is not built yet. It speaks the control protocol of
+//! docs/runner.md (*The proxy's process*) on stdin and stdout, holds fd 3
+//! and grants nothing: every connection Firecracker brings is counted and
+//! closed before its greeting is read. The `--own` arguments are taken and
+//! ignored.
+//!
+//! Its counters carry `names` (ADR-0009) from its policies, as a real proxy's would from its
+//! guest: each name of a policy line counts one grant, and each name a later line drops one
+//! `policy_changed`, as the real one counts a live tunnel a swap closes.
+//!
+//! stdin's end is a shutdown; a line that does not parse ends it with exit 2.
+//!
+//! Started under a name ending in `-flood` (a symlink the tests make), it is a compromised
+//! proxy: after `ready` it writes answers nobody asked for, without end, and the runner must
+//! kill it rather than queue them.
+//!
+//! Started under a name ending in `-deaf`, it is a proxy that hangs at its start: it writes its
+//! pid to `<its name>.pid`, closes its stdin and stdout (so the runner's start fails at once),
+//! and never exits on its own. The runner must kill it, not leave it.
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, Write};
+use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::unix::net::UnixListener;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+#[derive(Default)]
+struct Counts {
+    tunnels_open: AtomicU64,
+    refused_greeting: AtomicU64,
+    policies: AtomicU64,
+}
+
+/// The names of the policies given: (grants, `policy_changed`), and the last policy's.
+#[derive(Default)]
+struct Names {
+    counts: BTreeMap<String, (u64, u64)>,
+    last: Vec<String>,
+}
+
+impl Names {
+    fn policy(&mut self, line: &serde_json::Value) {
+        let given: Vec<String> = line["names"].as_array().map(|a| a.iter().filter_map(|n| n.as_str().map(String::from)).collect()).unwrap_or_default();
+        for dropped in self.last.iter().filter(|n| !given.contains(n)) {
+            self.counts.entry(dropped.clone()).or_default().1 += 1;
+        }
+        for name in &given {
+            self.counts.entry(name.clone()).or_default().0 += 1;
+        }
+        self.last = given;
+    }
+
+    fn json(&self) -> serde_json::Value {
+        self.counts
+            .iter()
+            .map(|(name, (granted, changed))| {
+                let refused = if *changed > 0 { serde_json::json!({ "policy_changed": changed }) } else { serde_json::json!({}) };
+                (name.clone(), serde_json::json!({ "granted": granted, "refused": refused }))
+            })
+            .collect::<serde_json::Map<_, _>>()
+            .into()
+    }
+}
+
+fn main() {
+    for arg in std::env::args().skip(1) {
+        if arg != "--own" {
+            // `--own <prefix>`: taken, ignored.
+        }
+    }
+    let me = std::env::args().next().unwrap_or_default();
+    if me.ends_with("-deaf") {
+        std::fs::write(format!("{me}.pid"), std::process::id().to_string()).unwrap();
+        unsafe {
+            libc::close(0);
+            libc::close(1);
+        }
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(3600));
+        }
+    }
+    let listener = unsafe { UnixListener::from(OwnedFd::from_raw_fd(3)) };
+    let counts = Arc::new(Counts::default());
+    let c2 = counts.clone();
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            if conn.is_ok() {
+                c2.tunnels_open.fetch_add(1, Ordering::Relaxed);
+                c2.refused_greeting.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    });
+    let mut out = std::io::stdout().lock();
+    let mut stdin = std::io::stdin().lock();
+    let mut names = Names::default();
+    let counters = |c: &Counts, names: &Names| {
+        serde_json::json!({"counters": {
+            "tunnels_open": c.tunnels_open.load(Ordering::Relaxed), "granted": 0,
+            "refused": {"greeting": c.refused_greeting.load(Ordering::Relaxed)},
+            "egress_bytes": 0, "ingress_bytes": 0, "names": names.json(),
+        }})
+        .to_string()
+    };
+    let mut line = String::new();
+    // The first line is the start policy, before `ready`.
+    line.clear();
+    if stdin.read_line(&mut line).unwrap_or(0) == 0 {
+        return;
+    }
+    let first: serde_json::Value = match serde_json::from_str(&line) {
+        Ok(v) if line.trim_start().starts_with('{') => v,
+        _ => std::process::exit(2),
+    };
+    names.policy(&first);
+    counts.policies.fetch_add(1, Ordering::Relaxed);
+    writeln!(out, r#"{{"ready":true}}"#).unwrap();
+    out.flush().unwrap();
+    let flood = std::env::args().next().map(|a| a.ends_with("-flood")).unwrap_or(false);
+    if flood {
+        loop {
+            if writeln!(out, r#"{{"ok":true}}"#).and_then(|_| out.flush()).is_err() {
+                return;
+            }
+        }
+    }
+    loop {
+        line.clear();
+        if stdin.read_line(&mut line).unwrap_or(0) == 0 {
+            return; // stdin's end: a shutdown
+        }
+        let msg: serde_json::Value = match serde_json::from_str(line.trim()) {
+            Ok(m) => m,
+            Err(_) => std::process::exit(2),
+        };
+        match msg.get("op").and_then(|o| o.as_str()) {
+            Some("policy") => {
+                counts.policies.fetch_add(1, Ordering::Relaxed);
+                names.policy(&msg);
+                writeln!(out, r#"{{"ok":true}}"#).unwrap();
+            }
+            Some("counters") => {
+                writeln!(out, "{}", counters(&counts, &names)).unwrap();
+            }
+            Some("shutdown") => {
+                writeln!(out, "{}", counters(&counts, &names)).unwrap();
+                out.flush().unwrap();
+                return;
+            }
+            _ => std::process::exit(2),
+        }
+        out.flush().unwrap();
+    }
+}

@@ -1,0 +1,2244 @@
+//! The /v1 front: listeners, auth, routing, ownership, create, commands,
+//! files, network, stop and resume, caps, status, and what the move onto the runner added (the
+//! command list, waits, tails, timeouts, the refusal mappings).
+
+mod common;
+use common::*;
+use serde_json::{json, Value};
+
+fn sb(name: &str, rest: &str) -> String {
+    format!("/v1/sandboxes/{name}{rest}")
+}
+
+fn lines(r: &Resp) -> Vec<Value> {
+    r.lines()
+}
+
+/// The sandbox object of a running guest: the agent's `pong` fields included.
+const RUNNING_KEYS: [&str; 16] = [
+    "created_at",
+    "cwd",
+    "disk_mb",
+    "disk_used_bytes",
+    "expires_at",
+    "last_used_at",
+    "mem_available_bytes",
+    "mem_mb",
+    "name",
+    "persistent",
+    "profile",
+    "snapshot",
+    "status",
+    "task",
+    "vcpus",
+    "work_free_bytes",
+];
+
+/// The sandbox object of a stopped or gone one.
+const KEYS: [&str; 14] = [
+    "created_at",
+    "cwd",
+    "disk_mb",
+    "disk_used_bytes",
+    "expires_at",
+    "last_used_at",
+    "mem_mb",
+    "name",
+    "persistent",
+    "profile",
+    "snapshot",
+    "status",
+    "task",
+    "vcpus",
+];
+
+fn keys(v: &Value) -> Vec<&str> {
+    v.as_object().unwrap().keys().map(String::as_str).collect()
+}
+
+#[tokio::test]
+async fn create_clamps_forces_and_names_from_the_row() {
+    let h = start().await;
+    let body = json!({"profile": "deps-npm", "task": "web", "vcpus": 9, "timeout_ms": 99_999_999, "persistent": false});
+    let r = h.call("assistant", "POST", "/v1/sandboxes", Some(body)).await;
+    assert_eq!(r.status, 201);
+    let o = r.json();
+    assert_eq!(keys(&o), RUNNING_KEYS);
+    assert_eq!(
+        (o["name"].as_str(), o["task"].as_str(), o["status"].as_str()),
+        (Some("sw-assistant-1"), Some("web"), Some("running"))
+    );
+    assert_eq!(
+        (o["profile"].as_str(), o["vcpus"].as_i64(), o["cwd"].as_str()),
+        (Some("deps-npm"), Some(2), Some("/work/sandbox"))
+    );
+    assert_eq!((o["mem_mb"].as_i64(), o["disk_mb"].as_i64()), (Some(1024), Some(2048)));
+    assert_eq!(o["disk_used_bytes"], 183500800, "the runner's figure");
+    assert_eq!(o["work_free_bytes"].as_i64().unwrap() + 183500800, 2048 << 20);
+    assert_eq!(o["mem_available_bytes"], 812851200);
+    assert!(o["expires_at"].as_str().unwrap().ends_with('Z'));
+    assert_eq!(o["snapshot"], Value::Null);
+    let text = String::from_utf8(r.body.to_vec()).unwrap();
+    let tag = h.tag();
+    let session = regex::Regex::new(r"\bs-[0-9]+").unwrap();
+    assert!(
+        !text.contains(&format!("v-{tag}")) && !session.is_match(&text) && !text.contains("host1"),
+        "no runner ids, sessions or runner names reach a client: {text}"
+    );
+    // Every answer says which request it was and what it spent.
+    let id = r.headers["broker-request-id"].to_str().unwrap().to_string();
+    assert_eq!(id.len(), 16);
+    assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
+    let st = r.headers["server-timing"].to_str().unwrap();
+    assert!(st.contains("runner;dur=") && st.contains("boot;dur=") && st.contains("exec;dur="), "{st}");
+
+    let sent = &h.reqs_to("POST", "/v1/vms")[0];
+    let b = sent.json();
+    assert_eq!(
+        b,
+        json!({
+            "id": format!("v-{tag}-1"), "vcpus": 2, "mem_mib": 1024,
+            "disk": {"new_mib": 2048}, "names": ["registry.npmjs.org"], "any_name": false,
+            "deadline_ms": b["deadline_ms"].as_i64().unwrap(),
+        })
+    );
+    assert!(b["deadline_ms"].as_i64().unwrap() - sandbox_broker::now_ms() > 2_690_000, "clamped to timeout_max_ms");
+    // The sandbox's directory, made over `open` as the sandbox user.
+    let mkdir = h.frames_to("exec")[0].body.clone();
+    assert_eq!(mkdir, json!({"argv": ["mkdir", "-p", "/work/sandbox"], "env": {}, "cwd": "/work", "uid": 1000}));
+    // Refused creates never reach the runner.
+    for body in [
+        json!({"tags": {"owner": "bot"}}),
+        json!({"networkPolicy": {"mode": "deny-all"}}),
+        json!({"name": "x"}),
+        json!({"ports": [80]}),
+        json!({"runner": "elsewhere"}),
+    ] {
+        let r = h.call("assistant", "POST", "/v1/sandboxes", Some(body)).await;
+        assert_eq!((r.status, r.code().as_str()), (403, "broker_refused"));
+    }
+    assert_eq!(h.reqs_to("POST", "/v1/vms").len(), 1);
+    // An empty body is a deny-all sandbox with the defaults.
+    let r = h.send("assistant", &Req::new("POST", "/v1/sandboxes")).await;
+    assert_eq!(
+        (r.status, r.json()["profile"].as_str(), r.json()["vcpus"].as_i64()),
+        (201, Some("deny-all"), Some(1))
+    );
+    let sent = h.reqs_to("POST", "/v1/vms")[1].json();
+    assert_eq!((sent["names"].as_array().unwrap().len(), sent["any_name"].clone()), (0, json!(false)));
+    // Sizes over the cap are refused by the cap's word.
+    for (body, word) in [(json!({"mem_mb": 4097}), "mem"), (json!({"disk_mb": 8193}), "disk")] {
+        let r = h.call("chatbot-a", "POST", "/v1/sandboxes", Some(body)).await;
+        assert_eq!((r.status, r.code().as_str()), (403, "broker_quota"));
+        assert_eq!(r.json()["error"]["cap"], word);
+        assert!(r.json()["error"].get("scope").is_none());
+    }
+    let r = h
+        .call("chatbot-a", "POST", "/v1/sandboxes", Some(json!({"mem_mb": 2048, "disk_mb": 8192})))
+        .await;
+    assert_eq!(r.status, 201);
+    let sent = h.reqs_to("POST", "/v1/vms").pop().unwrap().json();
+    assert_eq!((sent["mem_mib"].as_i64(), sent["disk"]["new_mib"].as_i64()), (Some(2048), Some(8192)));
+}
+
+#[tokio::test]
+async fn create_fails_when_the_guest_cannot_boot() {
+    let h = start().await;
+    h.fake.lock().unwrap().boot_fail = true;
+    let r = h
+        .call("assistant", "POST", "/v1/sandboxes", Some(json!({})))
+        .await;
+    assert_eq!((r.status, r.code().as_str()), (502, "broker_upstream"));
+    assert_eq!(
+        (r.json()["error"]["upstream_status"].as_i64(), r.json()["error"]["upstream_code"].as_str()),
+        (Some(502), Some("boot_failed"))
+    );
+    assert_eq!(h.status_of("sw-assistant-1"), "failed");
+    assert!(h.fake.lock().unwrap().vms.is_empty(), "the runner removed everything");
+    // A slow boot: the answer waits for the guest to run.
+    h.fake.lock().unwrap().boot_ms = 300;
+    let t = std::time::Instant::now();
+    let r = h.call("assistant", "POST", "/v1/sandboxes", Some(json!({}))).await;
+    assert_eq!(r.status, 201, "{}", String::from_utf8_lossy(&r.body));
+    assert!(t.elapsed() >= std::time::Duration::from_millis(300));
+    assert_eq!(h.status_of("sw-assistant-2"), "running");
+}
+
+#[tokio::test]
+async fn unix_needs_no_authorization_and_ignores_one() {
+    let h = start().await;
+    assert_eq!(
+        h.send("assistant", &Req::new("GET", "/v1/status")).await.status,
+        200
+    );
+    let mut req = Req::new("GET", "/v1/status");
+    req.headers
+        .push(("authorization", "Bearer whatever".into()));
+    assert_eq!(h.send("assistant", &req).await.status, 200);
+}
+
+#[tokio::test]
+async fn a_listener_never_reaches_another_agents_sandboxes_or_caps() {
+    let h = start().await;
+    let assistant = h.create("assistant", json!({})).await;
+    let chatbot_b = h.create("chatbot-b", json!({})).await;
+    let before = h.reqs().len();
+    for name in [&assistant, &chatbot_b] {
+        for (m, p) in [
+            ("GET", sb(name, "")),
+            ("DELETE", sb(name, "")),
+            ("POST", sb(name, "/stop")),
+            ("POST", sb(name, "/resume")),
+            ("POST", sb(name, "/extend")),
+            ("PUT", sb(name, "/profile")),
+            ("GET", sb(name, "/files?path=x")),
+            ("POST", sb(name, "/commands")),
+            ("GET", sb(name, "/commands")),
+            ("GET", sb(name, "/commands/c-1")),
+        ] {
+            let r = h.call("chatbot-a", m, &p, Some(json!({}))).await;
+            assert_eq!(
+                (r.status, r.code().as_str()),
+                (404, "broker_not_found"),
+                "{m} {p}"
+            );
+        }
+    }
+    assert_eq!(h.reqs().len(), before, "refusals must not reach the runner");
+    let r = h.call("chatbot-a", "GET", "/v1/sandboxes", None).await;
+    assert_eq!(r.json(), json!({"sandboxes": []}));
+    let r = h.call("assistant", "GET", "/v1/sandboxes", None).await;
+    let items = r.json()["sandboxes"].as_array().unwrap().clone();
+    let names: Vec<&str> = items.iter().map(|s| s["name"].as_str().unwrap()).collect();
+    assert_eq!(names, vec![assistant.as_str()]);
+    assert_eq!(keys(&items[0]), RUNNING_KEYS, "a list joins the pong fields too");
+    // The assistant's sandboxes don't count against the bot group; its two agents share one.
+    h.create("assistant", json!({})).await;
+    h.create("chatbot-a", json!({})).await;
+    let r = h
+        .call("chatbot-a", "POST", "/v1/sandboxes", Some(json!({})))
+        .await;
+    assert_eq!(r.code(), "broker_quota", "bot group: 2 running, one each");
+    assert_eq!(
+        (r.json()["error"]["cap"].as_str(), r.json()["error"]["scope"].as_str()),
+        (Some("running"), Some("group"))
+    );
+    h.create("assistant", json!({})).await;
+}
+
+#[tokio::test]
+async fn only_the_v1_routes_exist() {
+    let h = start().await;
+    let name = h.create("assistant", json!({})).await;
+    let before = h.reqs().len();
+    for (m, p) in [
+        ("POST", "/v1/vms".to_string()),
+        ("GET", "/v1/vms".to_string()),
+        ("GET", "/broker/v1/status".to_string()),
+        ("GET", format!("/v1/vms/{}", h.vm_id(&name))),
+        ("POST", sb(&name, "/snapshot")),
+        ("PATCH", sb(&name, "")),
+        ("POST", sb(&name, "/commands/x/y")),
+        ("GET", "/v1".to_string()),
+    ] {
+        let r = h.call("assistant", m, &p, None).await;
+        assert_eq!(
+            (r.status, r.code().as_str()),
+            (404, "broker_not_allowed"),
+            "{m} {p}"
+        );
+    }
+    for p in [
+        "/v1/sandboxes/a%20b",
+        "/v1/sandboxes/..",
+        &sb(&name, "/files?path=%zz"),
+        &sb(&name, "/commands/c.1"),
+    ] {
+        let r = h.call("assistant", "GET", p, None).await;
+        assert_eq!(
+            (r.status, r.code().as_str()),
+            (400, "broker_bad_request"),
+            "{p}"
+        );
+    }
+    assert_eq!(h.reqs().len(), before);
+}
+
+#[tokio::test]
+async fn runner_errors_are_wrapped_never_raw() {
+    let h = start().await;
+    let err = json!({"error": {"code": "internal", "message": "a disk's path, private"}});
+    h.fake.lock().unwrap().fail_next = Some((500, err));
+    let r = h
+        .call("assistant", "POST", "/v1/sandboxes", Some(json!({})))
+        .await;
+    assert_eq!(r.status, 502, "nothing is mirrored any more");
+    assert!(r.headers.get("retry-after").is_none());
+    assert!(r.headers.get("set-cookie").is_none());
+    let e = &r.json()["error"];
+    assert_eq!(
+        (
+            e["code"].as_str(),
+            e["upstream_status"].as_i64(),
+            e["upstream_code"].as_str()
+        ),
+        (Some("broker_upstream"), Some(500), Some("internal"))
+    );
+    assert!(
+        !e["message"].as_str().unwrap().contains("private"),
+        "the runner's own message stays inside"
+    );
+    assert_eq!(h.status_of("sw-assistant-1"), "failed");
+
+    // The host has no room: the runner's limit is a quota, never a 429.
+    h.fake.lock().unwrap().fail_next = Some((429, json!({"error": {"code": "limit", "message": "no slot free"}})));
+    let r = h
+        .call("assistant", "POST", "/v1/sandboxes", Some(json!({})))
+        .await;
+    assert_eq!((r.status, r.code().as_str()), (403, "broker_quota"));
+    assert_eq!(r.json()["error"]["cap"], "capacity");
+
+    let name = h.create("assistant", json!({})).await;
+    h.fake.lock().unwrap().fail_next = Some((502, json!({"error": {"code": "boot_failed"}})));
+    let r = h
+        .call(
+            "assistant",
+            "POST",
+            &sb(&name, "/extend"),
+            Some(json!({"ms": 1000})),
+        )
+        .await;
+    assert_eq!((r.status, r.code().as_str()), (502, "broker_upstream"));
+    assert_eq!(r.json()["error"]["upstream_status"], 502);
+    // A call the runner refuses as badly built is the broker's own fault.
+    h.fake.lock().unwrap().fail_next = Some((400, json!({"error": {"code": "bad_request"}})));
+    let r = h
+        .call(
+            "assistant",
+            "PUT",
+            &sb(&name, "/profile"),
+            Some(json!({"profile": "deny-all"})),
+        )
+        .await;
+    assert_eq!((r.status, r.code().as_str()), (500, "broker_internal"));
+    // An answer that is not the runner's shape either.
+    h.fake.lock().unwrap().fail_next = Some((500, json!({"oops": true})));
+    let r = h
+        .call(
+            "assistant",
+            "PUT",
+            &sb(&name, "/profile"),
+            Some(json!({"profile": "deny-all"})),
+        )
+        .await;
+    assert_eq!((r.status, r.code().as_str()), (502, "broker_upstream"));
+    assert_eq!(r.json()["error"]["upstream_code"], Value::Null);
+}
+
+#[tokio::test]
+async fn commands_stream_in_the_brokers_lines() {
+    let h = start().await;
+    let name = h.create("assistant", json!({"env": {"CI": "1"}})).await;
+    let r = h
+        .call(
+            "assistant",
+            "POST",
+            &sb(&name, "/commands"),
+            Some(json!({"command": "npm", "args": ["ci"], "env": {"EXTRA": "2"}})),
+        )
+        .await;
+    assert_eq!(
+        (r.status, r.headers["content-type"].to_str().unwrap()),
+        (200, "application/x-ndjson")
+    );
+    assert_eq!(
+        lines(&r),
+        vec![
+            json!({"stream": "stderr", "data": "err\n"}),
+            json!({"stream": "stdout", "data": "out\n"}),
+            json!({"exit_code": 3, "duration_ms": lines(&r)[2]["duration_ms"].as_i64().unwrap()}),
+        ]
+    );
+    let ls = lines(&r);
+    assert!(ls[2]["duration_ms"].as_i64().unwrap() < 2000);
+    // Every command is a detached agent command, under its id, with the
+    // create's env under the command's, as the sandbox user in its cwd.
+    let sent = h.frames_to("exec").into_iter().find(|f| f.body["argv"][0] == "npm").unwrap().body;
+    assert_eq!(
+        sent,
+        json!({"argv": ["npm", "ci"], "env": {"CI": "1", "EXTRA": "2"}, "cwd": "/work/sandbox", "uid": 1000, "id": "c-1", "detach": true})
+    );
+    h.until("its watcher", |h| !h.frames_to("wait").is_empty()).await;
+    assert_eq!(h.frames_to("wait")[0].body, json!({"id": "c-1"}), "and it is watched");
+    let cmd = h.call("assistant", "GET", &sb(&name, "/commands/c-1"), None).await;
+    assert_eq!(
+        cmd.json(),
+        json!({
+            "id": "c-1", "status": "finished", "exit_code": 3, "signal": null,
+            "capped": false, "log_full": false, "oom": false,
+            "started_at": cmd.json()["started_at"], "ended_at": cmd.json()["ended_at"],
+        })
+    );
+    h.until("the stream's event", |h| {
+        h.sql::<i64>("SELECT COUNT(*) FROM events WHERE op = 'cmd'") == 1
+    })
+    .await;
+    assert_eq!(
+        h.sql::<i64>("SELECT exit_code FROM events WHERE op = 'cmd'"),
+        3
+    );
+
+    let before = h.frames_to("exec").len();
+    for body in [
+        json!({"command": "curl", "args": ["-H", format!("{}{}{}", "Authorization: Bea", "rer ", "abcdefghijklmnopqrstuvwxyz0123")]}),
+        json!({"command": "env", "env": {"KEY": format!("{}{}", "-----BEGIN RSA PRIV", "ATE KEY-----")}}),
+        json!({"command": "echo", "args": [a_secret()]}),
+        json!({"command": "echo", "args": [old_broker_token()]}),
+    ] {
+        let r = h
+            .call("assistant", "POST", &sb(&name, "/commands"), Some(body))
+            .await;
+        assert_eq!((r.status, r.code().as_str()), (403, "broker_secret"));
+    }
+    let r = h
+        .call(
+            "assistant",
+            "POST",
+            &sb(&name, "/commands"),
+            Some(json!({"command": "x", "wait": true})),
+        )
+        .await;
+    assert_eq!(
+        r.code(),
+        "broker_refused",
+        "Vercel's own fields are unknown here"
+    );
+    assert_eq!(h.frames_to("exec").len(), before);
+    let r = h
+        .call(
+            "assistant",
+            "POST",
+            &sb(&name, "/commands"),
+            Some(json!({"command": "grep", "args": ["-r", "sk-", "."]})),
+        )
+        .await;
+    assert_eq!(r.status, 200, "the words for secrets are not secrets");
+    // sudo runs it as root; a cwd is taken as the guest's.
+    let r = h
+        .call(
+            "assistant",
+            "POST",
+            &sb(&name, "/commands"),
+            Some(json!({"command": "ls", "cwd": "/vercel/sandbox", "sudo": true})),
+        )
+        .await;
+    assert_eq!(r.status, 200);
+    let sent = h.frames_to("exec").pop().unwrap().body;
+    assert_eq!((sent["uid"].as_i64(), sent["cwd"].as_str()), (Some(0), Some("/work/sandbox")));
+}
+
+#[tokio::test]
+async fn the_stream_cap_cuts_and_kills() {
+    let h = start().await;
+    let name = h.create("assistant", json!({})).await;
+    h.fake.lock().unwrap().stdout_bytes = 10_000;
+    let r = h
+        .call(
+            "assistant",
+            "POST",
+            &sb(&name, "/commands"),
+            Some(json!({"command": "yes"})),
+        )
+        .await;
+    let ls = lines(&r);
+    assert!(r.body.len() < 4096 + 200, "{}", r.body.len());
+    assert_eq!(ls.last().unwrap()["error"]["code"], "broker_stream_cap");
+    assert!(ls.iter().all(|l| l.get("exit_code").is_none()));
+    let kill = h.frames_to("cmd_kill");
+    assert_eq!(kill.len(), 1, "the command was killed in the guest");
+    assert_eq!(kill[0].body["signal"], "SIGTERM");
+    assert!(h
+        .metrics()
+        .await
+        .contains("sandbox_broker_stream_truncated_total{agent=\"assistant\",op=\"cmd\"} 1"));
+}
+
+#[tokio::test]
+async fn detached_commands_status_logs_kill_and_notice() {
+    let h = start().await;
+    let name = h.create("assistant", json!({})).await;
+    let r = h
+        .call(
+            "assistant",
+            "POST",
+            &sb(&name, "/commands"),
+            Some(json!({"command": "sleep", "args": ["1"], "detach": true})),
+        )
+        .await;
+    let o = r.json();
+    assert_eq!(
+        (o["status"].as_str(), keys(&o)),
+        (Some("running"), vec!["id", "status"])
+    );
+    let id = o["id"].as_str().unwrap().to_string();
+    assert_eq!(id, "c-1");
+    let r = h.call("assistant", "GET", "/v1/notices?wait=5", None).await;
+    let n = &r.json()["notices"][0];
+    assert_eq!(
+        (n["type"].as_str(), n["action"].as_str()),
+        (Some("done"), Some("cmd_finished"))
+    );
+    assert_eq!(
+        (
+            n["sandbox"].as_str(),
+            n["cmd"].as_str(),
+            n["exit_code"].as_i64()
+        ),
+        (Some(name.as_str()), Some(id.as_str()), Some(0))
+    );
+    let r = h
+        .call(
+            "assistant",
+            "GET",
+            &sb(&name, &format!("/commands/{id}?wait=true")),
+            None,
+        )
+        .await;
+    let c = r.json();
+    assert_eq!((c["id"].as_str(), c["status"].as_str(), c["exit_code"].as_i64()), (Some("c-1"), Some("finished"), Some(0)));
+    let r = h
+        .call(
+            "assistant",
+            "GET",
+            &sb(&name, &format!("/commands/{id}/logs")),
+            None,
+        )
+        .await;
+    let ls = lines(&r);
+    assert_eq!(
+        ls,
+        vec![
+            json!({"stream": "stdout", "data": "detached\n"}),
+            json!({"exit_code": 0, "duration_ms": ls[1]["duration_ms"].as_i64().unwrap()}),
+        ]
+    );
+    let r = h
+        .call(
+            "assistant",
+            "POST",
+            &sb(&name, &format!("/commands/{id}/kill")),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, 204);
+    assert_eq!(h.frames_to("cmd_kill")[0].body, json!({"id": "c-1", "signal": "SIGTERM"}));
+    // A command only exists on its own sandbox.
+    let other = h.create("assistant", json!({})).await;
+    let r = h
+        .call("assistant", "GET", &sb(&other, &format!("/commands/{id}")), None)
+        .await;
+    assert_eq!(r.code(), "broker_not_found");
+    let r = h
+        .call("assistant", "GET", &sb(&name, "/commands/c-99"), None)
+        .await;
+    assert_eq!(r.code(), "broker_not_found");
+}
+
+#[tokio::test]
+async fn the_command_list_waits_and_tails() {
+    let h = std::sync::Arc::new(start().await);
+    let name = h.create("assistant", json!({})).await;
+    // Three commands: one finished, one running (a sleep), one killed.
+    let r = h.call("assistant", "POST", &sb(&name, "/commands"), Some(json!({"command": "echo", "args": ["done"]}))).await;
+    assert_eq!(r.status, 200);
+    let r = h
+        .call(
+            "assistant",
+            "POST",
+            &sb(&name, "/commands"),
+            Some(json!({"command": "sleep", "args": ["infinity"], "detach": true})),
+        )
+        .await;
+    let running = r.json()["id"].as_str().unwrap().to_string();
+    let r = h.call("assistant", "GET", &sb(&name, "/commands"), None).await;
+    let list = r.json()["commands"].as_array().unwrap().clone();
+    assert_eq!(
+        list.iter().map(|c| c["id"].as_str().unwrap()).collect::<Vec<_>>(),
+        vec![running.as_str(), "c-1"],
+        "newest first"
+    );
+    assert_eq!(list[0]["status"], "running");
+    assert_eq!(list[0]["exit_code"], Value::Null);
+    assert_eq!(list[1]["status"], "finished");
+    for c in &list {
+        assert_eq!(
+            keys(c),
+            [
+                "capped", "ended_at", "exit_code", "id", "log_full", "oom", "signal", "started_at", "status"
+            ]
+        );
+    }
+    assert!(list[1]["started_at"].as_str().unwrap().ends_with('Z') && list[1]["started_at"].as_str().unwrap().contains('.'));
+    // `?wait=<s>`: the status at the end of the wait; the command runs on.
+    let r = h
+        .call("assistant", "GET", &sb(&name, &format!("/commands/{running}?wait=1")), None)
+        .await;
+    assert_eq!(r.json()["status"], "running", "a command that runs on, waited on for 1 s");
+    assert_eq!(h.frames_to("wait").len(), 3, "the two watchers' and the wait's");
+    // A wait to the end, then the kill: a signal's exit is 128 + n.
+    let (kill_path, wait_path) = (
+        sb(&name, &format!("/commands/{running}/kill")),
+        sb(&name, &format!("/commands/{running}?wait=true")),
+    );
+    let (k, w) = tokio::join!(
+        h.call("assistant", "POST", &kill_path, None),
+        h.call("assistant", "GET", &wait_path, None)
+    );
+    assert_eq!(k.status, 204);
+    let c = w.json();
+    assert_eq!((c["status"].as_str(), c["exit_code"].as_i64(), c["signal"].as_str()), (Some("finished"), Some(143), Some("SIGTERM")));
+    // `?tail_bytes`: the last bytes of a finished command's log.
+    h.fake.lock().unwrap().programs.insert("yes".into(), Program::Instant {
+        stderr: vec![],
+        stdout: vec![b"0123456789".to_vec(), b"abcdefghij".to_vec()],
+        exit: 0,
+    });
+    let r = h.call("assistant", "POST", &sb(&name, "/commands"), Some(json!({"command": "yes"}))).await;
+    assert_eq!(r.status, 200);
+    let id = h.sql::<String>("SELECT id FROM commands ORDER BY rowid DESC LIMIT 1");
+    let attach = |tail: &'static str| {
+        let (h, name, id) = (h.clone(), name.clone(), id.clone());
+        async move { h.call("assistant", "GET", &sb(&name, &format!("/commands/{id}/logs{tail}")), None).await }
+    };
+    let r = attach("").await;
+    assert_eq!(lines(&r)[0]["data"], "0123456789abcdefghij");
+    let r = attach("?tail_bytes=4").await;
+    assert_eq!(lines(&r)[0]["data"], "ghij");
+    assert_eq!(h.frames_to("attach").pop().unwrap().body, json!({"id": id, "tail": 4}));
+    // A finished command's logs are read again as they were.
+    let r = attach("?tail_bytes=1000").await;
+    assert_eq!(lines(&r)[0]["data"], "0123456789abcdefghij");
+}
+
+#[tokio::test]
+async fn a_commands_timeout_is_kept_and_armed() {
+    let h = start().await;
+    let name = h.create("assistant", json!({})).await;
+    let r = h
+        .call(
+            "assistant",
+            "POST",
+            &sb(&name, "/commands"),
+            Some(json!({"command": "sleep", "args": ["infinity"], "detach": true, "timeout_ms": 300})),
+        )
+        .await;
+    assert_eq!(r.status, 200);
+    let id = r.json()["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        h.sql::<i64>(&format!("SELECT timeout_at - started_ms FROM commands WHERE id = '{id}'")),
+        300,
+        "kept as timeout_at"
+    );
+    h.until("the kill at the timeout", |h| h.frames_to("cmd_kill").len() == 1).await;
+    let r = h.call("assistant", "GET", &sb(&name, &format!("/commands/{id}?wait=true")), None).await;
+    assert_eq!((r.json()["status"].as_str(), r.json()["exit_code"].as_i64(), r.json()["signal"].as_str()), (Some("finished"), Some(137), Some("SIGKILL")));
+    assert!(!h.reqs().is_empty());
+}
+
+#[tokio::test]
+async fn a_character_split_across_frames_is_joined() {
+    let h = start().await;
+    let name = h.create("assistant", json!({})).await;
+    h.fake.lock().unwrap().split_utf8 = true;
+    let r = h
+        .call(
+            "assistant",
+            "POST",
+            &sb(&name, "/commands"),
+            Some(json!({"command": "echo"})),
+        )
+        .await;
+    let ls = lines(&r);
+    assert_eq!(ls[1], json!({"stream": "stdout", "data": "é\n"}), "{ls:?}");
+    // And again over a logs read.
+    let id = h.sql::<String>("SELECT id FROM commands ORDER BY rowid DESC LIMIT 1");
+    let r = h
+        .call("assistant", "GET", &sb(&name, &format!("/commands/{id}/logs")), None)
+        .await;
+    assert_eq!(lines(&r)[1], json!({"stream": "stdout", "data": "é\n"}));
+}
+
+#[tokio::test]
+async fn tighten_only_for_assistant() {
+    let h = start().await;
+    let name = h.create("assistant", json!({"profile": "docs"})).await;
+    let set = |p: &str| json!({"profile": p});
+    let r = h
+        .call("assistant", "PUT", &sb(&name, "/profile"), Some(set("deps-npm")))
+        .await;
+    assert_eq!(
+        (r.status, r.json()["profile"].as_str()),
+        (200, Some("deps-npm"))
+    );
+    assert_eq!(
+        h.on_runner(&name).1,
+        vec!["registry.npmjs.org".to_string()],
+        "the proxy's list is the policy"
+    );
+    let put = h.reqs_to("PUT", "/names")[0].json();
+    assert_eq!(put, json!({"names": ["registry.npmjs.org"], "any_name": false}));
+    for p in ["docs", "open", "deps-e2e"] {
+        let r = h
+            .call("assistant", "PUT", &sb(&name, "/profile"), Some(set(p)))
+            .await;
+        assert_eq!((r.status, r.code().as_str()), (403, "broker_widen"), "{p}");
+    }
+    let r = h
+        .call(
+            "assistant",
+            "PUT",
+            &sb(&name, "/profile"),
+            Some(json!({"mode": "deny-all"})),
+        )
+        .await;
+    assert_eq!(r.code(), "broker_bad_request");
+    let r = h
+        .call("assistant", "PUT", &sb(&name, "/profile"), Some(set("wide")))
+        .await;
+    assert_eq!(r.code(), "broker_unknown_profile");
+    let r = h
+        .call("assistant", "PUT", &sb(&name, "/profile"), Some(set("deny-all")))
+        .await;
+    assert_eq!(r.json()["profile"], "deny-all");
+    assert_eq!(h.on_runner(&name).1, Vec::<String>::new());
+    let r = h
+        .call("assistant", "PUT", &sb(&name, "/profile"), Some(set("deps-npm")))
+        .await;
+    assert_eq!(r.code(), "broker_widen");
+}
+
+#[tokio::test]
+async fn own_profiles_for_the_bot() {
+    let h = start_with(|s| s.replace(
+        "profiles.deps-py = { allow = [\"pypi.org\", \"files.pythonhosted.org\"] }",
+        "profiles.deps-py = { allow = [\"pypi.org\", \"files.pythonhosted.org\"] }\nprofiles.open = { mode = \"allow-all\" }",
+    ))
+    .await;
+    let name = h.create("chatbot-a", json!({"profile": "github"})).await;
+    for p in [
+        "deny-all",
+        "deps-rust",
+        "github",
+        "deps-py",
+        "deny-all",
+        "github",
+    ] {
+        let r = h
+            .call(
+                "chatbot-a",
+                "PUT",
+                &sb(&name, "/profile"),
+                Some(json!({"profile": p})),
+            )
+            .await;
+        assert_eq!((r.status, r.json()["profile"].as_str()), (200, Some(p)));
+    }
+    let r = h
+        .call(
+            "chatbot-a",
+            "PUT",
+            &sb(&name, "/profile"),
+            Some(json!({"profile": "open"})),
+        )
+        .await;
+    assert_eq!(r.code(), "broker_widen", "never allow-all");
+    let r = h
+        .call(
+            "chatbot-a",
+            "PUT",
+            &sb(&name, "/profile"),
+            Some(json!({"profile": "docs"})),
+        )
+        .await;
+    assert_eq!(r.code(), "broker_unknown_profile");
+}
+
+#[tokio::test]
+async fn files_round_trip_and_rules() {
+    let h = start().await;
+    let open = h.create("assistant", json!({"profile": "open"})).await;
+    let up = targz(&[("package.json", &b"{}\n"[..])]);
+    let put = |name: &str, q: &str| sb(name, &format!("/files{q}"));
+    let r = h
+        .send("assistant", &Req::new("PUT", &put(&open, "")).gzip(up.clone()))
+        .await;
+    assert_eq!((r.status, r.code().as_str()), (403, "broker_refused"));
+
+    let name = h.create("assistant", json!({"profile": "deps-npm"})).await;
+    let aws = format!("{}{}", "aws=AK", "IAIOSFODNN7EXAMPLE\n");
+    let r = h
+        .send(
+            "assistant",
+            &Req::new("PUT", &put(&name, "")).gzip(targz(&[("x", aws.as_bytes())])),
+        )
+        .await;
+    assert_eq!((r.status, r.code().as_str()), (403, "broker_secret"));
+    let r = h
+        .send(
+            "assistant",
+            &Req::new("PUT", &put(&name, "")).gzip(vec![7u8; 70_000]),
+        )
+        .await;
+    assert_eq!((r.status, r.code().as_str()), (413, "broker_too_large"));
+    assert!(h.frames_to("files_put").is_empty());
+
+    // The sandbox's own cwd by default; a percent-encoded one when given
+    // (the old `/vercel` paths are the guest's `/work`).
+    let r = h
+        .send("assistant", &Req::new("PUT", &put(&name, "")).gzip(up.clone()))
+        .await;
+    assert_eq!(r.status, 204, "{}", String::from_utf8_lossy(&r.body));
+    let sent = h.frames_to("files_put")[0].body.clone();
+    assert_eq!(sent, json!({"path": "/work/sandbox", "format": "tar.gz", "size": up.len()}));
+    assert_eq!(h.frames_to("data").len(), 1, "the tar, in data frames");
+    let r = h
+        .send(
+            "assistant",
+            &Req::new("PUT", &put(&name, "?cwd=%2Fvercel%2Fweb")).gzip(up.clone()),
+        )
+        .await;
+    assert_eq!(r.status, 204);
+    assert_eq!(h.frames_to("files_put")[1].body["path"], "/work/web");
+
+    let r = h
+        .call("assistant", "GET", &put(&name, "?path=package.json"), None)
+        .await;
+    assert_eq!(
+        (
+            r.status,
+            r.headers["content-type"].to_str().unwrap(),
+            &r.body[..]
+        ),
+        (200, "application/octet-stream", &b"{}\n"[..])
+    );
+    assert_eq!(h.frames_to("files_get").pop().unwrap().body, json!({"path": "/work/sandbox/package.json"}));
+    let r = h
+        .call(
+            "assistant",
+            "GET",
+            &put(&name, "?path=web%2Fpackage.json&cwd=%2Fvercel"),
+            None,
+        )
+        .await;
+    assert_eq!(&r.body[..], b"{}\n");
+    assert_eq!(h.frames_to("files_get").pop().unwrap().body, json!({"path": "/work/web/package.json"}));
+    let r = h
+        .call("assistant", "GET", &put(&name, "?path=missing.txt"), None)
+        .await;
+    assert_eq!((r.status, r.code().as_str()), (404, "broker_no_such_file"));
+    let r = h.call("assistant", "GET", &put(&name, ""), None).await;
+    assert_eq!(r.code(), "broker_bad_request", "path is required");
+    // Past the byte cap a read breaks rather than looking whole.
+    {
+        let mut f = h.fake.lock().unwrap();
+        let id = h.vm_id(&name);
+        f.vms.get_mut(&id).unwrap().ws.files.insert("/work/sandbox/big".into(), vec![b'f'; 10_000]);
+    }
+    let big_path = put(&name, "?path=big");
+    let big = Req::new("GET", &big_path);
+    assert!(h.try_send("assistant", &big).await.is_err());
+
+    let h2 = start_with(|s| {
+        s.replace(
+            "upload_max_bytes = 65536",
+            "upload_max_bytes = 65536\nupload_unpacked_max_bytes = 100000",
+        )
+    })
+    .await;
+    let n2 = h2.create("assistant", json!({})).await;
+    let bomb = targz(&[("zeros", &vec![0u8; 600_000][..])]);
+    let r = h2
+        .send("assistant", &Req::new("PUT", &sb(&n2, "/files")).gzip(bomb))
+        .await;
+    assert_eq!(
+        (r.status, r.code().as_str()),
+        (413, "broker_too_large"),
+        "decompressed cap"
+    );
+}
+
+#[tokio::test]
+async fn the_agents_refusals_of_files() {
+    let h = start().await;
+    let name = h.create("assistant", json!({"profile": "deps-npm"})).await;
+    let vm = h.vm_id(&name);
+    let path = |p: &str| sb(&name, &format!("/files?path={p}"));
+    // A directory is not a file; nor is a symlink (the agent's words).
+    {
+        let mut f = h.fake.lock().unwrap();
+        let ws = &mut f.vms.get_mut(&vm).unwrap().ws;
+        ws.dirs.insert("/work/sandbox/dir".into());
+        ws.symlinks.insert("/work/sandbox/link".into());
+    }
+    let r = h.call("assistant", "GET", &path("dir"), None).await;
+    assert_eq!((r.status, r.code().as_str(), r.json()["error"]["reason"].as_str()), (409, "broker_not_a_file", Some("not_a_file")));
+    let r = h.call("assistant", "GET", &path("link"), None).await;
+    assert_eq!((r.status, r.code().as_str(), r.json()["error"]["reason"].as_str()), (409, "broker_not_a_file", Some("symlink")));
+    // A full disk.
+    h.fake.lock().unwrap().disk_full = true;
+    let r = h
+        .send("assistant", &Req::new("PUT", &sb(&name, "/files")).gzip(targz(&[("x", &b"x"[..])])))
+        .await;
+    assert_eq!((r.status, r.code().as_str()), (507, "broker_disk_full"));
+    // An upload the agent refuses whole.
+    // (The tar crate will not write `..` itself: the name goes in raw.)
+    let mut ar = tar::Builder::new(Vec::new());
+    let mut hdr = tar::Header::new_gnu();
+    hdr.as_old_mut().name[..9].copy_from_slice(b"../escape");
+    hdr.set_size(0);
+    hdr.set_mode(0o644);
+    hdr.set_cksum();
+    ar.append(&hdr, &b""[..]).unwrap();
+    let bytes = ar.into_inner().unwrap();
+    let gz = flate2::read::GzEncoder::new(&bytes[..], flate2::Compression::fast());
+    let mut gz = gz;
+    use std::io::Read;
+    let mut body = vec![];
+    gz.read_to_end(&mut body).unwrap();
+    let r = h.send("assistant", &Req::new("PUT", &sb(&name, "/files")).gzip(body)).await;
+    assert_eq!((r.status, r.code().as_str(), r.json()["error"]["reason"].as_str()), (403, "broker_refused", Some("escape")));
+}
+
+#[tokio::test]
+async fn stop_then_not_running_and_non_persistent_deleted() {
+    let h = start().await;
+    let name = h.create("assistant", json!({})).await;
+    let r = h.stop("assistant", &name).await;
+    assert_eq!(
+        (r.json()["status"].as_str(), r.json()["expires_at"].clone()),
+        (Some("stopped"), Value::Null)
+    );
+    let usage = json!({"active_cpu_ms": 1433, "duration_ms": 7498, "ingress_bytes": 12360, "egress_bytes": 7555});
+    assert_eq!(
+        r.json()["usage"],
+        usage,
+        "the stopped session's usage, from the runner's stop answer"
+    );
+    assert_eq!(
+        h.sql::<i64>("SELECT cpu_ms FROM usage WHERE agent = 'assistant'"),
+        1433
+    );
+    h.until("the delete after stop", |h| h.status_of(&name) == "deleted")
+        .await;
+    assert!(!h.fake.lock().unwrap().vms.contains_key(&h.vm_id(&name)));
+    let r = h.call("assistant", "GET", &sb(&name, ""), None).await;
+    assert_eq!(r.code(), "broker_not_found");
+
+    let kept = h.create("assistant", json!({"persistent": true})).await;
+    h.stop("assistant", &kept).await;
+    for (m, p, b) in [
+        (
+            "POST",
+            sb(&kept, "/commands"),
+            Some(json!({"command": "ls"})),
+        ),
+        (
+            "PUT",
+            sb(&kept, "/profile"),
+            Some(json!({"profile": "deny-all"})),
+        ),
+        ("POST", sb(&kept, "/extend"), Some(json!({"ms": 1000}))),
+        ("GET", sb(&kept, "/files?path=x"), None),
+        ("GET", sb(&kept, "/files?path=x"), None),
+    ] {
+        let r = h.call("assistant", m, &p, b).await;
+        assert_eq!(
+            (r.status, r.code().as_str()),
+            (409, "broker_not_running"),
+            "{m} {p}"
+        );
+    }
+    // Its commands can still be listed and read from the table.
+    let r = h.call("assistant", "GET", &sb(&kept, "/commands"), None).await;
+    assert_eq!((r.status, r.json()), (200, json!({"commands": []})));
+    let r = h.call("assistant", "GET", &sb(&kept, "/commands/c-1"), None).await;
+    assert_eq!(r.code(), "broker_not_found");
+    let r = h.stop("assistant", &kept).await;
+    assert_eq!(r.json()["status"], "stopped", "stopping twice is a no-op");
+    let none = json!({"active_cpu_ms": null, "duration_ms": null, "ingress_bytes": null, "egress_bytes": null});
+    assert_eq!(
+        r.json()["usage"],
+        none,
+        "null fields when nothing was stopped"
+    );
+}
+
+#[tokio::test]
+async fn a_stopped_persistent_sandbox_shows_its_kept_workspace() {
+    let h = start().await;
+    let name = h.create("chatbot-a", json!({"persistent": true, "profile": "github", "task": "repo-x", "snapshot_expiry_ms": 999_999_999_999u64})).await;
+    assert_eq!(
+        h.sql::<i64>("SELECT snapshot_expiry_ms FROM sandboxes"),
+        604_800_000,
+        "clamped to 7 days"
+    );
+    let r = h.stop("chatbot-a", &name).await;
+    let o = r.json();
+    assert_eq!(
+        (
+            o["status"].as_str(),
+            o["task"].as_str(),
+            o["profile"].as_str()
+        ),
+        (Some("stopped"), Some("repo-x"), Some("github"))
+    );
+    let mut with_usage = KEYS.to_vec();
+    with_usage.push("usage");
+    with_usage.sort();
+    assert_eq!(keys(&o), with_usage, "the sandbox object, plus the stopped session's usage");
+    assert_eq!(keys(&o["snapshot"]), ["expires_at", "size_bytes"]);
+    assert_eq!(o["snapshot"]["size_bytes"], 183500800, "the runner's disk_used_bytes");
+    assert_eq!(o["disk_used_bytes"], 183500800);
+    let expires = h.sql::<i64>("SELECT snapshot_expires FROM sandboxes");
+    assert!(expires - sandbox_broker::now_ms() > 604_700_000, "the stop's time plus the expiry");
+    assert_eq!(h.status_of(&name), "stopped", "persistent: kept");
+    let vm = h.vm_id(&name);
+    assert_eq!(h.fake.lock().unwrap().vms[&vm].state, "stopped", "its workspace stays on the runner");
+    // The guest's disk is grown at a resume with `disk_mb`.
+    let r = h
+        .call(
+            "chatbot-a",
+            "POST",
+            &sb(&name, "/resume"),
+            Some(json!({"disk_mb": 4096})),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let disk = h.reqs_to("POST", "/disk")[0].json();
+    assert_eq!(disk, json!({"new_mib": 4096}));
+    let start = h.reqs_to("POST", "/start")[0].json();
+    assert_eq!((start["vcpus"].as_i64(), start["mem_mib"].as_i64(), start["names"].clone()), (Some(1), Some(1024), json!(["github.com"])));
+    assert_eq!(r.json()["disk_mb"], 4096);
+    assert_eq!(r.json()["disk_used_bytes"], 183500800);
+    // Grow only; over the cap is a quota.
+    h.stop("chatbot-a", &name).await;
+    let r = h
+        .call(
+            "chatbot-a",
+            "POST",
+            &sb(&name, "/resume"),
+            Some(json!({"disk_mb": 1024})),
+        )
+        .await;
+    assert_eq!(r.code(), "broker_bad_request");
+    let r = h
+        .call(
+            "chatbot-a",
+            "POST",
+            &sb(&name, "/resume"),
+            Some(json!({"disk_mb": 99999})),
+        )
+        .await;
+    assert_eq!((r.status, r.code().as_str(), r.json()["error"]["cap"].as_str()), (403, "broker_quota", Some("disk")));
+    assert!(h.reqs_to("POST", "/disk").len() == 1);
+}
+
+#[tokio::test]
+async fn resume_applies_the_profile_with_the_new_session() {
+    let h = start().await;
+    let name = h
+        .create(
+            "chatbot-a",
+            json!({"profile": "github", "persistent": true}),
+        )
+        .await;
+    let old = h.sid(&name);
+    h.stop("chatbot-a", &name).await;
+    let r = h
+        .call("chatbot-a", "POST", &sb(&name, "/resume"), None)
+        .await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(
+        (r.json()["status"].as_str(), r.json()["snapshot"].clone()),
+        (Some("running"), Value::Null)
+    );
+    assert_eq!(keys(&r.json()), RUNNING_KEYS);
+    let new = h.sid(&name);
+    assert_ne!(new, old);
+    assert_eq!(h.on_runner(&name).1, vec!["github.com".to_string()]);
+    assert_eq!(h.reqs_to("POST", "/start").len(), 1, "booted once, with the names");
+
+    let plain = h.create("chatbot-b", json!({})).await;
+    let r = h
+        .call("chatbot-b", "POST", &sb(&plain, "/stop"), None)
+        .await;
+    assert_eq!(r.status, 200);
+    let r = h
+        .call("chatbot-b", "POST", &sb(&plain, "/resume"), None)
+        .await;
+    assert!(
+        r.code() == "broker_refused" || r.code() == "broker_not_found",
+        "{}",
+        r.code()
+    );
+}
+
+#[tokio::test]
+async fn extend_is_clamped_and_moves_expiry() {
+    let h = start().await;
+    let name = h.create("chatbot-a", json!({"timeout_ms": 60_000})).await;
+    let before = h
+        .call("chatbot-a", "GET", &sb(&name, ""), None)
+        .await
+        .json()["expires_at"]
+        .clone();
+    let was = h.sql::<i64>("SELECT expires_ms FROM sandboxes");
+    let r = h
+        .call(
+            "chatbot-a",
+            "POST",
+            &sb(&name, "/extend"),
+            Some(json!({"ms": 999_999})),
+        )
+        .await;
+    assert_eq!(r.status, 200);
+    let sent = h.reqs_to("POST", "/deadline")[0].json()["deadline_ms"].as_i64().unwrap();
+    assert_eq!(sent - was, 60_000, "clamped to extend_max_ms");
+    assert_eq!(h.sql::<i64>("SELECT expires_ms FROM sandboxes"), sent, "the runner's deadline is the table's");
+    assert_ne!(r.json()["expires_at"], before);
+    let r = h
+        .call(
+            "chatbot-a",
+            "POST",
+            &sb(&name, "/extend"),
+            Some(json!({"ms": 0})),
+        )
+        .await;
+    assert_eq!(r.code(), "broker_bad_request");
+}
+
+#[tokio::test]
+async fn extends_never_take_a_session_past_its_maximum_lifetime() {
+    // The bot here: timeout_max_ms 600000, extend_max_ms 60000.
+    let h = start().await;
+    let name = h
+        .create(
+            "chatbot-a",
+            json!({"timeout_ms": 60_000, "persistent": true}),
+        )
+        .await;
+    async fn extend(h: &H, name: &str, ms: u64) -> Resp {
+        let agent = name.rsplit_once('-').unwrap().0.trim_start_matches("sw-");
+        let path = sb(name, "/extend");
+        h.call(agent, "POST", &path, Some(json!({"ms": ms}))).await
+    }
+    // 60 s at create and nine extends of 60 s: the 10 minutes allowed.
+    for _ in 0..9 {
+        assert_eq!(extend(&h, &name, 60_000).await.status, 200);
+    }
+    let r = extend(&h, &name, 60_000).await;
+    assert_eq!((r.status, r.code().as_str()), (403, "broker_quota"));
+    assert_eq!(r.json()["error"]["cap"], "lifetime");
+    let msg = r.json()["error"]["message"].as_str().unwrap().to_string();
+    assert!(
+        msg.contains("maximum lifetime") && msg.contains("resume"),
+        "{msg}"
+    );
+    assert_eq!(
+        h.reqs_to("POST", "/deadline").len(),
+        9,
+        "refused before the runner"
+    );
+
+    // An extend is clamped to the room left.
+    let other = h.create("chatbot-b", json!({"timeout_ms": 590_000})).await;
+    assert_eq!(extend(&h, &other, 60_000).await.status, 200);
+    assert_eq!(
+        h.reqs_to("POST", "/deadline").pop().unwrap().json()["deadline_ms"].as_i64().unwrap()
+            - h.sql::<i64>(&format!("SELECT started_ms FROM sandboxes WHERE name = '{other}'")),
+        600_000,
+        "to the session's maximum"
+    );
+    assert_eq!(extend(&h, &other, 1).await.code(), "broker_quota");
+
+    // A resume starts a new session, and with it a new lifetime.
+    h.stop("chatbot-a", &name).await;
+    let r = h
+        .call("chatbot-a", "POST", &sb(&name, "/resume"), None)
+        .await;
+    assert_eq!(r.status, 200);
+    assert_eq!(extend(&h, &name, 60_000).await.status, 200);
+
+    // A session from before the broker recorded its start is read first: one
+    // GET of its guest more than an extend makes (its answer reads one).
+    let vm = h.vm_id(&name);
+    let gets = |h: &H| h.reqs_with(&format!("GET /v1/vms/{vm}? ")).len();
+    let before = gets(&h);
+    assert_eq!(extend(&h, &name, 60_000).await.status, 200);
+    let each = gets(&h) - before;
+    h.db()
+        .execute("UPDATE sandboxes SET started_ms = NULL", [])
+        .unwrap();
+    let before = gets(&h);
+    assert_eq!(extend(&h, &name, 60_000).await.status, 200);
+    assert_eq!(gets(&h), before + each + 1);
+    assert!(h
+        .sql::<Option<i64>>(&format!(
+            "SELECT started_ms FROM sandboxes WHERE name = '{name}'"
+        ))
+        .is_some());
+}
+
+#[tokio::test]
+async fn a_widen_finishes_after_the_client_hangs_up() {
+    let h = start_with(|s| s.replace("idle_secs = 600", "idle_secs = 99999")).await;
+    let name = h.create("chatbot-a", json!({})).await;
+    // The runner changes at once but answers 500 ms later; the client hangs
+    // up as soon as the change has reached it.
+    h.fake.lock().unwrap().delay = vec![("/names".into(), 500)];
+    h.hang_up(
+        "chatbot-a",
+        "PUT",
+        &sb(&name, "/profile"),
+        Some(json!({"profile": "github"})),
+        |h| !h.reqs_to("PUT", "/names").is_empty(),
+    )
+    .await;
+    assert_eq!(h.on_runner(&name).1, vec!["github.com".to_string()], "the runner has already changed");
+    h.until("the table to catch up", |h| {
+        h.sql::<String>("SELECT profile FROM sandboxes") == "github"
+    })
+    .await;
+    assert!(
+        h.sql::<Option<i64>>("SELECT net_since FROM sandboxes")
+            .is_some(),
+        "the network clock runs"
+    );
+    h.sweep(15 * 60 + 30).await; // past the limit, not on it: the sweep's clock is read a moment after the stamps
+    let ns = h.notices("chatbot-a").await;
+    assert_eq!(
+        (ns.len(), ns[0]["action"].as_str()),
+        (1, Some("cut_network"))
+    );
+    assert_eq!(h.on_runner(&name).1, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_create_whose_client_hung_up_is_deleted() {
+    let h = start().await;
+    // The runner makes the guest at once but answers 500 ms later; the
+    // client hangs up in between, so it never hears the name.
+    h.fake.lock().unwrap().delay = vec![("POST /v1/vms".into(), 500)];
+    h.hang_up(
+        "chatbot-a",
+        "POST",
+        "/v1/sandboxes",
+        Some(json!({"persistent": true})),
+        |h| !h.reqs_to("POST", "/v1/vms").is_empty(),
+    )
+    .await;
+    let vm = format!("v-{}-1", h.tag());
+    assert!(
+        h.fake.lock().unwrap().vms.contains_key(&vm),
+        "the runner has already made it"
+    );
+    h.until("the create to be undone", |h| {
+        h.status_of("sw-chatbot-a-1") == "deleted"
+    })
+    .await;
+    assert!(
+        !h.fake.lock().unwrap().vms.contains_key(&vm),
+        "gone from the runner, its usage ledgered first"
+    );
+    assert_eq!(h.reqs_to("POST", "/stop").len(), 1);
+    let undone = "sandbox_broker_creates_undone_total{agent=\"chatbot-a\"} 1";
+    let m = h.metrics().await;
+    assert!(m.contains(undone));
+    assert!(m.contains("sandbox_broker_guest_ends_total{reason=\"create_undone\"} 1"), "{m}");
+    assert_eq!(
+        h.sql::<i64>("SELECT COUNT(*) FROM events WHERE op = 'create_undone'"),
+        1
+    );
+    // It holds no slot, and a client that waits gets its sandbox as before.
+    h.fake.lock().unwrap().delay.clear();
+    let r = h.call("chatbot-a", "GET", "/v1/sandboxes", None).await;
+    assert_eq!(r.json()["sandboxes"], json!([]));
+    let name = h.create("chatbot-a", json!({"persistent": true})).await;
+    assert_eq!(h.status_of(&name), "running");
+    assert_eq!(
+        h.sql::<i64>("SELECT COUNT(*) FROM events WHERE op = 'create_undone'"),
+        1
+    );
+}
+
+#[tokio::test]
+async fn profile_changes_on_one_sandbox_take_turns() {
+    let h = std::sync::Arc::new(start().await);
+    let name = h.create("chatbot-a", json!({})).await;
+    // The github change is slow to answer; the second change starts meanwhile.
+    h.fake.lock().unwrap().delay = vec![("github.com".into(), 500)];
+    let (h2, n2) = (h.clone(), name.clone());
+    let slow = tokio::spawn(async move {
+        let p = sb(&n2, "/profile");
+        h2.call("chatbot-a", "PUT", &p, Some(json!({"profile": "github"})))
+            .await
+    });
+    h.until("the slow change to reach the runner", |h| {
+        !h.reqs_to("PUT", "/names").is_empty()
+    })
+    .await;
+    let r = h
+        .call(
+            "chatbot-a",
+            "PUT",
+            &sb(&name, "/profile"),
+            Some(json!({"profile": "deps-rust"})),
+        )
+        .await;
+    assert_eq!(r.status, 200);
+    assert_eq!(slow.await.unwrap().status, 200);
+    assert_eq!(
+        h.on_runner(&name).1,
+        vec!["index.crates.io".to_string(), "static.crates.io".to_string()]
+    );
+    assert_eq!(
+        h.sql::<String>("SELECT profile FROM sandboxes"),
+        "deps-rust",
+        "the table says what the runner has"
+    );
+}
+
+#[tokio::test]
+async fn a_resume_finishes_after_the_client_hangs_up() {
+    let h = start().await;
+    let name = h
+        .create(
+            "chatbot-a",
+            json!({"persistent": true, "profile": "github"}),
+        )
+        .await;
+    h.stop("chatbot-a", &name).await;
+    h.fake.lock().unwrap().delay = vec![("/start".into(), 500)];
+    h.hang_up("chatbot-a", "POST", &sb(&name, "/resume"), None, |h| {
+        !h.reqs_to("POST", "/start").is_empty()
+    })
+    .await;
+    assert_eq!(
+        h.on_runner(&name).0,
+        "running",
+        "the runner has already booted it"
+    );
+    h.until("the table to catch up", |h| h.status_of(&name) == "running")
+        .await;
+    let (state, _names, _) = h.on_runner(&name);
+    assert_eq!(state, "running");
+    let r = h.stop("chatbot-a", &name).await;
+    assert_eq!(r.json()["usage"]["active_cpu_ms"], 1433, "ledgered");
+    // No resume slot was left behind: the bot group's two places are free.
+    h.create("chatbot-a", json!({})).await;
+    h.create("chatbot-b", json!({})).await;
+}
+
+#[tokio::test]
+async fn caps_are_checked_at_create_resume_and_cmd() {
+    let h = start_with(|s| s.replace("cpu_ms_day = 1800000", "cpu_ms_day = 1000")).await;
+    let kept = h.create("chatbot-a", json!({"persistent": true})).await;
+    let running = h.create("chatbot-b", json!({})).await;
+    h.stop("chatbot-a", &kept).await;
+    for (agent, m, p, b) in [
+        (
+            "chatbot-b",
+            "POST",
+            "/v1/sandboxes".to_string(),
+            Some(json!({})),
+        ),
+        ("chatbot-a", "POST", sb(&kept, "/resume"), None),
+        (
+            "chatbot-b",
+            "POST",
+            sb(&running, "/commands"),
+            Some(json!({"command": "ls"})),
+        ),
+    ] {
+        let r = h.call(agent, m, &p, b).await;
+        assert_eq!(
+            (r.status, r.code().as_str()),
+            (403, "broker_quota"),
+            "{m} {p}"
+        );
+        assert_eq!((r.json()["error"]["cap"].as_str(), r.json()["error"]["scope"].as_str()), (Some("cpu_day"), Some("group")));
+    }
+    h.sweep(0).await;
+    assert!(h.notices("chatbot-b").await.is_empty(), "no mid-run stop");
+    assert_eq!(h.status_of(&running), "running");
+    h.create("assistant", json!({})).await;
+
+    // The host's room is the runner's: its limit is `capacity`.
+    let h = start().await;
+    h.fake.lock().unwrap().limits.slots = 1;
+    h.create("assistant", json!({})).await;
+    let r = h
+        .call("chatbot-a", "POST", "/v1/sandboxes", Some(json!({})))
+        .await;
+    assert_eq!((r.status, r.code().as_str(), r.json()["error"]["cap"].as_str()), (403, "broker_quota", Some("capacity")));
+
+    // The agent's workspaces: running or kept, `workspaces_max` (2 here,
+    // under the assistant's running cap of 3): a kept one counts as a running one does.
+    let h = start_with(|s| s.replace("max_persistent = 2\n", "max_persistent = 2\nworkspaces_max = 2\n")).await;
+    let kept = h.create("assistant", json!({"persistent": true})).await;
+    h.stop("assistant", &kept).await;
+    h.create("assistant", json!({})).await;
+    let r = h
+        .call("assistant", "POST", "/v1/sandboxes", Some(json!({})))
+        .await;
+    assert_eq!((r.code().as_str(), r.json()["error"]["cap"].as_str(), r.json()["error"]["scope"].as_str()), ("broker_quota", Some("workspaces"), Some("agent")));
+    // A deleted one frees its place.
+    assert_eq!(h.call("assistant", "DELETE", &sb(&kept, ""), None).await.status, 204);
+    h.create("assistant", json!({})).await;
+}
+
+#[tokio::test]
+async fn persistence_allowance() {
+    let h = start().await;
+    for _ in 0..2 {
+        h.create("assistant", json!({"persistent": true})).await;
+    }
+    let r = h
+        .call(
+            "assistant",
+            "POST",
+            "/v1/sandboxes",
+            Some(json!({"persistent": true})),
+        )
+        .await;
+    assert_eq!(r.code(), "broker_quota", "assistant's max_persistent is 2 here");
+    assert_eq!((r.json()["error"]["cap"].as_str(), r.json()["error"]["scope"].as_str()), (Some("persistent"), Some("agent")));
+    let r = h
+        .call(
+            "assistant",
+            "POST",
+            "/v1/sandboxes",
+            Some(json!({"persistent": true, "env": {"A": "b"}})),
+        )
+        .await;
+    assert_eq!(r.code(), "broker_refused");
+}
+
+#[tokio::test]
+async fn delete_stops_first() {
+    let h = start().await;
+    let name = h.create("chatbot-a", json!({"persistent": true})).await;
+    h.stop("chatbot-a", &name).await;
+    h.call("chatbot-a", "POST", &sb(&name, "/resume"), None)
+        .await;
+    let vm = h.vm_id(&name);
+    let mark = h.reqs().len();
+    let r = h.call("chatbot-a", "DELETE", &sb(&name, ""), None).await;
+    assert_eq!((r.status, r.body.len()), (204, 0));
+    let calls: Vec<String> = h
+        .reqs()
+        .iter()
+        .skip(mark)
+        .map(|r| format!("{} {}", r.method, r.path))
+        .collect();
+    assert_eq!(
+        calls,
+        vec![
+            format!("POST /v1/vms/{vm}/stop"),
+            format!("DELETE /v1/vms/{vm}"),
+        ],
+        "stopped and ledgered, then deleted"
+    );
+    assert_eq!(
+        h.sql::<i64>("SELECT COALESCE(SUM(cpu_ms), 0) FROM usage WHERE agent = 'chatbot-a'"),
+        2 * 1433
+    );
+    assert_eq!(h.status_of(&name), "deleted");
+    let r = h.call("chatbot-a", "GET", &sb(&name, ""), None).await;
+    assert_eq!(r.code(), "broker_not_found");
+}
+
+#[tokio::test]
+async fn create_from_another_sandbox_is_owned_and_no_wider() {
+    let h = start().await;
+    let src = h
+        .create(
+            "chatbot-a",
+            json!({"profile": "github", "persistent": true, "disk_mb": 4096}),
+        )
+        .await;
+    // A running source has a workspace in use: stopped first.
+    let from = |p: &str, n: &str| json!({"profile": p, "source": {"from": n}});
+    let r = h
+        .call(
+            "chatbot-a",
+            "POST",
+            "/v1/sandboxes",
+            Some(from("deps-rust", &src)),
+        )
+        .await;
+    assert_eq!(r.code(), "broker_refused");
+    h.stop("chatbot-a", &src).await;
+    let src_vm = h.vm_id(&src);
+    let r = h
+        .call(
+            "chatbot-b",
+            "POST",
+            "/v1/sandboxes",
+            Some(from("github", &src)),
+        )
+        .await;
+    assert_eq!(r.code(), "broker_not_owner", "another agent's sandbox");
+    let r = h
+        .call(
+            "chatbot-a",
+            "POST",
+            "/v1/sandboxes",
+            Some(from("github", "sw-chatbot-a-99")),
+        )
+        .await;
+    assert_eq!(r.code(), "broker_not_owner", "no such sandbox");
+    let copy = h.create("chatbot-a", from("deps-rust", &src)).await;
+    let sent = h.reqs_to("POST", "/v1/vms").pop().unwrap().json();
+    assert_eq!(sent["disk"], json!({"copy_of": src_vm}), "a copy of its workspace");
+    let r = h.call("chatbot-a", "GET", &sb(&copy, ""), None).await;
+    assert_eq!(r.json()["disk_mb"], 4096, "the source's size, not the default");
+
+    let csrc = h
+        .create("assistant", json!({"profile": "deps-npm", "persistent": true}))
+        .await;
+    h.stop("assistant", &csrc).await;
+    let r = h
+        .call(
+            "assistant",
+            "POST",
+            "/v1/sandboxes",
+            Some(from("deps-e2e", &csrc)),
+        )
+        .await;
+    assert_eq!(
+        r.code(),
+        "broker_widen",
+        "tighten-only: no wider than the source"
+    );
+    h.create("assistant", from("deny-all", &csrc)).await;
+}
+
+#[tokio::test]
+async fn a_git_source_is_cloned_in_the_guest() {
+    let h = start().await;
+    let git = |p: &str, url: &str| json!({"profile": p, "source": {"git": {"url": url}}});
+    for (agent, body) in [
+        ("assistant", git("deny-all", "https://github.com/o/r")),
+        ("assistant", git("deps-npm", "https://example.net/o/r")),
+        ("chatbot-a", git("github", "https://gist.github.com/o/r")),
+        ("chatbot-a", git("github", "https://github.com:8443/o/r")),
+    ] {
+        let r = h
+            .call(agent, "POST", "/v1/sandboxes", Some(body.clone()))
+            .await;
+        assert_eq!(
+            (r.status, r.code().as_str()),
+            (403, "broker_refused"),
+            "{body}"
+        );
+    }
+    assert!(h.reqs_to("POST", "/v1/vms").is_empty());
+    h.create("chatbot-a", git("github", "https://GitHub.com/o/r"))
+        .await;
+    h.create("assistant", git("open", "https://example.net/o/r"))
+        .await;
+    let execs = h.frames_to("exec");
+    let clone = |i: usize| execs.iter().filter(|f| f.body["argv"][0] == "git").collect::<Vec<_>>()[i].body.clone();
+    assert_eq!(
+        clone(0),
+        json!({"argv": ["git", "clone", "--depth", "1", "--no-recurse-submodules", "--", "https://GitHub.com/o/r", "/work/sandbox"],
+               "env": {}, "cwd": "/work", "uid": 1000})
+    );
+    // A clone that fails: git's own words back to the caller, the sandbox
+    // stopped and deleted.
+    h.fake.lock().unwrap().programs.insert(
+        "git".into(),
+        Program::Instant { stderr: vec![b"fatal: repository not found\n".to_vec()], stdout: vec![], exit: 128 },
+    );
+    let r = h
+        .call(
+            "chatbot-a",
+            "POST",
+            "/v1/sandboxes",
+            Some(git("github", "https://github.com/o/missing")),
+        )
+        .await;
+    assert_eq!((r.status, r.code().as_str()), (422, "broker_clone_failed"));
+    assert_eq!(
+        (r.json()["error"]["exit_code"].as_i64(), r.json()["error"]["stderr_tail"].as_str()),
+        (Some(128), Some("fatal: repository not found\n"))
+    );
+    // Names come from the table's row: the third create of this broker.
+    assert_eq!(h.status_of("sw-chatbot-a-3"), "deleted");
+    assert!(h.reqs_to("POST", "/stop").len() == 1, "ledgered before the delete");
+    let m = h.metrics().await;
+    assert!(m.contains("sandbox_broker_guest_ends_total{reason=\"create_failed\"} 1"), "{m}");
+}
+
+#[tokio::test]
+async fn wrong_uid_is_refused() {
+    let uid = unsafe { libc::getuid() };
+    let h =
+        start_with(|s| s.replacen(&format!("uid = {uid}"), &format!("uid = {}", uid + 1), 1)).await;
+    let status = Req::new("GET", "/v1/status");
+    assert!(h.try_send("assistant", &status).await.is_err());
+    assert_eq!(h.send("chatbot-a", &status).await.status, 200);
+}
+
+#[tokio::test]
+async fn status_has_the_stable_keys() {
+    let h = start().await;
+    h.create("assistant", json!({"profile": "deps-npm", "task": "web"}))
+        .await;
+    let kept = h.create("assistant", json!({"persistent": true})).await;
+    h.stop("assistant", &kept).await;
+    h.call(
+        "assistant",
+        "POST",
+        "/v1/sandboxes",
+        Some(json!({"ports": [80]})),
+    )
+    .await;
+    let s = h.call("assistant", "GET", "/v1/status", None).await.json();
+    assert_eq!(
+        keys(&s),
+        [
+            "agent",
+            "cap_group",
+            "caps",
+            "default_grant_set",
+            "grant_sets",
+            "grants",
+            "profile_rule",
+            "profiles",
+            "sandboxes",
+            "usage"
+        ]
+    );
+    assert_eq!(
+        keys(&s["usage"]),
+        [
+            "cpu_ms",
+            "disk_bytes",
+            "group_cpu_ms",
+            "group_cpu_ms_today",
+            "pool_cpu_ms",
+            "workspaces"
+        ]
+    );
+    assert_eq!(
+        keys(&s["caps"]),
+        [
+            "cpu_ms_day",
+            "cpu_ms_month",
+            "cpu_ms_month_pool",
+            "disk_mb_max",
+            "extend_max_ms",
+            "max_persistent",
+            "mem_mb_max",
+            "persistent_allowed",
+            "running",
+            "stream_byte_cap",
+            "timeout_max_ms",
+            "upload_max_bytes",
+            "vcpus_per_sandbox",
+            "workspaces_max"
+        ]
+    );
+    assert_eq!(
+        (
+            s["profile_rule"].as_str(),
+            s["caps"]["cpu_ms_month"].clone(),
+            s["caps"]["cpu_ms_month_pool"].clone(),
+            s["caps"]["mem_mb_max"].as_i64(),
+            s["caps"]["disk_mb_max"].as_i64(),
+            s["caps"]["workspaces_max"].as_i64()
+        ),
+        (Some("tighten-only"), Value::Null, Value::Null, Some(1024), Some(4096), Some(5))
+    );
+    assert_eq!(
+        (s["usage"]["disk_bytes"].as_i64(), s["usage"]["workspaces"].as_i64()),
+        (Some((2 * 2048) << 20), Some(2)),
+        "its sandboxes' workspaces, running and kept, summed"
+    );
+    assert_eq!(
+        s["profiles"],
+        json!(["deny-all", "deps-e2e", "deps-npm", "docs", "open"])
+    );
+    assert_eq!(keys(&s["sandboxes"][0]), RUNNING_KEYS);
+    let b = h.call("chatbot-b", "GET", "/v1/status", None).await.json();
+    assert_eq!(
+        (
+            b["caps"]["cpu_ms_day"].as_i64(),
+            b["caps"]["running"].as_i64(),
+            b["profile_rule"].as_str(),
+            b["caps"]["workspaces_max"].as_i64()
+        ),
+        (Some(1_800_000), Some(2), Some("own-profiles"), Some(5))
+    );
+    let m = h.metrics().await;
+    for line in [
+        "sandbox_broker_requests_total{agent=\"assistant\",op=\"create\",status=\"201\"} 2",
+        "sandbox_broker_refusals_total{agent=\"assistant\",code=\"broker_refused\"} 1",
+        "sandbox_broker_orphans_total 0",
+    ] {
+        assert!(m.contains(line), "missing {line}\n{m}");
+    }
+}
+
+#[tokio::test]
+async fn a_guest_without_a_writable_workspace() {
+    let h = start().await;
+    h.fake.lock().unwrap().work = "ro".into();
+    let name = h.create("assistant", json!({})).await;
+    assert_eq!(h.sql::<String>("SELECT work FROM sandboxes"), "ro");
+    let r = h
+        .call(
+            "assistant",
+            "POST",
+            &sb(&name, "/commands"),
+            Some(json!({"command": "sleep", "detach": true})),
+        )
+        .await;
+    assert_eq!((r.status, r.code().as_str()), (409, "broker_workspace_unavailable"));
+    // Attached, it runs as a plain exec: the connection is its life.
+    let r = h
+        .call(
+            "assistant",
+            "POST",
+            &sb(&name, "/commands"),
+            Some(json!({"command": "ls"})),
+        )
+        .await;
+    assert_eq!(r.status, 200);
+    let sent = h.frames_to("exec").pop().unwrap().body;
+    assert!(sent.get("detach").is_none() && sent.get("id").is_none(), "{sent}");
+    assert!(h.frames_to("wait").is_empty(), "nothing to watch: no log is kept");
+    let r = h
+        .send("assistant", &Req::new("PUT", &sb(&name, "/files")).gzip(targz(&[("x", &b"x"[..])])))
+        .await;
+    assert_eq!((r.status, r.code().as_str()), (409, "broker_workspace_unavailable"));
+
+    // A row with no workspace recorded (an older row) is not `rw` either: a detach is refused,
+    // never run as a plain exec that answers a stream where `{"id","status":"running"}` was due.
+    h.fake.lock().unwrap().work = "rw".into();
+    let other = h.create("assistant", json!({})).await;
+    h.db().execute("UPDATE sandboxes SET work = NULL WHERE name = ?1", [&other]).unwrap();
+    let execs = h.frames_to("exec").len();
+    let r = h
+        .call("assistant", "POST", &sb(&other, "/commands"), Some(json!({"command": "sleep", "detach": true})))
+        .await;
+    assert_eq!((r.status, r.code().as_str()), (409, "broker_workspace_unavailable"), "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(h.frames_to("exec").len(), execs, "nothing was run");
+}
+
+#[tokio::test]
+async fn the_agents_own_limits_and_faults() {
+    let h = start().await;
+    let name = h.create("assistant", json!({})).await;
+    // Eight detached commands run; a ninth is `too_many`.
+    for _ in 0..8 {
+        let r = h
+            .call(
+                "assistant",
+                "POST",
+                &sb(&name, "/commands"),
+                Some(json!({"command": "sleep", "args": ["infinity"], "detach": true})),
+            )
+            .await;
+        assert_eq!(r.status, 200);
+    }
+    let r = h
+        .call(
+            "assistant",
+            "POST",
+            &sb(&name, "/commands"),
+            Some(json!({"command": "sleep", "args": ["infinity"], "detach": true})),
+        )
+        .await;
+    assert_eq!((r.status, r.code().as_str(), r.json()["error"]["cap"].as_str()), (403, "broker_quota", Some("detached")));
+    // While eight detached commands run, an attached one still runs: it falls
+    // back to a plain exec (its connection is its life). Only a `/v1` detach
+    // meets `cap: "detached"`. Killed, the eight end.
+    let r = h.call("assistant", "POST", &sb(&name, "/commands"), Some(json!({"command": "ls"}))).await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let last = String::from_utf8_lossy(&r.body).lines().last().unwrap_or_default().to_string();
+    assert!(last.contains("\"exit_code\""), "an attached command at the limit runs to its exit: {last}");
+    for i in 1..=8 {
+        let r = h.call("assistant", "POST", &sb(&name, &format!("/commands/c-{i}/kill")), None).await;
+        assert_eq!(r.status, 204);
+        let c = h.call("assistant", "GET", &sb(&name, &format!("/commands/c-{i}?wait=true")), None).await.json();
+        assert_eq!((c["status"].as_str(), c["signal"].as_str()), (Some("finished"), Some("SIGTERM")));
+    }
+    // A command that cannot be spawned ends with a null code, not a refusal.
+    h.fake.lock().unwrap().fail_spawn = true;
+    let r = h
+        .call(
+            "assistant",
+            "POST",
+            &sb(&name, "/commands"),
+            Some(json!({"command": "ls"})),
+        )
+        .await;
+    assert_eq!(r.status, 200);
+    assert_eq!(lines(&r), vec![json!({"exit_code": null, "duration_ms": 0})]);
+    let id = h.sql::<String>("SELECT id FROM commands ORDER BY rowid DESC LIMIT 1");
+    let c = h.call("assistant", "GET", &sb(&name, &format!("/commands/{id}")), None).await.json();
+    assert_eq!((c["status"].as_str(), c["exit_code"].clone()), (Some("finished"), Value::Null));
+    // Eight detached, the attached `ls` at the limit, and this one: the ninth
+    // detach, refused, left no record.
+    assert_eq!(h.sql::<i64>("SELECT COUNT(*) FROM commands"), 10, "the ninth detach, refused, left no record");
+    // OOM-killed: said on the command.
+    h.fake.lock().unwrap().oom_next = true;
+    let r = h
+        .call(
+            "assistant",
+            "POST",
+            &sb(&name, "/commands"),
+            Some(json!({"command": "echo", "detach": true})),
+        )
+        .await;
+    let id = r.json()["id"].as_str().unwrap().to_string();
+    let c = h
+        .call("assistant", "GET", &sb(&name, &format!("/commands/{id}?wait=true")), None)
+        .await
+        .json();
+    assert_eq!(c["oom"], true);
+    // Logs of a command the agent pruned are gone (410); its status stays.
+    // The agent keeps one finished command here: two more, and the oom one goes.
+    h.fake.lock().unwrap().keep_cmds = 1;
+    h.call("assistant", "POST", &sb(&name, "/commands"), Some(json!({"command": "echo"}))).await;
+    h.call("assistant", "POST", &sb(&name, "/commands"), Some(json!({"command": "echo"}))).await;
+    let pruned = id;
+    let r = h
+        .call("assistant", "GET", &sb(&name, &format!("/commands/{pruned}/logs")), None)
+        .await;
+    assert_eq!((r.status, r.code().as_str()), (410, "broker_logs_gone"));
+    let c = h.call("assistant", "GET", &sb(&name, &format!("/commands/{pruned}")), None).await.json();
+    assert_eq!(c["status"], "finished", "the broker's record outlives the agent's");
+}
+
+/// A broker that starts again finds its running commands in the table: each
+/// `timeout_at` is armed again, each command is watched again, and one the
+/// agent no longer has is `lost` (with its `done` notice, being detached).
+#[tokio::test]
+async fn a_broker_that_starts_rearms_timeouts_and_watchers() {
+    let h = start().await;
+    let name = h.create("assistant", json!({})).await;
+    let r = h
+        .call("assistant", "POST", &sb(&name, "/commands"), Some(json!({"command": "sleep", "args": ["600"], "detach": true})))
+        .await;
+    let id = r.json()["id"].as_str().unwrap().to_string();
+    h.until("its watcher", |h| h.frames_to("wait").len() == 1).await;
+    // What the last broker left: a timeout it had armed (due in 300 ms), and
+    // a command the guest no longer has.
+    let soon = sandbox_broker::now_ms() + 300;
+    let db = h.db();
+    db.execute(&format!("UPDATE commands SET timeout_at = {soon} WHERE id = '{id}'"), []).unwrap();
+    db.execute(
+        &format!(
+            "INSERT INTO commands (id, sandbox, session, created, status, started_ms, kind)
+             SELECT 'c-99', id, session_id, 0, 'running', 0, 'detached' FROM sandboxes WHERE name = '{name}'"
+        ),
+        [],
+    )
+    .unwrap();
+    drop(db);
+    // A second broker on the same database (it takes over the sockets).
+    let uid = unsafe { libc::getuid() };
+    let text = base_config(h.socket.to_str().unwrap(), h.dir.to_str().unwrap(), uid);
+    let _again = sandbox_broker::start(sandbox_broker::config::Config::parse(&text).unwrap()).await.unwrap();
+    h.until("the re-armed timeout's kill", |h| h.frames_to("cmd_kill").len() == 1).await;
+    assert_eq!(h.frames_to("cmd_kill")[0].body, json!({"id": id, "signal": "SIGKILL"}));
+    h.until("both to end", |h| h.sql::<i64>("SELECT COUNT(*) FROM commands WHERE status = 'running'") == 0).await;
+    let c = h.call("assistant", "GET", &sb(&name, &format!("/commands/{id}")), None).await.json();
+    assert_eq!((c["status"].as_str(), c["exit_code"].as_i64(), c["signal"].as_str()), (Some("finished"), Some(137), Some("SIGKILL")));
+    let c = h.call("assistant", "GET", &sb(&name, "/commands/c-99"), None).await.json();
+    assert_eq!((c["status"].as_str(), c["exit_code"].clone()), (Some("lost"), Value::Null));
+    h.until("the lost one's notice", |h| {
+        h.sql::<i64>("SELECT COUNT(*) FROM notices WHERE body LIKE '%\"cmd\":\"c-99\"%'") == 1
+    })
+    .await;
+    let ns = h.notices("assistant").await;
+    let lost = ns.iter().find(|n| n["cmd"] == "c-99").unwrap();
+    assert_eq!((lost["action"].as_str(), lost["exit_code"].clone()), (Some("cmd_finished"), Value::Null));
+}
+
+/// A guest the runner no longer has: the call that finds it out makes the row
+/// `gone`, as the sweep would (with its notice), and is `broker_not_found`.
+#[tokio::test]
+async fn a_guest_the_runner_no_longer_has_is_gone() {
+    let h = start().await;
+    let name = h.create("chatbot-a", json!({})).await;
+    let vm = h.vm_id(&name);
+    h.fake.lock().unwrap().vms.remove(&vm);
+    let r = h.call("chatbot-a", "POST", &sb(&name, "/extend"), Some(json!({"ms": 1000}))).await;
+    assert_eq!((r.status, r.code().as_str()), (404, "broker_not_found"));
+    assert_eq!(h.status_of(&name), "gone");
+    let ns = h.notices("chatbot-a").await;
+    assert_eq!((ns.len(), ns[0]["type"].as_str(), ns[0]["reason"].as_str()), (1, Some("stopped"), Some("sweep")));
+    let r = h.call("chatbot-a", "GET", &sb(&name, ""), None).await;
+    assert_eq!(r.json()["status"], "gone", "it stays visible as gone");
+    let r = h.call("chatbot-a", "POST", &sb(&name, "/commands"), Some(json!({"command": "ls"}))).await;
+    assert_eq!(r.code(), "broker_not_running");
+    // The same when the agent's connection is refused for it.
+    let other = h.create("chatbot-a", json!({})).await;
+    let vm = h.vm_id(&other);
+    h.fake.lock().unwrap().vms.remove(&vm);
+    let r = h.call("chatbot-a", "POST", &sb(&other, "/commands"), Some(json!({"command": "ls"}))).await;
+    assert_eq!((r.status, r.code().as_str()), (404, "broker_not_found"));
+    assert_eq!(h.status_of(&other), "gone");
+    assert_eq!(h.sql::<i64>("SELECT COUNT(*) FROM commands"), 0, "a command that never ran is not kept");
+}
+
+/// A caller's copy of the row can be stale: a stop that finished meanwhile
+/// has counted the session's end, so the same session is not counted again as
+/// `gone`; the end is counted by the one transition that makes it.
+#[tokio::test]
+async fn a_stale_row_is_not_counted_gone_twice() {
+    let h = start().await;
+    let ends = |m: &str| -> (i64, i64) {
+        let n = |w: &str| -> i64 {
+            m.lines()
+                .find_map(|l| l.strip_prefix(&format!("sandbox_broker_guest_ends_total{{reason=\"{w}\"}} ")))
+                .map_or(0, |v| v.parse().unwrap())
+        };
+        (n("stop"), n("gone"))
+    };
+    let kept = h.create("chatbot-a", json!({"persistent": true})).await;
+    h.stop("chatbot-a", &kept).await;
+    assert_eq!(ends(&h.metrics().await), (1, 0));
+    // A caller that read the row while it ran finds the runner without the guest.
+    h.app.guest_missing_as_seen(&kept, "running");
+    assert_eq!(h.status_of(&kept), "gone");
+    assert_eq!(ends(&h.metrics().await), (1, 0), "the stop was counted; the stale status does not count it again");
+    // A row that really is running counts once, and a second finding of it not at all.
+    let live = h.create("chatbot-a", json!({})).await;
+    h.app.guest_missing_as_seen(&live, "running");
+    h.app.guest_missing_as_seen(&live, "running");
+    assert_eq!(ends(&h.metrics().await), (1, 1));
+}
+
+#[tokio::test]
+async fn a_list_asks_every_runner_its_rows_are_on() {
+    // One agent's sandboxes on two runners (one made before its runner changed: a sandbox
+    // stays where its disk is). The list and the status ask each runner for its own guests,
+    // once: none of them is shown `gone` for being on the other.
+    let (second, sock2) = start_fake().await;
+    let sock2 = sock2.to_str().unwrap().to_string();
+    let h = start_with(move |s| {
+        s.replace("\n[limits]\n", &format!("\n[runners.second]\nsocket = \"{sock2}\"\n\n[limits]\n"))
+            .replace("[agents.assistant]\ncap_group = \"assistant\"\n", "[agents.assistant]\ncap_group = \"assistant\"\nrunner = \"host1\"\n")
+    })
+    .await;
+    let here = h.create("assistant", json!({})).await;
+    let there = h.create("assistant", json!({})).await;
+    let vm = h.vm_id(&there);
+    let moved = h.fake.lock().unwrap().vms.remove(&vm).unwrap();
+    second.lock().unwrap().vms.insert(vm, moved);
+    h.db().execute("UPDATE sandboxes SET runner = 'second' WHERE name = ?1", [&there]).unwrap();
+    let lists = |f: &FakeRef| f.lock().unwrap().requests.iter().filter(|q| q.method == "GET" && q.path == "/v1/vms").count();
+    let (before_here, before_there) = (lists(&h.fake), lists(&second));
+    let r = h.call("assistant", "GET", "/v1/sandboxes", None).await;
+    assert_eq!(r.status, 200);
+    let shown: std::collections::BTreeMap<String, String> = r.json()["sandboxes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| (s["name"].as_str().unwrap().to_string(), s["status"].as_str().unwrap().to_string()))
+        .collect();
+    assert_eq!(shown.get(&here).map(String::as_str), Some("running"), "{shown:?}");
+    assert_eq!(shown.get(&there).map(String::as_str), Some("running"), "the other runner's sandbox is there: {shown:?}");
+    assert_eq!((lists(&h.fake) - before_here, lists(&second) - before_there), (1, 1), "one list of each runner");
+    // A runner that does not answer its list: its rows are unknown, not gone.
+    second.lock().unwrap().fail_on = Some(("GET /v1/vms ".into(), 500, json!({"error": {"code": "internal", "message": "down"}})));
+    let r = h.call("assistant", "GET", "/v1/sandboxes", None).await;
+    let there_now = r.json()["sandboxes"].as_array().unwrap().iter().find(|s| s["name"] == there.as_str()).unwrap()["status"].clone();
+    assert_eq!(there_now, "running", "{}", r.json());
+}
+
+/// `--check-config`: the config as the service would take it, with nothing
+/// started. The harness's own config (a numeric uid, so it holds on any
+/// machine; deploy/config.toml is parsed below, uid names and all).
+#[test]
+fn check_config_validates_without_starting() {
+    let dir = std::env::temp_dir().join(format!("sbx-check-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.toml");
+    let run = |text: &str| {
+        std::fs::write(&path, text).unwrap();
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_sandbox-broker"))
+            .arg("--check-config")
+            .arg(&path)
+            .output()
+            .unwrap();
+        let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        (out.status.code(), text(&out.stdout), text(&out.stderr))
+    };
+    let base = base_config("/run/sb-runner/api.sock", dir.to_str().unwrap(), 1000);
+    let (code, out, err) = run(&base);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        out.contains("config OK") && out.contains("runner host1: /run/sb-runner/api.sock") && out.contains("72 long calls in all"),
+        "{out}"
+    );
+    assert!(!dir.join("broker.db").exists(), "no database opened: nothing started");
+    // A user name that does not resolve stops it, as it would stop the start.
+    let (code, _, err) = run(&base.replacen("uid = 1000", "uid = \"no-such-account-sbx\"", 1));
+    assert_eq!(code, Some(1));
+    assert!(err.contains("no such user \"no-such-account-sbx\""), "{err}");
+    // A listener of the TCP days: unix is the only kind, and it says so.
+    let tcp = base.replacen(
+        &format!("{{ kind = \"unix\", path = \"{}/chatbot-a/api.sock\", uid = 1000 }}", dir.display()),
+        &format!("{{ kind = \"tcp\", addr = \"127.0.0.1:7701\", token_sha256 = \"{}\" }}", "0".repeat(64)),
+        1,
+    );
+    assert_ne!(tcp, base);
+    let (code, _, err) = run(&tcp);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("listen kind \"tcp\" is gone: unix is the only kind"), "{err}");
+    // An old config (the Vercel days) fails loudly, by the key it no longer knows.
+    for key in ["vercel_api = \"https://api.vercel.com\"", "token_file = \"/etc/sandbox-broker/token\"", "egress_proxy = \"http://127.0.0.1:3130\""] {
+        let (code, _, err) = run(&format!("{key}\n{base}"));
+        assert_eq!(code, Some(1), "{key}");
+        assert!(err.contains(key.split(' ').next().unwrap()), "{key}: {err}");
+    }
+    let (code, _, err) = run(&base.replace("[runners.host1]", "[runners.host1]\nproject_id = \"prj_x\""));
+    assert_eq!(code, Some(1));
+    assert!(err.contains("project_id"), "{err}");
+    // The disk-pressure thresholds are validated loudly too.
+    let runner_key = |keys: &str| base.replace("[runners.host1]", &format!("[runners.host1]\n{keys}"));
+    for (keys, word) in [
+        ("disk_reclaim_below_bytes = 100\ndisk_reclaim_target_bytes = 50\n", "disk_reclaim_target_bytes"),
+        ("disks_reclaim_above_bytes = 100\ndisks_reclaim_target_bytes = 200\n", "disks_reclaim_target_bytes"),
+        ("disk_reclaim_min_age_secs = -5\n", "disk_reclaim_min_age_secs"),
+        ("disk_reclaim_max_per_sweep = 0\n", "disk_reclaim_max_per_sweep"),
+        ("disk_reclaim_below_bytes = -1\n", "disk-reclaim"),
+    ] {
+        let (code, _, err) = run(&runner_key(keys));
+        assert_eq!(code, Some(1), "{keys}");
+        assert!(err.contains(word), "{keys}: {err}");
+    }
+    let (code, _, err) = run(&base.replacen(
+        "persistent_unused_secs = 604800",
+        "persistent_unused_secs = -1",
+        1,
+    ));
+    assert_eq!(code, Some(1));
+    assert!(err.contains("persistent_unused_secs"), "{err}");
+    let (code, _, err) = run(&base.replacen(
+        "max_persistent = 3",
+        "max_persistent = 3\npersistent_unused_secs = -1",
+        1,
+    ));
+    assert_eq!(code, Some(1));
+    assert!(err.contains("persistent_unused_secs"), "{err}");
+    // And a valid disk-pressure config is taken.
+    let (code, out, err) = run(&runner_key("disk_reclaim_below_bytes = 100\ndisk_reclaim_max_per_sweep = 2\n"));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("config OK"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_deploy_example_config_parses() {
+    let cfg = sandbox_broker::config::Config::parse(include_str!("../../../deploy/config.toml")).unwrap();
+    assert_eq!(
+        cfg.agents.keys().collect::<Vec<_>>(),
+        ["assistant", "chatbot-a", "chatbot-b"]
+    );
+    assert!(cfg.agents.values().all(|a| a.persistent_allowed));
+    assert_eq!(cfg.runners.keys().collect::<Vec<_>>(), ["main"]);
+    assert!(cfg.agents.keys().all(|a| cfg.runner(a) == "main"));
+    assert_eq!(
+        cfg.agents["assistant"].profiles.keys().collect::<Vec<_>>(),
+        ["deps-e2e", "deps-npm"]
+    );
+    let chatbot_a = cfg.agents["chatbot-a"].profiles.keys().collect::<Vec<_>>();
+    assert_eq!(chatbot_a, ["deps-npm", "deps-py", "deps-rust", "github"]);
+    // Every agent on a socket of its own under /run/sandbox-broker; the two
+    // agents of one client share a uid, and the socket alone tells them apart.
+    let listeners: Vec<(String, String)> = cfg
+        .agents
+        .values()
+        .map(|a| (a.listen.path.display().to_string(), format!("{:?}", a.listen.uid)))
+        .collect();
+    assert_eq!(
+        listeners,
+        [
+            ("/run/sandbox-broker/assistant/api.sock".into(), "Name(\"assistant-watch\")".into()),
+            ("/run/sandbox-broker/chatbot-a/api.sock".into(), "Name(\"chatbot\")".into()),
+            ("/run/sandbox-broker/chatbot-b/api.sock".into(), "Name(\"chatbot\")".into()),
+        ]
+    );
+    let taint: Vec<bool> = cfg.agents.values().map(|a| a.uploads_taint).collect();
+    assert_eq!(
+        taint,
+        [true, false, false],
+        "the assistant on the default; the shared-uid pair off"
+    );
+}
+
+/// An image whose agent is not of the broker's build. The runner's probe ends such a
+/// guest at its boot (docs/runner.md), so the broker meets one only where it and the
+/// runner are of different builds: then every agent call is refused by the versions,
+/// said once, before a frame is sent, in words that say what to rebuild. And an agent
+/// that does not know a frame the broker sent (`unknown_frame`) is the same fault by
+/// another road (a frame added without the version bumped), never the broker's own logic.
+#[tokio::test]
+async fn an_agent_of_another_build_is_named_as_such() {
+    let h = start().await;
+    let name = h.create("assistant", json!({})).await;
+    // The agent's `ready` says protocol v(VERSION - 1); the broker's is VERSION.
+    let old_v = sb_proto::proto::VERSION - 1;
+    h.fake.lock().unwrap().ready_v = Some(old_v);
+    let execs = h.frames_to("exec").len();
+    let r = h
+        .call("assistant", "POST", &sb(&name, "/commands"), Some(json!({"command": "true"})))
+        .await;
+    assert_eq!((r.status, r.code().as_str()), (500, "broker_internal"));
+    let m = r.json()["error"]["message"].as_str().unwrap().to_string();
+    assert!(m.contains(&format!("protocol v{old_v}, the broker v{}", sb_proto::proto::VERSION)) && m.contains("image/build.sh"), "{m}");
+    assert_eq!(h.frames_to("exec").len(), execs, "nothing was sent to a guest of another version");
+    h.fake.lock().unwrap().ready_v = None;
+
+    // An agent that does not know `cmd_kill`, as one older than the frame does not.
+    let r = h
+        .call(
+            "assistant",
+            "POST",
+            &sb(&name, "/commands"),
+            Some(json!({"command": "sleep", "args": ["infinity"], "detach": true})),
+        )
+        .await;
+    let id = r.json()["id"].as_str().unwrap().to_string();
+    h.fake.lock().unwrap().unknown_frame = Some("cmd_kill".into());
+    let r = h.call("assistant", "POST", &sb(&name, &format!("/commands/{id}/kill")), None).await;
+    assert_eq!((r.status, r.code().as_str()), (500, "broker_internal"));
+    let m = r.json()["error"]["message"].as_str().unwrap().to_string();
+    assert!(m.contains("unknown_frame") && m.contains("image/build.sh"), "{m}");
+    // The refusal was the agent's word alone; the next kill is served as ever.
+    assert_eq!(h.call("assistant", "POST", &sb(&name, &format!("/commands/{id}/kill")), None).await.status, 204);
+}
+
+/// A second broker on the first one's database and sockets, as a restart.
+async fn start_again(h: &H) -> sandbox_broker::Running {
+    let uid = unsafe { libc::getuid() };
+    let text = base_config(h.socket.to_str().unwrap(), h.dir.to_str().unwrap(), uid);
+    sandbox_broker::start(sandbox_broker::config::Config::parse(&text).unwrap()).await.unwrap()
+}
+
+/// A detached command that runs and runs, by id, once its watcher is on its `wait`.
+async fn detached_sleep(h: &H, name: &str) -> String {
+    let waits = h.frames_to("wait").len();
+    let r = h
+        .call(
+            "assistant",
+            "POST",
+            &sb(name, "/commands"),
+            Some(json!({"command": "sleep", "args": ["600"], "detach": true})),
+        )
+        .await;
+    let id = r.json()["id"].as_str().unwrap().to_string();
+    h.until("its watcher", |h| h.frames_to("wait").len() > waits).await;
+    id
+}
+
+async fn lost_with_its_notice(h: &H, name: &str, id: &str) {
+    // The retry path would never say `lost` while the guest runs: this `until` is the proof
+    // that the watcher did not ask again.
+    h.until("lost, not asked again", |h| h.sql::<i64>("SELECT COUNT(*) FROM commands WHERE status = 'lost'") == 1).await;
+    let c = h.call("assistant", "GET", &sb(name, &format!("/commands/{id}")), None).await.json();
+    assert_eq!((c["status"].as_str(), c["exit_code"].clone()), (Some("lost"), Value::Null));
+    h.until("its notice", |h| h.sql::<i64>(&format!("SELECT COUNT(*) FROM notices WHERE body LIKE '%\"cmd\":\"{id}\"%'")) == 1).await;
+}
+
+/// A watcher whose wait the agent does not know (an image older than the host) is the
+/// command's loss at once, with its notice: asked again every two seconds, the answer
+/// would be the same, and the end is not to be heard from that guest.
+#[tokio::test]
+async fn a_watcher_whose_wait_the_agent_does_not_know_ends_the_command_as_lost() {
+    let h = start().await;
+    let name = h.create("assistant", json!({})).await;
+    let id = detached_sleep(&h, &name).await;
+    h.fake.lock().unwrap().unknown_frame = Some("wait".into());
+    let _again = start_again(&h).await;
+    lost_with_its_notice(&h, &name, &id).await;
+    assert_eq!(h.frames_to("wait").len(), 2, "the first watcher's, and the one refused: no third");
+}
+
+/// A watcher whose agent is of another protocol version: refused at `ready`, before any
+/// `wait`, and the command is lost just the same.
+#[tokio::test]
+async fn a_watcher_whose_agent_is_of_another_protocol_version_ends_the_command_as_lost() {
+    let h = start().await;
+    let name = h.create("assistant", json!({})).await;
+    let id = detached_sleep(&h, &name).await;
+    h.fake.lock().unwrap().ready_v = Some(1);
+    let _again = start_again(&h).await;
+    lost_with_its_notice(&h, &name, &id).await;
+    assert_eq!(h.frames_to("wait").len(), 1, "the first watcher's alone: no wait was sent to the other version");
+}
+
+#[tokio::test]
+async fn sudo_picks_the_uid_and_there_is_no_user_field() {
+    let h = start().await;
+    let name = h.create("chatbot-a", json!({})).await;
+
+    // The in-guest user split was withdrawn (proposal 0004, H-14): a command runs as the
+    // sandbox user (uid 1000), or as root with "sudo": true, and nothing else.
+    let r = h.call("chatbot-a", "POST", &sb(&name, "/commands"), Some(json!({"command": "whoami"}))).await;
+    assert_eq!(r.status, 200);
+    let exec = h.frames_to("exec").into_iter().rfind(|f| f.body["argv"] == json!(["whoami"])).unwrap();
+    assert_eq!(exec.body["uid"], 1000);
+
+    let r = h.call("chatbot-a", "POST", &sb(&name, "/commands"), Some(json!({"command": "env", "sudo": true}))).await;
+    assert_eq!(r.status, 200);
+    let exec = h.frames_to("exec").into_iter().rfind(|f| f.body["argv"] == json!(["env"])).unwrap();
+    assert_eq!(exec.body["uid"], 0);
+
+    for user in ["daemon", "sandbox"] {
+        let r = h
+            .call("chatbot-a", "POST", &sb(&name, "/commands"), Some(json!({"command": "id", "user": user})))
+            .await;
+        assert_eq!((r.status, r.code().as_str()), (403, "broker_refused"), "user {user}");
+    }
+}
+
+#[tokio::test]
+async fn daemon_entrypoint_and_bundle_forwarded_on_create_and_resume() {
+    let h = start_with(|cfg| {
+        cfg.replace(
+            "[agents.chatbot-a]\n",
+            "[agents.chatbot-a]\ndaemon_entrypoint = \"/opt/bundle/bot-daemon\"\nbundle = \"bot-runtime\"\n",
+        )
+    })
+    .await;
+
+    let name = h.create("chatbot-a", json!({"persistent": true})).await;
+    let vm_id = h.vm_id(&name);
+    let create_req = h.reqs_to("POST", "/v1/vms").pop().unwrap().json();
+    assert!(create_req.get("daemon_isolation").is_none());
+    assert_eq!(create_req["daemon_entrypoint"], "/opt/bundle/bot-daemon");
+    assert_eq!(create_req["bundle"], "bot-runtime");
+
+    assert_eq!(h.call("chatbot-a", "POST", &sb(&name, "/stop"), None).await.status, 200);
+    assert_eq!(h.call("chatbot-a", "POST", &sb(&name, "/resume"), Some(json!({}))).await.status, 200);
+
+    let start_req = h.reqs_to("POST", &format!("/v1/vms/{vm_id}/start")).pop().unwrap().json();
+    assert!(start_req.get("daemon_isolation").is_none());
+    assert_eq!(start_req["daemon_entrypoint"], "/opt/bundle/bot-daemon");
+    assert_eq!(start_req["bundle"], "bot-runtime");
+
+    let g = h.fake.lock().unwrap();
+    let vm = &g.vms[&vm_id];
+    assert_eq!(vm.daemon_entrypoint.as_deref(), Some("/opt/bundle/bot-daemon"));
+    assert_eq!(vm.bundle.as_deref(), Some("bot-runtime"));
+}

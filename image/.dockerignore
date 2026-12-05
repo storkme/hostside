@@ -1,0 +1,7 @@
+# The build context is image/, and the Dockerfile needs three files from it:
+# the agent, git-remote-cap and sb-cap-relay binaries, which build.sh puts here before
+# building. Everything else (this file, the README, build.sh, out/) stays out.
+*
+!sb-agent
+!git-remote-cap
+!sb-cap-relay

@@ -1,0 +1,820 @@
+//! The runner's configuration (`/etc/sandbox-broker/runner.toml`): what it
+//! takes, and what stops the start when it is wrong. `sb-runner
+//! --check-config [PATH]` runs [`Config::check`] and starts nothing.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::Deserialize;
+
+use crate::linux;
+
+/// The defaults of `[limits]`, as docs/runner.md lists them.
+pub const DEFAULT_LIMITS: Limits = Limits {
+    vcpus_max: 2,
+    mem_mib_max: 2048,
+    mem_budget_mib: 3584,
+    vmm_overhead_mib: 128,
+    proxy_mem_mib: 64,
+    cap_front_mem_mib: 32,
+    disk_mib_max: 16384,
+    disks_max_bytes: 107_374_182_400,
+    state_reserve_bytes: 10_737_418_240,
+    max_lifetime_secs: 86_400,
+    halt_grace_secs: 10,
+    halt_ack_secs: 2,
+    ready_timeout_secs: 30,
+    console_keep_bytes: 1_048_576,
+};
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub listen: Listen,
+    /// `/var/lib/sb-runner`: the records and disks (`vms/<id>/`), the jails (`jail/`).
+    pub state_dir: PathBuf,
+    pub jailer: PathBuf,
+    /// The Firecracker binary, at a file named `firecracker`: the jailer names the jail after it.
+    pub firecracker: PathBuf,
+    pub proxy: PathBuf,
+    pub kernel: PathBuf,
+    pub image: PathBuf,
+    /// Slot `n`'s guest runs as uid and gid `vm_uid_base + n`.
+    pub vm_uid_base: u32,
+    /// Slot `n`'s proxy runs as uid and gid `proxy_uid_base + n`.
+    pub proxy_uid_base: u32,
+    /// Guests at once, at most.
+    pub slots: u16,
+    /// Beyond the interfaces' own prefixes, which are always refused: passed to the proxy as `--own`.
+    #[serde(default)]
+    pub own_addresses: Vec<String>,
+    /// Named read-only bundle images (`name = "/path/to/bundle.ext4"`), mounted at `/opt/bundle`.
+    #[serde(default)]
+    pub bundles: BTreeMap<String, PathBuf>,
+    /// Optional capability front binary (`sb-cap-front`). All five `cap_*` fields must be set together.
+    #[serde(default)]
+    pub cap_front: Option<PathBuf>,
+    /// Slot `n`'s `sb-cap-front` runs as uid and gid `cap_uid_base + n`.
+    #[serde(default)]
+    pub cap_uid_base: Option<u32>,
+    /// Host capability service front socket (`front.sock`), passed to `sb-cap-front --front`.
+    #[serde(default)]
+    pub cap_front_sock: Option<PathBuf>,
+    /// Host capability service registration socket (`register.sock`).
+    #[serde(default)]
+    pub cap_register_sock: Option<PathBuf>,
+    /// Expected peer UID on `cap_register_sock` (`SO_PEERCRED`).
+    #[serde(default)]
+    pub cap_service_uid: Option<u32>,
+    #[serde(default)]
+    pub limits: Limits,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Listen {
+    /// `/run/sb-runner/api.sock`.
+    pub path: PathBuf,
+    /// The broker's uid: a number or a user's name. Alone admitted.
+    pub uid: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct Limits {
+    pub vcpus_max: u32,
+    pub mem_mib_max: u32,
+    /// Guests are admitted while the sum, over every guest holding a slot, of `mem_mib +
+    /// vmm_overhead_mib + proxy_mem_mib` stays within this: size it inside the unit's `MemoryMax`.
+    pub mem_budget_mib: u32,
+    /// Added to a guest's memory for its jailer cgroup's `memory.max`: Firecracker's own footprint.
+    pub vmm_overhead_mib: u32,
+    /// The proxy cgroup's `memory.max`.
+    pub proxy_mem_mib: u32,
+    /// The `sb-cap-front` cgroup's `memory.max` when capabilities are enabled.
+    pub cap_front_mem_mib: u32,
+    pub disk_mib_max: u32,
+    /// The sum of every guest's disk size, running or stopped.
+    pub disks_max_bytes: u64,
+    /// A create is refused while the state filesystem has less free.
+    pub state_reserve_bytes: u64,
+    /// No deadline further than this from a session's start.
+    pub max_lifetime_secs: u64,
+    pub halt_grace_secs: u64,
+    pub halt_ack_secs: u64,
+    pub ready_timeout_secs: u64,
+    /// The last of the console that is kept, in bytes.
+    pub console_keep_bytes: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        DEFAULT_LIMITS
+    }
+}
+
+impl Limits {
+    pub fn halt_grace(&self) -> Duration {
+        Duration::from_secs(self.halt_grace_secs)
+    }
+    pub fn halt_ack(&self) -> Duration {
+        Duration::from_secs(self.halt_ack_secs)
+    }
+    pub fn ready_timeout(&self) -> Duration {
+        Duration::from_secs(self.ready_timeout_secs)
+    }
+}
+
+/// What slot `n` is: the uid and gid of its guest, of its proxy, its optional cap-front, and its vsock CID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Slot {
+    pub n: u16,
+    pub vm_uid: u32,
+    pub proxy_uid: u32,
+    pub cap_uid: Option<u32>,
+    pub cid: u32,
+}
+
+impl Config {
+    pub fn slot(&self, n: u16) -> Slot {
+        Slot {
+            n,
+            vm_uid: self.vm_uid_base + n as u32,
+            proxy_uid: self.proxy_uid_base + n as u32,
+            cap_uid: self.cap_uid_base.map(|b| b + n as u32),
+            cid: 3 + n as u32,
+        }
+    }
+
+    /// A configuration for the tests: real paths are never touched, so they are dummies; the
+    /// limits are as given, except that a state reserve left at the default (10 GiB) is
+    /// 1 byte: a test that creates a guest would otherwise pass or fail by how full the machine
+    /// running it is. A test that sets its own reserve keeps it.
+    pub fn for_tests(state_dir: PathBuf, listen_path: PathBuf, mut limits: Limits) -> Config {
+        if limits.state_reserve_bytes == Limits::default().state_reserve_bytes {
+            limits.state_reserve_bytes = 1;
+        }
+        Config {
+            listen: Listen { path: listen_path, uid: "0".into() },
+            state_dir,
+            jailer: "/nonexistent/jailer".into(),
+            firecracker: "/nonexistent/firecracker".into(),
+            proxy: "/nonexistent/sb-proxy".into(),
+            kernel: "/nonexistent/vmlinux".into(),
+            image: "/nonexistent/sandbox-base.ext4".into(),
+            vm_uid_base: 900000,
+            proxy_uid_base: 910000,
+            slots: 2,
+            own_addresses: vec![],
+            bundles: BTreeMap::new(),
+            cap_front: None,
+            cap_uid_base: None,
+            cap_front_sock: None,
+            cap_register_sock: None,
+            cap_service_uid: None,
+            limits,
+        }
+    }
+
+    /// Parses the file, then checks everything that can be checked without
+    /// starting: values, paths, the image and the state directory on one
+    /// filesystem, the uid the broker will come from, and the owners of the
+    /// files a guest's jail is built from. Every problem is a line; the
+    /// first is the error, the rest are said too.
+    pub fn load_and_check(path: &Path) -> Result<(Config, Vec<String>), Vec<String>> {
+        let text = std::fs::read_to_string(path).map_err(|e| vec![format!("{}: {e}", path.display())])?;
+        let cfg: Config = toml::from_str(&text).map_err(|e| vec![format!("{path:?}: {e}")])?;
+        let report = cfg.check()?;
+        Ok((cfg, report))
+    }
+
+    pub fn check(&self) -> Result<Vec<String>, Vec<String>> {
+        let mut problems = Vec::new();
+        let mut report = Vec::new();
+        let lim = &self.limits;
+        if self.slots == 0 || self.slots > 1024 {
+            problems.push(format!("slots: {} (1 to 1024)", self.slots));
+        }
+        if self.vm_uid_base == 0 || self.proxy_uid_base == 0 {
+            problems.push("vm_uid_base and proxy_uid_base: neither may be 0 (root)".into());
+        }
+        let (a, b, n) = (self.vm_uid_base as u64, self.proxy_uid_base as u64, self.slots as u64);
+        if a.max(b) - a.min(b) < n {
+            problems.push("vm_uid_base and proxy_uid_base: the two ranges of slots overlap".into());
+        }
+        if a + n > u32::MAX as u64 || b + n > u32::MAX as u64 {
+            problems.push("vm_uid_base or proxy_uid_base: the range of slots runs past u32".into());
+        }
+        let cap_set = [
+            self.cap_front.is_some(),
+            self.cap_uid_base.is_some(),
+            self.cap_front_sock.is_some(),
+            self.cap_register_sock.is_some(),
+            self.cap_service_uid.is_some(),
+        ];
+        let cap_count = cap_set.iter().filter(|x| **x).count();
+        if cap_count != 0 && cap_count != 5 {
+            problems.push(
+                "cap_front, cap_uid_base, cap_front_sock, cap_register_sock, and cap_service_uid: all five must be set together or all omitted"
+                    .into(),
+            );
+        }
+        if cap_count == 5 {
+            let cap_base = self.cap_uid_base.unwrap();
+            if cap_base == 0 {
+                problems.push("cap_uid_base: may not be 0 (root)".into());
+            }
+            let c = cap_base as u64;
+            if c + n > u32::MAX as u64 {
+                problems.push("cap_uid_base: the range of slots runs past u32".into());
+            }
+            if a.max(c) - a.min(c) < n {
+                problems.push("cap_uid_base and vm_uid_base: the two ranges of slots overlap".into());
+            }
+            if b.max(c) - b.min(c) < n {
+                problems.push("cap_uid_base and proxy_uid_base: the two ranges of slots overlap".into());
+            }
+            for (name, path) in [
+                ("cap_front", self.cap_front.as_ref().unwrap()),
+                ("cap_front_sock", self.cap_front_sock.as_ref().unwrap()),
+                ("cap_register_sock", self.cap_register_sock.as_ref().unwrap()),
+            ] {
+                if !path.is_absolute() {
+                    problems.push(format!("{name}: {} is not an absolute path", path.display()));
+                }
+            }
+        }
+        if lim.vcpus_max == 0 || lim.vcpus_max > 16 {
+            problems.push(format!("limits.vcpus_max: {} (1 to 16)", lim.vcpus_max));
+        }
+        if lim.mem_mib_max == 0 || lim.mem_mib_max > 1_048_576 {
+            problems.push("limits.mem_mib_max: 1 to 1048576".into());
+        }
+        if lim.vmm_overhead_mib == 0 {
+            problems.push("limits.vmm_overhead_mib: not 0".into());
+        }
+        if lim.proxy_mem_mib == 0 {
+            problems.push("limits.proxy_mem_mib: not 0".into());
+        }
+        if lim.cap_front_mem_mib == 0 {
+            problems.push("limits.cap_front_mem_mib: not 0".into());
+        }
+        let cap_mem = if self.cap_front.is_some() { lim.cap_front_mem_mib as u64 } else { 0 };
+        let one_guest = lim.mem_mib_max as u64 + lim.vmm_overhead_mib as u64 + lim.proxy_mem_mib as u64 + cap_mem;
+        if (lim.mem_budget_mib as u64) < one_guest {
+            problems.push(format!(
+                "limits.mem_budget_mib: {} is less than one guest of mem_mib_max ({} + {} + {} + {} = {one_guest} MiB)",
+                lim.mem_budget_mib, lim.mem_mib_max, lim.vmm_overhead_mib, lim.proxy_mem_mib, cap_mem
+            ));
+        }
+        if lim.disk_mib_max == 0 || lim.disk_mib_max as u64 > 16 * 1024 * 1024 {
+            problems.push("limits.disk_mib_max: 1 to 16777216".into());
+        }
+        if lim.disks_max_bytes == 0 {
+            problems.push("limits.disks_max_bytes: not 0".into());
+        }
+        if lim.state_reserve_bytes == 0 {
+            problems.push("limits.state_reserve_bytes: not 0".into());
+        }
+        for (name, v) in [
+            ("max_lifetime_secs", lim.max_lifetime_secs),
+            ("halt_grace_secs", lim.halt_grace_secs),
+            ("halt_ack_secs", lim.halt_ack_secs),
+            ("ready_timeout_secs", lim.ready_timeout_secs),
+        ] {
+            if v == 0 {
+                problems.push(format!("limits.{name}: not 0"));
+            }
+        }
+        if lim.console_keep_bytes < 4096 {
+            problems.push("limits.console_keep_bytes: at least 4096".into());
+        }
+        for p in &self.own_addresses {
+            if !valid_prefix(p) {
+                problems.push(format!("own_addresses: {p:?} is not a prefix like 10.0.0.0/8"));
+            }
+        }
+        for (name, path) in [
+            ("jailer", &self.jailer),
+            ("firecracker", &self.firecracker),
+            ("proxy", &self.proxy),
+            ("kernel", &self.kernel),
+            ("image", &self.image),
+            ("state_dir", &self.state_dir),
+            ("listen.path", &self.listen.path),
+        ] {
+            if !path.is_absolute() {
+                problems.push(format!("{name}: {} is not an absolute path", path.display()));
+            }
+        }
+        for (name, path) in &self.bundles {
+            if !crate::id::valid_id(name) {
+                problems.push(format!("bundles.{name}: id must match ^[a-z0-9][a-z0-9-]{{0,39}}$"));
+            }
+            if !path.is_absolute() {
+                problems.push(format!("bundles.{name}: {} is not an absolute path", path.display()));
+            }
+        }
+        if problems.is_empty() {
+            self.check_files(&mut problems, &mut report);
+        }
+        if problems.is_empty() {
+            match linux::resolve_uid(&self.listen.uid) {
+                Ok(uid) => report.push(format!("listen.uid: {} is uid {uid}", self.listen.uid)),
+                Err(e) => problems.push(format!("listen.uid: {}: {e}", self.listen.uid)),
+            }
+        }
+        if problems.is_empty() {
+            Ok(report)
+        } else {
+            Err(problems)
+        }
+    }
+
+    fn check_files(&self, problems: &mut Vec<String>, report: &mut Vec<String>) {
+        let mut file_checks: Vec<(String, &PathBuf, bool, bool, Option<u32>)> = vec![
+            ("jailer".into(), &self.jailer, true, true, None),
+            ("firecracker".into(), &self.firecracker, true, true, None),
+            ("proxy".into(), &self.proxy, true, true, None),
+            ("kernel".into(), &self.kernel, false, false, None),
+            ("image".into(), &self.image, false, false, None),
+        ];
+        if let Some(cap_front) = &self.cap_front {
+            file_checks.push(("cap_front".into(), cap_front, true, true, None));
+        }
+        for (name, path) in &self.bundles {
+            file_checks.push((format!("bundles.{name}"), path, false, false, Some(0o444)));
+        }
+        for (name, path, exec, follow, exact_mode) in file_checks {
+            let st_res = if follow { linux::stat(path) } else { linux::lstat(path) };
+            match st_res {
+                Err(e) => problems.push(format!("{name}: {}: {e}", path.display())),
+                Ok(st) => {
+                    if st.kind != linux::Kind::File {
+                        problems.push(format!("{name}: {} is not a regular file", path.display()));
+                        continue;
+                    }
+                    if st.uid != 0 {
+                        problems.push(format!("{name}: {} is owned by uid {}, not root", path.display(), st.uid));
+                    }
+                    if st.mode & 0o022 != 0 {
+                        problems.push(format!("{name}: {} is writable by group or others ({:o})", path.display(), st.mode));
+                    }
+                    if let Some(expected) = exact_mode {
+                        if st.mode != expected {
+                            problems.push(format!(
+                                "{name}: {} must have mode {:04o} (is {:04o})",
+                                path.display(),
+                                expected,
+                                st.mode
+                            ));
+                        }
+                    }
+                    if exec && st.mode & 0o111 == 0 {
+                        problems.push(format!("{name}: {} is not executable", path.display()));
+                    }
+                    report.push(format!("{name}: {} ({} bytes, root's, mode {:o})", path.display(), st.size, st.mode));
+                }
+            }
+        }
+        if self.firecracker.file_name().map(|n| n != "firecracker").unwrap_or(true) {
+            problems.push(format!(
+                "firecracker: {} is not a file named `firecracker`: the jailer names the jail after it",
+                self.firecracker.display()
+            ));
+        }
+        let state = match linux::stat(&self.state_dir) {
+            Err(e) => {
+                problems.push(format!("state_dir: {}: {e}", self.state_dir.display()));
+                return;
+            }
+            Ok(st) => st,
+        };
+        if state.kind != linux::Kind::Dir {
+            problems.push(format!("state_dir: {} is not a directory", self.state_dir.display()));
+            return;
+        }
+        report.push(format!("state_dir: {} (mode {:o})", self.state_dir.display(), state.mode));
+        let mut same_fs: Vec<(String, &PathBuf)> = vec![
+            ("kernel".into(), &self.kernel),
+            ("image".into(), &self.image),
+        ];
+        for (name, path) in &self.bundles {
+            same_fs.push((format!("bundles.{name}"), path));
+        }
+        for (name, path) in same_fs {
+            if let Ok(st) = linux::stat(path) {
+                if st.dev != state.dev {
+                    problems.push(format!(
+                        "{name}: {} and the state directory are not on one filesystem: the jail's hard links need it",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        // The vsock socket's path is bounded by sockaddr_un (108 bytes with its NUL).
+        let longest = self
+            .state_dir
+            .join("jail/firecracker")
+            .join("x".repeat(40))
+            .join("root/v.sock_1080");
+        if longest.as_os_str().len() > 107 {
+            problems.push(format!(
+                "state_dir: {} is too long: a jail's socket path would exceed 107 bytes",
+                self.state_dir.display()
+            ));
+        }
+        match linux::statfs_available(&self.state_dir) {
+            Ok(free) => report.push(format!("state filesystem: {free} bytes free")),
+            Err(e) => problems.push(format!("state_dir: {e}")),
+        }
+    }
+}
+
+fn valid_prefix(p: &str) -> bool {
+    parse_prefix(p).is_some()
+}
+
+/// A prefix `10.0.0.0/8` or `fd00::/8`, as `own_addresses` holds them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cidr {
+    pub addr: std::net::IpAddr,
+    pub len: u8,
+}
+
+/// Parses `addr/len`, or a bare address (its whole length), as the proxy's `Prefix::parse`
+/// does: the length must fit the address, and no bit may be set past the length (the proxy
+/// refuses a prefix with host bits at its start).
+pub fn parse_prefix(text: &str) -> Option<Cidr> {
+    let (a, l) = match text.split_once('/') {
+        Some((a, l)) => (a, Some(l)),
+        None => (text, None),
+    };
+    let addr: std::net::IpAddr = a.parse().ok()?;
+    let max: u8 = if addr.is_ipv4() { 32 } else { 128 };
+    let len = match l {
+        None => max,
+        Some(l) if !l.is_empty() && l.bytes().all(|b| b.is_ascii_digit()) => l.parse().ok()?,
+        Some(_) => return None,
+    };
+    if len > max {
+        return None;
+    }
+    if first_address(addr, len) != addr {
+        return None;
+    }
+    Some(Cidr { addr, len })
+}
+
+/// The address with the bits past `len` cleared.
+fn first_address(addr: std::net::IpAddr, len: u8) -> std::net::IpAddr {
+    match addr {
+        std::net::IpAddr::V4(v4) => {
+            let bits = u32::from(v4);
+            let mask = if len == 0 { 0 } else { u32::MAX << (32 - len as u32) };
+            std::net::IpAddr::V4(std::net::Ipv4Addr::from(bits & mask))
+        }
+        std::net::IpAddr::V6(v6) => {
+            let bits = u128::from(v6);
+            let mask = if len == 0 { 0 } else { u128::MAX << (128 - len as u32) };
+            std::net::IpAddr::V6(std::net::Ipv6Addr::from(bits & mask))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text() -> String {
+        String::from(
+            r#"
+listen = { path = "/run/sb-runner/api.sock", uid = "sandbox-broker" }
+state_dir = "/var/lib/sb-runner"
+jailer = "/opt/sb-runner/jailer"
+firecracker = "/opt/sb-runner/firecracker"
+proxy = "/opt/sb-runner/sb-proxy"
+kernel = "/var/lib/sb-runner/images/vmlinux-6.18.62"
+image = "/var/lib/sb-runner/images/sandbox-base.ext4"
+vm_uid_base = 900000
+proxy_uid_base = 910000
+slots = 8
+"#
+        )
+    }
+
+    #[test]
+    fn parses_the_example_with_defaults() {
+        let cfg: Config = toml::from_str(&text()).unwrap();
+        assert_eq!(cfg.limits, DEFAULT_LIMITS);
+        assert_eq!(cfg.slot(3).vm_uid, 900003);
+        assert_eq!(cfg.slot(3).proxy_uid, 910003);
+        assert_eq!(cfg.slot(3).cid, 6);
+        assert!(cfg.own_addresses.is_empty());
+    }
+
+    #[test]
+    fn a_bad_value_does_not_parse() {
+        let t = text() + "\nslots = \"eight\"\n";
+        assert!(toml::from_str::<Config>(&t).is_err());
+        let t = text() + "\nlimits = { vcpus_max = \"two\" }\n";
+        assert!(toml::from_str::<Config>(&t).is_err());
+        let t = text() + "\nunknown_key = 1\n";
+        assert!(toml::from_str::<Config>(&t).is_err());
+    }
+
+    #[test]
+    fn checks_refuse_the_wrong_values() {
+        let base = |key: &str| -> String {
+            // the base without the line the case overrides
+            text().lines().filter(|l| !l.starts_with(&format!("{key} = "))).collect::<Vec<_>>().join("\n")
+        };
+        for (extra, word) in [
+            ("slots = 0", "slots"),
+            ("vm_uid_base = 0", "root"),
+            ("vm_uid_base = 910000", "overlap"),
+            ("[limits]\nvcpus_max = 0", "vcpus_max"),
+            ("[limits]\nvmm_overhead_mib = 0", "vmm_overhead_mib"),
+            ("[limits]\nproxy_mem_mib = 0", "proxy_mem_mib"),
+            ("[limits]\nmem_budget_mib = 2000\nmem_mib_max = 1900", "mem_budget_mib"),
+            ("[limits]\nhalt_grace_secs = 0", "halt_grace_secs"),
+            ("own_addresses = [\"10.0.0.0/40\"]", "own_addresses"),
+            ("kernel = \"vmlinux\"", "absolute"),
+        ] {
+            let key = extra.split('=').next().unwrap().trim();
+            let t = base(key) + "\n" + extra + "\n";
+            let cfg: Config = toml::from_str(&t).unwrap();
+            let problems = cfg.check().unwrap_err();
+            assert!(problems.iter().any(|p| p.contains(word)), "{extra}: {problems:?}");
+        }
+    }
+
+    #[test]
+    fn checks_the_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        for name in ["jailer", "firecracker", "sb-proxy"] {
+            let p = bin.join(name);
+            std::fs::write(&p, b"#!").unwrap();
+            let mut m = std::fs::metadata(&p).unwrap().permissions();
+            use std::os::unix::fs::PermissionsExt;
+            m.set_mode(0o755);
+            std::fs::set_permissions(&p, m.clone()).unwrap();
+        }
+        let img = dir.path().join("img");
+        std::fs::create_dir(&img).unwrap();
+        let kernel = img.join("vmlinux");
+        let image = img.join("sandbox-base.ext4");
+        std::fs::write(&kernel, b"k").unwrap();
+        std::fs::write(&image, b"i").unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir(&state).unwrap();
+        let t = format!(
+            "listen = {{ path = \"/run/x.sock\", uid = \"0\" }}\nstate_dir = {:?}\njailer = {:?}\nfirecracker = {:?}\nproxy = {:?}\nkernel = {:?}\nimage = {:?}\nvm_uid_base = 900000\nproxy_uid_base = 910000\nslots = 8\n",
+            state, bin.join("jailer"), bin.join("firecracker"), bin.join("sb-proxy"), kernel, image
+        );
+        let cfg: Config = toml::from_str(&t).unwrap();
+        let report = cfg.check();
+        if linux::is_root() {
+            assert!(report.is_ok(), "{report:?}");
+        } else {
+            // Not root, the files are ours: the owner check says so, five times over.
+            let problems = report.unwrap_err();
+            assert!(problems.iter().filter(|p| p.contains("not root")).count() == 5, "{problems:?}");
+        }
+        std::fs::write(bin.join("fc"), b"#!").unwrap();
+        let t2 = t.replace("bin/firecracker\"", "bin/fc\"");
+        assert!(t2 != t);
+        let cfg2: Config = toml::from_str(&t2).unwrap();
+        let problems = cfg2.check().unwrap_err();
+        assert!(problems.iter().any(|p| p.contains("named `firecracker`")), "{problems:?}");
+    }
+
+    #[test]
+    fn prefixes() {
+        assert_eq!(parse_prefix("10.0.0.0/8"), Some(Cidr { addr: "10.0.0.0".parse().unwrap(), len: 8 }));
+        assert_eq!(parse_prefix("fd00::/8").unwrap().len, 8);
+        assert!(parse_prefix("10.0.0.0/33").is_none());
+        assert_eq!(parse_prefix("10.1.2.3").unwrap().len, 32, "a bare address is its whole length");
+        assert!(parse_prefix("10.0.0.1/8").is_none(), "host bits past the length");
+        assert!(parse_prefix("fd00::1/8").is_none(), "host bits past the length");
+        assert!(parse_prefix("x/8").is_none());
+        assert!(parse_prefix("10.0.0.0/x").is_none());
+    }
+
+    #[test]
+    fn max_lifetime_accepts_over_24h_and_rejects_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        for name in ["jailer", "firecracker", "sb-proxy"] {
+            let p = bin.join(name);
+            std::fs::write(&p, b"#!").unwrap();
+            let mut m = std::fs::metadata(&p).unwrap().permissions();
+            use std::os::unix::fs::PermissionsExt;
+            m.set_mode(0o755);
+            std::fs::set_permissions(&p, m).unwrap();
+        }
+        let img = dir.path().join("img");
+        std::fs::create_dir(&img).unwrap();
+        let kernel = img.join("vmlinux");
+        let image = img.join("sandbox-base.ext4");
+        for p in [&kernel, &image] {
+            std::fs::write(p, b"img").unwrap();
+            let mut m = std::fs::metadata(p).unwrap().permissions();
+            use std::os::unix::fs::PermissionsExt;
+            m.set_mode(0o644);
+            std::fs::set_permissions(p, m).unwrap();
+        }
+        let state = dir.path().join("state");
+        std::fs::create_dir(&state).unwrap();
+        let base = format!(
+            "listen = {{ path = \"/run/x.sock\", uid = \"0\" }}\nstate_dir = {:?}\njailer = {:?}\nfirecracker = {:?}\nproxy = {:?}\nkernel = {:?}\nimage = {:?}\nvm_uid_base = 900000\nproxy_uid_base = 910000\nslots = 8\n",
+            state, bin.join("jailer"), bin.join("firecracker"), bin.join("sb-proxy"), kernel, image
+        );
+
+        let seven_days = format!("{base}\n[limits]\nmax_lifetime_secs = 604800\n");
+        let cfg: Config = toml::from_str(&seven_days).unwrap();
+        assert_eq!(cfg.limits.max_lifetime_secs, 604_800);
+        let res = cfg.check();
+        if linux::is_root() {
+            assert!(res.is_ok(), "{res:?}");
+        } else {
+            let problems = res.unwrap_err();
+            assert_eq!(problems.len(), 5, "{problems:?}");
+            assert!(problems.iter().all(|p| p.contains("not root")), "{problems:?}");
+        }
+
+        let zero = format!("{base}\n[limits]\nmax_lifetime_secs = 0\n");
+        let cfg_zero: Config = toml::from_str(&zero).unwrap();
+        let problems = cfg_zero.check().unwrap_err();
+        assert!(
+            problems.iter().any(|p| p.contains("max_lifetime_secs")),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn bundles_are_validated_like_image() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        for name in ["jailer", "firecracker", "sb-proxy"] {
+            let p = bin.join(name);
+            std::fs::write(&p, b"#!").unwrap();
+            let mut m = std::fs::metadata(&p).unwrap().permissions();
+            m.set_mode(0o755);
+            std::fs::set_permissions(&p, m).unwrap();
+        }
+        let img = dir.path().join("img");
+        std::fs::create_dir(&img).unwrap();
+        let kernel = img.join("vmlinux");
+        let image = img.join("sandbox-base.ext4");
+        let bundle = img.join("bot-runtime.ext4");
+        for p in [&kernel, &image, &bundle] {
+            std::fs::write(p, b"img").unwrap();
+            let mut m = std::fs::metadata(p).unwrap().permissions();
+            m.set_mode(0o644);
+            std::fs::set_permissions(p, m).unwrap();
+        }
+        let state = dir.path().join("state");
+        std::fs::create_dir(&state).unwrap();
+        let base = format!(
+            "listen = {{ path = \"/run/x.sock\", uid = \"0\" }}\nstate_dir = {:?}\njailer = {:?}\nfirecracker = {:?}\nproxy = {:?}\nkernel = {:?}\nimage = {:?}\nvm_uid_base = 900000\nproxy_uid_base = 910000\nslots = 8\n",
+            state, bin.join("jailer"), bin.join("firecracker"), bin.join("sb-proxy"), kernel, image
+        );
+
+        // Bad bundle id and relative path refused before stat.
+        let bad_id: Config = toml::from_str(&format!("{base}\n[bundles]\nBad_Id = {:?}\n", bundle)).unwrap();
+        assert!(bad_id.check().unwrap_err().iter().any(|p| p.contains("bundles.Bad_Id")));
+        let rel: Config = toml::from_str(&format!("{base}\n[bundles]\nbot-runtime = \"rel.ext4\"\n")).unwrap();
+        assert!(rel.check().unwrap_err().iter().any(|p| p.contains("absolute")));
+
+        // Valid bundle path checked (mode/owner).
+        let mut ww = std::fs::metadata(&bundle).unwrap().permissions();
+        ww.set_mode(0o666);
+        std::fs::set_permissions(&bundle, ww).unwrap();
+        let cfg_ww: Config = toml::from_str(&format!("{base}\n[bundles]\nbot-runtime = {:?}\n", bundle)).unwrap();
+        let errs = cfg_ww.check().unwrap_err();
+        assert!(errs.iter().any(|p| p.contains("bundles.bot-runtime") && p.contains("writable")), "{errs:?}");
+
+        let mut ro = std::fs::metadata(&bundle).unwrap().permissions();
+        ro.set_mode(0o644);
+        std::fs::set_permissions(&bundle, ro.clone()).unwrap();
+        let cfg_644: Config = toml::from_str(&format!("{base}\n[bundles]\nbot-runtime = {:?}\n", bundle)).unwrap();
+        let errs_644 = cfg_644.check().unwrap_err();
+        assert!(errs_644.iter().any(|p| p.contains("bundles.bot-runtime") && p.contains("0444")), "{errs_644:?}");
+
+        ro.set_mode(0o444);
+        std::fs::set_permissions(&bundle, ro).unwrap();
+
+        // Symlinked bundle is rejected by lstat.
+        let bundle_link = img.join("bot-link.ext4");
+        std::os::unix::fs::symlink(&bundle, &bundle_link).unwrap();
+        let cfg_link: Config = toml::from_str(&format!("{base}\n[bundles]\nbot-runtime = {:?}\n", bundle_link)).unwrap();
+        let errs = cfg_link.check().unwrap_err();
+        assert!(errs.iter().any(|p| p.contains("bundles.bot-runtime") && p.contains("not a regular file")), "{errs:?}");
+
+        let cfg_ok: Config = toml::from_str(&format!("{base}\n[bundles]\nbot-runtime = {:?}\n", bundle)).unwrap();
+        let res = cfg_ok.check();
+        if linux::is_root() {
+            assert!(res.is_ok(), "{res:?}");
+        } else {
+            let errs = res.unwrap_err();
+            assert_eq!(errs.len(), 6, "5 base files + 1 bundle not root: {errs:?}");
+            assert!(errs.iter().any(|p| p.contains("bundles.bot-runtime") && p.contains("not root")));
+        }
+    }
+
+    #[test]
+    fn cap_config_validation() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        for name in ["jailer", "firecracker", "sb-proxy", "sb-cap-front"] {
+            let p = bin.join(name);
+            std::fs::write(&p, b"#!").unwrap();
+            let mut m = std::fs::metadata(&p).unwrap().permissions();
+            m.set_mode(0o755);
+            std::fs::set_permissions(&p, m).unwrap();
+        }
+        let img = dir.path().join("img");
+        std::fs::create_dir(&img).unwrap();
+        let kernel = img.join("vmlinux");
+        let image = img.join("sandbox-base.ext4");
+        for p in [&kernel, &image] {
+            std::fs::write(p, b"img").unwrap();
+            let mut m = std::fs::metadata(p).unwrap().permissions();
+            m.set_mode(0o644);
+            std::fs::set_permissions(p, m).unwrap();
+        }
+        let state = dir.path().join("state");
+        std::fs::create_dir(&state).unwrap();
+        let base = format!(
+            "listen = {{ path = \"/run/x.sock\", uid = \"0\" }}\nstate_dir = {:?}\njailer = {:?}\nfirecracker = {:?}\nproxy = {:?}\nkernel = {:?}\nimage = {:?}\nvm_uid_base = 900000\nproxy_uid_base = 910000\nslots = 8\n",
+            state, bin.join("jailer"), bin.join("firecracker"), bin.join("sb-proxy"), kernel, image
+        );
+
+        // Partial cap config (including missing cap_service_uid) is refused.
+        let partial: Config = toml::from_str(&format!("{base}\ncap_front = {:?}\n", bin.join("sb-cap-front"))).unwrap();
+        assert!(partial.check().unwrap_err().iter().any(|p| p.contains("all five")));
+        let missing_service_uid: Config = toml::from_str(&format!(
+            "{base}\ncap_front = {:?}\ncap_uid_base = 920000\ncap_front_sock = \"/run/sb-cap/front.sock\"\ncap_register_sock = \"/run/sb-cap/register.sock\"\n",
+            bin.join("sb-cap-front")
+        ))
+        .unwrap();
+        assert!(missing_service_uid.check().unwrap_err().iter().any(|p| p.contains("all five")));
+
+        // cap_uid_base = 0 and overlap are refused.
+        let cap_tail = format!(
+            "cap_front = {:?}\ncap_front_sock = \"/run/sb-cap/front.sock\"\ncap_register_sock = \"/run/sb-cap/register.sock\"\ncap_service_uid = 930000\n",
+            bin.join("sb-cap-front")
+        );
+        let zero_uid: Config = toml::from_str(&format!("{base}\n{cap_tail}\ncap_uid_base = 0\n")).unwrap();
+        assert!(zero_uid.check().unwrap_err().iter().any(|p| p.contains("cap_uid_base")));
+
+        let overlap_vm: Config = toml::from_str(&format!("{base}\n{cap_tail}\ncap_uid_base = 900007\n")).unwrap();
+        assert!(overlap_vm.check().unwrap_err().iter().any(|p| p.contains("overlap")));
+
+        let overlap_proxy: Config = toml::from_str(&format!("{base}\n{cap_tail}\ncap_uid_base = 910007\n")).unwrap();
+        assert!(overlap_proxy.check().unwrap_err().iter().any(|p| p.contains("overlap")));
+
+        // Relative socket path refused.
+        let rel: Config = toml::from_str(&format!(
+            "{base}\ncap_front = {:?}\ncap_uid_base = 920000\ncap_front_sock = \"front.sock\"\ncap_register_sock = \"/run/sb-cap/register.sock\"\ncap_service_uid = 930000\n",
+            bin.join("sb-cap-front")
+        ))
+        .unwrap();
+        assert!(rel.check().unwrap_err().iter().any(|p| p.contains("cap_front_sock") && p.contains("absolute")));
+
+        // cap_front_mem_mib = 0 and budget too small for cap_front_mem_mib refused.
+        let zero_mem: Config = toml::from_str(&format!(
+            "{base}\n{cap_tail}\ncap_uid_base = 920000\n[limits]\ncap_front_mem_mib = 0\n"
+        ))
+        .unwrap();
+        assert!(zero_mem.check().unwrap_err().iter().any(|p| p.contains("cap_front_mem_mib")));
+
+        let small_budget: Config = toml::from_str(&format!(
+            "{base}\n{cap_tail}\ncap_uid_base = 920000\n[limits]\nmem_mib_max = 1024\nmem_budget_mib = 1216\n"
+        ))
+        .unwrap();
+        assert!(small_budget.check().unwrap_err().iter().any(|p| p.contains("mem_budget_mib")));
+
+        // Complete valid cap config passes (checking 6 files).
+        let ok_cfg: Config = toml::from_str(&format!("{base}\n{cap_tail}\ncap_uid_base = 920000\n")).unwrap();
+        assert_eq!(ok_cfg.slot(3).cap_uid, Some(920003));
+        assert_eq!(ok_cfg.limits.cap_front_mem_mib, 32);
+        let res = ok_cfg.check();
+        if linux::is_root() {
+            assert!(res.is_ok(), "{res:?}");
+        } else {
+            let errs = res.unwrap_err();
+            assert_eq!(errs.len(), 6, "5 base files + cap_front: {errs:?}");
+            assert!(errs.iter().any(|p| p.contains("cap_front") && p.contains("not root")));
+        }
+    }
+}

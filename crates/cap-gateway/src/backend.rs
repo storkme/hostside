@@ -1,0 +1,328 @@
+//! One exchange with what is behind a capability, and the `backend` kind's
+//! own rules: a call goes to a tool listening on a Unix socket of this host
+//! (docs/cap.md, *Writing a tool*; proposal 0005, `R-18b`).
+//!
+//! The gateway has judged who is calling and what they may ask before any
+//! of this runs. Here the call is rebuilt for the tool: the path from the
+//! pieces that passed, the caller's own headers minus everything that claims
+//! an identity or steers a connection, and the principal stamped on in
+//! `Capability-*` headers that only the gateway can set (a guest's are
+//! stripped by its front, and refused here if one arrives). The tool trusts
+//! those headers because its socket admits the gateway's uid alone (`A-16`).
+//!
+//! No credential is attached: a tool holds its own.
+
+use std::path::Path;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use bytes::Bytes;
+use hyper::body::{Body, Frame, Incoming, SizeHint};
+use hyper::header::{HeaderMap, HeaderName, HeaderValue, CONNECTION, CONTENT_LENGTH, HOST, TRANSFER_ENCODING};
+use hyper::{Method, Request, Response, StatusCode, Version};
+use hyper_util::rt::TokioIo;
+use tokio::net::UnixStream;
+use tokio::sync::watch;
+
+use crate::outbound::BoxIo;
+use crate::table::cancelled;
+
+pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Why a call that was admitted did not reach an answer: the word it is
+/// counted under, the status the caller gets, and what it is told.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    pub word: &'static str,
+    pub status: StatusCode,
+    /// Plain ASCII, one sentence or two. Built from the gateway's own words, the grant's own
+    /// settings, and at most a capability name the caller asked for when that is a plain name
+    /// (`serve::not_granted`): never from any other byte the caller sent.
+    pub message: std::borrow::Cow<'static, str>,
+}
+
+pub const REVOKED: Refusal = Refusal { word: "revoked", status: StatusCode::FORBIDDEN, message: std::borrow::Cow::Borrowed("the grant was withdrawn while the call was in flight") };
+pub const UPSTREAM_ERROR: Refusal = Refusal { word: "upstream_error", status: StatusCode::BAD_GATEWAY, message: std::borrow::Cow::Borrowed("the tool behind this capability failed") };
+pub const UPSTREAM_TIMEOUT: Refusal = Refusal { word: "upstream_timeout", status: StatusCode::GATEWAY_TIMEOUT, message: std::borrow::Cow::Borrowed("the tool behind this capability did not answer in time") };
+pub const TOO_LARGE: Refusal = Refusal { word: "too_large", status: StatusCode::PAYLOAD_TOO_LARGE, message: std::borrow::Cow::Borrowed("the request body is over this capability's limit") };
+pub const ANSWER_TOO_LARGE: Refusal = Refusal { word: "too_large", status: StatusCode::BAD_GATEWAY, message: std::borrow::Cow::Borrowed("the tool's answer is over this capability's limit") };
+
+/// The connection task of one upstream exchange, ended with whoever holds this.
+pub struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// A caller's request body on its way to a tool: counted, and cut at the limit.
+struct Limited {
+    inner: Incoming,
+    left: u64,
+    sent: Arc<AtomicU64>,
+    exceeded: Arc<AtomicBool>,
+}
+
+impl Body for Limited {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        loop {
+            match std::task::ready!(Pin::new(&mut self.inner).poll_frame(cx)) {
+                None => return Poll::Ready(None),
+                Some(Err(e)) => return Poll::Ready(Some(Err(e.into()))),
+                Some(Ok(frame)) => {
+                    // Trailers are not carried.
+                    let Ok(data) = frame.into_data() else { continue };
+                    if data.len() as u64 > self.left {
+                        self.exceeded.store(true, Ordering::SeqCst);
+                        return Poll::Ready(Some(Err("request body over the limit".into())));
+                    }
+                    self.left -= data.len() as u64;
+                    self.sent.fetch_add(data.len() as u64, Ordering::Relaxed);
+                    return Poll::Ready(Some(Ok(Frame::data(data))));
+                }
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+/// Whether a header's name claims to be the gateway's: `Capability-…`, with
+/// `_` read as `-` (some stacks fold the two).
+pub fn is_capability_header(name: &HeaderName) -> bool {
+    let s = name.as_str();
+    s.len() >= 11 && s.as_bytes()[..10].eq_ignore_ascii_case(b"capability") && matches!(s.as_bytes()[10], b'-' | b'_')
+}
+
+/// The headers `Connection` names, which go no further than one hop.
+fn connection_tokens(headers: &HeaderMap) -> Vec<String> {
+    let mut out = Vec::new();
+    for v in headers.get_all(CONNECTION) {
+        if let Ok(s) = v.to_str() {
+            out.extend(s.split(',').map(|t| t.trim().to_ascii_lowercase()).filter(|t| !t.is_empty()));
+        }
+    }
+    out
+}
+
+const HOP_BY_HOP: [&str; 8] = ["connection", "keep-alive", "te", "trailer", "upgrade", "transfer-encoding", "proxy-connection", "proxy-authenticate"];
+
+/// A caller's header that does not go on to a tool: anything hop-by-hop,
+/// anything that names a credential, a host or where the call came from,
+/// anything that frames the body (the gateway writes the one
+/// `Content-Length` a tool sees), and anything that claims to be the
+/// gateway's.
+fn stripped_from_request(name: &HeaderName, tokens: &[String]) -> bool {
+    let s = name.as_str();
+    HOP_BY_HOP.contains(&s)
+        || matches!(s, "authorization" | "host" | "cookie" | "forwarded" | "expect" | "content-length")
+        || s.starts_with("proxy-")
+        || s.starts_with("x-forwarded-")
+        // A method override would let a tool's middleware run a method the
+        // capability does not list; a rerouting header, a path or host it
+        // does not name.
+        || s.starts_with("x-http-method")
+        || s == "x-method-override"
+        || crate::config::REROUTING.contains(&s)
+        || is_capability_header(name)
+        || tokens.iter().any(|t| t == s)
+}
+
+/// A tool's header that does not go back to the caller.
+fn stripped_from_response(name: &HeaderName, tokens: &[String]) -> bool {
+    let s = name.as_str();
+    HOP_BY_HOP.contains(&s) || matches!(s, "set-cookie" | "set-cookie2") || is_capability_header(name) || tokens.iter().any(|t| t == s)
+}
+
+/// The response headers a caller is sent: the tool's, minus the above.
+pub fn response_headers(from: &HeaderMap) -> HeaderMap {
+    let tokens = connection_tokens(from);
+    let mut out = HeaderMap::with_capacity(from.len());
+    for (name, value) in from {
+        if !stripped_from_response(name, &tokens) {
+            out.append(name.clone(), value.clone());
+        }
+    }
+    out
+}
+
+/// A tool's answer, its head read and its body still to come.
+pub struct Forwarded {
+    pub response: Response<Incoming>,
+    pub conn: AbortOnDrop,
+}
+
+pub type ReqBody = http_body_util::combinators::BoxBody<Bytes, BoxError>;
+
+/// A caller's request body of a declared length, passed on as it arrives:
+/// counted, and cut if it runs past the limit.
+pub fn limited(inner: Incoming, limit: u64, sent: Arc<AtomicU64>, exceeded: Arc<AtomicBool>) -> ReqBody {
+    use http_body_util::BodyExt;
+    Limited { inner, left: limit, sent, exceeded }.boxed()
+}
+
+/// One call as it leaves the gateway.
+pub struct Outgoing {
+    pub method: Method,
+    /// Every header that goes on but `Host` and `Content-Length`, which
+    /// are written here: built by the capability's kind, never the
+    /// caller's as they came.
+    pub headers: HeaderMap,
+    pub host: HeaderValue,
+    pub body: ReqBody,
+    /// The body's length, known before a byte is sent: the gateway writes
+    /// the one `Content-Length` an upstream sees, and no caller's.
+    pub length: u64,
+    /// What is asked for, built from pieces already judged.
+    pub path_and_query: String,
+    /// Set by [`limited`] if the body ran past its limit.
+    pub exceeded: Arc<AtomicBool>,
+}
+
+/// What a tool is sent of a caller's headers: all of them but the ones
+/// that claim an identity, steer a connection or frame a body; and then
+/// the gateway's own stamps, which say who is calling.
+pub fn tool_headers(caller: &HeaderMap, stamps: &[(&'static str, String)]) -> Result<HeaderMap, Refusal> {
+    let tokens = connection_tokens(caller);
+    let mut headers = HeaderMap::with_capacity(caller.len() + stamps.len());
+    for (name, value) in caller {
+        if !stripped_from_request(name, &tokens) {
+            headers.append(name.clone(), value.clone());
+        }
+    }
+    for (name, value) in stamps {
+        let value = HeaderValue::from_str(value).map_err(|_| UPSTREAM_ERROR)?;
+        headers.insert(HeaderName::from_static(name), value);
+    }
+    Ok(headers)
+}
+
+/// Connects to a tool's socket.
+pub async fn connect_unix(socket: &Path, cancel: &mut watch::Receiver<bool>) -> Result<BoxIo, Refusal> {
+    tokio::select! {
+        _ = cancelled(cancel) => Err(REVOKED),
+        r = tokio::time::timeout(CONNECT_TIMEOUT, UnixStream::connect(socket)) => match r {
+            Ok(Ok(s)) => Ok(Box::new(s)),
+            Ok(Err(_)) => Err(UPSTREAM_ERROR),
+            Err(_) => Err(UPSTREAM_TIMEOUT),
+        },
+    }
+}
+
+/// Sends one call on a connection made for it and waits for the response's
+/// head. One connection carries one exchange.
+pub async fn exchange(io: BoxIo, head_timeout: Duration, call: Outgoing, cancel: &mut watch::Receiver<bool>) -> Result<Forwarded, Refusal> {
+    let (mut sender, conn) = tokio::select! {
+        _ = cancelled(cancel) => return Err(REVOKED),
+        r = tokio::time::timeout(CONNECT_TIMEOUT, hyper::client::conn::http1::handshake(TokioIo::new(io))) => match r {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(_)) => return Err(UPSTREAM_ERROR),
+            Err(_) => return Err(UPSTREAM_TIMEOUT),
+        },
+    };
+    let conn = AbortOnDrop(tokio::spawn(async move {
+        let _ = conn.await;
+    }));
+
+    let is_head = call.method == Method::HEAD;
+    let mut headers = call.headers;
+    headers.insert(HOST, call.host);
+    headers.remove(TRANSFER_ENCODING);
+    if call.length > 0 || matches!(call.method, Method::POST | Method::PUT | Method::PATCH) {
+        headers.insert(CONTENT_LENGTH, HeaderValue::from(call.length));
+    } else {
+        headers.remove(CONTENT_LENGTH);
+    }
+    let mut out = Request::new(call.body);
+    *out.method_mut() = call.method;
+    *out.uri_mut() = call.path_and_query.parse().map_err(|_| UPSTREAM_ERROR)?;
+    *out.version_mut() = Version::HTTP_11;
+    *out.headers_mut() = headers;
+
+    let response = tokio::select! {
+        _ = cancelled(cancel) => return Err(REVOKED),
+        r = tokio::time::timeout(head_timeout, sender.send_request(out)) => match r {
+            Err(_) => return Err(UPSTREAM_TIMEOUT),
+            Ok(Err(_)) if call.exceeded.load(Ordering::SeqCst) => return Err(TOO_LARGE),
+            Ok(Err(_)) => return Err(UPSTREAM_ERROR),
+            Ok(Ok(r)) => r,
+        },
+    };
+    // An answer the gateway could not frame for its caller is no answer: a
+    // 1.0 or close-delimited body ends when the connection does, so one cut
+    // short would read as whole. And nothing here is ever upgraded.
+    if response.version() != Version::HTTP_11 || response.status().is_informational() || close_delimited(&response, is_head) {
+        return Err(UPSTREAM_ERROR);
+    }
+    Ok(Forwarded { response, conn })
+}
+
+fn close_delimited(r: &Response<Incoming>, is_head: bool) -> bool {
+    if is_head || matches!(r.status(), StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED) {
+        return false;
+    }
+    let chunked = r
+        .headers()
+        .get_all(TRANSFER_ENCODING)
+        .iter()
+        .any(|v| v.to_str().is_ok_and(|s| s.split(',').any(|t| t.trim().eq_ignore_ascii_case("chunked"))));
+    !chunked && !r.headers().contains_key(CONTENT_LENGTH)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn name(s: &str) -> HeaderName {
+        HeaderName::from_bytes(s.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn a_claim_to_be_the_gateway_is_seen_in_either_spelling() {
+        for yes in ["capability-agent", "Capability-Sandbox", "capability_scope", "CAPABILITY_X", "capability-"] {
+            assert!(is_capability_header(&name(yes)), "{yes}");
+        }
+        for no in ["capability", "capabilityagent", "x-capability-agent", "capabilities-agent", "cap-agent"] {
+            assert!(!is_capability_header(&name(no)), "{no}");
+        }
+    }
+
+    #[test]
+    fn what_goes_on_and_what_does_not() {
+        let tokens = vec!["x-hop".to_string()];
+        for gone in [
+            "authorization", "host", "cookie", "forwarded", "expect", "connection", "keep-alive", "te", "trailer", "upgrade",
+            "transfer-encoding", "proxy-authorization", "proxy-connection", "proxy-anything", "x-forwarded-for", "x-forwarded-host",
+            "capability-agent", "capability_sandbox", "x-hop",
+            "x-http-method-override", "x-http-method", "x-method-override",
+            "x-original-url", "x-rewrite-url", "x-override-url", "x-original-host", "x-host", "x-forwarded", "via",
+        ] {
+            assert!(stripped_from_request(&name(gone), &tokens), "{gone}");
+        }
+        assert!(stripped_from_request(&name("content-length"), &tokens), "the gateway writes its own");
+        for kept in ["content-type", "accept", "user-agent", "x-request-id", "if-none-match"] {
+            assert!(!stripped_from_request(&name(kept), &tokens), "{kept}");
+        }
+        for gone in ["set-cookie", "set-cookie2", "connection", "transfer-encoding", "capability-refusal", "capability_agent", "x-hop"] {
+            assert!(stripped_from_response(&name(gone), &tokens), "{gone}");
+        }
+        for kept in ["content-type", "content-length", "etag", "www-authenticate", "retry-after"] {
+            assert!(!stripped_from_response(&name(kept), &tokens), "{kept}");
+        }
+    }
+}

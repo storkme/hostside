@@ -1,0 +1,1286 @@
+//! sandbox-broker: lets the assistant and the chat bot use sandbox guests (Firecracker
+//! microVMs, started by a runner) through narrow, logged operations. See
+//! SPEC.md. The broker speaks to the runner (docs/runner.md) and, through its
+//! `open`, to the guest agent (docs/engine.md); `/v1` keeps its paths. What
+//! the agents ask of it is kept in its private audit (ADR-0009, `audit`),
+//! read on the host by `sandbox-broker audit` and `ps` (`admin`).
+
+pub mod admin;
+pub mod agent;
+mod api;
+pub mod audit;
+pub mod config;
+pub mod control;
+mod db;
+pub mod error;
+mod metrics;
+pub mod rules;
+pub mod runner;
+pub mod sweep;
+
+use crate::config::{AgentCfg, Config};
+use crate::db::{CmdRow, Db, Row, VISIBLE};
+use crate::audit::outcome;
+use crate::error::BrokerError;
+use axum::routing::get;
+use axum::Router;
+use rusqlite::params;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::SocketAddr;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+use tokio::net::{TcpListener, UnixListener, UnixStream};
+use tokio::sync::Notify;
+use tracing::{error, info, warn};
+
+/// Why a session ended, as `sandbox_broker_guest_ends_total{reason}` counts
+/// it: closed words, nothing of a sandbox's own. The runner's own word for an
+/// end wins where it says more than the broker's cause (a stop that finds
+/// the guest ended by its deadline is a `timeout`); see `App::end_reason`.
+pub mod end {
+    /// The agent's own stop.
+    pub const STOP: &str = "stop";
+    /// A delete of a running sandbox: the agent's, or the sweep's of an
+    /// unused persistent one.
+    pub const DELETE: &str = "delete";
+    /// The sweep's idle stop.
+    pub const IDLE: &str = "idle";
+    /// The sweep stopped it because the runner would not cut its network.
+    pub const CUT_NETWORK: &str = "cut_network";
+    /// A create that failed once its guest ran (the clone, the workspace),
+    /// stopped and deleted again.
+    pub const CREATE_FAILED: &str = "create_failed";
+    /// A create whose client hung up before the answer, deleted again.
+    pub const CREATE_UNDONE: &str = "create_undone";
+    /// The runner's deadline.
+    pub const TIMEOUT: &str = "timeout";
+    /// The guest crashed, or was killed when its halt ran out of grace.
+    pub const CRASH: &str = "crash";
+    /// The runner restarted under it.
+    pub const HOST_RESTART: &str = "host_restart";
+    /// The guest halted on its own (its notice says `sweep`).
+    pub const HALT: &str = "halt";
+    /// A guest the runner ran that the table did not count as running,
+    /// ended by the sweep (stopped, or deleted as an orphan).
+    pub const STRAY: &str = "stray";
+    /// The runner no longer had a running sandbox's guest.
+    pub const GONE: &str = "gone";
+    /// An end the runner gave a word the broker does not know.
+    pub const OTHER: &str = "other";
+    /// The control socket's stop (`POST /control/v1/sandboxes/{name}/stop`).
+    /// Counted only with `[control]` configured: its series joins the ends
+    /// when the control listener binds, so a broker without the socket
+    /// exports exactly the words below.
+    pub const CONTROL: &str = "control";
+
+    pub const ALL: &[&str] = &[
+        STOP, DELETE, IDLE, CUT_NETWORK, CREATE_FAILED, CREATE_UNDONE, TIMEOUT, CRASH, HOST_RESTART, HALT, STRAY,
+        GONE, OTHER,
+    ];
+}
+
+pub struct App {
+    pub cfg: Config,
+    db: Mutex<Db>,
+    runners: BTreeMap<String, runner::Runner>,
+    secrets: rules::Secrets,
+    metrics: metrics::Metrics,
+    notify: HashMap<String, Notify>,
+    /// Guests on a runner that aren't the broker's, logged once each.
+    foreign_seen: Mutex<HashSet<String>>,
+    /// One lock per sandbox row in use (see `lock`).
+    locks: Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>,
+    /// Each agent's slots for long calls (`long_call`), `long_calls_max` each.
+    long: HashMap<String, Arc<tokio::sync::Semaphore>>,
+    /// Half-close linger timeout (ms) for `/stream` once the client closes (`F-8`).
+    stream_linger_ms: std::sync::atomic::AtomicU64,
+}
+
+pub(crate) fn sha256(b: &[u8]) -> [u8; 32] {
+    Sha256::digest(b).into()
+}
+
+pub(crate) fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// `n` hex digits of the system's randomness: a request id (16), a database's
+/// tag (6).
+pub fn random_hex(n: usize) -> String {
+    use std::io::Read;
+    let mut raw = [0u8; 16];
+    let filled = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut raw))
+        .is_ok();
+    if !filled {
+        raw = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos().to_le_bytes())
+            .unwrap_or([0u8; 16]);
+    }
+    hex(&sha256(&raw))[..n].to_string()
+}
+
+impl App {
+    pub(crate) fn db(&self) -> MutexGuard<'_, Db> {
+        self.db.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn agent(&self, name: &str) -> &AgentCfg {
+        &self.cfg.agents[name]
+    }
+
+    /// Every runner, by name.
+    pub(crate) fn runners_map(&self) -> &BTreeMap<String, runner::Runner> {
+        &self.runners
+    }
+
+    /// The runner this agent's sandboxes run on (the agent's setting).
+    pub(crate) fn runner(&self, agent: &str) -> &runner::Runner {
+        &self.runners[self.cfg.runner(agent)]
+    }
+
+    /// The runner a row's guest is on (a row from before the broker moved onto the runner has none).
+    pub(crate) fn runner_of(&self, row: &Row) -> Result<&runner::Runner, BrokerError> {
+        let name = row.runner.as_deref().ok_or_else(|| {
+            BrokerError::not_running(&row.name, "gone")
+        })?;
+        Ok(&self.runners[name])
+    }
+
+    pub(crate) fn stream_linger(&self) -> Duration {
+        Duration::from_millis(self.stream_linger_ms.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// For the tests: override the `/stream` half-close linger timeout.
+    #[doc(hidden)]
+    pub fn set_stream_linger(&self, d: Duration) {
+        self.stream_linger_ms.store(
+            u64::try_from(d.as_millis()).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// A slot for one long call of `agent`'s: a call a client holds open as
+    /// long as a command runs, its reader reads, or an inbound `/stream` stays
+    /// open. Held until the call ends however it ends (the permit rides in the
+    /// stream's `Finish` / `StreamFinish`), and refused at once when the agent
+    /// has `long_calls_max` open: never queued. The broker's own calls
+    /// (watchers, timeouts, the sweep) take none, so nothing an agent holds
+    /// can make its network cut or an idle stop wait.
+    pub(crate) fn long_call(
+        &self,
+        agent: &str,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, BrokerError> {
+        self.long[agent].clone().try_acquire_owned().map_err(|_| {
+            let max = self.agent(agent).long_calls_max;
+            BrokerError::quota_cap(
+                format!(
+                    "{agent} is at its long_calls_max ({max}): that many calls are already held \
+                     open (an attached command's stream, a status being waited on, a logs stream, \
+                     a file read). Wait for one to end."
+                ),
+                error::cap::LONG_CALLS,
+                None,
+            )
+        })
+    }
+
+    /// The open long calls, per agent, as a gauge; set when /metrics is read.
+    fn note_long_calls(&self) {
+        for (agent, sem) in &self.long {
+            let open = self
+                .agent(agent)
+                .long_calls_max
+                .saturating_sub(sem.available_permits());
+            self.metrics.set(
+                "sandbox_broker_long_calls",
+                &[("agent", agent.as_str())],
+                open as i64,
+            );
+        }
+    }
+
+    /// A sandbox's lock. A change to a sandbox (its runner calls and the
+    /// table write that records them) is made while holding it, so two
+    /// changes to one sandbox take turns; the sweep takes it before acting on
+    /// a row too. Waiters are served in order. Never held across a stream.
+    pub(crate) async fn lock(&self, id: i64) -> tokio::sync::OwnedMutexGuard<()> {
+        let m = {
+            let mut locks = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+            // Forget the locks nobody holds or waits for.
+            locks.retain(|_, m| Arc::strong_count(m) > 1);
+            locks.entry(id).or_default().clone()
+        };
+        m.lock_owned().await
+    }
+
+    /// The caller's sandbox by name: one it can see (`gone` included).
+    pub(crate) fn own(&self, agent: &str, name: &str) -> Result<Row, BrokerError> {
+        if !rules::valid_id(name) {
+            return Err(BrokerError::bad("names must match ^[A-Za-z0-9_-]+$"));
+        }
+        self.db()
+            .one(
+                &format!("agent = ?1 AND name = ?2 AND {VISIBLE}"),
+                params![agent, name],
+            )?
+            .ok_or_else(|| BrokerError::not_found("sandbox"))
+    }
+
+    pub(crate) fn row(&self, id: i64) -> Result<Row, BrokerError> {
+        self.db()
+            .one("id = ?1", params![id])?
+            .ok_or_else(BrokerError::internal)
+    }
+
+    pub(crate) fn touch(&self, id: i64) {
+        if let Err(e) = self.db().touch(id, now()) {
+            error!(error = %e, "touch");
+        }
+    }
+
+    pub(crate) fn begin_use(&self, id: i64) {
+        *self.db().inflight.entry(id).or_default() += 1;
+    }
+
+    /// Ending a stream counts as use (a command's end does too: the watcher
+    /// touches the row).
+    pub(crate) fn end_use(&self, id: i64) {
+        let mut db = self.db();
+        if let Some(n) = db.inflight.get_mut(&id) {
+            *n -= 1;
+            if *n == 0 {
+                db.inflight.remove(&id);
+            }
+        }
+        drop(db);
+        self.touch(id);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn event(
+        &self,
+        agent: &str,
+        op: &str,
+        sandbox: Option<&str>,
+        status: u16,
+        exit: Option<i64>,
+        bytes_in: u64,
+        bytes_out: u64,
+    ) {
+        if let Err(e) =
+            self.db()
+                .event(now(), agent, op, sandbox, status, exit, bytes_in, bytes_out)
+        {
+            error!(error = %e, "event log");
+        }
+    }
+
+    /// An audit row (ADR-0009): what an agent asked of the broker, in the
+    /// table alone. Never logged: a row that could not be stored says so by
+    /// its kind.
+    pub(crate) fn audit(&self, agent: &str, sandbox: Option<&str>, kind: &'static str, cmd: Option<&str>, details: Value) {
+        Self::audit_in(&self.db(), agent, sandbox, kind, cmd, details);
+    }
+
+    /// `audit`, with the table's lock already held.
+    pub(crate) fn audit_in(db: &Db, agent: &str, sandbox: Option<&str>, kind: &'static str, cmd: Option<&str>, details: Value) {
+        // The last bound: whatever a handler put in, a row is not larger
+        // than `audit::DETAILS_MAX` (its strings are cut one by one first).
+        let details = match details.to_string().len() {
+            n if n > audit::DETAILS_MAX => json!({"details_truncated": true, "details_bytes": n}),
+            _ => details,
+        };
+        if let Err(e) = db.audit(now_ms(), agent, sandbox, kind, cmd, &details) {
+            error!(kind, error = %e, "an audit row was not stored");
+        }
+    }
+
+    /// A command's end, once: its audit row's outcome filled in, and
+    /// `sandbox_broker_commands_total` counted. The lock is held.
+    fn command_ended(&self, db: &Db, id: &str) {
+        match db.command_and_agent(id) {
+            Ok(Some((c, agent))) => {
+                if let Err(e) = db.audit_end(id, &audit::command_end(&c)) {
+                    error!(kind = audit::kind::COMMAND, error = %e, "an audit row's end was not stored");
+                }
+                let o = audit::outcome_of(&c);
+                self.metrics.inc("sandbox_broker_commands_total", &[("agent", agent.as_str()), ("outcome", o)]);
+            }
+            Ok(None) => {}
+            Err(e) => error!(error = %e, cmd = %id, "a command's end was not read back"),
+        }
+    }
+
+    /// Rows of the audit past `audit.retention_days` from `now` (unix s), gone.
+    pub(crate) fn prune_audit(&self, now: i64) {
+        let days = i64::from(self.cfg.audit.retention_days);
+        let before = now.saturating_mul(1000).saturating_sub(days.saturating_mul(86_400_000));
+        match self.db().audit_prune(before) {
+            Ok(0) => {}
+            Ok(n) => info!(rows = n, days, "audit: rows past their retention pruned"),
+            Err(e) => error!(error = %e, "audit: the prune failed"),
+        }
+    }
+
+    /// Queue a notice. Bodies are built from broker-made values only.
+    pub(crate) fn notice(&self, agent: &str, mut body: Value) {
+        let t = now();
+        body["at"] = rfc3339(t).into();
+        match self.db().insert_notice(agent, t, &body) {
+            Ok(id) => info!(agent, id, kind = %body["type"], sandbox = %body["sandbox"], "notice"),
+            Err(e) => error!(error = %e, agent, "notice not stored"),
+        }
+        if let Some(n) = self.notify.get(agent) {
+            n.notify_waiters();
+        }
+    }
+
+    /// Caps for a new workspace (a create): the cap group's running count,
+    /// the agent's persistent and workspace allowances, and the CPU budgets.
+    /// The host's room is the runner's to refuse (`limit`, `cap: capacity`).
+    pub(crate) fn check_caps(
+        &self,
+        db: &Db,
+        agent: &str,
+        _vcpus: i64,
+        new_persistent: bool,
+    ) -> Result<(), BrokerError> {
+        use error::{cap, scope};
+        let (g, group) = (self.cfg.group(agent), &self.agent(agent).cap_group);
+        let (running, _) = db.active(Some(&self.cfg.group_agents(agent)))?;
+        if let Some(max) = g.max_running.filter(|m| running >= *m) {
+            return Err(BrokerError::quota_cap(
+                format!("cap group {group} has {running} running sandboxes; the cap is {max}"),
+                cap::RUNNING,
+                Some(scope::GROUP),
+            ));
+        }
+        self.check_cpu(db, agent)?;
+        if new_persistent && db.persistent_count(agent)? >= self.agent(agent).max_persistent {
+            return Err(BrokerError::quota_cap(
+                format!("{agent} has reached its {} persistent sandboxes", self.agent(agent).max_persistent),
+                cap::PERSISTENT,
+                Some(scope::AGENT),
+            ));
+        }
+        let (kept, max) = (db.workspaces(agent)?, self.cfg.workspaces_max(agent));
+        if kept >= max {
+            return Err(BrokerError::quota_cap(
+                format!("{agent} has {kept} sandboxes holding a disk; the cap is {max} (workspaces_max)"),
+                cap::WORKSPACES,
+                Some(scope::AGENT),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Caps for a resume: the running count and the CPU budgets (a resume
+    /// adds no workspace).
+    pub(crate) fn check_resume_caps(&self, db: &Db, agent: &str) -> Result<(), BrokerError> {
+        use error::{cap, scope};
+        let (g, group) = (self.cfg.group(agent), &self.agent(agent).cap_group);
+        let (running, _) = db.active(Some(&self.cfg.group_agents(agent)))?;
+        if let Some(max) = g.max_running.filter(|m| running >= *m) {
+            return Err(BrokerError::quota_cap(
+                format!("cap group {group} has {running} running sandboxes; the cap is {max}"),
+                cap::RUNNING,
+                Some(scope::GROUP),
+            ));
+        }
+        self.check_cpu(db, agent)
+    }
+
+    /// The cap group's active-CPU caps, against the ledger of ended sessions.
+    pub(crate) fn check_cpu(&self, db: &Db, agent: &str) -> Result<(), BrokerError> {
+        use error::{cap, scope};
+        let (g, group) = (self.cfg.group(agent), &self.agent(agent).cap_group);
+        let members = self.cfg.group_agents(agent);
+        let t = now();
+        for (c, period, key, word) in [
+            (g.cpu_ms_month, "month", month(t), cap::CPU_MONTH),
+            (g.cpu_ms_day, "day", day(t), cap::CPU_DAY),
+        ] {
+            let Some(c) = c else { continue };
+            let used = db.usage(&members, &key)?;
+            if used >= c {
+                return Err(BrokerError::quota_cap(
+                    format!("cap group {group} has used {used} ms of active CPU this {period}; the cap is {c}"),
+                    word,
+                    Some(scope::GROUP),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Does this profile of the agent's let the network out? Anything but
+    /// deny-all does; so does a profile since removed from config.
+    pub(crate) fn off_deny_all(&self, agent: &str, profile: &str) -> bool {
+        self.agent(agent).profile(profile) != Some(config::Profile::DenyAll)
+    }
+
+    pub(crate) fn agent_has_caps(&self, agent: &str) -> bool {
+        self.cfg.agents.get(agent).is_some_and(AgentCfg::has_caps)
+    }
+
+    pub(crate) fn has_egress_grant(&self, agent: &str, active: &[String]) -> bool {
+        self.cfg
+            .agents
+            .get(agent)
+            .is_some_and(|a| a.has_egress_grant(active))
+    }
+
+    /// A tainted sandbox (one holding an upload from its agent) has started
+    /// running off deny-all: the state `sandbox_broker_tainted_open` counts.
+    /// One line as it enters that state, with names and profiles only.
+    pub(crate) fn tainted_open(&self, agent: &str, sandbox: &str, profile: &str, how: &str) {
+        warn!(agent = %agent, sandbox = %sandbox, profile = %profile, how, "a tainted sandbox is running off deny-all");
+    }
+
+    /// An ended session's active CPU, into the agent's ledger for today.
+    pub(crate) fn ledger(&self, db: &Db, row: &Row, cpu_ms: Option<i64>) {
+        match cpu_ms {
+            Some(ms) => {
+                if let Err(e) = db.add_usage(&row.agent, &day(now()), ms) {
+                    error!(error = %e, "usage not recorded");
+                }
+            }
+            None => {
+                warn!(sandbox = %row.name, "an ended session without usage; not recorded")
+            }
+        }
+    }
+
+    /// A session's end, ledgered once (the lock is held): its CPU into the
+    /// ledger; its audit row, with its usage and the names its proxy granted
+    /// and refused (ADR-0009); and those refusals counted by word in
+    /// `sandbox_broker_proxy_refusals_total`. `cause` is the broker's word
+    /// for the end (`end_reason`).
+    pub(crate) fn session_ended(&self, db: &Db, row: &Row, sid: &str, cause: &'static str, guest: Option<&runner::Guest>) {
+        let end = guest.and_then(|g| g.last_end.as_ref());
+        let usage = end.and_then(|e| e.usage.as_ref());
+        self.ledger(db, row, usage.map(|u| u.cpu_usec / 1000));
+        let (names, refused) = audit::names(usage.map_or(&Value::Null, |u| &u.names));
+        for (word, n) in refused {
+            let n = i64::try_from(n).unwrap_or(i64::MAX);
+            self.metrics.add("sandbox_broker_proxy_refusals_total", &[("agent", row.agent.as_str()), ("word", word)], n);
+        }
+        let (caps, cap_refused) = audit::caps(usage.map_or(&Value::Null, |u| &u.caps));
+        for (word, n) in cap_refused {
+            let n = i64::try_from(n).unwrap_or(i64::MAX);
+            self.metrics.add("sandbox_broker_cap_refusals_total", &[("agent", row.agent.as_str()), ("word", word)], n);
+        }
+        let mut details = json!({
+            "session": sid,
+            "end": Self::end_reason(cause, guest),
+            "runner_reason": end.map(|e| e.reason.as_str()),
+            "usage": Self::usage_json(&usage.cloned()),
+            "names": names,
+        });
+        if !caps.as_object().is_none_or(|m| m.is_empty()) {
+            details["caps"] = caps;
+        }
+        Self::audit_in(db, &row.agent, Some(&row.name), audit::kind::SESSION, None, details);
+    }
+
+    /// A session's usage as `/v1`'s stop answer has it.
+    pub(crate) fn usage_json(u: &Option<runner::Usage>) -> Value {
+        json!({
+            "active_cpu_ms": u.as_ref().map(|u| u.cpu_usec / 1000),
+            "duration_ms": u.as_ref().map(|u| u.duration_ms),
+            "ingress_bytes": u.as_ref().map(|u| u.ingress_bytes),
+            "egress_bytes": u.as_ref().map(|u| u.egress_bytes),
+        })
+    }
+
+    /// The word a session's end is counted under: the runner's, where its
+    /// `last_end` says the guest ended on its own or under it (a deadline, a
+    /// crash, a kill at the grace's end, a restart), else `cause`, the
+    /// broker's reason for the stop it made or saw (a clean `halt`).
+    pub(crate) fn end_reason(cause: &'static str, guest: Option<&runner::Guest>) -> &'static str {
+        match guest.and_then(|g| g.last_end.as_ref()).map(|e| e.reason.as_str()) {
+            Some("deadline") => end::TIMEOUT,
+            Some("crash" | "killed") => end::CRASH,
+            Some("runner_restart") => end::HOST_RESTART,
+            Some("halt") | None => cause,
+            Some(_) => end::OTHER,
+        }
+    }
+
+    /// A session's end, counted once: `sandbox_broker_guest_ends_total`.
+    pub(crate) fn count_end(&self, cause: &'static str, guest: Option<&runner::Guest>) {
+        let reason = Self::end_reason(cause, guest);
+        self.metrics.inc("sandbox_broker_guest_ends_total", &[("reason", reason)]);
+    }
+
+    /// A guest the runner says ended (a stop, a deadline, a crash): the row
+    /// to stopped exactly once per session, its usage ledgered, its kept
+    /// workspace's size and expiry recorded, its running commands lost, and
+    /// the end counted under `cause` (`end_reason`). Returns whether this
+    /// call made the transition.
+    pub(crate) fn stopped(&self, row: &Row, sid: &str, guest: Option<&runner::Guest>, cause: &'static str) -> bool {
+        let db = self.db();
+        let t = now_ms();
+        let end = guest.and_then(|g| g.last_end.as_ref());
+        // The commands the stop ends: `lost`, each counted once below.
+        let lost = db.running_of_session(row.id, sid).unwrap_or_default();
+        match db.mark_stopped(row.id, sid, t) {
+            Ok(true) => {
+                for id in &lost {
+                    self.command_ended(&db, id);
+                }
+                self.session_ended(&db, row, sid, cause, guest);
+                let (size, expires) = match (row.persistent, end) {
+                    (true, Some(e)) => (
+                        guest.map(|g| g.disk_used_bytes),
+                        // `snapshot_expiry_ms` 0 (the default since time
+                        // expiry became opt-in; a config's max could make
+                        // one under the clamp too) means no expiry: clear
+                        // whatever stands, stale from an older binary
+                        // included.
+                        match row.snapshot_expiry_ms {
+                            Some(ms) if ms > 0 => Some(e.at_ms.saturating_add(ms)),
+                            _ => None,
+                        },
+                    ),
+                    // Not a persistent stop we can recompute: leave what
+                    // stands.
+                    _ => (None, row.snapshot_expires),
+                };
+                let _ = db.conn.execute(
+                    "UPDATE sandboxes SET snapshot_size = COALESCE(?1, snapshot_size),
+                     snapshot_expires = ?2 WHERE id = ?3",
+                    params![size, expires, row.id],
+                );
+                drop(db);
+                self.count_end(cause, guest);
+                true
+            }
+            Ok(false) => false,
+            Err(e) => {
+                error!(error = %e, "mark stopped");
+                false
+            }
+        }
+    }
+
+    /// Stop a row's guest: the runner ends it and answers its `last_end`;
+    /// the row is stopped and the usage ledgered once, the end counted under
+    /// `cause`. The answer's `usage` and the end's reason (a stop may find the
+    /// guest already ended by its deadline) come back.
+    pub(crate) async fn stop_session(
+        &self,
+        row: &Row,
+        cause: &'static str,
+    ) -> Result<(Value, Option<String>, runner::Guest), BrokerError> {
+        let runner = self.runner_of(row)?;
+        let guest = runner
+            .stop(&row.vm_id.clone().ok_or_else(BrokerError::internal)?)
+            .await
+            .map_err(|e| self.runner_err(row, e, "a stop"))?;
+        let sid = row.session_id.clone().unwrap_or_default();
+        let reason = guest.last_end.as_ref().map(|e| e.reason.clone());
+        if self.stopped(row, &sid, Some(&guest), cause) {
+            info!(sandbox = %row.name, reason = reason.as_deref().unwrap_or("halt"), "stopped");
+        }
+        let usage = Self::usage_json(&guest.last_end.as_ref().and_then(|e| e.usage.clone()));
+        Ok((usage, reason, guest))
+    }
+
+    /// A runner call on a row's guest that failed, by the table in
+    /// SPEC.md, *Refusals*: a guest the runner does not have makes
+    /// the row `gone` (as the sweep would, with its notice) and the call
+    /// `broker_not_found`; the rest is `runner::map_err`.
+    pub(crate) fn runner_err(&self, row: &Row, e: runner::RunnerError, what: &str) -> BrokerError {
+        match e {
+            runner::RunnerError::Refused { code, .. } if code == "not_found" => self.guest_missing(row),
+            e => runner::map_err(e, what),
+        }
+    }
+
+    /// For the tests: `guest_missing` for the named sandbox as a caller that
+    /// read the row when it had `seen_status` would call it.
+    #[doc(hidden)]
+    pub fn guest_missing_as_seen(&self, name: &str, seen_status: &str) {
+        let mut row = self.db().one("name = ?1", params![name]).ok().flatten().expect("a row");
+        row.status = seen_status.to_string();
+        let _ = self.guest_missing(&row);
+    }
+
+    /// The runner does not have the row's guest: the row is `gone`.
+    pub(crate) fn guest_missing(&self, row: &Row) -> BrokerError {
+        // The end is counted by the transition that makes it, never by the
+        // caller's copy of the row, which a watcher or the sweep may have
+        // moved on (a `stopped` row's end is already counted): only the
+        // UPDATE that finds the row `running` counts, once.
+        let (ran, marked) = {
+            let db = self.db();
+            let ran = db
+                .conn
+                .execute("UPDATE sandboxes SET status = 'gone' WHERE id = ?1 AND status = 'running'", params![row.id])
+                .unwrap_or(0);
+            let marked = if ran == 1 {
+                1
+            } else {
+                db.conn
+                    .execute(&format!("UPDATE sandboxes SET status = 'gone' WHERE id = ?1 AND {}", db::LIVE), params![row.id])
+                    .unwrap_or(0)
+            };
+            (ran, marked)
+        };
+        if ran == 1 {
+            self.count_end(end::GONE, None);
+        }
+        if marked == 1 {
+            warn!(sandbox = %row.name, "the runner no longer has this sandbox's guest; it is gone");
+            let body = json!({"type": "stopped", "reason": "sweep", "sandbox": row.name, "persistent": row.persistent});
+            self.notice(&row.agent, body);
+        }
+        BrokerError::not_found("sandbox")
+    }
+
+    /// `stop_session` for the broker's own stops, which only need to know.
+    pub(crate) async fn stop_row(&self, row: &Row, cause: &'static str) -> bool {
+        match self.stop_session(row, cause).await {
+            Ok(_) => true,
+            Err(e) => {
+                warn!(sandbox = %row.name, code = e.code, "stop failed");
+                false
+            }
+        }
+    }
+
+    /// The `stopped` notice for a guest that ended on its own, by the
+    /// runner's reason: a deadline is `timeout`, a crash or a kill at the
+    /// grace's end is `crash`, a runner's restart is `host_restart`, and a
+    /// halt the broker did not make is `sweep`.
+    pub(crate) fn notice_ended(&self, row: &Row, reason: &str) {
+        let reason = match reason {
+            "deadline" => "timeout",
+            "crash" | "killed" => "crash",
+            "runner_restart" => "host_restart",
+            "halt" => "sweep",
+            _ => return,
+        };
+        let body = json!({"type": "stopped", "reason": reason, "sandbox": row.name, "persistent": row.persistent});
+        self.notice(&row.agent, body);
+    }
+
+    /// What follows any stop: a non-persistent sandbox has nothing to resume,
+    /// so its guest and row are deleted; a persistent one keeps its workspace.
+    pub(crate) async fn after_stop(&self, row: &Row) {
+        if row.persistent {
+            return;
+        }
+        if self.delete_guest(row).await {
+            let _ = self.db().set_status(row.id, "deleted");
+            info!(sandbox = %row.name, "deleted after its stop (not persistent)");
+        }
+    }
+
+    /// `after_stop` in the background, after the configured settle delay.
+    pub(crate) fn spawn_after_stop(self: &Arc<Self>, row: Row) {
+        let app = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(app.cfg.sweep.delete_delay_ms)).await;
+            app.after_stop(&row).await;
+        });
+    }
+
+    /// `DELETE /v1/vms/{id}` on the row's guest; a guest already gone counts.
+    async fn delete_guest(&self, row: &Row) -> bool {
+        let Some(runner) = self.runner_of(row).ok() else { return false };
+        let Some(id) = row.vm_id.as_deref() else { return false };
+        match runner.delete(id).await {
+            Ok(()) => true,
+            Err(e) => {
+                warn!(sandbox = %row.name, code = "delete", "the runner could not delete the guest");
+                let _ = e;
+                false
+            }
+        }
+    }
+
+    /// Delete a sandbox: if it runs, its guest is stopped and the usage
+    /// ledgered first (SPEC's sweep requires it), the end counted under
+    /// `cause`, then the guest and the row.
+    pub(crate) async fn delete_row(&self, row: &Row, cause: &'static str) -> Result<(), BrokerError> {
+        if row.status == "running" {
+            let _ = self.stop_session(row, cause).await?;
+        }
+        let runner = self.runner_of(row)?;
+        let id = row.vm_id.clone().ok_or_else(BrokerError::internal)?;
+        runner
+            .delete(&id)
+            .await
+            .map_err(|e| self.runner_err(row, e, "a delete"))?;
+        self.db().set_status(row.id, "deleted")?;
+        Ok(())
+    }
+
+    /// A broker that starts finds what the last one left: every command the
+    /// table has as running gets its timeout armed again and a watcher; one
+    /// whose guest is gone, or that the agent no longer has, is `lost` (its
+    /// watcher says so). Called once at start, before the first sweep.
+    pub async fn rearm(self: &Arc<Self>) {
+        let running: Vec<(CmdRow, Row)> = {
+            let db = self.db();
+            db.running_commands()
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|c| db.one("id = ?1", params![c.sandbox]).ok().flatten().map(|r| (c, r)))
+                .collect()
+        };
+        for (cmd, row) in running {
+            if let Some(at) = cmd.timeout_at.filter(|_| row.status == "running") {
+                self.arm_timeout(&cmd.id, row.id, at);
+            }
+            self.spawn_watcher(row.agent.clone(), row, cmd.id, cmd.kind == "detached");
+        }
+    }
+
+    /// Record a running command's end (a watcher, a stream or a stop): once.
+    /// `code` is the exit code (128 + n for a signal), `lost` the end of a
+    /// command the guest died under.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn end_command(
+        &self,
+        id: &str,
+        code: Option<i64>,
+        signal: Option<&str>,
+        capped: bool,
+        log_full: bool,
+        oom: bool,
+        lost: bool,
+    ) -> bool {
+        let db = self.db();
+        match db.finish_command(id, now_ms(), code, signal, capped, log_full, oom, lost) {
+            Ok(done) => {
+                if done {
+                    self.command_ended(&db, id);
+                }
+                done
+            }
+            Err(e) => {
+                error!(error = %e, cmd = %id, "command end not recorded");
+                false
+            }
+        }
+    }
+
+    /// Kill a command at its `timeout_at` (a detached agent command, so
+    /// `cmd_kill`), if it still runs then.
+    pub(crate) fn arm_timeout(self: &Arc<Self>, id: &str, sandbox: i64, at: i64) {
+        let id = id.to_string();
+        let app = Arc::clone(self);
+        tokio::spawn(async move {
+            let now = now_ms();
+            if at > now {
+                tokio::time::sleep(Duration::from_millis((at - now) as u64)).await;
+            }
+            let still_running = app
+                .db()
+                .command_on(&id, sandbox)
+                .ok()
+                .flatten()
+                .is_some_and(|c| c.status == "running");
+            if !still_running {
+                return;
+            }
+            let Ok(row) = app.row(sandbox) else { return };
+            if row.status != "running" {
+                return;
+            }
+            info!(sandbox = %row.name, cmd = %id, "a command reached its timeout_ms; killing it");
+            let r = async {
+                let runner = app.runner_of(&row).map_err(|_| agent::AgentError::Gone)?;
+                let mut a = agent::Agent::open(runner, row.vm_id.as_deref().ok_or(agent::AgentError::Gone)?).await?;
+                let k = sb_proto::proto::CmdKill { id: id.clone(), signal: "SIGKILL".into() };
+                a.roundtrip::<_, sb_proto::proto::Ok>(sb_proto::proto::ty::CMD_KILL, &k, sb_proto::proto::ty::OK)
+                    .await
+            }
+            .await;
+            if let Err(e) = r {
+                warn!(sandbox = %row.name, cmd = %id, error = ?e, "could not kill a command at its timeout");
+            }
+        });
+    }
+
+    /// The watcher: every command is a detached agent command, and the
+    /// agent's `wait {id}` answers `exit` when it ends, carrying no output, so
+    /// the broker never reads output it is not streaming. The watcher records
+    /// the end in the table and, for a `/v1` `detach: true` command, sends the
+    /// `done` notice (a `lost` command's too, with `exit_code` null). A wait
+    /// that breaks while the guest still runs is asked again; one whose guest
+    /// has ended (a stop, a deadline, a crash) is the command's loss, and so is
+    /// one the agent cannot answer (its `ready` of another protocol version, or
+    /// no knowledge of the `wait` frame: an image and a host not of one build),
+    /// since every asking would have the same answer. It takes no long-call
+    /// slot.
+    pub(crate) fn spawn_watcher(self: &Arc<Self>, agent: String, row: Row, cid: String, notice: bool) {
+        let app = Arc::clone(self);
+        tokio::spawn(async move {
+            use sb_proto::proto::{self, code, ty};
+            let lost = (None, None, false, false, false, true);
+            let (code, signal, capped, log_full, oom, lost) = loop {
+                if row.status != "running" || row.vm_id.is_none() {
+                    break lost;
+                }
+                let r = async {
+                    let runner = app.runner_of(&row).map_err(|_| agent::AgentError::Gone)?;
+                    let mut a = agent::Agent::open(runner, row.vm_id.as_deref().unwrap_or("")).await?;
+                    a.send_json(ty::WAIT, &proto::Wait { id: cid.clone() }).await?;
+                    a.expect(ty::EXIT, |_, _| Ok(())).await
+                }
+                .await;
+                match r {
+                    Ok(payload) => match proto::parse::<proto::Exit>(&payload) {
+                        Some(e) => break exit_fields(&e),
+                        None => break lost,
+                    },
+                    // The agent does not have it: the guest ended under it.
+                    Err(agent::AgentError::Refused { code: c, .. }) if c == code::NO_SUCH_COMMAND => break lost,
+                    // No wait will ever be answered by this guest: asked again, the answer
+                    // would be the same every time. The command's end is not to be heard.
+                    Err(agent::AgentError::Protocol { .. }) => {
+                        warn!(sandbox = %row.name, cmd = %cid, "the agent is of another protocol version: the command is lost");
+                        break lost;
+                    }
+                    Err(agent::AgentError::Refused { code: c, .. }) if c == code::UNKNOWN_FRAME => {
+                        warn!(sandbox = %row.name, cmd = %cid, "the agent does not know the wait frame: the command is lost");
+                        break lost;
+                    }
+                    Err(e) => {
+                        if !app.still_runs(&row).await {
+                            break lost;
+                        }
+                        warn!(sandbox = %row.name, cmd = %cid, error = ?e, "the watcher's wait broke; asking again");
+                        tokio::time::sleep(WATCH_RETRY).await;
+                    }
+                }
+            };
+            if app.end_command(&cid, code, signal.as_deref(), capped, log_full, oom, lost) {
+                app.touch(row.id);
+                info!(sandbox = %row.name, cmd = %cid, exit_code = ?code, signal = ?signal, lost, oom, "a command ended");
+            }
+            if notice {
+                // The end as the table has it (a stop may have recorded it first).
+                let exit_code = app.db().command_on(&cid, row.id).ok().flatten().and_then(|c| c.exit_code);
+                let body = json!({"type": "done", "action": "cmd_finished", "sandbox": row.name, "cmd": cid, "exit_code": exit_code});
+                app.notice(&agent, body);
+            }
+        });
+    }
+
+    /// Whether a row's session still runs: the table says so, and the runner
+    /// does not say otherwise (a runner that does not answer may yet).
+    async fn still_runs(&self, row: &Row) -> bool {
+        let Ok(now) = self.row(row.id) else { return false };
+        if now.status != "running" || now.session_id != row.session_id {
+            return false;
+        }
+        let (Ok(runner), Some(vm)) = (self.runner_of(&now), now.vm_id.as_deref()) else { return false };
+        match runner.get(vm).await {
+            Ok(g) => g.running(),
+            Err(runner::RunnerError::Refused { code, .. }) if code == "not_found" => false,
+            Err(_) => true,
+        }
+    }
+}
+
+/// How long a watcher whose wait broke waits before it asks again.
+const WATCH_RETRY: Duration = Duration::from_secs(2);
+
+tokio::task_local! {
+    /// The id of the `/v1` call this task is serving (`Broker-Request-Id`).
+    /// The runner's client sends it with every call it makes for that
+    /// request, so the runner's log lines can be joined to the broker's.
+    /// The broker's own work (the sweep, the watchers) has none.
+    pub(crate) static REQUEST_ID: String;
+}
+
+/// `sandbox_broker_request_seconds`' and `sandbox_broker_step_seconds`'
+/// buckets (`+Inf` is added): from a call that only reads the table to one
+/// that runs into the runner's call limit (180 s).
+pub(crate) const CALL_BUCKETS: [f64; 9] = [0.01, 0.05, 0.25, 1.0, 2.5, 5.0, 15.0, 60.0, 180.0];
+
+/// `sandbox_broker_sweep_seconds`' buckets: a pass is a few table reads and
+/// two calls a runner, and may wait 30 s for one sandbox's lock.
+pub(crate) const SWEEP_BUCKETS: [f64; 7] = [0.1, 0.5, 1.0, 5.0, 15.0, 30.0, 120.0];
+
+/// `sandbox_broker_create_seconds`'s buckets: a create's request to its
+/// guest running (`+Inf` is added).
+pub(crate) const CREATE_BUCKETS: [f64; 7] = [1.0, 2.0, 3.0, 5.0, 10.0, 30.0, 60.0];
+
+impl App {
+    /// A create that reached running, timed from its request.
+    pub(crate) fn observe_create(&self, agent: &str, secs: f64) {
+        self.metrics.observe("sandbox_broker_create_seconds", &[("agent", agent)], secs);
+    }
+}
+
+/// What an `exit` frame says, as the table keeps it: the code (128 + n for a
+/// signal), the signal's name, and the flags.
+pub(crate) fn exit_fields(e: &sb_proto::proto::Exit) -> (Option<i64>, Option<String>, bool, bool, bool, bool) {
+    let lost = e.lost == Some(true);
+    let signal = e.signal.clone();
+    let code = match (e.code(), signal.as_deref()) {
+        (Some(c), _) => Some(c),
+        (None, Some(s)) => signal_num(s).map(|n| 128 + n),
+        (None, None) => None,
+    };
+    (
+        code,
+        signal,
+        e.capped == Some(true),
+        e.log_full == Some(true),
+        e.oom == Some(true),
+        lost,
+    )
+}
+
+/// A signal's number, by name (Linux's).
+pub fn signal_num(name: &str) -> Option<i64> {
+    Some(match name {
+        "SIGHUP" => 1,
+        "SIGINT" => 2,
+        "SIGQUIT" => 3,
+        "SIGILL" => 4,
+        "SIGTRAP" => 5,
+        "SIGABRT" => 6,
+        "SIGBUS" => 7,
+        "SIGFPE" => 8,
+        "SIGKILL" => 9,
+        "SIGUSR1" => 10,
+        "SIGSEGV" => 11,
+        "SIGUSR2" => 12,
+        "SIGPIPE" => 13,
+        "SIGALRM" => 14,
+        "SIGTERM" => 15,
+        "SIGSTKFLT" => 16,
+        "SIGCHLD" => 17,
+        "SIGCONT" => 18,
+        "SIGSTOP" => 19,
+        "SIGTSTP" => 20,
+        "SIGTTIN" => 21,
+        "SIGTTOU" => 22,
+        "SIGURG" => 23,
+        "SIGXCPU" => 24,
+        "SIGXFSZ" => 25,
+        "SIGVTALRM" => 26,
+        "SIGPROF" => 27,
+        "SIGWINCH" => 28,
+        "SIGIO" => 29,
+        "SIGPWR" => 30,
+        "SIGSYS" => 31,
+        _ => return None,
+    })
+}
+
+/// A signal's name, by number.
+pub fn signal_name(n: i64) -> Option<&'static str> {
+    [
+        "SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIGTRAP", "SIGABRT", "SIGBUS", "SIGFPE", "SIGKILL", "SIGUSR1",
+        "SIGSEGV", "SIGUSR2", "SIGPIPE", "SIGALRM", "SIGTERM", "SIGSTKFLT", "SIGCHLD", "SIGCONT", "SIGSTOP",
+        "SIGTSTP", "SIGTTIN", "SIGTTOU", "SIGURG", "SIGXCPU", "SIGXFSZ", "SIGVTALRM", "SIGPROF", "SIGWINCH",
+        "SIGIO", "SIGPWR", "SIGSYS",
+    ]
+    .get(n.wrapping_sub(1) as usize)
+    .copied()
+}
+
+pub fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// Unix milliseconds, the runner's and the agent's unit.
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+/// (year, month, day, h, m, s) in UTC, from unix seconds.
+fn civil(t: i64) -> (i64, i64, i64, i64, i64, i64) {
+    let (days, secs) = (t.div_euclid(86_400), t.rem_euclid(86_400));
+    let z = days + 719_468;
+    let (era, doe) = (z.div_euclid(146_097), z.rem_euclid(146_097));
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    (y, m, d, secs / 3600, secs % 3600 / 60, secs % 60)
+}
+
+pub fn rfc3339(t: i64) -> String {
+    let (y, mo, d, h, mi, s) = civil(t);
+    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z")
+}
+
+/// RFC 3339 to the millisecond.
+pub fn rfc3339_ms(ms: i64) -> String {
+    let (y, mo, d, h, mi, s) = civil(ms.div_euclid(1000));
+    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}.{:03}Z", ms.rem_euclid(1000))
+}
+
+pub fn month(t: i64) -> String {
+    let (y, m, ..) = civil(t);
+    format!("{y:04}-{m:02}")
+}
+
+pub fn day(t: i64) -> String {
+    let (y, m, d, ..) = civil(t);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Accepts only peers whose uid is the one configured for this socket.
+struct PeerChecked {
+    inner: UnixListener,
+    uid: u32,
+    agent: String,
+}
+
+impl axum::serve::Listener for PeerChecked {
+    type Io = UnixStream;
+    type Addr = tokio::net::unix::SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match self.inner.accept().await {
+                Ok((s, addr)) => match s.peer_cred() {
+                    Ok(c) if c.uid() == self.uid => return (s, addr),
+                    Ok(c) => {
+                        warn!(agent = %self.agent, uid = c.uid(), "refused a peer with the wrong uid")
+                    }
+                    Err(e) => {
+                        warn!(agent = %self.agent, error = %e, "no peer credentials; refused")
+                    }
+                },
+                Err(e) => {
+                    warn!(agent = %self.agent, error = %e, "accept failed");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.inner.local_addr()
+    }
+}
+
+fn bind_socket(path: &Path) -> std::io::Result<UnixListener> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    // Replace a stale socket from a previous run, but never anything else.
+    if let Ok(m) = std::fs::symlink_metadata(path) {
+        if !m.file_type().is_socket() {
+            return Err(std::io::Error::other(format!(
+                "{} exists and is not a socket",
+                path.display()
+            )));
+        }
+        std::fs::remove_file(path)?;
+    }
+    let l = UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))?;
+    Ok(l)
+}
+
+pub struct Running {
+    pub app: Arc<App>,
+    pub metrics_addr: Option<SocketAddr>,
+}
+
+/// Open the DB, bind every agent's listener and the metrics port, re-arm what
+/// the last broker left, start the sweep.
+pub async fn start(cfg: Config) -> Result<Running, String> {
+    let db =
+        Db::open(&cfg.db_path).map_err(|e| format!("opening {}: {e}", cfg.db_path.display()))?;
+    let secrets = rules::Secrets::new(&cfg.secret_patterns_extra)?;
+    let runners: BTreeMap<String, runner::Runner> = cfg
+        .runners
+        .iter()
+        .map(|(n, r)| (n.clone(), runner::Runner::new(n, &r.socket)))
+        .collect();
+    let notify = cfg
+        .agents
+        .keys()
+        .map(|a| (a.clone(), Notify::new()))
+        .collect();
+    let long = cfg
+        .agents
+        .iter()
+        .map(|(n, a)| {
+            let sem = Arc::new(tokio::sync::Semaphore::new(a.long_calls_max));
+            (n.clone(), sem)
+        })
+        .collect();
+    let app = Arc::new(App {
+        cfg,
+        db: Mutex::new(db),
+        runners,
+        secrets,
+        metrics: Default::default(),
+        notify,
+        foreign_seen: Default::default(),
+        locks: Default::default(),
+        long,
+        stream_linger_ms: std::sync::atomic::AtomicU64::new(api::STREAM_LINGER_MS),
+    });
+    app.metrics.add("sandbox_broker_orphans_total", &[], 0);
+    app.metrics.set("sandbox_broker_foreign_sandboxes", &[], 0);
+    for reason in end::ALL {
+        app.metrics.add("sandbox_broker_guest_ends_total", &[("reason", reason)], 0);
+    }
+    if app.cfg.sweep.interval_secs > 0 {
+        // 0 until the first pass ends: a rule on its age fires for a sweep
+        // that never finished one, too.
+        app.metrics.set("sandbox_broker_sweep_last_end_timestamp_seconds", &[], 0);
+        app.metrics.histogram("sandbox_broker_sweep_seconds", &[], &SWEEP_BUCKETS);
+    }
+    for (agent, cfg) in &app.cfg.agents {
+        let a = agent.as_str();
+        for code in error::CODES {
+            app.metrics.add("sandbox_broker_refusals_total", &[("agent", a), ("code", code)], 0);
+        }
+        for o in outcome::ALL {
+            app.metrics.add("sandbox_broker_commands_total", &[("agent", a), ("outcome", o)], 0);
+        }
+        for word in audit::PROXY_WORDS {
+            app.metrics.add("sandbox_broker_proxy_refusals_total", &[("agent", a), ("word", word)], 0);
+        }
+        if cfg.has_caps() {
+            for word in audit::CAP_WORDS {
+                app.metrics.add("sandbox_broker_cap_refusals_total", &[("agent", a), ("word", word)], 0);
+            }
+        }
+        app.metrics.histogram("sandbox_broker_create_seconds", &[("agent", a)], &CREATE_BUCKETS);
+    }
+
+    for (name, a) in &app.cfg.agents {
+        let ctx = api::Ctx {
+            app: app.clone(),
+            agent: name.as_str().into(),
+        };
+        let path = &a.listen.path;
+        let uid = a.listen.uid.resolve().map_err(|e| format!("agent {name}: {e}"))?;
+        let inner = bind_socket(path).map_err(|e| format!("agent {name}: {}: {e}", path.display()))?;
+        let listener = PeerChecked {
+            inner,
+            uid,
+            agent: name.clone(),
+        };
+        let router = Router::new().fallback(api::handle).with_state(ctx);
+        info!(agent = %name, socket = %path.display(), uid, runner = %app.cfg.runner(name), "listening (unix)");
+        tokio::spawn(async move { axum::serve(listener, router).await });
+    }
+
+    // The operator's control socket, if the config has one: a listener of
+    // its own, whose router is mounted on that one socket and nowhere else —
+    // an agent's socket keeps api::handle, and `/control/v1/*` there is a
+    // 404. The wall between the two is the bind and the peer's uid, not a
+    // check in a handler (H-10).
+    if let Some(c) = &app.cfg.control {
+        let path = &c.listen.path;
+        let uid = c.listen.uid.resolve().map_err(|e| format!("control: {e}"))?;
+        let inner = bind_socket(path).map_err(|e| format!("control: {}: {e}", path.display()))?;
+        let listener = PeerChecked {
+            inner,
+            uid,
+            agent: "control".into(),
+        };
+        if app
+            .cfg
+            .agents
+            .values()
+            .any(|a| a.listen.uid.resolve().is_ok_and(|u| u == uid))
+        {
+            // Allowed (a single-UID machine's tests and desktops run this
+            // way), but said loudly: a deploy keeps control on root or a
+            // dedicated operator/warden account, never an agent's uid.
+            warn!(uid, "the control socket's uid is an agent's uid too: that agent's clients may reach the control socket");
+        }
+        info!(socket = %path.display(), uid, "listening (control unix)");
+        for action in ["revoke", "revoke_stop", "stop"] {
+            app.metrics.add("sandbox_broker_control_actions_total", &[("action", action)], 0);
+        }
+        app.metrics.add("sandbox_broker_guest_ends_total", &[("reason", end::CONTROL)], 0);
+        let router = control::router(app.clone());
+        tokio::spawn(async move { axum::serve(listener, router).await });
+    }
+
+    let mut metrics_addr = None;
+    if let Some(addr) = app.cfg.metrics_listen {
+        let l = TcpListener::bind(addr)
+            .await
+            .map_err(|e| format!("metrics {addr}: {e}"))?;
+        metrics_addr = Some(l.local_addr().map_err(|e| e.to_string())?);
+        info!(addr = ?metrics_addr, "metrics");
+        let m = app.clone();
+        let router = Router::new().route(
+            "/metrics",
+            get(move || async move {
+                m.note_long_calls();
+                m.metrics.render()
+            }),
+        );
+        tokio::spawn(async move { axum::serve(l, router).await });
+    }
+
+    app.rearm().await;
+    // The audit's retention holds from the start, a sweep that is off too.
+    app.prune_audit(now());
+
+    if app.cfg.sweep.interval_secs > 0 {
+        let a = app.clone();
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(Duration::from_secs(a.cfg.sweep.interval_secs));
+            loop {
+                every.tick().await; // the first tick is immediate: sweep at start
+                sweep::run(&a, now()).await;
+            }
+        });
+    }
+    Ok(Running { app, metrics_addr })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn dates() {
+        assert_eq!(super::rfc3339(0), "1970-01-01T00:00:00Z");
+        assert_eq!(super::rfc3339(1_794_148_200), "2026-11-08T14:30:00Z");
+        assert_eq!(super::rfc3339(951_782_400), "2000-02-29T00:00:00Z");
+        assert_eq!(super::rfc3339_ms(1_794_148_200_123), "2026-11-08T14:30:00.123Z");
+        assert_eq!(super::month(1_798_761_599), "2026-12");
+        assert_eq!(super::day(1_798_761_599), "2026-12-31");
+    }
+
+    #[test]
+    fn request_ids() {
+        let id = super::random_hex(16);
+        assert_eq!(id.len(), 16);
+        assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(id, super::random_hex(16));
+    }
+
+    #[test]
+    fn signals() {
+        assert_eq!(super::signal_name(9), Some("SIGKILL"));
+        assert_eq!(super::signal_num("SIGTERM"), Some(15));
+        assert_eq!(super::signal_name(32), None);
+        assert_eq!(super::signal_num("SIGSYS"), Some(31));
+    }
+}

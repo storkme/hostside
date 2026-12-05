@@ -1,0 +1,38 @@
+[workspace]
+members = ["crates/broker", "crates/agent", "crates/proto", "crates/frame", "crates/addr", "crates/proxy", "crates/cap-front", "crates/cap-gateway", "crates/runner"]
+default-members = ["crates/broker", "crates/agent", "crates/proto", "crates/frame", "crates/addr", "crates/proxy", "crates/cap-front", "crates/cap-gateway", "crates/runner"]
+# A virtual manifest has no edition to take the resolver from: 2, as the
+# 2021 root package gave it before.
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/storkme/sandbox-broker"
+publish = false
+
+# The versions the crates share. Features stay with each crate (`features = [...]`
+# beside `workspace = true`), so a crate asks for exactly what it asked for before:
+# the agent, a static binary on std threads, takes serde, serde_json, libc, tar and
+# flate2 with their defaults and nothing of tokio.
+[workspace.dependencies]
+axum = "0.8"
+flate2 = "1"
+http-body-util = "0.1"
+hyper = "1"
+hyper-util = "0.1"
+libc = "0.2"
+sb-frame = { path = "crates/frame" }
+sb-proto = { path = "crates/proto" }
+serde = "1"
+serde_json = "1"
+tar = "0.4"
+tokio = "1"
+toml = "0.8"
+tracing = "0.1"
+# Off here so the proxy can leave them off; the broker and the runner turn them on.
+tracing-subscriber = { version = "0.3", default-features = false }
+
+[profile.release]
+lto = true

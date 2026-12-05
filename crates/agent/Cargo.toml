@@ -1,0 +1,28 @@
+[package]
+name = "sb-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The guest agent of sandbox-broker: PID 1 of the sandbox image, the vsock protocol and the loopback bridge (docs/engine.md)"
+publish.workspace = true
+
+[[bin]]
+name = "sb-agent"
+path = "src/main.rs"
+
+[[bin]]
+name = "git-remote-cap"
+path = "src/bin/git_remote_cap.rs"
+
+[[bin]]
+name = "sb-cap-relay"
+path = "src/bin/sb_cap_relay.rs"
+
+[dependencies]
+libc.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+tar.workspace = true
+flate2.workspace = true
+sb-proto.workspace = true

@@ -1,0 +1,386 @@
+# sandbox-broker
+
+Let an agent run code without handing it your keys.
+
+sandbox-broker gives each agent a Firecracker microVM of its own, on a Linux
+host you run. The machine has a disk and a toolchain and nothing worth
+stealing: no network card and, by default, no token or key. (An operator can
+deliberately let named environment variables of a command carry a credential
+into a guest, with `secret_env_allow`; SPEC.md describes it.) Data can reach
+anything beyond the host in exactly three ways, and each one is a process on
+the host that checks, limits and records what goes through. The runner also
+keeps each guest's serial console in a file on the host, readable by root
+alone ([docs/runner.md](docs/runner.md)).
+
+1. **Control.** Your tooling calls the broker's HTTP API to create a sandbox,
+   run commands in it, put files in and read results out. The sandbox cannot
+   start a call; it only answers.
+2. **Network.** A proxy on the host lets a sandbox reach the hostnames its
+   profile lists, and none by default.
+3. **Capabilities.** A gateway on the host carries out named operations (a
+   push to a branch, one API request) with credentials that stay on the host.
+
+An agent that runs code runs what its model was talked into running, and a
+README, a web page or a dependency's install script can steer it. The usual
+answer is a token in the sandbox and an open network. Here, by default, the
+credential stays on the host, the sandbox asks for one named thing, and the host checks
+the request against what you allowed, does it, and keeps a record.
+[site/index.html](site/index.html) tells this with pictures. The broker has no
+model in it and never reads command output it is not streaming to the client
+that asked.
+
+**Status: alpha.** It is self-hosted and runs on Linux with KVM only (x86-64).
+It has had no outside security review and has not been audited. Read
+[Security](#security) before you rely on it for anything.
+
+## The parts
+
+| part | what it is | read |
+|---|---|---|
+| broker (`crates/broker`) | the `/v1` API your tooling calls; caps, usage ledger and private audit in SQLite; the sweep of orphaned and expired sandboxes | [SPEC.md](SPEC.md) |
+| runner (`crates/runner`) | starts and ends Firecracker guests through the jailer, their disks and deadlines, on a Unix socket API | [docs/runner.md](docs/runner.md) |
+| guest agent (`crates/agent`, `sb-agent`) | PID 1 of a guest: the protocol over vsock, detached commands, the loopback bridge | [docs/engine.md](docs/engine.md) |
+| per-guest proxy (`crates/proxy`) | a checking SOCKS5 proxy, one process per guest, the guest's only way to the network | [docs/runner.md](docs/runner.md) |
+| capability gateway (`crates/cap-gateway`, `sb-cap`) | judges each capability call against a menu and a grant, then carries it out | [docs/cap.md](docs/cap.md) |
+
+[docs/layout.md](docs/layout.md) maps the source tree. Why it is built so is
+in [docs/decisions/](docs/decisions/); [docs/README.md](docs/README.md) says
+which document is the authority for what.
+
+The broker speaks to its runners alone, each over its Unix socket, and to a
+guest's agent through the runner's `open`: it dials nothing on the network.
+`sandbox-broker --check-config [PATH]` validates a config, refuses a key the
+broker no longer knows, and starts nothing. A create boots a guest in about
+1.8 s on the first host it was deployed to ([docs/runner.md](docs/runner.md),
+*Proving it*).
+
+## Requirements
+
+- Linux on x86-64 with KVM: `/dev/kvm` and `/dev/vhost-vsock`, and cgroups v2.
+  The runner runs as root (the jailer needs it) and gives each guest and each
+  proxy a uid of its own.
+- Docker, to build the guest image and to run the live proof.
+- Rust, stable, with the `x86_64-unknown-linux-musl` target for `sb-agent`
+  (`rustup target add x86_64-unknown-linux-musl`). The workspace uses edition
+  2021 and pins no minimum version: CI builds with the current stable
+  toolchain, and the tree has been built with 1.94.
+- `image/fetch-kernel.sh` downloads Firecracker's CI kernel 6.18.62 (28 MB)
+  from `s3.amazonaws.com`, checked against a SHA-256 pinned in the script,
+  and Firecracker v1.18.0 from its GitHub release, checked against the
+  published sum. Both go into `~/.cache/sandbox-broker/` by default
+  (`$XDG_CACHE_HOME/sandbox-broker/` if that is set).
+
+What each activity needs:
+
+| activity | needs |
+|---|---|
+| `cargo test --workspace --locked` | Rust stable and a C linker; no KVM, docker or network at run time |
+| `image/fetch-kernel.sh` | `curl`, `sha256sum`, `sed`, `grep`, `tar`, network access to the two hosts above |
+| `image/build.sh` | docker; cargo with the musl target (it builds `sb-agent` and two helpers, `git-remote-cap` and `sb-cap-relay`, static); `strip`; `taskset`; `git` (it stamps the build with the commit); network access for the docker build, which installs Ubuntu packages and downloads Rust and Node; root inside a container, which docker gives |
+| `scripts/kvm_proof.sh` | the above done first; `/dev/kvm`, `/dev/vhost-vsock`, cgroups v2; a user who can run docker. The container it starts runs the image `image/build.sh` tagged `sandbox-base:local` (or `SB_IMAGE_TAG`), which holds the Python 3, Git, OpenSSL, curl and e2fsprogs the script needs; the script builds and pulls nothing itself |
+
+## Build and test
+
+```sh
+cargo build --release
+cargo test --workspace --locked
+```
+
+Run the tests as an unprivileged user: the gateway, the proxy and the
+capability front each refuse to run as root. The broker binary is dynamic
+glibc: `target/release/sandbox-broker`. On a machine shared with other work,
+`taskset -c 0-3` and `-j 4` keep cargo to four cores (optional).
+
+The tests run the real broker against a fake runner in
+[crates/broker/tests/common/fake_runner.rs](crates/broker/tests/common/fake_runner.rs): the runner's API
+on a Unix socket, guests in memory, and behind `open` a fake agent
+([crates/broker/tests/common/fake_runner/agent.rs](crates/broker/tests/common/fake_runner/agent.rs))
+that speaks the real protocol through `sb-proto` (`crates/proto`, the frame
+codec and bodies the agent itself speaks). `SBX_LOG=debug` shows the
+broker's log in a test.
+
+[contract/broker/](contract/broker/) is agent <-> broker, recorded by the same
+tests driving the real broker: a top-level array of `{request, response}`,
+with `agent` and `listener` (always `unix`) on each request, and no
+headers. Broker-made times and a command's measured `duration_ms` are
+pinned. The scenarios run
+with deploy/config.toml's caps and the sample agents' profiles, except
+the refusals scenario, which uses 4 KiB upload and stream caps so
+`broker_too_large` and `broker_stream_cap` fit in a fixture, one long call
+an agent so the refusal past `long_calls_max` does, and a small CPU budget,
+so every `cap` word a client can meet is in it. Between them the files hold
+every refusal code but `broker_internal` and `broker_client_gone` (which no
+client ever receives: it is logged when a client hangs up on a read), and
+`broker_resume_policy`, reserved and never sent. The files are golden: a run that differs fails, and leaves what it
+got in `target/contract-broker-<name>.json`. After an intended change:
+
+```sh
+UPDATE_CONTRACT=1 cargo test -p sandbox-broker --test contract
+git diff contract/broker/
+```
+
+`contract/runner/` is planned, not done: the proof has run, but the runner's
+exchanges are not recorded there, and the fake runner is not yet checked
+against real ones.
+
+`scripts/scrub.sh` is a lint for host names, addresses, email addresses and
+the shape of keys and tokens in the tree; CI runs it, and
+[CONTRIBUTING.md](CONTRIBUTING.md) says how.
+
+## Try it
+
+[scripts/kvm_proof.sh](scripts/kvm_proof.sh) is the live proof: real
+Firecracker, the jailer, cgroups v2, the runner, the proxy, the capability
+front, the broker and the gateway, inside a docker container that holds the
+runner unit's capabilities, `/dev/kvm` and `/dev/vhost-vsock`, with a stand-in
+code host in GitHub's place. It runs `scripts/cap_smoke.py` across all its
+phases. Its header lists every environment variable. Build what it needs
+first; it runs no cargo and builds no image:
+
+```sh
+image/fetch-kernel.sh   # the kernel and Firecracker, into the cache directory
+image/build.sh          # the guest agent, docker build, export, mke2fs -d
+cargo build --release -p sandbox-broker -p sb-runner -p sb-proxy -p sb-cap-front -p sb-cap-gateway
+scripts/kvm_proof.sh
+```
+
+You need a user who can run docker and open `/dev/kvm`. No credential
+outlives the run: the stand-in App's key is made inside the container and
+goes with it.
+
+To develop a consumer against a real stack, `SB_HOLD=1` sets the same stack
+up and, in place of the smoke test, stays up:
+
+```sh
+SB_HOLD=1 SB_HOLD_DIR=/path/to/a/directory/of/yours scripts/kvm_proof.sh
+```
+
+It defines one agent, `dev`, whose API socket is `$SB_HOLD_DIR/dev/api.sock`
+and whose caller is your uid, prints a block saying so, and stops when
+`$SB_HOLD_DIR/stop` exists, on SIGTERM, or after `SB_HOLD_MAX_SECS` (12 hours
+by default). [docs/cap.md](docs/cap.md), *A local stack to develop a consumer
+against*, has the details. The image is described in
+[image/README.md](image/README.md).
+
+### The broker alone
+
+Without a runner, `--check-config` and `/v1/status` still work.
+
+**Warning:** the sweep runs at start. It deletes any guest on its runners
+whose id has this database's tag (`v-<tag>-<n>`) and that isn't in its own
+table; every other guest is only logged. A fresh database makes a fresh tag,
+so it never deletes another broker's guests.
+
+```sh
+mkdir -p /tmp/sb
+cat > /tmp/sb/config.toml <<EOF
+db_path = "/tmp/sb/broker.db"
+metrics_listen = "127.0.0.1:9474"
+[runners.local]
+socket = "/tmp/sb/runner.sock"
+[sweep]
+interval_secs = 0
+[cap_groups.mybot]
+[agents.mybot]
+cap_group = "mybot"
+listen = { kind = "unix", path = "/tmp/sb/mybot/api.sock", uid = $(id -u) }
+persistent_allowed = true
+max_persistent = 2
+timeout_max_ms = 600000
+extend_max_ms = 60000
+profiles.deps-npm = { allow = ["registry.npmjs.org"] }
+EOF
+cargo run -p sandbox-broker -- --check-config /tmp/sb/config.toml
+cargo run -p sandbox-broker -- --config /tmp/sb/config.toml &
+curl -s --unix-socket /tmp/sb/mybot/api.sock http://broker/v1/status; echo
+```
+
+With a runner on `/tmp/sb/runner.sock` (docs/runner.md, *Proving it*, runs
+one under docker), the usual flow:
+
+```sh
+c() { curl -s --unix-socket /tmp/sb/mybot/api.sock "$@"; echo; }
+c -X POST http://broker/v1/sandboxes -d '{"task":"smoke","profile":"deps-npm","persistent":true}'
+c -X POST http://broker/v1/sandboxes/sw-mybot-1/commands -d '{"command":"echo","args":["hi"]}'
+c -X POST http://broker/v1/sandboxes/sw-mybot-1/commands -d '{"command":"sleep","args":["30"],"detach":true}'
+c http://broker/v1/sandboxes/sw-mybot-1/commands
+c 'http://broker/v1/sandboxes/sw-mybot-1/commands/c-2?wait=5'
+c -X PUT http://broker/v1/sandboxes/sw-mybot-1/profile -d '{"profile":"deny-all"}'
+c -X POST http://broker/v1/sandboxes/sw-mybot-1/stop
+c -X POST http://broker/v1/sandboxes/sw-mybot-1/resume -d '{"disk_mb":4096}'
+c -X DELETE http://broker/v1/sandboxes/sw-mybot-1
+```
+
+`scripts/broker_smoke.py SOCKET` runs a sample flow (profile `deps-npm`)
+against a running broker. Keep socket paths short: unix socket paths are
+capped at 108 bytes.
+
+[deploy/](deploy/) has example configs, the systemd units and the tmpfiles.d
+snippets: copy and edit them. `--check-config` checks a config against the
+host's users, so it passes only once the users and the tmpfiles directories
+exist.
+
+## Identity is the listener
+
+Each agent has exactly one listener, fixed in config: a Unix socket of its
+own, `listen = { kind = "unix", path, uid }`. Only the configured uid may
+connect (`SO_PEERCRED`); no `Authorization` header is needed or read.
+Nothing in a request can move it to another agent's sandboxes or caps.
+
+- Each socket's directory comes from tmpfiles.d with the agent's group,
+  setgid ([deploy/sandbox-broker.tmpfiles.conf](deploy/sandbox-broker.tmpfiles.conf)).
+- Agents that share a uid are told apart by the socket alone: each client
+  unit sees only its own directory (a drop-in on the client's units).
+- There is no TCP listener. An earlier version had one, with a bearer token
+  each; a config with `kind = "tcp"` is refused by `--check-config`. The
+  secret-shape check still refuses those tokens' shape (`sbk_` and 43
+  base64url characters) in uploads, args and env.
+
+## Capabilities
+
+By default a guest holds no credential and has no network of its own. What it may do
+beyond its disk is on a menu: named operations with ceilings, each carried
+out by a tool on the host. `sb-cap`, the capability gateway
+([docs/cap.md](docs/cap.md)), judges every call (who, by the kernel's word
+for the connection; what, by the menu and the grant; how much) and then
+carries it out: by passing it to a tool with the caller's identity stamped
+on, or, for an upstream on the internet, by making the request itself with a
+credential that only the gateway holds.
+
+```sh
+# in a guest that holds grants
+curl --unix-socket "$SB_CAP_SOCK" http://cap/_grants                  # what it holds, and how to call it
+curl --unix-socket "$SB_CAP_SOCK" http://cap/call/notes.read/notes/today
+git clone cap::github/example-org/example-repo                         # no token in the guest
+git push origin HEAD:bot/my-change                                     # each ref judged before it leaves the host
+```
+
+A tool is an HTTP server on a Unix socket, in any language, in any
+repository: `scripts/cap_tool.py` is one in a page. Adding one is a menu
+entry in the gateway's config and a grant in the broker's
+(`[agents.<name>.grants]`); nothing here changes.
+
+For a code host the gateway is a GitHub App: it mints a token for the one
+repository a call names, with the permissions the menu's entry lists, and
+the grant says which repositories a sandbox reaches. A push may write only
+the branches its policy allows. What it cannot judge is what the pushed
+commits contain: [docs/cap.md](docs/cap.md), *Known weaknesses*, says where
+the walls are not.
+
+## Oversight
+
+The broker keeps a private audit of what its agents ask of it
+([ADR-0009](docs/decisions/0009-a-private-audit.md); SPEC.md, *The audit*):
+every command's full argv, cwd, root or not and env **names**, with its
+outcome; every file transfer's direction, path and size; every profile
+switch; the lifecycle (create, stop, resume, delete, extend); and per
+session, the hostnames its proxy granted and refused, with counts. Never
+output, file contents, env values, addresses or bytes; a refused call by
+its code alone. It lives in `broker.db` (0600), is never logged and never
+served over `/v1`, and is pruned after `[audit] retention_days` (30).
+
+Two admin commands read it on the host, from the database opened
+read-only, beside the running broker:
+
+```sh
+sudo /opt/sandbox-broker/sandbox-broker audit             # everything kept, newest last
+sudo /opt/sandbox-broker/sandbox-broker audit --agent mybot --kind command --since 2h
+sudo /opt/sandbox-broker/sandbox-broker audit --sandbox sw-mybot-3 --json   # JSON lines, for jq
+sudo -u sandbox-broker /opt/sandbox-broker/sandbox-broker ps   # sandboxes, running commands, the runner's own list
+```
+
+`--since` takes `30m`, `2h`, `2d`, `1w` or a UTC time (`2026-11-29`,
+`2026-11-29T14:00`); `--config PATH` as the service's. `ps` lists the table
+as root too, but the runner admits the broker's uid alone, so its column is
+`?` unless run as that user. Agents' and guests' strings are printed with
+their control characters escaped.
+
+Beside it, in the metrics: `sandbox_broker_commands_total{agent,outcome}`,
+`sandbox_broker_proxy_refusals_total{agent,word}` and the
+`sandbox_broker_create_seconds{agent}` histogram (SPEC.md, *Metrics*).
+
+## API
+
+SPEC.md has the full table, the sandbox object, the command object, the
+status keys and the refusal codes. In short:
+
+| | |
+|---|---|
+| sandboxes | `POST/GET /v1/sandboxes`, `GET/DELETE /v1/sandboxes/{name}`, `POST …/{name}/stop`, `…/resume` (optional `{"disk_mb"}`), `…/extend` (`{"ms"}`), `PUT …/{name}/profile` (`{"profile"}`) |
+| files | `PUT …/{name}/files?cwd=` (a tar.gz body), `GET …/{name}/files?path=&cwd=` (the bytes) |
+| commands | `POST …/{name}/commands`, `GET …/commands` (the list, newest first), `GET …/commands/{id}` (`?wait=true`, `?wait=<s>`), `…/commands/{id}/logs` (`?tail_bytes=N`), `POST …/commands/{id}/kill` |
+| broker | `GET /v1/notices?wait=<s>` (long-poll, at most 120 s), `POST /v1/notices/{id}/ack` (204), `GET /v1/status` |
+
+- Every answer carries `Broker-Request-Id` and `Server-Timing` (`runner`,
+  `boot`, `clone`, `exec`, `files`).
+- Create takes `task`, `profile`, `persistent`, `vcpus`, `mem_mb`,
+  `disk_mb`, `timeout_ms`, `snapshot_expiry_ms`, `env` and `source`
+  (`{"git": {url, depth, revision}}`, cloned into `/work/sandbox` before the
+  201, or `{"from": "<own stopped persistent sandbox>"}`, a copy of its
+  workspace); any other field is refused. A git URL's host must be one the
+  create profile allows (so `deny-all` takes no git source), named plainly,
+  with no port. Durations and `vcpus` are clamped to the caps, and the
+  sandbox object shows the effective values; sizes (`mem_mb`, `disk_mb`,
+  uploads) and budgets are refused. Create answers 201 only once the guest
+  runs and its workspace is ready.
+- `cwd` is `/work/sandbox`; a client's `/vercel/sandbox` and `/vercel`
+  paths (the layout of the hosted service this API followed) are taken as
+  `/work/sandbox` and `/work`.
+- Extend is clamped to `extend_max_ms` and to what is left of the session's
+  lifetime: with every extend, a session runs at most `timeout_max_ms`.
+  Past that, `broker_quota` (`cap: "lifetime"`); a stop and resume starts a
+  new session (the runner's `max_lifetime_secs`, counted from the sandbox's
+  first start and not reset by a resume, still bounds how late it can resume).
+- Stop returns the sandbox object plus `usage` (`active_cpu_ms`,
+  `duration_ms`, `ingress_bytes`, `egress_bytes`) for the session it
+  stopped. A persistent sandbox keeps its workspace (its `snapshot`), for 7
+  days unused or until its expiry; a non-persistent one is deleted.
+- Every command is the agent's to keep: it runs on when its client hangs up,
+  and can be listed, waited on, read and killed by id (`c-<n>`). Attached,
+  it streams ND-JSON `{"stream","data"}` lines (one per output frame, never
+  a character split), ending in `{"exit_code","duration_ms"}` or
+  `{"error"}`. At `stream_byte_cap` the last line is `broker_stream_cap` and
+  the command is killed. With `detach: true` the answer is
+  `{"id","status":"running"}` and a `done` notice (`cmd_finished`) follows.
+  A file read past the cap is aborted. The guest keeps the logs of its 64
+  most recent commands (256 MiB at most); older logs are `broker_logs_gone`.
+- A call that needs the guest, on a stopped sandbox, is 409
+  `broker_not_running` (a command's logs and the files included); its GET,
+  its commands and their list are read from the table. Resume explicitly.
+- The runner's errors become `broker_upstream` (always 502) with
+  `upstream_status` and `upstream_code`, never its message; its `limit` is
+  `broker_quota` with `cap: "capacity"`.
+- Caps are checked at create, resume and command, and `broker_quota` says
+  which (`cap`, and `scope` for the group's and the agent's own); there are
+  no mid-run stops.
+- A call runs to its end even if the client hangs up, and calls that change
+  one sandbox take turns (the sweep too). A guest the runner runs that the
+  table doesn't count as running is stopped by the sweep and ledgered. A
+  create whose client hung up before the answer is deleted again.
+- Only guests of this database's tag are ever deleted as orphans; anything
+  else on a runner is logged and counted, never touched.
+
+## Security
+
+This project is **unaudited**. Nobody outside it has reviewed its design or
+its code, and the live proof's checks are the author's own. It is alpha
+software that guards credentials: use it where a failure is affordable, and
+read what it does not defend first.
+
+- [site/security.html](site/security.html) says what a sandbox cannot do, the
+  boundary, who trusts whom, and the known gaps, in plain terms.
+- [docs/cap.md](docs/cap.md), *Known weaknesses*, lists where the capability
+  gateway's walls are not.
+- [docs/runner.md](docs/runner.md), *Known gaps*, lists the same for the
+  runner and its proxy.
+- [SECURITY.md](SECURITY.md) says how to report a vulnerability.
+
+## Licence
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT licence ([LICENSE-MIT](LICENSE-MIT))
+
+at your option. Unless you say otherwise, anything you contribute is licensed
+the same way, with no further terms.

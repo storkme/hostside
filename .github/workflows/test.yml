@@ -1,0 +1,22 @@
+# The workspace's tests, on every push and pull request: what a stack of
+# pull requests is merged on. GitHub's runner is an unprivileged user, as the
+# tests expect (the gateway, the proxy and the capability front each refuse
+# root). The guest's agent is also built static (musl), as image/build.sh
+# builds it. Nothing here holds a secret.
+name: test
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup target add x86_64-unknown-linux-musl
+      - run: cargo test --workspace --locked
+      - run: cargo build --release --locked -p sb-agent --target x86_64-unknown-linux-musl

@@ -1,0 +1,75 @@
+# The capability gateway's unit (docs/cap.md). An example, as the others here are: copy it and
+# edit it with its config.
+[Unit]
+Description=sandbox-broker: the capability gateway (sb-cap)
+# The runner registers its guests here and reconnects until it can, so this is ordering alone:
+# a runner that starts first has no capabilities to give until the gateway is up.
+Before=sb-runner.service
+
+[Service]
+Type=simple
+User=sb-cap
+Group=sb-cap
+ExecStart=/opt/sb-cap/sb-cap --config /etc/sb-cap/config.toml
+Restart=always
+RestartSec=2
+Environment=RUST_LOG=info
+
+# State: /var/lib/sb-cap/audit.db, this user's alone (the gateway makes it 0600 and refuses a
+# wider one): the private audit and the day's counts.
+StateDirectory=sb-cap
+StateDirectoryMode=0700
+# Sockets: /run/sb-cap, made by tmpfiles.d and NOT by RuntimeDirectory=. The runner's unit binds
+# /run/sb-cap into its own mount namespace (ReadWritePaths=-/run/sb-cap); a RuntimeDirectory is
+# removed and made again at every restart of this unit, and the runner would be left holding the
+# old, empty one. A directory that outlives the service keeps the runner's view of it true.
+ReadWritePaths=/run/sb-cap
+# A tool's socket must be reachable too. Each tool's directory is its own (its unit's
+# RuntimeDirectory, readable here); nothing needs adding for one under /run.
+UMask=0007
+
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+# The network. The gateway reaches two things: tools on Unix sockets, and the upstreams its
+# config names (`http`, `github_app`), over TLS, to addresses its own rule has judged
+# (`sb-addr`: global unicast, none of this host's). AF_NETLINK is for that rule: it reads this
+# host's interfaces to know which addresses are its own.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+# A gateway whose menu holds only `backend` capabilities reaches nothing over IP but its own
+# metrics listener. Say so, and a gateway that was taken has no network to use:
+#   IPAddressDeny=any
+#   IPAddressAllow=localhost
+# With upstreams on the internet, that cannot be said here by name (systemd takes addresses,
+# and a code host's change). The address rule in the process is then the control, and a
+# firewall on the host may narrow it further.
+
+# Credentials: /etc/sb-cap/keys, this user's alone (0700, files 0400 or 0600). The gateway
+# refuses a secret or a key that its group or anyone else can read.
+ReadOnlyPaths=-/etc/sb-cap
+
+MemoryMax=256M
+TasksMax=256
+LimitNOFILE=16384
+
+[Install]
+WantedBy=multi-user.target

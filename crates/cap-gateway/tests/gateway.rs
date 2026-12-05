@@ -1,0 +1,648 @@
+//! The gateway, end to end: a real `sb-cap` on sockets in a temporary
+//! directory, the runner's own registration client (`sb_runner::cap::
+//! CapRegistry`) on `register.sock`, a caller on `front.sock` speaking the
+//! bytes a capability front would, and a tool behind it.
+//!
+//! One thing these cannot show: two uids. Every connection a test makes is
+//! this process's uid, so the slot it registers is registered under that.
+//! That one uid's grants are not another's is the table's own test
+//! (`table::tests::a_uid_holds_its_own_slots_grants_and_no_others`), and the
+//! live proof under Firecracker has real slot uids.
+
+use std::convert::Infallible;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use http_body_util::combinators::BoxBody;
+use http_body_util::{BodyExt, Full};
+use hyper::body::{Body, Frame, Incoming};
+use hyper::service::service_fn;
+use hyper::{Request, Response};
+use hyper_util::rt::TokioIo;
+use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{UnixListener, UnixStream};
+
+use sb_cap_gateway::config::Config;
+use sb_cap_gateway::{start, Running};
+use sb_runner::cap::{CapRegistry, Principal};
+
+mod common;
+use common::{call, parse, raw, request, uid, until, Reply};
+
+// ------------------------------------------------------------------ the tool
+
+/// A body of `count` chunks of `size` bytes, `every` apart, sent chunked.
+struct Chunks {
+    left: usize,
+    size: usize,
+    tick: Option<tokio::time::Interval>,
+}
+
+impl Body for Chunks {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        if self.left == 0 {
+            return Poll::Ready(None);
+        }
+        if let Some(tick) = self.tick.as_mut() {
+            std::task::ready!(tick.poll_tick(cx));
+        }
+        self.left -= 1;
+        Poll::Ready(Some(Ok(Frame::data(Bytes::from(vec![b't'; self.size])))))
+    }
+}
+
+/// Every path the tool was asked for, by any test: a test looks for a path only it uses.
+static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn tool_saw(path: &str) -> bool {
+    SEEN.lock().unwrap().iter().any(|p| p == path)
+}
+
+async fn tool_answer(req: Request<Incoming>) -> Result<Response<BoxBody<Bytes, Infallible>>, Infallible> {
+    let path = req.uri().path().to_string();
+    SEEN.lock().unwrap().push(path.clone());
+    let chunks = |left, size, every: Option<Duration>| {
+        Response::new(Chunks { left, size, tick: every.map(tokio::time::interval) }.boxed())
+    };
+    if path == "/slow" {
+        return Ok(chunks(600, 5, Some(Duration::from_millis(50))));
+    }
+    if path == "/big/chunked" {
+        return Ok(chunks(64, 1024, None));
+    }
+    if path == "/big/sized" {
+        return Ok(Response::new(Full::new(Bytes::from(vec![b'b'; 64 << 10])).boxed()));
+    }
+    if path == "/hang" {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    }
+    if path == "/forge" {
+        let mut r = Response::new(Full::new(Bytes::from_static(b"forged")).boxed());
+        let h = r.headers_mut();
+        h.insert("set-cookie", "session=1".parse().unwrap());
+        h.insert("capability-refusal", "quota".parse().unwrap());
+        h.insert("capability_agent", "someone-else".parse().unwrap());
+        h.insert("connection", "x-internal".parse().unwrap());
+        h.insert("x-internal", "1".parse().unwrap());
+        h.insert("x-kept", "1".parse().unwrap());
+        return Ok(r);
+    }
+    let method = req.method().to_string();
+    let target = req.uri().path_and_query().map(|p| p.to_string()).unwrap_or_default();
+    let mut headers = serde_json::Map::new();
+    for (name, value) in req.headers() {
+        headers.insert(name.to_string(), json!(value.to_str().unwrap_or("?")));
+    }
+    let lengths = req.headers().get_all("content-length").iter().count();
+    let body = req.into_body().collect().await.map(|b| b.to_bytes()).unwrap_or_default();
+    let answer = json!({ "method": method, "target": target, "headers": headers, "content_lengths": lengths, "body": String::from_utf8_lossy(&body) });
+    Ok(Response::new(Full::new(Bytes::from(answer.to_string())).boxed()))
+}
+
+fn spawn_tool(path: &Path) {
+    let listener = UnixListener::bind(path).unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else { return };
+            tokio::spawn(async move {
+                let _ = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(stream), service_fn(tool_answer)).await;
+            });
+        }
+    });
+}
+
+/// A tool that answers as HTTP/1.0 does: a body that ends when the connection does.
+fn spawn_old_tool(path: &Path) {
+    let listener = UnixListener::bind(path).unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else { return };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nhalf an ans").await;
+            });
+        }
+    });
+}
+
+// ------------------------------------------------------------------ the gateway
+
+struct Rig {
+    dir: tempfile::TempDir,
+    cfg: Config,
+    running: Option<Running>,
+    reg: Option<Arc<CapRegistry>>,
+}
+
+const MENU: &str = r#"
+[upstreams.tool]
+kind = "unix"
+socket = "DIR/tool.sock"
+timeout_secs = 1
+
+[upstreams.old]
+kind = "unix"
+socket = "DIR/old.sock"
+
+[upstreams.absent]
+kind = "unix"
+socket = "DIR/absent.sock"
+
+[capabilities."tool.echo"]
+kind = "backend"
+upstream = "tool"
+description = "Says back what it was asked."
+methods = ["GET", "POST"]
+allow_prefixes = ["/echo", "/forge", "/hang", "/big"]
+allow_query_keys = ["q"]
+ceiling = { per_day = 1000, concurrent = 8, body_max_bytes = 1024, response_max_bytes = 1048576 }
+
+[capabilities."tool.slow"]
+kind = "backend"
+upstream = "tool"
+methods = ["GET"]
+allow_prefixes = ["/slow"]
+ceiling = { per_day = 1000, concurrent = 1, body_max_bytes = 1, response_max_bytes = 1048576 }
+
+[capabilities."tool.small"]
+kind = "backend"
+upstream = "tool"
+methods = ["GET"]
+allow_prefixes = ["/"]
+ceiling = { per_day = 3, per_minute = 2, concurrent = 4, body_max_bytes = 1, response_max_bytes = 8192 }
+
+[capabilities."tool.old"]
+kind = "backend"
+upstream = "old"
+methods = ["GET"]
+allow_prefixes = ["/"]
+ceiling = { per_day = 10, concurrent = 1, body_max_bytes = 1, response_max_bytes = 100 }
+
+[capabilities."tool.absent"]
+kind = "backend"
+upstream = "absent"
+methods = ["GET"]
+allow_prefixes = ["/"]
+ceiling = { per_day = 10, concurrent = 1, body_max_bytes = 1, response_max_bytes = 100 }
+"#;
+
+impl Rig {
+    async fn new() -> Rig {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().to_str().unwrap();
+        let text = format!(
+            "db_path = \"{d}/audit.db\"\n[listen]\nfront_sock = \"{d}/front.sock\"\nregister_sock = \"{d}/register.sock\"\nrunner_uid = {}\n{}\n[agents.agent-h]\nlisten = {{ path = \"{d}/agent-h.sock\", uid = {} }}\n[agents.agent-h.grants.\"tool.echo\"]\nlimits = {{ per_day = 5 }}\n",
+            uid(),
+            MENU.replace("DIR", d),
+            uid(),
+        );
+        let cfg = Config::parse(&text).unwrap_or_else(|e| panic!("{e:?}"));
+        spawn_tool(&dir.path().join("tool.sock"));
+        spawn_old_tool(&dir.path().join("old.sock"));
+        let running = start(&cfg).await.unwrap();
+        let reg = CapRegistry::new(dir.path().join("register.sock"), Some(uid()));
+        Rig { dir, cfg, running: Some(running), reg: Some(reg) }
+    }
+
+    fn front(&self) -> PathBuf {
+        self.dir.path().join("front.sock")
+    }
+
+    fn principal() -> Principal {
+        Principal { agent: "agent-a".into(), sandbox: "sw-agent-a-7".into(), session: "s-41".into() }
+    }
+
+    /// Registers this process's uid as slot 3, as the runner would a guest's front.
+    async fn grant(&self, grants: Value) -> Result<u64, String> {
+        self.reg.as_ref().unwrap().set(3, uid(), Rig::principal(), grants).await
+    }
+
+    async fn get(&self, path: &str) -> Reply {
+        call(&self.front(), &request("GET", path, &[], b"")).await
+    }
+
+    fn gateway(&self) -> &sb_cap_gateway::serve::Gateway {
+        &self.running.as_ref().unwrap().gateway
+    }
+}
+
+// ------------------------------------------------------------------ the tests
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_reaches_its_tool_as_the_gateway_says_who_it_is() {
+    let rig = Rig::new().await;
+    rig.grant(json!({"tool.echo": {"scope": {"repos": ["example-org/thing"], "note": "naïve"}}})).await.unwrap();
+
+    let r = call(
+        &rig.front(),
+        &request(
+            "POST",
+            "/call/tool.echo/echo/a/b?q=two%20words",
+            &[
+                ("Authorization", "Bearer the-guests-own"),
+                ("Cookie", "c=1"),
+                ("X-Forwarded-For", "192.0.2.1"),
+                ("Forwarded", "for=192.0.2.1"),
+                ("Proxy-Authorization", "Basic eA=="),
+                ("Connection", "x-hop"),
+                ("X-Hop", "1"),
+                ("X-Request-Id", "r-1"),
+                ("Content-Type", "application/json"),
+            ],
+            b"{\"hello\":1}",
+        ),
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    assert!(r.whole);
+    let seen = r.json();
+    assert_eq!(seen["method"], "POST");
+    assert_eq!(seen["target"], "/echo/a/b?q=two%20words", "the path under the capability, and the query as it came");
+    assert_eq!(seen["body"], "{\"hello\":1}");
+    let h = &seen["headers"];
+    assert_eq!(h["capability-agent"], "agent-a");
+    assert_eq!(h["capability-caller"], "vm");
+    assert_eq!(h["capability-name"], "tool.echo");
+    assert_eq!(h["capability-sandbox"], "sw-agent-a-7");
+    assert_eq!(h["capability-session"], "s-41");
+    // The scope travels as ASCII: what is not is escaped, as JSON allows.
+    assert_eq!(h["capability-scope"], format!("{{\"note\":\"na{}u00efve\",\"repos\":[\"example-org/thing\"]}}", '\\'));
+    assert_eq!(h["host"], "sb-cap");
+    assert_eq!(h["x-request-id"], "r-1");
+    assert_eq!(h["content-type"], "application/json");
+    for gone in ["authorization", "cookie", "x-forwarded-for", "forwarded", "proxy-authorization", "x-hop", "connection"] {
+        assert!(h.get(gone).is_none(), "{gone} went on to the tool");
+    }
+
+    // A tool cannot set a cookie on the caller, pass on its own hop's headers, or forge the gateway's word.
+    let r = rig.get("/call/tool.echo/forge").await;
+    assert_eq!((r.status, r.body.as_slice()), (200, b"forged".as_slice()));
+    assert_eq!(r.header("x-kept"), Some("1"));
+    for gone in ["set-cookie", "capability-refusal", "capability_agent", "x-internal"] {
+        assert!(r.header(gone).is_none(), "{gone} came back to the caller");
+    }
+
+    // A capability with no path of its own is asked for "/".
+    rig.grant(json!({"tool.small": {}})).await.unwrap();
+    assert_eq!(rig.get("/call/tool.small").await.json()["target"], "/");
+    assert!(rig.get("/call/tool.small").await.json()["headers"].get("capability-scope").is_none(), "an empty scope sends no header");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_refusal_has_its_word_and_the_counters_keep_them() {
+    let rig = Rig::new().await;
+    // Before any slot is registered, this uid is nobody: closed unread, with no answer at all.
+    assert!(raw(&rig.front(), &request("GET", "/call/tool.echo/echo", &[], b"")).await.is_empty());
+
+    rig.grant(json!({"tool.echo": {"limits": {"body_max_bytes": 16}}})).await.unwrap();
+    let front = rig.front();
+    let cases: Vec<(Vec<u8>, (u16, &str))> = vec![
+        (request("GET", "/call/tool.echo/echo", &[], b""), (200, "-")),
+        (request("GET", "/call/no.such.thing/x", &[], b""), (403, "not_granted")),
+        (request("GET", "/call/Guest-Chosen-Name-1/x", &[], b""), (403, "not_granted")),
+        (request("GET", "/call/tool.slow/slow", &[], b""), (403, "not_granted")),
+        (request("DELETE", "/call/tool.echo/echo", &[], b""), (405, "bad_request")),
+        (request("GET", "/call/tool.echo/echo_secret", &[], b""), (403, "scope")),
+        (request("GET", "/call/tool.echo/other", &[], b""), (403, "scope")),
+        (request("GET", "/call/tool.echo", &[], b""), (403, "scope")),
+        (request("GET", "/call/tool.echo/echo/..%2f..%2fadmin", &[], b""), (400, "bad_request")),
+        (request("GET", "/call/tool.echo/echo/../admin", &[], b""), (400, "bad_request")),
+        (request("GET", "/call/tool.echo/%65cho", &[], b""), (400, "bad_request")),
+        (request("GET", "/call/tool.echo//echo", &[], b""), (400, "bad_request")),
+        (request("GET", "/call/tool.echo/echo/", &[], b""), (400, "bad_request")),
+        (request("GET", "/call/tool.echo/echo\\x", &[], b""), (400, "bad_request")),
+        (request("GET", "/call/tool.echo/echo?admin=1", &[], b""), (400, "bad_request")),
+        (request("GET", "/call/tool.echo/echo?q=1&admin=1", &[], b""), (400, "bad_request")),
+        (request("GET", "/elsewhere", &[], b""), (404, "bad_request")),
+        (request("POST", "/_grants", &[], b""), (405, "bad_request")),
+        (request("GET", "/call/tool.echo/echo", &[("Capability-Agent", "admin")], b""), (500, "other")),
+        (request("GET", "/call/tool.echo/echo", &[("Capability_Sandbox", "sw-other-1")], b""), (500, "other")),
+        (request("POST", "/call/tool.echo/echo", &[], &[b'x'; 17]), (413, "too_large")),
+        (request("POST", "/call/tool.echo/echo", &[("Transfer-Encoding", "chunked")], b"11\r\nxxxxxxxxxxxxxxxxx\r\n0\r\n\r\n"), (413, "too_large")),
+        (request("POST", "/call/tool.echo/echo/over-in-two", &[("Transfer-Encoding", "chunked")], b"8\r\n12345678\r\n9\r\n123456789\r\n0\r\n\r\n"), (413, "too_large")),
+        (b"OPTIONS * HTTP/1.1\r\nHost: cap\r\n\r\n".to_vec(), (400, "bad_request")),
+        (b"CONNECT example.org:443 HTTP/1.1\r\nHost: example.org:443\r\n\r\n".to_vec(), (400, "bad_request")),
+        (request("POST", "/call/tool.echo/echo", &[], &[b'x'; 16]), (200, "-")),
+        (b"GET /call/tool.echo/echo HTTP/1.0\r\n\r\n".to_vec(), (400, "bad_request")),
+    ];
+    for (req, want) in &cases {
+        let r = call(&front, req).await;
+        assert_eq!(r.refusal(), *want, "{}", String::from_utf8_lossy(&req[..req.len().min(80)]));
+        if want.1 != "-" {
+            assert_eq!(r.json()["error"], want.1);
+            assert!(r.whole);
+        }
+    }
+
+    // What the runner gets at the slot's end is what the broker's audit keeps:
+    // menu names and "(others)" alone, whatever names the guest made up.
+    let caps = rig.reg.as_ref().unwrap().clear(3).await;
+    let as_json = serde_json::to_value(&caps).unwrap();
+    assert_eq!(
+        as_json,
+        json!({
+            "tool.echo": {"granted": 2, "refused": {"bad_request": 3, "scope": 3, "too_large": 3}},
+            "tool.slow": {"granted": 0, "refused": {"not_granted": 1}},
+            "(others)": {"granted": 0, "refused": {"not_granted": 2, "bad_request": 11, "other": 2}},
+        })
+    );
+    let (kept, _) = sandbox_broker::audit::caps(&as_json);
+    assert_eq!(kept, as_json, "the broker's audit drops nothing the gateway counted");
+    for word in sb_cap_gateway::table::WORDS {
+        assert!(sandbox_broker::audit::CAP_WORDS.contains(&word), "{word} is not a word the broker keeps");
+    }
+    for name in ["web.fetch", "a", "a_b-c.d", "Bad", "-x", ""] {
+        assert_eq!(sb_cap_gateway::config::valid_cap_name(name), sandbox_broker::config::valid_cap_name(name), "{name:?}");
+    }
+    // A body over the limit, sent in pieces that each fit, never reached the tool in part.
+    assert!(tool_saw("/echo") && !tool_saw("/echo/over-in-two"));
+    // And the cleared slot is nobody again.
+    assert!(raw(&rig.front(), &request("GET", "/call/tool.echo/echo", &[], b"")).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tool_is_sent_one_framing_and_it_is_the_gateways() {
+    let rig = Rig::new().await;
+    rig.grant(json!({"tool.echo": {}})).await.unwrap();
+    let front = rig.front();
+
+    // A chunked body arrives at the tool whole, with a length and no encoding.
+    let r = call(&front, &request("POST", "/call/tool.echo/echo/chunked", &[("Transfer-Encoding", "chunked")], b"5\r\nhello\r\n4\r\n you\r\n0\r\n\r\n")).await;
+    let seen = r.json();
+    assert_eq!((r.status, seen["body"].as_str()), (200, Some("hello you")));
+    assert_eq!((seen["headers"]["content-length"].as_str(), seen["content_lengths"].as_u64()), (Some("9"), Some(1)));
+    assert!(seen["headers"].get("transfer-encoding").is_none());
+
+    // Two Content-Length headers that agree: refused by the parser, or passed on as one. Never as two.
+    let r = call(&front, b"POST /call/tool.echo/echo/twice HTTP/1.1\r\nHost: cap\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello").await;
+    if r.status == 200 {
+        assert_eq!((r.json()["content_lengths"].as_u64(), r.json()["body"].as_str()), (Some(1), Some("hello")));
+    } else {
+        assert!(r.status == 400 && !tool_saw("/echo/twice"), "{}", r.status);
+    }
+    // Two that disagree, and a length beside an encoding, are not a request at all.
+    for bad in [
+        &b"POST /call/tool.echo/echo/disagree HTTP/1.1\r\nHost: cap\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello!"[..],
+        &b"POST /call/tool.echo/echo/disagree HTTP/1.1\r\nHost: cap\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"[..],
+    ] {
+        let answer = raw(&front, bad).await;
+        let seen = tool_saw("/echo/disagree");
+        // Hyper may take the encoding over the length, as the RFC allows; what must not
+        // happen is the tool reading a different body than the gateway did.
+        assert!(answer.starts_with(b"HTTP/1.1 400") || !seen || parse(&answer).json()["body"] == "hello", "{}", String::from_utf8_lossy(&answer));
+    }
+
+    // A request in absolute form names no host the gateway will follow: the path is all that is read.
+    let r = call(&front, b"GET http://elsewhere.example/call/tool.echo/echo/abs HTTP/1.1\r\nHost: elsewhere.example\r\n\r\n").await;
+    let seen = r.json();
+    assert_eq!((r.status, seen["target"].as_str(), seen["headers"]["host"].as_str()), (200, Some("/echo/abs"), Some("sb-cap")));
+
+    // An empty POST still says its length; a GET says none.
+    let r = call(&front, &request("POST", "/call/tool.echo/echo/empty", &[], b"")).await;
+    assert_eq!(r.json()["headers"]["content-length"], "0");
+    assert!(rig.get("/call/tool.echo/echo/get").await.json()["headers"].get("content-length").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_clear_ends_a_call_in_flight() {
+    let rig = Rig::new().await;
+    rig.grant(json!({"tool.slow": {}})).await.unwrap();
+    let mut slow = UnixStream::connect(rig.front()).await.unwrap();
+    slow.write_all(&request("GET", "/call/tool.slow/slow", &[], b"")).await.unwrap();
+    let mut first = [0u8; 512];
+    let _ = slow.read(&mut first).await.unwrap();
+    let cut = Instant::now();
+    let caps = rig.reg.as_ref().unwrap().clear(3).await;
+    assert_eq!(caps["tool.slow"].granted, 1);
+    let mut rest = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(2), slow.read_to_end(&mut rest)).await.expect("the stream outlived its slot");
+    assert!(cut.elapsed() < Duration::from_millis(500), "the cut took {:?}", cut.elapsed());
+    assert!(!String::from_utf8_lossy(&rest).ends_with("0\r\n\r\n"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_limits_hold() {
+    let rig = Rig::new().await;
+    rig.grant(json!({"tool.small": {}, "tool.slow": {}})).await.unwrap();
+
+    // Two a minute.
+    assert_eq!(rig.get("/call/tool.small/a").await.status, 200);
+    assert_eq!(rig.get("/call/tool.small/b").await.status, 200);
+    assert_eq!(rig.get("/call/tool.small/c").await.refusal(), (429, "rate_limit"));
+
+    // Three a day, for the agent: a narrower grant, with no minute of its own
+    // to stand in the way. Two are spent already.
+    rig.grant(json!({"tool.small": {"limits": {"per_minute": 2}}, "tool.slow": {}})).await.unwrap();
+    assert_eq!(rig.get("/call/tool.small/c").await.refusal(), (429, "rate_limit"), "a new grant is not a new minute");
+    let holds = rig.get("/_grants").await.json();
+    assert_eq!(holds["capabilities"]["tool.small"]["used_today"], 2);
+    assert_eq!(holds["capabilities"]["tool.small"]["limits"]["per_day"], 3);
+
+    // One in flight.
+    let mut slow = UnixStream::connect(rig.front()).await.unwrap();
+    slow.write_all(&request("GET", "/call/tool.slow/slow", &[], b"")).await.unwrap();
+    let mut first = [0u8; 512];
+    let n = slow.read(&mut first).await.unwrap();
+    assert!(String::from_utf8_lossy(&first[..n]).starts_with("HTTP/1.1 200"));
+    assert_eq!(rig.get("/call/tool.slow/slow").await.refusal(), (429, "concurrency"));
+    drop(slow);
+    until("the dropped call frees its place", || rig.gateway().quotas.inflight() == 0).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_day_is_the_agents_and_outlives_a_restart() {
+    let mut rig = Rig::new().await;
+    rig.grant(json!({"tool.small": {"limits": {"per_minute": 100}}})).await.unwrap_err();
+    // (per_minute 100 is over the menu's 2: refused whole, and nothing is held.)
+    assert!(raw(&rig.front(), &request("GET", "/call/tool.small/a", &[], b"")).await.is_empty());
+
+    rig.grant(json!({"tool.small": {}})).await.unwrap();
+    assert_eq!(rig.get("/call/tool.small/a").await.status, 200);
+    assert_eq!(rig.get("/call/tool.small/b").await.status, 200);
+
+    // The gateway goes away and comes back: the minute is forgotten (K-22),
+    // the day is not, and the runner's sync gives the slot its grants again.
+    drop(rig.running.take());
+    let register = rig.dir.path().join("register.sock");
+    until("the gateway's listeners are closed", || std::os::unix::net::UnixStream::connect(&register).is_err()).await;
+    rig.running = Some(start(&rig.cfg).await.unwrap());
+    until("the runner has synced again", || rig.gateway().table.len() == 1).await;
+    assert_eq!(rig.get("/call/tool.small/c").await.status, 200);
+    assert_eq!(rig.get("/call/tool.small/d").await.refusal(), (429, "quota"));
+    assert_eq!(rig.get("/_grants").await.json()["capabilities"]["tool.small"]["used_today"], 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_revoke_ends_a_call_in_flight() {
+    let rig = Rig::new().await;
+    rig.grant(json!({"tool.slow": {}, "tool.echo": {}})).await.unwrap();
+
+    let mut slow = UnixStream::connect(rig.front()).await.unwrap();
+    slow.write_all(&request("GET", "/call/tool.slow/slow", &[], b"")).await.unwrap();
+    let mut raw = vec![0u8; 4096];
+    let mut got = 0;
+    while !String::from_utf8_lossy(&raw[..got]).contains("ttttt") {
+        got += slow.read(&mut raw[got..]).await.unwrap();
+    }
+
+    // What `control revoke` becomes at the gateway: the slot's grants set to none.
+    let cut = Instant::now();
+    rig.grant(json!({})).await.unwrap();
+    let mut rest = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(2), slow.read_to_end(&mut rest)).await.expect("the stream went on after the revoke");
+    assert!(cut.elapsed() < Duration::from_millis(500), "the cut took {:?}", cut.elapsed());
+    raw.truncate(got);
+    raw.extend_from_slice(&rest);
+    let r = parse(&raw);
+    assert_eq!(r.status, 200);
+    assert!(!r.whole, "a cut answer must not read as a whole one");
+    assert_eq!(rig.get("/call/tool.slow/slow").await.refusal(), (403, "not_granted"));
+    assert_eq!(rig.get("/call/tool.echo/echo").await.refusal(), (403, "not_granted"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_runners_end_is_the_end_of_its_slots() {
+    let mut rig = Rig::new().await;
+    rig.grant(json!({"tool.slow": {}})).await.unwrap();
+    let mut slow = UnixStream::connect(rig.front()).await.unwrap();
+    slow.write_all(&request("GET", "/call/tool.slow/slow", &[], b"")).await.unwrap();
+    let mut first = [0u8; 512];
+    let _ = slow.read(&mut first).await.unwrap();
+
+    // The runner dies: its registration connection closes.
+    drop(rig.reg.take());
+    let mut rest = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(2), slow.read_to_end(&mut rest)).await.expect("the stream outlived the runner");
+    until("the table is empty", || rig.gateway().table.is_empty()).await;
+    assert!(raw(&rig.front(), &request("GET", "/call/tool.slow/slow", &[], b"")).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tool_that_misbehaves_is_an_upstream_error_and_never_a_short_answer() {
+    let rig = Rig::new().await;
+    rig.grant(json!({"tool.echo": {"limits": {"response_max_bytes": 4096}}, "tool.old": {}, "tool.absent": {}})).await.unwrap();
+
+    // An answer that would end with its connection: refused, not relayed.
+    assert_eq!(rig.get("/call/tool.old/x").await.refusal(), (502, "upstream_error"));
+    // No tool listening.
+    assert_eq!(rig.get("/call/tool.absent/x").await.refusal(), (502, "upstream_error"));
+    // A tool that does not answer within its second.
+    assert_eq!(rig.get("/call/tool.echo/hang").await.refusal(), (504, "upstream_timeout"));
+    // An answer that says it is over the limit is refused before a byte of it.
+    assert_eq!(rig.get("/call/tool.echo/big/sized").await.refusal(), (502, "too_large"));
+    // One that does not say is cut at the limit, and the cut shows.
+    let r = rig.get("/call/tool.echo/big/chunked").await;
+    assert_eq!(r.status, 200);
+    assert!(!r.whole && r.body.len() <= 4096, "{} bytes, whole: {}", r.body.len(), r.whole);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_caller_can_ask_what_it_holds() {
+    let rig = Rig::new().await;
+    rig.grant(json!({"tool.echo": {"scope": {"repos": ["a/b"]}, "limits": {"per_day": 7}}})).await.unwrap();
+    let page = rig.get("/_grants").await.json();
+    assert_eq!(page["caller"], "vm");
+    assert_eq!(page["agent"], "agent-a");
+    assert_eq!(page["sandbox"], "sw-agent-a-7");
+    let cap = &page["capabilities"]["tool.echo"];
+    assert_eq!(cap["description"], "Says back what it was asked.");
+    assert_eq!(cap["call"], "/call/tool.echo");
+    assert_eq!(cap["methods"], json!(["GET", "POST"]));
+    assert_eq!(cap["paths"], json!(["/echo", "/forge", "/hang", "/big"]));
+    assert_eq!(cap["query"], json!(["q"]));
+    assert_eq!(cap["limits"], json!({"per_day": 7, "concurrent": 8, "body_max_bytes": 1024, "response_max_bytes": 1048576}));
+    assert_eq!(cap["scope"], json!({"repos": ["a/b"]}));
+    assert_eq!(page["capabilities"].as_object().unwrap().len(), 1, "what it holds, not the menu");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_on_the_host_calls_on_its_own_socket() {
+    let rig = Rig::new().await;
+    let sock = rig.dir.path().join("agent-h.sock");
+    // No slot is registered: the agent's grants are config's, by its socket.
+    let r = call(&sock, &request("GET", "/call/tool.echo/echo", &[("Connection", "close")], b"")).await;
+    assert_eq!(r.status, 200);
+    let h = &r.json()["headers"];
+    assert_eq!((h["capability-agent"].as_str(), h["capability-caller"].as_str()), (Some("agent-h"), Some("host")));
+    assert!(h.get("capability-sandbox").is_none() && h.get("capability-session").is_none());
+
+    assert_eq!(call(&sock, &request("GET", "/call/tool.small/x", &[("Connection", "close")], b"")).await.refusal(), (403, "not_granted"));
+    assert_eq!(
+        call(&sock, &request("GET", "/call/tool.echo/echo", &[("Connection", "close"), ("Capability-Agent", "agent-a")], b"")).await.refusal(),
+        (400, "bad_request")
+    );
+    let page = call(&sock, &request("GET", "/_grants", &[("Connection", "close")], b"")).await.json();
+    assert_eq!((page["caller"].as_str(), page["agent"].as_str()), (Some("host"), Some("agent-h")));
+    assert_eq!(page["capabilities"]["tool.echo"]["limits"]["per_day"], 5);
+    assert!(page.get("sandbox").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_audit_keeps_a_row_a_call_and_no_query() {
+    let rig = Rig::new().await;
+    rig.grant(json!({"tool.echo": {}})).await.unwrap();
+    assert_eq!(call(&rig.front(), &request("POST", "/call/tool.echo/echo/x?q=a-secret-word", &[], b"12345")).await.status, 200);
+    assert_eq!(rig.get("/call/tool.echo/nope").await.refusal(), (403, "scope"));
+    let r = rig.get("/call/made-up-by-the-guest/x").await;
+    assert_eq!(r.refusal(), (403, "not_granted"));
+    let message = r.json()["message"].as_str().unwrap().to_string();
+    for want in ["the capability made-up-by-the-guest", "GET /_grants", "retrying will not help"] {
+        assert!(message.contains(want), "{message:?} lacks {want:?}");
+    }
+    assert!(message.len() < 300 && message.is_ascii(), "{message:?}");
+    let store = &rig.gateway().store;
+    until("the granted call's row is written at its end", || {
+        let q = sb_cap_gateway::store::Query { limit: 100, ..Default::default() };
+        sb_cap_gateway::store::read(&rig.cfg.db_path, &q).map(|rows| rows.len() == 3).unwrap_or(false)
+    })
+    .await;
+    store.flush().await;
+    let rows = sb_cap_gateway::store::read(&rig.cfg.db_path, &sb_cap_gateway::store::Query { limit: 100, ..Default::default() }).unwrap();
+    let granted = rows.iter().find(|r| r.outcome == "granted").unwrap();
+    assert_eq!((granted.caller, granted.agent.as_str(), granted.sandbox.as_str(), granted.session.as_str()), ("vm", "agent-a", "sw-agent-a-7", "s-41"));
+    assert_eq!((granted.capability.as_str(), granted.method.as_str(), granted.target.as_str()), ("tool.echo", "POST", "/echo/x"));
+    assert_eq!((granted.end, granted.status, granted.req_bytes), ("ok", 200, 5));
+    assert!(granted.resp_bytes > 0);
+    let scope = rows.iter().find(|r| r.outcome == "refused:scope").unwrap();
+    assert_eq!((scope.capability.as_str(), scope.target.as_str(), scope.status), ("tool.echo", "/nope", 403));
+    let unknown = rows.iter().find(|r| r.outcome == "refused:not_granted").unwrap();
+    assert_eq!((unknown.capability.as_str(), unknown.target.as_str()), ("(others)", ""), "a made-up name is kept nowhere");
+    let all = format!("{rows:?}");
+    assert!(!all.contains("a-secret-word") && !all.contains("made-up"), "{all}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_body_does_not_spend_the_day() {
+    let rig = Rig::new().await;
+    rig.grant(json!({"tool.echo": {"limits": {"per_day": 2, "body_max_bytes": 16}}})).await.unwrap();
+    let front = rig.front();
+    let used = || async { rig.get("/_grants").await.json()["capabilities"]["tool.echo"]["used_today"].as_u64() };
+
+    // Over the limit in pieces that each fit, over it in one piece, and over it with a
+    // length that says so: five bodies, where the day holds two calls.
+    for _ in 0..2 {
+        let r = call(&front, &request("POST", "/call/tool.echo/echo/day", &[("Transfer-Encoding", "chunked")], b"8\r\n12345678\r\n9\r\n123456789\r\n0\r\n\r\n")).await;
+        assert_eq!(r.refusal(), (413, "too_large"));
+        let r = call(&front, &request("POST", "/call/tool.echo/echo/day", &[("Transfer-Encoding", "chunked")], b"11\r\nxxxxxxxxxxxxxxxxx\r\n0\r\n\r\n")).await;
+        assert_eq!(r.refusal(), (413, "too_large"));
+    }
+    assert_eq!(call(&front, &request("POST", "/call/tool.echo/echo/day", &[], &[b'x'; 17])).await.refusal(), (413, "too_large"));
+    assert_eq!(rig.get("/call/tool.echo/elsewhere").await.refusal(), (403, "scope"));
+    assert_eq!(used().await, Some(0));
+    assert!(!tool_saw("/echo/day"));
+
+    // The two it holds are there to be spent, and the third is the day's end.
+    assert_eq!(call(&front, &request("POST", "/call/tool.echo/echo/day", &[("Transfer-Encoding", "chunked")], b"5\r\nhello\r\n0\r\n\r\n")).await.status, 200);
+    assert_eq!(rig.get("/call/tool.echo/echo/day").await.status, 200);
+    assert_eq!(rig.get("/call/tool.echo/echo/day").await.refusal(), (429, "quota"));
+    assert_eq!(used().await, Some(2));
+}

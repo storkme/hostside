@@ -1,0 +1,323 @@
+//! The sb-proxy process: one per guest, started by the runner with the
+//! listening socket as fd 3 and a JSON-lines control channel on stdin and
+//! stdout (docs/runner.md, *The proxy's process*).
+//!
+//! stdin's first line is the start policy (`{"op":"policy",…}`; the `op`
+//! may be left out of that one line); `{"ready":true}` goes to stdout once
+//! fd 3 is served; then, a line at a time: `policy` → `{"ok":true}` once
+//! the swap is done, `counters` → `{"counters":{…}}` (its `names` too, the
+//! hostnames a guest asked for: stdout's alone, never stderr's), `shutdown`
+//! → the last counters, then exit 0. Stdin's end is a shutdown (nothing more is
+//! printed: the runner is gone). A line that does not parse ends the proxy
+//! (exit 2): the runner is its only peer. A policy line whose names are not
+//! hostnames as the proxy takes them is one.
+//!
+//! It drops nothing itself (the runner starts it unprivileged) but refuses
+//! to run as uid 0 (exit 1). The address rule's `own` is its own business:
+//! `--own <prefix>` arguments (the runner's config) and
+//! `interface_prefixes()`, read as it starts.
+//!
+//! Stderr is words and counts, one line an event (the library's `tracing`
+//! events, formatted bare), nothing of a guest's (G-9): `ready`, `granted`,
+//! `refused word=…`, `ended how=… egress=… ingress=…`, `policy …`,
+//! `shutdown`, and a word for the ways it can fail to start.
+
+use std::io;
+use std::os::fd::FromRawFd;
+use std::os::unix::net::UnixListener;
+
+use serde::Deserialize;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Stdin};
+
+use sb_proxy::{Policy, Prefix, Proxy, Rules, interface_prefixes};
+
+/// The most bytes of one control line.
+const LINE_MAX: usize = 256 << 10;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    std::process::exit(run().await);
+}
+
+async fn run() -> i32 {
+    // The log: words and counts on stderr, nothing else.
+    let _ = tracing_subscriber::fmt()
+        .with_writer(io::stderr)
+        .without_time()
+        .with_level(false)
+        .with_target(false)
+        .with_ansi(false)
+        .compact()
+        .try_init();
+    if unsafe { libc::getuid() } == 0 {
+        tracing::error!("uid0");
+        return 1;
+    }
+    let own = match own_prefixes() {
+        Ok(own) => own,
+        Err(word) => {
+            tracing::error!("{}", word);
+            return 1;
+        }
+    };
+    let listener = match fd3() {
+        Ok(listener) => listener,
+        Err(_) => {
+            tracing::error!("fd3");
+            return 1;
+        }
+    };
+    let mut lines = Lines::new(tokio::io::stdin());
+    let control = Control;
+    // The first line is the start policy.
+    let policy = match lines.next().await {
+        Line::Some(line) => match start_policy(&line) {
+            Ok(policy) => policy,
+            Err(()) => {
+                tracing::error!("bad_line");
+                return 2;
+            }
+        },
+        Line::Eof => {
+            tracing::error!("bad_line");
+            return 2;
+        }
+        Line::Bad => {
+            tracing::error!("bad_line");
+            return 2;
+        }
+    };
+    let policy = match checked(policy) {
+        Ok(policy) => policy,
+        Err(()) => {
+            tracing::error!("bad_line");
+            return 2;
+        }
+    };
+    let proxy = match Proxy::from_listener(listener, policy, Rules { own }) {
+        Ok(proxy) => proxy,
+        Err(_) => {
+            tracing::error!("fd3");
+            return 1;
+        }
+    };
+    if control.emit(&serde_json::json!({ "ready": true })).await.is_err() {
+        proxy.shutdown().await;
+        return 0;
+    }
+    tracing::info!("ready");
+    loop {
+        let line = match lines.next().await {
+            Line::Some(line) => line,
+            // The runner is gone: a shutdown.
+            Line::Eof => break,
+            Line::Bad => {
+                tracing::error!("bad_line");
+                return 2;
+            }
+        };
+        match serde_json::from_str::<Op>(&line) {
+            Ok(Op::Policy(given)) => {
+                let policy = match checked(given.policy()) {
+                    Ok(policy) => policy,
+                    Err(()) => {
+                        tracing::error!("bad_line");
+                        return 2;
+                    }
+                };
+                proxy.set_policy(policy);
+                if control.emit(&serde_json::json!({ "ok": true })).await.is_err() {
+                    break;
+                }
+            }
+            Ok(Op::Counters) => {
+                if control.emit(&serde_json::json!({ "counters": proxy.counters() })).await.is_err() {
+                    break;
+                }
+            }
+            Ok(Op::Shutdown) => {
+                let _ = control.emit(&serde_json::json!({ "counters": proxy.counters() })).await;
+                break;
+            }
+            Err(_) => {
+                tracing::error!("bad_line");
+                return 2;
+            }
+        }
+    }
+    proxy.shutdown().await;
+    0
+}
+
+/// A control line, as the spec's table has them.
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum Op {
+    Policy(PolicyLine),
+    Counters,
+    Shutdown,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolicyLine {
+    names: Vec<String>,
+    ports: Vec<u16>,
+    any_name: bool,
+}
+
+impl PolicyLine {
+    fn policy(&self) -> Policy {
+        Policy { names: self.names.clone(), ports: self.ports.clone(), any_name: self.any_name }
+    }
+}
+
+/// The first line: the policy line, with its `op` or without.
+fn start_policy(line: &str) -> Result<Policy, ()> {
+    match serde_json::from_str::<Op>(line) {
+        Ok(Op::Policy(given)) => return Ok(given.policy()),
+        Ok(_) => return Err(()),
+        Err(_) => {}
+    }
+    match serde_json::from_str::<PolicyLine>(line) {
+        Ok(given) => Ok(given.policy()),
+        Err(_) => Err(()),
+    }
+}
+
+/// A policy whose names are hostnames as the proxy takes them, or a bad
+/// line: the runner is the binary's only peer, and sends what the proxy
+/// takes.
+fn checked(policy: Policy) -> Result<Policy, ()> {
+    policy.check().map(|_| policy).map_err(|_| ())
+}
+
+/// stdout: one JSON value a line, flushed, written through tokio's stdout.
+/// A runner that stops reading holds the control channel — the write waits
+/// in the runtime, not on its one thread — so the tunnels (tasks of their
+/// own) go on being served, and the loop goes on reading stdin once the
+/// runner reads again.
+struct Control;
+
+impl Control {
+    async fn emit(&self, value: &serde_json::Value) -> io::Result<()> {
+        let mut line = serde_json::to_string(value)?;
+        line.push('\n');
+        let mut out = tokio::io::stdout();
+        out.write_all(line.as_bytes()).await?;
+        out.flush().await
+    }
+}
+
+enum Line {
+    Some(String),
+    /// stdin's end, or a read that failed: the runner is gone.
+    Eof,
+    /// Longer than [`LINE_MAX`], or not UTF-8.
+    Bad,
+}
+
+/// stdin, a line at a time, each bounded.
+struct Lines {
+    inner: BufReader<Stdin>,
+}
+
+impl Lines {
+    fn new(stdin: Stdin) -> Lines {
+        Lines { inner: BufReader::with_capacity(8 << 10, stdin) }
+    }
+
+    async fn next(&mut self) -> Line {
+        let mut line: Vec<u8> = Vec::new();
+        loop {
+            let buf = match self.inner.fill_buf().await {
+                Ok(buf) => buf,
+                Err(_) => return Line::Eof,
+            };
+            if buf.is_empty() {
+                return if line.is_empty() { Line::Eof } else { String::from_utf8(line).map(Line::Some).unwrap_or(Line::Bad) };
+            }
+            match buf.iter().position(|&b| b == b'\n') {
+                Some(nl) => {
+                    if line.len() + nl > LINE_MAX {
+                        return Line::Bad;
+                    }
+                    line.extend_from_slice(&buf[..nl]);
+                    self.inner.consume(nl + 1);
+                    return String::from_utf8(line).map(Line::Some).unwrap_or(Line::Bad);
+                }
+                None => {
+                    if line.len() + buf.len() > LINE_MAX {
+                        return Line::Bad;
+                    }
+                    let n = buf.len();
+                    line.extend_from_slice(buf);
+                    self.inner.consume(n);
+                }
+            }
+        }
+    }
+}
+
+/// `--own <prefix>`, as many as given; anything else on the command line
+/// is refused. The interfaces' own prefixes are added.
+fn own_prefixes() -> Result<Vec<Prefix>, &'static str> {
+    let mut own = Vec::new();
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        if arg != "--own" {
+            return Err("bad_arg");
+        }
+        let Some(value) = args.next() else {
+            return Err("bad_arg");
+        };
+        match value.to_str().and_then(|text| Prefix::parse(text).ok()) {
+            Some(prefix) => own.push(prefix),
+            None => return Err("bad_own"),
+        }
+    }
+    let interfaces = interface_prefixes().map_err(|_| "interfaces")?;
+    tracing::info!(config = own.len(), interfaces = interfaces.len(), "own");
+    own.extend(interfaces);
+    Ok(own)
+}
+
+/// fd 3, which must be a listening Unix stream socket; the runner made it.
+fn fd3() -> io::Result<UnixListener> {
+    // SAFETY: `fcntl`, `fstat` and `getsockopt` on a descriptor, each
+    // checked; `from_raw_fd` takes the descriptor over only once every
+    // check passed, and the listener's drop closes it.
+    unsafe {
+        if libc::fcntl(3, libc::F_GETFD) == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut stat: libc::stat = std::mem::zeroed();
+        if libc::fstat(3, &mut stat) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if stat.st_mode & libc::S_IFMT != libc::S_IFSOCK {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "fd 3 is not a socket"));
+        }
+        let mut value: libc::c_int = 0;
+        let get = |option: libc::c_int, value: &mut libc::c_int| -> io::Result<()> {
+            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            if libc::getsockopt(3, libc::SOL_SOCKET, option, value as *mut libc::c_int as *mut libc::c_void, &mut len) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        };
+        get(libc::SO_DOMAIN, &mut value)?;
+        if value != libc::AF_UNIX {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "fd 3 is not a Unix socket"));
+        }
+        get(libc::SO_TYPE, &mut value)?;
+        if value != libc::SOCK_STREAM {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "fd 3 is not a stream socket"));
+        }
+        get(libc::SO_ACCEPTCONN, &mut value)?;
+        if value != 1 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "fd 3 is not listening"));
+        }
+        Ok(UnixListener::from_raw_fd(3))
+    }
+}

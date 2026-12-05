@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+"""Held stack: what the generated menus say, read as TOML and not as lines.
+
+kvm_proof.sh rewrites the gateway's menu (and writes `dev`'s grants) with sed. A sed that matches nothing
+exits 0, and the stack would then be on the stand-in's settings (allow_private, higher ceilings) with the
+operator's words on top. This reads the two generated files after the rewrite and says `ok`, or `bad: ` and
+the name of each field that is not what it should be, one line. It prints no value of the files; there is no
+secret in either of them (a secret is a path of a file).
+
+    hold_menu_check.py GATEWAY_TOML BROKER_TOML GH_WORD MODEL_WORD PREFIX REPOS
+        [--gh APP_ID OWNER INSTALLATION_ID] [--model BASE PER_DAY] [--mcp-real BASE] [--session-max-ms MS] [--runner-toml PATH MAX_LIFETIME_SECS] [--profiles NAMES] [--open-secs SECS] [--sizes MEM_MB DISK_MB]
+
+The six words are taken by position first, and only what follows them is read for the flags, one after the
+other (each at most once, each with exactly its words: a malformed interleaving is an error), so that a prefix
+that is itself "--gh" or "--model" (both are valid ref prefixes) is a prefix.
+
+Always: the descriptions of git.fetch and github.pr end with GH_WORD, those of every capability on the
+`model` upstream with MODEL_WORD, git.push's names PREFIX; every branch_prefix and github_pull_head_prefix
+of the menu is PREFIX (nine of them); no capability on the `gh` upstream carries repos, tag_prefix or
+allow_tags, allow_delete or protected_refs (the menu has none); every grant of the broker's `dev` that names a repository names EXACTLY REPOS (one repository, or several
+separated by commas: the same list, in that order, on each) and no other, and
+every branch prefix in a grant of `dev` is PREFIX; the sets `read` and `think` hold no git.push and no
+writing github.pr grant, and `think` is there if and only if `agent` is. The gateway's host agents are `dev` alone, holding jira.mcp alone, with no scope. The
+key files the upstreams name are the three paths of /etc/sb-cap/keys (app.pem, model.key, mcp.token).
+The upstream `mcp` is written whole by kvm_proof.sh, not rewritten. The upstream's auth is bearer_file whatever the mode. Without --mcp-real (the stand-in), jira.mcp's
+description ends with "Upstream: the stack's stand-in."; with it, upstreams.mcp has that base, no allow_private
+and no ca_file, and jira.mcp's description ends with "Upstream: a service (SB_HOLD_MCP_BASE).".
+Every capability on the model upstream has the template's body_max_bytes and response_max_bytes (4 MiB for
+model.messages, 64 KiB for model.count_tokens).
+Without --session-max-ms, agents.dev.timeout_max_ms must be 1800000; with it, that number; extend_max_ms must be 300000 either way.
+With --open-secs SECS: the deps-* profiles also carry open_secs = SECS and github does not.
+With --profiles NAMES (comma list, "" for none): [agents.dev] has profiles.<name> = { allow = [hosts] } for exactly those names, with
+the closed set's hosts (github: github.com; deps-npm: registry.npmjs.org; deps-rust: index.crates.io, static.crates.io; deps-py:
+pypi.org, files.pythonhosted.org) and no other profile.
+With --runner-toml PATH SECS: the runner's [limits] max_lifetime_secs is SECS, and dev's timeout_max_ms is no more than it.
+With --gh: the descriptions of git.fetch and github.pr say "Repositories: a, b." before GH_WORD; [upstreams.gh] has exactly that app_id and that one installation, and none of api_base, git_base,
+allow_private, ca_file.
+With --model: [upstreams.model] has that base, header_file auth with header x-api-key, timeout_secs 120 and no
+allow_private, and both model capabilities' ceilings carry per_day = PER_DAY, per_minute = 20, concurrent = 2.
+"""
+import sys
+import tomllib
+
+
+def main(argv):
+    gw_path, br_path, gh_word, model_word, prefix, repos = argv[:6]
+    repos = repos.split(",")
+    # The flags, one after the other, each at most once, each with exactly its words; anything else is an error.
+    gh = model = mcp_real = None
+    rest = list(argv[6:])
+    arity = {"--gh": 3, "--model": 2, "--mcp-real": 1, "--session-max-ms": 1, "--runner-toml": 2, "--profiles": 1, "--open-secs": 1, "--sizes": 2}
+    seen = {}
+    while rest:
+        flag = rest.pop(0)
+        if flag not in arity or flag in seen or len(rest) < arity[flag] or any(w in arity for w in rest[:arity[flag]]):
+            raise ValueError("arguments")
+        seen[flag] = rest[:arity[flag]]
+        del rest[:arity[flag]]
+    gh, model, mcp_real = seen.get("--gh"), seen.get("--model"), seen.get("--mcp-real")
+    session_ms = seen.get("--session-max-ms", ["1800000"])[0]
+    runner = seen.get("--runner-toml")
+    asked = [n for n in seen.get("--profiles", [""])[0].split(",") if n]
+    open_secs = seen.get("--open-secs", [""])[0]
+    mem_max, disk_max = seen.get("--sizes", ["", ""])
+    with open(gw_path, "rb") as f:
+        gw = tomllib.load(f)
+    with open(br_path, "rb") as f:
+        br = tomllib.load(f)
+    bad = []
+
+    def need(name, cond):
+        if not cond:
+            bad.append(name)
+
+    ups = gw.get("upstreams", {})
+    caps = gw.get("capabilities", {})
+
+    def desc(cap):
+        d = caps.get(cap, {}).get("description")
+        return d if isinstance(d, str) else ""
+
+    for cap in ("git.fetch", "github.pr"):
+        need(f"capabilities.{cap}.description", desc(cap).endswith(" " + gh_word))
+    model_caps = [n for n, c in caps.items() if c.get("upstream") == "model"]
+    for cap in ("model.messages", "model.count_tokens"):
+        need(f"capabilities.{cap} (on the model upstream)", cap in model_caps)
+    for cap in model_caps:
+        need(f"capabilities.{cap}.description", desc(cap).endswith(" " + model_word))
+    for cap, c in caps.items():
+        if c.get("upstream") == "gh":
+            for key in ("repos", "tag_prefix", "allow_tags", "allow_delete", "protected_refs"):
+                need(f"capabilities.{cap}.{key} (must be absent)", key not in c)
+    keys = "/etc/sb-cap/keys/"
+    need("upstreams.gh.private_key_file", ups.get("gh", {}).get("private_key_file") == keys + "app.pem")
+    need("upstreams.model.auth.file", ups.get("model", {}).get("auth", {}).get("file") == keys + "model.key")
+    need("upstreams.mcp.auth.file", ups.get("mcp", {}).get("auth", {}).get("file") == keys + "mcp.token")
+    mcp = ups.get("mcp", {})
+    need("upstreams.mcp.auth.kind", mcp.get("auth", {}).get("kind") == "bearer_file")
+    if mcp_real is not None:
+        need("upstreams.mcp.base", mcp.get("base") == mcp_real[0])
+        need("upstreams.mcp.allow_private (must be absent)", "allow_private" not in mcp)
+        need("upstreams.mcp.ca_file (must be absent)", "ca_file" not in mcp)
+        need("capabilities.jira.mcp.description", desc("jira.mcp").endswith(" Upstream: a service (SB_HOLD_MCP_BASE)."))
+    else:
+        need("capabilities.jira.mcp.description", desc("jira.mcp").endswith(" Upstream: the stack's stand-in."))
+    limits = {"model.messages": (4194304, 4194304), "model.count_tokens": (65536, 65536)}
+    for cap in model_caps:  # a capability the template does not have has no expected limits: it fails
+        c = caps.get(cap, {}).get("ceiling", {})
+        body, resp = limits.get(cap, (None, None))
+        need(f"capabilities.{cap}.ceiling.body_max_bytes", body is not None and c.get("body_max_bytes") == body)
+        need(f"capabilities.{cap}.ceiling.response_max_bytes", resp is not None and c.get("response_max_bytes") == resp)
+    gw_agents = gw.get("agents", {})
+    need("agents (the gateway's host agents are dev alone)", list(gw_agents) == ["dev"])
+    gw_grants = gw_agents.get("dev", {}).get("grants", {})
+    need("agents.dev.grants (the gateway's: jira.mcp alone)", list(gw_grants) == ["jira.mcp"])
+    for name, g in gw_grants.items():
+        need(f"agents.dev.grants.{name} (the gateway's: no scope)", not (isinstance(g, dict) and "scope" in g))
+    need("capabilities.git.push.description", desc("git.push") == f"Push a branch under {prefix}")
+    n = 0
+    for name, cap in caps.items():
+        for key in ("branch_prefix", "github_pull_head_prefix"):
+            if key in cap:
+                n += 1
+                need(f"capabilities.{name}.{key}", cap[key] == prefix)
+    need("capabilities.*.branch_prefix (count of nine)", n == 9)
+
+    if gh is not None:
+        app_id, owner, inst = gh
+        up = ups.get("gh", {})
+        need("upstreams.gh.app_id", up.get("app_id") == int(app_id))
+        need("upstreams.gh.installations", up.get("installations") == {owner: int(inst)})
+        for cap in ("git.fetch", "github.pr"):
+            need(f"capabilities.{cap}.description (the repositories)", desc(cap).endswith(" Repositories: " + ", ".join(repos) + ". " + gh_word))
+        for key in ("api_base", "git_base", "allow_private", "ca_file"):
+            need(f"upstreams.gh.{key} (must be absent)", key not in up)
+
+    if model is not None:
+        base, per_day = model
+        up = ups.get("model", {})
+        need("upstreams.model.base", up.get("base") == base)
+        need("upstreams.model.allow_private (must be absent)", "allow_private" not in up)
+        need("upstreams.model.ca_file (must be absent)", "ca_file" not in up)
+        auth = up.get("auth", {})
+        need("upstreams.model.auth", auth.get("kind") == "header_file" and auth.get("header") == "x-api-key")
+        need("upstreams.model.timeout_secs", up.get("timeout_secs") == 120)
+        for cap in model_caps:
+            c = caps.get(cap, {}).get("ceiling", {})
+            need(f"capabilities.{cap}.ceiling.per_day", c.get("per_day") == int(per_day))
+            need(f"capabilities.{cap}.ceiling.per_minute", c.get("per_minute") == 20)
+            need(f"capabilities.{cap}.ceiling.concurrent", c.get("concurrent") == 2)
+
+    if runner:
+        with open(runner[0], "rb") as f:
+            lifetime = tomllib.load(f).get("limits", {}).get("max_lifetime_secs")
+        need("runner limits.max_lifetime_secs (what the start pinned)", str(lifetime) == runner[1])
+        need("agents.dev.timeout_max_ms (inside the runner's max_lifetime_secs)",
+             isinstance(lifetime, int) and int(session_ms) <= lifetime * 1000)
+    dev = br.get("agents", {}).get("dev", {})
+    sets = dev.get("grant_sets", {})
+    table = {"github": ["github.com"], "deps-npm": ["registry.npmjs.org"],
+             "deps-rust": ["index.crates.io", "static.crates.io"], "deps-py": ["pypi.org", "files.pythonhosted.org"]}
+    have = dev.get("profiles", {})
+    need("agents.dev.profiles (exactly the names asked)", sorted(have) == sorted(asked))
+    for n in asked:
+        need(f"agents.dev.profiles.{n} (exactly its hosts, and nothing else in it)",
+             have.get(n) == ({"allow": table.get(n), "open_secs": int(open_secs)} if open_secs and n.startswith("deps-")
+                             else {"allow": table.get(n)}))
+    # Sizes: dev's ceilings are what was asked, or absent (the broker's own defaults); the runner follows only when asked.
+    need("agents.dev.mem_mb_max (what SB_HOLD_MEM_MB_MAX asked, or not set)",
+         (dev.get("mem_mb_max") == int(mem_max)) if mem_max else ("mem_mb_max" not in dev))
+    need("agents.dev.disk_mb_max (what SB_HOLD_DISK_MB_MAX asked, or not set)",
+         (dev.get("disk_mb_max") == int(disk_max)) if disk_max else ("disk_mb_max" not in dev))
+    if runner:
+        with open(runner[0], "rb") as f:
+            lim = tomllib.load(f).get("limits", {})
+        want = {"mem_budget_mib": 3072}
+        if mem_max:
+            want["mem_budget_mib"] = max(3072, 2 * (int(mem_max) + 224))
+            if int(mem_max) > 2048:
+                want["mem_mib_max"] = int(mem_max)
+        if disk_max:
+            if int(disk_max) > 16384:
+                want["disk_mib_max"] = int(disk_max)
+            if (4 * int(disk_max) + 10240) * 1048576 > 107374182400:
+                want["disks_max_bytes"] = (4 * int(disk_max) + 10240) * 1048576
+        for k in ("mem_budget_mib", "mem_mib_max", "disk_mib_max", "disks_max_bytes"):
+            need(f"runner limits.{k} (what the sizes need: {want.get(k, 'not set')})", lim.get(k) == want.get(k))
+    need("agents.dev.switch (own-profiles)", dev.get("switch") == "own-profiles")
+    for other, oa in br.get("agents", {}).items():
+        if other != "dev" and isinstance(oa, dict) and oa.get("profiles"):
+            need(f"agents.{other}.profiles (no other agent has a named profile)", False)
+    need("agents.dev.timeout_max_ms (what SB_HOLD_SESSION_MAX_SECS asked)", str(dev.get("timeout_max_ms")) == session_ms)
+    need("agents.dev.extend_max_ms (stays 300000)", dev.get("extend_max_ms") == 300000)
+    writes = {"git.push", "github.pr", "github.pr.comment", "github.pr.close"}
+    for sname in ("read", "think"):
+        lst = sets.get(sname)
+        if lst is not None:
+            need(f"agents.dev.grant_sets.{sname} (no git.push, no github.pr, .comment or .close)",
+                 isinstance(lst, list) and not (set(lst) & writes))
+    need("agents.dev.grant_sets.read (must be there)", "read" in sets)
+    need("agents.dev.grant_sets (think if and only if agent)", ("think" in sets) == ("agent" in sets))
+    grants = dev.get("grants", {})
+    named = 0
+    for name, g in grants.items():
+        scope = g.get("scope", {}) if isinstance(g, dict) else {}
+        if "repos" in scope:
+            named += 1
+            need(f"agents.dev.grants.{name}.scope.repos (exactly the list given)", scope["repos"] == repos)
+        if "branch_prefix" in scope:
+            need(f"agents.dev.grants.{name}.scope.branch_prefix", scope["branch_prefix"] == prefix)
+        for key in scope:
+            if key not in ("repos", "branch_prefix"):
+                need(f"agents.dev.grants.{name}.scope.{key} (not one this check knows)", False)
+    need("agents.dev.grants (those that name a repository: nine)", named == 9)
+    print("ok" if not bad else "bad: " + ", ".join(bad))
+    return 0 if not bad else 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Exception as e:  # a file that is not TOML, a missing table: said by its type, never by a value
+        print("bad: could not read the files (" + type(e).__name__ + ")")
+        sys.exit(1)

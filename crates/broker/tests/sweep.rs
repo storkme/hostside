@@ -1,0 +1,1312 @@
+//! The sweep and notices. Time moves by passing `now + offset` to the sweep.
+
+mod common;
+use common::*;
+use serde_json::{json, Value};
+use std::time::Duration;
+
+const MIN: i64 = 60;
+/// A sweep that wants a threshold crossed is run a little past it, not on it:
+/// the sweep's clock is the test's `now() + offset`, read a moment after the
+/// row's stamps, and a stamp made by a background task (a watcher's touch of
+/// `last_used`, say) can land after that read, by a second under load. At the
+/// threshold itself the test then depends on the machine's speed.
+const SLACK: i64 = 30;
+const HOUR: i64 = 3600;
+const DAY: i64 = 86_400;
+
+fn kinds(ns: &[Value]) -> Vec<String> {
+    ns.iter()
+        .map(|n| {
+            let detail = n["reason"].as_str().or(n["action"].as_str()).unwrap_or("");
+            format!("{}/{detail}", n["type"].as_str().unwrap())
+        })
+        .collect()
+}
+
+async fn ack_all(h: &H, agent: &str) {
+    for n in h.notices(agent).await {
+        let r = h
+            .call(agent, "POST", &format!("/v1/notices/{}/ack", n["id"]), None)
+            .await;
+        assert_eq!(r.status, 204);
+    }
+}
+
+fn sb(name: &str, rest: &str) -> String {
+    format!("/v1/sandboxes/{name}{rest}")
+}
+
+/// A guest on the fake runner that the table does not have, by id (the
+/// caller holds the fake's lock).
+fn stray_guest(f: &mut Fake, id: &str, state: &str) {
+    let vm = Vm {
+        state: state.into(),
+        vcpus: 1,
+        mem_mib: 1024,
+        disk_mib: 2048,
+        fs_mib: 2048,
+        started_ms: Some(sandbox_broker::now_ms()),
+        deadline_ms: Some(sandbox_broker::now_ms() + 3_600_000),
+        boot_ms: Some(0),
+        names: vec![],
+        any_name: false,
+        last_end: None,
+        work: "rw".into(),
+        disk_used_base: 0,
+        ws: Default::default(),
+        tunnels: vec![],
+        daemon_entrypoint: None,
+        bundle: None,
+        cap_enabled: false,
+        principal: None,
+        grants: None,
+        next_caps: Value::Null,
+    };
+    f.vms.insert(id.into(), vm);
+}
+
+#[tokio::test]
+async fn notices_long_poll_redeliver_and_ack() {
+    let h = std::sync::Arc::new(start().await);
+    let name = h.create("assistant", json!({})).await;
+    let h2 = h.clone();
+    let poll =
+        tokio::spawn(async move { h2.call("assistant", "GET", "/v1/notices?wait=10", None).await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!poll.is_finished(), "nothing to deliver yet");
+    let t = std::time::Instant::now();
+    h.sweep(11 * MIN).await; // idle: stops it
+    let r = poll.await.unwrap();
+    assert!(t.elapsed() < Duration::from_secs(5));
+    let n = r.json()["notices"][0].clone();
+    assert_eq!(
+        (
+            n["type"].as_str(),
+            n["reason"].as_str(),
+            n["sandbox"].as_str()
+        ),
+        (Some("stopped"), Some("idle"), Some(name.as_str()))
+    );
+    assert_eq!(n["persistent"], false);
+    let keys: Vec<&String> = n.as_object().unwrap().keys().collect();
+    assert_eq!(
+        keys,
+        [
+            "at",
+            "id",
+            "idle_min",
+            "persistent",
+            "reason",
+            "sandbox",
+            "type"
+        ],
+        "broker-made fields only"
+    );
+
+    let again = h.notices("assistant").await;
+    assert_eq!(
+        again[0]["id"], n["id"],
+        "redelivered with the same id until acked"
+    );
+    let ack = format!("/v1/notices/{}/ack", n["id"]);
+    assert_eq!(
+        h.call("chatbot-a", "POST", &ack, None).await.code(),
+        "broker_not_found"
+    );
+    let r = h
+        .call("assistant", "POST", &ack, Some(json!({"anything": 1})))
+        .await;
+    assert_eq!((r.status, r.body.len()), (204, 0));
+    assert_eq!(
+        h.call("assistant", "POST", &ack, None).await.status,
+        204,
+        "acking twice is fine"
+    );
+    assert!(h.notices("assistant").await.is_empty());
+}
+
+#[tokio::test]
+async fn only_this_databases_own_ids_are_deleted_as_orphans() {
+    let h = start().await;
+    let name = h.create("assistant", json!({})).await;
+    let vm = h.vm_id(&name);
+    let tag = h.tag();
+    {
+        let mut f = h.fake.lock().unwrap();
+        // An orphan: this database's tag, not in the table.
+        let mut x = f.vms[&vm].clone_vms();
+        x.state = "running".into();
+        f.vms.insert(format!("v-{tag}-77"), x);
+        // Another broker's guest, and a hand-run one: never touched.
+        stray_guest(&mut f, "v-zzzzzz-1", "running");
+        stray_guest(&mut f, "hand-run-1", "running");
+        // The row's own guest is gone from the runner.
+        f.vms.remove(&vm);
+    }
+    h.sweep(0).await;
+    let mut left = h
+        .fake
+        .lock()
+        .unwrap()
+        .vms
+        .keys()
+        .cloned()
+        .collect::<Vec<_>>();
+    left.sort();
+    assert_eq!(
+        left,
+        ["hand-run-1", "v-zzzzzz-1"],
+        "only v-<this tag>-<n> is deleted"
+    );
+    let del: Vec<Recorded> = h.reqs().into_iter().filter(|r| r.method == "DELETE").collect();
+    assert_eq!(del.len(), 1);
+    assert_eq!(
+        del[0].path,
+        format!("/v1/vms/v-{tag}-77"),
+        "stopped before delete: the orphan ran"
+    );
+    assert!(
+        h.reqs_to("POST", "/stop").is_empty(),
+        "no row to ledger it to: the runner's delete ends it (a row's guest is stopped first, below)"
+    );
+    assert_eq!(h.status_of(&name), "gone");
+    assert_eq!(kinds(&h.notices("assistant").await), ["stopped/sweep"]);
+    let r = h.call("assistant", "GET", &sb(&name, ""), None).await;
+    assert_eq!(
+        r.json()["status"],
+        "gone",
+        "a vanished sandbox stays visible as gone"
+    );
+    let r = h
+        .call(
+            "assistant",
+            "POST",
+            &sb(&name, "/commands"),
+            Some(json!({"command": "ls"})),
+        )
+        .await;
+    assert_eq!(r.code(), "broker_not_running");
+    let m = h.metrics().await;
+    assert!(m.contains("sandbox_broker_orphans_total 1"), "{m}");
+    assert!(m.contains("sandbox_broker_foreign_sandboxes 2"), "{m}");
+}
+
+impl Vm {
+    fn clone_vms(&self) -> Vm {
+        Vm {
+            state: self.state.clone(),
+            vcpus: self.vcpus,
+            mem_mib: self.mem_mib,
+            disk_mib: self.disk_mib,
+            fs_mib: self.fs_mib,
+            started_ms: self.started_ms,
+            deadline_ms: self.deadline_ms,
+            boot_ms: self.boot_ms,
+            names: self.names.clone(),
+            any_name: self.any_name,
+            last_end: self.last_end.clone(),
+            work: self.work.clone(),
+            disk_used_base: self.disk_used_base,
+            ws: Default::default(),
+            tunnels: vec![],
+            daemon_entrypoint: self.daemon_entrypoint.clone(),
+            bundle: self.bundle.clone(),
+            cap_enabled: self.cap_enabled,
+            principal: self.principal.clone(),
+            grants: self.grants.clone(),
+            next_caps: self.next_caps.clone(),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_guest_that_hit_its_deadline_is_a_timeout() {
+    let h = start().await;
+    let plain = h.create("assistant", json!({})).await;
+    let kept = h.create("assistant", json!({"persistent": true})).await;
+    // The runner ended them at their deadline; the table still says running.
+    {
+        let mut f = h.fake.lock().unwrap();
+        for n in [&plain, &kept] {
+            f.vms.get_mut(&h.vm_id(n)).unwrap().deadline_ms = Some(1);
+        }
+        f.tick();
+    }
+    h.sweep(0).await;
+    assert_eq!(
+        h.sql::<i64>("SELECT cpu_ms FROM usage"),
+        2 * 1433,
+        "usage from the runner's last_end"
+    );
+    let ns = h.notices("assistant").await;
+    assert_eq!(kinds(&ns), ["stopped/timeout", "stopped/timeout"]);
+    assert_eq!(
+        (ns[0]["persistent"].as_bool(), ns[1]["persistent"].as_bool()),
+        (Some(false), Some(true))
+    );
+    assert_eq!(h.status_of(&plain), "deleted", "not persistent: deleted");
+    assert_eq!(h.status_of(&kept), "stopped");
+    assert_eq!(h.sql::<i64>("SELECT snapshot_size FROM sandboxes WHERE name = 'sw-assistant-2'"), 183500800);
+    h.sweep(0).await;
+    assert_eq!(h.notices("assistant").await.len(), 2, "once");
+    // A crash and a runner's restart have their own reasons.
+    let again = h.create("assistant", json!({"persistent": true})).await;
+    let vm = h.vm_id(&again);
+    h.fake.lock().unwrap().crash(&vm);
+    h.sweep(0).await;
+    assert_eq!(kinds(&h.notices("assistant").await)[2..], ["stopped/crash"]);
+    // (the assistant keeps two persistent sandboxes at most: this one is not.)
+    let last = h.create("assistant", json!({})).await;
+    h.fake.lock().unwrap().restart();
+    h.sweep(0).await;
+    assert_eq!(kinds(&h.notices("assistant").await)[3..], ["stopped/host_restart"]);
+    assert_eq!(h.status_of(&last), "deleted", "not persistent: deleted");
+    assert_eq!(h.status_of(&again), "stopped");
+}
+
+#[tokio::test]
+async fn a_guest_running_behind_the_tables_back_is_stopped_and_ledgered() {
+    let h = std::sync::Arc::new(start().await);
+    let name = h
+        .create(
+            "chatbot-a",
+            json!({"persistent": true, "profile": "github"}),
+        )
+        .await;
+    h.stop("chatbot-a", &name).await;
+    let usage = |h: &H, agent: &str| {
+        h.sql::<i64>(&format!(
+            "SELECT COALESCE(SUM(cpu_ms), 0) FROM usage WHERE agent = '{agent}'"
+        ))
+    };
+    assert_eq!(usage(&h, "chatbot-a"), 1433);
+    // The runner boots a guest the table never recorded (a resume whose
+    // handler was lost, say); the table still says stopped.
+    {
+        let mut f = h.fake.lock().unwrap();
+        let vm = h.vm_id(&name);
+        let v = f.vms.get_mut(&vm).unwrap();
+        v.state = "running".into();
+        v.started_ms = Some(sandbox_broker::now_ms());
+        v.deadline_ms = Some(sandbox_broker::now_ms() + 600_000);
+        v.last_end = None;
+    }
+    h.sweep(0).await;
+    assert_eq!(h.reqs_to("POST", "/stop").len(), 2, "the client's stop and the sweep's");
+    assert_eq!(usage(&h, "chatbot-a"), 2 * 1433, "its usage is ledgered");
+    assert_eq!(h.on_runner(&name).0, "stopped");
+    assert_eq!(h.status_of(&name), "stopped");
+    assert!(
+        h.notices("chatbot-a").await.is_empty(),
+        "nothing changed that the agent could see"
+    );
+    h.sweep(0).await;
+    assert_eq!(
+        (h.reqs_to("POST", "/stop").len(), usage(&h, "chatbot-a")),
+        (2, 2 * 1433),
+        "once"
+    );
+
+    // A resume in flight is left alone, though the runner already runs the
+    // guest while the table still says stopped.
+    h.fake.lock().unwrap().delay = vec![("/start".into(), 500)];
+    let (h2, n2) = (h.clone(), name.clone());
+    let resume = tokio::spawn(async move {
+        h2.call("chatbot-a", "POST", &sb(&n2, "/resume"), None)
+            .await
+    });
+    h.until("the resume to reach the runner", |h| {
+        !h.reqs_to("POST", "/start").is_empty()
+    })
+    .await;
+    assert_eq!(
+        (h.status_of(&name), h.on_runner(&name).0),
+        ("stopped".to_string(), "running".to_string())
+    );
+    h.sweep(0).await;
+    assert_eq!(resume.await.unwrap().status, 200);
+    assert_eq!(
+        (h.status_of(&name), h.on_runner(&name).0),
+        ("running".to_string(), "running".to_string())
+    );
+    assert_eq!(h.reqs_to("POST", "/stop").len(), 2, "not stopped by the sweep");
+
+    // A create the broker gave up on (its row failed) whose guest runs
+    // anyway: the guest is stopped and ledgered before the orphan delete.
+    let lost = h.create("chatbot-b", json!({})).await;
+    let lost_vm = h.vm_id(&lost);
+    h.db()
+        .execute(
+            &format!(
+                "UPDATE sandboxes SET status = 'failed', session_id = NULL WHERE name = '{lost}'"
+            ),
+            [],
+        )
+        .unwrap();
+    h.sweep(0).await;
+    assert_eq!(h.reqs_to("POST", &format!("/v1/vms/{lost_vm}/stop")).len(), 1);
+    assert_eq!(usage(&h, "chatbot-b"), 1433);
+    assert!(!h.fake.lock().unwrap().vms.contains_key(&lost_vm));
+    // Two guests that ran behind the table's back, and the client's stop.
+    let m = ends(&h.metrics().await);
+    assert_eq!((m["stray"], m["stop"]), (2, 1), "{m:?}");
+}
+
+#[tokio::test]
+async fn idle_sandboxes_are_stopped() {
+    let h = start().await;
+    let plain = h.create("assistant", json!({})).await;
+    let kept = h.create("assistant", json!({"persistent": true})).await;
+    h.sweep(9 * MIN).await;
+    assert!(h.notices("assistant").await.is_empty());
+    h.sweep(10 * MIN + SLACK).await;
+    let ns = h.notices("assistant").await;
+    assert_eq!(kinds(&ns), ["stopped/idle", "stopped/idle"]);
+    assert_eq!(
+        (ns[0]["sandbox"].as_str(), ns[0]["persistent"].as_bool()),
+        (Some(plain.as_str()), Some(false))
+    );
+    assert_eq!(
+        (ns[1]["sandbox"].as_str(), ns[1]["persistent"].as_bool()),
+        (Some(kept.as_str()), Some(true))
+    );
+    assert_eq!(h.status_of(&plain), "deleted");
+    assert_eq!(h.status_of(&kept), "stopped");
+    let r = h.call("assistant", "GET", &sb(&kept, ""), None).await;
+    assert_eq!(r.json()["snapshot"]["size_bytes"], 183500800);
+}
+
+#[tokio::test]
+async fn a_stopped_non_persistent_sandbox_left_behind_is_deleted() {
+    let h = start_with(|s| s.replace("delete_delay_ms = 0", "delete_delay_ms = 600000")).await;
+    let name = h.create("assistant", json!({})).await;
+    h.stop("assistant", &name).await;
+    assert_eq!(
+        h.status_of(&name),
+        "stopped",
+        "the background delete is still waiting"
+    );
+    h.sweep(0).await;
+    assert_eq!(h.status_of(&name), "deleted");
+    assert!(h.notices("assistant").await.is_empty(), "no notice for this one");
+}
+
+#[tokio::test]
+async fn an_open_stream_or_a_running_command_is_not_idle() {
+    let h = std::sync::Arc::new(start().await);
+    let name = h.create("assistant", json!({})).await;
+    // A detached command that takes a while: the sandbox is not idle.
+    h.fake.lock().unwrap().programs.insert(
+        "e2e".into(),
+        Program::Slow { every_ms: 1500, lines: 2, exit: 0 },
+    );
+    let r = h
+        .call(
+            "assistant",
+            "POST",
+            &sb(&name, "/commands"),
+            Some(json!({"command": "e2e", "detach": true})),
+        )
+        .await;
+    let id = r.json()["id"].as_str().unwrap().to_string();
+    let h2 = h.clone();
+    let path = sb(&name, &format!("/commands/{id}/logs"));
+    let t = tokio::spawn(async move { h2.call("assistant", "GET", &path, None).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    h.sweep(11 * MIN).await;
+    assert_eq!(h.status_of(&name), "running", "a command runs: not idle");
+    let r = t.await.unwrap();
+    assert_eq!(
+        r.body.iter().filter(|b| **b == b'\n').count(),
+        3,
+        "two lines and the exit code"
+    );
+    h.sweep(11 * MIN).await;
+    assert_eq!(h.status_of(&name), "deleted", "idle once the command ended");
+}
+
+#[tokio::test]
+async fn open_networks_are_warned_then_cut() {
+    let h = start_with(|s| s.replace("idle_secs = 600", "idle_secs = 99999")).await;
+    let name = h.create("assistant", json!({"profile": "deps-npm"})).await;
+    h.create("assistant", json!({})).await; // deny-all: never warned
+    h.sweep(9 * MIN).await;
+    assert!(h.notices("assistant").await.is_empty());
+    h.sweep(10 * MIN + SLACK).await;
+    let ns = h.notices("assistant").await;
+    assert_eq!(kinds(&ns), ["warning/cut_network"]);
+    let w = &ns[0];
+    assert_eq!(
+        (
+            w["profile"].as_str(),
+            w["open_min"].as_i64(),
+            w["in_min"].as_i64()
+        ),
+        (Some("deps-npm"), Some(10), Some(5))
+    );
+    h.sweep(12 * MIN).await;
+    assert_eq!(h.notices("assistant").await.len(), 1, "warned once");
+    h.sweep(15 * MIN + SLACK).await;
+    let ns = h.notices("assistant").await;
+    assert_eq!(kinds(&ns), ["warning/cut_network", "done/cut_network"]);
+    assert_eq!(ns[1]["profile"], "deny-all");
+    assert_eq!(h.on_runner(&name).1, Vec::<String>::new());
+    let r = h.call("assistant", "GET", &sb(&name, ""), None).await;
+    assert_eq!(r.json()["profile"], "deny-all");
+    h.sweep(30 * MIN).await;
+    assert_eq!(
+        h.notices("assistant").await.len(),
+        2,
+        "nothing more once deny-all"
+    );
+}
+
+#[tokio::test]
+async fn the_network_clock_is_wall_clock_since_leaving_deny_all() {
+    let h = start_with(|s| s.replace("idle_secs = 600", "idle_secs = 99999")).await;
+    let name = h.create("chatbot-a", json!({"profile": "github"})).await;
+    let set = |p: &str| Some(json!({"profile": p}));
+    // Opened 14 minutes ago; switching between open profiles doesn't reset it.
+    h.db()
+        .execute("UPDATE sandboxes SET net_since = net_since - 840", [])
+        .unwrap();
+    assert_eq!(
+        h.call(
+            "chatbot-a",
+            "PUT",
+            &sb(&name, "/profile"),
+            set("deps-rust")
+        )
+        .await
+        .status,
+        200
+    );
+    h.sweep(MIN).await;
+    assert_eq!(kinds(&h.notices("chatbot-a").await), ["done/cut_network"]);
+    // Out of deny-all again: a fresh 15 minutes.
+    assert_eq!(
+        h.call("chatbot-a", "PUT", &sb(&name, "/profile"), set("deps-py"))
+            .await
+            .status,
+        200
+    );
+    h.sweep(9 * MIN).await;
+    assert_eq!(h.notices("chatbot-a").await.len(), 1);
+}
+
+/// `deps-npm` may stay open four hours; every other profile keeps `[sweep]`'s 15 minutes.
+fn long_npm(s: String) -> String {
+    s.replace("idle_secs = 600", "idle_secs = 99999").replace(
+        r#"profiles.deps-npm = { allow = ["registry.npmjs.org"] }"#,
+        r#"profiles.deps-npm = { allow = ["registry.npmjs.org"], open_secs = 14400 }"#,
+    )
+}
+
+#[tokio::test]
+async fn a_profile_may_keep_the_network_open_longer() {
+    let h = start_with(long_npm).await;
+    let name = h.create("assistant", json!({"profile": "deps-npm"})).await;
+    let other = h.create("assistant", json!({"profile": "docs"})).await;
+    // The global 15 minutes cuts the other one, not this one.
+    h.sweep(16 * MIN).await;
+    assert_eq!(kinds(&h.notices("assistant").await), ["done/cut_network"]);
+    assert_eq!(h.on_runner(&other).1, Vec::<String>::new());
+    assert_eq!(h.on_runner(&name).1, vec!["registry.npmjs.org".to_string()]);
+    ack_all(&h, "assistant").await;
+    h.sweep(4 * HOUR - 6 * MIN).await;
+    assert!(h.notices("assistant").await.is_empty(), "no warning before 5 minutes ahead of the cut");
+    h.sweep(4 * HOUR - 5 * MIN + SLACK).await;
+    let ns = h.notices("assistant").await;
+    assert_eq!(kinds(&ns), ["warning/cut_network"]);
+    assert_eq!(ns[0]["sandbox"], name.as_str());
+    assert_eq!(ns[0]["open_min"].as_i64(), Some(235));
+    assert_eq!(ns[0]["in_min"].as_i64(), Some(5));
+    h.sweep(4 * HOUR + SLACK).await;
+    assert_eq!(kinds(&h.notices("assistant").await), ["warning/cut_network", "done/cut_network"]);
+    assert_eq!(h.on_runner(&name).1, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_switch_between_open_profiles_is_held_to_the_new_profiles_limit() {
+    let h = start_with(|s| long_npm(s).replace(
+        r#"profiles.docs = { allow = ["registry.npmjs.org", "docs.rs"] }"#,
+        r#"profiles.docs = { allow = ["registry.npmjs.org", "docs.rs"] }
+switch = "own-profiles""#,
+    ))
+    .await;
+    let set = |p: &str| Some(json!({"profile": p}));
+    let name = h.create("assistant", json!({"profile": "docs"})).await;
+    // Open 14 minutes on a 15-minute profile, then onto the four-hour one:
+    // the same clock, the longer limit, so it is not cut a minute on.
+    h.db().execute("UPDATE sandboxes SET net_since = net_since - 840", []).unwrap();
+    assert_eq!(h.call("assistant", "PUT", &sb(&name, "/profile"), set("deps-npm")).await.status, 200);
+    h.sweep(2 * MIN).await;
+    assert!(h.notices("assistant").await.is_empty());
+    assert_eq!(h.sql::<i64>("SELECT net_since IS NOT NULL FROM sandboxes"), 1);
+    // And back to a 15-minute profile when the clock is past it: cut at once.
+    h.db().execute("UPDATE sandboxes SET net_since = net_since - 3600", []).unwrap();
+    assert_eq!(h.call("assistant", "PUT", &sb(&name, "/profile"), set("docs")).await.status, 200);
+    h.sweep(0).await;
+    assert_eq!(kinds(&h.notices("assistant").await), ["done/cut_network"]);
+}
+
+#[tokio::test]
+async fn a_warning_given_under_one_limit_is_given_again_under_another() {
+    let h = start_with(|s| long_npm(s).replace(
+        r#"profiles.docs = { allow = ["registry.npmjs.org", "docs.rs"] }"#,
+        r#"profiles.docs = { allow = ["registry.npmjs.org", "docs.rs"] }
+switch = "own-profiles""#,
+    ))
+    .await;
+    let name = h.create("assistant", json!({"profile": "docs"})).await;
+    h.db().execute("UPDATE sandboxes SET net_since = net_since - 700", []).unwrap();
+    h.sweep(0).await;
+    assert_eq!(kinds(&h.notices("assistant").await), ["warning/cut_network"]);
+    ack_all(&h, "assistant").await;
+    let r = h.call("assistant", "PUT", &sb(&name, "/profile"), Some(json!({"profile": "deps-npm"}))).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(h.sql::<i64>("SELECT net_warned FROM sandboxes"), 0);
+    h.sweep(MIN).await;
+    assert!(h.notices("assistant").await.is_empty(), "far from the four-hour cut");
+}
+
+#[tokio::test]
+async fn resuming_a_running_sandbox_keeps_the_network_clock() {
+    let h = start_with(|s| s.replace("idle_secs = 600", "idle_secs = 99999")).await;
+    let name = h
+        .create("assistant", json!({"profile": "deps-npm", "persistent": true}))
+        .await;
+    let sid = h.sid(&name);
+    h.db()
+        .execute("UPDATE sandboxes SET net_since = net_since - 840", [])
+        .unwrap();
+    h.sweep(0).await;
+    assert_eq!(kinds(&h.notices("assistant").await), ["warning/cut_network"]);
+    let r = h.call("assistant", "POST", &sb(&name, "/resume"), None).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(h.sid(&name), sid, "already running: the same session");
+    assert!(h.reqs_to("POST", "/start").is_empty(), "nothing booted");
+    assert_eq!(h.sql::<i64>("SELECT net_warned FROM sandboxes"), 1);
+    h.sweep(MIN).await;
+    assert_eq!(
+        kinds(&h.notices("assistant").await),
+        ["warning/cut_network", "done/cut_network"]
+    );
+}
+
+#[tokio::test]
+async fn a_cut_that_does_not_hold_stops_the_guest() {
+    let h = start_with(|s| s.replace("idle_secs = 600", "idle_secs = 99999")).await;
+    let name = h.create("assistant", json!({"profile": "open"})).await;
+    // The runner will not take the names swap: the broker stops the guest.
+    let vm = h.vm_id(&name);
+    h.fake.lock().unwrap().fail_on = Some((format!("PUT /v1/vms/{vm}/names"), 500, json!({"error": {"code": "internal"}})));
+    h.sweep(15 * MIN + SLACK).await;
+    assert_eq!(kinds(&h.notices("assistant").await), ["stopped/sweep"]);
+    assert!(
+        !h.fake.lock().unwrap().vms.contains_key(&h.vm_id(&name)),
+        "stopped, then deleted"
+    );
+    assert_eq!(ends(&h.metrics().await)["cut_network"], 1);
+}
+
+#[tokio::test]
+async fn persistent_reminders_warning_and_delete() {
+    let h = start().await;
+    let name = h
+        .create(
+            "chatbot-b",
+            json!({"persistent": true, "profile": "github"}),
+        )
+        .await;
+    h.stop("chatbot-b", &name).await;
+    h.sweep(22 * HOUR).await;
+    assert!(h.notices("chatbot-b").await.is_empty());
+    h.sweep(23 * HOUR + SLACK).await;
+    let ns = h.notices("chatbot-b").await;
+    assert_eq!(kinds(&ns), ["reminder/"]);
+    let n = &ns[0];
+    assert_eq!(
+        (
+            n["status"].as_str(),
+            n["profile"].as_str(),
+            n["persistent"].as_bool()
+        ),
+        (Some("stopped"), Some("github"), Some(true))
+    );
+    h.sweep(23 * HOUR + 10 * MIN).await;
+    assert_eq!(
+        h.notices("chatbot-b").await.len(),
+        1,
+        "not again within the interval"
+    );
+    ack_all(&h, "chatbot-b").await;
+    h.sweep(2 * DAY).await;
+    assert_eq!(
+        kinds(&h.notices("chatbot-b").await),
+        ["reminder/"],
+        "daily, acked or not"
+    );
+    ack_all(&h, "chatbot-b").await;
+    h.sweep(6 * DAY + SLACK).await;
+    assert_eq!(
+        kinds(&h.notices("chatbot-b").await),
+        ["warning/delete", "reminder/"]
+    );
+    ack_all(&h, "chatbot-b").await;
+    let vm = h.vm_id(&name);
+    h.sweep(7 * DAY + SLACK).await;
+    let ns = h.notices("chatbot-b").await;
+    assert_eq!(
+        (kinds(&ns), ns[0]["action"].as_str()),
+        (vec!["done/delete".to_string()], Some("delete"))
+    );
+    assert!(!h.fake.lock().unwrap().vms.contains_key(&vm), "its workspace too");
+    assert_eq!(h.reqs_to("DELETE", &format!("/v1/vms/{vm}")).len(), 1);
+    assert_eq!(h.status_of(&name), "deleted");
+}
+
+/// A kept workspace's own expiry (the stop's time plus the create's
+/// `snapshot_expiry_ms`) comes before the seven unused days when it is
+/// shorter: warned a day before, deleted then.
+#[tokio::test]
+async fn a_kept_workspace_is_deleted_at_its_expiry() {
+    let h = start().await;
+    let name = h
+        .create("chatbot-b", json!({"persistent": true, "snapshot_expiry_ms": 2 * DAY * 1000}))
+        .await;
+    h.stop("chatbot-b", &name).await;
+    h.sweep(HOUR).await;
+    assert!(h.notices("chatbot-b").await.is_empty());
+    h.sweep(DAY + MIN).await;
+    assert_eq!(kinds(&h.notices("chatbot-b").await), ["warning/delete", "reminder/"]);
+    ack_all(&h, "chatbot-b").await;
+    let vm = h.vm_id(&name);
+    h.sweep(2 * DAY + MIN).await;
+    assert_eq!(kinds(&h.notices("chatbot-b").await)[0], "done/delete");
+    assert!(!h.fake.lock().unwrap().vms.contains_key(&vm), "its workspace with it");
+    assert_eq!(h.status_of(&name), "deleted");
+}
+
+#[tokio::test]
+async fn use_resets_the_delete_warning() {
+    let h = start().await;
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    h.stop("assistant", &name).await;
+    h.sweep(6 * DAY + SLACK).await;
+    assert!(kinds(&h.notices("assistant").await).contains(&"warning/delete".to_string()));
+    let r = h.call("assistant", "POST", &sb(&name, "/resume"), None).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(h.sql::<i64>("SELECT delete_warned FROM sandboxes"), 0);
+    h.db()
+        .execute("UPDATE sandboxes SET last_used = last_used - 60", [])
+        .unwrap();
+    h.sweep(7 * DAY - 120).await; // from the original clock this would delete
+    assert!(h.fake.lock().unwrap().vms.contains_key(&h.vm_id(&name)));
+}
+
+#[tokio::test]
+async fn stale_creates_fail_and_stale_notices_count() {
+    // A notice is stale after five minutes here, so the sweep's clock moves
+    // minutes, not days (the month's CPU gauge is the sweep's month).
+    let h = start_with(|s| s.replace("delete_delay_ms = 0", "delete_delay_ms = 0\nnotice_stale_secs = 300")).await;
+    h.db()
+        .execute(
+            "INSERT INTO sandboxes (name, agent, profile, persistent, vcpus, created, last_used, status, reminded)
+             VALUES ('sw-assistant-99', 'assistant', 'deny-all', 0, 1, 0, 0, 'starting', 0)",
+            [],
+        )
+        .unwrap();
+    h.create("assistant", json!({})).await;
+    h.sweep(11 * MIN).await; // and an idle notice
+    assert_eq!(h.status_of("sw-assistant-99"), "failed");
+    h.sweep(17 * MIN).await;
+    let m = h.metrics().await;
+    assert!(
+        m.contains("sandbox_broker_stale_notices{agent=\"assistant\"} 1"),
+        "{m}"
+    );
+    assert!(
+        m.contains("sandbox_broker_unacked_notices{agent=\"assistant\"} 1"),
+        "{m}"
+    );
+    assert!(
+        m.contains("sandbox_broker_cpu_ms_month{agent=\"assistant\"} 1433"),
+        "{m}"
+    );
+    assert_eq!(h.sql::<i64>("SELECT stale_logged FROM notices"), 1);
+}
+
+/// Every `sandbox_broker_guest_ends_total` series, by its reason.
+fn ends(metrics: &str) -> std::collections::BTreeMap<String, i64> {
+    metrics
+        .lines()
+        .filter_map(|l| l.strip_prefix("sandbox_broker_guest_ends_total{reason=\""))
+        .map(|l| {
+            let (reason, n) = l.split_once("\"} ").unwrap();
+            (reason.to_string(), n.parse().unwrap())
+        })
+        .collect()
+}
+
+/// The series of one runner's gauge, if it is there.
+fn gauge(metrics: &str, family: &str, runner: &str) -> Option<i64> {
+    let head = format!("{family}{{runner=\"{runner}\"}} ");
+    metrics.lines().find_map(|l| l.strip_prefix(head.as_str())).map(|n| n.parse().unwrap())
+}
+
+#[tokio::test]
+async fn the_runners_health_is_read_by_the_sweep_never_by_a_scrape() {
+    let h = start().await;
+    let healths = |h: &H| h.reqs_to("GET", "/v1/health").len();
+    let m = h.metrics().await;
+    assert_eq!(gauge(&m, "sandbox_broker_runner_up", "host1"), None, "nothing before a sweep");
+    let a = h.create("assistant", json!({})).await;
+    let b = h.create("assistant", json!({"persistent": true})).await;
+    h.stop("assistant", &b).await;
+    h.sweep(0).await;
+    assert_eq!(healths(&h), 1, "one health a sweep");
+    for _ in 0..3 {
+        h.metrics().await;
+    }
+    assert_eq!(healths(&h), 1, "a scrape asks the runner nothing");
+    let m = h.metrics().await;
+    let (slots, state) = {
+        let f = h.fake.lock().unwrap();
+        (f.limits.slots as i64, f.limits.state_free_bytes)
+    };
+    let disks = 2 * (2048 << 20);
+    for (family, want) in [
+        ("sandbox_broker_runner_up", 1),
+        ("sandbox_broker_runner_slots_free", slots - 1),
+        ("sandbox_broker_runner_guests_running", 1),
+        ("sandbox_broker_runner_state_free_bytes", state - disks),
+        ("sandbox_broker_runner_disks_bytes", disks),
+        ("sandbox_broker_runner_mem_available_bytes", 8 << 30),
+        ("sandbox_broker_runner_mem_budget_free_bytes", (3584 - 704) << 20),
+    ] {
+        assert_eq!(gauge(&m, family, "host1"), Some(want), "{family}: {m}");
+    }
+    // The runner's name is the only label: nothing of a sandbox's.
+    let runner_lines: Vec<&str> = m.lines().filter(|l| l.starts_with("sandbox_broker_runner_")).collect();
+    assert_eq!(runner_lines.len(), 7, "{runner_lines:?}");
+    assert!(runner_lines.iter().all(|l| l.contains("{runner=\"host1\"} ")), "{runner_lines:?}");
+    assert!(!m.contains(&a) && !m.contains(&b) && !m.contains(&h.tag()), "{m}");
+
+    // A runner that does not answer its health: up 0, and no figures of an
+    // earlier pass.
+    h.fake.lock().unwrap().fail_on = Some(("GET /v1/health".into(), 500, json!({"error": {"code": "internal"}})));
+    h.sweep(0).await;
+    let m = h.metrics().await;
+    assert_eq!(gauge(&m, "sandbox_broker_runner_up", "host1"), Some(0));
+    assert!(!m.contains("sandbox_broker_runner_slots_free") && !m.contains("sandbox_broker_runner_disks_bytes"), "{m}");
+    // Nor its list.
+    h.fake.lock().unwrap().fail_on = Some(("GET /v1/vms ".into(), 500, json!({"error": {"code": "internal"}})));
+    let before = healths(&h);
+    h.sweep(0).await;
+    assert_eq!(healths(&h), before, "a runner that did not answer its list is not asked its health: one timeout a sweep, not two");
+    let m = h.metrics().await;
+    assert_eq!(gauge(&m, "sandbox_broker_runner_up", "host1"), Some(0));
+    assert_eq!(gauge(&m, "sandbox_broker_runner_guests_running", "host1"), None);
+    h.sweep(0).await;
+    let m = h.metrics().await;
+    assert_eq!(gauge(&m, "sandbox_broker_runner_up", "host1"), Some(1), "back");
+    assert_eq!(gauge(&m, "sandbox_broker_runner_guests_running", "host1"), Some(1));
+}
+
+#[tokio::test]
+async fn every_sessions_end_is_counted_by_its_reason() {
+    let h = start().await;
+    let words = [
+        "stop", "delete", "idle", "cut_network", "create_failed", "create_undone", "timeout", "crash",
+        "host_restart", "halt", "stray", "gone", "other",
+    ];
+    let zero: std::collections::BTreeMap<String, i64> = words.iter().map(|w| (w.to_string(), 0)).collect();
+    assert_eq!(ends(&h.metrics().await), zero, "every word from the start");
+    let counted = |m: &str| ends(m).into_iter().filter(|(_, n)| *n > 0).collect::<Vec<_>>();
+    let one = |w: &str| (w.to_string(), 1);
+
+    // The agent's stop, and its delete of a running sandbox.
+    let kept = h.create("assistant", json!({"persistent": true})).await;
+    h.stop("assistant", &kept).await;
+    let gone = h.create("assistant", json!({})).await;
+    assert_eq!(h.call("assistant", "DELETE", &sb(&gone, ""), None).await.status, 204);
+    // A stop of a stopped sandbox ends nothing.
+    h.call("assistant", "POST", &sb(&kept, "/stop"), None).await;
+    assert_eq!(counted(&h.metrics().await), [one("delete"), one("stop")]);
+
+    // Ends the runner saw first, then the sweep: the runner's word wins.
+    let vm = |n: &str| h.vm_id(n);
+    let timed = h.create("assistant", json!({})).await;
+    let crashed = h.create("assistant", json!({})).await;
+    let halted = h.create("assistant", json!({})).await;
+    {
+        let mut f = h.fake.lock().unwrap();
+        f.vms.get_mut(&vm(&timed)).unwrap().deadline_ms = Some(1);
+        f.tick();
+        f.crash(&vm(&crashed));
+        f.stop_vm(&vm(&halted));
+    }
+    h.sweep(0).await;
+    let restarted = h.create("assistant", json!({})).await;
+    let lost = h.create("assistant", json!({})).await;
+    {
+        let mut f = h.fake.lock().unwrap();
+        f.vms.remove(&vm(&lost));
+        f.restart();
+    }
+    h.sweep(0).await;
+    assert_eq!(h.status_of(&restarted), "deleted");
+    assert_eq!(
+        counted(&h.metrics().await),
+        [one("crash"), one("delete"), one("gone"), one("halt"), one("host_restart"), one("stop"), one("timeout")]
+    );
+    // Seen twice, counted once.
+    h.sweep(0).await;
+    // The sweep's own stop.
+    let idle = h.create("assistant", json!({})).await;
+    h.sweep(10 * MIN + SLACK).await;
+    assert_eq!(h.status_of(&idle), "deleted");
+    let m = h.metrics().await;
+    assert_eq!(
+        counted(&m),
+        [one("crash"), one("delete"), one("gone"), one("halt"), one("host_restart"), one("idle"), one("stop"), one("timeout")]
+    );
+    assert_eq!(ends(&m).len(), words.len(), "closed words only: {m}");
+}
+
+// Disk-pressure retention: no time expiry by default, LRU reclamation
+// instead (notes/workspace-retention.md).
+
+/// Every `sandbox_broker_sweep_actions_total` series, by its action.
+fn actions(metrics: &str) -> std::collections::BTreeMap<String, i64> {
+    metrics
+        .lines()
+        .filter_map(|l| l.strip_prefix("sandbox_broker_sweep_actions_total{action=\""))
+        .map(|l| {
+            let (action, n) = l.split_once("\"} ").unwrap();
+            (action.to_string(), n.parse().unwrap())
+        })
+        .collect()
+}
+
+/// `[runners.host1]` gains disk-pressure keys; the config is otherwise the
+/// harness's own.
+fn with_reclaim(s: String, keys: &str) -> String {
+    assert!(s.contains("[runners.host1]\nsocket = "));
+    s.replacen("[runners.host1]\nsocket = ", &format!("[runners.host1]\n{keys}socket = "), 1)
+}
+
+/// A sandbox's `last_used`, set straight in the table: its age, in seconds,
+/// from now.
+fn used_ago(h: &H, name: &str, secs: i64) {
+    let n = h.sql_exec(
+        "UPDATE sandboxes SET last_used = ?1 WHERE name = ?2",
+        rusqlite::params![sandbox_broker::now() - secs, name],
+    );
+    assert_eq!(n, 1, "{name} in the table");
+}
+
+const GIB: i64 = 1 << 30;
+
+/// The code's defaults, not the harness's pin: the tests below that are
+/// about the defaults take this config.
+fn start_defaults() -> impl std::future::Future<Output = H> {
+    start_with(|s| {
+        s.replace("persistent_unused_secs = 604800", "persistent_unused_secs = 0")
+            .replace("snapshot_expiration_max_ms = 604800000\n", "")
+    })
+}
+
+/// The defaults set no time expiry at all: a stopped persistent sandbox
+/// unused for 90 days is neither deleted nor warned, and a stop under the
+/// defaults stores no workspace expiry.
+#[tokio::test]
+async fn defaults_keep_a_workspace_past_ninety_idle_days() {
+    let h = start_defaults().await;
+    let name = h
+        .create("chatbot-b", json!({"persistent": true, "profile": "github"}))
+        .await;
+    h.stop("chatbot-b", &name).await;
+    let vm = h.vm_id(&name);
+    assert_eq!(
+        h.sql::<Option<i64>>(&format!(
+            "SELECT snapshot_expires FROM sandboxes WHERE name = '{name}'"
+        )),
+        None,
+        "no expiry stored"
+    );
+    h.sweep(90 * DAY + SLACK).await;
+    assert_eq!(h.status_of(&name), "stopped", "kept, whatever its idle days");
+    assert!(h.fake.lock().unwrap().vms.contains_key(&vm), "its workspace too");
+    assert!(
+        h.reqs_to("DELETE", &format!("/v1/vms/{vm}")).is_empty(),
+        "no delete was asked of the runner"
+    );
+    assert!(
+        h.notices("chatbot-b").await.iter().all(|n| n["action"] != json!("delete")),
+        "no delete warning, no delete done: {:?}", h.notices("chatbot-b").await
+    );
+}
+
+/// The snapshot expiry still deletes on its own when the idle expiry is
+/// off: an explicit `snapshot_expiry_ms` is honored whatever the defaults.
+#[tokio::test]
+async fn the_snapshot_expiry_holds_without_the_idle_one() {
+    let h = start_defaults().await;
+    let name = h
+        .create(
+            "chatbot-b",
+            json!({"persistent": true, "profile": "github", "snapshot_expiry_ms": 2 * DAY * 1000}),
+        )
+        .await;
+    h.stop("chatbot-b", &name).await;
+    h.sweep(DAY + MIN).await;
+    assert_eq!(
+        kinds(&h.notices("chatbot-b").await)[0],
+        "warning/delete",
+        "warned a day before, no idle limit involved"
+    );
+    ack_all(&h, "chatbot-b").await;
+    let vm = h.vm_id(&name);
+    h.sweep(2 * DAY + MIN).await;
+    assert_eq!(h.status_of(&name), "deleted", "its own expiry deletes it");
+    assert!(!h.fake.lock().unwrap().vms.contains_key(&vm));
+}
+
+/// A per-agent override: the global default deletes after a day; the
+/// agent's own 0 keeps its sandboxes for good.
+#[tokio::test]
+async fn an_agent_may_opt_out_of_the_idle_expiry() {
+    let h = start_with(|s| {
+        let s = s.replace("persistent_unused_secs = 604800", "persistent_unused_secs = 86400");
+        // The two bots' blocks are identical but for their names, and
+        // chatbot-a's comes first.
+        s.replacen(
+            "persistent_allowed = true\nmax_persistent = 3",
+            "persistent_allowed = true\nmax_persistent = 3\npersistent_unused_secs = 0",
+            1,
+        )
+    })
+    .await;
+    let a = h.create("chatbot-a", json!({"persistent": true, "profile": "github"})).await;
+    let b = h.create("chatbot-b", json!({"persistent": true, "profile": "github"})).await;
+    h.stop("chatbot-a", &a).await;
+    h.stop("chatbot-b", &b).await;
+    h.sweep(DAY + SLACK).await;
+    assert_eq!(h.status_of(&a), "stopped", "its own 0: idle time never deletes it");
+    assert_eq!(h.status_of(&b), "deleted", "the global default still deletes it");
+}
+
+/// Disk pressure on the runner's state filesystem: the stopped persistent
+/// sandboxes go least-recently-used first, and the pass stops once the
+/// target is reached; a running sandbox is never a candidate.
+#[tokio::test]
+async fn disk_pressure_reclaims_stopped_workspaces_lru() {
+    let h = start_with(|s| {
+        // The running sandbox is aged to the acceptance scenario's 10 hours;
+        // the idle stop is held off so nothing disturbs its runningness.
+        with_reclaim(s, "disk_reclaim_below_bytes = 3221225472\ndisk_reclaim_min_age_secs = 0\n")
+            .replace("idle_secs = 600", "idle_secs = 1000000")
+    })
+    .await;
+    let busy = h.create("assistant", json!({"persistent": true})).await;
+    let old = h.create("chatbot-b", json!({"persistent": true, "profile": "github", "disk_mb": 3072})).await;
+    h.stop("chatbot-b", &old).await;
+    let mid = h.create("chatbot-b", json!({"persistent": true, "profile": "github", "disk_mb": 2048})).await;
+    h.stop("chatbot-b", &mid).await;
+    let new = h.create("chatbot-b", json!({"persistent": true, "profile": "github", "disk_mb": 2048})).await;
+    h.stop("chatbot-b", &new).await;
+    {
+        let mut f = h.fake.lock().unwrap();
+        for (name, mib) in [(&old, 3072), (&mid, 2048), (&new, 2048), (&busy, 2048)] {
+            f.vms.get_mut(&h.vm_id(name)).unwrap().disk_mib = mib;
+        }
+        // 10 GiB of state for 9 GiB of disks: 1 GiB free, under the 3 GiB
+        // trigger.
+        f.limits.state_free_bytes = 10 * GIB;
+    }
+    used_ago(&h, &old, 5 * HOUR);
+    used_ago(&h, &mid, 3 * HOUR);
+    used_ago(&h, &new, 2 * HOUR);
+    used_ago(&h, &busy, 10 * HOUR);
+    h.sweep(MIN).await;
+    assert_eq!(h.status_of(&old), "deleted", "the least-recently-used goes first");
+    assert_eq!(h.status_of(&mid), "stopped");
+    assert_eq!(h.status_of(&new), "stopped");
+    assert_eq!(
+        h.status_of(&busy),
+        "running",
+        "a running sandbox is never a candidate, its age regardless"
+    );
+    assert_eq!(actions(&h.metrics().await)["disk_pressure_delete"], 1);
+    let ns = h.notices("chatbot-b").await;
+    assert_eq!(kinds(&ns), ["done/disk_pressure"]);
+    assert_eq!(
+        (ns[0]["action"].as_str(), ns[0]["reason"].as_str(), ns[0]["sandbox"].as_str(), ns[0]["unused_days"].as_i64()),
+        (Some("delete"), Some("disk_pressure"), Some(old.as_str()), Some(0))
+    );
+    // Relieved: 4 GiB free is the 3 GiB target, so the rest stays.
+    h.sweep(MIN).await;
+    h.sweep(MIN).await;
+    assert_eq!(
+        actions(&h.metrics().await)["disk_pressure_delete"], 1,
+        "relieved: no more evictions"
+    );
+    assert_eq!(h.status_of(&mid), "stopped");
+    assert_eq!(h.status_of(&new), "stopped");
+}
+
+/// The same on the runner's total disk bytes, down to its target.
+#[tokio::test]
+async fn disk_pressure_on_total_disk_bytes() {
+    let h = start_with(|s| {
+        with_reclaim(
+            s,
+            "disks_reclaim_above_bytes = 5368709120\ndisks_reclaim_target_bytes = 4294967296\ndisk_reclaim_min_age_secs = 0\n",
+        )
+    })
+    .await;
+    let old = h.create("chatbot-b", json!({"persistent": true, "profile": "github", "disk_mb": 2048})).await;
+    h.stop("chatbot-b", &old).await;
+    let mid = h.create("chatbot-b", json!({"persistent": true, "profile": "github", "disk_mb": 2048})).await;
+    h.stop("chatbot-b", &mid).await;
+    let new = h.create("chatbot-b", json!({"persistent": true, "profile": "github", "disk_mb": 2048})).await;
+    h.stop("chatbot-b", &new).await;
+    used_ago(&h, &old, 5 * HOUR);
+    used_ago(&h, &mid, 3 * HOUR);
+    used_ago(&h, &new, 2 * HOUR);
+    h.sweep(MIN).await;
+    assert_eq!(h.status_of(&old), "deleted", "6 GiB of disks is over the 5 GiB trigger");
+    assert_eq!(
+        (h.status_of(&mid).as_str(), h.status_of(&new).as_str()),
+        ("stopped", "stopped"),
+        "4 GiB is at the target: relieved"
+    );
+    assert_eq!(actions(&h.metrics().await)["disk_pressure_delete"], 1);
+}
+
+/// An agent with `evictable = false` is skipped; the next-oldest evictable
+/// goes instead.
+#[tokio::test]
+async fn a_protected_agent_is_not_evicted() {
+    let h = start_with(|s| {
+        let s = with_reclaim(
+            s,
+            "disk_reclaim_below_bytes = 4294967296\ndisk_reclaim_min_age_secs = 0\ndisk_reclaim_max_per_sweep = 1\n",
+        );
+        s.replacen(
+            "persistent_allowed = true\nmax_persistent = 3",
+            "persistent_allowed = true\nmax_persistent = 3\nevictable = false",
+            1,
+        )
+    })
+    .await;
+    let kept = h.create("chatbot-a", json!({"persistent": true, "profile": "github", "disk_mb": 2048})).await;
+    h.stop("chatbot-a", &kept).await;
+    let gone = h.create("chatbot-b", json!({"persistent": true, "profile": "github", "disk_mb": 2048})).await;
+    h.stop("chatbot-b", &gone).await;
+    let later = h.create("chatbot-b", json!({"persistent": true, "profile": "github", "disk_mb": 2048})).await;
+    h.stop("chatbot-b", &later).await;
+    used_ago(&h, &kept, 5 * HOUR);
+    used_ago(&h, &gone, 3 * HOUR);
+    used_ago(&h, &later, 2 * HOUR);
+    {
+        // 7 GiB of state for 6 GiB of disks: 1 GiB free, under the 4 GiB
+        // trigger.
+        h.fake.lock().unwrap().limits.state_free_bytes = 7 * GIB;
+    }
+    h.sweep(MIN).await;
+    assert_eq!(h.status_of(&kept), "stopped", "protected, though the oldest");
+    assert_eq!(h.status_of(&gone), "deleted", "the next-oldest evictable goes instead");
+    assert_eq!(h.status_of(&later), "stopped", "the pass's cap of one");
+    assert_eq!(actions(&h.metrics().await)["disk_pressure_delete"], 1);
+    assert!(
+        h.notices("chatbot-a").await.iter().all(|n| n["action"] != json!("delete")),
+        "the protected agent hears of no eviction"
+    );
+}
+
+/// A workspace used more recently than `disk_reclaim_min_age_secs` is
+/// skipped, even under sustained pressure.
+#[tokio::test]
+async fn a_fresh_workspace_is_not_evicted() {
+    let h = start_with(|s| {
+        with_reclaim(
+            s,
+            "disk_reclaim_below_bytes = 3221225472\ndisk_reclaim_target_bytes = 4294967296\ndisk_reclaim_min_age_secs = 3600\n",
+        )
+    })
+    .await;
+    let older = h.create("chatbot-b", json!({"persistent": true, "profile": "github", "disk_mb": 2048})).await;
+    h.stop("chatbot-b", &older).await;
+    let mid = h.create("chatbot-b", json!({"persistent": true, "profile": "github", "disk_mb": 2048})).await;
+    h.stop("chatbot-b", &mid).await;
+    used_ago(&h, &older, 2 * HOUR);
+    used_ago(&h, &mid, HOUR);
+    // No pressure while they age past the min.
+    h.sweep(MIN).await;
+    assert_eq!(h.status_of(&older), "stopped");
+    let fresh = h.create("chatbot-b", json!({"persistent": true, "profile": "github", "disk_mb": 2048})).await;
+    h.stop("chatbot-b", &fresh).await;
+    {
+        // 7 GiB of state for 6 GiB of disks.
+        h.fake.lock().unwrap().limits.state_free_bytes = 7 * GIB;
+    }
+    h.sweep(SLACK).await;
+    assert_eq!(h.status_of(&older), "deleted");
+    assert_eq!(h.status_of(&mid), "deleted", "the pressure holds: 3 GiB free is under the 4 GiB target");
+    assert_eq!(
+        h.status_of(&fresh),
+        "stopped",
+        "younger than the min age, even under pressure"
+    );
+}
+
+/// At most `disk_reclaim_max_per_sweep` evictions a pass, whatever the
+/// pressure.
+#[tokio::test]
+async fn the_eviction_cap_holds_per_pass() {
+    let h = start_with(|s| {
+        with_reclaim(
+            s,
+            "disk_reclaim_below_bytes = 3221225472\ndisk_reclaim_target_bytes = 8589934592\ndisk_reclaim_min_age_secs = 0\ndisk_reclaim_max_per_sweep = 2\n",
+        )
+    })
+    .await;
+    let mut names = vec![];
+    for i in 0..6 {
+        let agent = if i < 3 { "chatbot-a" } else { "chatbot-b" };
+        let n = h
+            .create(agent, json!({"persistent": true, "profile": "github", "disk_mb": 512}))
+            .await;
+        h.stop(agent, &n).await;
+        // The oldest is the first made.
+        used_ago(&h, &n, (16 - i) * HOUR);
+        names.push(n);
+    }
+    // 4 GiB of state for 3 GiB of disks; the target is far off, so the
+    // pressure would take all six if the cap let it, and a pass's two
+    // evictions free under the 3 GiB trigger, so the pressure holds into
+    // the next pass.
+    h.fake.lock().unwrap().limits.state_free_bytes = 4 * GIB;
+    h.sweep(MIN).await;
+    assert_eq!(actions(&h.metrics().await)["disk_pressure_delete"], 2, "the cap");
+    for (i, n) in names.iter().enumerate() {
+        assert_eq!(
+            h.status_of(n),
+            if i < 2 { "deleted" } else { "stopped" },
+            "{n}: the two oldest go first"
+        );
+    }
+    h.sweep(MIN).await;
+    assert_eq!(actions(&h.metrics().await)["disk_pressure_delete"], 4);
+    for (i, n) in names.iter().enumerate() {
+        assert_eq!(
+            h.status_of(n),
+            if i < 4 { "deleted" } else { "stopped" },
+            "{n}: two more, then the target"
+        );
+    }
+    h.sweep(MIN).await;
+    assert_eq!(
+        actions(&h.metrics().await)["disk_pressure_delete"], 4,
+        "relieved: 9 GiB free is over the 3 GiB trigger"
+    );
+}
+/// A row of an agent no longer in config (the config was edited under a
+/// running table): the sweep judges it by the global default and by
+/// `evictable`'s default, and never stops the sweep.
+#[tokio::test]
+async fn a_row_of_a_removed_agent_is_judged_by_the_defaults() {
+    let h = start().await;
+    let name = h
+        .create("chatbot-b", json!({"persistent": true, "profile": "github"}))
+        .await;
+    h.stop("chatbot-b", &name).await;
+    used_ago(&h, &name, 8 * DAY);
+    // The config edit that drops the agent, under a table that keeps its
+    // row: the agent column points at no `[agents.x]` any more.
+    h.sql_exec(
+        "UPDATE sandboxes SET agent = 'moved' WHERE name = ?1",
+        rusqlite::params![name],
+    );
+    h.sweep(MIN).await;
+    assert_eq!(h.status_of(&name), "deleted", "8 days unused against the global 7: deleted, by the defaults");
+}
+
+#[tokio::test]
+async fn an_agent_with_idle_secs_zero_stays_running_past_global_idle() {
+    let h = start_with(|s| {
+        s.replace(
+            "[agents.chatbot-a]\n",
+            "[agents.chatbot-a]\nidle_secs = 0\n",
+        )
+    })
+    .await;
+    let exempt = h.create("chatbot-a", json!({})).await;
+    let global = h.create("chatbot-b", json!({})).await;
+
+    h.sweep(10 * MIN + SLACK).await;
+    assert_eq!(h.status_of(&global), "deleted", "global idle_secs still stops chatbot-b");
+    assert_eq!(kinds(&h.notices("chatbot-b").await), ["stopped/idle"]);
+    assert_eq!(h.status_of(&exempt), "running", "idle_secs = 0 disables idle stop");
+    assert!(h.notices("chatbot-a").await.is_empty());
+
+    h.sweep(2 * HOUR + SLACK).await;
+    assert_eq!(h.status_of(&exempt), "running", "still running well past global idle_secs");
+    assert!(h.notices("chatbot-a").await.is_empty());
+}
+
+#[tokio::test]
+async fn an_agent_with_idle_secs_zero_still_has_open_network_cut() {
+    let h = start_with(|s| {
+        s.replace(
+            "[agents.chatbot-a]\n",
+            "[agents.chatbot-a]\nidle_secs = 0\n",
+        )
+    })
+    .await;
+    let name = h.create("chatbot-a", json!({"profile": "github"})).await;
+
+    h.sweep(10 * MIN + SLACK).await;
+    assert_eq!(h.status_of(&name), "running", "past global idle_secs, not idle-stopped");
+    assert_eq!(kinds(&h.notices("chatbot-a").await), ["warning/cut_network"]);
+
+    h.sweep(15 * MIN + SLACK).await;
+    assert_eq!(h.status_of(&name), "running");
+    assert_eq!(
+        kinds(&h.notices("chatbot-a").await),
+        ["warning/cut_network", "done/cut_network"]
+    );
+    assert_eq!(h.on_runner(&name).1, Vec::<String>::new());
+    let r = h.call("chatbot-a", "GET", &sb(&name, ""), None).await;
+    assert_eq!(r.json()["profile"], "deny-all");
+}
+
+#[tokio::test]
+async fn an_agent_with_custom_positive_idle_secs_uses_its_own_threshold() {
+    let h = start_with(|s| {
+        s.replace(
+            "[agents.chatbot-a]\n",
+            "[agents.chatbot-a]\nidle_secs = 3600\n",
+        )
+    })
+    .await;
+    let custom = h.create("chatbot-a", json!({})).await;
+    let global = h.create("chatbot-b", json!({})).await;
+
+    h.sweep(10 * MIN + SLACK).await;
+    assert_eq!(h.status_of(&global), "deleted");
+    assert_eq!(h.status_of(&custom), "running", "past global 10m, under custom 60m");
+    assert!(h.notices("chatbot-a").await.is_empty());
+
+    h.sweep(59 * MIN).await;
+    assert_eq!(h.status_of(&custom), "running", "still under custom 60m");
+    assert!(h.notices("chatbot-a").await.is_empty());
+
+    h.sweep(HOUR + SLACK).await;
+    assert_eq!(h.status_of(&custom), "deleted", "stopped once custom idle_secs elapsed");
+    assert_eq!(kinds(&h.notices("chatbot-a").await), ["stopped/idle"]);
+}

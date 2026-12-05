@@ -1,0 +1,9 @@
+# Known public values that have a key's or token's shape, allowed in one
+# file each. One a line: the file's path from the repository's root, then
+# the value's fingerprint (the first 16 hex characters of its SHA-256, which
+# a finding shows), then why it is public. The value itself is never here.
+#
+#   Cargo.toml 6ef35ef536a1fc77  # a pinned git revision that matches the key shape
+#
+contract/broker/assistant-refusals.json 620e24b631970fdc  # the secret-scan fixture's made-up GitHub token, recorded in the refusals golden
+crates/broker/src/rules.rs cb168134fef8c0b6  # the secret fixture's made-up "sk-" value, a test string not a key

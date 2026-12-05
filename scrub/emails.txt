@@ -1,0 +1,7 @@
+# Addresses the scrub check allows, beyond the reserved ones (anything at
+# example.com, example.org, example.net). One a line. Each says why it is
+# here.
+#
+git@github.com    # rules.rs and contract/: github's own addresses in the secret and clone fixtures
+p@github.com      # rules.rs: the secret fixture's made-up sender at a public host
+token@github.com  # contract/: the recorded refusal's made-up bearer at a public host

@@ -1,0 +1,775 @@
+[
+  {
+    "request": {
+      "agent": "assistant",
+      "body_json": {
+        "networkPolicy": {
+          "mode": "allow-all"
+        }
+      },
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "code": "broker_refused",
+          "message": "unknown field networkPolicy"
+        }
+      },
+      "content_type": "application/json",
+      "status": 403
+    }
+  },
+  {
+    "request": {
+      "agent": "assistant",
+      "body_json": {
+        "tags": {
+          "owner": "chatbot-a"
+        }
+      },
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "code": "broker_refused",
+          "message": "unknown field tags"
+        }
+      },
+      "content_type": "application/json",
+      "status": 403
+    }
+  },
+  {
+    "request": {
+      "agent": "assistant",
+      "body_json": {
+        "task": "Web Stuff"
+      },
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "code": "broker_refused",
+          "message": "task must match ^[a-z0-9-]{1,32}$"
+        }
+      },
+      "content_type": "application/json",
+      "status": 403
+    }
+  },
+  {
+    "request": {
+      "agent": "assistant",
+      "body_json": {
+        "profile": "allow-all"
+      },
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "code": "broker_unknown_profile",
+          "message": "no profile \"allow-all\" for this agent"
+        }
+      },
+      "content_type": "application/json",
+      "status": 400
+    }
+  },
+  {
+    "request": {
+      "agent": "assistant",
+      "body_json": {
+        "env": {
+          "A": "b"
+        },
+        "persistent": true
+      },
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "code": "broker_refused",
+          "message": "env is refused on persistent sandboxes"
+        }
+      },
+      "content_type": "application/json",
+      "status": 403
+    }
+  },
+  {
+    "request": {
+      "agent": "assistant",
+      "body_json": {
+        "source": {
+          "tarball": {
+            "url": "https://example.com/x.tgz"
+          }
+        }
+      },
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "code": "broker_refused",
+          "message": "source is {\"git\": {…}} or {\"from\": \"<sandbox>\"}"
+        }
+      },
+      "content_type": "application/json",
+      "status": 403
+    }
+  },
+  {
+    "request": {
+      "agent": "assistant",
+      "body_json": {
+        "source": {
+          "git": {
+            "url": "https://token@github.com/o/r"
+          }
+        }
+      },
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "code": "broker_refused",
+          "message": "source.git.url must be a public https URL without credentials"
+        }
+      },
+      "content_type": "application/json",
+      "status": 403
+    }
+  },
+  {
+    "request": {
+      "agent": "assistant",
+      "body_json": {
+        "vcpus": "two"
+      },
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "code": "broker_bad_request",
+          "message": "vcpus must be a positive integer"
+        }
+      },
+      "content_type": "application/json",
+      "status": 400
+    }
+  },
+  {
+    "request": {
+      "agent": "assistant",
+      "body_json": {
+        "vercel_api": "https://api.vercel.com"
+      },
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "code": "broker_refused",
+          "message": "unknown field vercel_api"
+        }
+      },
+      "content_type": "application/json",
+      "status": 403
+    }
+  },
+  {
+    "request": {
+      "agent": "assistant",
+      "body_json": {
+        "task": "web"
+      },
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "created_at": "2026-11-08T12:00:00Z",
+        "cwd": "/work/sandbox",
+        "disk_mb": 2048,
+        "disk_used_bytes": 183500800,
+        "expires_at": "2026-11-08T12:00:00Z",
+        "last_used_at": "2026-11-08T12:00:00Z",
+        "mem_available_bytes": 812851200,
+        "mem_mb": 1024,
+        "name": "sw-assistant-1",
+        "persistent": false,
+        "profile": "deny-all",
+        "snapshot": null,
+        "status": "running",
+        "task": "web",
+        "vcpus": 1,
+        "work_free_bytes": 1963982848
+      },
+      "content_type": "application/json",
+      "status": 201
+    }
+  },
+  {
+    "request": {
+      "agent": "assistant",
+      "body_json": {
+        "profile": "deps-npm"
+      },
+      "listener": "unix",
+      "method": "PUT",
+      "path": "/v1/sandboxes/sw-assistant-1/profile",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "code": "broker_widen",
+          "message": "this agent may not move from profile deny-all to deps-npm"
+        }
+      },
+      "content_type": "application/json",
+      "status": 403
+    }
+  },
+  {
+    "request": {
+      "agent": "assistant",
+      "body_json": {
+        "mode": "deny-all"
+      },
+      "listener": "unix",
+      "method": "PUT",
+      "path": "/v1/sandboxes/sw-assistant-1/profile",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "code": "broker_bad_request",
+          "message": "body must be {\"profile\": \"<name>\"}"
+        }
+      },
+      "content_type": "application/json",
+      "status": 400
+    }
+  },
+  {
+    "request": {
+      "agent": "assistant",
+      "body_json": {
+        "args": [
+          "ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+        ],
+        "command": "echo"
+      },
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes/sw-assistant-1/commands",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "code": "broker_secret",
+          "message": "args contains a known secret shape; refused (nothing was stripped)"
+        }
+      },
+      "content_type": "application/json",
+      "status": 403
+    }
+  },
+  {
+    "request": {
+      "agent": "assistant",
+      "body_b64": "H4sIAAAAAAAE/+2QQQqDQAxF5yieoGQyycQuSymllFJ6gtLSqoio6AgeX8GlKxezEPLJ6hN+8l/dhH9/CGMw8QSzPNHqwGwvw2Aso5AVFgQDAN4hrvajGEMfPl2SRMneQWhetO+T/eLZ/ejCmb9Kkd6OJdxthQ9X05Nb/5Iu3UEVfVEJKAEloAQ2EJgAJ7s4AQAIAAA=",
+      "listener": "unix",
+      "method": "PUT",
+      "path": "/v1/sandboxes/sw-assistant-1/files",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "code": "broker_secret",
+          "message": "upload contains a known secret shape; refused (nothing was stripped)"
+        }
+      },
+      "content_type": "application/json",
+      "status": 403
+    }
+  },
+  {
+    "request": {
+      "agent": "assistant",
+      "listener": "unix",
+      "method": "GET",
+      "path": "/v1/sandboxes/sw-assistant-1/commands/c-99",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "code": "broker_not_found",
+          "message": "no such command for this agent"
+        }
+      },
+      "content_type": "application/json",
+      "status": 404
+    }
+  },
+  {
+    "request": {
+      "agent": "assistant",
+      "listener": "unix",
+      "method": "GET",
+      "path": "/v1/sandboxes/sw-assistant-1/files",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "code": "broker_bad_request",
+          "message": "path is required"
+        }
+      },
+      "content_type": "application/json",
+      "status": 400
+    }
+  },
+  {
+    "request": {
+      "agent": "assistant",
+      "listener": "unix",
+      "method": "GET",
+      "path": "/v1/sandboxes/sw-assistant-99",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "code": "broker_not_found",
+          "message": "no such sandbox for this agent"
+        }
+      },
+      "content_type": "application/json",
+      "status": 404
+    }
+  },
+  {
+    "request": {
+      "agent": "assistant",
+      "listener": "unix",
+      "method": "GET",
+      "path": "/v1/sandboxes/not..valid",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "code": "broker_bad_request",
+          "message": "names must match ^[A-Za-z0-9_-]+$"
+        }
+      },
+      "content_type": "application/json",
+      "status": 400
+    }
+  },
+  {
+    "request": {
+      "agent": "assistant",
+      "listener": "unix",
+      "method": "GET",
+      "path": "/v1/vms",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "code": "broker_not_allowed",
+          "message": "not an endpoint the broker serves"
+        }
+      },
+      "content_type": "application/json",
+      "status": 404
+    }
+  },
+  {
+    "request": {
+      "agent": "assistant",
+      "body_json": {
+        "persistent": true,
+        "task": "keep"
+      },
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "created_at": "2026-11-08T12:00:00Z",
+        "cwd": "/work/sandbox",
+        "disk_mb": 2048,
+        "disk_used_bytes": 183500800,
+        "expires_at": "2026-11-08T12:00:00Z",
+        "last_used_at": "2026-11-08T12:00:00Z",
+        "mem_available_bytes": 812851200,
+        "mem_mb": 1024,
+        "name": "sw-assistant-2",
+        "persistent": true,
+        "profile": "deny-all",
+        "snapshot": null,
+        "status": "running",
+        "task": "keep",
+        "vcpus": 1,
+        "work_free_bytes": 1963982848
+      },
+      "content_type": "application/json",
+      "status": 201
+    }
+  },
+  {
+    "request": {
+      "agent": "assistant",
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes/sw-assistant-2/stop",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "created_at": "2026-11-08T12:00:00Z",
+        "cwd": "/work/sandbox",
+        "disk_mb": 2048,
+        "disk_used_bytes": 183500800,
+        "expires_at": null,
+        "last_used_at": "2026-11-08T12:00:00Z",
+        "mem_mb": 1024,
+        "name": "sw-assistant-2",
+        "persistent": true,
+        "profile": "deny-all",
+        "snapshot": {
+          "expires_at": "2026-11-08T12:00:00Z",
+          "size_bytes": 183500800
+        },
+        "status": "stopped",
+        "task": "keep",
+        "usage": {
+          "active_cpu_ms": 1433,
+          "duration_ms": 7498,
+          "egress_bytes": 7555,
+          "ingress_bytes": 12360
+        },
+        "vcpus": 1
+      },
+      "content_type": "application/json",
+      "status": 200
+    }
+  },
+  {
+    "request": {
+      "agent": "assistant",
+      "listener": "unix",
+      "method": "GET",
+      "path": "/v1/sandboxes/sw-assistant-2/commands",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "commands": []
+      },
+      "content_type": "application/json",
+      "status": 200
+    }
+  },
+  {
+    "request": {
+      "agent": "assistant",
+      "body_json": {
+        "command": "ls"
+      },
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes/sw-assistant-2/commands",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "code": "broker_not_running",
+          "message": "sw-assistant-2 is stopped; resume it first"
+        }
+      },
+      "content_type": "application/json",
+      "status": 409
+    }
+  },
+  {
+    "request": {
+      "agent": "assistant",
+      "listener": "unix",
+      "method": "GET",
+      "path": "/v1/sandboxes/sw-assistant-2/commands/c-99/logs",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "code": "broker_not_running",
+          "message": "sw-assistant-2 is stopped; resume it first"
+        }
+      },
+      "content_type": "application/json",
+      "status": 409
+    }
+  },
+  {
+    "request": {
+      "agent": "assistant",
+      "listener": "unix",
+      "method": "GET",
+      "path": "/v1/sandboxes/sw-assistant-2/files",
+      "query": {
+        "path": "x"
+      }
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "code": "broker_not_running",
+          "message": "sw-assistant-2 is stopped; resume it first"
+        }
+      },
+      "content_type": "application/json",
+      "status": 409
+    }
+  },
+  {
+    "request": {
+      "agent": "assistant",
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes/sw-assistant-2/stop",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "created_at": "2026-11-08T12:00:00Z",
+        "cwd": "/work/sandbox",
+        "disk_mb": 2048,
+        "disk_used_bytes": 183500800,
+        "expires_at": null,
+        "last_used_at": "2026-11-08T12:00:00Z",
+        "mem_mb": 1024,
+        "name": "sw-assistant-2",
+        "persistent": true,
+        "profile": "deny-all",
+        "snapshot": {
+          "expires_at": "2026-11-08T12:00:00Z",
+          "size_bytes": 183500800
+        },
+        "status": "stopped",
+        "task": "keep",
+        "usage": {
+          "active_cpu_ms": null,
+          "duration_ms": null,
+          "egress_bytes": null,
+          "ingress_bytes": null
+        },
+        "vcpus": 1
+      },
+      "content_type": "application/json",
+      "status": 200
+    }
+  },
+  {
+    "request": {
+      "agent": "assistant",
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes/sw-assistant-2/resume",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "created_at": "2026-11-08T12:00:00Z",
+        "cwd": "/work/sandbox",
+        "disk_mb": 2048,
+        "disk_used_bytes": 183500800,
+        "expires_at": "2026-11-08T12:00:00Z",
+        "last_used_at": "2026-11-08T12:00:00Z",
+        "mem_available_bytes": 812851200,
+        "mem_mb": 1024,
+        "name": "sw-assistant-2",
+        "persistent": true,
+        "profile": "deny-all",
+        "snapshot": null,
+        "status": "running",
+        "task": "keep",
+        "vcpus": 1,
+        "work_free_bytes": 1963982848
+      },
+      "content_type": "application/json",
+      "status": 200
+    }
+  },
+  {
+    "request": {
+      "agent": "assistant",
+      "listener": "unix",
+      "method": "DELETE",
+      "path": "/v1/sandboxes/sw-assistant-2",
+      "query": {}
+    },
+    "response": {
+      "status": 204
+    }
+  },
+  {
+    "request": {
+      "agent": "assistant",
+      "body_json": {
+        "task": "damaged"
+      },
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "created_at": "2026-11-08T12:00:00Z",
+        "cwd": "/work/sandbox",
+        "disk_mb": 2048,
+        "disk_used_bytes": 183500800,
+        "expires_at": "2026-11-08T12:00:00Z",
+        "last_used_at": "2026-11-08T12:00:00Z",
+        "mem_available_bytes": 812851200,
+        "mem_mb": 1024,
+        "name": "sw-assistant-3",
+        "persistent": false,
+        "profile": "deny-all",
+        "snapshot": null,
+        "status": "running",
+        "task": "damaged",
+        "vcpus": 1,
+        "work_free_bytes": 1963982848
+      },
+      "content_type": "application/json",
+      "status": 201
+    }
+  },
+  {
+    "request": {
+      "agent": "assistant",
+      "body_json": {
+        "args": [
+          "test"
+        ],
+        "command": "npm",
+        "detach": true
+      },
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes/sw-assistant-3/commands",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "code": "broker_workspace_unavailable",
+          "message": "the sandbox's workspace is not writable (the guest found it damaged, or has none), so a detached command cannot keep its log; run it attached"
+        }
+      },
+      "content_type": "application/json",
+      "status": 409
+    }
+  },
+  {
+    "request": {
+      "agent": "assistant",
+      "body_b64": "H4sIAAAAAAAE/+2QMQqAMAxFO3uKnkDS2jTnCSKCgorVSby7Hdy6NkMhn0yf8Pi8g8eV56lf0r4ZoUBODKGg5/q/wTj0FBwheTAAEMlh8S9S3Oni01oRdgPQ5+0aWKkT1YAaUANqoLaBD1YRMsEACAAA",
+      "listener": "unix",
+      "method": "PUT",
+      "path": "/v1/sandboxes/sw-assistant-3/files",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "code": "broker_workspace_unavailable",
+          "message": "the sandbox's workspace is not writable"
+        }
+      },
+      "content_type": "application/json",
+      "status": 409
+    }
+  },
+  {
+    "request": {
+      "agent": "assistant",
+      "body_json": {
+        "command": "ls"
+      },
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes/sw-assistant-3/commands",
+      "query": {}
+    },
+    "response": {
+      "content_type": "application/x-ndjson",
+      "ndjson": [
+        {
+          "data": "err\n",
+          "stream": "stderr"
+        },
+        {
+          "data": "out\n",
+          "stream": "stdout"
+        },
+        {
+          "duration_ms": 12,
+          "exit_code": 3
+        }
+      ],
+      "status": 200
+    }
+  }
+]

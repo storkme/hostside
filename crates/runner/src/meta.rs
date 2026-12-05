@@ -1,0 +1,154 @@
+//! The guest's record, `<state_dir>/vms/<id>/meta.json`: sizes, times, the
+//! last end and its usage. The same fields, with `disk_used_bytes`, are the
+//! API's guest object. The runner's clock for durations and deadlines is the
+//! monotonic one; what is written here is the wall clock, for the broker
+//! and for a restart.
+
+use std::collections::BTreeMap;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum State {
+    Starting,
+    Running,
+    Stopping,
+    Stopped,
+}
+
+pub const REASON_HALT: &str = "halt";
+pub const REASON_DEADLINE: &str = "deadline";
+pub const REASON_CRASH: &str = "crash";
+pub const REASON_KILLED: &str = "killed";
+pub const REASON_RESTART: &str = "runner_restart";
+
+/// The usage of one session: CPU from the guest's cgroup, the duration from the runner's
+/// monotonic clock, the bytes and the names from the proxy's last counters.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+pub struct Usage {
+    pub cpu_usec: u64,
+    pub duration_ms: u64,
+    pub egress_bytes: u64,
+    pub ingress_bytes: u64,
+    /// The hostnames the guest's proxy counted, as its last counters gave them (ADR-0009):
+    /// for the broker's private audit. Here and in the record alone: never logged.
+    #[serde(default)]
+    pub names: BTreeMap<String, NameCounts>,
+    /// Per-capability `{granted, refused}` counters returned by the capability service on
+    /// `clear(slot)` (`R-9`, `R-11`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub caps: BTreeMap<String, CapCounts>,
+}
+
+/// One hostname's counts, as the proxy gives them: its grants, and its refusals by word.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+pub struct NameCounts {
+    #[serde(default)]
+    pub granted: u64,
+    #[serde(default)]
+    pub refused: BTreeMap<String, u64>,
+}
+
+/// One capability's counts, as the capability service returns them on `clear(slot)`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+pub struct CapCounts {
+    #[serde(default)]
+    pub granted: u64,
+    #[serde(default)]
+    pub refused: BTreeMap<String, u64>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct LastEnd {
+    pub reason: String,
+    pub at_ms: i64,
+    pub usage: Usage,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Meta {
+    pub id: String,
+    pub state: State,
+    pub vcpus: u32,
+    pub mem_mib: u32,
+    pub disk_size_bytes: u64,
+    /// When the sandbox's first session started: no deadline may be further than
+    /// `max_lifetime_secs` from it.
+    pub session_start_ms: i64,
+    /// When the current (or last) session started.
+    #[serde(default)]
+    pub started_ms: Option<i64>,
+    #[serde(default)]
+    pub deadline_ms: Option<i64>,
+    #[serde(default)]
+    pub boot_ms: Option<u64>,
+    /// The workspace's outcome at the last boot: `rw`, `ro` or `none`.
+    #[serde(default)]
+    pub work: Option<String>,
+    #[serde(default)]
+    pub last_end: Option<LastEnd>,
+    /// The last CPU reading of the running session, every 5 s: what a restart has left.
+    #[serde(default)]
+    pub last_cpu_usec: Option<u64>,
+    /// The slot the guest holds while it starts or runs (and while a process of it that
+    /// survived SIGKILL holds it): what a restart keeps taken for a stale process whose uid
+    /// `/proc` will not show. The record's alone: never in the API's guest object.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<u16>,
+}
+
+/// The API's guest object: the record and what the disk holds.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct GuestView {
+    #[serde(flatten)]
+    pub meta: Meta,
+    pub disk_used_bytes: u64,
+}
+
+/// Now, as milliseconds since the Unix epoch.
+pub fn now_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+impl Meta {
+    pub fn new(id: &str, vcpus: u32, mem_mib: u32, disk_size_bytes: u64) -> Meta {
+        Meta {
+            id: id.to_string(),
+            state: State::Stopped,
+            vcpus,
+            mem_mib,
+            disk_size_bytes,
+            session_start_ms: now_ms(),
+            started_ms: None,
+            deadline_ms: None,
+            boot_ms: None,
+            work: None,
+            last_end: None,
+            last_cpu_usec: None,
+            slot: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_guest_object_is_as_docs_runner_md_writes_it() {
+        let text = r#"{"id":"v-12","state":"running","vcpus":1,"mem_mib":1024,"disk_size_bytes":4294967296,"session_start_ms":1764417600000,"started_ms":1764417600000,"deadline_ms":1764419400000,"boot_ms":1060,"work":"rw","last_end":{"reason":"halt","at_ms":1764417000000,"usage":{"cpu_usec":3260000,"duration_ms":600000,"egress_bytes":1200,"ingress_bytes":88000}}}"#;
+        let meta: Meta = serde_json::from_str(text).unwrap();
+        assert_eq!(meta.state, State::Running);
+        let v: serde_json::Value = serde_json::to_value(&meta).unwrap();
+        assert_eq!(v["last_end"]["usage"]["cpu_usec"], 3260000);
+        assert_eq!(v["last_end"]["usage"]["names"], serde_json::json!({}), "a record from before the names reads with none");
+        assert_eq!(v["state"], "running");
+        let meta2 = Meta::new("v-1", 1, 1024, 1 << 30);
+        let v2 = serde_json::to_value(&meta2).unwrap();
+        assert_eq!(v2["last_end"], serde_json::Value::Null);
+        assert_eq!(v2["state"], "stopped");
+        assert_eq!(v2["deadline_ms"], serde_json::Value::Null);
+    }
+}

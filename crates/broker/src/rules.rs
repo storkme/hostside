@@ -1,0 +1,1345 @@
+//! The rules that need no I/O: ID shapes, what create may and may not carry,
+//! which way the network may move, the secret-shape check, and the paths a
+//! client sends as the guest's.
+
+use crate::config::{AgentCfg, Config, Profile, Switch};
+use crate::error::{cap, BrokerError};
+use axum::http::StatusCode;
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
+
+pub fn valid_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// The one client tag allowed besides the forced `owner`.
+pub fn valid_task(s: &str) -> bool {
+    (1..=32).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Printable ASCII, as the spec requires of `cwd` and `path`.
+pub fn printable(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 4096 && s.bytes().all(|b| (0x20..0x7f).contains(&b))
+}
+
+/// The sandbox's directory in the guest's workspace (`/v1`'s `cwd`).
+pub const SANDBOX_CWD: &str = "/work/sandbox";
+/// The workspace's root, as a `/vercel` path used to be the image's.
+pub const WORK: &str = "/work";
+
+/// A path a client sends, in the guest's terms. The assistant's client sends the
+/// image's old paths literally (`/vercel`, `/vercel/sandbox`: assistant-phase1),
+/// so `/vercel/sandbox` is `/work/sandbox` and `/vercel` is `/work`; nothing
+/// else moves. A path that merely starts with the word (`/vercelx`) is left.
+pub fn guest_path(p: &str) -> String {
+    if p == "/vercel" {
+        return WORK.to_string();
+    }
+    if let Some(rest) = p.strip_prefix("/vercel/sandbox") {
+        return format!("{SANDBOX_CWD}{rest}");
+    }
+    if let Some(rest) = p.strip_prefix("/vercel/") {
+        return format!("{WORK}/{rest}");
+    }
+    p.to_string()
+}
+
+/// A `path` under a `cwd` (the sandbox's own when none is given), both as
+/// the client sent them, as one absolute path in the guest's terms. An
+/// absolute `path` stands alone.
+pub fn resolve_path(cwd: Option<&str>, path: &str) -> String {
+    if path.starts_with('/') {
+        return guest_path(path);
+    }
+    let base = guest_path(cwd.unwrap_or(SANDBOX_CWD));
+    format!("{}/{}", base.trim_end_matches('/'), path)
+}
+
+/// A create request after the rules: what the broker sends the runner and
+/// the agent, and what it remembers. The runner's body is built from it.
+#[derive(Debug)]
+pub struct CreatePlan {
+    pub profile_name: String,
+    pub profile: Profile,
+    pub persistent: bool,
+    pub vcpus: i64,
+    pub timeout_ms: u64,
+    /// The kept workspace's lifetime after a stop, in ms (persistent only).
+    pub snapshot_expiry_ms: u64,
+    pub mem_mb: i64,
+    pub disk_mb: i64,
+    pub task: Option<String>,
+    /// The create's `env`, under every command's.
+    pub env: BTreeMap<String, String>,
+    /// `source.git`: a public clone the broker makes in the guest.
+    pub source_git: Option<GitSource>,
+    /// `source: {"from": "<name>"}`: start from that sandbox's kept workspace.
+    pub source_from: Option<String>,
+    /// Active capability grant names (`R-10`).
+    pub grants: Vec<String>,
+    /// Named grant set selected (or defaulted) on create, for `source.from` `own-profiles` checks.
+    pub grant_set: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GitSource {
+    pub url: String,
+    pub depth: u64,
+    pub revision: Option<String>,
+}
+
+impl GitSource {
+    /// `git clone --depth <depth> --no-recurse-submodules [--branch <rev>] -- <url> <dir>`.
+    pub fn argv(&self, dir: &str) -> Vec<String> {
+        let mut argv = vec![
+            "git".to_string(),
+            "clone".to_string(),
+            "--depth".to_string(),
+            self.depth.to_string(),
+            "--no-recurse-submodules".to_string(),
+        ];
+        if let Some(r) = &self.revision {
+            argv.push("--branch".to_string());
+            argv.push(r.clone());
+        }
+        argv.push("--".to_string());
+        argv.push(self.url.clone());
+        argv.push(dir.to_string());
+        argv
+    }
+}
+
+/// A command request after the rules, as the agent's `exec` takes it.
+#[derive(Debug, Clone)]
+pub struct CommandPlan {
+    pub argv: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    /// The names in `env` whose value was secret-shaped and let through
+    /// because the agent lists them in `secret_env_allow`. Names only.
+    pub secret_env_used: Vec<String>,
+    /// The cwd in the guest's terms; `None` is the agent's default (`/work`).
+    pub cwd: Option<String>,
+    pub sudo: bool,
+    /// Kept as the command's `timeout_at`.
+    pub timeout_ms: Option<u64>,
+    pub detach: bool,
+}
+
+const CREATE_FIELDS: &[&str] = &[
+    "task",
+    "profile",
+    "persistent",
+    "vcpus",
+    "mem_mb",
+    "disk_mb",
+    "timeout_ms",
+    "snapshot_expiry_ms",
+    "env",
+    "source",
+    "grants",
+    "grant_set",
+];
+const COMMAND_FIELDS: &[&str] = &[
+    "command",
+    "args",
+    "cwd",
+    "env",
+    "sudo",
+    "timeout_ms",
+    "detach",
+];
+
+fn only(body: &Map<String, Value>, fields: &[&str]) -> Result<(), BrokerError> {
+    match body.keys().find(|k| !fields.contains(&k.as_str())) {
+        Some(k) => Err(BrokerError::refused(format!("unknown field {k}"))),
+        None => Ok(()),
+    }
+}
+
+fn opt_str<'a>(m: &'a Map<String, Value>, k: &str) -> Result<Option<&'a str>, BrokerError> {
+    match m.get(k) {
+        None => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(_) => Err(BrokerError::bad(format!("{k} must be a string"))),
+    }
+}
+
+fn opt_bool(m: &Map<String, Value>, k: &str) -> Result<Option<bool>, BrokerError> {
+    match m.get(k) {
+        None => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(BrokerError::bad(format!("{k} must be a boolean"))),
+    }
+}
+
+/// A positive integer, clamped to `max` (clamping only ever narrows).
+fn opt_clamped(m: &Map<String, Value>, k: &str, max: u64) -> Result<Option<u64>, BrokerError> {
+    match m.get(k) {
+        None => Ok(None),
+        Some(v) => match v.as_u64().filter(|n| *n > 0) {
+            Some(n) => Ok(Some(n.min(max))),
+            None => Err(BrokerError::bad(format!("{k} must be a positive integer"))),
+        },
+    }
+}
+
+/// An object of strings, each passed through the secret check, except the
+/// values of the names in `exempt` (a command's `secret_env_allow`; a create
+/// passes none). The second answer is the exempt names whose value was
+/// secret-shaped and so let through, for the audit: names only.
+fn env_map(
+    v: &Value,
+    secrets: &Secrets,
+    exempt: &[String],
+) -> Result<(BTreeMap<String, String>, Vec<String>), BrokerError> {
+    let Value::Object(env) = v else {
+        return Err(BrokerError::bad("env must be an object of strings"));
+    };
+    let mut out = BTreeMap::new();
+    let mut used = Vec::new();
+    for (k, v) in env {
+        let s = v
+            .as_str()
+            .ok_or_else(|| BrokerError::bad("env values must be strings"))?;
+        if k.is_empty() || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return Err(BrokerError::bad("env names must match ^[A-Za-z0-9_]+$"));
+        }
+        if let Err(e) = secrets.check(s.as_bytes(), "env") {
+            if !exempt.contains(k) {
+                return Err(e);
+            }
+            used.push(k.clone());
+        }
+        out.insert(k.clone(), s.to_string());
+    }
+    Ok((out, used))
+}
+
+pub fn plan_create(
+    cfg: &Config,
+    agent: &str,
+    secrets: &Secrets,
+    m: &Map<String, Value>,
+) -> Result<CreatePlan, BrokerError> {
+    let a = &cfg.agents[agent];
+    only(m, CREATE_FIELDS)?;
+    let task = opt_str(m, "task")?.map(String::from);
+    if task.as_deref().is_some_and(|t| !valid_task(t)) {
+        return Err(BrokerError::refused("task must match ^[a-z0-9-]{1,32}$"));
+    }
+    let profile_name = opt_str(m, "profile")?.unwrap_or("deny-all").to_string();
+    let profile = a
+        .profile(&profile_name)
+        .ok_or_else(|| unknown_profile(&profile_name))?;
+    let persistent = opt_bool(m, "persistent")?.unwrap_or(false);
+    if persistent && !a.persistent_allowed {
+        return Err(BrokerError::refused(
+            "persistence is not allowed for this agent",
+        ));
+    }
+    let max_vcpus = cfg.group(agent).max_vcpus as u64;
+    let vcpus = opt_clamped(m, "vcpus", max_vcpus)?.unwrap_or(1) as i64;
+    let timeout = opt_clamped(m, "timeout_ms", a.timeout_max_ms)?
+        .unwrap_or_else(|| a.timeout_default_ms.unwrap_or_else(|| a.timeout_max_ms.min(300_000)));
+    // Sizes are refused over the cap, never clamped (SPEC.md, *Limits*).
+    let mem_mb = opt_pos(m, "mem_mb")?.unwrap_or(a.mem_mb_default);
+    if mem_mb > a.mem_mb_max {
+        return Err(BrokerError::quota_cap(
+            format!("{mem_mb} MiB of memory is over {agent}'s mem_mb_max ({})", a.mem_mb_max),
+            cap::MEM,
+            None,
+        ));
+    }
+    let disk_mb = opt_pos(m, "disk_mb")?.unwrap_or(a.disk_mb_default);
+    if disk_mb > a.disk_mb_max {
+        return Err(BrokerError::quota_cap(
+            format!("{disk_mb} MiB of disk is over {agent}'s disk_mb_max ({})", a.disk_mb_max),
+            cap::DISK,
+            None,
+        ));
+    }
+    let snapshot_expiry_ms = if persistent {
+        if m.contains_key("env") {
+            return Err(BrokerError::refused(
+                "env is refused on persistent sandboxes",
+            ));
+        }
+        let max = cfg.limits.snapshot_expiration_max_ms;
+        // A max of 0 disables the expiry: an omitted `snapshot_expiry_ms`
+        // stores none, and one that asks is kept as asked (nothing to clamp
+        // to) — the i64 column is the only ceiling, so a silly large ask is
+        // clamped to it rather than wrapping negative in the table.
+        opt_clamped(m, "snapshot_expiry_ms", if max == 0 { i64::MAX as u64 } else { max })?.unwrap_or(max)
+    } else {
+        if m.contains_key("snapshot_expiry_ms") {
+            return Err(BrokerError::refused(
+                "snapshot_expiry_ms needs persistent: true",
+            ));
+        }
+        0
+    };
+    let env = match m.get("env") {
+        None => BTreeMap::new(),
+        Some(env) => env_map(env, secrets, &[])?.0,
+    };
+    let (source_git, source_from) = match m.get("source") {
+        None => (None, None),
+        Some(Value::Object(s)) if s.len() == 1 => match s.iter().next() {
+            Some((k, Value::Object(g))) if k == "git" => {
+                (Some(git_source(g, &profile_name, &profile)?), None)
+            }
+            Some((k, Value::String(n))) if k == "from" && valid_id(n) => (None, Some(n.clone())),
+            _ => {
+                return Err(BrokerError::refused(
+                    "source is {\"git\": {…}} or {\"from\": \"<sandbox>\"}",
+                ))
+            }
+        },
+        Some(_) => {
+            return Err(BrokerError::refused(
+                "source is {\"git\": {…}} or {\"from\": \"<sandbox>\"}",
+            ))
+        }
+    };
+    let (grants, grant_set) = match parse_grant_selection(a, m)? {
+        Some((g, gs)) => (g, gs),
+        None => (a.default_grants(), a.default_grant_set.clone()),
+    };
+    Ok(CreatePlan {
+        profile_name,
+        profile,
+        persistent,
+        vcpus,
+        timeout_ms: timeout,
+        snapshot_expiry_ms,
+        mem_mb,
+        disk_mb,
+        task,
+        env,
+        source_git,
+        source_from,
+        grants,
+        grant_set,
+    })
+}
+
+/// A positive integer (`mem_mb`, `disk_mb`): refused over the cap by the caller.
+fn opt_pos(m: &Map<String, Value>, k: &str) -> Result<Option<i64>, BrokerError> {
+    match m.get(k) {
+        None => Ok(None),
+        Some(v) => v
+            .as_i64()
+            .filter(|n| *n > 0)
+            .map(Some)
+            .ok_or_else(|| BrokerError::bad(format!("{k} must be a positive integer"))),
+    }
+}
+
+/// A public repo only: https, no credentials anywhere, and from a host the
+/// create profile allows. The guest clones it through its proxy under that
+/// profile, which would refuse another host too; this check refuses it
+/// before a guest is booted, and says why.
+fn git_source(
+    g: &Map<String, Value>,
+    profile_name: &str,
+    profile: &Profile,
+) -> Result<GitSource, BrokerError> {
+    if g.keys()
+        .any(|k| !["url", "depth", "revision"].contains(&k.as_str()))
+    {
+        return Err(BrokerError::refused(
+            "source.git takes url, depth and revision only; no credentials",
+        ));
+    }
+    let url = opt_str(g, "url")?.ok_or_else(|| BrokerError::bad("source.git.url is required"))?;
+    let rest = url.strip_prefix("https://").unwrap_or("");
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') || !printable(url) || url.contains(' ') {
+        return Err(BrokerError::refused(
+            "source.git.url must be a public https URL without credentials",
+        ));
+    }
+    let host = git_host(authority).ok_or_else(|| {
+        BrokerError::refused(
+            "source.git.url must name its host plainly: a DNS name, with no port, IP literal, \
+             percent-encoding or trailing dot",
+        )
+    })?;
+    if !host_allowed(profile, &host) {
+        return Err(BrokerError::refused(format!(
+            "a git source must come from a host the create profile allows; \
+             profile {profile_name} doesn't allow {host}"
+        )));
+    }
+    let depth = match g.get("depth") {
+        None => 1,
+        Some(d) => d
+            .as_u64()
+            .filter(|d| *d > 0)
+            .ok_or_else(|| BrokerError::bad("source.git.depth must be a positive integer"))?,
+    };
+    let revision = match opt_str(g, "revision")? {
+        None => None,
+        Some(r) => {
+            let ok = (1..=200).contains(&r.len())
+                && r.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b));
+            if !ok {
+                return Err(BrokerError::bad(
+                    "source.git.revision must match ^[A-Za-z0-9._/-]{1,200}$",
+                ));
+            }
+            Some(r.to_string())
+        }
+    };
+    Ok(GitSource { url: url.to_string(), depth, revision })
+}
+
+/// The host of a git URL's authority, lowercased, if nothing about it is
+/// ambiguous: only DNS-name characters, non-empty labels, and no port, IPv6
+/// brackets, percent-encoding, backslash or trailing dot (which URL parsers,
+/// git and the guest's proxy might each read differently).
+fn git_host(authority: &str) -> Option<String> {
+    let host = authority.to_ascii_lowercase();
+    let ok = host
+        .split('.')
+        .all(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+    ok.then_some(host)
+}
+
+/// Does the profile let the VM reach `host` (lowercase)? `deny-all` allows no
+/// host and `allow-all` any. An allowlist matches exactly; an entry `*.d` is
+/// read as a suffix match, any host ending in `.d` (so not `d` itself). Any
+/// other `*` in an entry matches nothing here, since a host never holds one.
+fn host_allowed(profile: &Profile, host: &str) -> bool {
+    match profile {
+        Profile::DenyAll => false,
+        Profile::AllowAll => true,
+        Profile::Allow(list) => list.iter().any(|d| match d.strip_prefix("*.") {
+            Some(suffix) => host
+                .strip_suffix(suffix)
+                .is_some_and(|sub| sub.len() > 1 && sub.ends_with('.')),
+            None => d == host,
+        }),
+    }
+}
+
+pub fn plan_command(a: &AgentCfg, secrets: &Secrets, m: &Map<String, Value>) -> Result<CommandPlan, BrokerError> {
+    only(m, COMMAND_FIELDS)?;
+    let command = opt_str(m, "command")?
+        .filter(|c| !c.is_empty())
+        .ok_or_else(|| BrokerError::bad("command is required"))?;
+    secrets.check(command.as_bytes(), "command")?;
+    let args = match m.get("args") {
+        None => vec![],
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|x| {
+                x.as_str()
+                    .map(String::from)
+                    .ok_or_else(|| BrokerError::bad("args must be strings"))
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(_) => return Err(BrokerError::bad("args must be an array of strings")),
+    };
+    for arg in &args {
+        secrets.check(arg.as_bytes(), "args")?;
+    }
+    let detach = opt_bool(m, "detach")?.unwrap_or(false);
+    let mut argv = vec![command.to_string()];
+    argv.extend(args);
+    let cwd = match opt_str(m, "cwd")? {
+        None => None,
+        Some(cwd) if !printable(cwd) => {
+            return Err(BrokerError::bad("cwd must be printable ASCII"))
+        }
+        Some(cwd) => {
+            let p = guest_path(cwd);
+            if !p.starts_with('/') {
+                return Err(BrokerError::bad("cwd must be an absolute path"));
+            }
+            Some(p)
+        }
+    };
+    let mut secret_env_used = Vec::new();
+    let env = match m.get("env") {
+        None => BTreeMap::new(),
+        Some(env) => {
+            let (env, used) = env_map(env, secrets, &a.secret_env_allow)?;
+            secret_env_used = used;
+            env
+        }
+    };
+    let sudo = opt_bool(m, "sudo")?.unwrap_or(false);
+    let timeout_ms = opt_clamped(m, "timeout_ms", a.timeout_max_ms)?;
+    Ok(CommandPlan { argv, env, secret_env_used, cwd, sudo, timeout_ms, detach })
+}
+
+pub fn unknown_profile(name: &str) -> BrokerError {
+    BrokerError::new(
+        StatusCode::BAD_REQUEST,
+        "broker_unknown_profile",
+        format!("no profile {name:?} for this agent"),
+    )
+}
+
+fn widen_err(msg: impl Into<String>) -> BrokerError {
+    BrokerError::new(StatusCode::FORBIDDEN, "broker_widen", msg)
+}
+
+pub type GrantSelection = (Vec<String>, Option<String>);
+
+/// Parses `"grants"` or `"grant_set"` from a request body (`R-10`, `H-12`).
+/// Returns `Ok(None)` if neither field is present.
+pub fn parse_grant_selection(
+    a: &AgentCfg,
+    m: &Map<String, Value>,
+) -> Result<Option<GrantSelection>, BrokerError> {
+    match (m.get("grants"), m.get("grant_set")) {
+        (None, None) => Ok(None),
+        (Some(_), Some(_)) => Err(BrokerError::bad("cannot combine grants with grant_set")),
+        (Some(v), None) => {
+            let Value::Array(arr) = v else {
+                return Err(BrokerError::bad(
+                    "grants must be an array of capability names (strings)",
+                ));
+            };
+            let mut set = BTreeSet::new();
+            for item in arr {
+                let s = item.as_str().ok_or_else(|| {
+                    BrokerError::bad("grants must be an array of capability names (strings)")
+                })?;
+                if !a.grants.contains_key(s) {
+                    return Err(widen_err(format!(
+                        "capability grant {s:?} is not configured for this agent"
+                    )));
+                }
+                set.insert(s.to_string());
+            }
+            Ok(Some((set.into_iter().collect(), None)))
+        }
+        (None, Some(v)) => {
+            let Some(name) = v.as_str() else {
+                return Err(BrokerError::bad("grant_set must be a string"));
+            };
+            let Some(list) = a.grant_sets.get(name) else {
+                return Err(widen_err(format!(
+                    "grant_set {name:?} is not configured for this agent"
+                )));
+            };
+            let sorted: Vec<String> = list.iter().cloned().collect::<BTreeSet<_>>().into_iter().collect();
+            Ok(Some((sorted, Some(name.to_string()))))
+        }
+    }
+}
+
+/// Validates and normalizes a grant change from `cur` to `next` under `a.switch` (`R-10`, `H-12`).
+pub fn check_grant_switch(
+    a: &AgentCfg,
+    cur: &[String],
+    next: &[String],
+    next_set: Option<&str>,
+) -> Result<Vec<String>, BrokerError> {
+    check_grant_switch_revoked(a, cur, next, next_set, false)
+}
+
+/// Like [`check_grant_switch`], enforcing tighten-only when `revoked` is set (`F-7`).
+pub fn check_grant_switch_revoked(
+    a: &AgentCfg,
+    cur: &[String],
+    next: &[String],
+    next_set: Option<&str>,
+    revoked: bool,
+) -> Result<Vec<String>, BrokerError> {
+    let cur_set: BTreeSet<&str> = cur
+        .iter()
+        .map(String::as_str)
+        .filter(|n| a.grants.contains_key(*n))
+        .collect();
+    let mut next_set_names = BTreeSet::new();
+    for n in next {
+        if !a.grants.contains_key(n) {
+            return Err(widen_err(format!(
+                "capability grant {n:?} is not configured for this agent"
+            )));
+        }
+        next_set_names.insert(n.as_str());
+    }
+    let ok = match (revoked, a.switch) {
+        (true, _) | (false, Switch::TightenOnly) => next_set_names.is_subset(&cur_set),
+        (false, Switch::OwnProfiles) => {
+            next_set_names.is_empty()
+                || next_set_names.is_subset(&cur_set)
+                || next_set.is_some_and(|s| a.grant_sets.contains_key(s))
+        }
+    };
+    if !ok {
+        return Err(widen_err(
+            "this agent may not widen capability grants on this sandbox",
+        ));
+    }
+    Ok(next_set_names.into_iter().map(String::from).collect())
+}
+
+/// Validates that `next` only preserves or narrows `cur` (used on `resume`, `H-12`).
+pub fn check_grant_narrow_only(
+    a: &AgentCfg,
+    cur: &[String],
+    next: &[String],
+) -> Result<Vec<String>, BrokerError> {
+    let cur_set: BTreeSet<&str> = cur
+        .iter()
+        .map(String::as_str)
+        .filter(|n| a.grants.contains_key(*n))
+        .collect();
+    let mut next_set_names = BTreeSet::new();
+    for n in next {
+        if !a.grants.contains_key(n) {
+            return Err(widen_err(format!(
+                "capability grant {n:?} is not configured for this agent"
+            )));
+        }
+        next_set_names.insert(n.as_str());
+    }
+    if !next_set_names.is_subset(&cur_set) {
+        return Err(widen_err(
+            "resume may not widen capability grants past stored grants",
+        ));
+    }
+    Ok(next_set_names.into_iter().map(String::from).collect())
+}
+
+/// May a sandbox under profile `cur` move to profile `new`, under this agent's
+/// switch rule? Returns the new profile.
+pub fn check_switch(a: &AgentCfg, cur: &str, new: &str) -> Result<Profile, BrokerError> {
+    check_profile_switch(a, cur, new, false)
+}
+
+/// Like [`check_switch`], enforcing tighten-only when `revoked` is set (`F-7`).
+pub fn check_profile_switch(
+    a: &AgentCfg,
+    cur: &str,
+    new: &str,
+    revoked: bool,
+) -> Result<Profile, BrokerError> {
+    let next = a.profile(new).ok_or_else(|| unknown_profile(new))?;
+    let ok = match (revoked, a.switch) {
+        // A current profile since removed from config counts as deny-all.
+        (true, _) | (false, Switch::TightenOnly) => {
+            next.subset_of(&a.profile(cur).unwrap_or(Profile::DenyAll))
+        }
+        (false, Switch::OwnProfiles) => {
+            next == Profile::DenyAll || (next != Profile::AllowAll && new != "allow-all")
+        }
+    };
+    match ok {
+        true => Ok(next),
+        false => Err(BrokerError::new(
+            StatusCode::FORBIDDEN,
+            "broker_widen",
+            format!("this agent may not move from profile {cur} to {new}"),
+        )),
+    }
+}
+
+/// The tested list of secret shapes (the assistant's client keeps the same list), full shapes
+/// with real lengths and alphabets, plus the shape of the broker tokens of the
+/// TCP days (`BROKER_TOKEN_SHAPE`). ASCII word boundaries, as in JavaScript.
+const SHAPES: &[&str] = &[
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----",
+    r"\bglsa_[A-Za-z0-9]{16,}_[0-9a-f]{8}\b",
+    r"\beyJrIjoi[A-Za-z0-9+/=]{20,}",
+    r"\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,})",
+    r"\bsk-(?:or-v1-|ant-|proj-)?[A-Za-z0-9_-]{32,}",
+    r"\btskey-[A-Za-z0-9-]{20,}",
+    r"\bxox[abposr]-[A-Za-z0-9-]{10,}",
+    r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b",
+    r"\btk_[a-z0-9]{29}\b",
+    r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}",
+    r"\bBearer\s+[A-Za-z0-9._~+/-]{24,}=*",
+    r"(?i)\b[a-z][a-z0-9+.-]*://[^\s/:@]+:[^\s/@]{3,}@",
+    r"\bhttps?://[0-9a-f]{32}@",
+    BROKER_TOKEN_SHAPE,
+];
+
+/// The bearer tokens the bot's agents held while they reached the broker over
+/// TCP: `sbk_` and 32 random bytes in base64url. None is made or accepted any
+/// more (every listener is a unix socket), but the bot's host may still hold
+/// its old two, and no ordinary text has this shape, so env, args and uploads
+/// are still refused one.
+const BROKER_TOKEN_SHAPE: &str = r"\bsbk_[A-Za-z0-9_-]{43}";
+
+/// A known value shorter than this is ignored, as in the assistant's client.
+/// The secret-shape check. It refuses; it never strips.
+pub struct Secrets(regex::bytes::Regex);
+
+impl Secrets {
+    pub fn new(extra: &[String]) -> Result<Secrets, String> {
+        let mut pats: Vec<String> = SHAPES.iter().map(|s| s.to_string()).collect();
+        pats.extend(extra.iter().cloned());
+        let re = format!("(?-u)(?:{})", pats.join(")|(?:"));
+        // The error text would quote the pattern; don't pass it on.
+        regex::bytes::Regex::new(&re)
+            .map(Secrets)
+            .map_err(|_| "secret_patterns_extra: invalid regex".into())
+    }
+
+    pub fn check(&self, hay: &[u8], what: &str) -> Result<(), BrokerError> {
+        if self.0.is_match(hay) {
+            return Err(BrokerError::new(
+                StatusCode::FORBIDDEN,
+                "broker_secret",
+                format!("{what} contains a known secret shape; refused (nothing was stripped)"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Scan a tar.gz upload without holding it unpacked: 1 MiB windows with an
+    /// overlap, so a token split across reads is still seen. Refuses past `cap`
+    /// decompressed bytes, so a gzip bomb is never expanded.
+    pub fn check_targz(&self, gz: &[u8], cap: u64) -> Result<(), BrokerError> {
+        const WIN: usize = 1 << 20;
+        const OVERLAP: usize = 4096;
+        let mut dec = flate2::read::MultiGzDecoder::new(gz);
+        let mut buf = vec![0u8; WIN + OVERLAP];
+        let (mut keep, mut total) = (0usize, 0u64);
+        loop {
+            let n = dec
+                .read(&mut buf[keep..])
+                .map_err(|_| BrokerError::bad("upload is not a valid gzip stream"))?;
+            if n == 0 {
+                return Ok(());
+            }
+            total += n as u64;
+            if total > cap {
+                return Err(BrokerError::too_large(format!(
+                    "upload unpacks to more than {cap} bytes"
+                )));
+            }
+            let end = keep + n;
+            self.check(&buf[..end], "upload")?;
+            keep = end.min(OVERLAP);
+            buf.copy_within(end - keep..end, 0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::io::Write;
+
+    /// Fake credentials are built from pieces so no literal secret shape sits
+    /// in the repo (SPEC.md).
+    fn join(p: &[&str]) -> String {
+        p.concat()
+    }
+
+    const CFG: &str = r#"
+        db_path = ":memory:"
+        [runners.host1]
+        socket = "/run/sb-runner/api.sock"
+        [limits]
+        clone_secs = 120
+        snapshot_expiration_max_ms = 604800000
+        [cap_groups.assistant]
+        [cap_groups.bot]
+        max_running = 2
+        max_vcpus = 1
+        [agents.assistant]
+        cap_group = "assistant"
+        listen = { kind = "unix", path = "/tmp/x/assistant.sock", uid = 1 }
+        persistent_allowed = true
+        max_persistent = 2
+        timeout_max_ms = 600000
+        extend_max_ms = 60000
+        profiles.docs = { allow = ["example.com", "docs.rs"] }
+        profiles.narrow = { allow = ["example.com"] }
+        profiles.wild = { allow = ["*.example.org", "Docs.RS"] }
+        profiles.open = { mode = "allow-all" }
+        [agents.bot]
+        cap_group = "bot"
+        listen = { kind = "unix", path = "/tmp/x/bot.sock", uid = "chatbot" }
+        runner = "host1"
+        switch = "own-profiles"
+        timeout_max_ms = 60000
+        extend_max_ms = 60000
+        profiles.github = { allow = ["github.com"] }
+        profiles.deps-rust = { allow = ["index.crates.io", "static.crates.io"] }
+        profiles.open = { mode = "allow-all" }
+    "#;
+
+    fn cfg() -> Config {
+        Config::parse(CFG).unwrap()
+    }
+    fn secrets() -> Secrets {
+        Secrets::new(&[]).unwrap()
+    }
+    fn plan(agent: &str, body: Value) -> Result<CreatePlan, BrokerError> {
+        plan_create(&cfg(), agent, &secrets(), body.as_object().unwrap())
+    }
+    fn refused(agent: &str, body: Value) -> &'static str {
+        plan(agent, body).unwrap_err().code
+    }
+
+    #[test]
+    fn ids() {
+        assert!(valid_id("sw-assistant-1") && valid_id("c-12") && valid_id("s-3"));
+        for bad in ["", "a/b", "..", "a b", "a%2f", "é", &"x".repeat(129)] {
+            assert!(!valid_id(bad), "{bad:?}");
+        }
+        assert!(valid_task("web") && valid_task("e2e-run-2"));
+        for bad in ["", "Web", "a_b", "a b", &"x".repeat(33)] {
+            assert!(!valid_task(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_paths_a_client_sends() {
+        // The assistant's client sends the image's old paths literally.
+        assert_eq!(guest_path("/vercel/sandbox"), "/work/sandbox");
+        assert_eq!(guest_path("/vercel/sandbox/web"), "/work/sandbox/web");
+        assert_eq!(guest_path("/vercel"), "/work");
+        assert_eq!(guest_path("/vercel/web"), "/work/web");
+        assert_eq!(guest_path("/vercelx"), "/vercelx");
+        assert_eq!(guest_path("/work/notes"), "/work/notes");
+        assert_eq!(guest_path("relative"), "relative");
+        assert_eq!(resolve_path(None, "package.json"), "/work/sandbox/package.json");
+        assert_eq!(resolve_path(None, "/etc/passwd"), "/etc/passwd");
+        assert_eq!(resolve_path(Some("/vercel"), "web/package.json"), "/work/web/package.json");
+        assert_eq!(resolve_path(Some("/vercel/web"), "package.json"), "/work/web/package.json");
+        assert_eq!(resolve_path(Some("/work/web"), "/vercel/sandbox/x"), "/work/sandbox/x");
+    }
+
+    #[test]
+    fn create_forces_and_clamps() {
+        let body = json!({"task": "web", "vcpus": 9, "timeout_ms": 99_999_999, "profile": "docs"});
+        let p = plan("assistant", body).unwrap();
+        assert_eq!((p.task.as_deref(), p.vcpus, p.persistent), (Some("web"), 2, false));
+        assert_eq!(p.timeout_ms, 600_000, "clamped to timeout_max_ms");
+        assert_eq!((p.mem_mb, p.disk_mb), (1024, 2048), "the defaults");
+        assert_eq!(p.profile, cfg().agents["assistant"].profile("docs").unwrap());
+        assert!(p.source_git.is_none() && p.source_from.is_none());
+        let p = plan("assistant", json!({})).unwrap();
+        assert_eq!(p.timeout_ms, 300_000);
+        assert_eq!(p.profile_name, "deny-all");
+        assert_eq!(p.env.len(), 0);
+        let p = plan("bot", json!({"vcpus": 2})).unwrap();
+        assert_eq!(p.vcpus, 1, "the bot group's cap here is 1");
+        let p = plan("assistant", json!({"mem_mb": 512, "disk_mb": 100, "env": {"CI": "1"}})).unwrap();
+        assert_eq!((p.mem_mb, p.disk_mb), (512, 100));
+        assert_eq!(p.env["CI"], "1");
+    }
+
+    #[test]
+    fn timeout_default_override_and_explicit_clamp() {
+        let c = Config::parse(&CFG.replace(
+            "timeout_max_ms = 600000",
+            "timeout_max_ms = 600000\n        timeout_default_ms = 480000",
+        ))
+        .unwrap();
+        let omitted = plan_create(&c, "assistant", &secrets(), json!({}).as_object().unwrap()).unwrap();
+        assert_eq!(omitted.timeout_ms, 480_000, "uses agent timeout_default_ms when omitted");
+
+        let explicit = plan_create(
+            &c,
+            "assistant",
+            &secrets(),
+            json!({"timeout_ms": 120_000}).as_object().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(explicit.timeout_ms, 120_000, "explicit timeout_ms overrides default");
+
+        let clamped = plan_create(
+            &c,
+            "assistant",
+            &secrets(),
+            json!({"timeout_ms": 9_999_999}).as_object().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(clamped.timeout_ms, 600_000, "explicit timeout_ms still clamps to timeout_max_ms");
+    }
+
+    #[test]
+    fn sizes_over_the_cap_are_refused() {
+        for (agent, body, word) in [
+            ("assistant", json!({"mem_mb": 1025}), "mem"),
+            ("assistant", json!({"disk_mb": 4097}), "disk"),
+        ] {
+            let e = plan(agent, body.clone()).unwrap_err();
+            assert_eq!((e.code, e.cap.map(|c| c.0)), ("broker_quota", Some(word)), "{body}");
+        }
+        assert_eq!(refused("assistant", json!({"mem_mb": 0})), "broker_bad_request");
+        assert_eq!(refused("assistant", json!({"disk_mb": "big"})), "broker_bad_request");
+    }
+
+    #[test]
+    fn create_persistence_and_sources() {
+        let p = plan("assistant", json!({"persistent": true, "snapshot_expiry_ms": 99 * 86_400_000u64})).unwrap();
+        assert_eq!(p.snapshot_expiry_ms, 7 * 86_400_000, "clamped to 7 days");
+        // The default max is 0: no expiry at all. An omitted
+        // `snapshot_expiry_ms` stores none; an explicit one is kept as asked.
+        let cfg = Config::parse(&CFG.replace("snapshot_expiration_max_ms = 604800000\n", "")).unwrap();
+        let p = plan_create(&cfg, "assistant", &secrets(), json!({"persistent": true}).as_object().unwrap()).unwrap();
+        assert_eq!(p.snapshot_expiry_ms, 0, "no expiry by default");
+        let p = plan_create(&cfg, "assistant", &secrets(), json!({"persistent": true, "snapshot_expiry_ms": 99 * 86_400_000u64}).as_object().unwrap()).unwrap();
+        assert_eq!(p.snapshot_expiry_ms, 99 * 86_400_000, "an explicit one is not clamped to 0");
+        let git = json!({"profile": "open", "source": {"git": {"url": "https://github.com/o/r", "depth": 3, "revision": "main"}}});
+        let p = plan("assistant", git).unwrap();
+        let g = p.source_git.as_ref().unwrap();
+        assert_eq!((g.url.as_str(), g.depth, g.revision.as_deref()), ("https://github.com/o/r", 3, Some("main")));
+        assert_eq!(
+            g.argv("/work/sandbox"),
+            vec!["git", "clone", "--depth", "3", "--no-recurse-submodules", "--branch", "main", "--", "https://github.com/o/r", "/work/sandbox"]
+        );
+        let p = plan("bot", json!({"profile": "github", "source": {"git": {"url": "https://github.com/o/r"}}})).unwrap();
+        assert_eq!(p.source_git.unwrap().argv("/work/sandbox")[3], "1", "depth 1 by default");
+        let p = plan("assistant", json!({"source": {"from": "sw-assistant-3"}})).unwrap();
+        assert_eq!(p.source_from.as_deref(), Some("sw-assistant-3"));
+        assert!(p.source_git.is_none());
+    }
+
+    #[test]
+    fn git_sources_come_from_a_host_the_profile_allows() {
+        let git =
+            |profile: &str, url: &str| json!({"profile": profile, "source": {"git": {"url": url}}});
+        for (agent, profile, url) in [
+            ("bot", "github", "https://github.com/o/r"),
+            ("bot", "github", "https://GitHub.COM/o/r.git"),
+            ("bot", "github", "https://github.com?x=1"),
+            ("assistant", "open", "https://anything.example/o/r"),
+            ("assistant", "open", "https://192.0.2.7/o/r"),
+            ("assistant", "wild", "https://git.example.org/o/r"),
+            ("assistant", "wild", "https://a.b.example.org/o/r"),
+            ("assistant", "wild", "https://docs.rs/o/r"),
+        ] {
+            let p = plan(agent, git(profile, url));
+            assert!(p.is_ok(), "{agent} {profile} {url}: {p:?}");
+            assert_eq!(p.unwrap().source_git.unwrap().url, url, "sent as given");
+        }
+        for (agent, profile, url) in [
+            ("assistant", "deny-all", "https://github.com/o/r"),
+            ("bot", "deny-all", "https://github.com/o/r"),
+            ("bot", "github", "https://gist.github.com/o/r"),
+            ("bot", "github", "https://github.com.evil.example/o/r"),
+            ("bot", "github", "https://gitlab.com/o/r"),
+            ("assistant", "narrow", "https://docs.rs/o/r"),
+            ("assistant", "wild", "https://example.org/o/r"),
+            ("assistant", "wild", "https://badexample.org/o/r"),
+            ("bot", "github", "https://github.com:443/o/r"),
+            ("bot", "github", "https://github.com./o/r"),
+            ("bot", "github", "https://github..com/o/r"),
+            ("bot", "github", "https://github%2ecom/o/r"),
+            ("bot", "github", "https://github.com\\.evil.example/o/r"),
+            ("assistant", "open", "https://[::1]/o/r"),
+            ("assistant", "open", "https://host:8080/o/r"),
+            ("assistant", "open", "https://under_score.example/o/r"),
+        ] {
+            let e = plan(agent, git(profile, url)).unwrap_err();
+            assert_eq!(e.code, "broker_refused", "{agent} {profile} {url}");
+        }
+        let e = plan("bot", git("github", "https://gitlab.com/o/r")).unwrap_err();
+        assert_eq!(
+            e.message,
+            "a git source must come from a host the create profile allows; \
+             profile github doesn't allow gitlab.com"
+        );
+    }
+
+    #[test]
+    fn create_refusals() {
+        let ghp = join(&["gh", "p_", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"]);
+        let cases = [
+            ("assistant", json!({"tags": {"owner": "bot"}}), "broker_refused"),
+            ("assistant", json!({"networkPolicy": {"mode": "deny-all"}}), "broker_refused"),
+            ("assistant", json!({"ports": [3000]}), "broker_refused"),
+            ("assistant", json!({"name": "mine"}), "broker_refused"),
+            ("assistant", json!({"task": "Not OK"}), "broker_refused"),
+            ("assistant", json!({"runner": "elsewhere"}), "broker_refused"),
+            ("bot", json!({"persistent": true}), "broker_refused"),
+            ("assistant", json!({"persistent": true, "env": {"A": "b"}}), "broker_refused"),
+            ("assistant", json!({"snapshot_expiry_ms": 1000}), "broker_refused"),
+            ("assistant", json!({"source": {"tarball": {"url": "https://x/y.tgz"}}}), "broker_refused"),
+            ("assistant", json!({"source": {"git": {"url": "https://u:p@github.com/x/y"}}}), "broker_refused"),
+            ("assistant", json!({"source": {"git": {"url": "https://github.com/x/y", "password": "p"}}}), "broker_refused"),
+            ("assistant", json!({"source": {"git": {"url": "git@github.com:x/y"}}}), "broker_refused"),
+            ("assistant", json!({"source": {"from": "x", "git": {}}}), "broker_refused"),
+            ("assistant", json!({"profile": "nope"}), "broker_unknown_profile"),
+            ("bot", json!({"profile": "docs"}), "broker_unknown_profile"),
+            ("assistant", json!({"env": {"K": ghp}}), "broker_secret"),
+            ("assistant", json!({"vcpus": 0}), "broker_bad_request"),
+            ("assistant", json!({"timeout_ms": "soon"}), "broker_bad_request"),
+            ("assistant", json!({"env": {"A B": "x"}}), "broker_bad_request"),
+        ];
+        for (agent, body, code) in cases {
+            assert_eq!(refused(agent, body.clone()), code, "{body}");
+        }
+    }
+
+    #[test]
+    fn commands() {
+        let c = cfg();
+        let a = &c.agents["assistant"];
+        let m = |v: Value| v.as_object().unwrap().clone();
+        let p = plan_command(a, &secrets(), &m(json!({"command": "npm", "args": ["ci"], "timeout_ms": 9_999_999}))).unwrap();
+        assert_eq!(p.argv, vec!["npm", "ci"]);
+        assert!(p.cwd.is_none() && !p.sudo && !p.detach && p.env.is_empty());
+        assert_eq!(p.timeout_ms, Some(600_000), "clamped to timeout_max_ms");
+        let p = plan_command(a, &secrets(), &m(json!({"command": "sleep", "args": ["9"], "detach": true, "cwd": "/vercel", "sudo": true, "env": {"A": "b"}}))).unwrap();
+        assert_eq!(p.cwd.as_deref(), Some("/work"), "/vercel is the workspace now");
+        assert!(p.detach && p.sudo);
+        assert_eq!(p.env["A"], "b");
+        assert_eq!(p.timeout_ms, None);
+        let bearer = join(&["Authorization: Bea", "rer ", "abcdefghijklmnopqrstuvwxyz0123"]);
+        for (body, code) in [
+            (json!({"args": ["x"]}), "broker_bad_request"),
+            (json!({"command": "x", "wait": true}), "broker_refused"),
+            (json!({"command": "x", "cwd": "/a\tb"}), "broker_bad_request"),
+            (json!({"command": "x", "cwd": "relative"}), "broker_bad_request"),
+            (json!({"command": "curl", "args": ["-H", bearer]}), "broker_secret"),
+            (json!({"command": "x", "args": [1]}), "broker_bad_request"),
+            // The in-guest user split was withdrawn (proposal 0004, H-14): no `user` field.
+            (json!({"command": "x", "user": "daemon"}), "broker_refused"),
+        ] {
+            assert_eq!(plan_command(a, &secrets(), &m(body.clone())).unwrap_err().code, code, "{body}");
+        }
+    }
+
+    /// The same cases as the assistant's client tests, built the same way.
+    fn shaped() -> Vec<String> {
+        vec![
+            join(&["-----BEGIN OPENSSH ", "PRIVATE KEY-----\nb3BlbnNzaGE9\n-----END OPENSSH PRIVATE KEY-----"]),
+            join(&["gl", "sa_", "Ab3dEf6hIj9kLm2nOp5qRs8tUv1wXy4z", "_", "0a1b2c3d"]),
+            join(&["gh", "p_", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"]),
+            join(&["github", "_pat_", "11ABCDEFG0123456789_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOP"]),
+            join(&["sk", "-or-v1-", &"0123456789abcdef".repeat(4)]),
+            join(&["tsk", "ey-", "kABCDEF1CNTRL-abcdefghijklmnop"]),
+            join(&["xo", "xb-", "1234567890-abcdefghij"]),
+            join(&["AK", "IA", "IOSFODNN7EXAMPLE"]),
+            join(&["t", "k_", "abcdefghijklmnopqrstuvwxyz012"]),
+            join(&["ey", "JhbGciOiJIUzI1NiJ9", ".", "ey", "JzdWIiOiIxMjM0NTYifQ", ".", "SflKxwRJSMeKKF2QT4fw"]),
+            join(&["Authorization: Bea", "rer ", "abcdefghijklmnopqrstuvwxyz0123"]),
+            join(&["postgres://", "assistant:", "hunter2hunter2", "@db.internal:5432/x"]),
+            join(&["https://", "0123456789abcdef0123456789abcdef", "@o1.ingest.sentry.io/2"]),
+            join(&["sb", "k_", &"A".repeat(43)]),
+        ]
+    }
+
+    #[test]
+    fn secret_shapes() {
+        let s = secrets();
+        for h in shaped() {
+            assert_eq!(s.check(h.as_bytes(), "args").unwrap_err().code, "broker_secret", "{h}");
+        }
+        // The assistant's ordinary report, and the words for secrets, are not secrets.
+        let misses = [
+            "grep -r \"sk-\" .",
+            "task-scheduler-is-a-long-hyphenated-word-with-many-parts",
+            "The Bearer token for the Editor service account was never in question",
+            "Image pinned by digest sha256:df27a780c1e5b4d2a9f8e7d6c5b4a3928170f6e5d4c3b2a1908f7e6d5c4b3a29.",
+            "The private key lives in /etc/assistant/eyes/. ssh://git@github.com:22/storkme/assistant.git",
+            "curl -H \"Authorization: Bearer $TOKEN\" http://203.0.113.7:8091/-/",
+            "-----BEGIN PUBLIC KEY-----",
+            "npm ci --prefer-offline && git clone --depth 1 https://github.com/x/y",
+        ];
+        for m in misses {
+            assert!(s.check(m.as_bytes(), "args").is_ok(), "{m}");
+        }
+        let extra = Secrets::new(&[r"vcp_[A-Za-z0-9]{20}".into()]).unwrap();
+        assert!(extra.check(join(&["vc", "p_abcdefghijABCDEFGHIJ"]).as_bytes(), "env").is_err());
+    }
+
+    /// `assistant` may carry a key-shaped value under `ANTHROPIC_API_KEY` in a
+    /// command's env; `bot` may not.
+    fn cfg_allow() -> Config {
+        Config::parse(&CFG.replace(
+            "max_persistent = 2",
+            "max_persistent = 2\n        secret_env_allow = [\"ANTHROPIC_API_KEY\", \"_X9\"]",
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn secret_env_allow_exempts_one_commands_env_value_by_name() {
+        let c = cfg_allow();
+        let (assistant, bot) = (&c.agents["assistant"], &c.agents["bot"]);
+        let s = secrets();
+        let m = |v: Value| v.as_object().unwrap().clone();
+        let key = join(&["sk", "-ant-api03-", &"Ab1".repeat(12)]);
+        let ghp = join(&["gh", "p_", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"]);
+        let run = |a: &AgentCfg, body: Value| plan_command(a, &s, &m(body));
+        // Accepted for the agent that lists the name, and recorded by name.
+        let p = run(assistant, json!({"command": "agent", "env": {"ANTHROPIC_API_KEY": key, "OTHER": "plain"}})).unwrap();
+        assert_eq!(p.env["ANTHROPIC_API_KEY"], key, "the value is passed on as it is");
+        assert_eq!(p.secret_env_used, vec!["ANTHROPIC_API_KEY"]);
+        // A listed name with an ordinary value is not recorded as an exemption.
+        let p = run(assistant, json!({"command": "agent", "env": {"ANTHROPIC_API_KEY": "plain"}})).unwrap();
+        assert!(p.secret_env_used.is_empty());
+        // Refused for another agent, another name (case-sensitive), and in
+        // args, the command string and a create's env.
+        for (a, body) in [
+            (bot, json!({"command": "agent", "env": {"ANTHROPIC_API_KEY": key}})),
+            (assistant, json!({"command": "agent", "env": {"anthropic_api_key": key}})),
+            (assistant, json!({"command": "agent", "env": {"OTHER": key}})),
+            (assistant, json!({"command": "agent", "env": {"ANTHROPIC_API_KEY": key, "OTHER": ghp}})),
+            (assistant, json!({"command": "agent", "args": [key]})),
+            (assistant, json!({"command": key})),
+        ] {
+            assert_eq!(run(a, body.clone()).unwrap_err().code, "broker_secret", "{body}");
+        }
+        for agent in ["assistant", "bot"] {
+            let body = json!({"env": {"ANTHROPIC_API_KEY": key}});
+            let e = plan_create(&c, agent, &s, body.as_object().unwrap()).unwrap_err();
+            assert_eq!(e.code, "broker_secret", "{agent}");
+        }
+        // The persistent-sandbox refusal of a create's env is untouched.
+        let body = json!({"persistent": true, "env": {"ANTHROPIC_API_KEY": "plain"}});
+        assert_eq!(plan_create(&c, "assistant", &s, body.as_object().unwrap()).unwrap_err().code, "broker_refused");
+        // An upload is checked whoever the agent is.
+        assert_eq!(s.check_targz(&gz(key.as_bytes()), 1 << 20).unwrap_err().code, "broker_secret");
+        // No message holds a value.
+        let e = run(bot, json!({"command": "agent", "env": {"ANTHROPIC_API_KEY": key}})).unwrap_err();
+        assert!(!e.message.contains(&key) && !format!("{e:?}").contains(&key));
+    }
+
+    #[test]
+    fn secret_env_allow_is_off_unless_listed() {
+        // `cfg()` lists nothing: today's behaviour, for any name.
+        let c = cfg();
+        let key = join(&["sk", "-ant-api03-", &"Ab1".repeat(12)]);
+        let body = json!({"command": "agent", "env": {"ANTHROPIC_API_KEY": key}});
+        let e = plan_command(&c.agents["assistant"], &secrets(), body.as_object().unwrap()).unwrap_err();
+        assert_eq!(e.code, "broker_secret");
+    }
+
+    fn gz(data: &[u8]) -> Vec<u8> {
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        e.write_all(data).unwrap();
+        e.finish().unwrap()
+    }
+
+    #[test]
+    fn targz_scan() {
+        let s = secrets();
+        assert!(s.check_targz(&gz(b"just a readme\n"), 1 << 20).is_ok());
+        // A secret straddling the 1 MiB window boundary is still caught.
+        let mut big = vec![b'a'; (1 << 20) - 10];
+        big.push(b' ');
+        big.extend_from_slice(join(&["AK", "IA", "IOSFODNN7EXAMPLE "]).as_bytes());
+        assert_eq!(s.check_targz(&gz(&big), 4 << 20).unwrap_err().code, "broker_secret");
+        // A gzip bomb is refused at the decompressed cap, not expanded.
+        assert_eq!(s.check_targz(&gz(&vec![0u8; 3000]), 2048).unwrap_err().code, "broker_too_large");
+        assert_eq!(s.check_targz(b"not gzip", 1 << 20).unwrap_err().code, "broker_bad_request");
+    }
+
+    #[test]
+    fn tighten_only() {
+        let c = cfg();
+        let a = &c.agents["assistant"];
+        for (cur, new) in [("deny-all", "deny-all"), ("narrow", "deny-all"), ("open", "deny-all"), ("docs", "narrow"), ("open", "narrow"), ("docs", "docs"), ("open", "docs"), ("open", "open")] {
+            assert!(check_switch(a, cur, new).is_ok(), "{cur} -> {new}");
+        }
+        for (cur, new) in [("deny-all", "narrow"), ("narrow", "docs"), ("docs", "open"), ("deny-all", "open")] {
+            assert_eq!(check_switch(a, cur, new).unwrap_err().code, "broker_widen", "{cur} -> {new}");
+        }
+        assert_eq!(check_switch(a, "deny-all", "nope").unwrap_err().code, "broker_unknown_profile");
+    }
+
+    #[test]
+    fn own_profiles() {
+        let c = cfg();
+        let a = &c.agents["bot"];
+        for (cur, new) in [("github", "deny-all"), ("deny-all", "deps-rust"), ("deps-rust", "github"), ("deny-all", "github")] {
+            assert!(check_switch(a, cur, new).is_ok(), "{cur} -> {new}");
+        }
+        assert_eq!(check_switch(a, "deny-all", "open").unwrap_err().code, "broker_widen", "never allow-all");
+        assert_eq!(check_switch(a, "deny-all", "docs").unwrap_err().code, "broker_unknown_profile");
+    }
+
+    #[test]
+    fn the_names_the_runner_takes() {
+        let c = cfg();
+        assert_eq!(c.agents["assistant"].profile("deny-all").unwrap().runner_names(), (vec![], false));
+        assert_eq!(c.agents["assistant"].profile("open").unwrap().runner_names(), (vec![], true));
+        assert_eq!(
+            c.agents["assistant"].profile("wild").unwrap().runner_names(),
+            (vec!["*.example.org".to_string(), "docs.rs".to_string()], false),
+            "a *.suffix entry passes as it is"
+        );
+        assert_eq!(c.runner("assistant"), "host1", "optional while there is one runner");
+        assert_eq!(c.runner("bot"), "host1");
+        assert_eq!(c.workspaces_max("bot"), 2, "max_persistent (0) + the group's running cap");
+        assert_eq!(c.workspaces_max("assistant"), 10, "an uncapped group counts 8");
+    }
+
+    #[test]
+    fn config_rejects() {
+        let bad = [
+            CFG.replace("profiles.open = { mode = \"allow-all\" }\n        [agents.bot]", "profiles.deny-all = { mode = \"allow-all\" }\n        [agents.bot]"),
+            format!("metrics_listen = \"0.0.0.0:9\"\n{CFG}"),
+            // Unix is the only kind of listener, one per agent.
+            CFG.replace("/tmp/x/bot.sock", "/tmp/x/assistant.sock"),
+            CFG.replace("kind = \"unix\", path = \"/tmp/x/bot.sock\"", "path = \"/tmp/x/bot.sock\""),
+            CFG.replace("kind = \"unix\", path = \"/tmp/x/bot.sock\"", "kind = \"vsock\", path = \"/tmp/x/bot.sock\""),
+            CFG.replace("uid = \"chatbot\"", "uid = \"chatbot\", allow_from = [\"127.0.0.1\"]"),
+            CFG.replace("cap_group = \"bot\"", "cap_group = \"nobody\""),
+            CFG.replace("max_vcpus = 1", "max_vcpus = 4"),
+            CFG.replace("kind = \"unix\", path", "kind = \"unix\", port = 1, path"),
+            CFG.replace("switch = \"own-profiles\"", "switch = \"anything\""),
+            // The Vercel days' keys, refused loudly.
+            format!("vercel_api = \"https://api.vercel.com\"\n{CFG}"),
+            format!("token_file = \"/dev/null\"\n{CFG}"),
+            format!("project_id = \"prj_x\"\n{CFG}"),
+            format!("region = \"lhr1\"\n{CFG}"),
+            format!("egress_proxy = \"http://127.0.0.1:3130\"\n{CFG}"),
+            format!("egress_proxy = \"http://127.0.0.1:3130\"\n{}", CFG.replace("[sweep]", "[sweep]\nsnapshot_grace_secs = 1")),
+            CFG.replace("[limits]", "[limits]\ncreate_wait_secs = 1"),
+            CFG.replace("[limits]", "[limits]\nmax_running_total = 1"),
+            // Runners.
+            CFG.replace("[runners.host1]\n        socket = \"/run/sb-runner/api.sock\"", "[runners.host1]\n        socket = \"relative/path\""),
+            CFG.replace("        runner = \"host1\"\n        switch", "        runner = \"elsewhere\"\n        switch"),
+            format!("{CFG}\n[runners.desktop]\nsocket = \"/run/sb-runner/api.sock\"\n"),
+            // The new caps.
+            CFG.replace("extend_max_ms = 60000", "extend_max_ms = 60000\nmem_mb_default = 4096"),
+            CFG.replace("extend_max_ms = 60000", "extend_max_ms = 60000\ndisk_mb_max = 0"),
+            CFG.replace("extend_max_ms = 60000", "extend_max_ms = 60000\nworkspaces_max = 0"),
+        ];
+        for b in bad {
+            assert!(Config::parse(&b).is_err(), "{b}");
+        }
+        assert!(Config::parse(CFG).is_ok());
+        // A config of the TCP days says what to write instead.
+        let tcp = CFG.replace(
+            "{ kind = \"unix\", path = \"/tmp/x/bot.sock\", uid = \"chatbot\" }",
+            &format!("{{ kind = \"tcp\", addr = \"127.0.0.1:7701\", token_sha256 = \"{}\" }}", "0".repeat(64)),
+        );
+        let e = Config::parse(&tcp).unwrap_err();
+        assert!(e.contains("listen kind \"tcp\" is gone: unix is the only kind"), "{e}");
+        let two = format!("{CFG}\n[runners.desktop]\nsocket = \"/run/sb-runner/api.sock\"\n");
+        assert!(Config::parse(&two).unwrap_err().contains("every agent names its runner"));
+        let two = two.replace("        cap_group = \"assistant\"", "        runner = \"host1\"\n        cap_group = \"assistant\"");
+        assert!(Config::parse(&two).is_ok());
+    }
+
+    #[test]
+    fn grant_selection_and_switch_rules() {
+        let cfg_text = format!(
+            "{CFG}\n\
+            [agents.assistant.grants.\"gh.read\"]\n\
+            [agents.assistant.grants.\"gh.write\"]\n\
+            [agents.assistant.grant_sets]\n\
+            read = [\"gh.read\"]\n\
+            [agents.bot.grants.\"gh.read\"]\n\
+            [agents.bot.grants.\"docs.search\"]\n\
+            [agents.bot.grant_sets]\n\
+            read = [\"gh.read\"]\n\
+            docs = [\"docs.search\"]\n"
+        );
+        let c = Config::parse(&cfg_text).unwrap();
+        let assistant = &c.agents["assistant"];
+        let bot = &c.agents["bot"];
+
+        // parse_grant_selection: none, grants array, grant_set, rejections.
+        assert_eq!(parse_grant_selection(assistant, json!({}).as_object().unwrap()).unwrap(), None);
+        assert_eq!(
+            parse_grant_selection(assistant, json!({"grants": ["gh.write", "gh.read", "gh.write"]}).as_object().unwrap()).unwrap(),
+            Some((vec!["gh.read".into(), "gh.write".into()], None))
+        );
+        assert_eq!(
+            parse_grant_selection(assistant, json!({"grant_set": "read"}).as_object().unwrap()).unwrap(),
+            Some((vec!["gh.read".into()], Some("read".into())))
+        );
+        assert_eq!(
+            parse_grant_selection(assistant, json!({"grants": [], "grant_set": "read"}).as_object().unwrap()).unwrap_err().code,
+            "broker_bad_request"
+        );
+        assert_eq!(
+            parse_grant_selection(assistant, json!({"grants": [{"scope": {}}]}).as_object().unwrap()).unwrap_err().code,
+            "broker_bad_request"
+        );
+        assert_eq!(
+            parse_grant_selection(assistant, json!({"grants": "gh.read"}).as_object().unwrap()).unwrap_err().code,
+            "broker_bad_request"
+        );
+        assert_eq!(
+            parse_grant_selection(assistant, json!({"grant_set": 123}).as_object().unwrap()).unwrap_err().code,
+            "broker_bad_request"
+        );
+        assert_eq!(
+            parse_grant_selection(assistant, json!({"grants": ["unknown.cap"]}).as_object().unwrap()).unwrap_err().code,
+            "broker_widen"
+        );
+        assert_eq!(
+            parse_grant_selection(assistant, json!({"grant_set": "unknown_set"}).as_object().unwrap()).unwrap_err().code,
+            "broker_widen"
+        );
+
+        // TightenOnly: subset allowed, widening refused, removed config grant drops out of cur.
+        assert_eq!(
+            check_grant_switch(assistant, &["gh.read".into(), "gh.write".into()], &["gh.read".into()], None).unwrap(),
+            vec!["gh.read"]
+        );
+        assert_eq!(
+            check_grant_switch(assistant, &["gh.read".into()], &[], None).unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            check_grant_switch(assistant, &["gh.read".into()], &["gh.write".into()], None).unwrap_err().code,
+            "broker_widen"
+        );
+        assert_eq!(
+            check_grant_switch(assistant, &["removed.cap".into()], &["gh.read".into()], None).unwrap_err().code,
+            "broker_widen"
+        );
+
+        // OwnProfiles: empty allowed, subset allowed, named grant_set allowed, ad-hoc widen refused.
+        assert_eq!(
+            check_grant_switch(bot, &["gh.read".into()], &["docs.search".into()], Some("docs")).unwrap(),
+            vec!["docs.search"]
+        );
+        assert_eq!(
+            check_grant_switch(bot, &["gh.read".into()], &[], None).unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            check_grant_switch(bot, &["gh.read".into()], &["docs.search".into()], None).unwrap_err().code,
+            "broker_widen"
+        );
+
+        // check_grant_narrow_only: never widens even under OwnProfiles.
+        assert_eq!(
+            check_grant_narrow_only(bot, &["gh.read".into(), "docs.search".into()], &["gh.read".into()]).unwrap(),
+            vec!["gh.read"]
+        );
+        assert_eq!(
+            check_grant_narrow_only(bot, &[], &["gh.read".into()]).unwrap_err().code,
+            "broker_widen"
+        );
+
+        // Sticky revoke (F-7): OwnProfiles cannot widen profile or grants once revoked.
+        assert_eq!(
+            check_profile_switch(bot, "deny-all", "github", true).unwrap_err().code,
+            "broker_widen"
+        );
+        assert!(check_profile_switch(bot, "deny-all", "deny-all", true).is_ok());
+        assert_eq!(
+            check_grant_switch_revoked(bot, &[], &["gh.read".into()], Some("read"), true)
+                .unwrap_err()
+                .code,
+            "broker_widen"
+        );
+        assert_eq!(
+            check_grant_switch_revoked(bot, &[], &[], None, true).unwrap(),
+            Vec::<String>::new()
+        );
+    }
+}
+

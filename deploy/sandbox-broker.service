@@ -1,0 +1,60 @@
+# The broker's unit, an example: copy it and edit it to the host.
+[Unit]
+Description=sandbox-broker: microVM sandboxes for its agents, on the runner
+# The broker's one outbound thing is the runner's Unix socket (docs/runner.md),
+# which admits the broker's uid alone; ordering only (the broker retries until
+# the runner answers, and a create meanwhile is broker_upstream). In: each
+# agent's unix socket, and the metrics scrape on loopback.
+After=sb-runner.service
+Wants=sb-runner.service
+
+[Service]
+Type=simple
+User=sandbox-broker
+Group=sandbox-broker
+ExecStart=/opt/sandbox-broker/sandbox-broker --config /etc/sandbox-broker/config.toml
+Restart=always
+RestartSec=5
+Environment=RUST_LOG=info
+
+# State: /var/lib/sandbox-broker (broker.db, WAL). The broker's user's alone:
+# the private audit is in it (ADR-0009), and the broker sets the database 0600.
+StateDirectory=sandbox-broker
+StateDirectoryMode=0700
+# Sockets: /run/sandbox-broker/<agent>/, made by tmpfiles.d (setgid, the agent's
+# group), so each socket takes that group and the broker needs no CAP_CHOWN.
+ReadWritePaths=/run/sandbox-broker
+UMask=0007
+
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+# The network: none but loopback. Since the Vercel engine went (ADR-0008) the broker makes no
+# outbound IP connection at all: its clients and the runner are Unix sockets, and the one IP
+# socket is metrics_listen, which the config check holds to a loopback address
+# (127.0.0.1:9473). AF_INET for that socket alone; AF_UNIX for everything else.
+IPAddressDeny=any
+IPAddressAllow=localhost
+RestrictAddressFamilies=AF_UNIX AF_INET
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

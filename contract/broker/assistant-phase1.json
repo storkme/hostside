@@ -1,0 +1,387 @@
+[
+  {
+    "request": {
+      "agent": "assistant",
+      "body_json": {
+        "persistent": false,
+        "profile": "deps-npm",
+        "task": "web",
+        "timeout_ms": 1800000,
+        "vcpus": 2
+      },
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "created_at": "2026-11-08T12:00:00Z",
+        "cwd": "/work/sandbox",
+        "disk_mb": 2048,
+        "disk_used_bytes": 183500800,
+        "expires_at": "2026-11-08T12:00:00Z",
+        "last_used_at": "2026-11-08T12:00:00Z",
+        "mem_available_bytes": 812851200,
+        "mem_mb": 1024,
+        "name": "sw-assistant-1",
+        "persistent": false,
+        "profile": "deps-npm",
+        "snapshot": null,
+        "status": "running",
+        "task": "web",
+        "vcpus": 2,
+        "work_free_bytes": 1963982848
+      },
+      "content_type": "application/json",
+      "status": 201
+    }
+  },
+  {
+    "request": {
+      "agent": "assistant",
+      "body_b64": "H4sIAAAAAAAE/+2UTQuEIBCGPe+vCO+7jGYO7L9xQxb6pg86RP89oU5FnfJQzeBplJfxwcfKxKn520/SlAXzVOBKK7VJd+15CWQikqgERiiBAYBGKTfnvTS6pjV1EHjJvkDowAuTW/7lvf3x8XWBiWnEMwks/r+zMk59fQLOZzj0H8K1/6hVeOY197Oe7j85v/82aIcIEAEicGMCEwmcLSAADAAA",
+      "listener": "unix",
+      "method": "PUT",
+      "path": "/v1/sandboxes/sw-assistant-1/files",
+      "query": {
+        "cwd": "/vercel"
+      }
+    },
+    "response": {
+      "status": 204
+    }
+  },
+  {
+    "request": {
+      "agent": "assistant",
+      "body_json": {
+        "args": [
+          "ci"
+        ],
+        "command": "npm",
+        "cwd": "/vercel"
+      },
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes/sw-assistant-1/commands",
+      "query": {}
+    },
+    "response": {
+      "content_type": "application/x-ndjson",
+      "ndjson": [
+        {
+          "data": "err\n",
+          "stream": "stderr"
+        },
+        {
+          "data": "out\n",
+          "stream": "stdout"
+        },
+        {
+          "duration_ms": 12,
+          "exit_code": 3
+        }
+      ],
+      "status": 200
+    }
+  },
+  {
+    "request": {
+      "agent": "assistant",
+      "body_json": {
+        "profile": "deny-all"
+      },
+      "listener": "unix",
+      "method": "PUT",
+      "path": "/v1/sandboxes/sw-assistant-1/profile",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "created_at": "2026-11-08T12:00:00Z",
+        "cwd": "/work/sandbox",
+        "disk_mb": 2048,
+        "disk_used_bytes": 183500818,
+        "expires_at": "2026-11-08T12:00:00Z",
+        "last_used_at": "2026-11-08T12:00:00Z",
+        "mem_available_bytes": 812851200,
+        "mem_mb": 1024,
+        "name": "sw-assistant-1",
+        "persistent": false,
+        "profile": "deny-all",
+        "snapshot": null,
+        "status": "running",
+        "task": "web",
+        "vcpus": 2,
+        "work_free_bytes": 1963982830
+      },
+      "content_type": "application/json",
+      "status": 200
+    }
+  },
+  {
+    "request": {
+      "agent": "assistant",
+      "body_json": {
+        "args": [
+          "test"
+        ],
+        "command": "npm",
+        "cwd": "/vercel",
+        "timeout_ms": 600000
+      },
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes/sw-assistant-1/commands",
+      "query": {}
+    },
+    "response": {
+      "content_type": "application/x-ndjson",
+      "ndjson": [
+        {
+          "data": "err\n",
+          "stream": "stderr"
+        },
+        {
+          "data": "out\n",
+          "stream": "stdout"
+        },
+        {
+          "duration_ms": 12,
+          "exit_code": 3
+        }
+      ],
+      "status": 200
+    }
+  },
+  {
+    "request": {
+      "agent": "assistant",
+      "listener": "unix",
+      "method": "GET",
+      "path": "/v1/sandboxes/sw-assistant-1/files",
+      "query": {
+        "cwd": "/vercel",
+        "path": "package.json"
+      }
+    },
+    "response": {
+      "body_b64": "eyJuYW1lIjoid2ViIn0K",
+      "content_type": "application/octet-stream",
+      "status": 200
+    }
+  },
+  {
+    "request": {
+      "agent": "assistant",
+      "listener": "unix",
+      "method": "GET",
+      "path": "/v1/sandboxes/sw-assistant-1/files",
+      "query": {
+        "path": "missing.txt"
+      }
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "code": "broker_no_such_file",
+          "message": "no such file in the sandbox"
+        }
+      },
+      "content_type": "application/json",
+      "status": 404
+    }
+  },
+  {
+    "request": {
+      "agent": "assistant",
+      "listener": "unix",
+      "method": "GET",
+      "path": "/v1/status",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "agent": "assistant",
+        "cap_group": "assistant",
+        "caps": {
+          "cpu_ms_day": null,
+          "cpu_ms_month": null,
+          "cpu_ms_month_pool": null,
+          "disk_mb_max": 4096,
+          "extend_max_ms": 600000,
+          "max_persistent": 2,
+          "mem_mb_max": 1024,
+          "persistent_allowed": true,
+          "running": null,
+          "stream_byte_cap": 16777216,
+          "timeout_max_ms": 2700000,
+          "upload_max_bytes": 33554432,
+          "vcpus_per_sandbox": 2,
+          "workspaces_max": 10
+        },
+        "default_grant_set": null,
+        "grant_sets": {},
+        "grants": [],
+        "profile_rule": "tighten-only",
+        "profiles": [
+          "deny-all",
+          "deps-e2e",
+          "deps-npm"
+        ],
+        "sandboxes": [
+          {
+            "created_at": "2026-11-08T12:00:00Z",
+            "cwd": "/work/sandbox",
+            "disk_mb": 2048,
+            "disk_used_bytes": 183500818,
+            "expires_at": "2026-11-08T12:00:00Z",
+            "last_used_at": "2026-11-08T12:00:00Z",
+            "mem_available_bytes": 812851200,
+            "mem_mb": 1024,
+            "name": "sw-assistant-1",
+            "persistent": false,
+            "profile": "deny-all",
+            "snapshot": null,
+            "status": "running",
+            "task": "web",
+            "vcpus": 2,
+            "work_free_bytes": 1963982830
+          }
+        ],
+        "usage": {
+          "cpu_ms": 0,
+          "disk_bytes": 2147483648,
+          "group_cpu_ms": 0,
+          "group_cpu_ms_today": 0,
+          "pool_cpu_ms": 0,
+          "workspaces": 1
+        }
+      },
+      "content_type": "application/json",
+      "status": 200
+    }
+  },
+  {
+    "request": {
+      "agent": "assistant",
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes/sw-assistant-1/stop",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "created_at": "2026-11-08T12:00:00Z",
+        "cwd": "/work/sandbox",
+        "disk_mb": 2048,
+        "disk_used_bytes": 183500818,
+        "expires_at": null,
+        "last_used_at": "2026-11-08T12:00:00Z",
+        "mem_mb": 1024,
+        "name": "sw-assistant-1",
+        "persistent": false,
+        "profile": "deny-all",
+        "snapshot": null,
+        "status": "stopped",
+        "task": "web",
+        "usage": {
+          "active_cpu_ms": 1433,
+          "duration_ms": 7498,
+          "egress_bytes": 7555,
+          "ingress_bytes": 12360
+        },
+        "vcpus": 2
+      },
+      "content_type": "application/json",
+      "status": 200
+    }
+  },
+  {
+    "request": {
+      "agent": "assistant",
+      "listener": "unix",
+      "method": "GET",
+      "path": "/v1/sandboxes/sw-assistant-1",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "code": "broker_not_found",
+          "message": "no such sandbox for this agent"
+        }
+      },
+      "content_type": "application/json",
+      "status": 404
+    }
+  },
+  {
+    "request": {
+      "agent": "assistant",
+      "listener": "unix",
+      "method": "GET",
+      "path": "/v1/status",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "agent": "assistant",
+        "cap_group": "assistant",
+        "caps": {
+          "cpu_ms_day": null,
+          "cpu_ms_month": null,
+          "cpu_ms_month_pool": null,
+          "disk_mb_max": 4096,
+          "extend_max_ms": 600000,
+          "max_persistent": 2,
+          "mem_mb_max": 1024,
+          "persistent_allowed": true,
+          "running": null,
+          "stream_byte_cap": 16777216,
+          "timeout_max_ms": 2700000,
+          "upload_max_bytes": 33554432,
+          "vcpus_per_sandbox": 2,
+          "workspaces_max": 10
+        },
+        "default_grant_set": null,
+        "grant_sets": {},
+        "grants": [],
+        "profile_rule": "tighten-only",
+        "profiles": [
+          "deny-all",
+          "deps-e2e",
+          "deps-npm"
+        ],
+        "sandboxes": [],
+        "usage": {
+          "cpu_ms": 1433,
+          "disk_bytes": 0,
+          "group_cpu_ms": 1433,
+          "group_cpu_ms_today": 1433,
+          "pool_cpu_ms": 1433,
+          "workspaces": 0
+        }
+      },
+      "content_type": "application/json",
+      "status": 200
+    }
+  },
+  {
+    "request": {
+      "agent": "assistant",
+      "listener": "unix",
+      "method": "GET",
+      "path": "/v1/notices",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "notices": []
+      },
+      "content_type": "application/json",
+      "status": 200
+    }
+  }
+]

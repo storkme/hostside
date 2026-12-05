@@ -1,0 +1,19 @@
+# The scrub check: no real host, address, email or secret lands in the
+# repository. A maintainer may also keep a private word list outside it; CI
+# has none, so it runs the check without the names step (the hosts, addresses,
+# emails and key shapes still run); a local clone with the list runs them all.
+# See scrub/README.md.
+name: scrub
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  scrub:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: scripts/scrub.sh

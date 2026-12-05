@@ -1,0 +1,1101 @@
+//! A fake runner (docs/runner.md): the runner's API, HTTP/1.1 over a Unix
+//! socket, guests in memory, and behind `open` a **fake agent** speaking the
+//! real protocol (docs/engine.md) through `sb-proto`'s own codec, on a
+//! socketpair as the real agent speaks on its vsock.
+//!
+//! Knobs: fail the next call (or the next of one key), delay an answer,
+//! a guest that cannot boot, no room (slots, disks, the state filesystem), a
+//! full disk, a missing file, a directory, a symlink, a read-only workspace,
+//! a guest that crashes, a runner that restarts, a command that is OOM-killed
+//! or cannot spawn, pruned logs, a character split across two frames. Every
+//! request the runner receives and every frame the agent exchanges is kept.
+//!
+//! Nothing here is a test of the real runner or the real agent: it keeps the
+//! broker honest until they are merged, then `contract/runner/` records their
+//! exchanges and this fake is checked against them.
+
+// The handlers answer a refusal as `Err(Response)` beside `Ok(Response)`:
+// both are answers, on a test's path, and boxing one would only add noise.
+#![allow(clippy::result_large_err)]
+
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path, Request, State};
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+
+pub mod agent;
+
+pub type FakeRef = Arc<Mutex<Fake>>;
+
+/// A request the runner received.
+#[derive(Debug, Clone)]
+pub struct Recorded {
+    pub method: String,
+    pub path: String,
+    pub query: String,
+    pub body: Vec<u8>,
+    /// Its `Broker-Request-Id`, if it carried one.
+    pub request_id: Option<String>,
+}
+
+impl Recorded {
+    pub fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap_or(Value::Null)
+    }
+}
+
+/// A frame the agent exchanged with the broker over some guest's `open`:
+/// `dir` is `recv` (the broker's, received) or `sent` (the agent's answer).
+#[derive(Debug, Clone)]
+pub struct FrameRec {
+    pub vm: String,
+    pub dir: &'static str,
+    pub ty: &'static str,
+    pub body: Value,
+    /// A data frame's payload length (its bytes are never kept).
+    pub len: Option<usize>,
+}
+
+/// What a command does. The fake's programs are scripted: output frames,
+/// an exit code, and how long they take.
+#[derive(Debug, Clone)]
+pub enum Program {
+    /// The frames, stderr then stdout, at once; then the exit.
+    Instant { stderr: Vec<Vec<u8>>, stdout: Vec<Vec<u8>>, exit: i64 },
+    /// `lines` lines on stdout (`"0\n"`, `"1\n"`, ...), `every_ms` apart, then exit.
+    Slow { every_ms: u64, lines: u32, exit: i64 },
+    /// Stdout, then nothing for `ms`, then the exit.
+    Sleep { ms: u64, stdout: Vec<u8>, exit: i64 },
+    /// Stdout, then nothing until the test lets it go (`Fake::release`), then the exit: a
+    /// command a test must find running and then see end by itself, on any machine.
+    Held { stdout: Vec<u8>, exit: i64 },
+    /// Nothing until killed (then a signal's exit).
+    Never,
+    /// The end without a status (`error spawn`).
+    SpawnFail,
+}
+
+impl Program {
+    pub fn instant() -> Program {
+        Program::Instant { stderr: vec![b"err\n".to_vec()], stdout: vec![b"out\n".to_vec()], exit: 3 }
+    }
+    /// What a `/v1` detached command did in the old fake: `detached\n`, exit 0.
+    pub fn detached() -> Program {
+        Program::Instant { stderr: vec![], stdout: vec![b"detached\n".to_vec()], exit: 0 }
+    }
+}
+
+/// The command of a detached exec, as the agent keeps it: a log of records
+/// (`u8 stream | u32_be length | bytes` on the real agent; `(stream, bytes)`
+/// here), its end, and the flag a kill raises.
+#[derive(Debug)]
+pub struct Cmd {
+    pub argv: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub cwd: String,
+    pub uid: u32,
+    pub program: Program,
+    pub log: Vec<(u8, Vec<u8>)>,
+    pub bytes: u64,
+    pub started_ms: i64,
+    pub pid: u32,
+    /// The `exit` frame's body, once ended.
+    pub exit: Option<Value>,
+    /// The signal a kill asked for, if any.
+    pub killed: Option<String>,
+    /// Woken at every record and at the end.
+    pub wake: Arc<(Mutex<bool>, Condvar)>,
+    /// The command was oom-killed (the knob `oom_next`).
+    pub oom: bool,
+    /// Its log reached the agent's cap and it was killed (the knob `capped_next`).
+    pub capped: bool,
+}
+
+impl Cmd {
+    pub(crate) fn running(&self) -> bool {
+        self.exit.is_none()
+    }
+
+    fn entry(&self, id: &str) -> Value {
+        json!({"id": id, "running": self.running(), "pid": self.running().then_some(self.pid),
+               "started_ms": self.started_ms, "bytes": self.bytes, "exit": self.exit})
+    }
+}
+
+/// The agent's side of a guest: its workspace, kept across boots.
+#[derive(Debug, Default)]
+pub struct Workspace {
+    pub files: BTreeMap<String, Vec<u8>>,
+    pub dirs: BTreeSet<String>,
+    pub symlinks: BTreeSet<String>,
+    /// Detached commands the agent still has, by id.
+    pub cmds: BTreeMap<String, Cmd>,
+    /// Newest first, the order of `cmd_list`.
+    pub order: Vec<String>,
+}
+
+/// A guest on the runner.
+#[derive(Debug)]
+pub struct Vm {
+    pub state: String,
+    pub vcpus: i64,
+    pub mem_mib: i64,
+    pub disk_mib: i64,
+    /// The filesystem's size as the agent has it: the disk's, resized at
+    /// every boot (the `resize2fs` of step 2's follow-ups).
+    pub fs_mib: i64,
+    pub started_ms: Option<i64>,
+    pub deadline_ms: Option<i64>,
+    pub boot_ms: Option<i64>,
+    pub names: Vec<String>,
+    pub any_name: bool,
+    /// `{"reason","at_ms","usage"}` once a session has ended.
+    pub last_end: Option<Value>,
+    /// The workspace as the agent reports it at boot (`rw`, `ro`, `none`).
+    pub work: String,
+    /// What the sparse file holds, before anything was written.
+    pub disk_used_base: i64,
+    pub ws: Workspace,
+    /// Open `connect` streams, shut down when the VM stops.
+    pub tunnels: Vec<std::os::unix::net::UnixStream>,
+    pub daemon_entrypoint: Option<String>,
+    pub bundle: Option<String>,
+    pub cap_enabled: bool,
+    pub principal: Option<Value>,
+    pub grants: Option<Value>,
+    pub next_caps: Value,
+}
+
+impl Vm {
+    pub fn disk_used_bytes(&self) -> i64 {
+        self.disk_used_base + self.ws.files.values().map(|v| v.len() as i64).sum::<i64>()
+    }
+
+    pub(crate) fn running(&self) -> bool {
+        self.state == "running"
+    }
+
+    pub fn obj(&self, id: &str) -> Value {
+        json!({
+            "id": id, "state": self.state, "vcpus": self.vcpus, "mem_mib": self.mem_mib,
+            "disk_size_bytes": self.disk_mib << 20, "disk_used_bytes": self.disk_used_bytes(),
+            "started_ms": self.started_ms, "deadline_ms": self.deadline_ms, "boot_ms": self.boot_ms,
+            "work": self.work, "last_end": self.last_end,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Limits {
+    pub slots: usize,
+    pub vcpus_max: i64,
+    pub mem_mib_max: i64,
+    pub disk_mib_max: i64,
+    pub disks_max_bytes: i64,
+    pub state_free_bytes: i64,
+    pub state_reserve_bytes: i64,
+    pub max_lifetime_secs: i64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            slots: 8,
+            vcpus_max: 2,
+            mem_mib_max: 2048,
+            disk_mib_max: 16384,
+            disks_max_bytes: 100 << 30,
+            state_free_bytes: 100 << 30,
+            state_reserve_bytes: 10 << 30,
+            max_lifetime_secs: 86_400,
+        }
+    }
+}
+
+pub struct Fake {
+    pub vms: BTreeMap<String, Vm>,
+    pub requests: Vec<Recorded>,
+    pub frames: Vec<FrameRec>,
+    pub limits: Limits,
+    /// The next runner request answers with this status and body.
+    pub fail_next: Option<(u16, Value)>,
+    /// The next runner request whose `"<METHOD> <path> <body>"` contains the
+    /// key answers with this status and body (the others are served).
+    pub fail_on: Option<(String, u16, Value)>,
+    /// A request whose `"<METHOD> <path>?<query> <body>"` contains the key is
+    /// applied at once but answered this many ms later.
+    pub delay: Vec<(String, u64)>,
+    /// A frame of the agent (by its type's name) is answered this many ms
+    /// later: a `files_get` that never comes, a `wait` held open.
+    pub frame_delay: Vec<(String, u64)>,
+    /// How long a boot takes (the runner waits for `ready`).
+    pub boot_ms: u64,
+    /// The next boot fails: `boot_failed`, and everything made is removed.
+    pub boot_fail: bool,
+    /// A new session reports this workspace state.
+    pub work: String,
+    /// What a session's end reports: the CPU it used, and the bytes.
+    pub cpu_usec: i64,
+    pub duration_ms: i64,
+    pub ingress_bytes: i64,
+    pub egress_bytes: i64,
+    /// The hostnames the session's proxy granted and refused, as the runner's
+    /// `last_end.usage.names` carries them (for the broker's audit alone).
+    pub names: Value,
+    /// What each guest's disk holds before anything is written.
+    pub disk_used_bytes: i64,
+    /// The guest's available memory, in `pong`.
+    pub mem_available_bytes: i64,
+    /// The agent delays every `pong` this long (past the broker's 2 s, the
+    /// fields are absent).
+    pub pong_ms: u64,
+    /// The default program's exit code.
+    pub cmd_exit: i64,
+    /// The default program writes this many bytes of `x` to stdout first.
+    pub stdout_bytes: usize,
+    /// Set: the default program is slow (two lines this far apart).
+    pub slow_ms: u64,
+    /// `sleep N` runs `N` times this long, on the wall clock: for a command whose end a test
+    /// waits for. One that must outlast the test's assertions is `sleep infinity`.
+    pub sleep_unit_ms: u64,
+    /// Set: every `Program::Held` command ends.
+    pub release: bool,
+    /// Programs by `argv[0]`, over the built-in ones.
+    pub programs: BTreeMap<String, Program>,
+    /// The most commands' directories the agent keeps (64 on the real one).
+    pub keep_cmds: usize,
+    /// Set: the workspace has no room for the next upload.
+    pub disk_full: bool,
+    /// Set: the next command cannot spawn.
+    pub fail_spawn: bool,
+    /// Set: the agent hangs up on the next `exec` without answering it (a
+    /// transport failure after the exec was sent).
+    pub hang_up_on_exec: bool,
+    /// Set: every agent connection's `ready` says this protocol version, as an
+    /// image built from another commit's agent would.
+    pub ready_v: Option<u8>,
+    /// Set: the next frame of this type's name (`"wait"`, `"cmd_kill"`, ...) is
+    /// answered `unknown_frame`, as an agent that does not know the type does.
+    pub unknown_frame: Option<String>,
+    /// Set: the next command is oom-killed while it runs (`oom: true`).
+    pub oom_next: bool,
+    /// Set: the next detached command ends as one whose log reached the
+    /// agent's cap (`capped: true`, killed by `SIGKILL`).
+    pub capped_next: bool,
+    /// Set: the default program's `é` is split across two frames.
+    pub split_utf8: bool,
+    /// Plain execs in flight (the connection is their life), by handle.
+    pub plain: BTreeMap<u64, Cmd>,
+    /// Guest Unix socket paths (`/run/...` or `/work/...`) mapped to host test sockets.
+    pub unix_targets: BTreeMap<String, std::path::PathBuf>,
+    /// Set: the next `connect` frame is refused with `code::REFUSED`.
+    pub refuse_next_connect: bool,
+    /// Set: the next `PUT /v1/vms/{id}/grants` fails with 500 `internal`.
+    pub fail_grants: bool,
+    /// Set: the next `POST /v1/vms/{id}/start` boots the VM and then fails with 500.
+    pub fail_start_after_boot: bool,
+    n: AtomicU64,
+}
+
+impl Default for Fake {
+    fn default() -> Self {
+        Fake {
+            vms: BTreeMap::new(),
+            requests: vec![],
+            frames: vec![],
+            limits: Limits::default(),
+            fail_next: None,
+            fail_on: None,
+            delay: vec![],
+            frame_delay: vec![],
+            boot_ms: 0,
+            boot_fail: false,
+            work: "rw".into(),
+            cpu_usec: 1_433_000,
+            duration_ms: 7498,
+            ingress_bytes: 12360,
+            egress_bytes: 7555,
+            names: json!({
+                "github.com": {"granted": 2, "refused": {}},
+                "pastebin.com": {"granted": 0, "refused": {"not_allowed": 1}},
+            }),
+            disk_used_bytes: 183_500_800,
+            mem_available_bytes: 812_851_200,
+            pong_ms: 0,
+            cmd_exit: 3,
+            stdout_bytes: 0,
+            slow_ms: 0,
+            sleep_unit_ms: 100,
+            release: false,
+            programs: BTreeMap::new(),
+            keep_cmds: 64,
+            disk_full: false,
+            fail_spawn: false,
+            hang_up_on_exec: false,
+            ready_v: None,
+            unknown_frame: None,
+            oom_next: false,
+            capped_next: false,
+            split_utf8: false,
+            plain: BTreeMap::new(),
+            unix_targets: BTreeMap::new(),
+            refuse_next_connect: false,
+            fail_grants: false,
+            fail_start_after_boot: false,
+            n: AtomicU64::new(0),
+        }
+    }
+}
+
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+impl Fake {
+    pub fn next(&self) -> u64 {
+        self.n.fetch_add(1, Ordering::SeqCst)
+    }
+
+    /// A guest ended on its own (the kernel panicked, say): stopped, its
+    /// usage in `last_end`, its running commands lost at the next boot.
+    pub fn crash(&mut self, id: &str) {
+        self.tick();
+        if self.vms.get(id).is_some_and(|v| v.running()) {
+            let u = self.usage_values();
+            end_vm(self.vms.get_mut(id).unwrap(), "crash", &u);
+        }
+    }
+
+    /// The runner restarted: every guest that ran is stopped, `runner_restart`.
+    pub fn restart(&mut self) {
+        self.tick();
+        let u = self.usage_values();
+        for vm in self.vms.values_mut().filter(|v| v.running()) {
+            end_vm(vm, "runner_restart", &u);
+        }
+    }
+
+    /// What a session's end reports, as every end reports the same.
+    pub(crate) fn usage_values(&self) -> Usage {
+        (self.cpu_usec, self.duration_ms, self.egress_bytes, self.ingress_bytes, self.names.clone())
+    }
+
+    /// Deadlines pass: a running guest past its deadline is ended.
+    pub fn tick(&mut self) {
+        let t = now_ms();
+        let ids: Vec<String> = self
+            .vms
+            .iter()
+            .filter(|(_, v)| v.running() && v.deadline_ms.is_some_and(|d| d <= t))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let u = self.usage_values();
+        for id in ids {
+            end_vm(self.vms.get_mut(&id).unwrap(), "deadline", &u);
+        }
+    }
+
+    /// The sum of every guest's disk size, running or stopped.
+    fn disks_bytes(&self) -> i64 {
+        self.vms.values().map(|v| v.disk_mib << 20).sum()
+    }
+
+    fn free(&self) -> i64 {
+        self.limits.state_free_bytes - self.disks_bytes()
+    }
+
+    /// Boots a guest: the filesystem resized to its disk, the commands of
+    /// the last session lost, the deadline taken. The caller waits for
+    /// `boot_ms` before answering, as the runner waits for `ready`.
+    #[allow(clippy::too_many_arguments)]
+    fn boot(
+        &mut self,
+        id: &str,
+        vcpus: i64,
+        mem_mib: i64,
+        names: Vec<String>,
+        any_name: bool,
+        deadline_ms: i64,
+        opts: BootOpts,
+    ) -> Result<(), Response> {
+        let t = now_ms();
+        let lim = self.limits.clone();
+        if self.vms.values().filter(|v| v.running()).count() >= lim.slots {
+            return Err(error(StatusCode::TOO_MANY_REQUESTS, "limit", "no slot free"));
+        }
+        if vcpus > lim.vcpus_max || mem_mib > lim.mem_mib_max {
+            return Err(error(StatusCode::TOO_MANY_REQUESTS, "limit", "over a limit of this runner"));
+        }
+        let max = lim.max_lifetime_secs * 1000;
+        if deadline_ms <= t || deadline_ms > t + max {
+            return Err(error(StatusCode::BAD_REQUEST, "bad_request", "the deadline is in the past or too far"));
+        }
+        let vm = self.vms.get_mut(id).unwrap();
+        for c in vm.ws.cmds.values_mut().filter(|c| c.running()) {
+            c.exit = Some(json!({"exit_code": null, "lost": true, "ended_ms": t}));
+        }
+        vm.fs_mib = vm.disk_mib;
+        vm.state = "running".into();
+        vm.vcpus = vcpus;
+        vm.mem_mib = mem_mib;
+        vm.names = names;
+        vm.any_name = any_name;
+        vm.started_ms = Some(t);
+        vm.deadline_ms = Some(deadline_ms);
+        vm.boot_ms = Some(self.boot_ms as i64);
+        vm.work = self.work.clone();
+        vm.daemon_entrypoint = opts.daemon_entrypoint;
+        vm.bundle = opts.bundle;
+        vm.cap_enabled = opts.cap_enabled;
+        vm.principal = opts.principal;
+        vm.grants = opts.grants;
+        Ok(())
+    }
+
+    /// What a running guest's end reports, as the runner's stop answer.
+    pub(crate) fn stop_vm(&mut self, id: &str) {
+        self.tick();
+        if self.vms.get(id).is_some_and(|v| v.running()) {
+            let u = self.usage_values();
+            end_vm(self.vms.get_mut(id).unwrap(), "halt", &u);
+        }
+    }
+
+    fn program(&self, argv: &[String]) -> Program {
+        if let Some(p) = argv.first().and_then(|a| self.programs.get(a)) {
+            return p.clone();
+        }
+        match argv.first().map(String::as_str) {
+            // A command a test needs to find still running, however slow the machine: it ends
+            // when it is killed. A numbered sleep is for a test that waits for the end.
+            Some("sleep") if argv.get(1).map(String::as_str) == Some("infinity") => Program::Never,
+            Some("sleep") => Program::Sleep {
+                ms: argv.get(1).and_then(|n| n.parse::<u64>().ok()).unwrap_or(1) * self.sleep_unit_ms,
+                stdout: b"detached\n".to_vec(),
+                exit: 0,
+            },
+            Some("git") if argv.get(1).map(String::as_str) == Some("clone") => {
+                Program::Instant { stderr: vec![], stdout: vec![b"Cloning into '/work/sandbox'...\n".to_vec()], exit: 0 }
+            }
+            Some("mkdir") => Program::Instant { stderr: vec![], stdout: vec![], exit: 0 },
+            Some("yes") if self.stdout_bytes > 0 => Program::Instant {
+                stderr: vec![],
+                stdout: vec![vec![b'x'; self.stdout_bytes]],
+                exit: self.cmd_exit,
+            },
+            Some("yes") => Program::Never,
+            _ if self.slow_ms > 0 => Program::Slow { every_ms: self.slow_ms, lines: 2, exit: 0 },
+            _ => {
+                let stdout = if self.stdout_bytes > 0 {
+                    vec![vec![b'x'; self.stdout_bytes]]
+                } else if self.split_utf8 {
+                    // "é\n" as [0xC3] and [0xA9, 0x0A]: a character cut in two.
+                    vec![vec![0xC3], vec![0xA9, 0x0A]]
+                } else {
+                    vec![b"out\n".to_vec()]
+                };
+                Program::Instant { stderr: vec![b"err\n".to_vec()], stdout, exit: self.cmd_exit }
+            }
+        }
+    }
+}
+
+/// A session's end as the fake reports it: CPU, duration, bytes, names.
+pub(crate) type Usage = (i64, i64, i64, i64, Value);
+
+/// Ends a running guest: its usage recorded, its running commands lost.
+pub(crate) fn end_vm(vm: &mut Vm, reason: &str, u: &Usage) {
+    let (cpu_usec, duration_ms, egress_bytes, ingress_bytes, names) = u;
+    let t = now_ms();
+    let mut usage = json!({
+        "cpu_usec": cpu_usec,
+        "duration_ms": duration_ms,
+        "egress_bytes": egress_bytes,
+        "ingress_bytes": ingress_bytes,
+        "names": names,
+    });
+    if !vm.next_caps.is_null() {
+        usage["caps"] = vm.next_caps.clone();
+    }
+    vm.last_end = Some(json!({
+        "reason": reason, "at_ms": t,
+        "usage": usage,
+    }));
+    vm.state = "stopped".into();
+    for s in vm.tunnels.drain(..) {
+        let _ = s.shutdown(std::net::Shutdown::Both);
+    }
+    for cmd in vm.ws.cmds.values_mut().filter(|c| c.running()) {
+        cmd.exit = Some(json!({"exit_code": null, "lost": true, "ended_ms": t}));
+        cmd.wake.1.notify_all();
+    }
+}
+
+fn error(status: StatusCode, code: &str, message: &str) -> Response {
+    (status, Json(json!({"error": {"code": code, "message": message}}))).into_response()
+}
+
+/// A refusal, as a handler's answer.
+fn refuse(status: StatusCode, code: &str, message: &str) -> Result<Response, Response> {
+    Err(error(status, code, message))
+}
+
+fn ok(v: Value) -> Result<Response, Response> {
+    Ok(Json(v).into_response())
+}
+
+fn valid_id(id: &str) -> bool {
+    let b = id.as_bytes();
+    (1..=40).contains(&b.len())
+        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+}
+
+/// A name as the proxy takes it: a hostname with at least one dot, or
+/// `*.suffix` (a hostname with a dot after the star), never an address literal.
+fn valid_name(n: &str) -> bool {
+    let n = n.strip_prefix("*.").unwrap_or(n);
+    let labels: Vec<&str> = n.split('.').collect();
+    !n.is_empty()
+        && n.len() <= 253
+        && labels.len() >= 2
+        && labels.iter().all(|l| {
+            !l.is_empty()
+                && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && !l.bytes().all(|b| b.is_ascii_digit())
+        })
+        && n.parse::<std::net::IpAddr>().is_err()
+}
+
+fn opt_i64(v: &Value, k: &str) -> Option<i64> {
+    v.get(k)?.as_i64()
+}
+
+fn want_i64(v: &Value, k: &str) -> Result<i64, Response> {
+    v.get(k)
+        .and_then(Value::as_i64)
+        .ok_or_else(|| error(StatusCode::BAD_REQUEST, "bad_request", &format!("{k} is missing or not an integer")))
+}
+
+/// The names and the any-name flag of a create, a start or a names call.
+fn want_names(v: &Value) -> Result<(Vec<String>, bool), Response> {
+    let names = match v.get("names") {
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|n| n.as_str().map(str::to_owned))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| error(StatusCode::BAD_REQUEST, "bad_request", "names must be strings"))?,
+        None => vec![],
+        Some(_) => return Err(error(StatusCode::BAD_REQUEST, "bad_request", "names must be an array")),
+    };
+    if names.iter().any(|n| !valid_name(n)) {
+        return Err(error(StatusCode::BAD_REQUEST, "bad_request", "a name is not a hostname the proxy takes"));
+    }
+    let any = v.get("any_name").and_then(Value::as_bool).unwrap_or(false);
+    Ok((names, any))
+}
+
+struct BootOpts {
+    daemon_entrypoint: Option<String>,
+    bundle: Option<String>,
+    cap_enabled: bool,
+    principal: Option<Value>,
+    grants: Option<Value>,
+}
+
+fn want_boot_opts(v: &Value) -> Result<BootOpts, Response> {
+    // As the real runner (deny_unknown_fields): the withdrawn key is refused.
+    if v.get("daemon_isolation").is_some() {
+        return Err(error(StatusCode::BAD_REQUEST, "bad_request", "unknown field `daemon_isolation`"));
+    }
+    let daemon_entrypoint = match v.get("daemon_entrypoint") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => return Err(error(StatusCode::BAD_REQUEST, "bad_request", "daemon_entrypoint must be a string")),
+    };
+    let bundle = match v.get("bundle") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => return Err(error(StatusCode::BAD_REQUEST, "bad_request", "bundle must be a string")),
+    };
+    let cap_enabled = match v.get("cap_enabled") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(error(StatusCode::BAD_REQUEST, "bad_request", "cap_enabled must be a boolean")),
+    };
+    let principal = match v.get("principal") {
+        None | Some(Value::Null) => None,
+        Some(o) if o.is_object() => Some(o.clone()),
+        Some(_) => return Err(error(StatusCode::BAD_REQUEST, "bad_request", "principal must be an object")),
+    };
+    let grants = match v.get("grants") {
+        None | Some(Value::Null) => None,
+        Some(o) if o.is_object() => Some(o.clone()),
+        Some(_) => return Err(error(StatusCode::BAD_REQUEST, "bad_request", "grants must be an object")),
+    };
+    Ok(BootOpts {
+        daemon_entrypoint,
+        bundle,
+        cap_enabled,
+        principal,
+        grants,
+    })
+}
+
+/// Removes what earlier runs of this helper left in the temp dir: a directory
+/// named exactly `{prefix}<pid>-<n>` whose pid is no longer a running process.
+/// Anything else, and anything of a live pid (this one included), stays.
+/// Without procfs (another OS, a stripped container) every pid would look dead,
+/// so then nothing is swept.
+fn sweep_dead_runs(prefix: &str) {
+    if !std::path::Path::new("/proc/self").exists() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(rest) = name.to_str().and_then(|n| n.strip_prefix(prefix)) else { continue };
+        let Some((pid, n)) = rest.split_once('-') else { continue };
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        if !digits(pid) || !digits(n) || std::path::Path::new("/proc").join(pid).exists() {
+            continue;
+        }
+        let _ = std::fs::remove_dir_all(entry.path());
+    }
+}
+
+/// Starts the fake on a fresh Unix socket; the path is the broker's `[runners.*].socket`.
+pub async fn start_fake() -> (FakeRef, std::path::PathBuf) {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static SWEEP: std::sync::Once = std::sync::Once::new();
+    // The directories are never removed (the callers get only the path), so a
+    // run clears the ones earlier runs left, once per process.
+    SWEEP.call_once(|| sweep_dead_runs("sbx-runner-"));
+    let f: FakeRef = Arc::new(Mutex::new(Fake::default()));
+    let dir = std::env::temp_dir().join(format!(
+        "sbx-runner-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("api.sock");
+    let l = tokio::net::UnixListener::bind(&path).unwrap();
+    let router = Router::new()
+        .route("/v1/vms/{id}/open", axum::routing::post(open))
+        .fallback(handle)
+        .layer(DefaultBodyLimit::max(1 << 20))
+        .with_state(f.clone());
+    tokio::spawn(async move { axum::serve(l, router).await });
+    (f, path)
+}
+
+async fn handle(
+    State(f): State<FakeRef>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let key = format!("{method} {uri} {}", String::from_utf8_lossy(&body));
+    let delay = f.lock().unwrap().delay.iter().find(|(k, _)| key.contains(k.as_str())).map(|d| d.1);
+    let r = answer(&f, method, uri, headers, body).await;
+    let r = r.unwrap_or_else(|r| r);
+    if let Some(ms) = delay {
+        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+    }
+    r
+}
+
+fn request_id(headers: &HeaderMap) -> Option<String> {
+    headers.get("broker-request-id").and_then(|v| v.to_str().ok()).map(str::to_string)
+}
+
+fn record(f: &mut Fake, method: &Method, uri: &Uri, headers: &HeaderMap, body: &[u8]) {
+    f.requests.push(Recorded {
+        method: method.to_string(),
+        path: uri.path().to_string(),
+        query: uri.query().unwrap_or("").to_string(),
+        body: body.to_vec(),
+        request_id: request_id(headers),
+    });
+}
+
+async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Result<Response, Response> {
+    {
+        let mut g = f.lock().unwrap();
+        g.tick();
+        record(&mut g, &method, &uri, &headers, &body);
+        let key = format!("{method} {} {}", uri.path(), String::from_utf8_lossy(&body));
+        if g.fail_on.as_ref().is_some_and(|(k, _, _)| key.contains(k.as_str())) {
+            let (_, st, b) = g.fail_on.take().unwrap();
+            return Ok((StatusCode::from_u16(st).unwrap(), Json(b)).into_response());
+        }
+        if let Some((st, b)) = g.fail_next.take() {
+            let mut r = (StatusCode::from_u16(st).unwrap(), Json(b)).into_response();
+            r.headers_mut().insert("set-cookie", "leak=1".parse().unwrap());
+            return Ok(r);
+        }
+    }
+    if body.len() > 64 << 10 {
+        return refuse(StatusCode::BAD_REQUEST, "bad_request", "bodies are at most 64 KiB");
+    }
+    let jb: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let segs: Vec<&str> = uri.path().trim_start_matches('/').split('/').collect();
+    match (method.as_str(), segs.as_slice()) {
+        ("GET", ["v1", "health"]) => {
+            let g = f.lock().unwrap();
+            ok(json!({
+                "version": 1, "running": g.vms.values().filter(|v| v.running()).count(),
+                "slots_free": g.limits.slots.saturating_sub(g.vms.values().filter(|v| v.running()).count()),
+                "state_free_bytes": g.free().max(0), "disks_bytes": g.disks_bytes(),
+                "mem_available_bytes": 8_i64 << 30,
+                // A budget of 3584 MiB, each running guest taking 704 (512 and the overheads).
+                "mem_budget_mib": 3584, "mem_budget_free_mib": 3584 - 704 * g.vms.values().filter(|v| v.running()).count() as i64,
+            }))
+        }
+        ("POST", ["v1", "vms"]) => {
+            let id = jb["id"].as_str().unwrap_or("").to_string();
+            if !valid_id(&id) {
+                return refuse(StatusCode::BAD_REQUEST, "bad_request", "the id must match ^[a-z0-9][a-z0-9-]{0,39}$");
+            }
+            let vcpus = want_i64(&jb, "vcpus")?;
+            let mem_mib = want_i64(&jb, "mem_mib")?;
+            let (names, any_name) = want_names(&jb)?;
+            let deadline_ms = want_i64(&jb, "deadline_ms")?;
+            let boot_opts = want_boot_opts(&jb)?;
+            // Everything under the lock, and no await while it is held: the
+            // guest is made (its disk new or a copy), then booted.
+            let made: Result<(), Response> = (|| {
+                let mut g = f.lock().unwrap();
+                if g.vms.contains_key(&id) {
+                    return Err(error(StatusCode::CONFLICT, "exists", "a guest of this id exists"));
+                }
+                let disk_mib = match jb.get("disk") {
+                    Some(Value::Object(d)) => match (d.get("new_mib").and_then(Value::as_i64), d.get("copy_of").and_then(Value::as_str)) {
+                        (Some(n), None) => n,
+                        (None, Some(src)) => {
+                            let Some(src) = g.vms.get(src).filter(|v| v.state == "stopped") else {
+                                return Err(error(StatusCode::CONFLICT, "conflict", "copy_of must name a stopped guest"));
+                            };
+                            let vm = Vm {
+                                state: "starting".into(),
+                                vcpus,
+                                mem_mib,
+                                disk_mib: src.disk_mib,
+                                fs_mib: 0,
+                                started_ms: None,
+                                deadline_ms: None,
+                                boot_ms: None,
+                                names: vec![],
+                                any_name: false,
+                                last_end: None,
+                                work: String::new(),
+                                disk_used_base: src.disk_used_base,
+                                ws: clone_ws(&src.ws),
+                                tunnels: vec![],
+                                daemon_entrypoint: None,
+                                bundle: None,
+                                cap_enabled: false,
+                                principal: None,
+                                grants: None,
+                                next_caps: Value::Null,
+                            };
+                            // A copy holds the source's turn (its sparse file
+                            // is read), as the runner's `cp` does.
+                            g.vms.insert(id.clone(), vm);
+                            return Ok(());
+                        }
+                        _ => return Err(error(StatusCode::BAD_REQUEST, "bad_request", "disk is {\"new_mib\": n} or {\"copy_of\": \"<id>\"}")),
+                    },
+                    _ => return Err(error(StatusCode::BAD_REQUEST, "bad_request", "disk is required")),
+                };
+                if disk_mib > g.limits.disk_mib_max || g.disks_bytes() + (disk_mib << 20) > g.limits.disks_max_bytes {
+                    return Err(error(StatusCode::TOO_MANY_REQUESTS, "limit", "over a limit of this runner"));
+                }
+                if g.free() - (disk_mib << 20) < g.limits.state_reserve_bytes {
+                    return Err(error(StatusCode::TOO_MANY_REQUESTS, "limit", "the state filesystem is below its reserve"));
+                }
+                let base = g.disk_used_bytes;
+                g.vms.insert(
+                    id.clone(),
+                    Vm {
+                        state: "starting".into(),
+                        vcpus,
+                        mem_mib,
+                        disk_mib,
+                        fs_mib: 0,
+                        started_ms: None,
+                        deadline_ms: None,
+                        boot_ms: None,
+                        names: vec![],
+                        any_name: false,
+                        last_end: None,
+                        work: String::new(),
+                        disk_used_base: base,
+                        ws: Workspace::default(),
+                        tunnels: vec![],
+                        daemon_entrypoint: None,
+                        bundle: None,
+                        cap_enabled: false,
+                        principal: None,
+                        grants: None,
+                        next_caps: Value::Null,
+                    },
+                );
+                Ok(())
+            })();
+            match made {
+                Err(r) => Ok(r),
+                Ok(()) => boot_or_fail(f, &id, vcpus, mem_mib, names, any_name, deadline_ms, boot_opts).await,
+            }
+        }
+        ("GET", ["v1", "vms"]) => {
+            let g = f.lock().unwrap();
+            ok(json!({"vms": g.vms.iter().map(|(id, v)| v.obj(id)).collect::<Vec<_>>()}))
+        }
+        ("GET", ["v1", "vms", id]) => match f.lock().unwrap().vms.get(*id) {
+            Some(vm) => ok(vm.obj(id)),
+            None => refuse(StatusCode::NOT_FOUND, "not_found", "no such guest"),
+        },
+        ("POST", ["v1", "vms", id, "start"]) => {
+            let vcpus = want_i64(&jb, "vcpus")?;
+            let mem_mib = want_i64(&jb, "mem_mib")?;
+            let (names, any_name) = want_names(&jb)?;
+            let deadline_ms = want_i64(&jb, "deadline_ms")?;
+            let boot_opts = want_boot_opts(&jb)?;
+            let checked: Result<(), Response> = {
+                let g = f.lock().unwrap();
+                match g.vms.get(*id) {
+                    None => Err(error(StatusCode::NOT_FOUND, "not_found", "no such guest")),
+                    Some(vm) if vm.state != "stopped" => Err(error(StatusCode::CONFLICT, "conflict", "the guest is not stopped")),
+                    Some(_) => Ok(()),
+                }
+            };
+            match checked {
+                Err(r) => Ok(r),
+                Ok(()) => {
+                    let res = boot_or_fail(f, id, vcpus, mem_mib, names, any_name, deadline_ms, boot_opts).await;
+                    let fail_after = {
+                        let mut g = f.lock().unwrap();
+                        std::mem::take(&mut g.fail_start_after_boot)
+                    };
+                    if res.is_ok() && fail_after {
+                        return refuse(StatusCode::INTERNAL_SERVER_ERROR, "internal", "timed out after boot");
+                    }
+                    res
+                }
+            }
+        }
+        ("POST", ["v1", "vms", id, "stop"]) => {
+            // Halt the guest, then wait the halt's grace before answering.
+            let stopped: Result<i64, Response> = {
+                let mut g = f.lock().unwrap();
+                if !g.vms.contains_key(*id) {
+                    Err(error(StatusCode::NOT_FOUND, "not_found", "no such guest"))
+                } else {
+                    g.tick();
+                    g.stop_vm(id);
+                    Ok(g.boot_ms as i64)
+                }
+            };
+            let boot = match stopped {
+                Err(r) => return Ok(r),
+                Ok(b) => b,
+            };
+            tokio::time::sleep(std::time::Duration::from_millis(boot as u64)).await;
+            let g = f.lock().unwrap();
+            ok(g.vms[*id].obj(id))
+        }
+        ("POST", ["v1", "vms", id, "deadline"]) => {
+            let mut g = f.lock().unwrap();
+            let t = now_ms();
+            let max = g.limits.max_lifetime_secs * 1000;
+            let deadline_ms = want_i64(&jb, "deadline_ms")?;
+            let Some(vm) = g.vms.get_mut(*id) else {
+                return refuse(StatusCode::NOT_FOUND, "not_found", "no such guest");
+            };
+            if !vm.running() {
+                return refuse(StatusCode::CONFLICT, "conflict", "the guest is not running");
+            }
+            if deadline_ms <= t || deadline_ms > t + max || vm.started_ms.is_some_and(|s| deadline_ms > s + max) {
+                return refuse(StatusCode::BAD_REQUEST, "bad_request", "the deadline is in the past or too far");
+            }
+            vm.deadline_ms = Some(deadline_ms);
+            ok(vm.obj(id))
+        }
+        ("PUT", ["v1", "vms", id, "names"]) => {
+            let mut g = f.lock().unwrap();
+            let (names, any_name) = want_names(&jb)?;
+            let Some(vm) = g.vms.get_mut(*id) else {
+                return refuse(StatusCode::NOT_FOUND, "not_found", "no such guest");
+            };
+            if !vm.running() {
+                return refuse(StatusCode::CONFLICT, "conflict", "the guest is not running");
+            }
+            vm.names = names;
+            vm.any_name = any_name;
+            ok(vm.obj(id))
+        }
+        ("PUT", ["v1", "vms", id, "grants"]) => {
+            let mut g = f.lock().unwrap();
+            if g.fail_grants {
+                g.fail_grants = false;
+                return refuse(StatusCode::INTERNAL_SERVER_ERROR, "internal", "no");
+            }
+            let Some(grants) = jb.get("grants").filter(|v| v.is_object()).cloned() else {
+                return refuse(StatusCode::BAD_REQUEST, "bad_request", "grants must be an object");
+            };
+            let Some(vm) = g.vms.get_mut(*id) else {
+                return refuse(StatusCode::NOT_FOUND, "not_found", "no such guest");
+            };
+            if !vm.running() {
+                return refuse(StatusCode::CONFLICT, "conflict", "the guest is not running");
+            }
+            if !vm.cap_enabled {
+                return refuse(
+                    StatusCode::CONFLICT,
+                    "conflict",
+                    "capabilities are not enabled on this guest",
+                );
+            }
+            vm.grants = Some(grants);
+            ok(vm.obj(id))
+        }
+        ("POST", ["v1", "vms", id, "disk"]) => {
+            let mut g = f.lock().unwrap();
+            let new_mib = want_i64(&jb, "new_mib")?;
+            let lim = g.limits.clone();
+            let disks = g.disks_bytes();
+            let Some(vm) = g.vms.get_mut(*id) else {
+                return refuse(StatusCode::NOT_FOUND, "not_found", "no such guest");
+            };
+            if vm.state != "stopped" {
+                return refuse(StatusCode::CONFLICT, "conflict", "a stopped guest's disk alone grows");
+            }
+            if new_mib < vm.disk_mib {
+                return refuse(StatusCode::CONFLICT, "conflict", "a disk grows only");
+            }
+            if new_mib > lim.disk_mib_max || disks - (vm.disk_mib << 20) + (new_mib << 20) > lim.disks_max_bytes {
+                return refuse(StatusCode::TOO_MANY_REQUESTS, "limit", "over a limit of this runner");
+            }
+            vm.disk_mib = new_mib;
+            ok(vm.obj(id))
+        }
+        ("DELETE", ["v1", "vms", id]) => {
+            let mut g = f.lock().unwrap();
+            if !g.vms.contains_key(*id) {
+                return refuse(StatusCode::NOT_FOUND, "not_found", "no such guest");
+            }
+            g.stop_vm(id);
+            let _vm = g.vms.remove(*id).unwrap();
+            // The usage of a guest deleted while it runs is ledgered by the
+            // broker before it deletes: the runner's answer is 204 alone.
+            Ok(StatusCode::NO_CONTENT.into_response())
+        }
+        _ => refuse(StatusCode::NOT_FOUND, "not_found", "no such call"),
+    }
+}
+
+/// A copy of a workspace: its files, directories and symlinks, none of its
+/// commands.
+fn clone_ws(ws: &Workspace) -> Workspace {
+    Workspace {
+        files: ws.files.clone(),
+        dirs: ws.dirs.clone(),
+        symlinks: ws.symlinks.clone(),
+        cmds: BTreeMap::new(),
+        order: vec![],
+    }
+}
+
+/// Boots a guest just made, or fails the whole create: `boot_failed`, and
+/// everything made is removed (docs/runner.md). Waits for the boot as the
+/// runner waits for the agent's `ready`. The lock is let go meanwhile.
+#[allow(clippy::too_many_arguments)]
+async fn boot_or_fail(
+    f: &FakeRef,
+    id: &str,
+    vcpus: i64,
+    mem_mib: i64,
+    names: Vec<String>,
+    any_name: bool,
+    deadline_ms: i64,
+    opts: BootOpts,
+) -> Result<Response, Response> {
+    let ms = {
+        let mut g = f.lock().unwrap();
+        if g.boot_fail {
+            g.boot_fail = false;
+            g.vms.remove(id);
+            return refuse(StatusCode::BAD_GATEWAY, "boot_failed", "the guest did not come up");
+        }
+        match g.boot(id, vcpus, mem_mib, names, any_name, deadline_ms, opts) {
+            Ok(()) => g.boot_ms,
+            Err(r) => return Err(r),
+        }
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+    let mut g = f.lock().unwrap();
+    g.tick();
+    ok(g.vms[id].obj(id))
+}
+
+/// `POST /v1/vms/{id}/open`: the upgrade (101), then the agent's protocol,
+/// relayed to the fake agent on a socketpair as the real runner relays it to
+/// the guest's vsock.
+async fn open(State(f): State<FakeRef>, Path(id): Path<String>, mut req: Request) -> Response {
+    {
+        let mut g = f.lock().unwrap();
+        g.tick();
+        let request_id = request_id(req.headers());
+        g.requests.push(Recorded { method: "POST".into(), path: format!("/v1/vms/{id}/open"), query: String::new(), body: vec![], request_id });
+        if let Some((st, b)) = g.fail_next.take() {
+            return (StatusCode::from_u16(st).unwrap(), Json(b)).into_response();
+        }
+    }
+    let upgrade = req
+        .headers()
+        .get("upgrade")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|u| u == "sb-agent")
+        && req.headers().get("connection").and_then(|v| v.to_str().ok()).is_some_and(|c| c.to_ascii_lowercase().contains("upgrade"));
+    if !upgrade {
+        return error(StatusCode::BAD_REQUEST, "bad_request", "open is an upgrade: Connection: upgrade, Upgrade: sb-agent");
+    }
+    let running = f.lock().unwrap().vms.get(&id).map(|v| v.running());
+    match running {
+        None => return error(StatusCode::NOT_FOUND, "not_found", "no such guest"),
+        Some(false) => return error(StatusCode::CONFLICT, "conflict", "the guest is not running"),
+        Some(true) => {}
+    }
+    let on = hyper::upgrade::on(&mut req);
+    let (host, agent_side) = std::os::unix::net::UnixStream::pair().unwrap();
+    host.set_nonblocking(true).unwrap();
+    let mut host = tokio::net::UnixStream::from_std(host).unwrap();
+    let f2 = f.clone();
+    let id2 = id.clone();
+    tokio::spawn(async move {
+        // A thread of its own, not the runtime's blocking pool: a test's
+        // runtime waits for those at its end, and a wait on a long command
+        // would hold it.
+        std::thread::spawn(move || agent::session(f2, id2, agent_side));
+        match on.await {
+            Ok(up) => {
+                let mut up = hyper_util::rt::TokioIo::new(up);
+                let _ = tokio::io::copy_bidirectional(&mut up, &mut host).await;
+            }
+            Err(e) => eprintln!("fake runner: upgrade failed: {e}"),
+        }
+        // The relay's end closes the agent's side.
+        drop(host);
+    });
+    (StatusCode::SWITCHING_PROTOCOLS, [("connection", "upgrade"), ("upgrade", "sb-agent")]).into_response()
+}

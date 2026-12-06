@@ -30,7 +30,7 @@ use sb_cap_gateway::{start, Running};
 use sb_runner::cap::{CapRegistry, Principal};
 
 mod common;
-use common::hub::{Hub, Mint};
+use common::hub::{Hub, Mint, NOT_KNOWN_YET};
 use common::{app_pem, call, parse, request, uid, until, Reply, KEY};
 
 // ------------------------------------------------------------------ the log
@@ -345,6 +345,10 @@ impl Rig {
         let hub = Hub::start(server, Some(dir.path().join("hub")), &INSTALLATIONS).await;
         let cfg = Config::parse(&config_text(dir.path(), &hub.authority(), tls)).unwrap_or_else(|e| panic!("{e:?}"));
         let running = start(&cfg).await.unwrap();
+        // Every token in these tests is new when it is used, and what they show of a 403 or
+        // a 404 is what a call is once its token is not new: asked once, passed on. So this
+        // gateway asks nothing again for a new token, but in the test that turns it on.
+        running.gateway.net.minter.set_new_waits(&[]);
         let reg = CapRegistry::new(dir.path().join("register.sock"), Some(uid()));
         Rig { dir, cfg, running: Some(running), reg, hub }
     }
@@ -386,7 +390,7 @@ impl Rig {
 
     fn metrics(&self) -> String {
         let gw = self.gateway();
-        gw.metrics.render(gw.table.len(), gw.quotas.inflight(), gw.net.minter.counts())
+        gw.metrics.render(gw.table.len(), gw.quotas.inflight(), gw.net.minter.counts(), gw.net.minter.repeats())
     }
 }
 
@@ -882,6 +886,118 @@ async fn a_401_forgets_the_token_and_the_call_is_made_once_more_and_only_once() 
         assert_eq!((issued.len(), calls.len()), (7, 8));
         assert_eq!(calls[6].header("authorization"), Some(issued[5].basic().as_str()));
         assert_eq!(calls[7].header("authorization"), Some(issued[6].basic().as_str()));
+    }
+}
+
+/// A test's two waits before a call is made again for a new token: the
+/// gateway does as it does when it serves, and no test waits a second.
+const SOON: [Duration; 2] = [Duration::from_millis(1), Duration::from_millis(2)];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_token_the_code_host_does_not_know_yet_is_asked_with_again_and_is_one_call_to_its_caller() {
+    let rig = Rig::new().await;
+    rig.gateway().net.minter.set_new_waits(&SOON);
+    rig.grant(json!({"hub.pr": repos(&["example-org/*"]), "git.push": repos(&["example-org/*"])})).await.unwrap();
+    let pulls = |repo: &str| format!("/call/hub.pr/repos/example-org/{repo}/pulls");
+    let carried = |from: usize| -> Vec<String> { rig.hub.calls()[from..].iter().map(|c| c.header("authorization").unwrap_or("").to_string()).collect() };
+    let bearer = |n: usize| format!("Bearer {}", rig.hub.issued()[n].token);
+
+    // A 404 to the request that caused the mint: the caller sees the answer to the same
+    // call made again, with the same token and the same body.
+    rig.hub.knob(|k| {
+        k.unknown.insert(1, (404, 1));
+    });
+    let body = br#"{"title":"sent twice, the same"}"#;
+    let r = rig.send("POST", &pulls("one"), &[("Content-Type", "application/json")], body).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let calls = rig.hub.calls();
+    assert_eq!((rig.hub.mints().len(), calls.len()), (1, 2), "one token, not forgotten and not minted again");
+    assert_eq!(carried(0), vec![bearer(0); 2]);
+    assert_eq!((calls[0].body.as_slice(), calls[1].body.as_slice()), (&body[..], &body[..]));
+
+    // Never known: three requests, and the third answer is the caller's as the code host
+    // gave it, its own status and its own words.
+    rig.hub.knob(|k| {
+        k.unknown.insert(2, (404, usize::MAX));
+    });
+    let r = rig.get(&pulls("two")).await;
+    assert_eq!(r.refusal(), (404, "-"), "the code host's own answer, not a refusal of the gateway's");
+    assert_eq!(String::from_utf8_lossy(&r.body), NOT_KNOWN_YET);
+    assert_eq!((rig.hub.mints().len(), rig.hub.calls().len()), (2, 5));
+    assert_eq!(carried(2), vec![bearer(1); 3]);
+
+    // A 401 to a token minted a moment ago is the same fault: the same token again, and
+    // none minted in its place (the other tests' gateway, for which no token is new, forgets
+    // one and mints another).
+    rig.hub.knob(|k| {
+        k.reject.insert(3, 1);
+    });
+    let r = rig.get(&pulls("four")).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!((rig.hub.mints().len(), rig.hub.calls().len()), (3, 7));
+    assert_eq!(carried(5), vec![bearer(2); 2]);
+    // It is the token held: the next call carries it.
+    assert_eq!(rig.get(&pulls("four")).await.status, 200);
+    assert_eq!((rig.hub.mints().len(), carried(7)), (3, vec![bearer(2)]));
+
+    // The fault this is for: a push's first request, the refs, in the moment its token was minted.
+    let mut again = 4;
+    if git_ready() {
+        let repo = rig.repo("example-org", "three").await;
+        rig.hub.knob(|k| {
+            k.unknown.insert(4, (404, 2));
+        });
+        let r = rig.get("/call/git.push/example-org/three/info/refs?service=git-receive-pack").await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        assert_eq!(advertised(&r.body, "refs/heads/main"), Some(repo.head.clone()));
+        assert_eq!((rig.hub.mints().len(), rig.hub.calls().len()), (4, 11));
+        assert_eq!(carried(8), vec![rig.hub.issued()[3].basic(); 3]);
+        again += 2;
+    }
+    let git = again == 6;
+
+    // The API says 403 of a token it does not know yet, where it can be asked: the same.
+    let (issued, before) = (rig.hub.mints().len(), rig.hub.calls().len());
+    rig.hub.knob(|k| {
+        k.unknown.insert(issued + 1, (403, 1));
+    });
+    let r = rig.get(&pulls("five")).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!((rig.hub.mints().len(), rig.hub.calls().len()), (issued + 1, before + 2));
+    assert_eq!(carried(before), vec![bearer(issued); 2]);
+    again += 1;
+
+    // To its caller each was one call: a unit of the day, a row of the audit with the
+    // answer that was passed on, whatever the code host was asked for it.
+    let held = rig.get("/_grants").await.json();
+    assert_eq!((&held["capabilities"]["hub.pr"]["used_today"], &held["capabilities"]["git.push"]["used_today"]), (&json!(5), &json!(u64::from(git))));
+    let rows = rig.audit(5 + usize::from(git)).await;
+    let mut kept: Vec<(&str, &str, u16)> = rows.iter().map(|r| (r.capability.as_str(), r.outcome.as_str(), r.status)).collect();
+    kept.sort_unstable();
+    let mut want = vec![("hub.pr", "granted", 200), ("hub.pr", "granted", 200), ("hub.pr", "granted", 200), ("hub.pr", "granted", 200), ("hub.pr", "granted", 404)];
+    if git {
+        want.insert(0, ("git.push", "granted", 200));
+    }
+    assert_eq!(kept, want);
+    // The calls made again are counted, and each is a line of the log: the status and
+    // which repeat it was. No upstream, no capability, no repository, no path, no token.
+    let metrics = rig.metrics();
+    assert!(metrics.contains(&format!("sb_cap_github_new_token_retries_total {again}\n")), "{metrics}");
+    assert!(metrics.contains(&format!("sb_cap_github_token_mints_total{{outcome=\"ok\"}} {}\n", rig.hub.mints().len())), "{metrics}");
+    let log = logged();
+    let lines: Vec<&str> = log.lines().filter(|l| l.contains("a token minted a moment ago was refused")).collect();
+    let said = |status: u16, attempt: usize| lines.iter().filter(|l| l.contains("INFO") && l.ends_with(&format!("after a wait what=\"call\" status={status} attempt={attempt}"))).count();
+    assert_eq!((said(404, 1), said(404, 2)), (2 + usize::from(git), 1 + usize::from(git)), "{lines:?}");
+    assert_eq!((said(401, 1), said(401, 2)), (1, 0), "{lines:?}");
+    assert_eq!((said(403, 1), said(403, 2)), (1, 0), "{lines:?}");
+    assert_eq!(lines.len(), again, "{lines:?}");
+    for line in &lines {
+        for word in ["hub", "example-org", "one", "two", "three", "four", "five", "pulls", "git.push", "info/refs"] {
+            assert!(!line.contains(word), "{word}: {line}");
+        }
+    }
+    for i in rig.hub.issued() {
+        assert!(!log.contains(&i.token) && !log.contains(&i.basic()) && !metrics.contains(&i.token));
     }
 }
 

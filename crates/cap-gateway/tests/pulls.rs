@@ -229,6 +229,10 @@ impl Rig {
         );
         let cfg = Config::parse(&text).unwrap_or_else(|e| panic!("{e:?}"));
         let running = start(&cfg).await.unwrap();
+        // Every token in these tests is new when it is used, and what they show of a 403 or
+        // a 404 is what a call is once its token is not new: asked once, passed on. So this
+        // gateway asks nothing again for a new token, but in the test that turns it on.
+        running.gateway.net.minter.set_new_waits(&[]);
         let reg = CapRegistry::new(dir.path().join("register.sock"), Some(uid()));
         let rig = Rig { dir, cfg, running: Some(running), reg, hub };
         // The pull requests there are: one of the caller's own, and each way of not being one.
@@ -753,6 +757,28 @@ async fn a_401_to_the_lookup_forgets_the_token_and_asks_once_more_and_only_once(
     assert_eq!(rig.get(&read(12)).await.status, 200);
     assert_eq!(tokens(before), vec![4, 4]);
     assert_eq!(rig.hub.mints().len(), 4);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_404_to_the_lookup_with_a_new_token_is_asked_again_before_it_means_not_ones_own() {
+    let rig = Rig::new().await;
+    // As a serving gateway does it, with waits a test can sit through.
+    rig.gateway().net.minter.set_new_waits(&[Duration::from_millis(1), Duration::from_millis(2)]);
+    rig.grant_all().await;
+    let read = |n: u64| format!("/call/pr.read/repos/{REPO}/pulls/{n}");
+    let token = |s: &Seen| s.header("authorization").map(str::to_string);
+
+    // The code host does not know the token yet, and says of the caller's own pull request
+    // what it says of none at all. Asked again with the same token, it knows: the call is sent.
+    rig.hub.knob(|k| {
+        k.unknown.insert(1, (404, 1));
+    });
+    let r = rig.get(&read(7)).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(rig.asked_since(0), vec![lookup("7"); 3], "the lookup refused, the lookup again, the call");
+    let carried: Vec<Option<String>> = rig.hub.calls().iter().map(token).collect();
+    assert_eq!(carried, vec![Some(format!("Bearer {}", rig.hub.issued()[0].token)); 3]);
+    assert_eq!((rig.hub.mints().len(), rig.used("pr.read").await), (1, 1), "one token, and to its caller one call");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

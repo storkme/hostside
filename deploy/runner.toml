@@ -1,6 +1,7 @@
 # The runner's configuration (docs/runner.md, *Config*): /etc/sandbox-broker/runner.toml.
 # `sb-runner --check-config [PATH]` validates it and starts nothing. A value that does not
 # parse, a path that is not there, or a firecracker not named so, stops the start.
+# What must agree with the other files in deploy/: docs/config-map.md.
 
 # HTTP/1.1 on a Unix socket; the broker's uid alone is admitted (the socket is its file, 0600).
 listen = { path = "/run/sb-runner/api.sock", uid = "sandbox-broker" }
@@ -18,6 +19,15 @@ proxy_uid_base = 910000       # slot n's proxy runs as uid and gid proxy_uid_bas
 # pool of uids and vsock CIDs, one per running guest, and rarely what binds.
 slots = 12                    # guests at once, at most
 own_addresses = []            # beyond the interfaces' own prefixes, which are always refused
+# Capabilities (docs/cap.md): needed as soon as one agent in the broker's config has a grant.
+# Without them the runner refuses every create of such an agent: the client gets a 500
+# (`broker_internal`), and the broker's log has the runner's words, "capabilities are not
+# configured on this runner". All five together or none; `sb-runner --check-config` says so.
+#cap_front = "/opt/sb-runner/sb-cap-front"
+#cap_uid_base = 920000                           # slot n's capability front runs as uid and gid cap_uid_base + n
+#cap_front_sock = "/run/sb-cap/front.sock"        # the same path as [listen] front_sock in sb-cap.toml
+#cap_register_sock = "/run/sb-cap/register.sock"  # the same path as [listen] register_sock in sb-cap.toml
+#cap_service_uid = 950                            # the gateway's uid, as a number: `id -u sb-cap`
 
 [limits]
 vcpus_max = 2
@@ -28,10 +38,13 @@ vcpus_max = 2
 # proxy, and the runner itself): 5632 MiB leaves 512 MiB for the runner (and a copy_of's cp).
 # With the overheads below (192 MiB a guest) that fits 8 guests of 512 MiB (8 x 704 = 5632 exactly),
 # or 9 of 384 (5184), or 3 of 1536 (5184), or 3 of 1536 + 1 of 256 (exactly 5632).
+# A guest with capabilities on takes cap_front_mem_mib more (224 MiB a guest in all): then it is
+# 7 guests of 512 MiB (5152), or 9 of 384 (5472), or 3 of 1536 (5280).
 mem_budget_mib = 5632
 mem_mib_max = 1536            # the most one guest may ask; the default is 2048
 vmm_overhead_mib = 128        # added to a guest's memory for its Firecracker's memory.max
 proxy_mem_mib = 64            # the proxy's memory.max
+cap_front_mem_mib = 32        # a capability front's memory.max; counted for a guest with capabilities on
 disk_mib_max = 16384
 # Disks are sparse and admitted by their sizes, so these two protect the host only on a state
 # filesystem that holds both (here 110 GiB): give state_dir a filesystem of its own of that size,

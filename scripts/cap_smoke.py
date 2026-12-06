@@ -2093,6 +2093,14 @@ def smoke_own_pulls(cap_sock_path, mock, gw_audit, broker_audit):
             ("whose fork is gone", gone, 200, 6, "the code host was asked whose it is each time"),
             ("that does not exist", missing, 404, 6, "the code host was asked whose it is each time"),
         ]:
+            if answered == 404:
+                # The gateway asks again, twice at most, when a 401, a 403 or a 404 is the answer to a
+                # token it minted less than five seconds ago: for that long the real code host may
+                # not know a new token yet. This phase is quick enough for its two tokens (minted by
+                # the calls above) to be that new still, and then the six questions counted here
+                # would be up to twelve, by the clock. So they are asked once both tokens are past
+                # that age: six seconds, one more than the five, since the gateway counts whole seconds.
+                time.sleep(6)
             at = len(api())
             got = ask(six(n))
             new = api()[at:]

@@ -734,11 +734,12 @@ impl Runtime {
         if req.cap_enabled {
             let reg = self.cap_registry.as_ref().expect("checked in resolve_cap_opts");
             let cap_uid = slot.cap_uid.expect("checked in Config::check");
-            if reg
+            if let Err(e) = reg
                 .set(slot.n, cap_uid, principal.clone().unwrap(), grants.clone())
                 .await
-                .is_err()
             {
+                // The cause stays in the log; the client's answer is the same.
+                tracing::error!(id = %req.id, slot = slot.n, error = %e, "capability registration failed");
                 undo(self, Some(slot), true);
                 return Err(ApiError::boot_failed("capability registration failed"));
             }
@@ -815,11 +816,12 @@ impl Runtime {
         if req.cap_enabled {
             let reg = self.cap_registry.as_ref().expect("checked in resolve_cap_opts");
             let cap_uid = slot.cap_uid.expect("checked in Config::check");
-            if reg
+            if let Err(e) = reg
                 .set(slot.n, cap_uid, principal.clone().unwrap(), grants.clone())
                 .await
-                .is_err()
             {
+                // The cause stays in the log; the client's answer is the same.
+                tracing::error!(id, slot = slot.n, error = %e, "capability registration failed");
                 guest.update(|m| {
                     m.state = State::Stopped;
                     m.slot = None;
@@ -1199,7 +1201,10 @@ impl Runtime {
         let generation = reg
             .set(live.slot.n, cap_uid, principal, grants.clone())
             .await
-            .map_err(|_| ApiError::internal("capability registration failed"))?;
+            .map_err(|e| {
+                tracing::error!(id, slot = live.slot.n, error = %e, "capability registration failed");
+                ApiError::internal("capability registration failed")
+            })?;
         *live.grants.lock().unwrap() = grants.clone();
         if grants_shrunk_or_changed(&prev_grants, &grants) {
             live.handle

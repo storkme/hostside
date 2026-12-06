@@ -39,6 +39,17 @@ const MAX_ANSWER: usize = 64 * 1024;
 /// The most tokens held at once.
 const MAX_ENTRIES: usize = 128;
 
+/// How long a token is new, in seconds. GitHub does not honour a token it
+/// has just made everywhere at once: for its first seconds a call that
+/// carries it may be answered `401`, as if there were no such token, or
+/// `403` or `404`, as if the token could not reach the repository it was
+/// minted for.
+pub const NEW_FOR_SECS: u64 = 5;
+
+/// The waits before a call that a new token was refused is made again: one
+/// wait, then one more, and the answer after that is the caller's.
+pub const NEW_WAITS: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(2)];
+
 /// A GitHub App's private key.
 pub struct AppKey {
     pair: ring::rsa::KeyPair,
@@ -140,6 +151,25 @@ impl App {
 
 /// An installation token, wiped when the last holder lets go of it.
 pub type Token = Arc<Zeroizing<String>>;
+
+/// When a token was minted, by the minter's clock. It is all a caller is
+/// told of a token besides the token itself, and it says nothing but to the
+/// minter ([`Minter::again`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Born(u64);
+
+/// What is to be done with a call the code host refused a token
+/// ([`Minter::again`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Again {
+    /// The token is new: the call is made again with it, after this wait.
+    After(Duration),
+    /// The token is new, and the call has been made again as often as one
+    /// may be: the answer is the caller's.
+    Spent,
+    /// The token is not new: the answer means what it says.
+    Old,
+}
 
 /// Why there is no token: a closed list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -275,8 +305,13 @@ struct Ask<'a> {
 /// A token held, and the two times that say how long it is good for.
 struct Entry {
     token: Token,
+    /// When the mint was asked: what `expires_at` is judged against
+    /// ([`Entry::fresh`]), as it always was.
     minted_at: u64,
     expires_at: u64,
+    /// When the mint's answer was in hand: from here the token is new
+    /// ([`Born`]). A slow mint does not make a token old before it is used.
+    born: u64,
 }
 
 impl Entry {
@@ -359,7 +394,7 @@ async fn mint(app: &App, own: &Own, installation: u64, repo: &str, permissions: 
             return Err(MintError::BadAnswer);
         }
     }
-    Ok(Entry { token: Arc::new(token), minted_at: now, expires_at })
+    Ok(Entry { token: Arc::new(token), minted_at: now, expires_at, born: now })
 }
 
 /// What a token is for: no two of these share one.
@@ -409,7 +444,11 @@ pub struct Minter {
     cache: Mutex<Cache>,
     minted: AtomicU64,
     failed: AtomicU64,
+    /// Calls made again because a new token was refused.
+    again: AtomicU64,
     clock: Clock,
+    /// `NEW_WAITS`, but in a test (`set_new_waits`).
+    new_waits: RwLock<Vec<Duration>>,
 }
 
 impl Default for Minter {
@@ -436,8 +475,8 @@ impl Minter {
         Minter::with_clock(Arc::new(|| SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())))
     }
 
-    fn with_clock(clock: Clock) -> Minter {
-        Minter { cache: Mutex::new(Cache::default()), minted: AtomicU64::new(0), failed: AtomicU64::new(0), clock }
+    pub(crate) fn with_clock(clock: Clock) -> Minter {
+        Minter { cache: Mutex::new(Cache::default()), minted: AtomicU64::new(0), failed: AtomicU64::new(0), again: AtomicU64::new(0), clock, new_waits: RwLock::new(NEW_WAITS.to_vec()) }
     }
 
     fn cache(&self) -> std::sync::MutexGuard<'_, Cache> {
@@ -473,6 +512,12 @@ impl Minter {
     /// ask is told to the callers who were waiting on it and is not kept:
     /// the next caller asks again.
     pub async fn token(&self, app: &App, own: &Own, installation: u64, repo: &str, permissions: &BTreeMap<String, String>) -> Result<Token, MintError> {
+        self.token_born(app, own, installation, repo, permissions).await.map(|(token, _)| token)
+    }
+
+    /// [`Minter::token`], and when the token was minted: what a caller
+    /// whose call is then refused asks [`Minter::again`] with.
+    pub async fn token_born(&self, app: &App, own: &Own, installation: u64, repo: &str, permissions: &BTreeMap<String, String>) -> Result<(Token, Born), MintError> {
         if !scoped(repo, permissions) {
             return Err(MintError::Unscoped);
         }
@@ -481,7 +526,7 @@ impl Minter {
         let mut state = slot.state.lock().await;
         let now = (self.clock)();
         if let Some(entry) = state.entry.as_ref().filter(|e| e.fresh(now)) {
-            return Ok(Arc::clone(&entry.token));
+            return Ok((Arc::clone(&entry.token), Born(entry.born)));
         }
         // An ask finished while this caller waited, and failed: that was
         // this caller's ask too.
@@ -494,12 +539,15 @@ impl Minter {
         let result = mint(app, own, installation, repo, permissions, now).await;
         slot.flights.fetch_add(1, Ordering::SeqCst);
         match result {
-            Ok(entry) => {
-                let token = Arc::clone(&entry.token);
+            Ok(mut entry) => {
+                // The age of the token counts from the moment the mint returned,
+                // by the clock as it is now and not as it was before the ask.
+                entry.born = (self.clock)().max(entry.minted_at);
+                let held = (Arc::clone(&entry.token), Born(entry.born));
                 state.entry = Some(entry);
                 state.failed = None;
                 self.minted.fetch_add(1, Ordering::Relaxed);
-                Ok(token)
+                Ok(held)
             }
             Err(e) => {
                 state.failed = Some(e);
@@ -509,9 +557,26 @@ impl Minter {
         }
     }
 
-    /// Forget one entry (the upstream answered 401 with it).
-    pub fn evict(&self, app: &str, installation: u64, repo: &str, permissions: &BTreeMap<String, String>) {
-        self.cache().slots.remove(&Key::new(app, installation, repo, permissions));
+    /// Forget one entry, if it is `used`: the token the upstream answered
+    /// `401` to. What is held for the key now may be another, minted by a
+    /// caller who was quicker, and that one stays. The tokens are compared
+    /// by identity (`Arc::ptr_eq`), not by value: the caller holds `used`,
+    /// so no other token can be at its address.
+    ///
+    /// This never waits. The slot's lock is held across a whole mint, which
+    /// can take as long as the upstream's timeout, and a caller with its
+    /// answer in hand must not sit behind it. If the lock is taken, nothing
+    /// is forgotten: a mint under way has already let go of the entry it
+    /// replaces, so there is nothing to forget; and if it was only a reader
+    /// handing the token out, the token stays until the next `401` to it
+    /// evicts it.
+    pub fn evict(&self, app: &str, installation: u64, repo: &str, permissions: &BTreeMap<String, String>, used: &Token) {
+        let slot = self.cache().slots.get(&Key::new(app, installation, repo, permissions)).map(|(slot, _)| Arc::clone(slot));
+        let Some(slot) = slot else { return };
+        let Ok(mut state) = slot.state.try_lock() else { return };
+        if state.entry.as_ref().is_some_and(|e| Arc::ptr_eq(&e.token, used)) {
+            state.entry = None;
+        }
     }
 
     /// Forget everything (a key reload). An ask in flight still answers its
@@ -524,10 +589,57 @@ impl Minter {
     pub fn counts(&self) -> (u64, u64) {
         (self.minted.load(Ordering::Relaxed), self.failed.load(Ordering::Relaxed))
     }
+
+    /// Whether a call that the code host answered `401`, `403` or `404`,
+    /// carrying a token minted at `born`, is to be made again with that
+    /// token, and after how long a wait. The token is new for
+    /// `NEW_FOR_SECS`, by the minter's clock, read now and not when the
+    /// call was sent. While it is, the call is made again
+    /// ([`Again::After`]) until it has been as many times as there are
+    /// waits (`made_again` times so far), and then no more
+    /// ([`Again::Spent`]). A clock that has gone back leaves a token new,
+    /// and the waits still bound the call. This only judges; a call that is
+    /// then made again says so ([`Minter::made_again`]).
+    pub fn again(&self, born: Born, made_again: usize) -> Again {
+        let waits = self.new_waits.read().unwrap_or_else(|e| e.into_inner());
+        if waits.is_empty() || (self.clock)().saturating_sub(born.0) >= NEW_FOR_SECS {
+            return Again::Old;
+        }
+        match waits.get(made_again) {
+            Some(wait) => Again::After(*wait),
+            None => Again::Spent,
+        }
+    }
+
+    /// A call was made again because a new token was refused: its wait is
+    /// over and the request goes out.
+    pub fn made_again(&self) {
+        self.again.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Calls made again because a new token was refused.
+    pub fn repeats(&self) -> u64 {
+        self.again.load(Ordering::Relaxed)
+    }
+
+    /// For a test, which cannot wait seconds and whose every token is new:
+    /// other waits than `NEW_WAITS`, or none, with which no token is new
+    /// and nothing is made again for one. It can only shrink the rule: at
+    /// most as many waits as `NEW_WAITS` has, each at most as long as the
+    /// built-in one at its place, so that no caller of the library can raise
+    /// the number of requests a call makes or the time it waits. No setting
+    /// reaches this.
+    #[doc(hidden)]
+    pub fn set_new_waits(&self, waits: &[Duration]) {
+        let kept: Vec<Duration> = waits.iter().zip(NEW_WAITS).map(|(wait, most)| (*wait).min(most)).collect();
+        *self.new_waits.write().unwrap_or_else(|e| e.into_inner()) = kept;
+    }
 }
 
+// Open to the crate for what `plan`'s tests stand a code host up with: the
+// key, the mock and the minter whose clock a test holds.
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::outbound::testing::{loopback, nothing_own, resolver, Ca, BOTH};
     use crate::outbound::{Base, BoxIo, ConnectError};
@@ -540,7 +652,7 @@ mod tests {
 
     // Two keys made for these tests alone (`openssl genrsa 2048`), as the
     // base64 of their PKCS#1 form; the PEM around them is put on below.
-    const KEY_ONE: &[&str] = &[
+    pub(crate) const KEY_ONE: &[&str] = &[
         "MIIEowIBAAKCAQEAp0uAJd9OZtLlbdhMa2JspGOx1uRetvxOSYNClftzgFHwJRBIH6kF+6UMMA3pLi1NLnkpkvydEfdpOrnFhDNR",
         "UZOn51P4h5AZUmaGPSHlTv3qk99tFkERP2RomPu9YFalMC4UfUVARZ3epjG1fc5LieVW0I7X7/CAggqjVsSRbMUzaXvLq9K4LGDi",
         "2m3LNIakGmbP4kqXy1cKIzauN9Dt9bUiNDOtDl+V6MS2ShYmj+SLVwBCocR9jff3OsB7OQq4ei4vcpwKhcgt8G/nCQk6T0rfTmvI",
@@ -584,7 +696,7 @@ mod tests {
         format!("-----{} {label}-----\n{body}\n-----{} {label}-----\n", "BEGIN", "END")
     }
 
-    fn pem_of(lines: &[&str]) -> String {
+    pub(crate) fn pem_of(lines: &[&str]) -> String {
         armor(PKCS1, &lines.join("\n"))
     }
 
@@ -629,7 +741,7 @@ mod tests {
     }
 
     /// 2026-12-02T10:00:00Z.
-    const T0: u64 = 1_796_205_600;
+    pub(crate) const T0: u64 = 1_796_205_600;
 
     #[test]
     fn the_jwt_is_rs256_over_the_claims_github_asks_for() {
@@ -744,7 +856,7 @@ mod tests {
 
     #[test]
     fn a_token_is_fresh_until_five_minutes_or_a_quarter_of_its_life_before_its_end() {
-        let entry = |life| Entry { token: Arc::new(Zeroizing::new("tok-1".into())), minted_at: T0, expires_at: T0 + life };
+        let entry = |life| Entry { token: Arc::new(Zeroizing::new("tok-1".into())), minted_at: T0, expires_at: T0 + life, born: T0 };
         let hour = entry(3600);
         assert!(hour.fresh(T0) && hour.fresh(T0 + 3299));
         assert!(!hour.fresh(T0 + 3300) && !hour.fresh(T0 + 3600) && !hour.fresh(T0 + 9999));
@@ -758,15 +870,15 @@ mod tests {
 
     /// One request as the mock saw it.
     #[derive(Clone)]
-    struct Call {
+    pub(crate) struct Call {
         method: Method,
-        path: String,
+        pub(crate) path: String,
         headers: HeaderMap,
-        body: Bytes,
+        pub(crate) body: Bytes,
     }
 
     impl Call {
-        fn header(&self, name: &str) -> &str {
+        pub(crate) fn header(&self, name: &str) -> &str {
             self.headers.get(name).map_or("", |v| v.to_str().unwrap())
         }
 
@@ -780,39 +892,41 @@ mod tests {
     }
 
     /// What the mock answers: after `delay`, and once `hold` (if any) lets one through.
-    struct Reply {
+    pub(crate) struct Reply {
         status: u16,
         body: String,
         /// Say, as GitHub does, that the token is for the one repository asked for.
         scoped: bool,
         delay: Duration,
         hold: Option<Arc<Semaphore>>,
+        /// One more header on the answer.
+        pub(crate) header: Option<(&'static str, &'static str)>,
     }
 
-    fn reply(status: u16, body: impl Into<String>) -> Reply {
-        Reply { status, body: body.into(), scoped: false, delay: Duration::ZERO, hold: None }
+    pub(crate) fn reply(status: u16, body: impl Into<String>) -> Reply {
+        Reply { status, body: body.into(), scoped: false, delay: Duration::ZERO, hold: None, header: None }
     }
 
     /// GitHub's answer to a mint that worked.
-    fn granted(token: &str, expires_at: &str) -> Reply {
+    pub(crate) fn granted(token: &str, expires_at: &str) -> Reply {
         Reply { scoped: true, ..reply(201, serde_json::json!({"token": token, "expires_at": expires_at}).to_string()) }
     }
 
-    const IN_AN_HOUR: &str = "2026-12-02T11:00:00Z";
+    pub(crate) const IN_AN_HOUR: &str = "2026-12-02T11:00:00Z";
 
     /// A mock of GitHub's API on the loopback: every request is kept, and
     /// answered by `script` (which is told how many came before it).
-    struct Mock {
-        port: u16,
+    pub(crate) struct Mock {
+        pub(crate) port: u16,
         calls: Arc<Mutex<Vec<Call>>>,
     }
 
     impl Mock {
-        fn hits(&self) -> usize {
+        pub(crate) fn hits(&self) -> usize {
             self.calls.lock().unwrap().len()
         }
 
-        fn call(&self, i: usize) -> Call {
+        pub(crate) fn call(&self, i: usize) -> Call {
             self.calls.lock().unwrap()[i].clone()
         }
     }
@@ -860,7 +974,11 @@ mod tests {
                             if let Some(hold) = &reply.hold {
                                 hold.acquire().await.unwrap().forget();
                             }
-                            Ok::<_, std::convert::Infallible>(hyper::Response::builder().status(reply.status).header("content-type", "application/json").body(Full::new(Bytes::from(reply.body))).unwrap())
+                            let mut answer = hyper::Response::builder().status(reply.status).header("content-type", "application/json");
+                            if let Some((name, value)) = reply.header {
+                                answer = answer.header(name, value);
+                            }
+                            Ok::<_, std::convert::Infallible>(answer.body(Full::new(Bytes::from(reply.body))).unwrap())
                         }
                     });
                     let _ = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(io), service).await;
@@ -870,7 +988,7 @@ mod tests {
         Mock { port, calls }
     }
 
-    async fn mock(script: impl Fn(usize, &Call) -> Reply + Send + Sync + 'static) -> Mock {
+    pub(crate) async fn mock(script: impl Fn(usize, &Call) -> Reply + Send + Sync + 'static) -> Mock {
         mock_on(None, script).await
     }
 
@@ -892,7 +1010,7 @@ mod tests {
     }
 
     /// A minter whose clock the test holds.
-    fn minter_at(start: u64) -> (Minter, Arc<AtomicU64>) {
+    pub(crate) fn minter_at(start: u64) -> (Minter, Arc<AtomicU64>) {
         let now = Arc::new(AtomicU64::new(start));
         let clock = Arc::clone(&now);
         (Minter::with_clock(Arc::new(move || clock.load(Ordering::SeqCst))), now)
@@ -1090,6 +1208,36 @@ mod tests {
         assert_eq!(minter.counts(), (6, 0));
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn evict_never_waits_behind_a_mint_and_the_mint_is_kept() {
+        let hold = Arc::new(Semaphore::new(0));
+        let held = Arc::clone(&hold);
+        let github = mock(move |n, _| Reply { hold: (n == 1).then(|| Arc::clone(&held)), ..granted(&format!("tok-{n}"), IN_AN_HOUR) }).await;
+        let (minter, now) = minter_at(T0);
+        let minter = Arc::new(minter);
+        let (gh, own) = (Arc::new(app(github.port)), Arc::new(nothing_own()));
+        let old = minter.token(&gh, &own, 987, "widgets", &write()).await.unwrap();
+        // The token is due for a new one; the ask for it is held at the code host.
+        now.store(T0 + 3300, Ordering::SeqCst);
+        let asking = {
+            let (minter, gh, own) = (Arc::clone(&minter), Arc::clone(&gh), Arc::clone(&own));
+            tokio::spawn(async move { minter.token(&gh, &own, 987, "widgets", &write()).await })
+        };
+        while github.hits() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // A caller with a 401 to the old token in hand is not kept waiting for that ask: evict is
+        // not async, and with the lock taken it returns and forgets nothing.
+        minter.evict("gh", 987, "widgets", &write(), &old);
+        assert!(!asking.is_finished());
+        hold.add_permits(1);
+        let new = asking.await.unwrap().unwrap();
+        assert_eq!(new.as_str(), "tok-1");
+        // What the ask brought back is held, and is handed to the next caller.
+        assert!(Arc::ptr_eq(&new, &minter.token(&gh, &own, 987, "widgets", &write()).await.unwrap()));
+        assert_eq!((github.hits(), minter.counts()), (2, (2, 0)));
+    }
+
     async fn held(minter: &Minter, gh: &App, own: &Own) -> String {
         minter.token(gh, own, 987, "widgets", &write()).await.unwrap().as_str().to_string()
     }
@@ -1125,6 +1273,86 @@ mod tests {
         now.store(T0 + 6, Ordering::SeqCst);
         assert_eq!(held(&minter, &gh, &own).await, "short-1");
         assert_eq!(github.hits(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_token_is_new_for_five_seconds_and_a_call_it_was_refused_is_made_again_twice_at_most() {
+        let github = mock(|n, _| granted(&format!("tok-{}", n + 1), IN_AN_HOUR)).await;
+        let (minter, now) = minter_at(T0);
+        let (app, own) = (app(github.port), nothing_own());
+        let (token, born) = minter.token_born(&app, &own, 987, "widgets", &write()).await.unwrap();
+        assert_eq!(token.as_str(), "tok-1");
+        // New: one second's wait, then two, then no more, however new the token still is.
+        let (first, second) = (Again::After(Duration::from_secs(1)), Again::After(Duration::from_secs(2)));
+        assert_eq!((minter.again(born, 0), minter.again(born, 1)), (first, second));
+        assert_eq!((minter.again(born, 2), minter.again(born, 3), minter.again(born, usize::MAX)), (Again::Spent, Again::Spent, Again::Spent));
+        assert_eq!(minter.repeats(), 0, "judging counts nothing: a call made again says so ([`Minter::made_again`])");
+        // By the minter's clock, read when it is asked: new in its fifth second, not after.
+        now.store(T0 + NEW_FOR_SECS - 1, Ordering::SeqCst);
+        assert_eq!((minter.again(born, 0), minter.again(born, 2)), (first, Again::Spent));
+        for later in [NEW_FOR_SECS, NEW_FOR_SECS + 1, 3000, u64::MAX - T0] {
+            now.store(T0 + later, Ordering::SeqCst);
+            assert_eq!((minter.again(born, 0), minter.again(born, 1), minter.again(born, 2)), (Again::Old, Again::Old, Again::Old), "{later}");
+        }
+        assert_eq!(minter.repeats(), 0);
+        minter.made_again();
+        assert_eq!(minter.repeats(), 1);
+        // The token held is handed out with the time it was minted, not the time it is handed out:
+        // an old token is no newer for being asked for again.
+        now.store(T0 + 60, Ordering::SeqCst);
+        let (again, held) = minter.token_born(&app, &own, 987, "widgets", &write()).await.unwrap();
+        assert!(Arc::ptr_eq(&again, &token) && held == born);
+        assert_eq!(minter.again(held, 0), Again::Old);
+        // One minted now is new now.
+        let (other, young) = minter.token_born(&app, &own, 987, "gadgets", &write()).await.unwrap();
+        assert_eq!(other.as_str(), "tok-2");
+        assert_eq!(minter.again(young, 0), first);
+        // A clock that went back leaves it new, and the waits are still two.
+        now.store(T0 - 100, Ordering::SeqCst);
+        assert_eq!((minter.again(young, 1), minter.again(young, 2)), (second, Again::Spent));
+        // Nothing here asked the code host for anything but the two tokens, or forgot one.
+        assert_eq!((github.hits(), minter.counts(), minter.repeats()), (2, (2, 0), 1));
+
+        // A test's waits, and none: with none, no token is new and nothing is made again.
+        minter.set_new_waits(&[Duration::from_millis(3)]);
+        assert_eq!((minter.again(young, 0), minter.again(young, 1)), (Again::After(Duration::from_millis(3)), Again::Spent));
+        minter.set_new_waits(&[]);
+        assert_eq!((minter.again(young, 0), minter.again(young, 1)), (Again::Old, Again::Old));
+        // What a gateway that is serving waits: the constants, which no setting reaches.
+        assert_eq!(NEW_WAITS, [Duration::from_secs(1), Duration::from_secs(2)]);
+        assert_eq!(NEW_FOR_SECS, 5);
+        assert_eq!(*Minter::new().new_waits.read().unwrap(), NEW_WAITS);
+
+        // And they can only shrink the rule: no more waits than the built-in ones, none longer.
+        let hour = Duration::from_secs(3600);
+        minter.set_new_waits(&[hour, hour, hour, hour]);
+        assert_eq!(*minter.new_waits.read().unwrap(), NEW_WAITS);
+        minter.set_new_waits(&[Duration::from_millis(5), hour]);
+        assert_eq!(*minter.new_waits.read().unwrap(), [Duration::from_millis(5), NEW_WAITS[1]]);
+    }
+
+    #[tokio::test]
+    async fn a_token_is_new_from_when_its_mint_returned() {
+        // The mint is answered slowly: the clock reads T0 when it was asked and T0 + 9 when the
+        // answer came back. The token has been in hand for no time, and is as new as any.
+        let (minter, now) = minter_at(T0);
+        let clock = Arc::clone(&now);
+        let github = mock(move |_, _| {
+            clock.store(T0 + 9, Ordering::SeqCst);
+            granted("tok-1", IN_AN_HOUR)
+        })
+        .await;
+        let (app, own) = (app(github.port), nothing_own());
+        let (_, born) = minter.token_born(&app, &own, 987, "widgets", &write()).await.unwrap();
+        assert_eq!(minter.again(born, 0), Again::After(Duration::from_secs(1)));
+        // It stays new for as long as any other, counted from there.
+        now.store(T0 + 9 + NEW_FOR_SECS - 1, Ordering::SeqCst);
+        assert_eq!(minter.again(born, 0), Again::After(Duration::from_secs(1)));
+        now.store(T0 + 9 + NEW_FOR_SECS, Ordering::SeqCst);
+        assert_eq!(minter.again(born, 0), Again::Old);
+        // The one held is handed out with that same time, and is judged by the expiry as before.
+        let (_, held) = minter.token_born(&app, &own, 987, "widgets", &write()).await.unwrap();
+        assert_eq!((held, github.hits()), (born, 1));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1223,7 +1451,7 @@ mod tests {
             assert_eq!(minter.token(&app, &own, 988, "quick", &write()).await.unwrap().as_str(), "tok-quick");
             assert_eq!(minter.token(&app, &own, 987, "quick", &perms(&[("contents", "read")])).await.unwrap().as_str(), "tok-quick");
             // And the cache's other work goes on.
-            minter.evict("gh", 987, "nothing", &write());
+            minter.evict("gh", 987, "nothing", &write(), &Arc::new(Zeroizing::new("none".into())));
             assert_eq!(minter.counts().0, 3);
         })
         .await;
@@ -1254,15 +1482,25 @@ mod tests {
         let widgets = minter.token(&gh, &own, 987, "widgets", &write()).await.unwrap();
         let gadgets = minter.token(&gh, &own, 987, "gadgets", &write()).await.unwrap();
         // Evicting what is not held changes nothing.
-        minter.evict("gh", 987, "widgets", &perms(&[("contents", "read")]));
-        minter.evict("gh", 988, "widgets", &write());
-        minter.evict("gh-other", 987, "widgets", &write());
+        minter.evict("gh", 987, "widgets", &perms(&[("contents", "read")]), &widgets);
+        minter.evict("gh", 988, "widgets", &write(), &widgets);
+        minter.evict("gh-other", 987, "widgets", &write(), &widgets);
+        assert!(Arc::ptr_eq(&widgets, &minter.token(&gh, &own, 987, "widgets", &write()).await.unwrap()));
+        assert_eq!(github.hits(), 2);
+        // Nor does evicting a token that is not the one held, even one of the same words.
+        minter.evict("gh", 987, "widgets", &write(), &gadgets);
+        minter.evict("gh", 987, "widgets", &write(), &Arc::new(Zeroizing::new(widgets.as_str().to_string())));
         assert!(Arc::ptr_eq(&widgets, &minter.token(&gh, &own, 987, "widgets", &write()).await.unwrap()));
         assert_eq!(github.hits(), 2);
         // Evicting one leaves the other.
-        minter.evict("gh", 987, "widgets", &write());
-        assert_eq!(minter.token(&gh, &own, 987, "widgets", &write()).await.unwrap().as_str(), "tok-2");
+        minter.evict("gh", 987, "widgets", &write(), &widgets);
+        let newer = minter.token(&gh, &own, 987, "widgets", &write()).await.unwrap();
+        assert_eq!(newer.as_str(), "tok-2");
         assert!(Arc::ptr_eq(&gadgets, &minter.token(&gh, &own, 987, "gadgets", &write()).await.unwrap()));
+        assert_eq!(github.hits(), 3);
+        // A late eviction of the token that was refused leaves the newer one a caller minted since.
+        minter.evict("gh", 987, "widgets", &write(), &widgets);
+        assert!(Arc::ptr_eq(&newer, &minter.token(&gh, &own, 987, "widgets", &write()).await.unwrap()));
         assert_eq!(github.hits(), 3);
         // A flush leaves none, and what the cache held is let go of.
         let before = Arc::strong_count(&gadgets);

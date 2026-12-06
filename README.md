@@ -261,9 +261,11 @@ $broker` stops it. Keep socket paths short: unix socket paths are capped at
 108 bytes.
 
 [deploy/](deploy/) has example configs, the systemd units and the tmpfiles.d
-snippets: copy and edit them. `--check-config` checks a config against the
-host's users, so it passes only once the users and the tmpfiles directories
-exist.
+snippets: copy and edit them, and see [docs/config-map.md](docs/config-map.md)
+for which values must agree across them. `--check-config` checks a config against the
+host's users, so it passes only once the users exist. It does not look at the
+socket directories: make them with the tmpfiles snippet before the first
+start.
 
 ## Identity is the listener
 

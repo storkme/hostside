@@ -1,5 +1,6 @@
 # The capability gateway's unit (docs/cap.md). An example, as the others here are: copy it and
 # edit it with its config.
+# What must agree with the other files in deploy/: docs/config-map.md.
 [Unit]
 Description=sandbox-broker: the capability gateway (sb-cap)
 # The runner registers its guests here and reconnects until it can, so this is ordering alone:

@@ -594,11 +594,36 @@ impl Profile {
     }
 }
 
+/// What every program that reads a config prints for its problems: each as
+/// `sandbox-broker: {path}: {problem}`. The result is for a caller whose
+/// failure is printed behind one leading `sandbox-broker: ` (main's `fail`),
+/// so that prefix is left off the first line only; a problem that is itself
+/// several lines (a TOML error) carries it on its first line alone.
+pub fn problem_lines(path: &str, problems: &[String]) -> String {
+    problems
+        .iter()
+        .map(|p| format!("{path}: {p}"))
+        .collect::<Vec<_>>()
+        .join("\nsandbox-broker: ")
+}
+
 impl Config {
+    /// The config, or every problem with it joined one per line. See
+    /// [`Config::parse_all`] for the list itself.
     pub fn parse(text: &str) -> Result<Config, String> {
-        let cfg: Config = toml::from_str(text).map_err(|e| e.to_string())?;
-        cfg.validate()?;
-        Ok(cfg)
+        Config::parse_all(text).map_err(|p| p.join("\n"))
+    }
+
+    /// The config, or every problem with it, one string each. A TOML syntax
+    /// or type error is a single problem: nothing past it can be checked.
+    pub fn parse_all(text: &str) -> Result<Config, Vec<String>> {
+        let cfg: Config = toml::from_str(text).map_err(|e| vec![e.to_string()])?;
+        let problems = cfg.validate();
+        if problems.is_empty() {
+            Ok(cfg)
+        } else {
+            Err(problems)
+        }
     }
 
     /// How long the network may stay open for a sandbox of `agent` on
@@ -643,96 +668,114 @@ impl Config {
         })
     }
 
-    fn validate(&self) -> Result<(), String> {
+    /// Every problem with the config, one string each, in the order the rules
+    /// run. Empty means valid. A rule that rests on something an earlier rule
+    /// found wrong is skipped rather than reported again (no runners: the
+    /// agents' runner names are not looked up; a `_max` under 1: its
+    /// `_default` is not measured against it).
+    fn validate(&self) -> Vec<String> {
         let id = crate::rules::valid_id;
+        let mut p: Vec<String> = Vec::new();
         if let Some(a) = self.metrics_listen {
             if !a.ip().is_loopback() {
-                return Err("metrics_listen must be a loopback address".into());
+                p.push("metrics_listen must be a loopback address".into());
             }
         }
         if self.runners.is_empty() {
-            return Err("no runners configured: at least one [runners.<name>] with its socket".into());
+            p.push("no runners configured: at least one [runners.<name>] with its socket".into());
         }
         for (name, r) in &self.runners {
             if !id(name) {
-                return Err(format!("runner name {name:?} must match ^[A-Za-z0-9_-]+$"));
+                p.push(format!("runner name {name:?} must match ^[A-Za-z0-9_-]+$"));
             }
             if !r.socket.is_absolute() {
-                return Err(format!("runner {name}: socket must be an absolute path"));
+                p.push(format!("runner {name}: socket must be an absolute path"));
             }
         }
         if self.agents.is_empty() {
-            return Err("no agents configured".into());
+            p.push("no agents configured".into());
         }
         if self.audit.retention_days == 0 {
-            return Err("audit.retention_days must be at least 1: the audit's rows are pruned after it, and 0 would keep none".into());
+            p.push("audit.retention_days must be at least 1: the audit's rows are pruned after it, and 0 would keep none".into());
         }
         if self.runners.len() > 1 && self.agents.values().any(|a| a.runner.is_none()) {
-            return Err("with more than one runner, every agent names its runner".into());
+            p.push("with more than one runner, every agent names its runner".into());
         }
         for (name, g) in &self.cap_groups {
             if !(1..=MAX_VCPUS).contains(&g.max_vcpus) {
-                return Err(format!(
-                    "cap group {name}: max_vcpus must be 1..={MAX_VCPUS}"
-                ));
+                p.push(format!("cap group {name}: max_vcpus must be 1..={MAX_VCPUS}"));
             }
         }
-        let mut listeners = BTreeSet::new();
+        // Listener path -> the first agent that has it.
+        let mut listeners: BTreeMap<String, &str> = BTreeMap::new();
         for (name, a) in &self.agents {
             if !id(name) {
-                return Err(format!("agent name {name:?} must match ^[A-Za-z0-9_-]+$"));
+                p.push(format!("agent name {name:?} must match ^[A-Za-z0-9_-]+$"));
             }
             if !self.cap_groups.contains_key(&a.cap_group) {
-                return Err(format!("agent {name}: no cap group {:?}", a.cap_group));
+                p.push(format!("agent {name}: no cap group {:?}", a.cap_group));
             }
             if let Some(r) = &a.runner {
-                if !self.runners.contains_key(r) {
-                    return Err(format!("agent {name}: no runner {r:?}"));
+                // With no runners at all, that is already said once.
+                if !self.runners.is_empty() && !self.runners.contains_key(r) {
+                    p.push(format!("agent {name}: no runner {r:?}"));
                 }
             }
             let key = a.listen.path.display().to_string();
-            if !listeners.insert(key) {
-                return Err(format!("agent {name}: listener reused"));
+            match listeners.get(&key) {
+                Some(other) => p.push(format!(
+                    "agent {name}: listener reused (agent {other} has {key})"
+                )),
+                None => {
+                    listeners.insert(key, name.as_str());
+                }
             }
             if a.profiles.contains_key("deny-all") {
-                return Err(format!("agent {name}: deny-all is built in"));
+                p.push(format!("agent {name}: deny-all is built in"));
             }
-            if let Some(p) = a.profiles.keys().find(|p| !id(p)) {
-                return Err(format!("agent {name}: bad profile name {p:?}"));
+            for pn in a.profiles.keys().filter(|pn| !id(pn)) {
+                p.push(format!("agent {name}: bad profile name {pn:?}"));
             }
-            for (pname, p) in &a.profiles {
-                if p.open_secs.is_some_and(|n| n <= self.sweep.network_warn_secs) {
-                    return Err(format!(
+            for (pname, pr) in &a.profiles {
+                if pr.open_secs.is_some_and(|n| n <= self.sweep.network_warn_secs) {
+                    p.push(format!(
                         "agent {name}: profile {pname}: open_secs must be more than sweep.network_warn_secs ({}), or the warning would come before the network opened",
                         self.sweep.network_warn_secs
                     ));
                 }
             }
             if a.secret_env_allow.len() > 16 {
-                return Err(format!("agent {name}: secret_env_allow lists at most 16 names"));
+                p.push(format!("agent {name}: secret_env_allow lists at most 16 names"));
             }
             let mut seen = BTreeSet::new();
+            let mut said_twice = BTreeSet::new();
+            let mut bad_form = false;
             for n in &a.secret_env_allow {
                 let b = n.as_bytes();
                 let ok = (1..=64).contains(&b.len())
                     && (b[0].is_ascii_alphabetic() || b[0] == b'_')
                     && b.iter().all(|&c| c.is_ascii_alphanumeric() || c == b'_');
                 if !ok {
-                    return Err(format!(
-                        "agent {name}: secret_env_allow names must match ^[A-Za-z_][A-Za-z0-9_]{{0,63}}$"
-                    ));
+                    // The message is the same for every bad name: once.
+                    if !bad_form {
+                        p.push(format!(
+                            "agent {name}: secret_env_allow names must match ^[A-Za-z_][A-Za-z0-9_]{{0,63}}$"
+                        ));
+                    }
+                    bad_form = true;
+                    continue;
                 }
-                if !seen.insert(n) {
-                    return Err(format!("agent {name}: secret_env_allow lists {n:?} twice"));
+                if !seen.insert(n) && said_twice.insert(n) {
+                    p.push(format!("agent {name}: secret_env_allow lists {n:?} twice"));
                 }
             }
             if !(1..=MAX_LONG_CALLS).contains(&a.long_calls_max) {
-                return Err(format!(
+                p.push(format!(
                     "agent {name}: long_calls_max must be 1..={MAX_LONG_CALLS}"
                 ));
             }
             if !a.persistent_allowed && a.max_persistent > 0 {
-                return Err(format!(
+                p.push(format!(
                     "agent {name}: max_persistent set but persistence not allowed"
                 ));
             }
@@ -741,32 +784,32 @@ impl Config {
                 ("disk_mb", a.disk_mb_max, a.disk_mb_default),
             ] {
                 if max < 1 {
-                    return Err(format!("agent {name}: {what}_max must be at least 1"));
-                }
-                if default < 1 || default > max {
-                    return Err(format!(
+                    // The default has nothing to be measured against.
+                    p.push(format!("agent {name}: {what}_max must be at least 1"));
+                } else if default < 1 || default > max {
+                    p.push(format!(
                         "agent {name}: {what}_default must be 1..={what}_max ({max})"
                     ));
                 }
             }
             if a.workspaces_max.is_some_and(|w| w < 1) {
-                return Err(format!("agent {name}: workspaces_max must be at least 1"));
+                p.push(format!("agent {name}: workspaces_max must be at least 1"));
             }
             if a.idle_secs.is_some_and(|s| s < 0) {
-                return Err(format!(
+                p.push(format!(
                     "agent {name}: idle_secs must be at least 0 (0 disables idle stop)"
                 ));
             }
             if let Some(d) = a.timeout_default_ms {
                 if d == 0 || d > a.timeout_max_ms {
-                    return Err(format!(
+                    p.push(format!(
                         "agent {name}: timeout_default_ms must be 1..=timeout_max_ms ({})",
                         a.timeout_max_ms
                     ));
                 }
             }
             if a.persistent_unused_secs.is_some_and(|s| s < 0) {
-                return Err(format!(
+                p.push(format!(
                     "agent {name}: persistent_unused_secs must be at least 0 (0: idle time alone never deletes)"
                 ));
             }
@@ -776,7 +819,7 @@ impl Config {
                     && ep.bytes().all(|b| (0x21..0x7f).contains(&b) && b != b'"')
                     && !ep.split('/').any(|s| s == "..");
                 if !ok {
-                    return Err(format!(
+                    p.push(format!(
                         "agent {name}: daemon_entrypoint must be an absolute path of at most 256 printable non-whitespace ASCII bytes without '..' or a double quote"
                     ));
                 }
@@ -787,35 +830,36 @@ impl Config {
                     && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
                     && bytes[1..].iter().all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-');
                 if !ok {
-                    return Err(format!(
+                    p.push(format!(
                         "agent {name}: bundle {b:?} must match ^[a-z0-9][a-z0-9-]{{0,39}}$"
                     ));
                 }
             }
             for (cap_name, g) in &a.grants {
                 if !valid_cap_name(cap_name) {
-                    return Err(format!(
+                    p.push(format!(
                         "agent {name}: grant {cap_name:?} must match ^[a-z0-9][a-z0-9._-]{{0,63}}$"
                     ));
                 }
                 if !g.scope.is_object() {
-                    return Err(format!(
+                    p.push(format!(
                         "agent {name}: grant {cap_name:?} scope must be a table/object"
                     ));
                 }
                 if !g.limits.is_object() {
-                    return Err(format!(
+                    p.push(format!(
                         "agent {name}: grant {cap_name:?} limits must be a table/object"
                     ));
                 }
             }
             for (set_name, caps) in &a.grant_sets {
                 if !id(set_name) {
-                    return Err(format!("agent {name}: bad grant_set name {set_name:?}"));
+                    p.push(format!("agent {name}: bad grant_set name {set_name:?}"));
                 }
+                let mut said = BTreeSet::new();
                 for cap_name in caps {
-                    if !a.grants.contains_key(cap_name) {
-                        return Err(format!(
+                    if !a.grants.contains_key(cap_name) && said.insert(cap_name) {
+                        p.push(format!(
                             "agent {name}: grant_set {set_name:?} references unknown grant {cap_name:?}"
                         ));
                     }
@@ -823,7 +867,7 @@ impl Config {
             }
             if let Some(def_set) = &a.default_grant_set {
                 if !a.grant_sets.contains_key(def_set) {
-                    return Err(format!(
+                    p.push(format!(
                         "agent {name}: default_grant_set {def_set:?} is not in grant_sets"
                     ));
                 }
@@ -835,7 +879,7 @@ impl Config {
                 || r.disks_reclaim_above_bytes < 0
                 || r.disks_reclaim_target_bytes < 0
             {
-                return Err(format!(
+                p.push(format!(
                     "runner {name}: the disk-reclaim thresholds must be at least 0 (0: disabled)"
                 ));
             }
@@ -843,7 +887,7 @@ impl Config {
                 && r.disk_reclaim_target_bytes > 0
                 && r.disk_reclaim_target_bytes < r.disk_reclaim_below_bytes
             {
-                return Err(format!(
+                p.push(format!(
                     "runner {name}: disk_reclaim_target_bytes ({}) must be at least disk_reclaim_below_bytes ({})",
                     r.disk_reclaim_target_bytes, r.disk_reclaim_below_bytes
                 ));
@@ -851,43 +895,43 @@ impl Config {
             if r.disks_reclaim_above_bytes > 0
                 && r.disks_reclaim_target_bytes > r.disks_reclaim_above_bytes
             {
-                return Err(format!(
+                p.push(format!(
                     "runner {name}: disks_reclaim_target_bytes ({}) must be at most disks_reclaim_above_bytes ({})",
                     r.disks_reclaim_target_bytes, r.disks_reclaim_above_bytes
                 ));
             }
             if r.disk_reclaim_min_age_secs < 0 {
-                return Err(format!(
+                p.push(format!(
                     "runner {name}: disk_reclaim_min_age_secs must be at least 0"
                 ));
             }
             if r.disk_reclaim_max_per_sweep < 1 {
-                return Err(format!(
+                p.push(format!(
                     "runner {name}: disk_reclaim_max_per_sweep must be at least 1"
                 ));
             }
         }
         if self.sweep.idle_secs <= 0 {
-            return Err(
+            p.push(
                 "sweep.idle_secs must be at least 1 (set per-agent idle_secs = 0 to disable idle stop)"
                     .into(),
             );
         }
         if self.sweep.persistent_unused_secs < 0 {
-            return Err(
+            p.push(
                 "sweep.persistent_unused_secs must be at least 0 (0: idle time alone never deletes)"
                     .into(),
             );
         }
         if let Some(c) = &self.control {
             if self.agents.values().any(|a| a.listen.path == c.listen.path) {
-                return Err(format!(
+                p.push(format!(
                     "control: listener reused ({} is an agent's listen.path); the control socket is a listener of its own, on a path no agent has",
                     c.listen.path.display()
                 ));
             }
         }
-        Ok(())
+        p
     }
 }
 
@@ -1087,5 +1131,105 @@ mod tests {
         // The warning relation is read from the sweep's own setting.
         let short = format!("{BASE}\nprofiles.p = {{ allow = [\"a.example\"], open_secs = 100 }}\n[sweep]\nnetwork_warn_secs = 60\n");
         assert!(Config::parse(&short).is_ok());
+    }
+
+    /// A config with agents named `a` and `b`, and `extra` after them.
+    fn two_agents(extra: &str) -> String {
+        format!(
+            r#"
+        db_path = ":memory:"
+        [runners.host1]
+        socket = "/run/sb-runner/api.sock"
+        [cap_groups.g]
+        [agents.a]
+        cap_group = "g"
+        listen = {{ kind = "unix", path = "/tmp/x/a.sock", uid = 1 }}
+        timeout_max_ms = 600000
+        extend_max_ms = 60000
+        [agents.b]
+        cap_group = "g"
+        listen = {{ kind = "unix", path = "/tmp/x/b.sock", uid = 1 }}
+        timeout_max_ms = 600000
+        extend_max_ms = 60000
+        {extra}
+    "#
+        )
+    }
+
+    #[test]
+    fn every_independent_problem_is_reported() {
+        // Three mistakes in three places: a runner's socket, one agent's
+        // idle_secs, and the sweep's. Each is named, one per line.
+        let text = two_agents("")
+            .replace("/run/sb-runner/api.sock", "relative.sock")
+            .replace(
+                "[agents.b]",
+                "[agents.b]\nidle_secs = -5",
+            )
+            + "\n[sweep]\nidle_secs = 0\n";
+        let all = Config::parse_all(&text).err().unwrap();
+        assert_eq!(all.len(), 3, "{all:?}");
+        assert!(all[0].contains("runner host1: socket must be an absolute path"));
+        assert!(all[1].contains("agent b: idle_secs must be at least 0"));
+        assert!(all[2].contains("sweep.idle_secs must be at least 1"));
+        // `parse` carries the same, joined one per line.
+        let joined = Config::parse(&text).unwrap_err();
+        assert_eq!(joined.lines().count(), 3, "{joined}");
+        assert_eq!(joined, all.join("\n"));
+    }
+
+    #[test]
+    fn a_dependent_rule_does_not_cascade() {
+        // A missing cap group is one problem for the agent, and the other
+        // agent's own mistake is still found.
+        let text = two_agents("")
+            .replacen("cap_group = \"g\"", "cap_group = \"nope\"", 1)
+            .replacen("[agents.b]", "[agents.b]\nmem_mb_max = 0\nmem_mb_default = 512", 1);
+        let all = Config::parse_all(&text).err().unwrap();
+        assert_eq!(all.len(), 2, "{all:?}");
+        assert!(all[0].contains("agent a: no cap group \"nope\""));
+        // max under 1: the default is not also measured against it.
+        assert!(all[1].contains("agent b: mem_mb_max must be at least 1"));
+        // No runners: said once, not once per agent that names one.
+        let none = two_agents("").replace("[runners.host1]\n        socket = \"/run/sb-runner/api.sock\"", "[runners]")
+            .replace("cap_group = \"g\"", "cap_group = \"g\"\n        runner = \"r\"");
+        let all = Config::parse_all(&none).err().unwrap();
+        assert_eq!(all.len(), 1, "{all:?}");
+        assert!(all[0].contains("no runners configured"));
+    }
+
+    #[test]
+    fn a_reused_listener_names_who_has_it() {
+        let text = two_agents("").replace("/tmp/x/b.sock", "/tmp/x/a.sock");
+        let all = Config::parse_all(&text).err().unwrap();
+        assert_eq!(
+            all,
+            vec!["agent b: listener reused (agent a has /tmp/x/a.sock)".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_duplicate_is_said_once() {
+        let text = two_agents("")
+            .replacen(
+                "[agents.b]",
+                "secret_env_allow = [\"X\", \"X\", \"X\", \"Y\", \"Y\"]\n        grants.g1 = { scope = {}, limits = {} }\n        grant_sets = { s = [\"nope\", \"nope\", \"g1\"] }\n        [agents.b]",
+                1,
+            );
+        let all = Config::parse_all(&text).err().unwrap();
+        let said = |needle: &str| all.iter().filter(|l| l.contains(needle)).count();
+        assert_eq!(said("lists \"X\" twice"), 1, "{all:?}");
+        assert_eq!(said("lists \"Y\" twice"), 1, "{all:?}");
+        assert_eq!(said("unknown grant \"nope\""), 1, "{all:?}");
+        assert_eq!(all.len(), 3, "{all:?}");
+    }
+
+    #[test]
+    fn every_problem_line_carries_the_path() {
+        let two = vec!["one".to_string(), "two\n  more of two".to_string()];
+        assert_eq!(
+            problem_lines("/c.toml", &two),
+            "/c.toml: one\nsandbox-broker: /c.toml: two\n  more of two"
+        );
     }
 }

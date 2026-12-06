@@ -110,6 +110,11 @@ pub struct Knobs {
     pub mint: Mint,
     /// The n-th token issued (from 1) is answered `401` this many more times.
     pub reject: HashMap<usize, usize>,
+    /// The n-th token issued (from 1) is answered with this status this many
+    /// more times, as by a code host that has made the token and does not
+    /// know it everywhere yet: `404` and `Repository not found.` in plain
+    /// text, as Git's endpoint says it, or `403` as the API does.
+    pub unknown: HashMap<usize, (u16, usize)>,
     /// Every request but a mint is answered with this status and `Location`.
     pub redirect: Option<(u16, String)>,
     /// Every request but a mint waits this long for its answer's head.
@@ -158,6 +163,10 @@ fn full(status: u16, content_type: &str, body: impl Into<Bytes>) -> Answer {
     r.headers_mut().insert("content-type", content_type.parse().unwrap());
     r
 }
+
+/// What Git's endpoint says of a repository a token cannot reach, a token it
+/// does not know yet among them.
+pub const NOT_KNOWN_YET: &str = "Repository not found.";
 
 fn says(status: u16, message: &str) -> Answer {
     full(status, "application/json", json!({ "message": message }).to_string())
@@ -294,6 +303,13 @@ impl State {
             if let Some(left) = knobs.reject.get_mut(&n).filter(|left| **left > 0) {
                 *left -= 1;
                 return Ok(says(401, "Bad credentials"));
+            }
+            if let Some((status, left)) = knobs.unknown.get_mut(&n).filter(|(_, left)| *left > 0) {
+                *left -= 1;
+                return Ok(match *status {
+                    404 => full(404, "text/plain", NOT_KNOWN_YET),
+                    status => says(status, "Resource not accessible by integration"),
+                });
             }
         }
 

@@ -594,7 +594,7 @@ async fn connect_and_sync(
 ) -> Result<RegConn, String> {
     let mut conn = RegConn::connect(path, service_uid)
         .await
-        .map_err(|e| format!("register.sock connect: {e}"))?;
+        .map_err(|e| format!("register.sock connect {}: {e}", path.display()))?;
     let slots: Vec<&SlotReg> = active.values().collect();
     let reply = conn
         .roundtrip(&serde_json::json!({ "op": "sync", "slots": slots }))
@@ -604,12 +604,26 @@ async fn connect_and_sync(
     Ok(conn)
 }
 
+/// The gateway's reason for a refusal, cut to its last word, as the gateway
+/// logs it itself (`register.rs`: closed, and no name with it). A word that
+/// is not `[a-z0-9_]` of at most 40 bytes is just `refused`: what the
+/// gateway put there is not ours to journal.
+fn refusal_word(reason: &str) -> &str {
+    let w = reason.rsplit(' ').next().unwrap_or("");
+    let plain = !w.is_empty() && w.len() <= 40 && w.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    if plain {
+        w
+    } else {
+        "refused"
+    }
+}
+
 fn check_ok(reply: &serde_json::Value) -> Result<(), String> {
     if reply.get("ok").and_then(|v| v.as_bool()) == Some(true) {
         return Ok(());
     }
     if let Some(err) = reply.get("error").and_then(|v| v.as_str()) {
-        return Err(err.to_string());
+        return Err(format!("the gateway refused the registration: {}", refusal_word(err)));
     }
     Err("register.sock unexpected reply".to_string())
 }
@@ -751,7 +765,7 @@ async fn handle_set(
             // reconnect, sync remaining active slots, and retry once.
             let mut fresh = connect_and_sync(register_sock, service_uid, active)
                 .await
-                .map_err(|_| format!("register.sock write: {first_err}"))?;
+                .map_err(|e| format!("register.sock write: {first_err}; reconnect: {e}"))?;
             let r = fresh
                 .roundtrip(&msg)
                 .await
@@ -924,7 +938,8 @@ mod tests {
             .set(0, 920000, principal.clone(), serde_json::json!({"bogus.cap": {}}))
             .await
             .unwrap_err();
-        assert!(err.contains("unknown capability"), "{err}");
+        // Only the reason's last word reaches the runner's side, and "bogus.cap" is not a plain word.
+        assert_eq!(err, "the gateway refused the registration: refused");
         assert!(state.lock().unwrap().slots[&0]["grants"].get("git.push").is_some());
 
         // Simulate capability service restart: kill server 1, wipe server state, start server 2.
@@ -1219,5 +1234,42 @@ mod tests {
         drop(reg);
         let _ = stop_tx.send(true);
         srv.await.unwrap();
+    }
+
+    /// The error `set` hands back names the socket and the cause: it is what
+    /// the runtime logs when a registration fails.
+    #[tokio::test]
+    async fn a_failed_registration_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("register.sock");
+        let principal = Principal {
+            agent: "agent-a".into(),
+            sandbox: "sw-agent-a-1".into(),
+            session: "s-1".into(),
+        };
+        // Nothing listens.
+        let reg = CapRegistry::new(sock.clone(), None);
+        let e = reg.set(0, 920000, principal.clone(), serde_json::json!({})).await.unwrap_err();
+        assert!(e.contains("register.sock connect"), "{e}");
+        assert!(e.contains(&sock.display().to_string()), "{e}");
+        // Something listens, but not as the uid expected.
+        let _listener = UnixListener::bind(&sock).unwrap();
+        let me = unsafe { libc::geteuid() };
+        let reg = CapRegistry::new(sock.clone(), Some(me + 1));
+        let e = reg.set(0, 920000, principal, serde_json::json!({})).await.unwrap_err();
+        assert!(e.contains(&format!("peer uid {me} does not match expected {}", me + 1)), "{e}");
+    }
+
+    #[test]
+    fn a_gateway_refusal_is_its_last_word_alone() {
+        let word = |e: &str| check_ok(&serde_json::json!({ "ok": false, "error": e })).unwrap_err();
+        assert_eq!(
+            word("grant \"x y\": unknown_capability"),
+            "the gateway refused the registration: unknown_capability"
+        );
+        for odd in ["unknown capability: bogus.cap", "grant x: Sec-ret", "", &"a".repeat(41)] {
+            assert_eq!(word(odd), "the gateway refused the registration: refused", "{odd:?}");
+        }
+        assert_eq!(check_ok(&serde_json::json!({})).unwrap_err(), "register.sock unexpected reply");
     }
 }

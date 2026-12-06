@@ -2,6 +2,7 @@
 # the jailer builds each guest's jail (a chroot, mounts, device nodes) and the runner gives every
 # guest and every proxy a uid of its own. Nothing of a sandbox's content passes through it but
 # bytes it never reads. It is an example; the proofs run it under docker instead.
+# What must agree with the other files in deploy/: docs/config-map.md.
 [Unit]
 Description=sandbox-broker: the runner (Firecracker guests through the jailer)
 After=local-fs.target

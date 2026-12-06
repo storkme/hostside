@@ -1,4 +1,5 @@
 # The broker's unit, an example: copy it and edit it to the host.
+# What must agree with the other files in deploy/: docs/config-map.md.
 [Unit]
 Description=sandbox-broker: microVM sandboxes for its agents, on the runner
 # The broker's one outbound thing is the runner's Unix socket (docs/runner.md),

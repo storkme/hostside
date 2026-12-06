@@ -665,7 +665,8 @@ pub async fn handle(gw: Arc<Gateway>, caller: Caller, req: Request<Incoming>, ki
 
     // 9 and 10. Whose pull request, where the capability asks; then what is
     // behind the capability. Both within the exchange's time: the wait for an
-    // answer's head (and a second one after a 401) is inside it too. The
+    // answer's head (and a second one after a 401, and each wait and answer
+    // more for a token minted a moment ago) is inside it too. The
     // question is part of this call and no call of its own: it has no row in
     // the audit and no count but this call's, and if it ends the call, the
     // call's own row says so (`refused:scope` for a pull request that is not

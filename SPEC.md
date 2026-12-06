@@ -891,10 +891,10 @@ stop. The broker:
 3. answers once the guest runs.
 
 There is no readback of the network: the proxy's list is the policy (0003,
-section 3), so `broker_resume_policy` has no cause left. A resume of a
-section 3), and the runner's stored capability grants are updated when the
-running session is narrowed. A resume of a running sandbox sets its names
-again and boots nothing; it keeps its session and its network clock.
+section 3), so `broker_resume_policy` has no cause left. The runner's stored
+capability grants are updated when the running session is narrowed. A resume
+of a running sandbox sets its names again and boots nothing; it keeps its
+session and its network clock.
 
 A resume in flight counts against the cap group's `running` cap until its
 row says running: the cap is checked and the place claimed in one step, so

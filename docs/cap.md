@@ -227,9 +227,49 @@ others. Whoever writes the menu decides what every guest may ask.
   128, each used only for the repository and permissions it was minted
   for, and minted again before they expire. Callers that need the same
   token at once cause one mint.
-- **A `401` from the upstream** to a minted token: the token is forgotten
-  and the call made once more with a fresh one. A second `401` is the
-  caller's answer.
+- **A `401` from the upstream** to a minted token that is five seconds
+  old or more: the token is forgotten and the call made once more with a
+  fresh one, once. The one minted in its place is itself new, so a `401`,
+  a `403` or a `404` to it is asked again as the next item says, if the
+  call has repeats left; and the `401` that is then the last answer is
+  the caller's, with its token forgotten. A call makes at most two
+  mints (one after the first).
+- **A `401`, a `403` or a `404` from the upstream to a token minted less
+  than five seconds ago** is not yet the caller's answer. GitHub does not
+  honour a token it has just made everywhere at once, and until it does
+  it answers as if there were no such token (`401`) or as if the token
+  could not reach its repository (`403`, `404`): a first `git push` to a
+  private repository was seen to fail so, with a `404` to the request
+  that had caused the mint. The same call is made again **with the same
+  token**, after one second and then after two more. The call keeps the
+  token in hand through the waits, so nothing that happens to the cache
+  meanwhile (another caller's `401`, a reload, the oldest entry pushed
+  out) can turn a repeat into a mint; nothing is forgotten and nothing
+  minted for it, since a token minted in its place would be newer still.
+  The third answer is the caller's, whatever it is, unless the token
+  has turned five seconds old by then and the answer is a `401`: that
+  takes the path of the item above (the token forgotten, one mint, one
+  more request), once. Otherwise, if it is a `401` the token is
+  forgotten then (if it is still the one held, not one a quicker caller
+  minted since), and the next call mints its own. A token that turns
+  five seconds old during the repeats is an old one from then on: a
+  `403` or a `404` to it is the caller's answer. A repeat goes out with
+  the token the call already holds, so for three seconds at most after a
+  reload or an eviction a call that is waiting can still present the
+  earlier token. One call is so at most four requests to its upstream (the
+  first, two repeats, and the one with a fresh token after a `401` to an
+  old token, the repeats being two for the call however they are
+  spent), and at most two mints (one after the first); waiting three
+  seconds at most. An answer that says the caller asks too much (it carries
+  `Retry-After`, or `X-RateLimit-Remaining: 0`, in any of its values) is
+  not asked for again, and neither is a `403` or a `404` to an older
+  token: each is passed on at once; a `401` that says so is what it was
+  before: the token forgotten, a new one minted, the call made once more.
+  To its caller a call is one call, however many times it was made: one
+  unit of the day, one row of the audit. The times and the count are the
+  gateway's own; there is no setting for them. **A `401`, a `403` or a
+  `404` that is true is therefore slow in a token's first five seconds**
+  (*Known weaknesses*).
 - **The gateway puts nothing of a credential** in a refusal, an error, a
   log line, an audit row or a metric. An upstream's own answer is passed
   on as it is (*Known weaknesses*).
@@ -506,7 +546,8 @@ two lists together. (`budget` is the broker's too; nothing says it yet.)
   300 s after the request began, whether or not its caller is still reading
   it: a caller that stops reading is cut by the connection's end, not by the
   next byte it asks for. The wait for an answer's head (and for a second one
-  after a `401`) is inside those 300 s. A cut breaks the connection: the
+  after a `401`, and the waits and answers for a token minted a moment ago,
+  *Upstreams*) is inside those 300 s. A cut breaks the connection: the
   caller sees a broken response, never a short one that looks finished.
 - **`response_max_bytes` is the answer's size, head and body.** The
   headers that go back to the caller are counted first, by the bytes of
@@ -541,8 +582,12 @@ head branch was remembered: where GitHub was asked it was on the call's
 account, and a guest must not be able to spend GitHub's quota for nothing
 but its own minute's rate; where it was not, a refusal that cost nothing
 would tell the caller which kind of pull request it was (*A call*). One
-counted call is at most four requests to GitHub (the question and the
-call, each made once more after a `401`), which is why a capability with
+counted call is at most eight requests to GitHub (the question and the
+call, each at most four: once, twice more for a token minted less than
+five seconds ago, and once more with a fresh token after a `401` to an
+older one) and at most four mints in all (two for each, since the cache
+can be emptied between the question and the call), and may wait six
+seconds (three for each), which is why a capability with
 the ownership rule must have `per_minute` in its ceiling: without it one
 sandbox could spend a day's count in one burst against a quota that every
 agent of the installation shares. **With it, an agent still can, across
@@ -762,8 +807,16 @@ for a pull request whose head is not a branch under the grant's prefix
    request, invalid UTF-8, an answer over 1 MiB. So are any other status and no answer
    (`upstream_timeout` for none within the upstream's `timeout_secs`).
    None of these is remembered. **A redirect is among them: none is
-   followed.** A `401` is treated as a call's is: the token is forgotten
-   and the question asked once more; a second is `upstream_error`.
+   followed.** A `401` is treated as a call's is: to a token five
+   seconds old or more, the token is forgotten and the question asked
+   once more with a fresh one. That one is new, and a `401`, a `403` or a
+   `404` to it is asked again in its turn if the question has repeats
+   left (two for a question, however spent). A `401`, a `403` or a `404`
+   to a token minted less than five seconds ago (*Upstreams*) is asked
+   again with the same token, twice at most, and the last answer is
+   judged as above (a `404` refused `scope`, a `403` `upstream_error`,
+   and a `401` `upstream_error` with its token forgotten). A question is
+   at most four requests and two mints (one after the first).
 4. **What is remembered is the fact, not the verdict**: for one of the
    repository's own pull requests, its head branch, kept in memory by
    upstream, repository and number for at most an hour (4096 of them at
@@ -1257,7 +1310,11 @@ the rows, control characters escaped.
 outcome}`, `sb_cap_refusals_total{agent,word}`,
 `sb_cap_unknown_callers_total`, `sb_cap_sync_rejected_total`,
 `sb_cap_active_slots`, `sb_cap_inflight_requests`,
-`sb_cap_register_connected`, `sb_cap_github_token_mints_total{outcome}`.
+`sb_cap_register_connected`, `sb_cap_github_token_mints_total{outcome}`,
+`sb_cap_github_new_token_retries_total` (requests made again because a
+token minted less than five seconds ago was answered `401`, `403` or
+`404`; counted when the wait is over and the request goes out, so a call
+that ended during its wait is not counted).
 Every label is the operator's own word: an agent (a host agent as
 `host:<name>`), a menu name or `(others)`, a closed outcome. The listener
 serves 16 connections at once, each for 5 seconds at most; one over the
@@ -1266,7 +1323,12 @@ count is closed unread.
 **Logs** (stderr): the registration's events by slot number and count,
 and errors by closed word. No capability's name, no path, nothing a
 caller sent, and of an upstream that failed only why, in a closed word:
-not its name, its address or its answer (`G-9`).
+not its name, its address or its answer (`G-9`). A request made again
+for a token minted a moment ago is a line at `INFO`, told when the wait
+is over and the request goes out (a call that ended during its wait says
+nothing): the status that was answered, which repeat it is (1 or 2), and
+whether it was a call or the question about a pull request. Which call it
+was is in the audit, by the time.
 
 ## Running it
 
@@ -1291,7 +1353,7 @@ not its name, its address or its answer (`G-9`).
 
 ## What was proven
 
-- **`cargo test -p sb-cap-gateway`** (214 tests):
+- **`cargo test -p sb-cap-gateway`** (245 tests):
   - Unit: the config's rules for every kind; the path form; the route
     template; `repos` and a push's tightening; the slot table (a uid holds
     its own slot's grants and no other's; a refused `set` changes nothing;
@@ -1303,7 +1365,21 @@ not its name, its address or its answer (`G-9`).
     never followed, an unframed answer refused); secret files (mode,
     owner, links); the token minter (the assertion's signature and
     lifetime, the exact ask, one mint under 16 callers, the cache's
-    isolation and refresh, no secret in any error). The push reader
+    isolation and refresh, no secret in any error; how long a token is
+    new, by a clock the test holds, counted from when its mint returned;
+    a token forgotten only if it is the one that was refused, and never by waiting behind a mint). A call and the question about a pull
+    request against a stand-in that answers a new token `401`, `403` or
+    `404` (`plan`): made again with the same token and no mint, three
+    requests at most, a `401` that is the third answer forgetting the
+    token then; once the token is five seconds old one request for a
+    `403` or a `404`, and for a `401` the token forgotten and one request
+    more, four requests at most when the token minted in its place is
+    refused too; the repeats going out with the token in hand when the
+    cache is emptied during a wait; none again for a body that was not
+    read whole or an answer that says the caller asks too much (a `401`
+    among them, which has the token forgotten and the call made once
+    more as it always did), and the wait ended by the grant's end with
+    nothing counted. The push reader
     (`gitpkt`): every rule with its nearest passing case, real request
     bodies captured from Git 2.43, and every single-byte change of a valid
     push compared with what a real `git receive-pack` makes of it. The
@@ -1327,7 +1403,10 @@ not its name, its address or its answer (`G-9`).
     gateway's credential reach an API, and for Git only the gateway's own
     headers; a static credential in each form; a token minted for one
     repository with the capability's permissions and held for those
-    alone; a `401` retried once with a fresh token; a redirect handed
+    alone; a `401` retried once with a fresh token; a `401`, a `403` and
+    a `404` to a new token asked again with the same one, a push's first
+    request among them, each one call to its caller in the day's count,
+    the audit and the log; a redirect handed
     back; a failed mint; the whole path over TLS; **no token, assertion
     or secret in any response, audit row, metric or log line**; `repos`,
     `owner/*`, the menu's ceiling, placeholder lists; every path and
@@ -1351,6 +1430,8 @@ not its name, its address or its answer (`G-9`).
     first was sent on**, with nothing more asked; a grant that would
     widen the prefix refused; the day counting a question that refused,
     and a refusal on what is already known the same; a `401` to the question;
+    a `404` to the question with a new token, asked again before it means
+    "not the caller's own";
     answers that are not a yes (a `500`, a redirect, which is not
     followed, a `200` that is not JSON or whose repository ids are
     missing or not numbers, one over the bound, none in time); a revoke
@@ -1359,6 +1440,11 @@ not its name, its address or its answer (`G-9`).
     and one they pass arriving byte for byte, with its mention where the
     capability asks for no mention rule; a close that will not reopen; a
     head outside the prefix refused `scope`; `/_grants`.
+  - Every token in those two files is new when it is used. So their
+    gateway asks nothing again for a new token, except in the tests of
+    that, which set the waits to milliseconds: what the others show of a
+    `401`, a `403` or a `404` is what a call is once its token is five
+    seconds old.
 - **`cargo test -p sb-agent`**: the guest's helper against real Git
   (`tests/git_remote_cap_e2e.rs`): clone by the default branch's symref,
   shallow clone and deepening (its `shallow` file byte for byte what Git's
@@ -1403,6 +1489,11 @@ not its name, its address or its answer (`G-9`).
 
 **Not shown by a test:**
 
+- **That GitHub knows a new token within the three seconds the gateway
+  waits.** The request made again is shown against stand-ins that answer
+  a new token `401`, `403` or `404` a set number of times. How long GitHub
+  itself takes has not been measured here: the fault was seen once, and
+  the same request was answered minutes later.
 - **The two rules of *Pull requests of one's own* against GitHub.** That
   GitHub's answer for a pull request reads as the stand-ins' does, that
   each permission set of that section's menu is enough, and what GitHub
@@ -1976,7 +2067,7 @@ where the gateway does not say. The pull request stays open on the stand-in (the
   agent that may create sandboxes has a fresh minute and a fresh in-flight
   count in each, so it can spend a capability's whole day in one burst:
   with `per_day = 50, per_minute = 5`, ten sandboxes make fifty counted
-  calls (up to two hundred requests to GitHub under the ownership rule)
+  calls (up to four hundred requests to GitHub under the ownership rule)
   inside a minute. `per_minute` bounds what one sandbox, and so one
   guest, can do; it does not bound the agent that holds the key to the
   broker. **Nothing here holds that**: size `per_day` as the burst.
@@ -2015,6 +2106,23 @@ Of the kinds that carry a credential:
 - **What a token can really do is the code host's word.** The gateway
   asks narrowly and refuses an answer that claims more than it asked; it
   cannot test the token.
+- **A `401`, a `403` or a `404` that is true is slow in a token's first
+  five seconds.** The gateway cannot tell a token GitHub does not know
+  yet from one that cannot reach what was asked (a path there is nothing
+  at, a pull request there is none of), or from one GitHub has taken
+  back. So it asks three times, over three seconds, before the caller
+  hears either, and GitHub is asked three times for the one call
+  (*Upstreams*); a call under the ownership rule can wait six seconds,
+  three for the question and three for the call. A token is new once an
+  hour for each repository and set of permissions, and also after a
+  reload, when the cache's oldest entry is pushed out, and after a `401`
+  to an older one. A capability on a GitHub App upstream that has no
+  `per_minute` (only the ownership rule requires it) can cost up to four
+  requests to GitHub per counted call in a token's first seconds. **The
+  token's age is the gateway's wall clock in whole seconds**, so a clock
+  step can misjudge "new" for a few seconds either way: a token taken
+  for old is refused for what it says, and one taken for new is asked
+  for three times.
 - **An upstream that echoes its credential hands it to the caller.** An
   answer's body and headers go back as they are (less `Set-Cookie`,
   hop-by-hop headers and `Capability-*`); nothing scans them. GitHub does

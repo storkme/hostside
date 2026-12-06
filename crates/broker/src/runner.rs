@@ -413,11 +413,15 @@ pub fn map_err(e: RunnerError, what: &str) -> BrokerError {
                 error!(runner_status = status, code = %code, message = %message, what, "the broker made a call the runner refused");
                 BrokerError::internal()
             }
-            "limit" => BrokerError::quota_cap(
+            "limit" => {
+                // The runner's own words stay in the broker's log.
+                warn!(runner_status = status, code = %code, message = %message, what, "the runner has no room for a call");
+                BrokerError::quota_cap(
                 format!("the host has no room for {what} now (the runner's limit); wait for a sandbox to end"),
                 cap::CAPACITY,
                 None,
-            ),
+                )
+            }
             _ => {
                 // The runner's own words stay in the broker's log.
                 warn!(runner_status = status, code = %code, message = %message, what, "the runner failed a call");
@@ -428,5 +432,42 @@ pub fn map_err(e: RunnerError, what: &str) -> BrokerError {
             warn!(error = %why, what, "the runner did not answer");
             BrokerError::upstream(format!("the runner did not answer {what}"))
         }
+    }
+}
+
+#[cfg(test)]
+mod map_err_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_runner_limit_leaves_its_words_in_the_log() {
+        let sink = Sink::default();
+        let w = sink.clone();
+        let log = tracing_subscriber::fmt().with_writer(move || w.clone()).with_ansi(false).finish();
+        tracing::subscriber::with_default(log, || {
+            let _ = map_err(
+                RunnerError::Refused { status: 429, code: "limit".into(), message: "no slot free: 8 of 8 taken".into() },
+                "a create",
+            );
+        });
+        let out = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        assert!(out.contains("WARN"), "{out}");
+        assert!(out.contains("no slot free: 8 of 8 taken"), "{out}");
+        // The fields by name: a bare "429" is also in a timestamp's microseconds now and then.
+        assert!(out.contains("runner_status=429") && out.contains("code=limit") && out.contains("a create"), "{out}");
     }
 }

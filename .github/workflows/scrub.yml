@@ -6,7 +6,16 @@
 name: scrub
 on:
   push:
+    branches: [main]
   pull_request:
+
+# A pull request's branch is tested once, by its pull_request run, not a
+# second time by a push run; a newer commit on it cancels the run still going
+# for the older one. Hosted minutes are limited; scripts/ci_local.sh runs the
+# same steps on a machine of your own.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read

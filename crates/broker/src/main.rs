@@ -61,22 +61,25 @@ async fn main() {
         _ => fail(USAGE),
     };
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| fail(&format!("{path}: {e}")));
-    let cfg = Config::parse(&text).unwrap_or_else(|e| fail(&format!("{path}: {e}")));
+    // Every problem, one per line, not the first alone.
+    let cfg = Config::parse_all(&text).unwrap_or_else(|problems| fail(&sandbox_broker::config::problem_lines(&path, &problems)));
     if check {
         // Every listener's uid resolves as it would at start: a name that
         // does not would stop the start just the same. Nothing is bound, no
         // database opened, nothing dialled.
+        let mut problems = Vec::new();
         for (name, a) in &cfg.agents {
-            a.listen
-                .uid
-                .resolve()
-                .unwrap_or_else(|e| fail(&format!("{path}: agent {name}: {e}")));
+            if let Err(e) = a.listen.uid.resolve() {
+                problems.push(format!("agent {name}: {e}"));
+            }
         }
         if let Some(c) = &cfg.control {
-            c.listen
-                .uid
-                .resolve()
-                .unwrap_or_else(|e| fail(&format!("{path}: control: {e}")));
+            if let Err(e) = c.listen.uid.resolve() {
+                problems.push(format!("control: {e}"));
+            }
+        }
+        if !problems.is_empty() {
+            fail(&sandbox_broker::config::problem_lines(&path, &problems));
         }
         println!("config OK: {path}: {} agent(s), {} runner(s)", cfg.agents.len(), cfg.runners.len());
         for (name, r) in &cfg.runners {

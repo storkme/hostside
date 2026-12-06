@@ -18,6 +18,20 @@ change. The live proof under Firecracker, `scripts/kvm_proof.sh`, needs KVM
 and docker; see *Try it* in the README. You need not run it for a change that
 does not touch the runner, the proxy, the gateway or the guest.
 
+## Before a merge
+
+```sh
+scripts/ci_local.sh
+```
+
+It runs what CI runs (the scrub check, the tests, the guest agent's static
+build) and checks first that its list of steps is still the workflows'. Its
+last line names the commit and gives each step's result; paste it into the
+pull request. A run on a tree with uncommitted changes says so and does not
+count. Hosted CI runs on pull requests and on `main` only, and its minutes
+are limited: when it cannot run, that line is what the pull request is
+merged on.
+
 ## The scrub check
 
 ```sh

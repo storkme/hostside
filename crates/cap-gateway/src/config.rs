@@ -954,12 +954,14 @@ impl Config {
                                 if !permissions.contains_key("pull_requests") {
                                     bad.push(format!("{at}.permissions: the ownership rule reads the pull request with this capability's token, which needs pull_requests (\"read\" or \"write\")"));
                                 }
-                                // One counted call is up to four requests to GitHub (the question
-                                // and the call, each once more after a 401), against a quota every
-                                // agent of the installation shares. Without a minute's limit a
-                                // day's count could be spent on it in one burst.
+                                // One counted call is up to eight requests to GitHub (the question
+                                // and the call, each at most four: twice more while its token is new
+                                // and once more with a fresh one after a 401 to an older one,
+                                // `plan::send`), against a quota every agent of the
+                                // installation shares. Without a minute's limit a day's count could
+                                // be spent on it in one burst.
                                 if ceiling.per_minute.is_none() {
-                                    bad.push(format!("{at}.ceiling.per_minute: required with github_pull_placeholder: each call may cost GitHub up to four requests, and a day's count must not be spendable in one burst"));
+                                    bad.push(format!("{at}.ceiling.per_minute: required with github_pull_placeholder: each call may cost GitHub up to eight requests, and a day's count must not be spendable in one burst"));
                                 }
                             }
                         }

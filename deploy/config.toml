@@ -1,7 +1,9 @@
 # Example /etc/sandbox-broker/config.toml. Nothing installs this; copy and
 # edit.
+# What must agree with the other files in deploy/: docs/config-map.md.
 # `--check-config` refuses a listen uid that is not a user of the host, so
-# this passes only once the users and the tmpfiles directories exist. Every
+# this passes only once the users exist. It does not look at the socket
+# directories: make them (sandbox-broker.tmpfiles.conf) before the first start. Every
 # threshold has a default (crates/broker/src/config.rs); the spec's
 # numbers are written out here so they can be read in one place.
 #
@@ -78,7 +80,7 @@ retention_days = 30
 max_vcpus = 2
 
 [cap_groups.shared]           # several agents of one client share a group
-max_running = 6               # by memory the example runner admits 5 guests of 512 MiB, or 6 of 384 (deploy/runner.toml)
+max_running = 6               # by memory the example runner admits 8 guests of 512 MiB, or 9 of 384; one fewer of 512 with capabilities on (deploy/runner.toml)
 max_vcpus = 2
 cpu_ms_month = 9000000        # 150 min
 cpu_ms_day = 1800000          # 30 min, UTC days

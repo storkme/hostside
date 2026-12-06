@@ -1,5 +1,6 @@
 # An example /etc/sb-cap/config.toml: the capability gateway's menu (docs/cap.md).
 # Check it with: sb-cap --check-config /etc/sb-cap/config.toml
+# What must agree with the other files in deploy/: docs/config-map.md.
 #
 # This file, conf_dir and every fragment in it must be root's or the gateway's own user's, and
 # writable by their owner alone: whoever writes the menu decides what every guest may ask.
@@ -115,7 +116,7 @@ ceiling = { per_day = 200, per_minute = 10, concurrent = 2, body_max_bytes = 655
 # --- repository itself (a fork's branch of the same name is not one). Give the prefix of the
 # --- git.push above: the gateway does not tie the two. A grant may narrow it, with
 # --- branch_prefix in its scope, as a push's grant does: that is what holds two agents on one
-# --- menu apart. per_minute is required in each ceiling: a counted call is up to four requests
+# --- menu apart. per_minute is required in each ceiling: a counted call is up to eight requests
 # --- to GitHub. What a read returns is other people's text, and a read of a private
 # --- repository sends it to wherever the consumer's model runs.
 

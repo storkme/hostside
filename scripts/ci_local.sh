@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# What CI runs, run here: the scrub check, the workspace's tests and the
+# guest agent's static build, exactly the `run:` steps of
+# .github/workflows/scrub.yml and .github/workflows/test.yml.
+#
+#   scripts/ci_local.sh
+#
+# For when hosted CI cannot run (its minutes are spent, the service is down)
+# and as the record a pull request is merged on: the last line names the
+# commit, says whether the tree had uncommitted changes, and gives each
+# step's result. Paste that line into the pull request. A run on a tree with
+# uncommitted changes says so and is not a record of any commit.
+#
+# Before anything runs, the workflows' own `run:` steps are compared with
+# the list below, word for word, so this script cannot drift from CI
+# unnoticed: a step that CI runs and this script does not (or the reverse)
+# stops it. The one step not repeated is the toolchain set-up (SETUP below,
+# matched exactly): this script does not change your toolchain, it checks
+# that the musl target is installed and says how to add it if not. Only
+# `run:` lines are compared: keep `env:`, `container:` and the like out of
+# the two workflows, or carry them here too.
+#
+# It needs an x86_64 Linux host (the guest agent is built for
+# x86_64-unknown-linux-musl, as CI's runner builds it). The last line also
+# gives the host's machine and the rustc version, since CI's is the stable
+# toolchain of the day.
+#
+# Run it as an unprivileged user, like the tests (see CONTRIBUTING.md). The
+# tests make Unix sockets and jail paths under the temporary directory, and
+# those paths have a short limit (a few tests fail with a temporary directory
+# only eight bytes longer than /tmp's), so the script sets TMPDIR=/tmp, which
+# is what CI's runner has. It honours CARGO_TARGET_DIR and CARGO_BUILD_JOBS.
+# It boots no guest and needs no network once dependencies are fetched; the
+# live proof (scripts/kvm_proof.sh) is separate and not part of CI.
+#
+# Exit 0 when every step passed; 1 when one failed; 2 when it could not start.
+set -uo pipefail
+
+cd "$(dirname "$0")/.." || exit 2
+
+SETUP="rustup toolchain install stable --profile minimal && rustup target add x86_64-unknown-linux-musl"
+STEPS=(
+  "scripts/scrub.sh"
+  "cargo test --workspace --locked"
+  "cargo build --release --locked -p sb-agent --target x86_64-unknown-linux-musl"
+)
+
+# The workflows' steps, one command a line. A multi-line step (`run: |`) is
+# not something this comparison can read, so it stops the script.
+workflow_steps() {
+  local f
+  for f in .github/workflows/scrub.yml .github/workflows/test.yml; do
+    [ -r "$f" ] || { echo "ci_local: cannot read $f" >&2; return 2; }
+    if grep -Eq '^[[:space:]]*-?[[:space:]]*run:[[:space:]]*[|>]' "$f"; then
+      echo "ci_local: $f has a multi-line run step; this script compares single-line steps only" >&2
+      return 2
+    fi
+    sed -nE 's/^[[:space:]]*-?[[:space:]]*run:[[:space:]]*(.*[^[:space:]])[[:space:]]*$/\1/p' "$f"
+  done
+}
+
+ci=$(workflow_steps) || exit 2
+ci=$(printf '%s\n' "$ci" | grep -vxF -- "$SETUP")
+mine=$(printf '%s\n' "${STEPS[@]}")
+if [ "$ci" != "$mine" ]; then
+  echo "ci_local: the workflows' steps and this script's differ (compared word for word); update SETUP or STEPS in $0" >&2
+  diff <(printf '%s\n' "$mine") <(printf '%s\n' "$ci") | sed 's/^/ci_local:   /' >&2
+  exit 2
+fi
+
+if [ "$(id -u)" = 0 ]; then
+  echo "ci_local: run as an unprivileged user (the gateway, the proxy and the capability front refuse root)" >&2
+  exit 2
+fi
+if ! rustup target list --installed 2>/dev/null | grep -qx 'x86_64-unknown-linux-musl'; then
+  echo "ci_local: the musl target is not installed: rustup target add x86_64-unknown-linux-musl" >&2
+  exit 2
+fi
+
+commit=$(git rev-parse HEAD 2>/dev/null) || { echo "ci_local: not a git checkout" >&2; exit 2; }
+state() {
+  local st
+  st=$(git rev-parse HEAD && git status --porcelain --untracked-files=normal) || return 1
+  printf '%s\n' "$st"
+}
+before=$(state) || { echo "ci_local: git could not read the commit or the tree's state" >&2; exit 2; }
+changed=$(printf '%s\n' "$before" | sed 1d | grep -c .)
+if [ "$changed" = 0 ]; then tree="clean"; else tree="NOT CLEAN ($changed paths changed or untracked)"; fi
+host="$(uname -m), $(rustc -V 2>/dev/null || echo 'rustc unknown')"
+
+export TMPDIR=/tmp
+log=$(mktemp /tmp/ci_local.XXXXXX.log) || exit 2
+trap 'rm -f "$log"' EXIT
+
+results=()
+failed=0
+for step in "${STEPS[@]}"; do
+  echo "ci_local: running: $step"
+  case "$step" in
+    "cargo test "*)
+      # Kept and read for its counts; still printed as it runs.
+      $step 2>&1 | tee "$log"
+      rc=${PIPESTATUS[0]}
+      passed=$(grep -a '^test result:' "$log" | awk '{p += $4} END {print p + 0}')
+      nfailed=$(grep -a '^test result:' "$log" | awk '{f += $6} END {print f + 0}')
+      counts=" ($passed passed, $nfailed failed)"
+      ;;
+    *)
+      $step
+      rc=$?
+      counts=""
+      ;;
+  esac
+  name=${step%% --*}
+  if [ "$rc" = 0 ]; then
+    results+=("$name: ok$counts")
+  else
+    results+=("$name: FAILED (exit $rc)$counts")
+    failed=1
+  fi
+done
+
+# A record is of one commit: if the commit or the tree changed while the
+# steps ran, the results belong to neither.
+after=$(state) || after=""
+if [ "$after" != "$before" ]; then
+  results+=("the commit or the tree changed during the run: NOT A RECORD")
+  failed=1
+fi
+
+echo
+summary="ci_local: $commit, tree $tree, on $host"
+for r in "${results[@]}"; do summary="$summary; $r"; done
+if [ "$failed" = 0 ]; then summary="$summary. PASS"; else summary="$summary. FAIL"; fi
+echo "$summary"
+exit "$failed"

@@ -26,7 +26,7 @@ const RUNNER_WAIT: Duration = Duration::from_secs(5);
 /// opened read-only.
 fn open(config: &str) -> Result<(Config, Connection), String> {
     let text = std::fs::read_to_string(config).map_err(|e| format!("{config}: {e}"))?;
-    let cfg = Config::parse(&text).map_err(|e| format!("{config}: {e}"))?;
+    let cfg = Config::parse_all(&text).map_err(|p| crate::config::problem_lines(config, &p))?;
     let conn = open_read_only(&cfg.db_path)?;
     Ok((cfg, conn))
 }

@@ -59,6 +59,8 @@ pub struct FrameRec {
     pub body: Value,
     /// A data frame's payload length (its bytes are never kept).
     pub len: Option<usize>,
+    /// When the fake sent or read it.
+    pub at: std::time::Instant,
 }
 
 /// What a command does. The fake's programs are scripted: output frames,
@@ -76,8 +78,14 @@ pub enum Program {
     Held { stdout: Vec<u8>, exit: i64 },
     /// Nothing until killed (then a signal's exit).
     Never,
+    /// Stdout, then nothing until killed, then the exit `exit` and no signal: a command whose
+    /// main process ended and whose output a child of it holds open, which the agent ends
+    /// only when the output closes (the kill of its group).
+    Outlived { stdout: Vec<u8>, exit: i64 },
     /// The end without a status (`error spawn`).
     SpawnFail,
+    /// Stderr, then the end by a signal nobody here sent (the guest's OOM killer, say).
+    Signalled { stderr: Vec<u8>, signal: &'static str },
 }
 
 impl Program {
@@ -282,6 +290,39 @@ pub struct Fake {
     /// Set: the next frame of this type's name (`"wait"`, `"cmd_kill"`, ...) is
     /// answered `unknown_frame`, as an agent that does not know the type does.
     pub unknown_frame: Option<String>,
+    /// Set: an agent that never says `ready` (it accepts the connection and holds it).
+    pub silent_ready: bool,
+    /// Set: an agent that starts the next exec and never says `started` (it holds the connection).
+    pub silent_started: bool,
+    /// A `cmd_kill` is held unanswered until the broker hangs up.
+    pub silent_kill: bool,
+    /// Set: an upload is read and never answered (the agent holds the connection).
+    pub silent_put: bool,
+    /// Set: the uploads `silent_put` holds are answered `ok` after all, and let go.
+    pub release_puts: bool,
+    /// Set: a `wait` is held unanswered until the broker hangs up.
+    pub silent_wait: bool,
+    /// Set: a `wait`'s connection is closed at once, unanswered.
+    pub break_wait: bool,
+    /// The next so many `wait`s are held unanswered until the broker hangs up; those after
+    /// them are served.
+    pub silent_waits: usize,
+    /// Set: a `cmd_kill` kills, and is never answered (the agent holds the connection).
+    pub mute_kill: bool,
+    /// Set: a `wait` is answered a `stdout` frame (which no wait carries), then held.
+    pub chatty_wait: bool,
+    /// The `wait` connections held open now (`silent_wait`, `chatty_wait`).
+    pub waits_held: usize,
+    /// Set: a `cmd_kill` is answered `ok` and kills nothing.
+    pub kill_ignored: bool,
+    /// Set: after its `ready` the agent reads nothing more, for as long as this stays set.
+    pub deaf_after_ready: bool,
+    /// Set: a `connect` is answered `ok` and nothing of the tunnel is read, for as long as
+    /// this stays set. Once it is not, the tunnel's frames are read to its end, their data
+    /// counted in `tunnel_taken`.
+    pub deaf_tunnel: bool,
+    /// The bytes of tunnel data read after a `deaf_tunnel` ended.
+    pub tunnel_taken: usize,
     /// Set: the next command is oom-killed while it runs (`oom: true`).
     pub oom_next: bool,
     /// Set: the next detached command ends as one whose log reached the
@@ -339,6 +380,21 @@ impl Default for Fake {
             hang_up_on_exec: false,
             ready_v: None,
             unknown_frame: None,
+            silent_ready: false,
+            silent_started: false,
+            silent_kill: false,
+            silent_put: false,
+            release_puts: false,
+            silent_wait: false,
+            break_wait: false,
+            silent_waits: 0,
+            mute_kill: false,
+            chatty_wait: false,
+            waits_held: 0,
+            kill_ignored: false,
+            deaf_after_ready: false,
+            deaf_tunnel: false,
+            tunnel_taken: 0,
             oom_next: false,
             capped_next: false,
             split_utf8: false,

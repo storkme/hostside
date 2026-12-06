@@ -353,6 +353,26 @@ async fn a_guest_running_behind_the_tables_back_is_stopped_and_ledgered() {
     assert_eq!((m["stray"], m["stop"]), (2, 1), "{m:?}");
 }
 
+/// A row the broker gave up on may name a runner the config no longer has (a rename): its
+/// guest is stopped, and ledgered, through the runner that listed it, before the delete.
+#[tokio::test]
+async fn an_abandoned_guest_is_stopped_through_the_runner_that_listed_it() {
+    let h = start().await;
+    let lost = h.create("chatbot-b", json!({})).await;
+    let lost_vm = h.vm_id(&lost);
+    h.sql_exec(
+        "UPDATE sandboxes SET status = 'failed', session_id = NULL, runner = 'host-that-left' WHERE name = ?1",
+        [&lost],
+    );
+    h.sweep(0).await;
+    assert_eq!(h.reqs_to("POST", &format!("/v1/vms/{lost_vm}/stop")).len(), 1, "deleted without its stop");
+    let usage: i64 = h.sql("SELECT COALESCE(SUM(cpu_ms), 0) FROM usage WHERE agent = 'chatbot-b'");
+    assert_eq!(usage, 1433, "its usage was not ledgered");
+    assert!(!h.fake.lock().unwrap().vms.contains_key(&lost_vm));
+    let m = ends(&h.metrics().await);
+    assert_eq!(m["stray"], 1, "{m:?}");
+}
+
 #[tokio::test]
 async fn idle_sandboxes_are_stopped() {
     let h = start().await;
@@ -1309,4 +1329,25 @@ async fn an_agent_with_custom_positive_idle_secs_uses_its_own_threshold() {
     h.sweep(HOUR + SLACK).await;
     assert_eq!(h.status_of(&custom), "deleted", "stopped once custom idle_secs elapsed");
     assert_eq!(kinds(&h.notices("chatbot-a").await), ["stopped/idle"]);
+}
+
+/// A row whose runner the config no longer has (an operator's edit) is that row's error, at the
+/// sweep and at a call: the pass goes on to the other rows, and the call is answered.
+#[tokio::test]
+async fn a_row_whose_runner_left_the_config_does_not_stop_the_sweep() {
+    let h = start().await;
+    let orphan = h.create("assistant", json!({})).await;
+    let other = h.create("assistant", json!({})).await;
+    h.sql_exec("UPDATE sandboxes SET runner = 'host-that-left' WHERE name = ?1", [&orphan]);
+    // Past idle_secs: both are due their idle stop. The orphan's cannot be made; the other's is.
+    h.sweep(10 * MIN + SLACK).await;
+    assert_eq!(h.status_of(&other), "deleted", "stopped for idle and, not being kept, deleted");
+    assert_eq!(h.status_of(&orphan), "running", "left as it is: its guest cannot be reached");
+    // The agent's own call on it is answered, as a failure of what is behind the broker.
+    let r = h.call("assistant", "POST", &sb(&orphan, "/stop"), None).await;
+    assert_eq!((r.status, r.code().as_str()), (502, "broker_upstream"), "{}", r.json());
+    let r = h.call("assistant", "DELETE", &sb(&orphan, ""), None).await;
+    assert_eq!((r.status, r.code().as_str()), (502, "broker_upstream"), "{}", r.json());
+    // And the next pass still runs.
+    h.sweep(10 * MIN + SLACK).await;
 }

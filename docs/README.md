@@ -25,6 +25,7 @@ the code does. Where a spec and the code disagree, that is a finding.
 | [engine.md](engine.md) | **the guest**: the image, the boot, the agent's protocol, detached commands, the bridge |
 | [runner.md](runner.md) | **the host**: the runner, its proxy and its capability front, their API and jail, what was proven, the known gaps |
 | [cap.md](cap.md) | **the capability gateway** (`sb-cap`): its menu and grants, its sockets, what it enforces, and how to write a tool behind it |
+| [recipes.md](recipes.md) | **by running it**: short scripts against a local stack of stand-ins, one feature each, and what is refused and by whom |
 | [decisions/](decisions/) | **why**: one record per choice, and what was rejected |
 | [README.md](../README.md) | what it is, the requirements, building, testing and trying it |
 | [layout.md](layout.md) | the source tree: which file does what |

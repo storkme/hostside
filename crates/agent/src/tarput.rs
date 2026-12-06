@@ -72,7 +72,14 @@ pub fn extract<R: Read>(
     for entry in entries {
         let mut entry = entry?;
         check_entry(&entry, &mut stats).map_err(|r| io_other(format!("{r:?}")))?;
-        let written = entry.unpack_in(stage).map_err(|e| io_other(e.to_string()))?;
+        // A name the filesystem cannot hold is told here, for a directory as for a file: the
+        // tar crate's own unpack of a directory does not keep the errno.
+        if too_long(&entry.path_bytes()) {
+            return Err(io::Error::from_raw_os_error(libc::ENAMETOOLONG));
+        }
+        // The error is kept as it is, its errno with it: what an upload's own bytes caused (a
+        // name too long, a file where a directory goes) is told from a fault by it.
+        let written = entry.unpack_in(stage)?;
         if !written {
             return Err(io_other("an entry tar would not unpack"));
         }
@@ -94,6 +101,11 @@ pub fn extract<R: Read>(
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))?;
     }
     Ok(stats)
+}
+
+/// A path with a component over `NAME_MAX` (255) bytes, or the whole over `PATH_MAX` (4096).
+fn too_long(path: &[u8]) -> bool {
+    path.len() >= 4096 || path.split(|&b| b == b'/').any(|c| c.len() > 255)
 }
 
 fn io_other(what: impl Into<String>) -> io::Error {
@@ -187,11 +199,16 @@ fn joined(base: &Path, rel: &Path) -> PathBuf {
 /// refused (`ELOOP`), never walked, and is then replaced, as `rename`
 /// replaces a link without following it.
 pub fn merge(src: &Path, dst: OwnedFd) -> io::Result<()> {
-    let src_fd = open_dir(src).map_err(|e| io_other(format!("open_dir: {e}")))?;
+    // The errors of the merge keep their errno (what is said of them is closed words, never paths):
+    // `files.rs` tells the upload's own doing from a fault by it.
+    // The staging tree is the agent's own: a fault or a sabotage there is no doing of the
+    // upload, so its errors are given no errno (`io_error`), unlike a member's path or the
+    // destination's.
+    let src_fd = open_dir(src).map_err(|e| io_other(format!("open_dir: {}", e.kind())))?;
     let r = merge_in(src, &src_fd, &dst);
     drop(src_fd);
     if r.is_ok() {
-        std::fs::remove_dir(src).map_err(|e| io_other(format!("remove_dir {}: {e}", src.display())))?;
+        std::fs::remove_dir(src).map_err(|e| io_other(format!("remove_dir: {}", e.kind())))?;
     }
     r
 }
@@ -209,21 +226,23 @@ fn merge_in(src: &Path, src_fd: &OwnedFd, dst: &OwnedFd) -> io::Result<()> {
     // The listing is taken whole before anything is moved or removed: a
     // directory changed under an iteration may be read twice over.
     let mut entries = Vec::new();
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        entries.push((entry.file_name(), entry.file_type()?));
+    // The staging tree's own faults, not the upload's: no errno goes up from the listing.
+    let staging = |what: &str, e: io::Error| io_other(format!("{what}: {}", e.kind()));
+    for entry in std::fs::read_dir(src).map_err(|e| staging("read_dir", e))? {
+        let entry = entry.map_err(|e| staging("read_dir", e))?;
+        entries.push((entry.file_name(), entry.file_type().map_err(|e| staging("file_type", e))?));
     }
     for (name, kind) in entries {
         let cname = std::ffi::CString::new(name.as_bytes()).map_err(|_| io_other("a NUL"))?;
         if kind.is_dir() {
-            let child_src = open_beneath(src_fd, &cname).map_err(|e| io_other(format!("open_beneath src {}: {e}", cname.to_string_lossy())))?;
-            let child_dst = make_or_open_dir(dst, &cname).map_err(|e| io_other(format!("make_or_open_dir {}: {e}", cname.to_string_lossy())))?;
-            merge_in(&src.join(&name), &child_src, &child_dst).map_err(|e| io_other(format!("merge_in {}: {e}", cname.to_string_lossy())))?;
+            let child_src = open_beneath(src_fd, &cname).map_err(|e| io_other(format!("open_beneath: {}", e.kind())))?;
+            let child_dst = make_or_open_dir(dst, &cname)?;
+            merge_in(&src.join(&name), &child_src, &child_dst)?;
             // Empty now: the staging tree leaves nothing behind.
             drop(child_src);
             let rc = unsafe { libc::unlinkat(src_fd.as_raw_fd(), cname.as_ptr(), libc::AT_REMOVEDIR) };
             if rc < 0 {
-                return Err(io_other(format!("unlinkat rmdir {}: {}", cname.to_string_lossy(), io::Error::last_os_error())));
+                return Err(io_other(format!("rmdir: {}", io::Error::last_os_error().kind())));
             }
             continue;
         }
@@ -231,14 +250,9 @@ fn merge_in(src: &Path, src_fd: &OwnedFd, dst: &OwnedFd) -> io::Result<()> {
         // a symlink of the same name; onto a directory it fails.
         let rc = unsafe { libc::renameat(src_fd.as_raw_fd(), cname.as_ptr(), dst.as_raw_fd(), cname.as_ptr()) };
         if rc < 0 {
-            let e = io::Error::last_os_error();
-            return Err(match e.raw_os_error() {
-                Some(libc::EISDIR) | Some(libc::ENOTDIR) | Some(libc::ENOTEMPTY) => io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "a directory is where the upload puts a file",
-                ),
-                _ => io_other(format!("renameat {}: {e}", cname.to_string_lossy())),
-            });
+            // EISDIR, ENOTDIR, ENOTEMPTY: a directory where the upload puts a file, and the
+            // like; the errno says which, and `files.rs` answers it.
+            return Err(io::Error::last_os_error());
         }
     }
     Ok(())

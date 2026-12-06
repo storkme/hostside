@@ -1045,7 +1045,7 @@ mod tests {
             "task-scheduler-is-a-long-hyphenated-word-with-many-parts",
             "The Bearer token for the Editor service account was never in question",
             "Image pinned by digest sha256:df27a780c1e5b4d2a9f8e7d6c5b4a3928170f6e5d4c3b2a1908f7e6d5c4b3a29.",
-            "The private key lives in /etc/assistant/eyes/. ssh://git@github.com:22/storkme/assistant.git",
+            "The private key lives in /etc/assistant/eyes/. ssh://git@github.com:22/example-org/assistant.git",
             "curl -H \"Authorization: Bearer $TOKEN\" http://203.0.113.7:8091/-/",
             "-----BEGIN PUBLIC KEY-----",
             "npm ci --prefer-offline && git clone --depth 1 https://github.com/x/y",

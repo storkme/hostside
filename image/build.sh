@@ -21,6 +21,10 @@
 #                      and its two binaries are copied out, and no longer: for
 #                      a machine where several checkouts share one target
 #                      directory, and so run one cargo at a time
+#   SB_AGENT_BUILD     the stamp the agent is built with, its `ready.build`
+#                      (default: the short commit, with +dirty if the tree is
+#                      not that commit): a letter or a digit, then at most 63
+#                      of A-Z a-z 0-9 . _ + -; anything else is refused
 #
 # c and d run as root in a container of the image itself, which has tar and
 # e2fsprogs, with the export stream as its stdin. The files must keep their
@@ -78,7 +82,8 @@ fi
 # lock is asked for: in a shared target directory another checkout's build
 # would otherwise be free to replace them in between.
 build_agent() {
-    taskset -c 0-3 cargo build --release -p sb-agent --target x86_64-unknown-linux-musl -j 4
+    # --locked: the crates Cargo.lock names and no others, as CI builds them.
+    taskset -c 0-3 cargo build --release --locked -p sb-agent --target x86_64-unknown-linux-musl -j 4
     cp "$agent_target" "$agent"
     cp "$git_remote_cap_target" "$git_remote_cap"
     cp "$cap_relay_target" "$cap_relay"
@@ -109,10 +114,22 @@ set -eu
 t0=$(date +%s)
 mkdir /rootfs
 tar -x --numeric-owner -C /rootfs
+# docker mounts its own /etc/hosts into a container, so the exported tree carries an empty one.
+# A guest needs `localhost` and its own name, `sandbox`, which the agent sets at boot (sudo looks
+# its host up at every use), and nothing else: no resolver is added. The agent's NO_PROXY for a
+# command names all of these (crates/agent/src/exec.rs).
+printf '127.0.0.1 localhost\n127.0.1.1 sandbox\n::1 localhost ip6-localhost ip6-loopback\n' > /rootfs/etc/hosts
+chmod 0644 /rootfs/etc/hosts
 t1=$(date +%s)
 mke2fs -d /rootfs -t ext4 -F -b 4096 "$OUT" 4G
 t2=$(date +%s)
 e2fsck -fn "$OUT"
+# The built filesystem itself (not a `docker run` of the image, which docker gives its own
+# /etc/hosts): the three lines are in the file the guest will read, and hosts are looked up in it.
+debugfs -R "cat /etc/hosts" "$OUT" 2>/dev/null | grep -qx "127.0.0.1 localhost"
+debugfs -R "cat /etc/hosts" "$OUT" 2>/dev/null | grep -qx "127.0.1.1 sandbox"
+debugfs -R "cat /etc/hosts" "$OUT" 2>/dev/null | grep -qx "::1 localhost ip6-localhost ip6-loopback"
+debugfs -R "cat /etc/nsswitch.conf" "$OUT" 2>/dev/null | grep -q "^hosts:.*files"
 t3=$(date +%s)
 chown "$HOST_UID:$HOST_GID" "$OUT"
 echo "root filesystem: $(find /rootfs | wc -l) entries, $(find /rootfs -type f | wc -l) files; untar $((t1 - t0)) s, mke2fs $((t2 - t1)) s, e2fsck $((t3 - t2)) s"
@@ -131,8 +148,11 @@ trap - EXIT
 #    user, with the environment the agent gives a command: the toolchain is
 #    theirs to use, sudo asks nothing and keeps what reaches the network and
 #    the toolchain, pip installs into the system, /work is there, and the
-#    agent runs and says it is PID 1's to (exit 2 outside a guest).
-docker run --rm --user sandbox \
+#    agent runs and says it is PID 1's to (exit 2 outside a guest). With no
+#    network, as a guest usually has none: nothing here may fetch anything.
+#    The script has no pipefail, so a `x --version | head -1` line shows a
+#    version in the log and checks nothing: each tool's check is its use.
+docker run --rm --user sandbox --network none \
     -e RUSTUP_HOME=/usr/local/rustup -e CARGO_HOME=/work/.cargo \
     -e https_proxy=http://127.0.0.1:1080 -e HTTPS_PROXY=http://127.0.0.1:1080 \
     -e SB_AGENT_BUILD \
@@ -148,8 +168,58 @@ docker run --rm --user sandbox \
     test -x /usr/local/bin/sb-cap-relay; sb-cap-relay --help | grep -q "^usage: sb-cap-relay"
     pip config list | grep -q "break-system-packages=.true."
     rustc --version; cargo --version; rustup --version 2>/dev/null | head -1
+    # rustfmt and clippy run for this user too (rustup has their shims on PATH either way).
+    cargo fmt --version; cargo clippy --version
     node --version; npm --version
+    # The native-build tools and the two small ones, for this user: make builds a C++ program
+    # with g++ and it runs; cmake configures and builds a C project of one file and it runs;
+    # jq reads a value and rg finds a line. pkg-config is used further down, for OpenSSL.
+    make --version | head -1; g++ --version | head -1; cmake --version | head -1
+    echo "pkg-config $(pkg-config --version)"; jq --version; rg --version | head -1
+    b=$(mktemp -d)
+    printf "#include <iostream>\nint main() { std::cout << \"built by make\" << std::endl; }\n" > "$b/hello.cpp"
+    printf "hello: hello.cpp\n\t\$(CXX) -o \$@ \$<\n" > "$b/Makefile"
+    make -s -C "$b" hello; test "$("$b/hello")" = "built by make"
+    test "$(echo "{\"a\":{\"b\":7}}" | jq .a.b)" = 7
+    test "$(rg -c "^hello:" "$b/Makefile")" = 1
+    mkdir "$b/cm"
+    printf "cmake_minimum_required(VERSION 3.16)\nproject(hello C)\nadd_executable(hello main.c)\n" > "$b/cm/CMakeLists.txt"
+    printf "#include <stdio.h>\nint main(void) { puts(\"built by cmake\"); return 0; }\n" > "$b/cm/main.c"
+    cmake -S "$b/cm" -B "$b/cm/b" >/dev/null; cmake --build "$b/cm/b" >/dev/null
+    test "$("$b/cm/b/hello")" = "built by cmake"
+    rm -rf "$b"
     python3 --version; pip --version
+    # What those tools are for, each as small as it gets. There is no network, so a node-gyp
+    # that went to fetch the headers of Node would fail. A Node addon by `npm install` and
+    # then by `pnpm install` (the node-gyp each bundles, no --nodedir), loaded and called each
+    # time: so a pnpm or npm bump that changes how it finds node-gyp or the headers fails
+    # here, at the image build. A Python C extension against Python.h, imported and called. A
+    # C program with an OpenSSL header, compiled and linked by what pkg-config answers, and run.
+    n=$(mktemp -d); cd "$n"
+    echo "{\"targets\":[{\"target_name\":\"hello\",\"sources\":[\"addon.cpp\"]}]}" > binding.gyp
+    printf "%s\n" "#include <node.h>" \
+        "void Hi(const v8::FunctionCallbackInfo<v8::Value>& a) { a.GetReturnValue().Set(v8::String::NewFromUtf8Literal(a.GetIsolate(), \"native\")); }" \
+        "void Init(v8::Local<v8::Object> exports, v8::Local<v8::Value>, void*) { NODE_SET_METHOD(exports, \"hi\", Hi); }" \
+        "NODE_MODULE(NODE_GYP_MODULE_NAME, Init)" > addon.cpp
+    echo "{\"name\":\"hello\",\"version\":\"1.0.0\"}" > package.json
+    npm install >npm.log 2>&1 || { cat npm.log; exit 1; }
+    test "$(node -p "require(\"./build/Release/hello.node\").hi()")" = native
+    rm -rf build node_modules package-lock.json
+    pnpm install >pnpm.log 2>&1 || { cat pnpm.log; exit 1; }
+    test "$(node -p "require(\"./build/Release/hello.node\").hi()")" = native
+    printf "%s\n" "#include <Python.h>" \
+        "static PyObject *hi(PyObject *self, PyObject *args) { return PyUnicode_FromString(\"native\"); }" \
+        "static PyMethodDef methods[] = {{\"hi\", hi, METH_NOARGS, NULL}, {NULL, NULL, 0, NULL}};" \
+        "static struct PyModuleDef module = {PyModuleDef_HEAD_INIT, \"hello_py\", NULL, -1, methods};" \
+        "PyMODINIT_FUNC PyInit_hello_py(void) { return PyModule_Create(&module); }" > hello_py.c
+    gcc -shared -fPIC $(python3-config --includes) hello_py.c -o "hello_py$(python3-config --extension-suffix)"
+    test "$(python3 -c "import hello_py; print(hello_py.hi())")" = native
+    printf "#include <openssl/crypto.h>\nint main(void) { return OpenSSL_version_num() == 0; }\n" > ssl.c
+    gcc ssl.c $(pkg-config --cflags --libs openssl) -o ssl; ./ssl
+    echo "native builds: a Node addon (npm, then pnpm), a Python C extension, a C program on OpenSSL $(pkg-config --modversion openssl)"
+    cd /; rm -rf "$n"
+    # `python3 -m venv` needs ensurepip, which python3-venv brings: a venv with its own pip.
+    v=$(mktemp -d); python3 -m venv "$v/env" && "$v/env/bin/pip" --version >/dev/null; rm -rf "$v"
     git --version; mke2fs -V 2>&1 | head -1; e2fsck -V 2>&1 | head -1; sudo --version | head -1
     sb-agent && exit 1; test "$?" -eq 2
     # The stamp is in the binary the image holds, as the agent says it itself.

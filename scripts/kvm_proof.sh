@@ -10,7 +10,7 @@
 # its code host (as a third: a GitHub App's token mint, Git over smart HTTP by
 # `git http-backend`, the API's routes for pull requests), inside Docker with the runner unit's exact
 # nine capabilities, /dev/kvm, and /dev/vhost-vsock, then executes
-# scripts/cap_smoke.py across all its phases.
+# scripts/cap_smoke.py across its phases (the seventh only with SB_CLAUDE_BIN, below).
 #
 # No credential outlives the run: the App's key is made by `openssl genrsa`
 # inside the container and goes with it.
@@ -19,7 +19,10 @@
 #   image/fetch-kernel.sh
 #   image/build.sh       (the guest's image: it holds git-remote-cap and
 #                         sb-cap-relay, so it is built again whenever a helper changes)
-#   taskset -c 0-3 cargo build --release -p sandbox-broker -p sb-runner -p sb-proxy -p sb-cap-front -p sb-cap-gateway -j 4
+#   taskset -c 0-3 cargo build --release --locked -j 4
+#                        (the whole workspace, as in the README: a build of named packages,
+#                         -p, turns one shared crate's features on differently, so the
+#                         broker and the gateway come out as other binaries)
 #
 # This script runs no cargo and builds no image. From the environment, each
 # optional:
@@ -75,6 +78,13 @@
 #                      admit four disks of the ceiling. A disk is a sparse file that grows in the container's
 #                      filesystem as the guest writes: the real limit is the disk under it (on WSL, the Windows
 #                      drive), not what df says here.
+#   SB_HOLD_RUNNING_MAX, SB_HOLD_KEPT_MAX  with SB_HOLD: more sandboxes for the agent `dev`: how many run at once
+#                      (2 to 4; the runner here has 4 slots) and how many it keeps as persistent workspaces, stopped
+#                      or running (2 to 16). Each optional; set but empty is refused; unset leaves the generated
+#                      configs exactly as they were (2 and 2). `dev`'s workspaces_max is the two summed. The runner
+#                      follows only when one is set: mem_budget_mib = running x (mem ceiling + 224), never under
+#                      3072, and disks_max_bytes to admit that many disks of the disk ceiling, if over 100 GiB.
+#                      Memory is real: four running guests of 4096 MB are 17 GB of the machine. Disks are sparse.
 #   SB_HOLD_PROFILES   with SB_HOLD: network profiles for the agent `dev`, which has only `deny-all` without
 #                      this (the guest has no network device; every connection goes by name through a proxy
 #                      that holds the profile's list). A comma list, each at most once, from a CLOSED set,
@@ -127,8 +137,9 @@
 #                      commands that name it); it is bind-mounted into the container. To run it detached:
 #                      `SB_HOLD=1 SB_HOLD_DIR=$d setsid nohup taskset -c 0-3 scripts/kvm_proof.sh >$d/stack.log 2>&1 &`
 #                      The held stack holds no lock. Its container is unnamed, so a proof
-#                      run alongside is another container; see docs/cap.md for what two
-#                      stacks do share (the host's vsock CIDs).
+#                      run alongside is another container; docs/cap.md, the same section,
+#                      says what was seen of two stacks at once (each runner counts its
+#                      guests' vsock CIDs from 3, so they have the same ones: no harm seen).
 #
 #   With SB_HOLD, MCP (streamable HTTP) is carried two ways (docs/cap.md, the same section;
 #   the capability names are this stack's own, not a recommended interface):
@@ -153,6 +164,15 @@
 #                           also hold tools.mcp, so that a consumer that names its usual set gets
 #                           git and the host's MCP server in one sandbox. Unset, they are exactly
 #                           what they were, and `tools` (tools.mcp alone) is the way to it.
+#   SB_HOLD_HOST_PR         1 (or unset; nothing else is accepted): the gateway's host agent `dev` (the
+#                           caller on the host, on $SB_HOLD_DIR/dev/cap.sock) also holds `github.pr`, so
+#                           that it can open a pull request itself: POST /call/github.pr/repos/<owner>/<repo>/pulls
+#                           over cap.sock. Its scope is the one the broker's `dev` gives a sandbox for
+#                           github.pr: the same repositories and the same branch prefix for the head
+#                           (test-org/test-repo and bot/ on the stand-in; with SB_HOLD_GH_*, GitHub's, and
+#                           the pull request is then a REAL one). Nothing else of the code host: no
+#                           git.push, no comment, close or read. The push stays a sandbox's. Unset, the
+#                           host agent holds jira.mcp alone, as it always did.
 #   With SB_CLAUDE_BIN (a file, as above) and SB_HOLD, agent `dev` also has the bundle that holds the
 #   CLI (/opt/bundle/claude in a guest), the grants model.messages and model.count_tokens, and two
 #   more grant sets: `agent` = work + tools.mcp + the two model grants, and `think` = read + tools.mcp + the two
@@ -188,6 +208,22 @@
 #   it is ("Code host: the stack's stand-in." or "Code host: GitHub (SB_HOLD_GH_*)."), and
 #   scripts/dev_stack_check.py, which pushes and opens, comments on and closes pull requests, refuses to
 #   run on the second. mock_github.py still starts in the container, unused.
+#   SB_HOLD_PROTECTED_REFS  optional, on the stand-in and with SB_HOLD_GH_* alike (it is about the code
+#                           host's refs, whichever the code host is): full ref names that NO sandbox may
+#                           write, whatever the prefix allows, separated by commas (for example
+#                           refs/heads/bot/shared, or refs/heads/bot/shared,refs/tags/bot/v1). It is for a
+#                           repository whose default or shared branch lies under the pushable prefix. Each
+#                           name begins refs/heads/ or refs/tags/ and is A-Z a-z 0-9 . _ - / only (narrower
+#                           than Git's rule, so that it needs no escaping), with no // or .., no component
+#                           beginning . or ending .lock, not ending / or .; at most 8 names of at most 200
+#                           bytes, no spaces, no empty element, no duplicates in any case. MAIN AND MASTER
+#                           STAY PROTECTED; THESE ARE ADDED: the menu's git.push then carries protected_refs
+#                           = [refs/heads/main, refs/heads/master, then the names given, in that order]
+#                           (a list in the menu takes the place of the gateway's default, which is those
+#                           two, so the stack writes them first itself; naming either of them here, in any
+#                           case, is refused as a duplicate). The gateway compares without regard to case,
+#                           and a push that names one is refused whole ("the ref is protected"). Unset,
+#                           the menu has no such key, as before, and the gateway's default applies.
 #   SB_HOLD_MODEL_BASE and SB_HOLD_MODEL_KEY_FILE (both, or neither), and optionally SB_HOLD_MODEL_PER_DAY:
 #   a real model API in place of the stand-in, for the model.messages and model.count_tokens that `dev` is
 #   granted (with SB_CLAUDE_BIN; without it `dev` has no model grant and the upstream is only rewritten).
@@ -527,18 +563,23 @@ EOF
     # running at once, each costing its memory + 128 (vmm) + 64 (proxy) + 32 (cap front), and `dev` runs 2; and
     # disks_max_bytes (default 100 GiB) for every disk summed, `dev` keeping 4 sandboxes. Without the variables none of
     # these lines is written, and runner.toml is what it always was.
-    if [ -n "${SB_HOLD_MEM_MB_MAX:-}${SB_HOLD_DISK_MB_MAX:-}" ]; then
+    # SB_HOLD_RUNNING_MAX / SB_HOLD_KEPT_MAX: more of them. The budget is for as many guests as run at once (2 without the
+    # variable) and the disks for as many as `dev` may hold (kept + running, 2 + 2 without them), each at the ceiling
+    # asked or, without a size variable, at the broker's default (1024 MB, 4096 MB).
+    if [ -n "${SB_HOLD_MEM_MB_MAX:-}${SB_HOLD_DISK_MB_MAX:-}${SB_HOLD_RUNNING_MAX:-}${SB_HOLD_KEPT_MAX:-}" ]; then
         : > /tmp/runner-sizes.toml
-        if [ -n "${SB_HOLD_MEM_MB_MAX:-}" ]; then
-            hold_budget=$((2 * (SB_HOLD_MEM_MB_MAX + 128 + 64 + 32)))
+        hold_run=${SB_HOLD_RUNNING_MAX:-2}
+        hold_held=$(( ${SB_HOLD_KEPT_MAX:-2} + hold_run ))
+        if [ -n "${SB_HOLD_MEM_MB_MAX:-}${SB_HOLD_RUNNING_MAX:-}" ]; then
+            hold_budget=$((hold_run * (${SB_HOLD_MEM_MB_MAX:-1024} + 128 + 64 + 32)))
             [ "$hold_budget" -ge 3072 ] || hold_budget=3072
-            [ "$SB_HOLD_MEM_MB_MAX" -le 2048 ] || echo "mem_mib_max = $SB_HOLD_MEM_MB_MAX" >> /tmp/runner-sizes.toml
+            [ "${SB_HOLD_MEM_MB_MAX:-1024}" -le 2048 ] || echo "mem_mib_max = $SB_HOLD_MEM_MB_MAX" >> /tmp/runner-sizes.toml
             echo "mem_budget_mib = $hold_budget" >> /tmp/runner-sizes.toml
             sed -i '/^mem_budget_mib = /d' /etc/sandbox-broker/runner.toml
         fi
-        if [ -n "${SB_HOLD_DISK_MB_MAX:-}" ]; then
-            [ "$SB_HOLD_DISK_MB_MAX" -le 16384 ] || echo "disk_mib_max = $SB_HOLD_DISK_MB_MAX" >> /tmp/runner-sizes.toml
-            hold_disks=$(( (4 * SB_HOLD_DISK_MB_MAX + 10240) * 1048576 ))
+        if [ -n "${SB_HOLD_DISK_MB_MAX:-}${SB_HOLD_RUNNING_MAX:-}${SB_HOLD_KEPT_MAX:-}" ]; then
+            [ "${SB_HOLD_DISK_MB_MAX:-4096}" -le 16384 ] || echo "disk_mib_max = $SB_HOLD_DISK_MB_MAX" >> /tmp/runner-sizes.toml
+            hold_disks=$(( (hold_held * ${SB_HOLD_DISK_MB_MAX:-4096} + 10240) * 1048576 ))
             [ "$hold_disks" -le 107374182400 ] || echo "disks_max_bytes = $hold_disks" >> /tmp/runner-sizes.toml
         fi
         sed -i '/^state_reserve_bytes = /r /tmp/runner-sizes.toml' /etc/sandbox-broker/runner.toml
@@ -655,7 +696,7 @@ EOF
         cat >> /etc/sandbox-broker/config.toml <<EOF
 
 [cap_groups.dev]
-max_running = 2
+max_running = ${SB_HOLD_RUNNING_MAX:-2}
 max_vcpus = 2
 
 [agents.dev]
@@ -667,8 +708,8 @@ extend_max_ms = 300000
 mem_mb_default = 512
 disk_mb_default = 1024
 persistent_allowed = true
-max_persistent = 2
-workspaces_max = 4
+max_persistent = ${SB_HOLD_KEPT_MAX:-2}
+workspaces_max = $(( ${SB_HOLD_KEPT_MAX:-2} + ${SB_HOLD_RUNNING_MAX:-2} ))
 $dev_bundle
 grant_sets = { read = [$dev_read], work = [$dev_work], tools = ["tools.mcp"]$dev_agent_set }
 
@@ -1078,6 +1119,15 @@ listen = { path = "/hold/dev/cap.sock", uid = $SB_HOLD_UID }
 
 [agents.dev.grants."jira.mcp"]
 EOF
+        # SB_HOLD_HOST_PR=1: the host's caller may also open a pull request itself, under the scope the
+        # broker's `dev` gives a sandbox for github.pr (the same repositories, the same prefix for the
+        # head). That one capability and no other of the code host: the push stays a sandbox's.
+        if [ "${SB_HOLD_HOST_PR:-}" = 1 ]; then
+            cat >> /etc/sb-cap/config.toml <<EOF
+[agents.dev.grants."github.pr"]
+scope = { repos = [$GH_REPOS_TOML], branch_prefix = "$GH_PREFIX" }
+EOF
+        fi
         unset mcp_base mcp_private
         # The code host, in the menu's words (so that a check can ask the gateway), and, with SB_HOLD_GH_*,
         # GitHub itself in place of the stand-in: the one `gh` upstream the menu has, which the proof's other
@@ -1122,15 +1172,28 @@ EOF
         sed -i "s|^description = \"Clone and fetch: git clone cap::github/<owner>/<repo>\"\$|description = \"Clone and fetch: git clone cap::github/<owner>/<repo>. $gh_say$gh_word\"|; s|^description = \"Open a pull request: POST /call/github.pr/repos/<owner>/<repo>/pulls\"\$|description = \"Open a pull request: POST /call/github.pr/repos/<owner>/<repo>/pulls. $gh_say$gh_word\"|; s|^branch_prefix = \"bot/\"\$|branch_prefix = \"$GH_PREFIX\"|; s|^github_pull_head_prefix = \"bot/\"\$|github_pull_head_prefix = \"$GH_PREFIX\"|" /etc/sb-cap/config.toml
         # git.push's description names the prefix that is in force.
         sed -i "s|^description = \"Push a branch under bot/\"\$|description = \"Push a branch under $GH_PREFIX\"|" /etc/sb-cap/config.toml
+        # SB_HOLD_PROTECTED_REFS: full ref names that no sandbox may write, whatever the prefix allows (a
+        # repository whose default or shared branch lies under the pushable prefix), on the stand-in and on
+        # GitHub alike. A protected_refs in the menu takes the place of the gateway's default
+        # (refs/heads/main, refs/heads/master), and setting the switch must never drop a protection: the
+        # list written is those two and then the names given, in that order. The host has checked the value
+        # (A-Z a-z 0-9 . _ - / and commas, neither of the two among them), so it needs no escaping in sed
+        # or in TOML. Unset, no line is added and the menu is what it was.
+        if [ -n "${SB_HOLD_PROTECTED_REFS:-}" ]; then
+            protected_toml="\"refs/heads/main\", \"refs/heads/master\", \"${SB_HOLD_PROTECTED_REFS//,/\", \"}\""
+            sed -i "/^\[capabilities\.\"git\.push\"\]\$/,/^\$/ s|^allow_update_existing = true\$|&\nprotected_refs = [$protected_toml]|" /etc/sb-cap/config.toml
+        fi
         # What the seds above did, held: the generated files read as TOML, field by field (scripts/hold_menu_check.py).
         # A sed that matched nothing exits 0; this is what says so, and the stack does not start on it.
         menu_check=(/host/scripts/hold_menu_check.py /etc/sb-cap/config.toml /etc/sandbox-broker/config.toml "$gh_word" "$model_word" "$GH_PREFIX" "$GH_REPO")
-        menu_check+=(--sizes "${SB_HOLD_MEM_MB_MAX:-}" "${SB_HOLD_DISK_MB_MAX:-}")
+        menu_check+=(--sizes "${SB_HOLD_MEM_MB_MAX:-}" "${SB_HOLD_DISK_MB_MAX:-}" --counts "${SB_HOLD_RUNNING_MAX:-}" "${SB_HOLD_KEPT_MAX:-}")
         menu_check+=(--profiles "${SB_HOLD_PROFILES:-}" --open-secs "${SB_HOLD_PROFILE_OPEN_SECS:-}")
         menu_check+=(--session-max-ms "${SB_HOLD_SESSION_MS:-1800000}" --runner-toml /etc/sandbox-broker/runner.toml "$HOLD_RUNNER_LIFETIME_SECS")
         [ -z "${SB_HOLD_GH_APP_ID:-}" ] || menu_check+=(--gh "$SB_HOLD_GH_APP_ID" "${SB_HOLD_GH_INSTALLATION%%=*}" "${SB_HOLD_GH_INSTALLATION#*=}")
         [ -z "${SB_HOLD_MODEL_BASE:-}" ] || menu_check+=(--model "$SB_HOLD_MODEL_BASE" "$SB_HOLD_MODEL_PER_DAY")
         [ -z "${SB_HOLD_MCP_BASE:-}" ] || menu_check+=(--mcp-real "$SB_HOLD_MCP_BASE")
+        [ "${SB_HOLD_HOST_PR:-}" != 1 ] || menu_check+=(--host-pr)
+        [ -z "${SB_HOLD_PROTECTED_REFS:-}" ] || menu_check+=(--protected-refs "$SB_HOLD_PROTECTED_REFS")
         menu_said=$(python3 -I "${menu_check[@]}" 2>&1) || { echo "kvm_proof.sh: the generated menu or grants are not what the variables say: $menu_said" >&2; exit 1; }
     fi
 
@@ -1353,6 +1416,11 @@ run_hold() {
     else
         code_host_text="repo       test-org/test-repo, branch prefix bot/   (the stand-in code host, scripts/mock_github.py)"
     fi
+    # SB_HOLD_PROTECTED_REFS: said under the code host's lines (nothing is added when it is not set).
+    [ -z "${SB_HOLD_PROTECTED_REFS:-}" ] || code_host_text="$code_host_text
+protected  refs/heads/main, refs/heads/master, ${SB_HOLD_PROTECTED_REFS//,/, }   (main and master stay protected; SB_HOLD_PROTECTED_REFS adds the rest)
+           no sandbox can write these, whatever the prefix allows: git.push refuses the whole push (\"the ref is protected\"); GET /_grants
+           shows them as git.push's push.protected_refs."
     profiles_text="deny-all is the default; dev may switch to its own profiles (switch own-profiles), none are defined here (SB_HOLD_PROFILES)"
     [ -z "${SB_HOLD_PROFILES:-}" ] || profiles_text="deny-all is the default; dev may switch to its own (switch own-profiles): ${SB_HOLD_PROFILES//,/, } (SB_HOLD_PROFILES). Each is an allowlist of hosts, not a closed network; the sweep cuts one back to deny-all 900 s after the network left deny-all (the deps-* profiles: see below when SB_HOLD_PROFILE_OPEN_SECS is set), at its next pass (every 120 s), whatever runs; a client cannot renew the window, only cut and reopen"
     [ -z "${SB_HOLD_PROFILE_OPEN_SECS:-}" ] || profiles_text="$profiles_text; SB_HOLD_PROFILE_OPEN_SECS=$SB_HOLD_PROFILE_OPEN_SECS makes that window $SB_HOLD_PROFILE_OPEN_SECS s for the deps-* profiles (github keeps 900)"
@@ -1382,11 +1450,21 @@ run_hold() {
     fi
     local mcp_what="the stand-in, scripts/mock_mcp.py, on 127.0.0.1:$MCP_PORT in the container"
     [ -z "${SB_HOLD_MCP_BASE:-}" ] || mcp_what="$SB_HOLD_MCP_BASE (SB_HOLD_MCP_BASE; the token is the file of SB_HOLD_MCP_TOKEN_FILE)"
+    # SB_HOLD_HOST_PR=1: what else the host agent holds, said after the host leg's own lines (nothing is added when it is not set).
+    local host_pr_text=""
+    if [ "${SB_HOLD_HOST_PR:-}" = 1 ]; then
+        local host_pr_repos=${SB_HOLD_GH_REPO:-test-org/test-repo}
+        host_pr_text="
+the host agent also holds (SB_HOLD_HOST_PR=1; you call it on the gateway as above, over cap.sock):
+capability github.pr: POST http://localhost/call/github.pr/repos/<owner>/<repo>/pulls opens a pull request
+           scope: repos ${host_pr_repos//,/, }, a head under ${SB_HOLD_GH_BRANCH_PREFIX:-bot/} (what the broker's dev gives a sandbox for github.pr)
+           and nothing else of the code host: no git.push, no github.pr.comment, .close or read. The push stays a sandbox's."
+    fi
     local deadline=$(( $(date +%s) + SB_HOLD_MAX_SECS ))
     cat <<EOF
 === HELD-OPEN STACK: up ===
 socket     $SB_HOLD_HOST_DIR/dev/api.sock   (the broker's API; the caller is uid $SB_HOLD_UID, by SO_PEERCRED)
-agent      dev   (cap group dev: 2 running, 2 vCPUs each; 4 sandboxes, 2 persistent)
+agent      dev   (cap group dev: ${SB_HOLD_RUNNING_MAX:-2} running, 2 vCPUs each; $(( ${SB_HOLD_KEPT_MAX:-2} + ${SB_HOLD_RUNNING_MAX:-2} )) sandboxes, ${SB_HOLD_KEPT_MAX:-2} persistent; SB_HOLD_RUNNING_MAX, SB_HOLD_KEPT_MAX)
 sizes      dev's ceilings: ${SB_HOLD_MEM_MB_MAX:-1024} MB memory, ${SB_HOLD_DISK_MB_MAX:-4096} MB disk, 2 vCPUs (SB_HOLD_MEM_MB_MAX, SB_HOLD_DISK_MB_MAX; a create asks, its default stays 512 / 1024)
            a guest's disk is a sparse file: it grows in this container's filesystem as the guest writes, so the real limit is the host's disk under it (on WSL, the Windows drive), not df here
 session    the broker's ceiling is $((${SB_HOLD_SESSION_MS:-1800000} / 1000)) s from the latest create or resume (SB_HOLD_SESSION_MAX_SECS; timeout_max_ms);
@@ -1407,7 +1485,7 @@ MCP, the three sockets, all under $SB_HOLD_HOST_DIR/dev (a directory of yours, g
 MCP, the host leg (you call a capability on the gateway, holding no upstream token):
 capability jira.mcp: POST and DELETE http://localhost/call/jira.mcp$SB_HOLD_MCP_PATH over cap.sock
            (headers that pass: content-type accept mcp-session-id mcp-protocol-version; Authorization never does; GET is refused: 405 bad_request)
-upstream   $mcp_what
+upstream   $mcp_what$host_pr_text
 MCP, the guest leg (a guest calls a server that you run on the host):
 capability tools.mcp: GET, POST and DELETE .../call/tools.mcp/mcp from a guest (under /mcp), which holds it by grant set tools;
            your server is sent Capability-Agent (dev), Capability-Caller (vm), Capability-Sandbox, Capability-Session, Capability-Name,
@@ -1574,6 +1652,25 @@ if [ -n "${SB_HOLD:-}" ]; then
     # runner's disks_max_bytes is then raised to admit). Set but empty is refused.
     HOLD_MEM=
     HOLD_DISK=
+    # dev's counts: how many run at once (2 to 4: the runner's config here has 4 slots) and how many it keeps (2 to 16).
+    HOLD_RUN=
+    HOLD_KEPT=
+    for hold_v in RUNNING:RUN:2:4 KEPT:KEPT:2:16; do
+        IFS=: read -r hold_k hold_to hold_lo hold_hi <<< "$hold_v"
+        hold_name=SB_HOLD_${hold_k}_MAX
+        if [ "${!hold_name+set}" = set ]; then
+            hold_val=${!hold_name}
+            case "$hold_val" in
+                ''|*[!0-9]*|???*) hold_val=bad ;;
+                *) hold_val=$((10#$hold_val)) ;;
+            esac
+            if [ "$hold_val" = bad ] || [ "$hold_val" -lt "$hold_lo" ] || [ "$hold_val" -gt "$hold_hi" ]; then
+                echo "kvm_proof.sh: $hold_name must be a whole number, $hold_lo to $hold_hi (got '${!hold_name}')" >&2
+                exit 1
+            fi
+            printf -v "HOLD_$hold_to" %s "$hold_val"
+        fi
+    done
     for hold_v in MEM:1024:8192 DISK:4096:32768; do
         IFS=: read -r hold_k hold_lo hold_hi <<< "$hold_v"
         hold_name=SB_HOLD_${hold_k}_MB_MAX
@@ -1786,8 +1883,52 @@ print("ok" if len(b) <= 16384 and first in (b"-----BEGIN RSA " + b"PRIVATE KEY--
         *) echo "kvm_proof.sh: SB_HOLD_TOOLS_IN_SETS must be 1 or unset" >&2; exit 1 ;;
     esac
     [ -z "${SB_HOLD_TOOLS_IN_SETS:-}" ] || mcp_args+=(-e SB_HOLD_TOOLS_IN_SETS=1)
+    case "${SB_HOLD_HOST_PR:-}" in
+        ''|1) ;;
+        *) echo "kvm_proof.sh: SB_HOLD_HOST_PR must be 1 or unset" >&2; exit 1 ;;
+    esac
+    [ -z "${SB_HOLD_HOST_PR:-}" ] || mcp_args+=(-e SB_HOLD_HOST_PR=1)
+    # Refs that no sandbox may write (protected_refs on the menu's git.push), on the stand-in and with
+    # SB_HOLD_GH_* alike: full ref names separated by commas. The whole value's characters first (`read`
+    # below takes one line, so a newline would hide the rest from the checks), then each name by the
+    # gateway's rule for a full ref name (crates/cap-gateway/src/gitpkt.rs, check_ref_format), held here
+    # to the alphabet of a prefix, which is narrower: no space, quote, backslash or other byte that sed or
+    # TOML would read as its own. sb-cap --check-config in the container is the judge of the rest.
+    # refs/heads/main and refs/heads/master are always in the list the stack writes (the gateway's default,
+    # which a list in the menu would otherwise replace), so either of them here is a duplicate.
+    HOLD_PROTECTED=${SB_HOLD_PROTECTED_REFS:-}
+    if [ -n "$HOLD_PROTECTED" ]; then
+        case "$HOLD_PROTECTED" in
+            *[!A-Za-z0-9._/,-]*) echo "kvm_proof.sh: SB_HOLD_PROTECTED_REFS may hold only the characters A-Z a-z 0-9 . _ - / and commas (full ref names separated by commas: no spaces, no quotes, no backslash)" >&2; exit 1 ;;
+        esac
+        case "$HOLD_PROTECTED" in
+            ,*|*,|*,,*) echo "kvm_proof.sh: SB_HOLD_PROTECTED_REFS is one full ref name or several separated by commas (no empty element: no leading, doubled or trailing comma)" >&2; exit 1 ;;
+        esac
+        IFS=, read -r -a hold_protected <<< "$HOLD_PROTECTED"
+        [ "${#hold_protected[@]}" -le 8 ] || { echo "kvm_proof.sh: SB_HOLD_PROTECTED_REFS is at most 8 names (got ${#hold_protected[@]})" >&2; exit 1; }
+        protected_seen=,
+        for protected_one in "${hold_protected[@]}"; do
+            case "$protected_one" in
+                refs/heads/?*|refs/tags/?*) ;;
+                *) echo "kvm_proof.sh: SB_HOLD_PROTECTED_REFS: $protected_one is not a full ref name; each begins refs/heads/ or refs/tags/ and names something after it (for example refs/heads/bot/shared)" >&2; exit 1 ;;
+            esac
+            case "$protected_one" in
+                *//*|*..*|*/|*.|*/.*|*.lock|*.lock/*) echo "kvm_proof.sh: SB_HOLD_PROTECTED_REFS: $protected_one is not a ref name Git would take: no // or .., no component beginning . or ending .lock, not ending / or ." >&2; exit 1 ;;
+            esac
+            [ "${#protected_one}" -le 200 ] || { echo "kvm_proof.sh: SB_HOLD_PROTECTED_REFS: a name is at most 200 bytes" >&2; exit 1; }
+            # The gateway compares a protected ref without regard to case: a repeat in any case is a duplicate.
+            case "${protected_one,,}" in
+                refs/heads/main|refs/heads/master) echo "kvm_proof.sh: SB_HOLD_PROTECTED_REFS: $protected_one is a duplicate; refs/heads/main and refs/heads/master are always in the list (they stay protected, and the names given are added to them), so name neither" >&2; exit 1 ;;
+            esac
+            case "$protected_seen" in
+                *,"${protected_one,,}",*) echo "kvm_proof.sh: SB_HOLD_PROTECTED_REFS names a ref twice (the gateway compares them without regard to case)" >&2; exit 1 ;;
+            esac
+            protected_seen="$protected_seen${protected_one,,},"
+        done
+        mcp_args+=(-e "SB_HOLD_PROTECTED_REFS=$HOLD_PROTECTED")
+    fi
     rm -f "$HOLD_DIR/stop"
-    hold_args=(-v "$HOLD_DIR:/hold" --label "sb-hold=$HOLD_DIR" -e "SB_HOLD_MAX_SECS=$HOLD_MAX" -e "SB_HOLD_SESSION_MS=$((HOLD_SESSION * 1000))" ${HOLD_PROFILES:+-e "SB_HOLD_PROFILES=$HOLD_PROFILES"} ${HOLD_OPEN:+-e "SB_HOLD_PROFILE_OPEN_SECS=$HOLD_OPEN"} ${HOLD_MEM:+-e "SB_HOLD_MEM_MB_MAX=$HOLD_MEM"} ${HOLD_DISK:+-e "SB_HOLD_DISK_MB_MAX=$HOLD_DISK"} -e SB_HOLD -e "SB_HOLD_HOST_DIR=$HOLD_DIR" -e "SB_HOLD_UID=$(id -u)" -e "SB_HOLD_PID=$$" -e "SB_HOLD_MCP_PATH=$MCP_PATH" ${mcp_args[@]+"${mcp_args[@]}"} ${gh_args[@]+"${gh_args[@]}"} ${model_args[@]+"${model_args[@]}"})
+    hold_args=(-v "$HOLD_DIR:/hold" --label "sb-hold=$HOLD_DIR" -e "SB_HOLD_MAX_SECS=$HOLD_MAX" -e "SB_HOLD_SESSION_MS=$((HOLD_SESSION * 1000))" ${HOLD_PROFILES:+-e "SB_HOLD_PROFILES=$HOLD_PROFILES"} ${HOLD_OPEN:+-e "SB_HOLD_PROFILE_OPEN_SECS=$HOLD_OPEN"} ${HOLD_MEM:+-e "SB_HOLD_MEM_MB_MAX=$HOLD_MEM"} ${HOLD_DISK:+-e "SB_HOLD_DISK_MB_MAX=$HOLD_DISK"} ${HOLD_RUN:+-e "SB_HOLD_RUNNING_MAX=$HOLD_RUN"} ${HOLD_KEPT:+-e "SB_HOLD_KEPT_MAX=$HOLD_KEPT"} -e SB_HOLD -e "SB_HOLD_HOST_DIR=$HOLD_DIR" -e "SB_HOLD_UID=$(id -u)" -e "SB_HOLD_PID=$$" -e "SB_HOLD_MCP_PATH=$MCP_PATH" ${mcp_args[@]+"${mcp_args[@]}"} ${gh_args[@]+"${gh_args[@]}"} ${model_args[@]+"${model_args[@]}"})
     if [ -n "$hold_lc_set" ]; then LC_ALL=$hold_lc_was; else unset LC_ALL; fi
 fi
 

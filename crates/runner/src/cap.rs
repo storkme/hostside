@@ -136,6 +136,8 @@ impl CapFrontProcess {
         let mut cmd = Command::new(&path);
         cmd.arg("--front").arg(&front_sock);
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        // No environment: nothing of the runner's own reaches the front.
+        cmd.env_clear();
         let nofile = crate::linux::nofile_for_child().map_err(CapFrontError::Spawn)?;
         let drop = ProxyDrop {
             uid,

@@ -57,11 +57,14 @@ pub struct BootOpts {
 }
 
 /// Validates a guest daemon entrypoint path: absolute, `<= 256` bytes,
-/// printable non-whitespace ASCII, no `..` component.
+/// printable non-whitespace ASCII, no `..` component, and no double quote:
+/// the path is a value on the kernel's command line, where a `"` opens a
+/// quoted value that would take the arguments after it (`sb.cap=…`, and what
+/// Firecracker appends) into the path.
 pub fn valid_daemon_entrypoint(path: &str) -> bool {
     path.starts_with('/')
         && path.len() <= 256
-        && path.bytes().all(|b| (0x21..0x7f).contains(&b))
+        && path.bytes().all(|b| (0x21..0x7f).contains(&b) && b != b'"')
         && !path.split('/').any(|s| s == "..")
 }
 
@@ -167,6 +170,8 @@ mod tests {
         assert!(!valid_daemon_entrypoint("opt/bundle/bot-daemon"));
         assert!(!valid_daemon_entrypoint("/opt/bundle/bot daemon"));
         assert!(!valid_daemon_entrypoint("/opt/../bot"));
+        assert!(!valid_daemon_entrypoint("/opt/bundle/bot\"daemon"), "a quote would take the next arguments into the value");
+        assert!(!boot_args_with(&BootOpts { daemon_entrypoint: Some("/opt/bundle/bot-daemon".into()), bundle: true, cap_enabled: true }).contains('"'));
         assert!(!valid_daemon_entrypoint(&format!("/{}", "a".repeat(256))));
     }
 }

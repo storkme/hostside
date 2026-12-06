@@ -767,6 +767,7 @@ dependencies = [
  "libc",
  "regex",
  "rusqlite",
+ "sandbox-broker",
  "sb-proto",
  "serde",
  "serde_json",

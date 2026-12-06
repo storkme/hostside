@@ -213,6 +213,50 @@ def smoke_no_caps_and_stream(sock_path):
             f"out={out!r} err={err!r}",
         )
 
+        # A command ends when its output closes: one whose main process exits 0 and leaves a child
+        # holding its stdout runs to its `timeout_ms`, where the broker kills it. Its end then says
+        # `timed_out`, with the main process's own exit code; a command that ends by itself has no
+        # such key, on its stream's last line or on its object. A broker that never kills it holds
+        # the stream open: the read then times out here, which is a failed check, not the end of
+        # the run (the sandbox's stop below, or the `finally`, ends the `sleep`).
+        began = time.monotonic()
+        held_err = None
+        try:
+            st, lines = call(
+                sock_path,
+                "POST",
+                f"/v1/sandboxes/{name}/commands",
+                {"command": "sh", "args": ["-c", "sleep 300 & echo started"], "timeout_ms": 4000},
+                timeout=60,
+            )
+        except Exception as e:
+            st, lines, held_err = 0, [], f"{type(e).__name__}: {e}"
+        took = time.monotonic() - began
+        held_last = lines[-1] if isinstance(lines, list) and lines else {}
+        st_l, listed = call(sock_path, "GET", f"/v1/sandboxes/{name}/commands")
+        held_obj = (listed.get("commands") or [{}])[0] if isinstance(listed, dict) else {}
+        st_t, _, _, true_last = run_cmd(sock_path, name, "true")
+        st_l2, listed = call(sock_path, "GET", f"/v1/sandboxes/{name}/commands")
+        true_obj = (listed.get("commands") or [{}])[0] if isinstance(listed, dict) else {}
+        check(
+            "a command whose child holds its output runs to its timeout_ms and says timed_out with exit 0; `true` has no such key",
+            held_err is None
+            and st == 200
+            and 3.5 <= took <= 15
+            and held_last.get("exit_code") == 0
+            and held_last.get("timed_out") is True
+            and st_l == 200
+            and (held_obj.get("status"), held_obj.get("exit_code"), held_obj.get("signal"), held_obj.get("timed_out")) == ("finished", 0, None, True)
+            and st_t == 200
+            and true_last.get("exit_code") == 0
+            and "timed_out" not in true_last
+            and st_l2 == 200
+            and true_obj.get("exit_code") == 0
+            and "timed_out" not in true_obj,
+            (f"the command's stream did not end within {took:.0f}s of a 4 s timeout_ms ({held_err}); " if held_err else "")
+            + f"HTTP {st} took={took:.1f}s last={held_last} object={held_obj} true_last={true_last} true_object={true_obj}",
+        )
+
         echo_py = (
             "import os, socket; p='/work/smoke-echo.sock'; "
             "os.path.exists(p) and os.unlink(p); "
@@ -524,6 +568,56 @@ CAP_URL = f"cap::github/{ORG}/{REPO}"
 # How git-remote-cap says a refusal: the gateway's Capability-Refusal word, in the guest's stderr.
 REFUSED = "refused by the capability gateway: "
 GUEST_GIT = "cd /work && export GIT_TERMINAL_PROMPT=0 && "
+PNPM_VERSION = "12.26.0"  # image/Dockerfile's PNPM_VERSION: the two are bumped together
+# The three builds with a native part the image is meant to carry with no network, each as small
+# as it gets: a Node addon (binding.gyp and one .cpp, no dependency), which `npm install` and then
+# `pnpm install` build with the node-gyp each bundles, with no --nodedir and no npm_config_nodedir
+# (Node's headers are found in the image, not fetched); a Python C extension of one .c file,
+# compiled where `python3-config --includes` says Python.h is; and a C program that includes an
+# OpenSSL header, compiled and linked with what `pkg-config --cflags --libs openssl` answers. Each
+# result is loaded and called. And cmake, which the row before only asks its version, configures
+# and builds a C project of one file, which runs. `key=value` lines, read by fields(); NATIVE_KEYS
+# names every key the script prints, so a script cut short says which ones it never reached.
+NATIVE_BUILDS = r"""
+echo uid=$(id -u); echo env_nodedir=$(env | grep -ci nodedir); d=$(mktemp -d); cd $d
+cat > binding.gyp <<'END'
+{"targets":[{"target_name":"hello","sources":["addon.cpp"]}]}
+END
+cat > addon.cpp <<'END'
+#include <node.h>
+void Hi(const v8::FunctionCallbackInfo<v8::Value>& a) { a.GetReturnValue().Set(v8::String::NewFromUtf8Literal(a.GetIsolate(), "native")); }
+void Init(v8::Local<v8::Object> exports, v8::Local<v8::Value>, void*) { NODE_SET_METHOD(exports, "hi", Hi); }
+NODE_MODULE(NODE_GYP_MODULE_NAME, Init)
+END
+echo '{"name":"hello","version":"1.0.0"}' > package.json
+npm install >npm.log 2>&1; echo npm_rc=$?
+echo npm_addon=$(node -p 'require("./build/Release/hello.node").hi()' 2>&1 | head -1)
+rm -rf build node_modules package-lock.json
+pnpm install >pnpm.log 2>&1; echo pnpm_rc=$?
+echo pnpm_addon=$(node -p 'require("./build/Release/hello.node").hi()' 2>&1 | head -1)
+cat > hello_py.c <<'END'
+#include <Python.h>
+static PyObject *hi(PyObject *self, PyObject *args) { return PyUnicode_FromString("native"); }
+static PyMethodDef methods[] = {{"hi", hi, METH_NOARGS, NULL}, {NULL, NULL, 0, NULL}};
+static struct PyModuleDef module = {PyModuleDef_HEAD_INIT, "hello_py", NULL, -1, methods};
+PyMODINIT_FUNC PyInit_hello_py(void) { return PyModule_Create(&module); }
+END
+gcc -shared -fPIC $(python3-config --includes) hello_py.c -o hello_py$(python3-config --extension-suffix); echo py_cc_rc=$?
+echo py_ext=$(python3 -c 'import hello_py; print(hello_py.hi())' 2>&1 | tail -1)
+o=$(pkg-config --cflags --libs openssl); echo pc_rc=$?; echo pc=$o
+printf '#include <openssl/crypto.h>\nint main(void) { return OpenSSL_version_num() == 0; }\n' > ssl.c
+gcc ssl.c $o -o ssl; echo ssl_cc_rc=$?; ./ssl; echo ssl_run_rc=$?; echo ssl_libcrypto=$(ldd ./ssl 2>/dev/null | grep -c libcrypto)
+mkdir cm
+printf 'cmake_minimum_required(VERSION 3.16)\nproject(hello C)\nadd_executable(hello main.c)\n' > cm/CMakeLists.txt
+printf '#include <stdio.h>\nint main(void) { puts("built by cmake"); return 0; }\n' > cm/main.c
+cmake -S cm -B cm/b >cmake.log 2>&1; echo cmake_conf_rc=$?; cmake --build cm/b >>cmake.log 2>&1; echo cmake_build_rc=$?
+echo cmake_ran=$(cm/b/hello 2>&1 | head -1)
+echo secs=$SECONDS; cd /; rm -rf $d
+"""
+NATIVE_KEYS = (
+    "uid", "env_nodedir", "npm_rc", "npm_addon", "pnpm_rc", "pnpm_addon", "py_cc_rc", "py_ext", "pc_rc", "pc",
+    "ssl_cc_rc", "ssl_run_rc", "ssl_libcrypto", "cmake_conf_rc", "cmake_build_rc", "cmake_ran", "secs",
+)
 # A JWT's first bytes (base64url of `{"alg":"RS256","typ":"JWT"}`), and Git's Basic credential's
 # (base64 of `x-access-token:`): what a search for a credential that leaked looks for, besides the
 # tokens' own marker.
@@ -682,6 +776,203 @@ def smoke_credential_kinds(cap_sock_path, control_sock_path, mock, gw_log, gw_me
             "GET /_grants lists git.fetch, git.push and github.pr with their kinds",
             code == 0 and kinds == {"git.fetch": "git_fetch", "git.push": "git_push", "github.pr": "http_route"},
             f"kinds={kinds} err={err!r}",
+        )
+
+        code, out, err = g("getent hosts localhost >/dev/null; echo rc=$?; getent ahosts localhost")
+        check(
+            "guest: `localhost` resolves (the image's /etc/hosts): getent hosts answers, and 127.0.0.1 is among its addresses",
+            code == 0 and "rc=0" in out and any(l.split()[:1] == ["127.0.0.1"] for l in out.splitlines()),
+            f"out={out!r} err={err!r}",
+        )
+
+        code, out, err = g(
+            "echo uid=$(id -u); less --version >/dev/null; echo less_rc=$?; "
+            "p=$(pnpm --version); echo pnpm_rc=$?; echo pnpm=$p; c=$(corepack --version); echo corepack_rc=$?; echo corepack=$c; "
+            "/usr/bin/time -V >/dev/null 2>&1; echo time_rc=$?; echo bc=$(echo 1+1 | bc)"
+        )
+        got = fields(out)
+        check(
+            f"guest: as the sandbox user, less, pnpm, corepack and /usr/bin/time each answer their version option, pnpm's is the image's pinned {PNPM_VERSION}, and bc adds 1+1",
+            code == 0
+            and got.get("uid") == "1000"
+            and got.get("less_rc") == "0"
+            and got.get("pnpm_rc") == "0"
+            and got.get("pnpm") == PNPM_VERSION
+            and got.get("corepack_rc") == "0"
+            and got.get("corepack", "")[:1].isdigit()
+            and got.get("time_rc") == "0"
+            and got.get("bc") == "2",
+            f"exit={code} got={got} err={err!r}",
+        )
+
+        # rustfmt and clippy are the image's own, of its pinned toolchain: a guest at deny-all
+        # could not add them (rustup's shims are there either way, and say "is not installed for
+        # the toolchain" with no component behind them). So rustfmt is made to format a file.
+        code, out, err = g(
+            "echo uid=$(id -u); f=$(cargo fmt --version); echo fmt_rc=$?; echo fmt=$f; c=$(cargo clippy --version); echo clippy_rc=$?; echo clippy=$c; "
+            "d=$(mktemp -d); printf 'fn main(){println!(\"x\");}\n' > $d/m.rs; "
+            "rustfmt --check $d/m.rs >/dev/null 2>&1; echo unformatted_rc=$?; rustfmt $d/m.rs; echo format_rc=$?; "
+            "rustfmt --check $d/m.rs; echo formatted_rc=$?; echo lines=$(wc -l < $d/m.rs); rm -rf $d"
+        )
+        got = fields(out)
+        check(
+            "guest at deny-all: as the sandbox user, `cargo fmt --version` and `cargo clippy --version` exit 0 as rustfmt and clippy, "
+            "and rustfmt formats: `rustfmt --check` exits 1 on a one-line `fn main`, `rustfmt` rewrites it as three lines, and `--check` then exits 0",
+            sb.get("profile") == "deny-all"
+            and code == 0
+            and got.get("uid") == "1000"
+            and got.get("fmt_rc") == "0"
+            and got.get("fmt", "").startswith("rustfmt ")
+            and got.get("clippy_rc") == "0"
+            and got.get("clippy", "").startswith("clippy ")
+            and got.get("unformatted_rc") == "1"
+            and got.get("format_rc") == "0"
+            and got.get("formatted_rc") == "0"
+            and got.get("lines") == "3",
+            f"profile={sb.get('profile')!r} exit={code} got={got} err={err!r}",
+        )
+
+        # What a build with a native part asks for (make, g++, cmake, pkg-config), and jq and rg: the
+        # image's own, since a guest at deny-all cannot apt them in. So they are used, not only found:
+        # make builds a C++ program with g++ and the program runs.
+        code, out, err = g(
+            "echo uid=$(id -u); d=$(mktemp -d); cd $d; "
+            "printf '#include <iostream>\\nint main() { std::cout << \"built by make\" << std::endl; }\\n' > hello.cpp; "
+            "printf 'hello: hello.cpp\\n\\tg++ -o $@ $<\\n' > Makefile; "
+            "m=$(make hello 2>&1); echo make_rc=$?; echo make=$m; r=$(./hello); echo ran_rc=$?; echo ran=$r; "
+            "c=$(cmake --version); echo cmake_rc=$?; echo cmake=$c; p=$(pkg-config --version); echo pkgconfig_rc=$?; echo pkgconfig=$p; "
+            "j=$(echo '{\"a\":{\"b\":7}}' | jq .a.b); echo jq_rc=$?; echo jq=$j; "
+            "n=$(rg -c iostream hello.cpp); echo rg_rc=$?; echo rg=$n; cd /; rm -rf $d"
+        )
+        got = fields(out)
+        check(
+            "guest at deny-all: as the sandbox user, `make` builds a C++ program with `g++` and it runs, `cmake --version` and `pkg-config --version` exit 0, "
+            "`jq` reads a value out of a JSON string and `rg` counts the one matching line of a file",
+            sb.get("profile") == "deny-all"
+            and code == 0
+            and got.get("uid") == "1000"
+            and got.get("make_rc") == "0"
+            and got.get("make") == "g++ -o hello hello.cpp"
+            and got.get("ran_rc") == "0"
+            and got.get("ran") == "built by make"
+            and got.get("cmake_rc") == "0"
+            and got.get("cmake", "").startswith("cmake version ")
+            and got.get("pkgconfig_rc") == "0"
+            and got.get("pkgconfig", "")[:1].isdigit()
+            and got.get("jq_rc") == "0"
+            and got.get("jq") == "7"
+            and got.get("rg_rc") == "0"
+            and got.get("rg") == "1",
+            f"profile={sb.get('profile')!r} exit={code} got={got} err={err!r}",
+        )
+
+        # And what those tools are for (NATIVE_BUILDS, above): at deny-all nothing can be fetched, so
+        # the headers each build needs are the image's own. `secs` is how long the guest took, for
+        # whoever reads the line; it is not judged. Several compiles on one vCPU: 3 s on an idle host,
+        # and three minutes of room for a busy one. A command cut short (the timeout, a kill) is a
+        # failed row that names the keys it never printed.
+        code, out, err = g(NATIVE_BUILDS, timeout_ms=180000)
+        got = fields(out)
+        missing = [k for k in NATIVE_KEYS if k not in got]
+        check(
+            "guest at deny-all: as the sandbox user, with no --nodedir and no npm_config_nodedir, `npm install` and then `pnpm install` each build "
+            "a native Node addon with its own node-gyp and `require()` loads and calls it; a Python C extension compiled against Python.h "
+            "(`python3-config --includes`) is imported and called; a C program including an OpenSSL header compiles, links by "
+            "`pkg-config --cflags --libs openssl` and runs; `cmake` configures and builds a C project of one file and it runs",
+            sb.get("profile") == "deny-all"
+            and code == 0
+            and got.get("uid") == "1000"
+            and got.get("env_nodedir") == "0"
+            and got.get("npm_rc") == "0"
+            and got.get("npm_addon") == "native"
+            and got.get("pnpm_rc") == "0"
+            and got.get("pnpm_addon") == "native"
+            and got.get("py_cc_rc") == "0"
+            and got.get("py_ext") == "native"
+            and got.get("pc_rc") == "0"
+            and "-lssl" in got.get("pc", "").split()
+            and "-lcrypto" in got.get("pc", "").split()
+            and got.get("ssl_cc_rc") == "0"
+            and got.get("ssl_run_rc") == "0"
+            and got.get("ssl_libcrypto") == "1"
+            and got.get("cmake_conf_rc") == "0"
+            and got.get("cmake_build_rc") == "0"
+            and got.get("cmake_ran") == "built by cmake"
+            and not missing,
+            f"profile={sb.get('profile')!r} exit={code} missing={missing} got={got} err={err[-600:]!r}",
+        )
+
+        code, out, err = g("echo hostname=$(hostname); echo addr=$(getent hosts sandbox | cut -d' ' -f1); sudo -n true; echo sudo_rc=$?; echo no_proxy=$NO_PROXY; echo same=$([ \"$NO_PROXY\" = \"$no_proxy\" ] && echo yes)")
+        got = fields(out)
+        check(
+            "guest: the hostname is `sandbox` (the agent sets it at boot), the image's /etc/hosts resolves it to 127.0.1.1, `sudo -n true` exits 0 with nothing on stderr, and a command's NO_PROXY and no_proxy name both beside localhost",
+            code == 0
+            and got.get("hostname") == "sandbox"
+            and got.get("addr") == "127.0.1.1"
+            and got.get("sudo_rc") == "0"
+            and err == ""
+            and {"localhost", "127.0.0.1", "sandbox", "127.0.1.1"} <= set(got.get("no_proxy", "").split(","))
+            and got.get("same") == "yes",
+            f"exit={code} got={got} err={err!r}",
+        )
+
+        # The sandbox is at deny-all, so the host's proxy refuses any name (its reply 02). The
+        # bridge says so to an HTTP client as 403, not as a 502 that reads "the proxy fails":
+        # once through curl and the proxy variables every command has, once as the bytes.
+        code, out, err = g(
+            "curl -sS -m 20 -o /dev/null -w 'connect=%{http_connect}\\n' https://example.com; echo curl_rc=$?; "
+            "p=${https_proxy#http://}; exec 3<>/dev/tcp/${p%:*}/${p##*:}; "
+            "printf 'CONNECT example.com:443 HTTP/1.1\\r\\nHost: example.com:443\\r\\n\\r\\n' >&3; echo raw=$(timeout 10 cat <&3 | base64 -w0)"
+        )
+        got = fields(out)
+        try:
+            raw = base64.b64decode(got.get("raw", "")).decode("utf-8", "replace")
+        except ValueError:
+            raw = ""
+        head, _, body = raw.partition("\r\n\r\n")
+        head_lines = head.split("\r\n")
+        check(
+            "guest at deny-all: an HTTP CONNECT the host's proxy refuses is the bridge's 403 (curl: `CONNECT tunnel failed, response 403`), "
+            "text/plain, with one line that names no host and a Content-Length that is the line's, and the connection closed",
+            sb.get("profile") == "deny-all"
+            and code == 0
+            and got.get("connect") == "403"
+            and got.get("curl_rc") == "56"
+            and "response 403" in err
+            and head_lines[0] == "HTTP/1.1 403 Forbidden"
+            and sorted(l.lower() for l in head_lines[1:]) == sorted(["content-type: text/plain", f"content-length: {len(body.encode())}", "connection: close"])
+            and body == "sandbox: the sandbox's network profile does not allow this connection now; if the profile is deny-all or its window has closed, whoever runs the sandbox can open one for it\n"
+            and "example" not in raw,
+            f"profile={sb.get('profile')!r} exit={code} got={ {k: v for k, v in got.items() if k != 'raw'} } raw={raw!r} err={err!r}",
+        )
+
+        # A project that names a pnpm in `packageManager`: pnpm's own way is to fetch that version
+        # first, which in a guest that reaches no registry took about a minute at every command,
+        # even for the version installed. The image's pnpm runs instead, at once (its pmOnFail is
+        # ignore). Each command is timed in the guest, in ms, not by this row's wall clock.
+        code, out, err = g(
+            "mkdir -p /tmp/pm/other /tmp/pm/same; "
+            "echo '{\"name\":\"p\",\"version\":\"1.0.0\",\"packageManager\":\"pnpm@9.15.0\"}' > /tmp/pm/other/package.json; "
+            f"echo '{{\"name\":\"p\",\"version\":\"1.0.0\",\"packageManager\":\"pnpm@{PNPM_VERSION}\"}}' > /tmp/pm/same/package.json; "
+            "cd /tmp/pm/other; s=$(date +%s%N); v=$(timeout 60 pnpm --version); echo other_rc=$?; echo other_ms=$(( ($(date +%s%N) - s) / 1000000 )); echo other=$v; "
+            "cd /tmp/pm/same; s=$(date +%s%N); timeout 60 pnpm install >/dev/null; echo same_rc=$?; echo same_ms=$(( ($(date +%s%N) - s) / 1000000 )); "
+            "rm -rf /tmp/pm",
+            timeout_ms=180000,
+        )
+        got = fields(out)
+        check(
+            f"guest at deny-all: in a project naming pnpm@9.15.0, `pnpm --version` exits 0 as the image's {PNPM_VERSION} in under 5 s, "
+            f"and in one naming pnpm@{PNPM_VERSION} a `pnpm install` with no dependencies exits 0 in under 5 s (timed in the guest)",
+            sb.get("profile") == "deny-all"
+            and code == 0
+            and got.get("other_rc") == "0"
+            and got.get("other") == PNPM_VERSION
+            and got.get("other_ms", "").isdigit()
+            and int(got["other_ms"]) < 5000
+            and got.get("same_rc") == "0"
+            and got.get("same_ms", "").isdigit()
+            and int(got["same_ms"]) < 5000,
+            f"exit={code} got={got} err={err!r}",
         )
 
         # --- clone ---
@@ -1117,6 +1408,56 @@ def smoke_credential_kinds(cap_sock_path, control_sock_path, mock, gw_log, gw_me
             first = head.split("\n")[0] if head else ""
             check("guest: " + label, code == 0 and f" {want_status}" in first and f"capability-refusal: {want_word}" in head, f"out={out!r}")
         check("the code host's API saw the one call and no other", len(mock.requests(kind="api")) == 1, f"api={len(mock.requests(kind='api'))}")
+
+        # The gateway's own no reaches the guest as the gateway made it, in the two shapes where
+        # the front used to answer a 502 of its own with no Capability-Refusal: an HTTP/1.0
+        # request (which the gateway refuses, and answers in 1.0), and a body over the route's
+        # ceiling (65536), which the gateway answers from its head and closes while it is sent.
+        code, out, err = g(
+            'curl -sS --http1.0 -o /dev/null -D - --unix-socket "$SB_CAP_SOCK" -X POST -H "Content-Type: application/json" '
+            f"--data '{sent}' 'http://localhost/call/github.pr/repos/{ORG}/{REPO}/pulls'"
+        )
+        head = out.lower()
+        first = head.split("\n")[0] if head else ""
+        check(
+            "guest: an HTTP/1.0 request is the gateway's own bad_request 400 (its refusal word reaches the guest), not a 502 of the front's",
+            code == 0 and " 400" in first and "capability-refusal: bad_request" in head,
+            f"out={out!r} err={err!r}",
+        )
+        code, out, err = g(
+            "head -c 70000 /dev/zero | tr '\\0' x > big.req; "
+            'curl -sS -o body.out -D - --unix-socket "$SB_CAP_SOCK" -X POST -H "Content-Type: application/json" '
+            f"--data-binary @big.req 'http://localhost/call/github.pr/repos/{ORG}/{REPO}/pulls'; echo; cat body.out"
+        )
+        head = out.lower()
+        first = head.split("\n")[0] if head else ""
+        check(
+            "guest: a body over the route's ceiling is the gateway's own too_large 413 with its refusal word and sentence, sent whole by curl, not a 502 of the front's",
+            code == 0 and " 413" in first and "capability-refusal: too_large" in head and "502" not in first,
+            f"out={out[:400]!r} err={err!r}",
+        )
+        code, out, err = g(
+            "python3 - <<'PY'\n"
+            "import socket, os\n"
+            "s = socket.socket(socket.AF_UNIX); s.connect(os.environ['SB_CAP_SOCK'])\n"
+            f"s.sendall(b'POST /call/github.pr/repos/{ORG}/{REPO}/pulls HTTP/1.1\\r\\nHost: localhost\\r\\nContent-Type: application/json\\r\\nContent-Length: 5000\\r\\nConnection: close\\r\\n\\r\\n' + b'y' * 4000)\n"
+            "s.shutdown(socket.SHUT_WR)\n"
+            "out = b''\n"
+            "while True:\n"
+            "    b = s.recv(65536)\n"
+            "    if not b: break\n"
+            "    out += b\n"
+            "print(out.decode('latin1'))\n"
+            "PY"
+        )
+        head = out.lower()
+        first = head.split("\n")[0] if head else ""
+        check(
+            "guest: a request cut short of its Content-Length is bad_request 400 with the gateway's word and sentence, not a 502 of the front's",
+            code == 0 and " 400" in first and "capability-refusal: bad_request" in head and "did not arrive whole" in head,
+            f"out={out[:400]!r} err={err!r}",
+        )
+        check("the code host's API still saw the one call and no other", len(mock.requests(kind="api")) == 1, f"api={len(mock.requests(kind='api'))}")
 
         code, out, err = g(
             'curl -sS -o /dev/null -w "code=%{http_code}\\n" --unix-socket "$SB_CAP_SOCK" -X POST -H "Transfer-Encoding: chunked" '
@@ -1787,15 +2128,17 @@ def smoke_own_pulls(cap_sock_path, mock, gw_audit, broker_audit):
         # --- what it all cost ---
         held = grants()
         spent = {c: (held.get(c, {}).get("used_today") or 0) - (used0.get(c) or 0) for c in PR_CAPS}
-        # Each of the six: its own call, and the three kinds of pull request it had to ask about
-        # every time. github.pr.read was also the one that asked about the pull request from
-        # main, and the comment and the close, which are writes and always ask, asked about it too;
+        # Each of the six: its own call, the three kinds of pull request it had to ask about
+        # every time, and the pull request from main. That one costs a unit whether the code
+        # host was asked (github.pr.read, which asked first, and the comment and the close, which
+        # are writes and always ask) or the head branch was remembered (the three reads between):
+        # what a refusal costs must not say which kind of pull request it was.
         # github.pr.comment also commented on the second pull request. The quiet one's
         # refused comment on a pull request not its own is a write, so it asked and was counted.
-        cost = {c: 4 for c in SIX}
-        cost.update({"github.pr": 2, "github.pr.read": 5, "github.pr.comment": 6, "github.pr.close": 5, QUIET: 2})
+        cost = {c: 5 for c in SIX}
+        cost.update({"github.pr": 2, "github.pr.comment": 6, QUIET: 2})
         check(
-            "the day counted each call that made the gateway speak to the code host, sent on or not, and no other: a number's form, a body's refusal, and a read refused on a head branch already known cost nothing",
+            "the day counted each call that named a pull request and passed everything before the ownership rule, sent on or not, asked about or refused on a head branch already known (so the count does not tell one kind of refusal from another), and no other: a number's form and a body's refusal cost nothing",
             None not in used0.values() and spent == cost,
             f"used_today before={used0} spent={spent} expected={cost}",
         )

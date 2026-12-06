@@ -1,13 +1,13 @@
 # Security policy
 
-sandbox-broker is alpha software, maintained by one person, and it has had no
+hostside is alpha software, maintained by one person, and it has had no
 outside security review. There are no promises on response time.
 
 ## Reporting a vulnerability
 
 Report it privately through GitHub's private vulnerability reporting: on the
 repository's **Security** tab, choose **Report a vulnerability**
-(<https://github.com/storkme/sandbox-broker/security/advisories/new>). Please
+(<https://github.com/storkme/hostside/security/advisories/new>). Please
 do not open a public issue or pull request for a vulnerability.
 
 A useful report says which part (broker, runner, guest agent, proxy or

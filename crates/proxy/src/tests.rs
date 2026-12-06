@@ -1084,8 +1084,11 @@ async fn names_are_counted_by_what_became_of_them() {
 
 /// At most `NAMES_MAX` names are counted on their own; every one past them
 /// is counted under `(others)`, and a name already counted keeps its own.
+/// A name that is granted is not one of those past them while a name that
+/// was only refused holds a place: a guest that asks for junk first does not
+/// thereby choose that its grants go unnamed.
 #[tokio::test]
-async fn the_names_are_bounded() {
+async fn the_names_are_bounded_and_a_granted_name_is_kept_before_a_refused_one() {
     let h = Harness::echo(vec![443]).await;
     let extra = 20;
     for i in 0..NAMES_MAX + extra {
@@ -1093,14 +1096,34 @@ async fn the_names_are_bounded() {
         assert_eq!(ask(&mut s, &format!("n{i}.example.net"), 443).await, 0x02);
     }
     let mut s = connect(&h.path).await;
-    assert_eq!(ask(&mut s, "n0.example.net", 443).await, 0x02, "one already counted");
-    let mut s = connect(&h.path).await;
-    assert_eq!(ask(&mut s, "echo.com", h.server.port).await, 0x00, "one more, granted");
+    assert_eq!(ask(&mut s, &format!("n{}.example.net", NAMES_MAX - 1), 443).await, 0x02, "one already counted");
     let names = h.proxy.counters().names;
     assert_eq!(names.len(), NAMES_MAX + 1, "the names and (others)");
-    assert_eq!(names["n0.example.net"].refused.get("not_allowed"), Some(&2));
+    assert_eq!(names[&format!("n{}.example.net", NAMES_MAX - 1)].refused.get("not_allowed"), Some(&2));
     assert!(!names.contains_key(&format!("n{NAMES_MAX}.example.net")));
-    assert!(!names.contains_key("echo.com"));
-    assert_eq!(names[OTHERS], NameCounters { granted: 1, refused: [("not_allowed", extra as u64)].into_iter().collect() });
+    assert_eq!(names[OTHERS], NameCounters { granted: 0, refused: [("not_allowed", extra as u64)].into_iter().collect() });
+
+    // Every place is a refused name's. Two names are granted, one of them twice:
+    // each has a place, and what the names that gave way were refused is (others)'s.
+    for name in ["echo.com", "loop.com", "echo.com"] {
+        let mut s = connect(&h.path).await;
+        assert_eq!(ask(&mut s, name, h.server.port).await, 0x00, "{name}");
+    }
+    until(|| h.proxy.counters().granted == 3).await;
+    let counters = h.proxy.counters();
+    let names = &counters.names;
+    assert_eq!(names.len(), NAMES_MAX + 1, "still the names and (others)");
+    assert_eq!((names["echo.com"].granted, names["loop.com"].granted), (2, 1));
+    assert_eq!(names[OTHERS].granted, 0, "no grant went unnamed");
+    let junk = names.iter().filter(|(name, _)| name.ends_with(".example.net")).count();
+    assert_eq!(junk, NAMES_MAX - 2, "two refused names gave way");
+    let refused: u64 = names.values().map(|c| c.refused.get("not_allowed").copied().unwrap_or(0)).sum();
+    assert_eq!(refused, (NAMES_MAX + extra + 1) as u64, "and no refusal was lost with them");
+    assert_eq!(refused, counters.refused["not_allowed"]);
+    // A refused name never takes a granted one's place, nor another refused one's.
+    let mut s = connect(&h.path).await;
+    assert_eq!(ask(&mut s, "late.example.net", 443).await, 0x02);
+    let names = h.proxy.counters().names;
+    assert!(!names.contains_key("late.example.net") && names.contains_key("echo.com") && names.contains_key("loop.com"));
     h.shutdown().await;
 }

@@ -22,12 +22,18 @@ regex = "1"
 flate2.workspace = true
 libc.workspace = true
 sha2 = "0.10"
-hyper = { workspace = true, features = ["client", "http1"] }
-hyper-util = { workspace = true, features = ["tokio"] }
+hyper = { workspace = true, features = ["client", "http1", "server"] }
+hyper-util = { workspace = true, features = ["tokio", "service"] }
 http-body-util.workspace = true
 sb-proto.workspace = true
 
+[features]
+# Shortens the waits on an agent, for the stall tests. Only the test targets turn it on (the
+# dev-dependency on this crate below); a release build has no such code.
+test-hooks = []
+
 [dev-dependencies]
+sandbox-broker = { path = ".", features = ["test-hooks"] }
 hyper = { workspace = true, features = ["server", "http1"] }
 tar.workspace = true
 base64 = "0.22"

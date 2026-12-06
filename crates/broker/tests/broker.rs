@@ -368,8 +368,10 @@ async fn commands_stream_in_the_brokers_lines() {
         sent,
         json!({"argv": ["npm", "ci"], "env": {"CI": "1", "EXTRA": "2"}, "cwd": "/work/sandbox", "uid": 1000, "id": "c-1", "detach": true})
     );
-    h.until("its watcher", |h| !h.frames_to("wait").is_empty()).await;
-    assert_eq!(h.frames_to("wait")[0].body, json!({"id": "c-1"}), "and it is watched");
+    // It was watched, for as long as its row said `running`: the stream wrote its end, so
+    // the watcher is gone (a `wait` it had sent by then was for this command).
+    h.until("its watcher to go", |h| h.app.watchers_alive() == 0).await;
+    assert!(h.frames_to("wait").iter().all(|f| f.body == json!({"id": "c-1"})));
     let cmd = h.call("assistant", "GET", &sb(&name, "/commands/c-1"), None).await;
     assert_eq!(
         cmd.json(),
@@ -584,7 +586,11 @@ async fn the_command_list_waits_and_tails() {
         .call("assistant", "GET", &sb(&name, &format!("/commands/{running}?wait=1")), None)
         .await;
     assert_eq!(r.json()["status"], "running", "a command that runs on, waited on for 1 s");
-    assert_eq!(h.frames_to("wait").len(), 3, "the two watchers' and the wait's");
+    // The running command's watcher's and this wait's; the finished one's watcher asked only
+    // if it got there before the stream wrote the end.
+    let waits = h.frames_to("wait");
+    assert_eq!(waits.iter().filter(|f| f.body["id"] == running.as_str()).count(), 2, "the watcher's and the wait's");
+    assert!(waits.len() <= 3, "{}", waits.len());
     // A wait to the end, then the kill: a signal's exit is 128 + n.
     let (kill_path, wait_path) = (
         sb(&name, &format!("/commands/{running}/kill")),
@@ -643,6 +649,217 @@ async fn a_commands_timeout_is_kept_and_armed() {
     let r = h.call("assistant", "GET", &sb(&name, &format!("/commands/{id}?wait=true")), None).await;
     assert_eq!((r.json()["status"].as_str(), r.json()["exit_code"].as_i64(), r.json()["signal"].as_str()), (Some("finished"), Some(137), Some("SIGKILL")));
     assert!(!h.reqs().is_empty());
+}
+
+/// A command that still ran when its `timeout_ms` passed says so, `timed_out`, on its object,
+/// in the list and on its stream's last line; the rest of its end is as the agent said it.
+#[tokio::test]
+async fn a_command_killed_at_its_timeout_says_timed_out() {
+    let h = start().await;
+    let name = h.create("assistant", json!({})).await;
+    let body = json!({"command": "sleep", "args": ["infinity"], "detach": true, "timeout_ms": 300});
+    let r = h.call("assistant", "POST", &sb(&name, "/commands"), Some(body)).await;
+    assert_eq!(r.status, 200, "{}", r.json());
+    let id = r.json()["id"].as_str().unwrap().to_string();
+    let c = h.call("assistant", "GET", &sb(&name, &format!("/commands/{id}?wait=true")), None).await.json();
+    assert_eq!(
+        (c["status"].as_str(), c["exit_code"].as_i64(), c["signal"].as_str(), &c["timed_out"]),
+        (Some("finished"), Some(137), Some("SIGKILL"), &json!(true)),
+        "{c}"
+    );
+    let list = h.call("assistant", "GET", &sb(&name, "/commands"), None).await.json();
+    assert_eq!(list["commands"][0]["timed_out"], true, "{list}");
+    // Its logs' last line, read after the end, says it too.
+    let r = h.call("assistant", "GET", &sb(&name, &format!("/commands/{id}/logs")), None).await;
+    let last = lines(&r).pop().unwrap();
+    assert_eq!((last["exit_code"].as_i64(), &last["timed_out"]), (Some(137), &json!(true)), "{last}");
+
+    // Attached: the stream's last line.
+    let body = json!({"command": "sleep", "args": ["infinity"], "timeout_ms": 300});
+    let r = h.call("assistant", "POST", &sb(&name, "/commands"), Some(body)).await;
+    assert_eq!(r.status, 200);
+    let last = lines(&r).pop().unwrap();
+    assert_eq!((last["exit_code"].as_i64(), &last["timed_out"]), (Some(137), &json!(true)), "{last}");
+}
+
+/// A command whose main process has ended and whose output a child of it holds open runs to
+/// its timeout: the broker's kill ends it, with the main process's own exit code, and
+/// `timed_out` is what tells it from a command that ended by itself.
+#[tokio::test]
+async fn a_command_whose_output_outlived_it_ends_at_its_timeout_with_its_own_exit_code() {
+    let h = start().await;
+    let name = h.create("assistant", json!({})).await;
+    h.fake.lock().unwrap().programs.insert("spawner".into(), Program::Outlived { stdout: b"started\n".to_vec(), exit: 0 });
+    let r = h.call("assistant", "POST", &sb(&name, "/commands"), Some(json!({"command": "spawner", "timeout_ms": 300}))).await;
+    assert_eq!(r.status, 200);
+    let l = lines(&r);
+    assert_eq!(l[0], json!({"stream": "stdout", "data": "started\n"}));
+    let last = l.last().unwrap();
+    assert_eq!((last["exit_code"].as_i64(), &last["timed_out"]), (Some(0), &json!(true)), "{last}");
+    assert_eq!(h.frames_to("cmd_kill").len(), 1, "ended by the timeout's kill");
+    let c = h.call("assistant", "GET", &sb(&name, "/commands/c-1"), None).await.json();
+    assert_eq!(
+        (c["status"].as_str(), c["exit_code"].as_i64(), &c["signal"], &c["timed_out"]),
+        (Some("finished"), Some(0), &Value::Null, &json!(true)),
+        "{c}"
+    );
+}
+
+/// A command whose end the broker had before its timeout is never marked, however it ended:
+/// by itself (with a timeout of its own or none) or by its owner's kill.
+#[tokio::test]
+async fn a_command_that_ended_before_its_timeout_has_no_timed_out() {
+    let h = start().await;
+    let name = h.create("assistant", json!({})).await;
+    // Ended by itself, attached and detached, the second well inside its timeout.
+    let r = h.call("assistant", "POST", &sb(&name, "/commands"), Some(json!({"command": "true"}))).await;
+    let last = lines(&r).pop().unwrap();
+    assert!(last.get("exit_code").is_some() && last.get("timed_out").is_none(), "{last}");
+    let body = json!({"command": "sleep", "args": ["1"], "detach": true, "timeout_ms": 60_000});
+    let r = h.call("assistant", "POST", &sb(&name, "/commands"), Some(body)).await;
+    let own = r.json()["id"].as_str().unwrap().to_string();
+    // Killed by its owner (SIGKILL, as the timeout's kill is), its timeout far off.
+    let body = json!({"command": "sleep", "args": ["infinity"], "detach": true, "timeout_ms": 60_000});
+    let r = h.call("assistant", "POST", &sb(&name, "/commands"), Some(body)).await;
+    let killed = r.json()["id"].as_str().unwrap().to_string();
+    let r = h.call("assistant", "POST", &sb(&name, &format!("/commands/{killed}/kill")), Some(json!({"signal": 9}))).await;
+    assert_eq!(r.status, 204);
+    let c = h.call("assistant", "GET", &sb(&name, &format!("/commands/{killed}?wait=true")), None).await.json();
+    assert_eq!((c["status"].as_str(), c["exit_code"].as_i64(), c["signal"].as_str()), (Some("finished"), Some(137), Some("SIGKILL")), "{c}");
+    assert!(c.get("timed_out").is_none(), "{c}");
+    let c = h.call("assistant", "GET", &sb(&name, &format!("/commands/{own}?wait=true")), None).await.json();
+    assert_eq!((c["status"].as_str(), c["exit_code"].as_i64()), (Some("finished"), Some(0)), "{c}");
+    assert!(c.get("timed_out").is_none(), "{c}");
+    let list = h.call("assistant", "GET", &sb(&name, "/commands"), None).await.json();
+    assert_eq!(list["commands"].as_array().unwrap().len(), 3);
+    assert!(list["commands"].as_array().unwrap().iter().all(|c| c.get("timed_out").is_none()), "{list}");
+    assert_eq!(h.sql::<i64>("SELECT COUNT(*) FROM commands WHERE timed_out IS NOT NULL"), 0);
+}
+
+/// A plain exec (a guest whose workspace is not `rw`) has its timeout on its own stream: the
+/// same mark.
+#[tokio::test]
+async fn a_plain_exec_killed_at_its_timeout_says_timed_out() {
+    let h = start().await;
+    h.fake.lock().unwrap().work = "ro".into();
+    let name = h.create("assistant", json!({})).await;
+    let body = json!({"command": "sleep", "args": ["infinity"], "timeout_ms": 300});
+    let r = h.call("assistant", "POST", &sb(&name, "/commands"), Some(body)).await;
+    assert_eq!(r.status, 200);
+    let sent = h.frames_to("exec").pop().unwrap().body;
+    assert!(sent.get("detach").is_none() && sent.get("id").is_none(), "a plain exec: {sent}");
+    let last = lines(&r).pop().unwrap();
+    assert_eq!((last["exit_code"].as_i64(), &last["timed_out"]), (Some(137), &json!(true)), "{last}");
+    let c = h.call("assistant", "GET", &sb(&name, "/commands"), None).await.json()["commands"][0].clone();
+    assert_eq!((c["status"].as_str(), c["signal"].as_str(), &c["timed_out"]), (Some("finished"), Some("SIGKILL"), &json!(true)), "{c}");
+    // One that ends by itself, with a timeout: no key.
+    let r = h.call("assistant", "POST", &sb(&name, "/commands"), Some(json!({"command": "true", "timeout_ms": 60_000}))).await;
+    let last = lines(&r).pop().unwrap();
+    assert!(last.get("exit_code").is_some() && last.get("timed_out").is_none(), "{last}");
+}
+
+/// The end of a command the timeout reached, as its object has it: marked, and either the
+/// SIGKILL's or `lost` with no exit code. Which of the two depends on whether the agent said
+/// the end within the broker's wait for it after a kill, so on the machine's speed: a test
+/// that cannot fix that takes either.
+fn marked_and_killed_or_lost(c: &Value) {
+    let end = (c["status"].as_str(), c["exit_code"].as_i64(), c["signal"].as_str());
+    assert!(end == (Some("finished"), Some(137), Some("SIGKILL")) || end == (Some("lost"), None, None), "{c}");
+    assert_eq!(c["timed_out"], true, "{c}");
+}
+
+/// The mark is in the table before the kill goes, not only in the broker that sent it: a
+/// broker that starts between the kill and the end records the end with it.
+#[tokio::test]
+async fn the_timed_out_mark_outlives_the_broker_that_sent_the_kill() {
+    let h = start().await;
+    let name = h.create("assistant", json!({})).await;
+    // The agent says `ok` to the kill and kills nothing: the command runs on, its kill sent.
+    h.fake.lock().unwrap().kill_ignored = true;
+    let body = json!({"command": "sleep", "args": ["infinity"], "detach": true, "timeout_ms": 300});
+    let r = h.call("assistant", "POST", &sb(&name, "/commands"), Some(body)).await;
+    let id = r.json()["id"].as_str().unwrap().to_string();
+    h.until("the kill at the timeout", |h| h.frames_to("cmd_kill").len() == 1).await;
+    assert_eq!(h.sql::<i64>(&format!("SELECT timed_out FROM commands WHERE id = '{id}'")), 1, "in the table once the kill has gone");
+    // While it runs the object does not say it: it is the end's. (The first broker writes
+    // `lost` if the agent says no end in its wait after the kill: then there is an end.)
+    let c = h.call("assistant", "GET", &sb(&name, &format!("/commands/{id}")), None).await.json();
+    assert!(c["status"] != "running" || c.get("timed_out").is_none(), "{c}");
+    // A second broker on the same database; its re-armed kill is one the agent obeys. The end
+    // is that kill's, or the first broker's `lost` if it came first: marked either way.
+    h.fake.lock().unwrap().kill_ignored = false;
+    let uid = unsafe { libc::getuid() };
+    let text = base_config(h.socket.to_str().unwrap(), h.dir.to_str().unwrap(), uid);
+    let _again = sandbox_broker::start(sandbox_broker::config::Config::parse(&text).unwrap()).await.unwrap();
+    h.until("the end", |h| h.sql::<String>(&format!("SELECT status FROM commands WHERE id = '{id}'")) != "running").await;
+    let c = h.call("assistant", "GET", &sb(&name, &format!("/commands/{id}")), None).await.json();
+    marked_and_killed_or_lost(&c);
+}
+
+/// A broker that was down across a command's deadline marks it when it starts, since the table
+/// still had it running: before its watcher can write an end. So is a plain exec's row, which
+/// the agent has no id for (its connection was its life, and went with the last broker): the
+/// kill is refused, the row is `lost`, and it says `timed_out`.
+#[tokio::test]
+async fn a_broker_that_was_down_across_a_deadline_marks_the_command_when_it_starts() {
+    let h = start().await;
+    let name = h.create("assistant", json!({})).await;
+    let r = h
+        .call("assistant", "POST", &sb(&name, "/commands"), Some(json!({"command": "sleep", "args": ["600"], "detach": true})))
+        .await;
+    let id = r.json()["id"].as_str().unwrap().to_string();
+    h.until("its watcher", |h| h.frames_to("wait").len() == 1).await;
+    // What the last broker left: a deadline that passed a second ago on a command that runs, the
+    // same on one the agent does not have (a plain exec's row), and one such with no deadline.
+    let past = sandbox_broker::now_ms() - 1000;
+    let db = h.db();
+    db.execute(&format!("UPDATE commands SET timeout_at = {past} WHERE id = '{id}'"), []).unwrap();
+    for (cid, at) in [("c-98", "NULL".to_string()), ("c-99", past.to_string())] {
+        db.execute(
+            &format!(
+                "INSERT INTO commands (id, sandbox, session, created, status, started_ms, timeout_at, kind)
+                 SELECT '{cid}', id, session_id, 0, 'running', 0, {at}, 'attached' FROM sandboxes WHERE name = '{name}'"
+            ),
+            [],
+        )
+        .unwrap();
+    }
+    drop(db);
+    let uid = unsafe { libc::getuid() };
+    let text = base_config(h.socket.to_str().unwrap(), h.dir.to_str().unwrap(), uid);
+    let _again = sandbox_broker::start(sandbox_broker::config::Config::parse(&text).unwrap()).await.unwrap();
+    h.until("all three to end", |h| h.sql::<i64>("SELECT COUNT(*) FROM commands WHERE status = 'running'") == 0).await;
+    let c = h.call("assistant", "GET", &sb(&name, &format!("/commands/{id}")), None).await.json();
+    assert_eq!(
+        (c["status"].as_str(), c["exit_code"].as_i64(), c["signal"].as_str(), &c["timed_out"]),
+        (Some("finished"), Some(137), Some("SIGKILL"), &json!(true)),
+        "{c}"
+    );
+    let c = h.call("assistant", "GET", &sb(&name, "/commands/c-99"), None).await.json();
+    assert_eq!((c["status"].as_str(), &c["exit_code"], &c["timed_out"]), (Some("lost"), &Value::Null, &json!(true)), "{c}");
+    let c = h.call("assistant", "GET", &sb(&name, "/commands/c-98"), None).await.json();
+    assert!(c["status"] == "lost" && c.get("timed_out").is_none(), "no deadline, no mark: {c}");
+}
+
+/// The mark says the timeout was reached, not what wrote the end: a command whose timeout's
+/// kill the agent refused runs on, and its end, whatever writes it later (its owner's kill
+/// here), has the key.
+#[tokio::test]
+async fn a_command_whose_timeouts_kill_the_agent_refused_keeps_the_mark() {
+    let h = start().await;
+    let name = h.create("assistant", json!({})).await;
+    // The agent refuses the next `cmd_kill` and kills nothing.
+    h.fake.lock().unwrap().unknown_frame = Some("cmd_kill".into());
+    let body = json!({"command": "sleep", "args": ["infinity"], "detach": true, "timeout_ms": 300});
+    let r = h.call("assistant", "POST", &sb(&name, "/commands"), Some(body)).await;
+    let id = r.json()["id"].as_str().unwrap().to_string();
+    h.until("the refused kill", |h| h.frames_to("cmd_kill").len() == 1 && h.fake.lock().unwrap().unknown_frame.is_none()).await;
+    assert_eq!(h.sql::<i64>(&format!("SELECT timed_out FROM commands WHERE id = '{id}'")), 1);
+    // Its owner's kill ends it (or the broker's wait for an end after its own kill has, `lost`).
+    let _ = h.call("assistant", "POST", &sb(&name, &format!("/commands/{id}/kill")), Some(json!({"signal": 9}))).await;
+    h.until("the end", |h| h.sql::<String>(&format!("SELECT status FROM commands WHERE id = '{id}'")) != "running").await;
+    let c = h.call("assistant", "GET", &sb(&name, &format!("/commands/{id}")), None).await.json();
+    marked_and_killed_or_lost(&c);
 }
 
 #[tokio::test]
@@ -1581,6 +1798,21 @@ async fn a_git_source_is_cloned_in_the_guest() {
     assert!(m.contains("sandbox_broker_guest_ends_total{reason=\"create_failed\"} 1"), "{m}");
 }
 
+/// A clone ended by a signal (a plain exec, as the create's own are) has the exit code every
+/// command's end has: 128 + the signal's number, never null.
+#[tokio::test]
+async fn a_clone_ended_by_a_signal_has_the_signals_exit_code() {
+    let h = start().await;
+    h.fake.lock().unwrap().programs.insert("git".into(), Program::Signalled { stderr: b"Killed\n".to_vec(), signal: "SIGKILL" });
+    let body = json!({"profile": "github", "source": {"git": {"url": "https://github.com/o/big"}}});
+    let r = h.call("chatbot-a", "POST", "/v1/sandboxes", Some(body)).await;
+    assert_eq!((r.status, r.code().as_str()), (422, "broker_clone_failed"), "{}", r.json());
+    assert_eq!(
+        (r.json()["error"]["exit_code"].as_i64(), r.json()["error"]["stderr_tail"].as_str()),
+        (Some(137), Some("Killed\n"))
+    );
+}
+
 #[tokio::test]
 async fn wrong_uid_is_refused() {
     let uid = unsafe { libc::getuid() };
@@ -1859,8 +2091,10 @@ async fn a_broker_that_starts_rearms_timeouts_and_watchers() {
     h.until("both to end", |h| h.sql::<i64>("SELECT COUNT(*) FROM commands WHERE status = 'running'") == 0).await;
     let c = h.call("assistant", "GET", &sb(&name, &format!("/commands/{id}")), None).await.json();
     assert_eq!((c["status"].as_str(), c["exit_code"].as_i64(), c["signal"].as_str()), (Some("finished"), Some(137), Some("SIGKILL")));
+    assert_eq!(c["timed_out"], true, "{c}");
     let c = h.call("assistant", "GET", &sb(&name, "/commands/c-99"), None).await.json();
     assert_eq!((c["status"].as_str(), c["exit_code"].clone()), (Some("lost"), Value::Null));
+    assert!(c.get("timed_out").is_none(), "it had no timeout: {c}");
     h.until("the lost one's notice", |h| {
         h.sql::<i64>("SELECT COUNT(*) FROM notices WHERE body LIKE '%\"cmd\":\"c-99\"%'") == 1
     })
@@ -2241,4 +2475,72 @@ async fn daemon_entrypoint_and_bundle_forwarded_on_create_and_resume() {
     let vm = &g.vms[&vm_id];
     assert_eq!(vm.daemon_entrypoint.as_deref(), Some("/opt/bundle/bot-daemon"));
     assert_eq!(vm.bundle.as_deref(), Some("bot-runtime"));
+}
+
+/// The running cap is checked and claimed in one step at a resume: of two resumes at once in a
+/// group with one place, one gets it. Each resume here stops for half a second between its
+/// check and its claim (the test hook): were they two steps, the second would pass its check
+/// in that time and both would run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resumes_at_once_never_pass_the_running_cap() {
+    let h = start_with(|s| {
+        s.replace("[cap_groups.assistant]\nmax_running = 3", "[cap_groups.assistant]\nmax_running = 1")
+    })
+    .await;
+    let mut names = vec![];
+    for _ in 0..2 {
+        let name = h.create("assistant", json!({"persistent": true})).await;
+        h.stop("assistant", &name).await;
+        names.push(name);
+    }
+    h.app.pause_resumes_before_their_claim(std::time::Duration::from_millis(500));
+    let paths: Vec<String> = names.iter().map(|n| sb(n, "/resume")).collect();
+    let answers = futures_util::future::join_all(paths.iter().map(|p| h.call("assistant", "POST", p, None))).await;
+    let codes: Vec<(u16, String)> = answers.iter().map(|r| (r.status, if r.status == 200 { String::new() } else { r.code() })).collect();
+    assert_eq!(answers.iter().filter(|r| r.status == 200).count(), 1, "{codes:?}");
+    assert!(answers.iter().any(|r| r.code() == "broker_quota"), "{codes:?}");
+    assert_eq!(h.sql::<i64>("SELECT COUNT(*) FROM sandboxes WHERE status = 'running'"), 1);
+}
+
+/// The list asks every running guest's agent at once: guests whose agents say nothing cost it
+/// one wait for a pong (2 s), not one each.
+#[tokio::test]
+async fn a_list_waits_for_silent_guests_all_at_once() {
+    let h = start().await;
+    for _ in 0..3 {
+        h.create("assistant", json!({})).await;
+    }
+    h.fake.lock().unwrap().deaf_after_ready = true;
+    let began = std::time::Instant::now();
+    let r = h.call("assistant", "GET", "/v1/sandboxes", None).await;
+    let took = began.elapsed();
+    h.fake.lock().unwrap().deaf_after_ready = false;
+    assert_eq!(r.status, 200, "{}", r.json());
+    assert_eq!(r.json()["sandboxes"].as_array().unwrap().len(), 3);
+    assert!(took >= std::time::Duration::from_millis(1900), "the guests answered: {took:?}");
+    assert!(took < std::time::Duration::from_millis(4000), "three silent guests were waited for in turn: {took:?}");
+}
+
+/// A profile change the runner fails may have reached the proxy (its `ok` came late): the guest
+/// is stopped, so the proxy never runs on with a list the row does not record. A change the
+/// runner refuses (it made none) leaves the sandbox as it was.
+#[tokio::test]
+async fn a_profile_change_the_runner_fails_stops_the_guest() {
+    let h = start().await;
+    let name = h.create("chatbot-a", json!({"profile": "deny-all", "persistent": true})).await;
+    let path = sb(&name, "/profile");
+    let put = |p: &'static str| h.call("chatbot-a", "PUT", &path, Some(json!({"profile": p})));
+    // Refused by the runner before anything was done: as ever, the call's error alone.
+    h.fake.lock().unwrap().fail_next = Some((400, json!({"error": {"code": "bad_request", "message": "a name"}})));
+    let r = put("github").await;
+    assert_eq!(r.code(), "broker_internal", "{}", r.json());
+    assert_eq!(h.status_of(&name), "running");
+    // Failed by the runner: the swap may be in force.
+    h.fake.lock().unwrap().fail_next = Some((500, json!({"error": {"code": "internal", "message": "the proxy: timed out"}})));
+    let r = put("github").await;
+    assert_eq!((r.status, r.code().as_str()), (502, "broker_upstream"), "{}", r.json());
+    assert_eq!(h.status_of(&name), "stopped", "the guest ran on with a list the row may not record");
+    assert_eq!(h.sql::<String>(&format!("SELECT profile FROM sandboxes WHERE name = '{name}'")), "deny-all");
+    let n = h.notices("chatbot-a").await;
+    assert!(n.iter().any(|n| n["type"] == "stopped" && n["sandbox"] == name.as_str()), "{n:?}");
 }

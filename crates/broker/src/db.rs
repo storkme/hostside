@@ -59,7 +59,8 @@ CREATE TABLE IF NOT EXISTS commands (
     started_ms INTEGER, ended_ms INTEGER, exit_code INTEGER, signal TEXT,
     capped INTEGER, log_full INTEGER, oom INTEGER,
     timeout_at INTEGER,               -- unix ms the broker kills it at
-    kind TEXT                         -- attached | detached
+    kind TEXT,                        -- attached | detached
+    timed_out INTEGER                 -- 1: it still ran, as the table had it, when its timeout_at passed
 );
 CREATE INDEX IF NOT EXISTS sandboxes_session ON sandboxes(session_id);
 CREATE INDEX IF NOT EXISTS commands_sandbox ON commands(sandbox);
@@ -120,6 +121,7 @@ const ADDED: &[(&str, &str, &str)] = &[
     ("commands", "oom", "INTEGER"),
     ("commands", "timeout_at", "INTEGER"),
     ("commands", "kind", "TEXT"),
+    ("commands", "timed_out", "INTEGER"),
 ];
 
 /// Statuses that mean "this name is ours and may have a guest on a runner".
@@ -244,11 +246,13 @@ pub struct CmdRow {
     pub oom: bool,
     pub timeout_at: Option<i64>,
     pub kind: String,
+    /// The table still had it running when its `timeout_at` passed (`Db::mark_timed_out`).
+    pub timed_out: bool,
 }
 
 const CCOLS: &str = "id, sandbox, session, created, COALESCE(status, 'lost'), started_ms, ended_ms, exit_code, \
                     signal, COALESCE(capped, 0), COALESCE(log_full, 0), COALESCE(oom, 0), timeout_at, \
-                    COALESCE(kind, 'attached')";
+                    COALESCE(kind, 'attached'), COALESCE(timed_out, 0)";
 
 fn cmd_row(r: &SqlRow) -> rusqlite::Result<CmdRow> {
     Ok(CmdRow {
@@ -266,6 +270,7 @@ fn cmd_row(r: &SqlRow) -> rusqlite::Result<CmdRow> {
         oom: r.get(11)?,
         timeout_at: r.get(12)?,
         kind: r.get(13)?,
+        timed_out: r.get(14)?,
     })
 }
 
@@ -550,6 +555,17 @@ impl Db {
             "UPDATE commands SET status = ?1, ended_ms = ?2, exit_code = ?3, signal = ?4, capped = ?5,
              log_full = ?6, oom = ?7 WHERE id = ?8 AND status = 'running'",
             params![if lost { "lost" } else { "finished" }, ended_ms, exit_code, signal, capped, log_full, oom, id],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// The mark of a command that reached its `timeout_ms` (`timed_out`): written on a row
+    /// still `running`, and never taken back. A command whose end the table already has is
+    /// not marked, however it ended. Returns whether the row was running.
+    pub fn mark_timed_out(&self, id: &str, sandbox: i64) -> rusqlite::Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE commands SET timed_out = 1 WHERE id = ?1 AND sandbox = ?2 AND status = 'running'",
+            params![id, sandbox],
         )?;
         Ok(n == 1)
     }
@@ -962,9 +978,16 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
         );
         assert_eq!(db.running_count(1).unwrap(), 2);
         assert_eq!(db.running_commands().unwrap().len(), 2);
+        // The timeout's mark: on a running row of this sandbox.
+        assert!(!db.mark_timed_out("c-4", 2).unwrap(), "another sandbox's");
+        assert!(!db.command_on("c-4", 1).unwrap().unwrap().timed_out);
+        assert!(db.mark_timed_out("c-4", 1).unwrap());
+        assert!(db.command_on("c-4", 1).unwrap().unwrap().timed_out);
         assert!(db
             .finish_command("c-2", 9, Some(0), None, false, false, true, false)
             .unwrap());
+        assert!(!db.mark_timed_out("c-2", 1).unwrap(), "one that ended before its timeout is never marked");
+        assert!(!db.command_on("c-2", 1).unwrap().unwrap().timed_out);
         assert!(
             !db.finish_command("c-2", 10, Some(1), None, false, false, false, false)
                 .unwrap(),
@@ -978,6 +1001,7 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
         assert!(db.mark_stopped(1, "s-3", 11).unwrap());
         let c = db.command_on("c-4", 1).unwrap().unwrap();
         assert_eq!((c.status.as_str(), c.ended_ms), ("lost", Some(11)));
+        assert!(c.timed_out, "an end another hand writes keeps the mark");
         assert!(db.command_on("c-2", 2).unwrap().is_none(), "another sandbox's");
         assert_eq!(db.workspaces("assistant").unwrap(), 1);
     }

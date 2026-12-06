@@ -1,8 +1,11 @@
-# sandbox-broker
+# hostside
 
 Let an agent run code without handing it your keys.
 
-sandbox-broker gives each agent a Firecracker microVM of its own, on a Linux
+(The project is called hostside. Its binaries, crates, config paths and
+identifiers still carry its working name: `sandbox-broker` and `sb-*`.)
+
+hostside gives each agent a Firecracker microVM of its own, on a Linux
 host you run. The machine has a disk and a toolchain and nothing worth
 stealing: no network card and, by default, no token or key. (An operator can
 deliberately let named environment variables of a command carry a credential
@@ -69,6 +72,10 @@ broker no longer knows, and starts nothing. A create boots a guest in about
   and Firecracker v1.18.0 from its GitHub release, checked against the
   published sum. Both go into `~/.cache/sandbox-broker/` by default
   (`$XDG_CACHE_HOME/sandbox-broker/` if that is set).
+- Disk, roughly: 5 GB for a release build's `target/`, 2.2 GB for the docker
+  image, and 1.6 GB for the guest's filesystem (`image/out/sandbox-base.ext4`,
+  a sparse 4 GiB file). The tests leave small directories behind in the temp
+  directory (`$TMPDIR`, else `/tmp`).
 
 What each activity needs:
 
@@ -77,12 +84,12 @@ What each activity needs:
 | `cargo test --workspace --locked` | Rust stable and a C linker; no KVM, docker or network at run time |
 | `image/fetch-kernel.sh` | `curl`, `sha256sum`, `sed`, `grep`, `tar`, network access to the two hosts above |
 | `image/build.sh` | docker; cargo with the musl target (it builds `sb-agent` and two helpers, `git-remote-cap` and `sb-cap-relay`, static); `strip`; `taskset`; `git` (it stamps the build with the commit); network access for the docker build, which installs Ubuntu packages and downloads Rust and Node; root inside a container, which docker gives |
-| `scripts/kvm_proof.sh` | the above done first; `/dev/kvm`, `/dev/vhost-vsock`, cgroups v2; a user who can run docker. The container it starts runs the image `image/build.sh` tagged `sandbox-base:local` (or `SB_IMAGE_TAG`), which holds the Python 3, Git, OpenSSL, curl and e2fsprogs the script needs; the script builds and pulls nothing itself |
+| `scripts/kvm_proof.sh` | the above done first; `/dev/kvm`, `/dev/vhost-vsock`, cgroups v2; a user who can run docker, who need not be able to open the two devices (docker's daemon, as root, gives them to the container). The container it starts runs the image `image/build.sh` tagged `sandbox-base:local` (or `SB_IMAGE_TAG`), which holds the Python 3, Git, OpenSSL, curl and e2fsprogs the script needs; the script builds and pulls nothing itself |
 
 ## Build and test
 
 ```sh
-cargo build --release
+cargo build --release --locked
 cargo test --workspace --locked
 ```
 
@@ -133,20 +140,33 @@ the shape of keys and tokens in the tree; CI runs it, and
 Firecracker, the jailer, cgroups v2, the runner, the proxy, the capability
 front, the broker and the gateway, inside a docker container that holds the
 runner unit's capabilities, `/dev/kvm` and `/dev/vhost-vsock`, with a stand-in
-code host in GitHub's place. It runs `scripts/cap_smoke.py` across all its
-phases. Its header lists every environment variable. Build what it needs
-first; it runs no cargo and builds no image:
+code host in GitHub's place. It runs `scripts/cap_smoke.py` across its
+phases. A default run leaves out the last one, which runs Anthropic's CLI in
+a guest against the stand-in model API: it needs that CLI's executable, named
+in `SB_CLAUDE_BIN`. Its header lists every environment variable. Build what
+it needs first; it runs no cargo and builds no image:
 
 ```sh
 image/fetch-kernel.sh   # the kernel and Firecracker, into the cache directory
 image/build.sh          # the guest agent, docker build, export, mke2fs -d
-cargo build --release -p sandbox-broker -p sb-runner -p sb-proxy -p sb-cap-front -p sb-cap-gateway
+cargo build --release --locked
 scripts/kvm_proof.sh
 ```
 
-You need a user who can run docker and open `/dev/kvm`. No credential
-outlives the run: the stand-in App's key is made inside the container and
-goes with it.
+The proof wants the whole-workspace build, the one of *Build and test*. A
+build of named packages (`-p`) turns one shared crate's features on
+differently, so cargo compiles the broker and the gateway again, and the
+binaries are not the ones the tests were built with.
+
+A pass prints `Summary: N/N checks passed`, the two numbers the same, and
+exits 0. That line is not the last one: the stack's logs follow it, so search
+the output for `Summary:`. A run takes about a minute once everything is
+built (48 s on a desktop machine, 2026-12-06).
+
+You need a user who can run docker. That user need not be able to open
+`/dev/kvm` (need not be in group `kvm`): docker's daemon, as root, gives the
+container the device. No credential outlives the run: the stand-in App's key
+is made inside the container and goes with it.
 
 To develop a consumer against a real stack, `SB_HOLD=1` sets the same stack
 up and, in place of the smoke test, stays up:
@@ -162,9 +182,47 @@ by default). [docs/cap.md](docs/cap.md), *A local stack to develop a consumer
 against*, has the details. The image is described in
 [image/README.md](image/README.md).
 
+Once it has printed `=== HELD-OPEN STACK: up ===`, the usual flow, from
+another shell, with `SB_HOLD_DIR` the same directory:
+
+```sh
+SB_HOLD_DIR=/path/to/a/directory/of/yours
+c() { curl -s --unix-socket "$SB_HOLD_DIR/dev/api.sock" "$@"; echo; }
+c http://broker/v1/status
+c -X POST http://broker/v1/sandboxes -d '{"task":"smoke","persistent":true}'
+c -X POST http://broker/v1/sandboxes/sw-dev-1/commands -d '{"command":"echo","args":["hi"]}'
+c -X POST http://broker/v1/sandboxes/sw-dev-1/commands -d '{"command":"sleep","args":["30"],"detach":true}'
+c http://broker/v1/sandboxes/sw-dev-1/commands
+c 'http://broker/v1/sandboxes/sw-dev-1/commands/c-2?wait=5'
+c -X POST http://broker/v1/sandboxes/sw-dev-1/stop
+c -X POST http://broker/v1/sandboxes/sw-dev-1/resume -d '{"disk_mb":4096}'
+c -X DELETE http://broker/v1/sandboxes/sw-dev-1
+```
+
+The create's answer names the sandbox: `sw-dev-1` is a new stack's first, and
+the number goes up with every create. A create that names no `timeout_ms`
+gets five minutes. This sandbox holds no capability and has no network: `dev`
+has no default grant set and, without more, the one profile, `deny-all`.
+`"grant_set":"work"` in the create gives it the stack's Git and pull-request
+capabilities. A stack started with `SB_HOLD_PROFILES=deps-npm` as well has a
+profile of that name, which allows the real `registry.npmjs.org`:
+`"profile":"deps-npm"` in the create puts the sandbox on it, and
+`c -X PUT http://broker/v1/sandboxes/sw-dev-1/profile -d '{"profile":"deny-all"}'`
+cuts it off again.
+
+`scripts/broker_smoke.py SOCKET` runs a sample flow against a running broker
+that has a runner. It needs an agent with a profile `deps-npm` and the
+default profile rule (`tighten-only`), and its guest asks the real
+`registry.npmjs.org` for one package's version. On a held stack started with
+`SB_HOLD_PROFILES=deps-npm` (the socket is `"$SB_HOLD_DIR/dev/api.sock"`)
+every check passes but `widen refused`, and it exits 1: `dev`'s rule is
+`own-profiles`, which lets a sandbox back onto a profile of its own.
+
 ### The broker alone
 
-Without a runner, `--check-config` and `/v1/status` still work.
+Without a runner, `--check-config` and `/v1/status` still work. Nothing that
+needs a guest does: a create answers 502 `broker_upstream`, "the runner did
+not answer a create".
 
 **Warning:** the sweep runs at start. It deletes any guest on its runners
 whose id has this database's tag (`v-<tag>-<n>`) and that isn't in its own
@@ -190,30 +248,17 @@ timeout_max_ms = 600000
 extend_max_ms = 60000
 profiles.deps-npm = { allow = ["registry.npmjs.org"] }
 EOF
-cargo run -p sandbox-broker -- --check-config /tmp/sb/config.toml
-cargo run -p sandbox-broker -- --config /tmp/sb/config.toml &
-curl -s --unix-socket /tmp/sb/mybot/api.sock http://broker/v1/status; echo
+target/release/sandbox-broker --check-config /tmp/sb/config.toml
+target/release/sandbox-broker --config /tmp/sb/config.toml &
+broker=$!
+for i in $(seq 30); do curl -sf --unix-socket /tmp/sb/mybot/api.sock http://broker/v1/status && break; sleep 1; done; echo
+kill $broker
 ```
 
-With a runner on `/tmp/sb/runner.sock` (docs/runner.md, *Proving it*, runs
-one under docker), the usual flow:
-
-```sh
-c() { curl -s --unix-socket /tmp/sb/mybot/api.sock "$@"; echo; }
-c -X POST http://broker/v1/sandboxes -d '{"task":"smoke","profile":"deps-npm","persistent":true}'
-c -X POST http://broker/v1/sandboxes/sw-mybot-1/commands -d '{"command":"echo","args":["hi"]}'
-c -X POST http://broker/v1/sandboxes/sw-mybot-1/commands -d '{"command":"sleep","args":["30"],"detach":true}'
-c http://broker/v1/sandboxes/sw-mybot-1/commands
-c 'http://broker/v1/sandboxes/sw-mybot-1/commands/c-2?wait=5'
-c -X PUT http://broker/v1/sandboxes/sw-mybot-1/profile -d '{"profile":"deny-all"}'
-c -X POST http://broker/v1/sandboxes/sw-mybot-1/stop
-c -X POST http://broker/v1/sandboxes/sw-mybot-1/resume -d '{"disk_mb":4096}'
-c -X DELETE http://broker/v1/sandboxes/sw-mybot-1
-```
-
-`scripts/broker_smoke.py SOCKET` runs a sample flow (profile `deps-npm`)
-against a running broker. Keep socket paths short: unix socket paths are
-capped at 108 bytes.
+The loop asks until the socket answers, for at most 30 s: the broker, started
+in the background, is not listening yet when the next line runs. `kill
+$broker` stops it. Keep socket paths short: unix socket paths are capped at
+108 bytes.
 
 [deploy/](deploy/) has example configs, the systemd units and the tmpfiles.d
 snippets: copy and edit them. `--check-config` checks a config against the
@@ -339,7 +384,10 @@ status keys and the refusal codes. In short:
   and can be listed, waited on, read and killed by id (`c-<n>`). Attached,
   it streams ND-JSON `{"stream","data"}` lines (one per output frame, never
   a character split), ending in `{"exit_code","duration_ms"}` or
-  `{"error"}`. At `stream_byte_cap` the last line is `broker_stream_cap` and
+  `{"error"}`. A command that still ran when its `timeout_ms` passed says
+  `"timed_out": true` there and on its object, whatever then wrote its end
+  (one whose main process had exited, its output held open by a child, has
+  that process's own exit code). At `stream_byte_cap` the last line is `broker_stream_cap` and
   the command is killed. With `detach: true` the answer is
   `{"id","status":"running"}` and a `done` notice (`cmd_finished`) follows.
   A file read past the cap is aborted. The guest keeps the logs of its 64

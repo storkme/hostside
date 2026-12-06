@@ -117,6 +117,9 @@ pub struct Final {
     pub counters: Counters,
     pub cap_front_survived: bool,
     pub proxy_survived: bool,
+    /// `guests/<id>` still held a process after its `cgroup.kill`: something the guest's
+    /// process left behind under the slot's uid, which the slot's next guest must not meet.
+    pub guest_survived: bool,
 }
 
 /// What a wait for a guest's process found.
@@ -175,13 +178,20 @@ pub trait GuestHandle: Send + Sync {
     /// Shuts down side processes (`sb-proxy` and `sb-cap-front`) and `cgroup.kill`s their cgroups
     /// without removing the guest's jail or cgroups (used when the guest process survived SIGKILL).
     fn shutdown_sides(&self) -> BoxFut<'_, Counters>;
-    /// The proxy's last counters and shutdown; `cpu.stat` once more; the disk taken back; the
-    /// jail and the cgroups removed. Once the process is gone.
+    /// The proxy's last counters and shutdown; `cgroup.kill` to the guest's own cgroup;
+    /// `cpu.stat` once more; the disk taken back; the jail and the cgroups removed. Once the
+    /// process is gone.
     fn finish(&self) -> BoxFut<'_, Final>;
 }
 
 pub trait Launcher: Send + Sync {
     fn boot<'a>(&'a self, req: BootRequest<'a>) -> BoxFut<'a, Result<Booted, BootError>>;
+    /// Clears what a boot that stopped half-way (its task gone, so nothing undid it) left of a
+    /// guest, or what a session left whose process would not die when it ended (asked again at
+    /// a `delete`): whatever still runs in its three cgroups is killed through them, then its
+    /// jail and its cgroups go. False when a process is still there or something would not go:
+    /// nothing more is removed then, and the slot is the caller's to keep taken.
+    fn clear<'a>(&'a self, id: &'a str) -> BoxFut<'a, bool>;
 }
 
 // ------------------------------------------------------------------ the real one
@@ -195,6 +205,27 @@ pub struct RealLauncher {
 impl Launcher for RealLauncher {
     fn boot<'a>(&'a self, req: BootRequest<'a>) -> BoxFut<'a, Result<Booted, BootError>> {
         Box::pin(async move { self.boot_inner(req).await.map(RealGuest::into_booted) })
+    }
+
+    fn clear<'a>(&'a self, id: &'a str) -> BoxFut<'a, bool> {
+        Box::pin(async move {
+            let guest_empty = self.cg.kill_guest(id).await;
+            let proxy_empty = self.cg.kill_proxy(id).await;
+            let cap_front_empty = self.cg.kill_cap_front(id).await;
+            if !(guest_empty && proxy_empty && cap_front_empty) {
+                tracing::error!(id, guest_empty, proxy_empty, cap_front_empty, "a cgroup of the guest stays populated after cgroup.kill: its jail and cgroups are left as they are");
+                return false;
+            }
+            if let Err(e) = Jail::new(&self.cfg.state_dir, id).remove() {
+                tracing::error!(id, error = %e, "the jail the guest left was not removed");
+                return false;
+            }
+            if let Err(e) = self.cg.remove(id) {
+                tracing::error!(id, error = %e, "the cgroups the guest left were not removed");
+                return false;
+            }
+            true
+        })
     }
 }
 
@@ -251,7 +282,16 @@ impl RealLauncher {
         // the spawn has copied it.
         let proxy = match ProxyProcess::start(&self.spawner, spec, req.policy).await {
             Ok(p) => p,
-            Err(e) => return Err(made(BootKind::Proxy, io::Error::other(e.to_string()))),
+            Err(e) => {
+                // A proxy whose start failed was killed and its reaping awaited (proxy.rs). One
+                // still in its cgroup after that, and after `cgroup.kill`, holds the slot's
+                // proxy uid: nothing is removed under it and the slot stays taken.
+                if !self.cg.kill_proxy(req.id).await {
+                    tracing::error!(id = req.id, slot = req.slot.n, "a proxy whose start failed is still in its cgroup after cgroup.kill: jail and cgroups kept, slot quarantined");
+                    return Err(BootError::after_abort(BootKind::Proxy, e.to_string(), false));
+                }
+                return Err(made(BootKind::Proxy, io::Error::other(e.to_string())));
+            }
         };
         drop(listener);
         let shutdown_proxy_only = |proxy: ProxyProcess| async move {
@@ -413,6 +453,9 @@ impl RealLauncher {
                 return Err(unfork(BootKind::Jailer, e, ended && sides_ended));
             }
         };
+        // Until the boot has its answer, this future is all that knows the process: a boot that
+        // ends without one (a panic, a runtime that shuts down) kills it on its way out.
+        let mut unanswered = KillUnlessAnswered(Some(pidfd.clone()));
         let exit_rx = match crate::spawner::wait_in_thread(format!("sb-runner-wait-{pid}"), child) {
             Ok(rx) => rx,
             Err((e, ended)) => {
@@ -473,6 +516,7 @@ impl RealLauncher {
                             "the guest is ready"
                         );
                         guest.booted = Some(BootedInfo { started, boot_ms: started.elapsed().as_millis() as u64, work: ready.work });
+                        unanswered.0 = None;
                         return Ok(guest);
                     }
                     // The image's agent speaks another protocol version: not a guest still
@@ -490,6 +534,25 @@ impl RealLauncher {
                 return Err(BootError::after_abort(BootKind::Ready, format!("no ready frame within {} s (last: {last})", req.ready_timeout.as_secs()), ended));
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+/// The process a boot has spawned, while the boot has no answer yet. In that time the jailer
+/// may not have joined `guests/<id>` (it is root and in the runner's own cgroup until it has),
+/// so nothing but this future's descriptor ties it to the guest: a `clear` of the guest would
+/// find its cgroups empty. If the boot's future goes without an answer (its task panicked, the
+/// runtime shut down), the process is sent SIGKILL here, through its descriptor, before the
+/// guest's turn is anyone else's: a process with SIGKILL pending makes no further step of its
+/// own, so it never takes the slot's uid or the jail after a `clear` has let them go. A boot
+/// that failed has killed it already (a second SIGKILL changes nothing; a reaped process is
+/// `ESRCH`); one that answers takes the descriptor out.
+struct KillUnlessAnswered(Option<Arc<linux::Pidfd>>);
+
+impl Drop for KillUnlessAnswered {
+    fn drop(&mut self) {
+        if let Some(pidfd) = self.0.take() {
+            let _ = pidfd.kill();
         }
     }
 }
@@ -543,7 +606,7 @@ impl RealGuest {
             return false;
         }
         let fin = self.finish().await;
-        !fin.cap_front_survived && !fin.proxy_survived
+        !fin.cap_front_survived && !fin.proxy_survived && !fin.guest_survived
     }
 
     /// Shuts down `sb-proxy` and `sb-cap-front` and `cgroup.kill`s their cgroups.
@@ -574,12 +637,16 @@ impl RealGuest {
         if let Some(task) = console {
             let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
         }
+        // The guest's own cgroup: its process is gone (this runs once it is), so whatever is
+        // still in `guests/<id>` is something it left behind under the slot's uid. Killed
+        // through the cgroup; if the cgroup will not empty, the slot's uid is still in use.
+        let guest_survived = !self.cg.kill_guest(&self.id).await;
         // cpu.stat once more, before the cgroup goes.
         let cpu_usec = self.cg.cpu_usec(&self.id);
         if let Err(e) = Jail::park_disk(&self.disk) {
             tracing::warn!(id = %self.id, error = %e, "the disk was not taken back");
         }
-        if !cap_front_survived && !proxy_survived {
+        if !cap_front_survived && !proxy_survived && !guest_survived {
             if let Err(e) = self.jail.remove() {
                 tracing::warn!(id = %self.id, error = %e, "the jail was not removed");
             }
@@ -592,7 +659,8 @@ impl RealGuest {
                 slot = self.slot.n,
                 cap_front_survived,
                 proxy_survived,
-                "a side process survived SIGKILL: its cgroup and jail stay, its slot quarantined"
+                guest_survived,
+                "a process survived its cgroup's kill: its cgroup and jail stay, its slot quarantined"
             );
         }
         tracing::debug!(
@@ -602,9 +670,10 @@ impl RealGuest {
             ingress = counters.ingress_bytes,
             cap_front_survived,
             proxy_survived,
+            guest_survived,
             "the guest is finished"
         );
-        Final { cpu_usec, counters, cap_front_survived, proxy_survived }
+        Final { cpu_usec, counters, cap_front_survived, proxy_survived, guest_survived }
     }
 }
 
@@ -706,6 +775,8 @@ pub struct FakeBehaviours {
     pub cap_front_survives: bool,
     /// `sb-proxy` survives SIGKILL at finish, quarantining the slot (`Q-1`).
     pub proxy_survives: bool,
+    /// The guest's own cgroup will not empty at finish: something its process left behind.
+    pub guest_cgroup_survives: bool,
     pub halt_takes: Duration,
     /// The agent's socket is served by another process than the guest's (a planted socket):
     /// the pid the guest's process is said to have.
@@ -738,6 +809,8 @@ pub struct FakeState {
     pub halts: AtomicU64,
     /// Finishes the guests went through.
     pub finishes: AtomicU64,
+    /// `clear` calls, by the id each named: what a guest left, asked to go.
+    pub cleared: Mutex<Vec<String>>,
     /// `revoke_cap_front` calls received.
     pub cap_revokes: AtomicU64,
     /// Connections the fake vsocks took, and the `CONNECT` lines that came on them.
@@ -773,6 +846,7 @@ impl FakeLauncher {
                 socks: Mutex::new(Default::default()),
                 halts: AtomicU64::new(0),
                 finishes: AtomicU64::new(0),
+                cleared: Mutex::new(Vec::new()),
                 cap_revokes: AtomicU64::new(0),
                 vsock_connections: AtomicU64::new(0),
                 vsock_connect_lines: AtomicU64::new(0),
@@ -828,6 +902,16 @@ impl Launcher for FakeLauncher {
                 boot_ms: call_start.elapsed().as_millis() as u64,
                 work: Some("rw"),
             })
+        })
+    }
+
+    /// As the real one: true, unless what was left will not die (`ignore_kill`, or one of the
+    /// cgroups that will not empty).
+    fn clear<'a>(&'a self, id: &'a str) -> BoxFut<'a, bool> {
+        Box::pin(async move {
+            self.state.cleared.lock().unwrap().push(id.to_string());
+            let b = self.state.behaviours.lock().unwrap();
+            !(b.ignore_kill || b.guest_cgroup_survives || b.proxy_survives || b.cap_front_survives)
         })
     }
 }
@@ -912,8 +996,9 @@ impl GuestHandle for FakeGuest {
             let b = self.state.behaviours.lock().unwrap();
             let cap_front_survived = b.cap_front_survives;
             let proxy_survived = b.proxy_survives;
+            let guest_survived = b.guest_cgroup_survives;
             drop(b);
-            Final { cpu_usec: self.cpu_usec(), counters: self.counters_now(), cap_front_survived, proxy_survived }
+            Final { cpu_usec: self.cpu_usec(), counters: self.counters_now(), cap_front_survived, proxy_survived, guest_survived }
         })
     }
 }
@@ -982,4 +1067,29 @@ pub fn fake_agent_socket(l: &FakeLauncher, id: &str, dir: &Path, on_stream: impl
     fake_vsock(&path, on, l.state.clone()).expect("the fake vsock binds");
     l.state.socks.lock().unwrap().insert(id.to_string(), path.clone());
     path
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_boot_that_goes_without_an_answer_kills_what_it_spawned() {
+        let sleeper = || Command::new("sleep").arg("60").spawn().expect("sleep starts");
+        // Dropped with the descriptor in it (the boot's future unwound or was dropped): SIGKILL.
+        let mut child = sleeper();
+        let guard = KillUnlessAnswered(Some(Arc::new(linux::Pidfd::open(child.id()).unwrap())));
+        assert!(child.try_wait().unwrap().is_none());
+        drop(guard);
+        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+        // The boot answered and took the descriptor out: the process is left to its session.
+        let mut child = sleeper();
+        let mut guard = KillUnlessAnswered(Some(Arc::new(linux::Pidfd::open(child.id()).unwrap())));
+        guard.0 = None;
+        drop(guard);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(child.try_wait().unwrap().is_none(), "not killed");
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
 }

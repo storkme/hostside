@@ -42,3 +42,6 @@ sb-frame.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
+# The paused clock, for a unit test of a wait of seconds. Tests only: the binary's tokio is
+# the one among the dependencies above, without it.
+tokio = { workspace = true, features = ["test-util"] }

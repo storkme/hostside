@@ -550,7 +550,7 @@ async fn a_write_always_asks_and_a_read_may_believe_the_hour() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_write_for_a_pull_request_known_not_to_be_the_callers_is_counted_where_a_read_is_not() {
+async fn a_refusal_for_a_pull_request_that_is_not_the_callers_costs_the_same_whichever_kind_it_is() {
     let rig = Rig::new().await;
     rig.grant(json!({
         "pr.read": {"scope": {"repos": [REPO]}, "limits": {"per_day": 10}},
@@ -562,10 +562,24 @@ async fn a_write_for_a_pull_request_known_not_to_be_the_callers_is_counted_where
     // #8 is the repository's own, from a branch outside the prefix. The first read asks and is counted.
     assert_eq!(rig.get(&read).await.refusal(), (403, "scope"));
     assert_eq!(rig.used("pr.read").await, 1);
-    // Known now: a read is refused with nobody asked, and the day does not move.
+    // Known now: a read is refused with nobody asked, and is counted all the same.
     let before = rig.hub.seen().len();
     assert_eq!(rig.get(&read).await.refusal(), (403, "scope"));
-    assert_eq!((rig.hub.seen().len(), rig.used("pr.read").await), (before, 1));
+    assert_eq!((rig.hub.seen().len(), rig.used("pr.read").await), (before, 2));
+    // So what a refused read costs does not say what kind of number it was: one the
+    // gateway remembers (#8), a fork's (#9), one whose fork is gone (#10) and one that
+    // names nothing (#11) each cost a unit the first time and a unit the second.
+    for n in [8, 9, 10, 11] {
+        for _ in 0..2 {
+            let used = rig.used("pr.read").await;
+            assert_eq!(rig.get(&format!("/call/pr.read/repos/{REPO}/pulls/{n}")).await.refusal(), (403, "scope"), "#{n}");
+            assert_eq!(rig.used("pr.read").await, used + 1, "#{n}");
+        }
+    }
+    // And with the day used up, each is told that and nothing of the pull request.
+    for n in [8, 9, 10, 11] {
+        assert_eq!(rig.get(&format!("/call/pr.read/repos/{REPO}/pulls/{n}")).await.refusal(), (429, "quota"), "#{n}");
+    }
     // A write asks anyway, so it is counted, each time.
     for n in 1..=2 {
         let before = rig.hub.seen().len();
@@ -654,7 +668,7 @@ async fn a_pull_request_one_grant_was_admitted_to_is_not_thereby_anothers() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lookup_is_a_counted_call_whether_it_admits_or_refuses() {
     let rig = Rig::new().await;
-    rig.grant(json!({"pr.read": {"scope": {"repos": [REPO]}, "limits": {"per_day": 3}}})).await;
+    rig.grant(json!({"pr.read": {"scope": {"repos": [REPO]}, "limits": {"per_day": 4}}})).await;
     let read = |n: &str| format!("/call/pr.read/repos/{REPO}/pulls/{n}");
 
     // Refused with nothing asked of GitHub: nothing of the day is spent.
@@ -668,30 +682,31 @@ async fn a_lookup_is_a_counted_call_whether_it_admits_or_refuses() {
     assert_eq!(rig.get(&read("9")).await.refusal(), (403, "scope"));
     assert_eq!(rig.used("pr.read").await, 2);
     // Refused again on what the first answer said (#8 is the repository's own, from
-    // another branch): GitHub is not asked, and the day does not move.
+    // another branch): GitHub is not asked, and it is a call of the day's all the
+    // same, so that what a refusal costs does not say which kind it was.
     let before = rig.hub.seen().len();
     assert_eq!(rig.get(&read("8")).await.refusal(), (403, "scope"));
-    assert_eq!((rig.hub.seen().len(), rig.used("pr.read").await), (before, 2));
+    assert_eq!((rig.hub.seen().len(), rig.used("pr.read").await), (before, 3));
     assert_eq!(rig.get(&read("7")).await.status, 200);
-    assert_eq!(rig.used("pr.read").await, 3);
+    assert_eq!(rig.used("pr.read").await, 4);
 
-    // The day is used up: nothing more is asked, of a pull request of one's own or of
-    // one nothing is known of. One known not to be the caller's is still told so.
+    // The day is used up: nothing more is asked, of a pull request of one's own, of
+    // one nothing is known of, or of one known not to be the caller's.
     let before = rig.hub.seen().len();
     assert_eq!(rig.get(&read("7")).await.refusal(), (429, "quota"));
     assert_eq!(rig.get(&read("9")).await.refusal(), (429, "quota"));
-    assert_eq!(rig.get(&read("8")).await.refusal(), (403, "scope"));
+    assert_eq!(rig.get(&read("8")).await.refusal(), (429, "quota"));
     assert_eq!(rig.hub.seen().len(), before);
-    assert_eq!(rig.used("pr.read").await, 3);
+    assert_eq!(rig.used("pr.read").await, 4);
 
     // A row a call, nine of them, and no row for a lookup.
     let rows = rig.audit(9).await;
     assert_eq!(rows.len(), 9, "{rows:?}");
     let count = |outcome: &str| rows.iter().filter(|r| r.outcome == outcome).count();
-    assert_eq!((count("refused:scope"), count("granted"), count("refused:quota")), (6, 1, 2));
+    assert_eq!((count("refused:scope"), count("granted"), count("refused:quota")), (5, 1, 3));
     // And the session's counters, which the broker keeps whole.
     let caps = serde_json::to_value(rig.reg.clear(3).await).unwrap();
-    assert_eq!(caps, json!({"pr.read": {"granted": 1, "refused": {"scope": 6, "quota": 2}}}));
+    assert_eq!(caps, json!({"pr.read": {"granted": 1, "refused": {"scope": 5, "quota": 3}}}));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

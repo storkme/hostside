@@ -81,6 +81,29 @@ async fn a_call_with_the_brokers_request_id_is_logged_with_it() {
     assert!(answers.2.starts_with("HTTP/1.1 200"), "{}", answers.2);
     assert!(answers.3.starts_with("HTTP/1.1 200"), "{}", answers.3);
     assert!(answers.4.starts_with("HTTP/1.1 404"), "{}", answers.4);
+
+    // A call whose caller hangs up in it: the work goes on to its end, and the answer nobody
+    // waited for has its line all the same, written when the work ends.
+    fake.set(|b| b.boot_delay = Duration::from_millis(500));
+    let start = format!(r#"{{"vcpus":1,"mem_mib":1024,"names":[],"any_name":false,"deadline_ms":{deadline}}}"#);
+    let mut caller = std::os::unix::net::UnixStream::connect(&sock).unwrap();
+    let req = format!(
+        "POST /v1/vms/v-1/start HTTP/1.1\r\nHost: runner\r\nBroker-Request-Id: aaaa1111\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{start}",
+        start.len()
+    );
+    caller.write_all(req.as_bytes()).unwrap();
+    let t0 = std::time::Instant::now();
+    while fake.state.boots.lock().unwrap().len() < 2 {
+        assert!(t0.elapsed() < Duration::from_secs(5), "the start did not reach its boot within 5 s");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    drop(caller);
+    let line_of_the_start = |text: &str| text.lines().any(|l| l.contains("request_id=aaaa1111") && l.contains("answered"));
+    while !line_of_the_start(&String::from_utf8_lossy(&logs.0.lock().unwrap())) {
+        assert!(t0.elapsed() < Duration::from_secs(10), "no `answered` line for the call whose caller hung up:\n{}", String::from_utf8_lossy(&logs.0.lock().unwrap()));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await; // a second line, were there one, would be here by now
     server.abort();
     let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
     let lines_of = |id: &str| -> Vec<&str> { text.lines().filter(|l| l.contains(&format!("request_id={id}"))).collect() };
@@ -100,9 +123,20 @@ async fn a_call_with_the_brokers_request_id_is_logged_with_it() {
         "{text}"
     );
 
-    // Three calls carried an id of the shape, so three answers are logged: the list and the
+    // The start whose caller hung up: one line, with what the answer would have said.
+    let left = lines_of("aaaa1111");
+    let answered: Vec<_> = left.iter().filter(|l| l.contains("answered")).collect();
+    assert_eq!(answered.len(), 1, "{text}");
+    assert!(
+        answered[0].contains("method=POST") && answered[0].contains("route=\"/v1/vms/{id}/start\"") && answered[0].contains("id=\"v-1\"") && answered[0].contains("status=200"),
+        "{}",
+        answered[0]
+    );
+    assert!(left.iter().any(|l| l.contains("started")), "the work's own line, marked still:\n{text}");
+
+    // Four calls carried an id of the shape, so four answers are logged: the list and the
     // call whose header was not hex have none, and that header's bytes are nowhere.
-    assert_eq!(text.lines().filter(|l| l.contains("answered")).count(), 3, "{text}");
+    assert_eq!(text.lines().filter(|l| l.contains("answered")).count(), 4, "{text}");
     assert!(!text.contains("Not-Hex") && !text.contains("zzz"), "{text}");
     // No route, so no path: only that there was none.
     let lost = lines_of("00ff");

@@ -529,12 +529,26 @@ impl Drop for AbortOnDrop {
 
 /// Whether an answer's body ends only when the connection does: one cut
 /// short would read as whole.
-fn close_delimited(status: StatusCode, headers: &HeaderMap, is_head: bool) -> bool {
+///
+/// This must say "framed" only where the HTTP client reads a framed body,
+/// or the two disagree and a body read to the connection's end is passed on
+/// as a whole one. The client (hyper) reads chunks only when `chunked` is
+/// the last coding of the last `Transfer-Encoding` header, and with any
+/// other `Transfer-Encoding` reads to the connection's end whatever
+/// `Content-Length` says. So the one `Transfer-Encoding` taken here is the
+/// single coding `chunked`, in one header: `chunked, x`, `gzip, chunked`
+/// and a second header are not framed, with a `Content-Length` or without.
+/// With no `Transfer-Encoding`, a `Content-Length` frames it.
+pub(crate) fn close_delimited(status: StatusCode, headers: &HeaderMap, is_head: bool) -> bool {
     if is_head || matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED) {
         return false;
     }
-    let chunked = headers.get_all(TRANSFER_ENCODING).iter().any(|v| v.to_str().is_ok_and(|s| s.split(',').any(|t| t.trim().eq_ignore_ascii_case("chunked"))));
-    !chunked && !headers.contains_key(CONTENT_LENGTH)
+    let mut codings = headers.get_all(TRANSFER_ENCODING).iter();
+    match (codings.next(), codings.next()) {
+        (None, _) => !headers.contains_key(CONTENT_LENGTH),
+        (Some(only), None) => !only.to_str().is_ok_and(|s| s.trim().eq_ignore_ascii_case("chunked")),
+        (Some(_), Some(_)) => true,
+    }
 }
 
 async fn exchange(target: &Target, own: &Own, req: Request<Full<Bytes>>, max_response: usize) -> Result<(StatusCode, HeaderMap, Bytes), HttpError> {
@@ -1181,6 +1195,13 @@ mod tests {
             // A body that ends before its length, and a chunk that never closes.
             b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\nok",
             b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n2\r\nok\r\n",
+            // `chunked` that is not the one coding: the client reads such a body to the
+            // connection's end, so it is not framed, whatever else the head says.
+            b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked, identity\r\n\r\nok",
+            b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\ntransfer-encoding: identity\r\n\r\nok",
+            b"HTTP/1.1 200 OK\r\ntransfer-encoding: identity\r\ncontent-length: 2\r\n\r\nok",
+            b"HTTP/1.1 200 OK\r\ntransfer-encoding: gzip, chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\ntransfer-encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
             b"HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: x\r\n\r\n",
             b"not http at all\r\n\r\n",
             b"",

@@ -33,6 +33,10 @@ mem_mib_max = 1536            # the most one guest may ask; the default is 2048
 vmm_overhead_mib = 128        # added to a guest's memory for its Firecracker's memory.max
 proxy_mem_mib = 64            # the proxy's memory.max
 disk_mib_max = 16384
+# Disks are sparse and admitted by their sizes, so these two protect the host only on a state
+# filesystem that holds both (here 110 GiB): give state_dir a filesystem of its own of that size,
+# or lower disks_max_bytes to fit. On a smaller one the runner starts and warns (in its log at
+# every start, and as a `warning:` line of --check-config).
 disks_max_bytes = 107374182400      # the sum of every guest's disk size, running or stopped
 state_reserve_bytes = 10737418240   # a create is refused while the state filesystem has less free
 # No deadline further than this after a sandbox's FIRST start (its create): a stop and resume

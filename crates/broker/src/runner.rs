@@ -28,8 +28,12 @@ use crate::error::{cap, BrokerError};
 /// `last_end.usage.names` holds a proxy's 257 names (about 203 KiB each at
 /// the very most) fits many times over.
 const JSON_CAP: usize = 16 << 20;
-/// Any one call's limit (a create boots, a stop halts and waits for the
-/// grace: the runner's own limits are each under a minute).
+/// Any one call's limit. A create boots and a stop halts and waits for the
+/// grace: the runner's own limits for those are each under a minute. One call
+/// may take the runner longer than this: a create whose disk is a copy, which
+/// has 600 s there for the copy alone. The broker gives up on it here, fails
+/// the row and answers `broker_upstream`; a guest the runner goes on to make
+/// has no live row and is deleted by the sweep's orphan rule.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(180);
 /// `open` connects and upgrades immediately once the guest is up; fail fast on
 /// a stalled upgrade rather than holding a slot for three minutes.

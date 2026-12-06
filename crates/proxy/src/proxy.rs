@@ -63,6 +63,8 @@ pub const LOOKUP_LIMIT: Duration = Duration::from_secs(5);
 /// One connection attempt.
 pub const CONNECT_LIMIT: Duration = Duration::from_secs(10);
 /// The most hostnames counted each on their own; past it, under [`OTHERS`].
+/// A name that is granted has a place before one that was only refused:
+/// see `Counts::of_name`.
 pub const NAMES_MAX: usize = 256;
 /// The one entry the names past [`NAMES_MAX`] are counted under: not a
 /// hostname, so it never meets one.
@@ -108,8 +110,9 @@ pub struct Counters {
     /// Outside → guest.
     pub ingress_bytes: u64,
     /// By the normalised hostname a request asked for: its grants and its
-    /// refusals. At most [`NAMES_MAX`] names, and [`OTHERS`] past them. The
-    /// control channel's alone: never logged.
+    /// refusals. At most [`NAMES_MAX`] names, and [`OTHERS`] past them; a
+    /// name with a grant is among the names while any name there has none.
+    /// The control channel's alone: never logged.
     pub names: BTreeMap<String, NameCounters>,
 }
 
@@ -181,9 +184,27 @@ impl Counts {
 
     /// The counts of `name`: its own while fewer than [`NAMES_MAX`] names
     /// are counted, else [`OTHERS`]'s.
-    fn of_name(&self, name: &str, count: impl FnOnce(&mut NameCount)) {
+    ///
+    /// A guest chooses what it asks for, and a refusal costs it nothing, so
+    /// the places must not go to whoever asks first: with every place taken,
+    /// a name that is being granted (`granting`) takes the place of one that
+    /// was only ever refused, whose counts move to [`OTHERS`]. So where a
+    /// guest was let through is kept by name while there is a name to give
+    /// way, whatever it was refused before. Only with [`NAMES_MAX`] granted
+    /// names counted is a grant [`OTHERS`]'s.
+    fn of_name(&self, name: &str, granting: bool, count: impl FnOnce(&mut NameCount)) {
         let mut names = self.names();
-        let mine = names.contains_key(name) || names.len() - usize::from(names.contains_key(OTHERS)) < NAMES_MAX;
+        let mut mine = names.contains_key(name) || names.len() - usize::from(names.contains_key(OTHERS)) < NAMES_MAX;
+        if !mine && granting {
+            let only_refused = names.iter().find(|(key, c)| key.as_str() != OTHERS && c.granted == 0).map(|(key, _)| key.clone());
+            if let Some(gone) = only_refused.and_then(|key| names.remove(&key)) {
+                let others = names.entry(OTHERS.to_string()).or_default();
+                for (sum, n) in others.refused.iter_mut().zip(gone.refused) {
+                    *sum += n;
+                }
+                mine = true;
+            }
+        }
         let key = if mine { name } else { OTHERS };
         if let Some(c) = names.get_mut(key) {
             return count(c);
@@ -194,7 +215,7 @@ impl Counts {
     /// A grant, of a name (counted once its reply is written).
     fn grant(&self, name: &str) {
         self.granted.fetch_add(1, Ordering::Relaxed);
-        self.of_name(name, |c| c.granted += 1);
+        self.of_name(name, true, |c| c.granted += 1);
     }
 
     /// A refusal, and of the name the request asked for when it got as far
@@ -202,7 +223,7 @@ impl Counts {
     fn refuse(&self, refusal: Refusal, name: Option<&str>) {
         self.refused[refusal.index()].fetch_add(1, Ordering::Relaxed);
         if let Some(name) = name {
-            self.of_name(name, |c| c.refused[refusal.index()] += 1);
+            self.of_name(name, false, |c| c.refused[refusal.index()] += 1);
         }
         tracing::info!(word = refusal.word(), "refused");
     }
@@ -735,6 +756,23 @@ fn bind_unix(path: &Path, owner: Option<(u32, u32)>) -> io::Result<StdUnixListen
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With `NAMES_MAX` granted names counted there is no name to give way:
+    /// a grant past them is `(others)`'s, and so is a refusal.
+    #[test]
+    fn a_grant_past_the_bound_of_granted_names_is_others() {
+        let counts = Counts::default();
+        for i in 0..NAMES_MAX {
+            counts.grant(&format!("g{i}.example.net"));
+        }
+        counts.grant("one-more.example.net");
+        counts.refuse(Refusal::NotAllowed, Some("junk.example.net"));
+        let names = counts.snapshot().names;
+        assert_eq!(names.len(), NAMES_MAX + 1);
+        assert!(!names.contains_key("one-more.example.net") && !names.contains_key("junk.example.net"));
+        assert_eq!(names[OTHERS], NameCounters { granted: 1, refused: [("not_allowed", 1)].into_iter().collect() });
+        assert!(names.iter().all(|(name, c)| name == OTHERS || c.granted == 1));
+    }
 
     #[test]
     fn bind_makes_the_socket_0600_owned_and_shutdown_removes_it() {

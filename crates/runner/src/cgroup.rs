@@ -17,6 +17,8 @@ pub const ROOT: &str = "/sys/fs/cgroup";
 const CONTROLLERS: &str = "+cpu +memory +pids";
 /// How long to poll `cgroup.events` (`populated 0`) after writing `cgroup.kill`.
 pub const CGROUP_KILL_WAIT: Duration = Duration::from_secs(2);
+/// The same for `guests/<id>`: as long as a guest's process is waited for after its SIGKILL.
+pub const GUEST_KILL_WAIT: Duration = crate::spawner::KILL_WAIT;
 /// A proxy's `pids.max`, as docs/runner.md gives it; its `memory.max` is `limits.proxy_mem_mib`.
 pub const PROXY_PIDS_MAX: u64 = 32;
 /// A capability front's `pids.max`; its `memory.max` is `limits.cap_front_mem_mib`.
@@ -152,6 +154,15 @@ impl Cgroups {
     /// Returns `true` when the cgroup is empty or absent, `false` if it remains populated.
     pub async fn kill_proxy(&self, id: &str) -> bool {
         kill_and_wait_dir(&self.proxies_dir().join(id), CGROUP_KILL_WAIT).await
+    }
+
+    /// Writes `cgroup.kill` to `guests/<id>` if populated and waits bounded for `populated 0`.
+    /// Returns `true` when the cgroup is empty or absent, `false` if it remains populated.
+    /// For a guest whose process has ended (or whose boot never finished): what is left in
+    /// its cgroup is not the guest. A slot is kept on this answer, so the wait is the one a
+    /// SIGKILLed guest process and a restart's stale cgroup get (5 s), not the sides' 2 s.
+    pub async fn kill_guest(&self, id: &str) -> bool {
+        kill_and_wait_dir(&self.guest_dir(id), GUEST_KILL_WAIT).await
     }
 
     /// Whether a process is still in the guest's cgroup, its proxy's, or its cap_front's
@@ -321,8 +332,25 @@ mod tests {
         let cg = Cgroups { rel: String::new(), own: dir.path().to_path_buf() };
         let cf_dir = cg.cap_fronts_dir().join("g-1");
         let px_dir = cg.proxies_dir().join("g-1");
+        let guest_dir = cg.guest_dir("g-1");
         fs::create_dir_all(&cf_dir).unwrap();
         fs::create_dir_all(&px_dir).unwrap();
+        fs::create_dir_all(&guest_dir).unwrap();
+
+        // The guest's own cgroup: empty is left alone; populated gets `cgroup.kill`.
+        fs::write(guest_dir.join("cgroup.events"), "populated 0\nfrozen 0\n").unwrap();
+        assert!(cg.kill_guest("g-1").await);
+        assert!(!guest_dir.join("cgroup.kill").exists(), "an empty cgroup is not written to");
+        fs::write(guest_dir.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
+        let guest_events = guest_dir.join("cgroup.events");
+        let guest_flipper = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            fs::write(guest_events, "populated 0\nfrozen 0\n").unwrap();
+        });
+        assert!(cg.kill_guest("g-1").await);
+        guest_flipper.await.unwrap();
+        assert_eq!(fs::read_to_string(guest_dir.join("cgroup.kill")).unwrap(), "1");
+        assert!(cg.kill_guest("missing").await);
 
         // Missing cgroup counts as empty immediately.
         assert!(cg.kill_cap_front("missing").await);
@@ -342,5 +370,25 @@ mod tests {
         fs::write(px_dir.join("cgroup.events"), "populated 1\n").unwrap();
         assert!(!kill_and_wait_dir(&px_dir, Duration::from_millis(80)).await);
         assert_eq!(fs::read_to_string(px_dir.join("cgroup.kill")).unwrap(), "1");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_guest_cgroup_that_empties_after_three_seconds_is_empty() {
+        // The slot is kept for good on a `false` here, so what is left in `guests/<id>` gets the
+        // 5 s a SIGKILLed guest process gets, not the sides' 2 s. On tokio's paused clock (the
+        // wait polls with tokio's timers): the 3 s pass at once and no machine's load moves them.
+        let dir = tempfile::tempdir().unwrap();
+        let cg = Cgroups { rel: String::new(), own: dir.path().to_path_buf() };
+        let guest_dir = cg.guest_dir("g-1");
+        fs::create_dir_all(&guest_dir).unwrap();
+        fs::write(guest_dir.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
+        let events = guest_dir.join("cgroup.events");
+        let flipper = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            fs::write(events, "populated 0\nfrozen 0\n").unwrap();
+        });
+        assert!(cg.kill_guest("g-1").await, "gone at 3 s: within the wait");
+        flipper.await.unwrap();
+        assert_eq!(GUEST_KILL_WAIT, crate::spawner::KILL_WAIT);
     }
 }

@@ -17,8 +17,8 @@
 //!    under `/work/.sb`; or on a tmpfs if there is no workspace. Then
 //!    `pivot_root` into it, and the workspace is moved to `/work` inside.
 //! 5. The pseudo-filesystems mounted in the new root; `lo` brought up (the
-//!    bridge's address is on it); `/tmp` left on the overlay, so it lasts
-//!    and is bounded by the workspace's size.
+//!    bridge's address is on it); the hostname set; `/tmp` left on the
+//!    overlay, so it lasts and is bounded by the workspace's size.
 //! 6. The bridge, then the listener; the accept loop, for the life of the
 //!    guest. A fault before it is a boot that failed: the agent says so and
 //!    ends the guest, which the runner sees as the VM's exit.
@@ -171,6 +171,7 @@ pub fn boot() -> ! {
         }
     }
     lo_up();
+    set_hostname();
     log!("root ready");
 
     // 6. The bridge, the reaper, the optional boot daemon, the listener; the
@@ -559,6 +560,23 @@ fn lo_up() {
             let _ = libc::ioctl(fd, SIOCSIFFLAGS as _, &mut req as *mut IfReq);
         }
         libc::close(fd);
+    }
+}
+
+/// The guest's name, the same in every guest. The image's `/etc/hosts` has it
+/// (image/build.sh), on [`HOSTNAME_ADDR`], so it resolves with no resolver;
+/// and a command's `NO_PROXY` has both (exec.rs), so what a command sends to
+/// its own machine by name does not go to the proxy.
+pub const HOSTNAME: &str = "sandbox";
+/// The loopback address the image's `/etc/hosts` gives [`HOSTNAME`].
+pub const HOSTNAME_ADDR: &str = "127.0.1.1";
+
+/// The hostname, set once. The kernel's own is `(none)`, a name nothing
+/// resolves: `sudo` said so on stderr at every use. A failure is logged, and
+/// the boot goes on with the kernel's.
+fn set_hostname() {
+    if unsafe { libc::sethostname(HOSTNAME.as_ptr() as *const libc::c_char, HOSTNAME.len()) } < 0 {
+        log!("the hostname: {}", std::io::Error::last_os_error());
     }
 }
 

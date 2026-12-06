@@ -3,9 +3,17 @@
 //! Serves `fd 3` (`v.sock_1081`), unwraps framed guest tunnels
 //! (`sb_frame::ty::TUNNEL_DATA`/`FIN`/`RST`), parses and bounds HTTP/1.1
 //! (`max_headers = 64`, `max_buf_size = 16 KiB`, `header_read_timeout = 30 s`,
-//! `BODY_MAX = 16 MiB`, `REQ_TIMEOUT = 300 s`), strips every guest-supplied
-//! `Capability-*` header, and forwards each request over a fresh Unix socket
+//! `BODY_MAX = 16 MiB`, `REQ_TIMEOUT = 300 s`), strips every guest-supplied header with
+//! `capability` anywhere in its name, and forwards each request over a fresh Unix socket
 //! connection to `--front` so `SO_PEERCRED.uid` is checked on every call.
+//!
+//! What the guest is told: the gateway's own answer, refusals included (`Capability-Refusal`
+//! and its sentence), is relayed as it comes, an HTTP/1.0 answer that states its length
+//! too. The front's own `502`/`503`/`504` (no gateway to reach, an answer that only the
+//! connection's end frames, a revoked tunnel) are plain text with no `Capability-Refusal`:
+//! they are the front's, not a refusal of the gateway's. The one refusal the front makes in
+//! the gateway's own words is a guest request cut short of its `Content-Length`: `400`
+//! `bad_request` with the gateway's header and sentence.
 //!
 //! Logs and counters are transport-level only (`G-9`): never capability names,
 //! request paths, headers, or bodies.
@@ -738,10 +746,11 @@ impl Drop for AbortOnDrop {
     }
 }
 
+/// Whether the answer's end is told only by the connection closing, which a relay cannot tell
+/// from a cut. An HTTP/1.0 answer is not one of these by its version: the gateway answers a
+/// guest's HTTP/1.0 request (which it refuses, `bad_request`) in 1.0 and with a length, and that
+/// refusal must reach the guest. A 1.0 answer is taken only if it says its length.
 fn is_close_delimited(resp: &Response<Incoming>, is_head: bool) -> bool {
-    if resp.version() == hyper::Version::HTTP_10 {
-        return true;
-    }
     let status = resp.status();
     if is_head
         || status.is_informational()
@@ -808,7 +817,8 @@ async fn forward_request(
 
     let is_head = req.method() == hyper::Method::HEAD;
     let exceeded = Arc::new(AtomicBool::new(false));
-    let out_req = sanitize_request(req, Arc::clone(&exceeded));
+    let cut = Arc::new(AtomicBool::new(false));
+    let out_req = sanitize_request(req, Arc::clone(&exceeded), Arc::clone(&cut));
 
     let resp = tokio::select! {
         _ = stop_rx.wait_for(|v| *v) => {
@@ -845,6 +855,13 @@ async fn forward_request(
                 shared.counts.bad_http.fetch_add(1, Ordering::Relaxed);
                 tracing::info!("bad_http");
                 text_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large")
+            } else if cut.load(Ordering::SeqCst) {
+                // The guest's own request ended before its body did: the call is the guest's
+                // to mend, said as the gateway says it (the gateway, handed half a body, says
+                // the same), not as a failure of the path.
+                shared.counts.bad_http.fetch_add(1, Ordering::Relaxed);
+                tracing::info!("bad_http");
+                bad_request_response("the request body did not arrive whole")
             } else {
                 shared.counts.upstream_err.fetch_add(1, Ordering::Relaxed);
                 tracing::info!("upstream_err");
@@ -943,6 +960,7 @@ impl Body for GuardedBody {
 fn sanitize_request(
     req: Request<Incoming>,
     exceeded: Arc<AtomicBool>,
+    cut: Arc<AtomicBool>,
 ) -> Request<LimitedBody<Incoming>> {
     let (mut parts, body) = req.into_parts();
     let had_host = parts.headers.contains_key(hyper::header::HOST);
@@ -974,8 +992,10 @@ fn sanitize_request(
         .keys()
         .filter(|name| {
             let s = name.as_str();
-            let normalized = s.to_ascii_lowercase().replace('_', "-");
-            normalized.starts_with("capability-")
+            // Any header whose name has `capability` in it, in any position and any
+            // separator (`Capability.Agent`, `Capability2-Agent`, `X-Capability-Agent`):
+            // a tool's stack may fold or match them as the gateway's own identity headers.
+            s.to_ascii_lowercase().contains("capability")
                 || matches!(
                     s,
                     "connection"
@@ -1003,7 +1023,18 @@ fn sanitize_request(
         }
     }
 
-    Request::from_parts(parts, LimitedBody::new(body, BODY_MAX, exceeded))
+    Request::from_parts(parts, LimitedBody::new(body, BODY_MAX, exceeded, cut))
+}
+
+/// The gateway's own shape for a `bad_request`, for the one refusal the front can make as well
+/// as the gateway can: the guest's request was cut. Same word, status, header and sentence.
+fn bad_request_response(msg: &'static str) -> Response<BoxBody<Bytes, BoxError>> {
+    let body = format!("{{\"error\":\"bad_request\",\"message\":\"{msg}\"}}");
+    let mut resp = Response::new(Full::new(Bytes::from(body)).map_err(|never| match never {}).boxed());
+    *resp.status_mut() = StatusCode::BAD_REQUEST;
+    resp.headers_mut().insert(hyper::header::CONTENT_TYPE, hyper::header::HeaderValue::from_static("application/json"));
+    resp.headers_mut().insert("capability-refusal", hyper::header::HeaderValue::from_static("bad_request"));
+    resp
 }
 
 fn text_response(status: StatusCode, msg: &'static str) -> Response<BoxBody<Bytes, BoxError>> {
@@ -1042,11 +1073,13 @@ struct LimitedBody<B> {
     inner: B,
     remaining: usize,
     exceeded: Arc<AtomicBool>,
+    /// Set when the guest's body itself failed (the request ended before its length).
+    cut: Arc<AtomicBool>,
 }
 
 impl<B> LimitedBody<B> {
-    fn new(inner: B, limit: usize, exceeded: Arc<AtomicBool>) -> Self {
-        Self { inner, remaining: limit, exceeded }
+    fn new(inner: B, limit: usize, exceeded: Arc<AtomicBool>, cut: Arc<AtomicBool>) -> Self {
+        Self { inner, remaining: limit, exceeded, cut }
     }
 }
 
@@ -1065,7 +1098,10 @@ where
         match Pin::new(&mut self.inner).poll_frame(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(None) => Poll::Ready(None),
-            Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(e.into()))),
+            Poll::Ready(Some(Err(e))) => {
+                self.cut.store(true, Ordering::SeqCst);
+                Poll::Ready(Some(Err(e.into())))
+            }
             Poll::Ready(Some(Ok(frame))) => {
                 if let Some(data) = frame.data_ref() {
                     if data.len() > self.remaining {
@@ -1124,6 +1160,12 @@ mod tests {
         s.write_all(&sb_frame::head(len)).await.unwrap();
         s.write_all(&[frame_ty]).await.unwrap();
         s.write_all(payload).await.unwrap();
+    }
+
+    /// A frame sent by a guest that does not mind the front hanging up on it.
+    async fn try_frame(s: &mut UnixStream, frame_ty: u8, payload: &[u8]) -> bool {
+        let len = payload.len() + 1;
+        s.write_all(&sb_frame::head(len)).await.is_ok() && s.write_all(&[frame_ty]).await.is_ok() && s.write_all(payload).await.is_ok()
     }
 
     async fn read_frame(s: &mut UnixStream) -> Option<(u8, Vec<u8>)> {
@@ -1847,15 +1889,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_http10_and_close_delimited_upstream_responses() {
+    async fn rejects_close_delimited_upstream_responses_and_takes_a_framed_http10_one() {
         let dir = temp_dir("close-delim");
         let front_sock = dir.join("front.sock");
         let guest_sock = dir.join("v.sock_1081");
 
         let upstream_listener = UnixListener::bind(&front_sock).unwrap();
         let srv = tokio::spawn(async move {
-            let replies: [&[u8]; 3] = [
-                b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok",
+            let replies: [&[u8]; 4] = [
+                b"HTTP/1.0 400 Bad Request\r\nCapability-Refusal: bad_request\r\nContent-Length: 2\r\n\r\nok",
+                b"HTTP/1.0 200 OK\r\n\r\nno length: ends when the connection does",
                 b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nhello",
                 b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n",
             ];
@@ -1871,6 +1914,7 @@ mod tests {
         let front = CapFront::from_listener(listener, front_sock).unwrap();
 
         for (i, expected_prefix) in [
+            "HTTP/1.0 400 Bad Request\r\n",
             "HTTP/1.1 502 Bad Gateway\r\n",
             "HTTP/1.1 502 Bad Gateway\r\n",
             "HTTP/1.1 204 No Content\r\n",
@@ -1890,6 +1934,9 @@ mod tests {
             assert!(fin, "case {i}");
             let text = String::from_utf8(resp).unwrap();
             assert!(text.starts_with(expected_prefix), "case {i}: {text}");
+            if i == 0 {
+                assert!(text.to_ascii_lowercase().contains("capability-refusal: bad_request\r\n"), "the refusal header reaches the guest: {text}");
+            }
         }
         assert_eq!(front.counters().upstream_err, 2);
 
@@ -1910,7 +1957,7 @@ mod tests {
         let front = CapFront::from_listener(listener, front_sock).unwrap();
 
         let mut g = UnixStream::connect(&guest_sock).await.unwrap();
-        let req = b"GET /_grants HTTP/1.1\r\nHost: cap\r\nCapability-Agent: evil1\r\nCapability_Agent: evil2\r\ncapability_slot: evil3\r\nX-Normal: ok\r\nConnection: close\r\n\r\n";
+        let req = b"GET /_grants HTTP/1.1\r\nHost: cap\r\nCapability-Agent: evil1\r\nCapability_Agent: evil2\r\ncapability_slot: evil3\r\nCapability.Agent: evil4\r\nCapability2-Agent: evil5\r\nX-Capability-Agent: evil6\r\nxCAPABILITYx: evil7\r\nX-Normal: ok\r\nConnection: close\r\n\r\n";
         write_frame(&mut g, ty::TUNNEL_DATA, req).await;
         write_frame(&mut g, ty::TUNNEL_FIN, &[]).await;
         let (resp, fin) = read_all_frames(&mut g).await;
@@ -1920,11 +1967,93 @@ mod tests {
         let hdrs = seen.lock().unwrap().clone();
         assert_eq!(hdrs.len(), 1);
         for (k, _) in &hdrs[0] {
-            let norm = k.to_ascii_lowercase().replace('_', "-");
-            assert!(!norm.starts_with("capability-"), "leaked header: {k}");
+            assert!(!k.to_ascii_lowercase().contains("capability"), "leaked header: {k}");
         }
         assert!(hdrs[0].iter().any(|(k, v)| k == "x-normal" && v == "ok"));
 
+        front.shutdown().await;
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A gateway that answers at once and closes while the guest is still sending (what the
+    /// gateway does for a body over a route's limit): the guest gets that answer, its
+    /// `Capability-Refusal` and sentence with it, not a 502 of the front's own. A regression
+    /// guard only: this passes on the front as it was too (the pen test's 502 for this shape
+    /// was not reproduced), it guards no changed path.
+    #[tokio::test]
+    async fn an_early_answer_from_the_gateway_reaches_the_guest_with_its_refusal() {
+        for (name, slow, immediate) in [("early-whole", false, false), ("early-slow", true, false), ("early-immediate", false, true)] {
+            let dir = temp_dir(name);
+            let front_sock = dir.join("front.sock");
+            let guest_sock = dir.join("v.sock_1081");
+            let upstream_listener = UnixListener::bind(&front_sock).unwrap();
+            let srv = tokio::spawn(async move {
+                let (mut s, _) = upstream_listener.accept().await.unwrap();
+                // As the gateway does: the answer is made from the head, at once; the rest of
+                // the body arrives afterwards and is never read, and the close leaves it unread.
+                if !immediate {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                }
+                let body = "the body is over this route's limit";
+                let reply = format!(
+                    "HTTP/1.1 413 Payload Too Large\r\nCapability-Refusal: too_large\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(reply.as_bytes()).await;
+                tokio::time::sleep(Duration::from_millis(if immediate { 0 } else { 300 })).await;
+            });
+            let listener = StdUnixListener::bind(&guest_sock).unwrap();
+            let front = CapFront::from_listener(listener, front_sock).unwrap();
+
+            let mut g = UnixStream::connect(&guest_sock).await.unwrap();
+            let len = 65537;
+            let head = format!("POST /call/github.pr/a/b/pulls HTTP/1.1\r\nHost: cap\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n");
+            try_frame(&mut g, ty::TUNNEL_DATA, head.as_bytes()).await;
+            let chunk = vec![b'x'; 16 * 1024];
+            for _ in 0..(len / chunk.len()) {
+                if !try_frame(&mut g, ty::TUNNEL_DATA, &chunk).await {
+                    break;
+                }
+                if slow {
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+            }
+            try_frame(&mut g, ty::TUNNEL_DATA, &vec![b'x'; len % chunk.len()]).await;
+            try_frame(&mut g, ty::TUNNEL_FIN, &[]).await;
+            let (resp, _) = read_all_frames(&mut g).await;
+            let text = String::from_utf8_lossy(&resp).to_string();
+            assert!(text.starts_with("HTTP/1.1 413 Payload Too Large\r\n"), "{name}: {text}");
+            assert!(text.to_ascii_lowercase().contains("capability-refusal: too_large\r\n"), "{name}: {text}");
+            assert!(text.contains("the body is over this route's limit"), "{name}: {text}");
+            front.shutdown().await;
+            srv.await.unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A guest whose request ends before its body does is told so as the gateway tells it
+    /// (`bad_request` 400, its word and sentence), not by a 502 of the front's.
+    #[tokio::test]
+    async fn a_request_cut_short_is_a_bad_request_not_a_bad_gateway() {
+        let dir = temp_dir("cut-body");
+        let front_sock = dir.join("front.sock");
+        let guest_sock = dir.join("v.sock_1081");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let srv = spawn_echo_front(front_sock.clone(), Arc::clone(&seen)).await;
+        let listener = StdUnixListener::bind(&guest_sock).unwrap();
+        let front = CapFront::from_listener(listener, front_sock).unwrap();
+
+        let mut g = UnixStream::connect(&guest_sock).await.unwrap();
+        write_frame(&mut g, ty::TUNNEL_DATA, b"POST /call/git.push/a/b/git-receive-pack HTTP/1.1\r\nHost: cap\r\nContent-Length: 5000\r\nConnection: close\r\n\r\n").await;
+        write_frame(&mut g, ty::TUNNEL_DATA, &[b'y'; 4000]).await;
+        write_frame(&mut g, ty::TUNNEL_FIN, &[]).await;
+        let (resp, _) = read_all_frames(&mut g).await;
+        let text = String::from_utf8_lossy(&resp).to_string();
+        assert!(text.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{text}");
+        assert!(text.to_ascii_lowercase().contains("capability-refusal: bad_request\r\n"), "{text}");
+        assert!(text.contains("the request body did not arrive whole"), "{text}");
         front.shutdown().await;
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);

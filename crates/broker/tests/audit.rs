@@ -259,6 +259,34 @@ fn a_retention_of_zero_is_refused_and_check_config_says_the_days() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Names a guest made its proxy refuse (long ones, many) shorten the row's list of names:
+/// they do not cost the row its session, its end and its usage.
+#[tokio::test]
+async fn a_session_s_row_keeps_its_fields_when_its_names_are_too_many_to_keep() {
+    let h = start().await;
+    let me = "chatbot-a";
+    let name = h.create(me, json!({"profile": "github", "persistent": true})).await;
+    let sid = h.sid(&name);
+    let long = |i: usize| format!("{i:03}{}.{}.{}.{}", "a".repeat(60), "b".repeat(63), "c".repeat(63), "d".repeat(61));
+    let mut names: serde_json::Map<String, Value> =
+        (0..120).map(|i| (long(i), json!({"granted": 0, "refused": {"not_allowed": 1}}))).collect();
+    names.insert("github.com".into(), json!({"granted": 2, "refused": {}}));
+    h.fake.lock().unwrap().names = Value::Object(names);
+    h.stop(me, &name).await;
+    let s = &of_kind(&h, "session")[0];
+    assert!(s.details.get("details_truncated").is_none(), "the whole row was replaced: {}", s.details);
+    assert_eq!((s.details["session"].as_str(), s.details["end"].as_str()), (Some(sid.as_str()), Some("stop")));
+    assert_eq!(s.details["usage"]["egress_bytes"], 7555);
+    let kept = s.details["names"].as_object().unwrap();
+    assert_eq!(kept["github.com"], json!({"granted": 2, "refused": {}}));
+    let shown = kept.len() as u64 - 2;
+    assert!(shown > 50 && shown < 120, "{shown}");
+    assert_eq!(kept["(others)"], json!({"granted": 0, "refused": {"not_allowed": 120 - shown}}));
+    // The metric counts every refusal, shown by name or not.
+    let m = h.metrics().await;
+    assert_eq!(metric(&m, "sandbox_broker_proxy_refusals_total{agent=\"chatbot-a\",word=\"not_allowed\"}"), Some(120), "{m}");
+}
+
 #[tokio::test]
 async fn a_session_s_row_carries_its_usage_and_the_names_its_proxy_saw() {
     let h = start().await;

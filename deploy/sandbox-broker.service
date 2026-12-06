@@ -55,6 +55,11 @@ MemoryDenyWriteExecute=true
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM
+# Descriptors: each socket (an agent's, the control's) is served at most 256 connections at
+# once, and each running sandbox can hold a few more toward its runner (a stream, an upload,
+# eight watchers). systemd's default soft limit of 1024 is under one busy agent's share; at
+# the limit the broker cannot dial the runner, and then the sweep cuts and stops nothing.
+LimitNOFILE=65536
 
 [Install]
 WantedBy=multi-user.target

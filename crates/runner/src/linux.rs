@@ -117,6 +117,14 @@ fn stat_inner(path: &Path, follow: bool) -> io::Result<Stat> {
     })
 }
 
+/// The size of `path`'s filesystem in bytes (`f_blocks`), full or not.
+pub fn statfs_total(path: &Path) -> io::Result<u64> {
+    let c = cstr(path)?;
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    ret(unsafe { libc::statfs(c.as_ptr(), &mut st) })?;
+    Ok(st.f_blocks as u64 * st.f_bsize as u64)
+}
+
 /// The bytes a unprivileged user can still write on `path`'s filesystem (`f_bavail`).
 pub fn statfs_available(path: &Path) -> io::Result<u64> {
     let c = cstr(path)?;
@@ -222,10 +230,12 @@ pub fn resolve_gid(name: &str, uid: u32) -> io::Result<u32> {
 }
 
 /// What a forked child does before it execs the proxy, in this order and
-/// with nothing allocated: fd 3 is the listener; the bounding set is emptied;
-/// the groups are dropped, then the gid and the uid; whatever capabilities
-/// are left are cleared; `no_new_privs`; the parent-death signal; the cgroup
-/// is joined; and if the parent is already gone, the child exits instead.
+/// with nothing allocated: fd 3 is the listener; `RLIMIT_NOFILE` is set; the
+/// cgroup is joined (while still root: its files are root's); the bounding
+/// set is emptied; the groups are dropped, then the gid and the uid; whatever
+/// capabilities are left are cleared; `no_new_privs`; the parent-death signal
+/// (after the uid changed: the kernel clears it on a change of credentials);
+/// and if the parent is already gone, the child exits instead.
 pub struct ProxyDrop {
     pub uid: u32,
     pub gid: u32,

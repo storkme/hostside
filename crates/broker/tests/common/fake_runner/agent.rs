@@ -63,6 +63,7 @@ fn send(f: &FakeRef, vm: &str, stream: &mut UnixStream, t: u8, payload: &[u8]) -
         ty: ty::name(t),
         body,
         len,
+        at: Instant::now(),
     });
     frame::write(stream, t, payload)
 }
@@ -104,6 +105,7 @@ fn recv(f: &FakeRef, vm: &str, stream: &mut UnixStream) -> Option<(u8, Vec<u8>)>
                 ty: ty::name(t),
                 body,
                 len,
+                at: Instant::now(),
             });
             Some((t, p))
         }
@@ -121,8 +123,18 @@ pub fn session(f: FakeRef, vm: String, mut stream: UnixStream) {
         }
     };
     let ready = Ready { v, agent: "sb-agent".into(), build: None, work, boot_ms };
+    if f.lock().unwrap_or_else(|e| e.into_inner()).silent_ready {
+        // Held, saying nothing, until the broker gives up on it.
+        let mut b = [0u8; 1];
+        let _ = std::io::Read::read(&mut stream, &mut b);
+        return;
+    }
     if send_json(&f, &vm, &mut stream, ty::READY, &ready).is_err() {
         return;
+    }
+    // An agent that says `ready` and then reads nothing: whatever is sent to it stays unread.
+    while f.lock().unwrap_or_else(|e| e.into_inner()).deaf_after_ready {
+        std::thread::sleep(Duration::from_millis(20));
     }
     let Some((t, payload)) = recv(&f, &vm, &mut stream) else { return };
     // An agent that does not know the type: the refusal of an image older than the host.
@@ -296,6 +308,12 @@ fn exec(f: &FakeRef, vm: &str, stream: &mut UnixStream, req: Exec) {
         let (f2, vm2, at2) = (f.clone(), vm.to_string(), at.clone());
         std::thread::spawn(move || run_program(f2, vm2, at2));
     }
+    if f.lock().unwrap_or_else(|e| e.into_inner()).silent_started {
+        // The command runs; the agent says nothing. Held until the broker hangs up.
+        let mut b = [0u8; 64];
+        while matches!(std::io::Read::read(stream, &mut b), Ok(n) if n > 0) {}
+        return;
+    }
     if send_json(f, vm, stream, ty::STARTED, &serde_json::json!({ "pid": pid as u32 })).is_err() {
         // Nobody is left to read it: a plain command ends with its connection.
         if at.plain().is_some() {
@@ -401,14 +419,19 @@ fn run_program(f: FakeRef, vm: String, at: At) {
             stderr.iter().map(|b| (ty::STDERR, b.clone())).chain(stdout.iter().map(|b| (ty::STDOUT, b.clone()))).collect()
         }
         Program::Slow { lines, .. } => (0..*lines).map(|i| (ty::STDOUT, format!("{i}\n").into_bytes())).collect(),
-        Program::Sleep { stdout, .. } | Program::Held { stdout, .. } => vec![(ty::STDOUT, stdout.clone())],
+        Program::Sleep { stdout, .. } | Program::Held { stdout, .. } | Program::Outlived { stdout, .. } => {
+            vec![(ty::STDOUT, stdout.clone())]
+        }
         Program::Never | Program::SpawnFail => vec![],
+        Program::Signalled { stderr, .. } => vec![(ty::STDERR, stderr.clone())],
     };
     let exit_code = match &program {
-        Program::Instant { exit, .. } | Program::Slow { exit, .. } | Program::Sleep { exit, .. } | Program::Held { exit, .. } => {
-            Some(*exit)
-        }
-        Program::Never | Program::SpawnFail => None,
+        Program::Instant { exit, .. }
+        | Program::Slow { exit, .. }
+        | Program::Sleep { exit, .. }
+        | Program::Held { exit, .. }
+        | Program::Outlived { exit, .. } => Some(*exit),
+        Program::Never | Program::SpawnFail | Program::Signalled { .. } => None,
     };
     let set_exit = |f: &FakeRef, body: serde_json::Value| {
         with_cmd_mut(f, &vm, &at, |c| {
@@ -439,7 +462,7 @@ fn run_program(f: FakeRef, vm: String, at: At) {
     if alive {
         let ms = match program {
             Program::Sleep { ms, .. } => ms,
-            Program::Never => 86_400_000,
+            Program::Never | Program::Outlived { .. } => 86_400_000,
             _ => 0,
         };
         if ms > 0 {
@@ -453,8 +476,11 @@ fn run_program(f: FakeRef, vm: String, at: At) {
         }
     }
     let t = now_ms();
-    let killed = killed(&f);
-    let body = if let Some(sig) = killed.filter(|_| !matches!(program, Program::Instant { .. })) {
+    let killed = match &program {
+        Program::Signalled { signal, .. } => Some(signal.to_string()),
+        _ => killed(&f),
+    };
+    let body = if let Some(sig) = killed.filter(|_| !matches!(program, Program::Instant { .. } | Program::Outlived { .. })) {
         if plain {
             serde_json::json!({ "signal": sig })
         } else {
@@ -564,7 +590,30 @@ fn attach(f: &FakeRef, vm: &str, stream: &mut UnixStream, req: Attach) {
     follow(f, vm, stream, &at, from, true);
 }
 
+/// Holds a connection, saying nothing, until the broker hangs up; counted in `waits_held`.
+fn hold_wait(f: &FakeRef, stream: &mut UnixStream) {
+    f.lock().unwrap_or_else(|e| e.into_inner()).waits_held += 1;
+    let mut b = [0u8; 64];
+    while matches!(std::io::Read::read(stream, &mut b), Ok(n) if n > 0) {}
+    f.lock().unwrap_or_else(|e| e.into_inner()).waits_held -= 1;
+}
+
 fn wait(f: &FakeRef, vm: &str, stream: &mut UnixStream, req: proto::Wait) {
+    let (silent, broken, chatty) = {
+        let mut g = f.lock().unwrap_or_else(|e| e.into_inner());
+        let one_of_the_next = g.silent_waits > 0;
+        g.silent_waits = g.silent_waits.saturating_sub(1);
+        (g.silent_wait || one_of_the_next, g.break_wait, g.chatty_wait)
+    };
+    if broken {
+        return;
+    }
+    if chatty {
+        let _ = send(f, vm, stream, ty::STDOUT, b"not a wait's frame");
+    }
+    if silent || chatty {
+        return hold_wait(f, stream);
+    }
     let at = At::Detached(req.id.clone());
     let Some(running) = with_cmd(f, vm, &at, |c| c.running()) else {
         return refuse(f, vm, stream, code::NO_SUCH_COMMAND, "no command of this guest has that id");
@@ -592,11 +641,21 @@ fn cmds(f: &FakeRef, vm: &str, stream: &mut UnixStream) {
 
 fn cmd_kill(f: &FakeRef, vm: &str, stream: &mut UnixStream, req: proto::CmdKill) {
     let at = At::Detached(req.id.clone());
+    if f.lock().unwrap_or_else(|e| e.into_inner()).silent_kill {
+        let mut b = [0u8; 64];
+        while matches!(std::io::Read::read(stream, &mut b), Ok(n) if n > 0) {}
+        return;
+    }
     let Some(running) = with_cmd(f, vm, &at, |c| c.running()) else {
         return refuse(f, vm, stream, code::NO_SUCH_COMMAND, "no command of this guest has that id");
     };
-    if running {
+    if running && !f.lock().unwrap_or_else(|e| e.into_inner()).kill_ignored {
         kill(f, vm, &at, &signal_name(&req.signal));
+    }
+    if f.lock().unwrap_or_else(|e| e.into_inner()).mute_kill {
+        let mut b = [0u8; 64];
+        while matches!(std::io::Read::read(stream, &mut b), Ok(n) if n > 0) {}
+        return;
     }
     let _ = send_json(f, vm, stream, ty::OK, &Ok { running: Some(running), ..Default::default() });
 }
@@ -676,6 +735,32 @@ fn join(path: &str, name: &str) -> String {
 }
 
 fn files_put(f: &FakeRef, vm: &str, stream: &mut UnixStream, req: FilesPut) {
+    if f.lock().unwrap_or_else(|e| e.into_inner()).silent_put {
+        // Everything is read and nothing is said, until the broker hangs up or the test
+        // lets the upload go (`release_puts`: then an `ok`).
+        let mut b = [0u8; 4096];
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(20)));
+        loop {
+            match std::io::Read::read(stream, &mut b) {
+                Ok(0) => return,
+                Ok(_) => {}
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                    let g = f.lock().unwrap_or_else(|e| e.into_inner());
+                    // A guest that ended takes its connections with it.
+                    if !g.vms.get(vm).is_some_and(|v| v.running()) {
+                        return;
+                    }
+                    if g.release_puts {
+                        break;
+                    }
+                }
+                Err(_) => return,
+            }
+        }
+        let _ = stream.set_read_timeout(None);
+        let _ = send_json(f, vm, stream, ty::OK, &Ok::default());
+        return;
+    }
     if work_of(f, vm) != "rw" {
         return refuse(f, vm, stream, code::WORK_UNAVAILABLE, "the workspace is not writable");
     }
@@ -848,6 +933,21 @@ fn connect(f: &FakeRef, vm: &str, stream: &mut UnixStream, req: proto::Connect) 
 
     if std::mem::take(&mut f.lock().unwrap_or_else(|e| e.into_inner()).refuse_next_connect) {
         return refuse(f, vm, stream, code::REFUSED, "connect target refused by guest");
+    }
+    if f.lock().unwrap_or_else(|e| e.into_inner()).deaf_tunnel {
+        // The tunnel is taken and nothing of it is ever read.
+        let _ = send_json(f, vm, stream, ty::OK, &Ok::default());
+        while f.lock().unwrap_or_else(|e| e.into_inner()).deaf_tunnel {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // A reader that only paused: what waited for it is taken now.
+        while let Ok(Ok(Found::Frame(t, p))) = frame::read(stream) {
+            if t != ty::TUNNEL_DATA {
+                break;
+            }
+            f.lock().unwrap_or_else(|e| e.into_inner()).tunnel_taken += p.len();
+        }
+        return;
     }
     enum Peer {
         Unix(UnixStream),

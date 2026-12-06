@@ -5,3 +5,4 @@
 git@github.com    # rules.rs and contract/: github's own addresses in the secret and clone fixtures
 p@github.com      # rules.rs: the secret fixture's made-up sender at a public host
 token@github.com  # contract/: the recorded refusal's made-up bearer at a public host
+pnpm@9.15.0       # image/Dockerfile and the proof: a package manager and its version as a package.json's `packageManager` writes them, not an address

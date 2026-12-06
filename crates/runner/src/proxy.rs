@@ -84,6 +84,27 @@ pub struct Counters {
     pub names: BTreeMap<String, NameCounts>,
 }
 
+/// The most names a proxy's counters carry: its 256 and `(others)`.
+const NAMES_MAX: usize = 257;
+/// The one entry of `names` that is not a hostname: the names past the proxy's 256.
+const OTHERS: &str = "(others)";
+
+impl Counters {
+    /// Keeps of `names` only what a proxy that works sends: hostnames as the proxy counts them
+    /// (lower-case, as a policy's exact names are judged) and `(others)`, 257 at most, each
+    /// with refusals under short lower-case words. The record and the broker's audit take
+    /// these as they are, so a proxy that was taken over puts no other string there.
+    fn keep_names_alone(&mut self) {
+        self.names.retain(|name, _| name == OTHERS || (!name.contains('*') && crate::id::name_fault(name).is_none()));
+        while self.names.len() > NAMES_MAX {
+            self.names.pop_last();
+        }
+        for counts in self.names.values_mut() {
+            counts.refused.retain(|word, _| !word.is_empty() && word.len() <= 32 && word.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'));
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Inbound {
@@ -177,6 +198,8 @@ impl ProxyProcess {
             cmd.arg("--own").arg(prefix);
         }
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        // Its whole environment: nothing of the runner's own reaches the proxy.
+        cmd.env_clear();
         cmd.env("RES_OPTIONS", RES_OPTIONS);
         let nofile = crate::linux::nofile_for_child().map_err(ProxyError::Spawn)?;
         let drop = ProxyDrop { uid, gid, fd3: listener, cgroup_procs, parent_pid: spawner.parent_pid(), cap_last_cap: crate::linux::cap_last_cap(), nofile };
@@ -464,7 +487,10 @@ async fn read_stdout(stdout: ChildStdout, tx: mpsc::Sender<Msg>, pidfd: Arc<Pidf
         let msg = match serde_json::from_str::<Inbound>(&text) {
             Ok(Inbound::Ready { ready: true }) => Some(Msg::Ready),
             Ok(Inbound::Ok { ok: true }) => Some(Msg::Ok),
-            Ok(Inbound::Counters { counters }) => Some(Msg::Counters(counters)),
+            Ok(Inbound::Counters { mut counters }) => {
+                counters.keep_names_alone();
+                Some(Msg::Counters(counters))
+            }
             Ok(_) | Err(_) => {
                 // A line that is none of the three: counted, never logged (it is the proxy's, not ours).
                 tracing::warn!(bytes = line.len(), "the proxy wrote a line the runner does not know");
@@ -599,8 +625,41 @@ mod tests {
         let mut r = BufReader::new(std::io::Cursor::new(line.clone().into_bytes()));
         let read = read_line_bounded(&mut r).await.unwrap().unwrap().expect("not dropped");
         match serde_json::from_slice::<Inbound>(&read).unwrap() {
-            Inbound::Counters { counters } => assert_eq!(counters, c),
+            Inbound::Counters { mut counters } => {
+                assert_eq!(counters, c);
+                counters.keep_names_alone();
+                assert_eq!(counters, c, "the largest counters of a proxy that works are kept whole");
+            }
             _ => panic!("not counters"),
         }
+    }
+
+    /// What a proxy that was taken over might put where names go: only hostnames as the proxy
+    /// counts them, and `(others)`, reach the record and the audit, 257 at most.
+    #[test]
+    fn counters_keep_names_alone() {
+        let one = |word: &str| NameCounts { granted: 1, refused: BTreeMap::from([(word.to_string(), 1)]) };
+        let mut c = Counters::default();
+        for name in ["github.com", "a-b.example.org", "(others)"] {
+            c.names.insert(name.into(), one("not_allowed"));
+        }
+        let kept = c.names.clone();
+        let long = format!("{}.com", "a".repeat(64));
+        for junk in ["", "(other)", "localhost", "Example.com", "example.com.", "*.example.com", "example.4", "a b.com", "a\nb.com", "x\u{1b}[31m.com", "\"quoted\".com", "é.example.com", long.as_str()] {
+            c.names.insert(junk.into(), one("not_allowed"));
+        }
+        c.keep_names_alone();
+        assert_eq!(c.names, kept);
+        // A refusal's word is a short lower-case word: anything else under a name goes.
+        c.names.insert("example.com".into(), NameCounts { granted: 0, refused: BTreeMap::from([("address_rule".to_string(), 2), ("Not a word".to_string(), 1), (String::new(), 1), ("x".repeat(33), 1)]) });
+        c.keep_names_alone();
+        assert_eq!(c.names["example.com"].refused, BTreeMap::from([("address_rule".to_string(), 2)]));
+        // Never more than a proxy's 256 and `(others)`.
+        for i in 0..400 {
+            c.names.insert(format!("n{i}.example.com"), NameCounts::default());
+        }
+        c.keep_names_alone();
+        assert_eq!(c.names.len(), NAMES_MAX);
+        assert!(c.names.contains_key("(others)"));
     }
 }

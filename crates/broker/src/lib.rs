@@ -93,12 +93,28 @@ pub struct App {
     /// Guests on a runner that aren't the broker's, logged once each.
     foreign_seen: Mutex<HashSet<String>>,
     /// One lock per sandbox row in use (see `lock`).
-    locks: Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>,
+    locks: Turns,
+    /// One more per sandbox with an upload under way or waiting (see `upload_turn`).
+    uploads: Turns,
     /// Each agent's slots for long calls (`long_call`), `long_calls_max` each.
     long: HashMap<String, Arc<tokio::sync::Semaphore>>,
+    /// The watchers alive, per sandbox (`watch_slot`).
+    watchers: Mutex<HashMap<i64, usize>>,
+    /// Woken when a command's row leaves `running` (`end_command`, a stop): its watcher looks
+    /// again and goes.
+    cmd_ended: Notify,
+    /// The commands whose end is being asked for after a SIGKILL (`kill_sent`), by sandbox
+    /// and id: one asking each.
+    ends_due: Mutex<HashSet<(i64, String)>>,
     /// Half-close linger timeout (ms) for `/stream` once the client closes (`F-8`).
     stream_linger_ms: std::sync::atomic::AtomicU64,
+    /// For the tests: a pause (ms) between a resume's check of the running cap and its claim.
+    #[cfg(feature = "test-hooks")]
+    resume_pause_ms: std::sync::atomic::AtomicU64,
 }
+
+/// Per-sandbox locks by row id, each kept only while somebody holds or waits for it.
+type Turns = Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>;
 
 pub(crate) fn sha256(b: &[u8]) -> [u8; 32] {
     Sha256::digest(b).into()
@@ -145,11 +161,17 @@ impl App {
     }
 
     /// The runner a row's guest is on (a row from before the broker moved onto the runner has none).
+    /// A row may name a runner the config no longer has (an operator's edit): its guest cannot be
+    /// reached from here, which is an error of that row's call and never a panic, the sweep's
+    /// calls included.
     pub(crate) fn runner_of(&self, row: &Row) -> Result<&runner::Runner, BrokerError> {
         let name = row.runner.as_deref().ok_or_else(|| {
             BrokerError::not_running(&row.name, "gone")
         })?;
-        Ok(&self.runners[name])
+        self.runners.get(name).ok_or_else(|| {
+            error!(sandbox = %row.name, runner = %name, "a sandbox's runner is not in the config; its guest cannot be reached");
+            BrokerError::upstream("the sandbox's runner is not one the broker is configured with")
+        })
     }
 
     pub(crate) fn stream_linger(&self) -> Duration {
@@ -163,6 +185,23 @@ impl App {
             u64::try_from(d.as_millis()).unwrap_or(u64::MAX),
             std::sync::atomic::Ordering::Relaxed,
         );
+    }
+
+    /// For the tests: a resume stops for this long between its check of the running cap and
+    /// its claim of a place, on its thread and with whatever it holds there. Checked and
+    /// claimed in one step, nothing else can check in that time; in two, another resume would.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn pause_resumes_before_their_claim(&self, d: Duration) {
+        self.resume_pause_ms.store(d.as_millis() as u64, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn resume_pause(&self) {
+        match self.resume_pause_ms.load(std::sync::atomic::Ordering::SeqCst) {
+            0 => {}
+            ms => std::thread::sleep(Duration::from_millis(ms)),
+        }
     }
 
     /// A slot for one long call of `agent`'s: a call a client holds open as
@@ -208,10 +247,30 @@ impl App {
     /// A sandbox's lock. A change to a sandbox (its runner calls and the
     /// table write that records them) is made while holding it, so two
     /// changes to one sandbox take turns; the sweep takes it before acting on
-    /// a row too. Waiters are served in order. Never held across a stream.
+    /// a row too. Waiters are served in order. Never held across a stream, a
+    /// request body's read, or an upload's exchange with the guest's agent
+    /// (`upload_turn`): what takes something away from a guest (a stop, a
+    /// delete, a revoke, the sweep's cut) waits here only for calls whose
+    /// every wait has the broker's or the runner's own limit.
     pub(crate) async fn lock(&self, id: i64) -> tokio::sync::OwnedMutexGuard<()> {
+        Self::turn(&self.locks, id).await
+    }
+
+    /// The turn of an upload to a sandbox: uploads to one sandbox are sent to
+    /// its agent one at a time, in order, as they were when they held the
+    /// sandbox's lock, and only the one whose turn it is has its body read.
+    /// This one is held across the body's arrival (the client's pace, up to
+    /// `BODY_TIMEOUT`) and the exchange with the agent, whose pace the guest
+    /// sets (up to `agent::UPLOAD_TIMEOUT`), and nothing but another upload to
+    /// the same sandbox ever waits for it. Taken before the sandbox's lock,
+    /// never while holding it.
+    pub(crate) async fn upload_turn(&self, id: i64) -> tokio::sync::OwnedMutexGuard<()> {
+        Self::turn(&self.uploads, id).await
+    }
+
+    async fn turn(turns: &Turns, id: i64) -> tokio::sync::OwnedMutexGuard<()> {
         let m = {
-            let mut locks = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+            let mut locks = turns.lock().unwrap_or_else(|e| e.into_inner());
             // Forget the locks nobody holds or waits for.
             locks.retain(|_, m| Arc::strong_count(m) > 1);
             locks.entry(id).or_default().clone()
@@ -476,15 +535,17 @@ impl App {
             let n = i64::try_from(n).unwrap_or(i64::MAX);
             self.metrics.add("sandbox_broker_cap_refusals_total", &[("agent", row.agent.as_str()), ("word", word)], n);
         }
+        // Each list within its own bound, so the row's last bound (`audit_in`) never has to
+        // replace the session, its end and its usage because a guest asked for long names.
         let mut details = json!({
             "session": sid,
             "end": Self::end_reason(cause, guest),
             "runner_reason": end.map(|e| e.reason.as_str()),
             "usage": Self::usage_json(&usage.cloned()),
-            "names": names,
+            "names": audit::fit(names, audit::NAMES_BYTES_MAX),
         });
         if !caps.as_object().is_none_or(|m| m.is_empty()) {
-            details["caps"] = caps;
+            details["caps"] = audit::fit(caps, audit::CAPS_BYTES_MAX);
         }
         Self::audit_in(db, &row.agent, Some(&row.name), audit::kind::SESSION, None, details);
     }
@@ -559,6 +620,7 @@ impl App {
                     params![size, expires, row.id],
                 );
                 drop(db);
+                self.cmd_ended.notify_waiters();
                 self.count_end(cause, guest);
                 true
             }
@@ -739,9 +801,17 @@ impl App {
         };
         for (cmd, row) in running {
             if let Some(at) = cmd.timeout_at.filter(|_| row.status == "running") {
+                // A deadline that passed while no broker ran: the table still has the command
+                // running, so it is marked here, before its watcher is started and can write
+                // an end (the timer's own mark is its task's, and would race the watcher's).
+                if at <= now_ms() {
+                    self.mark_timed_out(&cmd.id, row.id);
+                }
                 self.arm_timeout(&cmd.id, row.id, at);
             }
-            self.spawn_watcher(row.agent.clone(), row, cmd.id, cmd.kind == "detached");
+            // What the last broker watched is watched again, whatever their number.
+            let slot = self.watch_slot(row.id, true).expect("a forced slot");
+            self.spawn_watcher(row.agent.clone(), row, cmd.id, cmd.kind == "detached", slot);
         }
     }
 
@@ -764,6 +834,8 @@ impl App {
             Ok(done) => {
                 if done {
                     self.command_ended(&db, id);
+                    drop(db);
+                    self.cmd_ended.notify_waiters();
                 }
                 done
             }
@@ -774,8 +846,20 @@ impl App {
         }
     }
 
+    /// This command still runs, as far as the table knows, and its `timeout_ms` has passed:
+    /// its row says so (`timed_out`), before the kill goes, so that no end the kill brings is
+    /// written without the mark, and a broker that starts between the kill and the end finds
+    /// it. The mark says the timeout was reached, not what wrote the end, and is never taken
+    /// back: a kill that does not reach the guest leaves a command that reached its timeout
+    /// all the same. A command whose end the table has already is not marked.
+    pub(crate) fn mark_timed_out(&self, id: &str, sandbox: i64) {
+        if let Err(e) = self.db().mark_timed_out(id, sandbox) {
+            error!(error = %e, cmd = %id, "a command's timed_out mark was not written");
+        }
+    }
+
     /// Kill a command at its `timeout_at` (a detached agent command, so
-    /// `cmd_kill`), if it still runs then.
+    /// `cmd_kill`), if it still runs then. The row is marked `timed_out` before the kill goes.
     pub(crate) fn arm_timeout(self: &Arc<Self>, id: &str, sandbox: i64, at: i64) {
         let id = id.to_string();
         let app = Arc::clone(self);
@@ -797,19 +881,129 @@ impl App {
             if row.status != "running" {
                 return;
             }
+            // It still runs, as far as the table knows, and its timeout has passed: marked
+            // before the guest is opened for the kill, whatever becomes of the kill.
+            app.mark_timed_out(&id, sandbox);
             info!(sandbox = %row.name, cmd = %id, "a command reached its timeout_ms; killing it");
             let r = async {
                 let runner = app.runner_of(&row).map_err(|_| agent::AgentError::Gone)?;
                 let mut a = agent::Agent::open(runner, row.vm_id.as_deref().ok_or(agent::AgentError::Gone)?).await?;
                 let k = sb_proto::proto::CmdKill { id: id.clone(), signal: "SIGKILL".into() };
-                a.roundtrip::<_, sb_proto::proto::Ok>(sb_proto::proto::ty::CMD_KILL, &k, sb_proto::proto::ty::OK)
-                    .await
+                a.send_json(sb_proto::proto::ty::CMD_KILL, &k).await?;
+                // The kill has gone to the agent whole: from here the command's end is due,
+                // whether the kill is answered or not (`kill_sent`). A kill that never
+                // reached the agent (the guest would not open, or did not take the frame)
+                // leaves the row running, with its mark: the command's true end is still to
+                // be written.
+                app.kill_sent(&row, &id);
+                a.expect_json_prompt::<sb_proto::proto::Ok>(sb_proto::proto::ty::OK).await
             }
             .await;
-            if let Err(e) = r {
+            if let Err(e) = &r {
                 warn!(sandbox = %row.name, cmd = %id, error = ?e, "could not kill a command at its timeout");
             }
         });
+    }
+
+    /// A SIGKILL for this command has gone to the guest's agent (its timeout's, or its
+    /// owner's own): a killed command ends at once, so its end is due, and the row is not
+    /// left `running`, with its watcher's place taken, for as long as the agent likes to say
+    /// nothing. The end is asked for here and now, on a connection of its own (the
+    /// command's watcher may be between two askings, or opening a connection), and what the
+    /// agent says within `KILL_END_WAIT` of being asked is recorded as it is; so is an end
+    /// another hand writes in that time. An agent that was asked and did not say the end in
+    /// that time, or that took the kill and would not be asked, has the row say `lost`; the
+    /// watcher goes with it (`while_running`). One asking a command at a time.
+    pub(crate) fn kill_sent(self: &Arc<Self>, row: &Row, cid: &str) {
+        let key = (row.id, cid.to_string());
+        if !self.ends_due.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone()) {
+            return;
+        }
+        let (app, row, cid) = (Arc::clone(self), row.clone(), cid.to_string());
+        tokio::spawn(async move {
+            use sb_proto::proto::{self, ty};
+            let said = async {
+                let asked = async {
+                    let runner = app.runner_of(&row).map_err(|_| agent::AgentError::Gone)?;
+                    let mut a = agent::Agent::open(runner, row.vm_id.as_deref().ok_or(agent::AgentError::Gone)?).await?;
+                    a.send_json(ty::WAIT, &proto::Wait { id: cid.clone() }).await?;
+                    Ok::<_, agent::AgentError>(a)
+                };
+                let mut a = asked.await.ok()?;
+                let exit = async {
+                    match a.expect(ty::EXIT, |_, _| Err(agent::AgentError::Bad("a frame on a wait that is not its exit"))).await {
+                        Ok(payload) => payload,
+                        // An asking that broke says nothing: the time runs on, for the
+                        // watcher to hear the end in.
+                        Err(_) => std::future::pending().await,
+                    }
+                };
+                tokio::time::timeout(agent::waits(KILL_END_WAIT), exit).await.ok()
+            };
+            let end = match app.while_running(&cid, row.id, said).await {
+                // Written by another hand meanwhile.
+                None => None,
+                Some(Some(payload)) => Some(proto::parse::<proto::Exit>(&payload).map_or((None, None, false, false, false, true), |e| exit_fields(&e))),
+                Some(None) => {
+                    warn!(sandbox = %row.name, cmd = %cid, "a command's end was not said after a SIGKILL sent to its agent: it is lost");
+                    Some((None, None, false, false, false, true))
+                }
+            };
+            if let Some((code, signal, capped, log_full, oom, lost)) = end {
+                if app.end_command(&cid, code, signal.as_deref(), capped, log_full, oom, lost) {
+                    app.touch(row.id);
+                    info!(sandbox = %row.name, cmd = %cid, exit_code = ?code, signal = ?signal, lost, oom, "a command ended");
+                }
+            }
+            app.ends_due.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        });
+    }
+
+    /// `fut`, for as long as the command's row says `running`: `None` once it does not (its
+    /// end was written by another hand: a stream, a wait, a stop, a timeout's `lost`). The row
+    /// is read when a command's end is told (`cmd_ended`) and every `WATCH_CHECK` besides.
+    async fn while_running<T>(&self, cid: &str, sandbox: i64, fut: impl std::future::Future<Output = T>) -> Option<T> {
+        tokio::pin!(fut);
+        loop {
+            let ended = self.cmd_ended.notified();
+            tokio::pin!(ended);
+            ended.as_mut().enable();
+            // A table that could not be read says nothing: the wait goes on.
+            let runs = match self.db().command_on(cid, sandbox) {
+                Ok(c) => c.is_some_and(|c| c.status == "running"),
+                Err(_) => true,
+            };
+            if !runs {
+                return None;
+            }
+            tokio::select! {
+                r = &mut fut => return Some(r),
+                _ = &mut ended => {}
+                _ = tokio::time::sleep(agent::waits(WATCH_CHECK)) => {}
+            }
+        }
+    }
+
+    /// A place among a sandbox's watched commands. A watcher holds a task and a connection to
+    /// the guest's agent for as long as its command runs, and the guest's agent says how long
+    /// that is, so their number has a bound of the broker's own: `proto::DETACHED_MAX` a
+    /// sandbox, the most detached commands an agent runs at once. `None` at the bound (the
+    /// caller refuses or runs the command unwatched, as it does when the agent itself says
+    /// `too_many`); `force` for the commands a broker finds running when it starts.
+    pub(crate) fn watch_slot(self: &Arc<Self>, sandbox: i64, force: bool) -> Option<WatchSlot> {
+        let mut w = self.watchers.lock().unwrap_or_else(|e| e.into_inner());
+        let n = w.entry(sandbox).or_insert(0);
+        if *n >= sb_proto::proto::DETACHED_MAX && !force {
+            return None;
+        }
+        *n += 1;
+        Some(WatchSlot { app: Arc::clone(self), sandbox })
+    }
+
+    /// For the tests: the watchers alive, over all sandboxes.
+    #[doc(hidden)]
+    pub fn watchers_alive(&self) -> usize {
+        self.watchers.lock().unwrap_or_else(|e| e.into_inner()).values().sum()
     }
 
     /// The watcher: every command is a detached agent command, and the
@@ -817,58 +1011,76 @@ impl App {
     /// the broker never reads output it is not streaming. The watcher records
     /// the end in the table and, for a `/v1` `detach: true` command, sends the
     /// `done` notice (a `lost` command's too, with `exit_code` null). A wait
-    /// that breaks while the guest still runs is asked again; one whose guest
+    /// that breaks while the guest still runs is asked again, each time after
+    /// a longer pause (`WATCH_RETRY` doubling to `WATCH_RETRY_MAX`); one whose guest
     /// has ended (a stop, a deadline, a crash) is the command's loss, and so is
     /// one the agent cannot answer (its `ready` of another protocol version, or
     /// no knowledge of the `wait` frame: an image and a host not of one build),
     /// since every asking would have the same answer. It takes no long-call
     /// slot.
-    pub(crate) fn spawn_watcher(self: &Arc<Self>, agent: String, row: Row, cid: String, notice: bool) {
+    ///
+    /// The agent is the guest's own process, so the wait has ends that are the
+    /// broker's: it is held only while the command's row says `running`
+    /// (`while_running`: an end written by a stream, a stop or a timeout
+    /// releases it at once), any frame on it but the `exit` is a fault, and
+    /// the watchers of one sandbox are at most `proto::DETACHED_MAX` (`slot`).
+    pub(crate) fn spawn_watcher(self: &Arc<Self>, agent: String, row: Row, cid: String, notice: bool, slot: WatchSlot) {
         let app = Arc::clone(self);
         tokio::spawn(async move {
             use sb_proto::proto::{self, code, ty};
             let lost = (None, None, false, false, false, true);
-            let (code, signal, capped, log_full, oom, lost) = loop {
+            let mut retry = WATCH_RETRY;
+            // `None`: the row left `running` by another hand, and says how.
+            let end = loop {
                 if row.status != "running" || row.vm_id.is_none() {
-                    break lost;
+                    break Some(lost);
                 }
-                let r = async {
+                let wait = async {
                     let runner = app.runner_of(&row).map_err(|_| agent::AgentError::Gone)?;
                     let mut a = agent::Agent::open(runner, row.vm_id.as_deref().unwrap_or("")).await?;
                     a.send_json(ty::WAIT, &proto::Wait { id: cid.clone() }).await?;
-                    a.expect(ty::EXIT, |_, _| Ok(())).await
-                }
-                .await;
+                    // A wait carries no output: whatever comes before the exit is not the agent's.
+                    a.expect(ty::EXIT, |_, _| Err(agent::AgentError::Bad("a frame on a wait that is not its exit"))).await
+                };
+                let Some(r) = app.while_running(&cid, row.id, wait).await else { break None };
                 match r {
                     Ok(payload) => match proto::parse::<proto::Exit>(&payload) {
-                        Some(e) => break exit_fields(&e),
-                        None => break lost,
+                        Some(e) => break Some(exit_fields(&e)),
+                        None => break Some(lost),
                     },
                     // The agent does not have it: the guest ended under it.
-                    Err(agent::AgentError::Refused { code: c, .. }) if c == code::NO_SUCH_COMMAND => break lost,
+                    Err(agent::AgentError::Refused { code: c, .. }) if c == code::NO_SUCH_COMMAND => break Some(lost),
                     // No wait will ever be answered by this guest: asked again, the answer
                     // would be the same every time. The command's end is not to be heard.
                     Err(agent::AgentError::Protocol { .. }) => {
                         warn!(sandbox = %row.name, cmd = %cid, "the agent is of another protocol version: the command is lost");
-                        break lost;
+                        break Some(lost);
                     }
                     Err(agent::AgentError::Refused { code: c, .. }) if c == code::UNKNOWN_FRAME => {
                         warn!(sandbox = %row.name, cmd = %cid, "the agent does not know the wait frame: the command is lost");
-                        break lost;
+                        break Some(lost);
                     }
                     Err(e) => {
                         if !app.still_runs(&row).await {
-                            break lost;
+                            break Some(lost);
                         }
-                        warn!(sandbox = %row.name, cmd = %cid, error = ?e, "the watcher's wait broke; asking again");
-                        tokio::time::sleep(WATCH_RETRY).await;
+                        warn!(sandbox = %row.name, cmd = %cid, error = ?e, again_in_secs = retry.as_secs(), "the watcher's wait broke; asking again");
+                        if app.while_running(&cid, row.id, tokio::time::sleep(retry)).await.is_none() {
+                            break None;
+                        }
+                        // A guest that breaks every wait gets asked ever more rarely.
+                        retry = (retry * 2).min(WATCH_RETRY_MAX);
                     }
                 }
             };
-            if app.end_command(&cid, code, signal.as_deref(), capped, log_full, oom, lost) {
-                app.touch(row.id);
-                info!(sandbox = %row.name, cmd = %cid, exit_code = ?code, signal = ?signal, lost, oom, "a command ended");
+            if let Some((code, signal, capped, log_full, oom, lost)) = end {
+                if app.end_command(&cid, code, signal.as_deref(), capped, log_full, oom, lost) {
+                    app.touch(row.id);
+                    info!(sandbox = %row.name, cmd = %cid, exit_code = ?code, signal = ?signal, lost, oom, "a command ended");
+                }
             }
+            // The end is in the table: the place is free before anyone is told of it.
+            drop(slot);
             if notice {
                 // The end as the table has it (a stop may have recorded it first).
                 let exit_code = app.db().command_on(&cid, row.id).ok().flatten().and_then(|c| c.exit_code);
@@ -894,8 +1106,37 @@ impl App {
     }
 }
 
-/// How long a watcher whose wait broke waits before it asks again.
+/// How long a watcher whose wait broke waits before it asks again, the first time; twice as
+/// long each time after, up to `WATCH_RETRY_MAX`.
 const WATCH_RETRY: Duration = Duration::from_secs(2);
+
+/// The longest a watcher waits between two askings.
+const WATCH_RETRY_MAX: Duration = Duration::from_secs(60);
+
+/// How often a watcher reads its command's row besides when an end is told (`cmd_ended`).
+const WATCH_CHECK: Duration = Duration::from_secs(5);
+
+/// How long an agent has to say a command's end once a SIGKILL for it has gone to it and the
+/// end has been asked for, before the row says `lost`: a SIGKILL takes at once.
+const KILL_END_WAIT: Duration = Duration::from_secs(10);
+
+/// A watcher's place among its sandbox's (`App::watch_slot`), given back when dropped.
+pub(crate) struct WatchSlot {
+    app: Arc<App>,
+    sandbox: i64,
+}
+
+impl Drop for WatchSlot {
+    fn drop(&mut self) {
+        let mut w = self.app.watchers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = w.get_mut(&self.sandbox) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                w.remove(&self.sandbox);
+            }
+        }
+    }
+}
 
 tokio::task_local! {
     /// The id of the `/v1` call this task is serving (`Broker-Request-Id`).
@@ -929,7 +1170,7 @@ impl App {
 /// signal), the signal's name, and the flags.
 pub(crate) fn exit_fields(e: &sb_proto::proto::Exit) -> (Option<i64>, Option<String>, bool, bool, bool, bool) {
     let lost = e.lost == Some(true);
-    let signal = e.signal.clone();
+    let signal = e.signal.clone().filter(|s| agent_signal(s));
     let code = match (e.code(), signal.as_deref()) {
         (Some(c), _) => Some(c),
         (None, Some(s)) => signal_num(s).map(|n| 128 + n),
@@ -943,6 +1184,13 @@ pub(crate) fn exit_fields(e: &sb_proto::proto::Exit) -> (Option<i64>, Option<Str
         e.oom == Some(true),
         lost,
     )
+}
+
+/// Whether a signal an `exit` names is one the broker keeps: a name it has a number for, or the
+/// agent's own `SIGUNKNOWN` (what the agent says of every signal it has no name for: `SIGBUS`,
+/// `SIGUSR1`, `SIGXCPU`, ...). What a guest's root says in their place is not kept.
+pub fn agent_signal(name: &str) -> bool {
+    name == "SIGUNKNOWN" || signal_num(name).is_some()
 }
 
 /// A signal's number, by name (Linux's).
@@ -1043,6 +1291,32 @@ pub fn day(t: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+/// The most connections one listener (an agent's socket, the control's, the metrics port) is
+/// served at once. Each is a descriptor and a task, and descriptors are the whole broker's:
+/// the runner client and every other agent's socket need them too. At the bound a listener's
+/// next connection waits in its queue, unaccepted, until one of its own ends: what a client
+/// can use up is the listener it reached.
+const CONNS_MAX: usize = 256;
+
+/// How long a connection may take to send a request's head, counted from when the broker
+/// starts to wait for one: a connection that says nothing, or stays idle between two requests
+/// for this long, is closed (a client with a kept-alive connection opens another).
+const HEAD_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How long a request's body may take to arrive whole, once its head has.
+pub(crate) const BODY_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The most places an agent's uploads have for a body at once, whatever its `workspaces_max`:
+/// a config may write "no cap" as a number no semaphore takes.
+const UPLOAD_PLACES_MAX: i64 = 4096;
+
+/// The places an agent's uploads have for a body at once: as many as it may have sandboxes
+/// (`api::Ctx::uploads`), within `UPLOAD_PLACES_MAX`. The cap on sandboxes itself is as
+/// configured.
+fn upload_places(workspaces_max: i64) -> usize {
+    workspaces_max.clamp(1, UPLOAD_PLACES_MAX) as usize
+}
+
 /// Accepts only peers whose uid is the one configured for this socket.
 struct PeerChecked {
     inner: UnixListener,
@@ -1050,15 +1324,90 @@ struct PeerChecked {
     agent: String,
 }
 
-impl axum::serve::Listener for PeerChecked {
-    type Io = UnixStream;
-    type Addr = tokio::net::unix::SocketAddr;
+/// What `serve` takes connections from: an agent's or the control's socket (peers of its uid
+/// alone), or the metrics port.
+trait Accepts: Send + 'static {
+    type Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static;
+    fn accept(&mut self) -> impl std::future::Future<Output = Self::Io> + Send;
+}
 
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+impl Accepts for TcpListener {
+    type Io = tokio::net::TcpStream;
+    async fn accept(&mut self) -> Self::Io {
+        loop {
+            match TcpListener::accept(self).await {
+                Ok((s, _)) => return s,
+                Err(e) => {
+                    warn!(error = %e, "metrics: accept failed");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        }
+    }
+}
+
+/// A connection and its place among its listener's (`CONNS_MAX`), given back when the
+/// connection is dropped: by the server at its end, or by whoever holds it after an upgrade.
+struct Counted<T> {
+    io: T,
+    _place: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl<T: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Counted<T> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl<T: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Counted<T> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.io).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
+/// Serves one listener: what `axum::serve` does here (HTTP/1, upgrades), with the two bounds it
+/// has no setting for. A connection is accepted only when the listener has a place for it
+/// (`CONNS_MAX`), and one that does not send a request's head within `HEAD_TIMEOUT` is closed.
+/// (hyper's HTTP/1 server itself, not hyper-util's `auto` one: that reads a connection's first
+/// bytes, to tell the protocol's version, without any deadline.)
+async fn serve(mut listener: impl Accepts, router: Router) {
+    use hyper_util::rt::{TokioIo, TokioTimer};
+    let places = Arc::new(tokio::sync::Semaphore::new(CONNS_MAX));
+    loop {
+        // The place first: at the bound nothing is accepted, so no descriptor is taken.
+        let Ok(place) = places.clone().acquire_owned().await else { return };
+        let io = Counted { io: listener.accept().await, _place: place };
+        let service = hyper_util::service::TowerToHyperService::new(router.clone());
+        tokio::spawn(async move {
+            let mut http = hyper::server::conn::http1::Builder::new();
+            http.timer(TokioTimer::new()).header_read_timeout(agent::waits(HEAD_TIMEOUT));
+            // An error here is the client's (it went, it sent no head in time): nothing to do.
+            let _ = http.serve_connection(TokioIo::new(io), service).with_upgrades().await;
+        });
+    }
+}
+
+impl Accepts for PeerChecked {
+    type Io = UnixStream;
+    async fn accept(&mut self) -> UnixStream {
         loop {
             match self.inner.accept().await {
-                Ok((s, addr)) => match s.peer_cred() {
-                    Ok(c) if c.uid() == self.uid => return (s, addr),
+                Ok((s, _)) => match s.peer_cred() {
+                    Ok(c) if c.uid() == self.uid => return s,
                     Ok(c) => {
                         warn!(agent = %self.agent, uid = c.uid(), "refused a peer with the wrong uid")
                     }
@@ -1072,10 +1421,6 @@ impl axum::serve::Listener for PeerChecked {
                 }
             }
         }
-    }
-
-    fn local_addr(&self) -> std::io::Result<Self::Addr> {
-        self.inner.local_addr()
     }
 }
 
@@ -1136,8 +1481,14 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
         notify,
         foreign_seen: Default::default(),
         locks: Default::default(),
+        uploads: Default::default(),
+        watchers: Default::default(),
+        cmd_ended: Notify::new(),
+        ends_due: Mutex::new(HashSet::new()),
         long,
         stream_linger_ms: std::sync::atomic::AtomicU64::new(api::STREAM_LINGER_MS),
+        #[cfg(feature = "test-hooks")]
+        resume_pause_ms: std::sync::atomic::AtomicU64::new(0),
     });
     app.metrics.add("sandbox_broker_orphans_total", &[], 0);
     app.metrics.set("sandbox_broker_foreign_sandboxes", &[], 0);
@@ -1173,6 +1524,7 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
         let ctx = api::Ctx {
             app: app.clone(),
             agent: name.as_str().into(),
+            uploads: Arc::new(tokio::sync::Semaphore::new(upload_places(app.cfg.workspaces_max(name)))),
         };
         let path = &a.listen.path;
         let uid = a.listen.uid.resolve().map_err(|e| format!("agent {name}: {e}"))?;
@@ -1184,7 +1536,7 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
         };
         let router = Router::new().fallback(api::handle).with_state(ctx);
         info!(agent = %name, socket = %path.display(), uid, runner = %app.cfg.runner(name), "listening (unix)");
-        tokio::spawn(async move { axum::serve(listener, router).await });
+        tokio::spawn(serve(listener, router));
     }
 
     // The operator's control socket, if the config has one: a listener of
@@ -1218,7 +1570,7 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
         }
         app.metrics.add("sandbox_broker_guest_ends_total", &[("reason", end::CONTROL)], 0);
         let router = control::router(app.clone());
-        tokio::spawn(async move { axum::serve(listener, router).await });
+        tokio::spawn(serve(listener, router));
     }
 
     let mut metrics_addr = None;
@@ -1236,7 +1588,8 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
                 m.metrics.render()
             }),
         );
-        tokio::spawn(async move { axum::serve(l, router).await });
+        // Bounded as the sockets are: any local process can connect to this port.
+        tokio::spawn(serve(l, router));
     }
 
     app.rearm().await;
@@ -1249,7 +1602,11 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
             let mut every = tokio::time::interval(Duration::from_secs(a.cfg.sweep.interval_secs));
             loop {
                 every.tick().await; // the first tick is immediate: sweep at start
-                sweep::run(&a, now()).await;
+                // A pass in a task of its own: one that panics costs that pass, not the sweep.
+                let b = a.clone();
+                if let Err(e) = tokio::spawn(async move { sweep::run(&b, now()).await }).await {
+                    error!(error = %e, "a sweep pass failed; the next runs at its time");
+                }
             }
         });
     }
@@ -1258,6 +1615,20 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_signal_the_table_has_no_name_for_is_not_kept() {
+        use sb_proto::proto::Exit;
+        let e = Exit { signal: Some("SIGKILL".into()), ..Default::default() };
+        assert_eq!(super::exit_fields(&e).0, Some(137));
+        assert_eq!(super::exit_fields(&e).1.as_deref(), Some("SIGKILL"));
+        // What a well-behaved agent says of a signal it has no name for is kept.
+        let e = Exit { signal: Some("SIGUNKNOWN".into()), ..Default::default() };
+        assert_eq!(super::exit_fields(&e).1.as_deref(), Some("SIGUNKNOWN"));
+        let e = Exit { signal: Some(format!("SIG\u{1b}[2J{}", "X".repeat(100_000))), ..Default::default() };
+        let (code, signal, ..) = super::exit_fields(&e);
+        assert_eq!((code, signal), (None, None));
+    }
+
     #[test]
     fn dates() {
         assert_eq!(super::rfc3339(0), "1970-01-01T00:00:00Z");

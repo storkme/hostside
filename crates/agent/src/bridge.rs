@@ -14,6 +14,10 @@
 //! command line names) and makes a SOCKS5 `CONNECT` request with the name
 //! as the tool gave it, a domain or an address written as one; the host
 //! judges the name and the answers of its lookup, and connects or refuses.
+//! A refusal reaches the tool in its own dialect: the proxy's reply code to
+//! a SOCKS5 client, and to an HTTP one a status that says which kind it was
+//! ([`http_refusal`]), so a build tool can tell "not allowed now" from "the
+//! proxy fails".
 //! After the proxy's reply the tunnel is **framed** in both directions
 //! (`data`, `fin`, `rst`), so an end of one stream travels, which a
 //! half-close of a vsock does not (section 5). Plain HTTP is not served:
@@ -156,9 +160,7 @@ fn handle(mut client: TcpStream, cid: u32, proxy_port: u32, n: u64) {
                     let _ = client.write_all(&[5, rep, 0, 1, 0, 0, 0, 0, 0, 0]);
                 }
                 Way::Http => {
-                    let _ = client.write_all(
-                        b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    );
+                    let _ = client.write_all(http_refusal(rep).as_bytes());
                 }
             }
             crate::log!("bridge: connection {n} refused by the proxy, reply {rep}");
@@ -181,6 +183,32 @@ fn handle(mut client: TcpStream, cid: u32, proxy_port: u32, n: u64) {
         crate::tunnel::relay(client, host_w, host_r);
     }
     crate::log!("bridge: connection {n} ended");
+}
+
+/// What a tool that asked by HTTP `CONNECT` is answered when the host's
+/// proxy did not make the connection: a status by the proxy's SOCKS5 reply
+/// code, and one line of text. The line says what the code says and no more:
+/// no name, no address, no list, no profile's name.
+///
+/// - `02`, the proxy's own judgement (the name is not allowed, is no name
+///   it takes, the port, the address rule, the policy changed): `403`, and
+///   the line ends with a remedy that is conditional, since the code does
+///   not say which of these it was: if the profile is deny-all or its
+///   window has closed, whoever runs the sandbox can open one (no profile
+///   changes a refused port, a bad name or the address rule);
+/// - `04`, the outside did not answer (no answer to the lookup, or not in
+///   time; unreachable; no handshake in time): `504`;
+/// - `05`, the outside refused the connection: `502`;
+/// - anything else (`01`, a proxy that cannot be reached or does not speak
+///   SOCKS5 among them): `502`.
+fn http_refusal(rep: u8) -> String {
+    let (status, text) = match rep {
+        0x02 => ("403 Forbidden", "sandbox: the sandbox's network profile does not allow this connection now; if the profile is deny-all or its window has closed, whoever runs the sandbox can open one for it"),
+        0x04 => ("504 Gateway Timeout", "sandbox: the host could not be reached"),
+        0x05 => ("502 Bad Gateway", "sandbox: the host refused the connection"),
+        _ => ("502 Bad Gateway", "sandbox: the proxy could not make the connection"),
+    };
+    format!("HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}\n", text.len() + 1)
 }
 
 /// SOCKS5, the server's side: greeting and request read, `CONNECT` to a
@@ -385,6 +413,35 @@ mod tests {
         assert!(!name_is_forwardable(&[0xff]));
         assert!(!name_is_forwardable(&vec![b'a'; NAME_MAX + 1]));
         assert!(name_is_forwardable(&vec![b'a'; NAME_MAX]));
+    }
+
+    /// A proxy's refusal, as an HTTP client is told: the status by the reply
+    /// code, a body of one line whose length is the one declared, and
+    /// nothing after it.
+    #[test]
+    fn a_refusal_in_http_says_which_kind() {
+        let cases = [
+            (0x02, "403 Forbidden", "sandbox: the sandbox's network profile does not allow this connection now; if the profile is deny-all or its window has closed, whoever runs the sandbox can open one for it\n"),
+            (0x04, "504 Gateway Timeout", "sandbox: the host could not be reached\n"),
+            (0x05, "502 Bad Gateway", "sandbox: the host refused the connection\n"),
+            (0x01, "502 Bad Gateway", "sandbox: the proxy could not make the connection\n"),
+            (0x03, "502 Bad Gateway", "sandbox: the proxy could not make the connection\n"),
+            (0xff, "502 Bad Gateway", "sandbox: the proxy could not make the connection\n"),
+        ];
+        for (rep, status, body) in cases {
+            let answer = http_refusal(rep);
+            let (head, got_body) = answer.split_once("\r\n\r\n").expect("a head and a body");
+            let mut lines = head.split("\r\n");
+            assert_eq!(lines.next(), Some(format!("HTTP/1.1 {status}").as_str()), "reply {rep:#04x}");
+            let headers: Vec<&str> = lines.collect();
+            assert_eq!(
+                headers,
+                ["Content-Type: text/plain", format!("Content-Length: {}", body.len()).as_str(), "Connection: close"],
+                "reply {rep:#04x}"
+            );
+            assert_eq!(got_body, body, "reply {rep:#04x}");
+            assert_eq!(body.lines().count(), 1);
+        }
     }
 
     #[test]

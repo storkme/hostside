@@ -81,8 +81,20 @@ async fn tool_answer(req: Request<Incoming>) -> Result<Response<BoxBody<Bytes, I
     if path == "/big/sized" {
         return Ok(Response::new(Full::new(Bytes::from(vec![b'b'; 64 << 10])).boxed()));
     }
-    if path == "/hang" {
+    if path == "/hang" || path.starts_with("/hang/") {
         tokio::time::sleep(Duration::from_secs(30)).await;
+    }
+    // A body that fits a limit of 4096 by itself, and not with the head it comes in.
+    if path == "/big/near/sized" {
+        return Ok(Response::new(Full::new(Bytes::from(vec![b'n'; 4090])).boxed()));
+    }
+    if path == "/big/near/chunked" {
+        return Ok(chunks(1, 4090, None));
+    }
+    if path == "/big/head" {
+        let mut r = Response::new(Full::new(Bytes::from_static(b"small")).boxed());
+        r.headers_mut().insert("x-long", "h".repeat(5000).parse().unwrap());
+        return Ok(r);
     }
     if path == "/forge" {
         let mut r = Response::new(Full::new(Bytes::from_static(b"forged")).boxed());
@@ -119,8 +131,9 @@ fn spawn_tool(path: &Path) {
     });
 }
 
-/// A tool that answers as HTTP/1.0 does: a body that ends when the connection does.
-fn spawn_old_tool(path: &Path) {
+/// A tool that answers with these bytes and closes: as HTTP/1.0 does, with a
+/// body that ends when the connection does.
+fn spawn_old_tool(path: &Path, answer: &'static [u8]) {
     let listener = UnixListener::bind(path).unwrap();
     tokio::spawn(async move {
         loop {
@@ -128,7 +141,7 @@ fn spawn_old_tool(path: &Path) {
             tokio::spawn(async move {
                 let mut buf = [0u8; 4096];
                 let _ = stream.read(&mut buf).await;
-                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nhalf an ans").await;
+                let _ = stream.write_all(answer).await;
             });
         }
     });
@@ -152,6 +165,10 @@ timeout_secs = 1
 [upstreams.old]
 kind = "unix"
 socket = "DIR/old.sock"
+
+[upstreams.odd]
+kind = "unix"
+socket = "DIR/odd.sock"
 
 [upstreams.absent]
 kind = "unix"
@@ -187,6 +204,13 @@ methods = ["GET"]
 allow_prefixes = ["/"]
 ceiling = { per_day = 10, concurrent = 1, body_max_bytes = 1, response_max_bytes = 100 }
 
+[capabilities."tool.odd"]
+kind = "backend"
+upstream = "odd"
+methods = ["GET"]
+allow_prefixes = ["/"]
+ceiling = { per_day = 10, concurrent = 1, body_max_bytes = 1, response_max_bytes = 100 }
+
 [capabilities."tool.absent"]
 kind = "backend"
 upstream = "absent"
@@ -207,7 +231,9 @@ impl Rig {
         );
         let cfg = Config::parse(&text).unwrap_or_else(|e| panic!("{e:?}"));
         spawn_tool(&dir.path().join("tool.sock"));
-        spawn_old_tool(&dir.path().join("old.sock"));
+        spawn_old_tool(&dir.path().join("old.sock"), b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nhalf an ans");
+        // `chunked` that is not the last coding: an HTTP client reads such a body to the connection's end.
+        spawn_old_tool(&dir.path().join("odd.sock"), b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked, identity\r\n\r\nhalf an ans");
         let running = start(&cfg).await.unwrap();
         let reg = CapRegistry::new(dir.path().join("register.sock"), Some(uid()));
         Rig { dir, cfg, running: Some(running), reg: Some(reg) }
@@ -529,10 +555,13 @@ async fn the_runners_end_is_the_end_of_its_slots() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tool_that_misbehaves_is_an_upstream_error_and_never_a_short_answer() {
     let rig = Rig::new().await;
-    rig.grant(json!({"tool.echo": {"limits": {"response_max_bytes": 4096}}, "tool.old": {}, "tool.absent": {}})).await.unwrap();
+    rig.grant(json!({"tool.echo": {"limits": {"response_max_bytes": 4096}}, "tool.old": {}, "tool.odd": {}, "tool.absent": {}})).await.unwrap();
 
     // An answer that would end with its connection: refused, not relayed.
     assert_eq!(rig.get("/call/tool.old/x").await.refusal(), (502, "upstream_error"));
+    // So is one that says `chunked` and then another coding: it too is read to the
+    // connection's end, and would have gone on to the caller as a whole chunked answer.
+    assert_eq!(rig.get("/call/tool.odd/x").await.refusal(), (502, "upstream_error"));
     // No tool listening.
     assert_eq!(rig.get("/call/tool.absent/x").await.refusal(), (502, "upstream_error"));
     // A tool that does not answer within its second.
@@ -543,6 +572,132 @@ async fn a_tool_that_misbehaves_is_an_upstream_error_and_never_a_short_answer() 
     let r = rig.get("/call/tool.echo/big/chunked").await;
     assert_eq!(r.status, 200);
     assert!(!r.whole && r.body.len() <= 4096, "{} bytes, whole: {}", r.body.len(), r.whole);
+
+    // The limit is the answer's, head and body: a head over it is refused whole,
+    // and a body that fits only without its head is refused where it says its
+    // length and cut where it does not.
+    assert_eq!(rig.get("/call/tool.echo/big/head").await.refusal(), (502, "too_large"));
+    assert_eq!(rig.get("/call/tool.echo/big/near/sized").await.refusal(), (502, "too_large"));
+    // (Cut at its first piece, it may be broken off before its head is written.)
+    let cut = raw(&rig.front(), &request("GET", "/call/tool.echo/big/near/chunked", &[], b"")).await;
+    assert!(cut.is_empty() || !parse(&cut).whole, "{}", String::from_utf8_lossy(&cut));
+    // What a caller is sent of an answer that passes is within the limit, head and all.
+    let r = rig.get("/call/tool.echo/echo").await;
+    let head: usize = r.headers.iter().map(|(n, v)| n.len() + v.len()).sum();
+    assert!(r.status == 200 && r.whole && head + r.body.len() <= 4096, "{}", r.text());
+}
+
+/// A call the gateway sent and then refused its caller the answer of (too
+/// large, too late) may have been carried out. Its row is kept, with its
+/// day's unit, however many refusals that cost nothing its caller made in
+/// the same minute.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_refused_after_it_was_sent_keeps_its_row_whatever_else_its_caller_was_refused() {
+    let rig = Rig::new().await;
+    rig.grant(json!({"tool.echo": {"limits": {"response_max_bytes": 4096}}})).await.unwrap();
+    for _ in 0..(sb_cap_gateway::store::REFUSAL_ROWS_PER_MINUTE + 5) {
+        assert_eq!(rig.get("/call/no.such.thing/x").await.refusal(), (403, "not_granted"));
+    }
+    assert_eq!(rig.get("/call/tool.echo/big/sized").await.refusal(), (502, "too_large"));
+    assert_eq!(rig.get("/call/tool.echo/hang/late").await.refusal(), (504, "upstream_timeout"));
+    assert!(tool_saw("/big/sized") && tool_saw("/hang/late"), "the tool was asked both");
+
+    rig.gateway().store.flush().await;
+    let rows = sb_cap_gateway::store::read(&rig.cfg.db_path, &sb_cap_gateway::store::Query { limit: 1000, ..Default::default() }).unwrap();
+    let of = |target: &str| rows.iter().filter(|r| r.target == target).map(|r| (r.capability.as_str(), r.outcome.as_str(), r.end, r.status)).collect::<Vec<_>>();
+    assert_eq!(of("/big/sized"), vec![("tool.echo", "refused:too_large", "refused", 502)]);
+    assert_eq!(of("/hang/late"), vec![("tool.echo", "refused:upstream_timeout", "refused", 504)]);
+    assert_eq!(rig.get("/_grants").await.json()["capabilities"]["tool.echo"]["used_today"], 2, "each took its unit");
+}
+
+/// The gateway is stopped (`SIGTERM`) with calls in flight: each had taken
+/// its day's unit and reached its tool, so each is a row. This is the real
+/// binary, since the order of its last steps is what is shown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn calls_in_flight_when_the_gateway_is_stopped_keep_their_rows() {
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().to_str().unwrap();
+    let text = format!(
+        r#"db_path = "{d}/audit.db"
+[listen]
+front_sock = "{d}/front.sock"
+register_sock = "{d}/register.sock"
+runner_uid = {u}
+[upstreams.tool]
+kind = "unix"
+socket = "{d}/tool.sock"
+timeout_secs = 60
+[capabilities."tool.echo"]
+kind = "backend"
+upstream = "tool"
+methods = ["GET"]
+allow_prefixes = ["/hang"]
+ceiling = {{ per_day = 100, concurrent = 8, body_max_bytes = 1, response_max_bytes = 4096 }}
+[agents.agent-h]
+listen = {{ path = "{d}/agent-h.sock", uid = {u} }}
+grants = {{ "tool.echo" = {{}} }}
+"#,
+        u = uid()
+    );
+    let config = dir.path().join("sb-cap.toml");
+    {
+        use std::io::Write;
+        std::fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&config).unwrap().write_all(text.as_bytes()).unwrap();
+    }
+    spawn_tool(&dir.path().join("tool.sock"));
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_sb-cap"))
+        .arg("--config")
+        .arg(&config)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let sock = dir.path().join("agent-h.sock");
+    until("the gateway is listening", || std::os::unix::net::UnixStream::connect(&sock).is_ok()).await;
+
+    const CALLS: usize = 8;
+    let mut held = Vec::new();
+    for n in 0..CALLS {
+        let mut s = UnixStream::connect(&sock).await.unwrap();
+        s.write_all(&request("GET", &format!("/call/tool.echo/hang/stop-{n}"), &[], b"")).await.unwrap();
+        held.push(s);
+    }
+    until("the tool has every call", || (0..CALLS).all(|n| tool_saw(&format!("/hang/stop-{n}")))).await;
+
+    // The store is kept from writing while the gateway is told to stop (another
+    // connection holds the database's write lock), so the rows of the calls in
+    // flight are still to be written when everything else has ended. The
+    // gateway waits for them: it is still there until the lock is let go.
+    let db = dir.path().join("audit.db");
+    let lock = rusqlite::Connection::open(&db).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) }, 0);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(child.try_wait().unwrap().is_none(), "the gateway exited with rows unwritten");
+    lock.execute_batch("COMMIT").unwrap();
+    drop(lock);
+    let mut status = None;
+    until("the gateway has stopped", || {
+        status = child.try_wait().unwrap();
+        status.is_some()
+    })
+    .await;
+    assert!(status.unwrap().success(), "{status:?}");
+
+    let rows = sb_cap_gateway::store::read(&db, &sb_cap_gateway::store::Query { limit: 100, ..Default::default() }).unwrap();
+    let mut targets: Vec<&str> = rows.iter().map(|r| r.target.as_str()).collect();
+    targets.sort();
+    assert_eq!(targets, (0..CALLS).map(|n| format!("/hang/stop-{n}")).collect::<Vec<_>>(), "a row a call: {rows:?}");
+    // Each as a call cut short: its caller's side ended first (`granted`, `error`), or
+    // its connection to the tool did (`refused:upstream_error`). Which is the order the
+    // runtime happened to end things in.
+    for r in &rows {
+        let how = (r.outcome.as_str(), r.end, r.status);
+        assert!((r.caller, r.agent.as_str()) == ("host", "agent-h") && (how == ("granted", "error", 0) || how == ("refused:upstream_error", "refused", 502)), "{r:?}");
+    }
+    drop(held);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

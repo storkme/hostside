@@ -8,7 +8,7 @@ the name of each field that is not what it should be, one line. It prints no val
 secret in either of them (a secret is a path of a file).
 
     hold_menu_check.py GATEWAY_TOML BROKER_TOML GH_WORD MODEL_WORD PREFIX REPOS
-        [--gh APP_ID OWNER INSTALLATION_ID] [--model BASE PER_DAY] [--mcp-real BASE] [--session-max-ms MS] [--runner-toml PATH MAX_LIFETIME_SECS] [--profiles NAMES] [--open-secs SECS] [--sizes MEM_MB DISK_MB]
+        [--gh APP_ID OWNER INSTALLATION_ID] [--model BASE PER_DAY] [--mcp-real BASE] [--session-max-ms MS] [--runner-toml PATH MAX_LIFETIME_SECS] [--profiles NAMES] [--open-secs SECS] [--sizes MEM_MB DISK_MB] [--counts RUNNING KEPT] [--host-pr] [--protected-refs NAMES]
 
 The six words are taken by position first, and only what follows them is read for the flags, one after the
 other (each at most once, each with exactly its words: a malformed interleaving is an error), so that a prefix
@@ -17,10 +17,14 @@ that is itself "--gh" or "--model" (both are valid ref prefixes) is a prefix.
 Always: the descriptions of git.fetch and github.pr end with GH_WORD, those of every capability on the
 `model` upstream with MODEL_WORD, git.push's names PREFIX; every branch_prefix and github_pull_head_prefix
 of the menu is PREFIX (nine of them); no capability on the `gh` upstream carries repos, tag_prefix or
-allow_tags, allow_delete or protected_refs (the menu has none); every grant of the broker's `dev` that names a repository names EXACTLY REPOS (one repository, or several
+allow_tags, allow_delete or protected_refs (the menu has none; with --protected-refs NAMES, SB_HOLD_PROTECTED_REFS: git.push, and it alone, carries
+protected_refs, EXACTLY refs/heads/main, refs/heads/master and then the comma-separated NAMES, in that order: the switch adds to the gateway's
+default and never drops it); every grant of the broker's `dev` that names a repository names EXACTLY REPOS (one repository, or several
 separated by commas: the same list, in that order, on each) and no other, and
 every branch prefix in a grant of `dev` is PREFIX; the sets `read` and `think` hold no git.push and no
-writing github.pr grant, and `think` is there if and only if `agent` is. The gateway's host agents are `dev` alone, holding jira.mcp alone, with no scope. The
+writing github.pr grant, and `think` is there if and only if `agent` is. The gateway's host agents are `dev` alone, holding jira.mcp alone, with no scope
+(with --host-pr, SB_HOLD_HOST_PR=1: jira.mcp, with no scope, and github.pr, and no other; github.pr's grant is a scope
+and nothing else, repos EXACTLY REPOS and branch_prefix PREFIX, and is the very grant the broker's `dev` has for github.pr). The
 key files the upstreams name are the three paths of /etc/sb-cap/keys (app.pem, model.key, mcp.token).
 The upstream `mcp` is written whole by kvm_proof.sh, not rewritten. The upstream's auth is bearer_file whatever the mode. Without --mcp-real (the stand-in), jira.mcp's
 description ends with "Upstream: the stack's stand-in."; with it, upstreams.mcp has that base, no allow_private
@@ -48,7 +52,7 @@ def main(argv):
     # The flags, one after the other, each at most once, each with exactly its words; anything else is an error.
     gh = model = mcp_real = None
     rest = list(argv[6:])
-    arity = {"--gh": 3, "--model": 2, "--mcp-real": 1, "--session-max-ms": 1, "--runner-toml": 2, "--profiles": 1, "--open-secs": 1, "--sizes": 2}
+    arity = {"--gh": 3, "--model": 2, "--mcp-real": 1, "--session-max-ms": 1, "--runner-toml": 2, "--profiles": 1, "--open-secs": 1, "--sizes": 2, "--counts": 2, "--host-pr": 0, "--protected-refs": 1}
     seen = {}
     while rest:
         flag = rest.pop(0)
@@ -62,6 +66,12 @@ def main(argv):
     asked = [n for n in seen.get("--profiles", [""])[0].split(",") if n]
     open_secs = seen.get("--open-secs", [""])[0]
     mem_max, disk_max = seen.get("--sizes", ["", ""])
+    run_max, kept_max = seen.get("--counts", ["", ""])
+    running, kept = int(run_max or 2), int(kept_max or 2)
+    host_pr = "--host-pr" in seen
+    # SB_HOLD_PROTECTED_REFS: what git.push must carry as protected_refs, the gateway's default two and then the names
+    # given (said here and not taken from kvm_proof.sh's word, so that a list without main fails); None when the switch is not set.
+    protected = ["refs/heads/main", "refs/heads/master"] + seen["--protected-refs"][0].split(",") if "--protected-refs" in seen else None
     with open(gw_path, "rb") as f:
         gw = tomllib.load(f)
     with open(br_path, "rb") as f:
@@ -89,7 +99,10 @@ def main(argv):
     for cap, c in caps.items():
         if c.get("upstream") == "gh":
             for key in ("repos", "tag_prefix", "allow_tags", "allow_delete", "protected_refs"):
-                need(f"capabilities.{cap}.{key} (must be absent)", key not in c)
+                if key == "protected_refs" and cap == "git.push" and protected is not None:
+                    need("capabilities.git.push.protected_refs (exactly refs/heads/main, refs/heads/master, then the names given)", c.get(key) == protected)
+                else:
+                    need(f"capabilities.{cap}.{key} (must be absent)", key not in c)
     keys = "/etc/sb-cap/keys/"
     need("upstreams.gh.private_key_file", ups.get("gh", {}).get("private_key_file") == keys + "app.pem")
     need("upstreams.model.auth.file", ups.get("model", {}).get("auth", {}).get("file") == keys + "model.key")
@@ -112,9 +125,19 @@ def main(argv):
     gw_agents = gw.get("agents", {})
     need("agents (the gateway's host agents are dev alone)", list(gw_agents) == ["dev"])
     gw_grants = gw_agents.get("dev", {}).get("grants", {})
-    need("agents.dev.grants (the gateway's: jira.mcp alone)", list(gw_grants) == ["jira.mcp"])
-    for name, g in gw_grants.items():
-        need(f"agents.dev.grants.{name} (the gateway's: no scope)", not (isinstance(g, dict) and "scope" in g))
+    if host_pr:
+        # SB_HOLD_HOST_PR=1: the host agent may also open a pull request, and nothing else of the code host. Its grant
+        # is a scope alone (no limits of its own), the list and the prefix given, and the one the broker's dev has.
+        need("agents.dev.grants (the gateway's, with --host-pr: jira.mcp and github.pr, no other)", sorted(gw_grants) == ["github.pr", "jira.mcp"])
+        need("agents.dev.grants.jira.mcp (the gateway's: no scope)", not (isinstance(gw_grants.get("jira.mcp"), dict) and "scope" in gw_grants["jira.mcp"]))
+        need("agents.dev.grants.github.pr (the gateway's: a scope alone, exactly the list given and the prefix)",
+             gw_grants.get("github.pr") == {"scope": {"repos": repos, "branch_prefix": prefix}})
+        need("agents.dev.grants.github.pr (the gateway's is the broker's dev's)",
+             "github.pr" in gw_grants and gw_grants["github.pr"] == br.get("agents", {}).get("dev", {}).get("grants", {}).get("github.pr"))
+    else:
+        need("agents.dev.grants (the gateway's: jira.mcp alone)", list(gw_grants) == ["jira.mcp"])
+        for name, g in gw_grants.items():
+            need(f"agents.dev.grants.{name} (the gateway's: no scope)", not (isinstance(g, dict) and "scope" in g))
     need("capabilities.git.push.description", desc("git.push") == f"Push a branch under {prefix}")
     n = 0
     for name, cap in caps.items():
@@ -165,6 +188,11 @@ def main(argv):
         need(f"agents.dev.profiles.{n} (exactly its hosts, and nothing else in it)",
              have.get(n) == ({"allow": table.get(n), "open_secs": int(open_secs)} if open_secs and n.startswith("deps-")
                              else {"allow": table.get(n)}))
+    # Counts: how many of dev's sandboxes run at once and how many it keeps are what was asked, or 2 and 2.
+    need("cap_groups.dev.max_running (what SB_HOLD_RUNNING_MAX asked, or 2)",
+         br.get("cap_groups", {}).get("dev", {}).get("max_running") == running)
+    need("agents.dev.max_persistent (what SB_HOLD_KEPT_MAX asked, or 2)", dev.get("max_persistent") == kept)
+    need("agents.dev.workspaces_max (kept + running)", dev.get("workspaces_max") == kept + running)
     # Sizes: dev's ceilings are what was asked, or absent (the broker's own defaults); the runner follows only when asked.
     need("agents.dev.mem_mb_max (what SB_HOLD_MEM_MB_MAX asked, or not set)",
          (dev.get("mem_mb_max") == int(mem_max)) if mem_max else ("mem_mb_max" not in dev))
@@ -174,15 +202,16 @@ def main(argv):
         with open(runner[0], "rb") as f:
             lim = tomllib.load(f).get("limits", {})
         want = {"mem_budget_mib": 3072}
-        if mem_max:
-            want["mem_budget_mib"] = max(3072, 2 * (int(mem_max) + 224))
-            if int(mem_max) > 2048:
-                want["mem_mib_max"] = int(mem_max)
-        if disk_max:
-            if int(disk_max) > 16384:
-                want["disk_mib_max"] = int(disk_max)
-            if (4 * int(disk_max) + 10240) * 1048576 > 107374182400:
-                want["disks_max_bytes"] = (4 * int(disk_max) + 10240) * 1048576
+        if mem_max or run_max:
+            want["mem_budget_mib"] = max(3072, running * (int(mem_max or 1024) + 224))
+        if mem_max and int(mem_max) > 2048:
+            want["mem_mib_max"] = int(mem_max)
+        if disk_max and int(disk_max) > 16384:
+            want["disk_mib_max"] = int(disk_max)
+        if disk_max or run_max or kept_max:
+            disks = ((kept + running) * int(disk_max or 4096) + 10240) * 1048576
+            if disks > 107374182400:
+                want["disks_max_bytes"] = disks
         for k in ("mem_budget_mib", "mem_mib_max", "disk_mib_max", "disks_max_bytes"):
             need(f"runner limits.{k} (what the sizes need: {want.get(k, 'not set')})", lim.get(k) == want.get(k))
     need("agents.dev.switch (own-profiles)", dev.get("switch") == "own-profiles")

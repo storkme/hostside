@@ -66,9 +66,18 @@ fn a_label(label: &[u8]) -> bool {
 impl crate::Policy {
     /// The policy with its names taken as the proxy takes names: each
     /// lower-cased, one trailing dot dropped, a `*.` entry's suffix with
-    /// them. An entry that is not a name as the proxy takes one (and no
-    /// wildcard's suffix is) is kept as it is: it matches nothing, since
-    /// every policy is [`crate::Policy::check`]ed first.
+    /// them. An entry that is not a name as the proxy takes one (and whose
+    /// suffix, for a `*.` entry, is not one) is kept as it is written.
+    ///
+    /// Kept is not harmless. Nothing here or in [`crate::Policy::passes`]
+    /// judges an entry's form: an exact entry that is no name matches
+    /// nothing (no request's name normalises to it), but a `*.` entry whose
+    /// suffix has no dot does match: `*.com` passes every name under `com`.
+    /// That no such entry is in a policy is [`crate::Policy::check`]'s to
+    /// say, and its caller's to ask: the binary checks every policy line
+    /// before it takes it (`main`, `checked`), and the runner refuses such a
+    /// name before that. `Proxy::bind`, `Proxy::from_listener` and
+    /// `Proxy::set_policy` do not check.
     pub fn normalised(&self) -> crate::Policy {
         crate::Policy {
             names: self
@@ -245,6 +254,14 @@ mod tests {
         for bad in ["*", "*.", "*.com", "*example.org", "a*b.com", "*.ex*ample.org", "*.EXAMPLE", ".*.example.org"] {
             assert_eq!(crate::Policy { names: vec![bad.into()], ports: vec![443], any_name: false }.check(), Err(0), "{bad}");
         }
+        // What an entry `check` refuses would do if it were taken unchecked: an exact
+        // one that is no name matches nothing, a wildcard over a bare suffix matches
+        // every name under it. `check` is what keeps it out, not `passes`.
+        let unchecked = crate::Policy { names: vec!["*.com".into(), "localhost".into()], ports: vec![443], any_name: false }.normalised();
+        assert_eq!(unchecked.names, vec!["*.com".to_string(), "localhost".to_string()], "kept as written");
+        assert_eq!(unchecked.check(), Err(0));
+        assert_eq!(unchecked.passes("anything.com", 443), Ok(()));
+        assert_eq!(unchecked.passes("anything.org", 443), Err(Refusal::NotAllowed));
         // Mixed: the star is judged by its place.
         assert_eq!(crate::Policy { names: vec!["ok.com".into(), "*.".into()], ports: vec![], any_name: false }.check(), Err(1));
         // A wildcard and an exact entry together; `any_name` needs no names.

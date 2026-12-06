@@ -124,6 +124,20 @@ impl Limits {
     pub fn ready_timeout(&self) -> Duration {
         Duration::from_secs(self.ready_timeout_secs)
     }
+
+    /// What to say when `disks_max_bytes` and `state_reserve_bytes` together are more than a
+    /// state filesystem of `total` bytes holds. The disks are sparse and admitted by their
+    /// sizes, and the reserve is asked only at a create and a growth: over a filesystem smaller
+    /// than the two, guests writing their own admitted disks can fill it.
+    pub fn over_filesystem(&self, total: u64) -> Option<String> {
+        let wanted = self.disks_max_bytes.saturating_add(self.state_reserve_bytes);
+        (wanted > total).then(|| {
+            format!(
+                "limits.disks_max_bytes ({}) and limits.state_reserve_bytes ({}) are {wanted} bytes together, more than the state filesystem holds ({total} bytes): guests writing the disks they were admitted with can fill it; lower disks_max_bytes or give the state directory a larger filesystem",
+                self.disks_max_bytes, self.state_reserve_bytes
+            )
+        })
+    }
 }
 
 /// What slot `n` is: the uid and gid of its guest, of its proxy, its optional cap-front, and its vsock CID.
@@ -175,6 +189,16 @@ impl Config {
             cap_service_uid: None,
             limits,
         }
+    }
+
+    /// What a valid configuration still wants an operator to see: said by `--check-config`
+    /// (`warning: …`) and logged at every start. Nothing here stops a start.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if let Ok(total) = linux::statfs_total(&self.state_dir) {
+            warnings.extend(self.limits.over_filesystem(total));
+        }
+        warnings
     }
 
     /// Parses the file, then checks everything that can be checked without
@@ -429,6 +453,7 @@ impl Config {
             Ok(free) => report.push(format!("state filesystem: {free} bytes free")),
             Err(e) => problems.push(format!("state_dir: {e}")),
         }
+        report.extend(self.warnings().into_iter().map(|w| format!("warning: {w}")));
     }
 }
 
@@ -512,6 +537,25 @@ slots = 8
         assert_eq!(cfg.slot(3).proxy_uid, 910003);
         assert_eq!(cfg.slot(3).cid, 6);
         assert!(cfg.own_addresses.is_empty());
+    }
+
+    #[test]
+    fn limits_larger_than_the_state_filesystem_are_said() {
+        let gib = 1u64 << 30;
+        let lim = DEFAULT_LIMITS; // 100 GiB of disks, 10 GiB of reserve
+        assert_eq!(lim.over_filesystem(110 * gib), None, "the two fit exactly");
+        assert_eq!(lim.over_filesystem(500 * gib), None);
+        let said = lim.over_filesystem(60 * gib).expect("60 GiB holds neither");
+        assert!(said.contains("disks_max_bytes") && said.contains("state_reserve_bytes") && said.contains(&(60 * gib).to_string()), "{said}");
+        let lim = Limits { disks_max_bytes: u64::MAX, ..DEFAULT_LIMITS };
+        assert!(lim.over_filesystem(u64::MAX - 1).is_some(), "no overflow");
+        // The check itself, on a real directory: a filesystem holds less than 2^64 bytes.
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::for_tests(dir.path().to_path_buf(), dir.path().join("api.sock"), lim);
+        assert_eq!(cfg.warnings().len(), 1);
+        cfg.limits.disks_max_bytes = 1;
+        cfg.limits.state_reserve_bytes = 1;
+        assert!(cfg.warnings().is_empty());
     }
 
     #[test]

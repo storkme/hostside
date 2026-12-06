@@ -1,6 +1,6 @@
 # Contributing
 
-sandbox-broker is alpha and maintained by one person, so a review or a reply
+hostside is alpha and maintained by one person, so a review or a reply
 may be slow. Open an issue before a large change, so that the work is not
 wasted on a design that does not fit.
 

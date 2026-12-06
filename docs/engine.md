@@ -23,8 +23,8 @@ ADR-0004 (sudo and apt in the image) and ADR-0006 (detached commands).*
 |---|---|
 | engine | Firecracker v1.18.0, in a jail (the runner's; the spike's `06b-jailer-fg.sh` is the pattern) |
 | kernel | Firecracker's CI kernel **6.18.62** (`firecracker-ci/20261125-454a9e84e707-0/x86_64/vmlinux-6.18.62`, SHA-256 `a05918a0…066ddc`), with `overlayfs`, `tmpfs`, `ext4`, `vsock` and `devtmpfs` built in; fetched by `image/fetch-kernel.sh` into `~/.cache/sandbox-broker/kernel/` |
-| base image | `image/out/sandbox-base.ext4`: a 4 GiB ext4 file (sparse; 1.3 GiB on disk), built by `image/build.sh`, mounted by the guest **read-only** as `/dev/vda` |
-| agent | `sb-agent` (`crates/agent`), static musl, 890 KB stripped, at `/usr/local/bin/sb-agent`, started by the kernel as `init` |
+| base image | `image/out/sandbox-base.ext4`: a 4 GiB ext4 file (sparse; 1.5 GiB on disk), built by `image/build.sh`, mounted by the guest **read-only** as `/dev/vda` |
+| agent | `sb-agent` (`crates/agent`), static musl, about 1.1 MB stripped, at `/usr/local/bin/sb-agent`, started by the kernel as `init` |
 | workspace | a disk of the sandbox's own (`/dev/vdb`), ext4, made by the runner (blank) and formatted, checked and mounted by the agent at `/work` |
 | network | none: no device. The only way out is the bridge on the guest's loopback, over the vsock to the host's proxy |
 | machine | 1 vCPU, 1 GiB (the spike's figures; the runner's choice per sandbox) |
@@ -56,11 +56,13 @@ image/build.sh          # agent (musl) → docker build → docker export → mk
 | in the image | |
 |---|---|
 | base | `ubuntu:24.04` |
-| apt | `ca-certificates`, `curl`, `e2fsprogs`, `gcc`, `git`, `libc6-dev`, `python3`, `python3-pip`, `sudo`, `xz-utils` (no `build-essential`: `g++` and `make` are a guest's own install; `gcc` and `libc6-dev` are there because `rustc` links through `cc`) |
+| `/etc/hosts` | `127.0.0.1 localhost`, `127.0.1.1 sandbox` (the guest's own name, which the agent sets at boot) and `::1 localhost ip6-localhost ip6-loopback`, written into the exported tree by `image/build.sh` (docker mounts its own, empty, at run time, so the Dockerfile cannot make it) and checked in the built ext4 with `debugfs`; no resolver for any other name |
+| apt | `bc`, `ca-certificates`, `cmake`, `curl`, `e2fsprogs`, `g++`, `gcc`, `git`, `jq`, `less`, `libc6-dev`, `libssl-dev`, `make`, `pkg-config`, `python3`, `python3-dev`, `python3-pip`, `python3-venv` (so `python3 -m venv` has its `ensurepip`), `ripgrep` (`rg`), `sudo`, `time` (`/usr/bin/time`), `xz-utils` (`gcc` and `libc6-dev` are there because `rustc` links through `cc`; `make`, `g++`, `cmake` and `pkg-config` because a build with a native part asks for them and a guest with no network cannot add them, `python3-dev` for `Python.h` and `libssl-dev` as the one `-dev` library such builds most often link; no `build-essential`, and any other `-dev` library is a guest's own install) |
 | apt's network | `ubuntu.sources` rewritten to `https://archive.ubuntu.com/ubuntu/` and `https://security.ubuntu.com/ubuntu/` (the same hosts); `/etc/apt/apt.conf.d/90sandbox-proxy`: `Acquire::https::Proxy` and `Acquire::http::Proxy` = `http://127.0.0.1:1080`, so apt goes through the bridge even where the proxy variables are not passed (a root login shell, `sudo -i`, `su`; plain `sudo` keeps them for the sandbox user) |
 | git | `/etc/gitconfig`: `user.name = sandbox`, `user.email = sandbox@localhost`, `init.defaultBranch = main`, no credential helper |
-| Rust | rustup 1.29.0 (its installer binary from rustup's archive, SHA-256 checked before it runs and after), toolchain **1.94.0** (minimal), `RUSTUP_HOME=/usr/local/rustup`, `CARGO_HOME=/usr/local/cargo`, both world-readable |
-| Node | **24.22.3** LTS, the official tarball, SHA-256 checked twice, under `/usr/local/node`; npm's prefix `/usr/local` |
+| Rust | rustup 1.29.0 (its installer binary from rustup's archive, SHA-256 checked before it runs and after), toolchain **1.94.0** (the minimal profile and, of the same toolchain, the `rustfmt` and `clippy` components, so the two tools are in a guest with no network; the crates a project depends on, which `cargo clippy` has to build, still come from a registry, by the profile), `RUSTUP_HOME=/usr/local/rustup`, `CARGO_HOME=/usr/local/cargo`, both world-readable |
+| Node | **24.22.3** LTS, the official tarball, SHA-256 checked twice, under `/usr/local/node`; `node`, `npm`, `npx` and `corepack` (the tarball's own) linked into `/usr/local/bin`; npm's prefix `/usr/local`. `corepack` holds no package manager itself: it fetches the version a project names from the npm registry, so it works only under a profile that allows `registry.npmjs.org`. For `node-gyp` (npm's and pnpm's each bundle one): `~/.cache/node-gyp/24.22.3` of `sandbox` and of `root` holds `include`, a link to `/usr/local/node/include` (the tarball's headers), and `installVersion`, the number node-gyp asks of such a directory, so a native addon builds with no `--nodedir` and without the fetch from `nodejs.org` that is node-gyp's own way. A command with another `HOME` sets `npm_config_nodedir=/usr/local/node` in its `env` ([image/README.md](../image/README.md) says why it is not an npmrc setting) |
+| pnpm | **12.26.0**, preinstalled, so `pnpm` runs in a guest with no network (what it installs still comes from a registry, by the profile). A native executable: the registry's `pnpm` tarball (the wrapper) and `@pnpm/exe.linux-x64` tarball (the executable, glibc), each checked against a SHA-256 pinned in the Dockerfile before it is unpacked, under `/usr/local/lib/node_modules/pnpm` as `npm install -g` lays them out; `pnpm`, `pn`, `pnpx` and `pnx` linked into `/usr/local/bin`. **The image's pnpm is the pnpm that runs**, whatever version a project's `package.json` names in `packageManager`, and it says nothing of a difference: `pmOnFail: ignore` in pnpm's global config file, `~/.config/pnpm/config.yaml`, for `sandbox` and for `root`, each its own (a uid the image does not have, whose `HOME` is `/work`, has none). The reason: pnpm's own handling fetches the version named from the npm registry before it does anything, and where the profile does not reach the registry it tries for about a minute at every command, saying nothing meanwhile, even where the version named is the one installed (measured in a guest at deny-all, without the file: `pnpm --version` in a project naming exactly the installed version took 70 s, then warned and answered; offline in a docker container a `pnpm install` there failed after 65 s; with the file each answers at once). `pnpm_config_manage_package_manager_versions=false` does not help there: it stops the try for another version only, not for the version installed. To run the version the project names: `pnpm_config_pm_on_fail=download` in the command's `env` (it overrides the file; pnpm then fetches and runs that version: checked with a network; `download` is the name pnpm's documentation gives its own behaviour, and this pnpm does not check the word: any value other than `ignore`, `warn` or `error` gives that behaviour), or `corepack pnpm …`; either needs a profile that allows `registry.npmjs.org`. With the file as it is, `pnpm --version` opens no socket |
 | user | `sandbox`, uid 1000, gid 1000, home `/home/sandbox`; `/etc/sudoers.d/sandbox`: `NOPASSWD: ALL`, `secure_path` with rustup's shims, `env_keep` of the proxy variables and `RUSTUP_HOME` |
 | pip | `/etc/pip.conf`: `break-system-packages = true` (PEP 668) |
 | capability Git helper | `git-remote-cap`: a Git remote helper for `cap::github/<owner>/<repo>` (also accepts `github/<owner>/<repo>`, and one trailing `.git`), using `SB_CAP_SOCK`. It supports `list`, `fetch` and `push`, so `git clone`, `git clone --depth <n>`, `git fetch`, `git pull` and `git push` work; of Git's options it honours `depth` alone. A fetch goes through the `git.fetch` capability and a push through `git.push`, never one for the other. A fetched pack is read as a stream, whatever its size; a push body over **16 MiB** is refused. Protocol v0 and SHA-1 repositories only ([cap.md](cap.md), *Git*) |
@@ -140,7 +142,10 @@ As PID 1, with no systemd, in order (each step timed on the console):
    `/dev/stderr`), `/dev/pts`,
    `/dev/shm`, `/dev/mqueue`, `/run` (tmpfs, 64 MiB); `/tmp` stays on the
    overlay, so it lasts with the workspace and is bounded by its size. `lo`
-   is brought up by ioctl. No cgroupfs is mounted. When `sb.bundle` is set,
+   is brought up by ioctl. The hostname is set to `sandbox`, the same in
+   every guest (`sethostname`; the image's `/etc/hosts` has the name, so
+   `sudo` resolves its host; a failure is logged and the boot goes on with
+   the kernel's `(none)`). No cgroupfs is mounted. When `sb.bundle` is set,
    its device is mounted read-only at `/opt/bundle`, first as ext4 and then
    as squashfs if ext4 fails.
 6. The bridge, the capability listener, the reaper, the optional boot daemon,
@@ -255,7 +260,11 @@ the guest's `ready`, so the journal says which image a guest is of.
   `SB_WORK=/work`, and, when `sb.cap` is set, `SB_CAP_SOCK=/run/sb/cap.sock`;
   with a bridge, `HTTP_PROXY`/`http_proxy`/`HTTPS_PROXY`/`https_proxy`
   = `http://127.0.0.1:1080`, `ALL_PROXY`/`all_proxy` = `socks5h://127.0.0.1:1080`,
-  `NO_PROXY`/`no_proxy` = `localhost,127.0.0.1,::1`, `GIT_TERMINAL_PROMPT=0`,
+  `NO_PROXY`/`no_proxy` = `localhost,127.0.0.1,::1,sandbox,127.0.1.1` (loopback's
+  names and the guest's own, bridge or none: a guest has no network device, so
+  what skips the proxy reaches loopback only; curl, Go and Python match an
+  entry as a suffix too, so a name ending `.sandbox` is treated as the guest's
+  own and never reaches the proxy), `GIT_TERMINAL_PROMPT=0`,
   `GIT_LFS_SKIP_SMUDGE=1`. The image's `/etc/gitconfig` gives a commit its
   identity (`sandbox <sandbox@localhost>`), `main` as the first branch and
   no credential helper (a clone never waits on a terminal,
@@ -328,7 +337,8 @@ and `chown` of the move is relative to a descriptor, so a symlink the
 sandbox's own code puts in the way between one step and the next is
 refused, never walked. A file or a symlink in a directory's place is
 replaced (the link itself: `rename` and `unlinkat` follow nothing); a
-directory where the upload has a file is `io_error`.
+directory where the upload has a file is `not_under_work` (the move's `EISDIR` or
+`ENOTEMPTY`).
 
 The `message` of an `error` names the cause in closed words (an I/O kind,
 never a path of the tar's or the workspace's) and is cut at **256 bytes**.
@@ -375,7 +385,9 @@ may say the cause, never content. The log on the console says the code.
 | `no_such_file` | nothing at the path (or a path through a file) |
 | `not_a_file` | a directory, a device, a fifo: not a regular file |
 | `symlink` | a symlink on the way to a file |
-| `io_error` | a write, a mount of the staging tree, a move: the message says which |
+| `bad_request` also | an entry whose name the filesystem cannot hold (`ENAMETOOLONG`): the upload's own doing, so not a fault |
+| `not_under_work` also | an entry's path with something in its way (`ELOOP`, `ENOTDIR`, `EISDIR`, `ENOTEMPTY`, `EEXIST`) |
+| `io_error` | a write, a mount of the staging tree, a move that is the workspace's fault, not the upload's: the message says which |
 | `disk_full` | the workspace had no room for the tar (`ENOSPC`, `EDQUOT`); a command that fills the disk prints the guest's own error |
 | `spawn` | fork or a pipe failed |
 | `work_unavailable` | files asked of a guest with no workspace, or a read-only one; a detached exec, or a `cmd_forget`, without a `rw` workspace |
@@ -452,7 +464,9 @@ an exit is never seen before its output, whole or not at all: a log the
 `fsync` cannot put on the disk whole gets no exit file (the console says so;
 the command is finished in this boot's table, and `lost` at the next boot).
 A command whose output outlives it (a background child holding its pipe) is finished
-only when the pipe closes: `running` means no exit yet. Its body:
+only when the pipe closes: `running` means no exit yet (the broker's `timeout_ms` ends such
+a command, and the broker's record of it then says `timed_out`, with the main process's own
+exit code: `SPEC.md`, *A command object*). Its body:
 `{"exit_code":n,"code":n}`, `{"exit_code":128+signo,"signal":"…"}`,
 `{"exit_code":null,"error":"spawn","message":"…"}` or (below)
 `{"exit_code":null,"lost":true}`, each with `"ended_ms"` (the guest's wall
@@ -576,10 +590,29 @@ a tool takes from `HTTPS_PROXY` or `ALL_PROXY`:
   that does not forward).
 - **HTTP `CONNECT`** (RFC 9110): the request head is read to its end and
   **dropped** (the host's proxy never sees an HTTP byte); `host:port` or
-  `[v6]:port`; success is `200 Connection Established`, a proxy's refusal
-  `502 Bad Gateway`; any other method is **`405`** and the connection
+  `[v6]:port`; success is `200 Connection Established`; a connection the
+  host's proxy did not make is a status by the proxy's reply code (the
+  table below); any other method is **`405`** and the connection
   ends (plain HTTP is not served: Q-23 stands, and `apt`'s `http://`
   sources are refused here, as the proof shows).
+
+What an HTTP client is told when the host's proxy did not make the
+connection, so that a tool can tell "not allowed now" from "the proxy
+fails" (curl says `CONNECT tunnel failed, response 403`). `Content-Type:
+text/plain`, the body's `Content-Length`, `Connection: close`; the body is
+the one line, and says no more than the status: no name, no address, no
+list, no profile's name. The `403` line ends with a remedy, and a
+conditional one, since reply `02` does not say which of its causes it was:
+if the profile is deny-all or its window has closed, whoever runs the
+sandbox can open one (no profile changes a refused port, a bad name or the
+address rule). A SOCKS5 client gets the reply code itself, as before.
+
+| the proxy's reply | its refusal words ([runner.md](runner.md), *Refusal words*) | status | body |
+|---|---|---|---|
+| `02` | `not_allowed`, `bad_name`, `port`, `address_rule`, `policy_changed` | `403 Forbidden` | `sandbox: the sandbox's network profile does not allow this connection now; if the profile is deny-all or its window has closed, whoever runs the sandbox can open one for it` |
+| `04` | `no_answer`, `lookup_timeout`, `unreachable`, `handshake_timeout` | `504 Gateway Timeout` | `sandbox: the host could not be reached` |
+| `05` | `refused` | `502 Bad Gateway` | `sandbox: the host refused the connection` |
+| any other (`01`: the proxy itself not reached, or its answer not SOCKS5's) | | `502 Bad Gateway` | `sandbox: the proxy could not make the connection` |
 
 Every connection is then forwarded **by name**: a new vsock connection to
 (`sb.cid`, `sb.proxy`), a SOCKS5 `CONNECT` with the name as the tool gave
@@ -626,6 +659,51 @@ The bridge logs counts and the proxy's reply codes, never a name.
 - `files_put` from `/v1`'s upload: the broker sends the tar **as it
   checked it** (`tar.gz` as uploaded, or unpacked); the agent's caps are
   above the broker's.
+- **The agent's frames are a guest's word.** Root in a guest can stop the agent or speak as it
+  (it can `ptrace` it), so the broker reads what it sends as it reads a client's. A frame is at
+  most `FRAME_MAX` (1 MiB) and nothing is kept that grows with how many are sent. An `error`'s
+  `code` and `message` are cut to 64 and 256 bytes where they are read, control, bidirectional,
+  zero-width and line-separating characters blanked; an answer repeats a `code` only if it is
+  shaped like a protocol word (lower-case letters, digits, `_`, at most 48 bytes), else
+  `other`. An `exit`'s `signal` is kept only if it is a signal's name the broker has
+  (`SIGKILL`, ...) or the agent's own `SIGUNKNOWN` (what it says of every signal it has no
+  name for: `SIGBUS`, `SIGUSR1`, `SIGXCPU`, ...; a client sees `signal: "SIGUNKNOWN"` and
+  `exit_code: null`, the broker having no number for it); its code, flags and a `lost` are the guest's own account of its own command
+  and are believed (a forged exit code is the guest saying what its command did). What is
+  answered at once (the `ready` after an open, a `started`, an `attached`, a `file`, a kill's
+  `ok`) must come within 15 s (`ready`) or 30 s (`ANSWER_TIMEOUT`), and an upload as a
+  whole (transfer and unpack together: its data frames sent and its `ok`, which follows the unpacking of up to 1 GiB) within
+  10 minutes (`UPLOAD_TIMEOUT`: a guest that stops reading is held no longer than one that stops
+  answering), else the call is `broker_upstream` (502). A `started` that does not come after an `exec` was sent
+  is not "nothing ran": the guest may have started it. A command the agent keeps (every
+  one while the workspace is `rw`) is then not forgotten: its row stays, it is watched and
+  its timeout armed as any other, the audit outcome is `unknown`, and the broker asks the
+  agent, best effort, to SIGKILL it; `GET commands` shows it `running` until the watcher
+  hears its end (`finished` by `SIGKILL`) or the guest's end (`lost`). Once a SIGKILL for a
+  command has gone to the agent (its timeout's or its owner's own, answered or not), the broker
+  asks for the command's end itself (`wait`, on a connection of its own, so it does not depend
+  on where the watcher is between its askings): an end said within 10 s of the asking is
+  recorded as it is, and an agent that does not say it, or cannot be asked, has the row
+  written `lost`; a kill that could not be sent leaves the row alone. The watcher's wait (a task and a connection) is held only while the
+  command's row says `running`: it ends when any hand writes the command's end, when a frame
+  that is not the wait's `exit` arrives, or with the sandbox; one that breaks is asked again
+  after 2 s, then twice as long each time, up to a minute. A sandbox has at most eight
+  watchers (the agent's `DETACHED_MAX`, counted by the broker itself, which at eight answers
+  as the agent's `too_many` does without asking it), so what a guest can hold open this way is
+  eight tasks and connections, however many commands its owner starts. Every frame the broker
+  sends has 30 s to be taken (`ANSWER_TIMEOUT`): a guest that
+  stops reading holds a call no longer than one that stops answering. A tunnel's frames are the
+  one exception, because a reader in the guest may honestly pause: while the stream's client is
+  there, a frame waits for the guest, and the broker reads the client on, holding up to 1 MiB
+  of its bytes in all (that frame included), so as to see the client go. Once the client has closed or hung up, or has more
+  than that waiting (it is then read no more), a frame has the stream's linger (30 s). A plain exec has no
+  id to keep and ends with the dropped connection; what streams has the bound of its kind (a command's own timeout, the stream's cap,
+  the client hanging up). No frame names a sandbox or a command other than the connection's own:
+  the broker holds both, and a frame's content never addresses another.
+- The staging tree an upload is unpacked into is the guest's own filesystem, which a guest's
+  root can change under the agent: a refusal of an upload that the agent calls the upload's
+  own doing (`bad_request`, `not_under_work` for a name too long or something in the way) is
+  not proof about the upload's bytes, only that the unpacking met that errno.
 - The console (`serial`) is the host's to keep: it holds the agent's
   lines and the kernel's, and nothing of a sandbox's content.
 
@@ -664,14 +742,17 @@ may ask over this socket, and how, is that document's.
   command's life.~~ *2026-11-29: in step 2, see Detached commands.*
 - Memory snapshots and the clock at a restore (the owner: "snapshots optional"):
   a fresh boot has the hypervisor's clock, within 0.3 s in the trials.
-- The cgroup filesystem, a hostname (`sudo` says "unable to resolve host
-  (none)", harmless), a root command's caches (`sudo cargo` would write to
+- The cgroup filesystem, a root command's caches (`sudo cargo` would write to
   the image's read-only `CARGO_HOME`: the sandbox user's caches are right).
 - `GET_MAX` and `PUT_MAX` are the agent's own; the broker's caps govern.
 - Overlay drift: once a sandbox has run apt, its dpkg database
   (`/var/lib/dpkg/status`) and any package it upgraded live in the
   workspace's overlay upper layer, so a patched base image does not fully
-  reach that sandbox.
+  reach that sandbox. The same goes for any file of the image a guest wrote:
+  a workspace whose guest edited `/etc/hosts` under an image from before the
+  hostname keeps its copy, without the `sandbox` line, and on this image
+  `sudo` there says "unable to resolve host sandbox" (and still works) until
+  the line is added.
 
 ## The proof
 

@@ -101,6 +101,9 @@ async fn serve(cfg: Config) {
     rt.reconcile();
     let router = api::router(rt.clone());
     tracing::info!(version = sb_runner::runtime::VERSION, state_dir = %cfg.state_dir.display(), "sb-runner starts");
+    for warning in cfg.warnings() {
+        tracing::warn!("{warning}");
+    }
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("SIGTERM can be caught");
     let mut int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).expect("SIGINT can be caught");
     let server = axum::serve(listener, router);

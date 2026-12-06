@@ -29,7 +29,7 @@ use hyper_util::rt::TokioIo;
 use rusqlite::params;
 use serde_json::{json, Value};
 use std::sync::Arc;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 /// The control socket's router. Mounted on the control listener alone; an
 /// agent's socket keeps `api::handle` and answers `/control/v1/*` with its
@@ -47,8 +47,14 @@ async fn handle(State(app): State<Arc<App>>, method: Method, uri: Uri, body: Bod
         .collect();
     let res = match (method, segs.as_slice()) {
         (Method::GET, ["control", "v1", "sandboxes"]) => list(&app).await,
-        (Method::POST, ["control", "v1", "sandboxes", name, "revoke"]) => revoke(&app, name, body).await,
-        (Method::POST, ["control", "v1", "sandboxes", name, "stop"]) => stop(&app, name, body).await,
+        (Method::POST, ["control", "v1", "sandboxes", name, "revoke"]) => {
+            let (app, name) = (app.clone(), name.to_string());
+            to_its_end(async move { revoke(&app, &name, body).await }).await
+        }
+        (Method::POST, ["control", "v1", "sandboxes", name, "stop"]) => {
+            let (app, name) = (app.clone(), name.to_string());
+            to_its_end(async move { stop(&app, &name, body).await }).await
+        }
         _ => Err(BrokerError::new(
             StatusCode::NOT_FOUND,
             "broker_not_found",
@@ -59,6 +65,19 @@ async fn handle(State(app): State<Arc<App>>, method: Method, uri: Uri, body: Bod
         Ok(r) => r,
         Err(e) => e.into_response(),
     }
+}
+
+/// A call that changes something runs in a task of its own, which the
+/// connection only awaits (as `api::handle` has it): an operator's client that
+/// gives up leaves a revoke or a stop to finish and be recorded, never cut
+/// between the runner's swap and the row that records it.
+async fn to_its_end(
+    call: impl std::future::Future<Output = Result<Response, BrokerError>> + Send + 'static,
+) -> Result<Response, BrokerError> {
+    tokio::spawn(call).await.unwrap_or_else(|e| {
+        error!(error = %e, "a control call's task failed");
+        Err(BrokerError::internal())
+    })
 }
 
 /// The fleet, over all agents, newest first: the table, nothing of the
@@ -97,7 +116,10 @@ async fn revoke(app: &Arc<App>, name: &str, body: Body) -> Result<Response, Brok
     no_fields(body).await?;
     let row = row_by_name(app, name)?;
     // A call on this sandbox (a resume, a stop, the sweep's own) may be
-    // mid-way: take its turn, then act on the row as it then stands.
+    // mid-way: take its turn, then act on the row as it then stands. The
+    // turn is never held across an exchange whose pace the guest sets
+    // (`App::lock`), so this waits for the broker's and the runner's own
+    // bounded steps alone.
     let _held = app.lock(row.id).await;
     let row = app.row(row.id)?;
     match row.status.as_str() {
@@ -291,9 +313,7 @@ async fn stop(app: &Arc<App>, name: &str, body: Body) -> Result<Response, Broker
 /// The body a Part A call takes: empty, or `{}` — nothing else, so a field
 /// a later Part adds cannot pass quietly for an old client's no-op.
 async fn no_fields(body: Body) -> Result<(), BrokerError> {
-    let b = axum::body::to_bytes(body, 4096)
-        .await
-        .map_err(|_| BrokerError::too_large("a control call's body is empty or {}"))?;
+    let b = crate::api::body_bytes(body, 4096, "a control call's body is empty or {}").await?;
     if b.is_empty() {
         return Ok(());
     }

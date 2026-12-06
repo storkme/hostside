@@ -52,7 +52,7 @@ document.
 |---|---|---|
 | the gateway, of a caller on `front.sock` | nothing but its uid | the kernel reports it (`SO_PEERCRED`); the runner gave each slot a uid of its own and registered it before the front started |
 | the gateway, of the runner | which slot is whose, and each slot's grants | `register.sock` admits the runner's uid alone |
-| a tool, of the gateway | the `Capability-*` headers | the tool's socket admits the gateway's uid alone, a guest's own `Capability-*` headers are stripped by its front, and one that reaches the gateway is refused |
+| a tool, of the gateway | the `Capability-*` headers | the tool's socket admits the gateway's uid alone, a guest's own headers with `capability` anywhere in the name (any case, any separator: `Capability-Agent`, `Capability.Agent`, `Capability2-Agent`, `X-Capability-Agent`) are stripped by its front, one named `Capability-…` or `Capability_…` that reaches the gateway is refused, and a tool is sent none with the word in its name |
 | an upstream, of the gateway | the credential | only the gateway holds it; a caller's own `Authorization` never goes on |
 | a guest, of anything | nothing it need act on | it asks, and is answered or refused |
 
@@ -246,7 +246,7 @@ string, so this link opens it filled in for the example menu
 ([deploy/sb-cap.toml](../deploy/sb-cap.toml): `git.fetch`, `git.push`
 and `github.pr`):
 
-<https://github.com/settings/apps/new?name=sb-cap&description=Tokens%20for%20the%20sandbox-broker%20capability%20gateway&url=https://github.com/storkme/sandbox-broker&public=false&webhook_active=false&contents=write&pull_requests=write>
+<https://github.com/settings/apps/new?name=sb-cap&description=Tokens%20for%20the%20hostside%20capability%20gateway&url=https://github.com/storkme/hostside&public=false&webhook_active=false&contents=write&pull_requests=write>
 
 For an organization's App the path is
 `https://github.com/organizations/<org>/settings/apps/new`, with the
@@ -377,7 +377,10 @@ next is looked at:
    holds.)
 2. **No claim to be the gateway.** A header named `Capability-…`, in any
    case and with `_` for `-`, is refused: `500` from a guest's front
-   (which should have stripped it), `400` from a host agent.
+   (which should have stripped it), `400` from a host agent. Any other header
+   with `capability` in its name (`Capability.Agent`, `Capability2-Agent`,
+   `X-Capability-Agent`) is not a claim the gateway refuses: the front strips
+   it, and for a tool the gateway does too (*Writing a tool*, step 2).
 3. **The path**, in one plain form: `/` and whole segments of the bytes a
    URI leaves unreserved or uses as sub-delimiters. So **no `%`** (nothing
    is percent-encoded, and so nothing can be encoded twice), no `\`, no
@@ -396,13 +399,13 @@ next is looked at:
 6. **In flight, and this minute** (below).
 7. **The body**, where it is read whole (*Bodies and answers*). A push is
    judged here, ref by ref, and a route's body against its body rules.
-8. **Today's count.** (A pull request whose head branch the gateway
-   already knows, and which is not the caller's, is refused just before
-   it: nobody is asked, so nothing is spent.)
+8. **Today's count.**
 9. **Whose pull request**, for a route under the ownership rule: the
    gateway asks GitHub for the pull request's head branch, unless it has
    in the last hour, and judges it against the caller's own prefix
-   (*Pull requests of one's own*).
+   (*Pull requests of one's own*). A read judged on a head branch the
+   gateway remembers is judged here too, after the day's count, though
+   nobody is asked.
 10. Only then what is behind the capability, with the gateway's
     credential where it has one.
 
@@ -410,7 +413,12 @@ Everything up to step 9 touches no network: a refusal costs an upstream
 nothing, and no token is minted for a call that is refused. Step 9 is the
 one question the gateway asks of an upstream on its own account, which is
 why it comes after the day's count: a call that makes the gateway speak
-to GitHub is a counted call, whether it is then sent on or not.
+to GitHub is a counted call, whether it is then sent on or not. A read
+refused on what is remembered is counted as well. If it cost nothing, the
+day's count (which `GET /_grants` shows) would tell a pull request of the
+repository's own, made from another branch, from a fork's or a number
+that names nothing, and which of those it was is not the caller's to
+learn.
 
 `GET /_grants` answers what the caller holds, and is not counted. An
 `http_route` shows its `methods`, `path`, `headers` and `query`, and each
@@ -434,7 +442,19 @@ policy in force.
 Every refusal the gateway makes itself carries `Capability-Refusal:
 <word>` and the body `{"error":"<word>","message":"…"}`. A tool's own
 `Capability-*` response headers are stripped, so a caller can tell the
-gateway's no from a tool's answer.
+gateway's no from a tool's answer. A guest's own front can answer for itself
+with a `502`, `503` or `504` in plain text and no `Capability-Refusal` (the
+gateway could not be reached, an answer framed only by the connection's end,
+a revoked tunnel); that is a failure of the path, never a refusal, and the
+gateway's own refusals (an HTTP/1.0 request's `400`, a body over the limit's
+`413`) reach the guest as the gateway made them. The one refusal the front makes
+in the gateway's own words is a guest's request cut short of its
+`Content-Length`: `400` `bad_request`, `Capability-Refusal: bad_request`, "the
+request body did not arrive whole". It is said of any failure of the guest's
+request body (a body cut short, or a chunked body that is not well formed): the
+same sentence the gateway uses for a push's body that failed. It is not said
+for a body streamed to a backend tool that fails there, which is the tool's
+own answer.
 
 | word | status | |
 |---|---|---|
@@ -475,15 +495,27 @@ two lists together. (`budget` is the broker's too; nothing says it yet.)
 - **The gateway writes the framing a tool sees**: one `Content-Length`,
   its own. A caller's `Content-Length` and `Transfer-Encoding` go no
   further.
-- **An answer must be framed**: a `Content-Length` or chunked, HTTP/1.1.
+- **An answer must be framed**: a `Content-Length`, or a
+  `Transfer-Encoding` that is the one coding `chunked`, HTTP/1.1.
   One that would end with its connection is refused (`upstream_error`),
-  because one cut short would read as whole. Nothing is ever upgraded.
+  because one cut short would read as whole. That includes every other
+  `Transfer-Encoding` (`chunked, x`, `gzip, chunked`, the header twice),
+  with a `Content-Length` or without: an HTTP client reads such a body
+  to the connection's end. Nothing is ever upgraded.
 - **An answer is cut** at `response_max_bytes`, when its grant goes, and
   300 s after the request began, whether or not its caller is still reading
   it: a caller that stops reading is cut by the connection's end, not by the
   next byte it asks for. The wait for an answer's head (and for a second one
   after a `401`) is inside those 300 s. A cut breaks the connection: the
   caller sees a broken response, never a short one that looks finished.
+- **`response_max_bytes` is the answer's size, head and body.** The
+  headers that go back to the caller are counted first, by the bytes of
+  their names and values, and the body has what is left. A head over the
+  limit by itself, or a `Content-Length` over what is left, is refused
+  before a byte of it is passed on (`too_large`, `502`); a body that does
+  not say its length is cut where the room ends. So a capability whose
+  upstream sends a few KiB of headers (GitHub's API does) needs a limit
+  with room for them. The audit's `resp_bytes` is the body's alone.
 
 ## Limits
 
@@ -499,14 +531,24 @@ it refused spends nothing of it, so one sandbox's refused requests cannot
 use up what its agent's other sandboxes share. The count is taken just
 before the gateway reaches out, so a call whose tool or upstream then
 failed (or could not be reached, or whose token could not be minted) has
-spent a unit. So has a call that the ownership rule refused after asking:
-GitHub was asked on its account, and a guest must not be able to spend
-GitHub's quota for nothing but its own minute's rate. One counted call is
-at most four requests to GitHub (the question and the call, each made
-once more after a `401`), which is why a capability with the ownership
-rule must have `per_minute` in its ceiling: without it a day's count
-could go in one burst against a quota that every agent of the
-installation shares. An agent on
+spent a unit. A caller that hangs up while the count is being taken has
+spent none: nothing was sent, and the unit is given back, unless the
+store cannot take the giving back just then (its queue is full, or the
+database refuses the write), in which case the unit stays spent and an
+error line says so (`a unit of a day's count ... was not given back`). A call that the
+ownership rule refused has spent a unit, whether GitHub was asked or the
+head branch was remembered: where GitHub was asked it was on the call's
+account, and a guest must not be able to spend GitHub's quota for nothing
+but its own minute's rate; where it was not, a refusal that cost nothing
+would tell the caller which kind of pull request it was (*A call*). One
+counted call is at most four requests to GitHub (the question and the
+call, each made once more after a `401`), which is why a capability with
+the ownership rule must have `per_minute` in its ceiling: without it one
+sandbox could spend a day's count in one burst against a quota that every
+agent of the installation shares. **With it, an agent still can, across
+sandboxes**: `per_minute` and `concurrent` are counted per sandbox, so
+each sandbox an agent makes has a minute and an in-flight count of its
+own, and only `per_day` is the agent's (*Known weaknesses*). An agent on
 the host is counted as `host:<name>`: it is another namespace than the
 broker's agents, and may share a name with one.
 
@@ -741,10 +783,20 @@ for a pull request whose head is not a branch under the grant's prefix
    forgets all of it, and so does `SIGHUP`.
 
 A **read** of a pull request whose remembered head is not the caller's
-is refused before the day's count: nobody was asked, so nothing is
-spent. A write for such a pull request asks anyway, and so it is a
-counted call, as any call that makes the gateway speak to GitHub is: a
-refused write spends a unit of the day where a refused read does not.
+is refused with nobody asked, and **spends a unit of the day all the
+same**, as a read that had to ask does and as a refused write does (a
+write for such a pull request asks anyway). Every call that names a pull
+request and passes the steps before the ownership rule costs one unit,
+admitted or refused, asked or remembered. Were the remembered refusal
+free, a caller could read the difference in `used_today` and sort a
+repository's numbers into "a pull request of this repository, from
+another branch" and "a fork's, a plain issue, or nothing", and see
+whether another grant had asked about a number in the last hour. With
+the day used up, every one of them is refused `quota` and told nothing
+of the pull request. **What still differs is the time a refusal takes**:
+one made on what is remembered asks nobody and comes back sooner than
+one that waited for GitHub. A caller that times its refusals can still
+tell the two; nothing here hides that.
 
 The question is part of its call and no call of its own. It has no row in
 the audit and no count; it is inside the call's 300 seconds; a revoke ends
@@ -835,9 +887,11 @@ commented out, for the operator who wants it.
 
 The lists take `per_page` and `page` and no other query. Each operation
 is its own capability with its own limits, so a sandbox can hold the
-reads without the writes. With the head key on `github.pr`, "a pull
-request of one's own" and "a pull request the agent opened" are the same
-set. **Deleting one's branches** needs nothing new: `allow_delete = true`
+reads without the writes. With the head key on `github.pr`, every pull
+request the agent opens is one of its own. The two sets are not the
+same: "its own" is by the head branch, so a pull request a person opens
+from a branch under the prefix is the agent's own too (`A-19`, above).
+**Deleting one's branches** needs nothing new: `allow_delete = true`
 on the `git_push`, and deleting the head branch of an open pull request
 closes it. **Merging is not here**, and cannot be: it needs
 `contents = "write"` on a route.
@@ -888,7 +942,9 @@ one the live proof runs.
    `X-Forwarded-*`, `Proxy-*`, `Expect`, every hop-by-hop header, every
    method override (`X-HTTP-Method-Override` and its kin), every header
    some servers reroute a request by (`X-Original-URL`, `X-Rewrite-URL`,
-   `X-Host`, `Via`, …) and every `Capability-*`; and the body, with a
+   `X-Host`, `Via`, …) and every header with `capability` in its name, in any
+   position, any case and with any separator (`Capability-*` and also
+   `Capability.Agent`, `Capability2-Agent`, `X-Capability-Agent`); and the body, with a
    `Content-Length`. A path reaches a tool as it was judged: a `;` in a
    segment is a byte like any other, so a tool must not read path
    parameters to mean something the prefix did not admit.
@@ -1148,17 +1204,54 @@ grant, and nothing for one that did not; `granted` or `refused:<word>`; how a gr
 ended (`ok`, `revoked`, `timeout`, `too_large`, `error`); the status; the
 time; the sizes. The method is kept by name when it is one of the six a
 menu may list, and as `(other)` otherwise; every column is bounded, so no
-row is the caller's to fill. **A call the gateway set out to send is kept
-however it ends**: one whose caller hung up before an answer came is a
-`granted` row with `end = "error"` and status `0`, and is counted in the
-session's counters, since the tool or upstream may have acted on it. The question the ownership rule asks of GitHub
+row is the caller's to fill.
+
+**`granted` is a call whose answer the gateway began to pass on** (or
+whose caller hung up before one came), and `end` says how that answer
+ended. **A call that was sent and then refused before any of its answer
+was passed on is a `refused:<word>` row with `end = "refused"`**, not a
+`granted` one: `refused:upstream_timeout` (no head within the upstream's
+`timeout_secs`, or within the call's 300 s), `refused:revoked` (the grant
+went while the head was awaited), `refused:upstream_error` (the
+connection failed after the request left, or the answer was not framed)
+and `refused:too_large` with status `502` (the answer said it was over
+`response_max_bytes`). The tool or upstream may have carried such a call
+out. So on a capability that writes, read those four as "may have
+happened", not as "did not"; the row does not say which. (The same words
+are also written for a call that never left: an upstream that could not
+be connected to, or a token that could not be minted, is
+`refused:upstream_error` too; and a grant that went while the call's
+body was still being read is `refused:revoked` with nothing sent and no
+unit of the day spent.)
+
+**A call the gateway set out to send is kept however it ends**: every
+call that took a unit of its day is a row. One whose caller hung up
+before an answer came is a `granted` row with `end = "error"` and status
+`0`, and is counted in the session's counters, since the tool or
+upstream may have acted on it. One in flight when the gateway is
+stopped is a row too: `SIGTERM` ends the calls first and exits only when
+their rows are written (it does not wait more than five seconds for a
+blocking thread, such as a lookup the resolver never answers, before it
+writes them) (the same `granted` row with `end = "error"`, or
+`refused:upstream_error` where the call's connection to its upstream was
+what ended first). (A gateway that is killed, or whose host goes down, writes
+nothing for the calls it had in flight: their day's units are spent and
+no row says so.) The question the ownership rule asks of GitHub
 is part of its call and has no row of its own: a call it ends is that call's row, `refused:scope`. **Never a query, a header or a byte of a body.** (A Git
 call refused before its repository was judged keeps the path as it was
-asked, `/owner/repo/info/refs`, not the normalised `owner/repo`.) A
-refusal's row is kept only while its caller is under 120 a minute: a
-caller hammering at a limit costs a counter, not disk. `sb-cap audit
+asked, `/owner/repo/info/refs`, not the normalised `owner/repo`.)
+
+**A refusal made before the day's count is kept only while its caller is
+under 120 such rows a minute**: a caller hammering at a limit costs a
+counter, not disk. That limit never drops the row of a call that took
+its day's unit, refused or not: there are no more of those in a day than
+`per_day`. **A row that should have been kept and was not** (more than
+8192 rows waiting to be written, or the database refusing the write) is
+an error in the log, `audit rows were not kept`, with a closed `reason`
+(`queue_full`, `write_failed`) and how many, at most one line every ten
+seconds; there is no metric for it yet. `sb-cap audit
 --config PATH [--agent A] [--sandbox S] [--hours N] [--limit N]` prints
-them, control characters escaped.
+the rows, control characters escaped.
 
 **Metrics** (`metrics_listen`): `sb_cap_requests_total{agent,capability,
 outcome}`, `sb_cap_refusals_total{agent,word}`,
@@ -1257,7 +1350,7 @@ not its name, its address or its answer (`G-9`).
     one capability with one narrowed: the second refused though the
     first was sent on**, with nothing more asked; a grant that would
     widen the prefix refused; the day counting a question that refused,
-    and not a refusal on what is already known; a `401` to the question;
+    and a refusal on what is already known the same; a `401` to the question;
     answers that are not a yes (a `500`, a redirect, which is not
     followed, a `200` that is not JSON or whose repository ids are
     missing or not numbers, one over the bound, none in time); a revoke
@@ -1271,8 +1364,9 @@ not its name, its address or its answer (`G-9`).
   shallow clone and deepening (its `shallow` file byte for byte what Git's
   own transport writes), incremental fetch, tags, an empty repository, a
   response cut short moving no ref, a 20 MiB clone as a stream.
-- **`scripts/kvm_proof.sh`**, under Firecracker (136 of 136, the last 32 of them
-  *A model API behind the gateway*, above; 143 with the optional real CLI): everything
+- **`scripts/kvm_proof.sh`**, under Firecracker (every check passing; on 2026-12-05 that was
+  136 of 136, the last 32 of them *A model API behind the gateway*, above, and 143 with the
+  optional real CLI; the count grows with the proof, and a run's `Summary:` line has it): everything
   from a real guest, through the vsock, the front, the gateway and a
   stand-in code host (`scripts/mock_github.py`, which verifies each
   assertion's signature). For tools: a guest's `curl` to `$SB_CAP_SOCK`
@@ -1530,7 +1624,12 @@ GitHub forms it, `https://github.com/<owner>/<repo>/pull/<n>`, though the stand-
 page, `state`, `draft`, `title`, `body`, `head` and `base` with `ref`, `sha` and `repo`,
 `user`), though not all its fields. The held stack
 holds no lock and its container has no name, so a proof run (`flock /tmp/sb-proof.lock`)
-runs beside it: a stock run was seen to pass 136 of 136 with a guest running in the held stack.
+runs beside it: a stock run was seen to pass every check with a guest running in the held stack
+(136 of 136 on 2026-12-05, 157 of 157 on 2026-12-06). Each stack has a runner of its own, which
+counts its guests' vsock CIDs from 3 by itself (`docs/runner.md`, *State, and the jail*), so guests of
+two stacks have the same CIDs. A guest's vsock is a Unix socket in its own jail (`uds_path`), and
+that was seen to do no harm: in the second of those runs the held
+stack's guest and the proof's guests were each at CID 3, at the same time.
 
 #### Bigger sandboxes in the held stack
 
@@ -1545,6 +1644,13 @@ defaults stay 512 MB and 1024 MB. What the runner needs to follow is written whe
 |---|---|
 | `SB_HOLD_MEM_MB_MAX` | `mem_mib_max` = it, if over 2048 (the default); `mem_budget_mib` = 2 x (it + 128 vmm + 64 proxy + 32 cap front), if over 3072 (the stack's value), because `dev` runs two guests at once |
 | `SB_HOLD_DISK_MB_MAX` | `disk_mib_max` = it, if over 16384 (the default); `disks_max_bytes` = (4 x it + 10240 MiB), if over the 100 GiB default, because `dev` keeps four sandboxes |
+
+`SB_HOLD_RUNNING_MAX` (2 to 4: the runner here has four slots) and `SB_HOLD_KEPT_MAX` (2 to 16) set how many of `dev`'s
+sandboxes run at once (its group's `max_running`) and how many it keeps as persistent workspaces, stopped or running
+(`max_persistent`); `workspaces_max` is the two summed. Each is optional, set but empty is refused, and unset leaves 2 and 2.
+When one is set the two rows above use it in place of their 2 and their 4: `mem_budget_mib` = running x (the memory
+ceiling, or 1024, + 224), never under 3072, and `disks_max_bytes` = ((kept + running) x the disk ceiling, or 4096, + 10240
+MiB), if over 100 GiB. Memory is real: four running guests of 4096 MB are about 17 GB of the machine.
 
 `state_reserve_bytes` (512 MiB of the state filesystem's free space) is not changed. The proof's other agents share the
 runner's budget but run when `dev` does not. A guest's disk is a sparse file that grows in the container's filesystem as
@@ -1588,9 +1694,14 @@ broker's config refuses an `open_secs` that is not more than the 300 s warning, 
 at the cut; a command that is running is not stopped (it keeps running and finds the network gone), and a running
 command does not make the sandbox look idle. The pattern is fetch under the allowlist, tighten to `deny-all`, then
 run. One honest sentence for the other pattern, a profile open while an agent runs: whatever runs in the guest (the agent,
-a package's install script) can reach that profile's hosts and nothing else, and a registry that also accepts uploads on
+a package's install script) can connect to that profile's hosts and to no other name or address, and a registry that also accepts uploads on
 the same host (npm's does) is a way out for the workspace if the guest is given a publish token: mitigated, not closed.
-The image has `curl`, `git`, `npm` and `node`, `cargo` and `rustc`, `pip3`, `python3` and its CA certificates, so
+"That profile's hosts" is what the proxy judges, the name asked for and the addresses it resolves to; the proxy does not
+read what goes through the tunnel, so the TLS server name and the `Host` inside are the guest's to choose. Where a listed
+name is served from an edge it shares with other sites (a CDN), the guest can therefore very likely reach those other
+sites through it, one of its own among them, which reads back what it is sent: for such a name the allowlist is the edge,
+not the host (not tested against a real edge; docs/runner.md, *One connection*).
+The image has `curl`, `git`, `npm`, `pnpm` and `node`, `cargo` and `rustc`, `pip3`, `python3` and its CA certificates, so
 `npm view`, `cargo fetch` and `pip3 download` work through the proxy variables the guest's `sb-agent` sets for each command (`crates/agent/src/exec.rs`).
 `scripts/dev_stack_profiles_check.py` is a check by hand of `github` (it makes real requests to one public repository, and with `--deps` a handful more to the registries' hosts, so
 it is in no proof and no CI): a clone fails on `deny-all`, works on `github`, another host fails on `github` (the proxy
@@ -1610,7 +1721,7 @@ deployment names its own.
 | capability | `jira.mcp`: an `http_route`, `POST` and `DELETE`, one path (`/v2/mcp` by default) | `tools.mcp`: a `backend`, `GET`, `POST` and `DELETE`, paths under `/mcp` (the server answers a `GET`, with its 405 if it likes) |
 | URL | `http://localhost/call/jira.mcp/v2/mcp` over the socket | `http://localhost/call/tools.mcp/mcp` over `$SB_CAP_SOCK`, or `http://127.0.0.1:<port>/call/tools.mcp/mcp` through `sb-cap-relay --port <port>` |
 | goes to | an `http` upstream whose `auth` is `bearer_file`: the gateway adds `Authorization: Bearer …`. By default the stand-in, on loopback in the container, with a token made at run time | a `unix` upstream, `$SB_HOLD_DIR/dev/tool.sock`: a server **the caller runs on the host**, as the invoking user |
-| grant | `[agents.dev.grants."jira.mcp"]` in the gateway's menu: `GET /_grants` shows it | the broker's agent `dev` holds `tools.mcp`, in the grant set **`tools`** (`{"grant_set": "tools"}` in a create). `read` and `work` are as they were, because this check and these docs name their exact lists; a guest that needs both writes the names out, `{"grants": ["git.fetch", …, "tools.mcp"]}`, since a create takes a set or a list and not both |
+| grant | `[agents.dev.grants."jira.mcp"]` in the gateway's menu: `GET /_grants` shows it (with `SB_HOLD_HOST_PR=1` the host agent also holds `github.pr`, below) | the broker's agent `dev` holds `tools.mcp`, in the grant set **`tools`** (`{"grant_set": "tools"}` in a create). `read` and `work` are as they were, because this check and these docs name their exact lists; a guest that needs both writes the names out, `{"grants": ["git.fetch", …, "tools.mcp"]}`, since a create takes a set or a list and not both |
 
 *The host leg.* The stand-in answers as a hosted MCP service was seen to: every request gets `200 text/event-stream` with one `event: message` (JSON-RPC and tool errors too), a notification `202`, `Accept` must name both `application/json` and `text/event-stream` (else `406`), `initialize` issues `Mcp-Session-Id` and a later request needs one but it is not judged, `DELETE` is `200` empty, no or a wrong bearer is `401` with `WWW-Authenticate` (the gateway passes both on as the upstream's own, with no `Capability-Refusal`), and `tools/list` is over 40 KB. A `GET`, which that service answers with an event stream held open, is not on the route: the gateway refuses it, `405 bad_request`. The headers that go on are `content-type`, `accept`, `mcp-session-id` and
 `mcp-protocol-version`, and **no other** (*The menu*): a caller's `Authorization` is not refused, it
@@ -1619,6 +1730,19 @@ which a route allows (only `GET` and `HEAD` are refused one). `GET`, which an MC
 to open a stream of the server's own, is not on the route: it would be cut at 300 s in any case.
 The stand-in has a `mock_log` tool (`tools/call`, not listed by `tools/list`) so that a caller who
 reaches it only through the gateway can read its log of what it was sent.
+
+*The host agent's pull request, and its switch.* By default the host agent `dev` holds `jira.mcp` and nothing
+else. **`SB_HOLD_HOST_PR=1`** (the one value it takes; anything else is refused at the start) also gives it
+`github.pr`, in the gateway's own config (`[agents.dev.grants."github.pr"]`, *Where they come from*), so that the
+caller on the host can open a pull request itself, holding no token of the code host's:
+`POST http://localhost/call/github.pr/repos/<owner>/<repo>/pulls` over `cap.sock`. The grant's scope is the one the
+broker's `dev` gives a sandbox for `github.pr`: the same `repos` and the same `branch_prefix` for the head
+(`test-org/test-repo` and `bot/` on the stand-in; with `SB_HOLD_GH_*`, that list and prefix, and the pull request is
+then a real one). It is that one capability and no other of the code host: no `git.push`, no `github.pr.comment` or
+`.close`, no read. **The push stays a sandbox's**: a sandbox on `work` pushes the branch, and the host may then open
+the pull request for it. The SB_HOLD block says so when the switch is set, `GET /_grants` over `cap.sock` shows the
+grant with its scope, and a head outside the prefix is refused `scope` (403), as a sandbox's is. Unset, the generated
+configs are what they were.
 
 *The guest leg and the uid rule.* The listener is a process on the host, as the invoking user; the
 gateway connects to its socket from inside the container, as its own uid (930000, which the stack's
@@ -1693,6 +1817,31 @@ GitHub itself in its place, all of the first four or none, checked on the host b
 | `SB_HOLD_GH_REPO` | `<owner>/<name>` (for example `example-org/example-repo`): the repository `dev` is granted, in the installation's owner: **one, or up to four** separated by commas (no spaces, no duplicates in any case, no empty element), each by the same rule |
 | `SB_HOLD_GH_KEY_FILE` | an absolute path of the App's private key, PEM, on the host: a regular file, not a link, its path of `A-Z a-z 0-9 . _ / + -` only with no `.` or `..` component, its first line a PEM private key's. **Mounted read-only into the container** (so its root can read it; a mode open to group or other is warned of, not refused) and installed 0400 for the gateway's uid at the path the gateway reads; never printed, never copied into `$SB_HOLD_DIR` |
 | `SB_HOLD_GH_BRANCH_PREFIX` | optional, default `bot/`: what a push and a pull request's head may begin with after `refs/heads/`, by the gateway's own rule for a prefix |
+
+One more variable is about the code host's refs, whichever the code host is, so it needs none of the five and
+works on the stand-in too:
+
+| variable | |
+|---|---|
+| `SB_HOLD_PROTECTED_REFS` | optional: full ref names that **no sandbox may write, whatever the prefix allows**, separated by commas (for example `refs/heads/bot/shared`). It exists for a repository whose default or shared branch lies under the pushable prefix: without it any sandbox holding `git.push` could move that branch. Each name begins `refs/heads/` or `refs/tags/` and is `A-Z a-z 0-9 . _ - /` only, with no `//` or `..`, no component beginning `.` or ending `.lock`, not ending `/` or `.`; at most 8 names of at most 200 bytes, no spaces, no empty element, no duplicates in any case. This alphabet is narrower than Git's and than the gateway's own rule for a ref name, so that the value needs no escaping; a branch whose name holds another character cannot be listed here. The stack's menu allows no tag push at all (`tags may not be pushed`), so a `refs/tags/` name adds nothing to it today |
+
+**`main` and `master` stay protected; these are added.** Set, the menu's `git.push` carries
+`protected_refs = ["refs/heads/main", "refs/heads/master", <the names given, in that order>]` (a key of a
+push capability, in the menu's table of keys above; compared without regard to case). A list in the menu takes the
+place of the gateway's default, which is those two, so the stack writes them first itself and the switch never
+drops a protection; naming either of them in the variable, in any case, is refused at the start as a duplicate. The
+SB_HOLD block prints the whole list under the code host's lines. A push that names one of them is refused whole, the other refs of the same push with it, and
+`git push` in a guest exits 1 with
+
+```
+git-remote-cap: git.push git-receive-pack: HTTP 403: refused by the capability gateway: scope: the ref is protected: that ref is never written from this sandbox; push to a branch under bot/ and open a pull request instead
+ ! [remote rejected] HEAD -> bot/shared (HTTP 403 scope)
+```
+
+`GET /_grants` from a guest lists the names as `git.push`'s `push.protected_refs`; the description of `git.push`
+does not name them. The key refuses a push through this gateway and is not a branch rule of the
+code host: whoever else may write the repository still may. Unset, the menu has no such key and
+the generated configs are what they were.
 
 The menu's one `gh` upstream is rewritten in place (the proof's other agents share it, and are not
 run in a held stack, so a second upstream would have bought nothing): that app, installation and
@@ -1778,12 +1927,14 @@ refuses to go on unless they are as the variables say: the `gh` upstream (app, i
 `git_base`, `allow_private` or `ca_file`), the `model` upstream (base, `timeout_secs`, no `allow_private`), the
 key paths of the three upstreams, every capability on the `model` upstream (ceilings, body and response
 limits, descriptions), the nine prefixes, the descriptions, no `repos`, `tag_prefix`, `allow_tags`,
-`allow_delete` or `protected_refs` on a `gh` capability, `dev`'s repository grants, exactly the list given and in its order, in the broker's grants, `dev`'s `timeout_max_ms` (what
+`allow_delete` or `protected_refs` on a `gh` capability (with `SB_HOLD_PROTECTED_REFS`: `protected_refs` on `git.push` and on no other, exactly `refs/heads/main`, `refs/heads/master` and then the names given, in that order), `dev`'s repository grants, exactly the list given and in its order, in the broker's grants, `dev`'s `timeout_max_ms` (what
 `SB_HOLD_SESSION_MAX_SECS` asked, and no more than the runner's pinned `max_lifetime_secs`) and `extend_max_ms` (300000), that
 pin itself in the runner's config, the
 `dev`'s profiles (exactly the names of `SB_HOLD_PROFILES`, each with exactly its hosts, and no other), the
 sets `read` (which must be there) and `think` free of `git.push` and the writing `github.pr` grants and `think` there if and only
-if `agent` is, and the gateway's one host agent holding `jira.mcp` alone. For `jira.mcp` it checks the words
+if `agent` is, and the gateway's one host agent holding `jira.mcp` alone (with `SB_HOLD_HOST_PR=1`: `jira.mcp` and
+`github.pr` and no other, the second a scope alone, with exactly the repository list and the prefix, and equal to the
+broker's `dev`'s own `github.pr` grant). For `jira.mcp` it checks the words
 of its description (the stand-in's or the service's) and, with `SB_HOLD_MCP_BASE`, that the `mcp` upstream has
 that base and no `allow_private` or `ca_file`; the rest of that block is written whole, not rewritten. An
 operator's key file, once installed, is compared byte for byte with the file given, and the model and App keys
@@ -1797,7 +1948,12 @@ such a stack is refused the stand-in's host leg) (it starts
 `mock_mcp.py` on `tool.sock` for its guest leg, as the invoking user, and stops it; it will not run
 that leg if something already listens there). Every sandbox it makes has a per-run nonce at the end of its task name (`mcp-check-<8 hex>`);
 after a SIGTERM or SIGINT it cleans up as an exit does, and deletes by that nonce any sandbox whose create was still
-in flight, and no one else's. `scripts/dev_stack_check.py` asserts the grant sets (which now have `tools`, and `agent` and `think` with
+in flight, and no one else's. Where `GET /_grants` over `cap.sock` lists `github.pr` (`SB_HOLD_HOST_PR=1`), and only there,
+it also proves the host agent's pull request, with the host leg: the host agent holds the two capabilities and no other, a
+`POST /call/github.pr/repos/test-org/test-repo/pulls` from the host socket with a head under the prefix is answered 201,
+and one with a head outside it is refused (403, `scope`). That step runs on the stand-in code host alone: it is skipped
+with a line where the gateway says GitHub itself and with `--no-code-host`, and is a failed step, with no call made,
+where the gateway does not say. The pull request stays open on the stand-in (the host agent holds nothing that closes one). `scripts/dev_stack_check.py` asserts the grant sets (which now have `tools`, and `agent` and `think` with
 `SB_CLAUDE_BIN`) and refuses (exit 2) a stack whose code host is GitHub itself or is not said.
 
 ## Known weaknesses
@@ -1815,6 +1971,15 @@ in flight, and no one else's. `scripts/dev_stack_check.py` asserts the grant set
   spend it for the others.
 - **One slow tool** holds its callers' `concurrent` places until its
   upstream's timeout; it holds no other capability's.
+- **`per_minute` and `concurrent` are a sandbox's, not an agent's.** Both
+  are counted by sandbox name (*Limits*), and only `per_day` by agent. An
+  agent that may create sandboxes has a fresh minute and a fresh in-flight
+  count in each, so it can spend a capability's whole day in one burst:
+  with `per_day = 50, per_minute = 5`, ten sandboxes make fifty counted
+  calls (up to two hundred requests to GitHub under the ownership rule)
+  inside a minute. `per_minute` bounds what one sandbox, and so one
+  guest, can do; it does not bound the agent that holds the key to the
+  broker. **Nothing here holds that**: size `per_day` as the burst.
 
 Of the kinds that carry a credential:
 
@@ -1823,9 +1988,17 @@ Of the kinds that carry a credential:
   never what the commits hold. If a workflow runs on a branch a guest may
   write, the guest's code runs there with what that workflow is given. No
   capability's token can change a workflow's definition (`workflows` is
-  refused); what a workflow runs is the repository's own files. Which
+  refused); what a workflow runs is the repository's own files. **The
+  branch's name is the guest's too**, and it reaches a workflow that
+  never checks the branch out: after the prefix a ref name, and the
+  `head` of a pull request, may hold any printable ASCII byte Git allows
+  in a ref (`$`, `` ` ``, `;`, `|`, quotes and braces among them). A
+  workflow that writes the branch name into a command line or a template
+  runs what the name says. Which
   repositories a guest can push to at all is where the App is installed:
-  install it only where a pushed branch runs nothing that holds a secret.
+  install it only where a pushed branch runs nothing that holds a secret,
+  and where no workflow puts a branch name where a shell or a template
+  engine reads it.
 - **Whether a ref is new is the caller's claim** (`K-19`). A push that
   says a branch does not exist yet, when it does, passes the gateway's
   `allow_update_existing = false` and is refused by the code host, which

@@ -118,6 +118,12 @@ pub struct Guest {
     /// Every call that changes the guest takes it, and the deadline's own end.
     pub turn: tokio::sync::Mutex<()>,
     live: Mutex<Option<Arc<Live>>>,
+    /// The session an end has taken out of `live` and not yet finished. An end clears it as its
+    /// last step, so one found here by whoever holds the turn is an end that stopped half-way
+    /// (its task gone without an answer): that session is still to be ended, and its slot,
+    /// its jail and its cgroups are still its own. With it, the reason that end had come to
+    /// when it stopped (None before it had one): the end that takes it up keeps it.
+    ending: Mutex<Option<(Arc<Live>, Option<&'static str>)>>,
     /// Held by `persist` from the record's snapshot to its rename: the 5 s CPU reading writes
     /// without the turn, so two writes at once must not interleave, and the last rename is
     /// always of the latest record.
@@ -151,6 +157,7 @@ impl Guest {
             meta: Mutex::new(meta),
             turn: tokio::sync::Mutex::new(()),
             live: Mutex::new(None),
+            ending: Mutex::new(None),
             persisting: Mutex::new(()),
         }
     }
@@ -169,6 +176,18 @@ impl Guest {
 
     pub fn live(&self) -> Option<Arc<Live>> {
         self.live.lock().unwrap().clone()
+    }
+
+    /// The session an end took and did not finish, if there is one (see `ending`).
+    fn ending(&self) -> Option<Arc<Live>> {
+        self.ending.lock().unwrap().as_ref().map(|(live, _)| live.clone())
+    }
+
+    /// The reason the end under way has come to, kept for an end that takes it up.
+    fn ending_for(&self, reason: &'static str) {
+        if let Some((_, r)) = self.ending.lock().unwrap().as_mut() {
+            *r = Some(reason);
+        }
     }
 
     pub fn disk_used_bytes(&self) -> u64 {
@@ -191,8 +210,12 @@ impl Guest {
         let tmp = self.dir.join(format!(".meta.{}.{n}.json", std::process::id()));
         let text = serde_json::to_vec_pretty(&meta).expect("meta.json serializes");
         let write = || -> std::io::Result<()> {
-            std::fs::write(&tmp, &text)?;
-            crate::linux::chmod(&tmp, 0o600)?;
+            use std::io::Write as _;
+            use std::os::unix::fs::OpenOptionsExt as _;
+            // 0600 from its first instant, whatever the umask: the record holds a session's names.
+            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+            f.write_all(&text)?;
+            drop(f);
             std::fs::rename(&tmp, self.dir.join("meta.json"))
         };
         if let Err(e) = write() {
@@ -286,9 +309,26 @@ impl Runtime {
 
     /// Whether a slot is kept for this id: a process of one of its sessions survived SIGKILL (or
     /// a restart found one still in its cgroup). Its uid, CID and jail are still that process's,
-    /// so the id neither starts nor goes until the runner restarts and finds the process gone.
+    /// so the id neither starts nor goes until a `delete` or a restart finds the process gone.
     fn slot_kept_by(&self, id: &str) -> bool {
         self.slots.lock().unwrap().holder.iter().any(|s| s.as_deref() == Some(id))
+    }
+
+    /// Frees what is held under this id, once nothing of the guest is left (`Launcher::clear`
+    /// said so): one slot, or every slot a restart kept for a stale process it could not place.
+    fn free_slots_of(&self, id: &str) {
+        let mut slots = self.slots.lock().unwrap();
+        for n in 0..slots.holder.len() {
+            if slots.holder[n].as_deref() == Some(id) {
+                slots.holder[n] = None;
+                slots.cost[n] = 0;
+            }
+        }
+    }
+
+    /// Whether slot `n` is held under this id.
+    fn holds_slot(&self, n: u16, id: &str) -> bool {
+        self.slots.lock().unwrap().holder.get(n as usize).is_some_and(|s| s.as_deref() == Some(id))
     }
 
     pub fn slots_free(&self) -> usize {
@@ -432,6 +472,10 @@ impl Runtime {
         if src.state() != State::Stopped {
             return Err(ApiError::conflict("copy_of needs a stopped guest"));
         }
+        if self.slot_kept_by(source_id) {
+            // Stopped in the record, but a process of its last session lives and may still write the disk.
+            return Err(ApiError::conflict("a process of the source's last session survived SIGKILL: its disk is not copied until the runner restarts"));
+        }
         let from = src.disk.clone();
         let size = src.meta().disk_size_bytes;
         let mut cmd = tokio::process::Command::new("cp");
@@ -463,7 +507,7 @@ impl Runtime {
         if let Some(path) = daemon_entrypoint {
             if !crate::vmconfig::valid_daemon_entrypoint(path) {
                 return Err(ApiError::bad_request(
-                    "daemon_entrypoint must be an absolute path of at most 256 printable non-whitespace ASCII bytes without '..'",
+                    "daemon_entrypoint must be an absolute path of at most 256 printable non-whitespace ASCII bytes without '..' or '\"'",
                 ));
             }
         }
@@ -606,8 +650,10 @@ impl Runtime {
         meta.state = State::Starting;
         meta.session_start_ms = now;
         let guest = Arc::new(Guest::new(&req.id, dir.clone(), meta));
-        // Its turn, taken before anyone else can see it: the create's whole way is under it.
-        let turn = guest.turn.try_lock().expect("a new guest's turn is free");
+        // Its turn, taken before anyone else can see it: the create's whole way is under it, the
+        // undo of a failure too, so whoever takes the turn of a guest that is `starting` and has
+        // no session knows that the call which set it is gone (`clear_unfinished_start`).
+        let _turn = guest.turn.try_lock().expect("a new guest's turn is free");
         // The disk's bytes, reserved until the guest is in the map, where they are counted.
         self.check_space(size)?;
         // The id is claimed under the map's write lock, before any slot is taken: of two creates
@@ -661,7 +707,6 @@ impl Runtime {
         let made = match self.make_disk(&req.disk, &guest.disk).await {
             Ok(n) => n,
             Err(e) => {
-                drop(turn);
                 undo(self, Some(slot), true);
                 return Err(e);
             }
@@ -672,7 +717,6 @@ impl Runtime {
             // and the growth is checked against `disks_max_bytes` as a reservation of its own.
             if made > size {
                 if let Err(e) = self.check_space(made - size) {
-                    drop(turn);
                     undo(self, Some(slot), true);
                     return Err(e);
                 }
@@ -684,7 +728,6 @@ impl Runtime {
             guest.persist();
         }
         if Instant::now() >= deadline {
-            drop(turn);
             undo(self, Some(slot), true);
             return Err(ApiError::bad_request("the deadline passed while the disk was made"));
         }
@@ -696,7 +739,6 @@ impl Runtime {
                 .await
                 .is_err()
             {
-                drop(turn);
                 undo(self, Some(slot), true);
                 return Err(ApiError::boot_failed("capability registration failed"));
             }
@@ -721,7 +763,6 @@ impl Runtime {
                 let _ = reg.clear(slot.n).await;
             }
         }
-        drop(turn);
         match booted {
             Ok(()) => {
                 tracing::info!(id = %req.id, slot = slot.n, "created");
@@ -764,6 +805,13 @@ impl Runtime {
             return Err(ApiError::conflict("a process of this guest's last session survived SIGKILL: its slot and jail stay until the runner restarts"));
         }
         let slot = self.take_slot(id, req.mem_mib, req.cap_enabled)?;
+        // The record says `starting` and which slot before the first wait: a start that ends
+        // half-way leaves a slot that its record accounts for (`clear_unfinished_start`).
+        guest.update(|m| {
+            m.state = State::Starting;
+            m.slot = Some(slot.n);
+        });
+        guest.persist();
         if req.cap_enabled {
             let reg = self.cap_registry.as_ref().expect("checked in resolve_cap_opts");
             let cap_uid = slot.cap_uid.expect("checked in Config::check");
@@ -772,15 +820,15 @@ impl Runtime {
                 .await
                 .is_err()
             {
+                guest.update(|m| {
+                    m.state = State::Stopped;
+                    m.slot = None;
+                });
+                guest.persist();
                 self.free_slot(slot.n, id);
                 return Err(ApiError::boot_failed("capability registration failed"));
             }
         }
-        guest.update(|m| {
-            m.state = State::Starting;
-            m.slot = Some(slot.n);
-        });
-        guest.persist();
         let booted = self
             .boot(
                 &guest,
@@ -827,8 +875,19 @@ impl Runtime {
 
     /// Ends a running guest (docs/runner.md, *Ending a guest*), with its turn held. None when
     /// it has ended already.
+    ///
+    /// The session is the guest's, or the one an earlier end took and did not finish: an end
+    /// whose task stopped half-way left the record `stopping`, and this one goes through every
+    /// step again (each is safe to repeat) and frees the slot. What the first one had already
+    /// collected of the proxy's counters is lost with it.
     pub async fn end(&self, guest: &Arc<Guest>, trigger: Trigger) -> Option<LastEnd> {
-        let live = guest.live.lock().unwrap().take()?;
+        let (live, begun) = {
+            let mut ending = guest.ending.lock().unwrap();
+            if let Some(live) = guest.live.lock().unwrap().take() {
+                *ending = Some((live, None));
+            }
+            ending.clone()?
+        };
         let id = guest.id.clone();
         let lim = &self.cfg.limits;
         guest.update(|m| m.state = State::Stopping);
@@ -847,15 +906,19 @@ impl Runtime {
             let _ = live.handle.revoke_cap_front().await;
         }
         let already_exited = live.handle.exit_now().exited();
-        let mut reason = match trigger {
-            Trigger::Stop | Trigger::Delete => REASON_HALT,
-            Trigger::Deadline => REASON_DEADLINE,
-            Trigger::Crash => REASON_CRASH,
+        // An end that takes up one that stopped half-way keeps that one's reason: the process
+        // it finds ended (by the first one's halt, say) did not end on its own, and what asks
+        // now (a delete, the deadline) is not what ended the session.
+        let mut reason = match (begun, trigger) {
+            (Some(reason), _) => reason,
+            (None, _) if already_exited => REASON_CRASH,
+            (None, Trigger::Stop | Trigger::Delete) => REASON_HALT,
+            (None, Trigger::Deadline) => REASON_DEADLINE,
+            (None, Trigger::Crash) => REASON_CRASH,
         };
+        guest.ending_for(reason);
         let mut slot_stays = false;
-        if already_exited {
-            reason = REASON_CRASH;
-        } else {
+        if !already_exited {
             if let Err(e) = live.handle.halt(lim.halt_ack()).await {
                 tracing::warn!(id = %id, error = %e, "halt was not acked");
             }
@@ -863,6 +926,7 @@ impl Runtime {
                 tracing::warn!(id = %id, "the grace ran out: SIGKILL");
                 let _ = live.handle.kill();
                 reason = REASON_KILLED;
+                guest.ending_for(reason);
                 if !live.handle.wait_exit(KILL_WAIT).await.exited() {
                     // A process that survives SIGKILL (uninterruptible, in the kernel) still holds
                     // the slot's uid and CID: the slot is not given to another guest, and the
@@ -881,11 +945,11 @@ impl Runtime {
                 let _ = cg.kill_cap_front(&id).await;
                 let _ = cg.kill_proxy(&id).await;
             }
-            Final { cpu_usec: live.handle.cpu_usec(), counters, cap_front_survived: false, proxy_survived: false }
+            Final { cpu_usec: live.handle.cpu_usec(), counters, cap_front_survived: false, proxy_survived: false, guest_survived: false }
         } else {
             live.handle.finish().await
         };
-        if fin.cap_front_survived || fin.proxy_survived {
+        if fin.cap_front_survived || fin.proxy_survived || fin.guest_survived {
             slot_stays = true;
         }
         // Idempotently finalize clear before `free_slot` if the pre-halt clear was not acked (`F-5(b)` / `H-11`).
@@ -921,6 +985,8 @@ impl Runtime {
         if !slot_stays {
             self.free_slot(live.slot.n, &id);
         }
+        // The end is whole: nothing of this session is left for another end to take up.
+        *guest.ending.lock().unwrap() = None;
         let _ = live.done.send(true);
         tracing::info!(id = %id, reason, cpu_usec = usage.cpu_usec, duration_ms = usage.duration_ms, egress = usage.egress_bytes, ingress = usage.ingress_bytes, "ended");
         Some(last_end)
@@ -934,8 +1000,10 @@ impl Runtime {
         // ended (H-7) whatever the map holds.
         let _turn = guest.turn.lock().await;
         // Only the session this task watches: a stop and a start may have put a new one in its
-        // place while the turn was held.
-        let current = guest.live();
+        // place while the turn was held. A session an end took and did not finish is this
+        // task's still: with the turn in hand no end is under way, so that end's task is gone,
+        // and the deadline (H-7) and the process's own end finish what it began.
+        let current = guest.live().or_else(|| guest.ending());
         if !current.as_ref().map(|l| Arc::ptr_eq(l, live)).unwrap_or(false) {
             return;
         }
@@ -955,6 +1023,12 @@ impl Runtime {
                 self.end(&guest, Trigger::Stop).await;
                 Ok(guest.view())
             }
+            // With the turn in hand no end is under way: this is one that stopped half-way, and
+            // the stop takes it up.
+            State::Stopping if guest.ending().is_some() => {
+                self.end(&guest, Trigger::Stop).await;
+                Ok(guest.view())
+            }
             State::Starting | State::Stopping => Err(ApiError::conflict(format!("the guest is {}", state_word(guest.state())))),
             State::Stopped => Err(ApiError::conflict("the guest is stopped")),
         }
@@ -963,12 +1037,26 @@ impl Runtime {
     pub async fn delete(&self, id: &str) -> Result<(), ApiError> {
         let guest = self.get(id)?;
         let _turn = self.turn_of(&guest).await?;
-        if guest.live().is_some() {
+        let mut tried = false;
+        if guest.live().is_some() || guest.ending().is_some() {
+            // A running session, or one whose end stopped half-way (the record `stopping`).
             self.end(&guest, Trigger::Delete).await;
+            tried = true;
+        } else if guest.state() == State::Starting {
+            self.clear_unfinished_start(&guest).await?;
         }
         if self.slot_kept_by(id) {
-            // Its record says which slot a restart must keep taken: it stays while the process does.
-            return Err(ApiError::conflict("a process of this guest survived SIGKILL: the guest stays until the runner restarts"));
+            // A slot kept from before this call (a process that was still there after its
+            // SIGKILL, a cgroup that would not empty): asked once more, as a restart would
+            // ask. Gone by now, what it left goes and the slot is free; still there, the
+            // record stays, which says which slot a restart must keep taken.
+            if tried || !self.launcher.clear(id).await {
+                return Err(ApiError::conflict("a process of this guest survived SIGKILL: the guest stays until it is gone (a later delete, or a restart of the runner, finds that)"));
+            }
+            tracing::warn!(id, "the process a slot was kept for is gone: what it left is cleared, the slot freed");
+            self.free_slots_of(id);
+            guest.update(|m| m.slot = None);
+            guest.persist();
         }
         if let Err(e) = std::fs::remove_dir_all(&guest.dir) {
             if guest.dir.exists() {
@@ -978,6 +1066,34 @@ impl Runtime {
         }
         self.remove_exact(&guest);
         tracing::info!(id, "deleted");
+        Ok(())
+    }
+
+    /// What a create or a start that stopped half-way left (its task gone without an answer,
+    /// so nothing undid it): the record `starting`, the slot and its budget, and perhaps a
+    /// registration, a jail, cgroups and processes in them. Called with the turn held on a
+    /// guest that is `starting` and has no session: a create and a start hold the turn for
+    /// their whole way, the undo of a failure too, so no call is working on it. Whatever still
+    /// runs in the guest's cgroups is killed through them and the jail and the cgroups go; then
+    /// the slot is free. A process that will not die keeps everything, as at an end: `conflict`.
+    async fn clear_unfinished_start(&self, guest: &Arc<Guest>) -> Result<(), ApiError> {
+        let id = guest.id.as_str();
+        tracing::warn!(id, "a start that never finished and that nothing undid: what it left is cleared");
+        if !self.launcher.clear(id).await {
+            tracing::error!(id, "what an unfinished start left could not be cleared: the slot stays taken, the jail stays");
+            return Err(ApiError::conflict("a process of this guest's unfinished start is still there: the guest stays until the runner restarts"));
+        }
+        if let Some(n) = guest.meta().slot.filter(|n| self.holds_slot(*n, id)) {
+            if let Some(reg) = &self.cap_registry {
+                let _ = reg.clear(n).await;
+            }
+            self.free_slot(n, id);
+        }
+        guest.update(|m| {
+            m.state = State::Stopped;
+            m.slot = None;
+        });
+        guest.persist();
         Ok(())
     }
 
@@ -1011,6 +1127,10 @@ impl Runtime {
             State::Stopped => {}
             State::Starting | State::Running | State::Stopping => return Err(ApiError::conflict(format!("the guest is {}", state_word(guest.state())))),
         }
+        if self.slot_kept_by(id) {
+            // Stopped in the record, but a process of its last session lives and has the disk open.
+            return Err(ApiError::conflict("a process of this guest's last session survived SIGKILL: its disk is not grown until the runner restarts"));
+        }
         let new_size = new_mib as u64 * 1024 * 1024;
         let old_size = guest.meta().disk_size_bytes;
         if new_size < old_size {
@@ -1029,8 +1149,11 @@ impl Runtime {
             self.unreserve(new_size - old_size);
             return Err(ApiError::internal(format!("the disk: {e}")));
         }
-        self.unreserve(new_size - old_size);
+        // The record first, then the reservation back, as a create does: between the two the
+        // growth is counted twice, never not at all (another call's `check_space` would
+        // otherwise see neither and pass `disks_max_bytes` by this growth).
         guest.update(|m| m.disk_size_bytes = new_size);
+        self.unreserve(new_size - old_size);
         guest.persist();
         tracing::info!(id, from_mib = old_size >> 20, to_mib = new_mib, "the disk grew");
         Ok(guest.view())
@@ -1393,6 +1516,69 @@ mod tests {
         assert_eq!(rt.slots_held(), vec![Some("g".to_string()), None]);
         rt.free_slot(kept.n, "h");
         assert_eq!(rt.slots_held(), vec![Some("g".to_string()), None], "a slot is freed only for the guest that holds it");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_growth_is_counted_from_its_reservation_on_without_a_gap() {
+        // What `check_space` sums (the records' sizes and the reservations, read under the
+        // reservations' lock) must never fall back under a growth's new size once it has
+        // reached it: a gap between the reservation's return and the record's new size is
+        // where another call's growth or create would pass `disks_max_bytes`.
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Arc::new(Config::for_tests(dir.path().to_path_buf(), dir.path().join("api.sock"), Default::default()));
+        let rt = Runtime::new(cfg, Arc::new(crate::launcher::FakeLauncher::new()), None);
+        rt.reconcile();
+        let req = CreateReq {
+            id: "g".into(),
+            vcpus: 1,
+            mem_mib: 512,
+            disk: DiskSpec::New(1),
+            policy: Policy { names: vec![], any_name: false },
+            deadline_ms: now_ms() + 600_000,
+            daemon_entrypoint: None,
+            bundle: None,
+            cap_enabled: false,
+            principal: None,
+            grants: serde_json::Value::Null,
+        };
+        rt.create(req).await.unwrap();
+        rt.stop("g").await.unwrap();
+        let target = Arc::new(AtomicU64::new(1 << 20));
+        let done = Arc::new(AtomicBool::new(false));
+        let watcher = std::thread::spawn({
+            let (rt, target, done) = (rt.clone(), target.clone(), done.clone());
+            move || {
+                let (mut watched, mut reached, mut gaps) = (0u64, false, 0u64);
+                while !done.load(Ordering::SeqCst) {
+                    let t = target.load(Ordering::SeqCst);
+                    let sum = {
+                        let reserved = rt.reserved.lock().unwrap();
+                        rt.disks_bytes() + *reserved
+                    };
+                    if target.load(Ordering::SeqCst) != t {
+                        continue; // the next growth began meanwhile: this sum is of neither
+                    }
+                    if t != watched {
+                        (watched, reached) = (t, false);
+                    }
+                    if sum >= t {
+                        reached = true;
+                    } else if reached {
+                        gaps += 1;
+                    }
+                }
+                gaps
+            }
+        });
+        for mib in 2..=2000u32 {
+            target.store(mib as u64 * 1024 * 1024, Ordering::SeqCst);
+            rt.grow_disk("g", mib).await.unwrap();
+        }
+        done.store(true, Ordering::SeqCst);
+        assert_eq!(watcher.join().unwrap(), 0, "a growth was counted, then not, then counted again");
+        assert_eq!(*rt.reserved.lock().unwrap(), 0);
+        assert_eq!(rt.disks_bytes(), 2000 << 20);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

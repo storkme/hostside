@@ -5,7 +5,7 @@
 //! guest asked for, a byte of a body, or a line of a console.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, MatchedPath, Path, State};
@@ -127,6 +127,105 @@ fn ok<T: serde::Serialize>(view: T) -> R {
     Ok(Json(view).into_response())
 }
 
+/// A call that changes something runs in a task of its own, to its end. The connection's
+/// future, and this handler's inside it, is dropped the moment the caller hangs up (the
+/// broker's call limit, a broker that restarts): a create, a start or an end dropped at one of
+/// its waits would leave a record between two states with its slot and its budget taken, and
+/// nothing to undo it. So what goes with the caller is the wait for the answer, never the work.
+/// The task keeps the request's span (its `request_id`), and writes the call's `answered`
+/// line itself when the caller has gone: the line [`call_log`] would write went with the
+/// connection's future.
+async fn to_its_end<F>(work: F) -> R
+where
+    F: std::future::Future<Output = R> + Send + 'static,
+{
+    let left = Arc::new(Left { call: CALL.try_with(Clone::clone).ok(), state: Mutex::new((false, None)) });
+    let task = {
+        let left = left.clone();
+        async move {
+            let answer = work.await;
+            let status = match &answer {
+                Ok(r) => r.status(),
+                Err(e) => e.status,
+            };
+            let mut state = left.state.lock().unwrap();
+            state.1 = Some(status);
+            if let (true, Some(call)) = (state.0, &left.call) {
+                call.answered(status);
+            }
+            drop(state);
+            answer
+        }
+    };
+    let mut waiter = Waiter { left, answered: false };
+    let joined = tokio::spawn(task.in_current_span()).await;
+    waiter.answered = true;
+    match joined {
+        Ok(answer) => answer,
+        Err(e) => {
+            tracing::error!(panicked = e.is_panic(), "a call's task ended without an answer");
+            Err(ApiError::internal("the call ended without an answer"))
+        }
+    }
+}
+
+/// What a call's `answered` line says, but the status (see [`call_log`]).
+#[derive(Clone)]
+struct Call {
+    method: axum::http::Method,
+    route: Option<String>,
+    id: Option<String>,
+    began: std::time::Instant,
+    span: tracing::Span,
+}
+
+impl Call {
+    fn answered(&self, status: StatusCode) {
+        let _in = self.span.enter();
+        tracing::info!(
+            method = %self.method,
+            route = self.route.as_deref().unwrap_or("none"),
+            id = self.id.as_deref().unwrap_or(""),
+            status = status.as_u16(),
+            ms = self.began.elapsed().as_millis() as u64,
+            "answered"
+        );
+    }
+}
+
+tokio::task_local! {
+    /// The call a request carrying the broker's request id is served for.
+    static CALL: Call;
+}
+
+/// A call in a task of its own and the caller that waits for it: whether the caller has gone,
+/// and the answer's status once the work is done. Under one lock, so exactly one of the two
+/// writes the `answered` line of a call whose caller went: the task, if the caller had gone
+/// when its work ended; the waiter as it is dropped, if the work had ended already.
+struct Left {
+    call: Option<Call>,
+    state: Mutex<(bool, Option<StatusCode>)>,
+}
+
+/// The caller's wait. Dropped before it has the answer, the caller hung up.
+struct Waiter {
+    left: Arc<Left>,
+    answered: bool,
+}
+
+impl Drop for Waiter {
+    fn drop(&mut self) {
+        if self.answered {
+            return;
+        }
+        let mut state = self.left.state.lock().unwrap();
+        state.0 = true;
+        if let (Some(status), Some(call)) = (state.1, &self.left.call) {
+            call.answered(status);
+        }
+    }
+}
+
 async fn health(State(rt): State<Shared>) -> R {
     ok(rt.health())
 }
@@ -158,7 +257,7 @@ async fn create(State(rt): State<Shared>, body: Result<Json<CreateBody>, axum::e
         principal: b.principal,
         grants: b.grants,
     };
-    created(rt.create(req).await?)
+    to_its_end(async move { created(rt.create(req).await?) }).await
 }
 
 async fn start(State(rt): State<Shared>, Path(id): Path<String>, body: JR<StartBody>) -> R {
@@ -174,37 +273,40 @@ async fn start(State(rt): State<Shared>, Path(id): Path<String>, body: JR<StartB
         principal: b.principal,
         grants: b.grants,
     };
-    ok(rt.start(&id, req).await?)
+    to_its_end(async move { ok(rt.start(&id, req).await?) }).await
 }
 
 async fn stop(State(rt): State<Shared>, Path(id): Path<String>) -> R {
-    ok(rt.stop(&id).await?)
+    to_its_end(async move { ok(rt.stop(&id).await?) }).await
 }
 
 /// Step 3: `POST /v1/vms/{id}/disk {"new_mib"}`: a stopped guest's disk grows.
 async fn disk(State(rt): State<Shared>, Path(id): Path<String>, body: JR<DiskSizeBody>) -> R {
     let Json(b) = body.map_err(|e| ApiError::bad_request(format!("the body: {e}")))?;
-    ok(rt.grow_disk(&id, b.new_mib).await?)
+    to_its_end(async move { ok(rt.grow_disk(&id, b.new_mib).await?) }).await
 }
 
 async fn deadline(State(rt): State<Shared>, Path(id): Path<String>, body: JR<DeadlineBody>) -> R {
     let Json(b) = body.map_err(|e| ApiError::bad_request(format!("the body: {e}")))?;
-    ok(rt.set_deadline(&id, b.deadline_ms).await?)
+    to_its_end(async move { ok(rt.set_deadline(&id, b.deadline_ms).await?) }).await
 }
 
 async fn names(State(rt): State<Shared>, Path(id): Path<String>, body: JR<NamesBody>) -> R {
     let Json(b) = body.map_err(|e| ApiError::bad_request(format!("the body: {e}")))?;
-    ok(rt.set_names(&id, policy(b.names, b.any_name)).await?)
+    to_its_end(async move { ok(rt.set_names(&id, policy(b.names, b.any_name)).await?) }).await
 }
 
 async fn grants(State(rt): State<Shared>, Path(id): Path<String>, body: JR<GrantsBody>) -> R {
     let Json(b) = body.map_err(|e| ApiError::bad_request(format!("the body: {e}")))?;
-    ok(rt.set_grants(&id, b.grants).await?)
+    to_its_end(async move { ok(rt.set_grants(&id, b.grants).await?) }).await
 }
 
 async fn delete_vm(State(rt): State<Shared>, Path(id): Path<String>) -> R {
-    rt.delete(&id).await?;
-    Ok(StatusCode::NO_CONTENT.into_response())
+    to_its_end(async move {
+        rt.delete(&id).await?;
+        Ok(StatusCode::NO_CONTENT.into_response())
+    })
+    .await
 }
 
 /// `POST /v1/vms/{id}/open` with `Connection: upgrade` and `Upgrade: sb-agent`: the agent's
@@ -277,7 +379,8 @@ fn path_id(path: &str) -> Option<&str> {
 /// every line the handler logs says which `/v1` call it was for, and its answer is one line
 /// more: the method, the route as the router has it (never the path), the guest's id, the
 /// status and the time. A request without one (the broker's own sweep and watchers) is served
-/// as before, with no line of its own.
+/// as before, with no line of its own. A call whose caller hangs up has the line all the same,
+/// when its work ends ([`to_its_end`]): this future is gone by then.
 async fn call_log(req: Request<Body>, next: axum::middleware::Next) -> Response {
     let Some(request_id) = request_id(req.headers()).map(str::to_owned) else {
         return next.run(req).await;
@@ -286,17 +389,9 @@ async fn call_log(req: Request<Body>, next: axum::middleware::Next) -> Response 
     let route = req.extensions().get::<MatchedPath>().map(|m| m.as_str().to_owned());
     let id = path_id(req.uri().path()).map(str::to_owned);
     let span = tracing::info_span!("call", request_id = %request_id);
-    let began = std::time::Instant::now();
-    let r = next.run(req).instrument(span.clone()).await;
-    let _in = span.enter();
-    tracing::info!(
-        method = %method,
-        route = route.as_deref().unwrap_or("none"),
-        id = id.as_deref().unwrap_or(""),
-        status = r.status().as_u16(),
-        ms = began.elapsed().as_millis() as u64,
-        "answered"
-    );
+    let call = Call { method, route, id, began: std::time::Instant::now(), span: span.clone() };
+    let r = CALL.scope(call.clone(), next.run(req).instrument(span)).await;
+    call.answered(r.status());
     r
 }
 

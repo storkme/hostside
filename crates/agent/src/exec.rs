@@ -69,8 +69,12 @@ pub fn default_env(home: &str, bridge: Option<&str>, cap_sock: Option<&str>) -> 
             put(k, format!("socks5h://{url}"));
         }
     }
+    // Loopback is never the proxy's: `localhost`, and the guest's own name
+    // and the address the image's /etc/hosts gives it (a tool that connects
+    // to the machine's name means this machine). A guest has no network
+    // device, so what skips the proxy reaches loopback and nothing else.
     for k in ["NO_PROXY", "no_proxy"] {
-        put(k, "localhost,127.0.0.1,::1".into());
+        put(k, format!("localhost,127.0.0.1,::1,{},{}", crate::init::HOSTNAME, crate::init::HOSTNAME_ADDR));
     }
     env
 }
@@ -775,8 +779,12 @@ mod tests {
         assert_eq!(env["ALL_PROXY"], "socks5h://127.0.0.1:1080");
         assert_eq!(env["GIT_TERMINAL_PROMPT"], "0");
         assert!(env["PATH"].starts_with("/usr/local/cargo/bin:"));
-        assert!(env.contains_key("NO_PROXY"));
+        // Loopback's names and the guest's own, in both spellings, bridge or none.
+        assert_eq!(env["NO_PROXY"], "localhost,127.0.0.1,::1,sandbox,127.0.1.1");
+        assert_eq!(env["no_proxy"], env["NO_PROXY"]);
         let env = default_env("/home/sandbox", None, None);
+        assert_eq!(env["NO_PROXY"], "localhost,127.0.0.1,::1,sandbox,127.0.1.1");
+        assert_eq!(env["no_proxy"], env["NO_PROXY"]);
         assert!(!env.contains_key("HTTPS_PROXY"));
         assert!(!env.contains_key("SB_CAP_SOCK"));
     }
@@ -877,6 +885,20 @@ mod tests {
         assert_eq!(signal_of(b"{\"signal\":\"SIGTERM\"}"), libc::SIGTERM);
         assert_eq!(signal_of(b"{}"), libc::SIGKILL);
         assert_eq!(signal_name(libc::SIGKILL), "SIGKILL");
+        // Every other signal is the one word the broker keeps for them (lib.rs `agent_signal`).
+        for sig in [libc::SIGBUS, libc::SIGUSR1, libc::SIGUSR2, libc::SIGXCPU, libc::SIGSYS, libc::SIGRTMIN()] {
+            assert_eq!(signal_name(sig), "SIGUNKNOWN", "{sig}");
+        }
+    }
+
+    #[test]
+    fn a_real_process_ended_by_sigbus_or_sigusr1_is_named_as_the_broker_expects() {
+        for (name, want) in [("USR1", libc::SIGUSR1), ("BUS", libc::SIGBUS)] {
+            let st = std::process::Command::new("sh").args(["-c", &format!("kill -{name} $$")]).status().unwrap();
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(st.signal(), Some(want));
+            assert_eq!(signal_name(want), "SIGUNKNOWN");
+        }
     }
 
     #[test]

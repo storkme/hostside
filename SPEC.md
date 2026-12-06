@@ -119,7 +119,12 @@ protocol*; the codec, type numbers, refusal words and bodies are the
   (docs/engine.md: the guest knows no name of the broker's). Runner ids,
   sessions and the runner's name never reach a client.
 - **Every call has a limit** (180 s for one runner call; a create boots and
-  waits for the agent's `ready`, a stop waits for the halt's grace).
+  waits for the agent's `ready`, a stop waits for the halt's grace). One call
+  may take the runner longer than that: a create from `source.from`, whose
+  copy of the source's disk has 600 s on the runner. A copy and boot not done
+  in 180 s is a create the broker gives up on: `broker_upstream` (502), its
+  row failed; whatever guest the runner goes on to make has no live row, and
+  the sweep's orphan rule deletes it.
 - **A call made for a `/v1` request carries that request's id**, in
   `Broker-Request-Id` (the 16 hex the client's answer has): every runner
   call and `open` made while the request is served, so the runner's log
@@ -142,7 +147,11 @@ hold open. Counted, one slot each:
 
 **Not counted**: the broker's own calls (a command's watcher, a timeout's
 kill, the sweep), so nothing an agent holds can make its network cut or an
-idle stop wait. Each slot is taken before the runner or the agent is asked,
+idle stop wait. (Nor can what it holds elsewhere: a sandbox's lock is never
+held across a wait whose length a guest or a client decides, *Calls that
+change one sandbox take turns*; a sandbox has at most eight watchers; and a
+socket is served at most 256 connections at once, *What a client can hold
+open*.) Each slot is taken before the runner or the agent is asked,
 and given back when the call ends, however it ends. One past the cap is
 refused at once with `broker_quota` (`cap: "long_calls"`), never queued: it
 clears as the agent's own long calls end, so retry later rather than give
@@ -158,8 +167,17 @@ up. `sandbox_broker_long_calls{agent}` shows the slots in use;
   watcher still records its end (and sends the `done` notice of a detached
   one).
 - **A stream already under way ends with its connection**, and its slot is
-  back at once. **An attached command runs on** (every command is the
-  agent's to keep), and its watcher records its end.
+  back at once. A `/stream` toward a guest that has stopped reading is
+  waited for while its client is there (a reader may pause): the broker
+  goes on reading the client, holding up to 1 MiB of its bytes for the
+  guest (the frame the guest has not taken and what was read after it),
+  which is how it sees the client go. A client that hangs up
+  ends the stream at once; one that closes its side leaves the guest 30 s
+  to take each frame still owed. One case has a limit whoever is there: a
+  client with more than that 1 MiB waiting is read no more, so its going
+  would not be seen, and from then a frame the guest does not take within
+  30 s ends the stream. **An attached command runs on**
+  (every command is the agent's to keep), and its watcher records its end.
 - **A call that changes something is not dropped**: an attached command
   being started, a create, a resume. It runs to its end and is recorded.
 
@@ -174,6 +192,24 @@ orphans.
 sessions or field names, nor the agent's frames. This was decided on
 2026-11-08, when the provider was Vercel: a passthrough would tie both
 agents to one provider. Step 3 changed the provider and kept the API.
+
+**What a client can hold open** has bounds of the broker's own, since its
+descriptors and memory are every agent's (and the sweep's: it reaches the
+runner over a connection of its own each time). Each listener (an agent's
+socket, the control's, the metrics port) is served at most 256 connections
+at once; one more waits unaccepted until one of that listener's ends, and
+another agent's socket is not affected. A connection that sends no request's head for 120 s, at its
+start or between two requests, is closed (a client keeping a connection
+alive opens another). A request's body has 60 s to arrive whole, else the
+call is `broker_bad_request`. An upload's body (up to `upload_max_bytes`) is
+in memory until the guest has it, and the guest sets that pace, so a body
+is read only when its upload's turn at its sandbox has come: one body a
+sandbox, and an upload waits, unread, on nothing but another upload to the
+same sandbox. What an agent's uploads hold is so at most `upload_max_bytes`
+times the sandboxes it may have (`workspaces_max`, which is also a hard
+ceiling on its bodies: it matters only for a client that sends bodies for
+sandboxes it has since stopped or deleted, whose next body then waits).
+The three numbers above are constants today, not config keys. The unit sets `LimitNOFILE=65536`.
 
 **Sandboxes are addressed by the broker's name** (`sw-<agent>-<n>`). The
 broker maps a name to its guest and current session internally. One version
@@ -245,7 +281,8 @@ and the steps' times are kept as histograms (*Metrics*).
   effective values. `disk_used_bytes` is what the workspace's sparse file
   holds on the runner. While it runs, `work_free_bytes` and
   `mem_available_bytes` are the agent's (its `pong`), absent when it does
-  not answer within 2 s.
+  not answer within 2 s (a list asks all its running guests at once, so
+  silent ones cost it 2 s together, not each).
 - `snapshot` is `{"size_bytes", "expires_at"}` for a stopped persistent
   sandbox: **its kept workspace**, with no id (no id of the runner's reaches
   a client). `size_bytes` is the runner's `disk_used_bytes`; `expires_at` is
@@ -295,8 +332,12 @@ only a subset.
   `cwd` defaults to the sandbox's. The create's `env` is under the
   command's.
 - `timeout_ms` (clamped to `timeout_max_ms`) is kept with the command and
-  armed by the broker: at it, the command is killed (`SIGKILL`). It is armed
-  again at every broker start.
+  armed by the broker: at it, the command is killed (`SIGKILL`), and its end
+  says `"timed_out": true` (the command object, below). It is armed again at
+  every broker start. A command ends when its output closes, so one whose
+  main process has exited but whose output is still held open by a child
+  (`sleep 300 &`) runs to its timeout and is then marked `timed_out`, with
+  the main process's own exit code.
 - A guest whose workspace is not `rw` (the agent found it damaged, or has
   none) runs a command as a plain exec, whose connection is its life:
   attached only; `detach` there is `broker_workspace_unavailable`.
@@ -312,7 +353,9 @@ shapes:
 
 The last line is always either `{"exit_code", "duration_ms"}` or
 `{"error": {…}}` (for example `broker_stream_cap`). A stream that ends
-without one of them broke. With `detach: true`, the response is
+without one of them broke. The exit line of a command that reached its
+`timeout_ms` has `"timed_out": true` besides (the key is there only when
+true; its meaning is the command object's, below). With `detach: true`, the response is
 `{"id", "status": "running"}`, and the broker sends a `done` notice
 (action `cmd_finished`) when it ends. `GET …/commands/{id}/logs` uses the
 same line shapes: from the first byte, or the last `tail_bytes`; while the
@@ -333,7 +376,23 @@ had). `exit_code` is null while it runs, when it is lost, and when the
 agent could not spawn it; a signal's exit is 128 + n, with `signal` its
 name. `capped`: its log reached the agent's 16 MiB cap and it was killed;
 `log_full`: the workspace had no room for more of its log; `oom`: the
-guest's OOM killer killed while it ran. `?wait=true` answers at the end;
+guest's OOM killer killed while it ran. An ended command's object has
+`"timed_out": true` besides, only when true: the command was still running,
+as far as the broker knew, when its `timeout_ms` passed, and the broker
+then sent its kill. It says the timeout was reached; it does not say what
+wrote the end. The end is reported as always: `exit_code` 137 and `signal`
+`SIGKILL`, the main process's own `exit_code` when only its output was held
+open, or `lost` if the guest never said. A command whose end the broker had
+before its timeout is never marked, however it ended (by itself, by its
+owner's kill, by an OOM, by a stop of its sandbox). One the timeout reached
+is marked even if something else then wrote its end (its owner's kill, a
+stop of the sandbox, the guest dying), so a marked object may be `lost`
+with `exit_code` null; and it is marked whether or not the broker's kill
+reached the guest, with whatever end comes later. A broker that was down
+across the deadline of a command of a running sandbox marks it when it
+starts, since the table still had it running: a plain exec's row among
+them, which is then `lost` (its connection went with the broker that held
+it). `?wait=true` answers at the end;
 `?wait=<s>` (1 to 20, clamped) answers the status at the end of the wait.
 The command runs on whatever a wait does. The table keeps every command's
 object for the life of its sandbox, so a stopped sandbox's commands are
@@ -423,7 +482,7 @@ which may name a path of its host's, stays in the broker's log).
 
 | code | HTTP | when |
 |---|---|---|
-| `broker_bad_request` | 400 | malformed JSON, a bad ID, a bad field type; a body the agent judged malformed (a path not under `/work`) |
+| `broker_bad_request` | 400 | malformed JSON, a bad ID, a bad field type; a body the agent judged malformed (a path not under `/work`); a request's body that did not arrive within 60 s |
 | `broker_unknown_profile` | 400 | the profile isn't one of this agent's |
 | `broker_refused` | 403 | a forbidden field or value (env on persistent, an unknown create field, a `source` that isn't git or from, …); an upload the agent refused whole (`reason`: `escape`, `unsupported_entry`) |
 | `broker_widen` | 403 | a profile change the agent's switch rule doesn't allow |
@@ -439,7 +498,7 @@ which may name a path of its host's, stays in the broker's log).
 | `broker_workspace_unavailable` | 409 | the guest's workspace is `ro` or `none`: no upload, no detached command |
 | `broker_logs_gone` | 410 | the logs of a command the agent no longer keeps (see *Limits*); its object stays |
 | `broker_too_large` | 413 | a JSON body over 1 MiB, an upload over 32 MiB, one that unpacks past its cap, a file over the agent's 64 MiB |
-| `broker_clone_failed` | 422 | a create's `git clone` failed or ran out of `clone_secs`: git's `exit_code` and `stderr_tail` (its last 2 KiB of stderr, the caller's own content returned to the caller, never logged); the sandbox is stopped and deleted, its usage ledgered |
+| `broker_clone_failed` | 422 | a create's `git clone` failed or ran out of `clone_secs`: git's `exit_code` (128 + the signal's number if a signal ended it, as every command's) and `stderr_tail` (its last 2 KiB of stderr, the caller's own content returned to the caller, never logged); the sandbox is stopped and deleted, its usage ledgered |
 | `broker_upstream` | 502 | the runner failed or did not answer, or the guest closed a connection mid-call: `upstream_status` and `upstream_code` are the runner's (null when it did not answer). Nothing is mirrored any more: always 502 |
 | `broker_disk_full` | 507 | the workspace had no room for an upload |
 | `broker_internal` | 500 | a broker bug (or a call the runner refused as badly built) |
@@ -476,7 +535,7 @@ How the runner's and the agent's words map:
 | agent | `no_such_command` | `broker_logs_gone` for logs; `lost` for a status |
 | agent | `spawn` | the command's exit (`exit_code` null, `status: finished`), not a refusal |
 | agent | `io_error`, `bad_frame` | `broker_internal` |
-| agent | `unknown_frame` | `broker_internal`, its message saying the image's agent refused a frame the broker sent (the agent's message names the type): most often the two are not of one build (rebuild the image, deploy both from one commit). An agent whose `ready` is of another protocol version is refused the same way before a frame is sent |
+| agent | `unknown_frame` | `broker_internal`, its message saying the image's agent refused a frame the broker sent (with the type's number, if the agent's message names one; nothing else the agent says is repeated): most often the two are not of one build (rebuild the image, deploy both from one commit). An agent whose `ready` is of another protocol version is refused the same way before a frame is sent |
 
 ### Limits: clamped or refused
 
@@ -517,6 +576,12 @@ How the runner's and the agent's words map:
   `broker_quota`, `cap: "detached"`; an attached command at the limit runs
   as a plain exec instead (its connection is its life: a client that hangs
   up on it ends it), so a quick `ls` is never refused while builds run.
+  The broker holds the same limit from its own count of the commands it
+  watches in a sandbox (each watcher is a task and a connection to the
+  guest), and at eight does not ask the agent: what answers as the agent
+  may be the guest's root, which would never say `too_many`. A command
+  whose end the guest will not report keeps its place until its
+  `timeout_ms` or the session's end.
 
 ### Byte caps on streams
 
@@ -547,12 +612,35 @@ How the runner's and the agent's words map:
   event. The broker can't see a client that goes after that check, so a
   client that gave up on a create still looks at its list.
 - **Calls that change one sandbox take turns:** create, delete, stop,
-  resume, extend, profile and file uploads. Each holds the sandbox's lock
+  resume, extend, profile and grants. Each holds the sandbox's lock
   from its first runner call to its last table write, and reads the sandbox
   again once it has the lock, since the call before it may have changed it.
   A request body is read and checked before the lock is taken, so a slow
-  client can't hold it. Streams never hold it. The sweep takes the same lock
-  (see *Sweep*). (The runner's own calls on one guest take turns too.)
+  client can't hold it. Streams never hold it. The sweep and the control
+  socket take the same lock (see *Sweep*, *Control socket*). (The runner's
+  own calls on one guest take turns too.)
+- **A file upload holds that lock only to judge the sandbox and record the
+  taint** (running, not `allow-all`). The write itself is an exchange with
+  the guest's agent, whose pace the guest sets (up to 10 minutes), so it is
+  made outside the lock, in a turn that only uploads to the same sandbox
+  take: they reach the agent one at a time, in order, and one waiting for
+  its turn has its body unread (so a client that is slow with a body, up to
+  the 60 s a body has, holds up its own other uploads to that sandbox and
+  nothing else). Nothing that takes
+  something away from a guest (a stop, a delete, a narrower profile or
+  grants, the sweep's cut, the operator's revoke and stop) waits on an
+  upload. One whose sandbox is stopped or deleted under it fails as any call
+  on a guest that went (`broker_upstream`, `broker_not_running`); its taint
+  stays recorded. So a stop or a delete does not wait for an upload to
+  finish: the guest may end with the upload's tree half in place (the agent
+  unpacks an upload aside and moves it into place at its end, entry by
+  entry), the upload's caller is told it failed, and a kept workspace
+  stopped that way is resumed, or copied by `source.from`, as it then is.
+  A client that needs an upload whole before a stop waits for the upload's
+  answer first. An upload under way counts as use for the idle rule, as a
+  file read does. What the lock is held across always has a limit of the
+  broker's or the runner's own (a create's boot and clone, a resume's boot);
+  never a wait whose length the guest alone decides.
 
 ## What the broker asks of the runner on create
 
@@ -735,7 +823,14 @@ they are (`*.suffix` entries included) and judges every address a name
 resolves to (global unicast alone; never the host's own networks).
 `allow-all` is the proxy's `any_name`; the address rule still holds. A
 profile change is `PUT /v1/vms/{id}/names`, and the proxy closes every open
-tunnel the new list no longer allows. Plain HTTP is not served (the guest's
+tunnel the new list no longer allows. A change the runner fails (its own
+error, or no whole answer; not its refusal of a change it will not make) may
+have reached the proxy all the same, so it **fails closed, as a grants change
+does**: the guest is stopped (a `stopped` notice, reason `sweep`), the call
+is `broker_upstream`, and the row's profile is unchanged, so a proxy never
+runs on with a list its row does not record. (Not covered: a broker that
+dies between the runner's answer and its own write of the row; nothing
+compares a running proxy's list with the row afterwards.) Plain HTTP is not served (the guest's
 bridge answers it 405); every allowed connection is a TLS or other stream to
 port 443.
 
@@ -750,8 +845,15 @@ profiles and grants, with the grant-specific rules above:
 Anything else is refused with `broker_widen`. Widening beyond an agent's own
 named profiles is out of scope for the MVP (later it is an approval). Under
 `own-profiles`, a sandbox can reach `github.com` or a package registry again
-after running untrusted code. Those hosts are poor exfiltration channels
-(nothing reads anonymous requests back to an attacker), but not zero.
+after running untrusted code. Those hosts themselves are poor exfiltration
+channels (nothing reads anonymous requests back to an attacker), but not
+zero. That holds for a name served from its own addresses. A name served
+from an edge it shares with other sites (most package registries are behind
+a CDN) very likely admits every site on that edge, an attacker's own among
+them, because the proxy judges the name asked for and its addresses and
+does not read the TLS inside the tunnel (docs/runner.md, *One connection*).
+(That the proxy does not read it is the code's; what a shared edge then
+does with the connection is inferred, not tested.)
 
 File uploads (`PUT …/files`) are refused while a sandbox is `allow-all`. They
 are allowed under an allowlist, because the assistant's `web` task needs `package.json` and the lockfile
@@ -795,7 +897,8 @@ running session is narrowed. A resume of a running sandbox sets its names
 again and boots nothing; it keeps its session and its network clock.
 
 A resume in flight counts against the cap group's `running` cap until its
-row says running. Its place is given up however the resume ends, whether it
+row says running: the cap is checked and the place claimed in one step, so
+resumes at once cannot pass it together. Its place is given up however the resume ends, whether it
 succeeds, fails or the client hangs up.
 
 ## Persistence and reminders
@@ -856,7 +959,8 @@ All sizes are MiB (the runner's `_mib`), named `_mb` to match `/v1`.
 **Agent configuration.** `[agents.<name>]` may set `idle_secs` (non-negative;
 0 disables that agent's idle stop) and `timeout_default_ms` (1 through
 `timeout_max_ms`). `daemon_entrypoint` must be an absolute, printable
-non-whitespace ASCII path of at most 256 bytes with no `..`. `bundle` must
+non-whitespace ASCII path of at most 256 bytes with no `..` and no double
+quote. `bundle` must
 match `^[a-z0-9][a-z0-9-]{0,39}$`. `grants` is a table of names matching
 `^[a-z0-9][a-z0-9._-]{0,63}$`; each grant's `scope` and `limits` must be TOML
 tables and `egress` defaults to true. `grant_sets` names must be ordinary
@@ -896,7 +1000,7 @@ for the metrics (*Metrics*).
 
 | condition | action | notice |
 |---|---|---|
-| on a runner but not in the table, with this database's own tag (`v-<tag>-<digits>`) | delete it (a row the broker gave up on, whose guest still runs, is stopped and ledgered first); log at error level | none; metric |
+| on a runner but not in the table, with this database's own tag (`v-<tag>-<digits>`) | delete it (a row the broker gave up on, whose guest still runs, is stopped and ledgered first); log at error level. The pass waits 30 s for the runner's answer to the delete, all orphans at once, and leaves a slower one to the next pass: the rows below, the cuts and the stops of other sandboxes are behind it | none; metric |
 | on a runner, not in the table, and NOT of this database's tag (another broker's, a fresh database's, a hand-run guest) | log once; never delete | none; metric (`sandbox_broker_foreign_sandboxes`) |
 | in the table but gone from its runner | mark gone | `stopped` (reason `sweep`) |
 | running in the table, but the runner has it stopped (its deadline, a crash, the grace run out, the runner's restart) | ledger its `last_end.usage`; mark stopped; its running commands lost | `stopped`, reason `timeout` (`deadline`), `crash` (`crash`, `killed`) or `host_restart` (`runner_restart`) |
@@ -910,6 +1014,14 @@ for the metrics (*Metrics*).
 
 There is no snapshot pass: a kept workspace is the sandbox's, and goes with
 it.
+
+**"Used"**, for the idle expiry and the reclaim's order, is `last_used`, and
+every call its agent makes on a sandbox by name moves it: a status read and
+a call that is then refused included, not only a create, a resume, a
+command or an upload. An agent that reads its stopped workspaces' status
+often enough therefore keeps them from ever being "unused" or the least
+recently used; `evictable` and the reclaim's order are no defence against
+an agent that wants its workspaces kept.
 
 **The network clock and profile limits.** The clock is `net_since`, the time
 the network last left `deny-all`; a switch from one open profile to another
@@ -935,7 +1047,11 @@ notice is a `done` with `action: delete` and `reason:
 "disk_pressure"` — the same shape as a time delete, with the reason added.
 A row of an agent no longer in config is judged by the defaults (the
 sweep's `persistent_unused_secs`, `evictable` true) — a config edit must
-never stop the sweep.
+never stop the sweep. A row whose runner is no longer in config is left as
+it is, with an error in the log at every pass: its guest cannot be reached
+from this broker (a call on it by its agent is `broker_upstream`), and the
+runner's own deadline is what ends it. Each pass runs in a task of its own,
+so one that fails costs that pass, and the next runs at its time.
 
 **A delete on a running sandbox** (the agent's or the sweep's): the broker
 stops it first, so the stop's usage reaches the ledger, then deletes it.
@@ -947,7 +1063,10 @@ quota stop, which the sweep does not do.
 network cut, the deletes, marking it gone) and reads its row again, so a
 call mid-way on that sandbox finishes first. It acts only if the row still
 says what it acted on: a resume or create in flight is left alone. It waits
-at most 30 s for the lock, then leaves that sandbox to the next pass.
+at most 30 s for the lock, then leaves that sandbox to the next pass. The
+lock is never held across a wait whose length a guest decides (an upload's
+exchange with the agent is outside it, *Calls that change one sandbox take
+turns*), so a guest cannot make its own cut or stop wait.
 
 Thresholds are config; the numbers above are the example config's
 (`deploy/config.toml`). The code defaults differ where it matters: no time
@@ -970,10 +1089,31 @@ the command ends and carries no output, so the broker never reads output it
 is not streaming to a client. The watcher records the end in the table and,
 for a `detach: true` command, sends the `done` notice (`cmd_finished`, with
 its `exit_code`; a `lost` command's too, with `exit_code` null). A wait that
-breaks while the guest still runs is asked again; one the agent cannot answer
+breaks while the guest still runs is asked again, after 2 s the first time
+and twice as long each time after, up to a minute; one the agent cannot answer
 (its `ready` of another protocol version, or no knowledge of the `wait`
 frame: an image and a host not of one build) is the command's loss, since
-every asking would have the same answer. **A broker that starts**
+every asking would have the same answer. The wait is held only while the
+command's row says `running`: an end written by another hand (the command's
+own stream, a wait, a stop) releases the watcher at once, and any frame on
+a wait but its `exit` ends that wait. **A command at its `timeout_ms`** is
+sent a SIGKILL, its row marked `timed_out` first, if it is still `running`
+(so no end the kill brings is recorded without the mark, and a broker that
+starts between the kill and the end finds it; the mark is never taken
+back, and a kill that does not reach the agent leaves the row `running`
+with it), and **a SIGKILL sent to a command is an end that is due**,
+the timeout's and the owner's own (`…/kill` with `signal` 9) alike: once
+the kill has gone to the agent (answered or not), the broker asks the agent
+for the command's end itself, on a connection of its own, whatever the
+watcher is doing. An end the agent says within 10 s of being asked is
+recorded as it is; so is one another hand writes meanwhile. An agent that
+was asked and did not say it, or that took the kill and would not be asked,
+has the command `lost` and its watcher released, so a guest cannot keep a
+killed command's row `running` and its watcher's place taken. Any other
+signal a command may ignore, and nothing follows from it. A kill that could
+not be sent (the guest would not open) leaves the row `running`: its true
+end is still to come, by the watcher or the session's end. **A broker that
+starts**
 re-arms every `timeout_at` and starts a watcher for every command the table
 has as running; one the agent no longer has is `lost`. A command a stop
 ends is `lost` (the agent writes no exit at a halt); both ends are final.
@@ -1041,7 +1181,8 @@ and pulls in a sweep).
 - `commands`: the broker's record of every command (`c-<n>`) of a sandbox,
   which outlives the agent's pruning: its session, `status`, `exit_code`,
   `signal`, `capped`, `log_full`, `oom`, its start and end, `timeout_at`,
-  and `kind` (`attached` or `detached`, as `/v1` asked). A command from
+  `kind` (`attached` or `detached`, as `/v1` asked) and `timed_out` (it
+  was still `running` when its `timeout_at` passed). A command from
   before step 3 is `lost`.
 - `events`: time, agent, op, sandbox, HTTP status, exit code, bytes in and
   out. **Never content.**
@@ -1106,7 +1247,7 @@ logs), kills and notices are not kept:
 | `stop` | `was` (its status), `session` (the one it stopped, if any) |
 | `resume` | `was`, `profile` (the one it booted under), `disk_mb` (a growth, if any) |
 | `delete` | `was` |
-| `session` | one per session whose end is ledgered (any end: a stop, a delete, the sweep's, a deadline or a crash it saw): `session`, `end` (the word of `sandbox_broker_guest_ends_total`), `runner_reason`, `usage` (as the stop's answer has it), `names`: the hostnames its proxy granted and refused, and `caps`: per-grant `{"granted": n, "refused": {"<word>": n}}` counters from the runner, each bounded to 256 names plus `"(others)"` (docs/runner.md, *The library*) |
+| `session` | one per session whose end is ledgered (any end: a stop, a delete, the sweep's, a deadline or a crash it saw): `session`, `end` (the word of `sandbox_broker_guest_ends_total`), `runner_reason`, `usage` (as the stop's answer has it), `names`: the hostnames its proxy granted and refused, and `caps`: per-grant `{"granted": n, "refused": {"<word>": n}}` counters from the runner, each bounded to 256 names plus `"(others)"` (docs/runner.md, *The library*), and to 20 KiB (`names`) and 8 KiB (`caps`) of JSON: a list over that keeps the entries something was granted under first, then the refused-only ones while they fit, and adds the counts of the rest to `"(others)"`, so a guest that makes its proxy refuse many long names shortens that list and nothing else of the row |
 | `grants` | a change of active grant names: `from`, `to`; a control revoke has `by: "control"` |
 | `stream` | the target `unix` path or `port`; never its bytes |
 
@@ -1127,9 +1268,13 @@ logs), kills and notices are not kept:
   `<key>_truncated: true` beside it when cut; and no row's details exceed 32
   KiB. The 1 MiB body of a request is no longer the size of a row.
 - **Limitations.** Only the top-level command is kept: `bash -lc "<string>"`
-  keeps the string, not what it spawns. Anything secret-shaped is refused
-  before it is stored (*Secret-shape check*); anything subtler would be
-  stored, which is why the audit stays on the host and expires. The names
+  keeps the string, not what it spawns. Anything secret-shaped in what the
+  *Secret-shape check* reads (`env`, the command string, `args`, an upload's
+  contents) is refused before it is stored. The check does not read the
+  other strings a row keeps (a git URL's path and query and its `revision`,
+  a `cwd`, a file's or an upload's `path`, a stream's `unix` path): a secret
+  put in one of those is stored as given, as anything subtler than a shape
+  would be, which is why the audit stays on the host and expires. The names
   are the proxy's, per session (one boot), so a name asked for twice in a
   session is one entry; a name the guest reached by another way (there is
   none: H-6) would not be in it.
@@ -1191,6 +1336,13 @@ exactly what it was.
 | `GET /control/v1/sandboxes` | the fleet: every agent's sandboxes that are not deleted, newest first, with name, agent, status, profile, `grants`, `persistent`, `tainted`, `revoked`, runner, `mem_mb`, `disk_mb`, `created`, `last_used`, and `net_since` (null on `deny-all` or stopped) |
 | `POST /control/v1/sandboxes/{name}/revoke` | network and capabilities revoked. A running sandbox: its proxy list is swapped to `deny-all` and its grants to `{}`; the network swap kills open tunnels and the grant swap cuts capability streams. A stopped one: its stored profile is forced to `deny-all` and its stored grants to `[]`, so the next resume starts shut. If either runner update fails, the guest is stopped instead (fail closed). The `revoked` mark is sticky. |
 | `POST /control/v1/sandboxes/{name}/stop` | the emergency stop: any running sandbox, from outside the agent. A non-persistent one is deleted by the stop, as any stop's is |
+
+A revoke and a stop take the sandbox's turn as any change does, behind a
+call already mid-way on it; no such call's length is the guest's to set
+(an upload's exchange with the agent is outside the turn), so they wait
+for the broker's and the runner's own bounded steps at most (the longest:
+a create's clone, `clone_secs`). Each runs to its end once begun, whether
+or not the operator's client stays for the answer.
 
 Bodies are empty or `{}`; a body with fields is `400`, so a field a later
 version adds cannot pass quietly for an old client's no-op. Refusals are

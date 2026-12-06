@@ -138,7 +138,13 @@ connection past the cap has no name and counts under none. A name's
 `policy_changed` or `bad_frame` too (so one connection can be a grant and a
 refusal, as in the totals). At most `NAMES_MAX` (256) names are counted on
 their own; every name past them counts under `"(others)"`, which no
-hostname can be. The names go to the control channel's `counters` answer
+hostname can be. **A granted name comes before a refused one**: a guest
+chooses what it asks for and a refusal costs it nothing, so with all 256
+places taken a name that is granted takes the place of one that was only
+ever refused, whose refusals move to `"(others)"`. A guest that asks for
+256 junk names first does not thereby send its later grants to
+`"(others)"`. A grant is counted under `"(others)"` only once 256 names
+that were each granted are counted. The names go to the control channel's `counters` answer
 alone: never to the log. A whole answer stays under 256 KiB (257 entries of
 253-byte names, every word at its largest, is about 203 KiB).
 
@@ -256,6 +262,18 @@ socket. Per connection, in order:
    directions run on one task and the end is decided in one place, so a
    guest's `rst` never interleaves with a data frame.
 
+   **What the tunnel carries is not read.** The proxy judged the name in
+   the request (step 3) and the addresses it resolved to (step 4), and
+   nothing after: the TLS the guest then speaks, its server name (SNI)
+   and the `Host` inside it are the guest's own. For a name on its own
+   addresses that is the same thing. For a name served from an edge it
+   shares with other sites (a CDN) it is not: the connection goes to the
+   allowed name's address, and which site answers there is chosen by the
+   server name the guest sends. So a guest on an allowlist can very
+   likely reach every site on the same edge as a listed name, one of its
+   own included (inferred from how such edges route; not tested against
+   one).
+
 At most **64 tunnels** per proxy at once (and handshakes count); past that a
 connection is closed before its greeting is read (`cap`).
 
@@ -349,7 +367,7 @@ For a capability-enabled guest, the runner binds `v.sock_1081` in the jail,
 chowns it to the guest's slot uid, and starts one `sb-cap-front` as
 `cap_uid_base + slot`. Its `memory.max` is `limits.cap_front_mem_mib` and its
 `pids.max` is 16. The listener is fd 3. The binary gets `--front
-<cap_front_sock>` and JSON-lines control on stdin/stdout: `ready`, `revoke`,
+<cap_front_sock>`, an empty environment, and JSON-lines control on stdin/stdout: `ready`, `revoke`,
 `counters`, and `shutdown`. A dead front ends its guest. A guest without
 capabilities gets no front.
 
@@ -512,10 +530,25 @@ than the state directory, a state directory whose jail paths would pass the
 107 bytes of a socket's name, a user that is not there, an overhead of 0, or
 a `mem_budget_mib` smaller than one guest of `mem_mib_max` (with its two
 overheads) stops the start.
-`[limits]` may be left out (the values above are the defaults, but
-`mem_mib_max`, whose default is 2048) but not
-half-written wrongly. `sb-runner --check-config [PATH]` validates, prints what
-it found, and starts nothing.
+`[limits]` may be left out but not half-written wrongly. The values above
+are the defaults, but three that the example sets for its host:
+`mem_budget_mib` (default 3584), `mem_mib_max` (default 2048) and
+`max_lifetime_secs` (default 86400). `sb-runner --check-config [PATH]`
+validates, prints what it found, and starts nothing.
+
+**The disks and the state filesystem.** Disks are sparse and admitted by
+their sizes: `disks_max_bytes` bounds the sum of the sizes, and
+`state_reserve_bytes` is asked of the filesystem's free space at a create and
+at a growth alone. Nothing stops a guest from filling the disk it was
+admitted with, so the two limits protect the host only when the state
+filesystem holds at least `disks_max_bytes + state_reserve_bytes`: give the
+state directory a filesystem of its own of that size, or lower
+`disks_max_bytes` to fit the one it has. Where the filesystem is smaller the
+runner still starts, and says so: a `warning:` line of `--check-config`, and
+a warning in the log at every start. On such a host guests writing their own
+disks can bring the filesystem to zero free; creates and growths are then
+refused (`limit`), and a record that cannot be written is an error in the
+log.
 
 ### State, and the jail
 
@@ -577,7 +610,8 @@ a chroot that already exists, as the trials' `06b-jailer-fg.sh` did):
    `no_new_privs`, `PR_SET_PDEATHSIG` `SIGKILL` (after the uid changed: the
    kernel clears it on a change of credentials), and a check that the parent
    is still there; nothing in the child allocates. Its environment is
-   `RES_OPTIONS=timeout:2 attempts:2` (glibc's resolver: a lookup that never
+   `RES_OPTIONS=timeout:2 attempts:2` and nothing else, the runner's own
+   variables cleared (glibc's resolver: a lookup that never
    answers releases its place, of the eight). The listener must reach the
    binary without close-on-exec (a `dup2` onto its own number leaves the
    flag: the runner clears it). It sends
@@ -662,7 +696,11 @@ at the fork, before anything could reap the child: never to a pid that was
 reaped and reused), awaited 5 s. Then, always: the proxy's last counters and `shutdown` (SIGKILL if it
 has not exited 5 s after), and the front's the same; `cgroup.kill` written to
 `proxies/<id>` and to `cap_fronts/<id>`, so that a child either side left
-behind dies with it; the console's pipe drained to its end; `cpu.stat`
+behind dies with it, each waited 2 s for `populated 0`, and to `guests/<id>`
+if it still holds a process once the guest's own is gone (whatever the
+guest's process left behind under the slot's uid), waited 5 s, as the
+guest's own process is after its SIGKILL; the console's pipe drained to
+its end; `cpu.stat`
 read once more if the cgroup is still there (the last 5 s reading stands if
 the jailer removed it first, so a session's CPU is exact to within 5 s at
 worst); the disk chowned back to root 0600; the jail and the guest's and the
@@ -670,15 +708,50 @@ proxy's cgroups removed; the slot freed. One exception, fail closed: a
 process that survives SIGKILL for 5 s (uninterruptible, in the kernel) still
 holds its slot's uid and CID, so it is left everything (the jail, the
 cgroups, the disk as the guest's), the record says `killed` and `stopped`,
-and **the slot stays taken** until a restart (its record keeps the slot; the
-guest's `start` and `delete`, and a create of its id, are `conflict` until
-then); the restart, too, leaves a slot taken when a stale cgroup will not
-empty. **CPU time** is read from the guest's
+and **the slot stays taken** until a `delete` or a restart finds the process
+gone (its record keeps the slot; the guest's `start` and disk growth, a
+`copy_of` of its disk, and a create of its id, are `conflict` until then: the
+process may still hold the disk open). A kept slot is asked about again only
+there: a `delete` of the guest writes `cgroup.kill` to its three cgroups once
+more and waits as above, and if all three are empty the jail and the cgroups
+go, the slot is freed and the guest is deleted; if not, it is `conflict` and
+everything stays. A restart asks the same of every stale cgroup, and it too
+leaves a slot taken when one will not empty. **CPU time** is read from the guest's
 cgroup's `cpu.stat` (`usage_usec`) **every 5 s while it runs** (and written
-to the record each time) **and once more when it ends**. If `proxies/<id>`
-or `cap_fronts/<id>` still holds a process after its `cgroup.kill`, the jail
-and the cgroups stay and **the slot is not freed**: its uids are not given to
-another guest while a process of theirs lives.
+to the record each time) **and once more when it ends**. If `guests/<id>`,
+`proxies/<id>` or `cap_fronts/<id>` still holds a process after its
+`cgroup.kill`, the jail and the cgroups stay and **the slot is not freed**:
+its uids are not given to another guest while a process of theirs lives. The
+same holds for a boot that fails: a proxy whose start failed and that is
+still in its cgroup after the kill keeps the slot taken.
+
+**An end that stops half-way** (its task gone without an answer, as after a
+panic; a caller that hangs up does not do this, see *The API*) leaves the
+record `stopping` and the session parked with its slot, its jail and its
+cgroups. Whoever next has the guest's turn for an end takes it up from the
+start, each step safe to repeat: the session's own task at the deadline (H-7)
+or when the process ends, a `stop`, and `delete`. What the first attempt had
+already read of the proxy's last counters is lost with it, so that session's
+bytes and names may be missing. Its reason is the one the first attempt had
+come to (`halt` for a stop whose guest then ended by that halt, not `crash`;
+`killed` once either attempt's grace ran out); what asks for the second
+attempt decides it only when the first stopped before it had one.
+
+**What nothing takes up.** A record left `starting` or `stopping` by a task
+that ended without an answer has no timer of its own in the runner, and the
+runner does not look for such records while it runs. A `stopping` one is
+finished at its deadline or its process's end if its session's task still
+lives (the task that panicked was the call's), and by a `stop` or a `delete`.
+If the session's own task was the one that panicked, nothing in the runner
+ends that session until a `stop`, a `delete` or a restart, **its deadline
+included**. A `starting` one keeps its slot and its memory budget until a
+`delete` or a restart: a `start` and a `stop` of it are `conflict`. The
+broker's sweep sends that `delete` for a guest its table has given up on (a
+create that failed there), and a `stop` for a running session that has been
+idle past its limit; a `starting` record left by a start of a guest the broker
+still keeps stopped is asked for by nobody, and stays until that guest is
+deleted or the runner restarts. No panic that leaves such a record is known;
+this is what one would leave.
 
 The reason in `last_end` says what ended the process: `halt` (stop or
 delete), `deadline`, `crash` (the guest ended on its own, whatever was asked
@@ -721,11 +794,35 @@ span that holds the id, so every line its handler logs is marked with it
 (`call{request_id=…}: created id=…`), and its answer is one line more,
 `answered`, with the method, the route as the router has it (never the
 path; `none` for a path that is no route), the guest's id where the path
-names one of an id's shape, the status and the time in ms. A request
+names one of an id's shape, the status and the time in ms. A call whose
+caller hung up has the same line, written when its work ends, with the
+status the answer would have had (its `ms` is the work's, past the caller's
+wait). A request
 without the header (the broker's own sweep and watchers) is served as
 before and has no line of its own; a header that is not that shape is read
 as none, so nothing but hex reaches the log. A guest's own later lines (its
 deadline, its end on its own) belong to no request and carry no id.
+**A call that changes something runs to its end, whoever waits.** Every
+call but `GET` and `open` is run in a task of its own, and the connection
+only waits for its answer: a caller that hangs up mid-call (the broker's
+180 s limit on one call, a broker that restarts) ends the wait, never the
+work. The create still boots its guest or undoes itself, the stop still
+frees the slot and writes `last_end`, and a later call on that guest waits
+for the turn as ever. What the caller gave up on is the broker's to settle
+(its sweep stops and deletes the guest of a row it gave up on). A copy may take
+longer than the broker waits (600 s against 180 s): its create then answers
+nobody, and the guest it makes is one the broker deletes. A task that ends
+without an answer (a panic) is `internal`, and what it left between two
+states is cleared by `delete` (below) or, for a session, by a `stop` or at
+its deadline (*Ending a guest*, *What nothing takes up*). A boot that ends
+so sends the process it spawned SIGKILL through its pidfd on the way out,
+before the guest's turn is free: until the jailer has joined `guests/<id>`
+(it starts as root in the runner's own cgroup) that descriptor is all that
+ties the process to the guest, and the `delete` that clears the guest by its
+cgroups would not see it. A runner that stops ends such a jailer with
+itself (the parent-death signal holds until the jailer's `setuid`, and the
+unit's `KillMode=control-group`).
+
 Errors are `{"error":{"code","message"}}`, with a closed `code`:
 `bad_request` (400), `not_found` (404), `exists` (409), `conflict` (409: the
 guest is in the wrong state), `limit` (429: no slot, no memory budget, over a limit, or the
@@ -755,12 +852,12 @@ The entries are passed to the proxy as they are. `"any_name": true` stands for
 | `GET /v1/vms` | | | `{"vms":[guest…]}` |
 | `GET /v1/vms/{id}` | | | the guest |
 | `POST /v1/vms/{id}/start` | `{"vcpus","mem_mib","names","any_name","deadline_ms","principal","grants","cap_enabled","daemon_entrypoint","bundle"}` | boots a stopped guest on its disk and registers capability fields when enabled | the guest; a failed boot is `boot_failed` and the guest stays stopped, its disk kept |
-| `POST /v1/vms/{id}/stop` | | ends it (*Ending a guest*); keeps the disk | the guest, with `last_end` |
+| `POST /v1/vms/{id}/stop` | | ends it (*Ending a guest*); keeps the disk. A guest left `stopping` by an end that stopped half-way is taken up and ended | the guest, with `last_end`; `conflict` for a guest that is stopped or `starting` |
 | `POST /v1/vms/{id}/disk` | `{"new_mib"}` | step 3: grows a **stopped** guest's disk (a sparse truncate of `work.ext4`, the record's `disk_size_bytes` with it); within `disk_mib_max`, the growth within `disks_max_bytes`; the agent grows the filesystem at its next boot | the guest; a shrink is `bad_request`, a running guest `conflict`, the same size no change |
 | `POST /v1/vms/{id}/deadline` | `{"deadline_ms"}` | moves the deadline of a running guest (its task re-arms); on a stopped guest it is kept in the record, and a `start` sends its own | the guest |
 | `PUT /v1/vms/{id}/names` | `{"names":[…],"any_name":false}` | the proxy's policy swapped (`{"op":"policy"}`, `ok` awaited); a guest that is not running is `conflict` | the guest |
 | `PUT /v1/vms/{id}/grants` | `{"grants":{…}}` | replaces live capability grants, bumps the registration generation, and revokes the front when a grant is removed or changed | the guest; a stopped or capability-disabled guest is `conflict` |
-| `DELETE /v1/vms/{id}` | | ends it if it runs; removes its disk and record | 204; a directory that will not go is `internal`, and the record stays |
+| `DELETE /v1/vms/{id}` | | ends it if it runs; removes its disk and record. Also the way out of a record a call left between two states (its task gone without an answer): `stopping` with its session parked, the end is taken up again; `starting` with no session, whatever still runs in the guest's three cgroups is killed through them (`cgroup.kill`, 5 s for the guest's and 2 s for each side's), the jail and the cgroups go, the slot's registration is cleared and the slot freed. A slot kept from an earlier end (*Ending a guest*) is asked about once more the same way | 204; a directory that will not go is `internal`, and the record stays; `conflict` while a slot is kept for a process that is still there (a survivor of SIGKILL, or of the `cgroup.kill` of an unfinished start) |
 | `POST /v1/vms/{id}/open` | `Connection: upgrade`, `Upgrade: sb-agent` (else `bad_request`) | connects to the agent's port (`CONNECT 2500\n` on `v.sock`, `OK …\n`, a byte at a time), answers 101, then relays bytes both ways until either side closes, reading none | 101, then the agent's protocol (its `ready` frame is the broker's to read) |
 
 **Deadlines**: `deadline_ms` is milliseconds since the Unix epoch on the wire.
@@ -803,7 +900,10 @@ before while a new one runs. **Usage of a session**: `cpu_usec` as above;
 `duration_ms` from the runner's monotonic clock, the jailer's start to the
 process's end; the bytes from the proxy's last counters, and `names`, the
 hostnames those counters give (*The library*, `Counters::names`), as they
-are; `caps`, the per-capability counters returned by `clear(slot)`, are
+are where they are what a proxy counts (a hostname as a policy's exact entry
+is judged, or `(others)`; 257 at most; a refusal's word of at most 32
+lower-case letters and underscores) and dropped where they are not, so a
+proxy that was taken over writes nothing else into the record; `caps`, the per-capability counters returned by `clear(slot)`, are
 likewise for the broker's private audit (ADR-0009), in the answer and the
 record (root's `meta.json`, until the guest's next end or its delete) and
 nowhere else. An end the runner did not see the proxy's last counters of
@@ -846,7 +946,8 @@ assumed out of its VMM as its slot's uid) found eight faults; all are taken
    map under its write lock, the create's turn already taken, before a slot.
 3. **`free_slot` freed every slot of an id**, a kept one too: a session frees
    its own slot by index, and a guest whose slot is kept neither starts nor
-   goes until a restart. A failed boot whose process survives its SIGKILL
+   goes until a restart (since then: or until a `delete` that finds the
+   process gone). A failed boot whose process survives its SIGKILL
    keeps its slot too, and nothing is removed under it.
 4. **The stale-slot guard was dead under `ProtectProc=invisible`**: it fails
    closed, through the record's slot, or every slot (*A runner that starts*);

@@ -122,8 +122,13 @@ pub fn put(conn: &Arc<Conn>, reader: &mut Stream, req: FilesPut, state: &Arc<Sta
         Err(e) => return cleanup(conn, code::IO_ERROR, format!("the staged tar: {}", e.kind())),
     };
     if let Err(e) = tarput::extract(&mut archive, &tree_path, USER) {
-        let c = if hit.load(std::sync::atomic::Ordering::SeqCst) { code::TOO_LARGE } else { code::IO_ERROR };
-        return cleanup(conn, c, format!("unpacking: {}", e.kind()));
+        if hit.load(std::sync::atomic::Ordering::SeqCst) {
+            return cleanup(conn, code::TOO_LARGE, format!("unpacking: {}", e.kind()));
+        }
+        return match caused_by_the_upload(&e) {
+            Some((c, m)) => cleanup(conn, c, m.into()),
+            None => cleanup(conn, code::IO_ERROR, format!("unpacking: {}", e.kind())),
+        };
     }
     let _ = std::fs::remove_file(&tar_path);
     // Pass 3: into the destination, made now, one component at a time
@@ -138,7 +143,10 @@ pub fn put(conn: &Arc<Conn>, reader: &mut Stream, req: FilesPut, state: &Arc<Sta
     };
     if let Err(e) = tarput::merge(&tree_path, dest) {
         let _ = std::fs::remove_dir_all(&tree_path);
-        return conn.refuse(code::IO_ERROR, format!("moving into place: {}", e.kind()));
+        return match caused_by_the_upload(&e) {
+            Some((c, m)) => conn.refuse(c, m),
+            None => conn.refuse(code::IO_ERROR, format!("moving into place: {}", e.kind())),
+        };
     }
     let files = stats.files + stats.dirs + stats.symlinks;
     let _ = conn.send_json(ty::OK, &serde_json::json!({ "files": files, "bytes": total }));
@@ -248,6 +256,33 @@ pub(crate) fn is_in_the_way(e: &io::Error) -> bool {
     matches!(e.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR) | Some(libc::EXDEV) | Some(libc::EAGAIN))
 }
 
+/// The errno an error carries, or the one under it: the tar crate wraps an unpack's error with
+/// the entry's name, and the wrapper has none of its own.
+fn errno_of(e: &io::Error) -> Option<i32> {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(c) = cur {
+        if let Some(n) = c.downcast_ref::<io::Error>().and_then(io::Error::raw_os_error) {
+            return Some(n);
+        }
+        cur = c.source();
+    }
+    None
+}
+
+/// What of an unpack's failure is the upload's own doing, in the protocol's words and in a
+/// closed sentence (the tar's errors name paths, so none is passed on): a name the filesystem
+/// cannot hold, or a path that something already there is in the way of. Anything else is a
+/// fault of the workspace, `io_error`.
+fn caused_by_the_upload(e: &io::Error) -> Option<(&'static str, &'static str)> {
+    match errno_of(e)? {
+        libc::ENAMETOOLONG => Some((code::BAD_REQUEST, "an entry's name is too long for the filesystem")),
+        libc::ELOOP | libc::ENOTDIR | libc::EISDIR | libc::ENOTEMPTY | libc::EEXIST => {
+            Some((code::NOT_UNDER_WORK, "an entry's path has something in its way that is not a directory, or a directory where a file goes"))
+        }
+        _ => None,
+    }
+}
+
 /// The destination's components, judged: under `/work`, relative, no `..`,
 /// so an upload is refused before a byte is read.
 fn dest_parts(path: &str) -> Result<Vec<std::ffi::OsString>, (&'static str, String)> {
@@ -265,6 +300,9 @@ fn dest_parts(path: &str) -> Result<Vec<std::ffi::OsString>, (&'static str, Stri
     let mut parts = Vec::new();
     for c in Path::new(std::ffi::OsStr::from_bytes(rest.as_bytes())).components() {
         match c {
+            Component::Normal(name) if name.len() > 255 => {
+                return bad(code::BAD_REQUEST, "a component of the path is too long for the filesystem")
+            }
             Component::Normal(name) => parts.push(name.to_os_string()),
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
@@ -446,6 +484,91 @@ mod tests {
         assert_eq!(judged("/work/../etc"), Err(code::NOT_UNDER_WORK));
         assert_eq!(judged("/workx"), Err(code::NOT_UNDER_WORK));
         assert_eq!(judged("work/a"), Err(code::NOT_UNDER_WORK));
+    }
+
+    #[test]
+    fn what_an_upload_itself_caused_is_the_clients_and_a_fault_stays_one() {
+        use std::io::Write;
+        // A real unpack of a member whose name no filesystem holds (300 bytes in one component).
+        let dir = std::env::temp_dir().join(format!("sb-files-name-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut tar_bytes = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut tar_bytes);
+            let mut h = tar::Header::new_gnu();
+            h.set_size(2);
+            h.set_mode(0o644);
+            h.set_entry_type(tar::EntryType::Regular);
+            h.set_cksum();
+            b.append_data(&mut h, "x".repeat(300), &b"hi"[..]).unwrap();
+            b.finish().unwrap();
+        }
+        let mut archive = tar::Archive::new(&tar_bytes[..]);
+        let err = tarput::extract(&mut archive, &dir, (unsafe { libc::getuid() }, unsafe { libc::getgid() })).unwrap_err();
+        assert_eq!(caused_by_the_upload(&err).map(|c| c.0), Some(code::BAD_REQUEST), "{err:?}");
+        // A directory member with a name no filesystem holds: told the same way.
+        let mut tar_dir = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut tar_dir);
+            let mut h = tar::Header::new_gnu();
+            h.set_size(0);
+            h.set_mode(0o755);
+            h.set_entry_type(tar::EntryType::Directory);
+            h.set_cksum();
+            b.append_data(&mut h, format!("{}/", "d".repeat(300)), &b""[..]).unwrap();
+            b.finish().unwrap();
+        }
+        let dir3 = dir.join("third");
+        std::fs::create_dir_all(&dir3).unwrap();
+        let mut archive = tar::Archive::new(&tar_dir[..]);
+        let err = tarput::extract(&mut archive, &dir3, (unsafe { libc::getuid() }, unsafe { libc::getgid() })).unwrap_err();
+        assert_eq!(caused_by_the_upload(&err).map(|c| c.0), Some(code::BAD_REQUEST), "{err:?}");
+        // A destination component too long is the request's own fault, before a byte is read.
+        let long = format!("/work/{}", "a".repeat(300));
+        assert_eq!(dest_parts(&long).err().map(|e| e.0), Some(code::BAD_REQUEST));
+        // A file where a later member needs a directory.
+        let mut tar_bytes = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut tar_bytes);
+            for (name, body) in [("a", &b"x"[..]), ("a/b", &b"y"[..])] {
+                let mut h = tar::Header::new_gnu();
+                h.set_size(body.len() as u64);
+                h.set_mode(0o644);
+                h.set_entry_type(tar::EntryType::Regular);
+                h.set_cksum();
+                b.append_data(&mut h, name, body).unwrap();
+            }
+            b.finish().unwrap();
+        }
+        let dir2 = dir.join("second");
+        std::fs::create_dir_all(&dir2).unwrap();
+        let mut archive = tar::Archive::new(&tar_bytes[..]);
+        let err = tarput::extract(&mut archive, &dir2, (unsafe { libc::getuid() }, unsafe { libc::getgid() })).unwrap_err();
+        let got = caused_by_the_upload(&err).map(|c| c.0);
+        assert!(got == Some(code::NOT_UNDER_WORK) || got.is_none(), "{err:?}");
+        // Faults are faults: no errno, or one that is the workspace's.
+        assert_eq!(caused_by_the_upload(&io::Error::other("x")), None);
+        assert_eq!(caused_by_the_upload(&io::Error::from_raw_os_error(libc::ENOSPC)), None);
+        assert_eq!(caused_by_the_upload(&io::Error::from_raw_os_error(libc::EIO)), None);
+        assert_eq!(caused_by_the_upload(&io::Error::from_raw_os_error(libc::ENAMETOOLONG)).map(|c| c.0), Some(code::BAD_REQUEST));
+        for n in [libc::ELOOP, libc::ENOTDIR, libc::EISDIR] {
+            assert_eq!(caused_by_the_upload(&io::Error::from_raw_os_error(n)).map(|c| c.0), Some(code::NOT_UNDER_WORK));
+        }
+        let _ = std::io::stdout().flush();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_fault_of_the_staging_tree_is_not_told_as_the_uploads() {
+        // The staging root replaced by a regular file: ENOTDIR, an errno the upload's own faults
+        // are told by, here of the agent's own tree, which no member's path caused.
+        let root = std::env::temp_dir().join(format!("sb-staging-file-{}", std::process::id()));
+        std::fs::write(&root, b"x").unwrap();
+        let dst = std::fs::File::open("/").unwrap();
+        let err = tarput::merge(&root, OwnedFd::from(dst)).unwrap_err();
+        let _ = std::fs::remove_file(&root);
+        assert_eq!(caused_by_the_upload(&err), None, "{err:?}");
     }
 
     #[test]

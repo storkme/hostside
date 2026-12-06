@@ -773,11 +773,11 @@ impl Config {
             if let Some(ep) = &a.daemon_entrypoint {
                 let ok = ep.starts_with('/')
                     && ep.len() <= 256
-                    && ep.bytes().all(|b| (0x21..0x7f).contains(&b))
+                    && ep.bytes().all(|b| (0x21..0x7f).contains(&b) && b != b'"')
                     && !ep.split('/').any(|s| s == "..");
                 if !ok {
                     return Err(format!(
-                        "agent {name}: daemon_entrypoint must be an absolute path of at most 256 printable non-whitespace ASCII bytes without '..'"
+                        "agent {name}: daemon_entrypoint must be an absolute path of at most 256 printable non-whitespace ASCII bytes without '..' or a double quote"
                     ));
                 }
             }
@@ -967,6 +967,8 @@ mod tests {
             "daemon_entrypoint = \"relative/path\"",
             "daemon_entrypoint = \"/opt/bundle/bot daemon\"",
             "daemon_entrypoint = \"/opt/../bot\"",
+            // The runner writes it into the guest's command line between double quotes.
+            "daemon_entrypoint = '/opt/bundle/bot\"daemon'",
             &format!("daemon_entrypoint = \"/{}\"", "a".repeat(256)),
             "bundle = \"bad/name\"",
             "bundle = \"Bad_Name\"",

@@ -109,6 +109,14 @@ pub fn is_capability_header(name: &HeaderName) -> bool {
     s.len() >= 11 && s.as_bytes()[..10].eq_ignore_ascii_case(b"capability") && matches!(s.as_bytes()[10], b'-' | b'_')
 }
 
+/// Whether a caller's header name has `capability` in it, in any position and with any
+/// separator (ASCII case-insensitive): `Capability.Agent`, `Capability2-Agent` and
+/// `X-Capability-Agent` as much as `Capability-Agent`. A tool whose stack folds `.` or
+/// reads a prefix could take such a header for the gateway's own. Not passed to a tool.
+pub fn names_capability(name: &HeaderName) -> bool {
+    name.as_str().to_ascii_lowercase().contains("capability")
+}
+
 /// The headers `Connection` names, which go no further than one hop.
 fn connection_tokens(headers: &HeaderMap) -> Vec<String> {
     let mut out = Vec::new();
@@ -126,7 +134,7 @@ const HOP_BY_HOP: [&str; 8] = ["connection", "keep-alive", "te", "trailer", "upg
 /// anything that names a credential, a host or where the call came from,
 /// anything that frames the body (the gateway writes the one
 /// `Content-Length` a tool sees), and anything that claims to be the
-/// gateway's.
+/// gateway's or has `capability` in its name at all.
 fn stripped_from_request(name: &HeaderName, tokens: &[String]) -> bool {
     let s = name.as_str();
     HOP_BY_HOP.contains(&s)
@@ -139,14 +147,14 @@ fn stripped_from_request(name: &HeaderName, tokens: &[String]) -> bool {
         || s.starts_with("x-http-method")
         || s == "x-method-override"
         || crate::config::REROUTING.contains(&s)
-        || is_capability_header(name)
+        || names_capability(name)
         || tokens.iter().any(|t| t == s)
 }
 
 /// A tool's header that does not go back to the caller.
 fn stripped_from_response(name: &HeaderName, tokens: &[String]) -> bool {
     let s = name.as_str();
-    HOP_BY_HOP.contains(&s) || matches!(s, "set-cookie" | "set-cookie2") || is_capability_header(name) || tokens.iter().any(|t| t == s)
+    HOP_BY_HOP.contains(&s) || matches!(s, "set-cookie" | "set-cookie2") || names_capability(name) || tokens.iter().any(|t| t == s)
 }
 
 /// The response headers a caller is sent: the tool's, minus the above.
@@ -159,6 +167,13 @@ pub fn response_headers(from: &HeaderMap) -> HeaderMap {
         }
     }
     out
+}
+
+/// What a relayed head counts toward its answer's `response_max_bytes`: the
+/// bytes of each header's name and value. (The status line and the framing
+/// the gateway writes itself are a few dozen bytes, and are not counted.)
+pub fn head_bytes(headers: &HeaderMap) -> u64 {
+    headers.iter().map(|(name, value)| (name.as_str().len() + value.len()) as u64).sum()
 }
 
 /// A tool's answer, its head read and its body still to come.
@@ -266,22 +281,10 @@ pub async fn exchange(io: BoxIo, head_timeout: Duration, call: Outgoing, cancel:
     // An answer the gateway could not frame for its caller is no answer: a
     // 1.0 or close-delimited body ends when the connection does, so one cut
     // short would read as whole. And nothing here is ever upgraded.
-    if response.version() != Version::HTTP_11 || response.status().is_informational() || close_delimited(&response, is_head) {
+    if response.version() != Version::HTTP_11 || response.status().is_informational() || crate::outbound::close_delimited(response.status(), response.headers(), is_head) {
         return Err(UPSTREAM_ERROR);
     }
     Ok(Forwarded { response, conn })
-}
-
-fn close_delimited(r: &Response<Incoming>, is_head: bool) -> bool {
-    if is_head || matches!(r.status(), StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED) {
-        return false;
-    }
-    let chunked = r
-        .headers()
-        .get_all(TRANSFER_ENCODING)
-        .iter()
-        .any(|v| v.to_str().is_ok_and(|s| s.split(',').any(|t| t.trim().eq_ignore_ascii_case("chunked"))));
-    !chunked && !r.headers().contains_key(CONTENT_LENGTH)
 }
 
 #[cfg(test)]
@@ -309,16 +312,19 @@ mod tests {
             "authorization", "host", "cookie", "forwarded", "expect", "connection", "keep-alive", "te", "trailer", "upgrade",
             "transfer-encoding", "proxy-authorization", "proxy-connection", "proxy-anything", "x-forwarded-for", "x-forwarded-host",
             "capability-agent", "capability_sandbox", "x-hop",
+            // Any name with the word in it, whatever stands around or between.
+            "capability.agent", "capability.sandbox", "capability2-agent", "x-capability-agent", "x-capability", "my-capability", "CAPABILITY", "xcapabilityx",
             "x-http-method-override", "x-http-method", "x-method-override",
             "x-original-url", "x-rewrite-url", "x-override-url", "x-original-host", "x-host", "x-forwarded", "via",
         ] {
             assert!(stripped_from_request(&name(gone), &tokens), "{gone}");
         }
         assert!(stripped_from_request(&name("content-length"), &tokens), "the gateway writes its own");
+        assert!(!stripped_from_request(&name("capabilities-agent"), &tokens), "only the word itself");
         for kept in ["content-type", "accept", "user-agent", "x-request-id", "if-none-match"] {
             assert!(!stripped_from_request(&name(kept), &tokens), "{kept}");
         }
-        for gone in ["set-cookie", "set-cookie2", "connection", "transfer-encoding", "capability-refusal", "capability_agent", "x-hop"] {
+        for gone in ["set-cookie", "set-cookie2", "connection", "transfer-encoding", "capability-refusal", "capability_agent", "capability.refusal", "x-capability-refusal", "x-hop"] {
             assert!(stripped_from_response(&name(gone), &tokens), "{gone}");
         }
         for kept in ["content-type", "content-length", "etag", "www-authenticate", "retry-after"] {

@@ -23,7 +23,9 @@
 //!    question the gateway asks of an upstream on its own account
 //!    (`crate::pull`). It comes after the day's count because it costs the
 //!    upstream a request, and a request the gateway makes for a caller is a
-//!    call of that caller's.
+//!    call of that caller's. A read that is judged on what is remembered,
+//!    with nobody asked, is judged here too, after the day's count: what a
+//!    refusal costs must not say which kind of pull request it was.
 //! 10. Only then what is behind the capability, with the gateway's
 //!     credential where it has one.
 //!
@@ -302,11 +304,15 @@ impl Gateway {
         self.metrics.count(&who.account(), key, refused.unwrap_or("granted"));
     }
 
-    /// A refusal: counted, kept in the audit, and answered.
+    /// A refusal: counted, kept in the audit, and answered. `counted` is
+    /// whether the call had taken a unit of its day: then its row is never
+    /// the minute's limit on refusal rows to drop (`Store::audit_counted`),
+    /// since its upstream may have carried it out.
     #[allow(clippy::too_many_arguments)]
-    fn refused(&self, who: &Who, key: &str, method: &Method, target: &str, r: Refusal, started: Instant, req_bytes: u64) -> Response<RespBody> {
+    fn refused(&self, who: &Who, key: &str, method: &Method, target: &str, r: Refusal, started: Instant, req_bytes: u64, counted: bool) -> Response<RespBody> {
         self.count(who, key, Some(r.word));
-        self.store.audit(AuditRow {
+        let keep = if counted { Store::audit_counted } else { Store::audit };
+        keep(&self.store, AuditRow {
             ts_ms: store::now_ms(),
             caller: who.kind(),
             agent: who.agent().to_string(),
@@ -427,7 +433,7 @@ pub async fn handle(gw: Arc<Gateway>, caller: Caller, req: Request<Incoming>, ki
             (Who::Host(agent), holds)
         }
     };
-    let early = |r: Refusal| gw.refused(&who, OTHERS, &method, "", r, started, 0);
+    let early = |r: Refusal| gw.refused(&who, OTHERS, &method, "", r, started, 0, false);
 
     if req.version() != Version::HTTP_11 {
         return early(refusal("bad_request", StatusCode::BAD_REQUEST, "HTTP/1.1 only"));
@@ -462,7 +468,7 @@ pub async fn handle(gw: Arc<Gateway>, caller: Caller, req: Request<Incoming>, ki
     };
     let cap = call.cap;
     let Some(held) = holds.iter().find(|(n, _)| n == cap).map(|(_, h)| Arc::clone(h)) else {
-        return gw.refused(&who, cap, &method, "", not_granted(call.cap, matches!(who, Who::Host(_))), started, 0);
+        return gw.refused(&who, cap, &method, "", not_granted(call.cap, matches!(who, Who::Host(_))), started, 0, false);
     };
 
     // 5. What this kind of capability takes, then the size.
@@ -481,11 +487,11 @@ pub async fn handle(gw: Arc<Gateway>, caller: Caller, req: Request<Incoming>, ki
     let asked = Asked { method: &method, rest: call.rest, query: uri.query(), headers: req.headers() };
     let planned = match plan::plan(&gw.net, &gw.upstreams, entry, &held.grant, &asked, &stamps) {
         Ok(p) => p,
-        Err(r) => return gw.refused(&who, cap, &method, call.rest, r, started, 0),
+        Err(r) => return gw.refused(&who, cap, &method, call.rest, r, started, 0, false),
     };
     // From here the audit's target is the plan's: a path, or a repository.
     let target = planned.target.clone();
-    let no = |r: Refusal| gw.refused(&who, cap, &method, &target, r, started, 0);
+    let no = |r: Refusal| gw.refused(&who, cap, &method, &target, r, started, 0, false);
     let limits = held.grant.limits;
     if req.body().size_hint().lower() > limits.body_max_bytes {
         return no(backend::TOO_LARGE);
@@ -579,7 +585,10 @@ pub async fn handle(gw: Arc<Gateway>, caller: Caller, req: Request<Incoming>, ki
             Payload::Whole(whole)
         }
     };
-    let refused_after = |r: Refusal| gw.refused(&who, cap, &method, &target, r, started, sent.load(Ordering::Relaxed));
+    let refused_after = |r: Refusal| gw.refused(&who, cap, &method, &target, r, started, sent.load(Ordering::Relaxed), false);
+    // A refusal of a call that has taken a unit of its day: its row is kept
+    // whatever its caller's other refusals this minute.
+    let refused_counted = |r: Refusal| gw.refused(&who, cap, &method, &target, r, started, sent.load(Ordering::Relaxed), true);
 
     // A push: every ref it names, judged before its upstream hears of it.
     if let Some(policy) = &planned.push {
@@ -615,20 +624,14 @@ pub async fn handle(gw: Arc<Gateway>, caller: Caller, req: Request<Incoming>, ki
         }
     }
 
-    // A read of a pull request whose head branch is known and is not this
-    // grant's: refused here, with nobody asked. Like every refusal the gateway
-    // makes on what it already holds, it spends nothing of the day. A call that
-    // writes is not judged on what is remembered: it asks (below), and so is
-    // counted whether it is admitted or not.
-    let writes = method != Method::GET && method != Method::HEAD;
-    if let Some(pull) = &planned.pull {
-        if !writes && gw.pulls.head(pull, std::time::Instant::now()).is_some_and(|head| !pull.admits(&head)) {
-            return refused_after(plan::NOT_OWN);
-        }
-    }
-
     // Today's count, taken once everything the gateway can judge without
-    // asking anyone has passed.
+    // asking anyone has passed, but for one thing: whose pull request a call
+    // names is judged after it (below), also where the head branch is
+    // remembered and nobody is asked. A refusal for a pull request that is
+    // not the caller's spends a unit whichever kind it was, so the day's count
+    // cannot tell one the gateway remembers (the repository's own, from
+    // another branch) from one it does not (a fork's, a plain issue, nothing).
+    let writes = method != Method::GET && method != Method::HEAD;
     if !gw.store.take(&who.account(), cap, limits.per_day).await {
         return refused_after(refusal("quota", StatusCode::TOO_MANY_REQUESTS, "this capability's calls for today are used up (the count starts again at 00:00 UTC) or could not be counted just now"));
     }
@@ -701,11 +704,11 @@ pub async fn handle(gw: Arc<Gateway>, caller: Caller, req: Request<Incoming>, ki
         Ok(Ok(f)) => f,
         Ok(Err(r)) => {
             pending.disarm();
-            return refused_after(r);
+            return refused_counted(r);
         }
         Err(_) => {
             pending.disarm();
-            return refused_after(refusal("upstream_timeout", StatusCode::GATEWAY_TIMEOUT, "no answer within the exchange's time"));
+            return refused_counted(refusal("upstream_timeout", StatusCode::GATEWAY_TIMEOUT, "no answer within the exchange's time"));
         }
     };
     // The request's body has been sent: the room it was read into is free.
@@ -713,10 +716,16 @@ pub async fn handle(gw: Arc<Gateway>, caller: Caller, req: Request<Incoming>, ki
     // A HEAD, a 204 and a 304 carry no body, whatever their length says.
     let bodiless = method == Method::HEAD || fwd.response.status() == StatusCode::NO_CONTENT || fwd.response.status() == StatusCode::NOT_MODIFIED;
     let declared = fwd.response.headers().get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<u64>().ok());
-    if !bodiless && declared.is_some_and(|n| n > limits.response_max_bytes) {
+    // The answer's size is its head's and its body's together: the headers
+    // that go back to the caller are counted first, and the body has what is
+    // left. A head over the limit by itself is no answer at all.
+    let headers = backend::response_headers(fwd.response.headers());
+    let room = limits.response_max_bytes.checked_sub(backend::head_bytes(&headers));
+    if room.is_none() || (!bodiless && declared.is_some_and(|n| Some(n) > room)) {
         pending.disarm();
-        return refused_after(backend::ANSWER_TOO_LARGE);
+        return refused_counted(backend::ANSWER_TOO_LARGE);
     }
+    let room = room.unwrap_or(0);
 
     gw.count(&who, cap, None);
     let (parts, body) = fwd.response.into_parts();
@@ -743,7 +752,7 @@ pub async fn handle(gw: Arc<Gateway>, caller: Caller, req: Request<Incoming>, ki
         inner: body,
         cancel: Box::pin(async move { cancelled(&mut cancel).await }),
         deadline: Box::pin(tokio::time::sleep_until(deadline)),
-        left: limits.response_max_bytes,
+        left: room,
         sent: 0,
         end: None,
         done: Some(Done { gw: Arc::clone(&gw), row, started, req_bytes: sent }),
@@ -754,7 +763,7 @@ pub async fn handle(gw: Arc<Gateway>, caller: Caller, req: Request<Incoming>, ki
     };
     let mut resp = Response::new(tracked.boxed());
     *resp.status_mut() = parts.status;
-    *resp.headers_mut() = backend::response_headers(&parts.headers);
+    *resp.headers_mut() = headers;
     resp
 }
 

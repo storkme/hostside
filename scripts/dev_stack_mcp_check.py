@@ -20,6 +20,15 @@ path and a header the route does not take are refused with the gateway's word. T
 own log is read through the stand-in's `mock_log` tool, the one thing a process with no way in
 but the gateway has.
 
+THE HOST AGENT'S PULL REQUEST (a stack started with SB_HOLD_HOST_PR=1; run with the host leg, and only where
+`GET /_grants` over cap.sock lists `github.pr`: on any other stack nothing is run and nothing is said): the host
+agent holds `jira.mcp` and `github.pr` and no other capability; over cap.sock,
+`POST /call/github.pr/repos/test-org/test-repo/pulls` with a head under the grant's prefix opens a pull request
+(201), and one with a head outside it is refused (403, `scope`). Only on the stack's stand-in code host: where
+the gateway says GitHub itself (SB_HOLD_GH_*), or with --no-code-host, it is skipped with a line, and where the
+gateway does not say which, that is a failed step and no call is made. The pull request it opens on the stand-in
+stays open: the host agent holds nothing that closes one.
+
 GUEST LEG: this script starts scripts/mock_mcp.py on $SB_HOLD_DIR/dev/tool.sock as the invoking
 user, makes a sandbox with the grant set `tools`, and from inside the guest calls
 `$SB_CAP_SOCK` path /call/tools.mcp/mcp (initialize, tools/list, whoami, whose answer must say
@@ -393,6 +402,70 @@ class McpCheck(dsc.Check):
                 self.want(f"host (real upstream): {step}", first(h, "capability-refusal") == word and st >= 400, f"HTTP {st}")
             except (OSError, ValueError, IndexError) as e:
                 self.say(False, f"host (real upstream): {step}", type(e).__name__)
+
+    # ---- the host agent's pull request (SB_HOLD_HOST_PR=1) ---------------------------------
+
+    def host_pr(self):
+        """Only where the gateway says the host agent holds github.pr (GET /_grants over cap.sock), and only on the
+        stack's stand-in code host: a pull request opened from the host socket with a head under the grant's prefix
+        (201), and one with a head outside it refused (403 scope). Nothing is sent to GitHub itself."""
+        cap = self.cap_sock
+        try:
+            st, h, out, _ = raw_http(cap, "GET", "/_grants")
+            caps = json.loads(out)["capabilities"] if st == 200 else None
+            if not isinstance(caps, dict):
+                raise ValueError(f"HTTP {st}")
+        except (OSError, ValueError, KeyError, TypeError, IndexError) as e:
+            return self.say(False, "host pr: GET /_grants over cap.sock", f"{type(e).__name__}: {e}")
+        held = caps.get("github.pr")
+        if held is None:
+            return None  # the stack was started without SB_HOLD_HOST_PR: nothing to run
+        if not isinstance(held, dict):
+            return self.say(False, "host pr: /_grants lists github.pr as an object", type(held).__name__)
+        prefix = held.get("github_pull_head_prefix")
+        scope = held.get("scope")
+        self.want("host pr: the host agent holds jira.mcp and github.pr and no other capability (SB_HOLD_HOST_PR=1)",
+                  sorted(caps) == ["github.pr", "jira.mcp"], json.dumps(sorted(caps)))
+        ok = self.want("host pr: github.pr is a route for POST alone, its scope repos and a branch_prefix, which is the head prefix shown",
+                       held.get("kind") == "http_route" and held.get("methods") == ["POST"] and isinstance(scope, dict)
+                       and sorted(scope) == ["branch_prefix", "repos"] and isinstance(prefix, str) and prefix and scope.get("branch_prefix") == prefix,
+                       json.dumps({"methods": held.get("methods"), "scope": scope, "github_pull_head_prefix": prefix}))
+        d = held.get("description")
+        d = d if isinstance(d, str) else ""
+        if self.no_code_host:
+            return self.say(True, "host pr: the pull request is not tried", "--no-code-host: no call is made to the code host")
+        if d.endswith(self.REAL_CODE_HOST):
+            print("SKIP  host pr: the gateway says the code host is GitHub itself (SB_HOLD_GH_*): a pull request there "
+                  "would be a real one; no call was made", flush=True)
+            return None
+        if not d.endswith(self.STAND_IN):
+            return self.say(False, "host pr: which code host this is", "github.pr's description ends with neither of the two sentences: no call was made")
+        if not ok:
+            return None  # the grant is not what the step knows: no call is made on it
+        self.want("host pr: the grant reaches the stand-in's repository", scope.get("repos") == [dsc.REPO], json.dumps(scope.get("repos")))
+        path = f"/call/github.pr/repos/{dsc.REPO}/pulls"
+        hdrs = [("Content-Type", "application/json"), ("Accept", "application/json")]
+        head = prefix + "host-pr-check-" + self.nonce
+        outside = next(b for b in ("host-pr-outside-" + self.nonce, "zz-outside-" + self.nonce) if not b.startswith(prefix))
+        try:
+            st, h, out, _ = raw_http(cap, "POST", path, hdrs, json.dumps(
+                {"title": "From the host agent", "body": "Opened by scripts/dev_stack_mcp_check.py over cap.sock.", "head": head, "base": "trunk", "draft": True}).encode())
+            try:
+                pr = json.loads(out)
+            except ValueError:
+                pr = {}
+            pr = pr if isinstance(pr, dict) else {}
+            self.want("host pr: POST /call/github.pr/repos/test-org/test-repo/pulls from the host socket, head under the prefix, opens a pull request (201)",
+                      st == 201 and isinstance(pr.get("number"), int) and pr.get("state") == "open" and pr.get("draft") is True
+                      and isinstance(pr.get("head"), dict) and pr["head"].get("ref") == head and first(h, "capability-refusal") is None,
+                      f"HTTP {st}, number {pr.get('number')!r}, head {head!r}" + ("" if st == 201 else f" Capability-Refusal {first(h, 'capability-refusal')!r} body={out[:200]!r}"))
+            st, h, out, _ = raw_http(cap, "POST", path, hdrs, json.dumps({"title": "From the host agent, outside", "head": outside, "base": "trunk"}).encode())
+            got = first(h, "capability-refusal")
+            self.want("host pr: the same call with a head outside the prefix is refused (403 scope)", st == 403 and got == "scope",
+                      f"HTTP {st}, Capability-Refusal {got!r}, head {outside!r}")
+        except (OSError, ValueError, IndexError) as e:
+            self.say(False, "host pr: the calls over cap.sock", f"{type(e).__name__}: {e}")
+        return None
 
     # ---- the guest leg --------------------------------------------------------------------
 
@@ -812,6 +885,8 @@ def main():
             c.real_host_leg()
         elif not a.no_host_leg:
             c.host_leg()
+        if not a.no_host_leg:
+            c.host_pr()  # only where the host agent holds github.pr (SB_HOLD_HOST_PR=1), and only on the stand-in code host
         if not a.no_guest_leg:
             c.guest_leg()
     finally:

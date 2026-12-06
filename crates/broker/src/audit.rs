@@ -152,6 +152,54 @@ pub const ENV_NAMES_MAX: usize = 64;
 /// the last bound, over the ones above.
 pub const DETAILS_MAX: usize = 32 * 1024;
 
+/// The most bytes of JSON a session's row keeps of its `names`, and of its `caps`: 256 names
+/// of 253 bytes are well over a row's `DETAILS_MAX`, and a guest chooses the names its proxy
+/// refuses. Together, and with the row's other fields, they stay under `DETAILS_MAX`, so the
+/// last bound never replaces a session's row.
+pub const NAMES_BYTES_MAX: usize = 20 * 1024;
+pub const CAPS_BYTES_MAX: usize = 8 * 1024;
+/// Room kept for `(others)` when a list is shortened: every closed word with a full count.
+const OTHERS_ROOM: usize = 768;
+
+/// A session's `names` or `caps` (as [`names`] and [`caps`] give them), within `max` bytes of
+/// JSON. A list over that is shortened, never dropped: the entries something was granted
+/// under are kept first, then the refused-only ones, while they fit; the counts of the rest
+/// are added to `(others)`, which is how a list says it holds more names than it shows.
+pub fn fit(counts: Value, max: usize) -> Value {
+    let Value::Object(mut all) = counts else { return counts };
+    if serde_json::to_string(&all).map_or(0, |s| s.len()) <= max {
+        return Value::Object(all);
+    }
+    let granted_of = |c: &Value| c.get("granted").and_then(Value::as_u64).unwrap_or(0);
+    let (mut granted, mut refused): (u64, BTreeMap<String, u64>) = (0, BTreeMap::new());
+    let mut fold = |c: &Value| {
+        granted = granted.saturating_add(granted_of(c));
+        for (word, n) in c.get("refused").and_then(Value::as_object).into_iter().flatten() {
+            let sum = refused.entry(word.clone()).or_default();
+            *sum = sum.saturating_add(n.as_u64().unwrap_or(0));
+        }
+    };
+    if let Some(others) = all.remove(OTHERS) {
+        fold(&others);
+    }
+    let mut kept = Map::new();
+    let mut used = OTHERS_ROOM;
+    for with_grants in [true, false] {
+        for (name, c) in all.iter().filter(|(_, c)| (granted_of(c) > 0) == with_grants) {
+            // `"name":{...},`
+            let size = name.len() + c.to_string().len() + 4;
+            if used + size <= max {
+                used += size;
+                kept.insert(name.clone(), c.clone());
+            } else {
+                fold(c);
+            }
+        }
+    }
+    kept.insert(OTHERS.into(), json!({"granted": granted, "refused": refused}));
+    Value::Object(kept)
+}
+
 /// `s` cut to at most `max` bytes, on a char boundary.
 pub fn cut_str(s: &str, max: usize) -> &str {
     if s.len() <= max {
@@ -330,6 +378,7 @@ mod tests {
             oom,
             timeout_at: None,
             kind: "attached".into(),
+            timed_out: false,
         }
     }
 
@@ -371,6 +420,36 @@ mod tests {
         assert_eq!(names(&Value::Null).0, json!({}));
         let many: Map<String, Value> = (0..400).map(|i| (format!("n{i}.example.com"), json!({"granted": 1}))).collect();
         assert_eq!(names(&Value::Object(many)).0.as_object().unwrap().len(), NAMES_MAX);
+    }
+
+    #[test]
+    fn a_list_too_long_for_its_row_is_shortened_into_others_not_dropped() {
+        // What fits is left as it is.
+        let small = json!({"github.com": {"granted": 3, "refused": {}}, "(others)": {"granted": 1, "refused": {"port": 2}}});
+        assert_eq!(fit(small.clone(), NAMES_BYTES_MAX), small);
+        // 256 names of 253 bytes, refused once each (a guest's doing), two real ones among
+        // them, and the proxy's own `(others)`.
+        let long = |i: usize| format!("{i:03}{}.{}.{}.{}", "a".repeat(60), "b".repeat(63), "c".repeat(63), "d".repeat(61));
+        assert_eq!(long(0).len(), 253);
+        let mut given: Map<String, Value> =
+            (0..254).map(|i| (long(i), json!({"granted": 0, "refused": {"not_allowed": 1}}))).collect();
+        given.insert("zz.example.com".into(), json!({"granted": 7, "refused": {"port": 1}}));
+        given.insert("github.com".into(), json!({"granted": 2, "refused": {}}));
+        given.insert(OTHERS.into(), json!({"granted": 1, "refused": {"not_allowed": 10}}));
+        let (all, _) = names(&Value::Object(given));
+        assert!(all.to_string().len() > DETAILS_MAX);
+        let kept = fit(all, NAMES_BYTES_MAX);
+        assert!(kept.to_string().len() <= NAMES_BYTES_MAX, "{}", kept.to_string().len());
+        // Whatever was granted under is kept, though it sorts last; the refused-only names
+        // while they fit.
+        assert_eq!(kept["zz.example.com"], json!({"granted": 7, "refused": {"port": 1}}));
+        assert_eq!(kept["github.com"], json!({"granted": 2, "refused": {}}));
+        let shown = kept.as_object().unwrap().len() - 3;
+        assert!(shown > 50 && shown < 254, "{shown}");
+        // No count is lost: the rest are under `(others)`, with what it held.
+        assert_eq!(kept[OTHERS], json!({"granted": 1, "refused": {"not_allowed": 10 + (254 - shown)}}));
+        // A row of both lists at their bounds, with its other fields, is under the last bound.
+        assert!(NAMES_BYTES_MAX + CAPS_BYTES_MAX + 1024 <= DETAILS_MAX);
     }
 
     #[test]

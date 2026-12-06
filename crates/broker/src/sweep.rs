@@ -31,6 +31,12 @@ async fn hold(app: &App, row: &Row) -> Option<(OwnedMutexGuard<()>, Row)> {
     Some((held, app.row(row.id).ok()?))
 }
 
+/// How long a pass waits for a runner to delete an orphan before leaving it to the next pass.
+/// The pass's cuts and stops of other sandboxes come after it, and a runner may make a delete
+/// wait for the guest's turn (behind a copy nobody waits for any more, say) for as long as
+/// the call's own limit.
+const ORPHAN_DELETE_WAIT: Duration = Duration::from_secs(30);
+
 /// A guest as a runner listed it.
 #[derive(Debug, Clone)]
 struct Seen {
@@ -133,8 +139,14 @@ fn own_tag(app: &App, id: &str) -> bool {
 /// whether it was stopped.
 async fn stop_stray(app: &App, row: &Row, seen: &Seen) -> bool {
     error!(sandbox = %row.name, status = %row.status, "a guest runs on the runner that the table doesn't count as running; stopping it");
-    match app.runner_of(row).map(|r| r.stop(&seen.guest.id)) {
-        Ok(f) => match f.await {
+    // Through the runner that listed it, not the one the row names: a row may name a runner
+    // the config no longer has (renamed, say), and the guest is where it was seen.
+    if row.runner.as_deref() != Some(seen.runner.as_str()) {
+        warn!(sandbox = %row.name, row_runner = ?row.runner, listed_by = %seen.runner,
+              "sweep: the row names another runner than the one that listed its guest (a runner renamed in the config?); stopping it where it was seen");
+    }
+    match app.runners_map().get(&seen.runner).map(|r| r.stop(&seen.guest.id)) {
+        Some(f) => match f.await {
             Ok(g) => {
                 let sid = row.session_id.clone().unwrap_or_default();
                 if !app.stopped(row, &sid, Some(&g), end::STRAY) {
@@ -155,10 +167,8 @@ async fn stop_stray(app: &App, row: &Row, seen: &Seen) -> bool {
                 false
             }
         },
-        Err(e) => {
-            warn!(sandbox = %row.name, error = ?e, "sweep: no runner for the row");
-            false
-        }
+        // Not reached: a guest is listed by a runner of the map.
+        None => false,
     }
 }
 
@@ -218,6 +228,7 @@ async fn reconcile(app: &Arc<App>, listed: &HashMap<String, Seen>, answered: &Ha
     let live = rows(app, LIVE, []);
     let known: HashSet<String> = live.iter().filter_map(|r| r.vm_id.clone()).collect();
     let mut foreign = 0;
+    let mut orphans = vec![];
     for (id, seen) in listed.iter().filter(|(id, _)| !known.contains(*id)) {
         if !own_tag(app, id) {
             // Not an id this database makes (another broker's, a hand-run
@@ -233,29 +244,10 @@ async fn reconcile(app: &Arc<App>, listed: &HashMap<String, Seen>, answered: &Ha
             }
             continue;
         }
-        error!(guest = %id, "orphan: on a runner with this database's tag but not in the table; deleting it");
-        app.metrics.inc("sandbox_broker_orphans_total", &[]);
-        // A row the broker gave up on (an abandoned create, say) whose guest
-        // still runs: that session is stopped and ledgered before the delete.
-        let abandoned = app.db().one("vm_id = ?1", params![id]).unwrap_or(None);
-        let stopped = match abandoned.filter(|_| seen.guest.running()) {
-            Some(row) => stop_stray(app, &row, seen).await,
-            None => false,
-        };
-        let deleted = match app.runners_map().get(&seen.runner) {
-            Some(r) => r.delete(id).await.is_ok(),
-            None => false,
-        };
-        if deleted {
-            if seen.guest.running() && !stopped {
-                // The runner ended it with its delete.
-                app.count_end(end::STRAY, None);
-            }
-            act(app, "orphan_delete");
-        } else {
-            error!(guest = %id, "orphan delete failed; the next sweep retries");
-        }
+        orphans.push((id, seen));
     }
+    // All at once: of several orphans a pass waits for the slowest, not for their sum.
+    futures_util::future::join_all(orphans.into_iter().map(|(id, seen)| orphan(app, id, seen))).await;
 
     app.metrics
         .set("sandbox_broker_foreign_sandboxes", &[], foreign);
@@ -321,6 +313,33 @@ async fn reconcile(app: &Arc<App>, listed: &HashMap<String, Seen>, answered: &Ha
             app.notice_ended(row, &reason);
             app.after_stop(row).await;
         }
+    }
+}
+
+/// A guest on a runner with this database's tag and no live row: deleted, its session
+/// stopped and ledgered first if it still runs.
+async fn orphan(app: &Arc<App>, id: &str, seen: &Seen) {
+    error!(guest = %id, "orphan: on a runner with this database's tag but not in the table; deleting it");
+    app.metrics.inc("sandbox_broker_orphans_total", &[]);
+    // A row the broker gave up on (an abandoned create, say) whose guest
+    // still runs: that session is stopped and ledgered before the delete.
+    let abandoned = app.db().one("vm_id = ?1", params![id]).unwrap_or(None);
+    let stopped = match abandoned.filter(|_| seen.guest.running()) {
+        Some(row) => stop_stray(app, &row, seen).await,
+        None => false,
+    };
+    let deleted = match app.runners_map().get(&seen.runner) {
+        Some(r) => matches!(tokio::time::timeout(crate::agent::waits(ORPHAN_DELETE_WAIT), r.delete(id)).await, Ok(Ok(()))),
+        None => false,
+    };
+    if deleted {
+        if seen.guest.running() && !stopped {
+            // The runner ended it with its delete.
+            app.count_end(end::STRAY, None);
+        }
+        act(app, "orphan_delete");
+    } else {
+        error!(guest = %id, "orphan delete failed; the next sweep retries");
     }
 }
 

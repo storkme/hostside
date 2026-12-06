@@ -65,6 +65,10 @@ fn run(args: Vec<String>) -> i32 {
     }
 }
 
+/// How long the runtime's blocking threads are waited for at the end, before
+/// the audit's queue is written without them (`Store::flush_after`).
+const RUNTIME_END: std::time::Duration = std::time::Duration::from_secs(5);
+
 fn serve(cfg: Config) -> i32 {
     if unsafe { libc::geteuid() } == 0 {
         eprintln!("sb-cap: refusing to run as root");
@@ -78,22 +82,23 @@ fn serve(cfg: Config) -> i32 {
             return 1;
         }
     };
-    rt.block_on(async move {
+    let (code, store) = rt.block_on(async move {
         let running = match sb_cap_gateway::start(&cfg).await {
             Ok(r) => r,
             Err(e) => {
                 tracing::error!(error = %e, "could not start");
-                return 1;
+                return (1, None);
             }
         };
+        let store = running.gateway.store.clone();
         tracing::info!(capabilities = cfg.capabilities.len(), agents = cfg.agents.len(), "serving");
         let mut term = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
             Ok(s) => s,
-            Err(_) => return 1,
+            Err(_) => return (1, Some(store)),
         };
         let mut hup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
             Ok(s) => s,
-            Err(_) => return 1,
+            Err(_) => return (1, Some(store)),
         };
         loop {
             tokio::select! {
@@ -112,9 +117,20 @@ fn serve(cfg: Config) -> i32 {
                 }
             }
         }
-        running.gateway.store.flush().await;
-        0
-    })
+        (0, Some(store))
+    });
+    // The order of the end. The runtime goes first, and every call in flight
+    // with it: each, as it is dropped, leaves its row in the store's queue
+    // (a call that had taken its day's unit is a row however it ends). Only
+    // then is the store waited for, by this thread, which is the last one
+    // that can add to the queue: the process must not exit with rows unwritten.
+    // The runtime's end is bounded (`RUNTIME_END`), so that a blocking thread
+    // that never returns cannot stand between the rows and the disk.
+    match store {
+        Some(store) => store.flush_after(rt, RUNTIME_END),
+        None => rt.shutdown_timeout(RUNTIME_END),
+    }
+    code
 }
 
 /// A field as a terminal may show it: control characters escaped.

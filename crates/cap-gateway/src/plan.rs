@@ -58,7 +58,10 @@ const NOT_YOURS: Refusal = refusal("scope", StatusCode::FORBIDDEN, "that is outs
 /// One message for every way a pull request is not the caller's: a number
 /// that is not a number, one that names nothing, another branch's, another
 /// grant's, a fork's. Which of them it was is not the caller's to learn of
-/// a pull request that is not its own.
+/// a pull request that is not its own. Nor does the day's count say: `serve`
+/// takes a unit before any of them is judged but the number's form. (How
+/// long the refusal took still can: one made on a remembered head asks
+/// nobody.)
 pub const NOT_OWN: Refusal = refusal("scope", StatusCode::FORBIDDEN, "that is not a pull request made from one of this capability's own branches; only those can be used here, and no other way of asking will work");
 const NO_INSTALLATION: Refusal = refusal("scope", StatusCode::FORBIDDEN, "the gateway acts for no such owner; it has no installation for that owner, and nothing the caller does will change that (the operator must install the App there)");
 const NOT_GIT: Refusal = refusal("bad_request", StatusCode::NOT_FOUND, "a git capability takes /<owner>/<repo>/info/refs and its one service, and nothing else");

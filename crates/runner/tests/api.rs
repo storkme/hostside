@@ -760,7 +760,8 @@ async fn a_process_that_survives_sigkill_keeps_its_slot() {
 async fn a_kept_slot_is_never_freed_by_another_session_and_its_guest_neither_starts_nor_goes() {
     // Two slots: the one a process that survived SIGKILL keeps, and one free. A start of that
     // guest would build its jail over the live process's and free the kept slot at its end:
-    // it is refused, and so is a delete (the record says which slot a restart keeps).
+    // it is refused, and so is a delete while the process is there (the record says which
+    // slot a restart keeps). The delete that finds it gone frees the slot.
     let mut limits = Limits::default();
     limits.halt_grace_secs = 1;
     limits.halt_ack_secs = 1;
@@ -773,10 +774,8 @@ async fn a_kept_slot_is_never_freed_by_another_session_and_its_guest_neither_sta
     assert_eq!(status, 201);
     let (status, _, _) = http(&sock, "POST", "/v1/vms/g/stop", None, &[]);
     assert_eq!(status, 200);
-    fake.set(|b| {
-        b.ignore_halt = false;
-        b.ignore_kill = false;
-    });
+    // Its process is still there (SIGKILL does nothing yet); the next guest's halts are heard.
+    fake.set(|b| b.ignore_halt = false);
     assert_eq!(rt.slots_held(), vec![Some("g".to_string()), None]);
     let start = format!(r#"{{"vcpus":1,"mem_mib":512,"names":[],"any_name":false,"deadline_ms":{}}}"#, now_ms() + 60_000);
     let (status, _, body) = http(&sock, "POST", "/v1/vms/g/start", Some(&start), &[]);
@@ -793,7 +792,17 @@ async fn a_kept_slot_is_never_freed_by_another_session_and_its_guest_neither_sta
     assert_eq!(rt.slots_held(), vec![Some("g".to_string()), Some("h".to_string())]);
     let (status, _, _) = http(&sock, "POST", "/v1/vms/h/stop", None, &[]);
     assert_eq!(status, 200);
-    assert_eq!(rt.slots_held(), vec![Some("g".to_string()), None]);
+    wait_slots(&rt, &[Some("g"), None]).await;
+    // The process has gone at last. A start is still refused (only a delete or a restart asks
+    // again), and the delete that finds it gone clears what it left and frees its slot.
+    fake.set(|b| b.ignore_kill = false);
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/g/start", Some(&start), &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (409, "conflict"));
+    let (status, _, body) = http(&sock, "DELETE", "/v1/vms/g", None, &[]);
+    assert_eq!(status, 204, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(*fake.state.cleared.lock().unwrap(), ["g", "g"], "asked at each delete, of that guest");
+    assert_eq!(rt.slots_held(), vec![None, None]);
+    assert!(!_dir.path().join("state/vms/g").exists());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1824,4 +1833,372 @@ fn h8_runner_cargo_toml_has_no_proto_proxy_or_cap_front() {
         );
     }
     assert!(deps_only.contains("sb-frame"), "sb-frame must be present");
+}
+
+/// A request written to the socket by a caller that then hangs up before any answer (the
+/// broker's call timeout, or a broker that restarts in the call): once `entered` says the
+/// server is in the call's work (the fake launcher saw it), not after some time on the clock.
+async fn hang_up(sock: &Path, method: &str, path: &str, body: Option<&str>, entered: impl Fn() -> bool) {
+    let mut s = std::os::unix::net::UnixStream::connect(sock).unwrap();
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: runner\r\nContent-Type: application/json\r\n");
+    if let Some(b) = body {
+        req.push_str(&format!("Content-Length: {}\r\n", b.len()));
+    }
+    req.push_str("\r\n");
+    s.write_all(req.as_bytes()).unwrap();
+    if let Some(b) = body {
+        s.write_all(b.as_bytes()).unwrap();
+    }
+    let t0 = Instant::now();
+    while !entered() {
+        assert!(t0.elapsed() < Duration::from_secs(5), "the server did not begin {method} {path} within 5 s");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    drop(s);
+}
+
+/// Waits until the slots are held as `want` says: a record says `stopped` a moment before its
+/// slot is free (the record is written first), so a test that has just seen the state polls.
+async fn wait_slots(rt: &Arc<Runtime>, want: &[Option<&str>]) {
+    let want: Vec<Option<String>> = want.iter().map(|s| s.map(str::to_string)).collect();
+    let t0 = Instant::now();
+    while rt.slots_held() != want {
+        assert!(t0.elapsed() < Duration::from_secs(5), "the slots are {:?}, not {want:?}, within 5 s", rt.slots_held());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_create_whose_caller_hangs_up_runs_to_its_end() {
+    let (dir, rt, fake, server, sock) = setup("hangup-create", Limits::default(), None);
+    fake.set(|b| b.boot_delay = Duration::from_millis(1500));
+    hang_up(&sock, "POST", "/v1/vms", Some(&create_body("v-1", now_ms() + 60_000)), || fake.state.boots.lock().unwrap().len() == 1).await;
+    assert_eq!(get(&sock, "v-1")["state"], "starting", "the caller left in the boot");
+    // Nobody waits for it, and it is made all the same: no record left `starting` with its slot.
+    wait_state(&sock, "v-1", "running", Duration::from_secs(5)).await;
+    wait_slots(&rt, &[Some("v-1"), None]).await;
+    assert_eq!(fake.alive(), 1);
+    // What the broker does with a guest it gave up on: its delete ends and removes it.
+    let (status, _, body) = http(&sock, "DELETE", "/v1/vms/v-1", None, &[]);
+    assert_eq!(status, 204, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(rt.slots_held(), vec![None, None]);
+    assert_eq!(fake.alive(), 0);
+    assert!(!dir.path().join("state/vms/v-1").exists());
+    assert_eq!(health(&sock)["slots_free"], 2);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_whose_caller_hangs_up_runs_to_its_end() {
+    let (_dir, rt, fake, server, sock) = setup("hangup-stop", Limits::default(), None);
+    let (status, v) = create(&sock, "v-1", now_ms() + 60_000);
+    assert_eq!(status, 201, "{v}");
+    fake.set(|b| b.halt_takes = Duration::from_millis(1500));
+    fake.burn(700_000);
+    hang_up(&sock, "POST", "/v1/vms/v-1/stop", None, || fake.state.halts.load(Ordering::SeqCst) == 1).await;
+    assert_eq!(get(&sock, "v-1")["state"], "stopping", "the caller left in the halt's grace");
+    // The end goes on without its caller: stopped, its usage kept, its slot free.
+    let v = wait_state(&sock, "v-1", "stopped", Duration::from_secs(5)).await;
+    assert_eq!(v["last_end"]["reason"], "halt");
+    assert_eq!(v["last_end"]["usage"]["cpu_usec"], 700_000);
+    wait_slots(&rt, &[None, None]).await;
+    assert_eq!(fake.alive(), 0);
+    assert_eq!(fake.state.finishes.load(Ordering::SeqCst), 1);
+    // And the guest is whole: it starts again, and goes.
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-1/start", Some(&start_body()), &[]);
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let (status, _, _) = http(&sock, "DELETE", "/v1/vms/v-1", None, &[]);
+    assert_eq!(status, 204);
+    assert_eq!(rt.slots_held(), vec![None, None]);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delete_whose_caller_hangs_up_runs_to_its_end() {
+    let (dir, rt, fake, server, sock) = setup("hangup-delete", Limits::default(), None);
+    let (status, v) = create(&sock, "v-1", now_ms() + 60_000);
+    assert_eq!(status, 201, "{v}");
+    fake.set(|b| b.halt_takes = Duration::from_millis(1500));
+    hang_up(&sock, "DELETE", "/v1/vms/v-1", None, || fake.state.halts.load(Ordering::SeqCst) == 1).await;
+    assert_eq!(get(&sock, "v-1")["state"], "stopping", "the caller left in the halt's grace");
+    // The delete goes on without its caller: the session ended, the guest and its record gone.
+    let t0 = Instant::now();
+    while http(&sock, "GET", "/v1/vms/v-1", None, &[]).0 != 404 {
+        assert!(t0.elapsed() < Duration::from_secs(5), "the guest is still there 5 s after its delete: {}", get(&sock, "v-1"));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    wait_slots(&rt, &[None, None]).await;
+    assert_eq!(fake.alive(), 0);
+    assert_eq!(fake.state.finishes.load(Ordering::SeqCst), 1);
+    assert!(!dir.path().join("state/vms/v-1").exists());
+    assert_eq!(health(&sock)["slots_free"], 2);
+    // And its id is free: made again.
+    fake.set(|b| b.halt_takes = Duration::from_millis(50));
+    let (status, v) = create(&sock, "v-1", now_ms() + 60_000);
+    assert_eq!(status, 201, "{v}");
+    server.abort();
+}
+
+fn create_req(id: &str) -> sb_runner::runtime::CreateReq {
+    sb_runner::runtime::CreateReq {
+        id: id.to_string(),
+        vcpus: 1,
+        mem_mib: 512,
+        disk: sb_runner::runtime::DiskSpec::New(64),
+        policy: Policy { names: vec![], any_name: false },
+        deadline_ms: now_ms() + 60_000,
+        daemon_entrypoint: None,
+        bundle: None,
+        cap_enabled: false,
+        principal: None,
+        grants: serde_json::Value::Null,
+    }
+}
+
+/// Waits until the runtime's guest `id` is in `state`.
+async fn wait_rt_state(rt: &Arc<Runtime>, id: &str, state: State) {
+    let t0 = Instant::now();
+    while rt.get(id).map(|g| g.state()).ok() != Some(state) {
+        assert!(t0.elapsed() < Duration::from_secs(5), "{id} is not {state:?} within 5 s");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+// A call whose task ends half-way (here: aborted at one of its waits, as a panic would end it)
+// undoes nothing. What it leaves between two states, `delete` clears.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_clears_a_create_and_a_start_that_stopped_half_way() {
+    let (dir, rt, fake, server, sock) = setup("half-start", Limits::default(), None);
+    fake.set(|b| b.boot_delay = Duration::from_secs(30));
+    let call = tokio::spawn({
+        let rt = rt.clone();
+        async move { rt.create(create_req("v-1")).await }
+    });
+    wait_rt_state(&rt, "v-1", State::Starting).await;
+    call.abort();
+    assert!(call.await.unwrap_err().is_cancelled());
+    assert_eq!(get(&sock, "v-1")["state"], "starting");
+    assert_eq!(rt.slots_held(), vec![Some("v-1".to_string()), None], "nothing undid it");
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-1/stop", None, &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (409, "conflict"));
+    // What it left will not die: everything stays, as for any process that survives its kill.
+    fake.set(|b| b.ignore_kill = true);
+    let (status, _, body) = http(&sock, "DELETE", "/v1/vms/v-1", None, &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (409, "conflict"));
+    assert_eq!(rt.slots_held(), vec![Some("v-1".to_string()), None]);
+    assert!(dir.path().join("state/vms/v-1/work.ext4").exists());
+    // It dies: the delete clears what was left, and the slot and its budget are free.
+    fake.set(|b| b.ignore_kill = false);
+    let free_before = rt.mem_budget_free_mib();
+    let (status, _, body) = http(&sock, "DELETE", "/v1/vms/v-1", None, &[]);
+    assert_eq!(status, 204, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(*fake.state.cleared.lock().unwrap(), ["v-1", "v-1"], "that guest, once for each delete");
+    assert_eq!(rt.slots_held(), vec![None, None]);
+    assert!(rt.mem_budget_free_mib() > free_before);
+    assert!(!dir.path().join("state/vms/v-1").exists());
+    assert_eq!(http(&sock, "GET", "/v1/vms/v-1", None, &[]).0, 404);
+
+    // The same for a start: the id is free again, made, stopped, and its start ends half-way.
+    // Another guest runs beside it: the delete clears the one it names, and nothing of the other.
+    fake.set(|b| b.boot_delay = Duration::ZERO);
+    let (status, v) = create(&sock, "v-1", now_ms() + 60_000);
+    assert_eq!(status, 201, "{v}");
+    assert_eq!(http(&sock, "POST", "/v1/vms/v-1/stop", None, &[]).0, 200);
+    wait_slots(&rt, &[None, None]).await;
+    let (status, v) = create(&sock, "v-2", now_ms() + 60_000);
+    assert_eq!(status, 201, "{v}");
+    fake.set(|b| b.boot_delay = Duration::from_secs(30));
+    let call = tokio::spawn({
+        let rt = rt.clone();
+        async move {
+            let req = sb_runner::runtime::StartReq {
+                vcpus: 1,
+                mem_mib: 512,
+                policy: Policy { names: vec![], any_name: false },
+                deadline_ms: now_ms() + 60_000,
+                daemon_entrypoint: None,
+                bundle: None,
+                cap_enabled: false,
+                principal: None,
+                grants: serde_json::Value::Null,
+            };
+            rt.start("v-1", req).await
+        }
+    });
+    wait_rt_state(&rt, "v-1", State::Starting).await;
+    call.abort();
+    assert!(call.await.unwrap_err().is_cancelled());
+    assert_eq!(rt.slots_held(), vec![Some("v-2".to_string()), Some("v-1".to_string())]);
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-1/start", Some(&start_body()), &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (409, "conflict"));
+    let (status, _, body) = http(&sock, "DELETE", "/v1/vms/v-1", None, &[]);
+    assert_eq!(status, 204, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(*fake.state.cleared.lock().unwrap(), ["v-1", "v-1", "v-1"], "never the guest beside it");
+    assert_eq!(rt.slots_held(), vec![Some("v-2".to_string()), None]);
+    assert!(!dir.path().join("state/vms/v-1").exists());
+    assert_eq!((get(&sock, "v-2")["state"].as_str().unwrap(), fake.alive()), ("running", 1));
+    server.abort();
+}
+
+/// A running guest whose `stop` ended half-way: the record `stopping`, the session taken out
+/// of the guest and its halt never awaited.
+async fn a_stop_that_stopped_half_way(name: &str, deadline_ms: i64) -> (tempfile::TempDir, Arc<Runtime>, Arc<FakeLauncher>, tokio::task::JoinHandle<()>, PathBuf) {
+    let mut limits = Limits::default();
+    limits.halt_grace_secs = 1;
+    limits.halt_ack_secs = 1;
+    let (dir, rt, fake, server, sock) = setup(name, limits, None);
+    let (status, v) = create(&sock, "v-1", deadline_ms);
+    assert_eq!(status, 201, "{v}");
+    fake.set(|b| b.ignore_halt = true);
+    let call = tokio::spawn({
+        let rt = rt.clone();
+        async move { rt.stop("v-1").await }
+    });
+    wait_rt_state(&rt, "v-1", State::Stopping).await;
+    call.abort();
+    assert!(call.await.unwrap_err().is_cancelled());
+    assert_eq!(get(&sock, "v-1")["state"], "stopping");
+    assert_eq!(rt.slots_held(), vec![Some("v-1".to_string()), None], "nothing undid it");
+    assert_eq!(fake.alive(), 1, "its process still runs");
+    (dir, rt, fake, server, sock)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_ends_a_session_whose_stop_stopped_half_way() {
+    let (dir, rt, fake, server, sock) = a_stop_that_stopped_half_way("half-stop", now_ms() + 60_000).await;
+    // The delete takes up the end where it was left: the process killed, everything removed.
+    let (status, _, body) = http(&sock, "DELETE", "/v1/vms/v-1", None, &[]);
+    assert_eq!(status, 204, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(rt.slots_held(), vec![None, None]);
+    assert_eq!(fake.alive(), 0);
+    assert_eq!(fake.state.finishes.load(Ordering::SeqCst), 1);
+    assert!(!dir.path().join("state/vms/v-1").exists());
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_ends_a_session_whose_stop_stopped_half_way() {
+    let (_dir, rt, fake, server, sock) = a_stop_that_stopped_half_way("half-stop-stop", now_ms() + 60_000).await;
+    // With the turn in hand no end is under way, so `stopping` is not a reason to refuse: the
+    // stop takes the end up. The halt is ignored still, so the grace runs out.
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-1/stop", None, &[]);
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let v = json(&body);
+    assert_eq!((v["state"].as_str().unwrap(), v["last_end"]["reason"].as_str().unwrap()), ("stopped", "killed"), "{v}");
+    wait_slots(&rt, &[None, None]).await;
+    assert_eq!((fake.alive(), fake.state.finishes.load(Ordering::SeqCst)), (0, 1));
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_deadline_ends_a_session_whose_stop_stopped_half_way() {
+    // H-7 by the deadline's own way, not by a side effect: nobody calls the runner again.
+    let (_dir, rt, fake, server, sock) = a_stop_that_stopped_half_way("half-stop-deadline", now_ms() + 4_000).await;
+    let v = wait_state(&sock, "v-1", "stopped", Duration::from_secs(20)).await;
+    assert_eq!(v["last_end"]["reason"], "killed", "the halt was ignored: the grace ran out");
+    wait_slots(&rt, &[None, None]).await;
+    assert_eq!(fake.alive(), 0);
+    assert_eq!(fake.state.finishes.load(Ordering::SeqCst), 1);
+    // The guest is whole again: it starts.
+    fake.set(|b| b.ignore_halt = false);
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-1/start", Some(&start_body()), &[]);
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_end_taken_up_keeps_the_reason_of_the_end_that_began_it() {
+    // A stop halts the guest and its task ends before the guest has gone (the record
+    // `stopping`). The guest then ends by that halt, with nobody waiting, and the session's
+    // own task takes the end up when it sees the process gone: the session was halted, it did
+    // not crash.
+    let (_dir, rt, fake, server, sock) = setup("half-stop-reason", Limits::default(), None);
+    let (status, v) = create(&sock, "v-1", now_ms() + 60_000);
+    assert_eq!(status, 201, "{v}");
+    // The halt takes 1.5 s, as in the hang-up tests: that is the room between seeing the halt
+    // and ending the stop's task, so a stalled machine does not let the stop finish first.
+    fake.set(|b| b.halt_takes = Duration::from_millis(1500));
+    let call = tokio::spawn({
+        let rt = rt.clone();
+        async move { rt.stop("v-1").await }
+    });
+    let t0 = Instant::now();
+    while fake.state.halts.load(Ordering::SeqCst) == 0 {
+        assert!(t0.elapsed() < Duration::from_secs(5), "the stop did not halt the guest within 5 s");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    call.abort();
+    assert!(call.await.unwrap_err().is_cancelled(), "the stop's task was ended in the halt's 1.5 s");
+    let v = wait_state(&sock, "v-1", "stopped", Duration::from_secs(15)).await;
+    assert_eq!(v["last_end"]["reason"], "halt", "{v}");
+    assert_eq!(fake.state.halts.load(Ordering::SeqCst), 1, "it had ended: not halted again");
+    wait_slots(&rt, &[None, None]).await;
+    assert_eq!((fake.alive(), fake.state.finishes.load(Ordering::SeqCst)), (0, 1));
+    // Whole again: a stop of a stopped guest is refused as ever, and it starts.
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-1/stop", None, &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (409, "conflict"));
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-1/start", Some(&start_body()), &[]);
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_guest_cgroup_that_will_not_empty_keeps_its_slot() {
+    // The guest's process ended, and something it left in its cgroup survives `cgroup.kill`:
+    // the slot's uid is still in use, so the slot is no other guest's.
+    let (_dir, rt, fake, server, sock) = setup("guest-cgroup", Limits::default(), Some(1));
+    fake.set(|b| b.guest_cgroup_survives = true);
+    let (status, v) = create(&sock, "g", now_ms() + 60_000);
+    assert_eq!(status, 201, "{v}");
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/g/stop", None, &[]);
+    assert_eq!(status, 200);
+    let v = json(&body);
+    assert_eq!((v["state"].as_str().unwrap(), v["last_end"]["reason"].as_str().unwrap()), ("stopped", "halt"));
+    assert_eq!(health(&sock)["slots_free"], 0);
+    assert_eq!(rt.slots_held(), vec![Some("g".to_string())]);
+    let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&create_body("h", now_ms() + 60_000)), &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (429, "limit"));
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/g/start", Some(&start_body()), &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (409, "conflict"));
+    let (status, _, body) = http(&sock, "DELETE", "/v1/vms/g", None, &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (409, "conflict"));
+    assert_eq!(rt.slots_held(), vec![Some("g".to_string())], "asked once more, and still there");
+    assert_eq!(*fake.state.cleared.lock().unwrap(), ["g"]);
+    // It has gone by the next delete: what it left is cleared, the slot is another guest's.
+    fake.set(|b| b.guest_cgroup_survives = false);
+    let (status, _, body) = http(&sock, "DELETE", "/v1/vms/g", None, &[]);
+    assert_eq!(status, 204, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(*fake.state.cleared.lock().unwrap(), ["g", "g"]);
+    assert_eq!(rt.slots_held(), vec![None]);
+    assert_eq!(http(&sock, "GET", "/v1/vms/g", None, &[]).0, 404);
+    let (status, v) = create(&sock, "h", now_ms() + 60_000);
+    assert_eq!(status, 201, "{v}");
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_survivor_s_disk_is_neither_copied_nor_grown() {
+    let mut limits = Limits::default();
+    limits.halt_grace_secs = 1;
+    limits.halt_ack_secs = 1;
+    let (dir, rt, fake, server, sock) = setup("survivor-disk", limits, None);
+    fake.set(|b| {
+        b.ignore_halt = true;
+        b.ignore_kill = true;
+    });
+    let (status, v) = create(&sock, "g", now_ms() + 60_000);
+    assert_eq!(status, 201, "{v}");
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/g/stop", None, &[]);
+    assert_eq!((status, json(&body)["state"].as_str().unwrap()), (200, "stopped"));
+    assert_eq!(rt.slots_held(), vec![Some("g".to_string()), None], "its process lives");
+    // Stopped in its record, but the process may still write the disk.
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/g/disk", Some(r#"{"new_mib":128}"#), &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (409, "conflict"));
+    assert_eq!(std::fs::metadata(dir.path().join("state/vms/g/work.ext4")).unwrap().len(), 64 << 20);
+    let copy = format!(r#"{{"id":"h","vcpus":1,"mem_mib":1024,"disk":{{"copy_of":"g"}},"names":[],"any_name":false,"deadline_ms":{}}}"#, now_ms() + 60_000);
+    let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&copy), &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (409, "conflict"));
+    assert_eq!(rt.slots_held(), vec![Some("g".to_string()), None], "the refused create took nothing");
+    assert_eq!(http(&sock, "GET", "/v1/vms/h", None, &[]).0, 404);
+    server.abort();
 }

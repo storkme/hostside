@@ -557,3 +557,107 @@ async fn guest_bytes_alone_do_not_refresh_last_used() {
     let _ = done_tx.send(());
     srv.join().unwrap();
 }
+
+/// A stream of one long-call slot, toward a guest that takes the tunnel and reads nothing of it.
+async fn deaf_stream(h: &H, linger_ms: u64) -> UnixStream {
+    h.app.set_stream_linger(Duration::from_millis(linger_ms));
+    let name = h.create("assistant", json!({})).await;
+    h.fake.lock().unwrap().deaf_tunnel = true;
+    let s = open_stream(h, "assistant", &sb(&name, "/stream?port=8080")).await;
+    assert!(h.metrics().await.contains("sandbox_broker_long_calls{agent=\"assistant\"} 1\n"));
+    s
+}
+
+async fn one_long_call() -> H {
+    start_with(|s| s.replacen("extend_max_ms = 600000\n", "extend_max_ms = 600000\nlong_calls_max = 1\n", 1)).await
+}
+
+/// Whether the agent's long-call slot comes back within five seconds.
+async fn slot_back(h: &H) -> bool {
+    for _ in 0..100 {
+        if h.metrics().await.contains("sandbox_broker_long_calls{agent=\"assistant\"} 0\n") {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
+}
+
+/// More than the buffers between the broker and a guest's agent hold, so the broker's write
+/// toward a guest that reads nothing blocks; less than those and what the broker reads ahead
+/// of a blocked write (1 MiB) hold together, so the client is still being read.
+const BLOCKS_A_WRITE: usize = 960 << 10;
+
+/// A reader in the guest may pause for longer than the linger while its client is there: the
+/// stream waits for it, and what the client sent arrives when the reader goes on.
+#[tokio::test]
+async fn a_guest_whose_reader_pauses_keeps_its_stream_while_the_client_is_there() {
+    let h = one_long_call().await;
+    let mut s = deaf_stream(&h, 300).await;
+    tokio::time::timeout(Duration::from_secs(10), s.write_all(&vec![7u8; BLOCKS_A_WRITE]))
+        .await
+        .expect("the client's bytes were not read ahead of the guest")
+        .unwrap();
+    // Five lingers on, the stream is still there.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(h.metrics().await.contains("sandbox_broker_long_calls{agent=\"assistant\"} 1\n"), "a paused reader lost its stream");
+    h.fake.lock().unwrap().deaf_tunnel = false;
+    for _ in 0..500 {
+        if h.fake.lock().unwrap().tunnel_taken == BLOCKS_A_WRITE {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(h.fake.lock().unwrap().tunnel_taken, BLOCKS_A_WRITE, "what the client sent did not all arrive");
+    drop(s);
+    assert!(slot_back(&h).await);
+}
+
+/// The audit's case: the guest stops reading and the client goes. The broker's write toward
+/// the guest is blocked, and the client's going is seen all the same: its slot is back.
+#[tokio::test]
+async fn a_guest_that_stops_reading_does_not_keep_the_slot_of_a_client_that_went() {
+    let h = one_long_call().await;
+    let mut s = deaf_stream(&h, 300).await;
+    tokio::time::timeout(Duration::from_secs(10), s.write_all(&vec![7u8; BLOCKS_A_WRITE])).await.expect("not read ahead").unwrap();
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert!(h.metrics().await.contains("sandbox_broker_long_calls{agent=\"assistant\"} 1\n"));
+    drop(s);
+    assert!(slot_back(&h).await, "the slot of a stream whose client went and whose guest reads nothing was not given back");
+    h.fake.lock().unwrap().deaf_tunnel = false;
+}
+
+/// A client that sends more than is read ahead of a blocked write is read no more, so its
+/// going would not be seen: from there a frame the guest does not take within the linger ends
+/// the stream, client or no client, and its `long_calls_max` slot is back.
+#[tokio::test]
+async fn a_guest_that_stops_reading_a_stream_does_not_keep_its_slot() {
+    let h = start_with(|s| {
+        s.replacen(
+            "extend_max_ms = 600000\n",
+            "extend_max_ms = 600000\nlong_calls_max = 1\n",
+            1,
+        )
+    })
+    .await;
+    h.app.set_stream_linger(Duration::from_millis(300));
+    let name = h.create("assistant", json!({})).await;
+    h.fake.lock().unwrap().deaf_tunnel = true;
+    let mut s = open_stream(&h, "assistant", &sb(&name, "/stream?port=8080")).await;
+    let want1 = "sandbox_broker_long_calls{agent=\"assistant\"} 1\n";
+    assert!(h.metrics().await.contains(want1));
+    // More than the buffers on the way hold: the broker's write to the agent cannot finish.
+    let big = vec![0u8; 8 << 20];
+    let _ = tokio::time::timeout(Duration::from_secs(3), s.write_all(&big)).await;
+    let want0 = "sandbox_broker_long_calls{agent=\"assistant\"} 0\n";
+    let mut back = false;
+    for _ in 0..100 {
+        if h.metrics().await.contains(want0) {
+            back = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(back, "the slot of a stream whose guest reads nothing was not given back");
+    h.fake.lock().unwrap().deaf_tunnel = false;
+}

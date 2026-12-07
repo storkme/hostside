@@ -297,7 +297,7 @@
       "agent": "assistant",
       "body_json": {
         "args": [
-          "ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+          "<a made-up value with a secret's shape: sent, not recorded>"
         ],
         "command": "echo"
       },
@@ -310,7 +310,7 @@
       "body_json": {
         "error": {
           "code": "broker_secret",
-          "message": "args contains a known secret shape; refused (nothing was stripped)"
+          "message": "args contains a known secret shape (a GitHub token); refused (nothing was stripped)"
         }
       },
       "content_type": "application/json",
@@ -330,7 +330,7 @@
       "body_json": {
         "error": {
           "code": "broker_secret",
-          "message": "upload contains a known secret shape; refused (nothing was stripped)"
+          "message": "upload contains a known secret shape (a GitHub token) in notes.txt; refused (nothing was stripped)"
         }
       },
       "content_type": "application/json",

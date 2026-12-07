@@ -723,6 +723,13 @@ below).
 - **Uploads:** to scan an upload, the broker gunzips it with a cap on the
   **decompressed** size as well as the 32 MiB upload size, so a gzip bomb is
   refused rather than expanded.
+- **What a refusal says:** the kind of secret by a plain name ("a GitHub
+  token", "a private key", "credentials in a URL", an operator's own pattern
+  as "a pattern from secret_patterns_extra"), and for an upload the path of
+  the first file it is in, as the tar has it, when the tar's headers place it
+  in one (an upload that is not a tar names none). Never a byte of the
+  value: `upload contains a known secret shape (a GitHub token) in
+  src/config.json; refused (nothing was stripped)`.
 - **Test fixtures** build fake credentials from pieces at runtime, so no
   literal secret shape sits in the repository.
 

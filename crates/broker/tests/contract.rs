@@ -3,6 +3,15 @@
 //! run that differs fails. `UPDATE_CONTRACT=1 cargo test --test contract`
 //! rewrites them.
 //!
+//! A request is recorded as sent, except a string in its query or JSON body
+//! with a secret's shape (the refusal scenarios send a made-up token), which
+//! is recorded as [`SECRET_SENT`]: a file holding a token's shape is refused in
+//! an upload, so the repository could not be uploaded to a sandbox (HS-32).
+//! The test still sends the token, and the refusal it gets is recorded in
+//! full. A client that replays a recorded request sends its own made-up value
+//! there. A binary body (`body_b64`, an upload) is kept whole: base64 can
+//! happen to hold a shape, and an upload's contents are not a shape's text.
+//!
 //! (`contract/runner/` will hold the real runner's exchanges once step 2's
 //! proof records them, and the fake runner will be checked against them the
 //! same way.)
@@ -66,6 +75,24 @@ fn pin(v: &mut Value) {
     }
 }
 
+/// What a request's secret-shaped string is recorded as (the module's doc).
+const SECRET_SENT: &str = "<a made-up value with a secret's shape: sent, not recorded>";
+
+/// The broker's built-in shapes, compiled once for every step.
+fn shapes() -> &'static sandbox_broker::rules::Secrets {
+    static S: std::sync::OnceLock<sandbox_broker::rules::Secrets> = std::sync::OnceLock::new();
+    S.get_or_init(|| sandbox_broker::rules::Secrets::new(&[]).unwrap())
+}
+
+fn mask(v: &mut Value) {
+    match v {
+        Value::String(s) if shapes().check(s.as_bytes(), "a request").is_err() => *s = SECRET_SENT.into(),
+        Value::Object(m) => m.values_mut().for_each(mask),
+        Value::Array(a) => a.iter_mut().for_each(mask),
+        _ => {}
+    }
+}
+
 fn decode(s: &str) -> String {
     let (b, mut out, mut i) = (s.as_bytes(), Vec::new(), 0);
     while i < b.len() {
@@ -103,6 +130,10 @@ impl<'h> Rec<'h> {
                 "application/json" => rq["body_json"] = serde_json::from_slice(&req.body).unwrap(),
                 _ => rq["body_b64"] = json!(B64.encode(&req.body)),
             }
+        }
+        mask(&mut rq["query"]);
+        if let Some(body) = rq.get_mut("body_json") {
+            mask(body);
         }
         let ct = ctype(&resp);
         let mut res = json!({"status": resp.status});

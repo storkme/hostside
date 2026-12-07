@@ -5,5 +5,4 @@
 #
 #   Cargo.toml 6ef35ef536a1fc77  # a pinned git revision that matches the key shape
 #
-contract/broker/assistant-refusals.json 620e24b631970fdc  # the secret-scan fixture's made-up GitHub token, recorded in the refusals golden
 crates/broker/src/rules.rs cb168134fef8c0b6  # the secret fixture's made-up "sk-" value, a test string not a key

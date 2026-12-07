@@ -1141,6 +1141,47 @@ async fn the_agents_refusals_of_files() {
 }
 
 #[tokio::test]
+async fn an_upload_with_a_secret_names_the_file_and_the_shape() {
+    let h = start().await;
+    let name = h.create("assistant", json!({"profile": "deps-npm"})).await;
+    let put = sb(&name, "/files");
+    // A secret in a nested file: the refusal says which file and which kind of
+    // secret, and never the value. The status, the code and the fields are as
+    // for any `broker_secret`.
+    let secret = a_secret();
+    let r = h
+        .send(
+            "assistant",
+            &Req::new("PUT", &put).gzip(targz(&[
+                ("package.json", &b"{}\n"[..]),
+                ("src/config.json", secret.as_bytes()),
+            ])),
+        )
+        .await;
+    assert_eq!((r.status, r.code().as_str()), (403, "broker_secret"));
+    assert_eq!(
+        r.json(),
+        json!({"error": {"code": "broker_secret",
+                          "message": "upload contains a known secret shape (a GitHub token) in src/config.json; refused (nothing was stripped)"}})
+    );
+    assert!(h.frames_to("files_put").is_empty(), "refused before the guest was asked");
+    // The same tree without the secret is taken, and the guest has the file.
+    let r = h
+        .send(
+            "assistant",
+            &Req::new("PUT", &put).gzip(targz(&[
+                ("package.json", &b"{}\n"[..]),
+                ("src/config.json", &b"{}\n"[..]),
+            ])),
+        )
+        .await;
+    assert_eq!(r.status, 204, "{}", String::from_utf8_lossy(&r.body));
+    let vm = h.vm_id(&name);
+    let f = h.fake.lock().unwrap();
+    assert!(f.vms[&vm].ws.files.contains_key("/work/sandbox/src/config.json"));
+}
+
+#[tokio::test]
 async fn stop_then_not_running_and_non_persistent_deleted() {
     let h = start().await;
     let name = h.create("assistant", json!({})).await;

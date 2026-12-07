@@ -17,6 +17,7 @@ mod metrics;
 pub mod rules;
 pub mod runner;
 pub mod sweep;
+mod tar_entries;
 
 use crate::config::{AgentCfg, Config};
 use crate::db::{CmdRow, Db, Row, VISIBLE};

@@ -678,22 +678,30 @@ pub fn check_profile_switch(
 /// The tested list of secret shapes (the assistant's client keeps the same list), full shapes
 /// with real lengths and alphabets, plus the shape of the broker tokens of the
 /// TCP days (`BROKER_TOKEN_SHAPE`). ASCII word boundaries, as in JavaScript.
-const SHAPES: &[&str] = &[
-    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----",
-    r"\bglsa_[A-Za-z0-9]{16,}_[0-9a-f]{8}\b",
-    r"\beyJrIjoi[A-Za-z0-9+/=]{20,}",
-    r"\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,})",
-    r"\bsk-(?:or-v1-|ant-|proj-)?[A-Za-z0-9_-]{32,}",
-    r"\btskey-[A-Za-z0-9-]{20,}",
-    r"\bxox[abposr]-[A-Za-z0-9-]{10,}",
-    r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b",
-    r"\btk_[a-z0-9]{29}\b",
-    r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}",
-    r"\bBearer\s+[A-Za-z0-9._~+/-]{24,}=*",
-    r"(?i)\b[a-z][a-z0-9+.-]*://[^\s/:@]+:[^\s/@]{3,}@",
-    r"\bhttps?://[0-9a-f]{32}@",
-    BROKER_TOKEN_SHAPE,
+/// Beside each, the plain name a refusal says it by: the kind of secret, never
+/// a byte of it.
+const SHAPES: &[(&str, &str)] = &[
+    (r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----", "a private key"),
+    (r"\bglsa_[A-Za-z0-9]{16,}_[0-9a-f]{8}\b", "a GLM API key"),
+    (r"\beyJrIjoi[A-Za-z0-9+/=]{20,}", "an encoded JSON token"),
+    (r"\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,})", "a GitHub token"),
+    (r"\bsk-(?:or-v1-|ant-|proj-)?[A-Za-z0-9_-]{32,}", "an API key"),
+    (r"\btskey-[A-Za-z0-9-]{20,}", "a Tailscale key"),
+    (r"\bxox[abposr]-[A-Za-z0-9-]{10,}", "a Slack token"),
+    (r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", "an AWS key"),
+    (r"\btk_[a-z0-9]{29}\b", "an access token"),
+    (r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}", "a JWT"),
+    (r"\bBearer\s+[A-Za-z0-9._~+/-]{24,}=*", "a bearer token"),
+    (r"(?i)\b[a-z][a-z0-9+.-]*://[^\s/:@]+:[^\s/@]{3,}@", "credentials in a URL"),
+    (r"\bhttps?://[0-9a-f]{32}@", "credentials in a URL"),
+    (BROKER_TOKEN_SHAPE, "a broker token"),
 ];
+
+/// The name a refusal gives a shape of the operator's own (`secret_patterns_extra`).
+const OWN_PATTERN: &str = "a pattern from secret_patterns_extra";
+
+/// The longest entry name a refusal shows; a longer one is left out.
+const PATH_MAX: usize = 1024;
 
 /// The bearer tokens the bot's agents held while they reached the broker over
 /// TCP: `sbk_` and 32 random bytes in base64url. None is made or accepted any
@@ -703,40 +711,111 @@ const SHAPES: &[&str] = &[
 const BROKER_TOKEN_SHAPE: &str = r"\bsbk_[A-Za-z0-9_-]{43}";
 
 /// A known value shorter than this is ignored, as in the assistant's client.
-/// The secret-shape check. It refuses; it never strips.
-pub struct Secrets(regex::bytes::Regex);
+/// The secret-shape check. It refuses; it never strips. A refusal names the
+/// kind of secret by its plain name, and for an upload the file it is in
+/// when the tar said so; never a byte of the value.
+pub struct Secrets {
+    /// Every shape in one regex: what a scan runs.
+    all: regex::bytes::Regex,
+    /// Each shape alone, with its name: what a refusal says it found.
+    shapes: Vec<Shape>,
+}
+
+struct Shape {
+    re: regex::bytes::Regex,
+    name: String,
+}
 
 impl Secrets {
     pub fn new(extra: &[String]) -> Result<Secrets, String> {
-        let mut pats: Vec<String> = SHAPES.iter().map(|s| s.to_string()).collect();
+        let mut pats: Vec<String> = SHAPES.iter().map(|(p, _)| p.to_string()).collect();
         pats.extend(extra.iter().cloned());
         let re = format!("(?-u)(?:{})", pats.join(")|(?:"));
         // The error text would quote the pattern; don't pass it on.
-        regex::bytes::Regex::new(&re)
-            .map(Secrets)
-            .map_err(|_| "secret_patterns_extra: invalid regex".into())
+        let all = regex::bytes::Regex::new(&re).map_err(|_| "secret_patterns_extra: invalid regex")?;
+        let mut shapes = Vec::with_capacity(pats.len());
+        for (p, name) in SHAPES
+            .iter()
+            .map(|(p, n)| (*p, *n))
+            .chain(extra.iter().map(|p| (p.as_str(), OWN_PATTERN)))
+        {
+            // The same flags as in `all`, so each shape matches as it does there.
+            let re = regex::bytes::Regex::new(&format!("(?-u)(?:{p})")).map_err(|_| "secret_patterns_extra: invalid regex")?;
+            shapes.push(Shape { re, name: name.to_string() });
+        }
+        Ok(Secrets { all, shapes })
     }
 
     pub fn check(&self, hay: &[u8], what: &str) -> Result<(), BrokerError> {
-        if self.0.is_match(hay) {
-            return Err(BrokerError::new(
-                StatusCode::FORBIDDEN,
-                "broker_secret",
-                format!("{what} contains a known secret shape; refused (nothing was stripped)"),
-            ));
+        if self.all.is_match(hay) {
+            return Err(self.refusal(hay, what, None));
         }
         Ok(())
     }
 
+    /// The refusal for a shape in `hay` (which has one): the leftmost, by its
+    /// name, and in `file` when that is known.
+    fn refusal(&self, hay: &[u8], what: &str, file: Option<&str>) -> BrokerError {
+        let mut message = format!("{what} contains a known secret shape");
+        if let Some(shape) = self.leftmost(hay) {
+            message.push_str(&format!(" ({})", shape.name));
+        }
+        if let Some(file) = file {
+            message.push_str(&format!(" in {file}"));
+        }
+        message.push_str("; refused (nothing was stripped)");
+        BrokerError::new(StatusCode::FORBIDDEN, "broker_secret", message)
+    }
+
+    /// The shape that matches first in `hay`: the one a scan stops at.
+    fn leftmost(&self, hay: &[u8]) -> Option<&Shape> {
+        self.shapes
+            .iter()
+            .filter_map(|s| s.re.find(hay).map(|m| (m.start(), s)))
+            .min_by_key(|(start, _)| *start)
+            .map(|(_, s)| s)
+    }
+
+    /// The name of an entry a refusal may show: text, up to `PATH_MAX` bytes,
+    /// with no control character, and no secret shape of its own (the name
+    /// would then be the value). None leaves the file unnamed.
+    fn shown<'a>(&self, name: &'a [u8]) -> Option<&'a str> {
+        let name = std::str::from_utf8(name).ok()?;
+        (name.len() <= PATH_MAX
+            && !name.is_empty()
+            && !name.chars().any(|c| c.is_control() || invisible(c))
+            && !self.all.is_match(name.as_bytes()))
+        .then_some(name)
+    }
+
+}
+
+/// A character that changes how a name shows without showing itself, which a
+/// refusal must not echo: the bidirectional controls and marks (a right-to-left
+/// override makes `gpj.txt` read `txt.jpg`), the zero-width characters, the
+/// soft hyphen and the byte-order mark. These are the Unicode format
+/// characters (`Cf`) a path is likeliest to carry; `char::is_control` covers C0,
+/// C1 and DEL only.
+fn invisible(c: char) -> bool {
+    matches!(
+        c as u32,
+        0xAD | 0x61C | 0x180E | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F | 0xFEFF | 0xFFF9..=0xFFFB
+    )
+}
+
+impl Secrets {
     /// Scan a tar.gz upload without holding it unpacked: 1 MiB windows with an
     /// overlap, so a token split across reads is still seen. Refuses past `cap`
-    /// decompressed bytes, so a gzip bomb is never expanded.
+    /// decompressed bytes, so a gzip bomb is never expanded. The tar's entries
+    /// are followed through the same windows, so the refusal can name the file
+    /// the shape is in (`tar_entries`).
     pub fn check_targz(&self, gz: &[u8], cap: u64) -> Result<(), BrokerError> {
         const WIN: usize = 1 << 20;
         const OVERLAP: usize = 4096;
         let mut dec = flate2::read::MultiGzDecoder::new(gz);
         let mut buf = vec![0u8; WIN + OVERLAP];
         let (mut keep, mut total) = (0usize, 0u64);
+        let mut entries = crate::tar_entries::Entries::new();
         loop {
             let n = dec
                 .read(&mut buf[keep..])
@@ -751,7 +830,15 @@ impl Secrets {
                 )));
             }
             let end = keep + n;
-            self.check(&buf[..end], "upload")?;
+            // The window `buf[..end]` is the stream from `start`; the bytes
+            // new in it, `buf[keep..end]`, go by the entries.
+            let start = total - end as u64;
+            entries.feed(&buf[keep..end]);
+            entries.forget_before(start);
+            if let Some(m) = self.all.find(&buf[..end]) {
+                let file = entries.file_at(start + m.start() as u64).and_then(|n| self.shown(n));
+                return Err(self.refusal(&buf[..end], "upload", file));
+            }
             keep = end.min(OVERLAP);
             buf.copy_within(end - keep..end, 0);
         }
@@ -1196,6 +1283,169 @@ mod tests {
         // A gzip bomb is refused at the decompressed cap, not expanded.
         assert_eq!(s.check_targz(&gz(&vec![0u8; 3000]), 2048).unwrap_err().code, "broker_too_large");
         assert_eq!(s.check_targz(b"not gzip", 1 << 20).unwrap_err().code, "broker_bad_request");
+    }
+
+    /// A tar.gz as the `tar` crate writes one (the guest agent's own reader's
+    /// crate): a GNU header per entry, a GNU long-name entry for a name over
+    /// 100 bytes.
+    fn tree(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut t = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));
+        for (name, data) in files {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_mode(0o644);
+            h.set_mtime(1_794_178_000);
+            h.set_cksum();
+            t.append_data(&mut h, name, *data).unwrap();
+        }
+        t.into_inner().unwrap().finish().unwrap()
+    }
+
+    const REFUSED: &str = "; refused (nothing was stripped)";
+
+    #[test]
+    fn an_upload_refusal_names_the_file_and_the_shape() {
+        let s = secrets();
+        let ghp = join(&["gh", "p_", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"]);
+        // A file nested in a directory: the path as the archive has it, and the
+        // shape's plain name. Never a byte of the value.
+        let t = tree(&[
+            ("package.json", &b"{}\n"[..]),
+            ("src", &b""[..]),
+            ("src/config.json", format!("{{\"token\": \"{ghp}\"}}\n").as_bytes()),
+            ("README.md", &b"fine\n"[..]),
+        ]);
+        let e = s.check_targz(&t, 1 << 20).unwrap_err();
+        assert_eq!(e.code, "broker_secret");
+        assert_eq!(
+            e.message,
+            format!("upload contains a known secret shape (a GitHub token) in src/config.json{REFUSED}")
+        );
+        assert!(!e.message.contains(&ghp) && !format!("{e:?}").contains(&ghp), "the value");
+        // The first matching file, in the archive's order.
+        let t = tree(&[("b.json", ghp.as_bytes()), ("a.json", ghp.as_bytes())]);
+        assert!(s.check_targz(&t, 1 << 20).unwrap_err().message.contains("(a GitHub token) in b.json"));
+        // A name over 100 bytes, which the crate stores in a GNU long-name entry.
+        let long = format!("src/{}/config.json", "x".repeat(120));
+        let t = tree(&[(long.as_str(), ghp.as_bytes())]);
+        assert!(s.check_targz(&t, 1 << 20).unwrap_err().message.contains(&format!("(a GitHub token) in {long}")));
+        // A file over the scan's 1 MiB window: its match is some windows in,
+        // and still placed in the file.
+        let mut big = vec![b'a'; (2 << 20) + 300_000];
+        big.extend_from_slice(join(&[" key=gh", "p_", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8\n"]).as_bytes());
+        big.extend_from_slice(&vec![b'z'; 700_000]);
+        let t = tree(&[("first.txt", &b"{}\n"[..]), ("src/big.log", &big)]);
+        let e = s.check_targz(&t, 8 << 20).unwrap_err();
+        assert!(e.message.contains("(a GitHub token) in src/big.log"), "{}", e.message);
+        assert!(!e.message.contains(&ghp));
+        // A match cut by where one read of the stream ends and the next begins
+        // is still placed in its file. A read ends where the decoder stops, so
+        // the match is put around both ends a full first read can have: 1 MiB,
+        // and 1 MiB plus the 4 KiB overlap. `first.txt` takes two 512-byte
+        // blocks and `src/edge.log`'s header a third: its data starts 1536 in.
+        for edge in [1usize << 20, (1 << 20) + 4096] {
+            for d in [-30i64, -10, -1, 0, 1, 10] {
+                let mut f = vec![b'a'; (edge as i64 + d - 1536) as usize];
+                f.extend_from_slice(join(&[" gh", "p_", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8\n"]).as_bytes());
+                f.extend_from_slice(&[b'z'; 9000]);
+                let t = tree(&[("first.txt", &b"{}\n"[..]), ("src/edge.log", &f)]);
+                let e = s.check_targz(&t, 8 << 20).unwrap_err();
+                assert!(e.message.contains("(a GitHub token) in src/edge.log"), "{edge} {d}: {}", e.message);
+            }
+        }
+        // Each shape, by its name. `shaped()` is the assistant client's own list
+        // (its order differs from `SHAPES`, and it has no `eyJrIjoi` case).
+        let values = shaped();
+        let mut cases: Vec<(String, &str)> = [
+            (0, "a private key"),
+            (1, "a GLM API key"),
+            (2, "a GitHub token"),
+            (3, "a GitHub token"),
+            (4, "an API key"),
+            (5, "a Tailscale key"),
+            (6, "a Slack token"),
+            (7, "an AWS key"),
+            (8, "an access token"),
+            (9, "a JWT"),
+            (10, "a bearer token"),
+            (11, "credentials in a URL"),
+            (12, "credentials in a URL"),
+            (13, "a broker token"),
+        ]
+        .into_iter()
+        .map(|(i, name)| (values[i].clone(), name))
+        .collect();
+        cases.push((join(&["ey", "JrIjoi", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"]), "an encoded JSON token"));
+        for (value, name) in cases {
+            let t = tree(&[("f", value.as_bytes())]);
+            let e = s.check_targz(&t, 1 << 20).unwrap_err();
+            assert!(e.message.contains(&format!("({name}) in f;")), "{name}: {}", e.message);
+            assert!(!e.message.contains(&value), "{name}: the value");
+        }
+        // An operator's own pattern.
+        let extra = Secrets::new(&[r"vcp_[A-Za-z0-9]{20}".into()]).unwrap();
+        let t = tree(&[("f", join(&["vc", "p_abcdefghijABCDEFGHIJ"]).as_bytes())]);
+        assert!(extra.check_targz(&t, 1 << 20).unwrap_err().message.contains("(a pattern from secret_patterns_extra) in f;"));
+        // Env and args name the shape too; never the value.
+        let e = s.check(ghp.as_bytes(), "args").unwrap_err();
+        assert_eq!(e.message, format!("args contains a known secret shape (a GitHub token){REFUSED}"));
+    }
+
+    #[test]
+    fn an_upload_refusal_without_a_file_names_the_shape_alone() {
+        let s = secrets();
+        let aws = join(&["AK", "IA", "IOSFODNN7EXAMPLE "]);
+        // Not a tar: the bytes are scanned as they are, and no file is named.
+        let e = s.check_targz(&gz(format!("aws={aws}").as_bytes()), 1 << 20).unwrap_err();
+        assert_eq!(e.code, "broker_secret");
+        assert_eq!(e.message, format!("upload contains a known secret shape (an AWS key){REFUSED}"));
+        // A shape in an entry's own header (its name), not its data: the file
+        // is not named, as the name would be the value.
+        let mut t = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_gnu();
+        h.set_size(3);
+        h.set_mode(0o644);
+        h.set_mtime(1_794_178_000);
+        t.append_data(&mut h, aws.trim_end(), &b"{}\n"[..]).unwrap();
+        let e = s.check_targz(&gz(&t.into_inner().unwrap()), 1 << 20).unwrap_err();
+        assert_eq!(e.message, format!("upload contains a known secret shape (an AWS key){REFUSED}"));
+        assert!(!e.message.contains("AK"), "{}", e.message);
+        // A name that is not text, has a control character or is itself too
+        // long to show is left out too.
+        for name in ["a\nb", "\u{7f}", &"d".repeat(2000)] {
+            let mut t = tar::Builder::new(Vec::new());
+            let mut h = tar::Header::new_gnu();
+            h.set_size(aws.len() as u64);
+            h.set_mode(0o644);
+            h.set_mtime(1_794_178_000);
+            t.append_data(&mut h, name, aws.as_bytes()).unwrap();
+            let e = s.check_targz(&gz(&t.into_inner().unwrap()), 1 << 20).unwrap_err();
+            assert_eq!(e.message, format!("upload contains a known secret shape (an AWS key){REFUSED}"), "{name:?}");
+        }
+        // Nor is one with a character that changes how it shows without
+        // showing itself (built from its number: no such character sits in
+        // the repo). A visible non-ASCII name is still shown.
+        let one = |name: &str| {
+            let mut t = tar::Builder::new(Vec::new());
+            let mut h = tar::Header::new_gnu();
+            h.set_size(aws.len() as u64);
+            h.set_mode(0o644);
+            h.set_mtime(1_794_178_000);
+            t.append_data(&mut h, name, aws.as_bytes()).unwrap();
+            s.check_targz(&gz(&t.into_inner().unwrap()), 1 << 20).unwrap_err().message.clone()
+        };
+        for c in [0x202E, 0x200B, 0x2066, 0xFEFF, 0xAD, 0x61C] {
+            let name = format!("src/a{}b.txt", char::from_u32(c).unwrap());
+            assert_eq!(one(&name), format!("upload contains a known secret shape (an AWS key){REFUSED}"), "{c:#x}");
+        }
+        assert!(one("src/naïve.json").contains("(an AWS key) in src/naïve.json"));
+        // After the archive's end block nothing is a file.
+        let mut raw = tree(&[("f", &b"{}\n"[..])]);
+        raw.extend_from_slice(aws.as_bytes());
+        let e = s.check_targz(&gz(&raw), 1 << 20).unwrap_err();
+        assert_eq!(e.message, format!("upload contains a known secret shape (an AWS key){REFUSED}"));
+        // A tar.gz with no shape is taken, as before.
+        assert!(s.check_targz(&tree(&[("src/config.json", &b"{}\n"[..])]), 1 << 20).is_ok());
     }
 
     #[test]

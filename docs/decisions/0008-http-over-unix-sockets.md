@@ -42,8 +42,8 @@ streaming or upgrade.
 
 ## Consequences
 
-- The broker dials nothing on the network, and nothing of it listens on
-  a network address.
+- The broker dials nothing on the network, and nothing of it listens beyond
+  loopback (`metrics_listen` must be a loopback address).
 - Every caller must be on the same host. A runner or a client on another
   machine needs a forwarder or a listener of a new kind: Q-14 comes
   back with a second host.

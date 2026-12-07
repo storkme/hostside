@@ -125,7 +125,7 @@ the secret-shape check, the ledger, notices, and the sweep's rule.
 
 ```
 The assistant, the bot ──► sandbox-broker `/v1` (unchanged for its callers)
-                     │  a Unix socket on the host; the tailnet and a bearer token to the desktop (Q-14)
+                     │  a Unix socket on the host; a network listener and a bearer token to the desktop (Q-14)
                      ▼
           the runner (new; one on each host; the one thing that opens /dev/kvm)
                      │  start · stop · snapshot · restore · the profile · the deadline · usage · one raw stream to the guest
@@ -140,7 +140,7 @@ The assistant, the bot ──► sandbox-broker `/v1` (unchanged for its callers
   directory for snapshots. It is the only thing that opens `/dev/kvm`; the
   broker never does (a test of what links what, as P-9 says). It
   admits the broker alone, as the broker admits an agent: by peer uid on a
-  Unix socket, by a bearer token's hash on the tailnet. It **never parses
+  Unix socket, by a bearer token's hash over the network. It **never parses
   what it carries**: the broker and the guest agent speak a framing between
   them, over one raw stream to the guest (`open`, section 12), and the runner
   shuttles its bytes and speaks only of the lifecycle.
@@ -317,8 +317,8 @@ Proposal ADV-1 to ADV-5 stand. Two more, and two assumptions.
   with a workspace as a disk (section 11), the disk is what lies. The
   review's F-10.)*
 
-- **K-8 The wall is KVM and the monitor.** On a host that holds keys, they
-  share a kernel with strangers' code, and only KVM and the monitor stand
+- **K-8 The wall is KVM and the monitor.** The host holds keys, and they
+  share its kernel with strangers' code: only KVM and the monitor stand
   between them. The safer form is a sibling host that holds no key. The
   owner was told, and
   answered on 2026-11-28: the first runner on the host, "for now" (Q-17).
@@ -670,7 +670,7 @@ Callers see only the first layer, and it barely changes.
 
 ### The runner: the broker to each machine (new)
 
-A Unix socket on the host; the tailnet and a bearer token's hash to the desktop
+A Unix socket on the host; a network listener and a bearer token's hash to the desktop
 (Q-14). It admits the broker alone (H-5). All lifecycle, no content
 (H-8).
 

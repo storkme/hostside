@@ -42,7 +42,7 @@ The owner, 2026-11-28: "first runner on [the broker's host] for now, yes."
 
 - **A runner on a host that holds no key, first**: the form K-8 points to.
   Deferred ("for now"), not refused, at the cost of a second machine.
-- **A development machine first**: not chosen. It is two hypervisors deep,
+- **The desktop first**: not chosen. It is two hypervisors deep,
   it runs other work, and the broker has no way to reach a runner there
   yet.
 

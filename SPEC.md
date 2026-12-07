@@ -80,8 +80,9 @@ optional since 2026-12-06, and `"unix"`, the only kind, is its default),
 - **There is no TCP listener** (removed 2026-11-29), and no bearer tokens:
   every agent uses a unix socket, and a config with
   `kind = "tcp"` (or its `token_sha256` and `allow_from`) is refused at
-  load, `--check-config` first. Tailnet identity was never trusted, and
-  nothing of the broker's listens on the tailnet now.
+  load, `--check-config` first. Network identity was never trusted, and
+  nothing of the broker's listens beyond loopback (`metrics_listen` must be a
+  loopback address).
 
 ## The runner
 
@@ -718,8 +719,8 @@ below).
 
 - **Full shapes, not prefixes.** Each pattern is anchored with its real
   length and alphabet. A bare prefix like `sk-` would refuse
-  `grep -r "sk-"`. Mirror a tested list of key shapes, and add the shape of
-  the broker tokens of the TCP days (`sbk_` and 43 base64url characters):
+  `grep -r "sk-"`. The broker's list (`crates/broker/src/rules.rs`) mirrors
+  a client's tested list, and adds the shape of the broker tokens of the TCP days (`sbk_` and 43 base64url characters):
   none is made or accepted any more, but a host may still hold old ones,
   and no ordinary text has the shape.
 - **Uploads:** to scan an upload, the broker gunzips it with a cap on the
@@ -1039,7 +1040,8 @@ error.
 
 - **Kept as is for now** (the owner, 2026-11-09: "leave the cpu budgets in place for now i think. let's see how it pans out"). Revisit with real usage from `/v1/status` and `sandbox_broker_cpu_ms_month`.
   A single Rust build can take several CPU minutes.
-- Rate limits per user or per channel are the client's; the broker has none of them.
+- The broker knows agents, not a client's users or channels: a limit per
+  user or per channel is the client's to keep.
 - The runner's own limits apply on top (its slots, the most vCPUs, memory
   and disk a guest may have, the sum of every guest's disk, the state
   filesystem's reserve): its refusal is `broker_quota`, `cap: "capacity"`.
@@ -1218,7 +1220,8 @@ notice is its own business.
   mid-wander, so getting the notice to the model is the agent's job from
   there.
 - Each listener polls its own notices. Two pollers on one listener would ack
-  each other's notices, which is why a client with two processes uses two agents.
+  each other's notices, which is why a client that polls from two processes
+  uses two agents.
 - Unacked notices older than a day are logged and counted in a metric.
 
 ## State (SQLite)
@@ -1698,5 +1701,5 @@ loopback that is its only way out.
   agent's processes creates a sandbox or switches its network.
 - **One sandbox, one owner.** Who owns a sandbox within an agent is the
   client's rule; the broker only knows the agent.
-- **Output from the VM is untrusted.** Each agent wraps it before its model
-  sees it.
+- **Output from the VM is untrusted.** A client should cap it and label it
+  untrusted before any model sees it.

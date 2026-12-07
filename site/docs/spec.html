@@ -146,8 +146,9 @@ can move it to another agent's sandboxes or allowance.</li>
 <li><strong>There is no TCP listener</strong> (removed 2026-11-29), and no bearer tokens:
 every agent uses a unix socket, and a config with
 <code>kind = "tcp"</code> (or its <code>token_sha256</code> and <code>allow_from</code>) is refused at
-load, <code>--check-config</code> first. Tailnet identity was never trusted, and
-nothing of the broker's listens on the tailnet now.</li>
+load, <code>--check-config</code> first. Network identity was never trusted, and
+nothing of the broker's listens beyond loopback (<code>metrics_listen</code> must be a
+loopback address).</li>
 </ul>
 <h2 id="the-runner">The runner</h2>
 <p>The broker's one peer is the runner (docs/runner.md): HTTP/1.1 over its Unix
@@ -664,8 +665,8 @@ below).</p>
 <ul>
 <li><strong>Full shapes, not prefixes.</strong> Each pattern is anchored with its real
 length and alphabet. A bare prefix like <code>sk-</code> would refuse
-<code>grep -r "sk-"</code>. Mirror a tested list of key shapes, and add the shape of
-the broker tokens of the TCP days (<code>sbk_</code> and 43 base64url characters):
+<code>grep -r "sk-"</code>. The broker's list (<code>crates/broker/src/rules.rs</code>) mirrors
+a client's tested list, and adds the shape of the broker tokens of the TCP days (<code>sbk_</code> and 43 base64url characters):
 none is made or accepted any more, but a host may still hold old ones,
 and no ordinary text has the shape.</li>
 <li><strong>Uploads:</strong> to scan an upload, the broker gunzips it with a cap on the
@@ -931,7 +932,8 @@ error.</p>
 <ul>
 <li><strong>Kept as is for now</strong> (the owner, 2026-11-09: "leave the cpu budgets in place for now i think. let's see how it pans out"). Revisit with real usage from <code>/v1/status</code> and <code>sandbox_broker_cpu_ms_month</code>.
 A single Rust build can take several CPU minutes.</li>
-<li>Rate limits per user or per channel are the client's; the broker has none of them.</li>
+<li>The broker knows agents, not a client's users or channels: a limit per
+user or per channel is the client's to keep.</li>
 <li>The runner's own limits apply on top (its slots, the most vCPUs, memory
 and disk a guest may have, the sum of every guest's disk, the state
 filesystem's reserve): its refusal is <code>broker_quota</code>, <code>cap: "capacity"</code>.</li>
@@ -1084,7 +1086,8 @@ its model reads it. A model may not wake for 15 minutes, or may be
 mid-wander, so getting the notice to the model is the agent's job from
 there.</li>
 <li>Each listener polls its own notices. Two pollers on one listener would ack
-each other's notices, which is why a client with two processes uses two agents.</li>
+each other's notices, which is why a client that polls from two processes
+uses two agents.</li>
 <li>Unacked notices older than a day are logged and counted in a metric.</li>
 </ul>
 <h2 id="state-sqlite">State (SQLite)</h2>
@@ -1477,8 +1480,8 @@ the build.</li>
 agent's processes creates a sandbox or switches its network.</li>
 <li><strong>One sandbox, one owner.</strong> Who owns a sandbox within an agent is the
 client's rule; the broker only knows the agent.</li>
-<li><strong>Output from the VM is untrusted.</strong> Each agent wraps it before its model
-sees it.</li>
+<li><strong>Output from the VM is untrusted.</strong> A client should cap it and label it
+untrusted before any model sees it.</li>
 </ul>
       <nav class="pager" aria-label="Adjacent pages">
         <a class="prev" href="./security.html"><span>Previous</span><strong>← Security model</strong></a>

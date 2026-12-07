@@ -3,7 +3,7 @@
 # status -> create (deps-npm) -> upload -> command with network -> tighten to
 # deny-all -> command (network cut) -> widen refused -> read file -> stop
 # (usage) -> gone. It boots a guest on the broker's runner for a few seconds.
-# Run by hand only, as the socket's agent (the assistant's is the assistant-watch uid).
+# Run by hand only, as the uid the agent's config names for the socket.
 #
 #   scripts/broker_smoke.py /run/sandbox-broker/assistant/api.sock
 import http.client, io, json, socket, sys, tarfile, time

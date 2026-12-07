@@ -3,7 +3,10 @@
 *`scripts/install.sh` replaces the hand steps for installing the broker from
 a checkout. Each of its summaries names only what the run found, kept or
 made. `scripts/test_install.sh` exercises it in a throwaway Debian
-container. It has also been run step by step through this page on a fresh
+container, against a staging root (`--root`) and against a live `/` with a
+stub `systemctl` and fake built files: its calls to systemctl are checked
+for their order and count, not against systemd, and each `--dry-run` is
+checked against the real run right after it. It has also been run step by step through this page on a fresh
 Ubuntu 24.04 VM: install, `--check`, enable, a sandbox, an upgrade,
 `--uninstall`, `--purge` and a fresh install.*
 

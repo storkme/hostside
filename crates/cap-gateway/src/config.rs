@@ -720,8 +720,7 @@ fn never_forwarded(h: &str) -> bool {
             | "transfer-encoding" | "content-encoding" | "user-agent"
     ) || h.starts_with("proxy-")
         || h.starts_with("x-forwarded-")
-        || h.starts_with("capability-")
-        || h.starts_with("capability_")
+        || crate::backend::str_names_capability(h)
         || h.starts_with("x-http-method")
         || h == "x-method-override"
         || REROUTING.contains(&h)
@@ -907,6 +906,27 @@ impl Config {
         cfg.warnings = warnings;
         cfg.check()?;
         Ok(cfg)
+    }
+
+    /// The `http_route` capabilities that can open a GitHub pull request
+    /// (POST, a template ending `/pulls`, on a `github_app` upstream) with no
+    /// `github_pull_head_key`: a caller may open one from any branch of the
+    /// repository. Allowed, as an operator's choice, but said at the check and
+    /// the start.
+    pub fn pulls_without_head_key(&self) -> Vec<&str> {
+        self.capabilities
+            .iter()
+            .filter(|(_, c)| match c {
+                Capability::HttpRoute { upstream, methods, path_template, github_pull_head_key: None, .. } => {
+                    // The matcher a call uses: does the template admit POST /repos/x/y/pulls?
+                    methods.iter().any(|m| m.eq_ignore_ascii_case("POST"))
+                        && Template::parse(path_template).is_ok_and(|t| t.matches("/repos/x/y/pulls").is_some())
+                        && matches!(self.upstreams.get(upstream), Some(Upstream::GithubApp { .. }))
+                }
+                _ => false,
+            })
+            .map(|(name, _)| name.as_str())
+            .collect()
     }
 
     /// One line per capability for `--check-config`: the ceiling in force, and which of
@@ -1786,7 +1806,7 @@ ceiling = { per_day = 10, concurrent = 1, body_max_bytes = 65536, response_max_b
         assert!(app_problems("github_owner_placeholder = \"owner\"\n", "").contains("say which repository"));
         assert!(app_problems("github_repo_placeholder = \"repo\"", "github_repo_placeholder = \"project\"").contains("not a placeholder"));
         assert!(app_problems("path_template = \"/repos/{owner}/{repo}/pulls\"", "path_template = \"/repos/{owner}/{repo}/../x\"").contains("path_template"));
-        for h in ["authorization", "cookie", "x-forwarded-for", "Content-Type", "capability-agent", "host", "x-http-method-override", "x-http-method", "x-method-override"] {
+        for h in ["authorization", "cookie", "x-forwarded-for", "Content-Type", "capability-agent", "host", "x-http-method-override", "x-http-method", "x-method-override", "x-capability-agent", "capability.agent"] {
             assert!(app_problems("allow_headers = [\"content-type\", \"accept\"]", &format!("allow_headers = [{h:?}]")).contains("allow_headers"), "{h}");
         }
     }
@@ -1823,6 +1843,30 @@ github_pull_head_key = "head"
 body_keys = ["title", "body", "head", "base", "draft"]
 ceiling = { per_day = 10, concurrent = 1, body_max_bytes = 65536, response_max_bytes = 65536 }
 "#;
+
+    #[test]
+    fn pulls_opened_without_a_head_key_are_listed() {
+        let cfg = Config::parse(&format!("{BASE}\n{APP}")).unwrap();
+        assert_eq!(cfg.pulls_without_head_key(), ["github.pr"]);
+        let cfg = Config::parse(&format!("{BASE}\n{APP}\n{OPEN}")).unwrap();
+        assert_eq!(cfg.pulls_without_head_key(), ["github.pr"], "the open one holds its head, the other does not");
+        let keyed = APP.replace("allow_headers = [\"content-type\", \"accept\"]", "github_pull_head_prefix = \"bot/\"\ngithub_pull_head_key = \"head\"\nbody_keys = [\"title\", \"head\", \"base\"]");
+        assert!(Config::parse(&format!("{BASE}\n{keyed}")).unwrap().pulls_without_head_key().is_empty());
+    }
+
+    #[test]
+    fn what_admits_a_post_to_pulls_is_what_is_warned_of() {
+        let with = |from: &str, to: &str| Config::parse(&format!("{BASE}\n{}", APP.replacen(from, to, 1))).unwrap().pulls_without_head_key().len();
+        let (tpl, m) = ("path_template = \"/repos/{owner}/{repo}/pulls\"", "methods = [\"POST\"]\npath_template");
+        assert_eq!(with(tpl, tpl), 1);
+        assert_eq!(with(tpl, "path_template = \"/repos/{owner}/{repo}/{resource}\""), 1, "a placeholder admits pulls");
+        assert_eq!(with("methods = [\"POST\"]\npath_template", "methods = [\"GET\", \"POST\", \"PATCH\"]\npath_template"), 1, "POST among several");
+        assert_eq!(with(m, "methods = [\"GET\"]\npath_template"), 0, "GET alone");
+        assert_eq!(with(tpl, "path_template = \"/repos/{owner}/{repo}/issues\""), 0, "not /pulls");
+        // An http upstream is out of scope: the key is for a github_app one.
+        let http = "[upstreams.web]\nkind = \"http\"\nbase = \"https://api.example.org\"\n[capabilities.\"web.pr\"]\nkind = \"http_route\"\nupstream = \"web\"\nmethods = [\"POST\"]\npath_template = \"/repos/x/y/pulls\"\n";
+        assert!(Config::parse(&format!("{BASE}\n{http}")).unwrap().pulls_without_head_key().is_empty());
+    }
 
     fn problems_in(menu: &str, from: &str, to: &str) -> String {
         assert!(menu.contains(from), "{from}");

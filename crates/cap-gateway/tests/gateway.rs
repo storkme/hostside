@@ -104,6 +104,8 @@ async fn tool_answer(req: Request<Incoming>) -> Result<Response<BoxBody<Bytes, I
         h.insert("capability_agent", "someone-else".parse().unwrap());
         h.insert("connection", "x-internal".parse().unwrap());
         h.insert("x-internal", "1".parse().unwrap());
+        h.insert("authorization", "Bearer echoed".parse().unwrap());
+        h.insert("proxy-authorization", "Basic echoed".parse().unwrap());
         h.insert("x-kept", "1".parse().unwrap());
         return Ok(r);
     }
@@ -316,7 +318,7 @@ async fn a_call_reaches_its_tool_as_the_gateway_says_who_it_is() {
     let r = rig.get("/call/tool.echo/forge").await;
     assert_eq!((r.status, r.body.as_slice()), (200, b"forged".as_slice()));
     assert_eq!(r.header("x-kept"), Some("1"));
-    for gone in ["set-cookie", "capability-refusal", "capability_agent", "x-internal"] {
+    for gone in ["set-cookie", "capability-refusal", "capability_agent", "x-internal", "authorization", "proxy-authorization"] {
         assert!(r.header(gone).is_none(), "{gone} came back to the caller");
     }
 

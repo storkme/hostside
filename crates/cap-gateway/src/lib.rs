@@ -99,6 +99,9 @@ pub async fn start(cfg: &Config) -> io::Result<Running> {
     for name in net::Net::private(&cfg.upstreams) {
         tracing::warn!(upstream = name, "allow_private: this upstream is reached without the address rule, and may be reached without TLS");
     }
+    for name in cfg.pulls_without_head_key() {
+        tracing::warn!(capability = name, "opens pull requests without github_pull_head_key: a caller may open one from any branch of the repository");
+    }
     // An old key still read: said once at the start, as `--check-config` says it.
     for w in &cfg.warnings {
         tracing::warn!("{w}");

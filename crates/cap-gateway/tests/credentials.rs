@@ -653,7 +653,7 @@ async fn only_the_menus_headers_and_the_gateways_credential_reach_an_api() {
 
     // What comes back: the answer, without a cookie and without a header that claims to be the gateway's.
     assert_eq!(r.header("x-hub"), Some("1"));
-    for gone in ["set-cookie", "capability-refusal", "capability_agent"] {
+    for gone in ["set-cookie", "capability-refusal", "capability_agent", "authorization", "proxy-authorization"] {
         assert!(r.header(gone).is_none(), "{gone} came back to the caller");
     }
 
@@ -728,6 +728,11 @@ async fn a_static_credential_is_attached_in_each_of_its_three_forms() {
     assert_eq!(r.status, 200, "{}", r.text());
     let r = rig.send("GET", "/call/plain.header/items/book/7", &guest, b"").await;
     assert_eq!(r.status, 200, "{}", r.text());
+    // The upstream echoed the credential under its own name, as `x-api-key`: it does not come back.
+    assert_eq!(r.header("x-hub"), Some("1"));
+    for gone in ["x-api-key", "authorization", "proxy-authorization"] {
+        assert!(r.header(gone).is_none(), "{gone} came back to the caller");
+    }
     let r = rig.send("GET", "/call/plain.basic/items/book/7", &guest, b"").await;
     assert_eq!(r.status, 200, "{}", r.text());
 

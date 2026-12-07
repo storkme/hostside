@@ -114,7 +114,13 @@ pub fn is_capability_header(name: &HeaderName) -> bool {
 /// `X-Capability-Agent` as much as `Capability-Agent`. A tool whose stack folds `.` or
 /// reads a prefix could take such a header for the gateway's own. Not passed to a tool.
 pub fn names_capability(name: &HeaderName) -> bool {
-    name.as_str().to_ascii_lowercase().contains("capability")
+    str_names_capability(name.as_str())
+}
+
+/// `names_capability` over a name still in text, as a config's `allow_headers`
+/// holds it: the one rule for what a header may not be called.
+pub fn str_names_capability(name: &str) -> bool {
+    name.to_ascii_lowercase().contains("capability")
 }
 
 /// The headers `Connection` names, which go no further than one hop.
@@ -151,18 +157,25 @@ fn stripped_from_request(name: &HeaderName, tokens: &[String]) -> bool {
         || tokens.iter().any(|t| t == s)
 }
 
-/// A tool's header that does not go back to the caller.
+/// A tool's header that does not go back to the caller: the hop-by-hop ones,
+/// cookies, anything that names a capability, and the two that carry a
+/// credential (`authorization`, `proxy-authorization`), which a tool that echoes
+/// the request's headers would otherwise hand to the guest.
 fn stripped_from_response(name: &HeaderName, tokens: &[String]) -> bool {
     let s = name.as_str();
-    HOP_BY_HOP.contains(&s) || matches!(s, "set-cookie" | "set-cookie2") || names_capability(name) || tokens.iter().any(|t| t == s)
+    HOP_BY_HOP.contains(&s) || matches!(s, "set-cookie" | "set-cookie2" | "authorization" | "proxy-authorization")
+        || names_capability(name)
+        || tokens.iter().any(|t| t == s)
 }
 
-/// The response headers a caller is sent: the tool's, minus the above.
-pub fn response_headers(from: &HeaderMap) -> HeaderMap {
+/// The response headers a caller is sent: the tool's, minus the above, and
+/// minus the header the gateway's own credential went out under (`credential`),
+/// whatever its name: an upstream that echoes its request would hand it back.
+pub fn response_headers(from: &HeaderMap, credential: Option<&HeaderName>) -> HeaderMap {
     let tokens = connection_tokens(from);
     let mut out = HeaderMap::with_capacity(from.len());
     for (name, value) in from {
-        if !stripped_from_response(name, &tokens) {
+        if !stripped_from_response(name, &tokens) && credential != Some(name) {
             out.append(name.clone(), value.clone());
         }
     }
@@ -324,11 +337,27 @@ mod tests {
         for kept in ["content-type", "accept", "user-agent", "x-request-id", "if-none-match"] {
             assert!(!stripped_from_request(&name(kept), &tokens), "{kept}");
         }
-        for gone in ["set-cookie", "set-cookie2", "connection", "transfer-encoding", "capability-refusal", "capability_agent", "capability.refusal", "x-capability-refusal", "x-hop"] {
+        for gone in ["set-cookie", "set-cookie2", "connection", "transfer-encoding", "capability-refusal", "capability_agent", "capability.refusal", "x-capability-refusal", "x-hop", "authorization", "proxy-authorization"] {
             assert!(stripped_from_response(&name(gone), &tokens), "{gone}");
         }
         for kept in ["content-type", "content-length", "etag", "www-authenticate", "retry-after"] {
             assert!(!stripped_from_response(&name(kept), &tokens), "{kept}");
         }
+    }
+
+    #[test]
+    fn an_echoed_credential_does_not_go_back_to_the_caller() {
+        let mut from = HeaderMap::new();
+        from.insert("authorization", "Bearer secret".parse().unwrap());
+        from.insert("proxy-authorization", "Basic secret".parse().unwrap());
+        from.insert("content-type", "application/json".parse().unwrap());
+        from.insert("x-api-key", "secret".parse().unwrap());
+        let out = response_headers(&from, None);
+        assert!(!out.contains_key("authorization") && !out.contains_key("proxy-authorization"));
+        assert_eq!(out["content-type"], "application/json");
+        assert!(out.contains_key("x-api-key"), "no credential header named: kept");
+        let out = response_headers(&from, Some(&name("x-api-key")));
+        assert!(!out.contains_key("x-api-key"), "the credential's own header, whatever its name");
+        assert_eq!(out["content-type"], "application/json");
     }
 }

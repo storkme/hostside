@@ -720,7 +720,13 @@ pub async fn handle(gw: Arc<Gateway>, caller: Caller, req: Request<Incoming>, ki
     // The answer's size is its head's and its body's together: the headers
     // that go back to the caller are counted first, and the body has what is
     // left. A head over the limit by itself is no answer at all.
-    let headers = backend::response_headers(fwd.response.headers());
+    // The gateway's own credential to an `http` upstream may go out under any header
+    // name (`header_file`): an upstream that echoes its request must not hand it back.
+    let credential = match &planned.dest {
+        plan::Dest::Http(up) => up.credential().map(|c| c.name.clone()),
+        _ => None,
+    };
+    let headers = backend::response_headers(fwd.response.headers(), credential.as_ref());
     let room = limits.response_max_bytes.checked_sub(backend::head_bytes(&headers));
     if room.is_none() || (!bodiless && declared.is_some_and(|n| Some(n) > room)) {
         pending.disarm();

@@ -81,6 +81,7 @@ const CEILINGS: [&str; 3] = [
     "capabilities.\"notes.whole\": ceiling in force: per_day = 7, per_minute = 3, concurrent = 1, body_max_bytes = 5, response_max_bytes = 6; from the backend default: none",
     "capabilities.\"notes.write\": ceiling in force: per_day = 50, per_minute = 10, concurrent = 2, body_max_bytes = 65536, response_max_bytes = 1048576; from the backend default: per_minute, concurrent, body_max_bytes, response_max_bytes",
 ];
+const PULL_WARNING: &str = "sb-cap: WARNING: capabilities.hub.pr creates pull requests (POST .../pulls) without github_pull_head_key: a caller may open one from any branch of the repository";
 const OK: &str = "ok: 3 capabilities, 1 upstreams, 1 host agents";
 
 #[test]
@@ -168,7 +169,7 @@ listen = {{ path = "{d}/agents/a.sock", uid = {} }}
     );
     let out = check(&file);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert_eq!(out.stderr, b"", "nothing to warn about");
+    assert_eq!(lines(&out.stderr), [PULL_WARNING], "the one pull request route holds no head key");
     assert_eq!(
         lines(&out.stdout),
         [
@@ -303,4 +304,51 @@ fn the_start_logs_the_old_name_once() {
     let file = written(dir.path(), &config(dir.path(), "host_callers", ""));
     let logged = logged_at_start(&file);
     assert!(!logged.iter().any(|l| l.contains("accepted for now")), "{logged:?}");
+}
+
+#[test]
+fn check_config_warns_of_a_pull_request_route_without_a_head_key_and_not_with_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().to_str().unwrap();
+    let key = dir.path().join("app.pem");
+    std::fs::write(&key, common::app_pem()).unwrap();
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let text = |extra: &str| {
+        format!(
+            r#"
+db_path = "{d}/audit.db"
+[listen]
+front_sock = "{d}/front.sock"
+register_sock = "{d}/register.sock"
+[upstreams.hub]
+kind = "github_app"
+app_id = 4242
+installations = {{ "example-org" = 7 }}
+private_key_file = "{d}/app.pem"
+[capabilities."hub.pr"]
+kind = "http_route"
+upstream = "hub"
+methods = ["POST"]
+path_template = "/repos/{{owner}}/{{repo}}/pulls"
+github_owner_placeholder = "owner"
+github_repo_placeholder = "repo"
+permissions = {{ pull_requests = "write", contents = "read" }}
+{extra}
+"#
+        )
+    };
+    let unkeyed = written(dir.path(), &text(""));
+    let out = check(&unkeyed);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(lines(&out.stderr), [PULL_WARNING.to_string()]);
+    // The start says it too, once, in the log.
+    let said = logged_at_start(&unkeyed).iter().filter(|l| l.contains("opens pull requests without github_pull_head_key") && l.contains("hub.pr")).count();
+    assert_eq!(said, 1);
+
+    let keyed = text("github_pull_head_prefix = \"bot/\"\ngithub_pull_head_key = \"head\"\nbody_keys = [\"title\", \"head\", \"base\"]");
+    let out = check(&written(dir.path(), &keyed));
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.stderr, b"", "with the ownership rule on its head, nothing to say");
+    let keyed_file = written(dir.path(), &keyed);
+    assert!(!logged_at_start(&keyed_file).iter().any(|l| l.contains("github_pull_head_key")), "the start is silent too");
 }

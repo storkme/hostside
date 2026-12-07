@@ -368,6 +368,12 @@ impl State {
         h.insert("capability-refusal", "quota".parse().unwrap());
         h.insert("capability_agent", "someone-else".parse().unwrap());
         h.insert("x-hub", "1".parse().unwrap());
+        // What an upstream that echoes its request would send: the credential, under whatever name.
+        h.insert("authorization", "Bearer echoed".parse().unwrap());
+        h.insert("proxy-authorization", "Basic echoed".parse().unwrap());
+        if let Some(key) = seen.header("x-api-key") {
+            h.insert("x-api-key", key.parse().unwrap());
+        }
         r
     }
 

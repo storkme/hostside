@@ -123,7 +123,7 @@ of an HTTP API.
 |---|---|
 | `methods` | as above |
 | `path_template` | `/repos/{owner}/{repo}/pulls`: a call's path under `/call/<name>` matches it **segment for segment**, a literal by equality, a `{placeholder}` by one segment of `[A-Za-z0-9._-]` (1 to 128 bytes). Nothing shorter, nothing longer |
-| `allow_headers` | the caller's headers that go on (lowercase). **No other does.** Never `authorization`, `cookie`, `host`, `user-agent`, `content-length`, anything hop-by-hop, `proxy-*`, `x-forwarded-*`, `capability-*`, a method override, or a header some servers reroute a request by (`x-original-url`, `x-rewrite-url`, `x-override-url`, `x-original-host`, `x-host`, `x-forwarded`, `via`): `--check-config` refuses them |
+| `allow_headers` | the caller's headers that go on (lowercase). **No other does.** Never `authorization`, `cookie`, `host`, `user-agent`, `content-length`, anything hop-by-hop, `proxy-*`, `x-forwarded-*`, anything with `capability` in its name, a method override, or a header some servers reroute a request by (`x-original-url`, `x-rewrite-url`, `x-override-url`, `x-original-host`, `x-host`, `x-forwarded`, `via`): `--check-config` refuses them |
 | `allow_query_keys` | the query keys a call may carry, and no raw `;`. Default: a query is refused |
 | (bodies) | a `GET` or a `HEAD` carries none: one that does is refused |
 | `github_owner_placeholder`, `github_repo_placeholder` | on a `github_app` upstream, required: which placeholders name the repository a token is minted for |
@@ -131,7 +131,7 @@ of an HTTP API.
 | `repos` | on a `github_app` upstream, optional: a ceiling on every grant's `scope.repos` |
 | `github_pull_head_prefix` | on a `github_app` upstream, optional: the head branches that are the capability's own (*Pull requests of one's own*, below). What may follow `refs/heads/`, by the rules of a push's `branch_prefix`, and like it **a grant may narrow it and never widen it**. Required by either of the next two, and refused alone: it would hold nothing |
 | `github_pull_placeholder` | the ownership rule: which placeholder names a pull request. Taken only where the template begins `/repos/{owner}/{repo}/pulls/{p}` or `/repos/{owner}/{repo}/issues/{p}`, `{owner}` and `{repo}` being the two GitHub placeholders above and `{p}` this one: anywhere else the number is not a pull request's (`…/issues/comments/{id}` is a comment's). The `permissions` must hold `pull_requests`, at either level (the rule asks GitHub with the capability's own token), and **the ceiling in force must have a `per_minute`** (*Limits*): given, or the kind's default. Only a ceiling written whole as before 2026-12-06, with the four keys once required and no `per_minute`, has none, and the check refuses it here (`ceiling.per_minute: required with github_pull_placeholder`), as it always did |
-| `github_pull_head_key` | which key of the body names the head of a new pull request: one of `body_keys` |
+| `github_pull_head_key` | which key of the body names the head of a new pull request: one of `body_keys`. A `POST` route whose template ends `/pulls` on a `github_app` upstream without it lets a caller open a pull request from any branch of the repository: allowed, and `--check-config` and the start both warn |
 | `body_keys`, `no_mentions`, `body_values` | optional: the body rules (same section), each off unless set. `body_keys = ["body"]`: the body is a JSON object with these top-level keys and no other, each value a string, a number or a boolean. `no_mentions = ["body"]`: these keys' values hold no `@`. `body_values = { state = ["closed"] }`: the strings this key may be (1 to 32 of them, 256 bytes each at most). A key is `[A-Za-z0-9_-]{1,64}`, named once; a list is not empty. **`body_keys` is required by the others** (and by `github_pull_head_key`), which name only keys it lists. **Never on a capability whose methods include `GET` or `HEAD`**, which carry no body |
 
 `kind = "git_fetch"` and `kind = "git_push"` (upstream: `github_app`): Git
@@ -185,7 +185,7 @@ others. Whoever writes the menu decides what every guest may ask.
 | `kind` | keys | |
 |---|---|---|
 | `unix` | `socket`, `timeout_secs` | a tool on this host. Only a `backend` goes here, and a `backend` goes nowhere else: a tool is believed because its socket admits the gateway's uid alone, and nothing reached over TCP can check that |
-| `http` | `base`, `auth`, `timeout_secs`, `allow_private`, `ca_file` | an HTTP API. `base` is `https://host[:port][/prefix]`. `auth`, optional, is one of `{ kind = "bearer_file", file }`, `{ kind = "header_file", header, file }`, `{ kind = "basic_file", file }` (the file's one line being the token, the header's value, or `user:password`) |
+| `http` | `base`, `auth`, `timeout_secs`, `allow_private`, `ca_file` | an HTTP API. `base` is `https://host[:port][/prefix]`. `auth`, optional, is one of `{ kind = "bearer_file", file }`, `{ kind = "header_file", header, file }`, `{ kind = "basic_file", file }` (the file's one line being the token, the header's value, or `user:password`). A `header` with `capability` in its name is refused |
 | `github_app` | `app_id`, `installations`, `private_key_file`, `api_base`, `git_base`, `timeout_secs`, `allow_private`, `ca_file` | GitHub as an App. `installations = { "<owner>" = <installation id> }` names every owner the gateway acts for, lowercase; an owner not there is refused, and there is no default. An installation is one owner's: the same id named twice is refused. `api_base` and `git_base` default to GitHub's own |
 
 `timeout_secs` (1 to 300, default 60) is the wait for a response's head.
@@ -1019,7 +1019,8 @@ one the live proof runs.
    segment is a byte like any other, so a tool must not read path
    parameters to mean something the prefix did not admit.
 4. **Answer framed** (a `Content-Length` or chunked). `Set-Cookie`,
-   hop-by-hop headers and `Capability-*` are stripped from the answer.
+   hop-by-hop headers, `Authorization`, `Proxy-Authorization` and anything
+   with `capability` in its name are stripped from the answer.
 5. **Be a leaf**: bounded, and never calling back into the sandbox that
    called (proposal 0004, `A-14`). A call whose caller's grant goes is
    dropped mid-flight: the connection closes.
@@ -2148,12 +2149,14 @@ Of the kinds that carry a credential:
   step can misjudge "new" for a few seconds either way: a token taken
   for old is refused for what it says, and one taken for new is asked
   for three times.
-- **An upstream that echoes its credential hands it to the caller.** An
-  answer's body and headers go back as they are (less `Set-Cookie`,
-  hop-by-hop headers and `Capability-*`); nothing scans them. GitHub does
-  not send a token back. An `http` upstream that reflects its
-  `Authorization` header in an answer (a debugging endpoint does) must
-  not be on the menu.
+- **An upstream that echoes its credential in a body hands it to the
+  caller.** An answer's body goes back as it is, and nothing scans it.
+  The head goes back less `Set-Cookie`, hop-by-hop headers,
+  `Authorization`, `Proxy-Authorization`, the header the gateway's own
+  credential went out under (whatever `header_file` names) and any header
+  with `capability` in its name. GitHub does not send a token back. An
+  `http` upstream that reflects its credential in an answer's body (a
+  debugging endpoint does) must not be on the menu.
 - **Git's protocol v0 only**, through the guest's helper. Stock Git's own
   HTTP transport is not a client of this: among other things it probes
   with an empty push first, which is refused.

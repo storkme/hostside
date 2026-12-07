@@ -641,7 +641,7 @@ impl Minter {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::outbound::testing::{loopback, nothing_own, resolver, Ca, BOTH};
+    use crate::outbound::testing::{loopback, nothing_own, resolver, Ca, ClosedPort, BOTH};
     use crate::outbound::{Base, BoxIo, ConnectError};
     use http_body_util::BodyExt;
     use hyper::header::{HeaderMap, HOST};
@@ -1162,11 +1162,8 @@ pub(crate) mod tests {
         let (minter, _) = minter_at(T0);
         assert_eq!(minter.token(&app(github.port), &own, 987, "widgets", &write()).await.err(), Some(MintError::Http(HttpError::TooLarge)));
         // An API that is not there, and one that never answers.
-        let closed = {
-            let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-            l.local_addr().unwrap().port()
-        };
-        assert_eq!(minter.token(&app(closed), &own, 987, "widgets", &write()).await.err(), Some(MintError::Http(HttpError::Connect(ConnectError::Connect))));
+        let closed = ClosedPort::new();
+        assert_eq!(minter.token(&app(closed.port()), &own, 987, "widgets", &write()).await.err(), Some(MintError::Http(HttpError::Connect(ConnectError::Connect))));
         let hold = Arc::new(Semaphore::new(0));
         let held = Arc::clone(&hold);
         let github = mock(move |_, _| Reply { hold: Some(Arc::clone(&held)), ..granted("tok-1", IN_AN_HOUR) }).await;

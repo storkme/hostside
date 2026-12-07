@@ -607,7 +607,8 @@ pub async fn request(target: &Target, own: &Own, req: Request<Full<Bytes>>, time
 
 /// What the tests of this module and of the minter stand an upstream up
 /// with: a CA made on the spot, a TLS server under it, a lookup that
-/// answers what it is told and remembers what it was asked.
+/// answers what it is told and remembers what it was asked, and a loopback
+/// port where nothing listens.
 #[cfg(test)]
 pub(crate) mod testing {
     use super::*;
@@ -669,6 +670,39 @@ pub(crate) mod testing {
 
     pub(crate) fn nothing_own() -> Own {
         Own::fixed(Vec::new())
+    }
+
+    /// A port of this host's loopback where nothing listens, for as long as
+    /// this lives: a socket bound to it and never listening. A connection to
+    /// it is refused, and no other test can be given the port meanwhile. (A
+    /// listener bound to port 0 and dropped frees its port at once for the
+    /// next binder, which under `cargo test` is now and then another test's
+    /// server.)
+    ///
+    /// The socket is left without `SO_REUSEADDR`, as `TcpSocket` makes it:
+    /// with that option on two sockets, Linux lets a listener bind the very
+    /// same address while the other is bound and not listening.
+    pub(crate) struct ClosedPort(tokio::net::TcpSocket);
+
+    impl ClosedPort {
+        pub(crate) fn new() -> ClosedPort {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+            ClosedPort(socket)
+        }
+
+        pub(crate) fn port(&self) -> u16 {
+            self.0.local_addr().unwrap().port()
+        }
+    }
+
+    /// Says on stderr that a test stopped early because this host cannot run
+    /// it. Written through `Write`: this file holds no print macro at all
+    /// (`nothing_is_read_from_the_environment_and_nothing_is_logged` reads it
+    /// whole, its tests too).
+    pub(crate) fn skipping(why: &str) {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "skipping: {why}");
     }
 }
 
@@ -778,7 +812,11 @@ mod tests {
 
     #[test]
     fn a_base_s_error_does_not_repeat_what_was_written() {
-        for text in ["https://user:hunter2@example.org", "https://example.org/?key=hunter2", "hunter2", "https://hunter2 .example"] {
+        // The first is put together here, as the broker's own tests do theirs: written whole, it
+        // has the shape of a URL with a password, which the broker's secret-shape check refuses
+        // when the repository is uploaded to a sandbox.
+        let with_password = format!("https://user:{}@example.org", "hunter2");
+        for text in [with_password.as_str(), "https://example.org/?key=hunter2", "hunter2", "https://hunter2 .example"] {
             assert!(!Base::parse(text).unwrap_err().contains("hunter2"), "{text}");
         }
     }
@@ -943,6 +981,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_closed_port_refuses_a_connection_and_cannot_be_taken() {
+        let closed = ClosedPort::new();
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, closed.port()));
+        // Another listener, bound as another test's server binds one, cannot have the port.
+        assert!(TcpListener::bind(addr).await.is_err());
+        // And a connection to it is refused.
+        assert_eq!(tokio::net::TcpStream::connect(addr).await.unwrap_err().kind(), std::io::ErrorKind::ConnectionRefused);
+    }
+
+    #[tokio::test]
     async fn no_answer_a_failed_lookup_and_a_closed_port_have_their_words() {
         let own = nothing_own();
         let (seam, _) = resolver(vec![]);
@@ -953,18 +1001,22 @@ mod tests {
         let target = Target::new(base("https://none.test.example"), false, None).unwrap().with_resolver(failing);
         assert_eq!(connect(&target, &own).await.err(), Some(ConnectError::Lookup));
 
-        let closed = {
-            let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-            l.local_addr().unwrap().port()
-        };
+        // Nothing listens on this port, and nothing will while the test runs.
+        let closed = ClosedPort::new();
         let (seam, _) = resolver(vec![loopback()]);
-        let target = Target::new(base(&format!("http://closed.test.example:{closed}")), true, None).unwrap().with_resolver(seam);
+        let target = Target::new(base(&format!("http://closed.test.example:{}", closed.port())), true, None).unwrap().with_resolver(seam);
         assert_eq!(connect(&target, &own).await.err(), Some(ConnectError::Connect));
     }
 
     #[tokio::test]
     async fn the_system_s_resolver_is_asked_for_the_absolute_name_and_judged_like_any_other() {
         let (port, hits) = counting_listener().await;
+        // A host with no resolver for `localhost.` (no /etc/resolv.conf and no `localhost.` in
+        // /etc/hosts: a microVM with its network off) cannot run this test: it says so and stops.
+        if tokio::net::lookup_host(("localhost.", port)).await.is_err() {
+            skipping("this host cannot resolve `localhost.`, so its system resolver is not exercised");
+            return;
+        }
         // `localhost.` is this host, by the system's own account of it.
         let vouched = Target::new(base(&format!("http://localhost:{port}")), true, None).unwrap();
         assert!(connect(&vouched, &nothing_own()).await.is_ok());

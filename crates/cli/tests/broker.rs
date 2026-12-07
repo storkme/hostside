@@ -810,6 +810,12 @@ async fn the_socket_rule_and_usage() {
     assert!(o.code == 2 && o.stderr.contains("unexpected argument '--' found"), "{o:?}");
     let o = hs(&sock, &["new", "--git", "https://example.com/r", "--rev", "main", "--from", "sw-a-1"]).await;
     assert!(o.code == 2 && o.stderr.contains("--rev and --depth go with --git") && o.stderr.contains("Usage: hostside new"), "{o:?}");
+    // A task outside the broker's rule is a usage error here, before anything is sent (the
+    // broker would refuse it with exit 1): the rule on stderr, exit 2, and no sandbox made.
+    let o = hs(&sock, &["new", "--task", "Not OK"]).await;
+    assert!(o.code == 2 && o.stderr.contains("--task <TEXT>") && o.stderr.contains("^[a-z0-9-]{1,32}$") && o.stderr.contains("try '--help'"), "{o:?}");
+    let o = hs(&sock, &["ls"]).await;
+    assert_eq!(o.stdout, "no sandboxes\n", "{o:?}");
 }
 
 /// The help in both its forms, the schema, the completions and `ls -q`: none of them needs
@@ -837,6 +843,15 @@ async fn help_schema_completions_and_quiet_ls() {
     assert!(o.stdout.starts_with("Run a command in the sandbox"), "{}", o.stdout);
     let o = hs(&sock, &["--version"]).await;
     assert_eq!((o.code, o.stdout.as_str()), (0, "hostside 0.1.0\n"), "{o:?}");
+    // The help of new says what a task is, and logs' says how it ends, in both forms.
+    let o = hs(&sock, &["new", "--help"]).await;
+    assert!(o.stdout.lines().any(|l| l.starts_with("      --task <TEXT>") && l.contains("1 to 32 of a-z, 0-9 and -")), "{o:?}");
+    let o = hs(&sock, &["new", "--eli5"]).await;
+    assert!(o.stdout.contains("^[a-z0-9-]{1,32}$"), "{o:?}");
+    for args in [vec!["logs", "--help"], vec!["logs", "--eli5"]] {
+        let o = hs(&sock, &args).await;
+        assert!(o.code == 0 && o.stdout.contains("exits with the command's status when it ends"), "{args:?}: {o:?}");
+    }
 
     // --eli5: the long form, alone and beside --help, for the tool and for a command.
     let o = hs(&sock, &["run", "--eli5"]).await;

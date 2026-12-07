@@ -136,7 +136,9 @@ hostside show sw-dev-1
 ```
 
 **`new`**: creates a sandbox, waits until it runs, and prints its name, so
-`box=$(hostside new)` works. `--task TEXT`, `--profile NAME`, `--keep` (a
+`box=$(hostside new)` works. `--task TEXT` (a label of yours: 1 to 32 of `a-z`,
+`0-9` and `-`, the broker's rule; hostside checks it, so any other is a usage
+error), `--profile NAME`, `--keep` (a
 persistent sandbox: its workspace is kept when it stops), `--keep-for
 DURATION` (how long a stopped kept workspace lasts), `--vcpus N`, `--mem
 SIZE`, `--disk SIZE`, `--timeout DURATION` (the session's), `--grant NAME`
@@ -181,7 +183,8 @@ stops it.
 
 **`cmds BOX [ID]`**, **`logs BOX ID [--tail SIZE]`**, **`kill BOX ID
 [--signal SIG]`**: the sandbox's commands (newest first), one of them, its
-output (followed while it runs, and exiting as `run` does), and a signal
+output (followed while it runs; it exits with the command's status when the
+command ends, as `run` does), and a signal
 (`TERM` by default; a number or a name).
 
 ```sh
@@ -257,6 +260,46 @@ the listener goes on. Ctrl-C (or SIGTERM, or SIGHUP) stops it, exit 0.
 hostside run sw-dev-1 --detach -- python3 -m http.server 8080 --bind 127.0.0.1
 hostside forward sw-dev-1 8080 &
 curl http://127.0.0.1:8080/
+```
+
+## A build in a sandbox
+
+Ask for the size up front: a running sandbox cannot be resized (`resume --disk`
+grows a kept one once stopped), and what you ask is bounded by your agent's
+caps, which `hostside status` shows (`vcpus a sandbox`, `memory a sandbox`,
+`disk a sandbox`, `session at most`): vCPUs and the timeout are clamped to them,
+memory or disk over them refused (`broker_quota`, exit 1). Fetch on a dependency
+profile, then move back to `deny-all` to build and test with the network closed
+(your agent's rule decides which moves it allows; `tighten-only`, the default,
+only narrows, so create on the profile you need first):
+
+```sh
+box=$(hostside new --task build --mem 4G --disk 8G --vcpus 2 --timeout 1h --profile deps-rust)
+hostside run "$box" -- cargo fetch
+hostside profile "$box" deny-all
+hostside run "$box" -- cargo build --locked
+```
+
+Run a long job with `run --detach` and wait with `logs`, which follows the
+output and exits with the command's status when it ends. The command does not
+depend on your connection: if `logs` is cut off, the output stays in the
+sandbox and `logs` again picks it up. `--tail` starts from the end, so what is
+already written does not count against the output cap (`output at most`; past
+it the stream is cut, its command killed, and `logs` exits 255).
+
+```sh
+id=$(hostside run "$box" --detach -- cargo test --workspace)
+hostside logs "$box" "$id" --tail 4K      # exits with cargo's status (255 past the cap)
+```
+
+When a build dies strangely (a linker killed by signal 7, "Bus error"), check
+the free space first: `hostside show "$box"` says on its `disk` line `8 GiB
+(7.1 GiB used, 900 MiB free in /work)`. A whole-workspace Rust debug build can
+exceed 8 GiB of disk; for one such build, no debug info and no incremental
+artifacts cut it from over 7 GiB to 1.4 GiB:
+
+```sh
+hostside run "$box" --env CARGO_PROFILE_DEV_DEBUG=0 --env CARGO_PROFILE_TEST_DEBUG=0 --env CARGO_INCREMENTAL=0 -- cargo build
 ```
 
 ## The shell

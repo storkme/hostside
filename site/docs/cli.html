@@ -172,7 +172,9 @@ hostside ls -q
 hostside show sw-dev-1
 </code></pre>
 <p><strong><code>new</code></strong>: creates a sandbox, waits until it runs, and prints its name, so
-<code>box=$(hostside new)</code> works. <code>--task TEXT</code>, <code>--profile NAME</code>, <code>--keep</code> (a
+<code>box=$(hostside new)</code> works. <code>--task TEXT</code> (a label of yours: 1 to 32 of <code>a-z</code>,
+<code>0-9</code> and <code>-</code>, the broker's rule; hostside checks it, so any other is a usage
+error), <code>--profile NAME</code>, <code>--keep</code> (a
 persistent sandbox: its workspace is kept when it stops), <code>--keep-for DURATION</code> (how long a stopped kept workspace lasts), <code>--vcpus N</code>, <code>--mem SIZE</code>, <code>--disk SIZE</code>, <code>--timeout DURATION</code> (the session's), <code>--grant NAME</code>
 (repeated) or <code>--grant-set NAME</code> or <code>--no-grants</code>, <code>--env NAME=VALUE</code>
 (repeated), <code>--git URL [--rev REV] [--depth N]</code> (a public clone into
@@ -206,7 +208,8 @@ connection) leaves the command running, as every command is the guest's to
 keep (SPEC.md, <em>Commands</em>): <code>hostside cmds</code> finds it and <code>hostside kill</code>
 stops it.</p>
 <p><strong><code>cmds BOX [ID]</code></strong>, <strong><code>logs BOX ID [--tail SIZE]</code></strong>, <strong><code>kill BOX ID [--signal SIG]</code></strong>: the sandbox's commands (newest first), one of them, its
-output (followed while it runs, and exiting as <code>run</code> does), and a signal
+output (followed while it runs; it exits with the command's status when the
+command ends, as <code>run</code> does), and a signal
 (<code>TERM</code> by default; a number or a name).</p>
 <pre tabindex="0"><code class="language-sh"><span class="hl-var">id</span><span class="hl-punct">=</span><span class="hl-punct">$(</span>hostside run sw-dev-1 --detach -- make -j2<span class="hl-punct">)</span>
 hostside logs sw-dev-1 <span class="hl-string">"</span><span class="hl-var">$id</span><span class="hl-string">"</span> --tail 4K
@@ -267,6 +270,35 @@ the listener goes on. Ctrl-C (or SIGTERM, or SIGHUP) stops it, exit 0.</p>
 <pre tabindex="0"><code class="language-sh">hostside run sw-dev-1 --detach -- python3 -m http.server <span class="hl-number">8080</span> --bind 127.0.0.1
 hostside forward sw-dev-1 <span class="hl-number">8080</span> <span class="hl-punct">&amp;</span>
 curl http://127.0.0.1:8080/
+</code></pre>
+<h2 id="a-build-in-a-sandbox">A build in a sandbox</h2>
+<p>Ask for the size up front: a running sandbox cannot be resized (<code>resume --disk</code>
+grows a kept one once stopped), and what you ask is bounded by your agent's
+caps, which <code>hostside status</code> shows (<code>vcpus a sandbox</code>, <code>memory a sandbox</code>,
+<code>disk a sandbox</code>, <code>session at most</code>): vCPUs and the timeout are clamped to them,
+memory or disk over them refused (<code>broker_quota</code>, exit 1). Fetch on a dependency
+profile, then move back to <code>deny-all</code> to build and test with the network closed
+(your agent's rule decides which moves it allows; <code>tighten-only</code>, the default,
+only narrows, so create on the profile you need first):</p>
+<pre tabindex="0"><code class="language-sh"><span class="hl-var">box</span><span class="hl-punct">=</span><span class="hl-punct">$(</span>hostside new --task build --mem 4G --disk 8G --vcpus <span class="hl-number">2</span> --timeout 1h --profile deps-rust<span class="hl-punct">)</span>
+hostside run <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span> -- cargo fetch
+hostside profile <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span> deny-all
+hostside run <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span> -- cargo build --locked
+</code></pre>
+<p>Run a long job with <code>run --detach</code> and wait with <code>logs</code>, which follows the
+output and exits with the command's status when it ends. The command does not
+depend on your connection: if <code>logs</code> is cut off, the output stays in the
+sandbox and <code>logs</code> again picks it up. <code>--tail</code> starts from the end, so what is
+already written does not count against the output cap (<code>output at most</code>; past
+it the stream is cut, its command killed, and <code>logs</code> exits 255).</p>
+<pre tabindex="0"><code class="language-sh"><span class="hl-var">id</span><span class="hl-punct">=</span><span class="hl-punct">$(</span>hostside run <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span> --detach -- cargo test --workspace<span class="hl-punct">)</span>
+hostside logs <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span> <span class="hl-string">"</span><span class="hl-var">$id</span><span class="hl-string">"</span> --tail 4K      <span class="hl-comment"># exits with cargo's status (255 past the cap)</span>
+</code></pre>
+<p>When a build dies strangely (a linker killed by signal 7, "Bus error"), check
+the free space first: <code>hostside show "$box"</code> says on its <code>disk</code> line <code>8 GiB (7.1 GiB used, 900 MiB free in /work)</code>. A whole-workspace Rust debug build can
+exceed 8 GiB of disk; for one such build, no debug info and no incremental
+artifacts cut it from over 7 GiB to 1.4 GiB:</p>
+<pre tabindex="0"><code class="language-sh">hostside run <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span> --env CARGO_PROFILE_DEV_DEBUG=0 --env CARGO_PROFILE_TEST_DEBUG=0 --env CARGO_INCREMENTAL=0 -- cargo build
 </code></pre>
 <h2 id="the-shell">The shell</h2>
 <pre tabindex="0"><code class="language-sh">hostside shell sw-dev-1                  <span class="hl-comment"># bash -l</span>
@@ -367,6 +399,7 @@ and the end of stdin is sent as one Ctrl-D.</li>
 <li class="toc-2"><a href="#output-and-exit-status">Output and exit status</a></li>
 <li class="toc-2"><a href="#help-the-schema-completions">Help, the schema, completions</a></li>
 <li class="toc-2"><a href="#commands">Commands</a></li>
+<li class="toc-2"><a href="#a-build-in-a-sandbox">A build in a sandbox</a></li>
 <li class="toc-2"><a href="#the-shell">The shell</a></li>
 </ul>
 </aside>

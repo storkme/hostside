@@ -77,8 +77,15 @@ async fn the_list_covers_every_agent() {
     assert_eq!(a["persistent"], false);
     assert_eq!(a["tainted"], true);
     assert_eq!(a["runner"], "host1");
-    assert_eq!(a["mem_mb"], 1024);
+    // No size asked for at its create: the default, 512 MiB of memory since 2026-12-06.
+    assert_eq!(a["mem_mb"], 512);
     assert_eq!(a["disk_mb"], 2048);
+    // Each size under both its names (2026-12-06), the same value, in every row of the fleet.
+    for s in [&a, &b] {
+        assert_eq!(s["mem_mib"], s["mem_mb"], "{s}");
+        assert_eq!(s["disk_mib"], s["disk_mb"], "{s}");
+    }
+    assert_eq!(b["disk_mib"], 2048);
     let since = a["net_since"].as_str().unwrap();
     assert!(since.contains('T') && since.ends_with('Z'), "{since}");
     // The stopped persistent one: closed since its stop, never tainted.
@@ -314,7 +321,8 @@ async fn the_refusals_and_the_idempotent_stop() {
     );
     assert_eq!(h.ctl("POST", &ctl(&format!("/{name}/revoke")), None).await.status, 409);
     assert_eq!(h.ctl("POST", &ctl(&format!("/{name}/stop")), None).await.status, 409);
-    // Stopping a stopped sandbox: 200, and nothing changed.
+    // Stopping a stopped kept sandbox: 200, no status change (`changed: false`),
+    // and, with `stop_holds` on, it is held as it lies.
     let kept = h.create("assistant", json!({"persistent": true})).await;
     h.stop("assistant", &kept).await;
     let r = h.ctl("POST", &ctl(&format!("/{kept}/stop")), None).await;
@@ -322,6 +330,7 @@ async fn the_refusals_and_the_idempotent_stop() {
     let v = r.json();
     assert_eq!(v["status"], "stopped");
     assert_eq!(v["changed"], false);
+    assert_eq!(v["held"], true);
     let m = h.metrics().await;
     assert!(
         !m.contains("sandbox_broker_guest_ends_total{reason=\"control\"} 1"),
@@ -428,6 +437,17 @@ async fn the_control_client_round_trips() {
     assert_eq!(code, Some(0), "{err}");
     assert!(out.contains("stopped"), "{out}");
     assert_eq!(h.status_of(&b), "stopped");
+    assert!(out.contains("held"), "{out}");
+    let (code, out, err) = run(&["ls", "--socket", &sock]).await;
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("HELD"), "{out}");
+    // The release, and a second one that changes nothing.
+    let (code, out, err) = run(&["release", &b, "--socket", &sock]).await;
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("released"), "{out}");
+    let (code, out, _) = run(&["release", &b, "--socket", &sock]).await;
+    assert_eq!(code, Some(0));
+    assert!(out.contains("was not held"), "{out}");
     // An unknown sandbox: non-zero exit, the refusal's message on stderr.
     let (code, _, err) = run(&["stop", "sw-assistant-999", "--socket", &sock]).await;
     assert_eq!(code, Some(1));
@@ -445,4 +465,348 @@ async fn the_control_client_round_trips() {
     let (code, _, err) = run(&["ls", "--socket", "/no-such-socket-sbx.sock"]).await;
     assert_eq!(code, Some(1));
     assert!(err.contains("/no-such-socket-sbx.sock"), "{err}");
+}
+
+// ------------------------------------------------------------------ the hold
+
+fn resume_path(name: &str) -> String {
+    format!("/v1/sandboxes/{name}/resume")
+}
+
+fn held_of(h: &H, name: &str) -> i64 {
+    h.sql(&format!("SELECT held FROM sandboxes WHERE name = '{name}'"))
+}
+
+/// A control stop holds a kept sandbox: the answer and the notice say so, the
+/// agent's resume and delete are refused with `broker_held`, every other call
+/// is as on any stopped sandbox, and the list shows the hold.
+#[tokio::test]
+async fn a_control_stop_holds_and_refuses_the_agents_resume_and_delete() {
+    let h = start_ctl().await;
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    let r = h.ctl("POST", &ctl(&format!("/{name}/stop")), None).await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let v = r.json();
+    assert_eq!((v["changed"].clone(), v["held"].clone()), (json!(true), json!(true)));
+    assert_eq!(held_of(&h, &name), 1);
+    let notices = h.notices("assistant").await;
+    let stopped = notices.iter().find(|n| n["type"] == "stopped").unwrap();
+    assert_eq!(stopped["reason"], "control");
+    assert_eq!(stopped["held"], true);
+    // The agent's resume and delete.
+    let r = h.call("assistant", "POST", &resume_path(&name), None).await;
+    assert_eq!(r.status, 409, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.code(), "broker_held");
+    assert!(r.json()["error"]["message"].as_str().unwrap().contains("holds it"));
+    let r = h.call("assistant", "DELETE", &format!("/v1/sandboxes/{name}"), None).await;
+    assert_eq!(r.status, 409, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.code(), "broker_held");
+    assert_eq!(h.status_of(&name), "stopped");
+    // The agent sees the hold on the object; the list shows it as it shows revoked.
+    let r = h.call("assistant", "GET", &format!("/v1/sandboxes/{name}"), None).await;
+    assert_eq!(r.json()["held"], true);
+    let r = h.ctl("GET", "/control/v1/sandboxes", None).await;
+    assert_eq!(r.json()["sandboxes"][0]["held"], true);
+    let m = h.metrics().await;
+    assert!(m.contains("sandbox_broker_refusals_total{agent=\"assistant\",code=\"broker_held\"} 2"), "{m}");
+    // A non-persistent sandbox is deleted by the stop and never held.
+    let tmp = h.create("assistant", json!({})).await;
+    let r = h.ctl("POST", &ctl(&format!("/{tmp}/stop")), None).await;
+    assert_eq!(r.json()["held"], false);
+    assert_eq!(held_of(&h, &tmp), 0);
+}
+
+/// Release clears the hold, writes its audit row, and the agent's resume
+/// works; releasing an unheld sandbox changes nothing and writes nothing.
+#[tokio::test]
+async fn release_lets_the_agent_resume() {
+    let h = start_ctl().await;
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    h.ctl("POST", &ctl(&format!("/{name}/stop")), None).await;
+    let r = h.ctl("POST", &ctl(&format!("/{name}/release")), None).await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let v = r.json();
+    assert_eq!(v["sandbox"], name.as_str());
+    assert_eq!(v["agent"], "assistant");
+    assert_eq!(v["status"], "stopped");
+    assert_eq!((v["held"].clone(), v["changed"].clone()), (json!(false), json!(true)));
+    assert_eq!(held_of(&h, &name), 0);
+    let audit = |h: &H| {
+        h.sql::<i64>(&format!(
+            "SELECT COUNT(*) FROM audit WHERE kind = 'release' AND sandbox = '{name}'
+             AND details = '{{\"by\":\"control\"}}'"
+        ))
+    };
+    assert_eq!(audit(&h), 1);
+    let r = h.call("assistant", "POST", &resume_path(&name), None).await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(h.status_of(&name), "running");
+    // Not held: a no-op.
+    let r = h.ctl("POST", &ctl(&format!("/{name}/release")), None).await;
+    assert_eq!(r.status, 200);
+    assert_eq!((r.json()["held"].clone(), r.json()["changed"].clone()), (json!(false), json!(false)));
+    assert_eq!(audit(&h), 1);
+    // Unknown: the other control calls' not-found.
+    let r = h.ctl("POST", "/control/v1/sandboxes/sw-assistant-999/release", None).await;
+    assert_eq!((r.status, r.code().as_str()), (404, "broker_not_found"));
+    // And the agent's socket has no release.
+    let r = h.call("assistant", "POST", &ctl(&format!("/{name}/release")), None).await;
+    assert_eq!(r.status, 404);
+}
+
+/// A control stop of a kept sandbox that is already stopped holds it as it
+/// lies: the status is unchanged, and the answer says held.
+#[tokio::test]
+async fn a_control_stop_of_a_stopped_sandbox_holds_it() {
+    let h = start_ctl().await;
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    h.stop("assistant", &name).await;
+    let r = h.ctl("POST", &ctl(&format!("/{name}/stop")), None).await;
+    let v = r.json();
+    assert_eq!((v["status"].clone(), v["changed"].clone(), v["held"].clone()), (json!("stopped"), json!(false), json!(true)));
+    let r = h.call("assistant", "POST", &resume_path(&name), None).await;
+    assert_eq!(r.code(), "broker_held");
+    // Again: still held, and no second row.
+    let r = h.ctl("POST", &ctl(&format!("/{name}/stop")), None).await;
+    assert_eq!(r.json()["held"], true);
+    assert_eq!(
+        h.sql::<i64>(&format!("SELECT COUNT(*) FROM audit WHERE kind = 'stop' AND sandbox = '{name}' AND details LIKE '%\"held\":true%'")),
+        1
+    );
+}
+
+/// `stop_holds = false` keeps a control stop as it was: nothing held, the
+/// agent resumes at once, the notice has no `held`.
+#[tokio::test]
+async fn with_stop_holds_off_a_control_stop_holds_nothing() {
+    let h = start_ctl_extra("stop_holds = false").await;
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    let r = h.ctl("POST", &ctl(&format!("/{name}/stop")), None).await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!((r.json()["changed"].clone(), r.json()["held"].clone()), (json!(true), json!(false)));
+    assert_eq!(held_of(&h, &name), 0);
+    let notices = h.notices("assistant").await;
+    let stopped = notices.iter().find(|n| n["type"] == "stopped").unwrap();
+    assert!(stopped.get("held").is_none(), "{stopped}");
+    let r = h.call("assistant", "POST", &resume_path(&name), None).await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    // A stopped one is not held by a second stop either.
+    h.stop("assistant", &name).await;
+    let r = h.ctl("POST", &ctl(&format!("/{name}/stop")), None).await;
+    assert_eq!(r.json()["held"], false);
+}
+
+/// The sweep leaves a held sandbox alone: past its idle limit (the
+/// persistent pass) and under disk pressure (the reclaim pass), until the
+/// operator releases it.
+#[tokio::test]
+async fn the_sweep_skips_a_held_sandbox() {
+    let h = start_ctl().await;
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    h.ctl("POST", &ctl(&format!("/{name}/stop")), None).await;
+    h.sweep(365 * 86_400).await;
+    assert_eq!(h.status_of(&name), "stopped", "held: not deleted for time");
+    h.ctl("POST", &ctl(&format!("/{name}/release")), None).await;
+    h.sweep(365 * 86_400).await;
+    assert_eq!(h.status_of(&name), "deleted", "released: the limit applies again");
+}
+
+/// Disk pressure passes a held sandbox over.
+#[tokio::test]
+async fn disk_pressure_skips_a_held_sandbox() {
+    let h = start_ctl_with(|s| {
+        s.replace(
+            "[runners.host1]",
+            "[runners.host1]\ndisk_reclaim_below_bytes = 3221225472\ndisk_reclaim_min_age_secs = 0",
+        )
+    })
+    .await;
+    let name = h.create("chatbot-b", json!({"persistent": true, "profile": "github", "disk_mb": 2048})).await;
+    h.ctl("POST", &ctl(&format!("/{name}/stop")), None).await;
+    {
+        let mut f = h.fake.lock().unwrap();
+        f.vms.get_mut(&h.vm_id(&name)).unwrap().disk_mib = 2048;
+        // 3 GiB of state for a 2 GiB disk: 1 GiB free, under the 3 GiB trigger.
+        f.limits.state_free_bytes = 3 << 30;
+    }
+    h.sweep(60).await;
+    assert_eq!(h.status_of(&name), "stopped", "held: not reclaimed");
+    h.ctl("POST", &ctl(&format!("/{name}/release")), None).await;
+    h.sweep(60).await;
+    assert_eq!(h.status_of(&name), "deleted", "released: reclaimed");
+}
+
+/// An old config table parses without `stop_holds` (held by default), and
+/// the key is accepted by `--check-config`.
+#[test]
+fn stop_holds_is_a_control_key() {
+    let base = base_config("/run/sb-runner/api.sock", "/tmp/x", 1000);
+    let with = |extra: &str| {
+        format!(
+            "{}\n[control]\nlisten = {{ kind = \"unix\", path = \"/tmp/x/c.sock\", uid = 1000 }}\n{extra}\n",
+            base.trim_end_matches('\n')
+        )
+    };
+    let on = sandbox_broker::config::Config::parse(&with("")).unwrap();
+    assert!(on.control.unwrap().stop_holds);
+    let off = sandbox_broker::config::Config::parse(&with("stop_holds = false")).unwrap();
+    assert!(!off.control.unwrap().stop_holds);
+    assert!(sandbox_broker::config::Config::parse(&with("stop_holds = 3")).is_err());
+}
+
+/// "Every other call is as on any stopped sandbox": the agent's own stop, its
+/// GET, its list and its commands' list all work on a held one.
+#[tokio::test]
+async fn a_held_sandbox_answers_the_agents_other_calls() {
+    let h = start_ctl().await;
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    h.ctl("POST", &ctl(&format!("/{name}/stop")), None).await;
+    let r = h.call("assistant", "POST", &format!("/v1/sandboxes/{name}/stop"), None).await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.json()["held"], true);
+    for path in [
+        format!("/v1/sandboxes/{name}"),
+        "/v1/sandboxes".to_string(),
+        format!("/v1/sandboxes/{name}/commands"),
+    ] {
+        let r = h.call("assistant", "GET", &path, None).await;
+        assert_eq!(r.status, 200, "{path}: {}", String::from_utf8_lossy(&r.body));
+    }
+    // A call that needs the guest says it is not running, as on any stopped one.
+    let r = h.call("assistant", "POST", &format!("/v1/sandboxes/{name}/extend"), Some(json!({"ms": 1000}))).await;
+    assert_eq!(r.code(), "broker_not_running");
+    assert_eq!(held_of(&h, &name), 1);
+}
+
+/// A copy of a held sandbox is refused, so the hold cannot be walked around.
+#[tokio::test]
+async fn a_copy_of_a_held_sandbox_is_refused() {
+    let h = start_ctl().await;
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    h.ctl("POST", &ctl(&format!("/{name}/stop")), None).await;
+    let r = h
+        .call("assistant", "POST", "/v1/sandboxes", Some(json!({"persistent": true, "source": {"from": name}})))
+        .await;
+    assert_eq!((r.status, r.code().as_str()), (409, "broker_held"), "{}", String::from_utf8_lossy(&r.body));
+    h.ctl("POST", &ctl(&format!("/{name}/release")), None).await;
+    let r = h
+        .call("assistant", "POST", "/v1/sandboxes", Some(json!({"persistent": true, "source": {"from": name}})))
+        .await;
+    assert_eq!(r.status, 201, "{}", String::from_utf8_lossy(&r.body));
+}
+
+/// A control stop the runner cannot make because it no longer has the guest
+/// (the row goes `gone`, the operator gets the 502) still leaves the sandbox
+/// held; a held `gone` row whose guest comes back is not an orphan to delete.
+#[tokio::test]
+async fn a_stop_that_finds_the_guest_gone_still_holds_it() {
+    let h = start_ctl().await;
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    let vm = h.vm_id(&name);
+    let guest = h.fake.lock().unwrap().vms.remove(&vm).unwrap();
+    let r = h.ctl("POST", &ctl(&format!("/{name}/stop")), None).await;
+    assert_eq!(r.status, 502, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(h.status_of(&name), "gone");
+    assert_eq!(held_of(&h, &name), 1, "the operator's intent is recorded");
+    let r = h.call("assistant", "DELETE", &format!("/v1/sandboxes/{name}"), None).await;
+    assert_eq!(r.code(), "broker_held");
+    // The stop that failed is in the audit, as a control stop that held it.
+    assert_eq!(
+        h.sql::<i64>(&format!(
+            "SELECT COUNT(*) FROM audit WHERE kind = 'stop' AND sandbox = '{name}'
+             AND details LIKE '%\"held\":true%' AND details LIKE '%\"failed\":true%'"
+        )),
+        1
+    );
+    // The runner lists the guest again, running: the sweep stops it and does not delete it.
+    assert_eq!(guest.state, "running");
+    h.fake.lock().unwrap().vms.insert(vm.clone(), guest);
+    h.sweep(0).await;
+    assert!(h.fake.lock().unwrap().vms.contains_key(&vm), "a held row's guest is not an orphan");
+    assert_eq!(h.on_runner(&name).0, "stopped", "its guest is stopped, not deleted");
+    assert_eq!(h.status_of(&name), "gone");
+    // A stop of a held `gone` row holds it as it lies; release clears it.
+    let r = h.ctl("POST", &ctl(&format!("/{name}/stop")), None).await;
+    assert_eq!((r.json()["changed"].clone(), r.json()["held"].clone()), (json!(false), json!(true)));
+    let r = h.ctl("POST", &ctl(&format!("/{name}/release")), None).await;
+    assert_eq!(r.json()["changed"], true);
+}
+
+/// A release gives a sandbox that is past its time limit a full warning
+/// period before the sweep deletes it.
+#[tokio::test]
+async fn a_release_warns_before_a_due_delete() {
+    let h = start_ctl().await;
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    h.ctl("POST", &ctl(&format!("/{name}/stop")), None).await;
+    let warn = h.app.cfg.sweep.persistent_warn_secs;
+    h.sql_exec(
+        "UPDATE sandboxes SET last_used = ?1 WHERE name = ?2",
+        rusqlite::params![sandbox_broker::now() - 30 * 86_400, &name],
+    );
+    h.sweep(0).await;
+    assert_eq!(h.status_of(&name), "stopped", "held: kept past its limit");
+    h.ctl("POST", &ctl(&format!("/{name}/release")), None).await;
+    let notices = h.notices("assistant").await;
+    let w = notices.iter().find(|n| n["type"] == "warning").expect("a warning");
+    assert_eq!((w["action"].clone(), w["sandbox"].clone()), (json!("delete"), json!(name.as_str())));
+    h.sweep(0).await;
+    assert_eq!(h.status_of(&name), "stopped", "not deleted at once");
+    h.sweep(warn + 120).await;
+    assert_eq!(h.status_of(&name), "deleted", "deleted a warning period later");
+}
+
+/// Held rows show in `ps` and the audit's words.
+#[tokio::test]
+async fn the_admin_shows_holds() {
+    let h = start_ctl().await;
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    h.ctl("POST", &ctl(&format!("/{name}/stop")), None).await;
+    h.ctl("POST", &ctl(&format!("/{name}/release")), None).await;
+    h.ctl("POST", &ctl(&format!("/{name}/stop")), None).await;
+    let out = sandbox_broker::admin::ps_text(
+        &rusqlite::Connection::open(h.dir.join("broker.db")).unwrap(),
+        &h.app.cfg,
+        &Default::default(),
+        0,
+    )
+    .unwrap();
+    assert!(out.contains("HELD"), "{out}");
+    let conn = rusqlite::Connection::open(h.dir.join("broker.db")).unwrap();
+    let rows = sandbox_broker::admin::query(&conn, None, None, None, None).unwrap();
+    let t = sandbox_broker::admin::table(&rows);
+    assert!(t.contains("(by control, held)") && t.contains("hold released (by control)"), "{t}");
+}
+
+/// A stop the runner fails while the guest still runs holds nothing (the
+/// operator retries), and an earlier hold is not wiped; a healthy second stop holds.
+#[tokio::test]
+async fn a_failed_stop_of_a_running_guest_holds_nothing_and_a_retry_holds() {
+    let h = start_ctl().await;
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    let vm = h.vm_id(&name);
+    h.fake.lock().unwrap().fail_on = Some((
+        format!("POST /v1/vms/{vm}/stop"),
+        500,
+        json!({"error": {"code": "internal", "message": "no"}}),
+    ));
+    let r = h.ctl("POST", &ctl(&format!("/{name}/stop")), None).await;
+    assert_eq!(r.status, 502, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(h.status_of(&name), "running");
+    assert_eq!(held_of(&h, &name), 0);
+    // A hold left by an earlier, interrupted stop is not wiped by a failed retry.
+    h.sql_exec("UPDATE sandboxes SET held = 1 WHERE name = ?1", rusqlite::params![&name]);
+    h.fake.lock().unwrap().fail_on = Some((
+        format!("POST /v1/vms/{vm}/stop"),
+        500,
+        json!({"error": {"code": "internal", "message": "no"}}),
+    ));
+    let r = h.ctl("POST", &ctl(&format!("/{name}/stop")), None).await;
+    assert_eq!(r.status, 502);
+    assert_eq!(held_of(&h, &name), 1);
+    h.sql_exec("UPDATE sandboxes SET held = 0 WHERE name = ?1", rusqlite::params![&name]);
+    let r = h.ctl("POST", &ctl(&format!("/{name}/stop")), None).await;
+    assert_eq!((r.status, r.json()["held"].clone()), (200, json!(true)));
+    assert_eq!(h.status_of(&name), "stopped");
+    assert_eq!(held_of(&h, &name), 1);
 }

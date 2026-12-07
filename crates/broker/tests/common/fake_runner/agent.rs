@@ -314,6 +314,7 @@ fn exec(f: &FakeRef, vm: &str, stream: &mut UnixStream, req: Exec) {
         while matches!(std::io::Read::read(stream, &mut b), Ok(n) if n > 0) {}
         return;
     }
+    delayed(f, ty::EXEC); // the command runs; its `started` is late
     if send_json(f, vm, stream, ty::STARTED, &serde_json::json!({ "pid": pid as u32 })).is_err() {
         // Nobody is left to read it: a plain command ends with its connection.
         if at.plain().is_some() {

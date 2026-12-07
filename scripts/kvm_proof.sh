@@ -9,7 +9,7 @@
 # scripts/cap_tool.py behind it (as another uid) and scripts/mock_github.py as
 # its code host (as a third: a GitHub App's token mint, Git over smart HTTP by
 # `git http-backend`, the API's routes for pull requests), inside Docker with the runner unit's exact
-# nine capabilities, /dev/kvm, and /dev/vhost-vsock, then executes
+# nine capabilities and /dev/kvm, then executes
 # scripts/cap_smoke.py across its phases (the seventh only with SB_CLAUDE_BIN, below).
 #
 # No credential outlives the run: the App's key is made by `openssl genrsa`
@@ -68,7 +68,7 @@
 #                          goes; $SB_HOLD_DIR is left with what the run's stdout was
 #                          redirected to, and nothing else of the run's).
 #   SB_HOLD_MEM_MB_MAX, SB_HOLD_DISK_MB_MAX  with SB_HOLD: bigger sandboxes for the agent `dev`: its
-#                      mem_mb_max (whole MB, 1024 to 8192; the broker's default ceiling is 1024) and disk_mb_max
+#                      mem_mib_max (whole MB, 1024 to 8192; the broker's default ceiling is 1024) and disk_mib_max
 #                      (4096 to 32768; default 4096). Each optional; set but empty is refused; unset leaves the
 #                      generated configs exactly as they were. A create still asks for the size it wants (its
 #                      default stays 512 / 1024). vCPUs stay at the group's 2. What has to follow is written too,
@@ -95,7 +95,7 @@
 #                        deps-py    pypi.org, files.pythonhosted.org
 #                      Unset: none, as ever; set but empty is refused. No host name comes from the
 #                      environment: an arbitrary list is another decision. They are written into
-#                      [agents.dev] only (it already has switch = "own-profiles": a client moves a sandbox
+#                      [agents.dev] only (it already has widen = "own-profiles": a client moves a sandbox
 #                      between them and deny-all with PUT /v1/sandboxes/<name>/profile, or names one in a
 #                      create, which a create's git source needs for its host). An allowlist with the
 #                      workspace present is MITIGATED, NOT CLOSED: anything that can reach an allowed host
@@ -557,8 +557,8 @@ EOF
     # end. The plain proof's runner.toml is as it was.
     HOLD_RUNNER_LIFETIME_SECS=691200
     [ -z "${SB_HOLD:-}" ] || sed -i "/^state_reserve_bytes = /a max_lifetime_secs = $HOLD_RUNNER_LIFETIME_SECS" /etc/sandbox-broker/runner.toml
-    # SB_HOLD_MEM_MB_MAX / SB_HOLD_DISK_MB_MAX: bigger sandboxes for `dev`. The broker's ceilings are `dev`'s mem_mb_max and
-    # disk_mb_max (below); the runner has limits of its own that must follow or it refuses what the broker admits:
+    # SB_HOLD_MEM_MB_MAX / SB_HOLD_DISK_MB_MAX: bigger sandboxes for `dev`. The broker's ceilings are `dev`'s mem_mib_max and
+    # disk_mib_max (below); the runner has limits of its own that must follow or it refuses what the broker admits:
     # mem_mib_max (default 2048) and disk_mib_max (default 16384) per guest; mem_budget_mib (3072 here) for the guests
     # running at once, each costing its memory + 128 (vmm) + 64 (proxy) + 32 (cap front), and `dev` runs 2; and
     # disks_max_bytes (default 100 GiB) for every disk summed, `dev` keeping 4 sandboxes. Without the variables none of
@@ -599,27 +599,27 @@ socket = "/run/sb-runner/api.sock"
 [control]
 listen = { kind = "unix", path = "/run/sandbox-broker/control/api.sock", uid = "root" }
 
-[cap_groups.smoke]
+[budgets.smoke]
 max_running = 4
 max_vcpus = 2
 
 [agents.nocap]
-cap_group = "smoke"
+budget = "smoke"
 listen = { kind = "unix", path = "/run/sandbox-broker/nocap/api.sock", uid = "root" }
-switch = "tighten-only"
+widen = "tighten-only"
 timeout_max_ms = 600000
 extend_max_ms = 300000
-mem_mb_default = 512
-disk_mb_default = 1024
+mem_mib_default = 512
+disk_mib_default = 1024
 
 [agents.captest]
-cap_group = "smoke"
+budget = "smoke"
 listen = { kind = "unix", path = "/run/sandbox-broker/captest/api.sock", uid = "root" }
-switch = "own-profiles"
+widen = "own-profiles"
 timeout_max_ms = 600000
 extend_max_ms = 300000
-mem_mb_default = 512
-disk_mb_default = 1024
+mem_mib_default = 512
+disk_mib_default = 1024
 
 [agents.captest.grants.echo]
 scope = { note = "from the broker's config" }
@@ -655,13 +655,13 @@ limits = { per_minute = 3 }
 scope = { repos = ["test-org/test-repo"], branch_prefix = "bot/quiet/" }
 
 [agents.bundlebot]
-cap_group = "smoke"
+budget = "smoke"
 listen = { kind = "unix", path = "/run/sandbox-broker/bundlebot/api.sock", uid = "root" }
-switch = "tighten-only"
+widen = "tighten-only"
 timeout_max_ms = 600000
 extend_max_ms = 300000
-mem_mb_default = 512
-disk_mb_default = 1024
+mem_mib_default = 512
+disk_mib_default = 1024
 bundle = "test-bundle"
 daemon_entrypoint = "/opt/bundle/daemon.py"
 EOF
@@ -695,18 +695,18 @@ EOF
         fi
         cat >> /etc/sandbox-broker/config.toml <<EOF
 
-[cap_groups.dev]
+[budgets.dev]
 max_running = ${SB_HOLD_RUNNING_MAX:-2}
 max_vcpus = 2
 
 [agents.dev]
-cap_group = "dev"
+budget = "dev"
 listen = { kind = "unix", path = "/hold/dev/api.sock", uid = $SB_HOLD_UID }
-switch = "own-profiles"
+widen = "own-profiles"
 timeout_max_ms = ${SB_HOLD_SESSION_MS:-1800000}
 extend_max_ms = 300000
-mem_mb_default = 512
-disk_mb_default = 1024
+mem_mib_default = 512
+disk_mib_default = 1024
 persistent_allowed = true
 max_persistent = ${SB_HOLD_KEPT_MAX:-2}
 workspaces_max = $(( ${SB_HOLD_KEPT_MAX:-2} + ${SB_HOLD_RUNNING_MAX:-2} ))
@@ -736,24 +736,24 @@ scope = { repos = [$GH_REPOS_TOML], branch_prefix = "$GH_PREFIX" }
 # guest that needs both says {"grants": ["git.fetch", ..., "tools.mcp"]}.
 [agents.dev.grants."tools.mcp"]
 EOF
-        # SB_HOLD_MEM_MB_MAX / SB_HOLD_DISK_MB_MAX: `dev`'s mem_mb_max and disk_mb_max (the broker's defaults, 1024 and 4096, when
-        # not set: the file is then what it always was), written after its `switch` line. The defaults a create gets are not
+        # SB_HOLD_MEM_MB_MAX / SB_HOLD_DISK_MB_MAX: `dev`'s mem_mib_max and disk_mib_max (the broker's defaults, 1024 and 4096, when
+        # not set: the file is then what it always was), written after its `widen` line. The defaults a create gets are not
         # touched: a caller asks for more.
         if [ -n "${SB_HOLD_MEM_MB_MAX:-}${SB_HOLD_DISK_MB_MAX:-}" ]; then
             : > /tmp/dev-sizes.toml
-            [ -z "${SB_HOLD_MEM_MB_MAX:-}" ] || echo "mem_mb_max = $SB_HOLD_MEM_MB_MAX" >> /tmp/dev-sizes.toml
-            [ -z "${SB_HOLD_DISK_MB_MAX:-}" ] || echo "disk_mb_max = $SB_HOLD_DISK_MB_MAX" >> /tmp/dev-sizes.toml
+            [ -z "${SB_HOLD_MEM_MB_MAX:-}" ] || echo "mem_mib_max = $SB_HOLD_MEM_MB_MAX" >> /tmp/dev-sizes.toml
+            [ -z "${SB_HOLD_DISK_MB_MAX:-}" ] || echo "disk_mib_max = $SB_HOLD_DISK_MB_MAX" >> /tmp/dev-sizes.toml
             awk 'BEGIN { inside = 0 }
                  /^\[/ { inside = ($0 == "[agents.dev]") }
                  { print }
-                 inside && $0 == "switch = \"own-profiles\"" { while ((getline l < "/tmp/dev-sizes.toml") > 0) print l }' \
+                 inside && $0 == "widen = \"own-profiles\"" { while ((getline l < "/tmp/dev-sizes.toml") > 0) print l }' \
                 /etc/sandbox-broker/config.toml > /tmp/config.toml.new
             cat /tmp/config.toml.new > /etc/sandbox-broker/config.toml
             rm -f /tmp/config.toml.new /tmp/dev-sizes.toml
         fi
         # SB_HOLD_PROFILES: network profiles for `dev`, from a CLOSED set (the host lists are the ones of deploy/config.toml's
         # example and SPEC.md's table; no host name comes from the environment). Written into [agents.dev] only, after its
-        # `switch` line. Without the variable nothing is written: the file is what it always was.
+        # `widen` line. Without the variable nothing is written: the file is what it always was.
         if [ -n "${SB_HOLD_PROFILES:-}" ]; then
             : > /tmp/dev-profiles.toml
             for hold_p in $(printf %s "$SB_HOLD_PROFILES" | tr , ' '); do
@@ -771,7 +771,7 @@ EOF
             awk 'BEGIN { inside = 0 }
                  /^\[/ { inside = ($0 == "[agents.dev]") }
                  { print }
-                 inside && $0 == "switch = \"own-profiles\"" { while ((getline l < "/tmp/dev-profiles.toml") > 0) print l }' \
+                 inside && $0 == "widen = \"own-profiles\"" { while ((getline l < "/tmp/dev-profiles.toml") > 0) print l }' \
                 /etc/sandbox-broker/config.toml > /tmp/config.toml.new
             cat /tmp/config.toml.new > /etc/sandbox-broker/config.toml
             rm -f /tmp/config.toml.new /tmp/dev-profiles.toml
@@ -792,13 +792,13 @@ EOF
         cat >> /etc/sandbox-broker/config.toml <<'EOF'
 
 [agents.claudebot]
-cap_group = "smoke"
+budget = "smoke"
 listen = { kind = "unix", path = "/run/sandbox-broker/claudebot/api.sock", uid = "root" }
-switch = "tighten-only"
+widen = "tighten-only"
 timeout_max_ms = 1800000
 extend_max_ms = 300000
-mem_mb_default = 1024
-disk_mb_default = 2048
+mem_mib_default = 1024
+disk_mib_default = 2048
 bundle = "claude-bundle"
 
 [agents.claudebot.grants."model.messages"]
@@ -810,7 +810,7 @@ EOF
     # a uid that is not root's, as a deployed agent's does, so that the script's --as-user is
     # run for real; its grants are what the live check asks of the test agent (and a fetch of the
     # slow repository, for a clone that lasts long enough to be cut). The socket's directory
-    # is the agent's group's, as deploy/sandbox-broker.tmpfiles.conf makes one; the socket
+    # is the agent's group's, as a client line of sandbox-broker-clients.conf makes one; the socket
     # (0660) is given that group in run_live_check, since this container has no CAP_FSETID
     # to make the directory setgid with.
     SB_LIVE_UID=930003
@@ -821,13 +821,13 @@ EOF
         cat >> /etc/sandbox-broker/config.toml <<'EOF'
 
 [agents.livecheck]
-cap_group = "smoke"
+budget = "smoke"
 listen = { kind = "unix", path = "/run/sandbox-broker/livecheck/api.sock", uid = 930003 }
-switch = "tighten-only"
+widen = "tighten-only"
 timeout_max_ms = 1800000
 extend_max_ms = 300000
-mem_mb_default = 512
-disk_mb_default = 1024
+mem_mib_default = 512
+disk_mib_default = 1024
 
 [agents.livecheck.grants."git.fetch"]
 scope = { repos = ["test-org/test-repo", "test-org/slow-repo"] }
@@ -1113,18 +1113,19 @@ methods = ["GET", "POST", "DELETE"]
 allow_prefixes = ["/mcp"]
 ceiling = { per_day = 10000, per_minute = 600, concurrent = 4, body_max_bytes = 4194304, response_max_bytes = 8388608 }
 
-# The host's caller, admitted by SO_PEERCRED as the broker's dev is: the same uid.
-[agents.dev]
+# The host's caller, admitted by SO_PEERCRED as the broker's dev is: the same uid. [host_callers.<name>]
+# is the name since 2026-12-06 (the old one, [agents.<name>], is still read, with a warning).
+[host_callers.dev]
 listen = { path = "/hold/dev/cap.sock", uid = $SB_HOLD_UID }
 
-[agents.dev.grants."jira.mcp"]
+[host_callers.dev.grants."jira.mcp"]
 EOF
         # SB_HOLD_HOST_PR=1: the host's caller may also open a pull request itself, under the scope the
         # broker's `dev` gives a sandbox for github.pr (the same repositories, the same prefix for the
         # head). That one capability and no other of the code host: the push stays a sandbox's.
         if [ "${SB_HOLD_HOST_PR:-}" = 1 ]; then
             cat >> /etc/sb-cap/config.toml <<EOF
-[agents.dev.grants."github.pr"]
+[host_callers.dev.grants."github.pr"]
 scope = { repos = [$GH_REPOS_TOML], branch_prefix = "$GH_PREFIX" }
 EOF
         fi
@@ -1421,8 +1422,8 @@ run_hold() {
 protected  refs/heads/main, refs/heads/master, ${SB_HOLD_PROTECTED_REFS//,/, }   (main and master stay protected; SB_HOLD_PROTECTED_REFS adds the rest)
            no sandbox can write these, whatever the prefix allows: git.push refuses the whole push (\"the ref is protected\"); GET /_grants
            shows them as git.push's push.protected_refs."
-    profiles_text="deny-all is the default; dev may switch to its own profiles (switch own-profiles), none are defined here (SB_HOLD_PROFILES)"
-    [ -z "${SB_HOLD_PROFILES:-}" ] || profiles_text="deny-all is the default; dev may switch to its own (switch own-profiles): ${SB_HOLD_PROFILES//,/, } (SB_HOLD_PROFILES). Each is an allowlist of hosts, not a closed network; the sweep cuts one back to deny-all 900 s after the network left deny-all (the deps-* profiles: see below when SB_HOLD_PROFILE_OPEN_SECS is set), at its next pass (every 120 s), whatever runs; a client cannot renew the window, only cut and reopen"
+    profiles_text="deny-all is the default; dev may switch to its own profiles (widen own-profiles), none are defined here (SB_HOLD_PROFILES)"
+    [ -z "${SB_HOLD_PROFILES:-}" ] || profiles_text="deny-all is the default; dev may switch to its own (widen own-profiles): ${SB_HOLD_PROFILES//,/, } (SB_HOLD_PROFILES). Each is an allowlist of hosts, not a closed network; the sweep cuts one back to deny-all 900 s after the network left deny-all (the deps-* profiles: see below when SB_HOLD_PROFILE_OPEN_SECS is set), at its next pass (every 120 s), whatever runs; a client cannot renew the window, only cut and reopen"
     [ -z "${SB_HOLD_PROFILE_OPEN_SECS:-}" ] || profiles_text="$profiles_text; SB_HOLD_PROFILE_OPEN_SECS=$SB_HOLD_PROFILE_OPEN_SECS makes that window $SB_HOLD_PROFILE_OPEN_SECS s for the deps-* profiles (github keeps 900)"
     if [ "${SB_HOLD_TOOLS_IN_SETS:-}" = 1 ]; then
         sets_text='sets       read = git.fetch github.pr.read github.pr.reviews github.pr.review-comments github.pr.comments + tools.mcp
@@ -1464,7 +1465,7 @@ capability github.pr: POST http://localhost/call/github.pr/repos/<owner>/<repo>/
     cat <<EOF
 === HELD-OPEN STACK: up ===
 socket     $SB_HOLD_HOST_DIR/dev/api.sock   (the broker's API; the caller is uid $SB_HOLD_UID, by SO_PEERCRED)
-agent      dev   (cap group dev: ${SB_HOLD_RUNNING_MAX:-2} running, 2 vCPUs each; $(( ${SB_HOLD_KEPT_MAX:-2} + ${SB_HOLD_RUNNING_MAX:-2} )) sandboxes, ${SB_HOLD_KEPT_MAX:-2} persistent; SB_HOLD_RUNNING_MAX, SB_HOLD_KEPT_MAX)
+agent      dev   (budget dev: ${SB_HOLD_RUNNING_MAX:-2} running, 2 vCPUs each; $(( ${SB_HOLD_KEPT_MAX:-2} + ${SB_HOLD_RUNNING_MAX:-2} )) sandboxes, ${SB_HOLD_KEPT_MAX:-2} persistent; SB_HOLD_RUNNING_MAX, SB_HOLD_KEPT_MAX)
 sizes      dev's ceilings: ${SB_HOLD_MEM_MB_MAX:-1024} MB memory, ${SB_HOLD_DISK_MB_MAX:-4096} MB disk, 2 vCPUs (SB_HOLD_MEM_MB_MAX, SB_HOLD_DISK_MB_MAX; a create asks, its default stays 512 / 1024)
            a guest's disk is a sparse file: it grows in this container's filesystem as the guest writes, so the real limit is the host's disk under it (on WSL, the Windows drive), not df here
 session    the broker's ceiling is $((${SB_HOLD_SESSION_MS:-1800000} / 1000)) s from the latest create or resume (SB_HOLD_SESSION_MAX_SECS; timeout_max_ms);
@@ -1946,7 +1947,6 @@ exec docker run --rm \
     --cap-add KILL \
     --cap-add SYS_ADMIN \
     --device /dev/kvm \
-    --device /dev/vhost-vsock \
     -v "$FC_DIR:/host/fc:ro" \
     -v "$KERNEL_DIR:/host/kernel:ro" \
     -v "$IMAGE_DIR:/host/image:ro" \

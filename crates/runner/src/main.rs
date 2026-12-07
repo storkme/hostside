@@ -59,7 +59,7 @@ fn main() {
         return;
     }
     if !sb_runner::linux::is_root() {
-        eprintln!("sb-runner: the runner is root's work (the jailer, the device node, the proxy's uid): refusing to start as uid {}", unsafe { libc::getuid() });
+        eprintln!("sb-runner: the runner is root's work (the jailer, the jail's files, the proxy's uid): refusing to start as uid {}", unsafe { libc::getuid() });
         std::process::exit(1);
     }
     // Under systemd the log goes to journald and on to Loki, which keep its

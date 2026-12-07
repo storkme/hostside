@@ -1,0 +1,16 @@
+listen = { path = "/run/sb-runner/api.sock", uid = "sandbox-broker" }
+state_dir = "/var/lib/sb-runner"
+jailer = "/opt/sb-runner/jailer"
+firecracker = "/opt/sb-runner/firecracker"
+proxy = "/opt/sb-runner/sb-proxy"
+kernel = "/var/lib/sb-runner/images/vmlinux-6.18.62"
+image = "/var/lib/sb-runner/images/sandbox-base.ext4"
+vm_uid_base = 900000
+proxy_uid_base = 910000
+slots = 4
+
+cap_front = "/opt/sb-runner/sb-cap-front"
+cap_uid_base = 920000
+cap_front_sock = "/run/sb-cap/front.sock"
+cap_register_sock = "/run/sb-cap/register.sock"
+cap_service_uid = 950

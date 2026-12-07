@@ -156,7 +156,7 @@ async fn real_broker() -> H {
         let s = s
             .replace("stream_byte_cap = 4096", "stream_byte_cap = 16777216")
             .replace("upload_max_bytes = 65536", "upload_max_bytes = 33554432")
-            .replace("[cap_groups.assistant]\nmax_running = 3", "[cap_groups.assistant]")
+            .replace("[budgets.assistant]\nmax_running = 3", "[budgets.assistant]")
             .replace(
                 "timeout_max_ms = 600000\nextend_max_ms = 60000",
                 "timeout_max_ms = 1800000\nextend_max_ms = 600000",

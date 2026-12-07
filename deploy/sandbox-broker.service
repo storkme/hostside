@@ -1,4 +1,5 @@
-# The broker's unit, an example: copy it and edit it to the host.
+# The broker's unit. scripts/install.sh installs it and replaces it on every run: change it on a
+# host with a drop-in (systemctl edit sandbox-broker), not in place.
 # What must agree with the other files in deploy/: docs/config-map.md.
 [Unit]
 Description=sandbox-broker: microVM sandboxes for its agents, on the runner

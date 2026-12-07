@@ -1,5 +1,5 @@
-# The capability gateway's unit (docs/cap.md). An example, as the others here are: copy it and
-# edit it with its config.
+# The capability gateway's unit (docs/cap.md). scripts/install.sh installs it and replaces it on
+# every run: change it on a host with a drop-in (systemctl edit sb-cap), not in place.
 # What must agree with the other files in deploy/: docs/config-map.md.
 [Unit]
 Description=sandbox-broker: the capability gateway (sb-cap)

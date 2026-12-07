@@ -3,9 +3,13 @@
 //! - `sb-cap --config PATH`: serve.
 //! - `sb-cap --check-config PATH`: every rule of the config at once; exit 0
 //!   if it holds, 1 with each problem on a line if not. Every credential
-//!   file is read, as the start would read it. Binds nothing.
+//!   file is read, as the start would read it. Binds nothing. Then, per
+//!   capability, the ceiling in force and which of its keys came from its
+//!   kind's default; and a warning for each old key the config used, which
+//!   the start logs as well.
 //! - `sb-cap audit --config PATH [--agent A] [--sandbox S] [--hours N]
-//!   [--limit N]`: the private audit's rows, oldest first.
+//!   [--limit N]`: the private audit's rows, oldest first. The config's
+//!   warnings are said on stderr first, as `--check-config` says them.
 //!
 //! `SIGHUP` reads every credential file again and forgets every minted
 //! token (a rotated key or secret, without ending the calls in flight),
@@ -39,6 +43,9 @@ fn run(args: Vec<String>) -> i32 {
     match strs.as_slice() {
         ["--check-config", path] => match load(path) {
             Ok(cfg) => {
+                for w in &cfg.warnings {
+                    eprintln!("sb-cap: WARNING: {w}");
+                }
                 if let Err(problems) = sb_cap_gateway::net::Net::build(&cfg.upstreams) {
                     for p in problems {
                         eprintln!("sb-cap: {p}");
@@ -48,7 +55,10 @@ fn run(args: Vec<String>) -> i32 {
                 for name in sb_cap_gateway::net::Net::private(&cfg.upstreams) {
                     eprintln!("sb-cap: WARNING: upstreams.{name} sets allow_private: it is reached without the address rule, and may be reached without TLS");
                 }
-                println!("ok: {} capabilities, {} upstreams, {} host agents", cfg.capabilities.len(), cfg.upstreams.len(), cfg.agents.len());
+                for line in cfg.ceiling_report() {
+                    println!("{line}");
+                }
+                println!("ok: {} capabilities, {} upstreams, {} host agents", cfg.capabilities.len(), cfg.upstreams.len(), cfg.host_callers.len());
                 0
             }
             Err(code) => code,
@@ -91,7 +101,7 @@ fn serve(cfg: Config) -> i32 {
             }
         };
         let store = running.gateway.store.clone();
-        tracing::info!(capabilities = cfg.capabilities.len(), agents = cfg.agents.len(), "serving");
+        tracing::info!(capabilities = cfg.capabilities.len(), host_callers = cfg.host_callers.len(), "serving");
         let mut term = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
             Ok(s) => s,
             Err(_) => return (1, Some(store)),
@@ -173,6 +183,10 @@ fn audit(args: &[&str]) -> i32 {
         Ok(cfg) => cfg,
         Err(code) => return code,
     };
+    // What `--check-config` would say of this config, said here too: an old key it used.
+    for w in &cfg.warnings {
+        eprintln!("sb-cap: WARNING: {w}");
+    }
     match store::read(&cfg.db_path, &q) {
         Ok(rows) => {
             for r in rows {

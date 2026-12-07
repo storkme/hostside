@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::OwnedMutexGuard;
-use tracing::{error, warn};
+use tracing::{error, info, warn};
 
 /// How long the sweep waits for a call on a sandbox to finish before leaving
 /// that sandbox to the next pass.
@@ -226,7 +226,10 @@ async fn pass(app: &Arc<App>, now: i64) {
 
 async fn reconcile(app: &Arc<App>, listed: &HashMap<String, Seen>, answered: &HashSet<String>) {
     let live = rows(app, LIVE, []);
-    let known: HashSet<String> = live.iter().filter_map(|r| r.vm_id.clone()).collect();
+    // A held row whose guest the runner no longer had (`gone`) and now lists
+    // again is the operator's: not an orphan to delete.
+    let held_gone = rows(app, "held = 1 AND status = 'gone'", []);
+    let known: HashSet<String> = live.iter().chain(held_gone.iter()).filter_map(|r| r.vm_id.clone()).collect();
     let mut foreign = 0;
     let mut orphans = vec![];
     for (id, seen) in listed.iter().filter(|(id, _)| !known.contains(*id)) {
@@ -251,6 +254,28 @@ async fn reconcile(app: &Arc<App>, listed: &HashMap<String, Seen>, answered: &Ha
 
     app.metrics
         .set("sandbox_broker_foreign_sandboxes", &[], foreign);
+    // A held `gone` row whose guest the runner lists running again: the
+    // operator's stop is owed. The guest is stopped, never deleted, and its end
+    // is not counted or ledgered again (the loss counted `gone` when the row
+    // went `gone`).
+    for row in &held_gone {
+        let Some(seen) = row.vm_id.as_deref().and_then(|v| listed.get(v)).filter(|s| s.guest.running()) else {
+            continue;
+        };
+        let Some((_held, now)) = hold(app, row).await else { continue };
+        if !now.held || now.status != "gone" {
+            continue;
+        }
+        if let Some(r) = app.runners_map().get(&seen.runner) {
+            match r.stop(&seen.guest.id).await {
+                Ok(_) => {
+                    act(app, "stray_stop");
+                    info!(sandbox = %row.name, "sweep: a held sandbox's guest ran again on its runner; stopped, and kept");
+                }
+                Err(e) => warn!(sandbox = %row.name, error = ?e, "sweep: could not stop a held sandbox's guest; the next pass retries"),
+            }
+        }
+    }
     for row in live.iter().filter(|r| r.status != "starting" && r.vm_id.is_some()) {
         // Only a runner that answered says anything about its guests.
         let Some(seen) = listed.get(row.vm_id.as_deref().unwrap_or("")) else {
@@ -446,7 +471,7 @@ async fn running(app: &Arc<App>, now: i64) {
 /// The agent's own idle expiry, else the sweep's. An agent no longer in
 /// config gets the sweep's: its rows live on in the table after a config
 /// edit, and a removed `[agents.x]` must never stop the sweep.
-fn eff_unused(app: &App, row: &Row) -> i64 {
+pub(crate) fn eff_unused(app: &App, row: &Row) -> i64 {
     match app.cfg.agents.get(&row.agent) {
         Some(a) => a
             .persistent_unused_secs
@@ -469,7 +494,7 @@ fn evictable(app: &App, agent: &str) -> bool {
 /// `snapshot_expiry_ms`, moved at every stop), whichever comes first. Unix
 /// seconds. `None`: no time limit applies, so nothing ever deletes it for
 /// time.
-fn delete_due(app: &App, row: &Row) -> Option<i64> {
+pub(crate) fn delete_due(app: &App, row: &Row) -> Option<i64> {
     let eff = eff_unused(app, row);
     let unused_due = (eff > 0).then(|| row.last_used + eff);
     let snap_due = match (row.status.as_str(), row.snapshot_expires) {
@@ -491,6 +516,14 @@ async fn persistent(app: &Arc<App>, now: i64) {
     for row in kept {
         let unused = now - row.last_used;
         let due = delete_due(app, &row);
+        if row.held {
+            // An operator's stop holds it: no time limit deletes it, and no
+            // warning of a deletion that will not come is sent.
+            if due.is_some_and(|due| now >= due) {
+                info!(sandbox = %row.name, "sweep: held by an operator, so past its time limit it is kept");
+            }
+            continue;
+        }
         if due.is_some_and(|due| now >= due) {
             // Only if it is still due once any call on it has finished.
             let Some((_held, row)) = hold(app, &row).await else {
@@ -499,6 +532,7 @@ async fn persistent(app: &Arc<App>, now: i64) {
             let unused = now - row.last_used;
             let kept = matches!(row.status.as_str(), "running" | "stopped");
             if kept
+                && !row.held
                 && delete_due(app, &row).is_some_and(|due| now >= due)
                 && app.delete_row(&row, end::DELETE).await.is_ok()
             {
@@ -593,11 +627,17 @@ async fn reclaim_disk(app: &Arc<App>, now: i64, healths: &HashMap<String, runner
             if !needed {
                 break;
             }
+            if row.held {
+                info!(sandbox = %row.name, runner = %name,
+                      "sweep: held by an operator, so disk pressure passes it over");
+                continue;
+            }
             let Some((_held, row)) = hold(app, &row).await else {
                 continue;
             };
             let fresh_enough = now - row.last_used >= rc.disk_reclaim_min_age_secs;
             if row.status != "stopped"
+                || row.held
                 || !row.persistent
                 || !evictable(app, &row.agent)
                 || !fresh_enough

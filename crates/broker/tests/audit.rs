@@ -430,7 +430,8 @@ async fn the_admin_commands_read_it_beside_the_running_broker() {
     assert!(lines[0].starts_with("TIME") && lines[0].contains("AGENT") && lines[0].ends_with("WHAT"), "{all}");
     assert_eq!(lines.len(), 1 + 6, "{all}");
     assert!(lines.last().unwrap().contains("refused: broker_secret"), "newest last: {all}");
-    assert!(all.contains("profile github, persistent, 1 vcpu, 1024 MiB, disk 2048 MiB, git https://github.com/o/r"), "{all}");
+    // No size asked for: the defaults, 512 MiB of memory since 2026-12-06.
+    assert!(all.contains("profile github, persistent, 1 vcpu, 512 MiB, disk 2048 MiB, git https://github.com/o/r"), "{all}");
     assert!(all.contains("cargo test -- 'it'\\''s'  (cwd /work/sandbox; env RUST_LOG)  => nonzero exit 3 in"), "{all}");
     assert!(all.contains("[detach] yes  (cwd /work/sandbox)  running"), "{all}");
     assert!(!all.contains('\u{1b}') && !all.contains('\u{7}') && all.contains("\\u{1b}]0;pwned\\u{7}"), "control characters escaped: {all:?}");
@@ -462,7 +463,8 @@ async fn the_admin_commands_read_it_beside_the_running_broker() {
     let header = ps.lines().next().unwrap();
     assert!(header.starts_with("AGENT") && header.contains("ON ITS RUNNER"), "{ps}");
     let row_a = ps.lines().find(|l| l.contains(&a)).unwrap();
-    assert!(row_a.starts_with(lib) && row_a.contains("running") && row_a.contains("github") && row_a.contains("1024") && row_a.contains("2048"), "{row_a}");
+    // No size asked for: the default, 512 MiB of memory since 2026-12-06.
+    assert!(row_a.starts_with(lib) && row_a.contains("running") && row_a.contains("github") && row_a.contains("512") && row_a.contains("2048"), "{row_a}");
     assert!(row_a.contains("running, deadline in "), "the runner's own list: {row_a}");
     assert!(ps.contains("running 1m05s  detached  yes"), "the running command, its age and argv: {ps}");
     assert!(ps.lines().any(|l| l.starts_with(assistant) && l.contains(&b)), "{ps}");

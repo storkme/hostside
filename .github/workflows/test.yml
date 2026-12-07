@@ -3,11 +3,32 @@
 # tests expect (the gateway, the proxy and the capability front each refuse
 # root). The guest's agent is also built static (musl), as image/build.sh
 # builds it. Nothing here holds a secret.
+# A change to docs alone (docs/, site/, scrub/, Markdown) does not run it: no test
+# reads those, but docs/quickstart.md, which crates/broker/tests/examples.rs reads,
+# so it and examples/ still do. Add any doc a test comes to read.
 name: test
 on:
   push:
     branches: [main]
+    paths: # docs-only changes skip the Rust tests; scrub.yml still runs on every change
+      - '**'
+      - '!docs/**'
+      - '!site/**'
+      - '!scrub/**'
+      - '!scripts/site/**'
+      - '!**.md'
+      - 'docs/quickstart.md' # crates/broker/tests/examples.rs reads it
+      - 'examples/**'
   pull_request:
+    paths: # docs-only changes skip the Rust tests; scrub.yml still runs on every change
+      - '**'
+      - '!docs/**'
+      - '!site/**'
+      - '!scrub/**'
+      - '!scripts/site/**'
+      - '!**.md'
+      - 'docs/quickstart.md' # crates/broker/tests/examples.rs reads it
+      - 'examples/**'
 
 # A pull request's branch is tested once, by its pull_request run, not a
 # second time by a push run; a newer commit on it cancels the run still going
@@ -27,5 +48,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal && rustup target add x86_64-unknown-linux-musl
+      # Cargo's registry and target dir, keyed on the toolchain and Cargo.lock. Only main
+      # saves it; a pull request reads main's. A stale cache can slow a run, never pass one.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test --workspace --locked
       - run: cargo build --release --locked -p sb-agent --target x86_64-unknown-linux-musl

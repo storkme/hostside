@@ -2,7 +2,7 @@
 //! which way the network may move, the secret-shape check, and the paths a
 //! client sends as the guest's.
 
-use crate::config::{AgentCfg, Config, Profile, Switch};
+use crate::config::{AgentCfg, Config, Profile, Widen};
 use crate::error::{cap, BrokerError};
 use axum::http::StatusCode;
 use serde_json::{Map, Value};
@@ -136,6 +136,10 @@ const CREATE_FIELDS: &[&str] = &[
     "profile",
     "persistent",
     "vcpus",
+    // The sizes have two names since 2026-12-06: `_mb` is the old one, kept
+    // for now; both of one field in a body is `broker_bad_request`.
+    "mem_mib",
+    "disk_mib",
     "mem_mb",
     "disk_mb",
     "timeout_ms",
@@ -243,23 +247,23 @@ pub fn plan_create(
             "persistence is not allowed for this agent",
         ));
     }
-    let max_vcpus = cfg.group(agent).max_vcpus as u64;
+    let max_vcpus = cfg.budget(agent).max_vcpus as u64;
     let vcpus = opt_clamped(m, "vcpus", max_vcpus)?.unwrap_or(1) as i64;
     let timeout = opt_clamped(m, "timeout_ms", a.timeout_max_ms)?
         .unwrap_or_else(|| a.timeout_default_ms.unwrap_or_else(|| a.timeout_max_ms.min(300_000)));
     // Sizes are refused over the cap, never clamped (SPEC.md, *Limits*).
-    let mem_mb = opt_pos(m, "mem_mb")?.unwrap_or(a.mem_mb_default);
-    if mem_mb > a.mem_mb_max {
+    let mem_mb = opt_pos(m, "mem_mb", "mem_mib")?.unwrap_or(a.mem_mib_default);
+    if mem_mb > a.mem_mib_max {
         return Err(BrokerError::quota_cap(
-            format!("{mem_mb} MiB of memory is over {agent}'s mem_mb_max ({})", a.mem_mb_max),
+            format!("{mem_mb} MiB of memory is over {agent}'s mem_mib_max ({})", a.mem_mib_max),
             cap::MEM,
             None,
         ));
     }
-    let disk_mb = opt_pos(m, "disk_mb")?.unwrap_or(a.disk_mb_default);
-    if disk_mb > a.disk_mb_max {
+    let disk_mb = opt_pos(m, "disk_mb", "disk_mib")?.unwrap_or(a.disk_mib_default);
+    if disk_mb > a.disk_mib_max {
         return Err(BrokerError::quota_cap(
-            format!("{disk_mb} MiB of disk is over {agent}'s disk_mb_max ({})", a.disk_mb_max),
+            format!("{disk_mb} MiB of disk is over {agent}'s disk_mib_max ({})", a.disk_mib_max),
             cap::DISK,
             None,
         ));
@@ -329,16 +333,39 @@ pub fn plan_create(
     })
 }
 
-/// A positive integer (`mem_mb`, `disk_mb`): refused over the cap by the caller.
-fn opt_pos(m: &Map<String, Value>, k: &str) -> Result<Option<i64>, BrokerError> {
-    match m.get(k) {
-        None => Ok(None),
-        Some(v) => v
-            .as_i64()
-            .filter(|n| *n > 0)
-            .map(Some)
-            .ok_or_else(|| BrokerError::bad(format!("{k} must be a positive integer"))),
+/// A field of a body under either of its names: `None` when neither is
+/// there, and `broker_bad_request` when both are, as they are one field
+/// however it is named (2026-12-06: `mem_mib` and `disk_mib` are the names,
+/// `_mb` the old ones, kept for now).
+pub fn either<'a>(
+    m: &'a Map<String, Value>,
+    old: &str,
+    new: &str,
+) -> Result<Option<&'a Value>, BrokerError> {
+    match (m.get(old), m.get(new)) {
+        (None, None) => Ok(None),
+        (Some(_), Some(_)) => Err(BrokerError::bad(format!(
+            "{old} and {new} are the same field: give one of them"
+        ))),
+        (Some(v), None) | (None, Some(v)) => Ok(Some(v)),
     }
+}
+
+/// Which of a field's two names the body used (`either`): the new one unless
+/// the old one is there.
+fn said_as(m: &Map<String, Value>, old: &'static str, new: &'static str) -> &'static str {
+    if m.contains_key(old) { old } else { new }
+}
+
+/// A positive integer under either of its names (`mem_mb`, `mem_mib`):
+/// refused over the cap by the caller.
+fn opt_pos(m: &Map<String, Value>, old: &'static str, new: &'static str) -> Result<Option<i64>, BrokerError> {
+    let Some(v) = either(m, old, new)? else { return Ok(None) };
+    let k = said_as(m, old, new);
+    v.as_i64()
+        .filter(|n| *n > 0)
+        .map(Some)
+        .ok_or_else(|| BrokerError::bad(format!("{k} must be a positive integer")))
 }
 
 /// A public repo only: https, no credentials anywhere, and from a host the
@@ -539,7 +566,7 @@ pub fn parse_grant_selection(
     }
 }
 
-/// Validates and normalizes a grant change from `cur` to `next` under `a.switch` (`R-10`, `H-12`).
+/// Validates and normalizes a grant change from `cur` to `next` under `a.widen` (`R-10`, `H-12`).
 pub fn check_grant_switch(
     a: &AgentCfg,
     cur: &[String],
@@ -571,9 +598,9 @@ pub fn check_grant_switch_revoked(
         }
         next_set_names.insert(n.as_str());
     }
-    let ok = match (revoked, a.switch) {
-        (true, _) | (false, Switch::TightenOnly) => next_set_names.is_subset(&cur_set),
-        (false, Switch::OwnProfiles) => {
+    let ok = match (revoked, a.widen) {
+        (true, _) | (false, Widen::TightenOnly) => next_set_names.is_subset(&cur_set),
+        (false, Widen::OwnProfiles) => {
             next_set_names.is_empty()
                 || next_set_names.is_subset(&cur_set)
                 || next_set.is_some_and(|s| a.grant_sets.contains_key(s))
@@ -616,7 +643,7 @@ pub fn check_grant_narrow_only(
 }
 
 /// May a sandbox under profile `cur` move to profile `new`, under this agent's
-/// switch rule? Returns the new profile.
+/// `widen` rule? Returns the new profile.
 pub fn check_switch(a: &AgentCfg, cur: &str, new: &str) -> Result<Profile, BrokerError> {
     check_profile_switch(a, cur, new, false)
 }
@@ -629,12 +656,12 @@ pub fn check_profile_switch(
     revoked: bool,
 ) -> Result<Profile, BrokerError> {
     let next = a.profile(new).ok_or_else(|| unknown_profile(new))?;
-    let ok = match (revoked, a.switch) {
+    let ok = match (revoked, a.widen) {
         // A current profile since removed from config counts as deny-all.
-        (true, _) | (false, Switch::TightenOnly) => {
+        (true, _) | (false, Widen::TightenOnly) => {
             next.subset_of(&a.profile(cur).unwrap_or(Profile::DenyAll))
         }
-        (false, Switch::OwnProfiles) => {
+        (false, Widen::OwnProfiles) => {
             next == Profile::DenyAll || (next != Profile::AllowAll && new != "allow-all")
         }
     };
@@ -750,12 +777,12 @@ mod tests {
         [limits]
         clone_secs = 120
         snapshot_expiration_max_ms = 604800000
-        [cap_groups.assistant]
-        [cap_groups.bot]
+        [budgets.assistant]
+        [budgets.bot]
         max_running = 2
         max_vcpus = 1
         [agents.assistant]
-        cap_group = "assistant"
+        budget = "assistant"
         listen = { kind = "unix", path = "/tmp/x/assistant.sock", uid = 1 }
         persistent_allowed = true
         max_persistent = 2
@@ -766,10 +793,10 @@ mod tests {
         profiles.wild = { allow = ["*.example.org", "Docs.RS"] }
         profiles.open = { mode = "allow-all" }
         [agents.bot]
-        cap_group = "bot"
+        budget = "bot"
         listen = { kind = "unix", path = "/tmp/x/bot.sock", uid = "chatbot" }
         runner = "host1"
-        switch = "own-profiles"
+        widen = "own-profiles"
         timeout_max_ms = 60000
         extend_max_ms = 60000
         profiles.github = { allow = ["github.com"] }
@@ -825,7 +852,7 @@ mod tests {
         let p = plan("assistant", body).unwrap();
         assert_eq!((p.task.as_deref(), p.vcpus, p.persistent), (Some("web"), 2, false));
         assert_eq!(p.timeout_ms, 600_000, "clamped to timeout_max_ms");
-        assert_eq!((p.mem_mb, p.disk_mb), (1024, 2048), "the defaults");
+        assert_eq!((p.mem_mb, p.disk_mb), (512, 2048), "the defaults (512 MiB of memory since 2026-12-06)");
         assert_eq!(p.profile, cfg().agents["assistant"].profile("docs").unwrap());
         assert!(p.source_git.is_none() && p.source_from.is_none());
         let p = plan("assistant", json!({})).unwrap();
@@ -879,6 +906,37 @@ mod tests {
         }
         assert_eq!(refused("assistant", json!({"mem_mb": 0})), "broker_bad_request");
         assert_eq!(refused("assistant", json!({"disk_mb": "big"})), "broker_bad_request");
+    }
+
+    #[test]
+    fn the_sizes_go_by_either_name_and_never_by_both() {
+        // `mem_mib` and `disk_mib` are the names since 2026-12-06; `_mb` is the
+        // old one, kept for now. One field, however it is named.
+        for (old, new, over_by) in [("mem_mb", "mem_mib", 1025), ("disk_mb", "disk_mib", 4097)] {
+            let (o, n) = (
+                plan("assistant", json!({old: 512})).unwrap(),
+                plan("assistant", json!({new: 512})).unwrap(),
+            );
+            assert_eq!((o.mem_mb, o.disk_mb), (n.mem_mb, n.disk_mb), "{old} and {new}");
+            let named = if new == "mem_mib" { n.mem_mb } else { n.disk_mb };
+            assert_eq!(named, 512, "{new} is taken");
+            let both = plan("assistant", json!({old: 512, new: 512})).unwrap_err();
+            assert_eq!(both.code, "broker_bad_request", "{old} with {new}");
+            assert!(
+                both.message.contains(&format!("{old} and {new} are the same field: give one of them")),
+                "{}",
+                both.message
+            );
+            assert_eq!(refused("assistant", json!({new: 0})), "broker_bad_request");
+            assert_eq!(refused("assistant", json!({new: "big"})), "broker_bad_request");
+            let over = plan("assistant", json!({new: over_by})).unwrap_err();
+            assert_eq!(over.code, "broker_quota", "{new}: still refused over the cap");
+            assert!(
+                over.message.contains(&format!("'s {new}_max (")),
+                "the cap is named by its new name: {}",
+                over.message
+            );
+        }
     }
 
     #[test]
@@ -1176,8 +1234,8 @@ mod tests {
         );
         assert_eq!(c.runner("assistant"), "host1", "optional while there is one runner");
         assert_eq!(c.runner("bot"), "host1");
-        assert_eq!(c.workspaces_max("bot"), 2, "max_persistent (0) + the group's running cap");
-        assert_eq!(c.workspaces_max("assistant"), 10, "an uncapped group counts 8");
+        assert_eq!(c.workspaces_max("bot"), 2, "max_persistent (0) + the budget's running cap");
+        assert_eq!(c.workspaces_max("assistant"), 10, "a budget without a running cap counts 8");
     }
 
     #[test]
@@ -1187,13 +1245,12 @@ mod tests {
             format!("metrics_listen = \"0.0.0.0:9\"\n{CFG}"),
             // Unix is the only kind of listener, one per agent.
             CFG.replace("/tmp/x/bot.sock", "/tmp/x/assistant.sock"),
-            CFG.replace("kind = \"unix\", path = \"/tmp/x/bot.sock\"", "path = \"/tmp/x/bot.sock\""),
             CFG.replace("kind = \"unix\", path = \"/tmp/x/bot.sock\"", "kind = \"vsock\", path = \"/tmp/x/bot.sock\""),
             CFG.replace("uid = \"chatbot\"", "uid = \"chatbot\", allow_from = [\"127.0.0.1\"]"),
-            CFG.replace("cap_group = \"bot\"", "cap_group = \"nobody\""),
+            CFG.replace("budget = \"bot\"", "budget = \"nobody\""),
             CFG.replace("max_vcpus = 1", "max_vcpus = 4"),
             CFG.replace("kind = \"unix\", path", "kind = \"unix\", port = 1, path"),
-            CFG.replace("switch = \"own-profiles\"", "switch = \"anything\""),
+            CFG.replace("widen = \"own-profiles\"", "widen = \"anything\""),
             // The Vercel days' keys, refused loudly.
             format!("vercel_api = \"https://api.vercel.com\"\n{CFG}"),
             format!("token_file = \"/dev/null\"\n{CFG}"),
@@ -1205,11 +1262,11 @@ mod tests {
             CFG.replace("[limits]", "[limits]\nmax_running_total = 1"),
             // Runners.
             CFG.replace("[runners.host1]\n        socket = \"/run/sb-runner/api.sock\"", "[runners.host1]\n        socket = \"relative/path\""),
-            CFG.replace("        runner = \"host1\"\n        switch", "        runner = \"elsewhere\"\n        switch"),
+            CFG.replace("        runner = \"host1\"\n        widen", "        runner = \"elsewhere\"\n        widen"),
             format!("{CFG}\n[runners.desktop]\nsocket = \"/run/sb-runner/api.sock\"\n"),
             // The new caps.
-            CFG.replace("extend_max_ms = 60000", "extend_max_ms = 60000\nmem_mb_default = 4096"),
-            CFG.replace("extend_max_ms = 60000", "extend_max_ms = 60000\ndisk_mb_max = 0"),
+            CFG.replace("extend_max_ms = 60000", "extend_max_ms = 60000\nmem_mib_default = 4096"),
+            CFG.replace("extend_max_ms = 60000", "extend_max_ms = 60000\ndisk_mib_max = 0"),
             CFG.replace("extend_max_ms = 60000", "extend_max_ms = 60000\nworkspaces_max = 0"),
         ];
         for b in bad {
@@ -1225,7 +1282,7 @@ mod tests {
         assert!(e.contains("listen kind \"tcp\" is gone: unix is the only kind"), "{e}");
         let two = format!("{CFG}\n[runners.desktop]\nsocket = \"/run/sb-runner/api.sock\"\n");
         assert!(Config::parse(&two).unwrap_err().contains("every agent names its runner"));
-        let two = two.replace("        cap_group = \"assistant\"", "        runner = \"host1\"\n        cap_group = \"assistant\"");
+        let two = two.replace("        budget = \"assistant\"", "        runner = \"host1\"\n        budget = \"assistant\"");
         assert!(Config::parse(&two).is_ok());
     }
 

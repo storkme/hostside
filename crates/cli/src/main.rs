@@ -1,0 +1,659 @@
+//! hostside: a command-line client for the sandbox broker's `/v1` API
+//! (SPEC.md), on the caller's own Unix socket. docs/cli.md says how to use it.
+
+mod api;
+mod args;
+mod cp;
+mod forward;
+mod ndjson;
+mod schema;
+mod shell;
+mod show;
+mod term;
+mod units;
+
+use api::{fields, pct, sb, Client, Error};
+use args::{Cmd, CompletionShell, GrantSel, Global, Loc, New, Source};
+use hyper::Method;
+use ndjson::{Line, EXIT_FAILED};
+use serde_json::{json, Map, Value};
+use std::ffi::OsString;
+use std::io::Write;
+use std::path::PathBuf;
+
+/// Exit statuses of this program's own (a usage error's 2 is clap's).
+pub(crate) const EXIT_REFUSED: i32 = 1;
+
+/// Where the broker is: --sock, else $HOSTSIDE_SOCK, else the conventional
+/// path for this user if it is there.
+fn socket(g: &Global) -> Result<PathBuf, String> {
+    if let Some(s) = &g.sock {
+        return Ok(PathBuf::from(s));
+    }
+    if let Some(s) = std::env::var_os("HOSTSIDE_SOCK").filter(|s| !s.is_empty()) {
+        return Ok(PathBuf::from(s));
+    }
+    let user = std::env::var("USER").ok().filter(|u| !u.is_empty()).or_else(login_name);
+    let guess = user.map(|u| PathBuf::from(format!("/run/sandbox-broker/{u}/api.sock")));
+    match guess {
+        Some(p) if p.exists() => Ok(p),
+        Some(p) => Err(format!("no broker socket: pass --sock PATH or set HOSTSIDE_SOCK ({} is not there)", p.display())),
+        None => Err("no broker socket: pass --sock PATH or set HOSTSIDE_SOCK".into()),
+    }
+}
+
+fn login_name() -> Option<String> {
+    let pw = unsafe { libc::getpwuid(libc::getuid()) };
+    if pw.is_null() {
+        return None;
+    }
+    let name = unsafe { std::ffi::CStr::from_ptr((*pw).pw_name) };
+    Some(name.to_string_lossy().into_owned())
+}
+
+fn out(text: &str) {
+    let mut o = std::io::stdout().lock();
+    let _ = o.write_all(text.as_bytes());
+    let _ = o.flush();
+}
+
+/// The broker's bytes as they came, with a newline.
+fn raw(bytes: &[u8]) {
+    let mut o = std::io::stdout().lock();
+    let _ = o.write_all(bytes);
+    if !bytes.ends_with(b"\n") {
+        let _ = o.write_all(b"\n");
+    }
+    let _ = o.flush();
+}
+
+/// Exit status after a Ctrl-C (128 + SIGINT), as a shell's.
+pub(crate) const EXIT_INTERRUPTED: i32 = 130;
+
+/// The response header naming the command a `POST …/commands` call started.
+const COMMAND_ID_HEADER: &str = "broker-command-id";
+
+fn command_id(headers: &hyper::HeaderMap) -> Option<String> {
+    headers
+        .get(COMMAND_ID_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// An attached run: its output as it comes, and its exit status. Ctrl-C stops the command in
+/// the sandbox too, as ssh does, rather than leave it to run on: the id comes from the
+/// response's `Broker-Command-Id` header when present, else from the one command whose start
+/// the broker recorded while this run's request was on its way ([`own_command`]), and it is
+/// sent SIGTERM. One line says what was done, and hostside exits 130. A second Ctrl-C
+/// meanwhile, or a kill that fails, just exits.
+async fn run_attached(c: &Client, name: &str, body: &Value, json_out: bool) -> Result<i32, Error> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut int = signal(SignalKind::interrupt()).map_err(|e| Error::other(format!("signals: {e}")))?;
+    let again = |name: &str| format!("interrupted again; the command may still run: hostside cmds {name}");
+    let sent = units::now_ms();
+    let path = sb(name, "/commands");
+    let open = c.open(Method::POST, &path, Some(body));
+    tokio::pin!(open);
+    // The answer's head comes once the command has started (or been refused). A Ctrl-C before
+    // it does not drop the request: the command may be starting, so its answer is waited for
+    // (bounded), and only then is the command looked for.
+    let (resp, interrupted) = tokio::select! {
+        biased;
+        r = &mut open => (r?, false),
+        _ = int.recv() => {
+            let r = tokio::select! {
+                biased;
+                r = tokio::time::timeout(std::time::Duration::from_secs(30), &mut open) => r,
+                _ = int.recv() => return interrupted_line(again(name)),
+            };
+            match r {
+                Ok(Ok(resp)) => (resp, true),
+                // A refusal, or no connection at all: it did not start. Anything else came after
+                // the request went out, so it may have.
+                Ok(Err(e @ (Error::Broker { .. } | Error::Connect { .. }))) => {
+                    return interrupted_line(format!("interrupted; the command did not start ({e})"))
+                }
+                Ok(Err(e)) => return interrupted_line(format!("interrupted; the command may have started ({e}): hostside cmds {name}")),
+                Err(_) => {
+                    return interrupted_line(format!("interrupted; no answer from the broker in 30 s, so the command may yet start: hostside cmds {name}"))
+                }
+            }
+        }
+    };
+    let answered = units::now_ms();
+    let cmd_id = command_id(resp.headers());
+    if !interrupted {
+        // The stream's end comes first when both are ready, so a finished command's status is
+        // never lost to a Ctrl-C at the same moment.
+        let ended = tokio::select! {
+            biased;
+            code = stream_out(resp, json_out) => Some(code),
+            _ = int.recv() => None,
+        };
+        if let Some(code) = ended {
+            return Ok(code);
+        }
+    } else {
+        drop(resp);
+    }
+    // The stream is closed now: a command that runs as a plain exec (SPEC.md, *Commands*) ends
+    // with it; any other is stopped here.
+    let line = tokio::select! {
+        biased;
+        l = stop_own(c, name, cmd_id.as_deref(), sent, answered) => l,
+        _ = int.recv() => again(name),
+    };
+    interrupted_line(line)
+}
+
+fn interrupted_line(line: String) -> Result<i32, Error> {
+    let _ = std::io::stdout().flush();
+    eprintln!("\nhostside: {line}");
+    Ok(EXIT_INTERRUPTED)
+}
+
+/// Stops this run's command (taking its id from `Broker-Command-Id` when the broker sent it,
+/// else finding it by its start time), sends it SIGTERM and waits a little for its end. What
+/// was done, as one line. (The kill answers 204 also when the guest has no such command left,
+/// so its end is read back rather than taken from the 204.)
+async fn stop_own(c: &Client, name: &str, cmd_id: Option<&str>, from_ms: i64, to_ms: i64) -> String {
+    let hint = format!("hostside cmds {name}");
+    let bound = std::time::Duration::from_secs(10);
+    let id = match cmd_id {
+        // The kill answers 204 for a command that has ended too, so its status is read first:
+        // a Ctrl-C can race the command's own end, or come while a command that never started
+        // is being answered.
+        Some(id) => {
+            let one = sb(name, &format!("/commands/{}", pct(id, false)));
+            match tokio::time::timeout(bound, c.json(Method::GET, &one, None)).await {
+                Ok(Ok((v, _))) if v.get("status").and_then(Value::as_str).is_some_and(|s| s != "running") => {
+                    return format!("interrupted; {id} had already ended")
+                }
+                _ => id.to_string(),
+            }
+        }
+        None => {
+            let list = match tokio::time::timeout(bound, c.json(Method::GET, &sb(name, "/commands"), None)).await {
+                Ok(Ok((v, _))) => v,
+                Ok(Err(e)) => return format!("interrupted; the command may still run (the list of commands: {e}): {hint}"),
+                Err(_) => return format!("interrupted; the command may still run (no answer for the list of commands): {hint}"),
+            };
+            match own_command(&list, from_ms, to_ms) {
+                Own::Running(id) => id,
+                Own::Ended(id) => return format!("interrupted; {id} had already ended"),
+                Own::NotFound => return format!("interrupted; this run's command was not found, so none was stopped: {hint}"),
+                Own::Many(n) => return format!("interrupted; {n} commands started at that moment, so none was stopped: {hint}"),
+            }
+        }
+    };
+    let one = sb(name, &format!("/commands/{}", pct(&id, false)));
+    let (kill, sig) = (format!("{one}/kill"), json!({"signal": 15}));
+    match tokio::time::timeout(bound, c.call(Method::POST, &kill, Some(&sig))).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => return format!("interrupted; could not stop {id} ({e}): {hint}"),
+        Err(_) => return format!("interrupted; no answer to the kill of {id}: {hint}"),
+    }
+    let after = tokio::time::timeout(bound, c.json(Method::GET, &format!("{one}?wait=3"), None)).await;
+    match after {
+        Ok(Ok((v, _))) if v.get("status").and_then(Value::as_str) != Some("running") => {
+            format!("interrupted; sent SIGTERM to {id} in {name}, and it ended")
+        }
+        Ok(Ok(_)) => format!("interrupted; sent SIGTERM to {id} in {name}, and it still runs: hostside kill {name} {id} --signal KILL"),
+        _ => format!("interrupted; sent SIGTERM to {id} in {name}; whether it ended is not known: {hint}"),
+    }
+}
+
+/// What a `GET …/commands` list says of this run's command.
+#[derive(Debug, PartialEq)]
+enum Own {
+    Running(String),
+    Ended(String),
+    NotFound,
+    Many(usize),
+}
+
+/// This run's command: the one command in the list, whatever its status, whose `started_at`
+/// lies between `from_ms` and `to_ms`. The broker records `started_at` after the request
+/// arrives and before it answers, by the same clock as this one (its socket is on this host),
+/// so the room is only for rounding to the millisecond. With none, or more than one (another
+/// command started in the same moment, even one that has ended since), there is no guess.
+fn own_command(list: &Value, from_ms: i64, to_ms: i64) -> Own {
+    const ROOM_MS: i64 = 5;
+    let found: Vec<&Value> = list
+        .get("commands")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|c| {
+            c.get("started_at")
+                .and_then(Value::as_str)
+                .and_then(units::parse_time_ms)
+                .is_some_and(|t| t >= from_ms - ROOM_MS && t <= to_ms + ROOM_MS)
+        })
+        .collect();
+    match found.as_slice() {
+        [one] => {
+            let id = one.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+            if id.is_empty() {
+                Own::NotFound
+            } else if one.get("status").and_then(Value::as_str) == Some("running") {
+                Own::Running(id)
+            } else {
+                Own::Ended(id)
+            }
+        }
+        [] => Own::NotFound,
+        many => Own::Many(many.len()),
+    }
+}
+
+/// A create's body: only what was given. Whatever is left out (sizes, the session's time, the
+/// profile, the grants) is the broker's to decide, from its config for this agent.
+fn create_body(n: &New) -> Value {
+    let mut body = json!({});
+    if let Some(t) = &n.task {
+        body["task"] = json!(t);
+    }
+    if let Some(p) = &n.profile {
+        body["profile"] = json!(p);
+    }
+    if n.keep {
+        body["persistent"] = json!(true);
+    }
+    for (k, v) in [
+        ("vcpus", n.vcpus),
+        (fields::MEM, n.mem_mib),
+        (fields::DISK, n.disk_mib),
+        ("timeout_ms", n.timeout_ms),
+        ("snapshot_expiry_ms", n.keep_for_ms),
+    ] {
+        if let Some(v) = v {
+            body[k] = json!(v);
+        }
+    }
+    if let Some(sel) = &n.grants {
+        grants_into(&mut body, sel);
+    }
+    if !n.env.is_empty() {
+        body["env"] = env_map(&n.env);
+    }
+    match &n.source {
+        Some(Source::Git { url, revision, depth }) => {
+            let mut git = json!({"url": url});
+            if let Some(r) = revision {
+                git["revision"] = json!(r);
+            }
+            if let Some(d) = depth {
+                git["depth"] = json!(d);
+            }
+            body["source"] = json!({"git": git});
+        }
+        Some(Source::From(b)) => body["source"] = json!({"from": b}),
+        None => {}
+    }
+    body
+}
+
+/// A resume's body: only what was given.
+fn resume_body(disk_mib: Option<u64>, grants: Option<&GrantSel>) -> Value {
+    let mut body = json!({});
+    if let Some(d) = disk_mib {
+        body[fields::DISK] = json!(d);
+    }
+    if let Some(sel) = grants {
+        grants_into(&mut body, sel);
+    }
+    body
+}
+
+fn grants_into(body: &mut Value, sel: &GrantSel) {
+    match sel {
+        GrantSel::Grants(g) => body["grants"] = json!(g),
+        GrantSel::Set(s) => body["grant_set"] = json!(s),
+        GrantSel::None => body["grants"] = json!([]),
+    }
+}
+
+fn env_map(env: &[(String, String)]) -> Value {
+    Value::Object(env.iter().map(|(k, v)| (k.clone(), json!(v))).collect::<Map<_, _>>())
+}
+
+/// A command's stream, written out as it comes: the data to stdout and stderr
+/// (or the lines themselves, with --json). Its exit status for this program.
+async fn stream_out(resp: hyper::Response<hyper::body::Incoming>, json_out: bool) -> i32 {
+    let mut so = std::io::stdout();
+    let mut se = std::io::stderr();
+    let end = ndjson::follow(resp.into_body(), |l, bytes| {
+        if json_out {
+            let _ = so.write_all(bytes);
+            let _ = so.write_all(b"\n");
+            let _ = so.flush();
+            return;
+        }
+        if let Line::Out { stderr, data } = l {
+            let w: &mut dyn Write = if *stderr { &mut se } else { &mut so };
+            let _ = w.write_all(data.as_bytes());
+            let _ = w.flush();
+        }
+    })
+    .await;
+    let (code, msg) = ndjson::outcome(&end);
+    if let Some(m) = msg {
+        if !json_out || !matches!(end, ndjson::End::Error { .. }) {
+            eprintln!("hostside: {m}");
+        }
+    }
+    code
+}
+
+/// One command, done. Its exit status.
+async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
+    let sock = socket(g).map_err(Error::other)?;
+    let c = Client::new(&sock);
+    let json_out = g.json;
+    // A call whose answer is printed: as it came with --json, else as `human` writes it.
+    macro_rules! show {
+        ($method:expr, $path:expr, $body:expr, $human:expr) => {{
+            let (v, bytes) = c.json($method, &$path, $body).await?;
+            if json_out {
+                raw(&bytes);
+            } else {
+                out(&$human(&v));
+            }
+            Ok(0)
+        }};
+    }
+    match cmd {
+        Cmd::Schema | Cmd::Completions { .. } => unreachable!("answered before a socket is looked for"),
+        Cmd::Status => show!(Method::GET, "/v1/status", None, show::status),
+        Cmd::Ls { quiet } => {
+            let (v, bytes) = c.json(Method::GET, "/v1/sandboxes", None).await?;
+            if json_out {
+                raw(&bytes)
+            } else if quiet {
+                out(&show::sandbox_names(&v))
+            } else {
+                out(&show::sandboxes(&v))
+            }
+            Ok(0)
+        }
+        Cmd::Show { name } => show!(Method::GET, sb(&name, ""), None, show::sandbox),
+        Cmd::New(n) => {
+            let body = create_body(&n);
+            show!(Method::POST, "/v1/sandboxes", Some(&body), |v: &Value| {
+                format!("{}\n", v.get("name").and_then(Value::as_str).unwrap_or(""))
+            })
+        }
+        Cmd::Stop { name } => show!(Method::POST, sb(&name, "/stop"), None, show::stopped),
+        Cmd::Rm { name } => {
+            c.call(Method::DELETE, &sb(&name, ""), None).await?;
+            Ok(0)
+        }
+        Cmd::Extend { name, ms } => {
+            // With no duration: the agent's own extend cap, as /v1/status says it (the broker
+            // clamps that to what is left of the session's lifetime). No number of this client's.
+            let ms = match ms {
+                Some(ms) => ms,
+                None => {
+                    let (st, _) = c.json(Method::GET, "/v1/status", None).await?;
+                    st.pointer("/caps/extend_max_ms").and_then(Value::as_u64).filter(|&m| m > 0).ok_or_else(|| {
+                        Error::other("the broker's status names no extend cap: give a DURATION (hostside extend BOX 10m)")
+                    })?
+                }
+            };
+            show!(Method::POST, sb(&name, "/extend"), Some(&json!({"ms": ms})), show::changed)
+        }
+        Cmd::Profile { name, profile } => {
+            show!(Method::PUT, sb(&name, "/profile"), Some(&json!({"profile": profile})), show::changed)
+        }
+        Cmd::Grants { name, sel } => {
+            let mut body = json!({});
+            grants_into(&mut body, &sel);
+            show!(Method::PUT, sb(&name, "/grants"), Some(&body), show::changed)
+        }
+        Cmd::Resume { name, disk_mib, grants } => {
+            let body = resume_body(disk_mib, grants.as_ref());
+            show!(Method::POST, sb(&name, "/resume"), Some(&body), show::changed)
+        }
+        Cmd::Cmds { name, id: None } => show!(Method::GET, sb(&name, "/commands"), None, show::commands),
+        Cmd::Cmds { name, id: Some(id) } => {
+            show!(Method::GET, sb(&name, &format!("/commands/{}", pct(&id, false))), None, show::command)
+        }
+        Cmd::Kill { name, id, signal } => {
+            let body = signal.map(|s| json!({"signal": s}));
+            c.call(Method::POST, &sb(&name, &format!("/commands/{}/kill", pct(&id, false))), body.as_ref()).await?;
+            Ok(0)
+        }
+        Cmd::Logs { name, id, tail } => {
+            let mut path = sb(&name, &format!("/commands/{}/logs", pct(&id, false)));
+            if let Some(t) = tail {
+                path.push_str(&format!("?tail_bytes={t}"));
+            }
+            let resp = c.open(Method::GET, &path, None).await?;
+            Ok(stream_out(resp, json_out).await)
+        }
+        Cmd::Run(r) => {
+            let mut body = json!({"command": r.argv[0], "args": r.argv[1..]});
+            if let Some(cwd) = &r.cwd {
+                body["cwd"] = json!(cwd);
+            }
+            if !r.env.is_empty() {
+                body["env"] = env_map(&r.env);
+            }
+            if r.sudo {
+                body["sudo"] = json!(true);
+            }
+            if let Some(t) = r.timeout_ms {
+                body["timeout_ms"] = json!(t);
+            }
+            if r.detach {
+                body["detach"] = json!(true);
+                return show!(Method::POST, sb(&r.name, "/commands"), Some(&body), |v: &Value| {
+                    format!("{}\n", v.get("id").and_then(Value::as_str).unwrap_or(""))
+                });
+            }
+            run_attached(&c, &r.name, &body, json_out).await
+        }
+        Cmd::Cp { from, to } => {
+            match (from, to) {
+                (Loc::Local(l), Loc::Remote { name, path }) => cp::upload(&c, &l, &name, &path).await?,
+                (Loc::Remote { name, path }, Loc::Local(l)) => cp::download(&c, &name, &path, &l).await?,
+                _ => unreachable!("the parser takes one side of each"),
+            }
+            Ok(0)
+        }
+        Cmd::Forward { name, target, listen } => {
+            forward::run(c, &name, &target, &listen).await?;
+            Ok(0)
+        }
+        Cmd::Shell(r) => Ok(shell::run(&c, &r).await),
+    }
+}
+
+/// The commands whose own failures are 255, since their success is the
+/// command's own status.
+fn streams(cmd: &Cmd) -> bool {
+    matches!(cmd, Cmd::Run(r) if !r.detach) || matches!(cmd, Cmd::Logs { .. } | Cmd::Shell(_))
+}
+
+/// A completion script for `shell`, on stdout. A closed pipe (`| head`) ends the writing
+/// quietly, as it does for the other output: the generator panics on a failed write, so
+/// the errors never reach it.
+fn completions(shell: CompletionShell) {
+    use clap_complete::Shell as Target;
+    let target = match shell {
+        CompletionShell::Bash => Target::Bash,
+        CompletionShell::Zsh => Target::Zsh,
+        CompletionShell::Fish => Target::Fish,
+        CompletionShell::Elvish => Target::Elvish,
+        CompletionShell::PowerShell => Target::PowerShell,
+    };
+    let mut cmd = args::command();
+    clap_complete::generate(target, &mut cmd, "hostside", &mut Quiet(std::io::stdout().lock()));
+}
+
+/// stdout for a writer that must not see an error: the first one ends the writing.
+struct Quiet<T>(T);
+
+impl<T: Write> Write for Quiet<T> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self.0.write(buf) {
+            Ok(n) => Ok(n),
+            Err(_) => Ok(buf.len()),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush().or(Ok(()))
+    }
+}
+
+fn main() {
+    let argv: Vec<OsString> = std::env::args_os().collect();
+    // A `--eli5` before the command word, or `help CMD`, made into what clap prints as meant.
+    let argv = args::normalise(&argv);
+    let mut tree = args::command();
+    let (g, cmd) = match args::parse(&mut tree, argv) {
+        Ok(x) => x,
+        Err(e) => e.exit(),
+    };
+    let cmd = match cmd {
+        Some(c) => c,
+        // hostside alone: the overview, as `--help` prints it.
+        None => {
+            let _ = tree.print_help();
+            return;
+        }
+    };
+    match &cmd {
+        Cmd::Schema => {
+            let doc = schema::document(&mut args::command());
+            out(&serde_json::to_string_pretty(&doc).expect("a JSON document"));
+            return;
+        }
+        Cmd::Completions { shell } => {
+            completions(*shell);
+            return;
+        }
+        _ => {}
+    }
+    let failed = if streams(&cmd) { EXIT_FAILED } else { EXIT_REFUSED };
+    let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("hostside: the runtime: {e}");
+            std::process::exit(failed);
+        }
+    };
+    let code = match rt.block_on(run(&g, cmd)) {
+        Ok(code) => code,
+        Err(e) => {
+            term::restore();
+            if let (true, Error::Broker { raw: body, .. }) = (g.json, &e) {
+                raw(body);
+            }
+            eprintln!("hostside: {e}");
+            failed
+        }
+    };
+    // Not a return: a thread still reading stdin (the shell's) must not hold the exit.
+    let _ = std::io::stdout().flush();
+    std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+    use std::iter::once;
+
+    #[test]
+    fn command_id_header_is_read_and_trimmed() {
+        use hyper::header::{HeaderMap, HeaderValue};
+        let mut h = HeaderMap::new();
+        assert_eq!(command_id(&h), None);
+        h.insert("broker-command-id", HeaderValue::from_static("   "));
+        assert_eq!(command_id(&h), None);
+        h.insert("broker-command-id", HeaderValue::from_static("c-42"));
+        assert_eq!(command_id(&h), Some("c-42".into()));
+        h.insert("broker-command-id", HeaderValue::from_static(" c-7 "));
+        assert_eq!(command_id(&h), Some("c-7".into()));
+    }
+
+    #[test]
+    fn a_run_finds_its_own_command() {
+        let t = |s: &str| units::parse_time_ms(s).unwrap();
+        let list = json!({"commands": [
+            {"id": "c-9", "status": "running", "started_at": "2026-12-06T20:00:05.300Z"},
+            {"id": "c-8", "status": "running", "started_at": "2026-12-06T20:00:01.010Z"},
+            {"id": "c-6", "status": "running", "started_at": "2026-12-06T19:59:00.000Z"},
+            {"id": "c-5", "status": "finished", "started_at": "2026-12-06T20:00:02.010Z"},
+        ]});
+        let w = |a: &str, b: &str| own_command(&list, t(a), t(b));
+        assert_eq!(w("2026-12-06T20:00:01.000Z", "2026-12-06T20:00:01.040Z"), Own::Running("c-8".into()));
+        assert_eq!(w("2026-12-06T20:00:02.000Z", "2026-12-06T20:00:02.040Z"), Own::Ended("c-5".into()));
+        assert_eq!(w("2026-12-06T20:00:03.000Z", "2026-12-06T20:00:03.100Z"), Own::NotFound);
+        assert_eq!(w("2026-12-06T20:00:01.016Z", "2026-12-06T20:00:01.040Z"), Own::NotFound, "only 5 ms of room");
+        // Another command started in the same moment, even one that has ended: no guess.
+        let two = json!({"commands": [
+            {"id": "c-2", "status": "running", "started_at": "2026-12-06T20:00:01.010Z"},
+            {"id": "c-1", "status": "finished", "started_at": "2026-12-06T20:00:01.030Z"},
+        ]});
+        assert_eq!(own_command(&two, t("2026-12-06T20:00:01.000Z"), t("2026-12-06T20:00:01.040Z")), Own::Many(2));
+        assert_eq!(own_command(&json!({}), 0, 1), Own::NotFound);
+    }
+
+    #[test]
+    fn bodies_carry_only_what_was_given() {
+        assert_eq!(create_body(&New::default()), json!({}));
+        assert_eq!(resume_body(None, None), json!({}));
+        let n = New { mem_mib: Some(512), disk_mib: Some(2048), timeout_ms: Some(1_800_000), ..New::default() };
+        assert_eq!(create_body(&n), json!({"mem_mb": 512, "disk_mb": 2048, "timeout_ms": 1_800_000}));
+        let n = New { grants: Some(GrantSel::Set("work".into())), ..New::default() };
+        assert_eq!(create_body(&n), json!({"grant_set": "work"}));
+        assert_eq!(resume_body(Some(8192), Some(&GrantSel::None)), json!({"disk_mb": 8192, "grants": []}));
+    }
+
+    #[test]
+    fn every_command_has_both_forms_of_help() {
+        // The tree as declared: the terse line beside the long text, for the schema too.
+        let tree = args::Cli::command();
+        assert!(tree.get_about().is_some() && tree.get_long_about().is_some());
+        for c in tree.get_subcommands() {
+            assert!(c.get_about().is_some() && c.get_long_about().is_some(), "{}", c.get_name());
+            assert!(c.get_after_long_help().is_some_and(|t| t.to_string().contains("Exit status:")), "{}", c.get_name());
+            for a in c.get_arguments() {
+                assert!(a.get_help().is_some(), "{} {}", c.get_name(), a.get_id().as_str());
+            }
+            schema::io(c.get_name());
+        }
+    }
+
+    #[test]
+    fn the_globals_are_listed_after_a_commands_own_flags() {
+        let mut tree = args::command();
+        tree.build();
+        let run = tree.find_subcommand("run").expect("run");
+        let (mut own, mut first_global) = (0, usize::MAX);
+        for a in run.get_arguments().filter(|a| a.get_index().is_none() && !matches!(a.get_id().as_str(), "help" | "version")) {
+            let ord = a.get_display_order();
+            if a.is_global_set() { first_global = first_global.min(ord) } else { own = own.max(ord) }
+        }
+        assert!(own < first_global, "a command's own flags come first: own {own}, global {first_global}");
+    }
+
+    #[test]
+    fn the_socket_rule() {
+        let g = Global { sock: Some("/x/api.sock".into()), json: false };
+        assert_eq!(socket(&g), Ok(PathBuf::from("/x/api.sock")));
+    }
+
+    #[test]
+    fn streaming_commands_fail_with_255() {
+        let one = |a: &[&str]| args::parse(&mut args::command(), once("hostside").chain(a.iter().copied())).unwrap().1.unwrap();
+        assert!(streams(&one(&["run", "b", "ls"])));
+        assert!(!streams(&one(&["run", "b", "--detach", "ls"])));
+        assert!(!streams(&one(&["ls"])));
+    }
+}

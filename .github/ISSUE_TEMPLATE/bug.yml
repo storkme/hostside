@@ -1,0 +1,22 @@
+name: Bug report
+description: Something didn't work as documented or expected.
+title: "[bug] "
+labels: ["bug", "triage"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: Expected vs actual behaviour.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Commands, config snippet (scrubbed of secrets), or proof script output.
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      placeholder: "e.g. Ubuntu 24.04, kernel 6.8, KVM + vhost-vsock"

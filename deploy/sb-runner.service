@@ -46,11 +46,11 @@ StateDirectoryMode=0700
 RuntimeDirectory=sb-runner
 RuntimeDirectoryMode=0755
 
-# What the jailer and the runner's own chown, mknod and setuid need, and no more:
+# What the jailer and the runner's own chown and setuid need, and no more:
 #   CAP_CHOWN        the owner of every disk, socket, jail and link
 #   CAP_DAC_OVERRIDE root's way into a jail that is the guest's 0700
 #   CAP_FOWNER       the jailer's chmod of the jail's root, which the runner made the guest's
-#   CAP_MKNOD        /dev/vhost-vsock in the jail (the jailer makes /dev/kvm)
+#   CAP_MKNOD        the jailer's device nodes in the jail (/dev/kvm, /dev/net/tun, /dev/urandom, /dev/userfaultfd)
 #   CAP_SETUID, CAP_SETGID   the proxy's uid, the jailer's drop to the guest's, and the
 #                    guest's filesystem uid and gid on the one thread that connects to its
 #                    v.sock (setfsuid, setfsgid, setgroups: that thread's alone)
@@ -63,9 +63,9 @@ AmbientCapabilities=
 
 # The filesystem: read-only but the state directory and the socket's. The devices stay as the
 # host has them (no DevicePolicy=closed): the jailer mknods /dev/kvm, /dev/net/tun,
-# /dev/urandom and /dev/userfaultfd inside the jail and Firecracker opens the node the runner
-# made, and a device filter that cuts one of those mknods is a runner that boots nothing (it
-# would also need the m right, not rw alone). Left for a live trial, with the syscalls.
+# /dev/urandom and /dev/userfaultfd inside the jail, and a device filter that cuts one of
+# those mknods is a runner that boots nothing (it would also need the m right, not rw alone).
+# Left for a live trial, with the syscalls.
 ProtectSystem=strict
 ReadWritePaths=/var/lib/sb-runner /run/sb-runner -/run/sb-cap
 ProtectHome=true

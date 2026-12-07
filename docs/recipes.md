@@ -1,10 +1,10 @@
 # Recipes: what the broker and its gateway do, by running them
 
-Five short scripts, each against a local stack that holds stand-ins for everything real: no service account, no key,
+Seven short scripts, each against a local stack that holds stand-ins for everything real: no service account, no key,
 no network. Each one shows one feature and what is refused, and by whom. The scripts are the page's
-source: [scripts/recipes/run_all.py](../scripts/recipes/run_all.py) runs the five and fails if one stops passing, or
+source: [scripts/recipes/run_all.py](../scripts/recipes/run_all.py) runs six of them, checks the page against all seven, and fails if one stops passing, or
 if a script block below differs from its file. It is run by hand against a held stack; the prose between the blocks
-is not checked by anything. A sixth recipe is opt-in and apart: it makes real requests to the public crate registry,
+is not checked by anything. Recipe 6 is opt-in and apart: it makes real requests to the public crate registry,
 so `run_all.py` never runs it and it does nothing unless it is started on purpose.
 
 The names the recipes use (`jira.mcp`, `tools.mcp`, the grant sets `read`, `work`, `tools`, `think`, `agent`) are
@@ -34,7 +34,7 @@ library only:
 python3 scripts/recipes/01_publish_a_branch.py --dir "$SB_HOLD_DIR"
 ```
 
-or the first five together: `python3 scripts/recipes/run_all.py --dir "$SB_HOLD_DIR"`. Recipes 1, 2, 3 and 5 need
+or six of them together: `python3 scripts/recipes/run_all.py --dir "$SB_HOLD_DIR"`. Recipes 1, 2, 3, 5 and 7 need
 nothing more. Recipe 4 runs a model CLI in the guest, and needs the stack started with one more switch,
 `SB_CLAUDE_BIN=$(readlink -f "$(command -v claude)")` (Anthropic's CLI, a native executable; the link is resolved
 because the file itself goes on a disk); without it recipe 4 prints why and is skipped, and recipe 5 uses the
@@ -526,6 +526,275 @@ renew a window, only cut it and open it again. Two guests may run at once, so th
 budget for two of the ceiling, and a disk is a sparse file that grows as the guest writes: the real limit is the
 disk under the stack. The registry's hosts are a closed set of the held stack's (`SB_HOLD_PROFILES` takes names, not hosts); a
 deployment lists its own in the broker's config.
+
+## 7. A host program reaches a service inside the sandbox
+
+**What it shows.** A service that runs inside the guest, started by a command with `detach: true` and listening on
+the guest's own loopback: `python3 -m http.server` on `127.0.0.1:8080`, serving a file under `/work`. Nothing outside
+the guest can reach that port, and the guest's network is `deny-all`. A program on the host reaches it through the
+broker: `POST /v1/sandboxes/<name>/stream?port=8080` with `Connection: upgrade` and `Upgrade: sb-stream` on the
+agent's socket answers `101`, and from there the connection is raw bytes in both ways, one connection to the service.
+The recipe writes a plain HTTP/1.0 request to it, ends its half, and reads the answer with a bound on the bytes.
+Then a second service, on another port, that reads until EOF and answers with the count of bytes it read: the recipe
+sends N bytes, ends its half, and expects N back, which shows that the client's half-close reached the service (the
+broker sends the guest a finish). Then [scripts/sb_forward.py](../scripts/sb_forward.py) listens on a socket of its
+own and opens a stream per connection, so an ordinary client (curl, a browser, a database client) uses the service
+without knowing the broker is there: two requests over its Unix socket, and the half-close check once more over its
+TCP one (port 0: the system's pick, which its log says). It waits for the services to listen with a check command in
+the guest (bash's `/dev/tcp`), not with a stream: a stream to a port nothing listens on is the 502 shown below.
+
+**Start the stack:** as above.
+
+<!-- script: 07_reach_a_service_in_a_guest.py -->
+```python
+#!/usr/bin/env python3
+"""Recipe 7: a host program reaches a service that runs inside a sandbox, which may be hostile.
+
+The service is `python3 -m http.server` on the guest's own loopback (127.0.0.1:8080), started detached by a command,
+serving a file under /work. The host reaches it through the broker: POST /v1/sandboxes/<name>/stream?port=8080 with
+`Connection: upgrade` and `Upgrade: sb-stream` on the agent's socket answers 101, and from there the connection is raw
+bytes both ways, one connection to the service. The recipe writes a plain HTTP/1.0 GET to it and reads the answer with
+a bound on the bytes (a stream is not byte-capped), then puts scripts/sb_forward.py in front of the same service for an
+ordinary client. A second service, on another port, reads until EOF and answers with the count of bytes it read: the
+client's half-close has to travel (the broker sends the guest a finish), so the recipe sends N bytes, ends its half,
+and expects N back, directly and through the forwarder. The sandbox is on deny-all, the default profile, with no
+grants: the service has the sandbox's network, which is none.
+    python3 scripts/recipes/07_reach_a_service_in_a_guest.py --dir "$SB_HOLD_DIR"
+"""
+import json
+import os
+import re
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from rlib import Unix, expect, open_stack, request, say
+
+stack = open_stack()
+PORT, TEXT, LIMIT = 8080, "hello from inside the sandbox\n", 65536   # LIMIT: the most this client reads of a service it does not trust
+FORWARDER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "sb_forward.py")
+UPGRADE = {"Connection": "upgrade", "Upgrade": "sb-stream"}
+N = 256 * 256                                                          # the half-close check's bytes: 64 KiB, every value 256 times
+PAYLOAD = bytes(range(256)) * 256
+COUNTER = """\
+import socket, sys
+s = socket.socket()
+s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen(8)
+while True:
+    c, _ = s.accept()
+    n = 0
+    while True:                       # until the client ends its half: EOF
+        data = c.recv(65536)
+        if not data:
+            break
+        n += len(data)
+    try:
+        c.sendall(str(n).encode())    # the count of bytes read: it answers only once it saw the end
+    except OSError:
+        pass                          # a probe that connected and went away
+    c.close()
+"""
+
+
+def open_stream(sb, query):
+    """POST /v1/sandboxes/<name>/stream?<query> on the agent's socket, as raw bytes (an upgrade is not for http.client):
+    (the socket, the status, what came after the head)."""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(30)
+    s.connect(stack.api_sock)
+    s.sendall(f"POST /v1/sandboxes/{sb.name}/stream?{query} HTTP/1.1\r\nHost: broker\r\n"
+              "Connection: upgrade\r\nUpgrade: sb-stream\r\nContent-Length: 0\r\n\r\n".encode())
+    head = b""
+    while b"\r\n\r\n" not in head:                                  # the head's end, wherever it is in what came
+        chunk = s.recv(4096)
+        if not chunk:
+            break
+        head += chunk
+    lines, _, rest = head.partition(b"\r\n\r\n")
+    return s, (int(lines.split(b"\r\n", 1)[0].split(b" ")[1]) if lines.startswith(b"HTTP/1.1 ") else 0), rest
+
+
+def counted(sock, payload, first=b""):
+    """N bytes, the client's half-close, then the answer read to its end. The counting service answers only once it saw
+    EOF, so the count is the proof that the finish travelled; a lost one shows as a wait that timed out."""
+    sock.settimeout(30)
+    sock.sendall(payload)
+    sock.shutdown(socket.SHUT_WR)                 # the client ends its half: the broker sends the guest a finish
+    answer = first
+    try:
+        while len(answer) < LIMIT:
+            chunk = sock.recv(min(4096, LIMIT - len(answer)))
+            if not chunk:
+                break
+            answer += chunk
+    except OSError as e:                          # the service is still reading: the end never came
+        answer += f"<{e}>".encode()
+    sock.close()
+    return answer
+
+
+def refused(sb, query):
+    """A stream asked for, as http.client sees the broker's refusal: (status, the error's code, the error's JSON)."""
+    st, _, out = request(stack.api_sock, "POST", f"/v1/sandboxes/{sb.name}/stream?{query}", headers=UPGRADE)
+    return st, json.loads(out).get("error", {}).get("code"), out.decode()[:160]
+
+
+def settled(path, n):
+    """The forwarder's log once it says n streams opened and n closed (it logs the end once the broker closed the stream)."""
+    for _ in range(50):
+        text = open(path).read()
+        if text.count(": opened") == text.count(": closed") == n:
+            break
+        time.sleep(0.1)
+    return text
+
+
+def stop(p):
+    """SIGTERM: the forwarder's handler exits, so its finally runs and its socket file goes."""
+    p.terminate()
+    try:
+        p.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.wait()
+
+
+with stack.sandbox(task="recipe-service") as sb:                 # deny-all, the default profile, and no grants: the service has neither
+    try:
+        code, _, err = sb.run(f"mkdir -p /work/www && echo '{TEXT.strip()}' > /work/www/index.html")
+        expect(code == 0, "a file goes under /work, for the service to serve", err[-200:])
+        service = ["python3", "-m", "http.server", str(PORT), "--bind", "127.0.0.1", "--directory", "/work/www"]
+        st, _, out = request(stack.api_sock, "POST", f"/v1/sandboxes/{sb.name}/commands",
+                             {"command": service[0], "args": service[1:], "detach": True, "timeout_ms": 600000})
+        expect(st == 200, "the service starts detached, on the guest's loopback: " + " ".join(service), f"{st} {out[:200]!r}")
+        # Wait until it listens with a check command in the guest (bash's /dev/tcp), not with a stream: a stream to a
+        # port nothing listens on is a 502, which is for the refusals below.
+        code, _, err = sb.run(f"for i in $(seq 1 100); do (exec 3<>/dev/tcp/127.0.0.1/{PORT}) 2>/dev/null && exit 0; sleep 0.1; done; exit 1")
+        expect(code == 0, "it listens on 127.0.0.1 (a check command in the guest polls it)", err[-200:])
+
+        s, status, got = open_stream(sb, f"port={PORT}")
+        expect(status == 101, f"POST /stream?port={PORT} with Connection: upgrade, Upgrade: sb-stream: 101", f"HTTP {status} {got[:200]!r}")
+        s.sendall(b"GET /index.html HTTP/1.0\r\n\r\n")
+        s.shutdown(socket.SHUT_WR)                                # the client ends its half: the broker sends the guest a finish
+        while len(got) < LIMIT:
+            chunk = s.recv(min(4096, LIMIT - len(got)))
+            if not chunk:
+                break
+            got += chunk
+        s.close()
+        head, _, body = got.partition(b"\r\n\r\n")
+        expect(head.startswith(b"HTTP/1.0 200 OK") and body == TEXT.encode(), "a plain HTTP/1.0 GET over the stream: the service's status line, then the file", f"{got[:300]!r}")
+        say(f"  {head.decode('latin1').splitlines()[0]}, {len(body)} bytes, read to its end and no further than {LIMIT}")
+
+        # A second service, on another port, that reads until EOF and then answers with the count: only the client's
+        # half-close can end its read, so the count coming back is the proof that the finish reached it.
+        code, _, err = sb.run("cat > /work/counter.py <<'EOF'\n" + COUNTER + "EOF")
+        expect(code == 0, "the counting service's file goes under /work", err[-200:])
+        counter = ["python3", "/work/counter.py", str(PORT + 1)]
+        st, _, out = request(stack.api_sock, "POST", f"/v1/sandboxes/{sb.name}/commands",
+                             {"command": counter[0], "args": counter[1:], "detach": True, "timeout_ms": 600000})
+        expect(st == 200, "it starts detached, on another port of the guest's loopback: " + " ".join(counter), f"{st} {out[:200]!r}")
+        code, _, err = sb.run(f"for i in $(seq 1 100); do (exec 3<>/dev/tcp/127.0.0.1/{PORT + 1}) 2>/dev/null && exit 0; sleep 0.1; done; exit 1")
+        expect(code == 0, "it listens (the probe connects and goes away; the service survives that)", err[-200:])
+
+        s, status, got = open_stream(sb, f"port={PORT + 1}")
+        expect(status == 101, f"POST /stream?port={PORT + 1}: 101", f"HTTP {status} {got[:200]!r}")
+        answer = counted(s, PAYLOAD, got)
+        expect(answer == str(N).encode(), f"the client's half-close travels: {N} bytes, then the end, and the service answers {N}", answer[:100])
+        say(f"  {N} bytes, the client's half-close, {answer.decode('latin1')} back")
+
+        say("\nwhat is refused, and by whom:")
+        st, code, out = refused(sb, "port=1080")
+        expect(st == 403 and code == "broker_refused", "the broker: port 1080, the bridge every guest tool reaches its proxy through, is reserved", f"{st} {out}")
+        say(f"  {st} {out}")
+        st, code, out = refused(sb, f"port={PORT + 2}")
+        expect(st == 502 and code == "broker_upstream", f"the guest's agent: port {PORT + 2}, where nothing listens (it could not connect)", f"{st} {out}")
+        say(f"  {st} {out}")
+        st, code, out = refused(sb, "unix=/tmp/none.sock")
+        expect(st == 403 and code == "broker_refused", "the broker: a Unix socket outside /run/ and /work/", f"{st} {out}")
+        say(f"  {st} {out}")
+
+        say("\nthrough scripts/sb_forward.py, as an ordinary client (http.client over its Unix socket; a socket over its TCP one):")
+        with tempfile.TemporaryDirectory() as tmp:
+            listen, log, tcp_log = os.path.join(tmp, "forward.sock"), os.path.join(tmp, "forwarder.log"), os.path.join(tmp, "forwarder-tcp.log")
+            fwd = [sys.executable, FORWARDER, "--sock", stack.api_sock, "--sandbox", sb.name]
+            for where, why in (("0.0.0.0:0", "a loopback address only"), ("127.0.0.1:70000", "a port 0..65535")):
+                r = subprocess.run(fwd + ["--port", str(PORT), "--listen-tcp", where], capture_output=True, text=True)
+                expect(r.returncode != 0 and why in r.stderr, f"the forwarder itself refuses to listen on {where}", r.stderr.strip()[-200:])
+            with open(log, "w") as out:
+                p = subprocess.Popen(fwd + ["--port", str(PORT), "--listen-unix", listen], stdout=out, stderr=subprocess.STDOUT)
+            # The second listens on TCP, port 0: the system picks the port, and the forwarder's log says which. localhost,
+            # in any case, is 127.0.0.1.
+            with open(tcp_log, "w") as out:
+                q = subprocess.Popen(fwd + ["--port", str(PORT + 1), "--listen-tcp", "LOCALHOST:0"], stdout=out, stderr=subprocess.STDOUT)
+            try:
+                for _ in range(100):                              # each says where it listens once it listens
+                    text, text_unix = open(tcp_log).read(), open(log).read()
+                    m = re.search(r"^sb_forward\.py: 127\.0\.0\.1:(\d+) -> ", text, re.M)
+                    if (m and f"{listen} -> " in text_unix) or p.poll() is not None or q.poll() is not None:
+                        break
+                    time.sleep(0.1)
+                try:
+                    mode = stat.S_IMODE(os.stat(listen).st_mode)
+                except OSError:
+                    mode = None
+                expect(p.poll() is None and mode == 0o600, "the forwarder listens on a socket of its own (0600, in a temp dir)", open(log).read()[-300:])
+                expect(q.poll() is None and m is not None, "and another on TCP, LOCALHOST:0 (127.0.0.1, and a port the system picked, which its log says)", text[-300:])
+                for i in (1, 2):
+                    c = Unix(listen)
+                    c.request("GET", "/index.html")
+                    r = c.getresponse()
+                    body = r.read()
+                    c.close()
+                    expect(r.status == 200 and body == TEXT.encode(), f"request {i}: {r.status} {r.reason}, and the file", f"{r.status} {body[:100]!r}")
+                c = socket.create_connection(("127.0.0.1", int(m.group(1))), timeout=30)
+                answer = counted(c, PAYLOAD)
+                expect(answer == str(N).encode(), f"through the forwarder, the client's half-close travels: {N} bytes, then the count back", answer[:100])
+                text, text_tcp = settled(log, 2), settled(tcp_log, 1)
+                expect(text.count(": opened") == 2 == text.count(": closed") and text_tcp.count(": opened") == 1 == text_tcp.count(": closed"),
+                       "each forwarder closed every stream it opened (2 and 1: its log says so, so the broker's slots are free)", (text + text_tcp)[-300:])
+            finally:
+                stop(p)
+                stop(q)
+            expect(p.returncode == 0 and q.returncode == 0 and not os.path.lexists(listen), "stopped by SIGTERM, both left cleanly, and the socket went with its forwarder", open(log).read()[-300:])
+            say("".join("  " + line for line in open(log).readlines()))
+            say("".join("  " + line for line in open(tcp_log).readlines()))
+    finally:
+        st, _, _ = request(stack.api_sock, "POST", f"/v1/sandboxes/{sb.name}/stop")
+        say(f"\nstopped ({st}); deleted as the block ends, whatever happened above")
+```
+
+**What you see.** `101`, then the service's `HTTP/1.0 200 OK` and the file; `65536` back for 65536 bytes and the
+client's half-close; three refusals; then, through the forwarders, two requests, each a stream of its own, and the
+count once more over TCP; their logs show every stream opened and closed, and they leave cleanly on SIGTERM, the
+Unix one's socket gone with it (the forwarders are stopped before the sandbox).
+
+**What is refused, and by whom.** The broker, before the guest is asked: port 1080, `403 broker_refused`, the bridge
+on the guest's loopback through which every guest tool reaches its proxy (port 2500, the agent's own vsock port, and
+the reserved directories `/run/sb` and `/work/.sb`, with anything under them: `/run/sb` is the agent's, holding
+`/run/sb/cap.sock`, the guest's end of every capability call; `/work/.sb` is the agent's too, root's `0700`, where
+uploads are staged, the overlay's upper lives and commands keep their logs); and a Unix socket outside `/run/` and
+`/work/`, `403 broker_refused`. The guest's agent: a port nothing listens on, which comes back `502 broker_upstream`
+(`could not connect to the guest target`: the agent's `io_error`, a failure of the guest, not a refusal). And the
+forwarder itself: a listener on anything but loopback, or on a port no TCP has.
+
+**Limits.** A stream is opened by the host, and only by a caller of the agent's own socket: the guest cannot open
+one toward the host (its ways out are its proxy, by name, under its profile, and, where it has grants,
+`/run/sb/cap.sock`, the capability socket of *Capabilities*). A stream's target is in the guest, reached through the
+guest's agent alone: it is never a socket of the runner's or the capability gateway's (the broker does dial the
+runner's own API socket, `/run/sb-runner/api.sock`, for every create and call, a stream included; that is the road,
+not the target). Each stream is one connection to the service and holds one of the agent's `long_calls_max` slots
+while it is open, so a client closes what it opens. A stream is not byte-capped (`stream_byte_cap` is for command
+output and file reads), so a client of a service it does not trust bounds what it reads itself, as the recipe does.
+Bytes from the client touch `last_used`, at most once every 30 s; bytes from the guest do not, and an open stream is
+not a call in progress for the idle rule, so a stream to a service that is not itself a running command (a boot
+daemon's) does not keep its sandbox alive by its talk alone (the recipe's services are detached commands, which are
+running commands, and do). When the client ends its half, the broker sends the guest a finish and waits up to 30 s
+for the guest's half to finish, then resets and closes both. The service has the sandbox's network profile and
+grants, and nothing more: a hostile one reaches what `deny-all` allows, which is nothing, and whatever the agent
+uploaded, and may call the sandbox's grants (this sandbox has none).
 
 ## To come
 

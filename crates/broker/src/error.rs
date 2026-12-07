@@ -93,6 +93,7 @@ pub const CODES: &[&str] = &[
     "broker_clone_failed",
     "broker_conflict",
     "broker_disk_full",
+    "broker_held",
     "broker_internal",
     "broker_logs_gone",
     "broker_no_such_file",
@@ -123,6 +124,23 @@ impl BrokerError {
             reason: None,
             clone: None,
         }))
+    }
+    /// An operator's stop holds the sandbox: the agent may neither resume nor
+    /// delete it until the operator releases it.
+    pub fn held() -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "broker_held",
+            "an operator stopped this sandbox and holds it; it can be resumed once the operator releases it",
+        )
+    }
+    /// A create's `source.from` is a sandbox an operator holds.
+    pub fn source_held() -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "broker_held",
+            "the source sandbox was stopped by an operator, who holds it; it can be copied once the operator releases it",
+        )
     }
     pub fn bad(msg: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, "broker_bad_request", msg)

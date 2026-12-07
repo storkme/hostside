@@ -1,0 +1,442 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Install · hostside</title>
+<meta name="description" content="scripts/install.sh replaces the hand steps that were generalised from the one deployment that runs (a single Linux host under systemd, 2026-12-04). No">
+<link rel="canonical" href="https://hostside.dev/docs/install.html">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="hostside">
+<meta property="og:title" content="Install · hostside">
+<meta property="og:description" content="scripts/install.sh replaces the hand steps that were generalised from the one deployment that runs (a single Linux host under systemd, 2026-12-04). No">
+<meta name="twitter:card" content="summary">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="./docs.css">
+<script>document.documentElement.classList.add("js");</script>
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<header class="topbar">
+  <a class="wm" href="../index.html"><b>host</b><i>side</i></a>
+  <a class="crumb" href="./index.html">Docs</a>
+  <a class="out" href="https://github.com/storkme/hostside">GitHub</a>
+</header>
+<div class="nav-bar">
+  <button type="button" class="nav-toggle" aria-expanded="false" aria-controls="site-nav">Contents</button>
+</div>
+<div class="shell">
+  <nav class="sidebar" id="site-nav" aria-label="Documentation">
+<div class="nav-sec">
+<h2>Start</h2>
+<ul>
+<li><a href="./index.html">Overview</a></li>
+<li><a href="./install.html" aria-current="page">Install</a></li>
+<li><a href="./quickstart.html">Quickstart</a></li>
+<li><a href="./run-it.html">Run it</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Concepts</h2>
+<ul>
+<li><a href="./channels.html">Ways out</a></li>
+<li><a href="./capabilities.html">Capabilities</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Guides</h2>
+<ul>
+<li><a href="./recipes.html">Recipes</a></li>
+<li><a href="./config-cookbook.html">Config cookbook</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Operate</h2>
+<ul>
+<li><a href="./config-map.html">Config map</a></li>
+<li><a href="./runner.html">The runner</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Security</h2>
+<ul>
+<li><a href="./security.html">Security model</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Reference</h2>
+<ul>
+<li><a href="./spec.html">API specification</a></li>
+<li><a href="./cli.html">Command-line client</a></li>
+<li><a href="./cap.html">The capability gateway</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Internals</h2>
+<ul>
+<li><a href="./engine.html">Engine</a></li>
+<li><a href="./layout.html">Layout</a></li>
+</ul>
+</div>
+  </nav>
+  <main class="content" id="content">
+    <article class="doc">
+<aside class="alpha-note" role="note"><strong>Alpha docs.</strong> This is alpha software. These pages have not been thoroughly reviewed yet, and they will change. Read the <a href="./security.html#known-gaps">known gaps</a> before you rely on it, or <a href="https://github.com/storkme/hostside/issues/new/choose">send feedback</a>.</aside>
+<h1 id="install-from-a-checkout-to-a-running-host">Install: from a checkout to a running host</h1>
+<p><em><code>scripts/install.sh</code> replaces the hand steps that were generalised from
+the one deployment that runs (a single Linux host under systemd,
+2026-12-04). No person has run it on a fresh host yet. An agent ran it
+once, step by step through this page, on a fresh Ubuntu 24.04 VM (install,
+<code>--check</code>, enable, a sandbox, an upgrade, <code>--uninstall</code>, <code>--purge</code> and a
+fresh install); everything worked, and this page and the script carry the
+findings of that run. It also runs in <code>scripts/test_install.sh</code>, inside a
+throwaway Debian container, against a
+staging root (<code>--root</code>) and against a live <code>/</code> with a stub <code>systemctl</code> and
+fake built files, so its calls to systemctl are checked for their order
+and count, not against systemd; each <code>--dry-run</code> is checked against the
+real run right after it, and each summary names only what the run found,
+kept or made. A second review of the script's summaries, its <code>--purge</code> plan
+and its prompt, by another agent, is worked in below where it changed
+them.</em></p>
+<h2 id="1-the-short-path">1. The short path</h2>
+<p><strong>What you need.</strong> To build, README's <em>Requirements</em>: Docker; Rust stable
+with the musl target (<code>rustup target add x86_64-unknown-linux-musl</code>);
+<code>curl</code>, <code>sha256sum</code>, <code>sed</code>, <code>grep</code>, <code>tar</code>, <code>strip</code>, <code>taskset</code>, <code>git</code>; network
+to <code>s3.amazonaws.com</code>, <code>github.com</code> and the image's docker build; about
+9 GB in all. To run: Linux x86-64 with KVM (<code>/dev/kvm</code>) and cgroups v2,
+booted with systemd, <code>setpriv</code> for <code>--check</code>, and root. A guest's vsock
+needs nothing on the host: it is Firecracker's own device over a Unix
+socket in the guest's jail, and guests boot and run with <code>vhost_vsock</code>,
+<code>vsock</code> and <code>vhost</code> all unloaded. The script checks for neither of the
+first two, and neither does <code>--check</code>: the operator confirms them, one
+command each (a <code>c</code> first in <code>ls</code>'s mode is a character device; <code>stat</code>
+prints <code>cgroup2fs</code> for v2 alone, <code>tmpfs</code> for v1's layout or a hybrid one):</p>
+<pre tabindex="0"><code class="language-sh">ls -l /dev/kvm               <span class="hl-comment"># a character device: kvm is loaded (the jailer makes the jail's own node)</span>
+stat -fc %T /sys/fs/cgroup   <span class="hl-comment"># cgroup2fs: the runner refuses to start on anything else</span>
+</code></pre>
+<p>What the script does check, and names, is what it needs to run: root;
+systemd (<code>systemd-sysusers</code>, <code>systemd-tmpfiles</code>, and on a live <code>/</code>
+<code>systemctl</code> and <code>/run/systemd/system</code>); the built binaries in
+<code>target/release/</code>, the kernel and Firecracker in the cache,
+<code>image/out/sandbox-base.ext4</code> and the <code>deploy/</code> files; with <code>--check</code>,
+<code>setpriv</code>; with <code>--purge</code>, <code>userdel</code> and <code>groupdel</code>. A <code>--dry-run</code> needs
+neither root nor systemd: under it alone the script skips its checks of
+both (the rest hold), so a build host or a container without systemd can
+preview an install, an <code>--uninstall</code> or a <code>--purge</code>. It installs from the
+checkout's <code>target/release/</code>, <code>image/out/</code> and the kernel and Firecracker
+cache, so they are on the host: built there, or copied over as the
+reference did (it ran no cargo and no docker there).</p>
+<p><strong>Get the code, and build:</strong></p>
+<pre tabindex="0"><code class="language-sh">git clone https://github.com/storkme/hostside.git
+cd hostside
+image/fetch-kernel.sh            <span class="hl-comment"># the kernel and Firecracker into ~/.cache/sandbox-broker/ ($XDG_CACHE_HOME/sandbox-broker/ when set)</span>
+image/build.sh                   <span class="hl-comment"># image/out/sandbox-base.ext4 (builds the guest's agent too; needs git)</span>
+cargo build --release --locked   <span class="hl-comment"># the whole workspace, never with -p</span>
+</code></pre>
+<p><strong>Install:</strong> <code>sudo scripts/install.sh</code> (<code>--dry-run</code> prints each action and
+changes nothing): no config is written, nothing is enabled or started.</p>
+<p><strong>Write the configs</strong> (<a href="quickstart.html">quickstart.md</a>, the small files in
+<a href="https://github.com/storkme/hostside/blob/main/examples/">examples/</a>; <code>deploy/</code> has fuller ones), with the owners and
+modes the checks insist on:</p>
+<pre tabindex="0"><code class="language-text">/etc/sandbox-broker/config.toml   root:sandbox-broker 0640   the broker's
+/etc/sandbox-broker/runner.toml   root:root           0644   the runner's
+/etc/sb-cap/config.toml           root:sb-cap         0640   the gateway's, with it only
+/etc/sb-cap/keys/*                sb-cap:sb-cap       0400   its credentials, made by hand
+</code></pre>
+<p>With capabilities, <code>cap_service_uid</code> in runner.toml is <code>id -u sb-cap</code>: the
+user is given its uid at the first install, by <code>systemd-sysusers</code>. The
+runner's check also judges the jail's files, the kernel and the image, at
+the modes the script gives them; a bundle (<code>bundles</code> in runner.toml) is
+yours, exactly 0444 (docs/runner.md, <em>Config</em>).</p>
+<p><strong>A warning on a small disk.</strong> <code>deploy/runner.toml</code> sizes the guest disks
+as a whole for a state directory on a filesystem of its own, 110 GiB or
+larger: <code>limits.disks_max_bytes</code> (100 GiB) and <code>limits.state_reserve_bytes</code>
+(10 GiB). Where <code>/var/lib/sb-runner</code> sits on a smaller one, as on a 40 GB
+system disk, <code>sb-runner</code>'s check (the first of <code>--check</code>'s three) ends with
+a <code>warning:</code>, and the runner's log says the same at every start:
+<code>limits.disks_max_bytes (107374182400) and limits.state_reserve_bytes (10737418240) are 118111600640 bytes together, more than the state filesystem holds (N bytes): guests writing the disks they were admitted with can fill it; lower disks_max_bytes or give the state directory a larger filesystem</code>. It is a warning, not a refusal: the runner starts. It
+means the two limits cannot do their whole work there, since the disks are
+sparse and a guest may fill the one it was admitted with. The way out it
+names first is to lower <code>limits.disks_max_bytes</code> in runner.toml, to fit
+the filesystem; the detail is <a href="config-map.html">config-map.md</a>'s
+<code>disks_max_bytes</code> row.</p>
+<p><strong>The client users are yours</strong>: the script makes <code>sandbox-broker</code> and
+<code>sb-cap</code>, never a client. One per client that calls the broker, in the
+reference's form:</p>
+<pre tabindex="0"><code class="language-sh">sudo useradd --system --home-dir /var/lib/<span class="hl-punct">&lt;</span>client<span class="hl-punct">&gt;</span> --shell /usr/sbin/nologin <span class="hl-punct">&lt;</span>client<span class="hl-punct">&gt;</span>
+</code></pre>
+<p>A client's uid must be in the group named on its socket directory's line
+(below): the directory is setgid, the socket takes that group, and only a
+member connects (<a href="config-map.html">config-map.md</a>). The reference's client
+has a group of its own name, and its line names it. The broker's
+<code>--check-config</code> refuses a uid that is not a user, so the users come first.</p>
+<p><strong>Add your clients' socket directories</strong> to
+<code>/etc/tmpfiles.d/sandbox-broker-clients.conf</code>, which the script wrote once
+as a commented template it never replaces: one <code>d</code> line per client agent,
+with a group that client's uid is in.</p>
+<pre tabindex="0"><code class="language-text">d /run/sandbox-broker/&lt;agent&gt;   2750 sandbox-broker &lt;group&gt;  -
+</code></pre>
+<p><code>/etc/tmpfiles.d/sb-cap-callers.conf</code>, written once the same way, is for a
+host agent that calls the gateway itself (<code>[host_callers.&lt;name&gt;]</code> in its config).
+It takes two lines per agent: the parent directory, which nothing else
+makes (<code>deploy/sb-cap.tmpfiles.conf</code> makes <code>/run/sb-cap</code> alone), then the
+agent's, in the template's form:</p>
+<pre tabindex="0"><code class="language-text">d /run/sb-cap/agents          0755 root   root      -
+d /run/sb-cap/agents/&lt;agent&gt;  2750 sb-cap &lt;group&gt;   -
+</code></pre>
+<p>A client whose jails must not see the broker's other sockets masks
+<code>/run/sandbox-broker</code> and binds back its own directory: a drop-in on the
+client's unit.</p>
+<p><strong>Check, then start</strong> the units you use:</p>
+<pre tabindex="0"><code class="language-sh">sudo systemd-tmpfiles --create /etc/tmpfiles.d/sandbox-broker-clients.conf   <span class="hl-comment"># once the lines are in</span>
+sudo systemd-tmpfiles --create /etc/tmpfiles.d/sb-cap-callers.conf           <span class="hl-comment"># the same, with host callers of the gateway</span>
+sudo scripts/install.sh --check
+sudo systemctl enable --now sb-runner sandbox-broker     <span class="hl-comment"># with the gateway: sb-cap sb-runner sandbox-broker</span>
+</code></pre>
+<p><code>--check</code> (never with <code>--root</code>: the binaries judge paths and users against
+the live <code>/</code>) runs each program's <code>--check-config</code> as its own user: the
+runner's as root, the gateway's as <code>sb-cap</code> (skipped while
+<code>/etc/sb-cap/config.toml</code> is absent), the broker's as <code>sandbox-broker</code>.
+Each judges its own file, starts nothing and says one problem per line; a
+pass prints <code>sb-runner: … is valid</code>, <code>ok: N capabilities, N upstreams, N host agents</code> and <code>config OK: …: N agent(s), N runner(s)</code>. All three pass
+before anything starts. A first call, as the client user, is
+<a href="quickstart.html">quickstart.md</a> §1's.</p>
+<h2 id="2-what-the-script-does">2. What the script does</h2>
+<p>As root, from the checkout. Every file is root's. The project's own files
+(the binaries, the kernel, the image, the units, the sysusers snippet and
+the two project tmpfiles snippets) are replaced on every run, through a
+sibling temporary file and a rename, so a running service keeps its old
+file until it is restarted. The two operator tmpfiles files,
+<code>sandbox-broker-clients.conf</code> and <code>sb-cap-callers.conf</code>, are written once,
+if absent, as commented templates, and never replaced. A directory is made
+if it is absent, with the owner and the mode below; one that exists keeps
+its own.</p>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>path</th><th>owner:group</th><th>mode</th><th>from</th></tr></thead><tbody><tr><td><code>/etc/sysusers.d/sandbox-broker.conf</code></td><td>root:root</td><td>0644</td><td><code>deploy/sandbox-broker.sysusers.conf</code>, applied with <code>systemd-sysusers</code>: the users and groups <code>sandbox-broker</code> and <code>sb-cap</code>, uids allocated at the first run</td></tr><tr><td><code>/opt/sandbox-broker/</code>, <code>/opt/sb-runner/</code>, <code>/opt/sb-cap/</code></td><td>root:root</td><td>0755</td><td>directories</td></tr><tr><td><code>/opt/sandbox-broker/sandbox-broker</code></td><td>root:root</td><td>0755</td><td><code>target/release/sandbox-broker</code></td></tr><tr><td><code>/opt/sb-runner/sb-runner</code>, <code>/opt/sb-runner/sb-proxy</code>, <code>/opt/sb-runner/sb-cap-front</code></td><td>root:root</td><td>0755</td><td><code>target/release/</code></td></tr><tr><td><code>/opt/sb-runner/jailer</code>, <code>/opt/sb-runner/firecracker</code></td><td>root:root</td><td>0755</td><td>the cache's <code>jailer-v1.18.0-x86_64</code>, <code>firecracker-v1.18.0-x86_64</code></td></tr><tr><td><code>/opt/sb-cap/sb-cap</code></td><td>root:root</td><td>0755</td><td><code>target/release/sb-cap</code></td></tr><tr><td><code>/var/lib/sb-runner/</code></td><td>root:root</td><td>0700</td><td>directory</td></tr><tr><td><code>/var/lib/sb-runner/images/</code></td><td>root:root</td><td>0755</td><td>directory</td></tr><tr><td><code>/var/lib/sb-runner/images/vmlinux-6.18.62</code>, <code>/var/lib/sb-runner/images/sandbox-base.ext4</code></td><td>root:root</td><td>0444</td><td>the cache's kernel, <code>image/out/</code>; copied sparse</td></tr><tr><td><code>/etc/systemd/system/sandbox-broker.service</code>, <code>sb-runner.service</code>, <code>sb-cap.service</code></td><td>root:root</td><td>0644</td><td><code>deploy/</code>, as they are</td></tr><tr><td><code>/etc/tmpfiles.d/sandbox-broker.conf</code></td><td>root:root</td><td>0644</td><td><code>deploy/sandbox-broker.tmpfiles.conf</code>: <code>/run/sandbox-broker</code> alone</td></tr><tr><td><code>/etc/tmpfiles.d/sb-cap.conf</code></td><td>root:root</td><td>0644</td><td><code>deploy/sb-cap.tmpfiles.conf</code>: <code>/run/sb-cap</code> alone</td></tr><tr><td><code>/run/sandbox-broker</code></td><td>root:root</td><td>0755</td><td><code>systemd-tmpfiles --create</code> on the two above</td></tr><tr><td><code>/run/sb-cap</code></td><td>sb-cap:sb-cap</td><td>0755</td><td>the same</td></tr><tr><td><code>/etc/sandbox-broker/</code></td><td>root:sandbox-broker</td><td>0750</td><td>directory, for config.toml and runner.toml</td></tr><tr><td><code>/etc/sb-cap/</code>, <code>/etc/sb-cap/conf.d/</code></td><td>root:sb-cap</td><td>0750</td><td>directories</td></tr><tr><td><code>/etc/sb-cap/keys/</code></td><td>sb-cap:sb-cap</td><td>0700</td><td>directory</td></tr><tr><td><code>/etc/tmpfiles.d/sandbox-broker-clients.conf</code></td><td>root:root</td><td>0644</td><td>written once, if absent, as a commented template; never replaced</td></tr><tr><td><code>/etc/tmpfiles.d/sb-cap-callers.conf</code></td><td>root:root</td><td>0644</td><td>the same, for host callers of the gateway</td></tr></tbody></table></div>
+<p>A directory it has to make (<code>/etc/sysusers.d</code>, <code>/etc/systemd/system</code>,
+<code>/etc/tmpfiles.d</code>, <code>/opt</code>, <code>/var/lib</code>, …) is 0755 root:root whatever the
+umask; then <code>systemctl daemon-reload</code>.</p>
+<p>It never touches: a config file, a key or a fragment (<code>--check</code> is the
+only thing it runs on them); an existing directory's owner or mode;
+<code>/var/lib/sandbox-broker</code> and <code>/var/lib/sb-cap</code>, which the units'
+<code>StateDirectory=</code> makes, 0700, at the first start; everything in
+<code>/var/lib/sb-runner</code> but the two files it replaces there,
+<code>images/vmlinux-6.18.62</code> and <code>images/sandbox-base.ext4</code>: <code>vms/</code>, <code>jail/</code>,
+and any other file in <code>images/</code>, a bundle's (<code>bundles</code> in runner.toml);
+<code>/run/sb-runner</code> (the runner unit's <code>RuntimeDirectory=</code>); the two operator
+tmpfiles files once they exist; a unit's drop-in directory; a client's user
+or group. It enables, starts, stops and restarts nothing.</p>
+<p><code>--root DIR</code> stages all of it under <code>DIR</code> as if <code>/</code>: paths are prefixed,
+users and groups are read from <code>DIR/etc/passwd</code> and <code>DIR/etc/group</code>,
+<code>systemd-sysusers</code> and <code>systemd-tmpfiles</code> get <code>--root</code>, and
+<code>--uninstall --purge</code> gives <code>userdel</code> and <code>groupdel</code> <code>--prefix</code> (the same
+<code>DIR</code>, made absolute); <code>systemctl</code> is not run. Every path its summaries name
+is the staged one, under <code>DIR</code>; the commands in them are the host's, to be
+run once <code>DIR</code> is its <code>/</code> (<code>sudo systemd-tmpfiles --create /etc/tmpfiles.d/sandbox-broker-clients.conf</code>, never a path under <code>DIR</code>),
+and one line says so. <code>--cache DIR</code> names another
+kernel and Firecracker cache. Without it the script takes
+<code>$XDG_CACHE_HOME/sandbox-broker/</code> when <code>XDG_CACHE_HOME</code> is set in its own
+environment, else the <code>.cache/sandbox-broker/</code> of <code>SUDO_USER</code>'s home (the
+user under whose <code>sudo</code> it runs), else of <code>$HOME</code> (<code>/root/</code> in a root
+shell). <code>sudo</code>'s <code>env_reset</code> drops <code>XDG_CACHE_HOME</code> as a rule, so a fetch
+made with <code>XDG_CACHE_HOME</code> set is found only through <code>--cache</code>; the
+script's error names the directory it looked in.</p>
+<h2 id="3-upgrading">3. Upgrading</h2>
+<p>Build again (§1's three commands) and run <code>sudo scripts/install.sh</code> once
+more. <code>image/fetch-kernel.sh</code> fetches nothing while the cache holds the
+kernel and Firecracker: it downloads only what is missing or fails its
+check. <code>image/build.sh</code> can be skipped only while <code>image/</code> and the guest
+agent's and its two helpers' sources (<code>crates/agent</code>: <code>sb-agent</code>,
+<code>git-remote-cap</code>, <code>sb-cap-relay</code>) are as they were when
+<code>image/out/sandbox-base.ext4</code> was built, for it compiles the three into
+the image: an image kept across a change to them is installed as it is,
+and every new guest runs the old agent, or, if the agent now speaks
+another protocol version, is ended at its boot (docs/engine.md, <em>The
+version</em>). The runner logs the image's stamp (<code>build=…</code>) at each guest's
+ready, so the journal says which image ran. Replaced: the binaries, the kernel,
+the image, the units, the sysusers snippet and the two project tmpfiles
+snippets; <code>daemon-reload</code> is done. Kept: every config, key and fragment,
+the two operator tmpfiles files, the state directories and their
+contents, the users and the uids they were given. Nothing is restarted:
+a running service keeps its old binary until <code>sudo systemctl restart</code>
+names it, a stopped one starts at the same command, and a restart of
+<code>sb-runner</code> ends every guest (<code>KillMode=control-group</code>); run <code>--check</code>
+first. A unit is replaced as <code>deploy/</code> has it, so an edit
+made in <code>/etc/systemd/system/&lt;unit&gt;.service</code> is lost at the next install:
+change one by a drop-in, <code>sudo systemctl edit &lt;unit&gt;</code>, which the script
+never touches. Rolling back is the earlier build, installed the same way.</p>
+<p><strong>The summary of such a run.</strong> The script knows it by what is there before
+it starts: a unit, a binary, the kernel or the image, a snippet, or a
+config file. It then ends with this summary instead of the first
+install's, under one of three headings. <code>Upgraded an existing install (found: &lt;the first of those&gt;)</code> when a unit was there. <code>Installed over a kept configuration (found: …)</code> when none was but a config file was: after an
+<code>--uninstall</code>, which leaves the kernel, the image, the configs and the
+operator tmpfiles files, or over configs written by hand before a first
+install. <code>Installed over files left from an earlier install (found: …)</code>
+when neither was but a project file was: the kernel and the image that an
+<code>--uninstall</code> kept before any config was written, or a binary or a snippet
+left over. No configuration is kept then, so the first install's <em>Write
+your configs</em> step follows. Under the last two headings it is no upgrade:
+the units are new to systemd and none is enabled. The lines under the
+three headings are the same:</p>
+<ul>
+<li><code>Replaced:</code> the groups of files that were there (the seven binaries, the
+kernel file, the guest image, the three units, the sysusers snippet and
+the two program tmpfiles files), each for itself; after an <code>--uninstall</code>,
+<code>Replaced: the kernel file and the guest image.</code> and <code>Installed anew (absent before):</code> the rest. Over configs alone, <code>Replaced: nothing, as none of the project's files was there; all of them are installed anew.</code></li>
+<li><code>Kept, untouched:</code>, a list of what was there: everything under the config
+directories that exist (<code>configs, fragments, keys</code>), the operator tmpfiles
+files that exist (<code>yours, never replaced</code>), and everything under each state
+directory that exists, but the kernel file and the guest image under
+<code>/var/lib/sb-runner</code>.</li>
+<li><code>Created now:</code>, a list of what the run made that is not the project's
+own: an operator tmpfiles file that was absent (<code>a commented template, never to be replaced</code>), a config directory that was absent (empty: no
+config file is written). Both lists name a path only as it is: nothing
+under <code>Kept</code> was absent, nothing under <code>Created now</code> was there.</li>
+<li><code>The script enables, starts and restarts nothing.</code>, then <code>systemctl daemon-reload was run (N of the 3 units changed)</code>; with <code>--root DIR</code> the
+line says <code>daemon-reload</code> is left to the host.</li>
+<li><code>Next:</code> <code>--check</code> (<code>Validate the configs against the new binaries</code>),
+preceded by the first install's <em>Write your configs</em> step when no config
+file exists (a re-run before they are written, which the third heading
+always is). Then the step that fits
+the units, which nothing has enabled or restarted yet. The script asks
+<code>systemctl is-enabled</code> for the three units on a live <code>/</code>, and reads their
+links in <code>DIR/etc/systemd/system/multi-user.target.wants/</code> under
+<code>--root DIR</code> (each unit is <code>WantedBy=multi-user.target</code>). For the enabled
+ones, <code>sudo systemctl restart &lt;units&gt;</code>: a stopped one starts, and a
+restart of <code>sb-runner</code> ends every guest. For the others, <code>sudo systemctl enable --now &lt;units&gt;</code>, in the first install's two forms when the gateway
+is among them: <code>Not enabled: sb-cap. …</code> when some are enabled, <code>None of the three units is enabled. …</code> after an <code>--uninstall</code>, which disabled
+them. (Without <code>systemctl</code> to ask, as on the live <code>/</code> of a host without
+systemd, where only a <code>--dry-run</code> runs, it prints both forms of each.)</li>
+</ul>
+<h2 id="4-uninstalling">4. Uninstalling</h2>
+<pre tabindex="0"><code class="language-sh">sudo scripts/install.sh --uninstall [--purge [--yes]] [--verbose] [--root DIR] [--dry-run]
+</code></pre>
+<p><code>--uninstall</code> stops and disables <code>sandbox-broker</code>, <code>sb-cap</code>, then
+<code>sb-runner</code>: stopping <code>sb-runner</code> ends every guest, since its unit kills
+the whole control group (<code>KillMode=control-group</code>), the guests' proxies
+with it. It then removes the seven binaries, the <code>/opt</code> directories once
+empty, the three units, <code>/etc/tmpfiles.d/sandbox-broker.conf</code>,
+<code>/etc/tmpfiles.d/sb-cap.conf</code> and the sysusers snippet, and reloads
+systemd. It keeps <code>/etc/sandbox-broker</code> and <code>/etc/sb-cap</code> (configs,
+fragments, keys), the two operator tmpfiles files, <code>/var/lib/sb-runner</code>
+(the kernel, the image, every guest's disk and record),
+<code>/var/lib/sandbox-broker</code>, <code>/var/lib/sb-cap</code>, the two <code>/run</code> directories
+the tmpfiles snippets make (<code>sandbox-broker</code>, <code>sb-cap</code>), and the users and
+groups <code>sandbox-broker</code> and <code>sb-cap</code>; it lists them under <code>Kept (re-run with --uninstall --purge to remove)</code>. <code>/etc/sysusers.d</code>, which the install
+made if the host had none (a fresh Ubuntu cloud image has none), stays.
+<code>/run/sb-runner</code> is in no list: it is the runner unit's <code>RuntimeDirectory=</code>,
+which systemd removes when the unit stops, so the script neither keeps
+nor deletes it, and says so in one line, the same in <code>--dry-run</code>,
+<code>--uninstall</code> and <code>--purge</code> while <code>sb-runner.service</code> is there to stop
+(after an <code>--uninstall</code> it is gone, so a <code>--purge</code> after that does not say
+it again). What was already absent is one line, <code>N paths were already absent (--verbose lists them).</code>, with <code>N units</code>, <code>N users</code> and
+<code>N groups</code> added when there were any; <code>--verbose</code> prints the list instead,
+under <code>Not found (already absent):</code>. <code>--verbose</code> is <code>--uninstall</code>'s alone:
+with an install or <code>--check</code> the script exits 2. <code>--dry-run</code> prints the
+lists the real run prints right after it on the same state (<code>Kept (…)</code>
+with its <code>(not empty)</code> entries, the <code>--purge</code> plan, <code>Kept (not empty):</code>):
+it removes nothing, so it judges each directory by what would be left in
+it once the managed files are gone.</p>
+<p><code>--purge</code> also deletes everything in that list and the two users with
+their groups (<code>userdel</code>, <code>groupdel</code>), and the <code>/opt</code> directories and
+<code>/etc/sysusers.d</code> themselves once nothing but what it deletes is in them:
+a directory with anything else in it (another package's snippet, an
+operator's file) stays, listed under <code>Kept (not empty):</code>. It prints the
+whole list first (<code>The following will be permanently deleted:</code>): what
+will be deleted, so such a directory is not in it, as <code>(if empty)</code>, and
+when nothing is left to delete the list is not printed and nothing is
+asked (an empty stdin is no refusal then). It stops or deletes
+nothing until <code>yes</code> is typed, exactly. The prompt is written to a
+<code>/dev/tty</code> the script can open, and the answer read from it; without one
+(no controlling terminal: <code>cron</code>, a unit, <code>ssh</code> without a tty, a container
+without <code>-t</code>) the prompt goes to stderr and the answer is read from stdin,
+so <code>echo yes | sudo scripts/install.sh --uninstall --purge</code> answers it
+there (from a terminal the answer is typed at the prompt, whatever stdin
+holds) and an empty stdin aborts (<code>Aborted; nothing was deleted.</code>, exit
+1), on a line of its own: the prompt's line is ended once the answer is
+read, also at a terminal (Ctrl-D there echoes nothing, so the script ends
+that line itself). Nothing is asked when
+the list is empty or with <code>--dry-run</code>; <code>--yes</code> skips the prompt. A symlink
+is removed as a link only, its target kept; a deletion that fails is
+reported (<code>Failed to remove:</code>, on stderr), the rest still done and the
+exit nonzero, so a re-run finishes. A client's user and group are never
+touched.</p>
+<h2 id="5-what-this-page-does-not-cover">5. What this page does not cover</h2>
+<ul>
+<li>TLS: none of the three listens on TCP; the gateway's own TLS to its upstreams, and <code>ca_file</code>, are docs/cap.md's.</li>
+<li>The gateway's credentials: how a key or a token is made (docs/cap.md); here only the files' modes.</li>
+<li>Sizing: <code>MemoryMax=</code> and <code>mem_budget_mib</code> (docs/config-map.md, <em>Capacity</em>); the guest disks and the state filesystem's size (§1's warning; config-map.md's <code>disks_max_bytes</code> row). The reference's values differ from <code>deploy/</code>'s. Backups: no source says what to keep.</li>
+<li>The control socket, bundles, tools, <code>conf.d</code> fragments, metrics scraping, a host firewall; a client's own unit and the drop-in that hides the other agents' sockets.</li>
+<li>Enabling cgroups v2; who may open <code>/dev/kvm</code>; which glibc the host needs for the dynamic broker (not stated).</li>
+<li><code>SystemCallFilter=</code> and <code>MemoryDenyWriteExecute=</code> on the runner's unit: left for a live trial (deploy/sb-runner.service; docs/runner.md).</li>
+</ul>
+      <nav class="pager" aria-label="Adjacent pages">
+        <a class="prev" href="./index.html"><span>Previous</span><strong>← Overview</strong></a>
+        <a class="next" href="./quickstart.html"><span>Next</span><strong>Quickstart →</strong></a>
+      </nav>
+      <footer class="doc-foot">
+        Source: <a href="https://github.com/storkme/hostside/blob/main/docs/install.md">docs/install.md</a>
+      </footer>
+    </article>
+  </main>
+  <aside class="toc" aria-label="On this page">
+<h2>On this page</h2>
+<ul>
+<li class="toc-2"><a href="#1-the-short-path">1. The short path</a></li>
+<li class="toc-2"><a href="#2-what-the-script-does">2. What the script does</a></li>
+<li class="toc-2"><a href="#3-upgrading">3. Upgrading</a></li>
+<li class="toc-2"><a href="#4-uninstalling">4. Uninstalling</a></li>
+<li class="toc-2"><a href="#5-what-this-page-does-not-cover">5. What this page does not cover</a></li>
+</ul>
+</aside>
+</div>
+<script>
+(function () {
+  var btn = document.querySelector(".nav-toggle");
+  var nav = document.getElementById("site-nav");
+  if (btn && nav) {
+    btn.addEventListener("click", function () {
+      var open = nav.classList.toggle("open");
+      btn.setAttribute("aria-expanded", open ? "true" : "false");
+    });
+    document.addEventListener("keydown", function (e) {
+      if (e.key === "Escape" && nav.classList.contains("open")) {
+        nav.classList.remove("open");
+        btn.setAttribute("aria-expanded", "false");
+        btn.focus();
+      }
+    });
+  }
+  var tocLinks = [].slice.call(document.querySelectorAll(".toc a[href^='#']"));
+  if (!tocLinks.length) return;
+  var targets = tocLinks.map(function (a) {
+    return { link: a, el: document.getElementById(a.getAttribute("href").slice(1)) };
+  }).filter(function (t) { return t.el; });
+  if (!targets.length) return;
+  function mark(active) {
+    targets.forEach(function (t) {
+      var on = t === active;
+      t.link.classList.toggle("active", on);
+      if (on) t.link.setAttribute("aria-current", "location");
+      else t.link.removeAttribute("aria-current");
+    });
+  }
+  function pick() {
+    var top = 96;
+    var cur = targets[0];
+    for (var i = 0; i < targets.length; i++) {
+      if (targets[i].el.getBoundingClientRect().top <= top) cur = targets[i];
+      else break;
+    }
+    mark(cur);
+  }
+  var ticking = false;
+  addEventListener("scroll", function () {
+    if (ticking) return;
+    ticking = true;
+    requestAnimationFrame(function () { ticking = false; pick(); });
+  }, { passive: true });
+  pick();
+})();
+</script>
+</body>
+</html>

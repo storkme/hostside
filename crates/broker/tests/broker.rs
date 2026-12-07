@@ -15,15 +15,19 @@ fn lines(r: &Resp) -> Vec<Value> {
 }
 
 /// The sandbox object of a running guest: the agent's `pong` fields included.
-const RUNNING_KEYS: [&str; 16] = [
+/// The sizes are there under both their names (`_mib` since 2026-12-06, `_mb`
+/// the old one).
+const RUNNING_KEYS: [&str; 18] = [
     "created_at",
     "cwd",
     "disk_mb",
+    "disk_mib",
     "disk_used_bytes",
     "expires_at",
     "last_used_at",
     "mem_available_bytes",
     "mem_mb",
+    "mem_mib",
     "name",
     "persistent",
     "profile",
@@ -35,14 +39,16 @@ const RUNNING_KEYS: [&str; 16] = [
 ];
 
 /// The sandbox object of a stopped or gone one.
-const KEYS: [&str; 14] = [
+const KEYS: [&str; 16] = [
     "created_at",
     "cwd",
     "disk_mb",
+    "disk_mib",
     "disk_used_bytes",
     "expires_at",
     "last_used_at",
     "mem_mb",
+    "mem_mib",
     "name",
     "persistent",
     "profile",
@@ -72,7 +78,9 @@ async fn create_clamps_forces_and_names_from_the_row() {
         (o["profile"].as_str(), o["vcpus"].as_i64(), o["cwd"].as_str()),
         (Some("deps-npm"), Some(2), Some("/work/sandbox"))
     );
-    assert_eq!((o["mem_mb"].as_i64(), o["disk_mb"].as_i64()), (Some(1024), Some(2048)));
+    // The defaults: 512 MiB of memory since 2026-12-06, under both names.
+    assert_eq!((o["mem_mb"].as_i64(), o["disk_mb"].as_i64()), (Some(512), Some(2048)));
+    assert_eq!((o["mem_mib"].as_i64(), o["disk_mib"].as_i64()), (Some(512), Some(2048)));
     assert_eq!(o["disk_used_bytes"], 183500800, "the runner's figure");
     assert_eq!(o["work_free_bytes"].as_i64().unwrap() + 183500800, 2048 << 20);
     assert_eq!(o["mem_available_bytes"], 812851200);
@@ -94,10 +102,11 @@ async fn create_clamps_forces_and_names_from_the_row() {
 
     let sent = &h.reqs_to("POST", "/v1/vms")[0];
     let b = sent.json();
+    // No size asked for: the runner gets the defaults (512 MiB of memory since 2026-12-06).
     assert_eq!(
         b,
         json!({
-            "id": format!("v-{tag}-1"), "vcpus": 2, "mem_mib": 1024,
+            "id": format!("v-{tag}-1"), "vcpus": 2, "mem_mib": 512,
             "disk": {"new_mib": 2048}, "names": ["registry.npmjs.org"], "any_name": false,
             "deadline_ms": b["deadline_ms"].as_i64().unwrap(),
         })
@@ -348,8 +357,12 @@ async fn commands_stream_in_the_brokers_lines() {
         )
         .await;
     assert_eq!(
-        (r.status, r.headers["content-type"].to_str().unwrap()),
-        (200, "application/x-ndjson")
+        (
+            r.status,
+            r.headers["content-type"].to_str().unwrap(),
+            r.headers["broker-command-id"].to_str().unwrap(),
+        ),
+        (200, "application/x-ndjson", "c-1")
     );
     assert_eq!(
         lines(&r),
@@ -484,6 +497,7 @@ async fn detached_commands_status_logs_kill_and_notice() {
     );
     let id = o["id"].as_str().unwrap().to_string();
     assert_eq!(id, "c-1");
+    assert_eq!(r.headers["broker-command-id"].to_str().unwrap(), id);
     let r = h.call("assistant", "GET", "/v1/notices?wait=5", None).await;
     let n = &r.json()["notices"][0];
     assert_eq!(
@@ -1221,7 +1235,8 @@ async fn a_stopped_persistent_sandbox_shows_its_kept_workspace() {
     assert_eq!(h.status_of(&name), "stopped", "persistent: kept");
     let vm = h.vm_id(&name);
     assert_eq!(h.fake.lock().unwrap().vms[&vm].state, "stopped", "its workspace stays on the runner");
-    // The guest's disk is grown at a resume with `disk_mb`.
+    // The guest's disk is grown at a resume with `disk_mb`; its memory is the create's (512 MiB,
+    // the default since 2026-12-06).
     let r = h
         .call(
             "chatbot-a",
@@ -1234,7 +1249,7 @@ async fn a_stopped_persistent_sandbox_shows_its_kept_workspace() {
     let disk = h.reqs_to("POST", "/disk")[0].json();
     assert_eq!(disk, json!({"new_mib": 4096}));
     let start = h.reqs_to("POST", "/start")[0].json();
-    assert_eq!((start["vcpus"].as_i64(), start["mem_mib"].as_i64(), start["names"].clone()), (Some(1), Some(1024), json!(["github.com"])));
+    assert_eq!((start["vcpus"].as_i64(), start["mem_mib"].as_i64(), start["names"].clone()), (Some(1), Some(512), json!(["github.com"])));
     assert_eq!(r.json()["disk_mb"], 4096);
     assert_eq!(r.json()["disk_used_bytes"], 183500800);
     // Grow only; over the cap is a quota.
@@ -1842,6 +1857,7 @@ async fn status_has_the_stable_keys() {
         keys(&s),
         [
             "agent",
+            "budget",
             "cap_group",
             "caps",
             "default_grant_set",
@@ -1871,9 +1887,11 @@ async fn status_has_the_stable_keys() {
             "cpu_ms_month",
             "cpu_ms_month_pool",
             "disk_mb_max",
+            "disk_mib_max",
             "extend_max_ms",
             "max_persistent",
             "mem_mb_max",
+            "mem_mib_max",
             "persistent_allowed",
             "running",
             "stream_byte_cap",
@@ -1894,6 +1912,14 @@ async fn status_has_the_stable_keys() {
         ),
         (Some("tighten-only"), Value::Null, Value::Null, Some(1024), Some(4096), Some(5))
     );
+    // `budget` is `cap_group` beside (2026-12-06), and each cap size is under both its names.
+    assert_eq!(s["budget"], s["cap_group"], "{}", s["cap_group"]);
+    assert_eq!(s["cap_group"], "assistant");
+    for (old, new) in [("mem_mb_max", "mem_mib_max"), ("disk_mb_max", "disk_mib_max")] {
+        assert_eq!(s["caps"][new], s["caps"][old], "{new}");
+    }
+    let b = h.call("chatbot-b", "GET", "/v1/status", None).await.json();
+    assert_eq!((b["cap_group"].as_str(), b["budget"].as_str()), (Some("bot"), Some("bot")));
     assert_eq!(
         (s["usage"]["disk_bytes"].as_i64(), s["usage"]["workspaces"].as_i64()),
         (Some((2 * 2048) << 20), Some(2)),
@@ -2168,7 +2194,7 @@ async fn a_list_asks_every_runner_its_rows_are_on() {
     let sock2 = sock2.to_str().unwrap().to_string();
     let h = start_with(move |s| {
         s.replace("\n[limits]\n", &format!("\n[runners.second]\nsocket = \"{sock2}\"\n\n[limits]\n"))
-            .replace("[agents.assistant]\ncap_group = \"assistant\"\n", "[agents.assistant]\ncap_group = \"assistant\"\nrunner = \"host1\"\n")
+            .replace("[agents.assistant]\nbudget = \"assistant\"\n", "[agents.assistant]\nbudget = \"assistant\"\nrunner = \"host1\"\n")
     })
     .await;
     let here = h.create("assistant", json!({})).await;
@@ -2484,7 +2510,7 @@ async fn daemon_entrypoint_and_bundle_forwarded_on_create_and_resume() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn resumes_at_once_never_pass_the_running_cap() {
     let h = start_with(|s| {
-        s.replace("[cap_groups.assistant]\nmax_running = 3", "[cap_groups.assistant]\nmax_running = 1")
+        s.replace("[budgets.assistant]\nmax_running = 3", "[budgets.assistant]\nmax_running = 1")
     })
     .await;
     let mut names = vec![];
@@ -2543,4 +2569,93 @@ async fn a_profile_change_the_runner_fails_stops_the_guest() {
     assert_eq!(h.sql::<String>(&format!("SELECT profile FROM sandboxes WHERE name = '{name}'")), "deny-all");
     let n = h.notices("chatbot-a").await;
     assert!(n.iter().any(|n| n["type"] == "stopped" && n["sandbox"] == name.as_str()), "{n:?}");
+}
+
+/// Every successful `POST …/commands` answer carries `Broker-Command-Id` matching the id in
+/// `GET …/commands` (attached, detached, spawn failure, and plain exec); refusals and other
+/// endpoints do not.
+#[tokio::test]
+async fn command_responses_carry_broker_command_id() {
+    let h = start().await;
+    let name = h.create("assistant", json!({})).await;
+
+    // Attached command: header equals the id in GET …/commands (and GET …/commands/{id} / logs).
+    let r = h
+        .call("assistant", "POST", &sb(&name, "/commands"), Some(json!({"command": "echo", "args": ["hi"]})))
+        .await;
+    assert_eq!(r.status, 200);
+    let attached_id = r.headers["broker-command-id"].to_str().unwrap().to_string();
+    assert!(attached_id.starts_with("c-"), "{attached_id}");
+
+    // Detached command: header equals the body id and the list id.
+    let r = h
+        .call(
+            "assistant",
+            "POST",
+            &sb(&name, "/commands"),
+            Some(json!({"command": "sleep", "args": ["1"], "detach": true})),
+        )
+        .await;
+    assert_eq!(r.status, 200);
+    let detached_id = r.headers["broker-command-id"].to_str().unwrap().to_string();
+    assert_eq!(r.json()["id"].as_str(), Some(detached_id.as_str()));
+
+    // Spawn failures (attached and detached): still 200 and recorded in the table under their id.
+    h.fake.lock().unwrap().fail_spawn = true;
+    let r = h
+        .call("assistant", "POST", &sb(&name, "/commands"), Some(json!({"command": "missing"})))
+        .await;
+    assert_eq!(r.status, 200);
+    let spawn_att = r.headers["broker-command-id"].to_str().unwrap().to_string();
+    h.fake.lock().unwrap().fail_spawn = true;
+    let r = h
+        .call(
+            "assistant",
+            "POST",
+            &sb(&name, "/commands"),
+            Some(json!({"command": "missing", "detach": true})),
+        )
+        .await;
+    assert_eq!(r.status, 200);
+    let spawn_det = r.headers["broker-command-id"].to_str().unwrap().to_string();
+    assert_eq!(r.json()["id"].as_str(), Some(spawn_det.as_str()));
+
+    // Refused POST …/commands: no Broker-Command-Id header.
+    let r = h
+        .call("assistant", "POST", &sb(&name, "/commands"), Some(json!({"command": "x", "wait": true})))
+        .await;
+    assert_eq!(r.code(), "broker_refused");
+    assert!(!r.headers.contains_key("broker-command-id"), "{:?}", r.headers);
+
+    // GET …/commands lists the exact ids (newest first) and does not itself carry the header.
+    let list = h.call("assistant", "GET", &sb(&name, "/commands"), None).await;
+    assert_eq!(list.status, 200);
+    assert!(!list.headers.contains_key("broker-command-id"), "{:?}", list.headers);
+    let ids: Vec<String> = list.json()["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(ids, vec![spawn_det, spawn_att, detached_id.clone(), attached_id.clone()]);
+
+    // The attached id works on GET …/commands/{id}, logs, and kill.
+    let one = h.call("assistant", "GET", &sb(&name, &format!("/commands/{attached_id}")), None).await;
+    assert_eq!((one.status, one.json()["id"].as_str()), (200, Some(attached_id.as_str())));
+    let log = h.call("assistant", "GET", &sb(&name, &format!("/commands/{attached_id}/logs")), None).await;
+    assert_eq!(log.status, 200);
+    assert!(!log.headers.contains_key("broker-command-id"), "{:?}", log.headers);
+    let kill = h.call("assistant", "POST", &sb(&name, &format!("/commands/{detached_id}/kill")), None).await;
+    assert_eq!(kill.status, 204);
+
+    // Plain exec (guest workspace not `rw`): header still names the command in the table.
+    h.fake.lock().unwrap().work = "ro".into();
+    let ro = h.create("assistant", json!({})).await;
+    let r = h
+        .call("assistant", "POST", &sb(&ro, "/commands"), Some(json!({"command": "true"})))
+        .await;
+    assert_eq!(r.status, 200);
+    let plain_id = r.headers["broker-command-id"].to_str().unwrap().to_string();
+    let ro_list = h.call("assistant", "GET", &sb(&ro, "/commands"), None).await.json();
+    assert_eq!(ro_list["commands"][0]["id"].as_str(), Some(plain_id.as_str()));
 }

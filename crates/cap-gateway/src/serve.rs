@@ -337,7 +337,7 @@ impl Gateway {
         for (name, held) in holds {
             let Some(entry) = self.menu.get(name) else { continue };
             let mut cap = json!({
-                "kind": entry.kind(),
+                "kind": entry.kind().name(),
                 "description": entry.description(),
                 "call": format!("/call/{name}"),
                 "limits": held.grant.limits,

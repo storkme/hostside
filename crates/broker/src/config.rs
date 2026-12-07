@@ -2,6 +2,18 @@
 //! the spec's numbers as defaults. A key the broker no longer knows (Vercel's
 //! `vercel_api`, `token_file`, `project_id`, `region`, `egress_proxy`: all gone
 //! since the broker moved onto the runner) is refused, so an old config fails loudly at `--check-config`.
+//!
+//! The renames of 2026-12-06 are the exception (`OLD_NAMES`): an old key
+//! name is still taken, and said once by `--check-config` and in the log at
+//! every start ([`Config::old_name_lines`]). A key given under both its names
+//! is refused.
+//!
+//! A named scope (2026-12-06) is a grant's `scope` written once, by name:
+//! `[agents.<a>.scopes.<name>]` is a table of the shape an inline scope takes
+//! (the broker reads no key of it, as ever), and a grant's `scope = "<name>"`
+//! is replaced by that table when the config is loaded
+//! ([`Config::resolve_scopes`]), so everything past the config sees exactly
+//! what it would had the table been written on the grant.
 
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,8 +42,15 @@ pub struct Config {
     /// config has one. Without `[control]` the broker is exactly what it was.
     #[serde(default)]
     pub control: Option<Control>,
-    pub cap_groups: BTreeMap<String, CapGroup>,
+    /// The budgets, by name: the caps every agent whose `budget` names one
+    /// shares. `[cap_groups.<name>]` is the table's old name.
+    #[serde(default, alias = "cap_groups")]
+    pub budgets: BTreeMap<String, Budget>,
     pub agents: BTreeMap<String, AgentCfg>,
+    /// The old key names the file used, each once. Nothing of the config's
+    /// own: what `--check-config` and the start say.
+    #[serde(skip)]
+    pub old_names: Vec<OldName>,
 }
 
 /// A runner: its API on a Unix socket (HTTP/1.1, docs/runner.md), which
@@ -124,19 +143,32 @@ impl Default for Limits {
     }
 }
 
-/// The spec's hard ceiling on vCPUs per sandbox; a cap group may set less.
+/// The spec's hard ceiling on vCPUs per sandbox; a budget may set less.
 pub const MAX_VCPUS: i64 = 2;
 
-/// Caps shared by every agent in the group. `None` means not capped.
+/// A budget: caps shared by every agent whose `budget` names it. `None`
+/// means not capped.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct CapGroup {
+pub struct Budget {
     pub max_running: Option<i64>,
     #[serde(default = "max_vcpus")]
     pub max_vcpus: i64,
     pub cpu_ms_month: Option<i64>,
     /// Per UTC day.
     pub cpu_ms_day: Option<i64>,
+}
+
+impl Budget {
+    /// What an agent with no `budget` has: a budget of its own that sets no
+    /// cap, so it shares none with any other agent (2026-12-06). The same as
+    /// a `[budgets.<name>]` with nothing in it.
+    pub const NONE: Budget = Budget {
+        max_running: None,
+        max_vcpus: MAX_VCPUS,
+        cpu_ms_month: None,
+        cpu_ms_day: None,
+    };
 }
 
 fn max_vcpus() -> i64 {
@@ -200,41 +232,53 @@ impl Default for AuditCfg {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentCfg {
-    pub cap_group: String,
+    /// The `[budgets.<name>]` whose caps this agent shares. `None` (since
+    /// 2026-12-06): it has none, so shares no cap with any other agent
+    /// ([`Budget::NONE`]). `cap_group` is the key's old name.
+    #[serde(default, alias = "cap_group")]
+    pub budget: Option<String>,
     pub listen: Listen,
     /// The runner this agent's sandboxes run on (docs/runner.md). G-10: the
     /// agent's setting, never the request's. Optional while one runner is
     /// configured.
     pub runner: Option<String>,
-    #[serde(default)]
-    pub switch: Switch,
+    /// Which network-profile and grant changes this agent may make. The
+    /// values are as they were; `switch` is the key's old name.
+    #[serde(default, alias = "switch")]
+    pub widen: Widen,
     #[serde(default)]
     pub persistent_allowed: bool,
     #[serde(default)]
     pub max_persistent: i64,
+    /// A session's whole lifetime, extends included. 30 min when absent
+    /// (2026-12-06).
+    #[serde(default = "default_timeout_max_ms")]
     pub timeout_max_ms: u64,
     /// The create timeout when `timeout_ms` is omitted; `None` keeps
     /// `timeout_max_ms.min(300_000)`.
     #[serde(default)]
     pub timeout_default_ms: Option<u64>,
+    /// One extend's most. 10 min when absent (2026-12-06).
+    #[serde(default = "default_extend_max_ms")]
     pub extend_max_ms: u64,
     /// The most memory a sandbox of this agent may have, in MiB, and what a
     /// create gets when it asks for none. A `mem_mb` over the cap is
-    /// `broker_quota` (`cap: "mem"`).
-    #[serde(default = "default_mem_max")]
-    pub mem_mb_max: i64,
-    #[serde(default = "default_mem_default")]
-    pub mem_mb_default: i64,
+    /// `broker_quota` (`cap: "mem"`). `_mb` is each key's old name.
+    #[serde(default = "default_mem_max", alias = "mem_mb_max")]
+    pub mem_mib_max: i64,
+    #[serde(default = "default_mem_default", alias = "mem_mb_default")]
+    pub mem_mib_default: i64,
     /// The most workspace a sandbox of this agent may hold, in MiB, and what
     /// a create gets when it asks for none. A `disk_mb` over the cap is
     /// `broker_quota` (`cap: "disk"`).
-    #[serde(default = "default_disk_max")]
-    pub disk_mb_max: i64,
-    #[serde(default = "default_disk_default")]
-    pub disk_mb_default: i64,
+    #[serde(default = "default_disk_max", alias = "disk_mb_max")]
+    pub disk_mib_max: i64,
+    #[serde(default = "default_disk_default", alias = "disk_mb_default")]
+    pub disk_mib_default: i64,
     /// How many of this agent's sandboxes may hold a disk at once, running
-    /// or kept. `None`: `max_persistent` plus the group's running cap (8,
-    /// the runner's default slots, when the group has none).
+    /// or kept. `None`: `max_persistent` plus the budget's running cap (8,
+    /// the runner's default slots, when the budget has none, as an agent
+    /// without one has).
     pub workspaces_max: Option<i64>,
     #[serde(default)]
     pub profiles: BTreeMap<String, ProfileCfg>,
@@ -275,6 +319,12 @@ pub struct AgentCfg {
     /// Optional named read-only bundle image attached at `/opt/bundle`.
     #[serde(default)]
     pub bundle: Option<String>,
+    /// Named scopes (2026-12-06): `[agents.<a>.scopes.<name>]`, each a table
+    /// of the shape a grant's inline `scope` takes, which the broker does not
+    /// interpret. A grant's `scope = "<name>"` is one of these, put in its
+    /// place when the config is loaded ([`Config::resolve_scopes`]).
+    #[serde(default)]
+    pub scopes: BTreeMap<String, serde_json::Value>,
     /// Configured capability grants for this agent (`R-10`, default empty `P-7`).
     #[serde(default)]
     pub grants: BTreeMap<String, GrantCfg>,
@@ -294,8 +344,16 @@ pub struct GrantCfg {
     #[serde(default = "yes")]
     pub egress: bool,
     /// Opaque JSON scope forwarded untouched to the capability service (`G-11`).
+    /// As written, a table, or the name of one of the agent's `scopes` (a
+    /// string); once the config is loaded, always the table, named or inline
+    /// ([`Config::resolve_scopes`]).
     #[serde(default = "empty_obj")]
     pub scope: serde_json::Value,
+    /// The `[agents.<a>.scopes.<name>]` the config gave `scope` as, when it
+    /// gave a name; `None` for a table written on the grant. Set at load, and
+    /// all that remains of the name: `--check-config`'s grants line says it.
+    #[serde(skip)]
+    pub scope_name: Option<String>,
     /// Opaque JSON limits forwarded untouched to the capability service (`G-11`).
     #[serde(default = "empty_obj")]
     pub limits: serde_json::Value,
@@ -318,8 +376,9 @@ pub fn valid_cap_name(s: &str) -> bool {
 fn default_mem_max() -> i64 {
     1024
 }
+/// A create's memory when it asks for none: 512 MiB since 2026-12-06 (1024 before).
 fn default_mem_default() -> i64 {
-    1024
+    512
 }
 fn default_disk_max() -> i64 {
     4096
@@ -327,8 +386,19 @@ fn default_disk_max() -> i64 {
 fn default_disk_default() -> i64 {
     2048
 }
+/// A session's whole lifetime when absent: 30 min (2026-12-06; an agent had to set it before).
+pub const DEFAULT_TIMEOUT_MAX_MS: u64 = 1_800_000;
+/// One extend's most when absent: 10 min (2026-12-06; an agent had to set it before).
+pub const DEFAULT_EXTEND_MAX_MS: u64 = 600_000;
 
-/// The running cap a group without one is given, for `workspaces_max`'s
+fn default_timeout_max_ms() -> u64 {
+    DEFAULT_TIMEOUT_MAX_MS
+}
+fn default_extend_max_ms() -> u64 {
+    DEFAULT_EXTEND_MAX_MS
+}
+
+/// The running cap a budget without one is given, for `workspaces_max`'s
 /// default: the runner's default `slots`.
 pub const UNCAPPED_RUNNING: i64 = 8;
 
@@ -344,6 +414,12 @@ fn yes() -> bool {
 #[serde(deny_unknown_fields)]
 pub struct Control {
     pub listen: Listen,
+    /// Whether an operator's stop holds the sandbox: the agent's resume and
+    /// delete are refused (`broker_held`) until `release`, and the sweep leaves
+    /// it alone. `false` keeps a stop as it was before holds: the agent may
+    /// resume at once.
+    #[serde(default = "yes")]
+    pub stop_holds: bool,
 }
 
 /// `long_calls_max` when config says nothing (2026-11-14). The assistant's tool runs
@@ -410,11 +486,119 @@ impl AgentCfg {
         };
         list.iter().cloned().collect::<BTreeSet<_>>().into_iter().collect()
     }
+
+    /// What `--check-config` says of this agent's grants: which it has (a
+    /// grant that takes a named scope says so, `git.fetch (scope repo)`), and
+    /// that none reaches a sandbox unless a create names it or the agent's
+    /// `default_grant_set` gives it. `None` for an agent with no grants.
+    pub fn grants_line(&self, name: &str) -> Option<String> {
+        if self.grants.is_empty() {
+            return None;
+        }
+        let grants: Vec<String> = self
+            .grants
+            .iter()
+            .map(|(cap, g)| match &g.scope_name {
+                Some(scope) => format!("{cap} (scope {scope})"),
+                None => cap.clone(),
+            })
+            .collect();
+        let given = match &self.default_grant_set {
+            None => "none is given unless a create names it (no default_grant_set)".to_string(),
+            Some(set) => {
+                let gives = self.default_grants();
+                let gives = if gives.is_empty() {
+                    "nothing".to_string()
+                } else {
+                    gives.join(", ")
+                };
+                format!(
+                    "none is given unless a create names it or the default_grant_set {set:?} gives it ({gives})"
+                )
+            }
+        };
+        Some(format!("agent {name}: grants {}; {given}", grants.join(", ")))
+    }
+}
+
+/// A key renamed on 2026-12-06: `old` is still taken (a serde `alias` on the
+/// field), and said; `old` and `new` together are refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OldName {
+    pub old: &'static str,
+    pub new: &'static str,
+}
+
+impl OldName {
+    /// The top-level table: `[cap_groups.<name>]` is now `[budgets.<name>]`.
+    pub const TABLES: OldName = OldName { old: "cap_groups", new: "budgets" };
+
+    /// The keys of `[agents.<name>]` that were renamed.
+    pub const AGENT: [OldName; 6] = [
+        OldName { old: "cap_group", new: "budget" },
+        OldName { old: "switch", new: "widen" },
+        OldName { old: "mem_mb_max", new: "mem_mib_max" },
+        OldName { old: "mem_mb_default", new: "mem_mib_default" },
+        OldName { old: "disk_mb_max", new: "disk_mib_max" },
+        OldName { old: "disk_mb_default", new: "disk_mib_default" },
+    ];
+
+    /// `--check-config`'s line and the start's, for a file that used `old`.
+    pub fn line(&self, path: &str) -> String {
+        format!(
+            "{path}: `{}` is now `{}`; the old name is accepted for now",
+            self.old, self.new
+        )
+    }
+}
+
+/// The old key names a config (as TOML) uses, each once (the tables, then
+/// the agent keys, each in [`OldName`]'s order), and a problem for each key
+/// given under both names. Only a key in the place it is taken is looked
+/// at: elsewhere the parse refuses it as unknown.
+fn old_names_in(root: &toml::Table) -> (Vec<OldName>, Vec<String>) {
+    let (mut found, mut problems) = (Vec::new(), Vec::new());
+    let both = |at: &str, n: &OldName| {
+        format!(
+            "{at}`{}` is now `{}`, and the config gives both: keep `{}` alone",
+            n.old, n.new, n.new
+        )
+    };
+    if root.contains_key(OldName::TABLES.old) {
+        if root.contains_key(OldName::TABLES.new) {
+            problems.push(both("", &OldName::TABLES));
+        } else {
+            found.push(OldName::TABLES);
+        }
+    }
+    if let Some(toml::Value::Table(agents)) = root.get("agents") {
+        for (name, value) in agents {
+            // An agent that is not a table is the parse's to refuse.
+            let toml::Value::Table(agent) = value else { continue };
+            for n in OldName::AGENT {
+                match (agent.contains_key(n.old), agent.contains_key(n.new)) {
+                    (true, true) => problems.push(both(&format!("agent {name}: "), &n)),
+                    (true, false) => found.push(n),
+                    _ => {}
+                }
+            }
+        }
+    }
+    // Once each, where it was first met.
+    let mut once: Vec<OldName> = Vec::new();
+    found.into_iter().for_each(|n| {
+        if !once.contains(&n) {
+            once.push(n);
+        }
+    });
+    (once, problems)
 }
 
 /// One listener per agent; the listener is the identity. It is a unix socket,
-/// the only kind (`kind = "unix"`, written out as it always was): only `uid`
-/// may connect (SO_PEERCRED), and no Authorization header is needed or read.
+/// the only kind: only `uid` may connect (SO_PEERCRED), and no Authorization
+/// header is needed or read. `kind` is optional since 2026-12-06 (it was
+/// always `"unix"`): `listen = { path, uid }`, or `{ kind = "unix", path, uid }`
+/// as it always was written.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(try_from = "toml::Table")]
 pub struct Listen {
@@ -432,19 +616,32 @@ struct UnixListen {
 impl TryFrom<toml::Table> for Listen {
     type Error = String;
     fn try_from(mut t: toml::Table) -> Result<Self, String> {
-        let kind = t.remove("kind");
-        match kind.as_ref().and_then(toml::Value::as_str) {
-            Some("unix") => {}
-            // An earlier version listened on TCP with a bearer token per
-            // agent; every agent is on a unix socket now, and the TCP
-            // listener is gone.
-            Some("tcp") => {
-                return Err("listen kind \"tcp\" is gone: unix is the only kind, \
-                            listen = { kind = \"unix\", path = \"/run/sandbox-broker/<agent>/api.sock\", uid = \"<user>\" } \
-                            (token_sha256 and allow_from went with it)"
-                    .into())
+        // `kind` is taken out first, so `UnixListen` sees the keys it knows whatever `kind` was.
+        match t.remove("kind") {
+            None => {}
+            Some(toml::Value::String(k)) => match k.as_str() {
+                "unix" => {}
+                // An earlier version listened on TCP with a bearer token per
+                // agent; every agent is on a unix socket now, and the TCP
+                // listener is gone.
+                "tcp" => {
+                    return Err("listen kind \"tcp\" is gone: unix is the only kind, \
+                                listen = { path = \"/run/sandbox-broker/<agent>/api.sock\", uid = \"<user>\" } \
+                                (kind = \"unix\" need not be written; token_sha256 and allow_from went with it)"
+                        .into())
+                }
+                other => {
+                    return Err(format!(
+                        "listen: unix is the only kind, not {other:?}: listen = {{ path, uid }}"
+                    ))
+                }
+            },
+            Some(_) => {
+                return Err(
+                    "listen: unix is the only kind: listen = { path, uid } (kind = \"unix\" need not be written)"
+                        .into(),
+                )
             }
-            _ => return Err("listen: unix is the only kind, { kind = \"unix\", path, uid }".into()),
         }
         let u: UnixListen = toml::Value::Table(t)
             .try_into()
@@ -478,10 +675,11 @@ impl UidSpec {
     }
 }
 
-/// Which network-profile changes an agent may make.
+/// Which network-profile changes an agent may make: its `widen` setting
+/// (`switch` before 2026-12-06). The same setting governs grants.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum Switch {
+pub enum Widen {
     /// The new profile's allowed set must be a subset of the current one.
     #[default]
     TightenOnly,
@@ -617,13 +815,72 @@ impl Config {
     /// The config, or every problem with it, one string each. A TOML syntax
     /// or type error is a single problem: nothing past it can be checked.
     pub fn parse_all(text: &str) -> Result<Config, Vec<String>> {
-        let cfg: Config = toml::from_str(text).map_err(|e| vec![e.to_string()])?;
+        // The old key names are read off the document first: a key given
+        // under both names is refused here, in a line of its own, where the
+        // parse below would only see one field twice. The file is then
+        // parsed for the config itself, so an error still has its line.
+        let root: toml::Table = toml::from_str(text).map_err(|e| vec![e.to_string()])?;
+        let (old_names, problems) = old_names_in(&root);
+        if !problems.is_empty() {
+            return Err(problems);
+        }
+        let mut cfg: Config = toml::from_str(text).map_err(|e| vec![e.to_string()])?;
+        cfg.old_names = old_names;
+        cfg.resolve_scopes();
         let problems = cfg.validate();
         if problems.is_empty() {
             Ok(cfg)
         } else {
             Err(problems)
         }
+    }
+
+    /// A line per old key name the file used: `<path>: `old` is now `new`;
+    /// the old name is accepted for now`. `--check-config` prints them on
+    /// stderr, each behind `sandbox-broker: WARNING: ` (main; as sb-cap's
+    /// `allow_private` warning), and the start logs them.
+    pub fn old_name_lines(&self, path: &str) -> Vec<String> {
+        self.old_names.iter().map(|n| n.line(path)).collect()
+    }
+
+    /// Puts each named scope in place of the name a grant's `scope` was
+    /// written as: from here on the grant's `scope` is the agent's table, as
+    /// though written on the grant, and `scope_name` keeps the name. A name
+    /// the agent does not have is left as written, for [`Config::validate`]
+    /// to refuse by name. Runs once, in [`Config::parse_all`].
+    fn resolve_scopes(&mut self) {
+        for a in self.agents.values_mut() {
+            let AgentCfg { scopes, grants, .. } = a;
+            for g in grants.values_mut() {
+                if g.scope_name.is_some() {
+                    continue;
+                }
+                if let serde_json::Value::String(name) = &g.scope {
+                    let name = name.clone();
+                    if let Some(table) = scopes.get(&name) {
+                        g.scope = table.clone();
+                    }
+                    g.scope_name = Some(name);
+                }
+            }
+        }
+    }
+
+    /// A line per named scope no grant of its agent uses, `<path>: agent <a>:
+    /// scope <name> is not used by any grant`. A warning, never a problem:
+    /// `--check-config` prints them on stderr, each behind
+    /// `sandbox-broker: WARNING: ` (main), and nothing is said at a start.
+    pub fn unused_scope_lines(&self, path: &str) -> Vec<String> {
+        let mut lines = Vec::new();
+        for (name, a) in &self.agents {
+            for scope in a.scopes.keys() {
+                let used = a.grants.values().any(|g| g.scope_name.as_deref() == Some(scope.as_str()));
+                if !used {
+                    lines.push(format!("{path}: agent {name}: scope {scope} is not used by any grant"));
+                }
+            }
+        }
+        lines
     }
 
     /// How long the network may stay open for a sandbox of `agent` on
@@ -637,18 +894,34 @@ impl Config {
             .unwrap_or(self.sweep.network_open_secs)
     }
 
-    pub fn group(&self, agent: &str) -> &CapGroup {
-        &self.cap_groups[&self.agents[agent].cap_group]
+    /// The budget `agent`'s caps come from: the one it names, or (an agent
+    /// with none) one that sets no cap, so it shares none.
+    pub fn budget(&self, agent: &str) -> &Budget {
+        self.agents[agent]
+            .budget
+            .as_deref()
+            .and_then(|b| self.budgets.get(b))
+            .unwrap_or(&Budget::NONE)
     }
 
-    /// Every agent sharing `agent`'s cap group, itself included.
-    pub fn group_agents(&self, agent: &str) -> Vec<&str> {
-        let g = &self.agents[agent].cap_group;
-        self.agents
-            .iter()
-            .filter(|(_, a)| &a.cap_group == g)
-            .map(|(n, _)| n.as_str())
-            .collect()
+    /// The name of `agent`'s budget as the broker says it: the one it names,
+    /// or the agent's own (it is a group of one).
+    pub fn budget_name<'a>(&'a self, agent: &'a str) -> &'a str {
+        self.agents[agent].budget.as_deref().unwrap_or(agent)
+    }
+
+    /// Every agent sharing `agent`'s budget, itself included. An agent with
+    /// none is alone, whatever other agents also have none.
+    pub fn budget_agents<'a>(&'a self, agent: &'a str) -> Vec<&'a str> {
+        match self.agents[agent].budget.as_deref() {
+            None => vec![agent],
+            Some(b) => self
+                .agents
+                .iter()
+                .filter(|(_, a)| a.budget.as_deref() == Some(b))
+                .map(|(n, _)| n.as_str())
+                .collect(),
+        }
     }
 
     /// The runner `agent`'s sandboxes run on. Validated at load: an agent
@@ -664,7 +937,7 @@ impl Config {
     pub fn workspaces_max(&self, agent: &str) -> i64 {
         self.agents[agent].workspaces_max.unwrap_or_else(|| {
             self.agents[agent].max_persistent
-                + self.group(agent).max_running.unwrap_or(UNCAPPED_RUNNING)
+                + self.budget(agent).max_running.unwrap_or(UNCAPPED_RUNNING)
         })
     }
 
@@ -701,9 +974,9 @@ impl Config {
         if self.runners.len() > 1 && self.agents.values().any(|a| a.runner.is_none()) {
             p.push("with more than one runner, every agent names its runner".into());
         }
-        for (name, g) in &self.cap_groups {
-            if !(1..=MAX_VCPUS).contains(&g.max_vcpus) {
-                p.push(format!("cap group {name}: max_vcpus must be 1..={MAX_VCPUS}"));
+        for (name, b) in &self.budgets {
+            if !(1..=MAX_VCPUS).contains(&b.max_vcpus) {
+                p.push(format!("budget {name}: max_vcpus must be 1..={MAX_VCPUS}"));
             }
         }
         // Listener path -> the first agent that has it.
@@ -712,8 +985,10 @@ impl Config {
             if !id(name) {
                 p.push(format!("agent name {name:?} must match ^[A-Za-z0-9_-]+$"));
             }
-            if !self.cap_groups.contains_key(&a.cap_group) {
-                p.push(format!("agent {name}: no cap group {:?}", a.cap_group));
+            if let Some(b) = &a.budget {
+                if !self.budgets.contains_key(b) {
+                    p.push(format!("agent {name}: no budget {b:?}"));
+                }
             }
             if let Some(r) = &a.runner {
                 // With no runners at all, that is already said once.
@@ -780,8 +1055,8 @@ impl Config {
                 ));
             }
             for (what, max, default) in [
-                ("mem_mb", a.mem_mb_max, a.mem_mb_default),
-                ("disk_mb", a.disk_mb_max, a.disk_mb_default),
+                ("mem_mib", a.mem_mib_max, a.mem_mib_default),
+                ("disk_mib", a.disk_mib_max, a.disk_mib_default),
             ] {
                 if max < 1 {
                     // The default has nothing to be measured against.
@@ -835,16 +1110,46 @@ impl Config {
                     ));
                 }
             }
+            for (scope_name, table) in &a.scopes {
+                // The grant-name rule, reused.
+                if !valid_cap_name(scope_name) {
+                    p.push(format!(
+                        "agent {name}: scope {scope_name:?} must match ^[a-z0-9][a-z0-9._-]{{0,63}}$"
+                    ));
+                }
+                if !table.is_object() {
+                    p.push(format!("agent {name}: scope {scope_name:?} must be a table/object"));
+                }
+            }
             for (cap_name, g) in &a.grants {
                 if !valid_cap_name(cap_name) {
                     p.push(format!(
                         "agent {name}: grant {cap_name:?} must match ^[a-z0-9][a-z0-9._-]{{0,63}}$"
                     ));
                 }
-                if !g.scope.is_object() {
-                    p.push(format!(
-                        "agent {name}: grant {cap_name:?} scope must be a table/object"
-                    ));
+                match &g.scope_name {
+                    // A named scope must be one of the agent's. Its table's
+                    // shape was judged with the scope, once: not again here.
+                    Some(s) => {
+                        if !a.scopes.contains_key(s) {
+                            let has: Vec<&str> = a.scopes.keys().map(String::as_str).collect();
+                            let has = if has.is_empty() {
+                                "it has none".to_string()
+                            } else {
+                                format!("it has: {}", has.join(", "))
+                            };
+                            p.push(format!(
+                                "agent {name}: grant {cap_name:?} names scope {s:?}, which is not one of this agent's scopes ({has})"
+                            ));
+                        }
+                    }
+                    None => {
+                        if !g.scope.is_object() {
+                            p.push(format!(
+                                "agent {name}: grant {cap_name:?} scope must be a table/object"
+                            ));
+                        }
+                    }
                 }
                 if !g.limits.is_object() {
                     p.push(format!(
@@ -939,17 +1244,249 @@ impl Config {
 mod tests {
     use super::*;
 
+    /// One agent, `assistant`, with no budget and nothing but the keys it
+    /// needs: the rest is the code's defaults.
     const BASE: &str = r#"
         db_path = ":memory:"
         [runners.host1]
         socket = "/run/sb-runner/api.sock"
-        [cap_groups.assistant]
         [agents.assistant]
-        cap_group = "assistant"
         listen = { kind = "unix", path = "/tmp/x/assistant.sock", uid = 1 }
-        timeout_max_ms = 600000
-        extend_max_ms = 60000
     "#;
+
+    /// The renames of 2026-12-06, each as the line under its old name, the
+    /// line under its new one, and the [`OldName`] that says it.
+    const RENAMES: [(&str, &str, OldName); 7] = [
+        (
+            "[cap_groups.b]\nmax_running = 3",
+            "[budgets.b]\nmax_running = 3",
+            OldName::TABLES,
+        ),
+        (
+            "cap_group = \"assistant\"",
+            "budget = \"assistant\"",
+            OldName { old: "cap_group", new: "budget" },
+        ),
+        (
+            "switch = \"own-profiles\"",
+            "widen = \"own-profiles\"",
+            OldName { old: "switch", new: "widen" },
+        ),
+        (
+            "mem_mb_max = 1536",
+            "mem_mib_max = 1536",
+            OldName { old: "mem_mb_max", new: "mem_mib_max" },
+        ),
+        (
+            "mem_mb_default = 768",
+            "mem_mib_default = 768",
+            OldName { old: "mem_mb_default", new: "mem_mib_default" },
+        ),
+        (
+            "disk_mb_max = 8192",
+            "disk_mib_max = 8192",
+            OldName { old: "disk_mb_max", new: "disk_mib_max" },
+        ),
+        (
+            "disk_mb_default = 4096",
+            "disk_mib_default = 4096",
+            OldName { old: "disk_mb_default", new: "disk_mib_default" },
+        ),
+    ];
+
+    /// A config with `lines` added: a top-level table (a budget's) goes
+    /// before the first table of `BASE`; anything else is the agent's own
+    /// keys, with a budget `assistant` in the config for `budget` to name.
+    fn with(lines: &str) -> String {
+        if lines.starts_with('[') {
+            BASE.replacen("[runners.host1]", &format!("{lines}\n[runners.host1]"), 1)
+        } else {
+            let base = BASE.replacen("[runners.host1]", "[budgets.assistant]\n[runners.host1]", 1);
+            format!("{base}\n{lines}\n")
+        }
+    }
+
+    /// Two configs that differ only in a key's name, as one value.
+    fn alike(a: &Config, b: &Config) -> bool {
+        let (mut a, mut b) = (a.clone(), b.clone());
+        a.old_names.clear();
+        b.old_names.clear();
+        format!("{a:?}") == format!("{b:?}")
+    }
+
+    #[test]
+    fn an_old_key_name_parses_as_the_new_one_and_is_said_once() {
+        for (old, new, name) in RENAMES {
+            let (o, n) = (Config::parse(&with(old)).unwrap(), Config::parse(&with(new)).unwrap());
+            assert!(alike(&o, &n), "{old} and {new} differ");
+            assert_eq!(o.old_names, [name], "{old}");
+            assert!(n.old_names.is_empty(), "{new} is no old name");
+        }
+        // The same old key in two agents is one line, and the lines come in
+        // a fixed order: the table, then the agent keys as `OldName` lists them.
+        let all = format!(
+            "{}\n{}\n",
+            with("[cap_groups.assistant]\nmax_running = 3"),
+            RENAMES[1..].iter().map(|(old, _, _)| *old).collect::<Vec<_>>().join("\n")
+        );
+        let cfg = Config::parse(&all).unwrap();
+        let said: Vec<OldName> = RENAMES.iter().map(|(_, _, n)| *n).collect();
+        assert_eq!(cfg.old_names, said, "{all}");
+        assert_eq!(
+            cfg.old_name_lines("/etc/sandbox-broker/config.toml"),
+            [
+                "/etc/sandbox-broker/config.toml: `cap_groups` is now `budgets`; the old name is accepted for now",
+                "/etc/sandbox-broker/config.toml: `cap_group` is now `budget`; the old name is accepted for now",
+                "/etc/sandbox-broker/config.toml: `switch` is now `widen`; the old name is accepted for now",
+                "/etc/sandbox-broker/config.toml: `mem_mb_max` is now `mem_mib_max`; the old name is accepted for now",
+                "/etc/sandbox-broker/config.toml: `mem_mb_default` is now `mem_mib_default`; the old name is accepted for now",
+                "/etc/sandbox-broker/config.toml: `disk_mb_max` is now `disk_mib_max`; the old name is accepted for now",
+                "/etc/sandbox-broker/config.toml: `disk_mb_default` is now `disk_mib_default`; the old name is accepted for now",
+            ]
+        );
+        let twice = two_agents("").replace("budget = \"g\"", "cap_group = \"g\"");
+        let cfg = Config::parse(&twice).unwrap();
+        assert_eq!(cfg.old_names, [OldName { old: "cap_group", new: "budget" }], "two agents, one line");
+        assert!(Config::parse(BASE).unwrap().old_names.is_empty());
+    }
+
+    #[test]
+    fn a_key_given_under_both_names_is_refused_naming_both() {
+        for (old, new, name) in RENAMES {
+            let both = with(&format!("{old}\n{new}"));
+            let problems = Config::parse_all(&both).unwrap_err();
+            assert_eq!(problems.len(), 1, "{both}: {problems:?}");
+            let said = format!("`{}` is now `{}`", name.old, name.new);
+            assert!(problems[0].contains(&said), "{}: {}", said, problems[0]);
+            assert!(problems[0].contains("gives both"), "{problems:?}");
+        }
+        // One line each, and an agent's names its agent.
+        let (a, b, _) = RENAMES[1];
+        let problems = Config::parse_all(&with(&format!("{a}\n{b}"))).unwrap_err();
+        assert_eq!(
+            problems,
+            ["agent assistant: `cap_group` is now `budget`, and the config gives both: keep `budget` alone".to_string()]
+        );
+        // Two agents with both: two lines, each its own.
+        let twice = with(&format!("{a}\n{b}")).replace(
+            "[runners.host1]",
+            &format!("[runners.host1]\n[agents.other]\n{a}\n{b}"),
+        );
+        let problems = Config::parse_all(&twice).unwrap_err();
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems[1].starts_with("agent other: `cap_group` is now `budget`"), "{problems:?}");
+        let tables = format!("{}\n{}", RENAMES[0].0, RENAMES[0].1);
+        let problems = Config::parse_all(&with(&tables)).unwrap_err();
+        assert_eq!(
+            problems,
+            ["`cap_groups` is now `budgets`, and the config gives both: keep `budgets` alone".to_string()]
+        );
+        // An old name where it is not taken is an unknown key, as before.
+        let e = Config::parse(&with("[budgets.b]\ncap_group = \"b\"")).unwrap_err();
+        assert!(e.contains("unknown field"), "{e}");
+    }
+
+    #[test]
+    fn the_defaults_when_a_key_is_absent() {
+        let cfg = Config::parse(BASE).unwrap();
+        let a = &cfg.agents["assistant"];
+        // 2026-12-06: 30 min and 10 min, and a create's memory 512 MiB.
+        assert_eq!(a.timeout_max_ms, 1_800_000);
+        assert_eq!(a.extend_max_ms, 600_000);
+        assert_eq!(a.mem_mib_default, 512);
+        // The rest as it was.
+        assert_eq!((a.mem_mib_max, a.disk_mib_max, a.disk_mib_default), (1024, 4096, 2048));
+        assert_eq!(a.widen, Widen::TightenOnly);
+        assert_eq!(a.timeout_default_ms, None);
+        // No budget: caps that are none, shared with nobody, and the
+        // workspace ceiling of a budget without a running cap.
+        assert_eq!(a.budget, None);
+        let b = cfg.budget("assistant");
+        assert_eq!((b.max_running, b.max_vcpus, b.cpu_ms_month, b.cpu_ms_day), (None, 2, None, None));
+        assert_eq!(cfg.budget_agents("assistant"), ["assistant"]);
+        assert_eq!(cfg.budget_name("assistant"), "assistant");
+        assert_eq!(cfg.workspaces_max("assistant"), 8);
+        // Given, they are the agent's own.
+        let set = Config::parse(&with("timeout_max_ms = 900000\nextend_max_ms = 60000\nmem_mib_default = 1024")).unwrap();
+        let s = &set.agents["assistant"];
+        assert_eq!((s.timeout_max_ms, s.extend_max_ms, s.mem_mib_default), (900_000, 60_000, 1024));
+    }
+
+    #[test]
+    fn an_agent_with_no_budget_shares_no_cap_with_any_other_agent() {
+        // Two agents on one budget share its running cap, as before ...
+        let shared = Config::parse(&two_agents("")).unwrap();
+        assert_eq!(shared.budget_agents("a"), ["a", "b"]);
+        assert_eq!(shared.budget("a").max_running, Some(2));
+        assert_eq!(shared.workspaces_max("a"), 2, "max_persistent (0) + the budget's running cap");
+        // ... and without one each is alone, with the caps of an empty budget.
+        let alone = two_agents("").replace("budget = \"g\"\n", "");
+        let alone = Config::parse(&alone).unwrap();
+        for a in ["a", "b"] {
+            assert_eq!(alone.budget_agents(a), [a]);
+            assert_eq!(alone.workspaces_max(a), 8);
+        }
+        assert_eq!(alone.budget("a").max_running, None);
+        assert_eq!(alone.budget("a").max_vcpus, MAX_VCPUS);
+        // One of the two left on the budget: the other is not in it any more.
+        let one = two_agents("").replacen("budget = \"g\"\n", "", 1);
+        let one = Config::parse(&one).unwrap();
+        assert_eq!(one.budget_agents("a"), ["a"]);
+        assert_eq!(one.budget_agents("b"), ["b"]);
+        // A budget named and not configured is still refused, by its new word.
+        let e = Config::parse(&with("budget = \"nope\"")).unwrap_err();
+        assert!(e.contains("agent assistant: no budget \"nope\""), "{e}");
+    }
+
+    #[test]
+    fn listen_kind_is_optional() {
+        let short = BASE.replace("kind = \"unix\", ", "");
+        assert_ne!(short, BASE);
+        let (a, b) = (Config::parse(BASE).unwrap(), Config::parse(&short).unwrap());
+        assert!(alike(&a, &b));
+        // `kind` is no rename: nothing is said of either way of writing it.
+        assert!(b.old_names.is_empty());
+        for bad in [
+            "kind = \"tcp\"",
+            "kind = \"fd\"",
+            "kind = 5",
+        ] {
+            let e = Config::parse(&BASE.replace("kind = \"unix\"", bad)).unwrap_err();
+            assert!(e.contains("unix is the only kind"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn the_grants_line() {
+        let none = Config::parse(BASE).unwrap().agents["assistant"].grants_line("assistant");
+        assert_eq!(none, None);
+        let cfg = Config::parse(&with(
+            "grants.\"github.pr\" = {}\ngrants.\"git.push\" = {}\ngrants.\"git.fetch\" = {}\ngrant_sets = { read = [\"git.fetch\"], empty = [] }",
+        ))
+        .unwrap();
+        let a = &cfg.agents["assistant"];
+        // Sorted, as the config's table is.
+        assert_eq!(
+            a.grants_line("assistant").as_deref(),
+            Some("agent assistant: grants git.fetch, git.push, github.pr; none is given unless a create names it (no default_grant_set)")
+        );
+        let with_set = Config::parse(&with(
+            "grants.\"github.pr\" = {}\ngrants.\"git.fetch\" = {}\ngrant_sets = { read = [\"git.fetch\", \"git.fetch\"] }\ndefault_grant_set = \"read\"",
+        ))
+        .unwrap();
+        assert_eq!(
+            with_set.agents["assistant"].grants_line("bot").as_deref(),
+            Some("agent bot: grants git.fetch, github.pr; none is given unless a create names it or the default_grant_set \"read\" gives it (git.fetch)")
+        );
+        let empty_set = Config::parse(&with(
+            "grants.\"git.fetch\" = {}\ngrant_sets = { empty = [] }\ndefault_grant_set = \"empty\"",
+        ))
+        .unwrap();
+        assert_eq!(
+            empty_set.agents["assistant"].grants_line("a").as_deref(),
+            Some("agent a: grants git.fetch; none is given unless a create names it or the default_grant_set \"empty\" gives it (nothing)")
+        );
+    }
 
     #[test]
     fn agent_idle_and_timeout_default_defaults_and_valid_overrides() {
@@ -967,8 +1504,8 @@ mod tests {
         assert_eq!(custom.agents["assistant"].idle_secs, Some(3600));
         assert_eq!(custom.agents["assistant"].timeout_default_ms, Some(450_000));
 
-        let at_max = Config::parse(&format!("{BASE}\ntimeout_default_ms = 600000\n")).unwrap();
-        assert_eq!(at_max.agents["assistant"].timeout_default_ms, Some(600_000));
+        let at_max = Config::parse(&format!("{BASE}\ntimeout_default_ms = 1800000\n")).unwrap();
+        assert_eq!(at_max.agents["assistant"].timeout_default_ms, Some(1_800_000), "the default timeout_max_ms");
     }
 
     #[test]
@@ -986,8 +1523,9 @@ mod tests {
         assert!(zero_timeout.contains("timeout_default_ms"), "{zero_timeout}");
 
         let over_max =
-            Config::parse(&format!("{BASE}\ntimeout_default_ms = 600001\n")).unwrap_err();
+            Config::parse(&format!("{BASE}\ntimeout_default_ms = 1800001\n")).unwrap_err();
         assert!(over_max.contains("timeout_default_ms"), "{over_max}");
+        assert!(over_max.contains("(1800000)"), "the default is the ceiling: {over_max}");
     }
 
     #[test]
@@ -1081,6 +1619,306 @@ mod tests {
         }
     }
 
+    /// A pull-request setup under `assistant`, as an operator writes it:
+    /// three grants over one repository, the default set all three. `named`:
+    /// the scope is written once, under `[agents.assistant.scopes.<name>]`,
+    /// and each grant names it; else on every grant. The two mean the same.
+    fn pr_setup(named: bool) -> String {
+        let keys = "default_grant_set = \"pr\"\ngrant_sets = { pr = [\"git.fetch\", \"git.push\", \"github.pr\"], read = [\"git.fetch\"] }\n";
+        let base = BASE.replacen("uid = 1 }\n", &format!("uid = 1 }}\n{keys}"), 1);
+        assert_ne!(base, BASE, "the keys went under the agent");
+        let repo = "repos = [\"example-org/example-repo\"]";
+        // The same table, as the keys of a `[scopes.bot]` table and as an inline one.
+        let (bot_keys, bot_inline) = (format!("{repo}\nbranch_prefix = \"bot/\""), format!("{repo}, branch_prefix = \"bot/\""));
+        let (scopes, fetch, push, pr) = match named {
+            true => (
+                format!("[agents.assistant.scopes.repo]\n{repo}\n[agents.assistant.scopes.bot]\n{bot_keys}\n"),
+                "scope = \"repo\"".to_string(),
+                "scope = \"bot\"".to_string(),
+                "scope = \"bot\"".to_string(),
+            ),
+            false => (
+                String::new(),
+                format!("scope = {{ {repo} }}"),
+                format!("scope = {{ {bot_inline} }}"),
+                format!("scope = {{ {bot_inline} }}"),
+            ),
+        };
+        format!(
+            "{base}\n{scopes}\
+             [agents.assistant.grants.\"git.fetch\"]\n{fetch}\n\
+             [agents.assistant.grants.\"git.push\"]\n{push}\nlimits = {{ rpm = 5 }}\n\
+             [agents.assistant.grants.\"github.pr\"]\n{pr}\negress = false\n"
+        )
+    }
+
+    fn names(picked: &[&str]) -> Vec<String> {
+        picked.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// What the three grants of `pr_setup` resolve to, named or inline.
+    fn pr_json(picked: &[&str]) -> serde_json::Value {
+        let all = serde_json::json!({
+            "git.fetch": {"scope": {"repos": ["example-org/example-repo"]}, "limits": {}},
+            "git.push": {"scope": {"repos": ["example-org/example-repo"], "branch_prefix": "bot/"}, "limits": {"rpm": 5}},
+            "github.pr": {"scope": {"repos": ["example-org/example-repo"], "branch_prefix": "bot/"}, "limits": {}},
+        });
+        let mut map = serde_json::Map::new();
+        for name in picked {
+            // A name that is no grant is left out, as `resolve_grants_json` does.
+            if let Some(g) = all.get(*name) {
+                map.insert(name.to_string(), g.clone());
+            }
+        }
+        serde_json::Value::Object(map)
+    }
+
+    #[test]
+    fn a_named_scope_is_the_inline_table() {
+        let (inline, named) = (Config::parse(&pr_setup(false)).unwrap(), Config::parse(&pr_setup(true)).unwrap());
+        let (a, b) = (&inline.agents["assistant"], &named.agents["assistant"]);
+        let all = ["git.fetch", "git.push", "github.pr"];
+        // The resolved grants JSON, both ways: the same, and as written.
+        assert_eq!(b.resolve_grants_json(&names(&all)), a.resolve_grants_json(&names(&all)));
+        assert_eq!(b.resolve_grants_json(&names(&all)), pr_json(&all));
+        let picks: &[&[&str]] = &[&["git.push"], &["github.pr", "git.fetch"], &["missing", "git.fetch"], &[]];
+        for picked in picks {
+            assert_eq!(b.resolve_grants_json(&names(picked)), a.resolve_grants_json(&names(picked)), "{picked:?}");
+            assert_eq!(b.resolve_grants_json(&names(picked)), pr_json(picked), "{picked:?}");
+        }
+        // Grant by grant: the scope is the table, and nothing else differs.
+        for cap in &all {
+            let (x, y) = (&a.grants[*cap], &b.grants[*cap]);
+            assert_eq!((&y.scope, &y.limits, y.egress), (&x.scope, &x.limits, x.egress), "{cap}");
+            assert_eq!(x.scope_name, None, "{cap}: a table on the grant has no name");
+        }
+        assert_eq!(b.grants["git.fetch"].scope_name.as_deref(), Some("repo"));
+        assert_eq!(b.grants["git.push"].scope_name.as_deref(), Some("bot"));
+        assert_eq!(b.grants["github.pr"].scope_name.as_deref(), Some("bot"));
+        assert!(a.scopes.is_empty(), "no named scopes in the inline config");
+        assert_eq!(b.scopes.keys().collect::<Vec<_>>(), ["bot", "repo"]);
+        assert_eq!(b.scopes["bot"], b.grants["git.push"].scope, "the table as the grant has it");
+        // The two configs differ in nothing else.
+        let (a, mut b) = (a.clone(), b.clone());
+        b.scopes.clear();
+        for g in b.grants.values_mut() {
+            g.scope_name = None;
+        }
+        assert_eq!(format!("{a:?}"), format!("{b:?}"));
+    }
+
+    #[test]
+    fn a_scope_name_is_looked_up_in_its_own_agent_and_said_when_unknown() {
+        let named = pr_setup(true);
+        let unknown = named.replacen("scope = \"repo\"", "scope = \"nope\"", 1);
+        assert_ne!(unknown, named);
+        assert_eq!(
+            Config::parse_all(&unknown).unwrap_err(),
+            ["agent assistant: grant \"git.fetch\" names scope \"nope\", which is not one of this agent's scopes (it has: bot, repo)".to_string()]
+        );
+        // An agent with none says so.
+        let none = format!("{BASE}\n[agents.assistant.grants.\"git.fetch\"]\nscope = \"repo\"\n");
+        assert_eq!(
+            Config::parse_all(&none).unwrap_err(),
+            ["agent assistant: grant \"git.fetch\" names scope \"repo\", which is not one of this agent's scopes (it has none)".to_string()]
+        );
+        // Another agent's scope is not this one's: one line each, each its own.
+        let two = two_agents(
+            "[agents.a.scopes.repo]\nrepos = [\"o/r\"]\n\
+             [agents.a.grants.\"git.fetch\"]\nscope = \"repo\"\n\
+             [agents.b.grants.\"git.fetch\"]\nscope = \"repo\"\n\
+             [agents.b.grants.\"git.push\"]\nscope = \"main\"\n",
+        );
+        assert_eq!(
+            Config::parse_all(&two).unwrap_err(),
+            [
+                "agent b: grant \"git.fetch\" names scope \"repo\", which is not one of this agent's scopes (it has none)".to_string(),
+                "agent b: grant \"git.push\" names scope \"main\", which is not one of this agent's scopes (it has none)".to_string(),
+            ]
+        );
+        // Given the scope, agent b's grant takes its own agent's table; the
+        // other, written inline, is as before.
+        let fixed = two
+            .replacen(
+                "[agents.b.grants.\"git.fetch\"]",
+                "[agents.b.scopes.repo]\nrepos = [\"o/b\"]\n[agents.b.grants.\"git.fetch\"]",
+                1,
+            )
+            .replace("scope = \"main\"", "scope = {}");
+        let cfg = Config::parse(&fixed).unwrap();
+        let (a, b) = (&cfg.agents["a"], &cfg.agents["b"]);
+        assert_eq!(b.grants["git.fetch"].scope, serde_json::json!({"repos": ["o/b"]}));
+        assert_eq!(a.grants["git.fetch"].scope, serde_json::json!({"repos": ["o/r"]}), "each its own table");
+        assert_eq!(b.grants["git.push"].scope, serde_json::json!({}));
+        assert_eq!(b.grants["git.push"].scope_name, None);
+        // An inline scope that is a string is a name now: refused by name.
+        let s = Config::parse(&format!("{BASE}\ngrants = {{ \"ok.cap\" = {{ scope = \"not-an-obj\" }} }}\n")).unwrap_err();
+        assert!(s.contains("grant \"ok.cap\" names scope \"not-an-obj\", which is not one of this agent's scopes (it has none)"), "{s}");
+    }
+
+    #[test]
+    fn a_scope_name_follows_the_grant_name_rule() {
+        // Each key quoted: unquoted, `a.b_c-d` is the scope `a` holding a table `b_c-d`.
+        let with = |name: &str| format!("{BASE}\n[agents.assistant.scopes.\"{name}\"]\nrepos = [\"o/r\"]\n");
+        for ok in ["a", "a.b_c-d", "7", "scope", &"a".repeat(64)] {
+            let cfg = Config::parse(&with(ok)).unwrap();
+            let scopes: Vec<&str> = cfg.agents["assistant"].scopes.keys().map(String::as_str).collect();
+            assert_eq!(scopes, [ok], "the scope is named as written, whole");
+        }
+        for bad in ["", "Bad", "-x", ".a", "a b", "Bot", &"a".repeat(65)] {
+            let problems = Config::parse_all(&with(bad)).unwrap_err();
+            assert_eq!(problems.len(), 1, "{bad:?}: {problems:?}");
+            assert!(problems[0].starts_with("agent assistant: scope "), "{bad:?}: {}", problems[0]);
+            assert!(problems[0].ends_with(" must match ^[a-z0-9][a-z0-9._-]{0,63}$"), "{bad:?}: {}", problems[0]);
+        }
+        assert_eq!(
+            Config::parse_all(&with("Bad")).unwrap_err(),
+            ["agent assistant: scope \"Bad\" must match ^[a-z0-9][a-z0-9._-]{0,63}$".to_string()]
+        );
+        assert_eq!(
+            Config::parse_all(&with("")).unwrap_err(),
+            ["agent assistant: scope \"\" must match ^[a-z0-9][a-z0-9._-]{0,63}$".to_string()]
+        );
+        // A bad name a grant names is refused once, at the scope.
+        let used = format!("{}[agents.assistant.grants.\"git.fetch\"]\nscope = \"Bad\"\n", with("Bad"));
+        assert_eq!(Config::parse_all(&used).unwrap_err().len(), 1, "{used}");
+    }
+
+    #[test]
+    fn a_scope_that_is_no_table_is_said_once_with_the_scope() {
+        let text = format!(
+            "{BASE}\nscopes.repo = \"o/r\"\nscopes.docs = [\"a\"]\n\
+             [agents.assistant.grants.\"git.fetch\"]\nscope = \"repo\"\n\
+             [agents.assistant.grants.\"git.push\"]\nscope = {{ repos = [\"o/r\"] }}\n\
+             [agents.assistant.grants.\"github.pr\"]\nscope = 5\n"
+        );
+        assert_eq!(
+            Config::parse_all(&text).unwrap_err(),
+            [
+                "agent assistant: scope \"docs\" must be a table/object".to_string(),
+                "agent assistant: scope \"repo\" must be a table/object".to_string(),
+                "agent assistant: grant \"github.pr\" scope must be a table/object".to_string(),
+            ],
+            "the scopes sorted, as the config's table is; the grant naming the bad scope is not said again; an inline one is, as before"
+        );
+        // An empty table is a table: a grant's default scope.
+        let empty = Config::parse(&format!(
+            "{BASE}\n[agents.assistant.scopes.empty]\n[agents.assistant.grants.\"git.fetch\"]\nscope = \"empty\"\n"
+        ))
+        .unwrap();
+        assert_eq!(empty.agents["assistant"].grants["git.fetch"].scope, serde_json::json!({}));
+    }
+
+    #[test]
+    fn the_grants_line_says_which_grants_take_a_named_scope() {
+        let named = Config::parse(&pr_setup(true)).unwrap();
+        assert_eq!(
+            named.agents["assistant"].grants_line("assistant").as_deref(),
+            Some("agent assistant: grants git.fetch (scope repo), git.push (scope bot), github.pr (scope bot); none is given unless a create names it or the default_grant_set \"pr\" gives it (git.fetch, git.push, github.pr)")
+        );
+        // Inline alone: no scope is named, as before.
+        let inline = Config::parse(&pr_setup(false)).unwrap();
+        assert_eq!(
+            inline.agents["assistant"].grants_line("assistant").as_deref(),
+            Some("agent assistant: grants git.fetch, git.push, github.pr; none is given unless a create names it or the default_grant_set \"pr\" gives it (git.fetch, git.push, github.pr)")
+        );
+        // Both ways in one agent.
+        let mixed = Config::parse(&format!(
+            "{BASE}\n[agents.assistant.scopes.repo]\nrepos = [\"o/r\"]\n\
+             [agents.assistant.grants.\"git.fetch\"]\nscope = \"repo\"\n\
+             [agents.assistant.grants.\"git.push\"]\nscope = {{ repos = [\"o/r\"] }}\n\
+             [agents.assistant.grants.\"github.pr\"]\nscope = \"repo\"\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            mixed.agents["assistant"].grants_line("bot").as_deref(),
+            Some("agent bot: grants git.fetch (scope repo), git.push, github.pr (scope repo); none is given unless a create names it (no default_grant_set)")
+        );
+        // Scopes alone are no grants: no line, and no caps.
+        let alone = Config::parse(&format!("{BASE}\n[agents.assistant.scopes.repo]\nrepos = [\"o/r\"]\n")).unwrap();
+        assert_eq!(alone.agents["assistant"].grants_line("assistant"), None);
+        assert!(!alone.agents["assistant"].has_caps());
+        assert_eq!(alone.agents["assistant"].resolve_grants_json(&names(&["git.fetch"])), serde_json::json!({}));
+    }
+
+    #[test]
+    fn an_unused_scope_is_a_warning_line_not_a_problem() {
+        let used = pr_setup(true);
+        assert_eq!(Config::parse(&used).unwrap().unused_scope_lines("/c.toml"), Vec::<String>::new());
+        let text = format!(
+            "{used}\
+             [agents.assistant.scopes.web]\nrepos = [\"o/web\"]\n\
+             [agents.assistant.scopes.docs]\nhosts = [\"docs.example.org\"]\n"
+        );
+        let cfg = Config::parse(&text).unwrap();
+        assert_eq!(
+            cfg.unused_scope_lines("/c.toml"),
+            [
+                "/c.toml: agent assistant: scope docs is not used by any grant".to_string(),
+                "/c.toml: agent assistant: scope web is not used by any grant".to_string(),
+            ],
+            "sorted, as the config's table is"
+        );
+        // Nothing of them is a problem: the grants are as without them.
+        let a = &cfg.agents["assistant"];
+        assert_eq!(a.resolve_grants_json(&names(&["git.fetch", "git.push", "github.pr"])), pr_json(&["git.fetch", "git.push", "github.pr"]));
+        // Two agents: each line its own.
+        let two = two_agents(
+            "[agents.a.scopes.repo]\nrepos = [\"o/r\"]\n[agents.a.scopes.docs]\nhosts = [\"d\"]\n\
+             [agents.b.scopes.main]\nrepos = [\"o/m\"]\n",
+        );
+        let cfg = Config::parse(&two).unwrap();
+        assert_eq!(
+            cfg.unused_scope_lines("/c.toml"),
+            [
+                "/c.toml: agent a: scope docs is not used by any grant".to_string(),
+                "/c.toml: agent a: scope repo is not used by any grant".to_string(),
+                "/c.toml: agent b: scope main is not used by any grant".to_string(),
+            ]
+        );
+        assert_eq!(Config::parse(BASE).unwrap().unused_scope_lines("/c.toml"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn grant_sets_and_the_default_set_work_over_named_scopes() {
+        for named in [true, false] {
+            let cfg = Config::parse(&pr_setup(named)).unwrap();
+            let a = &cfg.agents["assistant"];
+            assert!(a.has_caps(), "named: {named}");
+            let default = a.default_grants();
+            assert_eq!(default, ["git.fetch", "git.push", "github.pr"], "named: {named}");
+            assert_eq!(
+                a.resolve_grants_json(&default),
+                pr_json(&["git.fetch", "git.push", "github.pr"]),
+                "named: {named}"
+            );
+            // `egress` stays the grant's own, whichever scope it takes.
+            assert!(a.has_egress_grant(&default), "named: {named}");
+            assert!(!a.has_egress_grant(&names(&["github.pr"])), "named: {named}");
+            assert!(a.has_egress_grant(&names(&["git.fetch"])), "named: {named}");
+            assert_eq!(a.grant_sets["read"], ["git.fetch"]);
+            assert_eq!(a.default_grant_set.as_deref(), Some("pr"));
+        }
+    }
+
+    #[test]
+    fn a_config_with_inline_scopes_alone_is_as_it_was() {
+        let cfg = Config::parse(&pr_setup(false)).unwrap();
+        let a = &cfg.agents["assistant"];
+        assert!(a.scopes.is_empty());
+        assert!(a.grants.values().all(|g| g.scope_name.is_none() && g.scope.is_object()));
+        assert!(cfg.old_names.is_empty(), "no rename in it");
+        assert_eq!(cfg.unused_scope_lines("/c.toml"), Vec::<String>::new());
+        assert!(!a.grants_line("assistant").unwrap().contains("(scope "));
+        // What each grant sends is the table on it, key for key.
+        assert_eq!(
+            a.resolve_grants_json(&names(&["git.push"])),
+            serde_json::json!({"git.push": {"scope": {"repos": ["example-org/example-repo"], "branch_prefix": "bot/"}, "limits": {"rpm": 5}}})
+        );
+        let bare = Config::parse(BASE).unwrap();
+        assert!(bare.agents["assistant"].scopes.is_empty());
+    }
+
     #[test]
     fn secret_env_allow_is_validated_and_off_by_default() {
         assert!(Config::parse(BASE).unwrap().agents["assistant"].secret_env_allow.is_empty());
@@ -1133,24 +1971,22 @@ mod tests {
         assert!(Config::parse(&short).is_ok());
     }
 
-    /// A config with agents named `a` and `b`, and `extra` after them.
+    /// A config with agents named `a` and `b` on one budget, and `extra`
+    /// after them.
     fn two_agents(extra: &str) -> String {
         format!(
             r#"
         db_path = ":memory:"
         [runners.host1]
         socket = "/run/sb-runner/api.sock"
-        [cap_groups.g]
+        [budgets.g]
+        max_running = 2
         [agents.a]
-        cap_group = "g"
+        budget = "g"
         listen = {{ kind = "unix", path = "/tmp/x/a.sock", uid = 1 }}
-        timeout_max_ms = 600000
-        extend_max_ms = 60000
         [agents.b]
-        cap_group = "g"
+        budget = "g"
         listen = {{ kind = "unix", path = "/tmp/x/b.sock", uid = 1 }}
-        timeout_max_ms = 600000
-        extend_max_ms = 60000
         {extra}
     "#
         )
@@ -1180,19 +2016,24 @@ mod tests {
 
     #[test]
     fn a_dependent_rule_does_not_cascade() {
-        // A missing cap group is one problem for the agent, and the other
+        // A missing budget is one problem for the agent, and the other
         // agent's own mistake is still found.
         let text = two_agents("")
-            .replacen("cap_group = \"g\"", "cap_group = \"nope\"", 1)
-            .replacen("[agents.b]", "[agents.b]\nmem_mb_max = 0\nmem_mb_default = 512", 1);
+            .replacen("budget = \"g\"", "budget = \"nope\"", 1)
+            .replacen("[agents.b]", "[agents.b]\nmem_mib_max = 0\nmem_mib_default = 512", 1);
         let all = Config::parse_all(&text).err().unwrap();
         assert_eq!(all.len(), 2, "{all:?}");
-        assert!(all[0].contains("agent a: no cap group \"nope\""));
+        assert!(all[0].contains("agent a: no budget \"nope\""));
         // max under 1: the default is not also measured against it.
-        assert!(all[1].contains("agent b: mem_mb_max must be at least 1"));
+        assert!(all[1].contains("agent b: mem_mib_max must be at least 1"));
+        // The old key in a message's place is still judged: said by its new name.
+        let old = Config::parse_all(&two_agents("").replacen("[agents.b]", "[agents.b]\nmem_mb_default = 4096", 1))
+            .err()
+            .unwrap();
+        assert_eq!(old, ["agent b: mem_mib_default must be 1..=mem_mib_max (1024)".to_string()]);
         // No runners: said once, not once per agent that names one.
         let none = two_agents("").replace("[runners.host1]\n        socket = \"/run/sb-runner/api.sock\"", "[runners]")
-            .replace("cap_group = \"g\"", "cap_group = \"g\"\n        runner = \"r\"");
+            .replace("budget = \"g\"", "budget = \"g\"\n        runner = \"r\"");
         let all = Config::parse_all(&none).err().unwrap();
         assert_eq!(all.len(), 1, "{all:?}");
         assert!(all[0].contains("no runners configured"));

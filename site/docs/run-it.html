@@ -1,0 +1,327 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Run it · hostside</title>
+<meta name="description" content="What each activity needs:">
+<link rel="canonical" href="https://hostside.dev/docs/run-it.html">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="hostside">
+<meta property="og:title" content="Run it · hostside">
+<meta property="og:description" content="What each activity needs:">
+<meta name="twitter:card" content="summary">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="./docs.css">
+<script>document.documentElement.classList.add("js");</script>
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<header class="topbar">
+  <a class="wm" href="../index.html"><b>host</b><i>side</i></a>
+  <a class="crumb" href="./index.html">Docs</a>
+  <a class="out" href="https://github.com/storkme/hostside">GitHub</a>
+</header>
+<div class="nav-bar">
+  <button type="button" class="nav-toggle" aria-expanded="false" aria-controls="site-nav">Contents</button>
+</div>
+<div class="shell">
+  <nav class="sidebar" id="site-nav" aria-label="Documentation">
+<div class="nav-sec">
+<h2>Start</h2>
+<ul>
+<li><a href="./index.html">Overview</a></li>
+<li><a href="./install.html">Install</a></li>
+<li><a href="./quickstart.html">Quickstart</a></li>
+<li><a href="./run-it.html" aria-current="page">Run it</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Concepts</h2>
+<ul>
+<li><a href="./channels.html">Ways out</a></li>
+<li><a href="./capabilities.html">Capabilities</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Guides</h2>
+<ul>
+<li><a href="./recipes.html">Recipes</a></li>
+<li><a href="./config-cookbook.html">Config cookbook</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Operate</h2>
+<ul>
+<li><a href="./config-map.html">Config map</a></li>
+<li><a href="./runner.html">The runner</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Security</h2>
+<ul>
+<li><a href="./security.html">Security model</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Reference</h2>
+<ul>
+<li><a href="./spec.html">API specification</a></li>
+<li><a href="./cli.html">Command-line client</a></li>
+<li><a href="./cap.html">The capability gateway</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Internals</h2>
+<ul>
+<li><a href="./engine.html">Engine</a></li>
+<li><a href="./layout.html">Layout</a></li>
+</ul>
+</div>
+  </nav>
+  <main class="content" id="content">
+    <article class="doc">
+<aside class="alpha-note" role="note"><strong>Alpha docs.</strong> This is alpha software. These pages have not been thoroughly reviewed yet, and they will change. Read the <a href="./security.html#known-gaps">known gaps</a> before you rely on it, or <a href="https://github.com/storkme/hostside/issues/new/choose">send feedback</a>.</aside>
+<h1 id="run-it">Run it</h1>
+<h2 id="requirements">Requirements</h2>
+<ul>
+<li>Linux on x86-64 with KVM: <code>/dev/kvm</code>, and cgroups v2. A guest's vsock needs
+no module or device on the host (it is Firecracker's own, over a Unix
+socket in the guest's jail), so <code>vhost_vsock</code> may stay unloaded. The
+runner runs as root (the jailer needs it) and gives each guest and each
+proxy a uid of its own.</li>
+<li>Docker, to build the guest image and to run the live proof.</li>
+<li>Rust, stable, with the <code>x86_64-unknown-linux-musl</code> target for <code>sb-agent</code>
+(<code>rustup target add x86_64-unknown-linux-musl</code>). The workspace uses edition
+2021 and pins no minimum version: CI builds with the current stable
+toolchain, and the tree has been built with 1.94.</li>
+<li><code>image/fetch-kernel.sh</code> downloads Firecracker's CI kernel 6.18.62 (28 MB)
+from <code>s3.amazonaws.com</code>, checked against a SHA-256 pinned in the script,
+and Firecracker v1.18.0 from its GitHub release, checked against the
+published sum. Both go into <code>~/.cache/sandbox-broker/</code> by default
+(<code>$XDG_CACHE_HOME/sandbox-broker/</code> if that is set).</li>
+<li>Disk, roughly: 5 GB for a release build's <code>target/</code>, 2.2 GB for the docker
+image, and 1.6 GB for the guest's filesystem (<code>image/out/sandbox-base.ext4</code>,
+a sparse 4 GiB file). The tests leave small directories behind in the temp
+directory (<code>$TMPDIR</code>, else <code>/tmp</code>).</li>
+</ul>
+<p>What each activity needs:</p>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>activity</th><th>needs</th></tr></thead><tbody><tr><td><code>cargo test --workspace --locked</code></td><td>Rust stable and a C linker; no KVM, docker or network at run time</td></tr><tr><td><code>image/fetch-kernel.sh</code></td><td><code>curl</code>, <code>sha256sum</code>, <code>sed</code>, <code>grep</code>, <code>tar</code>, network access to the two hosts above</td></tr><tr><td><code>image/build.sh</code></td><td>docker; cargo with the musl target (it builds <code>sb-agent</code> and three helpers, <code>git-remote-cap</code>, <code>sb-cap-relay</code> and <code>hostside-pty</code>, static); <code>strip</code>; <code>taskset</code>; <code>git</code> (it stamps the build with the commit); network access for the docker build, which installs Ubuntu packages and downloads Rust and Node; root inside a container, which docker gives</td></tr><tr><td><code>scripts/kvm_proof.sh</code></td><td>the above done first; <code>/dev/kvm</code>, cgroups v2; a user who can run docker, who need not be able to open the device (docker's daemon, as root, gives it to the container). The container it starts runs the image <code>image/build.sh</code> tagged <code>sandbox-base:local</code> (or <code>SB_IMAGE_TAG</code>), which holds the Python 3, Git, OpenSSL, curl and e2fsprogs the script needs; the script builds and pulls nothing itself</td></tr></tbody></table></div>
+<h2 id="build-and-test">Build and test</h2>
+<pre tabindex="0"><code class="language-sh">cargo build --release --locked
+cargo test --workspace --locked
+</code></pre>
+<p>Run the tests as an unprivileged user: the gateway, the proxy and the
+capability front each refuse to run as root. The broker binary is dynamic
+glibc: <code>target/release/sandbox-broker</code>. On a machine shared with other work,
+<code>taskset -c 0-3</code> and <code>-j 4</code> keep cargo to four cores (optional).</p>
+<p>The tests run the real broker against a fake runner in
+<a href="https://github.com/storkme/hostside/blob/main/crates/broker/tests/common/fake_runner.rs">crates/broker/tests/common/fake_runner.rs</a>: the runner's API
+on a Unix socket, guests in memory, and behind <code>open</code> a fake agent
+(<a href="https://github.com/storkme/hostside/blob/main/crates/broker/tests/common/fake_runner/agent.rs">crates/broker/tests/common/fake_runner/agent.rs</a>)
+that speaks the real protocol through <code>sb-proto</code> (<code>crates/proto</code>, the frame
+codec and bodies the agent itself speaks). <code>SBX_LOG=debug</code> shows the
+broker's log in a test.</p>
+<p><a href="https://github.com/storkme/hostside/blob/main/contract/broker/">contract/broker/</a> is agent &lt;-&gt; broker, recorded by the same
+tests driving the real broker: a top-level array of <code>{request, response}</code>,
+with <code>agent</code> and <code>listener</code> (always <code>unix</code>) on each request, and no
+headers. Broker-made times and a command's measured <code>duration_ms</code> are
+pinned. The scenarios run
+with deploy/config.toml's caps and the sample agents' profiles, except
+the refusals scenario, which uses 4 KiB upload and stream caps so
+<code>broker_too_large</code> and <code>broker_stream_cap</code> fit in a fixture, one long call
+an agent so the refusal past <code>long_calls_max</code> does, and a small CPU budget,
+so every <code>cap</code> word a client can meet is in it. Between them the files hold
+every refusal code but <code>broker_internal</code> and <code>broker_client_gone</code> (which no
+client ever receives: it is logged when a client hangs up on a read), and
+<code>broker_resume_policy</code>, reserved and never sent. The files are golden: a run that differs fails, and leaves what it
+got in <code>target/contract-broker-&lt;name&gt;.json</code>. After an intended change:</p>
+<pre tabindex="0"><code class="language-sh"><span class="hl-var">UPDATE_CONTRACT</span><span class="hl-punct">=</span><span class="hl-number">1</span> cargo test -p sandbox-broker --test contract
+git diff contract/broker/
+</code></pre>
+<p><code>contract/runner/</code> is planned, not done: the proof has run, but the runner's
+exchanges are not recorded there, and the fake runner is not yet checked
+against real ones.</p>
+<p><code>scripts/scrub.sh</code> is a lint for host names, addresses, email addresses and
+the shape of keys and tokens in the tree; CI runs it, and
+<a href="https://github.com/storkme/hostside/blob/main/CONTRIBUTING.md">CONTRIBUTING.md</a> says how.</p>
+<h2 id="try-it">Try it</h2>
+<p><a href="https://github.com/storkme/hostside/blob/main/scripts/kvm_proof.sh">scripts/kvm_proof.sh</a> is the live proof: real
+Firecracker, the jailer, cgroups v2, the runner, the proxy, the capability
+front, the broker and the gateway, inside a docker container that holds the
+runner unit's capabilities and <code>/dev/kvm</code>, with a stand-in
+code host in GitHub's place. It runs <code>scripts/cap_smoke.py</code> across its
+phases. A default run leaves out the last one, which runs Anthropic's CLI in
+a guest against the stand-in model API: it needs that CLI's executable, named
+in <code>SB_CLAUDE_BIN</code>. Its header lists every environment variable. Build what
+it needs first; it runs no cargo and builds no image:</p>
+<pre tabindex="0"><code class="language-sh">image/fetch-kernel.sh   <span class="hl-comment"># the kernel and Firecracker, into the cache directory</span>
+image/build.sh          <span class="hl-comment"># the guest agent, docker build, export, mke2fs -d</span>
+cargo build --release --locked
+scripts/kvm_proof.sh
+</code></pre>
+<p>The proof wants the whole-workspace build, the one of <em>Build and test</em>. A
+build of named packages (<code>-p</code>) turns one shared crate's features on
+differently, so cargo compiles the broker and the gateway again, and the
+binaries are not the ones the tests were built with.</p>
+<p>A pass prints <code>Summary: N/N checks passed</code>, the two numbers the same, and
+exits 0. That line is not the last one: the stack's logs follow it, so search
+the output for <code>Summary:</code>. A run takes about a minute once everything is
+built (48 s on a desktop machine, 2026-12-06).</p>
+<p>You need a user who can run docker. That user need not be able to open
+<code>/dev/kvm</code> (need not be in group <code>kvm</code>): docker's daemon, as root, gives the
+container the device. No credential outlives the run: the stand-in App's key
+is made inside the container and goes with it.</p>
+<p>To develop a consumer against a real stack, <code>SB_HOLD=1</code> sets the same stack
+up and, in place of the smoke test, stays up:</p>
+<pre tabindex="0"><code class="language-sh"><span class="hl-var">SB_HOLD</span><span class="hl-punct">=</span><span class="hl-number">1</span> <span class="hl-var">SB_HOLD_DIR</span><span class="hl-punct">=</span>/path/to/a/directory/of/yours scripts/kvm_proof.sh
+</code></pre>
+<p>It defines one agent, <code>dev</code>, whose API socket is <code>$SB_HOLD_DIR/dev/api.sock</code>
+and whose caller is your uid, prints a block saying so, and stops when
+<code>$SB_HOLD_DIR/stop</code> exists, on SIGTERM, or after <code>SB_HOLD_MAX_SECS</code> (12 hours
+by default). <a href="cap.html">docs/cap.md</a>, <em>A local stack to develop a consumer
+against</em>, has the details. The image is described in
+<a href="https://github.com/storkme/hostside/blob/main/image/README.md">image/README.md</a>.</p>
+<p>Once it has printed <code>=== HELD-OPEN STACK: up ===</code>, the usual flow, from
+another shell, with <code>SB_HOLD_DIR</code> the same directory:</p>
+<pre tabindex="0"><code class="language-sh"><span class="hl-var">SB_HOLD_DIR</span><span class="hl-punct">=</span>/path/to/a/directory/of/yours
+c<span class="hl-punct">(</span><span class="hl-punct">)</span> <span class="hl-punct">{</span> curl -s --unix-socket <span class="hl-string">"</span><span class="hl-var">$SB_HOLD_DIR</span><span class="hl-string">/dev/api.sock"</span> <span class="hl-string">"</span><span class="hl-var">$@</span><span class="hl-string">"</span><span class="hl-punct">;</span> echo<span class="hl-punct">;</span> <span class="hl-punct">}</span>
+c http://broker/v1/status
+c -X POST http://broker/v1/sandboxes -d <span class="hl-string">'{"task":"smoke","persistent":true}'</span>
+c -X POST http://broker/v1/sandboxes/sw-dev-1/commands -d <span class="hl-string">'{"command":"echo","args":["hi"]}'</span>
+c -X POST http://broker/v1/sandboxes/sw-dev-1/commands -d <span class="hl-string">'{"command":"sleep","args":["30"],"detach":true}'</span>
+c http://broker/v1/sandboxes/sw-dev-1/commands
+c <span class="hl-string">'http://broker/v1/sandboxes/sw-dev-1/commands/c-2?wait=5'</span>
+c -X POST http://broker/v1/sandboxes/sw-dev-1/stop
+c -X POST http://broker/v1/sandboxes/sw-dev-1/resume -d <span class="hl-string">'{"disk_mb":4096}'</span>
+c -X DELETE http://broker/v1/sandboxes/sw-dev-1
+</code></pre>
+<p>The create's answer names the sandbox: <code>sw-dev-1</code> is a new stack's first, and
+the number goes up with every create. A create that names no <code>timeout_ms</code>
+gets five minutes. This sandbox holds no capability and has no network: <code>dev</code>
+has no default grant set and, without more, the one profile, <code>deny-all</code>.
+<code>"grant_set":"work"</code> in the create gives it the stack's Git and pull-request
+capabilities. A stack started with <code>SB_HOLD_PROFILES=deps-npm</code> as well has a
+profile of that name, which allows the real <code>registry.npmjs.org</code>:
+<code>"profile":"deps-npm"</code> in the create puts the sandbox on it, and
+<code>c -X PUT http://broker/v1/sandboxes/sw-dev-1/profile -d '{"profile":"deny-all"}'</code>
+cuts it off again.</p>
+<p><code>scripts/broker_smoke.py SOCKET</code> runs a sample flow against a running broker
+that has a runner. It needs an agent with a profile <code>deps-npm</code> and the
+default profile rule (<code>tighten-only</code>), and its guest asks the real
+<code>registry.npmjs.org</code> for one package's version. On a held stack started with
+<code>SB_HOLD_PROFILES=deps-npm</code> (the socket is <code>"$SB_HOLD_DIR/dev/api.sock"</code>)
+every check passes but <code>widen refused</code>, and it exits 1: <code>dev</code>'s rule is
+<code>own-profiles</code>, which lets a sandbox back onto a profile of its own.</p>
+<h3 id="the-broker-alone">The broker alone</h3>
+<p>Without a runner, <code>--check-config</code> and <code>/v1/status</code> still work. Nothing that
+needs a guest does: a create answers 502 <code>broker_upstream</code>, "the runner did
+not answer a create".</p>
+<p><strong>Warning:</strong> the sweep runs at start. It deletes any guest on its runners
+whose id has this database's tag (<code>v-&lt;tag&gt;-&lt;n&gt;</code>) and that isn't in its own
+table; every other guest is only logged. A fresh database makes a fresh tag,
+so it never deletes another broker's guests.</p>
+<pre tabindex="0"><code class="language-sh">mkdir -p /tmp/sb
+cat <span class="hl-punct">&gt;</span> /tmp/sb/config.toml <span class="hl-punct">&lt;&lt;</span><span class="hl-punct">EOF</span>
+<span class="hl-string">db_path = "/tmp/sb/broker.db"</span>
+<span class="hl-string">metrics_listen = "127.0.0.1:9474"</span>
+<span class="hl-string">[runners.local]</span>
+<span class="hl-string">socket = "/tmp/sb/runner.sock"</span>
+<span class="hl-string">[sweep]</span>
+<span class="hl-string">interval_secs = 0</span>
+<span class="hl-string">[cap_groups.mybot]</span>
+<span class="hl-string">[agents.mybot]</span>
+<span class="hl-string">cap_group = "mybot"</span>
+<span class="hl-string">listen = { kind = "unix", path = "/tmp/sb/mybot/api.sock", uid = $(id -u) }</span>
+<span class="hl-string">persistent_allowed = true</span>
+<span class="hl-string">max_persistent = 2</span>
+<span class="hl-string">timeout_max_ms = 600000</span>
+<span class="hl-string">extend_max_ms = 60000</span>
+<span class="hl-string">profiles.deps-npm = { allow = ["registry.npmjs.org"] }</span>
+<span class="hl-punct">EOF</span>
+target/release/sandbox-broker --check-config /tmp/sb/config.toml
+target/release/sandbox-broker --config /tmp/sb/config.toml <span class="hl-punct">&amp;</span>
+<span class="hl-var">broker</span><span class="hl-punct">=</span><span class="hl-var">$!</span>
+<span class="hl-keyword">for</span> i <span class="hl-keyword">in</span> <span class="hl-punct">$(</span>seq <span class="hl-number">30</span><span class="hl-punct">)</span><span class="hl-punct">;</span> <span class="hl-keyword">do</span> curl -sf --unix-socket /tmp/sb/mybot/api.sock http://broker/v1/status <span class="hl-punct">&amp;&amp;</span> <span class="hl-keyword">break</span><span class="hl-punct">;</span> sleep <span class="hl-number">1</span><span class="hl-punct">;</span> <span class="hl-keyword">done</span><span class="hl-punct">;</span> echo
+kill <span class="hl-var">$broker</span>
+</code></pre>
+<p>The loop asks until the socket answers, for at most 30 s: the broker, started
+in the background, is not listening yet when the next line runs. <code>kill $broker</code> stops it. Keep socket paths short: unix socket paths are capped at
+108 bytes.</p>
+<p><a href="https://github.com/storkme/hostside/blob/main/deploy/">deploy/</a> has example configs, the systemd units and the tmpfiles.d
+snippets: <code>scripts/install.sh</code> installs the units and the snippets
+(<a href="install.html">docs/install.md</a>); copy and edit the configs, and see
+<a href="config-map.html">docs/config-map.md</a> for which values must agree across
+them. <code>--check-config</code> checks a config against the host's users, so it passes only once the users exist. It does not look at the
+socket directories: make them with the client lines in
+<code>/etc/tmpfiles.d/sandbox-broker-clients.conf</code> before the first start.</p>
+      <nav class="pager" aria-label="Adjacent pages">
+        <a class="prev" href="./quickstart.html"><span>Previous</span><strong>← Quickstart</strong></a>
+        <a class="next" href="./channels.html"><span>Next</span><strong>Ways out →</strong></a>
+      </nav>
+      <footer class="doc-foot">
+        Source: <a href="https://github.com/storkme/hostside/blob/main/README.md">README.md</a>
+      </footer>
+    </article>
+  </main>
+  <aside class="toc" aria-label="On this page">
+<h2>On this page</h2>
+<ul>
+<li class="toc-2"><a href="#requirements">Requirements</a></li>
+<li class="toc-2"><a href="#build-and-test">Build and test</a></li>
+<li class="toc-2"><a href="#try-it">Try it</a></li>
+<li class="toc-3"><a href="#the-broker-alone">The broker alone</a></li>
+</ul>
+</aside>
+</div>
+<script>
+(function () {
+  var btn = document.querySelector(".nav-toggle");
+  var nav = document.getElementById("site-nav");
+  if (btn && nav) {
+    btn.addEventListener("click", function () {
+      var open = nav.classList.toggle("open");
+      btn.setAttribute("aria-expanded", open ? "true" : "false");
+    });
+    document.addEventListener("keydown", function (e) {
+      if (e.key === "Escape" && nav.classList.contains("open")) {
+        nav.classList.remove("open");
+        btn.setAttribute("aria-expanded", "false");
+        btn.focus();
+      }
+    });
+  }
+  var tocLinks = [].slice.call(document.querySelectorAll(".toc a[href^='#']"));
+  if (!tocLinks.length) return;
+  var targets = tocLinks.map(function (a) {
+    return { link: a, el: document.getElementById(a.getAttribute("href").slice(1)) };
+  }).filter(function (t) { return t.el; });
+  if (!targets.length) return;
+  function mark(active) {
+    targets.forEach(function (t) {
+      var on = t === active;
+      t.link.classList.toggle("active", on);
+      if (on) t.link.setAttribute("aria-current", "location");
+      else t.link.removeAttribute("aria-current");
+    });
+  }
+  function pick() {
+    var top = 96;
+    var cur = targets[0];
+    for (var i = 0; i < targets.length; i++) {
+      if (targets[i].el.getBoundingClientRect().top <= top) cur = targets[i];
+      else break;
+    }
+    mark(cur);
+  }
+  var ticking = false;
+  addEventListener("scroll", function () {
+    if (ticking) return;
+    ticking = true;
+    requestAnimationFrame(function () { ticking = false; pick(); });
+  }, { passive: true });
+  pick();
+})();
+</script>
+</body>
+</html>

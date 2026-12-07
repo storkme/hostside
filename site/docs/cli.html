@@ -1,0 +1,422 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Command-line client · hostside</title>
+<meta name="description" content="hostside is a client for the broker&#x27;s /v1 API (SPEC.md) on your agent&#x27;s own Unix socket: sandboxes, commands in them, files in and out, a forward to a">
+<link rel="canonical" href="https://hostside.dev/docs/cli.html">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="hostside">
+<meta property="og:title" content="Command-line client · hostside">
+<meta property="og:description" content="hostside is a client for the broker&#x27;s /v1 API (SPEC.md) on your agent&#x27;s own Unix socket: sandboxes, commands in them, files in and out, a forward to a">
+<meta name="twitter:card" content="summary">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="./docs.css">
+<script>document.documentElement.classList.add("js");</script>
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<header class="topbar">
+  <a class="wm" href="../index.html"><b>host</b><i>side</i></a>
+  <a class="crumb" href="./index.html">Docs</a>
+  <a class="out" href="https://github.com/storkme/hostside">GitHub</a>
+</header>
+<div class="nav-bar">
+  <button type="button" class="nav-toggle" aria-expanded="false" aria-controls="site-nav">Contents</button>
+</div>
+<div class="shell">
+  <nav class="sidebar" id="site-nav" aria-label="Documentation">
+<div class="nav-sec">
+<h2>Start</h2>
+<ul>
+<li><a href="./index.html">Overview</a></li>
+<li><a href="./install.html">Install</a></li>
+<li><a href="./quickstart.html">Quickstart</a></li>
+<li><a href="./run-it.html">Run it</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Concepts</h2>
+<ul>
+<li><a href="./channels.html">Ways out</a></li>
+<li><a href="./capabilities.html">Capabilities</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Guides</h2>
+<ul>
+<li><a href="./recipes.html">Recipes</a></li>
+<li><a href="./config-cookbook.html">Config cookbook</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Operate</h2>
+<ul>
+<li><a href="./config-map.html">Config map</a></li>
+<li><a href="./runner.html">The runner</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Security</h2>
+<ul>
+<li><a href="./security.html">Security model</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Reference</h2>
+<ul>
+<li><a href="./spec.html">API specification</a></li>
+<li><a href="./cli.html" aria-current="page">Command-line client</a></li>
+<li><a href="./cap.html">The capability gateway</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Internals</h2>
+<ul>
+<li><a href="./engine.html">Engine</a></li>
+<li><a href="./layout.html">Layout</a></li>
+</ul>
+</div>
+  </nav>
+  <main class="content" id="content">
+    <article class="doc">
+<aside class="alpha-note" role="note"><strong>Alpha docs.</strong> This is alpha software. These pages have not been thoroughly reviewed yet, and they will change. Read the <a href="./security.html#known-gaps">known gaps</a> before you rely on it, or <a href="https://github.com/storkme/hostside/issues/new/choose">send feedback</a>.</aside>
+<h1 id="hostside-the-command-line-client">hostside, the command-line client</h1>
+<p><code>hostside</code> is a client for the broker's <code>/v1</code> API (<a href="spec.html">SPEC.md</a>) on
+your agent's own Unix socket: sandboxes, commands in them, files in and out,
+a forward to a service inside one, and an interactive shell. It uses the API
+as it is, so it can do nothing a client of the socket could not do with
+<code>curl</code>. <code>hostside schema</code> describes the whole command line to a program as
+one JSON document, and <code>hostside --eli5</code> explains it to a person (<em>Help, the
+schema, completions</em>).</p>
+<h2 id="install">Install</h2>
+<p>It is built with the workspace:</p>
+<pre tabindex="0"><code class="language-sh">cargo build --release --locked
+install -m <span class="hl-number">0755</span> target/release/hostside ~/.local/bin/    <span class="hl-comment"># or anywhere on your PATH</span>
+</code></pre>
+<h2 id="the-socket">The socket</h2>
+<p>The socket is the identity: whoever may connect to an agent's socket is that
+agent, and there is no token (<a href="index.html">README.md</a>, <em>Identity is the
+listener</em>). <code>hostside</code> takes the first of:</p>
+<ol>
+<li><code>--sock PATH</code>;</li>
+<li><code>$HOSTSIDE_SOCK</code>;</li>
+<li><code>/run/sandbox-broker/$USER/api.sock</code>, if it exists.</li>
+</ol>
+<p>With none of them it says which to set, and exits 1 (an attached <code>run</code>, <code>logs</code> and
+<code>shell</code> exit 255 for it, as for any failure of theirs). Against a held stack
+(<code>SB_HOLD=1 scripts/kvm_proof.sh</code>, <a href="index.html">README.md</a>, <em>Try it</em>):</p>
+<pre tabindex="0"><code class="language-sh"><span class="hl-keyword">export</span> <span class="hl-var">HOSTSIDE_SOCK</span><span class="hl-punct">=</span><span class="hl-var">$SB_HOLD_DIR</span>/dev/api.sock
+</code></pre>
+<h2 id="output-and-exit-status">Output and exit status</h2>
+<p>Output is for a person by default: aligned columns, sizes in KiB, MiB and
+GiB, durations as <code>4m30s</code>, times as how long ago or how soon. <code>--json</code> prints
+the broker's JSON as it came instead (for <code>run</code> and <code>logs</code>, its ND-JSON
+lines), and on a refusal also prints the broker's error body on stdout.</p>
+<p>A refusal is one line on stderr, the broker's code and message, with its
+extra fields and the HTTP status:</p>
+<pre tabindex="0"><code>hostside: broker_quota: the agent's running cap is reached (cap: running, scope: agent) [HTTP 403]
+</code></pre>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>exit</th><th>when</th></tr></thead><tbody><tr><td>0</td><td>done</td></tr><tr><td>1</td><td>the broker refused, or could not be reached: every command but an attached <code>run</code>, <code>logs</code> and <code>shell</code>, which exit 255 for it (<code>forward</code>: its listener could not be set up)</td></tr><tr><td>2</td><td>a usage error</td></tr><tr><td>the command's own</td><td><code>run</code>, <code>logs</code> and <code>shell</code> exit with the command's exit status (<code>shell</code>: 128 + n for a command ended by signal n)</td></tr><tr><td>124</td><td><code>run</code> or <code>logs</code>: the command reached its timeout and was killed</td></tr><tr><td>127</td><td><code>run</code> or <code>logs</code>: the command could not be started (no exit code); <code>shell</code>: the image has no <code>/usr/local/bin/hostside-pty</code></td></tr><tr><td>129, 131, 143</td><td><code>shell</code>: hostside itself was ended by SIGHUP (or the local terminal's input ended), SIGQUIT or SIGTERM, before the session opened or during it; the shell there was hung up</td></tr><tr><td>130</td><td><code>run</code>: interrupted by Ctrl-C (the command was sent SIGTERM); <code>shell</code>: ended by SIGINT, as above</td></tr><tr><td>255</td><td>an attached <code>run</code>, <code>logs</code> and <code>shell</code>: hostside, the broker or the stream failed (as ssh does): no socket, a refusal before the stream, an error line on the stream, a stream that broke; <code>shell</code> also when it disconnected (<code>~.</code>)</td></tr></tbody></table></div>
+<p>Durations are <code>90</code> (seconds), <code>500ms</code>, <code>30s</code>, <code>10m</code>, <code>2h</code>, <code>1h30m</code>, <code>2d</code>.
+Sizes are <code>512M</code>, <code>512MiB</code>, <code>2G</code>, <code>1.5GiB</code> (all 1024-based); for <code>--mem</code> and
+<code>--disk</code> a bare number is MiB. Sizes are shown in MiB and GiB.</p>
+<h2 id="help-the-schema-completions">Help, the schema, completions</h2>
+<p><code>hostside --help</code> and <code>hostside COMMAND --help</code> are terse, for agents and
+engineers: the usage, and one line per command or flag. <code>--eli5</code> says it in
+plain words instead: what the command does, an example or two, what to watch
+for, and its exit codes. It works alone (<code>hostside --eli5</code>, <code>hostside run --eli5</code>), before the command word too (<code>hostside --eli5 run</code>), and with <code>help</code>
+(<code>hostside help run --eli5</code>). Of <code>-h</code>, <code>--help</code> and <code>--eli5</code>, the first on the
+line is the one that prints. <code>hostside help COMMAND</code> is <code>hostside COMMAND --help</code>. A <code>--eli5</code> that is an option's value (<code>--task --eli5</code>) or a word of
+run's or shell's command is not the flag.</p>
+<p><code>hostside schema</code> prints one JSON document that describes the whole command
+line for a program: the version, the socket rule, the environment variables,
+the exit codes, the duration and size syntax, the root's own flag (<code>-V</code>)
+beside the global ones (<code>--sock</code>, <code>--json</code>, <code>-h</code>/<code>--help</code>, <code>--eli5</code>), and for every command its description, its
+positionals (name, required, repeated, whether it takes everything after it,
+its possible values, its default) and its flags (long, short, value name,
+repeated, possible values, conflicts, requires, default), the groups that are
+a rule (<code>grants</code>: one of its three ways), what stdout carries without
+<code>--json</code> and with it, and its exit codes. A conflict is listed on both of its
+flags; a default is <code>null</code> for a flag, and for an option the broker's to
+decide (the help says which) unless hostside applies one (<code>kill --signal TERM</code>); an exit code is a number, or <code>null</code> for the command's own exit
+status, which is no one number. The commands, positionals, flags and groups
+are read from the parser itself, so they cannot drift from it.</p>
+<pre tabindex="0"><code class="language-sh">hostside schema <span class="hl-punct">|</span> jq <span class="hl-string">'.commands.run.flags[].long'</span>
+</code></pre>
+<p><code>hostside completions SHELL</code> prints a completion script for bash, zsh, fish,
+elvish or PowerShell. Install it once, for your shell:</p>
+<pre tabindex="0"><code class="language-sh">hostside completions bash <span class="hl-punct">&gt;</span> ~/.local/share/bash-completion/completions/hostside
+hostside completions zsh <span class="hl-punct">&gt;</span> <span class="hl-string">"</span><span class="hl-var">${fpath[1]}</span><span class="hl-string">/_hostside"</span>        <span class="hl-comment"># and start a new zsh</span>
+hostside completions fish <span class="hl-punct">&gt;</span> ~/.config/fish/completions/hostside.fish
+hostside completions elvish <span class="hl-punct">&gt;</span> ~/.elvish/completions/hostside.elv
+hostside completions powershell <span class="hl-punct">&gt;&gt;</span> <span class="hl-var">$PROFILE</span>
+</code></pre>
+<p>A misspelt command is answered with the similar ones (<code>hostside sho</code>: <code>stop</code>,
+<code>show</code>) and exit 2. A usage error is one of clap's: its line, the usage, and
+the way to the help. Help and usage errors are styled on a terminal and plain
+elsewhere, or with <code>NO_COLOR</code> set (<code>CLICOLOR_FORCE</code> styles them anyway).
+hostside's own error lines (<code>hostside: code: message ...</code>) are always plain
+and one line, for scripts.</p>
+<h2 id="commands">Commands</h2>
+<p><strong><code>status</code></strong>: your agent's profiles, grants and grant sets, caps and usage.</p>
+<pre tabindex="0"><code class="language-sh">hostside status
+</code></pre>
+<p><strong><code>ls</code></strong>, <strong><code>show BOX</code></strong>: your sandboxes, or one in full. <code>ls -q</code> prints the
+names alone, one per line, for scripts and completions (<code>for b in $(hostside ls -q)</code>).</p>
+<pre tabindex="0"><code class="language-sh">hostside ls
+hostside ls -q
+hostside show sw-dev-1
+</code></pre>
+<p><strong><code>new</code></strong>: creates a sandbox, waits until it runs, and prints its name, so
+<code>box=$(hostside new)</code> works. <code>--task TEXT</code>, <code>--profile NAME</code>, <code>--keep</code> (a
+persistent sandbox: its workspace is kept when it stops), <code>--keep-for DURATION</code> (how long a stopped kept workspace lasts), <code>--vcpus N</code>, <code>--mem SIZE</code>, <code>--disk SIZE</code>, <code>--timeout DURATION</code> (the session's), <code>--grant NAME</code>
+(repeated) or <code>--grant-set NAME</code> or <code>--no-grants</code>, <code>--env NAME=VALUE</code>
+(repeated), <code>--git URL [--rev REV] [--depth N]</code> (a public clone into
+<code>/work/sandbox</code>), <code>--from BOX</code> (a copy of a stopped kept sandbox). hostside
+sends only what you give: what you leave out (sizes, the session's time, the
+profile, the grants) comes from the broker's config for your agent, and what
+you give the broker may clamp (SPEC.md, <em>Limits</em>).</p>
+<pre tabindex="0"><code class="language-sh"><span class="hl-var">box</span><span class="hl-punct">=</span><span class="hl-punct">$(</span>hostside new --task review --keep --mem 2G --timeout 30m --grant-set work<span class="hl-punct">)</span>
+</code></pre>
+<p><strong><code>run BOX [OPTIONS] CMD [ARGS...]</code></strong>: runs a command and streams its stdout
+and stderr to yours as they come; exits with its exit status. Everything from
+the first word after <code>BOX</code> that is not an option belongs to the command (use
+<code>--</code> before a command that starts with <code>-</code>). <code>--cwd DIR</code>, <code>--env NAME=VALUE</code>, <code>--sudo</code>, <code>--timeout DURATION</code>, <code>--detach</code> (prints the
+command's id). A stream that ends in an error line (<code>broker_stream_cap</code>) or a
+timeout says so on stderr and exits non-zero. A refusal before the stream
+(<code>broker_not_running</code>, as an HTTP error answer) is one line on stderr and
+exit 255.</p>
+<pre tabindex="0"><code class="language-sh">hostside run sw-dev-1 -- npm test
+hostside run sw-dev-1 --sudo --env DEBIAN_FRONTEND=noninteractive -- apt-get install -y jq
+</code></pre>
+<p>Ctrl-C stops the command too, as ssh does: hostside sends it SIGTERM, waits
+up to 3 s for its end, says in one line what happened, and exits 130. It
+takes the command's id from the response's <code>Broker-Command-Id</code> header (a
+Ctrl-C before the broker's answer waits for it, up to 30 s, since the command
+may be starting). Against an older broker without that header, it falls back
+to finding the one command whose start the broker recorded while the run's
+request was on its way (if that command has already ended, or no such command
+or more than one is found, it stops none and says so). A second Ctrl-C, or a
+kill that fails, just exits. Any other way hostside ends (SIGTERM, a lost
+connection) leaves the command running, as every command is the guest's to
+keep (SPEC.md, <em>Commands</em>): <code>hostside cmds</code> finds it and <code>hostside kill</code>
+stops it.</p>
+<p><strong><code>cmds BOX [ID]</code></strong>, <strong><code>logs BOX ID [--tail SIZE]</code></strong>, <strong><code>kill BOX ID [--signal SIG]</code></strong>: the sandbox's commands (newest first), one of them, its
+output (followed while it runs, and exiting as <code>run</code> does), and a signal
+(<code>TERM</code> by default; a number or a name).</p>
+<pre tabindex="0"><code class="language-sh"><span class="hl-var">id</span><span class="hl-punct">=</span><span class="hl-punct">$(</span>hostside run sw-dev-1 --detach -- make -j2<span class="hl-punct">)</span>
+hostside logs sw-dev-1 <span class="hl-string">"</span><span class="hl-var">$id</span><span class="hl-string">"</span> --tail 4K
+hostside kill sw-dev-1 <span class="hl-string">"</span><span class="hl-var">$id</span><span class="hl-string">"</span> --signal INT
+</code></pre>
+<p><strong><code>cp SRC DST</code></strong>: one side is <code>BOX:PATH</code>.</p>
+<ul>
+<li>In: a file, or a directory with everything under it: files, directories
+and symlinks (a fifo, socket or device stops the copy before a byte is
+sent; the sandbox refuses the whole upload, as <code>escape</code>, when a symlink's
+target leads out of what is copied). It goes up as one tar.gz (<code>PUT …/files</code>), which the sandbox
+unpacks and merges into what is there. <code>PATH</code> ending in <code>/</code> is a directory
+to copy into, under the local name; otherwise <code>PATH</code> is the copy's own name.
+A relative <code>PATH</code> is under <code>/work/sandbox</code>. Modes are kept (at most <code>0777</code>);
+the owner is the sandbox user. Refused while the sandbox's profile is
+allow-all, and up to the agent's upload cap (<code>hostside status</code>). An upload
+marks the sandbox tainted where the agent's <code>uploads_taint</code> is on (SPEC.md,
+<em>State</em>).</li>
+<li>Out: one regular file (the API reads files, not directories, and never
+follows a symlink). <code>LOCAL</code> may be a directory to copy into. The file is
+written aside and renamed at the end, so a transfer that breaks leaves no
+short file behind.</li>
+<li><code>-</code> is stdin (read whole) or stdout.</li>
+</ul>
+<pre tabindex="0"><code class="language-sh">hostside cp ./src sw-dev-1:/work/sandbox/
+hostside cp sw-dev-1:coverage/report.txt .
+hostside cp sw-dev-1:out.json - <span class="hl-punct">|</span> jq .
+</code></pre>
+<p><strong><code>profile BOX PROFILE</code></strong>, <strong><code>grants BOX ...</code></strong>, <strong><code>extend BOX [DURATION]</code></strong>: a network profile (your agent's rule decides which moves it
+allows), the capability grants (<code>--grant NAME</code>, repeated, or <code>--grant-set NAME</code>, or <code>--no-grants</code>), and the session's expiry (by <code>DURATION</code>, or with
+none given by your agent's extend cap as <code>hostside status</code> shows it; clamped
+to the extend cap and to what is left of the session's lifetime).</p>
+<pre tabindex="0"><code class="language-sh">hostside profile sw-dev-1 deny-all
+hostside extend sw-dev-1 15m
+</code></pre>
+<p><strong><code>stop BOX</code></strong>, <strong><code>resume BOX</code></strong>, <strong><code>rm BOX</code></strong>: stop it (it prints what the
+session used; a kept sandbox keeps its workspace, and a sandbox that is not
+kept is gone), boot a kept one again (<code>--disk SIZE</code> grows it; the grant
+options select among those it had), and delete it with its workspace.</p>
+<pre tabindex="0"><code class="language-sh">hostside stop sw-dev-1 <span class="hl-punct">&amp;&amp;</span> hostside resume sw-dev-1
+hostside rm sw-dev-1
+</code></pre>
+<p><strong><code>forward BOX TARGET [--listen-tcp ADDR | --listen-unix PATH]</code></strong>: a local
+listener whose every connection is a stream of its own (<code>POST …/stream</code>) to
+<code>TARGET</code> in the sandbox: a TCP port on the guest's loopback (neither 1080 nor
+2500), or a Unix socket's path under <code>/work/</code> or <code>/run/</code>. It does what
+<a href="https://github.com/storkme/hostside/blob/main/scripts/sb_forward.py">scripts/sb_forward.py</a> does: half-close travels
+both ways, and both sockets are closed however a stream ends. Anyone who can
+connect to the listener reaches the service, so <code>--listen-tcp</code> takes loopback
+addresses alone (<code>127.0.0.1:PORT</code>, <code>[::1]:PORT</code>, <code>localhost</code>; port 0 picks
+one, and <code>--listen-unix</code> makes its socket 0600 from its first moment and
+removes it at the end. For a port <code>TARGET</code> the default listener is <code>127.0.0.1</code>
+and the same port; a socket <code>TARGET</code> needs <code>--listen-unix</code> or <code>--listen-tcp</code>.
+Each open connection holds one of the agent's long-call slots. It exits 1
+only when the listener cannot be set up; a stream the broker refuses or that
+fails is logged on stderr (<code>hostside forward: stream 1: refused: ...</code>) and
+the listener goes on. Ctrl-C (or SIGTERM, or SIGHUP) stops it, exit 0.</p>
+<pre tabindex="0"><code class="language-sh">hostside run sw-dev-1 --detach -- python3 -m http.server <span class="hl-number">8080</span> --bind 127.0.0.1
+hostside forward sw-dev-1 <span class="hl-number">8080</span> <span class="hl-punct">&amp;</span>
+curl http://127.0.0.1:8080/
+</code></pre>
+<h2 id="the-shell">The shell</h2>
+<pre tabindex="0"><code class="language-sh">hostside shell sw-dev-1                  <span class="hl-comment"># bash -l</span>
+hostside shell sw-dev-1 --sudo -- htop   <span class="hl-comment"># any command, on a terminal, as root</span>
+</code></pre>
+<p><code>hostside shell BOX [--cwd DIR] [--env NAME=VALUE]... [--sudo] [--timeout DURATION] [-- CMD...]</code> is an interactive terminal in the sandbox, like <code>ssh</code>:</p>
+<ul>
+<li>Your terminal is in raw mode for the session, so Ctrl-C, Ctrl-Z, Ctrl-D
+and the rest go to the sandbox. It is restored when hostside ends, on
+every way out it can see: the shell's exit, <code>~.</code>, an error, a panic, and
+SIGTERM, SIGHUP, SIGINT or SIGQUIT sent to it. (A <code>kill -9</code> cannot be
+seen: <code>reset</code> fixes the terminal then.)</li>
+<li><code>~.</code> first on a line disconnects; <code>~~</code> sends one <code>~</code>. There is no other
+escape.</li>
+<li>It exits with the shell's exit status (128 + n for a shell ended by signal
+n), 128 + n when hostside itself was ended by signal n (143 for SIGTERM,
+130 for SIGINT), 255 when it disconnected or failed (no socket, a
+refusal), and 127 when the sandbox's image has no <code>hostside-pty</code>.</li>
+<li><code>TERM</code> is yours (else <code>xterm-256color</code>), and the initial size is your
+terminal's. A resize (SIGWINCH) is sent on as it happens.</li>
+<li>A stop signal (Ctrl-C included) while the session is being set up stops
+hostside and the helper both; so does any failure to open the session.</li>
+</ul>
+<p>How it works, with no change to the broker or the guest agent:</p>
+<ol>
+<li>A small static helper
+(<a href="https://github.com/storkme/hostside/blob/main/crates/cli/src/bin/hostside_pty.rs">crates/cli/src/bin/hostside_pty.rs</a>,
+installed at <code>/usr/local/bin/hostside-pty</code> in the sandbox image) is started
+as a <strong>detached command</strong>. It lives in the image rather than being uploaded:
+an upload would mark the sandbox tainted and is refused on an allow-all
+profile.</li>
+<li>The helper <code>lstat</code>s <code>/work</code> and refuses to run unless it is a real
+directory (not a symlink) owned by root with the sticky bit set (as the
+guest agent makes <code>/work</code>, mode <code>1777</code>, like <code>/tmp</code>) or owned by the
+helper's own uid (and not world-writable without sticky). Because a
+root-owned sticky directory lets only root or an entry's own uid rename or
+unlink entries in it, no other guest user can swap or remove what the
+helper puts there. Inside <code>/work</code>, the helper creates a fresh private
+directory <code>/work/.hostside-XXXXXX</code> with <code>mkdtemp(3)</code> (mode <code>0700</code>, owned
+by the helper's user), listens there on a socket with a random name made
+<code>0600</code>, prints a ready line carrying the socket's full path (which
+hostside reads from the command's log), and takes exactly one connection.
+Then it removes the socket and its private directory (and does so on every
+way out) and starts the shell on a new pseudo-terminal, with the command's
+user, directory and environment.</li>
+<li>hostside opens that socket as a <code>/stream</code>, and both ends speak small
+frames: bytes either way, a window size, and at the end the shell's exit
+status.</li>
+<li>When the shell exits, the helper sends what it printed last and its
+status, and exits with it. When the connection ends first (<code>~.</code>, a lost
+connection, hostside killed), it hangs the shell up (SIGHUP to its process
+group, then SIGKILL after 3 s). It leaves no files.</li>
+</ol>
+<p>What it costs and what to know:</p>
+<ul>
+<li><strong>It needs an image built with <code>/usr/local/bin/hostside-pty</code></strong> (no <code>python3</code>
+is needed in the sandbox). Without it, hostside says so and exits 127.</li>
+<li><strong>The helper is a detached command</strong>: it is in <code>hostside cmds</code>, it counts
+against the eight a guest runs at once, it needs a writable <code>/work</code> for
+its socket, and its end sends your agent a <code>done</code> notice
+(<code>cmd_finished</code>), as any detached command's does. Its arguments (its
+socket path, terminal size and shell command) are in the broker's audit as
+any command's are. The open stream holds one long-call slot.</li>
+<li><strong>Anything in the guest that runs as the shell's user (or as root) could
+connect to the helper's socket before hostside does</strong>, in the moment
+between the ready line and hostside's connection. It would get a shell as
+that same user, which it already is, and hostside would fail to connect and
+say so. The helper serves only your own sandbox, and adds no power: a
+caller of the socket can already run any command there.</li>
+<li><strong>The shell lasts as long as the sandbox's session</strong>: at its expiry the
+guest stops, and the shell with it. <code>hostside extend</code> moves the expiry.
+The idle stop does not end it: the helper is a running command, and a
+sandbox with one is not idle (SPEC.md, <em>Idle</em>).</li>
+<li>A <code>--timeout</code> is the helper's command's: at it the helper is killed, and
+the shell is hung up (SIGHUP, as when a terminal closes; a program that
+ignores SIGHUP runs on until the session ends).</li>
+<li><strong>Not handled</strong>: a session cannot be reattached after a disconnect (the
+shell is hung up); no agent or X11 forwarding, no port forwarding inside
+the session (use <code>hostside forward</code>); no escapes besides <code>~.</code> and <code>~~</code>. A
+resize made while the session is being set up is sent once it is open.
+When stdin is not a terminal, nothing is in raw mode, the escape is off,
+and the end of stdin is sent as one Ctrl-D.</li>
+</ul>
+      <nav class="pager" aria-label="Adjacent pages">
+        <a class="prev" href="./spec.html"><span>Previous</span><strong>← API specification</strong></a>
+        <a class="next" href="./cap.html"><span>Next</span><strong>The capability gateway →</strong></a>
+      </nav>
+      <footer class="doc-foot">
+        Source: <a href="https://github.com/storkme/hostside/blob/main/docs/cli.md">docs/cli.md</a>
+      </footer>
+    </article>
+  </main>
+  <aside class="toc" aria-label="On this page">
+<h2>On this page</h2>
+<ul>
+<li class="toc-2"><a href="#install">Install</a></li>
+<li class="toc-2"><a href="#the-socket">The socket</a></li>
+<li class="toc-2"><a href="#output-and-exit-status">Output and exit status</a></li>
+<li class="toc-2"><a href="#help-the-schema-completions">Help, the schema, completions</a></li>
+<li class="toc-2"><a href="#commands">Commands</a></li>
+<li class="toc-2"><a href="#the-shell">The shell</a></li>
+</ul>
+</aside>
+</div>
+<script>
+(function () {
+  var btn = document.querySelector(".nav-toggle");
+  var nav = document.getElementById("site-nav");
+  if (btn && nav) {
+    btn.addEventListener("click", function () {
+      var open = nav.classList.toggle("open");
+      btn.setAttribute("aria-expanded", open ? "true" : "false");
+    });
+    document.addEventListener("keydown", function (e) {
+      if (e.key === "Escape" && nav.classList.contains("open")) {
+        nav.classList.remove("open");
+        btn.setAttribute("aria-expanded", "false");
+        btn.focus();
+      }
+    });
+  }
+  var tocLinks = [].slice.call(document.querySelectorAll(".toc a[href^='#']"));
+  if (!tocLinks.length) return;
+  var targets = tocLinks.map(function (a) {
+    return { link: a, el: document.getElementById(a.getAttribute("href").slice(1)) };
+  }).filter(function (t) { return t.el; });
+  if (!targets.length) return;
+  function mark(active) {
+    targets.forEach(function (t) {
+      var on = t === active;
+      t.link.classList.toggle("active", on);
+      if (on) t.link.setAttribute("aria-current", "location");
+      else t.link.removeAttribute("aria-current");
+    });
+  }
+  function pick() {
+    var top = 96;
+    var cur = targets[0];
+    for (var i = 0; i < targets.length; i++) {
+      if (targets[i].el.getBoundingClientRect().top <= top) cur = targets[i];
+      else break;
+    }
+    mark(cur);
+  }
+  var ticking = false;
+  addEventListener("scroll", function () {
+    if (ticking) return;
+    ticking = true;
+    requestAnimationFrame(function () { ticking = false; pick(); });
+  }, { passive: true });
+  pick();
+})();
+</script>
+</body>
+</html>

@@ -192,10 +192,10 @@ fn handle(mut client: TcpStream, cid: u32, proxy_port: u32, n: u64) {
 ///
 /// - `02`, the proxy's own judgement (the name is not allowed, is no name
 ///   it takes, the port, the address rule, the policy changed): `403`, and
-///   the line ends with a remedy that is conditional, since the code does
-///   not say which of these it was: if the profile is deny-all or its
-///   window has closed, whoever runs the sandbox can open one (no profile
-///   changes a refused port, a bad name or the address rule);
+///   the line names every one of these causes and ends with a remedy,
+///   since the code does not say which of them it was: whoever runs the
+///   sandbox can change the profile (though no profile changes a refused
+///   port, a bad name or the address rule);
 /// - `04`, the outside did not answer (no answer to the lookup, or not in
 ///   time; unreachable; no handshake in time): `504`;
 /// - `05`, the outside refused the connection: `502`;
@@ -203,7 +203,7 @@ fn handle(mut client: TcpStream, cid: u32, proxy_port: u32, n: u64) {
 ///   SOCKS5 among them): `502`.
 fn http_refusal(rep: u8) -> String {
     let (status, text) = match rep {
-        0x02 => ("403 Forbidden", "sandbox: the sandbox's network profile does not allow this connection now; if the profile is deny-all or its window has closed, whoever runs the sandbox can open one for it"),
+        0x02 => ("403 Forbidden", "sandbox: the sandbox's network profile does not allow this connection: the host or port is not on its list, the name or address is one no profile reaches, or the profile is deny-all or its window has closed; whoever runs the sandbox can change the profile"),
         0x04 => ("504 Gateway Timeout", "sandbox: the host could not be reached"),
         0x05 => ("502 Bad Gateway", "sandbox: the host refused the connection"),
         _ => ("502 Bad Gateway", "sandbox: the proxy could not make the connection"),
@@ -421,7 +421,7 @@ mod tests {
     #[test]
     fn a_refusal_in_http_says_which_kind() {
         let cases = [
-            (0x02, "403 Forbidden", "sandbox: the sandbox's network profile does not allow this connection now; if the profile is deny-all or its window has closed, whoever runs the sandbox can open one for it\n"),
+            (0x02, "403 Forbidden", "sandbox: the sandbox's network profile does not allow this connection: the host or port is not on its list, the name or address is one no profile reaches, or the profile is deny-all or its window has closed; whoever runs the sandbox can change the profile\n"),
             (0x04, "504 Gateway Timeout", "sandbox: the host could not be reached\n"),
             (0x05, "502 Bad Gateway", "sandbox: the host refused the connection\n"),
             (0x01, "502 Bad Gateway", "sandbox: the proxy could not make the connection\n"),

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Runs recipes 1 to 5 against a held stack and checks that docs/recipes.md still shows every recipe verbatim.
+"""Runs recipes 1 to 7 against a held stack (the opt-in recipe 6 is compared with the page and never run) and checks
+that docs/recipes.md still shows every recipe verbatim.
 
     python3 scripts/recipes/run_all.py --dir "$SB_HOLD_DIR"            # exit 0: all passed or skipped; 1: a recipe failed or the page differs
     python3 scripts/recipes/run_all.py --dir "$SB_HOLD_DIR" --only 03  # the recipes whose file name holds this; exit 2 if none does

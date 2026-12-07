@@ -1,0 +1,40 @@
+db_path = "/var/lib/sb-cap/audit.db"
+
+[listen]
+front_sock = "/run/sb-cap/front.sock"
+register_sock = "/run/sb-cap/register.sock"
+runner_uid = "root"
+
+[upstreams.github]
+kind = "github_app"
+app_id = 123456
+installations = { "example-org" = 98765432 }
+private_key_file = "/etc/sb-cap/keys/github-app.pem"
+
+[capabilities."git.fetch"]
+kind = "git_fetch"
+upstream = "github"
+permissions = { contents = "read" }
+ceiling = { per_day = 200, per_minute = 20, concurrent = 4, body_max_bytes = 2097152, response_max_bytes = 268435456 }
+
+[capabilities."git.push"]
+kind = "git_push"
+upstream = "github"
+permissions = { contents = "write" }
+branch_prefix = "bot/"
+allow_update_existing = true
+ceiling = { per_day = 100, per_minute = 10, concurrent = 2, pack_max_bytes = 16777216, response_max_bytes = 1048576 }
+
+[capabilities."github.pr"]
+kind = "http_route"
+upstream = "github"
+permissions = { pull_requests = "write", contents = "read" }
+methods = ["POST"]
+path_template = "/repos/{owner}/{repo}/pulls"
+github_owner_placeholder = "owner"
+github_repo_placeholder = "repo"
+allow_headers = ["content-type", "accept", "x-github-api-version"]
+body_keys = ["title", "body", "head", "base", "draft"]
+github_pull_head_prefix = "bot/"
+github_pull_head_key = "head"
+ceiling = { per_day = 50, per_minute = 5, concurrent = 2, body_max_bytes = 65536, response_max_bytes = 1048576 }

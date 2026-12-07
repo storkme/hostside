@@ -59,8 +59,10 @@ broker no longer knows, and starts nothing. A create boots a guest in about
 
 ## Requirements
 
-- Linux on x86-64 with KVM: `/dev/kvm` and `/dev/vhost-vsock`, and cgroups v2.
-  The runner runs as root (the jailer needs it) and gives each guest and each
+- Linux on x86-64 with KVM: `/dev/kvm`, and cgroups v2. A guest's vsock needs
+  no module or device on the host (it is Firecracker's own, over a Unix
+  socket in the guest's jail), so `vhost_vsock` may stay unloaded. The
+  runner runs as root (the jailer needs it) and gives each guest and each
   proxy a uid of its own.
 - Docker, to build the guest image and to run the live proof.
 - Rust, stable, with the `x86_64-unknown-linux-musl` target for `sb-agent`
@@ -83,8 +85,8 @@ What each activity needs:
 |---|---|
 | `cargo test --workspace --locked` | Rust stable and a C linker; no KVM, docker or network at run time |
 | `image/fetch-kernel.sh` | `curl`, `sha256sum`, `sed`, `grep`, `tar`, network access to the two hosts above |
-| `image/build.sh` | docker; cargo with the musl target (it builds `sb-agent` and two helpers, `git-remote-cap` and `sb-cap-relay`, static); `strip`; `taskset`; `git` (it stamps the build with the commit); network access for the docker build, which installs Ubuntu packages and downloads Rust and Node; root inside a container, which docker gives |
-| `scripts/kvm_proof.sh` | the above done first; `/dev/kvm`, `/dev/vhost-vsock`, cgroups v2; a user who can run docker, who need not be able to open the two devices (docker's daemon, as root, gives them to the container). The container it starts runs the image `image/build.sh` tagged `sandbox-base:local` (or `SB_IMAGE_TAG`), which holds the Python 3, Git, OpenSSL, curl and e2fsprogs the script needs; the script builds and pulls nothing itself |
+| `image/build.sh` | docker; cargo with the musl target (it builds `sb-agent` and three helpers, `git-remote-cap`, `sb-cap-relay` and `hostside-pty`, static); `strip`; `taskset`; `git` (it stamps the build with the commit); network access for the docker build, which installs Ubuntu packages and downloads Rust and Node; root inside a container, which docker gives |
+| `scripts/kvm_proof.sh` | the above done first; `/dev/kvm`, cgroups v2; a user who can run docker, who need not be able to open the device (docker's daemon, as root, gives it to the container). The container it starts runs the image `image/build.sh` tagged `sandbox-base:local` (or `SB_IMAGE_TAG`), which holds the Python 3, Git, OpenSSL, curl and e2fsprogs the script needs; the script builds and pulls nothing itself |
 
 ## Build and test
 
@@ -139,7 +141,7 @@ the shape of keys and tokens in the tree; CI runs it, and
 [scripts/kvm_proof.sh](scripts/kvm_proof.sh) is the live proof: real
 Firecracker, the jailer, cgroups v2, the runner, the proxy, the capability
 front, the broker and the gateway, inside a docker container that holds the
-runner unit's capabilities, `/dev/kvm` and `/dev/vhost-vsock`, with a stand-in
+runner unit's capabilities and `/dev/kvm`, with a stand-in
 code host in GitHub's place. It runs `scripts/cap_smoke.py` across its
 phases. A default run leaves out the last one, which runs Anthropic's CLI in
 a guest against the stand-in model API: it needs that CLI's executable, named
@@ -261,11 +263,12 @@ $broker` stops it. Keep socket paths short: unix socket paths are capped at
 108 bytes.
 
 [deploy/](deploy/) has example configs, the systemd units and the tmpfiles.d
-snippets: copy and edit them, and see [docs/config-map.md](docs/config-map.md)
-for which values must agree across them. `--check-config` checks a config against the
-host's users, so it passes only once the users exist. It does not look at the
-socket directories: make them with the tmpfiles snippet before the first
-start.
+snippets: `scripts/install.sh` installs the units and the snippets
+([docs/install.md](docs/install.md)); copy and edit the configs, and see
+[docs/config-map.md](docs/config-map.md) for which values must agree across
+them. `--check-config` checks a config against the host's users, so it passes only once the users exist. It does not look at the
+socket directories: make them with the client lines in
+`/etc/tmpfiles.d/sandbox-broker-clients.conf` before the first start.
 
 ## Identity is the listener
 
@@ -275,7 +278,8 @@ connect (`SO_PEERCRED`); no `Authorization` header is needed or read.
 Nothing in a request can move it to another agent's sandboxes or caps.
 
 - Each socket's directory comes from tmpfiles.d with the agent's group,
-  setgid ([deploy/sandbox-broker.tmpfiles.conf](deploy/sandbox-broker.tmpfiles.conf)).
+  setgid: a line of the operator's `/etc/tmpfiles.d/sandbox-broker-clients.conf`
+  ([docs/install.md](docs/install.md)).
 - Agents that share a uid are told apart by the socket alone: each client
   unit sees only its own directory (a drop-in on the client's units).
 - There is no TCP listener. An earlier version had one, with a bearer token

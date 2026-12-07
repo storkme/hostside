@@ -36,14 +36,14 @@ pub fn base_config(socket: &str, dir: &str, uid: u32) -> String {
         format!(
             r#"
 [agents.{name}]
-cap_group = "bot"
+budget = "bot"
 listen = {{ kind = "unix", path = "{dir}/{name}/api.sock", uid = {uid} }}
 runner = "host1"
-switch = "own-profiles"
+widen = "own-profiles"
 persistent_allowed = true
 max_persistent = 3
-mem_mb_max = 2048
-disk_mb_max = 8192
+mem_mib_max = 2048
+disk_mib_max = 8192
 timeout_max_ms = 600000
 extend_max_ms = 60000
 profiles.github = {{ allow = ["github.com"] }}
@@ -78,17 +78,17 @@ persistent_warn_secs = 86400
 reminder_secs = 82800
 delete_delay_ms = 0
 
-[cap_groups.assistant]
+[budgets.assistant]
 max_running = 3
 
-[cap_groups.bot]
+[budgets.bot]
 max_running = 2
 max_vcpus = 2
 cpu_ms_month = 9000000
 cpu_ms_day = 1800000
 
 [agents.assistant]
-cap_group = "assistant"
+budget = "assistant"
 listen = {{ kind = "unix", path = "{dir}/assistant/api.sock", uid = {uid} }}
 persistent_allowed = true
 max_persistent = 2
@@ -120,12 +120,29 @@ pub async fn start_fake() -> (FakeRef, PathBuf) {
     fake_runner::start_fake().await
 }
 
+/// `sandbox-broker --check-config PATH`: (exit code, stdout, stderr).
+/// Nothing is started.
+/// `option_env!`, not `env!`: this file is also built into hostside's tests
+/// (crates/cli/tests/broker.rs), where the broker's binary is not a target.
+pub fn check_config(path: &std::path::Path) -> (Option<i32>, String, String) {
+    let Some(bin) = option_env!("CARGO_BIN_EXE_sandbox-broker") else {
+        panic!("only the broker's own tests run its binary");
+    };
+    let out = std::process::Command::new(bin)
+        .arg("--check-config")
+        .arg(path)
+        .output()
+        .unwrap();
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    (out.status.code(), text(&out.stdout), text(&out.stderr))
+}
+
 pub async fn start() -> H {
     start_with(|s| s).await
 }
 
 pub async fn start_with(tweak: impl FnOnce(String) -> String) -> H {
-    start_inner(tweak, false).await
+    start_inner(tweak, false, "").await
 }
 
 /// `start_ctl_with`, with no tweaks.
@@ -139,10 +156,15 @@ pub async fn start_ctl() -> H {
 /// carries has the section too, so the `control` client's `--config` round
 /// trip can be tested against the same broker.
 pub async fn start_ctl_with(tweak: impl FnOnce(String) -> String) -> H {
-    start_inner(tweak, true).await
+    start_inner(tweak, true, "").await
 }
 
-async fn start_inner(tweak: impl FnOnce(String) -> String, control: bool) -> H {
+/// `start_ctl`, with more lines in the `[control]` table (`stop_holds = false`).
+pub async fn start_ctl_extra(extra: &str) -> H {
+    start_inner(|s| s, true, extra).await
+}
+
+async fn start_inner(tweak: impl FnOnce(String) -> String, control: bool, control_extra: &str) -> H {
     static N: AtomicU32 = AtomicU32::new(0);
     // The broker's log, for a test being debugged: SBX_LOG=debug.
     if let Ok(filter) = std::env::var("SBX_LOG") {
@@ -164,7 +186,7 @@ async fn start_inner(tweak: impl FnOnce(String) -> String, control: bool) -> H {
     let mut text = tweak(base_config(socket.to_str().unwrap(), dir.to_str().unwrap(), uid));
     if control {
         text = format!(
-            "{}\n[control]\nlisten = {{ kind = \"unix\", path = \"{}/control.sock\", uid = {uid} }}\n",
+            "{}\n[control]\nlisten = {{ kind = \"unix\", path = \"{}/control.sock\", uid = {uid} }}\n{control_extra}\n",
             text.trim_end_matches('\n'),
             dir.to_str().unwrap(),
         );

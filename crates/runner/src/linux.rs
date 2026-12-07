@@ -1,8 +1,8 @@
 //! The few Linux calls the runner makes that std does not wrap: ownership
-//! and modes, the device node, a filesystem's free space, the cgroup of a
-//! process, a user's uid, and the drop to the proxy's uid in a forked child
-//! before its exec (where nothing may allocate or take a lock: everything
-//! the child needs is prepared here, in the parent, as plain bytes).
+//! and modes, a filesystem's free space, the cgroup of a process, a user's
+//! uid, and the drop to the proxy's uid in a forked child before its exec
+//! (where nothing may allocate or take a lock: everything the child needs is
+//! prepared here, in the parent, as plain bytes).
 
 use std::ffi::CString;
 use std::io;
@@ -52,13 +52,6 @@ pub fn fchmod(fd: RawFd, mode: u32) -> io::Result<()> {
 pub fn chmod(path: &Path, mode: u32) -> io::Result<()> {
     let c = cstr(path)?;
     ret(unsafe { libc::chmod(c.as_ptr(), mode as libc::mode_t) })
-}
-
-/// `mknod(2)` of a character device: `/dev/vhost-vsock` is char 10 241.
-pub fn mknod_char(path: &Path, major: u32, minor: u32, mode: u32) -> io::Result<()> {
-    let c = cstr(path)?;
-    let dev = libc::makedev(major, minor);
-    ret(unsafe { libc::mknod(c.as_ptr(), libc::S_IFCHR | mode as libc::mode_t, dev) })
 }
 
 /// What `stat(2)` says, as plain numbers.
@@ -375,14 +368,6 @@ impl JailerDrop {
     }
 }
 
-/// `mknod(2)` of the device node, root's work alone: a no-op when not root (the unit tests).
-pub fn mknod_char_as_root(path: &Path, major: u32, minor: u32, mode: u32) -> io::Result<()> {
-    if is_root() {
-        mknod_char(path, major, minor, mode)?;
-    }
-    Ok(())
-}
-
 /// The uid of a process, from `/proc/<pid>/status`. Under the unit's `ProtectProc=invisible`
 /// (and no `CAP_SYS_PTRACE`) another uid's process is not there to read: the caller fails closed.
 pub fn proc_uid(pid: u32) -> io::Result<u32> {
@@ -684,9 +669,8 @@ impl Dir {
         ret(unsafe { libc::linkat(libc::AT_FDCWD, src.as_ptr(), self.fd(), c.as_ptr(), 0) })
     }
 
-    /// The mode and the owner of the entry `name`, opened without following a symlink (`O_PATH`
-    /// cannot be `fchmod`ed, so a regular open: the entries here are files, or the device node,
-    /// which is opened `O_PATH` and changed through `/proc/self/fd`, never through its name).
+    /// The mode and the owner of the entry `name`, opened `O_PATH | O_NOFOLLOW` and changed
+    /// through `/proc/self/fd`, never through its name (refusing a symlink).
     pub fn set_entry(&self, name: &str, mode: u32, owner: Option<(u32, u32)>) -> io::Result<()> {
         let c = cname(name)?;
         let fd = unsafe { libc::openat(self.fd(), c.as_ptr(), libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
@@ -710,16 +694,6 @@ impl Dir {
             }
         }
         Ok(())
-    }
-
-    /// `mknodat` of a character device, root's work alone: a no-op when not root (the unit tests).
-    pub fn mknod_char(&self, name: &str, major: u32, minor: u32, mode: u32) -> io::Result<()> {
-        if !is_root() {
-            return Ok(());
-        }
-        let c = cname(name)?;
-        let dev = libc::makedev(major, minor);
-        ret(unsafe { libc::mknodat(self.fd(), c.as_ptr(), libc::S_IFCHR | mode as libc::mode_t, dev) })
     }
 
     /// A new file at `name` (`O_CREAT | O_EXCL | O_NOFOLLOW`: nothing may be there), written whole.

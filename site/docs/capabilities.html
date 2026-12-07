@@ -1,0 +1,376 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Capabilities · hostside</title>
+<meta name="description" content="A capability is one named thing the host will do for a sandbox: fetch this repository, open a pull request, search my notes. The sandbox asks; a process">
+<link rel="canonical" href="https://hostside.dev/docs/capabilities.html">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="hostside">
+<meta property="og:title" content="Capabilities · hostside">
+<meta property="og:description" content="A capability is one named thing the host will do for a sandbox: fetch this repository, open a pull request, search my notes. The sandbox asks; a process">
+<meta name="twitter:card" content="summary">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="./docs.css">
+<script>document.documentElement.classList.add("js");</script>
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<header class="topbar">
+  <a class="wm" href="../index.html"><b>host</b><i>side</i></a>
+  <a class="crumb" href="./index.html">Docs</a>
+  <a class="out" href="https://github.com/storkme/hostside">GitHub</a>
+</header>
+<div class="nav-bar">
+  <button type="button" class="nav-toggle" aria-expanded="false" aria-controls="site-nav">Contents</button>
+</div>
+<div class="shell">
+  <nav class="sidebar" id="site-nav" aria-label="Documentation">
+<div class="nav-sec">
+<h2>Start</h2>
+<ul>
+<li><a href="./index.html">Overview</a></li>
+<li><a href="./install.html">Install</a></li>
+<li><a href="./quickstart.html">Quickstart</a></li>
+<li><a href="./run-it.html">Run it</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Concepts</h2>
+<ul>
+<li><a href="./channels.html">Ways out</a></li>
+<li><a href="./capabilities.html" aria-current="page">Capabilities</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Guides</h2>
+<ul>
+<li><a href="./recipes.html">Recipes</a></li>
+<li><a href="./config-cookbook.html">Config cookbook</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Operate</h2>
+<ul>
+<li><a href="./config-map.html">Config map</a></li>
+<li><a href="./runner.html">The runner</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Security</h2>
+<ul>
+<li><a href="./security.html">Security model</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Reference</h2>
+<ul>
+<li><a href="./spec.html">API specification</a></li>
+<li><a href="./cli.html">Command-line client</a></li>
+<li><a href="./cap.html">The capability gateway</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Internals</h2>
+<ul>
+<li><a href="./engine.html">Engine</a></li>
+<li><a href="./layout.html">Layout</a></li>
+</ul>
+</div>
+  </nav>
+  <main class="content" id="content">
+    <article class="doc">
+<aside class="alpha-note" role="note"><strong>Alpha docs.</strong> This is alpha software. These pages have not been thoroughly reviewed yet, and they will change. Read the <a href="./security.html#known-gaps">known gaps</a> before you rely on it, or <a href="https://github.com/storkme/hostside/issues/new/choose">send feedback</a>.</aside>
+<h1 id="capabilities">Capabilities</h1>
+<p>A capability is one named thing the host will do for a sandbox: <em>fetch this repository</em>, <em>open a pull request</em>, <em>search my notes</em>. The sandbox asks; a process on the host called the <strong>gateway</strong> decides, and does it with a credential the sandbox never holds.</p>
+<h2 id="the-idea-a-menu-a-grant-a-call">The idea: a menu, a grant, a call</h2>
+<p>You write a <strong>menu</strong>: every operation any sandbox could ever ask for, each with a ceiling on how often and how much. You give an agent <strong>grants</strong>: which entries of the menu its sandboxes hold, narrowed to particular repositories or tighter limits. A sandbox then makes <strong>calls</strong>, and for each one the gateway answers three questions and no others.</p>
+<figure class="figure">
+  <svg viewBox="0 0 1000 270" role="img" aria-labelledby="cap-title cap-desc">
+    <title id="cap-title">The path of a capability call</title>
+    <desc id="cap-desc">A process in the guest calls a local socket. On the host the gateway checks who is calling, whether they may ask this, and whether they have asked too much. A call that passes goes to a tool of yours, or to an API with the gateway's credential attached.</desc>
+    <defs>
+      <marker id="c-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="f-cap"/></marker>
+    </defs>
+
+    <rect class="d-guest" x="14" y="60" width="210" height="150" rx="12"/>
+    <text class="d-label" x="30" y="84">IN THE GUEST</text>
+    <text class="d-t" x="119" y="120" text-anchor="middle">any process</text>
+    <text class="d-s" x="119" y="140" text-anchor="middle">curl, git, your agent's code</text>
+    <text class="d-m" x="119" y="180" text-anchor="middle">/run/sb/cap.sock</text>
+
+    <line class="d-line l-cap" x1="224" y1="135" x2="318" y2="135" marker-end="url(#c-ah)"/>
+    <text class="d-m" x="271" y="124" text-anchor="middle">HTTP</text>
+
+    <rect class="d-cap" x="320" y="24" width="330" height="222" rx="12"/>
+    <text class="d-label" x="338" y="48">ON THE HOST · THE GATEWAY</text>
+    <text class="d-t" x="338" y="86">Who is calling?</text>
+    <text class="d-s" x="338" y="104">the kernel's word for the connection, never the caller's</text>
+    <text class="d-t" x="338" y="144">May they ask this?</text>
+    <text class="d-s" x="338" y="162">the menu, then the sandbox's grant and its scope</text>
+    <text class="d-t" x="338" y="202">Have they asked too much?</text>
+    <text class="d-s" x="338" y="220">in flight, this minute, today, and the sizes</text>
+
+    <path class="d-line l-cap" d="M650 100 H700 V75 H758" marker-end="url(#c-ah)"/>
+    <rect class="d-box" x="760" y="40" width="226" height="70" rx="8"/>
+    <text class="d-t" x="873" y="70" text-anchor="middle">a tool of yours</text>
+    <text class="d-s" x="873" y="90" text-anchor="middle">told who is calling; holds its own keys</text>
+
+    <path class="d-line l-cap" d="M650 170 H700 V195 H758" marker-end="url(#c-ah)"/>
+    <rect class="d-box" x="760" y="160" width="226" height="70" rx="8"/>
+    <text class="d-t" x="873" y="190" text-anchor="middle">an API or a code host</text>
+    <text class="d-s" x="873" y="210" text-anchor="middle">the gateway's credential attached</text>
+  </svg>
+  <figcaption>A call that fails any question is refused on the host. Nothing has been sent anywhere by then, and no token has been minted for it.</figcaption>
+</figure>
+<p>Two consequences are meant, and worth knowing before you design a menu:</p>
+<ul>
+<li><strong>The gateway tells sandboxes apart, not processes inside one.</strong> Everything running in a sandbox can use that sandbox's grants. Code that must not spend a grant runs in a sandbox that has none.</li>
+<li><strong>There is no grant finer than a menu entry.</strong> Reading and writing are two entries, each with its own limits. To hand out less, write a smaller entry.</li>
+</ul>
+<h2 id="calling-one-from-inside-a-sandbox">Calling one, from inside a sandbox</h2>
+<p>A sandbox with grants has a Unix socket at <code>$SB_CAP_SOCK</code>. It speaks plain HTTP/1.1, so anything that can make a request can use it. There is nothing to authenticate with: the sandbox's identity is fixed outside it.</p>
+<h3 id="ask-what-you-hold">Ask what you hold</h3>
+<p><code>GET /_grants</code> lists the sandbox's capabilities, how to call each, its limits and what has been used today. It is a good first thing to show a model: the answer is the tool list.</p>
+<pre tabindex="0"><code class="language-sh">curl --unix-socket <span class="hl-string">"</span><span class="hl-var">$SB_CAP_SOCK</span><span class="hl-string">"</span> http://cap/_grants
+<span class="hl-punct">{</span><span class="hl-string">"caller"</span>: <span class="hl-string">"vm"</span>, <span class="hl-string">"agent"</span>: <span class="hl-string">"mybot"</span>,
+ <span class="hl-string">"sandbox"</span>: <span class="hl-string">"sw-mybot-1"</span>, <span class="hl-string">"session"</span>: <span class="hl-string">"s-91"</span>,
+ <span class="hl-string">"capabilities"</span>: <span class="hl-punct">{</span>
+   <span class="hl-string">"notes.read"</span>: <span class="hl-punct">{</span>
+     <span class="hl-string">"kind"</span>: <span class="hl-string">"backend"</span>,
+     <span class="hl-string">"description"</span>: <span class="hl-string">"Read this workspace's notes: …"</span>,
+     <span class="hl-string">"call"</span>: <span class="hl-string">"/call/notes.read"</span>,
+     <span class="hl-string">"methods"</span>: [<span class="hl-string">"GET"</span>], <span class="hl-string">"paths"</span>: [<span class="hl-string">"/notes"</span>], <span class="hl-string">"query"</span>: [<span class="hl-string">"q"</span>],
+     <span class="hl-string">"limits"</span>: <span class="hl-punct">{</span><span class="hl-string">"per_day"</span>: 2000, <span class="hl-string">"per_minute"</span>: 60, <span class="hl-string">"concurrent"</span>: 4, …<span class="hl-punct">}</span>,
+     <span class="hl-string">"used_today"</span>: 12, <span class="hl-string">"scope"</span>: <span class="hl-punct">{</span><span class="hl-punct">}</span><span class="hl-punct">}</span><span class="hl-punct">}</span><span class="hl-punct">}</span>
+</code></pre>
+<h3 id="make-a-call">Make a call</h3>
+<p>Every call is <code>/call/&lt;capability&gt;/&lt;rest&gt;</code>. What the rest may be is the menu's to say.</p>
+<pre tabindex="0"><code class="language-sh">curl --unix-socket <span class="hl-string">"</span><span class="hl-var">$SB_CAP_SOCK</span><span class="hl-string">"</span> <span class="hl-punct">\</span>
+  http://cap/call/notes.read/notes/today
+</code></pre>
+<h3 id="git-needs-no-special-handling">Git needs no special handling</h3>
+<p>The guest's image carries a Git remote helper. A <code>cap::</code> remote fetches through <code>git.fetch</code> and pushes through <code>git.push</code>.</p>
+<pre tabindex="0"><code class="language-sh">git clone cap::github/acme/web
+git clone --depth <span class="hl-number">1</span> cap::github/acme/web
+git push origin HEAD:bot/fix-123
+</code></pre>
+<h3 id="when-the-answer-is-no">When the answer is no</h3>
+<p>A refusal by the gateway carries a header, <code>Capability-Refusal: &lt;word&gt;</code>, and the body <code>{"error": "&lt;word&gt;", "message": "…"}</code>. The words are a closed list, so an agent can act on them. A tool's own answer never carries that header.</p>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>word</th><th>status</th><th>meaning</th></tr></thead><tbody><tr><td><code>not_granted</code></td><td>403</td><td>The capability is not on the menu, or this sandbox does not hold it.</td></tr><tr><td><code>scope</code></td><td>403</td><td>A path, a repository or a branch outside what the grant reaches, or a pull request that was not made (or is not being opened) from the agent's own branches.</td></tr><tr><td><code>content</code></td><td>422</td><td>The request body says something the capability does not take: a key it does not list, a value that is a list or an object, a value the capability does not allow, or an <code>@</code> where the menu asks for none. Change the body and try again.</td></tr><tr><td><code>bad_request</code></td><td>400, 404, 405, 408, 415</td><td>A method, a query or a path the entry does not take, or a path that is not in plain form (no <code>%</code>, no <code>..</code>, no <code>//</code>).</td></tr><tr><td><code>too_large</code></td><td>413, 502</td><td>A request body or an answer over its limit.</td></tr><tr><td><code>concurrency</code></td><td>429</td><td>Too many of this capability's calls in flight. Try again shortly.</td></tr><tr><td><code>rate_limit</code></td><td>429</td><td>The minute is used up.</td></tr><tr><td><code>quota</code></td><td>429</td><td>The day is used up.</td></tr><tr><td><code>revoked</code></td><td>403</td><td>The grant was taken away while the call was being made.</td></tr><tr><td><code>upstream_error</code>, <code>upstream_timeout</code></td><td>502, 504</td><td>The tool or the API behind the capability failed or did not answer in time.</td></tr></tbody></table></div>
+<h2 id="the-four-kinds">The four kinds</h2>
+<p>A menu entry has a kind. The kind says who carries the call out and who holds the credential.</p>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>kind</th><th>what it is</th><th>who decides what</th></tr></thead><tbody><tr><td><code>backend</code></td><td>A call to a tool of yours: an HTTP server on a Unix socket of the host.</td><td>The gateway checks the method, the path prefix, the sizes and the counts, and tells the tool which sandbox is calling. What the call means, and any credential it needs, are the tool's.</td></tr><tr><td><code>http_route</code></td><td>One operation of an HTTP API: a method and a path template such as <code>/repos/{owner}/{repo}/pulls</code>.</td><td>The gateway matches the path segment for segment, passes only the headers you list, and attaches its own credential: a static secret, or a GitHub App token for the repository in the path.</td></tr><tr><td><code>git_fetch</code></td><td>Clone and fetch from one repository.</td><td>The gateway serves Git's fetch protocol for the repository named, with a read-only token minted for it alone.</td></tr><tr><td><code>git_push</code></td><td>Push to one repository, under a branch policy.</td><td>The gateway reads the whole push first and checks every ref it would change. One ref outside the policy refuses the push, and none of it reaches the code host.</td></tr></tbody></table></div>
+<blockquote>
+<p><strong>A menu of <code>backend</code> entries holds no secret and reaches no network.</strong> The other three kinds are what make the gateway the one place on the host that holds upstream credentials.</p>
+</blockquote>
+<h2 id="writing-the-menu">Writing the menu</h2>
+<p>The menu is the gateway's config, <code>/etc/sb-cap/config.toml</code>. Every table refuses a key it does not know, and <code>sb-cap --check-config</code> checks every rule at once without starting anything. These examples are from <a href="https://github.com/storkme/hostside/blob/main/deploy/sb-cap.toml">deploy/sb-cap.toml</a>.</p>
+<h3 id="a-tool-on-this-host">A tool on this host</h3>
+<p>An upstream says where calls go. A capability says which calls. Paths match on whole segments: <code>/notes</code> admits <code>/notes/x</code> and never <code>/notes-private</code>. A query is refused unless its keys are listed.</p>
+<pre tabindex="0"><code class="language-toml"><span class="hl-section">[upstreams.notes]</span>
+<span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"unix"</span>
+<span class="hl-key">socket</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/example-tool/cap.sock"</span>
+<span class="hl-key">timeout_secs</span> <span class="hl-punct">=</span> <span class="hl-number">30</span>
+
+<span class="hl-section">[capabilities."notes.read"]</span>
+<span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"backend"</span>
+<span class="hl-key">upstream</span> <span class="hl-punct">=</span> <span class="hl-string">"notes"</span>
+<span class="hl-key">description</span> <span class="hl-punct">=</span> <span class="hl-string">"Read this workspace's notes: GET /call/notes.read/notes/&lt;name&gt;"</span>
+<span class="hl-key">methods</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"GET"</span><span class="hl-punct">]</span>
+<span class="hl-key">allow_prefixes</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"/notes"</span><span class="hl-punct">]</span>
+<span class="hl-key">allow_query_keys</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"q"</span><span class="hl-punct">]</span>
+<span class="hl-key">ceiling</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">per_day</span> <span class="hl-punct">=</span> <span class="hl-number">2000</span><span class="hl-punct">,</span> <span class="hl-key">per_minute</span> <span class="hl-punct">=</span> <span class="hl-number">60</span><span class="hl-punct">,</span> <span class="hl-key">concurrent</span> <span class="hl-punct">=</span> <span class="hl-number">4</span><span class="hl-punct">,</span> <span class="hl-key">body_max_bytes</span> <span class="hl-punct">=</span> <span class="hl-number">1024</span><span class="hl-punct">,</span> <span class="hl-key">response_max_bytes</span> <span class="hl-punct">=</span> <span class="hl-number">1048576</span> <span class="hl-punct">}</span>
+</code></pre>
+<h3 id="github-as-an-app">GitHub, as an App</h3>
+<p>The gateway holds the App's private key. For each call it mints a token for <strong>the one repository the call names</strong>, with exactly the entry's <code>permissions</code>.</p>
+<p>Permissions are an allowlist in the code: <code>contents</code>, <code>metadata</code>, <code>issues</code>, <code>pull_requests</code>, and read-only <code>checks</code>, <code>statuses</code> and <code>actions</code>. Nothing that can change what CI runs, read a secret or add a webhook can be asked for.</p>
+<p>Which repositories the App can touch at all is where you install it. That is the outer wall.</p>
+<pre tabindex="0"><code class="language-toml"><span class="hl-section">[upstreams.github]</span>
+<span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"github_app"</span>
+<span class="hl-key">app_id</span> <span class="hl-punct">=</span> <span class="hl-number">123456</span>
+<span class="hl-key">installations</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">"acme"</span> <span class="hl-punct">=</span> <span class="hl-number">98765432</span> <span class="hl-punct">}</span>
+<span class="hl-key">private_key_file</span> <span class="hl-punct">=</span> <span class="hl-string">"/etc/sb-cap/keys/github-app.pem"</span>
+
+<span class="hl-section">[capabilities."git.fetch"]</span>
+<span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"git_fetch"</span>
+<span class="hl-key">upstream</span> <span class="hl-punct">=</span> <span class="hl-string">"github"</span>
+<span class="hl-key">permissions</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">contents</span> <span class="hl-punct">=</span> <span class="hl-string">"read"</span> <span class="hl-punct">}</span>
+<span class="hl-key">ceiling</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">per_day</span> <span class="hl-punct">=</span> <span class="hl-number">200</span><span class="hl-punct">,</span> <span class="hl-key">per_minute</span> <span class="hl-punct">=</span> <span class="hl-number">20</span><span class="hl-punct">,</span> <span class="hl-key">concurrent</span> <span class="hl-punct">=</span> <span class="hl-number">4</span><span class="hl-punct">,</span> <span class="hl-key">body_max_bytes</span> <span class="hl-punct">=</span> <span class="hl-number">2097152</span><span class="hl-punct">,</span> <span class="hl-key">response_max_bytes</span> <span class="hl-punct">=</span> <span class="hl-number">268435456</span> <span class="hl-punct">}</span>
+
+<span class="hl-section">[capabilities."git.push"]</span>
+<span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"git_push"</span>
+<span class="hl-key">upstream</span> <span class="hl-punct">=</span> <span class="hl-string">"github"</span>
+<span class="hl-key">permissions</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">contents</span> <span class="hl-punct">=</span> <span class="hl-string">"write"</span> <span class="hl-punct">}</span>
+<span class="hl-key">branch_prefix</span> <span class="hl-punct">=</span> <span class="hl-string">"bot/"</span>
+<span class="hl-key">allow_update_existing</span> <span class="hl-punct">=</span> <span class="hl-keyword">true</span>
+<span class="hl-key">ceiling</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">per_day</span> <span class="hl-punct">=</span> <span class="hl-number">100</span><span class="hl-punct">,</span> <span class="hl-key">per_minute</span> <span class="hl-punct">=</span> <span class="hl-number">10</span><span class="hl-punct">,</span> <span class="hl-key">concurrent</span> <span class="hl-punct">=</span> <span class="hl-number">2</span><span class="hl-punct">,</span> <span class="hl-key">pack_max_bytes</span> <span class="hl-punct">=</span> <span class="hl-number">16777216</span><span class="hl-punct">,</span> <span class="hl-key">response_max_bytes</span> <span class="hl-punct">=</span> <span class="hl-number">1048576</span> <span class="hl-punct">}</span>
+</code></pre>
+<h3 id="what-a-push-may-write">What a push may write</h3>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>key</th><th>meaning</th></tr></thead><tbody><tr><td><code>branch_prefix</code></td><td><strong>Required.</strong> A push may write <code>refs/heads/&lt;prefix&gt;…</code> and nothing else. There is no push to any branch.</td></tr><tr><td><code>protected_refs</code></td><td>Refs never written, whatever else allows them. Default: <code>main</code> and <code>master</code>.</td></tr><tr><td><code>allow_update_existing</code></td><td>Whether a branch that exists may be moved. Default: no, a push may only create.</td></tr><tr><td><code>allow_delete</code></td><td>Whether a branch may be deleted. Default: no.</td></tr><tr><td><code>allow_tags</code>, <code>tag_prefix</code></td><td>Whether tags may be written, and under which prefix. Default: no tags.</td></tr></tbody></table></div>
+<h3 id="one-operation-of-an-api">One operation of an API</h3>
+<p>A route is a method and a path template. A call's path must match it segment for segment; a <code>{placeholder}</code> takes one plain segment. The caller's headers go on only if listed, and never <code>Authorization</code> or <code>Cookie</code>: the gateway attaches its own.</p>
+<p>For any other API, an <code>http</code> upstream attaches a static secret read from a file.</p>
+<pre tabindex="0"><code class="language-toml"><span class="hl-section">[capabilities."github.pr"]</span>
+<span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"http_route"</span>
+<span class="hl-key">upstream</span> <span class="hl-punct">=</span> <span class="hl-string">"github"</span>
+<span class="hl-key">permissions</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">pull_requests</span> <span class="hl-punct">=</span> <span class="hl-string">"write"</span><span class="hl-punct">,</span> <span class="hl-key">contents</span> <span class="hl-punct">=</span> <span class="hl-string">"read"</span> <span class="hl-punct">}</span>
+<span class="hl-key">methods</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"POST"</span><span class="hl-punct">]</span>
+<span class="hl-key">path_template</span> <span class="hl-punct">=</span> <span class="hl-string">"/repos/{owner}/{repo}/pulls"</span>
+<span class="hl-key">github_owner_placeholder</span> <span class="hl-punct">=</span> <span class="hl-string">"owner"</span>
+<span class="hl-key">github_repo_placeholder</span> <span class="hl-punct">=</span> <span class="hl-string">"repo"</span>
+<span class="hl-key">allow_headers</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"content-type"</span><span class="hl-punct">,</span> <span class="hl-string">"accept"</span><span class="hl-punct">,</span> <span class="hl-string">"x-github-api-version"</span><span class="hl-punct">]</span>
+<span class="hl-key">ceiling</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">per_day</span> <span class="hl-punct">=</span> <span class="hl-number">50</span><span class="hl-punct">,</span> <span class="hl-key">per_minute</span> <span class="hl-punct">=</span> <span class="hl-number">5</span><span class="hl-punct">,</span> <span class="hl-key">concurrent</span> <span class="hl-punct">=</span> <span class="hl-number">2</span><span class="hl-punct">,</span> <span class="hl-key">body_max_bytes</span> <span class="hl-punct">=</span> <span class="hl-number">65536</span><span class="hl-punct">,</span> <span class="hl-key">response_max_bytes</span> <span class="hl-punct">=</span> <span class="hl-number">1048576</span> <span class="hl-punct">}</span>
+
+<span class="hl-section">[upstreams.example-api]</span>
+<span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"http"</span>
+<span class="hl-key">base</span> <span class="hl-punct">=</span> <span class="hl-string">"https://api.example.org/v1"</span>
+<span class="hl-key">auth</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"bearer_file"</span><span class="hl-punct">,</span> <span class="hl-key">file</span> <span class="hl-punct">=</span> <span class="hl-string">"/etc/sb-cap/keys/example.token"</span> <span class="hl-punct">}</span>
+</code></pre>
+<h2 id="granting">Granting</h2>
+<p>The menu says what exists. A grant gives one entry to one agent's sandboxes, and can only make it smaller.</p>
+<h3 id="in-the-brokers-config">In the broker's config</h3>
+<p>A grant has a <code>scope</code> and <code>limits</code>. For the GitHub kinds the scope must name the repositories: a list of <code>owner/repo</code>, or a whole owner as <code>owner/*</code>. A push's grant may also tighten the branch policy.</p>
+<p>Limits may sit under the menu's ceiling. The gateway refuses a grant whose limit is above it: never clamped, never ignored. A misspelt key refuses the grant the same way, so a constraint is never silently off.</p>
+<pre tabindex="0"><code class="language-toml"><span class="hl-section">[agents.mybot]</span>
+<span class="hl-key">grant_sets</span><span class="hl-punct">.</span><span class="hl-key">reader</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"git.fetch"</span><span class="hl-punct">]</span>
+<span class="hl-key">grant_sets</span><span class="hl-punct">.</span><span class="hl-key">author</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"git.fetch"</span><span class="hl-punct">,</span> <span class="hl-string">"git.push"</span><span class="hl-punct">,</span> <span class="hl-string">"github.pr"</span><span class="hl-punct">]</span>
+<span class="hl-key">default_grant_set</span> <span class="hl-punct">=</span> <span class="hl-string">"reader"</span>
+
+<span class="hl-section">[agents.mybot.grants."git.fetch"]</span>
+<span class="hl-key">scope</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">repos</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"acme/*"</span><span class="hl-punct">]</span> <span class="hl-punct">}</span>
+
+<span class="hl-section">[agents.mybot.grants."git.push"]</span>
+<span class="hl-key">scope</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">repos</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"acme/web"</span><span class="hl-punct">]</span><span class="hl-punct">,</span> <span class="hl-key">branch_prefix</span> <span class="hl-punct">=</span> <span class="hl-string">"bot/mybot/"</span> <span class="hl-punct">}</span>
+<span class="hl-key">limits</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">per_day</span> <span class="hl-punct">=</span> <span class="hl-number">20</span> <span class="hl-punct">}</span>
+
+<span class="hl-section">[agents.mybot.grants."github.pr"]</span>
+<span class="hl-key">scope</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">repos</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"acme/web"</span><span class="hl-punct">]</span> <span class="hl-punct">}</span>
+</code></pre>
+<h3 id="per-sandbox-by-name">Per sandbox, by name</h3>
+<p>Your tooling picks which of the agent's grants a sandbox holds when it creates it, and can change them while it runs. It chooses by name among what the config holds. It can never write a scope or a limit of its own.</p>
+<p>Depending on the agent's setting, a running sandbox's grants may only shrink, or may switch between the agent's named sets.</p>
+<pre tabindex="0"><code class="language-sh">b -X POST http://broker/v1/sandboxes <span class="hl-punct">\</span>
+  -d <span class="hl-string">'{"grant_set": "author"}'</span>
+
+b -X PUT http://broker/v1/sandboxes/sw-mybot-1/grants <span class="hl-punct">\</span>
+  -d <span class="hl-string">'{"grants": ["git.fetch"]}'</span>
+</code></pre>
+<h3 id="taking-them-away">Taking them away</h3>
+<p>Dropping a grant ends the calls that were using it. They are cut mid-stream, not left to finish. An operator can also revoke a sandbox from outside the agent: its network goes to none and its grants to nothing, and that sandbox can never be widened again.</p>
+<pre tabindex="0"><code class="language-sh">sandbox-broker control ls
+sandbox-broker control revoke sw-mybot-1
+</code></pre>
+<h2 id="a-tool-of-your-own">A tool of your own</h2>
+<p>A tool is an HTTP/1.1 server on a Unix socket, in any language, in any repository. <a href="https://github.com/storkme/hostside/blob/main/scripts/cap_tool.py">scripts/cap_tool.py</a> is a complete one in a page. Adding one is a menu entry and a grant; nothing in the broker, the runner or the gateway changes.</p>
+<ol>
+<li><strong>Admit the gateway alone.</strong> Check the peer's uid on every connection. That check is what makes the headers worth believing.</li>
+<li><strong>Read who is calling from the headers</strong>, never from the request's content.</li>
+<li><strong>Decide what this sandbox may touch.</strong> The gateway has checked the grant, the method, the path prefix, the sizes and the counts. The meaning is yours. A tool that decides nothing by who is calling gives every holder the same reach.</li>
+<li><strong>Be a leaf.</strong> Answer with a length or chunked, stay bounded, and never call back into the sandbox that called you.</li>
+</ol>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>header the gateway sets</th><th>value</th></tr></thead><tbody><tr><td><code>Capability-Name</code></td><td>the capability called</td></tr><tr><td><code>Capability-Agent</code></td><td>the agent</td></tr><tr><td><code>Capability-Caller</code></td><td><code>vm</code>, or <code>host</code> for an agent on the host</td></tr><tr><td><code>Capability-Sandbox</code></td><td>the sandbox's name</td></tr><tr><td><code>Capability-Session</code></td><td>its current session</td></tr><tr><td><code>Capability-Scope</code></td><td>the grant's scope, as JSON; yours to interpret</td></tr></tbody></table></div>
+<p>A sandbox cannot forge these. Its own <code>Capability-*</code> headers are stripped before the gateway, and one that arrived anyway would be refused. Its <code>Authorization</code> and <code>Cookie</code> headers never reach a tool either.</p>
+<h2 id="limits-and-the-record">Limits and the record</h2>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>limit</th><th>counted per</th><th>notes</th></tr></thead><tbody><tr><td><code>concurrent</code></td><td>sandbox and capability</td><td>Calls in flight. Taken before a request body is read.</td></tr><tr><td><code>per_minute</code></td><td>sandbox and capability</td><td>A sliding 60 seconds.</td></tr><tr><td><code>per_day</code></td><td>agent and capability</td><td>The UTC day, kept in a database, so it survives a restart. Shared by the agent's sandboxes. A call refused before it is sent on spends none of it; one refused by the pull-request ownership rule has.</td></tr><tr><td><code>body_max_bytes</code>, <code>response_max_bytes</code></td><td>call</td><td>A request over its size is refused. An answer over its size is broken off, so the caller sees a failed response and never a short one that looks whole.</td></tr></tbody></table></div>
+<p>Every call also ends 300 seconds after it began. Each one is written to a private audit on the host: who called, which capability, the method and path, whether it was granted or which word refused it, the status and the sizes. Never a query, a header or a byte of a body. <code>sb-cap audit</code> prints it; Prometheus metrics count requests and refusals by agent and capability.</p>
+<h2 id="what-to-keep-off-the-menu">What to keep off the menu</h2>
+<p>The gateway bounds who may ask for what and how often. It does not understand what a request means. Four things follow.</p>
+<ul>
+<li><strong>A route's body is not read.</strong> The gateway judges a route's method, path and query. So a route is every operation the API serves at that method and path. One that posts a pull request review can also approve it. List a route only if every body it could carry is acceptable.</li>
+<li><strong>A push is code execution wherever CI runs on it.</strong> A push is judged by the refs it names, not by what the commits contain. Install the App only on repositories where a pushed branch runs nothing that holds a secret.</li>
+<li><strong>Free text is a way out for data, and a command where bots listen.</strong> A comment or a pull request body can carry anything the sandbox has read, and can say whatever a repository's chat-ops obey.</li>
+<li><strong>An upstream that echoes its credential hands it over.</strong> Answers go back as they are. An API with a debugging endpoint that reflects the <code>Authorization</code> header must not be on the menu.</li>
+</ul>
+<p>The full list is in <a href="cap.html#known-weaknesses">docs/cap.md, <em>Known weaknesses</em></a>, and on the <a href="security.html">security page</a>.</p>
+<blockquote>
+<p><strong>Where it stands, December 2026.</strong> Every kind of call on this page is tested end to end from a real guest under Firecracker, with a stand-in for GitHub that verifies each token request's signature. It was run against GitHub itself on 4 December 2026, from a real guest, for one private scratch repository. Setting up the App is in <a href="cap.html#registering-the-github-app">docs/cap.md, <em>Registering the GitHub App</em></a>.</p>
+</blockquote>
+<hr>
+<p>The specification of everything on this page is <a href="cap.html">docs/cap.md</a>. Where this page and that one disagree, that one is right.</p>
+      <nav class="pager" aria-label="Adjacent pages">
+        <a class="prev" href="./channels.html"><span>Previous</span><strong>← Ways out</strong></a>
+        <a class="next" href="./recipes.html"><span>Next</span><strong>Recipes →</strong></a>
+      </nav>
+      <footer class="doc-foot">
+        Source: <a href="https://github.com/storkme/hostside/blob/main/site/docs/src/capabilities.md">site/docs/src/capabilities.md</a>
+      </footer>
+    </article>
+  </main>
+  <aside class="toc" aria-label="On this page">
+<h2>On this page</h2>
+<ul>
+<li class="toc-2"><a href="#the-idea-a-menu-a-grant-a-call">The idea: a menu, a grant, a call</a></li>
+<li class="toc-2"><a href="#calling-one-from-inside-a-sandbox">Calling one, from inside a sandbox</a></li>
+<li class="toc-3"><a href="#ask-what-you-hold">Ask what you hold</a></li>
+<li class="toc-3"><a href="#make-a-call">Make a call</a></li>
+<li class="toc-3"><a href="#git-needs-no-special-handling">Git needs no special handling</a></li>
+<li class="toc-3"><a href="#when-the-answer-is-no">When the answer is no</a></li>
+<li class="toc-2"><a href="#the-four-kinds">The four kinds</a></li>
+<li class="toc-2"><a href="#writing-the-menu">Writing the menu</a></li>
+<li class="toc-3"><a href="#a-tool-on-this-host">A tool on this host</a></li>
+<li class="toc-3"><a href="#github-as-an-app">GitHub, as an App</a></li>
+<li class="toc-3"><a href="#what-a-push-may-write">What a push may write</a></li>
+<li class="toc-3"><a href="#one-operation-of-an-api">One operation of an API</a></li>
+<li class="toc-2"><a href="#granting">Granting</a></li>
+<li class="toc-3"><a href="#in-the-brokers-config">In the broker's config</a></li>
+<li class="toc-3"><a href="#per-sandbox-by-name">Per sandbox, by name</a></li>
+<li class="toc-3"><a href="#taking-them-away">Taking them away</a></li>
+<li class="toc-2"><a href="#a-tool-of-your-own">A tool of your own</a></li>
+<li class="toc-2"><a href="#limits-and-the-record">Limits and the record</a></li>
+<li class="toc-2"><a href="#what-to-keep-off-the-menu">What to keep off the menu</a></li>
+</ul>
+</aside>
+</div>
+<script>
+(function () {
+  var btn = document.querySelector(".nav-toggle");
+  var nav = document.getElementById("site-nav");
+  if (btn && nav) {
+    btn.addEventListener("click", function () {
+      var open = nav.classList.toggle("open");
+      btn.setAttribute("aria-expanded", open ? "true" : "false");
+    });
+    document.addEventListener("keydown", function (e) {
+      if (e.key === "Escape" && nav.classList.contains("open")) {
+        nav.classList.remove("open");
+        btn.setAttribute("aria-expanded", "false");
+        btn.focus();
+      }
+    });
+  }
+  var tocLinks = [].slice.call(document.querySelectorAll(".toc a[href^='#']"));
+  if (!tocLinks.length) return;
+  var targets = tocLinks.map(function (a) {
+    return { link: a, el: document.getElementById(a.getAttribute("href").slice(1)) };
+  }).filter(function (t) { return t.el; });
+  if (!targets.length) return;
+  function mark(active) {
+    targets.forEach(function (t) {
+      var on = t === active;
+      t.link.classList.toggle("active", on);
+      if (on) t.link.setAttribute("aria-current", "location");
+      else t.link.removeAttribute("aria-current");
+    });
+  }
+  function pick() {
+    var top = 96;
+    var cur = targets[0];
+    for (var i = 0; i < targets.length; i++) {
+      if (targets[i].el.getBoundingClientRect().top <= top) cur = targets[i];
+      else break;
+    }
+    mark(cur);
+  }
+  var ticking = false;
+  addEventListener("scroll", function () {
+    if (ticking) return;
+    ticking = true;
+    requestAnimationFrame(function () { ticking = false; pick(); });
+  }, { passive: true });
+  pick();
+})();
+</script>
+</body>
+</html>

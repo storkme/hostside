@@ -232,7 +232,7 @@ impl Runtime {
         let cap_registry = cfg
             .cap_register_sock
             .clone()
-            .map(|sock| CapRegistry::new(sock, cfg.cap_service_uid));
+            .map(|sock| CapRegistry::new(sock, cfg.gateway_uid()));
         Arc::new(Runtime {
             cfg,
             cg,

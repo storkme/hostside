@@ -1,0 +1,396 @@
+//! `hostside shell`: an interactive terminal in a sandbox, over the API as it
+//! is (no change to the broker or the guest agent):
+//!
+//! 1. A small static helper (`/usr/local/bin/hostside-pty`, in the sandbox
+//!    image) is started as a detached command. It listens on a socket inside a
+//!    fresh private `0700` directory `/work/.hostside-XXXXXX`, prints
+//!    `hostside-helper ready <PATH>` (read here from the command's log), takes
+//!    exactly one connection, removes the socket and private directory, and
+//!    starts the shell on a new pseudo-terminal.
+//! 2. That socket is opened as a `/stream`, and both ends speak frames: bytes,
+//!    a window size, and at the end the shell's exit status.
+//! 3. The local terminal is in raw mode meanwhile, so Ctrl-C and the like go
+//!    to the sandbox. `~.` first on a line disconnects.
+//!
+//! The helper lives in the guest image rather than being uploaded: an upload
+//! taints the sandbox (`uploads_taint`) and is refused on an allow-all profile,
+//! and a shell should do neither.
+
+use crate::api::{pct, sb, Client, Error};
+use crate::args::Run;
+use crate::ndjson::{Line, Splitter, EXIT_FAILED, EXIT_NOT_STARTED};
+use crate::term::{self, Escape, Frames};
+use http_body_util::BodyExt;
+use hyper::Method;
+use serde_json::{json, Map, Value};
+use std::io::Read;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::mpsc;
+
+pub const HELPER_BIN: &str = "/usr/local/bin/hostside-pty";
+/// How long the helper waits for its one connection, and this client for its ready line.
+const WAIT_SECS: u64 = 60;
+
+fn nonce() -> String {
+    let mut b = [0u8; 12];
+    if std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).is_err() {
+        let t = crate::units::now_ms() as u64 ^ ((std::process::id() as u64) << 32);
+        b[..8].copy_from_slice(&t.to_be_bytes());
+    }
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// The helper's command: its socket, the terminal's size, the shell.
+pub fn helper_body(o: &Run, sock: &str, rows: u16, cols: u16, term_name: &str) -> Value {
+    let mut args: Vec<String> = vec![
+        "--sock".into(),
+        sock.into(),
+        "--rows".into(),
+        rows.to_string(),
+        "--cols".into(),
+        cols.to_string(),
+        "--wait".into(),
+        WAIT_SECS.to_string(),
+        "--".into(),
+    ];
+    args.extend(o.argv.iter().cloned());
+    let mut env = Map::new();
+    env.insert("TERM".into(), json!(term_name));
+    for (k, v) in &o.env {
+        env.insert(k.clone(), json!(v));
+    }
+    let mut body = json!({"command": HELPER_BIN, "args": args, "detach": true, "env": env});
+    if o.sudo {
+        body["sudo"] = json!(true);
+    }
+    if let Some(cwd) = &o.cwd {
+        body["cwd"] = json!(cwd);
+    }
+    if let Some(t) = o.timeout_ms {
+        body["timeout_ms"] = json!(t);
+    }
+    body
+}
+
+/// Whether a helper that exited before printing its ready line failed because
+/// `/usr/local/bin/hostside-pty` is not present in the sandbox image.
+fn is_missing_helper(code: Option<i64>, said: &str) -> bool {
+    if code != Some(EXIT_NOT_STARTED as i64) {
+        return false;
+    }
+    let t = said.trim();
+    t.is_empty()
+        || t.ends_with(&format!(": {}", libc::ENOENT))
+        || t.contains("No such file or directory")
+        || t.contains("not found")
+}
+
+enum ReadyFail {
+    Missing,
+    Err(Error),
+}
+
+/// Reads the helper's log until its ready line (`hostside-helper ready <PATH>`),
+/// returning the socket path; or its output, if it ended first.
+async fn wait_ready(c: &Client, name: &str, id: &str) -> Result<String, ReadyFail> {
+    let resp = c
+        .open(Method::GET, &sb(name, &format!("/commands/{}/logs", pct(id, false))), None)
+        .await
+        .map_err(ReadyFail::Err)?;
+    let mut body = resp.into_body();
+    let mut split = Splitter::default();
+    let mut said = String::new();
+    let mut stdout_buf = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(WAIT_SECS);
+    loop {
+        let frame = match tokio::time::timeout_at(deadline, body.frame()).await {
+            Err(_) => return Err(ReadyFail::Err(Error::other(format!("the helper did not say it was ready within {WAIT_SECS} s")))),
+            Ok(None) => return Err(ReadyFail::Err(Error::other(format!("the helper's log ended before it was ready: {}", said.trim())))),
+            Ok(Some(Err(e))) => return Err(ReadyFail::Err(Error::other(format!("the helper's log broke off: {e}")))),
+            Ok(Some(Ok(f))) => f,
+        };
+        let Ok(data) = frame.into_data() else { continue };
+        for raw in split.push(&data) {
+            match crate::ndjson::parse(&raw) {
+                Line::Out { stderr: false, data } => {
+                    said.push_str(&data);
+                    stdout_buf.push_str(&data);
+                    while let Some(nl) = stdout_buf.find('\n') {
+                        let line = stdout_buf[..nl].to_string();
+                        stdout_buf.drain(..=nl);
+                        if let Some(path) = term::parse_ready(&line) {
+                            return Ok(path.to_string());
+                        }
+                    }
+                }
+                Line::Out { stderr: true, data } => said.push_str(&data),
+                Line::Exit { code, .. } => {
+                    if is_missing_helper(code, &said) {
+                        return Err(ReadyFail::Missing);
+                    }
+                    let code = code.map(|c| c.to_string()).unwrap_or_else(|| "none".into());
+                    return Err(ReadyFail::Err(Error::other(format!("the helper ended (exit code {code}): {}", said.trim()))));
+                }
+                Line::Error { code, message } => return Err(ReadyFail::Err(Error::other(format!("the helper's log: {code}: {message}")))),
+                Line::Other => {}
+            }
+        }
+    }
+}
+
+/// What the stdin thread tells the session.
+enum Input {
+    Disconnect,
+    /// The terminal's input ended (a hang-up of the local terminal).
+    Gone,
+}
+
+/// Reads stdin on a thread of its own (a blocking read that the end of the
+/// process cuts short), applies the escape, and sends frames to the writer.
+fn stdin_thread(frames: mpsc::Sender<Vec<u8>>, ctl: mpsc::Sender<Input>, tty: bool) {
+    std::thread::spawn(move || {
+        let mut esc = Escape::default();
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = unsafe { libc::read(0, buf.as_mut_ptr().cast(), buf.len()) };
+            if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            if n <= 0 {
+                if tty {
+                    let _ = ctl.blocking_send(Input::Gone);
+                } else {
+                    // A pipe's end: the shell is told as a terminal tells it, with ^D.
+                    let _ = frames.blocking_send(term::frame(term::DATA, b"\x04"));
+                }
+                return;
+            }
+            let (out, disconnect) = if tty { esc.feed(&buf[..n as usize]) } else { (buf[..n as usize].to_vec(), false) };
+            if !out.is_empty() && frames.blocking_send(term::frame(term::DATA, &out)).is_err() {
+                return;
+            }
+            if disconnect {
+                let _ = ctl.blocking_send(Input::Disconnect);
+                return;
+            }
+        }
+    });
+}
+
+/// How the session ended.
+enum End {
+    Exit(i32),
+    Disconnected,
+    Signalled(i32),
+    /// The stream ended with no exit status: why.
+    Broke(String),
+}
+
+pub async fn run(c: &Client, o: &Run) -> i32 {
+    match session(c, o).await {
+        Ok(code) => code,
+        Err(e) => {
+            term::restore();
+            eprintln!("hostside: {e}");
+            EXIT_FAILED
+        }
+    }
+}
+
+async fn session(c: &Client, o: &Run) -> Result<i32, Error> {
+    let tty = term::is_tty(0);
+    let (rows, cols) = term::size(0).or_else(|| term::size(1)).unwrap_or((24, 80));
+    let term_name = std::env::var("TERM").ok().filter(|t| !t.is_empty() && t != "dumb").unwrap_or_else(|| "xterm-256color".into());
+    let sock = format!("/work/{}.sock", nonce());
+
+    // The stop signals are this session's from before the helper starts: one that comes while
+    // it is set up stops the helper too, rather than leave it waiting for a client.
+    use tokio::signal::unix::{signal, SignalKind};
+    let sig = |k| signal(k).map_err(|e| Error::other(format!("signals: {e}")));
+    let mut winch = sig(SignalKind::window_change())?;
+    let mut term_sig = sig(SignalKind::terminate())?;
+    let mut hup = sig(SignalKind::hangup())?;
+    let mut int = sig(SignalKind::interrupt())?;
+    let mut quit = sig(SignalKind::quit())?;
+
+    let (started, _) = c.json(Method::POST, &sb(&o.name, "/commands"), Some(&helper_body(o, &sock, rows, cols, &term_name))).await?;
+    let id = started.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+    if id.is_empty() {
+        return Err(Error::other("the broker did not name the helper's command"));
+    }
+    // Until the stream is open, every way out stops the helper (once it is open, the helper
+    // sees the stream end and hangs the shell up itself).
+    enum SetupFail {
+        Missing,
+        Err(Error),
+        Signal(i32),
+    }
+    let setup = async {
+        let ready_sock = wait_ready(c, &o.name, &id).await.map_err(|f| match f {
+            ReadyFail::Missing => SetupFail::Missing,
+            ReadyFail::Err(e) => SetupFail::Err(e),
+        })?;
+        c.stream(&o.name, &format!("unix={}", pct(&ready_sock, true))).await.map_err(SetupFail::Err)
+    };
+    let opened = tokio::select! {
+        r = setup => r,
+        _ = term_sig.recv() => Err(SetupFail::Signal(libc::SIGTERM)),
+        _ = hup.recv() => Err(SetupFail::Signal(libc::SIGHUP)),
+        _ = int.recv() => Err(SetupFail::Signal(libc::SIGINT)),
+        _ = quit.recv() => Err(SetupFail::Signal(libc::SIGQUIT)),
+    };
+    let (stream, ahead) = match opened {
+        Ok(s) => s,
+        Err(SetupFail::Missing) => {
+            eprintln!("hostside: this sandbox's image has no {HELPER_BIN}: build the image again (image/build.sh)");
+            return Ok(EXIT_NOT_STARTED);
+        }
+        Err(why) => {
+            let _ = c.call(Method::POST, &sb(&o.name, &format!("/commands/{}/kill", pct(&id, false))), Some(&json!({"signal": 15}))).await;
+            return match why {
+                SetupFail::Err(e) => Err(e),
+                SetupFail::Signal(n) => {
+                    eprintln!("hostside: ended by signal {n} before the session opened; the helper was stopped");
+                    Ok(128 + n)
+                }
+                SetupFail::Missing => unreachable!(),
+            };
+        }
+    };
+    let (mut rd, mut wr) = stream.into_split();
+
+    // The writer: frames in order, on a task of its own, so a guest that stops
+    // reading never stops this side from reading what the guest says.
+    let (ftx, mut frx) = mpsc::channel::<Vec<u8>>(64);
+    let writer = tokio::spawn(async move {
+        while let Some(f) = frx.recv().await {
+            if wr.write_all(&f).await.is_err() {
+                return;
+            }
+        }
+        let _ = wr.shutdown().await;
+    });
+    // The size now, not at the start: a resize while the session was set up counts.
+    let (r, cl) = term::size(0).or_else(|| term::size(1)).unwrap_or((rows, cols));
+    let _ = ftx.send(term::winch(r, cl)).await;
+
+    let raw = if tty { Some(term::Raw::enter(0).map_err(|e| Error::other(format!("the terminal's raw mode: {e}")))?) } else { None };
+    let (ctx, mut crx) = mpsc::channel::<Input>(2);
+    stdin_thread(ftx.clone(), ctx, tty);
+
+    let mut out = tokio::io::stdout();
+    let mut frames = Frames::default();
+    let mut status: Option<i32> = None;
+    let mut pending = ahead.to_vec();
+    let mut buf = vec![0u8; 64 * 1024];
+    let end = 'session: loop {
+        if !pending.is_empty() {
+            let got = match frames.push(&pending) {
+                Ok(g) => g,
+                Err(e) => break 'session End::Broke(e),
+            };
+            pending.clear();
+            for (kind, payload) in got {
+                match kind {
+                    term::DATA => {
+                        if out.write_all(&payload).await.is_err() {
+                            break 'session End::Broke("stdout is closed".into());
+                        }
+                    }
+                    term::EXIT => status = term::exit_status(&payload),
+                    _ => {}
+                }
+            }
+            let _ = out.flush().await;
+        }
+        tokio::select! {
+            n = rd.read(&mut buf) => match n {
+                Ok(0) => break match status {
+                    Some(s) => End::Exit(s),
+                    None => End::Broke("the stream closed".into()),
+                },
+                Ok(n) => pending.extend_from_slice(&buf[..n]),
+                Err(e) => break End::Broke(format!("the stream broke: {e}")),
+            },
+            Some(i) = crx.recv() => match i {
+                Input::Disconnect => break End::Disconnected,
+                Input::Gone => break End::Signalled(libc::SIGHUP),
+            },
+            _ = winch.recv() => {
+                if let Some((r, c)) = term::size(0).or_else(|| term::size(1)) {
+                    let _ = ftx.try_send(term::winch(r, c));
+                }
+            }
+            _ = term_sig.recv() => break End::Signalled(libc::SIGTERM),
+            _ = hup.recv() => break End::Signalled(libc::SIGHUP),
+            _ = int.recv() => break End::Signalled(libc::SIGINT),
+            _ = quit.recv() => break End::Signalled(libc::SIGQUIT),
+        }
+    };
+    drop(raw);
+    term::restore();
+    writer.abort();
+    let _ = out.flush().await;
+    Ok(match end {
+        End::Exit(s) => s.clamp(0, 255),
+        End::Disconnected => {
+            eprintln!("\r\nhostside: disconnected from {} (~.); the shell there was hung up", o.name);
+            EXIT_FAILED
+        }
+        End::Signalled(n) => {
+            eprintln!("\r\nhostside: ended by signal {n}; the shell in {} was hung up", o.name);
+            128 + n
+        }
+        End::Broke(why) => {
+            eprintln!(
+                "\r\nhostside: the session ended without the shell's exit status ({why}); the helper's log: hostside logs {} {id}",
+                o.name
+            );
+            EXIT_FAILED
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_helpers_command() {
+        let o = Run {
+            name: "sw-a-1".into(),
+            env: vec![("A".into(), "1".into())],
+            sudo: true,
+            argv: vec!["top".into(), "-d".into(), "1".into()],
+            ..Default::default()
+        };
+        let b = helper_body(&o, "/work/x.sock", 40, 120, "xterm");
+        assert_eq!(b["command"], HELPER_BIN);
+        assert_eq!(b["detach"], true);
+        assert_eq!(b["sudo"], true);
+        assert_eq!(b["env"], json!({"TERM": "xterm", "A": "1"}));
+        let args: Vec<&str> = b["args"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+        assert_eq!(args, ["--sock", "/work/x.sock", "--rows", "40", "--cols", "120", "--wait", "60", "--", "top", "-d", "1"]);
+        assert!(b.get("cwd").is_none() && b.get("timeout_ms").is_none());
+    }
+
+    #[test]
+    fn missing_helper_detection() {
+        assert!(is_missing_helper(Some(127), "sb-agent: exec /usr/local/bin/hostside-pty: 2\n"));
+        assert!(is_missing_helper(Some(127), "sh: /usr/local/bin/hostside-pty: not found\n"));
+        assert!(is_missing_helper(Some(127), "/usr/local/bin/hostside-pty: No such file or directory"));
+        assert!(is_missing_helper(Some(127), ""));
+        assert!(!is_missing_helper(Some(127), "sb-agent: exec /usr/local/bin/hostside-pty: 13\n"));
+        assert!(!is_missing_helper(Some(1), "hostside-helper: bind: permission denied"));
+        assert!(!is_missing_helper(None, ""));
+    }
+
+    #[test]
+    fn nonces_differ() {
+        let (a, b) = (nonce(), nonce());
+        assert_eq!(a.len(), 24);
+        assert_ne!(a, b);
+        assert!("/work/.hostside-XXXXXX/".len() + a.len() + ".sock".len() <= 107, "a socket path fits sun_path");
+    }
+}

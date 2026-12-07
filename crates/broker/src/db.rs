@@ -50,7 +50,8 @@ CREATE TABLE IF NOT EXISTS sandboxes (
     work             TEXT,            -- the workspace at the last boot: rw | ro | none
     grants           TEXT,            -- active capability grant names, JSON array of strings
     cap_enabled      INTEGER NOT NULL DEFAULT 0, -- whether the guest booted with capabilities enabled
-    revoked          INTEGER NOT NULL DEFAULT 0  -- sticky operator revoke: never widens again
+    revoked          INTEGER NOT NULL DEFAULT 0, -- sticky operator revoke: never widens again
+    held             INTEGER NOT NULL DEFAULT 0  -- an operator's stop holds it: no resume or delete by the agent, no sweep
 );
 -- Commands the broker started, by the agent's id (c-<n>), on their sandbox.
 CREATE TABLE IF NOT EXISTS commands (
@@ -111,6 +112,7 @@ const ADDED: &[(&str, &str, &str)] = &[
     ("sandboxes", "grants", "TEXT"),
     ("sandboxes", "cap_enabled", "INTEGER NOT NULL DEFAULT 0"),
     ("sandboxes", "revoked", "INTEGER NOT NULL DEFAULT 0"),
+    ("sandboxes", "held", "INTEGER NOT NULL DEFAULT 0"),
     ("commands", "status", "TEXT"),
     ("commands", "started_ms", "INTEGER"),
     ("commands", "ended_ms", "INTEGER"),
@@ -165,6 +167,7 @@ pub struct Row {
     pub grants: Option<String>,
     pub cap_enabled: bool,
     pub revoked: bool,
+    pub held: bool,
 }
 
 impl Row {
@@ -188,7 +191,7 @@ impl Row {
 const COLS: &str = "id, name, agent, task, session_id, profile, persistent, vcpus, created, last_used, \
                     status, net_since, net_warned, delete_warned, reminded, snapshot_size, \
                     snapshot_expires, cwd, expires_ms, started_ms, tainted, vm_id, runner, timeout_ms, \
-                    env, mem_mb, disk_mb, snapshot_expiry_ms, work, grants, cap_enabled, revoked";
+                    env, mem_mb, disk_mb, snapshot_expiry_ms, work, grants, cap_enabled, revoked, held";
 
 fn row(r: &SqlRow) -> rusqlite::Result<Row> {
     Ok(Row {
@@ -224,6 +227,7 @@ fn row(r: &SqlRow) -> rusqlite::Result<Row> {
         grants: r.get(29)?,
         cap_enabled: r.get(30)?,
         revoked: r.get(31)?,
+        held: r.get(32)?,
     })
 }
 
@@ -599,11 +603,13 @@ impl Db {
 
     /// running -> stopped, once per session. Returns whether this call made the
     /// transition, so usage is recorded exactly once whoever notices the stop.
-    pub fn mark_stopped(&self, id: i64, sid: &str, ended_ms: i64) -> rusqlite::Result<bool> {
+    /// With `hold`, the operator's hold is set in the same statement.
+    pub fn mark_stopped(&self, id: i64, sid: &str, ended_ms: i64, hold: bool) -> rusqlite::Result<bool> {
         let n = self.conn.execute(
-            "UPDATE sandboxes SET status = 'stopped', net_since = NULL, net_warned = 0
+            "UPDATE sandboxes SET status = 'stopped', net_since = NULL, net_warned = 0,
+                    held = held OR ?3
              WHERE id = ?1 AND session_id = ?2 AND status = 'running'",
-            params![id, sid],
+            params![id, sid, hold],
         )?;
         if n == 1 {
             self.lose_commands(id, sid, ended_ms)?;
@@ -911,9 +917,10 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
                     r.tainted,
                     r.cap_enabled,
                     r.revoked,
+                    r.held,
                     r.vm_id.as_deref()
                 ),
-                ("running", "deps-npm", Some(99000), None, false, false, false, None)
+                ("running", "deps-npm", Some(99000), None, false, false, false, false, None)
             );
             assert_eq!(db.tag().len(), 6);
             if tag.is_empty() {
@@ -998,7 +1005,7 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
             (c.status.as_str(), c.exit_code, c.oom, c.ended_ms),
             ("finished", Some(0), true, Some(9))
         );
-        assert!(db.mark_stopped(1, "s-3", 11).unwrap());
+        assert!(db.mark_stopped(1, "s-3", 11, false).unwrap());
         let c = db.command_on("c-4", 1).unwrap().unwrap();
         assert_eq!((c.status.as_str(), c.ended_ms), ("lost", Some(11)));
         assert!(c.timed_out, "an end another hand writes keeps the mark");

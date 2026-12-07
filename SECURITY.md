@@ -7,8 +7,10 @@ outside security review. There are no promises on response time.
 
 Report it privately through GitHub's private vulnerability reporting: on the
 repository's **Security** tab, choose **Report a vulnerability**
-(<https://github.com/storkme/hostside/security/advisories/new>). Please
-do not open a public issue or pull request for a vulnerability.
+(<https://github.com/storkme/hostside/security/advisories/new>), or by
+email to <security@hostside.dev>. The maintainer reads that mail; nothing
+answers it automatically. Please do not open a public issue or pull request
+for a vulnerability.
 
 A useful report says which part (broker, runner, guest agent, proxy or
 gateway), what an attacker needs to start with, what they get, and how to

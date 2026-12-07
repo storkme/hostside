@@ -1,0 +1,1157 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The runner · hostside</title>
+<meta name="description" content="Built (2026-11-29), and deployed on the broker&#x27;s host with the rest of proposal 0003&#x27;s first slice (the first build). This is the host half of what">
+<link rel="canonical" href="https://hostside.dev/docs/runner.html">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="hostside">
+<meta property="og:title" content="The runner · hostside">
+<meta property="og:description" content="Built (2026-11-29), and deployed on the broker&#x27;s host with the rest of proposal 0003&#x27;s first slice (the first build). This is the host half of what">
+<meta name="twitter:card" content="summary">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="./docs.css">
+<script>document.documentElement.classList.add("js");</script>
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<header class="topbar">
+  <a class="wm" href="../index.html"><b>host</b><i>side</i></a>
+  <a class="crumb" href="./index.html">Docs</a>
+  <a class="out" href="https://github.com/storkme/hostside">GitHub</a>
+</header>
+<div class="nav-bar">
+  <button type="button" class="nav-toggle" aria-expanded="false" aria-controls="site-nav">Contents</button>
+</div>
+<div class="shell">
+  <nav class="sidebar" id="site-nav" aria-label="Documentation">
+<div class="nav-sec">
+<h2>Start</h2>
+<ul>
+<li><a href="./index.html">Overview</a></li>
+<li><a href="./install.html">Install</a></li>
+<li><a href="./quickstart.html">Quickstart</a></li>
+<li><a href="./run-it.html">Run it</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Concepts</h2>
+<ul>
+<li><a href="./channels.html">Ways out</a></li>
+<li><a href="./capabilities.html">Capabilities</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Guides</h2>
+<ul>
+<li><a href="./recipes.html">Recipes</a></li>
+<li><a href="./config-cookbook.html">Config cookbook</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Operate</h2>
+<ul>
+<li><a href="./config-map.html">Config map</a></li>
+<li><a href="./runner.html" aria-current="page">The runner</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Security</h2>
+<ul>
+<li><a href="./security.html">Security model</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Reference</h2>
+<ul>
+<li><a href="./spec.html">API specification</a></li>
+<li><a href="./cli.html">Command-line client</a></li>
+<li><a href="./cap.html">The capability gateway</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Internals</h2>
+<ul>
+<li><a href="./engine.html">Engine</a></li>
+<li><a href="./layout.html">Layout</a></li>
+</ul>
+</div>
+  </nav>
+  <main class="content" id="content">
+    <article class="doc">
+<aside class="alpha-note" role="note"><strong>Alpha docs.</strong> This is alpha software. These pages have not been thoroughly reviewed yet, and they will change. Read the <a href="./security.html#known-gaps">known gaps</a> before you rely on it, or <a href="https://github.com/storkme/hostside/issues/new/choose">send feedback</a>.</aside>
+<h1 id="the-runner-and-the-proxy-step-2-of-proposal-0003">The runner and the proxy: step 2 of proposal 0003</h1>
+<p><em>Built (2026-11-29), and deployed on the broker's host with the rest of
+proposal 0003's first slice (the first build). This is the host half of what <code>docs/engine.md</code>
+describes from inside the guest: the service that starts and ends Firecracker
+guests, and the checking proxy that is a guest's only way out. <strong>Both are
+built</strong> (<code>crates/runner</code> and <code>crates/proxy</code>; their sections say what the code
+does, and <em>Proving it</em> what was shown). <strong>This file is the authority for the
+host</strong>; the broker's side (its runner client, step 3) is <code>SPEC.md</code>. Why it is so: <code>docs/decisions/</code>, ADR-0001 (Firecracker and the
+jailer), ADR-0005 (the first runner on the broker's host), ADR-0007 (a proxy
+process per guest) and ADR-0008 (HTTP over Unix sockets). Two reviews of this spec on
+2026-11-29 (a security read and a feasibility read, both verified against the
+v1.18 binaries where they could be) are folded in.</em></p>
+<p>Walls kept, from proposal 0003: <strong>H-5</strong> the runner holds no credential and
+admits the broker alone; <strong>H-6</strong> a guest has no network device, every
+connection it makes is judged by name, and every answer of its lookup by the
+address rule; <strong>H-7</strong> the runner enforces the deadline whatever the broker
+does; <strong>H-8</strong> the runner never parses what it carries: it <strong>links no parser
+of a guest's bytes</strong> (the proxy is a process of its own, below), and it
+speaks to the agent only on connections of its own (the <code>ready</code> probe and
+<code>halt</code>); <strong>G-9</strong> nothing of a sandbox's content is logged (no name a guest
+asked for, no argument, no byte of a tunnel or of <code>open</code>, no console line).
+<em>Amended 2026-11-29 by <a href="https://github.com/storkme/hostside/blob/main/docs/decisions/0009-a-private-audit.md">ADR-0009</a>: still
+so for every log here; the names a guest asked for are counted by its proxy
+and carried, in the guest's <code>last_end.usage.names</code>, to the broker's private
+audit, and never logged on the way.</em></p>
+<h2 id="pieces">Pieces</h2>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>crate</th><th>kind</th><th>runs as</th><th>what</th></tr></thead><tbody><tr><td><code>crates/proxy</code> (<code>sb-proxy</code>)</td><td>library <strong>and</strong> binary, tokio</td><td>a proxy uid of the guest's slot, no capabilities, one process per guest</td><td>the checking SOCKS5 proxy and the address rule</td></tr><tr><td><code>crates/runner</code> (<code>sb-runner</code>)</td><td>binary, tokio + axum</td><td>root, bounded by its unit</td><td>the API, the jail, disks, deadlines, usage; spawns the jailer and each guest's proxy</td></tr></tbody></table></div>
+<p>The runner does not depend on <code>sb-proxy</code> or on <code>sb-cap-front</code>: it starts each
+binary and speaks a few JSON lines to it (<em>The proxy's process</em>, <em>The
+capability front</em>). The agent's protocol
+is <code>sb-proto</code> (<code>crates/proto</code>), its one definition, built on <code>sb-frame</code>
+(<code>crates/frame</code>: the frame header codec, the type numbers and names, <code>VERSION</code>;
+std only). The runner needs only <code>CONNECT</code>, <code>ready</code>, <code>halt</code> and the frame
+header, and depends on <code>sb-frame</code> alone, not on <code>sb-proto</code>: the request
+deserializers and the reader of whole frames are not in its build, so H-8 is
+held by the dependency list (<code>cargo tree -p sb-runner</code> shows none of
+<code>sb-proto</code>, <code>sb-proxy</code>, <code>sb-cap-front</code> and <code>sb-cap-gateway</code>), not by nobody calling them. It reads no other frame.</p>
+<h2 id="the-proxy-sb-proxy">The proxy (<code>sb-proxy</code>)</h2>
+<p><em>Built (2026-11-29, <code>crates/proxy</code>): what this section says is what the
+code does, and <code>cargo test -p sb-proxy</code> tries it against a local echo
+server.</em> <del>Not yet run against a guest: that is <em>Proving it</em>, below.</del>
+<em>2026-11-29:</em> run against guests since: the runner's proof with the real
+proxy (<em>Security review of 2026-11-29</em>, below), and the deploy on the host
+(<em>Proving it</em>).</p>
+<h3 id="why-a-process-of-its-own">Why a process of its own</h3>
+<p>The proxy parses bytes from a guest whose root is hostile (ADV-6). Inside the
+root runner, a fault in that parsing would be the host's root, and a flood
+of lookups could starve the deadline timers (H-7). So each guest gets its
+own proxy <strong>process</strong>, under a uid of its own (not the guest's: a guest that
+escaped its VMM as its slot's uid must not be able to signal or trace its
+own proxy), with no capabilities, <code>no_new_privs</code>, <code>PR_SET_PDEATHSIG</code>
+<code>SIGKILL</code>, and a cgroup of its own (<code>memory.max</code> <code>limits.proxy_mem_mib</code>, 64 MiB by
+default; <code>pids.max</code> 32), so
+a guest that floods its proxy ends only its own proxy.</p>
+<h3 id="the-library">The library</h3>
+<pre tabindex="0"><code class="language-rust"><span class="hl-comment">/// What a guest may reach.</span>
+<span class="hl-keyword">pub</span> <span class="hl-keyword">struct</span> <span class="hl-key">Policy</span> <span class="hl-punct">{</span>
+    <span class="hl-keyword">pub</span> names<span class="hl-punct">:</span> <span class="hl-key">Vec</span><span class="hl-punct">&lt;</span><span class="hl-key">String</span><span class="hl-punct">&gt;</span><span class="hl-punct">,</span>   <span class="hl-comment">// exact, lower-case, each with at least one dot;</span>
+                              <span class="hl-comment">// or `*.suffix`, matching every name under the</span>
+                              <span class="hl-comment">// suffix (a label at least before it), never the</span>
+                              <span class="hl-comment">// suffix itself; the entry kept as written</span>
+    <span class="hl-keyword">pub</span> ports<span class="hl-punct">:</span> <span class="hl-key">Vec</span><span class="hl-punct">&lt;</span><span class="hl-key">u16</span><span class="hl-punct">&gt;</span><span class="hl-punct">,</span>      <span class="hl-comment">// [443] in this slice</span>
+    <span class="hl-keyword">pub</span> any_name<span class="hl-punct">:</span> <span class="hl-key">bool</span><span class="hl-punct">,</span>       <span class="hl-comment">// `allow-all`: any name passes; the address rule still judges every answer</span>
+<span class="hl-punct">}</span>
+
+<span class="hl-comment">/// The address rule's inputs beyond its fixed ranges.</span>
+<span class="hl-keyword">pub</span> <span class="hl-keyword">struct</span> <span class="hl-key">Rules</span> <span class="hl-punct">{</span> <span class="hl-keyword">pub</span> own<span class="hl-punct">:</span> <span class="hl-key">Vec</span><span class="hl-punct">&lt;</span><span class="hl-key">Prefix</span><span class="hl-punct">&gt;</span> <span class="hl-punct">}</span>
+
+<span class="hl-keyword">pub</span> <span class="hl-keyword">struct</span> <span class="hl-key">Proxy</span> <span class="hl-punct">{</span> <span class="hl-comment">/* … */</span> <span class="hl-punct">}</span>
+
+<span class="hl-keyword">impl</span> <span class="hl-key">Proxy</span> <span class="hl-punct">{</span>
+    <span class="hl-comment">/// Listens on `path` (made by this call, mode 0600, owned by `owner` when given). For tests.</span>
+    <span class="hl-keyword">pub</span> <span class="hl-keyword">async</span> <span class="hl-keyword">fn</span> bind<span class="hl-punct">(</span>path<span class="hl-punct">:</span> <span class="hl-punct">&amp;</span><span class="hl-key">Path</span><span class="hl-punct">,</span> owner<span class="hl-punct">:</span> <span class="hl-key">Option</span><span class="hl-punct">&lt;</span><span class="hl-punct">(</span><span class="hl-key">u32</span><span class="hl-punct">,</span> <span class="hl-key">u32</span><span class="hl-punct">)</span><span class="hl-punct">&gt;</span><span class="hl-punct">,</span> policy<span class="hl-punct">:</span> <span class="hl-key">Policy</span><span class="hl-punct">,</span> rules<span class="hl-punct">:</span> <span class="hl-key">Rules</span><span class="hl-punct">)</span> <span class="hl-punct">-&gt;</span> io<span class="hl-punct">::</span><span class="hl-key">Result</span><span class="hl-punct">&lt;</span><span class="hl-key">Proxy</span><span class="hl-punct">&gt;</span><span class="hl-punct">;</span>
+    <span class="hl-comment">/// Serves a listener made by someone else (the runner, which hands it over as fd 3).</span>
+    <span class="hl-keyword">pub</span> <span class="hl-keyword">fn</span> from_listener<span class="hl-punct">(</span>listener<span class="hl-punct">:</span> std<span class="hl-punct">::</span>os<span class="hl-punct">::</span>unix<span class="hl-punct">::</span>net<span class="hl-punct">::</span><span class="hl-key">UnixListener</span><span class="hl-punct">,</span> policy<span class="hl-punct">:</span> <span class="hl-key">Policy</span><span class="hl-punct">,</span> rules<span class="hl-punct">:</span> <span class="hl-key">Rules</span><span class="hl-punct">)</span> <span class="hl-punct">-&gt;</span> io<span class="hl-punct">::</span><span class="hl-key">Result</span><span class="hl-punct">&lt;</span><span class="hl-key">Proxy</span><span class="hl-punct">&gt;</span><span class="hl-punct">;</span>
+    <span class="hl-comment">/// Swaps the policy. Every open tunnel whose name or port no longer passes is</span>
+    <span class="hl-comment">/// closed (an `rst` to the guest, the outside dropped), and every connection</span>
+    <span class="hl-comment">/// still in its handshake is judged again before its reply (a generation count).</span>
+    <span class="hl-keyword">pub</span> <span class="hl-keyword">fn</span> set_policy<span class="hl-punct">(</span><span class="hl-punct">&amp;</span><span class="hl-keyword">self</span><span class="hl-punct">,</span> policy<span class="hl-punct">:</span> <span class="hl-key">Policy</span><span class="hl-punct">)</span><span class="hl-punct">;</span>
+    <span class="hl-keyword">pub</span> <span class="hl-keyword">fn</span> counters<span class="hl-punct">(</span><span class="hl-punct">&amp;</span><span class="hl-keyword">self</span><span class="hl-punct">)</span> <span class="hl-punct">-&gt;</span> <span class="hl-key">Counters</span><span class="hl-punct">;</span>
+    <span class="hl-comment">/// Stops listening, closes every tunnel; removes the socket file if `bind` made it.</span>
+    <span class="hl-keyword">pub</span> <span class="hl-keyword">async</span> <span class="hl-keyword">fn</span> shutdown<span class="hl-punct">(</span><span class="hl-keyword">self</span><span class="hl-punct">)</span><span class="hl-punct">;</span>
+<span class="hl-punct">}</span>
+
+<span class="hl-keyword">pub</span> <span class="hl-keyword">struct</span> <span class="hl-key">Counters</span> <span class="hl-punct">{</span>
+    <span class="hl-keyword">pub</span> tunnels_open<span class="hl-punct">:</span> <span class="hl-key">u64</span><span class="hl-punct">,</span>
+    <span class="hl-keyword">pub</span> granted<span class="hl-punct">:</span> <span class="hl-key">u64</span><span class="hl-punct">,</span>
+    <span class="hl-keyword">pub</span> refused<span class="hl-punct">:</span> <span class="hl-key">BTreeMap</span><span class="hl-punct">&lt;</span><span class="hl-punct">&amp;</span><span class="hl-var">'static</span> <span class="hl-key">str</span><span class="hl-punct">,</span> <span class="hl-key">u64</span><span class="hl-punct">&gt;</span><span class="hl-punct">,</span>   <span class="hl-comment">// by closed word, below; only those seen</span>
+    <span class="hl-keyword">pub</span> egress_bytes<span class="hl-punct">:</span> <span class="hl-key">u64</span><span class="hl-punct">,</span>                      <span class="hl-comment">// guest → outside, data frames' payloads</span>
+    <span class="hl-keyword">pub</span> ingress_bytes<span class="hl-punct">:</span> <span class="hl-key">u64</span><span class="hl-punct">,</span>                     <span class="hl-comment">// outside → guest</span>
+    <span class="hl-keyword">pub</span> names<span class="hl-punct">:</span> <span class="hl-key">BTreeMap</span><span class="hl-punct">&lt;</span><span class="hl-key">String</span><span class="hl-punct">,</span> <span class="hl-key">NameCounters</span><span class="hl-punct">&gt;</span><span class="hl-punct">,</span>  <span class="hl-comment">// by hostname asked for (ADR-0009): at most</span>
+                                                <span class="hl-comment">// NAMES_MAX (256), then OTHERS ("(others)")</span>
+<span class="hl-punct">}</span>
+
+<span class="hl-keyword">pub</span> <span class="hl-keyword">struct</span> <span class="hl-key">NameCounters</span> <span class="hl-punct">{</span>
+    <span class="hl-keyword">pub</span> granted<span class="hl-punct">:</span> <span class="hl-key">u64</span><span class="hl-punct">,</span>
+    <span class="hl-keyword">pub</span> refused<span class="hl-punct">:</span> <span class="hl-key">BTreeMap</span><span class="hl-punct">&lt;</span><span class="hl-punct">&amp;</span><span class="hl-var">'static</span> <span class="hl-key">str</span><span class="hl-punct">,</span> <span class="hl-key">u64</span><span class="hl-punct">&gt;</span><span class="hl-punct">,</span>   <span class="hl-comment">// by closed word; only those seen</span>
+<span class="hl-punct">}</span>
+
+<span class="hl-comment">/// The host's own addresses and their on-link prefixes, from `getifaddrs` (address and netmask).</span>
+<span class="hl-keyword">pub</span> <span class="hl-keyword">fn</span> interface_prefixes<span class="hl-punct">(</span><span class="hl-punct">)</span> <span class="hl-punct">-&gt;</span> io<span class="hl-punct">::</span><span class="hl-key">Result</span><span class="hl-punct">&lt;</span><span class="hl-key">Vec</span><span class="hl-punct">&lt;</span><span class="hl-key">Prefix</span><span class="hl-punct">&gt;</span><span class="hl-punct">&gt;</span><span class="hl-punct">;</span>
+
+<span class="hl-comment">// Also exported, as the runner may want them:</span>
+<span class="hl-comment">//   `judge(ip, &amp;own)`, `judge_lookup(&amp;answers, &amp;own)` and `AddressReason` (the address rule),</span>
+<span class="hl-comment">//   `Prefix { pub addr: IpAddr, pub len: u8 }` with `Prefix::parse(&amp;str) -&gt; Result&lt;Prefix, String&gt;`,</span>
+<span class="hl-comment">//   `Refusal` (the fifteen words below, each with the reply it sends) and `REFUSAL_WORDS`,</span>
+<span class="hl-comment">//   `CAP` (64), `NAMES_MAX` (256) and `OTHERS` ("(others)").</span>
+</code></pre>
+<p><code>Prefix::parse</code> takes an address or <code>address/length</code> as the standard library
+writes them, with no bits set past the length (<code>10.1.2.3/8</code> is refused, not
+read as <code>10.0.0.0/8</code>). <code>Counters::tunnels_open</code> counts every connection the
+proxy took in (past the cap): it is <code>granted</code>, plus every refusal, plus the
+connections the guest closed before their reply; <code>granted</code> counts the
+grants. The counts are read atomically and never move backwards.</p>
+<p><code>Counters::names</code> (2026-11-29, <a href="https://github.com/storkme/hostside/blob/main/docs/decisions/0009-a-private-audit.md">ADR-0009</a>)
+counts by the hostname a request asked for, as normalised (step 2), once it
+got that far: a <code>bad_name</code>, a literal, a greeting or a command refused, or a
+connection past the cap has no name and counts under none. A name's
+<code>granted</code> counts its grants; its <code>refused</code>, its refusals by word, a
+<code>handshake_timeout</code> after its name was read included, and a live tunnel's
+<code>policy_changed</code> or <code>bad_frame</code> too (so one connection can be a grant and a
+refusal, as in the totals). At most <code>NAMES_MAX</code> (256) names are counted on
+their own; every name past them counts under <code>"(others)"</code>, which no
+hostname can be. <strong>A granted name comes before a refused one</strong>: a guest
+chooses what it asks for and a refusal costs it nothing, so with all 256
+places taken a name that is granted takes the place of one that was only
+ever refused, whose refusals move to <code>"(others)"</code>. A guest that asks for
+256 junk names first does not thereby send its later grants to
+<code>"(others)"</code>. A grant is counted under <code>"(others)"</code> only once 256 names
+that were each granted are counted. The names go to the control channel's <code>counters</code> answer
+alone: never to the log. A whole answer stays under 256 KiB (257 entries of
+253-byte names, every word at its largest, is about 203 KiB).</p>
+<p><strong>The address rule</strong> (<code>crates/addr/src/address.rs</code>, the <code>sb-addr</code> crate, shared with the capability gateway), ported from the
+web-fetch broker's address module (<code>judge</code>, <code>judge_lookup</code>,
+<code>Prefix</code>; MIT OR Apache-2.0, the same owner; the file says where it came
+from, and its table of cases is the crate's <code>tests/addresses.txt</code>), allows
+<strong>global unicast alone</strong>. At least these are refused: <code>0.0.0.0/8</code>,
+<code>10.0.0.0/8</code>, <code>100.64.0.0/10</code> (the shared space, where the tailnet is),
+<code>127.0.0.0/8</code>, <code>169.254.0.0/16</code>, <code>172.16.0.0/12</code>, <code>192.0.0.0/24</code>,
+<code>192.0.2.0/24</code>, <code>192.88.99.0/24</code>, <code>192.168.0.0/16</code>, <code>198.18.0.0/15</code>,
+<code>198.51.100.0/24</code>, <code>203.0.113.0/24</code>, <code>224.0.0.0/4</code>, <code>240.0.0.0/4</code>; in IPv6
+everything outside <code>2000::/3</code>, and inside it <code>2001::/32</code> (Teredo),
+<code>2001:db8::/32</code>, <code>2002::/16</code> (6to4), and the deprecated IPv4-compatible
+<code>::/96</code> refused whole; an address that carries an IPv4 address
+(<code>::ffff:0:0/96</code>, <code>64:ff9b::/96</code>) is judged as that IPv4 address.
+And every prefix in <code>Rules::own</code>: the config's, plus <strong>every interface
+address and its whole on-link prefix</strong> (so the router, a NAS on the same
+network, and a hosting provider's neighbours on the same subnet are out of
+reach), read when the proxy process starts, so at each guest's start (an
+address with no netmask, one of another family, or one of all zeros is a
+prefix of its own length: a <code>/0</code> would refuse every address of the family).
+A lookup is refused if <strong>any one</strong> of its answers fails the rule (the name is
+not trimmed to the answers that pass): the answer dropped, the far end would
+be reached by the next lookup of the same name.</p>
+<p>One deliberate difference from the web-fetch broker's copy, as this section
+asks: 6to4 (<code>2002::/16</code>) is refused whole rather than unwrapped to the IPv4
+address it carries. (<code>::/96</code>, the other candidate once, is refused whole
+here as there: the deprecated IPv4-compatible form is never a legitimate
+global answer.) Either copy's fix is carried to the other.</p>
+<p>There is <strong>no switch</strong> for the rule in any build. Tests that need a local
+server are the crate's own (<code>src/tests.rs</code>), through <code>Proxy::bind_for_test</code>,
+which exists under <code>cfg(test)</code> alone and takes the test's resolver, judge
+and limits; no cargo feature, so nothing another crate builds can turn it
+on. The judge a test gives is the real rule with loopback (and what the test
+names) exempted.</p>
+<h3 id="one-connection">One connection</h3>
+<p>Firecracker turns a guest's vsock connection to host port 1080 into a
+connection to <code>&lt;uds_path&gt;_1080</code> on the host, so the proxy serves that
+socket. Per connection, in order:</p>
+<ol>
+<li><p><strong>Greeting</strong>, within the handshake's <strong>10 s</strong> (steps 1 to 6 together):
+SOCKS5 (<code>05</code>), method 0 offered → <code>05 00</code>; otherwise <code>05 ff</code> and close
+(no version 5, no method, no method 0). A request whose version or
+reserved byte is not SOCKS5's is answered <code>01</code> (counted <code>greeting</code>).</p></li>
+<li><p><strong>Request</strong>: <code>CONNECT</code> alone (else reply <code>07</code>, <code>command</code>), address type 3,
+a name (else <code>08</code>, <code>address_type</code>; the bridge sends every address as a
+name, literals included). A request refused by its command or its address
+type is read to its end before its reply, so the close is clean (a Unix
+socket closed with data unread resets its peer, and the reply would be
+lost). The name is lower-cased and one trailing dot dropped; it must be
+a hostname of 1 to 253 bytes in labels of 1 to 63 ASCII letters, digits
+and hyphens (none at a label's ends), <strong>with at least one dot</strong>, and not
+an address literal: its last label must not begin with a digit — a
+decimal or a <code>0x</code>; no real top-level domain does, and the system's
+resolver would read such a whole name as an address (<code>1.2.3.4</code>, and
+<code>0x7f.0x0.0x0.0x1</code>, which glibc takes as 127.0.0.1; punycode's <code>xn--</code>
+begins with a letter and stays). Else <code>02</code>, <code>bad_name</code>.</p></li>
+<li><p><strong>The policy</strong>: the name must be on <code>Policy::names</code> — one of its
+entries exactly, or under one of its <code>*.suffix</code> entries (the entry
+matches any name that ends in <code>.suffix</code> with at least one more label
+before it, so <code>a.example.org</code> and <code>a.b.example.org</code> for
+<code>*.example.org</code>, never <code>example.org</code>, never <code>evilexample.org</code>) — or
+<code>any_name</code> set (else <code>02</code>, <code>not_allowed</code>); and the port one of
+<code>Policy::ports</code> (else <code>02</code>, <code>port</code>). The name is judged first, after its
+normalisation, label-aligned. A name refused here never reaches the
+resolver.</p></li>
+<li><p><strong>The lookup</strong>: the host's resolver (<code>getaddrinfo</code>, on tokio's blocking
+pool) for the name <strong>with a trailing dot</strong>, so no search domain is ever
+appended; <strong>5 s</strong>, waiting for a place included; at most <strong>8 lookups at
+once</strong> per proxy, and a place is held until the system's call returns,
+so a resolver that hangs leaves at most eight threads behind. Every
+answer is judged. None at all → <code>04</code> (<code>no_answer</code>); any answer failing →
+<code>02</code> (<code>address_rule</code>); the lookup's limit → <code>04</code> (<code>lookup_timeout</code>).</p></li>
+<li><p><strong>Connect</strong> to the judged addresses <strong>themselves</strong> (the name is never
+looked up again), in order, 10 s each and no more than the handshake has
+left; <code>TCP_NODELAY</code> is set. A refusal by the far end is tried past; when
+none opens, <code>05</code> if any refused (<code>refused</code>), else <code>04</code> (<code>unreachable</code>).</p></li>
+<li><p><strong>Judged again</strong>: if the policy changed since step 3 and the name or the
+port no longer passes, close (<code>02</code>, <code>policy_changed</code>). This is done
+before step 5 too, so a name revoked while the lookup ran is never
+connected to, and after it, under the same lock as the tunnel's
+registration, so a swap that follows finds the tunnel.</p></li>
+<li><p><strong>Reply</strong> <code>05 00 00 01 00 00 00 00 00 00</code>: the bound address is always
+zero, never the host's. A connection whose reply cannot
+be written (the guest is gone) is counted nowhere but <code>tunnels_open</code>.</p></li>
+<li><p><strong>The tunnel, framed on the guest's side</strong> (engine.md, <em>The bridge</em>):
+frames <code>u32_be length | u8 type | payload</code>, where <strong>length counts the type
+byte and the payload</strong>. The header is judged before a byte of payload is
+read: data at most <strong>64 KiB</strong> of payload (an empty data frame is taken),
+<code>fin</code> and <code>rst</code> with none; a length of zero, a longer data frame, a
+payload on a <code>fin</code> or an <code>rst</code>, or a type unknown is <code>bad_frame</code>: an
+<code>rst</code> to the guest, the outside dropped at once. After the guest's <code>fin</code>
+nothing is carried from the guest, and only its <code>rst</code> or its close is
+expected: any other frame is <code>bad_frame</code> too.</p>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>type</th><th>from the guest</th><th>to the guest</th></tr></thead><tbody><tr><td><code>0x00</code> data</td><td>written to the outside connection</td><td>what the outside sent, ≤ 64 KiB a frame</td></tr><tr><td><code>0x01</code> fin</td><td><code>shutdown(Write)</code> on the outside connection</td><td>the outside's end of stream</td></tr><tr><td><code>0x02</code> rst</td><td>the outside connection dropped at once (a reset, not a quiet close), and the guest's connection closed with no frame back</td><td>the outside failed or reset</td></tr></tbody></table></div>
+<p><strong>Backpressure</strong> is structural: each direction holds one frame at a time,
+read whole and written whole before the next is read, so neither side is
+read faster than the other drains and at most 64 KiB and a header are
+held per direction (the bound is 256 KiB). A guest that stops reading
+stalls the outside's sender in the kernel's socket buffers, not in the
+proxy. The tunnel ends when both ways have had their fin (a clean close),
+at an rst, when the guest's connection closes (then the outside is
+dropped, as a reset), or when the proxy is told to (below). Both
+directions run on one task and the end is decided in one place, so a
+guest's <code>rst</code> never interleaves with a data frame.</p>
+<p><strong>What the tunnel carries is not read.</strong> The proxy judged the name in
+the request (step 3) and the addresses it resolved to (step 4), and
+nothing after: the TLS the guest then speaks, its server name (SNI)
+and the <code>Host</code> inside it are the guest's own. For a name on its own
+addresses that is the same thing. For a name served from an edge it
+shares with other sites (a CDN) it is not: the connection goes to the
+allowed name's address, and which site answers there is chosen by the
+server name the guest sends. So a guest on an allowlist can very
+likely reach every site on the same edge as a listed name, one of its
+own included (inferred from how such edges route; not tested against
+one).</p></li>
+</ol>
+<p>At most <strong>64 tunnels</strong> per proxy at once (and handshakes count); past that a
+connection is closed before its greeting is read (<code>cap</code>).</p>
+<p><strong><code>set_policy</code></strong> swaps the policy under one lock and bumps its generation.
+Every live tunnel whose name or port no longer passes is closed: an <code>rst</code> to
+the guest, the outside dropped (counted <code>policy_changed</code>). A tunnel that
+still passes is left alone. Every connection in its handshake carries the
+generation it passed and is judged again before anything is connected to it
+and before its grant (step 6). A connection the guest closes before its
+reply is counted nowhere but <code>tunnels_open</code>. <strong><code>shutdown</code></strong> stops the
+accept loop, ends every handshake (nothing is sent), closes every tunnel
+(no <code>rst</code>: the guest is being ended), waits for every task, and removes a
+socket file <code>bind</code> made (never the runner's).</p>
+<p>Refusal words, closed, for <code>Counters::refused</code> and the log, with the reply
+each one sends before the close:</p>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>word</th><th>reply</th><th></th></tr></thead><tbody><tr><td><code>greeting</code></td><td><code>05 ff</code>, or <code>01</code> for a request that is not SOCKS5's</td><td>the greeting was refused</td></tr><tr><td><code>command</code></td><td><code>07</code></td><td>not <code>CONNECT</code></td></tr><tr><td><code>address_type</code></td><td><code>08</code></td><td>not a name</td></tr><tr><td><code>bad_name</code></td><td><code>02</code></td><td>not a hostname as above</td></tr><tr><td><code>not_allowed</code></td><td><code>02</code></td><td>the name is not on the list</td></tr><tr><td><code>port</code></td><td><code>02</code></td><td>the port is not</td></tr><tr><td><code>no_answer</code></td><td><code>04</code></td><td>nothing answered, or the resolver failed</td></tr><tr><td><code>lookup_timeout</code></td><td><code>04</code></td><td>the lookup's 5 s passed</td></tr><tr><td><code>address_rule</code></td><td><code>02</code></td><td>an answer fails the rule</td></tr><tr><td><code>refused</code></td><td><code>05</code></td><td>the far end refused</td></tr><tr><td><code>unreachable</code></td><td><code>04</code></td><td>none could be reached in time</td></tr><tr><td><code>handshake_timeout</code></td><td><code>04</code></td><td>steps 1 to 6 took more than 10 s</td></tr><tr><td><code>policy_changed</code></td><td><code>02</code> before a grant; an <code>rst</code> to a live tunnel</td><td>the policy moved under it</td></tr><tr><td><code>bad_frame</code></td><td>an <code>rst</code></td><td>a frame that is not the tunnel's</td></tr><tr><td><code>cap</code></td><td>none: closed unread</td><td>past the 64</td></tr></tbody></table></div>
+<p><strong>What it logs</strong> (stderr, which the runner keeps as counts and words, not
+lines): one line an event, a word alone or a word and <code>field=count</code> fields,
+nothing else. <code>ready</code>, <code>shutdown</code>; <code>granted</code>; <code>left</code> (closed before its
+reply); <code>refused word=&lt;one of the fifteen&gt;</code>; <code>ended how=&lt;both_fin | guest_rst | outside_rst | guest_closed | outside_failed | bad_frame | policy_changed | shutdown | fault&gt; egress=&lt;n&gt; ingress=&lt;n&gt;</code>; <code>policy generation=&lt;n&gt; names=&lt;n&gt; any_name=&lt;bool&gt; closed=&lt;n&gt;</code>; <code>own config=&lt;n&gt; interfaces=&lt;n&gt;</code>; and one word for a start that failed (<code>uid0</code>, <code>bad_arg</code>,
+<code>bad_own</code>, <code>interfaces</code>, <code>fd3</code>) or <code>bad_line</code>. Never the name asked for, an
+address it resolved to, or any byte of a tunnel (G-9): the names counted
+are in the <code>counters</code> answer on stdout, the runner's alone.</p>
+<h3 id="the-proxys-process">The proxy's process</h3>
+<p><code>sb-proxy</code> (the binary) is started by the runner, with:</p>
+<ul>
+<li><strong>fd 3</strong>: the listening socket, already bound at the jail's <code>v.sock_1080</code>
+by the runner (as root), chowned to the guest's slot uid, mode 0600, so
+Firecracker can connect to it and nobody else can. It must be a Unix
+stream socket that is listening, and it must reach the binary without
+the close-on-exec flag (a <code>dup2</code> onto its own number leaves the flag set:
+the runner clears it, or dups it from another number);</li>
+<li><strong>stdin and stdout</strong>: the control channel, JSON lines (a line at most
+256 KiB). Its writes go through the runtime (tokio's stdout): a runner
+that stops reading holds the control channel, never the proxy's one
+thread, and the tunnels go on being served;</li>
+<li>the proxy uid and gid already set, supplementary groups dropped, no
+capabilities, <code>no_new_privs</code>, its cgroup joined, <code>PR_SET_PDEATHSIG</code>.</li>
+<li>arguments: <code>--own &lt;prefix&gt;</code>, as many as the runner's config has; the
+interfaces' own prefixes (<code>interface_prefixes()</code>) are added by the binary.</li>
+</ul>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>runner → proxy (stdin)</th><th>proxy → runner (stdout)</th></tr></thead><tbody><tr><td></td><td><code>{"ready":true}</code> once it serves fd 3</td></tr><tr><td><code>{"op":"policy","names":[…],"ports":[443],"any_name":false}</code> (the first line, before <code>ready</code>, is the start policy; its <code>op</code> may be left out of that one line)</td><td><code>{"ok":true}</code> once the swap is done</td></tr><tr><td><code>{"op":"counters"}</code></td><td><code>{"counters":{"tunnels_open":n,"granted":n,"refused":{…},"egress_bytes":n,"ingress_bytes":n,"names":{"github.com":{"granted":n,"refused":{…}},…}}}</code></td></tr><tr><td><code>{"op":"shutdown"}</code></td><td>the last <code>{"counters":…}</code>, then exit 0</td></tr></tbody></table></div>
+<p>The three fields of a policy line are all needed, and no other is taken; the
+names are entries as the proxy takes them (step 2 and step 3: a hostname, or
+<code>*.</code> with a hostname of at least one dot; case and one trailing dot are
+forgiven; anything else holding a <code>*</code> is a bad line). Stdin's end (the
+runner gone) is a shutdown: exit 0, with
+nothing more printed. A line that does not parse ends the proxy (exit 2):
+the runner is its only peer. A start that cannot happen (uid 0, an argument
+that is not <code>--own</code>, a prefix that does not parse, the interfaces'
+prefixes unreadable, fd 3 not a listening Unix socket) is exit 1, a word on
+stderr. The binary drops nothing itself (the runner starts it already
+unprivileged) but refuses to run as uid 0. It runs on a current-thread
+tokio runtime (its <code>pids.max</code> is 32: one thread, one for stdin, at most
+eight for lookups).</p>
+<h2 id="the-capability-front-sb-cap-front">The capability front (<code>sb-cap-front</code>)</h2>
+<p>For a capability-enabled guest, the runner binds <code>v.sock_1081</code> in the jail,
+chowns it to the guest's slot uid, and starts one <code>sb-cap-front</code> as
+<code>cap_uid_base + slot</code>. Its <code>memory.max</code> is <code>limits.cap_front_mem_mib</code> and its
+<code>pids.max</code> is 16. The listener is fd 3. The binary gets <code>--front &lt;cap_front_sock&gt;</code>, an empty environment, and JSON-lines control on stdin/stdout: <code>ready</code>, <code>revoke</code>,
+<code>counters</code>, and <code>shutdown</code>. A dead front ends its guest. A guest without
+capabilities gets no front.</p>
+<p>The front accepts at most 64 framed guest tunnels and forwards HTTP/1.1 to
+<code>front.sock</code>, a fresh connection for each request; the gateway listening
+there is <code>sb-cap</code> (<a href="cap.html">cap.md</a>).
+It accepts at most 64 headers and a 16 KiB header buffer, reads
+the request head for 30 s, limits bodies to 16 MiB and each request to 300 s,
+allows 16 requests in flight, and gives the upstream 5 s to connect. It
+strips every guest <code>Capability-*</code> header, case-insensitively and treating
+underscores as hyphens, plus hop-by-hop headers. It refuses HTTP/1.0 and
+close-delimited upstream responses. Writes and guest close linger are timed
+at 30 s. <code>revoke</code> resets active tunnels and cancels upstream requests.</p>
+<p>The runner's persistent registration client uses <code>register.sock</code>. It checks
+the peer uid, synchronises active slots on connect and reconnect, and sends
+<code>set</code> before the front starts. Each update carries a generation. It sends
+<code>clear</code> before halt and again before the slot is freed. A failed <code>set</code> is a
+failed start; a failed <code>clear</code> drops the registration connection and retries
+the clear before freeing the slot. A reconnect synchronises active slots.
+An unacknowledged <code>clear</code> does not hold the slot: a slot's uid is of use only
+to a front the runner started, and it starts one only after a <code>set</code> the
+gateway acknowledged, which replaces whatever the slot's record was. What the
+runner expects of the gateway is that a registration connection's end wipes
+the slots that connection wrote, and those alone (proposal 0005, H-16).</p>
+<h2 id="the-runner-sb-runner">The runner (<code>sb-runner</code>)</h2>
+<p><em>Built 2026-11-29 (<code>crates/runner</code>, 4 100 lines and 700 of tests), proven
+under docker as <em>Proving it</em> says. Paths, fields and limits are as the code
+has them.</em></p>
+<h3 id="where-it-runs-and-as-whom">Where it runs, and as whom</h3>
+<p>A systemd service on each host, and in docker for the proofs. It runs as <strong>root</strong>, because the jailer needs root to
+build each guest's jail, and drops every guest to a uid of its own. The unit
+(<code>deploy/sb-runner.service</code>) bounds it:</p>
+<ul>
+<li><code>CapabilityBoundingSet=</code> <strong><code>CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_MKNOD CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_KILL CAP_SYS_ADMIN</code></strong>, and no more.
+<code>CHOWN</code> for every disk, socket, jail and link; <code>DAC_OVERRIDE</code> for root's way
+into a jail that is the guest's <code>0700</code>; <code>FOWNER</code> for the jailer's <code>chmod</code> of
+the jail's root, which the runner made the guest's; <code>MKNOD</code> for the jailer's
+device nodes in the jail (<code>/dev/kvm</code>, <code>/dev/net/tun</code>, <code>/dev/urandom</code>,
+<code>/dev/userfaultfd</code>); <code>SETUID</code> and <code>SETGID</code> for
+the proxy's uid, the jailer's drop, and the guest's filesystem uid on the
+thread that connects to its <code>v.sock</code> (step 5); <code>SETPCAP</code> to empty the proxy's
+bounding set before its exec; <code>KILL</code> for the SIGKILL after the grace (through
+a pidfd);
+<code>SYS_ADMIN</code> for the jailer's mount namespace and <code>pivot_root</code> (v1.18 pivots:
+<code>CAP_SYS_CHROOT</code> is not needed). Verified against the jailer under docker,
+capability by capability.</li>
+<li><code>ProtectSystem=strict</code> with <code>ReadWritePaths=</code> the state directory,
+<code>/run/sb-runner</code>, and <code>/run/sb-cap</code> when present (the API and capability
+service sockets); <code>ProtectHome</code>, <code>PrivateTmp</code>, the kernel's knobs, clock, hostname
+and other users' processes protected (<code>ProtectProc=invisible</code>: the runner reads
+no other uid's <code>/proc</code>, it holds pidfds and the records' slots; see <em>A runner
+that starts</em>); <code>RestrictNamespaces=mnt</code> (the jailer's
+alone); <code>RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK</code> (the
+proxies' lookups and tunnels, and the proxy's <code>getifaddrs</code>, which asks the
+kernel over netlink: found missing deploying on the host). The devices stay as the host has them: a device filter
+would have to allow the <code>mknod</code> of four nodes the jailer makes, and is left
+for a trial on the host with the syscall filter.</li>
+<li><code>Delegate=yes</code> for its cgroup subtree, <code>KillMode=control-group</code> (guests and
+proxies do not outlive their runner: the unit's end is theirs), <code>CPUWeight=40</code>
+and <code>MemoryMax=6G</code> in the example (below the bot's and the web-fetch broker's
+units; the review's F-7). <code>MemoryMax</code> bounds the whole subtree:
+every guest's Firecracker (<code>mem_mib + vmm_overhead_mib</code>), every proxy
+(<code>proxy_mem_mib</code>) and the runner itself. The runner admits guests against
+<code>limits.mem_budget_mib</code>, the sum of those per guest (<em>Admission</em>, below), so
+the operator sets the budget with the unit: the example's 5632 MiB leave
+512 MiB of the 6 GiB for the runner (and a <code>copy_of</code>'s <code>cp</code>).</li>
+<li>Left for a trial on the host, with <code>SystemCallLog=</code> before
+<code>SystemCallFilter=</code>: the jailer mounts and pivots and Firecracker drives KVM
+and io_uring, and a filter that cuts one of them is a runner that boots
+nothing (<code>MemoryDenyWriteExecute</code> with Firecracker is untried likewise).</li>
+</ul>
+<p>It is the only process that opens <code>/dev/kvm</code>; the broker never does.</p>
+<p><strong>Its cgroup</strong>: at start the runner reads its own cgroup (<code>/proc/self/cgroup</code>,
+e.g. <code>/system.slice/sb-runner.service</code>), moves itself into a leaf
+<code>…/supervisor</code> (cgroup v2 allows no processes in a cgroup whose controllers
+are enabled for children), enables <code>cpu memory pids</code> in the subtree, and makes
+<code>…/guests</code> (the jailer's <code>--parent-cgroup</code>, given <strong>relative</strong> to the cgroup
+root, as the jailer requires) and <code>…/proxies</code>; the controllers are enabled
+once more in each of those, since a guest's or a proxy's cgroup has
+<code>memory.max</code> and <code>pids.max</code> only when its parent enables them for it.</p>
+<p><strong>Children are forked from one thread that never exits.</strong> <code>PR_SET_PDEATHSIG</code>
+watches the <em>thread</em> that forked the child, not the process: a worker of
+tokio's blocking pool, which exits after ten idle seconds, would take every
+proxy and guest it forked with it. So one thread forks every jailer and every
+proxy. The signal is armed <em>after</em> the uid changes (the kernel clears it when
+the credentials change), so it holds for the proxies and ends them with the
+runner (shown in the proof: 50 ms after the runner's SIGKILL). For the guests
+it cannot hold: the jailer's own <code>setuid</code> clears it on the way to Firecracker.
+What ends a guest whose runner died is its cgroup: systemd's
+<code>KillMode=control-group</code>, and where that is not there (a runner killed
+outright, the proof's docker), the next runner's start kills whatever still
+runs in the stale cgroups (<code>cgroup.kill</code>) before it removes them.</p>
+<h3 id="config-etcsandbox-brokerrunnertoml">Config (<code>/etc/sandbox-broker/runner.toml</code>)</h3>
+<pre tabindex="0"><code class="language-toml"><span class="hl-key">listen</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">path</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/sb-runner/api.sock"</span><span class="hl-punct">,</span> <span class="hl-key">uid</span> <span class="hl-punct">=</span> <span class="hl-string">"sandbox-broker"</span> <span class="hl-punct">}</span>  <span class="hl-comment"># the broker's uid, alone: a number or a user's name</span>
+<span class="hl-key">state_dir</span> <span class="hl-punct">=</span> <span class="hl-string">"/var/lib/sb-runner"</span>
+<span class="hl-key">jailer</span> <span class="hl-punct">=</span> <span class="hl-string">"/opt/sb-runner/jailer"</span>
+<span class="hl-key">firecracker</span> <span class="hl-punct">=</span> <span class="hl-string">"/opt/sb-runner/firecracker"</span>   <span class="hl-comment"># the file must be named `firecracker`: the jailer names the jail after it</span>
+<span class="hl-key">proxy</span> <span class="hl-punct">=</span> <span class="hl-string">"/opt/sb-runner/sb-proxy"</span>
+<span class="hl-key">kernel</span> <span class="hl-punct">=</span> <span class="hl-string">"/var/lib/sb-runner/images/vmlinux-6.18.62"</span>
+<span class="hl-key">image</span> <span class="hl-punct">=</span> <span class="hl-string">"/var/lib/sb-runner/images/sandbox-base.ext4"</span>
+<span class="hl-key">vm_uid_base</span> <span class="hl-punct">=</span> <span class="hl-number">900000</span>          <span class="hl-comment"># slot n's guest runs as uid and gid vm_uid_base + n</span>
+<span class="hl-key">proxy_uid_base</span> <span class="hl-punct">=</span> <span class="hl-number">910000</span>       <span class="hl-comment"># slot n's proxy runs as uid and gid proxy_uid_base + n</span>
+<span class="hl-key">slots</span> <span class="hl-punct">=</span> <span class="hl-number">12</span>                    <span class="hl-comment"># the pool of uids and CIDs, one per running guest: rarely what binds (*Admission*, below)</span>
+<span class="hl-key">own_addresses</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-punct">]</span>            <span class="hl-comment"># beyond the interfaces' own prefixes, which are always refused: passed to the proxy as `--own`; a block like 10.0.0.0/8 or a bare address, never with host bits</span>
+<span class="hl-key">bundles</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">agent</span> <span class="hl-punct">=</span> <span class="hl-string">"/var/lib/sb-runner/images/agent.ext4"</span> <span class="hl-punct">}</span> <span class="hl-comment"># named read-only images, mounted at /opt/bundle</span>
+<span class="hl-key">cap_service_uid</span> <span class="hl-punct">=</span> <span class="hl-string">"sb-cap"</span>    <span class="hl-comment"># the gateway's user (or its uid as a number): register.sock's expected peer uid. Alone, it turns capabilities on</span>
+<span class="hl-key">cap_uid_base</span> <span class="hl-punct">=</span> <span class="hl-number">920000</span>         <span class="hl-comment"># the default: where every example puts the fronts, past the guests' and the proxies' ranges</span>
+<span class="hl-key">cap_front</span> <span class="hl-punct">=</span> <span class="hl-string">"/opt/sb-runner/sb-cap-front"</span>        <span class="hl-comment"># the default: sb-cap-front in the directory of the running sb-runner</span>
+<span class="hl-key">cap_front_sock</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/sb-cap/front.sock"</span>        <span class="hl-comment"># the default: the gateway's front.sock</span>
+<span class="hl-key">cap_register_sock</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/sb-cap/register.sock"</span>  <span class="hl-comment"># the default: the gateway's register.sock</span>
+
+<span class="hl-section">[limits]</span>
+<span class="hl-key">vcpus_max</span> <span class="hl-punct">=</span> <span class="hl-number">2</span>
+<span class="hl-key">mem_budget_mib</span> <span class="hl-punct">=</span> <span class="hl-number">5632</span>               <span class="hl-comment"># guests are admitted while the sum of their mem_mib + overheads stays within this; inside the unit's 6 GiB</span>
+<span class="hl-key">mem_mib_max</span> <span class="hl-punct">=</span> <span class="hl-number">1536</span>                  <span class="hl-comment"># the most one guest may ask; the default is 2048</span>
+<span class="hl-key">vmm_overhead_mib</span> <span class="hl-punct">=</span> <span class="hl-number">128</span>              <span class="hl-comment"># added to a guest's memory for its Firecracker's memory.max</span>
+<span class="hl-key">proxy_mem_mib</span> <span class="hl-punct">=</span> <span class="hl-number">64</span>                  <span class="hl-comment"># the proxy's memory.max</span>
+<span class="hl-key">cap_front_mem_mib</span> <span class="hl-punct">=</span> <span class="hl-number">32</span>              <span class="hl-comment"># each capability front's memory.max</span>
+<span class="hl-key">disk_mib_max</span> <span class="hl-punct">=</span> <span class="hl-number">16384</span>
+<span class="hl-key">disks_max_bytes</span> <span class="hl-punct">=</span> <span class="hl-number">107374182400</span>      <span class="hl-comment"># the sum of every guest's disk size, running or stopped</span>
+<span class="hl-key">state_reserve_bytes</span> <span class="hl-punct">=</span> <span class="hl-number">10737418240</span>   <span class="hl-comment"># a create is refused while the state filesystem has less free</span>
+<span class="hl-key">max_lifetime_secs</span> <span class="hl-punct">=</span> <span class="hl-number">691200</span>          <span class="hl-comment"># no deadline further than this after a sandbox's first start (8 days: the broker's 7-day keep of a stopped sandbox, and a day)</span>
+<span class="hl-key">halt_grace_secs</span> <span class="hl-punct">=</span> <span class="hl-number">10</span>
+<span class="hl-key">halt_ack_secs</span> <span class="hl-punct">=</span> <span class="hl-number">2</span>
+<span class="hl-key">ready_timeout_secs</span> <span class="hl-punct">=</span> <span class="hl-number">30</span>
+<span class="hl-key">console_keep_bytes</span> <span class="hl-punct">=</span> <span class="hl-number">1048576</span>
+</code></pre>
+<p><strong>Capabilities</strong> are on when <code>cap_service_uid</code> is set, alone: the gateway's uid as a number
+or as its user's name, resolved when the file is loaded (a name that is no user stops the
+start: <code>cap_service_uid: sb-cap: no user named sb-cap</code>). The other four keys then default:
+<code>cap_uid_base</code> to 920000, <code>cap_front_sock</code> and <code>cap_register_sock</code> to <code>/run/sb-cap/front.sock</code>
+and <code>/run/sb-cap/register.sock</code> (the gateway's <code>[listen]</code>, deploy/sb-cap.toml), and
+<code>cap_front</code> to <code>sb-cap-front</code> in the directory of the running <code>sb-runner</code>, checked as an
+explicit path is (root's, not writable by group or others, executable). The 920000 is a fixed
+number, not one counted from the other two bases or from <code>slots</code>: every example lays the
+ranges out as guests 900000, proxies 910000, fronts 920000, and a fixed number keeps the
+fronts' uids where they are when <code>slots</code> changes. The default gets the checks a given one
+does (not 0, no overlap with the guests' or the proxies' range, not past u32); when it fails
+one, the line says so and names the way out: <code>cap_uid_base and vm_uid_base: the two ranges of slots overlap (920000 is the default: set cap_uid_base to </code>slots<code> uids that overlap neither the guests' nor the proxies', and not 0)</code>. Any of the four given without <code>cap_service_uid</code>
+is refused. The five given as before (a number for the uid) work unchanged and warn of
+nothing. <code>--check-config</code> ends with what is in force, each marked: <code>capabilities: on</code>;
+<code>cap_service_uid: sb-cap is uid 950 (given)</code>; <code>cap_front: /opt/sb-runner/sb-cap-front (default)</code>; <code>cap_uid_base: 920000 (default)</code>; <code>cap_front_sock: /run/sb-cap/front.sock (default)</code>; <code>cap_register_sock: /run/sb-cap/register.sock (default)</code>; or <code>capabilities: off</code>.</p>
+<p><strong>Admission.</strong> A guest holding a slot (running, starting, or kept for a process
+that survived SIGKILL) takes <code>mem_mib + vmm_overhead_mib + proxy_mem_mib</code>, and
+<code>cap_front_mem_mib</code> when capabilities are enabled, MiB of
+the budget: what its two cgroups may use. A create or start is admitted while
+the sum over every such guest, itself included, is within <code>mem_budget_mib</code>;
+otherwise it is <code>limit</code> (429) with a message saying what it needs and what is
+free (the broker's <code>capacity</code>). A slot is taken and given back with its share,
+at the create, the start, the undo of a failed boot, the end, and the restart's
+reconciliation: a slot kept for a process that survived SIGKILL keeps its share
+too, at the memory its record says (the most a guest may ask where it says
+nothing). <code>slots</code> only bounds the uid/CID pool and is a second, rarely binding,
+limit. With the example's 5632 MiB and the defaults (192 MiB a guest): 8 guests
+of 512 MiB (5632 exactly), or 3 of 1536 (5184), or 3 of 1536 + 1 of 256
+(5632 exactly). The proxy's default 64 MiB is its worst case with a margin:
+64 tunnels at two 64 KiB relay buffers each are 8 MiB, its runtime and rules
+a few MiB more, and what the kernel charges its sockets.</p>
+<p>A value that does not parse, an unknown key, a path that is not there, a file
+of the five that is not root's or is writable by group or others, a
+<code>firecracker</code> not named so, the image or the kernel on another filesystem
+than the state directory, a state directory whose jail paths would pass the
+107 bytes of a socket's name, a user that is not there, an overhead of 0, or
+a <code>mem_budget_mib</code> smaller than one guest of <code>mem_mib_max</code> (with its two
+overheads) stops the start.
+<code>[limits]</code> may be left out but not half-written wrongly. The values above
+are the defaults, but three that the example sets for its host:
+<code>mem_budget_mib</code> (default 3584), <code>mem_mib_max</code> (default 2048) and
+<code>max_lifetime_secs</code> (default 86400). <code>sb-runner --check-config [PATH]</code>
+validates, prints what it found, and starts nothing.</p>
+<p><strong>The disks and the state filesystem.</strong> Disks are sparse and admitted by
+their sizes: <code>disks_max_bytes</code> bounds the sum of the sizes, and
+<code>state_reserve_bytes</code> is asked of the filesystem's free space at a create and
+at a growth alone. Nothing stops a guest from filling the disk it was
+admitted with, so the two limits protect the host only when the state
+filesystem holds at least <code>disks_max_bytes + state_reserve_bytes</code>: give the
+state directory a filesystem of its own of that size, or lower
+<code>disks_max_bytes</code> to fit the one it has. Where the filesystem is smaller the
+runner still starts, and says so: a <code>warning:</code> line of <code>--check-config</code>, and
+a warning in the log at every start. On such a host guests writing their own
+disks can bring the filesystem to zero free; creates and growths are then
+refused (<code>limit</code>), and a record that cannot be written is an error in the
+log.</p>
+<h3 id="state-and-the-jail">State, and the jail</h3>
+<pre tabindex="0"><code>&lt;state_dir&gt;/vms/&lt;id&gt;/meta.json     the guest's record: sizes, times, the last end and its usage, the last CPU reading
+&lt;state_dir&gt;/vms/&lt;id&gt;/work.ext4     its workspace disk (sparse); root's 0600 while it is stopped
+&lt;state_dir&gt;/vms/&lt;id&gt;/console.log   the guest's serial console, its last console_keep_bytes: guest content, root's 0600
+&lt;state_dir&gt;/jail/firecracker/&lt;id&gt;/root/   the jail while it runs (the jailer's own layout: &lt;base&gt;/&lt;exec file's name&gt;/&lt;id&gt;/root)
+</code></pre>
+<p><code>console.log</code> is <strong>guest content</strong>: a guest's root can write any bytes to
+its serial port. The runner reads the console's pipe into the file and keeps
+it from growing past twice <code>console_keep_bytes</code> (cut to its last
+<code>console_keep_bytes</code> when it would, and once more at the end); it is root's
+0600, never logged or shipped, and read with <code>cat -v</code>. The proxy's stderr,
+too, is drained and counted (lines and bytes: what the log says of it), never
+kept.</p>
+<p><strong>Starting a guest</strong>, in this order (with <code>--no-api</code> the guest boots the
+moment Firecracker starts, so everything is in place first; the jailer takes
+a chroot that already exists, as the trials' <code>06b-jailer-fg.sh</code> did):</p>
+<ol>
+<li><p>A free slot <code>n</code>: the guest's uid and gid <code>vm_uid_base + n</code>, its proxy's
+<code>proxy_uid_base + n</code>, its vsock CID <code>3 + n</code> (each guest's CID differs). A
+slot is held from the start of the boot until the guest has ended; a
+stopped guest holds none, so a started guest may have another slot than
+the time before (its disk and record are what stay). The record keeps the
+slot it holds (<code>meta.json</code>'s <code>slot</code>, never in the API's guest object), and
+a session's end frees that slot alone, by its index.</p></li>
+<li><p>The jail, made <strong>new</strong>: if a process of an earlier session of the id is
+still in its cgroup the boot is refused and nothing is touched; otherwise
+whatever an earlier session left (jail, cgroups) is removed first, without
+following anything in it. <code>&lt;id&gt;</code> is root's <code>0700</code>, and every directory is
+made with <code>mkdirat</code> and entered with <code>openat(O_NOFOLLOW | O_DIRECTORY)</code>,
+every entry made through its directory's descriptor (<code>O_EXCL</code>, or
+<code>EEXIST</code>), so nothing a guest once put in a jail is ever built into. The
+jail's root, <code>0700</code>, the slot's uid's (<code>/dev</code> root's <code>0755</code>). In it: <strong>hard links</strong> of the
+kernel (<code>/vmlinux</code>) and the image (<code>/rootfs.ext4</code>), root's 0444; a hard
+link of the workspace disk (<code>/work.ext4</code>), the slot's uid's, 0600 (a hard
+link is the same inode, so the runner chowns it back to root 0600 when the
+guest ends); <code>/vm.json</code>, root's 0644. The
+state directory and the images must be on one filesystem, for the links.
+What the jailer v1.18 then does by itself: it copies the exec file into
+the jail (<code>/firecracker</code>, the slot's uid's), makes <code>/dev/kvm</code>,
+<code>/dev/net/tun</code>, <code>/dev/urandom</code>, <code>/dev/userfaultfd</code> and <code>/run</code>, mounts a
+tmpfs there in a new mount namespace, <code>pivot_root</code>s, chmods <code>/</code> <code>0700</code>
+and drops to the uid.</p></li>
+<li><p>The proxy: the runner binds <code>v.sock_1080</code> in the jail's root, chmods it
+0600 and chowns it to the slot's uid, makes <code>proxies/&lt;id&gt;</code> (<code>memory.max</code>
+<code>proxy_mem_mib</code>, <code>pids.max</code> 32), and starts <code>sb-proxy</code> from the forking thread
+with the socket as fd 3, stdin and stdout the control channel, <code>--own &lt;prefix&gt;</code> for each of <code>own_addresses</code>, and in the child before the exec:
+the bounding set emptied (<code>PR_CAPBSET_DROP</code>, every capability), the groups
+joined to its cgroup (while still root: the cgroup's files are root's),
+<code>RLIMIT_NOFILE</code> raised to 65536 within the unit's hard limit (a tunnel
+holds six descriptors, 64 tunnels at most), the groups dropped, the gid
+and the uid set to the proxy's, what is left cleared (<code>capset</code>),
+<code>no_new_privs</code>, <code>PR_SET_PDEATHSIG</code> <code>SIGKILL</code> (after the uid changed: the
+kernel clears it on a change of credentials), and a check that the parent
+is still there; nothing in the child allocates. Its environment is
+<code>RES_OPTIONS=timeout:2 attempts:2</code> and nothing else, the runner's own
+variables cleared (glibc's resolver: a lookup that never
+answers releases its place, of the eight). The listener must reach the
+binary without close-on-exec (a <code>dup2</code> onto its own number leaves the
+flag: the runner clears it). It sends
+the policy and waits for <code>ready</code> (10 s); every line to the proxy and every
+answer of its is waited for 5 s, and a line of its over 256 KiB (16 KiB
+before 2026-11-29: its counters carry <code>names</code> now) is dropped,
+so a proxy that stops reading or floods its stdout holds no turn. Its
+answers are queued <strong>4 at most</strong> (the runner asks one thing at a time and
+drops a late answer before the next): a line past that, or the 8th line
+that is none of its answers, is a compromised proxy, killed through its
+pidfd. <strong>A guest does not outlive its proxy</strong>: a proxy that ends while its
+guest runs (killed so, or failed) has the guest killed with it, which ends
+as <code>crash</code>.</p></li>
+<li><p>The jailer, with Firecracker's own arguments after <code>--</code>:</p>
+<pre tabindex="0"><code>jailer --id &lt;id&gt; --exec-file &lt;firecracker&gt; --uid &lt;vm uid&gt; --gid &lt;vm uid&gt;
+       --chroot-base-dir &lt;state_dir&gt;/jail --cgroup-version 2
+       --parent-cgroup &lt;own cgroup, relative&gt;/guests
+       --cgroup memory.max=&lt;mem_mib + vmm_overhead_mib&gt; --cgroup pids.max=64
+       -- --config-file /vm.json --no-api
+</code></pre>
+<p>Not <code>--daemonize</code> (it would send the console to <code>/dev/null</code>). Stdin is a
+pipe the runner holds open and never writes to (Firecracker v1.18 takes a
+tty or a FIFO alone as serial input and simply ignores a pipe: nothing is
+ever typed into the guest); stdout and stderr are one pipe, the console.</p></li>
+<li><p>Readiness: the runner connects to <code>v.sock</code> in the jail's root, sends
+<code>CONNECT 2500\n</code>, reads <code>OK …\n</code> a byte at a time (so nothing of the
+agent's first frame is consumed), reads the agent's <code>ready</code> frame (at most
+4 KiB; its <code>v</code> must be the protocol's (<code>VERSION</code>, 2): another version ends
+the boot at once, both versions in the <code>boot_failed</code> words, since the image
+is then not of this build; its <code>work</code> kept only as one of <code>rw</code>, <code>ro</code>,
+<code>none</code>, and its <code>build</code> only as a word of at most 64 of <code>[A-Za-z0-9._+-]</code>,
+the stamp <code>image/build.sh</code> bakes in, which the <code>ready</code> line logs:
+nothing else of a guest's is ever logged), and closes; retried
+every 50 ms until <code>ready_timeout_secs</code>, and given up at once if the process
+ends (then SIGKILL through its pidfd, and everything removed).
+The guest is then <code>running</code>; <code>boot_ms</code> is from the jailer's start to that
+frame.</p>
+<p><strong>The vsock is the guest's, so every connection to it</strong> (this probe,
+<code>halt</code>, <code>open</code>) is made in two layers. The jail's root is opened as root
+(<code>O_PATH | O_DIRECTORY | O_NOFOLLOW</code>: the path to it is root's), then, on a
+thread started for the one connect, <code>setgroups(0)</code>, <code>setfsgid</code> and
+<code>setfsuid</code> to the slot's (raw calls: that thread's alone; an fsuid not 0
+drops the filesystem capabilities too), <code>connect</code> to
+<code>/proc/self/fd/&lt;root&gt;/v.sock</code>, and the credentials back: a symlink the
+guest put at <code>v.sock</code> leads only where its uid could go anyway. Then,
+before a byte is written, the listener's <code>SO_PEERCRED</code>: its pid must be
+the guest's Firecracker's (the jailer's pid: the jailer execs it in place,
+with no <code>--new-pid-ns</code>), its uid and gid the slot's, and the pidfd must
+still say that process is not reaped (so the pid is not another's).
+Anything else is closed unwritten: at readiness the boot fails at once
+(<code>boot_failed</code>), at <code>halt</code> the end goes on to the grace and SIGKILL, and at
+<code>open</code> the call fails (<code>internal</code>) and the guest is ended.</p></li>
+</ol>
+<p><code>vm.json</code>:</p>
+<pre tabindex="0"><code class="language-json"><span class="hl-punct">{</span><span class="hl-key">"boot-source"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span><span class="hl-key">"kernel_image_path"</span><span class="hl-punct">:</span> <span class="hl-string">"/vmlinux"</span><span class="hl-punct">,</span>
+                 <span class="hl-key">"boot_args"</span><span class="hl-punct">:</span> <span class="hl-string">"console=ttyS0 reboot=k panic=1 ro root=/dev/vda init=/usr/local/bin/sb-agent sb.work=/dev/vdb sb.port=2500 sb.proxy=1080 sb.bridge=127.0.0.1:1080 sb.cid=2 sb.cap=1081 sb.bundle=/dev/vdc sb.daemon=/opt/bundle/agent-daemon"</span><span class="hl-punct">}</span><span class="hl-punct">,</span>
+ <span class="hl-key">"drives"</span><span class="hl-punct">:</span> <span class="hl-punct">[</span><span class="hl-punct">{</span><span class="hl-key">"drive_id"</span><span class="hl-punct">:</span> <span class="hl-string">"rootfs"</span><span class="hl-punct">,</span> <span class="hl-key">"path_on_host"</span><span class="hl-punct">:</span> <span class="hl-string">"/rootfs.ext4"</span><span class="hl-punct">,</span> <span class="hl-key">"is_root_device"</span><span class="hl-punct">:</span> <span class="hl-keyword">true</span><span class="hl-punct">,</span>  <span class="hl-key">"is_read_only"</span><span class="hl-punct">:</span> <span class="hl-keyword">true</span><span class="hl-punct">}</span><span class="hl-punct">,</span>
+            <span class="hl-punct">{</span><span class="hl-key">"drive_id"</span><span class="hl-punct">:</span> <span class="hl-string">"work"</span><span class="hl-punct">,</span>   <span class="hl-key">"path_on_host"</span><span class="hl-punct">:</span> <span class="hl-string">"/work.ext4"</span><span class="hl-punct">,</span>   <span class="hl-key">"is_root_device"</span><span class="hl-punct">:</span> <span class="hl-keyword">false</span><span class="hl-punct">,</span> <span class="hl-key">"is_read_only"</span><span class="hl-punct">:</span> <span class="hl-keyword">false</span><span class="hl-punct">}</span><span class="hl-punct">,</span>
+            <span class="hl-punct">{</span><span class="hl-key">"drive_id"</span><span class="hl-punct">:</span> <span class="hl-string">"bundle"</span><span class="hl-punct">,</span> <span class="hl-key">"path_on_host"</span><span class="hl-punct">:</span> <span class="hl-string">"/bundle.img"</span><span class="hl-punct">,</span>  <span class="hl-key">"is_root_device"</span><span class="hl-punct">:</span> <span class="hl-keyword">false</span><span class="hl-punct">,</span> <span class="hl-key">"is_read_only"</span><span class="hl-punct">:</span> <span class="hl-keyword">true</span><span class="hl-punct">}</span><span class="hl-punct">]</span><span class="hl-punct">,</span>
+ <span class="hl-key">"machine-config"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span><span class="hl-key">"vcpu_count"</span><span class="hl-punct">:</span> <span class="hl-number">1</span><span class="hl-punct">,</span> <span class="hl-key">"mem_size_mib"</span><span class="hl-punct">:</span> <span class="hl-number">1024</span><span class="hl-punct">,</span> <span class="hl-key">"smt"</span><span class="hl-punct">:</span> <span class="hl-keyword">false</span><span class="hl-punct">}</span><span class="hl-punct">,</span>
+ <span class="hl-key">"vsock"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span><span class="hl-key">"guest_cid"</span><span class="hl-punct">:</span> <span class="hl-number">3</span><span class="hl-punct">,</span> <span class="hl-key">"uds_path"</span><span class="hl-punct">:</span> <span class="hl-string">"/v.sock"</span><span class="hl-punct">}</span><span class="hl-punct">}</span>
+</code></pre>
+<p>(<code>vcpu_count</code>, <code>mem_size_mib</code> and <code>guest_cid</code> are the guest's; no logger
+and no metrics file: Firecracker's warnings go to its stderr, the console.)</p>
+<p><strong>Ending a guest</strong> (stop, deadline, a crash, delete): first clear the
+capability registration and revoke the capability front; clear again before
+freeing the slot if the first clear was not acknowledged. Then send <code>halt</code> to
+the agent (a
+fresh connection; its <code>ready</code> frame read first; <code>halting</code> awaited for
+<code>halt_ack_secs</code>; a failure is logged in the host's words and the end goes
+on), then the process is awaited for <code>halt_grace_secs</code>; then SIGKILL (every
+signal the runner sends a guest or a proxy goes through the pidfd it opened
+at the fork, before anything could reap the child: never to a pid that was
+reaped and reused), awaited 5 s. Then, always: the proxy's last counters and <code>shutdown</code> (SIGKILL if it
+has not exited 5 s after), and the front's the same; <code>cgroup.kill</code> written to
+<code>proxies/&lt;id&gt;</code> and to <code>cap_fronts/&lt;id&gt;</code>, so that a child either side left
+behind dies with it, each waited 2 s for <code>populated 0</code>, and to <code>guests/&lt;id&gt;</code>
+if it still holds a process once the guest's own is gone (whatever the
+guest's process left behind under the slot's uid), waited 5 s, as the
+guest's own process is after its SIGKILL; the console's pipe drained to
+its end; <code>cpu.stat</code>
+read once more if the cgroup is still there (the last 5 s reading stands if
+the jailer removed it first, so a session's CPU is exact to within 5 s at
+worst); the disk chowned back to root 0600; the jail and the guest's and the
+proxy's cgroups removed; the slot freed. One exception, fail closed: a
+process that survives SIGKILL for 5 s (uninterruptible, in the kernel) still
+holds its slot's uid and CID, so it is left everything (the jail, the
+cgroups, the disk as the guest's), the record says <code>killed</code> and <code>stopped</code>,
+and <strong>the slot stays taken</strong> until a <code>delete</code> or a restart finds the process
+gone (its record keeps the slot; the guest's <code>start</code> and disk growth, a
+<code>copy_of</code> of its disk, and a create of its id, are <code>conflict</code> until then: the
+process may still hold the disk open). A kept slot is asked about again only
+there: a <code>delete</code> of the guest writes <code>cgroup.kill</code> to its three cgroups once
+more and waits as above, and if all three are empty the jail and the cgroups
+go, the slot is freed and the guest is deleted; if not, it is <code>conflict</code> and
+everything stays. A restart asks the same of every stale cgroup, and it too
+leaves a slot taken when one will not empty. <strong>CPU time</strong> is read from the guest's
+cgroup's <code>cpu.stat</code> (<code>usage_usec</code>) <strong>every 5 s while it runs</strong> (and written
+to the record each time) <strong>and once more when it ends</strong>. If <code>guests/&lt;id&gt;</code>,
+<code>proxies/&lt;id&gt;</code> or <code>cap_fronts/&lt;id&gt;</code> still holds a process after its
+<code>cgroup.kill</code>, the jail and the cgroups stay and <strong>the slot is not freed</strong>:
+its uids are not given to another guest while a process of theirs lives. The
+same holds for a boot that fails: a proxy whose start failed and that is
+still in its cgroup after the kill keeps the slot taken.</p>
+<p><strong>An end that stops half-way</strong> (its task gone without an answer, as after a
+panic; a caller that hangs up does not do this, see <em>The API</em>) leaves the
+record <code>stopping</code> and the session parked with its slot, its jail and its
+cgroups. Whoever next has the guest's turn for an end takes it up from the
+start, each step safe to repeat: the session's own task at the deadline (H-7)
+or when the process ends, a <code>stop</code>, and <code>delete</code>. What the first attempt had
+already read of the proxy's last counters is lost with it, so that session's
+bytes and names may be missing. Its reason is the one the first attempt had
+come to (<code>halt</code> for a stop whose guest then ended by that halt, not <code>crash</code>;
+<code>killed</code> once either attempt's grace ran out); what asks for the second
+attempt decides it only when the first stopped before it had one.</p>
+<p><strong>What nothing takes up.</strong> A record left <code>starting</code> or <code>stopping</code> by a task
+that ended without an answer has no timer of its own in the runner, and the
+runner does not look for such records while it runs. A <code>stopping</code> one is
+finished at its deadline or its process's end if its session's task still
+lives (the task that panicked was the call's), and by a <code>stop</code> or a <code>delete</code>.
+If the session's own task was the one that panicked, nothing in the runner
+ends that session until a <code>stop</code>, a <code>delete</code> or a restart, <strong>its deadline
+included</strong>. A <code>starting</code> one keeps its slot and its memory budget until a
+<code>delete</code> or a restart: a <code>start</code> and a <code>stop</code> of it are <code>conflict</code>. The
+broker's sweep sends that <code>delete</code> for a guest its table has given up on (a
+create that failed there), and a <code>stop</code> for a running session that has been
+idle past its limit; a <code>starting</code> record left by a start of a guest the broker
+still keeps stopped is asked for by nobody, and stays until that guest is
+deleted or the runner restarts. No panic that leaves such a record is known;
+this is what one would leave.</p>
+<p>The reason in <code>last_end</code> says what ended the process: <code>halt</code> (stop or
+delete), <code>deadline</code>, <code>crash</code> (the guest ended on its own, whatever was asked
+at the same moment), <code>killed</code> (the grace ran out, whatever asked for the
+end), <code>runner_restart</code>. A task per running guest watches the process, the
+clock and the deadline, so a guest that ends on its own is <code>crash</code> even if
+nobody asks.</p>
+<p><strong>A runner that starts</strong> finds what the last one left: every guest that was
+<code>running</code> or <code>stopping</code> is marked stopped (<code>last_end.reason = "runner_restart"</code>, its usage the last CPU reading and the time since the
+session's start, no bytes), its disk chowned back, and stale jails, sockets
+and cgroups removed (a stale cgroup that still holds a process is killed
+through <code>cgroup.kill</code> first, and waited for, 5 s at most). A guest that was
+still <code>starting</code> never answered its create: its record and disk go, unless
+its process is still in its cgroup (a failed create whose process survived
+SIGKILL keeps its record for this): then the record stays, for its slot and
+the next restart, and no guest is loaded from it (a <code>starting</code> record with a
+<code>started_ms</code> is a start that never finished: the guest stays stopped, its
+disk kept). A stale cgroup that will not empty holds
+a process that survived SIGKILL: its jail and record stay, and its slot is
+kept taken, read from the process's uid where <code>/proc</code> shows it and from the
+guest's record where it does not (under the unit's <code>ProtectProc=invisible</code>
+it does not); where neither says, <strong>every</strong> slot is kept taken (fail
+closed), with an error in the log. Guests
+and proxies do not outlive their runner in a systemd start
+(<code>KillMode=control-group</code>); after a runner killed outright the proxies end
+with it and the guests with the next runner's start; disks do.</p>
+<h3 id="the-api">The API</h3>
+<p>HTTP/1.1 over the Unix socket (its file is the broker's, 0600), JSON bodies
+of at most <strong>64 KiB</strong> (over it is <code>bad_request</code>). A peer whose uid
+(<code>SO_PEERCRED</code>) is not the configured one is closed before a byte is read.</p>
+<p><strong><code>Broker-Request-Id</code>.</strong> A request may carry the id of the <code>/v1</code> call the
+broker makes it for: 1 to 64 lower-case hex (the broker's are 16). The
+runner does nothing with it but log it: such a request is served inside a
+span that holds the id, so every line its handler logs is marked with it
+(<code>call{request_id=…}: created id=…</code>), and its answer is one line more,
+<code>answered</code>, with the method, the route as the router has it (never the
+path; <code>none</code> for a path that is no route), the guest's id where the path
+names one of an id's shape, the status and the time in ms. A call whose
+caller hung up has the same line, written when its work ends, with the
+status the answer would have had (its <code>ms</code> is the work's, past the caller's
+wait). A request
+without the header (the broker's own sweep and watchers) is served as
+before and has no line of its own; a header that is not that shape is read
+as none, so nothing but hex reaches the log. A guest's own later lines (its
+deadline, its end on its own) belong to no request and carry no id.
+<strong>A call that changes something runs to its end, whoever waits.</strong> Every
+call but <code>GET</code> and <code>open</code> is run in a task of its own, and the connection
+only waits for its answer: a caller that hangs up mid-call (the broker's
+180 s limit on one call, a broker that restarts) ends the wait, never the
+work. The create still boots its guest or undoes itself, the stop still
+frees the slot and writes <code>last_end</code>, and a later call on that guest waits
+for the turn as ever. What the caller gave up on is the broker's to settle
+(its sweep stops and deletes the guest of a row it gave up on). A copy may take
+longer than the broker waits (600 s against 180 s): its create then answers
+nobody, and the guest it makes is one the broker deletes. A task that ends
+without an answer (a panic) is <code>internal</code>, and what it left between two
+states is cleared by <code>delete</code> (below) or, for a session, by a <code>stop</code> or at
+its deadline (<em>Ending a guest</em>, <em>What nothing takes up</em>). A boot that ends
+so sends the process it spawned SIGKILL through its pidfd on the way out,
+before the guest's turn is free: until the jailer has joined <code>guests/&lt;id&gt;</code>
+(it starts as root in the runner's own cgroup) that descriptor is all that
+ties the process to the guest, and the <code>delete</code> that clears the guest by its
+cgroups would not see it. A runner that stops ends such a jailer with
+itself (the parent-death signal holds until the jailer's <code>setuid</code>, and the
+unit's <code>KillMode=control-group</code>).</p>
+<p>Errors are <code>{"error":{"code","message"}}</code>, with a closed <code>code</code>:
+<code>bad_request</code> (400), <code>not_found</code> (404), <code>exists</code> (409), <code>conflict</code> (409: the
+guest is in the wrong state), <code>limit</code> (429: no slot, no memory budget, over a limit, or the
+state filesystem below its reserve), <code>boot_failed</code> (502), <code>internal</code> (500);
+a path that is not the API's, or a method it does not take there, is
+<code>not_found</code>.</p>
+<p>An <code>id</code> is the broker's, opaque to the runner: <code>^[a-z0-9][a-z0-9-]{0,39}$</code>
+(in a body or a path, elsewhere <code>bad_request</code>). An entry of <code>names</code> is what
+the proxy's binary takes (<em>The proxy's process</em>, its <code>Policy::check</code>): a
+hostname, or <strong><code>*.</code> with a hostname</strong> (step 3's <code>*.suffix</code>); a hostname is at
+most 253 bytes, in labels of ASCII letters, digits and hyphens (a label 1 to
+63 bytes, a hyphen at neither end), with <strong>at least one dot</strong> and a <strong>last
+label that does not begin with a digit</strong> (<code>1.2.3.4</code> and <code>0x7f.0.0.1</code> are
+addresses to the resolver); nothing else may hold a <code>*</code>. Beyond the proxy,
+which forgives case and a trailing dot, the runner insists on lower-case and
+no trailing dot (a policy is exact). A line the proxy would refuse ends it,
+so nothing the runner refuses reaches it; the message names the fault in a
+word (<code>wildcard</code>, <code>no_dot</code>, <code>address_literal</code>, <code>label</code>, …), never the entry.
+The entries are passed to the proxy as they are. <code>"any_name": true</code> stands for
+<code>allow-all</code>. The policy the proxy is given carries <code>ports: [443]</code>.</p>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>call</th><th>body</th><th>does</th><th>answers</th></tr></thead><tbody><tr><td><code>GET /v1/health</code></td><td></td><td></td><td><code>{"version","running","slots_free","mem_budget_mib","mem_budget_free_mib","state_free_bytes","disks_bytes","mem_available_bytes"}</code>: <code>running</code> counts the guests not stopped; <code>mem_budget_free_mib</code> is <code>mem_budget_mib</code> less what the guests holding a slot take; <code>mem_available_bytes</code> is the lesser of the host's <code>MemAvailable</code> and the service cgroup's <code>memory.max</code> less <code>memory.current</code></td></tr><tr><td><code>POST /v1/vms</code></td><td><code>{"id","vcpus","mem_mib","disk":{"new_mib":n} or {"copy_of":"&lt;id&gt;"},"names":[…],"any_name":false,"deadline_ms"}</code>, and optionally <code>"principal":{"agent","sandbox","session"}</code>, <code>"grants":{…}</code>, <code>"cap_enabled":false</code>, <code>"daemon_entrypoint":"/opt/bundle/…"</code>, <code>"bundle":"&lt;name&gt;"</code></td><td>claims the id under the map's lock (of two creates of one id, one is <code>exists</code> and takes nothing), reserves the disk's bytes (so two creates at once cannot both pass <code>disks_max_bytes</code>; released on every failure) and takes a slot; makes the disk (sparse and blank, or a copy of a <strong>stopped</strong> guest's with <code>cp --reflink=auto --sparse=always</code>, <strong>holding the source's turn</strong> for the copy, 600 s at most, <code>cp</code> killed at the limit); with <code>cap_enabled</code>, registers the slot's principal and grants (<code>set</code>) and starts the capability front before the boot (a registration the service refuses is <code>boot_failed</code>); boots, waits for <code>ready</code></td><td>201, the guest; on any failure everything made is removed, jail and cgroups too (<code>boot_failed</code>, 502), unless its process survives SIGKILL: then nothing of it is removed, its record (<code>starting</code>, its slot) kept for a restart, its slot taken, and a create of its id is <code>conflict</code> until a restart finds the process gone</td></tr><tr><td><code>GET /v1/vms</code></td><td></td><td></td><td><code>{"vms":[guest…]}</code></td></tr><tr><td><code>GET /v1/vms/{id}</code></td><td></td><td></td><td>the guest</td></tr><tr><td><code>POST /v1/vms/{id}/start</code></td><td><code>{"vcpus","mem_mib","names","any_name","deadline_ms","principal","grants","cap_enabled","daemon_entrypoint","bundle"}</code></td><td>boots a stopped guest on its disk and registers capability fields when enabled</td><td>the guest; a failed boot is <code>boot_failed</code> and the guest stays stopped, its disk kept</td></tr><tr><td><code>POST /v1/vms/{id}/stop</code></td><td></td><td>ends it (<em>Ending a guest</em>); keeps the disk. A guest left <code>stopping</code> by an end that stopped half-way is taken up and ended</td><td>the guest, with <code>last_end</code>; <code>conflict</code> for a guest that is stopped or <code>starting</code></td></tr><tr><td><code>POST /v1/vms/{id}/disk</code></td><td><code>{"new_mib"}</code></td><td>step 3: grows a <strong>stopped</strong> guest's disk (a sparse truncate of <code>work.ext4</code>, the record's <code>disk_size_bytes</code> with it); within <code>disk_mib_max</code>, the growth within <code>disks_max_bytes</code>; the agent grows the filesystem at its next boot</td><td>the guest; a shrink is <code>bad_request</code>, a running guest <code>conflict</code>, the same size no change</td></tr><tr><td><code>POST /v1/vms/{id}/deadline</code></td><td><code>{"deadline_ms"}</code></td><td>moves the deadline of a running guest (its task re-arms); on a stopped guest it is kept in the record, and a <code>start</code> sends its own</td><td>the guest</td></tr><tr><td><code>PUT /v1/vms/{id}/names</code></td><td><code>{"names":[…],"any_name":false}</code></td><td>the proxy's policy swapped (<code>{"op":"policy"}</code>, <code>ok</code> awaited); a guest that is not running is <code>conflict</code></td><td>the guest</td></tr><tr><td><code>PUT /v1/vms/{id}/grants</code></td><td><code>{"grants":{…}}</code></td><td>replaces live capability grants, bumps the registration generation, and revokes the front when a grant is removed or changed</td><td>the guest; a stopped or capability-disabled guest is <code>conflict</code></td></tr><tr><td><code>DELETE /v1/vms/{id}</code></td><td></td><td>ends it if it runs; removes its disk and record. Also the way out of a record a call left between two states (its task gone without an answer): <code>stopping</code> with its session parked, the end is taken up again; <code>starting</code> with no session, whatever still runs in the guest's three cgroups is killed through them (<code>cgroup.kill</code>, 5 s for the guest's and 2 s for each side's), the jail and the cgroups go, the slot's registration is cleared and the slot freed. A slot kept from an earlier end (<em>Ending a guest</em>) is asked about once more the same way</td><td>204; a directory that will not go is <code>internal</code>, and the record stays; <code>conflict</code> while a slot is kept for a process that is still there (a survivor of SIGKILL, or of the <code>cgroup.kill</code> of an unfinished start)</td></tr><tr><td><code>POST /v1/vms/{id}/open</code></td><td><code>Connection: upgrade</code>, <code>Upgrade: sb-agent</code> (else <code>bad_request</code>)</td><td>connects to the agent's port (<code>CONNECT 2500\n</code> on <code>v.sock</code>, <code>OK …\n</code>, a byte at a time), answers 101, then relays bytes both ways until either side closes, reading none</td><td>101, then the agent's protocol (its <code>ready</code> frame is the broker's to read)</td></tr></tbody></table></div>
+<p><strong>Deadlines</strong>: <code>deadline_ms</code> is milliseconds since the Unix epoch on the wire.
+A deadline in the past, or more than <code>max_lifetime_secs</code> after the session's
+start (the first start of the sandbox, kept in the record across stops and
+restarts: <code>session_start_ms</code>), is <code>bad_request</code>. The runner turns it into a
+time on the <strong>monotonic</strong> clock when it takes the call, so a step of the wall
+clock moves nothing; a deadline that passes while a disk is copied is
+<code>bad_request</code> too, with nothing kept. At the deadline the guest is ended
+(<em>Ending a guest</em>, <code>reason = "deadline"</code>), whatever the broker does (H-7),
+including a broker that never connects again. The broker clamps to its caps;
+the runner checks only its own <code>limits</code>.</p>
+<p>Because the start is the sandbox's first and a stop and resume does not reset
+it, <code>max_lifetime_secs</code> is also how long after its create a sandbox can still
+be resumed (a <code>start</code> or a deadline change past it is <code>bad_request</code>). Set it no
+smaller than the longest time the broker keeps a stopped sandbox: with the
+example's <code>persistent_unused_secs</code> and <code>snapshot_expiration_max_ms</code> of 7 days,
+691200 (8 days, a day more) lets a kept workspace be resumed on its last day.
+It does not lengthen a session: that stays bounded by the broker's per-agent
+<code>timeout_max_ms</code>.</p>
+<p><strong>The guest object</strong>:</p>
+<pre tabindex="0"><code class="language-json"><span class="hl-punct">{</span><span class="hl-key">"id"</span><span class="hl-punct">:</span><span class="hl-string">"v-12"</span><span class="hl-punct">,</span><span class="hl-key">"state"</span><span class="hl-punct">:</span><span class="hl-string">"running"</span><span class="hl-punct">,</span><span class="hl-key">"vcpus"</span><span class="hl-punct">:</span><span class="hl-number">1</span><span class="hl-punct">,</span><span class="hl-key">"mem_mib"</span><span class="hl-punct">:</span><span class="hl-number">1024</span><span class="hl-punct">,</span>
+ <span class="hl-key">"disk_size_bytes"</span><span class="hl-punct">:</span><span class="hl-number">4294967296</span><span class="hl-punct">,</span><span class="hl-key">"disk_used_bytes"</span><span class="hl-punct">:</span><span class="hl-number">183500800</span><span class="hl-punct">,</span>
+ <span class="hl-key">"session_start_ms"</span><span class="hl-punct">:</span><span class="hl-number">1764417600000</span><span class="hl-punct">,</span><span class="hl-key">"started_ms"</span><span class="hl-punct">:</span><span class="hl-number">1764417600000</span><span class="hl-punct">,</span><span class="hl-key">"deadline_ms"</span><span class="hl-punct">:</span><span class="hl-number">1764419400000</span><span class="hl-punct">,</span><span class="hl-key">"boot_ms"</span><span class="hl-punct">:</span><span class="hl-number">1060</span><span class="hl-punct">,</span><span class="hl-key">"work"</span><span class="hl-punct">:</span><span class="hl-string">"rw"</span><span class="hl-punct">,</span>
+ <span class="hl-key">"last_end"</span><span class="hl-punct">:</span><span class="hl-punct">{</span><span class="hl-key">"reason"</span><span class="hl-punct">:</span><span class="hl-string">"halt"</span><span class="hl-punct">,</span><span class="hl-key">"at_ms"</span><span class="hl-punct">:</span><span class="hl-number">1764417000000</span><span class="hl-punct">,</span>
+             <span class="hl-key">"usage"</span><span class="hl-punct">:</span><span class="hl-punct">{</span><span class="hl-key">"cpu_usec"</span><span class="hl-punct">:</span><span class="hl-number">3260000</span><span class="hl-punct">,</span><span class="hl-key">"duration_ms"</span><span class="hl-punct">:</span><span class="hl-number">600000</span><span class="hl-punct">,</span><span class="hl-key">"egress_bytes"</span><span class="hl-punct">:</span><span class="hl-number">1200</span><span class="hl-punct">,</span><span class="hl-key">"ingress_bytes"</span><span class="hl-punct">:</span><span class="hl-number">88000</span><span class="hl-punct">,</span>
+                      <span class="hl-key">"names"</span><span class="hl-punct">:</span><span class="hl-punct">{</span><span class="hl-key">"github.com"</span><span class="hl-punct">:</span><span class="hl-punct">{</span><span class="hl-key">"granted"</span><span class="hl-punct">:</span><span class="hl-number">3</span><span class="hl-punct">,</span><span class="hl-key">"refused"</span><span class="hl-punct">:</span><span class="hl-punct">{</span><span class="hl-punct">}</span><span class="hl-punct">}</span><span class="hl-punct">,</span><span class="hl-key">"pastebin.com"</span><span class="hl-punct">:</span><span class="hl-punct">{</span><span class="hl-key">"granted"</span><span class="hl-punct">:</span><span class="hl-number">0</span><span class="hl-punct">,</span><span class="hl-key">"refused"</span><span class="hl-punct">:</span><span class="hl-punct">{</span><span class="hl-key">"not_allowed"</span><span class="hl-punct">:</span><span class="hl-number">1</span><span class="hl-punct">}</span><span class="hl-punct">}</span><span class="hl-punct">}</span><span class="hl-punct">,</span>
+                      <span class="hl-key">"caps"</span><span class="hl-punct">:</span><span class="hl-punct">{</span><span class="hl-key">"web.fetch"</span><span class="hl-punct">:</span><span class="hl-punct">{</span><span class="hl-key">"granted"</span><span class="hl-punct">:</span><span class="hl-number">2</span><span class="hl-punct">,</span><span class="hl-key">"refused"</span><span class="hl-punct">:</span><span class="hl-punct">{</span><span class="hl-key">"rate_limit"</span><span class="hl-punct">:</span><span class="hl-number">1</span><span class="hl-punct">}</span><span class="hl-punct">}</span><span class="hl-punct">}</span><span class="hl-punct">}</span><span class="hl-punct">}</span><span class="hl-punct">}</span>
+</code></pre>
+<p><code>state</code> is <code>starting</code>, <code>running</code>, <code>stopping</code> or <code>stopped</code>. <code>disk_used_bytes</code>
+is what the sparse file holds (<code>st_blocks × 512</code>). <code>started_ms</code> is the
+current (or last) session's start; <code>boot_ms</code> and <code>work</code> are its boot's.
+<code>last_end</code> is <code>null</code> until a first session ends, and stays from the session
+before while a new one runs. <strong>Usage of a session</strong>: <code>cpu_usec</code> as above;
+<code>duration_ms</code> from the runner's monotonic clock, the jailer's start to the
+process's end; the bytes from the proxy's last counters, and <code>names</code>, the
+hostnames those counters give (<em>The library</em>, <code>Counters::names</code>), as they
+are where they are what a proxy counts (a hostname as a policy's exact entry
+is judged, or <code>(others)</code>; 257 at most; a refusal's word of at most 32
+lower-case letters and underscores) and dropped where they are not, so a
+proxy that was taken over writes nothing else into the record; <code>caps</code>, the per-capability counters returned by <code>clear(slot)</code>, are
+likewise for the broker's private audit (ADR-0009), in the answer and the
+record (root's <code>meta.json</code>, until the guest's next end or its delete) and
+nowhere else. An end the runner did not see the proxy's last counters of
+(<code>runner_restart</code>) has no bytes and no names.</p>
+<p><strong>What it logs</strong>: ids, states, reasons, counts and times (slots, attempts,
+bytes, lines), and the broker's request id for a call that carries one
+(above). Never a name a guest asked for (a policy is logged as its
+count of names, and a session's end with its counts, never its <code>names</code>), a
+byte relayed by <code>open</code>, a line of a body, or a line of the console or of the
+proxy's stderr.</p>
+<h3 id="calls-that-change-one-guest-take-turns">Calls that change one guest take turns</h3>
+<p><code>create</code> (and a <code>copy_of</code>'s source), <code>start</code>, <code>stop</code>, <code>delete</code>, <code>deadline</code>,
+<code>names</code> and the deadline's own end are serialised per guest (a create's turn
+is taken before its id is visible); <code>open</code>, <code>GET</code>
+and other guests' calls are not held by them. The task that watches a session
+(may still be there after a stop) cannot end the next one: it ends only the
+session it watches. <code>open</code> on a guest that is not
+<code>running</code> is <code>conflict</code>; so are <code>stop</code> of a stopped guest and <code>start</code> of one
+that is not. Every wait inside a turn has its own limit (<code>halt_ack_secs</code>,
+<code>halt_grace_secs</code>, 5 s for a SIGKILL to take, 5 s for the proxy's answers,
+<code>ready_timeout_secs</code>, 600 s for a copy), so a wedged agent cannot hold a
+guest's turn past its deadline: the deadline's own end takes the turn as soon
+as the other call's wait has run out.</p>
+<h3 id="security-review-of-2026-11-29">Security review of 2026-11-29</h3>
+<p>An independent review of the runner at the commit then current (guests hostile, one
+assumed out of its VMM as its slot's uid) found eight faults; all are taken
+(branch <code>s2-runner-sec</code>), each with a test where one can be written:</p>
+<ol>
+<li><strong>Root connected through a guest-writable path</strong> (<code>root/v.sock</code>): now
+walked with the guest's filesystem credentials on a thread of its own, and
+the listener checked by <code>SO_PEERCRED</code> (and the pidfd) before a byte is
+written (step 5). Tests: a planted socket and a symlink refused unwritten
+(<code>agent</code>), and <code>open</code> on a planted socket ending its guest (API).</li>
+<li><strong>Two creates of one id could share a slot</strong>: the id is claimed in the
+map under its write lock, the create's turn already taken, before a slot.</li>
+<li><strong><code>free_slot</code> freed every slot of an id</strong>, a kept one too: a session frees
+its own slot by index, and a guest whose slot is kept neither starts nor
+goes until a restart (since then: or until a <code>delete</code> that finds the
+process gone). A failed boot whose process survives its SIGKILL
+keeps its slot too, and nothing is removed under it.</li>
+<li><strong>The stale-slot guard was dead under <code>ProtectProc=invisible</code></strong>: it fails
+closed, through the record's slot, or every slot (<em>A runner that starts</em>);
+the unit says why <code>invisible</code> stays.</li>
+<li><strong>The proxy's stdout queue was unbounded</strong>: 4 answers at most; past that,
+or 8 lines it does not speak, the proxy is killed, and its guest with it.</li>
+<li><strong>A create refused for want of a slot leaked its reservation</strong>: released on
+every path (and a deadline that passed between two checks no longer leaves
+a guest in the map).</li>
+<li><strong>A stale jail was built into, and a live guest's could be removed</strong>: the
+jail is made new through descriptors that follow no symlink, after what an
+earlier session left is removed, refused while its cgroup holds a process;
+a restart leaves the jail of a process that still runs; a failed create
+removes no jail it did not make.</li>
+<li><strong>Kills by pid raced with the reaping</strong>: every signal to a guest or a
+proxy goes through a pidfd opened at the fork.</li>
+</ol>
+<p>Also: a <code>start</code> interrupted by a runner's death no longer loses its guest's
+disk at the restart (it was taken for a create that never finished).
+<code>cargo test -p sb-runner</code>: 26 unit tests and 22 over the API. The proof with
+the real proxy, under docker: on the branch alone
+(<code>step2-runner-sec/res/proof-20261129-063931</code> and <code>-064043</code>) <strong>14/15</strong> both
+times, the one step that failed, <em>a live swap closes a tunnel</em> (the tunnel
+still open 11 s after the swap's <code>ok</code>), failing the same way on <code>s2-runner</code>
+before these changes (<code>step2-runner/res/proof-20261129-040444</code>); merged into
+step2 (<code>-064358</code> and <code>-064635</code>), <strong>PROOF ok 15/15</strong> both times,
+the live swap's step too. Every guest <code>ready</code> through the checked connect
+(so the jailer's pid is Firecracker's, as assumed), <code>halt</code> and <code>open</code> through
+it too, the restart's stale guests killed through their cgroups.</p>
+<h3 id="the-review-of-the-whole-branch-2026-11-29">The review of the whole branch (2026-11-29)</h3>
+<p>The review of the whole branch found these in the
+runner; all are taken, each with a test where one can be written:</p>
+<ol>
+<li><strong>Two writes of a record at once</strong> (the 5 s CPU reading, without the
+turn, and a call with it) shared one temporary file: a record half
+written, or an older one, could be renamed over <code>meta.json</code>. One write at
+a time per guest, the record read under the same lock, a temporary file
+of each write's own; a start removes the ones a dead runner left.</li>
+<li><strong>A call that waited for a guest's turn acted on the guest it had
+resolved</strong>, which might have been deleted and its id made again
+meanwhile: it re-checks the map once it has the turn (<code>not_found</code>
+otherwise). The task's and the deadline's own end keep their own check,
+the session.</li>
+<li><strong>A proxy whose start failed after its fork was left running</strong> (a Drop
+closes stdin only): killed through its pidfd and reaped, 5 s at most.</li>
+<li><strong>A process that ended without a status</strong> (<code>Some(None)</code> from its waiter)
+read as one still running: the guest's task looped, and the end took it
+for one that survived SIGKILL. A wait now says <code>Running</code> or <code>Exited</code>.</li>
+<li><strong>A boot's failures after the jailer's fork</strong> (the console's reader, a
+waiter thread that would not start) left the jailer running: the reader
+is made before the fork, and the waiter is handed its child only once it
+runs.</li>
+<li><strong>A failed create whose process survives SIGKILL removed its record</strong>, so
+a restart that could not read the process's uid kept every slot: the
+record stays, and the restart keeps that slot alone.</li>
+<li><strong>A copy's size</strong> was read before the source's turn: the size copied is
+the record's, checked against <code>disks_max_bytes</code>.</li>
+<li><strong>The API socket's file</strong> was another mode than 0600 between its bind and
+its chmod: it is 0600 from the bind (as the proxy's own).</li>
+</ol>
+<p><code>cargo test -p sb-runner</code>: 30 unit tests and 25 over the API.</p>
+<h2 id="the-brokers-side-step-3-sketched">The broker's side (step 3, sketched)</h2>
+<p><em>Built 2026-11-29: SPEC.md has the broker's side as it is. Two differences from this sketch:
+every <code>/v1</code> command is a detached agent command (an attached one too), and
+the watcher is the agent's <code>wait</code>, not an <code>attach</code>. The sketch is kept as
+step 2 wrote it.</em></p>
+<p>How <code>/v1</code> maps onto the runner and the agent, so steps 2 and 3 meet:</p>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th><code>/v1</code></th><th>runner</th><th>agent (over <code>open</code>)</th></tr></thead><tbody><tr><td>create</td><td><code>POST /v1/vms</code> (<code>mem_mib</code> from the create's <code>mem_mib</code> (<code>mem_mb</code>, the old name); <code>new_mib</code> from <code>disk_mib</code> (<code>disk_mb</code>), or <code>copy_of</code> for <code>source.from</code>)</td><td>for <code>source.git</code>, an <code>exec</code> of <code>git clone</code> under the create profile</td></tr><tr><td>commands</td><td><code>open</code></td><td><code>exec</code>; with <code>detach</code>, <code>exec {id, detach}</code> and a watcher <code>attach</code> (engine.md, <em>Detached commands</em>); <code>timeout_ms</code> is the broker's: a <code>kill</code> frame on a plain exec, a <code>cmd_kill</code> on a detached one</td></tr><tr><td><code>GET …/commands</code> (new)</td><td><code>open</code></td><td><code>cmds</code></td></tr><tr><td><code>…/commands/{id}</code>, <code>?wait</code></td><td><code>open</code></td><td><code>attach</code> until <code>exit</code>, or <code>cmds</code>; the broker keeps every exit it has seen, so a stopped sandbox's finished commands still answer</td></tr><tr><td><code>…/commands/{id}/logs</code> (<code>?tail_bytes=</code> new)</td><td><code>open</code></td><td><code>attach {offset}</code> or <code>attach {tail}</code>; a stopped sandbox's logs are <code>broker_not_running</code></td></tr><tr><td><code>…/commands/{id}/kill</code></td><td><code>open</code></td><td><code>cmd_kill</code></td></tr><tr><td>files</td><td><code>open</code></td><td><code>files_put</code>, <code>files_get</code></td></tr><tr><td>profile</td><td><code>PUT …/names</code> (<code>allow-all</code> is <code>any_name</code>)</td><td></td></tr><tr><td>extend</td><td><code>POST …/deadline</code></td><td></td></tr><tr><td>stop, resume</td><td><code>stop</code>; <code>start</code></td><td></td></tr><tr><td>delete</td><td><code>DELETE</code></td><td></td></tr><tr><td>the sweep</td><td><code>GET /v1/vms</code></td><td></td></tr><tr><td><code>status</code></td><td><code>GET /v1/health</code>, <code>GET /v1/vms</code></td><td><code>ping</code> (the workspace's bytes, memory)</td></tr></tbody></table></div>
+<p>A broker that restarts finds its detached commands again in its own table
+and re-attaches to each from the offset it had; the commands never noticed.</p>
+<p><strong>Left for step 3</strong> (from the feasibility review; none blocks step 2): the
+goldens' <code>"cwd": "/vercel"</code> against the guest's <code>/work</code> (translate in the
+broker, or re-record on purpose); notice reasons for <code>crash</code>, <code>killed</code> and
+<code>runner_restart</code>; a resume's "verified" profile, which needs no readback now
+that the proxy's list is the policy (0003, section 3), so
+<code>broker_resume_policy</code> may have no cause left; where create's <code>env</code> and
+<code>snapshot_expiry_ms</code> go; and how long the broker keeps a finished command's
+exit once the agent has pruned its directory.</p>
+<h2 id="proving-it">Proving it</h2>
+<p>On a development machine, under docker with <code>/dev/kvm</code>, under
+<code>timeout</code> (the jailer needs root, which the container gives; the machine's
+user has none). On the first host (2026-11-29) the deploy's smoke, as the bot's uid
+through the broker: create 1.8 s, <code>git ls-remote</code> through the proxy 1.25 s,
+stop, resume 1.75 s with the file kept, delete. Under systemd the unit needed
+<code>AF_NETLINK</code> for the proxy's <code>getifaddrs</code>, which docker had not shown.</p>
+<p><strong>The runner's proof</strong>: the container has exactly the unit's nine
+capabilities (<code>--cap-drop ALL --cap-add …</code>), a private cgroup namespace
+mounted writable whose tree the entry point lays out as <code>Delegate=yes</code> would
+(<code>/init</code> for PID 1, <code>/runner</code> for the service), and docker's seccomp profile
+off (it blocks the jailer's <code>pivot_root</code>; systemd has none). The runner is
+started into <code>/runner</code> and the proof drives the API alone, through the
+<strong>fake proxy</strong> (<code>sb-fake-proxy</code>, the crate's second binary: the control
+protocol on stdin and stdout, fd 3 held, every connection counted and closed).
+Result of 2026-11-29 (and four more runs):
+<strong>PROOF ok 11/11 in 9.5 s, a guest <code>ready</code> 1.10 to 1.24 s after its slot
+was taken</strong>, with two guests at once. The steps: health; the refusals (a
+body over 64 KiB, a bad id, an address literal as a name, an unknown id);
+two guests at once (slots 0 and 1: disk owners 900000 and 900001 in their
+jails, CIDs 3 and 4, Firecracker as those uids in <code>runner/guests/&lt;id&gt;</code> with
+<code>memory.max</code> 1280 MiB and <code>pids.max</code> 64; the proxies as 910000 and 910001,
+<code>CapBnd</code> empty, <code>NoNewPrivs</code> 1, in <code>runner/proxies/&lt;id&gt;</code> with 128 MiB and
+32; the jail's layout and modes: the kernel and the image root's 0444, the
+disk the guest's 0600, <code>/dev/vhost-vsock</code> char 10 241 (no longer made:
+Firecracker's vsock is userspace), <code>vm.json</code> root's
+0644, the jail's root 0700 the guest's, <code>v.sock_1080</code> 0600 the guest's; the
+runner alone in <code>runner/supervisor</code>, the root and the service cgroups
+empty); <code>open</code> (101, then <code>ready</code> and an <code>exec</code> relayed: <code>id -u</code> is 1000; a
+file written under <code>/work</code>; the second guest answers too); the console file
+(root's 0600, 21 KB, not read); another uid (<code>nobody</code>) refused by <code>v.sock</code>,
+<code>v.sock_1080</code> and the API socket; a deadline ending its guest (reason
+<code>deadline</code>, 0.67 s of CPU from its cgroup over 4.05 s); stop (reason <code>halt</code>,
+usage), the disk root's 0600 again, the jail and both cgroups gone, and a
+start on that disk finding the file; the policy swapped (<code>ok</code> awaited); the
+runner killed with two guests running: the proxies ended 50 ms later, a new
+runner found both guests <code>runner_restart</code> with the last CPU reading, killed
+the two still-running guests through their cgroups, removed the stale jails
+and cgroups, and booted one of them again on its disk; delete. One run in
+seven hung an <code>exec</code> over <code>open</code> right after a stop and start (no answer in
+120 s); four reruns did not reproduce it, and it is noted here for step 3 to
+watch. <code>cargo test -p sb-runner</code>: 22 unit tests (config, ids and names, the
+jail's layout, <code>vm.json</code>, the frame probe, the console's tail, the record,
+the bounded lines of a proxy) and 15 over the API with a fake launcher (the
+refusals, the state machine, deadlines, limits, <code>copy_of</code>, the end's reasons
+(and a session's task not ending the next one, a process that survives
+SIGKILL keeping its slot), a disk that grows and never shrinks, wildcard
+entries, <code>open</code>'s relay, the peer-uid wall, the reconciliation, and the
+proxy's process against <code>sb-fake-proxy</code>).</p>
+<p><strong>Left for the real proxy</strong> (<code>crates/proxy</code>, being built; the same proof
+with <code>--real-proxy</code> once it is merged): reaches a real name through the real
+proxy (<code>git ls-remote https://github.com/…</code> under a list of <code>github.com</code>);
+is refused a name off the list, and a listed name that resolves to a private
+address (a test name in the container's <code>/etc/hosts</code>); swaps the list live
+and sees an open tunnel closed; and <code>last_end.usage</code>'s bytes, which are the
+proxy's counters, are zero with the fake. <em>2026-11-29:</em> the real proxy is
+merged, and the proof with it passed 15/15, the live swap's step included
+(<em>Security review of 2026-11-29</em>, above); on the host the deploy's smoke reached
+github through it (above).</p>
+<h2 id="known-gaps-2026-11-29">Known gaps (2026-11-29)</h2>
+<ul>
+<li><strong>A rare hang of <code>open</code>.</strong> In the proof's hunts (thousands of <code>open</code>
+cycles through the proof's own Python client), about 1 in 500 opens hung:
+the runner's 101 was flushed, but the hung connection's request head was
+never read by its hyper server, and nothing reached the client. It was not
+found; the instrumentation and a "nudge" experiment are kept, unmerged, on
+branch <code>s2-runner</code>. It may be the test client's own. The broker
+bounds every upgrade (<code>the upgrade never came</code> → <code>broker_upstream</code>), so a
+hang costs one call, not a stuck sandbox. Not seen in the broker's own
+end-to-end runs, on a development machine or on the first host.</li>
+<li><strong>Untried on the first host</strong>: a guest's out-of-memory kill under the unit's
+<code>MemoryMax</code>, two guests building at once, and a runner restart with
+guests running (all proven under docker).</li>
+</ul>
+      <nav class="pager" aria-label="Adjacent pages">
+        <a class="prev" href="./config-map.html"><span>Previous</span><strong>← Config map</strong></a>
+        <a class="next" href="./security.html"><span>Next</span><strong>Security model →</strong></a>
+      </nav>
+      <footer class="doc-foot">
+        Source: <a href="https://github.com/storkme/hostside/blob/main/docs/runner.md">docs/runner.md</a>
+      </footer>
+    </article>
+  </main>
+  <aside class="toc" aria-label="On this page">
+<h2>On this page</h2>
+<ul>
+<li class="toc-2"><a href="#pieces">Pieces</a></li>
+<li class="toc-2"><a href="#the-proxy-sb-proxy">The proxy (sb-proxy)</a></li>
+<li class="toc-3"><a href="#why-a-process-of-its-own">Why a process of its own</a></li>
+<li class="toc-3"><a href="#the-library">The library</a></li>
+<li class="toc-3"><a href="#one-connection">One connection</a></li>
+<li class="toc-3"><a href="#the-proxys-process">The proxy's process</a></li>
+<li class="toc-2"><a href="#the-capability-front-sb-cap-front">The capability front (sb-cap-front)</a></li>
+<li class="toc-2"><a href="#the-runner-sb-runner">The runner (sb-runner)</a></li>
+<li class="toc-3"><a href="#where-it-runs-and-as-whom">Where it runs, and as whom</a></li>
+<li class="toc-3"><a href="#config-etcsandbox-brokerrunnertoml">Config (/etc/sandbox-broker/runner.toml)</a></li>
+<li class="toc-3"><a href="#state-and-the-jail">State, and the jail</a></li>
+<li class="toc-3"><a href="#the-api">The API</a></li>
+<li class="toc-3"><a href="#calls-that-change-one-guest-take-turns">Calls that change one guest take turns</a></li>
+<li class="toc-3"><a href="#security-review-of-2026-11-29">Security review of 2026-11-29</a></li>
+<li class="toc-3"><a href="#the-review-of-the-whole-branch-2026-11-29">The review of the whole branch (2026-11-29)</a></li>
+<li class="toc-2"><a href="#the-brokers-side-step-3-sketched">The broker's side (step 3, sketched)</a></li>
+<li class="toc-2"><a href="#proving-it">Proving it</a></li>
+<li class="toc-2"><a href="#known-gaps-2026-11-29">Known gaps (2026-11-29)</a></li>
+</ul>
+</aside>
+</div>
+<script>
+(function () {
+  var btn = document.querySelector(".nav-toggle");
+  var nav = document.getElementById("site-nav");
+  if (btn && nav) {
+    btn.addEventListener("click", function () {
+      var open = nav.classList.toggle("open");
+      btn.setAttribute("aria-expanded", open ? "true" : "false");
+    });
+    document.addEventListener("keydown", function (e) {
+      if (e.key === "Escape" && nav.classList.contains("open")) {
+        nav.classList.remove("open");
+        btn.setAttribute("aria-expanded", "false");
+        btn.focus();
+      }
+    });
+  }
+  var tocLinks = [].slice.call(document.querySelectorAll(".toc a[href^='#']"));
+  if (!tocLinks.length) return;
+  var targets = tocLinks.map(function (a) {
+    return { link: a, el: document.getElementById(a.getAttribute("href").slice(1)) };
+  }).filter(function (t) { return t.el; });
+  if (!targets.length) return;
+  function mark(active) {
+    targets.forEach(function (t) {
+      var on = t === active;
+      t.link.classList.toggle("active", on);
+      if (on) t.link.setAttribute("aria-current", "location");
+      else t.link.removeAttribute("aria-current");
+    });
+  }
+  function pick() {
+    var top = 96;
+    var cur = targets[0];
+    for (var i = 0; i < targets.length; i++) {
+      if (targets[i].el.getBoundingClientRect().top <= top) cur = targets[i];
+      else break;
+    }
+    mark(cur);
+  }
+  var ticking = false;
+  addEventListener("scroll", function () {
+    if (ticking) return;
+    ticking = true;
+    requestAnimationFrame(function () { ticking = false; pick(); });
+  }, { passive: true });
+  pick();
+})();
+</script>
+</body>
+</html>

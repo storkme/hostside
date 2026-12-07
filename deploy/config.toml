@@ -3,7 +3,7 @@
 # What must agree with the other files in deploy/: docs/config-map.md.
 # `--check-config` refuses a listen uid that is not a user of the host, so
 # this passes only once the users exist. It does not look at the socket
-# directories: make them (sandbox-broker.tmpfiles.conf) before the first start. Every
+# directories: make them (/etc/tmpfiles.d/sandbox-broker-clients.conf) before the first start. Every
 # threshold has a default (crates/broker/src/config.rs); the spec's
 # numbers are written out here so they can be read in one place.
 #
@@ -11,6 +11,14 @@
 # uid are its identity, and the broker holds no token. A key it does not know
 # (an old config's vercel_api, token_file, egress_proxy, a listener of
 # kind = "tcp") is refused, and `sandbox-broker --check-config` says so.
+#
+# Renamed on 2026-12-06, the old names still taken for now (each said once
+# by `--check-config` and in the log at a start): [budgets.<name>] was
+# [cap_groups.<name>]; an agent's `budget` was `cap_group` (and is optional:
+# an agent without one shares no cap with any other agent); `widen` was
+# `switch`; mem_mib_max, mem_mib_default, disk_mib_max and disk_mib_default
+# were mem_mb_max, mem_mb_default, disk_mb_max and disk_mb_default. A key
+# given under both names is refused.
 
 db_path = "/var/lib/sandbox-broker/broker.db"
 metrics_listen = "127.0.0.1:9473"          # loopback only; pick a free port
@@ -40,7 +48,7 @@ socket = "/run/sb-runner/api.sock"
 # already listens on is refused by `--check-config`. Leave it out and the
 # broker is exactly what it was.
 # [control]
-# listen = { kind = "unix", path = "/run/sandbox-broker/control/api.sock", uid = "root" }
+# listen = { path = "/run/sandbox-broker/control/api.sock", uid = "root" }
 
 # Extra secret shapes (regex, ASCII, matched over bytes). The built-in list
 # covers common API keys and private key headers (crates/broker/src/rules.rs),
@@ -75,25 +83,26 @@ delete_delay_ms = 2000        # after a non-persistent sandbox stops
 [audit]
 retention_days = 30
 
-# Caps live on cap groups; agents share them. Omitted = not capped.
-[cap_groups.assistant]
+# Caps live on budgets; agents share them through `budget`. Omitted = not
+# capped. An agent with no `budget` has one of its own that sets nothing.
+[budgets.assistant]
 max_vcpus = 2
 
-[cap_groups.shared]           # several agents of one client share a group
+[budgets.shared]              # several agents of one client share one
 max_running = 6               # by memory the example runner admits 8 guests of 512 MiB, or 9 of 384; one fewer of 512 with capabilities on (deploy/runner.toml)
 max_vcpus = 2
 cpu_ms_month = 9000000        # 150 min
 cpu_ms_day = 1800000          # 30 min, UTC days
 
 [agents.assistant]
-cap_group = "assistant"
+budget = "assistant"
 # The directory is made by tmpfiles.d with group assistant-watch (setgid); only
 # the assistant-watch uid may connect. It sends no Authorization header.
-listen = { kind = "unix", path = "/run/sandbox-broker/assistant/api.sock", uid = "assistant-watch" }
+listen = { path = "/run/sandbox-broker/assistant/api.sock", uid = "assistant-watch" }
 # runner = "main"             # which machine its sandboxes run on (G-10: the
                               # agent's setting, never the request's); optional while
                               # one runner is configured
-switch = "tighten-only"
+widen = "tighten-only"         # which network-profile and grant changes it may make
 persistent_allowed = true
 max_persistent = 4
 # evictable = false                      # keep this agent's workspaces out of disk-pressure reclamation
@@ -102,10 +111,11 @@ timeout_max_ms = 2700000      # 45 min: a session's whole lifetime, extends incl
 extend_max_ms = 600000        # per extend
 long_calls_max = 24           # calls a client may hold open at once (an attached command's stream, a wait, a logs stream, a file read); SPEC.md, Long calls
 # Per-agent sizes of a sandbox (MiB): what a create gets, and the most it may ask.
-mem_mb_max = 1024
-mem_mb_default = 512          # small by default, big when asked (the runner admits guests by memory budget)
-disk_mb_max = 4096
-disk_mb_default = 2048
+# A create's memory is 512 MiB when it asks for none (the code's default too).
+mem_mib_max = 1024
+mem_mib_default = 512         # small by default, big when asked (the runner admits guests by memory budget)
+disk_mib_max = 4096
+disk_mib_default = 2048
 # workspaces_max = 12         # its sandboxes holding a disk, running or kept; default max_persistent + the running cap
 profiles.deps-npm = { allow = ["registry.npmjs.org"] }
 profiles.deps-e2e = { allow = ["archive.ubuntu.com", "security.ubuntu.com", "registry.npmjs.org"] }
@@ -120,23 +130,23 @@ profiles.deps-e2e = { allow = ["archive.ubuntu.com", "security.ubuntu.com", "reg
 # secret_env_allow = ["MODEL_API_KEY"]
 # No allow-all profile for the assistant.
 
-# Two agents of one client, sharing a uid and a cap group: the broker tells
+# Two agents of one client, sharing a uid and a budget: the broker tells
 # them apart by the socket alone, and each client unit sees only its own
 # socket directory (a drop-in on the client's units, kept with the client's
-# deployment; the directories are the tmpfiles example's).
+# deployment; the directories are your lines in /etc/tmpfiles.d/sandbox-broker-clients.conf).
 [agents.chatbot-a]
-cap_group = "shared"
-listen = { kind = "unix", path = "/run/sandbox-broker/chatbot-a/api.sock", uid = "chatbot" }
+budget = "shared"
+listen = { path = "/run/sandbox-broker/chatbot-a/api.sock", uid = "chatbot" }
 runner = "main"
-switch = "own-profiles"
+widen = "own-profiles"
 persistent_allowed = true
 max_persistent = 3
 timeout_max_ms = 1800000      # 30 min, extends included
 extend_max_ms = 600000
 long_calls_max = 24
-mem_mb_max = 1536             # this client builds: more memory and disk than the assistant's; the example runner allows 1536 a guest
-mem_mb_default = 512
-disk_mb_max = 8192
+mem_mib_max = 1536            # this client builds: more memory and disk than the assistant's; the example runner allows 1536 a guest
+mem_mib_default = 512
+disk_mib_max = 8192
 workspaces_max = 4            # 3 kept + the group's running cap is 6, held to 4
 uploads_taint = false         # it uploads a small work log to every workspace, so taint would mark them all
 profiles.github = { allow = ["github.com"] }   # also the hosts a git source may come from
@@ -145,21 +155,41 @@ profiles.deps-rust = { allow = ["index.crates.io", "static.crates.io"] }
 profiles.deps-py = { allow = ["pypi.org", "files.pythonhosted.org"] }
 
 [agents.chatbot-b]
-cap_group = "shared"
-listen = { kind = "unix", path = "/run/sandbox-broker/chatbot-b/api.sock", uid = "chatbot" }
+budget = "shared"
+listen = { path = "/run/sandbox-broker/chatbot-b/api.sock", uid = "chatbot" }
 runner = "main"
-switch = "own-profiles"
+widen = "own-profiles"
 persistent_allowed = true
 max_persistent = 3
 timeout_max_ms = 1800000
 extend_max_ms = 600000
 long_calls_max = 24
-mem_mb_max = 1536
-mem_mb_default = 512
-disk_mb_max = 8192
+mem_mib_max = 1536
+mem_mib_default = 512
+disk_mib_max = 8192
 workspaces_max = 4
 uploads_taint = false         # it uploads a small work log to every workspace, so taint would mark them all
 profiles.github = { allow = ["github.com"] }
 profiles.deps-npm = { allow = ["registry.npmjs.org"] }
 profiles.deps-rust = { allow = ["index.crates.io", "static.crates.io"] }
 profiles.deps-py = { allow = ["pypi.org", "files.pythonhosted.org"] }
+
+# Capabilities (SPEC.md, *Capabilities*; docs/cap.md): an agent's grants, by
+# capability name, each with the `scope` and `limits` the gateway judges. A
+# scope that several grants take is written once, under
+# [agents.<name>.scopes.<scope>], and named by each grant: the broker puts the
+# table in where the name is when the config is loaded, so the runner and the
+# gateway see what they would had it been written on every grant. A scope's
+# name is under the grant's rule, and is this agent's alone. Commented out
+# here: an agent with one grant creates every one of its sandboxes with
+# capabilities on, which the example runner (deploy/runner.toml) has off; and
+# `--check-config` warns of a named scope no grant uses.
+# [agents.chatbot-a.scopes.repo]
+# repos = ["example-org/example-repo"]
+# [agents.chatbot-a.grants."git.fetch"]
+# scope = "repo"
+# [agents.chatbot-a.grants."git.push"]
+# scope = "repo"
+# limits = { per_minute = 5 }
+# [agents.chatbot-a.grants."github.pr"]
+# scope = "repo"

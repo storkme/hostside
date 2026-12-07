@@ -1,0 +1,1752 @@
+//! The command line, parsed by clap: global options (before or after the command word), a
+//! command word, then that command's options and arguments. [`Cli`] is the whole tree, and
+//! the one source of its help: a terse form (usage, and one line per command or flag) and,
+//! for `--eli5`, a long one in plain words, held beside it as clap's `long_*`. `-h` and
+//! `--help` print the terse one, `--eli5` the long one. From clap's matches come the [`Global`] and [`Cmd`] the rest of the
+//! program reads; the rules clap cannot see (cp's two sides, forward's listener, which of
+//! `--git` and `--from` came last) are checked here, in hostside's own words.
+
+use crate::units::{parse_duration_ms, parse_mib, parse_size};
+use clap::{ArgAction, ArgGroup, ArgMatches, Args, Command, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
+use clap::error::ErrorKind;
+use std::ffi::OsString;
+
+/// The help layout, terse and long alike: what the command is, its usage, one line per
+/// command, positional or flag, and (in the long form alone) what comes after.
+const TEMPLATE: &str = "{about-with-newline}\n{usage-heading} {usage}\n\n{all-args}{after-help}";
+
+/// The options every command takes, before or after the command word.
+#[derive(Args, Debug, Default, PartialEq)]
+pub struct Global {
+    #[arg(
+        long,
+        value_name = "PATH",
+        global = true,
+        display_order = 90,
+        help = "the broker's socket, $HOSTSIDE_SOCK or /run/sandbox-broker/$USER/api.sock",
+        long_help = "Where the broker listens for you. The first of these is used: this, \
+                     $HOSTSIDE_SOCK, /run/sandbox-broker/$USER/api.sock (if it exists). With \
+                     none, hostside says which to set and exits 1 (an attached run, logs and \
+                     shell: 255, as for any failure of theirs)."
+    )]
+    pub sock: Option<String>,
+
+    #[arg(
+        long,
+        global = true,
+        display_order = 91,
+        help = "the broker's JSON as it came; on a refusal, its body too",
+        long_help = "Print the broker's JSON exactly as it came, in place of the text for a \
+                     person: one document for most commands, the ND-JSON lines of the stream \
+                     for run and logs. On a refusal the broker's error body is printed on \
+                     stdout as well; the one-line reason stays on stderr."
+    )]
+    pub json: bool,
+}
+
+/// The whole command line.
+#[derive(Parser, Debug, PartialEq)]
+#[command(
+    name = "hostside",
+    version,
+    disable_help_flag = true,
+    about = "A client for the sandbox broker's /v1 API, on your agent's Unix socket",
+    after_help = "`hostside CMD --eli5` explains a command in plain words; `hostside schema` \
+                 describes the whole command line for a program",
+    long_about = "hostside talks to the sandbox broker for you: it creates sandboxes, runs \
+                  commands in them and shows their output as it comes, copies files in and \
+                  out, forwards a local port or socket to a service inside one, and opens an \
+                  interactive shell. It uses the broker's /v1 API as it is, on your agent's own \
+                  Unix socket, so it can do nothing you could not do with curl.\n\
+                  \n\
+                  The socket is the identity: whoever may connect to it is you, and there is \
+                  no token. The first of these is used: --sock PATH, $HOSTSIDE_SOCK, \
+                  /run/sandbox-broker/$USER/api.sock (if it exists). With none, hostside says \
+                  which to set and exits 1 (an attached run, logs and shell: 255, as for any \
+                  failure of theirs).\n\
+                  \n\
+                  Output is for a person by default: aligned columns, sizes in KiB, MiB and \
+                  GiB, durations as 4m30s, times as how long ago or how soon. --json prints \
+                  the broker's JSON as it came instead (for run and logs, its ND-JSON lines), \
+                  and on a refusal prints the broker's error body on stdout too. A refusal is \
+                  one line on stderr, as: hostside: broker_quota: the agent's running cap is \
+                  reached (cap: running, scope: agent) [HTTP 403].\n\
+                  \n\
+                  Every command takes --sock, --json and --eli5 before or after its command \
+                  word. `hostside CMD --eli5` explains one command; `hostside schema` \
+                  describes the whole of it for a program; `hostside completions SHELL` \
+                  scripts it.",
+    after_long_help = "Exit status: 0 done; 1 the broker refused, or could not be reached; 2 a \
+                       usage error. run, logs and shell exit with the command's own status; 124 \
+                       the command reached its timeout and was killed; 127 it could not be \
+                       started; 130 run was interrupted by Ctrl-C; 255 hostside, the broker or \
+                       the stream failed, or `~.`. A missing socket is 1 for every command but \
+                       an attached run, logs and shell, which exit 255 for it.\n\
+                       \n\
+                       Durations are 90 (seconds), 500ms, 30s, 10m, 2h, 1h30m, 2d. Sizes are \
+                       512M, 512MiB, 2G, 1.5GiB (all 1024-based); for --mem and --disk a bare \
+                       number is MiB."
+)]
+pub struct Cli {
+    #[command(flatten)]
+    pub g: Global,
+
+    // Before --eli5, so that it is the help clap's errors point to ("try '--help'").
+    #[arg(
+        short = 'h',
+        long,
+        global = true,
+        display_order = 93,
+        action = ArgAction::HelpShort,
+        help = "print help (--eli5: the long form, in plain words)"
+    )]
+    pub help: Option<bool>,
+
+    #[arg(
+        long,
+        global = true,
+        display_order = 92,
+        action = ArgAction::HelpLong,
+        help = "explain in plain words: what each command does, examples, its exit codes",
+        long_help = "Prints the long help in place of running: what the command does, an \
+                     example or two, what to watch for, and its exit codes. `hostside --eli5` \
+                     for the whole tool, `hostside CMD --eli5` for one command. Of -h, --help \
+                     and --eli5, the first on the line is the one that prints."
+    )]
+    pub eli5: Option<bool>,
+
+    #[command(subcommand)]
+    pub cmd: Option<Commands>,
+}
+
+/// The three ways to choose a sandbox's grants. They conflict pairwise; left out, the
+/// broker's config for the agent decides (for `new`), or the grants stay as they are.
+#[derive(Args, Debug, Default, PartialEq)]
+pub struct GrantArgs {
+    #[arg(
+        long,
+        value_name = "NAME",
+        conflicts_with_all = ["grant_set", "no_grants"],
+        help = "a capability grant; repeat for more",
+        long_help = "One capability grant by name; give the flag again for more. One choice \
+                     with --grant-set and --no-grants."
+    )]
+    grant: Vec<String>,
+
+    #[arg(
+        long = "grant-set",
+        value_name = "NAME",
+        conflicts_with_all = ["grant", "no_grants"],
+        help = "a configured set of grants (hostside status lists them)",
+        long_help = "All the grants of one of your agent's configured sets, by name. One \
+                     choice with --grant and --no-grants."
+    )]
+    grant_set: Option<String>,
+
+    #[arg(
+        long = "no-grants",
+        conflicts_with_all = ["grant", "grant_set"],
+        help = "explicitly none (an empty list)",
+        long_help = "No grants at all: an empty list, rather than your agent's default. One \
+                     choice with --grant and --grant-set."
+    )]
+    no_grants: bool,
+}
+
+impl GrantArgs {
+    fn select(self) -> Option<GrantSel> {
+        if self.no_grants {
+            Some(GrantSel::None)
+        } else if let Some(s) = self.grant_set {
+            Some(GrantSel::Set(s))
+        } else if !self.grant.is_empty() {
+            Some(GrantSel::Grants(self.grant))
+        } else {
+            None
+        }
+    }
+}
+
+/// `new`'s options: only what is given is sent.
+#[derive(Args, Debug, Default, PartialEq)]
+pub struct NewOpts {
+    #[arg(long, value_name = "TEXT", help = "a label of yours", long_help = "A free-text label of yours, shown by ls and show. Nothing turns on it.")]
+    task: Option<String>,
+
+    #[arg(
+        long,
+        value_name = "NAME",
+        help = "a network profile (hostside status lists yours)",
+        long_help = "The sandbox's network profile, one of your agent's. Left out: your \
+                     agent's default."
+    )]
+    profile: Option<String>,
+
+    #[arg(
+        long,
+        help = "keep its workspace when it stops (a persistent sandbox)",
+        long_help = "A persistent sandbox: when it stops, its workspace is kept for \
+                     --keep-for, and `hostside resume BOX` boots it again."
+    )]
+    keep: bool,
+
+    #[arg(
+        long = "keep-for",
+        value_name = "DURATION",
+        value_parser = duration_ms,
+        help = "how long a stopped kept workspace lasts (clamped to the cap)",
+        long_help = "For a kept sandbox: how long its workspace lasts once it has stopped, \
+                     before the broker deletes it. Clamped to what your agent may have. A \
+                     duration: 6h, 2d."
+    )]
+    keep_for_ms: Option<u64>,
+
+    #[arg(
+        long,
+        value_name = "N",
+        value_parser = above_zero,
+        help = "vCPUs (clamped to the cap)",
+        long_help = "The sandbox's virtual CPUs: a whole number above zero, clamped to your \
+                     agent's cap for a sandbox."
+    )]
+    vcpus: Option<u64>,
+
+    #[arg(
+        long = "mem",
+        value_name = "SIZE",
+        value_parser = mib,
+        help = "memory, e.g. 1G (a bare number is MiB)",
+        long_help = "The sandbox's memory. A size: 512M, 2G, 1.5GiB, all 1024-based; a bare \
+                     number is MiB. It must come to a whole number of MiB. Clamped to the cap."
+    )]
+    mem_mib: Option<u64>,
+
+    #[arg(
+        long = "disk",
+        value_name = "SIZE",
+        value_parser = mib,
+        help = "the workspace's size, e.g. 4G (a bare number is MiB)",
+        long_help = "The workspace disk's size, read as --mem is. Clamped to the cap."
+    )]
+    disk_mib: Option<u64>,
+
+    #[arg(
+        long = "timeout",
+        value_name = "DURATION",
+        value_parser = duration_ms,
+        help = "how long the session runs, e.g. 30m (clamped to the cap)",
+        long_help = "The session's lifetime: at its end the guest stops. A duration: 90 \
+                     (seconds), 30m, 2h, 1h30m. Clamped to the cap. `hostside extend` pushes \
+                     it out later."
+    )]
+    timeout_ms: Option<u64>,
+
+    #[command(flatten)]
+    grants: GrantArgs,
+
+    #[arg(
+        long,
+        value_name = "NAME=VALUE",
+        value_parser = env_pair,
+        help = "in the environment of every command in it; repeat for more",
+        long_help = "A variable for every command run in the sandbox. NAME is letters, digits \
+                     and underscores; VALUE is everything after the first =."
+    )]
+    env: Vec<(String, String)>,
+
+    #[arg(
+        long,
+        value_name = "URL",
+        help = "clone a public repository into /work/sandbox",
+        long_help = "A public git repository, cloned into /work/sandbox before the first \
+                     command. Takes --rev and --depth."
+    )]
+    git: Option<String>,
+
+    #[arg(
+        long,
+        value_name = "REV",
+        help = "the branch, tag or commit to check out (needs --git)",
+        long_help = "What the clone checks out: a branch, a tag or a commit. Only with --git."
+    )]
+    rev: Option<String>,
+
+    #[arg(
+        long,
+        value_name = "N",
+        value_parser = above_zero,
+        help = "a shallow clone, this many commits deep (needs --git)",
+        long_help = "A shallow clone, this many commits deep: a whole number above zero. Only \
+                     with --git."
+    )]
+    depth: Option<u64>,
+
+    #[arg(
+        long,
+        value_name = "BOX",
+        help = "start from a copy of one of your stopped kept sandboxes",
+        long_help = "The new sandbox starts from a copy of that sandbox's workspace, rather \
+                     than an empty one: one of yours, kept and stopped. Given with --git, the \
+                     one that comes last wins."
+    )]
+    from: Option<String>,
+}
+
+/// What `run` and `shell` take: the sandbox, and the options of the command to run there.
+#[derive(Args, Debug, Default, PartialEq)]
+pub struct Exec {
+    #[arg(value_name = "BOX", help = "the sandbox")]
+    pub name: String,
+
+    #[arg(
+        long,
+        value_name = "DIR",
+        help = "its working directory (default the sandbox's, /work/sandbox)",
+        long_help = "Where the command runs: a directory in the sandbox. The sandbox's own \
+                     working directory, /work/sandbox, by default."
+    )]
+    pub cwd: Option<String>,
+
+    #[arg(
+        long,
+        value_name = "NAME=VALUE",
+        value_parser = env_pair,
+        help = "its environment; repeat for more",
+        long_help = "A variable in the command's environment. NAME is letters, digits and \
+                     underscores; VALUE is everything after the first =. Give the flag again \
+                     for more."
+    )]
+    pub env: Vec<(String, String)>,
+
+    #[arg(long, help = "run it as root", long_help = "The command runs as root, by sudo in the sandbox.")]
+    pub sudo: bool,
+
+    #[arg(
+        long = "timeout",
+        value_name = "DURATION",
+        value_parser = duration_ms,
+        help = "kill it at this (clamped to the cap)",
+        long_help = "How long the command may run. At the end the sandbox kills it, and run \
+                     and logs exit 124. Clamped to your agent's cap."
+    )]
+    pub timeout_ms: Option<u64>,
+}
+
+/// The shells `hostside completions` writes a script for.
+#[derive(Clone, Copy, Debug, PartialEq, ValueEnum)]
+pub enum CompletionShell {
+    Bash,
+    Zsh,
+    Fish,
+    Elvish,
+    #[value(name = "powershell")]
+    PowerShell,
+}
+
+/// Every command, as clap reads it.
+#[derive(Subcommand, Debug, PartialEq)]
+pub enum Commands {
+    #[command(
+        about = "Your sandboxes: name, status, profile, kept or not, size, expiry, task",
+        long_about = "Lists your sandboxes, one line each: name, status, network profile, \
+                      kept (persistent) or not, vCPUs, memory, disk (used and size when the \
+                      broker knows both), when the session expires, and the task. Sizes are \
+                      in KiB, MiB and GiB; times are how soon or how long ago. With none, it \
+                      says `no sandboxes`.\n\
+                      \n\
+                      hostside ls\n\
+                      hostside ls -q                                      names only, for a script\n\
+                      for b in $(hostside ls -q); do hostside show \"$b\"; done",
+        after_long_help = "Exit status: 0; 1 the broker refused, or could not be reached; 2 a \
+                          usage error. stdout: the table (with --json, the broker's \
+                          `sandboxes` list as it came)."
+    )]
+    Ls {
+        #[arg(
+            short,
+            long,
+            conflicts_with = "json",
+            help = "names only, one per line (for scripts and completions)",
+            long_help = "One sandbox name per line and nothing else, for scripts and \
+                         completions of your own: `for b in $(hostside ls -q)`. With none, \
+                         nothing. Not with --json."
+        )]
+        quiet: bool,
+    },
+
+    #[command(
+        about = "One sandbox in full: sizes, profile, grants, times and its kept workspace",
+        long_about = "One sandbox, as `key  value` lines: name, status, task, profile, \
+                      grants, kept or not, vCPUs, memory (and what is available), disk \
+                      (used, free in /work), the working directory, when it was created, \
+                      was last used and expires, its kept workspace, and what its last \
+                      session used.\n\
+                      \n\
+                      hostside show sw-dev-1\n\
+                      \n\
+                      A sandbox that is not there is a refusal: `hostside: broker_not_found: \
+                      ...`, exit 1.",
+        after_long_help = "Exit status: 0; 1 the broker refused, or could not be reached; 2 a \
+                          usage error."
+    )]
+    Show {
+        #[arg(value_name = "BOX", help = "the sandbox")]
+        name: String,
+    },
+
+    #[command(
+        about = "Your agent: profiles, grants and grant sets, caps and usage",
+        long_about = "What your agent may do, as `key  value` lines: its budget, the rule \
+                      that decides which profile moves it allows, its network profiles, its \
+                      grants and grant sets, and its caps (how many sandboxes run at once, \
+                      vCPUs, memory and disk a sandbox, the session's and the extend's \
+                      maximum, upload and output caps, kept sandboxes) beside what it has \
+                      used. `hostside extend` with no duration takes the extend cap from \
+                      here.\n\
+                      \n\
+                      hostside status",
+        after_long_help = "Exit status: 0; 1 the broker refused, or could not be reached; 2 a \
+                          usage error."
+    )]
+    Status,
+
+    #[command(
+        about = "Create a sandbox and print its name",
+        long_about = "Creates a sandbox, waits until it runs, and prints its name, so \
+                      `box=$(hostside new)` works. What you leave out (sizes, the session's \
+                      time, the profile, the grants) comes from the broker's config for your \
+                      agent, and what you give, the broker may clamp to your caps (`hostside \
+                      status`).\n\
+                      \n\
+                      box=$(hostside new --task review --keep --mem 2G --timeout 30m --grant-set work)\n\
+                      hostside run \"$box\" -- npm test\n\
+                      \n\
+                      With --git, a public repository is cloned into /work/sandbox. With \
+                      --from, the sandbox starts from a copy of one of your stopped kept \
+                      sandboxes. --grant, --grant-set and --no-grants are one choice; --rev \
+                      and --depth go with --git.",
+        after_long_help = "Exit status: 0, the name on stdout; 1 the broker refused (the \
+                          running cap, an unknown profile, a failed clone), or could not be \
+                          reached; 2 a usage error."
+    )]
+    New(NewOpts),
+
+    #[command(
+        about = "Run a command in the sandbox: its output as it comes, its exit status",
+        long_about = "Runs CMD in the sandbox and streams its stdout and stderr to yours as \
+                      they come; exits with its exit status. Everything from the first word \
+                      after BOX that is not an option is the command's own, hyphens \
+                      included: `hostside run BOX ls -la --json` runs `ls -la --json`. Put \
+                      `--` before a command that starts with `-`; a later `--` stays in the \
+                      command's argv.\n\
+                      \n\
+                      hostside run sw-dev-1 -- npm test\n\
+                      id=$(hostside run sw-dev-1 --detach -- make -j2); hostside logs sw-dev-1 \"$id\"\n\
+                      \n\
+                      Ctrl-C stops the command too, as ssh does: hostside sends it SIGTERM, \
+                      says so in one line, and exits 130; a second Ctrl-C just exits. Any \
+                      other way hostside ends (SIGTERM, a lost connection) leaves the command \
+                      running: `hostside cmds BOX` finds it, and `hostside kill BOX ID` \
+                      stops it.",
+        after_long_help = "Exit status: the command's own; 124 it reached its timeout and \
+                          was killed; 127 it could not be started; 130 interrupted by Ctrl-C \
+                          (the command was sent SIGTERM); 255 hostside, the broker or the stream \
+                          failed: a refusal before the stream is an HTTP error answer (one line on \
+                          stderr, as `hostside: broker_not_running: ... [HTTP 409]`), and an \
+                          error line on the stream, as broker_stream_cap, ends it; 2 a usage \
+                          error. With --detach: 0 and the id; 1 a refusal."
+    )]
+    Run {
+        #[command(flatten)]
+        exec: Exec,
+
+        #[arg(
+            long,
+            help = "start it and print its id; read it later with logs",
+            long_help = "Do not wait for the command or stream its output: print its id at \
+                         once. `hostside logs BOX ID` reads it later. A detached command's \
+                         refusal is exit 1, as for any other command."
+        )]
+        detach: bool,
+
+        #[arg(
+            value_name = "CMD",
+            required = true,
+            trailing_var_arg = true,
+            help = "the command and its arguments: everything from here on",
+            long_help = "The command to run, with its arguments: everything from its first \
+                         word on, a later `--` included. A command that starts with `-` needs \
+                         `--` before it."
+        )]
+        argv: Vec<String>,
+    },
+
+    #[command(
+        about = "The sandbox's commands, newest first, or one of them",
+        long_about = "The commands the sandbox ran, newest first: id, status, exit code, \
+                      when it started, how long it took, and notes (timed_out, capped, \
+                      oom, its signal). With ID, one command in full. Detached commands \
+                      and the shell's helper are in the list too.\n\
+                      \n\
+                      hostside cmds sw-dev-1\n\
+                      hostside cmds sw-dev-1 c-3",
+        after_long_help = "Exit status: 0; 1 the broker refused, or could not be reached; 2 a \
+                          usage error."
+    )]
+    Cmds {
+        #[arg(value_name = "BOX", help = "the sandbox")]
+        name: String,
+        #[arg(value_name = "ID", help = "one command's id")]
+        id: Option<String>,
+    },
+
+    #[command(
+        about = "A command's output, from its start or its last SIZE bytes, followed while it runs",
+        long_about = "A command's output, from its start or from its last SIZE bytes \
+                      (`--tail 4K`), followed while the command runs, with stdout and \
+                      stderr to yours as they come. It exits as `run` does.\n\
+                      \n\
+                      hostside logs sw-dev-1 c-3 --tail 4K\n\
+                      id=$(hostside run sw-dev-1 --detach -- make -j2); hostside logs sw-dev-1 \"$id\"",
+        after_long_help = "Exit status: the command's own; 124 it reached its timeout and was \
+                          killed; 127 it could not be started; 255 hostside, the broker or \
+                          the stream failed; 2 a usage error."
+    )]
+    Logs {
+        #[arg(value_name = "BOX", help = "the sandbox")]
+        name: String,
+        #[arg(value_name = "ID", help = "the command's id")]
+        id: String,
+        #[arg(
+            long,
+            value_name = "SIZE",
+            value_parser = size,
+            help = "the last SIZE bytes of its output (e.g. 4K)",
+            long_help = "Start from the last SIZE bytes of the output rather than its start. \
+                         A size: 4K, 1M (1024-based); a bare number is bytes."
+        )]
+        tail: Option<u64>,
+    },
+
+    #[command(
+        about = "Send a signal to a running command (default TERM)",
+        long_about = "Sends a signal to a running command in the sandbox: by number (1 to \
+                      64) or by name, with or without SIG (HUP, INT, QUIT, KILL, USR1, \
+                      USR2, TERM, CONT, STOP). TERM by default. A kill that reaches nothing \
+                      left to kill is not an error.\n\
+                      \n\
+                      hostside kill sw-dev-1 c-3 --signal INT",
+        after_long_help = "Exit status: 0; 1 the broker refused, or could not be reached; 2 a \
+                          usage error."
+    )]
+    Kill {
+        #[arg(value_name = "BOX", help = "the sandbox")]
+        name: String,
+        #[arg(value_name = "ID", help = "the command's id")]
+        id: String,
+        #[arg(
+            long,
+            value_name = "SIG",
+            value_parser = signal_number,
+            help = "a number 1-64, or a name such as TERM, KILL, INT, HUP (default: TERM)",
+            long_help = "The signal: a number from 1 to 64, or a name: HUP, INT, QUIT, KILL, \
+                         USR1, USR2, TERM, CONT, STOP, with or without SIG before it. TERM \
+                         when left out."
+        )]
+        signal: Option<i64>,
+    },
+
+    #[command(
+        about = "Copy a file or a directory in, or a file out: one side is BOX:PATH",
+        long_about = "One side is `BOX:PATH`, as scp reads it (BOX is a word with no `/` in \
+                      it); the other is a local path. `-` is stdin (read whole) or stdout.\n\
+                      \n\
+                      In, a file or a directory with everything under it (files, directories \
+                      and symlinks): it goes up as one archive, which the sandbox unpacks \
+                      and merges into what is there. PATH ending in `/` is a directory to \
+                      copy into, under the local name; otherwise PATH is the copy's own \
+                      name. A relative PATH is under /work/sandbox. Modes are kept (at most \
+                      0777); the owner is the sandbox user.\n\
+                      \n\
+                      Out, one regular file (the API reads files, not directories, and never \
+                      follows a symlink). LOCAL may be a directory to copy into. The file is \
+                      written aside and renamed at the end, so a transfer that breaks leaves \
+                      no short file behind.\n\
+                      \n\
+                      hostside cp ./src sw-dev-1:/work/sandbox/\n\
+                      hostside cp sw-dev-1:coverage/report.txt .\n\
+                      hostside cp sw-dev-1:out.json - | jq .\n\
+                      \n\
+                      Watch for: an upload is refused while the sandbox's profile is \
+                      allow-all, is capped by your agent's upload cap (`hostside status`), \
+                      and marks the sandbox tainted where your agent's `uploads_taint` is \
+                      on. A fifo, socket or device among the files stops the copy before a \
+                      byte is sent; a symlink whose target leads out of what is copied makes \
+                      the sandbox refuse the whole upload (as `escape`).",
+        after_long_help = "Exit status: 0 copied (nothing is printed); 1 the broker refused, \
+                          could not be reached, or the local side could not be read or \
+                          written (one line on stderr); 2 a usage error."
+    )]
+    Cp {
+        #[arg(value_name = "SRC", help = "a local path, or BOX:PATH")]
+        src: String,
+        #[arg(value_name = "DST", help = "a local path, or BOX:PATH")]
+        dst: String,
+    },
+
+    #[command(
+        about = "Move the sandbox to another network profile",
+        long_about = "Moves the sandbox to another of your network profiles (`hostside \
+                      status` lists them). Your agent's rule decides which moves it allows; \
+                      one it does not is a refusal, `hostside: broker_widen: ...`, exit 1.\n\
+                      \n\
+                      hostside profile sw-dev-1 deny-all",
+        after_long_help = "Exit status: 0; 1 the broker refused, or could not be reached; 2 a \
+                          usage error."
+    )]
+    Profile {
+        #[arg(value_name = "BOX", help = "the sandbox")]
+        name: String,
+        #[arg(value_name = "PROFILE", help = "a network profile of yours")]
+        profile: String,
+    },
+
+    #[command(
+        about = "Replace the sandbox's capability grants",
+        long_about = "Replaces the sandbox's capability grants with one of: `--grant NAME` \
+                      (repeat it for more), `--grant-set NAME`, or `--no-grants` (none at \
+                      all). It is a replacement, not an addition.\n\
+                      \n\
+                      hostside grants sw-dev-1 --grant net.http --grant fs.write\n\
+                      hostside grants sw-dev-1 --grant-set work\n\
+                      hostside grants sw-dev-1 --no-grants",
+        after_long_help = "Exit status: 0; 1 the broker refused, or could not be reached; 2 a \
+                          usage error."
+    )]
+    Grants {
+        #[arg(value_name = "BOX", help = "the sandbox")]
+        name: String,
+        #[command(flatten)]
+        grants: GrantArgs,
+    },
+
+    #[command(
+        about = "Push the running session's expiry out",
+        long_about = "Pushes the running session's expiry out by DURATION; with none given, \
+                      by your agent's extend cap, as `hostside status` shows it. Clamped to \
+                      the extend cap and to what is left of the session's lifetime.\n\
+                      \n\
+                      hostside extend sw-dev-1 15m\n\
+                      hostside extend sw-dev-1",
+        after_long_help = "Exit status: 0; 1 the broker refused, could not be reached, or its \
+                          status names no extend cap (give a DURATION); 2 a usage error."
+    )]
+    Extend {
+        #[arg(value_name = "BOX", help = "the sandbox")]
+        name: String,
+        #[arg(
+            value_name = "DURATION",
+            value_parser = duration_ms,
+            help = "how far to push the expiry (default: the agent's extend cap)",
+            long_help = "How far to push the expiry: a duration, as 15m, 1h30m or 2d. Left \
+                         out, your agent's extend cap is used."
+        )]
+        ms: Option<u64>,
+    },
+
+    #[command(
+        about = "Boot a stopped kept sandbox again",
+        long_about = "Boots a stopped kept sandbox on its workspace again. `--disk` grows \
+                      the workspace, and never shrinks it; the grant options choose among \
+                      the grants it had. A sandbox that was not kept is gone once it \
+                      stops, and cannot be resumed.\n\
+                      \n\
+                      hostside stop sw-dev-1 && hostside resume sw-dev-1 --disk 8G",
+        after_long_help = "Exit status: 0; 1 the broker refused, or could not be reached; 2 a \
+                          usage error."
+    )]
+    Resume {
+        #[arg(value_name = "BOX", help = "the sandbox")]
+        name: String,
+        #[arg(
+            long = "disk",
+            value_name = "SIZE",
+            value_parser = mib,
+            help = "grow the workspace to this (it never shrinks)",
+            long_help = "The workspace's new size, if larger than its own: a size as for \
+                         `new --disk`, a bare number in MiB."
+        )]
+        disk_mib: Option<u64>,
+        #[command(flatten)]
+        grants: GrantArgs,
+    },
+
+    #[command(
+        about = "Stop the sandbox (a kept one keeps its workspace)",
+        long_about = "Stops the sandbox and prints what its session used, as `sw-dev-1 \
+                      stopped: ran 4m30s, cpu 1.4s, in 12 KiB, out 7.4 KiB`. A kept sandbox \
+                      keeps its workspace until its expiry, and `hostside resume` boots it \
+                      again; one that is not kept is gone.\n\
+                      \n\
+                      hostside stop sw-dev-1",
+        after_long_help = "Exit status: 0; 1 the broker refused, or could not be reached; 2 a \
+                          usage error."
+    )]
+    Stop {
+        #[arg(value_name = "BOX", help = "the sandbox")]
+        name: String,
+    },
+
+    #[command(
+        about = "Delete the sandbox and its workspace",
+        long_about = "Deletes the sandbox, stopping it first if it runs, with its workspace; \
+                      a kept sandbox's workspace goes too. Nothing is printed.\n\
+                      \n\
+                      hostside rm sw-dev-1",
+        after_long_help = "Exit status: 0; 1 the broker refused, or could not be reached; 2 a \
+                          usage error."
+    )]
+    Rm {
+        #[arg(value_name = "BOX", help = "the sandbox")]
+        name: String,
+    },
+
+    #[command(
+        about = "A local listener that reaches a port or a socket in the sandbox",
+        long_about = "A local listener whose every connection is a stream of its own to \
+                      TARGET in the sandbox: a TCP port on the guest's loopback (neither \
+                      1080 nor 2500), or a Unix socket's path under /work/ or /run/. \
+                      Half-close travels both ways, and both sockets are closed however a \
+                      stream ends. Each connection is logged on stderr (`stream 1: opened`), \
+                      and each open one holds one of your agent's long-call slots.\n\
+                      \n\
+                      hostside run sw-dev-1 --detach -- python3 -m http.server 8080 --bind 127.0.0.1\n\
+                      hostside forward sw-dev-1 8080 &\n\
+                      curl http://127.0.0.1:8080/\n\
+                      hostside forward sw-dev-1 /work/app.sock --listen-unix /tmp/app.sock\n\
+                      \n\
+                      Watch for: anyone who can connect to the listener reaches the service, \
+                      so --listen-tcp takes loopback addresses alone (127.0.0.1:PORT, \
+                      [::1]:PORT, localhost; port 0 picks one, and the log line says which) \
+                      and --listen-unix makes its socket 0600 from its first moment and \
+                      removes it at the end. For a port TARGET the default listener is \
+                      127.0.0.1 and the same port. Ctrl-C (or SIGTERM) stops it.",
+        after_long_help = "Exit status: 0, also when Ctrl-C, SIGTERM or SIGHUP stopped it; 1 the \
+                          listener could not be set up (a bad --listen-tcp address, a port in \
+                          use, a --listen-unix path that exists) or accept failed; a stream the \
+                          broker refuses or that fails is logged on stderr (`stream 1: refused: \
+                          ...`) and the listener goes on; 2 a usage error."
+    )]
+    Forward {
+        #[arg(value_name = "BOX", help = "the sandbox")]
+        name: String,
+        #[arg(
+            value_name = "TARGET",
+            value_parser = target,
+            help = "a port on the sandbox's loopback, or a socket's path under /work/ or /run/",
+            long_help = "What the listener reaches in the sandbox: a port from 1 to 65535, \
+                         on the guest's loopback, or the absolute path of a Unix socket \
+                         there, under /work/ or /run/."
+        )]
+        target: Target,
+        #[arg(
+            long,
+            value_name = "ADDR",
+            conflicts_with = "listen_unix",
+            help = "listen on a loopback address and port (default for a port: 127.0.0.1 and that port)",
+            long_help = "Where to listen: 127.0.0.1:PORT, [::1]:PORT or localhost:PORT, and \
+                         port 0 picks one (the log line says which). Only loopback \
+                         addresses: anyone who can connect reaches the service. For a port \
+                         TARGET the default is 127.0.0.1 and the same port."
+        )]
+        listen_tcp: Option<String>,
+        #[arg(
+            long,
+            value_name = "PATH",
+            conflicts_with = "listen_tcp",
+            help = "listen on a Unix socket at PATH (0600; removed at the end)",
+            long_help = "Where to listen: a Unix socket at PATH, made 0600 from its first \
+                         moment and removed when hostside ends. For a socket TARGET, which has \
+                         no default listener, this or --listen-tcp."
+        )]
+        listen_unix: Option<String>,
+    },
+
+    #[command(
+        about = "An interactive terminal in the sandbox (default: bash -l)",
+        long_about = "An interactive terminal in the sandbox, like ssh: CMD (by default \
+                      `bash -l`) runs on a pseudo-terminal there, with the options given \
+                      (--cwd, --env, --sudo, --timeout). Your terminal is in raw mode for \
+                      the session, so Ctrl-C, Ctrl-Z, Ctrl-D and the rest go to the sandbox; \
+                      it is restored when hostside ends, on every way out it can see (a \
+                      `kill -9` excepted: `reset` fixes the terminal then). Type `~.` first \
+                      on a line to disconnect; `~~` sends one `~`.\n\
+                      \n\
+                      hostside shell sw-dev-1                  bash -l\n\
+                      hostside shell sw-dev-1 --sudo -- htop   any command, on a terminal, as root\n\
+                      \n\
+                      Watch for: it needs a sandbox image built with /usr/local/bin/hostside-pty \
+                      (without it, hostside says so and exits 127). That helper is started there as a detached \
+                      command: it is in `hostside cmds`, counts against the eight commands a \
+                      guest runs at once, needs a writable /work, and its end sends your \
+                      agent a `done` notice. The shell lasts as long as the sandbox's \
+                      session (`hostside extend` moves the expiry). A `--timeout` is the \
+                      helper's: at it the shell is hung up. After a disconnect there is no \
+                      reattaching; there is no agent or X11 forwarding, and no port \
+                      forwarding inside the session (`hostside forward` is for that).",
+        after_long_help = "Exit status: the shell's own (128 + n when it ended by signal n); \
+                          128 + n when hostside itself was ended by signal n (143 for \
+                          SIGTERM, 130 for Ctrl-C); 127 when the sandbox's image has no \
+                          hostside-pty; 255 when it disconnected (`~.`) or failed; 2 a usage error."
+    )]
+    Shell {
+        #[command(flatten)]
+        exec: Exec,
+        #[arg(
+            value_name = "CMD",
+            num_args = 0..,
+            trailing_var_arg = true,
+            help = "what to run there, with its arguments (default: bash -l)",
+            long_help = "What to run on the terminal, with its arguments: everything from \
+                         its first word on. `bash -l` when left out. A command that starts \
+                         with `-` needs `--` before it."
+        )]
+        argv: Vec<String>,
+    },
+
+    #[command(
+        about = "Describe the whole command line as one JSON document, for a program",
+        long_about = "Prints one JSON document on stdout and nothing else: the version; the \
+                      socket rule; the environment variables; the exit codes; the duration \
+                      and size syntax; and for every command its description, its \
+                      positionals and flags (walked from the parser itself, so they cannot \
+                      drift from it), what stdout carries without and with --json, and its \
+                      exit codes. No socket is needed.\n\
+                      \n\
+                      hostside schema | jq .commands.run.flags\n\
+                      hostside schema > hostside-schema.json",
+        after_long_help = "Exit status: 0; 2 a usage error."
+    )]
+    Schema,
+
+    #[command(
+        about = "Print a completion script for bash, zsh, fish, elvish or PowerShell",
+        long_about = "Prints the completion script to stdout. Install it once, for your \
+                      shell:\n\
+                      \n\
+                      hostside completions bash > ~/.local/share/bash-completion/completions/hostside\n\
+                      hostside completions zsh > \"${fpath[1]}/_hostside\"; exec zsh\n\
+                      hostside completions fish > ~/.config/fish/completions/hostside.fish\n\
+                      hostside completions elvish > ~/.elvish/completions/hostside.elv\n\
+                      hostside completions powershell >> $PROFILE\n\
+                      \n\
+                      The scripts complete commands and flags. For sandbox names of your \
+                      own, `hostside ls -q` prints them, one per line.",
+        after_long_help = "Exit status: 0; 2 a usage error."
+    )]
+    Completions {
+        #[arg(value_name = "SHELL", help = "bash, zsh, fish, elvish or powershell")]
+        shell: CompletionShell,
+    },
+}
+
+#[derive(Debug, PartialEq)]
+pub enum GrantSel {
+    Grants(Vec<String>),
+    Set(String),
+    None,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Source {
+    Git { url: String, revision: Option<String>, depth: Option<u64> },
+    From(String),
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct New {
+    pub task: Option<String>,
+    pub profile: Option<String>,
+    pub keep: bool,
+    pub keep_for_ms: Option<u64>,
+    pub vcpus: Option<u64>,
+    pub mem_mib: Option<u64>,
+    pub disk_mib: Option<u64>,
+    pub timeout_ms: Option<u64>,
+    pub grants: Option<GrantSel>,
+    pub env: Vec<(String, String)>,
+    pub source: Option<Source>,
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct Run {
+    pub name: String,
+    pub cwd: Option<String>,
+    pub env: Vec<(String, String)>,
+    pub sudo: bool,
+    pub timeout_ms: Option<u64>,
+    pub detach: bool,
+    pub argv: Vec<String>,
+}
+
+/// One side of a copy: a local path (`-` is stdin or stdout) or `BOX:PATH`.
+#[derive(Debug, PartialEq, Clone)]
+pub enum Loc {
+    Local(String),
+    Remote { name: String, path: String },
+}
+
+#[derive(Debug, PartialEq, Clone)]
+pub enum Target {
+    Port(u16),
+    Unix(String),
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Listen {
+    Tcp(String),
+    Unix(String),
+}
+
+/// A command, parsed and checked: what [`run`](crate::run) acts on. Help and version are
+/// clap's to answer; a command may be absent (`hostside` alone prints the overview).
+#[derive(Debug, PartialEq)]
+pub enum Cmd {
+    Status,
+    Ls { quiet: bool },
+    Show { name: String },
+    New(New),
+    Run(Run),
+    Cmds { name: String, id: Option<String> },
+    Logs { name: String, id: String, tail: Option<u64> },
+    Kill { name: String, id: String, signal: Option<i64> },
+    Cp { from: Loc, to: Loc },
+    Profile { name: String, profile: String },
+    Grants { name: String, sel: GrantSel },
+    Extend { name: String, ms: Option<u64> },
+    Resume { name: String, disk_mib: Option<u64>, grants: Option<GrantSel> },
+    Stop { name: String },
+    Rm { name: String },
+    Forward { name: String, target: Target, listen: Listen },
+    Shell(Run),
+    Schema,
+    Completions { shell: CompletionShell },
+}
+
+// --- value parsers, with the words the hand-written parser used ---
+
+/// A duration in milliseconds, as [`parse_duration_ms`] reads it.
+fn duration_ms(s: &str) -> Result<u64, String> {
+    parse_duration_ms(s)
+}
+
+/// A size in whole MiB, as [`parse_mib`] reads it.
+fn mib(s: &str) -> Result<u64, String> {
+    parse_mib(s)
+}
+
+/// A size in bytes (`logs --tail`), as [`parse_size`] reads it.
+fn size(s: &str) -> Result<u64, String> {
+    parse_size(s, 1)
+}
+
+fn above_zero(s: &str) -> Result<u64, String> {
+    s.parse::<u64>().ok().filter(|n| *n > 0).ok_or_else(|| "a whole number above zero".into())
+}
+
+/// `K=V`, with K a plain name.
+fn env_pair(s: &str) -> Result<(String, String), String> {
+    match s.split_once('=') {
+        Some((k, v)) if !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') => {
+            Ok((k.to_string(), v.to_string()))
+        }
+        _ => Err("write it as NAME=VALUE".into()),
+    }
+}
+
+fn signal_number(s: &str) -> Result<i64, String> {
+    signal(s).ok_or_else(|| "a number 1-64, or a name such as TERM, KILL, INT, HUP".into())
+}
+
+/// forward's TARGET: a port, or a socket's absolute path.
+fn target(s: &str) -> Result<Target, String> {
+    if s.starts_with('/') {
+        return Ok(Target::Unix(s.to_string()));
+    }
+    match s.parse::<u16>() {
+        Ok(p) if p > 0 => Ok(Target::Port(p)),
+        _ => Err(format!("{s:?}: a port 1-65535, or a socket's absolute path in the sandbox")),
+    }
+}
+
+/// A signal's number, from `15`, `TERM` or `SIGTERM`.
+pub fn signal(s: &str) -> Option<i64> {
+    if let Ok(n) = s.parse::<i64>() {
+        return (1..=64).contains(&n).then_some(n);
+    }
+    let up = s.to_ascii_uppercase();
+    let name = up.strip_prefix("SIG").unwrap_or(&up);
+    Some(match name {
+        "HUP" => 1,
+        "INT" => 2,
+        "QUIT" => 3,
+        "KILL" => 9,
+        "USR1" => 10,
+        "USR2" => 12,
+        "TERM" => 15,
+        "CONT" => 18,
+        "STOP" => 19,
+        _ => return None,
+    })
+}
+
+/// `BOX:PATH` is a sandbox's path when BOX is a word with no `/` (as scp
+/// reads it); anything else is a local path.
+pub fn loc(s: &str) -> Loc {
+    match s.split_once(':') {
+        Some((b, p)) if !b.is_empty() && !b.contains('/') => Loc::Remote { name: b.to_string(), path: p.to_string() },
+        _ => Loc::Local(s.to_string()),
+    }
+}
+
+// --- the tree, and the parse ---
+
+/// The flags that need another flag beside them: (command, flag, what it needs), by clap's
+/// ids. clap has no way to read a `requires` back from its tree, so the edges are declared
+/// here once: they build the tree, and the schema reads them.
+pub(crate) const REQUIRES: &[(&str, &str, &str)] = &[("new", "rev", "git"), ("new", "depth", "git")];
+
+/// The tree [`Cli`] describes, ready to parse. `-h` and `--help` print the terse help, `--eli5`
+/// the long one; they are clap's to read, so a `--eli5` that is an option's value or a word of
+/// run's command is never taken for the flag. The first of them on the line is the one that
+/// prints.
+pub fn command() -> Command {
+    let mut cmd = Cli::command()
+        .help_template(TEMPLATE)
+        // A repeated option or flag is no error: the last one wins, and a flag is idempotent, as
+        // the hand-written parser had it. (A setting of the whole tree, every subcommand too.)
+        .args_override_self(true);
+    next_word_is_the_value(&mut cmd);
+    // `grants` needs one of the three ways (which conflict pairwise already).
+    let selection = ArgGroup::new("selection").required(true).args(["grant", "grant_set", "no_grants"]);
+    cmd = cmd.mut_subcommand("grants", |c| c.group(selection));
+    for (command, flag, needs) in REQUIRES {
+        cmd = cmd.mut_subcommand(command, |c| c.mut_arg(*flag, |a| a.requires(*needs)));
+    }
+    cmd = cmd.mut_subcommands(|c| c.help_template(TEMPLATE).args_override_self(true));
+    terse_help_flag(&mut cmd);
+    cmd
+}
+
+/// An option's value is the next word, whatever it looks like (`--task -WIP`, `--rev -foo`,
+/// `--sock --`), for every option, as the hand-written parser read them. A flag takes none, so
+/// it never swallows the word after it.
+fn next_word_is_the_value(cmd: &mut Command) {
+    *cmd = std::mem::take(cmd).mut_args(|a| if !a.is_positional() && a.get_action().takes_values() { a.allow_hyphen_values(true) } else { a });
+    for sc in cmd.get_subcommands_mut() {
+        next_word_is_the_value(sc);
+    }
+}
+
+/// `-h` and `--help` both print the terse help: clap's own flag (whose `--help` prints the long
+/// form) gives way, on every command, to [`Cli::help`], which is clap's short help in both
+/// forms. The long form is `--eli5`'s alone.
+fn terse_help_flag(cmd: &mut Command) {
+    *cmd = std::mem::take(cmd).disable_help_flag(true);
+    for sc in cmd.get_subcommands_mut() {
+        terse_help_flag(sc);
+    }
+}
+
+/// Parses `argv` (the program's name first) with the tree `cmd`, built by [`command`]. A
+/// usage error is clap's: its text, and the exit status 2. With no command, `None`.
+pub fn parse<S, I>(cmd: &mut Command, argv: I) -> Result<(Global, Option<Cmd>), clap::Error>
+where
+    S: Into<OsString>,
+    I: IntoIterator<Item = S>,
+{
+    let argv: Vec<OsString> = argv.into_iter().map(Into::into).collect();
+    let words = argv.get(1..).unwrap_or(&[]);
+    // A `--` before the command word was never accepted: unknown option `--`.
+    if head(words).word.is_some_and(|i| words[i].as_os_str() == "--") {
+        return Err(cmd.error(ErrorKind::UnknownArgument, "unexpected argument '--' found"));
+    }
+    let m = cmd.try_get_matches_from_mut(argv)?;
+    let cli = Cli::from_arg_matches(&m)?;
+    let sub = match cli.cmd {
+        Some(c) => Some(c.into_cmd(&m, cmd)?),
+        None => None,
+    };
+    Ok((cli.g, sub))
+}
+
+impl Commands {
+    /// The command as the rest of the program reads it. `root` is the built tree, for the
+    /// usage line of an error; `m` its matches, for which of two flags came last.
+    fn into_cmd(self, m: &ArgMatches, root: &mut Command) -> Result<Cmd, clap::Error> {
+        use Loc::{Local, Remote};
+        Ok(match self {
+            Commands::Ls { quiet } => Cmd::Ls { quiet },
+            Commands::Show { name } => Cmd::Show { name },
+            Commands::Status => Cmd::Status,
+            Commands::New(n) => Cmd::New(n.into_new(m.subcommand_matches("new").expect("new was matched"), root)?),
+            Commands::Run { exec, detach, argv } => Cmd::Run(Run { detach, argv, ..exec.into_run() }),
+            Commands::Shell { exec, argv } => Cmd::Shell(Run { detach: false, argv, ..exec.into_run() }),
+            Commands::Cmds { name, id } => Cmd::Cmds { name, id },
+            Commands::Logs { name, id, tail } => Cmd::Logs { name, id, tail },
+            Commands::Kill { name, id, signal } => Cmd::Kill { name, id, signal },
+            Commands::Cp { src, dst } => {
+                let (from, to) = (loc(&src), loc(&dst));
+                let mut error = |msg: &str| usage(root, "cp", ErrorKind::InvalidValue, msg);
+                match (&from, &to) {
+                    (Local(_), Remote { .. }) | (Remote { .. }, Local(_)) => {}
+                    (Local(_), Local(_)) => return Err(error("one side must be BOX:PATH")),
+                    _ => return Err(error("one side must be local: hostside does not copy between sandboxes")),
+                }
+                if let (Local(l), _) | (_, Local(l)) = (&from, &to) {
+                    if l.is_empty() {
+                        return Err(error("the local side is empty"));
+                    }
+                }
+                Cmd::Cp { from, to }
+            }
+            Commands::Profile { name, profile } => Cmd::Profile { name, profile },
+            Commands::Grants { name, grants } => Cmd::Grants {
+                name,
+                sel: grants.select().expect("clap required one of the three"),
+            },
+            Commands::Extend { name, ms } => Cmd::Extend { name, ms },
+            Commands::Resume { name, disk_mib, grants } => Cmd::Resume { name, disk_mib, grants: grants.select() },
+            Commands::Stop { name } => Cmd::Stop { name },
+            Commands::Rm { name } => Cmd::Rm { name },
+            Commands::Forward { name, target, listen_tcp, listen_unix } => {
+                let listen = match (listen_tcp, listen_unix) {
+                    (Some(a), None) => Listen::Tcp(a),
+                    (None, Some(p)) => Listen::Unix(p),
+                    (None, None) => match &target {
+                        Target::Port(p) => Listen::Tcp(format!("127.0.0.1:{p}")),
+                        Target::Unix(_) => {
+                            return Err(usage(
+                                root,
+                                "forward",
+                                ErrorKind::InvalidValue,
+                                "a socket target needs --listen-unix PATH or --listen-tcp 127.0.0.1:PORT",
+                            ));
+                        }
+                    },
+                    (Some(_), Some(_)) => unreachable!("the two listeners conflict"),
+                };
+                Cmd::Forward { name, target, listen }
+            }
+            Commands::Schema => Cmd::Schema,
+            Commands::Completions { shell } => Cmd::Completions { shell },
+        })
+    }
+}
+
+impl Exec {
+    fn into_run(self) -> Run {
+        let Exec { name, cwd, env, sudo, timeout_ms } = self;
+        Run { name, cwd, env, sudo, timeout_ms, detach: false, argv: Vec::new() }
+    }
+}
+
+impl NewOpts {
+    /// [`New`], with the rule clap cannot see: given `--git` and `--from` both, the one that
+    /// came last wins; and `--rev` or `--depth` goes with `--git` alone, so beside a `--from`
+    /// that wins it is a usage error, as it was.
+    fn into_new(self, m: &ArgMatches, root: &mut Command) -> Result<New, clap::Error> {
+        let NewOpts { task, profile, keep, keep_for_ms, vcpus, mem_mib, disk_mib, timeout_ms, grants, env, git, rev, depth, from } =
+            self;
+        let last = |id: &str| m.indices_of(id).and_then(|mut i| i.next_back()).unwrap_or(0);
+        let git_wins = git.is_some() && from.as_ref().is_none_or(|_| last("git") > last("from"));
+        if !git_wins && (rev.is_some() || depth.is_some()) {
+            return Err(usage(root, "new", ErrorKind::ArgumentConflict, "--rev and --depth go with --git"));
+        }
+        let source = match (git, from) {
+            (Some(url), Some(_)) if git_wins => Some(Source::Git { url, revision: rev, depth }),
+            (Some(_), Some(from)) | (None, Some(from)) => Some(Source::From(from)),
+            (Some(url), None) => Some(Source::Git { url, revision: rev, depth }),
+            (None, None) => None,
+        };
+        Ok(New { task, profile, keep, keep_for_ms, vcpus, mem_mib, disk_mib, timeout_ms, grants: grants.select(), env, source })
+    }
+}
+
+// --- --eli5, and `help`, where clap prints the help meant ---
+
+/// The command words, clap's `help` among them: what tells [`normalise`] where the command
+/// word is. A test keeps the list equal to the tree.
+const COMMANDS: &[&str] = &[
+    "ls", "show", "status", "new", "run", "cmds", "logs", "kill", "cp", "profile", "grants", "extend", "resume", "stop", "rm",
+    "forward", "shell", "schema", "completions", "help",
+];
+
+/// `argv` (the program's name first) with `--eli5` where it prints the help meant: one before
+/// the command word moves to just after it, so that it is that command's long help that prints,
+/// as it is after it. `help CMD` becomes `CMD --help` (with `--eli5` anywhere before a `--`,
+/// `CMD --eli5`), and `help` alone `--help`: what `help` printed before clap, and what --eli5
+/// can reach. Nothing after `--` is touched, nor after the command word of run and shell: there
+/// a `--eli5` is the command's own word, as is one that is the value of an option.
+pub fn normalise(argv: &[OsString]) -> Vec<OsString> {
+    let Some(name) = argv.first() else { return Vec::new() };
+    let words = &argv[1..];
+    let head = head(words);
+    let is_command = |a: &OsString| a.to_str().is_some_and(|w| COMMANDS.contains(&w));
+    let command = head.word.filter(|&i| is_command(&words[i]));
+    let out = match command {
+        None => words.to_vec(),
+        Some(w) if words[w] == "help" => {
+            let rest = &words[w + 1..];
+            let before_an_escape = rest.iter().take_while(|a| a.as_os_str() != "--");
+            let eli5 = !head.eli5.is_empty() || before_an_escape.clone().any(|a| a == "--eli5");
+            // `help`'s words without the flag; the first of them is the command meant, if it is one.
+            let mut others = rest.iter().filter(|a| *a != "--eli5");
+            let (meant, alone) = match others.next() {
+                Some(c) if is_command(c) && c.as_os_str() != "help" => (Some(c), false),
+                None => (None, true),
+                Some(_) => (None, false),
+            };
+            // A word that is no command (`help frob`) is clap's to refuse, as it was hostside's.
+            if meant.is_none() && !alone {
+                words.to_vec()
+            } else {
+                let mut out = words[..w].iter().enumerate().filter(|(i, _)| !head.eli5.contains(i)).map(|(_, a)| a.clone()).collect::<Vec<_>>();
+                if let Some(c) = meant {
+                    out.push(c.clone());
+                }
+                out.push(if eli5 { "--eli5".into() } else { "--help".into() });
+                out
+            }
+        }
+        // Every `--eli5` before the command word goes; one stands just after it.
+        Some(w) if !head.eli5.is_empty() => {
+            let mut out: Vec<OsString> = words.iter().enumerate().filter(|(i, _)| !head.eli5.contains(i)).map(|(_, a)| a.clone()).collect();
+            out.insert(w - head.eli5.len() + 1, "--eli5".into());
+            out
+        }
+        Some(_) => words.to_vec(),
+    };
+    std::iter::once(name.clone()).chain(out).collect()
+}
+
+/// The options before the command word, in `words` (the program's name left out): where each
+/// `--eli5` stands among them, and the first word that is none of them: a command word, `--`,
+/// or a word clap refuses. `--sock` takes the next word as its value, whatever it looks like,
+/// so a `--eli5` there is a socket path.
+struct Head {
+    eli5: Vec<usize>,
+    word: Option<usize>,
+}
+
+fn head(words: &[OsString]) -> Head {
+    let (mut eli5, mut i) = (Vec::new(), 0);
+    while let Some(a) = words.get(i) {
+        let w = a.as_os_str();
+        if w == "--sock" {
+            i += 2;
+        } else if w == "--json" || w == "--eli5" || w.to_string_lossy().starts_with("--sock=") {
+            if w == "--eli5" {
+                eli5.push(i);
+            }
+            i += 1;
+        } else {
+            return Head { eli5, word: Some(i) };
+        }
+    }
+    Head { eli5, word: None }
+}
+
+/// A usage error of the command `name`, as clap formats its own.
+fn usage(root: &mut Command, name: &str, kind: ErrorKind, msg: &str) -> clap::Error {
+    root.find_subcommand_mut(name).expect("a command of the tree").error(kind, msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::error::ErrorKind;
+
+    /// The line, as main reads it: normalised, then parsed by the tree.
+    fn line(s: &str) -> Vec<OsString> {
+        normalise(&std::iter::once("hostside".to_string()).chain(s.split_whitespace().map(String::from)).map(OsString::from).collect::<Vec<_>>())
+    }
+    fn p(s: &str) -> Result<(Global, Option<Cmd>), clap::Error> {
+        let mut cmd = command();
+        parse(&mut cmd, line(s))
+    }
+    fn cmd(s: &str) -> Cmd {
+        p(s).unwrap_or_else(|e| panic!("{s}: {e}")).1.unwrap_or_else(|| panic!("{s}: no command"))
+    }
+    fn err(s: &str) -> String {
+        match p(s) {
+            Err(e) => e.render().to_string(),
+            Ok(c) => panic!("{s} parsed: {c:?}"),
+        }
+    }
+    fn help(s: &str) -> String {
+        match p(s) {
+            Err(e) if e.kind() == ErrorKind::DisplayHelp => e.render().to_string(),
+            r => panic!("{s}: not help: {r:?}"),
+        }
+    }
+
+    #[test]
+    fn globals_anywhere_before_the_command_words() {
+        let (g, c) = p("--sock /s --json ls").unwrap();
+        assert_eq!((g.sock.as_deref(), g.json, c), (Some("/s"), true, Some(Cmd::Ls { quiet: false })));
+        let (g, c) = p("ls --json --sock=/t").unwrap();
+        assert_eq!((g.sock.as_deref(), g.json, c), (Some("/t"), true, Some(Cmd::Ls { quiet: false })));
+        // Before the command word as well, a detached run keeps its globals.
+        let (g, c) = p("--json run sw-a-1 --detach -- x").unwrap();
+        assert_eq!((g.json, c), (true, Some(Cmd::Run(Run { name: "sw-a-1".into(), detach: true, argv: vec!["x".into()], ..Run::default() }))));
+        assert_eq!(p("").unwrap().1, None, "hostside alone: the overview, and no command");
+        let overview = help("--help");
+        assert!(overview.starts_with("A client for the sandbox broker"), "the first line says what it is: {overview}");
+        assert!(overview.contains("`hostside CMD --eli5`") && overview.contains("`hostside schema`"), "the pointers: {overview}");
+        assert!(help("help run").contains("Usage: hostside run"), "{}", help("help run"));
+        assert!(help("help").contains("Usage: hostside [OPTIONS] [COMMAND]"), "{}", help("help"));
+        assert!(matches!(p("--version"), Err(e) if e.kind() == ErrorKind::DisplayVersion));
+        assert!(!err("frob").contains("a similar subcommand"), "{}", err("frob"));
+        let e = err("sho");
+        assert!(e.contains("similar subcommands exist:") && e.contains("'show'"), "{e}");
+        assert!(err("--frob ls").contains("unexpected argument '--frob'"), "{}", err("--frob ls"));
+        assert!(err("ls extra").contains("unexpected argument 'extra'"), "{}", err("ls extra"));
+        assert!(err("--sock").contains("'--sock <PATH>' but none was supplied"), "{}", err("--sock"));
+        assert!(err("ls --json -q").contains("cannot be used with"), "{}", err("ls --json -q"));
+        assert!(err("help frob").contains("unrecognized subcommand"), "{}", err("help frob"));
+    }
+
+    #[test]
+    fn a_repeated_option_or_flag_takes_the_last() {
+        // The last one wins; a repeated flag is idempotent; none of it is an error.
+        let (g, c) = p("--sock /a --sock /b ls").unwrap();
+        assert_eq!((g.sock.as_deref(), c), (Some("/b"), Some(Cmd::Ls { quiet: false })));
+        let (g, c) = p("--json --json --sock /c ls").unwrap();
+        assert_eq!((g.json, g.sock.as_deref(), c), (true, Some("/c"), Some(Cmd::Ls { quiet: false })));
+        match cmd("new --mem 512M --mem 1G --keep --keep --git https://example.com/a --git https://example.com/b") {
+            Cmd::New(n) => assert_eq!((n.mem_mib, n.keep), (Some(1024), true), "{n:?}"),
+            c => panic!("{c:?}"),
+        }
+        match cmd("new --git https://example.com/b --git https://example.com/a --rev main") {
+            Cmd::New(n) => assert_eq!(n.source, Some(Source::Git { url: "https://example.com/a".into(), revision: Some("main".into()), depth: None })),
+            c => panic!("{c:?}"),
+        }
+        assert_eq!(cmd("kill sw-a-1 c-1 --signal 9 --signal 15"), Cmd::Kill { name: "sw-a-1".into(), id: "c-1".into(), signal: Some(15) });
+        match cmd("run sw-a-1 --cwd /a --cwd /b --detach --detach -- ls") {
+            Cmd::Run(r) => assert_eq!((r.cwd.as_deref(), r.detach, r.argv), (Some("/b"), true, vec!["ls".into()])),
+            c => panic!("{c:?}"),
+        }
+        // A repeated value is still checked as it comes: the first bad one fails, as it did.
+        assert!(err("new --mem 100K --mem 1G").contains("100K"), "{}", err("new --mem 100K --mem 1G"));
+        assert!(err("kill sw-a-1 c-1 --signal NOPE --signal KILL").contains("a number 1-64"));
+        // The setting is on the root and on every subcommand once built; a list is still a list.
+        let mut tree = command();
+        tree.build();
+        assert!(tree.is_args_override_self(), "the root");
+        for sc in tree.get_subcommands() {
+            assert!(sc.is_args_override_self(), "{}", sc.get_name());
+        }
+        assert_eq!(cmd("new --grant a --grant b"), Cmd::New(New { grants: Some(GrantSel::Grants(vec!["a".into(), "b".into()])), ..New::default() }));
+    }
+
+    #[test]
+    fn rev_and_depth_go_with_git_even_beside_a_from_that_wins() {
+        for line in ["new --git https://example.com/r --rev main --from sw-a-1", "new --git https://example.com/r --depth 1 --from sw-a-1", "new --from sw-a-1 --git https://example.com/r --depth 4 --from sw-b-1"] {
+            let e = err(line);
+            assert!(e.contains("--rev and --depth go with --git") && e.contains("Usage: hostside new"), "{line}: {e}");
+        }
+        // The other order is a clone with its revision: --git came last, so it wins.
+        let of = |s: &str| match cmd(s) {
+            Cmd::New(n) => n.source,
+            c => panic!("{c:?}"),
+        };
+        assert_eq!(of("new --from a --git https://example.com/r --rev main"), Some(Source::Git { url: "https://example.com/r".into(), revision: Some("main".into()), depth: None }));
+        assert_eq!(of("new --git https://example.com/r --rev main --from a --git https://example.com/s"), Some(Source::Git { url: "https://example.com/s".into(), revision: Some("main".into()), depth: None }));
+        // A --from alone, with neither --rev nor --depth, is as it was.
+        assert_eq!(of("new --git https://example.com/r --from a"), Some(Source::From("a".into())));
+    }
+
+    #[test]
+    fn an_options_value_is_the_next_word_hyphens_included() {
+        // For every option, the next word is its value, as the hand-written parser read it.
+        let n = |s: &str| match cmd(s) {
+            Cmd::New(n) => n,
+            c => panic!("{c:?}"),
+        };
+        assert_eq!(n("new --task -WIP").task.as_deref(), Some("-WIP"));
+        assert_eq!(n("new --git https://example.com/r --rev -foo").source, Some(Source::Git { url: "https://example.com/r".into(), revision: Some("-foo".into()), depth: None }));
+        assert_eq!(n("new --profile --keep").profile.as_deref(), Some("--keep"));
+        let (g, c) = p("--sock -x ls").unwrap();
+        assert_eq!((g.sock.as_deref(), c), (Some("-x"), Some(Cmd::Ls { quiet: false })));
+        let (g, c) = p("--sock -- ls").unwrap();
+        assert_eq!((g.sock.as_deref(), c), (Some("--"), Some(Cmd::Ls { quiet: false })));
+        let (g, c) = p("--sock --json ls").unwrap();
+        assert_eq!((g.sock.as_deref(), g.json, c), (Some("--json"), false, Some(Cmd::Ls { quiet: false })));
+        match cmd("run sw-a-1 --cwd -x --timeout 5m -- ls") {
+            Cmd::Run(r) => assert_eq!((r.cwd.as_deref(), r.argv), (Some("-x"), vec!["ls".into()])),
+            c => panic!("{c:?}"),
+        }
+        match cmd("run sw-a-1 --cwd -- ls") {
+            Cmd::Run(r) => assert_eq!((r.cwd.as_deref(), r.argv), (Some("--"), vec!["ls".into()])),
+            c => panic!("{c:?}"),
+        }
+        // The value is still read as its kind once it is there.
+        assert!(err("new --vcpus -1").contains("a whole number above zero"), "{}", err("new --vcpus -1"));
+        assert!(err("kill sw-a-1 c-1 --signal -9").contains("a number 1-64"));
+        assert!(err("new --env -A=1").contains("NAME=VALUE"));
+        // A flag takes none, so the word after it is not swallowed: it is an error, as it was.
+        assert!(err("new --keep -x").contains("unexpected argument '-x'"), "{}", err("new --keep -x"));
+        assert!(err("run sw-a-1 --sudo --detach-x ls").contains("unexpected argument"), "{}", err("run sw-a-1 --sudo --detach-x ls"));
+        match cmd("run sw-a-1 --sudo --json --detach -- ls") {
+            Cmd::Run(r) => assert_eq!((r.sudo, r.detach, r.argv), (true, true, vec!["ls".into()])),
+            c => panic!("{c:?}"),
+        }
+        // Positionals never took a hyphen: still an error.
+        assert!(err("cp -x sw-a-1:/a").contains("unexpected argument '-x'"));
+        assert!(err("extend sw-a-1 -5m").contains("unexpected argument '-5'"), "{}", err("extend sw-a-1 -5m"));
+        assert!(err("forward sw-a-1 -1").contains("unexpected argument '-1'"));
+        // Every option of the tree has it, and nothing else does.
+        fn check(c: &Command) {
+            for a in c.get_arguments() {
+                assert_eq!(a.is_allow_hyphen_values_set(), !a.is_positional() && a.get_action().takes_values(), "{} {}", c.get_name(), a.get_id().as_str());
+            }
+            for sc in c.get_subcommands() {
+                check(sc);
+            }
+        }
+        check(&command());
+    }
+
+    #[test]
+    fn a_bare_escape_before_the_command_word_is_a_usage_error() {
+        for line in ["--", "--json --", "--sock /a --", "-- ls", "-- --json", "--eli5 --"] {
+            let e = err(line);
+            assert!(e.contains("unexpected argument '--' found") && e.contains("Usage: hostside [OPTIONS] [COMMAND]"), "{line}: {e}");
+        }
+        // After the command word, `--` is clap's, as it was the parser's: nothing after it is an option.
+        assert_eq!(cmd("ls --json --"), Cmd::Ls { quiet: false });
+        assert!(err("ls -- --json").contains("unexpected argument '--json'"), "{}", err("ls -- --json"));
+        // An option's value is a value, `--` included.
+        let (g, c) = p("--sock -- ls").unwrap();
+        assert_eq!((g.sock.as_deref(), c), (Some("--"), Some(Cmd::Ls { quiet: false })));
+    }
+
+    #[test]
+    fn eli5_before_the_command_word_and_help_print_the_help_meant() {
+        let n = |s: &str| line(s).iter().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        let as_is = |s: &str| std::iter::once("hostside".to_string()).chain(s.split_whitespace().map(String::from)).collect::<Vec<_>>();
+        // Before the command word, --eli5 moves to just after it: the command's help, as after it.
+        assert_eq!(n("--eli5 run"), ["hostside", "run", "--eli5"]);
+        assert_eq!(n("--json --eli5 ls"), ["hostside", "--json", "ls", "--eli5"]);
+        assert_eq!(n("--sock /x --eli5 run sw-a-1 -- make"), ["hostside", "--sock", "/x", "run", "--eli5", "sw-a-1", "--", "make"]);
+        assert_eq!(n("--eli5 --sock /x --json forward b 8080"), ["hostside", "--sock", "/x", "--json", "forward", "--eli5", "b", "8080"]);
+        // `help CMD` with --eli5 anywhere is CMD's long help; `help` alone with it, the root's.
+        assert_eq!(n("help run --eli5"), ["hostside", "run", "--eli5"]);
+        assert_eq!(n("help --eli5 run"), ["hostside", "run", "--eli5"]);
+        assert_eq!(n("help --eli5"), ["hostside", "--eli5"]);
+        assert_eq!(n("--eli5 help run"), ["hostside", "run", "--eli5"]);
+        assert_eq!(n("--eli5 help"), ["hostside", "--eli5"]);
+        assert_eq!(n("--json --eli5 help run -- --eli5"), ["hostside", "--json", "run", "--eli5"]);
+        // Without --eli5, `help CMD` is CMD's help, and `help` the root's, as before clap.
+        assert_eq!(n("help run"), ["hostside", "run", "--help"]);
+        assert_eq!(n("help run extra"), ["hostside", "run", "--help"]);
+        assert_eq!(n("help"), ["hostside", "--help"]);
+        assert_eq!(n("help run -- --eli5"), ["hostside", "run", "--help"]);
+        // A word that is no command is left for clap to refuse.
+        for untouched in ["help frob", "help --json run", "help help", "help -- run", "help --", "help --eli5 frob"] {
+            assert_eq!(n(untouched), as_is(untouched), "{untouched}");
+        }
+        // Never touched: after `--`; run and shell's trailing command; an option's value; no command.
+        for untouched in [
+            "run sw-a-1 ls --eli5",
+            "run sw-a-1 -- --eli5",
+            "shell sw-a-1 -- --eli5",
+            "--eli5 -- ls",
+            "--eli5",
+            "--eli5 --json",
+            "--sock --eli5 ls",
+            "--sock /x --eli5 -- run",
+            "--eli5 frob",
+            "-h --eli5 run",
+            "run sw-a-1 --cwd --eli5 ls",
+            "--eli5 eli5",
+        ] {
+            assert_eq!(n(untouched), as_is(untouched), "{untouched}");
+        }
+        assert_eq!(normalise(&[]), Vec::<OsString>::new());
+        assert_eq!(normalise(&["hostside".into()]), vec![OsString::from("hostside")]);
+        // And so the help printed is the command's: `hostside --eli5 run` says what `hostside run --eli5` does.
+        assert!(help("--eli5 run").contains("Usage: hostside run"), "{}", help("--eli5 run"));
+        assert!(help("help run --eli5").contains("Usage: hostside run"), "{}", help("help run --eli5"));
+        assert!(help("help --eli5").contains("Usage: hostside [OPTIONS] [COMMAND]"));
+        // `--sock --eli5` is a socket path: the line runs, it does not explain.
+        let (g, c) = p("--sock --eli5 ls").unwrap();
+        assert_eq!((g.sock.as_deref(), c), (Some("--eli5"), Some(Cmd::Ls { quiet: false })));
+        match cmd("run sw-a-1 ls --eli5") {
+            Cmd::Run(r) => assert_eq!(r.argv, vec!["ls".to_string(), "--eli5".to_string()]),
+            c => panic!("{c:?}"),
+        }
+    }
+
+    #[test]
+    fn the_command_words_are_the_trees() {
+        let mut tree = command();
+        tree.build();
+        let names: Vec<&str> = tree.get_subcommands().map(|c| c.get_name()).collect();
+        for c in COMMANDS {
+            assert!(names.contains(c), "{c} is no command of the tree");
+        }
+        for n in &names {
+            assert!(COMMANDS.contains(n), "{n} is not among the command words");
+        }
+    }
+
+    #[test]
+    fn the_tree_passes_claps_own_checks() {
+        // clap's debug assertions: ids unique, no arg both required and conflicting, groups that
+        // hold, and so on, on the tree as it is parsed.
+        command().debug_assert();
+    }
+
+    #[test]
+    fn the_terse_help_stays_short() {
+        // One line for the root, and the two global options that repeat on every command within
+        // a line of their own.
+        let tree = command();
+        let about = tree.get_about().unwrap().to_string();
+        assert!(!about.contains('\n') && about.len() <= 72, "{about}");
+        assert!(tree.get_after_help().is_some_and(|h| h.to_string().contains("--eli5") && h.to_string().contains("hostside schema")));
+        for a in tree.get_arguments().filter(|a| a.get_long().is_some_and(|l| l == "sock" || l == "json")) {
+            let h = a.get_help().unwrap().to_string();
+            assert!(h.len() <= 75, "--{}: {h}", a.get_long().unwrap());
+        }
+    }
+
+    #[test]
+    fn the_help_is_terse_by_default_and_long_with_eli5() {
+        fn shown(args: &str) -> String {
+            match p(args) {
+                Err(e) if e.kind() == ErrorKind::DisplayHelp => e.render().to_string(),
+                r => panic!("{args}: not help: {r:?}"),
+            }
+        }
+        // -h and --help say the same: one line per command and flag, no long text.
+        for args in ["", "run", "new", "cp", "forward", "schema", "completions"] {
+            let short = shown(&format!("{args} -h"));
+            assert_eq!(short, shown(&format!("{args} --help")), "{args}");
+            assert!(short.contains(format!("hostside {args}").trim()), "{args}: {short}");
+            assert!(!short.contains("Exit status"), "{args}: the long form leaked: {short}");
+        }
+        // --eli5: the long form; of it and -h/--help, the first on the line prints.
+        let long = shown("run --eli5");
+        let terse = shown("run -h");
+        assert!(long.contains("Exit status: the command's own") && long.contains("npm test"), "{long}");
+        assert_eq!(shown("run --eli5 --help"), long);
+        assert_eq!(shown("run --eli5 -h"), long);
+        assert_eq!(shown("run --help --eli5"), terse);
+        assert_eq!(shown("run -h --eli5"), terse);
+        // Before the command word, once or more, and through `help`: the command's long help.
+        for args in ["--eli5 run", "--eli5 --eli5 run", "--eli5 --json --eli5 run", "--eli5 --eli5 help run", "help run --eli5"] {
+            assert_eq!(shown(args), long, "{args}");
+        }
+        // A --eli5 that is an option's value, or a word of run's command, is not the flag.
+        assert_eq!(shown("run sw-a-1 -h -- --eli5"), terse);
+        assert_eq!(shown("new --task --eli5 -h"), shown("new -h"));
+        assert_eq!(shown("--sock --eli5 -h"), shown("-h"));
+        assert_eq!(shown("--sock --eli5 help run"), terse);
+        assert!(shown("--eli5").contains("The socket is the identity"), "{}", shown("--eli5"));
+        assert!(shown("--help").contains("`hostside schema`"), "the root's help names the schema");
+        // The root's list stays one line a command under --eli5, the long text belongs to each command's own page.
+        let root = shown("--eli5");
+        assert!(root.contains("\n  ls   ") || root.contains("\n  ls  "), "{root}");
+        assert!(!root.contains("Lists your sandboxes, one line each"), "{root}");
+    }
+
+    #[test]
+    fn run_takes_the_rest_as_the_command() {
+        let c = cmd("run sw-a-1 --cwd /work --env A=1 --env B=x=y --sudo --timeout 5m ls -la --json");
+        assert_eq!(
+            c,
+            Cmd::Run(Run {
+                name: "sw-a-1".into(),
+                cwd: Some("/work".into()),
+                env: vec![("A".into(), "1".into()), ("B".into(), "x=y".into())],
+                sudo: true,
+                timeout_ms: Some(300_000),
+                detach: false,
+                argv: vec!["ls".into(), "-la".into(), "--json".into()],
+            })
+        );
+        // A global between BOX and the command is still a global.
+        match cmd("--json run sw-a-1 --cwd /x ls") {
+            Cmd::Run(r) => assert!((r.cwd.as_deref() == Some("/x")) && r.argv == ["ls"], "{r:?}"),
+            c => panic!("{c:?}"),
+        }
+        // After `--`, an option-looking word is the command's.
+        match cmd("run sw-a-1 --detach -- --weird -x") {
+            Cmd::Run(r) => assert_eq!((r.detach, r.argv), (true, vec!["--weird".into(), "-x".into()])),
+            c => panic!("{c:?}"),
+        }
+        match cmd("run sw-a-1 ls -- x") {
+            Cmd::Run(r) => assert_eq!(r.argv, vec!["ls", "--", "x"]),
+            c => panic!("{c:?}"),
+        }
+        match cmd("run sw-a-1 -- echo -- x") {
+            Cmd::Run(r) => assert_eq!(r.argv, vec!["echo", "--", "x"]),
+            c => panic!("{c:?}"),
+        }
+        // An option-looking first word with no `--` is not the command's.
+        assert!(err("run sw-a-1 -x").contains("unexpected argument '-x'"), "{}", err("run sw-a-1 -x"));
+        assert!(err("run sw-a-1").contains("<CMD>..."), "{}", err("run sw-a-1"));
+        assert!(err("run").contains("<BOX>") && err("run").contains("<CMD>..."), "{}", err("run"));
+        assert!(err("run sw-a-1 --env =1 ls").contains("NAME=VALUE"), "{}", err("run sw-a-1 --env =1 ls"));
+        assert!(err("run sw-a-1 --timeout soon ls").contains("\"soon\" is not a duration"), "{}", err("run sw-a-1 --timeout soon ls"));
+        assert!(err("run sw-a-1 --sudo=yes ls").contains("unexpected value 'yes' for '--sudo'"), "{}", err("run sw-a-1 --sudo=yes ls"));
+        assert!(err("run sw-a-1 --keep ls").contains("unexpected argument '--keep'"), "{}", err("run sw-a-1 --keep ls"));
+    }
+
+    #[test]
+    fn shell_with_and_without_a_command() {
+        match cmd("shell sw-a-1") {
+            Cmd::Shell(r) => assert!(r.argv.is_empty()),
+            c => panic!("{c:?}"),
+        }
+        match cmd("shell sw-a-1 --sudo -- top -d 1") {
+            Cmd::Shell(r) => assert_eq!((r.sudo, r.detach, r.argv), (true, false, vec!["top".into(), "-d".into(), "1".into()])),
+            c => panic!("{c:?}"),
+        }
+        match cmd("shell sw-a-1 --cwd /x -- sh") {
+            Cmd::Shell(r) => assert!((r.cwd.as_deref() == Some("/x")) && r.argv == ["sh"], "{r:?}"),
+            c => panic!("{c:?}"),
+        }
+        assert!(err("shell sw-a-1 --detach sh").contains("unexpected argument '--detach'"), "{}", err("shell sw-a-1 --detach sh"));
+    }
+
+    #[test]
+    fn new_and_its_options() {
+        let c = cmd("new --task t --profile deps-npm --keep --keep-for 2d --vcpus 2 --mem 1G --disk 4096 --timeout 30m --grant-set work --env CI=1 --git https://example.com/r --rev main --depth 1");
+        assert_eq!(
+            c,
+            Cmd::New(New {
+                task: Some("t".into()),
+                profile: Some("deps-npm".into()),
+                keep: true,
+                keep_for_ms: Some(172_800_000),
+                vcpus: Some(2),
+                mem_mib: Some(1024),
+                disk_mib: Some(4096),
+                timeout_ms: Some(1_800_000),
+                grants: Some(GrantSel::Set("work".into())),
+                env: vec![("CI".into(), "1".into())],
+                source: Some(Source::Git { url: "https://example.com/r".into(), revision: Some("main".into()), depth: Some(1) }),
+            })
+        );
+        match cmd("new --grant a --grant b") {
+            Cmd::New(n) => assert_eq!(n.grants, Some(GrantSel::Grants(vec!["a".into(), "b".into()]))),
+            c => panic!("{c:?}"),
+        }
+        match cmd("new --no-grants --from sw-a-1") {
+            Cmd::New(n) => assert_eq!((n.grants, n.source), (Some(GrantSel::None), Some(Source::From("sw-a-1".into())))),
+            c => panic!("{c:?}"),
+        }
+        // Both sources: the last one wins, as it did.
+        let of = |s: &str| match cmd(s) {
+            Cmd::New(n) => n.source,
+            c => panic!("{c:?}"),
+        };
+        assert_eq!(of("new --from a --git https://example.com/r"), Some(Source::Git { url: "https://example.com/r".into(), revision: None, depth: None }));
+        assert_eq!(of("new --git https://example.com/r --from a"), Some(Source::From("a".into())));
+        assert!(err("new --grant a --grant-set b").contains("cannot be used with"), "{}", err("new --grant a --grant-set b"));
+        assert!(err("new --no-grants --grant a").contains("cannot be used with"));
+        assert!(err("new --rev main").contains("--git <URL>"), "{}", err("new --rev main"));
+        assert!(err("new --depth 1").contains("--git <URL>"));
+        assert!(err("new --vcpus 0").contains("a whole number above zero"), "{}", err("new --vcpus 0"));
+        assert!(err("new --mem 100K").contains("a whole number of MiB"), "{}", err("new --mem 100K"));
+        assert!(err("new --keep-for soon").contains("is not a duration"), "{}", err("new --keep-for soon"));
+        assert!(err("new extra").contains("unexpected argument 'extra'"));
+    }
+
+    #[test]
+    fn the_others() {
+        assert_eq!(cmd("show sw-a-1"), Cmd::Show { name: "sw-a-1".into() });
+        assert_eq!(cmd("cmds sw-a-1"), Cmd::Cmds { name: "sw-a-1".into(), id: None });
+        assert_eq!(cmd("cmds sw-a-1 c-2"), Cmd::Cmds { name: "sw-a-1".into(), id: Some("c-2".into()) });
+        assert_eq!(cmd("logs sw-a-1 c-2 --tail 4K"), Cmd::Logs { name: "sw-a-1".into(), id: "c-2".into(), tail: Some(4096) });
+        assert_eq!(cmd("kill sw-a-1 c-2 --signal KILL"), Cmd::Kill { name: "sw-a-1".into(), id: "c-2".into(), signal: Some(9) });
+        assert_eq!(cmd("kill sw-a-1 c-2"), Cmd::Kill { name: "sw-a-1".into(), id: "c-2".into(), signal: None });
+        assert!(err("kill sw-a-1 c-2 --signal FOO").contains("--signal"), "{}", err("kill sw-a-1 c-2 --signal FOO"));
+        assert!(err("kill sw-a-1 c-2 --signal FOO").contains("a number 1-64"));
+        assert_eq!(cmd("profile sw-a-1 deny-all"), Cmd::Profile { name: "sw-a-1".into(), profile: "deny-all".into() });
+        assert_eq!(cmd("extend sw-a-1"), Cmd::Extend { name: "sw-a-1".into(), ms: None });
+        assert_eq!(cmd("extend sw-a-1 10m"), Cmd::Extend { name: "sw-a-1".into(), ms: Some(600_000) });
+        assert!(err("extend sw-a-1 soon").contains("is not a duration"), "{}", err("extend sw-a-1 soon"));
+        assert_eq!(cmd("resume sw-a-1 --disk 8G"), Cmd::Resume { name: "sw-a-1".into(), disk_mib: Some(8192), grants: None });
+        assert_eq!(cmd("resume sw-a-1 --grant a"), Cmd::Resume { name: "sw-a-1".into(), disk_mib: None, grants: Some(GrantSel::Grants(vec!["a".into()])) });
+        assert_eq!(cmd("grants sw-a-1 --no-grants"), Cmd::Grants { name: "sw-a-1".into(), sel: GrantSel::None });
+        assert!(err("grants sw-a-1").contains("--grant"), "{}", err("grants sw-a-1"));
+        assert!(err("grants sw-a-1").contains("Usage: hostside grants"), "{}", err("grants sw-a-1"));
+        assert_eq!(cmd("stop sw-a-1"), Cmd::Stop { name: "sw-a-1".into() });
+        assert_eq!(cmd("rm sw-a-1"), Cmd::Rm { name: "sw-a-1".into() });
+        assert_eq!(cmd("status"), Cmd::Status);
+        assert_eq!(cmd("ls -q"), Cmd::Ls { quiet: true });
+        assert_eq!(cmd("ls --quiet"), Cmd::Ls { quiet: true });
+        assert!(err("logs sw-a-1 c-2 --tail soon").contains("is not a size"), "{}", err("logs sw-a-1 c-2 --tail soon"));
+        assert!(err("cp").contains("<SRC> <DST>"), "{}", err("cp"));
+    }
+
+    #[test]
+    fn copies() {
+        assert_eq!(
+            cmd("cp ./a.txt sw-a-1:/work/sandbox/"),
+            Cmd::Cp { from: Loc::Local("./a.txt".into()), to: Loc::Remote { name: "sw-a-1".into(), path: "/work/sandbox/".into() } }
+        );
+        assert_eq!(
+            cmd("cp sw-a-1:out.log -"),
+            Cmd::Cp { from: Loc::Remote { name: "sw-a-1".into(), path: "out.log".into() }, to: Loc::Local("-".into()) }
+        );
+        // A colon after a slash is a local path's.
+        assert_eq!(loc("./x:y"), Loc::Local("./x:y".into()));
+        assert_eq!(loc("/tmp/a:b"), Loc::Local("/tmp/a:b".into()));
+        assert!(err("cp a b").contains("one side must be BOX:PATH"), "{}", err("cp a b"));
+        assert!(err("cp x:a y:b").contains("between sandboxes"), "{}", err("cp x:a y:b"));
+        assert!(err("cp x:a y:b").contains("Usage: hostside cp"), "{}", err("cp x:a y:b"));
+        let e = parse(&mut command(), ["hostside", "cp", "", "x:/a"]).unwrap_err().render().to_string();
+        assert!(e.contains("the local side is empty"), "{e}");
+    }
+
+    #[test]
+    fn forwards() {
+        assert_eq!(
+            cmd("forward sw-a-1 8080"),
+            Cmd::Forward { name: "sw-a-1".into(), target: Target::Port(8080), listen: Listen::Tcp("127.0.0.1:8080".into()) }
+        );
+        assert_eq!(
+            cmd("forward sw-a-1 /work/app.sock --listen-unix /tmp/app.sock"),
+            Cmd::Forward {
+                name: "sw-a-1".into(),
+                target: Target::Unix("/work/app.sock".into()),
+                listen: Listen::Unix("/tmp/app.sock".into())
+            }
+        );
+        assert_eq!(
+            cmd("forward sw-a-1 8080 --listen-tcp localhost:0"),
+            Cmd::Forward { name: "sw-a-1".into(), target: Target::Port(8080), listen: Listen::Tcp("localhost:0".into()) }
+        );
+        assert!(err("forward sw-a-1 /work/app.sock").contains("--listen-unix"), "{}", err("forward sw-a-1 /work/app.sock"));
+        assert!(err("forward sw-a-1 http").contains("a port"), "{}", err("forward sw-a-1 http"));
+        assert!(err("forward sw-a-1 0").contains("a port"), "{}", err("forward sw-a-1 0"));
+        assert!(err("forward sw-a-1 70000").contains("a port"), "{}", err("forward sw-a-1 70000"));
+        let e = err("forward sw-a-1 8080 --listen-tcp 127.0.0.1:1 --listen-unix /tmp/a.sock");
+        assert!(e.contains("cannot be used with '--listen-unix <PATH>'"), "{e}");
+    }
+
+    #[test]
+    fn signals() {
+        assert_eq!(signal("15"), Some(15));
+        assert_eq!(signal("term"), Some(15));
+        assert_eq!(signal("SIGKILL"), Some(9));
+        assert_eq!(signal("0"), None);
+        assert_eq!(signal("BOGUS"), None);
+    }
+}

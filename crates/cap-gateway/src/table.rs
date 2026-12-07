@@ -397,7 +397,7 @@ mod tests {
             allow_prefixes: vec!["/".into()],
             allow_query: false,
             allow_query_keys: vec![],
-            ceiling: Ceiling { per_day, per_minute: None, concurrent: 2, body_max_bytes: 10, response_max_bytes: 10 },
+            ceiling: Ceiling { per_day, per_minute: None, concurrent: 2, body_max_bytes: 10, response_max_bytes: 10 }.into(),
         };
         BTreeMap::from([("a.read".to_string(), cap(100)), ("a.write".to_string(), cap(10))])
     }

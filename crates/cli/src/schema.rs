@@ -1,0 +1,569 @@
+//! `hostside schema`: the command line as one JSON document, for a program. What each
+//! command takes is walked from clap's tree ([`crate::args::command`]), so it cannot drift
+//! from the parser. What each command prints and how it exits is a table here ([`TABLE`]),
+//! since the parser cannot know that. docs/cli.md says the same for a person.
+
+use crate::args;
+use crate::ndjson::{EXIT_FAILED, EXIT_NOT_STARTED, EXIT_TIMED_OUT};
+use crate::{EXIT_INTERRUPTED, EXIT_REFUSED};
+use clap::{Arg, Command};
+use serde_json::{json, Map, Value};
+
+/// How a command can end: by a status of hostside's own, or by the remote command's own
+/// (`run`, `logs`, `shell`), which is no one number: `code` is then null.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum End {
+    Code(i32),
+    Own,
+}
+use End::{Code, Own};
+
+/// What a command's stdout carries, and every way it ends.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Io {
+    /// stdout without --json.
+    human: &'static str,
+    /// stdout with --json.
+    json: &'static str,
+    /// Every way it ends.
+    ends: &'static [(End, &'static str)],
+}
+
+const DONE: (End, &str) = (Code(0), "done");
+const REFUSED: (End, &str) = (Code(EXIT_REFUSED), "the broker refused, or could not be reached");
+const USAGE: (End, &str) = (Code(2), "a usage error, on stderr");
+const OWN: (End, &str) = (Own, "the command's own exit status, 0 when it succeeded");
+const TIMED_OUT: (End, &str) = (Code(EXIT_TIMED_OUT), "the command reached its timeout and was killed");
+const NOT_STARTED: (End, &str) = (Code(EXIT_NOT_STARTED), "the command could not be started (no exit code)");
+/// run and logs: their failures are 255, since their success is the command's own status.
+const STREAM_FAILED: &str = "hostside, the broker or the stream failed: no socket; a refusal before the stream (an HTTP error answer, one line on stderr); an error line on the stream (as broker_stream_cap); a stream that broke";
+
+const ORDINARY: &[(End, &str)] = &[DONE, REFUSED, USAGE];
+
+/// Every way the program ends. The statuses are the constants the code exits by, where it
+/// has one.
+const EVERY_END: &[(End, &str)] = &[
+    DONE,
+    (
+        Code(EXIT_REFUSED),
+        "the broker refused, or could not be reached: every command but an attached run, logs and shell, which exit 255 for it. \
+         forward: its listener could not be set up, or accept failed",
+    ),
+    USAGE,
+    (Own, "run, logs and shell: the command's own exit status, 0 when it succeeded (for shell, 128 + n when the shell ended by signal n)"),
+    (Code(EXIT_TIMED_OUT), "run or logs: the command reached its timeout and was killed"),
+    (Code(EXIT_NOT_STARTED), "run or logs: the command could not be started (no exit code); shell: the sandbox's image has no /usr/local/bin/hostside-pty"),
+    (Code(EXIT_INTERRUPTED), "run: interrupted by Ctrl-C (the command was sent SIGTERM); shell: ended by SIGINT"),
+    (Code(128 + libc::SIGHUP), "shell: ended by SIGHUP, or the local terminal's input ended"),
+    (Code(128 + libc::SIGQUIT), "shell: ended by SIGQUIT"),
+    (Code(128 + libc::SIGTERM), "shell: ended by SIGTERM"),
+    (
+        Code(EXIT_FAILED),
+        "an attached run, logs and shell: hostside, the broker or the stream failed (as ssh does): a missing socket and a refusal \
+         before the stream included; shell also when it disconnected (`~.`)",
+    ),
+];
+
+/// The defaults hostside itself applies, which clap cannot know (the option is left out, and
+/// the code chooses): (command, argument by clap's id, the default), as [`args::REQUIRES`]
+/// is. Where the broker decides (`run --cwd`, `--timeout`), there is no entry: null.
+const DEFAULTS: &[(&str, &str, &str)] = &[
+    ("kill", "signal", "TERM"),
+    ("forward", "listen_tcp", "127.0.0.1, and TARGET's port, when TARGET is a port"),
+    ("extend", "ms", "the agent's extend cap, as /v1/status names it"),
+    ("shell", "argv", "bash -l"),
+];
+
+/// The table: by command name, as clap names it. A command of the tree with no row here is a
+/// bug, and so is a row for no command; a test says both, and [`io`] refuses to go on
+/// without a row.
+const TABLE: &[(&str, Io)] = &[
+    (
+        "status",
+        Io {
+            human: "your agent as `key  value` lines: budget, profile rule, profiles, grants, grant sets, caps and usage",
+            json: "GET /v1/status: the broker's JSON as it came",
+            ends: ORDINARY,
+        },
+    ),
+    (
+        "ls",
+        Io {
+            human: "a table of your sandboxes (name, status, profile, kept, vcpus, memory, disk, expiry, task), or `no sandboxes`; with -q, the names alone, one per line",
+            json: "GET /v1/sandboxes: the broker's JSON as it came",
+            ends: ORDINARY,
+        },
+    ),
+    (
+        "show",
+        Io {
+            human: "one sandbox as `key  value` lines: sizes, profile, grants, times, its kept workspace",
+            json: "GET /v1/sandboxes/BOX: the broker's JSON as it came",
+            ends: ORDINARY,
+        },
+    ),
+    (
+        "new",
+        Io {
+            human: "the sandbox's name, one line (so `box=$(hostside new)` works)",
+            json: "POST /v1/sandboxes: the sandbox's JSON as it came",
+            ends: ORDINARY,
+        },
+    ),
+    (
+        "run",
+        Io {
+            human: "the command's stdout and stderr as they come; with --detach, its id, one line",
+            json: "the stream's ND-JSON lines as they came (the last one carries the exit code); with --detach, the command's JSON",
+            ends: &[
+                OWN,
+                TIMED_OUT,
+                NOT_STARTED,
+                (Code(EXIT_INTERRUPTED), "interrupted by Ctrl-C (the command was sent SIGTERM)"),
+                (Code(EXIT_FAILED), STREAM_FAILED),
+                USAGE,
+                (Code(EXIT_REFUSED), "with --detach only: the broker refused, or could not be reached"),
+                (Code(0), "with --detach only: started; its id is on stdout"),
+            ],
+        },
+    ),
+    (
+        "cmds",
+        Io {
+            human: "the sandbox's commands as a table (id, status, exit, started, took, notes), newest first; with ID, one as `key  value` lines",
+            json: "GET …/commands, or GET …/commands/ID: the broker's JSON as it came",
+            ends: ORDINARY,
+        },
+    ),
+    (
+        "logs",
+        Io {
+            human: "the command's output as it comes, followed while it runs",
+            json: "the stream's ND-JSON lines as they came",
+            ends: &[OWN, TIMED_OUT, NOT_STARTED, (Code(EXIT_FAILED), STREAM_FAILED), USAGE],
+        },
+    ),
+    ("kill", Io { human: "nothing", json: "nothing (the call is the same)", ends: ORDINARY }),
+    ("cp", Io { human: "nothing (to a LOCAL of `-`: the file's bytes)", json: "nothing (the call is the same)", ends: ORDINARY }),
+    (
+        "profile",
+        Io {
+            human: "one line: `BOX status, profile P, grants G, expires in T`",
+            json: "the sandbox's JSON as the broker answered it",
+            ends: ORDINARY,
+        },
+    ),
+    (
+        "grants",
+        Io {
+            human: "one line: `BOX status, profile P, grants G, expires in T`",
+            json: "the sandbox's JSON as the broker answered it",
+            ends: ORDINARY,
+        },
+    ),
+    (
+        "extend",
+        Io {
+            human: "one line: `BOX status, profile P, grants G, expires in T`",
+            json: "the sandbox's JSON as the broker answered it",
+            ends: ORDINARY,
+        },
+    ),
+    (
+        "resume",
+        Io {
+            human: "one line: `BOX status, profile P, grants G, expires in T`",
+            json: "the sandbox's JSON as the broker answered it",
+            ends: ORDINARY,
+        },
+    ),
+    (
+        "stop",
+        Io {
+            human: "one line: `BOX stopped: ran 4m30s, cpu 1.4s, in 12 KiB, out 7.4 KiB`, and the workspace's keeping",
+            json: "the sandbox's JSON as the broker answered it, with `usage`",
+            ends: ORDINARY,
+        },
+    ),
+    ("rm", Io { human: "nothing", json: "nothing (a 204 has no body)", ends: ORDINARY }),
+    (
+        "forward",
+        Io {
+            human: "nothing on stdout; each connection logged on stderr (`stream N: opened`, `closed`)",
+            json: "nothing (the call is the same)",
+            ends: &[
+                (Code(0), "done, also when Ctrl-C, SIGTERM or SIGHUP stopped it; a stream the broker refuses or that fails is logged on stderr, and the listener goes on"),
+                (Code(EXIT_REFUSED), "the listener could not be set up (a bad --listen-tcp address, a port in use, a --listen-unix path that exists), or accept failed"),
+                USAGE,
+            ],
+        },
+    ),
+    (
+        "shell",
+        Io {
+            human: "the terminal: the shell's output, on a pseudo-terminal in raw mode",
+            json: "the terminal, the same",
+            ends: &[
+                (Own, "the shell's own exit status (128 + n when the shell ended by signal n)"),
+                (Code(128 + libc::SIGTERM), "ended by SIGTERM: before the session opened (the helper was stopped), or during it (the shell there was hung up)"),
+                (Code(128 + libc::SIGHUP), "ended by SIGHUP, or the local terminal's input ended: as SIGTERM"),
+                (Code(128 + libc::SIGINT), "ended by SIGINT: as SIGTERM (a Ctrl-C typed in the session goes to the sandbox, in raw mode)"),
+                (Code(128 + libc::SIGQUIT), "ended by SIGQUIT: as SIGTERM"),
+                (Code(EXIT_NOT_STARTED), "the sandbox's image has no /usr/local/bin/hostside-pty: build the image again"),
+                (
+                    Code(EXIT_FAILED),
+                    "it disconnected (`~.`); the session broke; or hostside, the broker or the broker's stream failed (no socket, a refusal)",
+                ),
+                USAGE,
+            ],
+        },
+    ),
+    (
+        "schema",
+        Io { human: "one JSON document: this, describing the whole command line", json: "the same (it is JSON already)", ends: &[DONE, USAGE] },
+    ),
+    (
+        "completions",
+        Io { human: "the shell's completion script", json: "the same (it is a script)", ends: &[DONE, USAGE] },
+    ),
+    (
+        "help",
+        Io {
+            human: "the help: usage and one line per command or flag, of COMMAND or of the whole; the long form with --eli5, before or after COMMAND",
+            json: "the same (it is help)",
+            ends: &[DONE, USAGE],
+        },
+    ),
+];
+
+/// A command's row.
+pub(crate) fn io(name: &str) -> Io {
+    find(name).unwrap_or_else(|| panic!("schema: no row for the command {name:?}"))
+}
+
+fn find(name: &str) -> Option<Io> {
+    TABLE.iter().find(|(n, _)| *n == name).map(|(_, io)| *io)
+}
+
+/// The document: the tree as built, with the table.
+pub fn document(cmd: &mut Command) -> Value {
+    cmd.build();
+    let mut top = Map::new();
+    put(&mut top, "name", json!(cmd.get_name()));
+    put(&mut top, "version", json!(cmd.get_version().unwrap_or_default()));
+    put(&mut top, "about", json!(text(cmd.get_about())));
+    put(
+        &mut top,
+        "socket",
+        json!({
+            "rule": ["--sock PATH", "$HOSTSIDE_SOCK", "/run/sandbox-broker/$USER/api.sock, if it exists"],
+            "default_path": "/run/sandbox-broker/$USER/api.sock",
+            "with_none": "one line on stderr saying which to set, exit 1 (an attached run, logs and shell: 255, as for any failure of theirs)",
+        }),
+    );
+    put(
+        &mut top,
+        "environment",
+        json!({
+            "HOSTSIDE_SOCK": "the broker's socket, when --sock is not given",
+            "USER": "whose conventional socket to look for (else the login name)",
+            "TERM": "shell: the terminal's name, sent to the sandbox (else xterm-256color)",
+            "NO_COLOR": "set: help and errors are plain, terminal or not",
+            "CLICOLOR_FORCE": "set: help and errors are styled even when not on a terminal",
+        }),
+    );
+    put(&mut top, "exit_codes", ends(EVERY_END));
+    put(
+        &mut top,
+        "durations",
+        json!({
+            "syntax": "a number and a unit, one after another (`1h30m`); a bare number is seconds; zero is refused",
+            "units_ms": {"ms": 1, "s": 1000, "m": 60000, "h": 3600000, "d": 86400000},
+            "examples": ["90", "500ms", "30s", "10m", "2h", "1h30m", "2d"],
+        }),
+    );
+    put(
+        &mut top,
+        "sizes",
+        json!({
+            "syntax": "a number and an optional unit, in any case, all 1024-based; a bare number is bytes, MiB for --mem and --disk",
+            "units_bytes": {"B": 1, "K": 1024, "KB": 1024, "KiB": 1024, "M": 1048576, "MB": 1048576, "MiB": 1048576,
+                            "G": 1073741824, "GB": 1073741824, "GiB": 1073741824, "T": 1099511627776u64, "TB": 1099511627776u64, "TiB": 1099511627776u64},
+            "examples": ["512M", "512MiB", "2G", "1.5GiB"],
+            "shown_in": ["KiB", "MiB", "GiB"],
+        }),
+    );
+    // The root's flags: those every command takes, and its own (-h/--help, -V/--version).
+    put(&mut top, "flags", Value::Array(cmd.get_arguments().filter(|a| !a.is_global_set()).map(|a| flag(cmd, a)).collect()));
+    let globals: Vec<Value> = cmd.get_arguments().filter(|a| a.is_global_set()).map(|a| flag(cmd, a)).collect();
+    put(&mut top, "global_flags", Value::Array(globals));
+    let mut commands = Map::new();
+    for sc in cmd.get_subcommands_mut() {
+        let name = sc.get_name().to_string();
+        commands.insert(name.clone(), command(sc, &name));
+    }
+    put(&mut top, "commands", Value::Object(commands));
+    Value::Object(top)
+}
+
+fn put(m: &mut Map<String, Value>, key: &str, value: Value) -> Option<Value> {
+    m.insert(key.to_string(), value)
+}
+
+/// One command of the tree, with its row.
+fn command(sc: &mut Command, name: &str) -> Value {
+    let io = io(name);
+    let mut positionals = Vec::new();
+    let mut flags = Vec::new();
+    for a in sc.get_arguments() {
+        if a.get_index().is_some() {
+            positionals.push(positional(sc, a));
+        } else {
+            flags.push(flag(sc, a));
+        }
+    }
+    // The groups that are a rule: one of their args required, or one alone. (The derive makes a
+    // group of every struct's args, which requires nothing: not exported.)
+    let mut groups = Vec::new();
+    for mut g in sc.get_groups().cloned().collect::<Vec<_>>() {
+        if g.is_required_set() || !g.is_multiple() {
+            groups.push(group(sc, &mut g));
+        }
+    }
+    json!({
+        "about": text(sc.get_about()),
+        "usage": sc.render_usage().to_string(),
+        "positionals": positionals,
+        "flags": flags,
+        "groups": groups,
+        "stdout": {"human": io.human, "json": io.json},
+        "exit_codes": ends(io.ends),
+    })
+}
+
+/// A positional of the command `sc`: whether it takes everything after it (`run` and
+/// `shell`'s CMD, `--` included), the values it takes when they are a fixed set, and the
+/// default hostside applies when it is left out.
+fn positional(sc: &Command, a: &Arg) -> Value {
+    json!({
+        "name": a.get_value_names().and_then(|v| v.first()).map(|s| s.to_string()).unwrap_or_else(|| a.get_id().as_str().to_string()),
+        "required": a.is_required_set(),
+        "repeated": a.get_num_args().is_some_and(|n| n.max_values() > 1),
+        "trailing": a.is_trailing_var_arg_set(),
+        "possible_values": possible_values(a),
+        "default": default(sc, a),
+        "help": text(a.get_help()),
+    })
+}
+
+/// The values an argument takes, when they are a fixed set (completions' SHELL); else empty.
+fn possible_values(a: &Arg) -> Value {
+    Value::Array(a.get_possible_values().iter().filter(|v| !v.is_hide_set()).map(|v| json!(v.get_name())).collect())
+}
+
+/// An argument group of the command: its args by the name a program reads (the long one).
+fn group(sc: &Command, g: &mut clap::ArgGroup) -> Value {
+    let args: Vec<String> = g
+        .get_args()
+        .map(|id| sc.get_arguments().find(|a| a.get_id() == id).and_then(|a| a.get_long()).unwrap_or_else(|| id.as_str()).to_string())
+        .collect();
+    json!({"id": g.get_id().as_str(), "args": args, "required": g.is_required_set(), "multiple": g.is_multiple()})
+}
+
+/// A flag (or option) of the command `sc`: clap names them by id, a program reads the long
+/// name, so conflicts are read back as that. A conflict is one relation: it is listed on
+/// both sides, whichever declared it.
+fn flag(sc: &Command, a: &Arg) -> Value {
+    let long = |a: &Arg| a.get_long().map(str::to_string);
+    let mut conflicts: Vec<String> = sc.get_arg_conflicts_with(a).into_iter().filter_map(long).collect();
+    conflicts.extend(sc.get_arguments().filter(|b| sc.get_arg_conflicts_with(b).contains(&a)).filter_map(long));
+    conflicts.sort();
+    conflicts.dedup();
+    let requires: Vec<String> = args::REQUIRES
+        .iter()
+        .filter(|(c, f, _)| *c == sc.get_name() && *f == a.get_id().as_str())
+        .map(|(_, _, needs)| sc.get_arguments().find(|x| x.get_id().as_str() == *needs).and_then(|x| x.get_long()).unwrap_or(needs).to_string())
+        .collect();
+    json!({
+        "long": long(a),
+        "short": a.get_short().map(|c| c.to_string()),
+        // The name of the value an option takes; a flag takes none.
+        "value": if a.get_action().takes_values() { a.get_value_names().and_then(|v| v.first()).map(|s| s.to_string()) } else { None },
+        "takes_value": a.get_action().takes_values(),
+        "repeated": matches!(a.get_action(), clap::ArgAction::Append),
+        "possible_values": possible_values(a),
+        "conflicts": conflicts,
+        "requires": requires,
+        "default": default(sc, a),
+        "global": a.is_global_set(),
+        "help": text(a.get_help()),
+    })
+}
+
+/// What is used when the argument is left out: null for a flag (there is nothing to default
+/// to), clap's own default when it has one, else the one hostside applies ([`DEFAULTS`]),
+/// else null: the broker's to decide, as the help says.
+fn default(sc: &Command, a: &Arg) -> Value {
+    if !a.get_action().takes_values() {
+        return Value::Null;
+    }
+    let values: Vec<String> = a.get_default_values().iter().map(|v| v.to_string_lossy().into_owned()).collect();
+    if !values.is_empty() {
+        return json!(values.join(","));
+    }
+    match DEFAULTS.iter().find(|(c, id, _)| *c == sc.get_name() && *id == a.get_id().as_str()) {
+        Some((_, _, d)) => json!(d),
+        None => Value::Null,
+    }
+}
+
+fn ends(list: &[(End, &str)]) -> Value {
+    Value::Array(list.iter().map(|(end, when)| json!({"code": code(*end), "when": when})).collect())
+}
+
+/// A status as a number; the remote command's own, which is no one number, as null.
+fn code(end: End) -> Value {
+    match end {
+        Code(n) => json!(n),
+        Own => Value::Null,
+    }
+}
+
+/// A StyledStr as plain text (its Display drops the styling).
+fn text(s: Option<&clap::builder::StyledStr>) -> String {
+    s.map(|s| s.to_string()).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every command of the tree, at every depth except under the built-in `help`, which
+    /// repeats them for `help a b` paths.
+    fn every_command(c: &Command, out: &mut Vec<String>) {
+        for sc in c.get_subcommands() {
+            out.push(sc.get_name().to_string());
+            if sc.get_name() != "help" {
+                every_command(sc, out);
+            }
+        }
+    }
+
+    #[test]
+    fn every_command_has_a_row_and_every_row_a_command() {
+        let mut cmd = args::command();
+        cmd.build();
+        let mut names = Vec::new();
+        every_command(&cmd, &mut names);
+        for name in &names {
+            assert!(find(name).is_some(), "schema: no row for the command {name:?}");
+        }
+        for (name, _) in TABLE {
+            assert!(names.iter().any(|n| n == name), "schema: a row for {name:?}, which is no command");
+        }
+        // Every status a command can end by is in the list of every way the program ends.
+        let every: Vec<i32> = EVERY_END.iter().filter_map(|(e, _)| if let Code(n) = e { Some(*n) } else { None }).collect();
+        let every_own = EVERY_END.iter().any(|(e, _)| *e == Own);
+        for (_, io) in TABLE {
+            for (end, when) in io.ends {
+                assert!(!when.is_empty());
+                match end {
+                    Code(n) => assert!(every.contains(n), "{n} ({when}) is not among the exit codes of the whole program"),
+                    Own => assert!(every_own),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_document_is_the_tree() {
+        let mut cmd = args::command();
+        let doc = document(&mut cmd);
+        let again: Value = serde_json::from_str(&serde_json::to_string(&doc).unwrap()).expect("it parses as JSON");
+        assert_eq!(doc, again);
+        assert_eq!(doc["name"], "hostside");
+        assert_eq!(doc["version"], json!(env!("CARGO_PKG_VERSION")));
+        for key in ["socket", "environment", "exit_codes", "durations", "sizes", "flags", "global_flags", "commands"] {
+            assert!(doc.get(key).is_some(), "{key}");
+        }
+        let mut names = Vec::new();
+        every_command(&cmd, &mut names);
+        let commands = doc["commands"].as_object().expect("an object by name");
+        for name in &names {
+            let c = &commands[name.as_str()];
+            assert!(c["stdout"]["human"].is_string() && c["stdout"]["json"].is_string(), "{name}: {c}");
+            assert!(c["exit_codes"].as_array().is_some_and(|e| !e.is_empty()), "{name}: {c}");
+            assert!(c["groups"].is_array(), "{name}: {c}");
+        }
+        // Every flag of every command, and every positional.
+        for sc in cmd.get_subcommands() {
+            let c = &commands[sc.get_name()];
+            for a in sc.get_arguments() {
+                let list = if a.get_index().is_some() { &c["positionals"] } else { &c["flags"] };
+                let found = list.as_array().unwrap().iter().any(|f| f["long"] == json!(a.get_long()) && f["short"] == json!(a.get_short().map(|c| c.to_string())));
+                assert!(found, "{} {} is not in the schema", sc.get_name(), a.get_id().as_str());
+            }
+        }
+        // The rules a program needs are there, by long name.
+        let new = &commands["new"];
+        fn flag<'a>(c: &'a Value, long: &str) -> &'a Value {
+            c["flags"].as_array().unwrap().iter().find(|f| f["long"] == long).unwrap_or_else(|| panic!("{long}"))
+        }
+        assert_eq!(flag(new, "grant")["conflicts"], json!(["grant-set", "no-grants"]));
+        // A conflict is listed on both sides, whichever declared it.
+        let (ls, forward) = (&commands["ls"], &commands["forward"]);
+        assert_eq!(flag(ls, "quiet")["conflicts"], json!(["json"]));
+        assert_eq!(flag(ls, "json")["conflicts"], json!(["quiet"]));
+        assert_eq!(flag(forward, "listen-tcp")["conflicts"], json!(["listen-unix"]));
+        assert_eq!(flag(forward, "listen-unix")["conflicts"], json!(["listen-tcp"]));
+        assert_eq!(flag(new, "grant")["repeated"], json!(true));
+        assert_eq!(flag(new, "rev")["requires"], json!(["git"]));
+        assert_eq!(flag(new, "keep")["takes_value"], json!(false));
+        assert_eq!(flag(new, "keep")["value"], Value::Null, "a flag takes no value");
+        assert_eq!(flag(new, "keep")["default"], Value::Null, "and has no default");
+        assert_eq!(flag(new, "mem")["value"], json!("SIZE"));
+        // The defaults are hostside's own, where it applies one; the broker's, where it decides.
+        assert_eq!(flag(&commands["kill"], "signal")["default"], json!("TERM"));
+        assert_eq!(flag(&commands["run"], "cwd")["default"], Value::Null);
+        assert_eq!(flag(forward, "listen-tcp")["default"], json!("127.0.0.1, and TARGET's port, when TARGET is a port"));
+        assert_eq!(commands["extend"]["positionals"][1]["default"], json!("the agent's extend cap, as /v1/status names it"));
+        assert_eq!(commands["completions"]["positionals"][0]["possible_values"], json!(["bash", "zsh", "fish", "elvish", "powershell"]));
+        assert_eq!(flag(&commands["completions"], "json")["possible_values"], json!([]));
+        // What a program cannot guess from the usage: the groups, the trailing command, -V.
+        assert_eq!(commands["grants"]["groups"], json!([{"id": "selection", "args": ["grant", "grant-set", "no-grants"], "required": true, "multiple": false}]));
+        assert_eq!(commands["new"]["groups"], json!([]));
+        let run = &commands["run"];
+        assert_eq!(
+            run["positionals"][1],
+            json!({"name": "CMD", "required": true, "repeated": true, "trailing": true, "possible_values": [], "default": Value::Null, "help": "the command and its arguments: everything from here on"})
+        );
+        assert_eq!(run["positionals"][0]["trailing"], json!(false));
+        assert_eq!(commands["shell"]["positionals"][1]["trailing"], json!(true));
+        assert_eq!(commands["shell"]["positionals"][1]["default"], json!("bash -l"));
+        let root: Vec<&str> = doc["flags"].as_array().unwrap().iter().map(|f| f["long"].as_str().unwrap()).collect();
+        assert_eq!(root, ["version"]);
+        assert_eq!(doc["flags"][0]["short"], json!("V"));
+        // -h/--help is on every command: a global, beside --sock, --json and --eli5.
+        let globals: Vec<&str> = doc["global_flags"].as_array().unwrap().iter().map(|f| f["long"].as_str().unwrap()).collect();
+        assert_eq!(globals, ["sock", "json", "help", "eli5"]);
+        // The command's own status is null, and one shape everywhere.
+        assert_eq!(run["exit_codes"][0], json!({"code": Value::Null, "when": "the command's own exit status, 0 when it succeeded"}));
+        for (name, c) in commands {
+            for e in c["exit_codes"].as_array().unwrap() {
+                assert!(e["code"].is_null() || e["code"].is_u64(), "{name}: {e}");
+                assert!(e["when"].as_str().is_some_and(|w| !w.is_empty()), "{name}: {e}");
+                if e["code"].is_null() {
+                    assert!(["run", "logs", "shell"].contains(&name.as_str()), "{name}: {e}");
+                }
+            }
+        }
+        for e in doc["exit_codes"].as_array().unwrap() {
+            assert!(e["code"].is_null() || e["code"].is_u64(), "{e}");
+        }
+        assert!(doc["exit_codes"].as_array().unwrap().iter().any(|e| e["code"] == json!(2)), "a usage error is an exit code of the whole program");
+        let globals: Vec<&str> = commands["ls"]["flags"].as_array().unwrap().iter().filter(|f| f["global"] == json!(true)).filter_map(|f| f["long"].as_str()).collect();
+        assert_eq!(globals, ["sock", "json", "help", "eli5"], "{}", commands["ls"]["flags"]);
+        assert_eq!(doc["global_flags"].as_array().unwrap().len(), 4);
+        assert!(run["usage"].as_str().unwrap().starts_with("Usage: hostside run"), "{}", run["usage"]);
+    }
+}

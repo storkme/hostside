@@ -400,8 +400,9 @@ impl App {
         }
     }
 
-    /// Caps for a new workspace (a create): the cap group's running count,
-    /// the agent's persistent and workspace allowances, and the CPU budgets.
+    /// Caps for a new workspace (a create): the budget's running count, the
+    /// agent's persistent and workspace allowances, and the CPU budgets. An
+    /// agent with no budget has none of the budget's, and counts alone.
     /// The host's room is the runner's to refuse (`limit`, `cap: capacity`).
     pub(crate) fn check_caps(
         &self,
@@ -411,11 +412,11 @@ impl App {
         new_persistent: bool,
     ) -> Result<(), BrokerError> {
         use error::{cap, scope};
-        let (g, group) = (self.cfg.group(agent), &self.agent(agent).cap_group);
-        let (running, _) = db.active(Some(&self.cfg.group_agents(agent)))?;
-        if let Some(max) = g.max_running.filter(|m| running >= *m) {
+        let (b, name) = (self.cfg.budget(agent), self.cfg.budget_name(agent));
+        let (running, _) = db.active(Some(&self.cfg.budget_agents(agent)))?;
+        if let Some(max) = b.max_running.filter(|m| running >= *m) {
             return Err(BrokerError::quota_cap(
-                format!("cap group {group} has {running} running sandboxes; the cap is {max}"),
+                format!("cap group {name} has {running} running sandboxes; the cap is {max}"),
                 cap::RUNNING,
                 Some(scope::GROUP),
             ));
@@ -443,11 +444,11 @@ impl App {
     /// adds no workspace).
     pub(crate) fn check_resume_caps(&self, db: &Db, agent: &str) -> Result<(), BrokerError> {
         use error::{cap, scope};
-        let (g, group) = (self.cfg.group(agent), &self.agent(agent).cap_group);
-        let (running, _) = db.active(Some(&self.cfg.group_agents(agent)))?;
-        if let Some(max) = g.max_running.filter(|m| running >= *m) {
+        let (b, name) = (self.cfg.budget(agent), self.cfg.budget_name(agent));
+        let (running, _) = db.active(Some(&self.cfg.budget_agents(agent)))?;
+        if let Some(max) = b.max_running.filter(|m| running >= *m) {
             return Err(BrokerError::quota_cap(
-                format!("cap group {group} has {running} running sandboxes; the cap is {max}"),
+                format!("cap group {name} has {running} running sandboxes; the cap is {max}"),
                 cap::RUNNING,
                 Some(scope::GROUP),
             ));
@@ -458,18 +459,18 @@ impl App {
     /// The cap group's active-CPU caps, against the ledger of ended sessions.
     pub(crate) fn check_cpu(&self, db: &Db, agent: &str) -> Result<(), BrokerError> {
         use error::{cap, scope};
-        let (g, group) = (self.cfg.group(agent), &self.agent(agent).cap_group);
-        let members = self.cfg.group_agents(agent);
+        let (b, name) = (self.cfg.budget(agent), self.cfg.budget_name(agent));
+        let members = self.cfg.budget_agents(agent);
         let t = now();
         for (c, period, key, word) in [
-            (g.cpu_ms_month, "month", month(t), cap::CPU_MONTH),
-            (g.cpu_ms_day, "day", day(t), cap::CPU_DAY),
+            (b.cpu_ms_month, "month", month(t), cap::CPU_MONTH),
+            (b.cpu_ms_day, "day", day(t), cap::CPU_DAY),
         ] {
             let Some(c) = c else { continue };
             let used = db.usage(&members, &key)?;
             if used >= c {
                 return Err(BrokerError::quota_cap(
-                    format!("cap group {group} has used {used} ms of active CPU this {period}; the cap is {c}"),
+                    format!("cap group {name} has used {used} ms of active CPU this {period}; the cap is {c}"),
                     word,
                     Some(scope::GROUP),
                 ));
@@ -586,12 +587,17 @@ impl App {
     /// the end counted under `cause` (`end_reason`). Returns whether this
     /// call made the transition.
     pub(crate) fn stopped(&self, row: &Row, sid: &str, guest: Option<&runner::Guest>, cause: &'static str) -> bool {
+        self.stopped_held(row, sid, guest, cause, false)
+    }
+
+    /// `stopped`, the row's hold set in the write that records the stop when `hold`.
+    pub(crate) fn stopped_held(&self, row: &Row, sid: &str, guest: Option<&runner::Guest>, cause: &'static str, hold: bool) -> bool {
         let db = self.db();
         let t = now_ms();
         let end = guest.and_then(|g| g.last_end.as_ref());
         // The commands the stop ends: `lost`, each counted once below.
         let lost = db.running_of_session(row.id, sid).unwrap_or_default();
-        match db.mark_stopped(row.id, sid, t) {
+        match db.mark_stopped(row.id, sid, t, hold) {
             Ok(true) => {
                 for id in &lost {
                     self.command_ended(&db, id);
@@ -641,6 +647,16 @@ impl App {
         row: &Row,
         cause: &'static str,
     ) -> Result<(Value, Option<String>, runner::Guest), BrokerError> {
+        self.stop_session_held(row, cause, false).await
+    }
+
+    /// `stop_session`, with the hold recorded by the stop's own write when `hold`.
+    pub(crate) async fn stop_session_held(
+        &self,
+        row: &Row,
+        cause: &'static str,
+        hold: bool,
+    ) -> Result<(Value, Option<String>, runner::Guest), BrokerError> {
         let runner = self.runner_of(row)?;
         let guest = runner
             .stop(&row.vm_id.clone().ok_or_else(BrokerError::internal)?)
@@ -648,7 +664,7 @@ impl App {
             .map_err(|e| self.runner_err(row, e, "a stop"))?;
         let sid = row.session_id.clone().unwrap_or_default();
         let reason = guest.last_end.as_ref().map(|e| e.reason.clone());
-        if self.stopped(row, &sid, Some(&guest), cause) {
+        if self.stopped_held(row, &sid, Some(&guest), cause, hold) {
             info!(sandbox = %row.name, reason = reason.as_deref().unwrap_or("halt"), "stopped");
         }
         let usage = Self::usage_json(&guest.last_end.as_ref().and_then(|e| e.usage.clone()));
@@ -709,7 +725,11 @@ impl App {
 
     /// `stop_session` for the broker's own stops, which only need to know.
     pub(crate) async fn stop_row(&self, row: &Row, cause: &'static str) -> bool {
-        match self.stop_session(row, cause).await {
+        self.stop_row_held(row, cause, false).await
+    }
+
+    pub(crate) async fn stop_row_held(&self, row: &Row, cause: &'static str, hold: bool) -> bool {
+        match self.stop_session_held(row, cause, hold).await {
             Ok(_) => true,
             Err(e) => {
                 warn!(sandbox = %row.name, code = e.code, "stop failed");
@@ -1520,6 +1540,17 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
         app.metrics.histogram("sandbox_broker_create_seconds", &[("agent", a)], &CREATE_BUCKETS);
     }
 
+    if app.cfg.control.is_none() {
+        let held: i64 = app
+            .db()
+            .conn
+            .query_row("SELECT COUNT(*) FROM sandboxes WHERE held = 1 AND status != 'deleted'", [], |r| r.get(0))
+            .unwrap_or(0);
+        if held > 0 {
+            warn!(held, "sandboxes are held by an operator's stop, but config has no [control]: nothing can release them, so their agents can neither resume nor delete them and the sweep keeps them");
+        }
+    }
+
     for (name, a) in &app.cfg.agents {
         let ctx = api::Ctx {
             app: app.clone(),
@@ -1565,7 +1596,7 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
             warn!(uid, "the control socket's uid is an agent's uid too: that agent's clients may reach the control socket");
         }
         info!(socket = %path.display(), uid, "listening (control unix)");
-        for action in ["revoke", "revoke_stop", "stop"] {
+        for action in ["revoke", "revoke_stop", "stop", "release"] {
             app.metrics.add("sandbox_broker_control_actions_total", &[("action", action)], 0);
         }
         app.metrics.add("sandbox_broker_guest_ends_total", &[("reason", end::CONTROL)], 0);

@@ -1,0 +1,891 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Recipes · hostside</title>
+<meta name="description" content="Seven short scripts, each against a local stack that holds stand-ins for everything real: no service account, no key, no network. Each one shows one">
+<link rel="canonical" href="https://hostside.dev/docs/recipes.html">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="hostside">
+<meta property="og:title" content="Recipes · hostside">
+<meta property="og:description" content="Seven short scripts, each against a local stack that holds stand-ins for everything real: no service account, no key, no network. Each one shows one">
+<meta name="twitter:card" content="summary">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="./docs.css">
+<script>document.documentElement.classList.add("js");</script>
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<header class="topbar">
+  <a class="wm" href="../index.html"><b>host</b><i>side</i></a>
+  <a class="crumb" href="./index.html">Docs</a>
+  <a class="out" href="https://github.com/storkme/hostside">GitHub</a>
+</header>
+<div class="nav-bar">
+  <button type="button" class="nav-toggle" aria-expanded="false" aria-controls="site-nav">Contents</button>
+</div>
+<div class="shell">
+  <nav class="sidebar" id="site-nav" aria-label="Documentation">
+<div class="nav-sec">
+<h2>Start</h2>
+<ul>
+<li><a href="./index.html">Overview</a></li>
+<li><a href="./install.html">Install</a></li>
+<li><a href="./quickstart.html">Quickstart</a></li>
+<li><a href="./run-it.html">Run it</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Concepts</h2>
+<ul>
+<li><a href="./channels.html">Ways out</a></li>
+<li><a href="./capabilities.html">Capabilities</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Guides</h2>
+<ul>
+<li><a href="./recipes.html" aria-current="page">Recipes</a></li>
+<li><a href="./config-cookbook.html">Config cookbook</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Operate</h2>
+<ul>
+<li><a href="./config-map.html">Config map</a></li>
+<li><a href="./runner.html">The runner</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Security</h2>
+<ul>
+<li><a href="./security.html">Security model</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Reference</h2>
+<ul>
+<li><a href="./spec.html">API specification</a></li>
+<li><a href="./cli.html">Command-line client</a></li>
+<li><a href="./cap.html">The capability gateway</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Internals</h2>
+<ul>
+<li><a href="./engine.html">Engine</a></li>
+<li><a href="./layout.html">Layout</a></li>
+</ul>
+</div>
+  </nav>
+  <main class="content" id="content">
+    <article class="doc">
+<aside class="alpha-note" role="note"><strong>Alpha docs.</strong> This is alpha software. These pages have not been thoroughly reviewed yet, and they will change. Read the <a href="./security.html#known-gaps">known gaps</a> before you rely on it, or <a href="https://github.com/storkme/hostside/issues/new/choose">send feedback</a>.</aside>
+<h1 id="recipes-what-the-broker-and-its-gateway-do-by-running-them">Recipes: what the broker and its gateway do, by running them</h1>
+<p>Seven short scripts, each against a local stack that holds stand-ins for everything real: no service account, no key,
+no network. Each one shows one feature and what is refused, and by whom. The scripts are the page's
+source: <a href="https://github.com/storkme/hostside/blob/main/scripts/recipes/run_all.py">scripts/recipes/run_all.py</a> runs six of them, checks the page against all seven, and fails if one stops passing, or
+if a script block below differs from its file. It is run by hand against a held stack; the prose between the blocks
+is not checked by anything. Recipe 6 is opt-in and apart: it makes real requests to the public crate registry,
+so <code>run_all.py</code> never runs it and it does nothing unless it is started on purpose.</p>
+<p>The names the recipes use (<code>jira.mcp</code>, <code>tools.mcp</code>, the grant sets <code>read</code>, <code>work</code>, <code>tools</code>, <code>think</code>, <code>agent</code>) are
+the held stack's own, not a recommended interface; a deployment names its own. The held stack itself is described in
+<a href="cap.html">cap.md</a> (<em>A local stack to develop a consumer against</em>).</p>
+<h2 id="before-you-start">Before you start</h2>
+<p>You need the built binaries and the guest image (see the README), Docker, and <code>/dev/kvm</code>. Start the stack in one
+terminal and leave it:</p>
+<pre tabindex="0"><code class="language-sh">mkdir -p <span class="hl-string">"</span><span class="hl-var">$HOME</span><span class="hl-string">/recipes-stack"</span>
+<span class="hl-keyword">export</span> <span class="hl-var">SB_HOLD_DIR</span><span class="hl-punct">=</span><span class="hl-var">$HOME</span>/recipes-stack          <span class="hl-comment"># an existing directory of yours, with no dev/ in it</span>
+<span class="hl-var">SB_HOLD</span><span class="hl-punct">=</span><span class="hl-number">1</span> scripts/kvm_proof.sh
+</code></pre>
+<p>Run it from the repository root. It takes the binaries from <code>target/release</code> of the checkout (from
+<code>$CARGO_TARGET_DIR/release</code> if that is set) and the image from <code>image/out</code>; <code>SB_BIN_DIR</code> and <code>SB_IMAGE_DIR</code> name
+other places. Each of the three, where set, must be an absolute path (the directories are bind-mounted). <code>SB_HOLD_DIR</code> is an absolute path too, of the characters <code>A-Z a-z 0-9 . _ / + -</code> only. It prints
+<code>HELD-OPEN STACK: up</code> when it is ready, and stops when <code>touch $SB_HOLD_DIR/stop</code>. The recipes talk to
+<code>$SB_HOLD_DIR/dev/api.sock</code> (the broker, as agent <code>dev</code>), <code>dev/cap.sock</code> (the gateway, as the same caller) and
+<code>dev/tool.sock</code> (where an agent offers its own tools). Run a recipe from the repository root, with the standard
+library only:</p>
+<pre tabindex="0"><code class="language-sh">python3 scripts/recipes/01_publish_a_branch.py --dir <span class="hl-string">"</span><span class="hl-var">$SB_HOLD_DIR</span><span class="hl-string">"</span>
+</code></pre>
+<p>or six of them together: <code>python3 scripts/recipes/run_all.py --dir "$SB_HOLD_DIR"</code>. Recipes 1, 2, 3, 5 and 7 need
+nothing more. Recipe 4 runs a model CLI in the guest, and needs the stack started with one more switch,
+<code>SB_CLAUDE_BIN=$(readlink -f "$(command -v claude)")</code> (Anthropic's CLI, a native executable; the link is resolved
+because the file itself goes on a disk); without it recipe 4 prints why and is skipped, and recipe 5 uses the
+sets <code>read</code> and <code>work</code> in place of <code>think</code> and <code>agent</code>. Only one recipe should run at a time against a stack, and
+each deletes the sandbox it made. They share one small client, <a href="https://github.com/storkme/hostside/blob/main/scripts/recipes/rlib.py">rlib.py</a>, that is harness, not reading material; a recipe
+reads without it.</p>
+<p>Recipes 1, 2 and 4 end by saying what it would take to put a real service behind the same capability. These are
+switches of the stack, not of the recipe; the recipes refuse to push, open pull requests, call a hosted service or
+call a model unless the gateway says the service behind is the stand-in (they exit 2), because a recipe is not a
+thing to run against a real repository.</p>
+<h2 id="1-a-sandbox-publishes-a-branch">1. A sandbox publishes a branch</h2>
+<p><strong>What it shows.</strong> A sandbox is a Firecracker guest with no network and no credential. It clones a repository,
+commits, pushes a branch under <code>bot/</code>, and opens a pull request, all through the gateway (<code>git-remote-cap</code> and
+<code>curl</code> on the guest's one socket). The gateway holds the credential and decides, per grant, which repository and
+which branches.</p>
+<p><strong>Start the stack:</strong> as above.</p>
+<!-- script: 01_publish_a_branch.py -->
+<pre tabindex="0"><code class="language-python"><span class="hl-comment">#!/usr/bin/env python3</span>
+<span class="hl-string">"""Recipe 1: a sandbox clones, commits, pushes a `bot/` branch and opens a pull request of its own.
+
+The sandbox is a Firecracker guest with no network and no credential. Everything it does to the code host goes
+through the gateway, which holds the GitHub App key and decides what a call may do: here, one repository and
+branches under `bot/`.
+    python3 scripts/recipes/01_publish_a_branch.py --dir "$SB_HOLD_DIR"
+"""</span>
+<span class="hl-keyword">import</span> secrets
+<span class="hl-keyword">import</span> json
+<span class="hl-keyword">from</span> rlib <span class="hl-keyword">import</span> expect<span class="hl-punct">,</span> failed<span class="hl-punct">,</span> open_stack<span class="hl-punct">,</span> refusal<span class="hl-punct">,</span> say
+
+REPO<span class="hl-punct">,</span> BRANCH <span class="hl-punct">=</span> <span class="hl-string">"test-org/test-repo"</span><span class="hl-punct">,</span> <span class="hl-string">"bot/recipe-"</span> <span class="hl-punct">+</span> secrets<span class="hl-punct">.</span>token_hex<span class="hl-punct">(</span><span class="hl-number">3</span><span class="hl-punct">)</span>
+stack <span class="hl-punct">=</span> open_stack<span class="hl-punct">(</span><span class="hl-punct">)</span>
+<span class="hl-keyword">with</span> stack<span class="hl-punct">.</span>sandbox<span class="hl-punct">(</span>task<span class="hl-punct">=</span><span class="hl-string">"recipe-publish"</span><span class="hl-punct">,</span> grant_set<span class="hl-punct">=</span><span class="hl-string">"work"</span><span class="hl-punct">)</span> <span class="hl-keyword">as</span> sb<span class="hl-punct">:</span>        <span class="hl-comment"># git.fetch, git.push, github.pr (and reads)</span>
+    stack<span class="hl-punct">.</span>only_stand_in<span class="hl-punct">(</span>sb<span class="hl-punct">)</span>
+    say<span class="hl-punct">(</span><span class="hl-string">f"grants: {sb.doc['grants']}"</span><span class="hl-punct">)</span>
+
+    code<span class="hl-punct">,</span> out<span class="hl-punct">,</span> _ <span class="hl-punct">=</span> sb<span class="hl-punct">.</span>run<span class="hl-punct">(</span><span class="hl-string">f"cd /work/sandbox &amp;&amp; git clone -q cap::github/{REPO} &amp;&amp; cd test-repo &amp;&amp; git symbolic-ref --short HEAD"</span><span class="hl-punct">)</span>
+    expect<span class="hl-punct">(</span>code <span class="hl-punct">==</span> <span class="hl-number">0</span><span class="hl-punct">,</span> <span class="hl-string">"clone cap::github/"</span> <span class="hl-punct">+</span> REPO<span class="hl-punct">)</span>
+    default <span class="hl-punct">=</span> out<span class="hl-punct">.</span>strip<span class="hl-punct">(</span><span class="hl-punct">)</span>
+
+    code<span class="hl-punct">,</span> out<span class="hl-punct">,</span> _ <span class="hl-punct">=</span> sb<span class="hl-punct">.</span>run<span class="hl-punct">(</span><span class="hl-string">f"""cd /work/sandbox/test-repo &amp;&amp; git checkout -q -b {BRANCH} &amp;&amp; echo hello &gt; recipe.txt &amp;&amp; git add recipe.txt &amp;&amp;
+        git -c user.name=recipe -c user.email=recipe@example.org commit -q -m 'a commit from recipe 1' &amp;&amp;
+        git push --porcelain --no-verify -- cap::github/{REPO} {BRANCH}:refs/heads/{BRANCH}"""</span><span class="hl-punct">)</span>
+    expect<span class="hl-punct">(</span>code <span class="hl-punct">==</span> <span class="hl-number">0</span> <span class="hl-keyword">and</span> <span class="hl-string">"[new branch]"</span> <span class="hl-keyword">in</span> out<span class="hl-punct">,</span> <span class="hl-string">f"push {BRANCH}"</span><span class="hl-punct">,</span> out<span class="hl-punct">[</span><span class="hl-punct">-</span><span class="hl-number">200</span><span class="hl-punct">:</span><span class="hl-punct">]</span><span class="hl-punct">)</span>
+
+    status<span class="hl-punct">,</span> _<span class="hl-punct">,</span> body <span class="hl-punct">=</span> sb<span class="hl-punct">.</span>call<span class="hl-punct">(</span><span class="hl-string">"POST"</span><span class="hl-punct">,</span> <span class="hl-string">f"github.pr/repos/{REPO}/pulls"</span><span class="hl-punct">,</span>
+                              <span class="hl-punct">{</span><span class="hl-string">"title"</span><span class="hl-punct">:</span> <span class="hl-string">"A pull request from recipe 1"</span><span class="hl-punct">,</span> <span class="hl-string">"head"</span><span class="hl-punct">:</span> BRANCH<span class="hl-punct">,</span> <span class="hl-string">"base"</span><span class="hl-punct">:</span> default<span class="hl-punct">,</span> <span class="hl-string">"draft"</span><span class="hl-punct">:</span> <span class="hl-keyword">True</span><span class="hl-punct">}</span><span class="hl-punct">)</span>
+    expect<span class="hl-punct">(</span>status <span class="hl-punct">==</span> <span class="hl-number">201</span><span class="hl-punct">,</span> <span class="hl-string">"open a pull request through github.pr"</span><span class="hl-punct">,</span> <span class="hl-string">f"{status} {body[:200]}"</span><span class="hl-punct">)</span>
+    say<span class="hl-punct">(</span><span class="hl-string">"  -&gt; "</span> <span class="hl-punct">+</span> json<span class="hl-punct">.</span>loads<span class="hl-punct">(</span>body<span class="hl-punct">)</span><span class="hl-punct">[</span><span class="hl-string">"html_url"</span><span class="hl-punct">]</span> <span class="hl-punct">+</span> <span class="hl-string">" (the stand-in has no such page)"</span><span class="hl-punct">)</span>
+
+    say<span class="hl-punct">(</span><span class="hl-string">"\nwhat is refused, and by whom (the gateway, from the grant's scope):"</span><span class="hl-punct">)</span>
+    code<span class="hl-punct">,</span> _<span class="hl-punct">,</span> err <span class="hl-punct">=</span> sb<span class="hl-punct">.</span>run<span class="hl-punct">(</span><span class="hl-string">f"cd /work/sandbox/test-repo &amp;&amp; git push --no-verify -- cap::github/{REPO} HEAD:refs/heads/{default}"</span><span class="hl-punct">)</span>
+    expect<span class="hl-punct">(</span>failed<span class="hl-punct">(</span>code<span class="hl-punct">)</span> <span class="hl-keyword">and</span> <span class="hl-string">"refused by the capability gateway: scope"</span> <span class="hl-keyword">in</span> err<span class="hl-punct">,</span> <span class="hl-string">f"push to {default} is refused"</span><span class="hl-punct">,</span> <span class="hl-string">f"exit {code}: {err[-200:]}"</span><span class="hl-punct">)</span>
+    say<span class="hl-punct">(</span><span class="hl-string">"  "</span> <span class="hl-punct">+</span> refusal<span class="hl-punct">(</span>err<span class="hl-punct">)</span><span class="hl-punct">)</span>
+    code<span class="hl-punct">,</span> _<span class="hl-punct">,</span> err <span class="hl-punct">=</span> sb<span class="hl-punct">.</span>run<span class="hl-punct">(</span><span class="hl-string">"cd /work/sandbox &amp;&amp; git clone -q cap::github/test-org/big-repo"</span><span class="hl-punct">)</span>
+    expect<span class="hl-punct">(</span>failed<span class="hl-punct">(</span>code<span class="hl-punct">)</span> <span class="hl-keyword">and</span> <span class="hl-string">"refused by the capability gateway: scope"</span> <span class="hl-keyword">in</span> err<span class="hl-punct">,</span> <span class="hl-string">"a clone of a second repository, test-org/big-repo, is refused"</span><span class="hl-punct">,</span> <span class="hl-string">f"exit {code}: {err[-200:]}"</span><span class="hl-punct">)</span>
+    say<span class="hl-punct">(</span><span class="hl-string">"  "</span> <span class="hl-punct">+</span> refusal<span class="hl-punct">(</span>err<span class="hl-punct">)</span><span class="hl-punct">)</span>
+</code></pre>
+<p><strong>What you see.</strong> Each <code>ok</code> is a step that held. The push prints a new branch, the pull request comes back with a
+number and a <code>html_url</code> (a stand-in's: GitHub's form, though no such page exists), then two refusals.</p>
+<p><strong>What is refused, and by whom.</strong> A push to the default branch, by the gateway, because the ref is outside the
+prefix <code>bot/</code>. A clone of any other repository, by the gateway, because it is outside the grant's scope. In both
+cases the sandbox gets an HTTP 403 and a one-line reason that says what would work instead. The refused request
+never reached the code host (the push's listing of the remote's refs, which the grant allows, did).</p>
+<p><strong>Limits.</strong> The stand-in's pull requests have GitHub's shape in the fields that matter, not all its fields. The gateway
+judges where a ref may move, not its history.</p>
+<p><strong>The real service.</strong> <code>SB_HOLD_GH_*</code> (an App's id, an installation, a key file, one repository or up to four, and
+optionally a branch prefix) puts a real code host behind the same capabilities; this recipe will then refuse to run.</p>
+<h2 id="2-a-host-agent-uses-a-hosted-mcp-service-holding-no-credential">2. A host agent uses a hosted MCP service, holding no credential</h2>
+<p><strong>What it shows.</strong> A process on the host, the agent, calls a hosted service speaking MCP (the streamable-HTTP
+transport) through the gateway: initialize, <code>tools/list</code>, one <code>tools/call</code>. The service's bearer token is a file only the
+gateway reads; the agent sends none, and if it sends one of its own the gateway does not pass it on.</p>
+<p><strong>Start the stack:</strong> as above (the stand-in is <code>scripts/mock_mcp.py</code>).</p>
+<!-- script: 02_hosted_mcp_service.py -->
+<pre tabindex="0"><code class="language-python"><span class="hl-comment">#!/usr/bin/env python3</span>
+<span class="hl-string">"""Recipe 2: a host process uses a hosted MCP service through the gateway, holding no credential of the service's.
+
+The process on the host calls its own socket, `cap.sock`, as agent `dev`. The capability `jira.mcp` is an
+`http_route` to the service; the gateway adds the bearer token, which is a file only it can read. Here the service
+is the stack's stand-in (scripts/mock_mcp.py). On a stack whose `jira.mcp` points at a real service (SB_HOLD_MCP_BASE)
+this recipe refuses to run (exit 2): it expects the stand-in's path and tools. The check for a real service is
+scripts/dev_stack_mcp_check.py --real-upstream.
+    python3 scripts/recipes/02_hosted_mcp_service.py --dir "$SB_HOLD_DIR"
+"""</span>
+<span class="hl-keyword">import</span> json
+<span class="hl-keyword">from</span> rlib <span class="hl-keyword">import</span> STAND_IN_MCP<span class="hl-punct">,</span> expect<span class="hl-punct">,</span> open_stack<span class="hl-punct">,</span> request<span class="hl-punct">,</span> rpc<span class="hl-punct">,</span> say<span class="hl-punct">,</span> sse_json
+
+stack <span class="hl-punct">=</span> open_stack<span class="hl-punct">(</span><span class="hl-punct">)</span>
+stack<span class="hl-punct">.</span>only_stand_in<span class="hl-punct">(</span><span class="hl-keyword">None</span><span class="hl-punct">,</span> <span class="hl-string">"jira.mcp"</span><span class="hl-punct">,</span> STAND_IN_MCP<span class="hl-punct">)</span>          <span class="hl-comment"># asked of the gateway on the host's own socket, before any call</span>
+ASK <span class="hl-punct">=</span> <span class="hl-punct">{</span><span class="hl-string">"Accept"</span><span class="hl-punct">:</span> <span class="hl-string">"application/json, text/event-stream"</span><span class="hl-punct">}</span>      <span class="hl-comment"># what a streamable-HTTP MCP server asks of a client</span>
+
+
+<span class="hl-keyword">def</span> call<span class="hl-punct">(</span>doc<span class="hl-punct">=</span><span class="hl-keyword">None</span><span class="hl-punct">,</span> session<span class="hl-punct">=</span><span class="hl-keyword">None</span><span class="hl-punct">,</span> http<span class="hl-punct">=</span><span class="hl-string">"POST"</span><span class="hl-punct">)</span><span class="hl-punct">:</span>
+    headers <span class="hl-punct">=</span> dict<span class="hl-punct">(</span>ASK<span class="hl-punct">,</span> <span class="hl-punct">**</span><span class="hl-punct">(</span><span class="hl-punct">{</span><span class="hl-string">"Mcp-Session-Id"</span><span class="hl-punct">:</span> session<span class="hl-punct">}</span> <span class="hl-keyword">if</span> session <span class="hl-keyword">else</span> <span class="hl-punct">{</span><span class="hl-punct">}</span><span class="hl-punct">)</span><span class="hl-punct">)</span>
+    <span class="hl-keyword">return</span> request<span class="hl-punct">(</span>stack<span class="hl-punct">.</span>cap_sock<span class="hl-punct">,</span> http<span class="hl-punct">,</span> <span class="hl-string">"/call/jira.mcp/v2/mcp"</span><span class="hl-punct">,</span> doc<span class="hl-punct">,</span> headers<span class="hl-punct">)</span>       <span class="hl-comment"># no Authorization header: none is held</span>
+
+
+status<span class="hl-punct">,</span> headers<span class="hl-punct">,</span> body <span class="hl-punct">=</span> call<span class="hl-punct">(</span>rpc<span class="hl-punct">(</span><span class="hl-string">"initialize"</span><span class="hl-punct">,</span> <span class="hl-number">1</span><span class="hl-punct">,</span> <span class="hl-punct">{</span><span class="hl-string">"protocolVersion"</span><span class="hl-punct">:</span> <span class="hl-string">"2025-03-26"</span><span class="hl-punct">,</span> <span class="hl-string">"capabilities"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span><span class="hl-punct">}</span><span class="hl-punct">,</span> <span class="hl-string">"clientInfo"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span><span class="hl-string">"name"</span><span class="hl-punct">:</span> <span class="hl-string">"recipe"</span><span class="hl-punct">,</span> <span class="hl-string">"version"</span><span class="hl-punct">:</span> <span class="hl-string">"0"</span><span class="hl-punct">}</span><span class="hl-punct">}</span><span class="hl-punct">)</span><span class="hl-punct">)</span>
+session <span class="hl-punct">=</span> headers<span class="hl-punct">.</span>get<span class="hl-punct">(</span><span class="hl-string">"mcp-session-id"</span><span class="hl-punct">)</span>
+expect<span class="hl-punct">(</span>status <span class="hl-punct">==</span> <span class="hl-number">200</span> <span class="hl-keyword">and</span> session<span class="hl-punct">,</span> <span class="hl-string">"initialize: a session id comes back"</span><span class="hl-punct">,</span> <span class="hl-string">f"{status}"</span><span class="hl-punct">)</span>
+say<span class="hl-punct">(</span><span class="hl-string">"  server: "</span> <span class="hl-punct">+</span> sse_json<span class="hl-punct">(</span>body<span class="hl-punct">)</span><span class="hl-punct">[</span><span class="hl-string">"result"</span><span class="hl-punct">]</span><span class="hl-punct">[</span><span class="hl-string">"serverInfo"</span><span class="hl-punct">]</span><span class="hl-punct">[</span><span class="hl-string">"name"</span><span class="hl-punct">]</span><span class="hl-punct">)</span>
+
+status<span class="hl-punct">,</span> _<span class="hl-punct">,</span> _ <span class="hl-punct">=</span> call<span class="hl-punct">(</span>rpc<span class="hl-punct">(</span><span class="hl-string">"notifications/initialized"</span><span class="hl-punct">)</span><span class="hl-punct">,</span> session<span class="hl-punct">)</span>
+expect<span class="hl-punct">(</span>status <span class="hl-punct">==</span> <span class="hl-number">202</span><span class="hl-punct">,</span> <span class="hl-string">"notifications/initialized is accepted (202)"</span><span class="hl-punct">,</span> <span class="hl-string">f"{status}"</span><span class="hl-punct">)</span>
+
+status<span class="hl-punct">,</span> _<span class="hl-punct">,</span> body <span class="hl-punct">=</span> call<span class="hl-punct">(</span>rpc<span class="hl-punct">(</span><span class="hl-string">"tools/list"</span><span class="hl-punct">,</span> <span class="hl-number">2</span><span class="hl-punct">)</span><span class="hl-punct">,</span> session<span class="hl-punct">)</span>
+names <span class="hl-punct">=</span> <span class="hl-punct">[</span>t<span class="hl-punct">[</span><span class="hl-string">"name"</span><span class="hl-punct">]</span> <span class="hl-keyword">for</span> t <span class="hl-keyword">in</span> sse_json<span class="hl-punct">(</span>body<span class="hl-punct">)</span><span class="hl-punct">[</span><span class="hl-string">"result"</span><span class="hl-punct">]</span><span class="hl-punct">[</span><span class="hl-string">"tools"</span><span class="hl-punct">]</span><span class="hl-punct">]</span>
+expect<span class="hl-punct">(</span>status <span class="hl-punct">==</span> <span class="hl-number">200</span> <span class="hl-keyword">and</span> <span class="hl-punct">{</span><span class="hl-string">"echo"</span><span class="hl-punct">,</span> <span class="hl-string">"whoami"</span><span class="hl-punct">}</span> <span class="hl-punct">&lt;=</span> set<span class="hl-punct">(</span>names<span class="hl-punct">)</span><span class="hl-punct">,</span> <span class="hl-string">"tools/list"</span><span class="hl-punct">,</span> <span class="hl-string">f"{status} {names[:5]}"</span><span class="hl-punct">)</span>
+say<span class="hl-punct">(</span><span class="hl-string">f"  {len(names)} tools, among them {names[:3]}"</span><span class="hl-punct">)</span>
+
+status<span class="hl-punct">,</span> _<span class="hl-punct">,</span> body <span class="hl-punct">=</span> call<span class="hl-punct">(</span>rpc<span class="hl-punct">(</span><span class="hl-string">"tools/call"</span><span class="hl-punct">,</span> <span class="hl-number">3</span><span class="hl-punct">,</span> <span class="hl-punct">{</span><span class="hl-string">"name"</span><span class="hl-punct">:</span> <span class="hl-string">"echo"</span><span class="hl-punct">,</span> <span class="hl-string">"arguments"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span><span class="hl-string">"text"</span><span class="hl-punct">:</span> <span class="hl-string">"hello from the host"</span><span class="hl-punct">}</span><span class="hl-punct">}</span><span class="hl-punct">)</span><span class="hl-punct">,</span> session<span class="hl-punct">)</span>
+text <span class="hl-punct">=</span> sse_json<span class="hl-punct">(</span>body<span class="hl-punct">)</span><span class="hl-punct">[</span><span class="hl-string">"result"</span><span class="hl-punct">]</span><span class="hl-punct">[</span><span class="hl-string">"content"</span><span class="hl-punct">]</span><span class="hl-punct">[</span><span class="hl-number">0</span><span class="hl-punct">]</span><span class="hl-punct">[</span><span class="hl-string">"text"</span><span class="hl-punct">]</span>
+expect<span class="hl-punct">(</span>status <span class="hl-punct">==</span> <span class="hl-number">200</span> <span class="hl-keyword">and</span> <span class="hl-string">"hello from the host"</span> <span class="hl-keyword">in</span> text<span class="hl-punct">,</span> <span class="hl-string">"tools/call echo"</span><span class="hl-punct">,</span> <span class="hl-string">f"{status} {text}"</span><span class="hl-punct">)</span>
+say<span class="hl-punct">(</span><span class="hl-string">"  the tool said: "</span> <span class="hl-punct">+</span> text<span class="hl-punct">)</span>
+
+<span class="hl-comment"># The same call with a made-up Authorization header of our own: the gateway does not pass it on, and holds its own.</span>
+status<span class="hl-punct">,</span> _<span class="hl-punct">,</span> body <span class="hl-punct">=</span> request<span class="hl-punct">(</span>stack<span class="hl-punct">.</span>cap_sock<span class="hl-punct">,</span> <span class="hl-string">"POST"</span><span class="hl-punct">,</span> <span class="hl-string">"/call/jira.mcp/v2/mcp"</span><span class="hl-punct">,</span> rpc<span class="hl-punct">(</span><span class="hl-string">"tools/list"</span><span class="hl-punct">,</span> <span class="hl-number">4</span><span class="hl-punct">)</span><span class="hl-punct">,</span> dict<span class="hl-punct">(</span>ASK<span class="hl-punct">,</span> <span class="hl-punct">**</span><span class="hl-punct">{</span><span class="hl-string">"Mcp-Session-Id"</span><span class="hl-punct">:</span> session<span class="hl-punct">,</span> <span class="hl-string">"Authorization"</span><span class="hl-punct">:</span> <span class="hl-string">"Bearer not-the-token"</span><span class="hl-punct">}</span><span class="hl-punct">)</span><span class="hl-punct">)</span>
+expect<span class="hl-punct">(</span>status <span class="hl-punct">==</span> <span class="hl-number">200</span><span class="hl-punct">,</span> <span class="hl-string">"a caller's own Authorization header changes nothing (it is dropped, the gateway's token is sent)"</span><span class="hl-punct">,</span> <span class="hl-string">f"{status}"</span><span class="hl-punct">)</span>
+
+say<span class="hl-punct">(</span><span class="hl-string">"\nwhat is refused, and by whom (the gateway):"</span><span class="hl-punct">)</span>
+status<span class="hl-punct">,</span> h<span class="hl-punct">,</span> _ <span class="hl-punct">=</span> call<span class="hl-punct">(</span>session<span class="hl-punct">=</span>session<span class="hl-punct">,</span> http<span class="hl-punct">=</span><span class="hl-string">"GET"</span><span class="hl-punct">)</span>
+expect<span class="hl-punct">(</span>status <span class="hl-punct">==</span> <span class="hl-number">405</span><span class="hl-punct">,</span> <span class="hl-string">"GET on the route is refused: the capability lists POST and DELETE"</span><span class="hl-punct">,</span> <span class="hl-string">f"{status}"</span><span class="hl-punct">)</span>
+say<span class="hl-punct">(</span><span class="hl-string">f"  {status} Capability-Refusal: {h.get('capability-refusal')}"</span><span class="hl-punct">)</span>
+status<span class="hl-punct">,</span> h<span class="hl-punct">,</span> _ <span class="hl-punct">=</span> request<span class="hl-punct">(</span>stack<span class="hl-punct">.</span>cap_sock<span class="hl-punct">,</span> <span class="hl-string">"POST"</span><span class="hl-punct">,</span> <span class="hl-string">"/call/github.pr/repos/test-org/test-repo/pulls"</span><span class="hl-punct">,</span> <span class="hl-punct">{</span><span class="hl-string">"title"</span><span class="hl-punct">:</span> <span class="hl-string">"x"</span><span class="hl-punct">}</span><span class="hl-punct">)</span>
+expect<span class="hl-punct">(</span>status <span class="hl-punct">==</span> <span class="hl-number">403</span><span class="hl-punct">,</span> <span class="hl-string">"a capability this caller was not granted is refused"</span><span class="hl-punct">,</span> <span class="hl-string">f"{status}"</span><span class="hl-punct">)</span>
+say<span class="hl-punct">(</span><span class="hl-string">f"  {status} Capability-Refusal: {h.get('capability-refusal')}"</span><span class="hl-punct">)</span>
+
+status<span class="hl-punct">,</span> _<span class="hl-punct">,</span> _ <span class="hl-punct">=</span> call<span class="hl-punct">(</span>session<span class="hl-punct">=</span>session<span class="hl-punct">,</span> http<span class="hl-punct">=</span><span class="hl-string">"DELETE"</span><span class="hl-punct">)</span>
+expect<span class="hl-punct">(</span>status <span class="hl-keyword">in</span> <span class="hl-punct">(</span><span class="hl-number">200</span><span class="hl-punct">,</span> <span class="hl-number">204</span><span class="hl-punct">)</span><span class="hl-punct">,</span> <span class="hl-string">"DELETE ends the session"</span><span class="hl-punct">,</span> <span class="hl-string">f"{status}"</span><span class="hl-punct">)</span>
+</code></pre>
+<p><strong>What you see.</strong> A session id, the stand-in's tools, and the echo of the call. The gateway added the <code>Authorization</code>
+header; nothing in the recipe holds it.</p>
+<p><strong>What is refused, and by whom.</strong> A <code>GET</code> on the route, by the gateway, because the capability lists <code>POST</code> and
+<code>DELETE</code>; a capability this caller was not granted, by the gateway, <code>not_granted</code>.</p>
+<p><strong>Limits.</strong> The gateway does not read MCP: it carries bytes, counts calls (not tokens or money), and cuts a call
+at 300 seconds. Filtering tools is the server's job, or the agent's.</p>
+<p><strong>The real service.</strong> <code>SB_HOLD_MCP_BASE</code>, <code>SB_HOLD_MCP_PATH</code> and <code>SB_HOLD_MCP_TOKEN_FILE</code> point <code>jira.mcp</code> at a
+hosted service with a token in a file. This recipe then refuses to run (exit 2), before it calls the service: it
+expects the stand-in's path (<code>/v2/mcp</code>) and tools (<code>echo</code>, <code>whoami</code>).
+<code>scripts/dev_stack_mcp_check.py --real-upstream</code> is the check made for a real service.</p>
+<h2 id="3-an-agent-offers-its-own-tools-to-its-sandboxes">3. An agent offers its own tools to its sandboxes</h2>
+<p><strong>What it shows.</strong> The agent listens on <code>tool.sock</code>, an MCP server of its own. The capability <code>tools.mcp</code> is a
+<code>backend</code> on that socket. A guest on the grant set <code>tools</code> reaches it through the gateway, which stamps who is
+calling (<code>Capability-Agent</code>, <code>-Caller</code>, <code>-Name</code>, <code>-Sandbox</code>, <code>-Session</code>), and the guest reaches nothing else.</p>
+<p><strong>Start the stack:</strong> as above.</p>
+<!-- script: 03_own_tools_in_a_guest.py -->
+<pre tabindex="0"><code class="language-python"><span class="hl-comment">#!/usr/bin/env python3</span>
+<span class="hl-string">"""Recipe 3: an agent offers its own tools to its sandboxes, and a guest uses them without reaching anything else.
+
+The agent (this process) listens on `tool.sock`. The capability `tools.mcp` is a `backend` on that socket: a guest's
+call reaches it through the gateway, which stamps who is calling (Capability-* headers) and is the one peer the
+server admits. The guest holds the grant set `tools`, which is that capability and nothing else.
+    python3 scripts/recipes/03_own_tools_in_a_guest.py --dir "$SB_HOLD_DIR"
+"""</span>
+<span class="hl-keyword">import</span> json
+<span class="hl-keyword">from</span> rlib <span class="hl-keyword">import</span> GATEWAY_UID<span class="hl-punct">,</span> ToolServer<span class="hl-punct">,</span> expect<span class="hl-punct">,</span> failed<span class="hl-punct">,</span> open_stack<span class="hl-punct">,</span> request<span class="hl-punct">,</span> rpc<span class="hl-punct">,</span> say<span class="hl-punct">,</span> sse_json
+
+stack <span class="hl-punct">=</span> open_stack<span class="hl-punct">(</span><span class="hl-punct">)</span>
+
+
+<span class="hl-keyword">def</span> greet<span class="hl-punct">(</span>arguments<span class="hl-punct">,</span> who<span class="hl-punct">)</span><span class="hl-punct">:</span>
+    <span class="hl-string">"Greets by name."</span>
+    <span class="hl-keyword">return</span> <span class="hl-string">f"hello, {arguments.get('name', 'you')}"</span>
+
+
+<span class="hl-keyword">def</span> whoami<span class="hl-punct">(</span>arguments<span class="hl-punct">,</span> who<span class="hl-punct">)</span><span class="hl-punct">:</span>
+    <span class="hl-string">"Says what the gateway stamped on this call."</span>
+    <span class="hl-keyword">return</span> json<span class="hl-punct">.</span>dumps<span class="hl-punct">(</span>who<span class="hl-punct">,</span> sort_keys<span class="hl-punct">=</span><span class="hl-keyword">True</span><span class="hl-punct">)</span>
+
+
+tools <span class="hl-punct">=</span> ToolServer<span class="hl-punct">(</span>stack<span class="hl-punct">.</span>tool_sock<span class="hl-punct">,</span> <span class="hl-punct">{</span><span class="hl-string">"greet"</span><span class="hl-punct">:</span> greet<span class="hl-punct">,</span> <span class="hl-string">"whoami"</span><span class="hl-punct">:</span> whoami<span class="hl-punct">}</span><span class="hl-punct">,</span> allow_uids<span class="hl-punct">=</span><span class="hl-punct">[</span>GATEWAY_UID<span class="hl-punct">]</span><span class="hl-punct">)</span>
+<span class="hl-keyword">try</span><span class="hl-punct">:</span>
+    <span class="hl-keyword">with</span> stack<span class="hl-punct">.</span>sandbox<span class="hl-punct">(</span>task<span class="hl-punct">=</span><span class="hl-string">"recipe-tools"</span><span class="hl-punct">,</span> grant_set<span class="hl-punct">=</span><span class="hl-string">"tools"</span><span class="hl-punct">)</span> <span class="hl-keyword">as</span> sb<span class="hl-punct">:</span>
+        say<span class="hl-punct">(</span><span class="hl-string">f"grants: {sb.doc['grants']}"</span><span class="hl-punct">)</span>
+        mcp <span class="hl-punct">=</span> <span class="hl-keyword">lambda</span> doc<span class="hl-punct">:</span> sb<span class="hl-punct">.</span>call<span class="hl-punct">(</span><span class="hl-string">"POST"</span><span class="hl-punct">,</span> <span class="hl-string">"tools.mcp/mcp"</span><span class="hl-punct">,</span> doc<span class="hl-punct">,</span> <span class="hl-punct">[</span><span class="hl-string">"Accept: application/json, text/event-stream"</span><span class="hl-punct">]</span><span class="hl-punct">)</span>
+
+        status<span class="hl-punct">,</span> _<span class="hl-punct">,</span> body <span class="hl-punct">=</span> mcp<span class="hl-punct">(</span>rpc<span class="hl-punct">(</span><span class="hl-string">"initialize"</span><span class="hl-punct">,</span> <span class="hl-number">1</span><span class="hl-punct">,</span> <span class="hl-punct">{</span><span class="hl-string">"protocolVersion"</span><span class="hl-punct">:</span> <span class="hl-string">"2025-03-26"</span><span class="hl-punct">,</span> <span class="hl-string">"capabilities"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span><span class="hl-punct">}</span><span class="hl-punct">,</span> <span class="hl-string">"clientInfo"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span><span class="hl-string">"name"</span><span class="hl-punct">:</span> <span class="hl-string">"guest"</span><span class="hl-punct">,</span> <span class="hl-string">"version"</span><span class="hl-punct">:</span> <span class="hl-string">"0"</span><span class="hl-punct">}</span><span class="hl-punct">}</span><span class="hl-punct">)</span><span class="hl-punct">)</span>
+        expect<span class="hl-punct">(</span>status <span class="hl-punct">==</span> <span class="hl-number">200</span><span class="hl-punct">,</span> <span class="hl-string">"the guest initializes the agent's server through the gateway"</span><span class="hl-punct">,</span> <span class="hl-string">f"{status} {body[:100]}"</span><span class="hl-punct">)</span>
+        status<span class="hl-punct">,</span> _<span class="hl-punct">,</span> body <span class="hl-punct">=</span> mcp<span class="hl-punct">(</span>rpc<span class="hl-punct">(</span><span class="hl-string">"tools/list"</span><span class="hl-punct">,</span> <span class="hl-number">2</span><span class="hl-punct">)</span><span class="hl-punct">)</span>
+        names <span class="hl-punct">=</span> <span class="hl-punct">[</span>t<span class="hl-punct">[</span><span class="hl-string">"name"</span><span class="hl-punct">]</span> <span class="hl-keyword">for</span> t <span class="hl-keyword">in</span> sse_json<span class="hl-punct">(</span>body<span class="hl-punct">)</span><span class="hl-punct">[</span><span class="hl-string">"result"</span><span class="hl-punct">]</span><span class="hl-punct">[</span><span class="hl-string">"tools"</span><span class="hl-punct">]</span><span class="hl-punct">]</span>
+        expect<span class="hl-punct">(</span>names <span class="hl-punct">==</span> <span class="hl-punct">[</span><span class="hl-string">"greet"</span><span class="hl-punct">,</span> <span class="hl-string">"whoami"</span><span class="hl-punct">]</span><span class="hl-punct">,</span> <span class="hl-string">"the guest lists the agent's tools"</span><span class="hl-punct">,</span> str<span class="hl-punct">(</span>names<span class="hl-punct">)</span><span class="hl-punct">)</span>
+        status<span class="hl-punct">,</span> _<span class="hl-punct">,</span> body <span class="hl-punct">=</span> mcp<span class="hl-punct">(</span>rpc<span class="hl-punct">(</span><span class="hl-string">"tools/call"</span><span class="hl-punct">,</span> <span class="hl-number">3</span><span class="hl-punct">,</span> <span class="hl-punct">{</span><span class="hl-string">"name"</span><span class="hl-punct">:</span> <span class="hl-string">"whoami"</span><span class="hl-punct">,</span> <span class="hl-string">"arguments"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span><span class="hl-punct">}</span><span class="hl-punct">}</span><span class="hl-punct">)</span><span class="hl-punct">)</span>
+        stamped <span class="hl-punct">=</span> json<span class="hl-punct">.</span>loads<span class="hl-punct">(</span>sse_json<span class="hl-punct">(</span>body<span class="hl-punct">)</span><span class="hl-punct">[</span><span class="hl-string">"result"</span><span class="hl-punct">]</span><span class="hl-punct">[</span><span class="hl-string">"content"</span><span class="hl-punct">]</span><span class="hl-punct">[</span><span class="hl-number">0</span><span class="hl-punct">]</span><span class="hl-punct">[</span><span class="hl-string">"text"</span><span class="hl-punct">]</span><span class="hl-punct">)</span>
+        expect<span class="hl-punct">(</span>stamped<span class="hl-punct">.</span>get<span class="hl-punct">(</span><span class="hl-string">"capability-sandbox"</span><span class="hl-punct">)</span> <span class="hl-punct">==</span> sb<span class="hl-punct">.</span>name <span class="hl-keyword">and</span> stamped<span class="hl-punct">.</span>get<span class="hl-punct">(</span><span class="hl-string">"capability-agent"</span><span class="hl-punct">)</span> <span class="hl-punct">==</span> <span class="hl-string">"dev"</span><span class="hl-punct">,</span> <span class="hl-string">"the server is told who is calling"</span><span class="hl-punct">,</span> str<span class="hl-punct">(</span>stamped<span class="hl-punct">)</span><span class="hl-punct">)</span>
+        say<span class="hl-punct">(</span><span class="hl-string">f"  stamped by the gateway: {stamped}"</span><span class="hl-punct">)</span>
+
+        say<span class="hl-punct">(</span><span class="hl-string">"\nwhat is refused, and by whom:"</span><span class="hl-punct">)</span>
+        status<span class="hl-punct">,</span> h<span class="hl-punct">,</span> _ <span class="hl-punct">=</span> sb<span class="hl-punct">.</span>call<span class="hl-punct">(</span><span class="hl-string">"POST"</span><span class="hl-punct">,</span> <span class="hl-string">"jira.mcp/v2/mcp"</span><span class="hl-punct">,</span> rpc<span class="hl-punct">(</span><span class="hl-string">"initialize"</span><span class="hl-punct">,</span> <span class="hl-number">1</span><span class="hl-punct">)</span><span class="hl-punct">)</span>
+        expect<span class="hl-punct">(</span>status <span class="hl-punct">==</span> <span class="hl-number">403</span><span class="hl-punct">,</span> <span class="hl-string">"the guest cannot call the hosted service: that capability is not in its grants"</span><span class="hl-punct">,</span> <span class="hl-string">f"{status}"</span><span class="hl-punct">)</span>
+        say<span class="hl-punct">(</span><span class="hl-string">f"  gateway: {status} Capability-Refusal: {h.get('capability-refusal')}"</span><span class="hl-punct">)</span>
+        code<span class="hl-punct">,</span> _<span class="hl-punct">,</span> err <span class="hl-punct">=</span> sb<span class="hl-punct">.</span>run<span class="hl-punct">(</span><span class="hl-string">"curl -sS -m 8 https://example.org -o /dev/null"</span><span class="hl-punct">)</span>
+        expect<span class="hl-punct">(</span>failed<span class="hl-punct">(</span>code<span class="hl-punct">)</span> <span class="hl-keyword">and</span> <span class="hl-string">"response 403"</span> <span class="hl-keyword">in</span> err<span class="hl-punct">,</span> <span class="hl-string">"the guest's own egress is refused (profile deny-all: its proxy lets nothing out)"</span><span class="hl-punct">,</span> <span class="hl-string">f"exit {code}: {err[-200:]}"</span><span class="hl-punct">)</span>
+        say<span class="hl-punct">(</span><span class="hl-string">"  "</span> <span class="hl-punct">+</span> <span class="hl-punct">(</span>err<span class="hl-punct">.</span>strip<span class="hl-punct">(</span><span class="hl-punct">)</span><span class="hl-punct">.</span>splitlines<span class="hl-punct">(</span><span class="hl-punct">)</span> <span class="hl-keyword">or</span> <span class="hl-punct">[</span><span class="hl-string">""</span><span class="hl-punct">]</span><span class="hl-punct">)</span><span class="hl-punct">[</span><span class="hl-punct">-</span><span class="hl-number">1</span><span class="hl-punct">]</span><span class="hl-punct">)</span>
+        status<span class="hl-punct">,</span> _<span class="hl-punct">,</span> _ <span class="hl-punct">=</span> request<span class="hl-punct">(</span>stack<span class="hl-punct">.</span>tool_sock<span class="hl-punct">,</span> <span class="hl-string">"POST"</span><span class="hl-punct">,</span> <span class="hl-string">"/mcp"</span><span class="hl-punct">,</span> rpc<span class="hl-punct">(</span><span class="hl-string">"initialize"</span><span class="hl-punct">,</span> <span class="hl-number">1</span><span class="hl-punct">)</span><span class="hl-punct">,</span> <span class="hl-punct">{</span><span class="hl-string">"Accept"</span><span class="hl-punct">:</span> <span class="hl-string">"application/json"</span><span class="hl-punct">}</span><span class="hl-punct">)</span>
+        expect<span class="hl-punct">(</span>status <span class="hl-punct">==</span> <span class="hl-number">403</span><span class="hl-punct">,</span> <span class="hl-string">"any other process on the host that connects to tool.sock is turned away by the server itself (SO_PEERCRED)"</span><span class="hl-punct">,</span> <span class="hl-string">f"{status}"</span><span class="hl-punct">)</span>
+<span class="hl-keyword">finally</span><span class="hl-punct">:</span>
+    tools<span class="hl-punct">.</span>close<span class="hl-punct">(</span><span class="hl-punct">)</span>
+</code></pre>
+<p><strong>What you see.</strong> The guest lists the agent's two tools, and the server prints what the gateway stamped on a call:
+this sandbox's name, never anything the guest wrote.</p>
+<p><strong>What is refused, and by whom.</strong> The hosted service (recipe 2's), by the gateway: not in the guest's grants. The
+internet, by the guest's profile: <code>deny-all</code>, so its proxy lets nothing out. Another process on the host that
+connects to <code>tool.sock</code>, by the agent's own server, which reads the peer's uid from the socket and admits only the
+gateway.</p>
+<p><strong>Limits.</strong> The server shown trusts the stamp because only the gateway can reach it; its socket mode is open and the
+check is the uid, which is what makes it safe, not the file. A server whose directory others can write is not that.</p>
+<h2 id="4-a-model-cli-in-a-deny-all-guest">4. A model CLI in a deny-all guest</h2>
+<p><strong>What it shows.</strong> Anthropic's CLI runs in a guest with no network. Its model API is the capability <code>model.messages</code>:
+a route to the API with the key in a file only the gateway reads (the CLI is given a dummy, because it insists on
+one). Its MCP tools are recipe 3's, over a small relay inside the guest (<code>sb-cap-relay</code>, a TCP port that forwards to the
+guest's socket) because the CLI speaks HTTP to a URL, not to a socket.</p>
+<p><strong>Start the stack:</strong> with <code>SB_CLAUDE_BIN</code> (see <em>Before you start</em>). Without it the recipe prints a line that begins
+<code>SKIP this stack has no grant set `agent` </code> and exits 3, which the runner counts as a skip.</p>
+<!-- script: 04_model_cli_in_a_guest.py -->
+<pre tabindex="0"><code class="language-python"><span class="hl-comment">#!/usr/bin/env python3</span>
+<span class="hl-string">"""Recipe 4: a model CLI in a deny-all guest, with the model API and the agent's tools, and no key of its own.
+
+The guest runs Anthropic's CLI (the stack's SB_CLAUDE_BIN) against the gateway: `model.messages` is a route to the
+model API, with the API key in a file only the gateway reads (the CLI is given a dummy), and `tools.mcp` is the agent's
+own tool server (recipe 3). Here the model is the stack's stand-in, which scripts one tool call and then repeats the
+tool's answer. On a stack started with SB_HOLD_MODEL_* (a real model API) this recipe refuses to run (exit 2): it
+asserts the stand-in's echo and would spend money.
+    python3 scripts/recipes/04_model_cli_in_a_guest.py --dir "$SB_HOLD_DIR"
+Needs the stack started with SB_CLAUDE_BIN=&lt;the CLI's file&gt;; without it the recipe says so and skips.
+"""</span>
+<span class="hl-keyword">import</span> json
+<span class="hl-keyword">from</span> rlib <span class="hl-keyword">import</span> GATEWAY_UID<span class="hl-punct">,</span> STAND_IN_MODEL<span class="hl-punct">,</span> ToolServer<span class="hl-punct">,</span> expect<span class="hl-punct">,</span> open_stack<span class="hl-punct">,</span> say<span class="hl-punct">,</span> skip
+
+stack <span class="hl-punct">=</span> open_stack<span class="hl-punct">(</span><span class="hl-punct">)</span>
+<span class="hl-keyword">if</span> <span class="hl-string">"agent"</span> <span class="hl-keyword">not</span> <span class="hl-keyword">in</span> stack<span class="hl-punct">.</span>status<span class="hl-punct">(</span><span class="hl-punct">)</span><span class="hl-punct">[</span><span class="hl-string">"grant_sets"</span><span class="hl-punct">]</span><span class="hl-punct">:</span>
+    skip<span class="hl-punct">(</span><span class="hl-string">"this stack has no grant set `agent`: start it with SB_CLAUDE_BIN=&lt;the CLI's file&gt; (docs/recipes.md, recipe 4)"</span><span class="hl-punct">)</span>
+
+tools <span class="hl-punct">=</span> ToolServer<span class="hl-punct">(</span>stack<span class="hl-punct">.</span>tool_sock<span class="hl-punct">,</span> <span class="hl-punct">{</span><span class="hl-string">"whoami"</span><span class="hl-punct">:</span> <span class="hl-keyword">lambda</span> arguments<span class="hl-punct">,</span> who<span class="hl-punct">:</span> <span class="hl-string">"caller "</span> <span class="hl-punct">+</span> who<span class="hl-punct">[</span><span class="hl-string">"capability-caller"</span><span class="hl-punct">]</span> <span class="hl-punct">+</span> <span class="hl-string">", sandbox "</span> <span class="hl-punct">+</span> who<span class="hl-punct">[</span><span class="hl-string">"capability-sandbox"</span><span class="hl-punct">]</span><span class="hl-punct">}</span><span class="hl-punct">,</span> <span class="hl-punct">[</span>GATEWAY_UID<span class="hl-punct">]</span><span class="hl-punct">)</span>
+<span class="hl-keyword">try</span><span class="hl-punct">:</span>
+    <span class="hl-keyword">with</span> stack<span class="hl-punct">.</span>sandbox<span class="hl-punct">(</span>task<span class="hl-punct">=</span><span class="hl-string">"recipe-cli"</span><span class="hl-punct">,</span> grant_set<span class="hl-punct">=</span><span class="hl-string">"agent"</span><span class="hl-punct">,</span> mem_mb<span class="hl-punct">=</span><span class="hl-number">1024</span><span class="hl-punct">,</span> disk_mb<span class="hl-punct">=</span><span class="hl-number">2048</span><span class="hl-punct">,</span> vcpus<span class="hl-punct">=</span><span class="hl-number">2</span><span class="hl-punct">,</span> timeout_ms<span class="hl-punct">=</span><span class="hl-number">900000</span><span class="hl-punct">)</span> <span class="hl-keyword">as</span> sb<span class="hl-punct">:</span>
+        stack<span class="hl-punct">.</span>only_stand_in<span class="hl-punct">(</span>sb<span class="hl-punct">,</span> <span class="hl-string">"model.messages"</span><span class="hl-punct">,</span> STAND_IN_MODEL<span class="hl-punct">)</span>
+        say<span class="hl-punct">(</span><span class="hl-string">f"grants: {sb.doc['grants']}"</span><span class="hl-punct">)</span>
+        code<span class="hl-punct">,</span> out<span class="hl-punct">,</span> err <span class="hl-punct">=</span> sb<span class="hl-punct">.</span>run<span class="hl-punct">(</span><span class="hl-string">"mkdir -p /work/sandbox &amp;&amp; cp /opt/bundle/claude /work/sandbox/claude &amp;&amp; chmod 0755 /work/sandbox/claude &amp;&amp; HOME=/home/sandbox /work/sandbox/claude --version"</span><span class="hl-punct">,</span> <span class="hl-number">180000</span><span class="hl-punct">)</span>
+        expect<span class="hl-punct">(</span>code <span class="hl-punct">==</span> <span class="hl-number">0</span><span class="hl-punct">,</span> <span class="hl-string">"the CLI is in the guest (a read-only bundle disk), version "</span> <span class="hl-punct">+</span> out<span class="hl-punct">.</span>strip<span class="hl-punct">(</span><span class="hl-punct">)</span><span class="hl-punct">,</span> err<span class="hl-punct">[</span><span class="hl-punct">-</span><span class="hl-number">200</span><span class="hl-punct">:</span><span class="hl-punct">]</span><span class="hl-punct">)</span>
+
+        base <span class="hl-punct">=</span> <span class="hl-string">"http://127.0.0.1:18787"</span>      <span class="hl-comment"># sb-cap-relay: a TCP port in the guest that forwards to $SB_CAP_SOCK, for clients that cannot speak to a socket</span>
+        mcp_json <span class="hl-punct">=</span> json<span class="hl-punct">.</span>dumps<span class="hl-punct">(</span><span class="hl-punct">{</span><span class="hl-string">"mcpServers"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span><span class="hl-string">"bot"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span><span class="hl-string">"type"</span><span class="hl-punct">:</span> <span class="hl-string">"http"</span><span class="hl-punct">,</span> <span class="hl-string">"url"</span><span class="hl-punct">:</span> base <span class="hl-punct">+</span> <span class="hl-string">"/call/tools.mcp/mcp"</span><span class="hl-punct">}</span><span class="hl-punct">}</span><span class="hl-punct">}</span><span class="hl-punct">)</span>
+        code<span class="hl-punct">,</span> out<span class="hl-punct">,</span> err <span class="hl-punct">=</span> sb<span class="hl-punct">.</span>run<span class="hl-punct">(</span><span class="hl-string">f"cd /work/sandbox; setsid sb-cap-relay --port 18787 &gt; relay.log 2&gt;&amp;1 &lt; /dev/null &amp;\n"</span>
+                                <span class="hl-string">"for i in $(seq 1 50); do (exec 3&lt;&gt;/dev/tcp/127.0.0.1/18787) 2&gt;/dev/null &amp;&amp; exit 0; sleep 0.1; done; cat relay.log; exit 1"</span><span class="hl-punct">)</span>
+        expect<span class="hl-punct">(</span>code <span class="hl-punct">==</span> <span class="hl-number">0</span><span class="hl-punct">,</span> <span class="hl-string">"sb-cap-relay is listening in the guest"</span><span class="hl-punct">,</span> out<span class="hl-punct">[</span><span class="hl-punct">-</span><span class="hl-number">200</span><span class="hl-punct">:</span><span class="hl-punct">]</span> <span class="hl-punct">+</span> err<span class="hl-punct">[</span><span class="hl-punct">-</span><span class="hl-number">200</span><span class="hl-punct">:</span><span class="hl-punct">]</span><span class="hl-punct">)</span>
+        code<span class="hl-punct">,</span> out<span class="hl-punct">,</span> err <span class="hl-punct">=</span> sb<span class="hl-punct">.</span>run<span class="hl-punct">(</span><span class="hl-string">f"""cd /work/sandbox &amp;&amp; echo '{mcp_json}' &gt; mcp.json
+            export HOME=/home/sandbox CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 NO_COLOR=1 ENABLE_TOOL_SEARCH=false \\
+                   ANTHROPIC_API_KEY=guest-dummy-key ANTHROPIC_BASE_URL={base}/call/model.messages
+            timeout -k 5 170 ./claude -p 'Call the whoami tool of the MCP server named bot, then say what it answered.' \\
+                   --mcp-config mcp.json --strict-mcp-config --allowedTools mcp__bot__whoami --output-format json &lt; /dev/null"""</span><span class="hl-punct">,</span> <span class="hl-number">200000</span><span class="hl-punct">)</span>
+        result <span class="hl-punct">=</span> json<span class="hl-punct">.</span>loads<span class="hl-punct">(</span>out<span class="hl-punct">.</span>strip<span class="hl-punct">(</span><span class="hl-punct">)</span><span class="hl-punct">.</span>splitlines<span class="hl-punct">(</span><span class="hl-punct">)</span><span class="hl-punct">[</span><span class="hl-number">0</span><span class="hl-punct">]</span><span class="hl-punct">)</span><span class="hl-punct">.</span>get<span class="hl-punct">(</span><span class="hl-string">"result"</span><span class="hl-punct">,</span> <span class="hl-string">""</span><span class="hl-punct">)</span> <span class="hl-keyword">if</span> code <span class="hl-punct">==</span> <span class="hl-number">0</span> <span class="hl-keyword">and</span> out<span class="hl-punct">.</span>strip<span class="hl-punct">(</span><span class="hl-punct">)</span> <span class="hl-keyword">else</span> <span class="hl-string">""</span>
+        say<span class="hl-punct">(</span><span class="hl-string">"  the CLI said: "</span> <span class="hl-punct">+</span> result<span class="hl-punct">)</span>
+        expect<span class="hl-punct">(</span>sb<span class="hl-punct">.</span>name <span class="hl-keyword">in</span> result <span class="hl-keyword">and</span> <span class="hl-string">"caller vm"</span> <span class="hl-keyword">in</span> result<span class="hl-punct">,</span> <span class="hl-string">"the model asked for the agent's tool, the gateway carried the call, the CLI told the answer"</span><span class="hl-punct">,</span> err<span class="hl-punct">[</span><span class="hl-punct">-</span><span class="hl-number">200</span><span class="hl-punct">:</span><span class="hl-punct">]</span><span class="hl-punct">)</span>
+        expect<span class="hl-punct">(</span>any<span class="hl-punct">(</span>m <span class="hl-punct">==</span> <span class="hl-string">"tools/call"</span> <span class="hl-keyword">for</span> _<span class="hl-punct">,</span> m<span class="hl-punct">,</span> _ <span class="hl-keyword">in</span> tools<span class="hl-punct">.</span>seen<span class="hl-punct">)</span><span class="hl-punct">,</span> <span class="hl-string">"the agent's own server saw the tools/call, from the gateway's uid"</span><span class="hl-punct">,</span> str<span class="hl-punct">(</span>tools<span class="hl-punct">.</span>seen<span class="hl-punct">[</span><span class="hl-punct">-</span><span class="hl-number">3</span><span class="hl-punct">:</span><span class="hl-punct">]</span><span class="hl-punct">)</span><span class="hl-punct">)</span>
+        code<span class="hl-punct">,</span> out<span class="hl-punct">,</span> _ <span class="hl-punct">=</span> sb<span class="hl-punct">.</span>run<span class="hl-punct">(</span><span class="hl-string">"env | grep -c -i -E 'sk-ant|sk-mock' || true"</span><span class="hl-punct">)</span>
+        expect<span class="hl-punct">(</span>out<span class="hl-punct">.</span>strip<span class="hl-punct">(</span><span class="hl-punct">)</span> <span class="hl-punct">==</span> <span class="hl-string">"0"</span><span class="hl-punct">,</span> <span class="hl-string">"a fresh shell in the guest holds no model key"</span><span class="hl-punct">,</span> out<span class="hl-punct">)</span>
+<span class="hl-keyword">finally</span><span class="hl-punct">:</span>
+    tools<span class="hl-punct">.</span>close<span class="hl-punct">(</span><span class="hl-punct">)</span>
+</code></pre>
+<p><strong>What you see.</strong> The stand-in model asks for the <code>whoami</code> tool once and then repeats the tool's answer; the CLI
+prints it, and the agent's server saw the call arrive from the gateway.</p>
+<p><strong>What is refused, and by whom.</strong> Everything outside the grant set <code>agent</code>, by the gateway; the internet, by the
+profile. The guest never held a key.</p>
+<p><strong>Limits.</strong> The gateway does not read a messages body, so it cannot hold a model to one name or tell a tool use from
+text: it counts calls and enforces body sizes. Say which model to use in the CLI's flags, and put the spend limit on the
+key. The recipe's model is a stand-in that scripts one tool use; it shows the plumbing, not a model.</p>
+<p><strong>The real service.</strong> <code>SB_HOLD_MODEL_BASE</code>, <code>SB_HOLD_MODEL_KEY_FILE</code> and <code>SB_HOLD_MODEL_PER_DAY</code> put a real model API
+behind <code>model.messages</code>, with an API key in a file; this recipe will then refuse to run (exit 2), because it
+asserts the stand-in's scripted answer and would spend money. An API key is the one pattern shown here: do not run
+an agent that others can instruct on someone's personal or subscription credentials.</p>
+<h2 id="5-narrow-while-working-wider-to-publish">5. Narrow while working, wider to publish</h2>
+<p><strong>What it shows.</strong> A sandbox that is working holds a small grant set: it can read the code host (and, on <code>think</code>,
+use the agent's tools and the model), but cannot push or open a pull request. When there is something to publish, the agent (the one that holds the broker's
+socket) widens that sandbox's grants with <code>PUT /v1/sandboxes/&lt;name&gt;/grants</code>, the sandbox pushes, and the agent
+narrows it again. What a sandbox may do is whatever its grant set is at that moment, set from outside.</p>
+<p><strong>Start the stack:</strong> with <code>SB_CLAUDE_BIN</code>, the narrow set is <code>think</code> and the wide one <code>agent</code>; without it, <code>read</code> and <code>work</code>.
+The recipe prints which.</p>
+<!-- script: 05_narrow_then_wide.py -->
+<pre tabindex="0"><code class="language-python"><span class="hl-comment">#!/usr/bin/env python3</span>
+<span class="hl-string">"""Recipe 5: narrow while working, wider to publish.
+
+A sandbox holds a small grant set while the agent works in it: it can read the code host (and, on `think`, use the
+agent's tools and the model), but cannot push or open a pull request. To publish, the agent (the process that holds the broker's socket) widens the sandbox's
+grants with PUT /v1/sandboxes/&lt;name&gt;/grants, the sandbox pushes, and the agent narrows it again. The sandbox never
+holds a credential, and what it may do is whatever the broker's grant sets say at that moment.
+    python3 scripts/recipes/05_narrow_then_wide.py --dir "$SB_HOLD_DIR"
+With SB_CLAUDE_BIN the narrow set is `think` (reads, the agent's tools and the model) and the wide one `agent`; without it
+they are `read` and `work`. The recipe says which.
+"""</span>
+<span class="hl-keyword">import</span> secrets
+<span class="hl-keyword">from</span> rlib <span class="hl-keyword">import</span> expect<span class="hl-punct">,</span> failed<span class="hl-punct">,</span> open_stack<span class="hl-punct">,</span> refusal<span class="hl-punct">,</span> say
+
+stack <span class="hl-punct">=</span> open_stack<span class="hl-punct">(</span><span class="hl-punct">)</span>
+sets <span class="hl-punct">=</span> stack<span class="hl-punct">.</span>status<span class="hl-punct">(</span><span class="hl-punct">)</span><span class="hl-punct">[</span><span class="hl-string">"grant_sets"</span><span class="hl-punct">]</span>
+narrow<span class="hl-punct">,</span> wide <span class="hl-punct">=</span> <span class="hl-punct">(</span><span class="hl-string">"think"</span><span class="hl-punct">,</span> <span class="hl-string">"agent"</span><span class="hl-punct">)</span> <span class="hl-keyword">if</span> <span class="hl-string">"think"</span> <span class="hl-keyword">in</span> sets <span class="hl-keyword">else</span> <span class="hl-punct">(</span><span class="hl-string">"read"</span><span class="hl-punct">,</span> <span class="hl-string">"work"</span><span class="hl-punct">)</span>
+say<span class="hl-punct">(</span><span class="hl-string">f"narrow = {narrow}, wide = {wide}"</span><span class="hl-punct">)</span>
+REPO<span class="hl-punct">,</span> BRANCH <span class="hl-punct">=</span> <span class="hl-string">"test-org/test-repo"</span><span class="hl-punct">,</span> <span class="hl-string">"bot/recipe5-"</span> <span class="hl-punct">+</span> secrets<span class="hl-punct">.</span>token_hex<span class="hl-punct">(</span><span class="hl-number">3</span><span class="hl-punct">)</span>
+PUSH <span class="hl-punct">=</span> <span class="hl-string">f"cd /work/sandbox/test-repo &amp;&amp; git push --porcelain --no-verify -- cap::github/{REPO} HEAD:refs/heads/{BRANCH}"</span>
+
+<span class="hl-keyword">with</span> stack<span class="hl-punct">.</span>sandbox<span class="hl-punct">(</span>task<span class="hl-punct">=</span><span class="hl-string">"recipe-narrow"</span><span class="hl-punct">,</span> grant_set<span class="hl-punct">=</span>narrow<span class="hl-punct">)</span> <span class="hl-keyword">as</span> sb<span class="hl-punct">:</span>
+    stack<span class="hl-punct">.</span>only_stand_in<span class="hl-punct">(</span>sb<span class="hl-punct">)</span>
+    expect<span class="hl-punct">(</span><span class="hl-string">"git.push"</span> <span class="hl-keyword">not</span> <span class="hl-keyword">in</span> sb<span class="hl-punct">.</span>doc<span class="hl-punct">[</span><span class="hl-string">"grants"</span><span class="hl-punct">]</span><span class="hl-punct">,</span> <span class="hl-string">f"on {narrow} the sandbox holds no git.push"</span><span class="hl-punct">,</span> str<span class="hl-punct">(</span>sb<span class="hl-punct">.</span>doc<span class="hl-punct">[</span><span class="hl-string">"grants"</span><span class="hl-punct">]</span><span class="hl-punct">)</span><span class="hl-punct">)</span>
+    code<span class="hl-punct">,</span> _<span class="hl-punct">,</span> err <span class="hl-punct">=</span> sb<span class="hl-punct">.</span>run<span class="hl-punct">(</span><span class="hl-string">f"cd /work/sandbox &amp;&amp; git clone -q cap::github/{REPO} &amp;&amp; cd test-repo &amp;&amp; echo work &gt; notes.txt &amp;&amp; git add notes.txt &amp;&amp; "</span>
+                          <span class="hl-string">"git -c user.name=recipe -c user.email=recipe@example.org commit -q -m 'work done on the narrow set'"</span><span class="hl-punct">)</span>
+    expect<span class="hl-punct">(</span>code <span class="hl-punct">==</span> <span class="hl-number">0</span><span class="hl-punct">,</span> <span class="hl-string">"it can still clone and commit locally"</span><span class="hl-punct">,</span> err<span class="hl-punct">[</span><span class="hl-punct">-</span><span class="hl-number">200</span><span class="hl-punct">:</span><span class="hl-punct">]</span><span class="hl-punct">)</span>
+
+    code<span class="hl-punct">,</span> _<span class="hl-punct">,</span> err <span class="hl-punct">=</span> sb<span class="hl-punct">.</span>run<span class="hl-punct">(</span>PUSH<span class="hl-punct">)</span>
+    expect<span class="hl-punct">(</span>failed<span class="hl-punct">(</span>code<span class="hl-punct">)</span> <span class="hl-keyword">and</span> <span class="hl-string">"refused by the capability gateway: not_granted"</span> <span class="hl-keyword">in</span> err<span class="hl-punct">,</span> <span class="hl-string">"a push on the narrow set is refused"</span><span class="hl-punct">,</span> <span class="hl-string">f"exit {code}: {err[-200:]}"</span><span class="hl-punct">)</span>
+    say<span class="hl-punct">(</span><span class="hl-string">"  "</span> <span class="hl-punct">+</span> refusal<span class="hl-punct">(</span>err<span class="hl-punct">)</span><span class="hl-punct">)</span>
+    status<span class="hl-punct">,</span> h<span class="hl-punct">,</span> _ <span class="hl-punct">=</span> sb<span class="hl-punct">.</span>call<span class="hl-punct">(</span><span class="hl-string">"POST"</span><span class="hl-punct">,</span> <span class="hl-string">f"github.pr/repos/{REPO}/pulls"</span><span class="hl-punct">,</span> <span class="hl-punct">{</span><span class="hl-string">"title"</span><span class="hl-punct">:</span> <span class="hl-string">"x"</span><span class="hl-punct">,</span> <span class="hl-string">"head"</span><span class="hl-punct">:</span> BRANCH<span class="hl-punct">,</span> <span class="hl-string">"base"</span><span class="hl-punct">:</span> <span class="hl-string">"trunk"</span><span class="hl-punct">}</span><span class="hl-punct">)</span>
+    expect<span class="hl-punct">(</span>status <span class="hl-punct">==</span> <span class="hl-number">403</span><span class="hl-punct">,</span> <span class="hl-string">"so is opening a pull request"</span><span class="hl-punct">,</span> <span class="hl-string">f"{status}"</span><span class="hl-punct">)</span>
+    say<span class="hl-punct">(</span><span class="hl-string">f"  gateway: {status} Capability-Refusal: {h.get('capability-refusal')}"</span><span class="hl-punct">)</span>
+
+    status<span class="hl-punct">,</span> doc <span class="hl-punct">=</span> sb<span class="hl-punct">.</span>grants<span class="hl-punct">(</span>wide<span class="hl-punct">)</span>                                          <span class="hl-comment"># the agent widens: PUT grants</span>
+    expect<span class="hl-punct">(</span>status <span class="hl-punct">==</span> <span class="hl-number">200</span> <span class="hl-keyword">and</span> <span class="hl-string">"git.push"</span> <span class="hl-keyword">in</span> doc<span class="hl-punct">[</span><span class="hl-string">"grants"</span><span class="hl-punct">]</span><span class="hl-punct">,</span> <span class="hl-string">f"the agent widens the sandbox to {wide}"</span><span class="hl-punct">,</span> <span class="hl-string">f"{status}"</span><span class="hl-punct">)</span>
+    code<span class="hl-punct">,</span> out<span class="hl-punct">,</span> err <span class="hl-punct">=</span> sb<span class="hl-punct">.</span>run<span class="hl-punct">(</span>PUSH<span class="hl-punct">)</span>
+    expect<span class="hl-punct">(</span>code <span class="hl-punct">==</span> <span class="hl-number">0</span> <span class="hl-keyword">and</span> <span class="hl-string">"[new branch]"</span> <span class="hl-keyword">in</span> out<span class="hl-punct">,</span> <span class="hl-string">f"the push goes through on {wide}"</span><span class="hl-punct">,</span> err<span class="hl-punct">[</span><span class="hl-punct">-</span><span class="hl-number">200</span><span class="hl-punct">:</span><span class="hl-punct">]</span><span class="hl-punct">)</span>
+
+    status<span class="hl-punct">,</span> doc <span class="hl-punct">=</span> sb<span class="hl-punct">.</span>grants<span class="hl-punct">(</span>narrow<span class="hl-punct">)</span>                                        <span class="hl-comment"># and narrows it again</span>
+    expect<span class="hl-punct">(</span>status <span class="hl-punct">==</span> <span class="hl-number">200</span> <span class="hl-keyword">and</span> <span class="hl-string">"git.push"</span> <span class="hl-keyword">not</span> <span class="hl-keyword">in</span> doc<span class="hl-punct">[</span><span class="hl-string">"grants"</span><span class="hl-punct">]</span><span class="hl-punct">,</span> <span class="hl-string">f"the agent narrows it back to {narrow}"</span><span class="hl-punct">,</span> <span class="hl-string">f"{status}"</span><span class="hl-punct">)</span>
+    code<span class="hl-punct">,</span> _<span class="hl-punct">,</span> err <span class="hl-punct">=</span> sb<span class="hl-punct">.</span>run<span class="hl-punct">(</span>PUSH<span class="hl-punct">.</span>replace<span class="hl-punct">(</span>BRANCH<span class="hl-punct">,</span> BRANCH <span class="hl-punct">+</span> <span class="hl-string">"-again"</span><span class="hl-punct">)</span><span class="hl-punct">)</span>
+    expect<span class="hl-punct">(</span>failed<span class="hl-punct">(</span>code<span class="hl-punct">)</span> <span class="hl-keyword">and</span> <span class="hl-string">"refused by the capability gateway: not_granted"</span> <span class="hl-keyword">in</span> err<span class="hl-punct">,</span> <span class="hl-string">"a push is refused again"</span><span class="hl-punct">,</span> <span class="hl-string">f"exit {code}: {err[-200:]}"</span><span class="hl-punct">)</span>
+    say<span class="hl-punct">(</span><span class="hl-string">"  "</span> <span class="hl-punct">+</span> refusal<span class="hl-punct">(</span>err<span class="hl-punct">)</span><span class="hl-punct">)</span>
+</code></pre>
+<p><strong>What you see.</strong> A clone and a local commit succeed on the narrow set; the push and the pull request are refused;
+after the widening the push goes through; after the narrowing it is refused again.</p>
+<p><strong>What is refused, and by whom.</strong> On the narrow set, both writes, by the gateway: <code>not_granted</code>, because the capability
+is not in the sandbox's grants. The gateway reads the sandbox's grants at each call, so the change is at once.</p>
+<p><strong>Limits.</strong> The pattern is the agent's: it decides when to widen, and a prompt injected into the sandbox cannot widen
+itself, because the grants API is on the broker's socket, which a guest cannot reach. Widening is the agent's only
+if its <code>switch</code> is <code>own-profiles</code>, and only by naming one of its configured grant sets: <code>{"grants": [...]}</code> with a
+name the sandbox does not hold is refused <code>403 broker_widen</code>, as is any widening by a <code>tighten-only</code> agent. The
+guest's git helper refuses an unforced push that is not a fast-forward, as Git does, but that is the courtesy of an
+honest client: the gateway judges where a ref may move, not its history, so a forced push, or a client that is not
+the helper, still moves a branch under the prefix. A branch that must not be rewound is protected at the code host.</p>
+<h2 id="6-a-rust-build-with-a-dependency-window-opt-in-real-network">6. A Rust build with a dependency window (opt-in: real network)</h2>
+<p><strong>This recipe makes real requests</strong>, from a guest through the stack's proxy, with no credential of any kind: a few
+to the public crate registry (<code>index.crates.io</code>, <code>static.crates.io</code>), to fetch one tiny crate. It is not part of
+<code>run_all.py</code>, and without <code>--real-network</code> it prints why and exits 3.</p>
+<p><strong>What it shows.</strong> A sandbox the size of a real build (2 vCPUs, 4 GB, a 24 GB disk) starts on <code>deny-all</code>. The agent
+opens the profile <code>deps-rust</code>, an allowlist of the registry's two hosts, with <code>PUT /v1/sandboxes/&lt;name&gt;/profile</code>; the
+guest runs <code>cargo fetch</code>; the agent cuts the sandbox back to <code>deny-all</code>; the build and the program run offline.
+The program is built and run after the cut. What the recipe does not show, because its one crate has no build
+script: <code>cargo fetch</code> only downloads, so a dependency's build script would first run in the build, after the cut too.</p>
+<p><strong>Start the stack:</strong> a stack of its own (stop the other first, or use another directory), with a profile and bigger
+sandboxes:</p>
+<pre tabindex="0"><code class="language-sh"><span class="hl-var">SB_HOLD_PROFILES</span><span class="hl-punct">=</span>deps-rust <span class="hl-var">SB_HOLD_PROFILE_OPEN_SECS</span><span class="hl-punct">=</span><span class="hl-number">1800</span> <span class="hl-var">SB_HOLD_MEM_MB_MAX</span><span class="hl-punct">=</span><span class="hl-number">4096</span> <span class="hl-var">SB_HOLD_DISK_MB_MAX</span><span class="hl-punct">=</span><span class="hl-number">24576</span> <span class="hl-var">SB_HOLD</span><span class="hl-punct">=</span><span class="hl-number">1</span> scripts/kvm_proof.sh
+</code></pre>
+<p>then <code>python3 scripts/recipes/06_rust_build_in_a_window.py --dir "$SB_HOLD_DIR" --real-network</code>. On a stack without
+these switches the recipe prints which are missing and exits 3. <code>SB_HOLD_PROFILE_OPEN_SECS</code> (301 to 86400; 900
+without it) is how long a sandbox may stay on a <code>deps-*</code> profile; the recipe needs seconds, a real project's fetch
+may need the longer window. The two sizes are ceilings for the agent <code>dev</code>; a create still asks for what it wants.</p>
+<!-- script: 06_rust_build_in_a_window.py -->
+<pre tabindex="0"><code class="language-python"><span class="hl-comment">#!/usr/bin/env python3</span>
+<span class="hl-string">"""Recipe 6 (opt-in): a Rust build in a guest, with the network open only while the dependencies are fetched.
+
+THIS ONE MAKES REAL REQUESTS, from the guest through the stack's proxy, with no credential of any kind: a few to the
+public crate registry (index.crates.io, static.crates.io), to fetch one tiny crate. run_all.py never runs it, and it
+does nothing without --real-network.
+
+A sandbox starts on `deny-all`. The agent opens the profile `deps-rust` (an allowlist of the registry's two hosts),
+the guest runs `cargo fetch`, the agent cuts the sandbox back to `deny-all`, and the build runs offline: what is
+compiled and run has no network.
+    python3 scripts/recipes/06_rust_build_in_a_window.py --dir "$SB_HOLD_DIR" --real-network
+Needs the stack started with SB_HOLD_PROFILES=deps-rust SB_HOLD_MEM_MB_MAX=4096 SB_HOLD_DISK_MB_MAX=24576 (see the
+page); without them the recipe says so and skips.
+"""</span>
+<span class="hl-keyword">import</span> json
+<span class="hl-keyword">from</span> rlib <span class="hl-keyword">import</span> expect<span class="hl-punct">,</span> failed<span class="hl-punct">,</span> open_stack<span class="hl-punct">,</span> request<span class="hl-punct">,</span> say<span class="hl-punct">,</span> skip
+
+stack <span class="hl-punct">=</span> open_stack<span class="hl-punct">(</span><span class="hl-punct">)</span>
+status <span class="hl-punct">=</span> stack<span class="hl-punct">.</span>status<span class="hl-punct">(</span><span class="hl-punct">)</span>
+caps <span class="hl-punct">=</span> status<span class="hl-punct">[</span><span class="hl-string">"caps"</span><span class="hl-punct">]</span>
+<span class="hl-keyword">if</span> <span class="hl-string">"deps-rust"</span> <span class="hl-keyword">not</span> <span class="hl-keyword">in</span> status<span class="hl-punct">[</span><span class="hl-string">"profiles"</span><span class="hl-punct">]</span> <span class="hl-keyword">or</span> caps<span class="hl-punct">[</span><span class="hl-string">"mem_mb_max"</span><span class="hl-punct">]</span> <span class="hl-punct">&lt;</span> <span class="hl-number">4096</span> <span class="hl-keyword">or</span> caps<span class="hl-punct">[</span><span class="hl-string">"disk_mb_max"</span><span class="hl-punct">]</span> <span class="hl-punct">&lt;</span> <span class="hl-number">24576</span><span class="hl-punct">:</span>
+    skip<span class="hl-punct">(</span><span class="hl-string">"this stack has no profile `deps-rust`, or only small sandboxes: start it with SB_HOLD_PROFILES=deps-rust SB_HOLD_MEM_MB_MAX=4096 SB_HOLD_DISK_MB_MAX=24576 (docs/recipes.md, recipe 6)"</span><span class="hl-punct">)</span>
+<span class="hl-keyword">if</span> <span class="hl-keyword">not</span> stack<span class="hl-punct">.</span>real_network<span class="hl-punct">:</span>
+    skip<span class="hl-punct">(</span><span class="hl-string">"this recipe makes real requests to the public crate registry: to run it, add --real-network"</span><span class="hl-punct">)</span>
+
+REGISTRY <span class="hl-punct">=</span> <span class="hl-string">"curl -sS -m 20 -o /dev/null -I https://index.crates.io/config.json"</span>
+TINY <span class="hl-punct">=</span> <span class="hl-string">"cd /work/sandbox/tiny &amp;&amp; "</span>
+NO <span class="hl-punct">=</span> <span class="hl-string">"response 403"</span>                                           <span class="hl-comment"># the proxy's answer to a CONNECT for a host off the list, as curl reports it</span>
+
+
+<span class="hl-keyword">def</span> profile<span class="hl-punct">(</span>sb<span class="hl-punct">,</span> name<span class="hl-punct">)</span><span class="hl-punct">:</span>                                        <span class="hl-comment"># the agent moves the sandbox between its profiles</span>
+    st<span class="hl-punct">,</span> _<span class="hl-punct">,</span> out <span class="hl-punct">=</span> request<span class="hl-punct">(</span>stack<span class="hl-punct">.</span>api_sock<span class="hl-punct">,</span> <span class="hl-string">"PUT"</span><span class="hl-punct">,</span> <span class="hl-string">f"/v1/sandboxes/{sb.name}/profile"</span><span class="hl-punct">,</span> <span class="hl-punct">{</span><span class="hl-string">"profile"</span><span class="hl-punct">:</span> name<span class="hl-punct">}</span><span class="hl-punct">)</span>
+    <span class="hl-keyword">return</span> st<span class="hl-punct">,</span> json<span class="hl-punct">.</span>loads<span class="hl-punct">(</span>out <span class="hl-keyword">or</span> <span class="hl-string">b"{}"</span><span class="hl-punct">)</span><span class="hl-punct">.</span>get<span class="hl-punct">(</span><span class="hl-string">"profile"</span><span class="hl-punct">)</span>
+
+
+<span class="hl-comment"># The size of a real build (2 vCPUs, 4 GB, a 24 GB disk), and no grant at all: this sandbox needs no capability.</span>
+<span class="hl-keyword">with</span> stack<span class="hl-punct">.</span>sandbox<span class="hl-punct">(</span>task<span class="hl-punct">=</span><span class="hl-string">"recipe-build"</span><span class="hl-punct">,</span> vcpus<span class="hl-punct">=</span><span class="hl-number">2</span><span class="hl-punct">,</span> mem_mb<span class="hl-punct">=</span><span class="hl-number">4096</span><span class="hl-punct">,</span> disk_mb<span class="hl-punct">=</span><span class="hl-number">24576</span><span class="hl-punct">,</span> timeout_ms<span class="hl-punct">=</span><span class="hl-number">900000</span><span class="hl-punct">)</span> <span class="hl-keyword">as</span> sb<span class="hl-punct">:</span>
+    code<span class="hl-punct">,</span> _<span class="hl-punct">,</span> err <span class="hl-punct">=</span> sb<span class="hl-punct">.</span>run<span class="hl-punct">(</span><span class="hl-string">"""cd /work/sandbox &amp;&amp; cargo new -q tiny &amp;&amp; cd tiny &amp;&amp; echo 'itoa = "=1.0.1"' &gt;&gt; Cargo.toml &amp;&amp;
+        echo 'fn main() { println!("built offline: {}", itoa::Buffer::new().format(6 * 7)); }' &gt; src/main.rs"""</span><span class="hl-punct">)</span>
+    expect<span class="hl-punct">(</span>code <span class="hl-punct">==</span> <span class="hl-number">0</span><span class="hl-punct">,</span> <span class="hl-string">"a new project with one dependency, the crate itoa"</span><span class="hl-punct">,</span> err<span class="hl-punct">[</span><span class="hl-punct">-</span><span class="hl-number">200</span><span class="hl-punct">:</span><span class="hl-punct">]</span><span class="hl-punct">)</span>
+    code<span class="hl-punct">,</span> _<span class="hl-punct">,</span> err <span class="hl-punct">=</span> sb<span class="hl-punct">.</span>run<span class="hl-punct">(</span>REGISTRY<span class="hl-punct">)</span>
+    expect<span class="hl-punct">(</span>failed<span class="hl-punct">(</span>code<span class="hl-punct">)</span> <span class="hl-keyword">and</span> NO <span class="hl-keyword">in</span> err<span class="hl-punct">,</span> <span class="hl-string">"on deny-all the registry is out of reach"</span><span class="hl-punct">,</span> <span class="hl-string">f"exit {code}: {err[-200:]}"</span><span class="hl-punct">)</span>
+    say<span class="hl-punct">(</span><span class="hl-string">"  "</span> <span class="hl-punct">+</span> <span class="hl-punct">(</span>err<span class="hl-punct">.</span>strip<span class="hl-punct">(</span><span class="hl-punct">)</span><span class="hl-punct">.</span>splitlines<span class="hl-punct">(</span><span class="hl-punct">)</span> <span class="hl-keyword">or</span> <span class="hl-punct">[</span><span class="hl-string">""</span><span class="hl-punct">]</span><span class="hl-punct">)</span><span class="hl-punct">[</span><span class="hl-punct">-</span><span class="hl-number">1</span><span class="hl-punct">]</span><span class="hl-punct">)</span>
+
+    st<span class="hl-punct">,</span> now <span class="hl-punct">=</span> profile<span class="hl-punct">(</span>sb<span class="hl-punct">,</span> <span class="hl-string">"deps-rust"</span><span class="hl-punct">)</span>                                     <span class="hl-comment"># the window opens: PUT profile</span>
+    expect<span class="hl-punct">(</span>st <span class="hl-punct">==</span> <span class="hl-number">200</span> <span class="hl-keyword">and</span> now <span class="hl-punct">==</span> <span class="hl-string">"deps-rust"</span><span class="hl-punct">,</span> <span class="hl-string">"the agent opens the window: profile deps-rust"</span><span class="hl-punct">,</span> <span class="hl-string">f"{st} {now}"</span><span class="hl-punct">)</span>
+    code<span class="hl-punct">,</span> _<span class="hl-punct">,</span> err <span class="hl-punct">=</span> sb<span class="hl-punct">.</span>run<span class="hl-punct">(</span>TINY <span class="hl-punct">+</span> <span class="hl-string">"cargo fetch"</span><span class="hl-punct">,</span> <span class="hl-number">150000</span><span class="hl-punct">)</span>
+    expect<span class="hl-punct">(</span>code <span class="hl-punct">==</span> <span class="hl-number">0</span><span class="hl-punct">,</span> <span class="hl-string">"cargo fetch gets the dependency from the registry, through the proxy"</span><span class="hl-punct">,</span> err<span class="hl-punct">[</span><span class="hl-punct">-</span><span class="hl-number">300</span><span class="hl-punct">:</span><span class="hl-punct">]</span><span class="hl-punct">)</span>
+    code<span class="hl-punct">,</span> _<span class="hl-punct">,</span> err <span class="hl-punct">=</span> sb<span class="hl-punct">.</span>run<span class="hl-punct">(</span><span class="hl-string">"curl -sS -m 20 -o /dev/null https://example.org"</span><span class="hl-punct">)</span>
+    expect<span class="hl-punct">(</span>failed<span class="hl-punct">(</span>code<span class="hl-punct">)</span> <span class="hl-keyword">and</span> NO <span class="hl-keyword">in</span> err<span class="hl-punct">,</span> <span class="hl-string">"on deps-rust any other host is still refused (the proxy holds the list)"</span><span class="hl-punct">,</span> <span class="hl-string">f"exit {code}: {err[-200:]}"</span><span class="hl-punct">)</span>
+    say<span class="hl-punct">(</span><span class="hl-string">"  "</span> <span class="hl-punct">+</span> <span class="hl-punct">(</span>err<span class="hl-punct">.</span>strip<span class="hl-punct">(</span><span class="hl-punct">)</span><span class="hl-punct">.</span>splitlines<span class="hl-punct">(</span><span class="hl-punct">)</span> <span class="hl-keyword">or</span> <span class="hl-punct">[</span><span class="hl-string">""</span><span class="hl-punct">]</span><span class="hl-punct">)</span><span class="hl-punct">[</span><span class="hl-punct">-</span><span class="hl-number">1</span><span class="hl-punct">]</span><span class="hl-punct">)</span>
+
+    st<span class="hl-punct">,</span> now <span class="hl-punct">=</span> profile<span class="hl-punct">(</span>sb<span class="hl-punct">,</span> <span class="hl-string">"deny-all"</span><span class="hl-punct">)</span>                                      <span class="hl-comment"># and closes, before anything fetched is run</span>
+    expect<span class="hl-punct">(</span>st <span class="hl-punct">==</span> <span class="hl-number">200</span> <span class="hl-keyword">and</span> now <span class="hl-punct">==</span> <span class="hl-string">"deny-all"</span><span class="hl-punct">,</span> <span class="hl-string">"the agent cuts the sandbox back to deny-all"</span><span class="hl-punct">,</span> <span class="hl-string">f"{st} {now}"</span><span class="hl-punct">)</span>
+    code<span class="hl-punct">,</span> _<span class="hl-punct">,</span> err <span class="hl-punct">=</span> sb<span class="hl-punct">.</span>run<span class="hl-punct">(</span>REGISTRY<span class="hl-punct">)</span>
+    expect<span class="hl-punct">(</span>failed<span class="hl-punct">(</span>code<span class="hl-punct">)</span> <span class="hl-keyword">and</span> NO <span class="hl-keyword">in</span> err<span class="hl-punct">,</span> <span class="hl-string">"the registry is out of reach again"</span><span class="hl-punct">,</span> <span class="hl-string">f"exit {code}: {err[-200:]}"</span><span class="hl-punct">)</span>
+    code<span class="hl-punct">,</span> out<span class="hl-punct">,</span> err <span class="hl-punct">=</span> sb<span class="hl-punct">.</span>run<span class="hl-punct">(</span>TINY <span class="hl-punct">+</span> <span class="hl-string">"cargo build --offline &amp;&amp; ./target/debug/tiny"</span><span class="hl-punct">,</span> <span class="hl-number">300000</span><span class="hl-punct">)</span>
+    expect<span class="hl-punct">(</span>code <span class="hl-punct">==</span> <span class="hl-number">0</span> <span class="hl-keyword">and</span> <span class="hl-string">"built offline: 42"</span> <span class="hl-keyword">in</span> out<span class="hl-punct">,</span> <span class="hl-string">"cargo build --offline, and the program runs"</span><span class="hl-punct">,</span> err<span class="hl-punct">[</span><span class="hl-punct">-</span><span class="hl-number">300</span><span class="hl-punct">:</span><span class="hl-punct">]</span><span class="hl-punct">)</span>
+    say<span class="hl-punct">(</span><span class="hl-string">"  "</span> <span class="hl-punct">+</span> out<span class="hl-punct">.</span>strip<span class="hl-punct">(</span><span class="hl-punct">)</span><span class="hl-punct">.</span>splitlines<span class="hl-punct">(</span><span class="hl-punct">)</span><span class="hl-punct">[</span><span class="hl-punct">-</span><span class="hl-number">1</span><span class="hl-punct">]</span><span class="hl-punct">)</span>
+
+    say<span class="hl-punct">(</span><span class="hl-string">"\nwhat is refused, and by whom (the broker):"</span><span class="hl-punct">)</span>
+    over <span class="hl-punct">=</span> <span class="hl-punct">{</span><span class="hl-string">"task"</span><span class="hl-punct">:</span> <span class="hl-string">"recipe-too-big"</span><span class="hl-punct">,</span> <span class="hl-string">"profile"</span><span class="hl-punct">:</span> <span class="hl-string">"deny-all"</span><span class="hl-punct">,</span> <span class="hl-string">"mem_mb"</span><span class="hl-punct">:</span> caps<span class="hl-punct">[</span><span class="hl-string">"mem_mb_max"</span><span class="hl-punct">]</span> <span class="hl-punct">+</span> <span class="hl-number">1</span><span class="hl-punct">}</span>
+    st<span class="hl-punct">,</span> h<span class="hl-punct">,</span> out <span class="hl-punct">=</span> request<span class="hl-punct">(</span>stack<span class="hl-punct">.</span>api_sock<span class="hl-punct">,</span> <span class="hl-string">"POST"</span><span class="hl-punct">,</span> <span class="hl-string">"/v1/sandboxes"</span><span class="hl-punct">,</span> over<span class="hl-punct">)</span>
+    <span class="hl-keyword">if</span> st <span class="hl-punct">==</span> <span class="hl-number">201</span><span class="hl-punct">:</span>
+        request<span class="hl-punct">(</span>stack<span class="hl-punct">.</span>api_sock<span class="hl-punct">,</span> <span class="hl-string">"DELETE"</span><span class="hl-punct">,</span> <span class="hl-string">"/v1/sandboxes/"</span> <span class="hl-punct">+</span> json<span class="hl-punct">.</span>loads<span class="hl-punct">(</span>out<span class="hl-punct">)</span><span class="hl-punct">[</span><span class="hl-string">"name"</span><span class="hl-punct">]</span><span class="hl-punct">)</span>
+    expect<span class="hl-punct">(</span>st <span class="hl-punct">==</span> <span class="hl-number">403</span> <span class="hl-keyword">and</span> <span class="hl-string">b"broker_quota"</span> <span class="hl-keyword">in</span> out<span class="hl-punct">,</span> <span class="hl-string">f"a create that asks for more memory than the agent's ceiling ({caps['mem_mb_max']} MB)"</span><span class="hl-punct">,</span> <span class="hl-string">f"{st}"</span><span class="hl-punct">)</span>
+    say<span class="hl-punct">(</span><span class="hl-string">f"  {st} {out.decode()[:200]}"</span><span class="hl-punct">)</span>
+</code></pre>
+<p><strong>What you see.</strong> The registry is out of reach, then <code>cargo fetch</code> succeeds, then the registry is out of reach again
+and <code>cargo build --offline</code> still builds; the program prints <code>built offline: 42</code>.</p>
+<p><strong>What is refused, and by whom.</strong> The registry on <code>deny-all</code>, and any other host on <code>deps-rust</code>, by the guest's
+proxy: the guest has no network device, and the proxy holds the profile's list (curl reports a failed <code>CONNECT</code>,
+403). A create that asks for more memory than the agent's ceiling, by the broker: <code>403 broker_quota</code>, never
+clamped. A window that is left open, by the broker's sweep: it cuts the sandbox back to <code>deny-all</code> at its next pass
+(every 120 s) once the window's time is up, counted from when the sandbox left <code>deny-all</code>, whatever is running, with
+a <code>warning</code> notice five minutes before and a <code>done</code> (<code>cut_network</code>) after (<a href="spec.html">SPEC.md</a>, <em>Notices</em>); the
+recipe closes its own window and does not wait for that.</p>
+<p><strong>Limits.</strong> An allowlist is not a closed network: while the window is open, anything in the sandbox that can reach
+an allowed host could carry the workspace out to it, so open it for the fetch and for nothing else. A client cannot
+renew a window, only cut it and open it again. Two guests may run at once, so the stack writes the runner a memory
+budget for two of the ceiling, and a disk is a sparse file that grows as the guest writes: the real limit is the
+disk under the stack. The registry's hosts are a closed set of the held stack's (<code>SB_HOLD_PROFILES</code> takes names, not hosts); a
+deployment lists its own in the broker's config.</p>
+<h2 id="7-a-host-program-reaches-a-service-inside-the-sandbox">7. A host program reaches a service inside the sandbox</h2>
+<p><strong>What it shows.</strong> A service that runs inside the guest, started by a command with <code>detach: true</code> and listening on
+the guest's own loopback: <code>python3 -m http.server</code> on <code>127.0.0.1:8080</code>, serving a file under <code>/work</code>. Nothing outside
+the guest can reach that port, and the guest's network is <code>deny-all</code>. A program on the host reaches it through the
+broker: <code>POST /v1/sandboxes/&lt;name&gt;/stream?port=8080</code> with <code>Connection: upgrade</code> and <code>Upgrade: sb-stream</code> on the
+agent's socket answers <code>101</code>, and from there the connection is raw bytes in both ways, one connection to the service.
+The recipe writes a plain HTTP/1.0 request to it, ends its half, and reads the answer with a bound on the bytes.
+Then a second service, on another port, that reads until EOF and answers with the count of bytes it read: the recipe
+sends N bytes, ends its half, and expects N back, which shows that the client's half-close reached the service (the
+broker sends the guest a finish). Then <a href="https://github.com/storkme/hostside/blob/main/scripts/sb_forward.py">scripts/sb_forward.py</a> listens on a socket of its
+own and opens a stream per connection, so an ordinary client (curl, a browser, a database client) uses the service
+without knowing the broker is there: two requests over its Unix socket, and the half-close check once more over its
+TCP one (port 0: the system's pick, which its log says). It waits for the services to listen with a check command in
+the guest (bash's <code>/dev/tcp</code>), not with a stream: a stream to a port nothing listens on is the 502 shown below.</p>
+<p><strong>Start the stack:</strong> as above.</p>
+<!-- script: 07_reach_a_service_in_a_guest.py -->
+<pre tabindex="0"><code class="language-python"><span class="hl-comment">#!/usr/bin/env python3</span>
+<span class="hl-string">"""Recipe 7: a host program reaches a service that runs inside a sandbox, which may be hostile.
+
+The service is `python3 -m http.server` on the guest's own loopback (127.0.0.1:8080), started detached by a command,
+serving a file under /work. The host reaches it through the broker: POST /v1/sandboxes/&lt;name&gt;/stream?port=8080 with
+`Connection: upgrade` and `Upgrade: sb-stream` on the agent's socket answers 101, and from there the connection is raw
+bytes both ways, one connection to the service. The recipe writes a plain HTTP/1.0 GET to it and reads the answer with
+a bound on the bytes (a stream is not byte-capped), then puts scripts/sb_forward.py in front of the same service for an
+ordinary client. A second service, on another port, reads until EOF and answers with the count of bytes it read: the
+client's half-close has to travel (the broker sends the guest a finish), so the recipe sends N bytes, ends its half,
+and expects N back, directly and through the forwarder. The sandbox is on deny-all, the default profile, with no
+grants: the service has the sandbox's network, which is none.
+    python3 scripts/recipes/07_reach_a_service_in_a_guest.py --dir "$SB_HOLD_DIR"
+"""</span>
+<span class="hl-keyword">import</span> json
+<span class="hl-keyword">import</span> os
+<span class="hl-keyword">import</span> re
+<span class="hl-keyword">import</span> socket
+<span class="hl-keyword">import</span> stat
+<span class="hl-keyword">import</span> subprocess
+<span class="hl-keyword">import</span> sys
+<span class="hl-keyword">import</span> tempfile
+<span class="hl-keyword">import</span> time
+<span class="hl-keyword">from</span> rlib <span class="hl-keyword">import</span> Unix<span class="hl-punct">,</span> expect<span class="hl-punct">,</span> open_stack<span class="hl-punct">,</span> request<span class="hl-punct">,</span> say
+
+stack <span class="hl-punct">=</span> open_stack<span class="hl-punct">(</span><span class="hl-punct">)</span>
+PORT<span class="hl-punct">,</span> TEXT<span class="hl-punct">,</span> LIMIT <span class="hl-punct">=</span> <span class="hl-number">8080</span><span class="hl-punct">,</span> <span class="hl-string">"hello from inside the sandbox\n"</span><span class="hl-punct">,</span> <span class="hl-number">65536</span>   <span class="hl-comment"># LIMIT: the most this client reads of a service it does not trust</span>
+FORWARDER <span class="hl-punct">=</span> os<span class="hl-punct">.</span>path<span class="hl-punct">.</span>join<span class="hl-punct">(</span>os<span class="hl-punct">.</span>path<span class="hl-punct">.</span>dirname<span class="hl-punct">(</span>os<span class="hl-punct">.</span>path<span class="hl-punct">.</span>abspath<span class="hl-punct">(</span>__file__<span class="hl-punct">)</span><span class="hl-punct">)</span><span class="hl-punct">,</span> <span class="hl-string">".."</span><span class="hl-punct">,</span> <span class="hl-string">"sb_forward.py"</span><span class="hl-punct">)</span>
+UPGRADE <span class="hl-punct">=</span> <span class="hl-punct">{</span><span class="hl-string">"Connection"</span><span class="hl-punct">:</span> <span class="hl-string">"upgrade"</span><span class="hl-punct">,</span> <span class="hl-string">"Upgrade"</span><span class="hl-punct">:</span> <span class="hl-string">"sb-stream"</span><span class="hl-punct">}</span>
+N <span class="hl-punct">=</span> <span class="hl-number">256</span> <span class="hl-punct">*</span> <span class="hl-number">256</span>                                                          <span class="hl-comment"># the half-close check's bytes: 64 KiB, every value 256 times</span>
+PAYLOAD <span class="hl-punct">=</span> bytes<span class="hl-punct">(</span>range<span class="hl-punct">(</span><span class="hl-number">256</span><span class="hl-punct">)</span><span class="hl-punct">)</span> <span class="hl-punct">*</span> <span class="hl-number">256</span>
+COUNTER <span class="hl-punct">=</span> <span class="hl-string">"""\
+import socket, sys
+s = socket.socket()
+s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen(8)
+while True:
+    c, _ = s.accept()
+    n = 0
+    while True:                       # until the client ends its half: EOF
+        data = c.recv(65536)
+        if not data:
+            break
+        n += len(data)
+    try:
+        c.sendall(str(n).encode())    # the count of bytes read: it answers only once it saw the end
+    except OSError:
+        pass                          # a probe that connected and went away
+    c.close()
+"""</span>
+
+
+<span class="hl-keyword">def</span> open_stream<span class="hl-punct">(</span>sb<span class="hl-punct">,</span> query<span class="hl-punct">)</span><span class="hl-punct">:</span>
+    <span class="hl-string">"""POST /v1/sandboxes/&lt;name&gt;/stream?&lt;query&gt; on the agent's socket, as raw bytes (an upgrade is not for http.client):
+    (the socket, the status, what came after the head)."""</span>
+    s <span class="hl-punct">=</span> socket<span class="hl-punct">.</span>socket<span class="hl-punct">(</span>socket<span class="hl-punct">.</span>AF_UNIX<span class="hl-punct">,</span> socket<span class="hl-punct">.</span>SOCK_STREAM<span class="hl-punct">)</span>
+    s<span class="hl-punct">.</span>settimeout<span class="hl-punct">(</span><span class="hl-number">30</span><span class="hl-punct">)</span>
+    s<span class="hl-punct">.</span>connect<span class="hl-punct">(</span>stack<span class="hl-punct">.</span>api_sock<span class="hl-punct">)</span>
+    s<span class="hl-punct">.</span>sendall<span class="hl-punct">(</span><span class="hl-string">f"POST /v1/sandboxes/{sb.name}/stream?{query} HTTP/1.1\r\nHost: broker\r\n"</span>
+              <span class="hl-string">"Connection: upgrade\r\nUpgrade: sb-stream\r\nContent-Length: 0\r\n\r\n"</span><span class="hl-punct">.</span>encode<span class="hl-punct">(</span><span class="hl-punct">)</span><span class="hl-punct">)</span>
+    head <span class="hl-punct">=</span> <span class="hl-string">b""</span>
+    <span class="hl-keyword">while</span> <span class="hl-string">b"\r\n\r\n"</span> <span class="hl-keyword">not</span> <span class="hl-keyword">in</span> head<span class="hl-punct">:</span>                                  <span class="hl-comment"># the head's end, wherever it is in what came</span>
+        chunk <span class="hl-punct">=</span> s<span class="hl-punct">.</span>recv<span class="hl-punct">(</span><span class="hl-number">4096</span><span class="hl-punct">)</span>
+        <span class="hl-keyword">if</span> <span class="hl-keyword">not</span> chunk<span class="hl-punct">:</span>
+            <span class="hl-keyword">break</span>
+        head <span class="hl-punct">+=</span> chunk
+    lines<span class="hl-punct">,</span> _<span class="hl-punct">,</span> rest <span class="hl-punct">=</span> head<span class="hl-punct">.</span>partition<span class="hl-punct">(</span><span class="hl-string">b"\r\n\r\n"</span><span class="hl-punct">)</span>
+    <span class="hl-keyword">return</span> s<span class="hl-punct">,</span> <span class="hl-punct">(</span>int<span class="hl-punct">(</span>lines<span class="hl-punct">.</span>split<span class="hl-punct">(</span><span class="hl-string">b"\r\n"</span><span class="hl-punct">,</span> <span class="hl-number">1</span><span class="hl-punct">)</span><span class="hl-punct">[</span><span class="hl-number">0</span><span class="hl-punct">]</span><span class="hl-punct">.</span>split<span class="hl-punct">(</span><span class="hl-string">b" "</span><span class="hl-punct">)</span><span class="hl-punct">[</span><span class="hl-number">1</span><span class="hl-punct">]</span><span class="hl-punct">)</span> <span class="hl-keyword">if</span> lines<span class="hl-punct">.</span>startswith<span class="hl-punct">(</span><span class="hl-string">b"HTTP/1.1 "</span><span class="hl-punct">)</span> <span class="hl-keyword">else</span> <span class="hl-number">0</span><span class="hl-punct">)</span><span class="hl-punct">,</span> rest
+
+
+<span class="hl-keyword">def</span> counted<span class="hl-punct">(</span>sock<span class="hl-punct">,</span> payload<span class="hl-punct">,</span> first<span class="hl-punct">=</span><span class="hl-string">b""</span><span class="hl-punct">)</span><span class="hl-punct">:</span>
+    <span class="hl-string">"""N bytes, the client's half-close, then the answer read to its end. The counting service answers only once it saw
+    EOF, so the count is the proof that the finish travelled; a lost one shows as a wait that timed out."""</span>
+    sock<span class="hl-punct">.</span>settimeout<span class="hl-punct">(</span><span class="hl-number">30</span><span class="hl-punct">)</span>
+    sock<span class="hl-punct">.</span>sendall<span class="hl-punct">(</span>payload<span class="hl-punct">)</span>
+    sock<span class="hl-punct">.</span>shutdown<span class="hl-punct">(</span>socket<span class="hl-punct">.</span>SHUT_WR<span class="hl-punct">)</span>                 <span class="hl-comment"># the client ends its half: the broker sends the guest a finish</span>
+    answer <span class="hl-punct">=</span> first
+    <span class="hl-keyword">try</span><span class="hl-punct">:</span>
+        <span class="hl-keyword">while</span> len<span class="hl-punct">(</span>answer<span class="hl-punct">)</span> <span class="hl-punct">&lt;</span> LIMIT<span class="hl-punct">:</span>
+            chunk <span class="hl-punct">=</span> sock<span class="hl-punct">.</span>recv<span class="hl-punct">(</span>min<span class="hl-punct">(</span><span class="hl-number">4096</span><span class="hl-punct">,</span> LIMIT <span class="hl-punct">-</span> len<span class="hl-punct">(</span>answer<span class="hl-punct">)</span><span class="hl-punct">)</span><span class="hl-punct">)</span>
+            <span class="hl-keyword">if</span> <span class="hl-keyword">not</span> chunk<span class="hl-punct">:</span>
+                <span class="hl-keyword">break</span>
+            answer <span class="hl-punct">+=</span> chunk
+    <span class="hl-keyword">except</span> OSError <span class="hl-keyword">as</span> e<span class="hl-punct">:</span>                          <span class="hl-comment"># the service is still reading: the end never came</span>
+        answer <span class="hl-punct">+=</span> <span class="hl-string">f"&lt;{e}&gt;"</span><span class="hl-punct">.</span>encode<span class="hl-punct">(</span><span class="hl-punct">)</span>
+    sock<span class="hl-punct">.</span>close<span class="hl-punct">(</span><span class="hl-punct">)</span>
+    <span class="hl-keyword">return</span> answer
+
+
+<span class="hl-keyword">def</span> refused<span class="hl-punct">(</span>sb<span class="hl-punct">,</span> query<span class="hl-punct">)</span><span class="hl-punct">:</span>
+    <span class="hl-string">"""A stream asked for, as http.client sees the broker's refusal: (status, the error's code, the error's JSON)."""</span>
+    st<span class="hl-punct">,</span> _<span class="hl-punct">,</span> out <span class="hl-punct">=</span> request<span class="hl-punct">(</span>stack<span class="hl-punct">.</span>api_sock<span class="hl-punct">,</span> <span class="hl-string">"POST"</span><span class="hl-punct">,</span> <span class="hl-string">f"/v1/sandboxes/{sb.name}/stream?{query}"</span><span class="hl-punct">,</span> headers<span class="hl-punct">=</span>UPGRADE<span class="hl-punct">)</span>
+    <span class="hl-keyword">return</span> st<span class="hl-punct">,</span> json<span class="hl-punct">.</span>loads<span class="hl-punct">(</span>out<span class="hl-punct">)</span><span class="hl-punct">.</span>get<span class="hl-punct">(</span><span class="hl-string">"error"</span><span class="hl-punct">,</span> <span class="hl-punct">{</span><span class="hl-punct">}</span><span class="hl-punct">)</span><span class="hl-punct">.</span>get<span class="hl-punct">(</span><span class="hl-string">"code"</span><span class="hl-punct">)</span><span class="hl-punct">,</span> out<span class="hl-punct">.</span>decode<span class="hl-punct">(</span><span class="hl-punct">)</span><span class="hl-punct">[</span><span class="hl-punct">:</span><span class="hl-number">160</span><span class="hl-punct">]</span>
+
+
+<span class="hl-keyword">def</span> settled<span class="hl-punct">(</span>path<span class="hl-punct">,</span> n<span class="hl-punct">)</span><span class="hl-punct">:</span>
+    <span class="hl-string">"""The forwarder's log once it says n streams opened and n closed (it logs the end once the broker closed the stream)."""</span>
+    <span class="hl-keyword">for</span> _ <span class="hl-keyword">in</span> range<span class="hl-punct">(</span><span class="hl-number">50</span><span class="hl-punct">)</span><span class="hl-punct">:</span>
+        text <span class="hl-punct">=</span> open<span class="hl-punct">(</span>path<span class="hl-punct">)</span><span class="hl-punct">.</span>read<span class="hl-punct">(</span><span class="hl-punct">)</span>
+        <span class="hl-keyword">if</span> text<span class="hl-punct">.</span>count<span class="hl-punct">(</span><span class="hl-string">": opened"</span><span class="hl-punct">)</span> <span class="hl-punct">==</span> text<span class="hl-punct">.</span>count<span class="hl-punct">(</span><span class="hl-string">": closed"</span><span class="hl-punct">)</span> <span class="hl-punct">==</span> n<span class="hl-punct">:</span>
+            <span class="hl-keyword">break</span>
+        time<span class="hl-punct">.</span>sleep<span class="hl-punct">(</span><span class="hl-number">0.1</span><span class="hl-punct">)</span>
+    <span class="hl-keyword">return</span> text
+
+
+<span class="hl-keyword">def</span> stop<span class="hl-punct">(</span>p<span class="hl-punct">)</span><span class="hl-punct">:</span>
+    <span class="hl-string">"""SIGTERM: the forwarder's handler exits, so its finally runs and its socket file goes."""</span>
+    p<span class="hl-punct">.</span>terminate<span class="hl-punct">(</span><span class="hl-punct">)</span>
+    <span class="hl-keyword">try</span><span class="hl-punct">:</span>
+        p<span class="hl-punct">.</span>wait<span class="hl-punct">(</span>timeout<span class="hl-punct">=</span><span class="hl-number">10</span><span class="hl-punct">)</span>
+    <span class="hl-keyword">except</span> subprocess<span class="hl-punct">.</span>TimeoutExpired<span class="hl-punct">:</span>
+        p<span class="hl-punct">.</span>kill<span class="hl-punct">(</span><span class="hl-punct">)</span>
+        p<span class="hl-punct">.</span>wait<span class="hl-punct">(</span><span class="hl-punct">)</span>
+
+
+<span class="hl-keyword">with</span> stack<span class="hl-punct">.</span>sandbox<span class="hl-punct">(</span>task<span class="hl-punct">=</span><span class="hl-string">"recipe-service"</span><span class="hl-punct">)</span> <span class="hl-keyword">as</span> sb<span class="hl-punct">:</span>                 <span class="hl-comment"># deny-all, the default profile, and no grants: the service has neither</span>
+    <span class="hl-keyword">try</span><span class="hl-punct">:</span>
+        code<span class="hl-punct">,</span> _<span class="hl-punct">,</span> err <span class="hl-punct">=</span> sb<span class="hl-punct">.</span>run<span class="hl-punct">(</span><span class="hl-string">f"mkdir -p /work/www &amp;&amp; echo '{TEXT.strip()}' &gt; /work/www/index.html"</span><span class="hl-punct">)</span>
+        expect<span class="hl-punct">(</span>code <span class="hl-punct">==</span> <span class="hl-number">0</span><span class="hl-punct">,</span> <span class="hl-string">"a file goes under /work, for the service to serve"</span><span class="hl-punct">,</span> err<span class="hl-punct">[</span><span class="hl-punct">-</span><span class="hl-number">200</span><span class="hl-punct">:</span><span class="hl-punct">]</span><span class="hl-punct">)</span>
+        service <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"python3"</span><span class="hl-punct">,</span> <span class="hl-string">"-m"</span><span class="hl-punct">,</span> <span class="hl-string">"http.server"</span><span class="hl-punct">,</span> str<span class="hl-punct">(</span>PORT<span class="hl-punct">)</span><span class="hl-punct">,</span> <span class="hl-string">"--bind"</span><span class="hl-punct">,</span> <span class="hl-string">"127.0.0.1"</span><span class="hl-punct">,</span> <span class="hl-string">"--directory"</span><span class="hl-punct">,</span> <span class="hl-string">"/work/www"</span><span class="hl-punct">]</span>
+        st<span class="hl-punct">,</span> _<span class="hl-punct">,</span> out <span class="hl-punct">=</span> request<span class="hl-punct">(</span>stack<span class="hl-punct">.</span>api_sock<span class="hl-punct">,</span> <span class="hl-string">"POST"</span><span class="hl-punct">,</span> <span class="hl-string">f"/v1/sandboxes/{sb.name}/commands"</span><span class="hl-punct">,</span>
+                             <span class="hl-punct">{</span><span class="hl-string">"command"</span><span class="hl-punct">:</span> service<span class="hl-punct">[</span><span class="hl-number">0</span><span class="hl-punct">]</span><span class="hl-punct">,</span> <span class="hl-string">"args"</span><span class="hl-punct">:</span> service<span class="hl-punct">[</span><span class="hl-number">1</span><span class="hl-punct">:</span><span class="hl-punct">]</span><span class="hl-punct">,</span> <span class="hl-string">"detach"</span><span class="hl-punct">:</span> <span class="hl-keyword">True</span><span class="hl-punct">,</span> <span class="hl-string">"timeout_ms"</span><span class="hl-punct">:</span> <span class="hl-number">600000</span><span class="hl-punct">}</span><span class="hl-punct">)</span>
+        expect<span class="hl-punct">(</span>st <span class="hl-punct">==</span> <span class="hl-number">200</span><span class="hl-punct">,</span> <span class="hl-string">"the service starts detached, on the guest's loopback: "</span> <span class="hl-punct">+</span> <span class="hl-string">" "</span><span class="hl-punct">.</span>join<span class="hl-punct">(</span>service<span class="hl-punct">)</span><span class="hl-punct">,</span> <span class="hl-string">f"{st} {out[:200]!r}"</span><span class="hl-punct">)</span>
+        <span class="hl-comment"># Wait until it listens with a check command in the guest (bash's /dev/tcp), not with a stream: a stream to a</span>
+        <span class="hl-comment"># port nothing listens on is a 502, which is for the refusals below.</span>
+        code<span class="hl-punct">,</span> _<span class="hl-punct">,</span> err <span class="hl-punct">=</span> sb<span class="hl-punct">.</span>run<span class="hl-punct">(</span><span class="hl-string">f"for i in $(seq 1 100); do (exec 3&lt;&gt;/dev/tcp/127.0.0.1/{PORT}) 2&gt;/dev/null &amp;&amp; exit 0; sleep 0.1; done; exit 1"</span><span class="hl-punct">)</span>
+        expect<span class="hl-punct">(</span>code <span class="hl-punct">==</span> <span class="hl-number">0</span><span class="hl-punct">,</span> <span class="hl-string">"it listens on 127.0.0.1 (a check command in the guest polls it)"</span><span class="hl-punct">,</span> err<span class="hl-punct">[</span><span class="hl-punct">-</span><span class="hl-number">200</span><span class="hl-punct">:</span><span class="hl-punct">]</span><span class="hl-punct">)</span>
+
+        s<span class="hl-punct">,</span> status<span class="hl-punct">,</span> got <span class="hl-punct">=</span> open_stream<span class="hl-punct">(</span>sb<span class="hl-punct">,</span> <span class="hl-string">f"port={PORT}"</span><span class="hl-punct">)</span>
+        expect<span class="hl-punct">(</span>status <span class="hl-punct">==</span> <span class="hl-number">101</span><span class="hl-punct">,</span> <span class="hl-string">f"POST /stream?port={PORT} with Connection: upgrade, Upgrade: sb-stream: 101"</span><span class="hl-punct">,</span> <span class="hl-string">f"HTTP {status} {got[:200]!r}"</span><span class="hl-punct">)</span>
+        s<span class="hl-punct">.</span>sendall<span class="hl-punct">(</span><span class="hl-string">b"GET /index.html HTTP/1.0\r\n\r\n"</span><span class="hl-punct">)</span>
+        s<span class="hl-punct">.</span>shutdown<span class="hl-punct">(</span>socket<span class="hl-punct">.</span>SHUT_WR<span class="hl-punct">)</span>                                <span class="hl-comment"># the client ends its half: the broker sends the guest a finish</span>
+        <span class="hl-keyword">while</span> len<span class="hl-punct">(</span>got<span class="hl-punct">)</span> <span class="hl-punct">&lt;</span> LIMIT<span class="hl-punct">:</span>
+            chunk <span class="hl-punct">=</span> s<span class="hl-punct">.</span>recv<span class="hl-punct">(</span>min<span class="hl-punct">(</span><span class="hl-number">4096</span><span class="hl-punct">,</span> LIMIT <span class="hl-punct">-</span> len<span class="hl-punct">(</span>got<span class="hl-punct">)</span><span class="hl-punct">)</span><span class="hl-punct">)</span>
+            <span class="hl-keyword">if</span> <span class="hl-keyword">not</span> chunk<span class="hl-punct">:</span>
+                <span class="hl-keyword">break</span>
+            got <span class="hl-punct">+=</span> chunk
+        s<span class="hl-punct">.</span>close<span class="hl-punct">(</span><span class="hl-punct">)</span>
+        head<span class="hl-punct">,</span> _<span class="hl-punct">,</span> body <span class="hl-punct">=</span> got<span class="hl-punct">.</span>partition<span class="hl-punct">(</span><span class="hl-string">b"\r\n\r\n"</span><span class="hl-punct">)</span>
+        expect<span class="hl-punct">(</span>head<span class="hl-punct">.</span>startswith<span class="hl-punct">(</span><span class="hl-string">b"HTTP/1.0 200 OK"</span><span class="hl-punct">)</span> <span class="hl-keyword">and</span> body <span class="hl-punct">==</span> TEXT<span class="hl-punct">.</span>encode<span class="hl-punct">(</span><span class="hl-punct">)</span><span class="hl-punct">,</span> <span class="hl-string">"a plain HTTP/1.0 GET over the stream: the service's status line, then the file"</span><span class="hl-punct">,</span> <span class="hl-string">f"{got[:300]!r}"</span><span class="hl-punct">)</span>
+        say<span class="hl-punct">(</span><span class="hl-string">f"  {head.decode('latin1').splitlines()[0]}, {len(body)} bytes, read to its end and no further than {LIMIT}"</span><span class="hl-punct">)</span>
+
+        <span class="hl-comment"># A second service, on another port, that reads until EOF and then answers with the count: only the client's</span>
+        <span class="hl-comment"># half-close can end its read, so the count coming back is the proof that the finish reached it.</span>
+        code<span class="hl-punct">,</span> _<span class="hl-punct">,</span> err <span class="hl-punct">=</span> sb<span class="hl-punct">.</span>run<span class="hl-punct">(</span><span class="hl-string">"cat &gt; /work/counter.py &lt;&lt;'EOF'\n"</span> <span class="hl-punct">+</span> COUNTER <span class="hl-punct">+</span> <span class="hl-string">"EOF"</span><span class="hl-punct">)</span>
+        expect<span class="hl-punct">(</span>code <span class="hl-punct">==</span> <span class="hl-number">0</span><span class="hl-punct">,</span> <span class="hl-string">"the counting service's file goes under /work"</span><span class="hl-punct">,</span> err<span class="hl-punct">[</span><span class="hl-punct">-</span><span class="hl-number">200</span><span class="hl-punct">:</span><span class="hl-punct">]</span><span class="hl-punct">)</span>
+        counter <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"python3"</span><span class="hl-punct">,</span> <span class="hl-string">"/work/counter.py"</span><span class="hl-punct">,</span> str<span class="hl-punct">(</span>PORT <span class="hl-punct">+</span> <span class="hl-number">1</span><span class="hl-punct">)</span><span class="hl-punct">]</span>
+        st<span class="hl-punct">,</span> _<span class="hl-punct">,</span> out <span class="hl-punct">=</span> request<span class="hl-punct">(</span>stack<span class="hl-punct">.</span>api_sock<span class="hl-punct">,</span> <span class="hl-string">"POST"</span><span class="hl-punct">,</span> <span class="hl-string">f"/v1/sandboxes/{sb.name}/commands"</span><span class="hl-punct">,</span>
+                             <span class="hl-punct">{</span><span class="hl-string">"command"</span><span class="hl-punct">:</span> counter<span class="hl-punct">[</span><span class="hl-number">0</span><span class="hl-punct">]</span><span class="hl-punct">,</span> <span class="hl-string">"args"</span><span class="hl-punct">:</span> counter<span class="hl-punct">[</span><span class="hl-number">1</span><span class="hl-punct">:</span><span class="hl-punct">]</span><span class="hl-punct">,</span> <span class="hl-string">"detach"</span><span class="hl-punct">:</span> <span class="hl-keyword">True</span><span class="hl-punct">,</span> <span class="hl-string">"timeout_ms"</span><span class="hl-punct">:</span> <span class="hl-number">600000</span><span class="hl-punct">}</span><span class="hl-punct">)</span>
+        expect<span class="hl-punct">(</span>st <span class="hl-punct">==</span> <span class="hl-number">200</span><span class="hl-punct">,</span> <span class="hl-string">"it starts detached, on another port of the guest's loopback: "</span> <span class="hl-punct">+</span> <span class="hl-string">" "</span><span class="hl-punct">.</span>join<span class="hl-punct">(</span>counter<span class="hl-punct">)</span><span class="hl-punct">,</span> <span class="hl-string">f"{st} {out[:200]!r}"</span><span class="hl-punct">)</span>
+        code<span class="hl-punct">,</span> _<span class="hl-punct">,</span> err <span class="hl-punct">=</span> sb<span class="hl-punct">.</span>run<span class="hl-punct">(</span><span class="hl-string">f"for i in $(seq 1 100); do (exec 3&lt;&gt;/dev/tcp/127.0.0.1/{PORT + 1}) 2&gt;/dev/null &amp;&amp; exit 0; sleep 0.1; done; exit 1"</span><span class="hl-punct">)</span>
+        expect<span class="hl-punct">(</span>code <span class="hl-punct">==</span> <span class="hl-number">0</span><span class="hl-punct">,</span> <span class="hl-string">"it listens (the probe connects and goes away; the service survives that)"</span><span class="hl-punct">,</span> err<span class="hl-punct">[</span><span class="hl-punct">-</span><span class="hl-number">200</span><span class="hl-punct">:</span><span class="hl-punct">]</span><span class="hl-punct">)</span>
+
+        s<span class="hl-punct">,</span> status<span class="hl-punct">,</span> got <span class="hl-punct">=</span> open_stream<span class="hl-punct">(</span>sb<span class="hl-punct">,</span> <span class="hl-string">f"port={PORT + 1}"</span><span class="hl-punct">)</span>
+        expect<span class="hl-punct">(</span>status <span class="hl-punct">==</span> <span class="hl-number">101</span><span class="hl-punct">,</span> <span class="hl-string">f"POST /stream?port={PORT + 1}: 101"</span><span class="hl-punct">,</span> <span class="hl-string">f"HTTP {status} {got[:200]!r}"</span><span class="hl-punct">)</span>
+        answer <span class="hl-punct">=</span> counted<span class="hl-punct">(</span>s<span class="hl-punct">,</span> PAYLOAD<span class="hl-punct">,</span> got<span class="hl-punct">)</span>
+        expect<span class="hl-punct">(</span>answer <span class="hl-punct">==</span> str<span class="hl-punct">(</span>N<span class="hl-punct">)</span><span class="hl-punct">.</span>encode<span class="hl-punct">(</span><span class="hl-punct">)</span><span class="hl-punct">,</span> <span class="hl-string">f"the client's half-close travels: {N} bytes, then the end, and the service answers {N}"</span><span class="hl-punct">,</span> answer<span class="hl-punct">[</span><span class="hl-punct">:</span><span class="hl-number">100</span><span class="hl-punct">]</span><span class="hl-punct">)</span>
+        say<span class="hl-punct">(</span><span class="hl-string">f"  {N} bytes, the client's half-close, {answer.decode('latin1')} back"</span><span class="hl-punct">)</span>
+
+        say<span class="hl-punct">(</span><span class="hl-string">"\nwhat is refused, and by whom:"</span><span class="hl-punct">)</span>
+        st<span class="hl-punct">,</span> code<span class="hl-punct">,</span> out <span class="hl-punct">=</span> refused<span class="hl-punct">(</span>sb<span class="hl-punct">,</span> <span class="hl-string">"port=1080"</span><span class="hl-punct">)</span>
+        expect<span class="hl-punct">(</span>st <span class="hl-punct">==</span> <span class="hl-number">403</span> <span class="hl-keyword">and</span> code <span class="hl-punct">==</span> <span class="hl-string">"broker_refused"</span><span class="hl-punct">,</span> <span class="hl-string">"the broker: port 1080, the bridge every guest tool reaches its proxy through, is reserved"</span><span class="hl-punct">,</span> <span class="hl-string">f"{st} {out}"</span><span class="hl-punct">)</span>
+        say<span class="hl-punct">(</span><span class="hl-string">f"  {st} {out}"</span><span class="hl-punct">)</span>
+        st<span class="hl-punct">,</span> code<span class="hl-punct">,</span> out <span class="hl-punct">=</span> refused<span class="hl-punct">(</span>sb<span class="hl-punct">,</span> <span class="hl-string">f"port={PORT + 2}"</span><span class="hl-punct">)</span>
+        expect<span class="hl-punct">(</span>st <span class="hl-punct">==</span> <span class="hl-number">502</span> <span class="hl-keyword">and</span> code <span class="hl-punct">==</span> <span class="hl-string">"broker_upstream"</span><span class="hl-punct">,</span> <span class="hl-string">f"the guest's agent: port {PORT + 2}, where nothing listens (it could not connect)"</span><span class="hl-punct">,</span> <span class="hl-string">f"{st} {out}"</span><span class="hl-punct">)</span>
+        say<span class="hl-punct">(</span><span class="hl-string">f"  {st} {out}"</span><span class="hl-punct">)</span>
+        st<span class="hl-punct">,</span> code<span class="hl-punct">,</span> out <span class="hl-punct">=</span> refused<span class="hl-punct">(</span>sb<span class="hl-punct">,</span> <span class="hl-string">"unix=/tmp/none.sock"</span><span class="hl-punct">)</span>
+        expect<span class="hl-punct">(</span>st <span class="hl-punct">==</span> <span class="hl-number">403</span> <span class="hl-keyword">and</span> code <span class="hl-punct">==</span> <span class="hl-string">"broker_refused"</span><span class="hl-punct">,</span> <span class="hl-string">"the broker: a Unix socket outside /run/ and /work/"</span><span class="hl-punct">,</span> <span class="hl-string">f"{st} {out}"</span><span class="hl-punct">)</span>
+        say<span class="hl-punct">(</span><span class="hl-string">f"  {st} {out}"</span><span class="hl-punct">)</span>
+
+        say<span class="hl-punct">(</span><span class="hl-string">"\nthrough scripts/sb_forward.py, as an ordinary client (http.client over its Unix socket; a socket over its TCP one):"</span><span class="hl-punct">)</span>
+        <span class="hl-keyword">with</span> tempfile<span class="hl-punct">.</span>TemporaryDirectory<span class="hl-punct">(</span><span class="hl-punct">)</span> <span class="hl-keyword">as</span> tmp<span class="hl-punct">:</span>
+            listen<span class="hl-punct">,</span> log<span class="hl-punct">,</span> tcp_log <span class="hl-punct">=</span> os<span class="hl-punct">.</span>path<span class="hl-punct">.</span>join<span class="hl-punct">(</span>tmp<span class="hl-punct">,</span> <span class="hl-string">"forward.sock"</span><span class="hl-punct">)</span><span class="hl-punct">,</span> os<span class="hl-punct">.</span>path<span class="hl-punct">.</span>join<span class="hl-punct">(</span>tmp<span class="hl-punct">,</span> <span class="hl-string">"forwarder.log"</span><span class="hl-punct">)</span><span class="hl-punct">,</span> os<span class="hl-punct">.</span>path<span class="hl-punct">.</span>join<span class="hl-punct">(</span>tmp<span class="hl-punct">,</span> <span class="hl-string">"forwarder-tcp.log"</span><span class="hl-punct">)</span>
+            fwd <span class="hl-punct">=</span> <span class="hl-punct">[</span>sys<span class="hl-punct">.</span>executable<span class="hl-punct">,</span> FORWARDER<span class="hl-punct">,</span> <span class="hl-string">"--sock"</span><span class="hl-punct">,</span> stack<span class="hl-punct">.</span>api_sock<span class="hl-punct">,</span> <span class="hl-string">"--sandbox"</span><span class="hl-punct">,</span> sb<span class="hl-punct">.</span>name<span class="hl-punct">]</span>
+            <span class="hl-keyword">for</span> where<span class="hl-punct">,</span> why <span class="hl-keyword">in</span> <span class="hl-punct">(</span><span class="hl-punct">(</span><span class="hl-string">"0.0.0.0:0"</span><span class="hl-punct">,</span> <span class="hl-string">"a loopback address only"</span><span class="hl-punct">)</span><span class="hl-punct">,</span> <span class="hl-punct">(</span><span class="hl-string">"127.0.0.1:70000"</span><span class="hl-punct">,</span> <span class="hl-string">"a port 0..65535"</span><span class="hl-punct">)</span><span class="hl-punct">)</span><span class="hl-punct">:</span>
+                r <span class="hl-punct">=</span> subprocess<span class="hl-punct">.</span>run<span class="hl-punct">(</span>fwd <span class="hl-punct">+</span> <span class="hl-punct">[</span><span class="hl-string">"--port"</span><span class="hl-punct">,</span> str<span class="hl-punct">(</span>PORT<span class="hl-punct">)</span><span class="hl-punct">,</span> <span class="hl-string">"--listen-tcp"</span><span class="hl-punct">,</span> where<span class="hl-punct">]</span><span class="hl-punct">,</span> capture_output<span class="hl-punct">=</span><span class="hl-keyword">True</span><span class="hl-punct">,</span> text<span class="hl-punct">=</span><span class="hl-keyword">True</span><span class="hl-punct">)</span>
+                expect<span class="hl-punct">(</span>r<span class="hl-punct">.</span>returncode <span class="hl-punct">!=</span> <span class="hl-number">0</span> <span class="hl-keyword">and</span> why <span class="hl-keyword">in</span> r<span class="hl-punct">.</span>stderr<span class="hl-punct">,</span> <span class="hl-string">f"the forwarder itself refuses to listen on {where}"</span><span class="hl-punct">,</span> r<span class="hl-punct">.</span>stderr<span class="hl-punct">.</span>strip<span class="hl-punct">(</span><span class="hl-punct">)</span><span class="hl-punct">[</span><span class="hl-punct">-</span><span class="hl-number">200</span><span class="hl-punct">:</span><span class="hl-punct">]</span><span class="hl-punct">)</span>
+            <span class="hl-keyword">with</span> open<span class="hl-punct">(</span>log<span class="hl-punct">,</span> <span class="hl-string">"w"</span><span class="hl-punct">)</span> <span class="hl-keyword">as</span> out<span class="hl-punct">:</span>
+                p <span class="hl-punct">=</span> subprocess<span class="hl-punct">.</span>Popen<span class="hl-punct">(</span>fwd <span class="hl-punct">+</span> <span class="hl-punct">[</span><span class="hl-string">"--port"</span><span class="hl-punct">,</span> str<span class="hl-punct">(</span>PORT<span class="hl-punct">)</span><span class="hl-punct">,</span> <span class="hl-string">"--listen-unix"</span><span class="hl-punct">,</span> listen<span class="hl-punct">]</span><span class="hl-punct">,</span> stdout<span class="hl-punct">=</span>out<span class="hl-punct">,</span> stderr<span class="hl-punct">=</span>subprocess<span class="hl-punct">.</span>STDOUT<span class="hl-punct">)</span>
+            <span class="hl-comment"># The second listens on TCP, port 0: the system picks the port, and the forwarder's log says which. localhost,</span>
+            <span class="hl-comment"># in any case, is 127.0.0.1.</span>
+            <span class="hl-keyword">with</span> open<span class="hl-punct">(</span>tcp_log<span class="hl-punct">,</span> <span class="hl-string">"w"</span><span class="hl-punct">)</span> <span class="hl-keyword">as</span> out<span class="hl-punct">:</span>
+                q <span class="hl-punct">=</span> subprocess<span class="hl-punct">.</span>Popen<span class="hl-punct">(</span>fwd <span class="hl-punct">+</span> <span class="hl-punct">[</span><span class="hl-string">"--port"</span><span class="hl-punct">,</span> str<span class="hl-punct">(</span>PORT <span class="hl-punct">+</span> <span class="hl-number">1</span><span class="hl-punct">)</span><span class="hl-punct">,</span> <span class="hl-string">"--listen-tcp"</span><span class="hl-punct">,</span> <span class="hl-string">"LOCALHOST:0"</span><span class="hl-punct">]</span><span class="hl-punct">,</span> stdout<span class="hl-punct">=</span>out<span class="hl-punct">,</span> stderr<span class="hl-punct">=</span>subprocess<span class="hl-punct">.</span>STDOUT<span class="hl-punct">)</span>
+            <span class="hl-keyword">try</span><span class="hl-punct">:</span>
+                <span class="hl-keyword">for</span> _ <span class="hl-keyword">in</span> range<span class="hl-punct">(</span><span class="hl-number">100</span><span class="hl-punct">)</span><span class="hl-punct">:</span>                              <span class="hl-comment"># each says where it listens once it listens</span>
+                    text<span class="hl-punct">,</span> text_unix <span class="hl-punct">=</span> open<span class="hl-punct">(</span>tcp_log<span class="hl-punct">)</span><span class="hl-punct">.</span>read<span class="hl-punct">(</span><span class="hl-punct">)</span><span class="hl-punct">,</span> open<span class="hl-punct">(</span>log<span class="hl-punct">)</span><span class="hl-punct">.</span>read<span class="hl-punct">(</span><span class="hl-punct">)</span>
+                    m <span class="hl-punct">=</span> re<span class="hl-punct">.</span>search<span class="hl-punct">(</span><span class="hl-string">r"^sb_forward\.py: 127\.0\.0\.1:(\d+) -&gt; "</span><span class="hl-punct">,</span> text<span class="hl-punct">,</span> re<span class="hl-punct">.</span>M<span class="hl-punct">)</span>
+                    <span class="hl-keyword">if</span> <span class="hl-punct">(</span>m <span class="hl-keyword">and</span> <span class="hl-string">f"{listen} -&gt; "</span> <span class="hl-keyword">in</span> text_unix<span class="hl-punct">)</span> <span class="hl-keyword">or</span> p<span class="hl-punct">.</span>poll<span class="hl-punct">(</span><span class="hl-punct">)</span> <span class="hl-keyword">is</span> <span class="hl-keyword">not</span> <span class="hl-keyword">None</span> <span class="hl-keyword">or</span> q<span class="hl-punct">.</span>poll<span class="hl-punct">(</span><span class="hl-punct">)</span> <span class="hl-keyword">is</span> <span class="hl-keyword">not</span> <span class="hl-keyword">None</span><span class="hl-punct">:</span>
+                        <span class="hl-keyword">break</span>
+                    time<span class="hl-punct">.</span>sleep<span class="hl-punct">(</span><span class="hl-number">0.1</span><span class="hl-punct">)</span>
+                <span class="hl-keyword">try</span><span class="hl-punct">:</span>
+                    mode <span class="hl-punct">=</span> stat<span class="hl-punct">.</span>S_IMODE<span class="hl-punct">(</span>os<span class="hl-punct">.</span>stat<span class="hl-punct">(</span>listen<span class="hl-punct">)</span><span class="hl-punct">.</span>st_mode<span class="hl-punct">)</span>
+                <span class="hl-keyword">except</span> OSError<span class="hl-punct">:</span>
+                    mode <span class="hl-punct">=</span> <span class="hl-keyword">None</span>
+                expect<span class="hl-punct">(</span>p<span class="hl-punct">.</span>poll<span class="hl-punct">(</span><span class="hl-punct">)</span> <span class="hl-keyword">is</span> <span class="hl-keyword">None</span> <span class="hl-keyword">and</span> mode <span class="hl-punct">==</span> <span class="hl-number">0o600</span><span class="hl-punct">,</span> <span class="hl-string">"the forwarder listens on a socket of its own (0600, in a temp dir)"</span><span class="hl-punct">,</span> open<span class="hl-punct">(</span>log<span class="hl-punct">)</span><span class="hl-punct">.</span>read<span class="hl-punct">(</span><span class="hl-punct">)</span><span class="hl-punct">[</span><span class="hl-punct">-</span><span class="hl-number">300</span><span class="hl-punct">:</span><span class="hl-punct">]</span><span class="hl-punct">)</span>
+                expect<span class="hl-punct">(</span>q<span class="hl-punct">.</span>poll<span class="hl-punct">(</span><span class="hl-punct">)</span> <span class="hl-keyword">is</span> <span class="hl-keyword">None</span> <span class="hl-keyword">and</span> m <span class="hl-keyword">is</span> <span class="hl-keyword">not</span> <span class="hl-keyword">None</span><span class="hl-punct">,</span> <span class="hl-string">"and another on TCP, LOCALHOST:0 (127.0.0.1, and a port the system picked, which its log says)"</span><span class="hl-punct">,</span> text<span class="hl-punct">[</span><span class="hl-punct">-</span><span class="hl-number">300</span><span class="hl-punct">:</span><span class="hl-punct">]</span><span class="hl-punct">)</span>
+                <span class="hl-keyword">for</span> i <span class="hl-keyword">in</span> <span class="hl-punct">(</span><span class="hl-number">1</span><span class="hl-punct">,</span> <span class="hl-number">2</span><span class="hl-punct">)</span><span class="hl-punct">:</span>
+                    c <span class="hl-punct">=</span> Unix<span class="hl-punct">(</span>listen<span class="hl-punct">)</span>
+                    c<span class="hl-punct">.</span>request<span class="hl-punct">(</span><span class="hl-string">"GET"</span><span class="hl-punct">,</span> <span class="hl-string">"/index.html"</span><span class="hl-punct">)</span>
+                    r <span class="hl-punct">=</span> c<span class="hl-punct">.</span>getresponse<span class="hl-punct">(</span><span class="hl-punct">)</span>
+                    body <span class="hl-punct">=</span> r<span class="hl-punct">.</span>read<span class="hl-punct">(</span><span class="hl-punct">)</span>
+                    c<span class="hl-punct">.</span>close<span class="hl-punct">(</span><span class="hl-punct">)</span>
+                    expect<span class="hl-punct">(</span>r<span class="hl-punct">.</span>status <span class="hl-punct">==</span> <span class="hl-number">200</span> <span class="hl-keyword">and</span> body <span class="hl-punct">==</span> TEXT<span class="hl-punct">.</span>encode<span class="hl-punct">(</span><span class="hl-punct">)</span><span class="hl-punct">,</span> <span class="hl-string">f"request {i}: {r.status} {r.reason}, and the file"</span><span class="hl-punct">,</span> <span class="hl-string">f"{r.status} {body[:100]!r}"</span><span class="hl-punct">)</span>
+                c <span class="hl-punct">=</span> socket<span class="hl-punct">.</span>create_connection<span class="hl-punct">(</span><span class="hl-punct">(</span><span class="hl-string">"127.0.0.1"</span><span class="hl-punct">,</span> int<span class="hl-punct">(</span>m<span class="hl-punct">.</span>group<span class="hl-punct">(</span><span class="hl-number">1</span><span class="hl-punct">)</span><span class="hl-punct">)</span><span class="hl-punct">)</span><span class="hl-punct">,</span> timeout<span class="hl-punct">=</span><span class="hl-number">30</span><span class="hl-punct">)</span>
+                answer <span class="hl-punct">=</span> counted<span class="hl-punct">(</span>c<span class="hl-punct">,</span> PAYLOAD<span class="hl-punct">)</span>
+                expect<span class="hl-punct">(</span>answer <span class="hl-punct">==</span> str<span class="hl-punct">(</span>N<span class="hl-punct">)</span><span class="hl-punct">.</span>encode<span class="hl-punct">(</span><span class="hl-punct">)</span><span class="hl-punct">,</span> <span class="hl-string">f"through the forwarder, the client's half-close travels: {N} bytes, then the count back"</span><span class="hl-punct">,</span> answer<span class="hl-punct">[</span><span class="hl-punct">:</span><span class="hl-number">100</span><span class="hl-punct">]</span><span class="hl-punct">)</span>
+                text<span class="hl-punct">,</span> text_tcp <span class="hl-punct">=</span> settled<span class="hl-punct">(</span>log<span class="hl-punct">,</span> <span class="hl-number">2</span><span class="hl-punct">)</span><span class="hl-punct">,</span> settled<span class="hl-punct">(</span>tcp_log<span class="hl-punct">,</span> <span class="hl-number">1</span><span class="hl-punct">)</span>
+                expect<span class="hl-punct">(</span>text<span class="hl-punct">.</span>count<span class="hl-punct">(</span><span class="hl-string">": opened"</span><span class="hl-punct">)</span> <span class="hl-punct">==</span> <span class="hl-number">2</span> <span class="hl-punct">==</span> text<span class="hl-punct">.</span>count<span class="hl-punct">(</span><span class="hl-string">": closed"</span><span class="hl-punct">)</span> <span class="hl-keyword">and</span> text_tcp<span class="hl-punct">.</span>count<span class="hl-punct">(</span><span class="hl-string">": opened"</span><span class="hl-punct">)</span> <span class="hl-punct">==</span> <span class="hl-number">1</span> <span class="hl-punct">==</span> text_tcp<span class="hl-punct">.</span>count<span class="hl-punct">(</span><span class="hl-string">": closed"</span><span class="hl-punct">)</span><span class="hl-punct">,</span>
+                       <span class="hl-string">"each forwarder closed every stream it opened (2 and 1: its log says so, so the broker's slots are free)"</span><span class="hl-punct">,</span> <span class="hl-punct">(</span>text <span class="hl-punct">+</span> text_tcp<span class="hl-punct">)</span><span class="hl-punct">[</span><span class="hl-punct">-</span><span class="hl-number">300</span><span class="hl-punct">:</span><span class="hl-punct">]</span><span class="hl-punct">)</span>
+            <span class="hl-keyword">finally</span><span class="hl-punct">:</span>
+                stop<span class="hl-punct">(</span>p<span class="hl-punct">)</span>
+                stop<span class="hl-punct">(</span>q<span class="hl-punct">)</span>
+            expect<span class="hl-punct">(</span>p<span class="hl-punct">.</span>returncode <span class="hl-punct">==</span> <span class="hl-number">0</span> <span class="hl-keyword">and</span> q<span class="hl-punct">.</span>returncode <span class="hl-punct">==</span> <span class="hl-number">0</span> <span class="hl-keyword">and</span> <span class="hl-keyword">not</span> os<span class="hl-punct">.</span>path<span class="hl-punct">.</span>lexists<span class="hl-punct">(</span>listen<span class="hl-punct">)</span><span class="hl-punct">,</span> <span class="hl-string">"stopped by SIGTERM, both left cleanly, and the socket went with its forwarder"</span><span class="hl-punct">,</span> open<span class="hl-punct">(</span>log<span class="hl-punct">)</span><span class="hl-punct">.</span>read<span class="hl-punct">(</span><span class="hl-punct">)</span><span class="hl-punct">[</span><span class="hl-punct">-</span><span class="hl-number">300</span><span class="hl-punct">:</span><span class="hl-punct">]</span><span class="hl-punct">)</span>
+            say<span class="hl-punct">(</span><span class="hl-string">""</span><span class="hl-punct">.</span>join<span class="hl-punct">(</span><span class="hl-string">"  "</span> <span class="hl-punct">+</span> line <span class="hl-keyword">for</span> line <span class="hl-keyword">in</span> open<span class="hl-punct">(</span>log<span class="hl-punct">)</span><span class="hl-punct">.</span>readlines<span class="hl-punct">(</span><span class="hl-punct">)</span><span class="hl-punct">)</span><span class="hl-punct">)</span>
+            say<span class="hl-punct">(</span><span class="hl-string">""</span><span class="hl-punct">.</span>join<span class="hl-punct">(</span><span class="hl-string">"  "</span> <span class="hl-punct">+</span> line <span class="hl-keyword">for</span> line <span class="hl-keyword">in</span> open<span class="hl-punct">(</span>tcp_log<span class="hl-punct">)</span><span class="hl-punct">.</span>readlines<span class="hl-punct">(</span><span class="hl-punct">)</span><span class="hl-punct">)</span><span class="hl-punct">)</span>
+    <span class="hl-keyword">finally</span><span class="hl-punct">:</span>
+        st<span class="hl-punct">,</span> _<span class="hl-punct">,</span> _ <span class="hl-punct">=</span> request<span class="hl-punct">(</span>stack<span class="hl-punct">.</span>api_sock<span class="hl-punct">,</span> <span class="hl-string">"POST"</span><span class="hl-punct">,</span> <span class="hl-string">f"/v1/sandboxes/{sb.name}/stop"</span><span class="hl-punct">)</span>
+        say<span class="hl-punct">(</span><span class="hl-string">f"\nstopped ({st}); deleted as the block ends, whatever happened above"</span><span class="hl-punct">)</span>
+</code></pre>
+<p><strong>What you see.</strong> <code>101</code>, then the service's <code>HTTP/1.0 200 OK</code> and the file; <code>65536</code> back for 65536 bytes and the
+client's half-close; three refusals; then, through the forwarders, two requests, each a stream of its own, and the
+count once more over TCP; their logs show every stream opened and closed, and they leave cleanly on SIGTERM, the
+Unix one's socket gone with it (the forwarders are stopped before the sandbox).</p>
+<p><strong>What is refused, and by whom.</strong> The broker, before the guest is asked: port 1080, <code>403 broker_refused</code>, the bridge
+on the guest's loopback through which every guest tool reaches its proxy (port 2500, the agent's own vsock port, and
+the reserved directories <code>/run/sb</code> and <code>/work/.sb</code>, with anything under them: <code>/run/sb</code> is the agent's, holding
+<code>/run/sb/cap.sock</code>, the guest's end of every capability call; <code>/work/.sb</code> is the agent's too, root's <code>0700</code>, where
+uploads are staged, the overlay's upper lives and commands keep their logs); and a Unix socket outside <code>/run/</code> and
+<code>/work/</code>, <code>403 broker_refused</code>. The guest's agent: a port nothing listens on, which comes back <code>502 broker_upstream</code>
+(<code>could not connect to the guest target</code>: the agent's <code>io_error</code>, a failure of the guest, not a refusal). And the
+forwarder itself: a listener on anything but loopback, or on a port no TCP has.</p>
+<p><strong>Limits.</strong> A stream is opened by the host, and only by a caller of the agent's own socket: the guest cannot open
+one toward the host (its ways out are its proxy, by name, under its profile, and, where it has grants,
+<code>/run/sb/cap.sock</code>, the capability socket of <em>Capabilities</em>). A stream's target is in the guest, reached through the
+guest's agent alone: it is never a socket of the runner's or the capability gateway's (the broker does dial the
+runner's own API socket, <code>/run/sb-runner/api.sock</code>, for every create and call, a stream included; that is the road,
+not the target). Each stream is one connection to the service and holds one of the agent's <code>long_calls_max</code> slots
+while it is open, so a client closes what it opens. A stream is not byte-capped (<code>stream_byte_cap</code> is for command
+output and file reads), so a client of a service it does not trust bounds what it reads itself, as the recipe does.
+Bytes from the client touch <code>last_used</code>, at most once every 30 s; bytes from the guest do not, and an open stream is
+not a call in progress for the idle rule, so a stream to a service that is not itself a running command (a boot
+daemon's) does not keep its sandbox alive by its talk alone (the recipe's services are detached commands, which are
+running commands, and do). When the client ends its half, the broker sends the guest a finish and waits up to 30 s
+for the guest's half to finish, then resets and closes both. The service has the sandbox's network profile and
+grants, and nothing more: a hostile one reaches what <code>deny-all</code> allows, which is nothing, and whatever the agent
+uploaded, and may call the sandbox's grants (this sandbox has none).</p>
+<h2 id="to-come">To come</h2>
+<ul>
+<li>The real code host with a list of repositories (<code>SB_HOLD_GH_REPO</code> takes one, or up to four, separated by commas):
+no recipe yet. It cannot run on the stand-in, and every repository of the list is pushable under the prefix by any
+sandbox that holds <code>git.push</code>.</li>
+<li>A shared branch for several sessions: no recipe yet. The guest's git helper refuses an unforced non-fast-forward
+push (<a href="cap.html">cap.md</a>, <em>Git</em>), so a stale session is told <code>fetch first</code> or <code>non-fast-forward</code>; a recipe can show
+that, and must say that a forced push is not stopped by the gateway.</li>
+</ul>
+      <nav class="pager" aria-label="Adjacent pages">
+        <a class="prev" href="./capabilities.html"><span>Previous</span><strong>← Capabilities</strong></a>
+        <a class="next" href="./config-cookbook.html"><span>Next</span><strong>Config cookbook →</strong></a>
+      </nav>
+      <footer class="doc-foot">
+        Source: <a href="https://github.com/storkme/hostside/blob/main/docs/recipes.md">docs/recipes.md</a>
+      </footer>
+    </article>
+  </main>
+  <aside class="toc" aria-label="On this page">
+<h2>On this page</h2>
+<ul>
+<li class="toc-2"><a href="#before-you-start">Before you start</a></li>
+<li class="toc-2"><a href="#1-a-sandbox-publishes-a-branch">1. A sandbox publishes a branch</a></li>
+<li class="toc-2"><a href="#2-a-host-agent-uses-a-hosted-mcp-service-holding-no-credential">2. A host agent uses a hosted MCP service, holding no credential</a></li>
+<li class="toc-2"><a href="#3-an-agent-offers-its-own-tools-to-its-sandboxes">3. An agent offers its own tools to its sandboxes</a></li>
+<li class="toc-2"><a href="#4-a-model-cli-in-a-deny-all-guest">4. A model CLI in a deny-all guest</a></li>
+<li class="toc-2"><a href="#5-narrow-while-working-wider-to-publish">5. Narrow while working, wider to publish</a></li>
+<li class="toc-2"><a href="#6-a-rust-build-with-a-dependency-window-opt-in-real-network">6. A Rust build with a dependency window (opt-in: real network)</a></li>
+<li class="toc-2"><a href="#7-a-host-program-reaches-a-service-inside-the-sandbox">7. A host program reaches a service inside the sandbox</a></li>
+<li class="toc-2"><a href="#to-come">To come</a></li>
+</ul>
+</aside>
+</div>
+<script>
+(function () {
+  var btn = document.querySelector(".nav-toggle");
+  var nav = document.getElementById("site-nav");
+  if (btn && nav) {
+    btn.addEventListener("click", function () {
+      var open = nav.classList.toggle("open");
+      btn.setAttribute("aria-expanded", open ? "true" : "false");
+    });
+    document.addEventListener("keydown", function (e) {
+      if (e.key === "Escape" && nav.classList.contains("open")) {
+        nav.classList.remove("open");
+        btn.setAttribute("aria-expanded", "false");
+        btn.focus();
+      }
+    });
+  }
+  var tocLinks = [].slice.call(document.querySelectorAll(".toc a[href^='#']"));
+  if (!tocLinks.length) return;
+  var targets = tocLinks.map(function (a) {
+    return { link: a, el: document.getElementById(a.getAttribute("href").slice(1)) };
+  }).filter(function (t) { return t.el; });
+  if (!targets.length) return;
+  function mark(active) {
+    targets.forEach(function (t) {
+      var on = t === active;
+      t.link.classList.toggle("active", on);
+      if (on) t.link.setAttribute("aria-current", "location");
+      else t.link.removeAttribute("aria-current");
+    });
+  }
+  function pick() {
+    var top = 96;
+    var cur = targets[0];
+    for (var i = 0; i < targets.length; i++) {
+      if (targets[i].el.getBoundingClientRect().top <= top) cur = targets[i];
+      else break;
+    }
+    mark(cur);
+  }
+  var ticking = false;
+  addEventListener("scroll", function () {
+    if (ticking) return;
+    ticking = true;
+    requestAnimationFrame(function () { ticking = false; pick(); });
+  }, { passive: true });
+  pick();
+})();
+</script>
+</body>
+</html>

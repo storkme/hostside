@@ -3,6 +3,8 @@
 //! --check-config [PATH]` runs [`Config::check`] and starts nothing.
 
 use std::collections::BTreeMap;
+use std::fmt;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -28,6 +30,79 @@ pub const DEFAULT_LIMITS: Limits = Limits {
     console_keep_bytes: 1_048_576,
 };
 
+/// The default of `cap_front_sock` when `cap_service_uid` is set: the gateway's `[listen]
+/// front_sock` (deploy/sb-cap.toml).
+pub const DEFAULT_CAP_FRONT_SOCK: &str = "/run/sb-cap/front.sock";
+/// The default of `cap_register_sock` when `cap_service_uid` is set: the gateway's `[listen]
+/// register_sock`.
+pub const DEFAULT_CAP_REGISTER_SOCK: &str = "/run/sb-cap/register.sock";
+/// The default of `cap_front` when `cap_service_uid` is set: this file in the directory of the
+/// running `sb-runner` (`/opt/sb-runner/`, where deploy/ puts both).
+pub const CAP_FRONT_FILE: &str = "sb-cap-front";
+/// The default of `cap_uid_base` when `cap_service_uid` is set: where every example lays the
+/// fronts' range, past the guests' (900000) and the proxies' (910000) (deploy/runner.toml,
+/// docs/runner.md). A fixed number, not one counted from those two or from `slots`: the fronts'
+/// uids stay where they are when `slots` changes. It gets the checks a given one does
+/// ([`Config::check_filled`]).
+pub const DEFAULT_CAP_UID_BASE: u32 = 920_000;
+
+/// The default of `cap_front`: [`CAP_FRONT_FILE`] in the directory of the running `sb-runner`.
+fn default_cap_front() -> io::Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    let dir = exe.parent().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{} is not in a directory", exe.display())))?;
+    Ok(dir.join(CAP_FRONT_FILE))
+}
+
+/// A uid as the config gives it: a number, or a user's name (`"sb-cap"`). Either parses, and
+/// nothing is looked up until [`Uid::resolve`] (the check, which every load runs), so a file
+/// that names a user parses on any host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Uid {
+    Number(u32),
+    Name(String),
+}
+
+impl Uid {
+    /// The uid: the number, or the uid of the user named (`no user named …` when there is none).
+    pub fn resolve(&self) -> io::Result<u32> {
+        match self {
+            Uid::Number(n) => Ok(*n),
+            Uid::Name(name) => linux::resolve_uid(name),
+        }
+    }
+}
+
+impl fmt::Display for Uid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Uid::Number(n) => write!(f, "{n}"),
+            Uid::Name(name) => f.write_str(name),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Uid {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Uid;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a uid: a number or a user's name")
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Uid, E> {
+                u32::try_from(v).map(Uid::Number).map_err(|_| E::custom(format!("{v} is not a uid: below 0 or over u32")))
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Uid, E> {
+                u32::try_from(v).map(Uid::Number).map_err(|_| E::custom(format!("{v} is over u32")))
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Uid, E> {
+                Ok(Uid::Name(v.to_owned()))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -52,21 +127,27 @@ pub struct Config {
     /// Named read-only bundle images (`name = "/path/to/bundle.ext4"`), mounted at `/opt/bundle`.
     #[serde(default)]
     pub bundles: BTreeMap<String, PathBuf>,
-    /// Optional capability front binary (`sb-cap-front`). All five `cap_*` fields must be set together.
+    /// The capability front binary (`sb-cap-front`) when capabilities are on ([`Config::cap_service_uid`]):
+    /// given, else [`CAP_FRONT_FILE`] in the directory of the running `sb-runner`.
     #[serde(default)]
     pub cap_front: Option<PathBuf>,
-    /// Slot `n`'s `sb-cap-front` runs as uid and gid `cap_uid_base + n`.
+    /// Slot `n`'s `sb-cap-front` runs as uid and gid `cap_uid_base + n` when capabilities are on:
+    /// given, else [`DEFAULT_CAP_UID_BASE`].
     #[serde(default)]
     pub cap_uid_base: Option<u32>,
-    /// Host capability service front socket (`front.sock`), passed to `sb-cap-front --front`.
+    /// Host capability service front socket (`front.sock`), passed to `sb-cap-front --front`:
+    /// given, else [`DEFAULT_CAP_FRONT_SOCK`].
     #[serde(default)]
     pub cap_front_sock: Option<PathBuf>,
-    /// Host capability service registration socket (`register.sock`).
+    /// Host capability service registration socket (`register.sock`): given, else
+    /// [`DEFAULT_CAP_REGISTER_SOCK`].
     #[serde(default)]
     pub cap_register_sock: Option<PathBuf>,
-    /// Expected peer UID on `cap_register_sock` (`SO_PEERCRED`).
+    /// The gateway's uid on `cap_register_sock` (`SO_PEERCRED`): a number or a user's name.
+    /// Set alone it turns capabilities on; the other four `cap_*` keys are then optional
+    /// (their defaults are filled in at a load), and without it they are refused.
     #[serde(default)]
-    pub cap_service_uid: Option<u32>,
+    pub cap_service_uid: Option<Uid>,
     #[serde(default)]
     pub limits: Limits,
 }
@@ -201,19 +282,91 @@ impl Config {
         warnings
     }
 
-    /// Parses the file, then checks everything that can be checked without
-    /// starting: values, paths, the image and the state directory on one
-    /// filesystem, the uid the broker will come from, and the owners of the
-    /// files a guest's jail is built from. Every problem is a line; the
-    /// first is the error, the rest are said too.
+    /// Parses the file, gives the `cap_*` keys that have a default theirs when `cap_service_uid`
+    /// is set ([`Config::fill_cap_defaults`]), then checks everything that can be checked
+    /// without starting: values, paths, the image and the state directory on one filesystem,
+    /// the uids the broker and the gateway will come from, and the owners of the files a
+    /// guest's jail is built from. Every problem is a line; the first is the error, the rest
+    /// are said too.
     pub fn load_and_check(path: &Path) -> Result<(Config, Vec<String>), Vec<String>> {
         let text = std::fs::read_to_string(path).map_err(|e| vec![format!("{}: {e}", path.display())])?;
-        let cfg: Config = toml::from_str(&text).map_err(|e| vec![format!("{path:?}: {e}")])?;
-        let report = cfg.check()?;
+        let mut cfg: Config = toml::from_str(&text).map_err(|e| vec![format!("{path:?}: {e}")])?;
+        let defaulted = cfg.fill_cap_defaults();
+        let report = cfg.check_filled(&defaulted)?;
         Ok((cfg, report))
     }
 
+    /// The check, over a copy of this config whose capability defaults are filled in (as a load
+    /// does before it): what is in force is what is checked and said.
     pub fn check(&self) -> Result<Vec<String>, Vec<String>> {
+        let mut filled = self.clone();
+        let defaulted = filled.fill_cap_defaults();
+        filled.check_filled(&defaulted)
+    }
+
+    /// Gives the other four `cap_*` keys theirs by default when `cap_service_uid` is set and they
+    /// are not, and says which it filled (`--check-config` marks them `default`): `cap_uid_base`
+    /// to [`DEFAULT_CAP_UID_BASE`], the two sockets to the gateway's, and `cap_front` to
+    /// [`CAP_FRONT_FILE`] in the directory of the running `sb-runner`, which is not to be had
+    /// without that directory and is then left and refused by [`Config::check_filled`]. Nothing is
+    /// filled when capabilities are off.
+    fn fill_cap_defaults(&mut self) -> Vec<&'static str> {
+        let mut defaulted = Vec::new();
+        if self.cap_service_uid.is_none() {
+            return defaulted;
+        }
+        if self.cap_uid_base.is_none() {
+            self.cap_uid_base = Some(DEFAULT_CAP_UID_BASE);
+            defaulted.push("cap_uid_base");
+        }
+        if self.cap_front_sock.is_none() {
+            self.cap_front_sock = Some(PathBuf::from(DEFAULT_CAP_FRONT_SOCK));
+            defaulted.push("cap_front_sock");
+        }
+        if self.cap_register_sock.is_none() {
+            self.cap_register_sock = Some(PathBuf::from(DEFAULT_CAP_REGISTER_SOCK));
+            defaulted.push("cap_register_sock");
+        }
+        if self.cap_front.is_none() {
+            if let Ok(path) = default_cap_front() {
+                self.cap_front = Some(path);
+                defaulted.push("cap_front");
+            }
+        }
+        defaulted
+    }
+
+    /// The gateway's uid on `cap_register_sock`, resolved: what the check at the load found for
+    /// a name, a moment before a start (so this cannot fail past it). `None` when capabilities
+    /// are off.
+    pub fn gateway_uid(&self) -> Option<u32> {
+        self.cap_service_uid.as_ref().map(|uid| uid.resolve().expect("cap_service_uid: resolved by the check at the load"))
+    }
+
+    /// What `--check-config` says of capabilities: `off`, or `on` and each of the five `cap_*`
+    /// settings in force, marked `given` or `default`. `Err` names a user the host has not.
+    fn cap_report(&self, defaulted: &[&'static str]) -> Result<Vec<String>, String> {
+        let mark = |key: &'static str| if defaulted.contains(&key) { "default" } else { "given" };
+        let Some(uid) = &self.cap_service_uid else {
+            return Ok(vec!["capabilities: off".into()]);
+        };
+        let resolved = uid.resolve().map_err(|e| format!("cap_service_uid: {uid}: {e}"))?;
+        Ok(vec![
+            "capabilities: on".into(),
+            match uid {
+                Uid::Number(_) => format!("cap_service_uid: {uid} ({})", mark("cap_service_uid")),
+                Uid::Name(_) => format!("cap_service_uid: {uid} is uid {resolved} ({})", mark("cap_service_uid")),
+            },
+            format!("cap_front: {} ({})", self.cap_front.as_ref().expect("checked: given or by default").display(), mark("cap_front")),
+            format!("cap_uid_base: {} ({})", self.cap_uid_base.expect("checked: given or by default"), mark("cap_uid_base")),
+            format!("cap_front_sock: {} ({})", self.cap_front_sock.as_ref().expect("checked: given or by default").display(), mark("cap_front_sock")),
+            format!("cap_register_sock: {} ({})", self.cap_register_sock.as_ref().expect("checked: given or by default").display(), mark("cap_register_sock")),
+        ])
+    }
+
+    /// The check, over a config whose capability defaults are filled in (`defaulted` says which
+    /// were). [`Config::check`] and [`Config::load_and_check`] are the way in.
+    fn check_filled(&self, defaulted: &[&'static str]) -> Result<Vec<String>, Vec<String>> {
         let mut problems = Vec::new();
         let mut report = Vec::new();
         let lim = &self.limits;
@@ -230,40 +383,66 @@ impl Config {
         if a + n > u32::MAX as u64 || b + n > u32::MAX as u64 {
             problems.push("vm_uid_base or proxy_uid_base: the range of slots runs past u32".into());
         }
-        let cap_set = [
-            self.cap_front.is_some(),
-            self.cap_uid_base.is_some(),
-            self.cap_front_sock.is_some(),
-            self.cap_register_sock.is_some(),
-            self.cap_service_uid.is_some(),
-        ];
-        let cap_count = cap_set.iter().filter(|x| **x).count();
-        if cap_count != 0 && cap_count != 5 {
-            problems.push(
-                "cap_front, cap_uid_base, cap_front_sock, cap_register_sock, and cap_service_uid: all five must be set together or all omitted"
-                    .into(),
-            );
+        // Capabilities: `cap_service_uid` alone turns them on. The other four are then optional
+        // (their defaults are filled in before this, and the report marks them; a default
+        // `cap_uid_base` gets the checks below, and a failed one's line says it is the default);
+        // without it they are refused, whichever and however many are set.
+        let on = self.cap_service_uid.is_some();
+        let others: Vec<&str> = [
+            ("cap_front", self.cap_front.is_some()),
+            ("cap_uid_base", self.cap_uid_base.is_some()),
+            ("cap_front_sock", self.cap_front_sock.is_some()),
+            ("cap_register_sock", self.cap_register_sock.is_some()),
+        ]
+        .into_iter()
+        .filter(|(_, set)| *set)
+        .map(|(key, _)| key)
+        .collect();
+        if !on && !others.is_empty() {
+            let list = others.join(", ");
+            problems.push(format!(
+                "{list}: set without cap_service_uid, which alone turns capabilities on (the gateway's uid: a number or a user's name); set it too, or omit {list}"
+            ));
         }
-        if cap_count == 5 {
-            let cap_base = self.cap_uid_base.unwrap();
-            if cap_base == 0 {
-                problems.push("cap_uid_base: may not be 0 (root)".into());
+        if on {
+            if self.cap_front.is_none() {
+                let why = default_cap_front().err().map(|e| e.to_string()).unwrap_or_else(|| "not filled".into());
+                problems.push(format!(
+                    "cap_front: not set, and its default (`{CAP_FRONT_FILE}` in the directory of the running sb-runner) is not to be had: {why}"
+                ));
             }
-            let c = cap_base as u64;
-            if c + n > u32::MAX as u64 {
-                problems.push("cap_uid_base: the range of slots runs past u32".into());
-            }
-            if a.max(c) - a.min(c) < n {
-                problems.push("cap_uid_base and vm_uid_base: the two ranges of slots overlap".into());
-            }
-            if b.max(c) - b.min(c) < n {
-                problems.push("cap_uid_base and proxy_uid_base: the two ranges of slots overlap".into());
+            if let Some(cap_base) = self.cap_uid_base {
+                // The default gets the same checks; one it fails says so, and names the way out.
+                let by_default = defaulted.contains(&"cap_uid_base");
+                let said = |what: &str| {
+                    if by_default {
+                        format!("{what} ({DEFAULT_CAP_UID_BASE} is the default: set cap_uid_base to `slots` uids that overlap neither the guests' nor the proxies', and not 0)")
+                    } else {
+                        what.to_string()
+                    }
+                };
+                if cap_base == 0 {
+                    problems.push(said("cap_uid_base: may not be 0 (root)"));
+                }
+                let c = cap_base as u64;
+                if c + n > u32::MAX as u64 {
+                    problems.push(said("cap_uid_base: the range of slots runs past u32"));
+                }
+                if a.max(c) - a.min(c) < n {
+                    problems.push(said("cap_uid_base and vm_uid_base: the two ranges of slots overlap"));
+                }
+                if b.max(c) - b.min(c) < n {
+                    problems.push(said("cap_uid_base and proxy_uid_base: the two ranges of slots overlap"));
+                }
             }
             for (name, path) in [
-                ("cap_front", self.cap_front.as_ref().unwrap()),
-                ("cap_front_sock", self.cap_front_sock.as_ref().unwrap()),
-                ("cap_register_sock", self.cap_register_sock.as_ref().unwrap()),
-            ] {
+                ("cap_front", &self.cap_front),
+                ("cap_front_sock", &self.cap_front_sock),
+                ("cap_register_sock", &self.cap_register_sock),
+            ]
+            .into_iter()
+            .filter_map(|(name, path)| path.as_ref().map(|path| (name, path)))
+            {
                 if !path.is_absolute() {
                     problems.push(format!("{name}: {} is not an absolute path", path.display()));
                 }
@@ -341,12 +520,18 @@ impl Config {
             }
         }
         if problems.is_empty() {
-            self.check_files(&mut problems, &mut report);
+            self.check_files(defaulted, &mut problems, &mut report);
         }
         if problems.is_empty() {
             match linux::resolve_uid(&self.listen.uid) {
                 Ok(uid) => report.push(format!("listen.uid: {} is uid {uid}", self.listen.uid)),
                 Err(e) => problems.push(format!("listen.uid: {}: {e}", self.listen.uid)),
+            }
+        }
+        if problems.is_empty() {
+            match self.cap_report(defaulted) {
+                Ok(lines) => report.extend(lines),
+                Err(problem) => problems.push(problem),
             }
         }
         if problems.is_empty() {
@@ -356,7 +541,7 @@ impl Config {
         }
     }
 
-    fn check_files(&self, problems: &mut Vec<String>, report: &mut Vec<String>) {
+    fn check_files(&self, defaulted: &[&'static str], problems: &mut Vec<String>, report: &mut Vec<String>) {
         let mut file_checks: Vec<(String, &PathBuf, bool, bool, Option<u32>)> = vec![
             ("jailer".into(), &self.jailer, true, true, None),
             ("firecracker".into(), &self.firecracker, true, true, None),
@@ -401,6 +586,13 @@ impl Config {
                     report.push(format!("{name}: {} ({} bytes, root's, mode {:o})", path.display(), st.size, st.mode));
                 }
             }
+        }
+        // A default `cap_front` that failed its check is said to be one: the way out is the key.
+        if defaulted.contains(&"cap_front") && problems.iter().any(|p| p.starts_with("cap_front:")) {
+            let dir = self.cap_front.as_ref().and_then(|p| p.parent()).map(|d| d.display().to_string()).unwrap_or_default();
+            problems.push(format!(
+                "cap_front is not set: its default is `{CAP_FRONT_FILE}` in the directory of the running sb-runner ({dir}); set cap_front to name another file"
+            ));
         }
         if self.firecracker.file_name().map(|n| n != "firecracker").unwrap_or(true) {
             problems.push(format!(
@@ -805,14 +997,13 @@ slots = 8
 
         // Partial cap config (including missing cap_service_uid) is refused.
         let partial: Config = toml::from_str(&format!("{base}\ncap_front = {:?}\n", bin.join("sb-cap-front"))).unwrap();
-        assert!(partial.check().unwrap_err().iter().any(|p| p.contains("all five")));
+        assert!(partial.check().unwrap_err().iter().any(|p| p.contains("set without cap_service_uid")));
         let missing_service_uid: Config = toml::from_str(&format!(
             "{base}\ncap_front = {:?}\ncap_uid_base = 920000\ncap_front_sock = \"/run/sb-cap/front.sock\"\ncap_register_sock = \"/run/sb-cap/register.sock\"\n",
             bin.join("sb-cap-front")
         ))
         .unwrap();
-        assert!(missing_service_uid.check().unwrap_err().iter().any(|p| p.contains("all five")));
-
+        assert!(missing_service_uid.check().unwrap_err().iter().any(|p| p.contains("set without cap_service_uid")));
         // cap_uid_base = 0 and overlap are refused.
         let cap_tail = format!(
             "cap_front = {:?}\ncap_front_sock = \"/run/sb-cap/front.sock\"\ncap_register_sock = \"/run/sb-cap/register.sock\"\ncap_service_uid = 930000\n",
@@ -860,5 +1051,273 @@ slots = 8
             assert_eq!(errs.len(), 6, "5 base files + cap_front: {errs:?}");
             assert!(errs.iter().any(|p| p.contains("cap_front") && p.contains("not root")));
         }
+    }
+
+    /// A directory with the files a jail is built from and the state directory, and the TOML
+    /// that names them: the base the tests of capabilities build on.
+    fn base_with_files(dir: &Path) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = dir.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        for name in ["jailer", "firecracker", "sb-proxy", "sb-cap-front"] {
+            let p = bin.join(name);
+            std::fs::write(&p, b"#!").unwrap();
+            let mut m = std::fs::metadata(&p).unwrap().permissions();
+            m.set_mode(0o755);
+            std::fs::set_permissions(&p, m).unwrap();
+        }
+        let img = dir.join("img");
+        std::fs::create_dir(&img).unwrap();
+        let kernel = img.join("vmlinux");
+        let image = img.join("sandbox-base.ext4");
+        for p in [&kernel, &image] {
+            std::fs::write(p, b"img").unwrap();
+            let mut m = std::fs::metadata(p).unwrap().permissions();
+            m.set_mode(0o644);
+            std::fs::set_permissions(p, m).unwrap();
+        }
+        let state = dir.join("state");
+        std::fs::create_dir(&state).unwrap();
+        format!(
+            "listen = {{ path = \"/run/x.sock\", uid = \"0\" }}\nstate_dir = {:?}\njailer = {:?}\nfirecracker = {:?}\nproxy = {:?}\nkernel = {:?}\nimage = {:?}\nvm_uid_base = 900000\nproxy_uid_base = 910000\nslots = 8\n",
+            state, bin.join("jailer"), bin.join("firecracker"), bin.join("sb-proxy"), kernel, image
+        )
+    }
+
+    /// `[limits]` too small for the state filesystem to be warned about: appended after the keys a
+    /// test adds, as a table comes last.
+    const QUIET_LIMITS: &str = "[limits]\ndisks_max_bytes = 1\nstate_reserve_bytes = 1\n";
+
+    #[test]
+    fn cap_service_uid_is_a_number_or_a_users_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = base_with_files(dir.path());
+        let number: Config = toml::from_str(&format!("{base}cap_service_uid = 950\ncap_uid_base = 920000\n{QUIET_LIMITS}")).unwrap();
+        assert_eq!(number.cap_service_uid, Some(Uid::Number(950)));
+        assert_eq!(number.gateway_uid(), Some(950));
+        let name: Config = toml::from_str(&format!("{base}cap_service_uid = \"root\"\ncap_uid_base = 920000\n{QUIET_LIMITS}")).unwrap();
+        assert_eq!(name.cap_service_uid, Some(Uid::Name("root".into())));
+        assert_eq!(name.gateway_uid(), Some(0), "root is uid 0 on every host");
+        for bad in ["cap_service_uid = -1", "cap_service_uid = 4294967296", "cap_service_uid = true", "cap_service_uid = [950]"] {
+            assert!(toml::from_str::<Config>(&format!("{base}{bad}\n{QUIET_LIMITS}")).is_err(), "{bad}");
+        }
+        // Nothing is looked up at the parse: a name the host has not parses, and the check says so.
+        let mut gone: Config = toml::from_str(&format!("{base}cap_service_uid = \"sb-no-such-user\"\ncap_uid_base = 920000\n{QUIET_LIMITS}")).unwrap();
+        let defaulted = gone.fill_cap_defaults();
+        let said = gone.cap_report(&defaulted).unwrap_err();
+        assert_eq!(said, "cap_service_uid: sb-no-such-user: no user named sb-no-such-user");
+        // The check of a name the host has ends in the report's line, as listen.uid's does.
+        let mut named: Config = toml::from_str(&format!("{base}cap_service_uid = \"root\"\ncap_uid_base = 920000\n{QUIET_LIMITS}")).unwrap();
+        let defaulted = named.fill_cap_defaults();
+        assert!(named.cap_report(&defaulted).unwrap().contains(&"cap_service_uid: root is uid 0 (given)".to_string()));
+    }
+
+    #[test]
+    fn the_other_four_cap_keys_are_refused_without_cap_service_uid() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = base_with_files(dir.path());
+        let front = format!("cap_front = {:?}", dir.path().join("bin/sb-cap-front"));
+        let sock = "cap_front_sock = \"/run/sb-cap/front.sock\"";
+        let reg = "cap_register_sock = \"/run/sb-cap/register.sock\"";
+        for (given, keys) in [
+            (front.as_str(), "cap_front"),
+            ("cap_uid_base = 920000", "cap_uid_base"),
+            (sock, "cap_front_sock"),
+            (reg, "cap_register_sock"),
+            (format!("{front}\ncap_uid_base = 920000\n{sock}\n{reg}").as_str(), "cap_front, cap_uid_base, cap_front_sock, cap_register_sock"),
+        ] {
+            let cfg: Config = toml::from_str(&format!("{base}{given}\n{QUIET_LIMITS}")).unwrap();
+            let problems = cfg.check().unwrap_err();
+            let line = problems.iter().find(|p| p.contains("set without cap_service_uid")).expect("refused");
+            assert!(line.starts_with(&format!("{keys}: set without cap_service_uid")), "{line}");
+            assert!(line.ends_with(&format!("set it too, or omit {keys}")), "{line}");
+        }
+        // None of the five: capabilities are off, nothing is filled, and the check says `off`.
+        let mut off: Config = toml::from_str(&format!("{base}{QUIET_LIMITS}")).unwrap();
+        assert_eq!(off.fill_cap_defaults(), Vec::<&str>::new());
+        assert_eq!(off.cap_report(&[]).unwrap(), ["capabilities: off"]);
+    }
+
+    #[test]
+    fn cap_service_uid_turns_capabilities_on_and_the_rest_takes_its_defaults() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let base = base_with_files(dir.path());
+        // The default `cap_front` is `sb-cap-front` beside the running binary: for a test, its own
+        // directory. A former run that ended before its cleanup is not to decide this one.
+        let beside = default_cap_front().unwrap();
+        assert_eq!(beside.file_name().and_then(|n| n.to_str()), Some(CAP_FRONT_FILE));
+        let _ = std::fs::remove_file(&beside);
+        let file = dir.path().join("runner.toml");
+        let text = format!("{base}cap_service_uid = \"root\"\ncap_uid_base = 920000\n{QUIET_LIMITS}");
+        std::fs::write(&file, &text).unwrap();
+
+        // Without that file the default is said, and what to do about it.
+        let problems = Config::load_and_check(&file).unwrap_err();
+        let missing = problems.iter().find(|p| p.starts_with("cap_front:")).unwrap();
+        assert!(missing.contains(&beside.display().to_string()), "{missing}");
+        assert!(missing.contains("No such file"), "{missing}");
+        assert!(problems.iter().any(|p| p.starts_with("cap_front is not set: its default is `sb-cap-front` in the directory of the running sb-runner")), "{problems:?}");
+
+        std::fs::write(&beside, b"#!").unwrap();
+        let mut m = std::fs::metadata(&beside).unwrap().permissions();
+        m.set_mode(0o755);
+        std::fs::set_permissions(&beside, m).unwrap();
+        let loaded = Config::load_and_check(&file);
+        if linux::is_root() {
+            // A name the host has not is the one problem of an otherwise sound file (as non-root
+            // the files' owners are said first, and this line with them is not reached).
+            let gone = dir.path().join("gone.toml");
+            std::fs::write(&gone, format!("{base}cap_service_uid = \"sb-no-such-user\"\ncap_uid_base = 920000\n{QUIET_LIMITS}")).unwrap();
+            let problems = Config::load_and_check(&gone).unwrap_err();
+            assert_eq!(problems, ["cap_service_uid: sb-no-such-user: no user named sb-no-such-user"], "{problems:?}");
+            // Alone, `cap_uid_base` left out too: the load passes on that, with 920000 by default.
+            let bare = dir.path().join("bare.toml");
+            std::fs::write(&bare, format!("{base}cap_service_uid = \"root\"\n{QUIET_LIMITS}")).unwrap();
+            let (bare, report) = Config::load_and_check(&bare).unwrap();
+            assert_eq!(bare.cap_uid_base, Some(DEFAULT_CAP_UID_BASE));
+            assert!(report.contains(&"cap_uid_base: 920000 (default)".to_string()), "{report:?}");
+        }
+        std::fs::remove_file(&beside).unwrap();
+        let expect_lines = |cfg: &Config, defaulted: &[&'static str]| {
+            assert_eq!(cfg.cap_front.as_deref(), Some(beside.as_path()));
+            assert_eq!(cfg.cap_front_sock.as_deref(), Some(Path::new(DEFAULT_CAP_FRONT_SOCK)));
+            assert_eq!(cfg.cap_register_sock.as_deref(), Some(Path::new(DEFAULT_CAP_REGISTER_SOCK)));
+            assert_eq!(cfg.cap_uid_base, Some(920000), "given: the same number as the default, and the report says `given`");
+            assert_eq!(cfg.cap_report(defaulted).unwrap(), [
+                "capabilities: on",
+                "cap_service_uid: root is uid 0 (given)",
+                &format!("cap_front: {} (default)", beside.display()),
+                "cap_uid_base: 920000 (given)",
+                "cap_front_sock: /run/sb-cap/front.sock (default)",
+                "cap_register_sock: /run/sb-cap/register.sock (default)",
+            ]);
+        };
+        match loaded {
+            Ok((cfg, report)) => {
+                expect_lines(&cfg, &["cap_front_sock", "cap_register_sock", "cap_front"]);
+                let cap: Vec<&String> = report.iter().filter(|l| l.starts_with("capabilities:") || l.starts_with("cap_")).collect();
+                assert_eq!(cap.len(), 7, "the six lines and the file's: {report:?}");
+                assert!(report.iter().any(|l| l.starts_with(&format!("cap_front: {} (", beside.display())) && !l.contains("(default)")), "the file's own line, as for an explicit path: {report:?}");
+            }
+            Err(problems) => {
+                // Not root: the six files are ours, and the default cap_front is checked like an explicit one.
+                assert_eq!(problems.iter().filter(|p| p.contains("not root")).count(), 6, "{problems:?}");
+                assert!(problems.iter().any(|p| p.starts_with(&format!("cap_front: {} is owned by", beside.display()))), "{problems:?}");
+                assert!(problems.iter().any(|p| p.starts_with("cap_front is not set: its default is")), "{problems:?}");
+                let mut cfg: Config = toml::from_str(&text).unwrap();
+                let defaulted = cfg.fill_cap_defaults();
+                assert_eq!(defaulted, ["cap_front_sock", "cap_register_sock", "cap_front"]);
+                expect_lines(&cfg, &defaulted);
+            }
+        }
+        // The check alone does not touch the config it is given: the load is what fills it.
+        let parsed: Config = toml::from_str(&text).unwrap();
+        let before = format!("{parsed:?}");
+        let _ = parsed.check();
+        assert_eq!(format!("{parsed:?}"), before);
+        assert!(parsed.cap_front.is_none() && parsed.cap_front_sock.is_none());
+        assert_eq!(parsed.cap_uid_base, Some(920000), "the file's own");
+    }
+
+    #[test]
+    fn cap_uid_base_defaults_to_920000_and_the_default_is_checked_as_a_given_one_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = base_with_files(dir.path());
+        let said = format!(
+            " ({} is the default: set cap_uid_base to `slots` uids that overlap neither the guests' nor the proxies', and not 0)",
+            DEFAULT_CAP_UID_BASE
+        );
+
+        // `cap_service_uid` alone: 920000, filled at a load and marked `default`; the slots' uids
+        // follow it. (That the whole check then passes is shown as root by
+        // `cap_service_uid_turns_capabilities_on_and_the_rest_takes_its_defaults`.)
+        let mut alone: Config = toml::from_str(&format!("{base}cap_service_uid = \"root\"\n{QUIET_LIMITS}")).unwrap();
+        assert_eq!(alone.cap_uid_base, None, "nothing is filled at the parse");
+        let defaulted = alone.fill_cap_defaults();
+        assert_eq!(defaulted, ["cap_uid_base", "cap_front_sock", "cap_register_sock", "cap_front"]);
+        assert_eq!(alone.cap_uid_base, Some(DEFAULT_CAP_UID_BASE));
+        assert_eq!(alone.slot(7).cap_uid, Some(920_007));
+        assert_eq!(alone.cap_report(&defaulted).unwrap(), [
+            "capabilities: on",
+            "cap_service_uid: root is uid 0 (given)",
+            &format!("cap_front: {} (default)", default_cap_front().unwrap().display()),
+            "cap_uid_base: 920000 (default)",
+            "cap_front_sock: /run/sb-cap/front.sock (default)",
+            "cap_register_sock: /run/sb-cap/register.sock (default)",
+        ]);
+
+        // The default gets the checks a given one gets. A value's refusal is the one line on any
+        // host, and here it says the base is the default and names the key.
+        let over_guests = base.replace("vm_uid_base = 900000", "vm_uid_base = 919996");
+        assert_ne!(over_guests, base);
+        let cfg: Config = toml::from_str(&format!("{over_guests}cap_service_uid = \"root\"\n{QUIET_LIMITS}")).unwrap();
+        assert_eq!(cfg.check().unwrap_err(), [format!("cap_uid_base and vm_uid_base: the two ranges of slots overlap{said}")]);
+        let over_proxies = base.replace("proxy_uid_base = 910000", "proxy_uid_base = 919995");
+        assert_ne!(over_proxies, base);
+        let cfg: Config = toml::from_str(&format!("{over_proxies}cap_service_uid = \"root\"\n{QUIET_LIMITS}")).unwrap();
+        assert_eq!(cfg.check().unwrap_err(), [format!("cap_uid_base and proxy_uid_base: the two ranges of slots overlap{said}")]);
+
+        // A given one is kept as it is and marked `given`, and its refusals do not speak of a default:
+        // not even the default's own number, given.
+        let mut other: Config = toml::from_str(&format!("{over_guests}cap_service_uid = \"root\"\ncap_uid_base = 930000\n{QUIET_LIMITS}")).unwrap();
+        let defaulted = other.fill_cap_defaults();
+        assert!(!defaulted.contains(&"cap_uid_base"), "{defaulted:?}");
+        assert_eq!(other.slot(7).cap_uid, Some(930_007));
+        assert!(other.cap_report(&defaulted).unwrap().contains(&"cap_uid_base: 930000 (given)".to_string()));
+        let given: Config = toml::from_str(&format!("{over_guests}cap_service_uid = \"root\"\ncap_uid_base = 920000\n{QUIET_LIMITS}")).unwrap();
+        assert_eq!(given.check().unwrap_err(), ["cap_uid_base and vm_uid_base: the two ranges of slots overlap"]);
+    }
+
+    #[test]
+    fn check_config_marks_each_capability_setting_given_or_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let quiet = Limits { disks_max_bytes: 1, ..Limits::default() }; // no warning of the state filesystem
+        let beside = default_cap_front().unwrap();
+        let mut cfg = Config::for_tests(dir.path().to_path_buf(), dir.path().join("api.sock"), quiet);
+        assert_eq!(cfg.cap_report(&[]).unwrap(), ["capabilities: off"]);
+        cfg.cap_service_uid = Some(Uid::Number(950));
+        cfg.cap_uid_base = Some(920000);
+        let defaulted = cfg.fill_cap_defaults();
+        assert_eq!(defaulted, ["cap_front_sock", "cap_register_sock", "cap_front"]);
+        assert_eq!(cfg.cap_report(&defaulted).unwrap(), [
+            "capabilities: on",
+            "cap_service_uid: 950 (given)",
+            &format!("cap_front: {} (default)", beside.display()),
+            "cap_uid_base: 920000 (given)",
+            "cap_front_sock: /run/sb-cap/front.sock (default)",
+            "cap_register_sock: /run/sb-cap/register.sock (default)",
+        ]);
+        // Some given, the rest by default: each line says which.
+        let mut some = Config::for_tests(dir.path().to_path_buf(), dir.path().join("api.sock"), quiet);
+        some.cap_service_uid = Some(Uid::Number(950));
+        some.cap_uid_base = Some(920000);
+        some.cap_front = Some(PathBuf::from("/opt/sb-runner/sb-cap-front"));
+        some.cap_register_sock = Some(PathBuf::from("/run/sb-cap/register.sock"));
+        let defaulted = some.fill_cap_defaults();
+        assert_eq!(defaulted, ["cap_front_sock"]);
+        let lines = some.cap_report(&defaulted).unwrap();
+        assert_eq!(lines, [
+            "capabilities: on",
+            "cap_service_uid: 950 (given)",
+            "cap_front: /opt/sb-runner/sb-cap-front (given)",
+            "cap_uid_base: 920000 (given)",
+            "cap_front_sock: /run/sb-cap/front.sock (default)",
+            "cap_register_sock: /run/sb-cap/register.sock (given)",
+        ]);
+
+        // The old shape, all five given: nothing is filled, no line is marked `default`, and no
+        // warning is said of it.
+        let mut old = Config::for_tests(dir.path().to_path_buf(), dir.path().join("api.sock"), quiet);
+        old.cap_service_uid = Some(Uid::Number(950));
+        old.cap_uid_base = Some(920000);
+        old.cap_front = Some(PathBuf::from("/opt/sb-runner/sb-cap-front"));
+        old.cap_front_sock = Some(PathBuf::from("/run/sb-cap/front.sock"));
+        old.cap_register_sock = Some(PathBuf::from("/run/sb-cap/register.sock"));
+        assert_eq!(old.fill_cap_defaults(), Vec::<&str>::new());
+        let lines = old.cap_report(&[]).unwrap();
+        assert_eq!(lines.len(), 6);
+        assert!(lines.iter().skip(1).all(|l| l.ends_with("(given)")), "{lines:?}");
+        assert!(old.warnings().is_empty(), "{:?}", old.warnings());
     }
 }

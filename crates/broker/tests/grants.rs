@@ -1252,8 +1252,8 @@ async fn status_lists_this_agents_grant_names_and_nothing_else() {
     // Grants and sets with a default, sets written unsorted and with a repeat.
     let h = start_with(|base| {
         let base = base.replace(
-            "[agents.assistant]\ncap_group = \"assistant\"\n",
-            "[agents.assistant]\ncap_group = \"assistant\"\ndefault_grant_set = \"readonly\"\n",
+            "[agents.assistant]\nbudget = \"assistant\"\n",
+            "[agents.assistant]\nbudget = \"assistant\"\ndefault_grant_set = \"readonly\"\n",
         );
         with_caps_config(base).replace(
             "readonly = [\"gh.read\", \"local.kv\"]",

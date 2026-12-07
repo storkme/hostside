@@ -410,8 +410,9 @@ build each guest's jail, and drops every guest to a uid of its own. The unit
   CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_KILL CAP_SYS_ADMIN`**, and no more.
   `CHOWN` for every disk, socket, jail and link; `DAC_OVERRIDE` for root's way
   into a jail that is the guest's `0700`; `FOWNER` for the jailer's `chmod` of
-  the jail's root, which the runner made the guest's; `MKNOD` for
-  `/dev/vhost-vsock` (the jailer makes `/dev/kvm`); `SETUID` and `SETGID` for
+  the jail's root, which the runner made the guest's; `MKNOD` for the jailer's
+  device nodes in the jail (`/dev/kvm`, `/dev/net/tun`, `/dev/urandom`,
+  `/dev/userfaultfd`); `SETUID` and `SETGID` for
   the proxy's uid, the jailer's drop, and the guest's filesystem uid on the
   thread that connects to its `v.sock` (step 5); `SETPCAP` to empty the proxy's
   bounding set before its exec; `KILL` for the SIGKILL after the grace (through
@@ -483,11 +484,11 @@ proxy_uid_base = 910000       # slot n's proxy runs as uid and gid proxy_uid_bas
 slots = 12                    # the pool of uids and CIDs, one per running guest: rarely what binds (*Admission*, below)
 own_addresses = []            # beyond the interfaces' own prefixes, which are always refused: passed to the proxy as `--own`; a block like 10.0.0.0/8 or a bare address, never with host bits
 bundles = { agent = "/var/lib/sb-runner/images/agent.ext4" } # named read-only images, mounted at /opt/bundle
-cap_front = "/opt/sb-runner/sb-cap-front"
-cap_uid_base = 920000         # slot n's capability front uid and gid
-cap_front_sock = "/run/sb-cap/front.sock"
-cap_register_sock = "/run/sb-cap/register.sock"
-cap_service_uid = 950         # register.sock's expected peer uid; all five cap_* settings are required together
+cap_service_uid = "sb-cap"    # the gateway's user (or its uid as a number): register.sock's expected peer uid. Alone, it turns capabilities on
+cap_uid_base = 920000         # the default: where every example puts the fronts, past the guests' and the proxies' ranges
+cap_front = "/opt/sb-runner/sb-cap-front"        # the default: sb-cap-front in the directory of the running sb-runner
+cap_front_sock = "/run/sb-cap/front.sock"        # the default: the gateway's front.sock
+cap_register_sock = "/run/sb-cap/register.sock"  # the default: the gateway's register.sock
 
 [limits]
 vcpus_max = 2
@@ -505,6 +506,26 @@ halt_ack_secs = 2
 ready_timeout_secs = 30
 console_keep_bytes = 1048576
 ```
+
+**Capabilities** are on when `cap_service_uid` is set, alone: the gateway's uid as a number
+or as its user's name, resolved when the file is loaded (a name that is no user stops the
+start: `cap_service_uid: sb-cap: no user named sb-cap`). The other four keys then default:
+`cap_uid_base` to 920000, `cap_front_sock` and `cap_register_sock` to `/run/sb-cap/front.sock`
+and `/run/sb-cap/register.sock` (the gateway's `[listen]`, deploy/sb-cap.toml), and
+`cap_front` to `sb-cap-front` in the directory of the running `sb-runner`, checked as an
+explicit path is (root's, not writable by group or others, executable). The 920000 is a fixed
+number, not one counted from the other two bases or from `slots`: every example lays the
+ranges out as guests 900000, proxies 910000, fronts 920000, and a fixed number keeps the
+fronts' uids where they are when `slots` changes. The default gets the checks a given one
+does (not 0, no overlap with the guests' or the proxies' range, not past u32); when it fails
+one, the line says so and names the way out: `cap_uid_base and vm_uid_base: the two ranges of
+slots overlap (920000 is the default: set cap_uid_base to `slots` uids that overlap neither
+the guests' nor the proxies', and not 0)`. Any of the four given without `cap_service_uid`
+is refused. The five given as before (a number for the uid) work unchanged and warn of
+nothing. `--check-config` ends with what is in force, each marked: `capabilities: on`;
+`cap_service_uid: sb-cap is uid 950 (given)`; `cap_front: /opt/sb-runner/sb-cap-front
+(default)`; `cap_uid_base: 920000 (default)`; `cap_front_sock: /run/sb-cap/front.sock
+(default)`; `cap_register_sock: /run/sb-cap/register.sock (default)`; or `capabilities: off`.
 
 **Admission.** A guest holding a slot (running, starting, or kept for a process
 that survived SIGKILL) takes `mem_mib + vmm_overhead_mib + proxy_mem_mib`, and
@@ -589,8 +610,7 @@ a chroot that already exists, as the trials' `06b-jailer-fg.sh` did):
    kernel (`/vmlinux`) and the image (`/rootfs.ext4`), root's 0444; a hard
    link of the workspace disk (`/work.ext4`), the slot's uid's, 0600 (a hard
    link is the same inode, so the runner chowns it back to root 0600 when the
-   guest ends); `/dev/vhost-vsock` made by `mknod` (char 10 241), the slot's
-   uid's, 0600 (the jailer does not make it); `/vm.json`, root's 0644. The
+   guest ends); `/vm.json`, root's 0644. The
    state directory and the images must be on one filesystem, for the links.
    What the jailer v1.18 then does by itself: it copies the exec file into
    the jail (`/firecracker`, the slot's uid's), makes `/dev/kvm`,
@@ -1023,7 +1043,7 @@ How `/v1` maps onto the runner and the agent, so steps 2 and 3 meet:
 
 | `/v1` | runner | agent (over `open`) |
 |---|---|---|
-| create | `POST /v1/vms` (`new_mib` from `disk_mb`, or `copy_of` for `source.from`) | for `source.git`, an `exec` of `git clone` under the create profile |
+| create | `POST /v1/vms` (`mem_mib` from the create's `mem_mib` (`mem_mb`, the old name); `new_mib` from `disk_mib` (`disk_mb`), or `copy_of` for `source.from`) | for `source.git`, an `exec` of `git clone` under the create profile |
 | commands | `open` | `exec`; with `detach`, `exec {id, detach}` and a watcher `attach` (engine.md, *Detached commands*); `timeout_ms` is the broker's: a `kill` frame on a plain exec, a `cmd_kill` on a detached one |
 | `GET …/commands` (new) | `open` | `cmds` |
 | `…/commands/{id}`, `?wait` | `open` | `attach` until `exit`, or `cmds`; the broker keeps every exit it has seen, so a stopped sandbox's finished commands still answer |
@@ -1051,7 +1071,7 @@ exit once the agent has pruned its directory.
 
 ## Proving it
 
-On a development machine, under docker with `/dev/kvm` and `/dev/vhost-vsock`, under
+On a development machine, under docker with `/dev/kvm`, under
 `timeout` (the jailer needs root, which the container gives; the machine's
 user has none). On the first host (2026-11-29) the deploy's smoke, as the bot's uid
 through the broker: create 1.8 s, `git ls-remote` through the proxy 1.25 s,
@@ -1075,7 +1095,8 @@ jails, CIDs 3 and 4, Firecracker as those uids in `runner/guests/<id>` with
 `memory.max` 1280 MiB and `pids.max` 64; the proxies as 910000 and 910001,
 `CapBnd` empty, `NoNewPrivs` 1, in `runner/proxies/<id>` with 128 MiB and
 32; the jail's layout and modes: the kernel and the image root's 0444, the
-disk the guest's 0600, `/dev/vhost-vsock` char 10 241, `vm.json` root's
+disk the guest's 0600, `/dev/vhost-vsock` char 10 241 (no longer made:
+Firecracker's vsock is userspace), `vm.json` root's
 0644, the jail's root 0700 the guest's, `v.sock_1080` 0600 the guest's; the
 runner alone in `runner/supervisor`, the root and the service cgroups
 empty); `open` (101, then `ready` and an `exec` relayed: `id -u` is 1000; a

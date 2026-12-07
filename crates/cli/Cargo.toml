@@ -1,0 +1,43 @@
+[package]
+name = "hostside"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "hostside: a command-line client for the broker's /v1 API on an agent's Unix socket, with a shell into a sandbox (docs/cli.md)"
+publish.workspace = true
+
+[[bin]]
+name = "hostside"
+path = "src/main.rs"
+
+[[bin]]
+name = "hostside-pty"
+path = "src/bin/hostside_pty.rs"
+
+# Every crate here is one the workspace already builds (Cargo.lock has them all).
+[dependencies]
+tokio = { workspace = true, features = ["rt", "net", "io-util", "io-std", "time", "signal", "macros", "sync"] }
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+http-body-util.workspace = true
+clap = { workspace = true, features = ["derive"] }
+clap_complete.workspace = true
+bytes = "1"
+serde_json.workspace = true
+libc.workspace = true
+tar.workspace = true
+flate2.workspace = true
+
+# The integration test runs the real broker against the broker's own fake runner
+# (crates/broker/tests/common, included by path), so it needs what that harness uses.
+[dev-dependencies]
+sandbox-broker = { path = "../broker", features = ["test-hooks"] }
+sb-proto.workspace = true
+serde.workspace = true
+axum.workspace = true
+tokio = { workspace = true, features = ["full"] }
+hyper = { workspace = true, features = ["client", "http1", "server"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+rusqlite = { version = "0.35", features = ["bundled"] }
+tracing-subscriber = { workspace = true, default-features = true, features = ["env-filter"] }

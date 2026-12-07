@@ -3,8 +3,8 @@
 # Builds image/out/sandbox-base.ext4, the root disk of a sandbox guest
 # (docs/proposals/0003, sections 4 and 11; docs/engine.md is the spec):
 #
-#   a. the agent and its two helpers, static (musl), stripped: image/sb-agent,
-#      image/git-remote-cap, image/sb-cap-relay
+#   a. the agent and the guest helpers, static (musl), stripped: image/sb-agent,
+#      image/git-remote-cap, image/sb-cap-relay, image/hostside-pty
 #   b. docker build -t sandbox-base:local image/
 #   c. docker export of a created container, untarred as root
 #   d. mke2fs -d: a sparse 4 GiB ext4 file, then e2fsck -fn
@@ -15,10 +15,10 @@
 #
 # From the environment, each optional:
 #   SB_IMAGE_TAG       the docker tag (default sandbox-base:local)
-#   CARGO_TARGET_DIR   cargo's own variable: where the two binaries are built
+#   CARGO_TARGET_DIR   cargo's own variable: where the four binaries are built
 #                      and taken from (default target/)
 #   SB_CARGO_LOCK      a file to hold an exclusive flock on while cargo runs
-#                      and its two binaries are copied out, and no longer: for
+#                      and its four binaries are copied out, and no longer: for
 #                      a machine where several checkouts share one target
 #                      directory, and so run one cargo at a time
 #   SB_AGENT_BUILD     the stamp the agent is built with, its `ready.build`
@@ -42,11 +42,13 @@ agent_dir=image
 agent=$agent_dir/sb-agent
 git_remote_cap=$agent_dir/git-remote-cap
 cap_relay=$agent_dir/sb-cap-relay
+hostside_pty=$agent_dir/hostside-pty
 out=$agent_dir/out/sandbox-base.ext4
 target_dir=${CARGO_TARGET_DIR:-target}
 agent_target=$target_dir/x86_64-unknown-linux-musl/release/sb-agent
 git_remote_cap_target=$target_dir/x86_64-unknown-linux-musl/release/git-remote-cap
 cap_relay_target=$target_dir/x86_64-unknown-linux-musl/release/sb-cap-relay
+hostside_pty_target=$target_dir/x86_64-unknown-linux-musl/release/hostside-pty
 
 # Runs a step and prints its wall time, in seconds.
 step() {
@@ -78,15 +80,20 @@ if ! printf '%s' "$SB_AGENT_BUILD" | grep -qE '^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}
     echo "SB_AGENT_BUILD is not a word of at most 64 of [A-Za-z0-9._+-]: '$SB_AGENT_BUILD'" >&2
     exit 1
 fi
-# The two binaries are copied out under the same lock as the build, where a
+# The four binaries are copied out under the same lock as the build, where a
 # lock is asked for: in a shared target directory another checkout's build
 # would otherwise be free to replace them in between.
 build_agent() {
     # --locked: the crates Cargo.lock names and no others, as CI builds them.
     taskset -c 0-3 cargo build --release --locked -p sb-agent --target x86_64-unknown-linux-musl -j 4
+    # hostside-pty stays in the hostside package (it shares frame.rs and the
+    # tests run the real binary): the musl build compiles the package's
+    # dependencies once, and the binary itself links only libc.
+    taskset -c 0-3 cargo build --release --locked -p hostside --bin hostside-pty --target x86_64-unknown-linux-musl -j 4
     cp "$agent_target" "$agent"
     cp "$git_remote_cap_target" "$git_remote_cap"
     cp "$cap_relay_target" "$cap_relay"
+    cp "$hostside_pty_target" "$hostside_pty"
 }
 locked_build_agent() {
     ( flock 9; build_agent ) 9>>"$SB_CARGO_LOCK"
@@ -99,6 +106,7 @@ fi
 strip "$agent"
 strip "$git_remote_cap"
 strip "$cap_relay"
+strip "$hostside_pty"
 echo "   agent build $SB_AGENT_BUILD"
 
 # b. The image.
@@ -166,6 +174,7 @@ docker run --rm --user sandbox --network none \
     sudo which rustup | grep -q "^/usr/local/cargo/bin/rustup$"
     test -d /work; test -x /usr/local/bin/sb-agent; test -x /usr/local/bin/git-remote-cap
     test -x /usr/local/bin/sb-cap-relay; sb-cap-relay --help | grep -q "^usage: sb-cap-relay"
+    test -x /usr/local/bin/hostside-pty; hostside-pty --help | grep -q "^usage: hostside-pty"
     pip config list | grep -q "break-system-packages=.true."
     rustc --version; cargo --version; rustup --version 2>/dev/null | head -1
     # rustfmt and clippy run for this user too (rustup has their shims on PATH either way).
@@ -194,7 +203,8 @@ docker run --rm --user sandbox --network none \
     # then by `pnpm install` (the node-gyp each bundles, no --nodedir), loaded and called each
     # time: so a pnpm or npm bump that changes how it finds node-gyp or the headers fails
     # here, at the image build. A Python C extension against Python.h, imported and called. A
-    # C program with an OpenSSL header, compiled and linked by what pkg-config answers, and run.
+    # C program with an OpenSSL header, compiled and linked by what pkg-config answers, and run;
+    # a C program on libpq-fe.h, built with the paths pg_config gives, calling PQlibVersion().
     n=$(mktemp -d); cd "$n"
     echo "{\"targets\":[{\"target_name\":\"hello\",\"sources\":[\"addon.cpp\"]}]}" > binding.gyp
     printf "%s\n" "#include <node.h>" \
@@ -216,7 +226,9 @@ docker run --rm --user sandbox --network none \
     test "$(python3 -c "import hello_py; print(hello_py.hi())")" = native
     printf "#include <openssl/crypto.h>\nint main(void) { return OpenSSL_version_num() == 0; }\n" > ssl.c
     gcc ssl.c $(pkg-config --cflags --libs openssl) -o ssl; ./ssl
-    echo "native builds: a Node addon (npm, then pnpm), a Python C extension, a C program on OpenSSL $(pkg-config --modversion openssl)"
+    printf "#include <libpq-fe.h>\nint main(void) { return PQlibVersion() < 100000; }\n" > pq.c
+    cc pq.c -I"$(pg_config --includedir)" -L"$(pg_config --libdir)" -lpq -o pq; ./pq
+    echo "native builds: a Node addon (npm, then pnpm), a Python C extension, a C program on OpenSSL $(pkg-config --modversion openssl), a C program on libpq $(pg_config --version | cut -d" " -f2)"
     cd /; rm -rf "$n"
     # `python3 -m venv` needs ensurepip, which python3-venv brings: a venv with its own pip.
     v=$(mktemp -d); python3 -m venv "$v/env" && "$v/env/bin/pip" --version >/dev/null; rm -rf "$v"
@@ -228,6 +240,7 @@ docker run --rm --user sandbox --network none \
 printf 'sb-agent:       %s bytes, build %s\n' "$(stat -c %s "$agent")" "$SB_AGENT_BUILD"
 printf 'git-remote-cap: %s bytes\n' "$(stat -c %s "$git_remote_cap")"
 printf 'sb-cap-relay:   %s bytes\n' "$(stat -c %s "$cap_relay")"
+printf 'hostside-pty:   %s bytes\n' "$(stat -c %s "$hostside_pty")"
 printf 'ext4 apparent:  %s\n' "$(du -h --apparent-size "$out" | cut -f1)"
 printf 'ext4 on disk:   %s\n' "$(du -h "$out" | cut -f1)"
 printf '%-16s %4d s\n' total "$SECONDS"

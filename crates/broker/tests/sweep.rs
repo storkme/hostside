@@ -552,7 +552,7 @@ async fn a_switch_between_open_profiles_is_held_to_the_new_profiles_limit() {
     let h = start_with(|s| long_npm(s).replace(
         r#"profiles.docs = { allow = ["registry.npmjs.org", "docs.rs"] }"#,
         r#"profiles.docs = { allow = ["registry.npmjs.org", "docs.rs"] }
-switch = "own-profiles""#,
+widen = "own-profiles""#,
     ))
     .await;
     let set = |p: &str| Some(json!({"profile": p}));
@@ -576,7 +576,7 @@ async fn a_warning_given_under_one_limit_is_given_again_under_another() {
     let h = start_with(|s| long_npm(s).replace(
         r#"profiles.docs = { allow = ["registry.npmjs.org", "docs.rs"] }"#,
         r#"profiles.docs = { allow = ["registry.npmjs.org", "docs.rs"] }
-switch = "own-profiles""#,
+widen = "own-profiles""#,
     ))
     .await;
     let name = h.create("assistant", json!({"profile": "docs"})).await;

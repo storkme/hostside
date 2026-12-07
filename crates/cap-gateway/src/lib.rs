@@ -99,18 +99,22 @@ pub async fn start(cfg: &Config) -> io::Result<Running> {
     for name in net::Net::private(&cfg.upstreams) {
         tracing::warn!(upstream = name, "allow_private: this upstream is reached without the address rule, and may be reached without TLS");
     }
+    // An old key still read: said once at the start, as `--check-config` says it.
+    for w in &cfg.warnings {
+        tracing::warn!("{w}");
+    }
     let store = store::Store::open(&cfg.db_path, cfg.audit.retention_days)?;
     let gw = Gateway::new(cfg.capabilities.clone(), cfg.upstreams.clone(), net, store);
     let mut tasks = Vec::new();
 
     let front = bind(&cfg.listen.front_sock, 0o666)?;
     let mut agents = Vec::new();
-    for (name, a) in &cfg.agents {
+    for (name, a) in &cfg.host_callers {
         let uid = a.listen.uid.resolve().map_err(bad)?;
         let mut grants = BTreeMap::new();
         for (cap, raw) in &a.grants {
-            let entry = cfg.capabilities.get(cap).ok_or_else(|| bad(format!("agents.{name}.grants.{cap}: not on the menu")))?;
-            let grant = entry.judge(raw).map_err(|e| bad(format!("agents.{name}.grants.{cap}: {e}")))?;
+            let entry = cfg.capabilities.get(cap).ok_or_else(|| bad(format!("host_callers.{name}.grants.{cap}: not on the menu")))?;
+            let grant = entry.judge(raw).map_err(|e| bad(format!("host_callers.{name}.grants.{cap}: {e}")))?;
             grants.insert(cap.clone(), Held::new(grant, raw.clone()));
         }
         let listener = bind(&a.listen.path, 0o660)?;

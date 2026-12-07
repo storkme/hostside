@@ -87,6 +87,9 @@ fn write_secret(path: &Path, text: &str, mode: u32) {
 // ------------------------------------------------------------------ the gateway
 
 const MENU: &str = r#"
+# Every ceiling says per_minute: the tests call in bursts. One left out is the kind's default (5 a
+# minute for an http_route, 10 for a git_push) in a ceiling that leaves another key out, and none
+# in one written whole as before 2026-12-06 (docs/cap.md, Each kind's default ceiling).
 [upstreams.hub]
 kind = "github_app"
 app_id = 4242
@@ -148,7 +151,7 @@ github_repo_placeholder = "repo"
 permissions = { pull_requests = "write" }
 allow_headers = ["content-type", "accept"]
 allow_query_keys = ["state", "per_page"]
-ceiling = { per_day = 1000, concurrent = 8, body_max_bytes = 65536, response_max_bytes = 1048576 }
+ceiling = { per_day = 1000, per_minute = 1000, concurrent = 8, body_max_bytes = 65536, response_max_bytes = 1048576 }
 
 [capabilities."hub.issues"]
 kind = "http_route"
@@ -159,7 +162,7 @@ github_owner_placeholder = "owner"
 github_repo_placeholder = "repo"
 permissions = { issues = "write" }
 allow_headers = ["content-type"]
-ceiling = { per_day = 1000, concurrent = 8, body_max_bytes = 65536, response_max_bytes = 1048576 }
+ceiling = { per_day = 1000, per_minute = 1000, concurrent = 8, body_max_bytes = 65536, response_max_bytes = 1048576 }
 
 [capabilities."hub.walled"]
 kind = "http_route"
@@ -170,21 +173,21 @@ github_owner_placeholder = "owner"
 github_repo_placeholder = "repo"
 permissions = { pull_requests = "read" }
 repos = ["example-org/one", "other-org/*"]
-ceiling = { per_day = 1000, concurrent = 8, body_max_bytes = 65536, response_max_bytes = 1048576 }
+ceiling = { per_day = 1000, per_minute = 1000, concurrent = 8, body_max_bytes = 65536, response_max_bytes = 1048576 }
 
 [capabilities."git.fetch"]
 kind = "git_fetch"
 upstream = "hub"
 description = "Fetches a repository."
 permissions = { contents = "read" }
-ceiling = { per_day = 1000, concurrent = 8, body_max_bytes = 65536, response_max_bytes = 67108864 }
+ceiling = { per_day = 1000, per_minute = 1000, concurrent = 8, body_max_bytes = 65536, response_max_bytes = 67108864 }
 
 [capabilities."git.fetch.walled"]
 kind = "git_fetch"
 upstream = "hub"
 permissions = { contents = "read" }
 repos = ["example-org/one"]
-ceiling = { per_day = 1000, concurrent = 8, body_max_bytes = 65536, response_max_bytes = 67108864 }
+ceiling = { per_day = 1000, per_minute = 1000, concurrent = 8, body_max_bytes = 65536, response_max_bytes = 67108864 }
 
 [capabilities."git.push"]
 kind = "git_push"
@@ -192,7 +195,7 @@ upstream = "hub"
 description = "Pushes a bot's branch."
 permissions = { contents = "write" }
 branch_prefix = "bot/"
-ceiling = { per_day = 1000, concurrent = 8, pack_max_bytes = 1048576, response_max_bytes = 1048576 }
+ceiling = { per_day = 1000, per_minute = 1000, concurrent = 8, pack_max_bytes = 1048576, response_max_bytes = 1048576 }
 
 [capabilities."git.push.loose"]
 kind = "git_push"
@@ -203,7 +206,7 @@ allow_tags = true
 allow_delete = true
 allow_update_existing = true
 protected_refs = ["refs/heads/bot/kept"]
-ceiling = { per_day = 1000, concurrent = 8, pack_max_bytes = 1048576, response_max_bytes = 1048576 }
+ceiling = { per_day = 1000, per_minute = 1000, concurrent = 8, pack_max_bytes = 1048576, response_max_bytes = 1048576 }
 
 [capabilities."plain.items"]
 kind = "http_route"
@@ -212,42 +215,42 @@ methods = ["GET", "POST"]
 path_template = "/items/{kind}/{id}"
 allow_headers = ["content-type"]
 allow_query_keys = ["q"]
-ceiling = { per_day = 1000, concurrent = 8, body_max_bytes = 65536, response_max_bytes = 1048576 }
+ceiling = { per_day = 1000, per_minute = 1000, concurrent = 8, body_max_bytes = 65536, response_max_bytes = 1048576 }
 
 [capabilities."plain.header"]
 kind = "http_route"
 upstream = "plain-header"
 methods = ["GET"]
 path_template = "/items/{kind}/{id}"
-ceiling = { per_day = 1000, concurrent = 8, body_max_bytes = 65536, response_max_bytes = 1048576 }
+ceiling = { per_day = 1000, per_minute = 1000, concurrent = 8, body_max_bytes = 65536, response_max_bytes = 1048576 }
 
 [capabilities."plain.basic"]
 kind = "http_route"
 upstream = "plain-basic"
 methods = ["GET"]
 path_template = "/items/{kind}/{id}"
-ceiling = { per_day = 1000, concurrent = 8, body_max_bytes = 65536, response_max_bytes = 1048576 }
+ceiling = { per_day = 1000, per_minute = 1000, concurrent = 8, body_max_bytes = 65536, response_max_bytes = 1048576 }
 
 [capabilities."plain.slow"]
 kind = "http_route"
 upstream = "plain-slow"
 methods = ["GET"]
 path_template = "/items/{kind}/{id}"
-ceiling = { per_day = 1000, concurrent = 8, body_max_bytes = 65536, response_max_bytes = 1048576 }
+ceiling = { per_day = 1000, per_minute = 1000, concurrent = 8, body_max_bytes = 65536, response_max_bytes = 1048576 }
 
 [capabilities."plain.shut"]
 kind = "http_route"
 upstream = "plain-shut"
 methods = ["GET"]
 path_template = "/items/{kind}/{id}"
-ceiling = { per_day = 1000, concurrent = 8, body_max_bytes = 65536, response_max_bytes = 1048576 }
+ceiling = { per_day = 1000, per_minute = 1000, concurrent = 8, body_max_bytes = 65536, response_max_bytes = 1048576 }
 
-[agents.agent-h]
+[host_callers.agent-h]
 listen = { path = "@DIR@/agent-h.sock", uid = @UID@ }
-[agents.agent-h.grants."hub.pr"]
+[host_callers.agent-h.grants."hub.pr"]
 scope = { repos = ["example-org/one"] }
 limits = { per_day = 5 }
-[agents.agent-h.grants."git.push"]
+[host_callers.agent-h.grants."git.push"]
 scope = { repos = ["example-org/one"], branch_prefix = "bot/host/" }
 "#;
 
@@ -272,7 +275,7 @@ path_template = "/repos/{owner}/{repo}/pulls"
 github_owner_placeholder = "owner"
 github_repo_placeholder = "repo"
 permissions = { pull_requests = "read" }
-ceiling = { per_day = 1000, concurrent = 8, body_max_bytes = 65536, response_max_bytes = 1048576 }
+ceiling = { per_day = 1000, per_minute = 1000, concurrent = 8, body_max_bytes = 65536, response_max_bytes = 1048576 }
 "#;
 
 /// A CA of the test's own: its certificate in a file, and a server's
@@ -2050,7 +2053,8 @@ async fn a_caller_sees_the_kinds_that_carry_a_credential_in_what_it_holds() {
     assert_eq!(pr["path"], "/repos/{owner}/{repo}/pulls");
     assert_eq!(pr["headers"], json!(["content-type", "accept"]));
     assert_eq!(pr["query"], json!(["state", "per_page"]));
-    assert_eq!(pr["limits"], json!({"per_day": 7, "concurrent": 8, "body_max_bytes": 65536, "response_max_bytes": 1048576}));
+    // The grant sets the day; the minute, the concurrency and the sizes are the ceiling's.
+    assert_eq!(pr["limits"], json!({"per_day": 7, "per_minute": 1000, "concurrent": 8, "body_max_bytes": 65536, "response_max_bytes": 1048576}));
     assert_eq!(pr["scope"], json!({"repos": ["example-org/one"]}));
     assert_eq!(pr["used_today"], 0);
 

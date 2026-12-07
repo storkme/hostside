@@ -82,7 +82,7 @@ rule below at once and binds nothing.
 | `[audit]` `retention_days` | 30 |
 | `[upstreams.<name>]` | where calls go, and the one place a credential is named: *Upstreams*, below |
 | `[capabilities."<name>"]` | below |
-| `[agents.<name>]` | a caller on the host: `listen = { path, uid }`, and `[agents.<name>.grants."<capability>"]` |
+| `[host_callers.<name>]` | a caller on the host: `listen = { path, uid }`, and `[host_callers.<name>.grants."<capability>"]`. Named `[agents.<name>]` until 2026-12-06: the old name is still read, with one warning (`<file>: `agents` is now `host_callers`; the old name is accepted for now`, at the check and once in the log at the start); a config that gives both is refused, naming both |
 
 Every capability:
 
@@ -92,7 +92,18 @@ Every capability:
 | `kind` | `backend`, `http_route`, `git_fetch` or `git_push` |
 | `upstream` | one of `[upstreams.*]`, of a kind this capability's kind goes with |
 | `description` | optional, 512 bytes: one line for a caller that asks what it holds |
-| `ceiling` | `per_day`, `concurrent`, `body_max_bytes` (at most 16 MiB, the front's own cap; `pack_max_bytes` is the same key by a push's name), `response_max_bytes` (at most 1 GiB): all required, none zero. `per_minute`: optional |
+| `ceiling` | optional, and every key of it optional (the owner's decision, 2026-12-06): a key left out is its **kind's default** (the table below), so a capability with no `ceiling` holds its kind's, and `ceiling = { per_day = 50 }` holds 50 a day and the default of the rest. The keys: `per_day`, `per_minute`, `concurrent`, `body_max_bytes` (at most 16 MiB, the front's own cap; `pack_max_bytes` is the same key by a push's name), `response_max_bytes` (at most 1 GiB): none zero. An operator may lower or raise any key, one at a time. `--check-config` prints, per capability, the ceiling in force and the keys that took the default. **A config written before that decision keeps its meaning:** a ceiling that gives the four keys that were required then (`per_day`, `concurrent`, `body_max_bytes`, `response_max_bytes`) and leaves `per_minute` out has no minute's limit, as it had none. In any other ceiling, `per_minute` left out is the kind's number |
+
+**Each kind's default ceiling.** The owner chose these numbers as the defaults (2026-12-06): strict rates, and sizes a tool can work with. A default is a security limit, never "unlimited". [deploy/sb-cap.toml](../deploy/sb-cap.toml) writes each of its ceilings whole; its numbers are its own.
+
+| kind | `per_day` | `per_minute` | `concurrent` | `body_max_bytes` | `response_max_bytes` |
+|---|---|---|---|---|---|
+| `backend` | 200 | 10 | 2 | 65536 | 1048576 |
+| `http_route` | 50 | 5 | 2 | 65536 | 1048576 |
+| `git_push` | 100 | 10 | 2 | 16777216 (`pack_max_bytes`) | 1048576 |
+| `git_fetch` | 200 | 20 | 4 | 2097152 | 268435456 |
+
+A ceiling that leaves `per_minute` out, and is not one of those written whole as before, therefore has a minute's limit. `sb-cap --check-config` says it in one line per capability, after its rules hold and before the `ok:` line: `capabilities."<name>": ceiling in force: per_day = 50, per_minute = 5, concurrent = 2, body_max_bytes = 65536, response_max_bytes = 1048576; from the http_route default: per_day, per_minute, concurrent, body_max_bytes, response_max_bytes` (a push's key is named `pack_max_bytes`; `none` when nothing took the default, and `per_minute = none` for a ceiling written whole as before 2026-12-06, without it).
 
 `kind = "backend"` (upstream: `unix`): a call to a tool on this host.
 
@@ -116,7 +127,7 @@ of an HTTP API.
 | `permissions` | on a `github_app` upstream, required and never empty: the token's permissions, all of them (below). Never `contents = "write"`: a route reads a repository's contents and never changes them, which is a `git_push`'s alone |
 | `repos` | on a `github_app` upstream, optional: a ceiling on every grant's `scope.repos` |
 | `github_pull_head_prefix` | on a `github_app` upstream, optional: the head branches that are the capability's own (*Pull requests of one's own*, below). What may follow `refs/heads/`, by the rules of a push's `branch_prefix`, and like it **a grant may narrow it and never widen it**. Required by either of the next two, and refused alone: it would hold nothing |
-| `github_pull_placeholder` | the ownership rule: which placeholder names a pull request. Taken only where the template begins `/repos/{owner}/{repo}/pulls/{p}` or `/repos/{owner}/{repo}/issues/{p}`, `{owner}` and `{repo}` being the two GitHub placeholders above and `{p}` this one: anywhere else the number is not a pull request's (`…/issues/comments/{id}` is a comment's). The `permissions` must hold `pull_requests`, at either level (the rule asks GitHub with the capability's own token), and **the ceiling must have `per_minute`** (*Limits*) |
+| `github_pull_placeholder` | the ownership rule: which placeholder names a pull request. Taken only where the template begins `/repos/{owner}/{repo}/pulls/{p}` or `/repos/{owner}/{repo}/issues/{p}`, `{owner}` and `{repo}` being the two GitHub placeholders above and `{p}` this one: anywhere else the number is not a pull request's (`…/issues/comments/{id}` is a comment's). The `permissions` must hold `pull_requests`, at either level (the rule asks GitHub with the capability's own token), and **the ceiling in force must have a `per_minute`** (*Limits*): given, or the kind's default. Only a ceiling written whole as before 2026-12-06, with the four keys once required and no `per_minute`, has none, and the check refuses it here (`ceiling.per_minute: required with github_pull_placeholder`), as it always did |
 | `github_pull_head_key` | which key of the body names the head of a new pull request: one of `body_keys` |
 | `body_keys`, `no_mentions`, `body_values` | optional: the body rules (same section), each off unless set. `body_keys = ["body"]`: the body is a JSON object with these top-level keys and no other, each value a string, a number or a boolean. `no_mentions = ["body"]`: these keys' values hold no `@`. `body_values = { state = ["closed"] }`: the strings this key may be (1 to 32 of them, 256 bytes each at most). A key is `[A-Za-z0-9_-]{1,64}`, named once; a list is not empty. **`body_keys` is required by the others** (and by `github_pull_head_key`), which name only keys it lists. **Never on a capability whose methods include `GET` or `HEAD`**, which carry no body |
 
@@ -362,7 +373,7 @@ Where they come from:
   and sends them to the runner, which registers them here. A client of the
   broker can choose among its agent's grants by name and can never write
   one.
-- **A host agent's**: `[agents.<name>.grants]` here, checked when the
+- **A host caller's**: `[host_callers.<name>.grants]` here, checked when the
   config is.
 
 ## `register.sock`: the runner's side
@@ -588,7 +599,10 @@ five seconds ago, and once more with a fresh token after a `401` to an
 older one) and at most four mints in all (two for each, since the cache
 can be emptied between the question and the call), and may wait six
 seconds (three for each), which is why a capability with
-the ownership rule must have `per_minute` in its ceiling: without it one
+the ownership rule must have a `per_minute` that is a number (written, or
+the kind's default; only a ceiling written whole as before 2026-12-06, with
+the four keys once required and no `per_minute`, has none, and the check
+refuses such a route), for without it one
 sandbox could spend a day's count in one burst against a quota that every
 agent of the installation shares. **With it, an agent still can, across
 sandboxes**: `per_minute` and `concurrent` are counted per sandbox, so
@@ -1341,12 +1355,16 @@ was is in the audit, by the time.
 - Credentials in `/etc/sb-cap/keys`, the gateway's user's alone (`0700`,
   files `0400`). `systemctl kill -s HUP sb-cap` after a key or a secret
   is rotated.
-- [deploy/sb-cap.tmpfiles.conf](../deploy/sb-cap.tmpfiles.conf):
+- [deploy/sb-cap.tmpfiles.conf](../deploy/sb-cap.tmpfiles.conf), installed
+  as `/etc/tmpfiles.d/sb-cap.conf` by `scripts/install.sh`:
   `/run/sb-cap` is made by tmpfiles, not by the unit, so it outlives a
-  restart of the gateway and the runner's view of it stays true.
-- The runner's config names the two sockets and the gateway's uid
-  (`cap_front_sock`, `cap_register_sock`, `cap_service_uid`:
-  [runner.md](runner.md), *Config*).
+  restart of the gateway and the runner's view of it stays true. A host
+  caller's own socket directory goes in `/etc/tmpfiles.d/sb-cap-callers.conf`.
+- The runner's config turns capabilities on with `cap_service_uid` alone, the gateway's uid
+  as its user's name or as a number; the two sockets default to these paths unless
+  `cap_front_sock` and `cap_register_sock` name others, the front binary defaults to
+  `sb-cap-front` beside the running `sb-runner`, and `cap_uid_base` to 920000, the base every
+  example gives the fronts ([runner.md](runner.md), *Config*).
 - **A restart** drops calls in flight. The runner reconnects within a
   tenth of a second and syncs, and running guests have their grants
   again, their counters starting from nothing.
@@ -1725,8 +1743,9 @@ stack's guest and the proof's guests were each at CID 3, at the same time.
 #### Bigger sandboxes in the held stack
 
 `dev` has the broker's own ceilings, 1024 MB of memory and 4096 MB of disk a sandbox, and 2 vCPUs (its group's).
-`SB_HOLD_MEM_MB_MAX` (whole MB, 1024 to 8192) and `SB_HOLD_DISK_MB_MAX` (4096 to 32768) set `dev`'s `mem_mb_max` and
-`disk_mb_max`; each is optional and set but empty is refused, and unset leaves the generated configs as they were. The
+`SB_HOLD_MEM_MB_MAX` (whole MB, 1024 to 8192) and `SB_HOLD_DISK_MB_MAX` (4096 to 32768) set `dev`'s `mem_mib_max` and
+`disk_mib_max` (the broker's keys since 2026-12-06; the generated config is written with the new names alone, so the broker
+says no warning); each is optional and set but empty is refused, and unset leaves the generated configs as they were. The
 bounds are a proposal: 8192 MB because two running guests then cost 2 x (8192 + 224) MB of the runner's memory budget, and
 32768 MB because four kept sandboxes of it are 128 GiB of sparse files. A create still asks for the size it wants: its
 defaults stay 512 MB and 1024 MB. What the runner needs to follow is written when a variable is set, and only then:
@@ -1764,7 +1783,8 @@ lists of `deploy/config.toml`'s example and SPEC.md's table of the profiles agre
 
 No host name comes from the environment: an arbitrary list is a different decision. The value is checked on the host
 before Docker: its whole characters first, then each name against the set, no duplicate, no empty element, at most the four;
-unset is none, as ever, and **set but empty is refused**. `dev` has `switch = "own-profiles"`, so a client puts a
+unset is none, as ever, and **set but empty is refused**. `dev` has `widen = "own-profiles"` (`switch` before
+2026-12-06), so a client puts a
 sandbox on one of them, and back to `deny-all`, with `PUT /v1/sandboxes/<name>/profile` `{"profile": "github"}` (or
 names it in a create, which a create's `source.git` needs: its host must be on the create profile); `GET /v1/status`
 lists `deny-all` and the names. The start reads the generated broker config and refuses to go on unless `dev` has exactly
@@ -1812,7 +1832,7 @@ deployment names its own.
 | capability | `jira.mcp`: an `http_route`, `POST` and `DELETE`, one path (`/v2/mcp` by default) | `tools.mcp`: a `backend`, `GET`, `POST` and `DELETE`, paths under `/mcp` (the server answers a `GET`, with its 405 if it likes) |
 | URL | `http://localhost/call/jira.mcp/v2/mcp` over the socket | `http://localhost/call/tools.mcp/mcp` over `$SB_CAP_SOCK`, or `http://127.0.0.1:<port>/call/tools.mcp/mcp` through `sb-cap-relay --port <port>` |
 | goes to | an `http` upstream whose `auth` is `bearer_file`: the gateway adds `Authorization: Bearer …`. By default the stand-in, on loopback in the container, with a token made at run time | a `unix` upstream, `$SB_HOLD_DIR/dev/tool.sock`: a server **the caller runs on the host**, as the invoking user |
-| grant | `[agents.dev.grants."jira.mcp"]` in the gateway's menu: `GET /_grants` shows it (with `SB_HOLD_HOST_PR=1` the host agent also holds `github.pr`, below) | the broker's agent `dev` holds `tools.mcp`, in the grant set **`tools`** (`{"grant_set": "tools"}` in a create). `read` and `work` are as they were, because this check and these docs name their exact lists; a guest that needs both writes the names out, `{"grants": ["git.fetch", …, "tools.mcp"]}`, since a create takes a set or a list and not both |
+| grant | `[host_callers.dev.grants."jira.mcp"]` in the gateway's menu: `GET /_grants` shows it (with `SB_HOLD_HOST_PR=1` the host agent also holds `github.pr`, below) | the broker's agent `dev` holds `tools.mcp`, in the grant set **`tools`** (`{"grant_set": "tools"}` in a create). `read` and `work` are as they were, because this check and these docs name their exact lists; a guest that needs both writes the names out, `{"grants": ["git.fetch", …, "tools.mcp"]}`, since a create takes a set or a list and not both |
 
 *The host leg.* The stand-in answers as a hosted MCP service was seen to: every request gets `200 text/event-stream` with one `event: message` (JSON-RPC and tool errors too), a notification `202`, `Accept` must name both `application/json` and `text/event-stream` (else `406`), `initialize` issues `Mcp-Session-Id` and a later request needs one but it is not judged, `DELETE` is `200` empty, no or a wrong bearer is `401` with `WWW-Authenticate` (the gateway passes both on as the upstream's own, with no `Capability-Refusal`), and `tools/list` is over 40 KB. A `GET`, which that service answers with an event stream held open, is not on the route: the gateway refuses it, `405 bad_request`. The headers that go on are `content-type`, `accept`, `mcp-session-id` and
 `mcp-protocol-version`, and **no other** (*The menu*): a caller's `Authorization` is not refused, it
@@ -1824,7 +1844,7 @@ reaches it only through the gateway can read its log of what it was sent.
 
 *The host agent's pull request, and its switch.* By default the host agent `dev` holds `jira.mcp` and nothing
 else. **`SB_HOLD_HOST_PR=1`** (the one value it takes; anything else is refused at the start) also gives it
-`github.pr`, in the gateway's own config (`[agents.dev.grants."github.pr"]`, *Where they come from*), so that the
+`github.pr`, in the gateway's own config (`[host_callers.dev.grants."github.pr"]`, *Where they come from*), so that the
 caller on the host can open a pull request itself, holding no token of the code host's:
 `POST http://localhost/call/github.pr/repos/<owner>/<repo>/pulls` over `cap.sock`. The grant's scope is the one the
 broker's `dev` gives a sandbox for `github.pr`: the same `repos` and the same `branch_prefix` for the head
@@ -2116,9 +2136,12 @@ Of the kinds that carry a credential:
   three for the question and three for the call. A token is new once an
   hour for each repository and set of permissions, and also after a
   reload, when the cache's oldest entry is pushed out, and after a `401`
-  to an older one. A capability on a GitHub App upstream that has no
-  `per_minute` (only the ownership rule requires it) can cost up to four
-  requests to GitHub per counted call in a token's first seconds. **The
+  to an older one. A capability on a GitHub App upstream can cost up to
+  four requests to GitHub per counted call in a token's first seconds,
+  whatever its `per_minute` (every ceiling has one, written or the kind's
+  default; only one written whole as before 2026-12-06, without it, has
+  none, and only a capability without the ownership rule may be written
+  so). **The
   token's age is the gateway's wall clock in whole seconds**, so a clock
   step can misjudge "new" for a few seconds either way: a token taken
   for old is refused for what it says, and one taken for new is asked

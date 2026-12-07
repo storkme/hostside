@@ -1,0 +1,366 @@
+//! The broker's JSON, as a person reads it: aligned columns, sizes in
+//! KiB/MiB/GiB, durations as 4m30s, times as how long ago or how soon.
+
+use crate::api::fields;
+use crate::units::{fmt_bytes, fmt_ms, when, MIB};
+use serde_json::Value;
+
+/// Rows as aligned columns, two spaces apart; the last column is not padded.
+pub fn table(rows: &[Vec<String>]) -> String {
+    let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let mut width = vec![0usize; cols];
+    for r in rows {
+        for (i, c) in r.iter().enumerate() {
+            width[i] = width[i].max(c.chars().count());
+        }
+    }
+    let mut out = String::new();
+    for r in rows {
+        let mut line = String::new();
+        for (i, c) in r.iter().enumerate() {
+            if i + 1 < r.len() {
+                line.push_str(&format!("{c:<w$}  ", w = width[i]));
+            } else {
+                line.push_str(c);
+            }
+        }
+        out.push_str(line.trim_end());
+        out.push('\n');
+    }
+    out
+}
+
+fn s<'a>(v: &'a Value, k: &str) -> &'a str {
+    v.get(k).and_then(Value::as_str).unwrap_or("")
+}
+
+fn u(v: &Value, k: &str) -> Option<u64> {
+    v.get(k).and_then(Value::as_u64)
+}
+
+fn dash(x: Option<String>) -> String {
+    x.unwrap_or_else(|| "-".into())
+}
+
+fn mib(n: Option<u64>) -> Option<String> {
+    n.map(|n| fmt_bytes(n * MIB))
+}
+
+fn names(v: Option<&Value>) -> Option<String> {
+    let a = v?.as_array()?;
+    Some(if a.is_empty() { "(none)".into() } else { a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ") })
+}
+
+/// `in 4m30s` for a running sandbox's expiry, `-` for none.
+fn expiry(v: &Value) -> String {
+    match v.get("expires_at").and_then(Value::as_str) {
+        Some(t) => when(t),
+        None => "-".into(),
+    }
+}
+
+/// `GET /v1/sandboxes`.
+pub fn sandboxes(v: &Value) -> String {
+    let list = v.get("sandboxes").and_then(Value::as_array).cloned().unwrap_or_default();
+    if list.is_empty() {
+        return "no sandboxes\n".into();
+    }
+    let mut rows = vec![["NAME", "STATUS", "PROFILE", "KEPT", "VCPUS", "MEM", "DISK", "EXPIRES", "TASK"]
+        .iter()
+        .map(|c| c.to_string())
+        .collect::<Vec<_>>()];
+    for b in &list {
+        let disk = match (u(b, "disk_used_bytes"), fields::read(b, fields::DISK_READ)) {
+            (Some(used), Some(size)) => format!("{}/{}", fmt_bytes(used), fmt_bytes(size * MIB)),
+            (None, size) => dash(mib(size)),
+            (Some(used), None) => fmt_bytes(used),
+        };
+        rows.push(vec![
+            s(b, "name").into(),
+            s(b, "status").into(),
+            s(b, "profile").into(),
+            if b.get("persistent").and_then(Value::as_bool) == Some(true) { "yes" } else { "no" }.into(),
+            dash(u(b, "vcpus").map(|n| n.to_string())),
+            dash(mib(fields::read(b, fields::MEM_READ))),
+            disk,
+            expiry(b),
+            s(b, "task").into(),
+        ]);
+    }
+    table(&rows)
+}
+
+/// `GET /v1/sandboxes`, for `ls -q`: the names alone, one per line.
+pub fn sandbox_names(v: &Value) -> String {
+    v.get("sandboxes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|b| b.get("name").and_then(Value::as_str))
+        .map(|n| format!("{n}\n"))
+        .collect()
+}
+
+/// One sandbox object, as `key  value` lines.
+pub fn sandbox(b: &Value) -> String {
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut add = |k: &str, v: String| rows.push(vec![k.to_string(), v]);
+    add("name", s(b, "name").into());
+    add("status", s(b, "status").into());
+    if !s(b, "task").is_empty() {
+        add("task", s(b, "task").into());
+    }
+    add("profile", s(b, "profile").into());
+    if let Some(g) = names(b.get("grants")) {
+        add("grants", g);
+    }
+    add("kept", if b.get("persistent").and_then(Value::as_bool) == Some(true) { "yes (a persistent workspace)" } else { "no" }.into());
+    add("vcpus", dash(u(b, "vcpus").map(|n| n.to_string())));
+    let mut mem = dash(mib(fields::read(b, fields::MEM_READ)));
+    if let Some(a) = u(b, "mem_available_bytes") {
+        mem.push_str(&format!(" ({} available)", fmt_bytes(a)));
+    }
+    add("memory", mem);
+    let mut disk = dash(mib(fields::read(b, fields::DISK_READ)));
+    let mut notes = Vec::new();
+    if let Some(used) = u(b, "disk_used_bytes") {
+        notes.push(format!("{} used", fmt_bytes(used)));
+    }
+    if let Some(free) = u(b, "work_free_bytes") {
+        notes.push(format!("{} free in /work", fmt_bytes(free)));
+    }
+    if !notes.is_empty() {
+        disk.push_str(&format!(" ({})", notes.join(", ")));
+    }
+    add("disk", disk);
+    add("cwd", s(b, "cwd").into());
+    for (k, label) in [("created_at", "created"), ("last_used_at", "last used"), ("expires_at", "expires")] {
+        if let Some(t) = b.get(k).and_then(Value::as_str) {
+            add(label, format!("{t} ({})", when(t)));
+        }
+    }
+    if let Some(snap) = b.get("snapshot").filter(|v| v.is_object()) {
+        let mut t = dash(u(snap, "size_bytes").map(fmt_bytes));
+        match snap.get("expires_at").and_then(Value::as_str) {
+            Some(e) => t.push_str(&format!(", kept until {e} ({})", when(e))),
+            None => t.push_str(", kept with no expiry"),
+        }
+        add("workspace", t);
+    }
+    if let Some(us) = b.get("usage").filter(|v| v.is_object()) {
+        add("last session", usage(us));
+    }
+    table(&rows)
+}
+
+/// A stop's `usage`: `ran 4m30s, cpu 1.4s, in 12 KiB, out 7.4 KiB`.
+pub fn usage(us: &Value) -> String {
+    let part = |k: &str, f: &dyn Fn(u64) -> String| u(us, k).map(f).unwrap_or_else(|| "-".into());
+    format!(
+        "ran {}, cpu {}, in {}, out {}",
+        part("duration_ms", &fmt_ms),
+        part("active_cpu_ms", &fmt_ms),
+        part("ingress_bytes", &fmt_bytes),
+        part("egress_bytes", &fmt_bytes)
+    )
+}
+
+/// `POST …/stop`.
+pub fn stopped(b: &Value) -> String {
+    let mut out = format!("{} {}", s(b, "name"), s(b, "status"));
+    if let Some(us) = b.get("usage").filter(|v| v.is_object()) {
+        out.push_str(&format!(": {}", usage(us)));
+    }
+    if let Some(snap) = b.get("snapshot").filter(|v| v.is_object()) {
+        match snap.get("expires_at").and_then(Value::as_str) {
+            Some(e) => out.push_str(&format!("; workspace kept until {e} ({})", when(e))),
+            None => out.push_str("; workspace kept"),
+        }
+    }
+    out.push('\n');
+    out
+}
+
+/// `extend`, `profile`, `grants`, `resume`: the one line that changed.
+pub fn changed(b: &Value) -> String {
+    let mut parts = vec![format!("{} {}", s(b, "name"), s(b, "status")), format!("profile {}", s(b, "profile"))];
+    if let Some(g) = names(b.get("grants")) {
+        parts.push(format!("grants {g}"));
+    }
+    if let Some(t) = b.get("expires_at").and_then(Value::as_str) {
+        parts.push(format!("expires {}", when(t)));
+    }
+    parts.join(", ") + "\n"
+}
+
+fn cmd_flags(c: &Value) -> String {
+    let mut f: Vec<String> = Vec::new();
+    if let Some(sig) = c.get("signal").and_then(Value::as_str) {
+        f.push(sig.to_string());
+    }
+    for k in ["timed_out", "capped", "log_full", "oom"] {
+        if c.get(k).and_then(Value::as_bool) == Some(true) {
+            f.push(k.to_string());
+        }
+    }
+    f.join(",")
+}
+
+fn cmd_took(c: &Value) -> String {
+    let start = c.get("started_at").and_then(Value::as_str).and_then(crate::units::parse_time_ms);
+    let end = c.get("ended_at").and_then(Value::as_str).and_then(crate::units::parse_time_ms);
+    match (start, end) {
+        (Some(a), Some(b)) if b >= a => fmt_ms((b - a) as u64),
+        (Some(a), None) => format!("{} so far", fmt_ms((crate::units::now_ms() - a).max(0) as u64)),
+        _ => "-".into(),
+    }
+}
+
+/// `GET …/commands`.
+pub fn commands(v: &Value) -> String {
+    let list = v.get("commands").and_then(Value::as_array).cloned().unwrap_or_default();
+    if list.is_empty() {
+        return "no commands\n".into();
+    }
+    let mut rows = vec![["ID", "STATUS", "EXIT", "STARTED", "TOOK", "NOTES"].iter().map(|c| c.to_string()).collect::<Vec<_>>()];
+    for c in &list {
+        rows.push(vec![
+            s(c, "id").into(),
+            s(c, "status").into(),
+            dash(c.get("exit_code").and_then(Value::as_i64).map(|n| n.to_string())),
+            c.get("started_at").and_then(Value::as_str).map(when).unwrap_or_else(|| "-".into()),
+            cmd_took(c),
+            cmd_flags(c),
+        ]);
+    }
+    table(&rows)
+}
+
+/// `GET …/commands/<id>`.
+pub fn command(c: &Value) -> String {
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut add = |k: &str, v: String| rows.push(vec![k.to_string(), v]);
+    add("id", s(c, "id").into());
+    add("status", s(c, "status").into());
+    add("exit code", dash(c.get("exit_code").and_then(Value::as_i64).map(|n| n.to_string())));
+    for (k, label) in [("started_at", "started"), ("ended_at", "ended")] {
+        if let Some(t) = c.get(k).and_then(Value::as_str) {
+            add(label, format!("{t} ({})", when(t)));
+        }
+    }
+    add("took", cmd_took(c));
+    let f = cmd_flags(c);
+    if !f.is_empty() {
+        add("notes", f);
+    }
+    table(&rows)
+}
+
+/// `GET /v1/status`.
+pub fn status(v: &Value) -> String {
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut add = |k: &str, v: String| rows.push(vec![k.to_string(), v]);
+    add("agent", s(v, "agent").into());
+    add("budget", fields::read_str(v, fields::BUDGET_READ).unwrap_or("(none)").into());
+    add("profile rule", s(v, "profile_rule").into());
+    add("profiles", dash(names(v.get("profiles"))));
+    add("grants", dash(names(v.get("grants"))));
+    if let Some(sets) = v.get("grant_sets").and_then(Value::as_object) {
+        for (name, g) in sets {
+            add(&format!("grant set {name}"), dash(names(Some(g))));
+        }
+    }
+    if let Some(d) = v.get("default_grant_set").and_then(Value::as_str) {
+        add("default grant set", d.into());
+    }
+    let caps = v.get("caps").cloned().unwrap_or(Value::Null);
+    let us = v.get("usage").cloned().unwrap_or(Value::Null);
+    let of = |used: Option<String>, cap: Option<String>| match (used, cap) {
+        (Some(a), Some(b)) => format!("{a} of {b}"),
+        (Some(a), None) => format!("{a} (no cap)"),
+        (None, Some(b)) => format!("- of {b}"),
+        (None, None) => "-".into(),
+    };
+    add("cpu this month", of(u(&us, "group_cpu_ms").map(fmt_ms), u(&caps, "cpu_ms_month").map(fmt_ms)));
+    add("cpu today", of(u(&us, "group_cpu_ms_today").map(fmt_ms), u(&caps, "cpu_ms_day").map(fmt_ms)));
+    add("workspaces", of(u(&us, "workspaces").map(|n| n.to_string()), u(&caps, "workspaces_max").map(|n| n.to_string())));
+    add("disk held", dash(u(&us, "disk_bytes").map(fmt_bytes)));
+    add("running at most", u(&caps, "running").map(|n| n.to_string()).unwrap_or_else(|| "no cap".into()));
+    add("vcpus a sandbox", dash(u(&caps, "vcpus_per_sandbox").map(|n| n.to_string())));
+    add("memory a sandbox", dash(mib(fields::read(&caps, fields::MEM_MAX_READ))));
+    add("disk a sandbox", dash(mib(fields::read(&caps, fields::DISK_MAX_READ))));
+    add("session at most", dash(u(&caps, "timeout_max_ms").map(fmt_ms)));
+    add("extend at most", dash(u(&caps, "extend_max_ms").map(fmt_ms)));
+    add("upload at most", dash(u(&caps, "upload_max_bytes").map(fmt_bytes)));
+    add("output at most", dash(u(&caps, "stream_byte_cap").map(fmt_bytes)));
+    let kept = match (caps.get("persistent_allowed").and_then(Value::as_bool), u(&caps, "max_persistent")) {
+        (Some(true), Some(n)) => format!("yes, {n} at most"),
+        (Some(true), None) => "yes".into(),
+        (Some(false), _) => "no".into(),
+        _ => "-".into(),
+    };
+    add("kept sandboxes", kept);
+    let n = v.get("sandboxes").and_then(Value::as_array).map(Vec::len).unwrap_or(0);
+    add("sandboxes", n.to_string());
+    table(&rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn columns_line_up() {
+        let t = table(&[
+            vec!["NAME".into(), "STATUS".into(), "TASK".into()],
+            vec!["sw-dev-10".into(), "running".into(), "a task".into()],
+            vec!["sw-dev-2".into(), "stopped".into(), "".into()],
+        ]);
+        assert_eq!(t, "NAME       STATUS   TASK\nsw-dev-10  running  a task\nsw-dev-2   stopped\n");
+    }
+
+    #[test]
+    fn a_list_and_a_sandbox() {
+        let b = json!({"name": "sw-dev-1", "task": "suite", "status": "stopped", "profile": "deny-all",
+            "persistent": true, "vcpus": 2, "cwd": "/work/sandbox", "mem_mb": 1024, "disk_mb": 2048,
+            "disk_used_bytes": 183_500_800u64, "created_at": "2026-11-08T12:00:00Z", "expires_at": null,
+            "snapshot": {"size_bytes": 183_500_816u64, "expires_at": null}});
+        let t = sandboxes(&json!({"sandboxes": [b.clone()]}));
+        let lines: Vec<&str> = t.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("NAME"));
+        assert!(lines[1].contains("sw-dev-1") && lines[1].contains("stopped") && lines[1].contains("yes"));
+        assert!(lines[1].contains("1 GiB") && lines[1].contains("175 MiB/2 GiB") && lines[1].ends_with("suite"));
+        assert_eq!(sandboxes(&json!({"sandboxes": []})), "no sandboxes\n");
+        assert_eq!(sandbox_names(&json!({"sandboxes": [b, {"name": "sw-dev-2"}]})), "sw-dev-1\nsw-dev-2\n");
+        assert_eq!(sandbox_names(&json!({"sandboxes": []})), "");
+
+        let d = sandbox(&b);
+        assert!(d.contains("memory     1 GiB\n"), "{d}");
+        assert!(d.contains("disk       2 GiB (175 MiB used)\n"), "{d}");
+        assert!(d.contains("workspace  175 MiB, kept with no expiry\n"), "{d}");
+        assert!(!d.contains("grants"), "no grants key, no line: {d}");
+        let newer = sandbox(&json!({"name": "x", "mem_mib": 512, "mem_mb": 1024}));
+        assert!(newer.lines().any(|l| l.starts_with("memory ") && l.ends_with(" 512 MiB")), "mem_mib first: {newer}");
+        let g = sandbox(&json!({"name": "x", "grants": []}));
+        assert!(g.lines().any(|l| l.starts_with("grants ") && l.ends_with(" (none)")), "{g}");
+    }
+
+    #[test]
+    fn a_stop_and_commands() {
+        let b = json!({"name": "sw-dev-1", "status": "stopped", "usage":
+            {"active_cpu_ms": 1433, "duration_ms": 270_000, "egress_bytes": 7555, "ingress_bytes": 12360}});
+        assert_eq!(stopped(&b), "sw-dev-1 stopped: ran 4m30s, cpu 1.4s, in 12 KiB, out 7.4 KiB\n");
+        let cs = json!({"commands": [
+            {"id": "c-2", "status": "finished", "exit_code": 137, "signal": "SIGKILL", "timed_out": true,
+             "capped": false, "log_full": false, "oom": false,
+             "started_at": "2026-11-08T12:00:00Z", "ended_at": "2026-11-08T12:00:05Z"},
+            {"id": "c-1", "status": "lost", "exit_code": null, "signal": null, "capped": false, "log_full": false,
+             "oom": false, "started_at": "2026-11-08T12:00:00Z", "ended_at": null}]});
+        let t = commands(&cs);
+        let l: Vec<&str> = t.lines().collect();
+        assert!(l[1].starts_with("c-2  finished  137") && l[1].contains("5s") && l[1].ends_with("SIGKILL,timed_out"), "{t}");
+        assert!(l[2].starts_with("c-1  lost      -"), "{t}");
+    }
+}

@@ -1,0 +1,16 @@
+name: Docs issue
+description: A broken link, unclear step, or mismatch between docs and code.
+title: "[docs] "
+labels: ["docs", "triage"]
+body:
+  - type: input
+    id: page
+    attributes:
+      label: Page or file
+      placeholder: "e.g. /docs/quickstart.html or docs/cap.md"
+  - type: textarea
+    id: details
+    attributes:
+      label: What's unclear or wrong?
+    validations:
+      required: true

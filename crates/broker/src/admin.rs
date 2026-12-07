@@ -303,7 +303,14 @@ fn what(r: &AuditRow) -> String {
             }
             out
         }
-        kind::STOP | kind::DELETE => format!("was {}", text(&d["was"])),
+        kind::STOP | kind::DELETE => {
+            let mut out = format!("was {}", text(&d["was"]));
+            if d["by"] == "control" {
+                out += if d["held"] == true { " (by control, held)" } else { " (by control)" };
+            }
+            out
+        }
+        kind::RELEASE => format!("hold released{}", if d["by"] == "control" { " (by control)" } else { "" }),
         kind::RESUME => {
             let mut out = format!("was {}, profile {}", text(&d["was"]), text(&d["profile"]));
             if let Some(mb) = d["disk_mb"].as_i64() {
@@ -460,7 +467,13 @@ pub fn ps_text(conn: &Connection, cfg: &Config, live: &BTreeMap<String, Result<B
             (Some(Err(_)), _) => "?".into(),
             _ => "-".into(),
         };
-        let shown_status = if *persistent && status == "stopped" { "stopped (kept)".to_string() } else { status.clone() };
+        let held: i64 = conn
+            .query_row("SELECT held FROM sandboxes WHERE id = ?1", params![id], |r| r.get(0))
+            .unwrap_or(0);
+        let mut shown_status = if *persistent && status == "stopped" { "stopped (kept)".to_string() } else { status.clone() };
+        if held == 1 {
+            shown_status += ", HELD";
+        }
         let mut cmds = Vec::new();
         let mut cst = conn
             .prepare("SELECT id, started_ms, kind FROM commands WHERE sandbox = ?1 AND status = 'running' ORDER BY rowid")

@@ -1,0 +1,381 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Quickstart · hostside</title>
+<meta name="description" content="Four setups, each one idea more than the one before. The files are in examples/, complete: every key they leave out has a default. A test loads each of">
+<link rel="canonical" href="https://hostside.dev/docs/quickstart.html">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="hostside">
+<meta property="og:title" content="Quickstart · hostside">
+<meta property="og:description" content="Four setups, each one idea more than the one before. The files are in examples/, complete: every key they leave out has a default. A test loads each of">
+<meta name="twitter:card" content="summary">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="./docs.css">
+<script>document.documentElement.classList.add("js");</script>
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<header class="topbar">
+  <a class="wm" href="../index.html"><b>host</b><i>side</i></a>
+  <a class="crumb" href="./index.html">Docs</a>
+  <a class="out" href="https://github.com/storkme/hostside">GitHub</a>
+</header>
+<div class="nav-bar">
+  <button type="button" class="nav-toggle" aria-expanded="false" aria-controls="site-nav">Contents</button>
+</div>
+<div class="shell">
+  <nav class="sidebar" id="site-nav" aria-label="Documentation">
+<div class="nav-sec">
+<h2>Start</h2>
+<ul>
+<li><a href="./index.html">Overview</a></li>
+<li><a href="./install.html">Install</a></li>
+<li><a href="./quickstart.html" aria-current="page">Quickstart</a></li>
+<li><a href="./run-it.html">Run it</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Concepts</h2>
+<ul>
+<li><a href="./channels.html">Ways out</a></li>
+<li><a href="./capabilities.html">Capabilities</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Guides</h2>
+<ul>
+<li><a href="./recipes.html">Recipes</a></li>
+<li><a href="./config-cookbook.html">Config cookbook</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Operate</h2>
+<ul>
+<li><a href="./config-map.html">Config map</a></li>
+<li><a href="./runner.html">The runner</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Security</h2>
+<ul>
+<li><a href="./security.html">Security model</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Reference</h2>
+<ul>
+<li><a href="./spec.html">API specification</a></li>
+<li><a href="./cli.html">Command-line client</a></li>
+<li><a href="./cap.html">The capability gateway</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Internals</h2>
+<ul>
+<li><a href="./engine.html">Engine</a></li>
+<li><a href="./layout.html">Layout</a></li>
+</ul>
+</div>
+  </nav>
+  <main class="content" id="content">
+    <article class="doc">
+<aside class="alpha-note" role="note"><strong>Alpha docs.</strong> This is alpha software. These pages have not been thoroughly reviewed yet, and they will change. Read the <a href="./security.html#known-gaps">known gaps</a> before you rely on it, or <a href="https://github.com/storkme/hostside/issues/new/choose">send feedback</a>.</aside>
+<h1 id="quickstart-the-config-from-nothing">Quickstart: the config, from nothing</h1>
+<p><em>Four setups, each one idea more than the one before. The files are in
+<a href="https://github.com/storkme/hostside/blob/main/examples/">examples/</a>, complete: every key they leave out has a default.
+A test loads each of them through the program that reads it, and holds this
+page to the files.</em></p>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>setup</th><th>files</th><th>lines</th><th>new idea</th></tr></thead><tbody><tr><td>1. <a href="#1-run-commands">Run commands</a></td><td>3</td><td>23</td><td>a client, a sandbox, no network</td></tr><tr><td>2. <a href="#2-install-dependencies">Install dependencies</a></td><td>3</td><td>25</td><td>a network profile, opened for a while</td></tr><tr><td>3. <a href="#3-open-a-pull-request">Open a pull request</a></td><td>4</td><td>80</td><td>the capability gateway, and grants</td></tr><tr><td>4. <a href="#4-a-model-cli-inside">A model CLI inside</a></td><td>4</td><td>100</td><td>a second upstream, and a bundle</td></tr></tbody></table></div>
+<p>This page is the config and nothing else. Building the programs, the
+kernel and the image, and installing them, is <a href="install.html">install.md</a>'s:
+<code>scripts/install.sh</code> puts the units and the tmpfiles lines of the programs'
+own directories (<code>/run/sandbox-broker</code>, <code>/run/sb-cap</code>) in place, and makes
+the users <code>sandbox-broker</code> and <code>sb-cap</code>. The client users, and the tmpfiles
+lines of the clients' socket directories (<code>/etc/tmpfiles.d/sandbox-broker-clients.conf</code>,
+and <code>/etc/tmpfiles.d/sb-cap-callers.conf</code> for a host caller of the gateway),
+are yours to make.
+<a href="config-cookbook.html">config-cookbook.md</a> has more setups, as additions to
+deploy/'s fuller files, and <a href="config-map.html">config-map.md</a> says which values
+must agree across the files.</p>
+<h2 id="1-run-commands">1. Run commands</h2>
+<p>One client, <code>assistant</code>, gets sandboxes with no network and no capability.
+Two programs: the broker, which the client talks to, and the runner, which
+boots the microVMs.</p>
+<p><code>examples/01-run-commands/config.toml</code>:</p>
+<pre tabindex="0"><code class="language-toml"><span class="hl-key">db_path</span> <span class="hl-punct">=</span> <span class="hl-string">"/var/lib/sandbox-broker/broker.db"</span>
+
+<span class="hl-section">[runners.main]</span>
+<span class="hl-key">socket</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/sb-runner/api.sock"</span>
+
+<span class="hl-section">[cap_groups.default]</span>
+
+<span class="hl-section">[agents.assistant]</span>
+<span class="hl-key">cap_group</span> <span class="hl-punct">=</span> <span class="hl-string">"default"</span>
+<span class="hl-key">listen</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"unix"</span><span class="hl-punct">,</span> <span class="hl-key">path</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/sandbox-broker/assistant/api.sock"</span><span class="hl-punct">,</span> <span class="hl-key">uid</span> <span class="hl-punct">=</span> <span class="hl-string">"assistant"</span> <span class="hl-punct">}</span>
+<span class="hl-key">timeout_max_ms</span> <span class="hl-punct">=</span> <span class="hl-number">1800000</span>
+<span class="hl-key">extend_max_ms</span> <span class="hl-punct">=</span> <span class="hl-number">600000</span>
+</code></pre>
+<ul>
+<li><code>db_path</code>: the broker's database, in the directory systemd gives the service (<code>StateDirectory=sandbox-broker</code>, so <code>/var/lib/sandbox-broker</code>).</li>
+<li><code>[runners.main] socket</code>: where the runner listens. The same path as the runner's <code>listen.path</code>.</li>
+<li><code>[cap_groups.default]</code>: a budget group. Empty, it sets no cap; every agent must name one.</li>
+<li><code>[agents.assistant]</code>: one client. <code>listen</code> is its own socket, and <code>uid</code> the only user that may connect to it: the socket is the client's identity, and there is no token.</li>
+<li><code>timeout_max_ms</code>, <code>extend_max_ms</code>: the longest a session may run, extends included, and the most one extend adds. These two have no default.</li>
+</ul>
+<p><code>sandbox-broker --check-config /etc/sandbox-broker/config.toml</code> prints the most this agent may ask:
+<code>agents: assistant 24 (1024 MiB mem, 4096 MiB disk, 8 workspaces, runner main); 24 long calls in all</code>.
+A sandbox is 1024 MiB of memory and a 2048 MiB disk unless the create asks
+otherwise, and its network is <code>deny-all</code>: no hostname at all.</p>
+<p><code>examples/01-run-commands/runner.toml</code>:</p>
+<pre tabindex="0"><code class="language-toml"><span class="hl-key">listen</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">path</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/sb-runner/api.sock"</span><span class="hl-punct">,</span> <span class="hl-key">uid</span> <span class="hl-punct">=</span> <span class="hl-string">"sandbox-broker"</span> <span class="hl-punct">}</span>
+<span class="hl-key">state_dir</span> <span class="hl-punct">=</span> <span class="hl-string">"/var/lib/sb-runner"</span>
+<span class="hl-key">jailer</span> <span class="hl-punct">=</span> <span class="hl-string">"/opt/sb-runner/jailer"</span>
+<span class="hl-key">firecracker</span> <span class="hl-punct">=</span> <span class="hl-string">"/opt/sb-runner/firecracker"</span>
+<span class="hl-key">proxy</span> <span class="hl-punct">=</span> <span class="hl-string">"/opt/sb-runner/sb-proxy"</span>
+<span class="hl-key">kernel</span> <span class="hl-punct">=</span> <span class="hl-string">"/var/lib/sb-runner/images/vmlinux-6.18.62"</span>
+<span class="hl-key">image</span> <span class="hl-punct">=</span> <span class="hl-string">"/var/lib/sb-runner/images/sandbox-base.ext4"</span>
+<span class="hl-key">vm_uid_base</span> <span class="hl-punct">=</span> <span class="hl-number">900000</span>
+<span class="hl-key">proxy_uid_base</span> <span class="hl-punct">=</span> <span class="hl-number">910000</span>
+<span class="hl-key">slots</span> <span class="hl-punct">=</span> <span class="hl-number">4</span>
+</code></pre>
+<ul>
+<li><code>listen</code>: the runner's socket, and the one user that may connect: the broker's.</li>
+<li><code>state_dir</code>: the guests' disks. <code>kernel</code> and <code>image</code> must be on its filesystem.</li>
+<li><code>jailer</code>, <code>firecracker</code>, <code>proxy</code>: the programs a guest is run with.</li>
+<li><code>vm_uid_base</code>, <code>proxy_uid_base</code>: slot <em>n</em>'s guest and its proxy run as these uids plus <em>n</em>. Ranges no other user is in.</li>
+<li><code>slots</code>: guests at once, at most.</li>
+</ul>
+<p>Memory binds before <code>slots</code> here. The runner's default budget is
+3584 MiB, and a guest costs its memory and 192 MiB more: two guests of
+1024 MiB fit (2432), a third does not. <code>[limits] mem_budget_mib</code> raises it.</p>
+<p><code>examples/01-run-commands/sandbox-broker-clients.conf</code>:</p>
+<pre tabindex="0"><code class="language-text">d /run/sandbox-broker/assistant  2750 sandbox-broker assistant -
+</code></pre>
+<p>The client's socket directory, one line per agent, which goes in
+<code>/etc/tmpfiles.d/sandbox-broker-clients.conf</code>: the install wrote that file
+as a commented template and never replaces it, and <code>assistant</code> is a user
+you make. (<code>/run/sandbox-broker</code> itself is the program's line, in the
+<code>/etc/tmpfiles.d/sandbox-broker.conf</code> the install put in place.) The
+broker makes the socket 0660, and the leading 2 (setgid) gives it the
+directory's group, the client's: without it the socket would be the
+broker's group and the client could not connect.</p>
+<p>As <code>assistant</code>:</p>
+<pre tabindex="0"><code class="language-sh">c<span class="hl-punct">(</span><span class="hl-punct">)</span> <span class="hl-punct">{</span> curl -s --unix-socket /run/sandbox-broker/assistant/api.sock <span class="hl-string">"</span><span class="hl-var">$@</span><span class="hl-string">"</span><span class="hl-punct">;</span> echo<span class="hl-punct">;</span> <span class="hl-punct">}</span>
+c -X POST http://broker/v1/sandboxes -d <span class="hl-string">'{"task":"hello"}'</span>
+c -X POST http://broker/v1/sandboxes/sw-assistant-1/commands -d <span class="hl-string">'{"command":"echo","args":["hi"]}'</span>
+</code></pre>
+<h2 id="2-install-dependencies">2. Install dependencies</h2>
+<p>The sandbox may open the network to a registry's hosts, and the broker
+closes it again.</p>
+<p><code>examples/02-install-dependencies/config.toml</code> adds:</p>
+<pre tabindex="0"><code class="language-toml"><span class="hl-key">switch</span> <span class="hl-punct">=</span> <span class="hl-string">"own-profiles"</span>
+<span class="hl-key">profiles</span><span class="hl-punct">.</span><span class="hl-key">deps-npm</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">allow</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"registry.npmjs.org"</span><span class="hl-punct">]</span> <span class="hl-punct">}</span>
+</code></pre>
+<ul>
+<li><code>profiles.&lt;name&gt;</code>: a named list of hosts. The proxy on the host lets the guest reach these and refuses every other.</li>
+<li><code>switch = "own-profiles"</code>: a running sandbox may move between <code>deny-all</code> and the agent's own profiles. The default, <code>tighten-only</code>, lets it only narrow.</li>
+</ul>
+<p>Nothing else changes: the runner's file is the same. An opened profile is
+cut back to <code>deny-all</code> after 900 s (<code>[sweep] network_open_secs</code>), or after
+the profile's own <code>open_secs</code>.</p>
+<p>Restart the broker with this config, create a sandbox and take its name
+from the answer:</p>
+<pre tabindex="0"><code class="language-sh">c -X POST http://broker/v1/sandboxes -d <span class="hl-string">'{"task":"deps"}'</span>
+c -X PUT http://broker/v1/sandboxes/<span class="hl-punct">&lt;</span>name from the answer<span class="hl-punct">&gt;</span>/profile -d <span class="hl-string">'{"profile":"deps-npm"}'</span>
+</code></pre>
+<h2 id="3-open-a-pull-request">3. Open a pull request</h2>
+<p>The sandbox clones one repository, pushes branches under <code>bot/</code> and opens
+pull requests from them. The credential is a GitHub App's key, held by a
+third program, the capability gateway (<code>sb-cap</code>); the guest holds nothing.</p>
+<p><code>examples/03-open-a-pull-request/sb-cap.toml</code>:</p>
+<pre tabindex="0"><code class="language-toml"><span class="hl-key">db_path</span> <span class="hl-punct">=</span> <span class="hl-string">"/var/lib/sb-cap/audit.db"</span>
+
+<span class="hl-section">[listen]</span>
+<span class="hl-key">front_sock</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/sb-cap/front.sock"</span>
+<span class="hl-key">register_sock</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/sb-cap/register.sock"</span>
+<span class="hl-key">runner_uid</span> <span class="hl-punct">=</span> <span class="hl-string">"root"</span>
+
+<span class="hl-section">[upstreams.github]</span>
+<span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"github_app"</span>
+<span class="hl-key">app_id</span> <span class="hl-punct">=</span> <span class="hl-number">123456</span>
+<span class="hl-key">installations</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">"example-org"</span> <span class="hl-punct">=</span> <span class="hl-number">98765432</span> <span class="hl-punct">}</span>
+<span class="hl-key">private_key_file</span> <span class="hl-punct">=</span> <span class="hl-string">"/etc/sb-cap/keys/github-app.pem"</span>
+
+<span class="hl-section">[capabilities."git.fetch"]</span>
+<span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"git_fetch"</span>
+<span class="hl-key">upstream</span> <span class="hl-punct">=</span> <span class="hl-string">"github"</span>
+<span class="hl-key">permissions</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">contents</span> <span class="hl-punct">=</span> <span class="hl-string">"read"</span> <span class="hl-punct">}</span>
+<span class="hl-key">ceiling</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">per_day</span> <span class="hl-punct">=</span> <span class="hl-number">200</span><span class="hl-punct">,</span> <span class="hl-key">per_minute</span> <span class="hl-punct">=</span> <span class="hl-number">20</span><span class="hl-punct">,</span> <span class="hl-key">concurrent</span> <span class="hl-punct">=</span> <span class="hl-number">4</span><span class="hl-punct">,</span> <span class="hl-key">body_max_bytes</span> <span class="hl-punct">=</span> <span class="hl-number">2097152</span><span class="hl-punct">,</span> <span class="hl-key">response_max_bytes</span> <span class="hl-punct">=</span> <span class="hl-number">268435456</span> <span class="hl-punct">}</span>
+
+<span class="hl-section">[capabilities."git.push"]</span>
+<span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"git_push"</span>
+<span class="hl-key">upstream</span> <span class="hl-punct">=</span> <span class="hl-string">"github"</span>
+<span class="hl-key">permissions</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">contents</span> <span class="hl-punct">=</span> <span class="hl-string">"write"</span> <span class="hl-punct">}</span>
+<span class="hl-key">branch_prefix</span> <span class="hl-punct">=</span> <span class="hl-string">"bot/"</span>
+<span class="hl-key">allow_update_existing</span> <span class="hl-punct">=</span> <span class="hl-keyword">true</span>
+<span class="hl-key">ceiling</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">per_day</span> <span class="hl-punct">=</span> <span class="hl-number">100</span><span class="hl-punct">,</span> <span class="hl-key">per_minute</span> <span class="hl-punct">=</span> <span class="hl-number">10</span><span class="hl-punct">,</span> <span class="hl-key">concurrent</span> <span class="hl-punct">=</span> <span class="hl-number">2</span><span class="hl-punct">,</span> <span class="hl-key">pack_max_bytes</span> <span class="hl-punct">=</span> <span class="hl-number">16777216</span><span class="hl-punct">,</span> <span class="hl-key">response_max_bytes</span> <span class="hl-punct">=</span> <span class="hl-number">1048576</span> <span class="hl-punct">}</span>
+
+<span class="hl-section">[capabilities."github.pr"]</span>
+<span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"http_route"</span>
+<span class="hl-key">upstream</span> <span class="hl-punct">=</span> <span class="hl-string">"github"</span>
+<span class="hl-key">permissions</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">pull_requests</span> <span class="hl-punct">=</span> <span class="hl-string">"write"</span><span class="hl-punct">,</span> <span class="hl-key">contents</span> <span class="hl-punct">=</span> <span class="hl-string">"read"</span> <span class="hl-punct">}</span>
+<span class="hl-key">methods</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"POST"</span><span class="hl-punct">]</span>
+<span class="hl-key">path_template</span> <span class="hl-punct">=</span> <span class="hl-string">"/repos/{owner}/{repo}/pulls"</span>
+<span class="hl-key">github_owner_placeholder</span> <span class="hl-punct">=</span> <span class="hl-string">"owner"</span>
+<span class="hl-key">github_repo_placeholder</span> <span class="hl-punct">=</span> <span class="hl-string">"repo"</span>
+<span class="hl-key">allow_headers</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"content-type"</span><span class="hl-punct">,</span> <span class="hl-string">"accept"</span><span class="hl-punct">,</span> <span class="hl-string">"x-github-api-version"</span><span class="hl-punct">]</span>
+<span class="hl-key">body_keys</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"title"</span><span class="hl-punct">,</span> <span class="hl-string">"body"</span><span class="hl-punct">,</span> <span class="hl-string">"head"</span><span class="hl-punct">,</span> <span class="hl-string">"base"</span><span class="hl-punct">,</span> <span class="hl-string">"draft"</span><span class="hl-punct">]</span>
+<span class="hl-key">github_pull_head_prefix</span> <span class="hl-punct">=</span> <span class="hl-string">"bot/"</span>
+<span class="hl-key">github_pull_head_key</span> <span class="hl-punct">=</span> <span class="hl-string">"head"</span>
+<span class="hl-key">ceiling</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">per_day</span> <span class="hl-punct">=</span> <span class="hl-number">50</span><span class="hl-punct">,</span> <span class="hl-key">per_minute</span> <span class="hl-punct">=</span> <span class="hl-number">5</span><span class="hl-punct">,</span> <span class="hl-key">concurrent</span> <span class="hl-punct">=</span> <span class="hl-number">2</span><span class="hl-punct">,</span> <span class="hl-key">body_max_bytes</span> <span class="hl-punct">=</span> <span class="hl-number">65536</span><span class="hl-punct">,</span> <span class="hl-key">response_max_bytes</span> <span class="hl-punct">=</span> <span class="hl-number">1048576</span> <span class="hl-punct">}</span>
+</code></pre>
+<ul>
+<li><code>[listen]</code>: <code>front_sock</code>, where each guest's capability front connects; <code>register_sock</code>, where the runner registers a guest and its grants; and <code>runner_uid</code>, the one user that may register.</li>
+<li><code>[upstreams.github]</code>: where the credential is. The App's id, its installation for each owner, and its key file (owned by <code>sb-cap</code>, mode 0400).</li>
+<li><code>[capabilities."&lt;name&gt;"]</code>: one thing a holder may do. Together they are the menu. <code>permissions</code> is what the minted token is cut down to; <code>ceiling</code> is the most any grant of it may allow; it has no default.</li>
+<li><code>git.push</code> takes only branches under <code>branch_prefix</code>; <code>github.pr</code> only pull requests whose head is under <code>github_pull_head_prefix</code>, and only the body keys listed.</li>
+</ul>
+<p><code>examples/03-open-a-pull-request/runner.toml</code> adds:</p>
+<pre tabindex="0"><code class="language-toml"><span class="hl-key">cap_front</span> <span class="hl-punct">=</span> <span class="hl-string">"/opt/sb-runner/sb-cap-front"</span>
+<span class="hl-key">cap_uid_base</span> <span class="hl-punct">=</span> <span class="hl-number">920000</span>
+<span class="hl-key">cap_front_sock</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/sb-cap/front.sock"</span>
+<span class="hl-key">cap_register_sock</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/sb-cap/register.sock"</span>
+<span class="hl-key">cap_service_uid</span> <span class="hl-punct">=</span> <span class="hl-number">950</span>
+</code></pre>
+<p><code>950</code> is the example's value. Replace it with <code>id -u sb-cap</code> on your host,
+or create the user with that uid.</p>
+<p>All five or none. The two sockets are the gateway's <code>[listen]</code> paths;
+<code>cap_service_uid</code> is the gateway's uid, as a number (<code>id -u sb-cap</code>).</p>
+<p><code>examples/03-open-a-pull-request/config.toml</code> adds:</p>
+<pre tabindex="0"><code class="language-toml"><span class="hl-section">[agents.assistant.grants."git.fetch"]</span>
+<span class="hl-key">scope</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">repos</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"example-org/example-repo"</span><span class="hl-punct">]</span> <span class="hl-punct">}</span>
+
+<span class="hl-section">[agents.assistant.grants."git.push"]</span>
+<span class="hl-key">scope</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">repos</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"example-org/example-repo"</span><span class="hl-punct">]</span><span class="hl-punct">,</span> <span class="hl-key">branch_prefix</span> <span class="hl-punct">=</span> <span class="hl-string">"bot/"</span> <span class="hl-punct">}</span>
+
+<span class="hl-section">[agents.assistant.grants."github.pr"]</span>
+<span class="hl-key">scope</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">repos</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"example-org/example-repo"</span><span class="hl-punct">]</span><span class="hl-punct">,</span> <span class="hl-key">branch_prefix</span> <span class="hl-punct">=</span> <span class="hl-string">"bot/"</span> <span class="hl-punct">}</span>
+</code></pre>
+<p>A grant gives this agent's sandboxes one capability of the menu, narrowed
+by <code>scope</code>: here one repository, and branches under <code>bot/</code>. The names must
+be the menu's.</p>
+<p><code>/run/sb-cap</code>, the gateway's socket directory, is the program's own
+tmpfiles line, in the <code>/etc/tmpfiles.d/sb-cap.conf</code> the install put in
+place; the example adds none for it. (A host agent that called the gateway
+itself would have its directory's line in
+<code>/etc/tmpfiles.d/sb-cap-callers.conf</code>: <a href="config-cookbook.html">config-cookbook.md</a>,
+setup 5.)</p>
+<p>A create names the grants it wants. With none named it gets none here:
+this agent has no <code>default_grant_set</code>.</p>
+<pre tabindex="0"><code class="language-sh">c -X POST http://broker/v1/sandboxes -d <span class="hl-string">'{"task":"pr","grants":["git.fetch","git.push","github.pr"]}'</span>
+</code></pre>
+<p>In the sandbox, <code>git clone cap::github/example-org/example-repo</code> goes
+through the gateway. Recipe 1 in <a href="recipes.html">recipes.md</a> runs the whole
+path, the refusals included.</p>
+<h2 id="4-a-model-cli-inside">4. A model CLI inside</h2>
+<p>A coding CLI runs in the sandbox with the network at <code>deny-all</code>. Its model
+calls go through the gateway, which adds the key.</p>
+<p><code>examples/04-model-cli/sb-cap.toml</code> adds:</p>
+<pre tabindex="0"><code class="language-toml"><span class="hl-section">[upstreams.model]</span>
+<span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"http"</span>
+<span class="hl-key">base</span> <span class="hl-punct">=</span> <span class="hl-string">"https://api.anthropic.com"</span>
+<span class="hl-key">auth</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"header_file"</span><span class="hl-punct">,</span> <span class="hl-key">header</span> <span class="hl-punct">=</span> <span class="hl-string">"x-api-key"</span><span class="hl-punct">,</span> <span class="hl-key">file</span> <span class="hl-punct">=</span> <span class="hl-string">"/etc/sb-cap/keys/anthropic.key"</span> <span class="hl-punct">}</span>
+<span class="hl-key">timeout_secs</span> <span class="hl-punct">=</span> <span class="hl-number">120</span>
+
+<span class="hl-section">[capabilities."model.messages"]</span>
+<span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"http_route"</span>
+<span class="hl-key">upstream</span> <span class="hl-punct">=</span> <span class="hl-string">"model"</span>
+<span class="hl-key">methods</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"POST"</span><span class="hl-punct">]</span>
+<span class="hl-key">path_template</span> <span class="hl-punct">=</span> <span class="hl-string">"/v1/messages"</span>
+<span class="hl-key">allow_headers</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"content-type"</span><span class="hl-punct">,</span> <span class="hl-string">"accept"</span><span class="hl-punct">,</span> <span class="hl-string">"anthropic-version"</span><span class="hl-punct">,</span> <span class="hl-string">"anthropic-beta"</span><span class="hl-punct">]</span>
+<span class="hl-key">allow_query_keys</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"beta"</span><span class="hl-punct">]</span>
+<span class="hl-key">ceiling</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">per_day</span> <span class="hl-punct">=</span> <span class="hl-number">2000</span><span class="hl-punct">,</span> <span class="hl-key">per_minute</span> <span class="hl-punct">=</span> <span class="hl-number">30</span><span class="hl-punct">,</span> <span class="hl-key">concurrent</span> <span class="hl-punct">=</span> <span class="hl-number">4</span><span class="hl-punct">,</span> <span class="hl-key">body_max_bytes</span> <span class="hl-punct">=</span> <span class="hl-number">4194304</span><span class="hl-punct">,</span> <span class="hl-key">response_max_bytes</span> <span class="hl-punct">=</span> <span class="hl-number">16777216</span> <span class="hl-punct">}</span>
+</code></pre>
+<p>A second upstream, with the key in a header from a file, and one route of
+it. Anything in a sandbox that holds the grant can spend the key, and what
+it sends leaves for the provider whatever the network profile.</p>
+<p><code>examples/04-model-cli/runner.toml</code> adds:</p>
+<pre tabindex="0"><code class="language-toml"><span class="hl-key">bundles</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">claude-bundle</span> <span class="hl-punct">=</span> <span class="hl-string">"/var/lib/sb-runner/images/claude-bundle.ext4"</span> <span class="hl-punct">}</span>
+</code></pre>
+<p><code>examples/04-model-cli/config.toml</code> adds:</p>
+<pre tabindex="0"><code class="language-toml"><span class="hl-key">bundle</span> <span class="hl-punct">=</span> <span class="hl-string">"claude-bundle"</span>
+</code></pre>
+<p><code>examples/04-model-cli/config.toml</code> adds:</p>
+<pre tabindex="0"><code class="language-toml"><span class="hl-section">[agents.assistant.grants."model.messages"]</span>
+</code></pre>
+<p>A bundle is a read-only image holding the CLI, mounted in the guest at
+<code>/opt/bundle</code>. The grant has no scope: the route names no repository.
+How the bundle is built, and what the client sets for each command, is in
+<a href="config-cookbook.html">config-cookbook.md</a>, setup 4.</p>
+      <nav class="pager" aria-label="Adjacent pages">
+        <a class="prev" href="./install.html"><span>Previous</span><strong>← Install</strong></a>
+        <a class="next" href="./run-it.html"><span>Next</span><strong>Run it →</strong></a>
+      </nav>
+      <footer class="doc-foot">
+        Source: <a href="https://github.com/storkme/hostside/blob/main/docs/quickstart.md">docs/quickstart.md</a>
+      </footer>
+    </article>
+  </main>
+  <aside class="toc" aria-label="On this page">
+<h2>On this page</h2>
+<ul>
+<li class="toc-2"><a href="#1-run-commands">1. Run commands</a></li>
+<li class="toc-2"><a href="#2-install-dependencies">2. Install dependencies</a></li>
+<li class="toc-2"><a href="#3-open-a-pull-request">3. Open a pull request</a></li>
+<li class="toc-2"><a href="#4-a-model-cli-inside">4. A model CLI inside</a></li>
+</ul>
+</aside>
+</div>
+<script>
+(function () {
+  var btn = document.querySelector(".nav-toggle");
+  var nav = document.getElementById("site-nav");
+  if (btn && nav) {
+    btn.addEventListener("click", function () {
+      var open = nav.classList.toggle("open");
+      btn.setAttribute("aria-expanded", open ? "true" : "false");
+    });
+    document.addEventListener("keydown", function (e) {
+      if (e.key === "Escape" && nav.classList.contains("open")) {
+        nav.classList.remove("open");
+        btn.setAttribute("aria-expanded", "false");
+        btn.focus();
+      }
+    });
+  }
+  var tocLinks = [].slice.call(document.querySelectorAll(".toc a[href^='#']"));
+  if (!tocLinks.length) return;
+  var targets = tocLinks.map(function (a) {
+    return { link: a, el: document.getElementById(a.getAttribute("href").slice(1)) };
+  }).filter(function (t) { return t.el; });
+  if (!targets.length) return;
+  function mark(active) {
+    targets.forEach(function (t) {
+      var on = t === active;
+      t.link.classList.toggle("active", on);
+      if (on) t.link.setAttribute("aria-current", "location");
+      else t.link.removeAttribute("aria-current");
+    });
+  }
+  function pick() {
+    var top = 96;
+    var cur = targets[0];
+    for (var i = 0; i < targets.length; i++) {
+      if (targets[i].el.getBoundingClientRect().top <= top) cur = targets[i];
+      else break;
+    }
+    mark(cur);
+  }
+  var ticking = false;
+  addEventListener("scroll", function () {
+    if (ticking) return;
+    ticking = true;
+    requestAnimationFrame(function () { ticking = false; pick(); });
+  }, { passive: true });
+  pick();
+})();
+</script>
+</body>
+</html>

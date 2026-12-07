@@ -3,9 +3,8 @@
 //! the trials' `06b-jailer-fg.sh` did). Its layout is the jailer's own,
 //! `<state_dir>/jail/<exec file's name>/<id>/root`, and what is in it is
 //! docs/runner.md's *State, and the jail*: hard links of the kernel, the
-//! image and the workspace disk; `/dev/vhost-vsock`, which the jailer does
-//! not make; and `vm.json`. The console and the sockets live outside it or
-//! are made by Firecracker (`v.sock`).
+//! image and the workspace disk, and `vm.json`. The console and the sockets
+//! live outside it or are made by Firecracker (`v.sock`).
 
 use std::fs;
 use std::io;
@@ -14,10 +13,6 @@ use std::path::{Path, PathBuf};
 use crate::config::Slot;
 use crate::linux;
 use crate::vmconfig;
-
-/// The device the jailer does not make: `/dev/vhost-vsock`, char 10 241.
-pub const VHOST_VSOCK_MAJOR: u32 = 10;
-pub const VHOST_VSOCK_MINOR: u32 = 241;
 
 #[derive(Clone, Debug)]
 pub struct Jail {
@@ -79,7 +74,7 @@ impl Jail {
         let dir = base.make_dir(id, 0o700).map_err(|e| io::Error::new(e.kind(), format!("the jail's directory: {e}")))?;
         let root = dir.make_dir("root", 0o700)?;
         // `/dev` is root's 0755: the guest walks it to its nodes and writes nothing there.
-        let dev = root.make_dir("dev", 0o755)?;
+        root.make_dir("dev", 0o755)?;
         root.hard_link(kernel, "vmlinux").map_err(|e| io::Error::new(e.kind(), format!("the kernel at {}: {e}", kernel.display())))?;
         root.set_entry("vmlinux", 0o444, None)?;
         root.hard_link(image, "rootfs.ext4").map_err(|e| io::Error::new(e.kind(), format!("the image at {}: {e}", image.display())))?;
@@ -89,10 +84,6 @@ impl Jail {
         }
         root.hard_link(disk, "work.ext4").map_err(|e| io::Error::new(e.kind(), format!("the disk at {}: {e}", disk.display())))?;
         root.set_entry("work.ext4", 0o600, Some((slot.vm_uid, slot.vm_uid)))?;
-        dev.mknod_char("vhost-vsock", VHOST_VSOCK_MAJOR, VHOST_VSOCK_MINOR, 0o600)?;
-        if linux::is_root() {
-            dev.set_entry("vhost-vsock", 0o600, Some((slot.vm_uid, slot.vm_uid)))?;
-        }
         let text = vmconfig::to_json(&vmconfig::vm_config_with(slot, vcpus, mem_mib, opts));
         root.write_new("vm.json", 0o644, text.as_bytes())?;
         // The jail's root is the slot's uid's once everything is in place (the jailer chmods it
@@ -170,13 +161,6 @@ mod tests {
         assert_eq!(m(&jail.root.join("vm.json")).mode() & 0o777, 0o644);
         let vm: serde_json::Value = serde_json::from_slice(&std::fs::read(jail.root.join("vm.json")).unwrap()).unwrap();
         assert_eq!(vm["vsock"]["guest_cid"], 3);
-        if linux::is_root() {
-            let node = jail.root.join("dev/vhost-vsock");
-            assert_eq!(m(&node).mode() & libc::S_IFMT, libc::S_IFCHR);
-            assert_eq!(m(&node).rdev(), libc::makedev(10, 241) as u64);
-            assert_eq!(m(&node).mode() & 0o777, 0o600);
-            assert_eq!(m(&node).uid(), 0);
-        }
         assert_eq!(m(&jail.root).mode() & 0o777, 0o700);
         assert_eq!(m(&jail.root.join("dev")).mode() & 0o777, 0o755);
         assert_eq!(m(&jail.dir).mode() & 0o777, 0o700);
@@ -229,8 +213,8 @@ mod tests {
 
     #[test]
     fn a_planted_symlink_is_never_followed() {
-        // What a stale jail could hold: `root/dev` a symlink to a directory the runner would then
-        // mknod and chown into. The build makes every directory new and enters none through a
+        // What a stale jail could hold: `root/dev` a symlink to a directory the jailer would then
+        // mknod into. The build makes every directory new and enters none through a
         // symlink: removed first (as the launcher does), the planted link goes with it unfollowed.
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");

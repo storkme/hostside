@@ -1,4 +1,5 @@
 use sandbox_broker::config::Config;
+use tracing::warn;
 use std::io::IsTerminal;
 use tracing_subscriber::EnvFilter;
 
@@ -63,6 +64,12 @@ async fn main() {
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| fail(&format!("{path}: {e}")));
     // Every problem, one per line, not the first alone.
     let cfg = Config::parse_all(&text).unwrap_or_else(|problems| fail(&sandbox_broker::config::problem_lines(&path, &problems)));
+    // An old key name (the renames of 2026-12-06) is taken, and said once:
+    // here (a warning on stderr), and in the log at the start below.
+    let old_names = cfg.old_name_lines(&path);
+    // A named scope no grant uses is a warning of `--check-config`'s alone:
+    // nothing is wrong, and a start has no use for the line.
+    let unused_scopes = cfg.unused_scope_lines(&path);
     if check {
         // Every listener's uid resolves as it would at start: a name that
         // does not would stop the start just the same. Nothing is bound, no
@@ -81,6 +88,13 @@ async fn main() {
         if !problems.is_empty() {
             fail(&sandbox_broker::config::problem_lines(&path, &problems));
         }
+        // A warning on stderr, as sb-cap's are (`allow_private`), behind the
+        // program's name: stdout is the report alone, so a script that takes
+        // it as such, or `>/dev/null`s it, cannot lose the line. The old key
+        // names, then the named scopes no grant uses.
+        for line in old_names.iter().chain(unused_scopes.iter()) {
+            eprintln!("sandbox-broker: WARNING: {line}");
+        }
         println!("config OK: {path}: {} agent(s), {} runner(s)", cfg.agents.len(), cfg.runners.len());
         for (name, r) in &cfg.runners {
             println!("runner {name}: {}", r.socket.display());
@@ -92,12 +106,23 @@ async fn main() {
         let each: Vec<String> = cfg
             .agents
             .iter()
-            .map(|(n, a)| format!("{n} {} ({} MiB mem, {} MiB disk, {} workspaces, runner {})", a.long_calls_max, a.mem_mb_max, a.disk_mb_max, cfg.workspaces_max(n), cfg.runner(n)))
+            .map(|(n, a)| format!("{n} {} ({} MiB mem, {} MiB disk, {} workspaces, runner {})", a.long_calls_max, a.mem_mib_max, a.disk_mib_max, cfg.workspaces_max(n), cfg.runner(n)))
             .collect();
         let sum: usize = cfg.agents.values().map(|a| a.long_calls_max).sum();
         println!("agents: {}; {sum} long calls in all", each.join(", "));
+        // Which grants each agent has (each that takes a named scope says
+        // so), and that none reaches a sandbox unless a create names it or
+        // the agent's default set gives it.
+        for (name, a) in &cfg.agents {
+            if let Some(line) = a.grants_line(name) {
+                println!("{line}");
+            }
+        }
         println!("audit: kept {} days", cfg.audit.retention_days);
         return;
+    }
+    for line in &old_names {
+        warn!("{line}");
     }
     if let Err(e) = sandbox_broker::start(cfg).await {
         fail(&e);

@@ -15,11 +15,11 @@ pinned in `Dockerfile` (the apt packages are the archive's of the day):
 
 | | |
 |---|---|
-| apt | git 2.43.0, python3 3.12.3 with python3-venv, pip 24.0, sudo 1.9.15p5, curl, ca-certificates, e2fsprogs 1.47.0 (`e2fsck`, `mke2fs`), xz-utils, gcc 13.3.0 with libc6-dev, make 4.3, g++ 13.3.0, cmake 3.28.3, pkg-config (pkgconf 1.8.1), python3-dev (`Python.h`, `python3-config`), libssl-dev 3.0.13, less, bc, time (`/usr/bin/time`), jq 1.7, ripgrep 14.1.0 (`rg`) |
-| Rust | 1.94.0: rustc 1.94.0 (4a4ef493e 2026-03-02), cargo 1.94.0 (85eff7c80 2026-01-15), the minimal profile with the `rustfmt` and `clippy` components of the same toolchain (rustfmt 1.8.0-stable, clippy 0.1.94, both of rustc's commit: the two tools are in the image, and a project's dependencies, which `cargo clippy` has to build, still come from a registry, by the profile), by rustup 1.29.0; under `/usr/local/rustup` and `/usr/local/cargo`, world-readable, first on `PATH` |
+| apt | git 2.43.0, python3 3.12.3 with python3-venv, pip 24.0, sudo 1.9.15p5, curl, ca-certificates, e2fsprogs 1.47.0 (`e2fsck`, `mke2fs`), xz-utils, gcc 13.3.0 with libc6-dev, make 4.3, g++ 13.3.0, cmake 3.28.3, pkg-config (pkgconf 1.8.1), python3-dev (`Python.h`, `python3-config`), libssl-dev 3.0.13, libpq-dev 16.15 (`pg_config`), less, bc, time (`/usr/bin/time`), jq 1.7, ripgrep 14.1.0 (`rg`) |
+| Rust | 1.100.1 (released 2026-11-27): rustc 1.100.1 (20ddd0171 2026-11-25), cargo 1.100.1 (3acc79c0c 2026-11-05), the minimal profile with the `rustfmt` and `clippy` components of the same toolchain (rustfmt 1.11.0-stable, clippy 0.1.100, both of rustc's commit: the two tools are in the image, and a project's dependencies, which `cargo clippy` has to build, still come from a registry, by the profile), by rustup 1.29.0; under `/usr/local/rustup` and `/usr/local/cargo`, world-readable, first on `PATH` |
 | Node | 24.22.3 with npm 11.19.1 and the tarball's own corepack, under `/usr/local/node`; `node`, `npm`, `npx` and `corepack` linked into `/usr/local/bin`; npm's prefix is `/usr/local`. corepack fetches the package manager a project names from the npm registry, so it needs a profile that reaches it. Node's headers, which `node-gyp` builds a native addon against, are the tarball's own (`/usr/local/node/include`), and `sandbox` and `root` each have node-gyp's directory for them ready, `~/.cache/node-gyp/24.22.3` (a link to the headers and node-gyp's `installVersion`), so npm's node-gyp and pnpm's build an addon with no flag and without fetching them from `nodejs.org` |
-| pnpm | 12.26.0, a native executable, preinstalled so it runs with no network: the registry's `pnpm` and `@pnpm/exe.linux-x64` tarballs, each checked against a SHA-256 in `Dockerfile`, under `/usr/local/lib/node_modules/pnpm`; `pnpm`, `pn`, `pnpx` and `pnx` linked into `/usr/local/bin`. It is the pnpm that runs whatever a project's `packageManager` names (`pmOnFail: ignore` in `~/.config/pnpm/config.yaml` of `sandbox` and of `root`): `docs/engine.md` says why, and the way back |
-| the agent | `sb-agent`, static (musl), stripped, `/usr/local/bin/sb-agent`, root's |
+| pnpm | 12.25.1, a native executable, preinstalled so it runs with no network: the registry's `pnpm` and `@pnpm/exe.linux-x64` tarballs, each checked against a SHA-256 in `Dockerfile`, under `/usr/local/lib/node_modules/pnpm`; `pnpm`, `pn`, `pnpx` and `pnx` linked into `/usr/local/bin`. It is the pnpm that runs whatever a project's `packageManager` names (`pmOnFail: ignore` in `~/.config/pnpm/config.yaml` of `sandbox` and of `root`): `docs/engine.md` says why, and the way back |
+| the agent and helpers | `sb-agent`, `git-remote-cap`, `sb-cap-relay` and `hostside-pty`, static (musl), stripped, under `/usr/local/bin/`, root's |
 | the user | `sandbox`, uid and gid 1000, home `/home/sandbox`, bash, passwordless sudo |
 | `/etc/hosts` | `localhost`, and `sandbox` on `127.0.1.1`: the guest's hostname, which the agent sets at boot. Written by `build.sh`, not `Dockerfile` (docker mounts its own at run time) |
 
@@ -27,7 +27,7 @@ gcc is there because rustc links through `cc`, even with its own `rust-lld`:
 without it and `libc6-dev` nothing compiles, not a build script. `make`,
 `g++`, `cmake` and `pkg-config` are what a build with a native part asks for
 next, and jq and `rg` are what an agent reaches for; they are in the image
-because a guest with no network cannot add them. Three such builds are meant
+because a guest with no network cannot add them. Four such builds are meant
 to work in a guest at `deny-all`, and the proof runs the smallest of each
 there (`scripts/cap_smoke.py`, `NATIVE_BUILDS`):
 
@@ -46,11 +46,15 @@ there (`scripts/cap_smoke.py`, `NATIVE_BUILDS`):
 - **a Python C extension**: `python3-dev` brings `Python.h` and
   `python3-config`;
 - **something that links OpenSSL** (a Rust `openssl-sys`, a Python package
-  over OpenSSL): `libssl-dev`, which `pkg-config` answers for.
+  over OpenSSL): `libssl-dev`, which `pkg-config` answers for;
+- **something that links libpq** (`psycopg2` built from source): `libpq-dev`,
+  with `pg_config` and `libpq-fe.h`.
 
-It is still not build-essential, and `libssl-dev` is the one `-dev` library
-chosen: `pkg-config --list-all` names OpenSSL's three, expat and zlib (the
-two that `python3-dev` brings), Python's own and libcrypt. Any other `-dev`
+It is still not build-essential, and `libssl-dev` and `libpq-dev` are the two
+`-dev` libraries chosen (`libpq-dev` brings its own dependencies, Kerberos,
+LDAP and SASL among them): `pkg-config --list-all` names OpenSSL's three,
+expat and zlib (the two that `python3-dev` brings), Python's own and libcrypt,
+and now libpq's. Any other `-dev`
 package is a guest's own `apt install`, on its overlay, with a profile that
 reaches the archive. What was not tried is a real project: a package from a
 registry with a native part, a `-sys` crate. rustfmt and clippy are in the
@@ -106,16 +110,16 @@ boot by the protocol's version (docs/engine.md, *The version*).
 With the numbers of the last build (`build.sh` prints them):
 
 - the agent, stripped: 1 086 144 bytes, a static-pie x86-64 ELF;
-- the root filesystem: 24 323 entries, 20 419 files, 419 785 of its 1 048 576
-  blocks used; 1.5 GiB on disk (1 605 268 KiB by `du`, which `build.sh`'s
+- the root filesystem: 24 362 entries, 20 449 files, 426 163 of its 1 048 576
+  blocks used; 1.6 GiB on disk (1 630 788 KiB by `du`, which `build.sh`'s
   `du -h` rounds up to 1.6G) and 4.0 GiB apparent; the docker image it is
-  exported from is 2.15 GB by `docker images`;
-- of that: Rust 619 MiB (`/usr/local/rustup` and `/usr/local/cargo`;
-  rustfmt and clippy are 29 MiB of it), Node 208 MiB, gcc with libc6-dev
+  exported from is 2.19 GB by `docker images`;
+- of that: Rust 644 MiB (`/usr/local/rustup` and `/usr/local/cargo`;
+  rustfmt and clippy are in it), Node 208 MiB, gcc with libc6-dev
   about 185 MiB (the blocks they added), make, g++, cmake, pkg-config, jq
   and ripgrep 155 MiB (the blocks they added, 39 574: 22 packages with
   what the six depend on; g++ with libstdc++'s headers and cmake are most
-  of it), python3-dev and libssl-dev 51 MiB (13 110 blocks: 11 packages),
+  of it), python3-dev and libssl-dev 51 MiB (13 110 blocks: 11 packages; libpq-dev and its dependencies, added since, are in the rest),
   pnpm
   65 MiB (its one executable is 61 MB), the rest Ubuntu 24.04, the other apt
   packages and ext4's own metadata.

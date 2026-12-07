@@ -1,0 +1,1623 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>API specification · hostside</title>
+<meta name="description" content="Draft, 2026-11-08.">
+<link rel="canonical" href="https://hostside.dev/docs/spec.html">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="hostside">
+<meta property="og:title" content="API specification · hostside">
+<meta property="og:description" content="Draft, 2026-11-08.">
+<meta name="twitter:card" content="summary">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="./docs.css">
+<script>document.documentElement.classList.add("js");</script>
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<header class="topbar">
+  <a class="wm" href="../index.html"><b>host</b><i>side</i></a>
+  <a class="crumb" href="./index.html">Docs</a>
+  <a class="out" href="https://github.com/storkme/hostside">GitHub</a>
+</header>
+<div class="nav-bar">
+  <button type="button" class="nav-toggle" aria-expanded="false" aria-controls="site-nav">Contents</button>
+</div>
+<div class="shell">
+  <nav class="sidebar" id="site-nav" aria-label="Documentation">
+<div class="nav-sec">
+<h2>Start</h2>
+<ul>
+<li><a href="./index.html">Overview</a></li>
+<li><a href="./install.html">Install</a></li>
+<li><a href="./quickstart.html">Quickstart</a></li>
+<li><a href="./run-it.html">Run it</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Concepts</h2>
+<ul>
+<li><a href="./channels.html">Ways out</a></li>
+<li><a href="./capabilities.html">Capabilities</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Guides</h2>
+<ul>
+<li><a href="./recipes.html">Recipes</a></li>
+<li><a href="./config-cookbook.html">Config cookbook</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Operate</h2>
+<ul>
+<li><a href="./config-map.html">Config map</a></li>
+<li><a href="./runner.html">The runner</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Security</h2>
+<ul>
+<li><a href="./security.html">Security model</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Reference</h2>
+<ul>
+<li><a href="./spec.html" aria-current="page">API specification</a></li>
+<li><a href="./cli.html">Command-line client</a></li>
+<li><a href="./cap.html">The capability gateway</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Internals</h2>
+<ul>
+<li><a href="./engine.html">Engine</a></li>
+<li><a href="./layout.html">Layout</a></li>
+</ul>
+</div>
+  </nav>
+  <main class="content" id="content">
+    <article class="doc">
+<aside class="alpha-note" role="note"><strong>Alpha docs.</strong> This is alpha software. These pages have not been thoroughly reviewed yet, and they will change. Read the <a href="./security.html#known-gaps">known gaps</a> before you rely on it, or <a href="https://github.com/storkme/hostside/issues/new/choose">send feedback</a>.</aside>
+<h1 id="sandbox-broker-spec">sandbox-broker: spec</h1>
+<p><em>Draft, 2026-11-08.</em></p>
+<p><em>Revised 2026-11-29 for step 3 of proposal 0003: the broker no longer
+drives Vercel Sandbox. It drives a <strong>runner</strong> on its own host
+(<a href="runner.html">docs/runner.md</a>), which starts Firecracker guests, and,
+through the runner's <code>open</code>, the <strong>guest agent</strong> inside each one
+(<a href="engine.html">docs/engine.md</a>). <code>/v1</code> keeps its paths, its identity by
+listener and its rules; what changed for a client is noted below where it
+applies.</em></p>
+<h2 id="what-it-is">What it is</h2>
+<p>A small Rust service on the host that lets the assistant and the IRC bot use sandbox
+guests (Firecracker microVMs, one per sandbox, each with a disk of its own)
+through narrow, logged operations. It has <strong>no model in it</strong> and <strong>never
+reads command output</strong> it is not streaming to the client that asked. What
+its agents ask of it is kept in a <strong>private audit</strong>, in its own database and
+never in a log (<em>The audit</em>; ADR-0009).</p>
+<p>It owns: which settings sandboxes are created with, which way the network
+may move, budgets, cleanup, and telling agents about their sandboxes.</p>
+<p>Each agent owns: what runs, what goes in, how output is wrapped before its
+model sees it, and where results land.</p>
+<p>Why one service rather than a client in each agent:</p>
+<ul>
+<li><strong>The budget is shared.</strong> Caps belong to budgets (<code>[budgets.&lt;name&gt;]</code>,
+<code>cap_groups</code> before 2026-12-06), and "what's left this
+month" only exists as a ledger someone keeps.</li>
+<li><strong>Cleanup happens in one place.</strong> One sweep finds orphans; two agents
+would each need their own.</li>
+<li><strong>Safe settings are forced in one place,</strong> rather than in TypeScript in the assistant
+and again in the bot's session daemons.</li>
+<li><strong>The runner stays out of both agents.</strong> It admits one uid, the broker's
+(docs/runner.md, H-5), and holds no credential; the agents reach a guest
+only through <code>/v1</code>.</li>
+</ul>
+<h2 id="reference-deployment">Reference deployment</h2>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th></th><th></th></tr></thead><tbody><tr><td>host</td><td>the machine the broker runs on</td></tr><tr><td>user</td><td><code>sandbox-broker</code>, unprivileged, its own group</td></tr><tr><td>binary</td><td><code>/opt/sandbox-broker/sandbox-broker</code> (dynamic glibc)</td></tr><tr><td>config</td><td><code>/etc/sandbox-broker/config.toml</code> (<a href="https://github.com/storkme/hostside/blob/main/deploy/config.toml">deploy/config.toml</a> is the example)</td></tr><tr><td>state</td><td><code>/var/lib/sandbox-broker/broker.db</code> (SQLite, WAL; mode 0600, in a 0700 directory: the audit is in it)</td></tr><tr><td>sockets</td><td><code>/run/sandbox-broker/&lt;agent&gt;/api.sock</code>, one per agent</td></tr><tr><td>metrics</td><td><code>127.0.0.1:&lt;port&gt;/metrics</code>, Prometheus text</td></tr><tr><td>runner</td><td>each <code>[runners.&lt;name&gt;]</code>'s Unix socket (<code>/run/sb-runner/api.sock</code>): the runner's API, which admits the broker's uid alone</td></tr><tr><td>egress</td><td>none: the broker dials nothing on the network. See <em>The runner</em>.</td></tr><tr><td>unit</td><td>systemd, <code>Restart=always</code>, the usual hardening (<code>ProtectSystem=strict</code>, <code>NoNewPrivileges</code>, etc.)</td></tr></tbody></table></div>
+<p><strong>Identity is the listener.</strong> Every listener belongs to exactly one agent,
+and every listener is a Unix socket (<code>listen = { path, uid }</code>; <code>kind</code> is
+optional since 2026-12-06, and <code>"unix"</code>, the only kind, is its default),</p>
+<ul>
+<li>systemd-tmpfiles creates <code>/run/sandbox-broker/&lt;agent&gt;/</code>, owned by
+<code>sandbox-broker</code> with the agent's configured group and mode <code>2750</code>
+(setgid): the assistant's group is <code>assistant-watch</code>, the bot's two agents' is <code>chatbot</code>.
+The sockets are <code>/run/sandbox-broker/assistant/api.sock</code>,
+<code>…/chatbot-a/api.sock</code> and <code>…/chatbot-b/api.sock</code>. No client sends an
+<code>Authorization</code> header, and a listener must not require one. The socket
+inherits the agent's group, so the broker needs no <code>CAP_CHOWN</code>, and the
+socket is mode 0660. The broker reads <code>SO_PEERCRED</code> and refuses a peer
+whose uid isn't the configured one.
+<ul>
+<li>This uid check is what keeps out <strong>other uids in the agent's group</strong>. For
+the assistant that means <code>assistant-console</code>, which joins group <code>assistant-watch</code> at runtime
+under its own uid.</li>
+<li>The uid check does <strong>not</strong> guard against the agent's own children. The assistant's
+jailed bash, its script and scene children and its delegate children all
+run as <code>assistant-watch</code>, the daemon's uid. Against those, the only guard is
+the mount mask on <code>/run/sandbox-broker</code>. It goes in the assistant's jail masks,
+shared by all three jails, and is added only when the directory exists.</li>
+<li><strong>The bot's two agents share a uid</strong> (<code>chatbot</code>: both <code>chatbot@</code> units run as
+it), so the uid check cannot tell them apart; the socket does. Each
+<code>chatbot@</code> instance sees only its own socket directory: an empty tmpfs over
+<code>/run/sandbox-broker</code>, and its own directory bound back (a drop-in over
+each client's own unit, kept with the client's deployment; proven live
+on 2026-11-29).</li>
+<li>A listener maps to exactly one agent in config. Nothing a request says
+can move it to another agent's sandboxes or allowance.</li>
+</ul></li>
+<li><strong>There is no TCP listener</strong> (removed 2026-11-29), and no bearer tokens:
+every agent uses a unix socket, and a config with
+<code>kind = "tcp"</code> (or its <code>token_sha256</code> and <code>allow_from</code>) is refused at
+load, <code>--check-config</code> first. Tailnet identity was never trusted, and
+nothing of the broker's listens on the tailnet now.</li>
+</ul>
+<h2 id="the-runner">The runner</h2>
+<p>The broker's one peer is the runner (docs/runner.md): HTTP/1.1 over its Unix
+socket, JSON bodies, one connection per call. A guest's agent is reached by
+the runner's <code>open</code> (<code>POST /v1/vms/{id}/open</code>, <code>Upgrade: sb-agent</code>), after
+which the connection carries the agent's frames (docs/engine.md, <em>The
+protocol</em>; the codec, type numbers, refusal words and bodies are the
+<code>sb-proto</code> crate, <code>crates/proto</code>). One operation, one connection.</p>
+<ul>
+<li><p><strong>Config</strong>: <code>[runners.&lt;name&gt;] socket = "…"</code>; an agent names its runner
+with <code>runner = "&lt;name&gt;"</code> (G-10: the agent's setting, never the request's),
+optional while one runner is configured. A key the broker no longer knows
+(the Vercel days' <code>vercel_api</code>, <code>token_file</code>, <code>project_id</code>, <code>region</code>,
+<code>egress_proxy</code>) is refused, so an old config fails loudly, at
+<code>sandbox-broker --check-config</code> first. The renames of 2026-12-06 are the
+exception (<code>[cap_groups.&lt;name&gt;]</code> for <code>[budgets.&lt;name&gt;]</code>, an agent's
+<code>cap_group</code> for <code>budget</code> and <code>switch</code> for <code>widen</code>, and the <code>_mb</code> size keys
+for <code>_mib</code>): an old name is still taken, and <code>--check-config</code> says and the
+start logs one line per old name (<code>&lt;file&gt;: </code>old<code>is now</code>new<code>; the old name is accepted for now</code>) — <code>--check-config</code>'s on stderr, a warning
+behind the program's name (<code>sandbox-broker: WARNING: &lt;file&gt;: …</code>), as
+<code>sb-cap</code>'s, so stdout stays the report — and a key given under both names
+is refused, naming both.</p></li>
+<li><p><strong>Nothing a response names is ever dialled.</strong> The broker builds every path
+from its own table (<code>v-&lt;tag&gt;-&lt;n&gt;</code>, the runner's name); every answer is
+parsed, never forwarded; a git source travels to the guest as an argv,
+and the guest's proxy judges it by name.</p></li>
+<li><p><strong>Ids</strong> (the table is the broker's):</p>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>thing</th><th>id</th><th>where</th></tr></thead><tbody><tr><td>a sandbox</td><td><code>sw-&lt;agent&gt;-&lt;n&gt;</code>, <code>&lt;n&gt;</code> the table's row</td><td><code>/v1</code></td></tr><tr><td>its guest</td><td><code>v-&lt;tag&gt;-&lt;n&gt;</code>: <code>&lt;tag&gt;</code> is 6 hex made once per database (the <code>meta</code> table), <code>&lt;n&gt;</code> a counter there that never goes back</td><td>the runner</td></tr><tr><td>a session (one boot)</td><td><code>s-&lt;n&gt;</code>, from the same counter</td><td>the table</td></tr><tr><td>a command</td><td><code>c-&lt;n&gt;</code>, from one counter for the whole broker (not per sandbox) that never goes back, so a fresh sandbox's first command need not be <code>c-1</code>; also the agent's id of the command</td><td><code>/v1</code> and the agent</td></tr></tbody></table></div>
+<p>The runner never sees an agent's name or a task, and no frame carries one
+(docs/engine.md: the guest knows no name of the broker's). Runner ids,
+sessions and the runner's name never reach a client.</p></li>
+<li><p><strong>Every call has a limit</strong> (180 s for one runner call; a create boots and
+waits for the agent's <code>ready</code>, a stop waits for the halt's grace). One call
+may take the runner longer than that: a create from <code>source.from</code>, whose
+copy of the source's disk has 600 s on the runner. A copy and boot not done
+in 180 s is a create the broker gives up on: <code>broker_upstream</code> (502), its
+row failed; whatever guest the runner goes on to make has no live row, and
+the sweep's orphan rule deletes it.</p></li>
+<li><p><strong>A call made for a <code>/v1</code> request carries that request's id</strong>, in
+<code>Broker-Request-Id</code> (the 16 hex the client's answer has): every runner
+call and <code>open</code> made while the request is served, so the runner's log
+lines for it can be joined to the broker's (docs/runner.md, <em>The API</em>).
+It is the broker's own value, never a client's word. A call the broker
+makes for itself (the sweep, a command's watcher, a timeout) carries
+none.</p></li>
+</ul>
+<h2 id="long-calls-longcallsmax">Long calls (<code>long_calls_max</code>)</h2>
+<p>Each agent may hold at most <code>long_calls_max</code> (default 24, at most 64) calls
+open at once that last as long as a command runs or its reader reads. Once
+a proxy's tunnel lane (2026-11-14); since step 3 it bounds what a client can
+hold open. Counted, one slot each:</p>
+<ul>
+<li>an attached command's stream;</li>
+<li><code>GET …/commands/{id}</code> with <code>?wait=true</code> or <code>?wait=&lt;s&gt;</code>, while it waits;</li>
+<li>a logs stream;</li>
+<li>a file read.</li>
+</ul>
+<p><strong>Not counted</strong>: the broker's own calls (a command's watcher, a timeout's
+kill, the sweep), so nothing an agent holds can make its network cut or an
+idle stop wait. (Nor can what it holds elsewhere: a sandbox's lock is never
+held across a wait whose length a guest or a client decides, <em>Calls that
+change one sandbox take turns</em>; a sandbox has at most eight watchers; and a
+socket is served at most 256 connections at once, <em>What a client can hold
+open</em>.) Each slot is taken before the runner or the agent is asked,
+and given back when the call ends, however it ends. One past the cap is
+refused at once with <code>broker_quota</code> (<code>cap: "long_calls"</code>), never queued: it
+clears as the agent's own long calls end, so retry later rather than give
+up. <code>sandbox_broker_long_calls{agent}</code> shows the slots in use;
+<code>sandbox-broker --check-config</code> prints every agent's cap and their sum.</p>
+<p><strong>When the client hangs up</strong> (2026-11-14, the second review's N1; step 3):</p>
+<ul>
+<li><strong>A call that only reads is dropped</strong>: a wait, or a logs stream or a file
+read whose answer the agent has not started yet. Its connection to the
+agent closes and the slot is back at once. The broker logs
+<code>broker_client_gone</code>. A wait changes nothing: the command runs on, and its
+watcher still records its end (and sends the <code>done</code> notice of a detached
+one).</li>
+<li><strong>A stream already under way ends with its connection</strong>, and its slot is
+back at once. A <code>/stream</code> toward a guest that has stopped reading is
+waited for while its client is there (a reader may pause): the broker
+goes on reading the client, holding up to 1 MiB of its bytes for the
+guest (the frame the guest has not taken and what was read after it),
+which is how it sees the client go. A client that hangs up
+ends the stream at once; one that closes its side leaves the guest 30 s
+to take each frame still owed. One case has a limit whoever is there: a
+client with more than that 1 MiB waiting is read no more, so its going
+would not be seen, and from then a frame the guest does not take within
+30 s ends the stream. <strong>An attached command runs on</strong>
+(every command is the agent's to keep), and its watcher records its end.</li>
+<li><strong>A call that changes something is not dropped</strong>: an attached command
+being started, a create, a resume. It runs to its end and is recorded.</li>
+</ul>
+<p>So a client that times out and retries cannot fill its agent's cap with
+orphans.</p>
+<h2 id="api">API</h2>
+<h3 id="the-brokers-own-api-v1">The broker's own API, <code>/v1</code></h3>
+<p><strong>The broker owns its API.</strong> Clients never see the runner's paths, ids,
+sessions or field names, nor the agent's frames. This was decided on
+2026-11-08, when the provider was Vercel: a passthrough would tie both
+agents to one provider. Step 3 changed the provider and kept the API.</p>
+<p><strong>What a client can hold open</strong> has bounds of the broker's own, since its
+descriptors and memory are every agent's (and the sweep's: it reaches the
+runner over a connection of its own each time). Each listener (an agent's
+socket, the control's, the metrics port) is served at most 256 connections
+at once; one more waits unaccepted until one of that listener's ends, and
+another agent's socket is not affected. A connection that sends no request's head for 120 s, at its
+start or between two requests, is closed (a client keeping a connection
+alive opens another). A request's body has 60 s to arrive whole, else the
+call is <code>broker_bad_request</code>. An upload's body (up to <code>upload_max_bytes</code>) is
+in memory until the guest has it, and the guest sets that pace, so a body
+is read only when its upload's turn at its sandbox has come: one body a
+sandbox, and an upload waits, unread, on nothing but another upload to the
+same sandbox. What an agent's uploads hold is so at most <code>upload_max_bytes</code>
+times the sandboxes it may have (<code>workspaces_max</code>, which is also a hard
+ceiling on its bodies: it matters only for a client that sends bodies for
+sandboxes it has since stopped or deleted, whose next body then waits).
+The three numbers above are constants today, not config keys. The unit sets <code>LimitNOFILE=65536</code>.</p>
+<p><strong>Sandboxes are addressed by the broker's name</strong> (<code>sw-&lt;agent&gt;-&lt;n&gt;</code>). The
+broker maps a name to its guest and current session internally. One version
+prefix, <code>/v1</code>, for everything. JSON in, JSON out, except the file and stream
+bodies noted.</p>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>method</th><th>path</th><th>body / query</th><th>returns</th></tr></thead><tbody><tr><td>POST</td><td><code>/v1/sandboxes</code></td><td>see <em>Create</em></td><td>the sandbox object, 201</td></tr><tr><td>GET</td><td><code>/v1/sandboxes</code></td><td></td><td><code>{"sandboxes": [sandbox…]}</code>, the caller's only</td></tr><tr><td>GET</td><td><code>/v1/sandboxes/{name}</code></td><td></td><td>the sandbox object</td></tr><tr><td>DELETE</td><td><code>/v1/sandboxes/{name}</code></td><td></td><td>204; stops it first if it's running (its usage ledgered), and removes its workspace; <code>broker_held</code> (409) while an operator holds it (<em>Control socket</em>)</td></tr><tr><td>POST</td><td><code>/v1/sandboxes/{name}/stop</code></td><td></td><td>the sandbox object plus <code>usage</code> for the session just stopped: <code>{"active_cpu_ms", "duration_ms", "ingress_bytes", "egress_bytes"}</code> (null fields if nothing ran); a persistent one keeps its workspace</td></tr><tr><td>POST</td><td><code>/v1/sandboxes/{name}/resume</code></td><td>optional <code>{"disk_mib": n}</code> (<code>disk_mb</code>, the old name, kept for now), and <code>{"grants": ["&lt;name&gt;"…]}</code> or <code>{"grant_set": "&lt;name&gt;"}</code> (a selection of the stored grants; see <em>Resume</em>)</td><td>the sandbox object, booted on its kept workspace (see <em>Resume</em>); <code>broker_held</code> (409) while an operator holds it (<em>Control socket</em>)</td></tr><tr><td>POST</td><td><code>/v1/sandboxes/{name}/extend</code></td><td><code>{"ms": n}</code></td><td>the sandbox object; clamped, and refused once the session has reached its maximum lifetime (see <em>Limits</em>)</td></tr><tr><td>PUT</td><td><code>/v1/sandboxes/{name}/profile</code></td><td><code>{"profile": "&lt;name&gt;"}</code></td><td>the sandbox object; see <em>Network</em></td></tr><tr><td>PUT</td><td><code>/v1/sandboxes/{name}/grants</code></td><td><code>{"grants": ["&lt;name&gt;"…]}</code> or <code>{"grant_set": "&lt;name&gt;"}</code></td><td>the sandbox object; see <em>Capabilities</em></td></tr><tr><td>PUT</td><td><code>/v1/sandboxes/{name}/files?cwd=&lt;dir&gt;</code></td><td>tar.gz body, ≤ 32 MiB</td><td>204; refused while the profile is allow-all</td></tr><tr><td>GET</td><td><code>/v1/sandboxes/{name}/files?path=&lt;p&gt;&amp;cwd=&lt;dir&gt;</code></td><td></td><td>the file's bytes (<code>application/octet-stream</code>)</td></tr><tr><td>POST</td><td><code>/v1/sandboxes/{name}/commands</code></td><td>see <em>Commands</em></td><td>an ND-JSON stream, or <code>{"id", "status"}</code> when <code>detach</code></td></tr><tr><td>POST</td><td><code>/v1/sandboxes/{name}/stream</code></td><td><code>Upgrade: sb-stream</code>; <code>?unix=&lt;path&gt;</code> or <code>?port=&lt;n&gt;</code></td><td>101 and a raw bidirectional byte stream; see <em>Stream</em></td></tr><tr><td>GET</td><td><code>/v1/sandboxes/{name}/commands</code></td><td></td><td><code>{"commands": [command…]}</code>, newest first</td></tr><tr><td>GET</td><td><code>/v1/sandboxes/{name}/commands/{id}</code></td><td><code>?wait=true</code> or <code>?wait=&lt;s&gt;</code></td><td>the command object</td></tr><tr><td>GET</td><td><code>/v1/sandboxes/{name}/commands/{id}/logs</code></td><td><code>?tail_bytes=N</code></td><td>an ND-JSON stream</td></tr><tr><td>POST</td><td><code>/v1/sandboxes/{name}/commands/{id}/kill</code></td><td>optional <code>{"signal": n}</code> (15)</td><td>204</td></tr><tr><td>GET</td><td><code>/v1/notices</code></td><td><code>?wait=&lt;s&gt;</code></td><td><code>{"notices": [notice…]}</code>, unacked ones for this listener (long-poll, at most 120 s)</td></tr><tr><td>POST</td><td><code>/v1/notices/{id}/ack</code></td><td></td><td>204; ack once the notice is <strong>durably recorded on the agent's side</strong> (see <em>Notices</em>)</td></tr><tr><td>GET</td><td><code>/v1/status</code></td><td></td><td>see below</td></tr></tbody></table></div>
+<p><strong>A call that needs the guest, on a sandbox that isn't running</strong>, is
+refused with <code>broker_not_running</code> (409): a command, an extend, a profile
+change, files, and (step 3) <strong>a command's logs</strong>, which live in the guest.
+The sandbox's GET, its commands' GET and their list are served from the
+table whatever its state; <code>resume</code>, <code>delete</code> and <code>stop</code> take any state. The
+client resumes explicitly; nothing resumes implicitly.</p>
+<p><strong>Every answer carries</strong> <code>Broker-Request-Id: &lt;16 hex&gt;</code> (also in the broker's
+log line for the call) and <code>Server-Timing</code> with the steps it spent
+(<code>runner</code>, <code>boot</code>, <code>clone</code>, <code>exec</code>, <code>files</code>; <code>dur</code> in ms), as the
+web-fetch broker's do. Every successful <code>POST /v1/sandboxes/{name}/commands</code>
+answer also carries <code>Broker-Command-Id: &lt;id&gt;</code> (the <code>c-&lt;n&gt;</code> id <code>GET …/commands</code>,
+<code>GET …/commands/{id}</code>, <code>kill</code> and <code>logs</code> use), on attached streams and detached
+responses alike. Headers are not in the goldens' bodies. The same request id
+goes to the runner with every call made for that request (<em>The runner</em>),
+and the steps' times are kept as histograms (<em>Metrics</em>).</p>
+<p><strong>The sandbox object:</strong></p>
+<pre tabindex="0"><code class="language-json"><span class="hl-punct">{</span><span class="hl-key">"name"</span><span class="hl-punct">:</span> <span class="hl-string">"sw-assistant-17"</span><span class="hl-punct">,</span> <span class="hl-key">"task"</span><span class="hl-punct">:</span> <span class="hl-string">"suite"</span><span class="hl-punct">,</span> <span class="hl-key">"status"</span><span class="hl-punct">:</span> <span class="hl-string">"running"</span><span class="hl-punct">,</span>
+ <span class="hl-key">"profile"</span><span class="hl-punct">:</span> <span class="hl-string">"deny-all"</span><span class="hl-punct">,</span> <span class="hl-key">"persistent"</span><span class="hl-punct">:</span> <span class="hl-keyword">false</span><span class="hl-punct">,</span> <span class="hl-key">"vcpus"</span><span class="hl-punct">:</span> <span class="hl-number">2</span><span class="hl-punct">,</span> <span class="hl-key">"cwd"</span><span class="hl-punct">:</span> <span class="hl-string">"/work/sandbox"</span><span class="hl-punct">,</span>
+ <span class="hl-key">"mem_mib"</span><span class="hl-punct">:</span> <span class="hl-number">512</span><span class="hl-punct">,</span> <span class="hl-key">"disk_mib"</span><span class="hl-punct">:</span> <span class="hl-number">2048</span><span class="hl-punct">,</span> <span class="hl-key">"mem_mb"</span><span class="hl-punct">:</span> <span class="hl-number">512</span><span class="hl-punct">,</span> <span class="hl-key">"disk_mb"</span><span class="hl-punct">:</span> <span class="hl-number">2048</span><span class="hl-punct">,</span> <span class="hl-key">"disk_used_bytes"</span><span class="hl-punct">:</span> <span class="hl-number">183500800</span><span class="hl-punct">,</span>
+ <span class="hl-key">"work_free_bytes"</span><span class="hl-punct">:</span> <span class="hl-number">1963982848</span><span class="hl-punct">,</span> <span class="hl-key">"mem_available_bytes"</span><span class="hl-punct">:</span> <span class="hl-number">390000000</span><span class="hl-punct">,</span>
+ <span class="hl-key">"created_at"</span><span class="hl-punct">:</span> <span class="hl-string">"…"</span><span class="hl-punct">,</span> <span class="hl-key">"last_used_at"</span><span class="hl-punct">:</span> <span class="hl-string">"…"</span><span class="hl-punct">,</span> <span class="hl-key">"expires_at"</span><span class="hl-punct">:</span> <span class="hl-string">"…"</span><span class="hl-punct">,</span>
+ <span class="hl-key">"snapshot"</span><span class="hl-punct">:</span> <span class="hl-keyword">null</span><span class="hl-punct">}</span>
+</code></pre>
+<p>A sandbox an operator holds (<em>Control socket</em>) also has <code>"held": true</code>; the
+field is left out otherwise.</p>
+<ul>
+<li><code>status</code> is <code>starting</code>, <code>running</code>, <code>stopped</code> or <code>gone</code>: the runner's
+<code>starting</code> is <code>starting</code>, its <code>running</code> and <code>stopping</code> are <code>running</code>, its
+<code>stopped</code> is <code>stopped</code>; a row whose guest the runner no longer has is
+<code>gone</code>. <strong>Create returns 201 only once the guest runs</strong> and its workspace
+is ready (the runner answers once the agent said <code>ready</code>), so <code>starting</code>
+shows only in list and status while a create is in flight.</li>
+<li><code>cwd</code> is <strong><code>/work/sandbox</code></strong> (it was <code>/vercel/sandbox</code>, and <code>/vercel</code> has
+been seen). Clients read it from every answer. A path a client sends that
+starts with <code>/vercel/sandbox</code> or <code>/vercel</code> (<code>cwd=</code> on files, <code>path=</code>, a
+command's <code>cwd</code>) is taken as <code>/work/sandbox</code> or <code>/work</code>, so a client that
+sends the old paths literally (assistant-phase1) works unchanged.</li>
+<li><code>expires_at</code> is when the running session times out (null when it is not
+running).</li>
+<li><code>vcpus</code>, <code>mem_mib</code> and <code>disk_mib</code> (the workspace's size, MiB) are the
+effective values. <code>mem_mb</code> and <code>disk_mb</code> are the old names (2026-12-06),
+kept for now in every object and list with the same value. <code>disk_used_bytes</code> is what the workspace's sparse file
+holds on the runner. While it runs, <code>work_free_bytes</code> and
+<code>mem_available_bytes</code> are the agent's (its <code>pong</code>), absent when it does
+not answer within 2 s (a list asks all its running guests at once, so
+silent ones cost it 2 s together, not each).</li>
+<li><code>snapshot</code> is <code>{"size_bytes", "expires_at"}</code> for a stopped persistent
+sandbox: <strong>its kept workspace</strong>, with no id (no id of the runner's reaches
+a client). <code>size_bytes</code> is the runner's <code>disk_used_bytes</code>; <code>expires_at</code> is
+the stop's time plus <code>snapshot_expiry_ms</code>, moved at every stop. The sweep
+deletes the sandbox then (see <em>Sweep</em>).</li>
+</ul>
+<p><code>grants</code> is present in the sandbox object when this agent has configured
+grants, or when this sandbox has stored grant names. It is an array of active
+grant names, including <code>[]</code>; otherwise the key is omitted. The same rule
+applies to sandbox objects nested in <code>/v1/status</code> and in the sandbox list.</p>
+<p><strong>Create</strong> body (every field optional):</p>
+<pre tabindex="0"><code class="language-json"><span class="hl-punct">{</span><span class="hl-key">"task"</span><span class="hl-punct">:</span> <span class="hl-string">"suite"</span><span class="hl-punct">,</span> <span class="hl-key">"profile"</span><span class="hl-punct">:</span> <span class="hl-string">"deps-npm"</span><span class="hl-punct">,</span> <span class="hl-key">"persistent"</span><span class="hl-punct">:</span> <span class="hl-keyword">false</span><span class="hl-punct">,</span> <span class="hl-key">"vcpus"</span><span class="hl-punct">:</span> <span class="hl-number">1</span><span class="hl-punct">,</span>
+ <span class="hl-key">"mem_mib"</span><span class="hl-punct">:</span> <span class="hl-number">1024</span><span class="hl-punct">,</span> <span class="hl-key">"disk_mib"</span><span class="hl-punct">:</span> <span class="hl-number">2048</span><span class="hl-punct">,</span>
+ <span class="hl-key">"timeout_ms"</span><span class="hl-punct">:</span> <span class="hl-number">600000</span><span class="hl-punct">,</span> <span class="hl-key">"snapshot_expiry_ms"</span><span class="hl-punct">:</span> <span class="hl-number">604800000</span><span class="hl-punct">,</span>
+ <span class="hl-key">"grants"</span><span class="hl-punct">:</span> <span class="hl-punct">[</span><span class="hl-string">"docs.search"</span><span class="hl-punct">]</span><span class="hl-punct">,</span>
+ <span class="hl-key">"env"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span><span class="hl-key">"CI"</span><span class="hl-punct">:</span> <span class="hl-string">"1"</span><span class="hl-punct">}</span><span class="hl-punct">,</span>
+ <span class="hl-key">"source"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span><span class="hl-key">"git"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span><span class="hl-key">"url"</span><span class="hl-punct">:</span> <span class="hl-string">"https://github.com/o/r"</span><span class="hl-punct">,</span> <span class="hl-key">"depth"</span><span class="hl-punct">:</span> <span class="hl-number">1</span><span class="hl-punct">,</span> <span class="hl-key">"revision"</span><span class="hl-punct">:</span> <span class="hl-string">"main"</span><span class="hl-punct">}</span><span class="hl-punct">}</span><span class="hl-punct">}</span>
+</code></pre>
+<p><code>mem_mib</code> and <code>disk_mib</code> are the names since 2026-12-06; <code>mem_mb</code> and
+<code>disk_mb</code> are the old ones, kept for now (a resume's <code>disk_mib</code> likewise).
+They are one field each, however named: both names of one in a body is
+<code>broker_bad_request</code> (400).</p>
+<p><code>source</code> is either <code>{"git": {…}}</code> for a public repo, no credentials, on a
+host the create profile allows, cloned into <code>/work/sandbox</code> before the 201;
+or <code>{"from": "&lt;one of the caller's own sandbox names&gt;"}</code>, which starts from a
+copy of that sandbox's kept workspace. Anything else is refused.</p>
+<p><code>grants</code> and <code>grant_set</code> are optional and mutually exclusive. They select
+configured grants for the agent; inline scopes and limits are not accepted.
+An omitted selection uses <code>default_grant_set</code>, if configured, otherwise no
+grants. An explicit <code>"grants": []</code> is a selection of none, and does not
+fall back to the default. An unknown grant or set is <code>broker_widen</code> (403). Stored grants are
+used on resume, with removed config grants dropped; a resume body may select
+only a subset.</p>
+<p><strong>Commands</strong> body:</p>
+<pre tabindex="0"><code class="language-json"><span class="hl-punct">{</span><span class="hl-key">"command"</span><span class="hl-punct">:</span> <span class="hl-string">"npm"</span><span class="hl-punct">,</span> <span class="hl-key">"args"</span><span class="hl-punct">:</span> <span class="hl-punct">[</span><span class="hl-string">"test"</span><span class="hl-punct">]</span><span class="hl-punct">,</span> <span class="hl-key">"cwd"</span><span class="hl-punct">:</span> <span class="hl-string">"/work/sandbox"</span><span class="hl-punct">,</span>
+ <span class="hl-key">"env"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span><span class="hl-punct">}</span><span class="hl-punct">,</span> <span class="hl-key">"sudo"</span><span class="hl-punct">:</span> <span class="hl-keyword">false</span><span class="hl-punct">,</span> <span class="hl-key">"timeout_ms"</span><span class="hl-punct">:</span> <span class="hl-number">600000</span><span class="hl-punct">,</span> <span class="hl-key">"detach"</span><span class="hl-punct">:</span> <span class="hl-keyword">false</span><span class="hl-punct">}</span>
+</code></pre>
+<ul>
+<li><strong>Every command is a detached agent command</strong> (<code>exec</code> with <code>id: c-&lt;n&gt;</code>
+and <code>detach: true</code>), so one whose client hangs up runs on, and any command
+can be listed, waited on, read and killed by id.</li>
+<li><code>sudo: true</code> runs it as uid 0, otherwise as the sandbox user (uid 1000).
+<code>cwd</code> defaults to the sandbox's. The create's <code>env</code> is under the
+command's.</li>
+<li><code>timeout_ms</code> (clamped to <code>timeout_max_ms</code>) is kept with the command and
+armed by the broker: at it, the command is killed (<code>SIGKILL</code>), and its end
+says <code>"timed_out": true</code> (the command object, below). It is armed again at
+every broker start. A command ends when its output closes, so one whose
+main process has exited but whose output is still held open by a child
+(<code>sleep 300 &amp;</code>) runs to its timeout and is then marked <code>timed_out</code>, with
+the main process's own exit code.</li>
+<li>A guest whose workspace is not <code>rw</code> (the agent found it damaged, or has
+none) runs a command as a plain exec, whose connection is its life:
+attached only; <code>detach</code> there is <code>broker_workspace_unavailable</code>.</li>
+</ul>
+<p>Every successful <code>POST …/commands</code> answer — attached or detached — carries
+<code>Broker-Command-Id: &lt;id&gt;</code> in its response headers, naming the command in
+<code>GET …/commands</code>, <code>GET …/commands/{id}</code>, <code>kill</code> and <code>logs</code> from the response
+head before any output arrives.</p>
+<p>Without <code>detach</code>, the response is an ND-JSON stream in the broker's own line
+shapes:</p>
+<pre tabindex="0"><code class="language-json"><span class="hl-punct">{</span><span class="hl-key">"stream"</span><span class="hl-punct">:</span> <span class="hl-string">"stdout"</span><span class="hl-punct">,</span> <span class="hl-key">"data"</span><span class="hl-punct">:</span> <span class="hl-string">"…"</span><span class="hl-punct">}</span>
+<span class="hl-punct">{</span><span class="hl-key">"stream"</span><span class="hl-punct">:</span> <span class="hl-string">"stderr"</span><span class="hl-punct">,</span> <span class="hl-key">"data"</span><span class="hl-punct">:</span> <span class="hl-string">"…"</span><span class="hl-punct">}</span>
+<span class="hl-punct">{</span><span class="hl-key">"exit_code"</span><span class="hl-punct">:</span> <span class="hl-number">0</span><span class="hl-punct">,</span> <span class="hl-key">"duration_ms"</span><span class="hl-punct">:</span> <span class="hl-number">1234</span><span class="hl-punct">}</span>
+</code></pre>
+<p>The last line is always either <code>{"exit_code", "duration_ms"}</code> or
+<code>{"error": {…}}</code> (for example <code>broker_stream_cap</code>). A stream that ends
+without one of them broke. The exit line of a command that reached its
+<code>timeout_ms</code> has <code>"timed_out": true</code> besides (the key is there only when
+true; its meaning is the command object's, below). With <code>detach: true</code>, the response is
+<code>{"id", "status": "running"}</code>, and the broker sends a <code>done</code> notice
+(action <code>cmd_finished</code>) when it ends. <code>GET …/commands/{id}/logs</code> uses the
+same line shapes: from the first byte, or the last <code>tail_bytes</code>; while the
+command runs the stream follows it, and it ends with the exit line.</p>
+<p><strong>Stream lines.</strong> One line for each frame of output the agent sends. Its
+bytes are decoded as UTF-8 with an incomplete sequence at a frame's end
+<strong>carried to that stream's next frame</strong>, so a line never splits a
+character; invalid bytes become U+FFFD. A line may still split a text line
+or an escape sequence: a client joins lines before it strips (the IRC
+agent does).</p>
+<p><strong>A command object</strong> (its GET and the list):
+<code>{"id", "status", "exit_code", "signal", "capped", "log_full", "oom", "started_at", "ended_at"}</code>. <code>status</code> is a closed list: <code>running</code>,
+<code>finished</code>, <code>lost</code> (the guest ended under it, or its record could not be
+had). <code>exit_code</code> is null while it runs, when it is lost, and when the
+agent could not spawn it; a signal's exit is 128 + n, with <code>signal</code> its
+name. <code>capped</code>: its log reached the agent's 16 MiB cap and it was killed;
+<code>log_full</code>: the workspace had no room for more of its log; <code>oom</code>: the
+guest's OOM killer killed while it ran. An ended command's object has
+<code>"timed_out": true</code> besides, only when true: the command was still running,
+as far as the broker knew, when its <code>timeout_ms</code> passed, and the broker
+then sent its kill. It says the timeout was reached; it does not say what
+wrote the end. The end is reported as always: <code>exit_code</code> 137 and <code>signal</code>
+<code>SIGKILL</code>, the main process's own <code>exit_code</code> when only its output was held
+open, or <code>lost</code> if the guest never said. A command whose end the broker had
+before its timeout is never marked, however it ended (by itself, by its
+owner's kill, by an OOM, by a stop of its sandbox). One the timeout reached
+is marked even if something else then wrote its end (its owner's kill, a
+stop of the sandbox, the guest dying), so a marked object may be <code>lost</code>
+with <code>exit_code</code> null; and it is marked whether or not the broker's kill
+reached the guest, with whatever end comes later. A broker that was down
+across the deadline of a command of a running sandbox marks it when it
+starts, since the table still had it running: a plain exec's row among
+them, which is then <code>lost</code> (its connection went with the broker that held
+it). <code>?wait=true</code> answers at the end;
+<code>?wait=&lt;s&gt;</code> (1 to 20, clamped) answers the status at the end of the wait.
+The command runs on whatever a wait does. The table keeps every command's
+object for the life of its sandbox, so a stopped sandbox's commands are
+read as they ended.</p>
+<p><strong>The runner and the agent stay inside.</strong> Every identifier is validated
+before use. Paths are rebuilt from the broker's own table, never from
+client strings. Every answer of the runner's and frame of the agent's is
+parsed, never trusted, and translated, never forwarded raw.
+<code>contract/broker/</code> pins what clients get from the broker (and, once step 2's
+proof records them, a <code>contract/runner/</code> would pin what the broker expects of
+the runner: planned, not done). When the provider changes, only the inside changes.</p>
+<h3 id="v1status-stable-keys"><code>/v1/status</code> (stable keys)</h3>
+<p>Clients depend on these keys, so they don't change without a note to both
+agents. Caps that don't apply are <code>null</code>, never a magic number.</p>
+<pre tabindex="0"><code class="language-json"><span class="hl-punct">{</span>
+  <span class="hl-key">"agent"</span><span class="hl-punct">:</span> <span class="hl-string">"assistant"</span><span class="hl-punct">,</span>
+  <span class="hl-key">"cap_group"</span><span class="hl-punct">:</span> <span class="hl-string">"assistant"</span><span class="hl-punct">,</span>
+  <span class="hl-key">"budget"</span><span class="hl-punct">:</span> <span class="hl-string">"assistant"</span><span class="hl-punct">,</span>
+  <span class="hl-key">"profile_rule"</span><span class="hl-punct">:</span> <span class="hl-string">"tighten-only"</span><span class="hl-punct">,</span>
+  <span class="hl-key">"profiles"</span><span class="hl-punct">:</span> <span class="hl-punct">[</span><span class="hl-string">"deny-all"</span><span class="hl-punct">,</span> <span class="hl-string">"deps-npm"</span><span class="hl-punct">,</span> <span class="hl-string">"deps-e2e"</span><span class="hl-punct">]</span><span class="hl-punct">,</span>
+  <span class="hl-key">"grants"</span><span class="hl-punct">:</span> <span class="hl-punct">[</span><span class="hl-string">"gh.read"</span><span class="hl-punct">,</span> <span class="hl-string">"local.kv"</span><span class="hl-punct">]</span><span class="hl-punct">,</span>
+  <span class="hl-key">"grant_sets"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span><span class="hl-key">"readonly"</span><span class="hl-punct">:</span> <span class="hl-punct">[</span><span class="hl-string">"gh.read"</span><span class="hl-punct">,</span> <span class="hl-string">"local.kv"</span><span class="hl-punct">]</span><span class="hl-punct">}</span><span class="hl-punct">,</span>
+  <span class="hl-key">"default_grant_set"</span><span class="hl-punct">:</span> <span class="hl-string">"readonly"</span><span class="hl-punct">,</span>
+  <span class="hl-key">"usage"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span>
+    <span class="hl-key">"cpu_ms"</span><span class="hl-punct">:</span> <span class="hl-number">120000</span><span class="hl-punct">,</span>
+    <span class="hl-key">"group_cpu_ms"</span><span class="hl-punct">:</span> <span class="hl-number">120000</span><span class="hl-punct">,</span>
+    <span class="hl-key">"group_cpu_ms_today"</span><span class="hl-punct">:</span> <span class="hl-number">30000</span><span class="hl-punct">,</span>
+    <span class="hl-key">"pool_cpu_ms"</span><span class="hl-punct">:</span> <span class="hl-number">400000</span><span class="hl-punct">,</span>
+    <span class="hl-key">"disk_bytes"</span><span class="hl-punct">:</span> <span class="hl-number">4294967296</span><span class="hl-punct">,</span>
+    <span class="hl-key">"workspaces"</span><span class="hl-punct">:</span> <span class="hl-number">2</span>
+  <span class="hl-punct">}</span><span class="hl-punct">,</span>
+  <span class="hl-key">"caps"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span>
+    <span class="hl-key">"cpu_ms_month"</span><span class="hl-punct">:</span> <span class="hl-keyword">null</span><span class="hl-punct">,</span>
+    <span class="hl-key">"cpu_ms_day"</span><span class="hl-punct">:</span> <span class="hl-keyword">null</span><span class="hl-punct">,</span>
+    <span class="hl-key">"cpu_ms_month_pool"</span><span class="hl-punct">:</span> <span class="hl-keyword">null</span><span class="hl-punct">,</span>
+    <span class="hl-key">"running"</span><span class="hl-punct">:</span> <span class="hl-keyword">null</span><span class="hl-punct">,</span>
+    <span class="hl-key">"vcpus_per_sandbox"</span><span class="hl-punct">:</span> <span class="hl-number">2</span><span class="hl-punct">,</span>
+    <span class="hl-key">"timeout_max_ms"</span><span class="hl-punct">:</span> <span class="hl-number">2700000</span><span class="hl-punct">,</span>
+    <span class="hl-key">"extend_max_ms"</span><span class="hl-punct">:</span> <span class="hl-number">900000</span><span class="hl-punct">,</span>
+    <span class="hl-key">"upload_max_bytes"</span><span class="hl-punct">:</span> <span class="hl-number">33554432</span><span class="hl-punct">,</span>
+    <span class="hl-key">"stream_byte_cap"</span><span class="hl-punct">:</span> <span class="hl-number">16777216</span><span class="hl-punct">,</span>
+    <span class="hl-key">"persistent_allowed"</span><span class="hl-punct">:</span> <span class="hl-keyword">true</span><span class="hl-punct">,</span>
+    <span class="hl-key">"max_persistent"</span><span class="hl-punct">:</span> <span class="hl-number">3</span><span class="hl-punct">,</span>
+    <span class="hl-key">"mem_mb_max"</span><span class="hl-punct">:</span> <span class="hl-number">1024</span><span class="hl-punct">,</span>
+    <span class="hl-key">"disk_mb_max"</span><span class="hl-punct">:</span> <span class="hl-number">4096</span><span class="hl-punct">,</span>
+    <span class="hl-key">"mem_mib_max"</span><span class="hl-punct">:</span> <span class="hl-number">1024</span><span class="hl-punct">,</span>
+    <span class="hl-key">"disk_mib_max"</span><span class="hl-punct">:</span> <span class="hl-number">4096</span><span class="hl-punct">,</span>
+    <span class="hl-key">"workspaces_max"</span><span class="hl-punct">:</span> <span class="hl-number">11</span>
+  <span class="hl-punct">}</span><span class="hl-punct">,</span>
+  <span class="hl-key">"sandboxes"</span><span class="hl-punct">:</span> <span class="hl-punct">[</span>
+    <span class="hl-punct">{</span><span class="hl-key">"name"</span><span class="hl-punct">:</span> <span class="hl-string">"sw-assistant-17"</span><span class="hl-punct">,</span> <span class="hl-key">"task"</span><span class="hl-punct">:</span> <span class="hl-string">"suite"</span><span class="hl-punct">,</span> <span class="hl-key">"status"</span><span class="hl-punct">:</span> <span class="hl-string">"running"</span><span class="hl-punct">,</span>
+     <span class="hl-key">"profile"</span><span class="hl-punct">:</span> <span class="hl-string">"deny-all"</span><span class="hl-punct">,</span> <span class="hl-key">"persistent"</span><span class="hl-punct">:</span> <span class="hl-keyword">false</span><span class="hl-punct">,</span> <span class="hl-key">"…"</span><span class="hl-punct">:</span> <span class="hl-string">"the sandbox object"</span><span class="hl-punct">}</span>
+  <span class="hl-punct">]</span>
+<span class="hl-punct">}</span>
+</code></pre>
+<ul>
+<li><code>usage.cpu_ms</code> is this agent's usage this UTC month, and <code>group_*</code> is its
+budget's (<code>cap_group</code> names it: the agent's <code>budget</code>, or <code>null</code> when it
+has none, since 2026-12-06, and it then shares no cap with any other
+agent; <code>budget</code> is beside <code>cap_group</code> since the same date, the same
+value). <code>pool_cpu_ms</code> is every agent's, together.</li>
+<li><code>usage.disk_bytes</code> is the agent's workspaces' <code>disk_mb</code>, summed, in bytes,
+and <code>usage.workspaces</code> their count: its sandboxes that hold a disk on a
+runner, running or kept.</li>
+<li><code>caps.cpu_ms_month</code> and <code>caps.cpu_ms_day</code> apply to the group.</li>
+<li><code>caps.cpu_ms_month_pool</code> was Vercel Hobby's team-wide pool. A runner has
+none, so it is always <code>null</code> (the key stays, reserved).</li>
+<li><code>grants</code>, <code>grant_sets</code> and <code>default_grant_set</code> are this agent's configured
+grant names, by name only: no scope, no limits, nothing of another agent's,
+and nothing of the gateway's menu, which the broker does not know. <code>grants</code>
+is sorted; <code>grant_sets</code> maps each set's name to its sorted grant names;
+<code>default_grant_set</code> is a set's name or <code>null</code>. An agent with none
+configured has <code>[]</code>, <code>{}</code> and <code>null</code>. A consumer can check a name against
+them before a create that would otherwise be refused <code>broker_widen</code>.</li>
+<li><strong>These spellings are the contract.</strong> The code uses exactly these names,
+not synonyms like <code>group_cpu_ms_day</code>, <code>switch</code> or <code>max_vcpus</code>. (The config
+keys they mirror are <code>mem_mib_max</code> and <code>disk_mib_max</code> since 2026-12-06;
+<code>caps</code> carries each under both names, <code>mem_mb_max</code> and <code>mem_mib_max</code>,
+<code>disk_mb_max</code> and <code>disk_mib_max</code>, the same value, as <code>budget</code> stands
+beside <code>cap_group</code>.)</li>
+</ul>
+<h3 id="refusals">Refusals</h3>
+<p>Every refusal is <code>{"error": {"code", "message"}}</code>, with these additions:
+<code>broker_quota</code> carries <code>cap</code> and, where it has one, <code>scope</code>;
+<code>broker_upstream</code> carries <code>upstream_status</code> and <code>upstream_code</code>;
+<code>broker_refused</code> of an upload and <code>broker_not_a_file</code> carry <code>reason</code>;
+<code>broker_clone_failed</code> carries <code>exit_code</code> and <code>stderr_tail</code>. The runner's
+and the agent's own errors never reach a client raw: their closed codes are
+mapped (below), and the message is the broker's own (the runner's message,
+which may name a path of its host's, stays in the broker's log).</p>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>code</th><th>HTTP</th><th>when</th></tr></thead><tbody><tr><td><code>broker_bad_request</code></td><td>400</td><td>malformed JSON, a bad ID, a bad field type; a body the agent judged malformed (a path not under <code>/work</code>); a request's body that did not arrive within 60 s</td></tr><tr><td><code>broker_unknown_profile</code></td><td>400</td><td>the profile isn't one of this agent's</td></tr><tr><td><code>broker_refused</code></td><td>403</td><td>a forbidden field or value (env on persistent, an unknown create field, a <code>source</code> that isn't git or from, …); an upload the agent refused whole (<code>reason</code>: <code>escape</code>, <code>unsupported_entry</code>)</td></tr><tr><td><code>broker_widen</code></td><td>403</td><td>a profile change the agent's <code>widen</code> rule doesn't allow</td></tr><tr><td><code>broker_quota</code></td><td>403</td><td>a cap is reached; <code>cap</code> says which (below). Always 403, never 429. Most caps are budgets; <code>long_calls</code>, <code>detached</code> and <code>capacity</code> clear by themselves, so retry later rather than give up</td></tr><tr><td><code>broker_secret</code></td><td>403</td><td>a secret shape in env, args or an upload</td></tr><tr><td><code>broker_not_owner</code></td><td>403</td><td>a <code>source.from</code> that isn't the caller's persistent sandbox</td></tr><tr><td><code>broker_not_allowed</code></td><td>404</td><td>an unknown endpoint</td></tr><tr><td><code>broker_no_such_file</code></td><td>404</td><td>a file read of a path that doesn't exist in the sandbox</td></tr><tr><td><code>broker_not_found</code></td><td>404</td><td>not the caller's sandbox or command (another agent's looks the same as none); a sandbox whose guest the runner no longer has (the row is then <code>gone</code>)</td></tr><tr><td><code>broker_not_running</code></td><td>409</td><td>a call that needs the guest, on a sandbox that isn't running; resume first</td></tr><tr><td><code>broker_held</code></td><td>409</td><td>the agent's resume or delete of a sandbox an operator's stop holds; it clears when the operator releases it (<em>Control socket</em>)</td></tr><tr><td><code>broker_conflict</code></td><td>409</td><td>a running session was not booted with capabilities but a grant was added, or a control call races a starting sandbox</td></tr><tr><td><code>broker_not_a_file</code></td><td>409</td><td>a file read of a directory, a device or a symlink (<code>reason</code>: <code>not_a_file</code>, <code>symlink</code>); a symlink is never followed</td></tr><tr><td><code>broker_workspace_unavailable</code></td><td>409</td><td>the guest's workspace is <code>ro</code> or <code>none</code>: no upload, no detached command</td></tr><tr><td><code>broker_logs_gone</code></td><td>410</td><td>the logs of a command the agent no longer keeps (see <em>Limits</em>); its object stays</td></tr><tr><td><code>broker_too_large</code></td><td>413</td><td>a JSON body over 1 MiB, an upload over 32 MiB, one that unpacks past its cap, a file over the agent's 64 MiB</td></tr><tr><td><code>broker_clone_failed</code></td><td>422</td><td>a create's <code>git clone</code> failed or ran out of <code>clone_secs</code>: git's <code>exit_code</code> (128 + the signal's number if a signal ended it, as every command's) and <code>stderr_tail</code> (its last 2 KiB of stderr, the caller's own content returned to the caller, never logged); the sandbox is stopped and deleted, its usage ledgered</td></tr><tr><td><code>broker_upstream</code></td><td>502</td><td>the runner failed or did not answer, or the guest closed a connection mid-call: <code>upstream_status</code> and <code>upstream_code</code> are the runner's (null when it did not answer). Nothing is mirrored any more: always 502</td></tr><tr><td><code>broker_disk_full</code></td><td>507</td><td>the workspace had no room for an upload</td></tr><tr><td><code>broker_internal</code></td><td>500</td><td>a broker bug (or a call the runner refused as badly built)</td></tr><tr><td><code>broker_client_gone</code></td><td>499 (nobody receives it)</td><td>the client hung up while a call that only reads was still waiting, so the call was dropped (<em>Long calls</em>). It exists for the broker's log and <code>sandbox_broker_refusals_total</code>.</td></tr><tr><td><code>broker_stream_cap</code></td><td>(none; a stream line)</td><td>the last line of a command or logs stream that hit <code>stream_byte_cap</code>, or of a command whose log reached the agent's cap. The command is killed. See <em>Byte caps on streams</em>.</td></tr><tr><td><code>broker_resume_policy</code></td><td>409</td><td><strong>reserved, never sent</strong> since step 3: a resume's network needs no readback, as the proxy's list is the policy</td></tr></tbody></table></div>
+<p><code>broker_quota</code>'s <strong><code>cap</code></strong> is a closed word: <code>running</code>, <code>persistent</code>,
+<code>workspaces</code>, <code>disk</code>, <code>mem</code>, <code>cpu_day</code>, <code>cpu_month</code>, <code>lifetime</code>,
+<code>long_calls</code>, <code>detached</code>, <code>capacity</code>; <code>running</code>, <code>persistent</code>,
+<code>workspaces</code>, <code>cpu_day</code> and <code>cpu_month</code> carry <strong><code>scope</code></strong>, <code>agent</code> or
+<code>group</code>. <code>capacity</code>: the host has no room now (the runner's <code>limit</code>): wait.
+<code>detached</code>: the guest already runs eight detached commands (a <code>/v1</code>
+detach is refused; an attached command at the limit runs as a plain exec
+instead, whose connection is its life). <code>disk</code> and <code>mem</code>: the size asked for is over
+the agent's cap.</p>
+<p>How the runner's and the agent's words map:</p>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>from</th><th>code</th><th>→ <code>/v1</code></th></tr></thead><tbody><tr><td>runner</td><td><code>bad_request</code>, <code>exists</code>, <code>conflict</code></td><td><code>broker_internal</code> (the broker built a bad call), logged; <code>conflict</code> on <code>open</code> (the guest is not running) is <code>broker_not_running</code></td></tr><tr><td>runner</td><td><code>not_found</code></td><td>the row <code>gone</code> (with the sweep's notice), then <code>broker_not_found</code></td></tr><tr><td>runner</td><td><code>limit</code></td><td><code>broker_quota</code>, <code>cap: "capacity"</code></td></tr><tr><td>runner</td><td><code>boot_failed</code>, <code>internal</code>, any other, unreachable</td><td><code>broker_upstream</code></td></tr><tr><td>agent</td><td><code>too_many</code></td><td><code>broker_quota</code>, <code>cap: "detached"</code></td></tr><tr><td>agent</td><td><code>disk_full</code></td><td><code>broker_disk_full</code></td></tr><tr><td>agent</td><td><code>escape</code>, <code>unsupported_entry</code></td><td><code>broker_refused</code>, with <code>reason</code></td></tr><tr><td>agent</td><td><code>not_under_work</code>, <code>bad_request</code></td><td><code>broker_bad_request</code></td></tr><tr><td>agent</td><td><code>no_such_file</code></td><td><code>broker_no_such_file</code></td></tr><tr><td>agent</td><td><code>symlink</code>, <code>not_a_file</code></td><td><code>broker_not_a_file</code>, with <code>reason</code></td></tr><tr><td>agent</td><td><code>too_large</code></td><td><code>broker_too_large</code></td></tr><tr><td>agent</td><td><code>work_unavailable</code></td><td><code>broker_workspace_unavailable</code></td></tr><tr><td>agent</td><td><code>no_such_command</code></td><td><code>broker_logs_gone</code> for logs; <code>lost</code> for a status</td></tr><tr><td>agent</td><td><code>spawn</code></td><td>the command's exit (<code>exit_code</code> null, <code>status: finished</code>), not a refusal</td></tr><tr><td>agent</td><td><code>io_error</code>, <code>bad_frame</code></td><td><code>broker_internal</code></td></tr><tr><td>agent</td><td><code>unknown_frame</code></td><td><code>broker_internal</code>, its message saying the image's agent refused a frame the broker sent (with the type's number, if the agent's message names one; nothing else the agent says is repeated): most often the two are not of one build (rebuild the image, deploy both from one commit). An agent whose <code>ready</code> is of another protocol version is refused the same way before a frame is sent</td></tr></tbody></table></div>
+<h3 id="limits-clamped-or-refused">Limits: clamped or refused</h3>
+<ul>
+<li><strong>Durations and counts are clamped</strong> to the agent's caps: <code>timeout_ms</code>,
+<code>extend</code>'s <code>ms</code>, <code>snapshot_expiry_ms</code> and <code>vcpus</code>. The response shows the
+effective value (in <code>expires_at</code>, <code>vcpus</code> and <code>snapshot</code>). Clamping only
+ever narrows, so it can't widen anything. Both clients asked for it.
+<code>?wait=&lt;s&gt;</code> is clamped to 1..20. <code>snapshot_expiry_ms</code> is clamped to
+<code>snapshot_expiration_max_ms</code> (7 days at most in the example config) — but
+its default is <strong>0: no expiry at all</strong>. Then a persistent create without
+an explicit <code>snapshot_expiry_ms</code> gets none (<code>snapshot.expires_at</code> null),
+and one that asks is kept as asked, with nothing to clamp to. A kept
+workspace is then deleted only when disk pressure reclaims it (<em>Sweep</em>)
+— or at the expiry its create asked for, if any.</li>
+<li><strong>Sizes and budgets are refused:</strong> <code>mem_mib</code> over <code>mem_mib_max</code> and
+<code>disk_mib</code> over <code>disk_mib_max</code> (<code>cap: "mem"</code>, <code>"disk"</code>; <code>mem_mb</code> and
+<code>disk_mb</code> are the old names of the body's fields, kept for now), an upload over its
+cap (<code>broker_too_large</code>) and a reached budget (<code>broker_quota</code>). A resume's
+<code>disk_mib</code> only grows a workspace (<code>broker_bad_request</code> otherwise).</li>
+<li><strong>A session's lifetime is capped as a whole.</strong> From its start to its
+expiry, across every extend, a session never runs longer than the agent's
+<code>timeout_max_ms</code>. So <code>extend</code>'s <code>ms</code> is clamped to <code>extend_max_ms</code> and to
+the room left. With no room left, the extend is refused with
+<code>broker_quota</code> (<code>cap: "lifetime"</code>). A resume starts a new session, and
+with it a new lifetime; a non-persistent sandbox can't be resumed, so it
+needs a new sandbox. The runner enforces the deadline whatever the broker
+does (H-7).</li>
+<li><strong>Long calls past <code>long_calls_max</code> are refused</strong> with <code>broker_quota</code>, at
+once and before the agent is asked (see <em>Long calls</em>).</li>
+<li><strong>Log retention</strong> (step 3): the agent keeps the logs of the <strong>64</strong> most
+recent commands and at most <strong>256 MiB</strong> of finished commands' logs, on the
+workspace (so they count against its disk), and prunes the oldest
+finished ones past either. A command's log holds at most 16 MiB of
+output, at which the command is killed (<code>capped</code>). The table keeps every
+command's object for the life of its sandbox; the logs of a pruned
+command are <code>broker_logs_gone</code> (410).</li>
+<li><strong>At most eight detached commands run at once in a guest</strong> (the agent's
+limit; every command starts as one). A ninth <code>/v1</code> detach is
+<code>broker_quota</code>, <code>cap: "detached"</code>; an attached command at the limit runs
+as a plain exec instead (its connection is its life: a client that hangs
+up on it ends it), so a quick <code>ls</code> is never refused while builds run.
+The broker holds the same limit from its own count of the commands it
+watches in a sandbox (each watcher is a task and a connection to the
+guest), and at eight does not ask the agent: what answers as the agent
+may be the guest's root, which would never say <code>too_many</code>. A command
+whose end the guest will not report keeps its place until its
+<code>timeout_ms</code> or the session's end.</li>
+</ul>
+<h3 id="byte-caps-on-streams">Byte caps on streams</h3>
+<ul>
+<li><strong>Command output and logs (ND-JSON):</strong> at <code>stream_byte_cap</code>, the broker
+writes one final line, <code>{"error":{"code":"broker_stream_cap","message":…}}</code>,
+ends the stream, and <strong>kills the command</strong> in the guest. No <code>exit_code</code> line
+arrives, so clients treat the marker as a failed command. A command whose
+log reached the agent's own cap (16 MiB, the default <code>stream_byte_cap</code>) ends
+the same way.</li>
+<li><strong>File reads:</strong> over the cap, the response body is aborted mid-transfer, so
+the client sees a broken body rather than a short file that looks
+complete.</li>
+</ul>
+<h3 id="other-request-rules">Other request rules</h3>
+<ul>
+<li><code>cwd</code> and <code>path</code> must be printable ASCII; <code>/vercel</code> paths are taken as
+<code>/work</code> ones (<em>The sandbox object</em>).</li>
+<li>JSON bodies are capped at 1 MiB.</li>
+<li><strong>A call runs to its end</strong> even if the client hangs up. Each request runs
+in its own task, so a call that has changed something on the runner always
+goes on to record it in the table. (A hang-up still ends a stream; the
+command runs on.)</li>
+<li><strong>A create whose client hung up is undone.</strong> If the client has gone by the
+time the sandbox is running, nobody heard its name, so the broker deletes
+it (stopping it first, as any delete does) rather than leave it to idle
+or, if persistent, be kept. Counted in
+<code>sandbox_broker_creates_undone_total</code> and recorded as a <code>create_undone</code>
+event. The broker can't see a client that goes after that check, so a
+client that gave up on a create still looks at its list.</li>
+<li><strong>Calls that change one sandbox take turns:</strong> create, delete, stop,
+resume, extend, profile and grants. Each holds the sandbox's lock
+from its first runner call to its last table write, and reads the sandbox
+again once it has the lock, since the call before it may have changed it.
+A request body is read and checked before the lock is taken, so a slow
+client can't hold it. Streams never hold it. The sweep and the control
+socket take the same lock (see <em>Sweep</em>, <em>Control socket</em>). (The runner's
+own calls on one guest take turns too.)</li>
+<li><strong>A file upload holds that lock only to judge the sandbox and record the
+taint</strong> (running, not <code>allow-all</code>). The write itself is an exchange with
+the guest's agent, whose pace the guest sets (up to 10 minutes), so it is
+made outside the lock, in a turn that only uploads to the same sandbox
+take: they reach the agent one at a time, in order, and one waiting for
+its turn has its body unread (so a client that is slow with a body, up to
+the 60 s a body has, holds up its own other uploads to that sandbox and
+nothing else). Nothing that takes
+something away from a guest (a stop, a delete, a narrower profile or
+grants, the sweep's cut, the operator's revoke and stop) waits on an
+upload. One whose sandbox is stopped or deleted under it fails as any call
+on a guest that went (<code>broker_upstream</code>, <code>broker_not_running</code>); its taint
+stays recorded. So a stop or a delete does not wait for an upload to
+finish: the guest may end with the upload's tree half in place (the agent
+unpacks an upload aside and moves it into place at its end, entry by
+entry), the upload's caller is told it failed, and a kept workspace
+stopped that way is resumed, or copied by <code>source.from</code>, as it then is.
+A client that needs an upload whole before a stop waits for the upload's
+answer first. An upload under way counts as use for the idle rule, as a
+file read does. What the lock is held across always has a limit of the
+broker's or the runner's own (a create's boot and clone, a resume's boot);
+never a wait whose length the guest alone decides.</li>
+</ul>
+<h2 id="what-the-broker-asks-of-the-runner-on-create">What the broker asks of the runner on create</h2>
+<p>Clients only ever send the <code>/v1</code> create body. Unknown fields are refused
+(<code>broker_refused</code>). The broker writes the row first (its name
+<code>sw-&lt;agent&gt;-&lt;row&gt;</code>, its guest's id <code>v-&lt;tag&gt;-&lt;n&gt;</code>), then builds the runner's
+request itself, and <strong>always sets</strong>:</p>
+<ul>
+<li><code>POST /v1/vms</code> with the guest's <code>id</code>; <code>vcpus</code> (clamped, default 1);
+<code>mem_mib</code> (the create's <code>mem_mib</code>, <code>mem_mb</code> before 2026-12-06; default
+<code>mem_mib_default</code>, 512); <code>disk</code>: <code>{"new_mib": disk_mib}</code> (default <code>disk_mib_default</code>), or for <code>source.from</code>, <code>{"copy_of": &lt;the source's guest&gt;}</code> (its size is the source's); the create profile's
+<code>names</code> (<code>allow-all</code> is <code>any_name</code>); <code>deadline_ms</code>, now plus the clamped
+<code>timeout_ms</code> (default the smaller of <code>timeout_max_ms</code> and 5 minutes).</li>
+<li>Then, over <code>open</code>, as the sandbox user: <code>mkdir -p /work/sandbox</code>, and for
+<code>source.git</code>, <code>git clone --depth &lt;depth, default 1&gt; --no-recurse-submodules [--branch &lt;revision&gt;] -- &lt;url&gt; /work/sandbox</code>, a plain exec under the
+create profile (the guest reaches the git host through its proxy),
+bounded by <code>clone_secs</code> (120). These are the broker's own steps: no
+command id, nothing in the command list. The agent's environment gives git
+no terminal prompt and no LFS smudge (docs/engine.md).</li>
+<li>201 once all that is done. A failure of any of it stops and deletes the
+guest (its usage ledgered).</li>
+</ul>
+<p>When capabilities are enabled, the create/start options also contain
+<code>principal: {"agent", "sandbox", "session"}</code>, the resolved <code>grants</code>, and
+<code>cap_enabled: true</code>. The configured <code>daemon_entrypoint</code> and <code>bundle</code> are
+included when present. The session id is stored before the runner start call.</p>
+<p><strong>The broker never asks for</strong> anything else: <code>/v1</code> has no way to ask for
+ports, mounts, another image or another runner.</p>
+<p><strong>Refused in the body:</strong> <code>env</code> on a persistent sandbox (it would sit in the
+kept workspace's record), a <code>source</code> that isn't <code>git</code> or <code>from</code>, git URLs
+with credentials, and git URLs on a host the create profile doesn't allow.</p>
+<p><strong>Secret-shape check</strong> on <code>env</code>, the command string, command <code>args</code> and
+uploaded tar contents. It refuses; it never strips. It is a default, there
+to stop a token being put in a sandbox by mistake, and an operator can relax
+it per agent, by name, for one place only (<em>Naming an env variable exempt</em>,
+below).</p>
+<ul>
+<li><strong>Full shapes, not prefixes.</strong> Each pattern is anchored with its real
+length and alphabet. A bare prefix like <code>sk-</code> would refuse
+<code>grep -r "sk-"</code>. Mirror the assistant's tested list (<code>findSecrets</code>), and add the shape of
+the broker tokens of the TCP days (<code>sbk_</code> and 43 base64url characters):
+none is made or accepted any more, but the bot's host may still hold its
+old two, and no ordinary text has the shape.</li>
+<li><strong>Uploads:</strong> to scan an upload, the broker gunzips it with a cap on the
+<strong>decompressed</strong> size as well as the 32 MiB upload size, so a gzip bomb is
+refused rather than expanded.</li>
+<li><strong>Test fixtures</strong> build fake credentials from pieces at runtime, so no
+literal secret shape sits in either repo (the assistant's convention).</li>
+</ul>
+<p><strong>Naming an env variable exempt.</strong> <code>[agents.&lt;name&gt;] secret_env_allow = ["ANTHROPIC_API_KEY"]</code> lists env names whose <strong>values</strong> skip the check, in a
+<strong>command's</strong> <code>env</code> alone. The use is one spend-limited, revocable key in one
+command's environment, for example to run a coding-agent CLI in a sandbox
+for a long review loop, on a profile that reaches only the key's own API.</p>
+<ul>
+<li><strong>What is exempt:</strong> the value of a listed name in a command's <code>env</code>.
+Names are exact and case-sensitive. A value under a name that is not listed
+is checked as before.</li>
+<li><strong>What is not:</strong> every other env name; the command string; its <code>args</code>;
+uploads; and a create's <code>env</code> (which is still refused on a persistent
+sandbox). Another agent's list does not count: the list is the calling
+agent's own.</li>
+<li><strong>What the broker keeps:</strong> the broker does not store or echo a value from
+the <strong>request</strong>: it is passed to the guest and nowhere else. No database
+column, audit row, notice, error, log line, or GET of the command (its
+object or the list) holds it. A command's <strong>output</strong> is the guest's: it
+is carried and kept like any output, so a command that prints the value
+puts it in the attached stream and in its logs (see <em>Log retention</em>: the
+agent keeps them on the sandbox's workspace, counted against its disk, for
+the last 64 commands and 256 MiB of finished logs, and the workspace
+itself lasts as long as the sandbox does). A command that writes the value
+to a file leaves it in the workspace. Output is not scanned. The audit
+keeps the names (<code>env_names</code>); a command that needed the exemption (a
+listed name whose value had a secret shape) also has
+<code>secret_env_allowed: [&lt;names&gt;]</code>, names alone. A command that did not need
+it has no such field.</li>
+<li><strong>Validated at load</strong> (<code>--check-config</code>): each name matches
+<code>^[A-Za-z_][A-Za-z0-9_]{0,63}$</code>, at most 16 names, no duplicates. An empty
+list is the same as none. Absent (the default) is the check as it was.</li>
+<li><strong>What the operator takes on.</strong> The value is in the guest's environment, so
+everything in that sandbox can read it, and it can leave by any open
+profile and by anything else the sandbox may reach. The protection is the
+key's own: its spend limit, its scope and its revocation. A command that
+echoes the value, or writes it down, keeps it in its output and logs. Keep the profile
+the command runs under as narrow as the work allows, and give it an
+<code>open_secs</code> only as long as the work needs.</li>
+</ul>
+<p><strong>Created from another sandbox:</strong> <code>source: {"from": "&lt;name&gt;"}</code> is allowed
+only when <code>&lt;name&gt;</code> is one of the <strong>caller's own</strong> persistent sandboxes, with
+its workspace kept. Otherwise it is refused with <code>broker_not_owner</code>; a
+source that is running is <code>broker_refused</code> (stop it first: its workspace is
+in use); one an operator holds (<em>Control socket</em>) is <code>broker_held</code>. The runner copies the stopped workspace. The new sandbox's profile
+is checked against the source sandbox's last profile under the agent's
+switch rule, as if the source had switched to it (the agent's <code>widen</code>
+setting). Taint travels with the
+copy.</p>
+<p><strong>A git source's host must be one the create profile allows.</strong> The guest
+clones through its proxy under that profile, so the proxy would refuse
+another host anyway; the rule refuses it before a guest is booted, and says
+why.</p>
+<ul>
+<li>The host must match an entry of the profile's domain list exactly,
+ignoring case. An entry <code>*.example.org</code> is read as a suffix: it matches
+any host ending in <code>.example.org</code>, but not <code>example.org</code> itself.</li>
+<li><code>deny-all</code> allows no host, so it allows no git source. <code>allow-all</code> allows
+any host.</li>
+<li>The URL is <code>https://&lt;host&gt;/…</code> with a plain DNS name for the host. A port,
+an IP-literal in brackets, percent-encoding, a backslash, an empty label or
+a trailing dot is refused under any profile, since each could make "the
+host" mean different things to the broker, git and the proxy.</li>
+<li>Refused with <code>broker_refused</code>.</li>
+</ul>
+<h2 id="capabilities">Capabilities</h2>
+<p>Grants are opaque names configured per agent. The broker resolves a selected
+name to its configured <code>scope</code> and <code>limits</code> and sends that object to the
+runner, which registers it with the capability gateway
+(<a href="cap.html">docs/cap.md</a>): what a grant's name means, and what its scope
+and limits may be, are the gateway's menu's to say, and the broker reads
+neither. A grant's <code>scope</code> is written as a table, or as the name of one of
+the agent's <code>[agents.&lt;name&gt;.scopes.&lt;scope&gt;]</code> tables (a named scope, since
+2026-12-06): the broker puts the table in the name's place when the config
+is loaded, so the runner and the gateway see what they would had it been
+written on the grant. <code>PUT …/grants</code>
+changes a running session through the runner. It requires capabilities to
+have been enabled at boot; otherwise adding a non-empty set is
+<code>broker_conflict</code> (409). A runner failure is fail-closed by stopping the
+guest. A successful change is audited (a <code>grants</code> row).</p>
+<p><code>tighten-only</code> permits only a subset of the current grant names. <code>own-profiles</code>
+permits an empty set, a subset, or a configured named <code>grant_set</code>; it does not
+permit an arbitrary widening. A grant set is only a selection of configured
+names. These checks return <code>broker_widen</code> (403). A revoked sandbox is
+tighten-only under either rule, including <code>PUT /profile</code>, <code>PUT /grants</code>,
+<code>resume</code>, and <code>source.from</code>. Revoke sets the sticky <code>revoked</code> mark; nothing in
+the broker clears it and there is no unrevoke operation. A new sandbox is the
+way to obtain grants again.</p>
+<p>The broker sends the runner <code>principal: {"agent", "sandbox", "session"}</code>,
+the resolved <code>grants</code>, <code>cap_enabled: true</code>, and, when configured,
+<code>daemon_entrypoint</code> and <code>bundle</code>. These options are sent on create and on a
+new-session resume. The session id is written to SQLite before the runner is
+asked to start or resume the guest, so a timed-out boot has the same principal.</p>
+<h2 id="stream">Stream</h2>
+<p><code>POST /v1/sandboxes/{name}/stream</code> requires an HTTP/1.1 upgrade with
+<code>Upgrade: sb-stream</code>, no request body, and exactly one query target:
+<code>unix=/run/...</code> or <code>/work/...</code>, or <code>port=1..65535</code>. The broker refuses <code>/run/sb</code>,
+<code>/work/.sb</code>, port 1080 and port 2500, and the agent refuses invalid or reserved
+targets. It routes through the guest agent to the target; it does not reach
+the runner's or capability service's control sockets. A malformed target or upgrade
+is <code>broker_bad_request</code> (400), a reserved target (or a Unix path outside <code>/run/</code> and
+<code>/work/</code>) is <code>broker_refused</code> (403), and a guest or runner failure is mapped as the
+other guest calls are, except the agent's <code>io_error</code> in answer to the connect (the
+target would not connect), which is <code>broker_upstream</code> (502).</p>
+<p>The stream takes one <code>long_calls_max</code> slot, is not a sandbox busy call, and is
+not subject to <code>stream_byte_cap</code>. Client-to-guest bytes touch <code>last_used</code> at
+most once every 30 seconds. When the client ends its half, the broker sends a
+stream finish and waits up to 30 seconds for the guest half to finish; it then
+sends a reset and closes both halves. The stream's target and byte counts are
+kept in its audit/event record, not its contents.</p>
+<p>The guest-side tunnel uses these frames; the broker translates the HTTP byte
+stream to them and exposes none of them to <code>/v1</code> clients:</p>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>frame</th><th>direction</th><th>meaning</th></tr></thead><tbody><tr><td><code>TUNNEL_DATA</code></td><td>both</td><td>stream bytes</td></tr><tr><td><code>TUNNEL_FIN</code></td><td>both</td><td>one half has ended</td></tr><tr><td><code>TUNNEL_RST</code></td><td>broker to guest</td><td>abort the tunnel</td></tr></tbody></table></div>
+<h2 id="network">Network</h2>
+<p>Profiles are named in config, per agent. Each is <code>deny-all</code>, <code>allow-all</code>, or
+a domain allowlist. <strong>The proxy's list is the policy</strong>: a guest has no
+network device, and every connection it makes goes by name through its
+proxy (docs/runner.md, <em>The proxy</em>), which takes the profile's names as
+they are (<code>*.suffix</code> entries included) and judges every address a name
+resolves to (global unicast alone; never the host's own networks).
+<code>allow-all</code> is the proxy's <code>any_name</code>; the address rule still holds. A
+profile change is <code>PUT /v1/vms/{id}/names</code>, and the proxy closes every open
+tunnel the new list no longer allows. A change the runner fails (its own
+error, or no whole answer; not its refusal of a change it will not make) may
+have reached the proxy all the same, so it <strong>fails closed, as a grants change
+does</strong>: the guest is stopped (a <code>stopped</code> notice, reason <code>sweep</code>), the call
+is <code>broker_upstream</code>, and the row's profile is unchanged, so a proxy never
+runs on with a list its row does not record. (Not covered: a broker that
+dies between the runner's answer and its own write of the row; nothing
+compares a running proxy's list with the row afterwards.) Plain HTTP is not served (the guest's
+bridge answers it 405); every allowed connection is a TLS or other stream to
+port 443.</p>
+<p>Which changes are allowed is a per-agent setting, <code>widen</code> (<code>switch</code> before
+2026-12-06; its values are as they were). The same setting governs
+profiles and grants, with the grant-specific rules above:</p>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>setting</th><th>allows</th><th>agents</th></tr></thead><tbody><tr><td><code>tighten-only</code> (default)</td><td>the new profile's allowed set must be a subset of the current one; <code>deny-all</code> is always allowed</td><td>the assistant. Its VM holds its private repo from the first write, so widening would reopen the route its plan closes. If it needs network after its tree is in, the answer is a new sandbox, not a widen.</td></tr><tr><td><code>own-profiles</code></td><td>switching to any of the agent's own named profiles, in either direction, but <strong>never to <code>allow-all</code></strong></td><td>the bot (the owner, 2026-11-08: "add a dependency" after the network is cut needs a way back)</td></tr></tbody></table></div>
+<p>Anything else is refused with <code>broker_widen</code>. Widening beyond an agent's own
+named profiles is out of scope for the MVP (later it is an approval). Under
+<code>own-profiles</code>, a sandbox can reach <code>github.com</code> or a package registry again
+after running untrusted code. Those hosts themselves are poor exfiltration
+channels (nothing reads anonymous requests back to an attacker), but not
+zero. That holds for a name served from its own addresses. A name served
+from an edge it shares with other sites (most package registries are behind
+a CDN) very likely admits every site on that edge, an attacker's own among
+them, because the proxy judges the name asked for and its addresses and
+does not read the TLS inside the tunnel (docs/runner.md, <em>One connection</em>).
+(That the proxy does not read it is the code's; what a shared edge then
+does with the connection is inferred, not tested.)</p>
+<p>File uploads (<code>PUT …/files</code>) are refused while a sandbox is <code>allow-all</code>. They
+are allowed under an allowlist, because the assistant's <code>web</code> task needs <code>package.json</code> and the lockfile
+present for <code>npm ci</code> under an npm-registry allowlist. An allowlist with its
+tree present is <strong>mitigated, not closed</strong>: anything that can reach an
+allowed host could carry its tree out to it.</p>
+<p>Profiles agreed so far:</p>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>profile</th><th>allows</th><th>used by</th></tr></thead><tbody><tr><td><code>deny-all</code></td><td>nothing, including DNS</td><td>everyone</td></tr><tr><td><code>github</code></td><td><code>github.com</code> only (a traced <code>git clone --depth 1</code> touched no other host)</td><td>the bot</td></tr><tr><td><code>deps-npm</code></td><td><code>registry.npmjs.org</code></td><td>the assistant (<code>npm ci</code> in web/; no allow-all profile for the assistant in Phase 1); the bot</td></tr><tr><td><code>deps-e2e</code></td><td><code>archive.ubuntu.com</code>, <code>security.ubuntu.com</code>, <code>registry.npmjs.org</code></td><td>the assistant's Phase 2 <code>e2e</code> task: apt-install bubblewrap and npm-install pi before its tree goes in. The image's apt sources are <code>https://</code> already, and apt goes through the bridge (docs/engine.md, <em>The image</em>).</td></tr><tr><td><code>deps-rust</code></td><td><code>index.crates.io</code>, <code>static.crates.io</code></td><td>the bot</td></tr><tr><td><code>deps-py</code></td><td><code>pypi.org</code>, <code>files.pythonhosted.org</code></td><td>the bot</td></tr></tbody></table></div>
+<p>The pattern is: fetch under an allowlist, tighten to <code>deny-all</code>, then run.</p>
+<h2 id="resume">Resume</h2>
+<p>Resume is explicit: <code>POST /v1/sandboxes/{name}/resume</code>. Only a persistent
+sandbox has anything to resume; a non-persistent one is deleted at its
+stop. The broker:</p>
+<ol>
+<li>with a body <code>{"disk_mib": n, "grants": […]}</code> or <code>{"grant_set": "…"}</code>, first grows the stopped workspace
+(<code>POST /v1/vms/{id}/disk</code>: grow only, within <code>disk_mib_max</code>; the agent
+grows the filesystem at the next boot);</li>
+<li>boots the guest on its kept workspace (<code>POST …/start</code>) with the row's
+vcpus and memory, its <strong>current profile</strong> as the proxy's names (a profile
+since removed from config falls back to <code>deny-all</code>), the stored grants
+narrowed by any body selection, and a new lifetime:
+now plus the create's <code>timeout_ms</code>, capped at <code>timeout_max_ms</code>;</li>
+<li>answers once the guest runs.</li>
+</ol>
+<p>There is no readback of the network: the proxy's list is the policy (0003,
+section 3), so <code>broker_resume_policy</code> has no cause left. The runner's stored
+capability grants are updated when the running session is narrowed. A resume
+of a running sandbox sets its names again and boots nothing; it keeps its
+session and its network clock.</p>
+<p>A resume in flight counts against the budget's <code>running</code> cap until its
+row says running: the cap is checked and the place claimed in one step, so
+resumes at once cannot pass it together. Its place is given up however the resume ends, whether it
+succeeds, fails or the client hangs up.</p>
+<h2 id="persistence-and-reminders">Persistence and reminders</h2>
+<p>Persistence is the requester's choice per sandbox, within its socket's
+allowance:</p>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>agent</th><th>persistent allowed</th><th>max persistent sandboxes</th></tr></thead><tbody><tr><td>assistant</td><td><strong>yes</strong> (the owner, 2026-11-08)</td><td>config</td></tr><tr><td>bot (<code>chatbot-a</code>, <code>chatbot-b</code>)</td><td><strong>yes</strong> (the owner, 2026-11-08, revising the bot's first review)</td><td>3 each</td></tr></tbody></table></div>
+<p>The bot's use case is "check out this repo, explain how X works, add a test
+and run it", with the owner working on someone's code across many turns and
+several sessions. So sandboxes persist and agent sessions don't. A
+persistent sandbox's <strong>workspace is kept</strong> on its runner's disk when it
+stops, and kept until it is reclaimed: by default (<strong>no time expiry</strong>) only
+disk pressure reclaims it (<em>Sweep</em>); <code>[sweep]</code>'s <code>persistent_unused_secs</code>
+or the agent's own <code>persistent_unused_secs</code> (0, the default, disables it
+outright) opt back into deleting after so many days unused; and a create's
+explicit <code>snapshot_expiry_ms</code> deletes the kept workspace then, whatever the
+defaults. (The bot's <code>!privacy</code> text said code, repo URLs and commands go
+to Vercel; they now stay on the host's runner, for as long.)</p>
+<p><strong>On upgrade</strong> (2026-11-29): a database of the seven-day-default binary
+keeps its workspaces — the broker's first open clears the implicit
+<code>snapshot_expiry_ms</code> of 604800000 and any stored <code>snapshot_expires</code> from
+its persistent rows, once, marked in <code>meta</code>
+(<code>legacy_snapshot_expiry_zeroed</code>). The fingerprint is exact: an explicit
+ask shorter than 7 days kept its value and stays; an explicit ask of
+exactly 7 days (or more, clamped) is indistinguishable from the default
+and loses its ask to the new default. Creates of the new binary write the
+new contract — <code>0</code> under the default config — from the first.</p>
+<p>For every persistent sandbox, the broker sends a <code>reminder</code> <strong>at least
+daily</strong> while it exists (the owner asked for reminders, at least daily, that a
+sandbox is still on). Every workspace, running or kept, counts against the
+agent's <code>workspaces_max</code>.</p>
+<h2 id="budgets-and-caps">Budgets and caps</h2>
+<p>Caps belong to a <strong>budget</strong>, <code>[budgets.&lt;name&gt;]</code> (<code>[cap_groups.&lt;name&gt;]</code> before
+2026-12-06), and one or more agents share one through <code>budget = "&lt;name&gt;"</code>
+(<code>cap_group</code> before 2026-12-06). The key is optional: an agent without one
+has a budget that sets nothing, so it shares no cap with any other agent
+(its running count and CPU ledger are its own alone, and <code>/v1/status</code>'s
+<code>cap_group</code>, with <code>budget</code> beside it, is <code>null</code>). The bot's two processes, <code>chatbot-a</code> and <code>chatbot-b</code>,
+are separate agents, so
+each has its own listener, notices and attribution, and <code>chatbot-b</code>'s sandboxes
+stay separately sweepable. They share the <code>bot</code> budget.</p>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>budget</th><th>running</th><th>vCPUs per sandbox</th><th>active CPU per month</th><th>per day</th></tr></thead><tbody><tr><td><code>assistant</code></td><td>config (not capped by default)</td><td>≤ 2</td><td>not capped</td><td>not capped</td></tr><tr><td><code>bot</code></td><td>2</td><td>≤ 2</td><td><strong>150 min</strong></td><td><strong>30 min</strong></td></tr></tbody></table></div>
+<p>Per agent: <code>mem_mib_max</code> and <code>mem_mib_default</code> (1024, 512; <code>mem_mb_*</code> before
+2026-12-06), <code>disk_mib_max</code>
+and <code>disk_mib_default</code> (4096, 2048; <code>disk_mb_*</code> before), <code>timeout_max_ms</code>
+(1800000 when absent, 30 min: a session's whole lifetime), <code>extend_max_ms</code>
+(600000 when absent, 10 min), <code>workspaces_max</code> (its sandboxes holding
+a disk, running or kept; default <code>max_persistent</code> plus the budget's running
+cap, or 8 when the budget has none), <code>max_persistent</code>, <code>long_calls_max</code>.
+All sizes are MiB, named <code>_mib</code> as the runner's are; <code>/v1</code> takes <code>mem_mib</code>
+and <code>disk_mib</code> (<code>mem_mb</code> and <code>disk_mb</code> kept for now).</p>
+<p><strong>Agent configuration.</strong> <code>[agents.&lt;name&gt;]</code> may set <code>idle_secs</code> (non-negative;
+0 disables that agent's idle stop) and <code>timeout_default_ms</code> (1 through
+<code>timeout_max_ms</code>). <code>daemon_entrypoint</code> must be an absolute, printable
+non-whitespace ASCII path of at most 256 bytes with no <code>..</code> and no double
+quote. <code>bundle</code> must
+match <code>^[a-z0-9][a-z0-9-]{0,39}$</code>. <code>grants</code> is a table of names matching
+<code>^[a-z0-9][a-z0-9._-]{0,63}$</code>; each grant's <code>limits</code> must be a TOML table
+and <code>egress</code> defaults to true. A grant's <code>scope</code> is a TOML table, or a
+string naming one of the agent's <code>scopes</code> (<code>[agents.&lt;name&gt;.scopes.&lt;scope&gt;]</code>,
+since 2026-12-06): a scope that several grants take is written once there,
+as a table of the shape an inline scope takes (the broker reads no key of
+it), and each grant names it. A scope's name is under the grant's rule, and
+is resolved when the config is loaded, so everything past the config (the
+stored grants, the runner, the gateway, <code>/v1</code>) sees the table as though it
+were written on the grant. <code>grant_sets</code> names must be ordinary
+agent ids and may contain only configured grants. <code>default_grant_set</code> must
+name one of those sets. <code>secret_env_allow</code> is described under <em>Secret-shape
+check</em>. A profile written with an allow list may set <code>open_secs</code> (60 through
+86400, and more than <code>[sweep].network_warn_secs</code>): how long a sandbox on it
+may stay off <code>deny-all</code> before the sweep's cut, in place of
+<code>[sweep].network_open_secs</code>. A profile without it, <code>allow-all</code>, and
+<code>deny-all</code> use the sweep's. Invalid values, unknown grant references, a
+scope name that is not one of the agent's and unknown keys are refused by
+<code>--check-config</code>, which also prints, for each agent with grants, one line
+naming them (a grant that takes a named scope says so:
+<code>git.fetch (scope repo)</code>) and that none reaches a sandbox unless a create
+names it or the agent's <code>default_grant_set</code> gives it (the
+set and its grants, when there is one). A named scope no grant uses is a
+warning on stderr, behind the program's name (<code>sandbox-broker: WARNING: &lt;file&gt;: agent &lt;name&gt;: scope &lt;scope&gt; is not used by any grant</code>), not an
+error.</p>
+<ul>
+<li><strong>Kept as is for now</strong> (the owner, 2026-11-09: "leave the cpu budgets in place for now i think. let's see how it pans out"). Revisit with real usage from <code>/v1/status</code> and <code>sandbox_broker_cpu_ms_month</code>. The
+bot's first figure, 60 min, was for clone-and-grep. Now that the bot builds
+and runs code, a single Rust build can take several CPU minutes.</li>
+<li>Per-nick and per-channel rate limits live in the bot.</li>
+<li>The runner's own limits apply on top (its slots, the most vCPUs, memory
+and disk a guest may have, the sum of every guest's disk, the state
+filesystem's reserve): its refusal is <code>broker_quota</code>, <code>cap: "capacity"</code>.</li>
+<li>The ledger sums each ended session's CPU: the runner's
+<code>last_end.usage.cpu_usec / 1000</code>, read from the stop's answer (or the
+sweep's list, for a session that ended on its own).</li>
+<li><strong>Caps are checked at create, resume and cmd</strong> against the ledger. When a
+cap is reached, those calls are refused with <code>broker_quota</code>.
+<ul>
+<li>The runner reports usage only when a session ends, so the ledger holds
+ended sessions only.</li>
+<li>There are no mid-run quota stops. A running session's overrun is bounded
+by <code>timeout_max_ms</code>, which caps a session's whole lifetime, extends
+included (see <em>Limits</em>).</li>
+</ul></li>
+</ul>
+<h2 id="sweep">Sweep</h2>
+<p>Runs at start and every 2 minutes. Its list is <code>GET /v1/vms</code> on each runner;
+a runner that does not answer has not lost its guests, so its rows are left
+to the next pass. It reads each runner's <code>GET /v1/health</code> beside the list,
+for the metrics (<em>Metrics</em>).</p>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>condition</th><th>action</th><th>notice</th></tr></thead><tbody><tr><td>on a runner but not in the table, with this database's own tag (<code>v-&lt;tag&gt;-&lt;digits&gt;</code>)</td><td>delete it (a row the broker gave up on, whose guest still runs, is stopped and ledgered first); log at error level. The pass waits 30 s for the runner's answer to the delete, all orphans at once, and leaves a slower one to the next pass: the rows below, the cuts and the stops of other sandboxes are behind it</td><td>none; metric</td></tr><tr><td>on a runner, not in the table, and NOT of this database's tag (another broker's, a fresh database's, a hand-run guest)</td><td>log once; never delete</td><td>none; metric (<code>sandbox_broker_foreign_sandboxes</code>)</td></tr><tr><td>in the table but gone from its runner</td><td>mark gone</td><td><code>stopped</code> (reason <code>sweep</code>)</td></tr><tr><td>running in the table, but the runner has it stopped (its deadline, a crash, the grace run out, the runner's restart)</td><td>ledger its <code>last_end.usage</code>; mark stopped; its running commands lost</td><td><code>stopped</code>, reason <code>timeout</code> (<code>deadline</code>), <code>crash</code> (<code>crash</code>, <code>killed</code>) or <code>host_restart</code> (<code>runner_restart</code>)</td></tr><tr><td>the broker's own row (stopped, or not live at all), but the runner runs its guest: a resume or create whose answer was never recorded</td><td>stop it and record its usage; a stopped row keeps it as its last session</td><td>none; metric</td></tr><tr><td>idle 10 min</td><td>stop (a persistent one keeps its workspace)</td><td><code>stopped</code> (reason <code>idle</code>, with <code>persistent</code>)</td></tr><tr><td>stopped and not persistent (by any path: idle, timeout, the agent's own stop)</td><td>delete it; a non-persistent sandbox has nothing to resume</td><td>none</td></tr><tr><td>off <code>deny-all</code> for 15 min (<code>[sweep].network_open_secs</code>, or the profile's own <code>open_secs</code> in its place) of <strong>wall-clock</strong> time since it last left <code>deny-all</code>, whatever the activity</td><td>switch to <code>deny-all</code> (<code>PUT …/names</code>; no readback); if the runner will not, stop it; stored grants are left alone</td><td><code>warning</code> <code>network_warn_secs</code> (5 min) before, then <code>done</code> (action <code>cut_network</code>); <code>stopped</code> (reason <code>sweep</code>) for the stop</td></tr><tr><td>persistent and unused past its effective <code>persistent_unused_secs</code> (the agent's own, else <code>[sweep]</code>'s; 0 — the default — disables idle expiry), or stopped past its kept workspace's expiry; never one an operator holds (<em>Control socket</em>)</td><td>delete it and its workspace</td><td><code>warning</code> a day before, then <code>done</code> (action <code>delete</code>)</td></tr><tr><td>a runner under disk pressure (its <code>disk_reclaim_below_bytes</code> / <code>disks_reclaim_above_bytes</code>)</td><td>delete its stopped, evictable persistent sandboxes, least-recently-used first, until the target (<code>disk_reclaim_target_bytes</code> / <code>disks_reclaim_target_bytes</code>, defaulting to the trigger) is reached, or the pass's <code>disk_reclaim_max_per_sweep</code> is hit; never one used more recently than <code>disk_reclaim_min_age_secs</code>, or of an agent with <code>evictable = false</code>, or held by an operator (<em>Control socket</em>); the runner's health is read again after each delete, so the space really freed is what stops it</td><td><code>done</code> (action <code>delete</code>, reason <code>disk_pressure</code>)</td></tr><tr><td>persistent, any age</td><td>none</td><td><code>reminder</code>, at least daily</td></tr></tbody></table></div>
+<p>There is no snapshot pass: a kept workspace is the sandbox's, and goes with
+it.</p>
+<p><strong>"Used"</strong>, for the idle expiry and the reclaim's order, is <code>last_used</code>, and
+every call its agent makes on a sandbox by name moves it: a status read and
+a call that is then refused included, not only a create, a resume, a
+command or an upload. An agent that reads its stopped workspaces' status
+often enough therefore keeps them from ever being "unused" or the least
+recently used; <code>evictable</code> and the reclaim's order are no defence against
+an agent that wants its workspaces kept.</p>
+<p><strong>The network clock and profile limits.</strong> The clock is <code>net_since</code>, the time
+the network last left <code>deny-all</code>; a switch from one open profile to another
+keeps it. The limit it is held against is always the <strong>current</strong> profile's:
+its <code>open_secs</code>, else <code>network_open_secs</code>. A switch to a profile with a
+shorter limit can therefore cut at the next sweep, and a warning already
+given under another limit is given again under the new one. A resume of a
+running sandbox keeps the clock, as before.</p>
+<p><strong>Disk pressure</strong> is judged on the runner's own health figures, the two
+the sweep already reads beside its list (<code>state_free_bytes</code>, <code>disks_bytes</code>);
+no scrape or extra call starts it. A workspace's disk is a sparse file, so
+the space really freed is not its <code>disk_mb</code>: the pass re-reads the health
+after every delete and stops once the target is met. A delete there fails
+loudly (<code>broker</code> logs) and the next candidate goes on; a health read that
+fails leaves the rest of the runner's candidates to the next pass. A
+<code>state_free_bytes</code> of exactly 0 is treated as no measurement, never as the
+deepest pressure — the runner's health answers 0 when its statfs fails —
+so a broken measurement cannot turn into evictions; a disk driven to
+genuinely 0 was crossed through any positive threshold on the way down,
+and the <code>disks_bytes</code> trigger reads this figure not at all. The agent's
+notice is a <code>done</code> with <code>action: delete</code> and <code>reason: "disk_pressure"</code> — the same shape as a time delete, with the reason added.
+A row of an agent no longer in config is judged by the defaults (the
+sweep's <code>persistent_unused_secs</code>, <code>evictable</code> true) — a config edit must
+never stop the sweep. A row whose runner is no longer in config is left as
+it is, with an error in the log at every pass: its guest cannot be reached
+from this broker (a call on it by its agent is <code>broker_upstream</code>), and the
+runner's own deadline is what ends it. Each pass runs in a task of its own,
+so one that fails costs that pass, and the next runs at its time.</p>
+<p><strong>A delete on a running sandbox</strong> (the agent's or the sweep's): the broker
+stops it first, so the stop's usage reaches the ledger, then deletes it.
+The disk-pressure pass never deletes a running sandbox: it has no kept
+workspace to reclaim, and stopping a working one for disk would be a
+quota stop, which the sweep does not do.</p>
+<p><strong>The sweep takes a sandbox's lock before acting on it</strong> (the stops, the
+network cut, the deletes, marking it gone) and reads its row again, so a
+call mid-way on that sandbox finishes first. It acts only if the row still
+says what it acted on: a resume or create in flight is left alone. It waits
+at most 30 s for the lock, then leaves that sandbox to the next pass. The
+lock is never held across a wait whose length a guest decides (an upload's
+exchange with the agent is outside it, <em>Calls that change one sandbox take
+turns</em>), so a guest cannot make its own cut or stop wait.</p>
+<p>Thresholds are config; the numbers above are the example config's
+(<code>deploy/config.toml</code>). The code defaults differ where it matters: no time
+expiry at all (<code>persistent_unused_secs</code> 0, <code>snapshot_expiration_max_ms</code> 0)
+and no disk-pressure reclamation (the runner's <code>disk_reclaim_*</code> 0) — a
+workspace is kept until its agent's client deletes it, unless config opts
+in. <strong>Safety actions never
+wait for an ack.</strong></p>
+<p><strong>Idle means no broker call open on it AND no running command.</strong> The assistant's
+async runs (an e2e job takes 15–30 minutes) make no broker calls while they
+run, so counting only calls would kill them mid-run.</p>
+<p>The idle threshold is the agent's <code>idle_secs</code> when set; otherwise
+<code>[sweep].idle_secs</code>.</p>
+<p><strong>How the broker learns a command finished.</strong> Every command (all are the
+agent's) is watched by the agent's <code>wait {id}</code>, which answers <code>exit</code> when
+the command ends and carries no output, so the broker never reads output it
+is not streaming to a client. The watcher records the end in the table and,
+for a <code>detach: true</code> command, sends the <code>done</code> notice (<code>cmd_finished</code>, with
+its <code>exit_code</code>; a <code>lost</code> command's too, with <code>exit_code</code> null). A wait that
+breaks while the guest still runs is asked again, after 2 s the first time
+and twice as long each time after, up to a minute; one the agent cannot answer
+(its <code>ready</code> of another protocol version, or no knowledge of the <code>wait</code>
+frame: an image and a host not of one build) is the command's loss, since
+every asking would have the same answer. The wait is held only while the
+command's row says <code>running</code>: an end written by another hand (the command's
+own stream, a wait, a stop) releases the watcher at once, and any frame on
+a wait but its <code>exit</code> ends that wait. <strong>A command at its <code>timeout_ms</code></strong> is
+sent a SIGKILL, its row marked <code>timed_out</code> first, if it is still <code>running</code>
+(so no end the kill brings is recorded without the mark, and a broker that
+starts between the kill and the end finds it; the mark is never taken
+back, and a kill that does not reach the agent leaves the row <code>running</code>
+with it), and <strong>a SIGKILL sent to a command is an end that is due</strong>,
+the timeout's and the owner's own (<code>…/kill</code> with <code>signal</code> 9) alike: once
+the kill has gone to the agent (answered or not), the broker asks the agent
+for the command's end itself, on a connection of its own, whatever the
+watcher is doing. An end the agent says within 10 s of being asked is
+recorded as it is; so is one another hand writes meanwhile. An agent that
+was asked and did not say it, or that took the kill and would not be asked,
+has the command <code>lost</code> and its watcher released, so a guest cannot keep a
+killed command's row <code>running</code> and its watcher's place taken. Any other
+signal a command may ignore, and nothing follows from it. A kill that could
+not be sent (the guest would not open) leaves the row <code>running</code>: its true
+end is still to come, by the watcher or the session's end. <strong>A broker that
+starts</strong>
+re-arms every <code>timeout_at</code> and starts a watcher for every command the table
+has as running; one the agent no longer has is <code>lost</code>. A command a stop
+ends is <code>lost</code> (the agent writes no exit at a halt); both ends are final.
+Finishing counts as activity.</p>
+<h2 id="notices">Notices</h2>
+<p>The broker's way to push into an agent's context. How the agent surfaces a
+notice is its own business (the assistant: its watcher turns it into one inbox item
+and pulls in a sweep).</p>
+<pre tabindex="0"><code class="language-json"><span class="hl-punct">{</span><span class="hl-key">"id"</span><span class="hl-punct">:</span> <span class="hl-number">412</span><span class="hl-punct">,</span> <span class="hl-key">"type"</span><span class="hl-punct">:</span> <span class="hl-string">"warning"</span><span class="hl-punct">,</span> <span class="hl-key">"sandbox"</span><span class="hl-punct">:</span> <span class="hl-string">"sw-assistant-17"</span><span class="hl-punct">,</span> <span class="hl-key">"profile"</span><span class="hl-punct">:</span> <span class="hl-string">"deps-npm"</span><span class="hl-punct">,</span>
+ <span class="hl-key">"open_min"</span><span class="hl-punct">:</span> <span class="hl-number">10</span><span class="hl-punct">,</span> <span class="hl-key">"action"</span><span class="hl-punct">:</span> <span class="hl-string">"cut_network"</span><span class="hl-punct">,</span> <span class="hl-key">"at"</span><span class="hl-punct">:</span> <span class="hl-string">"2026-11-08T14:30:00Z"</span><span class="hl-punct">}</span>
+</code></pre>
+<ul>
+<li>Types:
+<ul>
+<li><code>reminder</code>;</li>
+<li><code>warning</code> and <code>done</code>, each with an <code>action</code> of <code>cut_network</code>, <code>delete</code>
+or <code>cmd_finished</code>; a <code>done</code> with <code>action: delete</code> and <code>reason: "disk_pressure"</code> is a disk-pressure eviction (a plain time delete
+carries no <code>reason</code>);</li>
+<li><code>stopped</code>, with a <code>reason</code> of <code>timeout</code>, <code>idle</code>, <code>sweep</code>, <code>crash</code> (the
+guest ended on its own, or a halt ran out of grace, outside a client's
+stop) or <code>host_restart</code> (the runner restarted);
+a <code>control</code> stop of a held sandbox has <code>"held": true</code>, and the field is
+left out of every other <code>stopped</code> notice.</li>
+</ul></li>
+<li>Async command completion is a <code>done</code> with <code>action: cmd_finished</code>, <code>cmd</code>
+and <code>exit_code</code> (null for a command that was lost or never spawned).</li>
+<li>A client's own stop sends no notice (the client asked), unless the guest
+had already ended on its own.</li>
+<li><code>profile</code> is always the broker's profile name, never the runner's list.</li>
+<li><strong>Fields are broker-made only:</strong> IDs, times, counts, enums, exit codes. They
+never carry command output, filenames, or anything else from inside a
+sandbox.</li>
+<li>Kept in SQLite until acked, redelivered on every poll until then. IDs are
+stable, so redelivery is idempotent.</li>
+<li><strong>An agent acks once the notice is durably recorded on its side,</strong> not when
+its model reads it. A model may not wake for 15 minutes, or may be
+mid-wander, so getting the notice to the model is the agent's job from
+there.
+<ul>
+<li>The assistant acks after the inbox item is written (<code>doPut</code>), the same
+held-until-acked pattern <code>assistant-irc.service</code> uses.</li>
+<li>The bot's session daemons ack after the notice is appended to
+<code>vm-notices.jsonl</code>, applied to the workspace store, and queued for the
+owning session's next workspace call. It never appears as a line in the
+channel.</li>
+</ul></li>
+<li>Each listener polls its own notices. Two pollers on one listener would ack
+each other's notices, which is why the bot's two processes are two agents.</li>
+<li>Unacked notices older than a day are logged and counted in a metric.</li>
+</ul>
+<h2 id="state-sqlite">State (SQLite)</h2>
+<ul>
+<li><code>meta</code>: this database's <code>tag</code> (6 hex, made once), and the two counters
+that never go back (<code>counter</code> for guests and sessions, <code>cmd_counter</code> for
+commands).</li>
+<li><code>sandboxes</code>: rowid, name, agent, <code>task</code> tag, <code>vm_id</code> (<code>v-&lt;tag&gt;-&lt;n&gt;</code>), its
+<code>runner</code>, <code>session_id</code> (<code>s-&lt;n&gt;</code>), profile, persistent, vcpus, <code>mem_mb</code>,
+<code>disk_mb</code>, created, last_used, status, the create's <code>timeout_ms</code> (a
+resume's lifetime) and <code>env</code> (JSON, under every command's), <code>work</code> (the
+workspace as the agent found it at the last boot), <code>snapshot_*</code> (the kept
+workspace: its size, its expiry, the create's <code>snapshot_expiry_ms</code>), and
+when the running session started and times out (for extend's lifetime
+cap), active <code>grants</code> (JSON names), <code>cap_enabled</code> and sticky <code>revoked</code> and <code>held</code> (an operator's stop holds it).
+Columns added since the first version are added to an existing
+database when the broker opens it.</li>
+<li><code>commands</code>: the broker's record of every command (<code>c-&lt;n&gt;</code>) of a sandbox,
+which outlives the agent's pruning: its session, <code>status</code>, <code>exit_code</code>,
+<code>signal</code>, <code>capped</code>, <code>log_full</code>, <code>oom</code>, its start and end, <code>timeout_at</code>,
+<code>kind</code> (<code>attached</code> or <code>detached</code>, as <code>/v1</code> asked) and <code>timed_out</code> (it
+was still <code>running</code> when its <code>timeout_at</code> passed). A command from
+before step 3 is <code>lost</code>.</li>
+<li><code>events</code>: time, agent, op, sandbox, HTTP status, exit code, bytes in and
+out. <strong>Never content.</strong></li>
+<li><code>usage</code>: per agent per UTC day, active CPU ms, from ended sessions. Months
+are sums of days.</li>
+<li><code>notices</code>: id, agent, created, acked, JSON body.</li>
+<li><code>audit</code>: the private audit (<em>The audit</em>): id, <code>at</code> (unix ms), agent,
+sandbox name, <code>kind</code>, <code>cmd</code> (a command's id, for its row) and JSON
+<code>details</code>. Pruned after <code>audit.retention_days</code>.</li>
+</ul>
+<p>The database is the broker's user's alone: the broker sets the file (and its
+WAL and shm files, which SQLite makes with its mode) to 0600 at every open,
+and deletes with <code>secure_delete</code>, so a pruned row's bytes are overwritten
+rather than left in a free page of the file. <code>secure_delete</code> does not reach
+the write-ahead log, whose frames keep the rows' earlier pages: after a
+prune that deleted something the broker runs <code>PRAGMA wal_checkpoint(TRUNCATE)</code>, which empties the log (a reader holding it, the
+<code>audit</code> command mid-read, can leave the truncate partial until the next
+prune that deletes something).</p>
+<p><strong>Taint is recorded, not enforced.</strong> A sandbox is <em>tainted</em> once it has had
+an upload from its agent, because an upload can carry the agent's private
+data. The <code>tainted</code> column on <code>sandboxes</code> is set when
+the broker accepts a <code>PUT …/files</code> from an agent whose <code>uploads_taint</code> is on
+(the default). It is set before the write is sent, so a write that fails
+part-way still counts, and it is never cleared: a cut to <code>deny-all</code>, a stop
+or a resume leaves it set. A sandbox created with <code>source: {"from": …}</code>
+from a tainted one is tainted too, since the copied workspace carries the
+upload. The bot's two agents set <code>uploads_taint = false</code>: the bot uploads a
+small work log to every workspace, so the flag would mark all of them.
+Nothing is refused on taint, and clients never see it. When a sandbox enters
+the state the gauge below counts (an upload while off <code>deny-all</code>, a move off
+<code>deny-all</code>, or a resume or a create from a tainted source onto another
+profile), the broker logs one warning, with names and profiles only.</p>
+<h2 id="the-audit">The audit</h2>
+<p><em>Since 2026-11-29 (<a href="https://github.com/storkme/hostside/blob/main/docs/decisions/0009-a-private-audit.md">ADR-0009</a>,
+which amends G-9).</em> Nothing of a sandbox's content goes to the host's shared
+logs (journald, Loki): not from the broker, the runner or the proxy. The
+broker keeps a <strong>private audit</strong> of what its agents ask of it, in its own
+database (<code>audit</code>, <em>State</em>), readable by root and the broker's user alone.
+It is never logged (a row that could not be stored is logged by its kind),
+never served over <code>/v1</code> (no endpoint reads it; <code>contract/broker/</code> is as it
+was), and pruned by the sweep, and at each start, after
+<code>[audit] retention_days</code> (default 30; <code>0</code> is refused at load, <code>--check-config</code>
+first).</p>
+<p>A row per request that asks something of a sandbox, written once the call
+has done it (a command's, once the broker's own checks have passed and the
+agent is open, as the exec is sent); reads (a sandbox's GET, the lists, a command's status, its
+logs), kills and notices are not kept:</p>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th><code>kind</code></th><th><code>details</code></th></tr></thead><tbody><tr><td><code>create</code></td><td><code>profile</code>, <code>persistent</code>, <code>vcpus</code>, <code>mem_mb</code>, <code>disk_mb</code> (a copy's is its source's), <code>timeout_ms</code>, <code>task</code>, <code>env_names</code>, selected <code>grants</code>, <code>git</code> (<code>url</code>, <code>revision</code>, <code>depth</code>) or <code>from</code> (the source's name); <code>undone</code> when its client hung up and the broker deleted it</td></tr><tr><td><code>command</code></td><td><code>cmd</code> (<code>c-&lt;n&gt;</code>), <code>argv</code> (at most 4096 bytes in all, cut on a char boundary; then <code>argv_bytes</code>, its whole size, and <code>argv_truncated: true</code>), <code>cwd</code>, <code>root</code> (<code>sudo</code>), <code>env_names</code>, <code>detach</code>, <code>timeout_ms</code>; at its end, filled in by whoever records it (the stream, a wait, the watcher, a stop): <code>outcome</code> (<code>refused: &lt;code&gt;</code> for the agent's refusal, <code>unknown</code> when the exec was sent and its answer never came whole: it may have run), <code>ended_ms</code>, <code>duration_ms</code>, <code>exit_code</code>, <code>signal</code>, <code>oom</code>, <code>capped</code>, <code>log_full</code>, <code>lost</code></td></tr><tr><td><code>files_put</code></td><td><code>path</code> (the directory it unpacked into), <code>size</code> (the tar.gz's bytes)</td></tr><tr><td><code>files_get</code></td><td><code>path</code>, <code>size</code> (the file's, as the agent gave it)</td></tr><tr><td><code>profile</code></td><td><code>from</code>, <code>to</code></td></tr><tr><td><code>extend</code></td><td><code>asked_ms</code>, <code>ms</code> (as clamped), <code>expires_ms</code></td></tr><tr><td><code>stop</code></td><td><code>was</code> (its status), <code>session</code> (the one it stopped, if any); a control stop has <code>by: "control"</code>, and <code>held: true</code> when it held the sandbox</td></tr><tr><td><code>release</code></td><td><code>by: "control"</code>: the operator cleared a hold (written only if it was held)</td></tr><tr><td><code>resume</code></td><td><code>was</code>, <code>profile</code> (the one it booted under), <code>disk_mb</code> (a growth, if any)</td></tr><tr><td><code>delete</code></td><td><code>was</code></td></tr><tr><td><code>session</code></td><td>one per session whose end is ledgered (any end: a stop, a delete, the sweep's, a deadline or a crash it saw): <code>session</code>, <code>end</code> (the word of <code>sandbox_broker_guest_ends_total</code>), <code>runner_reason</code>, <code>usage</code> (as the stop's answer has it), <code>names</code>: the hostnames its proxy granted and refused, and <code>caps</code>: per-grant <code>{"granted": n, "refused": {"&lt;word&gt;": n}}</code> counters from the runner, each bounded to 256 names plus <code>"(others)"</code> (docs/runner.md, <em>The library</em>), and to 20 KiB (<code>names</code>) and 8 KiB (<code>caps</code>) of JSON: a list over that keeps the entries something was granted under first, then the refused-only ones while they fit, and adds the counts of the rest to <code>"(others)"</code>, so a guest that makes its proxy refuse many long names shortens that list and nothing else of the row</td></tr><tr><td><code>grants</code></td><td>a change of active grant names: <code>from</code>, <code>to</code>; a control revoke has <code>by: "control"</code></td></tr><tr><td><code>stream</code></td><td>the target <code>unix</code> path or <code>port</code>; never its bytes</td></tr></tbody></table></div>
+<ul>
+<li><strong>Never kept</strong>: command output, file contents, env values (their names
+alone), addresses, bytes of a tunnel. Of a session's names and caps, only
+name-shaped keys, closed refusal words and whole counts are kept (a runner
+that was taken could write anything there).</li>
+<li><strong>A refused call</strong> is kept by its kind, agent, sandbox (when the call
+named one of its own) and code alone: <code>{"refused": "broker_secret"}</code>. A
+command the broker's own checks refuse, or whose guest would not open (the
+exec never sent), is a refusal alone: its args are never written. One the
+agent refused after the exec was sent (eight run, the guest went) has its
+row, with <code>outcome: "refused: &lt;code&gt;"</code>; one whose answer never came whole
+has <code>outcome: "unknown"</code>.</li>
+<li><strong>Bounded.</strong> What an agent supplies is cut when kept: a command's argv at
+4096 bytes in all, any other string (<code>cwd</code>, a path, a git URL, <code>task</code>, an
+env name) at 1024 bytes, at most 64 env names, each with <code>&lt;key&gt;_bytes</code> and
+<code>&lt;key&gt;_truncated: true</code> beside it when cut; and no row's details exceed 32
+KiB. The 1 MiB body of a request is no longer the size of a row.</li>
+<li><strong>Limitations.</strong> Only the top-level command is kept: <code>bash -lc "&lt;string&gt;"</code>
+keeps the string, not what it spawns. Anything secret-shaped in what the
+<em>Secret-shape check</em> reads (<code>env</code>, the command string, <code>args</code>, an upload's
+contents) is refused before it is stored. The check does not read the
+other strings a row keeps (a git URL's path and query and its <code>revision</code>,
+a <code>cwd</code>, a file's or an upload's <code>path</code>, a stream's <code>unix</code> path): a secret
+put in one of those is stored as given, as anything subtler than a shape
+would be, which is why the audit stays on the host and expires. The names
+are the proxy's, per session (one boot), so a name asked for twice in a
+session is one entry; a name the guest reached by another way (there is
+none: H-6) would not be in it.</li>
+</ul>
+<p><strong>The admin commands</strong> read the database directly, opened read-only, so they
+work beside a running broker (WAL); they make nothing and migrate nothing.
+Run them as root or as the broker's user (<code>sudo -u sandbox-broker …</code>); the
+runner's list in <code>ps</code> answers the broker's uid alone.</p>
+<ul>
+<li><code>sandbox-broker audit [--config PATH] [--agent A] [--sandbox NAME] [--kind K] [--since 1h|2d|ISO] [--json]</code>: the rows that pass, oldest first (the newest
+last, by the prompt), as a table (<code>TIME AGENT SANDBOX KIND WHAT</code>, the
+WHAT a line per kind) or, with <code>--json</code>, a JSON object a line (<code>id</code>, <code>at</code>,
+<code>at_ms</code>, <code>agent</code>, <code>sandbox</code>, <code>kind</code>, <code>details</code>). <code>--since</code> takes an age
+(<code>&lt;n&gt;</code> and <code>s</code>, <code>m</code>, <code>h</code>, <code>d</code> or <code>w</code>) or a UTC time (<code>2026-11-29</code>,
+<code>2026-11-29T14:00</code>, <code>…:SS</code>, a space for the <code>T</code>, a <code>Z</code> taken).</li>
+<li><code>sandbox-broker ps [--config PATH]</code>: every agent's sandboxes that hold a
+guest (starting, running, stopped and kept), with status, profile, vCPUs,
+sizes and last use, and under each its running commands with their age
+and argv (from the audit); beside each, what its runner's list says (its
+state, the deadline, the disk used; <code>missing</code>, or <code>?</code> when the runner did
+not answer), and a line per runner.</li>
+</ul>
+<p>Every string of an agent's or a guest's is printed with its control
+characters and bidirectional overrides escaped (<code>\u{1b}</code>), so a row cannot
+move the cursor or recolour the terminal; <code>--json</code> escapes them as JSON does.</p>
+<pre tabindex="0"><code>TIME                  AGENT      SANDBOX         KIND     WHAT
+2026-11-29T15:12:24Z  chatbot-a  sw-chatbot-a-1  create   profile github, persistent, 1 vcpu, 1024 MiB, disk 2048 MiB, git https://github.com/o/r
+2026-11-29T15:12:24Z  chatbot-a  sw-chatbot-a-1  command  c-1 cargo test -- 'it'\''s'  (cwd /work/sandbox; env RUST_LOG)  =&gt; nonzero exit 3 in 0.0s
+2026-11-29T15:12:24Z  chatbot-a  sw-chatbot-a-1  command  c-2 [detach] yes  (cwd /work/sandbox)  running
+2026-11-29T15:12:24Z  assistant  sw-assistant-2  command  c-3 printf '\u{1b}]0;pwned\u{7}'  (cwd /work/sandbox)  =&gt; nonzero exit 3 in 0.0s
+2026-11-29T15:12:24Z  chatbot-a  sw-chatbot-a-1  command  refused: broker_secret
+</code></pre>
+<h2 id="control-socket">Control socket</h2>
+<p>An optional listener of its own, for the operator and the warden, that no
+agent or guest can reach:</p>
+<pre tabindex="0"><code class="language-toml"><span class="hl-section">[control]</span>
+<span class="hl-key">listen</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">path</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/sandbox-broker/control/api.sock"</span><span class="hl-punct">,</span> <span class="hl-key">uid</span> <span class="hl-punct">=</span> <span class="hl-string">"root"</span> <span class="hl-punct">}</span>   <span class="hl-comment"># `kind = "unix"` need not be written since 2026-12-06</span>
+<span class="hl-key">stop_holds</span> <span class="hl-punct">=</span> <span class="hl-keyword">true</span>   <span class="hl-comment"># the default; false: a stop holds nothing</span>
+</code></pre>
+<p>Its uid is the operator's or a dedicated warden account's — never an
+agent's (a config that gives it an agent's uid parses, and the broker says
+loudly in its log that it should not) — and its path may not be an agent's
+listener's (<code>--check-config</code> refuses that, and resolves the uid as it does
+an agent's). The router it serves is mounted on that one socket alone: an
+agent's socket keeps <code>/v1</code>, and <code>/control/v1/*</code> there is a 404 like any
+path it does not know. The wall between the two is the bind and the peer's
+uid, not a check in a handler. Leave <code>[control]</code> out and the broker is
+exactly what it was.</p>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>call</th><th>what it does</th></tr></thead><tbody><tr><td><code>GET /control/v1/sandboxes</code></td><td>the fleet: every agent's sandboxes that are not deleted, newest first, with name, agent, status, profile, <code>grants</code>, <code>persistent</code>, <code>tainted</code>, <code>revoked</code>, <code>held</code>, runner, <code>mem_mb</code>, <code>disk_mb</code> (<code>mem_mib</code> and <code>disk_mib</code> beside them, the same value, as in every sandbox object), <code>created</code>, <code>last_used</code>, and <code>net_since</code> (null on <code>deny-all</code> or stopped)</td></tr><tr><td><code>POST /control/v1/sandboxes/{name}/revoke</code></td><td>network and capabilities revoked. A running sandbox: its proxy list is swapped to <code>deny-all</code> and its grants to <code>{}</code>; the network swap kills open tunnels and the grant swap cuts capability streams. A stopped one: its stored profile is forced to <code>deny-all</code> and its stored grants to <code>[]</code>, so the next resume starts shut. If either runner update fails, the guest is stopped instead (fail closed). The <code>revoked</code> mark is sticky.</td></tr><tr><td><code>POST /control/v1/sandboxes/{name}/stop</code></td><td>the emergency stop: any running sandbox, from outside the agent. A non-persistent one is deleted by the stop, as any stop's is. With <code>stop_holds</code> (the default) a persistent one is also <strong>held</strong>: see below. A persistent sandbox that is already stopped is held as it lies (<code>changed: false</code>, <code>held: true</code>). The answer carries <code>held</code>.</td></tr><tr><td><code>POST /control/v1/sandboxes/{name}/release</code></td><td>clears the hold. The answer is <code>{"agent", "sandbox", "status", "held": false, "changed"}</code>, with <code>changed</code> true only if it was held.</td></tr></tbody></table></div>
+<p><strong>The hold.</strong> A sandbox held by a control stop is the operator's until the
+operator releases it. The agent's <code>resume</code> and <code>delete</code> of it are refused
+with <code>broker_held</code> (409), and so is a create whose <code>source.from</code> is it (a copy
+would be a sandbox nobody holds); every other call on it behaves as on any
+stopped sandbox, and its object has <code>"held": true</code>. The sweep leaves it alone in
+every pass that could delete it (the persistent sandbox's idle and
+workspace-expiry limits, and disk pressure), and says so in its log, with the
+sandbox's name, once a pass; the orphan rule does not delete the guest of a
+held row the runner had lost and lists again, and if that guest runs the
+sweep stops it (its end is not counted or ledgered a second time). The daily <code>reminder</code> pauses while
+it is held (the agent can do nothing about it), and the time-limit <code>warning</code>
+is not sent. When the operator releases a sandbox that is past its time limit,
+or within its warning window, the limits move to a warning period from then,
+and the <code>warning</code> goes out at once, so the delete comes a full period later.
+A release counts as use for <code>last_used</code>, which is how that period is given.
+Releasing a held <code>gone</code> row whose guest has come back leaves the next sweep
+to delete that guest as an orphan, since the row is no longer held.
+The <code>stopped</code> notice of a held stop has
+<code>"held": true</code>; the field is left out otherwise. The mark is a column of the
+sandbox's row, so it survives a restart. Set <code>stop_holds = false</code> in
+<code>[control]</code> and a stop holds nothing: the agent may resume at once, as before
+holds existed. A stop that finds its sandbox stopped already does nothing
+then, as before.</p>
+<p>The hold is recorded before the runner is asked to stop, and by the stop's own
+write: a stop the runner cannot make because it no longer has the guest still
+leaves the sandbox held (a stop that fails with the guest still running holds
+nothing). The hold survives a restart; if config then has no <code>[control]</code>, the
+broker logs a warning at start with the count of held sandboxes, since nothing
+can release them. <code>sandbox-broker ps</code> marks a held one <code>HELD</code>, and <code>audit</code>
+prints a control stop's <code>held</code> and a <code>release</code> row in words.</p>
+<p>A revoke, a stop and a release take the sandbox's turn as any change does, behind a
+call already mid-way on it; no such call's length is the guest's to set
+(an upload's exchange with the agent is outside the turn), so they wait
+for the broker's and the runner's own bounded steps at most (the longest:
+a create's clone, <code>clone_secs</code>). Each runs to its end once begun, whether
+or not the operator's client stays for the answer.</p>
+<p>Bodies are empty or <code>{}</code>; a body with fields is <code>400</code>, so a field a later
+version adds cannot pass quietly for an old client's no-op. Refusals are
+the broker's own shapes: <code>400</code> for a name that is not a sandbox's, <code>404</code>
+for one that is none, <code>409</code> for a deleted one (its name is spent) or one
+still starting (<code>retry</code>), <code>502</code> when the runner refused the swap and the
+fallback could not stop the guest either. A revoke's answer carries
+<code>changed</code> (whether the profile moved) and <code>stopped</code> (whether the fallback
+had to come down to a stop).</p>
+<p>Everything the socket does is kept in the private audit (<em>The audit</em>) with
+<code>"by": "control"</code>: a <code>profile</code> row for a swap or a forced close, a <code>grants</code>
+row when stored grants were cut, and a <code>stop</code> row for a stop (<code>reason: "revoke_fallback"</code> when it was the fallback, <code>held: true</code> when the stop held the sandbox), and a <code>release</code> row for a release that cleared a hold. The agent hears the usual
+notice: <code>done</code> (action <code>cut_network</code> or <code>cut_grants</code>, <code>by: "control"</code>) or
+<code>stopped</code> (reason <code>control</code>).</p>
+<p><strong>The operator's client.</strong> <code>sandbox-broker control</code> speaks for the person
+at the terminal, over that one socket:</p>
+<pre tabindex="0"><code class="language-sh">sandbox-broker control ls     [--config PATH <span class="hl-punct">|</span> --socket PATH] [--json]
+sandbox-broker control revoke <span class="hl-punct">&lt;</span>sandbox<span class="hl-punct">&gt;</span> [--config PATH <span class="hl-punct">|</span> --socket PATH]
+sandbox-broker control stop   <span class="hl-punct">&lt;</span>sandbox<span class="hl-punct">&gt;</span> [--config PATH <span class="hl-punct">|</span> --socket PATH]
+sandbox-broker control release <span class="hl-punct">&lt;</span>sandbox<span class="hl-punct">&gt;</span> [--config PATH <span class="hl-punct">|</span> --socket PATH]
+</code></pre>
+<p>The socket comes from <code>--socket</code>, else from <code>[control]</code> in <code>--config</code>
+(default <code>/etc/sandbox-broker/config.toml</code>; a config without it is told
+apart plainly). <code>ls</code> prints a table — every string of an agent's or a
+sandbox's escaped, as <code>audit</code> prints its rows — or, with <code>--json</code>, the
+answer as it came. Anything from 400 up, or a socket that will not answer,
+is a non-zero exit with the reason on stderr.</p>
+<h2 id="metrics">Metrics</h2>
+<p>Counters for requests by op and status, refusals by code, sweep actions
+(<code>persistent_delete</code>, <code>disk_pressure_delete</code> for the sweep's disk-pressure
+evictions, <code>idle_stop</code>, <code>cut_network</code>, …), orphans found, creates undone,
+streams cut at the cap, unacked and stale notices, and CPU ms per agent
+this month.</p>
+<p><code>sandbox_broker_refusals_total{agent,code}</code> has every code a call can be
+refused with (<em>Refusals</em>, and <code>broker_client_gone</code>) at 0 for every agent
+from the start, so a rule's <code>increase()</code> sees a code's first refusal.
+<code>broker_stream_cap</code> is not among them: it is a stream's last line, counted
+by <code>sandbox_broker_stream_truncated_total</code>.</p>
+<p><strong>Whether the sweep still runs.</strong> When the sweep is on (<code>interval_secs</code>
+above 0), <code>sandbox_broker_sweep_last_end_timestamp_seconds</code> is a gauge: the
+wall clock's time, in Unix seconds, at which the last pass ended; 0 from the
+broker's start until its first pass has ended. A pass that never ends moves
+it no further, and everything a pass does stops with it (the idle stops,
+the network cut, the runner's gauges below, which then keep their last
+values): alert on its age, <code>time() - …</code> over a few intervals.
+<code>sandbox_broker_sweep_seconds</code> is a histogram of a pass's time (<code>le</code> 0.1,
+0.5, 1, 5, 15, 30, 120 and <code>+Inf</code>).</p>
+<p><strong>How long calls take.</strong> Two histograms, with the same buckets (<code>le</code> 0.01,
+0.05, 0.25, 1, 2.5, 5, 15, 60, 180 and <code>+Inf</code>); a series appears with its
+first observation, since which steps an op takes is the code's to say.</p>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>histogram</th><th></th></tr></thead><tbody><tr><td><code>sandbox_broker_request_seconds{op}</code></td><td>a call's time from its request to its answer, by the op the request counter has; a streamed answer's is to its head. Not observed: a call that asked to wait (<code>?wait</code>: a notices long-poll, a command's wait, whose time is the client's choice), and a call refused as the caller's own (any 4xx: counted in the request and refusal counters). A 5xx is observed: its caller waited for it, so a runner call that ran into its limit shows as the op's tail</td></tr><tr><td><code>sandbox_broker_step_seconds{op,step}</code></td><td>each step of a call, as its <code>Server-Timing</code> named it (<code>runner</code>, <code>boot</code>, <code>clone</code>, <code>exec</code>, <code>files</code>, <code>stream</code>), whatever the call's status</td></tr></tbody></table></div>
+<p>When at least one agent has configured grants,
+<code>sandbox_broker_cap_refusals_total{agent,word}</code> counts the closed capability
+service refusal words in ended sessions. The session audit keeps the same
+grant counters; no grant name is a metric label.</p>
+<p><code>sandbox_broker_tainted_open{agent}</code> is a gauge: the agent's running
+sandboxes that are tainted and either not on <code>deny-all</code> or holding a grant
+whose configured <code>egress</code> is true (a profile since removed from config
+counts as not <code>deny-all</code>). Each sweep computes it with the other per-agent
+gauges.</p>
+<p><code>sandbox_broker_long_calls{agent}</code> is a gauge: the agent's long calls open
+now, out of its <code>long_calls_max</code> (<em>Long calls</em>). It is read when <code>/metrics</code> is.</p>
+<p><code>sandbox_broker_foreign_sandboxes</code> counts the guests on a runner that are
+not of this database's tag.</p>
+<p><strong>The runner's health</strong>, per configured runner, labelled <code>runner</code> (its name
+in config) and nothing else. Every sweep reads it, from the runner's
+<code>GET /v1/health</code> and the sweep's own <code>GET /v1/vms</code>; a scrape never asks the
+runner anything, and reads what the last sweep left (every <code>interval_secs</code>,
+2 minutes by default; none at all while the sweep is off).</p>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>gauge</th><th></th></tr></thead><tbody><tr><td><code>sandbox_broker_runner_up</code></td><td>1 when the runner answered both, else 0</td></tr><tr><td><code>sandbox_broker_runner_slots_free</code></td><td>its health's <code>slots_free</code>: guests it can start now</td></tr><tr><td><code>sandbox_broker_runner_guests_running</code></td><td>the guests its list shows not <code>stopped</code> (<code>starting</code>, <code>running</code>, <code>stopping</code>), as its health's <code>running</code> counts them</td></tr><tr><td><code>sandbox_broker_runner_state_free_bytes</code></td><td><code>state_free_bytes</code>: room on its state filesystem</td></tr><tr><td><code>sandbox_broker_runner_disks_bytes</code></td><td><code>disks_bytes</code>: every guest's disk size, summed, running or stopped</td></tr><tr><td><code>sandbox_broker_runner_mem_available_bytes</code></td><td><code>mem_available_bytes</code>: the lesser of the host's and its cgroup's</td></tr><tr><td><code>sandbox_broker_runner_mem_budget_free_bytes</code></td><td><code>mem_budget_free_mib</code> in bytes: what of the runner's memory budget (its admission of guests, <code>limits.mem_budget_mib</code>) no guest holds; a create or start is refused <code>capacity</code> when its guest does not fit</td></tr></tbody></table></div>
+<p>A runner that did not answer both is <code>up</code> 0 and has none of the other six
+until it does, rather than figures from an earlier pass.</p>
+<p><code>sandbox_broker_guest_ends_total{reason}</code> counts each session's end the
+broker learns of, once (a stop that finds a session the sweep already
+recorded counts nothing). Every word is there from the start, at 0. Where
+the runner's <code>last_end</code> says the guest ended on its own or under it, its
+word wins: a stop that finds the guest ended by its deadline is a
+<code>timeout</code>.</p>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th><code>reason</code></th><th>the end</th></tr></thead><tbody><tr><td><code>timeout</code></td><td>the runner's deadline (<code>deadline</code>)</td></tr><tr><td><code>crash</code></td><td>the guest crashed, or a halt ran out of grace and it was killed (<code>crash</code>, <code>killed</code>)</td></tr><tr><td><code>host_restart</code></td><td>the runner restarted under it (<code>runner_restart</code>)</td></tr><tr><td><code>halt</code></td><td>the guest halted on its own, and the sweep saw it (its notice says <code>sweep</code>)</td></tr><tr><td><code>stop</code></td><td>the agent's own stop</td></tr><tr><td><code>delete</code></td><td>a delete of a running sandbox: the agent's, or the sweep's of an unused persistent one</td></tr><tr><td><code>idle</code></td><td>the sweep's idle stop</td></tr><tr><td><code>cut_network</code></td><td>the sweep stopped it because the runner would not cut its network</td></tr><tr><td><code>create_failed</code></td><td>a create that failed once its guest ran (the clone, the workspace), stopped and deleted again</td></tr><tr><td><code>create_undone</code></td><td>a create whose client hung up before the answer, deleted again</td></tr><tr><td><code>stray</code></td><td>a guest the runner ran that the table did not count as running, stopped by the sweep, or ended by its orphan delete</td></tr><tr><td><code>gone</code></td><td>the runner no longer had a running sandbox's guest</td></tr><tr><td><code>other</code></td><td>an end the runner gave a word the broker does not know</td></tr><tr><td><code>control</code></td><td>the control socket's stop (<code>POST /control/v1/sandboxes/{name}/stop</code>), or a revoke whose swap the runner refused and that stopped the guest instead; its series is there from the start only when <code>[control]</code> is configured (<em>Control socket</em>)</td></tr></tbody></table></div>
+<p><code>sandbox_broker_commands_total{agent,outcome}</code> counts each command's end
+once, whoever records it first (its stream, a wait, the watcher, a stop),
+by a closed <code>outcome</code>, every one at 0 for every agent from the start: the
+first that holds of <code>lost</code> (the guest ended under it), <code>oom</code>, <code>capped</code>,
+<code>signal</code> (a kill, a timeout), then <code>ok</code> (exit 0) or <code>nonzero</code>, and
+<code>spawn_failed</code> (the agent could not spawn it).</p>
+<p><code>sandbox_broker_proxy_refusals_total{agent,word}</code> sums the refusals in each
+ledgered session's names (<em>The audit</em>) by the proxy's closed refusal word
+(docs/runner.md, <em>Refusal words</em>: <code>greeting</code> … <code>cap</code>), every one at 0 for
+every agent from the start; a word the runner gives that is none of them is
+not counted. No name is a label.</p>
+<p><code>sandbox_broker_control_actions_total{action}</code> counts what the control
+socket did (<em>Control socket</em>), at 0 from the start when <code>[control]</code> is
+configured: <code>revoke</code> (a swap to <code>deny-all</code>, or a stopped sandbox's stored
+profile forced closed), <code>revoke_stop</code> (a revoke whose swap the runner
+refused, and the fallback's stop), <code>stop</code> (the emergency stop, including one that only holds an already stopped sandbox) and <code>release</code> (a hold cleared).</p>
+<p><code>sandbox_broker_create_seconds{agent}</code> is a histogram (<code>_bucket{le=…}</code>,
+<code>_sum</code>, <code>_count</code>; <code>le</code> 1, 2, 3, 5, 10, 30, 60 and <code>+Inf</code>) of a create's time
+from its request to its guest running (the disk made or copied, the boot,
+the agent's <code>ready</code>; the clone after it is not in it). Only a create that
+reached running is observed.</p>
+<p>Every label is a closed word or an agent's name.</p>
+<h2 id="tests">Tests</h2>
+<ul>
+<li><strong>Unit:</strong> the rules (forced fields, refusals, tightening order, the
+secret-shape check, the paths a client sends), the frame codec and bodies
+(<code>sb-proto</code>), the UTF-8 carry of stream lines, the table's migration and
+counters.</li>
+<li><strong>Integration:</strong> a fake runner (<code>crates/broker/tests/common/fake_runner.rs</code>): the
+runner's API on a Unix socket, guests in memory, and behind <code>open</code> a fake
+agent (<code>crates/broker/tests/common/fake_runner/agent.rs</code>) speaking the real protocol
+through <code>sb-proto</code>: scripted commands, detached commands with logs,
+<code>attach</code>, <code>wait</code>, <code>cmds</code>, <code>cmd_kill</code>, pruning, files in memory, the
+refusal words. Knobs: fail the next call (or the next of one key), delays,
+a guest that cannot boot, no room, a full disk, a directory, a symlink, a
+read-only workspace, a crash, a runner's restart, an OOM kill, a log at
+the agent's cap, a spawn that fails, a character split across frames, the
+names a session's proxy saw (<code>last_end.usage.names</code>). <code>SBX_LOG=debug</code>
+shows the broker's log in a test.
+<ul>
+<li><code>crates/broker/tests/broker.rs</code>: listeners (the peer's uid), routing, ownership, create (the
+runner's body, the clone), commands and their lines, the command list,
+waits, tails, timeouts and their re-arm at a broker's start, files and
+the agent's refusals, network, stop and resume (with <code>disk_mb</code>), caps
+and their <code>cap</code> words, status, the refusal mappings, <code>--check-config</code>.</li>
+<li><code>crates/broker/tests/sweep.rs</code>: every row of the sweep's table, notices,
+the runner's health in the metrics and every session's end by its reason.</li>
+<li><code>crates/broker/tests/long_calls.rs</code>: the cap holds per agent, other agents and the
+broker's own calls are not counted, every kind of long call takes a
+slot, a call that ends frees it, a client that hangs up frees it at
+once, and a command whose client hangs up runs on and is recorded.</li>
+<li><code>crates/broker/tests/taint.rs</code>, <code>crates/broker/tests/taint_log.rs</code>: taint and its log line.</li>
+<li><code>crates/broker/tests/observe.rs</code>: a call's id reaches the runner with
+every call made for it and the broker's own calls carry none; every
+refusal code at 0 from the start; a sweep's pass leaves its end and its
+time; a call's time and its steps' are kept, a wait's and a 4xx's are
+not.</li>
+<li><code>crates/broker/tests/audit.rs</code>: the audit: a row per kind with what
+was asked and nothing of the content, a refusal by its code alone, a
+session's names, retention, the admin commands and their filters, the
+database's mode, and the three metrics beside it;
+<code>crates/broker/tests/audit_log.rs</code>: nothing it keeps reaches the log.</li>
+</ul></li>
+<li><strong>Contract fixtures:</strong> one JSON file per scenario. The file's top level is
+an <strong>array</strong> (not an object) of <code>{request: {method, path, query, body_json | body_b64}, response: {status, body_json | ndjson: [lines] | body_b64}}</code>. There are no auth
+headers anywhere.
+<ul>
+<li><code>contract/broker/</code>: agent ↔ broker, recorded by running the <strong>real</strong>
+broker against the fake runner, so the two can't drift. The assistant's JS fake
+broker loads these. The assistant vendors a pinned copy, with the
+commit and a sha256 manifest, plus a script that diffs it against
+<code>../sandbox-broker</code> when that is present. The assistant owns its fake
+broker. Re-recorded on
+purpose for step 3 (<code>UPDATE_CONTRACT=1</code>).</li>
+<li><code>contract/runner/</code> (planned, not done; the directory does not exist): real runner exchanges recorded by step 2's
+proof, and the fake runner checked against them.</li>
+</ul></li>
+<li><strong>Live smoke:</strong> <code>scripts/broker_smoke.py</code>, against a running broker, by
+hand.</li>
+</ul>
+<h2 id="inside-the-guest">Inside the guest</h2>
+<p>docs/engine.md is the spec of the guest: the image (Ubuntu 24.04, git,
+Rust, Node, Python), the agent that is its PID 1, the workspace mounted at
+<code>/work</code> (the sandbox's directory is <code>/work/sandbox</code>), and the bridge on its
+loopback that is its only way out.</p>
+<ul>
+<li><strong>There is no privilege boundary inside the guest.</strong> Commands run as the
+sandbox user (uid 1000) with passwordless <code>sudo</code>; <code>sudo: true</code> runs a
+command as root. The guest (and the runner's jail around it) is the only
+boundary.</li>
+<li>The workspace holds the overlay of the root's changes too, so what a
+command installs lasts with the workspace; the agent's caches
+(<code>CARGO_HOME</code>, npm's, pip's) live there.</li>
+</ul>
+<h2 id="out-of-scope-for-the-mvp">Out of scope for the MVP</h2>
+<ul>
+<li>A network request log. The proxy logs counts and refusal words alone,
+never a name a guest asked for; since 2026-11-29 (ADR-0009) it counts the
+names per session for the private audit (<em>The audit</em>), never their
+addresses, times or bytes.</li>
+<li>Approvals for widening a profile.</li>
+<li>Conformance test notices.</li>
+<li>Any model in the broker.</li>
+<li>Deploy automation (a deploy script in the deployment repository follows once it runs).</li>
+<li>What a capability does. The broker carries grants by name and reads
+nothing of them; the gateway and its tools are <a href="cap.html">docs/cap.md</a>.</li>
+<li><code>stdin</code> for commands (the agent takes <code>stdin</code> frames already; <code>/v1</code> sends
+none).</li>
+</ul>
+<h2 id="open">Open</h2>
+<ul>
+<li>Final name.</li>
+</ul>
+<h2 id="settled">Settled</h2>
+<ul>
+<li><strong>Where the bot connects from.</strong> The bot's session daemons run on the
+host, as <code>chatbot@</code> units, and connect over unix sockets like the
+assistant; the TCP listener, its tokens and <code>sandbox-broker gen-token</code> were
+removed on 2026-11-29. A second broker, for the bot alone, was rejected: it
+would split the ledger and the sweep.</li>
+<li><strong>Everybody gets the tool,</strong> <code>chatbot-b</code> included (the owner). For the MVP the bot is
+treated as relatively trusted.</li>
+<li><strong>The provider</strong> (proposal 0003): Vercel Sandbox was a trial pick; since
+step 3 the broker drives its own runner and guests, and nothing of Vercel
+is left in it.</li>
+</ul>
+<h2 id="how-the-bot-uses-it">How the bot uses it</h2>
+<ul>
+<li><strong>The callers are TypeScript:</strong> the bot's two session daemons on the host,
+one per network (<code>chatbot-a</code>, <code>chatbot-b</code>; the units <code>chatbot@a</code> and
+<code>chatbot@b</code>). They talk to the
+broker directly; there is no Rust bridge tool. Contract fixtures and
+identity are aimed at a node client.</li>
+<li><strong>Two agent loops per sandbox:</strong>
+<ul>
+<li>the channel session reads, with <code>GET …/files</code> and read-only commands
+(<code>ls</code>, <code>rg</code>, <code>git log</code>, <code>git diff</code>);</li>
+<li>a separate sandbox worker does edits, builds and runs, with free
+commands inside the VM. The channel session talks to the worker.</li>
+</ul></li>
+<li><strong>Which loop calls what is the daemon's business.</strong> The channel session
+and the worker act as the same agent, so the broker doesn't care which one
+creates a sandbox or switches its network.</li>
+<li><strong>One sandbox, one owner.</strong> A sandbox belongs to the channel it was
+started in, or to the person in a private chat. That rule lives in daemon
+code; the broker only knows the agent.</li>
+<li><strong>The flow:</strong>
+<ol>
+<li>create under <code>github</code> with <code>source.git</code> (the broker clones with
+<code>--depth 1</code> and no submodules; the agent's environment skips LFS);</li>
+<li>switch to <code>deny-all</code>, or to a <code>deps-*</code> profile to add a dependency, then
+back;</li>
+<li>builds and test runs <code>detach: true</code>, read with <code>?wait=&lt;s&gt;</code>, the command
+list and <code>?tail_bytes</code>, since the bot's tool calls are bounded at 25 to
+60 s.</li>
+</ol></li>
+<li><strong>Output from the VM is untrusted.</strong> The bot caps it, strips IP
+addresses and labels it untrusted, then shows it directly. A page reader
+would make compiler output useless. The worker sees its own command
+output. The channel session sees the worker's summary, plus the output of
+its own read-only commands (<code>ls</code>, <code>rg</code>, <code>git log</code>, <code>git diff</code>) and the
+files it reads with <code>GET …/files</code>, all capped and labelled the same way.</li>
+<li><strong>Reminders and notices</strong> are routed by the daemon to the owning channel's
+session, never as a line in the channel.</li>
+</ul>
+      <nav class="pager" aria-label="Adjacent pages">
+        <a class="prev" href="./security.html"><span>Previous</span><strong>← Security model</strong></a>
+        <a class="next" href="./cli.html"><span>Next</span><strong>Command-line client →</strong></a>
+      </nav>
+      <footer class="doc-foot">
+        Source: <a href="https://github.com/storkme/hostside/blob/main/SPEC.md">SPEC.md</a>
+      </footer>
+    </article>
+  </main>
+  <aside class="toc" aria-label="On this page">
+<h2>On this page</h2>
+<ul>
+<li class="toc-2"><a href="#what-it-is">What it is</a></li>
+<li class="toc-2"><a href="#reference-deployment">Reference deployment</a></li>
+<li class="toc-2"><a href="#the-runner">The runner</a></li>
+<li class="toc-2"><a href="#long-calls-longcallsmax">Long calls (long_calls_max)</a></li>
+<li class="toc-2"><a href="#api">API</a></li>
+<li class="toc-3"><a href="#the-brokers-own-api-v1">The broker's own API, /v1</a></li>
+<li class="toc-3"><a href="#v1status-stable-keys">/v1/status (stable keys)</a></li>
+<li class="toc-3"><a href="#refusals">Refusals</a></li>
+<li class="toc-3"><a href="#limits-clamped-or-refused">Limits: clamped or refused</a></li>
+<li class="toc-3"><a href="#byte-caps-on-streams">Byte caps on streams</a></li>
+<li class="toc-3"><a href="#other-request-rules">Other request rules</a></li>
+<li class="toc-2"><a href="#what-the-broker-asks-of-the-runner-on-create">What the broker asks of the runner on create</a></li>
+<li class="toc-2"><a href="#capabilities">Capabilities</a></li>
+<li class="toc-2"><a href="#stream">Stream</a></li>
+<li class="toc-2"><a href="#network">Network</a></li>
+<li class="toc-2"><a href="#resume">Resume</a></li>
+<li class="toc-2"><a href="#persistence-and-reminders">Persistence and reminders</a></li>
+<li class="toc-2"><a href="#budgets-and-caps">Budgets and caps</a></li>
+<li class="toc-2"><a href="#sweep">Sweep</a></li>
+<li class="toc-2"><a href="#notices">Notices</a></li>
+<li class="toc-2"><a href="#state-sqlite">State (SQLite)</a></li>
+<li class="toc-2"><a href="#the-audit">The audit</a></li>
+<li class="toc-2"><a href="#control-socket">Control socket</a></li>
+<li class="toc-2"><a href="#metrics">Metrics</a></li>
+<li class="toc-2"><a href="#tests">Tests</a></li>
+<li class="toc-2"><a href="#inside-the-guest">Inside the guest</a></li>
+<li class="toc-2"><a href="#out-of-scope-for-the-mvp">Out of scope for the MVP</a></li>
+<li class="toc-2"><a href="#open">Open</a></li>
+<li class="toc-2"><a href="#settled">Settled</a></li>
+<li class="toc-2"><a href="#how-the-bot-uses-it">How the bot uses it</a></li>
+</ul>
+</aside>
+</div>
+<script>
+(function () {
+  var btn = document.querySelector(".nav-toggle");
+  var nav = document.getElementById("site-nav");
+  if (btn && nav) {
+    btn.addEventListener("click", function () {
+      var open = nav.classList.toggle("open");
+      btn.setAttribute("aria-expanded", open ? "true" : "false");
+    });
+    document.addEventListener("keydown", function (e) {
+      if (e.key === "Escape" && nav.classList.contains("open")) {
+        nav.classList.remove("open");
+        btn.setAttribute("aria-expanded", "false");
+        btn.focus();
+      }
+    });
+  }
+  var tocLinks = [].slice.call(document.querySelectorAll(".toc a[href^='#']"));
+  if (!tocLinks.length) return;
+  var targets = tocLinks.map(function (a) {
+    return { link: a, el: document.getElementById(a.getAttribute("href").slice(1)) };
+  }).filter(function (t) { return t.el; });
+  if (!targets.length) return;
+  function mark(active) {
+    targets.forEach(function (t) {
+      var on = t === active;
+      t.link.classList.toggle("active", on);
+      if (on) t.link.setAttribute("aria-current", "location");
+      else t.link.removeAttribute("aria-current");
+    });
+  }
+  function pick() {
+    var top = 96;
+    var cur = targets[0];
+    for (var i = 0; i < targets.length; i++) {
+      if (targets[i].el.getBoundingClientRect().top <= top) cur = targets[i];
+      else break;
+    }
+    mark(cur);
+  }
+  var ticking = false;
+  addEventListener("scroll", function () {
+    if (ticking) return;
+    ticking = true;
+    requestAnimationFrame(function () { ticking = false; pick(); });
+  }, { passive: true });
+  pick();
+})();
+</script>
+</body>
+</html>

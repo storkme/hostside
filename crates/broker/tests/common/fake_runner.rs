@@ -239,7 +239,8 @@ pub struct Fake {
     /// applied at once but answered this many ms later.
     pub delay: Vec<(String, u64)>,
     /// A frame of the agent (by its type's name) is answered this many ms
-    /// later: a `files_get` that never comes, a `wait` held open.
+    /// later: a `files_get` that never comes, a `wait` held open, an `exec`
+    /// whose command runs but whose `started` is late.
     pub frame_delay: Vec<(String, u64)>,
     /// How long a boot takes (the runner waits for `ready`).
     pub boot_ms: u64,

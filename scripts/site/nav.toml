@@ -1,0 +1,105 @@
+github_base = "https://github.com/storkme/hostside/blob/main/"
+
+[[sections]]
+title = "Start"
+
+  [[sections.pages]]
+  slug = "index"
+  title = "Overview"
+  source = "README.md"
+  end_heading = "Requirements"
+
+  [[sections.pages]]
+  slug = "install"
+  title = "Install"
+  source = "docs/install.md"
+
+  [[sections.pages]]
+  slug = "quickstart"
+  title = "Quickstart"
+  source = "docs/quickstart.md"
+
+  [[sections.pages]]
+  slug = "run-it"
+  title = "Run it"
+  source = "README.md"
+  start_heading = "Requirements"
+  end_heading = "Identity is the listener"
+
+[[sections]]
+title = "Concepts"
+
+  [[sections.pages]]
+  slug = "channels"
+  title = "Ways out"
+  source = "site/docs/src/channels.md"
+
+  [[sections.pages]]
+  slug = "capabilities"
+  title = "Capabilities"
+  source = "site/docs/src/capabilities.md"
+
+[[sections]]
+title = "Guides"
+
+  [[sections.pages]]
+  slug = "recipes"
+  title = "Recipes"
+  source = "docs/recipes.md"
+
+  [[sections.pages]]
+  slug = "config-cookbook"
+  title = "Config cookbook"
+  source = "docs/config-cookbook.md"
+
+[[sections]]
+title = "Operate"
+
+  [[sections.pages]]
+  slug = "config-map"
+  title = "Config map"
+  source = "docs/config-map.md"
+
+  [[sections.pages]]
+  slug = "runner"
+  title = "The runner"
+  source = "docs/runner.md"
+
+[[sections]]
+title = "Security"
+
+  [[sections.pages]]
+  slug = "security"
+  title = "Security model"
+  source = "site/docs/src/security.md"
+
+[[sections]]
+title = "Reference"
+
+  [[sections.pages]]
+  slug = "spec"
+  title = "API specification"
+  source = "SPEC.md"
+
+  [[sections.pages]]
+  slug = "cli"
+  title = "Command-line client"
+  source = "docs/cli.md"
+
+  [[sections.pages]]
+  slug = "cap"
+  title = "The capability gateway"
+  source = "docs/cap.md"
+
+[[sections]]
+title = "Internals"
+
+  [[sections.pages]]
+  slug = "engine"
+  title = "Engine"
+  source = "docs/engine.md"
+
+  [[sections.pages]]
+  slug = "layout"
+  title = "Layout"
+  source = "docs/layout.md"

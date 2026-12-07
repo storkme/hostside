@@ -1405,7 +1405,7 @@ fn setup_with_cap(
     cfg.cap_uid_base = Some(920000);
     cfg.cap_front_sock = Some(front_sock);
     cfg.cap_register_sock = Some(reg_sock);
-    cfg.cap_service_uid = Some(unsafe { libc::geteuid() });
+    cfg.cap_service_uid = Some(sb_runner::config::Uid::Number(unsafe { libc::geteuid() }));
     let cfg = Arc::new(cfg);
     let fake = Arc::new(FakeLauncher::new());
     let rt = Runtime::new(cfg, fake.clone() as Arc<dyn sb_runner::launcher::Launcher>, None);

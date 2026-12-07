@@ -3,7 +3,8 @@
     .i { stroke: #24272e; } .f { fill: #24272e; } .w { stroke: #8c3219; }
     @media (prefers-color-scheme: dark) { .i { stroke: #e4e4df; } .f { fill: #e4e4df; } .w { stroke: #dd7352; } }
   </style>
-  <rect class="f" x="2.5" y="7" width="9.5" height="18"/>
-  <line class="w" x1="16" y1="3" x2="16" y2="29" stroke-width="3"/>
-  <rect class="i" x="20.5" y="8.5" width="8" height="15" fill="none" stroke-width="2.5"/>
+  <rect class="f" x="2.5" y="5.5" width="9.5" height="21"/>
+  <line class="w" x1="16" y1="2.5" x2="16" y2="29.5" stroke-width="3"/>
+  <rect class="i" x="21" y="6.5" width="8" height="6.5" fill="none" stroke-width="2.2"/>
+  <rect class="i" x="21" y="19" width="8" height="6.5" fill="none" stroke-width="2.2"/>
 </svg>

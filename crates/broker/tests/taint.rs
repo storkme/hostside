@@ -88,8 +88,8 @@ async fn an_agent_with_uploads_taint_off_taints_nothing() {
     // chatbot-a's section comes first in the test config.
     let h = start_with(|s| {
         s.replacen(
-            "switch = \"own-profiles\"",
-            "switch = \"own-profiles\"\nuploads_taint = false",
+            "widen = \"own-profiles\"",
+            "widen = \"own-profiles\"\nuploads_taint = false",
             1,
         )
     })

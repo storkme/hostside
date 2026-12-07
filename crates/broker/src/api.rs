@@ -489,11 +489,17 @@ fn object(r: &Row, live: Option<&Live>, show_grants: bool) -> Value {
         "cwd": r.cwd.clone().unwrap_or_else(|| rules::SANDBOX_CWD.to_string()),
         "created_at": rfc3339(r.created), "last_used_at": rfc3339(r.last_used),
         "expires_at": expires, "snapshot": snapshot,
+        // The sizes under both names: `_mib` since 2026-12-06, `_mb` the old
+        // one, kept for now (SPEC.md, *The sandbox object*).
         "mem_mb": r.mem_mb, "disk_mb": r.disk_mb,
+        "mem_mib": r.mem_mb, "disk_mib": r.disk_mb,
         "disk_used_bytes": live.and_then(|l| l.disk_used_bytes),
     });
     if show_grants {
         o["grants"] = json!(r.grant_names());
+    }
+    if r.held {
+        o["held"] = json!(true);
     }
     if let Some(l) = live {
         if status == "running" {
@@ -737,6 +743,11 @@ async fn create(ctx: &Ctx, meta: &mut Meta, body: Body) -> Result<Response, Brok
                         "source.from is not one of this agent's persistent sandboxes",
                     )
                 })?;
+                // Under the source's turn: a copy of a held workspace would be a
+                // sandbox the operator does not hold.
+                if src.held {
+                    return Err(BrokerError::source_held());
+                }
                 if src.status != "stopped" {
                     return Err(BrokerError::refused(
                         "source.from must name a stopped sandbox: stop it first",
@@ -1027,6 +1038,9 @@ async fn sandbox_op(
         }
         "delete" => {
             let (_held, row) = locked(ctx, &row).await?;
+            if row.held {
+                return Err(BrokerError::held());
+            }
             meta.timings
                 .timed("runner", app.delete_row(&row, crate::end::DELETE))
                 .await?;
@@ -2007,9 +2021,9 @@ async fn command(
             let line = json!({"exit_code": null, "duration_ms": 0});
             if plan.detach {
                 app.notice(&ctx.agent, json!({"type": "done", "action": "cmd_finished", "sandbox": row.name, "cmd": cid, "exit_code": null}));
-                return Ok(Json(json!({"id": cid, "status": "finished", "exit_code": null})).into_response());
+                return Ok(with_command_id(Json(json!({"id": cid, "status": "finished", "exit_code": null})).into_response(), &cid));
             }
-            return Ok(one_line(ctx, row, n, slot.unwrap(), line));
+            return Ok(with_command_id(one_line(ctx, row, n, slot.unwrap(), line), &cid));
         }
         // Nothing ran if the exec was never sent (the guest would not open:
         // the command is forgotten, its id is not given out again, and only
@@ -2080,14 +2094,24 @@ async fn command(
             // closing it ends nothing, and the broker reads no output it is
             // not streaming.
             ag.close();
-            return Ok(Json(json!({"id": cid, "status": "running"})).into_response());
+            return Ok(with_command_id(Json(json!({"id": cid, "status": "running"})).into_response(), &cid));
         }
     }
     let deadline = (!exec.detach)
         .then_some(cmd.timeout_at)
         .flatten()
         .map(|at| Instant::now() + Duration::from_millis((at - crate::now_ms()).max(0) as u64));
-    Ok(lines(ctx, row, &cid, ag, n, slot.unwrap(), deadline, Kind::Cmd { plain: !exec.detach }))
+    Ok(with_command_id(lines(ctx, row, &cid, ag, n, slot.unwrap(), deadline, Kind::Cmd { plain: !exec.detach }), &cid))
+}
+
+/// Every successful `POST …/commands` answer names the command it started in
+/// `Broker-Command-Id`, so an attached stream's client has the id from the head.
+fn with_command_id(mut resp: Response, cid: &str) -> Response {
+    resp.headers_mut().insert(
+        "broker-command-id",
+        HeaderValue::from_str(cid).expect("command id is ASCII"),
+    );
+    resp
 }
 
 /// Asks the guest's agent, in the background and without caring how it goes, to SIGKILL a
@@ -2213,6 +2237,9 @@ async fn command_get(
 
 async fn resume(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Value>) -> Result<Response, BrokerError> {
     let app = &ctx.app;
+    if row.held {
+        return Err(BrokerError::held());
+    }
     match row.status.as_str() {
         "gone" | "starting" => return Err(BrokerError::not_running(&row.name, &row.status)),
         "stopped" if !row.persistent => {
@@ -2225,11 +2252,14 @@ async fn resume(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Value>) -> 
     let vm_id = row.vm_id.clone().ok_or_else(|| BrokerError::not_running(&row.name, "gone"))?;
     let runner = app.runner_of(&row)?;
     let a = app.agent(&row.agent);
-    if m.keys().any(|k| !matches!(k.as_str(), "disk_mb" | "grants" | "grant_set")) {
+    // `disk_mib` is the name since 2026-12-06; `disk_mb` the old one, kept for now.
+    if m.keys().any(|k| !matches!(k.as_str(), "disk_mb" | "disk_mib" | "grants" | "grant_set")) {
         return Err(BrokerError::bad(
-            "body may only contain disk_mb, grants, or grant_set",
+            "body may only contain disk_mib (disk_mb), grants, or grant_set",
         ));
     }
+    // Both names of the size: one field, so one of them.
+    let disk = rules::either(&m, "disk_mb", "disk_mib")?;
     let cur_grants = row.grant_names();
     let active_grants = match rules::parse_grant_selection(a, &m)? {
         Some((req_grants, _)) => rules::check_grant_narrow_only(a, &cur_grants, &req_grants)?,
@@ -2240,23 +2270,24 @@ async fn resume(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Value>) -> 
     };
     // An optional body grows the stopped workspace first: the runner's disk
     // grows (grow only), and the agent grows the filesystem at the boot.
-    let grow_to = match m.get("disk_mb") {
+    let grow_to = match disk {
         None => None,
         Some(v) => {
+            let k = if m.contains_key("disk_mb") { "disk_mb" } else { "disk_mib" };
             let mb = v
                 .as_i64()
                 .filter(|n| *n > 0)
-                .ok_or_else(|| BrokerError::bad("disk_mb must be a positive integer"))?;
-            let max = a.disk_mb_max;
+                .ok_or_else(|| BrokerError::bad(format!("{k} must be a positive integer")))?;
+            let max = a.disk_mib_max;
             if mb > max {
                 return Err(BrokerError::quota_cap(
-                    format!("{mb} MiB of disk is over {}'s disk_mb_max ({max})", row.agent),
+                    format!("{mb} MiB of disk is over {}'s disk_mib_max ({max})", row.agent),
                     cap::DISK,
                     None,
                 ));
             }
             if mb <= row.disk_mb.unwrap_or(0) {
-                return Err(BrokerError::bad("disk_mb can only grow"));
+                return Err(BrokerError::bad(format!("{k} can only grow")));
             }
             if row.status != "stopped" {
                 return Err(BrokerError::not_running(&row.name, "running"));
@@ -3015,8 +3046,8 @@ async fn notices(ctx: &Ctx, q: &Query) -> Result<Response, BrokerError> {
 /// `/v1/status`, with the spec's stable keys. Caps that don't apply are null.
 async fn status(ctx: &Ctx) -> Result<Response, BrokerError> {
     let (app, agent) = (&ctx.app, &*ctx.agent);
-    let (a, g) = (app.agent(agent), app.cfg.group(agent));
-    let members = app.cfg.group_agents(agent);
+    let (a, b) = (app.agent(agent), app.cfg.budget(agent));
+    let members = app.cfg.budget_agents(agent);
     let all: Vec<&str> = app.cfg.agents.keys().map(String::as_str).collect();
     let t = now();
     let (m, d) = (month(t), day(t));
@@ -3046,13 +3077,16 @@ async fn status(ctx: &Ctx) -> Result<Response, BrokerError> {
     let live = live_map(app.as_ref(), &rows).await;
     let mut profiles = vec!["deny-all".to_string()];
     profiles.extend(a.profiles.keys().cloned());
-    let rule = match a.switch {
-        crate::config::Switch::TightenOnly => "tighten-only",
-        crate::config::Switch::OwnProfiles => "own-profiles",
+    let rule = match a.widen {
+        crate::config::Widen::TightenOnly => "tighten-only",
+        crate::config::Widen::OwnProfiles => "own-profiles",
     };
     Ok(Json(json!({
         "agent": agent,
-        "cap_group": a.cap_group,
+        // The stable key keeps its name; an agent with no budget has none.
+        // `budget` is the config's word (2026-12-06), beside it, the same value.
+        "cap_group": a.budget,
+        "budget": a.budget,
         "profile_rule": rule,
         "profiles": profiles,
         // Names only: a grant's scope and limits are the gateway's to show.
@@ -3074,20 +3108,23 @@ async fn status(ctx: &Ctx) -> Result<Response, BrokerError> {
             "workspaces": workspaces,
         },
         "caps": {
-            "cpu_ms_month": g.cpu_ms_month,
-            "cpu_ms_day": g.cpu_ms_day,
+            "cpu_ms_month": b.cpu_ms_month,
+            "cpu_ms_day": b.cpu_ms_day,
             // No pool on the runner: reserved, always null.
             "cpu_ms_month_pool": Value::Null,
-            "running": g.max_running,
-            "vcpus_per_sandbox": g.max_vcpus,
+            "running": b.max_running,
+            "vcpus_per_sandbox": b.max_vcpus,
             "timeout_max_ms": a.timeout_max_ms,
             "extend_max_ms": a.extend_max_ms,
             "upload_max_bytes": app.cfg.limits.upload_max_bytes,
             "stream_byte_cap": app.cfg.limits.stream_byte_cap,
             "persistent_allowed": a.persistent_allowed,
             "max_persistent": a.persistent_allowed.then_some(a.max_persistent),
-            "mem_mb_max": a.mem_mb_max,
-            "disk_mb_max": a.disk_mb_max,
+            // Each size under both its names (2026-12-06), the same value.
+            "mem_mb_max": a.mem_mib_max,
+            "disk_mb_max": a.disk_mib_max,
+            "mem_mib_max": a.mem_mib_max,
+            "disk_mib_max": a.disk_mib_max,
             "workspaces_max": app.cfg.workspaces_max(agent),
         },
         "sandboxes": rows.iter().map(|r| object(r, live.get(&r.id), a.has_caps() || !r.grant_names().is_empty())).collect::<Vec<_>>(),
@@ -3142,6 +3179,7 @@ mod tests {
             grants: None,
             cap_enabled: false,
             revoked: false,
+            held: false,
         }
     }
 

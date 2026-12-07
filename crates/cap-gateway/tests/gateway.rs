@@ -157,6 +157,9 @@ struct Rig {
 }
 
 const MENU: &str = r#"
+# Every ceiling but tool.small's says per_minute: the tests call in bursts. One left out is the
+# backend's default (10 a minute) in a ceiling that leaves another key out, and none in one
+# written whole as before 2026-12-06 (docs/cap.md, Each kind's default ceiling).
 [upstreams.tool]
 kind = "unix"
 socket = "DIR/tool.sock"
@@ -181,14 +184,14 @@ description = "Says back what it was asked."
 methods = ["GET", "POST"]
 allow_prefixes = ["/echo", "/forge", "/hang", "/big"]
 allow_query_keys = ["q"]
-ceiling = { per_day = 1000, concurrent = 8, body_max_bytes = 1024, response_max_bytes = 1048576 }
+ceiling = { per_day = 1000, per_minute = 1000, concurrent = 8, body_max_bytes = 1024, response_max_bytes = 1048576 }
 
 [capabilities."tool.slow"]
 kind = "backend"
 upstream = "tool"
 methods = ["GET"]
 allow_prefixes = ["/slow"]
-ceiling = { per_day = 1000, concurrent = 1, body_max_bytes = 1, response_max_bytes = 1048576 }
+ceiling = { per_day = 1000, per_minute = 1000, concurrent = 1, body_max_bytes = 1, response_max_bytes = 1048576 }
 
 [capabilities."tool.small"]
 kind = "backend"
@@ -202,21 +205,21 @@ kind = "backend"
 upstream = "old"
 methods = ["GET"]
 allow_prefixes = ["/"]
-ceiling = { per_day = 10, concurrent = 1, body_max_bytes = 1, response_max_bytes = 100 }
+ceiling = { per_day = 10, per_minute = 1000, concurrent = 1, body_max_bytes = 1, response_max_bytes = 100 }
 
 [capabilities."tool.odd"]
 kind = "backend"
 upstream = "odd"
 methods = ["GET"]
 allow_prefixes = ["/"]
-ceiling = { per_day = 10, concurrent = 1, body_max_bytes = 1, response_max_bytes = 100 }
+ceiling = { per_day = 10, per_minute = 1000, concurrent = 1, body_max_bytes = 1, response_max_bytes = 100 }
 
 [capabilities."tool.absent"]
 kind = "backend"
 upstream = "absent"
 methods = ["GET"]
 allow_prefixes = ["/"]
-ceiling = { per_day = 10, concurrent = 1, body_max_bytes = 1, response_max_bytes = 100 }
+ceiling = { per_day = 10, per_minute = 1000, concurrent = 1, body_max_bytes = 1, response_max_bytes = 100 }
 "#;
 
 impl Rig {
@@ -224,7 +227,7 @@ impl Rig {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path().to_str().unwrap();
         let text = format!(
-            "db_path = \"{d}/audit.db\"\n[listen]\nfront_sock = \"{d}/front.sock\"\nregister_sock = \"{d}/register.sock\"\nrunner_uid = {}\n{}\n[agents.agent-h]\nlisten = {{ path = \"{d}/agent-h.sock\", uid = {} }}\n[agents.agent-h.grants.\"tool.echo\"]\nlimits = {{ per_day = 5 }}\n",
+            "db_path = \"{d}/audit.db\"\n[listen]\nfront_sock = \"{d}/front.sock\"\nregister_sock = \"{d}/register.sock\"\nrunner_uid = {}\n{}\n[host_callers.agent-h]\nlisten = {{ path = \"{d}/agent-h.sock\", uid = {} }}\n[host_callers.agent-h.grants.\"tool.echo\"]\nlimits = {{ per_day = 5 }}\n",
             uid(),
             MENU.replace("DIR", d),
             uid(),
@@ -634,6 +637,8 @@ upstream = "tool"
 methods = ["GET"]
 allow_prefixes = ["/hang"]
 ceiling = {{ per_day = 100, concurrent = 8, body_max_bytes = 1, response_max_bytes = 4096 }}
+# Under the old name of the table, still read (docs/cap.md, *The menu*): this caller is served
+# as one under `[host_callers.agent-h]` is, and the binary logs the warning at its start.
 [agents.agent-h]
 listen = {{ path = "{d}/agent-h.sock", uid = {u} }}
 grants = {{ "tool.echo" = {{}} }}
@@ -714,7 +719,8 @@ async fn a_caller_can_ask_what_it_holds() {
     assert_eq!(cap["methods"], json!(["GET", "POST"]));
     assert_eq!(cap["paths"], json!(["/echo", "/forge", "/hang", "/big"]));
     assert_eq!(cap["query"], json!(["q"]));
-    assert_eq!(cap["limits"], json!({"per_day": 7, "concurrent": 8, "body_max_bytes": 1024, "response_max_bytes": 1048576}));
+    // The grant sets the day; the rest is the ceiling's.
+    assert_eq!(cap["limits"], json!({"per_day": 7, "per_minute": 1000, "concurrent": 8, "body_max_bytes": 1024, "response_max_bytes": 1048576}));
     assert_eq!(cap["scope"], json!({"repos": ["a/b"]}));
     assert_eq!(page["capabilities"].as_object().unwrap().len(), 1, "what it holds, not the menu");
 }

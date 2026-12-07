@@ -219,7 +219,7 @@ async fn a_sandbox_holds_one_upload_body_at_most() {
 /// whose guest answers completes while four others of the same agent are held by theirs.
 #[tokio::test]
 async fn guests_that_stall_their_uploads_do_not_hold_an_upload_to_another_sandbox() {
-    let h = start_with(|s| s.replace("[cap_groups.assistant]\nmax_running = 3", "[cap_groups.assistant]\nmax_running = 5")).await;
+    let h = start_with(|s| s.replace("[budgets.assistant]\nmax_running = 3", "[budgets.assistant]\nmax_running = 5")).await;
     let mut names = vec![];
     for _ in 0..4 {
         names.push(h.create("assistant", json!({})).await);

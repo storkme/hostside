@@ -28,8 +28,10 @@ pub mod kind {
     pub const EXTEND: &str = "extend";
     pub const SESSION: &str = "session";
     pub const STREAM: &str = "stream";
+    /// The operator's release of a held sandbox (control socket only).
+    pub const RELEASE: &str = "release";
 
-    pub const ALL: [&str; 12] = [COMMAND, FILES_PUT, FILES_GET, PROFILE, GRANTS, CREATE, STOP, RESUME, DELETE, EXTEND, SESSION, STREAM];
+    pub const ALL: [&str; 13] = [COMMAND, FILES_PUT, FILES_GET, PROFILE, GRANTS, CREATE, STOP, RESUME, DELETE, EXTEND, SESSION, STREAM, RELEASE];
 }
 
 /// The kind of row a `/v1` call is kept under, by the broker's op: the

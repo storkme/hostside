@@ -30,6 +30,10 @@ timeout_secs = 30                        # for the tool's response head; 1 to 30
 # --- The menu. A capability does not exist unless it is here, with a ceiling on everything. ---
 # A capability is named for what its caller needs, not for what its tool offers: reading and
 # writing are two entries on one upstream, and a grant of the first is not a grant of the second.
+# A ceiling may be left out whole or key by key: each key left out is its kind's default, which
+# the owner chose (docs/cap.md, Each kind's default ceiling). One written whole as before
+# 2026-12-06 (the four keys once required, and no per_minute) keeps its meaning: no minute's limit.
+# The ceilings below are written whole, each with per_minute: their numbers are this example's own.
 
 [capabilities."notes.read"]
 kind = "backend"
@@ -116,8 +120,11 @@ ceiling = { per_day = 200, per_minute = 10, concurrent = 2, body_max_bytes = 655
 # --- repository itself (a fork's branch of the same name is not one). Give the prefix of the
 # --- git.push above: the gateway does not tie the two. A grant may narrow it, with
 # --- branch_prefix in its scope, as a push's grant does: that is what holds two agents on one
-# --- menu apart. per_minute is required in each ceiling: a counted call is up to eight requests
-# --- to GitHub. What a read returns is other people's text, and a read of a private
+# --- menu apart. Each ceiling here says per_minute: a counted call is up to eight requests
+# --- to GitHub, and the check refuses a route of this kind whose ceiling in force has none (left
+# --- out of a ceiling that leaves another key out, it is the kind's default, 5 a minute for an
+# --- http_route; left out of one written whole as before 2026-12-06, it is none).
+# --- What a read returns is other people's text, and a read of a private
 # --- repository sends it to wherever the consumer's model runs.
 
 #[capabilities."github.pr.read"]
@@ -307,10 +314,10 @@ ceiling = { per_day = 200, per_minute = 10, concurrent = 2, body_max_bytes = 655
 # The same key narrows a route's github_pull_head_prefix, so one scope serves an agent's push and
 # its pull requests.
 
-# --- Agents on the host that call the gateway themselves: a socket each, the peer's uid checked. ---
+# --- Callers on the host that call the gateway themselves: a socket each, the peer's uid checked. ---
 
-#[agents.agent-b]
+#[host_callers.agent-b]
 #listen = { path = "/run/sb-cap/agents/agent-b/api.sock", uid = "agent-b" }
-#[agents.agent-b.grants."notes.read"]
+#[host_callers.agent-b.grants."notes.read"]
 #scope = { workspace = "shared" }        # handed to the tool as it is, in Capability-Scope
 #limits = { per_day = 100 }

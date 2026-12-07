@@ -100,14 +100,14 @@ kind = "backend"
 upstream = "tool"
 methods = ["GET", "POST"]
 allow_prefixes = ["/"]
-ceiling = {{ per_day = 100, concurrent = 4, body_max_bytes = 1024, response_max_bytes = 1073741824 }}
+ceiling = {{ per_day = 100, per_minute = 600, concurrent = 4, body_max_bytes = 1024, response_max_bytes = 1073741824 }}
 [capabilities."t.big"]
 kind = "backend"
 upstream = "tool"
 methods = ["POST"]
 allow_prefixes = ["/"]
-ceiling = {{ per_day = 100, concurrent = 4, body_max_bytes = 16777216, response_max_bytes = 1024 }}
-[agents.helper]
+ceiling = {{ per_day = 100, per_minute = 600, concurrent = 4, body_max_bytes = 16777216, response_max_bytes = 1024 }}
+[host_callers.helper]
 listen = {{ path = "{d}/helper.sock", uid = {u} }}
 grants = {{ "t.c" = {{}} }}
 "#,

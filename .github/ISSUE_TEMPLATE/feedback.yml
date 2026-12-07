@@ -1,0 +1,24 @@
+name: Feedback or idea
+description: Share impressions, rough edges, or suggestions for hostside or the site.
+title: "[feedback] "
+labels: ["feedback", "triage"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Landing page / docs
+        - CLI & UX
+        - Security model / capabilities
+        - Setup / install
+        - Something else
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: What's on your mind?
+      description: Rough edges, confusing parts, missing pieces, or things that worked well.
+    validations:
+      required: true

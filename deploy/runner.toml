@@ -22,12 +22,15 @@ own_addresses = []            # beyond the interfaces' own prefixes, which are a
 # Capabilities (docs/cap.md): needed as soon as one agent in the broker's config has a grant.
 # Without them the runner refuses every create of such an agent: the client gets a 500
 # (`broker_internal`), and the broker's log has the runner's words, "capabilities are not
-# configured on this runner". All five together or none; `sb-runner --check-config` says so.
-#cap_front = "/opt/sb-runner/sb-cap-front"
-#cap_uid_base = 920000                           # slot n's capability front runs as uid and gid cap_uid_base + n
-#cap_front_sock = "/run/sb-cap/front.sock"        # the same path as [listen] front_sock in sb-cap.toml
-#cap_register_sock = "/run/sb-cap/register.sock"  # the same path as [listen] register_sock in sb-cap.toml
-#cap_service_uid = 950                            # the gateway's uid, as a number: `id -u sb-cap`
+# configured on this runner". `cap_service_uid` alone turns them on: the four other cap_* keys
+# default (cap_uid_base to 920000, the rest as shown below), and `sb-runner --check-config`
+# prints what is in force, each marked given or default.
+#cap_service_uid = "sb-cap"                       # the gateway's user (or its uid as a number: `id -u sb-cap`)
+#cap_uid_base = 920000                            # slot n's capability front runs as uid and gid cap_uid_base + n; 920000 is the default, a fixed number
+# The three below are their defaults, shown: leave them out unless this host differs from deploy/.
+#cap_front = "/opt/sb-runner/sb-cap-front"        # default: sb-cap-front in the directory of the running sb-runner
+#cap_front_sock = "/run/sb-cap/front.sock"        # default: the same path as [listen] front_sock in sb-cap.toml
+#cap_register_sock = "/run/sb-cap/register.sock"  # default: the same path as [listen] register_sock in sb-cap.toml
 
 [limits]
 vcpus_max = 2

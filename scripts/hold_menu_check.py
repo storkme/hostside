@@ -22,7 +22,8 @@ protected_refs, EXACTLY refs/heads/main, refs/heads/master and then the comma-se
 default and never drops it); every grant of the broker's `dev` that names a repository names EXACTLY REPOS (one repository, or several
 separated by commas: the same list, in that order, on each) and no other, and
 every branch prefix in a grant of `dev` is PREFIX; the sets `read` and `think` hold no git.push and no
-writing github.pr grant, and `think` is there if and only if `agent` is. The gateway's host agents are `dev` alone, holding jira.mcp alone, with no scope
+writing github.pr grant, and `think` is there if and only if `agent` is. The gateway's host callers ([host_callers.<name>], the name since 2026-12-06; the old `agents` is refused here) are `dev` alone,
+holding jira.mcp alone, with no scope
 (with --host-pr, SB_HOLD_HOST_PR=1: jira.mcp, with no scope, and github.pr, and no other; github.pr's grant is a scope
 and nothing else, repos EXACTLY REPOS and branch_prefix PREFIX, and is the very grant the broker's `dev` has for github.pr). The
 key files the upstreams name are the three paths of /etc/sb-cap/keys (app.pem, model.key, mcp.token).
@@ -122,22 +123,24 @@ def main(argv):
         body, resp = limits.get(cap, (None, None))
         need(f"capabilities.{cap}.ceiling.body_max_bytes", body is not None and c.get("body_max_bytes") == body)
         need(f"capabilities.{cap}.ceiling.response_max_bytes", resp is not None and c.get("response_max_bytes") == resp)
-    gw_agents = gw.get("agents", {})
-    need("agents (the gateway's host agents are dev alone)", list(gw_agents) == ["dev"])
-    gw_grants = gw_agents.get("dev", {}).get("grants", {})
+    # The gateway's host callers, under the name since 2026-12-06: the old one, `agents`, would be read with a warning.
+    need("agents (the gateway's: must be absent, host_callers is the name)", "agents" not in gw)
+    gw_callers = gw.get("host_callers", {})
+    need("host_callers (the gateway's host callers are dev alone)", list(gw_callers) == ["dev"])
+    gw_grants = gw_callers.get("dev", {}).get("grants", {})
     if host_pr:
         # SB_HOLD_HOST_PR=1: the host agent may also open a pull request, and nothing else of the code host. Its grant
         # is a scope alone (no limits of its own), the list and the prefix given, and the one the broker's dev has.
-        need("agents.dev.grants (the gateway's, with --host-pr: jira.mcp and github.pr, no other)", sorted(gw_grants) == ["github.pr", "jira.mcp"])
-        need("agents.dev.grants.jira.mcp (the gateway's: no scope)", not (isinstance(gw_grants.get("jira.mcp"), dict) and "scope" in gw_grants["jira.mcp"]))
-        need("agents.dev.grants.github.pr (the gateway's: a scope alone, exactly the list given and the prefix)",
+        need("host_callers.dev.grants (the gateway's, with --host-pr: jira.mcp and github.pr, no other)", sorted(gw_grants) == ["github.pr", "jira.mcp"])
+        need("host_callers.dev.grants.jira.mcp (the gateway's: no scope)", not (isinstance(gw_grants.get("jira.mcp"), dict) and "scope" in gw_grants["jira.mcp"]))
+        need("host_callers.dev.grants.github.pr (the gateway's: a scope alone, exactly the list given and the prefix)",
              gw_grants.get("github.pr") == {"scope": {"repos": repos, "branch_prefix": prefix}})
-        need("agents.dev.grants.github.pr (the gateway's is the broker's dev's)",
+        need("host_callers.dev.grants.github.pr (the gateway's is the broker's dev's)",
              "github.pr" in gw_grants and gw_grants["github.pr"] == br.get("agents", {}).get("dev", {}).get("grants", {}).get("github.pr"))
     else:
-        need("agents.dev.grants (the gateway's: jira.mcp alone)", list(gw_grants) == ["jira.mcp"])
+        need("host_callers.dev.grants (the gateway's: jira.mcp alone)", list(gw_grants) == ["jira.mcp"])
         for name, g in gw_grants.items():
-            need(f"agents.dev.grants.{name} (the gateway's: no scope)", not (isinstance(g, dict) and "scope" in g))
+            need(f"host_callers.dev.grants.{name} (the gateway's: no scope)", not (isinstance(g, dict) and "scope" in g))
     need("capabilities.git.push.description", desc("git.push") == f"Push a branch under {prefix}")
     n = 0
     for name, cap in caps.items():
@@ -189,15 +192,16 @@ def main(argv):
              have.get(n) == ({"allow": table.get(n), "open_secs": int(open_secs)} if open_secs and n.startswith("deps-")
                              else {"allow": table.get(n)}))
     # Counts: how many of dev's sandboxes run at once and how many it keeps are what was asked, or 2 and 2.
-    need("cap_groups.dev.max_running (what SB_HOLD_RUNNING_MAX asked, or 2)",
-         br.get("cap_groups", {}).get("dev", {}).get("max_running") == running)
+    # (The broker's keys are those of 2026-12-06: budgets, widen, _mib; kvm_proof.sh writes no old name, so the broker says no warning.)
+    need("budgets.dev.max_running (what SB_HOLD_RUNNING_MAX asked, or 2)",
+         br.get("budgets", {}).get("dev", {}).get("max_running") == running)
     need("agents.dev.max_persistent (what SB_HOLD_KEPT_MAX asked, or 2)", dev.get("max_persistent") == kept)
     need("agents.dev.workspaces_max (kept + running)", dev.get("workspaces_max") == kept + running)
     # Sizes: dev's ceilings are what was asked, or absent (the broker's own defaults); the runner follows only when asked.
-    need("agents.dev.mem_mb_max (what SB_HOLD_MEM_MB_MAX asked, or not set)",
-         (dev.get("mem_mb_max") == int(mem_max)) if mem_max else ("mem_mb_max" not in dev))
-    need("agents.dev.disk_mb_max (what SB_HOLD_DISK_MB_MAX asked, or not set)",
-         (dev.get("disk_mb_max") == int(disk_max)) if disk_max else ("disk_mb_max" not in dev))
+    need("agents.dev.mem_mib_max (what SB_HOLD_MEM_MB_MAX asked, or not set)",
+         (dev.get("mem_mib_max") == int(mem_max)) if mem_max else ("mem_mib_max" not in dev and "mem_mb_max" not in dev))
+    need("agents.dev.disk_mib_max (what SB_HOLD_DISK_MB_MAX asked, or not set)",
+         (dev.get("disk_mib_max") == int(disk_max)) if disk_max else ("disk_mib_max" not in dev and "disk_mb_max" not in dev))
     if runner:
         with open(runner[0], "rb") as f:
             lim = tomllib.load(f).get("limits", {})
@@ -214,7 +218,10 @@ def main(argv):
                 want["disks_max_bytes"] = disks
         for k in ("mem_budget_mib", "mem_mib_max", "disk_mib_max", "disks_max_bytes"):
             need(f"runner limits.{k} (what the sizes need: {want.get(k, 'not set')})", lim.get(k) == want.get(k))
-    need("agents.dev.switch (own-profiles)", dev.get("switch") == "own-profiles")
+    need("agents.dev.widen (own-profiles)", dev.get("widen") == "own-profiles")
+    need("no old key name in the broker's config (the broker would warn)",
+         not ({"cap_groups"} & br.keys()) and all(not ({"cap_group", "switch", "mem_mb_max", "mem_mb_default", "disk_mb_max", "disk_mb_default"} & a.keys())
+                                                       for a in br.get("agents", {}).values() if isinstance(a, dict)))
     for other, oa in br.get("agents", {}).items():
         if other != "dev" and isinstance(oa, dict) and oa.get("profiles"):
             need(f"agents.{other}.profiles (no other agent has a named profile)", False)

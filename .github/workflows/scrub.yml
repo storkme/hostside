@@ -26,3 +26,5 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: scripts/scrub.sh
+      - run: python3 scripts/site/build.py --check
+      - run: python3 -m unittest scripts/site/test_build.py

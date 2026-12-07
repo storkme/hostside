@@ -64,7 +64,7 @@ body_keys = ["title", "body", "head", "base", "draft"]
 no_mentions = ["title", "body"]
 github_pull_head_prefix = "bot/"
 github_pull_head_key = "head"
-ceiling = { per_day = 1000, concurrent = 8, body_max_bytes = 65536, response_max_bytes = 1048576 }
+ceiling = { per_day = 1000, per_minute = 600, concurrent = 8, body_max_bytes = 65536, response_max_bytes = 1048576 }
 
 [capabilities."pr.read"]
 kind = "http_route"
@@ -198,7 +198,7 @@ path_template = "/items/{kind}/{id}"
 allow_headers = ["content-type"]
 body_keys = ["text"]
 no_mentions = ["text"]
-ceiling = { per_day = 1000, concurrent = 8, body_max_bytes = 65536, response_max_bytes = 1048576 }
+ceiling = { per_day = 1000, per_minute = 600, concurrent = 8, body_max_bytes = 65536, response_max_bytes = 1048576 }
 "#;
 
 /// The repository every test's pull requests are in, and the id the code host gives it.

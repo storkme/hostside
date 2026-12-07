@@ -41,6 +41,8 @@ cd "$(dirname "$0")/.." || exit 2
 SETUP="rustup toolchain install stable --profile minimal && rustup target add x86_64-unknown-linux-musl"
 STEPS=(
   "scripts/scrub.sh"
+  "python3 scripts/site/build.py --check"
+  "python3 -m unittest scripts/site/test_build.py"
   "cargo test --workspace --locked"
   "cargo build --release --locked -p sb-agent --target x86_64-unknown-linux-musl"
 )

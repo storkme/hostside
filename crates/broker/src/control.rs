@@ -1,5 +1,5 @@
 //! The operator's control socket (`[control]`, SPEC.md, *Control socket*):
-//! the fleet's list, a live network revoke, and an emergency stop, for the
+//! the fleet's list, a live network revoke, an emergency stop that holds the sandbox, and its release, for the
 //! operator and the warden. It is a listener of its own, mounted beside the
 //! agents' `/v1` and never on an agent's socket (H-10): an agent's or a
 //! guest's uid cannot connect (SO_PEERCRED), and nothing here is reachable
@@ -8,7 +8,7 @@
 //! `ask` switch rule, no pending grants, no event stream (Part B).
 //!
 //! This module holds the router the control listener serves, and the
-//! `sandbox-broker control` client (`ls`, `revoke`, `stop`), which speaks
+//! `sandbox-broker control` client (`ls`, `revoke`, `stop`, `release`), which speaks
 //! HTTP/1.1 over that one socket, one call one connection, as the runner
 //! client does.
 
@@ -50,6 +50,10 @@ async fn handle(State(app): State<Arc<App>>, method: Method, uri: Uri, body: Bod
         (Method::POST, ["control", "v1", "sandboxes", name, "revoke"]) => {
             let (app, name) = (app.clone(), name.to_string());
             to_its_end(async move { revoke(&app, &name, body).await }).await
+        }
+        (Method::POST, ["control", "v1", "sandboxes", name, "release"]) => {
+            let (app, name) = (app.clone(), name.to_string());
+            to_its_end(async move { release(&app, &name, body).await }).await
         }
         (Method::POST, ["control", "v1", "sandboxes", name, "stop"]) => {
             let (app, name) = (app.clone(), name.to_string());
@@ -99,9 +103,13 @@ fn controlled(r: &Row) -> Value {
         "persistent": r.persistent,
         "tainted": r.tainted,
         "revoked": r.revoked,
+        "held": r.held,
         "runner": r.runner,
+        // Each size under both its names (2026-12-06), the same value, as every sandbox object on `/v1`.
         "mem_mb": r.mem_mb,
         "disk_mb": r.disk_mb,
+        "mem_mib": r.mem_mb,
+        "disk_mib": r.disk_mb,
         "created": rfc3339(r.created),
         "last_used": rfc3339(r.last_used),
         "net_since": r.net_since.map(rfc3339),
@@ -270,12 +278,16 @@ async fn revoke_stopped(app: &Arc<App>, row: &Row) -> Result<Response, BrokerErr
 }
 
 /// An emergency stop: any running sandbox, from outside the agent. A
-/// non-persistent one is deleted by `after_stop`, as any stop's is.
+/// non-persistent one is deleted by `after_stop`, as any stop's is, and is
+/// never held. With `stop_holds` (the default) a persistent one is held: its
+/// hold is recorded before the runner is asked and kept by the stop's own write.
+/// A persistent one already stopped is held as it lies.
 async fn stop(app: &Arc<App>, name: &str, body: Body) -> Result<Response, BrokerError> {
     no_fields(body).await?;
     let row = row_by_name(app, name)?;
     let _held = app.lock(row.id).await;
     let row = app.row(row.id)?;
+    let holds = app.cfg.control.as_ref().is_none_or(|c| c.stop_holds);
     match row.status.as_str() {
         "deleted" => return Err(is_deleted(&row)),
         "starting" => {
@@ -286,28 +298,139 @@ async fn stop(app: &Arc<App>, name: &str, body: Body) -> Result<Response, Broker
             ))
         }
         "running" => {}
-        // stopped, gone, failed: nothing to end.
+        // stopped, gone, failed: nothing to end. A kept one is still held.
         _ => {
+            let hold = holds && row.persistent && matches!(row.status.as_str(), "stopped" | "gone");
+            if hold && !row.held {
+                set_held(app, row.id, true)?;
+                app.audit(
+                    &row.agent,
+                    Some(&row.name),
+                    kind::STOP,
+                    None,
+                    json!({"by": "control", "was": row.status, "held": true}),
+                );
+                app.metrics.inc("sandbox_broker_control_actions_total", &[("action", "stop")]);
+                info!(agent = %row.agent, sandbox = %row.name, "held (control stop of a stopped sandbox)");
+            }
             return Ok(Json(json!({
                 "sandbox": row.name, "agent": row.agent, "status": row.status, "changed": false,
+                "held": row.held || hold,
             }))
-            .into_response())
+            .into_response());
         }
     }
-    if !app.stop_row(&row, end::CONTROL).await {
+    let hold = holds && row.persistent;
+    // The hold is recorded before the runner is asked, under the turn, and the
+    // stop's own write keeps it: a stop the runner answers with "no such guest"
+    // (the row goes `gone`) or not at all still leaves the sandbox held.
+    if hold {
+        set_held(app, row.id, true)?;
+    }
+    if !app.stop_row_held(&row, end::CONTROL, hold).await {
+        // If the guest still runs, nothing was stopped, so this stop's hold is
+        // taken back (one an earlier stop left stays): the operator retries.
+        // Any other state (gone, stopped) stays held, and says so in the audit.
+        if hold {
+            let now = app.row(row.id)?;
+            if now.status == "running" {
+                if !row.held {
+                    set_held(app, row.id, false)?;
+                }
+            } else {
+                app.audit(
+                    &row.agent,
+                    Some(&row.name),
+                    kind::STOP,
+                    None,
+                    json!({"by": "control", "was": now.status, "held": true, "failed": true}),
+                );
+                app.metrics.inc("sandbox_broker_control_actions_total", &[("action", "stop")]);
+            }
+        }
         return Err(BrokerError::upstream(format!("{} could not be stopped", row.name)));
     }
-    let body = json!({"type": "stopped", "reason": "control", "sandbox": row.name,
-                      "persistent": row.persistent});
+    let mut body = json!({"type": "stopped", "reason": "control", "sandbox": row.name,
+                          "persistent": row.persistent});
+    if hold {
+        body["held"] = json!(true);
+    }
     app.notice(&row.agent, body);
     app.after_stop(&row).await;
-    app.audit(&row.agent, Some(&row.name), kind::STOP, None, json!({"by": "control"}));
+    let mut details = json!({"by": "control"});
+    if hold {
+        details["held"] = json!(true);
+    }
+    app.audit(&row.agent, Some(&row.name), kind::STOP, None, details);
     app.metrics.inc("sandbox_broker_control_actions_total", &[("action", "stop")]);
-    info!(agent = %row.agent, sandbox = %row.name, "stopped (control)");
+    info!(agent = %row.agent, sandbox = %row.name, held = hold, "stopped (control)");
     Ok(Json(json!({
         "sandbox": row.name, "agent": row.agent, "status": "stopped", "changed": true,
+        "held": hold,
     }))
     .into_response())
+}
+
+/// The operator's release of a held sandbox: the agent may resume and
+/// delete it again, and the sweep's limits apply to it again.
+async fn release(app: &Arc<App>, name: &str, body: Body) -> Result<Response, BrokerError> {
+    no_fields(body).await?;
+    let row = row_by_name(app, name)?;
+    let _held = app.lock(row.id).await;
+    let row = app.row(row.id)?;
+    if row.status == "deleted" {
+        return Err(is_deleted(&row));
+    }
+    let changed = row.held;
+    if changed {
+        set_held(app, row.id, false)?;
+        warn_after_hold(app, &row);
+        app.audit(&row.agent, Some(&row.name), kind::RELEASE, None, json!({"by": "control"}));
+        app.metrics.inc("sandbox_broker_control_actions_total", &[("action", "release")]);
+        info!(agent = %row.agent, sandbox = %row.name, "released (control)");
+    }
+    Ok(Json(json!({
+        "sandbox": row.name, "agent": row.agent, "status": row.status,
+        "held": false, "changed": changed,
+    }))
+    .into_response())
+}
+
+/// A held sandbox was skipped by the time limits, so on release one that is due
+/// (or within its warning window) is given a full warning period first: its
+/// limits are moved to that far from now, the flag is set and the `warning` goes
+/// out, as the sweep's would have a day before.
+fn warn_after_hold(app: &App, row: &Row) {
+    if !row.persistent || !matches!(row.status.as_str(), "running" | "stopped") {
+        return;
+    }
+    let Some(due) = crate::sweep::delete_due(app, row) else { return };
+    let warn = app.cfg.sweep.persistent_warn_secs;
+    let floor = crate::now() + warn;
+    if due > floor {
+        return;
+    }
+    let db = app.db();
+    let eff = crate::sweep::eff_unused(app, row);
+    let _ = db.conn.execute(
+        "UPDATE sandboxes SET delete_warned = 1,
+                last_used = CASE WHEN ?2 > 0 AND last_used + ?2 < ?1 THEN ?1 - ?2 ELSE last_used END,
+                snapshot_expires = CASE WHEN status = 'stopped' AND snapshot_expires > 0 AND snapshot_expires < ?1 * 1000
+                                        THEN ?1 * 1000 ELSE snapshot_expires END
+         WHERE id = ?3",
+        params![floor, eff, row.id],
+    );
+    drop(db);
+    let in_min = (warn + 59) / 60;
+    app.notice(&row.agent, json!({"type": "warning", "action": "delete", "sandbox": row.name, "in_min": in_min}));
+}
+
+/// The hold's mark on the row.
+fn set_held(app: &App, id: i64, held: bool) -> Result<(), BrokerError> {
+    app.db()
+        .conn
+        .execute("UPDATE sandboxes SET held = ?1 WHERE id = ?2", params![held, id])?;
+    Ok(())
 }
 
 /// The body a Part A call takes: empty, or `{}` — nothing else, so a field
@@ -359,7 +482,7 @@ fn set_revoked(app: &App, row: &Row) -> Result<(), BrokerError> {
 
 // -------------------------------------------------------------- the client
 
-pub const USAGE: &str = "usage: sandbox-broker control ls [--config PATH | --socket PATH] [--json] | sandbox-broker control revoke <sandbox> [--config PATH | --socket PATH] | sandbox-broker control stop <sandbox> [--config PATH | --socket PATH]";
+pub const USAGE: &str = "usage: sandbox-broker control ls [--config PATH | --socket PATH] [--json] | sandbox-broker control revoke <sandbox> [--config PATH | --socket PATH] | sandbox-broker control stop <sandbox> [--config PATH | --socket PATH] | sandbox-broker control release <sandbox> [--config PATH | --socket PATH]";
 
 const DEFAULT_CONFIG: &str = "/etc/sandbox-broker/config.toml";
 
@@ -405,11 +528,11 @@ pub async fn cli(args: &[String]) -> Result<String, String> {
             let v = call(&path, Method::GET, "/control/v1/sandboxes", None).await?;
             Ok(if json { format!("{v}\n") } else { ls_table(&v) })
         }
-        ("revoke", [name]) | ("stop", [name]) => {
+        ("revoke", [name]) | ("stop", [name]) | ("release", [name]) => {
             if !rules::valid_id(name) {
                 return Err("sandbox names must match ^[A-Za-z0-9_-]+$".into());
             }
-            let op = if cmd == "revoke" { "revoke" } else { "stop" };
+            let op = cmd.as_str();
             let v = call(
                 &path,
                 Method::POST,
@@ -476,10 +599,21 @@ fn action_line(op: &str, v: &Value) -> String {
         } else {
             format!("{name}: already on deny-all\n")
         }
-    } else if v["changed"] == true {
-        format!("{name}: stopped\n")
+    } else if op == "release" {
+        if v["changed"] == true {
+            format!("{name}: released\n")
+        } else {
+            format!("{name}: was not held\n")
+        }
     } else {
-        format!("{name}: already stopped\n")
+        let held = if v["held"] == true { ", held" } else { "" };
+        if v["changed"] == true {
+            format!("{name}: stopped{held}\n")
+        } else if v["held"] == true {
+            format!("{name}: already stopped{held}\n")
+        } else {
+            format!("{name}: already stopped\n")
+        }
     }
 }
 
@@ -488,7 +622,7 @@ fn action_line(op: &str, v: &Value) -> String {
 /// as `admin` prints the audit's.
 fn ls_table(v: &Value) -> String {
     let head = [
-        "AGENT", "SANDBOX", "STATUS", "PROFILE", "PERSIST", "TAINTED", "MEM_MB", "DISK_MB",
+        "AGENT", "SANDBOX", "STATUS", "PROFILE", "PERSIST", "TAINTED", "HELD", "MEM_MB", "DISK_MB",
         "RUNNER", "CREATED", "NET SINCE",
     ];
     let clean = |v: &Value| crate::admin::clean(v.as_str().unwrap_or("-"));
@@ -508,6 +642,7 @@ fn ls_table(v: &Value) -> String {
                 clean(&r["profile"]),
                 flag(&r["persistent"]).into(),
                 flag(&r["tainted"]).into(),
+                flag(&r["held"]).into(),
                 num(&r["mem_mb"]),
                 num(&r["disk_mb"]),
                 clean(&r["runner"]),

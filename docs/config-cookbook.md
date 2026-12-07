@@ -4,7 +4,8 @@
 [deploy/](../deploy/). Every snippet is taken from deploy/ or from the
 stacks `scripts/kvm_proof.sh` writes, with example names in place of the
 proof's. [config-map.md](config-map.md) says which values must agree across
-the files; [recipes.md](recipes.md) shows the calls a client makes.*
+the files; [recipes.md](recipes.md) shows the calls a client makes;
+[quickstart.md](quickstart.md) has four setups as complete, small files.*
 
 **Checking.** Each program checks its own file, and each check needs a
 different user:
@@ -34,7 +35,7 @@ mem_mb_default = 512
 disk_mb_default = 2048
 ```
 
-`sandbox-broker.tmpfiles.conf`:
+`/etc/tmpfiles.d/sandbox-broker-clients.conf` (the operator's; docs/install.md):
 ```
 d /run/sandbox-broker/assistant  2750 sandbox-broker assistant-watch -
 ```
@@ -218,7 +219,7 @@ listen = { path = "/run/sb-cap/agents/chatbot-a/api.sock", uid = "chatbot" }
 
 An MCP server over streamable HTTP needs `mcp-session-id` and `mcp-protocol-version` in `allow_headers`, and `DELETE` to end a session. A host caller's grants live here, in sb-cap.toml's `[agents.<name>]`, with a socket of its own; a guest's live in config.toml. The tool's socket admits the gateway's uid; for a `backend` the grant's `scope` is handed to the tool as it is.
 
-`sb-cap.tmpfiles.conf`, for the host caller:
+`/etc/tmpfiles.d/sb-cap-callers.conf` (the operator's; docs/install.md), for the host caller:
 ```
 d /run/sb-cap/agents            0755 root   root    -
 d /run/sb-cap/agents/chatbot-a  2750 sb-cap chatbot -
@@ -253,7 +254,7 @@ disk_mb_max = 8192
 
 Caps live on the group, shared by every agent that names it; sizes, lifetimes and profiles are each agent's own. Two agents may share a uid (deploy/'s `chatbot-a` and `chatbot-b`): the broker tells them apart by the socket. The runner's `mem_mib_max` and `disk_mib_max` must cover the new maxima (config-map.md).
 
-`sandbox-broker.tmpfiles.conf`:
+`/etc/tmpfiles.d/sandbox-broker-clients.conf`:
 ```
 d /run/sandbox-broker/chatbot-a  2750 sandbox-broker chatbot -
 ```
@@ -262,19 +263,20 @@ d /run/sandbox-broker/chatbot-a  2750 sandbox-broker chatbot -
 
 ## 7. The operator's control socket
 
-The operator lists every sandbox, revokes one's grants or stops one, over a socket no agent can reach.
+The operator lists every sandbox, revokes one's grants, stops one and holds it stopped, or releases it, over a socket no agent can reach.
 
 `config.toml`:
 ```toml
 [control]
 listen = { kind = "unix", path = "/run/sandbox-broker/control/api.sock", uid = "root" }
+stop_holds = true
 ```
 
-`sandbox-broker.tmpfiles.conf`:
+`/etc/tmpfiles.d/sandbox-broker-clients.conf` (the line deploy/sandbox-broker.tmpfiles.conf shows, commented out):
 ```
 d /run/sandbox-broker/control 0750 sandbox-broker root -
 ```
 
-The uid is the operator's or a warden account's, never an agent's, and the path is no agent's. `sandbox-broker control ls|revoke <sandbox>|stop <sandbox>`, run as that uid, finds the socket in the config (or `--socket PATH`).
+The uid is the operator's or a warden account's, never an agent's, and the path is no agent's. With `stop_holds` (the default; `false` turns it off), a stop of a kept sandbox holds it: the agent's resume and delete are refused with `broker_held` until `sandbox-broker control release <sandbox>`, and the sweep does not delete it. `sandbox-broker control ls|revoke <sandbox>|stop <sandbox>|release <sandbox>`, run as that uid, finds the socket in the config (or `--socket PATH`).
 
 **Check it:** the broker's check prints a `control: /run/sandbox-broker/control/api.sock` line.

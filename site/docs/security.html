@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Security model · hostside</title>
+<meta name="description" content="The design assumes that the code in a sandbox is hostile. Not buggy: steered by someone else. This page says what stands between that code and everything">
+<link rel="canonical" href="https://hostside.dev/docs/security.html">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="hostside">
+<meta property="og:title" content="Security model · hostside">
+<meta property="og:description" content="The design assumes that the code in a sandbox is hostile. Not buggy: steered by someone else. This page says what stands between that code and everything">
+<meta name="twitter:card" content="summary">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="./docs.css">
+<script>document.documentElement.classList.add("js");</script>
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<header class="topbar">
+  <a class="wm" href="../index.html"><b>host</b><i>side</i></a>
+  <a class="crumb" href="./index.html">Docs</a>
+  <a class="out" href="https://github.com/storkme/hostside">GitHub</a>
+</header>
+<div class="nav-bar">
+  <button type="button" class="nav-toggle" aria-expanded="false" aria-controls="site-nav">Contents</button>
+</div>
+<div class="shell">
+  <nav class="sidebar" id="site-nav" aria-label="Documentation">
+<div class="nav-sec">
+<h2>Start</h2>
+<ul>
+<li><a href="./index.html">Overview</a></li>
+<li><a href="./install.html">Install</a></li>
+<li><a href="./quickstart.html">Quickstart</a></li>
+<li><a href="./run-it.html">Run it</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Concepts</h2>
+<ul>
+<li><a href="./channels.html">Ways out</a></li>
+<li><a href="./capabilities.html">Capabilities</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Guides</h2>
+<ul>
+<li><a href="./recipes.html">Recipes</a></li>
+<li><a href="./config-cookbook.html">Config cookbook</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Operate</h2>
+<ul>
+<li><a href="./config-map.html">Config map</a></li>
+<li><a href="./runner.html">The runner</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Security</h2>
+<ul>
+<li><a href="./security.html" aria-current="page">Security model</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Reference</h2>
+<ul>
+<li><a href="./spec.html">API specification</a></li>
+<li><a href="./cli.html">Command-line client</a></li>
+<li><a href="./cap.html">The capability gateway</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Internals</h2>
+<ul>
+<li><a href="./engine.html">Engine</a></li>
+<li><a href="./layout.html">Layout</a></li>
+</ul>
+</div>
+  </nav>
+  <main class="content" id="content">
+    <article class="doc">
+<aside class="alpha-note" role="note"><strong>Alpha docs.</strong> This is alpha software. These pages have not been thoroughly reviewed yet, and they will change. Read the <a href="./security.html#known-gaps">known gaps</a> before you rely on it, or <a href="https://github.com/storkme/hostside/issues/new/choose">send feedback</a>.</aside>
+<h1 id="security">Security</h1>
+<p>The design assumes that <strong>the code in a sandbox is hostile</strong>. Not buggy: steered by someone else. This page says what stands between that code and everything else, who trusts whom, how it was tested, and what is known not to hold.</p>
+<h2 id="what-a-sandbox-cannot-do">What a sandbox cannot do</h2>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>the code in a sandbox cannot</th><th>because</th></tr></thead><tbody><tr><td><strong>Reach the host or another sandbox</strong></td><td>It runs in a virtual machine of its own, with a disk of its own and no network device. Its only links to the host are virtual sockets answered by three processes that parse everything and trust nothing it says.</td></tr><tr><td><strong>Get hold of a credential</strong></td><td>By default none is placed in it (an operator may exempt named environment variables of a command, and then owns that key's risk). Upstream credentials live in one process on the host, and tokens that process mints are used there and never returned. The Firecracker proof ends by searching the guest's files and processes, and the gateway's log, metrics and audit, for any token: there is none.</td></tr><tr><td><strong>Reach an address you did not allow</strong></td><td>Connections are asked for by hostname and matched against the sandbox's list on the host. Every address a name resolves to must be public: a name that points at your LAN or the host itself is refused even when it is on the list.</td></tr><tr><td><strong>Pass as another sandbox or agent</strong></td><td>Identity is never something a caller says. It is which socket a connection arrived on and which user the kernel reports at the other end. Each sandbox's helpers run as a user of their own; headers that claim an identity are stripped, and refused if they arrive anyway.</td></tr><tr><td><strong>Use more than its share</strong></td><td>CPUs, memory, disk and lifetime are fixed from outside. Every capability has limits in flight, per minute and per day, and agents share CPU budgets you set.</td></tr><tr><td><strong>Act without a record</strong></td><td>Every command, file transfer, profile change and capability call is written to an audit on the host that the sandbox cannot reach.</td></tr></tbody></table></div>
+<h2 id="the-boundary">The boundary</h2>
+<p><strong>There is one boundary, and it is the virtual machine.</strong> Each sandbox is a Firecracker microVM on KVM, started by Firecracker's jailer as an unprivileged user that belongs to that sandbox alone, in a root and a control group of its own.</p>
+<p>There is no second wall inside the guest. The sandbox user has <code>sudo</code>, on purpose: nothing depends on the guest's own permissions holding.</p>
+<p>What the guest can talk to is as small as it could be made. No network device, no shared folder. Three virtual sockets, each answered by a process that does one job.</p>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>process</th><th>runs as</th></tr></thead><tbody><tr><td>the guest</td><td>a user of its own, per sandbox, in a jail</td></tr><tr><td>its proxy</td><td>one per sandbox, no privileges, a memory limit of its own</td></tr><tr><td>its capability front</td><td>one per sandbox, a user of its own, holds nothing</td></tr><tr><td>the gateway</td><td>its own user; refuses to start as root</td></tr><tr><td>the broker</td><td>its own user; holds no upstream credential and dials nothing on the network</td></tr><tr><td>the runner</td><td>root, because the jailer needs it, bounded by its systemd unit</td></tr></tbody></table></div>
+<h2 id="who-believes-whom">Who believes whom</h2>
+<p>Every hop checks the one before it by something the kernel reports, not by something in the message.</p>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>who</th><th>believes</th><th>because</th></tr></thead><tbody><tr><td>The broker, of your tooling</td><td>Which agent it is, and nothing else</td><td>Each agent has a Unix socket of its own, and only the configured user may connect to it.</td></tr><tr><td>The runner, of the broker</td><td>What to start, stop and allow</td><td>The runner's socket admits the broker's user alone.</td></tr><tr><td>The gateway, of a call from a sandbox</td><td>Nothing but the user it came from</td><td>The runner gave each sandbox's front a user of its own and registered it with the gateway before the front started. A stranger's connection is closed unread.</td></tr><tr><td>A tool, of the gateway</td><td>The headers that say which sandbox is calling</td><td>The tool's socket admits the gateway's user alone, and a sandbox's own copies of those headers never get that far.</td></tr><tr><td>An API, of the gateway</td><td>The credential</td><td>Only the gateway holds it. A caller's own <code>Authorization</code> is never passed on.</td></tr><tr><td>Anything, of the guest</td><td>Nothing</td><td>It asks, and is answered or refused.</td></tr></tbody></table></div>
+<h2 id="if-something-is-taken">If something is taken</h2>
+<p>A useful way to read a design is to ask what each part's compromise would cost.</p>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>suppose an attacker controls</th><th>then they hold</th></tr></thead><tbody><tr><td><strong>The code in a sandbox</strong><br>the expected case</td><td>That sandbox's disk, the hostnames on its current profile, and its grants within their limits. Not the host, not another sandbox, not a credential.</td></tr><tr><td><strong>Your agent's tooling</strong><br>the client of the broker</td><td>That agent's sandboxes. It can choose among the profiles and grants the config names for that agent. It cannot write a new scope, raise a limit, reach another agent's sandboxes, or pass its group's budget.</td></tr><tr><td><strong>A tool behind a capability</strong></td><td>Whatever that tool holds itself, and the trust of the sandboxes that call it. Nothing of the gateway's.</td></tr><tr><td><strong>The gateway</strong></td><td>Every upstream credential: the GitHub App's key, and with it everything the App is installed on, at the App's own permissions. So where you install the App, and with what permissions, is the outer wall.</td></tr><tr><td><strong>The broker</strong></td><td>Every agent's sandboxes, and the say over which sandbox holds which grant. The gateway still holds each grant to the menu's ceilings. So put nothing on the menu that the host's own services could not be trusted to hand out.</td></tr><tr><td><strong>The runner</strong></td><td>The host. It is root.</td></tr></tbody></table></div>
+<h2 id="what-is-written-down-and-what-never-is">What is written down, and what never is</h2>
+<h3 id="the-private-audits">The private audits</h3>
+<p>The broker and the gateway each keep an audit in a database of their own, readable by root and that service's user. Rows are kept 30 days by default.</p>
+<p>The broker's holds what agents asked: creates, each command's arguments and how it ended, files moved, profile and grant changes, and each session's usage. The gateway's holds each capability call: who, which capability, the method and path, granted or refused and why, the status and the sizes.</p>
+<h3 id="the-logs">The logs</h3>
+<p>A sandbox's content does not go to the host's shared logs. Not a command's arguments, not a path, not a hostname it asked for, not a byte of output. Logs carry counts and closed words.</p>
+<p>Neither audit holds a command's output, a file's contents, or a capability call's query, headers or body. The broker has no model in it and reads no output except to stream it to the caller that asked.</p>
+<h2 id="how-it-was-tested">How it was tested</h2>
+<h3 id="from-a-real-guest">From a real guest</h3>
+<p>A proof script, <code>scripts/kvm_proof.sh</code> in the repository, boots real guests under Firecracker and drives everything through the real path: clone, fetch, push, refusals, revocation mid-stream, a gateway restart under a running guest. At its last recorded run, every one of the script's own checks passed; <a href="cap.html#what-was-proven">docs/cap.md, <em>What was proven</em></a> records the count. The project has had no outside security review.</p>
+<h3 id="the-push-reader-against-git">The push reader, against Git</h3>
+<p>The code that reads a push before it leaves the host is checked against real request bodies from Git, and every single-byte change of a valid push is compared with what a real <code>git receive-pack</code> makes of it.</p>
+<h3 id="refusals-cost-nothing-upstream">Refusals cost nothing upstream</h3>
+<p>Tests assert that every push the policy forbids costs the code host no connection and no token, and that no token, key or secret appears in any response, audit row, metric or log line.</p>
+<h3 id="reviewed-more-than-once">Reviewed, more than once</h3>
+<p>The capability work was reviewed adversarially before it merged and again after. What was done about the findings is in the dated amendments of the design records under <code>docs/proposals</code>; the reviews themselves are not published here.</p>
+<h3 id="decisions-are-on-record">Decisions are on record</h3>
+<p>Why it is built this way is written down as proposals and decision records in <a href="https://github.com/storkme/hostside/blob/main/docs/">docs/</a>, kept as they were on their day.</p>
+<h3 id="not-shown-by-a-test">Not shown by a test</h3>
+<p><strong>Anything against GitHub itself.</strong> Every upstream in a test is a stand-in, and nothing in CI talks to GitHub. It was run by hand once, on 4 December 2026, for one private scratch repository. That GitHub holds a token to its one repository is still its documented behaviour: the gateway refuses a call outside a grant before any token is used, so no run tries it.</p>
+<a id="gaps"></a>
+<h2 id="known-gaps">Known gaps</h2>
+<p>These are the places where the walls are not. The complete lists are in <a href="cap.html#known-weaknesses">docs/cap.md</a> and <a href="runner.html">docs/runner.md</a>.</p>
+<h3 id="by-design">By design</h3>
+<ul>
+<li><strong>Everything in a sandbox can spend its grants.</strong> The gateway tells sandboxes apart, not processes. Separate trust means separate sandboxes.</li>
+<li><strong>An allowed hostname, and any capability that carries free text, is a way out for data.</strong> A list and a limit bound it and record it. They do not close it.</li>
+<li><strong>The gateway is one place for every upstream credential.</strong> That is the price of no credential being anywhere else.</li>
+</ul>
+<h3 id="capabilities">Capabilities</h3>
+<ul>
+<li><strong>A push is code execution wherever CI runs on it.</strong> A push is judged by the refs it names, never by what the commits hold. No token can change a workflow's definition, but a workflow runs the repository's own files.</li>
+<li><strong>An API route's body is not read.</strong> A route is every operation its upstream serves at that method and path. One that posts a review can approve.</li>
+<li><strong>Whether a branch is new is the caller's claim.</strong> The gateway cannot see the remote ref; the code host checks the claim and refuses a false one.</li>
+<li><strong>What a token can really do is the code host's word.</strong> The gateway asks narrowly and refuses an answer that grants more than it asked. It cannot test the token.</li>
+<li><strong>The day's quota is the agent's, shared by its sandboxes.</strong> One of them can spend it for the others. The per-minute and in-flight counts start again when the gateway restarts.</li>
+</ul>
+<h3 id="operations">Operations</h3>
+<ul>
+<li><strong>No bandwidth limit.</strong> Bytes through the proxy are counted, not throttled.</li>
+<li><strong>One host.</strong> The runner is root on it, and a failure of the host is a failure of every sandbox on it.</li>
+<li><strong>Run against GitHub itself once, by hand</strong>, as above. No test repeats it.</li>
+</ul>
+<blockquote>
+<p><strong>Found something?</strong> How to report it is in <code>SECURITY.md</code> in the repository. Where a page of this site and a specification disagree, the specification is right and the difference is a finding.</p>
+</blockquote>
+<details>
+<summary>Compared with two other ways of keeping a key</summary>
+<p>A proxy that swaps a placeholder for the real token keeps the key safe. The code still has the token's full reach while it runs. hostside moves the decision as well as the key: the sandbox asks for one operation, and the host checks which one.</p>
+<div class="table-wrap" tabindex="0">
+<table>
+<thead><tr><th></th><th>Token in the sandbox</th><th>Token swapped in by a proxy</th><th>hostside</th></tr></thead>
+<tbody>
+      <tr><th scope="row">Where the key is</th><td>In the sandbox</td><td>On the host, in the proxy</td><td class="us">On the host, in the gateway</td></tr>
+      <tr><th scope="row">What hostile code can take</th><td>The key</td><td>Nothing</td><td class="us">Nothing</td></tr>
+      <tr><th scope="row">What it can do while it runs</th><td>Anything the key can</td><td>Anything the key can</td><td class="us">What you named: this repository, this branch prefix, this route, this many calls</td></tr>
+      <tr><th scope="row">What the sandbox must trust</th><td>Nothing extra</td><td>The proxy's root CA</td><td class="us">Nothing extra. TLS stays end to end</td></tr>
+      <tr><th scope="row">Unmodified <code>gh</code> and SDKs</th><td>Work</td><td>Work</td><td class="us lost">Don't. Git goes through a <code>cap::</code> remote. Other clients need a base URL you can point at the gateway</td></tr>
+      <tr><th scope="row">Data leaving by an allowed host or a free-text field</th><td>Possible</td><td>Possible</td><td class="us lost">Possible</td></tr>
+    </tbody>
+</table>
+</div>
+</details>
+<hr>
+<p>Specifications: <a href="cap.html">docs/cap.md</a> (the gateway), <a href="runner.html">docs/runner.md</a> (the runner, the jail, the proxy), <a href="engine.html">docs/engine.md</a> (the guest) and <a href="spec.html">SPEC.md</a> (the broker and its audit).</p>
+      <nav class="pager" aria-label="Adjacent pages">
+        <a class="prev" href="./runner.html"><span>Previous</span><strong>← The runner</strong></a>
+        <a class="next" href="./spec.html"><span>Next</span><strong>API specification →</strong></a>
+      </nav>
+      <footer class="doc-foot">
+        Source: <a href="https://github.com/storkme/hostside/blob/main/site/docs/src/security.md">site/docs/src/security.md</a>
+      </footer>
+    </article>
+  </main>
+  <aside class="toc" aria-label="On this page">
+<h2>On this page</h2>
+<ul>
+<li class="toc-2"><a href="#what-a-sandbox-cannot-do">What a sandbox cannot do</a></li>
+<li class="toc-2"><a href="#the-boundary">The boundary</a></li>
+<li class="toc-2"><a href="#who-believes-whom">Who believes whom</a></li>
+<li class="toc-2"><a href="#if-something-is-taken">If something is taken</a></li>
+<li class="toc-2"><a href="#what-is-written-down-and-what-never-is">What is written down, and what never is</a></li>
+<li class="toc-3"><a href="#the-private-audits">The private audits</a></li>
+<li class="toc-3"><a href="#the-logs">The logs</a></li>
+<li class="toc-2"><a href="#how-it-was-tested">How it was tested</a></li>
+<li class="toc-3"><a href="#from-a-real-guest">From a real guest</a></li>
+<li class="toc-3"><a href="#the-push-reader-against-git">The push reader, against Git</a></li>
+<li class="toc-3"><a href="#refusals-cost-nothing-upstream">Refusals cost nothing upstream</a></li>
+<li class="toc-3"><a href="#reviewed-more-than-once">Reviewed, more than once</a></li>
+<li class="toc-3"><a href="#decisions-are-on-record">Decisions are on record</a></li>
+<li class="toc-3"><a href="#not-shown-by-a-test">Not shown by a test</a></li>
+<li class="toc-2"><a href="#known-gaps">Known gaps</a></li>
+<li class="toc-3"><a href="#by-design">By design</a></li>
+<li class="toc-3"><a href="#capabilities">Capabilities</a></li>
+<li class="toc-3"><a href="#operations">Operations</a></li>
+</ul>
+</aside>
+</div>
+<script>
+(function () {
+  var btn = document.querySelector(".nav-toggle");
+  var nav = document.getElementById("site-nav");
+  if (btn && nav) {
+    btn.addEventListener("click", function () {
+      var open = nav.classList.toggle("open");
+      btn.setAttribute("aria-expanded", open ? "true" : "false");
+    });
+    document.addEventListener("keydown", function (e) {
+      if (e.key === "Escape" && nav.classList.contains("open")) {
+        nav.classList.remove("open");
+        btn.setAttribute("aria-expanded", "false");
+        btn.focus();
+      }
+    });
+  }
+  var tocLinks = [].slice.call(document.querySelectorAll(".toc a[href^='#']"));
+  if (!tocLinks.length) return;
+  var targets = tocLinks.map(function (a) {
+    return { link: a, el: document.getElementById(a.getAttribute("href").slice(1)) };
+  }).filter(function (t) { return t.el; });
+  if (!targets.length) return;
+  function mark(active) {
+    targets.forEach(function (t) {
+      var on = t === active;
+      t.link.classList.toggle("active", on);
+      if (on) t.link.setAttribute("aria-current", "location");
+      else t.link.removeAttribute("aria-current");
+    });
+  }
+  function pick() {
+    var top = 96;
+    var cur = targets[0];
+    for (var i = 0; i < targets.length; i++) {
+      if (targets[i].el.getBoundingClientRect().top <= top) cur = targets[i];
+      else break;
+    }
+    mark(cur);
+  }
+  var ticking = false;
+  addEventListener("scroll", function () {
+    if (ticking) return;
+    ticking = true;
+    requestAnimationFrame(function () { ticking = false; pick(); });
+  }, { passive: true });
+  pick();
+})();
+</script>
+</body>
+</html>

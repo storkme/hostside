@@ -568,13 +568,14 @@ CAP_URL = f"cap::github/{ORG}/{REPO}"
 # How git-remote-cap says a refusal: the gateway's Capability-Refusal word, in the guest's stderr.
 REFUSED = "refused by the capability gateway: "
 GUEST_GIT = "cd /work && export GIT_TERMINAL_PROMPT=0 && "
-PNPM_VERSION = "12.26.0"  # image/Dockerfile's PNPM_VERSION: the two are bumped together
+PNPM_VERSION = "12.25.1"  # image/Dockerfile's PNPM_VERSION: the two are bumped together
 # The three builds with a native part the image is meant to carry with no network, each as small
 # as it gets: a Node addon (binding.gyp and one .cpp, no dependency), which `npm install` and then
 # `pnpm install` build with the node-gyp each bundles, with no --nodedir and no npm_config_nodedir
 # (Node's headers are found in the image, not fetched); a Python C extension of one .c file,
 # compiled where `python3-config --includes` says Python.h is; and a C program that includes an
-# OpenSSL header, compiled and linked with what `pkg-config --cflags --libs openssl` answers. Each
+# OpenSSL header, compiled and linked with what `pkg-config --cflags --libs openssl` answers; a C
+# program that includes libpq-fe.h and calls PQlibVersion(), built with `pg_config`'s paths. Each
 # result is loaded and called. And cmake, which the row before only asks its version, configures
 # and builds a C project of one file, which runs. `key=value` lines, read by fields(); NATIVE_KEYS
 # names every key the script prints, so a script cut short says which ones it never reached.
@@ -610,13 +611,15 @@ gcc ssl.c $o -o ssl; echo ssl_cc_rc=$?; ./ssl; echo ssl_run_rc=$?; echo ssl_libc
 mkdir cm
 printf 'cmake_minimum_required(VERSION 3.16)\nproject(hello C)\nadd_executable(hello main.c)\n' > cm/CMakeLists.txt
 printf '#include <stdio.h>\nint main(void) { puts("built by cmake"); return 0; }\n' > cm/main.c
+printf '#include <libpq-fe.h>\nint main(void) { return PQlibVersion() < 100000; }\n' > pq.c
+cc pq.c -I"$(pg_config --includedir)" -L"$(pg_config --libdir)" -lpq -o pq; echo pq_cc_rc=$?; ./pq; echo pq_run_rc=$?; echo pq_libpq=$(ldd ./pq 2>/dev/null | grep -c libpq)
 cmake -S cm -B cm/b >cmake.log 2>&1; echo cmake_conf_rc=$?; cmake --build cm/b >>cmake.log 2>&1; echo cmake_build_rc=$?
 echo cmake_ran=$(cm/b/hello 2>&1 | head -1)
 echo secs=$SECONDS; cd /; rm -rf $d
 """
 NATIVE_KEYS = (
     "uid", "env_nodedir", "npm_rc", "npm_addon", "pnpm_rc", "pnpm_addon", "py_cc_rc", "py_ext", "pc_rc", "pc",
-    "ssl_cc_rc", "ssl_run_rc", "ssl_libcrypto", "cmake_conf_rc", "cmake_build_rc", "cmake_ran", "secs",
+    "ssl_cc_rc", "ssl_run_rc", "ssl_libcrypto", "pq_cc_rc", "pq_run_rc", "pq_libpq", "cmake_conf_rc", "cmake_build_rc", "cmake_ran", "secs",
 )
 # A JWT's first bytes (base64url of `{"alg":"RS256","typ":"JWT"}`), and Git's Basic credential's
 # (base64 of `x-access-token:`): what a search for a credential that leaked looks for, besides the
@@ -878,7 +881,8 @@ def smoke_credential_kinds(cap_sock_path, control_sock_path, mock, gw_log, gw_me
             "guest at deny-all: as the sandbox user, with no --nodedir and no npm_config_nodedir, `npm install` and then `pnpm install` each build "
             "a native Node addon with its own node-gyp and `require()` loads and calls it; a Python C extension compiled against Python.h "
             "(`python3-config --includes`) is imported and called; a C program including an OpenSSL header compiles, links by "
-            "`pkg-config --cflags --libs openssl` and runs; `cmake` configures and builds a C project of one file and it runs",
+            "`pkg-config --cflags --libs openssl` and runs; a C program including libpq-fe.h compiles and links with "
+            "`pg_config --includedir`, `--libdir` and `-lpq`, and calls PQlibVersion(); `cmake` configures and builds a C project of one file and it runs",
             sb.get("profile") == "deny-all"
             and code == 0
             and got.get("uid") == "1000"
@@ -895,6 +899,9 @@ def smoke_credential_kinds(cap_sock_path, control_sock_path, mock, gw_log, gw_me
             and got.get("ssl_cc_rc") == "0"
             and got.get("ssl_run_rc") == "0"
             and got.get("ssl_libcrypto") == "1"
+            and got.get("pq_cc_rc") == "0"
+            and got.get("pq_run_rc") == "0"
+            and got.get("pq_libpq") == "1"
             and got.get("cmake_conf_rc") == "0"
             and got.get("cmake_build_rc") == "0"
             and got.get("cmake_ran") == "built by cmake"
@@ -941,7 +948,7 @@ def smoke_credential_kinds(cap_sock_path, control_sock_path, mock, gw_log, gw_me
             and "response 403" in err
             and head_lines[0] == "HTTP/1.1 403 Forbidden"
             and sorted(l.lower() for l in head_lines[1:]) == sorted(["content-type: text/plain", f"content-length: {len(body.encode())}", "connection: close"])
-            and body == "sandbox: the sandbox's network profile does not allow this connection now; if the profile is deny-all or its window has closed, whoever runs the sandbox can open one for it\n"
+            and body == "sandbox: the sandbox's network profile does not allow this connection: the host or port is not on its list, the name or address is one no profile reaches, or the profile is deny-all or its window has closed; whoever runs the sandbox can change the profile\n"
             and "example" not in raw,
             f"profile={sb.get('profile')!r} exit={code} got={ {k: v for k, v in got.items() if k != 'raw'} } raw={raw!r} err={err!r}",
         )

@@ -6,7 +6,7 @@
 # pip, and the guest agent, PID 1 of the guest. Nothing here is a credential,
 # and no proxy is set: the agent gives each command its own environment.
 #
-# Pinned: Rust 1.94.0 through rustup 1.29.0; Node 24.22.3; pnpm 12.26.0. Each
+# Pinned: Rust 1.100.1 through rustup 1.29.0; Node 24.22.3; pnpm 12.25.1 (published 2026-11-29). Each
 # is bumped in one place below. Not pinned: the base image (a tag, not a
 # digest) and the apt packages, which are whatever the archive serves on the
 # day of the build.
@@ -33,11 +33,13 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 # and cmake are what a build with a native part asks for next (node-gyp, a
 # Python package built from source, a Rust -sys crate), and a guest usually
 # has no network to add them by apt. For the same reason python3-dev
-# (Python.h, which a Python C extension includes) and one -dev library,
+# (Python.h, which a Python C extension includes) and two -dev libraries:
 # libssl-dev, the one such builds most often link (openssl-sys; Python
-# packages over OpenSSL): python3-dev brings libexpat1-dev and zlib1g-dev
-# with it, and they are the only other two. Any other -dev library a guest
-# installs itself, by apt, on its overlay, with a profile that reaches the
+# packages over OpenSSL), and libpq-dev (pg_config and libpq-fe.h, so
+# psycopg2 builds from source). python3-dev brings libexpat1-dev and
+# zlib1g-dev with it, and libpq-dev brings its own dependencies (Kerberos,
+# LDAP, SASL). Any other -dev library a guest installs itself, by apt, on its
+# overlay, with a profile that reaches the
 # archive. xz-utils unpacks Node's tarball. less is the pager git and others
 # reach for; bc and time (/usr/bin/time, not the shell's word) are what
 # scripts expect to find; jq and ripgrep (`rg`) are what an agent reaches
@@ -45,13 +47,13 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 # used, not only named: each says its version, make builds a C++ program
 # with g++ and it runs, cmake configures and builds a C project of one file
 # and it runs, jq reads a JSON value and rg finds a line in a file; Python.h
-# is where python3-config says the headers are, and pkg-config answers for
-# openssl.
+# is where python3-config says the headers are, pkg-config answers for
+# openssl, and pg_config answers.
 RUN set -eu; \
     export DEBIAN_FRONTEND=noninteractive; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
-        bc ca-certificates cmake curl e2fsprogs g++ gcc git jq less libc6-dev libssl-dev make pkg-config python3 \
+        bc ca-certificates cmake curl e2fsprogs g++ gcc git jq less libc6-dev libpq-dev libssl-dev make pkg-config python3 \
         python3-dev python3-pip python3-venv ripgrep sudo time xz-utils; \
     apt-get clean; \
     rm -rf /var/lib/apt/lists/*; \
@@ -71,7 +73,8 @@ RUN set -eu; \
     rm -rf "$d"; \
     inc=$(python3-config --includes); echo "python3-config: $inc"; inc=${inc%% *}; test -f "${inc#-I}/Python.h"; \
     echo "openssl $(pkg-config --modversion openssl): $(pkg-config --cflags --libs openssl)"; \
-    pkg-config --libs openssl | grep -q -- '-lssl.*-lcrypto'
+    pkg-config --libs openssl | grep -q -- '-lssl.*-lcrypto'; \
+    echo "$(pg_config --version)"; test -f "$(pg_config --includedir)/libpq-fe.h"
 
 # apt in a guest reaches the network only through the agent's loopback
 # bridge, which speaks HTTP CONNECT and SOCKS5 and answers anything else
@@ -94,7 +97,7 @@ RUN set -eu; \
 
 # Rust, by rustup, in the layout of the official rust image, world-readable
 # so every user shares one toolchain. Pinned twice: rustup 1.29.0 and
-# toolchain 1.94.0, the minimal profile (rustc, rust-std, cargo) with two
+# toolchain 1.100.1 (released 2026-11-27, nine days before the pin), the minimal profile (rustc, rust-std, cargo) with two
 # components more, rustfmt and clippy: a guest usually has no network, so it
 # cannot add them itself, and `cargo fmt` and `cargo clippy` are what a
 # project's own checks run. The installer is the release's own binary from
@@ -108,7 +111,7 @@ RUN set -eu; \
 # is of rustc's own build: the commit and the date in its version are
 # rustc's, so there is no second number to bump. --no-modify-path: PATH is
 # set above, once, for every user.
-ARG RUST_VERSION=1.94.0
+ARG RUST_VERSION=1.100.1
 ARG RUSTUP_VERSION=1.29.0
 ARG RUSTUP_SHA256=4acc9acc76d5079515b46346a485974457b5a79893cfb01112423c89aeb5aa10
 RUN set -eu; \
@@ -174,9 +177,9 @@ RUN set -eu; \
 # and they are linked into /usr/local/bin. cmp, for each of the four: what
 # PATH finds is the checked executable, not the wrapper's placeholder, which
 # would look for one to download. Bump the version and the two sums together.
-ARG PNPM_VERSION=12.26.0
-ARG PNPM_SHA256=4eff4ee4b144497f0df99d822e7aa0d3a546fd5880bad155a87365bc7617ed64
-ARG PNPM_EXE_SHA256=672f6842cc67f2141b1d452f456d8dcb262d091e4671afaa3c612667806e54ce
+ARG PNPM_VERSION=12.25.1
+ARG PNPM_SHA256=afbe1c8fc39c80df66d6ae92fb7454ef4849b51396dbdc0d21fd9c09680d6369
+ARG PNPM_EXE_SHA256=d87a4f26827e8fb8e7f3f32ce67817980b0881ae716ccc94820e65ed7c46669b
 RUN set -eu; \
     registry="https://registry.npmjs.org"; \
     dir=/usr/local/lib/node_modules/pnpm; \
@@ -324,3 +327,4 @@ RUN set -eu; \
 COPY --chmod=0755 sb-agent /usr/local/bin/sb-agent
 COPY --chmod=0755 git-remote-cap /usr/local/bin/git-remote-cap
 COPY --chmod=0755 sb-cap-relay /usr/local/bin/sb-cap-relay
+COPY --chmod=0755 hostside-pty /usr/local/bin/hostside-pty

@@ -7,6 +7,20 @@
 //!
 //! Every table refuses a key it does not know, so a misspelt limit is an
 //! error and not a limit that is silently off.
+//!
+//! A ceiling need not be written whole: each key left out takes its
+//! capability's **kind's default** ([`CapKind::default_ceiling`]; the owner's
+//! decision of 2026-12-06), so a capability with no `ceiling` holds its
+//! kind's, and a partial one the rest of it. A default is a security limit,
+//! never "unlimited"; an operator may lower or raise any key, one at a time,
+//! and `--check-config` prints, per capability, the ceiling in force and the
+//! keys that took the default.
+//!
+//! One ceiling keeps the meaning it had before that decision
+//! ([`CeilingSpec::resolve`]): one that gives the four keys that were required
+//! then (`per_day`, `concurrent`, `body_max_bytes`, `response_max_bytes`) and
+//! leaves `per_minute` out has no minute's limit, as it had none. Any other
+//! that leaves `per_minute` out takes the kind's number.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -55,9 +69,14 @@ pub struct Config {
     pub upstreams: BTreeMap<String, Upstream>,
     #[serde(default)]
     pub capabilities: BTreeMap<String, Capability>,
-    /// Callers on the host: a socket each, the peer's uid checked.
+    /// Callers on the host: a socket each, the peer's uid checked. `[agents.<name>]`
+    /// until 2026-12-06, a name still read ([`Config::load`]).
     #[serde(default)]
-    pub agents: BTreeMap<String, AgentCfg>,
+    pub host_callers: BTreeMap<String, AgentCfg>,
+    /// What a valid config still wants an operator to see: one line per old key it
+    /// used, as `--check-config` prints it and the start logs it.
+    #[serde(skip)]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -198,7 +217,9 @@ pub enum Capability {
         /// Or these keys alone.
         #[serde(default)]
         allow_query_keys: Vec<String>,
-        ceiling: Ceiling,
+        /// Left out whole, or key by key: the kind's default fills it in.
+        #[serde(default)]
+        ceiling: CeilingSpec,
     },
     /// One operation of an HTTP API: a path template, with the gateway's
     /// credential attached and the caller's never.
@@ -253,7 +274,8 @@ pub enum Capability {
         /// and those whose value is one of a few strings.
         #[serde(default)]
         body_values: BTreeMap<String, Vec<String>>,
-        ceiling: Ceiling,
+        #[serde(default)]
+        ceiling: CeilingSpec,
     },
     /// `git push` to a repository, each ref judged before a byte is sent on (`H-18`).
     GitPush {
@@ -279,7 +301,8 @@ pub enum Capability {
         /// Never written, whatever else allows them.
         #[serde(default = "main_and_master")]
         protected_refs: Vec<String>,
-        ceiling: Ceiling,
+        #[serde(default)]
+        ceiling: CeilingSpec,
     },
     /// `git fetch` and `git clone` from a repository.
     GitFetch {
@@ -289,8 +312,157 @@ pub enum Capability {
         permissions: BTreeMap<String, String>,
         #[serde(default)]
         repos: Option<Vec<String>>,
-        ceiling: Ceiling,
+        #[serde(default)]
+        ceiling: CeilingSpec,
     },
+}
+
+/// The kinds a capability comes in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapKind {
+    Backend,
+    HttpRoute,
+    GitPush,
+    GitFetch,
+}
+
+impl CapKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            CapKind::Backend => "backend",
+            CapKind::HttpRoute => "http_route",
+            CapKind::GitPush => "git_push",
+            CapKind::GitFetch => "git_fetch",
+        }
+    }
+
+    /// The ceiling a capability of this kind holds for every key its `ceiling` leaves
+    /// out: the owner's choice of 2026-12-06, strict rates and sizes a tool can work with,
+    /// and the table docs/cap.md prints (*Each kind's default ceiling*): change both. A
+    /// ceiling is a security limit: no key is unlimited by default, and `per_minute` is a
+    /// number for every kind. An operator may lower or raise any key, one at a time.
+    pub fn default_ceiling(self) -> Ceiling {
+        match self {
+            CapKind::Backend => Ceiling { per_day: 200, per_minute: Some(10), concurrent: 2, body_max_bytes: 64 << 10, response_max_bytes: 1 << 20 },
+            CapKind::HttpRoute => Ceiling { per_day: 50, per_minute: Some(5), concurrent: 2, body_max_bytes: 64 << 10, response_max_bytes: 1 << 20 },
+            CapKind::GitPush => Ceiling { per_day: 100, per_minute: Some(10), concurrent: 2, body_max_bytes: 16 << 20, response_max_bytes: 1 << 20 },
+            CapKind::GitFetch => Ceiling { per_day: 200, per_minute: Some(20), concurrent: 4, body_max_bytes: 2 << 20, response_max_bytes: 256 << 20 },
+        }
+    }
+}
+
+/// A capability's `ceiling` as the menu gives it. The whole table may be left out, and
+/// so may any key: each takes its kind's default ([`CapKind::default_ceiling`]), so a
+/// capability with no `ceiling` holds its kind's, and `ceiling = { per_day = 50 }` holds
+/// 50 a day and the default of the rest (the owner's decision of 2026-12-06).
+///
+/// One ceiling means what it meant before that decision ([`Self::resolve`]): the four
+/// keys that were required then, `per_day`, `concurrent`, `body_max_bytes` and
+/// `response_max_bytes`, given and `per_minute` left out, is a ceiling with no minute's
+/// limit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CeilingSpec {
+    #[serde(default)]
+    pub per_day: Option<u64>,
+    /// Left out: none in a ceiling written whole as before 2026-12-06
+    /// ([`Self::whole_as_before`]), the kind's number in any other.
+    #[serde(default)]
+    pub per_minute: Option<u64>,
+    #[serde(default)]
+    pub concurrent: Option<u32>,
+    /// For a `git_push`, the most a push may be, pack and all: `pack_max_bytes` is the same key.
+    #[serde(alias = "pack_max_bytes", default)]
+    pub body_max_bytes: Option<u64>,
+    #[serde(default)]
+    pub response_max_bytes: Option<u64>,
+}
+
+impl CeilingSpec {
+    /// Whether the ceiling gives the four keys that were required before 2026-12-06
+    /// (`per_day`, `concurrent`, the body or pack key, `response_max_bytes`): one
+    /// written whole under the old rule, whatever it says of `per_minute`.
+    pub fn whole_as_before(&self) -> bool {
+        self.per_day.is_some() && self.concurrent.is_some() && self.body_max_bytes.is_some() && self.response_max_bytes.is_some()
+    }
+
+    /// The ceiling in force for a capability of `kind`: each key as given, and the
+    /// kind's default for the rest. One exception, so that a config written before
+    /// 2026-12-06 keeps its meaning: a ceiling that gives the four keys required then
+    /// and leaves `per_minute` out has no minute's limit, as it had none.
+    pub fn resolve(&self, kind: CapKind) -> Ceiling {
+        let d = kind.default_ceiling();
+        let per_minute = match self.per_minute {
+            Some(m) => Some(m),
+            None if self.whole_as_before() => None,
+            None => d.per_minute,
+        };
+        Ceiling {
+            per_day: self.per_day.unwrap_or(d.per_day),
+            per_minute,
+            concurrent: self.concurrent.unwrap_or(d.concurrent),
+            body_max_bytes: self.body_max_bytes.unwrap_or(d.body_max_bytes),
+            response_max_bytes: self.response_max_bytes.unwrap_or(d.response_max_bytes),
+        }
+    }
+
+    /// The keys that were left out and took the kind's default, in the order a ceiling
+    /// is written. A push's `body_max_bytes` is named as its menus name it there. A
+    /// `per_minute` left out of a ceiling written whole as before 2026-12-06 takes nothing
+    /// ([`Self::resolve`]), so it is not here.
+    pub fn defaulted(&self, kind: CapKind) -> Vec<&'static str> {
+        let mut keys = Vec::new();
+        if self.per_day.is_none() {
+            keys.push("per_day");
+        }
+        if self.per_minute.is_none() && !self.whole_as_before() {
+            keys.push("per_minute");
+        }
+        if self.concurrent.is_none() {
+            keys.push("concurrent");
+        }
+        if self.body_max_bytes.is_none() {
+            keys.push(if kind == CapKind::GitPush { "pack_max_bytes" } else { "body_max_bytes" });
+        }
+        if self.response_max_bytes.is_none() {
+            keys.push("response_max_bytes");
+        }
+        keys
+    }
+
+    /// `--check-config`'s line for one capability (`at` is `capabilities.<name>`): the
+    /// ceiling in force, and which of its keys came from the kind's default. A `per_minute`
+    /// of `none` is one left out of a ceiling written whole as before 2026-12-06.
+    pub fn report(&self, at: &str, kind: CapKind) -> String {
+        let c = self.resolve(kind);
+        let body = if kind == CapKind::GitPush { "pack_max_bytes" } else { "body_max_bytes" };
+        let minute = c.per_minute.map_or_else(|| "none".to_string(), |m| m.to_string());
+        let from = self.defaulted(kind);
+        let from = if from.is_empty() { "none".to_string() } else { from.join(", ") };
+        format!(
+            "{at}: ceiling in force: per_day = {}, per_minute = {minute}, concurrent = {}, {body} = {}, response_max_bytes = {}; from the {} default: {from}",
+            c.per_day,
+            c.concurrent,
+            c.body_max_bytes,
+            c.response_max_bytes,
+            kind.name()
+        )
+    }
+}
+
+impl From<Ceiling> for CeilingSpec {
+    /// A ceiling written whole: nothing of it is a default. A `per_minute` of `None` is
+    /// one left out of a ceiling that gives the four keys required before 2026-12-06, and
+    /// stays none: for any `c` and `kind`, `CeilingSpec::from(c).resolve(kind)` is `c`.
+    fn from(c: Ceiling) -> Self {
+        CeilingSpec {
+            per_day: Some(c.per_day),
+            per_minute: c.per_minute,
+            concurrent: Some(c.concurrent),
+            body_max_bytes: Some(c.body_max_bytes),
+            response_max_bytes: Some(c.response_max_bytes),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -334,6 +506,8 @@ pub struct Effective {
     pub response_max_bytes: u64,
 }
 
+/// A caller on the host, as `[host_callers.<name>]` gives it (named `[agents.<name>]`
+/// until 2026-12-06).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentCfg {
@@ -342,6 +516,7 @@ pub struct AgentCfg {
     pub grants: BTreeMap<String, Value>,
 }
 
+/// A host caller's listener: a socket, and the uid its peers must have.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentListen {
@@ -558,19 +733,33 @@ fn never_forwarded(h: &str) -> bool {
 pub(crate) const REROUTING: [&str; 7] = ["x-original-url", "x-rewrite-url", "x-override-url", "x-original-host", "x-host", "x-forwarded", "via"];
 
 impl Capability {
-    pub fn kind(&self) -> &'static str {
+    pub fn kind(&self) -> CapKind {
         match self {
-            Capability::Backend { .. } => "backend",
-            Capability::HttpRoute { .. } => "http_route",
-            Capability::GitPush { .. } => "git_push",
-            Capability::GitFetch { .. } => "git_fetch",
+            Capability::Backend { .. } => CapKind::Backend,
+            Capability::HttpRoute { .. } => CapKind::HttpRoute,
+            Capability::GitPush { .. } => CapKind::GitPush,
+            Capability::GitFetch { .. } => CapKind::GitFetch,
         }
     }
 
-    pub fn ceiling(&self) -> &Ceiling {
+    /// The ceiling as the menu gave it, key by key.
+    pub fn ceiling_spec(&self) -> &CeilingSpec {
         match self {
-            Capability::Backend { ceiling, .. } | Capability::HttpRoute { ceiling, .. } | Capability::GitPush { ceiling, .. } | Capability::GitFetch { ceiling, .. } => ceiling,
+            Capability::Backend { ceiling, .. }
+            | Capability::HttpRoute { ceiling, .. }
+            | Capability::GitPush { ceiling, .. }
+            | Capability::GitFetch { ceiling, .. } => ceiling,
         }
+    }
+
+    /// The ceiling in force: each key as given, and the kind's default for the rest.
+    pub fn ceiling(&self) -> Ceiling {
+        self.ceiling_spec().resolve(self.kind())
+    }
+
+    /// `--check-config`'s line for this capability's ceiling.
+    pub fn ceiling_report(&self, at: &str) -> String {
+        self.ceiling_spec().report(at, self.kind())
     }
 
     pub fn upstream(&self) -> &str {
@@ -698,15 +887,32 @@ impl Config {
                 merge_fragment(&mut root, part, &file).map_err(one)?;
             }
         }
-        let cfg: Config = toml::Value::Table(root).try_into().map_err(|e| one(format!("{}: {e}", path.display())))?;
+        Self::from_table(root, path)
+    }
+
+    pub fn parse(text: &str) -> Result<Config, Vec<String>> {
+        let root: toml::Table = text.parse().map_err(|e| vec![format!("{e}")])?;
+        Self::from_table(root, Path::new(""))
+    }
+
+    /// The tables of a config read whole: the old names taken first, then the struct,
+    /// then the rules. `file` names the config in what is said of it (nothing, for one
+    /// read from text).
+    fn from_table(mut root: toml::Table, file: &Path) -> Result<Config, Vec<String>> {
+        let at = |e: String| if file.as_os_str().is_empty() { e } else { format!("{}: {e}", file.display()) };
+        let mut warnings = Vec::new();
+        old_names(&mut root, &mut warnings).map_err(|e| vec![at(e)])?;
+        let warnings = warnings.into_iter().map(at).collect();
+        let mut cfg: Config = toml::Value::Table(root).try_into().map_err(|e| vec![at(e.to_string())])?;
+        cfg.warnings = warnings;
         cfg.check()?;
         Ok(cfg)
     }
 
-    pub fn parse(text: &str) -> Result<Config, Vec<String>> {
-        let cfg: Config = toml::from_str(text).map_err(|e| vec![e.to_string()])?;
-        cfg.check()?;
-        Ok(cfg)
+    /// One line per capability for `--check-config`: the ceiling in force, and which of
+    /// its keys came from the kind's default.
+    pub fn ceiling_report(&self) -> Vec<String> {
+        self.capabilities.iter().map(|(name, cap)| cap.ceiling_report(&format!("capabilities.{name:?}"))).collect()
     }
 
     /// Every rule at once, so one run of `--check-config` shows them all.
@@ -731,8 +937,8 @@ impl Config {
             ("listen.front_sock".into(), &self.listen.front_sock),
             ("listen.register_sock".into(), &self.listen.register_sock),
         ];
-        for (name, a) in &self.agents {
-            listeners.push((format!("agents.{name}.listen.path"), &a.listen.path));
+        for (name, a) in &self.host_callers {
+            listeners.push((format!("host_callers.{name}.listen.path"), &a.listen.path));
         }
         for (what, p) in &listeners {
             if !p.is_absolute() {
@@ -881,7 +1087,6 @@ impl Config {
                     body_keys,
                     no_mentions,
                     body_values,
-                    ceiling,
                     ..
                 } => {
                     check_methods(&mut bad, &at, methods);
@@ -959,8 +1164,10 @@ impl Config {
                                 // and once more with a fresh one after a 401 to an older one,
                                 // `plan::send`), against a quota every agent of the
                                 // installation shares. Without a minute's limit a day's count could
-                                // be spent on it in one burst.
-                                if ceiling.per_minute.is_none() {
+                                // be spent on it in one burst. It is judged on the ceiling in force
+                                // (`c`): given, or the kind's default, it has one, but for a
+                                // ceiling written whole as before 2026-12-06, without `per_minute`.
+                                if c.per_minute.is_none() {
                                     bad.push(format!("{at}.ceiling.per_minute: required with github_pull_placeholder: each call may cost GitHub up to eight requests, and a day's count must not be spendable in one burst"));
                                 }
                             }
@@ -1032,25 +1239,25 @@ impl Config {
             }
         }
         let mut uids: BTreeMap<u32, &str> = BTreeMap::new();
-        for (name, a) in &self.agents {
+        for (name, a) in &self.host_callers {
             if !valid_plain_name(name) {
-                bad.push(format!("agents.{name}: a name is ^[a-z0-9][a-z0-9_-]{{0,63}}$"));
+                bad.push(format!("host_callers.{name}: a name is ^[a-z0-9][a-z0-9_-]{{0,63}}$"));
             }
             match a.listen.uid.resolve() {
-                Err(e) => bad.push(format!("agents.{name}.listen.uid: {e}")),
-                Ok(0) => bad.push(format!("agents.{name}.listen.uid: not root")),
+                Err(e) => bad.push(format!("host_callers.{name}.listen.uid: {e}")),
+                Ok(0) => bad.push(format!("host_callers.{name}.listen.uid: not root")),
                 Ok(uid) => {
                     if let Some(other) = uids.insert(uid, name) {
-                        bad.push(format!("agents.{name}.listen.uid: agent {other} has it"));
+                        bad.push(format!("host_callers.{name}.listen.uid: host caller {other} has it"));
                     }
                 }
             }
             for (cap, grant) in &a.grants {
                 match self.capabilities.get(cap) {
-                    None => bad.push(format!("agents.{name}.grants.{cap:?}: not on the menu")),
+                    None => bad.push(format!("host_callers.{name}.grants.{cap:?}: not on the menu")),
                     Some(c) => {
                         if let Err(e) = c.judge(grant) {
-                            bad.push(format!("agents.{name}.grants.{cap:?}: {e}"));
+                            bad.push(format!("host_callers.{name}.grants.{cap:?}: {e}"));
                         }
                     }
                 }
@@ -1189,6 +1396,21 @@ fn check_repos(bad: &mut Vec<String>, at: &str, repos: &Option<Vec<String>>, ins
                     bad.push(format!("{at}.repos: the upstream has no installation for {owner:?}"));
                 }
             }
+        }
+    }
+}
+
+/// The old name of a key, still read (the owner's decision of 2026-12-06: `[agents.<name>]`
+/// is now `[host_callers.<name>]`). A config that gives the old name alone is taken as
+/// the new, with a warning; one that gives both is refused, naming both.
+fn old_names(root: &mut toml::Table, warnings: &mut Vec<String>) -> Result<(), String> {
+    match (root.remove("agents"), root.contains_key("host_callers")) {
+        (None, _) => Ok(()),
+        (Some(_), true) => Err("the config gives `agents` and `host_callers`: `agents` is now `host_callers`, so give `host_callers` alone".into()),
+        (Some(old), false) => {
+            root.insert("host_callers".into(), old);
+            warnings.push("`agents` is now `host_callers`; the old name is accepted for now".into());
+            Ok(())
         }
     }
 }
@@ -1470,7 +1692,7 @@ ceiling = { per_day = 10, concurrent = 1, body_max_bytes = 65536, response_max_b
     fn the_kinds_that_carry_a_credential_parse() {
         let cfg = Config::parse(&format!("{BASE}\n{APP}")).unwrap();
         let push = &cfg.capabilities["git.push"];
-        assert_eq!(push.kind(), "git_push");
+        assert_eq!(push.kind().name(), "git_push");
         assert_eq!(push.ceiling().body_max_bytes, 1 << 20, "pack_max_bytes is body_max_bytes by a push's name");
         let policy = push.push_policy().unwrap();
         assert_eq!(policy.protected_refs, vec!["refs/heads/main", "refs/heads/master"], "protected unless the menu says otherwise");
@@ -1666,8 +1888,22 @@ ceiling = { per_day = 10, concurrent = 1, body_max_bytes = 65536, response_max_b
         // The token that asks must be able to read a pull request, at either level.
         assert!(own_problems("permissions = { pull_requests = \"write\" }", "permissions = { issues = \"write\" }").contains("needs pull_requests"));
         assert_eq!(own_problems("permissions = { pull_requests = \"write\" }", "permissions = { pull_requests = \"read\" }"), "");
-        // A call that asks GitHub a question is held to a minute's rate.
-        assert!(own_problems("per_minute = 5, ", "").contains("ceiling.per_minute: required with github_pull_placeholder"));
+        // A call that asks GitHub a question is held to a minute's rate: the ceiling in force must
+        // have a per_minute, as it always had to. Given, it is taken; left out of a ceiling that
+        // leaves another key out too (or of none at all), it is the kind's default; left out of a
+        // ceiling written whole as before 2026-12-06, the four keys once required alone, it is
+        // none, and the route is refused, as it was then.
+        const OWN_CEILING: &str = "ceiling = { per_day = 10, per_minute = 5, concurrent = 1, body_max_bytes = 65536, response_max_bytes = 65536 }";
+        let own_with = |ceiling: &str| problems_in(OWN, OWN_CEILING, ceiling);
+        assert_eq!(own_with(OWN_CEILING), "");
+        assert_eq!(own_with("ceiling = { per_day = 3 }"), "");
+        assert_eq!(own_with(""), "");
+        let bare = Config::parse(&format!("{BASE}\n{APP}\n{}", OWN.replacen(OWN_CEILING, "", 1))).unwrap();
+        assert_eq!(bare.capabilities["github.pr.comment"].ceiling().per_minute, CapKind::HttpRoute.default_ceiling().per_minute);
+        assert_eq!(bare.capabilities["github.pr.comment"].ceiling().per_minute, Some(5));
+        let p = own_with("ceiling = { per_day = 10, concurrent = 1, body_max_bytes = 65536, response_max_bytes = 65536 }");
+        assert!(p.contains("ceiling.per_minute: required with github_pull_placeholder"), "{p}");
+        assert!(own_problems("per_minute = 5", "per_minute = 0").contains("ceiling.per_minute: at least 1"));
         // One that asks none is not: there is no number yet.
         assert_eq!(open_problems("methods", "methods"), "");
 
@@ -1779,5 +2015,304 @@ ceiling = { per_day = 10, concurrent = 1, body_max_bytes = 65536, response_max_b
         assert_eq!(pr.judge(&json!({})), Err(GrantError::BadScope), "and so does a route that names one");
         assert_eq!(pr.judge(&json!({"scope": {"repos": ["example-org/one"], "ownr": ["x"]}})), Err(GrantError::BadScope), "a key the gateway would not enforce is refused");
         assert!(cfg.capabilities["notes.read"].judge(&json!({"scope": {"anything": 1}})).is_ok(), "a backend's scope is its tool's to read");
+    }
+
+    /// A `backend` and an `http_route` with no ceiling at all.
+    const BARE: &str = r#"
+[upstreams.api]
+kind = "http"
+base = "https://api.example.org"
+[capabilities."tool.call"]
+kind = "backend"
+upstream = "notes"
+methods = ["POST"]
+allow_prefixes = ["/"]
+[capabilities."api.read"]
+kind = "http_route"
+upstream = "api"
+methods = ["GET"]
+path_template = "/items"
+"#;
+
+    /// APP's `git_push` ceiling, as APP gives it.
+    const PUSH_CEILING: &str = "ceiling = { per_day = 10, concurrent = 1, pack_max_bytes = 1048576, response_max_bytes = 65536 }";
+
+    /// APP, with `given` in the `git_push`'s ceiling in place of what APP gives.
+    fn push_with(given: &str) -> String {
+        APP.replacen(PUSH_CEILING, &format!("ceiling = {{ {given} }}"), 1)
+    }
+
+    /// APP's two git kinds, without their ceilings.
+    fn bare_git() -> String {
+        APP.replacen(PUSH_CEILING, "", 1).replacen("ceiling = { per_day = 10, concurrent = 1, body_max_bytes = 65536, response_max_bytes = 1048576 }", "", 1)
+    }
+
+    /// The owner's table (docs/cap.md, *Each kind's default ceiling*; the decision of
+    /// 2026-12-06): a kind, and its five numbers as a ceiling is written.
+    const DEFAULTS: [(CapKind, u64, u64, u32, u64, u64); 4] = [
+        (CapKind::Backend, 200, 10, 2, 65536, 1048576),
+        (CapKind::HttpRoute, 50, 5, 2, 65536, 1048576),
+        (CapKind::GitPush, 100, 10, 2, 16777216, 1048576),
+        (CapKind::GitFetch, 200, 20, 4, 2097152, 268435456),
+    ];
+
+    #[test]
+    fn each_kinds_default_ceiling_is_the_owners_table_and_none_of_it_is_unlimited() {
+        // The owner chose these: strict rates and sizes a tool can work with. Nothing here is
+        // read from the example menu.
+        for (kind, per_day, per_minute, concurrent, body, response) in DEFAULTS {
+            let c = kind.default_ceiling();
+            assert_eq!((c.per_day, c.per_minute, c.concurrent, c.body_max_bytes, c.response_max_bytes), (per_day, Some(per_minute), concurrent, body, response), "{}", kind.name());
+            assert!(
+                c.per_day >= 1 && c.per_minute.is_some_and(|m| m >= 1) && c.concurrent >= 1 && (1..=BODY_CEILING).contains(&c.body_max_bytes) && (1..=RESPONSE_CEILING).contains(&c.response_max_bytes),
+                "{}: a default is a ceiling the rules take",
+                kind.name()
+            );
+        }
+        assert_eq!((CapKind::Backend.name(), CapKind::HttpRoute.name(), CapKind::GitPush.name(), CapKind::GitFetch.name()), ("backend", "http_route", "git_push", "git_fetch"));
+    }
+
+    /// `c` with `key` (as a ceiling is written it; a push's name for its body) at the
+    /// kind's default.
+    fn at_default(c: Ceiling, kind: CapKind, key: &str) -> Ceiling {
+        let d = kind.default_ceiling();
+        match key {
+            "per_day" => Ceiling { per_day: d.per_day, ..c },
+            "per_minute" => Ceiling { per_minute: d.per_minute, ..c },
+            "concurrent" => Ceiling { concurrent: d.concurrent, ..c },
+            "body_max_bytes" | "pack_max_bytes" => Ceiling { body_max_bytes: d.body_max_bytes, ..c },
+            "response_max_bytes" => Ceiling { response_max_bytes: d.response_max_bytes, ..c },
+            _ => unreachable!(),
+        }
+    }
+
+    /// `spec` with `key` left out.
+    fn without(spec: CeilingSpec, key: &str) -> CeilingSpec {
+        match key {
+            "per_day" => CeilingSpec { per_day: None, ..spec },
+            "per_minute" => CeilingSpec { per_minute: None, ..spec },
+            "concurrent" => CeilingSpec { concurrent: None, ..spec },
+            "body_max_bytes" | "pack_max_bytes" => CeilingSpec { body_max_bytes: None, ..spec },
+            "response_max_bytes" => CeilingSpec { response_max_bytes: None, ..spec },
+            _ => unreachable!(),
+        }
+    }
+
+    /// A push's body key, as its menus name it.
+    fn body_key(kind: CapKind) -> &'static str {
+        if kind == CapKind::GitPush { "pack_max_bytes" } else { "body_max_bytes" }
+    }
+
+    /// A key of a ceiling as `kind`'s menu names it.
+    fn written(kind: CapKind, key: &'static str) -> &'static str {
+        if key == "body_max_bytes" { body_key(kind) } else { key }
+    }
+
+    #[test]
+    fn a_key_left_out_is_the_kinds_whatever_the_others_say() {
+        const KEYS: [&str; 5] = ["per_day", "per_minute", "concurrent", "body_max_bytes", "response_max_bytes"];
+        for (kind, ..) in DEFAULTS {
+            let d = kind.default_ceiling();
+            // A ceiling no key of which is the default's, so that a `resolve` that gave the
+            // whole default, or the default of a key that was given, is seen.
+            let other = Ceiling { per_day: d.per_day + 1, per_minute: d.per_minute.map(|m| m + 1), concurrent: d.concurrent + 1, body_max_bytes: d.body_max_bytes + 1, response_max_bytes: d.response_max_bytes + 1 };
+            let whole = CeilingSpec::from(other);
+            assert_eq!(whole.resolve(kind), other, "{}: written whole, nothing is a default", kind.name());
+            assert_eq!(whole.defaulted(kind), Vec::<&str>::new(), "{}", kind.name());
+            for key in KEYS {
+                let one = without(whole, key);
+                // The four keys required before 2026-12-06 given and per_minute left out: no
+                // minute's limit, as then. Any other key left out: the kind's number, and only it.
+                let want = if key == "per_minute" { Ceiling { per_minute: None, ..other } } else { at_default(other, kind, key) };
+                assert_ne!(want, other, "{}: {key}: the default is not told from what was given", kind.name());
+                assert_eq!(one.resolve(kind), want, "{}: {key} left out", kind.name());
+                let defaulted: Vec<&str> = if key == "per_minute" { Vec::new() } else { vec![written(kind, key)] };
+                assert_eq!(one.defaulted(kind), defaulted, "{}: {key} left out", kind.name());
+                assert_eq!(one.whole_as_before(), key == "per_minute", "{}: {key}", kind.name());
+                // per_minute and another key left out: both are the kind's, and only those two.
+                if key != "per_minute" {
+                    let two = without(one, "per_minute");
+                    assert!(!two.whole_as_before());
+                    assert_eq!(two.resolve(kind), at_default(want, kind, "per_minute"), "{}: {key} and per_minute left out", kind.name());
+                    let both = ["per_day", "per_minute", "concurrent", body_key(kind), "response_max_bytes"];
+                    assert_eq!(two.defaulted(kind), both.iter().copied().filter(|k| *k == written(kind, key) || *k == "per_minute").collect::<Vec<_>>(), "{}: {key} and per_minute left out", kind.name());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_ceiling_written_whole_as_before_keeps_its_meaning() {
+        // Before 2026-12-06 the four keys were required and per_minute meant "no limit": a
+        // ceiling that says so still means it, for each kind, and takes nothing from the default.
+        let old = CeilingSpec { per_day: Some(500), per_minute: None, concurrent: Some(4), body_max_bytes: Some(1), response_max_bytes: Some(65536) };
+        let then = Ceiling { per_day: 500, per_minute: None, concurrent: 4, body_max_bytes: 1, response_max_bytes: 65536 };
+        for (kind, ..) in DEFAULTS {
+            assert!(old.whole_as_before(), "{}", kind.name());
+            assert_eq!(old.resolve(kind), then, "{}", kind.name());
+            assert_eq!(old.defaulted(kind), Vec::<&str>::new(), "{}: nothing took the default", kind.name());
+            assert_eq!(
+                old.report("capabilities.\"old\"", kind),
+                format!("capabilities.\"old\": ceiling in force: per_day = 500, per_minute = none, concurrent = 4, {} = 1, response_max_bytes = 65536; from the {} default: none", body_key(kind), kind.name())
+            );
+            // With per_minute, it is a ceiling written whole now, as given.
+            assert_eq!(CeilingSpec { per_minute: Some(7), ..old }.resolve(kind), Ceiling { per_minute: Some(7), ..then });
+            // With any of the four left out, per_minute left out is the kind's number, and
+            // that key is the kind's too.
+            for key in ["per_day", "concurrent", "body_max_bytes", "response_max_bytes"] {
+                let partial = without(old, key);
+                assert!(!partial.whole_as_before(), "{}: {key}", kind.name());
+                assert_eq!(partial.resolve(kind), at_default(at_default(then, kind, "per_minute"), kind, key), "{}: {key}", kind.name());
+            }
+            // A grant may set a per_minute the kind's default would refuse: the ceiling has none.
+            assert_eq!(then.judge(&json!({"limits": {"per_minute": 30}})).unwrap().limits.per_minute, Some(30));
+            assert_eq!(old.resolve(kind).judge(&json!({"limits": {"per_minute": 30}})).unwrap().limits.per_minute, Some(30), "{}", kind.name());
+        }
+        // From config text: an old http_route's ceiling, whole under the old rule, and a grant
+        // above the kind's 5 a minute: it holds, as it did.
+        let caller = "[host_callers.a]\nlisten = { path = \"/run/sb-cap/a.sock\", uid = 1000 }\n[host_callers.a.grants.\"api.read\"]\nlimits = { per_minute = 30 }\n";
+        let old_ceiling = "ceiling = { per_day = 500, concurrent = 4, body_max_bytes = 1, response_max_bytes = 65536 }\n";
+        let menu = |ceiling: &str| format!("{}{}", BARE.replacen("path_template = \"/items\"\n", &format!("path_template = \"/items\"\n{ceiling}"), 1), caller);
+        let errs = |text: &str| Config::parse(&format!("{BASE}\n{text}")).err().map(|v| v.join("; ")).unwrap_or_default();
+        let cfg = Config::parse(&format!("{BASE}\n{}", menu(old_ceiling))).unwrap();
+        let cap = &cfg.capabilities["api.read"];
+        assert_eq!(cap.ceiling(), then);
+        assert_eq!(cap.ceiling_spec().defaulted(CapKind::HttpRoute), Vec::<&str>::new());
+        let said = cfg.ceiling_report().into_iter().find(|l| l.starts_with("capabilities.\"api.read\": ")).unwrap();
+        assert_eq!(said, "capabilities.\"api.read\": ceiling in force: per_day = 500, per_minute = none, concurrent = 4, body_max_bytes = 1, response_max_bytes = 65536; from the http_route default: none");
+        // One of the four left out, or the whole ceiling: per_minute is the kind's, and the grant is over it.
+        assert_eq!(errs(&menu("ceiling = { per_day = 500, concurrent = 4, body_max_bytes = 1 }\n")), "host_callers.a.grants.\"api.read\": over_ceiling");
+        assert_eq!(errs(&menu("")), "host_callers.a.grants.\"api.read\": over_ceiling");
+    }
+
+    #[test]
+    fn a_capability_with_no_ceiling_holds_its_kinds() {
+        let cfg = Config::parse(&format!("{BASE}\n{BARE}\n{}", bare_git())).unwrap();
+        for (name, kind) in [("tool.call", CapKind::Backend), ("api.read", CapKind::HttpRoute), ("git.push", CapKind::GitPush), ("git.fetch", CapKind::GitFetch)] {
+            let cap = &cfg.capabilities[name];
+            assert_eq!(cap.kind(), kind, "{name}");
+            assert!(!cap.ceiling_spec().whole_as_before(), "{name}: no ceiling is not one written whole");
+            assert_eq!(cap.ceiling(), kind.default_ceiling(), "{name}: no ceiling, the kind's");
+            assert!(cap.ceiling().per_minute.is_some(), "{name}: never unlimited");
+            assert_eq!(cap.ceiling_spec().defaulted(kind), ["per_day", "per_minute", "concurrent", body_key(kind), "response_max_bytes"], "{name}");
+        }
+        // A grant is judged against it as against any ceiling: at or under, never over.
+        let bare = &cfg.capabilities["tool.call"];
+        let d = CapKind::Backend.default_ceiling();
+        let (day, minute, concurrent, body, response) = (d.per_day, d.per_minute.unwrap(), d.concurrent, d.body_max_bytes, d.response_max_bytes);
+        let at = bare.judge(&json!({"limits": {"per_day": day, "per_minute": minute, "concurrent": concurrent, "body_max_bytes": body, "response_max_bytes": response}})).unwrap();
+        assert_eq!(at.limits, Effective { per_day: day, per_minute: Some(minute), concurrent, body_max_bytes: body, response_max_bytes: response });
+        assert_eq!(bare.judge(&json!({})).unwrap().limits, at.limits, "left out, a limit is the ceiling's");
+        for (over, key) in [
+            (json!({"limits": {"per_day": day + 1}}), "per_day"),
+            (json!({"limits": {"per_minute": minute + 1}}), "per_minute"),
+            (json!({"limits": {"concurrent": concurrent + 1}}), "concurrent"),
+            (json!({"limits": {"body_max_bytes": body + 1}}), "body_max_bytes"),
+            (json!({"limits": {"response_max_bytes": response + 1}}), "response_max_bytes"),
+        ] {
+            assert_eq!(bare.judge(&over), Err(GrantError::OverCeiling), "{key}");
+        }
+        // An empty table is no ceiling.
+        let empty = Config::parse(&format!("{BASE}\n{}", BARE.replacen("allow_prefixes = [\"/\"]\n", "allow_prefixes = [\"/\"]\nceiling = {}\n", 1))).unwrap();
+        assert_eq!(empty.capabilities["tool.call"].ceiling(), CapKind::Backend.default_ceiling());
+        assert_eq!(empty.capabilities["tool.call"].ceiling_spec().defaulted(CapKind::Backend), ["per_day", "per_minute", "concurrent", "body_max_bytes", "response_max_bytes"]);
+    }
+
+    #[test]
+    fn a_partial_ceiling_takes_what_is_given_and_the_default_of_the_rest() {
+        // Lowered, and raised: an operator may move any key either way.
+        let d = CapKind::Backend.default_ceiling();
+        for (given, per_day, response) in [("per_day = 50", 50, d.response_max_bytes), ("per_day = 5000, response_max_bytes = 2097152", 5000, 2097152)] {
+            let text = BARE.replacen("allow_prefixes = [\"/\"]\n", &format!("allow_prefixes = [\"/\"]\nceiling = {{ {given} }}\n"), 1);
+            let cap = &Config::parse(&format!("{BASE}\n{text}")).unwrap().capabilities["tool.call"];
+            assert_eq!(cap.ceiling(), Ceiling { per_day, response_max_bytes: response, ..d }, "{given}");
+            let mut defaulted = vec!["per_minute", "concurrent", "body_max_bytes"];
+            if given == "per_day = 50" {
+                defaulted.push("response_max_bytes");
+            }
+            assert_eq!(cap.ceiling_spec().defaulted(CapKind::Backend), defaulted, "{given}");
+        }
+        // A push's key, by a push's name and by the other.
+        let cfg = Config::parse(&format!("{BASE}\n{}", push_with("pack_max_bytes = 1024"))).unwrap();
+        let push = &cfg.capabilities["git.push"];
+        assert_eq!(push.ceiling(), Ceiling { body_max_bytes: 1024, ..CapKind::GitPush.default_ceiling() });
+        assert_eq!(push.ceiling_spec().defaulted(CapKind::GitPush), ["per_day", "per_minute", "concurrent", "response_max_bytes"]);
+        let other = Config::parse(&format!("{BASE}\n{}", push_with("body_max_bytes = 1024"))).unwrap();
+        assert_eq!(other.capabilities["git.push"].ceiling(), push.ceiling());
+        // An http_route's and a git_fetch's: each with keys given, and the rest of the kind's.
+        let route = BARE.replacen("path_template = \"/items\"\n", "path_template = \"/items\"\nceiling = { per_minute = 1, response_max_bytes = 65536 }\n", 1);
+        let fetch = bare_git().replacen("permissions = { contents = \"read\" }\n", "permissions = { contents = \"read\" }\nceiling = { concurrent = 8 }\n", 1);
+        let cfg = Config::parse(&format!("{BASE}\n{route}\n{fetch}")).unwrap();
+        assert_eq!(cfg.capabilities["api.read"].ceiling(), Ceiling { per_minute: Some(1), response_max_bytes: 65536, ..CapKind::HttpRoute.default_ceiling() });
+        assert_eq!(cfg.capabilities["api.read"].ceiling_spec().defaulted(CapKind::HttpRoute), ["per_day", "concurrent", "body_max_bytes"]);
+        assert_eq!(cfg.capabilities["git.fetch"].ceiling(), Ceiling { concurrent: 8, ..CapKind::GitFetch.default_ceiling() });
+        assert_eq!(cfg.capabilities["git.fetch"].ceiling_spec().defaulted(CapKind::GitFetch), ["per_day", "per_minute", "body_max_bytes", "response_max_bytes"]);
+        // A ceiling written whole has nothing defaulted.
+        let whole = Config::parse(BASE).unwrap();
+        assert_eq!(whole.capabilities["notes.read"].ceiling_spec().defaulted(CapKind::Backend), Vec::<&str>::new());
+        assert_eq!(whole.capabilities["notes.read"].ceiling(), Ceiling { per_day: 100, per_minute: Some(10), concurrent: 2, body_max_bytes: 1024, response_max_bytes: 65536 });
+        // The rules hold on what is in force, and a key nobody knows is an error, not a default.
+        let t = |ceiling: &str| format!("[capabilities.t]\nkind = \"backend\"\nupstream = \"notes\"\nmethods = [\"GET\"]\nallow_prefixes = [\"/\"]\nceiling = {{ {ceiling} }}");
+        assert!(problems(&t("per_day = 0")).contains("ceiling.per_day: at least 1"));
+        assert!(problems(&t("per_day = 1, body_max_bytes = 16777217")).contains("ceiling.body_max_bytes: 1 to"));
+        assert!(problems(&t("per_hour = 2")).contains("per_hour"));
+        assert!(problems(&t("per_day = 1, per_minute = 1, concurrent = 1, body_max_bytes = 1, response_max_bytes = 1, per_hour = 2")).contains("per_hour"));
+        // `per_minute = 0` is refused, and the advice is true: left out, it is taken (the kind's
+        // number, or none in a ceiling written whole as before), never an error of its own.
+        assert!(problems(&t("per_minute = 0")).contains("ceiling.per_minute: at least 1, or leave it out"));
+        assert!(!problems(&t("per_day = 1")).contains("per_minute"));
+        assert!(!problems(&t("per_day = 1, concurrent = 1, body_max_bytes = 1, response_max_bytes = 1")).contains("per_minute"));
+    }
+
+    #[test]
+    fn check_config_shows_each_ceiling_in_force_and_its_defaulted_keys() {
+        let text = BARE.replacen("allow_prefixes = [\"/\"]\n", "allow_prefixes = [\"/\"]\nceiling = { per_day = 50 }\n", 1);
+        let git = bare_git().replacen("allow_update_existing = true\n", "allow_update_existing = true\nceiling = { pack_max_bytes = 1024 }\n", 1);
+        let cfg = Config::parse(&format!("{BASE}\n{text}\n{git}")).unwrap();
+        assert_eq!(
+            cfg.ceiling_report(),
+            [
+                "capabilities.\"api.read\": ceiling in force: per_day = 50, per_minute = 5, concurrent = 2, body_max_bytes = 65536, response_max_bytes = 1048576; from the http_route default: per_day, per_minute, concurrent, body_max_bytes, response_max_bytes",
+                "capabilities.\"git.fetch\": ceiling in force: per_day = 200, per_minute = 20, concurrent = 4, body_max_bytes = 2097152, response_max_bytes = 268435456; from the git_fetch default: per_day, per_minute, concurrent, body_max_bytes, response_max_bytes",
+                "capabilities.\"git.push\": ceiling in force: per_day = 100, per_minute = 10, concurrent = 2, pack_max_bytes = 1024, response_max_bytes = 1048576; from the git_push default: per_day, per_minute, concurrent, response_max_bytes",
+                "capabilities.\"github.pr\": ceiling in force: per_day = 10, per_minute = none, concurrent = 1, body_max_bytes = 65536, response_max_bytes = 65536; from the http_route default: none",
+                "capabilities.\"notes.read\": ceiling in force: per_day = 100, per_minute = 10, concurrent = 2, body_max_bytes = 1024, response_max_bytes = 65536; from the backend default: none",
+                "capabilities.\"tool.call\": ceiling in force: per_day = 50, per_minute = 10, concurrent = 2, body_max_bytes = 65536, response_max_bytes = 1048576; from the backend default: per_minute, concurrent, body_max_bytes, response_max_bytes",
+            ]
+        );
+    }
+
+    #[test]
+    fn host_callers_is_the_name_and_agents_is_still_read() {
+        const CALLER: &str = "listen = { path = \"/run/sb-cap/a.sock\", uid = 1000 }\n[{}.grants.\"notes.read\"]\nlimits = { per_day = 100 }\n";
+        const WARN: &str = "`agents` is now `host_callers`; the old name is accepted for now";
+        const BOTH: &str = "the config gives `agents` and `host_callers`: `agents` is now `host_callers`, so give `host_callers` alone";
+        let new = Config::parse(&format!("{BASE}\n[host_callers.a]\n{}", CALLER.replacen("{}", "host_callers.a", 1))).unwrap();
+        assert_eq!(new.host_callers.len(), 1);
+        assert!(new.host_callers["a"].grants.contains_key("notes.read"));
+        assert!(new.warnings.is_empty(), "the new name is not warned about: {:?}", new.warnings);
+        // The old name: the same config, and one warning.
+        let old = Config::parse(&format!("{BASE}\n[agents.a]\n{}", CALLER.replacen("{}", "agents.a", 1))).unwrap();
+        assert_eq!(old.host_callers.len(), 1);
+        assert_eq!(old.host_callers["a"].grants, new.host_callers["a"].grants);
+        assert_eq!(old.host_callers["a"].listen.path, new.host_callers["a"].listen.path);
+        assert_eq!(old.warnings, [WARN]);
+        // What is said of a host caller names the new table, whichever was written.
+        for table in ["host_callers", "agents"] {
+            let p = problems(&format!("[{table}.a]\nlisten = {{ path = \"/run/a.sock\", uid = 0 }}"));
+            assert!(p.contains("host_callers.a.listen.uid: not root"), "{table}: {p}");
+            assert!(!p.contains("agents."), "{table}: {p}");
+        }
+        // Both: refused, in one line, naming both; an empty table is given too.
+        for both in ["[host_callers.b]\nlisten = { path = \"/run/b.sock\", uid = 1000 }\n[agents.a]\nlisten = { path = \"/run/a.sock\", uid = 1000 }", "[host_callers.b]\nlisten = { path = \"/run/b.sock\", uid = 1000 }\n[agents]"] {
+            assert_eq!(problems(both), BOTH, "{both}");
+        }
+        // From a file, the warning and the refusal name it.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.toml");
+        std::fs::write(&file, format!("{BASE}\n[agents.a]\n{}", CALLER.replacen("{}", "agents.a", 1))).unwrap();
+        assert_eq!(Config::load(&file).unwrap().warnings, [format!("{}: {WARN}", file.display())]);
+        std::fs::write(&file, format!("{BASE}\n[agents.a]\n[host_callers.b]\n")).unwrap();
+        assert_eq!(Config::load(&file).unwrap_err(), [format!("{}: {BOTH}", file.display())]);
     }
 }

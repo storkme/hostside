@@ -1,0 +1,936 @@
+//! `hostside` against the real broker, with the broker's own fake runner and
+//! fake guest agent behind it (crates/broker/tests/common): no KVM. Each test
+//! runs the built binary as a user would, on the agent's socket.
+
+#[path = "../../broker/tests/common/mod.rs"]
+#[allow(unused_imports)]
+mod common;
+
+use common::*;
+use sb_proto::proto::ty;
+use serde_json::{json, Value};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+struct Out {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+impl std::fmt::Debug for Out {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "exit {}\n--- stdout\n{}--- stderr\n{}", self.code, self.stdout, self.stderr)
+    }
+}
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_hostside")
+}
+
+/// `hostside --sock SOCK ARGS...`, with `input` on its stdin.
+async fn hs_in(sock: &Path, args: &[&str], input: &[u8]) -> Out {
+    let mut cmd = tokio::process::Command::new(bin());
+    cmd.arg("--sock").arg(sock).args(args).env_remove("HOSTSIDE_SOCK");
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("hostside runs");
+    let mut stdin = child.stdin.take().unwrap();
+    let input = input.to_vec();
+    tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt;
+        let _ = stdin.write_all(&input).await;
+    });
+    let o = tokio::time::timeout(Duration::from_secs(60), child.wait_with_output())
+        .await
+        .expect("hostside ended within a minute")
+        .unwrap();
+    Out {
+        code: o.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
+    }
+}
+
+async fn hs(sock: &Path, args: &[&str]) -> Out {
+    hs_in(sock, args, b"").await
+}
+
+fn program(h: &H, argv0: &str, p: Program) {
+    h.fake.lock().unwrap().programs.insert(argv0.into(), p);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sandboxes_commands_and_refusals() {
+    let h = start().await;
+    let sock = h.sock("assistant");
+
+    let o = hs(&sock, &["status"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    assert!(o.stdout.contains("agent") && o.stdout.contains("assistant"), "{o:?}");
+
+    let o = hs(&sock, &["new", "--task", "cli", "--profile", "deps-npm", "--keep", "--vcpus", "1", "--mem", "512M", "--timeout", "10m"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let name = o.stdout.trim().to_string();
+    assert!(name.starts_with("sw-assistant-"), "{o:?}");
+
+    let o = hs(&sock, &["ls"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let row = o.stdout.lines().find(|l| l.starts_with(&name)).unwrap_or_else(|| panic!("{o:?}"));
+    assert!(row.contains("running") && row.contains("512 MiB") && row.ends_with("cli"), "{o:?}");
+
+    let o = hs(&sock, &["--json", "ls"]).await;
+    let v: Value = serde_json::from_str(&o.stdout).unwrap_or_else(|e| panic!("{e}: {o:?}"));
+    assert_eq!(v["sandboxes"][0]["name"], json!(name));
+
+    let o = hs(&sock, &["show", &name]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    assert!(o.stdout.contains("status") && o.stdout.contains("running") && o.stdout.contains("/work/sandbox"), "{o:?}");
+
+    // A command: stdout and stderr where they belong, and its exit status.
+    program(&h, "prog", Program::Instant { stderr: vec![b"to stderr\n".to_vec()], stdout: vec![b"to stdout\n".to_vec()], exit: 3 });
+    let o = hs(&sock, &["run", &name, "--env", "A=1", "--", "prog", "arg"]).await;
+    assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (3, "to stdout\n", "to stderr\n"), "{o:?}");
+    let exec = h.frames_to("exec");
+    let last = exec.last().expect("an exec");
+    assert_eq!(last.body["argv"], json!(["prog", "arg"]));
+    assert_eq!(last.body["env"]["A"], json!("1"));
+
+    // --json: the lines as they came, the same exit status.
+    let o = hs(&sock, &["--json", "run", &name, "prog"]).await;
+    assert_eq!(o.code, 3, "{o:?}");
+    let lines: Vec<Value> = o.stdout.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(lines.last().unwrap()["exit_code"], json!(3), "{o:?}");
+
+    // Past the stream's byte cap (4 KiB here): the error line, said, and 255.
+    program(&h, "loud", Program::Instant { stderr: vec![], stdout: vec![vec![b'x'; 8192]], exit: 0 });
+    let o = hs(&sock, &["run", &name, "loud"]).await;
+    assert_eq!(o.code, 255, "{o:?}");
+    assert!(o.stderr.contains("broker_stream_cap"), "{o:?}");
+
+    // A command that reaches its timeout: said, and 124.
+    program(&h, "forever", Program::Never);
+    let o = hs(&sock, &["run", &name, "--timeout", "300ms", "forever"]).await;
+    assert_eq!(o.code, 124, "{o:?}");
+    assert!(o.stderr.contains("timeout"), "{o:?}");
+
+    // Detached: its id; then the list, the one, its logs, a kill.
+    let o = hs(&sock, &["run", &name, "--detach", "prog"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let id = o.stdout.trim().to_string();
+    assert!(id.starts_with("c-"), "{o:?}");
+    let o = hs(&sock, &["cmds", &name]).await;
+    assert!(o.stdout.starts_with("ID") && o.stdout.contains(&id), "{o:?}");
+    let o = hs(&sock, &["logs", &name, &id]).await;
+    assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (3, "to stdout\n", "to stderr\n"), "{o:?}");
+    let o = hs(&sock, &["cmds", &name, &id]).await;
+    assert!(o.stdout.contains("exit code") && o.stdout.contains('3'), "{o:?}");
+    let o = hs(&sock, &["run", &name, "--detach", "forever"]).await;
+    let long = o.stdout.trim().to_string();
+    let o = hs(&sock, &["kill", &name, &long, "--signal", "KILL"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+
+    // Profile (this agent only narrows), extend.
+    let o = hs(&sock, &["profile", &name, "deny-all"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    assert!(o.stdout.contains("profile deny-all"), "{o:?}");
+    let o = hs(&sock, &["profile", &name, "deps-npm"]).await;
+    assert!(o.code == 1 && o.stderr.starts_with("hostside: broker_widen: "), "{o:?}");
+    let o = hs(&sock, &["extend", &name, "1m"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    assert!(o.stdout.contains("expires in"), "{o:?}");
+    let o = hs(&sock, &["extend", &name]).await;
+    assert_eq!(o.code, 0, "with no duration, the agent's extend cap: {o:?}");
+
+    // A refusal: its code and message on one line, exit 1; --json also prints the body.
+    let o = hs(&sock, &["profile", &name, "no-such-profile"]).await;
+    assert_eq!(o.code, 1, "{o:?}");
+    assert!(o.stderr.starts_with("hostside: broker_unknown_profile: ") && o.stderr.lines().count() == 1, "{o:?}");
+    let o = hs(&sock, &["--json", "show", "sw-assistant-999"]).await;
+    assert_eq!(o.code, 1, "{o:?}");
+    let v: Value = serde_json::from_str(&o.stdout).unwrap_or_else(|e| panic!("{e}: {o:?}"));
+    assert_eq!(v["error"]["code"], json!("broker_not_found"));
+    let o = hs(&sock, &["run", "sw-assistant-999", "prog"]).await;
+    assert_eq!(o.code, 255, "a streaming command's own failure is 255: {o:?}");
+
+    // Stop, rm, and gone.
+    let o = hs(&sock, &["stop", &name]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    assert!(o.stdout.starts_with(&format!("{name} stopped")), "{o:?}");
+    let o = hs(&sock, &["run", &name, "prog"]).await;
+    assert!(o.code == 255 && o.stderr.contains("broker_not_running"), "{o:?}");
+    let o = hs(&sock, &["show", &name]).await;
+    assert!(o.stdout.contains("workspace"), "a kept sandbox shows its workspace: {o:?}");
+    let o = hs(&sock, &["resume", &name]).await;
+    assert!(o.code == 0 && o.stdout.starts_with(&format!("{name} running")), "{o:?}");
+    let o = hs(&sock, &["rm", &name]).await;
+    assert_eq!((o.code, o.stdout.as_str()), (0, ""), "{o:?}");
+    let o = hs(&sock, &["show", &name]).await;
+    assert!(o.code == 1 && o.stderr.contains("broker_not_found"), "{o:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ctrl_c_stops_the_command_too() {
+    let h = start().await;
+    let sock = h.sock("assistant");
+    let name = h.create("assistant", json!({})).await;
+    let vm = h.vm_id(&name);
+    program(&h, "forever", Program::Never);
+    // Another command, running from before: not this run's, so not stopped.
+    let o = hs(&sock, &["run", &name, "--detach", "forever", "older"]).await;
+    let older = o.stdout.trim().to_string();
+    assert!(older.starts_with("c-"), "{o:?}");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut child = tokio::process::Command::new(bin())
+        .arg("--sock")
+        .arg(&sock)
+        .args(["run", &name, "--", "forever", "this-run"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let id = loop {
+        let found = {
+            let g = h.fake.lock().unwrap();
+            g.vms[&vm].ws.cmds.iter().find(|(_, c)| c.argv.get(1).map(String::as_str) == Some("this-run")).map(|(id, _)| id.clone())
+        };
+        if let Some(id) = found {
+            break id;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    unsafe { libc::kill(child.id().unwrap() as i32, libc::SIGINT) };
+    let status = tokio::time::timeout(Duration::from_secs(20), child.wait()).await.unwrap().unwrap();
+    let mut err = String::new();
+    child.stderr.take().unwrap().read_to_string(&mut err).await.ok();
+    assert_eq!(status.code(), Some(130), "{err}");
+    assert!(err.contains("interrupted; sent SIGTERM to c-") && err.contains("and it ended"), "{err}");
+    assert_eq!(err.lines().filter(|l| !l.is_empty()).count(), 1, "one line: {err}");
+    let g = h.fake.lock().unwrap();
+    let cmds = &g.vms[&vm].ws.cmds;
+    assert!(cmds[&id].killed.is_some(), "this run's command was stopped: {err}");
+    let older_killed = cmds.values().find(|c| c.argv.get(1).map(String::as_str) == Some("older")).and_then(|c| c.killed.clone());
+    assert!(older_killed.is_none(), "the other command runs on: {older_killed:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ctrl_c_before_the_answer_still_stops_the_command() {
+    let h = start().await;
+    let sock = h.sock("assistant");
+    let name = h.create("assistant", json!({})).await;
+    let vm = h.vm_id(&name);
+    program(&h, "forever", Program::Never);
+    // The guest is slow to say the command started: the answer's head is late, and Ctrl-C
+    // comes before it, while the command already runs.
+    h.fake.lock().unwrap().frame_delay.push(("exec".into(), 1500));
+    let t0 = std::time::Instant::now();
+    let mut child = tokio::process::Command::new(bin())
+        .arg("--sock")
+        .arg(&sock)
+        .args(["run", &name, "--", "forever", "slow"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let id = loop {
+        let found = {
+            let g = h.fake.lock().unwrap();
+            g.vms[&vm].ws.cmds.iter().find(|(_, c)| c.argv.get(1).map(String::as_str) == Some("slow")).map(|(id, _)| id.clone())
+        };
+        if let Some(id) = found {
+            break id;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    unsafe { libc::kill(child.id().unwrap() as i32, libc::SIGINT) };
+    let status = tokio::time::timeout(Duration::from_secs(30), child.wait()).await.unwrap().unwrap();
+    let mut err = String::new();
+    child.stderr.take().unwrap().read_to_string(&mut err).await.ok();
+    assert_eq!(status.code(), Some(130), "{err}");
+    assert!(err.contains("interrupted; sent SIGTERM to c-") && err.contains("and it ended"), "{err}");
+    assert!(h.fake.lock().unwrap().vms[&vm].ws.cmds[&id].killed.is_some(), "the command was stopped: {err}");
+    assert!(t0.elapsed() >= Duration::from_millis(1500), "it waited for the late answer: {:?}", t0.elapsed());
+}
+
+/// A tiny Unix-socket HTTP/1.1 proxy in front of the real broker that strips one named response
+/// header (simulating an older broker without `Broker-Command-Id`) and counts how many times it
+/// stripped it.
+fn strip_header_proxy(
+    dir: &Path,
+    upstream: PathBuf,
+    header: &'static str,
+) -> (PathBuf, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let path = dir.join(format!("strip-{header}.sock"));
+    let _ = std::fs::remove_file(&path);
+    let listener = tokio::net::UnixListener::bind(&path).expect("bind strip proxy");
+    let stripped = Arc::new(AtomicUsize::new(0));
+    let stripped_bg = stripped.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let upstream = upstream.clone();
+            let stripped = stripped_bg.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                    let upstream = upstream.clone();
+                    let stripped = stripped.clone();
+                    async move {
+                        let up = tokio::net::UnixStream::connect(&upstream).await?;
+                        let (mut tx, conn) = hyper::client::conn::http1::handshake(TokioIo::new(up))
+                            .await
+                            .map_err(std::io::Error::other)?;
+                        tokio::spawn(async move {
+                            let _ = conn.await;
+                        });
+                        let mut resp = tx.send_request(req).await.map_err(std::io::Error::other)?;
+                        if resp.headers_mut().remove(header).is_some() {
+                            stripped.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Ok::<_, std::io::Error>(resp)
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+    (path, stripped)
+}
+
+/// With `Broker-Command-Id`, Ctrl-C kills ONLY this run's command even when another command
+/// started in the exact same request-to-head window (where the time-match fallback alone would
+/// see two commands and stop neither).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ctrl_c_with_header_kills_only_its_own_concurrent_command() {
+    let h = start().await;
+    let sock = h.sock("assistant");
+    let name = h.create("assistant", json!({})).await;
+    let vm = h.vm_id(&name);
+    program(&h, "forever", Program::Never);
+
+    // Hold `exec`'s `started` frame briefly so a second command starts strictly between
+    // hostside's POST and its response head.
+    h.fake.lock().unwrap().frame_delay.push(("exec".into(), 400));
+    let mut child = tokio::process::Command::new(bin())
+        .arg("--sock")
+        .arg(&sock)
+        .args(["run", &name, "--", "forever", "this-run"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Wait until the broker has recorded `this-run` and handed `exec` to the agent, while
+    // `started` is still delayed (so hostside has not received the response head yet).
+    let this_id = loop {
+        let found = {
+            let g = h.fake.lock().unwrap();
+            g.vms[&vm]
+                .ws
+                .cmds
+                .iter()
+                .find(|(_, c)| c.argv.get(1).map(String::as_str) == Some("this-run"))
+                .map(|(id, _)| id.clone())
+        };
+        if let Some(id) = found {
+            break id;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+
+    // Start a second command right in the middle of `this-run`'s window. The delay stays set:
+    // the fake agent reads it only after recording the command, so clearing it here could
+    // undo it for `this-run` and let the test pass by the time match alone.
+    let o = hs(&sock, &["run", &name, "--detach", "forever", "concurrent"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let other_id = o.stdout.trim().to_string();
+    assert_ne!(this_id, other_id);
+
+    // Wait for both commands' `started` frames so hostside has received its response head.
+    loop {
+        let started_count = {
+            let g = h.fake.lock().unwrap();
+            g.frames.iter().filter(|f| f.vm == vm && f.ty == "started").count()
+        };
+        if started_count >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    unsafe { libc::kill(child.id().unwrap() as i32, libc::SIGINT) };
+    let status = tokio::time::timeout(Duration::from_secs(20), child.wait()).await.unwrap().unwrap();
+    let mut err = String::new();
+    child.stderr.take().unwrap().read_to_string(&mut err).await.ok();
+    assert_eq!(status.code(), Some(130), "{err}");
+    assert!(
+        err.contains(&format!("interrupted; sent SIGTERM to {this_id} in {name}, and it ended")),
+        "{err}"
+    );
+
+    let g = h.fake.lock().unwrap();
+    let cmds = &g.vms[&vm].ws.cmds;
+    assert_eq!(cmds[&this_id].killed.as_deref(), Some("SIGTERM"), "this run's command was stopped: {err}");
+    assert!(cmds[&other_id].killed.is_none(), "the concurrent command must keep running: {:?}", cmds[&other_id].killed);
+}
+
+/// Against a broker that does not send `Broker-Command-Id`, Ctrl-C falls back to matching
+/// `started_at` in `GET …/commands` (stopping the one matching command, and refusing to guess
+/// when another command started in the same window).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ctrl_c_without_header_falls_back_to_start_time() {
+    use std::sync::atomic::Ordering;
+    let h = start().await;
+    let real_sock = h.sock("assistant");
+    let (proxy_sock, stripped) = strip_header_proxy(&h.dir, real_sock.clone(), "broker-command-id");
+    let name = h.create("assistant", json!({})).await;
+    let vm = h.vm_id(&name);
+    program(&h, "forever", Program::Never);
+
+    // Older running command: outside the window, must stay running.
+    let o = hs(&real_sock, &["run", &name, "--detach", "forever", "older"]).await;
+    let older_id = o.stdout.trim().to_string();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // 1. Single command through the header-stripping proxy: fallback kills it cleanly.
+    let mut child = tokio::process::Command::new(bin())
+        .arg("--sock")
+        .arg(&proxy_sock)
+        .args(["run", &name, "--", "forever", "fallback-one"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let one_id = loop {
+        let found = {
+            let g = h.fake.lock().unwrap();
+            g.vms[&vm]
+                .ws
+                .cmds
+                .iter()
+                .find(|(_, c)| c.argv.get(1).map(String::as_str) == Some("fallback-one"))
+                .map(|(id, _)| id.clone())
+        };
+        if let Some(id) = found {
+            break id;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    };
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    unsafe { libc::kill(child.id().unwrap() as i32, libc::SIGINT) };
+    let status = tokio::time::timeout(Duration::from_secs(20), child.wait()).await.unwrap().unwrap();
+    let mut err = String::new();
+    child.stderr.take().unwrap().read_to_string(&mut err).await.ok();
+    assert_eq!(status.code(), Some(130), "{err}");
+    assert!(
+        err.contains(&format!("interrupted; sent SIGTERM to {one_id} in {name}, and it ended")),
+        "{err}"
+    );
+    assert!(stripped.load(Ordering::SeqCst) >= 1, "proxy actually stripped Broker-Command-Id");
+    {
+        let g = h.fake.lock().unwrap();
+        assert_eq!(g.vms[&vm].ws.cmds[&one_id].killed.as_deref(), Some("SIGTERM"));
+        assert!(g.vms[&vm].ws.cmds[&older_id].killed.is_none());
+    }
+
+    // 2. Same concurrent-start scenario without the header: fallback sees 2 matches and stops neither.
+    h.fake.lock().unwrap().frame_delay.push(("exec".into(), 400));
+    let mut child = tokio::process::Command::new(bin())
+        .arg("--sock")
+        .arg(&proxy_sock)
+        .args(["run", &name, "--", "forever", "fallback-ambig"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let ambig_id = loop {
+        let found = {
+            let g = h.fake.lock().unwrap();
+            g.vms[&vm]
+                .ws
+                .cmds
+                .iter()
+                .find(|(_, c)| c.argv.get(1).map(String::as_str) == Some("fallback-ambig"))
+                .map(|(id, _)| id.clone())
+        };
+        if let Some(id) = found {
+            break id;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    // The delay stays set, as in the test above.
+    let o = hs(&real_sock, &["run", &name, "--detach", "forever", "fallback-peer"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let peer_id = o.stdout.trim().to_string();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    unsafe { libc::kill(child.id().unwrap() as i32, libc::SIGINT) };
+    let status = tokio::time::timeout(Duration::from_secs(20), child.wait()).await.unwrap().unwrap();
+    let mut err = String::new();
+    child.stderr.take().unwrap().read_to_string(&mut err).await.ok();
+    assert_eq!(status.code(), Some(130), "{err}");
+    assert!(err.contains("2 commands started at that moment, so none was stopped"), "{err}");
+    let g = h.fake.lock().unwrap();
+    assert!(g.vms[&vm].ws.cmds[&ambig_id].killed.is_none());
+    assert!(g.vms[&vm].ws.cmds[&peer_id].killed.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copies_in_and_out() {
+    let h = start().await;
+    let sock = h.sock("assistant");
+    let name = h.create("assistant", json!({})).await;
+    let vm = h.vm_id(&name);
+    let local = h.dir.join("local");
+    std::fs::create_dir_all(local.join("tree/sub")).unwrap();
+    std::fs::write(local.join("tree/a.txt"), b"alpha\n").unwrap();
+    std::fs::write(local.join("tree/sub/b.txt"), b"beta\n").unwrap();
+    std::fs::write(local.join("one.txt"), b"one\n").unwrap();
+    let files = |h: &H| h.fake.lock().unwrap().vms[&vm].ws.files.clone();
+
+    // A directory, into a directory.
+    let o = hs(&sock, &["cp", local.join("tree").to_str().unwrap(), &format!("{name}:/work/sandbox/")]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let f = files(&h);
+    assert_eq!(f.get("/work/sandbox/tree/a.txt").map(Vec::as_slice), Some(&b"alpha\n"[..]), "{f:?}");
+    assert_eq!(f.get("/work/sandbox/tree/sub/b.txt").map(Vec::as_slice), Some(&b"beta\n"[..]), "{f:?}");
+    // A file under a new name, by a relative path.
+    let o = hs(&sock, &["cp", local.join("one.txt").to_str().unwrap(), &format!("{name}:notes/renamed.txt")]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    assert!(files(&h).contains_key("/work/sandbox/notes/renamed.txt"), "{:?}", files(&h).keys());
+    // From stdin.
+    let o = hs_in(&sock, &["cp", "-", &format!("{name}:/work/in.txt")], b"from stdin").await;
+    assert_eq!(o.code, 0, "{o:?}");
+    assert_eq!(files(&h).get("/work/in.txt").map(Vec::as_slice), Some(&b"from stdin"[..]));
+
+    // Out: to a file, into a directory, to stdout.
+    let back = local.join("back.txt");
+    let o = hs(&sock, &["cp", &format!("{name}:tree/a.txt"), back.to_str().unwrap()]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    assert_eq!(std::fs::read(&back).unwrap(), b"alpha\n");
+    let o = hs(&sock, &["cp", &format!("{name}:/work/sandbox/tree/sub/b.txt"), local.to_str().unwrap()]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    assert_eq!(std::fs::read(local.join("b.txt")).unwrap(), b"beta\n");
+    let o = hs(&sock, &["cp", &format!("{name}:/work/in.txt"), "-"]).await;
+    assert_eq!((o.code, o.stdout.as_str()), (0, "from stdin"), "{o:?}");
+    // A file that is not there: the broker's word, and no local file.
+    let missing = local.join("missing.txt");
+    let o = hs(&sock, &["cp", &format!("{name}:/work/nope.txt"), missing.to_str().unwrap()]).await;
+    assert!(o.code == 1 && o.stderr.contains("broker_no_such_file"), "{o:?}");
+    assert!(!missing.exists());
+    let leftovers: Vec<_> = std::fs::read_dir(&local).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name()).collect();
+    assert!(!leftovers.iter().any(|n| n.to_string_lossy().contains(".hostside-")), "{leftovers:?}");
+}
+
+/// A TCP service on the host's loopback that the fake guest's `connect` reaches:
+/// it reads to EOF, then answers with what it read, upper-cased, and closes.
+fn echo_service() -> u16 {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for c in l.incoming() {
+            let Ok(mut c) = c else { return };
+            std::thread::spawn(move || {
+                let mut got = Vec::new();
+                let _ = c.read_to_end(&mut got);
+                let _ = c.write_all(&got.to_ascii_uppercase());
+            });
+        }
+    });
+    port
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forward_a_port_with_half_close() {
+    let h = start().await;
+    let sock = h.sock("assistant");
+    let name = h.create("assistant", json!({})).await;
+    let port = echo_service();
+    let listen = h.dir.join("fwd.sock");
+    let mut child = tokio::process::Command::new(bin())
+        .arg("--sock")
+        .arg(&sock)
+        .args(["forward", &name, &port.to_string(), "--listen-unix", listen.to_str().unwrap()])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    for _ in 0..200 {
+        if listen.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(std::fs::metadata(&listen).unwrap().permissions().mode() & 0o777, 0o600);
+    for round in 0..2 {
+        let l = listen.clone();
+        let got = tokio::task::spawn_blocking(move || {
+            let mut s = std::os::unix::net::UnixStream::connect(&l).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            s.write_all(format!("hello {round}").as_bytes()).unwrap();
+            s.shutdown(std::net::Shutdown::Write).unwrap(); // the service answers only once this travels
+            let mut back = String::new();
+            s.read_to_string(&mut back).unwrap();
+            back
+        })
+        .await
+        .unwrap();
+        assert_eq!(got, format!("HELLO {round}"));
+    }
+    // SIGTERM: it stops, and its socket goes.
+    unsafe { libc::kill(child.id().unwrap() as i32, libc::SIGTERM) };
+    let status = tokio::time::timeout(Duration::from_secs(10), child.wait()).await.unwrap().unwrap();
+    let mut err = String::new();
+    child.stderr.take().unwrap().read_to_string(&mut err).await.ok();
+    assert!(status.success(), "{status:?} {err}");
+    assert!(!listen.exists(), "the listener's socket was removed");
+    assert!(err.contains("stream 1: opened") && err.contains("stream 2: closed"), "{err}");
+}
+
+use tokio::io::AsyncReadExt as _;
+
+const HELPER_BIN: &str = "/usr/local/bin/hostside-pty";
+
+fn pty_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_hostside-pty")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shell_through_the_broker() {
+    let h = start().await;
+    let sock = h.sock("assistant");
+    let name = h.create("assistant", json!({})).await;
+    let vm = h.vm_id(&name);
+    // The guest's helper is the fake's: it runs until killed and says nothing. This test plays
+    // its part: it finds the helper's command, runs the real hostside-pty binary here on a socket
+    // of its own, points the guest's path at it, and then says the ready line in the command's log.
+    program(&h, HELPER_BIN, Program::Never);
+    let shell = tokio::spawn({
+        let sock = sock.clone();
+        let name = name.clone();
+        async move { hs_in(&sock, &["shell", &name, "--", "sh", "-c", "echo hi; read x; echo got:$x; exit 3"], b"hello\n").await }
+    });
+    let (id, argv) = loop {
+        let found = {
+            let g = h.fake.lock().unwrap();
+            g.vms[&vm].ws.cmds.iter().find(|(_, c)| c.argv.first().map(String::as_str) == Some(HELPER_BIN)).map(|(id, c)| (id.clone(), c.argv.clone()))
+        };
+        if let Some(f) = found {
+            break f;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(argv[1], "--sock");
+    let at = argv.iter().position(|a| a == "--sock").unwrap();
+    let guest_path = argv[at + 1].clone();
+    assert!(
+        guest_path.starts_with("/work/") && !guest_path.starts_with("/work/.hostside/") && guest_path.ends_with(".sock"),
+        "{guest_path}"
+    );
+    let host_dir: PathBuf = h.dir.join("helper");
+    std::fs::create_dir_all(&host_dir).unwrap();
+    std::fs::set_permissions(&host_dir, std::os::unix::fs::PermissionsExt::from_mode(0o1700)).unwrap();
+    let host_path = host_dir.join("t.sock");
+    let mut args = argv[1..].to_vec();
+    args[at] = host_path.to_str().unwrap().to_string();
+    let mut helper = std::process::Command::new(pty_bin()).args(&args).stdout(Stdio::piped()).spawn().unwrap();
+    let mut out = helper.stdout.take().unwrap();
+    let mut line = String::new();
+    let mut b = [0u8; 1];
+    while !line.ends_with('\n') {
+        assert_eq!(out.read(&mut b).unwrap(), 1, "the helper ended before it was ready: {line:?}");
+        line.push(b[0] as char);
+    }
+    let host_actual = PathBuf::from(
+        line.trim_end_matches(['\r', '\n'])
+            .strip_prefix("hostside-helper ready ")
+            .unwrap_or_else(|| panic!("bad ready line: {line:?}")),
+    );
+    assert_ne!(host_actual, host_path, "helper placed the socket in a private subdirectory");
+    let host_priv = host_actual.parent().unwrap();
+    assert_eq!(host_priv.parent(), Some(host_dir.as_path()));
+    assert!(host_priv.file_name().unwrap().to_str().unwrap().starts_with(".hostside-"));
+    // Use a guest socket path inside a private subdir (different from --sock) to prove shell.rs
+    // takes the path from the ready line rather than building it.
+    let guest_actual = "/work/.hostside-test01/t.sock".to_string();
+    assert_ne!(guest_actual, guest_path);
+    {
+        let mut g = h.fake.lock().unwrap();
+        g.unix_targets.insert(guest_actual.clone(), host_actual);
+        let c = g.vms.get_mut(&vm).unwrap().ws.cmds.get_mut(&id).unwrap();
+        c.log.push((ty::STDOUT, format!("hostside-helper ready {guest_actual}\n").into_bytes()));
+        c.wake.1.notify_all();
+    }
+    let o = tokio::time::timeout(Duration::from_secs(60), shell).await.unwrap().unwrap();
+    assert_eq!(o.code, 3, "the shell's exit status: {o:?}");
+    assert!(o.stdout.contains("hi") && o.stdout.contains("got:hello"), "{o:?}");
+    assert_eq!(helper.wait().unwrap().code(), Some(3));
+    // The helper's command carried the terminal's name and size.
+    assert!(argv.windows(2).any(|w| w[0] == "--rows") && argv.windows(2).any(|w| w[0] == "--cols"), "{argv:?}");
+}
+
+/// The helper's command (/usr/local/bin/hostside-pty in the fake guest), once hostside has started it.
+async fn helper_cmd(h: &H, vm: &str) -> String {
+    loop {
+        let found = {
+            let g = h.fake.lock().unwrap();
+            g.vms[vm].ws.cmds.iter().find(|(_, c)| c.argv.first().map(String::as_str) == Some(HELPER_BIN)).map(|(id, _)| id.clone())
+        };
+        if let Some(id) = found {
+            return id;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn killed(h: &H, vm: &str, id: &str) -> Option<String> {
+    h.fake.lock().unwrap().vms[vm].ws.cmds[id].killed.clone()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shell_whose_stream_fails_stops_its_helper() {
+    let h = start().await;
+    let sock = h.sock("assistant");
+    let name = h.create("assistant", json!({})).await;
+    let vm = h.vm_id(&name);
+    program(&h, HELPER_BIN, Program::Never);
+    let shell = tokio::spawn({
+        let (sock, name) = (sock.clone(), name.clone());
+        async move { hs(&sock, &["shell", &name]).await }
+    });
+    let id = helper_cmd(&h, &vm).await;
+    {
+        // Ready, but nothing listens where the stream goes: its open fails.
+        let mut g = h.fake.lock().unwrap();
+        let c = g.vms.get_mut(&vm).unwrap().ws.cmds.get_mut(&id).unwrap();
+        c.log.push((ty::STDOUT, b"hostside-helper ready /work/.hostside-000000/nope.sock\n".to_vec()));
+        c.wake.1.notify_all();
+    }
+    let o = tokio::time::timeout(Duration::from_secs(60), shell).await.unwrap().unwrap();
+    assert_eq!(o.code, 255, "{o:?}");
+    assert!(killed(&h, &vm, &id).is_some(), "the helper was stopped: {o:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shell_stopped_while_it_starts_stops_its_helper() {
+    let h = start().await;
+    let sock = h.sock("assistant");
+    let name = h.create("assistant", json!({})).await;
+    let vm = h.vm_id(&name);
+    program(&h, HELPER_BIN, Program::Never); // never ready
+    let mut child = tokio::process::Command::new(bin())
+        .arg("--sock")
+        .arg(&sock)
+        .args(["shell", &name])
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let id = helper_cmd(&h, &vm).await;
+    tokio::time::sleep(Duration::from_millis(300)).await; // waiting for the ready line now
+    unsafe { libc::kill(child.id().unwrap() as i32, libc::SIGTERM) };
+    let status = tokio::time::timeout(Duration::from_secs(20), child.wait()).await.unwrap().unwrap();
+    let mut err = String::new();
+    child.stderr.take().unwrap().read_to_string(&mut err).await.ok();
+    assert_eq!(status.code(), Some(128 + libc::SIGTERM), "{err}");
+    assert!(err.contains("before the session opened"), "{err}");
+    assert!(killed(&h, &vm, &id).is_some(), "the helper was stopped: {err}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shell_without_helper_says_so() {
+    let h = start().await;
+    let sock = h.sock("assistant");
+    let name = h.create("assistant", json!({})).await;
+    program(
+        &h,
+        HELPER_BIN,
+        Program::Instant {
+            stderr: vec![b"sb-agent: exec /usr/local/bin/hostside-pty: 2\n".to_vec()],
+            stdout: vec![],
+            exit: 127,
+        },
+    );
+    let o = hs(&sock, &["shell", &name]).await;
+    assert_eq!(o.code, 127, "{o:?}");
+    assert_eq!(
+        o.stderr,
+        "hostside: this sandbox's image has no /usr/local/bin/hostside-pty: build the image again (image/build.sh)\n",
+        "{o:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_socket_rule_and_usage() {
+    let h = start().await;
+    let sock = h.sock("assistant");
+    // $HOSTSIDE_SOCK when there is no --sock.
+    let o = tokio::process::Command::new(bin()).arg("ls").env("HOSTSIDE_SOCK", &sock).output().await.unwrap();
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "no sandboxes\n");
+    // Neither, and no socket at the conventional path: one line saying which to set.
+    let o = tokio::process::Command::new(bin())
+        .arg("ls")
+        .env_remove("HOSTSIDE_SOCK")
+        .env("USER", "hostside-test-nobody")
+        .output()
+        .await
+        .unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(1), "{err}");
+    assert!(err.contains("--sock") && err.contains("HOSTSIDE_SOCK") && err.contains("/run/sandbox-broker/hostside-test-nobody/api.sock"), "{err}");
+    // A socket nobody listens on.
+    let o = hs(&h.dir.join("nobody.sock"), &["ls"]).await;
+    assert!(o.code == 1 && o.stderr.contains("cannot connect"), "{o:?}");
+    // Usage: 2, clap's wording, and the way to the help.
+    let o = hs(&sock, &["frob"]).await;
+    assert!(o.code == 2 && o.stderr.contains("unrecognized subcommand 'frob'") && o.stderr.contains("try '--help'"), "{o:?}");
+    let o = hs(&sock, &["--help"]).await;
+    assert!(o.code == 0 && o.stdout.contains("Usage: hostside"), "{o:?}");
+    // What the hand-written parser accepted, clap still does: the last of a repeated option, an
+    // option's value with a hyphen, and a `--` before the command word refused.
+    let o = hs(&sock, &["--sock", "/nonexistent/a.sock", "ls"]).await;
+    assert!(o.code == 1 && o.stderr.contains("/nonexistent/a.sock"), "the last --sock wins (hs gives the first): {o:?}");
+    let o = tokio::process::Command::new(bin()).args(["--sock", "/nonexistent/a.sock", "--sock"]).arg(&sock).arg("ls").env_remove("HOSTSIDE_SOCK").output().await.unwrap();
+    assert!(o.status.success(), "the last --sock wins: {o:?}");
+    let o = hs(&sock, &["--"]).await;
+    assert!(o.code == 2 && o.stderr.contains("unexpected argument '--' found"), "{o:?}");
+    let o = hs(&sock, &["new", "--git", "https://example.com/r", "--rev", "main", "--from", "sw-a-1"]).await;
+    assert!(o.code == 2 && o.stderr.contains("--rev and --depth go with --git") && o.stderr.contains("Usage: hostside new"), "{o:?}");
+}
+
+/// The help in both its forms, the schema, the completions and `ls -q`: none of them needs
+/// a broker but the last.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn help_schema_completions_and_quiet_ls() {
+    let h = start().await;
+    let sock = h.sock("assistant");
+
+    // Terse by default: one line says what hostside is, the last points at --eli5 and the
+    // schema, and every command and flag is one line.
+    let o = hs(&sock, &["--help"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    assert!(o.stdout.starts_with("A client for the sandbox broker's /v1 API"), "{o:?}");
+    assert!(o.stdout.contains("`hostside CMD --eli5`") && o.stdout.contains("`hostside schema`"), "{o:?}");
+    assert!(o.stdout.contains("  help") && o.stdout.contains(" Print this message"), "{}", o.stdout);
+    assert!(!o.stdout.contains("Exit status"), "the long form stays behind --eli5: {o:?}");
+    let o = hs(&sock, &["run", "-h"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    assert!(o.stdout.starts_with("Run a command in the sandbox") && o.stdout.contains("Usage: hostside run [OPTIONS] <BOX> <CMD>..."), "{o:?}");
+    assert!(o.stdout.contains("      --json    ") && o.stdout.contains("--eli5"), "the globals on every command: {o:?}");
+    assert!(o.stdout.lines().count() < 20, "terse: {o:?}");
+    let o = hs(&sock, &["help", "run"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    assert!(o.stdout.starts_with("Run a command in the sandbox"), "{}", o.stdout);
+    let o = hs(&sock, &["--version"]).await;
+    assert_eq!((o.code, o.stdout.as_str()), (0, "hostside 0.1.0\n"), "{o:?}");
+
+    // --eli5: the long form, alone and beside --help, for the tool and for a command.
+    let o = hs(&sock, &["run", "--eli5"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let run_long = o.stdout.clone();
+    assert!(o.stdout.contains("Exit status: the command's own; 124") && o.stdout.contains("npm test"), "{o:?}");
+    let o2 = hs(&sock, &["run", "--eli5", "--help"]).await;
+    assert_eq!(o.stdout, o2.stdout, "--help beside it changes nothing");
+    let o = hs(&sock, &["--eli5"]).await;
+    assert!(o.code == 0 && o.stdout.contains("The socket is the identity") && o.stdout.contains("Exit status: 0 done"), "{o:?}");
+    assert!(o.stdout.lines().any(|l| l.starts_with("  run ") && l.contains("Run a command in the sandbox")), "one line a command still: {o:?}");
+    // Before the command word, and through `help`, it is the command's long help.
+    for args in [vec!["--eli5", "run"], vec!["help", "run", "--eli5"], vec!["--eli5", "help", "run"]] {
+        let o = hs(&sock, &args).await;
+        assert!(o.code == 0 && o.stdout == run_long, "{args:?}: {o:?}");
+    }
+    let o = hs(&sock, &["help", "--eli5"]).await;
+    assert!(o.code == 0 && o.stdout.contains("The socket is the identity"), "{o:?}");
+    // A trailing command's own --eli5 is the command's.
+    let o = hs(&sock, &["run", "sw-a-1", "ls", "--eli5"]).await;
+    assert!(o.code == 255 && o.stderr.contains("broker_not_found") && o.stdout.is_empty(), "the run went out; no help printed: {o:?}");
+
+    // A similar name is suggested, and it is still a usage error.
+    let o = hs(&sock, &["sho"]).await;
+    assert!(o.code == 2 && o.stderr.contains("'show'"), "{o:?}");
+    let o = hs(&sock, &["cp", "a", "b"]).await;
+    assert!(o.code == 2 && o.stderr.contains("one side must be BOX:PATH") && o.stderr.contains("Usage: hostside cp"), "{o:?}");
+
+    // The schema: one JSON document, every command with its output and its exits, and every flag.
+    let o = hs(&sock, &["schema"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let doc: Value = serde_json::from_str(&o.stdout).unwrap_or_else(|e| panic!("{e}: {o:?}"));
+    assert_eq!(doc["name"], json!("hostside"));
+    assert!(doc["socket"]["rule"].as_array().is_some_and(|r| r.len() == 3), "{doc}");
+    for c in ["ls", "show", "status", "new", "run", "cmds", "logs", "kill", "cp", "profile", "grants", "extend", "resume", "stop", "rm",
+              "forward", "shell", "schema", "completions", "help"] {
+        let c = &doc["commands"][c];
+        assert!(c["stdout"]["human"].is_string() && c["stdout"]["json"].is_string(), "{c}");
+        assert!(c["exit_codes"].as_array().is_some_and(|e| e[0]["code"] == json!(0) || e[0]["code"].is_null()), "{c}");
+        // The globals are on every command; the built-in `help` takes none.
+        let socks = c["flags"].as_array().unwrap().iter().filter(|f| f["long"] == json!("sock")).count();
+        assert_eq!(socks, if c == &doc["commands"]["help"] { 0 } else { 1 }, "{c}");
+    }
+    let run = &doc["commands"]["run"];
+    // The command's own status is null, and the statuses are numbers, in one shape.
+    assert_eq!(run["exit_codes"].as_array().unwrap().iter().map(|e| e["code"].clone()).collect::<Vec<_>>(),
+               vec![Value::Null, json!(124), json!(127), json!(130), json!(255), json!(2), json!(1), json!(0)]);
+    for (name, c) in doc["commands"].as_object().unwrap() {
+        for e in c["exit_codes"].as_array().unwrap() {
+            assert!(e["code"].is_null() || e["code"].is_u64(), "{name}: {e}");
+        }
+    }
+    let new = &doc["commands"]["new"];
+    let flag = |c: &Value, long: &str| c["flags"].as_array().unwrap().iter().find(|f| f["long"] == json!(long)).unwrap().clone();
+    assert_eq!(flag(new, "rev")["requires"], json!(["git"]));
+    assert_eq!(flag(new, "grant")["conflicts"], json!(["grant-set", "no-grants"]));
+    assert_eq!(flag(new, "grant")["repeated"], json!(true));
+    assert_eq!(flag(new, "keep")["default"], Value::Null, "a flag has no default");
+    assert_eq!(flag(&doc["commands"]["kill"], "signal")["default"], json!("TERM"));
+    assert_eq!(flag(&doc["commands"]["ls"], "json")["conflicts"], json!(["quiet"]), "a conflict is on both sides");
+    assert_eq!(doc["commands"]["completions"]["positionals"][0]["name"], json!("SHELL"));
+    assert_eq!(doc["commands"]["completions"]["positionals"][0]["possible_values"], json!(["bash", "zsh", "fish", "elvish", "powershell"]));
+    assert_eq!(run["positionals"][1]["trailing"], json!(true));
+    assert_eq!(doc["commands"]["grants"]["groups"][0]["required"], json!(true));
+    assert_eq!(doc["flags"].as_array().unwrap().iter().map(|f| f["long"].clone()).collect::<Vec<_>>(), vec![json!("version")]);
+
+    // The completions: a script a shell loads.
+    for (shell, first) in [("bash", "_hostside() {"), ("zsh", "#compdef hostside"), ("fish", "# Print an optspec"), ("elvish", "use builtin;"),
+                           ("powershell", "using namespace System.Management.Automation")] {
+        let o = hs(&sock, &["completions", shell]).await;
+        assert!(o.code == 0 && o.stdout.trim_start().starts_with(first) && o.stdout.contains("forward"), "{shell:?}: {o:?}");
+    }
+    let o = hs(&sock, &["completions", "tcsh"]).await;
+    assert!(o.code == 2 && o.stderr.contains("possible values: bash, zsh, fish, elvish, powershell"), "{o:?}");
+
+    // ls -q: the names alone, one per line.
+    let o = hs(&sock, &["ls", "-q"]).await;
+    assert_eq!((o.code, o.stdout.as_str()), (0, ""), "{o:?}");
+    let mut names = Vec::new();
+    for _ in 0..2 {
+        let o = hs(&sock, &["new", "--task", "q"]).await;
+        assert_eq!(o.code, 0, "{o:?}");
+        names.push(o.stdout.trim().to_string());
+    }
+    let o = hs(&sock, &["ls", "-q"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let mut listed: Vec<&str> = o.stdout.lines().collect();
+    listed.sort();
+    names.sort();
+    assert_eq!(listed, names, "{o:?}");
+    let o = hs(&sock, &["ls", "-q", "--json"]).await;
+    assert!(o.code == 2 && o.stderr.contains("cannot be used with"), "{o:?}");
+    for n in names {
+        let o = hs(&sock, &["rm", &n]).await;
+        assert_eq!(o.code, 0, "{o:?}");
+    }
+}

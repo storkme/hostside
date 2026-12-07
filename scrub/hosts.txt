@@ -4,6 +4,8 @@
 # .name for it and every name below it. Each says why it is here.
 
 github.com             # Cargo.lock: the crates index's source; SPEC.md, README.md and docs/: this repository's and git examples' own address
+hostside.dev           # site/index.html and site/docs/*.html (canonical, og:url) and their generator and tests: the site's own public origin (https://hostside.dev/)
+e2b.dev                 # site/index.html: the comparison table cites a public sandbox provider's docs (https://e2b.dev/docs/sandbox/internet-access)
 crates.io-index        # Cargo.lock: the registry index's name inside the source ids, not a host
 .crates.io             # SPEC.md's hosts table and deploy/config.toml: the deps-rust profile, a public registry
 registry.npmjs.org     # deploy/config.toml: the deps-npm profile, a public registry
@@ -12,6 +14,8 @@ security.ubuntu.com    # deploy/config.toml: the deps-e2e profile, a public arch
 pypi.org               # deploy/config.toml: the deps-py profile, a public registry
 files.pythonhosted.org # deploy/config.toml: the deps-py profile, a public registry
 api.vercel.com         # SPEC.md and contract/: the recorded Vercel contract, its public API
+cdn.playwright.dev     # examples/02: a commented opt-in profile for Playwright's browsers, a public CDN
+binaries.prisma.sh     # examples/02: a commented opt-in profile for Prisma's engines, a public host
 pastebin.com           # SPEC.md: a profile example, a public host
 nodejs.org             # image/README.md: where the image's node comes from, public
 sh.rustup.rs           # image/Dockerfile: rustup's own install host, public
@@ -21,5 +25,6 @@ s3.amazonaws.com       # image/fetch-kernel.sh: firecracker's release bucket, pu
 evilexample.org        # docs/runner.md: suffix-matching counterexample (not a real host)
 api.anthropic.com      # deploy/sb-cap.toml and docs/cap.md: the example menu's model API upstream, a public provider
 agents.dev            # scripts/kvm_proof.sh: the TOML table of the held-open stack's agent `dev` (a key path, not a host)
+budgets.dev            # scripts/kvm_proof.sh and scripts/hold_menu_check.py: the budget that agent's sandboxes count in, `[budgets.dev]` since 2026-12-06 (`[cap_groups.dev]` before; a key path, not a host)
 www.w3.org             # site/favicon.svg: the SVG namespace, a name and never fetched
 openfontlicense.org    # site/fonts/OFL.txt: the font licence names its own home

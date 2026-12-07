@@ -45,6 +45,34 @@ fn base_with_files(dir: &Path) -> String {
 /// `[limits]` too small for the state filesystem to be warned about: no `warning:` line.
 const QUIET_LIMITS: &str = "[limits]\ndisks_max_bytes = 1\nstate_reserve_bytes = 1\n";
 
+/// Whether a directory and a file made under `dir` are on one filesystem as `--check-config`
+/// judges it: the binary compares the device number `stat(2)` reports for the kernel and the image
+/// with the state directory's, and the files above are under one directory with it. `false`,
+/// after saying why, where they are not: the host's temporary directory is then on an overlay
+/// filesystem whose upper and lower layers are on two filesystems, where a directory and a file
+/// beside it report different device numbers though a hard link from one to the other holds, so
+/// the check says of every kernel and image that it is not on one filesystem with the state
+/// directory, however they are laid out. These tests assert the whole of the check's output as
+/// root alone (as non-root the files' owners are said first, and that is all they look at), so as
+/// root they skip there; `TMPDIR` on another filesystem runs them.
+fn one_filesystem_for_the_check(dir: &Path) -> bool {
+    let probe = dir.join("probe");
+    std::fs::create_dir(&probe).unwrap();
+    let file = probe.join("file");
+    std::fs::write(&file, b"").unwrap();
+    let (of_dir, of_file) = (sb_runner::linux::stat(&probe).unwrap().dev, sb_runner::linux::stat(&file).unwrap().dev);
+    if of_dir == of_file {
+        return true;
+    }
+    eprintln!(
+        "skipping: under {} a directory reports device number {} and a file beside it {}, so --check-config says of every kernel and image that it is not on one filesystem with the state directory, however they are laid out: an overlay filesystem whose layers are on two filesystems is like this. This test's output cannot be had here; set TMPDIR to a directory on another filesystem to run it",
+        dir.display(),
+        of_dir,
+        of_file
+    );
+    false
+}
+
 /// Runs `sb-runner --check-config` on `text` written to `runner.toml` under `dir`: the exit
 /// code, stdout and stderr.
 fn check(dir: &Path, text: &str) -> (Option<i32>, String, String) {
@@ -57,6 +85,11 @@ fn check(dir: &Path, text: &str) -> (Option<i32>, String, String) {
 #[test]
 fn check_config_refuses_the_capability_keys_on_any_host() {
     let dir = tempfile::tempdir().unwrap();
+    // The first case asserts the whole of the check's output as root: that needs the kernel and
+    // the state directory on one filesystem for the check. As non-root, nothing here needs it.
+    if sb_runner::linux::is_root() && !one_filesystem_for_the_check(dir.path()) {
+        return;
+    }
     let base = base_with_files(dir.path());
     let front = dir.path().join("bin/sb-cap-front");
 
@@ -115,6 +148,9 @@ fn check_config_prints_the_capability_settings_in_force_as_root() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
+    if !one_filesystem_for_the_check(dir.path()) {
+        return;
+    }
     let base = base_with_files(dir.path());
     let front = dir.path().join("bin/sb-cap-front");
     // The last `n` lines of the report, as `--check-config` printed them (two spaces in front).

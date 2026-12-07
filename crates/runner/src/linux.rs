@@ -136,11 +136,17 @@ pub fn statfs_magic(path: &Path) -> io::Result<u64> {
 
 pub const CGROUP2_SUPER_MAGIC: u64 = 0x63677270;
 
-/// The cgroup of the calling process on the unified hierarchy: the path
-/// after `0::` in `/proc/self/cgroup`, relative to the cgroup root (`/`
-/// becomes the empty string).
+/// The cgroup of the calling process on the unified hierarchy: [`parse_own_cgroup`] of
+/// the text of its `/proc/self/cgroup`.
 pub fn own_cgroup() -> io::Result<String> {
-    let text = std::fs::read_to_string("/proc/self/cgroup")?;
+    parse_own_cgroup(&std::fs::read_to_string("/proc/self/cgroup")?)
+}
+
+/// The cgroup of a process on the unified hierarchy, from the text of its `/proc/self/cgroup`:
+/// the path after `0::`, relative to the cgroup root (`/` becomes the empty string).
+/// `NotFound` when there is no `0::` line: the process is on the legacy hierarchy (a line per
+/// controller, each with a path of its own), not the unified one.
+pub fn parse_own_cgroup(text: &str) -> io::Result<String> {
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("0::") {
             return Ok(rest.trim_start_matches('/').to_string());

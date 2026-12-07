@@ -312,8 +312,44 @@ mod tests {
     }
 
     #[test]
+    fn own_cgroup_is_the_path_after_the_unified_line() {
+        // cgroup v2 alone: the one line, and the path relative to the cgroup root.
+        assert_eq!(linux::parse_own_cgroup("0::/system.slice/sb-runner.service\n").unwrap(), "system.slice/sb-runner.service");
+        // The root cgroup (a container's) is the empty string.
+        assert_eq!(linux::parse_own_cgroup("0::/\n").unwrap(), "");
+        // The hybrid layout: the legacy hierarchies' lines, then the unified one, which is found among them.
+        assert_eq!(
+            linux::parse_own_cgroup("12:pids:/system.slice/sb-runner.service\n11:memory:/system.slice/sb-runner.service\n0::/system.slice/sb-runner.service\n").unwrap(),
+            "system.slice/sb-runner.service"
+        );
+    }
+
+    #[test]
+    fn own_cgroup_is_not_had_without_a_unified_line() {
+        // The legacy hierarchy alone (cgroup v1): a line per controller, none `0::`. And no line at all.
+        for text in [
+            "12:pids:/system.slice/sb-runner.service\n11:memory:/system.slice/sb-runner.service\n10:cpu,cpuacct:/system.slice/sb-runner.service\n1:name=systemd:/system.slice/sb-runner.service\n",
+            "",
+        ] {
+            let err = linux::parse_own_cgroup(text).unwrap_err();
+            assert_eq!(
+                (err.kind(), err.to_string().as_str()),
+                (io::ErrorKind::NotFound, "no 0:: line in /proc/self/cgroup: the unified hierarchy is not in use"),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
     fn own_cgroup_reads_the_unified_line() {
-        // Only the shape is checked here; the value is the test runner's.
+        // The real file: only the shape is checked here; the value is the test runner's. A host on
+        // the legacy hierarchy has no `0::` line, and the runner does not start there (`setup`
+        // needs the unified one): said, and skipped. The parsing itself is tested on texts above.
+        let text = fs::read_to_string("/proc/self/cgroup").unwrap();
+        if !text.lines().any(|l| l.starts_with("0::")) {
+            eprintln!("skipping: /proc/self/cgroup has no `0::` line on this host: the unified hierarchy is not in use, and the runner does not start here");
+            return;
+        }
         let cgroup = linux::own_cgroup().unwrap();
         assert!(!cgroup.starts_with('/'));
     }

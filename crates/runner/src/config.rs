@@ -704,6 +704,36 @@ fn first_address(addr: std::net::IpAddr, len: u8) -> std::net::IpAddr {
 mod tests {
     use super::*;
 
+    /// Whether a directory and a file made under `dir` are on one filesystem as the check judges
+    /// it: [`Config::check_filled`] compares the device number `stat(2)` reports for the kernel
+    /// and the image with the state directory's, and the tests below keep all of them under one
+    /// temporary directory. `false`, after saying why, where they are not: the host's temporary
+    /// directory is then on an overlay filesystem whose upper and lower layers are on two
+    /// filesystems (a tmpfs over the root filesystem, say), where a directory and a file beside it
+    /// report different device numbers though a hard link from one to the other holds. There the
+    /// check says of every kernel and image that it is not on one filesystem with the state
+    /// directory, however the test lays them out, and the number of findings these tests count
+    /// cannot be had. A test that counts them skips there; one whose assertions as non-root count
+    /// the `not root` findings alone, which hold there too, skips as root only. `TMPDIR` on
+    /// another filesystem runs it.
+    fn one_filesystem_for_the_check(dir: &Path) -> bool {
+        let probe = dir.join("probe");
+        std::fs::create_dir(&probe).unwrap();
+        let file = probe.join("file");
+        std::fs::write(&file, b"").unwrap();
+        let (of_dir, of_file) = (linux::stat(&probe).unwrap().dev, linux::stat(&file).unwrap().dev);
+        if of_dir == of_file {
+            return true;
+        }
+        eprintln!(
+            "skipping: under {} a directory reports device number {} and a file beside it {}, so the check says of every kernel and image that it is not on one filesystem with the state directory, however they are laid out: an overlay filesystem whose layers are on two filesystems is like this. The findings this test counts cannot be had here; set TMPDIR to a directory on another filesystem to run it",
+            dir.display(),
+            of_dir,
+            of_file
+        );
+        false
+    }
+
     fn text() -> String {
         String::from(
             r#"
@@ -789,6 +819,11 @@ slots = 8
     #[test]
     fn checks_the_files() {
         let dir = tempfile::tempdir().unwrap();
+        // As root the check must pass outright, which needs the kernel and the state directory on
+        // one filesystem for it; as non-root the `not root` findings are counted alone.
+        if linux::is_root() && !one_filesystem_for_the_check(dir.path()) {
+            return;
+        }
         let bin = dir.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
         for name in ["jailer", "firecracker", "sb-proxy"] {
@@ -843,6 +878,9 @@ slots = 8
     #[test]
     fn max_lifetime_accepts_over_24h_and_rejects_zero() {
         let dir = tempfile::tempdir().unwrap();
+        if !one_filesystem_for_the_check(dir.path()) {
+            return;
+        }
         let bin = dir.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
         for name in ["jailer", "firecracker", "sb-proxy"] {
@@ -896,6 +934,9 @@ slots = 8
     fn bundles_are_validated_like_image() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
+        if !one_filesystem_for_the_check(dir.path()) {
+            return;
+        }
         let bin = dir.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
         for name in ["jailer", "firecracker", "sb-proxy"] {
@@ -969,6 +1010,9 @@ slots = 8
     fn cap_config_validation() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
+        if !one_filesystem_for_the_check(dir.path()) {
+            return;
+        }
         let bin = dir.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
         for name in ["jailer", "firecracker", "sb-proxy", "sb-cap-front"] {
@@ -1142,6 +1186,12 @@ slots = 8
     fn cap_service_uid_turns_capabilities_on_and_the_rest_takes_its_defaults() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
+        // As root the loads below must pass outright, which needs the kernel and the state
+        // directory on one filesystem for the check; as non-root the `not root` findings are
+        // counted alone.
+        if linux::is_root() && !one_filesystem_for_the_check(dir.path()) {
+            return;
+        }
         let base = base_with_files(dir.path());
         // The default `cap_front` is `sb-cap-front` beside the running binary: for a test, its own
         // directory. A former run that ended before its cleanup is not to decide this one.

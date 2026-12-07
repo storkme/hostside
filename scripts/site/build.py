@@ -49,6 +49,9 @@ class PageSpec:
     source: str
     start_heading: str | None = None
     end_heading: str | None = None
+    # Site-only first heading. When set, it replaces the Markdown source's
+    # own H1 on the site (the source keeps its H1 for GitHub).
+    h1: str | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -88,6 +91,7 @@ def load_manifest(path: Path = DEFAULT_MANIFEST) -> Manifest:
                     source=entry["source"],
                     start_heading=entry.get("start_heading"),
                     end_heading=entry.get("end_heading"),
+                    h1=entry.get("h1"),
                 )
             )
         sections.append((sec_title, tuple(pages)))
@@ -1194,16 +1198,28 @@ def slice_markdown(
     return "\n".join(lines[start_idx:end_idx]).strip() + "\n"
 
 
-def ensure_h1(md_text: str, title: str) -> str:
-    """Prepend an H1 if the sliced document does not start with one."""
-    for line in md_text.splitlines():
+def ensure_h1(md_text: str, title: str, h1: str | None = None) -> str:
+    """Make the document start with an H1.
+
+    With `h1` set (nav.toml's site title), the document's own first H1 is
+    replaced by it. Without it, an existing H1 is kept as written and a
+    missing one is prepended from `title`.
+    """
+    lines = md_text.splitlines()
+    for idx, line in enumerate(lines):
         if not line.strip():
             continue
         hm = ATX_RE.match(line)
         if hm and len(hm.group(1)) == 1:
+            if h1 is not None:
+                lines[idx] = f"# {h1}"
+                joined = "\n".join(lines)
+                if md_text.endswith("\n") and not joined.endswith("\n"):
+                    joined += "\n"
+                return joined
             return md_text
         break
-    return f"# {title}\n\n{md_text}"
+    return f"# {h1 if h1 is not None else title}\n\n{md_text}"
 
 
 def _parse_link_or_image(
@@ -2274,7 +2290,7 @@ def build_all(
         src_file = root / page.source
         raw = src_file.read_text(encoding="utf-8")
         sliced = slice_markdown(raw, page.start_heading, page.end_heading)
-        sliced = ensure_h1(sliced, page.title)
+        sliced = ensure_h1(sliced, page.title, page.h1)
         sliced_md[page.slug] = sliced
         _, _, ids = convert_markdown(sliced)
         page_ids[page.slug] = ids

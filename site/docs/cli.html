@@ -91,10 +91,12 @@ as it is, so it can do nothing a client of the socket could not do with
 one JSON document, and <code>hostside --eli5</code> explains it to a person (<em>Help, the
 schema, completions</em>).</p>
 <h2 id="install">Install</h2>
-<p>It is built with the workspace:</p>
+<p>The script <code>scripts/install.sh</code> installs it to <code>/usr/local/bin/hostside</code>,
+mode 0755, root-owned. It is also built with the workspace:</p>
 <pre tabindex="0"><code class="language-sh">cargo build --release --locked
 install -m <span class="hl-number">0755</span> target/release/hostside ~/.local/bin/    <span class="hl-comment"># or anywhere on your PATH</span>
 </code></pre>
+<p>Every client user on the host runs <code>hostside</code> to connect to the agent's socket.</p>
 <h2 id="the-socket">The socket</h2>
 <p>The socket is the identity: whoever may connect to an agent's socket is that
 agent, and there is no token (<a href="index.html">README.md</a>, <em>Identity is the

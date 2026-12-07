@@ -198,15 +198,17 @@ before anything starts. A first call, as the client user, is
 <a href="quickstart.html">quickstart.md</a> §1's.</p>
 <h2 id="2-what-the-script-does">2. What the script does</h2>
 <p>As root, from the checkout. Every file is root's. The project's own files
-(the binaries, the kernel, the image, the units, the sysusers snippet and
-the two project tmpfiles snippets) are replaced on every run, through a
-sibling temporary file and a rename, so a running service keeps its old
-file until it is restarted. The two operator tmpfiles files,
+(the binaries, the kernel, the image, the units, the sysusers snippet, the
+two project tmpfiles snippets and the checksum record for hostside) are
+replaced on every run, through a sibling temporary file and a rename (the
+record's write uses the same <code>install_upgrade</code> helper), so a running
+service keeps its old file until it is restarted. The two operator tmpfiles
+files,
 <code>sandbox-broker-clients.conf</code> and <code>sb-cap-callers.conf</code>, are written once,
 if absent, as commented templates, and never replaced. A directory is made
 if it is absent, with the owner and the mode below; one that exists keeps
 its own.</p>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th>path</th><th>owner:group</th><th>mode</th><th>from</th></tr></thead><tbody><tr><td><code>/etc/sysusers.d/sandbox-broker.conf</code></td><td>root:root</td><td>0644</td><td><code>deploy/sandbox-broker.sysusers.conf</code>, applied with <code>systemd-sysusers</code>: the users and groups <code>sandbox-broker</code> and <code>sb-cap</code>, uids allocated at the first run</td></tr><tr><td><code>/opt/sandbox-broker/</code>, <code>/opt/sb-runner/</code>, <code>/opt/sb-cap/</code></td><td>root:root</td><td>0755</td><td>directories</td></tr><tr><td><code>/opt/sandbox-broker/sandbox-broker</code></td><td>root:root</td><td>0755</td><td><code>target/release/sandbox-broker</code></td></tr><tr><td><code>/opt/sb-runner/sb-runner</code>, <code>/opt/sb-runner/sb-proxy</code>, <code>/opt/sb-runner/sb-cap-front</code></td><td>root:root</td><td>0755</td><td><code>target/release/</code></td></tr><tr><td><code>/opt/sb-runner/jailer</code>, <code>/opt/sb-runner/firecracker</code></td><td>root:root</td><td>0755</td><td>the cache's <code>jailer-v1.18.0-x86_64</code>, <code>firecracker-v1.18.0-x86_64</code></td></tr><tr><td><code>/opt/sb-cap/sb-cap</code></td><td>root:root</td><td>0755</td><td><code>target/release/sb-cap</code></td></tr><tr><td><code>/var/lib/sb-runner/</code></td><td>root:root</td><td>0700</td><td>directory</td></tr><tr><td><code>/var/lib/sb-runner/images/</code></td><td>root:root</td><td>0755</td><td>directory</td></tr><tr><td><code>/var/lib/sb-runner/images/vmlinux-6.18.62</code>, <code>/var/lib/sb-runner/images/sandbox-base.ext4</code></td><td>root:root</td><td>0444</td><td>the cache's kernel, <code>image/out/</code>; copied sparse</td></tr><tr><td><code>/etc/systemd/system/sandbox-broker.service</code>, <code>sb-runner.service</code>, <code>sb-cap.service</code></td><td>root:root</td><td>0644</td><td><code>deploy/</code>, as they are</td></tr><tr><td><code>/etc/tmpfiles.d/sandbox-broker.conf</code></td><td>root:root</td><td>0644</td><td><code>deploy/sandbox-broker.tmpfiles.conf</code>: <code>/run/sandbox-broker</code> alone</td></tr><tr><td><code>/etc/tmpfiles.d/sb-cap.conf</code></td><td>root:root</td><td>0644</td><td><code>deploy/sb-cap.tmpfiles.conf</code>: <code>/run/sb-cap</code> alone</td></tr><tr><td><code>/run/sandbox-broker</code></td><td>root:root</td><td>0755</td><td><code>systemd-tmpfiles --create</code> on the two above</td></tr><tr><td><code>/run/sb-cap</code></td><td>sb-cap:sb-cap</td><td>0755</td><td>the same</td></tr><tr><td><code>/etc/sandbox-broker/</code></td><td>root:sandbox-broker</td><td>0750</td><td>directory, for config.toml and runner.toml</td></tr><tr><td><code>/etc/sb-cap/</code>, <code>/etc/sb-cap/conf.d/</code></td><td>root:sb-cap</td><td>0750</td><td>directories</td></tr><tr><td><code>/etc/sb-cap/keys/</code></td><td>sb-cap:sb-cap</td><td>0700</td><td>directory</td></tr><tr><td><code>/etc/tmpfiles.d/sandbox-broker-clients.conf</code></td><td>root:root</td><td>0644</td><td>written once, if absent, as a commented template; never replaced</td></tr><tr><td><code>/etc/tmpfiles.d/sb-cap-callers.conf</code></td><td>root:root</td><td>0644</td><td>the same, for host callers of the gateway</td></tr></tbody></table></div>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>path</th><th>owner:group</th><th>mode</th><th>from</th></tr></thead><tbody><tr><td><code>/etc/sysusers.d/sandbox-broker.conf</code></td><td>root:root</td><td>0644</td><td><code>deploy/sandbox-broker.sysusers.conf</code>, applied with <code>systemd-sysusers</code>: the users and groups <code>sandbox-broker</code> and <code>sb-cap</code>, uids allocated at the first run</td></tr><tr><td><code>/opt/sandbox-broker/</code>, <code>/opt/sb-runner/</code>, <code>/opt/sb-cap/</code></td><td>root:root</td><td>0755</td><td>directories</td></tr><tr><td><code>/opt/sandbox-broker/sandbox-broker</code></td><td>root:root</td><td>0755</td><td><code>target/release/sandbox-broker</code></td></tr><tr><td><code>/opt/sb-runner/sb-runner</code>, <code>/opt/sb-runner/sb-proxy</code>, <code>/opt/sb-runner/sb-cap-front</code></td><td>root:root</td><td>0755</td><td><code>target/release/</code></td></tr><tr><td><code>/opt/sb-runner/jailer</code>, <code>/opt/sb-runner/firecracker</code></td><td>root:root</td><td>0755</td><td>the cache's <code>jailer-v1.18.0-x86_64</code>, <code>firecracker-v1.18.0-x86_64</code></td></tr><tr><td><code>/opt/sb-cap/sb-cap</code></td><td>root:root</td><td>0755</td><td><code>target/release/sb-cap</code></td></tr><tr><td><code>/usr/local/bin/hostside</code></td><td>root:root</td><td>0755</td><td><code>target/release/hostside</code>; the client CLI, see <a href="cli.html">docs/cli.md</a></td></tr><tr><td><code>/usr/local/lib/hostside/</code></td><td>root:root</td><td>0755</td><td>directory holding the checksum record</td></tr><tr><td><code>/usr/local/lib/hostside/hostside.sha256</code></td><td>root:root</td><td>0644</td><td>the checksum record that marks what this script installed; written via sibling temp + rename; <code>--uninstall</code>/<code>--purge</code> leave a non-matching hostside alone</td></tr><tr><td><code>/var/lib/sb-runner/</code></td><td>root:root</td><td>0700</td><td>directory</td></tr><tr><td><code>/var/lib/sb-runner/images/</code></td><td>root:root</td><td>0755</td><td>directory</td></tr><tr><td><code>/var/lib/sb-runner/images/vmlinux-6.18.62</code>, <code>/var/lib/sb-runner/images/sandbox-base.ext4</code></td><td>root:root</td><td>0444</td><td>the cache's kernel, <code>image/out/</code>; copied sparse</td></tr><tr><td><code>/etc/systemd/system/sandbox-broker.service</code>, <code>sb-runner.service</code>, <code>sb-cap.service</code></td><td>root:root</td><td>0644</td><td><code>deploy/</code>, as they are</td></tr><tr><td><code>/etc/tmpfiles.d/sandbox-broker.conf</code></td><td>root:root</td><td>0644</td><td><code>deploy/sandbox-broker.tmpfiles.conf</code>: <code>/run/sandbox-broker</code> alone</td></tr><tr><td><code>/etc/tmpfiles.d/sb-cap.conf</code></td><td>root:root</td><td>0644</td><td><code>deploy/sb-cap.tmpfiles.conf</code>: <code>/run/sb-cap</code> alone</td></tr><tr><td><code>/run/sandbox-broker</code></td><td>root:root</td><td>0755</td><td><code>systemd-tmpfiles --create</code> on the two above</td></tr><tr><td><code>/run/sb-cap</code></td><td>sb-cap:sb-cap</td><td>0755</td><td>the same</td></tr><tr><td><code>/etc/sandbox-broker/</code></td><td>root:sandbox-broker</td><td>0750</td><td>directory, for config.toml and runner.toml</td></tr><tr><td><code>/etc/sb-cap/</code>, <code>/etc/sb-cap/conf.d/</code></td><td>root:sb-cap</td><td>0750</td><td>directories</td></tr><tr><td><code>/etc/sb-cap/keys/</code></td><td>sb-cap:sb-cap</td><td>0700</td><td>directory</td></tr><tr><td><code>/etc/tmpfiles.d/sandbox-broker-clients.conf</code></td><td>root:root</td><td>0644</td><td>written once, if absent, as a commented template; never replaced</td></tr><tr><td><code>/etc/tmpfiles.d/sb-cap-callers.conf</code></td><td>root:root</td><td>0644</td><td>the same, for host callers of the gateway</td></tr></tbody></table></div>
 <p>A directory it has to make (<code>/etc/sysusers.d</code>, <code>/etc/systemd/system</code>,
 <code>/etc/tmpfiles.d</code>, <code>/opt</code>, <code>/var/lib</code>, …) is 0755 root:root whatever the
 umask; then <code>systemctl daemon-reload</code>.</p>
@@ -273,15 +275,20 @@ your configs</em> step follows. Under the last two headings it is no upgrade:
 the units are new to systemd and none is enabled. The lines under the
 three headings are the same:</p>
 <ul>
-<li><code>Replaced:</code> the groups of files that were there (the seven binaries, the
+<li><code>Replaced:</code> the groups of files that were there (the eight binaries, the
 kernel file, the guest image, the three units, the sysusers snippet and
 the two program tmpfiles files), each for itself; after an <code>--uninstall</code>,
-<code>Replaced: the kernel file and the guest image.</code> and <code>Installed anew (absent before):</code> the rest. Over configs alone, <code>Replaced: nothing, as none of the project's files was there; all of them are installed anew.</code></li>
+<code>Replaced: the kernel file and the guest image.</code> and <code>Installed anew (absent before):</code> the rest. Over configs alone, <code>Replaced: nothing, as none of the project's files was there; all of them are installed anew.</code>
+When <code>/usr/local/bin/hostside</code> is a foreign binary (one the script does
+not own and whose content does not match) the <code>Installed anew</code> line does
+not count it: the binary is listed in <code>Kept, untouched:</code> as <code>(not this script's install)</code>, and a one-line notice says the path was left during
+the run.</li>
 <li><code>Kept, untouched:</code>, a list of what was there: everything under the config
 directories that exist (<code>configs, fragments, keys</code>), the operator tmpfiles
 files that exist (<code>yours, never replaced</code>), and everything under each state
 directory that exists, but the kernel file and the guest image under
-<code>/var/lib/sb-runner</code>.</li>
+<code>/var/lib/sb-runner</code>. A foreign <code>/usr/local/bin/hostside</code> is listed
+here as <code>(not this script's install)</code>.</li>
 <li><code>Created now:</code>, a list of what the run made that is not the project's
 own: an operator tmpfiles file that was absent (<code>a commented template, never to be replaced</code>), a config directory that was absent (empty: no
 config file is written). Both lists name a path only as it is: nothing
@@ -308,10 +315,17 @@ systemd, where only a <code>--dry-run</code> runs, it prints both forms of each.
 <p><code>--uninstall</code> stops and disables <code>sandbox-broker</code>, <code>sb-cap</code>, then
 <code>sb-runner</code>: stopping <code>sb-runner</code> ends every guest, since its unit kills
 the whole control group (<code>KillMode=control-group</code>), the guests' proxies
-with it. It then removes the seven binaries, the <code>/opt</code> directories once
-empty, the three units, <code>/etc/tmpfiles.d/sandbox-broker.conf</code>,
-<code>/etc/tmpfiles.d/sb-cap.conf</code> and the sysusers snippet, and reloads
-systemd. It keeps <code>/etc/sandbox-broker</code> and <code>/etc/sb-cap</code> (configs,
+with it. It then removes the eight binaries,
+the <code>/opt</code> directories once empty, the three units,
+<code>/etc/tmpfiles.d/sandbox-broker.conf</code>,
+<code>/etc/tmpfiles.d/sb-cap.conf</code>, the sysusers snippet and the empty
+<code>/usr/local/lib/hostside</code> directory, and reloads systemd.
+<code>/usr/local/bin/hostside</code> is removed only when its checksum matches the
+record at <code>/usr/local/lib/hostside/hostside.sha256</code>: a foreign binary
+(one the script did not install, or that differs from the record) is left
+alone, and the path is listed under <code>Kept (re-run with --uninstall --purge to remove):</code> as <code>(foreign binary)</code>; with <code>--purge</code>, under <code>Kept (foreign binary, left alone):</code>. With <code>--verbose</code> a bare line <code>(foreign binary, left alone)</code> is also printed before the lists. The same check is applied
+by <code>--purge</code> and in <code>--dry-run</code>, so the three agree.
+It keeps <code>/etc/sandbox-broker</code> and <code>/etc/sb-cap</code> (configs,
 fragments, keys), the two operator tmpfiles files, <code>/var/lib/sb-runner</code>
 (the kernel, the image, every guest's disk and record),
 <code>/var/lib/sandbox-broker</code>, <code>/var/lib/sb-cap</code>, the two <code>/run</code> directories

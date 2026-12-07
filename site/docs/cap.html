@@ -4,12 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>The capability gateway · hostside</title>
-<meta name="description" content="As of 2026-12-04: proposal 0005, and the two rules of proposal 0006 (Pull requests of one&#x27;s own), built in crates/cap-gateway. This is the spec of what is">
+<meta name="description" content="This is the design spec of what is built: the capability gateway, sb-cap (crates/cap-gateway), the one process every guest&#x27;s capability front connects to.">
 <link rel="canonical" href="https://hostside.dev/docs/cap.html">
 <meta property="og:type" content="article">
 <meta property="og:site_name" content="hostside">
 <meta property="og:title" content="The capability gateway · hostside">
-<meta property="og:description" content="As of 2026-12-04: proposal 0005, and the two rules of proposal 0006 (Pull requests of one&#x27;s own), built in crates/cap-gateway. This is the spec of what is">
+<meta property="og:description" content="This is the design spec of what is built: the capability gateway, sb-cap (crates/cap-gateway), the one process every guest&#x27;s capability front connects to.">
 <meta name="twitter:card" content="summary">
 <link rel="icon" href="../favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="./docs.css">
@@ -82,12 +82,15 @@
   <main class="content" id="content">
     <article class="doc">
 <aside class="alpha-note" role="note"><strong>Alpha docs.</strong> This is alpha software. These pages have not been thoroughly reviewed yet, and they will change. Read the <a href="./security.html#known-gaps">known gaps</a> before you rely on it, or <a href="https://github.com/storkme/hostside/issues/new/choose">send feedback</a>.</aside>
-<h1 id="the-capability-gateway-sb-cap">The capability gateway (<code>sb-cap</code>)</h1>
-<p><em>As of 2026-12-04: <a href="https://github.com/storkme/hostside/blob/main/docs/proposals/0005-capability-gateway.md">proposal 0005</a>,
-and the two rules of <a href="https://github.com/storkme/hostside/blob/main/docs/proposals/0006-pull-requests-of-ones-own.md">proposal 0006</a>
-(<em>Pull requests of one's own</em>), built in <code>crates/cap-gateway</code>. This is the
-spec of what is built; <em>What was proven</em> says how each part was shown.
-Where it and the code disagree, that is a finding.</em></p>
+<h1 id="the-capability-gateway">The capability gateway</h1>
+<p><em>This is the design spec of what is built: the capability gateway, <code>sb-cap</code>
+(<code>crates/cap-gateway</code>), the one process every guest's capability front
+connects to. It is for engineers who configure the gateway's menu or work on
+it. The client-facing summary is the <a href="channels.html">Ways out</a>
+page's <em>Capabilities</em>, and
+<a href="capabilities.html">capabilities.md</a> walks through it from
+the sandbox's side. <em>What was proven</em> says how each part was shown. Where it
+and the code disagree, that is a finding.</em></p>
 <p>By default a guest holds no credential and has no network of its own. What it may do
 beyond its own disk is on a <strong>menu</strong>: named operations, each with a ceiling,
 each carried out by a <strong>tool</strong> on the host. <code>sb-cap</code> is the one process
@@ -1035,7 +1038,7 @@ method the entry does not take), a <code>POST</code> of a path the entry does no
 is <code>scope</code> (403), and a path outside <code>/call/</code> is <code>bad_request</code> (404). The
 probe is harmless refused; the non-essential traffic switch is what stops the
 CLI making it and the rest of its side traffic.</p>
-<h3 id="what-was-proven">What was proven</h3>
+<h3 id="what-was-proven-for-the-model-relay">What was proven for the model relay</h3>
 <p><code>scripts/kvm_proof.sh</code>, Phase 6 (32 checks): a real Firecracker guest at
 <code>deny-all</code>, the relay started as a detached command, a stand-in model API
 (<code>scripts/mock_model_api.py</code>: <code>x-api-key</code> required, chunked
@@ -1215,7 +1218,7 @@ example gives the fronts (<a href="runner.html">runner.md</a>, <em>Config</em>).
 tenth of a second and syncs, and running guests have their grants
 again, their counters starting from nothing.</li>
 </ul>
-<h2 id="what-was-proven-1">What was proven</h2>
+<h2 id="what-was-proven">What was proven</h2>
 <ul>
 <li><strong><code>cargo test -p sb-cap-gateway</code></strong> (245 tests):
 <ul>
@@ -2044,6 +2047,12 @@ agent writes.</li>
 wants an array or an object in its body (a review with its comments)
 cannot have body rules at all, and is then not read at all.</li>
 </ul>
+<h2 id="history">History</h2>
+<p><em>As of 2026-12-04: <a href="https://github.com/storkme/hostside/blob/main/docs/proposals/0005-capability-gateway.md">proposal 0005</a>
+(one of the numbered proposals, the design records under
+<code>docs/proposals/</code>), and the two rules of
+<a href="https://github.com/storkme/hostside/blob/main/docs/proposals/0006-pull-requests-of-ones-own.md">proposal 0006</a>
+(<em>Pull requests of one's own</em>).</em></p>
       <nav class="pager" aria-label="Adjacent pages">
         <a class="prev" href="./cli.html"><span>Previous</span><strong>← Command-line client</strong></a>
         <a class="next" href="./engine.html"><span>Next</span><strong>Engine →</strong></a>
@@ -2078,13 +2087,14 @@ cannot have body rules at all, and is then not read at all.</li>
 <li class="toc-3"><a href="#the-relay-sb-cap-relay">The relay: sb-cap-relay</a></li>
 <li class="toc-3"><a href="#the-menu-entry">The menu entry</a></li>
 <li class="toc-3"><a href="#the-clients-settings">The client's settings</a></li>
-<li class="toc-3"><a href="#what-was-proven">What was proven</a></li>
+<li class="toc-3"><a href="#what-was-proven-for-the-model-relay">What was proven for the model relay</a></li>
 <li class="toc-2"><a href="#counters-the-audit-metrics-logs">Counters, the audit, metrics, logs</a></li>
 <li class="toc-2"><a href="#running-it">Running it</a></li>
-<li class="toc-2"><a href="#what-was-proven-1">What was proven</a></li>
+<li class="toc-2"><a href="#what-was-proven">What was proven</a></li>
 <li class="toc-2"><a href="#the-live-check">The live check</a></li>
 <li class="toc-3"><a href="#a-local-stack-to-develop-a-consumer-against">A local stack to develop a consumer against</a></li>
 <li class="toc-2"><a href="#known-weaknesses">Known weaknesses</a></li>
+<li class="toc-2"><a href="#history">History</a></li>
 </ul>
 </aside>
 </div>

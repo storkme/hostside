@@ -87,7 +87,9 @@
 <p>(The project is called hostside. Its binaries, crates, config paths and
 identifiers still carry its working name: <code>sandbox-broker</code> and <code>sb-*</code>.)</p>
 <p>hostside gives each agent a Firecracker microVM of its own, on a Linux
-host you run. The machine has a disk and a toolchain and nothing worth
+host you run. Here an <em>agent</em> is one client of the broker: your tooling,
+with a Unix socket of its own (<code>sb-agent</code>, the program that is PID 1 in
+every guest, is not that). The machine has a disk and a toolchain and nothing worth
 stealing: no network card and, by default, no token or key. (An operator can
 deliberately let named environment variables of a command carry a credential
 into a guest, with <code>secret_env_allow</code>; SPEC.md describes it.) Data can reach
@@ -109,7 +111,7 @@ README, a web page or a dependency's install script can steer it. The usual
 answer is a token in the sandbox and an open network. Here, by default, the
 credential stays on the host, the sandbox asks for one named thing, and the host checks
 the request against what you allowed, does it, and keeps a record.
-<a href="../index.html">site/index.html</a> tells this with pictures. The broker has no
+The landing page tells this with pictures. The broker has no
 model in it and never reads command output it is not streaming to the client
 that asked.</p>
 <p><strong>Status: alpha.</strong> It is self-hosted and runs on Linux with KVM only (x86-64).
@@ -125,7 +127,7 @@ guest's agent through the runner's <code>open</code>: it dials nothing on the ne
 <code>sandbox-broker --check-config [PATH]</code> validates a config, refuses a key the
 broker no longer knows, and starts nothing. A create boots a guest in about
 1.8 s on the first host it was deployed to (<a href="runner.html">docs/runner.md</a>,
-<em>Proving it</em>).</p>
+<a href="runner.html#proving-it"><em>Proving it</em></a>).</p>
       <nav class="pager" aria-label="Adjacent pages">
         <span class="spacer" aria-hidden="true"></span>
         <a class="next" href="./install.html"><span>Next</span><strong>Install →</strong></a>

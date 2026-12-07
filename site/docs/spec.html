@@ -4,12 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>API specification · hostside</title>
-<meta name="description" content="Draft, 2026-11-08.">
+<meta name="description" content="This is the broker&#x27;s design specification: what /v1 offers a client, and what the broker does about the runner, the sweep, the audit and the metrics, kept">
 <link rel="canonical" href="https://hostside.dev/docs/spec.html">
 <meta property="og:type" content="article">
 <meta property="og:site_name" content="hostside">
 <meta property="og:title" content="API specification · hostside">
-<meta property="og:description" content="Draft, 2026-11-08.">
+<meta property="og:description" content="This is the broker&#x27;s design specification: what /v1 offers a client, and what the broker does about the runner, the sweep, the audit and the metrics, kept">
 <meta name="twitter:card" content="summary">
 <link rel="icon" href="../favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="./docs.css">
@@ -82,15 +82,13 @@
   <main class="content" id="content">
     <article class="doc">
 <aside class="alpha-note" role="note"><strong>Alpha docs.</strong> This is alpha software. These pages have not been thoroughly reviewed yet, and they will change. Read the <a href="./security.html#known-gaps">known gaps</a> before you rely on it, or <a href="https://github.com/storkme/hostside/issues/new/choose">send feedback</a>.</aside>
-<h1 id="sandbox-broker-spec">sandbox-broker: spec</h1>
-<p><em>Draft, 2026-11-08.</em></p>
-<p><em>Revised 2026-11-29 for step 3 of proposal 0003: the broker no longer
-drives Vercel Sandbox. It drives a <strong>runner</strong> on its own host
-(<a href="runner.html">docs/runner.md</a>), which starts Firecracker guests, and,
-through the runner's <code>open</code>, the <strong>guest agent</strong> inside each one
-(<a href="engine.html">docs/engine.md</a>). <code>/v1</code> keeps its paths, its identity by
-listener and its rules; what changed for a client is noted below where it
-applies.</em></p>
+<h1 id="api-specification">API specification</h1>
+<p><em>This is the broker's design specification: what <code>/v1</code> offers a client, and
+what the broker does about the runner, the sweep, the audit and the metrics,
+kept as written. It is for engineers writing a client against the API or
+working on the broker. The client-facing summary of the API is the
+<a href="channels.html">Ways out</a> page's <em>The control API</em>;
+<a href="quickstart.html">docs/quickstart.md</a> walks through a first session.</em></p>
 <h2 id="what-it-is">What it is</h2>
 <p>A small Rust service on the host that lets the assistant and the bot use sandbox
 guests (Firecracker microVMs, one per sandbox, each with a disk of its own)
@@ -1490,6 +1488,15 @@ client's rule; the broker only knows the agent.</li>
 <li><strong>Output from the VM is untrusted.</strong> A client should cap it and label it
 untrusted before any model sees it.</li>
 </ul>
+<h2 id="history">History</h2>
+<p><em>Draft, 2026-11-08. Revised 2026-11-29 for step 3 of proposal 0003 (the
+numbered proposals under <code>docs/proposals/</code> are this repository's design
+records): the broker no longer drives Vercel Sandbox. It drives a <strong>runner</strong>
+on its own host (<a href="runner.html">docs/runner.md</a>), which starts Firecracker
+guests, and, through the runner's <code>open</code>, the <strong>guest agent</strong> inside each
+one (<a href="engine.html">docs/engine.md</a>). <code>/v1</code> keeps its paths, its identity
+by listener and its rules; what changed for a client is noted where it
+applies in the body.</em></p>
       <nav class="pager" aria-label="Adjacent pages">
         <a class="prev" href="./security.html"><span>Previous</span><strong>← Security model</strong></a>
         <a class="next" href="./cli.html"><span>Next</span><strong>Command-line client →</strong></a>
@@ -1532,6 +1539,7 @@ untrusted before any model sees it.</li>
 <li class="toc-2"><a href="#open">Open</a></li>
 <li class="toc-2"><a href="#settled">Settled</a></li>
 <li class="toc-2"><a href="#how-a-client-uses-it">How a client uses it</a></li>
+<li class="toc-2"><a href="#history">History</a></li>
 </ul>
 </aside>
 </div>

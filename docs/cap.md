@@ -1,10 +1,13 @@
 # The capability gateway (`sb-cap`)
 
-*As of 2026-12-04: [proposal 0005](proposals/0005-capability-gateway.md),
-and the two rules of [proposal 0006](proposals/0006-pull-requests-of-ones-own.md)
-(*Pull requests of one's own*), built in `crates/cap-gateway`. This is the
-spec of what is built; *What was proven* says how each part was shown.
-Where it and the code disagree, that is a finding.*
+*This is the design spec of what is built: the capability gateway, `sb-cap`
+(`crates/cap-gateway`), the one process every guest's capability front
+connects to. It is for engineers who configure the gateway's menu or work on
+it. The client-facing summary is the [Ways out](../site/docs/src/channels.md)
+page's *Capabilities*, and
+[capabilities.md](../site/docs/src/capabilities.md) walks through it from
+the sandbox's side. *What was proven* says how each part was shown. Where it
+and the code disagree, that is a finding.*
 
 By default a guest holds no credential and has no network of its own. What it may do
 beyond its own disk is on a **menu**: named operations, each with a ceiling,
@@ -1171,7 +1174,7 @@ is `scope` (403), and a path outside `/call/` is `bad_request` (404). The
 probe is harmless refused; the non-essential traffic switch is what stops the
 CLI making it and the rest of its side traffic.
 
-### What was proven
+### What was proven for the model relay
 
 `scripts/kvm_proof.sh`, Phase 6 (32 checks): a real Firecracker guest at
 `deny-all`, the relay started as a detached command, a stand-in model API
@@ -2273,3 +2276,11 @@ Of the ownership rule and the body rules (proposal 0006):
 - **Only what the rules can read is sent**, so a route whose upstream
   wants an array or an object in its body (a review with its comments)
   cannot have body rules at all, and is then not read at all.
+
+## History
+
+*As of 2026-12-04: [proposal 0005](proposals/0005-capability-gateway.md)
+(one of the numbered proposals, the design records under
+`docs/proposals/`), and the two rules of
+[proposal 0006](proposals/0006-pull-requests-of-ones-own.md)
+(*Pull requests of one's own*).*

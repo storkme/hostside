@@ -4,12 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>The runner · hostside</title>
-<meta name="description" content="Built (2026-11-29), with the rest of proposal 0003&#x27;s first slice (the first build). This is the host half of what docs/engine.md describes from inside the">
+<meta name="description" content="This page is the design spec of the host half of a sandbox: the service that starts and ends Firecracker guests on the broker&#x27;s host (the runner,">
 <link rel="canonical" href="https://hostside.dev/docs/runner.html">
 <meta property="og:type" content="article">
 <meta property="og:site_name" content="hostside">
 <meta property="og:title" content="The runner · hostside">
-<meta property="og:description" content="Built (2026-11-29), with the rest of proposal 0003&#x27;s first slice (the first build). This is the host half of what docs/engine.md describes from inside the">
+<meta property="og:description" content="This page is the design spec of the host half of a sandbox: the service that starts and ends Firecracker guests on the broker&#x27;s host (the runner,">
 <meta name="twitter:card" content="summary">
 <link rel="icon" href="../favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="./docs.css">
@@ -82,17 +82,20 @@
   <main class="content" id="content">
     <article class="doc">
 <aside class="alpha-note" role="note"><strong>Alpha docs.</strong> This is alpha software. These pages have not been thoroughly reviewed yet, and they will change. Read the <a href="./security.html#known-gaps">known gaps</a> before you rely on it, or <a href="https://github.com/storkme/hostside/issues/new/choose">send feedback</a>.</aside>
-<h1 id="the-runner-and-the-proxy-step-2-of-proposal-0003">The runner and the proxy: step 2 of proposal 0003</h1>
-<p><em>Built (2026-11-29), with the rest of proposal 0003's first slice (the first build). This is the host half of what <code>docs/engine.md</code>
-describes from inside the guest: the service that starts and ends Firecracker
-guests, and the checking proxy that is a guest's only way out. <strong>Both are
-built</strong> (<code>crates/runner</code> and <code>crates/proxy</code>; their sections say what the code
-does, and <em>Proving it</em> what was shown). <strong>This file is the authority for the
-host</strong>; the broker's side (its runner client, step 3) is <code>SPEC.md</code>. Why it is so: <code>docs/decisions/</code>, ADR-0001 (Firecracker and the
+<h1 id="the-runner">The runner</h1>
+<p><em>This page is the design spec of the host half of a sandbox: the service
+that starts and ends Firecracker guests on the broker's host (the
+<strong>runner</strong>, <code>crates/runner</code>), and the checking proxy that is a guest's only
+way out (<code>crates/proxy</code>). It is the host half of what
+<a href="engine.html">docs/engine.md</a> describes from inside the guest. It is written
+for engineers who operate or change that host side; the broker's side (its
+runner client) is <code>SPEC.md</code>, and <strong>this file is the authority for the
+host</strong>. Why it is so: <code>docs/decisions/</code>, ADR-0001 (Firecracker and the
 jailer), ADR-0005 (the first runner), ADR-0007 (a proxy
-process per guest) and ADR-0008 (HTTP over Unix sockets). Two reviews of this spec on
-2026-11-29 (a security read and a feasibility read, both verified against the
-v1.18 binaries where they could be) are folded in.</em></p>
+process per guest) and ADR-0008 (HTTP over Unix sockets). What a guest may
+reach over the network, as a client sees it, is the
+<a href="channels.html">Ways out</a> page's <em>Network by hostname</em>;
+<a href="quickstart.html">docs/quickstart.md</a> walks through the calls.</em></p>
 <p>Walls kept, from proposal 0003: <strong>H-5</strong> the runner holds no credential and
 admits the broker alone; <strong>H-6</strong> a guest has no network device, every
 connection it makes is judged by name, and every answer of its lookup by the
@@ -1067,6 +1070,14 @@ end-to-end runs, on a development machine or on the first host.</li>
 <code>MemoryMax</code>, two guests building at once, and a runner restart with
 guests running (all proven under docker).</li>
 </ul>
+<h2 id="history">History</h2>
+<p><em>Built (2026-11-29), and deployed on the broker's host with the rest of
+proposal 0003's first slice (the first build; the numbered proposals under
+<code>docs/proposals/</code> are this repository's design records). Both were built
+together; their sections say what the code does, and <em>Proving it</em> what was
+shown. Two reviews of this spec on 2026-11-29 (a security read and a
+feasibility read, both verified against the v1.18 binaries where they could
+be) are folded in.</em></p>
       <nav class="pager" aria-label="Adjacent pages">
         <a class="prev" href="./config-map.html"><span>Previous</span><strong>← Config map</strong></a>
         <a class="next" href="./security.html"><span>Next</span><strong>Security model →</strong></a>
@@ -1097,6 +1108,7 @@ guests running (all proven under docker).</li>
 <li class="toc-2"><a href="#the-brokers-side-step-3-sketched">The broker's side (step 3, sketched)</a></li>
 <li class="toc-2"><a href="#proving-it">Proving it</a></li>
 <li class="toc-2"><a href="#known-gaps-2026-11-29">Known gaps (2026-11-29)</a></li>
+<li class="toc-2"><a href="#history">History</a></li>
 </ul>
 </aside>
 </div>

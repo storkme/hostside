@@ -10,12 +10,15 @@ schema, completions*).
 
 ## Install
 
-It is built with the workspace:
+The script `scripts/install.sh` installs it to `/usr/local/bin/hostside`,
+mode 0755, root-owned. It is also built with the workspace:
 
 ```sh
 cargo build --release --locked
 install -m 0755 target/release/hostside ~/.local/bin/    # or anywhere on your PATH
 ```
+
+Every client user on the host runs `hostside` to connect to the agent's socket.
 
 ## The socket
 

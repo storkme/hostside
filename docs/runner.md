@@ -1,15 +1,18 @@
 # The runner and the proxy: step 2 of proposal 0003
 
-*Built (2026-11-29), with the rest of proposal 0003's first slice (the first build). This is the host half of what `docs/engine.md`
-describes from inside the guest: the service that starts and ends Firecracker
-guests, and the checking proxy that is a guest's only way out. **Both are
-built** (`crates/runner` and `crates/proxy`; their sections say what the code
-does, and *Proving it* what was shown). **This file is the authority for the
-host**; the broker's side (its runner client, step 3) is `SPEC.md`. Why it is so: `docs/decisions/`, ADR-0001 (Firecracker and the
+*This page is the design spec of the host half of a sandbox: the service
+that starts and ends Firecracker guests on the broker's host (the
+**runner**, `crates/runner`), and the checking proxy that is a guest's only
+way out (`crates/proxy`). It is the host half of what
+[docs/engine.md](engine.md) describes from inside the guest. It is written
+for engineers who operate or change that host side; the broker's side (its
+runner client) is `SPEC.md`, and **this file is the authority for the
+host**. Why it is so: `docs/decisions/`, ADR-0001 (Firecracker and the
 jailer), ADR-0005 (the first runner), ADR-0007 (a proxy
-process per guest) and ADR-0008 (HTTP over Unix sockets). Two reviews of this spec on
-2026-11-29 (a security read and a feasibility read, both verified against the
-v1.18 binaries where they could be) are folded in.*
+process per guest) and ADR-0008 (HTTP over Unix sockets). What a guest may
+reach over the network, as a client sees it, is the
+[Ways out](../site/docs/src/channels.md) page's *Network by hostname*;
+[docs/quickstart.md](quickstart.md) walks through the calls.*
 
 Walls kept, from proposal 0003: **H-5** the runner holds no credential and
 admits the broker alone; **H-6** a guest has no network device, every
@@ -1142,3 +1145,13 @@ github through it (above).
 - **Untried on the first host**: a guest's out-of-memory kill under the unit's
   `MemoryMax`, two guests building at once, and a runner restart with
   guests running (all proven under docker).
+
+## History
+
+*Built (2026-11-29), and deployed on the broker's host with the rest of
+proposal 0003's first slice (the first build; the numbered proposals under
+`docs/proposals/` are this repository's design records). Both were built
+together; their sections say what the code does, and *Proving it* what was
+shown. Two reviews of this spec on 2026-11-29 (a security read and a
+feasibility read, both verified against the v1.18 binaries where they could
+be) are folded in.*

@@ -9,10 +9,6 @@ vm_uid_base = 900000
 proxy_uid_base = 910000
 slots = 4
 
-cap_front = "/opt/sb-runner/sb-cap-front"
-cap_uid_base = 920000
-cap_front_sock = "/run/sb-cap/front.sock"
-cap_register_sock = "/run/sb-cap/register.sock"
-cap_service_uid = 950
+cap_service_uid = "sb-cap"
 
 bundles = { claude-bundle = "/var/lib/sb-runner/images/claude-bundle.ext4" }

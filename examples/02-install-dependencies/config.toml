@@ -3,14 +3,12 @@ db_path = "/var/lib/sandbox-broker/broker.db"
 [runners.main]
 socket = "/run/sb-runner/api.sock"
 
-[cap_groups.default]
+[budgets.default]
 
 [agents.assistant]
-cap_group = "default"
-listen = { kind = "unix", path = "/run/sandbox-broker/assistant/api.sock", uid = "assistant" }
-timeout_max_ms = 1800000
-extend_max_ms = 600000
-switch = "own-profiles"
+budget = "default"
+listen = { path = "/run/sandbox-broker/assistant/api.sock", uid = "assistant" }
+widen = "own-profiles"
 profiles.deps-npm = { allow = ["registry.npmjs.org"] }
 
 # Opt-in profiles, commented out. Some installs fetch more than a registry

@@ -173,6 +173,59 @@ class ConverterTest(unittest.TestCase):
         self.assertNotIn("After", sliced)
 
 
+class H1OverrideTest(unittest.TestCase):
+    def test_no_override_keeps_markdown_h1(self) -> None:
+        md = "# Own title: step 2 of proposal 0003\n\nBody.\n"
+        self.assertEqual(build.ensure_h1(md, "Nav title"), md)
+
+    def test_override_replaces_markdown_h1(self) -> None:
+        md = "# The runner and the proxy: step 2 of proposal 0003\n\nBody.\n"
+        self.assertEqual(
+            build.ensure_h1(md, "The runner", "The runner"),
+            "# The runner\n\nBody.\n",
+        )
+
+    def test_override_prepends_when_document_has_no_h1(self) -> None:
+        md = "## Straight to sections\n\nBody.\n"
+        self.assertEqual(
+            build.ensure_h1(md, "Engine", "The engine"),
+            "# The engine\n\n## Straight to sections\n\nBody.\n",
+        )
+        self.assertEqual(
+            build.ensure_h1(md, "Engine"),
+            "# Engine\n\n## Straight to sections\n\nBody.\n",
+        )
+
+    def test_manifest_h1_overrides_markdown_h1_in_built_page(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "docs").mkdir()
+            (root / "docs" / "thing.md").write_text(
+                "# The thing: step 2 of proposal 0003\n\nOpening line.\n\n"
+                "## A section\n\nText.\n",
+                encoding="utf-8",
+            )
+            manifest = root / "nav.toml"
+            manifest.write_text(
+                'github_base = "https://github.com/example/repo/blob/main/"\n'
+                "[[sections]]\n"
+                'title = "Reference"\n'
+                "  [[sections.pages]]\n"
+                '  slug = "thing"\n'
+                '  title = "The thing"\n'
+                '  source = "docs/thing.md"\n'
+                '  h1 = "The thing"\n',
+                encoding="utf-8",
+            )
+            outputs = build.build_all(root=root, manifest_path=manifest)
+            page = outputs["thing.html"]
+            self.assertIn('<h1 id="the-thing">The thing</h1>', page)
+            self.assertNotIn("proposal-0003", page)
+            self.assertIn('<h2 id="a-section">A section</h2>', page)
+            # The generated H1 carries the site title, not the source's.
+            self.assertNotIn("step 2 of proposal", page)
+
+
 class LinkRewritingTest(unittest.TestCase):
     def test_link_rewriting_rules(self) -> None:
         p_index = build.PageSpec("Start", "index", "Overview", "README.md", None, "Requirements")

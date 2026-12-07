@@ -95,17 +95,14 @@ different user:</p>
 <h2 id="1-one-agent-that-only-runs-commands">1. One agent that only runs commands</h2>
 <p>A client gets sandboxes with no network (<code>deny-all</code>, built in) and no capability. The runner and the units are deploy/'s as they are; no gateway is needed.</p>
 <p><code>config.toml</code>:</p>
-<pre tabindex="0"><code class="language-toml"><span class="hl-section">[cap_groups.assistant]</span>
+<pre tabindex="0"><code class="language-toml"><span class="hl-section">[budgets.assistant]</span>
 <span class="hl-key">max_vcpus</span> <span class="hl-punct">=</span> <span class="hl-number">2</span>
 
 <span class="hl-section">[agents.assistant]</span>
-<span class="hl-key">cap_group</span> <span class="hl-punct">=</span> <span class="hl-string">"assistant"</span>
-<span class="hl-key">listen</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"unix"</span><span class="hl-punct">,</span> <span class="hl-key">path</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/sandbox-broker/assistant/api.sock"</span><span class="hl-punct">,</span> <span class="hl-key">uid</span> <span class="hl-punct">=</span> <span class="hl-string">"assistant-watch"</span> <span class="hl-punct">}</span>
-<span class="hl-key">switch</span> <span class="hl-punct">=</span> <span class="hl-string">"tighten-only"</span>
+<span class="hl-key">budget</span> <span class="hl-punct">=</span> <span class="hl-string">"assistant"</span>
+<span class="hl-key">listen</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">path</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/sandbox-broker/assistant/api.sock"</span><span class="hl-punct">,</span> <span class="hl-key">uid</span> <span class="hl-punct">=</span> <span class="hl-string">"assistant-watch"</span> <span class="hl-punct">}</span>
 <span class="hl-key">timeout_max_ms</span> <span class="hl-punct">=</span> <span class="hl-number">2700000</span>
-<span class="hl-key">extend_max_ms</span> <span class="hl-punct">=</span> <span class="hl-number">600000</span>
-<span class="hl-key">mem_mb_default</span> <span class="hl-punct">=</span> <span class="hl-number">512</span>
-<span class="hl-key">disk_mb_default</span> <span class="hl-punct">=</span> <span class="hl-number">2048</span>
+<span class="hl-key">disk_mib_default</span> <span class="hl-punct">=</span> <span class="hl-number">2048</span>
 </code></pre>
 <p><code>/etc/tmpfiles.d/sandbox-broker-clients.conf</code> (the operator's; docs/install.md):</p>
 <pre tabindex="0"><code>d /run/sandbox-broker/assistant  2750 sandbox-broker assistant-watch -
@@ -114,13 +111,13 @@ different user:</p>
 <h2 id="2-dependency-installs">2. Dependency installs</h2>
 <p>A sandbox may open the network to a registry's hosts for a while, then goes back to <code>deny-all</code>; sized for a real Rust build.</p>
 <p><code>config.toml</code>, in the agent's table:</p>
-<pre tabindex="0"><code class="language-toml"><span class="hl-key">switch</span> <span class="hl-punct">=</span> <span class="hl-string">"own-profiles"</span>
-<span class="hl-key">mem_mb_max</span> <span class="hl-punct">=</span> <span class="hl-number">4096</span>
-<span class="hl-key">disk_mb_max</span> <span class="hl-punct">=</span> <span class="hl-number">24576</span>
+<pre tabindex="0"><code class="language-toml"><span class="hl-key">widen</span> <span class="hl-punct">=</span> <span class="hl-string">"own-profiles"</span>
+<span class="hl-key">mem_mib_max</span> <span class="hl-punct">=</span> <span class="hl-number">4096</span>
+<span class="hl-key">disk_mib_max</span> <span class="hl-punct">=</span> <span class="hl-number">24576</span>
 <span class="hl-key">profiles</span><span class="hl-punct">.</span><span class="hl-key">deps-npm</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">allow</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"registry.npmjs.org"</span><span class="hl-punct">]</span> <span class="hl-punct">}</span>
 <span class="hl-key">profiles</span><span class="hl-punct">.</span><span class="hl-key">deps-rust</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">allow</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"index.crates.io"</span><span class="hl-punct">,</span> <span class="hl-string">"static.crates.io"</span><span class="hl-punct">]</span><span class="hl-punct">,</span> <span class="hl-key">open_secs</span> <span class="hl-punct">=</span> <span class="hl-number">1800</span> <span class="hl-punct">}</span>
 </code></pre>
-<p><code>switch = "own-profiles"</code> lets a running sandbox move between <code>deny-all</code> and the agent's own allowlist profiles (never to <code>allow-all</code>). With <code>tighten-only</code> a running sandbox can only narrow: to a subset of what it has, or to <code>deny-all</code>. After a control <code>revoke</code> a sandbox is held to <code>tighten-only</code> whatever the agent's switch. A profile is open for <code>[sweep] network_open_secs</code> (900 in deploy/), or its own <code>open_secs</code> (60 to 86400, and more than <code>[sweep] network_warn_secs</code>). The sizes are recipe 6's, a build of 2 vCPUs, 4 GB and a 24 GB disk.</p>
+<p><code>widen = "own-profiles"</code> lets a running sandbox move between <code>deny-all</code> and the agent's own allowlist profiles (never to <code>allow-all</code>). With <code>tighten-only</code> (the default, which is the only option when no profile is given) a running sandbox can only narrow: to a subset of what it has, or to <code>deny-all</code>. After a control <code>revoke</code> a sandbox is held to <code>tighten-only</code> whatever the agent's <code>widen</code>. A profile is open for <code>[sweep] network_open_secs</code> (900 in deploy/), or its own <code>open_secs</code> (60 to 86400, and more than <code>[sweep] network_warn_secs</code>). The sizes are recipe 6's, a build of 2 vCPUs, 4 GB and a 24 GB disk.</p>
 <p><code>runner.toml</code>, <code>[limits]</code> (what <code>kvm_proof.sh</code> derives for two such guests at once, and four disks kept or running):</p>
 <pre tabindex="0"><code class="language-toml"><span class="hl-key">mem_mib_max</span> <span class="hl-punct">=</span> <span class="hl-number">4096</span>                 <span class="hl-comment"># the default is 2048</span>
 <span class="hl-key">mem_budget_mib</span> <span class="hl-punct">=</span> <span class="hl-number">8640</span>              <span class="hl-comment"># 2 x (4096 + 128 + 64 + 32)</span>
@@ -142,7 +139,6 @@ different user:</p>
 <span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"git_fetch"</span>
 <span class="hl-key">upstream</span> <span class="hl-punct">=</span> <span class="hl-string">"github"</span>
 <span class="hl-key">permissions</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">contents</span> <span class="hl-punct">=</span> <span class="hl-string">"read"</span> <span class="hl-punct">}</span>
-<span class="hl-key">ceiling</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">per_day</span> <span class="hl-punct">=</span> <span class="hl-number">200</span><span class="hl-punct">,</span> <span class="hl-key">per_minute</span> <span class="hl-punct">=</span> <span class="hl-number">20</span><span class="hl-punct">,</span> <span class="hl-key">concurrent</span> <span class="hl-punct">=</span> <span class="hl-number">4</span><span class="hl-punct">,</span> <span class="hl-key">body_max_bytes</span> <span class="hl-punct">=</span> <span class="hl-number">2097152</span><span class="hl-punct">,</span> <span class="hl-key">response_max_bytes</span> <span class="hl-punct">=</span> <span class="hl-number">268435456</span> <span class="hl-punct">}</span>
 
 <span class="hl-section">[capabilities."git.push"]</span>
 <span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"git_push"</span>
@@ -150,7 +146,6 @@ different user:</p>
 <span class="hl-key">permissions</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">contents</span> <span class="hl-punct">=</span> <span class="hl-string">"write"</span> <span class="hl-punct">}</span>
 <span class="hl-key">branch_prefix</span> <span class="hl-punct">=</span> <span class="hl-string">"bot/"</span>
 <span class="hl-key">allow_update_existing</span> <span class="hl-punct">=</span> <span class="hl-keyword">true</span>
-<span class="hl-key">ceiling</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">per_day</span> <span class="hl-punct">=</span> <span class="hl-number">100</span><span class="hl-punct">,</span> <span class="hl-key">per_minute</span> <span class="hl-punct">=</span> <span class="hl-number">10</span><span class="hl-punct">,</span> <span class="hl-key">concurrent</span> <span class="hl-punct">=</span> <span class="hl-number">2</span><span class="hl-punct">,</span> <span class="hl-key">pack_max_bytes</span> <span class="hl-punct">=</span> <span class="hl-number">16777216</span><span class="hl-punct">,</span> <span class="hl-key">response_max_bytes</span> <span class="hl-punct">=</span> <span class="hl-number">1048576</span> <span class="hl-punct">}</span>
 
 <span class="hl-section">[capabilities."github.pr"]</span>
 <span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"http_route"</span>
@@ -164,28 +159,30 @@ different user:</p>
 <span class="hl-key">body_keys</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"title"</span><span class="hl-punct">,</span> <span class="hl-string">"body"</span><span class="hl-punct">,</span> <span class="hl-string">"head"</span><span class="hl-punct">,</span> <span class="hl-string">"base"</span><span class="hl-punct">,</span> <span class="hl-string">"draft"</span><span class="hl-punct">]</span>
 <span class="hl-key">github_pull_head_prefix</span> <span class="hl-punct">=</span> <span class="hl-string">"bot/"</span>
 <span class="hl-key">github_pull_head_key</span> <span class="hl-punct">=</span> <span class="hl-string">"head"</span>
-<span class="hl-key">ceiling</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">per_day</span> <span class="hl-punct">=</span> <span class="hl-number">50</span><span class="hl-punct">,</span> <span class="hl-key">per_minute</span> <span class="hl-punct">=</span> <span class="hl-number">5</span><span class="hl-punct">,</span> <span class="hl-key">concurrent</span> <span class="hl-punct">=</span> <span class="hl-number">2</span><span class="hl-punct">,</span> <span class="hl-key">body_max_bytes</span> <span class="hl-punct">=</span> <span class="hl-number">65536</span><span class="hl-punct">,</span> <span class="hl-key">response_max_bytes</span> <span class="hl-punct">=</span> <span class="hl-number">1048576</span> <span class="hl-punct">}</span>
 </code></pre>
 <p>The App's key goes in <code>/etc/sb-cap/keys/github-app.pem</code>, owned by <code>sb-cap</code>, mode 0400, in a directory of its own at 0700. deploy/sb-cap.toml also has the reads and writes of one's own pull requests (<code>github.pr.read</code>, <code>github.pr.comment</code>, <code>github.pr.close</code>, …), granted the same way.</p>
-<p><code>runner.toml</code>, the five keys deploy/ has commented out:</p>
-<pre tabindex="0"><code class="language-toml"><span class="hl-key">cap_front</span> <span class="hl-punct">=</span> <span class="hl-string">"/opt/sb-runner/sb-cap-front"</span>
-<span class="hl-key">cap_uid_base</span> <span class="hl-punct">=</span> <span class="hl-number">920000</span>
-<span class="hl-key">cap_front_sock</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/sb-cap/front.sock"</span>
-<span class="hl-key">cap_register_sock</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/sb-cap/register.sock"</span>
-<span class="hl-key">cap_service_uid</span> <span class="hl-punct">=</span> <span class="hl-number">950</span>                 <span class="hl-comment"># id -u sb-cap</span>
+<p>Each capability above leaves <code>ceiling</code> out: every key of it takes its kind's default (docs/cap.md, <em>Each kind's default ceiling</em>).</p>
+<p><code>runner.toml</code>, the key that turns capabilities on:</p>
+<pre tabindex="0"><code class="language-toml"><span class="hl-key">cap_service_uid</span> <span class="hl-punct">=</span> <span class="hl-string">"sb-cap"</span>
 </code></pre>
+<p>With <code>cap_service_uid</code> set, the other four keys (<code>cap_front</code>, <code>cap_uid_base</code>, <code>cap_front_sock</code>, <code>cap_register_sock</code>) take their defaults (docs/runner.md, <em>Config</em>).</p>
 <p><code>config.toml</code>, for the agent:</p>
 <pre tabindex="0"><code class="language-toml"><span class="hl-section">[agents.chatbot-a]</span>
 <span class="hl-comment"># ...</span>
 <span class="hl-key">grant_sets</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">read</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"git.fetch"</span><span class="hl-punct">]</span><span class="hl-punct">,</span> <span class="hl-key">work</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"git.fetch"</span><span class="hl-punct">,</span> <span class="hl-string">"git.push"</span><span class="hl-punct">,</span> <span class="hl-string">"github.pr"</span><span class="hl-punct">]</span> <span class="hl-punct">}</span>
 
+<span class="hl-section">[agents.chatbot-a.scopes.pr]</span>
+<span class="hl-key">repos</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"example-org/example-repo"</span><span class="hl-punct">]</span>
+<span class="hl-key">branch_prefix</span> <span class="hl-punct">=</span> <span class="hl-string">"bot/"</span>
+
 <span class="hl-section">[agents.chatbot-a.grants."git.fetch"]</span>
 <span class="hl-key">scope</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">repos</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"example-org/example-repo"</span><span class="hl-punct">]</span> <span class="hl-punct">}</span>
 <span class="hl-section">[agents.chatbot-a.grants."git.push"]</span>
-<span class="hl-key">scope</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">repos</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"example-org/example-repo"</span><span class="hl-punct">]</span><span class="hl-punct">,</span> <span class="hl-key">branch_prefix</span> <span class="hl-punct">=</span> <span class="hl-string">"bot/"</span> <span class="hl-punct">}</span>
+<span class="hl-key">scope</span> <span class="hl-punct">=</span> <span class="hl-string">"pr"</span>
 <span class="hl-section">[agents.chatbot-a.grants."github.pr"]</span>
-<span class="hl-key">scope</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">repos</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"example-org/example-repo"</span><span class="hl-punct">]</span><span class="hl-punct">,</span> <span class="hl-key">branch_prefix</span> <span class="hl-punct">=</span> <span class="hl-string">"bot/"</span> <span class="hl-punct">}</span>
+<span class="hl-key">scope</span> <span class="hl-punct">=</span> <span class="hl-string">"pr"</span>
 </code></pre>
+<p>A scope written once as <code>[agents.&lt;name&gt;.scopes.&lt;name&gt;]</code> is named by the grants that share it, saving a repeated table.</p>
 <p>A create names a set (<code>"grant_set": "work"</code>) or a list (<code>"grants": [...]</code>); with neither it gets <code>default_grant_set</code> if the agent has one, else no grant. The gateway's unit and tmpfiles snippet go in as deploy/ has them.</p>
 <p><strong>Check it:</strong> all three checks. <strong>Runnable:</strong> recipe 1 (publish a branch) and recipe 5 (narrow while working, wider to publish).</p>
 <h2 id="4-a-model-cli-in-the-sandbox-its-key-on-the-host">4. A model CLI in the sandbox, its key on the host</h2>
@@ -208,11 +205,11 @@ different user:</p>
 </code></pre>
 <p>deploy/sb-cap.toml also has <code>model.count_tokens</code>, and says what the operator takes on: anything in a sandbox holding the grant can spend the key, and the prompts leave for the provider whatever the profile. The key file is an API key (not a subscription login), owned by <code>sb-cap</code>, mode 0400.</p>
 <p>The CLI reaches the guest as a bundle: a read-only ext4 image holding the CLI's binary, mounted at <code>/opt/bundle</code>. Its build lives in <code>scripts/kvm_proof.sh</code> today (<code>mke2fs -d</code> over a directory with the binary, then owned by root, mode 0444); nothing else in the repository makes one. <code>runner.toml</code> names it, on <code>state_dir</code>'s filesystem: <code>bundles = { claude-bundle = "/var/lib/sb-runner/images/claude-bundle.ext4" }</code>.</p>
-<p><code>config.toml</code>, plus the runner's five <code>cap_*</code> keys of setup 3:</p>
+<p><code>config.toml</code> (with the runner's <code>cap_service_uid = "sb-cap"</code> from setup 3):</p>
 <pre tabindex="0"><code class="language-toml"><span class="hl-section">[agents.chatbot-a]</span>
 <span class="hl-comment"># ...</span>
-<span class="hl-key">mem_mb_default</span> <span class="hl-punct">=</span> <span class="hl-number">1024</span>
-<span class="hl-key">disk_mb_default</span> <span class="hl-punct">=</span> <span class="hl-number">2048</span>
+<span class="hl-key">mem_mib_default</span> <span class="hl-punct">=</span> <span class="hl-number">1024</span>
+<span class="hl-key">disk_mib_default</span> <span class="hl-punct">=</span> <span class="hl-number">2048</span>
 <span class="hl-key">bundle</span> <span class="hl-punct">=</span> <span class="hl-string">"claude-bundle"</span>
 
 <span class="hl-section">[agents.chatbot-a.grants."model.messages"]</span>
@@ -248,35 +245,32 @@ different user:</p>
 <span class="hl-key">allow_prefixes</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"/mcp"</span><span class="hl-punct">]</span>
 <span class="hl-key">ceiling</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">per_day</span> <span class="hl-punct">=</span> <span class="hl-number">10000</span><span class="hl-punct">,</span> <span class="hl-key">per_minute</span> <span class="hl-punct">=</span> <span class="hl-number">600</span><span class="hl-punct">,</span> <span class="hl-key">concurrent</span> <span class="hl-punct">=</span> <span class="hl-number">4</span><span class="hl-punct">,</span> <span class="hl-key">body_max_bytes</span> <span class="hl-punct">=</span> <span class="hl-number">4194304</span><span class="hl-punct">,</span> <span class="hl-key">response_max_bytes</span> <span class="hl-punct">=</span> <span class="hl-number">8388608</span> <span class="hl-punct">}</span>
 
-<span class="hl-section">[agents.chatbot-a]</span>
+<span class="hl-section">[host_callers.chatbot-a]</span>
 <span class="hl-key">listen</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">path</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/sb-cap/agents/chatbot-a/api.sock"</span><span class="hl-punct">,</span> <span class="hl-key">uid</span> <span class="hl-punct">=</span> <span class="hl-string">"chatbot"</span> <span class="hl-punct">}</span>
-<span class="hl-section">[agents.chatbot-a.grants."jira.mcp"]</span>
+<span class="hl-section">[host_callers.chatbot-a.grants."jira.mcp"]</span>
 </code></pre>
-<p>An MCP server over streamable HTTP needs <code>mcp-session-id</code> and <code>mcp-protocol-version</code> in <code>allow_headers</code>, and <code>DELETE</code> to end a session. A host caller's grants live here, in sb-cap.toml's <code>[agents.&lt;name&gt;]</code>, with a socket of its own; a guest's live in config.toml. The tool's socket admits the gateway's uid; for a <code>backend</code> the grant's <code>scope</code> is handed to the tool as it is.</p>
+<p>An MCP server over streamable HTTP needs <code>mcp-session-id</code> and <code>mcp-protocol-version</code> in <code>allow_headers</code>, and <code>DELETE</code> to end a session. A host caller's grants live here, in sb-cap.toml's <code>[host_callers.&lt;name&gt;]</code>, with a socket of its own; a guest's live in config.toml. The tool's socket admits the gateway's uid; for a <code>backend</code> the grant's <code>scope</code> is handed to the tool as it is.</p>
 <p><code>/etc/tmpfiles.d/sb-cap-callers.conf</code> (the operator's; docs/install.md), for the host caller:</p>
 <pre tabindex="0"><code>d /run/sb-cap/agents            0755 root   root    -
 d /run/sb-cap/agents/chatbot-a  2750 sb-cap chatbot -
 </code></pre>
-<p>To give the tool to the agent's sandboxes, add <code>[agents.chatbot-a.grants."tools.mcp"]</code> to config.toml (with setup 3's <code>cap_*</code> keys in runner.toml).</p>
+<p>To give the tool to the agent's sandboxes, add <code>[agents.chatbot-a.grants."tools.mcp"]</code> to config.toml (with the runner's <code>cap_service_uid = "sb-cap"</code> from setup 3).</p>
 <p><strong>Check it:</strong> the gateway's check (it judges the host caller's grants against the menu), and the broker's. <strong>Runnable:</strong> recipe 2 (a host agent and a hosted MCP service) and recipe 3 (an agent's own tools in its sandboxes).</p>
 <h2 id="6-a-second-agent-with-different-limits">6. A second agent with different limits</h2>
 <p>Another client, or another role of one client, with sizes, lifetimes and caps of its own.</p>
 <p><code>config.toml</code>:</p>
-<pre tabindex="0"><code class="language-toml"><span class="hl-section">[cap_groups.shared]</span>
+<pre tabindex="0"><code class="language-toml"><span class="hl-section">[budgets.shared]</span>
 <span class="hl-key">max_running</span> <span class="hl-punct">=</span> <span class="hl-number">6</span>
 <span class="hl-key">cpu_ms_day</span> <span class="hl-punct">=</span> <span class="hl-number">1800000</span>                <span class="hl-comment"># 30 min a UTC day</span>
 
 <span class="hl-section">[agents.chatbot-a]</span>
-<span class="hl-key">cap_group</span> <span class="hl-punct">=</span> <span class="hl-string">"shared"</span>
-<span class="hl-key">listen</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"unix"</span><span class="hl-punct">,</span> <span class="hl-key">path</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/sandbox-broker/chatbot-a/api.sock"</span><span class="hl-punct">,</span> <span class="hl-key">uid</span> <span class="hl-punct">=</span> <span class="hl-string">"chatbot"</span> <span class="hl-punct">}</span>
-<span class="hl-key">switch</span> <span class="hl-punct">=</span> <span class="hl-string">"own-profiles"</span>
+<span class="hl-key">budget</span> <span class="hl-punct">=</span> <span class="hl-string">"shared"</span>
+<span class="hl-key">listen</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">path</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/sandbox-broker/chatbot-a/api.sock"</span><span class="hl-punct">,</span> <span class="hl-key">uid</span> <span class="hl-punct">=</span> <span class="hl-string">"chatbot"</span> <span class="hl-punct">}</span>
+<span class="hl-key">widen</span> <span class="hl-punct">=</span> <span class="hl-string">"own-profiles"</span>
 <span class="hl-key">persistent_allowed</span> <span class="hl-punct">=</span> <span class="hl-keyword">true</span>
 <span class="hl-key">max_persistent</span> <span class="hl-punct">=</span> <span class="hl-number">3</span>
-<span class="hl-key">timeout_max_ms</span> <span class="hl-punct">=</span> <span class="hl-number">1800000</span>
-<span class="hl-key">extend_max_ms</span> <span class="hl-punct">=</span> <span class="hl-number">600000</span>
-<span class="hl-key">mem_mb_max</span> <span class="hl-punct">=</span> <span class="hl-number">1536</span>
-<span class="hl-key">mem_mb_default</span> <span class="hl-punct">=</span> <span class="hl-number">512</span>
-<span class="hl-key">disk_mb_max</span> <span class="hl-punct">=</span> <span class="hl-number">8192</span>
+<span class="hl-key">mem_mib_max</span> <span class="hl-punct">=</span> <span class="hl-number">1536</span>
+<span class="hl-key">disk_mib_max</span> <span class="hl-punct">=</span> <span class="hl-number">8192</span>
 </code></pre>
 <p>Caps live on the group, shared by every agent that names it; sizes, lifetimes and profiles are each agent's own. Two agents may share a uid (deploy/'s <code>chatbot-a</code> and <code>chatbot-b</code>): the broker tells them apart by the socket. The runner's <code>mem_mib_max</code> and <code>disk_mib_max</code> must cover the new maxima (config-map.md).</p>
 <p><code>/etc/tmpfiles.d/sandbox-broker-clients.conf</code>:</p>
@@ -287,7 +281,7 @@ d /run/sb-cap/agents/chatbot-a  2750 sb-cap chatbot -
 <p>The operator lists every sandbox, revokes one's grants, stops one and holds it stopped, or releases it, over a socket no agent can reach.</p>
 <p><code>config.toml</code>:</p>
 <pre tabindex="0"><code class="language-toml"><span class="hl-section">[control]</span>
-<span class="hl-key">listen</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"unix"</span><span class="hl-punct">,</span> <span class="hl-key">path</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/sandbox-broker/control/api.sock"</span><span class="hl-punct">,</span> <span class="hl-key">uid</span> <span class="hl-punct">=</span> <span class="hl-string">"root"</span> <span class="hl-punct">}</span>
+<span class="hl-key">listen</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">path</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/sandbox-broker/control/api.sock"</span><span class="hl-punct">,</span> <span class="hl-key">uid</span> <span class="hl-punct">=</span> <span class="hl-string">"root"</span> <span class="hl-punct">}</span>
 <span class="hl-key">stop_holds</span> <span class="hl-punct">=</span> <span class="hl-keyword">true</span>
 </code></pre>
 <p><code>/etc/tmpfiles.d/sandbox-broker-clients.conf</code> (the line deploy/sandbox-broker.tmpfiles.conf shows, commented out):</p>

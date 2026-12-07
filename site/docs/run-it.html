@@ -88,7 +88,8 @@
 <li>Linux on x86-64 with KVM: <code>/dev/kvm</code>, and cgroups v2. A guest's vsock needs
 no module or device on the host (it is Firecracker's own, over a Unix
 socket in the guest's jail), so <code>vhost_vsock</code> may stay unloaded. The
-runner runs as root (the jailer needs it) and gives each guest and each
+runner runs as root (Firecracker's jailer needs it: it chroots and drops
+privileges before starting Firecracker) and gives each guest and each
 proxy a uid of its own.</li>
 <li>Docker, to build the guest image and to run the live proof.</li>
 <li>Rust, stable, with the <code>x86_64-unknown-linux-musl</code> target for <code>sb-agent</code>
@@ -149,7 +150,8 @@ the shape of keys and tokens in the tree; CI runs it, and
 <p><a href="https://github.com/storkme/hostside/blob/main/scripts/kvm_proof.sh">scripts/kvm_proof.sh</a> is the live proof: real
 Firecracker, the jailer, cgroups v2, the runner, the proxy, the capability
 front, the broker and the gateway, inside a docker container that holds the
-runner unit's capabilities and <code>/dev/kvm</code>, with a stand-in
+runner unit's capabilities and <code>/dev/kvm</code>, with docker's seccomp profile off
+for the container (it is not <code>--privileged</code>), with a stand-in
 code host in GitHub's place. It runs <code>scripts/cap_smoke.py</code> across its
 phases. A default run leaves out the last one, which runs Anthropic's CLI in
 a guest against the stand-in model API: it needs that CLI's executable, named
@@ -179,8 +181,8 @@ up and, in place of the smoke test, stays up:</p>
 <p>It defines one agent, <code>dev</code>, whose API socket is <code>$SB_HOLD_DIR/dev/api.sock</code>
 and whose caller is your uid, prints a block saying so, and stops when
 <code>$SB_HOLD_DIR/stop</code> exists, on SIGTERM, or after <code>SB_HOLD_MAX_SECS</code> (12 hours
-by default). <a href="cap.html">docs/cap.md</a>, <em>A local stack to develop a consumer
-against</em>, has the details. The image is described in
+by default). <a href="cap.html">docs/cap.md</a>, <a href="cap.html#a-local-stack-to-develop-a-consumer-against"><em>A local stack to develop a consumer
+against</em></a>, has the details. The image is described in
 <a href="https://github.com/storkme/hostside/blob/main/image/README.md">image/README.md</a>.</p>
 <p>Once it has printed <code>=== HELD-OPEN STACK: up ===</code>, the usual flow, from
 another shell, with <code>SB_HOLD_DIR</code> the same directory:</p>
@@ -193,7 +195,7 @@ c -X POST http://broker/v1/sandboxes/sw-dev-1/commands -d <span class="hl-string
 c http://broker/v1/sandboxes/sw-dev-1/commands
 c <span class="hl-string">'http://broker/v1/sandboxes/sw-dev-1/commands/c-2?wait=5'</span>
 c -X POST http://broker/v1/sandboxes/sw-dev-1/stop
-c -X POST http://broker/v1/sandboxes/sw-dev-1/resume -d <span class="hl-string">'{"disk_mb":4096}'</span>
+c -X POST http://broker/v1/sandboxes/sw-dev-1/resume -d <span class="hl-string">'{"disk_mib":4096}'</span>
 c -X DELETE http://broker/v1/sandboxes/sw-dev-1
 </code></pre>
 <p>The create's answer names the sandbox: <code>sw-dev-1</code> is a new stack's first, and
@@ -229,9 +231,9 @@ cat <span class="hl-punct">&gt;</span> /tmp/sb/config.toml <span class="hl-punct
 <span class="hl-string">socket = "/tmp/sb/runner.sock"</span>
 <span class="hl-string">[sweep]</span>
 <span class="hl-string">interval_secs = 0</span>
-<span class="hl-string">[cap_groups.mybot]</span>
+<span class="hl-string">[budgets.mybot]</span>
 <span class="hl-string">[agents.mybot]</span>
-<span class="hl-string">cap_group = "mybot"</span>
+<span class="hl-string">budget = "mybot"</span>
 <span class="hl-string">listen = { kind = "unix", path = "/tmp/sb/mybot/api.sock", uid = $(id -u) }</span>
 <span class="hl-string">persistent_allowed = true</span>
 <span class="hl-string">max_persistent = 2</span>

@@ -87,12 +87,14 @@
 <a href="https://github.com/storkme/hostside/blob/main/examples/">examples/</a>, complete: every key they leave out has a default.
 A test loads each of them through the program that reads it, and holds this
 page to the files.</em></p>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th>setup</th><th>files</th><th>lines</th><th>new idea</th></tr></thead><tbody><tr><td>1. <a href="#1-run-commands">Run commands</a></td><td>3</td><td>23</td><td>a client, a sandbox, no network</td></tr><tr><td>2. <a href="#2-install-dependencies">Install dependencies</a></td><td>3</td><td>25</td><td>a network profile, opened for a while</td></tr><tr><td>3. <a href="#3-open-a-pull-request">Open a pull request</a></td><td>4</td><td>80</td><td>the capability gateway, and grants</td></tr><tr><td>4. <a href="#4-a-model-cli-inside">A model CLI inside</a></td><td>4</td><td>100</td><td>a second upstream, and a bundle</td></tr></tbody></table></div>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>setup</th><th>files</th><th>lines</th><th>new idea</th></tr></thead><tbody><tr><td>1. <a href="#1-run-commands">Run commands</a></td><td>3</td><td>21</td><td>a client, a sandbox, no network</td></tr><tr><td>2. <a href="#2-install-dependencies">Install dependencies</a></td><td>3</td><td>49</td><td>a network profile, opened for a while</td></tr><tr><td>3. <a href="#3-open-a-pull-request">Open a pull request</a></td><td>4</td><td>75</td><td>the capability gateway, and grants</td></tr><tr><td>4. <a href="#4-a-model-cli-inside">A model CLI inside</a></td><td>4</td><td>95</td><td>a second upstream, and a bundle</td></tr></tbody></table></div>
 <p>This page is the config and nothing else. Building the programs, the
 kernel and the image, and installing them, is <a href="install.html">install.md</a>'s:
 <code>scripts/install.sh</code> puts the units and the tmpfiles lines of the programs'
-own directories (<code>/run/sandbox-broker</code>, <code>/run/sb-cap</code>) in place, and makes
-the users <code>sandbox-broker</code> and <code>sb-cap</code>. The client users, and the tmpfiles
+own directories (<code>/run/sandbox-broker</code>, <code>/run/sb-cap</code>) in place, makes the
+users <code>sandbox-broker</code> and <code>sb-cap</code>, and installs the client, <code>hostside</code>,
+at <code>/usr/local/bin/hostside</code> (its manual is <a href="cli.html">cli.md</a>). The client
+users, and the tmpfiles
 lines of the clients' socket directories (<code>/etc/tmpfiles.d/sandbox-broker-clients.conf</code>,
 and <code>/etc/tmpfiles.d/sb-cap-callers.conf</code> for a host caller of the gateway),
 are yours to make.
@@ -100,33 +102,33 @@ are yours to make.
 deploy/'s fuller files, and <a href="config-map.html">config-map.md</a> says which values
 must agree across the files.</p>
 <h2 id="1-run-commands">1. Run commands</h2>
-<p>One client, <code>assistant</code>, gets sandboxes with no network and no capability.
-Two programs: the broker, which the client talks to, and the runner, which
-boots the microVMs.</p>
+<p>One client, <code>assistant</code>: in the config, one agent. It gets sandboxes with
+no network and no capability. Two programs: the broker, which the client
+talks to, and the runner, which boots the microVMs.</p>
 <p><code>examples/01-run-commands/config.toml</code>:</p>
 <pre tabindex="0"><code class="language-toml"><span class="hl-key">db_path</span> <span class="hl-punct">=</span> <span class="hl-string">"/var/lib/sandbox-broker/broker.db"</span>
 
 <span class="hl-section">[runners.main]</span>
 <span class="hl-key">socket</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/sb-runner/api.sock"</span>
 
-<span class="hl-section">[cap_groups.default]</span>
+<span class="hl-section">[budgets.default]</span>
 
 <span class="hl-section">[agents.assistant]</span>
-<span class="hl-key">cap_group</span> <span class="hl-punct">=</span> <span class="hl-string">"default"</span>
-<span class="hl-key">listen</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"unix"</span><span class="hl-punct">,</span> <span class="hl-key">path</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/sandbox-broker/assistant/api.sock"</span><span class="hl-punct">,</span> <span class="hl-key">uid</span> <span class="hl-punct">=</span> <span class="hl-string">"assistant"</span> <span class="hl-punct">}</span>
-<span class="hl-key">timeout_max_ms</span> <span class="hl-punct">=</span> <span class="hl-number">1800000</span>
-<span class="hl-key">extend_max_ms</span> <span class="hl-punct">=</span> <span class="hl-number">600000</span>
+<span class="hl-key">budget</span> <span class="hl-punct">=</span> <span class="hl-string">"default"</span>
+<span class="hl-key">listen</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">path</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/sandbox-broker/assistant/api.sock"</span><span class="hl-punct">,</span> <span class="hl-key">uid</span> <span class="hl-punct">=</span> <span class="hl-string">"assistant"</span> <span class="hl-punct">}</span>
 </code></pre>
 <ul>
 <li><code>db_path</code>: the broker's database, in the directory systemd gives the service (<code>StateDirectory=sandbox-broker</code>, so <code>/var/lib/sandbox-broker</code>).</li>
 <li><code>[runners.main] socket</code>: where the runner listens. The same path as the runner's <code>listen.path</code>.</li>
-<li><code>[cap_groups.default]</code>: a budget group. Empty, it sets no cap; every agent must name one.</li>
+<li><code>[budgets.default]</code>: a budget. Empty, it sets no cap; every agent must name one.</li>
 <li><code>[agents.assistant]</code>: one client. <code>listen</code> is its own socket, and <code>uid</code> the only user that may connect to it: the socket is the client's identity, and there is no token.</li>
-<li><code>timeout_max_ms</code>, <code>extend_max_ms</code>: the longest a session may run, extends included, and the most one extend adds. These two have no default.</li>
 </ul>
+<p>The keys the file leaves out have defaults: a session may run 30 minutes in
+all, extends included, and one extend adds at most 10 (<code>timeout_max_ms</code>,
+<code>extend_max_ms</code>).</p>
 <p><code>sandbox-broker --check-config /etc/sandbox-broker/config.toml</code> prints the most this agent may ask:
 <code>agents: assistant 24 (1024 MiB mem, 4096 MiB disk, 8 workspaces, runner main); 24 long calls in all</code>.
-A sandbox is 1024 MiB of memory and a 2048 MiB disk unless the create asks
+A sandbox is 512 MiB of memory and a 2048 MiB disk unless the create asks
 otherwise, and its network is <code>deny-all</code>: no hostname at all.</p>
 <p><code>examples/01-run-commands/runner.toml</code>:</p>
 <pre tabindex="0"><code class="language-toml"><span class="hl-key">listen</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">path</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/sb-runner/api.sock"</span><span class="hl-punct">,</span> <span class="hl-key">uid</span> <span class="hl-punct">=</span> <span class="hl-string">"sandbox-broker"</span> <span class="hl-punct">}</span>
@@ -148,8 +150,9 @@ otherwise, and its network is <code>deny-all</code>: no hostname at all.</p>
 <li><code>slots</code>: guests at once, at most.</li>
 </ul>
 <p>Memory binds before <code>slots</code> here. The runner's default budget is
-3584 MiB, and a guest costs its memory and 192 MiB more: two guests of
-1024 MiB fit (2432), a third does not. <code>[limits] mem_budget_mib</code> raises it.</p>
+3584 MiB, and a guest costs its memory and 192 MiB more: five guests of
+the default 512 MiB fit (3520), a sixth does not. <code>[limits] mem_budget_mib</code>
+raises it.</p>
 <p><code>examples/01-run-commands/sandbox-broker-clients.conf</code>:</p>
 <pre tabindex="0"><code class="language-text">d /run/sandbox-broker/assistant  2750 sandbox-broker assistant -
 </code></pre>
@@ -161,29 +164,40 @@ you make. (<code>/run/sandbox-broker</code> itself is the program's line, in the
 broker makes the socket 0660, and the leading 2 (setgid) gives it the
 directory's group, the client's: without it the socket would be the
 broker's group and the client could not connect.</p>
-<p>As <code>assistant</code>:</p>
-<pre tabindex="0"><code class="language-sh">c<span class="hl-punct">(</span><span class="hl-punct">)</span> <span class="hl-punct">{</span> curl -s --unix-socket /run/sandbox-broker/assistant/api.sock <span class="hl-string">"</span><span class="hl-var">$@</span><span class="hl-string">"</span><span class="hl-punct">;</span> echo<span class="hl-punct">;</span> <span class="hl-punct">}</span>
-c -X POST http://broker/v1/sandboxes -d <span class="hl-string">'{"task":"hello"}'</span>
-c -X POST http://broker/v1/sandboxes/sw-assistant-1/commands -d <span class="hl-string">'{"command":"echo","args":["hi"]}'</span>
+<p>The client's steps. Its own tooling runs as <code>assistant</code>, the user its
+<code>uid</code> names: the socket is that user's, and hostside defaults to
+<code>/run/sandbox-broker/$USER/api.sock</code>, so the client passes no options.
+Here <code>sudo -u assistant</code> stands in for that tooling:</p>
+<pre tabindex="0"><code class="language-sh"><span class="hl-var">box</span><span class="hl-punct">=</span><span class="hl-punct">$(</span>sudo -u assistant hostside new --task hello<span class="hl-punct">)</span>   <span class="hl-comment"># prints the name, one line</span>
+sudo -u assistant hostside run <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span> -- sh -c <span class="hl-string">'uname -a &gt; /work/sandbox/uname.txt'</span>
+sudo -u assistant hostside cp <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">:/work/sandbox/uname.txt"</span> .
+sudo -u assistant hostside rm <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span>
 </code></pre>
+<p><code>new</code> prints the sandbox's name, one line, so <code>box=$(hostside new …)</code> holds
+it. <code>run</code> streams the command's output as it comes and exits with the
+command's own status. <code>cp</code> takes a file or a directory in and brings a file
+out; one side is <code>BOX:PATH</code>. <code>rm</code> deletes the sandbox and its workspace.</p>
 <h2 id="2-install-dependencies">2. Install dependencies</h2>
 <p>The sandbox may open the network to a registry's hosts, and the broker
 closes it again.</p>
 <p><code>examples/02-install-dependencies/config.toml</code> adds:</p>
-<pre tabindex="0"><code class="language-toml"><span class="hl-key">switch</span> <span class="hl-punct">=</span> <span class="hl-string">"own-profiles"</span>
+<pre tabindex="0"><code class="language-toml"><span class="hl-key">widen</span> <span class="hl-punct">=</span> <span class="hl-string">"own-profiles"</span>
 <span class="hl-key">profiles</span><span class="hl-punct">.</span><span class="hl-key">deps-npm</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">allow</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"registry.npmjs.org"</span><span class="hl-punct">]</span> <span class="hl-punct">}</span>
 </code></pre>
 <ul>
 <li><code>profiles.&lt;name&gt;</code>: a named list of hosts. The proxy on the host lets the guest reach these and refuses every other.</li>
-<li><code>switch = "own-profiles"</code>: a running sandbox may move between <code>deny-all</code> and the agent's own profiles. The default, <code>tighten-only</code>, lets it only narrow.</li>
+<li><code>widen = "own-profiles"</code>: a running sandbox may move between <code>deny-all</code> and the agent's own profiles. The default, <code>tighten-only</code>, lets it only narrow.</li>
 </ul>
+<p>The file also carries commented profiles other installs asked for
+(Playwright's browser CDN, Prisma's engines, a rustup toolchain), each with
+the why of its being opt-in: uncomment the ones your projects need.</p>
 <p>Nothing else changes: the runner's file is the same. An opened profile is
 cut back to <code>deny-all</code> after 900 s (<code>[sweep] network_open_secs</code>), or after
 the profile's own <code>open_secs</code>.</p>
-<p>Restart the broker with this config, create a sandbox and take its name
-from the answer:</p>
-<pre tabindex="0"><code class="language-sh">c -X POST http://broker/v1/sandboxes -d <span class="hl-string">'{"task":"deps"}'</span>
-c -X PUT http://broker/v1/sandboxes/<span class="hl-punct">&lt;</span>name from the answer<span class="hl-punct">&gt;</span>/profile -d <span class="hl-string">'{"profile":"deps-npm"}'</span>
+<p>Restart the broker with this config, create a sandbox and move it onto the
+profile:</p>
+<pre tabindex="0"><code class="language-sh"><span class="hl-var">box</span><span class="hl-punct">=</span><span class="hl-punct">$(</span>sudo -u assistant hostside new --task deps<span class="hl-punct">)</span>
+sudo -u assistant hostside profile <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span> deps-npm
 </code></pre>
 <h2 id="3-open-a-pull-request">3. Open a pull request</h2>
 <p>The sandbox clones one repository, pushes branches under <code>bot/</code> and opens
@@ -207,7 +221,6 @@ third program, the capability gateway (<code>sb-cap</code>); the guest holds not
 <span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"git_fetch"</span>
 <span class="hl-key">upstream</span> <span class="hl-punct">=</span> <span class="hl-string">"github"</span>
 <span class="hl-key">permissions</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">contents</span> <span class="hl-punct">=</span> <span class="hl-string">"read"</span> <span class="hl-punct">}</span>
-<span class="hl-key">ceiling</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">per_day</span> <span class="hl-punct">=</span> <span class="hl-number">200</span><span class="hl-punct">,</span> <span class="hl-key">per_minute</span> <span class="hl-punct">=</span> <span class="hl-number">20</span><span class="hl-punct">,</span> <span class="hl-key">concurrent</span> <span class="hl-punct">=</span> <span class="hl-number">4</span><span class="hl-punct">,</span> <span class="hl-key">body_max_bytes</span> <span class="hl-punct">=</span> <span class="hl-number">2097152</span><span class="hl-punct">,</span> <span class="hl-key">response_max_bytes</span> <span class="hl-punct">=</span> <span class="hl-number">268435456</span> <span class="hl-punct">}</span>
 
 <span class="hl-section">[capabilities."git.push"]</span>
 <span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"git_push"</span>
@@ -215,7 +228,6 @@ third program, the capability gateway (<code>sb-cap</code>); the guest holds not
 <span class="hl-key">permissions</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">contents</span> <span class="hl-punct">=</span> <span class="hl-string">"write"</span> <span class="hl-punct">}</span>
 <span class="hl-key">branch_prefix</span> <span class="hl-punct">=</span> <span class="hl-string">"bot/"</span>
 <span class="hl-key">allow_update_existing</span> <span class="hl-punct">=</span> <span class="hl-keyword">true</span>
-<span class="hl-key">ceiling</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">per_day</span> <span class="hl-punct">=</span> <span class="hl-number">100</span><span class="hl-punct">,</span> <span class="hl-key">per_minute</span> <span class="hl-punct">=</span> <span class="hl-number">10</span><span class="hl-punct">,</span> <span class="hl-key">concurrent</span> <span class="hl-punct">=</span> <span class="hl-number">2</span><span class="hl-punct">,</span> <span class="hl-key">pack_max_bytes</span> <span class="hl-punct">=</span> <span class="hl-number">16777216</span><span class="hl-punct">,</span> <span class="hl-key">response_max_bytes</span> <span class="hl-punct">=</span> <span class="hl-number">1048576</span> <span class="hl-punct">}</span>
 
 <span class="hl-section">[capabilities."github.pr"]</span>
 <span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"http_route"</span>
@@ -229,54 +241,67 @@ third program, the capability gateway (<code>sb-cap</code>); the guest holds not
 <span class="hl-key">body_keys</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"title"</span><span class="hl-punct">,</span> <span class="hl-string">"body"</span><span class="hl-punct">,</span> <span class="hl-string">"head"</span><span class="hl-punct">,</span> <span class="hl-string">"base"</span><span class="hl-punct">,</span> <span class="hl-string">"draft"</span><span class="hl-punct">]</span>
 <span class="hl-key">github_pull_head_prefix</span> <span class="hl-punct">=</span> <span class="hl-string">"bot/"</span>
 <span class="hl-key">github_pull_head_key</span> <span class="hl-punct">=</span> <span class="hl-string">"head"</span>
-<span class="hl-key">ceiling</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">per_day</span> <span class="hl-punct">=</span> <span class="hl-number">50</span><span class="hl-punct">,</span> <span class="hl-key">per_minute</span> <span class="hl-punct">=</span> <span class="hl-number">5</span><span class="hl-punct">,</span> <span class="hl-key">concurrent</span> <span class="hl-punct">=</span> <span class="hl-number">2</span><span class="hl-punct">,</span> <span class="hl-key">body_max_bytes</span> <span class="hl-punct">=</span> <span class="hl-number">65536</span><span class="hl-punct">,</span> <span class="hl-key">response_max_bytes</span> <span class="hl-punct">=</span> <span class="hl-number">1048576</span> <span class="hl-punct">}</span>
 </code></pre>
+<p>This file goes to <code>/etc/sb-cap/config.toml</code>, the path the gateway's unit
+starts it with (deploy/sb-cap.service).</p>
 <ul>
 <li><code>[listen]</code>: <code>front_sock</code>, where each guest's capability front connects; <code>register_sock</code>, where the runner registers a guest and its grants; and <code>runner_uid</code>, the one user that may register.</li>
-<li><code>[upstreams.github]</code>: where the credential is. The App's id, its installation for each owner, and its key file (owned by <code>sb-cap</code>, mode 0400).</li>
+<li><code>[upstreams.github]</code>: where the credential is. The App's id, its installation id for each owner, and its key file. Make the App as <a href="cap.html#registering-the-github-app"><em>Registering the GitHub App</em></a> says; its steps put the private key at the path <code>private_key_file</code> names, owned by <code>sb-cap</code>, mode 0400 — the gateway refuses a key its group or anyone else can read.</li>
 <li><code>[capabilities."&lt;name&gt;"]</code>: one thing a holder may do. Together they are the menu. <code>permissions</code> is what the minted token is cut down to; <code>ceiling</code> is the most any grant of it may allow; it has no default.</li>
 <li><code>git.push</code> takes only branches under <code>branch_prefix</code>; <code>github.pr</code> only pull requests whose head is under <code>github_pull_head_prefix</code>, and only the body keys listed.</li>
 </ul>
-<p><code>examples/03-open-a-pull-request/runner.toml</code> adds:</p>
-<pre tabindex="0"><code class="language-toml"><span class="hl-key">cap_front</span> <span class="hl-punct">=</span> <span class="hl-string">"/opt/sb-runner/sb-cap-front"</span>
-<span class="hl-key">cap_uid_base</span> <span class="hl-punct">=</span> <span class="hl-number">920000</span>
-<span class="hl-key">cap_front_sock</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/sb-cap/front.sock"</span>
-<span class="hl-key">cap_register_sock</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/sb-cap/register.sock"</span>
-<span class="hl-key">cap_service_uid</span> <span class="hl-punct">=</span> <span class="hl-number">950</span>
-</code></pre>
-<p><code>950</code> is the example's value. Replace it with <code>id -u sb-cap</code> on your host,
-or create the user with that uid.</p>
-<p>All five or none. The two sockets are the gateway's <code>[listen]</code> paths;
-<code>cap_service_uid</code> is the gateway's uid, as a number (<code>id -u sb-cap</code>).</p>
-<p><code>examples/03-open-a-pull-request/config.toml</code> adds:</p>
-<pre tabindex="0"><code class="language-toml"><span class="hl-section">[agents.assistant.grants."git.fetch"]</span>
-<span class="hl-key">scope</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">repos</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"example-org/example-repo"</span><span class="hl-punct">]</span> <span class="hl-punct">}</span>
-
-<span class="hl-section">[agents.assistant.grants."git.push"]</span>
-<span class="hl-key">scope</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">repos</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"example-org/example-repo"</span><span class="hl-punct">]</span><span class="hl-punct">,</span> <span class="hl-key">branch_prefix</span> <span class="hl-punct">=</span> <span class="hl-string">"bot/"</span> <span class="hl-punct">}</span>
-
-<span class="hl-section">[agents.assistant.grants."github.pr"]</span>
-<span class="hl-key">scope</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">repos</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"example-org/example-repo"</span><span class="hl-punct">]</span><span class="hl-punct">,</span> <span class="hl-key">branch_prefix</span> <span class="hl-punct">=</span> <span class="hl-string">"bot/"</span> <span class="hl-punct">}</span>
-</code></pre>
-<p>A grant gives this agent's sandboxes one capability of the menu, narrowed
-by <code>scope</code>: here one repository, and branches under <code>bot/</code>. The names must
-be the menu's.</p>
 <p><code>/run/sb-cap</code>, the gateway's socket directory, is the program's own
 tmpfiles line, in the <code>/etc/tmpfiles.d/sb-cap.conf</code> the install put in
 place; the example adds none for it. (A host agent that called the gateway
 itself would have its directory's line in
 <code>/etc/tmpfiles.d/sb-cap-callers.conf</code>: <a href="config-cookbook.html">config-cookbook.md</a>,
 setup 5.)</p>
+<p><code>examples/03-open-a-pull-request/runner.toml</code> adds:</p>
+<pre tabindex="0"><code class="language-toml"><span class="hl-key">cap_service_uid</span> <span class="hl-punct">=</span> <span class="hl-string">"sb-cap"</span>
+</code></pre>
+<p>The gateway's user, by name (a number, <code>id -u sb-cap</code>'s, works too). Setting
+it turns capabilities on, and the rest takes defaults: the front binary
+beside the runner's own (<code>sb-cap-front</code> in the runner's directory, which a
+deploy puts at <code>/opt/sb-runner</code>), the fronts' uid base 920000, and the two
+sockets, the gateway's <code>[listen]</code> paths.</p>
+<p><code>examples/03-open-a-pull-request/config.toml</code> adds:</p>
+<pre tabindex="0"><code class="language-toml"><span class="hl-section">[agents.assistant.scopes.pr]</span>
+<span class="hl-key">repos</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"example-org/example-repo"</span><span class="hl-punct">]</span>
+<span class="hl-key">branch_prefix</span> <span class="hl-punct">=</span> <span class="hl-string">"bot/"</span>
+
+<span class="hl-section">[agents.assistant.grants."git.fetch"]</span>
+<span class="hl-key">scope</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">repos</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"example-org/example-repo"</span><span class="hl-punct">]</span> <span class="hl-punct">}</span>
+
+<span class="hl-section">[agents.assistant.grants."git.push"]</span>
+<span class="hl-key">scope</span> <span class="hl-punct">=</span> <span class="hl-string">"pr"</span>
+
+<span class="hl-section">[agents.assistant.grants."github.pr"]</span>
+<span class="hl-key">scope</span> <span class="hl-punct">=</span> <span class="hl-string">"pr"</span>
+</code></pre>
+<p>A grant gives this agent's sandboxes one capability of the menu, narrowed
+by <code>scope</code>: here one repository, and branches under <code>bot/</code>. The names must
+be the menu's. Two grants share one scope, so it is named once in
+<code>[agents.assistant.scopes.pr]</code> and they take it as <code>scope = "pr"</code>.</p>
 <p>A create names the grants it wants. With none named it gets none here:
 this agent has no <code>default_grant_set</code>.</p>
-<pre tabindex="0"><code class="language-sh">c -X POST http://broker/v1/sandboxes -d <span class="hl-string">'{"task":"pr","grants":["git.fetch","git.push","github.pr"]}'</span>
+<pre tabindex="0"><code class="language-sh"><span class="hl-var">box</span><span class="hl-punct">=</span><span class="hl-punct">$(</span>sudo -u assistant hostside new --task pr --grant git.fetch --grant git.push --grant github.pr<span class="hl-punct">)</span>
+sudo -u assistant hostside run <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span> -- git clone cap::github/example-org/example-repo
 </code></pre>
-<p>In the sandbox, <code>git clone cap::github/example-org/example-repo</code> goes
-through the gateway. Recipe 1 in <a href="recipes.html">recipes.md</a> runs the whole
+<p>Recipe 1 in <a href="recipes.html">recipes.md</a> runs the whole
 path, the refusals included.</p>
 <h2 id="4-a-model-cli-inside">4. A model CLI inside</h2>
 <p>A coding CLI runs in the sandbox with the network at <code>deny-all</code>. Its model
-calls go through the gateway, which adds the key.</p>
+calls go through the gateway, which adds the key. This setup needs a bundle
+image — a read-only ext4 image holding the CLI, which the runner mounts
+into the guest at <code>/opt/bundle</code> — and nothing in the repository builds one
+but the proof script's step (<a href="https://github.com/storkme/hostside/blob/main/scripts/kvm_proof.sh">scripts/kvm_proof.sh</a>),
+which is these four lines:</p>
+<pre tabindex="0"><code class="language-sh">mkdir -p /tmp/claude-root <span class="hl-punct">&amp;&amp;</span> cp claude /tmp/claude-root/claude   <span class="hl-comment"># the CLI's file, one file in the image's root</span>
+mke2fs -q -d /tmp/claude-root -t ext4 -F -b <span class="hl-number">4096</span> /var/lib/sb-runner/images/claude-bundle.ext4 640M
+chown 0:0 /var/lib/sb-runner/images/claude-bundle.ext4
+chmod <span class="hl-number">0444</span> /var/lib/sb-runner/images/claude-bundle.ext4
+</code></pre>
+<p>The image lands on the runner's <code>state_dir</code>'s filesystem, root's, 0444.</p>
 <p><code>examples/04-model-cli/sb-cap.toml</code> adds:</p>
 <pre tabindex="0"><code class="language-toml"><span class="hl-section">[upstreams.model]</span>
 <span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"http"</span>
@@ -299,16 +324,28 @@ it sends leaves for the provider whatever the network profile.</p>
 <p><code>examples/04-model-cli/runner.toml</code> adds:</p>
 <pre tabindex="0"><code class="language-toml"><span class="hl-key">bundles</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">claude-bundle</span> <span class="hl-punct">=</span> <span class="hl-string">"/var/lib/sb-runner/images/claude-bundle.ext4"</span> <span class="hl-punct">}</span>
 </code></pre>
-<p><code>examples/04-model-cli/config.toml</code> adds:</p>
-<pre tabindex="0"><code class="language-toml"><span class="hl-key">bundle</span> <span class="hl-punct">=</span> <span class="hl-string">"claude-bundle"</span>
-</code></pre>
+<p><code>bundle = "claude-bundle"</code> in <code>[agents.assistant]</code> names it, and the grant
+turns the route on:</p>
 <p><code>examples/04-model-cli/config.toml</code> adds:</p>
 <pre tabindex="0"><code class="language-toml"><span class="hl-section">[agents.assistant.grants."model.messages"]</span>
 </code></pre>
-<p>A bundle is a read-only image holding the CLI, mounted in the guest at
-<code>/opt/bundle</code>. The grant has no scope: the route names no repository.
-How the bundle is built, and what the client sets for each command, is in
-<a href="config-cookbook.html">config-cookbook.md</a>, setup 4.</p>
+<p>The grant has no scope: the route names no repository. What the client sets
+for each command — the relay, the base URL, a dummy key — is in
+<a href="config-cookbook.html">config-cookbook.md</a>, setup 4; recipe 4 runs it.</p>
+<pre tabindex="0"><code class="language-sh"><span class="hl-var">box</span><span class="hl-punct">=</span><span class="hl-punct">$(</span>sudo -u assistant hostside new --task fix --grant model.messages<span class="hl-punct">)</span>
+sudo -u assistant hostside run <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span> -- sh -c <span class="hl-string">'cp /opt/bundle/claude /work/sandbox/claude &amp;&amp; chmod 0755 /work/sandbox/claude &amp;&amp; HOME=/home/sandbox /work/sandbox/claude --version'</span>
+sudo -u assistant hostside rm <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span>
+</code></pre>
+<p>(The bundle is read-only, so the CLI is copied to the workspace to run it.)</p>
+<h2 id="the-raw-api">The raw API</h2>
+<p><code>hostside</code> is a thin client: every step above is one HTTP call on the
+socket. The create of setup 1, raw:</p>
+<pre tabindex="0"><code class="language-sh">curl -s --unix-socket /run/sandbox-broker/assistant/api.sock <span class="hl-punct">\</span>
+  -X POST http://broker/v1/sandboxes -d <span class="hl-string">'{"task":"hello"}'</span>
+</code></pre>
+<p>The routes, way by way, are <a href="channels.html">Ways out</a>; the
+whole API — bodies, refusals, caps — is the <a href="spec.html">API
+specification</a>.</p>
       <nav class="pager" aria-label="Adjacent pages">
         <a class="prev" href="./install.html"><span>Previous</span><strong>← Install</strong></a>
         <a class="next" href="./run-it.html"><span>Next</span><strong>Run it →</strong></a>
@@ -325,6 +362,7 @@ How the bundle is built, and what the client sets for each command, is in
 <li class="toc-2"><a href="#2-install-dependencies">2. Install dependencies</a></li>
 <li class="toc-2"><a href="#3-open-a-pull-request">3. Open a pull request</a></li>
 <li class="toc-2"><a href="#4-a-model-cli-inside">4. A model CLI inside</a></li>
+<li class="toc-2"><a href="#the-raw-api">The raw API</a></li>
 </ul>
 </aside>
 </div>

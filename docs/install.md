@@ -152,10 +152,12 @@ before anything starts. A first call, as the client user, is
 ## 2. What the script does
 
 As root, from the checkout. Every file is root's. The project's own files
-(the binaries, the kernel, the image, the units, the sysusers snippet and
-the two project tmpfiles snippets) are replaced on every run, through a
-sibling temporary file and a rename, so a running service keeps its old
-file until it is restarted. The two operator tmpfiles files,
+(the binaries, the kernel, the image, the units, the sysusers snippet, the
+two project tmpfiles snippets and the checksum record for hostside) are
+replaced on every run, through a sibling temporary file and a rename (the
+record's write uses the same `install_upgrade` helper), so a running
+service keeps its old file until it is restarted. The two operator tmpfiles
+files,
 `sandbox-broker-clients.conf` and `sb-cap-callers.conf`, are written once,
 if absent, as commented templates, and never replaced. A directory is made
 if it is absent, with the owner and the mode below; one that exists keeps
@@ -169,6 +171,9 @@ its own.
 | `/opt/sb-runner/sb-runner`, `/opt/sb-runner/sb-proxy`, `/opt/sb-runner/sb-cap-front` | root:root | 0755 | `target/release/` |
 | `/opt/sb-runner/jailer`, `/opt/sb-runner/firecracker` | root:root | 0755 | the cache's `jailer-v1.18.0-x86_64`, `firecracker-v1.18.0-x86_64` |
 | `/opt/sb-cap/sb-cap` | root:root | 0755 | `target/release/sb-cap` |
+| `/usr/local/bin/hostside` | root:root | 0755 | `target/release/hostside`; the client CLI, see [docs/cli.md](cli.md) |
+| `/usr/local/lib/hostside/` | root:root | 0755 | directory holding the checksum record |
+| `/usr/local/lib/hostside/hostside.sha256` | root:root | 0644 | the checksum record that marks what this script installed; written via sibling temp + rename; `--uninstall`/`--purge` leave a non-matching hostside alone |
 | `/var/lib/sb-runner/` | root:root | 0700 | directory |
 | `/var/lib/sb-runner/images/` | root:root | 0755 | directory |
 | `/var/lib/sb-runner/images/vmlinux-6.18.62`, `/var/lib/sb-runner/images/sandbox-base.ext4` | root:root | 0444 | the cache's kernel, `image/out/`; copied sparse |
@@ -257,17 +262,23 @@ your configs* step follows. Under the last two headings it is no upgrade:
 the units are new to systemd and none is enabled. The lines under the
 three headings are the same:
 
-- `Replaced:` the groups of files that were there (the seven binaries, the
+- `Replaced:` the groups of files that were there (the eight binaries, the
   kernel file, the guest image, the three units, the sysusers snippet and
   the two program tmpfiles files), each for itself; after an `--uninstall`,
   `Replaced: the kernel file and the guest image.` and `Installed anew
   (absent before):` the rest. Over configs alone, `Replaced: nothing, as
   none of the project's files was there; all of them are installed anew.`
+  When `/usr/local/bin/hostside` is a foreign binary (one the script does
+  not own and whose content does not match) the `Installed anew` line does
+  not count it: the binary is listed in `Kept, untouched:` as `(not this
+  script's install)`, and a one-line notice says the path was left during
+  the run.
 - `Kept, untouched:`, a list of what was there: everything under the config
 directories that exist (`configs, fragments, keys`), the operator tmpfiles
 files that exist (`yours, never replaced`), and everything under each state
 directory that exists, but the kernel file and the guest image under
-  `/var/lib/sb-runner`.
+  `/var/lib/sb-runner`. A foreign `/usr/local/bin/hostside` is listed
+  here as `(not this script's install)`.
 - `Created now:`, a list of what the run made that is not the project's
   own: an operator tmpfiles file that was absent (`a commented template,
   never to be replaced`), a config directory that was absent (empty: no
@@ -301,10 +312,20 @@ sudo scripts/install.sh --uninstall [--purge [--yes]] [--verbose] [--root DIR] [
 `--uninstall` stops and disables `sandbox-broker`, `sb-cap`, then
 `sb-runner`: stopping `sb-runner` ends every guest, since its unit kills
 the whole control group (`KillMode=control-group`), the guests' proxies
-with it. It then removes the seven binaries, the `/opt` directories once
-empty, the three units, `/etc/tmpfiles.d/sandbox-broker.conf`,
-`/etc/tmpfiles.d/sb-cap.conf` and the sysusers snippet, and reloads
-systemd. It keeps `/etc/sandbox-broker` and `/etc/sb-cap` (configs,
+with it. It then removes the eight binaries,
+the `/opt` directories once empty, the three units,
+`/etc/tmpfiles.d/sandbox-broker.conf`,
+`/etc/tmpfiles.d/sb-cap.conf`, the sysusers snippet and the empty
+`/usr/local/lib/hostside` directory, and reloads systemd.
+`/usr/local/bin/hostside` is removed only when its checksum matches the
+record at `/usr/local/lib/hostside/hostside.sha256`: a foreign binary
+(one the script did not install, or that differs from the record) is left
+alone, and the path is listed under `Kept (re-run with --uninstall --purge
+to remove):` as `(foreign binary)`; with `--purge`, under `Kept (foreign
+binary, left alone):`. With `--verbose` a bare line `(foreign binary,
+left alone)` is also printed before the lists. The same check is applied
+by `--purge` and in `--dry-run`, so the three agree.
+It keeps `/etc/sandbox-broker` and `/etc/sb-cap` (configs,
 fragments, keys), the two operator tmpfiles files, `/var/lib/sb-runner`
 (the kernel, the image, every guest's disk and record),
 `/var/lib/sandbox-broker`, `/var/lib/sb-cap`, the two `/run` directories

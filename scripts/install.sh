@@ -12,7 +12,10 @@
 # files (binaries, kernel, image, units, sysusers and project tmpfiles snippets),
 # while never overwriting config files, keys, databases, state directories,
 # /etc/tmpfiles.d/sandbox-broker-clients.conf or /etc/tmpfiles.d/sb-cap-callers.conf,
-# and never enabling or starting services. A run that finds something of an earlier
+# and never enabling or starting services. A checksum record at
+# /usr/local/lib/hostside/hostside.sha256 marks which /usr/local/bin/hostside the
+# script installed: a foreign hostside (one it did not install, or that differs from
+# the record) is left alone under all modes. A run that finds something of an earlier
 # install or of the operator's (a unit, a binary, a snippet, the kernel or the image,
 # a config file already there) ends with an upgrade's summary instead of a first
 # install's: "Upgraded an existing install" when a unit was there, "Installed over a
@@ -82,6 +85,11 @@ Options:
   --dry-run    Print each action without making changes. Needs neither root
                nor systemd (a real run's checks of them are skipped), so it can
                preview on a host that has neither.
+
+A checksum record at /usr/local/lib/hostside/hostside.sha256 marks the
+/usr/local/bin/hostside the script installed: --uninstall and --purge leave a
+foreign hostside alone (one it did not install, or that differs from the
+record), and install overwrites only its own or a byte-identical file.
   -h, --help   Show this help.
 EOF
 }
@@ -316,6 +324,21 @@ dir_has_unmanaged() {
     has_other_entries "$1" "${names[@]}"
 }
 
+# True when /usr/local/bin/hostside is the one this script installed: the record exists as a regular
+# file (not a symlink), its hash equals the binary's, and the binary itself is a regular file.
+# Read-only, safe in a --dry-run.
+hostside_is_ours() {
+    local dst="${ROOT}/usr/local/bin/hostside"
+    local rec="${ROOT}/usr/local/lib/hostside/hostside.sha256"
+    [ -f "$rec" ] && [ ! -L "$rec" ] || return 1
+    [ -f "$dst" ] && [ ! -L "$dst" ] || return 1
+    local recorded_sha current_sha
+    recorded_sha=$(<"$rec") || return 1
+    [ -n "$recorded_sha" ] || return 1
+    current_sha=$(sha256sum "$dst" | cut -d' ' -f1)
+    [ "$current_sha" = "$recorded_sha" ]
+}
+
 # Joins phrases in English: "a", "a and b", "a, b and c".
 join_and() {
     local n=$# out="" item i=0
@@ -341,7 +364,7 @@ counted() {
     fi
 }
 
-# "the seven binaries" when all of a group was there, "5 of the seven binaries"
+# "the eight binaries" when all of a group was there, "5 of the eight binaries"
 # when part was, nothing when none was.
 part_there() {
     local label="$1" total="$2" there="$3"
@@ -677,8 +700,8 @@ EOF
 # sb-runner, sandbox-broker.
 upgrade_summary() {
     local existing="$1" n_binaries="$2" n_kernel="$3" n_image="$4" n_units="$5"
-    local n_sysusers="$6" n_tmpfiles="$7" units_changed="$8" n_configs="$9"
-    shift 9
+    local n_sysusers="$6" n_tmpfiles="$7" units_changed="$8" n_configs="$9" foreign_hostside="${10:-0}"
+    shift 10
     local kept_items="$1" created_items="$2" units_state_known="$3" enabled_units="$4" other_units="$5"
 
     # No unit was there: not an install to upgrade, but this run's, made over what an
@@ -698,7 +721,7 @@ upgrade_summary() {
     fi
 
     local groups=(
-        "the seven binaries:7:${n_binaries}"
+        "the eight binaries:8:${n_binaries}"
         "the kernel file:1:${n_kernel}"
         "the guest image:1:${n_image}"
         "the three units:3:${n_units}"
@@ -716,7 +739,14 @@ upgrade_summary() {
         if [ -n "$phrase" ]; then
             replaced+=("$phrase")
         fi
-        phrase=$(part_absent "$label" "$total" "$there")
+        # When a foreign (kept) hostside is present, it must not be counted
+        # as absent: the foreign path was there (kept).  Add it to the
+        # "there" count so part_absent excludes it from the absent total.
+        if [ "$foreign_hostside" -eq 1 ] && [ "$label" = "the eight binaries" ]; then
+            phrase=$(part_absent "$label" "$total" "$((there + foreign_hostside))")
+        else
+            phrase=$(part_absent "$label" "$total" "$there")
+        fi
         if [ -n "$phrase" ]; then
             added+=("$phrase")
         fi
@@ -744,7 +774,11 @@ upgrade_summary() {
             printf 'Installed anew (absent before): %s.\n' "$(join_and "${added[@]}")"
         fi
     else
-        printf "Replaced: nothing, as none of the project's files was there; all of them are installed anew.\n"
+        if [ "$foreign_hostside" -eq 1 ]; then
+            printf "Replaced: nothing, as none of the project's files was there; every one is installed anew except /usr/local/bin/hostside, which was not this script's and was left.\n"
+        else
+            printf "Replaced: nothing, as none of the project's files was there; all of them are installed anew.\n"
+        fi
     fi
 
     # Each item of a list on its own line (the strings end with a newline, which a
@@ -843,9 +877,12 @@ run_install() {
     if ! command -v cmp >/dev/null 2>&1; then
         problems+=("missing required command: cmp")
     fi
+    if ! command -v sha256sum >/dev/null 2>&1; then
+        problems+=("missing required command: sha256sum")
+    fi
 
     local bin
-    for bin in sandbox-broker sb-runner sb-proxy sb-cap-front sb-cap; do
+    for bin in sandbox-broker sb-runner sb-proxy sb-cap-front sb-cap hostside; do
         if [ ! -f "${target_release}/${bin}" ]; then
             problems+=("missing ${target_release}/${bin} (build with: cargo build --release --locked)")
         elif [ ! -x "${target_release}/${bin}" ]; then
@@ -903,6 +940,7 @@ run_install() {
     local n_binaries=0 n_kernel=0 n_image=0 n_units=0 n_sysusers=0 n_tmpfiles=0 n_configs=0
     local broker_dir_there=0 cap_dir_there=0 clients_there=0 callers_there=0
     local runner_state_there=0 broker_state_there=0 cap_state_there=0
+    local foreign_hostside=0
     for p in \
         /etc/systemd/system/sandbox-broker.service \
         /etc/systemd/system/sb-runner.service \
@@ -914,6 +952,7 @@ run_install() {
         /opt/sb-runner/jailer \
         /opt/sb-runner/firecracker \
         /opt/sb-cap/sb-cap \
+        /usr/local/bin/hostside \
         /etc/sysusers.d/sandbox-broker.conf \
         /etc/tmpfiles.d/sandbox-broker.conf \
         /etc/tmpfiles.d/sb-cap.conf \
@@ -928,6 +967,16 @@ run_install() {
             fi
             case "$p" in
                 /opt/*) n_binaries=$((n_binaries + 1)) ;;
+                /usr/local/bin/hostside)
+                    if hostside_is_ours; then
+                        n_binaries=$((n_binaries + 1))  # ours
+                    elif [ -f "${ROOT}/usr/local/bin/hostside" ] && [ ! -L "${ROOT}/usr/local/bin/hostside" ] \
+                        && cmp -s "${target_release}/hostside" "${ROOT}/usr/local/bin/hostside" 2>/dev/null; then
+                        n_binaries=$((n_binaries + 1))  # byte-identical
+                    else
+                        foreign_hostside=1  # foreign or not a regular file — leave
+                    fi
+                    ;;
                 "/var/lib/sb-runner/images/${KERNEL_NAME}") n_kernel=1 ;;
                 "/var/lib/sb-runner/images/${IMAGE_NAME}") n_image=1 ;;
                 /etc/systemd/*) n_units=$((n_units + 1)) ;;
@@ -1000,6 +1049,9 @@ run_install() {
     if [ "${#other_state_dirs[@]}" -gt 0 ]; then
         kept_items+="everything under $(join_and "${other_state_dirs[@]}")"$'\n'
     fi
+    if [ "$foreign_hostside" -eq 1 ]; then
+        kept_items+="${ROOT}/usr/local/bin/hostside (not this script's install)"$'\n'
+    fi
     local units_changed=0
 
     # 1. Users (sysusers.d; project-owned snippet replaced on every run).
@@ -1015,6 +1067,7 @@ run_install() {
     ensure_dir 0755 root root /opt/sandbox-broker
     ensure_dir 0755 root root /opt/sb-runner
     ensure_dir 0755 root root /opt/sb-cap
+    ensure_dir 0755 root root /usr/local/bin
     install_upgrade 0755 "${target_release}/sandbox-broker" /opt/sandbox-broker/sandbox-broker
     install_upgrade 0755 "${target_release}/sb-runner" /opt/sb-runner/sb-runner
     install_upgrade 0755 "${target_release}/sb-proxy" /opt/sb-runner/sb-proxy
@@ -1022,6 +1075,26 @@ run_install() {
     install_upgrade 0755 "${fc_dir}/jailer-${FC_VERSION}-x86_64" /opt/sb-runner/jailer
     install_upgrade 0755 "${fc_dir}/firecracker-${FC_VERSION}-x86_64" /opt/sb-runner/firecracker
     install_upgrade 0755 "${target_release}/sb-cap" /opt/sb-cap/sb-cap
+    if [ "$foreign_hostside" -eq 1 ]; then
+        if [ "$DRY_RUN" -eq 0 ]; then
+            printf '%s was left because this script did not install it (remove it and re-run, or copy target/release/hostside there by hand).\n' "${ROOT}/usr/local/bin/hostside"
+        else
+            printf '[dry-run] %s would be left because this script did not install it\n' "${ROOT}/usr/local/bin/hostside"
+        fi
+    else
+        install_upgrade 0755 "${target_release}/hostside" /usr/local/bin/hostside
+        ensure_dir 0755 root root /usr/local/lib/hostside
+        if [ "$DRY_RUN" -eq 1 ]; then
+            printf '[dry-run] write sha256sum of %s to %s\n' \
+                "${target_release}/hostside" "${ROOT}/usr/local/lib/hostside/hostside.sha256"
+        else
+            local hash_tmp
+            hash_tmp=$(mktemp)
+            TMP_FILES+=("$hash_tmp")
+            sha256sum "${target_release}/hostside" | cut -d' ' -f1 > "$hash_tmp"
+            install_upgrade 0644 "$hash_tmp" /usr/local/lib/hostside/hostside.sha256
+        fi
+    fi
 
     # 3. Kernel and guest image (under runner's state_dir so hard links share one filesystem).
     ensure_dir 0700 root root /var/lib/sb-runner
@@ -1084,7 +1157,7 @@ run_install() {
             fi
         done
         upgrade_summary "$existing" "$n_binaries" "$n_kernel" "$n_image" "$n_units" "$n_sysusers" "$n_tmpfiles" \
-            "$units_changed" "$n_configs" "$kept_items" "$created_items" \
+            "$units_changed" "$n_configs" "$foreign_hostside" "$kept_items" "$created_items" \
             "$units_state_known" "$enabled_units" "$other_units"
         return 0
     fi
@@ -1136,6 +1209,9 @@ run_uninstall() {
             problems+=("missing required command for --purge: groupdel")
         fi
     fi
+    if ! command -v sha256sum >/dev/null 2>&1; then
+        problems+=("missing required command: sha256sum")
+    fi
 
     if [ "${#problems[@]}" -gt 0 ]; then
         local p
@@ -1160,6 +1236,8 @@ run_uninstall() {
         /opt/sb-runner/jailer
         /opt/sb-runner/firecracker
         /opt/sb-cap/sb-cap
+        /usr/local/bin/hostside
+        /usr/local/lib/hostside/hostside.sha256
         /etc/systemd/system/sandbox-broker.service
         /etc/systemd/system/sb-runner.service
         /etc/systemd/system/sb-cap.service
@@ -1209,7 +1287,9 @@ run_uninstall() {
         local purge_plan=()
         for rel in "${managed_files[@]}"; do
             dst="${ROOT}${rel}"
-            if [ -L "$dst" ]; then
+            if [ "$rel" = "/usr/local/bin/hostside" ] && { [ -L "$dst" ] || [ -e "$dst" ]; } && ! hostside_is_ours; then
+                :  # foreign or not ours — leave out of the plan
+            elif [ -L "$dst" ]; then
                 link_target=$(readlink "$dst" || true)
                 purge_plan+=("${dst} -> ${link_target} (link only, target kept)")
             elif [ -e "$dst" ]; then
@@ -1231,6 +1311,10 @@ run_uninstall() {
         done
         dst="${ROOT}/etc/sysusers.d"
         if [ -d "$dst" ] && [ ! -L "$dst" ] && ! dir_has_unmanaged "$dst" sandbox-broker.conf; then
+            purge_plan+=("${dst} (if empty)")
+        fi
+        dst="${ROOT}/usr/local/lib/hostside"
+        if [ -d "$dst" ] && [ ! -L "$dst" ] && ! dir_has_unmanaged "$dst" hostside.sha256; then
             purge_plan+=("${dst} (if empty)")
         fi
         for rel in "${kept_paths[@]}" "${runtime_dirs[@]}"; do
@@ -1309,9 +1393,23 @@ run_uninstall() {
         fi
     fi
 
+    local foreign_hostside_kept=0
+
     # 2. Remove managed binaries, units, tmpfiles and sysusers snippets.
     for rel in "${managed_files[@]}"; do
         dst="${ROOT}${rel}"
+        # For hostside at /usr/local/bin, verify it is the one we installed
+        # (not a foreign binary placed there by the operator or another package).
+        if [ "$rel" = "/usr/local/bin/hostside" ] && ! hostside_is_ours; then
+            if { [ -L "$dst" ] || [ -e "$dst" ]; }; then
+                # Foreign binary or no install record — leave it alone
+                foreign_hostside_kept=1
+                if [ "$VERBOSE" -eq 1 ]; then
+                    printf '  %s (foreign binary, left alone)\n' "$dst"
+                fi
+                continue
+            fi
+        fi
         if [ -L "$dst" ]; then
             link_target=$(readlink "$dst" || true)
             if ! run_cmd rm -f "$dst"; then
@@ -1349,6 +1447,22 @@ run_uninstall() {
             not_found+=("$dst")
         fi
     done
+    # Remove /usr/local/lib/hostside directory once its tracking file is gone.
+    dst="${ROOT}/usr/local/lib/hostside"
+    if [ -d "$dst" ] && [ ! -L "$dst" ]; then
+        if [ "$DRY_RUN" -eq 1 ]; then
+            printf '[dry-run] rmdir %s (if empty)\n' "$dst"
+        fi
+        if dir_has_unmanaged "$dst" hostside.sha256; then
+            kept_nonempty_dirs+=("$dst")
+        elif [ "$DRY_RUN" -eq 0 ] && ! rmdir "$dst" 2>/dev/null; then
+            kept_nonempty_dirs+=("$dst")
+        fi
+    elif [ -e "$dst" ] || [ -L "$dst" ]; then
+        kept_nonempty_dirs+=("$dst")
+    else
+        not_found+=("$dst")
+    fi
 
     # 4. Reload systemd so removed units are forgotten.
     if [ -z "$ROOT" ]; then
@@ -1393,7 +1507,6 @@ run_uninstall() {
                 kept_nonempty_dirs+=("$dst")
             fi
         fi
-
         local abs_root=""
         if [ -n "$ROOT" ] && [ -d "$ROOT" ]; then
             abs_root=$(cd "$ROOT" && pwd)
@@ -1485,6 +1598,9 @@ run_uninstall() {
             fi
         done
 
+        if [ "$foreign_hostside_kept" -eq 1 ]; then
+            kept_items+=("${ROOT}/usr/local/bin/hostside (foreign binary)")
+        fi
         if [ "${#kept_items[@]}" -gt 0 ]; then
             printf 'Kept (re-run with --uninstall --purge to remove):\n'
             for item in "${kept_items[@]}"; do
@@ -1499,6 +1615,10 @@ run_uninstall() {
             for item in "${kept_nonempty_dirs[@]}"; do
                 printf '  %s\n' "$item"
             done
+        fi
+        if [ "$foreign_hostside_kept" -eq 1 ]; then
+            printf 'Kept (foreign binary, left alone):\n'
+            printf '  %s\n' "${ROOT}/usr/local/bin/hostside"
         fi
         if [ "${#unlinked_symlinks[@]}" -gt 0 ]; then
             printf 'Symlinks removed (link only, target kept):\n'

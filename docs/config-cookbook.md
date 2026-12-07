@@ -22,17 +22,14 @@ A client gets sandboxes with no network (`deny-all`, built in) and no capability
 
 `config.toml`:
 ```toml
-[cap_groups.assistant]
+[budgets.assistant]
 max_vcpus = 2
 
 [agents.assistant]
-cap_group = "assistant"
-listen = { kind = "unix", path = "/run/sandbox-broker/assistant/api.sock", uid = "assistant-watch" }
-switch = "tighten-only"
+budget = "assistant"
+listen = { path = "/run/sandbox-broker/assistant/api.sock", uid = "assistant-watch" }
 timeout_max_ms = 2700000
-extend_max_ms = 600000
-mem_mb_default = 512
-disk_mb_default = 2048
+disk_mib_default = 2048
 ```
 
 `/etc/tmpfiles.d/sandbox-broker-clients.conf` (the operator's; docs/install.md):
@@ -48,14 +45,14 @@ A sandbox may open the network to a registry's hosts for a while, then goes back
 
 `config.toml`, in the agent's table:
 ```toml
-switch = "own-profiles"
-mem_mb_max = 4096
-disk_mb_max = 24576
+widen = "own-profiles"
+mem_mib_max = 4096
+disk_mib_max = 24576
 profiles.deps-npm = { allow = ["registry.npmjs.org"] }
 profiles.deps-rust = { allow = ["index.crates.io", "static.crates.io"], open_secs = 1800 }
 ```
 
-`switch = "own-profiles"` lets a running sandbox move between `deny-all` and the agent's own allowlist profiles (never to `allow-all`). With `tighten-only` a running sandbox can only narrow: to a subset of what it has, or to `deny-all`. After a control `revoke` a sandbox is held to `tighten-only` whatever the agent's switch. A profile is open for `[sweep] network_open_secs` (900 in deploy/), or its own `open_secs` (60 to 86400, and more than `[sweep] network_warn_secs`). The sizes are recipe 6's, a build of 2 vCPUs, 4 GB and a 24 GB disk.
+`widen = "own-profiles"` lets a running sandbox move between `deny-all` and the agent's own allowlist profiles (never to `allow-all`). With `tighten-only` (the default, which is the only option when no profile is given) a running sandbox can only narrow: to a subset of what it has, or to `deny-all`. After a control `revoke` a sandbox is held to `tighten-only` whatever the agent's `widen`. A profile is open for `[sweep] network_open_secs` (900 in deploy/), or its own `open_secs` (60 to 86400, and more than `[sweep] network_warn_secs`). The sizes are recipe 6's, a build of 2 vCPUs, 4 GB and a 24 GB disk.
 
 `runner.toml`, `[limits]` (what `kvm_proof.sh` derives for two such guests at once, and four disks kept or running):
 ```toml
@@ -85,7 +82,6 @@ private_key_file = "/etc/sb-cap/keys/github-app.pem"
 kind = "git_fetch"
 upstream = "github"
 permissions = { contents = "read" }
-ceiling = { per_day = 200, per_minute = 20, concurrent = 4, body_max_bytes = 2097152, response_max_bytes = 268435456 }
 
 [capabilities."git.push"]
 kind = "git_push"
@@ -93,7 +89,6 @@ upstream = "github"
 permissions = { contents = "write" }
 branch_prefix = "bot/"
 allow_update_existing = true
-ceiling = { per_day = 100, per_minute = 10, concurrent = 2, pack_max_bytes = 16777216, response_max_bytes = 1048576 }
 
 [capabilities."github.pr"]
 kind = "http_route"
@@ -107,19 +102,18 @@ allow_headers = ["content-type", "accept", "x-github-api-version"]
 body_keys = ["title", "body", "head", "base", "draft"]
 github_pull_head_prefix = "bot/"
 github_pull_head_key = "head"
-ceiling = { per_day = 50, per_minute = 5, concurrent = 2, body_max_bytes = 65536, response_max_bytes = 1048576 }
 ```
 
 The App's key goes in `/etc/sb-cap/keys/github-app.pem`, owned by `sb-cap`, mode 0400, in a directory of its own at 0700. deploy/sb-cap.toml also has the reads and writes of one's own pull requests (`github.pr.read`, `github.pr.comment`, `github.pr.close`, …), granted the same way.
 
-`runner.toml`, the five keys deploy/ has commented out:
+Each capability above leaves `ceiling` out: every key of it takes its kind's default (docs/cap.md, *Each kind's default ceiling*).
+
+`runner.toml`, the key that turns capabilities on:
 ```toml
-cap_front = "/opt/sb-runner/sb-cap-front"
-cap_uid_base = 920000
-cap_front_sock = "/run/sb-cap/front.sock"
-cap_register_sock = "/run/sb-cap/register.sock"
-cap_service_uid = 950                 # id -u sb-cap
+cap_service_uid = "sb-cap"
 ```
+
+With `cap_service_uid` set, the other four keys (`cap_front`, `cap_uid_base`, `cap_front_sock`, `cap_register_sock`) take their defaults (docs/runner.md, *Config*).
 
 `config.toml`, for the agent:
 ```toml
@@ -127,13 +121,19 @@ cap_service_uid = 950                 # id -u sb-cap
 # ...
 grant_sets = { read = ["git.fetch"], work = ["git.fetch", "git.push", "github.pr"] }
 
+[agents.chatbot-a.scopes.pr]
+repos = ["example-org/example-repo"]
+branch_prefix = "bot/"
+
 [agents.chatbot-a.grants."git.fetch"]
 scope = { repos = ["example-org/example-repo"] }
 [agents.chatbot-a.grants."git.push"]
-scope = { repos = ["example-org/example-repo"], branch_prefix = "bot/" }
+scope = "pr"
 [agents.chatbot-a.grants."github.pr"]
-scope = { repos = ["example-org/example-repo"], branch_prefix = "bot/" }
+scope = "pr"
 ```
+
+A scope written once as `[agents.<name>.scopes.<name>]` is named by the grants that share it, saving a repeated table.
 
 A create names a set (`"grant_set": "work"`) or a list (`"grants": [...]`); with neither it gets `default_grant_set` if the agent has one, else no grant. The gateway's unit and tmpfiles snippet go in as deploy/ has them.
 
@@ -165,12 +165,12 @@ deploy/sb-cap.toml also has `model.count_tokens`, and says what the operator tak
 
 The CLI reaches the guest as a bundle: a read-only ext4 image holding the CLI's binary, mounted at `/opt/bundle`. Its build lives in `scripts/kvm_proof.sh` today (`mke2fs -d` over a directory with the binary, then owned by root, mode 0444); nothing else in the repository makes one. `runner.toml` names it, on `state_dir`'s filesystem: `bundles = { claude-bundle = "/var/lib/sb-runner/images/claude-bundle.ext4" }`.
 
-`config.toml`, plus the runner's five `cap_*` keys of setup 3:
+`config.toml` (with the runner's `cap_service_uid = "sb-cap"` from setup 3):
 ```toml
 [agents.chatbot-a]
 # ...
-mem_mb_default = 1024
-disk_mb_default = 2048
+mem_mib_default = 1024
+disk_mib_default = 2048
 bundle = "claude-bundle"
 
 [agents.chatbot-a.grants."model.messages"]
@@ -212,12 +212,12 @@ methods = ["GET", "POST", "DELETE"]
 allow_prefixes = ["/mcp"]
 ceiling = { per_day = 10000, per_minute = 600, concurrent = 4, body_max_bytes = 4194304, response_max_bytes = 8388608 }
 
-[agents.chatbot-a]
+[host_callers.chatbot-a]
 listen = { path = "/run/sb-cap/agents/chatbot-a/api.sock", uid = "chatbot" }
-[agents.chatbot-a.grants."jira.mcp"]
+[host_callers.chatbot-a.grants."jira.mcp"]
 ```
 
-An MCP server over streamable HTTP needs `mcp-session-id` and `mcp-protocol-version` in `allow_headers`, and `DELETE` to end a session. A host caller's grants live here, in sb-cap.toml's `[agents.<name>]`, with a socket of its own; a guest's live in config.toml. The tool's socket admits the gateway's uid; for a `backend` the grant's `scope` is handed to the tool as it is.
+An MCP server over streamable HTTP needs `mcp-session-id` and `mcp-protocol-version` in `allow_headers`, and `DELETE` to end a session. A host caller's grants live here, in sb-cap.toml's `[host_callers.<name>]`, with a socket of its own; a guest's live in config.toml. The tool's socket admits the gateway's uid; for a `backend` the grant's `scope` is handed to the tool as it is.
 
 `/etc/tmpfiles.d/sb-cap-callers.conf` (the operator's; docs/install.md), for the host caller:
 ```
@@ -225,7 +225,7 @@ d /run/sb-cap/agents            0755 root   root    -
 d /run/sb-cap/agents/chatbot-a  2750 sb-cap chatbot -
 ```
 
-To give the tool to the agent's sandboxes, add `[agents.chatbot-a.grants."tools.mcp"]` to config.toml (with setup 3's `cap_*` keys in runner.toml).
+To give the tool to the agent's sandboxes, add `[agents.chatbot-a.grants."tools.mcp"]` to config.toml (with the runner's `cap_service_uid = "sb-cap"` from setup 3).
 
 **Check it:** the gateway's check (it judges the host caller's grants against the menu), and the broker's. **Runnable:** recipe 2 (a host agent and a hosted MCP service) and recipe 3 (an agent's own tools in its sandboxes).
 
@@ -235,21 +235,18 @@ Another client, or another role of one client, with sizes, lifetimes and caps of
 
 `config.toml`:
 ```toml
-[cap_groups.shared]
+[budgets.shared]
 max_running = 6
 cpu_ms_day = 1800000                # 30 min a UTC day
 
 [agents.chatbot-a]
-cap_group = "shared"
-listen = { kind = "unix", path = "/run/sandbox-broker/chatbot-a/api.sock", uid = "chatbot" }
-switch = "own-profiles"
+budget = "shared"
+listen = { path = "/run/sandbox-broker/chatbot-a/api.sock", uid = "chatbot" }
+widen = "own-profiles"
 persistent_allowed = true
 max_persistent = 3
-timeout_max_ms = 1800000
-extend_max_ms = 600000
-mem_mb_max = 1536
-mem_mb_default = 512
-disk_mb_max = 8192
+mem_mib_max = 1536
+disk_mib_max = 8192
 ```
 
 Caps live on the group, shared by every agent that names it; sizes, lifetimes and profiles are each agent's own. Two agents may share a uid (deploy/'s `chatbot-a` and `chatbot-b`): the broker tells them apart by the socket. The runner's `mem_mib_max` and `disk_mib_max` must cover the new maxima (config-map.md).
@@ -268,7 +265,7 @@ The operator lists every sandbox, revokes one's grants, stops one and holds it s
 `config.toml`:
 ```toml
 [control]
-listen = { kind = "unix", path = "/run/sandbox-broker/control/api.sock", uid = "root" }
+listen = { path = "/run/sandbox-broker/control/api.sock", uid = "root" }
 stop_holds = true
 ```
 

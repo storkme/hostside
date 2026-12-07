@@ -1,14 +1,11 @@
 # sandbox-broker: spec
 
-*Draft, 2026-11-08.*
-
-*Revised 2026-11-29 for step 3 of proposal 0003: the broker no longer
-drives Vercel Sandbox. It drives a **runner** on its own host
-([docs/runner.md](docs/runner.md)), which starts Firecracker guests, and,
-through the runner's `open`, the **guest agent** inside each one
-([docs/engine.md](docs/engine.md)). `/v1` keeps its paths, its identity by
-listener and its rules; what changed for a client is noted below where it
-applies.*
+*This is the broker's design specification: what `/v1` offers a client, and
+what the broker does about the runner, the sweep, the audit and the metrics,
+kept as written. It is for engineers writing a client against the API or
+working on the broker. The client-facing summary of the API is the
+[Ways out](site/docs/src/channels.md) page's *The control API*;
+[docs/quickstart.md](docs/quickstart.md) walks through a first session.*
 
 ## What it is
 
@@ -1710,3 +1707,14 @@ loopback that is its only way out.
   client's rule; the broker only knows the agent.
 - **Output from the VM is untrusted.** A client should cap it and label it
   untrusted before any model sees it.
+
+## History
+
+*Draft, 2026-11-08. Revised 2026-11-29 for step 3 of proposal 0003 (the
+numbered proposals under `docs/proposals/` are this repository's design
+records): the broker no longer drives Vercel Sandbox. It drives a **runner**
+on its own host ([docs/runner.md](docs/runner.md)), which starts Firecracker
+guests, and, through the runner's `open`, the **guest agent** inside each
+one ([docs/engine.md](docs/engine.md)). `/v1` keeps its paths, its identity
+by listener and its rules; what changed for a client is noted where it
+applies in the body.*

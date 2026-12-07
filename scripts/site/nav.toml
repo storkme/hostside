@@ -64,6 +64,7 @@ title = "Operate"
   slug = "runner"
   title = "The runner"
   source = "docs/runner.md"
+  h1 = "The runner"
 
 [[sections]]
 title = "Security"
@@ -80,6 +81,7 @@ title = "Reference"
   slug = "spec"
   title = "API specification"
   source = "SPEC.md"
+  h1 = "API specification"
 
   [[sections.pages]]
   slug = "cli"
@@ -90,6 +92,7 @@ title = "Reference"
   slug = "cap"
   title = "The capability gateway"
   source = "docs/cap.md"
+  h1 = "The capability gateway"
 
 [[sections]]
 title = "Internals"
@@ -98,6 +101,7 @@ title = "Internals"
   slug = "engine"
   title = "Engine"
   source = "docs/engine.md"
+  h1 = "The engine: the sandbox image and the guest agent"
 
   [[sections.pages]]
   slug = "layout"

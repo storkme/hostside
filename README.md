@@ -6,7 +6,9 @@ Let an agent run code without handing it your keys.
 identifiers still carry its working name: `sandbox-broker` and `sb-*`.)
 
 hostside gives each agent a Firecracker microVM of its own, on a Linux
-host you run. The machine has a disk and a toolchain and nothing worth
+host you run. Here an *agent* is one client of the broker: your tooling,
+with a Unix socket of its own (`sb-agent`, the program that is PID 1 in
+every guest, is not that). The machine has a disk and a toolchain and nothing worth
 stealing: no network card and, by default, no token or key. (An operator can
 deliberately let named environment variables of a command carry a credential
 into a guest, with `secret_env_allow`; SPEC.md describes it.) Data can reach
@@ -28,7 +30,7 @@ README, a web page or a dependency's install script can steer it. The usual
 answer is a token in the sandbox and an open network. Here, by default, the
 credential stays on the host, the sandbox asks for one named thing, and the host checks
 the request against what you allowed, does it, and keeps a record.
-[site/index.html](site/index.html) tells this with pictures. The broker has no
+The landing page tells this with pictures. The broker has no
 model in it and never reads command output it is not streaming to the client
 that asked.
 
@@ -55,14 +57,15 @@ guest's agent through the runner's `open`: it dials nothing on the network.
 `sandbox-broker --check-config [PATH]` validates a config, refuses a key the
 broker no longer knows, and starts nothing. A create boots a guest in about
 1.8 s on the first host it was deployed to ([docs/runner.md](docs/runner.md),
-*Proving it*).
+[*Proving it*](docs/runner.md#proving-it)).
 
 ## Requirements
 
 - Linux on x86-64 with KVM: `/dev/kvm`, and cgroups v2. A guest's vsock needs
   no module or device on the host (it is Firecracker's own, over a Unix
   socket in the guest's jail), so `vhost_vsock` may stay unloaded. The
-  runner runs as root (the jailer needs it) and gives each guest and each
+  runner runs as root (Firecracker's jailer needs it: it chroots and drops
+  privileges before starting Firecracker) and gives each guest and each
   proxy a uid of its own.
 - Docker, to build the guest image and to run the live proof.
 - Rust, stable, with the `x86_64-unknown-linux-musl` target for `sb-agent`
@@ -141,7 +144,8 @@ the shape of keys and tokens in the tree; CI runs it, and
 [scripts/kvm_proof.sh](scripts/kvm_proof.sh) is the live proof: real
 Firecracker, the jailer, cgroups v2, the runner, the proxy, the capability
 front, the broker and the gateway, inside a docker container that holds the
-runner unit's capabilities and `/dev/kvm`, with a stand-in
+runner unit's capabilities and `/dev/kvm`, with docker's seccomp profile off
+for the container (it is not `--privileged`), with a stand-in
 code host in GitHub's place. It runs `scripts/cap_smoke.py` across its
 phases. A default run leaves out the last one, which runs Anthropic's CLI in
 a guest against the stand-in model API: it needs that CLI's executable, named
@@ -180,8 +184,8 @@ SB_HOLD=1 SB_HOLD_DIR=/path/to/a/directory/of/yours scripts/kvm_proof.sh
 It defines one agent, `dev`, whose API socket is `$SB_HOLD_DIR/dev/api.sock`
 and whose caller is your uid, prints a block saying so, and stops when
 `$SB_HOLD_DIR/stop` exists, on SIGTERM, or after `SB_HOLD_MAX_SECS` (12 hours
-by default). [docs/cap.md](docs/cap.md), *A local stack to develop a consumer
-against*, has the details. The image is described in
+by default). [docs/cap.md](docs/cap.md), [*A local stack to develop a consumer
+against*](docs/cap.md#a-local-stack-to-develop-a-consumer-against), has the details. The image is described in
 [image/README.md](image/README.md).
 
 Once it has printed `=== HELD-OPEN STACK: up ===`, the usual flow, from
@@ -197,7 +201,7 @@ c -X POST http://broker/v1/sandboxes/sw-dev-1/commands -d '{"command":"sleep","a
 c http://broker/v1/sandboxes/sw-dev-1/commands
 c 'http://broker/v1/sandboxes/sw-dev-1/commands/c-2?wait=5'
 c -X POST http://broker/v1/sandboxes/sw-dev-1/stop
-c -X POST http://broker/v1/sandboxes/sw-dev-1/resume -d '{"disk_mb":4096}'
+c -X POST http://broker/v1/sandboxes/sw-dev-1/resume -d '{"disk_mib":4096}'
 c -X DELETE http://broker/v1/sandboxes/sw-dev-1
 ```
 
@@ -240,9 +244,9 @@ metrics_listen = "127.0.0.1:9474"
 socket = "/tmp/sb/runner.sock"
 [sweep]
 interval_secs = 0
-[cap_groups.mybot]
+[budgets.mybot]
 [agents.mybot]
-cap_group = "mybot"
+budget = "mybot"
 listen = { kind = "unix", path = "/tmp/sb/mybot/api.sock", uid = $(id -u) }
 persistent_allowed = true
 max_persistent = 2
@@ -321,10 +325,10 @@ the walls are not.
 ## Oversight
 
 The broker keeps a private audit of what its agents ask of it
-([ADR-0009](docs/decisions/0009-a-private-audit.md); SPEC.md, *The audit*):
+([ADR-0009](docs/decisions/0009-a-private-audit.md); [SPEC.md](SPEC.md), [*The audit*](SPEC.md#the-audit)):
 every command's full argv, cwd, root or not and env **names**, with its
 outcome; every file transfer's direction, path and size; every profile
-switch; the lifecycle (create, stop, resume, delete, extend); and per
+change (widen); the lifecycle (create, stop, resume, delete, extend); and per
 session, the hostnames its proxy granted and refused, with counts. Never
 output, file contents, env values, addresses or bytes; a refused call by
 its code alone. It lives in `broker.db` (0600), is never logged and never
@@ -348,7 +352,7 @@ their control characters escaped.
 
 Beside it, in the metrics: `sandbox_broker_commands_total{agent,outcome}`,
 `sandbox_broker_proxy_refusals_total{agent,word}` and the
-`sandbox_broker_create_seconds{agent}` histogram (SPEC.md, *Metrics*).
+`sandbox_broker_create_seconds{agent}` histogram ([SPEC.md](SPEC.md), [*Metrics*](SPEC.md#metrics)).
 
 ## API
 
@@ -357,21 +361,23 @@ status keys and the refusal codes. In short:
 
 | | |
 |---|---|
-| sandboxes | `POST/GET /v1/sandboxes`, `GET/DELETE /v1/sandboxes/{name}`, `POST …/{name}/stop`, `…/resume` (optional `{"disk_mb"}`), `…/extend` (`{"ms"}`), `PUT …/{name}/profile` (`{"profile"}`) |
-| files | `PUT …/{name}/files?cwd=` (a tar.gz body), `GET …/{name}/files?path=&cwd=` (the bytes) |
+| sandboxes | `POST/GET /v1/sandboxes`, `GET/DELETE /v1/sandboxes/{name}`, `POST …/{name}/stop`, `…/resume` (optional `{"disk_mib"}`, old name `disk_mb` still taken), `…/extend` (`{"ms"}`), `PUT …/{name}/profile` (`{"profile"}`), `PUT …/{name}/grants` (`{"grants"}` or `{"grant_set"}`) |
+| files and stream | `PUT …/{name}/files?cwd=` (a tar.gz body), `GET …/{name}/files?path=&cwd=` (the bytes), `POST …/{name}/stream` (`Upgrade: sb-stream`, `?port=` or `?unix=`) |
 | commands | `POST …/{name}/commands`, `GET …/commands` (the list, newest first), `GET …/commands/{id}` (`?wait=true`, `?wait=<s>`), `…/commands/{id}/logs` (`?tail_bytes=N`), `POST …/commands/{id}/kill` |
 | broker | `GET /v1/notices?wait=<s>` (long-poll, at most 120 s), `POST /v1/notices/{id}/ack` (204), `GET /v1/status` |
 
 - Every answer carries `Broker-Request-Id` and `Server-Timing` (`runner`,
   `boot`, `clone`, `exec`, `files`).
-- Create takes `task`, `profile`, `persistent`, `vcpus`, `mem_mb`,
-  `disk_mb`, `timeout_ms`, `snapshot_expiry_ms`, `env` and `source`
+- Create takes `task`, `profile`, `persistent`, `vcpus`, `mem_mib`,
+  `disk_mib`, `timeout_ms`, `snapshot_expiry_ms`, `env`, `source`,
+  `grants` and `grant_set`
   (`{"git": {url, depth, revision}}`, cloned into `/work/sandbox` before the
   201, or `{"from": "<own stopped persistent sandbox>"}`, a copy of its
-  workspace); any other field is refused. A git URL's host must be one the
+  workspace); any other field is refused. The old names `mem_mb`, `disk_mb`
+  are still taken. A git URL's host must be one the
   create profile allows (so `deny-all` takes no git source), named plainly,
   with no port. Durations and `vcpus` are clamped to the caps, and the
-  sandbox object shows the effective values; sizes (`mem_mb`, `disk_mb`,
+  sandbox object shows the effective values; sizes (`mem_mib`, `disk_mib`,
   uploads) and budgets are refused. Create answers 201 only once the guest
   runs and its workspace is ready.
 - `cwd` is `/work/sandbox`; a client's `/vercel/sandbox` and `/vercel`
@@ -384,8 +390,9 @@ status keys and the refusal codes. In short:
   first start and not reset by a resume, still bounds how late it can resume).
 - Stop returns the sandbox object plus `usage` (`active_cpu_ms`,
   `duration_ms`, `ingress_bytes`, `egress_bytes`) for the session it
-  stopped. A persistent sandbox keeps its workspace (its `snapshot`), for 7
-  days unused or until its expiry; a non-persistent one is deleted.
+  stopped. A persistent sandbox keeps its workspace (its `snapshot`) until
+  you delete it (deploy/config.toml drops it after 7 days unused) or until
+  the expiry its create asked for; a non-persistent one is deleted at once.
 - Every command is the agent's to keep: it runs on when its client hangs up,
   and can be listed, waited on, read and killed by id (`c-<n>`). Attached,
   it streams ND-JSON `{"stream","data"}` lines (one per output frame, never

@@ -136,7 +136,7 @@ SPARSE_KERNEL_BYTES=2097152
 write_fake_artifacts() {
     local tag="$1"
     local bin
-    for bin in sandbox-broker sb-runner sb-proxy sb-cap-front sb-cap; do
+    for bin in sandbox-broker sb-runner sb-proxy sb-cap-front sb-cap hostside; do
         printf '%s-%s\n' "$tag" "$bin" > "${FAKE_REPO}/target/release/${bin}"
         chmod 0755 "${FAKE_REPO}/target/release/${bin}"
     done
@@ -389,7 +389,7 @@ fi
 if ! PATH="${NOSYS_BIN}" "${FAKE_REPO}/scripts/install.sh" --uninstall --dry-run > "$NOSYS_DRY_OUT" 2>&1; then
     fail "--uninstall --dry-run without systemd's tools on PATH was refused"
 fi
-grep -Fxq '16 paths and 3 units were already absent (--verbose lists them).' "$NOSYS_DRY_OUT" \
+grep -Fxq '19 paths and 3 units were already absent (--verbose lists them).' "$NOSYS_DRY_OUT" \
     || fail "--uninstall --dry-run without systemctl did not count the absent units and paths"
 if grep -Fq 'command not found' "$NOSYS_DRY_OUT"; then
     fail "--uninstall --dry-run without systemctl printed a shell's 'command not found'"
@@ -465,8 +465,11 @@ assert_entry f "${STAGE}/opt/sb-runner/sb-cap-front" "0:0" "755"
 assert_entry f "${STAGE}/opt/sb-runner/jailer" "0:0" "755"
 assert_entry f "${STAGE}/opt/sb-runner/firecracker" "0:0" "755"
 assert_entry f "${STAGE}/opt/sb-cap/sb-cap" "0:0" "755"
+assert_entry f "${STAGE}/usr/local/bin/hostside" "0:0" "755"
+assert_entry f "${STAGE}/usr/local/lib/hostside/hostside.sha256" "0:0" "644"
 assert_content "${STAGE}/opt/sandbox-broker/sandbox-broker" "v1-sandbox-broker"
 assert_content "${STAGE}/opt/sb-runner/firecracker" "v1-firecracker"
+assert_content "${STAGE}/usr/local/bin/hostside" "v1-hostside"
 
 # Kernel and guest image (mode 0444, root-owned, sparse holes preserved)
 assert_entry d "${STAGE}/var/lib/sb-runner" "0:0" "700"
@@ -596,6 +599,7 @@ assert_content "${STAGE}/opt/sb-runner/sb-cap-front" "v2-sb-cap-front"
 assert_content "${STAGE}/opt/sb-runner/jailer" "v2-jailer"
 assert_content "${STAGE}/opt/sb-runner/firecracker" "v2-firecracker"
 assert_content "${STAGE}/opt/sb-cap/sb-cap" "v2-sb-cap"
+assert_content "${STAGE}/usr/local/bin/hostside" "v2-hostside"
 assert_entry f "${STAGE}/var/lib/sb-runner/images/${KERNEL_NAME}" "0:0" "444"
 assert_entry f "${STAGE}/var/lib/sb-runner/images/${IMAGE_NAME}" "0:0" "444"
 assert_sparse_copy "${FAKE_CACHE}/kernel/${KERNEL_NAME}" "${STAGE}/var/lib/sb-runner/images/${KERNEL_NAME}" "$SPARSE_KERNEL_BYTES"
@@ -641,7 +645,7 @@ assert_enable_advice() {
 
 grep -Fxq "Upgraded an existing install (found: ${STAGE}/etc/systemd/system/sandbox-broker.service)." "$UPGRADE_OUT" \
     || fail "second run did not print the upgrade summary's heading, naming what it found"
-grep -Fxq 'Replaced: the seven binaries, the kernel file, the guest image, the three units, the sysusers snippet and the two program tmpfiles files.' "$UPGRADE_OUT" \
+grep -Fxq 'Replaced: the eight binaries, the kernel file, the guest image, the three units, the sysusers snippet and the two program tmpfiles files.' "$UPGRADE_OUT" \
     || fail "upgrade summary did not list what it replaced, the kernel file and the guest image each"
 if grep -Fq 'Installed anew' "$UPGRADE_OUT"; then
     fail "upgrade summary listed something as installed anew though every file was there"
@@ -748,6 +752,9 @@ for removed in \
     "${STAGE}/opt/sb-runner" \
     "${STAGE}/opt/sb-cap/sb-cap" \
     "${STAGE}/opt/sb-cap" \
+    "${STAGE}/usr/local/bin/hostside" \
+    "${STAGE}/usr/local/lib/hostside/hostside.sha256" \
+    "${STAGE}/usr/local/lib/hostside" \
     "${STAGE}/etc/systemd/system/sandbox-broker.service" \
     "${STAGE}/etc/systemd/system/sb-runner.service" \
     "${STAGE}/etc/systemd/system/sb-cap.service" \
@@ -806,7 +813,7 @@ fi
 UNINSTALL_EMPTY_OUT="${TMP_DIR}/uninstall-empty.out"
 "${FAKE_REPO}/scripts/install.sh" --uninstall --root "$DRY_STAGE" > "$UNINSTALL_EMPTY_OUT"
 # 13 managed files and 3 /opt directories: all paths, so the line names paths alone.
-grep -Fxq '16 paths were already absent (--verbose lists them).' "$UNINSTALL_EMPTY_OUT" \
+grep -Fxq '19 paths were already absent (--verbose lists them).' "$UNINSTALL_EMPTY_OUT" \
     || fail "--uninstall on empty root did not count the missing paths on one line"
 if grep -Eq '^  ' "$UNINSTALL_EMPTY_OUT"; then
     fail "--uninstall on empty root printed a list without --verbose"
@@ -816,7 +823,7 @@ UNINSTALL_EMPTY_VERBOSE_OUT="${TMP_DIR}/uninstall-empty-verbose.out"
 "${FAKE_REPO}/scripts/install.sh" --uninstall --root "$DRY_STAGE" --verbose > "$UNINSTALL_EMPTY_VERBOSE_OUT"
 grep -Fxq 'Not found (already absent):' "$UNINSTALL_EMPTY_VERBOSE_OUT" \
     || fail "--verbose did not list the already absent items"
-[ "$(grep -c '^  ' "$UNINSTALL_EMPTY_VERBOSE_OUT")" -eq 16 ] || fail "--verbose listed another number than 16 already absent paths"
+[ "$(grep -c '^  ' "$UNINSTALL_EMPTY_VERBOSE_OUT")" -eq 19 ] || fail "--verbose listed another number than 19 already absent paths"
 grep -Fxq "  ${DRY_STAGE}/opt/sb-cap/sb-cap" "$UNINSTALL_EMPTY_VERBOSE_OUT" || fail "--verbose list lacks a managed file"
 grep -Fxq "  ${DRY_STAGE}/opt/sb-cap" "$UNINSTALL_EMPTY_VERBOSE_OUT" || fail "--verbose list lacks an /opt directory"
 if grep -q 'were already absent' "$UNINSTALL_EMPTY_VERBOSE_OUT" || grep -q 'was already absent' "$UNINSTALL_EMPTY_VERBOSE_OUT"; then
@@ -838,7 +845,7 @@ if grep -Fq 'Upgraded an existing install' "$REINSTALL_OUT"; then
 fi
 grep -Fxq 'Replaced: the kernel file and the guest image.' "$REINSTALL_OUT" \
     || fail "re-install after --uninstall did not list only the kernel and the image as replaced"
-grep -Fxq 'Installed anew (absent before): the seven binaries, the three units, the sysusers snippet and the two program tmpfiles files.' "$REINSTALL_OUT" \
+grep -Fxq 'Installed anew (absent before): the eight binaries, the three units, the sysusers snippet and the two program tmpfiles files.' "$REINSTALL_OUT" \
     || fail "re-install after --uninstall did not list what it installed anew"
 assert_kept_all "$REINSTALL_OUT" "re-install after --uninstall"
 if grep -Fq 'Created now:' "$REINSTALL_OUT"; then
@@ -871,7 +878,7 @@ rm -f "${STAGE}/var/lib/sb-runner/images/${IMAGE_NAME}"
 "${FAKE_REPO}/scripts/install.sh" --root "$STAGE" --cache "$FAKE_CACHE" > "$REINSTALL_OUT"
 grep -Fxq "Upgraded an existing install (found: ${STAGE}/etc/systemd/system/sandbox-broker.service)." "$REINSTALL_OUT" \
     || fail "upgrade with the image alone absent did not find the units first"
-grep -Fxq 'Replaced: the seven binaries, the kernel file, the three units, the sysusers snippet and the two program tmpfiles files.' "$REINSTALL_OUT" \
+grep -Fxq 'Replaced: the eight binaries, the kernel file, the three units, the sysusers snippet and the two program tmpfiles files.' "$REINSTALL_OUT" \
     || fail "upgrade with the image alone absent did not list the kernel file alone as replaced"
 grep -Fxq 'Installed anew (absent before): the guest image.' "$REINSTALL_OUT" \
     || fail "upgrade with the image alone absent did not list the image alone as installed anew"
@@ -942,10 +949,10 @@ grep -Fxq "Installed over files left from an earlier install (found: ${LEFT_STAG
 if grep -Fq 'kept configuration' "$LEFT_INSTALL_OUT" || grep -Fq 'Upgraded an existing install' "$LEFT_INSTALL_OUT"; then
     fail "install over a leftover binary alone called itself an install over a kept configuration, or an upgrade"
 fi
-grep -Fxq 'Replaced: 1 of the seven binaries.' "$LEFT_INSTALL_OUT" \
+grep -Fxq 'Replaced: 1 of the eight binaries.' "$LEFT_INSTALL_OUT" \
     || fail "install over a leftover binary alone did not list the one binary as replaced"
-grep -Fxq 'Installed anew (absent before): 6 of the seven binaries, the kernel file, the guest image, the three units, the sysusers snippet and the two program tmpfiles files.' "$LEFT_INSTALL_OUT" \
-    || fail "install over a leftover binary alone did not list the other six binaries with the rest as installed anew"
+grep -Fxq 'Installed anew (absent before): 7 of the eight binaries, the kernel file, the guest image, the three units, the sysusers snippet and the two program tmpfiles files.' "$LEFT_INSTALL_OUT" \
+    || fail "install over a leftover binary alone did not list the other seven binaries with the rest as installed anew"
 if grep -Fq 'Kept, untouched:' "$LEFT_INSTALL_OUT"; then
     fail "install over a leftover binary alone listed something as kept"
 fi
@@ -955,6 +962,198 @@ assert_paths_prefixed "$LEFT_INSTALL_OUT" "$LEFT_STAGE" "install over a leftover
 assert_enable_advice "$LEFT_INSTALL_OUT" "install over a leftover binary alone" 3
 assert_content "${LEFT_STAGE}/opt/sb-runner/sb-runner" "v2-sb-runner"
 assert_entry f "${LEFT_STAGE}/opt/sb-cap/sb-cap" "0:0" "755"
+
+printf '== 8c. --uninstall and --purge leave a foreign /usr/local/bin/hostside alone; dry-run and real agree\n'
+# Separate stages for uninstall and purge since uninstall removes the record.
+FOR_UN_STAGE="${TMP_DIR}/for-un-stage"
+mkdir -p "$FOR_UN_STAGE"
+"${FAKE_REPO}/scripts/install.sh" --root "$FOR_UN_STAGE" --cache "$FAKE_CACHE" > /dev/null
+assert_entry f "${FOR_UN_STAGE}/usr/local/bin/hostside" "0:0" "755"
+assert_content "${FOR_UN_STAGE}/usr/local/bin/hostside" "v2-hostside"
+# Replace with foreign binary (a different hostside that was not installed by the script).
+printf 'foreign-uninstall\n' > "${FOR_UN_STAGE}/usr/local/bin/hostside"
+chmod 0755 "${FOR_UN_STAGE}/usr/local/bin/hostside"
+FOR_HASH=$(sha256sum "${FOR_UN_STAGE}/usr/local/bin/hostside" | cut -d' ' -f1)
+REC_HASH=$(<"${FOR_UN_STAGE}/usr/local/lib/hostside/hostside.sha256")
+[ "$FOR_HASH" != "$REC_HASH" ] || fail "foreign binary has the same hash as the installed one"
+# Dry-run and real --uninstall must both leave the foreign binary and list the same paths.
+FOR_DRY_UNINSTALL_OUT="${TMP_DIR}/for-dry-uninstall.out"
+"${FAKE_REPO}/scripts/install.sh" --uninstall --dry-run --root "$FOR_UN_STAGE" > "$FOR_DRY_UNINSTALL_OUT"
+assert_entry f "${FOR_UN_STAGE}/usr/local/bin/hostside" "0:0" "755"
+assert_content "${FOR_UN_STAGE}/usr/local/bin/hostside" "foreign-uninstall"
+FOR_UNINSTALL_OUT="${TMP_DIR}/for-uninstall.out"
+"${FAKE_REPO}/scripts/install.sh" --uninstall --root "$FOR_UN_STAGE" > "$FOR_UNINSTALL_OUT"
+assert_entry f "${FOR_UN_STAGE}/usr/local/bin/hostside" "0:0" "755"
+assert_content "${FOR_UN_STAGE}/usr/local/bin/hostside" "foreign-uninstall"
+assert_dry_lists_match "$FOR_DRY_UNINSTALL_OUT" "$FOR_UNINSTALL_OUT" "foreign hostside --uninstall"
+# The foreign binary appears in the Kept list (foreign binary annotation).
+grep -Fq 'foreign binary' "$FOR_UNINSTALL_OUT" || fail "--uninstall did not list the foreign hostside under Kept"
+# The record file was removed by --uninstall.
+assert_absent "${FOR_UN_STAGE}/usr/local/lib/hostside/hostside.sha256"
+rm -rf "$FOR_UN_STAGE"
+
+# Separate stage for purge: fresh install, then foreign binary, then purge.
+FOR_PURGE_STAGE="${TMP_DIR}/for-purge-stage"
+mkdir -p "$FOR_PURGE_STAGE"
+"${FAKE_REPO}/scripts/install.sh" --root "$FOR_PURGE_STAGE" --cache "$FAKE_CACHE" > /dev/null
+assert_content "${FOR_PURGE_STAGE}/usr/local/bin/hostside" "v2-hostside"
+printf 'foreign-purge\n' > "${FOR_PURGE_STAGE}/usr/local/bin/hostside"
+chmod 0755 "${FOR_PURGE_STAGE}/usr/local/bin/hostside"
+# Dry-run and real --purge must both leave the foreign binary and list the same paths.
+FOR_DRY_PURGE_OUT="${TMP_DIR}/for-dry-purge.out"
+setsid -w "${FAKE_REPO}/scripts/install.sh" --uninstall --purge --dry-run --root "$FOR_PURGE_STAGE" > "$FOR_DRY_PURGE_OUT"
+FOR_PURGE_OUT="${TMP_DIR}/for-purge.out"
+"${FAKE_REPO}/scripts/install.sh" --uninstall --purge --yes --root "$FOR_PURGE_STAGE" > "$FOR_PURGE_OUT"
+assert_dry_lists_match "$FOR_DRY_PURGE_OUT" "$FOR_PURGE_OUT" "foreign hostside --purge"
+# Binary still there after purge.
+assert_entry f "${FOR_PURGE_STAGE}/usr/local/bin/hostside" "0:0" "755"
+assert_content "${FOR_PURGE_STAGE}/usr/local/bin/hostside" "foreign-purge"
+# The tracking file and its directory are removed since they belong to the script.
+assert_absent "${FOR_PURGE_STAGE}/usr/local/lib/hostside/hostside.sha256"
+assert_absent "${FOR_PURGE_STAGE}/usr/local/lib/hostside"
+# The foreign hostside appears in the purge's Kept (not empty) list.
+grep -Fq 'foreign binary' "$FOR_PURGE_OUT" || fail "--purge did not list the foreign hostside under Kept"
+rm -rf "$FOR_PURGE_STAGE"
+
+printf '== 8d. install leaves a foreign /usr/local/bin/hostside untouched and says so\n'
+FOR_INSTALL_STAGE="${TMP_DIR}/for-install-stage"
+mkdir -p "${FOR_INSTALL_STAGE}/usr/local/bin"
+# Write a foreign hostside that differs from target/release/hostside.
+printf 'pre-existing-foreign-hostside\n' > "${FOR_INSTALL_STAGE}/usr/local/bin/hostside"
+chmod 0755 "${FOR_INSTALL_STAGE}/usr/local/bin/hostside"
+FOR_INSTALL_MTIME=$(stat -c '%Y' "${FOR_INSTALL_STAGE}/usr/local/bin/hostside")
+sleep 1
+FOR_INSTALL_OUT="${TMP_DIR}/for-install.out"
+"${FAKE_REPO}/scripts/install.sh" --root "$FOR_INSTALL_STAGE" --cache "$FAKE_CACHE" > "$FOR_INSTALL_OUT"
+# Content unchanged.
+assert_content "${FOR_INSTALL_STAGE}/usr/local/bin/hostside" "pre-existing-foreign-hostside"
+# Mtime unchanged.
+[ "$(stat -c '%Y' "${FOR_INSTALL_STAGE}/usr/local/bin/hostside")" -eq "$FOR_INSTALL_MTIME" ] \
+    || fail "install modified mtime of foreign hostside"
+# Line printed about leaving it.
+grep -Fq 'was left because this script did not install it' "$FOR_INSTALL_OUT" \
+    || fail "install did not print the leaving message for foreign hostside"
+# No record file written (binary was not installed by us).
+assert_absent "${FOR_INSTALL_STAGE}/usr/local/lib/hostside/hostside.sha256"
+# End summary names it under Kept, untouched.
+grep -Fq "not this script's install" "$FOR_INSTALL_OUT" \
+    || fail "install summary did not name the foreign hostside"
+# The summary must not claim the foreign hostside was absent (issue 1).
+if grep -Fq "1 of the eight binaries" "$FOR_INSTALL_OUT"; then
+    fail "install summary claimed the foreign hostside was absent (counted as '1 of the eight binaries')"
+fi
+# The "Installed anew" line, if printed, must not count the foreign binary.
+if grep -Fq 'Installed anew' "$FOR_INSTALL_OUT"; then
+    # If it mentions binaries, it must say 7 (not 8, not 1).
+    if grep -Fq 'the eight binaries' "$FOR_INSTALL_OUT"; then
+        fail "install summary counted the foreign hostside among installed-anew binaries"
+    fi
+fi
+# The Replaced line must not say "all of them are installed anew" for the foreign case.
+if grep -Fq "all of them are installed anew" "$FOR_INSTALL_OUT" || ! grep -Eq "except /usr/local/bin/hostside, which was not this script's and was left|Kept, untouched: .*hostside" "$FOR_INSTALL_OUT"; then
+    fail "install summary said all binaries were installed anew but the foreign hostside was kept"
+fi
+rm -rf "$FOR_INSTALL_STAGE"
+
+printf '== 8e. --uninstall --dry-run on an empty record dir does not remove it\n'
+EMPTY_DRY_STAGE="${TMP_DIR}/empty-dry-stage"
+mkdir -p "$EMPTY_DRY_STAGE"
+"${FAKE_REPO}/scripts/install.sh" --root "$EMPTY_DRY_STAGE" --cache "$FAKE_CACHE" > /dev/null
+# Remove the record file by hand (simulating a prior failure that left the dir empty).
+rm -f "${EMPTY_DRY_STAGE}/usr/local/lib/hostside/hostside.sha256"
+[ -d "${EMPTY_DRY_STAGE}/usr/local/lib/hostside" ] || fail "hostside lib dir is absent before the test"
+# The directory is empty now.
+assert_entry d "${EMPTY_DRY_STAGE}/usr/local/lib/hostside" "0:0" "755"
+EMPTY_DRY_OUT="${TMP_DIR}/empty-dry.out"
+"${FAKE_REPO}/scripts/install.sh" --uninstall --dry-run --root "$EMPTY_DRY_STAGE" > "$EMPTY_DRY_OUT"
+# The directory must still be there after the dry-run (the old code's rmdir ran before
+# the dry-run check and deleted it).
+assert_entry d "${EMPTY_DRY_STAGE}/usr/local/lib/hostside" "0:0" "755"
+# The dry-run printed a rmdir action line for the hostside dir.
+grep -Fq '[dry-run] rmdir' "$EMPTY_DRY_OUT" \
+    || fail "dry-run did not print rmdir line for the empty hostside dir"
+rm -rf "$EMPTY_DRY_STAGE"
+
+printf '== 8f. a symlinked record is not followed on re-install\n'
+SYM_REC_STAGE="${TMP_DIR}/sym-rec-stage"
+SYM_REC_TARGET="${TMP_DIR}/sym-rec-target"
+mkdir -p "$SYM_REC_STAGE" "$SYM_REC_TARGET"
+"${FAKE_REPO}/scripts/install.sh" --root "$SYM_REC_STAGE" --cache "$FAKE_CACHE" > /dev/null
+# Replace record with a symlink to another file.
+printf 'symlink-target-content\n' > "${SYM_REC_TARGET}/some-file"
+rm -f "${SYM_REC_STAGE}/usr/local/lib/hostside/hostside.sha256"
+ln -s "${SYM_REC_TARGET}/some-file" "${SYM_REC_STAGE}/usr/local/lib/hostside/hostside.sha256"
+# Re-install (same v2). The binary is byte-identical (cmp -s matches), so install
+# proceeds; the record write uses install_upgrade, which replaces the symlink with
+# a regular file (the old code's > redirect would follow the link and overwrite
+# the target instead).
+"${FAKE_REPO}/scripts/install.sh" --root "$SYM_REC_STAGE" --cache "$FAKE_CACHE" > /dev/null
+# The symlink must have been replaced by a regular file (install_upgrade's mv -fT).
+assert_entry f "${SYM_REC_STAGE}/usr/local/lib/hostside/hostside.sha256" "0:0" "644"
+# The symlink target must be untouched (old code would overwrite the target).
+assert_content "${SYM_REC_TARGET}/some-file" "symlink-target-content"
+# The record must hold the hash of the installed hostside (v2).
+assert_content "${SYM_REC_STAGE}/usr/local/lib/hostside/hostside.sha256" \
+    "$(sha256sum "${FAKE_REPO}/target/release/hostside" | cut -d' ' -f1)"
+rm -rf "$SYM_REC_STAGE" "$SYM_REC_TARGET"
+
+printf '== 8g. preflight refuses when sha256sum is missing\n'
+# Without sha256sum on PATH, install and --uninstall must both refuse.
+NOHASH_BIN="${TMP_DIR}/nohash-bin"
+mkdir -p "$NOHASH_BIN"
+for d in /usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin; do
+    [ -d "$d" ] || continue
+    for f in "$d"/*; do
+        if [ -f "$f" ] && [ -x "$f" ] && [ "${f##*/}" != "sha256sum" ]; then
+            ln -sf "$f" "${NOHASH_BIN}/${f##*/}"
+        fi
+    done
+done
+[ ! -e "${NOHASH_BIN}/sha256sum" ] || fail "nohash-bin holds a sha256sum"
+command -v sha256sum >/dev/null 2>&1 || fail "sha256sum is missing for the test itself"
+
+NOHASH_ERR="${TMP_DIR}/nohash.err"
+if PATH="${NOHASH_BIN}" "${FAKE_REPO}/scripts/install.sh" --root "$DRY_STAGE" --cache "$FAKE_CACHE" > /dev/null 2> "$NOHASH_ERR"; then
+    fail "install should have failed without sha256sum on PATH"
+fi
+grep -Fxq 'error: missing required command: sha256sum' "$NOHASH_ERR" \
+    || fail "preflight without sha256sum did not name the missing command"
+if [ -n "$(find "$DRY_STAGE" -mindepth 1 -maxdepth 1 2>/dev/null)" ]; then
+    fail "preflight without sha256sum modified ${DRY_STAGE}"
+fi
+
+# Same for --uninstall (inside throwaway container, no root needed for --dry-run).
+if PATH="${NOHASH_BIN}" "${FAKE_REPO}/scripts/install.sh" --uninstall --dry-run > /dev/null 2> "$NOHASH_ERR"; then
+    fail "--uninstall --dry-run should have failed without sha256sum on PATH"
+fi
+grep -Fxq 'error: missing required command: sha256sum' "$NOHASH_ERR" \
+    || fail "--uninstall --dry-run without sha256sum did not name the missing command"
+
+# Same for --uninstall --purge --dry-run.
+if PATH="${NOHASH_BIN}" "${FAKE_REPO}/scripts/install.sh" --uninstall --purge --dry-run > /dev/null 2> "$NOHASH_ERR"; then
+    fail "--uninstall --purge --dry-run should have failed without sha256sum on PATH"
+fi
+
+printf '== 8h. non-regular file at /usr/local/bin/hostside is treated as foreign\n'
+# A directory at that path: foreign, left alone.
+DIR_HOSTSIDE_STAGE="${TMP_DIR}/dir-hostside-stage"
+mkdir -p "${DIR_HOSTSIDE_STAGE}/usr/local/bin"
+mkdir -p "${DIR_HOSTSIDE_STAGE}/usr/local/bin/hostside"
+printf 'dir-content\n' > "${DIR_HOSTSIDE_STAGE}/usr/local/bin/hostside/some-file"
+DIR_HOSTSIDE_OUT="${TMP_DIR}/dir-hostside.out"
+"${FAKE_REPO}/scripts/install.sh" --root "$DIR_HOSTSIDE_STAGE" --cache "$FAKE_CACHE" > "$DIR_HOSTSIDE_OUT"
+# The directory must still be there (foreign, left alone).
+[ -d "${DIR_HOSTSIDE_STAGE}/usr/local/bin/hostside" ] || fail "install removed the directory at /usr/local/bin/hostside"
+assert_content "${DIR_HOSTSIDE_STAGE}/usr/local/bin/hostside/some-file" "dir-content"
+# The leaving message must be printed.
+grep -Fq 'was left because this script did not install it' "$DIR_HOSTSIDE_OUT" \
+    || fail "install did not print the leaving message for a directory at hostside"
+# The summary must name it as not this script's install.
+grep -Fq "not this script's install" "$DIR_HOSTSIDE_OUT" \
+    || fail "install summary did not name the directory at hostside as foreign"
+# No record file written.
+assert_absent "${DIR_HOSTSIDE_STAGE}/usr/local/lib/hostside/hostside.sha256"
+rm -rf "$DIR_HOSTSIDE_STAGE"
 
 printf '== 9. --uninstall --purge without --yes prompts on stderr (no tty) and aborts on non-yes / EOF\n'
 snapshot_stage "$STAGE" "$SNAP_BEFORE"
@@ -1121,6 +1320,9 @@ for purged in \
     "${STAGE}/opt/sandbox-broker" \
     "${STAGE}/opt/sb-runner" \
     "${STAGE}/opt/sb-cap" \
+    "${STAGE}/usr/local/bin/hostside" \
+    "${STAGE}/usr/local/lib/hostside/hostside.sha256" \
+    "${STAGE}/usr/local/lib/hostside" \
     "${STAGE}/etc/systemd/system/sandbox-broker.service" \
     "${STAGE}/etc/systemd/system/sb-runner.service" \
     "${STAGE}/etc/systemd/system/sb-cap.service" \
@@ -1154,7 +1356,7 @@ assert_group_present "$STAGE" test-client
 # 2 groups; a /etc/sysusers.d that is not there is no item); --verbose lists them.
 PURGE2_OUT="${TMP_DIR}/purge2.out"
 "${FAKE_REPO}/scripts/install.sh" --uninstall --purge --yes --root "$STAGE" > "$PURGE2_OUT"
-grep -Fxq '25 paths, 2 users and 2 groups were already absent (--verbose lists them).' "$PURGE2_OUT" \
+grep -Fxq '28 paths, 2 users and 2 groups were already absent (--verbose lists them).' "$PURGE2_OUT" \
     || fail "second purge did not count the already absent items on one line"
 assert_paths_prefixed "$PURGE2_OUT" "$STAGE" "second purge"
 if grep -Fq 'Not found (already absent):' "$PURGE2_OUT" || grep -Fq '/run/sb-runner' "$PURGE2_OUT"; then
@@ -1164,7 +1366,7 @@ PURGE2_VERBOSE_OUT="${TMP_DIR}/purge2-verbose.out"
 "${FAKE_REPO}/scripts/install.sh" --uninstall --purge --yes --verbose --root "$STAGE" > "$PURGE2_VERBOSE_OUT"
 grep -Fxq 'Not found (already absent):' "$PURGE2_VERBOSE_OUT" \
     || fail "--verbose did not list the already absent items under their heading"
-[ "$(grep -c '^  ' "$PURGE2_VERBOSE_OUT")" -eq 29 ] || fail "--verbose listed another number than 29 already absent items"
+[ "$(grep -c '^  ' "$PURGE2_VERBOSE_OUT")" -eq 32 ] || fail "--verbose listed another number than 32 already absent items"
 grep -Fxq "  ${STAGE}/opt/sb-runner/sb-runner" "$PURGE2_VERBOSE_OUT" || fail "--verbose list lacks a managed file"
 grep -Fxq '  user: sb-cap' "$PURGE2_VERBOSE_OUT" || fail "--verbose list lacks a user"
 grep -Fxq '  group: sandbox-broker' "$PURGE2_VERBOSE_OUT" || fail "--verbose list lacks a group"
@@ -1373,7 +1575,7 @@ setsid -w "${FAKE_REPO}/scripts/install.sh" --uninstall --purge --root "$KEEP_ST
 if grep -Fq 'The following will be permanently deleted:' "$KEEP_PURGE2_OUT" || grep -Fq "Type 'yes'" "$KEEP_PURGE2_OUT"; then
     fail "--purge with nothing to delete printed a plan or asked for 'yes'"
 fi
-grep -Fxq '24 paths, 2 users and 2 groups were already absent (--verbose lists them).' "$KEEP_PURGE2_OUT" \
+grep -Fxq '27 paths, 2 users and 2 groups were already absent (--verbose lists them).' "$KEEP_PURGE2_OUT" \
     || fail "--purge with nothing to delete did not count the already absent items on one line"
 diff -u <(printf '  %s\n  %s\n' "${KEEP_STAGE}/opt/sb-runner" "${KEEP_STAGE}/etc/sysusers.d") \
     <(list_block "$KEEP_PURGE2_OUT" 'Kept (not empty):' | sed 's/^/  /') \
@@ -1570,6 +1772,8 @@ LIVE_BROKER_GID=$(getent group sandbox-broker | cut -d: -f3)
 LIVE_CAP_UID=$(getent passwd sb-cap | cut -d: -f3)
 LIVE_CAP_GID=$(getent group sb-cap | cut -d: -f3)
 [ -n "$LIVE_BROKER_UID" ] && [ -n "$LIVE_CAP_UID" ] || fail "live install did not create system users"
+assert_entry f /usr/local/bin/hostside "0:0" "755"
+assert_entry f /usr/local/lib/hostside/hostside.sha256 "0:0" "644"
 
 # 15a. --check against fake binaries printing their uid/gid and --check-config argument.
 for bin_path in \
@@ -1762,7 +1966,7 @@ if grep -Fq 'Upgraded an existing install' "$LIVE_REINSTALL_OUT"; then
 fi
 grep -Fxq 'Replaced: the kernel file and the guest image.' "$LIVE_REINSTALL_OUT" \
     || fail "live re-install after --uninstall did not list the kernel and the image as replaced"
-grep -Fxq 'Installed anew (absent before): the seven binaries, the three units, the sysusers snippet and the two program tmpfiles files.' "$LIVE_REINSTALL_OUT" \
+grep -Fxq 'Installed anew (absent before): the eight binaries, the three units, the sysusers snippet and the two program tmpfiles files.' "$LIVE_REINSTALL_OUT" \
     || fail "live re-install after --uninstall did not list what it installed anew"
 grep -Fxq 'systemctl daemon-reload was run (3 of the 3 units changed).' "$LIVE_REINSTALL_OUT" \
     || fail "live re-install did not say daemon-reload was run and the units changed"
@@ -1801,6 +2005,9 @@ for live_purged in \
     /opt/sandbox-broker \
     /opt/sb-runner \
     /opt/sb-cap \
+    /usr/local/bin/hostside \
+    /usr/local/lib/hostside/hostside.sha256 \
+    /usr/local/lib/hostside \
     /etc/sandbox-broker \
     /etc/sb-cap \
     /etc/tmpfiles.d/sandbox-broker-clients.conf \
@@ -1835,7 +2042,7 @@ grep -Fxq "/run/sb-runner is the RuntimeDirectory= of the runner unit: systemd r
 LIVE_PURGE2_OUT="${TMP_DIR}/live-purge2.out"
 PATH="${STUB_BIN}:${PATH}" SYSTEMCTL_LOG="$SYSTEMCTL_LOG" \
     "${FAKE_REPO}/scripts/install.sh" --uninstall --purge --yes > "$LIVE_PURGE2_OUT"
-grep -Fxq '25 paths, 3 units, 2 users and 2 groups were already absent (--verbose lists them).' "$LIVE_PURGE2_OUT" \
+grep -Fxq '28 paths, 3 units, 2 users and 2 groups were already absent (--verbose lists them).' "$LIVE_PURGE2_OUT" \
     || fail "live --purge after a purge did not count the already absent items on one line"
 if grep -Fq 'Not found (already absent):' "$LIVE_PURGE2_OUT" || grep -Fq '/run/sb-runner' "$LIVE_PURGE2_OUT"; then
     fail "live second --purge listed the already absent items, or mentioned /run/sb-runner"

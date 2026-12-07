@@ -1,20 +1,17 @@
 # The engine: the sandbox image and the guest agent
 
-*Spec of what is built, 2026-11-28. Proposal 0003 (`docs/proposals/0003-…`)
-is the design's record; this file is the exact shape of its first slice's
-guest half: the image, the agent that is PID 1 of the guest, and the
-protocol and the bridge it serves. Paths, fields, limits and refusal words
-are here as the code has them (`crates/agent`, `image/`). The agent's
-detached commands, step 2 of the proposal's guest half, were added on
-2026-11-29 (*Detached commands*). The runner and the proxy (step 2) are the
-host side of what this file names (2026-11-29: built; their spec is
-`docs/runner.md`).*
-
-*Since 2026-11-29, **this file is the authority for the guest** (the image,
-the boot, the agent's protocol and the bridge); `SPEC.md` is for the broker
-and `docs/runner.md` for the host. Why it is so: `docs/decisions/`, ADR-0002
-(a workspace is a disk), ADR-0003 (our own agent and its framed protocol),
-ADR-0004 (sudo and apt in the image) and ADR-0006 (detached commands).*
+*This page is the design spec of what a guest is: the sandbox image, the
+agent that is PID 1 of every guest, and the protocol and the bridge it
+serves. It is for engineers who build the image or work on the agent;
+paths, fields, limits and refusal words are here as the code has them
+(`crates/agent`, `image/`). **This file is the authority for the guest**
+(the image, the boot, the agent's protocol and the bridge); `SPEC.md` is
+for the broker and [docs/runner.md](runner.md) for the host. What is inside
+a sandbox, as a client sees it, is the
+[Ways out](../site/docs/src/channels.md) page's *Inside the sandbox*. Why
+it is so: `docs/decisions/`, ADR-0002 (a workspace is a disk), ADR-0003
+(our own agent and its framed protocol), ADR-0004 (sudo and apt in the
+image) and ADR-0006 (detached commands).*
 
 ## What it is
 
@@ -759,3 +756,14 @@ Firecracker guest, with a stand-in for the host's proxy that grants by name
 and echoes the tunnel, run under docker with `/dev/kvm` and
 `/dev/vhost-vsock` (a node Firecracker never opened: its vsock is a
 userspace device over Unix sockets, and the proof no longer passes it). The detached commands were proved the same way.
+
+## History
+
+*Spec of what is built, 2026-11-28. The design record behind it is proposal
+0003 (`docs/proposals/0003-…`; the numbered proposals are this repository's
+design records), and this file is the exact shape of its first slice's guest
+half. The agent's detached commands were added on 2026-11-29 (*Detached
+commands*). The runner and the proxy, the host side of what this file names,
+were built, and deployed on the broker's host with the rest, on 2026-11-29;
+their spec is `docs/runner.md`. This file has been the authority for the
+guest since 2026-11-29.*

@@ -4,12 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Engine · hostside</title>
-<meta name="description" content="Spec of what is built, 2026-11-28. Proposal 0003 (docs/proposals/0003-…) is the design&#x27;s record; this file is the exact shape of its first slice&#x27;s guest">
+<meta name="description" content="This page is the design spec of what a guest is: the sandbox image, the agent that is PID 1 of every guest, and the protocol and the bridge it serves. It">
 <link rel="canonical" href="https://hostside.dev/docs/engine.html">
 <meta property="og:type" content="article">
 <meta property="og:site_name" content="hostside">
 <meta property="og:title" content="Engine · hostside">
-<meta property="og:description" content="Spec of what is built, 2026-11-28. Proposal 0003 (docs/proposals/0003-…) is the design&#x27;s record; this file is the exact shape of its first slice&#x27;s guest">
+<meta property="og:description" content="This page is the design spec of what a guest is: the sandbox image, the agent that is PID 1 of every guest, and the protocol and the bridge it serves. It">
 <meta name="twitter:card" content="summary">
 <link rel="icon" href="../favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="./docs.css">
@@ -83,20 +83,18 @@
     <article class="doc">
 <aside class="alpha-note" role="note"><strong>Alpha docs.</strong> This is alpha software. These pages have not been thoroughly reviewed yet, and they will change. Read the <a href="./security.html#known-gaps">known gaps</a> before you rely on it, or <a href="https://github.com/storkme/hostside/issues/new/choose">send feedback</a>.</aside>
 <h1 id="the-engine-the-sandbox-image-and-the-guest-agent">The engine: the sandbox image and the guest agent</h1>
-<p><em>Spec of what is built, 2026-11-28. Proposal 0003 (<code>docs/proposals/0003-…</code>)
-is the design's record; this file is the exact shape of its first slice's
-guest half: the image, the agent that is PID 1 of the guest, and the
-protocol and the bridge it serves. Paths, fields, limits and refusal words
-are here as the code has them (<code>crates/agent</code>, <code>image/</code>). The agent's
-detached commands, step 2 of the proposal's guest half, were added on
-2026-11-29 (<em>Detached commands</em>). The runner and the proxy (step 2) are the
-host side of what this file names (2026-11-29: built; their spec is
-<code>docs/runner.md</code>).</em></p>
-<p><em>Since 2026-11-29, <strong>this file is the authority for the guest</strong> (the image,
-the boot, the agent's protocol and the bridge); <code>SPEC.md</code> is for the broker
-and <code>docs/runner.md</code> for the host. Why it is so: <code>docs/decisions/</code>, ADR-0002
-(a workspace is a disk), ADR-0003 (our own agent and its framed protocol),
-ADR-0004 (sudo and apt in the image) and ADR-0006 (detached commands).</em></p>
+<p><em>This page is the design spec of what a guest is: the sandbox image, the
+agent that is PID 1 of every guest, and the protocol and the bridge it
+serves. It is for engineers who build the image or work on the agent;
+paths, fields, limits and refusal words are here as the code has them
+(<code>crates/agent</code>, <code>image/</code>). <strong>This file is the authority for the guest</strong>
+(the image, the boot, the agent's protocol and the bridge); <code>SPEC.md</code> is
+for the broker and <a href="runner.html">docs/runner.md</a> for the host. What is inside
+a sandbox, as a client sees it, is the
+<a href="channels.html">Ways out</a> page's <em>Inside the sandbox</em>. Why
+it is so: <code>docs/decisions/</code>, ADR-0002 (a workspace is a disk), ADR-0003
+(our own agent and its framed protocol), ADR-0004 (sudo and apt in the
+image) and ADR-0006 (detached commands).</em></p>
 <h2 id="what-it-is">What it is</h2>
 <div class="table-wrap" tabindex="0"><table><thead><tr><th></th><th></th></tr></thead><tbody><tr><td>engine</td><td>Firecracker v1.18.0, in a jail (the runner's)</td></tr><tr><td>kernel</td><td>Firecracker's CI kernel <strong>6.18.62</strong> (<code>firecracker-ci/20261125-454a9e84e707-0/x86_64/vmlinux-6.18.62</code>, SHA-256 <code>a05918a0…066ddc</code>), with <code>overlayfs</code>, <code>tmpfs</code>, <code>ext4</code>, <code>vsock</code> and <code>devtmpfs</code> built in; fetched by <code>image/fetch-kernel.sh</code> into <code>~/.cache/sandbox-broker/kernel/</code></td></tr><tr><td>base image</td><td><code>image/out/sandbox-base.ext4</code>: a 4 GiB ext4 file (sparse; 1.6 GiB on disk), built by <code>image/build.sh</code>, mounted by the guest <strong>read-only</strong> as <code>/dev/vda</code></td></tr><tr><td>agent</td><td><code>sb-agent</code> (<code>crates/agent</code>), static musl, about 1.1 MB stripped, at <code>/usr/local/bin/sb-agent</code>, started by the kernel as <code>init</code></td></tr><tr><td>workspace</td><td>a disk of the sandbox's own (<code>/dev/vdb</code>), ext4, made by the runner (blank) and formatted, checked and mounted by the agent at <code>/work</code></td></tr><tr><td>network</td><td>none: no device. The only way out is the bridge on the guest's loopback, over the vsock to the host's proxy</td></tr><tr><td>machine</td><td>1 vCPU, 1 GiB (the runner's choice per sandbox)</td></tr></tbody></table></div>
 <p>Walls this half keeps, from proposal 0003: <strong>H-6</strong> (no network device;
@@ -644,6 +642,15 @@ Firecracker guest, with a stand-in for the host's proxy that grants by name
 and echoes the tunnel, run under docker with <code>/dev/kvm</code> and
 <code>/dev/vhost-vsock</code> (a node Firecracker never opened: its vsock is a
 userspace device over Unix sockets, and the proof no longer passes it). The detached commands were proved the same way.</p>
+<h2 id="history">History</h2>
+<p><em>Spec of what is built, 2026-11-28. The design record behind it is proposal
+0003 (<code>docs/proposals/0003-…</code>; the numbered proposals are this repository's
+design records), and this file is the exact shape of its first slice's guest
+half. The agent's detached commands were added on 2026-11-29 (<em>Detached
+commands</em>). The runner and the proxy, the host side of what this file names,
+were built, and deployed on the broker's host with the rest, on 2026-11-29;
+their spec is <code>docs/runner.md</code>. This file has been the authority for the
+guest since 2026-11-29.</em></p>
       <nav class="pager" aria-label="Adjacent pages">
         <a class="prev" href="./cap.html"><span>Previous</span><strong>← The capability gateway</strong></a>
         <a class="next" href="./layout.html"><span>Next</span><strong>Layout →</strong></a>
@@ -673,6 +680,7 @@ userspace device over Unix sockets, and the proof no longer passes it). The deta
 <li class="toc-2"><a href="#capability-relay">Capability relay</a></li>
 <li class="toc-2"><a href="#not-in-this-slice">Not in this slice</a></li>
 <li class="toc-2"><a href="#the-proof">The proof</a></li>
+<li class="toc-2"><a href="#history">History</a></li>
 </ul>
 </aside>
 </div>

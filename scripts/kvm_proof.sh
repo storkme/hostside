@@ -60,9 +60,10 @@
 #                        - persistent allowed (2 of them), 4 sandboxes (2 running), the
 #                          profile rule of `captest`, and, on test-org/test-repo with
 #                          branch prefix bot/, the grants git.fetch, git.push, github.pr and
-#                          the six github.pr.* of Proposal 0006, in two grant sets:
-#                          read = fetch + the four reads, work = read + push, github.pr,
-#                          github.pr.comment, github.pr.close; no default_grant_set;
+#                          the six github.pr.* of Proposal 0006 and github.pr.update, in two
+#                          grant sets: read = fetch + the four reads, work = read + push,
+#                          github.pr, github.pr.comment, github.pr.close, github.pr.update;
+#                          no default_grant_set;
 #                        - it prints a block saying so, and stops when $SB_HOLD_DIR/stop
 #                          exists or on SIGTERM, tearing down as a run does (the container
 #                          goes; $SB_HOLD_DIR is left with what the run's stdout was
@@ -681,7 +682,7 @@ EOF
         GH_REPOS_TOML="\"${GH_REPO//,/\", \"}\""
         GH_PREFIX=${SB_HOLD_GH_BRANCH_PREFIX:-bot/}
         dev_read='"git.fetch", "github.pr.read", "github.pr.reviews", "github.pr.review-comments", "github.pr.comments"'
-        dev_work="$dev_read"', "git.push", "github.pr", "github.pr.comment", "github.pr.close"'
+        dev_work="$dev_read"', "git.push", "github.pr", "github.pr.comment", "github.pr.close", "github.pr.update"'
         dev_agent_set=""
         dev_bundle=""
         if [ "${SB_HOLD_TOOLS_IN_SETS:-}" = 1 ]; then
@@ -692,7 +693,7 @@ EOF
             # think: what `read` is, plus tools.mcp and the two model grants, and no git.push and no github.pr*
             # that writes (a workspace on this set while the agent works; widen to agent for the push).
             dev_agent_set=', think = ["git.fetch", "github.pr.read", "github.pr.reviews", "github.pr.review-comments", "github.pr.comments", "tools.mcp", "model.messages", "model.count_tokens"]'
-            dev_agent_set="$dev_agent_set"', agent = ["git.fetch", "github.pr.read", "github.pr.reviews", "github.pr.review-comments", "github.pr.comments", "git.push", "github.pr", "github.pr.comment", "github.pr.close", "tools.mcp", "model.messages", "model.count_tokens"]'
+            dev_agent_set="$dev_agent_set"', agent = ["git.fetch", "github.pr.read", "github.pr.reviews", "github.pr.review-comments", "github.pr.comments", "git.push", "github.pr", "github.pr.comment", "github.pr.close", "github.pr.update", "tools.mcp", "model.messages", "model.count_tokens"]'
             dev_bundle='bundle = "claude-bundle"'
         fi
         cat >> /etc/sandbox-broker/config.toml <<EOF
@@ -732,6 +733,8 @@ scope = { repos = [$GH_REPOS_TOML], branch_prefix = "$GH_PREFIX" }
 [agents.dev.grants."github.pr.comment"]
 scope = { repos = [$GH_REPOS_TOML], branch_prefix = "$GH_PREFIX" }
 [agents.dev.grants."github.pr.close"]
+scope = { repos = [$GH_REPOS_TOML], branch_prefix = "$GH_PREFIX" }
+[agents.dev.grants."github.pr.update"]
 scope = { repos = [$GH_REPOS_TOML], branch_prefix = "$GH_PREFIX" }
 # The host's own MCP server behind the gateway's tools.mcp (below): a set of its own, so that
 # read and work mean what they always did. A create names one set or an explicit list, so a
@@ -1017,6 +1020,23 @@ allow_headers = ["content-type", "accept"]
 body_keys = ["state"]
 body_values = { state = ["closed"] }
 ceiling = { per_day = 100, per_minute = 60, concurrent = 2, body_max_bytes = 4096, response_max_bytes = 65536 }
+
+# A follow-up push's new title and description on a pull request of its own (the owner,
+# 2026-12-07, UBP-46): the title and the body alone, never its state, base or head.
+[capabilities."github.pr.update"]
+kind = "http_route"
+upstream = "gh"
+description = "Change its title or description: PATCH /call/github.pr.update/repos/<owner>/<repo>/pulls/<number>"
+permissions = { pull_requests = "write" }
+methods = ["PATCH"]
+path_template = "/repos/{owner}/{repo}/pulls/{number}"
+github_owner_placeholder = "owner"
+github_repo_placeholder = "repo"
+github_pull_placeholder = "number"
+github_pull_head_prefix = "bot/"
+allow_headers = ["content-type", "accept"]
+body_keys = ["title", "body"]
+ceiling = { per_day = 100, per_minute = 60, concurrent = 2, body_max_bytes = 65536, response_max_bytes = 65536 }
 
 # A model API, as deploy/sb-cap.toml has one: scripts/mock_model_api.py on loopback, plain HTTP
 # (allow_private), and the gateway's key in x-api-key. The ceilings are the example's, but for
@@ -1429,21 +1449,21 @@ protected  refs/heads/main, refs/heads/master, ${SB_HOLD_PROTECTED_REFS//,/, }  
     [ -z "${SB_HOLD_PROFILE_OPEN_SECS:-}" ] || profiles_text="$profiles_text; SB_HOLD_PROFILE_OPEN_SECS=$SB_HOLD_PROFILE_OPEN_SECS makes that window $SB_HOLD_PROFILE_OPEN_SECS s for the deps-* profiles (github keeps 900)"
     if [ "${SB_HOLD_TOOLS_IN_SETS:-}" = 1 ]; then
         sets_text='sets       read = git.fetch github.pr.read github.pr.reviews github.pr.review-comments github.pr.comments + tools.mcp
-           work = read + git.push github.pr github.pr.comment github.pr.close   (so it holds tools.mcp too)
+           work = read + git.push github.pr github.pr.comment github.pr.close github.pr.update   (so it holds tools.mcp too)
            tools = tools.mcp   (SB_HOLD_TOOLS_IN_SETS=1: read and work include tools.mcp; a create names one set, or an explicit {"grants": [...]})'
     else
         sets_text='sets       read = git.fetch github.pr.read github.pr.reviews github.pr.review-comments github.pr.comments
-           work = read + git.push github.pr github.pr.comment github.pr.close
+           work = read + git.push github.pr github.pr.comment github.pr.close github.pr.update
            tools = tools.mcp   (a create names one set, or an explicit {"grants": [...]} to mix; SB_HOLD_TOOLS_IN_SETS=1 would add it to read and work)'
     fi
     if [ -e /host/claude ]; then
         sets_text="$sets_text
-           think = read + tools.mcp + model.messages + model.count_tokens   (SB_CLAUDE_BIN: no git.push, no github.pr, comment or close: a workspace while the agent works)
+           think = read + tools.mcp + model.messages + model.count_tokens   (SB_CLAUDE_BIN: no git.push, no github.pr, comment, close or update: a workspace while the agent works)
            agent = work + tools.mcp + model.messages + model.count_tokens   (SB_CLAUDE_BIN: agent dev has the bundle /opt/bundle/claude, the CLI;
                    the model route is the one above; the stand-in also scripts a tool_use for a tool named *whoami and then echoes the tool_result)"
     fi
     grants_text="git.fetch git.push github.pr github.pr.read github.pr.reviews github.pr.review-comments
-           github.pr.comments github.pr.comment github.pr.close tools.mcp"
+           github.pr.comments github.pr.comment github.pr.close github.pr.update tools.mcp"
     [ ! -e /host/claude ] || grants_text="$grants_text model.messages model.count_tokens"
     if [ -n "${SB_HOLD_MODEL_BASE:-}" ]; then
         model_text="model      a service (SB_HOLD_MODEL_BASE ${SB_HOLD_MODEL_BASE}), API key x-api-key from SB_HOLD_MODEL_KEY_FILE (an API key, never a subscription login or OAuth token);

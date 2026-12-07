@@ -664,8 +664,8 @@ class McpCheck(dsc.Check):
         self.name = sb["name"]
         try:
             gr = sb.get("grants", [])
-            ok = sorted(gr) == want and not (set(gr) & {"git.push", "github.pr", "github.pr.comment", "github.pr.close"})
-            self.want("think: its grants are the read set's, tools.mcp and the two model grants, and none of git.push, github.pr, github.pr.comment, github.pr.close",
+            ok = sorted(gr) == want and not (set(gr) & {"git.push", "github.pr", "github.pr.comment", "github.pr.close", "github.pr.update"})
+            self.want("think: its grants are the read set's, tools.mcp and the two model grants, and none of git.push, github.pr, github.pr.comment, github.pr.close, github.pr.update",
                       ok, json.dumps(gr))
             if not ok:
                 return  # an unexpected write grant: nothing is called

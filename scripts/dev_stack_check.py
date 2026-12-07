@@ -125,7 +125,7 @@ class Check:
         # read and work are exactly what the docs say, plus tools.mcp in both when the stack was started
         # with SB_HOLD_TOOLS_IN_SETS=1 (the mode is read from the sets themselves: both or neither).
         base_read = ["git.fetch", "github.pr.comments", "github.pr.read", "github.pr.review-comments", "github.pr.reviews"]
-        base_work = sorted(base_read + ["git.push", "github.pr", "github.pr.close", "github.pr.comment"])
+        base_work = sorted(base_read + ["git.push", "github.pr", "github.pr.close", "github.pr.comment", "github.pr.update"])
         mode = "tools.mcp" in sets.get("read", [])
         self.read_grants = sorted(base_read + (["tools.mcp"] if mode else []))
         # `agent` and `think` (SB_CLAUDE_BIN) and `tools` (tools.mcp, for scripts/dev_stack_mcp_check.py) are sets of their own.

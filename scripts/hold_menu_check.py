@@ -16,7 +16,7 @@ that is itself "--gh" or "--model" (both are valid ref prefixes) is a prefix.
 
 Always: the descriptions of git.fetch and github.pr end with GH_WORD, those of every capability on the
 `model` upstream with MODEL_WORD, git.push's names PREFIX; every branch_prefix and github_pull_head_prefix
-of the menu is PREFIX (nine of them); no capability on the `gh` upstream carries repos, tag_prefix or
+of the menu is PREFIX (ten of them); no capability on the `gh` upstream carries repos, tag_prefix or
 allow_tags, allow_delete or protected_refs (the menu has none; with --protected-refs NAMES, SB_HOLD_PROTECTED_REFS: git.push, and it alone, carries
 protected_refs, EXACTLY refs/heads/main, refs/heads/master and then the comma-separated NAMES, in that order: the switch adds to the gateway's
 default and never drops it); every grant of the broker's `dev` that names a repository names EXACTLY REPOS (one repository, or several
@@ -148,7 +148,7 @@ def main(argv):
             if key in cap:
                 n += 1
                 need(f"capabilities.{name}.{key}", cap[key] == prefix)
-    need("capabilities.*.branch_prefix (count of nine)", n == 9)
+    need("capabilities.*.branch_prefix (count of ten)", n == 10)
 
     if gh is not None:
         app_id, owner, inst = gh
@@ -227,11 +227,11 @@ def main(argv):
             need(f"agents.{other}.profiles (no other agent has a named profile)", False)
     need("agents.dev.timeout_max_ms (what SB_HOLD_SESSION_MAX_SECS asked)", str(dev.get("timeout_max_ms")) == session_ms)
     need("agents.dev.extend_max_ms (stays 300000)", dev.get("extend_max_ms") == 300000)
-    writes = {"git.push", "github.pr", "github.pr.comment", "github.pr.close"}
+    writes = {"git.push", "github.pr", "github.pr.comment", "github.pr.close", "github.pr.update"}
     for sname in ("read", "think"):
         lst = sets.get(sname)
         if lst is not None:
-            need(f"agents.dev.grant_sets.{sname} (no git.push, no github.pr, .comment or .close)",
+            need(f"agents.dev.grant_sets.{sname} (no git.push, no github.pr, .comment, .close or .update)",
                  isinstance(lst, list) and not (set(lst) & writes))
     need("agents.dev.grant_sets.read (must be there)", "read" in sets)
     need("agents.dev.grant_sets (think if and only if agent)", ("think" in sets) == ("agent" in sets))
@@ -247,7 +247,7 @@ def main(argv):
         for key in scope:
             if key not in ("repos", "branch_prefix"):
                 need(f"agents.dev.grants.{name}.scope.{key} (not one this check knows)", False)
-    need("agents.dev.grants (those that name a repository: nine)", named == 9)
+    need("agents.dev.grants (those that name a repository: ten)", named == 10)
     print("ok" if not bad else "bad: " + ", ".join(bad))
     return 0 if not bad else 1
 

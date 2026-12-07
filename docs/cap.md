@@ -927,7 +927,7 @@ whose pattern is not published, and lost: `_x_@name` (emphasis consumes
 the `_`), `@&#110;ame` (a reference becomes a letter after the `@`),
 `&#64name` without its `;`, and `&#4294967360;name` inside an HTML block
 all rendered as mentions (seen 2026-12-04 through GitHub's own Markdown
-renderer; design-review finding `F-2`). The cost is that a mail address, `@param` and `@scope/package`
+renderer). The cost is that a mail address, `@param` and `@scope/package`
 cannot be written as they are, nor any numeric character reference. A
 consumer that must show an `@` writes `＠` (U+FF20), which GitHub does not
 read as one.
@@ -1252,7 +1252,7 @@ through the real front and gateway:
   HTTP/1.1 to an upstream, one connection a call, and forwards no
   `accept-encoding`.)
 - **Load**: one stream at a time, a few calls.
-- **The real CLI in CI, or beyond one turn.** The default proof does not run it (it is the operator's copy; the PR's run was by hand, above). A session with tool calls, a long conversation (a body nearer the 4 MiB ceiling), `count_tokens`, and the CLI's behaviour on a refusal, a `429` or a cut stream, were not run. Another CLI or SDK may ask for other query keys, headers and paths: the menu is where to read them off, and `--check-config` and the refusals above say which.
+- **The real CLI in CI, or beyond one turn.** The default proof does not run it (it is the operator's copy). A session with tool calls, a long conversation (a body nearer the 4 MiB ceiling), `count_tokens`, and the CLI's behaviour on a refusal, a `429` or a cut stream, were not run. Another CLI or SDK may ask for other query keys, headers and paths: the menu is where to read them off, and `--check-config` and the refusals above say which.
 
 ## Counters, the audit, metrics, logs
 
@@ -1402,7 +1402,7 @@ was is in the audit, by the time.
     bodies captured from Git 2.43, and every single-byte change of a valid
     push compared with what a real `git receive-pack` makes of it. The
     body rules (`body`): a table of strings the mention rule refuses
-    (the design review's among them) and one of strings it passes; a body
+    and one of strings it passes; a body
     that is not one object, or names a key twice (escaped or not), or is
     not UTF-8; a value nested at any depth, which is refused; the values
     a key may be; a head under the prefix, outside it, and not a branch's
@@ -1520,8 +1520,7 @@ was is in the audit, by the time.
 - **Anything against GitHub itself.** Every upstream in a test is a
   stand-in on loopback, and nothing in CI talks to GitHub. It was shown
   once by hand, on 2026-12-04, with [the live check](#the-live-check)
-  below. The record of that run, which is not published here, also lists
-  what those runs did not show: that GitHub holds
+  below. What that run did not show: that GitHub holds
   a token to its one repository (the gateway refuses first), a `401` and
   the mint after it, a token's expiry, and any size or load.
 - **A connection that passes the address rule**: that needs a public
@@ -1541,8 +1540,8 @@ the first live run, against GitHub itself. It is the proof's last phase again, f
 whole chain, with one difference: it cannot look inside the code host.
 What it learns of GitHub it learns through the guest (`git ls-remote`
 through the capability) and from the gateway's own metrics, journal and
-audit. It ran against GitHub on 2026-12-04, 52 checks and none failed
-(the record is not published here). **The checks of
+audit. It ran against GitHub on 2026-12-04, 52 checks and none failed.
+**The checks of
 *Pull requests of one's own* and of the branch delete, below, were added
 after that run: they have been run against the stand-in only (the dry run),
 and not against GitHub. What they show of GitHub is nothing until an
@@ -1689,8 +1688,8 @@ dry run's agent holds them; the stand-in's own hand makes the foreign pull
 request (`--foreign-pull`). `SB_LIVE_CHECK_ARGS=--delete-branches` makes the
 dry run start the gateway again on a menu whose `git.push` allows deletes,
 which skips the script's own check that a delete is refused: without it
-the branch delete is `SKIPPED` and that check is made. The record of
-2026-12-04 is of the script before these additions, and was not changed.
+the branch delete is `SKIPPED` and that check is made. The 2026-12-04
+run was of the script before these additions.
 
 ### A local stack to develop a consumer against
 
@@ -1764,7 +1763,7 @@ MiB), if over 100 GiB. Memory is real: four running guests of 4096 MB are about 
 
 `state_reserve_bytes` (512 MiB of the state filesystem's free space) is not changed. The proof's other agents share the
 runner's budget but run when `dev` does not. A guest's disk is a sparse file that grows in the container's filesystem as
-the guest writes: its real limit is the disk under it (on WSL, the Windows drive), not what `df` says in the container.
+the guest writes: its real limit is the disk under it, not what `df` says in the container.
 The start check asserts `dev`'s two ceilings (or their absence) and the four runner lines (or their absence).
 
 #### Network profiles in the held stack

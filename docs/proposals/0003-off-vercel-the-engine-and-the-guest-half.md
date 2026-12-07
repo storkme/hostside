@@ -8,8 +8,8 @@
 | **As built** | [SPEC.md](../../SPEC.md) (the broker), [docs/engine.md](../engine.md) (the guest) and [docs/runner.md](../runner.md) (the host) are what is built; [docs/decisions/](../decisions/) (ADR-0001 to ADR-0008) has why. Where this note and they differ, they win: this note is the design's record of its day |
 | **Owner** | the owner |
 | **Author** | pi (glm-5.4), a second session of 2026-11-28, on the exploration session's notes and numbers of that day |
-| **Builds on** | `SPEC.md` as of 2026-11-28; proposals 0001 and 0002 (0002's section 2 holds the owner's words; neither is published here, and [README.md](README.md) carries the ids this note cites from them); |
-| **Review** | one, 2026-11-28, by a different model family; reviews were held and are not published here. Its ten findings are answered in place below, each with its date; all ten were accepted, one with a correction (A-11) |
+| **Builds on** | `SPEC.md` as of 2026-11-28; proposals 0001 and 0002 ([README.md](README.md) carries the ids this note cites from them); |
+| **Review** | one, 2026-11-28, by a different model family. Its ten findings are answered in place below, each with its date; all ten were accepted, one with a correction (A-11) |
 
 ## 1. Summary
 
@@ -228,8 +228,8 @@ What the design uses of the two candidate machines, measured on 2026-11-28:
 
 - **Both run guests nested** under another hypervisor: the host is a rented
   VM, and the desktop is under a second hypervisor of its own.
-- **The host has 4 CPUs and about 4 GiB of memory to spare.** That fits one
-  or two sandboxes of 1 to 2 GiB, and fewer while a build runs. The desktop
+- **The host is small.** It fits one or two sandboxes of 1 to 2 GiB, and
+  fewer while a build runs. The desktop
   has more; not measured.
 - **`/dev/kvm` and `/dev/vhost-vsock` work unprivileged** on the host, for a
   user in the `kvm` group. At the first look no vhost module was loaded;
@@ -238,15 +238,14 @@ What the design uses of the two candidate machines, measured on 2026-11-28:
   desktop the vsock worked both ways in the trial (step 3).
 - **Firecracker v1.18** validates host kernels 5.10, 6.1 and 6.18.
 - **A runner on the host is reached over a Unix socket** (Q-14). The desktop
-  would be reached over the tailnet listener and bearer token the bot's
-  agents use today.
+  would be reached over a network listener and a bearer token, as the
+  bot's agents reached the broker then.
 
 The caps in `deploy/config.toml` are Vercel Hobby's (10 running and 20 vCPUs
 in all; for the groups, 2 vCPUs per sandbox, and 2 running for the bot's),
 and do not describe either machine (Q-23). And the host is shared with
-another service whose renderer may add a render's memory to the same 4 GiB,
-and later a render guest of its own. So the caps are cut for the two of
-them, with a `MemoryMax` on every sandbox unit (the review's F-7).
+other services, whose memory comes out of the same budget. So the caps are
+cut for all of them, with a `MemoryMax` on every sandbox unit (the review's F-7).
 
 
 ## 7. Goals and non-goals
@@ -303,11 +302,10 @@ Proposal ADV-1 to ADV-5 stand. Two more, and two assumptions.
 - **H-6 A guest has no network device.** Every connection it makes is
   judged by name against the profile, and every answer of its lookup by the
   address rule, which allows global unicast alone and so refuses private
-  ranges, loopback, link-local, the shared address space the tailnet is in
-  (`100.64.0.0/10`) and the host's own addresses (the web-fetch broker's
-  `address.rs`). The tailnet and the metadata service are out of reach by
-  construction. *Test:* a guest that asks for an address in the tailnet is
-  refused, and the log says why in a closed word.
+  ranges, loopback, link-local, the shared address space a tailnet uses
+  (`100.64.0.0/10`) and the host's own addresses. A tailnet and the metadata
+  service are out of reach by construction. *Test:* a guest that asks for an
+  address in that space is refused, and the log says why in a closed word.
 - **H-7 The runner enforces the deadline,** whatever the broker does, and a
   guest cannot outlive its process.
 - **H-8 The runner never parses what it carries,** and a test of what links
@@ -319,10 +317,10 @@ Proposal ADV-1 to ADV-5 stand. Two more, and two assumptions.
   with a workspace as a disk (section 11), the disk is what lies. The
   review's F-10.)*
 
-- **K-8 The wall is KVM and the monitor.** On the host the web-fetch broker's
-  api unit holds its clients' keys and the model provider's, on the same
-  kernel. That repository's plan says of strangers' code: a sibling host
-  that holds no key (its section 3, and 6's fifth item). The owner was told, and
+- **K-8 The wall is KVM and the monitor.** On a host that holds keys, they
+  share a kernel with strangers' code, and only KVM and the monitor stand
+  between them. The safer form is a sibling host that holds no key. The
+  owner was told, and
   answered on 2026-11-28: the first runner on the host, "for now" (Q-17).
 - **K-9 Every figure so far is a nested one,** on both machines.
 - **K-10 A proxy that judges by name cannot tell a good request to an
@@ -357,8 +355,8 @@ open). Open: Q-18 and Q-24.
   [ADR-0005](../decisions/0005-the-first-runner-on-the-brokers-host.md). The gateway
   was never decided by the owner: sandbox-broker is the gateway only as built
   (SPEC.md), and that half is open. Is the runner on
-  the host, beside the web-fetch broker's api unit and its keys, or on a machine
-  that holds no key? And is sandbox-broker the gateway, as the session
+  the host, beside the keys held there, or on a machine
+  that holds no key? And is sandbox-broker the gateway, as this note
   proposed, or the web-fetch broker, as the owner presumed ("presumably the
   [web-fetch broker]")? Section 6 has what the host has.
   *Answered in part, 2026-11-28:* "first runner on the host for now, yes." So
@@ -772,6 +770,6 @@ the bot already speak.
 | 2026-11-28 | Q-25 answered: the hypervisor is non-negotiable. Section 11: what the slice leans on, and what it does not | the owner: "i think the hypervisor is non-negotiable, we can't run just containers." |
 | 2026-11-28 | Q-26 added: whose agent, the engine's or the caller's; section 11: the agent need not set the clock in a slice of fresh boots | the owner: "so you see an agent on our side and not on the side of the caller?" |
 | 2026-11-28 | Section 12 added: the three interfaces sketched (a working position, accepted), with E-4 to E-6 run over them; the stream to the guest added to the runner's calls in section 4 and to the repo work in section 11; what the scenarios ask of the slice | the owner: "ok, that seems pretty good to me, yeah" |
-| 2026-11-28 | After a review by a different model family (not published here), all ten findings accepted: F-1, the disk's check moved into the guest; F-2, a loopback bridge named; F-3, the stream endpoint to loopback ports only, never the agent's; F-4, a writable root by overlayfs; F-5, stdin and the stream to the second slice; F-6, G-9 made true; F-7, the host budgeted for both brokers; F-8 and F-9, measured; F-10, G-7, H-9, A-11, K-13 and the summary brought in line. Section 10 filled with the host trial's results; the half-close finding in section 5 | the owner asked that the review of 2026-11-28 be read |
+| 2026-11-28 | After a review by a different model family, all ten findings accepted: F-1, the disk's check moved into the guest; F-2, a loopback bridge named; F-3, the stream endpoint to loopback ports only, never the agent's; F-4, a writable root by overlayfs; F-5, stdin and the stream to the second slice; F-6, G-9 made true; F-7, the host budgeted for both brokers; F-8 and F-9, measured; F-10, G-7, H-9, A-11, K-13 and the summary brought in line. Section 10 filled with the host trial's results; the half-close finding in section 5 | the owner asked that the review of 2026-11-28 be read |
 | 2026-11-29 | Status: implemented in its first slice, steps 1–4 (deployed on the broker's host), with the specs as built and the decision records named in the header as the current truth. Section 9: Q-19, Q-25 and Q-26 marked answered, each with its record; Q-17, Q-20, Q-21 and Q-23 answered in part (Q-17's gateway half and Q-21's sizes and seven days are still open); a dated note on Q-18; Q-18 and Q-24 left open. Nothing else rewritten | the first build merged and deployed on 2026-11-29; the first decision records, ADR-0001 to ADR-0008, written from this note's answers and the build |
 | 2026-11-29 | A dated note on G-9: amended by ADR-0009, a private audit in the broker's database. Nothing else rewritten | the owner, asked whether to track the shell calls: "somebody should, why not us?"; then "yeah, i agree. 30 days is fine for a start." |

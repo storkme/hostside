@@ -6,9 +6,9 @@
 |---|---|
 | **Status** | **Stages 1 and 2 built** (2026-12-04): the rules with their tests, and the proof from a real guest against the stand-in code host (104 of 104). **Not run against GitHub and not deployed.** What is built is specified in [docs/cap.md](../cap.md). The owner's decisions are in §8 |
 | **Owner** | the repository owner |
-| **Author** | Claude (a Claude Code session), 2026-12-04, from discussion with the owner and with the first consumer's session |
-| **Builds on** | [proposal 0005](0005-capability-gateway.md) (`R-18a`, the `http_route` kind; `R-19`, a push judged from its own bytes; `K-23`); [docs/cap.md](../cap.md), which is what 0005 became; the live check of 2026-12-04 (its record is not published here) |
-| **Review** | an adversarial read of the first draft, folded into this one; reviews were held and are not published here |
+| **Author** | Claude (a Claude Code session), 2026-12-04, from discussion with the owner and with the first consumer |
+| **Builds on** | [proposal 0005](0005-capability-gateway.md) (`R-18a`, the `http_route` kind; `R-19`, a push judged from its own bytes; `K-23`); [docs/cap.md](../cap.md), which is what 0005 became; the live check of 2026-12-04 |
+| **Review** | an adversarial read of the first draft, folded into this one; reviews were held |
 
 ## 1. Summary
 
@@ -131,7 +131,7 @@ Whether each permission set is enough is GitHub's documentation's word (read 202
 - **`K-31` `A-19`.** The rule is "from a branch under the prefix", not "opened by this agent". Two agents whose grants carry the same prefix reach each other's pull requests; narrow each grant's `branch_prefix`.
 - **`K-32` A read returns more than the review.** `GET …/pulls/{number}` carries both whole repository objects, requested teams, the milestone and labels; the comment lists carry their authors. All of it is text other people wrote or chose, and all of it goes wherever the consumer's model runs.
 - **`K-33` A repository deleted and made again under its name**, with the App installed on the new one, has its numbers start over. A remembered pull request then names a different one for up to an hour.
-- **`K-54` A read may be up to an hour stale** (the ids K-34 to K-53 are proposal 0007's). A remembered head is believed by reads for the hour, so after a head branch is deleted and made again, a repository is renamed away or deleted and made again under its name, or a pull request stops being the repository's own, a read may be admitted (or refused) on the old fact. Writes always ask and are not affected, and what a write learns replaces the remembered head. `SIGHUP` forgets it all. See also `K-33`.
+- **`K-54` A read may be up to an hour stale.** A remembered head is believed by reads for the hour, so after a head branch is deleted and made again, a repository is renamed away or deleted and made again under its name, or a pull request stops being the repository's own, a read may be admitted (or refused) on the old fact. Writes always ask and are not affected, and what a write learns replaces the remembered head. `SIGHUP` forgets it all. See also `K-33`.
 
 ## 7. Stages
 

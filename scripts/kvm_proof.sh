@@ -19,7 +19,7 @@
 #   image/fetch-kernel.sh
 #   image/build.sh       (the guest's image: it holds git-remote-cap and
 #                         sb-cap-relay, so it is built again whenever a helper changes)
-#   taskset -c 0-3 cargo build --release --locked -j 4
+#   cargo build --release --locked
 #                        (the whole workspace, as in the README: a build of named packages,
 #                         -p, turns one shared crate's features on differently, so the
 #                         broker and the gateway come out as other binaries)
@@ -76,8 +76,7 @@
 #                      mem_budget_mib = 2 x (mem + 224) when that is over 3072 (two guests run at once, each
 #                      costing its memory + 128 + 64 + 32), and disks_max_bytes (if over its 100 GiB default) to
 #                      admit four disks of the ceiling. A disk is a sparse file that grows in the container's
-#                      filesystem as the guest writes: the real limit is the disk under it (on WSL, the Windows
-#                      drive), not what df says here.
+#                      filesystem as the guest writes: the real limit is the disk under it, not what df says here.
 #   SB_HOLD_RUNNING_MAX, SB_HOLD_KEPT_MAX  with SB_HOLD: more sandboxes for the agent `dev`: how many run at once
 #                      (2 to 4; the runner here has 4 slots) and how many it keeps as persistent workspaces, stopped
 #                      or running (2 to 16). Each optional; set but empty is refused; unset leaves the generated
@@ -135,7 +134,7 @@
 #   SB_HOLD_DIR        required with SB_HOLD: an absolute path to an existing directory of
 #                      yours, of the characters A-Z a-z 0-9 . _ / + - only (the block prints
 #                      commands that name it); it is bind-mounted into the container. To run it detached:
-#                      `SB_HOLD=1 SB_HOLD_DIR=$d setsid nohup taskset -c 0-3 scripts/kvm_proof.sh >$d/stack.log 2>&1 &`
+#                      `SB_HOLD=1 SB_HOLD_DIR=$d setsid nohup scripts/kvm_proof.sh >$d/stack.log 2>&1 &`
 #                      The held stack holds no lock. Its container is unnamed, so a proof
 #                      run alongside is another container; docs/cap.md, the same section,
 #                      says what was seen of two stacks at once (each runner counts its
@@ -1467,7 +1466,7 @@ capability github.pr: POST http://localhost/call/github.pr/repos/<owner>/<repo>/
 socket     $SB_HOLD_HOST_DIR/dev/api.sock   (the broker's API; the caller is uid $SB_HOLD_UID, by SO_PEERCRED)
 agent      dev   (budget dev: ${SB_HOLD_RUNNING_MAX:-2} running, 2 vCPUs each; $(( ${SB_HOLD_KEPT_MAX:-2} + ${SB_HOLD_RUNNING_MAX:-2} )) sandboxes, ${SB_HOLD_KEPT_MAX:-2} persistent; SB_HOLD_RUNNING_MAX, SB_HOLD_KEPT_MAX)
 sizes      dev's ceilings: ${SB_HOLD_MEM_MB_MAX:-1024} MB memory, ${SB_HOLD_DISK_MB_MAX:-4096} MB disk, 2 vCPUs (SB_HOLD_MEM_MB_MAX, SB_HOLD_DISK_MB_MAX; a create asks, its default stays 512 / 1024)
-           a guest's disk is a sparse file: it grows in this container's filesystem as the guest writes, so the real limit is the host's disk under it (on WSL, the Windows drive), not df here
+           a guest's disk is a sparse file: it grows in this container's filesystem as the guest writes, so the real limit is the host's disk under it, not df here
 session    the broker's ceiling is $((${SB_HOLD_SESSION_MS:-1800000} / 1000)) s from the latest create or resume (SB_HOLD_SESSION_MAX_SECS; timeout_max_ms);
            a create with no timeout_ms gets 300 s, so ask for the time you want; kept alive by extends of at most 300 s (extend_max_ms);
            the runner refuses a deadline over $HOLD_RUNNER_LIFETIME_SECS s after a sandbox's first start (pinned here; its default is 86400)

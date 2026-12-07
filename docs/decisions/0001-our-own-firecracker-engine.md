@@ -11,7 +11,7 @@
 The broker rented Vercel Sandbox, and the cost is what kept it from being
 pushed. The owner: "i really want to replace the dependency on vercel's sandboxes.
 the main reason this feature didn't get pushed is because i didn't want the
-cost." (proposal 0003, section 2). The exploration session proposed that
+cost." (proposal 0003, section 2). Proposal 0003 first proposed that
 Vercel stay behind a seam until a local engine had run a month, and asked
 "Does Vercel stay as a backend at all?". Later the same day, after "this
 sounds like quite a bit", it offered the lean that shrinks the build most:

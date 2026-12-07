@@ -8,14 +8,12 @@
 
 ## Context
 
-Q-17 asked whether the runner goes on the same host as the broker, beside
-another service's API unit and its keys, or on a machine that holds no key.
-On the shared host the wall between a stranger's code and those keys (its
-clients' and the model provider's) is KVM and the monitor alone (K-8); that
-service's own plan says of strangers' code: a sibling host that holds no key.
-The host is also small and shared: a rented VM, so every guest is nested,
-with 4 CPUs and 7.6 GiB beside other services and another broker
-(proposal 0003, section 6).
+Q-17 asked whether the runner goes on the same host as the broker, where
+keys are held, or on a machine that holds no key. On a host that holds keys,
+the wall between a stranger's code and those keys is KVM and the monitor
+alone (K-8); the safer form for strangers' code is a sibling host that holds
+no key. The host is also small and shared with other services: a rented VM,
+so every guest is nested (proposal 0003, section 6).
 
 ## Decision
 
@@ -30,8 +28,8 @@ The owner, 2026-11-28: "first runner on [the broker's host] for now, yes."
 
 ## Consequences
 
-- A VMM escape on this host is one step from the other service's keys.
-- Capacity is the host's, shared with the other broker: the unit's
+- A VMM escape on this host is one step from the keys held on it.
+- Capacity is the host's, shared with its other services: the unit's
   `MemoryMax` bounds every guest and proxy with the runner, so the operator
   sizes its slots and that limit together ([docs/runner.md](../runner.md),
   *Where it runs, and as whom*).
@@ -44,9 +42,9 @@ The owner, 2026-11-28: "first runner on [the broker's host] for now, yes."
 
 - **A runner on a host that holds no key, first**: the form K-8 points to.
   Deferred ("for now"), not refused, at the cost of a second machine.
-- **The owner's desktop first**: not chosen. It is two hypervisors deep,
-  it runs the owner's own work, and the broker has no way to
-  reach a runner there yet.
+- **A development machine first**: not chosen. It is two hypervisors deep,
+  it runs other work, and the broker has no way to reach a runner there
+  yet.
 
 ## Links
 

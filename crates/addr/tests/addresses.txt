@@ -1,4 +1,4 @@
-# The address rule's cases (FRD 0005, rule 1), one a line:
+# The address rule's cases, one a line:
 #
 #     <case>  <verdict>  <why, for people>
 #

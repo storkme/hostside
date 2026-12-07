@@ -5,7 +5,7 @@
 #
 #   scripts/ci_local.sh
 #
-# For when hosted CI cannot run (its minutes are spent, the service is down)
+# For when hosted CI cannot run (the service is down, or a run cannot be had)
 # and as the record a pull request is merged on: the last line names the
 # commit, says whether the tree had uncommitted changes, and gives each
 # step's result. Paste that line into the pull request. A run on a tree with

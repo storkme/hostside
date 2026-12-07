@@ -17,7 +17,7 @@ From proposal 0001 (the shareable pattern, and widening a profile):
 |---|---|
 | ADV-1 | A hijacked agent. An agent model steered by untrusted text (a repo's README, an issue, a web page). It wants to exfiltrate what is in the VM or in the agent, burn budget, or reach the operator's network. |
 | ADV-2 | Hostile code in the VM. A repo's tests or install scripts. It is effectively root in the VM (measured: full capabilities, passwordless sudo). It wants a way out: the network, or a snapshot that outlives the run. |
-| ADV-3 | Another process on the broker's host. It reaches a TCP listener (on the host, anything can reach a tailnet listener), or tries the unix socket. |
+| ADV-3 | Another process on the broker's host. It reaches a TCP listener (on the host, anything can reach a network listener), or tries the unix socket. |
 | ADV-4 | An adopter with a careless config. Not malicious, but whatever the defaults allow, they get. |
 | ADV-5 | A fooled or forged approver. A judge model talked round by the agent's stated reason, or a fake "approved" arriving from somewhere it should not. |
 | NG-1 | No provider abstraction. Vercel only; see Q-7. |
@@ -45,6 +45,6 @@ From proposal 0002 (sharing with the web-fetch broker):
 | P-9 | The discipline travels; the stack need not. Worth carrying into the runner from the web-fetch broker: one plain log line a request and nothing in the clear (no command, no output, no address); refusals before any work; a test of what links what ("the broker never opens `/dev/kvm`", "the runner links no HTTP client"); an outside attack round; and, added 2026-11-28, that the runner never parses what it carries, so it has nothing to log but counts, closed words and times. |
 | P-10 | One direction. This repository may depend on the web-fetch broker's repository; that one never on this one, and nothing of this one may be copied into it unscrubbed. |
 | Q-13 | Do the two converge on one log form, so one log store reads both without two parsers? Cheap if the runner starts with the web-fetch broker's form; a rewrite if it is done later. |
-| Q-14 | Two runners, the host and the desktop: how does the broker reach the desktop, which today only calls out? The tailnet listener and bearer token it already uses for agents is the candidate. A note of 2026-11-28 adds that one question of the host is not about reach: what else runs on it, and what it holds (0003, Q-17). |
+| Q-14 | Two runners, the host and the desktop: how does the broker reach the desktop, which today only calls out? A network listener and a bearer token, as agents then used, is the candidate. A note of 2026-11-28 adds that one question of the host is not about reach: what else runs on it, and what it holds (0003, Q-17). |
 | Q-15 | Which engine: Firecracker with the jailer and a starter of our own, or microsandbox, which is in Rust and embeds a monitor but is in beta and runs on a fork of libkrun? Two trials by hand decide it: one on the desktop, one on the host. |
 | Q-16 | Who reviews the runner's design, and from which model family? Proposal 0001's review plan asks for a family other than the author's. |

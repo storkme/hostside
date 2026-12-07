@@ -28,9 +28,8 @@ It runs what CI runs (the scrub check, the tests, the guest agent's static
 build) and checks first that its list of steps is still the workflows'. Its
 last line names the commit and gives each step's result; paste it into the
 pull request. A run on a tree with uncommitted changes says so and does not
-count. Hosted CI runs on pull requests and on `main` only, and its minutes
-are limited: when it cannot run, that line is what the pull request is
-merged on.
+count. Hosted CI runs on pull requests and on `main` only. When it cannot run,
+that line is what the pull request is merged on.
 
 ## The scrub check
 

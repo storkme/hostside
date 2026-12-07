@@ -7,8 +7,8 @@
 | **Status** | Stages 1–4 implemented, reviewed, merged to `main`, and proven live under Firecracker KVM (2026-12-01, 23/23 checks via `scripts/kvm_proof.sh`). Stage 5 (the capability service) is [proposal 0005](0005-capability-gateway.md). Re-read against the code on 2026-12-02 (§11, *Code against this proposal*): the code holds what stands here, and `SPEC.md`, `docs/engine.md` and `docs/runner.md` now describe it. The in-guest user split (`G-13`, `H-14`, `R-13`'s isolation) was withdrawn on 2026-12-01 (§12) |
 | **Owner** | the repository owner |
 | **Author** | Gemini 4 Carbon, 2026-11-30, from design discussion with the owner |
-| **Builds on** | [SPEC.md](../../SPEC.md), [docs/engine.md](../engine.md), [docs/runner.md](../runner.md); proposal 0001 (`P-1`–`P-7`, `R-5`) and proposal 0002 (`P-8`–`P-10`), neither published here (their ids are in [README.md](README.md)); [proposal 0003](0003-off-vercel-the-engine-and-the-guest-half.md) (`G-7`–`G-10`, `H-5`–`H-9`, `Q-18`, `Q-24`, `Q-26`, Slice 2); [ADR-0006](../decisions/0006-detached-commands.md)–[ADR-0009](../decisions/0009-a-private-audit.md); and the two 2026-11-30 design notes (`sketch-2026-11-30-a-capability-service.md`, `handover-2026-11-30-channel-workspaces.md`) |
-| **Review** | held 2026-12-01, with a follow-up adversarial re-review and a live KVM proof (§11); reviews are not published here |
+| **Builds on** | [SPEC.md](../../SPEC.md), [docs/engine.md](../engine.md), [docs/runner.md](../runner.md); proposal 0001 (`P-1`–`P-7`, `R-5`) and proposal 0002 (`P-8`–`P-10`), whose ids are in [README.md](README.md); [proposal 0003](0003-off-vercel-the-engine-and-the-guest-half.md) (`G-7`–`G-10`, `H-5`–`H-9`, `Q-18`, `Q-24`, `Q-26`, Slice 2); [ADR-0006](../decisions/0006-detached-commands.md)–[ADR-0009](../decisions/0009-a-private-audit.md); and the 2026-11-30 design discussion with the owner |
+| **Review** | held 2026-12-01, with a follow-up adversarial re-review and a live KVM proof (§11) |
 
 ## 1. Summary
 
@@ -22,7 +22,7 @@ Two converging goals ask more of that boundary:
 1. **Capabilities across the VM wall.** Code inside a sandbox (and host-side
    agents themselves) needs narrow, metered, token-backed operations — pushing
    a git branch or pull request (`Q-24`), calling a model under a token
-   ceiling, fetching or searching the web through the web-fetch broker, publishing
+   ceiling, fetching or searching the web through another service on the host, publishing
    rich artifacts, or calling back into scoped state owned by the host agent
    itself — without putting a credential in the guest or punching holes in
    `sb-proxy` (`H-6`).
@@ -867,8 +867,8 @@ these calls:
 
 ## 11. Review plan
 
-An adversarial review is by a different model family (`docs/README.md`;
-reviews are not published here). Attack these first:
+An adversarial review is by a different model family (`docs/README.md`).
+Attack these first:
 
 1. **Slot-UID identity, quarantine, and restart races (`A-13`, `H-11`, `Q-28`):**
    Can a dying or wedged `sb-cap-front` overlap with the next guest assigned to
@@ -911,7 +911,7 @@ daemon is launched once, `Q-33`). No wall was found open. What it did find:
 - **Left open, as the review left them:** registry operations go one at a
   time, so a capability service slow to answer delays every create and stop
   by up to 5 s each (`F-10`); work in a runner handler is not protected from
-  the handler's cancellation (review Q-2); and when a grant change fails at
+  the handler's cancellation; and when a grant change fails at
   the runner **and** the stop that should follow fails too, the broker
   answers an error with the guest's grants unknown until its deadline.
 

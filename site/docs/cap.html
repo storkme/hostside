@@ -855,7 +855,7 @@ whose pattern is not published, and lost: <code>_x_@name</code> (emphasis consum
 the <code>_</code>), <code>@&amp;#110;ame</code> (a reference becomes a letter after the <code>@</code>),
 <code>&amp;#64name</code> without its <code>;</code>, and <code>&amp;#4294967360;name</code> inside an HTML block
 all rendered as mentions (seen 2026-12-04 through GitHub's own Markdown
-renderer; design-review finding <code>F-2</code>). The cost is that a mail address, <code>@param</code> and <code>@scope/package</code>
+renderer). The cost is that a mail address, <code>@param</code> and <code>@scope/package</code>
 cannot be written as they are, nor any numeric character reference. A
 consumer that must show an <code>@</code> writes <code>＠</code> (U+FF20), which GitHub does not
 read as one.</p>
@@ -1109,7 +1109,7 @@ speaks HTTP/2 to the gateway is not tried. (The gateway speaks
 HTTP/1.1 to an upstream, one connection a call, and forwards no
 <code>accept-encoding</code>.)</li>
 <li><strong>Load</strong>: one stream at a time, a few calls.</li>
-<li><strong>The real CLI in CI, or beyond one turn.</strong> The default proof does not run it (it is the operator's copy; the PR's run was by hand, above). A session with tool calls, a long conversation (a body nearer the 4 MiB ceiling), <code>count_tokens</code>, and the CLI's behaviour on a refusal, a <code>429</code> or a cut stream, were not run. Another CLI or SDK may ask for other query keys, headers and paths: the menu is where to read them off, and <code>--check-config</code> and the refusals above say which.</li>
+<li><strong>The real CLI in CI, or beyond one turn.</strong> The default proof does not run it (it is the operator's copy). A session with tool calls, a long conversation (a body nearer the 4 MiB ceiling), <code>count_tokens</code>, and the CLI's behaviour on a refusal, a <code>429</code> or a cut stream, were not run. Another CLI or SDK may ask for other query keys, headers and paths: the menu is where to read them off, and <code>--check-config</code> and the refusals above say which.</li>
 </ul>
 <h2 id="counters-the-audit-metrics-logs">Counters, the audit, metrics, logs</h2>
 <p><strong>Counters.</strong> A slot's <code>clear</code> answers <code>{"&lt;capability&gt;":{"granted":n, "refused":{"&lt;word&gt;":n}}}</code>, which the runner carries to the broker's
@@ -1249,7 +1249,7 @@ nothing counted. The push reader
 bodies captured from Git 2.43, and every single-byte change of a valid
 push compared with what a real <code>git receive-pack</code> makes of it. The
 body rules (<code>body</code>): a table of strings the mention rule refuses
-(the design review's among them) and one of strings it passes; a body
+and one of strings it passes; a body
 that is not one object, or names a key twice (escaped or not), or is
 not UTF-8; a value nested at any depth, which is refused; the values
 a key may be; a head under the prefix, outside it, and not a branch's
@@ -1368,8 +1368,7 @@ against GitHub. The live check below does not cover it yet.</li>
 <li><strong>Anything against GitHub itself.</strong> Every upstream in a test is a
 stand-in on loopback, and nothing in CI talks to GitHub. It was shown
 once by hand, on 2026-12-04, with <a href="#the-live-check">the live check</a>
-below. The record of that run, which is not published here, also lists
-what those runs did not show: that GitHub holds
+below. What that run did not show: that GitHub holds
 a token to its one repository (the gateway refuses first), a <code>401</code> and
 the mint after it, a token's expiry, and any size or load.</li>
 <li><strong>A connection that passes the address rule</strong>: that needs a public
@@ -1388,8 +1387,8 @@ the first live run, against GitHub itself. It is the proof's last phase again, f
 whole chain, with one difference: it cannot look inside the code host.
 What it learns of GitHub it learns through the guest (<code>git ls-remote</code>
 through the capability) and from the gateway's own metrics, journal and
-audit. It ran against GitHub on 2026-12-04, 52 checks and none failed
-(the record is not published here). <strong>The checks of
+audit. It ran against GitHub on 2026-12-04, 52 checks and none failed.
+<strong>The checks of
 <em>Pull requests of one's own</em> and of the branch delete, below, were added
 after that run: they have been run against the stand-in only (the dry run),
 and not against GitHub. What they show of GitHub is nothing until an
@@ -1531,8 +1530,8 @@ dry run's agent holds them; the stand-in's own hand makes the foreign pull
 request (<code>--foreign-pull</code>). <code>SB_LIVE_CHECK_ARGS=--delete-branches</code> makes the
 dry run start the gateway again on a menu whose <code>git.push</code> allows deletes,
 which skips the script's own check that a delete is refused: without it
-the branch delete is <code>SKIPPED</code> and that check is made. The record of
-2026-12-04 is of the script before these additions, and was not changed.</p>
+the branch delete is <code>SKIPPED</code> and that check is made. The 2026-12-04
+run was of the script before these additions.</p>
 <h3 id="a-local-stack-to-develop-a-consumer-against">A local stack to develop a consumer against</h3>
 <p><code>SB_HOLD=1 SB_HOLD_DIR=&lt;a directory of yours&gt; scripts/kvm_proof.sh</code> sets the proof's stack up
 (a real broker, runner, front, gateway and Firecracker guests, with <code>scripts/mock_github.py</code> as
@@ -1596,7 +1595,7 @@ ceiling, or 1024, + 224), never under 3072, and <code>disks_max_bytes</code> = (
 MiB), if over 100 GiB. Memory is real: four running guests of 4096 MB are about 17 GB of the machine.</p>
 <p><code>state_reserve_bytes</code> (512 MiB of the state filesystem's free space) is not changed. The proof's other agents share the
 runner's budget but run when <code>dev</code> does not. A guest's disk is a sparse file that grows in the container's filesystem as
-the guest writes: its real limit is the disk under it (on WSL, the Windows drive), not what <code>df</code> says in the container.
+the guest writes: its real limit is the disk under it, not what <code>df</code> says in the container.
 The start check asserts <code>dev</code>'s two ceilings (or their absence) and the four runner lines (or their absence).</p>
 <h4 id="network-profiles-in-the-held-stack">Network profiles in the held stack</h4>
 <p>Without more, <code>dev</code> has the one profile <code>deny-all</code> (a guest has no network device: every connection goes by name through

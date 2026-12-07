@@ -1,13 +1,12 @@
 # The runner and the proxy: step 2 of proposal 0003
 
-*Built (2026-11-29), and deployed on the broker's host with the rest of
-proposal 0003's first slice (the first build). This is the host half of what `docs/engine.md`
+*Built (2026-11-29), with the rest of proposal 0003's first slice (the first build). This is the host half of what `docs/engine.md`
 describes from inside the guest: the service that starts and ends Firecracker
 guests, and the checking proxy that is a guest's only way out. **Both are
 built** (`crates/runner` and `crates/proxy`; their sections say what the code
 does, and *Proving it* what was shown). **This file is the authority for the
 host**; the broker's side (its runner client, step 3) is `SPEC.md`. Why it is so: `docs/decisions/`, ADR-0001 (Firecracker and the
-jailer), ADR-0005 (the first runner on the broker's host), ADR-0007 (a proxy
+jailer), ADR-0005 (the first runner), ADR-0007 (a proxy
 process per guest) and ADR-0008 (HTTP over Unix sockets). Two reviews of this spec on
 2026-11-29 (a security read and a feasibility read, both verified against the
 v1.18 binaries where they could be) are folded in.*
@@ -48,10 +47,9 @@ held by the dependency list (`cargo tree -p sb-runner` shows none of
 
 *Built (2026-11-29, `crates/proxy`): what this section says is what the
 code does, and `cargo test -p sb-proxy` tries it against a local echo
-server.* ~~Not yet run against a guest: that is *Proving it*, below.~~
-*2026-11-29:* run against guests since: the runner's proof with the real
-proxy (*Security review of 2026-11-29*, below), and the deploy on the host
-(*Proving it*).
+server.* *2026-11-29:* run against guests since: the runner's proof with the real
+proxy (*Security review of 2026-11-29*, below), and the deploy on the first
+host (*Proving it*).
 
 ### Why a process of its own
 
@@ -148,12 +146,12 @@ that were each granted are counted. The names go to the control channel's `count
 alone: never to the log. A whole answer stays under 256 KiB (257 entries of
 253-byte names, every word at its largest, is about 203 KiB).
 
-**The address rule** (`crates/addr/src/address.rs`, the `sb-addr` crate, shared with the capability gateway), ported from the
-web-fetch broker's address module (`judge`, `judge_lookup`,
+**The address rule** (`crates/addr/src/address.rs`, the `sb-addr` crate, shared with the capability gateway), ported from another
+project's address module (`judge`, `judge_lookup`,
 `Prefix`; MIT OR Apache-2.0, the same owner; the file says where it came
 from, and its table of cases is the crate's `tests/addresses.txt`), allows
 **global unicast alone**. At least these are refused: `0.0.0.0/8`,
-`10.0.0.0/8`, `100.64.0.0/10` (the shared space, where the tailnet is),
+`10.0.0.0/8`, `100.64.0.0/10` (the shared space),
 `127.0.0.0/8`, `169.254.0.0/16`, `172.16.0.0/12`, `192.0.0.0/24`,
 `192.0.2.0/24`, `192.88.99.0/24`, `192.168.0.0/16`, `198.18.0.0/15`,
 `198.51.100.0/24`, `203.0.113.0/24`, `224.0.0.0/4`, `240.0.0.0/4`; in IPv6
@@ -171,7 +169,7 @@ A lookup is refused if **any one** of its answers fails the rule (the name is
 not trimmed to the answers that pass): the answer dropped, the far end would
 be reached by the next lookup of the same name.
 
-One deliberate difference from the web-fetch broker's copy, as this section
+One deliberate difference from the other project's copy, as this section
 asks: 6to4 (`2002::/16`) is refused whole rather than unwrapped to the IPv4
 address it carries. (`::/96`, the other candidate once, is refused whole
 here as there: the deprecated IPv4-compatible form is never a legitimate
@@ -428,13 +426,13 @@ build each guest's jail, and drops every guest to a uid of its own. The unit
   that starts*); `RestrictNamespaces=mnt` (the jailer's
   alone); `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK` (the
   proxies' lookups and tunnels, and the proxy's `getifaddrs`, which asks the
-  kernel over netlink: found missing deploying on the host). The devices stay as the host has them: a device filter
+  kernel over netlink: found missing deploying on the first host). The devices stay as the host has them: a device filter
   would have to allow the `mknod` of four nodes the jailer makes, and is left
   for a trial on the host with the syscall filter.
 - `Delegate=yes` for its cgroup subtree, `KillMode=control-group` (guests and
   proxies do not outlive their runner: the unit's end is theirs), `CPUWeight=40`
-  and `MemoryMax=6G` in the example (below the bot's and the web-fetch broker's
-  units; the review's F-7). `MemoryMax` bounds the whole subtree:
+  and `MemoryMax=6G` in the example (below the bot's and the other services'
+  units). `MemoryMax` bounds the whole subtree:
   every guest's Firecracker (`mem_mib + vmm_overhead_mib`), every proxy
   (`proxy_mem_mib`) and the runner itself. The runner admits guests against
   `limits.mem_budget_mib`, the sum of those per guest (*Admission*, below), so
@@ -590,7 +588,7 @@ kept.
 
 **Starting a guest**, in this order (with `--no-api` the guest boots the
 moment Firecracker starts, so everything is in place first; the jailer takes
-a chroot that already exists, as the trials' `06b-jailer-fg.sh` did):
+a chroot that already exists):
 
 1. A free slot `n`: the guest's uid and gid `vm_uid_base + n`, its proxy's
    `proxy_uid_base + n`, its vsock CID `3 + n` (each guest's CID differs). A
@@ -954,8 +952,8 @@ as the other call's wait has run out.
 ### Security review of 2026-11-29
 
 An independent review of the runner at the commit then current (guests hostile, one
-assumed out of its VMM as its slot's uid) found eight faults; all are taken
-(branch `s2-runner-sec`), each with a test where one can be written:
+assumed out of its VMM as its slot's uid) found eight faults; all are taken,
+each with a test where one can be written:
 
 1. **Root connected through a guest-writable path** (`root/v.sock`): now
    walked with the guest's filesystem credentials on a thread of its own, and
@@ -988,12 +986,10 @@ assumed out of its VMM as its slot's uid) found eight faults; all are taken
 Also: a `start` interrupted by a runner's death no longer loses its guest's
 disk at the restart (it was taken for a create that never finished).
 `cargo test -p sb-runner`: 26 unit tests and 22 over the API. The proof with
-the real proxy, under docker: on the branch alone
-(`step2-runner-sec/res/proof-20261129-063931` and `-064043`) **14/15** both
+the real proxy, under docker: on the branch alone **14/15** both
 times, the one step that failed, *a live swap closes a tunnel* (the tunnel
-still open 11 s after the swap's `ok`), failing the same way on `s2-runner`
-before these changes (`step2-runner/res/proof-20261129-040444`); merged into
-step2 (`-064358` and `-064635`), **PROOF ok 15/15** both times,
+still open 11 s after the swap's `ok`), failing the same way before these
+changes; after the merge, **PROOF ok 15/15** both times,
 the live swap's step too. Every guest `ready` through the checked connect
 (so the jailer's pid is Firecracker's, as assumed), `halt` and `open` through
 it too, the restart's stale guests killed through their cgroups.
@@ -1139,7 +1135,7 @@ github through it (above).
   the runner's 101 was flushed, but the hung connection's request head was
   never read by its hyper server, and nothing reached the client. It was not
   found; the instrumentation and a "nudge" experiment are kept, unmerged, on
-  branch `s2-runner`. It may be the test client's own. The broker
+  a separate branch. It may be the test client's own. The broker
   bounds every upgrade (`the upgrade never came` → `broker_upstream`), so a
   hang costs one call, not a stuck sandbox. Not seen in the broker's own
   end-to-end runs, on a development machine or on the first host.

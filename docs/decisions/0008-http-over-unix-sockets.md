@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | Accepted (the owner, 2026-11-29: "ok, sounds good."), the coordinator's design. The owner asked the same day why HTTP and not an RPC, and was given the reasons below |
+| **Status** | Accepted (the owner, 2026-11-29: "ok, sounds good."). The owner asked the same day why HTTP and not an RPC, and was given the reasons below |
 | **Recorded** | 2026-11-29, by Claude (Opus 5.5), from the build |
 | **Built** | In the first build of the engine, merged 2026-11-29; the TCP listener removed in a later change |
 
@@ -11,8 +11,8 @@
 On one host, the agents (the assistant's daemon, the bot's two) call the broker, the
 broker calls the runner, and the runner drives each guest's proxy; the
 broker also speaks to each guest's agent, through the runner. Each callee
-must know who calls. While the bot ran on the desktop, its agents reached
-the broker over the tailnet, by TCP and a bearer token each; since
+must know who calls. While the bot ran on another machine, its agents reached
+the broker over the network, by TCP and a bearer token each; since
 2026-11-23 they run on the host.
 
 ## Decision
@@ -43,7 +43,7 @@ streaming or upgrade.
 ## Consequences
 
 - The broker dials nothing on the network, and nothing of it listens on
-  the tailnet.
+  a network address.
 - Every caller must be on the same host. A runner or a client on another
   machine needs a forwarder or a listener of a new kind: Q-14 comes
   back with a second host.
@@ -56,7 +56,7 @@ streaming or upgrade.
 - **gRPC or ttRPC**: codegen.
 - **JSON-RPC**: no streaming and no upgrade.
 - **TCP with a bearer token**: network exposure, and a secret to hold;
-  tailnet identity was never trusted.
+  network identity was never trusted.
 
 ## Links
 

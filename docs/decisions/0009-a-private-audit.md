@@ -4,7 +4,7 @@
 |---|---|
 | **Status** | Accepted (the owner, 2026-11-29). The owner asked whether we should track the actual shell calls ("somebody should, why not us?"), agreed to the proposal ("yeah, i agree. 30 days is fine for a start.") and to its network half ("and yeah we can include hostnames") |
 | **Recorded** | 2026-11-29, by Claude (Opus 5.5), with the build |
-| **Built** | branch `audit` (on `cleanup/docs`), not yet merged |
+| **Built** | 2026-11-29, in the broker |
 | **Amends** | G-9 ([proposal 0003](../proposals/0003-off-vercel-the-engine-and-the-guest-half.md) §7) |
 
 ## Context

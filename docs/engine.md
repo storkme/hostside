@@ -7,8 +7,7 @@ protocol and the bridge it serves. Paths, fields, limits and refusal words
 are here as the code has them (`crates/agent`, `image/`). The agent's
 detached commands, step 2 of the proposal's guest half, were added on
 2026-11-29 (*Detached commands*). The runner and the proxy (step 2) are the
-host side of what this file names, ~~and are not built yet~~ (2026-11-29:
-built, and deployed on the broker's host with the rest; their spec is
+host side of what this file names (2026-11-29: built; their spec is
 `docs/runner.md`).*
 
 *Since 2026-11-29, **this file is the authority for the guest** (the image,
@@ -21,13 +20,13 @@ ADR-0004 (sudo and apt in the image) and ADR-0006 (detached commands).*
 
 | | |
 |---|---|
-| engine | Firecracker v1.18.0, in a jail (the runner's; the spike's `06b-jailer-fg.sh` is the pattern) |
+| engine | Firecracker v1.18.0, in a jail (the runner's) |
 | kernel | Firecracker's CI kernel **6.18.62** (`firecracker-ci/20261125-454a9e84e707-0/x86_64/vmlinux-6.18.62`, SHA-256 `a05918a0…066ddc`), with `overlayfs`, `tmpfs`, `ext4`, `vsock` and `devtmpfs` built in; fetched by `image/fetch-kernel.sh` into `~/.cache/sandbox-broker/kernel/` |
 | base image | `image/out/sandbox-base.ext4`: a 4 GiB ext4 file (sparse; 1.6 GiB on disk), built by `image/build.sh`, mounted by the guest **read-only** as `/dev/vda` |
 | agent | `sb-agent` (`crates/agent`), static musl, about 1.1 MB stripped, at `/usr/local/bin/sb-agent`, started by the kernel as `init` |
 | workspace | a disk of the sandbox's own (`/dev/vdb`), ext4, made by the runner (blank) and formatted, checked and mounted by the agent at `/work` |
 | network | none: no device. The only way out is the bridge on the guest's loopback, over the vsock to the host's proxy |
-| machine | 1 vCPU, 1 GiB (the spike's figures; the runner's choice per sandbox) |
+| machine | 1 vCPU, 1 GiB (the runner's choice per sandbox) |
 
 Walls this half keeps, from proposal 0003: **H-6** (no network device;
 every connection is by name to the host's proxy), **H-8** (the host never
@@ -41,7 +40,7 @@ carries one), and **no address of the host's is in the guest**: not in its
 environment (the proxy variables name `127.0.0.1` alone), its command
 line, the agent's messages or replies, or the proxy's reply (the bridge
 forwards the reply *code*, never the bound address; the proxy's own error
-text is the host's to keep address-free). Two rules from the trials, kept
+text is the host's to keep address-free). Two rules, kept
 throughout: nothing is ever typed into the guest, and **an end of a stream
 is a frame, never a socket's half-close**.
 
@@ -106,7 +105,7 @@ As PID 1, with no systemd, in order (each step timed on the console):
 
 1. `/proc`, `/sys` mounted (read-only root or not: mounting writes nothing).
 2. The command line read.
-3. **The workspace** (the review's F-1: the check is the guest's, on the
+3. **The workspace** (the check is the guest's, on the
    guest's kernel; the runner treats the disk as bytes):
    - a disk with no ext magic at byte 1080 is **blank**: `mke2fs -t ext4`
      formats it;
@@ -128,10 +127,10 @@ As PID 1, with no systemd, in order (each step timed on the console):
      so `/work/.sb`, the agent's directory (root's `0700`: the staging of
      uploads and the overlay's upper), can never be moved aside for a
      symlink. A `.sb` that is not a directory of root's is removed and
-     made again. (The review of 2026-11-29: a user who owns `/work` could
+     made again. (A user who owns `/work` could
      put a symlink where an upload is staged.)
    The outcome is `work: rw | ro | none` and is in every `ready` and `pong`.
-4. **A writable root by overlayfs** (the review's F-4): lowerdir `/` (the
+4. **A writable root by overlayfs**: lowerdir `/` (the
    read-only base), upperdir and workdir on the workspace under
    `/work/.sb/root/{upper,work}` when it is `rw`, or on a 64 MiB tmpfs when
    it is `ro` or `none` (then what a command installs lasts the guest, not
@@ -161,7 +160,7 @@ A fault in 1 to 6 ends the guest (as above), which the runner sees as the
 VM's exit. The agent's exit is the kernel's panic (`panic=1`): a guest
 cannot outlive its agent.
 
-**Measured** (a desktop, nested, 1 vCPU, 1 GiB; the proofs of
+**Measured** (a development machine, nested, 1 vCPU, 1 GiB; the proofs of
 2026-11-28 and 29): kernel to init 0.92 to 0.96 s; init to `ready` 21 to
 170 ms (a blank disk: `mkfs` 126 ms; a used one: `e2fsck -p` 26 ms);
 Firecracker process to `ready` **0.95 to 1.39 s** (cold caches are the
@@ -574,8 +573,7 @@ exec) is the same frame as a plain exec's, with the exit file's fields.
 **One id, one alphabet.** The ids the broker's own contract shows
 (`contract/broker/`: `cmd_fake0002`) hold an underscore, which the id's
 alphabet here does not take: the broker maps its ids onto this alphabet when
-it speaks to the agent (step 3), or the alphabet grows; that is the
-coordinator's call, noted in the step-2 report. *Settled by step 3
+it speaks to the agent (step 3), or the alphabet grows. *Settled by step 3
 (2026-11-29): the broker's command ids are `c-<n>` now, within the alphabet,
 and the same id on both sides; the goldens were re-recorded.*
 
@@ -653,8 +651,7 @@ The bridge logs counts and the proxy's reply codes, never a name.
 - Readiness is a `ready` frame: the runner connects once the guest's
   process has started (with `--no-api` it boots at once; docs/runner.md),
   reads it (and `work`), and closes. "Running" means the
-  vsock answers, as the spike found (Firecracker's exit code says nothing
-  of the guest).
+  vsock answers (Firecracker's exit code says nothing of the guest).
 - After `exit`, `ok`, `error`, `pong` or `halting`, the host closes.
   The host never waits for an end of stream; a close before `exit` kills
   the command, unless it is a detached one (*Detached commands*).
@@ -740,10 +737,9 @@ may ask over this socket, and how, is that document's.
 - `/v1`'s `stdin` (slice 2): the agent takes `stdin` frames and `stdin_eof`
   today, and the broker does not send them. `/stream` is built: on the
   agent's side it is `connect`, and the framed tunnel after it.
-- ~~A detached command and attaching to it again: the connection is the
-  command's life.~~ *2026-11-29: in step 2, see Detached commands.*
+- *2026-11-29: attaching to a detached command again is in step 2, see Detached commands.*
 - Memory snapshots and the clock at a restore (the owner: "snapshots optional"):
-  a fresh boot has the hypervisor's clock, within 0.3 s in the trials.
+  a fresh boot has the hypervisor's clock, within 0.3 s.
 - The cgroup filesystem, a root command's caches (`sudo cargo` would write to
   the image's read-only `CARGO_HOME`: the sandbox user's caches are right).
 - `GET_MAX` and `PUT_MAX` are the agent's own; the broker's caps govern.
@@ -758,10 +754,8 @@ may ask over this socket, and how, is that document's.
 
 ## The proof
 
-The first spike proved the framed protocol and the agent against a real
+The framed protocol and the agent were first proved against a real
 Firecracker guest, with a stand-in for the host's proxy that grants by name
 and echoes the tunnel, run under docker with `/dev/kvm` and
 `/dev/vhost-vsock` (a node Firecracker never opened: its vsock is a
-userspace device over Unix sockets, and the proof no longer passes it). The detached commands were proved the same way, with the
-step-1 harness extended. The raw records of both are not published (see
-[docs/README.md](README.md)).
+userspace device over Unix sockets, and the proof no longer passes it). The detached commands were proved the same way.

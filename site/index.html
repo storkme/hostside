@@ -854,7 +854,7 @@ sw-dev-2   stopped   deny-all  yes   bench</div>
               <div class="cfg-row"><span class="cfg-k">route</span><span class="cfg-v cln">kind = "http_route"</span></div>
               <div class="cfg-row"><span class="cfg-k">path</span><span class="cfg-v cln">path_template = "/mcp"</span></div>
               <div class="cfg-row"><span class="cfg-k">limit</span><span class="cfg-v cln">ceiling = { per_minute = 60, per_day = 2000 }</span></div>
-              <div class="cfg-row"><span class="cfg-k">note</span><span class="cfg-v cln"># proposal 0009; not in the tree yet</span></div>
+              <div class="cfg-row"><span class="cfg-k">note</span><span class="cfg-v cln"># planned; not built yet</span></div>
             </div></div></div>
           </div>
           <div class="blk" data-t="notes.read">
@@ -1075,7 +1075,7 @@ sw-dev-2   stopped   deny-all  yes   bench</div>
           <button type="button" id="lz-revoke" aria-pressed="false"><span class="mono">sandbox-broker control revoke sw-dev-1</span></button>
           <button type="button" class="reset" id="lz-reset" hidden>Reset the diagram</button>
           <p>Network to deny-all, grants to none, live streams cut. The mark is sticky. <span class="mono">control stop</span> is the emergency stop: it halts the VM.</p>
-          <p class="planned"><b>Planned, not shipped:</b> a decoy credential seen in the VM's output or in a gateway call pulls this switch by itself (honeytokens, proposal 0007).</p>
+          <p class="planned"><b>Planned, not shipped:</b> a decoy credential seen in the VM's output or in a gateway call pulls this switch by itself (honeytokens).</p>
         </div></div>
         <div class="w r5"></div>
         <div class="c v r5"><div class="node"><span class="t">GET /_grants</span><span id="lz-grants" aria-live="polite">holds: git.push, github.pr, model.messages, tools.mcp</span></div></div>

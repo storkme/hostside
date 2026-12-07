@@ -1,20 +1,13 @@
 # Install: from a checkout to a running host
 
-*`scripts/install.sh` replaces the hand steps that were generalised from
-the one deployment that runs (a single Linux host under systemd,
-2026-12-04). No person has run it on a fresh host yet. An agent ran it
-once, step by step through this page, on a fresh Ubuntu 24.04 VM (install,
-`--check`, enable, a sandbox, an upgrade, `--uninstall`, `--purge` and a
-fresh install); everything worked, and this page and the script carry the
-findings of that run. It also runs in `scripts/test_install.sh`, inside a
-throwaway Debian container, against a
-staging root (`--root`) and against a live `/` with a stub `systemctl` and
-fake built files, so its calls to systemctl are checked for their order
-and count, not against systemd; each `--dry-run` is checked against the
-real run right after it, and each summary names only what the run found,
-kept or made. A second review of the script's summaries, its `--purge` plan
-and its prompt, by another agent, is worked in below where it changed
-them.*
+*`scripts/install.sh` replaces the hand steps for installing the broker from
+a checkout. Each of its summaries names only what the run found, kept or
+made. `scripts/test_install.sh` exercises it in a throwaway Debian
+container. It has also been run step by step through this page on a fresh
+Ubuntu 24.04 VM: install, `--check`, enable, a sandbox, an upgrade,
+`--uninstall`, `--purge` and a fresh install.*
+
+**Status:** the script is new. Report problems as issues.
 
 ## 1. The short path
 
@@ -46,8 +39,8 @@ neither root nor systemd: under it alone the script skips its checks of
 both (the rest hold), so a build host or a container without systemd can
 preview an install, an `--uninstall` or a `--purge`. It installs from the
 checkout's `target/release/`, `image/out/` and the kernel and Firecracker
-cache, so they are on the host: built there, or copied over as the
-reference did (it ran no cargo and no docker there).
+cache, so they are on the host: built there, or copied over from a machine
+that built them.
 
 **Get the code, and build:**
 
@@ -97,8 +90,8 @@ the filesystem; the detail is [config-map.md](config-map.md)'s
 `disks_max_bytes` row.
 
 **The client users are yours**: the script makes `sandbox-broker` and
-`sb-cap`, never a client. One per client that calls the broker, in the
-reference's form:
+`sb-cap`, never a client. One per client that calls the broker, in this
+form:
 
 ```sh
 sudo useradd --system --home-dir /var/lib/<client> --shell /usr/sbin/nologin <client>
@@ -106,8 +99,8 @@ sudo useradd --system --home-dir /var/lib/<client> --shell /usr/sbin/nologin <cl
 
 A client's uid must be in the group named on its socket directory's line
 (below): the directory is setgid, the socket takes that group, and only a
-member connects ([config-map.md](config-map.md)). The reference's client
-has a group of its own name, and its line names it. The broker's
+member connects ([config-map.md](config-map.md)). A client's group can
+carry its own name; its line names it. The broker's
 `--check-config` refuses a uid that is not a user, so the users come first.
 
 **Add your clients' socket directories** to
@@ -360,7 +353,7 @@ touched.
 
 - TLS: none of the three listens on TCP; the gateway's own TLS to its upstreams, and `ca_file`, are docs/cap.md's.
 - The gateway's credentials: how a key or a token is made (docs/cap.md); here only the files' modes.
-- Sizing: `MemoryMax=` and `mem_budget_mib` (docs/config-map.md, *Capacity*); the guest disks and the state filesystem's size (§1's warning; config-map.md's `disks_max_bytes` row). The reference's values differ from `deploy/`'s. Backups: no source says what to keep.
+- Sizing: `MemoryMax=` and `mem_budget_mib` (docs/config-map.md, *Capacity*); the guest disks and the state filesystem's size (§1's warning; config-map.md's `disks_max_bytes` row). Values on a live host can differ from `deploy/`'s. Backups: no source says what to keep.
 - The control socket, bundles, tools, `conf.d` fragments, metrics scraping, a host firewall; a client's own unit and the drop-in that hides the other agents' sockets.
 - Enabling cgroups v2; who may open `/dev/kvm`; which glibc the host needs for the dynamic broker (not stated).
 - `SystemCallFilter=` and `MemoryDenyWriteExecute=` on the runner's unit: left for a live trial (deploy/sb-runner.service; docs/runner.md).

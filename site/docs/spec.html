@@ -92,7 +92,7 @@ through the runner's <code>open</code>, the <strong>guest agent</strong> inside 
 listener and its rules; what changed for a client is noted below where it
 applies.</em></p>
 <h2 id="what-it-is">What it is</h2>
-<p>A small Rust service on the host that lets the assistant and the IRC bot use sandbox
+<p>A small Rust service on the host that lets the assistant and the bot use sandbox
 guests (Firecracker microVMs, one per sandbox, each with a disk of its own)
 through narrow, logged operations. It has <strong>no model in it</strong> and <strong>never
 reads command output</strong> it is not streaming to the client that asked. What
@@ -109,8 +109,7 @@ model sees it, and where results land.</p>
 month" only exists as a ledger someone keeps.</li>
 <li><strong>Cleanup happens in one place.</strong> One sweep finds orphans; two agents
 would each need their own.</li>
-<li><strong>Safe settings are forced in one place,</strong> rather than in TypeScript in the assistant
-and again in the bot's session daemons.</li>
+<li><strong>Safe settings are forced in one place,</strong> rather than in each client.</li>
 <li><strong>The runner stays out of both agents.</strong> It admits one uid, the broker's
 (docs/runner.md, H-5), and holds no credential; the agents reach a guest
 only through <code>/v1</code>.</li>
@@ -123,25 +122,21 @@ optional since 2026-12-06, and <code>"unix"</code>, the only kind, is its defaul
 <ul>
 <li>systemd-tmpfiles creates <code>/run/sandbox-broker/&lt;agent&gt;/</code>, owned by
 <code>sandbox-broker</code> with the agent's configured group and mode <code>2750</code>
-(setgid): the assistant's group is <code>assistant-watch</code>, the bot's two agents' is <code>chatbot</code>.
-The sockets are <code>/run/sandbox-broker/assistant/api.sock</code>,
+(setgid). The sockets are <code>/run/sandbox-broker/assistant/api.sock</code>,
 <code>…/chatbot-a/api.sock</code> and <code>…/chatbot-b/api.sock</code>. No client sends an
 <code>Authorization</code> header, and a listener must not require one. The socket
 inherits the agent's group, so the broker needs no <code>CAP_CHOWN</code>, and the
 socket is mode 0660. The broker reads <code>SO_PEERCRED</code> and refuses a peer
 whose uid isn't the configured one.
 <ul>
-<li>This uid check is what keeps out <strong>other uids in the agent's group</strong>. For
-the assistant that means <code>assistant-console</code>, which joins group <code>assistant-watch</code> at runtime
-under its own uid.</li>
-<li>The uid check does <strong>not</strong> guard against the agent's own children. The assistant's
-jailed bash, its script and scene children and its delegate children all
-run as <code>assistant-watch</code>, the daemon's uid. Against those, the only guard is
-the mount mask on <code>/run/sandbox-broker</code>. It goes in the assistant's jail masks,
-shared by all three jails, and is added only when the directory exists.</li>
-<li><strong>The bot's two agents share a uid</strong> (<code>chatbot</code>: both <code>chatbot@</code> units run as
-it), so the uid check cannot tell them apart; the socket does. Each
-<code>chatbot@</code> instance sees only its own socket directory: an empty tmpfs over
+<li>This uid check is what keeps out <strong>other uids in the agent's group</strong>.</li>
+<li>The uid check does <strong>not</strong> guard against processes that run as the
+agent's own uid, such as its children. Against those, the only guard is
+a mount mask on <code>/run/sandbox-broker</code> in the client's own sandboxing,
+added only when the directory exists.</li>
+<li><strong>Two agents may share a uid</strong> (<code>chatbot-a</code> and <code>chatbot-b</code> do), so the uid
+check cannot tell them apart; the socket does. Each of their processes
+sees only its own socket directory: an empty tmpfs over
 <code>/run/sandbox-broker</code>, and its own directory bound back (a drop-in over
 each client's own unit, kept with the client's deployment; proven live
 on 2026-11-29).</li>
@@ -201,7 +196,7 @@ none.</p></li>
 </ul>
 <h2 id="long-calls-longcallsmax">Long calls (<code>long_calls_max</code>)</h2>
 <p>Each agent may hold at most <code>long_calls_max</code> (default 24, at most 64) calls
-open at once that last as long as a command runs or its reader reads. Once
+open at once that last as long as a command runs or its reader reads. The cap was once
 a proxy's tunnel lane (2026-11-14); since step 3 it bounds what a client can
 hold open. Counted, one slot each:</p>
 <ul>
@@ -222,7 +217,7 @@ refused at once with <code>broker_quota</code> (<code>cap: "long_calls"</code>),
 clears as the agent's own long calls end, so retry later rather than give
 up. <code>sandbox_broker_long_calls{agent}</code> shows the slots in use;
 <code>sandbox-broker --check-config</code> prints every agent's cap and their sum.</p>
-<p><strong>When the client hangs up</strong> (2026-11-14, the second review's N1; step 3):</p>
+<p><strong>When the client hangs up</strong> (2026-11-14; step 3):</p>
 <ul>
 <li><strong>A call that only reads is dropped</strong>: a wait, or a logs stream or a file
 read whose answer the agent has not started yet. Its connection to the
@@ -283,8 +278,8 @@ table whatever its state; <code>resume</code>, <code>delete</code> and <code>sto
 client resumes explicitly; nothing resumes implicitly.</p>
 <p><strong>Every answer carries</strong> <code>Broker-Request-Id: &lt;16 hex&gt;</code> (also in the broker's
 log line for the call) and <code>Server-Timing</code> with the steps it spent
-(<code>runner</code>, <code>boot</code>, <code>clone</code>, <code>exec</code>, <code>files</code>; <code>dur</code> in ms), as the
-web-fetch broker's do. Every successful <code>POST /v1/sandboxes/{name}/commands</code>
+(<code>runner</code>, <code>boot</code>, <code>clone</code>, <code>exec</code>, <code>files</code>; <code>dur</code> in ms).
+Every successful <code>POST /v1/sandboxes/{name}/commands</code>
 answer also carries <code>Broker-Command-Id: &lt;id&gt;</code> (the <code>c-&lt;n&gt;</code> id <code>GET …/commands</code>,
 <code>GET …/commands/{id}</code>, <code>kill</code> and <code>logs</code> use), on attached streams and detached
 responses alike. Headers are not in the goldens' bodies. The same request id
@@ -311,7 +306,7 @@ shows only in list and status while a create is in flight.</li>
 been seen). Clients read it from every answer. A path a client sends that
 starts with <code>/vercel/sandbox</code> or <code>/vercel</code> (<code>cwd=</code> on files, <code>path=</code>, a
 command's <code>cwd</code>) is taken as <code>/work/sandbox</code> or <code>/work</code>, so a client that
-sends the old paths literally (assistant-phase1) works unchanged.</li>
+sends the old paths literally works unchanged.</li>
 <li><code>expires_at</code> is when the running session times out (null when it is not
 running).</li>
 <li><code>vcpus</code>, <code>mem_mib</code> and <code>disk_mib</code> (the workspace's size, MiB) are the
@@ -399,8 +394,7 @@ command runs the stream follows it, and it ends with the exit line.</p>
 bytes are decoded as UTF-8 with an incomplete sequence at a frame's end
 <strong>carried to that stream's next frame</strong>, so a line never splits a
 character; invalid bytes become U+FFFD. A line may still split a text line
-or an escape sequence: a client joins lines before it strips (the IRC
-agent does).</p>
+or an escape sequence: a client joins lines before it strips.</p>
 <p><strong>A command object</strong> (its GET and the list):
 <code>{"id", "status", "exit_code", "signal", "capped", "log_full", "oom", "started_at", "ended_at"}</code>. <code>status</code> is a closed list: <code>running</code>,
 <code>finished</code>, <code>lost</code> (the guest ended under it, or its record could not be
@@ -670,15 +664,15 @@ below).</p>
 <ul>
 <li><strong>Full shapes, not prefixes.</strong> Each pattern is anchored with its real
 length and alphabet. A bare prefix like <code>sk-</code> would refuse
-<code>grep -r "sk-"</code>. Mirror the assistant's tested list (<code>findSecrets</code>), and add the shape of
+<code>grep -r "sk-"</code>. Mirror a tested list of key shapes, and add the shape of
 the broker tokens of the TCP days (<code>sbk_</code> and 43 base64url characters):
-none is made or accepted any more, but the bot's host may still hold its
-old two, and no ordinary text has the shape.</li>
+none is made or accepted any more, but a host may still hold old ones,
+and no ordinary text has the shape.</li>
 <li><strong>Uploads:</strong> to scan an upload, the broker gunzips it with a cap on the
 <strong>decompressed</strong> size as well as the 32 MiB upload size, so a gzip bomb is
 refused rather than expanded.</li>
 <li><strong>Test fixtures</strong> build fake credentials from pieces at runtime, so no
-literal secret shape sits in either repo (the assistant's convention).</li>
+literal secret shape sits in the repository.</li>
 </ul>
 <p><strong>Naming an env variable exempt.</strong> <code>[agents.&lt;name&gt;] secret_env_allow = ["ANTHROPIC_API_KEY"]</code> lists env names whose <strong>values</strong> skip the check, in a
 <strong>command's</strong> <code>env</code> alone. The use is one spend-limited, revocable key in one
@@ -826,12 +820,12 @@ does not read the TLS inside the tunnel (docs/runner.md, <em>One connection</em>
 (That the proxy does not read it is the code's; what a shared edge then
 does with the connection is inferred, not tested.)</p>
 <p>File uploads (<code>PUT …/files</code>) are refused while a sandbox is <code>allow-all</code>. They
-are allowed under an allowlist, because the assistant's <code>web</code> task needs <code>package.json</code> and the lockfile
-present for <code>npm ci</code> under an npm-registry allowlist. An allowlist with its
+are allowed under an allowlist, because an <code>npm ci</code> under an npm-registry allowlist needs <code>package.json</code> and the lockfile
+present. An allowlist with its
 tree present is <strong>mitigated, not closed</strong>: anything that can reach an
 allowed host could carry its tree out to it.</p>
 <p>Profiles agreed so far:</p>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th>profile</th><th>allows</th><th>used by</th></tr></thead><tbody><tr><td><code>deny-all</code></td><td>nothing, including DNS</td><td>everyone</td></tr><tr><td><code>github</code></td><td><code>github.com</code> only (a traced <code>git clone --depth 1</code> touched no other host)</td><td>the bot</td></tr><tr><td><code>deps-npm</code></td><td><code>registry.npmjs.org</code></td><td>the assistant (<code>npm ci</code> in web/; no allow-all profile for the assistant in Phase 1); the bot</td></tr><tr><td><code>deps-e2e</code></td><td><code>archive.ubuntu.com</code>, <code>security.ubuntu.com</code>, <code>registry.npmjs.org</code></td><td>the assistant's Phase 2 <code>e2e</code> task: apt-install bubblewrap and npm-install pi before its tree goes in. The image's apt sources are <code>https://</code> already, and apt goes through the bridge (docs/engine.md, <em>The image</em>).</td></tr><tr><td><code>deps-rust</code></td><td><code>index.crates.io</code>, <code>static.crates.io</code></td><td>the bot</td></tr><tr><td><code>deps-py</code></td><td><code>pypi.org</code>, <code>files.pythonhosted.org</code></td><td>the bot</td></tr></tbody></table></div>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>profile</th><th>allows</th><th>used by</th></tr></thead><tbody><tr><td><code>deny-all</code></td><td>nothing, including DNS</td><td>everyone</td></tr><tr><td><code>github</code></td><td><code>github.com</code> only (a traced <code>git clone --depth 1</code> touched no other host)</td><td>the bot</td></tr><tr><td><code>deps-npm</code></td><td><code>registry.npmjs.org</code></td><td>the assistant; the bot</td></tr><tr><td><code>deps-e2e</code></td><td><code>archive.ubuntu.com</code>, <code>security.ubuntu.com</code>, <code>registry.npmjs.org</code></td><td>a client that installs system and npm packages before its tree goes in. The image's apt sources are <code>https://</code> already, and apt goes through the bridge (docs/engine.md, <em>The image</em>).</td></tr><tr><td><code>deps-rust</code></td><td><code>index.crates.io</code>, <code>static.crates.io</code></td><td>the bot</td></tr><tr><td><code>deps-py</code></td><td><code>pypi.org</code>, <code>files.pythonhosted.org</code></td><td>the bot</td></tr></tbody></table></div>
 <p>The pattern is: fetch under an allowlist, tighten to <code>deny-all</code>, then run.</p>
 <h2 id="resume">Resume</h2>
 <p>Resume is explicit: <code>POST /v1/sandboxes/{name}/resume</code>. Only a persistent
@@ -860,7 +854,7 @@ succeeds, fails or the client hangs up.</p>
 <h2 id="persistence-and-reminders">Persistence and reminders</h2>
 <p>Persistence is the requester's choice per sandbox, within its socket's
 allowance:</p>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th>agent</th><th>persistent allowed</th><th>max persistent sandboxes</th></tr></thead><tbody><tr><td>assistant</td><td><strong>yes</strong> (the owner, 2026-11-08)</td><td>config</td></tr><tr><td>bot (<code>chatbot-a</code>, <code>chatbot-b</code>)</td><td><strong>yes</strong> (the owner, 2026-11-08, revising the bot's first review)</td><td>3 each</td></tr></tbody></table></div>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>agent</th><th>persistent allowed</th><th>max persistent sandboxes</th></tr></thead><tbody><tr><td>assistant</td><td><strong>yes</strong> (the owner, 2026-11-08)</td><td>config</td></tr><tr><td>bot (<code>chatbot-a</code>, <code>chatbot-b</code>)</td><td><strong>yes</strong> (the owner, 2026-11-08)</td><td>3 each</td></tr></tbody></table></div>
 <p>The bot's use case is "check out this repo, explain how X works, add a test
 and run it", with the owner working on someone's code across many turns and
 several sessions. So sandboxes persist and agent sessions don't. A
@@ -870,8 +864,7 @@ disk pressure reclaims it (<em>Sweep</em>); <code>[sweep]</code>'s <code>persist
 or the agent's own <code>persistent_unused_secs</code> (0, the default, disables it
 outright) opt back into deleting after so many days unused; and a create's
 explicit <code>snapshot_expiry_ms</code> deletes the kept workspace then, whatever the
-defaults. (The bot's <code>!privacy</code> text said code, repo URLs and commands go
-to Vercel; they now stay on the host's runner, for as long.)</p>
+defaults.</p>
 <p><strong>On upgrade</strong> (2026-11-29): a database of the seven-day-default binary
 keeps its workspaces — the broker's first open clears the implicit
 <code>snapshot_expiry_ms</code> of 604800000 and any stored <code>snapshot_expires</code> from
@@ -891,7 +884,7 @@ agent's <code>workspaces_max</code>.</p>
 (<code>cap_group</code> before 2026-12-06). The key is optional: an agent without one
 has a budget that sets nothing, so it shares no cap with any other agent
 (its running count and CPU ledger are its own alone, and <code>/v1/status</code>'s
-<code>cap_group</code>, with <code>budget</code> beside it, is <code>null</code>). The bot's two processes, <code>chatbot-a</code> and <code>chatbot-b</code>,
+<code>cap_group</code>, with <code>budget</code> beside it, is <code>null</code>). Agents <code>chatbot-a</code> and <code>chatbot-b</code>
 are separate agents, so
 each has its own listener, notices and attribution, and <code>chatbot-b</code>'s sandboxes
 stay separately sweepable. They share the <code>bot</code> budget.</p>
@@ -936,10 +929,9 @@ set and its grants, when there is one). A named scope no grant uses is a
 warning on stderr, behind the program's name (<code>sandbox-broker: WARNING: &lt;file&gt;: agent &lt;name&gt;: scope &lt;scope&gt; is not used by any grant</code>), not an
 error.</p>
 <ul>
-<li><strong>Kept as is for now</strong> (the owner, 2026-11-09: "leave the cpu budgets in place for now i think. let's see how it pans out"). Revisit with real usage from <code>/v1/status</code> and <code>sandbox_broker_cpu_ms_month</code>. The
-bot's first figure, 60 min, was for clone-and-grep. Now that the bot builds
-and runs code, a single Rust build can take several CPU minutes.</li>
-<li>Per-nick and per-channel rate limits live in the bot.</li>
+<li><strong>Kept as is for now</strong> (the owner, 2026-11-09: "leave the cpu budgets in place for now i think. let's see how it pans out"). Revisit with real usage from <code>/v1/status</code> and <code>sandbox_broker_cpu_ms_month</code>.
+A single Rust build can take several CPU minutes.</li>
+<li>Rate limits per user or per channel are the client's; the broker has none of them.</li>
 <li>The runner's own limits apply on top (its slots, the most vCPUs, memory
 and disk a guest may have, the sum of every guest's disk, the state
 filesystem's reserve): its refusal is <code>broker_quota</code>, <code>cap: "capacity"</code>.</li>
@@ -1018,9 +1010,9 @@ and no disk-pressure reclamation (the runner's <code>disk_reclaim_*</code> 0) �
 workspace is kept until its agent's client deletes it, unless config opts
 in. <strong>Safety actions never
 wait for an ack.</strong></p>
-<p><strong>Idle means no broker call open on it AND no running command.</strong> The assistant's
-async runs (an e2e job takes 15–30 minutes) make no broker calls while they
-run, so counting only calls would kill them mid-run.</p>
+<p><strong>Idle means no broker call open on it AND no running command.</strong> A client's
+async job (one may take 15–30 minutes) makes no broker calls while it
+runs, so counting only calls would kill it mid-run.</p>
 <p>The idle threshold is the agent's <code>idle_secs</code> when set; otherwise
 <code>[sweep].idle_secs</code>.</p>
 <p><strong>How the broker learns a command finished.</strong> Every command (all are the
@@ -1060,8 +1052,7 @@ ends is <code>lost</code> (the agent writes no exit at a halt); both ends are fi
 Finishing counts as activity.</p>
 <h2 id="notices">Notices</h2>
 <p>The broker's way to push into an agent's context. How the agent surfaces a
-notice is its own business (the assistant: its watcher turns it into one inbox item
-and pulls in a sweep).</p>
+notice is its own business.</p>
 <pre tabindex="0"><code class="language-json"><span class="hl-punct">{</span><span class="hl-key">"id"</span><span class="hl-punct">:</span> <span class="hl-number">412</span><span class="hl-punct">,</span> <span class="hl-key">"type"</span><span class="hl-punct">:</span> <span class="hl-string">"warning"</span><span class="hl-punct">,</span> <span class="hl-key">"sandbox"</span><span class="hl-punct">:</span> <span class="hl-string">"sw-assistant-17"</span><span class="hl-punct">,</span> <span class="hl-key">"profile"</span><span class="hl-punct">:</span> <span class="hl-string">"deps-npm"</span><span class="hl-punct">,</span>
  <span class="hl-key">"open_min"</span><span class="hl-punct">:</span> <span class="hl-number">10</span><span class="hl-punct">,</span> <span class="hl-key">"action"</span><span class="hl-punct">:</span> <span class="hl-string">"cut_network"</span><span class="hl-punct">,</span> <span class="hl-key">"at"</span><span class="hl-punct">:</span> <span class="hl-string">"2026-11-08T14:30:00Z"</span><span class="hl-punct">}</span>
 </code></pre>
@@ -1091,17 +1082,9 @@ stable, so redelivery is idempotent.</li>
 <li><strong>An agent acks once the notice is durably recorded on its side,</strong> not when
 its model reads it. A model may not wake for 15 minutes, or may be
 mid-wander, so getting the notice to the model is the agent's job from
-there.
-<ul>
-<li>The assistant acks after the inbox item is written (<code>doPut</code>), the same
-held-until-acked pattern <code>assistant-irc.service</code> uses.</li>
-<li>The bot's session daemons ack after the notice is appended to
-<code>vm-notices.jsonl</code>, applied to the workspace store, and queued for the
-owning session's next workspace call. It never appears as a line in the
-channel.</li>
-</ul></li>
+there.</li>
 <li>Each listener polls its own notices. Two pollers on one listener would ack
-each other's notices, which is why the bot's two processes are two agents.</li>
+each other's notices, which is why a client with two processes uses two agents.</li>
 <li>Unacked notices older than a day are logged and counted in a metric.</li>
 </ul>
 <h2 id="state-sqlite">State (SQLite)</h2>
@@ -1150,8 +1133,8 @@ the broker accepts a <code>PUT …/files</code> from an agent whose <code>upload
 part-way still counts, and it is never cleared: a cut to <code>deny-all</code>, a stop
 or a resume leaves it set. A sandbox created with <code>source: {"from": …}</code>
 from a tainted one is tainted too, since the copied workspace carries the
-upload. The bot's two agents set <code>uploads_taint = false</code>: the bot uploads a
-small work log to every workspace, so the flag would mark all of them.
+upload. An agent may set <code>uploads_taint = false</code>; where every sandbox gets a
+routine upload, the flag would otherwise mark all of them.
 Nothing is refused on taint, and clients never see it. When a sandbox enters
 the state the gauge below counts (an upload while off <code>deny-all</code>, a move off
 <code>deny-all</code>, or a resume or a create from a tainted source onto another
@@ -1428,11 +1411,7 @@ an <strong>array</strong> (not an object) of <code>{request: {method, path, quer
 headers anywhere.
 <ul>
 <li><code>contract/broker/</code>: agent ↔ broker, recorded by running the <strong>real</strong>
-broker against the fake runner, so the two can't drift. The assistant's JS fake
-broker loads these. The assistant vendors a pinned copy, with the
-commit and a sha256 manifest, plus a script that diffs it against
-<code>../sandbox-broker</code> when that is present. The assistant owns its fake
-broker. Re-recorded on
+broker against the fake runner, so the two can't drift. Re-recorded on
 purpose for step 3 (<code>UPDATE_CONTRACT=1</code>).</li>
 <li><code>contract/runner/</code> (planned, not done; the directory does not exist): real runner exchanges recorded by step 2's
 proof, and the fake runner checked against them.</li>
@@ -1463,7 +1442,7 @@ addresses, times or bytes.</li>
 <li>Approvals for widening a profile.</li>
 <li>Conformance test notices.</li>
 <li>Any model in the broker.</li>
-<li>Deploy automation (a deploy script in the deployment repository follows once it runs).</li>
+<li>Deploy automation.</li>
 <li>What a capability does. The broker carries grants by name and reads
 nothing of them; the gateway and its tools are <a href="cap.html">docs/cap.md</a>.</li>
 <li><code>stdin</code> for commands (the agent takes <code>stdin</code> frames already; <code>/v1</code> sends
@@ -1475,55 +1454,31 @@ none).</li>
 </ul>
 <h2 id="settled">Settled</h2>
 <ul>
-<li><strong>Where the bot connects from.</strong> The bot's session daemons run on the
-host, as <code>chatbot@</code> units, and connect over unix sockets like the
-assistant; the TCP listener, its tokens and <code>sandbox-broker gen-token</code> were
-removed on 2026-11-29. A second broker, for the bot alone, was rejected: it
-would split the ledger and the sweep.</li>
-<li><strong>Everybody gets the tool,</strong> <code>chatbot-b</code> included (the owner). For the MVP the bot is
-treated as relatively trusted.</li>
+<li><strong>Clients connect over unix sockets.</strong> The TCP listener, its tokens and
+<code>sandbox-broker gen-token</code> were removed on 2026-11-29. A second broker, for
+one client alone, was rejected: it would split the ledger and the sweep.</li>
 <li><strong>The provider</strong> (proposal 0003): Vercel Sandbox was a trial pick; since
 step 3 the broker drives its own runner and guests, and nothing of Vercel
 is left in it.</li>
 </ul>
-<h2 id="how-the-bot-uses-it">How the bot uses it</h2>
+<h2 id="how-a-client-uses-it">How a client uses it</h2>
 <ul>
-<li><strong>The callers are TypeScript:</strong> the bot's two session daemons on the host,
-one per network (<code>chatbot-a</code>, <code>chatbot-b</code>; the units <code>chatbot@a</code> and
-<code>chatbot@b</code>). They talk to the
-broker directly; there is no Rust bridge tool. Contract fixtures and
-identity are aimed at a node client.</li>
-<li><strong>Two agent loops per sandbox:</strong>
-<ul>
-<li>the channel session reads, with <code>GET …/files</code> and read-only commands
-(<code>ls</code>, <code>rg</code>, <code>git log</code>, <code>git diff</code>);</li>
-<li>a separate sandbox worker does edits, builds and runs, with free
-commands inside the VM. The channel session talks to the worker.</li>
-</ul></li>
-<li><strong>Which loop calls what is the daemon's business.</strong> The channel session
-and the worker act as the same agent, so the broker doesn't care which one
-creates a sandbox or switches its network.</li>
-<li><strong>One sandbox, one owner.</strong> A sandbox belongs to the channel it was
-started in, or to the person in a private chat. That rule lives in daemon
-code; the broker only knows the agent.</li>
-<li><strong>The flow:</strong>
+<li><strong>A typical flow:</strong>
 <ol>
 <li>create under <code>github</code> with <code>source.git</code> (the broker clones with
-<code>--depth 1</code> and no submodules; the agent's environment skips LFS);</li>
+<code>--depth 1</code> and no submodules);</li>
 <li>switch to <code>deny-all</code>, or to a <code>deps-*</code> profile to add a dependency, then
 back;</li>
 <li>builds and test runs <code>detach: true</code>, read with <code>?wait=&lt;s&gt;</code>, the command
-list and <code>?tail_bytes</code>, since the bot's tool calls are bounded at 25 to
-60 s.</li>
+list and <code>?tail_bytes</code>, so that no single call has to last as long as
+the build.</li>
 </ol></li>
-<li><strong>Output from the VM is untrusted.</strong> The bot caps it, strips IP
-addresses and labels it untrusted, then shows it directly. A page reader
-would make compiler output useless. The worker sees its own command
-output. The channel session sees the worker's summary, plus the output of
-its own read-only commands (<code>ls</code>, <code>rg</code>, <code>git log</code>, <code>git diff</code>) and the
-files it reads with <code>GET …/files</code>, all capped and labelled the same way.</li>
-<li><strong>Reminders and notices</strong> are routed by the daemon to the owning channel's
-session, never as a line in the channel.</li>
+<li><strong>Calls from one agent are alike.</strong> The broker doesn't care which of an
+agent's processes creates a sandbox or switches its network.</li>
+<li><strong>One sandbox, one owner.</strong> Who owns a sandbox within an agent is the
+client's rule; the broker only knows the agent.</li>
+<li><strong>Output from the VM is untrusted.</strong> Each agent wraps it before its model
+sees it.</li>
 </ul>
       <nav class="pager" aria-label="Adjacent pages">
         <a class="prev" href="./security.html"><span>Previous</span><strong>← Security model</strong></a>
@@ -1566,7 +1521,7 @@ session, never as a line in the channel.</li>
 <li class="toc-2"><a href="#out-of-scope-for-the-mvp">Out of scope for the MVP</a></li>
 <li class="toc-2"><a href="#open">Open</a></li>
 <li class="toc-2"><a href="#settled">Settled</a></li>
-<li class="toc-2"><a href="#how-the-bot-uses-it">How the bot uses it</a></li>
+<li class="toc-2"><a href="#how-a-client-uses-it">How a client uses it</a></li>
 </ul>
 </aside>
 </div>

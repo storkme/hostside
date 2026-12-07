@@ -90,8 +90,7 @@ protocol and the bridge it serves. Paths, fields, limits and refusal words
 are here as the code has them (<code>crates/agent</code>, <code>image/</code>). The agent's
 detached commands, step 2 of the proposal's guest half, were added on
 2026-11-29 (<em>Detached commands</em>). The runner and the proxy (step 2) are the
-host side of what this file names, <del>and are not built yet</del> (2026-11-29:
-built, and deployed on the broker's host with the rest; their spec is
+host side of what this file names (2026-11-29: built; their spec is
 <code>docs/runner.md</code>).</em></p>
 <p><em>Since 2026-11-29, <strong>this file is the authority for the guest</strong> (the image,
 the boot, the agent's protocol and the bridge); <code>SPEC.md</code> is for the broker
@@ -99,7 +98,7 @@ and <code>docs/runner.md</code> for the host. Why it is so: <code>docs/decisions
 (a workspace is a disk), ADR-0003 (our own agent and its framed protocol),
 ADR-0004 (sudo and apt in the image) and ADR-0006 (detached commands).</em></p>
 <h2 id="what-it-is">What it is</h2>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th></th><th></th></tr></thead><tbody><tr><td>engine</td><td>Firecracker v1.18.0, in a jail (the runner's; the spike's <code>06b-jailer-fg.sh</code> is the pattern)</td></tr><tr><td>kernel</td><td>Firecracker's CI kernel <strong>6.18.62</strong> (<code>firecracker-ci/20261125-454a9e84e707-0/x86_64/vmlinux-6.18.62</code>, SHA-256 <code>a05918a0…066ddc</code>), with <code>overlayfs</code>, <code>tmpfs</code>, <code>ext4</code>, <code>vsock</code> and <code>devtmpfs</code> built in; fetched by <code>image/fetch-kernel.sh</code> into <code>~/.cache/sandbox-broker/kernel/</code></td></tr><tr><td>base image</td><td><code>image/out/sandbox-base.ext4</code>: a 4 GiB ext4 file (sparse; 1.6 GiB on disk), built by <code>image/build.sh</code>, mounted by the guest <strong>read-only</strong> as <code>/dev/vda</code></td></tr><tr><td>agent</td><td><code>sb-agent</code> (<code>crates/agent</code>), static musl, about 1.1 MB stripped, at <code>/usr/local/bin/sb-agent</code>, started by the kernel as <code>init</code></td></tr><tr><td>workspace</td><td>a disk of the sandbox's own (<code>/dev/vdb</code>), ext4, made by the runner (blank) and formatted, checked and mounted by the agent at <code>/work</code></td></tr><tr><td>network</td><td>none: no device. The only way out is the bridge on the guest's loopback, over the vsock to the host's proxy</td></tr><tr><td>machine</td><td>1 vCPU, 1 GiB (the spike's figures; the runner's choice per sandbox)</td></tr></tbody></table></div>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th></th><th></th></tr></thead><tbody><tr><td>engine</td><td>Firecracker v1.18.0, in a jail (the runner's)</td></tr><tr><td>kernel</td><td>Firecracker's CI kernel <strong>6.18.62</strong> (<code>firecracker-ci/20261125-454a9e84e707-0/x86_64/vmlinux-6.18.62</code>, SHA-256 <code>a05918a0…066ddc</code>), with <code>overlayfs</code>, <code>tmpfs</code>, <code>ext4</code>, <code>vsock</code> and <code>devtmpfs</code> built in; fetched by <code>image/fetch-kernel.sh</code> into <code>~/.cache/sandbox-broker/kernel/</code></td></tr><tr><td>base image</td><td><code>image/out/sandbox-base.ext4</code>: a 4 GiB ext4 file (sparse; 1.6 GiB on disk), built by <code>image/build.sh</code>, mounted by the guest <strong>read-only</strong> as <code>/dev/vda</code></td></tr><tr><td>agent</td><td><code>sb-agent</code> (<code>crates/agent</code>), static musl, about 1.1 MB stripped, at <code>/usr/local/bin/sb-agent</code>, started by the kernel as <code>init</code></td></tr><tr><td>workspace</td><td>a disk of the sandbox's own (<code>/dev/vdb</code>), ext4, made by the runner (blank) and formatted, checked and mounted by the agent at <code>/work</code></td></tr><tr><td>network</td><td>none: no device. The only way out is the bridge on the guest's loopback, over the vsock to the host's proxy</td></tr><tr><td>machine</td><td>1 vCPU, 1 GiB (the runner's choice per sandbox)</td></tr></tbody></table></div>
 <p>Walls this half keeps, from proposal 0003: <strong>H-6</strong> (no network device;
 every connection is by name to the host's proxy), <strong>H-8</strong> (the host never
 parses a disk or a frame: the check of the workspace is the guest's
@@ -112,7 +111,7 @@ carries one), and <strong>no address of the host's is in the guest</strong>: not
 environment (the proxy variables name <code>127.0.0.1</code> alone), its command
 line, the agent's messages or replies, or the proxy's reply (the bridge
 forwards the reply <em>code</em>, never the bound address; the proxy's own error
-text is the host's to keep address-free). Two rules from the trials, kept
+text is the host's to keep address-free). Two rules, kept
 throughout: nothing is ever typed into the guest, and <strong>an end of a stream
 is a frame, never a socket's half-close</strong>.</p>
 <h2 id="the-image">The image</h2>
@@ -137,7 +136,7 @@ reboots): a sandbox with a half-read configuration is not a sandbox.</p>
 <ol>
 <li><code>/proc</code>, <code>/sys</code> mounted (read-only root or not: mounting writes nothing).</li>
 <li>The command line read.</li>
-<li><strong>The workspace</strong> (the review's F-1: the check is the guest's, on the
+<li><strong>The workspace</strong> (the check is the guest's, on the
 guest's kernel; the runner treats the disk as bytes):
 <ul>
 <li>a disk with no ext magic at byte 1080 is <strong>blank</strong>: <code>mke2fs -t ext4</code>
@@ -159,11 +158,11 @@ sandbox user makes its entries there and renames none but its own,
 so <code>/work/.sb</code>, the agent's directory (root's <code>0700</code>: the staging of
 uploads and the overlay's upper), can never be moved aside for a
 symlink. A <code>.sb</code> that is not a directory of root's is removed and
-made again. (The review of 2026-11-29: a user who owns <code>/work</code> could
+made again. (A user who owns <code>/work</code> could
 put a symlink where an upload is staged.)
 The outcome is <code>work: rw | ro | none</code> and is in every <code>ready</code> and <code>pong</code>.</li>
 </ul></li>
-<li><strong>A writable root by overlayfs</strong> (the review's F-4): lowerdir <code>/</code> (the
+<li><strong>A writable root by overlayfs</strong>: lowerdir <code>/</code> (the
 read-only base), upperdir and workdir on the workspace under
 <code>/work/.sb/root/{upper,work}</code> when it is <code>rw</code>, or on a 64 MiB tmpfs when
 it is <code>ro</code> or <code>none</code> (then what a command installs lasts the guest, not
@@ -192,7 +191,7 @@ its stdio attached to <code>/dev/null</code>; it is not restarted if it exits.</
 <p>A fault in 1 to 6 ends the guest (as above), which the runner sees as the
 VM's exit. The agent's exit is the kernel's panic (<code>panic=1</code>): a guest
 cannot outlive its agent.</p>
-<p><strong>Measured</strong> (a desktop, nested, 1 vCPU, 1 GiB; the proofs of
+<p><strong>Measured</strong> (a development machine, nested, 1 vCPU, 1 GiB; the proofs of
 2026-11-28 and 29): kernel to init 0.92 to 0.96 s; init to <code>ready</code> 21 to
 170 ms (a blank disk: <code>mkfs</code> 126 ms; a used one: <code>e2fsck -p</code> 26 ms);
 Firecracker process to <code>ready</code> <strong>0.95 to 1.39 s</strong> (cold caches are the
@@ -483,8 +482,7 @@ exec) is the same frame as a plain exec's, with the exit file's fields.</p>
 <p><strong>One id, one alphabet.</strong> The ids the broker's own contract shows
 (<code>contract/broker/</code>: <code>cmd_fake0002</code>) hold an underscore, which the id's
 alphabet here does not take: the broker maps its ids onto this alphabet when
-it speaks to the agent (step 3), or the alphabet grows; that is the
-coordinator's call, noted in the step-2 report. <em>Settled by step 3
+it speaks to the agent (step 3), or the alphabet grows. <em>Settled by step 3
 (2026-11-29): the broker's command ids are <code>c-&lt;n&gt;</code> now, within the alphabet,
 and the same id on both sides; the goldens were re-recorded.</em></p>
 <h2 id="the-bridge">The bridge</h2>
@@ -543,8 +541,7 @@ there, one per sandbox.</li>
 <li>Readiness is a <code>ready</code> frame: the runner connects once the guest's
 process has started (with <code>--no-api</code> it boots at once; docs/runner.md),
 reads it (and <code>work</code>), and closes. "Running" means the
-vsock answers, as the spike found (Firecracker's exit code says nothing
-of the guest).</li>
+vsock answers (Firecracker's exit code says nothing of the guest).</li>
 <li>After <code>exit</code>, <code>ok</code>, <code>error</code>, <code>pong</code> or <code>halting</code>, the host closes.
 The host never waits for an end of stream; a close before <code>exit</code> kills
 the command, unless it is a detached one (<em>Detached commands</em>).</li>
@@ -626,10 +623,9 @@ may ask over this socket, and how, is that document's.</p>
 <li><code>/v1</code>'s <code>stdin</code> (slice 2): the agent takes <code>stdin</code> frames and <code>stdin_eof</code>
 today, and the broker does not send them. <code>/stream</code> is built: on the
 agent's side it is <code>connect</code>, and the framed tunnel after it.</li>
-<li><del>A detached command and attaching to it again: the connection is the
-command's life.</del> <em>2026-11-29: in step 2, see Detached commands.</em></li>
+<li><em>2026-11-29: attaching to a detached command again is in step 2, see Detached commands.</em></li>
 <li>Memory snapshots and the clock at a restore (the owner: "snapshots optional"):
-a fresh boot has the hypervisor's clock, within 0.3 s in the trials.</li>
+a fresh boot has the hypervisor's clock, within 0.3 s.</li>
 <li>The cgroup filesystem, a root command's caches (<code>sudo cargo</code> would write to
 the image's read-only <code>CARGO_HOME</code>: the sandbox user's caches are right).</li>
 <li><code>GET_MAX</code> and <code>PUT_MAX</code> are the agent's own; the broker's caps govern.</li>
@@ -643,13 +639,11 @@ hostname keeps its copy, without the <code>sandbox</code> line, and on this imag
 the line is added.</li>
 </ul>
 <h2 id="the-proof">The proof</h2>
-<p>The first spike proved the framed protocol and the agent against a real
+<p>The framed protocol and the agent were first proved against a real
 Firecracker guest, with a stand-in for the host's proxy that grants by name
 and echoes the tunnel, run under docker with <code>/dev/kvm</code> and
 <code>/dev/vhost-vsock</code> (a node Firecracker never opened: its vsock is a
-userspace device over Unix sockets, and the proof no longer passes it). The detached commands were proved the same way, with the
-step-1 harness extended. The raw records of both are not published (see
-<a href="https://github.com/storkme/hostside/blob/main/docs/README.md">docs/README.md</a>).</p>
+userspace device over Unix sockets, and the proof no longer passes it). The detached commands were proved the same way.</p>
       <nav class="pager" aria-label="Adjacent pages">
         <a class="prev" href="./cap.html"><span>Previous</span><strong>← The capability gateway</strong></a>
         <a class="next" href="./layout.html"><span>Next</span><strong>Layout →</strong></a>

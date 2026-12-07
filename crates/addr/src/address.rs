@@ -77,7 +77,7 @@ impl fmt::Display for AddressReason {
 /// smaller entries stands for them all.
 const V4_REFUSED: &[(Ipv4Addr, u8)] = &[
     (Ipv4Addr::new(10, 0, 0, 0), 8),      // Private-Use
-    (Ipv4Addr::new(100, 64, 0, 0), 10),   // Shared Address Space (where the tailnet is)
+    (Ipv4Addr::new(100, 64, 0, 0), 10),   // Shared Address Space (RFC 6598)
     (Ipv4Addr::new(127, 0, 0, 0), 8),     // Loopback
     (Ipv4Addr::new(169, 254, 0, 0), 16),  // Link Local
     (Ipv4Addr::new(172, 16, 0, 0), 12),   // Private-Use

@@ -2,10 +2,7 @@
 
 Documents here are written so they can be fleshed out, attacked and answered
 by more than one reader: a proposal states its goals, assumptions and walls
-by stable ID, and a review attacks them by ID. Reviews were held on these
-documents; they are not published here. Neither are the raw measurement
-records behind the figures in these documents: trial reports, scripts and
-the results of their runs.
+by stable ID, and a review attacks them by ID.
 
 | Kind | Folder | Changes | Job |
 |---|---|---|---|
@@ -14,7 +11,7 @@ the results of their runs.
 
 `SPEC.md` at the repo root is the design that is built and deployed today.
 
-## What is where (2026-11-29)
+## What is where
 
 **What is built**: each spec is the authority for its half, and says what
 the code does. Where a spec and the code disagree, that is a finding.
@@ -41,7 +38,7 @@ the code does. Where a spec and the code disagree, that is a finding.
 
 | file | for |
 |---|---|
-| [proposals/](proposals/) ([ids defined in earlier proposals that are not published](proposals/README.md)) | 0003 is implemented in its first slice, and the specs above are what it became; 0004's Stages 1–4 are implemented, and the specs above say what they became; 0005 (the capability gateway, `sb-cap`) is built, and [cap.md](cap.md) says what it became; 0006 (pull requests of one's own) is built in its first two stages, and [cap.md](cap.md) says what they became |
+| [proposals/](proposals/) ([ids defined in earlier proposals](proposals/README.md)) | 0003 is implemented in its first slice, and the specs above are what it became; 0004's Stages 1–4 are implemented, and the specs above say what they became; 0005 (the capability gateway, `sb-cap`) is built, and [cap.md](cap.md) says what it became; 0006 (pull requests of one's own) is built in its first two stages, and [cap.md](cap.md) says what they became |
 
 **The decision records**:
 
@@ -70,7 +67,7 @@ the code does. Where a spec and the code disagree, that is a finding.
 | `K-` | known weakness (stated by the author) | proposal |
 | `E-` | worked example | proposal |
 | `Q-` | open question | proposal |
-| `F-` | finding | review (reviews are not published here) |
+| `F-` | finding | review |
 | `ADR-NNNN` | decision record | decisions/ |
 
 - **Never renumber, never reuse.** New items take the next free number.

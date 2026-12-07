@@ -85,7 +85,7 @@ mkdir -p \
 install -m 0755 "${SRC_REPO}/scripts/install.sh" "${FAKE_REPO}/scripts/install.sh"
 
 # A directory for PATH with every executable of the usual directories but cmp: an install
-# run with it must stop at the preflight, naming cmp (review finding 7).
+# run with it must stop at the preflight, naming cmp.
 NOCMP_BIN="${TMP_DIR}/nocmp-bin"
 mkdir -p "$NOCMP_BIN"
 for d in /usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin; do
@@ -100,7 +100,7 @@ done
 command -v cmp >/dev/null 2>&1 || fail "cmp is missing for the test itself"
 # The same without systemd's three tools (systemd-sysusers, systemd-tmpfiles, systemctl):
 # an install run with it, on the live /, must stop at the preflight under --dry-run alone
-# not at all (Gemini's second review, finding 2; section 1, and section 15's fallback).
+# not at all (section 1, and section 15's fallback).
 NOSYS_BIN="${TMP_DIR}/nosys-bin"
 mkdir -p "$NOSYS_BIN"
 for d in /usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin; do
@@ -258,8 +258,8 @@ summary_block() {
 # command it prints for the operator (a line that begins with sudo) is the host's: once
 # the root's /etc, /var, /opt and /run are struck out of its output, the [dry-run]
 # action lines (they pass --root DIR themselves) and the command lines aside, none of
-# the four is left; and no command line holds the root (Gemini's second review, finding
-# 3: a reported path is the staged one, a command to run on the host names the host's).
+# the four is left; and no command line holds the root (a reported path is the staged one,
+# a command to run on the host names the host's).
 assert_paths_prefixed() {
     local out="$1" stage="$2" label="$3" text commands
     [ -n "$stage" ] || fail "${label}: assert_paths_prefixed needs a root"
@@ -341,15 +341,15 @@ if [ -n "$(find "$DRY_STAGE" -mindepth 1 -maxdepth 1)" ]; then
     fail "preflight without cmp modified ${DRY_STAGE}"
 fi
 
-# --verbose is --uninstall's alone (review finding 8): refused with exit 2 by an install
+# --verbose is --uninstall's alone: refused with exit 2 by an install
 # and by --check, taken by --uninstall (section 7 runs it).
 assert_refused "${FAKE_REPO}/scripts/install.sh" --verbose --root "$DRY_STAGE" --cache "$FAKE_CACHE"
 grep -Fq -- '--verbose requires --uninstall' <<< "$REFUSED_OUT" || fail "--verbose with an install was refused without saying why"
 assert_refused "${FAKE_REPO}/scripts/install.sh" --check --verbose
 assert_refused "${FAKE_REPO}/scripts/install.sh" --check --dry-run --verbose
 
-# Under --dry-run alone the preflight skips its checks of systemd, root's aside (Gemini's
-# second review, finding 2): a --dry-run needs neither systemd-sysusers, systemd-tmpfiles
+# Under --dry-run alone the preflight skips its checks of systemd, root's aside:
+# a --dry-run needs neither systemd-sysusers, systemd-tmpfiles
 # nor systemctl on PATH, nor /run/systemd/system, so a host without systemd can preview
 # an install. Here, on the live / (clean until section 15), with none of the three tools
 # on PATH: the actions and a first install's summary, nothing changed. The same command
@@ -516,7 +516,7 @@ if grep -Fq 'Upgraded an existing install' "$INSTALL_OUT"; then
     fail "first install printed an upgrade's summary"
 fi
 
-printf '== 4. second run upgrades project-owned files, preserves operator files and runtime dirs, and says so (VM finding 2)\n'
+printf '== 4. second run upgrades project-owned files, preserves operator files and runtime dirs, and says so\n'
 printf 'broker-config-sentinel\n' > "${STAGE}/etc/sandbox-broker/config.toml"
 printf 'runner-config-sentinel\n' > "${STAGE}/etc/sandbox-broker/runner.toml"
 printf 'cap-config-sentinel\n' > "${STAGE}/etc/sb-cap/config.toml"
@@ -604,8 +604,8 @@ assert_sparse_copy "${FAKE_REPO}/image/out/${IMAGE_NAME}" "${STAGE}/var/lib/sb-r
 # The summary of a run that found an install: what it replaced (the kernel file and the guest
 # image are two groups), what it kept (each item there before the run), nothing made (all
 # was there), the reload line, then --check and the advice that fits the units' state: none
-# is enabled in this root (no wants link), so enable --now, no restart (review findings 1
-# and 3). sb-runner.service was edited above, so one of the three units changed.
+# is enabled in this root (no wants link), so enable --now, no restart.
+# sb-runner.service was edited above, so one of the three units changed.
 DAEMON_RELOAD_ROOT="systemctl is not run with --root DIR: once the staged files are the host's, run systemctl daemon-reload there"
 KEPT_ALL="${TMP_DIR}/kept-all.list"
 cat > "$KEPT_ALL" <<EOF
@@ -694,7 +694,7 @@ rm -f "${STAGE}/etc/systemd/system/multi-user.target.wants/sb-runner.service" \
     "${STAGE}/etc/systemd/system/multi-user.target.wants/sandbox-broker.service"
 rmdir "${STAGE}/etc/systemd/system/multi-user.target.wants"
 
-printf '== 5. --dry-run of an upgrade, --uninstall and --purge prints actions and the real runs\x27 lists and summaries, and changes nothing (owner/mode/type/hash; review findings 5 and 10)\n'
+printf '== 5. --dry-run of an upgrade, --uninstall and --purge prints actions and the real runs\x27 lists and summaries, and changes nothing (owner/mode/type/hash)\n'
 SNAP_BEFORE="${TMP_DIR}/snap.before"
 SNAP_AFTER="${TMP_DIR}/snap.after"
 DRY_UPGRADE_OUT="${TMP_DIR}/dry-upgrade.out"
@@ -783,19 +783,19 @@ for kept_line in \
     "user: sb-cap"; do
     grep -Fq "$kept_line" "$UNINSTALL_OUT" || fail "--uninstall output did not list kept item: $kept_line"
 done
-# /run/sb-runner (VM finding 4): in no list, under Kept no more than under Not found;
-# one line says why. --uninstall leaves /etc/sysusers.d (VM finding 3).
+# /run/sb-runner: in no list, under Kept no more than under Not found;
+# one line says why. --uninstall leaves /etc/sysusers.d.
 grep -Fxq "$RUNNER_RUN_NOTE" "$UNINSTALL_OUT" \
     || fail "--uninstall did not say in one line that it neither keeps nor deletes /run/sb-runner"
 [ "$(grep -Fc '/run/sb-runner' "$UNINSTALL_OUT")" -eq 1 ] \
     || fail "--uninstall mentioned /run/sb-runner in a list as well as in its one line"
 assert_entry d "${STAGE}/etc/sysusers.d" "0:0" "755"
 [ -z "$(ls -A "${STAGE}/etc/sysusers.d")" ] || fail "--uninstall left something in ${STAGE}/etc/sysusers.d"
-# The same lists as its --dry-run printed in section 5 (finding 5 and 10).
+# The same lists as its --dry-run printed in section 5.
 assert_paths_prefixed "$UNINSTALL_OUT" "$STAGE" "--uninstall"
 assert_dry_lists_match "$DRY_UNINSTALL_OUT" "$UNINSTALL_OUT" "--uninstall"
 
-printf '== 7. a second --uninstall (and one on an empty root) is not an error: one line counts what was already absent (VM finding 5)\n'
+printf '== 7. a second --uninstall (and one on an empty root) is not an error: one line counts what was already absent\n'
 UNINSTALL2_OUT="${TMP_DIR}/uninstall2.out"
 "${FAKE_REPO}/scripts/install.sh" --uninstall --root "$STAGE" > "$UNINSTALL2_OUT"
 grep -q ' were already absent (--verbose lists them).' "$UNINSTALL2_OUT" \
@@ -825,7 +825,7 @@ fi
 assert_paths_prefixed "$UNINSTALL2_OUT" "$STAGE" "second --uninstall"
 assert_paths_prefixed "$UNINSTALL_EMPTY_VERBOSE_OUT" "$DRY_STAGE" "--verbose --uninstall"
 
-printf '== 8. re-install after --uninstall works and preserves operator files and runtime dirs; its summary is an install over a kept configuration, or over files left from an earlier install when no config file was kept (review findings 2 and 3; VM finding 2; Gemini\x27s second review, finding 1)\n'
+printf '== 8. re-install after --uninstall works and preserves operator files and runtime dirs; its summary is an install over a kept configuration, or over files left from an earlier install when no config file was kept\n'
 REINSTALL_OUT="${TMP_DIR}/reinstall.out"
 "${FAKE_REPO}/scripts/install.sh" --root "$STAGE" --cache "$FAKE_CACHE" > "$REINSTALL_OUT"
 # The units and binaries are gone; the kernel and the image under /var/lib/sb-runner are the
@@ -865,7 +865,7 @@ sha256sum "${PRESERVED[@]}" > "$SUMS_AFTER"
 diff -u "$SUMS_BEFORE" "$SUMS_AFTER" || fail "re-install after --uninstall modified preserved files"
 assert_runtime_dirs_preserved
 
-# The guest image alone absent (review finding 3): the kernel file is replaced, the image
+# The guest image alone absent: the kernel file is replaced, the image
 # installed anew, each counted for itself, never "1 of the kernel file and the guest image".
 rm -f "${STAGE}/var/lib/sb-runner/images/${IMAGE_NAME}"
 "${FAKE_REPO}/scripts/install.sh" --root "$STAGE" --cache "$FAKE_CACHE" > "$REINSTALL_OUT"
@@ -883,8 +883,7 @@ assert_sparse_copy "${FAKE_REPO}/image/out/${IMAGE_NAME}" "${STAGE}/var/lib/sb-r
 sha256sum "${PRESERVED[@]}" > "$SUMS_AFTER"
 diff -u "$SUMS_BEFORE" "$SUMS_AFTER" || fail "upgrade with the image absent modified preserved files"
 
-# 8b. An --uninstall before any config was written, then an install (Gemini's second review,
-# finding 1): what was found is the kernel and the image, and no config file. The heading
+# 8b. An --uninstall before any config was written, then an install: what was found is the kernel and the image, and no config file. The heading
 # says files were left from an earlier install, not that a configuration was kept (none
 # is: the step that follows is the first install's "Write your configs", its commands the
 # host's); the rest of the summary is as in section 8.
@@ -930,7 +929,7 @@ assert_paths_prefixed "$NO_CFG_INSTALL_OUT" "$NO_CFG_STAGE" "install after an --
 grep -Fxq "Staged under ${NO_CFG_STAGE}: the paths below are under it; the commands are for the host once it is its /." "$NO_CFG_INSTALL_OUT" \
     || fail "install after an --uninstall that kept no config did not say its paths are the staged ones"
 
-# A leftover binary alone in a fresh root (the review's second case): found, so not a first
+# A leftover binary alone in a fresh root: found, so not a first
 # install; no unit, no config file: files left from an earlier install. One binary replaced,
 # the other six with the rest installed anew; nothing kept.
 LEFT_STAGE="${TMP_DIR}/left-stage"
@@ -971,9 +970,7 @@ grep -Fq "Type 'yes' to permanently delete" "$PURGE_ABORT_ERR" || fail "--purge 
 if grep -Fq "Type 'yes' to permanently delete" "$PURGE_ABORT_OUT"; then
     fail "--purge prompt must not go to stdout"
 fi
-# The prompt is a whole line on stderr once the answer (not echoed) is read (VM finding
-# 5). grep -x would match that line without its newline: the file's last byte is looked at
-# (review finding 9).
+# The prompt is a whole line on stderr once the answer (not echoed) is read. grep -x would match that line without its newline: the file's last byte is looked at.
 grep -Fxq "Type 'yes' to permanently delete everything listed above: " "$PURGE_ABORT_ERR" \
     || fail "--purge prompt line on stderr was not a line of its own"
 [ "$(tail -c 1 "$PURGE_ABORT_ERR" | wc -l)" -eq 1 ] \
@@ -1003,7 +1000,7 @@ snapshot_stage "$STAGE" "$SNAP_AFTER"
 diff -u "$SNAP_BEFORE" "$SNAP_AFTER" || fail "aborted --purge (EOF) modified ${STAGE}"
 
 # With a controlling terminal, a pseudo-terminal from script(1), the prompt goes to
-# /dev/tty and the answer is read from there (review finding 6). Ctrl-D, an EOF on the
+# /dev/tty and the answer is read from there. Ctrl-D, an EOF on the
 # terminal, echoes nothing: the prompt's line is ended by the script, so "Aborted" stands
 # on its own line. "no" typed there is echoed by the terminal, which ends that line. The
 # answer comes through a fifo once the prompt is in script(1)'s output (script(1) ends
@@ -1050,7 +1047,7 @@ rm -f "$PTY_NO_IN"
 snapshot_stage "$STAGE" "$SNAP_AFTER"
 diff -u "$SNAP_BEFORE" "$SNAP_AFTER" || fail "aborted --purge (a terminal) modified ${STAGE}"
 
-printf '== 10. --uninstall --purge --yes deletes exactly the printed list and program users, keeping client user (and an empty /etc/sysusers.d; VM finding 3)\n'
+printf '== 10. --uninstall --purge --yes deletes exactly the printed list and program users, keeping client user (and an empty /etc/sysusers.d)\n'
 PATHS_BEFORE="${TMP_DIR}/purge-paths.before"
 PATHS_AFTER="${TMP_DIR}/purge-paths.after"
 PATHS_REMOVED="${TMP_DIR}/purge-paths.removed"
@@ -1058,8 +1055,7 @@ PURGE_OUT="${TMP_DIR}/purge.out"
 PURGE_LISTED="${TMP_DIR}/purge.listed"
 
 find "$STAGE" -mindepth 1 | LC_ALL=C sort > "$PATHS_BEFORE"
-# A --dry-run of that purge prints the plan and the lists the real run prints (review
-# finding 5); nothing changes.
+# A --dry-run of that purge prints the plan and the lists the real run prints; nothing changes.
 DRY_PURGE_SAME_OUT="${TMP_DIR}/dry-purge-same.out"
 DRY_SNAP_A="${TMP_DIR}/dry-purge-snap.a"
 DRY_SNAP_B="${TMP_DIR}/dry-purge-snap.b"
@@ -1099,7 +1095,7 @@ done < "$PURGE_LISTED"
 # The sysusers directory the install made is in the plan ("if empty"), so its removal is covered.
 grep -Fxq "  ${STAGE}/etc/sysusers.d (if empty)" "$PURGE_OUT" \
     || fail "purge plan did not list /etc/sysusers.d (if empty)"
-# /run/sb-runner is in no list (VM finding 4): the one line about it, and nothing more.
+# /run/sb-runner is in no list: the one line about it, and nothing more.
 grep -Fxq "$RUNNER_RUN_NOTE" "$PURGE_OUT" || fail "purge did not say in one line that it neither keeps nor deletes /run/sb-runner"
 [ "$(grep -Fc '/run/sb-runner' "$PURGE_OUT")" -eq 1 ] \
     || fail "purge mentioned /run/sb-runner in a list as well as in its one line"
@@ -1155,7 +1151,7 @@ assert_group_present "$STAGE" test-client
 
 # Second purge when nothing is installed is not an error: one line counts what was already
 # absent (25 paths: 13 files, 3 /opt directories, 7 kept paths, 2 /run directories; 2 users;
-# 2 groups; a /etc/sysusers.d that is not there is no item); --verbose lists them (VM finding 5).
+# 2 groups; a /etc/sysusers.d that is not there is no item); --verbose lists them.
 PURGE2_OUT="${TMP_DIR}/purge2.out"
 "${FAKE_REPO}/scripts/install.sh" --uninstall --purge --yes --root "$STAGE" > "$PURGE2_OUT"
 grep -Fxq '25 paths, 2 users and 2 groups were already absent (--verbose lists them).' "$PURGE2_OUT" \
@@ -1316,7 +1312,7 @@ chmod 0644 "${FAIL_STAGE}/etc/passwd"
 assert_absent "${FAIL_STAGE}/opt/sb-runner"
 assert_group_absent "$FAIL_STAGE" sandbox-broker
 
-printf '== 14. an /etc/sysusers.d and an /opt directory kept when not empty, the same in a --dry-run as in the real run; nothing asked when nothing can be deleted; an install over configs alone; /run/sb-runner the same in three outputs (review findings 1, 4 and 5; VM findings 2, 3 and 4)\n'
+printf '== 14. an /etc/sysusers.d and an /opt directory kept when not empty, the same in a --dry-run as in the real run; nothing asked when nothing can be deleted; an install over configs alone; /run/sb-runner the same in three outputs\n'
 KEEP_STAGE="${TMP_DIR}/keep-stage"
 mkdir -p "$KEEP_STAGE"
 "${FAKE_REPO}/scripts/install.sh" --root "$KEEP_STAGE" --cache "$FAKE_CACHE" > /dev/null
@@ -1329,7 +1325,7 @@ KEEP_UNINSTALL_OUT="${TMP_DIR}/keep-uninstall.out"
 "${FAKE_REPO}/scripts/install.sh" --uninstall --dry-run --root "$KEEP_STAGE" > "$KEEP_DRY_UNINSTALL_OUT"
 "${FAKE_REPO}/scripts/install.sh" --uninstall --root "$KEEP_STAGE" > "$KEEP_UNINSTALL_OUT"
 # A --dry-run removes nothing, yet its Kept list is the real run's, the directory that
-# will not be empty (review finding 5) included.
+# will not be empty included.
 assert_dry_lists_match "$KEEP_DRY_UNINSTALL_OUT" "$KEEP_UNINSTALL_OUT" "--uninstall with an operator's file in /opt/sb-runner"
 grep -Fxq "  ${KEEP_STAGE}/opt/sb-runner (not empty)" "$KEEP_UNINSTALL_OUT" \
     || fail "--uninstall did not list /opt/sb-runner, with an operator's file in it, as kept, not empty"
@@ -1350,7 +1346,7 @@ assert_entry f "${KEEP_STAGE}/opt/sb-runner/extra" "0:0" "644"
 assert_absent "${KEEP_STAGE}/etc/sysusers.d/sandbox-broker.conf"
 assert_absent "${KEEP_STAGE}/opt/sb-runner/sb-runner"
 # The plan lists what will be deleted: neither the directory with another package's
-# snippet in it nor the one with an operator's file is "(if empty)" there (review finding 4).
+# snippet in it nor the one with an operator's file is "(if empty)" there.
 KEEP_PLAN="${TMP_DIR}/keep-purge.plan"
 list_block "$KEEP_PURGE_OUT" 'The following will be permanently deleted:' > "$KEEP_PLAN"
 [ -s "$KEEP_PLAN" ] || fail "purge plan was empty though the configs, the state and the users were there to delete"
@@ -1368,10 +1364,10 @@ diff -u <(printf '  %s\n  %s\n' "${KEEP_STAGE}/opt/sb-runner" "${KEEP_STAGE}/etc
     || fail "purge's Kept (not empty) list is not exactly the two directories that stayed"
 
 # With nothing left that can be deleted, --purge prints no plan and asks nothing: an
-# empty stdin is no refusal, and the run ends 0 (review finding 4). Under setsid -w, as
+# empty stdin is no refusal, and the run ends 0. Under setsid -w, as
 # every --purge call without --yes that is not on a pty on purpose (section 9): with a
 # controlling terminal (docker run -t) a regression that printed a plan here would open
-# /dev/tty and hang instead of failing (Gemini's second review, finding 5).
+# /dev/tty and hang instead of failing.
 KEEP_PURGE2_OUT="${TMP_DIR}/keep-purge2.out"
 setsid -w "${FAKE_REPO}/scripts/install.sh" --uninstall --purge --root "$KEEP_STAGE" < /dev/null > "$KEEP_PURGE2_OUT"
 if grep -Fq 'The following will be permanently deleted:' "$KEEP_PURGE2_OUT" || grep -Fq "Type 'yes'" "$KEEP_PURGE2_OUT"; then
@@ -1387,8 +1383,7 @@ assert_entry f "${KEEP_STAGE}/opt/sb-runner/extra" "0:0" "644"
 
 # 14a. Configs written before any install (an operator staging them): the run is an install
 #      over a kept configuration; it says what it kept (the one directory there), made
-#      (the two templates, the other config directory), and replaced nothing (review
-#      findings 1 and 2).
+#      (the two templates, the other config directory), and replaced nothing.
 CFG_STAGE="${TMP_DIR}/cfg-stage"
 mkdir -p "${CFG_STAGE}/etc/sandbox-broker"
 printf 'broker-config-sentinel\n' > "${CFG_STAGE}/etc/sandbox-broker/config.toml"
@@ -1405,7 +1400,7 @@ if grep -Fq 'Installed anew' "$CFG_INSTALL_OUT"; then
     fail "install over a config alone printed an 'Installed anew' line"
 fi
 # Kept: the one config directory there (not /etc/sb-cap, which the run made); created now:
-# the two templates and that directory, each named as what it is (review finding 1).
+# the two templates and that directory, each named as what it is.
 diff -u <(printf '  %s\n' "everything under ${CFG_STAGE}/etc/sandbox-broker (configs, fragments, keys)") \
     <(list_block "$CFG_INSTALL_OUT" 'Kept, untouched:' | sed 's/^/  /') \
     || fail "install over a config alone did not list as kept exactly the one config directory there"
@@ -1439,7 +1434,7 @@ cat > "$CFG_CREATED" <<EOF
   ${CFG_STAGE}/etc/tmpfiles.d/sandbox-broker-clients.conf (yours, never replaced)
   everything under ${CFG_STAGE}/var/lib/sb-runner but the kernel file and the guest image
 EOF
-# (/var/lib/sandbox-broker and /var/lib/sb-cap were never made: not named, review finding 1.)
+# (/var/lib/sandbox-broker and /var/lib/sb-cap were never made: not named.)
 diff -u "$CFG_CREATED" <(list_block "$CFG_INSTALL_OUT" 'Kept, untouched:' | sed 's/^/  /') \
     || fail "second install did not list as kept exactly the config directories, the clients file and the runner's state directory"
 diff -u <(printf '  %s\n' "${CFG_STAGE}/etc/tmpfiles.d/sb-cap-callers.conf (a commented template, never to be replaced)") \
@@ -1537,7 +1532,7 @@ esac
 EOF
 chmod 0755 "${STUB_BIN}/systemctl"
 
-# /etc/sysusers.d before anything (review finding 11: both cases are checked, whichever
+# /etc/sysusers.d before anything (both cases are checked, whichever
 # the container is in): whether it is there, and whether anything is in it.
 SYSUSERS_DIR_BEFORE=0
 SYSUSERS_DIR_ENTRIES_BEFORE=0
@@ -1637,7 +1632,7 @@ grep -Fxq "CHECK_BIN=/opt/sandbox-broker/sandbox-broker UID=${LIVE_BROKER_UID} G
 # 15a'. A live upgrade (it puts the built files back over the --check stand-ins) with the
 # runner and the broker enabled: their wants links are what systemctl enable makes, and
 # the stub's is-enabled reads them. The script asks systemctl, so the advice is a restart
-# for those two and enable --now for the gateway alone (review finding 2). The configs
+# for those two and enable --now for the gateway alone. The configs
 # exist now, so there is no config step.
 printf '# runner config\n' > /etc/sandbox-broker/runner.toml
 chown 0:0 /etc/sandbox-broker/runner.toml
@@ -1681,7 +1676,7 @@ assert_content /opt/sb-cap/sb-cap "v2-sb-cap"
 # live /: section 1), the summary cannot say which units are enabled, and the two the
 # stub would call enabled are not told from the third: it says so and prints both forms
 # of each command, restart and enable --now. Nothing changes, and the stub, not on this
-# PATH, is not called (Gemini's second review, finding 2: the fallback is reached).
+# PATH, is not called (the fallback is reached).
 : > "$SYSTEMCTL_LOG"
 LIVE_NOSYS_DRY_OUT="${TMP_DIR}/live-nosys-dry.out"
 PATH="${NOSYS_BIN}" "${FAKE_REPO}/scripts/install.sh" --dry-run --cache "$FAKE_CACHE" > "$LIVE_NOSYS_DRY_OUT"
@@ -1759,8 +1754,7 @@ PATH="${STUB_BIN}:${PATH}" SYSTEMCTL_LOG="$SYSTEMCTL_LOG" \
 assert_content "$SYSTEMCTL_LOG" "daemon-reload (units=present)"
 # An install over what the --uninstall kept (the kernel, the image, the configs, the
 # templates) on a live /: not an upgrade, for no unit was there. The script asked
-# systemctl: none of the three is enabled, so the advice is enable --now, no restart
-# (review finding 2).
+# systemctl: none of the three is enabled, so the advice is enable --now, no restart.
 grep -Fxq "Installed over a kept configuration (found: /var/lib/sb-runner/images/${KERNEL_NAME})." "$LIVE_REINSTALL_OUT" \
     || fail "live re-install after --uninstall did not say what it found, as an install over a kept configuration"
 if grep -Fq 'Upgraded an existing install' "$LIVE_REINSTALL_OUT"; then
@@ -1823,7 +1817,7 @@ if getent passwd sb-cap >/dev/null 2>&1 || getent group sb-cap >/dev/null 2>&1; 
     fail "live --purge did not remove sb-cap user/group"
 fi
 # --purge removed /etc/sysusers.d when nothing was in it (made by the install, as on a fresh
-# cloud image, or there before and empty: review finding 11 checks both cases); one with
+# cloud image, or there before and empty; both cases are checked); one with
 # other entries before stays.
 if [ "$SYSUSERS_DIR_ENTRIES_BEFORE" -eq 0 ]; then
     assert_absent /etc/sysusers.d

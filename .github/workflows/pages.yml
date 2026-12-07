@@ -25,8 +25,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/configure-pages@v5
+      # The artifact's name carries the run and its attempt. An artifact belongs
+      # to the run, not the attempt, so with the default name a re-run of a
+      # failed deploy uploads a second "github-pages" and deploy-pages refuses
+      # both ("Multiple artifacts named github-pages"). When a deploy fails with
+      # "try again later" or "No artifacts named ...", a fresh run (workflow
+      # dispatch) is the reliable retry; with this name a re-run works too.
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site
+          name: github-pages-${{ github.run_id }}-${{ github.run_attempt }}
       - id: deployment
         uses: actions/deploy-pages@v4
+        with:
+          artifact_name: github-pages-${{ github.run_id }}-${{ github.run_attempt }}

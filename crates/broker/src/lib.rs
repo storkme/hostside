@@ -1471,6 +1471,11 @@ pub struct Running {
 /// Open the DB, bind every agent's listener and the metrics port, re-arm what
 /// the last broker left, start the sweep.
 pub async fn start(cfg: Config) -> Result<Running, String> {
+    // Before anything is opened or bound: a control socket on an agent's uid,
+    // unless the config allows it (HS-38).
+    if let Some(problem) = cfg.control_uid_problem() {
+        return Err(problem);
+    }
     let db =
         Db::open(&cfg.db_path).map_err(|e| format!("opening {}: {e}", cfg.db_path.display()))?;
     let secrets = rules::Secrets::new(&cfg.secret_patterns_extra)?;
@@ -1584,16 +1589,13 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
             uid,
             agent: "control".into(),
         };
-        if app
-            .cfg
-            .agents
-            .values()
-            .any(|a| a.listen.uid.resolve().is_ok_and(|u| u == uid))
-        {
-            // Allowed (a single-UID machine's tests and desktops run this
-            // way), but said loudly: a deploy keeps control on root or a
+        let (_, sharing) = app.cfg.agents_on_control_uid();
+        if !sharing.is_empty() {
+            // Only with `share_agent_uid` (the check at the top of `start`
+            // refuses it otherwise): a single-UID machine's tests and
+            // desktops. Said loudly: a deploy keeps control on root or a
             // dedicated operator/warden account, never an agent's uid.
-            warn!(uid, "the control socket's uid is an agent's uid too: that agent's clients may reach the control socket");
+            warn!(uid, agents = %sharing.join(", "), "the control socket's uid is an agent's uid too (share_agent_uid = true): their clients may reach the control socket");
         }
         info!(socket = %path.display(), uid, "listening (control unix)");
         for action in ["revoke", "revoke_stop", "stop", "release"] {

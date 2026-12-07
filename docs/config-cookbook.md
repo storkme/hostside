@@ -277,6 +277,6 @@ stop_holds = true
 d /run/sandbox-broker/control 0750 sandbox-broker root -
 ```
 
-The uid is the operator's or a warden account's, never an agent's, and the path is no agent's. With `stop_holds` (the default; `false` turns it off), a stop of a kept sandbox holds it: the agent's resume and delete are refused with `broker_held` until `sandbox-broker control release <sandbox>`, and the sweep does not delete it. `sandbox-broker control ls|revoke <sandbox>|stop <sandbox>|release <sandbox>`, run as that uid, finds the socket in the config (or `--socket PATH`).
+The uid is the operator's or a warden account's, never an agent's (the broker refuses an agent's uid unless `share_agent_uid = true` is in `[control]`, for a machine where every listener runs as one uid), and the path is no agent's. With `stop_holds` (the default; `false` turns it off), a stop of a kept sandbox holds it: the agent's resume and delete are refused with `broker_held` until `sandbox-broker control release <sandbox>`, and the sweep does not delete it. `sandbox-broker control ls|revoke <sandbox>|stop <sandbox>|release <sandbox>`, run as that uid, finds the socket in the config (or `--socket PATH`).
 
 **Check it:** the broker's check prints a `control: /run/sandbox-broker/control/api.sock` line.

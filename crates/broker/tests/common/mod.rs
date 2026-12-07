@@ -152,7 +152,8 @@ pub async fn start_ctl() -> H {
 
 /// Like `start`, plus the operator's `[control]` section on
 /// `<dir>/control.sock` (uid = this test process's own, as a single-UID
-/// machine's deploy would be; the broker warns). The config file the H
+/// machine's deploy would be, so with `share_agent_uid = true`; the broker
+/// warns). The config file the H
 /// carries has the section too, so the `control` client's `--config` round
 /// trip can be tested against the same broker.
 pub async fn start_ctl_with(tweak: impl FnOnce(String) -> String) -> H {
@@ -186,7 +187,7 @@ async fn start_inner(tweak: impl FnOnce(String) -> String, control: bool, contro
     let mut text = tweak(base_config(socket.to_str().unwrap(), dir.to_str().unwrap(), uid));
     if control {
         text = format!(
-            "{}\n[control]\nlisten = {{ kind = \"unix\", path = \"{}/control.sock\", uid = {uid} }}\n{control_extra}\n",
+            "{}\n[control]\nlisten = {{ kind = \"unix\", path = \"{}/control.sock\", uid = {uid} }}\nshare_agent_uid = true\n{control_extra}\n",
             text.trim_end_matches('\n'),
             dir.to_str().unwrap(),
         );

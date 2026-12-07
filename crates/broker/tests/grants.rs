@@ -881,7 +881,7 @@ async fn revoke_cuts_runner_grants_even_after_config_drops_caps() {
     let uid = unsafe { libc::getuid() };
     let mut no_caps_cfg = base_config(h.socket.to_str().unwrap(), h.dir.to_str().unwrap(), uid);
     no_caps_cfg = format!(
-        "{}\n[control]\nlisten = {{ kind = \"unix\", path = \"{}/control.sock\", uid = {uid} }}\n",
+        "{}\n[control]\nlisten = {{ kind = \"unix\", path = \"{}/control.sock\", uid = {uid} }}\nshare_agent_uid = true\n",
         no_caps_cfg.trim_end_matches('\n'),
         h.dir.to_str().unwrap()
     );
@@ -925,7 +925,7 @@ async fn revoke_cuts_runner_grants_even_after_config_drops_caps() {
         0
     );
     let with_caps_cfg = format!(
-        "{}\n[control]\nlisten = {{ kind = \"unix\", path = \"{}/control.sock\", uid = {uid} }}\n",
+        "{}\n[control]\nlisten = {{ kind = \"unix\", path = \"{}/control.sock\", uid = {uid} }}\nshare_agent_uid = true\n",
         with_caps_config(base_config(
             h2.socket.to_str().unwrap(),
             h2.dir.to_str().unwrap(),

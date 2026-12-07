@@ -44,9 +44,10 @@ socket = "/run/sb-runner/api.sock"
 # until you want it: `sandbox-broker control ls|revoke <sandbox>|stop
 # <sandbox>` and the warden's fleet list, live revoke and emergency stop.
 # Its uid is the operator's or a dedicated warden account's (root here),
-# never an agent's, and the path is a listener of its own — a path an agent
-# already listens on is refused by `--check-config`. Leave it out and the
-# broker is exactly what it was.
+# never an agent's: an agent's uid is refused unless share_agent_uid = true
+# (for a machine where every listener is one uid). The path is a listener of
+# its own — a path an agent already listens on is refused by `--check-config`.
+# Leave it out and the broker is exactly what it was.
 # [control]
 # listen = { path = "/run/sandbox-broker/control/api.sock", uid = "root" }
 

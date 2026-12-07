@@ -1382,13 +1382,20 @@ agent or guest can reach:
 [control]
 listen = { path = "/run/sandbox-broker/control/api.sock", uid = "root" }   # `kind = "unix"` need not be written since 2026-12-06
 stop_holds = true   # the default; false: a stop holds nothing
+share_agent_uid = false   # the default; true: the uid may be an agent's
 ```
 
-Its uid is the operator's or a dedicated warden account's — never an
-agent's (a config that gives it an agent's uid parses, and the broker says
-loudly in its log that it should not) — and its path may not be an agent's
-listener's (`--check-config` refuses that, and resolves the uid as it does
-an agent's). The router it serves is mounted on that one socket alone: an
+Its uid is the operator's or a dedicated warden account's, never an
+agent's: the start and `--check-config` resolve every listener's uid and
+refuse a control socket whose uid is an agent's, because that agent's
+clients could then stop, revoke and release every agent's sandboxes
+(HS-38). `share_agent_uid = true` allows it, for a machine where every
+listener runs as one uid (a desktop, a test); `--check-config` then warns
+and the start logs a warning, each naming the agents. `--check-config` also
+warns when the key is set and no agent has the control socket's uid: the
+key is not needed, and left in place it would let a later agent on that uid
+through. Its path may not be an agent's listener's
+(`--check-config` refuses that too). The router it serves is mounted on that one socket alone: an
 agent's socket keeps `/v1`, and `/control/v1/*` there is a 404 like any
 path it does not know. The wall between the two is the bind and the peer's
 uid, not a check in a handler. Leave `[control]` out and the broker is

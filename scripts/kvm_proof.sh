@@ -597,6 +597,9 @@ socket = "/run/sb-runner/api.sock"
 
 [control]
 listen = { kind = "unix", path = "/run/sandbox-broker/control/api.sock", uid = "root" }
+# Every listener here is root's (the container has one uid), so the control socket shares
+# the agents' uid: refused without this key (HS-38).
+share_agent_uid = true
 
 [budgets.smoke]
 max_running = 4

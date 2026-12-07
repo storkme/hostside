@@ -407,9 +407,10 @@ fn yes() -> bool {
 }
 
 /// The operator's control socket: a listener of its own, for `sandbox-broker
-/// control` and the warden. Its uid is the operator's, never an agent's, and
-/// its router is mounted on that one socket alone; the path may not be an
-/// agent's. (Proposal 0004, Part A: list, revoke, stop.)
+/// control` and the warden. Its uid is the operator's, never an agent's
+/// unless `share_agent_uid` says so, and its router is mounted on that one
+/// socket alone; the path may not be an agent's. (Proposal 0004, Part A:
+/// list, revoke, stop.)
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Control {
@@ -420,6 +421,13 @@ pub struct Control {
     /// resume at once.
     #[serde(default = "yes")]
     pub stop_holds: bool,
+    /// Whether the control socket may have an agent's uid (HS-38, the owner,
+    /// 2026-12-07). Off, the start and `--check-config` refuse it: that
+    /// agent's clients could stop, revoke and release every agent's
+    /// sandboxes. On, for a machine where every listener is one uid (a
+    /// desktop, a test), the start says so in its log.
+    #[serde(default)]
+    pub share_agent_uid: bool,
 }
 
 /// `long_calls_max` when config says nothing (2026-11-14). The assistant's tool runs
@@ -655,6 +663,46 @@ impl TryFrom<toml::Table> for Listen {
 pub enum UidSpec {
     Num(u32),
     Name(String),
+}
+
+impl Config {
+    /// The agents whose listener has the control socket's uid, each uid
+    /// resolved as the start resolves it, and that uid. Empty without
+    /// `[control]`; a uid that does not resolve is left out here, because
+    /// the start and `--check-config` stop on it themselves.
+    pub fn agents_on_control_uid(&self) -> (Option<u32>, Vec<String>) {
+        let Some(c) = &self.control else {
+            return (None, vec![]);
+        };
+        let Ok(uid) = c.listen.uid.resolve() else {
+            return (None, vec![]);
+        };
+        let names = self
+            .agents
+            .iter()
+            .filter(|(_, a)| a.listen.uid.resolve().is_ok_and(|u| u == uid))
+            .map(|(n, _)| n.clone())
+            .collect();
+        (Some(uid), names)
+    }
+
+    /// The refusal of a control socket on an agent's uid, unless
+    /// `share_agent_uid` allows it (HS-38).
+    pub fn control_uid_problem(&self) -> Option<String> {
+        let (uid, names) = self.agents_on_control_uid();
+        let (Some(uid), false) = (uid, names.is_empty()) else {
+            return None;
+        };
+        if self.control.as_ref().is_some_and(|c| c.share_agent_uid) {
+            return None;
+        }
+        Some(format!(
+            "control: uid {uid} is also the uid of agent {}: their clients could reach the control socket \
+             and stop, revoke or release every agent's sandboxes. Give [control] a uid of its own (root, or an \
+             operator's account), or set share_agent_uid = true in [control] to allow it",
+            names.join(", ")
+        ))
+    }
 }
 
 impl UidSpec {

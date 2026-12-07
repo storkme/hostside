@@ -339,6 +339,7 @@ async fn the_refusals_and_the_idempotent_stop() {
 }
 
 /// The config's rules: the control socket may not share an agent's path,
+/// nor an agent's uid unless `share_agent_uid` says so (HS-38);
 /// `--check-config` shows the socket (and refuses a uid that is not a user).
 #[test]
 fn the_control_socket_is_its_own_listener_by_config() {
@@ -354,27 +355,60 @@ fn the_control_socket_is_its_own_listener_by_config() {
     );
     let err = sandbox_broker::config::Config::parse(&dup).unwrap_err();
     assert!(err.contains("control") && err.contains("listener reused"), "{err}");
-    // A path of its own parses, and --check-config shows the socket.
+    // A path of its own parses. Its uid is the agents' (1000): parsing takes
+    // it, and --check-config refuses it, naming the key that would allow it.
     let control = format!(
         "[control]\nlisten = {{ kind = \"unix\", path = \"{d}/control/api.sock\", uid = 1000 }}"
     );
-    let own = format!("{}\n{control}\n", base.trim_end_matches('\n'));
-    let cfg = sandbox_broker::config::Config::parse(&own).unwrap();
-    assert_eq!(
-        cfg.control.unwrap().listen.path.display().to_string(),
-        format!("{d}/control/api.sock")
-    );
+    let shared = format!("{}\n{control}\n", base.trim_end_matches('\n'));
+    let cfg = sandbox_broker::config::Config::parse(&shared).unwrap();
+    let c = cfg.control.unwrap();
+    assert_eq!(c.listen.path.display().to_string(), format!("{d}/control/api.sock"));
+    assert!(!c.share_agent_uid, "off unless written");
     let path = dir.join("config.toml");
-    std::fs::write(&path, &own).unwrap();
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_sandbox-broker"))
-        .arg("--check-config")
-        .arg(&path)
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    let check = |text: &str| {
+        std::fs::write(&path, text).unwrap();
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_sandbox-broker"))
+            .arg("--check-config")
+            .arg(&path)
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let (code, _, stderr) = check(&shared);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(
+        stderr.contains("control: uid 1000 is also the uid of agent") && stderr.contains("share_agent_uid = true"),
+        "{stderr}"
+    );
+    // A uid of its own (root) passes, and says nothing of agents.
+    let (code, stdout, stderr) = check(&shared.replace(
+        &format!("path = \"{d}/control/api.sock\", uid = 1000"),
+        &format!("path = \"{d}/control/api.sock\", uid = 0"),
+    ));
+    assert_eq!(code, Some(0), "{stderr}");
     assert!(stdout.contains(&format!("control: {d}/control/api.sock")), "{stdout}");
+    assert!(!stderr.contains("share_agent_uid"), "{stderr}");
+    // The key on a uid no agent has: passes, and says the key is not needed.
+    let (code, _, stderr) = check(&format!(
+        "{}\n[control]\nlisten = {{ kind = \"unix\", path = \"{d}/control/api.sock\", uid = 0 }}\nshare_agent_uid = true\n",
+        base.trim_end_matches('\n')
+    ));
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stderr.contains("share_agent_uid = true, but no agent has uid 0: the key is not needed"), "{stderr}");
+    // Allowed by the key: it passes, with a warning that names the agents.
+    let own = format!("{}\n{control}\nshare_agent_uid = true\n", base.trim_end_matches('\n'));
+    let (code, stdout, stderr) = check(&own);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stdout.contains(&format!("control: {d}/control/api.sock")), "{stdout}");
+    assert!(
+        stderr.contains("WARNING") && stderr.contains("uid 1000 is also the uid of agent") && stderr.contains("(share_agent_uid = true)"),
+        "{stderr}"
+    );
     // A uid that is not a user stops the check, as an agent's would.
     let bad = own.replace(
         &format!("path = \"{d}/control/api.sock\", uid = 1000"),
@@ -389,6 +423,47 @@ fn the_control_socket_is_its_own_listener_by_config() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1));
     assert!(stderr.contains("control: no such user"), "{stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The start refuses a control socket on an agent's uid before it opens or
+/// binds anything, uids compared as resolved: here the control's is this
+/// process's user by name and the agents' the same uid by number (HS-38).
+/// With `share_agent_uid = true` the same config starts.
+#[tokio::test]
+async fn the_start_refuses_a_control_socket_on_an_agents_uid() {
+    let uid = unsafe { libc::getuid() };
+    // By name where this uid has one (a container's user may not); by number else.
+    let pw = unsafe { libc::getpwuid(uid) };
+    let control_uid = if pw.is_null() {
+        uid.to_string()
+    } else {
+        format!("\"{}\"", unsafe { std::ffi::CStr::from_ptr((*pw).pw_name) }.to_str().unwrap())
+    };
+    let dir = std::env::temp_dir().join(format!("sbx-ctl-uid-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let d = dir.to_str().unwrap();
+    let (_fake, socket) = start_fake().await;
+    let text = |extra: &str| {
+        format!(
+            "{}\n[control]\nlisten = {{ kind = \"unix\", path = \"{d}/control.sock\", uid = {control_uid} }}\n{extra}\n",
+            base_config(socket.to_str().unwrap(), d, uid).trim_end_matches('\n')
+        )
+    };
+    let cfg = sandbox_broker::config::Config::parse(&text("")).unwrap();
+    let err = match sandbox_broker::start(cfg).await {
+        Ok(_) => panic!("started with the control socket on an agent's uid"),
+        Err(e) => e,
+    };
+    assert!(err.contains(&format!("control: uid {uid} is also the uid of agent")), "{err}");
+    assert!(err.contains("share_agent_uid = true"), "{err}");
+    for file in ["control.sock", "broker.db", "assistant/api.sock"] {
+        assert!(!dir.join(file).exists(), "refused before anything is opened or bound: {file}");
+    }
+    let cfg = sandbox_broker::config::Config::parse(&text("share_agent_uid = true")).unwrap();
+    let _running = sandbox_broker::start(cfg).await.expect("allowed by share_agent_uid");
+    assert!(dir.join("control.sock").exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -637,7 +712,7 @@ async fn disk_pressure_skips_a_held_sandbox() {
 }
 
 /// An old config table parses without `stop_holds` (held by default), and
-/// the key is accepted by `--check-config`.
+/// the key parses as a bool. (`share_agent_uid` is off unless written.)
 #[test]
 fn stop_holds_is_a_control_key() {
     let base = base_config("/run/sb-runner/api.sock", "/tmp/x", 1000);
@@ -648,7 +723,9 @@ fn stop_holds_is_a_control_key() {
         )
     };
     let on = sandbox_broker::config::Config::parse(&with("")).unwrap();
-    assert!(on.control.unwrap().stop_holds);
+    let c = on.control.unwrap();
+    assert!(c.stop_holds);
+    assert!(!c.share_agent_uid);
     let off = sandbox_broker::config::Config::parse(&with("stop_holds = false")).unwrap();
     assert!(!off.control.unwrap().stop_holds);
     assert!(sandbox_broker::config::Config::parse(&with("stop_holds = 3")).is_err());

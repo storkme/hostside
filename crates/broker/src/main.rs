@@ -85,6 +85,9 @@ async fn main() {
                 problems.push(format!("control: {e}"));
             }
         }
+        // The control socket on an agent's uid (HS-38): refused unless
+        // `share_agent_uid` allows it, and then said.
+        problems.extend(cfg.control_uid_problem());
         if !problems.is_empty() {
             fail(&sandbox_broker::config::problem_lines(&path, &problems));
         }
@@ -94,6 +97,20 @@ async fn main() {
         // names, then the named scopes no grant uses.
         for line in old_names.iter().chain(unused_scopes.iter()) {
             eprintln!("sandbox-broker: WARNING: {line}");
+        }
+        if let (Some(uid), names) = cfg.agents_on_control_uid() {
+            if !names.is_empty() {
+                eprintln!(
+                    "sandbox-broker: WARNING: {path}: control: uid {uid} is also the uid of agent {} (share_agent_uid = true)",
+                    names.join(", ")
+                );
+            } else if cfg.control.as_ref().is_some_and(|c| c.share_agent_uid) {
+                // A key left from a shared machine would let a later agent on
+                // the control's uid through without a refusal: say it is unused.
+                eprintln!(
+                    "sandbox-broker: WARNING: {path}: control: share_agent_uid = true, but no agent has uid {uid}: the key is not needed"
+                );
+            }
         }
         println!("config OK: {path}: {} agent(s), {} runner(s)", cfg.agents.len(), cfg.runners.len());
         for (name, r) in &cfg.runners {

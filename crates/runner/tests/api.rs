@@ -1425,7 +1425,12 @@ async fn bundle_and_entrypoint_are_validated_and_forwarded() {
 struct StandInCapState {
     slots: std::collections::BTreeMap<u16, serde_json::Value>,
     ops: Vec<String>,
+    /// A `set` whose grants hold this name is refused.
     reject_cap: Option<String>,
+    /// The name the refusal names instead of `reject_cap` (a gateway that names a grant the call did not send).
+    reject_as: Option<String>,
+    /// The refusal's last word (one of the gateway's closed words unless a test says otherwise).
+    reject_word: Option<String>,
     clear_caps: serde_json::Value,
     /// How many connections have ended: each end clears every slot.
     ended: usize,
@@ -1482,7 +1487,10 @@ fn spawn_standin_cap_server(
                             "set" => {
                                 if let Some(bad) = &s.reject_cap {
                                     if v["grants"].get(bad).is_some() {
-                                        serde_json::json!({ "error": format!("unknown capability: {bad}") })
+                                        // As the gateway words it (cap-gateway/src/table.rs): `grant <name>: <word>`.
+                                        let name = s.reject_as.as_deref().unwrap_or(bad);
+                                        let word = s.reject_word.as_deref().unwrap_or("unknown_capability");
+                                        serde_json::json!({ "error": format!("grant {name}: {word}") })
                                     } else {
                                         let slot = v["slot"].as_u64().unwrap() as u16;
                                         s.slots.insert(slot, v);
@@ -1709,9 +1717,12 @@ async fn cap_menu_refusal_aborts_boot_and_slot_stays_or_cap_front_quarantine_cle
         now_ms() + 60_000
     );
     let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&bad_create), &[]);
-    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (502, "boot_failed"));
+    // The grant of this create and the gateway's closed word are fields (HS-9); the gateway's own sentence is not passed on (F-18).
+    let error = &json(&body)["error"];
+    assert_eq!((status, error["code"].as_str().unwrap()), (400, "grant_refused"), "{}", String::from_utf8_lossy(&body));
+    assert_eq!((error["grant"].as_str().unwrap(), error["word"].as_str().unwrap()), ("bad.cap", "unknown_capability"));
     let body_text = String::from_utf8_lossy(&body);
-    assert!(!body_text.contains("bad.cap") && !body_text.contains("unknown capability"), "F-18 leaked service text: {body_text}");
+    assert!(!body_text.contains("unknown capability") && !body_text.contains("grant bad.cap"), "F-18 leaked service text: {body_text}");
     assert!(!dir.path().join("state/vms/v-bad").exists());
     assert_eq!(rt.slots_free(), 4);
     assert!(fake.state.boots.lock().unwrap().is_empty());
@@ -1769,6 +1780,86 @@ async fn cap_menu_refusal_aborts_boot_and_slot_stays_or_cap_front_quarantine_cle
     assert_eq!(rt.slots_held()[2].as_deref(), Some("v-stuck-px"), "slot 2 quarantined while proxy survives");
     let meta_text = std::fs::read_to_string(dir.path().join("state/vms/v-stuck-px/meta.json")).unwrap();
     assert!(meta_text.contains("\"slot\": 2"), "{meta_text}");
+
+    server.abort();
+    drop(rt);
+    let _ = stop.send(true);
+    t.await.unwrap();
+}
+
+/// HS-9: a grant the gateway refuses is `grant_refused` with the grant and the gateway's word,
+/// for a create and for a start alike. A name the gateway gives that the call did not send, or a
+/// word that is not one of the gateway's closed ones, is not the caller's to be told of: the
+/// answer is `boot_failed`, as any other failure of the registration, with the cause in the log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_grant_is_answered_with_its_name_and_word_only_from_the_call_s_own_grants() {
+    let cap_dir = tempfile::tempdir().unwrap();
+    let reg_sock = cap_dir.path().join("register.sock");
+    let front_sock = cap_dir.path().join("front.sock");
+    let st = Arc::new(std::sync::Mutex::new(StandInCapState {
+        reject_cap: Some("git.push".into()),
+        ..Default::default()
+    }));
+    let (stop, t) = spawn_standin_cap_server(&reg_sock, Arc::clone(&st));
+
+    let mut limits = Limits::default();
+    limits.mem_budget_mib = 1 << 20;
+    limits.halt_grace_secs = 1;
+    limits.halt_ack_secs = 1;
+    let (dir, rt, fake, server, sock) = setup_with_cap("cap-refused", limits, 2, reg_sock, front_sock);
+    let dl = now_ms() + 60_000;
+    let principal = r#""principal":{"agent":"a","sandbox":"s","session":"1"}"#;
+    let create = |id: &str, grants: &str| {
+        format!(r#"{{"id":"{id}","vcpus":1,"mem_mib":256,"disk":{{"new_mib":32}},"deadline_ms":{dl},"cap_enabled":true,{principal},"grants":{grants}}}"#)
+    };
+    let error = |body: &[u8]| json(body)["error"].clone();
+
+    // 1. The refused grant is one the create sent: named, with the gateway's word.
+    let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&create("v-one", r#"{"git.push":{},"web.fetch":{}}"#)), &[]);
+    let e = error(&body);
+    assert_eq!((status, e["code"].as_str().unwrap()), (400, "grant_refused"), "{}", String::from_utf8_lossy(&body));
+    assert_eq!((e["grant"].as_str().unwrap(), e["word"].as_str().unwrap()), ("git.push", "unknown_capability"), "{e}");
+    assert_eq!(e.as_object().unwrap().len(), 4, "code, message, grant and word alone: {e}");
+    assert!(!dir.path().join("state/vms/v-one").exists());
+    assert_eq!(rt.slots_free(), 2);
+    assert!(fake.state.boots.lock().unwrap().is_empty(), "nothing was booted");
+    assert!(st.lock().unwrap().slots.is_empty());
+
+    // 2. The gateway names a grant the call did not send: `boot_failed`, and no name in the answer.
+    st.lock().unwrap().reject_as = Some("other.cap".into());
+    let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&create("v-other", r#"{"git.push":{}}"#)), &[]);
+    let e = error(&body);
+    assert_eq!((status, e["code"].as_str().unwrap()), (502, "boot_failed"), "{}", String::from_utf8_lossy(&body));
+    assert_eq!(e.as_object().unwrap().len(), 2, "{e}");
+    assert!(!dir.path().join("state/vms/v-other").exists());
+    assert_eq!(rt.slots_free(), 2);
+
+    // 3. A word that is not one of the gateway's closed ones: the same.
+    st.lock().unwrap().reject_as = None;
+    st.lock().unwrap().reject_word = Some("Sec-ret".into());
+    let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&create("v-word", r#"{"git.push":{}}"#)), &[]);
+    let e = error(&body);
+    assert_eq!((status, e["code"].as_str().unwrap()), (502, "boot_failed"), "{}", String::from_utf8_lossy(&body));
+    assert_eq!(e.as_object().unwrap().len(), 2, "{e}");
+    st.lock().unwrap().reject_word = None;
+
+    // 4. A start: a guest made without the refused grant, stopped, then started with it.
+    st.lock().unwrap().reject_cap = Some("web.fetch".into());
+    assert_eq!(http(&sock, "POST", "/v1/vms", Some(&create("v-start", r#"{"git.push":{}}"#)), &[]).0, 201);
+    assert_eq!(http(&sock, "POST", "/v1/vms/v-start/stop", None, &[]).0, 200);
+    assert_eq!(rt.slots_free(), 2);
+    let start = format!(r#"{{"vcpus":1,"mem_mib":256,"deadline_ms":{dl},"cap_enabled":true,{principal},"grants":{{"git.push":{{}},"web.fetch":{{}}}}}}"#);
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-start/start", Some(&start), &[]);
+    let e = error(&body);
+    assert_eq!((status, e["code"].as_str().unwrap()), (400, "grant_refused"), "{}", String::from_utf8_lossy(&body));
+    assert_eq!((e["grant"].as_str().unwrap(), e["word"].as_str().unwrap()), ("web.fetch", "unknown_capability"), "{e}");
+    assert!(rt.get("v-start").unwrap().state() == hostside_runner::meta::State::Stopped, "the guest stays stopped");
+    assert_eq!(rt.slots_free(), 2, "its slot is given back");
+    assert_eq!(fake.state.boots.lock().unwrap().len(), 1, "no second boot");
+    // Its disk is kept, and a start without the refused grant boots.
+    let start = format!(r#"{{"vcpus":1,"mem_mib":256,"deadline_ms":{dl},"cap_enabled":true,{principal},"grants":{{"git.push":{{}}}}}}"#);
+    assert_eq!(http(&sock, "POST", "/v1/vms/v-start/start", Some(&start), &[]).0, 200);
+    assert_eq!(http(&sock, "POST", "/v1/vms/v-start/stop", None, &[]).0, 200);
 
     server.abort();
     drop(rt);
@@ -1924,12 +2015,17 @@ fn empty_grants_fast_path_works_without_cap_config() {
         }
     });
 
-    // cap_enabled = true fails cleanly when runner has no cap_* configured.
+    // cap_enabled = true fails cleanly when runner has no cap_* configured: `no_capabilities`, its own code.
     let bad = format!(
-        r#"{{"id":"v-nocap","vcpus":1,"mem_mib":256,"disk":{{"new_mib":32}},"deadline_ms":{},"cap_enabled":true,"principal":{{"agent":"a","sandbox":"s","session":"1"}}}}"#,
+        r#"{{"id":"v-nocap","vcpus":1,"mem_mib":256,"disk":{{"new_mib":32}},"deadline_ms":{},"cap_enabled":true,"principal":{{"agent":"a","sandbox":"s","session":"1"}},"grants":{{"git.push":{{}}}}}}"#,
         now_ms() + 60_000
     );
-    assert_eq!(http(&sock, "POST", "/v1/vms", Some(&bad), &[]).0, 400);
+    let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&bad), &[]);
+    let error = &json(&body)["error"];
+    assert_eq!((status, error["code"].as_str().unwrap()), (400, "no_capabilities"), "{}", String::from_utf8_lossy(&body));
+    assert!(error.get("grant").is_none() && error.get("word").is_none(), "nothing of the grants is the answer: {error}");
+    assert_eq!(error["message"].as_str().unwrap(), "capabilities are not configured on this runner");
+    assert!(!dir.path().join("state/vms/v-nocap").exists());
 
     // cap_enabled = false succeeds without cap_* configured.
     let ok = format!(
@@ -1938,6 +2034,17 @@ fn empty_grants_fast_path_works_without_cap_config() {
     );
     assert_eq!(http(&sock, "POST", "/v1/vms", Some(&ok), &[]).0, 201);
     assert_eq!(http(&sock, "POST", "/v1/vms/v-ok/stop", None, &[]).0, 200);
+
+    // The same of a `start`: the guest stays stopped, and nothing of the grants is the answer.
+    let start = format!(
+        r#"{{"vcpus":1,"mem_mib":256,"deadline_ms":{},"cap_enabled":true,"principal":{{"agent":"a","sandbox":"s","session":"2"}},"grants":{{"git.push":{{}}}}}}"#,
+        now_ms() + 60_000
+    );
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-ok/start", Some(&start), &[]);
+    let error = &json(&body)["error"];
+    assert_eq!((status, error["code"].as_str().unwrap()), (400, "no_capabilities"), "{}", String::from_utf8_lossy(&body));
+    assert!(error.get("grant").is_none() && error.get("word").is_none(), "{error}");
+    assert!(rt.get("v-ok").unwrap().state() == hostside_runner::meta::State::Stopped);
     server.abort();
 }
 

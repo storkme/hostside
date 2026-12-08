@@ -11,7 +11,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use crate::cap::{CapRegistry, Principal};
+use crate::cap::{CapRegistry, Principal, SetError};
 use crate::cgroup::Cgroups;
 use crate::config::{Config, Slot};
 use crate::error::ApiError;
@@ -549,7 +549,7 @@ impl Runtime {
             return Ok((None, serde_json::Value::Null));
         }
         if self.cfg.cap_front.is_none() || self.cap_registry.is_none() {
-            return Err(ApiError::bad_request("capabilities are not configured on this runner"));
+            return Err(ApiError::no_capabilities());
         }
         let Some(p) = principal else {
             return Err(ApiError::bad_request("cap_enabled requires principal"));
@@ -627,6 +627,18 @@ impl Runtime {
         guest.persist();
         tokio::spawn(guest_task(self.clone(), guest.clone(), live, deadline_rx, done_rx));
         Ok(())
+    }
+
+    /// A registration's failure as the call's answer. A grant the gateway
+    /// refused is `grant_refused` with the grant and the word, only when the
+    /// grant is one of the `grants` this call sent (a name the gateway gives
+    /// that is not among them is not the caller's to be told of). Everything
+    /// else is `boot_failed`, its cause in the log alone.
+    fn registration_failed(e: SetError, grants: &serde_json::Value) -> ApiError {
+        match e {
+            SetError::Grant { grant, word } if grants.get(&grant).is_some() => ApiError::grant_refused(grant, word),
+            _ => ApiError::boot_failed("capability registration failed"),
+        }
     }
 
     pub async fn create(self: &Arc<Self>, req: CreateReq) -> Result<GuestView, ApiError> {
@@ -754,10 +766,12 @@ impl Runtime {
                 .set(slot.n, cap_uid, principal.clone().unwrap(), grants.clone())
                 .await
             {
-                // The cause stays in the log; the client's answer is the same.
+                // The cause stays in the log. The client's answer is the same,
+                // but for a grant of this call's own `grants` that the gateway
+                // refused: that grant and the gateway's word are the answer.
                 tracing::error!(id = %req.id, slot = slot.n, error = %e, "capability registration failed");
                 undo(self, Some(slot), true);
-                return Err(ApiError::boot_failed("capability registration failed"));
+                return Err(Self::registration_failed(e, &grants));
             }
         }
         let booted = self
@@ -843,7 +857,9 @@ impl Runtime {
                 .set(slot.n, cap_uid, principal.clone().unwrap(), grants.clone())
                 .await
             {
-                // The cause stays in the log; the client's answer is the same.
+                // The cause stays in the log. The client's answer is the same,
+                // but for a grant of this call's own `grants` that the gateway
+                // refused: that grant and the gateway's word are the answer.
                 tracing::error!(id, slot = slot.n, error = %e, "capability registration failed");
                 guest.update(|m| {
                     m.state = State::Stopped;
@@ -851,7 +867,7 @@ impl Runtime {
                 });
                 guest.persist();
                 self.free_slot(slot.n, id);
-                return Err(ApiError::boot_failed("capability registration failed"));
+                return Err(Self::registration_failed(e, &grants));
             }
         }
         let booted = self
@@ -1796,5 +1812,47 @@ mod tests {
         assert_eq!(on_disk.last_cpu_usec, Some(1600), "the last rename is of the latest record");
         let names: Vec<String> = std::fs::read_dir(dir.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         assert_eq!(names, vec!["meta.json".to_string()], "no temporary file is left");
+    }
+
+    /// A registration the gateway refused for one grant is `grant_refused` with
+    /// the grant and the word only when the grant is one the call sent; any
+    /// other failure is `boot_failed`, with nothing of the gateway's in it.
+    #[test]
+    fn a_refused_grant_is_answered_with_its_name_only_when_the_call_sent_it() {
+        let sent = serde_json::json!({"git.push": {}, "web.fetch": {}});
+        let e = Runtime::registration_failed(SetError::Grant { grant: "git.push".into(), word: "unknown_capability" }, &sent);
+        assert_eq!((e.status, e.code), (axum::http::StatusCode::BAD_REQUEST, "grant_refused"));
+        assert_eq!(e.grant.as_ref().map(|g| (g.grant.as_str(), g.word)), Some(("git.push", "unknown_capability")));
+        for other in [
+            SetError::Grant { grant: "not.sent".into(), word: "unknown_capability" },
+            SetError::Other("register.sock connect /run/x: no such file".into()),
+            SetError::Other("the gateway refused the registration: principal".into()),
+            SetError::Other("the gateway refused the registration: refused".into()),
+        ] {
+            let e = Runtime::registration_failed(other.clone(), &sent);
+            assert_eq!((e.status, e.code, e.grant.is_none()), (axum::http::StatusCode::BAD_GATEWAY, "boot_failed", true), "{other:?}");
+            assert_eq!(e.message, "capability registration failed", "{other:?}");
+        }
+        // An empty `grants` names nothing: the gateway's name is never the caller's.
+        let e = Runtime::registration_failed(SetError::Grant { grant: "git.push".into(), word: "bad_scope" }, &serde_json::json!({}));
+        assert_eq!((e.code, e.grant.is_none()), ("boot_failed", true));
+    }
+
+    /// `cap_enabled` on a runner with no capability setup is `no_capabilities`
+    /// (400), not `bad_request`: the broker does not take it for its own fault.
+    #[test]
+    fn cap_enabled_without_a_capability_setup_is_no_capabilities() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Arc::new(Config::for_tests(dir.path().to_path_buf(), dir.path().join("api.sock"), Default::default()));
+        let rt = Runtime::new(cfg, Arc::new(crate::launcher::FakeLauncher::new()), None);
+        let principal = Principal { agent: "a".into(), sandbox: "s".into(), session: "1".into() };
+        let e = rt.resolve_cap_opts(true, Some(principal), serde_json::json!({})).unwrap_err();
+        assert_eq!((e.status, e.code, e.grant.is_none()), (axum::http::StatusCode::BAD_REQUEST, "no_capabilities", true));
+        assert_eq!(e.message, "capabilities are not configured on this runner");
+        // The checks before it are as before.
+        let e = rt.resolve_cap_opts(false, None, serde_json::json!({"git.push": {}})).unwrap_err();
+        assert_eq!((e.status, e.code), (axum::http::StatusCode::BAD_REQUEST, "bad_request"));
+        // Without `cap_enabled` there is nothing to configure.
+        assert_eq!(rt.resolve_cap_opts(false, None, serde_json::Value::Null).unwrap(), (None, serde_json::Value::Null));
     }
 }

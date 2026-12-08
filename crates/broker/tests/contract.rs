@@ -182,20 +182,21 @@ fn repo() -> PathBuf {
 
 /// The agents' real profiles and deploy/config.toml's caps, so the fixtures
 /// show what clients will meet rather than the tight test config.
+fn real_config(s: String) -> String {
+    let s = s
+        .replace("stream_byte_cap = 4096", "stream_byte_cap = 16777216")
+        .replace("upload_max_bytes = 65536", "upload_max_bytes = 33554432")
+        .replace("[budgets.assistant]\nmax_running = 3", "[budgets.assistant]")
+        .replace(
+            "timeout_max_ms = 600000\nextend_max_ms = 60000",
+            "timeout_max_ms = 1800000\nextend_max_ms = 600000",
+        );
+    let real = |l: &&str| !l.starts_with("profiles.docs") && !l.starts_with("profiles.open");
+    s.lines().filter(real).collect::<Vec<_>>().join("\n")
+}
+
 async fn real_broker() -> H {
-    start_with(|s| {
-        let s = s
-            .replace("stream_byte_cap = 4096", "stream_byte_cap = 16777216")
-            .replace("upload_max_bytes = 65536", "upload_max_bytes = 33554432")
-            .replace("[budgets.assistant]\nmax_running = 3", "[budgets.assistant]")
-            .replace(
-                "timeout_max_ms = 600000\nextend_max_ms = 60000",
-                "timeout_max_ms = 1800000\nextend_max_ms = 600000",
-            );
-        let real = |l: &&str| !l.starts_with("profiles.docs") && !l.starts_with("profiles.open");
-        s.lines().filter(real).collect::<Vec<_>>().join("\n")
-    })
-    .await
+    start_with(real_config).await
 }
 
 fn sb(name: &str, rest: &str) -> String {
@@ -659,4 +660,67 @@ async fn bot_refusals() {
     rec2.step(me, post("/v1/sandboxes", json!({}))).await;
     rec.steps.extend(rec2.steps);
     rec.finish("bot-refusals");
+}
+
+/// A create whose grant the host refused (HS-9): the agent's own grant and
+/// the gateway's closed word come back as `broker_grant_refused`, never a
+/// name the create did not ask for. A create that names no grant is made with
+/// capabilities on all the same, and a runner without them fails it as any
+/// other runner failure. The word is a create's alone: a resume refused for a
+/// grant is answered as it was before, `boot_failed`. The agent is `chatbot-a`
+/// with the grants deploy/config.toml has commented out (its runner example
+/// has capabilities off), written here.
+#[tokio::test]
+async fn bot_grant_refused() {
+    let h = start_with(|s| {
+        format!(
+            "{}\n\
+            [agents.chatbot-a.scopes.repo]\n\
+            repos = [\"example-org/example-repo\"]\n\
+            [agents.chatbot-a.grants.\"git.fetch\"]\n\
+            scope = \"repo\"\n\
+            [agents.chatbot-a.grants.\"git.push\"]\n\
+            scope = \"repo\"\n\
+            limits = {{ per_minute = 5 }}\n\
+            [agents.chatbot-a.grants.\"github.pr\"]\n\
+            scope = \"repo\"\n",
+            real_config(s)
+        )
+    })
+    .await;
+    let mut rec = Rec::new(&h);
+    let create = json!({"task": "push", "grants": ["git.push"]});
+    let refused = |code: &str, message: &str, grant: Option<&str>| {
+        let mut error = json!({"code": code, "message": message});
+        if let Some(g) = grant {
+            error["grant"] = json!(g);
+            error["word"] = json!("unknown_capability");
+        }
+        Some(("POST /v1/vms ".to_string(), 400, json!({"error": error})))
+    };
+    // The gateway's menu has no `git.push`: its word comes back with the grant.
+    h.fake.lock().unwrap().fail_on = refused("grant_refused", "capability registration failed: the gateway refused a grant", Some("git.push"));
+    rec.step("chatbot-a", post("/v1/sandboxes", create.clone())).await;
+    // The runner has no capability setup: `unavailable`, with the grant.
+    h.fake.lock().unwrap().fail_on = refused("no_capabilities", "capabilities are not configured on this runner", None);
+    rec.step("chatbot-a", post("/v1/sandboxes", create.clone())).await;
+    // The runner names a grant the create did not ask for: today's 502, nothing of the name.
+    h.fake.lock().unwrap().fail_on = refused("grant_refused", "capability registration failed: the gateway refused a grant", Some("github.pr"));
+    rec.step("chatbot-a", post("/v1/sandboxes", create)).await;
+    // A create that names no grant still has capabilities on (the agent has grants, to add while
+    // it runs): the runner without them fails it, 502 with the runner's code.
+    h.fake.lock().unwrap().fail_on = refused("no_capabilities", "capabilities are not configured on this runner", None);
+    rec.step("chatbot-a", post("/v1/sandboxes", json!({"task": "push", "persistent": true}))).await;
+    // A resume the gateway refuses a grant of: the answer is the runner's of before, `boot_failed`.
+    let r = rec.step("chatbot-a", post("/v1/sandboxes", json!({"task": "push", "grants": ["git.fetch"], "persistent": true}))).await;
+    let name = r.json()["name"].as_str().unwrap().to_string();
+    rec.step("chatbot-a", post(&sb(&name, "/stop"), json!({}))).await;
+    let vm_id = h.vm_id(&name);
+    h.fake.lock().unwrap().fail_on = Some((
+        format!("POST /v1/vms/{vm_id}/start "),
+        400,
+        json!({"error": {"code": "grant_refused", "message": "capability registration failed: the gateway refused a grant", "grant": "git.fetch", "word": "unknown_capability"}}),
+    ));
+    rec.step("chatbot-a", post(&sb(&name, "/resume"), json!({}))).await;
+    rec.finish("bot-grant-refused");
 }

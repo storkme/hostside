@@ -11,7 +11,9 @@
 //! restart, registering slots (`set`) before `hostside-gateway-front` starts, bumping
 //! `generation` on live `PUT /v1/vms/{id}/grants`, and clearing slots (`clear`)
 //! unconditionally in `end()` (returning per-capability `{granted, refused}`
-//! counters for `last_end.usage.caps`).
+//! counters for `last_end.usage.caps`). A `set` the gateway refuses for one
+//! grant comes back as `SetError::Grant`, the grant and its closed word, for
+//! the runtime to answer a create with (`error::ApiError::grant_refused`).
 
 use std::collections::BTreeMap;
 use std::ffi::CString;
@@ -452,7 +454,7 @@ enum RegCmd {
         uid: u32,
         principal: Principal,
         grants: serde_json::Value,
-        reply: oneshot::Sender<Result<u64, String>>,
+        reply: oneshot::Sender<Result<u64, SetError>>,
     },
     Clear {
         slot: u16,
@@ -499,23 +501,25 @@ impl CapRegistry {
     }
 
     /// Registers or updates active grants for `slot`, bumping `generation`.
+    /// A grant the gateway refused comes back as [`SetError::Grant`], named
+    /// with its closed word; anything else is [`SetError::Other`].
     pub async fn set(
         &self,
         slot: u16,
         uid: u32,
         principal: Principal,
         grants: serde_json::Value,
-    ) -> Result<u64, String> {
+    ) -> Result<u64, SetError> {
         if !principal.is_valid() {
-            return Err("invalid principal".to_string());
+            return Err(SetError::Other("invalid principal".to_string()));
         }
         self.ensure_started();
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(RegCmd::Set { slot, uid, principal, grants, reply: tx })
             .await
-            .map_err(|_| "capability registry stopped".to_string())?;
-        rx.await.map_err(|_| "capability registry dropped reply".to_string())?
+            .map_err(|_| SetError::Other("capability registry stopped".to_string()))?;
+        rx.await.map_err(|_| SetError::Other("capability registry dropped reply".to_string()))?
     }
 
     /// Unconditionally clears `slot` from the active set and notifies the capability service,
@@ -591,15 +595,15 @@ async fn connect_and_sync(
     path: &PathBuf,
     service_uid: Option<u32>,
     active: &BTreeMap<u16, SlotReg>,
-) -> Result<RegConn, String> {
+) -> Result<RegConn, SetError> {
     let mut conn = RegConn::connect(path, service_uid)
         .await
-        .map_err(|e| format!("register.sock connect {}: {e}", path.display()))?;
+        .map_err(|e| SetError::Other(format!("register.sock connect {}: {e}", path.display())))?;
     let slots: Vec<&SlotReg> = active.values().collect();
     let reply = conn
         .roundtrip(&serde_json::json!({ "op": "sync", "slots": slots }))
         .await
-        .map_err(|e| format!("register.sock sync: {e}"))?;
+        .map_err(|e| SetError::Other(format!("register.sock sync: {e}")))?;
     check_ok(&reply)?;
     Ok(conn)
 }
@@ -618,14 +622,71 @@ fn refusal_word(reason: &str) -> &str {
     }
 }
 
-fn check_ok(reply: &serde_json::Value) -> Result<(), String> {
+/// The gateway's closed words for a refused grant (`GrantError`, in
+/// crates/cap-gateway/src/config.rs): what its `set` answer ends with. The
+/// runner has no dependency on the gateway: a copy, pointed at its source.
+pub const GRANT_WORDS: &[&str] = &[
+    "unknown_capability",
+    "bad_grant",
+    "bad_scope",
+    "scope_too_large",
+    "bad_limits",
+    "over_ceiling",
+];
+
+fn grant_word(w: &str) -> Option<&'static str> {
+    GRANT_WORDS.iter().copied().find(|x| *x == w)
+}
+
+/// Why a `set` failed. The gateway's refusal of one named grant is kept
+/// apart: a create that asked for that grant by name is answered with it.
+/// Everything else is said in the host's words alone, and stays in the log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SetError {
+    /// The gateway refused `grant` with `word`, one of [`GRANT_WORDS`].
+    Grant { grant: String, word: &'static str },
+    /// Anything else: the socket, a timeout, a reply that does not read, a refusal of another kind.
+    Other(String),
+}
+
+impl std::fmt::Display for SetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            // The word alone, as the gateway logs it: no name with it.
+            SetError::Grant { word, .. } => write!(f, "the gateway refused the registration: {word}"),
+            SetError::Other(s) => f.write_str(s),
+        }
+    }
+}
+
+/// A grant's name as the broker's config allows one (`^[a-z0-9][a-z0-9._-]{0,63}$`):
+/// what the gateway's answer may name for the runner to pass the name on.
+fn grant_name_ok(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes().enumerate().all(|(i, b)| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || (i > 0 && b"._-".contains(&b))
+        })
+}
+
+fn check_ok(reply: &serde_json::Value) -> Result<(), SetError> {
     if reply.get("ok").and_then(|v| v.as_bool()) == Some(true) {
         return Ok(());
     }
     if let Some(err) = reply.get("error").and_then(|v| v.as_str()) {
-        return Err(format!("the gateway refused the registration: {}", refusal_word(err)));
+        // A refused grant: the gateway names it and ends with its closed word
+        // (`table.rs`: `grant <name>: <word>`). Kept apart when both are
+        // plain; anything else is the word alone, as before.
+        if let Some((name, word)) = err.strip_prefix("grant ").and_then(|rest| rest.split_once(": ")) {
+            if grant_name_ok(name) {
+                if let Some(word) = grant_word(word) {
+                    return Err(SetError::Grant { grant: name.to_string(), word });
+                }
+            }
+        }
+        return Err(SetError::Other(format!("the gateway refused the registration: {}", refusal_word(err))));
     }
-    Err("register.sock unexpected reply".to_string())
+    Err(SetError::Other("register.sock unexpected reply".to_string()))
 }
 
 async fn run_registry(
@@ -728,7 +789,7 @@ async fn handle_set(
     uid: u32,
     principal: Principal,
     grants: serde_json::Value,
-) -> Result<u64, String> {
+) -> Result<u64, SetError> {
     if conn.is_none() {
         match connect_and_sync(register_sock, service_uid, active).await {
             Ok(c) => *conn = Some(c),
@@ -759,17 +820,17 @@ async fn handle_set(
             *conn = None;
             if first_err.kind() == io::ErrorKind::TimedOut {
                 // F-10: keep per-op deadline bounded on a slow reply instead of retrying.
-                return Err(format!("register.sock set: {first_err}"));
+                return Err(SetError::Other(format!("register.sock set: {first_err}")));
             }
             // Connection dropped just before/during write (e.g. capability service restart):
             // reconnect, sync remaining active slots, and retry once.
             let mut fresh = connect_and_sync(register_sock, service_uid, active)
                 .await
-                .map_err(|e| format!("register.sock write: {first_err}; reconnect: {e}"))?;
+                .map_err(|e| SetError::Other(format!("register.sock write: {first_err}; reconnect: {e}")))?;
             let r = fresh
                 .roundtrip(&msg)
                 .await
-                .map_err(|e| format!("register.sock set: {e}"))?;
+                .map_err(|e| SetError::Other(format!("register.sock set: {e}")))?;
             *conn = Some(fresh);
             r
         }
@@ -885,7 +946,8 @@ mod tests {
                                     }
                                     "set" => {
                                         if s.reject_unknown && v["grants"].get("bogus.cap").is_some() {
-                                            serde_json::json!({ "error": "unknown capability: bogus.cap" })
+                                            // As the gateway words it (cap-gateway/src/table.rs).
+                                            serde_json::json!({ "error": "grant bogus.cap: unknown_capability" })
                                         } else {
                                             let slot = v["slot"].as_u64().unwrap() as u16;
                                             s.slots.insert(slot, v);
@@ -938,8 +1000,9 @@ mod tests {
             .set(0, 920000, principal.clone(), serde_json::json!({"bogus.cap": {}}))
             .await
             .unwrap_err();
-        // Only the reason's last word reaches the runner's side, and "bogus.cap" is not a plain word.
-        assert_eq!(err, "the gateway refused the registration: refused");
+        // The refused grant and the gateway's closed word come back apart; the log has the word alone.
+        assert_eq!(err, SetError::Grant { grant: "bogus.cap".into(), word: "unknown_capability" });
+        assert_eq!(err.to_string(), "the gateway refused the registration: unknown_capability");
         assert!(state.lock().unwrap().slots[&0]["grants"].get("git.push").is_some());
 
         // Simulate capability service restart: kill server 1, wipe server state, start server 2.
@@ -1117,6 +1180,7 @@ mod tests {
             .set(0, 920000, principal, serde_json::json!({}))
             .await
             .unwrap_err();
+        let err = err.to_string();
         assert!(err.contains("timed out"), "{err}");
 
         // Wait for the registry's reconnect + sync; slot 0 must NOT be restored with wider grants.
@@ -1249,27 +1313,43 @@ mod tests {
         };
         // Nothing listens.
         let reg = CapRegistry::new(sock.clone(), None);
-        let e = reg.set(0, 920000, principal.clone(), serde_json::json!({})).await.unwrap_err();
+        let e = reg.set(0, 920000, principal.clone(), serde_json::json!({})).await.unwrap_err().to_string();
         assert!(e.contains("register.sock connect"), "{e}");
         assert!(e.contains(&sock.display().to_string()), "{e}");
         // Something listens, but not as the uid expected.
         let _listener = UnixListener::bind(&sock).unwrap();
         let me = unsafe { libc::geteuid() };
         let reg = CapRegistry::new(sock.clone(), Some(me + 1));
-        let e = reg.set(0, 920000, principal, serde_json::json!({})).await.unwrap_err();
+        let e = reg.set(0, 920000, principal, serde_json::json!({})).await.unwrap_err().to_string();
         assert!(e.contains(&format!("peer uid {me} does not match expected {}", me + 1)), "{e}");
     }
 
+    /// The gateway's refusal of one grant is kept apart (its name and its
+    /// closed word); any other answer is its last word alone, as before, and
+    /// a name that is not a grant's own shape is not passed on either.
     #[test]
-    fn a_gateway_refusal_is_its_last_word_alone() {
-        let word = |e: &str| check_ok(&serde_json::json!({ "ok": false, "error": e })).unwrap_err();
-        assert_eq!(
-            word("grant \"x y\": unknown_capability"),
-            "the gateway refused the registration: unknown_capability"
-        );
-        for odd in ["unknown capability: bogus.cap", "grant x: Sec-ret", "", &"a".repeat(41)] {
-            assert_eq!(word(odd), "the gateway refused the registration: refused", "{odd:?}");
+    fn a_gateway_refusal_is_its_last_word_alone_but_a_grants_is_kept_apart() {
+        let refused = |e: &str| check_ok(&serde_json::json!({ "ok": false, "error": e })).unwrap_err();
+        let last_word = |e: &str| refused(e).to_string();
+        for w in GRANT_WORDS {
+            let e = refused(&format!("grant git.push: {w}"));
+            assert_eq!(e, SetError::Grant { grant: "git.push".into(), word: w }, "{w}");
+            assert_eq!(e.to_string(), format!("the gateway refused the registration: {w}"), "the word alone");
         }
-        assert_eq!(check_ok(&serde_json::json!({})).unwrap_err(), "register.sock unexpected reply");
+        // A name that is not a grant's shape, or no name: the last word alone, as before.
+        assert_eq!(last_word("grant \"x y\": unknown_capability"), "the gateway refused the registration: unknown_capability");
+        assert_eq!(last_word("grant : unknown_capability"), "the gateway refused the registration: unknown_capability");
+        assert_eq!(last_word("grant BadCap: unknown_capability"), "the gateway refused the registration: unknown_capability");
+        // A word that is plain but not one of the closed ones.
+        assert_eq!(last_word("grant x: not_a_word"), "the gateway refused the registration: not_a_word");
+        assert!(matches!(refused("grant x: not_a_word"), SetError::Other(_)));
+        for odd in ["unknown capability: bogus.cap", "grant x: Sec-ret", "", &"a".repeat(41)] {
+            assert_eq!(last_word(odd), "the gateway refused the registration: refused", "{odd:?}");
+        }
+        // The gateway's other refusals (a stale connection, the principal, the uid) are its words alone.
+        assert!(matches!(refused("stale connection"), SetError::Other(_)));
+        assert!(matches!(refused("principal"), SetError::Other(_)));
+        assert!(matches!(refused("uid: another slot's"), SetError::Other(_)));
+        assert_eq!(check_ok(&serde_json::json!({})).unwrap_err().to_string(), "register.sock unexpected reply");
     }
 }

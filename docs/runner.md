@@ -387,7 +387,10 @@ The runner's persistent registration client uses `register.sock`. It checks
 the peer uid, synchronises active slots on connect and reconnect, and sends
 `set` before the front starts. Each update carries a generation. It sends
 `clear` before halt and again before the slot is freed. A failed `set` is a
-failed start; a failed `clear` drops the registration connection and retries
+failed start (`grant_refused` when the gateway's answer names a grant of the
+call's own `grants` and ends in one of its closed words, `boot_failed`
+otherwise; a change of grants is `internal` as before); a failed `clear`
+drops the registration connection and retries
 the clear before freeing the slot. A reconnect synchronises active slots.
 An unacknowledged `clear` does not hold the slot: a slot's uid is of use only
 to a front the runner started, and it starts one only after a `set` the
@@ -849,7 +852,17 @@ Errors are `{"error":{"code","message"}}`, with a closed `code`:
 guest is in the wrong state), `too_long` (400: a deadline further than
 `max_lifetime_secs` after the session's start), `limit` (429: no slot, no
 memory budget, over a limit, or the state filesystem below its reserve),
-`boot_failed` (502), `internal` (500);
+`boot_failed` (502), `internal` (500),
+and two about grants, since HS-9: `no_capabilities` (400: `cap_enabled` was
+asked of a runner with no capability setup, its `cap_*` keys missing) and
+`grant_refused` (400: the gateway refused one grant of the call's own
+`grants`), whose body adds `"grant"` (that grant's name, as the call sent
+it) and `"word"` (the gateway's closed reason: `unknown_capability`,
+`bad_grant`, `bad_scope`, `scope_too_large`, `bad_limits`, `over_ceiling`).
+The runner passes a name on only when it is one of the `grants` it sent and
+the word one of these; any other refusal of a registration is `boot_failed`,
+its cause in the log alone, and the gateway's own sentence is never passed
+on. The runner's log keeps the word alone, as the gateway logs it;
 a path that is not the API's, or a method it does not take there, is
 `not_found`.
 
@@ -871,10 +884,10 @@ The entries are passed to the proxy as they are. `"any_name": true` stands for
 | call | body | does | answers |
 |---|---|---|---|
 | `GET /v1/health` | | | `{"version","running","slots_free","mem_budget_mib","mem_budget_free_mib","state_free_bytes","disks_bytes","mem_available_bytes","kvm"}`: `running` counts the guests not stopped; `mem_budget_free_mib` is `mem_budget_mib` less what the guests holding a slot take; `mem_available_bytes` is the lesser of the host's `MemAvailable` and the service cgroup's `memory.max` less `memory.current`; `kvm` is true when `/dev/kvm` is a character device (no sandbox starts without it) |
-| `POST /v1/vms` | `{"id","vcpus","mem_mib","disk":{"new_mib":n} or {"copy_of":"<id>"},"names":[…],"any_name":false,"deadline_ms"}`, and optionally `"principal":{"agent","sandbox","session"}`, `"grants":{…}`, `"cap_enabled":false`, `"daemon_entrypoint":"/opt/bundle/…"`, `"bundle":"<name>"` | claims the id under the map's lock (of two creates of one id, one is `exists` and takes nothing), reserves the disk's bytes (so two creates at once cannot both pass `disks_max_bytes`; released on every failure) and takes a slot; makes the disk (sparse and blank, or a copy of a **stopped** guest's with `cp --reflink=auto --sparse=always`, **holding the source's turn** for the copy, 600 s at most, `cp` killed at the limit); with `cap_enabled`, registers the slot's principal and grants (`set`) and starts the capability front before the boot (a registration the service refuses is `boot_failed`); boots, waits for `ready` | a deadline further than `max_lifetime_secs` from now is `too_long`, with nothing made; 201, the guest; on any failure everything made is removed, jail and cgroups too (`boot_failed`, 502), unless its process survives SIGKILL: then nothing of it is removed, its record (`starting`, its slot) kept for a restart, its slot taken, and a create of its id is `conflict` until a restart finds the process gone |
+| `POST /v1/vms` | `{"id","vcpus","mem_mib","disk":{"new_mib":n} or {"copy_of":"<id>"},"names":[…],"any_name":false,"deadline_ms"}`, and optionally `"principal":{"agent","sandbox","session"}`, `"grants":{…}`, `"cap_enabled":false`, `"daemon_entrypoint":"/opt/bundle/…"`, `"bundle":"<name>"` | claims the id under the map's lock (of two creates of one id, one is `exists` and takes nothing), reserves the disk's bytes (so two creates at once cannot both pass `disks_max_bytes`; released on every failure) and takes a slot; makes the disk (sparse and blank, or a copy of a **stopped** guest's with `cp --reflink=auto --sparse=always`, **holding the source's turn** for the copy, 600 s at most, `cp` killed at the limit); with `cap_enabled`, registers the slot's principal and grants (`set`) and starts the capability front before the boot (a grant the service refuses is `grant_refused`; any other refused registration is `boot_failed`); boots, waits for `ready` | a deadline further than `max_lifetime_secs` from now is `too_long`, with nothing made; 201, the guest; on any failure everything made is removed, jail and cgroups too (`boot_failed`, 502), unless its process survives SIGKILL: then nothing of it is removed, its record (`starting`, its slot) kept for a restart, its slot taken, and a create of its id is `conflict` until a restart finds the process gone |
 | `GET /v1/vms` | | | `{"vms":[guest…]}` |
 | `GET /v1/vms/{id}` | | | the guest |
-| `POST /v1/vms/{id}/start` | `{"vcpus","mem_mib","names","any_name","deadline_ms","principal","grants","cap_enabled","daemon_entrypoint","bundle"}` | boots a stopped guest on its disk, a session of its own (the record's `session_start_ms` is now, however old the create), and registers capability fields when enabled | the guest; a failed boot is `boot_failed` and the guest stays stopped, its disk kept; a deadline further than `max_lifetime_secs` from now is `too_long` |
+| `POST /v1/vms/{id}/start` | `{"vcpus","mem_mib","names","any_name","deadline_ms","principal","grants","cap_enabled","daemon_entrypoint","bundle"}` | boots a stopped guest on its disk, a session of its own (the record's `session_start_ms` is now, however old the create), and registers capability fields when enabled (a grant the service refuses is `grant_refused`) | the guest; a failed boot is `boot_failed` and the guest stays stopped, its disk kept; a deadline further than `max_lifetime_secs` from now is `too_long` |
 | `POST /v1/vms/{id}/stop` | | ends it (*Ending a guest*); keeps the disk. A guest left `stopping` by an end that stopped half-way is taken up and ended | the guest, with `last_end`; `conflict` for a guest that is stopped or `starting` |
 | `POST /v1/vms/{id}/disk` | `{"new_mib"}` | step 3: grows a **stopped** guest's disk (a sparse truncate of `work.ext4`, the record's `disk_size_bytes` with it); within `disk_mib_max`, the growth within `disks_max_bytes`; the agent grows the filesystem at its next boot | the guest; a shrink is `bad_request`, a running guest `conflict`, the same size no change |
 | `POST /v1/vms/{id}/deadline` | `{"deadline_ms"}` | moves the deadline of a running guest (its task re-arms); on a stopped guest it is kept in the record, and a `start` sends its own; further than `max_lifetime_secs` after the session's start is `too_long` | the guest |

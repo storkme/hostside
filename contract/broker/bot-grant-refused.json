@@ -1,0 +1,217 @@
+[
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "body_json": {
+        "grants": [
+          "git.push"
+        ],
+        "task": "push"
+      },
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "code": "broker_grant_refused",
+          "grant": "git.push",
+          "message": "the grant \"git.push\" was refused: unknown_capability (not on this host's menu)",
+          "word": "unknown_capability"
+        }
+      },
+      "content_type": "application/json",
+      "status": 409
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "body_json": {
+        "grants": [
+          "git.push"
+        ],
+        "task": "push"
+      },
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "code": "broker_grant_refused",
+          "grant": "git.push",
+          "message": "the grant \"git.push\" was refused: unavailable (this host's runner offers no capabilities; an operator's fix)",
+          "word": "unavailable"
+        }
+      },
+      "content_type": "application/json",
+      "status": 409
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "body_json": {
+        "grants": [
+          "git.push"
+        ],
+        "task": "push"
+      },
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "code": "broker_upstream",
+          "message": "the runner failed a create (400, grant_refused)",
+          "upstream_code": "grant_refused",
+          "upstream_status": 400
+        }
+      },
+      "content_type": "application/json",
+      "status": 502
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "body_json": {
+        "persistent": true,
+        "task": "push"
+      },
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "code": "broker_upstream",
+          "message": "the runner failed a create (400, no_capabilities)",
+          "upstream_code": "no_capabilities",
+          "upstream_status": 400
+        }
+      },
+      "content_type": "application/json",
+      "status": 502
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "body_json": {
+        "grants": [
+          "git.fetch"
+        ],
+        "persistent": true,
+        "task": "push"
+      },
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "created_at": "2026-11-08T12:00:00Z",
+        "cwd": "/work/sandbox",
+        "disk_mb": 2048,
+        "disk_mib": 2048,
+        "disk_used_bytes": 183500800,
+        "expires_at": "2026-11-08T12:00:00Z",
+        "grants": [
+          "git.fetch"
+        ],
+        "last_used_at": "2026-11-08T12:00:00Z",
+        "mem_available_bytes": 812851200,
+        "mem_mb": 512,
+        "mem_mib": 512,
+        "name": "sw-chatbot-a-5",
+        "persistent": true,
+        "profile": "deny-all",
+        "snapshot": null,
+        "status": "running",
+        "task": "push",
+        "vcpus": 1,
+        "work_free_bytes": 1963982848
+      },
+      "content_type": "application/json",
+      "status": 201
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "body_json": {},
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes/sw-chatbot-a-5/stop",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "created_at": "2026-11-08T12:00:00Z",
+        "cwd": "/work/sandbox",
+        "disk_mb": 2048,
+        "disk_mib": 2048,
+        "disk_used_bytes": 183500800,
+        "expires_at": null,
+        "grants": [
+          "git.fetch"
+        ],
+        "last_used_at": "2026-11-08T12:00:00Z",
+        "mem_mb": 512,
+        "mem_mib": 512,
+        "name": "sw-chatbot-a-5",
+        "persistent": true,
+        "profile": "deny-all",
+        "snapshot": {
+          "expires_at": "2026-11-08T12:00:00Z",
+          "size_bytes": 183500800
+        },
+        "status": "stopped",
+        "task": "push",
+        "usage": {
+          "active_cpu_ms": 1433,
+          "duration_ms": 7498,
+          "egress_bytes": 7555,
+          "ingress_bytes": 12360
+        },
+        "vcpus": 1
+      },
+      "content_type": "application/json",
+      "status": 200
+    }
+  },
+  {
+    "request": {
+      "agent": "chatbot-a",
+      "body_json": {},
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes/sw-chatbot-a-5/resume",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "code": "broker_upstream",
+          "message": "the runner failed a resume (502, boot_failed)",
+          "upstream_code": "boot_failed",
+          "upstream_status": 502
+        }
+      },
+      "content_type": "application/json",
+      "status": 502
+    }
+  }
+]

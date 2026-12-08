@@ -289,6 +289,21 @@ mod tests {
         assert_eq!(e.to_string(), "the broker answered HTTP 502: Bad Gateway");
     }
 
+    /// A refused grant names the grant and the gateway's word (HS-9): the extra
+    /// fields, as any other refusal's.
+    #[test]
+    fn a_refused_grant_prints_its_grant_and_word() {
+        let body = Bytes::from_static(
+            br#"{"error":{"code":"broker_grant_refused","message":"the grant \"git.push\" was refused: unknown_capability (not on this host's menu)","grant":"git.push","word":"unknown_capability"}}"#,
+        );
+        let e = refusal(409, body);
+        assert_eq!(e.code(), Some("broker_grant_refused"));
+        assert_eq!(
+            e.to_string(),
+            "broker_grant_refused: the grant \"git.push\" was refused: unknown_capability (not on this host's menu) (grant: git.push, word: unknown_capability) [HTTP 409]"
+        );
+    }
+
     #[test]
     fn paths_are_encoded() {
         assert_eq!(pct("/work/a b/c%d", true), "/work/a%20b/c%25d");

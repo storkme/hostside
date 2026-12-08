@@ -29,7 +29,7 @@ use tokio::net::{UnixListener, UnixStream};
 
 use hostside_gateway::config::Config;
 use hostside_gateway::{start, Running};
-use hostside_runner::cap::{CapRegistry, Principal};
+use hostside_runner::cap::{CapRegistry, Principal, SetError};
 
 mod common;
 use common::{call, parse, raw, request, uid, until, Reply};
@@ -253,7 +253,7 @@ impl Rig {
     }
 
     /// Registers this process's uid as slot 3, as the runner would a guest's front.
-    async fn grant(&self, grants: Value) -> Result<u64, String> {
+    async fn grant(&self, grants: Value) -> Result<u64, SetError> {
         self.reg.as_ref().unwrap().set(3, uid(), Rig::principal(), grants).await
     }
 

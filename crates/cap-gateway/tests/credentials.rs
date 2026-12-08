@@ -27,7 +27,7 @@ use tokio::net::UnixStream;
 
 use hostside_gateway::config::Config;
 use hostside_gateway::{start, Running};
-use hostside_runner::cap::{CapRegistry, Principal};
+use hostside_runner::cap::{CapRegistry, Principal, SetError};
 
 mod common;
 use common::hub::{Hub, Mint, NOT_KNOWN_YET};
@@ -361,7 +361,7 @@ impl Rig {
     }
 
     /// Registers this process's uid as slot 3, as the runner would a guest's front.
-    async fn grant(&self, grants: Value) -> Result<u64, String> {
+    async fn grant(&self, grants: Value) -> Result<u64, SetError> {
         let principal = Principal { agent: "agent-a".into(), sandbox: "sw-agent-a-7".into(), session: "s-41".into() };
         self.reg.set(3, uid(), principal, grants).await
     }
@@ -1337,9 +1337,10 @@ async fn a_grants_repositories_are_the_only_ones_a_call_reaches() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_grant_the_menu_does_not_admit_is_refused_when_it_is_registered() {
     let rig = Rig::new().await;
-    let refused = |r: Result<u64, String>, word: &str, what: &str| match r {
+    // The runner's client keeps the gateway's word; its own text is the word alone (HS-9).
+    let refused = |r: Result<u64, SetError>, word: &str, what: &str| match r {
         Ok(_) => panic!("registered: {what}"),
-        Err(e) => assert!(e.contains(word), "{what}: {e}"),
+        Err(e) => assert!(e.to_string().contains(word), "{what}: {e}"),
     };
 
     // The menu's `repos` is a ceiling: a grant is inside it or it is no grant.

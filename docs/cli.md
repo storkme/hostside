@@ -50,7 +50,12 @@ extra fields and the HTTP status:
 
 ```
 hostside: broker_quota: the agent's running cap is reached (cap: running, scope: agent) [HTTP 403]
+hostside: broker_grant_refused: the grant "git.push" was refused: unknown_capability (not on this host's menu) (grant: git.push, word: unknown_capability) [HTTP 409]
 ```
+
+The second is a create whose grant the host's gateway refused: `grant` is
+one the create named, `word` the gateway's reason or `unavailable` (the
+runner has no capability setup), and the message carries a short gloss.
 
 | exit | when |
 |---|---|

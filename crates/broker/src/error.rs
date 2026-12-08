@@ -1,8 +1,9 @@
 //! The broker's refusals: `{"error": {"code": "broker_...", "message": "..."}}`,
-//! with `cap` and `scope` for `broker_quota`, `reason` for a few, and
-//! `upstream_status` and `upstream_code` for `broker_upstream`. The runner's
-//! and the agent's own errors never reach a client: they become the codes of
-//! the table in SPEC.md, *Refusals*.
+//! with `cap` and `scope` for `broker_quota`, `reason` for a few,
+//! `upstream_status` and `upstream_code` for `broker_upstream`, and `grant`
+//! and `word` for `broker_grant_refused`. The runner's and the agent's own
+//! errors never reach a client: they become the codes of the table in
+//! SPEC.md, *Refusals*.
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -45,6 +46,38 @@ pub mod scope {
     pub const GROUP: &str = "group";
 }
 
+/// The closed `word`s of `broker_grant_refused`: the gateway's own words for
+/// a grant it refused (`GrantError`, crates/cap-gateway/src/config.rs; the
+/// broker reads neither the gateway nor its menu, so this is a copy, pointed
+/// at its source), and `unavailable`, for a runner that offers no
+/// capabilities at all. Each has a gloss for a person ([`grant_word::closed`]).
+pub mod grant_word {
+    pub const UNKNOWN_CAPABILITY: &str = "unknown_capability";
+    pub const BAD_GRANT: &str = "bad_grant";
+    pub const BAD_SCOPE: &str = "bad_scope";
+    pub const SCOPE_TOO_LARGE: &str = "scope_too_large";
+    pub const BAD_LIMITS: &str = "bad_limits";
+    pub const OVER_CEILING: &str = "over_ceiling";
+    pub const UNAVAILABLE: &str = "unavailable";
+
+    /// Every word, with its gloss: what a person can do about it.
+    pub const ALL: &[(&str, &str)] = &[
+        (UNKNOWN_CAPABILITY, "not on this host's menu"),
+        (BAD_GRANT, "not a {scope, limits} object as the gateway takes one"),
+        (BAD_SCOPE, "its scope is not a table"),
+        (SCOPE_TOO_LARGE, "its scope is larger than the gateway takes"),
+        (BAD_LIMITS, "a limit of its is not a positive number the gateway knows"),
+        (OVER_CEILING, "a limit of its is over the menu's ceiling for it"),
+        (UNAVAILABLE, "this host's runner offers no capabilities; an operator's fix"),
+    ];
+
+    /// A closed word with its gloss, or `None` for any other: a word the
+    /// runner gives that is not one of these is not passed on.
+    pub fn closed(word: &str) -> Option<(&'static str, &'static str)> {
+        ALL.iter().find(|(w, _)| *w == word).map(|(w, gloss)| (*w, *gloss))
+    }
+}
+
 /// A refusal. Its body is boxed, so a `Result<_, BrokerError>` is a pointer
 /// wide on its way up through every call; the fields read through it as
 /// they would on the body itself (`e.code`, `e.message`).
@@ -66,6 +99,8 @@ pub struct Refusal {
     pub reason: Option<String>,
     /// `exit_code` and `stderr_tail`, for `broker_clone_failed`.
     pub clone: Option<(Option<i64>, String)>,
+    /// `grant` and `word`, for `broker_grant_refused`.
+    pub grant: Option<(String, &'static str)>,
 }
 
 impl std::ops::Deref for BrokerError {
@@ -93,6 +128,7 @@ pub const CODES: &[&str] = &[
     "broker_clone_failed",
     "broker_conflict",
     "broker_disk_full",
+    "broker_grant_refused",
     "broker_held",
     "broker_internal",
     "broker_logs_gone",
@@ -123,6 +159,7 @@ impl BrokerError {
             cap: None,
             reason: None,
             clone: None,
+            grant: None,
         }))
     }
     /// An operator's stop holds the sandbox: the agent may neither resume nor
@@ -230,6 +267,16 @@ impl BrokerError {
     pub fn disk_full(msg: impl Into<String>) -> Self {
         Self::new(StatusCode::INSUFFICIENT_STORAGE, "broker_disk_full", msg)
     }
+    /// A grant of a create was refused: `grant` is one the create itself
+    /// asked for (never a name the runner or the gateway gave that is not
+    /// among the create's grants), and `word` one of the closed ones
+    /// ([`grant_word`]). The message says both, with the word's gloss.
+    pub fn grant_refused(grant: &str, word: &'static str, gloss: &str) -> Self {
+        let msg = format!("the grant {grant:?} was refused: {word} ({gloss})");
+        let mut e = Self::new(StatusCode::CONFLICT, "broker_grant_refused", msg);
+        e.grant = Some((grant.to_string(), word));
+        e
+    }
     /// The path is a directory, a device, or a symlink: `reason` says which.
     pub fn not_a_file(reason: &str, msg: impl Into<String>) -> Self {
         let mut e = Self::new(StatusCode::CONFLICT, "broker_not_a_file", msg);
@@ -281,6 +328,10 @@ impl BrokerError {
             e["exit_code"] = json!(code);
             e["stderr_tail"] = json!(tail);
         }
+        if let Some((grant, word)) = &self.grant {
+            e["grant"] = json!(grant);
+            e["word"] = json!(word);
+        }
         json!({"error": e})
     }
 }
@@ -319,5 +370,40 @@ mod tests {
     fn a_refusal_is_a_pointer_wide() {
         assert_eq!(std::mem::size_of::<super::BrokerError>(), std::mem::size_of::<usize>());
         assert!(std::mem::size_of::<Result<(), super::BrokerError>>() <= 2 * std::mem::size_of::<usize>());
+    }
+
+    #[test]
+    fn a_refused_grant_carries_its_name_and_word() {
+        let e = super::BrokerError::grant_refused("git.push", super::grant_word::UNKNOWN_CAPABILITY, "not on this host's menu");
+        assert_eq!((e.status, e.code), (axum::http::StatusCode::CONFLICT, "broker_grant_refused"));
+        assert_eq!(
+            e.body(),
+            serde_json::json!({"error": {
+                "code": "broker_grant_refused",
+                "message": "the grant \"git.push\" was refused: unknown_capability (not on this host's menu)",
+                "grant": "git.push",
+                "word": "unknown_capability",
+            }})
+        );
+        // The other codes' bodies are as before: no empty fields.
+        let e = super::BrokerError::upstream("the runner did not answer a create");
+        assert_eq!(e.body(), serde_json::json!({"error": {
+            "code": "broker_upstream", "message": "the runner did not answer a create",
+            "upstream_status": null, "upstream_code": null,
+        }}));
+        assert!(super::CODES.contains(&"broker_grant_refused"));
+    }
+
+    #[test]
+    fn every_grant_word_is_closed_with_a_gloss() {
+        // The gateway's six (`GrantError::word`, crates/cap-gateway/src/config.rs), and the runner's own.
+        for w in ["unknown_capability", "bad_grant", "bad_scope", "scope_too_large", "bad_limits", "over_ceiling", "unavailable"] {
+            let (word, gloss) = super::grant_word::closed(w).unwrap_or_else(|| panic!("{w}"));
+            assert_eq!((word, gloss.is_empty()), (w, false));
+        }
+        assert_eq!(super::grant_word::ALL.len(), 7);
+        for odd in ["refused", "principal", "unknown capability", "", "UNKNOWN_CAPABILITY"] {
+            assert_eq!(super::grant_word::closed(odd), None, "{odd:?}");
+        }
     }
 }

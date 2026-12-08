@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tracing::{error, warn};
 
-use crate::error::{cap, BrokerError};
+use crate::error::{cap, grant_word, BrokerError};
 
 /// The most runner answer the broker buffers: a list of guests whose every
 /// `last_end.usage.names` holds a proxy's 257 names (about 203 KiB each at
@@ -157,8 +157,13 @@ fn put_guest_opts(body: &mut Value, opts: GuestOpts<'_>) {
 /// What a runner call came to.
 #[derive(Debug)]
 pub enum RunnerError {
-    /// The runner answered with its `{"error":{"code","message"}}`.
-    Refused { status: u16, code: String, message: String },
+    /// The runner answered with its `{"error":{"code","message"}}`. A
+    /// `grant_refused` answer adds `grant` and `word`, kept as `(grant, word)`
+    /// when both are there as short plain words and `None` otherwise. Never
+    /// passed on as they came: only `grant_refused` is looked at, and
+    /// [`map_create_err`] checks the grant against the create's own grants
+    /// and the word against the closed ones.
+    Refused { status: u16, code: String, message: String, grant: Option<(String, String)> },
     /// Not reached, or an answer that broke off or would not read.
     Unreachable(String),
 }
@@ -253,6 +258,7 @@ impl Runner {
                 status: status.as_u16(),
                 code: code.to_string(),
                 message: message.unwrap_or("").to_string(),
+                grant: refused_grant(&v),
             },
             _ => RunnerError::Unreachable(format!("an error that does not read ({} bytes)", bytes.len())),
         }
@@ -383,6 +389,18 @@ impl Runner {
     }
 }
 
+/// The `grant` and `word` of a `grant_refused` answer, when both are there as
+/// short lower-case words (a grant's name is `^[a-z0-9][a-z0-9._-]{0,63}$`).
+fn refused_grant(v: &Value) -> Option<(String, String)> {
+    let field = |k: &str| {
+        v.pointer(&format!("/error/{k}"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b)))
+            .map(String::from)
+    };
+    Some((field("grant")?, field("word")?))
+}
+
 async fn read(resp: hyper::Response<Incoming>) -> Result<Answer, RunnerError> {
     let status = resp.status();
     let headers = HeaderMap::new();
@@ -411,12 +429,23 @@ async fn read_body(body: Incoming) -> Result<Bytes, RunnerError> {
 /// room; `too_long` is a deadline past the host's `max_lifetime_secs` after the
 /// session's start, which the caller can only fix by asking for less;
 /// `not_found` is the caller's (`App::runner_err`: the row is `gone`); the rest
-/// is `broker_upstream`, always 502.
+/// is `broker_upstream`, always 502. A grant the runner or the gateway refused
+/// is the client's to know only for a create that asked for it
+/// ([`map_create_err`]): at any other call the answer is the one the runner
+/// gave before HS-9, `boot_failed`.
 pub fn map_err(e: RunnerError, what: &str) -> BrokerError {
     match e {
-        RunnerError::Refused { status, code, message } => match code.as_str() {
+        RunnerError::Refused { status, code, message, grant } => match code.as_str() {
             "bad_request" | "exists" | "conflict" => {
                 error!(runner_status = status, code = %code, message = %message, what, "the broker made a call the runner refused");
+                BrokerError::internal()
+            }
+            "no_capabilities" => {
+                // The runner has no cap_* keys, and this call asked for capabilities. Not the
+                // broker's fault and not a client's: `broker_internal` as it was (the runner
+                // said `bad_request`), and the cause is in the log rather than "the broker made
+                // a call the runner refused". A create is answered otherwise (`map_create_err`).
+                error!(runner_status = status, code = %code, message = %message, what, "the runner has no capability setup: its cap_* keys are missing");
                 BrokerError::internal()
             }
             "limit" => {
@@ -434,11 +463,16 @@ pub fn map_err(e: RunnerError, what: &str) -> BrokerError {
                 warn!(runner_status = status, code = %code, message = %message, what, "the runner refused a deadline past its max_lifetime_secs");
                 BrokerError::bad(too_long_message(&message))
             }
-            _ => {
-                // The runner's own words stay in the broker's log.
-                warn!(runner_status = status, code = %code, message = %message, what, "the runner failed a call");
-                BrokerError::runner_failed(status, &code, what)
+            "grant_refused" => {
+                // Only a create's client learns of a refused grant (`map_create_err`). At any
+                // other call the answer is the runner's of before HS-9, `boot_failed` (502), so
+                // the client reads what it always did. The runner's own words stay in the
+                // broker's log: the word, never the grant's name (G-9).
+                let word = word_of(&grant);
+                warn!(runner_status = status, code = %code, message = %message, word = ?word, answered = "502 boot_failed", what, "the runner failed a call");
+                BrokerError::runner_failed(502, "boot_failed", what)
             }
+            _ => failed_call(status, &code, &message, word_of(&grant), what),
         },
         RunnerError::Unreachable(why) => {
             warn!(error = %why, what, "the runner did not answer");
@@ -466,6 +500,72 @@ fn too_long_message(runner_message: &str) -> String {
     format!("this host allows {allowed} (the runner's max_lifetime_secs); ask a shorter --timeout or extend less")
 }
 
+/// The `word` of a `grant_refused` answer, for the log: the gateway's word
+/// without the grant's name (G-9: no capability name in the shared logs).
+fn word_of(grant: &Option<(String, String)>) -> Option<&str> {
+    grant.as_ref().map(|(_, w)| w.as_str())
+}
+
+/// A runner refusal the broker passes on as its own 502 with the runner's
+/// status and code. The runner's words stay in the broker's log; its message
+/// never reaches a client (it may name a path of the host's).
+fn failed_call(status: u16, code: &str, message: &str, word: Option<&str>, what: &str) -> BrokerError {
+    warn!(runner_status = status, code = %code, message = %message, word = ?word, what, "the runner failed a call");
+    BrokerError::runner_failed(status, code, what)
+}
+
+/// A create's runner call that failed: [`map_err`], but the two answers that
+/// are about grants are the client's to know (HS-9), as `broker_grant_refused`
+/// (409) with the `grant` and a closed `word`. `grants` is what the create
+/// asked for, in its order; `runner` is the runner's name, for the log.
+///
+/// - `grant_refused`: the gateway refused a grant. The grant is passed on
+///   only when it is one of the create's own grants and the runner's word is
+///   one of the gateway's closed ones. Anything else (a name the create never
+///   asked for, a word that is not closed, a missing field) is 502 with the
+///   runner's status and code: the runner's words stay in the broker's log.
+///   ([`map_err`] answers any other call `boot_failed`, as before HS-9.)
+/// - `no_capabilities`: the runner has no capability setup, so a grant cannot
+///   be registered. A create with grants is refused with its first grant and
+///   the word `unavailable`; the log names the runner. A create with none
+///   still has capabilities on when the agent has grants (so that grants can
+///   be added while it runs), and cannot be made on this runner either: 502
+///   with the runner's code, as any other runner failure, the log naming the
+///   runner and its missing keys.
+///
+/// Each is one error line in the broker's log, with the agent, the sandbox,
+/// the runner and the word. The grant's name is in the client's answer alone:
+/// no capability name goes to the shared logs (G-9, as proposal 0004's
+/// acceptance tests hold).
+pub fn map_create_err(e: RunnerError, agent: &str, sandbox: &str, grants: &[String], runner: &str) -> BrokerError {
+    if let RunnerError::Refused { status, code, message, grant } = &e {
+        let refused = |grant: &str, word: &'static str, gloss: &'static str, how: &str| {
+            error!(agent = %agent, sandbox = %sandbox, runner = %runner, word = %word, runner_status = status, how);
+            BrokerError::grant_refused(grant, word, gloss)
+        };
+        if code == "grant_refused" {
+            if let Some((grant, word)) = grant {
+                if grants.iter().any(|g| g == grant) {
+                    if let Some((word, gloss)) = grant_word::closed(word) {
+                        return refused(grant, word, gloss, "the gateway refused a grant of a create");
+                    }
+                }
+            }
+            // Not passed on: 502 with the runner's words as they came, here alone.
+            return failed_call(*status, code, message, word_of(grant), "a create");
+        }
+        if code == "no_capabilities" {
+            if let Some(grant) = grants.first() {
+                let (word, gloss) = grant_word::closed(grant_word::UNAVAILABLE).expect("a closed word");
+                return refused(grant, word, gloss, "the runner has no capability setup (its cap_* keys are missing): a grant of a create cannot be registered");
+            }
+            error!(agent = %agent, sandbox = %sandbox, runner = %runner, runner_status = status, code = %code, message = %message, "the runner has no capability setup (its cap_* keys are missing), and this create asked for no grant");
+            return BrokerError::runner_failed(*status, code, "a create");
+        }
+    }
+    map_err(e, "a create")
+}
+
 #[cfg(test)]
 mod map_err_tests {
     use super::*;
@@ -484,6 +584,185 @@ mod map_err_tests {
         }
     }
 
+    fn refused(status: u16, code: &str, grant: Option<(&str, &str)>) -> RunnerError {
+        RunnerError::Refused {
+            status,
+            code: code.into(),
+            message: "capability registration failed".into(),
+            grant: grant.map(|(g, w)| (g.to_string(), w.to_string())),
+        }
+    }
+
+    /// What `f` logged (one line or none) and the refusal it made.
+    fn logged(f: impl FnOnce() -> BrokerError) -> (String, BrokerError) {
+        let sink = Sink::default();
+        let w = sink.clone();
+        let log = tracing_subscriber::fmt().with_writer(move || w.clone()).with_ansi(false).finish();
+        let e = tracing::subscriber::with_default(log, f);
+        let out = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        (out, e)
+    }
+
+    #[test]
+    fn a_refused_grant_of_the_create_is_a_409_naming_it() {
+        let grants = vec!["gh.read".to_string(), "git.push".to_string()];
+        let (out, e) = logged(|| {
+            map_create_err(refused(400, "grant_refused", Some(("git.push", "over_ceiling"))), "assistant", "sw-assistant-1", &grants, "host1")
+        });
+        assert_eq!(e.status, StatusCode::CONFLICT);
+        assert_eq!(
+            e.body(),
+            serde_json::json!({"error": {
+                "code": "broker_grant_refused",
+                "message": "the grant \"git.push\" was refused: over_ceiling (a limit of its is over the menu's ceiling for it)",
+                "grant": "git.push",
+                "word": "over_ceiling",
+            }})
+        );
+        // One error line, with the agent, the sandbox, the runner and the word on it, and the
+        // grant's name nowhere in the log (G-9): the client's answer alone has it.
+        assert_eq!(out.lines().count(), 1, "{out}");
+        assert!(out.contains("ERROR"), "{out}");
+        for field in ["agent=assistant", "sandbox=sw-assistant-1", "word=over_ceiling", "runner=host1", "runner_status=400"] {
+            assert!(out.contains(field), "{field} is missing from:\n{out}");
+        }
+        assert!(out.contains("the gateway refused a grant of a create"), "{out}");
+        assert!(!out.contains("git.push"), "{out}");
+    }
+
+    #[test]
+    fn a_grant_the_create_did_not_ask_for_is_not_passed_on() {
+        for (grant, names_one) in [
+            (Some(("git.push", "unknown_capability")), true),
+            (Some(("", "unknown_capability")), true),
+            (None, false),
+        ] {
+            let (out, answer) = logged(|| map_create_err(refused(400, "grant_refused", grant), "assistant", "sw-assistant-1", &["gh.read".to_string()], "host1"));
+            assert_eq!((answer.status, answer.code), (StatusCode::BAD_GATEWAY, "broker_upstream"), "{grant:?}: {out}");
+            assert_eq!(answer.body()["error"]["upstream_code"], "grant_refused", "{grant:?}");
+            // The runner's words stay in the broker's log; the name it gave does not (G-9).
+            assert!(out.contains("WARN") && out.contains("the runner failed a call") && out.contains("code=grant_refused"), "{grant:?}:\n{out}");
+            assert_eq!(out.contains("word=Some(\"unknown_capability\")"), names_one, "{grant:?}:\n{out}");
+            assert!(!out.contains("git.push") && !out.contains("grant="), "{grant:?}:\n{out}");
+        }
+    }
+
+    #[test]
+    fn a_word_that_is_not_closed_is_not_passed_on() {
+        let grants = vec!["git.push".to_string()];
+        for word in ["refused", "principal", "connection", "not_a_word"] {
+            let (out, answer) = logged(|| map_create_err(refused(400, "grant_refused", Some(("git.push", word))), "assistant", "sw-assistant-1", &grants, "host1"));
+            assert_eq!((answer.status, answer.code), (StatusCode::BAD_GATEWAY, "broker_upstream"), "{word}");
+            assert!(out.contains("WARN") && out.contains("the runner failed a call") && out.contains(&format!("word=Some(\"{word}\")")), "{word}:\n{out}");
+        }
+    }
+
+    /// HS-9's word is a create's alone. At a resume (the one other call at which the
+    /// runner answers `grant_refused`, 400, where it answered `boot_failed`, 502, before;
+    /// `PUT /grants` still answers `internal`) the client is answered exactly as before,
+    /// and only the broker's log has the runner's new words. The other calls are here in
+    /// case the runner ever answers `grant_refused` at them too.
+    #[test]
+    fn any_call_but_a_create_is_as_before_for_a_refused_grant() {
+        for what in ["a resume", "a grants change", "a read of the session"] {
+            let (out, e) = logged(|| map_err(refused(400, "grant_refused", Some(("git.push", "unknown_capability"))), what));
+            // Byte for byte what the runner's `boot_failed` (502) made the broker answer.
+            assert_eq!(e.body(), BrokerError::runner_failed(502, "boot_failed", what).body(), "{what}");
+            assert_eq!((e.status, e.code), (StatusCode::BAD_GATEWAY, "broker_upstream"), "{what}");
+            assert_eq!(
+                e.body(),
+                serde_json::json!({"error": {
+                    "code": "broker_upstream",
+                    "message": format!("the runner failed {what} (502, boot_failed)"),
+                    "upstream_status": 502,
+                    "upstream_code": "boot_failed",
+                }}),
+                "{what}"
+            );
+            assert!(e.body()["error"].get("grant").is_none() && e.body()["error"].get("word").is_none(), "{what}");
+            // The runner's own words are the broker's log's alone: the word, never the grant's name (G-9).
+            assert_eq!(out.lines().count(), 1, "{what}: {out}");
+            assert!(out.contains("WARN") && out.contains("the runner failed a call") && out.contains("runner_status=400") && out.contains("code=grant_refused"), "{what}:\n{out}");
+            assert!(out.contains("word=Some(\"unknown_capability\")") && out.contains("answered=\"502 boot_failed\"") && out.contains(what), "{what}:\n{out}");
+            assert!(!out.contains("git.push") && !out.contains("grant="), "{what}:\n{out}");
+        }
+        // Without the two fields, or with a word that is not closed: the same answer.
+        for grant in [None, Some(("git.push", "not_a_word"))] {
+            let (_, e) = logged(|| map_err(refused(400, "grant_refused", grant), "a resume"));
+            assert_eq!(e.body(), BrokerError::runner_failed(502, "boot_failed", "a resume").body(), "{grant:?}");
+        }
+    }
+
+    #[test]
+    fn a_runner_with_no_capability_setup_refuses_a_create_with_grants_and_fails_one_without_as_the_runner_said() {
+        let (out, e) = logged(|| {
+            map_create_err(refused(400, "no_capabilities", None), "assistant", "sw-assistant-1", &["gh.read".to_string(), "git.push".to_string()], "host1")
+        });
+        assert_eq!((e.status, e.code), (StatusCode::CONFLICT, "broker_grant_refused"));
+        assert_eq!(
+            e.body(),
+            serde_json::json!({"error": {
+                "code": "broker_grant_refused",
+                "message": "the grant \"gh.read\" was refused: unavailable (this host's runner offers no capabilities; an operator's fix)",
+                "grant": "gh.read",
+                "word": "unavailable",
+            }})
+        );
+        assert!(out.contains("ERROR") && out.contains("cap_* keys are missing") && out.contains("runner=host1") && out.contains("word=unavailable") && !out.contains("gh.read"), "{out}");
+        // No grant asked for: the create still has capabilities on (an agent with grants adds
+        // them while it runs), and this runner cannot register any. 502 as any other runner
+        // failure, with the runner's code; one error line naming the runner and the keys.
+        let (out, e) = logged(|| map_create_err(refused(400, "no_capabilities", None), "assistant", "sw-assistant-1", &[], "host1"));
+        assert_eq!((e.status, e.code), (StatusCode::BAD_GATEWAY, "broker_upstream"));
+        assert_eq!(e.body(), BrokerError::runner_failed(400, "no_capabilities", "a create").body());
+        assert_eq!(
+            e.body(),
+            serde_json::json!({"error": {
+                "code": "broker_upstream",
+                "message": "the runner failed a create (400, no_capabilities)",
+                "upstream_status": 400,
+                "upstream_code": "no_capabilities",
+            }})
+        );
+        assert!(e.body()["error"].get("grant").is_none() && e.body()["error"].get("word").is_none());
+        assert_eq!(out.lines().count(), 1, "{out}");
+        assert!(out.contains("ERROR") && out.contains("runner=host1") && out.contains("agent=assistant") && out.contains("sandbox=sw-assistant-1") && out.contains("cap_* keys are missing") && out.contains("asked for no grant"), "{out}");
+        assert!(!out.contains("WARN") && !out.contains("the runner failed a call"), "one line, not two:\n{out}");
+        // Any other call: 500, as before (the runner's `bad_request` was `broker_internal`), the
+        // cause in the log.
+        let (out, e) = map_err_logged(refused(400, "no_capabilities", None), "a resume");
+        assert_eq!((e.status, e.code), (StatusCode::INTERNAL_SERVER_ERROR, "broker_internal"));
+        assert!(out.contains("ERROR") && out.contains("cap_* keys are missing") && !out.contains("the broker made a call the runner refused"), "{out}");
+    }
+
+    fn map_err_logged(e: RunnerError, what: &str) -> (String, BrokerError) {
+        logged(|| map_err(e, what))
+    }
+
+    #[test]
+    fn a_refused_grant_is_read_from_the_runner_s_answer_only_as_two_plain_words() {
+        let parse = |body: &str| Runner::refusal(StatusCode::BAD_REQUEST, body.as_bytes());
+        let e = parse(r#"{"error":{"code":"grant_refused","message":"capability registration failed","grant":"git.push","word":"unknown_capability"}}"#);
+        let RunnerError::Refused { grant, code, status, .. } = e else { panic!("refused") };
+        assert_eq!((grant, code.as_str(), status), (Some(("git.push".into(), "unknown_capability".into())), "grant_refused", 400));
+        for body in [
+            r#"{"error":{"code":"grant_refused","message":"x","grant":"git.push"}}"#,
+            r#"{"error":{"code":"grant_refused","message":"x","word":"unknown_capability"}}"#,
+            r#"{"error":{"code":"grant_refused","message":"x","grant":"Git Push","word":"unknown_capability"}}"#,
+            r#"{"error":{"code":"grant_refused","message":"x","grant":"git.push","word":"a /path of the host"}}"#,
+            r#"{"error":{"code":"grant_refused","message":"x","grant":7,"word":"unknown_capability"}}"#,
+            r#"{"error":{"code":"boot_failed","message":"x","grant":"git.push","word":"unknown_capability"}}"#,
+        ] {
+            // The grant's name and the word are read whatever the code says: `map_create_err`
+            // and `map_err` look at the code first, and pass a name on for `grant_refused` alone.
+            let RunnerError::Refused { grant, .. } = parse(body) else { panic!("refused") };
+            let says_both = body.contains("\"grant\":\"git.push\"") && body.contains("\"word\":\"unknown_capability\"");
+            assert_eq!(grant.is_some(), says_both, "{body}");
+        }
+        let RunnerError::Refused { grant, .. } = parse(r#"{"error":{"code":"no_capabilities","message":"x"}}"#) else { panic!("refused") };
+        assert!(grant.is_none());
+    }
+
     #[test]
     fn a_runner_limit_leaves_its_words_in_the_log() {
         let sink = Sink::default();
@@ -491,7 +770,7 @@ mod map_err_tests {
         let log = tracing_subscriber::fmt().with_writer(move || w.clone()).with_ansi(false).finish();
         tracing::subscriber::with_default(log, || {
             let _ = map_err(
-                RunnerError::Refused { status: 429, code: "limit".into(), message: "no slot free: 8 of 8 taken".into() },
+                RunnerError::Refused { status: 429, code: "limit".into(), message: "no slot free: 8 of 8 taken".into(), grant: None },
                 "a create",
             );
         });
@@ -511,7 +790,7 @@ mod map_err_tests {
         let w = sink.clone();
         let log = tracing_subscriber::fmt().with_writer(move || w.clone()).with_ansi(false).finish();
         let e = tracing::subscriber::with_default(log, || {
-            map_err(RunnerError::Refused { status: 400, code: "too_long".into(), message: said.into() }, "an extend")
+            map_err(RunnerError::Refused { status: 400, code: "too_long".into(), message: said.into(), grant: None }, "an extend")
         });
         assert_eq!((e.status, e.code), (StatusCode::BAD_REQUEST, "broker_bad_request"));
         assert_eq!(e.upstream, None, "nothing of the runner's travels as fields");
@@ -523,7 +802,7 @@ mod map_err_tests {
         let out = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
         assert!(out.contains("WARN") && out.contains(said) && out.contains("runner_status=400") && out.contains("code=too_long") && out.contains("an extend"), "{out}");
         // The deploy's limit, said as the docs say it.
-        let e = map_err(RunnerError::Refused { status: 400, code: "too_long".into(), message: "no deadline further than 691200 s after the session's start".into() }, "an extend");
+        let e = map_err(RunnerError::Refused { status: 400, code: "too_long".into(), message: "no deadline further than 691200 s after the session's start".into(), grant: None }, "an extend");
         assert_eq!(
             e.message,
             "this host allows at most 11520 min per session (the runner's max_lifetime_secs); ask a shorter --timeout or extend less"
@@ -537,7 +816,7 @@ mod map_err_tests {
         for other in ["", "no deadline further than s after the session's start", "no deadline further than 12x s after the session's start", "no deadline further than -5 s after the session's start", "no deadline further than 99999999999999999999 s after the session's start", "no deadline further than 12 s after the session's starts", "no deadline further than 12", "a disk's path, private"] {
             assert_eq!(lifetime_secs_in(other), None, "{other:?}");
         }
-        let e = map_err(RunnerError::Refused { status: 400, code: "too_long".into(), message: "no deadline further than 90 s after the session's start".into() }, "a resume");
+        let e = map_err(RunnerError::Refused { status: 400, code: "too_long".into(), message: "no deadline further than 90 s after the session's start".into(), grant: None }, "a resume");
         assert_eq!(e.code, "broker_bad_request");
         assert_eq!(e.message, "this host allows at most 90 s per session (the runner's max_lifetime_secs); ask a shorter --timeout or extend less");
     }
@@ -546,7 +825,7 @@ mod map_err_tests {
     /// its text reaches the client.
     #[test]
     fn a_too_long_of_other_words_is_still_bad_request_and_names_no_number() {
-        let e = map_err(RunnerError::Refused { status: 400, code: "too_long".into(), message: "a disk's path, private".into() }, "a create");
+        let e = map_err(RunnerError::Refused { status: 400, code: "too_long".into(), message: "a disk's path, private".into(), grant: None }, "a create");
         assert_eq!((e.status, e.code), (StatusCode::BAD_REQUEST, "broker_bad_request"));
         assert_eq!(e.message, "this host allows less per session than was asked for (the runner's max_lifetime_secs); ask a shorter --timeout or extend less");
         assert!(!e.message.contains("private"));
@@ -558,7 +837,7 @@ mod map_err_tests {
         let w = sink.clone();
         let log = tracing_subscriber::fmt().with_writer(move || w.clone()).with_ansi(false).finish();
         let e = tracing::subscriber::with_default(log, || {
-            map_err(RunnerError::Refused { status: 400, code: "bad_request".into(), message: "the deadline is in the past".into() }, "a resume")
+            map_err(RunnerError::Refused { status: 400, code: "bad_request".into(), message: "the deadline is in the past".into(), grant: None }, "a resume")
         });
         assert_eq!((e.status, e.code), (StatusCode::INTERNAL_SERVER_ERROR, "broker_internal"));
         let out = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();

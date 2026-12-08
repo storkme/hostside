@@ -503,7 +503,8 @@ Every refusal is `{"error": {"code", "message"}}`, with these additions:
 `broker_quota` carries `cap` and, where it has one, `scope`;
 `broker_upstream` carries `upstream_status` and `upstream_code`;
 `broker_refused` of an upload and `broker_not_a_file` carry `reason`;
-`broker_clone_failed` carries `exit_code` and `stderr_tail`. The runner's
+`broker_clone_failed` carries `exit_code` and `stderr_tail`;
+`broker_grant_refused` carries `grant` and `word`. The runner's
 and the agent's own errors never reach a client raw: their closed codes are
 mapped (below), and the message is the broker's own (the runner's message,
 which may name a path of its host's, stays in the broker's log).
@@ -521,6 +522,7 @@ which may name a path of its host's, stays in the broker's log).
 | `broker_no_such_file` | 404 | a file read of a path that doesn't exist in the sandbox |
 | `broker_not_found` | 404 | not the caller's sandbox or command (another agent's looks the same as none); a sandbox whose guest the runner no longer has (the row is then `gone`) |
 | `broker_not_running` | 409 | a call that needs the guest, on a sandbox that isn't running; resume first |
+| `broker_grant_refused` | 409 | a create's grant the host refused: `grant` is one of that create's own grants (never a name it did not ask for), `word` the gateway's closed reason (`unknown_capability`, `bad_grant`, `bad_scope`, `scope_too_large`, `bad_limits`, `over_ceiling`) or `unavailable` (the runner has no capability setup: an operator's fix). The message carries a short gloss (*Capabilities*) |
 | `broker_held` | 409 | the agent's resume or delete of a sandbox an operator's stop holds; it clears when the operator releases it (*Control socket*) |
 | `broker_conflict` | 409 | a running session was not booted with capabilities but a grant was added, or a control call races a starting sandbox |
 | `broker_not_a_file` | 409 | a file read of a directory, a device or a symlink (`reason`: `not_a_file`, `symlink`); a symlink is never followed |
@@ -528,7 +530,7 @@ which may name a path of its host's, stays in the broker's log).
 | `broker_logs_gone` | 410 | the logs of a command the agent no longer keeps (see *Limits*); its object stays |
 | `broker_too_large` | 413 | a JSON body over 1 MiB, an upload over 32 MiB, one that unpacks past its cap, a file over the agent's 64 MiB |
 | `broker_clone_failed` | 422 | a create's `git clone` failed or ran out of `clone_secs`: git's `exit_code` (128 + the signal's number if a signal ended it, as every command's) and `stderr_tail` (its last 2 KiB of stderr, the caller's own content returned to the caller, never logged); the sandbox is stopped and deleted, its usage ledgered |
-| `broker_upstream` | 502 | the runner failed or did not answer, or the guest closed a connection mid-call: `upstream_status` and `upstream_code` are the runner's (null when it did not answer). Nothing is mirrored any more: always 502 |
+| `broker_upstream` | 502 | the runner failed or did not answer, or the guest closed a connection mid-call: `upstream_status` and `upstream_code` are the runner's (null when it did not answer), save one case in the runner-mapping table below: a grant refused at a resume reads `502`, `boot_failed`, as before HS-9. Nothing is mirrored any more: always 502 |
 | `broker_disk_full` | 507 | the workspace had no room for an upload |
 | `broker_internal` | 500 | a broker bug (or a call the runner refused as badly built) |
 | `broker_client_gone` | 499 (nobody receives it) | the client hung up while a call that only reads was still waiting, so the call was dropped (*Long calls*). It exists for the broker's log and `hostside_refusals_total`. |
@@ -553,6 +555,12 @@ How the runner's and the agent's words map:
 | runner | `not_found` | the row `gone` (with the sweep's notice), then `broker_not_found` |
 | runner | `limit` | `broker_quota`, `cap: "capacity"` |
 | runner | `too_long` (a deadline past the host's `max_lifetime_secs` after the session's start: a create's or a resume's, extends included) | `broker_bad_request`, "this host allows at most N min per session (the runner's max_lifetime_secs); ask a shorter --timeout or extend less"; of the runner's message only its number is read, for N |
+| runner | `grant_refused` (with `grant` and `word`), at a create whose grants hold that name | `broker_grant_refused`, with the `grant` and the `word` |
+| runner | `no_capabilities`, at a create with grants | `broker_grant_refused`, the create's first grant and `word: "unavailable"` |
+| runner | `grant_refused` at a create that did not ask for that grant, or with a word that is not one of the closed ones | `broker_upstream`, with the runner's status and code |
+| runner | `grant_refused` at any other call | `broker_upstream` as the runner answered before HS-9: `upstream_status` 502, `upstream_code` `boot_failed`. The word is a create's alone; the runner's own words are in the broker's log |
+| runner | `no_capabilities`, at a create with no grants | `broker_upstream`, with the runner's status and code (the broker's log names the runner and its missing `cap_*` keys) |
+| runner | `no_capabilities`, at any other call | `broker_internal`, as before (the broker's log names the cause) |
 | runner | `boot_failed`, `internal`, any other, unreachable | `broker_upstream` |
 | agent | `too_many` | `broker_quota`, `cap: "detached"` |
 | agent | `disk_full` | `broker_disk_full` |
@@ -822,6 +830,31 @@ changes a running session through the runner. It requires capabilities to
 have been enabled at boot; otherwise adding a non-empty set is
 `broker_conflict` (409). A runner failure is fail-closed by stopping the
 guest. A successful change is audited (a `grants` row).
+
+A grant the host refuses at a **create** is the client's to know (HS-9):
+`broker_grant_refused` (409) with the `grant` and a closed `word`. The word
+is the gateway's own for a grant it judged (`unknown_capability`, the name
+is not on this host's menu; `bad_grant`, not a `{scope, limits}` object as
+the gateway takes one; `bad_scope`, its scope is not a table;
+`scope_too_large`, larger than the gateway takes; `bad_limits`, a limit that
+is not a positive number the gateway knows; `over_ceiling`, a limit over the
+menu's ceiling for it), or `unavailable`, for a runner with no capability
+setup (its `cap_*` keys: an operator's fix). The grant is passed on only
+when it is one of that create's own grants and the word is one of these:
+any other refusal of the registration (a name the create never asked for, a
+timeout, the gateway down) is `broker_upstream` as before, and the runner's
+words stay in the broker's log. The broker's log has one error line with the
+agent, the sandbox, the runner and the word; no capability name goes to the
+shared logs (G-9), so the grant's name is in the client's answer alone.
+A create that asks for no grant is still made with capabilities on when the
+agent has grants configured (so that grants can be added while it runs): on
+a runner with no capability setup it fails too, `broker_upstream` (502) with
+`upstream_code: "no_capabilities"`, as any other runner failure; the broker's
+log names the runner and its missing `cap_*` keys. The word is a create's
+alone: a resume whose grant the gateway refused is answered as before,
+`broker_upstream` with `upstream_status` 502 and `upstream_code`
+`boot_failed` (a change of grants is `internal`, as it always was), and the
+runner's words stay in the broker's log.
 
 `tighten-only` permits only a subset of the current grant names. `own-profiles`
 permits an empty set, a subset, or a configured named `grant_set`; it does not

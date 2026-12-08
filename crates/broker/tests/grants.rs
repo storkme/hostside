@@ -1314,3 +1314,230 @@ async fn status_of_an_agent_without_grants_shows_empty_ones() {
         (&json!([]), &json!({}), &Value::Null)
     );
 }
+
+/// HS-9: a grant the gateway refused is the client's to know. A create that asked for the grant
+/// is refused 409 `broker_grant_refused` with the grant and the gateway's closed word; the
+/// broker's log has the agent, the sandbox, the runner and the word on one error line, and the
+/// grant's name nowhere (G-9: no capability name in the shared logs). A name the create did not
+/// ask for, or a word that is not one of the gateway's, is not passed on: 502, as before.
+#[tokio::test]
+async fn a_refused_grant_is_a_409_that_names_the_grant_and_its_word() {
+    let logs = logs();
+    let h = start_with(with_caps_config).await;
+    let m0 = h.metrics().await;
+    assert_eq!(metric(&m0, "hostside_refusals_total{agent=\"assistant\",code=\"broker_grant_refused\"}"), Some(0), "{m0}");
+    let m0_upstream = metric(&m0, "hostside_refusals_total{agent=\"assistant\",code=\"broker_upstream\"}").expect("every code is exported at 0");
+    // The fake runner answers the next create (`POST /v1/vms`) as a runner whose gateway refused a grant.
+    let refuse_next_create = |grant: Option<&str>, word: &str| {
+        let mut error = json!({"code": "grant_refused", "message": "capability registration failed: the gateway refused a grant"});
+        if let Some(g) = grant {
+            error["grant"] = json!(g);
+            error["word"] = json!(word);
+        }
+        h.fake.lock().unwrap().fail_on = Some(("POST /v1/vms ".into(), 400, json!({"error": error})));
+    };
+    let rows = |h: &H| h.sql::<i64>("SELECT count(*) FROM sandboxes WHERE status != 'failed'");
+    let failed_rows = |h: &H| h.sql::<i64>("SELECT count(*) FROM sandboxes WHERE status = 'failed'");
+    let refused_audits = |h: &H| -> i64 {
+        h.sql("SELECT count(*) FROM audit WHERE kind = 'create' AND details LIKE '%\"refused\":\"broker_grant_refused\"%'")
+    };
+
+    // 1. The grant is one of the create's own: 409, naming it and the gateway's word.
+    let before = rows(&h);
+    refuse_next_create(Some("gh.write"), "unknown_capability");
+    let r = h
+        .call("assistant", "POST", "/v1/sandboxes", Some(json!({"grants": ["gh.read", "gh.write"]})))
+        .await;
+    assert_eq!((r.status, r.code().as_str()), (409, "broker_grant_refused"), "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(
+        r.json()["error"],
+        json!({
+            "code": "broker_grant_refused",
+            "message": "the grant \"gh.write\" was refused: unknown_capability (not on this host's menu)",
+            "grant": "gh.write",
+            "word": "unknown_capability",
+        })
+    );
+    assert_eq!(rows(&h), before, "no sandbox is left running by the refused create");
+    let failed = failed_rows(&h);
+    assert_eq!(refused_audits(&h), 1, "the audit keeps the refusal by its code alone");
+    let audit_details: String = h.sql("SELECT details FROM audit WHERE kind = 'create' ORDER BY id DESC LIMIT 1");
+    assert_eq!(audit_details, "{\"refused\":\"broker_grant_refused\"}", "never what it asked with");
+
+    // 2. The gateway's word is a closed one: each is passed on with its gloss.
+    for (word, gloss) in [
+        ("bad_grant", "not a {scope, limits} object as the gateway takes one"),
+        ("bad_scope", "its scope is not a table"),
+        ("scope_too_large", "its scope is larger than the gateway takes"),
+        ("bad_limits", "a limit of its is not a positive number the gateway knows"),
+        ("over_ceiling", "a limit of its is over the menu's ceiling for it"),
+    ] {
+        refuse_next_create(Some("local.kv"), word);
+        let r = h
+            .call("assistant", "POST", "/v1/sandboxes", Some(json!({"grants": ["local.kv"]})))
+            .await;
+        assert_eq!((r.status, r.code().as_str()), (409, "broker_grant_refused"), "{word}: {}", String::from_utf8_lossy(&r.body));
+        let e = &r.json()["error"];
+        assert_eq!((e["grant"].as_str().unwrap(), e["word"].as_str().unwrap()), ("local.kv", word));
+        assert_eq!(e["message"], format!("the grant \"local.kv\" was refused: {word} ({gloss})"));
+    }
+
+    // 3. A name the create did not ask for (another agent's grant, or none at all): 502, as before.
+    for grant in [Some("docs.search"), None] {
+        refuse_next_create(grant, "unknown_capability");
+        let r = h
+            .call("assistant", "POST", "/v1/sandboxes", Some(json!({"grants": ["gh.read"]})))
+            .await;
+        assert_eq!((r.status, r.code().as_str()), (502, "broker_upstream"), "{grant:?}: {}", String::from_utf8_lossy(&r.body));
+        let e = &r.json()["error"];
+        assert_eq!((e["upstream_status"].as_u64(), e["upstream_code"].as_str()), (Some(400), Some("grant_refused")));
+        assert!(e.get("grant").is_none() && e.get("word").is_none(), "{e}");
+        assert_eq!(e["message"], "the runner failed a create (400, grant_refused)");
+    }
+
+    // 4. A word that is not one of the gateway's closed ones: the same 502.
+    refuse_next_create(Some("gh.read"), "refused");
+    let r = h
+        .call("assistant", "POST", "/v1/sandboxes", Some(json!({"grants": ["gh.read"]})))
+        .await;
+    assert_eq!((r.status, r.code().as_str()), (502, "broker_upstream"), "{}", String::from_utf8_lossy(&r.body));
+
+    // 5. The runner has no capability setup: a create with grants is refused with its first
+    //    grant and the word `unavailable`; one with none (capabilities are still on, so that
+    //    grants can be added while it runs) is 502 with the runner's code, as any other runner
+    //    failure.
+    h.fake.lock().unwrap().fail_on = Some((
+        "POST /v1/vms ".into(),
+        400,
+        json!({"error": {"code": "no_capabilities", "message": "capabilities are not configured on this runner"}}),
+    ));
+    let r = h
+        .call("assistant", "POST", "/v1/sandboxes", Some(json!({"grants": ["gh.write", "local.kv"]})))
+        .await;
+    assert_eq!((r.status, r.code().as_str()), (409, "broker_grant_refused"), "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(
+        r.json()["error"],
+        json!({
+            "code": "broker_grant_refused",
+            "message": "the grant \"gh.write\" was refused: unavailable (this host's runner offers no capabilities; an operator's fix)",
+            "grant": "gh.write",
+            "word": "unavailable",
+        }),
+        "the first grant in the create's (sorted, deduplicated) order"
+    );
+    h.fake.lock().unwrap().fail_on = Some((
+        "POST /v1/vms ".into(),
+        400,
+        json!({"error": {"code": "no_capabilities", "message": "capabilities are not configured on this runner"}}),
+    ));
+    let r = h
+        .call("assistant", "POST", "/v1/sandboxes", Some(json!({"grants": [], "persistent": true})))
+        .await;
+    assert_eq!((r.status, r.code().as_str()), (502, "broker_upstream"), "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(
+        r.json()["error"],
+        json!({
+            "code": "broker_upstream",
+            "message": "the runner failed a create (400, no_capabilities)",
+            "upstream_status": 400,
+            "upstream_code": "no_capabilities",
+        })
+    );
+    // Every refused create leaves its row `failed`, as a create the runner failed always did.
+    assert_eq!(failed_rows(&h), failed + 10);
+    // The counter: the 409s alone are `broker_grant_refused`; the last create is `broker_upstream`.
+    assert_eq!(metric(&h.metrics().await, "hostside_refusals_total{agent=\"assistant\",code=\"broker_upstream\"}"), Some(m0_upstream + 4), "steps 3, 4 and 5: three 502s for a refused grant, one for no capabilities");
+
+    // The counter and the log. The log's error lines: agent, sandbox, runner and word on one
+    // line each, and no capability name anywhere in the log (G-9).
+    let m1 = h.metrics().await;
+    assert_eq!(metric(&m1, "hostside_refusals_total{agent=\"assistant\",code=\"broker_grant_refused\"}"), Some(7), "{m1}");
+    let log_text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    let lines: Vec<&str> = log_text.lines().filter(|l| l.contains("ERROR")).collect();
+    let grant_lines: Vec<&str> = lines.iter().copied().filter(|l| l.contains("the gateway refused a grant of a create")).collect();
+    assert_eq!(grant_lines.len(), 6, "{log_text}");
+    for (l, word) in grant_lines.iter().zip([
+        "unknown_capability", "bad_grant", "bad_scope", "scope_too_large", "bad_limits", "over_ceiling",
+    ]) {
+        assert!(l.contains("ERROR") && l.contains("agent=assistant") && l.contains("sandbox=") && l.contains(&format!("word={word}")) && l.contains("runner=host1"), "{word}: {l}");
+    }
+    let unavailable: Vec<&str> = lines.iter().copied().filter(|l| l.contains("cap_* keys are missing")).collect();
+    assert_eq!(unavailable.len(), 2, "{log_text}");
+    assert!(unavailable[0].contains("agent=assistant") && unavailable[0].contains("word=unavailable") && unavailable[0].contains("runner=host1"), "{}", unavailable[0]);
+    assert!(unavailable[1].contains("agent=assistant") && unavailable[1].contains("runner=host1") && unavailable[1].contains("asked for no grant"), "{}", unavailable[1]);
+    assert!(!log_text.contains("the broker made a call the runner refused"), "{log_text}");
+    // The 502s' words stay in the log too; the grant's name never (G-9).
+    assert!(log_text.contains("code=grant_refused") && log_text.contains("word=Some(\"unknown_capability\")"), "{log_text}");
+    for cap_name in ["gh.read", "gh.write", "local.kv", "docs.search"] {
+        assert!(!log_text.contains(cap_name), "capability name {cap_name:?} leaked into shared logs (G-9):\n{log_text}");
+    }
+    // A sandbox still creates once the runner answers.
+    let name = h.create("assistant", json!({"grant_set": "readonly"})).await;
+    assert_eq!(h.status_of(&name), "running");
+}
+
+/// HS-9's word is a create's alone. A resume whose grant the gateway refused is answered as the
+/// runner answered before HS-9 (`boot_failed`, 502): byte for byte what main gave, with no
+/// `grant` or `word`. The runner's new words are the broker's log's alone, the grant's name
+/// nowhere (G-9). The sandbox stays stopped, and resumes once the runner takes the grant.
+#[tokio::test]
+async fn a_refused_grant_at_a_resume_is_answered_as_before() {
+    let logs = logs();
+    let h = start_with(with_caps_config).await;
+    let name = h.create("assistant", json!({"grants": ["gh.read"], "persistent": true})).await;
+    h.stop("assistant", &name).await;
+    assert_eq!(h.status_of(&name), "stopped");
+    let refuse_start = || {
+        h.fake.lock().unwrap().fail_on = Some((
+            format!("POST /v1/vms/{}/start", h.vm_id(&name)),
+            400,
+            json!({"error": {
+                "code": "grant_refused",
+                "message": "capability registration failed: the gateway refused a grant",
+                "grant": "gh.read",
+                "word": "unknown_capability",
+            }}),
+        ));
+    };
+    let resume = format!("/v1/sandboxes/{name}/resume");
+    let m0 = h.metrics().await;
+    let upstream0 = metric(&m0, "hostside_refusals_total{agent=\"assistant\",code=\"broker_upstream\"}").unwrap();
+
+    for _ in 0..2 {
+        refuse_start();
+        let r = h.call("assistant", "POST", &resume, None).await;
+        assert_eq!((r.status, r.code().as_str()), (502, "broker_upstream"), "{}", String::from_utf8_lossy(&r.body));
+        assert_eq!(
+            r.json()["error"],
+            json!({
+                "code": "broker_upstream",
+                "message": "the runner failed a resume (502, boot_failed)",
+                "upstream_status": 502,
+                "upstream_code": "boot_failed",
+            }),
+            "as the runner's `boot_failed` (502) of before HS-9 made the broker answer"
+        );
+        assert_eq!(h.status_of(&name), "stopped", "a refused resume leaves the sandbox stopped");
+    }
+    // The runner takes the grant: the sandbox resumes.
+    let r = h.call("assistant", "POST", &resume, None).await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(h.status_of(&name), "running");
+
+    let m1 = h.metrics().await;
+    assert_eq!(metric(&m1, "hostside_refusals_total{agent=\"assistant\",code=\"broker_grant_refused\"}"), Some(0), "{m1}");
+    assert_eq!(metric(&m1, "hostside_refusals_total{agent=\"assistant\",code=\"broker_upstream\"}"), Some(upstream0 + 2), "{m1}");
+    // The broker's log has the runner's own words for each: the word, and never the grant's
+    // name (G-9). (The buffer is the whole file's: a create's lines are the other test's.)
+    let log_text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    let lines: Vec<&str> = log_text.lines().filter(|l| l.contains("code=grant_refused") && l.contains("what=\"a resume\"")).collect();
+    assert_eq!(lines.len(), 2, "{log_text}");
+    for l in &lines {
+        assert!(
+            l.contains("WARN") && l.contains("the runner failed a call") && l.contains("runner_status=400")
+                && l.contains("word=Some(\"unknown_capability\")") && l.contains("answered=\"502 boot_failed\""),
+            "{l}"
+        );
+    }
+    assert!(!log_text.contains("gh.read"), "capability name leaked into shared logs (G-9):\n{log_text}");
+}

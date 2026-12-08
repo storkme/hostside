@@ -408,7 +408,12 @@ status keys and the refusal codes. In short:
   its commands and their list are read from the table. Resume explicitly.
 - The runner's errors become `broker_upstream` (always 502) with
   `upstream_status` and `upstream_code`, never its message; its `limit` is
-  `broker_quota` with `cap: "capacity"`.
+  `broker_quota` with `cap: "capacity"`. A grant of a create that the host
+  refused (the gateway's menu lacks it, or the runner has no capability
+  setup) is `broker_grant_refused` (409) with the `grant` and a closed
+  `word`: the client learns which of its own grants to ask the operator
+  about. That word is a create's alone: any other call refused for a grant
+  is answered as before, `boot_failed`.
 - Caps are checked at create, resume and command, and `broker_quota` says
   which (`cap`, and `scope` for the group's and the agent's own); there are
   no mid-run stops.

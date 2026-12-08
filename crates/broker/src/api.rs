@@ -838,7 +838,7 @@ async fn create(ctx: &Ctx, meta: &mut Meta, body: Body) -> Result<Response, Brok
         }
         Err(e) => {
             app.db().set_status(id, "failed")?;
-            return Err(runner::map_err(e, "a create"));
+            return Err(runner::map_create_err(e, &ctx.agent, &name, &plan.grants, &runner.name));
         }
     };
     let t = now();

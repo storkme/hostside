@@ -603,11 +603,14 @@ How the runner's and the agent's words map:
   does (H-7). The runner has a backstop of its own, `max_lifetime_secs` from
   each session's start (a resume's as much as a create's, so a kept
   workspace is resumed however old its create is): a deadline past it is its
-  `too_long`, answered `broker_bad_request`. The broker counts a session
-  from the boot's end and the runner from its start request, so the two set
-  equal can still meet the `too_long`: set `max_lifetime_secs` above the
-  largest `timeout_max_ms`, by a minute or more (docs/config-map.md), and no
-  call meets it.
+  `too_long`, answered `broker_bad_request`. With `max_lifetime_secs` no
+  smaller than the largest `timeout_max_ms`, no session the broker starts
+  meets it: the broker takes a session's start before it calls the runner,
+  whose count starts later, at its own start, and bounds every extend by its
+  own count. A minute or more to spare (docs/config-map.md) also covers a
+  backward step of the host's wall clock between the two readings, and a
+  sandbox from before the broker kept a session's start, whose extends it
+  counts from the boot's end.
 - **Long calls past `long_calls_max` are refused** with `broker_quota`, at
   once and before the agent is asked (see *Long calls*).
 - **Log retention** (step 3): the agent keeps the logs of the **64** most

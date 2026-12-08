@@ -555,11 +555,14 @@ needs a new sandbox. The runner enforces the deadline whatever the broker
 does (H-7). The runner has a backstop of its own, <code>max_lifetime_secs</code> from
 each session's start (a resume's as much as a create's, so a kept
 workspace is resumed however old its create is): a deadline past it is its
-<code>too_long</code>, answered <code>broker_bad_request</code>. The broker counts a session
-from the boot's end and the runner from its start request, so the two set
-equal can still meet the <code>too_long</code>: set <code>max_lifetime_secs</code> above the
-largest <code>timeout_max_ms</code>, by a minute or more (docs/config-map.md), and no
-call meets it.</li>
+<code>too_long</code>, answered <code>broker_bad_request</code>. With <code>max_lifetime_secs</code> no
+smaller than the largest <code>timeout_max_ms</code>, no session the broker starts
+meets it: the broker takes a session's start before it calls the runner,
+whose count starts later, at its own start, and bounds every extend by its
+own count. A minute or more to spare (docs/config-map.md) also covers a
+backward step of the host's wall clock between the two readings, and a
+sandbox from before the broker kept a session's start, whose extends it
+counts from the boot's end.</li>
 <li><strong>Long calls past <code>long_calls_max</code> are refused</strong> with <code>broker_quota</code>, at
 once and before the agent is asked (see <em>Long calls</em>).</li>
 <li><strong>Log retention</strong> (step 3): the agent keeps the logs of the <strong>64</strong> most

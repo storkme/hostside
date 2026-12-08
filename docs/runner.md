@@ -917,11 +917,16 @@ kept workspace is resumed however old its create is. How long it is kept is
 the broker's (`persistent_unused_secs`, `snapshot_expiration_max_ms`), which
 `max_lifetime_secs` no longer has to cover. (A `POST …/deadline` on a
 stopped guest is judged from its last session's start, as the record stands;
-the next `start` sends its own deadline.) Set `max_lifetime_secs` above the
-longest session any agent may have, the broker's largest `timeout_max_ms`,
-by a minute or more: the broker counts a session from the boot's end and
-the runner from its start request, so with the two equal a call can still
-meet the runner's `too_long`. The broker clamps a session to
+the next `start` sends its own deadline.) Set `max_lifetime_secs` no smaller
+than the longest session any agent may have, the broker's largest
+`timeout_max_ms`. With the two equal, no session the broker starts meets
+`too_long`: the broker takes a session's start before it calls the runner,
+which counts from its own start request, later, and the broker bounds
+every extend by its own count. A minute or more to spare covers the rest:
+a backward step of the host's wall clock between the broker's reading and
+the runner's, and a sandbox from before the broker kept a session's start,
+whose extends it counts from the boot's end (the guest's `started_ms`).
+The broker clamps a session to
 `timeout_max_ms` and refuses an extend past it itself; it answers the
 `too_long` `broker_bad_request` (400), naming the host's most.
 

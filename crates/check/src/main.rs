@@ -1,0 +1,444 @@
+//! The `hostside-check` binary: the broker's, the runner's and the gateway's
+//! configs read together, as root (the three files have three owners).
+//!
+//! - `hostside-check [--broker PATH] [--runner PATH] [--gateway PATH]
+//!   [--gateway-user NAME]`: each file's own check first, through its
+//!   program's own loader (the gateway's file judged by its user's uid, as
+//!   the gateway's own `--check-config` judges it, but without its credential
+//!   files: as root that would be the wrong user's answer, and
+//!   `scripts/install.sh --check` reads them as its user), then the three
+//!   compared ([`hostside_check::check`]). One line per problem, in the
+//!   daemons' own form (`error: <file>: <key>: <sentence>`), then a one-line
+//!   summary. A runner or gateway file that is not there is no error: the
+//!   checks that need it are skipped, and a note says which.
+//! - Exit 0 with no error (a warning is none), 1 with one, 2 for a file that
+//!   cannot be read or is not TOML, or for a wrong argument.
+
+use std::io::ErrorKind;
+use std::path::Path;
+
+use hostside_check::{check, Files, Level};
+use hostside_gateway::config::Config as GatewayConfig;
+use hostside_runner::config::Config as RunnerConfig;
+use hostsided::config::Config as BrokerConfig;
+
+const USAGE: &str =
+    "usage: hostside-check [--broker PATH] [--runner PATH] [--gateway PATH] [--gateway-user NAME]";
+
+/// The gateway's config as its unit starts it (deploy/hostside-gateway.service): the gateway
+/// itself has no default path.
+const DEFAULT_GATEWAY: &str = "/etc/hostside-gateway/config.toml";
+/// The user the gateway runs as (deploy/hostside-gateway.service's `User=`): its config is
+/// judged by its uid, as the gateway's own check judges it.
+const DEFAULT_GATEWAY_USER: &str = "hostside-gateway";
+
+const HELP: &str = "hostside-check: the broker's, the runner's and the gateway's configs read together (docs/config-map.md)
+
+  hostside-check [--broker PATH] [--runner PATH] [--gateway PATH] [--gateway-user NAME]    run it as root
+
+Each file's own check runs first, through its program's own loader (the gateway's credential
+files are its own user's to read: scripts/install.sh --check reads them there), then the
+three are compared. Every grant is on the gateway's menu and within its judgement; an agent
+with grants is on a runner with capabilities on; the runner's capability sockets are the
+gateway's; the broker names the runner's socket; each agent's bundle, memory, disk, vCPUs and
+longest timeout are within the runner's. A runner or gateway file that is not there is no
+error: the checks that need it are skipped, and a note says which.
+
+  --broker PATH        /etc/hostside/config.toml by default; it must be there
+  --runner PATH        /etc/hostside/runner.toml by default
+  --gateway PATH       /etc/hostside-gateway/config.toml by default
+  --gateway-user NAME  the gateway's user, hostside-gateway by default (a name or a uid): its
+                       file, its conf_dir and the fragments are judged that user's, as the
+                       gateway's own check judges them. A user that is not there: a note, and
+                       root's alone.
+
+Exit 0 with no error (a warning is none), 1 with an error, 2 for a file that cannot be read
+or is not TOML, or for a wrong argument.
+";
+
+fn main() {
+    std::process::exit(run(std::env::args().skip(1).collect()));
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Flag {
+    Broker,
+    Runner,
+    Gateway,
+    /// The gateway's user: a name or a uid.
+    GatewayUser,
+}
+
+impl Flag {
+    fn word(self) -> &'static str {
+        match self {
+            Flag::Broker => "--broker",
+            Flag::Runner => "--runner",
+            Flag::Gateway => "--gateway",
+            Flag::GatewayUser => "--gateway-user",
+        }
+    }
+
+    /// What it takes: a path, or a user.
+    fn needs(self) -> &'static str {
+        match self {
+            Flag::GatewayUser => "a user",
+            _ => "a path",
+        }
+    }
+}
+
+fn run(args: Vec<String>) -> i32 {
+    // Each flag's value, in `Flag`'s order: three paths and the gateway's user.
+    let mut values: [Option<String>; 4] = [None, None, None, None];
+    let mut it = args.into_iter();
+    while let Some(arg) = it.next() {
+        let flag = match arg.as_str() {
+            "--help" | "-h" => {
+                print!("{HELP}");
+                return 0;
+            }
+            "--broker" => Flag::Broker,
+            "--runner" => Flag::Runner,
+            "--gateway" => Flag::Gateway,
+            "--gateway-user" => Flag::GatewayUser,
+            other => usage(&format!("unknown argument {other:?}")),
+        };
+        let Some(value) = it.next().filter(|v| !v.is_empty()) else {
+            usage(&format!("{} needs {}", flag.word(), flag.needs()))
+        };
+        if values[flag as usize].replace(value).is_some() {
+            usage(&format!("{} is given twice", flag.word()));
+        }
+    }
+    let [broker, runner, gateway, gateway_user] = values;
+    // The default paths are the two programs' own, an old one included while only it is there
+    // (each says so); the gateway takes no default, and its unit's is this one
+    // (deploy/hostside-gateway.service).
+    let (broker, warn) = broker
+        .map(|p| (p, None))
+        .unwrap_or_else(hostsided::compat_hs36::default_config);
+    warned(warn);
+    let (runner, warn) = runner
+        .map(|p| (p, None))
+        .unwrap_or_else(hostside_runner::compat_hs36::default_config);
+    warned(warn);
+    let gateway = gateway.unwrap_or_else(|| DEFAULT_GATEWAY.to_string());
+
+    let mut report = Report::default();
+    if !hostside_runner::linux::is_root() {
+        report.note("not run as root: the three files have three owners, and the runner's check judges its files by theirs. Run it as root".to_string());
+    }
+    let gateway_uid = gateway_uid_of(
+        &gateway_user.unwrap_or_else(|| DEFAULT_GATEWAY_USER.to_string()),
+        &mut report,
+    );
+    let files = Files {
+        broker: Path::new(&broker),
+        runner: Path::new(&runner),
+        gateway: Path::new(&gateway),
+    };
+    let broker = own_check_broker(&broker, &mut report);
+    let runner = own_check_runner(&runner, &mut report);
+    let gateway = own_check_gateway(&gateway, gateway_uid, &mut report);
+    if let Some(broker) = broker.there() {
+        for finding in check(broker, runner.there(), gateway.there()) {
+            report.line(finding.level, finding.line(&files));
+        }
+    } else {
+        report.skipped_note(
+            "the three configs were not compared: the broker's did not pass its own check"
+                .to_string(),
+        );
+    }
+    report.summary();
+    if report.errors == 0 {
+        0
+    } else {
+        1
+    }
+}
+
+/// The uid of the gateway's user, for its file to be judged by. A user that is not there: said
+/// in a note, and root's alone.
+fn gateway_uid_of(user: &str, report: &mut Report) -> u32 {
+    match hostside_runner::linux::resolve_uid(user) {
+        Ok(uid) => uid,
+        Err(e) => {
+            report.note(format!(
+                "--gateway-user {user}: {e}: the gateway's file is judged as root's alone, so a file of its own user's is refused"
+            ));
+            0
+        }
+    }
+}
+
+fn usage(msg: &str) -> ! {
+    eprintln!("hostside-check: {msg}\n{USAGE}");
+    std::process::exit(2);
+}
+
+/// What a program says of an old default path it took: on stderr, behind the name, as they do.
+fn warned(warn: Option<String>) {
+    if let Some(w) = warn {
+        eprintln!("hostside-check: WARNING: {w}");
+    }
+}
+
+/// What was printed, for the summary and the exit: errors, warnings, and the notes that said
+/// checks were skipped.
+#[derive(Default)]
+struct Report {
+    errors: usize,
+    warnings: usize,
+    skipped: usize,
+}
+
+impl Report {
+    fn line(&mut self, level: Level, line: String) {
+        println!("{line}");
+        match level {
+            Level::Error => self.errors += 1,
+            Level::Warning => self.warnings += 1,
+        }
+    }
+
+    fn error(&mut self, line: String) {
+        self.line(Level::Error, format!("error: {line}"));
+    }
+
+    fn warning(&mut self, line: String) {
+        self.line(Level::Warning, format!("warning: {line}"));
+    }
+
+    fn note(&mut self, line: String) {
+        println!("note: {line}");
+    }
+
+    /// A note that says checks were skipped, counted for the summary.
+    fn skipped_note(&mut self, line: String) {
+        self.note(line);
+        self.skipped += 1;
+    }
+
+    fn summary(&self) {
+        let (errors, warnings) = (
+            counted(self.errors, "error"),
+            counted(self.warnings, "warning"),
+        );
+        let skipped = if self.skipped == 0 {
+            String::new()
+        } else {
+            format!(
+                "; {} said what was not checked",
+                counted(self.skipped, "note")
+            )
+        };
+        println!("hostside-check: {errors}, {warnings}{skipped}");
+    }
+}
+
+fn counted(n: usize, what: &str) -> String {
+    match n {
+        0 => format!("no {what}s"),
+        1 => format!("1 {what}"),
+        _ => format!("{n} {what}s"),
+    }
+}
+
+/// What became of reading a file.
+enum Read {
+    Text(String),
+    /// Nothing at the path (a dangling link is nothing here too).
+    Missing,
+    Unreadable(String),
+    NotToml(String),
+}
+
+fn read(path: &str) -> Read {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Read::Missing,
+        Err(e) => return Read::Unreadable(format!("cannot be read: {e}")),
+    };
+    match text.parse::<toml::Table>() {
+        Ok(_) => Read::Text(text),
+        Err(e) => Read::NotToml(format!("not TOML: {e}")),
+    }
+}
+
+/// A file that must be there: the run ends with 2 if it is not, cannot be read or is not TOML.
+fn read_required(path: &str) -> String {
+    match read(path) {
+        Read::Text(text) => text,
+        Read::Missing => unreadable(path, "not there"),
+        Read::Unreadable(why) | Read::NotToml(why) => unreadable(path, &why),
+    }
+}
+
+/// A file that may be absent: `None` then, and a note says what is skipped. One that is there
+/// and cannot be read, or is not TOML, ends the run with 2, as the broker's does.
+fn read_optional(path: &str, what: &str, checks: &str, report: &mut Report) -> Option<String> {
+    match read(path) {
+        Read::Text(text) => Some(text),
+        Read::Missing => {
+            report.skipped_note(format!(
+                "{path}: not there: the checks that need {what} were skipped ({checks})"
+            ));
+            None
+        }
+        Read::Unreadable(why) | Read::NotToml(why) => unreadable(path, &why),
+    }
+}
+
+fn unreadable(path: &str, why: &str) -> ! {
+    eprintln!("hostside-check: {path}: {why}");
+    std::process::exit(2);
+}
+
+/// A config that passed its own check, or why there is none to compare.
+enum Loaded<T> {
+    There(T),
+    /// Its file is not there; said, as the checks skipped with it.
+    Missing,
+    /// Its own check refused it; its problems are said.
+    Failed,
+}
+
+impl<T> Loaded<T> {
+    fn there(&self) -> Option<&T> {
+        match self {
+            Loaded::There(t) => Some(t),
+            _ => None,
+        }
+    }
+}
+
+/// The broker's file: its own rules, then what its `--check-config` asks of the host. The
+/// config when both hold, for the comparison; `Failed` when either did not.
+fn own_check_broker(path: &str, report: &mut Report) -> Loaded<BrokerConfig> {
+    let text = read_required(path);
+    let cfg = match BrokerConfig::parse_all(&text) {
+        Ok(cfg) => cfg,
+        Err(problems) => {
+            for p in problems {
+                report.error(format!("{path}: {p}"));
+            }
+            return Loaded::Failed;
+        }
+    };
+    let problems = cfg.host_problems();
+    if !problems.is_empty() {
+        for p in problems {
+            report.error(format!("{path}: {p}"));
+        }
+        return Loaded::Failed;
+    }
+    println!(
+        "ok: {path}: the broker's own rules hold ({} agent(s), {} runner(s))",
+        cfg.agents.len(),
+        cfg.runners.len()
+    );
+    for line in cfg
+        .old_name_lines(path)
+        .into_iter()
+        .chain(hostsided::compat_hs36::old_names_in(path, &text))
+        .chain(cfg.check_config_warnings(path))
+    {
+        report.warning(line);
+    }
+    Loaded::There(cfg)
+}
+
+/// The runner's file, through its own `load_and_check`: the config with its capability defaults
+/// filled in, as its service takes it.
+fn own_check_runner(path: &str, report: &mut Report) -> Loaded<RunnerConfig> {
+    let Some(text) = read_optional(
+        path,
+        "the runner's file",
+        "capabilities at the runner, the capability sockets, bundles, sizes and timeouts",
+        report,
+    ) else {
+        return Loaded::Missing;
+    };
+    match RunnerConfig::load_and_check(Path::new(path)) {
+        Ok((cfg, lines)) => {
+            println!("ok: {path}: the runner's own rules hold");
+            // Its report's `warning:` lines (the state filesystem), as its `--check-config` prints them.
+            for line in lines
+                .iter()
+                .filter_map(|l| l.strip_prefix("warning: ").map(|w| format!("{path}: {w}")))
+            {
+                report.warning(line);
+            }
+            for line in hostside_runner::compat_hs36::old_names_in(path, &text) {
+                report.warning(line);
+            }
+            Loaded::There(cfg)
+        }
+        Err(problems) => {
+            for p in problems {
+                report.error(with_path(path, &p));
+            }
+            report.skipped_note(format!("{path}: the checks that need the runner's file were skipped: it did not pass its own check"));
+            Loaded::Failed
+        }
+    }
+}
+
+/// The gateway's file, through its own `load_for` with its user's uid (its `conf_dir` fragments
+/// included): owned by root or by that user, as the gateway's own `--check-config` takes it. The
+/// credential files are not read: as root that would be the wrong user's answer (the gateway's
+/// own `--check-config`, as its user, is `scripts/install.sh --check`'s).
+fn own_check_gateway(path: &str, gateway_uid: u32, report: &mut Report) -> Loaded<GatewayConfig> {
+    let Some(text) = read_optional(
+        path,
+        "the gateway's file",
+        "grants against the menu, their scope and limits, and the capability sockets",
+        report,
+    ) else {
+        return Loaded::Missing;
+    };
+    match GatewayConfig::load_for(Path::new(path), gateway_uid) {
+        Ok(cfg) => {
+            println!(
+                "ok: {path}: the gateway's own rules hold ({} capabilities, {} upstreams)",
+                cfg.capabilities.len(),
+                cfg.upstreams.len()
+            );
+            for line in &cfg.warnings {
+                report.warning(line.clone());
+            }
+            // The two warnings its `--check-config` prints from here: said shorter.
+            for name in hostside_gateway::net::Net::private(&cfg.upstreams) {
+                report.warning(format!("{path}: upstreams.{name} sets allow_private: reached without the address rule, and perhaps without TLS"));
+            }
+            for name in cfg.pulls_without_head_key() {
+                report.warning(format!("{path}: capabilities.{name} opens pull requests without github_pull_head_key: a caller may open one from any branch"));
+            }
+            for line in hostside_gateway::compat_hs36::old_names_in(path, &text) {
+                report.warning(line);
+            }
+            Loaded::There(cfg)
+        }
+        Err(problems) => {
+            for p in problems {
+                report.error(with_path(path, &p));
+            }
+            report.skipped_note(format!("{path}: the checks that need the gateway's file were skipped: it did not pass its own check"));
+            Loaded::Failed
+        }
+    }
+}
+
+/// A program's own problem with its file, naming the file once: the programs' problems begin
+/// with the path, or with the path as Rust quotes it, or with neither (the runner's and the
+/// gateway's rules name a key alone, as their `--check-config` prints them).
+fn with_path(path: &str, problem: &str) -> String {
+    let starts = [format!("{path}:"), format!("{path:?}:")];
+    if starts.iter().any(|p| problem.starts_with(p.as_str())) {
+        problem.to_string()
+    } else {
+        format!("{path}: {problem}")
+    }
+}

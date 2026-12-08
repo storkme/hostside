@@ -1,0 +1,28 @@
+[package]
+name = "hostside-check"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "hostside-check: the broker's, the runner's and the gateway's configs read together, and the mistakes said that each program's own --check-config cannot see (docs/quickstart.md, docs/config-map.md)"
+publish.workspace = true
+
+[lib]
+name = "hostside_check"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hostside-check"
+path = "src/main.rs"
+
+# The three configs' own loaders and rules, as their programs use them: no feature of
+# theirs is turned on here (never the broker's `test-hooks`).
+[dependencies]
+serde_json.workspace = true
+toml.workspace = true
+hostsided = { path = "../broker" }
+hostside-runner = { path = "../runner" }
+hostside-gateway = { path = "../cap-gateway" }
+
+[dev-dependencies]
+tempfile = "3"

@@ -24,8 +24,8 @@ the code does. Where a spec and the code disagree, that is a finding.
 | [cap.md](cap.md) | **the capability gateway** (`hostside-gateway`): its menu and grants, its sockets, what it enforces, and how to write a tool behind it |
 | [recipes.md](recipes.md) | **by running it**: short scripts against a local stack of stand-ins, one feature each, and what is refused and by whom |
 | [cli.md](cli.md) | **`hostside`, the command-line client**: install, the socket, each command with an example, a build in a sandbox, the shell and what it does not handle |
-| [config-map.md](config-map.md) | **the files of [deploy/](../deploy/)**: which value in one must equal which in another, what happens when it does not, capacity worked through, and the words with more than one meaning |
-| [install.md](install.md) | **from a checkout to a running host**: build, `sudo scripts/install.sh`, the configs and the clients' socket lines, `--check`, start; what the script installs and never touches, upgrading, uninstalling |
+| [config-map.md](config-map.md) | **the files of [deploy/](../deploy/)**: which value in one must equal which in another, what happens when it does not, which of them `hostside-check` reports, capacity worked through, and the words with more than one meaning |
+| [install.md](install.md) | **from a checkout to a running host**: build, `sudo scripts/install.sh`, the configs and the clients' socket lines, `--check`, `hostside-check`, start; what the script installs and never touches, upgrading, uninstalling |
 | [quickstart.md](quickstart.md) | **the config, from nothing**: four setups, each one idea more than the last, as complete files in [examples/](../examples/) that a test loads |
 | [config-cookbook.md](config-cookbook.md) | **seven common setups**: the lines each adds to the files of deploy/, and how to check them |
 | [decisions/](decisions/) | **why**: one record per choice, and what was rejected |

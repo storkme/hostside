@@ -44,6 +44,7 @@ It has had no outside security review and has not been audited. Read
 | guest agent (`crates/agent`, `hostside-agent`) | PID 1 of a guest: the protocol over vsock, detached commands, the loopback bridge | [docs/engine.md](docs/engine.md) |
 | per-guest proxy (`crates/proxy`) | a checking SOCKS5 proxy, one process per guest, the guest's only way to the network | [docs/runner.md](docs/runner.md) |
 | capability gateway (`crates/cap-gateway`, `hostside-gateway`) | judges each capability call against a menu and a grant, then carries it out | [docs/cap.md](docs/cap.md) |
+| config check (`crates/check`, `hostside-check`) | the broker's, the runner's and the gateway's configs read together: what passes each program's own `--check-config` and fails at the first create | [docs/config-map.md](docs/config-map.md) |
 
 [docs/layout.md](docs/layout.md) maps the source tree. Why it is built so is
 in [docs/decisions/](docs/decisions/); [docs/README.md](docs/README.md) says
@@ -52,7 +53,11 @@ which document is the authority for what.
 The broker speaks to its runners alone, each over its Unix socket, and to a
 guest's agent through the runner's `open`: it dials nothing on the network.
 `hostsided --check-config [PATH]` validates a config, refuses a key the
-broker no longer knows, and starts nothing. A create boots a guest in about
+broker no longer knows, and starts nothing. Each program's `--check-config`
+reads its own file alone; `hostside-check` (as root) runs the three and then
+reads the three configs together, which is where a grant off the gateway's
+menu or a runner socket the broker does not name shows.
+A create boots a guest in about
 1.8 s on the first host it was deployed to ([docs/runner.md](docs/runner.md),
 [*Proving it*](docs/runner.md#proving-it)).
 
@@ -269,7 +274,10 @@ snippets: `scripts/install.sh` installs the units and the snippets
 [docs/config-map.md](docs/config-map.md) for which values must agree across
 them. `--check-config` checks a config against the host's users, so it passes only once the users exist. It does not look at the
 socket directories: make them with the client lines in
-`/etc/tmpfiles.d/hostside-clients.conf` before the first start.
+`/etc/tmpfiles.d/hostside-clients.conf` before the first start. Once the three
+files are in place, `sudo hostside-check` runs each program's own check and
+then the three against each other; `sudo scripts/install.sh --check` runs the
+four.
 
 ## Identity is the listener
 

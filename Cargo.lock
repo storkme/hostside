@@ -484,6 +484,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "hostside-check"
+version = "0.1.0"
+dependencies = [
+ "hostside-gateway",
+ "hostside-runner",
+ "hostsided",
+ "serde_json",
+ "tempfile",
+ "toml",
+]
+
+[[package]]
 name = "hostside-frame"
 version = "0.1.0"
 

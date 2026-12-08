@@ -161,7 +161,7 @@ yours, exactly 0444 (docs/runner.md, <em>Config</em>).</p>
 as a whole for a state directory on a filesystem of its own, 110 GiB or
 larger: <code>limits.disks_max_bytes</code> (100 GiB) and <code>limits.state_reserve_bytes</code>
 (10 GiB). Where <code>/var/lib/hostside-runner</code> sits on a smaller one, as on a 40 GB
-system disk, <code>hostside-runner</code>'s check (the first of <code>--check</code>'s three) ends with
+system disk, <code>hostside-runner</code>'s check (the first of <code>--check</code>'s) ends with
 a <code>warning:</code>, and the runner's log says the same at every start:
 <code>limits.disks_max_bytes (107374182400) and limits.state_reserve_bytes (10737418240) are 118111600640 bytes together, more than the state filesystem holds (N bytes): guests writing the disks they were admitted with can fill it; lower disks_max_bytes or give the state directory a larger filesystem</code>. It is a warning, not a refusal: the runner starts. It
 means the two limits cannot do their whole work there, since the disks are
@@ -200,6 +200,7 @@ client's unit.</p>
 <pre tabindex="0"><code class="language-sh">sudo systemd-tmpfiles --create /etc/tmpfiles.d/hostside-clients.conf   <span class="hl-comment"># once the lines are in</span>
 sudo systemd-tmpfiles --create /etc/tmpfiles.d/hostside-gateway-callers.conf           <span class="hl-comment"># the same, with host callers of the gateway</span>
 sudo scripts/install.sh --check
+sudo hostside-check                                      <span class="hl-comment"># the three configs against each other (--check runs it too)</span>
 sudo systemctl enable --now hostside-runner hostsided     <span class="hl-comment"># with the gateway: hostside-gateway hostside-runner hostsided</span>
 </code></pre>
 <p>A unit that cannot start, with a missing or broken config say, is not retried forever: after 10
@@ -211,9 +212,26 @@ the live <code>/</code>) runs each program's <code>--check-config</code> as its 
 runner's as root, the gateway's as <code>hostside-gateway</code> (skipped while
 <code>/etc/hostside-gateway/config.toml</code> is absent), the broker's as <code>hostside</code>.
 Each judges its own file, starts nothing and says one problem per line; a
-pass prints <code>hostside-runner: … is valid</code>, <code>ok: N capabilities, N upstreams, N host agents</code> and <code>config OK: …: N agent(s), N runner(s)</code>. All three pass
-before anything starts. A first call, as the client user, is
-<a href="quickstart.html">quickstart.md</a> §1's.</p>
+pass prints <code>hostside-runner: … is valid</code>, <code>ok: N capabilities, N upstreams, N host agents</code> and <code>config OK: …: N agent(s), N runner(s)</code>. Last comes
+<code>hostside-check</code>, as root: each file's own rules once more (the gateway's
+file judged by its user's uid, <code>--gateway-user</code>, and without its credential
+files, which are that user's to read), and then the three against each other,
+which none of the three does. Each reads its own file alone, so a grant that
+is not on the gateway's menu or over its ceiling, an agent with grants on a
+runner without capabilities, a runner socket the broker does not name, a
+bundle, a memory, a disk, a vCPU count or a session length the runner refuses
+passes all three and fails at the first create. <code>hostside-check</code> reports each
+as <code>error: &lt;file&gt;: &lt;key&gt;: &lt;sentence&gt;</code> (<a href="config-map.html">config-map.md</a> marks
+the rows it sees), takes the three installed paths by default (<code>--broker</code>,
+<code>--runner</code> and <code>--gateway</code> name others, and <code>--gateway-user</code> a user other than
+<code>hostside-gateway</code>), says in a note which checks were skipped when the
+runner's or the gateway's file is not there, and ends with one line,
+<code>hostside-check: N errors, N warnings</code>: exit 0 with no error, 1 with one, 2
+for a file that cannot be read or is not TOML. An install on the live <code>/</code>
+ends with it when the broker's config is there: its output, then a line to
+fix what it found before the units start, for the install itself does not
+fail on it. All pass before anything starts. A first call, as the client
+user, is <a href="quickstart.html">quickstart.md</a> §1's.</p>
 <h2 id="2-what-the-script-does">2. What the script does</h2>
 <p>As root, from the checkout. Every file is root's. The project's own files
 (the binaries, the kernel, the image, the units, the sysusers snippet, the
@@ -226,12 +244,12 @@ files,
 if absent, as commented templates, and never replaced. A directory is made
 if it is absent, with the owner and the mode below; one that exists keeps
 its own.</p>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th>path</th><th>owner:group</th><th>mode</th><th>from</th></tr></thead><tbody><tr><td><code>/etc/sysusers.d/hostside.conf</code></td><td>root:root</td><td>0644</td><td><code>deploy/hostside.sysusers.conf</code>, applied with <code>systemd-sysusers</code>: the users and groups <code>hostside</code> and <code>hostside-gateway</code>, uids allocated at the first run</td></tr><tr><td><code>/opt/hostside/</code>, <code>/opt/hostside-runner/</code>, <code>/opt/hostside-gateway/</code></td><td>root:root</td><td>0755</td><td>directories</td></tr><tr><td><code>/opt/hostside/hostsided</code></td><td>root:root</td><td>0755</td><td><code>target/release/hostsided</code></td></tr><tr><td><code>/opt/hostside-runner/hostside-runner</code>, <code>/opt/hostside-runner/hostside-proxy</code>, <code>/opt/hostside-runner/hostside-gateway-front</code></td><td>root:root</td><td>0755</td><td><code>target/release/</code></td></tr><tr><td><code>/opt/hostside-runner/jailer</code>, <code>/opt/hostside-runner/firecracker</code></td><td>root:root</td><td>0755</td><td>the cache's <code>jailer-v1.18.0-x86_64</code>, <code>firecracker-v1.18.0-x86_64</code></td></tr><tr><td><code>/opt/hostside-gateway/hostside-gateway</code></td><td>root:root</td><td>0755</td><td><code>target/release/hostside-gateway</code></td></tr><tr><td><code>/usr/local/bin/hostside</code></td><td>root:root</td><td>0755</td><td><code>target/release/hostside</code>; the client CLI, see <a href="cli.html">docs/cli.md</a></td></tr><tr><td><code>/usr/local/lib/hostside/</code></td><td>root:root</td><td>0755</td><td>directory holding the checksum record</td></tr><tr><td><code>/usr/local/lib/hostside/hostside.sha256</code></td><td>root:root</td><td>0644</td><td>the checksum record that marks what this script installed; written via sibling temp + rename; <code>--uninstall</code>/<code>--purge</code> leave a non-matching hostside alone</td></tr><tr><td><code>/var/lib/hostside-runner/</code></td><td>root:root</td><td>0700</td><td>directory</td></tr><tr><td><code>/var/lib/hostside-runner/images/</code></td><td>root:root</td><td>0755</td><td>directory</td></tr><tr><td><code>/var/lib/hostside-runner/images/vmlinux-6.18.62</code>, <code>/var/lib/hostside-runner/images/sandbox-base.ext4</code></td><td>root:root</td><td>0444</td><td>the cache's kernel, <code>image/out/</code>; copied sparse</td></tr><tr><td><code>/etc/systemd/system/hostsided.service</code>, <code>hostside-runner.service</code>, <code>hostside-gateway.service</code></td><td>root:root</td><td>0644</td><td><code>deploy/</code>, as they are</td></tr><tr><td><code>/etc/tmpfiles.d/hostside.conf</code></td><td>root:root</td><td>0644</td><td><code>deploy/hostside.tmpfiles.conf</code>: <code>/run/hostside</code> alone</td></tr><tr><td><code>/etc/tmpfiles.d/hostside-gateway.conf</code></td><td>root:root</td><td>0644</td><td><code>deploy/hostside-gateway.tmpfiles.conf</code>: <code>/run/hostside-gateway</code> alone</td></tr><tr><td><code>/run/hostside</code></td><td>root:root</td><td>0755</td><td><code>systemd-tmpfiles --create</code> on the two above</td></tr><tr><td><code>/run/hostside-gateway</code></td><td>hostside-gateway:hostside-gateway</td><td>0755</td><td>the same</td></tr><tr><td><code>/etc/hostside/</code></td><td>root:hostside</td><td>0750</td><td>directory, for config.toml and runner.toml</td></tr><tr><td><code>/etc/hostside-gateway/</code>, <code>/etc/hostside-gateway/conf.d/</code></td><td>root:hostside-gateway</td><td>0750</td><td>directories</td></tr><tr><td><code>/etc/hostside-gateway/keys/</code></td><td>hostside-gateway:hostside-gateway</td><td>0700</td><td>directory</td></tr><tr><td><code>/etc/tmpfiles.d/hostside-clients.conf</code></td><td>root:root</td><td>0644</td><td>written once, if absent, as a commented template; never replaced</td></tr><tr><td><code>/etc/tmpfiles.d/hostside-gateway-callers.conf</code></td><td>root:root</td><td>0644</td><td>the same, for host callers of the gateway</td></tr></tbody></table></div>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>path</th><th>owner:group</th><th>mode</th><th>from</th></tr></thead><tbody><tr><td><code>/etc/sysusers.d/hostside.conf</code></td><td>root:root</td><td>0644</td><td><code>deploy/hostside.sysusers.conf</code>, applied with <code>systemd-sysusers</code>: the users and groups <code>hostside</code> and <code>hostside-gateway</code>, uids allocated at the first run</td></tr><tr><td><code>/opt/hostside/</code>, <code>/opt/hostside-runner/</code>, <code>/opt/hostside-gateway/</code></td><td>root:root</td><td>0755</td><td>directories</td></tr><tr><td><code>/opt/hostside/hostsided</code></td><td>root:root</td><td>0755</td><td><code>target/release/hostsided</code></td></tr><tr><td><code>/opt/hostside/hostside-check</code></td><td>root:root</td><td>0755</td><td><code>target/release/hostside-check</code>; the three configs against each other, as root at the end of an install and in <code>--check</code></td></tr><tr><td><code>/opt/hostside-runner/hostside-runner</code>, <code>/opt/hostside-runner/hostside-proxy</code>, <code>/opt/hostside-runner/hostside-gateway-front</code></td><td>root:root</td><td>0755</td><td><code>target/release/</code></td></tr><tr><td><code>/opt/hostside-runner/jailer</code>, <code>/opt/hostside-runner/firecracker</code></td><td>root:root</td><td>0755</td><td>the cache's <code>jailer-v1.18.0-x86_64</code>, <code>firecracker-v1.18.0-x86_64</code></td></tr><tr><td><code>/opt/hostside-gateway/hostside-gateway</code></td><td>root:root</td><td>0755</td><td><code>target/release/hostside-gateway</code></td></tr><tr><td><code>/usr/local/bin/hostside</code></td><td>root:root</td><td>0755</td><td><code>target/release/hostside</code>; the client CLI, see <a href="cli.html">docs/cli.md</a></td></tr><tr><td><code>/usr/local/lib/hostside/</code></td><td>root:root</td><td>0755</td><td>directory holding the checksum record</td></tr><tr><td><code>/usr/local/lib/hostside/hostside.sha256</code></td><td>root:root</td><td>0644</td><td>the checksum record that marks what this script installed; written via sibling temp + rename; <code>--uninstall</code>/<code>--purge</code> leave a non-matching hostside alone</td></tr><tr><td><code>/var/lib/hostside-runner/</code></td><td>root:root</td><td>0700</td><td>directory</td></tr><tr><td><code>/var/lib/hostside-runner/images/</code></td><td>root:root</td><td>0755</td><td>directory</td></tr><tr><td><code>/var/lib/hostside-runner/images/vmlinux-6.18.62</code>, <code>/var/lib/hostside-runner/images/sandbox-base.ext4</code></td><td>root:root</td><td>0444</td><td>the cache's kernel, <code>image/out/</code>; copied sparse</td></tr><tr><td><code>/etc/systemd/system/hostsided.service</code>, <code>hostside-runner.service</code>, <code>hostside-gateway.service</code></td><td>root:root</td><td>0644</td><td><code>deploy/</code>, as they are</td></tr><tr><td><code>/etc/tmpfiles.d/hostside.conf</code></td><td>root:root</td><td>0644</td><td><code>deploy/hostside.tmpfiles.conf</code>: <code>/run/hostside</code> alone</td></tr><tr><td><code>/etc/tmpfiles.d/hostside-gateway.conf</code></td><td>root:root</td><td>0644</td><td><code>deploy/hostside-gateway.tmpfiles.conf</code>: <code>/run/hostside-gateway</code> alone</td></tr><tr><td><code>/run/hostside</code></td><td>root:root</td><td>0755</td><td><code>systemd-tmpfiles --create</code> on the two above</td></tr><tr><td><code>/run/hostside-gateway</code></td><td>hostside-gateway:hostside-gateway</td><td>0755</td><td>the same</td></tr><tr><td><code>/etc/hostside/</code></td><td>root:hostside</td><td>0750</td><td>directory, for config.toml and runner.toml</td></tr><tr><td><code>/etc/hostside-gateway/</code>, <code>/etc/hostside-gateway/conf.d/</code></td><td>root:hostside-gateway</td><td>0750</td><td>directories</td></tr><tr><td><code>/etc/hostside-gateway/keys/</code></td><td>hostside-gateway:hostside-gateway</td><td>0700</td><td>directory</td></tr><tr><td><code>/etc/tmpfiles.d/hostside-clients.conf</code></td><td>root:root</td><td>0644</td><td>written once, if absent, as a commented template; never replaced</td></tr><tr><td><code>/etc/tmpfiles.d/hostside-gateway-callers.conf</code></td><td>root:root</td><td>0644</td><td>the same, for host callers of the gateway</td></tr></tbody></table></div>
 <p>A directory it has to make (<code>/etc/sysusers.d</code>, <code>/etc/systemd/system</code>,
 <code>/etc/tmpfiles.d</code>, <code>/opt</code>, <code>/var/lib</code>, …) is 0755 root:root whatever the
 umask; then <code>systemctl daemon-reload</code>.</p>
-<p>It never touches: a config file, a key or a fragment (<code>--check</code> is the
-only thing it runs on them); an existing directory's owner or mode;
+<p>It never touches: a config file, a key or a fragment (<code>--check</code> and the
+<code>hostside-check</code> at the end of an install only read them); an existing directory's owner or mode;
 <code>/var/lib/hostside</code> and <code>/var/lib/hostside-gateway</code>, which the units'
 <code>StateDirectory=</code> makes, 0700, at the first start; everything in
 <code>/var/lib/hostside-runner</code> but the two files it replaces there,
@@ -244,7 +262,10 @@ or group. It enables, starts, stops and restarts nothing.</p>
 users and groups are read from <code>DIR/etc/passwd</code> and <code>DIR/etc/group</code>,
 <code>systemd-sysusers</code> and <code>systemd-tmpfiles</code> get <code>--root</code>, and
 <code>--uninstall --purge</code> gives <code>userdel</code> and <code>groupdel</code> <code>--prefix</code> (the same
-<code>DIR</code>, made absolute); <code>systemctl</code> is not run. Every path its summaries name
+<code>DIR</code>, made absolute); <code>systemctl</code> is not run, and neither is
+<code>hostside-check</code>, which judges the configs against the live host (a line
+says so when the broker's config is staged; <code>--check</code> on the host, once
+<code>DIR</code> is its <code>/</code>, runs it). Every path its summaries name
 is the staged one, under <code>DIR</code>; the commands in them are the host's, to be
 run once <code>DIR</code> is its <code>/</code> (<code>sudo systemd-tmpfiles --create /etc/tmpfiles.d/hostside-clients.conf</code>, never a path under <code>DIR</code>),
 and one line says so. <code>--cache DIR</code> names another
@@ -293,7 +314,7 @@ your configs</em> step follows. Under the last two headings it is no upgrade:
 the units are new to systemd and none is enabled. The lines under the
 three headings are the same:</p>
 <ul>
-<li><code>Replaced:</code> the groups of files that were there (the eight binaries, the
+<li><code>Replaced:</code> the groups of files that were there (the nine binaries, the
 kernel file, the guest image, the three units, the sysusers snippet and
 the two program tmpfiles files), each for itself; after an <code>--uninstall</code>,
 <code>Replaced: the kernel file and the guest image.</code> and <code>Installed anew (absent before):</code> the rest. Over configs alone, <code>Replaced: nothing, as none of the project's files was there; all of them are installed anew.</code>
@@ -339,7 +360,7 @@ sudo scripts/install.sh --migrate
 <p><code>--uninstall</code> stops and disables <code>hostsided</code>, <code>hostside-gateway</code>, then
 <code>hostside-runner</code>: stopping <code>hostside-runner</code> ends every guest, since its unit kills
 the whole control group (<code>KillMode=control-group</code>), the guests' proxies
-with it. It then removes the eight binaries,
+with it. It then removes the nine binaries,
 the <code>/opt</code> directories once empty, the three units,
 <code>/etc/tmpfiles.d/hostside.conf</code>,
 <code>/etc/tmpfiles.d/hostside-gateway.conf</code>, the sysusers snippet and the empty

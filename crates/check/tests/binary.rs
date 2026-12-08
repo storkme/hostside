@@ -1,0 +1,399 @@
+//! The `hostside-check` binary, end to end, on files of its own: the exit codes, the lines in
+//! the daemons' form, and what is said of a file that is not there. As any user: the files are
+//! this one's, so the runner's own check (which judges the jail's files root's) refuses them
+//! when it is not root, and that is asserted as what it is. The gateway's file is this one's
+//! too, so the gateway's user is named as this one (`run`): the default, `hostside-gateway`,
+//! is another user's on a host that has it.
+
+use std::path::Path;
+use std::process::{Command, Output};
+
+/// The first line of stdout when the run is not root's: taken off before a test looks, as
+/// whether it is there is the host's, not the test's.
+const NOT_ROOT: &str =
+    "note: not run as root: the three files have three owners, and the runner's check judges its files by theirs. Run it as root\n";
+
+/// The binary's exit, stdout and stderr, the gateway's user being this one.
+fn run(dir: &Path, args: &[&str]) -> (Option<i32>, String, String) {
+    use std::os::unix::fs::MetadataExt;
+    let user = std::fs::metadata(dir).unwrap().uid().to_string();
+    let mut all = vec!["--gateway-user", user.as_str()];
+    all.extend_from_slice(args);
+    run_as(dir, &all)
+}
+
+/// [`run`] with the arguments as they are given.
+fn run_as(dir: &Path, args: &[&str]) -> (Option<i32>, String, String) {
+    let out: Output = Command::new(env!("CARGO_BIN_EXE_hostside-check"))
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stdout = stdout.strip_prefix(NOT_ROOT).unwrap_or(&stdout).to_string();
+    (
+        out.status.code(),
+        stdout,
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+const BROKER: &str = r#"
+db_path = ":memory:"
+[runners.main]
+socket = "/run/hostside-runner/api.sock"
+[agents.assistant]
+listen = { path = "/run/hostside/assistant/api.sock", uid = 1001 }
+[agents.assistant.grants."notes.read"]
+"#;
+
+const GATEWAY: &str = r#"
+db_path = "/tmp/hostside-gateway/audit.db"
+[listen]
+front_sock = "/run/hostside-gateway/front.sock"
+register_sock = "/run/hostside-gateway/register.sock"
+[upstreams.notes]
+kind = "unix"
+socket = "/run/notes/cap.sock"
+[capabilities."notes.read"]
+kind = "backend"
+upstream = "notes"
+methods = ["GET"]
+allow_prefixes = ["/read"]
+ceiling = { per_day = 100, per_minute = 10, concurrent = 2, body_max_bytes = 1024, response_max_bytes = 65536 }
+"#;
+
+const RUNNER_SKIPPED: &str =
+    "note: none.toml: not there: the checks that need the runner's file were skipped (capabilities at the runner, the capability sockets, bundles, sizes and timeouts)\n";
+const GATEWAY_SKIPPED: &str =
+    "note: none.toml: not there: the checks that need the gateway's file were skipped (grants against the menu, their scope and limits, and the capability sockets)\n";
+/// Said when the gateway's file is there and its own check refused it.
+const GATEWAY_REFUSED: &str =
+    "note: gateway.toml: the checks that need the gateway's file were skipped: it did not pass its own check\n";
+
+/// The runner's file, naming files under `dir` for the jail, and a `[limits]` too small for any
+/// state filesystem to be warned about.
+fn runner_text(dir: &Path) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = dir.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    for name in ["jailer", "firecracker", "hostside-proxy"] {
+        let p = bin.join(name);
+        std::fs::write(&p, b"#!").unwrap();
+        let mut m = std::fs::metadata(&p).unwrap().permissions();
+        m.set_mode(0o755);
+        std::fs::set_permissions(&p, m).unwrap();
+    }
+    let img = dir.join("img");
+    std::fs::create_dir(&img).unwrap();
+    for name in ["vmlinux", "sandbox-base.ext4"] {
+        std::fs::write(img.join(name), b"img").unwrap();
+    }
+    let state = dir.join("state");
+    std::fs::create_dir(&state).unwrap();
+    format!(
+        "listen = {{ path = \"/run/hostside-runner/api.sock\", uid = \"hostside\" }}\nstate_dir = {:?}\njailer = {:?}\nfirecracker = {:?}\nproxy = {:?}\nkernel = {:?}\nimage = {:?}\nvm_uid_base = 900000\nproxy_uid_base = 910000\nslots = 2\n[limits]\ndisks_max_bytes = 1\nstate_reserve_bytes = 1\n",
+        state.display(),
+        bin.join("jailer").display(),
+        bin.join("firecracker").display(),
+        bin.join("hostside-proxy").display(),
+        img.join("vmlinux").display(),
+        img.join("sandbox-base.ext4").display(),
+    )
+}
+
+fn write(dir: &Path, name: &str, text: &str) -> String {
+    std::fs::write(dir.join(name), text).unwrap();
+    name.to_string()
+}
+
+#[test]
+fn help_and_a_wrong_argument() {
+    let dir = tempfile::tempdir().unwrap();
+    let (code, out, err) = run(dir.path(), &["--help"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        out.starts_with(
+            "hostside-check: the broker's, the runner's and the gateway's configs read together"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains("[--broker PATH] [--runner PATH] [--gateway PATH] [--gateway-user NAME]"),
+        "{out}"
+    );
+    assert!(out.contains("Exit 0 with no error (a warning is none), 1 with an error, 2 for a file that cannot be read"), "{out}");
+    for args in [
+        vec!["--broke"],
+        vec!["--runner"],
+        vec!["--broker", ""],
+        vec!["--broker", "a", "--broker", "b"],
+    ] {
+        let (code, _, err) = run(dir.path(), &args);
+        assert_eq!(code, Some(2), "{args:?}: {err}");
+        assert!(
+            err.starts_with("hostside-check: ") && err.contains("usage: hostside-check"),
+            "{args:?}: {err}"
+        );
+    }
+    for (args, said) in [
+        (vec!["--gateway-user"], "--gateway-user needs a user"),
+        (
+            vec!["--gateway-user", "a", "--gateway-user", "b"],
+            "--gateway-user is given twice",
+        ),
+    ] {
+        let (code, _, err) = run_as(dir.path(), &args);
+        assert_eq!(code, Some(2), "{args:?}: {err}");
+        assert!(
+            err.starts_with(&format!("hostside-check: {said}")),
+            "{args:?}: {err}"
+        );
+    }
+}
+
+#[test]
+fn a_file_that_is_not_there_or_not_toml_ends_the_run_with_2() {
+    let dir = tempfile::tempdir().unwrap();
+    let (code, out, err) = run(dir.path(), &["--broker", "none.toml"]);
+    assert_eq!(code, Some(2));
+    assert_eq!(err, "hostside-check: none.toml: not there\n");
+    assert!(out.is_empty(), "{out}");
+    write(
+        dir.path(),
+        "broken.toml",
+        "db_path = \":memory:\"\n[agents.a\n",
+    );
+    let (code, out, err) = run(dir.path(), &["--broker", "broken.toml"]);
+    assert_eq!(code, Some(2));
+    assert!(
+        err.starts_with("hostside-check: broken.toml: not TOML: "),
+        "{err}"
+    );
+    assert!(out.is_empty(), "{out}");
+    // A runner's or gateway's file that is there and is not TOML is as bad.
+    let broker = write(dir.path(), "config.toml", BROKER);
+    let (code, _, err) = run(
+        dir.path(),
+        &[
+            "--broker",
+            &broker,
+            "--runner",
+            "none.toml",
+            "--gateway",
+            "broken.toml",
+        ],
+    );
+    assert_eq!(code, Some(2), "{err}");
+    assert!(
+        err.starts_with("hostside-check: broken.toml: not TOML: "),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_config_that_fails_its_own_check_is_not_compared() {
+    let dir = tempfile::tempdir().unwrap();
+    let broker = write(dir.path(), "config.toml", "db_path = \":memory:\"\n[runners.r]\nsocket = \"runner.sock\"\n[agents.a]\nlisten = { path = \"/x/a.sock\", uid = 1 }\n");
+    let gateway = write(dir.path(), "gateway.toml", GATEWAY);
+    let (code, out, err) = run(
+        dir.path(),
+        &[
+            "--broker",
+            &broker,
+            "--runner",
+            "none.toml",
+            "--gateway",
+            &gateway,
+        ],
+    );
+    assert!(err.is_empty(), "{err}");
+    assert_eq!(
+        out,
+        format!(
+            "error: config.toml: runner r: socket must be an absolute path\n\
+             {RUNNER_SKIPPED}\
+             ok: gateway.toml: the gateway's own rules hold (1 capabilities, 1 upstreams)\n\
+             note: the three configs were not compared: the broker's did not pass its own check\n\
+             hostside-check: 1 error, no warnings; 2 notes said what was not checked\n"
+        )
+    );
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn the_grants_are_judged_against_the_menu_without_a_runner() {
+    let dir = tempfile::tempdir().unwrap();
+    let broker = write(dir.path(), "config.toml", BROKER);
+    let gateway = write(dir.path(), "gateway.toml", GATEWAY);
+    // On the menu: nothing to say, with the runner's file not there.
+    let (code, out, err) = run(
+        dir.path(),
+        &[
+            "--broker",
+            &broker,
+            "--runner",
+            "none.toml",
+            "--gateway",
+            &gateway,
+        ],
+    );
+    assert!(err.is_empty(), "{err}");
+    assert_eq!(
+        out,
+        format!(
+            "ok: config.toml: the broker's own rules hold (1 agent(s), 1 runner(s))\n\
+             {RUNNER_SKIPPED}\
+             ok: gateway.toml: the gateway's own rules hold (1 capabilities, 1 upstreams)\n\
+             hostside-check: no errors, no warnings; 1 note said what was not checked\n"
+        )
+    );
+    assert_eq!(code, Some(0), "{out}");
+    // A grant over the ceiling, and one off the menu: the daemons' line, with the key between.
+    let off = BROKER.replace(
+        "[agents.assistant.grants.\"notes.read\"]",
+        "[agents.assistant.grants.\"notes.read\"]\nlimits = { per_day = 101 }\n[agents.assistant.grants.\"notes.wrie\"]",
+    );
+    let broker = write(dir.path(), "config.toml", &off);
+    let (code, out, err) = run(
+        dir.path(),
+        &[
+            "--broker",
+            &broker,
+            "--runner",
+            "none.toml",
+            "--gateway",
+            &gateway,
+        ],
+    );
+    assert!(err.is_empty(), "{err}");
+    assert_eq!(
+        out,
+        format!(
+            "ok: config.toml: the broker's own rules hold (1 agent(s), 1 runner(s))\n\
+             {RUNNER_SKIPPED}\
+             ok: gateway.toml: the gateway's own rules hold (1 capabilities, 1 upstreams)\n\
+             error: config.toml: agents.assistant.grants.\"notes.read\".limits.per_day: over_ceiling: per_day = 101, and the capability's ceiling is 100\n\
+             error: config.toml: agents.assistant.grants.\"notes.wrie\": not on the gateway's menu (has: notes.read)\n\
+             hostside-check: 2 errors, no warnings; 1 note said what was not checked\n"
+        )
+    );
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn the_runners_own_check_runs_as_its_program_does() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir().unwrap();
+    let runner = write(dir.path(), "runner.toml", &runner_text(dir.path()));
+    let broker = write(dir.path(), "config.toml", BROKER);
+    let (code, out, err) = run(
+        dir.path(),
+        &[
+            "--broker",
+            &broker,
+            "--runner",
+            &runner,
+            "--gateway",
+            "none.toml",
+        ],
+    );
+    assert!(err.is_empty(), "{err}");
+    assert!(
+        out.contains("ok: config.toml: the broker's own rules hold"),
+        "{out}"
+    );
+    assert!(out.contains(GATEWAY_SKIPPED), "{out}");
+    if hostside_runner::linux::is_root() {
+        // The files are root's, as the runner's check wants them: the runner passes, and the
+        // comparison runs. The runner has no cap_service_uid, and the agent has a grant.
+        assert!(
+            out.contains("ok: runner.toml: the runner's own rules hold\n"),
+            "{out}"
+        );
+        assert!(out.contains("error: config.toml: agents.assistant.grants: every create of assistant with grants fails"), "{out}");
+        assert!(
+            out.ends_with(
+                "hostside-check: 1 error, no warnings; 1 note said what was not checked\n"
+            ),
+            "{out}"
+        );
+    } else {
+        // The files are this user's: the runner's own check refuses them (the jail's five), each
+        // in the daemons' form with the file named, and the runner is not compared.
+        let uid = std::fs::metadata(dir.path()).unwrap().uid();
+        assert!(
+            out.contains(&format!(
+                "error: runner.toml: jailer: {} is owned by uid {uid}, not root\n",
+                dir.path().join("bin/jailer").display()
+            )),
+            "{out}"
+        );
+        assert!(out.contains("error: runner.toml: image: "), "{out}");
+        assert!(out.contains("note: runner.toml: the checks that need the runner's file were skipped: it did not pass its own check\n"), "{out}");
+        assert!(
+            out.ends_with(
+                "hostside-check: 5 errors, no warnings; 2 notes said what was not checked\n"
+            ),
+            "{out}"
+        );
+    }
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn the_gateways_file_is_judged_by_its_users() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir().unwrap();
+    let broker = write(dir.path(), "config.toml", BROKER);
+    let gateway = write(dir.path(), "gateway.toml", GATEWAY);
+    // The file is the gateway's user's: root gives it to a uid of its own (an install's gateway
+    // has one); without root it stays this test's, which is the user named then.
+    let gateway_user = if hostside_runner::linux::is_root() {
+        let uid = 930_000;
+        hostside_runner::linux::chown(&dir.path().join("gateway.toml"), uid, uid).unwrap();
+        uid
+    } else {
+        std::fs::metadata(dir.path()).unwrap().uid()
+    };
+    fn args<'a>(broker: &'a str, gateway: &'a str, user: &'a str) -> Vec<&'a str> {
+        vec![
+            "--broker",
+            broker,
+            "--runner",
+            "none.toml",
+            "--gateway",
+            gateway,
+            "--gateway-user",
+            user,
+        ]
+    }
+    // Judged as its user's: taken, and the grants are judged against its menu.
+    let user = gateway_user.to_string();
+    let (code, out, err) = run_as(dir.path(), &args(&broker, &gateway, &user));
+    assert!(err.is_empty(), "{err}");
+    assert!(
+        out.contains(
+            "ok: gateway.toml: the gateway's own rules hold (1 capabilities, 1 upstreams)\n"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.ends_with("hostside-check: no errors, no warnings; 1 note said what was not checked\n"),
+        "{out}"
+    );
+    assert_eq!(code, Some(0), "{out}");
+    // A user that is not there: a note, and root's alone, by which the file is another user's:
+    // refused by its owner, and the checks that need the gateway's file skipped.
+    let nobody = "hostside-check-no-such-user";
+    let (code, out, err) = run_as(dir.path(), &args(&broker, &gateway, nobody));
+    assert!(err.is_empty(), "{err}");
+    assert!(out.contains(&format!("note: --gateway-user {nobody}: no user named {nobody}: the gateway's file is judged as root's alone, so a file of its own user's is refused\n")), "{out}");
+    assert!(out.contains(&format!("error: gateway.toml: owned by uid {gateway_user}, neither root nor the gateway's own\n")), "{out}");
+    assert!(out.contains(GATEWAY_REFUSED), "{out}");
+    assert!(
+        out.ends_with("hostside-check: 1 error, no warnings; 2 notes said what was not checked\n"),
+        "{out}"
+    );
+    assert_eq!(code, Some(1), "{out}");
+}

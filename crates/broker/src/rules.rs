@@ -249,8 +249,7 @@ pub fn plan_create(
     }
     let max_vcpus = cfg.budget(agent).max_vcpus as u64;
     let vcpus = opt_clamped(m, "vcpus", max_vcpus)?.unwrap_or(1) as i64;
-    let timeout = opt_clamped(m, "timeout_ms", a.timeout_max_ms)?
-        .unwrap_or_else(|| a.timeout_default_ms.unwrap_or_else(|| a.timeout_max_ms.min(300_000)));
+    let timeout = opt_clamped(m, "timeout_ms", a.timeout_max_ms)?.unwrap_or_else(|| a.timeout_default());
     // Sizes are refused over the cap, never clamped (SPEC.md, *Limits*).
     let mem_mb = opt_pos(m, "mem_mb", "mem_mib")?.unwrap_or(a.mem_mib_default);
     if mem_mb > a.mem_mib_max {

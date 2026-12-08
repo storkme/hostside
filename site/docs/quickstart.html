@@ -107,6 +107,19 @@ are yours to make.
 <a href="config-cookbook.html">config-cookbook.md</a> has more setups, as additions to
 deploy/'s fuller files, and <a href="config-map.html">config-map.md</a> says which values
 must agree across the files.</p>
+<p>Once the files are in place, before the units start, run <code>hostside-check</code>,
+as root (<code>sudo hostside-check</code>; <code>sudo scripts/install.sh --check</code> runs it
+after the three programs' own checks, and an install ends with it). Each
+program's <code>--check-config</code> reads its own file alone, so a grant that is not
+on the gateway's menu, or over its ceiling, a runner socket the broker does
+not name, a bundle, a memory, a disk, a vCPU count or a session length the
+runner refuses, all pass them and fail at the first create.
+<code>hostside-check</code> runs the three checks, then reads the files together and
+names each mistake by its file and key (<code>error: /etc/hostside/config.toml: agents.assistant.grants."git.puush": not on the gateway's menu (has: …)</code>),
+and must end <code>hostside-check: no errors</code> before anything starts. It takes
+the installed paths by default; <code>--broker</code>, <code>--runner</code> and <code>--gateway</code> name
+others, and a runner or gateway file that is not there is no error (a note
+says which checks were skipped).</p>
 <h2 id="1-run-commands">1. Run commands</h2>
 <p>One client, <code>assistant</code>: in the config, one agent. It gets sandboxes with
 no network and no capability. Two programs: the broker, which the client
@@ -291,7 +304,10 @@ sockets, the gateway's <code>[listen]</code> paths.</p>
 <p>A grant gives this agent's sandboxes one capability of the menu, narrowed
 by <code>scope</code>: here one repository, and branches under <code>bot/</code>. The names must
 be the menu's. Two grants share one scope, so it is named once in
-<code>[agents.assistant.scopes.pr]</code> and they take it as <code>scope = "pr"</code>.</p>
+<code>[agents.assistant.scopes.pr]</code> and they take it as <code>scope = "pr"</code>. Neither
+program can see a name that is not on the menu, each reading its own file
+alone: <code>hostside-check</code> reads the two together and says so (the runner's
+file too, which must have capabilities on for an agent with grants).</p>
 <p>A create names the grants it wants. With none named it gets none here:
 this agent has no <code>default_grant_set</code>.</p>
 <pre tabindex="0"><code class="language-sh"><span class="hl-var">box</span><span class="hl-punct">=</span><span class="hl-punct">$(</span>sudo -u assistant hostside new --task pr --grant git.fetch --grant git.push --grant github.pr<span class="hl-punct">)</span>

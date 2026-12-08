@@ -137,7 +137,7 @@ SPARSE_KERNEL_BYTES=2097152
 write_fake_artifacts() {
     local tag="$1"
     local bin
-    for bin in hostsided hostside-runner hostside-proxy hostside-gateway-front hostside-gateway hostside; do
+    for bin in hostsided hostside-check hostside-runner hostside-proxy hostside-gateway-front hostside-gateway hostside; do
         printf '%s-%s\n' "$tag" "$bin" > "${FAKE_REPO}/target/release/${bin}"
         chmod 0755 "${FAKE_REPO}/target/release/${bin}"
     done
@@ -414,7 +414,7 @@ fi
 if ! PATH="${NOSYS_BIN}" "${FAKE_REPO}/scripts/install.sh" --uninstall --dry-run > "$NOSYS_DRY_OUT" 2>&1; then
     fail "--uninstall --dry-run without systemd's tools on PATH was refused"
 fi
-grep -Fxq '19 paths and 3 units were already absent (--verbose lists them).' "$NOSYS_DRY_OUT" \
+grep -Fxq '20 paths and 3 units were already absent (--verbose lists them).' "$NOSYS_DRY_OUT" \
     || fail "--uninstall --dry-run without systemctl did not count the absent units and paths"
 if grep -Fq 'command not found' "$NOSYS_DRY_OUT"; then
     fail "--uninstall --dry-run without systemctl printed a shell's 'command not found'"
@@ -484,6 +484,7 @@ assert_entry d "${STAGE}/opt/hostside" "0:0" "755"
 assert_entry d "${STAGE}/opt/hostside-runner" "0:0" "755"
 assert_entry d "${STAGE}/opt/hostside-gateway" "0:0" "755"
 assert_entry f "${STAGE}/opt/hostside/hostsided" "0:0" "755"
+assert_entry f "${STAGE}/opt/hostside/hostside-check" "0:0" "755"
 assert_entry f "${STAGE}/opt/hostside-runner/hostside-runner" "0:0" "755"
 assert_entry f "${STAGE}/opt/hostside-runner/hostside-proxy" "0:0" "755"
 assert_entry f "${STAGE}/opt/hostside-runner/hostside-gateway-front" "0:0" "755"
@@ -618,6 +619,7 @@ cmp -s "${FAKE_REPO}/deploy/hostside.sysusers.conf" "${STAGE}/etc/sysusers.d/hos
     || fail "second run did not replace changed hostside.conf sysusers"
 
 assert_content "${STAGE}/opt/hostside/hostsided" "v2-hostsided"
+assert_content "${STAGE}/opt/hostside/hostside-check" "v2-hostside-check"
 assert_content "${STAGE}/opt/hostside-runner/hostside-runner" "v2-hostside-runner"
 assert_content "${STAGE}/opt/hostside-runner/hostside-proxy" "v2-hostside-proxy"
 assert_content "${STAGE}/opt/hostside-runner/hostside-gateway-front" "v2-hostside-gateway-front"
@@ -670,7 +672,7 @@ assert_enable_advice() {
 
 grep -Fxq "Upgraded an existing install (found: ${STAGE}/etc/systemd/system/hostsided.service)." "$UPGRADE_OUT" \
     || fail "second run did not print the upgrade summary's heading, naming what it found"
-grep -Fxq 'Replaced: the eight binaries, the kernel file, the guest image, the three units, the sysusers snippet and the two program tmpfiles files.' "$UPGRADE_OUT" \
+grep -Fxq 'Replaced: the nine binaries, the kernel file, the guest image, the three units, the sysusers snippet and the two program tmpfiles files.' "$UPGRADE_OUT" \
     || fail "upgrade summary did not list what it replaced, the kernel file and the guest image each"
 if grep -Fq 'Installed anew' "$UPGRADE_OUT"; then
     fail "upgrade summary listed something as installed anew though every file was there"
@@ -768,6 +770,7 @@ RUNNER_RUN_NOTE="${STAGE}/run/hostside-runner is the RuntimeDirectory= of the ru
 
 for removed in \
     "${STAGE}/opt/hostside/hostsided" \
+    "${STAGE}/opt/hostside/hostside-check" \
     "${STAGE}/opt/hostside" \
     "${STAGE}/opt/hostside-runner/hostside-runner" \
     "${STAGE}/opt/hostside-runner/hostside-proxy" \
@@ -837,8 +840,8 @@ if grep -Fq 'Not found (already absent):' "$UNINSTALL2_OUT"; then
 fi
 UNINSTALL_EMPTY_OUT="${TMP_DIR}/uninstall-empty.out"
 "${FAKE_REPO}/scripts/install.sh" --uninstall --root "$DRY_STAGE" > "$UNINSTALL_EMPTY_OUT"
-# 13 managed files and 3 /opt directories: all paths, so the line names paths alone.
-grep -Fxq '19 paths were already absent (--verbose lists them).' "$UNINSTALL_EMPTY_OUT" \
+# 14 managed files and 3 /opt directories: all paths, so the line names paths alone.
+grep -Fxq '20 paths were already absent (--verbose lists them).' "$UNINSTALL_EMPTY_OUT" \
     || fail "--uninstall on empty root did not count the missing paths on one line"
 if grep -Eq '^  ' "$UNINSTALL_EMPTY_OUT"; then
     fail "--uninstall on empty root printed a list without --verbose"
@@ -848,7 +851,7 @@ UNINSTALL_EMPTY_VERBOSE_OUT="${TMP_DIR}/uninstall-empty-verbose.out"
 "${FAKE_REPO}/scripts/install.sh" --uninstall --root "$DRY_STAGE" --verbose > "$UNINSTALL_EMPTY_VERBOSE_OUT"
 grep -Fxq 'Not found (already absent):' "$UNINSTALL_EMPTY_VERBOSE_OUT" \
     || fail "--verbose did not list the already absent items"
-[ "$(grep -c '^  ' "$UNINSTALL_EMPTY_VERBOSE_OUT")" -eq 19 ] || fail "--verbose listed another number than 19 already absent paths"
+[ "$(grep -c '^  ' "$UNINSTALL_EMPTY_VERBOSE_OUT")" -eq 20 ] || fail "--verbose listed another number than 20 already absent paths"
 grep -Fxq "  ${DRY_STAGE}/opt/hostside-gateway/hostside-gateway" "$UNINSTALL_EMPTY_VERBOSE_OUT" || fail "--verbose list lacks a managed file"
 grep -Fxq "  ${DRY_STAGE}/opt/hostside-gateway" "$UNINSTALL_EMPTY_VERBOSE_OUT" || fail "--verbose list lacks an /opt directory"
 if grep -q 'were already absent' "$UNINSTALL_EMPTY_VERBOSE_OUT" || grep -q 'was already absent' "$UNINSTALL_EMPTY_VERBOSE_OUT"; then
@@ -870,7 +873,7 @@ if grep -Fq 'Upgraded an existing install' "$REINSTALL_OUT"; then
 fi
 grep -Fxq 'Replaced: the kernel file and the guest image.' "$REINSTALL_OUT" \
     || fail "re-install after --uninstall did not list only the kernel and the image as replaced"
-grep -Fxq 'Installed anew (absent before): the eight binaries, the three units, the sysusers snippet and the two program tmpfiles files.' "$REINSTALL_OUT" \
+grep -Fxq 'Installed anew (absent before): the nine binaries, the three units, the sysusers snippet and the two program tmpfiles files.' "$REINSTALL_OUT" \
     || fail "re-install after --uninstall did not list what it installed anew"
 assert_kept_all "$REINSTALL_OUT" "re-install after --uninstall"
 if grep -Fq 'Created now:' "$REINSTALL_OUT"; then
@@ -885,6 +888,7 @@ if grep -Fq 'Write your configs' "$REINSTALL_OUT"; then
 fi
 assert_paths_prefixed "$REINSTALL_OUT" "$STAGE" "re-install after --uninstall"
 assert_entry f "${STAGE}/opt/hostside/hostsided" "0:0" "755"
+assert_entry f "${STAGE}/opt/hostside/hostside-check" "0:0" "755"
 assert_entry f "${STAGE}/opt/hostside-runner/hostside-runner" "0:0" "755"
 assert_entry f "${STAGE}/opt/hostside-gateway/hostside-gateway" "0:0" "755"
 assert_entry f "${STAGE}/etc/systemd/system/hostsided.service" "0:0" "644"
@@ -903,7 +907,7 @@ rm -f "${STAGE}/var/lib/hostside-runner/images/${IMAGE_NAME}"
 "${FAKE_REPO}/scripts/install.sh" --root "$STAGE" --cache "$FAKE_CACHE" > "$REINSTALL_OUT"
 grep -Fxq "Upgraded an existing install (found: ${STAGE}/etc/systemd/system/hostsided.service)." "$REINSTALL_OUT" \
     || fail "upgrade with the image alone absent did not find the units first"
-grep -Fxq 'Replaced: the eight binaries, the kernel file, the three units, the sysusers snippet and the two program tmpfiles files.' "$REINSTALL_OUT" \
+grep -Fxq 'Replaced: the nine binaries, the kernel file, the three units, the sysusers snippet and the two program tmpfiles files.' "$REINSTALL_OUT" \
     || fail "upgrade with the image alone absent did not list the kernel file alone as replaced"
 grep -Fxq 'Installed anew (absent before): the guest image.' "$REINSTALL_OUT" \
     || fail "upgrade with the image alone absent did not list the image alone as installed anew"
@@ -974,10 +978,10 @@ grep -Fxq "Installed over files left from an earlier install (found: ${LEFT_STAG
 if grep -Fq 'kept configuration' "$LEFT_INSTALL_OUT" || grep -Fq 'Upgraded an existing install' "$LEFT_INSTALL_OUT"; then
     fail "install over a leftover binary alone called itself an install over a kept configuration, or an upgrade"
 fi
-grep -Fxq 'Replaced: 1 of the eight binaries.' "$LEFT_INSTALL_OUT" \
+grep -Fxq 'Replaced: 1 of the nine binaries.' "$LEFT_INSTALL_OUT" \
     || fail "install over a leftover binary alone did not list the one binary as replaced"
-grep -Fxq 'Installed anew (absent before): 7 of the eight binaries, the kernel file, the guest image, the three units, the sysusers snippet and the two program tmpfiles files.' "$LEFT_INSTALL_OUT" \
-    || fail "install over a leftover binary alone did not list the other seven binaries with the rest as installed anew"
+grep -Fxq 'Installed anew (absent before): 8 of the nine binaries, the kernel file, the guest image, the three units, the sysusers snippet and the two program tmpfiles files.' "$LEFT_INSTALL_OUT" \
+    || fail "install over a leftover binary alone did not list the other eight binaries with the rest as installed anew"
 if grep -Fq 'Kept, untouched:' "$LEFT_INSTALL_OUT"; then
     fail "install over a leftover binary alone listed something as kept"
 fi
@@ -1064,13 +1068,13 @@ assert_absent "${FOR_INSTALL_STAGE}/usr/local/lib/hostside/hostside.sha256"
 grep -Fq "not this script's install" "$FOR_INSTALL_OUT" \
     || fail "install summary did not name the foreign hostside"
 # The summary must not claim the foreign hostside was absent (issue 1).
-if grep -Fq "1 of the eight binaries" "$FOR_INSTALL_OUT"; then
-    fail "install summary claimed the foreign hostside was absent (counted as '1 of the eight binaries')"
+if grep -Fq "1 of the nine binaries" "$FOR_INSTALL_OUT"; then
+    fail "install summary claimed the foreign hostside was absent (counted as '1 of the nine binaries')"
 fi
 # The "Installed anew" line, if printed, must not count the foreign binary.
 if grep -Fq 'Installed anew' "$FOR_INSTALL_OUT"; then
-    # If it mentions binaries, it must say 7 (not 8, not 1).
-    if grep -Fq 'the eight binaries' "$FOR_INSTALL_OUT"; then
+    # If it mentions binaries, it must say 8 (not 9, not 1).
+    if grep -Fq 'the nine binaries' "$FOR_INSTALL_OUT"; then
         fail "install summary counted the foreign hostside among installed-anew binaries"
     fi
 fi
@@ -1377,11 +1381,11 @@ assert_user_present "$STAGE" test-client
 assert_group_present "$STAGE" test-client
 
 # Second purge when nothing is installed is not an error: one line counts what was already
-# absent (25 paths: 13 files, 3 /opt directories, 7 kept paths, 2 /run directories; 2 users;
+# absent (26 paths: 14 files, 3 /opt directories, 7 kept paths, 2 /run directories; 2 users;
 # 2 groups; a /etc/sysusers.d that is not there is no item); --verbose lists them.
 PURGE2_OUT="${TMP_DIR}/purge2.out"
 "${FAKE_REPO}/scripts/install.sh" --uninstall --purge --yes --root "$STAGE" > "$PURGE2_OUT"
-grep -Fxq '28 paths, 2 users and 2 groups were already absent (--verbose lists them).' "$PURGE2_OUT" \
+grep -Fxq '29 paths, 2 users and 2 groups were already absent (--verbose lists them).' "$PURGE2_OUT" \
     || fail "second purge did not count the already absent items on one line"
 assert_paths_prefixed "$PURGE2_OUT" "$STAGE" "second purge"
 if grep -Fq 'Not found (already absent):' "$PURGE2_OUT" || grep -Fq '/run/hostside-runner' "$PURGE2_OUT"; then
@@ -1391,7 +1395,7 @@ PURGE2_VERBOSE_OUT="${TMP_DIR}/purge2-verbose.out"
 "${FAKE_REPO}/scripts/install.sh" --uninstall --purge --yes --verbose --root "$STAGE" > "$PURGE2_VERBOSE_OUT"
 grep -Fxq 'Not found (already absent):' "$PURGE2_VERBOSE_OUT" \
     || fail "--verbose did not list the already absent items under their heading"
-[ "$(grep -c '^  ' "$PURGE2_VERBOSE_OUT")" -eq 32 ] || fail "--verbose listed another number than 32 already absent items"
+[ "$(grep -c '^  ' "$PURGE2_VERBOSE_OUT")" -eq 33 ] || fail "--verbose listed another number than 33 already absent items"
 grep -Fxq "  ${STAGE}/opt/hostside-runner/hostside-runner" "$PURGE2_VERBOSE_OUT" || fail "--verbose list lacks a managed file"
 grep -Fxq '  user: hostside-gateway' "$PURGE2_VERBOSE_OUT" || fail "--verbose list lacks a user"
 grep -Fxq '  group: hostside' "$PURGE2_VERBOSE_OUT" || fail "--verbose list lacks a group"
@@ -1600,7 +1604,7 @@ setsid -w "${FAKE_REPO}/scripts/install.sh" --uninstall --purge --root "$KEEP_ST
 if grep -Fq 'The following will be permanently deleted:' "$KEEP_PURGE2_OUT" || grep -Fq "Type 'yes'" "$KEEP_PURGE2_OUT"; then
     fail "--purge with nothing to delete printed a plan or asked for 'yes'"
 fi
-grep -Fxq '27 paths, 2 users and 2 groups were already absent (--verbose lists them).' "$KEEP_PURGE2_OUT" \
+grep -Fxq '28 paths, 2 users and 2 groups were already absent (--verbose lists them).' "$KEEP_PURGE2_OUT" \
     || fail "--purge with nothing to delete did not count the already absent items on one line"
 diff -u <(printf '  %s\n  %s\n' "${KEEP_STAGE}/opt/hostside-runner" "${KEEP_STAGE}/etc/sysusers.d") \
     <(list_block "$KEEP_PURGE2_OUT" 'Kept (not empty):' | sed 's/^/  /') \
@@ -1850,11 +1854,12 @@ LIVE_CAP_GID=$(getent group hostside-gateway | cut -d: -f3)
 assert_entry f /usr/local/bin/hostside "0:0" "755"
 assert_entry f /usr/local/lib/hostside/hostside.sha256 "0:0" "644"
 
-# 15a. --check against fake binaries printing their uid/gid and --check-config argument.
+# 15a. --check against fake binaries printing their uid/gid and --check-config argument (hostside-check takes none).
 for bin_path in \
     /opt/hostside-runner/hostside-runner \
     /opt/hostside-gateway/hostside-gateway \
-    /opt/hostside/hostsided; do
+    /opt/hostside/hostsided \
+    /opt/hostside/hostside-check; do
     cat <<'EOF' > "$bin_path"
 #!/bin/sh
 printf 'CHECK_BIN=%s UID=%s GID=%s ARGS=%s\n' "$0" "$(id -u)" "$(id -g)" "$*"
@@ -1864,10 +1869,23 @@ EOF
 done
 
 CHECK_OUT="${TMP_DIR}/check.out"
+# hostside-check, last and as root, with no argument: it takes the three default paths itself, and
+# says when one is not there (the gateway's here).
+assert_hostside_check_ran() {
+    local out="$1" label="$2"
+    grep -Fxq "== checking the three configs against each other (hostside-check) as root" "$out" \
+        || fail "${label}: --check did not say it runs hostside-check"
+    grep -Fxq "CHECK_BIN=/opt/hostside/hostside-check UID=0 GID=0 ARGS=" "$out" \
+        || fail "${label}: --check did not invoke hostside-check as root with no argument"
+}
 # Without /etc/hostside-gateway/config.toml, hostside-gateway must be skipped while runner and broker run.
 "${FAKE_REPO}/scripts/install.sh" --check --skip-host-check > "$CHECK_OUT"
 grep -Fxq "CHECK_BIN=/opt/hostside-runner/hostside-runner UID=0 GID=0 ARGS=--check-config /etc/hostside/runner.toml" "$CHECK_OUT" \
     || fail "--check did not invoke hostside-runner as root with runner.toml"
+assert_hostside_check_ran "$CHECK_OUT" "--check"
+# It comes last: after the broker's own check.
+[ "$(grep -n 'CHECK_BIN=/opt/hostside/hostside-check' "$CHECK_OUT" | cut -d: -f1)" -gt "$(grep -n 'CHECK_BIN=/opt/hostside/hostsided' "$CHECK_OUT" | cut -d: -f1)" ] \
+    || fail "--check ran hostside-check before the broker's own check"
 grep -Fq "skipping hostside-gateway: /etc/hostside-gateway/config.toml does not exist" "$CHECK_OUT" \
     || fail "--check did not skip hostside-gateway when /etc/hostside-gateway/config.toml is absent"
 if grep -Fq "CHECK_BIN=/opt/hostside-gateway/hostside-gateway" "$CHECK_OUT"; then
@@ -1887,6 +1905,7 @@ grep -Fxq "CHECK_BIN=/opt/hostside-gateway/hostside-gateway UID=${LIVE_CAP_UID} 
     || fail "--check (with cap) did not invoke hostside-gateway as hostside-gateway with /etc/hostside-gateway/config.toml"
 grep -Fxq "CHECK_BIN=/opt/hostside/hostsided UID=${LIVE_BROKER_UID} GID=${LIVE_BROKER_GID} ARGS=--check-config /etc/hostside/config.toml" "$CHECK_OUT" \
     || fail "--check (with cap) did not invoke hostsided as hostside"
+assert_hostside_check_ran "$CHECK_OUT" "--check (with cap)"
 
 # Without --skip-host-check and without /dev/kvm (HS-49): --check refuses, naming /dev/kvm, and
 # runs no binary; --check --dry-run warns and goes on.
@@ -1907,7 +1926,8 @@ fi
 
 # --check --dry-run must print commands without running the fake binaries.
 "${FAKE_REPO}/scripts/install.sh" --check --dry-run --skip-host-check > "$CHECK_OUT"
-[ "$(grep -c '\[dry-run\]' "$CHECK_OUT")" -eq 3 ] || fail "--check --dry-run did not print 3 commands"
+[ "$(grep -c '\[dry-run\]' "$CHECK_OUT")" -eq 4 ] || fail "--check --dry-run did not print 4 commands"
+grep -Fxq '[dry-run] /opt/hostside/hostside-check' "$CHECK_OUT" || fail "--check --dry-run did not print hostside-check's command"
 if grep -Fq "CHECK_BIN=" "$CHECK_OUT"; then
     fail "--check --dry-run executed fake binaries"
 fi
@@ -1924,6 +1944,27 @@ if "${FAKE_REPO}/scripts/install.sh" --check --skip-host-check > "$CHECK_OUT"; t
 fi
 grep -Fxq "CHECK_BIN=/opt/hostside/hostsided UID=${LIVE_BROKER_UID} GID=${LIVE_BROKER_GID} ARGS=--check-config /etc/hostside/config.toml" "$CHECK_OUT" \
     || fail "--check stopped early instead of checking hostsided after hostside-gateway failed"
+assert_hostside_check_ran "$CHECK_OUT" "--check with the gateway failing"
+# hostside-check failing fails --check too, with the three own checks passing.
+cat <<'EOF' > /opt/hostside-gateway/hostside-gateway
+#!/bin/sh
+printf 'CHECK_BIN=%s UID=%s GID=%s ARGS=%s\n' "$0" "$(id -u)" "$(id -g)" "$*"
+EOF
+chown 0:0 /opt/hostside-gateway/hostside-gateway
+chmod 0755 /opt/hostside-gateway/hostside-gateway
+cat <<'EOF' > /opt/hostside/hostside-check
+#!/bin/sh
+printf 'CHECK_BIN=%s FAILED\n' "$0"
+exit 1
+EOF
+chmod 0755 /opt/hostside/hostside-check
+if "${FAKE_REPO}/scripts/install.sh" --check --skip-host-check > "$CHECK_OUT"; then
+    fail "--check should have failed when hostside-check exited non-zero"
+fi
+grep -Fxq "CHECK_BIN=/opt/hostside/hostside-check FAILED" "$CHECK_OUT" \
+    || fail "--check did not run hostside-check to its refusal"
+grep -Fxq "CHECK_BIN=/opt/hostside-gateway/hostside-gateway UID=${LIVE_CAP_UID} GID=${LIVE_CAP_GID} ARGS=--check-config /etc/hostside-gateway/config.toml" "$CHECK_OUT" \
+    || fail "--check with hostside-check failing did not run the gateway's own check"
 
 # 15a'. A live upgrade (it puts the built files back over the --check stand-ins) with the
 # runner and the broker enabled: their wants links are what systemctl enable makes, and
@@ -1967,6 +2008,21 @@ if grep -Fq 'Staged under' "$LIVE_UPGRADE_OUT"; then
     fail "live upgrade printed the --root note"
 fi
 assert_content /opt/hostside-gateway/hostside-gateway "v2-hostside-gateway"
+# The install ended with hostside-check, as root, over the three configs that are there now. The
+# upgrade put the built file back over the --check stand-in: a text file with no shebang, which
+# the shell runs as a script and fails (127). The install does not fail on its findings: it says
+# to fix them first, and its exit is 0 (the run above would have stopped this test otherwise).
+assert_hostside_check_at_the_end_of_an_install() {
+    local out="$1" label="$2"
+    grep -Fxq "== hostside-check: the three configs against each other, as root" "$out" \
+        || fail "${label}: the install did not run hostside-check at its end"
+    grep -F "hostside-check exited 127: fix what it reported before you start the units" "$out" > /dev/null \
+        || fail "${label}: the install did not say hostside-check's findings are to be fixed first: $(grep -F hostside-check "$out")"
+    # Before the summary, which begins at its heading.
+    [ "$(grep -n '^== hostside-check' "$out" | cut -d: -f1)" -lt "$(grep -nE '^(Installed hostside binaries|Upgraded an existing install|Installed over )' "$out" | head -1 | cut -d: -f1)" ] \
+        || fail "${label}: hostside-check ran after the summary"
+}
+assert_hostside_check_at_the_end_of_an_install "$LIVE_UPGRADE_OUT" "live upgrade"
 
 # Without systemctl on PATH (a host without systemd, where a --dry-run alone runs on a
 # live /: section 1), the summary cannot say which units are enabled, and the two the
@@ -1976,6 +2032,8 @@ assert_content /opt/hostside-gateway/hostside-gateway "v2-hostside-gateway"
 : > "$SYSTEMCTL_LOG"
 LIVE_NOSYS_DRY_OUT="${TMP_DIR}/live-nosys-dry.out"
 PATH="${NOSYS_BIN}" "${FAKE_REPO}/scripts/install.sh" --dry-run --cache "$FAKE_CACHE" --skip-host-check > "$LIVE_NOSYS_DRY_OUT"
+# Its --dry-run prints the one action and runs nothing.
+grep -Fxq '[dry-run] /opt/hostside/hostside-check' "$LIVE_NOSYS_DRY_OUT" || fail "a --dry-run of an install with configs did not print hostside-check's action"
 grep -Fxq 'Upgraded an existing install (found: /etc/systemd/system/hostsided.service).' "$LIVE_NOSYS_DRY_OUT" \
     || fail "a --dry-run without systemctl on PATH did not print the upgrade summary's heading"
 grep -Fxq '  2. Could not ask systemctl which units are enabled. For each service you use that is enabled, restart it when it may take its new binary (a stopped one starts; a restart of hostside-runner ends every guest):' "$LIVE_NOSYS_DRY_OUT" \
@@ -2058,7 +2116,7 @@ if grep -Fq 'Upgraded an existing install' "$LIVE_REINSTALL_OUT"; then
 fi
 grep -Fxq 'Replaced: the kernel file and the guest image.' "$LIVE_REINSTALL_OUT" \
     || fail "live re-install after --uninstall did not list the kernel and the image as replaced"
-grep -Fxq 'Installed anew (absent before): the eight binaries, the three units, the sysusers snippet and the two program tmpfiles files.' "$LIVE_REINSTALL_OUT" \
+grep -Fxq 'Installed anew (absent before): the nine binaries, the three units, the sysusers snippet and the two program tmpfiles files.' "$LIVE_REINSTALL_OUT" \
     || fail "live re-install after --uninstall did not list what it installed anew"
 grep -Fxq 'systemctl daemon-reload was run (3 of the 3 units changed).' "$LIVE_REINSTALL_OUT" \
     || fail "live re-install did not say daemon-reload was run and the units changed"
@@ -2074,6 +2132,7 @@ grep -Fxq '       sudo systemctl enable --now hostside-runner hostsided' "$LIVE_
 if grep -Fq 'sudo systemctl restart' "$LIVE_REINSTALL_OUT"; then
     fail "live re-install after --uninstall advised a restart though the --uninstall disabled the units"
 fi
+assert_hostside_check_at_the_end_of_an_install "$LIVE_REINSTALL_OUT" "live re-install"
 for kept in \
     "everything under /etc/hostside and /etc/hostside-gateway (configs, fragments, keys)" \
     "/etc/tmpfiles.d/hostside-clients.conf (yours, never replaced)" \
@@ -2134,7 +2193,7 @@ grep -Fxq "/run/hostside-runner is the RuntimeDirectory= of the runner unit: sys
 LIVE_PURGE2_OUT="${TMP_DIR}/live-purge2.out"
 PATH="${STUB_BIN}:${PATH}" SYSTEMCTL_LOG="$SYSTEMCTL_LOG" \
     "${FAKE_REPO}/scripts/install.sh" --uninstall --purge --yes > "$LIVE_PURGE2_OUT"
-grep -Fxq '28 paths, 3 units, 2 users and 2 groups were already absent (--verbose lists them).' "$LIVE_PURGE2_OUT" \
+grep -Fxq '29 paths, 3 units, 2 users and 2 groups were already absent (--verbose lists them).' "$LIVE_PURGE2_OUT" \
     || fail "live --purge after a purge did not count the already absent items on one line"
 if grep -Fq 'Not found (already absent):' "$LIVE_PURGE2_OUT" || grep -Fq '/run/hostside-runner' "$LIVE_PURGE2_OUT"; then
     fail "live second --purge listed the already absent items, or mentioned /run/hostside-runner"

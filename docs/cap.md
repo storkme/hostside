@@ -326,8 +326,9 @@ same query string.
      installation's settings URL (`…/settings/installations/<id>`): it
      goes in `installations = { "<owner>" = <id> }`, the owner in
      lowercase.
-  4. `hostside-gateway --check-config` as the gateway's user, then start or
-     restart it.
+  4. `hostside-gateway --check-config` as the gateway's user, and
+     `hostside-check` as root (the broker's grants against this menu), then
+     start or restart it.
 
 ## Grants
 

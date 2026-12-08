@@ -15,6 +15,12 @@ different user:
 | `hostsided --check-config` | any user that can read the file | `config OK: /etc/hostside/config.toml: N agent(s), N runner(s)`, then a line per runner, the control socket if any, the agents' sizes and the audit's days |
 | `hostside-runner --check-config` | root | `hostside-runner: /etc/hostside/runner.toml is valid`, then a line per thing it found (`listen.uid: hostside is uid …`, each file, the state filesystem's free bytes, any `warning:`) |
 | `hostside-gateway --check-config /etc/hostside-gateway/config.toml` | `hostside-gateway` (`sudo -u hostside-gateway …`) | `ok: N capabilities, N upstreams, N host agents` |
+| `hostside-check` | root (`sudo hostside-check`) | `ok:` per file, then `hostside-check: no errors, no warnings`: the three files against each other, after each one's own rules |
+
+The first three read one file each. The fourth reads all three, so it is
+the one that sees a grant off the menu, a runner socket the broker does not
+name or a size the runner refuses; `sudo scripts/install.sh --check` runs
+the four.
 
 ## 1. One agent that only runs commands
 

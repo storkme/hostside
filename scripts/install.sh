@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Install hostside (hostsided, hostside-runner, hostside-gateway and helpers) from a built
-# checkout onto a systemd Linux host.
+# Install hostside (hostsided, hostside-runner, hostside-gateway, hostside-check and helpers)
+# from a built checkout onto a systemd Linux host.
 #
 # Usage:
 #   sudo scripts/install.sh [--root DIR] [--cache DIR] [--migrate] [--dry-run] [--skip-host-check]
@@ -12,7 +12,9 @@
 # files (binaries, kernel, image, units, sysusers and project tmpfiles snippets),
 # while never overwriting config files, keys, databases, state directories,
 # /etc/tmpfiles.d/hostside-clients.conf or /etc/tmpfiles.d/hostside-gateway-callers.conf,
-# and never enabling or starting services. A checksum record at
+# and never enabling or starting services. An install on the live / whose broker config is
+# there ends with hostside-check over the three configs, whose findings it does not fail on.
+# A checksum record at
 # /usr/local/lib/hostside/hostside.sha256 marks which /usr/local/bin/hostside the
 # script installed: a foreign hostside (one it did not install, or that differs from
 # the record) is left alone under all modes. A run that finds something of an earlier
@@ -65,7 +67,8 @@ Usage:
 Options:
   --check      Run --check-config for hostside-runner (as root), hostside-gateway (as hostside-gateway,
                skipped when /etc/hostside-gateway/config.toml does not exist) and
-               hostsided (as hostside).
+               hostsided (as hostside), then hostside-check (as root): the three configs
+               against each other, what no --check-config of theirs sees.
   --uninstall  Stop and disable hostsided, hostside-gateway and hostside-runner, remove
                installed binaries, empty /opt directories, units, and managed
                tmpfiles/sysusers snippets. Keeps configs, keys, client/caller
@@ -395,7 +398,7 @@ counted() {
     fi
 }
 
-# "the eight binaries" when all of a group was there, "5 of the eight binaries"
+# "the nine binaries" when all of a group was there, "5 of the nine binaries"
 # when part was, nothing when none was.
 part_there() {
     local label="$1" total="$2" there="$3"
@@ -603,12 +606,14 @@ run_check() {
     #   hostside-runner.service:      root,           /opt/hostside-runner/hostside-runner,          /etc/hostside/runner.toml
     #   hostside-gateway.service:         hostside-gateway,         /opt/hostside-gateway/hostside-gateway,                /etc/hostside-gateway/config.toml
     #   hostsided.service:              hostside, /opt/hostside/hostsided, /etc/hostside/config.toml
+    #   hostside-check (root's, no unit): /opt/hostside/hostside-check, the three files above
     local runner_bin="/opt/hostside-runner/hostside-runner"
     local runner_cfg="/etc/hostside/runner.toml"
     local cap_bin="/opt/hostside-gateway/hostside-gateway"
     local cap_cfg="/etc/hostside-gateway/config.toml"
     local broker_bin="/opt/hostside/hostsided"
     local broker_cfg="/etc/hostside/config.toml"
+    local check_bin="/opt/hostside/hostside-check"
     local problems=()
 
     if [ "$DRY_RUN" -eq 0 ] && [ "$(id -u)" -ne 0 ]; then
@@ -640,6 +645,9 @@ run_check() {
     fi
     if [ -e "$cap_cfg" ] && [ ! -x "$cap_bin" ]; then
         problems+=("missing executable: ${cap_bin} (run scripts/install.sh first)")
+    fi
+    if [ ! -x "$check_bin" ]; then
+        problems+=("missing executable: ${check_bin} (run scripts/install.sh first)")
     fi
 
     if [ "${#problems[@]}" -gt 0 ]; then
@@ -681,7 +689,47 @@ run_check() {
         fi
     fi
 
+    # The three against each other (HS-8): what passes each --check-config above and fails
+    # at the first create. It takes the three default paths, says when a file is not there,
+    # and judges the broker's file, which must be.
+    if [ "$DRY_RUN" -eq 1 ]; then
+        printf '[dry-run] %s\n' "$check_bin"
+    else
+        printf '== checking the three configs against each other (hostside-check) as root\n'
+        if ! "$check_bin"; then
+            failed=1
+        fi
+    fi
+
     return "$failed"
+}
+
+# hostside-check at the end of an install on the live / (HS-8): the broker's, the runner's and
+# the gateway's configs against each other, as root, when the broker's is there. It reads the
+# live host's users and files, so it is not run under --root DIR (the commands the summary
+# prints are for the host once DIR is its /, --check among them). Its findings do not fail
+# the install: nothing is started here, and a line tells the operator to fix them first.
+run_hostside_check() {
+    local check_bin="/opt/hostside/hostside-check"
+    if [ -n "$ROOT" ]; then
+        if [ -e "${ROOT}/etc/hostside/config.toml" ]; then
+            printf '== hostside-check is not run under --root DIR: it judges the configs against the live host. Run scripts/install.sh --check on the host once it is its /\n'
+        fi
+        return 0
+    fi
+    if [ ! -e /etc/hostside/config.toml ]; then
+        return 0
+    fi
+    if [ "$DRY_RUN" -eq 1 ]; then
+        printf '[dry-run] %s\n' "$check_bin"
+        return 0
+    fi
+    printf '== hostside-check: the three configs against each other, as root\n'
+    local rc=0
+    "$check_bin" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        printf 'hostside-check exited %s: fix what it reported before you start the units. Each of its errors fails a create at runtime, and no --check-config of the three sees it.\n' "$rc"
+    fi
 }
 
 # Whether a unit is enabled, as far as this run can tell, for the summary's advice: on
@@ -796,7 +844,7 @@ upgrade_summary() {
     fi
 
     local groups=(
-        "the eight binaries:8:${n_binaries}"
+        "the nine binaries:9:${n_binaries}"
         "the kernel file:1:${n_kernel}"
         "the guest image:1:${n_image}"
         "the three units:3:${n_units}"
@@ -817,7 +865,7 @@ upgrade_summary() {
         # When a foreign (kept) hostside is present, it must not be counted
         # as absent: the foreign path was there (kept).  Add it to the
         # "there" count so part_absent excludes it from the absent total.
-        if [ "$foreign_hostside" -eq 1 ] && [ "$label" = "the eight binaries" ]; then
+        if [ "$foreign_hostside" -eq 1 ] && [ "$label" = "the nine binaries" ]; then
             phrase=$(part_absent "$label" "$total" "$((there + foreign_hostside))")
         else
             phrase=$(part_absent "$label" "$total" "$there")
@@ -1377,7 +1425,7 @@ run_install() {
     fi
 
     local bin
-    for bin in hostsided hostside-runner hostside-proxy hostside-gateway-front hostside-gateway hostside; do
+    for bin in hostsided hostside-runner hostside-proxy hostside-gateway-front hostside-gateway hostside-check hostside; do
         if [ ! -f "${target_release}/${bin}" ]; then
             problems+=("missing ${target_release}/${bin} (build with: cargo build --release --locked)")
         elif [ ! -x "${target_release}/${bin}" ]; then
@@ -1461,6 +1509,7 @@ run_install() {
         /etc/systemd/system/hostside-runner.service \
         /etc/systemd/system/hostside-gateway.service \
         /opt/hostside/hostsided \
+        /opt/hostside/hostside-check \
         /opt/hostside-runner/hostside-runner \
         /opt/hostside-runner/hostside-proxy \
         /opt/hostside-runner/hostside-gateway-front \
@@ -1584,6 +1633,7 @@ run_install() {
     ensure_dir 0755 root root /opt/hostside-gateway
     ensure_dir 0755 root root /usr/local/bin
     install_upgrade 0755 "${target_release}/hostsided" /opt/hostside/hostsided
+    install_upgrade 0755 "${target_release}/hostside-check" /opt/hostside/hostside-check
     install_upgrade 0755 "${target_release}/hostside-runner" /opt/hostside-runner/hostside-runner
     install_upgrade 0755 "${target_release}/hostside-proxy" /opt/hostside-runner/hostside-proxy
     install_upgrade 0755 "${target_release}/hostside-gateway-front" /opt/hostside-runner/hostside-gateway-front
@@ -1652,6 +1702,9 @@ run_install() {
     ensure_dir 0750 root hostside-gateway /etc/hostside-gateway
     ensure_dir 0750 root hostside-gateway /etc/hostside-gateway/conf.d
     ensure_dir 0700 hostside-gateway hostside-gateway /etc/hostside-gateway/keys
+
+    # 6. The three configs against each other (HS-8), on the live / when the broker's is there.
+    run_hostside_check
 
     if [ "${#LEGACY_FOUND[@]}" -gt 0 ]; then
         migrate_finish
@@ -1754,6 +1807,7 @@ run_uninstall() {
     )
     local managed_files=(
         /opt/hostside/hostsided
+        /opt/hostside/hostside-check
         /opt/hostside-runner/hostside-runner
         /opt/hostside-runner/hostside-proxy
         /opt/hostside-runner/hostside-gateway-front
@@ -1777,7 +1831,7 @@ run_uninstall() {
     # The managed files in each of them, space-separated, in the same order: the
     # directory goes once nothing else is in it.
     local managed_opt_names=(
-        "hostsided"
+        "hostsided hostside-check"
         "hostside-runner hostside-proxy hostside-gateway-front jailer firecracker"
         "hostside-gateway"
     )
@@ -1820,7 +1874,7 @@ run_uninstall() {
         # The inner links first, the files of an old install, then the links that stand for its directories.
         managed_files+=(/opt/hostside/sandbox-broker /opt/hostside-runner/sb-runner /opt/hostside-runner/sb-proxy
             /opt/hostside-runner/sb-cap-front /opt/hostside-gateway/sb-cap)
-        managed_opt_names[0]="hostsided sandbox-broker"
+        managed_opt_names[0]="hostsided hostside-check sandbox-broker"
         managed_opt_names[1]="hostside-runner hostside-proxy hostside-gateway-front jailer firecracker sb-runner sb-proxy sb-cap-front"
         managed_opt_names[2]="hostside-gateway sb-cap"
         managed_files+=("${MIG_OLD_FILES[@]}" /etc/tmpfiles.d/hostside-compat.conf)

@@ -1,0 +1,725 @@
+//! `hostside_check::check` on the three configs, each loaded by its own program's parser: every
+//! check with the config that passes it and the one that fails, the line each gives, and the
+//! files of examples/ and deploy/, which agree.
+
+use std::path::Path;
+
+use hostside_check::{check, File, Files, Level};
+use hostside_gateway::config::Config as GatewayConfig;
+use hostside_runner::config::Config as RunnerConfig;
+use hostsided::config::Config as BrokerConfig;
+
+/// One agent with one grant on one runner, and nothing else.
+const BROKER: &str = r#"
+db_path = ":memory:"
+[runners.host1]
+socket = "/run/hostside-runner/api.sock"
+[agents.coder]
+listen = { path = "/run/hostside/coder/api.sock", uid = "coder" }
+runner = "host1"
+[agents.coder.grants."git.push"]
+scope = { repos = ["example-org/one"] }
+"#;
+
+/// The agent's table in `BROKER`, with its three keys.
+const AGENT: &str = "[agents.coder]\nlisten = { path = \"/run/hostside/coder/api.sock\", uid = \"coder\" }\nrunner = \"host1\"";
+/// The grant's table in `BROKER`.
+const GRANT: &str = "[agents.coder.grants.\"git.push\"]\nscope = { repos = [\"example-org/one\"] }";
+/// The grant's scope line in `BROKER`.
+const SCOPE: &str = "scope = { repos = [\"example-org/one\"] }";
+
+/// Capabilities on: every other `cap_*` key takes its default.
+const RUNNER: &str = r#"
+listen = { path = "/run/hostside-runner/api.sock", uid = "hostside" }
+state_dir = "/var/lib/hostside-runner"
+jailer = "/opt/hostside-runner/jailer"
+firecracker = "/opt/hostside-runner/firecracker"
+proxy = "/opt/hostside-runner/hostside-proxy"
+kernel = "/var/lib/hostside-runner/images/vmlinux-6.1"
+image = "/var/lib/hostside-runner/images/sandbox-base.ext4"
+vm_uid_base = 900000
+proxy_uid_base = 910000
+slots = 8
+cap_service_uid = "hostside-gateway"
+"#;
+
+/// The runner's line that turns capabilities on: what a test takes out, or writes after.
+const CAPS_ON: &str = "cap_service_uid = \"hostside-gateway\"\n";
+
+/// Two runners at the broker, each with an agent that names a bundle the runner's file has not.
+const TWO_RUNNERS: &str = r#"
+db_path = ":memory:"
+[runners.host1]
+socket = "/run/hostside-runner/api.sock"
+[runners.host2]
+socket = "/run/other-runner/api.sock"
+[agents.coder]
+listen = { path = "/run/hostside/coder/api.sock", uid = "coder" }
+runner = "host2"
+bundle = "no-such-bundle"
+[agents.other]
+listen = { path = "/run/hostside/other/api.sock", uid = "other" }
+runner = "host1"
+bundle = "no-such-bundle"
+"#;
+
+const GATEWAY_HEAD: &str = r#"
+db_path = "/var/lib/hostside-gateway/audit.db"
+[listen]
+front_sock = "/run/hostside-gateway/front.sock"
+register_sock = "/run/hostside-gateway/register.sock"
+[upstreams.gh]
+kind = "github_app"
+app_id = 1
+installations = { "example-org" = 7 }
+private_key_file = "/etc/hostside-gateway/keys/app.pem"
+"#;
+
+/// A GitHub App upstream and one capability of each kind that uses it. `git.push` takes
+/// branches under `bot/` and at most 10 pushes a day: the broker's grant is within it.
+const GATEWAY: &str = r#"
+db_path = "/var/lib/hostside-gateway/audit.db"
+[listen]
+front_sock = "/run/hostside-gateway/front.sock"
+register_sock = "/run/hostside-gateway/register.sock"
+[upstreams.gh]
+kind = "github_app"
+app_id = 1
+installations = { "example-org" = 7 }
+private_key_file = "/etc/hostside-gateway/keys/app.pem"
+[capabilities."git.push"]
+kind = "git_push"
+upstream = "gh"
+permissions = { contents = "write" }
+branch_prefix = "bot/"
+ceiling = { per_day = 10, concurrent = 1, pack_max_bytes = 1048576, response_max_bytes = 65536 }
+[capabilities."git.fetch"]
+kind = "git_fetch"
+upstream = "gh"
+permissions = { contents = "read" }
+[capabilities."github.pr"]
+kind = "http_route"
+upstream = "gh"
+permissions = { pull_requests = "write" }
+methods = ["POST"]
+path_template = "/repos/{owner}/{repo}/pulls"
+github_owner_placeholder = "owner"
+github_repo_placeholder = "repo"
+"#;
+
+fn broker(text: &str) -> BrokerConfig {
+    BrokerConfig::parse_all(text).unwrap_or_else(|p| panic!("the broker's config: {p:#?}"))
+}
+
+fn runner(text: &str) -> RunnerConfig {
+    toml::from_str(text).unwrap_or_else(|e| panic!("the runner's config: {e}"))
+}
+
+fn gateway(text: &str) -> GatewayConfig {
+    GatewayConfig::parse(text).unwrap_or_else(|p| panic!("the gateway's config: {p:#?}"))
+}
+
+/// `text` with `from` replaced by `to`, once: a test's one change.
+fn changed(text: &str, from: &str, to: &str) -> String {
+    assert!(text.contains(from), "{from:?} is not in the text");
+    text.replacen(from, to, 1)
+}
+
+fn files() -> Files<'static> {
+    Files {
+        broker: Path::new("config.toml"),
+        runner: Path::new("runner.toml"),
+        gateway: Path::new("hostside-gateway.toml"),
+    }
+}
+
+/// The findings of a trio, as `error: <file>: <key>: <sentence>`.
+fn lines(
+    broker: &BrokerConfig,
+    runner: Option<&RunnerConfig>,
+    gateway: Option<&GatewayConfig>,
+) -> Vec<String> {
+    check(broker, runner, gateway)
+        .iter()
+        .map(|f| {
+            assert_eq!(
+                f.level,
+                Level::Error,
+                "no check has a warning to give: {f:?}"
+            );
+            f.line(&files())
+        })
+        .collect()
+}
+
+fn findings(broker_text: &str, runner_text: &str, gateway_text: &str) -> Vec<String> {
+    lines(
+        &broker(broker_text),
+        Some(&runner(runner_text)),
+        Some(&gateway(gateway_text)),
+    )
+}
+
+/// The start of a line about `key` of the broker's file.
+fn at(key: &str) -> String {
+    format!("error: config.toml: {key}: ")
+}
+
+#[test]
+fn configs_that_agree_give_nothing() {
+    let got = findings(BROKER, RUNNER, GATEWAY);
+    assert!(got.is_empty(), "{got:#?}");
+    // The grant's limits written, under the ceiling.
+    let with_limits = changed(
+        BROKER,
+        GRANT,
+        &format!("{GRANT}\nlimits = {{ per_day = 10, concurrent = 1 }}"),
+    );
+    let got = findings(&with_limits, RUNNER, GATEWAY);
+    assert!(got.is_empty(), "{got:#?}");
+}
+
+#[test]
+fn every_grant_is_on_the_menu() {
+    // 1. A name the menu does not have, in the broker's own spelling of it.
+    let typo = changed(
+        BROKER,
+        "[agents.coder.grants.\"git.push\"]",
+        "[agents.coder.grants.\"git.puush\"]",
+    );
+    let got = findings(&typo, RUNNER, GATEWAY);
+    assert_eq!(
+        got,
+        [format!(
+            "{}not on the gateway's menu (has: git.fetch, git.push, github.pr)",
+            at("agents.coder.grants.\"git.puush\"")
+        )]
+    );
+    // A grant a set gives is a grant too: nothing more to look for once every grant is on the menu.
+    let set = changed(
+        BROKER,
+        GRANT,
+        &format!("grant_sets = {{ work = [\"git.push\"] }}\ndefault_grant_set = \"work\"\n{GRANT}"),
+    );
+    let got = findings(&set, RUNNER, GATEWAY);
+    assert!(got.is_empty(), "{got:#?}");
+    // A menu with nothing on it.
+    let got = findings(BROKER, RUNNER, GATEWAY_HEAD);
+    assert_eq!(
+        got,
+        [format!(
+            "{}not on the gateway's menu (it has none)",
+            at("agents.coder.grants.\"git.push\"")
+        )]
+    );
+}
+
+#[test]
+fn a_grants_limits_pass_the_gateways_judgement() {
+    // 2. Over the ceiling, under 1, and a key that is no limit: the gateway's word, each key judged alone.
+    let g = "agents.coder.grants.\"git.push\".limits.";
+    let over = changed(
+        BROKER,
+        GRANT,
+        &format!(
+            "{GRANT}\nlimits = {{ per_day = 11, concurrent = 2, response_max_bytes = 65537 }}"
+        ),
+    );
+    let got = findings(&over, RUNNER, GATEWAY);
+    assert_eq!(
+        got,
+        [
+            format!(
+                "{}over_ceiling: concurrent = 2, and the capability's ceiling is 1",
+                at(&format!("{g}concurrent"))
+            ),
+            format!(
+                "{}over_ceiling: per_day = 11, and the capability's ceiling is 10",
+                at(&format!("{g}per_day"))
+            ),
+            format!(
+                "{}over_ceiling: response_max_bytes = 65537, and the capability's ceiling is 65536",
+                at(&format!("{g}response_max_bytes"))
+            ),
+        ]
+    );
+    let zero = changed(
+        BROKER,
+        GRANT,
+        &format!("{GRANT}\nlimits = {{ per_day = 0 }}"),
+    );
+    let got = findings(&zero, RUNNER, GATEWAY);
+    assert_eq!(got, [format!("{}bad_limits: per_day = 0 is not a limit the gateway takes (an unknown key, or a number under 1)", at(&format!("{g}per_day")))]);
+    // An unknown key alone: the limit beside it passes.
+    let unknown = changed(
+        BROKER,
+        GRANT,
+        &format!("{GRANT}\nlimits = {{ per_week = 1, per_day = 5 }}"),
+    );
+    let got = findings(&unknown, RUNNER, GATEWAY);
+    assert_eq!(got, [format!("{}bad_limits: per_week = 1 is not a limit the gateway takes (an unknown key, or a number under 1)", at(&format!("{g}per_week")))]);
+    // A ceiling the menu leaves out is the kind's, and the judge holds the grant to it.
+    let bare = changed(GATEWAY, "ceiling = { per_day = 10, concurrent = 1, pack_max_bytes = 1048576, response_max_bytes = 65536 }\n", "");
+    let at_kind = changed(
+        BROKER,
+        GRANT,
+        &format!("{GRANT}\nlimits = {{ per_day = 101 }}"),
+    );
+    let got = findings(&at_kind, RUNNER, &bare);
+    assert_eq!(
+        got,
+        [format!(
+            "{}over_ceiling: per_day = 101, and the capability's ceiling is 100",
+            at(&format!("{g}per_day"))
+        )]
+    );
+    // The scope and the limits at fault together: both are said, the judge's order notwithstanding.
+    let both = changed(
+        BROKER,
+        SCOPE,
+        "scope = { repos = [\"example-org/one\"], force = true }",
+    );
+    let both = changed(
+        &both,
+        "[agents.coder.grants.\"git.push\"]",
+        "[agents.coder.grants.\"git.push\"]\nlimits = { per_day = 11 }",
+    );
+    let got = findings(&both, RUNNER, GATEWAY);
+    assert_eq!(got.len(), 2, "{got:#?}");
+    assert!(
+        got.iter()
+            .any(|l| l.starts_with(&at("agents.coder.grants.\"git.push\".scope.force"))),
+        "{got:#?}"
+    );
+    assert!(
+        got.iter()
+            .any(|l| l.starts_with(&at(&format!("{g}per_day")))),
+        "{got:#?}"
+    );
+}
+
+#[test]
+fn a_grants_scope_passes_the_gateways_judgement() {
+    let s = "agents.coder.grants.";
+    let reaches = "over_ceiling: the scope reaches past what the capability allows: a repository outside its repos, or a branch prefix or a switch it does not allow";
+    let not_taken = |kind: &str| {
+        format!("bad_scope: the gateway does not take this scope for a {kind} capability: a key it does not know, a repository badly written, or no repos where it needs them")
+    };
+    // The one key at fault is named.
+    let outside = changed(
+        BROKER,
+        SCOPE,
+        "scope = { repos = [\"example-org/one\"], branch_prefix = \"feature/\" }",
+    );
+    let got = findings(&outside, RUNNER, GATEWAY);
+    assert_eq!(
+        got,
+        [format!(
+            "{}{reaches}",
+            at(&format!("{s}\"git.push\".scope.branch_prefix"))
+        )]
+    );
+    let misspelt = changed(
+        BROKER,
+        SCOPE,
+        "scope = { repos = [\"example-org/one\"], force = true }",
+    );
+    let got = findings(&misspelt, RUNNER, GATEWAY);
+    assert_eq!(
+        got,
+        [format!(
+            "{}{}",
+            at(&format!("{s}\"git.push\".scope.force")),
+            not_taken("git_push")
+        )]
+    );
+    // A switch the menu does not allow.
+    let tags = changed(
+        BROKER,
+        SCOPE,
+        "scope = { repos = [\"example-org/one\"], allow_tags = true }",
+    );
+    let got = findings(&tags, RUNNER, GATEWAY);
+    assert_eq!(
+        got,
+        [format!(
+            "{}{reaches}",
+            at(&format!("{s}\"git.push\".scope.allow_tags"))
+        )]
+    );
+    // Two keys at fault: the scope, in the word of the whole.
+    let both = changed(BROKER, SCOPE, "scope = { repos = [\"example-org/one\"], branch_prefix = \"feature/\", allow_tags = true }");
+    let got = findings(&both, RUNNER, GATEWAY);
+    assert_eq!(
+        got,
+        [format!(
+            "{}{reaches}",
+            at(&format!("{s}\"git.push\".scope"))
+        )]
+    );
+    // A fetch says which repositories; none is refused, with no key to name.
+    let fetch = changed(BROKER, GRANT, "[agents.coder.grants.\"git.fetch\"]");
+    let got = findings(&fetch, RUNNER, GATEWAY);
+    assert_eq!(
+        got,
+        [format!(
+            "{}{}",
+            at(&format!("{s}\"git.fetch\".scope")),
+            not_taken("git_fetch")
+        )]
+    );
+    // A route that holds no head prefix refuses the key a push narrows its branches by.
+    let route = changed(BROKER, GRANT, &format!("{GRANT}\n[agents.coder.grants.\"github.pr\"]\nscope = {{ repos = [\"example-org/one\"], branch_prefix = \"bot/\" }}"));
+    let got = findings(&route, RUNNER, GATEWAY);
+    assert_eq!(
+        got,
+        [format!(
+            "{}{}",
+            at(&format!("{s}\"github.pr\".scope.branch_prefix")),
+            not_taken("http_route")
+        )]
+    );
+    // Too large to travel: a whole, never one key.
+    let large = changed(
+        BROKER,
+        SCOPE,
+        &format!(
+            "scope = {{ repos = [\"example-org/one\"], note = \"{}\" }}",
+            "n".repeat(5000)
+        ),
+    );
+    let got = findings(&large, RUNNER, GATEWAY);
+    assert_eq!(
+        got,
+        [format!(
+            "{}scope_too_large: the scope is more than 4096 bytes as it travels to the gateway",
+            at(&format!("{s}\"git.push\".scope"))
+        )]
+    );
+    // A scope the broker names is judged as the table it stands for, which the broker put in place at its load.
+    let named = changed(BROKER, SCOPE, "scope = \"work\"\n[agents.coder.scopes.work]\nrepos = [\"example-org/one\"]\nbranch_prefix = \"feature/\"");
+    let got = findings(&named, RUNNER, GATEWAY);
+    assert_eq!(
+        got,
+        [format!(
+            "{}{reaches}",
+            at(&format!("{s}\"git.push\".scope.branch_prefix"))
+        )]
+    );
+}
+
+#[test]
+fn an_agent_with_grants_needs_a_runner_with_capabilities_on() {
+    // 3. The runner's file without cap_service_uid: capabilities are off, and every create of the agent fails.
+    let off = changed(RUNNER, CAPS_ON, "");
+    let got = findings(BROKER, &off, GATEWAY);
+    assert_eq!(
+        got,
+        [format!(
+            "{}every create of coder with grants fails: the runner's config has no cap_service_uid, so capabilities are off there and it refuses a create with grants (\"capabilities are not configured on this runner\")",
+            at("agents.coder.grants")
+        )]
+    );
+    // An agent with no grant creates with capabilities off: nothing is said.
+    let plain = changed(BROKER, GRANT, "");
+    let got = findings(&plain, &off, GATEWAY);
+    assert!(got.is_empty(), "{got:#?}");
+}
+
+#[test]
+fn the_runners_capability_sockets_are_the_gateways() {
+    // 4. A socket given, and one by default while the gateway listens elsewhere.
+    let given = changed(
+        RUNNER,
+        CAPS_ON,
+        &format!("{CAPS_ON}cap_register_sock = \"/run/elsewhere/register.sock\"\n"),
+    );
+    let got = findings(BROKER, &given, GATEWAY);
+    assert_eq!(
+        got,
+        ["error: runner.toml: cap_register_sock: /run/elsewhere/register.sock is not the gateway's listen.register_sock (/run/hostside-gateway/register.sock): every create or resume of an agent with grants fails (\"capability registration failed\")"]
+    );
+    let elsewhere = changed(
+        GATEWAY,
+        "front_sock = \"/run/hostside-gateway/front.sock\"",
+        "front_sock = \"/run/other-gateway/front.sock\"",
+    );
+    let got = findings(BROKER, RUNNER, &elsewhere);
+    assert_eq!(
+        got,
+        ["error: runner.toml: cap_front_sock: /run/hostside-gateway/front.sock (the default: the key is not set) is not the gateway's listen.front_sock (/run/other-gateway/front.sock): every call a guest makes is answered 502 (\"capability front unreachable\")"]
+    );
+    // With capabilities off there is no socket in force to compare.
+    let off = changed(RUNNER, CAPS_ON, "");
+    let plain = changed(BROKER, GRANT, "");
+    let got = findings(&plain, &off, &elsewhere);
+    assert!(got.is_empty(), "{got:#?}");
+}
+
+#[test]
+fn the_broker_names_the_runners_socket() {
+    // 5. Two runners at the broker: the file is matched by its socket, and the agents on that one are the ones checked.
+    let two = TWO_RUNNERS;
+    let got = findings(two, RUNNER, GATEWAY);
+    assert_eq!(got, [format!("{}\"no-such-bundle\" is not one of the runner's bundles (it has none): every create of other fails (\"unknown bundle\")", at("agents.other.bundle"))]);
+    // No runner of the broker at the file's socket: both sides are named, and the agents are not checked against the file.
+    let typo = changed(
+        RUNNER,
+        "listen = { path = \"/run/hostside-runner/api.sock\"",
+        "listen = { path = \"/run/typo/api.sock\"",
+    );
+    let got = findings(two, &typo, GATEWAY);
+    assert_eq!(
+        got,
+        [format!(
+            "{}no runner of the broker listens on /run/typo/api.sock, the runner file's listen.path (the broker's: host1 at /run/hostside-runner/api.sock, host2 at /run/other-runner/api.sock): \
+             the broker cannot reach this runner, and the agents were not checked against it (their grants, bundles, sizes and timeouts)",
+            at("runners")
+        )]
+    );
+    // An agent on another runner is not checked against this file; its grants are the menu's, whichever runner it is on.
+    let off_menu = changed(
+        two,
+        "[agents.coder]\n",
+        "[agents.coder.grants.\"git.puush\"]\n[agents.coder]\n",
+    );
+    let got = findings(&off_menu, RUNNER, GATEWAY);
+    assert_eq!(
+        got,
+        [
+            format!("{}not on the gateway's menu (has: git.fetch, git.push, github.pr)", at("agents.coder.grants.\"git.puush\"")),
+            format!("{}\"no-such-bundle\" is not one of the runner's bundles (it has none): every create of other fails (\"unknown bundle\")", at("agents.other.bundle")),
+        ]
+    );
+}
+
+#[test]
+fn an_agents_bundle_is_the_runners() {
+    // 6.
+    let bundled = changed(
+        BROKER,
+        AGENT,
+        &format!("{AGENT}\nbundle = \"claude-bundle\""),
+    );
+    let got = findings(&bundled, RUNNER, GATEWAY);
+    assert_eq!(got, [format!("{}\"claude-bundle\" is not one of the runner's bundles (it has none): every create of coder fails (\"unknown bundle\")", at("agents.coder.bundle"))]);
+    let has = changed(RUNNER, CAPS_ON, &format!("{CAPS_ON}bundles = {{ test-bundle = \"/var/lib/hostside-runner/images/test-bundle.ext4\" }}\n"));
+    let got = findings(&bundled, &has, GATEWAY);
+    assert_eq!(got, [format!("{}\"claude-bundle\" is not one of the runner's bundles (has: test-bundle): every create of coder fails (\"unknown bundle\")", at("agents.coder.bundle"))]);
+    let mine = changed(&has, "test-bundle", "claude-bundle");
+    let got = findings(&bundled, &mine, GATEWAY);
+    assert!(got.is_empty(), "{got:#?}");
+}
+
+#[test]
+fn an_agents_sizes_fit_the_runner() {
+    let full = "the broker answers broker_quota (cap \"capacity\") as it would a full host";
+    // 7. Memory: the maximum over the runner's, the default within it.
+    let mem = changed(BROKER, AGENT, &format!("{AGENT}\nmem_mib_max = 4096"));
+    let got = findings(&mem, RUNNER, GATEWAY);
+    assert_eq!(
+        got,
+        [format!(
+            "{}4096 MiB is more than the runner's limits.mem_mib_max (2048): a create asking for more than 2048 MiB is refused by the runner, and {full}; the default 512 MiB fits",
+            at("agents.coder.mem_mib_max")
+        )]
+    );
+    // The default over too: every create.
+    let every = changed(
+        BROKER,
+        AGENT,
+        &format!("{AGENT}\nmem_mib_max = 4096\nmem_mib_default = 4096"),
+    );
+    let got = findings(&every, RUNNER, GATEWAY);
+    assert_eq!(
+        got,
+        [format!(
+            "{}4096 MiB is more than the runner's limits.mem_mib_max (2048), and so is the default 4096 MiB: every create of coder is refused by the runner, and {full}",
+            at("agents.coder.mem_mib_max")
+        )]
+    );
+    // Disk, under its old name (`_mb` is `_mib`): the same MiB as the runner's.
+    let disk = changed(BROKER, AGENT, &format!("{AGENT}\ndisk_mb_max = 16385"));
+    let got = findings(&disk, RUNNER, GATEWAY);
+    assert_eq!(
+        got,
+        [format!(
+            "{}16385 MiB is more than the runner's limits.disk_mib_max (16384): a create asking for more than 16384 MiB is refused by the runner, and {full}; the default 2048 MiB fits",
+            at("agents.coder.disk_mib_max")
+        )]
+    );
+    // vCPUs: a runner of one and the built-in two an agent without a budget may ask for.
+    let one_vcpu = changed(
+        RUNNER,
+        CAPS_ON,
+        &format!("{CAPS_ON}[limits]\nvcpus_max = 1\n"),
+    );
+    let got = findings(BROKER, &one_vcpu, GATEWAY);
+    assert_eq!(
+        got,
+        [format!(
+            "{}a create of coder may ask for 2 vCPUs (the built-in max_vcpus, as the agent has no budget), and the runner's limits.vcpus_max is 1: such a create is refused by the runner, and {full}",
+            at("agents.coder.budget")
+        )]
+    );
+    // A budget two agents share is said once.
+    let shared = changed(
+        BROKER,
+        "[runners.host1]",
+        "[budgets.team]\nmax_vcpus = 2\n[runners.host1]",
+    );
+    let shared = changed(&shared, AGENT, &format!("{AGENT}\nbudget = \"team\""));
+    let shared = changed(&shared, GRANT, &format!("[agents.second]\nlisten = {{ path = \"/run/hostside/second/api.sock\", uid = \"second\" }}\nbudget = \"team\"\n{GRANT}"));
+    let got = findings(&shared, &one_vcpu, GATEWAY);
+    assert_eq!(got, [format!("{}a create under this budget may ask for 2 vCPUs, and the runner's limits.vcpus_max is 1: such a create is refused by the runner, and {full}", at("budgets.team.max_vcpus"))]);
+    let small = changed(
+        BROKER,
+        "[runners.host1]",
+        "[budgets.small]\nmax_vcpus = 1\n[runners.host1]",
+    );
+    let small = changed(&small, AGENT, &format!("{AGENT}\nbudget = \"small\""));
+    let got = findings(&small, &one_vcpu, GATEWAY);
+    assert!(got.is_empty(), "{got:#?}");
+}
+
+#[test]
+fn the_runners_lifetime_covers_the_longest_timeout() {
+    // 8. One session, extends included: the agent's timeout_max_ms against the runner's max_lifetime_secs.
+    let hour = changed(
+        RUNNER,
+        CAPS_ON,
+        &format!("{CAPS_ON}[limits]\nmax_lifetime_secs = 3600\n"),
+    );
+    let got = findings(BROKER, &hour, GATEWAY);
+    assert!(
+        got.is_empty(),
+        "the default 30 min is within an hour: {got:#?}"
+    );
+    let refused = "the runner refuses it (\"no deadline further than 3600 s after the session's start\"), and the broker answers broker_bad_request";
+    let long = changed(BROKER, AGENT, &format!("{AGENT}\ntimeout_max_ms = 3600001"));
+    let got = findings(&long, &hour, GATEWAY);
+    assert_eq!(
+        got,
+        [format!(
+            "{}3600001 ms (a session's whole lifetime, extends included) is more than the runner's limits.max_lifetime_secs (3600 s): a create or a resume that asks for the agent's longest timeout fails, as {refused}; the default 300000 ms fits",
+            at("agents.coder.timeout_max_ms")
+        )]
+    );
+    // The default a create gets over too: every create that asks for no timeout.
+    let every = changed(
+        BROKER,
+        AGENT,
+        &format!("{AGENT}\ntimeout_max_ms = 7200000\ntimeout_default_ms = 7200000"),
+    );
+    let got = findings(&every, &hour, GATEWAY);
+    assert_eq!(
+        got,
+        [format!(
+            "{}7200000 ms is more than the runner's limits.max_lifetime_secs (3600 s), and so is the default 7200000 ms a create gets: every create of coder that asks for no timeout fails, as {refused}",
+            at("agents.coder.timeout_max_ms")
+        )]
+    );
+    // Equal is enough: the broker takes a session's start before it calls the runner, so a
+    // deadline at the agent's longest timeout is within the runner's bound.
+    let equal = changed(BROKER, AGENT, &format!("{AGENT}\ntimeout_max_ms = 3600000"));
+    let got = findings(&equal, &hour, GATEWAY);
+    assert!(got.is_empty(), "{got:#?}");
+    // The broker's keep times are not the runner's to bound: a persistent sandbox kept a week is nothing to the lifetime.
+    let kept = changed(
+        BROKER,
+        "db_path = \":memory:\"",
+        "db_path = \":memory:\"\n[sweep]\npersistent_unused_secs = 604800",
+    );
+    let kept = changed(
+        &kept,
+        AGENT,
+        &format!("{AGENT}\npersistent_allowed = true\nmax_persistent = 2"),
+    );
+    let got = findings(&kept, &hour, GATEWAY);
+    assert!(got.is_empty(), "{got:#?}");
+}
+
+#[test]
+fn without_a_file_the_checks_that_need_it_are_not_made() {
+    let (b, g) = (broker(BROKER), gateway(GATEWAY));
+    // No gateway: the menu and the sockets are not looked at; the runner alone still is.
+    let off = runner(&changed(RUNNER, CAPS_ON, ""));
+    let got = lines(&b, Some(&off), None);
+    assert_eq!(got.len(), 1, "{got:#?}");
+    assert!(
+        got[0].starts_with("error: config.toml: agents.coder.grants: every create of coder"),
+        "{got:#?}"
+    );
+    // No runner: the grants are judged against the menu, and nothing of the runner's is.
+    let typo = broker(&changed(
+        BROKER,
+        "[agents.coder.grants.\"git.push\"]",
+        "[agents.coder.grants.\"git.puush\"]",
+    ));
+    let got = lines(&typo, None, Some(&g));
+    assert_eq!(
+        got,
+        [format!(
+            "{}not on the gateway's menu (has: git.fetch, git.push, github.pr)",
+            at("agents.coder.grants.\"git.puush\"")
+        )]
+    );
+    assert!(lines(&b, None, None).is_empty());
+}
+
+#[test]
+fn the_examples_and_deploy_agree() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    // The first two setups have no gateway: two files each.
+    for dir in [
+        "examples/01-run-commands",
+        "examples/02-install-dependencies",
+        "examples/03-open-a-pull-request",
+        "examples/04-model-cli",
+        "deploy",
+    ] {
+        let read = |name: &str| {
+            std::fs::read_to_string(root.join(dir).join(name))
+                .unwrap_or_else(|e| panic!("{dir}/{name}: {e}"))
+        };
+        let menu = root.join(dir).join("hostside-gateway.toml");
+        let g = if menu.exists() {
+            Some(gateway(&std::fs::read_to_string(&menu).unwrap()))
+        } else {
+            None
+        };
+        let got = lines(
+            &broker(&read("config.toml")),
+            Some(&runner(&read("runner.toml"))),
+            g.as_ref(),
+        );
+        assert!(got.is_empty(), "{dir}: {got:#?}");
+    }
+}
+
+#[test]
+fn a_line_names_the_file_and_the_key() {
+    let files = Files {
+        broker: Path::new("/etc/hostside/config.toml"),
+        runner: Path::new("/etc/hostside/runner.toml"),
+        gateway: Path::new("/etc/hostside-gateway/config.toml"),
+    };
+    let f = hostside_check::Finding::error(
+        File::Broker,
+        "agents.coder.grants.\"git-push\"",
+        "not on the gateway's menu (has: git.push)",
+    );
+    assert!(f.is_error());
+    assert_eq!(f.line(&files), "error: /etc/hostside/config.toml: agents.coder.grants.\"git-push\": not on the gateway's menu (has: git.push)");
+    let w = hostside_check::Finding::warning(File::Runner, "cap_front_sock", "said");
+    assert!(!w.is_error());
+    assert_eq!(
+        w.line(&files),
+        "warning: /etc/hostside/runner.toml: cap_front_sock: said"
+    );
+    let g = hostside_check::Finding::error(File::Gateway, "listen.front_sock", "said");
+    assert_eq!(
+        g.line(&files),
+        "error: /etc/hostside-gateway/config.toml: listen.front_sock: said"
+    );
+}

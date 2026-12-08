@@ -5,7 +5,8 @@
 # gateway (scripts/mock_model_api.py, hostside-gateway-relay: docs/cap.md).
 #
 # Runs real Firecracker v1.18.0 + jailer + cgroups v2 + hostside-runner + hostside-proxy +
-# hostside-gateway-front + hostside + hostside-gateway (as a uid of its own, never root) with
+# hostside-gateway-front + hostside + hostside-gateway (as a uid of its own, never root) +
+# hostside-check (the three configs against each other, before the stack starts) with
 # scripts/cap_tool.py behind it (as another uid) and scripts/mock_github.py as
 # its code host (as a third: a GitHub App's token mint, Git over smart HTTP by
 # `git http-backend`, the API's routes for pull requests), inside Docker with the runner unit's exact
@@ -22,7 +23,10 @@
 #   cargo build --release --locked
 #                        (the whole workspace, as in the README: a build of named packages,
 #                         -p, turns one shared crate's features on differently, so the
-#                         broker and the gateway come out as other binaries)
+#                         broker and the gateway come out as other binaries. hostside-check
+#                         is built with them: the three configs the proof writes are checked
+#                         against each other before anything starts, and an error of its
+#                         fails the proof)
 #
 # This script runs no cargo and builds no image. From the environment, each
 # optional:
@@ -365,6 +369,7 @@ run_inner() {
     install -m 0755 -o 0 -g 0 /host/bin/hostside-proxy /opt/hostside-runner/hostside-proxy
     install -m 0755 -o 0 -g 0 /host/bin/hostside-gateway-front /opt/hostside-runner/hostside-gateway-front
     install -m 0755 -o 0 -g 0 /host/bin/hostsided /opt/hostside/hostsided
+    install -m 0755 -o 0 -g 0 /host/bin/hostside-check /opt/hostside/hostside-check
     install -m 0755 -o 0 -g 0 /host/bin/hostside-gateway /opt/hostside-gateway/hostside-gateway
 
     # The gateway, its tool and its code host run as uids of their own: the gateway refuses
@@ -1232,6 +1237,10 @@ EOF
     as-uid "$HOSTSIDE_CAP_UID" /opt/hostside-gateway/hostside-gateway --check-config /etc/hostside-gateway/config.toml
     /opt/hostside-runner/hostside-runner --check-config /etc/hostside/runner.toml
     /opt/hostside/hostsided --check-config /etc/hostside/config.toml
+    # The three against each other (HS-8), as root: what passes each check above and would fail at
+    # the first create (a grant off the menu, a socket the broker does not name, a size the runner
+    # refuses). The proof's files are written by this script, so an error here is the proof's own.
+    /opt/hostside/hostside-check --broker /etc/hostside/config.toml --runner /etc/hostside/runner.toml --gateway /etc/hostside-gateway/config.toml
 
     TOOL_PID=""
     MOCK_PID=""
@@ -1641,7 +1650,8 @@ for req in \
     "$BIN_DIR/hostside-runner" \
     "$BIN_DIR/hostside-proxy" \
     "$BIN_DIR/hostside-gateway-front" \
-    "$BIN_DIR/hostside-gateway"
+    "$BIN_DIR/hostside-gateway" \
+    "$BIN_DIR/hostside-check"
 do
     if [ ! -e "$req" ]; then
         echo "kvm_proof.sh: missing prerequisite: $req" >&2

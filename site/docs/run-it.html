@@ -262,7 +262,10 @@ snippets: <code>scripts/install.sh</code> installs the units and the snippets
 <a href="config-map.html">docs/config-map.md</a> for which values must agree across
 them. <code>--check-config</code> checks a config against the host's users, so it passes only once the users exist. It does not look at the
 socket directories: make them with the client lines in
-<code>/etc/tmpfiles.d/hostside-clients.conf</code> before the first start.</p>
+<code>/etc/tmpfiles.d/hostside-clients.conf</code> before the first start. Once the three
+files are in place, <code>sudo hostside-check</code> runs each program's own check and
+then the three against each other; <code>sudo scripts/install.sh --check</code> runs the
+four.</p>
       <nav class="pager" aria-label="Adjacent pages">
         <a class="prev" href="./quickstart.html"><span>Previous</span><strong>← Quickstart</strong></a>
         <a class="next" href="./channels.html"><span>Next</span><strong>Ways out →</strong></a>

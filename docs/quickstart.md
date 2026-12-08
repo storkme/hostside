@@ -26,6 +26,21 @@ are yours to make.
 deploy/'s fuller files, and [config-map.md](config-map.md) says which values
 must agree across the files.
 
+Once the files are in place, before the units start, run `hostside-check`,
+as root (`sudo hostside-check`; `sudo scripts/install.sh --check` runs it
+after the three programs' own checks, and an install ends with it). Each
+program's `--check-config` reads its own file alone, so a grant that is not
+on the gateway's menu, or over its ceiling, a runner socket the broker does
+not name, a bundle, a memory, a disk, a vCPU count or a session length the
+runner refuses, all pass them and fail at the first create.
+`hostside-check` runs the three checks, then reads the files together and
+names each mistake by its file and key (`error: /etc/hostside/config.toml:
+agents.assistant.grants."git.puush": not on the gateway's menu (has: …)`),
+and must end `hostside-check: no errors` before anything starts. It takes
+the installed paths by default; `--broker`, `--runner` and `--gateway` name
+others, and a runner or gateway file that is not there is no error (a note
+says which checks were skipped).
+
 ## 1. Run commands
 
 One client, `assistant`: in the config, one agent. It gets sandboxes with
@@ -242,7 +257,10 @@ scope = "pr"
 A grant gives this agent's sandboxes one capability of the menu, narrowed
 by `scope`: here one repository, and branches under `bot/`. The names must
 be the menu's. Two grants share one scope, so it is named once in
-`[agents.assistant.scopes.pr]` and they take it as `scope = "pr"`.
+`[agents.assistant.scopes.pr]` and they take it as `scope = "pr"`. Neither
+program can see a name that is not on the menu, each reading its own file
+alone: `hostside-check` reads the two together and says so (the runner's
+file too, which must have capabilities on for an agent with grants).
 
 A create names the grants it wants. With none named it gets none here:
 this agent has no `default_grant_set`.

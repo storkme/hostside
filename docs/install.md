@@ -87,7 +87,7 @@ yours, exactly 0444 (docs/runner.md, *Config*).
 as a whole for a state directory on a filesystem of its own, 110 GiB or
 larger: `limits.disks_max_bytes` (100 GiB) and `limits.state_reserve_bytes`
 (10 GiB). Where `/var/lib/hostside-runner` sits on a smaller one, as on a 40 GB
-system disk, `hostside-runner`'s check (the first of `--check`'s three) ends with
+system disk, `hostside-runner`'s check (the first of `--check`'s) ends with
 a `warning:`, and the runner's log says the same at every start:
 `limits.disks_max_bytes (107374182400) and limits.state_reserve_bytes
 (10737418240) are 118111600640 bytes together, more than the state
@@ -144,6 +144,7 @@ client's unit.
 sudo systemd-tmpfiles --create /etc/tmpfiles.d/hostside-clients.conf   # once the lines are in
 sudo systemd-tmpfiles --create /etc/tmpfiles.d/hostside-gateway-callers.conf           # the same, with host callers of the gateway
 sudo scripts/install.sh --check
+sudo hostside-check                                      # the three configs against each other (--check runs it too)
 sudo systemctl enable --now hostside-runner hostsided     # with the gateway: hostside-gateway hostside-runner hostsided
 ```
 
@@ -158,9 +159,26 @@ runner's as root, the gateway's as `hostside-gateway` (skipped while
 `/etc/hostside-gateway/config.toml` is absent), the broker's as `hostside`.
 Each judges its own file, starts nothing and says one problem per line; a
 pass prints `hostside-runner: … is valid`, `ok: N capabilities, N upstreams, N
-host agents` and `config OK: …: N agent(s), N runner(s)`. All three pass
-before anything starts. A first call, as the client user, is
-[quickstart.md](quickstart.md) §1's.
+host agents` and `config OK: …: N agent(s), N runner(s)`. Last comes
+`hostside-check`, as root: each file's own rules once more (the gateway's
+file judged by its user's uid, `--gateway-user`, and without its credential
+files, which are that user's to read), and then the three against each other,
+which none of the three does. Each reads its own file alone, so a grant that
+is not on the gateway's menu or over its ceiling, an agent with grants on a
+runner without capabilities, a runner socket the broker does not name, a
+bundle, a memory, a disk, a vCPU count or a session length the runner refuses
+passes all three and fails at the first create. `hostside-check` reports each
+as `error: <file>: <key>: <sentence>` ([config-map.md](config-map.md) marks
+the rows it sees), takes the three installed paths by default (`--broker`,
+`--runner` and `--gateway` name others, and `--gateway-user` a user other than
+`hostside-gateway`), says in a note which checks were skipped when the
+runner's or the gateway's file is not there, and ends with one line,
+`hostside-check: N errors, N warnings`: exit 0 with no error, 1 with one, 2
+for a file that cannot be read or is not TOML. An install on the live `/`
+ends with it when the broker's config is there: its output, then a line to
+fix what it found before the units start, for the install itself does not
+fail on it. All pass before anything starts. A first call, as the client
+user, is [quickstart.md](quickstart.md) §1's.
 
 ## 2. What the script does
 
@@ -181,6 +199,7 @@ its own.
 | `/etc/sysusers.d/hostside.conf` | root:root | 0644 | `deploy/hostside.sysusers.conf`, applied with `systemd-sysusers`: the users and groups `hostside` and `hostside-gateway`, uids allocated at the first run |
 | `/opt/hostside/`, `/opt/hostside-runner/`, `/opt/hostside-gateway/` | root:root | 0755 | directories |
 | `/opt/hostside/hostsided` | root:root | 0755 | `target/release/hostsided` |
+| `/opt/hostside/hostside-check` | root:root | 0755 | `target/release/hostside-check`; the three configs against each other, as root at the end of an install and in `--check` |
 | `/opt/hostside-runner/hostside-runner`, `/opt/hostside-runner/hostside-proxy`, `/opt/hostside-runner/hostside-gateway-front` | root:root | 0755 | `target/release/` |
 | `/opt/hostside-runner/jailer`, `/opt/hostside-runner/firecracker` | root:root | 0755 | the cache's `jailer-v1.18.0-x86_64`, `firecracker-v1.18.0-x86_64` |
 | `/opt/hostside-gateway/hostside-gateway` | root:root | 0755 | `target/release/hostside-gateway` |
@@ -205,8 +224,8 @@ A directory it has to make (`/etc/sysusers.d`, `/etc/systemd/system`,
 `/etc/tmpfiles.d`, `/opt`, `/var/lib`, …) is 0755 root:root whatever the
 umask; then `systemctl daemon-reload`.
 
-It never touches: a config file, a key or a fragment (`--check` is the
-only thing it runs on them); an existing directory's owner or mode;
+It never touches: a config file, a key or a fragment (`--check` and the
+`hostside-check` at the end of an install only read them); an existing directory's owner or mode;
 `/var/lib/hostside` and `/var/lib/hostside-gateway`, which the units'
 `StateDirectory=` makes, 0700, at the first start; everything in
 `/var/lib/hostside-runner` but the two files it replaces there,
@@ -220,7 +239,10 @@ or group. It enables, starts, stops and restarts nothing.
 users and groups are read from `DIR/etc/passwd` and `DIR/etc/group`,
 `systemd-sysusers` and `systemd-tmpfiles` get `--root`, and
 `--uninstall --purge` gives `userdel` and `groupdel` `--prefix` (the same
-`DIR`, made absolute); `systemctl` is not run. Every path its summaries name
+`DIR`, made absolute); `systemctl` is not run, and neither is
+`hostside-check`, which judges the configs against the live host (a line
+says so when the broker's config is staged; `--check` on the host, once
+`DIR` is its `/`, runs it). Every path its summaries name
 is the staged one, under `DIR`; the commands in them are the host's, to be
 run once `DIR` is its `/` (`sudo systemd-tmpfiles --create
 /etc/tmpfiles.d/hostside-clients.conf`, never a path under `DIR`),
@@ -275,7 +297,7 @@ your configs* step follows. Under the last two headings it is no upgrade:
 the units are new to systemd and none is enabled. The lines under the
 three headings are the same:
 
-- `Replaced:` the groups of files that were there (the eight binaries, the
+- `Replaced:` the groups of files that were there (the nine binaries, the
   kernel file, the guest image, the three units, the sysusers snippet and
   the two program tmpfiles files), each for itself; after an `--uninstall`,
   `Replaced: the kernel file and the guest image.` and `Installed anew
@@ -336,7 +358,7 @@ sudo scripts/install.sh --uninstall [--purge [--yes]] [--verbose] [--root DIR] [
 `--uninstall` stops and disables `hostsided`, `hostside-gateway`, then
 `hostside-runner`: stopping `hostside-runner` ends every guest, since its unit kills
 the whole control group (`KillMode=control-group`), the guests' proxies
-with it. It then removes the eight binaries,
+with it. It then removes the nine binaries,
 the `/opt` directories once empty, the three units,
 `/etc/tmpfiles.d/hostside.conf`,
 `/etc/tmpfiles.d/hostside-gateway.conf`, the sysusers snippet and the empty

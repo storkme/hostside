@@ -1,6 +1,6 @@
 [workspace]
-members = ["crates/broker", "crates/agent", "crates/proto", "crates/frame", "crates/addr", "crates/proxy", "crates/cap-front", "crates/cap-gateway", "crates/runner", "crates/cli"]
-default-members = ["crates/broker", "crates/agent", "crates/proto", "crates/frame", "crates/addr", "crates/proxy", "crates/cap-front", "crates/cap-gateway", "crates/runner", "crates/cli"]
+members = ["crates/broker", "crates/agent", "crates/proto", "crates/frame", "crates/addr", "crates/proxy", "crates/cap-front", "crates/cap-gateway", "crates/runner", "crates/cli", "crates/check"]
+default-members = ["crates/broker", "crates/agent", "crates/proto", "crates/frame", "crates/addr", "crates/proxy", "crates/cap-front", "crates/cap-gateway", "crates/runner", "crates/cli", "crates/check"]
 # A virtual manifest has no edition to take the resolver from: 2, as the
 # 2021 root package gave it before.
 resolver = "2"

@@ -390,6 +390,9 @@ fn default_disk_default() -> i64 {
 pub const DEFAULT_TIMEOUT_MAX_MS: u64 = 1_800_000;
 /// One extend's most when absent: 10 min (2026-12-06; an agent had to set it before).
 pub const DEFAULT_EXTEND_MAX_MS: u64 = 600_000;
+/// A create's timeout when it asks for none and the agent sets no `timeout_default_ms`:
+/// the lesser of `timeout_max_ms` and this.
+pub const DEFAULT_CREATE_TIMEOUT_MS: u64 = 300_000;
 
 fn default_timeout_max_ms() -> u64 {
     DEFAULT_TIMEOUT_MAX_MS
@@ -482,6 +485,15 @@ impl AgentCfg {
             }
         }
         serde_json::Value::Object(map)
+    }
+
+    /// The timeout a create gets when it asks for none: `timeout_default_ms`,
+    /// or `timeout_max_ms.min(300_000)` ([`DEFAULT_CREATE_TIMEOUT_MS`]). What
+    /// [`crate::rules::plan_create`] gives the create, and what `hostside-check`
+    /// (crates/check) holds the runner's `max_lifetime_secs` against.
+    pub fn timeout_default(&self) -> u64 {
+        self.timeout_default_ms
+            .unwrap_or_else(|| self.timeout_max_ms.min(DEFAULT_CREATE_TIMEOUT_MS))
     }
 
     /// Sorted, deduplicated grant names from `default_grant_set` if configured, else empty.
@@ -666,6 +678,55 @@ pub enum UidSpec {
 }
 
 impl Config {
+    /// What `--check-config` asks of the host, beyond the file's own rules
+    /// ([`Config::parse_all`]), each problem one line: every listener's uid
+    /// resolves as it would at start (a name that does not would stop the
+    /// start just the same), and the control socket is on no agent's uid
+    /// unless `share_agent_uid` allows it ([`Config::control_uid_problem`]).
+    /// Nothing is bound, no database opened, nothing dialled. `hostside-check`
+    /// (crates/check), which reads this config beside the runner's and the
+    /// gateway's, runs the same.
+    pub fn host_problems(&self) -> Vec<String> {
+        let mut problems = Vec::new();
+        for (name, a) in &self.agents {
+            if let Err(e) = a.listen.uid.resolve() {
+                problems.push(format!("agent {name}: {e}"));
+            }
+        }
+        if let Some(c) = &self.control {
+            if let Err(e) = c.listen.uid.resolve() {
+                problems.push(format!("control: {e}"));
+            }
+        }
+        problems.extend(self.control_uid_problem());
+        problems
+    }
+
+    /// The lines `--check-config` says as warnings (on stderr, each behind
+    /// `hostsided: WARNING: `) and a start does not log: a named scope no
+    /// grant uses ([`Config::unused_scope_lines`]), and what the control
+    /// socket's uid shares with an agent's. Not the old key names: a start
+    /// logs those too, so they are kept apart ([`Config::old_name_lines`]).
+    /// Each line begins with `path`.
+    pub fn check_config_warnings(&self, path: &str) -> Vec<String> {
+        let mut lines = self.unused_scope_lines(path);
+        if let (Some(uid), names) = self.agents_on_control_uid() {
+            if !names.is_empty() {
+                lines.push(format!(
+                    "{path}: control: uid {uid} is also the uid of agent {} (share_agent_uid = true)",
+                    names.join(", ")
+                ));
+            } else if self.control.as_ref().is_some_and(|c| c.share_agent_uid) {
+                // A key left from a shared machine would let a later agent on
+                // the control's uid through without a refusal: say it is unused.
+                lines.push(format!(
+                    "{path}: control: share_agent_uid = true, but no agent has uid {uid}: the key is not needed"
+                ));
+            }
+        }
+        lines
+    }
+
     /// The agents whose listener has the control socket's uid, each uid
     /// resolved as the start resolves it, and that uid. Empty without
     /// `[control]`; a uid that does not resolve is left out here, because

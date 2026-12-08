@@ -70,54 +70,28 @@ async fn main() {
     // Every problem, one per line, not the first alone.
     let cfg = Config::parse_all(&text).unwrap_or_else(|problems| fail(&hostsided::config::problem_lines(&path, &problems)));
     // An old key name (the renames of 2026-12-06) is taken, and said once:
-    // here (a warning on stderr), and in the log at the start below.
+    // here (a warning on stderr), and in the log at the start below. A named
+    // scope no grant uses is a warning of `--check-config`'s alone: nothing is
+    // wrong, and a start has no use for the line.
     let mut old_names = cfg.old_name_lines(&path);
     // compat(HS-36): an old path or user name in the config.
     old_names.extend(hostsided::compat_hs36::old_names_in(&path, &text));
-    // A named scope no grant uses is a warning of `--check-config`'s alone:
-    // nothing is wrong, and a start has no use for the line.
-    let unused_scopes = cfg.unused_scope_lines(&path);
     if check {
-        // Every listener's uid resolves as it would at start: a name that
-        // does not would stop the start just the same. Nothing is bound, no
-        // database opened, nothing dialled.
-        let mut problems = Vec::new();
-        for (name, a) in &cfg.agents {
-            if let Err(e) = a.listen.uid.resolve() {
-                problems.push(format!("agent {name}: {e}"));
-            }
-        }
-        if let Some(c) = &cfg.control {
-            if let Err(e) = c.listen.uid.resolve() {
-                problems.push(format!("control: {e}"));
-            }
-        }
-        // The control socket on an agent's uid (HS-38): refused unless
-        // `share_agent_uid` allows it, and then said.
-        problems.extend(cfg.control_uid_problem());
+        // Every listener's uid resolves as it would at start (a name that does
+        // not would stop the start just the same), and the control socket is on
+        // no agent's uid unless `share_agent_uid` allows it (HS-38). Nothing is
+        // bound, no database opened, nothing dialled.
+        let problems = cfg.host_problems();
         if !problems.is_empty() {
             fail(&hostsided::config::problem_lines(&path, &problems));
         }
         // A warning on stderr, as hostside-gateway's are (`allow_private`), behind the
         // program's name: stdout is the report alone, so a script that takes
         // it as such, or `>/dev/null`s it, cannot lose the line. The old key
-        // names, then the named scopes no grant uses.
-        for line in old_names.iter().chain(unused_scopes.iter()) {
+        // names, then what the config has to say of itself (the named scopes no
+        // grant uses, the control socket's uid).
+        for line in old_names.iter().chain(cfg.check_config_warnings(&path).iter()) {
             eprintln!("hostsided: WARNING: {line}");
-        }
-        if let (Some(uid), names) = cfg.agents_on_control_uid() {
-            if !names.is_empty() {
-                eprintln!(
-                    "hostsided: WARNING: {path}: control: uid {uid} is also the uid of agent {} (share_agent_uid = true)",
-                    names.join(", ")
-                );
-            } else if cfg.control.as_ref().is_some_and(|c| c.share_agent_uid) {
-                // A key left from a shared machine would let a later agent on
-                // the control's uid through without a refusal: say it is unused.
-                eprintln!(
-                    "hostsided: WARNING: {path}: control: share_agent_uid = true, but no agent has uid {uid}: the key is not needed"
-                );
-            }
         }
         println!("config OK: {path}: {} agent(s), {} runner(s)", cfg.agents.len(), cfg.runners.len());
         for (name, r) in &cfg.runners {

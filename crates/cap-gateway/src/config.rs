@@ -869,11 +869,20 @@ impl Config {
     /// user's, and writable by their owner alone: whoever writes the menu
     /// decides what every guest may ask.
     pub fn load(path: &Path) -> Result<Config, Vec<String>> {
+        Self::load_for(path, unsafe { libc::geteuid() })
+    }
+
+    /// [`Config::load`], with the user whose the files may be besides root:
+    /// the gateway's own, as its service runs it. For a program of another
+    /// user's that reads the file as the gateway would (`hostside-check`,
+    /// as root, for whom the gateway's own file is another user's). Nothing
+    /// else of the judgement changes.
+    pub fn load_for(path: &Path, owner_uid: u32) -> Result<Config, Vec<String>> {
         let one = |s: String| vec![s];
-        let text = read_owned(path).map_err(one)?;
+        let text = read_owned(path, owner_uid).map_err(one)?;
         let mut root: toml::Table = text.parse().map_err(|e| one(format!("{}: {e}", path.display())))?;
         if let Some(dir) = root.get("conf_dir").and_then(|v| v.as_str()).map(PathBuf::from) {
-            owner_writable_only(&dir).map_err(one)?;
+            owner_writable_only(&dir, owner_uid).map_err(one)?;
             let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
                 .map_err(|e| one(format!("{}: {e}", dir.display())))?
                 .filter_map(|e| e.ok().map(|e| e.path()))
@@ -881,7 +890,7 @@ impl Config {
                 .collect();
             files.sort();
             for file in files {
-                let text = read_owned(&file).map_err(one)?;
+                let text = read_owned(&file, owner_uid).map_err(one)?;
                 let part: toml::Table = text.parse().map_err(|e| one(format!("{}: {e}", file.display())))?;
                 merge_fragment(&mut root, part, &file).map_err(one)?;
             }
@@ -1461,13 +1470,13 @@ fn merge_fragment(root: &mut toml::Table, part: toml::Table, file: &Path) -> Res
 /// named a moment before: the file is opened, the opened file's owner and
 /// mode are checked, and so is the directory it is really in (a file of
 /// root's in a directory someone else may write can be swapped for another).
-/// A link is judged as well as what it leads to.
-fn read_owned(p: &Path) -> Result<String, String> {
+/// A link is judged as well as what it leads to. The owners are judged by
+/// `owner_uid`: the user the files may be, besides root (the gateway's own).
+fn read_owned(p: &Path, owner_uid: u32) -> Result<String, String> {
     use std::io::Read;
     let at = |e: &dyn std::fmt::Display| format!("{}: {e}", p.display());
     let link = std::fs::symlink_metadata(p).map_err(|e| at(&e))?;
-    let me = unsafe { libc::geteuid() };
-    if link.file_type().is_symlink() && link.uid() != 0 && link.uid() != me {
+    if link.file_type().is_symlink() && link.uid() != 0 && link.uid() != owner_uid {
         return Err(at(&format!("a link owned by uid {}, neither root nor the gateway's own", link.uid())));
     }
     let mut file = std::fs::File::open(p).map_err(|e| at(&e))?;
@@ -1475,45 +1484,38 @@ fn read_owned(p: &Path) -> Result<String, String> {
     if !md.is_file() {
         return Err(at(&"not a regular file"));
     }
-    judge_owner(p, &md)?;
+    judge_owner(p, &md, owner_uid)?;
     // Where the opened file really is: its directory is judged too.
     let real = std::fs::read_link(format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&file))).map_err(|e| at(&e))?;
     if let Some(dir) = real.parent() {
         let dmd = std::fs::metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        judge_owner(dir, &dmd)?;
+        judge_owner(dir, &dmd, owner_uid)?;
     }
     let mut text = String::new();
     file.read_to_string(&mut text).map_err(|e| at(&e))?;
     Ok(text)
 }
 
-fn judge_owner(p: &Path, md: &std::fs::Metadata) -> Result<(), String> {
+/// `p` is root's or `owner_uid`'s, and writable by its owner alone.
+fn judge_owner(p: &Path, md: &std::fs::Metadata, owner_uid: u32) -> Result<(), String> {
     if md.mode() & 0o022 != 0 {
         return Err(format!("{}: writable by its group or by others (mode {:o})", p.display(), md.mode() & 0o7777));
     }
-    let me = unsafe { libc::geteuid() };
-    if md.uid() != 0 && md.uid() != me {
+    if md.uid() != 0 && md.uid() != owner_uid {
         return Err(format!("{}: owned by uid {}, neither root nor the gateway's own", p.display(), md.uid()));
     }
     Ok(())
 }
 
-fn owner_writable_only(p: &Path) -> Result<(), String> {
+fn owner_writable_only(p: &Path, owner_uid: u32) -> Result<(), String> {
     // A link is judged as well as what it leads to: whoever may replace the
     // link decides which file is read.
     let link = std::fs::symlink_metadata(p).map_err(|e| format!("{}: {e}", p.display()))?;
-    if link.file_type().is_symlink() && link.uid() != 0 && link.uid() != unsafe { libc::geteuid() } {
+    if link.file_type().is_symlink() && link.uid() != 0 && link.uid() != owner_uid {
         return Err(format!("{}: a link owned by uid {}, neither root nor the gateway's own", p.display(), link.uid()));
     }
     let md = std::fs::metadata(p).map_err(|e| format!("{}: {e}", p.display()))?;
-    if md.mode() & 0o022 != 0 {
-        return Err(format!("{}: writable by its group or by others (mode {:o})", p.display(), md.mode() & 0o7777));
-    }
-    let me = unsafe { libc::geteuid() };
-    if md.uid() != 0 && md.uid() != me {
-        return Err(format!("{}: owned by uid {}, neither root nor the gateway's own", p.display(), md.uid()));
-    }
-    Ok(())
+    judge_owner(p, &md, owner_uid)
 }
 
 #[cfg(test)]
@@ -1670,6 +1672,54 @@ ceiling = { per_day = 100, per_minute = 10, concurrent = 2, body_max_bytes = 102
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(conf_d.join("tool.toml"), std::fs::Permissions::from_mode(0o666)).unwrap();
         assert!(Config::load(&main).unwrap_err().join(" ").contains("writable by its group"));
+    }
+
+    /// The owners are judged by the uid given to `load_for`, not by the one running: a file
+    /// of the gateway's user's is taken by a check run as root, as the gateway's own takes it.
+    /// A file of another user's cannot be made without root, so as root the file, its `conf_dir`
+    /// and a fragment are given to a uid of their own and read as that user's (taken) and as
+    /// another's (refused, the owner named); as any other user they stay this test's own, and
+    /// are refused when read as another user's, by the same words.
+    #[test]
+    fn the_owners_are_judged_by_the_uid_given() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let conf_d = dir.path().join("conf.d");
+        std::fs::create_dir(&conf_d).unwrap();
+        let main = dir.path().join("config.toml");
+        std::fs::write(&main, format!("conf_dir = {:?}\n{BASE}", conf_d.to_str().unwrap())).unwrap();
+        let frag = conf_d.join("tool.toml");
+        std::fs::write(&frag, "[upstreams.tool]\nkind = \"unix\"\nsocket = \"/run/tool/cap.sock\"\n[capabilities.\"tool.run\"]\nkind = \"backend\"\nupstream = \"tool\"\nmethods = [\"POST\"]\nallow_prefixes = [\"/\"]\nceiling = { per_day = 5, concurrent = 1, body_max_bytes = 10, response_max_bytes = 10 }\n").unwrap();
+        // Root's work: the file (a directory too) becomes `uid`'s.
+        fn give(p: &Path, uid: u32) {
+            let c = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).unwrap();
+            assert_eq!(unsafe { libc::chown(c.as_ptr(), uid, uid) }, 0, "chown {}: {}", p.display(), std::io::Error::last_os_error());
+        }
+        let me = unsafe { libc::geteuid() };
+        let (gateway, other) = if me == 0 {
+            give(&main, 930_000);
+            give(&frag, 930_000);
+            (930_000, 930_001)
+        } else {
+            (me, me + 1)
+        };
+        assert_eq!(std::fs::metadata(&main).unwrap().uid(), gateway);
+        assert_eq!(std::fs::metadata(&frag).unwrap().uid(), gateway);
+        let of = |p: &Path, uid: u32| format!("{}: owned by uid {uid}, neither root nor the gateway's own", p.display());
+        // As the gateway's own user: taken, the fragment too.
+        let cfg = Config::load_for(&main, gateway).unwrap();
+        assert!(cfg.capabilities.contains_key("tool.run"));
+        // As another user: the file is refused by its owner, and nothing else is read.
+        assert_eq!(Config::load_for(&main, other).unwrap_err(), vec![of(&main, gateway)]);
+        // As the user running (the gateway's `load`): the file is this user's or it is not.
+        assert_eq!(Config::load(&main).is_ok(), me == gateway);
+        if me == 0 {
+            // A fragment, and the directory, of another user's: refused too, each by its owner.
+            give(&frag, other);
+            assert_eq!(Config::load_for(&main, gateway).unwrap_err(), vec![of(&frag, other)]);
+            give(&conf_d, other);
+            assert_eq!(Config::load_for(&main, gateway).unwrap_err(), vec![of(&conf_d, other)]);
+        }
     }
 
     /// A GitHub App upstream and one capability of each kind that uses it.

@@ -17,21 +17,21 @@
 [Proposal 0004](0004-capability-groundwork.md) built and deployed the sandbox-side
 capability plumbing (`hostside-agent` `/run/hostside/cap.sock` → `vsock 1081` → per-guest
 `hostside-gateway-front` → `/run/hostside-gateway/front.sock`, paired with `hostside-runner`'s persistent
-`register.sock` slot registry and `hostside`'s grant lifecycle). Today,
+`register.sock` slot registry and `hostsided`'s grant lifecycle). Today,
 only a test stand-in (`scripts/fake_cap_service.py`) speaks the host end of
 those sockets. *(As drafted. The stand-in was removed on 2026-12-02: Stage 1
 of `hostside-gateway` speaks that end now, in the tests and in the live proof.)*
 
 This proposal specifies **`hostside-gateway`** (`crates/cap-gateway`), the production
 **Capability Gateway** binary in this workspace (amending `0004` `Q-27`, which
-had provisionally placed it in a sibling repo). Together with `hostside`
+had provisionally placed it in a sibling repo). Together with `hostsided`
 and `hostside-proxy`, `hostside-gateway` completes the platform's host-side policy enforcement
 layer:
 
 - **One local gateway, many backends.** `hostside-runner` connects to a single pair of
   local Unix sockets (`/run/hostside-gateway/register.sock` and `/run/hostside-gateway/front.sock`).
   Behind that gateway, operators compose any number of external APIs, local
-  Unix/HTTP services, or remote endpoints without changing `hostside` or
+  Unix/HTTP services, or remote endpoints without changing `hostsided` or
   `hostside-runner`.
 - **Two caller classes, one identity model.** MicroVMs authenticate via kernel
   `SO_PEERCRED.uid` on `front.sock` (`cap_uid_base + slot` → `SlotTable` lookup
@@ -80,15 +80,15 @@ three practical problems:
 1. **Shared wire contract without drift.** `hostside-gateway` implements the exact
    `register.sock` (`sync` / `set` / `clear`), `front.sock` (`SO_PEERCRED` +
    `Capability-*` stripping), and `audit::CAP_WORDS` / `CapCounts` contract
-   spoken by `hostside`, `hostside-runner`, and `hostside-gateway-front`. Workspace
+   spoken by `hostsided`, `hostside-runner`, and `hostside-gateway-front`. Workspace
    integration tests and `scripts/kvm_proof.sh` prove the real gateway
    end-to-end under Firecracker KVM.
-2. **One policy-enforcement triangle.** `hostside` governs lifecycle,
+2. **One policy-enforcement triangle.** `hostsided` governs lifecycle,
    caps, and which grants an agent may delegate; `hostside-proxy` governs public
    outbound TLS; `hostside-gateway` governs authenticated and host-mediated operations.
 3. **Strict process and dependency isolation stays intact.** `hostside-runner` still
    links zero bytes of `hostside-gateway` or `hostside-gateway-front` (`H-8`), and neither
-   `hostside`, `hostside-runner`, `hostside-proxy`, nor `hostside-gateway-front` ever holds a
+   `hostsided`, `hostside-runner`, `hostside-proxy`, nor `hostside-gateway-front` ever holds a
    secret (`H-11`).
 
 ### 2.2 What already exists on the wire (Proposal 0004 baseline)
@@ -141,7 +141,7 @@ proof's.
   unprivileged Rust binary (`crates/cap-gateway`) that speaks `register.sock`
   and `front.sock`, enforces menu ceilings and grant scopes/limits, and passes
   the live Firecracker KVM proof in `scripts/kvm_proof.sh`.
-- **G-17 Three-tier extensibility without touching `hostside`.** Support
+- **G-17 Three-tier extensibility without touching `hostsided`.** Support
   declarative HTTP route templates (`http_route`), external Unix/HTTP backends
   in any language (`backend`), and built-in Git adapters (`git_push`,
   `git_fetch`) from one unified menu/grant/quota/audit engine.
@@ -166,7 +166,7 @@ proof's.
 - **NG-17 Content inspection or model-in-the-loop decisions.** The gateway parses
   only protocol framing, paths, headers, and Git pkt-line ref headers—never
   request semantics or code diffs (`P-2`: *parse to enforce, never to decide*).
-- **NG-18 Mutating `/v1` `source.git` in `hostside`.** Broker-managed
+- **NG-18 Mutating `/v1` `source.git` in `hostsided`.** Broker-managed
   `source.git` on `POST /v1/sandboxes` continues to run public clones over
   `hostside-proxy`. Private clones run inside the guest via `git clone cap::github/...`
   (bridging `source.git` to `cap::` is tracked as `Q-41`).
@@ -228,7 +228,7 @@ proof's.
 - **A-15** `hostside-gateway` runs as a dedicated unprivileged OS user (`hostside-gateway`) whose
   secret files (`/etc/hostside-gateway/keys/*`, `0400`/`0600`) and SQLite database
   (`/var/lib/hostside-gateway/audit.db`, `0600`) are unreadable by any agent user,
-  `hostside`, or VM/proxy/front slot UID.
+  `hostsided`, or VM/proxy/front slot UID.
 - **A-16** Any local `backend` service that trusts `Capability-*` headers
   listens on a Unix socket (or loopback endpoint with mutual auth) that admits
   only `hostside-gateway`'s UID (`SO_PEERCRED.uid == hostside-gateway`), and remains a bounded,
@@ -438,7 +438,7 @@ proof's.
   pushed `bot/*` branch runs nothing that holds a secret.
 - **K-24 The menu is the outer wall; a grant's scope is the broker's word.**
   *(Added 2026-12-02, review finding `F-2`.)* A guest's grants reach `hostside-gateway`
-  from `hostside`'s config, carried by the runner as an opaque blob.
+  from `hostsided`'s config, carried by the runner as an opaque blob.
   `hostside-gateway` holds each to the menu's ceilings, and takes the rest on
   `register.sock`'s word. A broker that was taken could give its guests any
   capability on the menu, at its ceiling, with any scope. For a `github_app`
@@ -716,7 +716,7 @@ agent grants, and `--check-config` CLI exit codes.
 #### Refusal-word and HTTP status mapping (aligned with `crates/broker/src/audit.rs::CAP_WORDS`)
 
 `register.sock` `clear.caps.refused` emits ONLY `CAP_WORDS` keys so
-`hostside` records 100% of refusals without silent drops:
+`hostsided` records 100% of refusals without silent drops:
 
 | `CAP_WORDS` key (broker + `hostside-gateway`) | HTTP status | Meaning |
 |---|---|---|
@@ -733,7 +733,7 @@ agent grants, and `--check-config` CLI exit codes.
 | `other` | `500` | Internal error or `front.sock` unstripped `Capability-*` invariant failure |
 
 *Acceptance (`R-16`):* integration tests driving `hostside-gateway` with `hostside-runner`'s
-real `CapRegistry` + `hostside-gateway-front` + `hostside`'s `audit::caps` verifier
+real `CapRegistry` + `hostside-gateway-front` + `hostsided`'s `audit::caps` verifier
 covering `sync` (including partial invalid-slot resilience), `set`, live
 narrowing, `clear` counter preservation through `broker.db`, unknown `<cap>`
 flooding into `"(others)"`, `GET /_grants`, stale-connection EOF non-wipe,
@@ -1058,7 +1058,7 @@ amending `Q-42`).*
 
 - **Q-37** — *answered (2026-12-01, review):* Every menu capability in `hostside-gateway`
   MUST declare explicit ceilings (`per_day`, `concurrent`, body/response caps);
-  grants in `hostside` omitting `limits` (matching existing
+  grants in `hostsided` omitting `limits` (matching existing
   `GrantCfg::limits` default `{}`) inherit the menu's `ceiling`, and any grant
   limit above `ceiling` is refused (`P-17`, `R-15`).
 - **Q-38** — *answered (2026-12-01, review):* `per_day` is scoped per
@@ -1075,7 +1075,7 @@ amending `Q-42`).*
   eventually accept `source.git.url = "cap::github/owner/repo"` (running
   `git clone` via `git-remote-cap` during create when `git.fetch` is granted)?
   *Working position:* defer to a follow-up after Stage 4 so Proposal 0005 leaves
-  `hostside` untouched.
+  `hostsided` untouched.
 - **Q-42** — *answered (2026-12-01, review):* `hostside-gateway` depends directly on
   `hostside-proxy` for `address::judge_lookup` and `interface_prefixes()` (with
   `AF_NETLINK` in `deploy/hostside-gateway.service` and connect-time IP pinning in `H-15`;

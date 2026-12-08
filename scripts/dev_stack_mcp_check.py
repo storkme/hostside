@@ -542,13 +542,16 @@ class McpCheck(dsc.Check):
         return json.loads(out)["requests"]
 
     def drop(self):
-        """The sandbox in self.name goes: the guest's relay (this check's own process) is stopped first, by name,
-        best effort (a guest that is gone has none), then the sandbox is deleted."""
+        """The sandbox in self.name goes: the guest's relay (this check's own process) is stopped first, found by
+        its executable's path, best effort (a guest that is gone has none), then the sandbox is deleted. Not by
+        name: the kernel keeps 15 bytes of it (hostside-gatewa), so `pkill -x hostside-gateway-relay` matches
+        nothing, and its sb-cap-relay link is the same file. It has 2 s to go: on SIGTERM it waits up to 1 s for its
+        connections (STOP_WAIT, crates/agent/src/bin/hostside_gateway_relay.rs)."""
         if not self.name:
             return
         name = self.name
         try:
-            code, so, se, st = self.run("pkill -x hostside-gateway-relay; sleep 0.3; pgrep -x hostside-gateway-relay >/dev/null && exit 1; exit 0", 20000)
+            code, so, se, st = self.run('r=/usr/local/bin/hostside-gateway-relay; relays() { for d in /proc/[0-9]*; do [ "$(readlink "$d/exe" 2>/dev/null)" = "$r" ] && echo "${d#/proc/}"; done; }; p=$(relays); [ -z "$p" ] || kill $p 2>/dev/null; for _ in $(seq 20); do [ -z "$(relays)" ] && exit 0; sleep 0.1; done; exit 1', 20000)
             self.say(st == 200 and code == 0, "cleanup: the guest's hostside-gateway-relay is stopped", f"HTTP {st}, exit {code}")
         except Exception as e:  # noqa: BLE001 - the delete below runs whatever this did
             self.say(False, "cleanup: the guest's hostside-gateway-relay is stopped", type(e).__name__)

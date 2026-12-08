@@ -9,6 +9,14 @@ After=local-fs.target
 # The broker connects to the runner's socket (/run/hostside-runner/api.sock): ordering alone, nothing
 # here starts it, and the broker retries until the runner answers.
 Before=hostsided.service
+# A unit that cannot start (a missing or broken config, say) is not retried forever: after 10
+# starts in 120 s it stops in the failed state, the cause in `journalctl -u hostside-runner`. Once that is
+# fixed: sudo systemctl reset-failed hostside-runner && sudo systemctl start hostside-runner. A crash now and then
+# still restarts. Starts by hand count too (ten restarts in two minutes stop it the same way).
+# systemd's own default (5 starts in 10 s) never trips here: its window is fixed,
+# not sliding, and starts 2 s apart never put a sixth start in the window of the first.
+StartLimitIntervalSec=120
+StartLimitBurst=10
 
 [Service]
 Type=simple

@@ -365,7 +365,7 @@ run_inner() {
     install -m 0755 -o 0 -g 0 /host/bin/hostside-runner /opt/hostside-runner/hostside-runner
     install -m 0755 -o 0 -g 0 /host/bin/hostside-proxy /opt/hostside-runner/hostside-proxy
     install -m 0755 -o 0 -g 0 /host/bin/hostside-gateway-front /opt/hostside-runner/hostside-gateway-front
-    install -m 0755 -o 0 -g 0 /host/bin/hostside /opt/hostside/hostsided
+    install -m 0755 -o 0 -g 0 /host/bin/hostsided /opt/hostside/hostsided
     install -m 0755 -o 0 -g 0 /host/bin/hostside-gateway /opt/hostside-gateway/hostside-gateway
 
     # The gateway, its tool and its code host run as uids of their own: the gateway refuses
@@ -1389,7 +1389,7 @@ SHEOF
 
     RUST_LOG=info /opt/hostside/hostsided --config /etc/hostside/config.toml > /tmp/broker.log 2>&1 &
     BROKER_PID=$!
-    wait_ready hostside "$BROKER_PID" 50 \
+    wait_ready hostsided "$BROKER_PID" 50 \
         /run/hostside/nocap/api.sock \
         /run/hostside/captest/api.sock \
         /run/hostside/bundlebot/api.sock \
@@ -1400,7 +1400,7 @@ SHEOF
     fi
     claude_arg=()
     if [ -e /host/claude ]; then
-        wait_ready hostside "$BROKER_PID" 50 /run/hostside/claudebot/api.sock
+        wait_ready hostsided "$BROKER_PID" 50 /run/hostside/claudebot/api.sock
         claude_arg=(--claude-agent-sock /run/hostside/claudebot/api.sock)
     fi
     python3 /host/scripts/cap_smoke.py \
@@ -1428,7 +1428,7 @@ SHEOF
 
 # HOSTSIDE_HOLD: the stack is up; say how to use it, and wait for the stop.
 run_hold() {
-    wait_ready hostside "$BROKER_PID" 50 /hold/dev/api.sock
+    wait_ready hostsided "$BROKER_PID" 50 /hold/dev/api.sock
     # Until this chown the sockets are not open to anyone: the broker's and the gateway's listeners
     # themselves admit one uid alone, HOSTSIDE_HOLD_UID, by SO_PEERCRED on every accept (crates/broker/src/lib.rs,
     # the `accept` that compares `c.uid()` with the agent's; crates/cap-gateway/src/lib.rs, the host
@@ -1557,7 +1557,7 @@ EOF
 #   - the gateway is sent SIGHUP first, as an operator would before a live run, so that it
 #     holds no token and the run sees each token's first use.
 run_live_check() {
-    wait_ready hostside "$BROKER_PID" 50 /run/hostside/livecheck/api.sock
+    wait_ready hostsided "$BROKER_PID" 50 /run/hostside/livecheck/api.sock
     chgrp "$HOSTSIDE_LIVE_UID" /run/hostside/livecheck/api.sock
     mkdir -p /tmp/live-bin
     cat > /tmp/live-bin/journalctl <<'SHEOF'
@@ -1624,6 +1624,9 @@ fi
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 CACHE=${XDG_CACHE_HOME:-$HOME/.cache}/hostside
+# compat(HS-36): the cache of the last release was named `sandbox-broker`; used while the new one is not there
+# (as image/fetch-kernel.sh and scripts/install.sh do).
+if [ ! -d "$CACHE" ] && [ -d "${XDG_CACHE_HOME:-$HOME/.cache}/sandbox-broker" ]; then CACHE=${XDG_CACHE_HOME:-$HOME/.cache}/sandbox-broker; fi
 FC_DIR="$CACHE/firecracker-v1.18.0/release/release-v1.18.0-x86_64"
 KERNEL_DIR="$CACHE/kernel"
 TAG=${HOSTSIDE_IMAGE_TAG:-sandbox-base:local}
@@ -1635,7 +1638,7 @@ for req in \
     "$FC_DIR/jailer-v1.18.0-x86_64" \
     "$KERNEL_DIR/vmlinux-6.18.62" \
     "$IMAGE_DIR/sandbox-base.ext4" \
-    "$BIN_DIR/hostside" \
+    "$BIN_DIR/hostsided" \
     "$BIN_DIR/hostside-runner" \
     "$BIN_DIR/hostside-proxy" \
     "$BIN_DIR/hostside-gateway-front" \

@@ -97,7 +97,7 @@ cargo test --workspace --locked
 
 Run the tests as an unprivileged user: the gateway, the proxy and the
 capability front each refuse to run as root. The broker binary is dynamic
-glibc: `target/release/hostside`. On a machine shared with other work,
+glibc: `target/release/hostsided`. On a machine shared with other work,
 `taskset -c 0-3` and `-j 4` keep cargo to four cores (optional).
 
 The tests run the real broker against a fake runner in
@@ -124,7 +124,7 @@ client ever receives: it is logged when a client hangs up on a read), and
 got in `target/contract-broker-<name>.json`. After an intended change:
 
 ```sh
-UPDATE_CONTRACT=1 cargo test -p hostside --test contract
+UPDATE_CONTRACT=1 cargo test -p hostsided --test contract
 git diff contract/broker/
 ```
 

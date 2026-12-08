@@ -364,6 +364,30 @@ grep -Fxq '       /etc/hostside/config.toml   (root:hostside, 0640)' "$NOSYS_DRY
     || fail "a --dry-run on the live / did not name the host's config path"
 assert_absent /opt/hostside
 assert_absent /etc/hostside
+# A --dry-run on the live / without root says, on stderr, that what only root can read looks
+# absent to it; under --root, or as root, it says nothing of the kind. The script is copied where
+# `nobody` can read it (its preflight then stops on the missing build: the note comes first).
+NONROOT_NOTE='[dry-run] not run as root: what only root can read'
+NONROOT_REPO=$(mktemp -d /tmp/nonroot-repo.XXXXXX)
+mkdir -p "${NONROOT_REPO}/scripts"
+install -m 0755 "${FAKE_REPO}/scripts/install.sh" "${NONROOT_REPO}/scripts/install.sh"
+chmod 0755 "$NONROOT_REPO"
+NONROOT_STAGE=$(mktemp -d /tmp/nonroot-stage.XXXXXX)
+chmod 0777 "$NONROOT_STAGE"
+setpriv --reuid=65534 --regid=65534 --clear-groups -- \
+    "${NONROOT_REPO}/scripts/install.sh" --dry-run > /dev/null 2> "$err_out" || true
+grep -Fq "$NONROOT_NOTE" "$err_out" || fail "a --dry-run on the live / as nobody did not say it cannot read what only root can"
+setpriv --reuid=65534 --regid=65534 --clear-groups -- \
+    "${NONROOT_REPO}/scripts/install.sh" --uninstall --dry-run > /dev/null 2> "$err_out" || true
+grep -Fq "$NONROOT_NOTE" "$err_out" || fail "an --uninstall --dry-run on the live / as nobody did not say it cannot read what only root can"
+setpriv --reuid=65534 --regid=65534 --clear-groups -- \
+    "${NONROOT_REPO}/scripts/install.sh" --dry-run --root "$NONROOT_STAGE" > /dev/null 2> "$err_out" || true
+if grep -Fq "$NONROOT_NOTE" "$err_out"; then fail "a --dry-run under --root as nobody spoke of root's files"; fi
+PATH="${NOSYS_BIN}" "${FAKE_REPO}/scripts/install.sh" --dry-run --cache "$FAKE_CACHE" > /dev/null 2> "$err_out"
+if grep -Fq "$NONROOT_NOTE" "$err_out"; then fail "a --dry-run as root said it was not run as root"; fi
+rm -rf "$NONROOT_REPO" "$NONROOT_STAGE"
+assert_absent /opt/hostside
+assert_absent /etc/hostside
 if PATH="${NOSYS_BIN}" "${FAKE_REPO}/scripts/install.sh" --cache "$FAKE_CACHE" > /dev/null 2> "$err_out"; then
     fail "a real install without systemd's tools on PATH should have been refused"
 fi

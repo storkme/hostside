@@ -136,8 +136,13 @@ client's unit.
 sudo systemd-tmpfiles --create /etc/tmpfiles.d/hostside-clients.conf   # once the lines are in
 sudo systemd-tmpfiles --create /etc/tmpfiles.d/hostside-gateway-callers.conf           # the same, with host callers of the gateway
 sudo scripts/install.sh --check
-sudo systemctl enable --now hostside-runner hostside     # with the gateway: hostside-gateway hostside-runner hostside
+sudo systemctl enable --now hostside-runner hostsided     # with the gateway: hostside-gateway hostside-runner hostsided
 ```
+
+A unit that cannot start, with a missing or broken config say, is not retried forever: after 10
+starts in 120 seconds it stops in the `failed` state, the reason in `journalctl -u <unit>`. Fix
+that, then `sudo systemctl reset-failed <unit> && sudo systemctl start <unit>`. A crash now and
+then still restarts. Starts and restarts by hand count too: ten in two minutes stop a unit the same way.
 
 `--check` (never with `--root`: the binaries judge paths and users against
 the live `/`) runs each program's `--check-config` as its own user: the
@@ -167,7 +172,7 @@ its own.
 |---|---|---|---|
 | `/etc/sysusers.d/hostside.conf` | root:root | 0644 | `deploy/hostside.sysusers.conf`, applied with `systemd-sysusers`: the users and groups `hostside` and `hostside-gateway`, uids allocated at the first run |
 | `/opt/hostside/`, `/opt/hostside-runner/`, `/opt/hostside-gateway/` | root:root | 0755 | directories |
-| `/opt/hostside/hostsided` | root:root | 0755 | `target/release/hostside` |
+| `/opt/hostside/hostsided` | root:root | 0755 | `target/release/hostsided` |
 | `/opt/hostside-runner/hostside-runner`, `/opt/hostside-runner/hostside-proxy`, `/opt/hostside-runner/hostside-gateway-front` | root:root | 0755 | `target/release/` |
 | `/opt/hostside-runner/jailer`, `/opt/hostside-runner/firecracker` | root:root | 0755 | the cache's `jailer-v1.18.0-x86_64`, `firecracker-v1.18.0-x86_64` |
 | `/opt/hostside-gateway/hostside-gateway` | root:root | 0755 | `target/release/hostside-gateway` |
@@ -320,7 +325,7 @@ sudo scripts/install.sh --migrate
 sudo scripts/install.sh --uninstall [--purge [--yes]] [--verbose] [--root DIR] [--dry-run]
 ```
 
-`--uninstall` stops and disables `hostside`, `hostside-gateway`, then
+`--uninstall` stops and disables `hostsided`, `hostside-gateway`, then
 `hostside-runner`: stopping `hostside-runner` ends every guest, since its unit kills
 the whole control group (`KillMode=control-group`), the guests' proxies
 with it. It then removes the eight binaries,

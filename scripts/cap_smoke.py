@@ -3,7 +3,7 @@
 capability gateway of Proposal 0005 (`R-21`) and the two rules of Proposal
 0006 (`R-22`, `R-23`).
 
-Drives a running hostside + hostside-runner across seven phases (the seventh optional):
+Drives a running hostsided + hostside-runner across seven phases (the seventh optional):
   Phase 1 (--sock): no-caps boot (G-15), git-remote-cap presence, inbound
           POST /v1/sandboxes/{name}/stream round-trip + half-close, H-13 refusals.
   Phase 2 (--cap-agent-sock + --control-sock, against the real hostside-gateway with

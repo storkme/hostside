@@ -120,7 +120,7 @@ cargo test --workspace --locked
 </code></pre>
 <p>Run the tests as an unprivileged user: the gateway, the proxy and the
 capability front each refuse to run as root. The broker binary is dynamic
-glibc: <code>target/release/hostside</code>. On a machine shared with other work,
+glibc: <code>target/release/hostsided</code>. On a machine shared with other work,
 <code>taskset -c 0-3</code> and <code>-j 4</code> keep cargo to four cores (optional).</p>
 <p>The tests run the real broker against a fake runner in
 <a href="https://github.com/storkme/hostside/blob/main/crates/broker/tests/common/fake_runner.rs">crates/broker/tests/common/fake_runner.rs</a>: the runner's API
@@ -143,7 +143,7 @@ every refusal code but <code>broker_internal</code> and <code>broker_client_gone
 client ever receives: it is logged when a client hangs up on a read), and
 <code>broker_resume_policy</code>, reserved and never sent. The files are golden: a run that differs fails, and leaves what it
 got in <code>target/contract-broker-&lt;name&gt;.json</code>. After an intended change:</p>
-<pre tabindex="0"><code class="language-sh"><span class="hl-var">UPDATE_CONTRACT</span><span class="hl-punct">=</span><span class="hl-number">1</span> cargo test -p hostside --test contract
+<pre tabindex="0"><code class="language-sh"><span class="hl-var">UPDATE_CONTRACT</span><span class="hl-punct">=</span><span class="hl-number">1</span> cargo test -p hostsided --test contract
 git diff contract/broker/
 </code></pre>
 <p><code>contract/runner/</code> is planned, not done: the proof has run, but the runner's

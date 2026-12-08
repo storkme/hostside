@@ -101,7 +101,7 @@ protocol*; the codec, type numbers, refusal words and bodies are the
   for `_mib`): an old name is still taken, and `--check-config` says and the
   start logs one line per old name (`<file>: `old` is now `new`; the old
   name is accepted for now`) — `--check-config`'s on stderr, a warning
-  behind the program's name (`hostside: WARNING: <file>: …`), as
+  behind the program's name (`hostsided: WARNING: <file>: …`), as
   `hostside-gateway`'s, so stdout stays the report — and a key given under both names
   is refused, naming both.
 - **Nothing a response names is ever dialled.** The broker builds every path
@@ -1038,7 +1038,7 @@ naming them (a grant that takes a named scope says so:
 `git.fetch (scope repo)`) and that none reaches a sandbox unless a create
 names it or the agent's `default_grant_set` gives it (the
 set and its grants, when there is one). A named scope no grant uses is a
-warning on stderr, behind the program's name (`hostside: WARNING:
+warning on stderr, behind the program's name (`hostsided: WARNING:
 <file>: agent <name>: scope <scope> is not used by any grant`), not an
 error.
 
@@ -1692,7 +1692,7 @@ loopback that is its only way out.
 ## Settled
 
 - **Clients connect over unix sockets.** The TCP listener, its tokens and
-  `hostside gen-token` were removed on 2026-11-29. A second broker, for
+  `hostsided gen-token` were removed on 2026-11-29. A second broker, for
   one client alone, was rejected: it would split the ledger and the sweep.
 - **The provider** (proposal 0003): Vercel Sandbox was a trial pick; since
   step 3 the broker drives its own runner and guests, and nothing of Vercel

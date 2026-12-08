@@ -35,14 +35,14 @@ Two converging goals ask more of that boundary:
    repository builds (`cargo test`, `npm test`) running in the same VM.
 
 This proposal defines the **tool-agnostic groundwork inside this repository**
-(`hostside-frame`, `hostside-proto`, `hostside-agent`, `hostside-runner`, `hostside`, and a
+(`hostside-frame`, `hostside-proto`, `hostside-agent`, `hostside-runner`, `hostsided`, and a
 small per-guest `hostside-gateway-front` binary) that makes both directions general:
 
 - **Outbound capability pipe (`vsock 1081`)** — a framed byte-stream door out
   of the guest (`hostside-agent` → `hostside-gateway-front` → host capability service), with
   structural slot-UID identity, hot-restartable upstream daemons, and zero
   changes to `hostside-proxy`.
-- **Opaque grant lifecycle & principal stamping** — `hostside` owns
+- **Opaque grant lifecycle & principal stamping** — `hostsided` owns
   which grants a sandbox holds, stamps `(agent, sandbox, session)` out of
   band, ties grants into taint accounting and `control revoke`, and records
   summary counts in the 30-day private audit (`ADR-0009`), without learning
@@ -62,7 +62,7 @@ small per-guest `hostside-gateway-front` binary) that makes both directions gene
 
 Once these five primitives exist, adding a new capability (`git.push`,
 `llm.complete`, `web.fetch`, `artifact.publish`, or a callback into the owning
-process) requires **no further changes to `hostside`, `hostside-runner`, or
+process) requires **no further changes to `hostsided`, `hostside-runner`, or
 `hostside-agent`**.
 
 ---
@@ -74,7 +74,7 @@ process) requires **no further changes to `hostside`, `hostside-runner`, or
 `SPEC.md`, `docs/engine.md`, and `docs/runner.md` define the deployed Slice 1
 stack:
 
-- **`hostside`** (`crates/broker`) serves `/v1` on one Unix socket per
+- **`hostsided`** (`crates/broker`) serves `/v1` on one Unix socket per
   agent (`SO_PEERCRED`), enforces switch rules (`tighten-only`, `own-profiles`)
   and secret-shape checks, keeps cap-group ledgers and a 30-day private SQLite
   audit (`ADR-0009`), runs a 2-minute sweep, and exposes `/control/v1` for
@@ -118,7 +118,7 @@ stack:
 
 ## 3. Goals and non-goals
 
-- **G-11 Tool-agnostic engine and broker.** `hostside`, `hostside-runner`,
+- **G-11 Tool-agnostic engine and broker.** `hostsided`, `hostside-runner`,
   `hostside-agent`, and `hostside-gateway-front` know nothing of GitHub, model APIs, search
   engines, or chat protocols. Capabilities are opaque grant entries here and
   implemented in a companion capability service and its upstream providers.
@@ -144,9 +144,9 @@ stack:
 - **NG-11 Upstream capability schemas and adapters.** Route templates,
   `git-receive-pack` ref checks, JSON token-budget accounting, and artifact
   hosting belong to the capability service's own specification, not to
-  `hostside`.
+  `hostsided`.
 - **NG-12 Credentials, models, or content decisions in the broker or runner.**
-  Neither `hostside`, `hostside-runner`, `hostside-proxy`, nor `hostside-gateway-front` holds
+  Neither `hostsided`, `hostside-runner`, `hostside-proxy`, nor `hostside-gateway-front` holds
   an external token or runs a model (`P-1`, `P-2`, `H-5`, `H-8`).
 - **NG-13 Exceptions in `hostside-proxy` or the address rule.** `hostside-proxy` and `H-6`
   remain untouched; no magic hostname or private-IP carve-out is added.
@@ -173,7 +173,7 @@ stack:
   never in root `hostside-runner` and never directly in the singleton token-holding
   service (`H-8`).
 - **P-13 The broker stamps the principal; providers never trust the caller.**
-  `hostside` is the one component that maps `sw-<agent>-<n>` to
+  `hostsided` is the one component that maps `sw-<agent>-<n>` to
   `v-<tag>-<n>`. It supplies `(agent, sandbox, session)` out of band with the
   sandbox's grants, and the capability service asserts that principal to
   providers.
@@ -362,7 +362,7 @@ and in-VM daemons:
      │      grants, & /stream (IN)                  │ Capability-Principal:
      ▼                                              │   agent=agent-b, sandbox=sw-agent-b-17
 ┌─────────────────┐                          ┌──────┴──────────────────┐
-│ hostside  │                          │   Capability Service    │──► External APIs
+│ hostsided       │                          │   Capability Service    │──► External APIs
 │  (unprivileged) │                          │ (singleton, own uid,    │    (git, LLM, web,
 └────────┬────────┘                          │  holds all tokens,      │     search, ...)
          │ runner.sock: vms, open,           │  enforces scopes/caps)  │
@@ -634,7 +634,7 @@ the read-only bundle drive. The rest of the text is kept as the record.*
 
 ## 7. Interface sketch across layers
 
-### 7.1 `/v1` (`agent ↔ hostside`, additive)
+### 7.1 `/v1` (`agent ↔ hostsided`, additive)
 
 | endpoint | change | notes |
 |---|---|---|
@@ -645,14 +645,14 @@ the read-only bundle drive. The rest of the text is kept as the record.*
 | `POST /v1/sandboxes/{name}/stream` | `?unix=/run/...` or `?port=N`, `Upgrade: hostside-stream` | persistent bidirectional stream through `hostside-agent` (`R-12`, `H-13`); counts toward `long_calls_max`, exempt from `stream_byte_cap`, non-busy with throttled `last_used` bumps on I/O |
 | `GET /v1/status`, sandbox object | `"grants": [...]` (names only) | existing keys untouched. *As built (2026-12-02):* the key is present only for an agent with configured grants, and absent otherwise, so a client that has none sees the objects it saw before (`G-15`) |
 
-### 7.2 `/control/v1` (`operator/warden ↔ hostside`)
+### 7.2 `/control/v1` (`operator/warden ↔ hostsided`)
 
 | endpoint | change |
 |---|---|
 | `GET /control/v1/sandboxes` | adds `"grants": [...]` (active capability names) |
 | `POST /control/v1/sandboxes/{name}/revoke` | clears stored grants for running and stopped sandboxes; on running sandboxes revokes **both** `1080` (`deny-all`) and `1081` (`grants = {}`, aborting in-flight streams/requests) (`H-12`) |
 
-### 7.3 Runner API (`hostside ↔ hostside-runner`)
+### 7.3 Runner API (`hostsided ↔ hostside-runner`)
 
 | endpoint | change |
 |---|---|
@@ -768,7 +768,7 @@ unchanged unless noted:
    `hostside-agent` (`sb.cap`), new `crates/cap-front` (`hostside-gateway-front`), `hostside-runner`
    (`v.sock_1081`, empty-grants fast path, `cap_fronts` cgroup/budget/quarantine,
    persistent `register.sock` + `sync`, `PUT .../grants` + `revoke`,
-   `clear(slot)` counters, `ReadWritePaths=/run/hostside-gateway`), and `hostside`
+   `clear(slot)` counters, `ReadWritePaths=/run/hostside-gateway`), and `hostsided`
    (agent grant config, stored grants, principal stamping, `control revoke` on
    running/stopped, taint metrics/warnings, private audit counters). Tested
    end-to-end against a stand-in capability server.
@@ -790,10 +790,10 @@ these calls:
   under one `cargo test`; the token-holding capability service lives in its own
   repository and systemd unit/user, since host-side agents use it even without
   sandboxes and its upstream adapters evolve independently of the VM engine.
-- **Q-28 Should `hostside-runner` or `hostside` talk to `/run/hostside-gateway/register.sock`?** —
+- **Q-28 Should `hostside-runner` or `hostsided` talk to `/run/hostside-gateway/register.sock`?** —
   **answered (2026-11-30):** `hostside-runner` (`R-9`, `H-11`). `hostside-runner` is the
   sole owner of physical slot lifetimes (including monotonic deadline kills and
-  crash/restart cleanup when `hostside` is absent), so registering over
+  crash/restart cleanup when `hostsided` is absent), so registering over
   a persistent session before spawning `hostside-gateway-front` and clearing
   unconditionally in `end()` eliminates cross-process teardown races while
   keeping `principal` and `grants` an opaque JSON blob to `hostside-runner`.

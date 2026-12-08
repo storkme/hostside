@@ -2146,12 +2146,26 @@ run_uninstall() {
     fi
 }
 
+# A --dry-run on the live / without root cannot read what only root may (the configs under
+# /etc/hostside and /etc/hostside-gateway, the runner's images and state): those look absent, so
+# its actions and its summary can call a file new, or missing, that is there. Said on stderr before
+# the run and again after it, so the stdout of a dry run stays the real run's.
+nonroot_dry_run_note() {
+    if [ "$DRY_RUN" -eq 1 ] && [ -z "$ROOT" ] && [ "$(id -u)" -ne 0 ]; then
+        printf '[dry-run] not run as root: what only root can read (the configs, the runner'"'"'s images and state) looks absent to this run, so it may list a file as new or missing that is there. For an exact preview, run it with sudo.\n' >&2
+    fi
+}
+
 if [ "$MODE" = "check" ]; then
     run_check
 elif [ "$MODE" = "uninstall" ]; then
+    nonroot_dry_run_note
     run_uninstall
+    nonroot_dry_run_note
 else
+    nonroot_dry_run_note
     run_install
     # compat(HS-36): a unit the migration started that did not come up
     migrate_failed_report
+    nonroot_dry_run_note
 fi

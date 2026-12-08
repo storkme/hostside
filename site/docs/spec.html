@@ -172,7 +172,7 @@ exception (<code>[cap_groups.&lt;name&gt;]</code> for <code>[budgets.&lt;name&gt
 <code>cap_group</code> for <code>budget</code> and <code>switch</code> for <code>widen</code>, and the <code>_mb</code> size keys
 for <code>_mib</code>): an old name is still taken, and <code>--check-config</code> says and the
 start logs one line per old name (<code>&lt;file&gt;: </code>old<code>is now</code>new<code>; the old name is accepted for now</code>) — <code>--check-config</code>'s on stderr, a warning
-behind the program's name (<code>hostside: WARNING: &lt;file&gt;: …</code>), as
+behind the program's name (<code>hostsided: WARNING: &lt;file&gt;: …</code>), as
 <code>hostside-gateway</code>'s, so stdout stays the report — and a key given under both names
 is refused, naming both.</p></li>
 <li><p><strong>Nothing a response names is ever dialled.</strong> The broker builds every path
@@ -937,7 +937,7 @@ naming them (a grant that takes a named scope says so:
 <code>git.fetch (scope repo)</code>) and that none reaches a sandbox unless a create
 names it or the agent's <code>default_grant_set</code> gives it (the
 set and its grants, when there is one). A named scope no grant uses is a
-warning on stderr, behind the program's name (<code>hostside: WARNING: &lt;file&gt;: agent &lt;name&gt;: scope &lt;scope&gt; is not used by any grant</code>), not an
+warning on stderr, behind the program's name (<code>hostsided: WARNING: &lt;file&gt;: agent &lt;name&gt;: scope &lt;scope&gt; is not used by any grant</code>), not an
 error.</p>
 <ul>
 <li><strong>Kept as is for now</strong> (the owner, 2026-11-09: "leave the cpu budgets in place for now i think. let's see how it pans out"). Revisit with real usage from <code>/v1/status</code> and <code>hostside_cpu_ms_month</code>.
@@ -1475,7 +1475,7 @@ none).</li>
 <h2 id="settled">Settled</h2>
 <ul>
 <li><strong>Clients connect over unix sockets.</strong> The TCP listener, its tokens and
-<code>hostside gen-token</code> were removed on 2026-11-29. A second broker, for
+<code>hostsided gen-token</code> were removed on 2026-11-29. A second broker, for
 one client alone, was rejected: it would split the ledger and the sweep.</li>
 <li><strong>The provider</strong> (proposal 0003): Vercel Sandbox was a trial pick; since
 step 3 the broker drives its own runner and guests, and nothing of Vercel

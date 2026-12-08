@@ -25,6 +25,31 @@ fn upgrade_req(path: &str) -> Req<'_> {
     r
 }
 
+/// A port of this host's loopback where nothing listens, for as long as
+/// this lives: a socket bound to it and never listening. A connection to
+/// it is refused, and no other test in this binary can be given the port
+/// meanwhile. (A listener bound to port 0 and dropped frees its port at
+/// once for the next binder, which under `cargo test` is now and then
+/// another test's server, and the request meant to meet nothing is answered
+/// by it.)
+///
+/// The socket is left without `SO_REUSEADDR`, as `TcpSocket` makes it:
+/// with that option on two sockets, Linux lets a listener bind the very
+/// same address while the other is bound and not listening.
+struct ClosedPort(tokio::net::TcpSocket);
+
+impl ClosedPort {
+    fn new() -> ClosedPort {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        ClosedPort(socket)
+    }
+
+    fn port(&self) -> u16 {
+        self.0.local_addr().unwrap().port()
+    }
+}
+
 async fn open_stream(h: &H, agent: &str, path: &str) -> UnixStream {
     open_stream_as(h, agent, path, "sb-stream").await
 }
@@ -109,11 +134,9 @@ async fn non_empty_body_and_missing_or_closed_targets() {
     assert_eq!((r.status, r.code().as_str()), (404, "broker_no_such_file"));
 
     // Closed loopback TCP port -> 502 broker_upstream (not 500).
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    let closed_port = l.local_addr().unwrap().port();
-    drop(l);
+    let closed = ClosedPort::new();
     let r = h
-        .send("assistant", &upgrade_req(&sb(&name, &format!("/stream?port={closed_port}"))))
+        .send("assistant", &upgrade_req(&sb(&name, &format!("/stream?port={}", closed.port()))))
         .await;
     assert_eq!((r.status, r.code().as_str()), (502, "broker_upstream"));
 }

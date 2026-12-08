@@ -239,6 +239,45 @@ async fn one_caller_cannot_hold_all_the_room_for_request_bodies() {
     drop(stalled);
 }
 
+/// A port for the gateway's metrics listener, kept from every other test in
+/// this binary until the gateway has it: a socket bound to it, with
+/// `SO_REUSEADDR`, and never listening.
+///
+/// The port has to be the gateway's to bind, so a socket that merely holds
+/// it (as the `ClosedPort` of `src/outbound.rs` holds one a test connects
+/// to) would stand in its way; and a listener bound to port 0 and dropped
+/// leaves the port free for the next binder, which under `cargo test` is
+/// now and then another test's server (`start` then fails with
+/// `AddrInUse`). So the port is held here with `SO_REUSEADDR` on both
+/// sides: the kernel gives a port that any socket holds to no `bind(0)`
+/// (`inet_csk_find_open_port` looks without `relax`), and a listener that
+/// sets `SO_REUSEADDR`, as the gateway's does (mio, as tokio's
+/// `TcpListener::bind` makes one), may bind the very address while this one
+/// is bound and not listening. Once the gateway listens there nothing else
+/// can bind it, so the holder is dropped then.
+fn metrics_port() -> (u16, tokio::net::TcpSocket) {
+    let held = tokio::net::TcpSocket::new_v4().unwrap();
+    held.set_reuseaddr(true).unwrap();
+    held.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    (held.local_addr().unwrap().port(), held)
+}
+
+/// What `metrics_port` counts on, so that a kernel that does not honour it
+/// fails here, not as an `AddrInUse` out of the gateway: while the holder
+/// lives, a listener that sets `SO_REUSEADDR`, as the gateway's does, binds
+/// the very address; and once it listens, no second listener has the port,
+/// holder or no holder.
+#[tokio::test]
+async fn a_held_metrics_port_is_still_the_gateway_s_to_bind() {
+    use std::net::{Ipv4Addr, SocketAddr};
+    let (port, held) = metrics_port();
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+    drop(held);
+    assert!(tokio::net::TcpListener::bind(addr).await.is_err(), "a second listener bound the port");
+    drop(listener);
+}
+
 /// The metrics listener is on loopback, where anything on the host can
 /// connect. Connections that say nothing do not pile up there: past a few
 /// they are closed unread, the rest are closed after a few seconds, and a
@@ -248,13 +287,15 @@ async fn idle_connections_do_not_pile_up_on_the_metrics_listener() {
     use tokio::net::TcpStream;
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path().to_str().unwrap();
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let (port, held) = metrics_port();
     let text = format!(
         "db_path = \"{d}/audit.db\"\nmetrics_listen = \"127.0.0.1:{port}\"\n[listen]\nfront_sock = \"{d}/front.sock\"\nregister_sock = \"{d}/register.sock\"\nrunner_uid = {u}\n",
         u = uid()
     );
     let cfg = Config::parse(&text).unwrap_or_else(|e| panic!("{e:?}"));
     let _running = start(&cfg).await.unwrap();
+    // The gateway listens on the port now, so nothing else can bind it: the holder's work is done.
+    drop(held);
 
     let mut idle = Vec::new();
     for _ in 0..48 {

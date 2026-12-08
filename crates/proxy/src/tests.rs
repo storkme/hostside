@@ -5,7 +5,7 @@
 //! still refused by it.
 
 use std::io::{self, Write};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -62,9 +62,35 @@ fn short_limits() -> Limits {
 
 const NAMES: [&str; 9] = ["echo.com", "err.com", "none.com", "slow.com", "private.com", "loop.com", "closed.com", "far.com", "hold.com"];
 
-/// A loopback port nothing listens on.
-fn closed_port() -> u16 {
-    std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port()
+/// A loopback port nothing listens on, for as long as the value lives: a
+/// socket bound to it and never listening. A connection to it is refused,
+/// and no other test in this binary can be given the port meanwhile. (A
+/// listener bound to port 0 and dropped frees its port at once for the
+/// next binder, which under `cargo test` is now and then another test's
+/// server, and the connection meant to be refused is answered by it.) So
+/// a test keeps its `ClosedPort` for as long as it uses the port.
+///
+/// The socket is left without `SO_REUSEADDR`, as `TcpSocket` makes it:
+/// with that option on two sockets, Linux lets a listener bind the very
+/// same address while the other is bound and not listening.
+struct ClosedPort(tokio::net::TcpSocket);
+
+impl ClosedPort {
+    fn new() -> ClosedPort {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+        ClosedPort(socket)
+    }
+
+    fn port(&self) -> u16 {
+        self.0.local_addr().unwrap().port()
+    }
+}
+
+/// A loopback port nothing listens on. See [`ClosedPort`]: the value must
+/// outlive the port's use.
+fn closed_port() -> ClosedPort {
+    ClosedPort::new()
 }
 
 /// What a local server does with a connection.
@@ -340,7 +366,8 @@ fn refused(counters: &Counters, word: &str) -> u64 {
 /// refused by but the policy's change and the cap.
 #[tokio::test]
 async fn the_handshake_and_every_reply_code() {
-    let closed_port = closed_port();
+    let holder = closed_port();
+    let closed_port = holder.port();
     let ports = vec![443, closed_port];
     let h = Harness::echo(ports.clone()).await;
     let path = &h.path;
@@ -524,7 +551,8 @@ async fn an_unreachable_outside_is_04() {
 /// answers alone.
 #[tokio::test]
 async fn any_name_passes_any_name_to_the_rule() {
-    let closed_port = closed_port();
+    let holder = closed_port();
+    let closed_port = holder.port();
     let policy = Policy { names: vec![], ports: vec![closed_port], any_name: true };
     let h = Harness::start(Behaviour::Echo, policy, resolver().0, &[]).await;
     let mut s = connect(&h.path).await;
@@ -771,7 +799,8 @@ async fn set_policy_closes_a_live_tunnel_and_leaves_a_passing_one() {
 /// and the suffix itself and its neighbours are not on it.
 #[tokio::test]
 async fn a_wildcard_entry_matches_under_its_suffix() {
-    let h = Harness::echo(vec![closed_port()]).await;
+    let holder = closed_port();
+    let h = Harness::echo(vec![holder.port()]).await;
     // Start on the exact name only, then swap to the wildcard.
     h.proxy.set_policy(Policy { names: vec!["a.example.org".into()], ports: vec![h.server.port], any_name: false });
     let mut kept = granted(&h, "a.example.org").await;
@@ -1037,7 +1066,8 @@ use std::os::unix::net::UnixListener as StdUnixListener;
 /// valid name (a literal, no dot, not SOCKS5) counts under none.
 #[tokio::test]
 async fn names_are_counted_by_what_became_of_them() {
-    let shut = closed_port();
+    let holder = closed_port();
+    let shut = holder.port();
     let h = Harness::echo(vec![443, shut]).await;
     let port = h.server.port;
     let mut tunnel = granted(&h, "echo.com").await;

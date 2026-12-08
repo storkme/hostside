@@ -3,8 +3,8 @@
 # from a built checkout onto a systemd Linux host.
 #
 # Usage:
-#   sudo scripts/install.sh [--root DIR] [--cache DIR] [--migrate] [--dry-run] [--skip-host-check]
-#   sudo scripts/install.sh --check [--dry-run] [--skip-host-check]
+#   sudo scripts/install.sh [--root DIR] [--cache DIR] [--migrate] [--dry-run] [--skip-host-preflight]
+#   sudo scripts/install.sh --check [--dry-run] [--skip-host-preflight]
 #   sudo scripts/install.sh --uninstall [--purge [--yes]] [--verbose] [--root DIR] [--dry-run]
 #
 # Installs system users (sysusers.d), binaries, kernel, guest image, systemd
@@ -40,7 +40,7 @@ MODE_SET=0
 ROOT=""
 CACHE=""
 DRY_RUN=0
-SKIP_HOST_CHECK=0
+SKIP_HOST_PREFLIGHT=0
 PURGE=0
 ASSUME_YES=0
 VERBOSE=0
@@ -60,8 +60,8 @@ trap cleanup EXIT
 usage() {
     cat <<'EOF'
 Usage:
-  scripts/install.sh [--root DIR] [--cache DIR] [--migrate] [--dry-run] [--skip-host-check]
-  scripts/install.sh --check [--dry-run] [--skip-host-check]
+  scripts/install.sh [--root DIR] [--cache DIR] [--migrate] [--dry-run] [--skip-host-preflight]
+  scripts/install.sh --check [--dry-run] [--skip-host-preflight]
   scripts/install.sh --uninstall [--purge [--yes]] [--verbose] [--root DIR] [--dry-run]
 
 Options:
@@ -96,7 +96,7 @@ Options:
   --dry-run    Print each action without making changes. Needs neither root
                nor systemd (a real run's checks of them are skipped), so it can
                preview on a host that has neither.
-  --skip-host-check
+  --skip-host-preflight
                Install and --check look for /dev/kvm and cgroups v2 and refuse
                without them; this skips that look. Under --root it is not run.
                The other modes accept the flag and ignore it.
@@ -151,8 +151,8 @@ while [ "$#" -gt 0 ]; do
             DRY_RUN=1
             shift
             ;;
-        --skip-host-check)
-            SKIP_HOST_CHECK=1
+        --skip-host-preflight)
+            SKIP_HOST_PREFLIGHT=1
             shift
             ;;
         --root)
@@ -574,8 +574,8 @@ run_cmd() {
 
 # The host's KVM and cgroups v2, as a list of problems, one line each. Each line
 # names its cause and says how to go on. Prints nothing on a host that passes.
-host_check_problems() {
-    local suffix=" (or pass --skip-host-check to install anyway)"
+host_preflight_problems() {
+    local suffix=" (or pass --skip-host-preflight to install anyway)"
     local flags="" fs="" found=""
 
     if [ ! -c /dev/kvm ]; then
@@ -624,7 +624,7 @@ run_check() {
     fi
     # The host's KVM and cgroups v2: a problem under --check, a warning under --check --dry-run
     # (as for an install's --dry-run, so a preview runs on any host).
-    if [ "$SKIP_HOST_CHECK" -eq 0 ]; then
+    if [ "$SKIP_HOST_PREFLIGHT" -eq 0 ]; then
         local hp
         while IFS= read -r hp; do
             if [ -z "$hp" ]; then
@@ -635,7 +635,7 @@ run_check() {
             else
                 problems+=("$hp")
             fi
-        done <<<"$(host_check_problems)"
+        done <<<"$(host_preflight_problems)"
     fi
     if [ ! -x "$runner_bin" ]; then
         problems+=("missing executable: ${runner_bin} (run scripts/install.sh first)")
@@ -1404,7 +1404,7 @@ run_install() {
     fi
     # The host's KVM and cgroups v2. A --dry-run still previews on a host that fails them:
     # each problem is a warning there. Under --root the host is not the target, so not checked.
-    if [ -z "$ROOT" ] && [ "$SKIP_HOST_CHECK" -eq 0 ]; then
+    if [ -z "$ROOT" ] && [ "$SKIP_HOST_PREFLIGHT" -eq 0 ]; then
         local hp
         while IFS= read -r hp; do
             if [ -z "$hp" ]; then
@@ -1415,7 +1415,7 @@ run_install() {
             else
                 problems+=("$hp")
             fi
-        done <<<"$(host_check_problems)"
+        done <<<"$(host_preflight_problems)"
     fi
     if ! command -v cmp >/dev/null 2>&1; then
         problems+=("missing required command: cmp")

@@ -26,7 +26,7 @@ socket in the guest's jail, and guests boot and run with `vhost_vsock`,
 `/dev/kvm` and for cgroups v2, and refuse, before they change anything,
 when either is missing: a real install stops with the cause and the fix,
 and a `--dry-run` prints the same line as a warning and goes on, so it
-previews on any host. `--skip-host-check` relaxes both looks, for an
+previews on any host. `--skip-host-preflight` relaxes both looks, for an
 install you know will not run here (a guest will not start without KVM,
 and the runner refuses to start without cgroups v2). Under `--root` the
 host is not the target, so the look is not made. To look for yourself,

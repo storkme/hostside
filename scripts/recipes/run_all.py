@@ -2,8 +2,8 @@
 """Runs recipes 1 to 7 against a held stack (the opt-in recipe 6 is compared with the page and never run) and checks
 that docs/recipes.md still shows every recipe verbatim.
 
-    python3 scripts/recipes/run_all.py --dir "$SB_HOLD_DIR"            # exit 0: all passed or skipped; 1: a recipe failed or the page differs
-    python3 scripts/recipes/run_all.py --dir "$SB_HOLD_DIR" --only 03  # the recipes whose file name holds this; exit 2 if none does
+    python3 scripts/recipes/run_all.py --dir "$HOSTSIDE_HOLD_DIR"            # exit 0: all passed or skipped; 1: a recipe failed or the page differs
+    python3 scripts/recipes/run_all.py --dir "$HOSTSIDE_HOLD_DIR" --only 03  # the recipes whose file name holds this; exit 2 if none does
     python3 scripts/recipes/run_all.py --sync-page                     # rewrites the script blocks of the page from the files
 
 A recipe that exits 3 skipped itself (its stack lacks something, and says what); that is not a failure. Exit 2 from a
@@ -29,7 +29,8 @@ def page_blocks(text):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--dir", default=os.environ.get("SB_HOLD_DIR", ""))
+    # compat(HS-36): SB_HOLD_DIR is the old name of HOSTSIDE_HOLD_DIR; read second
+    ap.add_argument("--dir", default=(os.environ.get("HOSTSIDE_HOLD_DIR") or os.environ.get("SB_HOLD_DIR", "")))
     ap.add_argument("--sync-page", action="store_true")
     ap.add_argument("--only", default="", help="a substring of a recipe's file name")
     a = ap.parse_args()

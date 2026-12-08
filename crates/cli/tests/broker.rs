@@ -7,7 +7,7 @@
 mod common;
 
 use common::*;
-use sb_proto::proto::ty;
+use hostside_proto::proto::ty;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -759,7 +759,7 @@ async fn a_shell_without_helper_says_so() {
         &h,
         HELPER_BIN,
         Program::Instant {
-            stderr: vec![b"sb-agent: exec /usr/local/bin/hostside-pty: 2\n".to_vec()],
+            stderr: vec![b"hostside-agent: exec /usr/local/bin/hostside-pty: 2\n".to_vec()],
             stdout: vec![],
             exit: 127,
         },
@@ -791,7 +791,7 @@ async fn the_socket_rule_and_usage() {
         .unwrap();
     let err = String::from_utf8_lossy(&o.stderr);
     assert_eq!(o.status.code(), Some(1), "{err}");
-    assert!(err.contains("--sock") && err.contains("HOSTSIDE_SOCK") && err.contains("/run/sandbox-broker/hostside-test-nobody/api.sock"), "{err}");
+    assert!(err.contains("--sock") && err.contains("HOSTSIDE_SOCK") && err.contains("/run/hostside/hostside-test-nobody/api.sock"), "{err}");
     // A socket nobody listens on.
     let o = hs(&h.dir.join("nobody.sock"), &["ls"]).await;
     assert!(o.code == 1 && o.stderr.contains("cannot connect"), "{o:?}");
@@ -829,7 +829,7 @@ async fn help_schema_completions_and_quiet_ls() {
     // schema, and every command and flag is one line.
     let o = hs(&sock, &["--help"]).await;
     assert_eq!(o.code, 0, "{o:?}");
-    assert!(o.stdout.starts_with("A client for the sandbox broker's /v1 API"), "{o:?}");
+    assert!(o.stdout.starts_with("A client for hostsided's /v1 API"), "{o:?}");
     assert!(o.stdout.contains("`hostside CMD --eli5`") && o.stdout.contains("`hostside schema`"), "{o:?}");
     assert!(o.stdout.contains("  help") && o.stdout.contains(" Print this message"), "{}", o.stdout);
     assert!(!o.stdout.contains("Exit status"), "the long form stays behind --eli5: {o:?}");
@@ -885,7 +885,7 @@ async fn help_schema_completions_and_quiet_ls() {
     assert_eq!(o.code, 0, "{o:?}");
     let doc: Value = serde_json::from_str(&o.stdout).unwrap_or_else(|e| panic!("{e}: {o:?}"));
     assert_eq!(doc["name"], json!("hostside"));
-    assert!(doc["socket"]["rule"].as_array().is_some_and(|r| r.len() == 3), "{doc}");
+    assert!(doc["socket"]["rule"].as_array().is_some_and(|r| r.len() == 4), "{doc}");
     for c in ["ls", "show", "status", "new", "run", "cmds", "logs", "kill", "cp", "profile", "grants", "extend", "resume", "stop", "rm",
               "forward", "shell", "schema", "completions", "help"] {
         let c = &doc["commands"][c];

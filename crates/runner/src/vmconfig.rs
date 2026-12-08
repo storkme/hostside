@@ -74,6 +74,9 @@ pub fn boot_args() -> String {
 }
 
 pub fn boot_args_with(opts: &BootOpts) -> String {
+    // compat(HS-36): the init path and the `sb.*` keys are the old names; an image of the last release knows only these,
+    // and the agent of this one reads both (`hostside-agent` is in the image, `sb-agent` a link to it). Switch to
+    // `init=/usr/local/bin/hostside-agent` and `hostside.*` when compat goes.
     let mut parts: Vec<String> = "console=ttyS0 reboot=k panic=1 ro root=/dev/vda init=/usr/local/bin/sb-agent \
          sb.work=/dev/vdb sb.port=2500 sb.proxy=1080 sb.bridge=127.0.0.1:1080 sb.cid=2"
         .split_whitespace()

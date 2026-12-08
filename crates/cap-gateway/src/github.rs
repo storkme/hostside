@@ -337,7 +337,7 @@ async fn mint(app: &App, own: &Own, installation: u64, repo: &str, permissions: 
         .uri(format!("{}/app/installations/{installation}/access_tokens", app.api.base().prefix))
         .header(AUTHORIZATION, authorization)
         .header(ACCEPT, "application/vnd.github+json")
-        .header(USER_AGENT, "sb-cap")
+        .header(USER_AGENT, "hostside-gateway")
         .header("x-github-api-version", "2022-11-28")
         .header(CONTENT_TYPE, "application/json")
         .body(Full::new(Bytes::from(body)))
@@ -1029,7 +1029,7 @@ pub(crate) mod tests {
         assert_eq!(call.method, Method::POST);
         assert_eq!(call.path, "/api/v3/app/installations/987/access_tokens");
         assert_eq!(call.header("accept"), "application/vnd.github+json");
-        assert_eq!(call.header("user-agent"), "sb-cap");
+        assert_eq!(call.header("user-agent"), "hostside-gateway");
         assert_eq!(call.header("x-github-api-version"), "2022-11-28");
         assert_eq!(call.header("content-type"), "application/json");
         assert_eq!(call.header("host"), format!("127.0.0.1:{}", github.port));

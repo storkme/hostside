@@ -1,4 +1,4 @@
-//! The sb-proxy process: one per guest, started by the runner with the
+//! The hostside-proxy process: one per guest, started by the runner with the
 //! listening socket as fd 3 and a JSON-lines control channel on stdin and
 //! stdout (docs/runner.md, *The proxy's process*).
 //!
@@ -29,7 +29,7 @@ use std::os::unix::net::UnixListener;
 use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Stdin};
 
-use sb_proxy::{Policy, Prefix, Proxy, Rules, interface_prefixes};
+use hostside_proxy::{Policy, Prefix, Proxy, Rules, interface_prefixes};
 
 /// The most bytes of one control line.
 const LINE_MAX: usize = 256 << 10;

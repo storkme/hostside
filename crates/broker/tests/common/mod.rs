@@ -12,8 +12,8 @@ use axum::http::HeaderMap;
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use serde_json::Value;
-use sandbox_broker::config::Config;
-use sandbox_broker::App;
+use hostsided::config::Config;
+use hostsided::App;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -120,12 +120,12 @@ pub async fn start_fake() -> (FakeRef, PathBuf) {
     fake_runner::start_fake().await
 }
 
-/// `sandbox-broker --check-config PATH`: (exit code, stdout, stderr).
+/// `hostsided --check-config PATH`: (exit code, stdout, stderr).
 /// Nothing is started.
 /// `option_env!`, not `env!`: this file is also built into hostside's tests
 /// (crates/cli/tests/broker.rs), where the broker's binary is not a target.
 pub fn check_config(path: &std::path::Path) -> (Option<i32>, String, String) {
-    let Some(bin) = option_env!("CARGO_BIN_EXE_sandbox-broker") else {
+    let Some(bin) = option_env!("CARGO_BIN_EXE_hostsided") else {
         panic!("only the broker's own tests run its binary");
     };
     let out = std::process::Command::new(bin)
@@ -195,7 +195,7 @@ async fn start_inner(tweak: impl FnOnce(String) -> String, control: bool, contro
     let cfg = Config::parse(&text).unwrap();
     let config = dir.join("config.toml");
     std::fs::write(&config, &text).unwrap();
-    let running = sandbox_broker::start(cfg).await.unwrap();
+    let running = hostsided::start(cfg).await.unwrap();
     H {
         fake: f,
         app: running.app,
@@ -490,7 +490,7 @@ impl H {
     }
 
     pub async fn sweep(&self, offset_secs: i64) {
-        sandbox_broker::sweep::run(&self.app, sandbox_broker::now() + offset_secs).await;
+        hostsided::sweep::run(&self.app, hostsided::now() + offset_secs).await;
     }
 }
 

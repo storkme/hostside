@@ -1,6 +1,6 @@
-//! Outbound capability Unix-socket listener (`sb.cap`, `/run/sb/cap.sock`, `R-8`, `Q-29`).
+//! Outbound capability Unix-socket listener (`hostside.cap`, `/run/hostside/cap.sock`, `R-8`, `Q-29`).
 //!
-//! Binds `/run/sb/cap.sock` (`0600`, owned by the sandbox user, inside `/run/sb` `0755`
+//! Binds `/run/hostside/cap.sock` (`0600`, owned by the sandbox user, inside `/run/hostside` `0755`
 //! root-owned) and relays each accepted connection as a framed byte tunnel (`tunnel::relay`) to
 //! host vsock `(sb.cid, sb.cap)` with **no SOCKS5 greeting** (`P-11`).
 //!
@@ -19,9 +19,11 @@ use std::sync::Arc;
 use crate::vsock::{Stream, VMADDR_CID_HOST};
 
 /// Directory holding the agent's capability socket.
-pub const CAP_DIR: &str = "/run/sb";
+pub const CAP_DIR: &str = "/run/hostside";
+/// compat(HS-36): the old name of `CAP_DIR`, left as a symlink to it for the release; remove with the compat.
+pub const OLD_CAP_DIR: &str = "/run/sb";
 /// Guest Unix socket path for outbound capability calls.
-pub const CAP_SOCK: &str = "/run/sb/cap.sock";
+pub const CAP_SOCK: &str = "/run/hostside/cap.sock";
 /// Maximum concurrent capability connections held at once (matching `bridge::CONNECTIONS`).
 pub const CONNECTIONS: usize = 64;
 /// The socket's owner: the sandbox user, who runs every non-root command and the boot daemon.
@@ -33,10 +35,12 @@ pub struct Cap {
 }
 
 impl Cap {
-    /// Validates/creates `/run/sb`, binds `/run/sb/cap.sock` (`0600`, the sandbox user's), and
+    /// Validates/creates `/run/hostside`, binds `/run/hostside/cap.sock` (`0600`, the sandbox user's), and
     /// starts the accept loop dialing `(cid, cap_port)` with no SOCKS5 greeting.
     pub fn start(cid: u32, cap_port: u32) -> io::Result<Cap> {
         crate::init::ensure_owned_dir(CAP_DIR, 0, 0, 0o755, CAP_DIR)?;
+        // compat(HS-36): `/run/hostside` still names the same directory, for programs that have its path.
+        let _ = std::os::unix::fs::symlink("hostside", OLD_CAP_DIR);
         let dial_cid = if cid == 0 { VMADDR_CID_HOST } else { cid };
         Self::start_with(
             Path::new(CAP_SOCK),
@@ -177,13 +181,13 @@ mod tests {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     use std::sync::mpsc;
 
-    use sb_proto::frame::{self, Found};
-    use sb_proto::proto::ty;
+    use hostside_proto::frame::{self, Found};
+    use hostside_proto::proto::ty;
 
     fn temp_dir(name: &str) -> PathBuf {
         static N: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "sb-cap-test-{name}-{}-{}",
+            "hostside-gateway-test-{name}-{}-{}",
             std::process::id(),
             N.fetch_add(1, Ordering::Relaxed)
         ));

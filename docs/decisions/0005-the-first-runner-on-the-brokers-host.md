@@ -19,8 +19,8 @@ so every guest is nested (proposal 0003, section 6).
 
 The owner, 2026-11-28: "first runner on [the broker's host] for now, yes."
 
-- One runner, `sb-runner`, on the broker's host: root, bounded by its unit
-  ([deploy/sb-runner.service](../../deploy/sb-runner.service)), the broker
+- One runner, `hostside-runner`, on the broker's host: root, bounded by its unit
+  ([deploy/hostside-runner.service](../../deploy/hostside-runner.service)), the broker
   beside it on its Unix socket. The deploy script is not in this repository;
   [deploy/](../../deploy/) holds the unit and the configs it installs.
 - **K-8 stands as a weakness taken, for now.** The later form is a runner on

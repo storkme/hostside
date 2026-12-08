@@ -1,6 +1,6 @@
 //! A fake runner (docs/runner.md): the runner's API, HTTP/1.1 over a Unix
 //! socket, guests in memory, and behind `open` a **fake agent** speaking the
-//! real protocol (docs/engine.md) through `sb-proto`'s own codec, on a
+//! real protocol (docs/engine.md) through `hostside-proto`'s own codec, on a
 //! socketpair as the real agent speaks on its vsock.
 //!
 //! Knobs: fail the next call (or the next of one key), delay an answer,

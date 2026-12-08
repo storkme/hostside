@@ -5,8 +5,8 @@ A sandbox holds a small grant set while the agent works in it: it can read the c
 agent's tools and the model), but cannot push or open a pull request. To publish, the agent (the process that holds the broker's socket) widens the sandbox's
 grants with PUT /v1/sandboxes/<name>/grants, the sandbox pushes, and the agent narrows it again. The sandbox never
 holds a credential, and what it may do is whatever the broker's grant sets say at that moment.
-    python3 scripts/recipes/05_narrow_then_wide.py --dir "$SB_HOLD_DIR"
-With SB_CLAUDE_BIN the narrow set is `think` (reads, the agent's tools and the model) and the wide one `agent`; without it
+    python3 scripts/recipes/05_narrow_then_wide.py --dir "$HOSTSIDE_HOLD_DIR"
+With HOSTSIDE_CLAUDE_BIN the narrow set is `think` (reads, the agent's tools and the model) and the wide one `agent`; without it
 they are `read` and `work`. The recipe says which.
 """
 import secrets

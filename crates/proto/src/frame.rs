@@ -1,6 +1,6 @@
 //! The frame: the unit of everything that crosses the vsock, in both
 //! directions. The header codec (`head`, `length`, `write`, [`Bad`], the
-//! limits) is `sb-frame`'s, which the runner takes alone (H-8) and which is
+//! limits) is `hostside-frame`'s, which the runner takes alone (H-8) and which is
 //! re-exported here; this module adds the synchronous reader of whole frames.
 //!
 //! The end of a stream is never the socket's: a connection that returns
@@ -10,7 +10,7 @@
 
 use std::io::{self, Read};
 
-pub use sb_frame::{head, length, write, Bad, DATA_MAX, FRAME_MAX};
+pub use hostside_frame::{head, length, write, Bad, DATA_MAX, FRAME_MAX};
 
 /// What a read found.
 #[derive(Debug, PartialEq, Eq)]

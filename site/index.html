@@ -23,7 +23,7 @@
   @font-face { font-family: "Atkinson Hyperlegible Mono"; src: url("fonts/AtkinsonHyperlegibleMono-latin.woff2") format("woff2"); font-weight: 200 800; font-style: normal; font-display: swap; }
   /* design invariants (validate changes against these):
      - The left/right split around the wall is host (left) vs microVM (right).
-     - Left of the wall: hostside CLI terminals, host config (/etc/sb-cap/config.toml), host rules; dark glass, ground, heavy.
+     - Left of the wall: hostside CLI terminals, host config (/etc/hostside-gateway/config.toml), host rules; dark glass, ground, heavy.
      - Right of the wall: commands executed inside the microVM and sandbox examples; crisp white, red prompt, light.
      - Nothing typed in a sandbox window runs on the host, and the reverse.
      - Colour marks channels (drive blue, fetch amber, ask teal) or refusals (crimson), not moods. */
@@ -818,7 +818,7 @@ sw-dev-2   stopped   deny-all  yes   bench</div>
       <b class="lbl"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.5l5.5 2.2v4.1c0 3.3-2.3 5.7-5.5 6.7-3.2-1-5.5-3.4-5.5-6.7V3.7L8 1.5z"/><path d="M5.7 8.1l1.6 1.6 3.1-3.3"/></svg>The config <em>on the host</em></b>
       <div class="term">
         <div class="chrome" aria-hidden="true"><i></i><i></i><i></i></div>
-        <div class="cfg-bar"><span class="cfg-path">/etc/sb-cap/config.toml</span><span class="cfg-hint">click an entry</span></div>
+        <div class="cfg-bar"><span class="cfg-path">/etc/hostside-gateway/config.toml</span><span class="cfg-hint">click an entry</span></div>
         <div class="cfg" role="group" aria-label="The gateway's config, with the entry for the command being shown">
           <div class="blk on" data-t="git.push">
             <button type="button" class="cfg-hdr" aria-expanded="true"><span class="cfg-chev" aria-hidden="true">&#9656;</span><span class="cfg-name t-sec">[capabilities."git.push"]</span><i class="cfg-sq full" aria-hidden="true" title="Tested on real GitHub"></i></button>
@@ -891,7 +891,7 @@ sw-dev-2   stopped   deny-all  yes   bench</div>
               <div class="line">git clone cap::github/example-org/example-repo</div>
             </div>
             <div class="ex" data-t="github.pr" data-ico="git" data-tone="git">
-              <div class="line">curl --unix-socket "$SB_CAP_SOCK" http://cap/call/github.pr/repos/o/r/pulls \</div>
+              <div class="line">curl --unix-socket "$HOSTSIDE_CAP_SOCK" http://cap/call/github.pr/repos/o/r/pulls \</div>
               <div class="line cont">  -d '{"title":"Fix 123","head":"bot/fix-123","base":"main"}'</div>
             </div>
             <div class="ex" data-t="model.messages" data-ico="spark" data-tone="ai">
@@ -902,7 +902,7 @@ sw-dev-2   stopped   deny-all  yes   bench</div>
               <div class="line cont">  http://127.0.0.1:18787/call/tools.mcp/mcp</div>
             </div>
             <div class="ex" data-t="notes.read" data-ico="file" data-tone="local">
-              <div class="line">curl --unix-socket "$SB_CAP_SOCK" http://cap/call/notes.read/notes/today</div>
+              <div class="line">curl --unix-socket "$HOSTSIDE_CAP_SOCK" http://cap/call/notes.read/notes/today</div>
             </div>
           </div>
         </div>
@@ -977,31 +977,31 @@ sw-dev-2   stopped   deny-all  yes   bench</div>
         </div>
         <i class="hb-wire w1" aria-hidden="true"><span>a Unix socket per agent</span></i>
         <div class="hb-progs">
-          <div class="bin up" tabindex="0"><b>sandbox-broker</b><span>the API and the records</span>
+          <div class="bin up" tabindex="0"><b>hostside</b><span>the API and the records</span>
             <div class="tip" role="tooltip">The <code>/v1</code> API your tooling calls. Caps, the usage ledger and the private audit, in SQLite; the sweep of orphaned and expired sandboxes. It dials nothing on the network. <a href="https://github.com/storkme/hostside/tree/main/crates/broker">The code</a></div>
           </div>
           <i class="hb-hwire" aria-hidden="true"></i>
-          <div class="bin up" tabindex="0"><b>sb-runner</b><span>boots and jails each guest</span>
+          <div class="bin up" tabindex="0"><b>hostside-runner</b><span>boots and jails each guest</span>
             <div class="tip" role="tooltip">Starts and ends Firecracker guests through the jailer: their disks and deadlines, on a Unix socket API. The one program that runs as root. <a href="https://github.com/storkme/hostside/tree/main/crates/runner">The code</a></div>
           </div>
           <i class="hb-vwire" aria-hidden="true"><span>the grants</span></i>
           <span class="hb-gap" aria-hidden="true"></span>
           <i class="hb-vwire" aria-hidden="true"><span>one per guest</span></i>
-          <div class="bin" tabindex="0"><b>sb-cap</b><span>the menu, the grants, the keys</span>
+          <div class="bin" tabindex="0"><b>hostside-gateway</b><span>the menu, the grants, the keys</span>
             <div class="tip" role="tooltip">The capability gateway. Judges each call against a menu and a grant, then carries it out with a key that never enters a guest. <a href="https://github.com/storkme/hostside/tree/main/crates/cap-gateway">The code</a></div>
           </div>
           <span class="hb-gap" aria-hidden="true"></span>
-          <div class="bin" tabindex="0"><b>sb-proxy</b><span>a guest's hostname list</span>
+          <div class="bin" tabindex="0"><b>hostside-proxy</b><span>a guest's hostname list</span>
             <div class="tip" role="tooltip">A checking proxy, one process per guest: the guest's only way to the network, and only to the hostnames on its list. The proxy reads the name, never the TLS. <a href="https://github.com/storkme/hostside/tree/main/crates/proxy">The code</a></div>
           </div>
         </div>
         <i class="hb-wire w2" aria-hidden="true"><span>boots and jails</span></i>
         <i class="hb-wire w3 back" aria-hidden="true"><span>vsock 1080 · 1081</span></i>
         <div class="hb-vms">
-          <div class="hb-vm" tabindex="0"><b>sw-dev-1</b><span><code>sb-agent</code> · the code · a disk · no NIC</span>
-            <div class="tip" role="tooltip"><code>sb-agent</code> is PID 1 of every guest: the protocol over vsock, detached commands, the loopback bridge. Everything else in here is whatever the agent was told to run. <a href="https://github.com/storkme/hostside/tree/main/crates/agent">The code</a></div>
+          <div class="hb-vm" tabindex="0"><b>sw-dev-1</b><span><code>hostside-agent</code> · the code · a disk · no NIC</span>
+            <div class="tip" role="tooltip"><code>hostside-agent</code> is PID 1 of every guest: the protocol over vsock, detached commands, the loopback bridge. Everything else in here is whatever the agent was told to run. <a href="https://github.com/storkme/hostside/tree/main/crates/agent">The code</a></div>
           </div>
-          <div class="hb-vm" tabindex="0"><b>sw-dev-2</b><span><code>sb-agent</code> · the code · a disk · no NIC</span>
+          <div class="hb-vm" tabindex="0"><b>sw-dev-2</b><span><code>hostside-agent</code> · the code · a disk · no NIC</span>
             <div class="tip" role="tooltip">One microVM per task. It can be root, install packages and run servers, and it reaches nothing of yours.</div>
           </div>
           <div class="hb-vm off"><b>stopped</b><span>its disk kept, or thrown away</span></div>
@@ -1054,10 +1054,10 @@ sw-dev-2   stopped   deny-all  yes   bench</div>
         <div class="c o r4 ask"><div class="node arr-l"><span class="t" id="lz-ask-out">GitHub</span><span id="lz-ask-leaves">The host's own call, with a token it mints: one repo, an hour at most.</span></div></div>
         <i class="ln away r4 ask"></i>
         <div class="c h r4 ask"><div class="card arr-l">
-          <h3>Gateway <span class="mono">sb-cap</span> <span class="bad rv">revoked</span></h3>
+          <h3>Gateway <span class="mono">hostside-gateway</span> <span class="bad rv">revoked</span></h3>
           <div class="chk" id="lz-chk" aria-live="polite"><span>who ✓</span><span>grant ✓</span><span>scope ✓</span><span>rate ✓</span><span>body ✓</span><span>quota ✓</span></div>
           <p>Checked in that order. A refused call touches no network and mints no token.</p>
-          <div class="keyline"><i></i><span><b>The key</b> stays in <span class="mono">/etc/sb-cap/keys/</span>. It sits on no line. Nothing key-shaped crosses the wall.</span></div>
+          <div class="keyline"><i></i><span><b>The key</b> stays in <span class="mono">/etc/hostside-gateway/keys/</span>. It sits on no line. Nothing key-shaped crosses the wall.</span></div>
         </div></div>
         <div class="w gap r4"></div>
         <i class="ln inward r4 ask"></i>
@@ -1077,7 +1077,7 @@ sw-dev-2   stopped   deny-all  yes   bench</div>
 
         <div class="c h r5"><div class="card">
           <h3>Killswitch</h3>
-          <button type="button" id="lz-revoke" aria-pressed="false"><span class="mono">sandbox-broker control revoke sw-dev-1</span></button>
+          <button type="button" id="lz-revoke" aria-pressed="false"><span class="mono">hostsided control revoke sw-dev-1</span></button>
           <button type="button" class="reset" id="lz-reset" hidden>Reset the diagram</button>
           <p>Network to deny-all, grants to none, live streams cut. The mark is sticky. <span class="mono">control stop</span> is the emergency stop: it halts the VM.</p>
           <p class="planned"><b>Planned, not shipped:</b> a decoy credential seen in the VM's output or in a gateway call pulls this switch by itself (honeytokens).</p>
@@ -1121,7 +1121,6 @@ sw-dev-2   stopped   deny-all  yes   bench</div>
     <div><dt>To build</dt><dd>Docker, and stable Rust with the <code>x86_64-unknown-linux-musl</code> target.</dd></div>
     <div><dt>It downloads</dt><dd>Firecracker v1.18.0 and its CI kernel 6.18.62, each checked against a pinned sum.</dd></div>
   </dl>
-  <p>The binaries still carry the project's working name: <code>sandbox-broker</code>, and <code>sb-*</code> for the rest.</p>
   <div class="cols">
     <div>
       <h3>Prove it in one container</h3>
@@ -1139,7 +1138,7 @@ sudo scripts/install.sh --uninstall  <i># remove (--purge)</i></pre>
       <p>Installs users, binaries, Firecracker, and systemd units without overwriting your configs or starting services. Pass <code>--dry-run</code> to preview every step.</p>
     </div>
   </div>
-  <p>Want a held container stack to drive with <code>hostside</code> (<code>SB_HOLD=1 scripts/kvm_proof.sh</code>) or full config examples? See <a href="./docs/run-it.html">Run it</a> and the <a href="./docs/quickstart.html">Quickstart</a>.</p>
+  <p>Want a held container stack to drive with <code>hostside</code> (<code>HOSTSIDE_HOLD=1 scripts/kvm_proof.sh</code>) or full config examples? See <a href="./docs/run-it.html">Run it</a> and the <a href="./docs/quickstart.html">Quickstart</a>.</p>
 </div>
 </section>
 
@@ -1542,7 +1541,7 @@ sudo scripts/install.sh --uninstall  <i># remove (--purge)</i></pre>
     var asks = {
       push: { cmd: 'git push origin HEAD:bot/fix-123', out: 'GitHub', leaves: "The host's own call, with a token it mints: one repo, an hour at most.", sees: 'the push goes through', proof: 'Checked against real GitHub.' },
       main: { cmd: 'git push origin HEAD:main', out: 'GitHub', fail: 'scope', proof: 'Checked against real GitHub.' },
-      pr: { cmd: 'curl --unix-socket "$SB_CAP_SOCK" \\\n  http://cap/call/github.pr/repos/o/r/pulls', out: 'GitHub', leaves: "The host's own call. The PR's head must be a bot/ branch. No merge.", sees: 'the new PR', proof: 'Checked against a stand-in so far.' },
+      pr: { cmd: 'curl --unix-socket "$HOSTSIDE_CAP_SOCK" \\\n  http://cap/call/github.pr/repos/o/r/pulls', out: 'GitHub', leaves: "The host's own call. The PR's head must be a bot/ branch. No merge.", sees: 'the new PR', proof: 'Checked against a stand-in so far.' },
       model: { cmd: 'ANTHROPIC_BASE_URL=http://127.0.0.1:8787/call/model.messages \\\n  claude', out: 'Model API', leaves: 'The host attaches its key and calls the provider. The VM holds a dummy.', sees: "the model's answer, streamed", proof: 'Claude Code ran a turn this way, against a stand-in.' },
       mcp: { cmd: '"url": "http://127.0.0.1:18787/call/tools.mcp/mcp"', out: 'Your MCP server', leaves: "The host's own call to the server you configured.", sees: 'the tool result', proof: 'Checked against a stand-in so far.' }
     };

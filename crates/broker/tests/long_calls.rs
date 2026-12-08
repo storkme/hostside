@@ -62,7 +62,7 @@ fn refused_for_long_calls(r: &Resp, agent: &str) {
 
 /// Wait (up to 10 s) until /metrics shows `agent` holding `n` long calls.
 async fn until_open(h: &H, agent: &str, n: usize) {
-    let want = format!("sandbox_broker_long_calls{{agent=\"{agent}\"}} {n}\n");
+    let want = format!("hostside_long_calls{{agent=\"{agent}\"}} {n}\n");
     for _ in 0..500 {
         if h.metrics().await.contains(&want) {
             return;
@@ -171,7 +171,7 @@ fn long_calls_max_is_checked_at_load() {
         if let Some(n) = n {
             text = capped(n)(text);
         }
-        sandbox_broker::config::Config::parse(&text)
+        hostsided::config::Config::parse(&text)
     };
     let cfg = parse(None).unwrap();
     assert!(
@@ -211,7 +211,7 @@ async fn held(h: &H, method: &str, path: &str, body: &str) -> tokio::net::UnixSt
 /// Like `until_open`, but it must happen within `ms`: a slot that comes back
 /// only when the agent finally answers is too late.
 async fn open_within(h: &H, agent: &str, n: usize, ms: u64) {
-    let want = format!("sandbox_broker_long_calls{{agent=\"{agent}\"}} {n}\n");
+    let want = format!("hostside_long_calls{{agent=\"{agent}\"}} {n}\n");
     let until = std::time::Instant::now() + Duration::from_millis(ms);
     while std::time::Instant::now() < until {
         if h.metrics().await.contains(&want) {

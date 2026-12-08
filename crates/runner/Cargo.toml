@@ -1,25 +1,25 @@
 [package]
-name = "sb-runner"
+name = "hostside-runner"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "The runner of sandbox-broker: Firecracker guests through the jailer, their disks, deadlines and proxy processes, on a Unix socket API (docs/runner.md)"
+description = "The runner of hostsided: Firecracker guests through the jailer, their disks, deadlines and proxy processes, on a Unix socket API (docs/runner.md)"
 publish.workspace = true
 
 [lib]
-name = "sb_runner"
+name = "hostside_runner"
 path = "src/lib.rs"
 
 [[bin]]
-name = "sb-runner"
+name = "hostside-runner"
 path = "src/main.rs"
 
 # The fake proxy the runner's tests and proof start where the real one is not built yet:
 # it speaks the control protocol of docs/runner.md (*The proxy's process*) on stdin and
 # stdout and serves fd 3, granting nothing.
 [[bin]]
-name = "sb-fake-proxy"
+name = "hostside-fake-proxy"
 path = "src/bin/fake_proxy.rs"
 
 [dependencies]
@@ -35,10 +35,10 @@ tracing-subscriber = { workspace = true, default-features = true, features = ["e
 http-body-util.workspace = true
 libc.workspace = true
 # The frame header's codec, the type numbers and the version, for the runner's own `ready`
-# probe and `halt` (src/agent.rs): H-8 (docs/runner.md) is this line. `sb-frame` is std only
-# and holds no parser of a body; never `sb-proto` (the request deserializers, the reader of
-# whole frames) and never `sb-proxy`, which parses a guest's bytes.
-sb-frame.workspace = true
+# probe and `halt` (src/agent.rs): H-8 (docs/runner.md) is this line. `hostside-frame` is std only
+# and holds no parser of a body; never `hostside-proto` (the request deserializers, the reader of
+# whole frames) and never `hostside-proxy`, which parses a guest's bytes.
+hostside-frame.workspace = true
 
 [dev-dependencies]
 tempfile = "3"

@@ -14,11 +14,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
-const BIN: &str = env!("CARGO_BIN_EXE_sb-proxy");
+const BIN: &str = env!("CARGO_BIN_EXE_hostside-proxy");
 const POLICY: &str = r#"{"op":"policy","names":["example.com"],"ports":[443],"any_name":false}"#;
 
 fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("sb-proxy-bin-{tag}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("hostside-proxy-bin-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir

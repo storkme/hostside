@@ -1,4 +1,4 @@
-//! The admin commands, `sandbox-broker audit` and `sandbox-broker ps`
+//! The admin commands, `hostsided audit` and `hostsided ps`
 //! (SPEC.md, *The audit*; README.md, *Oversight*): read on the host, from the
 //! broker's database opened read-only, so they work beside a running broker
 //! (WAL: a reader never holds up its writer). Nothing here writes, logs or
@@ -15,10 +15,20 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
-pub const AUDIT_USAGE: &str = "usage: sandbox-broker audit [--config PATH] [--agent A] [--sandbox NAME] [--kind K] [--since 1h|2d|ISO] [--json]";
-pub const PS_USAGE: &str = "usage: sandbox-broker ps [--config PATH]";
+pub const AUDIT_USAGE: &str = "usage: hostsided audit [--config PATH] [--agent A] [--sandbox NAME] [--kind K] [--since 1h|2d|ISO] [--json]";
+pub const PS_USAGE: &str = "usage: hostsided ps [--config PATH]";
 
-const DEFAULT_CONFIG: &str = "/etc/sandbox-broker/config.toml";
+/// `--config`, else the default (compat(HS-36): the old path when only that one is there, with a line on stderr).
+fn config_arg(f: &std::collections::BTreeMap<String, String>) -> String {
+    if let Some(c) = f.get("--config") {
+        return c.clone();
+    }
+    let (path, warn) = crate::compat_hs36::default_config();
+    if let Some(w) = warn {
+        eprintln!("hostsided: WARNING: {w}");
+    }
+    path
+}
 /// How long `ps` waits for a runner's list.
 const RUNNER_WAIT: Duration = Duration::from_secs(5);
 
@@ -81,11 +91,12 @@ pub struct AuditRow {
     pub details: Value,
 }
 
-/// `sandbox-broker audit`: the rows that pass the filters, oldest first (so
+/// `hostsided audit`: the rows that pass the filters, oldest first (so
 /// the newest is last, by the prompt), as a table or as JSON lines.
 pub fn audit(args: &[String], now_ms: i64) -> Result<String, String> {
     let f = flags(args, &["--config", "--agent", "--sandbox", "--kind", "--since", "--json"], AUDIT_USAGE)?;
-    let config = f.get("--config").map_or(DEFAULT_CONFIG, String::as_str);
+    let config = config_arg(&f);
+    let config = config.as_str();
     if let Some(k) = f.get("--kind") {
         if !kind::ALL.contains(&k.as_str()) {
             return Err(format!("--kind is one of {}", kind::ALL.join(", ")));
@@ -409,14 +420,15 @@ pub fn json_lines(rows: &[AuditRow]) -> String {
 
 // ---------------------------------------------------------------------- ps
 
-/// `sandbox-broker ps`: every agent's sandboxes that hold a guest (starting,
+/// `hostsided ps`: every agent's sandboxes that hold a guest (starting,
 /// running, or stopped and kept), with their profile and sizes, and their
 /// running commands with their age; from the table, with each runner's own
 /// list beside it when the runner answers (it admits the broker's uid alone:
 /// run it as that user to see them).
 pub async fn ps(args: &[String], now_ms: i64) -> Result<String, String> {
     let f = flags(args, &["--config"], PS_USAGE)?;
-    let config = f.get("--config").map_or(DEFAULT_CONFIG, String::as_str);
+    let config = config_arg(&f);
+    let config = config.as_str();
     let (cfg, conn) = open(config)?;
     // Each runner's guests, or why not.
     let mut live: BTreeMap<String, Result<BTreeMap<String, runner::Guest>, String>> = BTreeMap::new();

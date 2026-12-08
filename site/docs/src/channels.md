@@ -28,12 +28,12 @@ Nothing in a request can move a caller to another agent's sandboxes. Another age
 
 [agents.mybot]
 cap_group = "bots"
-listen = { kind = "unix", path = "/run/sandbox-broker/mybot/api.sock", uid = "mybot" }
+listen = { kind = "unix", path = "/run/hostside/mybot/api.sock", uid = "mybot" }
 ```
 
 ```sh
 # your tooling
-SOCK=/run/sandbox-broker/mybot/api.sock
+SOCK=/run/hostside/mybot/api.sock
 b() { curl -s --unix-socket "$SOCK" "$@"; }
 b http://broker/v1/status
 ```
@@ -82,7 +82,7 @@ If the agent starts a server in its sandbox, such as a dev server, a language se
 ```http
 POST /v1/sandboxes/sw-mybot-1/stream?port=3000 HTTP/1.1
 Connection: Upgrade
-Upgrade: sb-stream
+Upgrade: hostside-stream
 
 HTTP/1.1 101 Switching Protocols
 … raw bytes, both ways …
@@ -157,10 +157,10 @@ b -X PUT http://broker/v1/sandboxes/sw-mybot-1/profile \
 
 ## 3 · Capabilities
 
-A sandbox with grants has a second socket, `$SB_CAP_SOCK`. Through it the code in the sandbox asks the host to do a named thing: clone a private repository, push a branch under a prefix, call one route of an API, or call a tool you wrote. The host checks the request, applies its limits, and carries it out with a credential the sandbox never sees.
+A sandbox with grants has a second socket, `$HOSTSIDE_CAP_SOCK`. Through it the code in the sandbox asks the host to do a named thing: clone a private repository, push a branch under a prefix, call one route of an API, or call a tool you wrote. The host checks the request, applies its limits, and carries it out with a credential the sandbox never sees.
 
 ```sh
-curl --unix-socket "$SB_CAP_SOCK" http://cap/_grants
+curl --unix-socket "$HOSTSIDE_CAP_SOCK" http://cap/_grants
 git clone cap::github/acme/web
 git push origin HEAD:bot/fix-123
 ```

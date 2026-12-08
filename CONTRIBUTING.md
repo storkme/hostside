@@ -40,7 +40,7 @@ scripts/scrub.sh --staged   # what is staged
 
 It refuses host names, IPv4 addresses and email addresses outside reserved
 or allowlisted ones, and values shaped like a key or a token. A maintainer may
-also keep a private word list outside the repository (`SB_SCRUB_NAMES`); words on
+also keep a private word list outside the repository (`HOSTSIDE_SCRUB_NAMES`); words on
 it are refused too, and without it that step does not run. Use reserved
 names (`example.com`, `*.test`) and documentation addresses in examples. If a
 finding is a false positive, add an allowlist entry in `scrub/` with a

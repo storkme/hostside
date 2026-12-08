@@ -1,22 +1,22 @@
-//! `sb-runner`: the binary. `sb-runner --check-config [PATH]` validates the
-//! configuration and starts nothing; `sb-runner [--config PATH]` is the
-//! service (root; the path defaults to `/etc/sandbox-broker/runner.toml`).
+//! `hostside-runner`: the binary. `hostside-runner --check-config [PATH]` validates the
+//! configuration and starts nothing; `hostside-runner [--config PATH]` is the
+//! service (root; the path defaults to `/etc/hostside/runner.toml`).
 
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use sb_runner::api;
-use sb_runner::config::Config;
-use sb_runner::launcher::{Launcher, RealLauncher};
-use sb_runner::runtime::Runtime;
+use hostside_runner::api;
+use hostside_runner::config::Config;
+use hostside_runner::launcher::{Launcher, RealLauncher};
+use hostside_runner::runtime::Runtime;
 
-const DEFAULT_PATH: &str = "/etc/sandbox-broker/runner.toml";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut path = PathBuf::from(DEFAULT_PATH);
+    let (default_path, old_default) = hostside_runner::compat_hs36::default_config();
+    let mut path = PathBuf::from(default_path);
     let mut check = false;
     let mut i = 0;
     while i < args.len() {
@@ -35,7 +35,7 @@ fn main() {
                 i += 1;
             }
             "--help" | "-h" => {
-                println!("sb-runner: the runner of sandbox-broker (docs/runner.md)\n  sb-runner [--config PATH]        the service, as root\n  sb-runner --check-config [PATH]  validate and start nothing");
+                println!("hostside-runner: the runner of hostsided (docs/runner.md)\n  hostside-runner [--config PATH]        the service, as root\n  hostside-runner --check-config [PATH]  validate and start nothing");
                 return;
             }
             other => usage(&format!("unknown argument {other:?}")),
@@ -46,20 +46,31 @@ fn main() {
         Ok(x) => x,
         Err(problems) => {
             for p in problems {
-                eprintln!("sb-runner: {p}");
+                eprintln!("hostside-runner: {p}");
             }
             std::process::exit(1);
         }
     };
+    // compat(HS-36): an old default path, an old path or user name in the config: said, and still taken.
+    let mut old_names: Vec<String> = old_default.into_iter().collect();
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        old_names.extend(hostside_runner::compat_hs36::old_names_in(&path.display().to_string(), &text));
+    }
     if check {
-        println!("sb-runner: {} is valid", path.display());
+        println!("hostside-runner: {} is valid", path.display());
         for line in report {
             println!("  {line}");
         }
+        for line in &old_names {
+            eprintln!("hostside-runner: WARNING: {line}");
+        }
         return;
     }
-    if !sb_runner::linux::is_root() {
-        eprintln!("sb-runner: the runner is root's work (the jailer, the jail's files, the proxy's uid): refusing to start as uid {}", unsafe { libc::getuid() });
+    for line in &old_names {
+        eprintln!("hostside-runner: WARNING: {line}");
+    }
+    if !hostside_runner::linux::is_root() {
+        eprintln!("hostside-runner: the runner is root's work (the jailer, the jail's files, the proxy's uid): refusing to start as uid {}", unsafe { libc::getuid() });
         std::process::exit(1);
     }
     // Under systemd the log goes to journald and on to Loki, which keep its
@@ -69,18 +80,18 @@ fn main() {
         .with_writer(std::io::stderr)
         .with_ansi(std::io::stderr().is_terminal())
         .init();
-    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().thread_name("sb-runner").build().expect("the tokio runtime");
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().thread_name("hostside-runner").build().expect("the tokio runtime");
     runtime.block_on(serve(cfg));
 }
 
 fn usage(msg: &str) -> ! {
-    eprintln!("sb-runner: {msg}\n  sb-runner [--config PATH] | sb-runner --check-config [PATH]");
+    eprintln!("hostside-runner: {msg}\n  hostside-runner [--config PATH] | hostside-runner --check-config [PATH]");
     std::process::exit(2);
 }
 
 async fn serve(cfg: Config) {
     let cfg = Arc::new(cfg);
-    let cg = match sb_runner::cgroup::Cgroups::setup() {
+    let cg = match hostside_runner::cgroup::Cgroups::setup() {
         Ok(cg) => Some(cg),
         Err(e) => {
             tracing::error!(error = %e, "the cgroup subtree could not be made");
@@ -95,12 +106,12 @@ async fn serve(cfg: Config) {
         }
     };
     let refused = listener.refused.clone();
-    let (spawner, _spawner_thread) = sb_runner::spawner::Spawner::new();
+    let (spawner, _spawner_thread) = hostside_runner::spawner::Spawner::new();
     let launcher: Arc<dyn Launcher> = Arc::new(RealLauncher { cfg: cfg.clone(), cg: cg.clone().expect("cgroups"), spawner });
     let rt = Runtime::new(cfg.clone(), launcher, cg);
     rt.reconcile();
     let router = api::router(rt.clone());
-    tracing::info!(version = sb_runner::runtime::VERSION, state_dir = %cfg.state_dir.display(), "sb-runner starts");
+    tracing::info!(version = hostside_runner::runtime::VERSION, state_dir = %cfg.state_dir.display(), "hostside-runner starts");
     for warning in cfg.warnings() {
         tracing::warn!("{warning}");
     }
@@ -112,5 +123,5 @@ async fn serve(cfg: Config) {
         _ = term.recv() => tracing::info!("SIGTERM: stopping (the guests end with the runner's cgroup)"),
         _ = int.recv() => tracing::info!("SIGINT: stopping"),
     }
-    tracing::info!(refused = refused.load(Ordering::Relaxed), "sb-runner stops");
+    tracing::info!(refused = refused.load(Ordering::Relaxed), "hostside-runner stops");
 }

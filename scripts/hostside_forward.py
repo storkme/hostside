@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""sb_forward.py: an ordinary client (curl, a browser, a database client) reaches a service that runs inside a sandbox.
+"""hostside_forward.py: an ordinary client (curl, a browser, a database client) reaches a service that runs inside a sandbox.
 
-    python3 scripts/sb_forward.py --sock /run/sandbox-broker/<agent>/api.sock --sandbox <name> \\
+    python3 scripts/hostside_forward.py --sock /run/hostside/<agent>/api.sock --sandbox <name> \\
         (--port N | --unix /work/app.sock) (--listen-unix PATH | --listen-tcp 127.0.0.1:PORT)
     curl --unix-socket PATH http://localhost/      # a client of a --listen-unix listener
     curl http://127.0.0.1:PORT/                    # a client of a --listen-tcp one
@@ -17,7 +17,7 @@ What it rests on (SPEC.md, *Stream*, *Capabilities*):
   alone and --listen-unix makes its socket 0600. Where it listens is yours to choose.
 - The stream is opened by the host, by a caller of the agent's own socket: a guest cannot open one toward the host.
 - The service has the sandbox's network profile and its grants, and no more: a hostile one reaches what that profile
-  allows, and may call the sandbox's grants through /run/sb/cap.sock.
+  allows, and may call the sandbox's grants through /run/hostside/cap.sock.
 - A stream's target is in the guest: never a socket of the runner's or the capability gateway's.
 - A stream is not byte-capped (stream_byte_cap is for command output and file reads): a client of a service it does
   not trust bounds what it reads itself.
@@ -35,6 +35,7 @@ import sys
 import threading
 import urllib.parse
 
+# compat(HS-36): switch to hostside-stream when compat goes (a broker of the last release knows only sb-stream)
 CHUNK = 65536
 UPGRADE = ("POST /v1/sandboxes/{name}/stream?{query} HTTP/1.1\r\nHost: broker\r\n"
            "Connection: upgrade\r\nUpgrade: sb-stream\r\nContent-Length: 0\r\n\r\n")
@@ -156,7 +157,7 @@ def listener(a):
     """The listening socket and where it is. TCP is for loopback addresses alone, and says why it refuses another."""
     if a.listen_unix:
         if os.path.lexists(a.listen_unix):
-            sys.exit(f"sb_forward.py: {a.listen_unix} exists: a server of yours may be on it; remove it first")
+            sys.exit(f"hostside_forward.py: {a.listen_unix} exists: a server of yours may be on it; remove it first")
         mask = os.umask(0o077)        # 0600 from its first moment: nobody connects in the gap before a chmod
         try:
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -172,10 +173,10 @@ def listener(a):
     except ValueError:
         addr = None
     if addr is None or not addr.is_loopback:
-        sys.exit(f"sb_forward.py: --listen-tcp {a.listen_tcp}: a loopback address only (127.0.0.1:PORT, [::1]:PORT; "
+        sys.exit(f"hostside_forward.py: --listen-tcp {a.listen_tcp}: a loopback address only (127.0.0.1:PORT, [::1]:PORT; "
                  "localhost is 127.0.0.1): anyone who can connect to the listener reaches the guest's service")
     if not 0 <= port <= 65535:
-        sys.exit(f"sb_forward.py: --listen-tcp {a.listen_tcp}: a port 0..65535 (0: the system picks one, and the log says which)")
+        sys.exit(f"hostside_forward.py: --listen-tcp {a.listen_tcp}: a port 0..65535 (0: the system picks one, and the log says which)")
     s = socket.socket(socket.AF_INET6 if addr.version == 6 else socket.AF_INET, socket.SOCK_STREAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     s.bind((host, port))
@@ -196,15 +197,15 @@ def main():
                                             "localhost is 127.0.0.1; 0: the system picks the port, and the log says which)")
     a = ap.parse_args()
     if a.port is not None and not 1 <= a.port <= 65535:
-        sys.exit("sb_forward.py: --port must be 1..65535")
+        sys.exit("hostside_forward.py: --port must be 1..65535")
     query = urllib.parse.urlencode({"port": a.port} if a.port is not None else {"unix": a.unix})
     try:
         srv, where = listener(a)
         srv.listen(64)
     except OSError as e:
-        sys.exit(f"sb_forward.py: cannot listen there: {e}")
+        sys.exit(f"hostside_forward.py: cannot listen there: {e}")
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))       # so the finally below runs and the socket file goes
-    log(f"sb_forward.py: {where} -> {a.sandbox} {query}; Ctrl-c stops")
+    log(f"hostside_forward.py: {where} -> {a.sandbox} {query}; Ctrl-c stops")
     n = 0
     try:
         while True:

@@ -8,7 +8,7 @@
 //! `ask` switch rule, no pending grants, no event stream (Part B).
 //!
 //! This module holds the router the control listener serves, and the
-//! `sandbox-broker control` client (`ls`, `revoke`, `stop`, `release`), which speaks
+//! `hostsided control` client (`ls`, `revoke`, `stop`, `release`), which speaks
 //! HTTP/1.1 over that one socket, one call one connection, as the runner
 //! client does.
 
@@ -116,7 +116,7 @@ fn controlled(r: &Row) -> Value {
     })
 }
 
-/// A live revoke: the running guest's `sb-proxy` slammed to deny-all (which
+/// A live revoke: the running guest's `hostside-proxy` slammed to deny-all (which
 /// kills its open tunnels), or, if the runner refuses the swap, the guest
 /// stopped instead; a stopped one has its stored profile forced closed, so
 /// the next resume starts shut.
@@ -203,7 +203,7 @@ async fn revoke_running(app: &Arc<App>, row: &Row) -> Result<Response, BrokerErr
                               "profile": "deny-all", "by": "control"});
             app.notice(&row.agent, body);
         }
-        app.metrics.inc("sandbox_broker_control_actions_total", &[("action", "revoke")]);
+        app.metrics.inc("hostside_control_actions_total", &[("action", "revoke")]);
         info!(agent = %row.agent, sandbox = %row.name, "revoked (network to deny-all)");
         Ok(Json(json!({
             "sandbox": row.name, "agent": row.agent, "status": "running",
@@ -232,7 +232,7 @@ async fn revoke_running(app: &Arc<App>, row: &Row) -> Result<Response, BrokerErr
             None,
             json!({"by": "control", "reason": "revoke_fallback"}),
         );
-        app.metrics.inc("sandbox_broker_control_actions_total", &[("action", "revoke_stop")]);
+        app.metrics.inc("hostside_control_actions_total", &[("action", "revoke_stop")]);
         Ok(Json(json!({
             "sandbox": row.name, "agent": row.agent, "status": "stopped",
             "profile": "deny-all", "grants": [], "changed": true, "stopped": true,
@@ -268,7 +268,7 @@ async fn revoke_stopped(app: &Arc<App>, row: &Row) -> Result<Response, BrokerErr
                 json!({"from": prev_grants, "to": [], "by": "control"}),
             );
         }
-        app.metrics.inc("sandbox_broker_control_actions_total", &[("action", "revoke")]);
+        app.metrics.inc("hostside_control_actions_total", &[("action", "revoke")]);
     }
     Ok(Json(json!({
         "sandbox": row.name, "agent": row.agent, "status": row.status,
@@ -310,7 +310,7 @@ async fn stop(app: &Arc<App>, name: &str, body: Body) -> Result<Response, Broker
                     None,
                     json!({"by": "control", "was": row.status, "held": true}),
                 );
-                app.metrics.inc("sandbox_broker_control_actions_total", &[("action", "stop")]);
+                app.metrics.inc("hostside_control_actions_total", &[("action", "stop")]);
                 info!(agent = %row.agent, sandbox = %row.name, "held (control stop of a stopped sandbox)");
             }
             return Ok(Json(json!({
@@ -345,7 +345,7 @@ async fn stop(app: &Arc<App>, name: &str, body: Body) -> Result<Response, Broker
                     None,
                     json!({"by": "control", "was": now.status, "held": true, "failed": true}),
                 );
-                app.metrics.inc("sandbox_broker_control_actions_total", &[("action", "stop")]);
+                app.metrics.inc("hostside_control_actions_total", &[("action", "stop")]);
             }
         }
         return Err(BrokerError::upstream(format!("{} could not be stopped", row.name)));
@@ -362,7 +362,7 @@ async fn stop(app: &Arc<App>, name: &str, body: Body) -> Result<Response, Broker
         details["held"] = json!(true);
     }
     app.audit(&row.agent, Some(&row.name), kind::STOP, None, details);
-    app.metrics.inc("sandbox_broker_control_actions_total", &[("action", "stop")]);
+    app.metrics.inc("hostside_control_actions_total", &[("action", "stop")]);
     info!(agent = %row.agent, sandbox = %row.name, held = hold, "stopped (control)");
     Ok(Json(json!({
         "sandbox": row.name, "agent": row.agent, "status": "stopped", "changed": true,
@@ -386,7 +386,7 @@ async fn release(app: &Arc<App>, name: &str, body: Body) -> Result<Response, Bro
         set_held(app, row.id, false)?;
         warn_after_hold(app, &row);
         app.audit(&row.agent, Some(&row.name), kind::RELEASE, None, json!({"by": "control"}));
-        app.metrics.inc("sandbox_broker_control_actions_total", &[("action", "release")]);
+        app.metrics.inc("hostside_control_actions_total", &[("action", "release")]);
         info!(agent = %row.agent, sandbox = %row.name, "released (control)");
     }
     Ok(Json(json!({
@@ -482,13 +482,12 @@ fn set_revoked(app: &App, row: &Row) -> Result<(), BrokerError> {
 
 // -------------------------------------------------------------- the client
 
-pub const USAGE: &str = "usage: sandbox-broker control ls [--config PATH | --socket PATH] [--json] | sandbox-broker control revoke <sandbox> [--config PATH | --socket PATH] | sandbox-broker control stop <sandbox> [--config PATH | --socket PATH] | sandbox-broker control release <sandbox> [--config PATH | --socket PATH]";
+pub const USAGE: &str = "usage: hostsided control ls [--config PATH | --socket PATH] [--json] | hostsided control revoke <sandbox> [--config PATH | --socket PATH] | hostsided control stop <sandbox> [--config PATH | --socket PATH] | hostsided control release <sandbox> [--config PATH | --socket PATH]";
 
-const DEFAULT_CONFIG: &str = "/etc/sandbox-broker/config.toml";
 
-/// `sandbox-broker control`: the operator's client, over the control socket.
+/// `hostsided control`: the operator's client, over the control socket.
 /// The socket comes from `--socket`, or from `[control]` in `--config`
-/// (default `/etc/sandbox-broker/config.toml`); a config without `[control]`
+/// (default `/etc/hostside/config.toml`); a config without `[control]`
 /// is told apart plainly. Non-zero exit on any 4xx/5xx or a transport
 /// failure, the error's message on stderr.
 pub async fn cli(args: &[String]) -> Result<String, String> {
@@ -496,7 +495,10 @@ pub async fn cli(args: &[String]) -> Result<String, String> {
         return Err(USAGE.into());
     };
     let mut socket = None;
-    let mut config = DEFAULT_CONFIG.to_string();
+    let (mut config, old_default) = crate::compat_hs36::default_config();
+    if let Some(w) = old_default {
+        eprintln!("hostsided: WARNING: {w}");
+    }
     let mut json = false;
     let mut pos: Vec<&str> = Vec::new();
     let mut it = rest.iter();

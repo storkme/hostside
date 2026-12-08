@@ -8,8 +8,8 @@ does nothing without --real-network.
 A sandbox starts on `deny-all`. The agent opens the profile `deps-rust` (an allowlist of the registry's two hosts),
 the guest runs `cargo fetch`, the agent cuts the sandbox back to `deny-all`, and the build runs offline: what is
 compiled and run has no network.
-    python3 scripts/recipes/06_rust_build_in_a_window.py --dir "$SB_HOLD_DIR" --real-network
-Needs the stack started with SB_HOLD_PROFILES=deps-rust SB_HOLD_MEM_MB_MAX=4096 SB_HOLD_DISK_MB_MAX=24576 (see the
+    python3 scripts/recipes/06_rust_build_in_a_window.py --dir "$HOSTSIDE_HOLD_DIR" --real-network
+Needs the stack started with HOSTSIDE_HOLD_PROFILES=deps-rust HOSTSIDE_HOLD_MEM_MB_MAX=4096 HOSTSIDE_HOLD_DISK_MB_MAX=24576 (see the
 page); without them the recipe says so and skips.
 """
 import json
@@ -19,7 +19,7 @@ stack = open_stack()
 status = stack.status()
 caps = status["caps"]
 if "deps-rust" not in status["profiles"] or caps["mem_mb_max"] < 4096 or caps["disk_mb_max"] < 24576:
-    skip("this stack has no profile `deps-rust`, or only small sandboxes: start it with SB_HOLD_PROFILES=deps-rust SB_HOLD_MEM_MB_MAX=4096 SB_HOLD_DISK_MB_MAX=24576 (docs/recipes.md, recipe 6)")
+    skip("this stack has no profile `deps-rust`, or only small sandboxes: start it with HOSTSIDE_HOLD_PROFILES=deps-rust HOSTSIDE_HOLD_MEM_MB_MAX=4096 HOSTSIDE_HOLD_DISK_MB_MAX=24576 (docs/recipes.md, recipe 6)")
 if not stack.real_network:
     skip("this recipe makes real requests to the public crate registry: to run it, add --real-network")
 

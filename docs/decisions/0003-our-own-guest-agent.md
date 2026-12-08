@@ -22,13 +22,13 @@ ended (section 5).
 - **The engine's agent.** One generic agent in the image runs commands and
   moves files, so `/v1` stays what the assistant and the bot are written against,
   and a caller needs no code inside its sandbox (Q-26).
-- **Our own, small.** `sb-agent` (`crates/agent`), static musl, PID 1 of
+- **Our own, small.** `hostside-agent` (`crates/agent`), static musl, PID 1 of
   the guest: it checks and mounts the workspace, runs commands, keeps
   detached ones (ADR-0006), moves files, and serves the loopback bridge to
   the host's proxy.
 - **A framed protocol over vsock**: `u32_be length | u8 type | payload`, at
   most 1 MiB a frame; one vsock port, one connection per operation; the
-  host's CID alone is obeyed. Its one definition is `sb-proto`
+  host's CID alone is obeyed. Its one definition is `hostside-proto`
   (`crates/proto`), spoken by the agent, by the broker through the runner's
   `open`, and by the runner for `ready` and `halt`.
 - **Every end of a stream is a frame, never a socket's half-close.** A
@@ -42,7 +42,7 @@ ended (section 5).
   stranger's command: ours to review and patch, and the image is rebuilt
   when it changes.
 - No tool speaks the protocol: its contract is docs/engine.md and
-  `sb-proto`'s tests.
+  `hostside-proto`'s tests.
 - Nothing is typed into a guest: the serial console drops characters, so
   everything crosses the vsock.
 - A caller that wants a helper of its own gets, later, a raw stream to a

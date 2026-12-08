@@ -21,7 +21,7 @@ the code does. Where a spec and the code disagree, that is a finding.
 | [SPEC.md](../SPEC.md) | **the broker**: `/v1`, identity, the runner as the broker sees it, caps, the sweep, notices, state, the private audit and its admin commands, metrics |
 | [engine.md](engine.md) | **the guest**: the image, the boot, the agent's protocol, detached commands, the bridge |
 | [runner.md](runner.md) | **the host**: the runner, its proxy and its capability front, their API and jail, what was proven, the known gaps |
-| [cap.md](cap.md) | **the capability gateway** (`sb-cap`): its menu and grants, its sockets, what it enforces, and how to write a tool behind it |
+| [cap.md](cap.md) | **the capability gateway** (`hostside-gateway`): its menu and grants, its sockets, what it enforces, and how to write a tool behind it |
 | [recipes.md](recipes.md) | **by running it**: short scripts against a local stack of stand-ins, one feature each, and what is refused and by whom |
 | [cli.md](cli.md) | **`hostside`, the command-line client**: install, the socket, each command with an example, a build in a sandbox, the shell and what it does not handle |
 | [config-map.md](config-map.md) | **the files of [deploy/](../deploy/)**: which value in one must equal which in another, what happens when it does not, capacity worked through, and the words with more than one meaning |
@@ -38,7 +38,7 @@ the code does. Where a spec and the code disagree, that is a finding.
 
 | file | for |
 |---|---|
-| [proposals/](proposals/) ([ids defined in earlier proposals](proposals/README.md)) | 0003 is implemented in its first slice, and the specs above are what it became; 0004's Stages 1–4 are implemented, and the specs above say what they became; 0005 (the capability gateway, `sb-cap`) is built, and [cap.md](cap.md) says what it became; 0006 (pull requests of one's own) is built in its first two stages, and [cap.md](cap.md) says what they became |
+| [proposals/](proposals/) ([ids defined in earlier proposals](proposals/README.md)) | 0003 is implemented in its first slice, and the specs above are what it became; 0004's Stages 1–4 are implemented, and the specs above say what they became; 0005 (the capability gateway, `hostside-gateway`) is built, and [cap.md](cap.md) says what it became; 0006 (pull requests of one's own) is built in its first two stages, and [cap.md](cap.md) says what they became |
 
 **The decision records**:
 
@@ -89,3 +89,5 @@ Alternatives rejected (and why), and Links, and fits on a page.
 
 The owner owns these documents and makes the calls. Agents draft, review and
 propose. A decision record is `Accepted` only when the owner has agreed to it.
+
+Old names: sandbox-broker is now hostside (`sb-runner` is `hostside-runner`, `sb-cap` is `hostside-gateway`, `SB_*` is `HOSTSIDE_*`). Quotes and command output in older records keep the old names.

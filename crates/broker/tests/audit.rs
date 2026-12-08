@@ -6,7 +6,7 @@
 
 mod common;
 use common::*;
-use sandbox_broker::admin;
+use hostsided::admin;
 use serde_json::{json, Value};
 
 fn sb(name: &str, rest: &str) -> String {
@@ -215,7 +215,7 @@ async fn the_sweep_prunes_rows_past_their_retention() {
     let h = start_with(|c| c + "\n[audit]\nretention_days = 2\n").await;
     assert_eq!(h.app.cfg.audit.retention_days, 2);
     let name = h.create("assistant", json!({})).await;
-    let now = sandbox_broker::now_ms();
+    let now = hostsided::now_ms();
     let day = 86_400_000;
     let db = h.db();
     for (age, tag) in [(3 * day, "old"), (day, "young")] {
@@ -242,10 +242,10 @@ fn a_retention_of_zero_is_refused_and_check_config_says_the_days() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("config.toml");
-    let base = base_config("/run/sb-runner/api.sock", dir.to_str().unwrap(), 1000);
+    let base = base_config("/run/hostside-runner/api.sock", dir.to_str().unwrap(), 1000);
     let run = |text: &str| {
         std::fs::write(&path, text).unwrap();
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_sandbox-broker")).arg("--check-config").arg(&path).output().unwrap();
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_hostsided")).arg("--check-config").arg(&path).output().unwrap();
         (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
     };
     let (code, out, err) = run(&base);
@@ -284,7 +284,7 @@ async fn a_session_s_row_keeps_its_fields_when_its_names_are_too_many_to_keep() 
     assert_eq!(kept["(others)"], json!({"granted": 0, "refused": {"not_allowed": 120 - shown}}));
     // The metric counts every refusal, shown by name or not.
     let m = h.metrics().await;
-    assert_eq!(metric(&m, "sandbox_broker_proxy_refusals_total{agent=\"chatbot-a\",word=\"not_allowed\"}"), Some(120), "{m}");
+    assert_eq!(metric(&m, "hostside_proxy_refusals_total{agent=\"chatbot-a\",word=\"not_allowed\"}"), Some(120), "{m}");
 }
 
 #[tokio::test]
@@ -322,10 +322,10 @@ async fn a_session_s_row_carries_its_usage_and_the_names_its_proxy_saw() {
     );
     // The proxy's refusals, by agent and word, from every session's names.
     let m = h.metrics().await;
-    assert_eq!(metric(&m, "sandbox_broker_proxy_refusals_total{agent=\"chatbot-a\",word=\"not_allowed\"}"), Some(5), "{m}");
-    assert_eq!(metric(&m, "sandbox_broker_proxy_refusals_total{agent=\"chatbot-a\",word=\"policy_changed\"}"), Some(1));
-    assert_eq!(metric(&m, "sandbox_broker_proxy_refusals_total{agent=\"chatbot-a\",word=\"address_rule\"}"), Some(0), "every word from the start");
-    assert_eq!(metric(&m, "sandbox_broker_proxy_refusals_total{agent=\"assistant\",word=\"not_allowed\"}"), Some(0));
+    assert_eq!(metric(&m, "hostside_proxy_refusals_total{agent=\"chatbot-a\",word=\"not_allowed\"}"), Some(5), "{m}");
+    assert_eq!(metric(&m, "hostside_proxy_refusals_total{agent=\"chatbot-a\",word=\"policy_changed\"}"), Some(1));
+    assert_eq!(metric(&m, "hostside_proxy_refusals_total{agent=\"chatbot-a\",word=\"address_rule\"}"), Some(0), "every word from the start");
+    assert_eq!(metric(&m, "hostside_proxy_refusals_total{agent=\"assistant\",word=\"not_allowed\"}"), Some(0));
     assert!(!m.contains("made_up") && !m.contains("example.com") && !m.contains("github.com"), "closed words and agents alone: {m}");
     // Nothing of it over /v1.
     let status = h.call(me, "GET", "/v1/status", None).await;
@@ -370,14 +370,14 @@ async fn commands_are_counted_once_by_how_they_ended() {
     h.until("every command's end recorded", |h| h.sql::<i64>("SELECT COUNT(*) FROM commands WHERE status = 'running'") == 0).await;
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     let m = h.metrics().await;
-    let count = |o: &str| metric(&m, &format!("sandbox_broker_commands_total{{agent=\"{me}\",outcome=\"{o}\"}}"));
+    let count = |o: &str| metric(&m, &format!("hostside_commands_total{{agent=\"{me}\",outcome=\"{o}\"}}"));
     let got: Vec<(&str, Option<i64>)> = ["ok", "nonzero", "signal", "oom", "capped", "lost", "spawn_failed"].iter().map(|o| (*o, count(o))).collect();
     assert_eq!(
         got,
         [("ok", Some(1)), ("nonzero", Some(1)), ("signal", Some(1)), ("oom", Some(1)), ("capped", Some(1)), ("lost", Some(2)), ("spawn_failed", Some(1))],
         "{m}"
     );
-    assert_eq!(metric(&m, "sandbox_broker_commands_total{agent=\"assistant\",outcome=\"ok\"}"), Some(0), "every word from the start");
+    assert_eq!(metric(&m, "hostside_commands_total{agent=\"assistant\",outcome=\"ok\"}"), Some(0), "every word from the start");
     // And each command's row says the same.
     let outcomes: Vec<String> = of_kind(&h, "command").iter().map(|r| r.details["outcome"].as_str().unwrap_or("?").to_string()).collect();
     assert_eq!(outcomes, ["ok", "nonzero", "spawn_failed", "oom", "capped", "signal", "lost", "lost"]);
@@ -387,8 +387,8 @@ async fn commands_are_counted_once_by_how_they_ended() {
 async fn the_create_s_time_to_running_is_a_histogram() {
     let h = start().await;
     let m = h.metrics().await;
-    assert!(m.contains("# TYPE sandbox_broker_create_seconds histogram\n"), "{m}");
-    assert_eq!(metric(&m, "sandbox_broker_create_seconds_count{agent=\"assistant\"}"), Some(0), "every agent's from the start");
+    assert!(m.contains("# TYPE hostside_create_seconds histogram\n"), "{m}");
+    assert_eq!(metric(&m, "hostside_create_seconds_count{agent=\"assistant\"}"), Some(0), "every agent's from the start");
     h.create("assistant", json!({})).await;
     h.fake.lock().unwrap().boot_ms = 1200;
     h.create("assistant", json!({})).await;
@@ -396,7 +396,7 @@ async fn the_create_s_time_to_running_is_a_histogram() {
     h.fake.lock().unwrap().boot_fail = true;
     assert_eq!(h.call("assistant", "POST", "/v1/sandboxes", Some(json!({}))).await.status, 502);
     let m = h.metrics().await;
-    let bucket = |le: &str| metric(&m, &format!("sandbox_broker_create_seconds_bucket{{agent=\"assistant\",le=\"{le}\"}}"));
+    let bucket = |le: &str| metric(&m, &format!("hostside_create_seconds_bucket{{agent=\"assistant\",le=\"{le}\"}}"));
     let got: Vec<Option<i64>> = ["1", "2", "3", "5", "10", "30", "60", "+Inf"].iter().map(|le| bucket(le)).collect();
     // The broker times a create on the real clock, so only what holds on any machine is
     // asserted: the 1.2 s boot is never under a second, each bucket holds the ones below it,
@@ -405,8 +405,8 @@ async fn the_create_s_time_to_running_is_a_histogram() {
     assert!(got[0] <= 1, "a 1.2 s boot is not under a second: {m}");
     assert!(got.windows(2).all(|w| w[0] <= w[1]), "cumulative: {m}");
     assert_eq!(got.last(), Some(&2), "{m}");
-    assert_eq!(metric(&m, "sandbox_broker_create_seconds_count{agent=\"assistant\"}"), Some(2));
-    let sum: f64 = m.lines().find_map(|l| l.strip_prefix("sandbox_broker_create_seconds_sum{agent=\"assistant\"} ")).unwrap().parse().unwrap();
+    assert_eq!(metric(&m, "hostside_create_seconds_count{agent=\"assistant\"}"), Some(2));
+    let sum: f64 = m.lines().find_map(|l| l.strip_prefix("hostside_create_seconds_sum{agent=\"assistant\"} ")).unwrap().parse().unwrap();
     assert!(sum >= 1.2, "{sum}");
 }
 
@@ -420,7 +420,7 @@ async fn the_admin_commands_read_it_beside_the_running_broker() {
     h.call(lib, "POST", &sb(&a, "/commands"), Some(json!({"command": "yes", "detach": true}))).await;
     h.call(assistant, "POST", &sb(&b, "/commands"), Some(json!({"command": "printf", "args": ["\u{1b}]0;pwned\u{7}"]}))).await;
     h.call(lib, "POST", &sb(&a, "/commands"), Some(json!({"command": "echo", "args": [a_secret()]}))).await;
-    let now = sandbox_broker::now_ms();
+    let now = hostsided::now_ms();
     let args = |extra: &[&str]| -> Vec<String> {
         ["--config", h.config.to_str().unwrap()].iter().chain(extra).map(|s| s.to_string()).collect()
     };
@@ -478,17 +478,17 @@ async fn the_admin_commands_read_it_beside_the_running_broker() {
     assert!(ps.contains("runner host1: no list ("), "{ps}");
 
     // The binary, as an admin runs it: read-only, beside the broker that runs.
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_sandbox-broker"))
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_hostsided"))
         .args(["audit", "--config", h.config.to_str().unwrap(), "--kind", "create", "--json"])
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(String::from_utf8_lossy(&out.stdout).lines().count(), 2);
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_sandbox-broker")).args(["ps", "--config", h.config.to_str().unwrap()]).output().unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_hostsided")).args(["ps", "--config", h.config.to_str().unwrap()]).output().unwrap();
     assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(&a), "{}", String::from_utf8_lossy(&out.stderr));
     // The broker goes on writing beside them.
     h.call(lib, "POST", &sb(&a, "/commands"), Some(json!({"command": "true"}))).await;
-    assert_eq!(admin::audit(&args(&["--kind", "command"]), sandbox_broker::now_ms()).unwrap().lines().count(), 1 + 5);
+    assert_eq!(admin::audit(&args(&["--kind", "command"]), hostsided::now_ms()).unwrap().lines().count(), 1 + 5);
 }
 
 #[tokio::test]
@@ -533,7 +533,7 @@ async fn what_an_agent_supplies_is_cut_in_the_row() {
     assert!(d.get("argv_truncated").is_none() && d.get("argv_bytes").is_none() && d.get("cwd_truncated").is_none());
     // The row, whatever else grows, is bounded.
     let row = rows_len(&h);
-    assert!(row < sandbox_broker::audit::DETAILS_MAX as i64, "{row}");
+    assert!(row < hostsided::audit::DETAILS_MAX as i64, "{row}");
     // A file path and a git URL are cut the same way.
     let url = format!("https://github.com/o/{}", "r".repeat(3000));
     let other = h
@@ -596,7 +596,7 @@ async fn a_command_the_agent_refused_or_that_may_have_run_is_recorded_with_its_o
 async fn a_prune_leaves_nothing_of_the_rows_in_the_write_ahead_log() {
     let h = start_with(|c| c + "\n[audit]\nretention_days = 2\n").await;
     let name = h.create("assistant", json!({})).await;
-    let now = sandbox_broker::now_ms();
+    let now = hostsided::now_ms();
     let db = h.db();
     db.execute(
         "INSERT INTO audit (at, agent, sandbox, kind, details) VALUES (?1, 'assistant', ?2, 'stop', ?3)",

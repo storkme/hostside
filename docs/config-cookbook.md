@@ -12,9 +12,9 @@ different user:
 
 | run | as | a pass prints |
 |---|---|---|
-| `sandbox-broker --check-config` | any user that can read the file | `config OK: /etc/sandbox-broker/config.toml: N agent(s), N runner(s)`, then a line per runner, the control socket if any, the agents' sizes and the audit's days |
-| `sb-runner --check-config` | root | `sb-runner: /etc/sandbox-broker/runner.toml is valid`, then a line per thing it found (`listen.uid: sandbox-broker is uid …`, each file, the state filesystem's free bytes, any `warning:`) |
-| `sb-cap --check-config /etc/sb-cap/config.toml` | `sb-cap` (`sudo -u sb-cap …`) | `ok: N capabilities, N upstreams, N host agents` |
+| `hostsided --check-config` | any user that can read the file | `config OK: /etc/hostside/config.toml: N agent(s), N runner(s)`, then a line per runner, the control socket if any, the agents' sizes and the audit's days |
+| `hostside-runner --check-config` | root | `hostside-runner: /etc/hostside/runner.toml is valid`, then a line per thing it found (`listen.uid: hostside is uid …`, each file, the state filesystem's free bytes, any `warning:`) |
+| `hostside-gateway --check-config /etc/hostside-gateway/config.toml` | `hostside-gateway` (`sudo -u hostside-gateway …`) | `ok: N capabilities, N upstreams, N host agents` |
 
 ## 1. One agent that only runs commands
 
@@ -27,14 +27,14 @@ max_vcpus = 2
 
 [agents.assistant]
 budget = "assistant"
-listen = { path = "/run/sandbox-broker/assistant/api.sock", uid = "assistant-watch" }
+listen = { path = "/run/hostside/assistant/api.sock", uid = "assistant-watch" }
 timeout_max_ms = 2700000
 disk_mib_default = 2048
 ```
 
-`/etc/tmpfiles.d/sandbox-broker-clients.conf` (the operator's; docs/install.md):
+`/etc/tmpfiles.d/hostside-clients.conf` (the operator's; docs/install.md):
 ```
-d /run/sandbox-broker/assistant  2750 sandbox-broker assistant-watch -
+d /run/hostside/assistant  2750 hostside assistant-watch -
 ```
 
 **Check it:** the broker's and the runner's checks.
@@ -62,7 +62,7 @@ disk_mib_max = 24576               # the default is 16384
 disks_max_bytes = 113816633344     # (4 x 24576 + 10240) MiB
 ```
 
-`sb-runner.service`: `MemoryMax=` must hold `mem_budget_mib` plus the runner's own; deploy/ leaves the runner 512 MiB, which makes 9152 MiB here (`MemoryMax=9G` is 9216).
+`hostside-runner.service`: `MemoryMax=` must hold `mem_budget_mib` plus the runner's own; deploy/ leaves the runner 512 MiB, which makes 9152 MiB here (`MemoryMax=9G` is 9216).
 
 **Check it:** the broker's and the runner's checks; the runner's says `warning:` when the state filesystem is smaller than `disks_max_bytes` and `state_reserve_bytes` together. **Runnable:** recipe 6 (`scripts/recipes/06_rust_build_in_a_window.py`).
 
@@ -70,13 +70,13 @@ disks_max_bytes = 113816633344     # (4 x 24576 + 10240) MiB
 
 A sandbox clones one repository, pushes branches under `bot/` and opens pull requests from them, with no credential in the guest.
 
-`sb-cap.toml`:
+`hostside-gateway.toml`:
 ```toml
 [upstreams.github]
 kind = "github_app"
 app_id = 123456
 installations = { "example-org" = 98765432 }
-private_key_file = "/etc/sb-cap/keys/github-app.pem"
+private_key_file = "/etc/hostside-gateway/keys/github-app.pem"
 
 [capabilities."git.fetch"]
 kind = "git_fetch"
@@ -104,13 +104,13 @@ github_pull_head_prefix = "bot/"
 github_pull_head_key = "head"
 ```
 
-The App's key goes in `/etc/sb-cap/keys/github-app.pem`, owned by `sb-cap`, mode 0400, in a directory of its own at 0700. deploy/sb-cap.toml also has the reads and writes of one's own pull requests (`github.pr.read`, `github.pr.comment`, `github.pr.close`, …), granted the same way.
+The App's key goes in `/etc/hostside-gateway/keys/github-app.pem`, owned by `hostside-gateway`, mode 0400, in a directory of its own at 0700. deploy/hostside-gateway.toml also has the reads and writes of one's own pull requests (`github.pr.read`, `github.pr.comment`, `github.pr.close`, …), granted the same way.
 
 Each capability above leaves `ceiling` out: every key of it takes its kind's default (docs/cap.md, *Each kind's default ceiling*).
 
 `runner.toml`, the key that turns capabilities on:
 ```toml
-cap_service_uid = "sb-cap"
+cap_service_uid = "hostside-gateway"
 ```
 
 With `cap_service_uid` set, the other four keys (`cap_front`, `cap_uid_base`, `cap_front_sock`, `cap_register_sock`) take their defaults (docs/runner.md, *Config*).
@@ -143,12 +143,12 @@ A create names a set (`"grant_set": "work"`) or a list (`"grants": [...]`); with
 
 A coding CLI runs in a `deny-all` guest; its model calls go through the gateway, which adds the key.
 
-`sb-cap.toml`:
+`hostside-gateway.toml`:
 ```toml
 [upstreams.model]
 kind = "http"
 base = "https://api.anthropic.com"
-auth = { kind = "header_file", header = "x-api-key", file = "/etc/sb-cap/keys/anthropic.key" }
+auth = { kind = "header_file", header = "x-api-key", file = "/etc/hostside-gateway/keys/anthropic.key" }
 timeout_secs = 120
 
 [capabilities."model.messages"]
@@ -161,11 +161,11 @@ allow_query_keys = ["beta"]
 ceiling = { per_day = 2000, per_minute = 30, concurrent = 4, body_max_bytes = 4194304, response_max_bytes = 16777216 }
 ```
 
-deploy/sb-cap.toml also has `model.count_tokens`, and says what the operator takes on: anything in a sandbox holding the grant can spend the key, and the prompts leave for the provider whatever the profile. The key file is an API key (not a subscription login), owned by `sb-cap`, mode 0400.
+deploy/hostside-gateway.toml also has `model.count_tokens`, and says what the operator takes on: anything in a sandbox holding the grant can spend the key, and the prompts leave for the provider whatever the profile. The key file is an API key (not a subscription login), owned by `hostside-gateway`, mode 0400.
 
-The CLI reaches the guest as a bundle: a read-only ext4 image holding the CLI's binary, mounted at `/opt/bundle`. Its build lives in `scripts/kvm_proof.sh` today (`mke2fs -d` over a directory with the binary, then owned by root, mode 0444); nothing else in the repository makes one. `runner.toml` names it, on `state_dir`'s filesystem: `bundles = { claude-bundle = "/var/lib/sb-runner/images/claude-bundle.ext4" }`.
+The CLI reaches the guest as a bundle: a read-only ext4 image holding the CLI's binary, mounted at `/opt/bundle`. Its build lives in `scripts/kvm_proof.sh` today (`mke2fs -d` over a directory with the binary, then owned by root, mode 0444); nothing else in the repository makes one. `runner.toml` names it, on `state_dir`'s filesystem: `bundles = { claude-bundle = "/var/lib/hostside-runner/images/claude-bundle.ext4" }`.
 
-`config.toml` (with the runner's `cap_service_uid = "sb-cap"` from setup 3):
+`config.toml` (with the runner's `cap_service_uid = "hostside-gateway"` from setup 3):
 ```toml
 [agents.chatbot-a]
 # ...
@@ -176,7 +176,7 @@ bundle = "claude-bundle"
 [agents.chatbot-a.grants."model.messages"]
 ```
 
-Grant `model.count_tokens` the same way if the menu has it. The grants have no scope: an `http` upstream's calls name no repository. Per command, the client starts `sb-cap-relay --port 18787` in the guest (the CLI speaks to a URL, not to `$SB_CAP_SOCK`) and runs the CLI with `ANTHROPIC_BASE_URL=http://127.0.0.1:18787/call/model.messages` and a dummy `ANTHROPIC_API_KEY`.
+Grant `model.count_tokens` the same way if the menu has it. The grants have no scope: an `http` upstream's calls name no repository. Per command, the client starts `hostside-gateway-relay --port 18787` in the guest (the CLI speaks to a URL, not to `$HOSTSIDE_CAP_SOCK`) and runs the CLI with `ANTHROPIC_BASE_URL=http://127.0.0.1:18787/call/model.messages` and a dummy `ANTHROPIC_API_KEY`.
 
 **Check it:** all three checks; the runner's reports the bundle's file. **Runnable:** recipe 4.
 
@@ -184,12 +184,12 @@ Grant `model.count_tokens` the same way if the menu has it. The grants have no s
 
 A hosted MCP service is reached with a token only the gateway holds; a tool of the host's own is offered to sandboxes on a Unix socket.
 
-`sb-cap.toml`:
+`hostside-gateway.toml`:
 ```toml
 [upstreams.mcp]
 kind = "http"
 base = "https://mcp.example.com"
-auth = { kind = "bearer_file", file = "/etc/sb-cap/keys/mcp.token" }
+auth = { kind = "bearer_file", file = "/etc/hostside-gateway/keys/mcp.token" }
 timeout_secs = 120
 
 [capabilities."jira.mcp"]
@@ -213,19 +213,19 @@ allow_prefixes = ["/mcp"]
 ceiling = { per_day = 10000, per_minute = 600, concurrent = 4, body_max_bytes = 4194304, response_max_bytes = 8388608 }
 
 [host_callers.chatbot-a]
-listen = { path = "/run/sb-cap/agents/chatbot-a/api.sock", uid = "chatbot" }
+listen = { path = "/run/hostside-gateway/agents/chatbot-a/api.sock", uid = "chatbot" }
 [host_callers.chatbot-a.grants."jira.mcp"]
 ```
 
-An MCP server over streamable HTTP needs `mcp-session-id` and `mcp-protocol-version` in `allow_headers`, and `DELETE` to end a session. A host caller's grants live here, in sb-cap.toml's `[host_callers.<name>]`, with a socket of its own; a guest's live in config.toml. The tool's socket admits the gateway's uid; for a `backend` the grant's `scope` is handed to the tool as it is.
+An MCP server over streamable HTTP needs `mcp-session-id` and `mcp-protocol-version` in `allow_headers`, and `DELETE` to end a session. A host caller's grants live here, in hostside-gateway.toml's `[host_callers.<name>]`, with a socket of its own; a guest's live in config.toml. The tool's socket admits the gateway's uid; for a `backend` the grant's `scope` is handed to the tool as it is.
 
-`/etc/tmpfiles.d/sb-cap-callers.conf` (the operator's; docs/install.md), for the host caller:
+`/etc/tmpfiles.d/hostside-gateway-callers.conf` (the operator's; docs/install.md), for the host caller:
 ```
-d /run/sb-cap/agents            0755 root   root    -
-d /run/sb-cap/agents/chatbot-a  2750 sb-cap chatbot -
+d /run/hostside-gateway/agents            0755 root   root    -
+d /run/hostside-gateway/agents/chatbot-a  2750 hostside-gateway chatbot -
 ```
 
-To give the tool to the agent's sandboxes, add `[agents.chatbot-a.grants."tools.mcp"]` to config.toml (with the runner's `cap_service_uid = "sb-cap"` from setup 3).
+To give the tool to the agent's sandboxes, add `[agents.chatbot-a.grants."tools.mcp"]` to config.toml (with the runner's `cap_service_uid = "hostside-gateway"` from setup 3).
 
 **Check it:** the gateway's check (it judges the host caller's grants against the menu), and the broker's. **Runnable:** recipe 2 (a host agent and a hosted MCP service) and recipe 3 (an agent's own tools in its sandboxes).
 
@@ -241,7 +241,7 @@ cpu_ms_day = 1800000                # 30 min a UTC day
 
 [agents.chatbot-a]
 budget = "shared"
-listen = { path = "/run/sandbox-broker/chatbot-a/api.sock", uid = "chatbot" }
+listen = { path = "/run/hostside/chatbot-a/api.sock", uid = "chatbot" }
 widen = "own-profiles"
 persistent_allowed = true
 max_persistent = 3
@@ -251,9 +251,9 @@ disk_mib_max = 8192
 
 Caps live on the group, shared by every agent that names it; sizes, lifetimes and profiles are each agent's own. Two agents may share a uid (deploy/'s `chatbot-a` and `chatbot-b`): the broker tells them apart by the socket. The runner's `mem_mib_max` and `disk_mib_max` must cover the new maxima (config-map.md).
 
-`/etc/tmpfiles.d/sandbox-broker-clients.conf`:
+`/etc/tmpfiles.d/hostside-clients.conf`:
 ```
-d /run/sandbox-broker/chatbot-a  2750 sandbox-broker chatbot -
+d /run/hostside/chatbot-a  2750 hostside chatbot -
 ```
 
 **Check it:** the broker's check lists each agent's long calls, memory, disk, workspaces and runner.
@@ -265,15 +265,15 @@ The operator lists every sandbox, revokes one's grants, stops one and holds it s
 `config.toml`:
 ```toml
 [control]
-listen = { path = "/run/sandbox-broker/control/api.sock", uid = "root" }
+listen = { path = "/run/hostside/control/api.sock", uid = "root" }
 stop_holds = true
 ```
 
-`/etc/tmpfiles.d/sandbox-broker-clients.conf` (the line deploy/sandbox-broker.tmpfiles.conf shows, commented out):
+`/etc/tmpfiles.d/hostside-clients.conf` (the line deploy/hostside.tmpfiles.conf shows, commented out):
 ```
-d /run/sandbox-broker/control 0750 sandbox-broker root -
+d /run/hostside/control 0750 hostside root -
 ```
 
-The uid is the operator's or a warden account's, never an agent's (the broker refuses an agent's uid unless `share_agent_uid = true` is in `[control]`, for a machine where every listener runs as one uid), and the path is no agent's. With `stop_holds` (the default; `false` turns it off), a stop of a kept sandbox holds it: the agent's resume and delete are refused with `broker_held` until `sandbox-broker control release <sandbox>`, and the sweep does not delete it. `sandbox-broker control ls|revoke <sandbox>|stop <sandbox>|release <sandbox>`, run as that uid, finds the socket in the config (or `--socket PATH`).
+The uid is the operator's or a warden account's, never an agent's (the broker refuses an agent's uid unless `share_agent_uid = true` is in `[control]`, for a machine where every listener runs as one uid), and the path is no agent's. With `stop_holds` (the default; `false` turns it off), a stop of a kept sandbox holds it: the agent's resume and delete are refused with `broker_held` until `hostsided control release <sandbox>`, and the sweep does not delete it. `hostsided control ls|revoke <sandbox>|stop <sandbox>|release <sandbox>`, run as that uid, finds the socket in the config (or `--socket PATH`).
 
-**Check it:** the broker's check prints a `control: /run/sandbox-broker/control/api.sock` line.
+**Check it:** the broker's check prints a `control: /run/hostside/control/api.sock` line.

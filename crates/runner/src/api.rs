@@ -314,11 +314,15 @@ async fn delete_vm(State(rt): State<Shared>, Path(id): Path<String>) -> R {
 /// that reads nothing of what it carries.
 async fn open(State(rt): State<Shared>, Path(id): Path<String>, mut req: Request<Body>) -> R {
     let headers = req.headers();
-    let wants_upgrade = headers.get(header::CONNECTION).and_then(|v| v.to_str().ok()).map(|v| v.to_ascii_lowercase().split(',').any(|t| t.trim() == "upgrade")).unwrap_or(false)
-        && headers.get(header::UPGRADE).and_then(|v| v.to_str().ok()).map(|v| v.eq_ignore_ascii_case("sb-agent")).unwrap_or(false);
-    if !wants_upgrade {
-        return Err(ApiError::bad_request("open needs `Connection: upgrade` and `Upgrade: sb-agent`"));
-    }
+    // compat(HS-36): `sb-agent` is the old name of `hostside-agent`; the broker still sends the old one
+    // (it may be an older build), so both are taken and the one sent is answered. Drop the old with the compat release.
+    let token = headers.get(header::UPGRADE).and_then(|v| v.to_str().ok()).and_then(|v| {
+        ["hostside-agent", "sb-agent"].into_iter().find(|t| v.eq_ignore_ascii_case(t))
+    });
+    let wants_upgrade = headers.get(header::CONNECTION).and_then(|v| v.to_str().ok()).map(|v| v.to_ascii_lowercase().split(',').any(|t| t.trim() == "upgrade")).unwrap_or(false);
+    let (true, Some(token)) = (wants_upgrade, token) else {
+        return Err(ApiError::bad_request("open needs `Connection: upgrade` and `Upgrade: hostside-agent` (`sb-agent` is accepted until the next release)"));
+    };
     let stream = rt.open(&id).await?;
     let on_upgrade = hyper::upgrade::on(&mut req);
     drop(req.into_parts().1); // an upgrade waits for the request's body to be done: dropped, hyper drains it
@@ -336,7 +340,7 @@ async fn open(State(rt): State<Shared>, Path(id): Path<String>, mut req: Request
     let mut response = Response::new(Body::empty());
     *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
     response.headers_mut().insert(header::CONNECTION, header::HeaderValue::from_static("upgrade"));
-    response.headers_mut().insert(header::UPGRADE, header::HeaderValue::from_static("sb-agent"));
+    response.headers_mut().insert(header::UPGRADE, header::HeaderValue::from_static(token));
     Ok(response)
 }
 
@@ -460,7 +464,7 @@ impl axum::serve::Listener for CheckedListener {
 /// Binds the API socket: its parent directory made, a stale socket removed (unless a live
 /// runner answers there), the file the broker's, mode 0600. The file is 0600 from the bind
 /// (root's until the chown): no other uid can connect at any instant, before the listener's own
-/// `SO_PEERCRED` check, as sb-proxy binds its own.
+/// `SO_PEERCRED` check, as hostside-proxy binds its own.
 pub async fn bind(cfg: &Config) -> std::io::Result<CheckedListener> {
     let path = cfg.listen.path.as_path();
     let uid = crate::linux::resolve_uid(&cfg.listen.uid)?;

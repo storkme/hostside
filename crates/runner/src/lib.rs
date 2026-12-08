@@ -1,4 +1,4 @@
-//! sb-runner: the runner of sandbox-broker (docs/runner.md, *The runner*).
+//! hostside-runner: the runner of hostsided (docs/runner.md, *The runner*).
 //! A root service that starts Firecracker guests through the jailer, owns
 //! their workspace disks, enforces their deadlines, starts one proxy
 //! process per guest (it links nothing of the proxy, nor any parser of a
@@ -15,6 +15,7 @@
 //! slots, deadlines, the end), [`error`] and [`api`] (the HTTP surface).
 
 pub mod agent;
+pub mod compat_hs36;
 pub mod api;
 pub mod cap;
 pub mod cgroup;

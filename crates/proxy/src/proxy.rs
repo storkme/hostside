@@ -43,7 +43,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{timeout_at, Instant};
 
-use sb_addr::{self as address, AddressReason, Prefix};
+use hostside_addr::{self as address, AddressReason, Prefix};
 use crate::refusal::{Refusal, REFUSAL_WORDS};
 use crate::socks::Step;
 use crate::tunnel;

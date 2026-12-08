@@ -1,4 +1,4 @@
-//! `sb-fake-proxy`: the fake proxy the runner's tests and proof start where
+//! `hostside-fake-proxy`: the fake proxy the runner's tests and proof start where
 //! the real one is not built yet. It speaks the control protocol of
 //! docs/runner.md (*The proxy's process*) on stdin and stdout, holds fd 3
 //! and grants nothing: every connection Firecracker brings is counted and

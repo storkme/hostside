@@ -1,8 +1,8 @@
 # The build context is image/, and the Dockerfile needs four files from it:
-# the agent, git-remote-cap, sb-cap-relay and hostside-pty binaries, which build.sh
+# the agent, git-remote-cap, hostside-gateway-relay and hostside-pty binaries, which build.sh
 # puts here before building. Everything else (this file, the README, build.sh, out/) stays out.
 *
-!sb-agent
+!hostside-agent
 !git-remote-cap
-!sb-cap-relay
+!hostside-gateway-relay
 !hostside-pty

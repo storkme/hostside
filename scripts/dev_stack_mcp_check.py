@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A check of the held-open local stack's two MCP paths (SB_HOLD=1 scripts/kvm_proof.sh;
+"""A check of the held-open local stack's two MCP paths (HOSTSIDE_HOLD=1 scripts/kvm_proof.sh;
 docs/cap.md, *A local stack to develop a consumer against*), made from the host, with
 scripts/mock_mcp.py as the MCP server on both. The existing check, scripts/dev_stack_check.py,
 is another matter and is not run or changed by this one.
@@ -9,7 +9,7 @@ to every request, Accept needing both types, a session id needed but not judged,
 WWW-Authenticate, GET a held-open stream, a 40 KB tools/list) and as a small server of one's own
 on the guest leg (JSON with a Content-Length, GET a 405).
 
-HOST LEG, over $SB_HOLD_DIR/dev/cap.sock, the gateway's socket for the caller on the host, which
+HOST LEG, over $HOSTSIDE_HOLD_DIR/dev/cap.sock, the gateway's socket for the caller on the host, which
 holds no token of the upstream's: `GET /_grants` lists `jira.mcp`; `initialize` (the session's id
 comes back in `Mcp-Session-Id`), `notifications/initialized`, `tools/list`, `tools/call` of echo
 and of slow_echo, which arrives as an event stream in more than one chunk; the id goes out on
@@ -20,19 +20,19 @@ path and a header the route does not take are refused with the gateway's word. T
 own log is read through the stand-in's `mock_log` tool, the one thing a process with no way in
 but the gateway has.
 
-THE HOST AGENT'S PULL REQUEST (a stack started with SB_HOLD_HOST_PR=1; run with the host leg, and only where
+THE HOST AGENT'S PULL REQUEST (a stack started with HOSTSIDE_HOLD_HOST_PR=1; run with the host leg, and only where
 `GET /_grants` over cap.sock lists `github.pr`: on any other stack nothing is run and nothing is said): the host
 agent holds `jira.mcp` and `github.pr` and no other capability; over cap.sock,
 `POST /call/github.pr/repos/test-org/test-repo/pulls` with a head under the grant's prefix opens a pull request
 (201), and one with a head outside it is refused (403, `scope`). Only on the stack's stand-in code host: where
-the gateway says GitHub itself (SB_HOLD_GH_*), or with --no-code-host, it is skipped with a line, and where the
+the gateway says GitHub itself (HOSTSIDE_HOLD_GH_*), or with --no-code-host, it is skipped with a line, and where the
 gateway does not say which, that is a failed step and no call is made. The pull request it opens on the stand-in
 stays open: the host agent holds nothing that closes one.
 
-GUEST LEG: this script starts scripts/mock_mcp.py on $SB_HOLD_DIR/dev/tool.sock as the invoking
+GUEST LEG: this script starts scripts/mock_mcp.py on $HOSTSIDE_HOLD_DIR/dev/tool.sock as the invoking
 user, makes a sandbox with the grant set `tools`, and from inside the guest calls
-`$SB_CAP_SOCK` path /call/tools.mcp/mcp (initialize, tools/list, whoami, whose answer must say
-the caller is `vm`, of agent `dev` and this sandbox) and then the same through `sb-cap-relay`
+`$HOSTSIDE_CAP_SOCK` path /call/tools.mcp/mcp (initialize, tools/list, whoami, whose answer must say
+the caller is `vm`, of agent `dev` and this sandbox) and then the same through `hostside-gateway-relay`
 on a port of the guest's own. First, with nothing listening on tool.sock, a call is
 `upstream_error`. A sandbox made without the grant is refused (`not_granted`); a path outside
 /mcp, and a method the capability does not list, are refused. At the end the sandbox is deleted,
@@ -41,7 +41,7 @@ the stand-in stopped and tool.sock gone.
 One line per step, `ok` or `FAIL`. Exits 0 if every step was as expected, 1 if not, 2 if the
 stack is not there. Python standard library and curl (in the guest) only.
 
-With --real-upstream (the stack's host leg points at a service by SB_HOLD_MCP_BASE) the host leg
+With --real-upstream (the stack's host leg points at a service by HOSTSIDE_HOLD_MCP_BASE) the host leg
 is only what any streamable-HTTP MCP server must satisfy and what the gateway decides: grants,
 initialize with a session header, notifications/initialized, a tool list that is not empty (its
 count is all that is printed), DELETE, GET refused and not counted, a path, a Capability-* header
@@ -51,7 +51,7 @@ also clones from the code host, that is done only on the stack's stand-in code h
 and never with --no-code-host.
 
 Usage:
-  python3 -I scripts/dev_stack_mcp_check.py --dir "$SB_HOLD_DIR" [--gateway-uid 930000]
+  python3 -I scripts/dev_stack_mcp_check.py --dir "$HOSTSIDE_HOLD_DIR" [--gateway-uid 930000]
                                             [--real-upstream] [--no-code-host] [--no-host-leg] [--no-guest-leg]
 """
 import argparse
@@ -403,7 +403,7 @@ class McpCheck(dsc.Check):
             except (OSError, ValueError, IndexError) as e:
                 self.say(False, f"host (real upstream): {step}", type(e).__name__)
 
-    # ---- the host agent's pull request (SB_HOLD_HOST_PR=1) ---------------------------------
+    # ---- the host agent's pull request (HOSTSIDE_HOLD_HOST_PR=1) ---------------------------------
 
     def host_pr(self):
         """Only where the gateway says the host agent holds github.pr (GET /_grants over cap.sock), and only on the
@@ -419,12 +419,12 @@ class McpCheck(dsc.Check):
             return self.say(False, "host pr: GET /_grants over cap.sock", f"{type(e).__name__}: {e}")
         held = caps.get("github.pr")
         if held is None:
-            return None  # the stack was started without SB_HOLD_HOST_PR: nothing to run
+            return None  # the stack was started without HOSTSIDE_HOLD_HOST_PR: nothing to run
         if not isinstance(held, dict):
             return self.say(False, "host pr: /_grants lists github.pr as an object", type(held).__name__)
         prefix = held.get("github_pull_head_prefix")
         scope = held.get("scope")
-        self.want("host pr: the host agent holds jira.mcp and github.pr and no other capability (SB_HOLD_HOST_PR=1)",
+        self.want("host pr: the host agent holds jira.mcp and github.pr and no other capability (HOSTSIDE_HOLD_HOST_PR=1)",
                   sorted(caps) == ["github.pr", "jira.mcp"], json.dumps(sorted(caps)))
         ok = self.want("host pr: github.pr is a route for POST alone, its scope repos and a branch_prefix, which is the head prefix shown",
                        held.get("kind") == "http_route" and held.get("methods") == ["POST"] and isinstance(scope, dict)
@@ -435,7 +435,7 @@ class McpCheck(dsc.Check):
         if self.no_code_host:
             return self.say(True, "host pr: the pull request is not tried", "--no-code-host: no call is made to the code host")
         if d.endswith(self.REAL_CODE_HOST):
-            print("SKIP  host pr: the gateway says the code host is GitHub itself (SB_HOLD_GH_*): a pull request there "
+            print("SKIP  host pr: the gateway says the code host is GitHub itself (HOSTSIDE_HOLD_GH_*): a pull request there "
                   "would be a real one; no call was made", flush=True)
             return None
         if not d.endswith(self.STAND_IN):
@@ -472,7 +472,7 @@ class McpCheck(dsc.Check):
     def guest_call(self, step, extra, body, via="sock"):
         """A call from the guest. Returns (HTTP status, headers {lowercase: value}, body text)."""
         url = "http://localhost/call/" + extra if via == "sock" else f"http://127.0.0.1:{RELAY_PORT}/call/" + extra
-        unix = '--unix-socket "$SB_CAP_SOCK" ' if via == "sock" else ""
+        unix = '--unix-socket "$HOSTSIDE_CAP_SOCK" ' if via == "sock" else ""
         script = ""
         if body is not None:
             script += "cat > /tmp/in.json <<'JSON'\n" + body.decode() + "\nJSON\n"
@@ -548,10 +548,10 @@ class McpCheck(dsc.Check):
             return
         name = self.name
         try:
-            code, so, se, st = self.run("pkill -x sb-cap-relay; sleep 0.3; pgrep -x sb-cap-relay >/dev/null && exit 1; exit 0", 20000)
-            self.say(st == 200 and code == 0, "cleanup: the guest's sb-cap-relay is stopped", f"HTTP {st}, exit {code}")
+            code, so, se, st = self.run("pkill -x hostside-gateway-relay; sleep 0.3; pgrep -x hostside-gateway-relay >/dev/null && exit 1; exit 0", 20000)
+            self.say(st == 200 and code == 0, "cleanup: the guest's hostside-gateway-relay is stopped", f"HTTP {st}, exit {code}")
         except Exception as e:  # noqa: BLE001 - the delete below runs whatever this did
-            self.say(False, "cleanup: the guest's sb-cap-relay is stopped", type(e).__name__)
+            self.say(False, "cleanup: the guest's hostside-gateway-relay is stopped", type(e).__name__)
         # The name is cleared only when the DELETE has returned (or failed as a call, which is said and not retried):
         # a signal that lands inside it leaves the name, and the outer finally's drop() tries once more.
         try:
@@ -581,7 +581,7 @@ class McpCheck(dsc.Check):
         sets = doc.get("grant_sets", {}) if isinstance(doc, dict) else {}
         self.mode = "tools.mcp" in sets.get("read", [])
         self.say(sets.get("tools") == ["tools.mcp"] and ("tools.mcp" in sets.get("work", [])) == self.mode,
-                 "status: tools = tools.mcp; read and work hold it both or neither (SB_HOLD_TOOLS_IN_SETS=1: both)"
+                 "status: tools = tools.mcp; read and work hold it both or neither (HOSTSIDE_HOLD_TOOLS_IN_SETS=1: both)"
                  + f", here: {'both' if self.mode else 'neither'}", json.dumps(sets.get("tools")))
         if not ok or sets.get("tools") != ["tools.mcp"]:
             return
@@ -612,7 +612,7 @@ class McpCheck(dsc.Check):
                 self.mixed("an explicit list: the read set's names and tools.mcp", {"grants": self.read_names + ["tools.mcp"]},
                            sorted(self.read_names + ["tools.mcp"]))
                 if self.mode:
-                    self.mixed("grant_set work (SB_HOLD_TOOLS_IN_SETS=1: it holds tools.mcp)", {"grant_set": "work"}, None)
+                    self.mixed("grant_set work (HOSTSIDE_HOLD_TOOLS_IN_SETS=1: it holds tools.mcp)", {"grant_set": "work"}, None)
                 if self.has_agent:
                     self.think_leg()
                     self.cli_leg()
@@ -638,7 +638,7 @@ class McpCheck(dsc.Check):
             if self.no_code_host:
                 self.say(True, f"{label}: the git clone is skipped", "--no-code-host: no call is made to the code host")
             elif kind == "real":
-                self.say(True, f"{label}: the git clone is skipped", "the gateway says the code host is GitHub itself (SB_HOLD_GH_*): no call is made to it")
+                self.say(True, f"{label}: the git clone is skipped", "the gateway says the code host is GitHub itself (HOSTSIDE_HOLD_GH_*): no call is made to it")
             elif kind is None:
                 self.say(False, f"{label}: which code host this is", "the gateway did not say (GET /_grants failed, git.fetch is not granted, or its description is neither of the two): the clone was not run")
             else:
@@ -648,7 +648,7 @@ class McpCheck(dsc.Check):
             self.drop()
 
     def think_leg(self):
-        """grant_set think (SB_CLAUDE_BIN): git.fetch and the reads, tools.mcp and the model grants, and no
+        """grant_set think (HOSTSIDE_CLAUDE_BIN): git.fetch and the reads, tools.mcp and the model grants, and no
         write: a github.pr call is refused (not_granted), a git push fails, and tools.mcp answers. The push is
         tried only where the gateway says the code host is the stand-in (it is refused anyway)."""
         want = sorted(self.read_names + ["tools.mcp", "model.count_tokens", "model.messages"])
@@ -691,12 +691,12 @@ class McpCheck(dsc.Check):
             self.drop()
 
     MODEL_STAND_IN = "Model: the stack's stand-in."
-    MODEL_REAL = "Model: a service (SB_HOLD_MODEL_BASE)."
+    MODEL_REAL = "Model: a service (HOSTSIDE_HOLD_MODEL_BASE)."
 
     def cli_leg(self):
         """Anthropic's own CLI in a guest, as an MCP client of the host's server (tools.mcp, through the relay) and
         of the model stand-in (model.messages), which scripts a tool_use for whoami and then echoes the tool_result.
-        Skipped (a line saying so) when the gateway says the model is a real service (SB_HOLD_MODEL_*): it would
+        Skipped (a line saying so) when the gateway says the model is a real service (HOSTSIDE_HOLD_MODEL_*): it would
         assert an echo that is not there and spend money. When the gateway does not say, a failed step, and no CLI."""
         base = f"http://127.0.0.1:{RELAY_PORT}"
         ok, sb = self.api("cli: create a sandbox with grant_set agent (the CLI's bundle)", "POST", "/v1/sandboxes", 201,
@@ -707,12 +707,12 @@ class McpCheck(dsc.Check):
         n = self.name
         try:
             # The leg asserts the scripted stand-in's echo, and would spend money on a real model API
-            # (SB_HOLD_MODEL_*): which the model is, is asked of the gateway itself (the menu's description of
+            # (HOSTSIDE_HOLD_MODEL_*): which the model is, is asked of the gateway itself (the menu's description of
             # model.messages, GET /_grants from the guest). Skipped only when the gateway says the real service;
             # when it does not say, that is a failed step, and the CLI is not run either.
             kind = self.which("model.messages", self.MODEL_STAND_IN, self.MODEL_REAL)
             if kind == "real":
-                print("SKIP  cli: the gateway says the model is a real service (SB_HOLD_MODEL_*): "
+                print("SKIP  cli: the gateway says the model is a real service (HOSTSIDE_HOLD_MODEL_*): "
                       "this leg asserts the scripted stand-in's echo and would spend money; it was not run", flush=True)
                 return
             if kind is None:
@@ -725,7 +725,7 @@ class McpCheck(dsc.Check):
             if not ok:
                 return
             ok, so, se = self.cmd("cli: the relay is up",
-                                  f"cd {cwd}; setsid sb-cap-relay --port {RELAY_PORT} > relay.log 2>&1 < /dev/null &\n"
+                                  f"cd {cwd}; setsid hostside-gateway-relay --port {RELAY_PORT} > relay.log 2>&1 < /dev/null &\n"
                                   f"for i in $(seq 1 50); do (exec 3<>/dev/tcp/127.0.0.1/{RELAY_PORT}) 2>/dev/null && exit 0; sleep 0.1; done; cat {cwd}/relay.log; exit 1")
             if not ok:
                 return
@@ -777,10 +777,10 @@ class McpCheck(dsc.Check):
         if not self.start_tool():
             return False
         init = rpc("initialize", 1, {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "check", "version": "0"}})
-        for via, label in (("sock", "$SB_CAP_SOCK"), ("relay", "sb-cap-relay")):
+        for via, label in (("sock", "$HOSTSIDE_CAP_SOCK"), ("relay", "hostside-gateway-relay")):
             if via == "relay":
-                ok, so, se = self.cmd("guest: start sb-cap-relay --port %d" % RELAY_PORT,
-                                      f"setsid sb-cap-relay --port {RELAY_PORT} > /tmp/relay.log 2>&1 < /dev/null & "
+                ok, so, se = self.cmd("guest: start hostside-gateway-relay --port %d" % RELAY_PORT,
+                                      f"setsid hostside-gateway-relay --port {RELAY_PORT} > /tmp/relay.log 2>&1 < /dev/null & "
                                       f"for i in $(seq 1 50); do (exec 3<>/dev/tcp/127.0.0.1/{RELAY_PORT}) 2>/dev/null && exit 0; sleep 0.1; done; cat /tmp/relay.log; exit 1")
                 if not ok:
                     return False
@@ -833,7 +833,8 @@ class McpCheck(dsc.Check):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--dir", default=os.environ.get("SB_HOLD_DIR", ""), help="the stack's SB_HOLD_DIR")
+    # compat(HS-36): SB_HOLD_DIR is the old name of HOSTSIDE_HOLD_DIR; read second
+    ap.add_argument("--dir", default=(os.environ.get("HOSTSIDE_HOLD_DIR") or os.environ.get("SB_HOLD_DIR", "")), help="the stack's HOSTSIDE_HOLD_DIR")
     ap.add_argument("--gateway-uid", type=int, default=930000, help="the gateway's uid, as the stack's block says (930000)")
     ap.add_argument("--real-upstream", action="store_true", help="the host leg's upstream is a service, not the stand-in: run only what any MCP server must satisfy and what the gateway decides, no tools/call, no body printed")
     ap.add_argument("--no-code-host", action="store_true", help="make no call to the code host (the guests' git clone is skipped); automatic when the stack's code host is not the stand-in")
@@ -842,7 +843,7 @@ def main():
     a = ap.parse_args()
     api = os.path.join(a.dir, "dev", "api.sock")
     if not a.dir or not os.path.exists(api):
-        print(f"{api} is not there: is the stack up (SB_HOLD=1 scripts/kvm_proof.sh)?", file=sys.stderr)
+        print(f"{api} is not there: is the stack up (HOSTSIDE_HOLD=1 scripts/kvm_proof.sh)?", file=sys.stderr)
         return 2
     # A SIGTERM ends the run as an exit does, so that the finally blocks run: the stand-in server stops, tool.sock
     # goes, and the sandboxes are deleted (SIGINT already does as much).
@@ -873,8 +874,8 @@ def main():
             desc = ""
             print(f"GET /_grants over cap.sock did not answer as expected ({type(e).__name__})", file=sys.stderr)
         if not desc.endswith("Upstream: the stack's stand-in."):
-            if desc.endswith("Upstream: a service (SB_HOLD_MCP_BASE)."):
-                print("the gateway says jira.mcp's upstream is a real service (SB_HOLD_MCP_BASE): "
+            if desc.endswith("Upstream: a service (HOSTSIDE_HOLD_MCP_BASE)."):
+                print("the gateway says jira.mcp's upstream is a real service (HOSTSIDE_HOLD_MCP_BASE): "
                       "run with --real-upstream (the neutral checks) or --no-host-leg; the stand-in's checks would make calls a service may not like", file=sys.stderr)
                 return 2
             print("FAIL: the gateway does not say which upstream jira.mcp has (GET /_grants failed, jira.mcp is not granted, "
@@ -886,7 +887,7 @@ def main():
         elif not a.no_host_leg:
             c.host_leg()
         if not a.no_host_leg:
-            c.host_pr()  # only where the host agent holds github.pr (SB_HOLD_HOST_PR=1), and only on the stand-in code host
+            c.host_pr()  # only where the host agent holds github.pr (HOSTSIDE_HOLD_HOST_PR=1), and only on the stand-in code host
         if not a.no_guest_leg:
             c.guest_leg()
     finally:

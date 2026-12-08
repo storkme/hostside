@@ -221,7 +221,7 @@ impl Store {
         let (tx, rx) = mpsc::sync_channel::<Cmd>(QUEUE);
         let (lost_queue, lost_write, lost_units) = (Lost::new(ROWS_LOST, "queue_full"), Lost::new(ROWS_LOST, "write_failed"), Lost::new(UNIT_LOST, "store_failed"));
         let (write, units) = (Arc::clone(&lost_write), Arc::clone(&lost_units));
-        std::thread::Builder::new().name("sb-cap-store".into()).spawn(move || run(conn, rx, &write, &units))?;
+        std::thread::Builder::new().name("hostside-gateway-store".into()).spawn(move || run(conn, rx, &write, &units))?;
         let store = Store { tx, retention_days, refusals: Default::default(), lost_queue, lost_write, lost_units };
         store.prune();
         Ok(store)
@@ -426,7 +426,7 @@ fn end_word(s: &str) -> &'static str {
     ["ok", "refused", "revoked", "timeout", "too_large"].into_iter().find(|w| *w == s).unwrap_or("error")
 }
 
-/// What `sb-cap audit` asks for.
+/// What `hostside-gateway audit` asks for.
 #[derive(Debug, Default)]
 pub struct Query {
     pub agent: Option<String>,

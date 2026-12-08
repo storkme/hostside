@@ -1,4 +1,4 @@
-//! hostside: a command-line client for the sandbox broker's `/v1` API
+//! hostside: a command-line client for hostsided's `/v1` API
 //! (SPEC.md), on the caller's own Unix socket. docs/cli.md says how to use it.
 
 mod api;
@@ -34,11 +34,32 @@ fn socket(g: &Global) -> Result<PathBuf, String> {
         return Ok(PathBuf::from(s));
     }
     let user = std::env::var("USER").ok().filter(|u| !u.is_empty()).or_else(login_name);
-    let guess = user.map(|u| PathBuf::from(format!("/run/sandbox-broker/{u}/api.sock")));
-    match guess {
-        Some(p) if p.exists() => Ok(p),
-        Some(p) => Err(format!("no broker socket: pass --sock PATH or set HOSTSIDE_SOCK ({} is not there)", p.display())),
-        None => Err("no broker socket: pass --sock PATH or set HOSTSIDE_SOCK".into()),
+    match pick_socket(user.as_deref(), |p| p.exists()) {
+        Ok((p, warn)) => {
+            if let Some(w) = warn {
+                eprintln!("hostside: warning: {w}");
+            }
+            Ok(p)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// The conventional socket of `user`: `/run/hostside/<user>/api.sock` if it is there, else (compat(HS-36),
+/// remove with the compat release) the old `/run/sandbox-broker/<user>/api.sock` with a warning to print.
+fn pick_socket(user: Option<&str>, exists: impl Fn(&std::path::Path) -> bool) -> Result<(PathBuf, Option<String>), String> {
+    let Some(u) = user else {
+        return Err("no broker socket: pass --sock PATH or set HOSTSIDE_SOCK".into());
+    };
+    let new = PathBuf::from(format!("/run/hostside/{u}/api.sock"));
+    let old = PathBuf::from(format!("/run/sandbox-broker/{u}/api.sock"));
+    if exists(&new) {
+        Ok((new, None))
+    } else if exists(&old) {
+        let w = format!("using the old socket path {}; the broker listens at {} now, and the old path works until the next release", old.display(), new.display());
+        Ok((old, Some(w)))
+    } else {
+        Err(format!("no broker socket: pass --sock PATH or set HOSTSIDE_SOCK ({} is not there, nor is {})", new.display(), old.display()))
     }
 }
 
@@ -663,5 +684,19 @@ mod tests {
         assert!(streams(&one(&["run", "b", "ls"])));
         assert!(!streams(&one(&["run", "b", "--detach", "ls"])));
         assert!(!streams(&one(&["ls"])));
+    }
+
+    #[test]
+    fn the_conventional_socket_new_first_then_the_old_with_a_warning() {
+        use std::path::Path;
+        let both = |p: &Path| p.starts_with("/run/hostside") || p.starts_with("/run/sandbox-broker");
+        assert_eq!(pick_socket(Some("al"), both), Ok((PathBuf::from("/run/hostside/al/api.sock"), None)));
+        let old_only = |p: &Path| p.starts_with("/run/sandbox-broker");
+        let (p, w) = pick_socket(Some("al"), old_only).unwrap();
+        assert_eq!(p, PathBuf::from("/run/sandbox-broker/al/api.sock"));
+        assert!(w.unwrap().contains("old socket path"));
+        let e = pick_socket(Some("al"), |_| false).unwrap_err();
+        assert!(e.contains("/run/hostside/al/api.sock") && e.contains("/run/sandbox-broker/al/api.sock"), "{e}");
+        assert!(pick_socket(None, |_| true).is_err());
     }
 }

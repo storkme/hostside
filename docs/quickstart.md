@@ -15,12 +15,12 @@ page to the files.*
 This page is the config and nothing else. Building the programs, the
 kernel and the image, and installing them, is [install.md](install.md)'s:
 `scripts/install.sh` puts the units and the tmpfiles lines of the programs'
-own directories (`/run/sandbox-broker`, `/run/sb-cap`) in place, makes the
-users `sandbox-broker` and `sb-cap`, and installs the client, `hostside`,
+own directories (`/run/hostside`, `/run/hostside-gateway`) in place, makes the
+users `hostside` and `hostside-gateway`, and installs the client, `hostside`,
 at `/usr/local/bin/hostside` (its manual is [cli.md](cli.md)). The client
 users, and the tmpfiles
-lines of the clients' socket directories (`/etc/tmpfiles.d/sandbox-broker-clients.conf`,
-and `/etc/tmpfiles.d/sb-cap-callers.conf` for a host caller of the gateway),
+lines of the clients' socket directories (`/etc/tmpfiles.d/hostside-clients.conf`,
+and `/etc/tmpfiles.d/hostside-gateway-callers.conf` for a host caller of the gateway),
 are yours to make.
 [config-cookbook.md](config-cookbook.md) has more setups, as additions to
 deploy/'s fuller files, and [config-map.md](config-map.md) says which values
@@ -34,19 +34,19 @@ talks to, and the runner, which boots the microVMs.
 
 `examples/01-run-commands/config.toml`:
 ```toml
-db_path = "/var/lib/sandbox-broker/broker.db"
+db_path = "/var/lib/hostside/broker.db"
 
 [runners.main]
-socket = "/run/sb-runner/api.sock"
+socket = "/run/hostside-runner/api.sock"
 
 [budgets.default]
 
 [agents.assistant]
 budget = "default"
-listen = { path = "/run/sandbox-broker/assistant/api.sock", uid = "assistant" }
+listen = { path = "/run/hostside/assistant/api.sock", uid = "assistant" }
 ```
 
-- `db_path`: the broker's database, in the directory systemd gives the service (`StateDirectory=sandbox-broker`, so `/var/lib/sandbox-broker`).
+- `db_path`: the broker's database, in the directory systemd gives the service (`StateDirectory=hostside`, so `/var/lib/hostside`).
 - `[runners.main] socket`: where the runner listens. The same path as the runner's `listen.path`.
 - `[budgets.default]`: a budget. Empty, it sets no cap; every agent must name one.
 - `[agents.assistant]`: one client. `listen` is its own socket, and `uid` the only user that may connect to it: the socket is the client's identity, and there is no token.
@@ -55,20 +55,20 @@ The keys the file leaves out have defaults: a session may run 30 minutes in
 all, extends included, and one extend adds at most 10 (`timeout_max_ms`,
 `extend_max_ms`).
 
-`sandbox-broker --check-config /etc/sandbox-broker/config.toml` prints the most this agent may ask:
+`hostsided --check-config /etc/hostside/config.toml` prints the most this agent may ask:
 `agents: assistant 24 (1024 MiB mem, 4096 MiB disk, 8 workspaces, runner main); 24 long calls in all`.
 A sandbox is 512 MiB of memory and a 2048 MiB disk unless the create asks
 otherwise, and its network is `deny-all`: no hostname at all.
 
 `examples/01-run-commands/runner.toml`:
 ```toml
-listen = { path = "/run/sb-runner/api.sock", uid = "sandbox-broker" }
-state_dir = "/var/lib/sb-runner"
-jailer = "/opt/sb-runner/jailer"
-firecracker = "/opt/sb-runner/firecracker"
-proxy = "/opt/sb-runner/sb-proxy"
-kernel = "/var/lib/sb-runner/images/vmlinux-6.18.62"
-image = "/var/lib/sb-runner/images/sandbox-base.ext4"
+listen = { path = "/run/hostside-runner/api.sock", uid = "hostside" }
+state_dir = "/var/lib/hostside-runner"
+jailer = "/opt/hostside-runner/jailer"
+firecracker = "/opt/hostside-runner/firecracker"
+proxy = "/opt/hostside-runner/hostside-proxy"
+kernel = "/var/lib/hostside-runner/images/vmlinux-6.18.62"
+image = "/var/lib/hostside-runner/images/sandbox-base.ext4"
 vm_uid_base = 900000
 proxy_uid_base = 910000
 slots = 4
@@ -85,23 +85,23 @@ Memory binds before `slots` here. The runner's default budget is
 the default 512 MiB fit (3520), a sixth does not. `[limits] mem_budget_mib`
 raises it.
 
-`examples/01-run-commands/sandbox-broker-clients.conf`:
+`examples/01-run-commands/hostside-clients.conf`:
 ```text
-d /run/sandbox-broker/assistant  2750 sandbox-broker assistant -
+d /run/hostside/assistant  2750 hostside assistant -
 ```
 
 The client's socket directory, one line per agent, which goes in
-`/etc/tmpfiles.d/sandbox-broker-clients.conf`: the install wrote that file
+`/etc/tmpfiles.d/hostside-clients.conf`: the install wrote that file
 as a commented template and never replaces it, and `assistant` is a user
-you make. (`/run/sandbox-broker` itself is the program's line, in the
-`/etc/tmpfiles.d/sandbox-broker.conf` the install put in place.) The
+you make. (`/run/hostside` itself is the program's line, in the
+`/etc/tmpfiles.d/hostside.conf` the install put in place.) The
 broker makes the socket 0660, and the leading 2 (setgid) gives it the
 directory's group, the client's: without it the socket would be the
 broker's group and the client could not connect.
 
 The client's steps. Its own tooling runs as `assistant`, the user its
 `uid` names: the socket is that user's, and hostside defaults to
-`/run/sandbox-broker/$USER/api.sock`, so the client passes no options.
+`/run/hostside/$USER/api.sock`, so the client passes no options.
 Here `sudo -u assistant` stands in for that tooling:
 
 ```sh
@@ -150,22 +150,22 @@ sudo -u assistant hostside profile "$box" deps-npm
 
 The sandbox clones one repository, pushes branches under `bot/` and opens
 pull requests from them. The credential is a GitHub App's key, held by a
-third program, the capability gateway (`sb-cap`); the guest holds nothing.
+third program, the capability gateway (`hostside-gateway`); the guest holds nothing.
 
-`examples/03-open-a-pull-request/sb-cap.toml`:
+`examples/03-open-a-pull-request/hostside-gateway.toml`:
 ```toml
-db_path = "/var/lib/sb-cap/audit.db"
+db_path = "/var/lib/hostside-gateway/audit.db"
 
 [listen]
-front_sock = "/run/sb-cap/front.sock"
-register_sock = "/run/sb-cap/register.sock"
+front_sock = "/run/hostside-gateway/front.sock"
+register_sock = "/run/hostside-gateway/register.sock"
 runner_uid = "root"
 
 [upstreams.github]
 kind = "github_app"
 app_id = 123456
 installations = { "example-org" = 98765432 }
-private_key_file = "/etc/sb-cap/keys/github-app.pem"
+private_key_file = "/etc/hostside-gateway/keys/github-app.pem"
 
 [capabilities."git.fetch"]
 kind = "git_fetch"
@@ -193,30 +193,30 @@ github_pull_head_prefix = "bot/"
 github_pull_head_key = "head"
 ```
 
-This file goes to `/etc/sb-cap/config.toml`, the path the gateway's unit
-starts it with (deploy/sb-cap.service).
+This file goes to `/etc/hostside-gateway/config.toml`, the path the gateway's unit
+starts it with (deploy/hostside-gateway.service).
 
 - `[listen]`: `front_sock`, where each guest's capability front connects; `register_sock`, where the runner registers a guest and its grants; and `runner_uid`, the one user that may register.
-- `[upstreams.github]`: where the credential is. The App's id, its installation id for each owner, and its key file. Make the App as [*Registering the GitHub App*](cap.md#registering-the-github-app) says; its steps put the private key at the path `private_key_file` names, owned by `sb-cap`, mode 0400 — the gateway refuses a key its group or anyone else can read.
+- `[upstreams.github]`: where the credential is. The App's id, its installation id for each owner, and its key file. Make the App as [*Registering the GitHub App*](cap.md#registering-the-github-app) says; its steps put the private key at the path `private_key_file` names, owned by `hostside-gateway`, mode 0400 — the gateway refuses a key its group or anyone else can read.
 - `[capabilities."<name>"]`: one thing a holder may do. Together they are the menu. `permissions` is what the minted token is cut down to; `ceiling` is the most any grant of it may allow; it has no default.
 - `git.push` takes only branches under `branch_prefix`; `github.pr` only pull requests whose head is under `github_pull_head_prefix`, and only the body keys listed.
 
-`/run/sb-cap`, the gateway's socket directory, is the program's own
-tmpfiles line, in the `/etc/tmpfiles.d/sb-cap.conf` the install put in
+`/run/hostside-gateway`, the gateway's socket directory, is the program's own
+tmpfiles line, in the `/etc/tmpfiles.d/hostside-gateway.conf` the install put in
 place; the example adds none for it. (A host agent that called the gateway
 itself would have its directory's line in
-`/etc/tmpfiles.d/sb-cap-callers.conf`: [config-cookbook.md](config-cookbook.md),
+`/etc/tmpfiles.d/hostside-gateway-callers.conf`: [config-cookbook.md](config-cookbook.md),
 setup 5.)
 
 `examples/03-open-a-pull-request/runner.toml` adds:
 ```toml
-cap_service_uid = "sb-cap"
+cap_service_uid = "hostside-gateway"
 ```
 
-The gateway's user, by name (a number, `id -u sb-cap`'s, works too). Setting
+The gateway's user, by name (a number, `id -u hostside-gateway`'s, works too). Setting
 it turns capabilities on, and the rest takes defaults: the front binary
-beside the runner's own (`sb-cap-front` in the runner's directory, which a
-deploy puts at `/opt/sb-runner`), the fronts' uid base 920000, and the two
+beside the runner's own (`hostside-gateway-front` in the runner's directory, which a
+deploy puts at `/opt/hostside-runner`), the fronts' uid base 920000, and the two
 sockets, the gateway's `[listen]` paths.
 
 `examples/03-open-a-pull-request/config.toml` adds:
@@ -262,19 +262,19 @@ which is these four lines:
 
 ```sh
 mkdir -p /tmp/claude-root && cp claude /tmp/claude-root/claude   # the CLI's file, one file in the image's root
-mke2fs -q -d /tmp/claude-root -t ext4 -F -b 4096 /var/lib/sb-runner/images/claude-bundle.ext4 640M
-chown 0:0 /var/lib/sb-runner/images/claude-bundle.ext4
-chmod 0444 /var/lib/sb-runner/images/claude-bundle.ext4
+mke2fs -q -d /tmp/claude-root -t ext4 -F -b 4096 /var/lib/hostside-runner/images/claude-bundle.ext4 640M
+chown 0:0 /var/lib/hostside-runner/images/claude-bundle.ext4
+chmod 0444 /var/lib/hostside-runner/images/claude-bundle.ext4
 ```
 
 The image lands on the runner's `state_dir`'s filesystem, root's, 0444.
 
-`examples/04-model-cli/sb-cap.toml` adds:
+`examples/04-model-cli/hostside-gateway.toml` adds:
 ```toml
 [upstreams.model]
 kind = "http"
 base = "https://api.anthropic.com"
-auth = { kind = "header_file", header = "x-api-key", file = "/etc/sb-cap/keys/anthropic.key" }
+auth = { kind = "header_file", header = "x-api-key", file = "/etc/hostside-gateway/keys/anthropic.key" }
 timeout_secs = 120
 
 [capabilities."model.messages"]
@@ -293,7 +293,7 @@ it sends leaves for the provider whatever the network profile.
 
 `examples/04-model-cli/runner.toml` adds:
 ```toml
-bundles = { claude-bundle = "/var/lib/sb-runner/images/claude-bundle.ext4" }
+bundles = { claude-bundle = "/var/lib/hostside-runner/images/claude-bundle.ext4" }
 ```
 
 `bundle = "claude-bundle"` in `[agents.assistant]` names it, and the grant
@@ -322,7 +322,7 @@ sudo -u assistant hostside rm "$box"
 socket. The create of setup 1, raw:
 
 ```sh
-curl -s --unix-socket /run/sandbox-broker/assistant/api.sock \
+curl -s --unix-socket /run/hostside/assistant/api.sock \
   -X POST http://broker/v1/sandboxes -d '{"task":"hello"}'
 ```
 

@@ -1,7 +1,7 @@
 //! The operator's control socket (`[control]`, SPEC.md, *Control socket*):
 //! the wall H-10 (nothing of it on an agent's socket), the fleet's list, the
 //! live revoke and its fail-closed stop, the stopped one, the emergency
-//! stop, the refusals, the config's rules, and the `sandbox-broker control`
+//! stop, the refusals, the config's rules, and the `hostsided control`
 //! client.
 
 mod common;
@@ -152,7 +152,7 @@ async fn a_live_revoke_swaps_the_proxy_to_deny_all() {
     // And the action is counted.
     let m = h.metrics().await;
     assert!(
-        m.contains("sandbox_broker_control_actions_total{action=\"revoke\"} 1"),
+        m.contains("hostside_control_actions_total{action=\"revoke\"} 1"),
         "{m}"
     );
 }
@@ -198,7 +198,7 @@ async fn a_revoke_the_runner_refuses_stops_the_guest() {
     );
     let m = h.metrics().await;
     assert!(
-        m.contains("sandbox_broker_control_actions_total{action=\"revoke_stop\"} 1"),
+        m.contains("hostside_control_actions_total{action=\"revoke_stop\"} 1"),
         "{m}"
     );
 }
@@ -280,8 +280,8 @@ async fn a_control_stop_ends_the_guest_and_counts_control() {
         1
     );
     let m = h.metrics().await;
-    assert!(m.contains("sandbox_broker_guest_ends_total{reason=\"control\"} 1"), "{m}");
-    assert!(m.contains("sandbox_broker_control_actions_total{action=\"stop\"} 1"), "{m}");
+    assert!(m.contains("hostside_guest_ends_total{reason=\"control\"} 1"), "{m}");
+    assert!(m.contains("hostside_control_actions_total{action=\"stop\"} 1"), "{m}");
     // A non-persistent one: the stop deletes it, as any stop's does.
     let tmp = h.create("assistant", json!({})).await;
     let r = h.ctl("POST", &ctl(&format!("/{tmp}/stop")), None).await;
@@ -333,7 +333,7 @@ async fn the_refusals_and_the_idempotent_stop() {
     assert_eq!(v["held"], true);
     let m = h.metrics().await;
     assert!(
-        !m.contains("sandbox_broker_guest_ends_total{reason=\"control\"} 1"),
+        !m.contains("hostside_guest_ends_total{reason=\"control\"} 1"),
         "the no-op counted no end: {m}"
     );
 }
@@ -347,13 +347,13 @@ fn the_control_socket_is_its_own_listener_by_config() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let d = dir.to_str().unwrap();
-    let base = base_config("/run/sb-runner/api.sock", d, 1000);
+    let base = base_config("/run/hostside-runner/api.sock", d, 1000);
     // Sharing the assistant's path is refused.
     let dup = format!(
         "{}\n[control]\nlisten = {{ kind = \"unix\", path = \"{d}/assistant/api.sock\", uid = 1000 }}\n",
         base.trim_end_matches('\n')
     );
-    let err = sandbox_broker::config::Config::parse(&dup).unwrap_err();
+    let err = hostsided::config::Config::parse(&dup).unwrap_err();
     assert!(err.contains("control") && err.contains("listener reused"), "{err}");
     // A path of its own parses. Its uid is the agents' (1000): parsing takes
     // it, and --check-config refuses it, naming the key that would allow it.
@@ -361,14 +361,14 @@ fn the_control_socket_is_its_own_listener_by_config() {
         "[control]\nlisten = {{ kind = \"unix\", path = \"{d}/control/api.sock\", uid = 1000 }}"
     );
     let shared = format!("{}\n{control}\n", base.trim_end_matches('\n'));
-    let cfg = sandbox_broker::config::Config::parse(&shared).unwrap();
+    let cfg = hostsided::config::Config::parse(&shared).unwrap();
     let c = cfg.control.unwrap();
     assert_eq!(c.listen.path.display().to_string(), format!("{d}/control/api.sock"));
     assert!(!c.share_agent_uid, "off unless written");
     let path = dir.join("config.toml");
     let check = |text: &str| {
         std::fs::write(&path, text).unwrap();
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_sandbox-broker"))
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_hostsided"))
             .arg("--check-config")
             .arg(&path)
             .output()
@@ -415,7 +415,7 @@ fn the_control_socket_is_its_own_listener_by_config() {
         &format!("path = \"{d}/control/api.sock\", uid = \"no-such-account-sbx\""),
     );
     std::fs::write(&path, &bad).unwrap();
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_sandbox-broker"))
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_hostsided"))
         .arg("--check-config")
         .arg(&path)
         .output()
@@ -451,8 +451,8 @@ async fn the_start_refuses_a_control_socket_on_an_agents_uid() {
             base_config(socket.to_str().unwrap(), d, uid).trim_end_matches('\n')
         )
     };
-    let cfg = sandbox_broker::config::Config::parse(&text("")).unwrap();
-    let err = match sandbox_broker::start(cfg).await {
+    let cfg = hostsided::config::Config::parse(&text("")).unwrap();
+    let err = match hostsided::start(cfg).await {
         Ok(_) => panic!("started with the control socket on an agent's uid"),
         Err(e) => e,
     };
@@ -461,8 +461,8 @@ async fn the_start_refuses_a_control_socket_on_an_agents_uid() {
     for file in ["control.sock", "broker.db", "assistant/api.sock"] {
         assert!(!dir.join(file).exists(), "refused before anything is opened or bound: {file}");
     }
-    let cfg = sandbox_broker::config::Config::parse(&text("share_agent_uid = true")).unwrap();
-    let _running = sandbox_broker::start(cfg).await.expect("allowed by share_agent_uid");
+    let cfg = hostsided::config::Config::parse(&text("share_agent_uid = true")).unwrap();
+    let _running = hostsided::start(cfg).await.expect("allowed by share_agent_uid");
     assert!(dir.join("control.sock").exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -479,7 +479,7 @@ async fn the_control_client_round_trips() {
     // broker it talks to runs on this very test's runtime, so a blocking
     // wait here would starve it mid-answer. (tokio::test is one thread.)
     async fn run(args: &[&str]) -> (Option<i32>, String, String) {
-        let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_sandbox-broker"))
+        let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_hostsided"))
             .arg("control")
             .args(args)
             .output()
@@ -532,7 +532,7 @@ async fn the_control_client_round_trips() {
     assert_eq!(code, Some(1));
     assert!(err.contains("/no-such-config-sbx.toml"), "{err}");
     let plain = h.dir.join("plain.toml");
-    std::fs::write(&plain, base_config("/run/sb-runner/api.sock", h.dir.to_str().unwrap(), 1000)).unwrap();
+    std::fs::write(&plain, base_config("/run/hostside-runner/api.sock", h.dir.to_str().unwrap(), 1000)).unwrap();
     let (code, _, err) = run(&["ls", "--config", plain.to_str().unwrap()]).await;
     assert_eq!(code, Some(1));
     assert!(err.contains("no [control]"), "{err}");
@@ -583,7 +583,7 @@ async fn a_control_stop_holds_and_refuses_the_agents_resume_and_delete() {
     let r = h.ctl("GET", "/control/v1/sandboxes", None).await;
     assert_eq!(r.json()["sandboxes"][0]["held"], true);
     let m = h.metrics().await;
-    assert!(m.contains("sandbox_broker_refusals_total{agent=\"assistant\",code=\"broker_held\"} 2"), "{m}");
+    assert!(m.contains("hostside_refusals_total{agent=\"assistant\",code=\"broker_held\"} 2"), "{m}");
     // A non-persistent sandbox is deleted by the stop and never held.
     let tmp = h.create("assistant", json!({})).await;
     let r = h.ctl("POST", &ctl(&format!("/{tmp}/stop")), None).await;
@@ -715,20 +715,20 @@ async fn disk_pressure_skips_a_held_sandbox() {
 /// the key parses as a bool. (`share_agent_uid` is off unless written.)
 #[test]
 fn stop_holds_is_a_control_key() {
-    let base = base_config("/run/sb-runner/api.sock", "/tmp/x", 1000);
+    let base = base_config("/run/hostside-runner/api.sock", "/tmp/x", 1000);
     let with = |extra: &str| {
         format!(
             "{}\n[control]\nlisten = {{ kind = \"unix\", path = \"/tmp/x/c.sock\", uid = 1000 }}\n{extra}\n",
             base.trim_end_matches('\n')
         )
     };
-    let on = sandbox_broker::config::Config::parse(&with("")).unwrap();
+    let on = hostsided::config::Config::parse(&with("")).unwrap();
     let c = on.control.unwrap();
     assert!(c.stop_holds);
     assert!(!c.share_agent_uid);
-    let off = sandbox_broker::config::Config::parse(&with("stop_holds = false")).unwrap();
+    let off = hostsided::config::Config::parse(&with("stop_holds = false")).unwrap();
     assert!(!off.control.unwrap().stop_holds);
-    assert!(sandbox_broker::config::Config::parse(&with("stop_holds = 3")).is_err());
+    assert!(hostsided::config::Config::parse(&with("stop_holds = 3")).is_err());
 }
 
 /// "Every other call is as on any stopped sandbox": the agent's own stop, its
@@ -819,7 +819,7 @@ async fn a_release_warns_before_a_due_delete() {
     let warn = h.app.cfg.sweep.persistent_warn_secs;
     h.sql_exec(
         "UPDATE sandboxes SET last_used = ?1 WHERE name = ?2",
-        rusqlite::params![sandbox_broker::now() - 30 * 86_400, &name],
+        rusqlite::params![hostsided::now() - 30 * 86_400, &name],
     );
     h.sweep(0).await;
     assert_eq!(h.status_of(&name), "stopped", "held: kept past its limit");
@@ -841,7 +841,7 @@ async fn the_admin_shows_holds() {
     h.ctl("POST", &ctl(&format!("/{name}/stop")), None).await;
     h.ctl("POST", &ctl(&format!("/{name}/release")), None).await;
     h.ctl("POST", &ctl(&format!("/{name}/stop")), None).await;
-    let out = sandbox_broker::admin::ps_text(
+    let out = hostsided::admin::ps_text(
         &rusqlite::Connection::open(h.dir.join("broker.db")).unwrap(),
         &h.app.cfg,
         &Default::default(),
@@ -850,8 +850,8 @@ async fn the_admin_shows_holds() {
     .unwrap();
     assert!(out.contains("HELD"), "{out}");
     let conn = rusqlite::Connection::open(h.dir.join("broker.db")).unwrap();
-    let rows = sandbox_broker::admin::query(&conn, None, None, None, None).unwrap();
-    let t = sandbox_broker::admin::table(&rows);
+    let rows = hostsided::admin::query(&conn, None, None, None, None).unwrap();
+    let t = hostsided::admin::table(&rows);
     assert!(t.contains("(by control, held)") && t.contains("hold released (by control)"), "{t}");
 }
 

@@ -88,13 +88,13 @@ class Sandbox:
         return (lines[-1].get("exit_code") if lines else None), text("stdout"), text("stderr")
 
     def call(self, method, capability_path, body=None, headers=()):
-        """A call to a capability from the guest, over the guest's one socket, $SB_CAP_SOCK:
+        """A call to a capability from the guest, over the guest's one socket, $HOSTSIDE_CAP_SOCK:
         (HTTP status, {lowercase header: value}, body text)."""
         hdr = "".join(f" -H {json.dumps(h)}" for h in headers)
         data = ""
         if body is not None:
             data = "cat > /tmp/body <<'EOF'\n" + (body if isinstance(body, str) else json.dumps(body)) + "\nEOF\n"
-        code, so, se = self.run(data + f'curl -sS -i --max-time 60 --unix-socket "$SB_CAP_SOCK" -X {method}{hdr} '
+        code, so, se = self.run(data + f'curl -sS -i --max-time 60 --unix-socket "$HOSTSIDE_CAP_SOCK" -X {method}{hdr} '
                                 + ("-H 'Content-Type: application/json' --data-binary @/tmp/body " if body is not None else "")
                                 + f"http://localhost/call/{capability_path}")
         head, _, rest = so.partition("\r\n\r\n")
@@ -108,7 +108,7 @@ class Sandbox:
 
 
 class Stack:
-    """The held stack at $SB_HOLD_DIR (SB_HOLD=1 scripts/kvm_proof.sh): the broker's API as agent `dev`, and the
+    """The held stack at $HOSTSIDE_HOLD_DIR (HOSTSIDE_HOLD=1 scripts/kvm_proof.sh): the broker's API as agent `dev`, and the
     gateway's socket for the same caller."""
 
     def __init__(self, hold_dir):
@@ -117,7 +117,7 @@ class Stack:
         self.cap_sock = os.path.join(hold_dir, "dev", "cap.sock")
         self.tool_sock = os.path.join(hold_dir, "dev", "tool.sock")
         if not os.path.exists(self.api_sock):
-            say(f"{self.api_sock} is not there: is the stack up (SB_HOLD=1 SB_HOLD_DIR=... scripts/kvm_proof.sh)?")
+            say(f"{self.api_sock} is not there: is the stack up (HOSTSIDE_HOLD=1 HOSTSIDE_HOLD_DIR=... scripts/kvm_proof.sh)?")
             sys.exit(2)
 
     def status(self):
@@ -143,7 +143,7 @@ class Stack:
         if sb is None:
             so = request(self.cap_sock, "GET", "/_grants")[2]
         else:
-            so = sb.run('curl -sS --max-time 20 --unix-socket "$SB_CAP_SOCK" http://localhost/_grants')[1]
+            so = sb.run('curl -sS --max-time 20 --unix-socket "$HOSTSIDE_CAP_SOCK" http://localhost/_grants')[1]
         try:
             d = json.loads(so)["capabilities"][capability]["description"]
         except (ValueError, KeyError, TypeError):
@@ -230,10 +230,11 @@ def sse_json(body):
 
 
 def open_stack():
-    """The stack named by --dir (default $SB_HOLD_DIR), the first thing every recipe does."""
+    """The stack named by --dir (default $HOSTSIDE_HOLD_DIR), the first thing every recipe does."""
     import argparse
     ap = argparse.ArgumentParser()
-    ap.add_argument("--dir", default=os.environ.get("SB_HOLD_DIR", ""), help="the stack's SB_HOLD_DIR")
+    # compat(HS-36): SB_HOLD_DIR is the old name of HOSTSIDE_HOLD_DIR; read second
+    ap.add_argument("--dir", default=(os.environ.get("HOSTSIDE_HOLD_DIR") or os.environ.get("SB_HOLD_DIR", "")), help="the stack's HOSTSIDE_HOLD_DIR")
     ap.add_argument("--real-network", action="store_true", help="recipe 6 only: yes, make real requests to the public crate registry")
     a = ap.parse_args()
     stack = Stack(a.dir)

@@ -1,4 +1,4 @@
-# 0005: Capability gateway (`sb-cap`) — host-side policy enforcement, GitHub App auth, and pluggable backends
+# 0005: Capability gateway (`hostside-gateway`) — host-side policy enforcement, GitHub App auth, and pluggable backends
 
 *This is a design record, kept for its reasoning. The specifications ([SPEC.md](../../SPEC.md), [docs/runner.md](../runner.md), [docs/engine.md](../engine.md), [docs/cap.md](../cap.md)) say what is built.*
 
@@ -15,24 +15,24 @@
 ## 1. Summary
 
 [Proposal 0004](0004-capability-groundwork.md) built and deployed the sandbox-side
-capability plumbing (`sb-agent` `/run/sb/cap.sock` → `vsock 1081` → per-guest
-`sb-cap-front` → `/run/sb-cap/front.sock`, paired with `sb-runner`'s persistent
-`register.sock` slot registry and `sandbox-broker`'s grant lifecycle). Today,
+capability plumbing (`hostside-agent` `/run/hostside/cap.sock` → `vsock 1081` → per-guest
+`hostside-gateway-front` → `/run/hostside-gateway/front.sock`, paired with `hostside-runner`'s persistent
+`register.sock` slot registry and `hostside`'s grant lifecycle). Today,
 only a test stand-in (`scripts/fake_cap_service.py`) speaks the host end of
 those sockets. *(As drafted. The stand-in was removed on 2026-12-02: Stage 1
-of `sb-cap` speaks that end now, in the tests and in the live proof.)*
+of `hostside-gateway` speaks that end now, in the tests and in the live proof.)*
 
-This proposal specifies **`sb-cap`** (`crates/cap-gateway`), the production
+This proposal specifies **`hostside-gateway`** (`crates/cap-gateway`), the production
 **Capability Gateway** binary in this workspace (amending `0004` `Q-27`, which
-had provisionally placed it in a sibling repo). Together with `sandbox-broker`
-and `sb-proxy`, `sb-cap` completes the platform's host-side policy enforcement
+had provisionally placed it in a sibling repo). Together with `hostside`
+and `hostside-proxy`, `hostside-gateway` completes the platform's host-side policy enforcement
 layer:
 
-- **One local gateway, many backends.** `sb-runner` connects to a single pair of
-  local Unix sockets (`/run/sb-cap/register.sock` and `/run/sb-cap/front.sock`).
+- **One local gateway, many backends.** `hostside-runner` connects to a single pair of
+  local Unix sockets (`/run/hostside-gateway/register.sock` and `/run/hostside-gateway/front.sock`).
   Behind that gateway, operators compose any number of external APIs, local
-  Unix/HTTP services, or remote endpoints without changing `sandbox-broker` or
-  `sb-runner`.
+  Unix/HTTP services, or remote endpoints without changing `hostside` or
+  `hostside-runner`.
 - **Two caller classes, one identity model.** MicroVMs authenticate via kernel
   `SO_PEERCRED.uid` on `front.sock` (`cap_uid_base + slot` → `SlotTable` lookup
   giving `{ agent, sandbox, session }` and active grants). Host agents can also
@@ -44,7 +44,7 @@ layer:
      global-unicast connect-time IP pinning, and outbound credential injection.
   2. **`backend`** — pluggable forwarding to external local Unix-socket or HTTP
      services (written in any language: Rust, TypeScript, Python, Go), with
-     `sb-cap` enforcing grants, segment-bounded path prefixes, quotas,
+     `hostside-gateway` enforcing grants, segment-bounded path prefixes, quotas,
      revocation, and audit once and stamping trusted `Capability-*` principal
      headers downstream.
   3. **`git_push` and `git_fetch`** — built-in Git smart-HTTP adapters enforcing
@@ -53,42 +53,42 @@ layer:
      `git-remote-cap` so VMs can clone and push private repositories without
      ever seeing a token.
 - **Least-privilege GitHub App token minting.** Rather than holding a broad
-  personal access token, `sb-cap` mints short-lived (<= 1 h) GitHub App
+  personal access token, `hostside-gateway` mints short-lived (<= 1 h) GitHub App
   installation tokens scoped down to the **single target repository and exact
   non-empty permission set** (`contents: read`, `contents: write`,
   `pull_requests: write`, etc.), bound explicitly by owner to installation ID,
   and cached in memory with singleflight refresh—while still supporting `0600`
   static secret files for other upstreams.
 - **Menu vs. grant, atomic quotas, instant cancellation, and private audit.**
-  Menu ceilings live in `sb-cap`'s config; per-agent grants inherit or narrow
+  Menu ceilings live in `hostside-gateway`'s config; per-agent grants inherit or narrow
   them (never widen). Live revocation or slot clear cancels in-flight upstream
   requests immediately. Daily quotas live in a dedicated `daily_usage` SQLite
   table updated atomically before dispatch; detailed per-request rows stay in
-  `sb-cap`'s own 30-day `0600` SQLite database (`G-9`), correlated with
+  `hostside-gateway`'s own 30-day `0600` SQLite database (`G-9`), correlated with
   `broker.db` by `(sandbox, session)`.
 
 ---
 
 ## 2. Context
 
-### 2.1 Why `sb-cap` belongs in this repository
+### 2.1 Why `hostside-gateway` belongs in this repository
 
-Keeping `crates/cap-gateway` (`sb-cap`) in the `sandbox-broker` workspace—while
-deploying it as a separate unprivileged systemd unit (`sb-cap.service`)—solves
+Keeping `crates/cap-gateway` (`hostside-gateway`) in the `hostside` workspace—while
+deploying it as a separate unprivileged systemd unit (`hostside-gateway.service`)—solves
 three practical problems:
 
-1. **Shared wire contract without drift.** `sb-cap` implements the exact
+1. **Shared wire contract without drift.** `hostside-gateway` implements the exact
    `register.sock` (`sync` / `set` / `clear`), `front.sock` (`SO_PEERCRED` +
    `Capability-*` stripping), and `audit::CAP_WORDS` / `CapCounts` contract
-   spoken by `sandbox-broker`, `sb-runner`, and `sb-cap-front`. Workspace
+   spoken by `hostside`, `hostside-runner`, and `hostside-gateway-front`. Workspace
    integration tests and `scripts/kvm_proof.sh` prove the real gateway
    end-to-end under Firecracker KVM.
-2. **One policy-enforcement triangle.** `sandbox-broker` governs lifecycle,
-   caps, and which grants an agent may delegate; `sb-proxy` governs public
-   outbound TLS; `sb-cap` governs authenticated and host-mediated operations.
-3. **Strict process and dependency isolation stays intact.** `sb-runner` still
-   links zero bytes of `sb-cap` or `sb-cap-front` (`H-8`), and neither
-   `sandbox-broker`, `sb-runner`, `sb-proxy`, nor `sb-cap-front` ever holds a
+2. **One policy-enforcement triangle.** `hostside` governs lifecycle,
+   caps, and which grants an agent may delegate; `hostside-proxy` governs public
+   outbound TLS; `hostside-gateway` governs authenticated and host-mediated operations.
+3. **Strict process and dependency isolation stays intact.** `hostside-runner` still
+   links zero bytes of `hostside-gateway` or `hostside-gateway-front` (`H-8`), and neither
+   `hostside`, `hostside-runner`, `hostside-proxy`, nor `hostside-gateway-front` ever holds a
    secret (`H-11`).
 
 ### 2.2 What already exists on the wire (Proposal 0004 baseline)
@@ -120,8 +120,8 @@ Three things are easy to run together and are kept apart:
 
 | | lives | changes when |
 |---|---|---|
-| **the gateway** (`sb-cap`) and its generic kinds (`backend`; later `http_route`, `git_*`) | this repository | the mechanism changes |
-| **the menu**: which capabilities exist on a host, their upstreams and ceilings | the operator's deployment, with every other config (`/etc/sb-cap/config.toml`, and `conf_dir` fragments) | an operator adds or tightens a capability |
+| **the gateway** (`hostside-gateway`) and its generic kinds (`backend`; later `http_route`, `git_*`) | this repository | the mechanism changes |
+| **the menu**: which capabilities exist on a host, their upstreams and ceilings | the operator's deployment, with every other config (`/etc/hostside-gateway/config.toml`, and `conf_dir` fragments) | an operator adds or tightens a capability |
 | **a tool**: a process behind a `backend` capability | its own repository, unit and user, public or private | its owner says |
 
 So a private tool needs nothing of this repository but the contract
@@ -137,11 +137,11 @@ proof's.
 
 ### Goals
 
-- **G-16 Complete, self-contained Capability Gateway (`sb-cap`).** Ship a single
+- **G-16 Complete, self-contained Capability Gateway (`hostside-gateway`).** Ship a single
   unprivileged Rust binary (`crates/cap-gateway`) that speaks `register.sock`
   and `front.sock`, enforces menu ceilings and grant scopes/limits, and passes
   the live Firecracker KVM proof in `scripts/kvm_proof.sh`.
-- **G-17 Three-tier extensibility without touching `sandbox-broker`.** Support
+- **G-17 Three-tier extensibility without touching `hostside`.** Support
   declarative HTTP route templates (`http_route`), external Unix/HTTP backends
   in any language (`backend`), and built-in Git adapters (`git_push`,
   `git_fetch`) from one unified menu/grant/quota/audit engine.
@@ -166,28 +166,28 @@ proof's.
 - **NG-17 Content inspection or model-in-the-loop decisions.** The gateway parses
   only protocol framing, paths, headers, and Git pkt-line ref headers—never
   request semantics or code diffs (`P-2`: *parse to enforce, never to decide*).
-- **NG-18 Mutating `/v1` `source.git` in `sandbox-broker`.** Broker-managed
+- **NG-18 Mutating `/v1` `source.git` in `hostside`.** Broker-managed
   `source.git` on `POST /v1/sandboxes` continues to run public clones over
-  `sb-proxy`. Private clones run inside the guest via `git clone cap::github/...`
+  `hostside-proxy`. Private clones run inside the guest via `git clone cap::github/...`
   (bridging `source.git` to `cap::` is tracked as `Q-41`).
-- **NG-19 Multi-host token federation in v1.** `sb-cap` runs on the same host as
-  `sb-runner` (`ADR-0008`). Multi-runner deployments run one `sb-cap` per runner
+- **NG-19 Multi-host token federation in v1.** `hostside-gateway` runs on the same host as
+  `hostside-runner` (`ADR-0008`). Multi-runner deployments run one `hostside-gateway` per runner
   host (or forward from a local gateway to a central backend over `backend`).
-- **NG-20 Arbitrary raw TCP/WebSocket tunneling.** Every call through `sb-cap`
+- **NG-20 Arbitrary raw TCP/WebSocket tunneling.** Every call through `hostside-gateway`
   remains bounded HTTP/1.1 (`P-11`).
 
 ---
 
 ## 4. Principles
 
-`P-1`–`P-15` stand. Four more govern `sb-cap`:
+`P-1`–`P-15` stand. Four more govern `hostside-gateway`:
 
-- **P-16 One gateway, many backends.** `sb-runner` connects to a single local
-  `sb-cap` instance. Scaling to dozens of capabilities scales menu entries and
-  optional backend services behind `sb-cap`, never sockets wired into
-  `sb-runner`.
+- **P-16 One gateway, many backends.** `hostside-runner` connects to a single local
+  `hostside-gateway` instance. Scaling to dozens of capabilities scales menu entries and
+  optional backend services behind `hostside-gateway`, never sockets wired into
+  `hostside-runner`.
 - **P-17 Menu ceilings bound every grant; never fail-open.** A capability does
-  not exist unless declared in `sb-cap`'s menu with explicit ceilings (`per_day`,
+  not exist unless declared in `hostside-gateway`'s menu with explicit ceilings (`per_day`,
   `concurrent`, body/response caps). Grants may inherit or tighten menu ceilings
   but never widen them: `set` and `--check-config` fail loud, while `sync`
   applies valid slots and drops invalid capabilities fail-closed so one stale
@@ -217,7 +217,7 @@ proof's.
   ref updates (one allowed `refs/heads/bot/fix`, one forbidden `refs/heads/main`
   or `refs/tags/v1`), `Content-Encoding: gzip`, `push-options`, a zero-OID
   delete, malformed pkt-lines, or a giant pack.
-- **ADV-12 Backend header forgery, counter flooding, or SSRF via `sb-cap`.** A
+- **ADV-12 Backend header forgery, counter flooding, or SSRF via `hostside-gateway`.** A
   hostile guest sends `Capability-Agent: admin`, `Authorization: Bearer ...`,
   floods `/call/000`..`/call/255` to evict real capabilities from
   `last_end.usage.caps`, or tries to aim an `http_route` upstream at loopback,
@@ -225,13 +225,13 @@ proof's.
 
 ### Assumptions
 
-- **A-15** `sb-cap` runs as a dedicated unprivileged OS user (`sb-cap`) whose
-  secret files (`/etc/sb-cap/keys/*`, `0400`/`0600`) and SQLite database
-  (`/var/lib/sb-cap/audit.db`, `0600`) are unreadable by any agent user,
-  `sandbox-broker`, or VM/proxy/front slot UID.
+- **A-15** `hostside-gateway` runs as a dedicated unprivileged OS user (`hostside-gateway`) whose
+  secret files (`/etc/hostside-gateway/keys/*`, `0400`/`0600`) and SQLite database
+  (`/var/lib/hostside-gateway/audit.db`, `0600`) are unreadable by any agent user,
+  `hostside`, or VM/proxy/front slot UID.
 - **A-16** Any local `backend` service that trusts `Capability-*` headers
   listens on a Unix socket (or loopback endpoint with mutual auth) that admits
-  only `sb-cap`'s UID (`SO_PEERCRED.uid == sb-cap`), and remains a bounded,
+  only `hostside-gateway`'s UID (`SO_PEERCRED.uid == hostside-gateway`), and remains a bounded,
   non-reentrant leaf handler (`A-14`).
 - **A-17** The host clock is NTP-synced within +-30 s so GitHub App RS256 JWTs
   (`iat = now - 60`, `exp = now + 480`) are accepted by GitHub.
@@ -246,8 +246,8 @@ proof's.
   - Outbound `http_route` and `git_*` clients use `hyper` + `tokio-rustls`
     directly (zero env proxies, `Policy::none()` redirects, no OpenSSL): they
     resolve the upstream host with a trailing dot (`name.`), judge every answer
-    via `sb_addr::judge_lookup(&answers, &own)` (including
-    periodically refreshed `sb_addr::interface_prefixes()`), connect
+    via `hostside_addr::judge_lookup(&answers, &own)` (including
+    periodically refreshed `hostside_addr::interface_prefixes()`), connect
     `TcpStream::connect` directly to the **judged IP address itself** (no
     second DNS lookup / zero TOCTOU DNS rebinding), and perform TLS with the
     configured hostname for SNI and WebPKI certificate verification.
@@ -257,7 +257,7 @@ proof's.
     `allow_private = true` (which logs a prominent warning in `--check-config`
     and at startup) or `kind = "unix"`.
   - Outbound clients reject HTTP/1.0 and close-delimited upstream responses (so
-    a truncated upstream response can never be re-framed by `sb-cap` as a
+    a truncated upstream response can never be re-framed by `hostside-gateway` as a
     complete chunked `0\r\n\r\n` body).
   - Startup and `--check-config` refuse any secret/PEM file with group or other
     permission bits set (`mode & 0o077 != 0`).
@@ -277,7 +277,7 @@ proof's.
   - On `sync`, validation is **per-slot and per-capability**: valid slots apply
     normally; any individual capability failing menu/ceiling validation is
     dropped from that slot (fail-closed) with a loud error log and
-    `sb_cap_sync_rejected_total` increment, and `sync` still returns
+    `hostside_gateway_sync_rejected_total` increment, and `sync` still returns
     `{"ok":true}` so one stale VM after a config tighten never bricks healthy
     VMs or blocks `CapRegistry`'s reconnect loop.
   - On `set`, any invalid capability, scope, or over-ceiling limit rejects the
@@ -297,7 +297,7 @@ proof's.
   and uniform header stripping.**
   - On `front.sock`, any incoming request carrying a header whose normalized
     name (`to_ascii_lowercase().replace('_', "-")`) starts with `capability-` is
-    rejected immediately with `500` (proving `sb-cap-front` stripped them). On
+    rejected immediately with `500` (proving `hostside-gateway-front` stripped them). On
     direct `[agents.*]` sockets, any caller-supplied `capability-*` header is
     rejected with `400`.
   - Only origin-form request targets (`/...`) are accepted; paths containing
@@ -335,7 +335,7 @@ proof's.
     `service=git-upload-pack` on `git_fetch` GET, empty query on POST) and exact
     `Content-Type` (`application/x-git-receive-pack-request` /
     `application/x-git-upload-pack-request`).
-  - On `POST .../git-receive-pack`, `sb-cap` buffers and parses the complete
+  - On `POST .../git-receive-pack`, `hostside-gateway` buffers and parses the complete
     pkt-line command section (`<= 64 KiB` header, `<= pack_max_bytes <= 16 MiB`
     total, acquiring concurrency + global body-buffer budget before reading)
     **before** opening or writing to GitHub:
@@ -375,7 +375,7 @@ proof's.
     `permissions` map (e.g. `{ contents = "read" }`) and target a specific
     owner + repository; every `POST /app/installations/{id}/access_tokens`
     request explicitly passes `"repositories": ["<repo_lowercase_no_git>"]` and
-    `"permissions": { ... }`. `sb-cap` never mints, caches, or reuses an
+    `"permissions": { ... }`. `hostside-gateway` never mints, caches, or reuses an
     installation-wide token.
   - *(Amended 2026-12-02, owner's decisions on the review of Stages 2–4.)* The
     `permissions` a menu may name are an **allowlist** of repository permissions
@@ -400,21 +400,21 @@ proof's.
 - **K-19 Non-fast-forward force-push detection on existing branches.** Git's
   smart-HTTP `git-receive-pack` wire format carries no explicit "force" bit;
   proving `<old-oid>` is an ancestor of `<new-oid>` requires the remote's full
-  commit graph, which `sb-cap` does not mirror. Therefore, `sb-cap` enforces
+  commit graph, which `hostside-gateway` does not mirror. Therefore, `hostside-gateway` enforces
   protected-ref bans (`main`/`master`), `branch_prefix` scoping, deletion
   refusal (`allow_delete = false`), and optional create-only branches
   (`allow_update_existing = false`). True non-fast-forward blocking on mutable
   branches relies on GitHub repository rulesets (or setting
   `allow_update_existing = false` so each push creates a fresh branch).
 - **K-20 Single-host token concentration.** Concentrating upstream credentials
-  and GitHub App private keys in `sb-cap` means compromising the `sb-cap`
-  process compromises those credentials. Mitigated by running `sb-cap` as a
-  hardened unprivileged unit (`sb-cap.service`), parsing untrusted VM HTTP
-  framing first in disposable 32 MiB `sb-cap-front` processes (`P-12`), and
+  and GitHub App private keys in `hostside-gateway` means compromising the `hostside-gateway`
+  process compromises those credentials. Mitigated by running `hostside-gateway` as a
+  hardened unprivileged unit (`hostside-gateway.service`), parsing untrusted VM HTTP
+  framing first in disposable 32 MiB `hostside-gateway-front` processes (`P-12`), and
   downscoping every minted GitHub token to one repository and <= 1 h (`H-19`).
-- **K-21 `git.fetch` response size and timeout bounds.** While `sb-cap-front`
+- **K-21 `git.fetch` response size and timeout bounds.** While `hostside-gateway-front`
   streams responses without the 16 MiB request cap, very large repositories can
-  still hit `sb-cap-front`'s `REQ_TIMEOUT` (300 s) or `sb-cap`'s
+  still hit `hostside-gateway-front`'s `REQ_TIMEOUT` (300 s) or `hostside-gateway`'s
   `response_max_bytes` ceiling (default 256 MiB). Shallow fetches (`--depth 1`)
   are recommended for large repos.
 - **K-23 A push is code execution wherever the repository's CI runs on it.**
@@ -430,16 +430,16 @@ proof's.
   *(2026-12-02, owner: "isn't this up to our github app configuration?")*
   **Which repositories** is: the App's installation is the list, GitHub
   holds it, and no key on this host can pass it. That is where the choice is
-  made, and `sb-cap` needs no setting of its own for it. **What a push sets
+  made, and `hostside-gateway` needs no setting of its own for it. **What a push sets
   running** is not the App's to say: that is each repository's workflow
   files and Actions settings, and a push made with an App's token does start
   workflows (unlike one made with a workflow's own `GITHUB_TOKEN`). So the
   rule is one for installing: put the App only on repositories where a
   pushed `bot/*` branch runs nothing that holds a secret.
 - **K-24 The menu is the outer wall; a grant's scope is the broker's word.**
-  *(Added 2026-12-02, review finding `F-2`.)* A guest's grants reach `sb-cap`
-  from `sandbox-broker`'s config, carried by the runner as an opaque blob.
-  `sb-cap` holds each to the menu's ceilings, and takes the rest on
+  *(Added 2026-12-02, review finding `F-2`.)* A guest's grants reach `hostside-gateway`
+  from `hostside`'s config, carried by the runner as an opaque blob.
+  `hostside-gateway` holds each to the menu's ceilings, and takes the rest on
   `register.sock`'s word. A broker that was taken could give its guests any
   capability on the menu, at its ceiling, with any scope. For a `github_app`
   capability that is bounded by `installations`, by an optional menu-level
@@ -450,13 +450,13 @@ proof's.
   the App (`github.comment`, a pull request's body) can say whatever the
   repository's bots obey. Free text is also a way out for data (`K-14`).
 - **K-26 A tool is trusted with its own meaning.** *(Added 2026-12-02,
-  review finding `F-3`.)* For a `backend` capability `sb-cap` enforces who is
+  review finding `F-3`.)* For a `backend` capability `hostside-gateway` enforces who is
   calling, which methods and paths, and how much. The grant's `scope` is
   forwarded, not enforced: a tool that ignores `Capability-Sandbox` and
   `Capability-Scope` gives every holder the same reach. A grant narrower than
   a menu entry is not offered; a narrower capability is another menu entry,
-  which `sb-cap` does enforce.
-- **K-22 Short-window burst limits reset on `sb-cap` restart.** In-memory
+  which `hostside-gateway` does enforce.
+- **K-22 Short-window burst limits reset on `hostside-gateway` restart.** In-memory
   `per_minute` and `concurrent` counters reset across restarts; daily quotas
   (`per_day`) are persisted in `daily_usage` inside `audit.db` and survive
   restarts cleanly.
@@ -465,7 +465,7 @@ proof's.
 
 ## 6. Requirements and design
 
-### 6.1 Configuration (`/etc/sb-cap/config.toml`) and `--check-config` (`R-15`)
+### 6.1 Configuration (`/etc/hostside-gateway/config.toml`) and `--check-config` (`R-15`)
 
 All tables use `#[serde(deny_unknown_fields)]`. Menu capability names are
 validated with `valid_cap_name` (`^[a-z0-9][a-z0-9._-]{0,63}$`, matching
@@ -476,7 +476,7 @@ non-zero ceilings (`per_day`, `concurrent`, and `body_max_bytes`/`pack_max_bytes
 listeners (`front_sock`, `register_sock`, `[agents.*].listen.path`) may share a
 path.
 
-`sb-cap --check-config [PATH]` validates all rules above, verifies secret/PEM
+`hostside-gateway --check-config [PATH]` validates all rules above, verifies secret/PEM
 file permissions (`mode & 0o077 == 0`), validates route templates and
 `github_app` `owner`/`installations` + non-empty `permissions`, validates all
 static `[agents.*]` grants against menu ceilings and `<= 4 KiB` compact ASCII
@@ -484,12 +484,12 @@ scope JSON, warns loudly if any upstream sets `allow_private = true`, and exits
 `0` without binding sockets.
 
 ```toml
-db_path = "/var/lib/sb-cap/audit.db"
+db_path = "/var/lib/hostside-gateway/audit.db"
 metrics_listen = "127.0.0.1:9474"        # loopback only; optional
 
 [listen]
-front_sock = "/run/sb-cap/front.sock"         # mode 0666; SO_PEERCRED -> SlotTable
-register_sock = "/run/sb-cap/register.sock"   # mode 0600; SO_PEERCRED == runner_uid
+front_sock = "/run/hostside-gateway/front.sock"         # mode 0666; SO_PEERCRED -> SlotTable
+register_sock = "/run/hostside-gateway/register.sock"   # mode 0600; SO_PEERCRED == runner_uid
 runner_uid = "root"                           # UidSpec (name or numeric uid, default 0)
 
 [audit]
@@ -502,7 +502,7 @@ kind = "github_app"
 app_id = 123456
 # Map every allowed owner (lowercase) explicitly to its GitHub App installation ID:
 installations = { "example-org" = 98765432 }
-private_key_file = "/etc/sb-cap/keys/github-app.pem"   # mode 0400/0600
+private_key_file = "/etc/hostside-gateway/keys/github-app.pem"   # mode 0400/0600
 # Optional overrides for local mock testing (requires allow_private = true for loopback/http):
 # api_base = "https://..."
 # git_base = "https://github.com"
@@ -516,7 +516,7 @@ timeout_secs = 60
 [upstreams.example_api]
 kind = "http"
 base = "https://api.example.org"
-auth = { kind = "bearer_file", file = "/etc/sb-cap/keys/example.token" }
+auth = { kind = "bearer_file", file = "/etc/hostside-gateway/keys/example.token" }
 timeout_secs = 30
 # allow_private = false   # default false: https:// + global-unicast address rule enforced
 
@@ -571,7 +571,7 @@ ceiling = { per_day = 500, per_minute = 30, concurrent = 4, body_max_bytes = 104
 # --- Optional direct host-agent listeners (ADR-0008 pattern) ---
 
 [agents.agent-b]
-listen = { path = "/run/sb-cap/agents/agent-b/api.sock", uid = "agent-b" }
+listen = { path = "/run/hostside-gateway/agents/agent-b/api.sock", uid = "agent-b" }
 [agents.agent-b.grants."github.pr"]
 scope = { repos = ["example-org/example-repo"] }
 limits = { per_day = 20 }
@@ -637,9 +637,9 @@ agent grants, and `--check-config` CLI exit codes.
 - **Listener startup order & atomic permissions:** Bind and listen on
   `front_sock` (`fchmod 0666` before/at bind) and every `[agents.*]` socket
   (`0660`, inside tmpfiles setgid directory) **before** binding `register_sock`
-  (`0600`), so `sb-runner` connecting to `register_sock` always sees
+  (`0600`), so `hostside-runner` connecting to `register_sock` always sees
   `front_sock` ready. Direct `[agents.*]` listeners enforce the same HTTP/1.1
-  framing bounds as `sb-cap-front` (`64` headers / `16 KiB`, `30 s` header
+  framing bounds as `hostside-gateway-front` (`64` headers / `16 KiB`, `30 s` header
   timeout, `16 MiB` body cap, `300 s` request timeout).
 - **`register.sock` server:**
   - Verify `SO_PEERCRED.uid == runner_uid` on `accept()`; close unread
@@ -653,7 +653,7 @@ agent grants, and `--check-config` CLI exit codes.
   - **`sync`:** Advance `active_conn_id = conn_id`. Validate each slot and each
     grant individually: apply valid slots/grants atomically, drop any individual
     capability that fails menu/ceiling/scope validation (fail-closed) with an
-    error log and `sb_cap_sync_rejected_total` bump, preserve `counters` for
+    error log and `hostside_gateway_sync_rejected_total` bump, preserve `counters` for
     matching `(slot, uid, principal.session)`, cancel in-flight requests for
     removed slots/grants, and reply `{"ok":true}` (`H-16`).
   - **`set`:** Reject if `conn_id != active_conn_id`. Validate `principal`
@@ -716,9 +716,9 @@ agent grants, and `--check-config` CLI exit codes.
 #### Refusal-word and HTTP status mapping (aligned with `crates/broker/src/audit.rs::CAP_WORDS`)
 
 `register.sock` `clear.caps.refused` emits ONLY `CAP_WORDS` keys so
-`sandbox-broker` records 100% of refusals without silent drops:
+`hostside` records 100% of refusals without silent drops:
 
-| `CAP_WORDS` key (broker + `sb-cap`) | HTTP status | Meaning |
+| `CAP_WORDS` key (broker + `hostside-gateway`) | HTTP status | Meaning |
 |---|---|---|
 | `not_granted` | `403` | Capability not in caller's active grants (or unregistered UID) |
 | `scope` | `403` | Placeholder, `repos`, `allow_prefixes`, or Git ref policy violation |
@@ -732,8 +732,8 @@ agent grants, and `--check-config` CLI exit codes.
 | `upstream_timeout` | `504` | Upstream connect/response timeout |
 | `other` | `500` | Internal error or `front.sock` unstripped `Capability-*` invariant failure |
 
-*Acceptance (`R-16`):* integration tests driving `sb-cap` with `sb-runner`'s
-real `CapRegistry` + `sb-cap-front` + `sandbox-broker`'s `audit::caps` verifier
+*Acceptance (`R-16`):* integration tests driving `hostside-gateway` with `hostside-runner`'s
+real `CapRegistry` + `hostside-gateway-front` + `hostside`'s `audit::caps` verifier
 covering `sync` (including partial invalid-slot resilience), `set`, live
 narrowing, `clear` counter preservation through `broker.db`, unknown `<cap>`
 flooding into `"(others)"`, `GET /_grants`, stale-connection EOF non-wipe,
@@ -758,7 +758,7 @@ runner-crash EOF wipe, and < 200 ms cancellation of a slow upstream on revoke.
   - Mint scoped installation token via the `H-15` hardened `hyper` +
     `tokio-rustls` client (`POST <api_base>/app/installations/{id}/access_tokens`)
     with `Authorization: Bearer <jwt>`, `Accept: application/vnd.github+json`,
-    `User-Agent: sb-cap`, and JSON body:
+    `User-Agent: hostside-gateway`, and JSON body:
     ```json
     {
       "repositories": ["<repo>"],
@@ -846,7 +846,7 @@ cache flush, and zero token leakage in logs/errors.
     already validated `<= 4 KiB` at `set`/`sync`/`--check-config`, never
     silently dropped)*
 - Rejects HTTP/1.0 and close-delimited backend responses (matching
-  `sb-cap-front`), strips hop-by-hop and `Set-Cookie` headers on the response,
+  `hostside-gateway-front`), strips hop-by-hop and `Set-Cookie` headers on the response,
   streams back with `Content-Length` or chunked framing, and cancels on revoke.
 
 #### `git_push` and `git_fetch` + `git-remote-cap` fetch support (`R-19`)
@@ -918,7 +918,7 @@ cache flush, and zero token leakage in logs/errors.
 
 *Acceptance (`R-19`):* local end-to-end tests running real `git clone`,
 `git clone --depth 1`, `git fetch`, and `git push` (with and without `.git`
-suffix) through `git-remote-cap` → `sb-cap` → a local bare repo served by
+suffix) through `git-remote-cap` → `hostside-gateway` → a local bare repo served by
 `git http-backend`, covering default-branch checkout via `symref`, shallow
 `$GIT_DIR/shallow` integrity, incremental no-op fetch, allowed branch push,
 blocked `main`/tag/delete/prefix pushes, `--dry-run` refusal via `unsupported`,
@@ -942,7 +942,7 @@ and > 16 MiB fetch streaming.
     (`429 quota`)—zero TOCTOU race and zero blocking of Tokio worker threads.
   - Grants omitting a limit field inherit the menu `ceiling` (`Q-37`); grants
     specifying a limit above `ceiling` are refused (`P-17`).
-- **30-day private SQLite audit (`/var/lib/sb-cap/audit.db`, mode `0600`):**
+- **30-day private SQLite audit (`/var/lib/hostside-gateway/audit.db`, mode `0600`):**
   - Schema (`cap_audit`): `id`, `ts_ms`, `caller_kind` (`vm` | `host`), `agent`,
     `sandbox`, `session`, `capability`, `method`, `target` (bounded <= 256
     chars: normalized `owner/repo` or route path without query string—never
@@ -951,51 +951,51 @@ and > 16 MiB fetch streaming.
     `req_bytes`, `resp_bytes`.
   - Background sweep prunes `cap_audit` and old `daily_usage` rows past
     `audit.retention_days` (default 30) hourly.
-  - CLI subcommand `sb-cap audit [--agent ...] [--sandbox ...] [--since ...]`
+  - CLI subcommand `hostside-gateway audit [--agent ...] [--sandbox ...] [--since ...]`
     escapes control characters on output (matching `crates/broker/src/admin.rs`).
   - **Shared logs (`G-9`):** journald/stderr logs closed words and counts only;
     upstream HTTP client errors are classified into closed error words (never
     logging raw `Display` text containing URLs, placeholders, or query params).
 - **Prometheus metrics (`metrics_listen`, loopback only):**
-  - `sb_cap_requests_total{agent,capability,outcome}`
-  - `sb_cap_refusals_total{agent,word}`
-  - `sb_cap_sync_rejected_total`
-  - `sb_cap_active_slots`
-  - `sb_cap_inflight_requests`
-  - `sb_cap_github_token_mints_total{outcome}`
-  - `sb_cap_register_connected` (`0` or `1`)
+  - `hostside_gateway_requests_total{agent,capability,outcome}`
+  - `hostside_gateway_refusals_total{agent,word}`
+  - `hostside_gateway_sync_rejected_total`
+  - `hostside_gateway_active_slots`
+  - `hostside_gateway_inflight_requests`
+  - `hostside_gateway_github_token_mints_total{outcome}`
+  - `hostside_gateway_register_connected` (`0` or `1`)
 
 *Acceptance (`R-20`):* tests verifying concurrent `per_day` atomicity under 32
 parallel requests (never exceeding `per_day`), `concurrent` and `per_minute`
 enforcement across `set`/`sync`, SQLite `0600` permissions and 30-day pruning,
-`sb-cap audit` control-char escaping, and zero sensitive strings in tracing
+`hostside-gateway audit` control-char escaping, and zero sensitive strings in tracing
 output.
 
 ### 6.6 Systemd unit, tmpfiles, and live KVM proof (`R-21`)
 
 - **Socket directory via `tmpfiles.d` (NOT `RuntimeDirectory=`):**
-  Add `deploy/sb-cap.tmpfiles.conf`:
+  Add `deploy/hostside-gateway.tmpfiles.conf`:
   ```text
-  d /run/sb-cap               0755 sb-cap sb-cap -
-  d /run/sb-cap/agents        0755 root   root   -
-  # d /run/sb-cap/agents/agent-b 2750 sb-cap agent-b -
+  d /run/hostside-gateway               0755 hostside-gateway hostside-gateway -
+  d /run/hostside-gateway/agents        0755 root   root   -
+  # d /run/hostside-gateway/agents/agent-b 2750 hostside-gateway agent-b -
   ```
-  Using `tmpfiles.d` preserves `/run/sb-cap`'s directory inode across
-  `systemctl restart sb-cap` so `sb-runner`'s `ProtectSystem=strict` +
-  `ReadWritePaths=... -/run/sb-cap` bind-mount never goes stale during hot
+  Using `tmpfiles.d` preserves `/run/hostside-gateway`'s directory inode across
+  `systemctl restart hostside-gateway` so `hostside-runner`'s `ProtectSystem=strict` +
+  `ReadWritePaths=... -/run/hostside-gateway` bind-mount never goes stale during hot
   restarts.
-- **Systemd unit (`deploy/sb-cap.service`):**
-  Unprivileged user `sb-cap`, `UMask=0007`, `StateDirectory=sb-cap` (`0700`),
-  `ReadWritePaths=/var/lib/sb-cap /run/sb-cap` (plus operator-configured
+- **Systemd unit (`deploy/hostside-gateway.service`):**
+  Unprivileged user `hostside-gateway`, `UMask=0007`, `StateDirectory=hostside-gateway` (`0700`),
+  `ReadWritePaths=/var/lib/hostside-gateway /run/hostside-gateway` (plus operator-configured
   external backend Unix socket paths, e.g. `-/run/fetcher`),
   `NoNewPrivileges=true`, `CapabilityBoundingSet=`, `ProtectSystem=strict`,
   `ProtectHome=true`, `PrivateTmp=true`, `PrivateDevices=true`,
   `ProtectProc=invisible`, `MemoryDenyWriteExecute=true`,
   `SystemCallFilter=@system-service`,
   `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK` (`AF_NETLINK`
-  for `sb_addr::interface_prefixes()`), `Before=sb-runner.service`.
+  for `hostside_addr::interface_prefixes()`), `Before=hostside-runner.service`.
 - **Live KVM proof (`scripts/kvm_proof.sh`):**
-  Run the real `sb-cap` binary (with `allow_private = true` on a local mock
+  Run the real `hostside-gateway` binary (with `allow_private = true` on a local mock
   GitHub App + `git http-backend` bare repo + local Unix backend) under real
   Firecracker KVM proving end-to-end:
   1. `git clone cap::github/test-org/test-repo` and `git clone --depth 1` (`git.fetch`)
@@ -1006,7 +1006,7 @@ output.
      / `Capability-Scope` headers and stripped spoofed headers
   6. `GET /_grants`, live `control revoke` cancelling an in-flight streaming
      `backend` call, `broker.db` recording `CAP_WORDS` refusals on `clear`, and
-     `sb-cap` hot-restart preserving a running VM's grants via `register.sock`
+     `hostside-gateway` hot-restart preserving a running VM's grants via `register.sock`
      `sync`.
 
 ---
@@ -1023,10 +1023,10 @@ Stage 4 (the helper's fetch, the image, the live proof).*
 the `backend` kind over Unix sockets. It is the part that needs no credential
 and no network, and the part that carries tools, private ones included. It is
 **built**: `crates/cap-gateway`, [docs/cap.md](../cap.md),
-`deploy/sb-cap.{service,tmpfiles.conf,toml}`, and the live proof. Its unit
+`deploy/hostside-gateway.{service,tmpfiles.conf,toml}`, and the live proof. Its unit
 denies it every network but loopback. `backend` to an `http` upstream waits
 for Stage 2's client. Before Stage 2, `address.rs` and `interfaces.rs` move
-out of `sb-proxy` into a crate of their own, so the process that holds tokens
+out of `hostside-proxy` into a crate of their own, so the process that holds tokens
 links the address rule and not the proxy's parsers (review finding `F-10`,
 amending `Q-42`).*
 
@@ -1035,9 +1035,9 @@ amending `Q-42`).*
    (`sync` per-slot fail-closed, `set` fail-loud, `clear` + `CAP_WORDS` +
    `"(others)"` bucketing), `front.sock` + direct `[agents.*]` sockets +
    `GET /_grants`, `QuotaState` + `daily_usage` SQLite actor, 30-day `cap_audit`
-   + `sb-cap audit` CLI, and Prometheus metrics.
+   + `hostside-gateway audit` CLI, and Prometheus metrics.
 2. **Stage 2 — Hardened outbound client & auth providers (`static` + `github_app`):**
-   `hyper` + `tokio-rustls` client with `name.` lookup → `sb_addr::judge_lookup`
+   `hyper` + `tokio-rustls` client with `name.` lookup → `hostside_addr::judge_lookup`
    → connect-to-judged-IP → TLS SNI/WebPKI, `Policy::none()`, HTTP/1.0 and
    close-delimited rejection, `0600` secret/PEM loader with `SIGHUP` reload,
    `ring` RS256 JWT signer, and singleflight LRU `github_app` token minter
@@ -1049,16 +1049,16 @@ amending `Q-42`).*
 4. **Stage 4 — `git-remote-cap` streaming `fetch` + image rebuild + live KVM proof:**
    Extend `crates/agent/src/bin/git_remote_cap.rs` (`fetch`, `option depth`,
    `symref`, `^{}` filter, streaming `side-band-64k` → `git index-pack --stdin`,
-   `$GIT_DIR/shallow`), add `deploy/sb-cap.service` + `deploy/sb-cap.tmpfiles.conf`,
+   `$GIT_DIR/shallow`), add `deploy/hostside-gateway.service` + `deploy/hostside-gateway.tmpfiles.conf`,
    rebuild `sandbox-base.ext4`, and verify all flows live in `scripts/kvm_proof.sh`.
 
 ---
 
 ## 8. Open questions
 
-- **Q-37** — *answered (2026-12-01, review):* Every menu capability in `sb-cap`
+- **Q-37** — *answered (2026-12-01, review):* Every menu capability in `hostside-gateway`
   MUST declare explicit ceilings (`per_day`, `concurrent`, body/response caps);
-  grants in `sandbox-broker` omitting `limits` (matching existing
+  grants in `hostside` omitting `limits` (matching existing
   `GrantCfg::limits` default `{}`) inherit the menu's `ceiling`, and any grant
   limit above `ceiling` is refused (`P-17`, `R-15`).
 - **Q-38** — *answered (2026-12-01, review):* `per_day` is scoped per
@@ -1075,11 +1075,11 @@ amending `Q-42`).*
   eventually accept `source.git.url = "cap::github/owner/repo"` (running
   `git clone` via `git-remote-cap` during create when `git.fetch` is granted)?
   *Working position:* defer to a follow-up after Stage 4 so Proposal 0005 leaves
-  `sandbox-broker` untouched.
-- **Q-42** — *answered (2026-12-01, review):* `sb-cap` depends directly on
-  `sb-proxy` for `address::judge_lookup` and `interface_prefixes()` (with
-  `AF_NETLINK` in `deploy/sb-cap.service` and connect-time IP pinning in `H-15`;
-  `sb-runner` continues to link neither).
+  `hostside` untouched.
+- **Q-42** — *answered (2026-12-01, review):* `hostside-gateway` depends directly on
+  `hostside-proxy` for `address::judge_lookup` and `interface_prefixes()` (with
+  `AF_NETLINK` in `deploy/hostside-gateway.service` and connect-time IP pinning in `H-15`;
+  `hostside-runner` continues to link neither).
 
 - **Q-44 A whole owner in `scope.repos`?** — **answered (2026-12-02, owner:
   "sure"):** yes. A grant may name `example-org/*`, for a bot that works on
@@ -1095,12 +1095,12 @@ amending `Q-42`).*
 
 | Date | Change | Why |
 |---|---|---|
-| 2026-12-01 | Initial draft (`0005-capability-gateway.md`) | Specifying `sb-cap` (`crates/cap-gateway`) for host-side capability policy enforcement, GitHub App token minting, pluggable backends, and `git.push` + `git.fetch` |
+| 2026-12-01 | Initial draft (`0005-capability-gateway.md`) | Specifying `hostside-gateway` (`crates/cap-gateway`) for host-side capability policy enforcement, GitHub App token minting, pluggable backends, and `git.push` + `git.fetch` |
 | 2026-12-01 | Folded in independent adversarial review (`F-1`–`F-15`) | Aligned refusal words with `audit::CAP_WORDS` (`F-1`), made `sync` per-slot fail-closed (`F-2`), tightened `backend` segment-boundary prefixes & uniform `H-17` path/header rules (`F-3`), fixed `.git` suffix / case-folding / owner-bound `installations` / mandatory `permissions` (`F-4`), hardened `git-receive-pack` pkt-line & header allowlist (`F-5`), fixed `git-remote-cap` `fetch`/`symref`/`option`/`shallow` design (`F-6`), replaced `RuntimeDirectory=` with `tmpfiles.d` + `AF_NETLINK` (`F-7`), specified connect-to-judged-IP `hyper`+`rustls` client (`F-8`), separated `daily_usage` & `QuotaState` (`F-9`), added `"(others)"` counter bucketing + `GET /_grants` + `valid_cap_name` (`F-10`), made `Capability-Scope` <= 4 KiB fail-closed + global body budget (`F-11`), fixed JWT 540 s TTL / `ring` / `SIGHUP` (`F-12`–`F-15`), and settled `Q-37`–`Q-40`, `Q-42` |
 | 2026-12-02 | Stage 1 built and proven (the core and `backend` over Unix sockets), and the proposal read against it (a review). Added §2.3 (what ships here), `K-23` (a push is code execution in CI), `K-24` (the menu is the outer wall), `K-25` (comments as commands), `K-26` (a tool's meaning is its own), `Q-44`; amended `R-15` (`conf_dir`, the menu's owner, `description`, kinds not built are refused, `workflows` refused, a `repos` ceiling), `R-16` (a stranger closed unread, the refusal header, `/_grants`, bodies, the audit's shape), §7 (Stage 1's scope; the address rule's own crate before Stage 2) | owner's request for an assessment and a start on the build: "i am not so fussed about engineering decisions, only really interested in capabilities we build and real honest security boundaries" |
 | 2026-12-02 | `Q-44` answered (a whole owner, `owner/*`, is allowed; `R-15` says its one form). `K-23` amended: which repositories is the App's installation's to say, what a push sets running is each repository's. The stand-in `scripts/fake_cap_service.py` removed | owner's answers to the review's open items |
 | 2026-12-02 | Stages 2 to 4 built. Amended `R-15`, `R-17`, `R-19` and §7 as built (a `backend` is a Unix socket and nothing else; every header of a Git call is the gateway's own; the day's count is taken last; a push's defaults are the narrow ones; the helper keeps a tag's peeled line and fails the fetch flags it does not honour). Status: built, not yet run against GitHub, not deployed | owner: "complete the work for proposal 005" |
 | 2026-12-02 | Stages 2 to 4 reviewed as built (a review) and fixed the same day: `H-19` amended (a token's `permissions` are an allowlist of repository permissions; an `http_route` never holds `contents = "write"`; `allow_delete` needs `allow_update_existing`); the audit bounded and kept for a call whose caller hung up; a call whose caller stops reading cut on revoke and at 300 s; connection limits for host agents and a reserve on `front.sock`; a mint's answer must state its permissions; `ca_file` and the menu's files judged as read; rerouting and method-override headers never reach a tool or an API; `git-remote-cap` keeps server text to one line; a CI workflow runs the tests | owner: "we own the 0005 work"; the three policy calls are his (2026-12-02) |
 | 2026-12-02 | Read again as merged (a second read): one caller holds at most a quarter of the room for request bodies read whole (`R-20`'s shared 64 MiB); the metrics listener serves 16 connections at once, each for 5 s at most. docs/cap.md gains a known gap: an `http_route`'s body is not read. `H-19` amended: a `git_push` must name a `branch_prefix` | owner: a fresh read of the merged work; the prefix and the documented gap are his calls (2026-12-02) |
-| 2026-12-04 | Deployed on the first host with an empty menu, from `main` (the first run of `deploy/sb-cap.service` under systemd). Nothing had talked to GitHub yet; the live check was the next step. |
+| 2026-12-04 | Deployed on the first host with an empty menu, from `main` (the first run of `deploy/hostside-gateway.service` under systemd). Nothing had talked to GitHub yet; the live check was the next step. |
 | 2026-12-04 | Run against GitHub itself, from a real guest on the first host, on one private scratch repository. One thing differed from this text and from `docs/cap.md`: a token that opens a pull request on a private repository needs `contents: read` beside `pull_requests: write` (GitHub answers `422`, "not all refs are readable", without it). §6's example menu is corrected. |

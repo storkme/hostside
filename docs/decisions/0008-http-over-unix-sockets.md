@@ -28,7 +28,7 @@ the broker over the network, by TCP and a bearer token each; since
 The reasons, as given to the owner: the socket gives identity and no network
 exposure; HTTP gives status codes, streaming (ND-JSON lines), long-poll
 (`/v1/notices?wait=`), the `Upgrade` that `open` needs
-(`Upgrade: sb-agent`), and curl; it is the convention of Docker's and
+(`Upgrade: hostside-agent`), and curl; it is the convention of Docker's and
 Firecracker's own APIs; gRPC and ttRPC need codegen, and JSON-RPC has no
 streaming or upgrade.
 
@@ -37,7 +37,7 @@ streaming or upgrade.
 | link | style | why |
 |---|---|---|
 | an agent to the broker (`/v1`); the broker to the runner | HTTP/1.1 and JSON over a Unix socket | the reasons above |
-| the broker to a guest's agent, through `open`; the runner's `ready` and `halt` | the framed protocol, `sb-proto` (ADR-0003) | a vsock carries no half-close, so every end is a frame; output and files cross as bytes in frames; the agent, a static PID 1, needs no HTTP stack |
+| the broker to a guest's agent, through `open`; the runner's `ready` and `halt` | the framed protocol, `hostside-proto` (ADR-0003) | a vsock carries no half-close, so every end is a frame; output and files cross as bytes in frames; the agent, a static PID 1, needs no HTTP stack |
 | the runner to its proxy | JSON lines on the child's stdin and stdout | a parent and its child, a handful of control lines, no socket to bind or guard: the pipe is the identity (ADR-0007) |
 
 ## Consequences

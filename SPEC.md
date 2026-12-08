@@ -1,4 +1,4 @@
-# sandbox-broker: spec
+# hostside: spec
 
 *This is the broker's design specification: what `/v1` offers a client, and
 what the broker does about the runner, the sweep, the audit and the metrics,
@@ -39,13 +39,13 @@ Why one service rather than a client in each agent:
 | | |
 |---|---|
 | host | the machine the broker runs on |
-| user | `sandbox-broker`, unprivileged, its own group |
-| binary | `/opt/sandbox-broker/sandbox-broker` (dynamic glibc) |
-| config | `/etc/sandbox-broker/config.toml` ([deploy/config.toml](deploy/config.toml) is the example) |
-| state | `/var/lib/sandbox-broker/broker.db` (SQLite, WAL; mode 0600, in a 0700 directory: the audit is in it) |
-| sockets | `/run/sandbox-broker/<agent>/api.sock`, one per agent |
+| user | `hostside`, unprivileged, its own group |
+| binary | `/opt/hostside/hostsided` (dynamic glibc) |
+| config | `/etc/hostside/config.toml` ([deploy/config.toml](deploy/config.toml) is the example) |
+| state | `/var/lib/hostside/broker.db` (SQLite, WAL; mode 0600, in a 0700 directory: the audit is in it) |
+| sockets | `/run/hostside/<agent>/api.sock`, one per agent |
 | metrics | `127.0.0.1:<port>/metrics`, Prometheus text |
-| runner | each `[runners.<name>]`'s Unix socket (`/run/sb-runner/api.sock`): the runner's API, which admits the broker's uid alone |
+| runner | each `[runners.<name>]`'s Unix socket (`/run/hostside-runner/api.sock`): the runner's API, which admits the broker's uid alone |
 | egress | none: the broker dials nothing on the network. See *The runner*. |
 | unit | systemd, `Restart=always`, the usual hardening (`ProtectSystem=strict`, `NoNewPrivileges`, etc.) |
 
@@ -53,9 +53,9 @@ Why one service rather than a client in each agent:
 and every listener is a Unix socket (`listen = { path, uid }`; `kind` is
 optional since 2026-12-06, and `"unix"`, the only kind, is its default),
 
-- systemd-tmpfiles creates `/run/sandbox-broker/<agent>/`, owned by
-  `sandbox-broker` with the agent's configured group and mode `2750`
-  (setgid). The sockets are `/run/sandbox-broker/assistant/api.sock`,
+- systemd-tmpfiles creates `/run/hostside/<agent>/`, owned by
+  `hostside` with the agent's configured group and mode `2750`
+  (setgid). The sockets are `/run/hostside/assistant/api.sock`,
   `…/chatbot-a/api.sock` and `…/chatbot-b/api.sock`. No client sends an
   `Authorization` header, and a listener must not require one. The socket
   inherits the agent's group, so the broker needs no `CAP_CHOWN`, and the
@@ -64,12 +64,12 @@ optional since 2026-12-06, and `"unix"`, the only kind, is its default),
   - This uid check is what keeps out **other uids in the agent's group**.
   - The uid check does **not** guard against processes that run as the
     agent's own uid, such as its children. Against those, the only guard is
-    a mount mask on `/run/sandbox-broker` in the client's own sandboxing,
+    a mount mask on `/run/hostside` in the client's own sandboxing,
     added only when the directory exists.
   - **Two agents may share a uid** (`chatbot-a` and `chatbot-b` do), so the uid
     check cannot tell them apart; the socket does. Each of their processes
     sees only its own socket directory: an empty tmpfs over
-    `/run/sandbox-broker`, and its own directory bound back (a drop-in over
+    `/run/hostside`, and its own directory bound back (a drop-in over
     each client's own unit, kept with the client's deployment; proven live
     on 2026-11-29).
   - A listener maps to exactly one agent in config. Nothing a request says
@@ -85,24 +85,24 @@ optional since 2026-12-06, and `"unix"`, the only kind, is its default),
 
 The broker's one peer is the runner (docs/runner.md): HTTP/1.1 over its Unix
 socket, JSON bodies, one connection per call. A guest's agent is reached by
-the runner's `open` (`POST /v1/vms/{id}/open`, `Upgrade: sb-agent`), after
+the runner's `open` (`POST /v1/vms/{id}/open`, `Upgrade: hostside-agent`), after
 which the connection carries the agent's frames (docs/engine.md, *The
 protocol*; the codec, type numbers, refusal words and bodies are the
-`sb-proto` crate, `crates/proto`). One operation, one connection.
+`hostside-proto` crate, `crates/proto`). One operation, one connection.
 
 - **Config**: `[runners.<name>] socket = "…"`; an agent names its runner
   with `runner = "<name>"` (G-10: the agent's setting, never the request's),
   optional while one runner is configured. A key the broker no longer knows
   (the Vercel days' `vercel_api`, `token_file`, `project_id`, `region`,
   `egress_proxy`) is refused, so an old config fails loudly, at
-  `sandbox-broker --check-config` first. The renames of 2026-12-06 are the
+  `hostsided --check-config` first. The renames of 2026-12-06 are the
   exception (`[cap_groups.<name>]` for `[budgets.<name>]`, an agent's
   `cap_group` for `budget` and `switch` for `widen`, and the `_mb` size keys
   for `_mib`): an old name is still taken, and `--check-config` says and the
   start logs one line per old name (`<file>: `old` is now `new`; the old
   name is accepted for now`) — `--check-config`'s on stderr, a warning
-  behind the program's name (`sandbox-broker: WARNING: <file>: …`), as
-  `sb-cap`'s, so stdout stays the report — and a key given under both names
+  behind the program's name (`hostside: WARNING: <file>: …`), as
+  `hostside-gateway`'s, so stdout stays the report — and a key given under both names
   is refused, naming both.
 - **Nothing a response names is ever dialled.** The broker builds every path
   from its own table (`v-<tag>-<n>`, the runner's name); every answer is
@@ -157,8 +157,8 @@ open*.) Each slot is taken before the runner or the agent is asked,
 and given back when the call ends, however it ends. One past the cap is
 refused at once with `broker_quota` (`cap: "long_calls"`), never queued: it
 clears as the agent's own long calls end, so retry later rather than give
-up. `sandbox_broker_long_calls{agent}` shows the slots in use;
-`sandbox-broker --check-config` prints every agent's cap and their sum.
+up. `hostside_long_calls{agent}` shows the slots in use;
+`hostsided --check-config` prints every agent's cap and their sum.
 
 **When the client hangs up** (2026-11-14; step 3):
 
@@ -232,7 +232,7 @@ bodies noted.
 | PUT | `/v1/sandboxes/{name}/files?cwd=<dir>` | tar.gz body, ≤ 32 MiB | 204; refused while the profile is allow-all |
 | GET | `/v1/sandboxes/{name}/files?path=<p>&cwd=<dir>` | | the file's bytes (`application/octet-stream`) |
 | POST | `/v1/sandboxes/{name}/commands` | see *Commands* | an ND-JSON stream, or `{"id", "status"}` when `detach` |
-| POST | `/v1/sandboxes/{name}/stream` | `Upgrade: sb-stream`; `?unix=<path>` or `?port=<n>` | 101 and a raw bidirectional byte stream; see *Stream* |
+| POST | `/v1/sandboxes/{name}/stream` | `Upgrade: hostside-stream`; `?unix=<path>` or `?port=<n>` | 101 and a raw bidirectional byte stream; see *Stream* |
 | GET | `/v1/sandboxes/{name}/commands` | | `{"commands": [command…]}`, newest first |
 | GET | `/v1/sandboxes/{name}/commands/{id}` | `?wait=true` or `?wait=<s>` | the command object |
 | GET | `/v1/sandboxes/{name}/commands/{id}/logs` | `?tail_bytes=N` | an ND-JSON stream |
@@ -531,7 +531,7 @@ which may name a path of its host's, stays in the broker's log).
 | `broker_upstream` | 502 | the runner failed or did not answer, or the guest closed a connection mid-call: `upstream_status` and `upstream_code` are the runner's (null when it did not answer). Nothing is mirrored any more: always 502 |
 | `broker_disk_full` | 507 | the workspace had no room for an upload |
 | `broker_internal` | 500 | a broker bug (or a call the runner refused as badly built) |
-| `broker_client_gone` | 499 (nobody receives it) | the client hung up while a call that only reads was still waiting, so the call was dropped (*Long calls*). It exists for the broker's log and `sandbox_broker_refusals_total`. |
+| `broker_client_gone` | 499 (nobody receives it) | the client hung up while a call that only reads was still waiting, so the call was dropped (*Long calls*). It exists for the broker's log and `hostside_refusals_total`. |
 | `broker_stream_cap` | (none; a stream line) | the last line of a command or logs stream that hit `stream_byte_cap`, or of a command whose log reached the agent's cap. The command is killed. See *Byte caps on streams*. |
 | `broker_resume_policy` | 409 | **reserved, never sent** since step 3: a resume's network needs no readback, as the proxy's list is the policy |
 
@@ -638,7 +638,7 @@ How the runner's and the agent's words map:
   time the sandbox is running, nobody heard its name, so the broker deletes
   it (stopping it first, as any delete does) rather than leave it to idle
   or, if persistent, be kept. Counted in
-  `sandbox_broker_creates_undone_total` and recorded as a `create_undone`
+  `hostside_creates_undone_total` and recorded as a `create_undone`
   event. The broker can't see a client that goes after that check, so a
   client that gave up on a create still looks at its list.
 - **Calls that change one sandbox take turns:** create, delete, stop,
@@ -832,8 +832,8 @@ asked to start or resume the guest, so a timed-out boot has the same principal.
 ## Stream
 
 `POST /v1/sandboxes/{name}/stream` requires an HTTP/1.1 upgrade with
-`Upgrade: sb-stream`, no request body, and exactly one query target:
-`unix=/run/...` or `/work/...`, or `port=1..65535`. The broker refuses `/run/sb`,
+`Upgrade: hostside-stream` (`sb-stream`, its old name, is accepted until the next release, and the 101 answers with the token the request sent), no request body, and exactly one query target:
+`unix=/run/...` or `/work/...`, or `port=1..65535`. The broker refuses `/run/hostside`,
 `/work/.sb`, port 1080 and port 2500, and the agent refuses invalid or reserved
 targets. It routes through the guest agent to the target; it does not reach
 the runner's or capability service's control sockets. A malformed target or upgrade
@@ -1038,11 +1038,11 @@ naming them (a grant that takes a named scope says so:
 `git.fetch (scope repo)`) and that none reaches a sandbox unless a create
 names it or the agent's `default_grant_set` gives it (the
 set and its grants, when there is one). A named scope no grant uses is a
-warning on stderr, behind the program's name (`sandbox-broker: WARNING:
+warning on stderr, behind the program's name (`hostside: WARNING:
 <file>: agent <name>: scope <scope> is not used by any grant`), not an
 error.
 
-- **Kept as is for now** (the owner, 2026-11-09: "leave the cpu budgets in place for now i think. let's see how it pans out"). Revisit with real usage from `/v1/status` and `sandbox_broker_cpu_ms_month`.
+- **Kept as is for now** (the owner, 2026-11-09: "leave the cpu budgets in place for now i think. let's see how it pans out"). Revisit with real usage from `/v1/status` and `hostside_cpu_ms_month`.
   A single Rust build can take several CPU minutes.
 - The broker knows agents, not a client's users or channels: a limit per
   user or per channel is the client's to keep.
@@ -1070,7 +1070,7 @@ for the metrics (*Metrics*).
 | condition | action | notice |
 |---|---|---|
 | on a runner but not in the table, with this database's own tag (`v-<tag>-<digits>`) | delete it (a row the broker gave up on, whose guest still runs, is stopped and ledgered first); log at error level. The pass waits 30 s for the runner's answer to the delete, all orphans at once, and leaves a slower one to the next pass: the rows below, the cuts and the stops of other sandboxes are behind it | none; metric |
-| on a runner, not in the table, and NOT of this database's tag (another broker's, a fresh database's, a hand-run guest) | log once; never delete | none; metric (`sandbox_broker_foreign_sandboxes`) |
+| on a runner, not in the table, and NOT of this database's tag (another broker's, a fresh database's, a hand-run guest) | log once; never delete | none; metric (`hostside_foreign_sandboxes`) |
 | in the table but gone from its runner | mark gone | `stopped` (reason `sweep`) |
 | running in the table, but the runner has it stopped (its deadline, a crash, the grace run out, the runner's restart) | ledger its `last_end.usage`; mark stopped; its running commands lost | `stopped`, reason `timeout` (`deadline`), `crash` (`crash`, `killed`) or `host_restart` (`runner_restart`) |
 | the broker's own row (stopped, or not live at all), but the runner runs its guest: a resume or create whose answer was never recorded | stop it and record its usage; a stopped row keeps it as its last session | none; metric |
@@ -1313,7 +1313,7 @@ logs), kills and notices are not kept:
 | `release` | `by: "control"`: the operator cleared a hold (written only if it was held) |
 | `resume` | `was`, `profile` (the one it booted under), `disk_mb` (a growth, if any) |
 | `delete` | `was` |
-| `session` | one per session whose end is ledgered (any end: a stop, a delete, the sweep's, a deadline or a crash it saw): `session`, `end` (the word of `sandbox_broker_guest_ends_total`), `runner_reason`, `usage` (as the stop's answer has it), `names`: the hostnames its proxy granted and refused, and `caps`: per-grant `{"granted": n, "refused": {"<word>": n}}` counters from the runner, each bounded to 256 names plus `"(others)"` (docs/runner.md, *The library*), and to 20 KiB (`names`) and 8 KiB (`caps`) of JSON: a list over that keeps the entries something was granted under first, then the refused-only ones while they fit, and adds the counts of the rest to `"(others)"`, so a guest that makes its proxy refuse many long names shortens that list and nothing else of the row |
+| `session` | one per session whose end is ledgered (any end: a stop, a delete, the sweep's, a deadline or a crash it saw): `session`, `end` (the word of `hostside_guest_ends_total`), `runner_reason`, `usage` (as the stop's answer has it), `names`: the hostnames its proxy granted and refused, and `caps`: per-grant `{"granted": n, "refused": {"<word>": n}}` counters from the runner, each bounded to 256 names plus `"(others)"` (docs/runner.md, *The library*), and to 20 KiB (`names`) and 8 KiB (`caps`) of JSON: a list over that keeps the entries something was granted under first, then the refused-only ones while they fit, and adds the counts of the rest to `"(others)"`, so a guest that makes its proxy refuse many long names shortens that list and nothing else of the row |
 | `grants` | a change of active grant names: `from`, `to`; a control revoke has `by: "control"` |
 | `stream` | the target `unix` path or `port`; never its bytes |
 
@@ -1347,17 +1347,17 @@ logs), kills and notices are not kept:
 
 **The admin commands** read the database directly, opened read-only, so they
 work beside a running broker (WAL); they make nothing and migrate nothing.
-Run them as root or as the broker's user (`sudo -u sandbox-broker …`); the
+Run them as root or as the broker's user (`sudo -u hostside …`); the
 runner's list in `ps` answers the broker's uid alone.
 
-- `sandbox-broker audit [--config PATH] [--agent A] [--sandbox NAME] [--kind K]
+- `hostsided audit [--config PATH] [--agent A] [--sandbox NAME] [--kind K]
   [--since 1h|2d|ISO] [--json]`: the rows that pass, oldest first (the newest
   last, by the prompt), as a table (`TIME AGENT SANDBOX KIND WHAT`, the
   WHAT a line per kind) or, with `--json`, a JSON object a line (`id`, `at`,
   `at_ms`, `agent`, `sandbox`, `kind`, `details`). `--since` takes an age
   (`<n>` and `s`, `m`, `h`, `d` or `w`) or a UTC time (`2026-11-29`,
   `2026-11-29T14:00`, `…:SS`, a space for the `T`, a `Z` taken).
-- `sandbox-broker ps [--config PATH]`: every agent's sandboxes that hold a
+- `hostsided ps [--config PATH]`: every agent's sandboxes that hold a
   guest (starting, running, stopped and kept), with status, profile, vCPUs,
   sizes and last use, and under each its running commands with their age
   and argv (from the audit); beside each, what its runner's list says (its
@@ -1384,7 +1384,7 @@ agent or guest can reach:
 
 ```toml
 [control]
-listen = { path = "/run/sandbox-broker/control/api.sock", uid = "root" }   # `kind = "unix"` need not be written since 2026-12-06
+listen = { path = "/run/hostside/control/api.sock", uid = "root" }   # `kind = "unix"` need not be written since 2026-12-06
 stop_holds = true   # the default; false: a stop holds nothing
 share_agent_uid = false   # the default; true: the uid may be an agent's
 ```
@@ -1441,7 +1441,7 @@ write: a stop the runner cannot make because it no longer has the guest still
 leaves the sandbox held (a stop that fails with the guest still running holds
 nothing). The hold survives a restart; if config then has no `[control]`, the
 broker logs a warning at start with the count of held sandboxes, since nothing
-can release them. `sandbox-broker ps` marks a held one `HELD`, and `audit`
+can release them. `hostsided ps` marks a held one `HELD`, and `audit`
 prints a control stop's `held` and a `release` row in words.
 
 A revoke, a stop and a release take the sandbox's turn as any change does, behind a
@@ -1467,18 +1467,18 @@ row when stored grants were cut, and a `stop` row for a stop (`reason:
 notice: `done` (action `cut_network` or `cut_grants`, `by: "control"`) or
 `stopped` (reason `control`).
 
-**The operator's client.** `sandbox-broker control` speaks for the person
+**The operator's client.** `hostsided control` speaks for the person
 at the terminal, over that one socket:
 
 ```sh
-sandbox-broker control ls     [--config PATH | --socket PATH] [--json]
-sandbox-broker control revoke <sandbox> [--config PATH | --socket PATH]
-sandbox-broker control stop   <sandbox> [--config PATH | --socket PATH]
-sandbox-broker control release <sandbox> [--config PATH | --socket PATH]
+hostsided control ls     [--config PATH | --socket PATH] [--json]
+hostsided control revoke <sandbox> [--config PATH | --socket PATH]
+hostsided control stop   <sandbox> [--config PATH | --socket PATH]
+hostsided control release <sandbox> [--config PATH | --socket PATH]
 ```
 
 The socket comes from `--socket`, else from `[control]` in `--config`
-(default `/etc/sandbox-broker/config.toml`; a config without it is told
+(default `/etc/hostside/config.toml`; a config without it is told
 apart plainly). `ls` prints a table — every string of an agent's or a
 sandbox's escaped, as `audit` prints its rows — or, with `--json`, the
 answer as it came. Anything from 400 up, or a socket that will not answer,
@@ -1492,20 +1492,20 @@ evictions, `idle_stop`, `cut_network`, …), orphans found, creates undone,
 streams cut at the cap, unacked and stale notices, and CPU ms per agent
 this month.
 
-`sandbox_broker_refusals_total{agent,code}` has every code a call can be
+`hostside_refusals_total{agent,code}` has every code a call can be
 refused with (*Refusals*, and `broker_client_gone`) at 0 for every agent
 from the start, so a rule's `increase()` sees a code's first refusal.
 `broker_stream_cap` is not among them: it is a stream's last line, counted
-by `sandbox_broker_stream_truncated_total`.
+by `hostside_stream_truncated_total`.
 
 **Whether the sweep still runs.** When the sweep is on (`interval_secs`
-above 0), `sandbox_broker_sweep_last_end_timestamp_seconds` is a gauge: the
+above 0), `hostside_sweep_last_end_timestamp_seconds` is a gauge: the
 wall clock's time, in Unix seconds, at which the last pass ended; 0 from the
 broker's start until its first pass has ended. A pass that never ends moves
 it no further, and everything a pass does stops with it (the idle stops,
 the network cut, the runner's gauges below, which then keep their last
 values): alert on its age, `time() - …` over a few intervals.
-`sandbox_broker_sweep_seconds` is a histogram of a pass's time (`le` 0.1,
+`hostside_sweep_seconds` is a histogram of a pass's time (`le` 0.1,
 0.5, 1, 5, 15, 30, 120 and `+Inf`).
 
 **How long calls take.** Two histograms, with the same buckets (`le` 0.01,
@@ -1514,24 +1514,24 @@ first observation, since which steps an op takes is the code's to say.
 
 | histogram | |
 |---|---|
-| `sandbox_broker_request_seconds{op}` | a call's time from its request to its answer, by the op the request counter has; a streamed answer's is to its head. Not observed: a call that asked to wait (`?wait`: a notices long-poll, a command's wait, whose time is the client's choice), and a call refused as the caller's own (any 4xx: counted in the request and refusal counters). A 5xx is observed: its caller waited for it, so a runner call that ran into its limit shows as the op's tail |
-| `sandbox_broker_step_seconds{op,step}` | each step of a call, as its `Server-Timing` named it (`runner`, `boot`, `clone`, `exec`, `files`, `stream`), whatever the call's status |
+| `hostside_request_seconds{op}` | a call's time from its request to its answer, by the op the request counter has; a streamed answer's is to its head. Not observed: a call that asked to wait (`?wait`: a notices long-poll, a command's wait, whose time is the client's choice), and a call refused as the caller's own (any 4xx: counted in the request and refusal counters). A 5xx is observed: its caller waited for it, so a runner call that ran into its limit shows as the op's tail |
+| `hostside_step_seconds{op,step}` | each step of a call, as its `Server-Timing` named it (`runner`, `boot`, `clone`, `exec`, `files`, `stream`), whatever the call's status |
 
 When at least one agent has configured grants,
-`sandbox_broker_cap_refusals_total{agent,word}` counts the closed capability
+`hostside_cap_refusals_total{agent,word}` counts the closed capability
 service refusal words in ended sessions. The session audit keeps the same
 grant counters; no grant name is a metric label.
 
-`sandbox_broker_tainted_open{agent}` is a gauge: the agent's running
+`hostside_tainted_open{agent}` is a gauge: the agent's running
 sandboxes that are tainted and either not on `deny-all` or holding a grant
 whose configured `egress` is true (a profile since removed from config
 counts as not `deny-all`). Each sweep computes it with the other per-agent
 gauges.
 
-`sandbox_broker_long_calls{agent}` is a gauge: the agent's long calls open
+`hostside_long_calls{agent}` is a gauge: the agent's long calls open
 now, out of its `long_calls_max` (*Long calls*). It is read when `/metrics` is.
 
-`sandbox_broker_foreign_sandboxes` counts the guests on a runner that are
+`hostside_foreign_sandboxes` counts the guests on a runner that are
 not of this database's tag.
 
 **The runner's health**, per configured runner, labelled `runner` (its name
@@ -1542,18 +1542,18 @@ runner anything, and reads what the last sweep left (every `interval_secs`,
 
 | gauge | |
 |---|---|
-| `sandbox_broker_runner_up` | 1 when the runner answered both, else 0 |
-| `sandbox_broker_runner_slots_free` | its health's `slots_free`: guests it can start now |
-| `sandbox_broker_runner_guests_running` | the guests its list shows not `stopped` (`starting`, `running`, `stopping`), as its health's `running` counts them |
-| `sandbox_broker_runner_state_free_bytes` | `state_free_bytes`: room on its state filesystem |
-| `sandbox_broker_runner_disks_bytes` | `disks_bytes`: every guest's disk size, summed, running or stopped |
-| `sandbox_broker_runner_mem_available_bytes` | `mem_available_bytes`: the lesser of the host's and its cgroup's |
-| `sandbox_broker_runner_mem_budget_free_bytes` | `mem_budget_free_mib` in bytes: what of the runner's memory budget (its admission of guests, `limits.mem_budget_mib`) no guest holds; a create or start is refused `capacity` when its guest does not fit |
+| `hostside_runner_up` | 1 when the runner answered both, else 0 |
+| `hostside_runner_slots_free` | its health's `slots_free`: guests it can start now |
+| `hostside_runner_guests_running` | the guests its list shows not `stopped` (`starting`, `running`, `stopping`), as its health's `running` counts them |
+| `hostside_runner_state_free_bytes` | `state_free_bytes`: room on its state filesystem |
+| `hostside_runner_disks_bytes` | `disks_bytes`: every guest's disk size, summed, running or stopped |
+| `hostside_runner_mem_available_bytes` | `mem_available_bytes`: the lesser of the host's and its cgroup's |
+| `hostside_runner_mem_budget_free_bytes` | `mem_budget_free_mib` in bytes: what of the runner's memory budget (its admission of guests, `limits.mem_budget_mib`) no guest holds; a create or start is refused `capacity` when its guest does not fit |
 
 A runner that did not answer both is `up` 0 and has none of the other six
 until it does, rather than figures from an earlier pass.
 
-`sandbox_broker_guest_ends_total{reason}` counts each session's end the
+`hostside_guest_ends_total{reason}` counts each session's end the
 broker learns of, once (a stop that finds a session the sweep already
 recorded counts nothing). Every word is there from the start, at 0. Where
 the runner's `last_end` says the guest ended on its own or under it, its
@@ -1577,26 +1577,26 @@ word wins: a stop that finds the guest ended by its deadline is a
 | `other` | an end the runner gave a word the broker does not know |
 | `control` | the control socket's stop (`POST /control/v1/sandboxes/{name}/stop`), or a revoke whose swap the runner refused and that stopped the guest instead; its series is there from the start only when `[control]` is configured (*Control socket*) |
 
-`sandbox_broker_commands_total{agent,outcome}` counts each command's end
+`hostside_commands_total{agent,outcome}` counts each command's end
 once, whoever records it first (its stream, a wait, the watcher, a stop),
 by a closed `outcome`, every one at 0 for every agent from the start: the
 first that holds of `lost` (the guest ended under it), `oom`, `capped`,
 `signal` (a kill, a timeout), then `ok` (exit 0) or `nonzero`, and
 `spawn_failed` (the agent could not spawn it).
 
-`sandbox_broker_proxy_refusals_total{agent,word}` sums the refusals in each
+`hostside_proxy_refusals_total{agent,word}` sums the refusals in each
 ledgered session's names (*The audit*) by the proxy's closed refusal word
 (docs/runner.md, *Refusal words*: `greeting` … `cap`), every one at 0 for
 every agent from the start; a word the runner gives that is none of them is
 not counted. No name is a label.
 
-`sandbox_broker_control_actions_total{action}` counts what the control
+`hostside_control_actions_total{action}` counts what the control
 socket did (*Control socket*), at 0 from the start when `[control]` is
 configured: `revoke` (a swap to `deny-all`, or a stopped sandbox's stored
 profile forced closed), `revoke_stop` (a revoke whose swap the runner
 refused, and the fallback's stop), `stop` (the emergency stop, including one that only holds an already stopped sandbox) and `release` (a hold cleared).
 
-`sandbox_broker_create_seconds{agent}` is a histogram (`_bucket{le=…}`,
+`hostside_create_seconds{agent}` is a histogram (`_bucket{le=…}`,
 `_sum`, `_count`; `le` 1, 2, 3, 5, 10, 30, 60 and `+Inf`) of a create's time
 from its request to its guest running (the disk made or copied, the boot,
 the agent's `ready`; the clone after it is not in it). Only a create that
@@ -1608,12 +1608,12 @@ Every label is a closed word or an agent's name.
 
 - **Unit:** the rules (forced fields, refusals, tightening order, the
   secret-shape check, the paths a client sends), the frame codec and bodies
-  (`sb-proto`), the UTF-8 carry of stream lines, the table's migration and
+  (`hostside-proto`), the UTF-8 carry of stream lines, the table's migration and
   counters.
 - **Integration:** a fake runner (`crates/broker/tests/common/fake_runner.rs`): the
   runner's API on a Unix socket, guests in memory, and behind `open` a fake
   agent (`crates/broker/tests/common/fake_runner/agent.rs`) speaking the real protocol
-  through `sb-proto`: scripted commands, detached commands with logs,
+  through `hostside-proto`: scripted commands, detached commands with logs,
   `attach`, `wait`, `cmds`, `cmd_kill`, pruning, files in memory, the
   refusal words. Knobs: fail the next call (or the next of one key), delays,
   a guest that cannot boot, no room, a full disk, a directory, a symlink, a
@@ -1692,7 +1692,7 @@ loopback that is its only way out.
 ## Settled
 
 - **Clients connect over unix sockets.** The TCP listener, its tokens and
-  `sandbox-broker gen-token` were removed on 2026-11-29. A second broker, for
+  `hostside gen-token` were removed on 2026-11-29. A second broker, for
   one client alone, was rejected: it would split the ledger and the sweep.
 - **The provider** (proposal 0003): Vercel Sandbox was a trial pick; since
   step 3 the broker drives its own runner and guests, and nothing of Vercel

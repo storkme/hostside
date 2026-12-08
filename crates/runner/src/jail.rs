@@ -126,13 +126,13 @@ mod tests {
 
     #[test]
     fn the_layout() {
-        let j = Jail::new(Path::new("/var/lib/sb-runner"), "v-12");
-        assert_eq!(j.dir, Path::new("/var/lib/sb-runner/jail/firecracker/v-12"));
-        assert_eq!(j.root, Path::new("/var/lib/sb-runner/jail/firecracker/v-12/root"));
-        assert_eq!(j.vsock, Path::new("/var/lib/sb-runner/jail/firecracker/v-12/root/v.sock"));
-        assert_eq!(j.proxy_sock, Path::new("/var/lib/sb-runner/jail/firecracker/v-12/root/v.sock_1080"));
-        assert_eq!(j.cap_sock, Path::new("/var/lib/sb-runner/jail/firecracker/v-12/root/v.sock_1081"));
-        assert_eq!(Jail::console_path(Path::new("/var/lib/sb-runner"), "v-12"), Path::new("/var/lib/sb-runner/vms/v-12/console.log"));
+        let j = Jail::new(Path::new("/var/lib/hostside-runner"), "v-12");
+        assert_eq!(j.dir, Path::new("/var/lib/hostside-runner/jail/firecracker/v-12"));
+        assert_eq!(j.root, Path::new("/var/lib/hostside-runner/jail/firecracker/v-12/root"));
+        assert_eq!(j.vsock, Path::new("/var/lib/hostside-runner/jail/firecracker/v-12/root/v.sock"));
+        assert_eq!(j.proxy_sock, Path::new("/var/lib/hostside-runner/jail/firecracker/v-12/root/v.sock_1080"));
+        assert_eq!(j.cap_sock, Path::new("/var/lib/hostside-runner/jail/firecracker/v-12/root/v.sock_1081"));
+        assert_eq!(Jail::console_path(Path::new("/var/lib/hostside-runner"), "v-12"), Path::new("/var/lib/hostside-runner/vms/v-12/console.log"));
     }
 
     #[test]

@@ -1,10 +1,10 @@
 [package]
-name = "sb-frame"
+name = "hostside-frame"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "The frame header codec, the type numbers and the version of sandbox-broker's guest protocol; std only. The runner depends on this crate alone (H-8, docs/runner.md); sb-proto re-exports it"
+description = "The frame header codec, the type numbers and the version of hostsided's guest protocol; std only. The runner depends on this crate alone (H-8, docs/runner.md); hostside-proto re-exports it"
 publish.workspace = true
 
 [dependencies]

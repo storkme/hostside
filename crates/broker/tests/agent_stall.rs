@@ -15,7 +15,7 @@ fn sb(name: &str, rest: &str) -> String {
 
 #[tokio::test]
 async fn an_agent_that_never_says_ready_is_a_502_and_nothing_is_sent() {
-    sandbox_broker::agent::shorten_waits_for_tests(1500);
+    hostsided::agent::shorten_waits_for_tests(1500);
     let h = start().await;
     let name = h.create("assistant", json!({})).await;
     let execs = h.frames_to("exec").len();
@@ -29,7 +29,7 @@ async fn an_agent_that_never_says_ready_is_a_502_and_nothing_is_sent() {
 
 #[tokio::test]
 async fn an_agent_that_starts_a_command_and_says_nothing_leaves_it_watched_and_asked_to_end() {
-    sandbox_broker::agent::shorten_waits_for_tests(1500);
+    hostsided::agent::shorten_waits_for_tests(1500);
     let h = start().await;
     let name = h.create("assistant", json!({})).await;
     h.fake.lock().unwrap().silent_started = true;
@@ -57,7 +57,7 @@ async fn timed_out_command(h: &common::H, name: &str) -> String {
 
 #[tokio::test]
 async fn a_kill_the_agent_never_answers_leaves_the_command_lost() {
-    sandbox_broker::agent::shorten_waits_for_tests(1500);
+    hostsided::agent::shorten_waits_for_tests(1500);
     let h = start().await;
     let name = h.create("assistant", json!({})).await;
     h.fake.lock().unwrap().silent_kill = true;
@@ -67,7 +67,7 @@ async fn a_kill_the_agent_never_answers_leaves_the_command_lost() {
 
 #[tokio::test]
 async fn a_kill_that_could_not_reach_the_agent_leaves_the_row_running() {
-    sandbox_broker::agent::shorten_waits_for_tests(1500);
+    hostsided::agent::shorten_waits_for_tests(1500);
     let h = start().await;
     let name = h.create("assistant", json!({})).await;
     let id = timed_out_command(&h, &name).await;

@@ -89,22 +89,22 @@ async fn list(
 }
 
 /// The runner's gauges, from the health and the list this sweep read (never
-/// from a scrape): `sandbox_broker_runner_up` is 1 when it answered both,
+/// from a scrape): `hostside_runner_up` is 1 when it answered both,
 /// and the rest are its health's figures and the guests its list shows not
 /// stopped. A runner that did not answer both has `up` 0 and none of the
 /// rest, rather than figures from an earlier pass.
 fn runner_health(app: &App, name: &str, health: Option<&runner::Health>, listed: Option<&[runner::Guest]>) {
     const FIGURES: [&str; 6] = [
-        "sandbox_broker_runner_slots_free",
-        "sandbox_broker_runner_guests_running",
-        "sandbox_broker_runner_state_free_bytes",
-        "sandbox_broker_runner_disks_bytes",
-        "sandbox_broker_runner_mem_available_bytes",
-        "sandbox_broker_runner_mem_budget_free_bytes",
+        "hostside_runner_slots_free",
+        "hostside_runner_guests_running",
+        "hostside_runner_state_free_bytes",
+        "hostside_runner_disks_bytes",
+        "hostside_runner_mem_available_bytes",
+        "hostside_runner_mem_budget_free_bytes",
     ];
     let l = [("runner", name)];
     let (Some(h), Some(vms)) = (health, listed) else {
-        app.metrics.set("sandbox_broker_runner_up", &l, 0);
+        app.metrics.set("hostside_runner_up", &l, 0);
         for f in FIGURES {
             app.metrics.remove(f, &l);
         }
@@ -112,7 +112,7 @@ fn runner_health(app: &App, name: &str, health: Option<&runner::Health>, listed:
     };
     let n = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
     let running = vms.iter().filter(|g| g.state != "stopped").count() as u64;
-    app.metrics.set("sandbox_broker_runner_up", &l, 1);
+    app.metrics.set("hostside_runner_up", &l, 1);
     // In bytes, as the others are; a runner without a budget has no such figure.
     let budget_free = h.mem_budget_free_mib.map(|m| m.saturating_mul(1 << 20));
     for (f, v) in FIGURES.into_iter().zip([Some(h.slots_free), Some(running), Some(h.state_free_bytes), Some(h.disks_bytes), Some(h.mem_available_bytes), budget_free]) {
@@ -187,7 +187,7 @@ fn exec(app: &App, sql: &str, p: impl rusqlite::Params) {
 
 fn act(app: &App, action: &str) {
     app.metrics
-        .inc("sandbox_broker_sweep_actions_total", &[("action", action)]);
+        .inc("hostside_sweep_actions_total", &[("action", action)]);
 }
 
 /// One pass. `now` is a parameter so tests can move time.
@@ -197,8 +197,8 @@ pub async fn run(app: &Arc<App>, now: i64) {
     // The pass ended: when (the wall clock's, not `now`, which a test may
     // have moved) and how long it took. A pass that never ends moves
     // neither, which is what a rule on the timestamp's age is for.
-    app.metrics.observe_new("sandbox_broker_sweep_seconds", &[], &crate::SWEEP_BUCKETS, began.elapsed().as_secs_f64());
-    app.metrics.set("sandbox_broker_sweep_last_end_timestamp_seconds", &[], crate::now());
+    app.metrics.observe_new("hostside_sweep_seconds", &[], &crate::SWEEP_BUCKETS, began.elapsed().as_secs_f64());
+    app.metrics.set("hostside_sweep_last_end_timestamp_seconds", &[], crate::now());
 }
 
 async fn pass(app: &Arc<App>, now: i64) {
@@ -253,7 +253,7 @@ async fn reconcile(app: &Arc<App>, listed: &HashMap<String, Seen>, answered: &Ha
     futures_util::future::join_all(orphans.into_iter().map(|(id, seen)| orphan(app, id, seen))).await;
 
     app.metrics
-        .set("sandbox_broker_foreign_sandboxes", &[], foreign);
+        .set("hostside_foreign_sandboxes", &[], foreign);
     // A held `gone` row whose guest the runner lists running again: the
     // operator's stop is owed. The guest is stopped, never deleted, and its end
     // is not counted or ledgered again (the loss counted `gone` when the row
@@ -345,7 +345,7 @@ async fn reconcile(app: &Arc<App>, listed: &HashMap<String, Seen>, answered: &Ha
 /// stopped and ledgered first if it still runs.
 async fn orphan(app: &Arc<App>, id: &str, seen: &Seen) {
     error!(guest = %id, "orphan: on a runner with this database's tag but not in the table; deleting it");
-    app.metrics.inc("sandbox_broker_orphans_total", &[]);
+    app.metrics.inc("hostside_orphans_total", &[]);
     // A row the broker gave up on (an abandoned create, say) whose guest
     // still runs: that session is stopped and ledgered before the delete.
     let abandoned = app.db().one("vm_id = ?1", params![id]).unwrap_or(None);
@@ -702,10 +702,10 @@ fn notices(app: &App, now: i64) {
             .unwrap_or((0, 0));
         let l = [("agent", agent.as_str())];
         app.metrics
-            .set("sandbox_broker_unacked_notices", &l, unacked);
-        app.metrics.set("sandbox_broker_stale_notices", &l, stale);
+            .set("hostside_unacked_notices", &l, unacked);
+        app.metrics.set("hostside_stale_notices", &l, stale);
         let cpu = db.usage(&[agent.as_str()], &m).unwrap_or(0);
-        app.metrics.set("sandbox_broker_cpu_ms_month", &l, cpu);
+        app.metrics.set("hostside_cpu_ms_month", &l, cpu);
         // Running sandboxes holding an upload from their agent, off deny-all or holding an egress grant.
         let open = db
             .rows(
@@ -722,6 +722,6 @@ fn notices(app: &App, now: i64) {
             })
             .unwrap_or(0);
         app.metrics
-            .set("sandbox_broker_tainted_open", &l, open as i64);
+            .set("hostside_tainted_open", &l, open as i64);
     }
 }

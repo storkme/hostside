@@ -19,7 +19,7 @@ fn sb(name: &str, rest: &str) -> String {
 }
 
 fn short() {
-    sandbox_broker::agent::shorten_waits_for_tests(1500);
+    hostsided::agent::shorten_waits_for_tests(1500);
 }
 
 async fn detached(h: &H, name: &str, body: serde_json::Value) -> Resp {
@@ -262,7 +262,7 @@ async fn a_slow_orphan_delete_does_not_hold_the_sweeps_cut_of_another_sandbox() 
     assert!(began.elapsed() < Duration::from_secs(10), "the pass took {:?}", began.elapsed());
     assert_eq!(h.sql::<String>(&format!("SELECT profile FROM sandboxes WHERE name = '{name}'")), "deny-all");
     assert_eq!(h.on_runner(&name).1, Vec::<String>::new(), "the proxy's list was not cut");
-    assert!(h.metrics().await.contains("sandbox_broker_orphans_total 2"), "the pass had no orphan to wait for");
+    assert!(h.metrics().await.contains("hostside_orphans_total 2"), "the pass had no orphan to wait for");
 }
 
 
@@ -286,5 +286,5 @@ async fn an_exec_the_agent_does_not_take_is_a_502_in_time() {
     h.fake.lock().unwrap().deaf_after_ready = false;
     // The attached call's long-call slot is back.
     h.until("the slot to come back", |_| true).await;
-    assert!(h.metrics().await.contains("sandbox_broker_long_calls{agent=\"assistant\"} 0\n"));
+    assert!(h.metrics().await.contains("hostside_long_calls{agent=\"assistant\"} 0\n"));
 }

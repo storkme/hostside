@@ -450,17 +450,155 @@ dependencies = [
  "clap",
  "clap_complete",
  "flate2",
+ "hostside-proto",
+ "hostsided",
  "http-body-util",
  "hyper",
  "hyper-util",
  "libc",
  "rusqlite",
- "sandbox-broker",
- "sb-proto",
  "serde",
  "serde_json",
  "tar",
  "tokio",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "hostside-addr"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "hostside-agent"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "hostside-proto",
+ "libc",
+ "serde",
+ "serde_json",
+ "tar",
+]
+
+[[package]]
+name = "hostside-frame"
+version = "0.1.0"
+
+[[package]]
+name = "hostside-gateway"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "bytes",
+ "hostside-addr",
+ "hostside-runner",
+ "hostsided",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "rcgen",
+ "ring",
+ "rusqlite",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "webpki-roots",
+ "zeroize",
+]
+
+[[package]]
+name = "hostside-gateway-front"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "hostside-frame",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "hostside-proto"
+version = "0.1.0"
+dependencies = [
+ "hostside-frame",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "hostside-proxy"
+version = "0.1.0"
+dependencies = [
+ "hostside-addr",
+ "libc",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "hostside-runner"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "hostside-frame",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "hostsided"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64",
+ "bytes",
+ "flate2",
+ "futures-util",
+ "hostside-proto",
+ "hostsided",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "regex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tar",
+ "tokio",
+ "toml",
+ "tracing",
  "tracing-subscriber",
 ]
 
@@ -897,144 +1035,6 @@ name = "ryu"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
-
-[[package]]
-name = "sandbox-broker"
-version = "0.1.0"
-dependencies = [
- "axum",
- "base64",
- "bytes",
- "flate2",
- "futures-util",
- "http-body-util",
- "hyper",
- "hyper-util",
- "libc",
- "regex",
- "rusqlite",
- "sandbox-broker",
- "sb-proto",
- "serde",
- "serde_json",
- "sha2",
- "tar",
- "tokio",
- "toml",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "sb-addr"
-version = "0.1.0"
-dependencies = [
- "libc",
-]
-
-[[package]]
-name = "sb-agent"
-version = "0.1.0"
-dependencies = [
- "flate2",
- "libc",
- "sb-proto",
- "serde",
- "serde_json",
- "tar",
-]
-
-[[package]]
-name = "sb-cap-front"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "http-body-util",
- "hyper",
- "hyper-util",
- "libc",
- "sb-frame",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "sb-cap-gateway"
-version = "0.1.0"
-dependencies = [
- "base64",
- "bytes",
- "http-body-util",
- "hyper",
- "hyper-util",
- "libc",
- "rcgen",
- "ring",
- "rusqlite",
- "rustls",
- "rustls-pki-types",
- "sandbox-broker",
- "sb-addr",
- "sb-runner",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tokio-rustls",
- "toml",
- "tracing",
- "tracing-subscriber",
- "webpki-roots",
- "zeroize",
-]
-
-[[package]]
-name = "sb-frame"
-version = "0.1.0"
-
-[[package]]
-name = "sb-proto"
-version = "0.1.0"
-dependencies = [
- "sb-frame",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "sb-proxy"
-version = "0.1.0"
-dependencies = [
- "libc",
- "sb-addr",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "sb-runner"
-version = "0.1.0"
-dependencies = [
- "axum",
- "http-body-util",
- "hyper",
- "hyper-util",
- "libc",
- "sb-frame",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "toml",
- "tracing",
- "tracing-subscriber",
-]
 
 [[package]]
 name = "scopeguard"

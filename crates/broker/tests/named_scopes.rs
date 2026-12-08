@@ -107,7 +107,7 @@ fn check_config_shows_which_grants_take_a_named_scope_and_warns_of_one_unused() 
     // with the file; stdout is the report alone.
     assert_eq!(
         err,
-        format!("sandbox-broker: WARNING: {}: agent assistant: scope docs is not used by any grant\n", c.shown())
+        format!("hostsided: WARNING: {}: agent assistant: scope docs is not used by any grant\n", c.shown())
     );
     assert!(!out.contains("scope docs") && !out.contains("WARNING"), "{out}");
     // Once a grant takes it, nothing is said; and the line says which scope that grant takes.
@@ -140,8 +140,8 @@ fn check_config_refuses_an_unknown_or_bad_scope_name_one_line_each() {
     assert_eq!(
         err,
         format!(
-            "sandbox-broker: {p}: agent assistant: grant \"git.fetch\" names scope \"nope\", which is not one of this agent's scopes (it has: docs, repo)\n\
-             sandbox-broker: {p}: agent chatbot-a: grant \"github.pr\" names scope \"repo\", which is not one of this agent's scopes (it has none)\n"
+            "hostsided: {p}: agent assistant: grant \"git.fetch\" names scope \"nope\", which is not one of this agent's scopes (it has: docs, repo)\n\
+             hostsided: {p}: agent chatbot-a: grant \"github.pr\" names scope \"repo\", which is not one of this agent's scopes (it has none)\n"
         )
     );
     // A name under no rule, and a scope that is no table (a header makes a
@@ -159,8 +159,8 @@ fn check_config_refuses_an_unknown_or_bad_scope_name_one_line_each() {
     assert_eq!(
         err,
         format!(
-            "sandbox-broker: {p}: agent assistant: scope \"Bot Repo\" must match ^[a-z0-9][a-z0-9._-]{{0,63}}$\n\
-             sandbox-broker: {p}: agent chatbot-b: scope \"docs\" must be a table/object\n"
+            "hostsided: {p}: agent assistant: scope \"Bot Repo\" must match ^[a-z0-9][a-z0-9._-]{{0,63}}$\n\
+             hostsided: {p}: agent chatbot-b: scope \"docs\" must be a table/object\n"
         )
     );
 }

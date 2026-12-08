@@ -12,7 +12,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Proc, Stdio};
 
-use sb_cap_gateway::gitpkt::{self, Command, PushPolicy};
+use hostside_gateway::gitpkt::{self, Command, PushPolicy};
 
 fn git(dir: Option<&Path>) -> Proc {
     let mut g = Proc::new("git");

@@ -1,12 +1,12 @@
-listen = { path = "/run/sb-runner/api.sock", uid = "sandbox-broker" }
-state_dir = "/var/lib/sb-runner"
-jailer = "/opt/sb-runner/jailer"
-firecracker = "/opt/sb-runner/firecracker"
-proxy = "/opt/sb-runner/sb-proxy"
-kernel = "/var/lib/sb-runner/images/vmlinux-6.18.62"
-image = "/var/lib/sb-runner/images/sandbox-base.ext4"
+listen = { path = "/run/hostside-runner/api.sock", uid = "hostside" }
+state_dir = "/var/lib/hostside-runner"
+jailer = "/opt/hostside-runner/jailer"
+firecracker = "/opt/hostside-runner/firecracker"
+proxy = "/opt/hostside-runner/hostside-proxy"
+kernel = "/var/lib/hostside-runner/images/vmlinux-6.18.62"
+image = "/var/lib/hostside-runner/images/sandbox-base.ext4"
 vm_uid_base = 900000
 proxy_uid_base = 910000
 slots = 4
 
-cap_service_uid = "sb-cap"
+cap_service_uid = "hostside-gateway"

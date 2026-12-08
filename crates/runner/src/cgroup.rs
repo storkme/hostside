@@ -26,7 +26,7 @@ pub const CAP_FRONT_PIDS_MAX: u64 = 16;
 
 #[derive(Clone, Debug)]
 pub struct Cgroups {
-    /// The runner's cgroup, relative to the cgroup root (`system.slice/sb-runner.service`, or empty).
+    /// The runner's cgroup, relative to the cgroup root (`system.slice/hostside-runner.service`, or empty).
     rel: String,
     /// `root/rel`: the cgroup systemd (or the container) gave the runner.
     own: PathBuf,
@@ -314,13 +314,13 @@ mod tests {
     #[test]
     fn own_cgroup_is_the_path_after_the_unified_line() {
         // cgroup v2 alone: the one line, and the path relative to the cgroup root.
-        assert_eq!(linux::parse_own_cgroup("0::/system.slice/sb-runner.service\n").unwrap(), "system.slice/sb-runner.service");
+        assert_eq!(linux::parse_own_cgroup("0::/system.slice/hostside-runner.service\n").unwrap(), "system.slice/hostside-runner.service");
         // The root cgroup (a container's) is the empty string.
         assert_eq!(linux::parse_own_cgroup("0::/\n").unwrap(), "");
         // The hybrid layout: the legacy hierarchies' lines, then the unified one, which is found among them.
         assert_eq!(
-            linux::parse_own_cgroup("12:pids:/system.slice/sb-runner.service\n11:memory:/system.slice/sb-runner.service\n0::/system.slice/sb-runner.service\n").unwrap(),
-            "system.slice/sb-runner.service"
+            linux::parse_own_cgroup("12:pids:/system.slice/hostside-runner.service\n11:memory:/system.slice/hostside-runner.service\n0::/system.slice/hostside-runner.service\n").unwrap(),
+            "system.slice/hostside-runner.service"
         );
     }
 
@@ -328,7 +328,7 @@ mod tests {
     fn own_cgroup_is_not_had_without_a_unified_line() {
         // The legacy hierarchy alone (cgroup v1): a line per controller, none `0::`. And no line at all.
         for text in [
-            "12:pids:/system.slice/sb-runner.service\n11:memory:/system.slice/sb-runner.service\n10:cpu,cpuacct:/system.slice/sb-runner.service\n1:name=systemd:/system.slice/sb-runner.service\n",
+            "12:pids:/system.slice/hostside-runner.service\n11:memory:/system.slice/hostside-runner.service\n10:cpu,cpuacct:/system.slice/hostside-runner.service\n1:name=systemd:/system.slice/hostside-runner.service\n",
             "",
         ] {
             let err = linux::parse_own_cgroup(text).unwrap_err();
@@ -356,8 +356,8 @@ mod tests {
 
     #[test]
     fn parent_cgroup_is_relative() {
-        let cg = Cgroups { rel: "system.slice/sb-runner.service".into(), own: PathBuf::new() };
-        assert_eq!(cg.parent_cgroup(), "system.slice/sb-runner.service/guests");
+        let cg = Cgroups { rel: "system.slice/hostside-runner.service".into(), own: PathBuf::new() };
+        assert_eq!(cg.parent_cgroup(), "system.slice/hostside-runner.service/guests");
         let cg = Cgroups { rel: String::new(), own: PathBuf::new() };
         assert_eq!(cg.parent_cgroup(), "guests");
     }

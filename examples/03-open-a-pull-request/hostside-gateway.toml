@@ -1,15 +1,15 @@
-db_path = "/var/lib/sb-cap/audit.db"
+db_path = "/var/lib/hostside-gateway/audit.db"
 
 [listen]
-front_sock = "/run/sb-cap/front.sock"
-register_sock = "/run/sb-cap/register.sock"
+front_sock = "/run/hostside-gateway/front.sock"
+register_sock = "/run/hostside-gateway/register.sock"
 runner_uid = "root"
 
 [upstreams.github]
 kind = "github_app"
 app_id = 123456
 installations = { "example-org" = 98765432 }
-private_key_file = "/etc/sb-cap/keys/github-app.pem"
+private_key_file = "/etc/hostside-gateway/keys/github-app.pem"
 
 [capabilities."git.fetch"]
 kind = "git_fetch"
@@ -35,18 +35,3 @@ allow_headers = ["content-type", "accept", "x-github-api-version"]
 body_keys = ["title", "body", "head", "base", "draft"]
 github_pull_head_prefix = "bot/"
 github_pull_head_key = "head"
-
-[upstreams.model]
-kind = "http"
-base = "https://api.anthropic.com"
-auth = { kind = "header_file", header = "x-api-key", file = "/etc/sb-cap/keys/anthropic.key" }
-timeout_secs = 120
-
-[capabilities."model.messages"]
-kind = "http_route"
-upstream = "model"
-methods = ["POST"]
-path_template = "/v1/messages"
-allow_headers = ["content-type", "accept", "anthropic-version", "anthropic-beta"]
-allow_query_keys = ["beta"]
-ceiling = { per_day = 2000, per_minute = 30, concurrent = 4, body_max_bytes = 4194304, response_max_bytes = 16777216 }

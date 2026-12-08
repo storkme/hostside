@@ -1,4 +1,4 @@
-//! The proxy's process (docs/runner.md, *The proxy's process*): `sb-proxy`,
+//! The proxy's process (docs/runner.md, *The proxy's process*): `hostside-proxy`,
 //! started by the runner with the listening socket as fd 3 and a control
 //! channel of JSON lines on stdin and stdout. The runner links nothing of
 //! the proxy (H-8): it starts the binary and speaks these few lines. What
@@ -224,7 +224,7 @@ impl ProxyProcess {
         let stdin = child.stdin.take().expect("stdin is piped");
         let stdout = child.stdout.take().expect("stdout is piped");
         let stderr = child.stderr.take().expect("stderr is piped");
-        let mut exited = crate::spawner::wait_in_thread(format!("sb-proxy-wait-{pid}"), child).map_err(|(e, _)| ProxyError::Spawn(e))?;
+        let mut exited = crate::spawner::wait_in_thread(format!("hostside-proxy-wait-{pid}"), child).map_err(|(e, _)| ProxyError::Spawn(e))?;
         let streams = (|| -> io::Result<(ChildStdin, ChildStdout, ChildStderr)> {
             Ok((ChildStdin::from_std(stdin)?, ChildStdout::from_std(stdout)?, ChildStderr::from_std(stderr)?))
         })();

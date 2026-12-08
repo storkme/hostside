@@ -111,7 +111,7 @@ async fn create_clamps_forces_and_names_from_the_row() {
             "deadline_ms": b["deadline_ms"].as_i64().unwrap(),
         })
     );
-    assert!(b["deadline_ms"].as_i64().unwrap() - sandbox_broker::now_ms() > 2_690_000, "clamped to timeout_max_ms");
+    assert!(b["deadline_ms"].as_i64().unwrap() - hostsided::now_ms() > 2_690_000, "clamped to timeout_max_ms");
     // The sandbox's directory, made over `open` as the sandbox user.
     let mkdir = h.frames_to("exec")[0].body.clone();
     assert_eq!(mkdir, json!({"argv": ["mkdir", "-p", "/work/sandbox"], "env": {}, "cwd": "/work", "uid": 1000}));
@@ -475,7 +475,7 @@ async fn the_stream_cap_cuts_and_kills() {
     assert!(h
         .metrics()
         .await
-        .contains("sandbox_broker_stream_truncated_total{agent=\"assistant\",op=\"cmd\"} 1"));
+        .contains("hostside_stream_truncated_total{agent=\"assistant\",op=\"cmd\"} 1"));
 }
 
 #[tokio::test]
@@ -804,7 +804,7 @@ async fn the_timed_out_mark_outlives_the_broker_that_sent_the_kill() {
     h.fake.lock().unwrap().kill_ignored = false;
     let uid = unsafe { libc::getuid() };
     let text = base_config(h.socket.to_str().unwrap(), h.dir.to_str().unwrap(), uid);
-    let _again = sandbox_broker::start(sandbox_broker::config::Config::parse(&text).unwrap()).await.unwrap();
+    let _again = hostsided::start(hostsided::config::Config::parse(&text).unwrap()).await.unwrap();
     h.until("the end", |h| h.sql::<String>(&format!("SELECT status FROM commands WHERE id = '{id}'")) != "running").await;
     let c = h.call("assistant", "GET", &sb(&name, &format!("/commands/{id}")), None).await.json();
     marked_and_killed_or_lost(&c);
@@ -825,7 +825,7 @@ async fn a_broker_that_was_down_across_a_deadline_marks_the_command_when_it_star
     h.until("its watcher", |h| h.frames_to("wait").len() == 1).await;
     // What the last broker left: a deadline that passed a second ago on a command that runs, the
     // same on one the agent does not have (a plain exec's row), and one such with no deadline.
-    let past = sandbox_broker::now_ms() - 1000;
+    let past = hostsided::now_ms() - 1000;
     let db = h.db();
     db.execute(&format!("UPDATE commands SET timeout_at = {past} WHERE id = '{id}'"), []).unwrap();
     for (cid, at) in [("c-98", "NULL".to_string()), ("c-99", past.to_string())] {
@@ -841,7 +841,7 @@ async fn a_broker_that_was_down_across_a_deadline_marks_the_command_when_it_star
     drop(db);
     let uid = unsafe { libc::getuid() };
     let text = base_config(h.socket.to_str().unwrap(), h.dir.to_str().unwrap(), uid);
-    let _again = sandbox_broker::start(sandbox_broker::config::Config::parse(&text).unwrap()).await.unwrap();
+    let _again = hostsided::start(hostsided::config::Config::parse(&text).unwrap()).await.unwrap();
     h.until("all three to end", |h| h.sql::<i64>("SELECT COUNT(*) FROM commands WHERE status = 'running'") == 0).await;
     let c = h.call("assistant", "GET", &sb(&name, &format!("/commands/{id}")), None).await.json();
     assert_eq!(
@@ -1272,7 +1272,7 @@ async fn a_stopped_persistent_sandbox_shows_its_kept_workspace() {
     assert_eq!(o["snapshot"]["size_bytes"], 183500800, "the runner's disk_used_bytes");
     assert_eq!(o["disk_used_bytes"], 183500800);
     let expires = h.sql::<i64>("SELECT snapshot_expires FROM sandboxes");
-    assert!(expires - sandbox_broker::now_ms() > 604_700_000, "the stop's time plus the expiry");
+    assert!(expires - hostsided::now_ms() > 604_700_000, "the stop's time plus the expiry");
     assert_eq!(h.status_of(&name), "stopped", "persistent: kept");
     let vm = h.vm_id(&name);
     assert_eq!(h.fake.lock().unwrap().vms[&vm].state, "stopped", "its workspace stays on the runner");
@@ -1524,10 +1524,10 @@ async fn a_create_whose_client_hung_up_is_deleted() {
         "gone from the runner, its usage ledgered first"
     );
     assert_eq!(h.reqs_to("POST", "/stop").len(), 1);
-    let undone = "sandbox_broker_creates_undone_total{agent=\"chatbot-a\"} 1";
+    let undone = "hostside_creates_undone_total{agent=\"chatbot-a\"} 1";
     let m = h.metrics().await;
     assert!(m.contains(undone));
-    assert!(m.contains("sandbox_broker_guest_ends_total{reason=\"create_undone\"} 1"), "{m}");
+    assert!(m.contains("hostside_guest_ends_total{reason=\"create_undone\"} 1"), "{m}");
     assert_eq!(
         h.sql::<i64>("SELECT COUNT(*) FROM events WHERE op = 'create_undone'"),
         1
@@ -1851,7 +1851,7 @@ async fn a_git_source_is_cloned_in_the_guest() {
     assert_eq!(h.status_of("sw-chatbot-a-3"), "deleted");
     assert!(h.reqs_to("POST", "/stop").len() == 1, "ledgered before the delete");
     let m = h.metrics().await;
-    assert!(m.contains("sandbox_broker_guest_ends_total{reason=\"create_failed\"} 1"), "{m}");
+    assert!(m.contains("hostside_guest_ends_total{reason=\"create_failed\"} 1"), "{m}");
 }
 
 /// A clone ended by a signal (a plain exec, as the create's own are) has the exit code every
@@ -1983,9 +1983,9 @@ async fn status_has_the_stable_keys() {
     );
     let m = h.metrics().await;
     for line in [
-        "sandbox_broker_requests_total{agent=\"assistant\",op=\"create\",status=\"201\"} 2",
-        "sandbox_broker_refusals_total{agent=\"assistant\",code=\"broker_refused\"} 1",
-        "sandbox_broker_orphans_total 0",
+        "hostside_requests_total{agent=\"assistant\",op=\"create\",status=\"201\"} 2",
+        "hostside_refusals_total{agent=\"assistant\",code=\"broker_refused\"} 1",
+        "hostside_orphans_total 0",
     ] {
         assert!(m.contains(line), "missing {line}\n{m}");
     }
@@ -2137,7 +2137,7 @@ async fn a_broker_that_starts_rearms_timeouts_and_watchers() {
     h.until("its watcher", |h| h.frames_to("wait").len() == 1).await;
     // What the last broker left: a timeout it had armed (due in 300 ms), and
     // a command the guest no longer has.
-    let soon = sandbox_broker::now_ms() + 300;
+    let soon = hostsided::now_ms() + 300;
     let db = h.db();
     db.execute(&format!("UPDATE commands SET timeout_at = {soon} WHERE id = '{id}'"), []).unwrap();
     db.execute(
@@ -2152,7 +2152,7 @@ async fn a_broker_that_starts_rearms_timeouts_and_watchers() {
     // A second broker on the same database (it takes over the sockets).
     let uid = unsafe { libc::getuid() };
     let text = base_config(h.socket.to_str().unwrap(), h.dir.to_str().unwrap(), uid);
-    let _again = sandbox_broker::start(sandbox_broker::config::Config::parse(&text).unwrap()).await.unwrap();
+    let _again = hostsided::start(hostsided::config::Config::parse(&text).unwrap()).await.unwrap();
     h.until("the re-armed timeout's kill", |h| h.frames_to("cmd_kill").len() == 1).await;
     assert_eq!(h.frames_to("cmd_kill")[0].body, json!({"id": id, "signal": "SIGKILL"}));
     h.until("both to end", |h| h.sql::<i64>("SELECT COUNT(*) FROM commands WHERE status = 'running'") == 0).await;
@@ -2207,7 +2207,7 @@ async fn a_stale_row_is_not_counted_gone_twice() {
     let ends = |m: &str| -> (i64, i64) {
         let n = |w: &str| -> i64 {
             m.lines()
-                .find_map(|l| l.strip_prefix(&format!("sandbox_broker_guest_ends_total{{reason=\"{w}\"}} ")))
+                .find_map(|l| l.strip_prefix(&format!("hostside_guest_ends_total{{reason=\"{w}\"}} ")))
                 .map_or(0, |v| v.parse().unwrap())
         };
         (n("stop"), n("gone"))
@@ -2275,7 +2275,7 @@ fn check_config_validates_without_starting() {
     let path = dir.join("config.toml");
     let run = |text: &str| {
         std::fs::write(&path, text).unwrap();
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_sandbox-broker"))
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_hostsided"))
             .arg("--check-config")
             .arg(&path)
             .output()
@@ -2283,11 +2283,11 @@ fn check_config_validates_without_starting() {
         let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
         (out.status.code(), text(&out.stdout), text(&out.stderr))
     };
-    let base = base_config("/run/sb-runner/api.sock", dir.to_str().unwrap(), 1000);
+    let base = base_config("/run/hostside-runner/api.sock", dir.to_str().unwrap(), 1000);
     let (code, out, err) = run(&base);
     assert_eq!(code, Some(0), "{err}");
     assert!(
-        out.contains("config OK") && out.contains("runner host1: /run/sb-runner/api.sock") && out.contains("72 long calls in all"),
+        out.contains("config OK") && out.contains("runner host1: /run/hostside-runner/api.sock") && out.contains("72 long calls in all"),
         "{out}"
     );
     assert!(!dir.join("broker.db").exists(), "no database opened: nothing started");
@@ -2306,7 +2306,7 @@ fn check_config_validates_without_starting() {
     assert_eq!(code, Some(1));
     assert!(err.contains("listen kind \"tcp\" is gone: unix is the only kind"), "{err}");
     // An old config (the Vercel days) fails loudly, by the key it no longer knows.
-    for key in ["vercel_api = \"https://api.vercel.com\"", "token_file = \"/etc/sandbox-broker/token\"", "egress_proxy = \"http://127.0.0.1:3130\""] {
+    for key in ["vercel_api = \"https://api.vercel.com\"", "token_file = \"/etc/hostside/token\"", "egress_proxy = \"http://127.0.0.1:3130\""] {
         let (code, _, err) = run(&format!("{key}\n{base}"));
         assert_eq!(code, Some(1), "{key}");
         assert!(err.contains(key.split(' ').next().unwrap()), "{key}: {err}");
@@ -2350,7 +2350,7 @@ fn check_config_validates_without_starting() {
 
 #[test]
 fn the_deploy_example_config_parses() {
-    let cfg = sandbox_broker::config::Config::parse(include_str!("../../../deploy/config.toml")).unwrap();
+    let cfg = hostsided::config::Config::parse(include_str!("../../../deploy/config.toml")).unwrap();
     assert_eq!(
         cfg.agents.keys().collect::<Vec<_>>(),
         ["assistant", "chatbot-a", "chatbot-b"]
@@ -2364,7 +2364,7 @@ fn the_deploy_example_config_parses() {
     );
     let chatbot_a = cfg.agents["chatbot-a"].profiles.keys().collect::<Vec<_>>();
     assert_eq!(chatbot_a, ["deps-npm", "deps-py", "deps-rust", "github"]);
-    // Every agent on a socket of its own under /run/sandbox-broker; the two
+    // Every agent on a socket of its own under /run/hostside; the two
     // agents of one client share a uid, and the socket alone tells them apart.
     let listeners: Vec<(String, String)> = cfg
         .agents
@@ -2374,9 +2374,9 @@ fn the_deploy_example_config_parses() {
     assert_eq!(
         listeners,
         [
-            ("/run/sandbox-broker/assistant/api.sock".into(), "Name(\"assistant-watch\")".into()),
-            ("/run/sandbox-broker/chatbot-a/api.sock".into(), "Name(\"chatbot\")".into()),
-            ("/run/sandbox-broker/chatbot-b/api.sock".into(), "Name(\"chatbot\")".into()),
+            ("/run/hostside/assistant/api.sock".into(), "Name(\"assistant-watch\")".into()),
+            ("/run/hostside/chatbot-a/api.sock".into(), "Name(\"chatbot\")".into()),
+            ("/run/hostside/chatbot-b/api.sock".into(), "Name(\"chatbot\")".into()),
         ]
     );
     let taint: Vec<bool> = cfg.agents.values().map(|a| a.uploads_taint).collect();
@@ -2398,7 +2398,7 @@ async fn an_agent_of_another_build_is_named_as_such() {
     let h = start().await;
     let name = h.create("assistant", json!({})).await;
     // The agent's `ready` says protocol v(VERSION - 1); the broker's is VERSION.
-    let old_v = sb_proto::proto::VERSION - 1;
+    let old_v = hostside_proto::proto::VERSION - 1;
     h.fake.lock().unwrap().ready_v = Some(old_v);
     let execs = h.frames_to("exec").len();
     let r = h
@@ -2406,7 +2406,7 @@ async fn an_agent_of_another_build_is_named_as_such() {
         .await;
     assert_eq!((r.status, r.code().as_str()), (500, "broker_internal"));
     let m = r.json()["error"]["message"].as_str().unwrap().to_string();
-    assert!(m.contains(&format!("protocol v{old_v}, the broker v{}", sb_proto::proto::VERSION)) && m.contains("image/build.sh"), "{m}");
+    assert!(m.contains(&format!("protocol v{old_v}, the broker v{}", hostside_proto::proto::VERSION)) && m.contains("image/build.sh"), "{m}");
     assert_eq!(h.frames_to("exec").len(), execs, "nothing was sent to a guest of another version");
     h.fake.lock().unwrap().ready_v = None;
 
@@ -2430,10 +2430,10 @@ async fn an_agent_of_another_build_is_named_as_such() {
 }
 
 /// A second broker on the first one's database and sockets, as a restart.
-async fn start_again(h: &H) -> sandbox_broker::Running {
+async fn start_again(h: &H) -> hostsided::Running {
     let uid = unsafe { libc::getuid() };
     let text = base_config(h.socket.to_str().unwrap(), h.dir.to_str().unwrap(), uid);
-    sandbox_broker::start(sandbox_broker::config::Config::parse(&text).unwrap()).await.unwrap()
+    hostsided::start(hostsided::config::Config::parse(&text).unwrap()).await.unwrap()
 }
 
 /// A detached command that runs and runs, by id, once its watcher is on its `wait`.

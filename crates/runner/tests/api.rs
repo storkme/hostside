@@ -2,7 +2,7 @@
 //! no guest): the refusals, the state machine, deadlines, limits, turns,
 //! `copy_of`, the end's reasons, `open`'s relay, the peer-uid wall, and the
 //! reconciliation at a start. The proxy's process is exercised against the
-//! fake proxy binary (`sb-fake-proxy`), fd 3 and all.
+//! fake proxy binary (`hostside-fake-proxy`), fd 3 and all.
 
 #![allow(clippy::field_reassign_with_default)] // a test's limits: the defaults, and the one it moves
 
@@ -12,16 +12,16 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use sb_runner::api;
-use sb_runner::config::{Config, Limits};
-use sb_runner::launcher::{fake_agent_socket, FakeLauncher};
-use sb_runner::meta::State;
-use sb_runner::proxy::{Policy, ProxyProcess, ProxySpec};
-use sb_runner::runtime::Runtime;
+use hostside_runner::api;
+use hostside_runner::config::{Config, Limits};
+use hostside_runner::launcher::{fake_agent_socket, FakeLauncher};
+use hostside_runner::meta::State;
+use hostside_runner::proxy::{Policy, ProxyProcess, ProxySpec};
+use hostside_runner::runtime::Runtime;
 use tokio::net::UnixStream;
 
 fn setup(name: &str, limits: Limits, slots: Option<u16>) -> (tempfile::TempDir, Arc<Runtime>, Arc<FakeLauncher>, tokio::task::JoinHandle<()>, PathBuf) {
-    let dir = tempfile::Builder::new().prefix(&format!("sb-runner-{name}-")).tempdir().unwrap();
+    let dir = tempfile::Builder::new().prefix(&format!("hostside-runner-{name}-")).tempdir().unwrap();
     let state = dir.path().join("state");
     std::fs::create_dir_all(&state).unwrap();
     let sock = dir.path().join("api.sock");
@@ -35,7 +35,7 @@ fn setup(name: &str, limits: Limits, slots: Option<u16>) -> (tempfile::TempDir, 
     }
     let cfg = Arc::new(cfg);
     let fake = Arc::new(FakeLauncher::new());
-    let rt = Runtime::new(cfg, fake.clone() as Arc<dyn sb_runner::launcher::Launcher>, None);
+    let rt = Runtime::new(cfg, fake.clone() as Arc<dyn hostside_runner::launcher::Launcher>, None);
     rt.reconcile();
     let listener = tokio::net::UnixListener::bind(&sock).unwrap();
     let router = api::router(rt.clone());
@@ -106,7 +106,7 @@ fn json(body: &[u8]) -> serde_json::Value {
 }
 
 fn now_ms() -> i64 {
-    sb_runner::meta::now_ms()
+    hostside_runner::meta::now_ms()
 }
 
 fn create_body(id: &str, deadline_ms: i64) -> String {
@@ -450,7 +450,7 @@ async fn open_relays_without_reading() {
     }
     let head = String::from_utf8(head).unwrap();
     assert!(head.starts_with("HTTP/1.1 101"), "{head}");
-    assert!(head.to_ascii_lowercase().contains("upgrade: sb-agent"), "{head}");
+    assert!(head.to_ascii_lowercase().contains("upgrade: sb-agent"), "{head}"); // the token the broker sent, compat(HS-36)
     let mut got = Vec::new();
     let mut sent = false;
     let t0 = Instant::now();
@@ -558,7 +558,7 @@ async fn a_start_finds_what_the_last_runner_left() {
     let sock = dir.path().join("api.sock");
     let cfg = Arc::new(Config::for_tests(state.clone(), sock, Limits::default()));
     let fake = Arc::new(FakeLauncher::new());
-    let rt = Runtime::new(cfg, fake as Arc<dyn sb_runner::launcher::Launcher>, None);
+    let rt = Runtime::new(cfg, fake as Arc<dyn hostside_runner::launcher::Launcher>, None);
     rt.reconcile();
     let v: serde_json::Value = serde_json::to_value(rt.list()).unwrap();
     assert_eq!(v.as_array().unwrap().len(), 3, "{v}");
@@ -592,12 +592,12 @@ async fn a_start_finds_what_the_last_runner_left() {
 async fn the_proxy_process_speaks_the_control_protocol() {
     use std::os::unix::io::AsRawFd;
     let dir = tempfile::tempdir().unwrap();
-    let (spawner, _thread) = sb_runner::spawner::Spawner::new();
+    let (spawner, _thread) = hostside_runner::spawner::Spawner::new();
     let listener = std::os::unix::net::UnixListener::bind(dir.path().join("v.sock_1080")).unwrap();
     let cgroup = dir.path().join("cgroup.procs");
     std::fs::write(&cgroup, "").unwrap();
     let spec = ProxySpec {
-        path: PathBuf::from(env!("CARGO_BIN_EXE_sb-fake-proxy")),
+        path: PathBuf::from(env!("CARGO_BIN_EXE_hostside-fake-proxy")),
         own: vec!["10.0.0.0/8".into()],
         uid: unsafe { libc::getuid() },
         gid: unsafe { libc::getgid() },
@@ -610,13 +610,13 @@ async fn the_proxy_process_speaks_the_control_protocol() {
     let c = p.counters().await.expect("counters");
     assert_eq!((c.tunnels_open, c.granted, c.egress_bytes, c.ingress_bytes), (0, 0, 0, 0));
     // The names, as the fake counts its policies: one grant for the start's, and its drop.
-    let example = sb_runner::meta::NameCounts { granted: 1, refused: [("policy_changed".to_string(), 1)].into_iter().collect() };
+    let example = hostside_runner::meta::NameCounts { granted: 1, refused: [("policy_changed".to_string(), 1)].into_iter().collect() };
     assert_eq!(c.names, [("example.com".to_string(), example.clone())].into_iter().collect());
     assert_eq!(std::fs::read_to_string(&cgroup).unwrap_or_default(), "0\n", "the proxy joined its cgroup before exec");
     p.set_policy(&Policy { names: vec!["github.com".into()], any_name: false }).await.expect("ok");
     let last = p.shutdown().await;
     assert_eq!((last.tunnels_open, last.granted, last.egress_bytes, last.ingress_bytes), (0, 0, 0, 0));
-    let github = sb_runner::meta::NameCounts { granted: 1, refused: Default::default() };
+    let github = hostside_runner::meta::NameCounts { granted: 1, refused: Default::default() };
     assert_eq!(last.names, [("example.com".to_string(), example), ("github.com".to_string(), github)].into_iter().collect(), "the last counters carry the names");
     // A line that does not parse ends the proxy: exit 2.
     let listener2 = std::os::unix::net::UnixListener::bind(dir.path().join("v2.sock_1080")).unwrap();
@@ -645,9 +645,9 @@ async fn a_proxy_that_floods_the_runner_is_killed_and_its_guest_with_it() {
     // without end. The runner queues QUEUE_MAX of them at most, then kills it through its pidfd;
     // the guest (here a `sleep`, as Firecracker would be) is killed with it.
     let dir = tempfile::tempdir().unwrap();
-    let flood = dir.path().join("sb-fake-proxy-flood");
-    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_sb-fake-proxy"), &flood).unwrap();
-    let (spawner, _thread) = sb_runner::spawner::Spawner::new();
+    let flood = dir.path().join("hostside-fake-proxy-flood");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_hostside-fake-proxy"), &flood).unwrap();
+    let (spawner, _thread) = hostside_runner::spawner::Spawner::new();
     let listener = std::os::unix::net::UnixListener::bind(dir.path().join("v.sock_1080")).unwrap();
     let cgroup = dir.path().join("cgroup.procs");
     std::fs::write(&cgroup, "").unwrap();
@@ -660,13 +660,13 @@ async fn a_proxy_that_floods_the_runner_is_killed_and_its_guest_with_it() {
         cgroup_procs: std::ffi::CString::new(cgroup.as_os_str().as_encoded_bytes()).unwrap(),
     };
     let mut guest = std::process::Command::new("sleep").arg("30").spawn().unwrap();
-    let guest_pidfd = Arc::new(sb_runner::linux::Pidfd::open(guest.id()).unwrap());
+    let guest_pidfd = Arc::new(hostside_runner::linux::Pidfd::open(guest.id()).unwrap());
     let (guest_tx, guest_rx) = tokio::sync::watch::channel(None);
     let waiter = std::thread::spawn(move || {
         let _ = guest_tx.send(Some(guest.wait().ok()));
     });
     let mut p = ProxyProcess::start(&spawner, spec, &Policy::default()).await.expect("ready came first");
-    sb_runner::proxy::end_the_guest_with_its_proxy(p.exit_watch(), guest_rx.clone(), guest_pidfd);
+    hostside_runner::proxy::end_the_guest_with_its_proxy(p.exit_watch(), guest_rx.clone(), guest_pidfd);
     use std::os::unix::process::ExitStatusExt;
     let status = p.exited().await.expect("the flooding proxy was ended");
     assert_eq!(status.signal(), Some(libc::SIGKILL), "{status:?}");
@@ -684,9 +684,9 @@ async fn a_proxy_whose_start_fails_is_killed_and_reaped_before_the_error() {
     // exits on its own: the start fails, and must not leave it running (it would hold its
     // cgroup, and so its slot's next boot, for ever).
     let dir = tempfile::tempdir().unwrap();
-    let deaf = dir.path().join("sb-fake-proxy-deaf");
-    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_sb-fake-proxy"), &deaf).unwrap();
-    let (spawner, _thread) = sb_runner::spawner::Spawner::new();
+    let deaf = dir.path().join("hostside-fake-proxy-deaf");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_hostside-fake-proxy"), &deaf).unwrap();
+    let (spawner, _thread) = hostside_runner::spawner::Spawner::new();
     let listener = std::os::unix::net::UnixListener::bind(dir.path().join("v.sock_1080")).unwrap();
     let cgroup = dir.path().join("cgroup.procs");
     std::fs::write(&cgroup, "").unwrap();
@@ -702,7 +702,7 @@ async fn a_proxy_whose_start_fails_is_killed_and_reaped_before_the_error() {
     let started = ProxyProcess::start(&spawner, spec, &Policy::default()).await;
     assert!(started.is_err(), "a proxy that closed its control channel did not start");
     assert!(t0.elapsed() < Duration::from_secs(8), "it failed at once, not at the ready's limit: {:?}", t0.elapsed());
-    let pid: i32 = std::fs::read_to_string(dir.path().join("sb-fake-proxy-deaf.pid")).unwrap().trim().parse().unwrap();
+    let pid: i32 = std::fs::read_to_string(dir.path().join("hostside-fake-proxy-deaf.pid")).unwrap().trim().parse().unwrap();
     let left = Path::new(&format!("/proc/{pid}")).exists();
     if left {
         unsafe { libc::kill(pid, libc::SIGKILL) };
@@ -857,14 +857,14 @@ async fn a_failed_create_whose_process_survives_keeps_its_record_so_a_restart_ke
     assert_eq!(status, 404, "a create that failed is no guest");
     // A restart with the process still in its cgroup, its uid hidden: its slot alone is kept.
     let hidden = 0x3fff_fff0;
-    let rt2 = Runtime::new(rt.cfg.clone(), Arc::new(FakeLauncher::new()) as Arc<dyn sb_runner::launcher::Launcher>, None);
+    let rt2 = Runtime::new(rt.cfg.clone(), Arc::new(FakeLauncher::new()) as Arc<dyn hostside_runner::launcher::Launcher>, None);
     rt2.reconcile_with_stale_for_test(vec![("c".to_string(), vec![hidden])]);
     assert_eq!(rt2.slots_held(), vec![None, Some("c".to_string()), None], "that slot, not every slot");
     assert!(rt2.get("c").is_err(), "still no guest");
     assert!(rt2.get("a").is_ok());
     assert!(record.exists(), "and the record stays for the next restart");
     // A restart once the process is gone: the record goes, and so does the slot.
-    let rt3 = Runtime::new(rt.cfg.clone(), Arc::new(FakeLauncher::new()) as Arc<dyn sb_runner::launcher::Launcher>, None);
+    let rt3 = Runtime::new(rt.cfg.clone(), Arc::new(FakeLauncher::new()) as Arc<dyn hostside_runner::launcher::Launcher>, None);
     rt3.reconcile();
     assert_eq!(rt3.slots_free(), 3);
     assert!(!dir.path().join("state/vms/c").exists());
@@ -1036,10 +1036,10 @@ async fn wildcard_entries_pass_as_they_are() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_proxy_s_names_are_in_the_session_s_usage() {
     let (dir, rt, fake, server, sock) = setup("names", Limits::default(), None);
-    let names = |n: u64| -> std::collections::BTreeMap<String, sb_runner::meta::NameCounts> {
+    let names = |n: u64| -> std::collections::BTreeMap<String, hostside_runner::meta::NameCounts> {
         [
-            ("github.com".to_string(), sb_runner::meta::NameCounts { granted: n, refused: Default::default() }),
-            ("evil.example.com".to_string(), sb_runner::meta::NameCounts { granted: 0, refused: [("not_allowed".to_string(), 2)].into_iter().collect() }),
+            ("github.com".to_string(), hostside_runner::meta::NameCounts { granted: n, refused: Default::default() }),
+            ("evil.example.com".to_string(), hostside_runner::meta::NameCounts { granted: 0, refused: [("not_allowed".to_string(), 2)].into_iter().collect() }),
         ]
         .into_iter()
         .collect()
@@ -1219,7 +1219,7 @@ async fn a_survivor_keeps_its_budget() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bundle_and_entrypoint_are_validated_and_forwarded() {
-    let dir = tempfile::Builder::new().prefix("sb-runner-bundle-").tempdir().unwrap();
+    let dir = tempfile::Builder::new().prefix("hostside-runner-bundle-").tempdir().unwrap();
     let state = dir.path().join("state");
     std::fs::create_dir_all(&state).unwrap();
     let bundle_file = dir.path().join("bot-runtime.ext4");
@@ -1236,7 +1236,7 @@ async fn bundle_and_entrypoint_are_validated_and_forwarded() {
     cfg.bundles.insert("bot-runtime".into(), bundle_file.clone());
     let cfg = Arc::new(cfg);
     let fake = Arc::new(FakeLauncher::new());
-    let rt = Runtime::new(cfg, fake.clone() as Arc<dyn sb_runner::launcher::Launcher>, None);
+    let rt = Runtime::new(cfg, fake.clone() as Arc<dyn hostside_runner::launcher::Launcher>, None);
     rt.reconcile();
     let listener = tokio::net::UnixListener::bind(&sock).unwrap();
     let router = api::router(rt.clone());
@@ -1333,7 +1333,7 @@ fn spawn_standin_cap_server(
                         r = reader.read_line(&mut line) => r.unwrap_or(0),
                     };
                     if n == 0 {
-                        // EOF from sb-runner clears all slots fail-closed.
+                        // EOF from hostside-runner clears all slots fail-closed.
                         let mut s = st.lock().unwrap();
                         s.slots.clear();
                         s.ended += 1;
@@ -1395,20 +1395,20 @@ fn setup_with_cap(
     reg_sock: PathBuf,
     front_sock: PathBuf,
 ) -> (tempfile::TempDir, Arc<Runtime>, Arc<FakeLauncher>, tokio::task::JoinHandle<()>, PathBuf) {
-    let dir = tempfile::Builder::new().prefix(&format!("sb-runner-{name}-")).tempdir().unwrap();
+    let dir = tempfile::Builder::new().prefix(&format!("hostside-runner-{name}-")).tempdir().unwrap();
     let state = dir.path().join("state");
     std::fs::create_dir_all(&state).unwrap();
     let sock = dir.path().join("api.sock");
     let mut cfg = Config::for_tests(state, sock.clone(), limits);
     cfg.slots = slots;
-    cfg.cap_front = Some(PathBuf::from("/nonexistent/sb-cap-front"));
+    cfg.cap_front = Some(PathBuf::from("/nonexistent/hostside-gateway-front"));
     cfg.cap_uid_base = Some(920000);
     cfg.cap_front_sock = Some(front_sock);
     cfg.cap_register_sock = Some(reg_sock);
-    cfg.cap_service_uid = Some(sb_runner::config::Uid::Number(unsafe { libc::geteuid() }));
+    cfg.cap_service_uid = Some(hostside_runner::config::Uid::Number(unsafe { libc::geteuid() }));
     let cfg = Arc::new(cfg);
     let fake = Arc::new(FakeLauncher::new());
-    let rt = Runtime::new(cfg, fake.clone() as Arc<dyn sb_runner::launcher::Launcher>, None);
+    let rt = Runtime::new(cfg, fake.clone() as Arc<dyn hostside_runner::launcher::Launcher>, None);
     rt.reconcile();
     let listener = tokio::net::UnixListener::bind(&sock).unwrap();
     let router = api::router(rt.clone());
@@ -1536,11 +1536,11 @@ async fn cap_lifecycle_grants_swap_restart_sync_eof_and_usage_caps() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     // Drop an active CapRegistry while a slot is registered -> register.sock EOF wipes slots fail-closed.
-    let reg2 = sb_runner::cap::CapRegistry::new(reg_sock.clone(), Some(unsafe { libc::geteuid() }));
+    let reg2 = hostside_runner::cap::CapRegistry::new(reg_sock.clone(), Some(unsafe { libc::geteuid() }));
     reg2.set(
         2,
         920002,
-        sb_runner::cap::Principal { agent: "agent-b".into(), sandbox: "sw-agent-b-2".into(), session: "s-11".into() },
+        hostside_runner::cap::Principal { agent: "agent-b".into(), sandbox: "sw-agent-b-2".into(), session: "s-11".into() },
         serde_json::json!({"git.push":{}}),
     )
     .await
@@ -1626,7 +1626,7 @@ async fn cap_menu_refusal_aborts_boot_and_slot_stays_or_cap_front_quarantine_cle
     let meta_text = std::fs::read_to_string(dir.path().join("state/vms/v-stuck-cf/meta.json")).unwrap();
     assert!(meta_text.contains("\"slot\": 1"), "{meta_text}");
 
-    // 4. Slot quarantine when sb-proxy survives SIGKILL (`Q-1`).
+    // 4. Slot quarantine when hostside-proxy survives SIGKILL (`Q-1`).
     fake.set(|b| {
         b.cap_front_survives = false;
         b.proxy_survives = true;
@@ -1823,7 +1823,7 @@ fn h8_runner_cargo_toml_has_no_proto_proxy_or_cap_front() {
         .nth(1)
         .expect("missing [dependencies] section");
     let deps_only = deps_section.split("\n[").next().unwrap_or(deps_section);
-    for forbidden in ["sb-proto", "sb-proxy", "sb-cap-front"] {
+    for forbidden in ["hostside-proto", "hostside-proxy", "hostside-gateway-front"] {
         assert!(
             !deps_only.lines().any(|l| {
                 let t = l.trim();
@@ -1832,7 +1832,7 @@ fn h8_runner_cargo_toml_has_no_proto_proxy_or_cap_front() {
             "H-8 violated: {forbidden} found in crates/runner/Cargo.toml dependencies:\n{deps_only}"
         );
     }
-    assert!(deps_only.contains("sb-frame"), "sb-frame must be present");
+    assert!(deps_only.contains("hostside-frame"), "hostside-frame must be present");
 }
 
 /// A request written to the socket by a caller that then hangs up before any answer (the
@@ -1939,12 +1939,12 @@ async fn a_delete_whose_caller_hangs_up_runs_to_its_end() {
     server.abort();
 }
 
-fn create_req(id: &str) -> sb_runner::runtime::CreateReq {
-    sb_runner::runtime::CreateReq {
+fn create_req(id: &str) -> hostside_runner::runtime::CreateReq {
+    hostside_runner::runtime::CreateReq {
         id: id.to_string(),
         vcpus: 1,
         mem_mib: 512,
-        disk: sb_runner::runtime::DiskSpec::New(64),
+        disk: hostside_runner::runtime::DiskSpec::New(64),
         policy: Policy { names: vec![], any_name: false },
         deadline_ms: now_ms() + 60_000,
         daemon_entrypoint: None,
@@ -2011,7 +2011,7 @@ async fn delete_clears_a_create_and_a_start_that_stopped_half_way() {
     let call = tokio::spawn({
         let rt = rt.clone();
         async move {
-            let req = sb_runner::runtime::StartReq {
+            let req = hostside_runner::runtime::StartReq {
                 vcpus: 1,
                 mem_mib: 512,
                 policy: Policy { names: vec![], any_name: false },
@@ -2201,4 +2201,30 @@ async fn a_survivor_s_disk_is_neither_copied_nor_grown() {
     assert_eq!(rt.slots_held(), vec![Some("g".to_string()), None], "the refused create took nothing");
     assert_eq!(http(&sock, "GET", "/v1/vms/h", None, &[]).0, 404);
     server.abort();
+}
+
+/// compat(HS-36): `open` takes both names of its upgrade token and answers with the one sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn open_takes_the_new_upgrade_token_too() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (dir, _rt, fake, _server, sock) = setup("opennew", Limits::default(), None);
+    fake_agent_socket(&fake, "relay", dir.path(), |s: UnixStream| {
+        tokio::spawn(async move {
+            let _keep = s;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+    });
+    let (status, _) = create(&sock, "relay", now_ms() + 60_000);
+    assert_eq!(status, 201);
+    let mut s = UnixStream::connect(&sock).await.unwrap();
+    s.write_all(b"POST /v1/vms/relay/open HTTP/1.1\r\nHost: runner\r\nConnection: upgrade\r\nUpgrade: hostside-agent\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        s.read_exact(&mut byte).await.unwrap();
+        head.push(byte[0]);
+    }
+    let head = String::from_utf8(head).unwrap();
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    assert!(head.to_ascii_lowercase().contains("upgrade: hostside-agent"), "{head}");
 }

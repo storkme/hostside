@@ -58,8 +58,8 @@ async fn every_refusal_code_is_there_at_zero_from_the_start() {
     let h = start().await;
     let m = h.metrics().await;
     for agent in ["assistant", "chatbot-a", "chatbot-b"] {
-        for code in sandbox_broker::error::CODES {
-            let series = format!("sandbox_broker_refusals_total{{agent=\"{agent}\",code=\"{code}\"}}");
+        for code in hostsided::error::CODES {
+            let series = format!("hostside_refusals_total{{agent=\"{agent}\",code=\"{code}\"}}");
             assert_eq!(value(&m, &series), Some(0.0), "{series}\n{m}");
         }
     }
@@ -67,7 +67,7 @@ async fn every_refusal_code_is_there_at_zero_from_the_start() {
     let r = h.call("assistant", "GET", "/v1/sandboxes/sw-assistant-99", None).await;
     assert_eq!(r.status, 404);
     let m = h.metrics().await;
-    let series = format!("sandbox_broker_refusals_total{{agent=\"assistant\",code=\"{}\"}}", r.code());
+    let series = format!("hostside_refusals_total{{agent=\"assistant\",code=\"{}\"}}", r.code());
     assert_eq!(value(&m, &series), Some(1.0), "{m}");
 }
 
@@ -76,17 +76,17 @@ async fn a_sweeps_pass_leaves_its_end_and_its_time() {
     // The sweep is off in the harness: nothing of it is exported until a pass ends.
     let h = start().await;
     let m = h.metrics().await;
-    assert!(!m.contains("sandbox_broker_sweep_"), "{m}");
-    let t0 = sandbox_broker::now();
+    assert!(!m.contains("hostside_sweep_"), "{m}");
+    let t0 = hostsided::now();
     // The pass's `now` is a day ahead; its end is the wall clock's all the same.
     h.sweep(86_400).await;
     let m = h.metrics().await;
-    let end = value(&m, "sandbox_broker_sweep_last_end_timestamp_seconds").expect("the pass's end");
+    let end = value(&m, "hostside_sweep_last_end_timestamp_seconds").expect("the pass's end");
     assert!(end >= t0 as f64 && end < (t0 + 86_400) as f64, "the wall clock's: {end}");
-    assert_eq!(value(&m, "sandbox_broker_sweep_seconds_count"), Some(1.0), "{m}");
+    assert_eq!(value(&m, "hostside_sweep_seconds_count"), Some(1.0), "{m}");
     h.sweep(0).await;
     let m = h.metrics().await;
-    assert_eq!(value(&m, "sandbox_broker_sweep_seconds_count"), Some(2.0), "{m}");
+    assert_eq!(value(&m, "hostside_sweep_seconds_count"), Some(2.0), "{m}");
 }
 
 #[tokio::test]
@@ -96,8 +96,8 @@ async fn a_sweep_that_is_on_is_exported_before_its_first_pass_ends() {
     // never ended.
     let h = start_with(|s| s.replace("interval_secs = 0", "interval_secs = 3600")).await;
     let m = h.metrics().await;
-    assert!(value(&m, "sandbox_broker_sweep_last_end_timestamp_seconds").is_some(), "{m}");
-    assert!(value(&m, "sandbox_broker_sweep_seconds_count").is_some(), "{m}");
+    assert!(value(&m, "hostside_sweep_last_end_timestamp_seconds").is_some(), "{m}");
+    assert!(value(&m, "hostside_sweep_seconds_count").is_some(), "{m}");
 }
 
 #[tokio::test]
@@ -105,11 +105,11 @@ async fn a_calls_time_and_its_steps_are_kept() {
     let h = start().await;
     let name = h.create("assistant", json!({"persistent": true})).await;
     let m = h.metrics().await;
-    assert_eq!(value(&m, "sandbox_broker_request_seconds_count{op=\"create\"}"), Some(1.0), "{m}");
-    assert_eq!(value(&m, "sandbox_broker_request_seconds_bucket{op=\"create\",le=\"+Inf\"}"), Some(1.0), "{m}");
+    assert_eq!(value(&m, "hostside_request_seconds_count{op=\"create\"}"), Some(1.0), "{m}");
+    assert_eq!(value(&m, "hostside_request_seconds_bucket{op=\"create\",le=\"+Inf\"}"), Some(1.0), "{m}");
     // The create's steps, as its `Server-Timing` named them.
     for step in ["runner", "boot", "exec"] {
-        let series = format!("sandbox_broker_step_seconds_count{{op=\"create\",step=\"{step}\"}}");
+        let series = format!("hostside_step_seconds_count{{op=\"create\",step=\"{step}\"}}");
         assert_eq!(value(&m, &series), Some(1.0), "{series}\n{m}");
     }
 
@@ -120,8 +120,8 @@ async fn a_calls_time_and_its_steps_are_kept() {
     let r = h.call("assistant", "GET", "/v1/notices?wait=0", None).await;
     assert_eq!(r.status, 200);
     let m = h.metrics().await;
-    assert!(!m.contains("sandbox_broker_request_seconds_count{op=\"get\"}"), "{m}");
-    assert!(!m.contains("sandbox_broker_request_seconds_count{op=\"notices\"}"), "{m}");
+    assert!(!m.contains("hostside_request_seconds_count{op=\"get\"}"), "{m}");
+    assert!(!m.contains("hostside_request_seconds_count{op=\"notices\"}"), "{m}");
 
     // The same calls, answered and not waiting, are.
     let r = h.call("assistant", "GET", &format!("/v1/sandboxes/{name}"), None).await;
@@ -129,8 +129,8 @@ async fn a_calls_time_and_its_steps_are_kept() {
     let r = h.call("assistant", "GET", "/v1/notices", None).await;
     assert_eq!(r.status, 200);
     let m = h.metrics().await;
-    assert_eq!(value(&m, "sandbox_broker_request_seconds_count{op=\"get\"}"), Some(1.0), "{m}");
-    assert_eq!(value(&m, "sandbox_broker_request_seconds_count{op=\"notices\"}"), Some(1.0), "{m}");
+    assert_eq!(value(&m, "hostside_request_seconds_count{op=\"get\"}"), Some(1.0), "{m}");
+    assert_eq!(value(&m, "hostside_request_seconds_count{op=\"notices\"}"), Some(1.0), "{m}");
 
     // An answer that is the broker's or the runner's fault is timed: its
     // caller waited for it.
@@ -138,5 +138,5 @@ async fn a_calls_time_and_its_steps_are_kept() {
     let r = h.call("assistant", "POST", &format!("/v1/sandboxes/{name}/stop"), None).await;
     assert_eq!((r.status, r.code().as_str()), (502, "broker_upstream"));
     let m = h.metrics().await;
-    assert_eq!(value(&m, "sandbox_broker_request_seconds_count{op=\"stop\"}"), Some(1.0), "{m}");
+    assert_eq!(value(&m, "hostside_request_seconds_count{op=\"stop\"}"), Some(1.0), "{m}");
 }

@@ -1,4 +1,4 @@
-//! sb-cap: the capability gateway (docs/cap.md; proposal 0005).
+//! hostside-gateway: the capability gateway (docs/cap.md; proposal 0005).
 //!
 //! A guest holds no credential and has no network of its own. What it may
 //! do beyond its own disk is on a **menu**: named operations, each with a
@@ -19,6 +19,7 @@
 //! itself (`scope`).
 
 pub mod backend;
+pub mod compat_hs36;
 pub mod body;
 pub mod config;
 pub mod github;

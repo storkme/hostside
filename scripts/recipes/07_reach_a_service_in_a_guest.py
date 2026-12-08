@@ -3,14 +3,14 @@
 
 The service is `python3 -m http.server` on the guest's own loopback (127.0.0.1:8080), started detached by a command,
 serving a file under /work. The host reaches it through the broker: POST /v1/sandboxes/<name>/stream?port=8080 with
-`Connection: upgrade` and `Upgrade: sb-stream` on the agent's socket answers 101, and from there the connection is raw
+`Connection: upgrade` and `Upgrade: hostside-stream` (sent here as `sb-stream`, its old name, until the next release) on the agent's socket answers 101, and from there the connection is raw
 bytes both ways, one connection to the service. The recipe writes a plain HTTP/1.0 GET to it and reads the answer with
-a bound on the bytes (a stream is not byte-capped), then puts scripts/sb_forward.py in front of the same service for an
+a bound on the bytes (a stream is not byte-capped), then puts scripts/hostside_forward.py in front of the same service for an
 ordinary client. A second service, on another port, reads until EOF and answers with the count of bytes it read: the
 client's half-close has to travel (the broker sends the guest a finish), so the recipe sends N bytes, ends its half,
 and expects N back, directly and through the forwarder. The sandbox is on deny-all, the default profile, with no
 grants: the service has the sandbox's network, which is none.
-    python3 scripts/recipes/07_reach_a_service_in_a_guest.py --dir "$SB_HOLD_DIR"
+    python3 scripts/recipes/07_reach_a_service_in_a_guest.py --dir "$HOSTSIDE_HOLD_DIR"
 """
 import json
 import os
@@ -25,7 +25,8 @@ from rlib import Unix, expect, open_stack, request, say
 
 stack = open_stack()
 PORT, TEXT, LIMIT = 8080, "hello from inside the sandbox\n", 65536   # LIMIT: the most this client reads of a service it does not trust
-FORWARDER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "sb_forward.py")
+FORWARDER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "hostside_forward.py")
+# compat(HS-36): switch to hostside-stream when compat goes (a broker of the last release knows only sb-stream)
 UPGRADE = {"Connection": "upgrade", "Upgrade": "sb-stream"}
 N = 256 * 256                                                          # the half-close check's bytes: 64 KiB, every value 256 times
 PAYLOAD = bytes(range(256)) * 256
@@ -55,6 +56,7 @@ def open_stream(sb, query):
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(30)
     s.connect(stack.api_sock)
+    # compat(HS-36): switch to hostside-stream when compat goes (a broker of the last release knows only sb-stream)
     s.sendall(f"POST /v1/sandboxes/{sb.name}/stream?{query} HTTP/1.1\r\nHost: broker\r\n"
               "Connection: upgrade\r\nUpgrade: sb-stream\r\nContent-Length: 0\r\n\r\n".encode())
     head = b""
@@ -167,7 +169,7 @@ with stack.sandbox(task="recipe-service") as sb:                 # deny-all, the
         expect(st == 403 and code == "broker_refused", "the broker: a Unix socket outside /run/ and /work/", f"{st} {out}")
         say(f"  {st} {out}")
 
-        say("\nthrough scripts/sb_forward.py, as an ordinary client (http.client over its Unix socket; a socket over its TCP one):")
+        say("\nthrough scripts/hostside_forward.py, as an ordinary client (http.client over its Unix socket; a socket over its TCP one):")
         with tempfile.TemporaryDirectory() as tmp:
             listen, log, tcp_log = os.path.join(tmp, "forward.sock"), os.path.join(tmp, "forwarder.log"), os.path.join(tmp, "forwarder-tcp.log")
             fwd = [sys.executable, FORWARDER, "--sock", stack.api_sock, "--sandbox", sb.name]

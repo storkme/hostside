@@ -1,4 +1,4 @@
-//! Binary integration tests for `sb-cap-front` (`fd 3`, stdin/stdout JSON-line control,
+//! Binary integration tests for `hostside-gateway-front` (`fd 3`, stdin/stdout JSON-line control,
 //! `revoke`, `counters`, `shutdown`, bad lines, missing `--front`, and `uid 0` check).
 
 use std::io::{BufRead, BufReader, Write};
@@ -16,7 +16,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Notify;
 
 fn bin_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_sb-cap-front"))
+    PathBuf::from(env!("CARGO_BIN_EXE_hostside-gateway-front"))
 }
 
 fn is_root() -> bool {
@@ -26,7 +26,7 @@ fn is_root() -> bool {
 fn temp_dir(name: &str) -> PathBuf {
     static N: AtomicUsize = AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!(
-        "sb-cap-front-bin-{name}-{}-{}",
+        "hostside-gateway-front-bin-{name}-{}-{}",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
     ));
@@ -61,7 +61,7 @@ fn spawn_with_fd3(listener: &StdUnixListener, front_sock: &std::path::Path) -> s
 #[tokio::test]
 async fn binary_control_protocol_revoke_counters_and_shutdown() {
     if is_root() {
-        eprintln!("skipping: sb-cap-front refuses uid 0");
+        eprintln!("skipping: hostside-gateway-front refuses uid 0");
         return;
     }
     let dir = temp_dir("ctrl");
@@ -110,21 +110,21 @@ async fn binary_control_protocol_revoke_counters_and_shutdown() {
     // 1. Normal request over guest socket.
     let mut g1 = UnixStream::connect(&guest_sock).await.unwrap();
     let req = b"GET /_grants HTTP/1.1\r\nHost: cap\r\nConnection: close\r\n\r\n";
-    g1.write_all(&sb_frame::head(req.len() + 1)).await.unwrap();
-    g1.write_all(&[sb_frame::ty::TUNNEL_DATA]).await.unwrap();
+    g1.write_all(&hostside_frame::head(req.len() + 1)).await.unwrap();
+    g1.write_all(&[hostside_frame::ty::TUNNEL_DATA]).await.unwrap();
     g1.write_all(req).await.unwrap();
-    g1.write_all(&[0, 0, 0, 1, sb_frame::ty::TUNNEL_FIN]).await.unwrap();
+    g1.write_all(&[0, 0, 0, 1, hostside_frame::ty::TUNNEL_FIN]).await.unwrap();
 
     let mut resp = Vec::new();
     loop {
         let mut h = [0u8; 5];
         g1.read_exact(&mut h).await.unwrap();
-        let len = sb_frame::length(h[..4].try_into().unwrap()).unwrap();
+        let len = hostside_frame::length(h[..4].try_into().unwrap()).unwrap();
         let mut p = vec![0u8; len - 1];
         g1.read_exact(&mut p).await.unwrap();
-        if h[4] == sb_frame::ty::TUNNEL_DATA {
+        if h[4] == hostside_frame::ty::TUNNEL_DATA {
             resp.extend_from_slice(&p);
-        } else if h[4] == sb_frame::ty::TUNNEL_FIN {
+        } else if h[4] == hostside_frame::ty::TUNNEL_FIN {
             break;
         }
     }
@@ -149,8 +149,8 @@ async fn binary_control_protocol_revoke_counters_and_shutdown() {
     // 3. Hanging request + counters shows tunnels_open == 1 + revoke op.
     let mut g2 = UnixStream::connect(&guest_sock).await.unwrap();
     let req2 = b"POST /call/hang HTTP/1.1\r\nHost: cap\r\nConnection: close\r\n\r\n";
-    g2.write_all(&sb_frame::head(req2.len() + 1)).await.unwrap();
-    g2.write_all(&[sb_frame::ty::TUNNEL_DATA]).await.unwrap();
+    g2.write_all(&hostside_frame::head(req2.len() + 1)).await.unwrap();
+    g2.write_all(&[hostside_frame::ty::TUNNEL_DATA]).await.unwrap();
     g2.write_all(req2).await.unwrap();
     started.notified().await;
 
@@ -170,7 +170,7 @@ async fn binary_control_protocol_revoke_counters_and_shutdown() {
 
     let mut h = [0u8; 5];
     g2.read_exact(&mut h).await.unwrap();
-    assert_eq!(h, [0, 0, 0, 1, sb_frame::ty::TUNNEL_RST]);
+    assert_eq!(h, [0, 0, 0, 1, hostside_frame::ty::TUNNEL_RST]);
     tokio::time::timeout(Duration::from_secs(2), dropped.notified())
         .await
         .expect("upstream dropped on revoke");

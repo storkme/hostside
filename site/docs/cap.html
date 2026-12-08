@@ -4,12 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>The capability gateway · hostside</title>
-<meta name="description" content="This is the design spec of what is built: the capability gateway, sb-cap (crates/cap-gateway), the one process every guest&#x27;s capability front connects to.">
+<meta name="description" content="This is the design spec of what is built: the capability gateway, hostside-gateway (crates/cap-gateway), the one process every guest&#x27;s capability front">
 <link rel="canonical" href="https://hostside.dev/docs/cap.html">
 <meta property="og:type" content="article">
 <meta property="og:site_name" content="hostside">
 <meta property="og:title" content="The capability gateway · hostside">
-<meta property="og:description" content="This is the design spec of what is built: the capability gateway, sb-cap (crates/cap-gateway), the one process every guest&#x27;s capability front connects to.">
+<meta property="og:description" content="This is the design spec of what is built: the capability gateway, hostside-gateway (crates/cap-gateway), the one process every guest&#x27;s capability front">
 <meta property="og:url" content="https://hostside.dev/docs/cap.html">
 <meta property="og:image" content="https://hostside.dev/og.png">
 <meta property="og:image:type" content="image/png">
@@ -89,7 +89,7 @@
     <article class="doc">
 <aside class="alpha-note" role="note"><strong>Alpha docs.</strong> This is alpha software. These pages have not been thoroughly reviewed yet, and they will change. Read the <a href="./security.html#known-gaps">known gaps</a> before you rely on it, or <a href="https://github.com/storkme/hostside/issues/new/choose">send feedback</a>.</aside>
 <h1 id="the-capability-gateway">The capability gateway</h1>
-<p><em>This is the design spec of what is built: the capability gateway, <code>sb-cap</code>
+<p><em>This is the design spec of what is built: the capability gateway, <code>hostside-gateway</code>
 (<code>crates/cap-gateway</code>), the one process every guest's capability front
 connects to. It is for engineers who configure the gateway's menu or work on
 it. The client-facing summary is the <a href="channels.html">Ways out</a>
@@ -99,7 +99,7 @@ the sandbox's side. <em>What was proven</em> says how each part was shown. Where
 and the code disagree, that is a finding.</em></p>
 <p>By default a guest holds no credential and has no network of its own. What it may do
 beyond its own disk is on a <strong>menu</strong>: named operations, each with a ceiling,
-each carried out by a <strong>tool</strong> on the host. <code>sb-cap</code> is the one process
+each carried out by a <strong>tool</strong> on the host. <code>hostside-gateway</code> is the one process
 every guest's capability front connects to. For each call it answers three
 questions and no others:</p>
 <ul>
@@ -125,11 +125,11 @@ network. The other kinds are what make the gateway the host's one holder
 of upstream credentials (<code>K-20</code>): what it will do with them is this
 document.</p>
 <h2 id="who-believes-whom">Who believes whom</h2>
-<pre tabindex="0"><code class="language-text"> guest: any process        /run/sb/cap.sock
+<pre tabindex="0"><code class="language-text"> guest: any process        /run/hostside/cap.sock
         │  HTTP/1.1, framed over vsock 1081
- sb-cap-front              one per guest, uid cap_uid_base + slot, holds nothing
+ hostside-gateway-front              one per guest, uid cap_uid_base + slot, holds nothing
         │  HTTP/1.1 on front.sock; a connection a request
- sb-cap                    one per host, its own uid: the menu, the grants, the counts
+ hostside-gateway                    one per host, its own uid: the menu, the grants, the counts
         ├─ HTTP/1.1 on the tool's socket, Capability-* headers stamped
         │    a tool        its own uid, its own credentials if it needs any
         └─ HTTPS to an upstream the menu names, the gateway's credential attached
@@ -147,16 +147,16 @@ menu's ceilings, but it takes the runner's word for which sandbox holds
 which. So nothing belongs on the menu that the host's own services could
 not be trusted to hand out.</li>
 </ul>
-<h2 id="the-menu-etcsb-capconfigtoml">The menu (<code>/etc/sb-cap/config.toml</code>)</h2>
-<p><a href="https://github.com/storkme/hostside/blob/main/deploy/sb-cap.toml">deploy/sb-cap.toml</a> is an example. Every table
-refuses a key it does not know. <code>sb-cap --check-config PATH</code> checks every
+<h2 id="the-menu-etchostside-gatewayconfigtoml">The menu (<code>/etc/hostside-gateway/config.toml</code>)</h2>
+<p><a href="https://github.com/storkme/hostside/blob/main/deploy/hostside-gateway.toml">deploy/hostside-gateway.toml</a> is an example. Every table
+refuses a key it does not know. <code>hostside-gateway --check-config PATH</code> checks every
 rule below at once and binds nothing.</p>
 <div class="table-wrap" tabindex="0"><table><thead><tr><th>key</th><th></th></tr></thead><tbody><tr><td><code>db_path</code></td><td>the audit and the day's counts; made <code>0600</code>, and a wider file is refused</td></tr><tr><td><code>metrics_listen</code></td><td>optional; loopback only</td></tr><tr><td><code>conf_dir</code></td><td>optional; a directory of <code>*.toml</code> fragments (below)</td></tr><tr><td><code>[listen]</code> <code>front_sock</code>, <code>register_sock</code>, <code>runner_uid</code></td><td>the two sockets, and the one uid that may register slots (default root)</td></tr><tr><td><code>[audit]</code> <code>retention_days</code></td><td>30</td></tr><tr><td><code>[upstreams.&lt;name&gt;]</code></td><td>where calls go, and the one place a credential is named: <em>Upstreams</em>, below</td></tr><tr><td><code>[capabilities."&lt;name&gt;"]</code></td><td>below</td></tr><tr><td><code>[host_callers.&lt;name&gt;]</code></td><td>a caller on the host: <code>listen = { path, uid }</code>, and <code>[host_callers.&lt;name&gt;.grants."&lt;capability&gt;"]</code>. Named <code>[agents.&lt;name&gt;]</code> until 2026-12-06: the old name is still read, with one warning (<code>&lt;file&gt;: </code>agents<code>is now</code>host_callers<code>; the old name is accepted for now</code>, at the check and once in the log at the start); a config that gives both is refused, naming both</td></tr></tbody></table></div>
 <p>Every capability:</p>
 <div class="table-wrap" tabindex="0"><table><thead><tr><th>key</th><th></th></tr></thead><tbody><tr><td>name</td><td><code>^[a-z0-9][a-z0-9._-]{0,63}$</code>: the broker's rule for a grant's name, which it must match</td></tr><tr><td><code>kind</code></td><td><code>backend</code>, <code>http_route</code>, <code>git_fetch</code> or <code>git_push</code></td></tr><tr><td><code>upstream</code></td><td>one of <code>[upstreams.*]</code>, of a kind this capability's kind goes with</td></tr><tr><td><code>description</code></td><td>optional, 512 bytes: one line for a caller that asks what it holds</td></tr><tr><td><code>ceiling</code></td><td>optional, and every key of it optional (the owner's decision, 2026-12-06): a key left out is its <strong>kind's default</strong> (the table below), so a capability with no <code>ceiling</code> holds its kind's, and <code>ceiling = { per_day = 50 }</code> holds 50 a day and the default of the rest. The keys: <code>per_day</code>, <code>per_minute</code>, <code>concurrent</code>, <code>body_max_bytes</code> (at most 16 MiB, the front's own cap; <code>pack_max_bytes</code> is the same key by a push's name), <code>response_max_bytes</code> (at most 1 GiB): none zero. An operator may lower or raise any key, one at a time. <code>--check-config</code> prints, per capability, the ceiling in force and the keys that took the default. <strong>A config written before that decision keeps its meaning:</strong> a ceiling that gives the four keys that were required then (<code>per_day</code>, <code>concurrent</code>, <code>body_max_bytes</code>, <code>response_max_bytes</code>) and leaves <code>per_minute</code> out has no minute's limit, as it had none. In any other ceiling, <code>per_minute</code> left out is the kind's number</td></tr></tbody></table></div>
-<p><strong>Each kind's default ceiling.</strong> The owner chose these numbers as the defaults (2026-12-06): strict rates, and sizes a tool can work with. A default is a security limit, never "unlimited". <a href="https://github.com/storkme/hostside/blob/main/deploy/sb-cap.toml">deploy/sb-cap.toml</a> writes each of its ceilings whole; its numbers are its own.</p>
+<p><strong>Each kind's default ceiling.</strong> The owner chose these numbers as the defaults (2026-12-06): strict rates, and sizes a tool can work with. A default is a security limit, never "unlimited". <a href="https://github.com/storkme/hostside/blob/main/deploy/hostside-gateway.toml">deploy/hostside-gateway.toml</a> writes each of its ceilings whole; its numbers are its own.</p>
 <div class="table-wrap" tabindex="0"><table><thead><tr><th>kind</th><th><code>per_day</code></th><th><code>per_minute</code></th><th><code>concurrent</code></th><th><code>body_max_bytes</code></th><th><code>response_max_bytes</code></th></tr></thead><tbody><tr><td><code>backend</code></td><td>200</td><td>10</td><td>2</td><td>65536</td><td>1048576</td></tr><tr><td><code>http_route</code></td><td>50</td><td>5</td><td>2</td><td>65536</td><td>1048576</td></tr><tr><td><code>git_push</code></td><td>100</td><td>10</td><td>2</td><td>16777216 (<code>pack_max_bytes</code>)</td><td>1048576</td></tr><tr><td><code>git_fetch</code></td><td>200</td><td>20</td><td>4</td><td>2097152</td><td>268435456</td></tr></tbody></table></div>
-<p>A ceiling that leaves <code>per_minute</code> out, and is not one of those written whole as before, therefore has a minute's limit. <code>sb-cap --check-config</code> says it in one line per capability, after its rules hold and before the <code>ok:</code> line: <code>capabilities."&lt;name&gt;": ceiling in force: per_day = 50, per_minute = 5, concurrent = 2, body_max_bytes = 65536, response_max_bytes = 1048576; from the http_route default: per_day, per_minute, concurrent, body_max_bytes, response_max_bytes</code> (a push's key is named <code>pack_max_bytes</code>; <code>none</code> when nothing took the default, and <code>per_minute = none</code> for a ceiling written whole as before 2026-12-06, without it).</p>
+<p>A ceiling that leaves <code>per_minute</code> out, and is not one of those written whole as before, therefore has a minute's limit. <code>hostside-gateway --check-config</code> says it in one line per capability, after its rules hold and before the <code>ok:</code> line: <code>capabilities."&lt;name&gt;": ceiling in force: per_day = 50, per_minute = 5, concurrent = 2, body_max_bytes = 65536, response_max_bytes = 1048576; from the http_route default: per_day, per_minute, concurrent, body_max_bytes, response_max_bytes</code> (a push's key is named <code>pack_max_bytes</code>; <code>none</code> when nothing took the default, and <code>per_minute = none</code> for a ceiling written whole as before 2026-12-06, without it).</p>
 <p><code>kind = "backend"</code> (upstream: <code>unix</code>): a call to a tool on this host.</p>
 <div class="table-wrap" tabindex="0"><table><thead><tr><th>key</th><th></th></tr></thead><tbody><tr><td><code>methods</code></td><td>of <code>GET</code>, <code>HEAD</code>, <code>POST</code>, <code>PUT</code>, <code>PATCH</code>, <code>DELETE</code>; at least one</td></tr><tr><td><code>allow_prefixes</code></td><td>the paths under <code>/call/&lt;name&gt;</code> that may be asked for, matched on <strong>whole segments</strong>: <code>/read</code> admits <code>/read</code> and <code>/read/x</code>, never <code>/readme</code>. <code>"/"</code> is every path</td></tr><tr><td><code>allow_query</code> / <code>allow_query_keys</code></td><td>any query, or these keys alone (as their bytes stand: a key that needs decoding matches nothing; and with a list, no raw <code>;</code>, which some servers read as a second <code>&amp;</code>). Default: a query is refused</td></tr></tbody></table></div>
 <p><code>kind = "http_route"</code> (upstream: <code>http</code> or <code>github_app</code>): <strong>one operation</strong>
@@ -220,8 +220,8 @@ on a connection another call left behind.</li>
 file (not a link), owned by root or the gateway's user, with <strong>no
 permission for its group or for others</strong>; otherwise the start and
 <code>--check-config</code> refuse it. <code>--check-config</code> reads every one, so run it
-as the gateway's user (<code>sudo -u sb-cap sb-cap --check-config …</code>): as root,
-a key owned by <code>sb-cap</code> is "neither root nor this process's".</li>
+as the gateway's user (<code>sudo -u hostside-gateway hostside-gateway --check-config …</code>): as root,
+a key owned by <code>hostside-gateway</code> is "neither root nor this process's".</li>
 <li><strong><code>ca_file</code></strong>, which decides who is sent every credential of its
 upstream, is held to the menu's own rule: a regular file (not a link),
 root's or the gateway's user's, writable by its owner alone.</li>
@@ -295,9 +295,9 @@ its own unit, and one fragment. Nothing of it need be in this repository.</p>
 <h3 id="registering-the-github-app">Registering the GitHub App</h3>
 <p>GitHub's form for a new App takes its fields from the link's query
 string, so this link opens it filled in for the example menu
-(<a href="https://github.com/storkme/hostside/blob/main/deploy/sb-cap.toml">deploy/sb-cap.toml</a>: <code>git.fetch</code>, <code>git.push</code>
+(<a href="https://github.com/storkme/hostside/blob/main/deploy/hostside-gateway.toml">deploy/hostside-gateway.toml</a>: <code>git.fetch</code>, <code>git.push</code>
 and <code>github.pr</code>):</p>
-<p><a href="https://github.com/settings/apps/new?name=sb-cap&amp;description=Tokens%20for%20the%20hostside%20capability%20gateway&amp;url=https://github.com/storkme/hostside&amp;public=false&amp;webhook_active=false&amp;contents=write&amp;pull_requests=write">https://github.com/settings/apps/new?name=sb-cap&amp;description=Tokens%20for%20the%20hostside%20capability%20gateway&amp;url=https://github.com/storkme/hostside&amp;public=false&amp;webhook_active=false&amp;contents=write&amp;pull_requests=write</a></p>
+<p><a href="https://github.com/settings/apps/new?name=hostside-gateway&amp;description=Tokens%20for%20the%20hostside%20capability%20gateway&amp;url=https://github.com/storkme/hostside&amp;public=false&amp;webhook_active=false&amp;contents=write&amp;pull_requests=write">https://github.com/settings/apps/new?name=hostside-gateway&amp;description=Tokens%20for%20the%20hostside%20capability%20gateway&amp;url=https://github.com/storkme/hostside&amp;public=false&amp;webhook_active=false&amp;contents=write&amp;pull_requests=write</a></p>
 <p>For an organization's App the path is
 <code>https://github.com/organizations/&lt;org&gt;/settings/apps/new</code>, with the
 same query string.</p>
@@ -309,7 +309,7 @@ among them. Read the form before creating: every field can still be
 changed there. Give the App no more than the menu's capabilities ask
 for, since a token is never wider than the App.</li>
 <li><strong>The name</strong> must be one no account or App on GitHub already has:
-change <code>sb-cap</code> in the form.</li>
+change <code>hostside-gateway</code> in the form.</li>
 <li><strong>By hand afterwards:</strong>
 <ol>
 <li>On the App's page, note the <strong>App ID</strong> (<code>app_id</code>) and generate a
@@ -323,7 +323,7 @@ wall (<em>Known weaknesses</em>).</li>
 installation's settings URL (<code>…/settings/installations/&lt;id&gt;</code>): it
 goes in <code>installations = { "&lt;owner&gt;" = &lt;id&gt; }</code>, the owner in
 lowercase.</li>
-<li><code>sb-cap --check-config</code> as the gateway's user, then start or
+<li><code>hostside-gateway --check-config</code> as the gateway's user, then start or
 restart it.</li>
 </ol></li>
 </ul>
@@ -382,7 +382,7 @@ config is.</li>
 <p>Mode <code>0600</code>, and the peer's uid must be <code>runner_uid</code>: any other peer is
 closed unread. JSON lines, 256 KiB at most each, one answer a line. The
 runner's client is <a href="runner.html">runner.md</a>, <em>The capability front</em>.</p>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th>line</th><th>answer</th><th></th></tr></thead><tbody><tr><td><code>{"op":"sync","slots":[slot…]}</code></td><td><code>{"ok":true}</code></td><td>the whole table, as a connection that has just arrived gives it. The connection becomes the one whose words count. A slot or a grant that does not pass is <strong>left out</strong> and counted (<code>sb_cap_sync_rejected_total</code>, and an error in the log), and the rest stands: one stale guest after the menu tightened does not take the others' grants with it</td></tr><tr><td><code>{"op":"set","slot":n,"uid":n,"generation":n,"principal":{"agent","sandbox","session"},"grants":{"&lt;capability&gt;":{…}}}</code></td><td><code>{"ok":true}</code> or <code>{"ok":false,"error":"…"}</code></td><td>one slot registered or changed. Refused <strong>whole</strong> if any part does not pass, and then nothing changes</td></tr><tr><td><code>{"op":"clear","slot":n}</code></td><td><code>{"ok":true,"caps":{…}}</code></td><td>the slot's end; <code>caps</code> is its counters (<em>Counters</em>)</td></tr></tbody></table></div>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>line</th><th>answer</th><th></th></tr></thead><tbody><tr><td><code>{"op":"sync","slots":[slot…]}</code></td><td><code>{"ok":true}</code></td><td>the whole table, as a connection that has just arrived gives it. The connection becomes the one whose words count. A slot or a grant that does not pass is <strong>left out</strong> and counted (<code>hostside_gateway_sync_rejected_total</code>, and an error in the log), and the rest stands: one stale guest after the menu tightened does not take the others' grants with it</td></tr><tr><td><code>{"op":"set","slot":n,"uid":n,"generation":n,"principal":{"agent","sandbox","session"},"grants":{"&lt;capability&gt;":{…}}}</code></td><td><code>{"ok":true}</code> or <code>{"ok":false,"error":"…"}</code></td><td>one slot registered or changed. Refused <strong>whole</strong> if any part does not pass, and then nothing changes</td></tr><tr><td><code>{"op":"clear","slot":n}</code></td><td><code>{"ok":true,"caps":{…}}</code></td><td>the slot's end; <code>caps</code> is its counters (<em>Counters</em>)</td></tr></tbody></table></div>
 <ul>
 <li><strong>A connection owns what it wrote.</strong> Its end removes the slots it wrote,
 and ends their calls: a runner that died holds no grants. A connection
@@ -869,7 +869,7 @@ cannot be written as they are, nor any numeric character reference. A
 consumer that must show an <code>@</code> writes <code>＠</code> (U+FF20), which GitHub does not
 read as one.</p>
 <h3 id="the-menu-these-make">The menu these make</h3>
-<p><a href="https://github.com/storkme/hostside/blob/main/deploy/sb-cap.toml">deploy/sb-cap.toml</a> has them, commented like the
+<p><a href="https://github.com/storkme/hostside/blob/main/deploy/hostside-gateway.toml">deploy/hostside-gateway.toml</a> has them, commented like the
 rest. All are on the <code>github_app</code> upstream with
 <code>github_pull_head_prefix = "bot/"</code>, and each but the first has
 <code>github_pull_placeholder = "number"</code>:</p>
@@ -915,7 +915,7 @@ headers below worth believing.</p></li>
 content:</p>
 <div class="table-wrap" tabindex="0"><table><thead><tr><th>header</th><th></th></tr></thead><tbody><tr><td><code>Capability-Name</code></td><td>the capability called</td></tr><tr><td><code>Capability-Agent</code></td><td>the agent</td></tr><tr><td><code>Capability-Caller</code></td><td><code>vm</code> or <code>host</code></td></tr><tr><td><code>Capability-Sandbox</code>, <code>Capability-Session</code></td><td>a guest's: the sandbox's name and its session</td></tr><tr><td><code>Capability-Scope</code></td><td>the grant's scope, when it has one: compact JSON, ASCII, at most 4 KiB</td></tr></tbody></table></div></li>
 <li><p><strong>What arrives</strong>: the method; the path under the capability (<code>/</code> when
-there is none) and the query, both already judged; <code>Host: sb-cap</code>; the
+there is none) and the query, both already judged; <code>Host: hostside-gateway</code>; the
 caller's other headers, less <code>Authorization</code>, <code>Cookie</code>, <code>Forwarded</code>,
 <code>X-Forwarded-*</code>, <code>Proxy-*</code>, <code>Expect</code>, every hop-by-hop header, every
 method override (<code>X-HTTP-Method-Override</code> and its kin), every header
@@ -948,34 +948,34 @@ network. The gateway can be that path, with the key where only the gateway
 holds it: the CLI is given a base URL and a <strong>dummy</strong> key, and a call is
 <code>http_route</code> to a model API's <code>http</code> upstream whose <code>auth</code> puts the real key
 in <code>x-api-key</code>. The CLI's calls then go
-guest → <code>sb-cap-relay</code> → <code>$SB_CAP_SOCK</code> → vsock → front → gateway → the
+guest → <code>hostside-gateway-relay</code> → <code>$HOSTSIDE_CAP_SOCK</code> → vsock → front → gateway → the
 provider, and the answer comes back the same way, <strong>as it is sent</strong>: a
 server-sent event stream arrives event by event, not at its end.</p>
 <p>Nothing in the gateway is special for this. What had been missing is the
 guest's end: a CLI wants an HTTP base URL on TCP, and the gateway is a Unix
 socket.</p>
-<h3 id="the-relay-sb-cap-relay">The relay: <code>sb-cap-relay</code></h3>
-<p>A small static binary of the guest's image (<code>/usr/local/bin/sb-cap-relay</code>,
-<code>crates/agent/src/bin/sb_cap_relay.rs</code>, standard library and <code>libc</code> alone),
+<h3 id="the-relay-hostside-gateway-relay">The relay: <code>hostside-gateway-relay</code></h3>
+<p>A small static binary of the guest's image (<code>/usr/local/bin/hostside-gateway-relay</code>,
+<code>crates/agent/src/bin/hostside_gateway_relay.rs</code>, standard library and <code>libc</code> alone),
 started by whoever needs it as any command that outlives its call:</p>
-<pre tabindex="0"><code class="language-sh">setsid sb-cap-relay --port <span class="hl-number">8787</span> <span class="hl-punct">&gt;</span> /work/relay.log <span class="hl-punct">2&gt;&amp;1</span> <span class="hl-punct">&lt;</span> /dev/null <span class="hl-punct">&amp;</span>
+<pre tabindex="0"><code class="language-sh">setsid hostside-gateway-relay --port <span class="hl-number">8787</span> <span class="hl-punct">&gt;</span> /work/relay.log <span class="hl-punct">2&gt;&amp;1</span> <span class="hl-punct">&lt;</span> /dev/null <span class="hl-punct">&amp;</span>
 </code></pre>
 <p>or as a detached command of the broker's API. It listens on
 <code>127.0.0.1:&lt;port&gt;</code> and relays every connection, byte for byte and in both
-directions, to <code>$SB_CAP_SOCK</code> (<code>--sock PATH</code> for another; default
-<code>/run/sb/cap.sock</code>). It reads no HTTP, holds no credential, and decides
+directions, to <code>$HOSTSIDE_CAP_SOCK</code> (<code>--sock PATH</code> for another; default
+<code>/run/hostside/cap.sock</code>). It reads no HTTP, holds no credential, and decides
 nothing: <code>http://127.0.0.1:8787/call/&lt;capability&gt;/&lt;path&gt;</code> is exactly what
-<code>curl --unix-socket "$SB_CAP_SOCK" http://localhost/call/&lt;capability&gt;/&lt;path&gt;</code>
+<code>curl --unix-socket "$HOSTSIDE_CAP_SOCK" http://localhost/call/&lt;capability&gt;/&lt;path&gt;</code>
 is, so the menu, the grant and the ceilings apply as they always do.</p>
 <div class="table-wrap" tabindex="0"><table><thead><tr><th></th><th></th></tr></thead><tbody><tr><td>address</td><td><code>127.0.0.1</code> and nothing else: there is no option to change it. Any process in the guest can use it, as any can open the socket (and holds the guest's grants either way)</td></tr><tr><td>streaming</td><td>each read is written at once; nothing waits to fill a buffer</td></tr><tr><td><code>--max-conns</code></td><td>connections at once: 32 by default, at most 64 (the socket's own limit). One over is closed unanswered and logged</td></tr><tr><td><code>--idle-secs</code></td><td>a connection that moved no byte either way for this long is closed: 330 by default (1 to 3600), more than the 300 s the gateway allows a call, so the gateway cuts a call first</td></tr><tr><td>one call a connection</td><td>the gateway answers a guest's connection once and closes it. The answer has then been written whole, and the relay sends the client its end (a FIN, never a reset): a client that keeps connections alive sees it and dials again. A client still sending (a body over its limit is refused at its head) has the rest read and dropped, for at most 32 MiB, 30 s in all and 5 s between two reads, so it can finish and read the whole answer; then the connection is closed. A client that half-closes after its request still gets its answer</td></tr><tr><td>stop</td><td><code>SIGTERM</code> or <code>SIGINT</code>: no new connection; both sides of every open one are shut at once, whatever is still arriving; the process waits at most 1 s for its workers, and exits <code>0</code></td></tr><tr><td>output</td><td>one line to stdout when it listens, and lines to stderr for a connection that could not be made or that a limit ended. Never a byte of what is relayed</td></tr></tbody></table></div>
-<p><strong>Who can use the port.</strong> The socket <code>/run/sb/cap.sock</code> is <code>0600</code>, owned by uid 1000 (the sandbox user); the relay's port can be connected to by any uid in the guest. This changes nothing today, for two reasons found in the image and the agent. The only uids a command runs as are the sandbox user and root (the image gives <code>sandbox</code> <code>NOPASSWD: ALL</code> sudo, and the agent runs a command as uid 1000 or as root), and root opens the socket anyway. And the socket's mode is tidiness, not a wall (<code>crates/agent/src/cap.rs</code>): any process in the guest can dial the host's capability vsock port itself, so the guest's grants are held by whatever runs in it, with or without the relay. An operator who runs something under another uid in the guest (a service of a bundle, say) should know that it can reach the gateway through this port, as it already could through the vsock.</p>
+<p><strong>Who can use the port.</strong> The socket <code>/run/hostside/cap.sock</code> is <code>0600</code>, owned by uid 1000 (the sandbox user); the relay's port can be connected to by any uid in the guest. This changes nothing today, for two reasons found in the image and the agent. The only uids a command runs as are the sandbox user and root (the image gives <code>sandbox</code> <code>NOPASSWD: ALL</code> sudo, and the agent runs a command as uid 1000 or as root), and root opens the socket anyway. And the socket's mode is tidiness, not a wall (<code>crates/agent/src/cap.rs</code>): any process in the guest can dial the host's capability vsock port itself, so the guest's grants are held by whatever runs in it, with or without the relay. An operator who runs something under another uid in the guest (a service of a bundle, say) should know that it can reach the gateway through this port, as it already could through the vsock.</p>
 <p><strong>Limits that remain.</strong></p>
 <ul>
 <li>After an early answer a client may keep its connection slot for up to the drain bound (30 s), so a guest process that opens <code>--max-conns</code> such connections can keep the guest's other processes out of the relay for that long. This hurts only the same guest: the relay serves one sandbox, and the gateway is not involved (its own per-sandbox limits are unchanged).</li>
 <li>When the gateway's side ends with a reset in the middle of an answer, the relay ends the client's side with an ordinary close, not a reset. The gateway frames every answer, a <code>Content-Length</code> or chunks, and cuts one by breaking the connection (<em>Bodies and answers</em>, above: "An answer must be framed", "A cut breaks the connection"), so a client sees a cut answer by its framing and not by the close. A client that trusts a close alone would take a cut answer for a whole one.</li>
 </ul>
 <h3 id="the-menu-entry">The menu entry</h3>
-<p><a href="https://github.com/storkme/hostside/blob/main/deploy/sb-cap.toml">deploy/sb-cap.toml</a> has it (commented): an <code>http</code>
+<p><a href="https://github.com/storkme/hostside/blob/main/deploy/hostside-gateway.toml">deploy/hostside-gateway.toml</a> has it (commented): an <code>http</code>
 upstream for the provider with
 <code>auth = { kind = "header_file", header = "x-api-key", file = … }</code>, and two
 capabilities, <code>model.messages</code> (<code>POST /v1/messages</code>) and
@@ -1082,7 +1082,7 @@ counters, and the broker's session counters.</li>
 of a second, the guest's <code>curl</code> ending with its error 18 after four
 events, the stand-in's side ended early too, and the next call
 <code>not_granted</code>.</li>
-<li><strong>The real CLI, optionally</strong> (<code>SB_CLAUDE_BIN=&lt;the CLI's file&gt; scripts/kvm_proof.sh</code>, Phase 7, 7 more checks; off by default, as it
+<li><strong>The real CLI, optionally</strong> (<code>HOSTSIDE_CLAUDE_BIN=&lt;the CLI's file&gt; scripts/kvm_proof.sh</code>, Phase 7, 7 more checks; off by default, as it
 needs the operator's own copy of the CLI): Anthropic's CLI (Claude Code
 2.1.337, a 428 MB native executable) as the one file of a read-only
 bundle of its own agent, run in a guest at <code>deny-all</code> as
@@ -1096,12 +1096,12 @@ headers; no <code>HEAD /api/hello</code>, no <code>count_tokens</code>, no other
 the relay and the gateway it <strong>completed</strong>: exit 0, <code>terminal_reason: "completed"</code>, and the stand-in's canned answer as its <code>result</code>. The
 stand-in on the host saw <code>POST /v1/messages?beta=true</code> with the gateway's
 key, <code>anthropic-version</code> and the eight betas as sent, <code>accept</code> and
-<code>content-type</code>, <code>user-agent: sb-cap</code>, and nothing else of the CLI's:
+<code>content-type</code>, <code>user-agent: hostside-gateway</code>, and nothing else of the CLI's:
 none of the <code>x-*</code> headers, no dummy key, no <code>accept-encoding</code>. (The CLI
 was driven by <code>-p</code> once, and the request is short of a real session's:
 no tools were used, so a request that carries a tool's result, and a
 multi-turn session's connections, were not seen.)</li>
-<li>The relay's own tests (<code>cargo test -p sb-agent --bin sb-cap-relay</code>):
+<li>The relay's own tests (<code>cargo test -p hostside-agent --bin hostside-gateway-relay</code>):
 loopback only, streaming without holding back, half-close, a 3 MB body
 both ways, an early answer to an upload, the connection limit, the idle
 time and a prompt stop.</li>
@@ -1177,13 +1177,13 @@ its day's unit, refused or not: there are no more of those in a day than
 8192 rows waiting to be written, or the database refusing the write) is
 an error in the log, <code>audit rows were not kept</code>, with a closed <code>reason</code>
 (<code>queue_full</code>, <code>write_failed</code>) and how many, at most one line every ten
-seconds; there is no metric for it yet. <code>sb-cap audit --config PATH [--agent A] [--sandbox S] [--hours N] [--limit N]</code> prints
+seconds; there is no metric for it yet. <code>hostside-gateway audit --config PATH [--agent A] [--sandbox S] [--hours N] [--limit N]</code> prints
 the rows, control characters escaped.</p>
-<p><strong>Metrics</strong> (<code>metrics_listen</code>): <code>sb_cap_requests_total{agent,capability, outcome}</code>, <code>sb_cap_refusals_total{agent,word}</code>,
-<code>sb_cap_unknown_callers_total</code>, <code>sb_cap_sync_rejected_total</code>,
-<code>sb_cap_active_slots</code>, <code>sb_cap_inflight_requests</code>,
-<code>sb_cap_register_connected</code>, <code>sb_cap_github_token_mints_total{outcome}</code>,
-<code>sb_cap_github_new_token_retries_total</code> (requests made again because a
+<p><strong>Metrics</strong> (<code>metrics_listen</code>): <code>hostside_gateway_requests_total{agent,capability, outcome}</code>, <code>hostside_gateway_refusals_total{agent,word}</code>,
+<code>hostside_gateway_unknown_callers_total</code>, <code>hostside_gateway_sync_rejected_total</code>,
+<code>hostside_gateway_active_slots</code>, <code>hostside_gateway_inflight_requests</code>,
+<code>hostside_gateway_register_connected</code>, <code>hostside_gateway_github_token_mints_total{outcome}</code>,
+<code>hostside_gateway_github_new_token_retries_total</code> (requests made again because a
 token minted less than five seconds ago was answered <code>401</code>, <code>403</code> or
 <code>404</code>; counted when the wait is over and the request goes out, so a call
 that ended during its wait is not counted).
@@ -1202,24 +1202,24 @@ whether it was a call or the question about a pull request. Which call it
 was is in the audit, by the time.</p>
 <h2 id="running-it">Running it</h2>
 <ul>
-<li>A user of its own (<code>sb-cap</code>), never root: the binary refuses root.</li>
-<li><a href="https://github.com/storkme/hostside/blob/main/deploy/sb-cap.service">deploy/sb-cap.service</a>: no capabilities, a
+<li>A user of its own (<code>hostside-gateway</code>), never root: the binary refuses root.</li>
+<li><a href="https://github.com/storkme/hostside/blob/main/deploy/hostside-gateway.service">deploy/hostside-gateway.service</a>: no capabilities, a
 read-only system. With a menu of <code>backend</code> capabilities alone, give it
 <strong>no network but loopback</strong> (<code>IPAddressDeny=any</code>, in the unit as a
 comment). With upstreams on the internet that cannot be said in the
 unit by name; the address rule in the process is then the control.</li>
-<li>Credentials in <code>/etc/sb-cap/keys</code>, the gateway's user's alone (<code>0700</code>,
-files <code>0400</code>). <code>systemctl kill -s HUP sb-cap</code> after a key or a secret
+<li>Credentials in <code>/etc/hostside-gateway/keys</code>, the gateway's user's alone (<code>0700</code>,
+files <code>0400</code>). <code>systemctl kill -s HUP hostside-gateway</code> after a key or a secret
 is rotated.</li>
-<li><a href="https://github.com/storkme/hostside/blob/main/deploy/sb-cap.tmpfiles.conf">deploy/sb-cap.tmpfiles.conf</a>, installed
-as <code>/etc/tmpfiles.d/sb-cap.conf</code> by <code>scripts/install.sh</code>:
-<code>/run/sb-cap</code> is made by tmpfiles, not by the unit, so it outlives a
+<li><a href="https://github.com/storkme/hostside/blob/main/deploy/hostside-gateway.tmpfiles.conf">deploy/hostside-gateway.tmpfiles.conf</a>, installed
+as <code>/etc/tmpfiles.d/hostside-gateway.conf</code> by <code>scripts/install.sh</code>:
+<code>/run/hostside-gateway</code> is made by tmpfiles, not by the unit, so it outlives a
 restart of the gateway and the runner's view of it stays true. A host
-caller's own socket directory goes in <code>/etc/tmpfiles.d/sb-cap-callers.conf</code>.</li>
+caller's own socket directory goes in <code>/etc/tmpfiles.d/hostside-gateway-callers.conf</code>.</li>
 <li>The runner's config turns capabilities on with <code>cap_service_uid</code> alone, the gateway's uid
 as its user's name or as a number; the two sockets default to these paths unless
 <code>cap_front_sock</code> and <code>cap_register_sock</code> name others, the front binary defaults to
-<code>sb-cap-front</code> beside the running <code>sb-runner</code>, and <code>cap_uid_base</code> to 920000, the base every
+<code>hostside-gateway-front</code> beside the running <code>hostside-runner</code>, and <code>cap_uid_base</code> to 920000, the base every
 example gives the fronts (<a href="runner.html">runner.md</a>, <em>Config</em>).</li>
 <li><strong>A restart</strong> drops calls in flight. The runner reconnects within a
 tenth of a second and syncs, and running guests have their grants
@@ -1227,7 +1227,7 @@ again, their counters starting from nothing.</li>
 </ul>
 <h2 id="what-was-proven">What was proven</h2>
 <ul>
-<li><strong><code>cargo test -p sb-cap-gateway</code></strong> (245 tests):
+<li><strong><code>cargo test -p hostside-gateway</code></strong> (245 tests):
 <ul>
 <li>Unit: the config's rules for every kind; the path form; the route
 template; <code>repos</code> and a push's tightening; the slot table (a uid holds
@@ -1321,7 +1321,7 @@ that, which set the waits to milliseconds: what the others show of a
 <code>401</code>, a <code>403</code> or a <code>404</code> is what a call is once its token is five
 seconds old.</li>
 </ul></li>
-<li><strong><code>cargo test -p sb-agent</code></strong>: the guest's helper against real Git
+<li><strong><code>cargo test -p hostside-agent</code></strong>: the guest's helper against real Git
 (<code>tests/git_remote_cap_e2e.rs</code>): clone by the default branch's symref,
 shallow clone and deepening (its <code>shallow</code> file byte for byte what Git's
 own transport writes), incremental fetch, tags, an empty repository, a
@@ -1331,7 +1331,7 @@ response cut short moving no ref, a 20 MiB clone as a stream.</li>
 optional real CLI; the count grows with the proof, and a run's <code>Summary:</code> line has it): everything
 from a real guest, through the vsock, the front, the gateway and a
 stand-in code host (<code>scripts/mock_github.py</code>, which verifies each
-assertion's signature). For tools: a guest's <code>curl</code> to <code>$SB_CAP_SOCK</code>
+assertion's signature). For tools: a guest's <code>curl</code> to <code>$HOSTSIDE_CAP_SOCK</code>
 reaching the tool as its own sandbox, its spoofed <code>Capability-*</code>
 headers gone; <code>/_grants</code>; refusals by scope, path form and query; a
 restart of the gateway under the running guest; a live <code>control revoke</code>
@@ -1408,7 +1408,7 @@ runs the sandboxes it needs:</p>
 <ul>
 <li>the broker, the runner and the gateway deployed, the gateway with a
 <code>github_app</code> upstream and <code>git.fetch</code>, <code>git.push</code> and the pull request
-route on its menu (<a href="https://github.com/storkme/hostside/blob/main/deploy/sb-cap.toml">deploy/sb-cap.toml</a>);</li>
+route on its menu (<a href="https://github.com/storkme/hostside/blob/main/deploy/hostside-gateway.toml">deploy/hostside-gateway.toml</a>);</li>
 <li>one test agent in the broker's config that holds the three, each with
 <code>scope = { repos = ["&lt;owner&gt;/&lt;scratch repository&gt;"] }</code>, and, to run the
 checks of <em>Pull requests of one's own</em>, the six routes of its menu
@@ -1426,16 +1426,16 @@ the agent's socket as the agent's user (<code>--as-user</code>): for each
 connection it takes that user's effective uid, gid and groups, connects,
 and takes root's back.</li>
 </ul>
-<pre tabindex="0"><code class="language-sh">sudo systemctl kill -s HUP sb-cap    <span class="hl-comment"># forget every minted token, so that the run sees a token's first use</span>
+<pre tabindex="0"><code class="language-sh">sudo systemctl kill -s HUP hostside-gateway    <span class="hl-comment"># forget every minted token, so that the run sees a token's first use</span>
 sudo scripts/cap_live_check.py <span class="hl-punct">\</span>
-    --agent-sock /run/sandbox-broker/<span class="hl-punct">&lt;</span>agent<span class="hl-punct">&gt;</span>/api.sock --as-user <span class="hl-punct">&lt;</span>the agent<span class="hl-string">'s user&gt; \
-    --control-sock /run/sandbox-broker/control/api.sock \
+    --agent-sock /run/hostside/<span class="hl-punct">&lt;</span>agent<span class="hl-punct">&gt;</span>/api.sock --as-user <span class="hl-punct">&lt;</span>the agent<span class="hl-string">'s user&gt; \
+    --control-sock /run/hostside/control/api.sock \
     --repo example-org/Example-Repo \
     --other-repo example-org/another-repo \
     --other-owner-repo another-org/some-repo \
     --metrics http://127.0.0.1:9474/metrics \
-    --gateway-unit sb-cap --gateway-audit /var/lib/sb-cap/audit.db \
-    --broker-db /var/lib/sandbox-broker/broker.db \
+    --gateway-unit hostside-gateway --gateway-audit /var/lib/hostside-gateway/audit.db \
+    --broker-db /var/lib/hostside/broker.db \
     --report live-check.md</span>
 </code></pre>
 <p>Two options are for what only the operator can say. <code>--foreign-pull N</code> names
@@ -1502,7 +1502,7 @@ to catch (<code>--revoke-repo</code> names a larger one), a route the sandbox do
 not hold on this host, and the two checks of a foreign pull request when
 <code>--foreign-pull</code> is not given. That last is also a note in the report:
 not shown.</p></li>
-<li><p><strong>It measures the mints</strong>: <code>sb_cap_github_token_mints_total</code> before and
+<li><p><strong>It measures the mints</strong>: <code>hostside_gateway_github_token_mints_total</code> before and
 after every step. A step that cost more mints than it needed tokens is
 flagged, not failed: that is what a <code>401</code> on a fresh token looks like
 from outside.</p></li>
@@ -1529,7 +1529,7 @@ that is gone and where it was. <code>--report</code> writes the run as Markdown,
 those included, for a note to keep with the run; it names the
 repositories as they were given.</p></li>
 </ul>
-<p><code>SB_LIVE_CHECK=1 scripts/kvm_proof.sh</code> is its dry run: the same script
+<p><code>HOSTSIDE_LIVE_CHECK=1 scripts/kvm_proof.sh</code> is its dry run: the same script
 against the proof's own stack once the smoke test has passed, with the
 stand-in in GitHub's place (<code>--stand-in</code>). It shows that the script runs,
 and nothing about GitHub: there the pull request's answer names no user,
@@ -1537,16 +1537,16 @@ the repository's name has no uppercase letter, and the stand-in takes the
 push with the workflow file as it takes any other. The script says
 <code>SKIPPED</code> to all three. The proof's menu holds the six routes and the
 dry run's agent holds them; the stand-in's own hand makes the foreign pull
-request (<code>--foreign-pull</code>). <code>SB_LIVE_CHECK_ARGS=--delete-branches</code> makes the
+request (<code>--foreign-pull</code>). <code>HOSTSIDE_LIVE_CHECK_ARGS=--delete-branches</code> makes the
 dry run start the gateway again on a menu whose <code>git.push</code> allows deletes,
 which skips the script's own check that a delete is refused: without it
 the branch delete is <code>SKIPPED</code> and that check is made. The 2026-12-04
 run was of the script before these additions.</p>
 <h3 id="a-local-stack-to-develop-a-consumer-against">A local stack to develop a consumer against</h3>
-<p><code>SB_HOLD=1 SB_HOLD_DIR=&lt;a directory of yours&gt; scripts/kvm_proof.sh</code> sets the proof's stack up
+<p><code>HOSTSIDE_HOLD=1 HOSTSIDE_HOLD_DIR=&lt;a directory of yours&gt; scripts/kvm_proof.sh</code> sets the proof's stack up
 (a real broker, runner, front, gateway and Firecracker guests, with <code>scripts/mock_github.py</code> as
 the code host) and, in place of the smoke test, stays up for a process on the host to use. It
-defines one more agent, <code>dev</code>, whose API socket is <code>$SB_HOLD_DIR/dev/api.sock</code> and whose caller
+defines one more agent, <code>dev</code>, whose API socket is <code>$HOSTSIDE_HOLD_DIR/dev/api.sock</code> and whose caller
 is the uid that ran the script (the broker's usual <code>SO_PEERCRED</code> check; Docker here maps no
 uids, so the host's uid is the container's). <code>dev</code> may keep 2 persistent sandboxes of 4, runs 2
 at a time, and holds the proof's menu on <code>test-org/test-repo</code> with branch prefix <code>bot/</code>:
@@ -1555,7 +1555,7 @@ at a time, and holds the proof's menu on <code>test-org/test-repo</code> with br
 <code>github.pr.comment</code>, <code>github.pr.close</code>), a third, <code>tools</code>, of the MCP capability below, and no <code>default_grant_set</code>: a create names its set.
 A session of <code>dev</code> is the time from a create or a resume to a stop or to its deadline, and the broker's ceiling on
 it is 30 minutes (<code>timeout_max_ms</code>), measured from the latest start; a persistent sandbox keeps its workspace across a
-stop, and a resume of a stopped sandbox starts a new session (a resume of a running one keeps its own). <code>SB_HOLD_SESSION_MAX_SECS</code>, whole seconds from 60 to 86400 (set but empty is
+stop, and a resume of a stopped sandbox starts a new session (a resume of a running one keeps its own). <code>HOSTSIDE_HOLD_SESSION_MAX_SECS</code>, whole seconds from 60 to 86400 (set but empty is
 refused), sets that ceiling and nothing else. A create that names no <code>timeout_ms</code> gets 5 minutes whatever the ceiling,
 so a client asks for the time it wants; a <code>timeout_ms</code> above the ceiling is clamped, and the sandbox object's
 <code>expires_at</code> shows the effective expiry. <code>extend_max_ms</code> stays 300000: a client keeps a long session alive with
@@ -1565,14 +1565,14 @@ past the ceiling. Separately, the runner refuses any deadline later than its <co
 resume a kept workspace a day after its create. The held stack pins it to 691200 (8 days), in the stack only; a plain
 proof's runner keeps the default. The reason: on this stack a stopped persistent sandbox's workspace is not expired (the
 broker's <code>snapshot_expiration_max_ms</code> and <code>[sweep]</code>'s <code>persistent_unused_secs</code> are left at their default, 0: never), so it
-lives as long as the stack, at most <code>SB_HOLD_MAX_SECS</code> (604800, 7 days), and 691200 is that plus one day, the longest
+lives as long as the stack, at most <code>HOSTSIDE_HOLD_MAX_SECS</code> (604800, 7 days), and 691200 is that plus one day, the longest
 session the knob allows: a workspace made at the stack's start can still be resumed at its end. (A deployment that keeps
 a workspace 7 days, as <code>deploy/config.toml</code>'s example does, needs the same number for its own reason.)
-It stops when <code>$SB_HOLD_DIR/stop</code> exists, on SIGTERM, or by itself after <code>SB_HOLD_MAX_SECS</code>
+It stops when <code>$HOSTSIDE_HOLD_DIR/stop</code> exists, on SIGTERM, or by itself after <code>HOSTSIDE_HOLD_MAX_SECS</code>
 (default 43200), and tears down as a run does; started detached, its log is whatever the start
 redirected stdout to. If the client that started it is killed with <code>-9</code>, the container goes on,
 and the stop file still stops it; its block prints one command that finds it by the label
-<code>sb-hold=&lt;dir&gt;</code> and removes it. <code>scripts/dev_stack_check.py</code> is a check of it from the host
+<code>hostside-hold=&lt;dir&gt;</code> and removes it. <code>scripts/dev_stack_check.py</code> is a check of it from the host
 with <code>curl</code>: a persistent sandbox's life (clone, stop, resume, commit), <code>PUT …/grants</code> to
 <code>work</code>, a push, a pull request from the guest, which it reads, comments on and closes, then
 <code>PUT …/grants</code> to <code>read</code>, where the read still works and a comment and a push are refused,
@@ -1581,7 +1581,7 @@ and the delete. The stand-in answers a pull request's create with the same objec
 GitHub forms it, <code>https://github.com/&lt;owner&gt;/&lt;repo&gt;/pull/&lt;n&gt;</code>, though the stand-in has no such
 page, <code>state</code>, <code>draft</code>, <code>title</code>, <code>body</code>, <code>head</code> and <code>base</code> with <code>ref</code>, <code>sha</code> and <code>repo</code>,
 <code>user</code>), though not all its fields. The held stack
-holds no lock and its container has no name, so a proof run (<code>flock /tmp/sb-proof.lock</code>)
+holds no lock and its container has no name, so a proof run (<code>flock /tmp/hostside-proof.lock</code>)
 runs beside it: a stock run was seen to pass every check with a guest running in the held stack
 (136 of 136 on 2026-12-05, 157 of 157 on 2026-12-06). Each stack has a runner of its own, which
 counts its guests' vsock CIDs from 3 by itself (<code>docs/runner.md</code>, <em>State, and the jail</em>), so guests of
@@ -1590,14 +1590,14 @@ that was seen to do no harm: in the second of those runs the held
 stack's guest and the proof's guests were each at CID 3, at the same time.</p>
 <h4 id="bigger-sandboxes-in-the-held-stack">Bigger sandboxes in the held stack</h4>
 <p><code>dev</code> has the broker's own ceilings, 1024 MB of memory and 4096 MB of disk a sandbox, and 2 vCPUs (its group's).
-<code>SB_HOLD_MEM_MB_MAX</code> (whole MB, 1024 to 8192) and <code>SB_HOLD_DISK_MB_MAX</code> (4096 to 32768) set <code>dev</code>'s <code>mem_mib_max</code> and
+<code>HOSTSIDE_HOLD_MEM_MB_MAX</code> (whole MB, 1024 to 8192) and <code>HOSTSIDE_HOLD_DISK_MB_MAX</code> (4096 to 32768) set <code>dev</code>'s <code>mem_mib_max</code> and
 <code>disk_mib_max</code> (the broker's keys since 2026-12-06; the generated config is written with the new names alone, so the broker
 says no warning); each is optional and set but empty is refused, and unset leaves the generated configs as they were. The
 bounds are a proposal: 8192 MB because two running guests then cost 2 x (8192 + 224) MB of the runner's memory budget, and
 32768 MB because four kept sandboxes of it are 128 GiB of sparse files. A create still asks for the size it wants: its
 defaults stay 512 MB and 1024 MB. What the runner needs to follow is written when a variable is set, and only then:</p>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th>set</th><th>the runner's <code>[limits]</code></th></tr></thead><tbody><tr><td><code>SB_HOLD_MEM_MB_MAX</code></td><td><code>mem_mib_max</code> = it, if over 2048 (the default); <code>mem_budget_mib</code> = 2 x (it + 128 vmm + 64 proxy + 32 cap front), if over 3072 (the stack's value), because <code>dev</code> runs two guests at once</td></tr><tr><td><code>SB_HOLD_DISK_MB_MAX</code></td><td><code>disk_mib_max</code> = it, if over 16384 (the default); <code>disks_max_bytes</code> = (4 x it + 10240 MiB), if over the 100 GiB default, because <code>dev</code> keeps four sandboxes</td></tr></tbody></table></div>
-<p><code>SB_HOLD_RUNNING_MAX</code> (2 to 4: the runner here has four slots) and <code>SB_HOLD_KEPT_MAX</code> (2 to 16) set how many of <code>dev</code>'s
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>set</th><th>the runner's <code>[limits]</code></th></tr></thead><tbody><tr><td><code>HOSTSIDE_HOLD_MEM_MB_MAX</code></td><td><code>mem_mib_max</code> = it, if over 2048 (the default); <code>mem_budget_mib</code> = 2 x (it + 128 vmm + 64 proxy + 32 cap front), if over 3072 (the stack's value), because <code>dev</code> runs two guests at once</td></tr><tr><td><code>HOSTSIDE_HOLD_DISK_MB_MAX</code></td><td><code>disk_mib_max</code> = it, if over 16384 (the default); <code>disks_max_bytes</code> = (4 x it + 10240 MiB), if over the 100 GiB default, because <code>dev</code> keeps four sandboxes</td></tr></tbody></table></div>
+<p><code>HOSTSIDE_HOLD_RUNNING_MAX</code> (2 to 4: the runner here has four slots) and <code>HOSTSIDE_HOLD_KEPT_MAX</code> (2 to 16) set how many of <code>dev</code>'s
 sandboxes run at once (its group's <code>max_running</code>) and how many it keeps as persistent workspaces, stopped or running
 (<code>max_persistent</code>); <code>workspaces_max</code> is the two summed. Each is optional, set but empty is refused, and unset leaves 2 and 2.
 When one is set the two rows above use it in place of their 2 and their 4: <code>mem_budget_mib</code> = running x (the memory
@@ -1609,7 +1609,7 @@ the guest writes: its real limit is the disk under it, not what <code>df</code> 
 The start check asserts <code>dev</code>'s two ceilings (or their absence) and the four runner lines (or their absence).</p>
 <h4 id="network-profiles-in-the-held-stack">Network profiles in the held stack</h4>
 <p>Without more, <code>dev</code> has the one profile <code>deny-all</code> (a guest has no network device: every connection goes by name through
-its proxy, which holds the profile's list, and <code>deny-all</code> allows nothing, DNS included). <code>SB_HOLD_PROFILES</code>, a comma
+its proxy, which holds the profile's list, and <code>deny-all</code> allows nothing, DNS included). <code>HOSTSIDE_HOLD_PROFILES</code>, a comma
 list of names from a <strong>closed set</strong>, adds profiles of those names to <code>[agents.dev]</code> and to nothing else, with the host
 lists of <code>deploy/config.toml</code>'s example and SPEC.md's table of the profiles agreed so far:</p>
 <div class="table-wrap" tabindex="0"><table><thead><tr><th>name</th><th>allows</th></tr></thead><tbody><tr><td><code>github</code></td><td><code>github.com</code></td></tr><tr><td><code>deps-npm</code></td><td><code>registry.npmjs.org</code></td></tr><tr><td><code>deps-rust</code></td><td><code>index.crates.io</code>, <code>static.crates.io</code></td></tr><tr><td><code>deps-py</code></td><td><code>pypi.org</code>, <code>files.pythonhosted.org</code></td></tr></tbody></table></div>
@@ -1627,7 +1627,7 @@ with a token someone else supplies. A sandbox that stays off <code>deny-all</cod
 profile may set its own <code>open_secs</code>) after the network last left <code>deny-all</code>, at the sweep's next pass (every 120 s, so up
 to two minutes later), whatever the sandbox is doing. A switch between open profiles, or to the same one again, does not
 restart that count, so a client cannot renew a window: it can cut (switch to <code>deny-all</code>, which closes the tunnels that are
-open) and open again. <code>SB_HOLD_PROFILE_OPEN_SECS</code> (whole seconds, 301 to 86400, only with a <code>deps-*</code> name; set but empty
+open) and open again. <code>HOSTSIDE_HOLD_PROFILE_OPEN_SECS</code> (whole seconds, 301 to 86400, only with a <code>deps-*</code> name; set but empty
 is refused) writes <code>open_secs</code> on the <code>deps-*</code> profiles alone, for an agent that runs longer than 900 s under one; the
 broker's config refuses an <code>open_secs</code> that is not more than the 300 s warning, hence 301. The sweep says so in
 <code>GET /v1/notices</code> (the sandbox object shows only the profile, back to <code>deny-all</code> after a cut): a warning
@@ -1644,7 +1644,7 @@ name is served from an edge it shares with other sites (a CDN), the guest can th
 sites through it, one of its own among them, which reads back what it is sent: for such a name the allowlist is the edge,
 not the host (not tested against a real edge; docs/runner.md, <em>One connection</em>).
 The image has <code>curl</code>, <code>git</code>, <code>npm</code>, <code>pnpm</code> and <code>node</code>, <code>cargo</code> and <code>rustc</code>, <code>pip3</code>, <code>python3</code> and its CA certificates, so
-<code>npm view</code>, <code>cargo fetch</code> and <code>pip3 download</code> work through the proxy variables the guest's <code>sb-agent</code> sets for each command (<code>crates/agent/src/exec.rs</code>).
+<code>npm view</code>, <code>cargo fetch</code> and <code>pip3 download</code> work through the proxy variables the guest's <code>hostside-agent</code> sets for each command (<code>crates/agent/src/exec.rs</code>).
 <code>scripts/dev_stack_profiles_check.py</code> is a check by hand of <code>github</code> (it makes real requests to one public repository, and with <code>--deps</code> a handful more to the registries' hosts, so
 it is in no proof and no CI): a clone fails on <code>deny-all</code>, works on <code>github</code>, another host fails on <code>github</code> (the proxy
 refuses; the guest has no DNS), and the clone fails again after the switch back.</p>
@@ -1653,7 +1653,7 @@ refuses; the guest has no DNS), and the clone fails again after the switch back.
 <a href="https://github.com/storkme/hostside/blob/main/scripts/mock_mcp.py">scripts/mock_mcp.py</a> standing in for the server. <strong>The capability names
 here, <code>jira.mcp</code> and <code>tools.mcp</code>, are this stack's own and not a recommended interface</strong>: a
 deployment names its own.</p>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th></th><th>the host leg</th><th>the guest leg</th></tr></thead><tbody><tr><td>who calls</td><td>the caller on the host, holding no token of the upstream's</td><td>a guest</td></tr><tr><td>socket</td><td><code>$SB_HOLD_DIR/dev/cap.sock</code>, the gateway's, for the host agent <code>dev</code> (the same uid as the broker's)</td><td><code>$SB_CAP_SOCK</code> in the guest (and <code>sb-cap-relay</code>)</td></tr><tr><td>capability</td><td><code>jira.mcp</code>: an <code>http_route</code>, <code>POST</code> and <code>DELETE</code>, one path (<code>/v2/mcp</code> by default)</td><td><code>tools.mcp</code>: a <code>backend</code>, <code>GET</code>, <code>POST</code> and <code>DELETE</code>, paths under <code>/mcp</code> (the server answers a <code>GET</code>, with its 405 if it likes)</td></tr><tr><td>URL</td><td><code>http://localhost/call/jira.mcp/v2/mcp</code> over the socket</td><td><code>http://localhost/call/tools.mcp/mcp</code> over <code>$SB_CAP_SOCK</code>, or <code>http://127.0.0.1:&lt;port&gt;/call/tools.mcp/mcp</code> through <code>sb-cap-relay --port &lt;port&gt;</code></td></tr><tr><td>goes to</td><td>an <code>http</code> upstream whose <code>auth</code> is <code>bearer_file</code>: the gateway adds <code>Authorization: Bearer …</code>. By default the stand-in, on loopback in the container, with a token made at run time</td><td>a <code>unix</code> upstream, <code>$SB_HOLD_DIR/dev/tool.sock</code>: a server <strong>the caller runs on the host</strong>, as the invoking user</td></tr><tr><td>grant</td><td><code>[host_callers.dev.grants."jira.mcp"]</code> in the gateway's menu: <code>GET /_grants</code> shows it (with <code>SB_HOLD_HOST_PR=1</code> the host agent also holds <code>github.pr</code>, below)</td><td>the broker's agent <code>dev</code> holds <code>tools.mcp</code>, in the grant set <strong><code>tools</code></strong> (<code>{"grant_set": "tools"}</code> in a create). <code>read</code> and <code>work</code> are as they were, because this check and these docs name their exact lists; a guest that needs both writes the names out, <code>{"grants": ["git.fetch", …, "tools.mcp"]}</code>, since a create takes a set or a list and not both</td></tr></tbody></table></div>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th></th><th>the host leg</th><th>the guest leg</th></tr></thead><tbody><tr><td>who calls</td><td>the caller on the host, holding no token of the upstream's</td><td>a guest</td></tr><tr><td>socket</td><td><code>$HOSTSIDE_HOLD_DIR/dev/cap.sock</code>, the gateway's, for the host agent <code>dev</code> (the same uid as the broker's)</td><td><code>$HOSTSIDE_CAP_SOCK</code> in the guest (and <code>hostside-gateway-relay</code>)</td></tr><tr><td>capability</td><td><code>jira.mcp</code>: an <code>http_route</code>, <code>POST</code> and <code>DELETE</code>, one path (<code>/v2/mcp</code> by default)</td><td><code>tools.mcp</code>: a <code>backend</code>, <code>GET</code>, <code>POST</code> and <code>DELETE</code>, paths under <code>/mcp</code> (the server answers a <code>GET</code>, with its 405 if it likes)</td></tr><tr><td>URL</td><td><code>http://localhost/call/jira.mcp/v2/mcp</code> over the socket</td><td><code>http://localhost/call/tools.mcp/mcp</code> over <code>$HOSTSIDE_CAP_SOCK</code>, or <code>http://127.0.0.1:&lt;port&gt;/call/tools.mcp/mcp</code> through <code>hostside-gateway-relay --port &lt;port&gt;</code></td></tr><tr><td>goes to</td><td>an <code>http</code> upstream whose <code>auth</code> is <code>bearer_file</code>: the gateway adds <code>Authorization: Bearer …</code>. By default the stand-in, on loopback in the container, with a token made at run time</td><td>a <code>unix</code> upstream, <code>$HOSTSIDE_HOLD_DIR/dev/tool.sock</code>: a server <strong>the caller runs on the host</strong>, as the invoking user</td></tr><tr><td>grant</td><td><code>[host_callers.dev.grants."jira.mcp"]</code> in the gateway's menu: <code>GET /_grants</code> shows it (with <code>HOSTSIDE_HOLD_HOST_PR=1</code> the host agent also holds <code>github.pr</code>, below)</td><td>the broker's agent <code>dev</code> holds <code>tools.mcp</code>, in the grant set <strong><code>tools</code></strong> (<code>{"grant_set": "tools"}</code> in a create). <code>read</code> and <code>work</code> are as they were, because this check and these docs name their exact lists; a guest that needs both writes the names out, <code>{"grants": ["git.fetch", …, "tools.mcp"]}</code>, since a create takes a set or a list and not both</td></tr></tbody></table></div>
 <p><em>The host leg.</em> The stand-in answers as a hosted MCP service was seen to: every request gets <code>200 text/event-stream</code> with one <code>event: message</code> (JSON-RPC and tool errors too), a notification <code>202</code>, <code>Accept</code> must name both <code>application/json</code> and <code>text/event-stream</code> (else <code>406</code>), <code>initialize</code> issues <code>Mcp-Session-Id</code> and a later request needs one but it is not judged, <code>DELETE</code> is <code>200</code> empty, no or a wrong bearer is <code>401</code> with <code>WWW-Authenticate</code> (the gateway passes both on as the upstream's own, with no <code>Capability-Refusal</code>), and <code>tools/list</code> is over 40 KB. A <code>GET</code>, which that service answers with an event stream held open, is not on the route: the gateway refuses it, <code>405 bad_request</code>. The headers that go on are <code>content-type</code>, <code>accept</code>, <code>mcp-session-id</code> and
 <code>mcp-protocol-version</code>, and <strong>no other</strong> (<em>The menu</em>): a caller's <code>Authorization</code> is not refused, it
 is not sent, and the upstream sees the gateway's bearer alone. A <code>DELETE</code> carries no body here,
@@ -1662,22 +1662,22 @@ to open a stream of the server's own, is not on the route: it would be cut at 30
 The stand-in has a <code>mock_log</code> tool (<code>tools/call</code>, not listed by <code>tools/list</code>) so that a caller who
 reaches it only through the gateway can read its log of what it was sent.</p>
 <p><em>The host agent's pull request, and its switch.</em> By default the host agent <code>dev</code> holds <code>jira.mcp</code> and nothing
-else. <strong><code>SB_HOLD_HOST_PR=1</code></strong> (the one value it takes; anything else is refused at the start) also gives it
+else. <strong><code>HOSTSIDE_HOLD_HOST_PR=1</code></strong> (the one value it takes; anything else is refused at the start) also gives it
 <code>github.pr</code>, in the gateway's own config (<code>[host_callers.dev.grants."github.pr"]</code>, <em>Where they come from</em>), so that the
 caller on the host can open a pull request itself, holding no token of the code host's:
 <code>POST http://localhost/call/github.pr/repos/&lt;owner&gt;/&lt;repo&gt;/pulls</code> over <code>cap.sock</code>. The grant's scope is the one the
 broker's <code>dev</code> gives a sandbox for <code>github.pr</code>: the same <code>repos</code> and the same <code>branch_prefix</code> for the head
-(<code>test-org/test-repo</code> and <code>bot/</code> on the stand-in; with <code>SB_HOLD_GH_*</code>, that list and prefix, and the pull request is
+(<code>test-org/test-repo</code> and <code>bot/</code> on the stand-in; with <code>HOSTSIDE_HOLD_GH_*</code>, that list and prefix, and the pull request is
 then a real one). It is that one capability and no other of the code host: no <code>git.push</code>, no <code>github.pr.comment</code> or
 <code>.close</code>, no read. <strong>The push stays a sandbox's</strong>: a sandbox on <code>work</code> pushes the branch, and the host may then open
-the pull request for it. The SB_HOLD block says so when the switch is set, <code>GET /_grants</code> over <code>cap.sock</code> shows the
+the pull request for it. The HOSTSIDE_HOLD block says so when the switch is set, <code>GET /_grants</code> over <code>cap.sock</code> shows the
 grant with its scope, and a head outside the prefix is refused <code>scope</code> (403), as a sandbox's is. Unset, the generated
 configs are what they were.</p>
 <p><em>The guest leg and the uid rule.</em> The listener is a process on the host, as the invoking user; the
 gateway connects to its socket from inside the container, as its own uid (930000, which the stack's
 block prints, as <code>gateway uid</code>). Three things follow, and the stack makes them so:</p>
 <ul>
-<li>The directory <code>$SB_HOLD_DIR/dev</code> is the invoking user's, <strong>group 930000, mode 0770</strong> (<code>api.sock</code>
+<li>The directory <code>$HOSTSIDE_HOLD_DIR/dev</code> is the invoking user's, <strong>group 930000, mode 0770</strong> (<code>api.sock</code>
 and <code>cap.sock</code> are 0600, the invoking user's). The gateway needs to search it, to make <code>cap.sock</code>
 and to reach <code>tool.sock</code>. Exactly who can open it: the invoking user (the owner); a host process
 in group 930000, if one existed (the stack makes none, and the gid is a number that no account
@@ -1704,7 +1704,7 @@ restarts it); stop the stack and start it again instead. <code>uid = 0</code> is
 <p><em>Three variables</em> point the host leg at another service <strong>without editing the script</strong>; with none
 of them set the stand-in is used, and a path or a token file without a base is an error, not
 ignored:</p>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th>variable</th><th></th></tr></thead><tbody><tr><td><code>SB_HOLD_MCP_BASE</code></td><td>an <code>https://host[:port][/prefix]</code> base URL: plain <code>http</code> is refused on the host; an address in place of a name, as for any <code>http</code> upstream without <code>allow_private</code>, is refused by <code>sb-cap --check-config</code> in the container, which is the judge of what this host check lets through; no credentials, query or fragment</td></tr><tr><td><code>SB_HOLD_MCP_PATH</code></td><td>the route's <code>path_template</code>, default <code>/v2/mcp</code>: the caller then calls <code>/call/jira.mcp&lt;path&gt;</code></td></tr><tr><td><code>SB_HOLD_MCP_TOKEN_FILE</code></td><td>an absolute path of a file on the host holding the bearer token, one line. A regular file, not a link, its path of the characters <code>A-Z a-z 0-9 . _ / + -</code> only (no spaces, no <code>.</code> or <code>..</code> component). Its content is held to the gateway's rule for a secret: printable ASCII, the whole file at most 64 KiB (<code>secret.rs</code>'s own limit), at most one line ending, at its end. <strong>The stack mounts your file read-only into the container</strong>, so the container's root can read it, and installs a 0400 copy for the gateway's uid; a file open to group or other on the host is warned of, not refused. It is never printed and never copied into <code>$SB_HOLD_DIR</code></td></tr></tbody></table></div>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>variable</th><th></th></tr></thead><tbody><tr><td><code>HOSTSIDE_HOLD_MCP_BASE</code></td><td>an <code>https://host[:port][/prefix]</code> base URL: plain <code>http</code> is refused on the host; an address in place of a name, as for any <code>http</code> upstream without <code>allow_private</code>, is refused by <code>hostside-gateway --check-config</code> in the container, which is the judge of what this host check lets through; no credentials, query or fragment</td></tr><tr><td><code>HOSTSIDE_HOLD_MCP_PATH</code></td><td>the route's <code>path_template</code>, default <code>/v2/mcp</code>: the caller then calls <code>/call/jira.mcp&lt;path&gt;</code></td></tr><tr><td><code>HOSTSIDE_HOLD_MCP_TOKEN_FILE</code></td><td>an absolute path of a file on the host holding the bearer token, one line. A regular file, not a link, its path of the characters <code>A-Z a-z 0-9 . _ / + -</code> only (no spaces, no <code>.</code> or <code>..</code> component). Its content is held to the gateway's rule for a secret: printable ASCII, the whole file at most 64 KiB (<code>secret.rs</code>'s own limit), at most one line ending, at its end. <strong>The stack mounts your file read-only into the container</strong>, so the container's root can read it, and installs a 0400 copy for the gateway's uid; a file open to group or other on the host is warned of, not refused. It is never printed and never copied into <code>$HOSTSIDE_HOLD_DIR</code></td></tr></tbody></table></div>
 <p><em>What a consumer meets of the gateway</em> (each is <em>A call</em>, <em>Bodies and answers</em> and <em>Upstreams</em>,
 above, made concrete): a call is <strong>cut 300 s after it began</strong>, a stream that is still going included; an answer
 must say its length or be chunked, and one that ends with its connection is <code>upstream_error</code>;
@@ -1718,25 +1718,25 @@ gateway's and is the smaller), 32 connections at a time, 16 KiB of headers, 30 s
 request, and keeps 1000 sessions; its <code>tools/list</code> is padded to 40 KB and <code>slow_echo</code> pauses
 300 ms between events. A real service has limits of its own, which are not these.</p>
 <p><em>Grant sets, and the switch.</em> By default the sets are as above: <code>read</code>, <code>work</code> and the new <code>tools</code>.
-<strong><code>SB_HOLD_TOOLS_IN_SETS=1</code></strong> (the one value it takes; anything else is refused at the start) adds
+<strong><code>HOSTSIDE_HOLD_TOOLS_IN_SETS=1</code></strong> (the one value it takes; anything else is refused at the start) adds
 <code>tools.mcp</code> to <code>read</code> and to <code>work</code>, so that a consumer that names its usual set gets git and the
-host's MCP server in one sandbox; <code>tools</code> stays. The SB_HOLD block prints the sets as they are, and
+host's MCP server in one sandbox; <code>tools</code> stays. The HOSTSIDE_HOLD block prints the sets as they are, and
 <code>scripts/dev_stack_check.py</code> asserts the lists the mode implies, reading the mode from the sets
 (both hold <code>tools.mcp</code> or neither). Either way a create may name the grants out,
 <code>{"grants": [&lt;the read set's names&gt;, "tools.mcp"]}</code>, which the MCP check proves.</p>
 <p><em>A real code host.</em> By default <code>dev</code>'s git and pull-request grants are on the stand-in
 (<code>test-org/test-repo</code>, <code>scripts/mock_github.py</code>, a key made at run time). Five variables put
-GitHub itself in its place, all of the first four or none, checked on the host before Docker (a quick refusal by the rules this script mirrors, each named in a comment there; it is not the gateway's parser, and <code>sb-cap --check-config</code> in the container is the judge of the rest, so a value that passes here may still stop the start there):</p>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th>variable</th><th></th></tr></thead><tbody><tr><td><code>SB_HOLD_GH_APP_ID</code></td><td>digits: the App's id (for example <code>4242</code>)</td></tr><tr><td><code>SB_HOLD_GH_INSTALLATION</code></td><td><code>&lt;owner&gt;=&lt;digits&gt;</code>, the owner in lowercase (for example <code>example-org=11</code>)</td></tr><tr><td><code>SB_HOLD_GH_REPO</code></td><td><code>&lt;owner&gt;/&lt;name&gt;</code> (for example <code>example-org/example-repo</code>): the repository <code>dev</code> is granted, in the installation's owner: <strong>one, or up to four</strong> separated by commas (no spaces, no duplicates in any case, no empty element), each by the same rule</td></tr><tr><td><code>SB_HOLD_GH_KEY_FILE</code></td><td>an absolute path of the App's private key, PEM, on the host: a regular file, not a link, its path of <code>A-Z a-z 0-9 . _ / + -</code> only with no <code>.</code> or <code>..</code> component, its first line a PEM private key's. <strong>Mounted read-only into the container</strong> (so its root can read it; a mode open to group or other is warned of, not refused) and installed 0400 for the gateway's uid at the path the gateway reads; never printed, never copied into <code>$SB_HOLD_DIR</code></td></tr><tr><td><code>SB_HOLD_GH_BRANCH_PREFIX</code></td><td>optional, default <code>bot/</code>: what a push and a pull request's head may begin with after <code>refs/heads/</code>, by the gateway's own rule for a prefix</td></tr></tbody></table></div>
+GitHub itself in its place, all of the first four or none, checked on the host before Docker (a quick refusal by the rules this script mirrors, each named in a comment there; it is not the gateway's parser, and <code>hostside-gateway --check-config</code> in the container is the judge of the rest, so a value that passes here may still stop the start there):</p>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>variable</th><th></th></tr></thead><tbody><tr><td><code>HOSTSIDE_HOLD_GH_APP_ID</code></td><td>digits: the App's id (for example <code>4242</code>)</td></tr><tr><td><code>HOSTSIDE_HOLD_GH_INSTALLATION</code></td><td><code>&lt;owner&gt;=&lt;digits&gt;</code>, the owner in lowercase (for example <code>example-org=11</code>)</td></tr><tr><td><code>HOSTSIDE_HOLD_GH_REPO</code></td><td><code>&lt;owner&gt;/&lt;name&gt;</code> (for example <code>example-org/example-repo</code>): the repository <code>dev</code> is granted, in the installation's owner: <strong>one, or up to four</strong> separated by commas (no spaces, no duplicates in any case, no empty element), each by the same rule</td></tr><tr><td><code>HOSTSIDE_HOLD_GH_KEY_FILE</code></td><td>an absolute path of the App's private key, PEM, on the host: a regular file, not a link, its path of <code>A-Z a-z 0-9 . _ / + -</code> only with no <code>.</code> or <code>..</code> component, its first line a PEM private key's. <strong>Mounted read-only into the container</strong> (so its root can read it; a mode open to group or other is warned of, not refused) and installed 0400 for the gateway's uid at the path the gateway reads; never printed, never copied into <code>$HOSTSIDE_HOLD_DIR</code></td></tr><tr><td><code>HOSTSIDE_HOLD_GH_BRANCH_PREFIX</code></td><td>optional, default <code>bot/</code>: what a push and a pull request's head may begin with after <code>refs/heads/</code>, by the gateway's own rule for a prefix</td></tr></tbody></table></div>
 <p>One more variable is about the code host's refs, whichever the code host is, so it needs none of the five and
 works on the stand-in too:</p>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th>variable</th><th></th></tr></thead><tbody><tr><td><code>SB_HOLD_PROTECTED_REFS</code></td><td>optional: full ref names that <strong>no sandbox may write, whatever the prefix allows</strong>, separated by commas (for example <code>refs/heads/bot/shared</code>). It exists for a repository whose default or shared branch lies under the pushable prefix: without it any sandbox holding <code>git.push</code> could move that branch. Each name begins <code>refs/heads/</code> or <code>refs/tags/</code> and is <code>A-Z a-z 0-9 . _ - /</code> only, with no <code>//</code> or <code>..</code>, no component beginning <code>.</code> or ending <code>.lock</code>, not ending <code>/</code> or <code>.</code>; at most 8 names of at most 200 bytes, no spaces, no empty element, no duplicates in any case. This alphabet is narrower than Git's and than the gateway's own rule for a ref name, so that the value needs no escaping; a branch whose name holds another character cannot be listed here. The stack's menu allows no tag push at all (<code>tags may not be pushed</code>), so a <code>refs/tags/</code> name adds nothing to it today</td></tr></tbody></table></div>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>variable</th><th></th></tr></thead><tbody><tr><td><code>HOSTSIDE_HOLD_PROTECTED_REFS</code></td><td>optional: full ref names that <strong>no sandbox may write, whatever the prefix allows</strong>, separated by commas (for example <code>refs/heads/bot/shared</code>). It exists for a repository whose default or shared branch lies under the pushable prefix: without it any sandbox holding <code>git.push</code> could move that branch. Each name begins <code>refs/heads/</code> or <code>refs/tags/</code> and is <code>A-Z a-z 0-9 . _ - /</code> only, with no <code>//</code> or <code>..</code>, no component beginning <code>.</code> or ending <code>.lock</code>, not ending <code>/</code> or <code>.</code>; at most 8 names of at most 200 bytes, no spaces, no empty element, no duplicates in any case. This alphabet is narrower than Git's and than the gateway's own rule for a ref name, so that the value needs no escaping; a branch whose name holds another character cannot be listed here. The stack's menu allows no tag push at all (<code>tags may not be pushed</code>), so a <code>refs/tags/</code> name adds nothing to it today</td></tr></tbody></table></div>
 <p><strong><code>main</code> and <code>master</code> stay protected; these are added.</strong> Set, the menu's <code>git.push</code> carries
 <code>protected_refs = ["refs/heads/main", "refs/heads/master", &lt;the names given, in that order&gt;]</code> (a key of a
 push capability, in the menu's table of keys above; compared without regard to case). A list in the menu takes the
 place of the gateway's default, which is those two, so the stack writes them first itself and the switch never
 drops a protection; naming either of them in the variable, in any case, is refused at the start as a duplicate. The
-SB_HOLD block prints the whole list under the code host's lines. A push that names one of them is refused whole, the other refs of the same push with it, and
+HOSTSIDE_HOLD block prints the whole list under the code host's lines. A push that names one of them is refused whole, the other refs of the same push with it, and
 <code>git push</code> in a guest exits 1 with</p>
 <pre tabindex="0"><code>git-remote-cap: git.push git-receive-pack: HTTP 403: refused by the capability gateway: scope: the ref is protected: that ref is never written from this sandbox; push to a branch under bot/ and open a pull request instead
  ! [remote rejected] HEAD -&gt; bot/shared (HTTP 403 scope)
@@ -1755,7 +1755,7 @@ without the second). <code>git.fetch</code>, <code>git.push</code> and <code>git
 same prefix for all) and prefix. A limit of the list: a grant has one scope per capability and agent, and a guest's git
 helper addresses <code>git.fetch</code> and <code>git.push</code> by those names alone, so every repository of the list is pushable under
 the prefix by any sandbox holding <code>git.push</code> (no prefix of its own for one of them, and no second push capability). The descriptions of <code>git.fetch</code> and <code>github.pr</code> end <code>Code host: the stack's stand-in.</code> or
-<code>Repositories: a/b, c/d. Code host: GitHub (SB_HOLD_GH_*).</code>, and the SB_HOLD block says which (the <code>git.push</code> description names the prefix in force, not the code host). <strong>A push by the consumer is
+<code>Repositories: a/b, c/d. Code host: GitHub (HOSTSIDE_HOLD_GH_*).</code>, and the HOSTSIDE_HOLD block says which (the <code>git.push</code> description names the prefix in force, not the code host). <strong>A push by the consumer is
 then a real push, and a pull request a real one: the CI of the repository, of each of them, runs.</strong>
 <code>scripts/dev_stack_check.py</code> writes branches and pull requests, so it refuses (exit 2) a stack
 whose code host the gateway does not say is the stand-in; <code>scripts/dev_stack_mcp_check.py</code> skips the
@@ -1763,7 +1763,7 @@ clone of its mixed-grant steps, and the push of its <code>think</code> step, whe
 <code>--no-code-host</code> does anywhere), and records a failed step, without the clone or the push, where the gateway
 does not say. The stand-in still starts
 in the container, unused.</p>
-<p><em>The CLI as an MCP client in a guest.</em> With <code>SB_CLAUDE_BIN=&lt;the CLI's file&gt;</code> (resolve a symlink
+<p><em>The CLI as an MCP client in a guest.</em> With <code>HOSTSIDE_CLAUDE_BIN=&lt;the CLI's file&gt;</code> (resolve a symlink
 first; the file is mounted read-only and made the one file of a bundle, as the proof's phase 7
 does), agent <code>dev</code> also has that bundle (<code>/opt/bundle/claude</code> in its guests), the grants
 <code>model.messages</code> and <code>model.count_tokens</code>, and one more grant set, <strong><code>agent</code></strong> = <code>work</code> +
@@ -1771,14 +1771,14 @@ does), agent <code>dev</code> also has that bundle (<code>/opt/bundle/claude</co
 host's server and git. A further set, <strong><code>think</code></strong> = <code>read</code> + <code>tools.mcp</code> + the two model grants, has
 no <code>git.push</code> and none of the writing <code>github.pr</code> grants (<code>github.pr</code>, <code>.comment</code>, <code>.close</code>; the reads of
 <code>read</code> stay): a workspace for the time the agent works, widened to <code>agent</code> for the push. Without
-<code>SB_CLAUDE_BIN</code> neither set exists; <code>SB_HOLD_TOOLS_IN_SETS</code> does not change <code>think</code>. The MCP check
+<code>HOSTSIDE_CLAUDE_BIN</code> neither set exists; <code>HOSTSIDE_HOLD_TOOLS_IN_SETS</code> does not change <code>think</code>. The MCP check
 proves it: a sandbox on <code>think</code> is refused a pull request (<code>not_granted</code>) and a push, and <code>tools.mcp</code> answers.
 The model stand-in then also scripts a <code>tool_use</code> for a tool whose name
 ends in <code>whoami</code> and, given the <code>tool_result</code>, a text that repeats it
 (<code>scripts/mock_model_api.py --script-tool-use</code>; off in the plain proof). What the CLI (2.1.x)
 needed, found by trying it in a guest, all in <code>scripts/dev_stack_mcp_check.py</code>'s last part:</p>
 <pre tabindex="0"><code class="language-sh">cp /opt/bundle/claude /work/sandbox/claude            <span class="hl-comment"># the bundle is read-only</span>
-setsid sb-cap-relay --port <span class="hl-number">18787</span> <span class="hl-punct">&gt;</span> relay.log <span class="hl-punct">2&gt;&amp;1</span> <span class="hl-punct">&lt;</span> /dev/null <span class="hl-punct">&amp;</span>
+setsid hostside-gateway-relay --port <span class="hl-number">18787</span> <span class="hl-punct">&gt;</span> relay.log <span class="hl-punct">2&gt;&amp;1</span> <span class="hl-punct">&lt;</span> /dev/null <span class="hl-punct">&amp;</span>
 <span class="hl-comment"># mcp.json: {"mcpServers": {"bot": {"type": "http", "url": "http://127.0.0.1:18787/call/tools.mcp/mcp"}}}</span>
 <span class="hl-keyword">export</span> <span class="hl-var">HOME</span><span class="hl-punct">=</span>/home/sandbox <span class="hl-var">CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC</span><span class="hl-punct">=</span><span class="hl-number">1</span> <span class="hl-var">DISABLE_AUTOUPDATER</span><span class="hl-punct">=</span><span class="hl-number">1</span> <span class="hl-punct">\</span>
        <span class="hl-var">ANTHROPIC_API_KEY</span><span class="hl-punct">=</span>guest-dummy-key <span class="hl-var">NO_COLOR</span><span class="hl-punct">=</span><span class="hl-number">1</span> <span class="hl-var">ENABLE_TOOL_SEARCH</span><span class="hl-punct">=</span>false <span class="hl-punct">\</span>
@@ -1797,16 +1797,16 @@ route saw two <code>POST /v1/messages</code> (the second carrying the <code>tool
 <code>count_tokens</code>; the run took 4 to 5 s.</p>
 <p><em>A real model API.</em> By default the <code>model</code> upstream is the stand-in (<code>scripts/mock_model_api.py</code>,
 loopback, a key made at run time). Two variables put a service in its place, both or neither,
-checked on the host before Docker (by the rules this script mirrors, not the gateway's parser: <code>sb-cap --check-config</code> in the container judges the rest), and a third lowers or raises the day's ceiling:</p>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th>variable</th><th></th></tr></thead><tbody><tr><td><code>SB_HOLD_MODEL_BASE</code></td><td>an https base URL, <code>https://host[:port][/prefix]</code> (the example is <code>https://api.anthropic.com</code>, a public endpoint), by the same host check as <code>SB_HOLD_MCP_BASE</code> (characters and shape; an address in place of a name, a bad port and the like are caught by <code>sb-cap --check-config</code> in the container, which stops the start)</td></tr><tr><td><code>SB_HOLD_MODEL_KEY_FILE</code></td><td>an absolute path of a file on the host holding an <strong>API key</strong>, one line: checked as the MCP token file is (one shared function: path characters, no <code>.</code> or <code>..</code> component, a regular file and not a link, the gateway's rule for a secret, and a warning, not a refusal, if group or other can read it). Mounted read-only into the container (its root can read it), a <code>0400</code> copy for the gateway's uid at the key's path in the menu, never printed, never copied into <code>$SB_HOLD_DIR</code></td></tr><tr><td><code>SB_HOLD_MODEL_PER_DAY</code></td><td>optional, digits 1 to 10000, default 300: the day's ceiling of calls for each of the two model capabilities</td></tr></tbody></table></div>
+checked on the host before Docker (by the rules this script mirrors, not the gateway's parser: <code>hostside-gateway --check-config</code> in the container judges the rest), and a third lowers or raises the day's ceiling:</p>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>variable</th><th></th></tr></thead><tbody><tr><td><code>HOSTSIDE_HOLD_MODEL_BASE</code></td><td>an https base URL, <code>https://host[:port][/prefix]</code> (the example is <code>https://api.anthropic.com</code>, a public endpoint), by the same host check as <code>HOSTSIDE_HOLD_MCP_BASE</code> (characters and shape; an address in place of a name, a bad port and the like are caught by <code>hostside-gateway --check-config</code> in the container, which stops the start)</td></tr><tr><td><code>HOSTSIDE_HOLD_MODEL_KEY_FILE</code></td><td>an absolute path of a file on the host holding an <strong>API key</strong>, one line: checked as the MCP token file is (one shared function: path characters, no <code>.</code> or <code>..</code> component, a regular file and not a link, the gateway's rule for a secret, and a warning, not a refusal, if group or other can read it). Mounted read-only into the container (its root can read it), a <code>0400</code> copy for the gateway's uid at the key's path in the menu, never printed, never copied into <code>$HOSTSIDE_HOLD_DIR</code></td></tr><tr><td><code>HOSTSIDE_HOLD_MODEL_PER_DAY</code></td><td>optional, digits 1 to 10000, default 300: the day's ceiling of calls for each of the two model capabilities</td></tr></tbody></table></div>
 <p><strong>This takes an API key, sent as <code>x-api-key</code>: never a subscription login or an OAuth token.
 The gateway counts calls, not tokens or money, so the spend limit belongs on the key, at the
 provider.</strong> The menu's <code>model</code> upstream is rewritten in place (that base; <code>auth</code> stays
 <code>header_file</code> with header <code>x-api-key</code>; <code>timeout_secs = 120</code>, a real model's first byte being slower than the stand-in's 30; <strong>no <code>allow_private</code></strong>, so the address rule and the
 public roots apply). In this mode the ceilings of <code>model.messages</code> and <code>model.count_tokens</code> are
 <code>per_day</code> as above, <code>per_minute = 20</code> and <code>concurrent = 2</code> (what a mistake cannot run away
-with); <code>dev</code>'s grants default to the ceilings. The descriptions of the two end <code>Model: the stack's stand-in.</code> or <code>Model: a service (SB_HOLD_MODEL_BASE).</code>, and the SB_HOLD block says
-which. <code>dev</code> has model grants only with <code>SB_CLAUDE_BIN</code>, so without it the variables rewrite
+with); <code>dev</code>'s grants default to the ceilings. The descriptions of the two end <code>Model: the stack's stand-in.</code> or <code>Model: a service (HOSTSIDE_HOLD_MODEL_BASE).</code>, and the HOSTSIDE_HOLD block says
+which. <code>dev</code> has model grants only with <code>HOSTSIDE_CLAUDE_BIN</code>, so without it the variables rewrite
 the menu and no guest can use it. The stand-in model still starts in the container, unused by
 <code>dev</code>. <code>scripts/dev_stack_mcp_check.py</code> skips its CLI leg (printing <code>SKIP  cli: ...</code>) when the
 gateway says the model is the service: that leg asserts the scripted stand-in's echo and
@@ -1817,33 +1817,33 @@ refuses to go on unless they are as the variables say: the <code>gh</code> upstr
 <code>git_base</code>, <code>allow_private</code> or <code>ca_file</code>), the <code>model</code> upstream (base, <code>timeout_secs</code>, no <code>allow_private</code>), the
 key paths of the three upstreams, every capability on the <code>model</code> upstream (ceilings, body and response
 limits, descriptions), the nine prefixes, the descriptions, no <code>repos</code>, <code>tag_prefix</code>, <code>allow_tags</code>,
-<code>allow_delete</code> or <code>protected_refs</code> on a <code>gh</code> capability (with <code>SB_HOLD_PROTECTED_REFS</code>: <code>protected_refs</code> on <code>git.push</code> and on no other, exactly <code>refs/heads/main</code>, <code>refs/heads/master</code> and then the names given, in that order), <code>dev</code>'s repository grants, exactly the list given and in its order, in the broker's grants, <code>dev</code>'s <code>timeout_max_ms</code> (what
-<code>SB_HOLD_SESSION_MAX_SECS</code> asked, and no more than the runner's pinned <code>max_lifetime_secs</code>) and <code>extend_max_ms</code> (300000), that
+<code>allow_delete</code> or <code>protected_refs</code> on a <code>gh</code> capability (with <code>HOSTSIDE_HOLD_PROTECTED_REFS</code>: <code>protected_refs</code> on <code>git.push</code> and on no other, exactly <code>refs/heads/main</code>, <code>refs/heads/master</code> and then the names given, in that order), <code>dev</code>'s repository grants, exactly the list given and in its order, in the broker's grants, <code>dev</code>'s <code>timeout_max_ms</code> (what
+<code>HOSTSIDE_HOLD_SESSION_MAX_SECS</code> asked, and no more than the runner's pinned <code>max_lifetime_secs</code>) and <code>extend_max_ms</code> (300000), that
 pin itself in the runner's config, the
-<code>dev</code>'s profiles (exactly the names of <code>SB_HOLD_PROFILES</code>, each with exactly its hosts, and no other), the
+<code>dev</code>'s profiles (exactly the names of <code>HOSTSIDE_HOLD_PROFILES</code>, each with exactly its hosts, and no other), the
 sets <code>read</code> (which must be there) and <code>think</code> free of <code>git.push</code> and the writing <code>github.pr</code> grants and <code>think</code> there if and only
-if <code>agent</code> is, and the gateway's one host agent holding <code>jira.mcp</code> alone (with <code>SB_HOLD_HOST_PR=1</code>: <code>jira.mcp</code> and
+if <code>agent</code> is, and the gateway's one host agent holding <code>jira.mcp</code> alone (with <code>HOSTSIDE_HOLD_HOST_PR=1</code>: <code>jira.mcp</code> and
 <code>github.pr</code> and no other, the second a scope alone, with exactly the repository list and the prefix, and equal to the
 broker's <code>dev</code>'s own <code>github.pr</code> grant). For <code>jira.mcp</code> it checks the words
-of its description (the stand-in's or the service's) and, with <code>SB_HOLD_MCP_BASE</code>, that the <code>mcp</code> upstream has
+of its description (the stand-in's or the service's) and, with <code>HOSTSIDE_HOLD_MCP_BASE</code>, that the <code>mcp</code> upstream has
 that base and no <code>allow_private</code> or <code>ca_file</code>; the rest of that block is written whole, not rewritten. An
 operator's key file, once installed, is compared byte for byte with the file given, and the model and App keys
 are also found to differ from the stand-in's generated ones, or the start fails naming the variable. A <code>sed</code>
 that matched nothing would otherwise leave the stand-in's settings under the service's name.</p>
-<p><code>scripts/dev_stack_mcp_check.py --dir "$SB_HOLD_DIR"</code> proves both legs from the host
+<p><code>scripts/dev_stack_mcp_check.py --dir "$HOSTSIDE_HOLD_DIR"</code> proves both legs from the host
 (with <code>--real-upstream</code>, for a stack whose host leg points at a service: only what any MCP server
 must satisfy and what the gateway decides, with no <code>tools/call</code> and no body printed; without it
 such a stack is refused the stand-in's host leg) (it starts
 <code>mock_mcp.py</code> on <code>tool.sock</code> for its guest leg, as the invoking user, and stops it; it will not run
 that leg if something already listens there). Every sandbox it makes has a per-run nonce at the end of its task name (<code>mcp-check-&lt;8 hex&gt;</code>);
 after a SIGTERM or SIGINT it cleans up as an exit does, and deletes by that nonce any sandbox whose create was still
-in flight, and no one else's. Where <code>GET /_grants</code> over <code>cap.sock</code> lists <code>github.pr</code> (<code>SB_HOLD_HOST_PR=1</code>), and only there,
+in flight, and no one else's. Where <code>GET /_grants</code> over <code>cap.sock</code> lists <code>github.pr</code> (<code>HOSTSIDE_HOLD_HOST_PR=1</code>), and only there,
 it also proves the host agent's pull request, with the host leg: the host agent holds the two capabilities and no other, a
 <code>POST /call/github.pr/repos/test-org/test-repo/pulls</code> from the host socket with a head under the prefix is answered 201,
 and one with a head outside it is refused (403, <code>scope</code>). That step runs on the stand-in code host alone: it is skipped
 with a line where the gateway says GitHub itself and with <code>--no-code-host</code>, and is a failed step, with no call made,
 where the gateway does not say. The pull request stays open on the stand-in (the host agent holds nothing that closes one). <code>scripts/dev_stack_check.py</code> asserts the grant sets (which now have <code>tools</code>, and <code>agent</code> and <code>think</code> with
-<code>SB_CLAUDE_BIN</code>) and refuses (exit 2) a stack whose code host is GitHub itself or is not said.</p>
+<code>HOSTSIDE_CLAUDE_BIN</code>) and refuses (exit 2) a stack whose code host is GitHub itself or is not said.</p>
 <h2 id="known-weaknesses">Known weaknesses</h2>
 <ul>
 <li><strong>Everything in a guest can spend its grants</strong>, and a capability with a
@@ -2075,7 +2075,7 @@ cannot have body rules at all, and is then not read at all.</li>
 <h2>On this page</h2>
 <ul>
 <li class="toc-2"><a href="#who-believes-whom">Who believes whom</a></li>
-<li class="toc-2"><a href="#the-menu-etcsb-capconfigtoml">The menu (/etc/sb-cap/config.toml)</a></li>
+<li class="toc-2"><a href="#the-menu-etchostside-gatewayconfigtoml">The menu (/etc/hostside-gateway/config.toml)</a></li>
 <li class="toc-3"><a href="#upstreams">Upstreams</a></li>
 <li class="toc-3"><a href="#registering-the-github-app">Registering the GitHub App</a></li>
 <li class="toc-2"><a href="#grants">Grants</a></li>
@@ -2093,7 +2093,7 @@ cannot have body rules at all, and is then not read at all.</li>
 <li class="toc-3"><a href="#what-a-read-returns">What a read returns</a></li>
 <li class="toc-2"><a href="#writing-a-tool">Writing a tool</a></li>
 <li class="toc-2"><a href="#a-model-api-behind-the-gateway">A model API behind the gateway</a></li>
-<li class="toc-3"><a href="#the-relay-sb-cap-relay">The relay: sb-cap-relay</a></li>
+<li class="toc-3"><a href="#the-relay-hostside-gateway-relay">The relay: hostside-gateway-relay</a></li>
 <li class="toc-3"><a href="#the-menu-entry">The menu entry</a></li>
 <li class="toc-3"><a href="#the-clients-settings">The client's settings</a></li>
 <li class="toc-3"><a href="#what-was-proven-for-the-model-relay">What was proven for the model relay</a></li>

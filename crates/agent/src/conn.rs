@@ -2,15 +2,15 @@
 //! lock so two frames never interleave, and its reads of the host's frames.
 //!
 //! The protocol itself (the frame, the type numbers, the refusal words and
-//! the JSON bodies) is `sb-proto`'s, shared with the broker and the runner:
+//! the JSON bodies) is `hostside-proto`'s, shared with the broker and the runner:
 //! docs/engine.md has the table.
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use sb_proto::frame;
-use sb_proto::proto::{code, cut, ty, Error, MESSAGE_MAX};
+use hostside_proto::frame;
+use hostside_proto::proto::{code, cut, ty, Error, MESSAGE_MAX};
 use serde::Serialize;
 
 use crate::vsock::Stream;

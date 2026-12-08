@@ -104,7 +104,7 @@
     <text class="d-label" x="30" y="84">IN THE GUEST</text>
     <text class="d-t" x="119" y="120" text-anchor="middle">any process</text>
     <text class="d-s" x="119" y="140" text-anchor="middle">curl, git, your agent's code</text>
-    <text class="d-m" x="119" y="180" text-anchor="middle">/run/sb/cap.sock</text>
+    <text class="d-m" x="119" y="180" text-anchor="middle">/run/hostside/cap.sock</text>
 
     <line class="d-line l-cap" x1="224" y1="135" x2="318" y2="135" marker-end="url(#c-ah)"/>
     <text class="d-m" x="271" y="124" text-anchor="middle">HTTP</text>
@@ -136,10 +136,10 @@
 <li><strong>There is no grant finer than a menu entry.</strong> Reading and writing are two entries, each with its own limits. To hand out less, write a smaller entry.</li>
 </ul>
 <h2 id="calling-one-from-inside-a-sandbox">Calling one, from inside a sandbox</h2>
-<p>A sandbox with grants has a Unix socket at <code>$SB_CAP_SOCK</code>. It speaks plain HTTP/1.1, so anything that can make a request can use it. There is nothing to authenticate with: the sandbox's identity is fixed outside it.</p>
+<p>A sandbox with grants has a Unix socket at <code>$HOSTSIDE_CAP_SOCK</code>. It speaks plain HTTP/1.1, so anything that can make a request can use it. There is nothing to authenticate with: the sandbox's identity is fixed outside it.</p>
 <h3 id="ask-what-you-hold">Ask what you hold</h3>
 <p><code>GET /_grants</code> lists the sandbox's capabilities, how to call each, its limits and what has been used today. It is a good first thing to show a model: the answer is the tool list.</p>
-<pre tabindex="0"><code class="language-sh">curl --unix-socket <span class="hl-string">"</span><span class="hl-var">$SB_CAP_SOCK</span><span class="hl-string">"</span> http://cap/_grants
+<pre tabindex="0"><code class="language-sh">curl --unix-socket <span class="hl-string">"</span><span class="hl-var">$HOSTSIDE_CAP_SOCK</span><span class="hl-string">"</span> http://cap/_grants
 <span class="hl-punct">{</span><span class="hl-string">"caller"</span>: <span class="hl-string">"vm"</span>, <span class="hl-string">"agent"</span>: <span class="hl-string">"mybot"</span>,
  <span class="hl-string">"sandbox"</span>: <span class="hl-string">"sw-mybot-1"</span>, <span class="hl-string">"session"</span>: <span class="hl-string">"s-91"</span>,
  <span class="hl-string">"capabilities"</span>: <span class="hl-punct">{</span>
@@ -153,7 +153,7 @@
 </code></pre>
 <h3 id="make-a-call">Make a call</h3>
 <p>Every call is <code>/call/&lt;capability&gt;/&lt;rest&gt;</code>. What the rest may be is the menu's to say.</p>
-<pre tabindex="0"><code class="language-sh">curl --unix-socket <span class="hl-string">"</span><span class="hl-var">$SB_CAP_SOCK</span><span class="hl-string">"</span> <span class="hl-punct">\</span>
+<pre tabindex="0"><code class="language-sh">curl --unix-socket <span class="hl-string">"</span><span class="hl-var">$HOSTSIDE_CAP_SOCK</span><span class="hl-string">"</span> <span class="hl-punct">\</span>
   http://cap/call/notes.read/notes/today
 </code></pre>
 <h3 id="git-needs-no-special-handling">Git needs no special handling</h3>
@@ -172,7 +172,7 @@ git push origin HEAD:bot/fix-123
 <p><strong>A menu of <code>backend</code> entries holds no secret and reaches no network.</strong> The other three kinds are what make the gateway the one place on the host that holds upstream credentials.</p>
 </blockquote>
 <h2 id="writing-the-menu">Writing the menu</h2>
-<p>The menu is the gateway's config, <code>/etc/sb-cap/config.toml</code>. Every table refuses a key it does not know, and <code>sb-cap --check-config</code> checks every rule at once without starting anything. These examples are from <a href="https://github.com/storkme/hostside/blob/main/deploy/sb-cap.toml">deploy/sb-cap.toml</a>.</p>
+<p>The menu is the gateway's config, <code>/etc/hostside-gateway/config.toml</code>. Every table refuses a key it does not know, and <code>hostside-gateway --check-config</code> checks every rule at once without starting anything. These examples are from <a href="https://github.com/storkme/hostside/blob/main/deploy/hostside-gateway.toml">deploy/hostside-gateway.toml</a>.</p>
 <h3 id="a-tool-on-this-host">A tool on this host</h3>
 <p>An upstream says where calls go. A capability says which calls. Paths match on whole segments: <code>/notes</code> admits <code>/notes/x</code> and never <code>/notes-private</code>. A query is refused unless its keys are listed.</p>
 <pre tabindex="0"><code class="language-toml"><span class="hl-section">[upstreams.notes]</span>
@@ -197,7 +197,7 @@ git push origin HEAD:bot/fix-123
 <span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"github_app"</span>
 <span class="hl-key">app_id</span> <span class="hl-punct">=</span> <span class="hl-number">123456</span>
 <span class="hl-key">installations</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">"acme"</span> <span class="hl-punct">=</span> <span class="hl-number">98765432</span> <span class="hl-punct">}</span>
-<span class="hl-key">private_key_file</span> <span class="hl-punct">=</span> <span class="hl-string">"/etc/sb-cap/keys/github-app.pem"</span>
+<span class="hl-key">private_key_file</span> <span class="hl-punct">=</span> <span class="hl-string">"/etc/hostside-gateway/keys/github-app.pem"</span>
 
 <span class="hl-section">[capabilities."git.fetch"]</span>
 <span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"git_fetch"</span>
@@ -232,7 +232,7 @@ git push origin HEAD:bot/fix-123
 <span class="hl-section">[upstreams.example-api]</span>
 <span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"http"</span>
 <span class="hl-key">base</span> <span class="hl-punct">=</span> <span class="hl-string">"https://api.example.org/v1"</span>
-<span class="hl-key">auth</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"bearer_file"</span><span class="hl-punct">,</span> <span class="hl-key">file</span> <span class="hl-punct">=</span> <span class="hl-string">"/etc/sb-cap/keys/example.token"</span> <span class="hl-punct">}</span>
+<span class="hl-key">auth</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"bearer_file"</span><span class="hl-punct">,</span> <span class="hl-key">file</span> <span class="hl-punct">=</span> <span class="hl-string">"/etc/hostside-gateway/keys/example.token"</span> <span class="hl-punct">}</span>
 </code></pre>
 <h2 id="granting">Granting</h2>
 <p>The menu says what exists. A grant gives one entry to one agent's sandboxes, and can only make it smaller.</p>
@@ -265,8 +265,8 @@ b -X PUT http://broker/v1/sandboxes/sw-mybot-1/grants <span class="hl-punct">\</
 </code></pre>
 <h3 id="taking-them-away">Taking them away</h3>
 <p>Dropping a grant ends the calls that were using it. They are cut mid-stream, not left to finish. An operator can also revoke a sandbox from outside the agent: its network goes to none and its grants to nothing, and that sandbox can never be widened again.</p>
-<pre tabindex="0"><code class="language-sh">sandbox-broker control ls
-sandbox-broker control revoke sw-mybot-1
+<pre tabindex="0"><code class="language-sh">hostsided control ls
+hostsided control revoke sw-mybot-1
 </code></pre>
 <h2 id="a-tool-of-your-own">A tool of your own</h2>
 <p>A tool is an HTTP/1.1 server on a Unix socket, in any language, in any repository. <a href="https://github.com/storkme/hostside/blob/main/scripts/cap_tool.py">scripts/cap_tool.py</a> is a complete one in a page. Adding one is a menu entry and a grant; nothing in the broker, the runner or the gateway changes.</p>
@@ -280,7 +280,7 @@ sandbox-broker control revoke sw-mybot-1
 <p>A sandbox cannot forge these. Its own <code>Capability-*</code> headers are stripped before the gateway, and one that arrived anyway would be refused. Its <code>Authorization</code> and <code>Cookie</code> headers never reach a tool either.</p>
 <h2 id="limits-and-the-record">Limits and the record</h2>
 <div class="table-wrap" tabindex="0"><table><thead><tr><th>limit</th><th>counted per</th><th>notes</th></tr></thead><tbody><tr><td><code>concurrent</code></td><td>sandbox and capability</td><td>Calls in flight. Taken before a request body is read.</td></tr><tr><td><code>per_minute</code></td><td>sandbox and capability</td><td>A sliding 60 seconds.</td></tr><tr><td><code>per_day</code></td><td>agent and capability</td><td>The UTC day, kept in a database, so it survives a restart. Shared by the agent's sandboxes. A call refused before it is sent on spends none of it; one refused by the pull-request ownership rule has.</td></tr><tr><td><code>body_max_bytes</code>, <code>response_max_bytes</code></td><td>call</td><td>A request over its size is refused. An answer over its size is broken off, so the caller sees a failed response and never a short one that looks whole.</td></tr></tbody></table></div>
-<p>Every call also ends 300 seconds after it began. Each one is written to a private audit on the host: who called, which capability, the method and path, whether it was granted or which word refused it, the status and the sizes. Never a query, a header or a byte of a body. <code>sb-cap audit</code> prints it; Prometheus metrics count requests and refusals by agent and capability.</p>
+<p>Every call also ends 300 seconds after it began. Each one is written to a private audit on the host: who called, which capability, the method and path, whether it was granted or which word refused it, the status and the sizes. Never a query, a header or a byte of a body. <code>hostside-gateway audit</code> prints it; Prometheus metrics count requests and refusals by agent and capability.</p>
 <h2 id="what-to-keep-off-the-menu">What to keep off the menu</h2>
 <p>The gateway bounds who may ask for what and how often. It does not understand what a request means. Four things follow.</p>
 <ul>

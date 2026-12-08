@@ -31,7 +31,7 @@ async fn nothing_the_audit_keeps_is_logged() {
     let w = logs.clone();
     tracing_subscriber::fmt()
         .with_ansi(false)
-        .with_env_filter(tracing_subscriber::EnvFilter::new("sandbox_broker=debug,info"))
+        .with_env_filter(tracing_subscriber::EnvFilter::new("hostsided=debug,info"))
         .with_writer(move || w.clone())
         .init();
     let h = start().await;

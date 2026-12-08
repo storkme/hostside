@@ -1,18 +1,18 @@
-# The runner of sandbox-broker (docs/runner.md, *Where it runs, and as whom*): root, because
+# The runner of hostside (docs/runner.md, *Where it runs, and as whom*): root, because
 # the jailer builds each guest's jail (a chroot, mounts, device nodes) and the runner gives every
 # guest and every proxy a uid of its own. Nothing of a sandbox's content passes through it but
 # bytes it never reads. It is an example; the proofs run it under docker instead.
 # What must agree with the other files in deploy/: docs/config-map.md.
 [Unit]
-Description=sandbox-broker: the runner (Firecracker guests through the jailer)
+Description=hostside: the runner (Firecracker guests through the jailer)
 After=local-fs.target
-# The broker connects to the runner's socket (/run/sb-runner/api.sock): ordering alone, nothing
+# The broker connects to the runner's socket (/run/hostside-runner/api.sock): ordering alone, nothing
 # here starts it, and the broker retries until the runner answers.
-Before=sandbox-broker.service
+Before=hostsided.service
 
 [Service]
 Type=simple
-ExecStart=/opt/sb-runner/sb-runner --config /etc/sandbox-broker/runner.toml
+ExecStart=/opt/hostside-runner/hostside-runner --config /etc/hostside/runner.toml
 Restart=always
 RestartSec=2
 Environment=RUST_LOG=info
@@ -39,11 +39,11 @@ TimeoutStopSec=15
 CPUWeight=40
 MemoryMax=6G
 
-# State: /var/lib/sb-runner (vms/<id>/{meta.json,work.ext4,console.log}, jail/, images/).
-# The socket: /run/sb-runner/api.sock, the broker's, 0600.
-StateDirectory=sb-runner
+# State: /var/lib/hostside-runner (vms/<id>/{meta.json,work.ext4,console.log}, jail/, images/).
+# The socket: /run/hostside-runner/api.sock, the broker's, 0600.
+StateDirectory=hostside-runner
 StateDirectoryMode=0700
-RuntimeDirectory=sb-runner
+RuntimeDirectory=hostside-runner
 RuntimeDirectoryMode=0755
 
 # What the jailer and the runner's own chown and setuid need, and no more:
@@ -67,7 +67,7 @@ AmbientCapabilities=
 # those mknods is a runner that boots nothing (it would also need the m right, not rw alone).
 # Left for a live trial, with the syscalls.
 ProtectSystem=strict
-ReadWritePaths=/var/lib/sb-runner /run/sb-runner -/run/sb-cap
+ReadWritePaths=/var/lib/hostside-runner /run/hostside-runner -/run/hostside-gateway
 ProtectHome=true
 PrivateTmp=true
 

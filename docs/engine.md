@@ -18,9 +18,9 @@ image) and ADR-0006 (detached commands).*
 | | |
 |---|---|
 | engine | Firecracker v1.18.0, in a jail (the runner's) |
-| kernel | Firecracker's CI kernel **6.18.62** (`firecracker-ci/20261125-454a9e84e707-0/x86_64/vmlinux-6.18.62`, SHA-256 `a05918a0…066ddc`), with `overlayfs`, `tmpfs`, `ext4`, `vsock` and `devtmpfs` built in; fetched by `image/fetch-kernel.sh` into `~/.cache/sandbox-broker/kernel/` |
+| kernel | Firecracker's CI kernel **6.18.62** (`firecracker-ci/20261125-454a9e84e707-0/x86_64/vmlinux-6.18.62`, SHA-256 `a05918a0…066ddc`), with `overlayfs`, `tmpfs`, `ext4`, `vsock` and `devtmpfs` built in; fetched by `image/fetch-kernel.sh` into `~/.cache/hostside/kernel/` |
 | base image | `image/out/sandbox-base.ext4`: a 4 GiB ext4 file (sparse; 1.6 GiB on disk), built by `image/build.sh`, mounted by the guest **read-only** as `/dev/vda` |
-| agent | `sb-agent` (`crates/agent`), static musl, about 1.1 MB stripped, at `/usr/local/bin/sb-agent`, started by the kernel as `init` |
+| agent | `hostside-agent` (`crates/agent`), static musl, about 1.1 MB stripped, at `/usr/local/bin/hostside-agent`, started by the kernel as `init` |
 | workspace | a disk of the sandbox's own (`/dev/vdb`), ext4, made by the runner (blank) and formatted, checked and mounted by the agent at `/work` |
 | network | none: no device. The only way out is the bridge on the guest's loopback, over the vsock to the host's proxy |
 | machine | 1 vCPU, 1 GiB (the runner's choice per sandbox) |
@@ -61,12 +61,12 @@ image/build.sh          # agent (musl) → docker build → docker export → mk
 | pnpm | **12.25.1**, preinstalled, so `pnpm` runs in a guest with no network (what it installs still comes from a registry, by the profile). A native executable: the registry's `pnpm` tarball (the wrapper) and `@pnpm/exe.linux-x64` tarball (the executable, glibc), each checked against a SHA-256 pinned in the Dockerfile before it is unpacked, under `/usr/local/lib/node_modules/pnpm` as `npm install -g` lays them out; `pnpm`, `pn`, `pnpx` and `pnx` linked into `/usr/local/bin`. **The image's pnpm is the pnpm that runs**, whatever version a project's `package.json` names in `packageManager`, and it says nothing of a difference: `pmOnFail: ignore` in pnpm's global config file, `~/.config/pnpm/config.yaml`, for `sandbox` and for `root`, each its own (a uid the image does not have, whose `HOME` is `/work`, has none). The reason: pnpm's own handling fetches the version named from the npm registry before it does anything, and where the profile does not reach the registry it tries for about a minute at every command, saying nothing meanwhile, even where the version named is the one installed (measured in a guest at deny-all, without the file: `pnpm --version` in a project naming exactly the installed version took 70 s, then warned and answered; offline in a docker container a `pnpm install` there failed after 65 s; with the file each answers at once). `pnpm_config_manage_package_manager_versions=false` does not help there: it stops the try for another version only, not for the version installed. To run the version the project names: `pnpm_config_pm_on_fail=download` in the command's `env` (it overrides the file; pnpm then fetches and runs that version: checked with a network; `download` is the name pnpm's documentation gives its own behaviour, and this pnpm does not check the word: any value other than `ignore`, `warn` or `error` gives that behaviour), or `corepack pnpm …`; either needs a profile that allows `registry.npmjs.org`. With the file as it is, `pnpm --version` opens no socket |
 | user | `sandbox`, uid 1000, gid 1000, home `/home/sandbox`; `/etc/sudoers.d/sandbox`: `NOPASSWD: ALL`, `secure_path` with rustup's shims, `env_keep` of the proxy variables and `RUSTUP_HOME` |
 | pip | `/etc/pip.conf`: `break-system-packages = true` (PEP 668) |
-| capability Git helper | `git-remote-cap`: a Git remote helper for `cap::github/<owner>/<repo>` (also accepts `github/<owner>/<repo>`, and one trailing `.git`), using `SB_CAP_SOCK`. It supports `list`, `fetch` and `push`, so `git clone`, `git clone --depth <n>`, `git fetch`, `git pull` and `git push` work; of Git's options it honours `depth` alone. A fetch goes through the `git.fetch` capability and a push through `git.push`, never one for the other. A fetched pack is read as a stream, whatever its size; a push body over **16 MiB** is refused. Protocol v0 and SHA-1 repositories only ([cap.md](cap.md), *Git*) |
-| capability relay | `sb-cap-relay`: listens on `127.0.0.1:<port>` (`--port`, loopback only) and relays each connection byte for byte, streaming, to `SB_CAP_SOCK`, for a client that wants an HTTP base URL on TCP (a coding-agent CLI's). At most 32 connections (`--max-conns`, to 64), a connection idle 330 s closed (`--idle-secs`). The consumer starts it as any detached command ([cap.md](cap.md), *A model API behind the gateway*) |
+| capability Git helper | `git-remote-cap`: a Git remote helper for `cap::github/<owner>/<repo>` (also accepts `github/<owner>/<repo>`, and one trailing `.git`), using `HOSTSIDE_CAP_SOCK`. It supports `list`, `fetch` and `push`, so `git clone`, `git clone --depth <n>`, `git fetch`, `git pull` and `git push` work; of Git's options it honours `depth` alone. A fetch goes through the `git.fetch` capability and a push through `git.push`, never one for the other. A fetched pack is read as a stream, whatever its size; a push body over **16 MiB** is refused. Protocol v0 and SHA-1 repositories only ([cap.md](cap.md), *Git*) |
+| capability relay | `hostside-gateway-relay`: listens on `127.0.0.1:<port>` (`--port`, loopback only) and relays each connection byte for byte, streaming, to `HOSTSIDE_CAP_SOCK`, for a client that wants an HTTP base URL on TCP (a coding-agent CLI's). At most 32 connections (`--max-conns`, to 64), a connection idle 330 s closed (`--idle-secs`). The consumer starts it as any detached command ([cap.md](cap.md), *A model API behind the gateway*) |
 | shell helper | `hostside-pty`: started by `hostside shell` as a detached command, as the command's user. It makes a private directory `/work/.hostside-XXXXXX` (0700; `/work` must be root's and sticky, or the user's own), listens there once on a 0600 socket that hostside reaches through the broker's `/stream`, and runs the shell on a pseudo-terminal. Static (musl), std and `libc` only; source `crates/cli/src/bin/hostside_pty.rs`, protocol in `crates/cli/src/frame.rs`, docs in [cli.md](cli.md). |
 | `/work` | empty, root's 0755: the agent mounts the workspace over it |
 | environment | `LANG=C.UTF-8`, `RUSTUP_HOME`, `CARGO_HOME`, `PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`; no proxy variables (the agent sets them per command) |
-| agent | `/usr/local/bin/sb-agent`, 0755, the last layer |
+| agent | `/usr/local/bin/hostside-agent`, 0755, the last layer |
 
 Ubuntu 24.04 ships an `ubuntu` user on uid 1000; the Dockerfile removes it
 first. The export and `mke2fs -d` run as root inside a container of the
@@ -91,9 +91,13 @@ sb.cap=1081 sb.bundle=/dev/vdc sb.daemon=/opt/bundle/agent-daemon
 | `sb.cid` | `2` | the host's CID: the only peer the agent obeys |
 | `sb.bridge` | `127.0.0.1:1080` | where the bridge listens; loopback alone |
 | `sb.no_bridge` | | no bridge |
-| `sb.cap` | | the host capability front's vsock port; the guest listener is `/run/sb/cap.sock` |
+| `sb.cap` | | the host capability front's vsock port; the guest listener is `/run/hostside/cap.sock` |
 | `sb.bundle` | | an absolute block device mounted read-only at `/opt/bundle` |
 | `sb.daemon` | | an absolute entrypoint launched once at boot as uid 1000 |
+
+Every key is also read as `hostside.<name>` (`hostside.work`, ...), which wins when both are given. The runner of this
+release still passes the `sb.*` names and `init=/usr/local/bin/sb-agent` (in the image, `sb-agent` is a link to
+`hostside-agent`), so that an image of the last release boots too; both go in the release after the rename.
 
 A value that does not parse ends the guest (the agent says why, waits 10 s,
 reboots): a sandbox with a half-read configuration is not a sandbox.
@@ -147,7 +151,7 @@ As PID 1, with no systemd, in order (each step timed on the console):
    as squashfs if ext4 fails.
 6. The bridge, the capability listener, the reaper, the optional boot daemon,
    then the listener; the accept loop for the life of the guest. The
-   capability listener is `/run/sb/cap.sock`, mode 0600, owned by uid 1000,
+   capability listener is `/run/hostside/cap.sock`, mode 0600, owned by uid 1000,
    and relays framed tunnels to host CID `sb.cid`, vsock port 1081. The mode
    is not a wall: every process in the guest can use the guest's grants
    (proposal 0004, P-15). The boot daemon is launched once as uid 1000, with
@@ -189,7 +193,7 @@ close). The host's first frame says what the connection is for.
 
 | type | frame | way | body | then |
 |---|---|---|---|---|
-| `0x01` | `ready` | agent → host | `{"v":3,"agent":"sb-agent","build":"a1b2c3d","work":"rw","boot_ms":n}` | the first frame of every connection; `build` is the agent's build as `image/build.sh` stamped it (the source's short commit, `+dirty` on an unclean tree), absent when cargo built the agent without it |
+| `0x01` | `ready` | agent → host | `{"v":3,"agent":"hostside-agent","build":"a1b2c3d","work":"rw","boot_ms":n}` | the first frame of every connection; `build` is the agent's build as `image/build.sh` stamped it (the source's short commit, `+dirty` on an unclean tree), absent when cargo built the agent without it |
 | `0x02` | `pong` | agent → host | `{"v":3,"uptime_ms":n,"work":"rw","work_size_bytes":n,"work_free_bytes":n,"orphans":n,"mem_total_bytes":n,"mem_available_bytes":n,"daemon_alive":bool}` | answers `ping`; the two byte counts are the workspace's (`statvfs`), absent without one; `orphans` is the count of processes the reaper has buried since the boot; the two memory counts are the guest's (`MemTotal` and `MemAvailable` of `/proc/meminfo`, in bytes), absent if it cannot be read; `daemon_alive` is present when `sb.daemon` was configured |
 | `0x10` | `exec` | host → agent | `{"argv":["…"],"env":{},"cwd":"/work","uid":1000}`, and for a detached one `"id":"…"`, `"detach":true` | `started`, the streams, `exit` |
 | `0x11` | `started` | agent → host | `{"pid":n}` | |
@@ -226,10 +230,10 @@ it been bumped); it can also be a frame of this version sent out of turn.
 The broker's answer says the first and what to rebuild, with the agent's
 message. `0x00`, `0x01` and `0x02` are the framed tunnel (`TUNNEL_DATA`,
 `TUNNEL_FIN`, `TUNNEL_RST`) used on the bridge (`sb.bridge`), the outbound
-capability pipe (`sb.cap`, `/run/sb/cap.sock`), and on this port only after
+capability pipe (`sb.cap`, `/run/hostside/cap.sock`), and on this port only after
 a `connect` has answered `ok`.
 
-**The version** (`v`, `VERSION` of `sb-frame`, the same in `ready` and
+**The version** (`v`, `VERSION` of `hostside-frame`, the same in `ready` and
 `pong`) is bumped whenever a frame type is added or a body changes what it
 means (1: the first protocol; 2: `attach`, `cmds`, `cmd_kill`, `cmd_forget`,
 `wait` and `ready.build`; 3: `connect`, `refused`, `sb.cap`, `sb.bundle`,
@@ -254,7 +258,7 @@ the guest's `ready`, so the journal says which image a guest is of.
   `RUSTUP_HOME=/usr/local/rustup`, **`CARGO_HOME=/work/.cargo`,
   `NPM_CONFIG_CACHE=/work/.npm`, `PIP_CACHE_DIR=/work/.cache/pip`** (the
   caches live on the workspace, so what a build downloads lasts),
-  `SB_WORK=/work`, and, when `sb.cap` is set, `SB_CAP_SOCK=/run/sb/cap.sock`;
+  `HOSTSIDE_WORK=/work`, and, when `sb.cap` is set, `HOSTSIDE_CAP_SOCK=/run/hostside/cap.sock`;
   with a bridge, `HTTP_PROXY`/`http_proxy`/`HTTPS_PROXY`/`https_proxy`
   = `http://127.0.0.1:1080`, `ALL_PROXY`/`all_proxy` = `socks5h://127.0.0.1:1080`,
   `NO_PROXY`/`no_proxy` = `localhost,127.0.0.1,::1,sandbox,127.0.1.1` (loopback's
@@ -706,7 +710,7 @@ The bridge logs counts and the proxy's reply codes, never a name.
 ## What is logged, and what is never
 
 The console (`/dev/console`, opened with `O_NOCTTY`), one line at a time,
-`sb-agent: [+n ms] …`: the boot's steps with their times and its own
+`hostside-agent: [+n ms] …`: the boot's steps with their times and its own
 device and mount points (`/dev/vdb`, `/proc`: the agent's, not a
 sandbox's); the workspace's outcome and `e2fsck`'s exit code; `ready`;
 each refusal's code; the bridge's connections (numbered, dialect, the
@@ -722,7 +726,7 @@ where it might hold a path.
 
 ## Capability relay
 
-When `sb.cap` is set, `/run/sb/cap.sock` accepts at most **64** connections.
+When `sb.cap` is set, `/run/hostside/cap.sock` accepts at most **64** connections.
 Each accepted connection is relayed as the same `data`/`fin`/`rst` framed
 tunnel to host CID `sb.cid`, vsock port **1081**. There is no SOCKS greeting.
 The host side is the guest's capability front ([runner.md](runner.md), *The

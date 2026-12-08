@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """cli_live_check.py: every `hostside` command against a held stack (real guests), the shell included.
 
-    mkdir -p "$SB_HOLD_DIR"; SB_HOLD=1 SB_HOLD_DIR="$SB_HOLD_DIR" scripts/kvm_proof.sh &   # wait for HELD-OPEN STACK: up
-    python3 scripts/cli_live_check.py --dir "$SB_HOLD_DIR" [--bin target/release/hostside]
-    touch "$SB_HOLD_DIR/stop"                                                              # ends the stack
+    mkdir -p "$HOSTSIDE_HOLD_DIR"; HOSTSIDE_HOLD=1 HOSTSIDE_HOLD_DIR="$HOSTSIDE_HOLD_DIR" scripts/kvm_proof.sh &   # wait for HELD-OPEN STACK: up
+    python3 scripts/cli_live_check.py --dir "$HOSTSIDE_HOLD_DIR" [--bin target/release/hostside]
+    touch "$HOSTSIDE_HOLD_DIR/stop"                                                              # ends the stack
 
-The client is agent `dev` on $SB_HOLD_DIR/dev/api.sock. The script makes one kept sandbox, drives each command and
+The client is agent `dev` on $HOSTSIDE_HOLD_DIR/dev/api.sock. The script makes one kept sandbox, drives each command and
 checks what it printed and how it exited, then deletes the sandbox whatever happened. The shell is driven through a
 pseudo-terminal of the script's own (python's pty module), as a person's terminal would: it reads the prompt, asks
 `stty size`, resizes the terminal and asks again, interrupts a `sleep` with Ctrl-C, ends with `exit 3` and checks
@@ -236,12 +236,13 @@ def forward_checks(hs, box, work):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--dir", default=os.environ.get("SB_HOLD_DIR", ""), help="the held stack's SB_HOLD_DIR")
+    # compat(HS-36): SB_HOLD_DIR is the old name of HOSTSIDE_HOLD_DIR; read second
+    ap.add_argument("--dir", default=(os.environ.get("HOSTSIDE_HOLD_DIR") or os.environ.get("SB_HOLD_DIR", "")), help="the held stack's HOSTSIDE_HOLD_DIR")
     ap.add_argument("--bin", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "target", "release", "hostside"))
     a = ap.parse_args()
     sock = os.path.join(a.dir, "dev", "api.sock")
     if not os.path.exists(sock):
-        sys.exit(f"{sock} is not there: is the stack up (SB_HOLD=1 SB_HOLD_DIR=... scripts/kvm_proof.sh)?")
+        sys.exit(f"{sock} is not there: is the stack up (HOSTSIDE_HOLD=1 HOSTSIDE_HOLD_DIR=... scripts/kvm_proof.sh)?")
     if not os.access(a.bin, os.X_OK):
         sys.exit(f"{a.bin}: build it first (cargo build --release --locked)")
     hs = HS(os.path.abspath(a.bin), sock)

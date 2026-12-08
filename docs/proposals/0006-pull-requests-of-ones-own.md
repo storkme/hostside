@@ -135,7 +135,7 @@ Whether each permission set is enough is GitHub's documentation's word (read 202
 
 ## 7. Stages
 
-1. **The rules:** `R-22` and `R-23` in `sb-cap` with their tests; `content` in the gateway and the broker; `--check-config`'s refusals; docs/cap.md.
+1. **The rules:** `R-22` and `R-23` in `hostside-gateway` with their tests; `content` in the gateway and the broker; `--check-config`'s refusals; docs/cap.md.
 2. **The proof:** the stand-in code host answers the new routes; the proof's menu and `scripts/cap_smoke.py` gain the §5 capabilities and `R-22`'s and `R-23`'s acceptance, from a real guest.
 3. **The live check:** `scripts/cap_live_check.py` runs each §5 row against GitHub on the scratch repository, and with `allow_delete` removes the branches it made. Deployed and run by the host's operator on the owner's go.
 4. **Check results** (after the owner adds `checks` and `statuses` read to the App): `GET …/commits/{ref}/check-runs` and `…/status`, held to a commit that is the head of a pull request of one's own. Designed then.

@@ -1,11 +1,11 @@
-//! `sb-frame`: the frame's header codec, the type numbers and the protocol
+//! `hostside-frame`: the frame's header codec, the type numbers and the protocol
 //! version, and nothing else (std only, no parser of any body).
 //!
 //! The runner depends on this crate alone (docs/runner.md, H-8): it has to
 //! judge a frame's four header bytes, write a frame, and name the type
 //! numbers of its own `ready` probe and `halt`, and it must link no
 //! deserializer of a guest's requests nor the reader of whole frames. That
-//! wall is the dependency list: `sb-proto` (the JSON bodies, the reader of
+//! wall is the dependency list: `hostside-proto` (the JSON bodies, the reader of
 //! whole frames) depends on this crate and re-exports it, so the agent and
 //! the broker import it as before.
 //!

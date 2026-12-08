@@ -3,8 +3,8 @@
 # Builds image/out/sandbox-base.ext4, the root disk of a sandbox guest
 # (docs/proposals/0003, sections 4 and 11; docs/engine.md is the spec):
 #
-#   a. the agent and the guest helpers, static (musl), stripped: image/sb-agent,
-#      image/git-remote-cap, image/sb-cap-relay, image/hostside-pty
+#   a. the agent and the guest helpers, static (musl), stripped: image/hostside-agent,
+#      image/git-remote-cap, image/hostside-gateway-relay, image/hostside-pty
 #   b. docker build -t sandbox-base:local image/
 #   c. docker export of a created container, untarred as root
 #   d. mke2fs -d: a sparse 4 GiB ext4 file, then e2fsck -fn
@@ -14,14 +14,14 @@
 # keeps to four cores. Docker stays at its defaults.
 #
 # From the environment, each optional:
-#   SB_IMAGE_TAG       the docker tag (default sandbox-base:local)
+#   HOSTSIDE_IMAGE_TAG       the docker tag (default sandbox-base:local)
 #   CARGO_TARGET_DIR   cargo's own variable: where the four binaries are built
 #                      and taken from (default target/)
-#   SB_CARGO_LOCK      a file to hold an exclusive flock on while cargo runs
+#   HOSTSIDE_CARGO_LOCK      a file to hold an exclusive flock on while cargo runs
 #                      and its four binaries are copied out, and no longer: for
 #                      a machine where several checkouts share one target
 #                      directory, and so run one cargo at a time
-#   SB_AGENT_BUILD     the stamp the agent is built with, its `ready.build`
+#   HOSTSIDE_AGENT_BUILD     the stamp the agent is built with, its `ready.build`
 #                      (default: the short commit, with +dirty if the tree is
 #                      not that commit): a letter or a digit, then at most 63
 #                      of A-Z a-z 0-9 . _ + -; anything else is refused
@@ -35,19 +35,29 @@
 
 set -euo pipefail
 
+# compat(HS-36): the SB_* names of these inputs are now HOSTSIDE_*; an old one set in the environment is taken, with a warning.
+for _v in $(compgen -v SB_ || true); do
+    _n=HOSTSIDE_${_v#SB_}
+    if [ -z "${!_n+x}" ]; then
+        export "$_n=${!_v}"
+        echo "warning: $_v is now $_n (the old name works until the next release)" >&2
+    fi
+done
+unset _v _n
+
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-tag=${SB_IMAGE_TAG:-sandbox-base:local}   # a worker in its own worktree sets its own
+tag=${HOSTSIDE_IMAGE_TAG:-sandbox-base:local}   # a worker in its own worktree sets its own
 agent_dir=image
-agent=$agent_dir/sb-agent
+agent=$agent_dir/hostside-agent
 git_remote_cap=$agent_dir/git-remote-cap
-cap_relay=$agent_dir/sb-cap-relay
+cap_relay=$agent_dir/hostside-gateway-relay
 hostside_pty=$agent_dir/hostside-pty
 out=$agent_dir/out/sandbox-base.ext4
 target_dir=${CARGO_TARGET_DIR:-target}
-agent_target=$target_dir/x86_64-unknown-linux-musl/release/sb-agent
+agent_target=$target_dir/x86_64-unknown-linux-musl/release/hostside-agent
 git_remote_cap_target=$target_dir/x86_64-unknown-linux-musl/release/git-remote-cap
-cap_relay_target=$target_dir/x86_64-unknown-linux-musl/release/sb-cap-relay
+cap_relay_target=$target_dir/x86_64-unknown-linux-musl/release/hostside-gateway-relay
 hostside_pty_target=$target_dir/x86_64-unknown-linux-musl/release/hostside-pty
 
 # Runs a step and prints its wall time, in seconds.
@@ -71,13 +81,13 @@ mkdir -p "$agent_dir/out"
 #    The stamp is a word (the runner keeps it only as one: a letter or a digit,
 #    then at most 63 of [A-Za-z0-9._+-]), and `+dirty` marks any tree that is
 #    not the commit: staged, unstaged or untracked (ignored files aside).
-if [ -z "${SB_AGENT_BUILD:-}" ]; then
-    SB_AGENT_BUILD=$(git rev-parse --short HEAD)
-    [ -z "$(git status --porcelain)" ] || SB_AGENT_BUILD="$SB_AGENT_BUILD+dirty"
+if [ -z "${HOSTSIDE_AGENT_BUILD:-}" ]; then
+    HOSTSIDE_AGENT_BUILD=$(git rev-parse --short HEAD)
+    [ -z "$(git status --porcelain)" ] || HOSTSIDE_AGENT_BUILD="$HOSTSIDE_AGENT_BUILD+dirty"
 fi
-export SB_AGENT_BUILD
-if ! printf '%s' "$SB_AGENT_BUILD" | grep -qE '^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$'; then
-    echo "SB_AGENT_BUILD is not a word of at most 64 of [A-Za-z0-9._+-]: '$SB_AGENT_BUILD'" >&2
+export HOSTSIDE_AGENT_BUILD
+if ! printf '%s' "$HOSTSIDE_AGENT_BUILD" | grep -qE '^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$'; then
+    echo "HOSTSIDE_AGENT_BUILD is not a word of at most 64 of [A-Za-z0-9._+-]: '$HOSTSIDE_AGENT_BUILD'" >&2
     exit 1
 fi
 # The four binaries are copied out under the same lock as the build, where a
@@ -85,7 +95,7 @@ fi
 # would otherwise be free to replace them in between.
 build_agent() {
     # --locked: the crates Cargo.lock names and no others, as CI builds them.
-    taskset -c 0-3 cargo build --release --locked -p sb-agent --target x86_64-unknown-linux-musl -j 4
+    taskset -c 0-3 cargo build --release --locked -p hostside-agent --target x86_64-unknown-linux-musl -j 4
     # hostside-pty stays in the hostside package (it shares frame.rs and the
     # tests run the real binary): the musl build compiles the package's
     # dependencies once, and the binary itself links only libc.
@@ -96,9 +106,9 @@ build_agent() {
     cp "$hostside_pty_target" "$hostside_pty"
 }
 locked_build_agent() {
-    ( flock 9; build_agent ) 9>>"$SB_CARGO_LOCK"
+    ( flock 9; build_agent ) 9>>"$HOSTSIDE_CARGO_LOCK"
 }
-if [ -n "${SB_CARGO_LOCK:-}" ]; then
+if [ -n "${HOSTSIDE_CARGO_LOCK:-}" ]; then
     step agent locked_build_agent
 else
     step agent build_agent
@@ -107,7 +117,7 @@ strip "$agent"
 strip "$git_remote_cap"
 strip "$cap_relay"
 strip "$hostside_pty"
-echo "   agent build $SB_AGENT_BUILD"
+echo "   agent build $HOSTSIDE_AGENT_BUILD"
 
 # b. The image.
 step docker-build docker build -t "$tag" "$agent_dir"
@@ -163,7 +173,7 @@ trap - EXIT
 docker run --rm --user sandbox --network none \
     -e RUSTUP_HOME=/usr/local/rustup -e CARGO_HOME=/work/.cargo \
     -e https_proxy=http://127.0.0.1:1080 -e HTTPS_PROXY=http://127.0.0.1:1080 \
-    -e SB_AGENT_BUILD \
+    -e HOSTSIDE_AGENT_BUILD \
     "$tag" sh -c '
     set -eu
     test "$(id -u)" = 1000; test "$(id -g)" = 1000; test "$HOME" = /home/sandbox
@@ -172,8 +182,8 @@ docker run --rm --user sandbox --network none \
     sudo env | grep -q "^RUSTUP_HOME=/usr/local/rustup$"
     sudo env | grep -q "^HOME=/root$"
     sudo which rustup | grep -q "^/usr/local/cargo/bin/rustup$"
-    test -d /work; test -x /usr/local/bin/sb-agent; test -x /usr/local/bin/git-remote-cap
-    test -x /usr/local/bin/sb-cap-relay; sb-cap-relay --help | grep -q "^usage: sb-cap-relay"
+    test -d /work; test -x /usr/local/bin/hostside-agent; test -x /usr/local/bin/sb-agent; test -x /usr/local/bin/sb-cap-relay; test -x /usr/local/bin/git-remote-cap
+    test -x /usr/local/bin/hostside-gateway-relay; hostside-gateway-relay --help | grep -q "^usage: hostside-gateway-relay"
     test -x /usr/local/bin/hostside-pty; hostside-pty --help | grep -q "^usage: hostside-pty"
     pip config list | grep -q "break-system-packages=.true."
     rustc --version; cargo --version; rustup --version 2>/dev/null | head -1
@@ -233,13 +243,13 @@ docker run --rm --user sandbox --network none \
     # `python3 -m venv` needs ensurepip, which python3-venv brings: a venv with its own pip.
     v=$(mktemp -d); python3 -m venv "$v/env" && "$v/env/bin/pip" --version >/dev/null; rm -rf "$v"
     git --version; mke2fs -V 2>&1 | head -1; e2fsck -V 2>&1 | head -1; sudo --version | head -1
-    sb-agent && exit 1; test "$?" -eq 2
+    hostside-agent && exit 1; test "$?" -eq 2
     # The stamp is in the binary the image holds, as the agent says it itself.
-    sb-agent 2>&1 | grep -qF "($SB_AGENT_BUILD) is PID 1"
+    hostside-agent 2>&1 | grep -qF "($HOSTSIDE_AGENT_BUILD) is PID 1"
 '
-printf 'sb-agent:       %s bytes, build %s\n' "$(stat -c %s "$agent")" "$SB_AGENT_BUILD"
+printf 'hostside-agent:       %s bytes, build %s\n' "$(stat -c %s "$agent")" "$HOSTSIDE_AGENT_BUILD"
 printf 'git-remote-cap: %s bytes\n' "$(stat -c %s "$git_remote_cap")"
-printf 'sb-cap-relay:   %s bytes\n' "$(stat -c %s "$cap_relay")"
+printf 'hostside-gateway-relay:   %s bytes\n' "$(stat -c %s "$cap_relay")"
 printf 'hostside-pty:   %s bytes\n' "$(stat -c %s "$hostside_pty")"
 printf 'ext4 apparent:  %s\n' "$(du -h --apparent-size "$out" | cut -f1)"
 printf 'ext4 on disk:   %s\n' "$(du -h "$out" | cut -f1)"

@@ -25,7 +25,7 @@ revoke cuts a call in flight); any other says back who the gateway said was
 calling.
 
 Usage:
-  scripts/cap_tool.py --socket /run/sb-tool/cap.sock --allow-uid <the gateway's uid>
+  scripts/cap_tool.py --socket /run/hostside-tool/cap.sock --allow-uid <the gateway's uid>
 """
 
 import argparse

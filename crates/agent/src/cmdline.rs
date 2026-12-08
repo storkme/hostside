@@ -61,7 +61,25 @@ fn valid_abs_path(value: &str, max_len: usize) -> bool {
 pub fn parse(cmdline: &str) -> Result<Config, String> {
     let mut cfg = Config::default();
     let mut bridge_off = false;
-    for word in cmdline.split_whitespace() {
+    // compat(HS-36): `hostside.X` is the key; `sb.X` is its old name, taken when `hostside.X` is not given.
+    // The runner of this release still passes the old names (so an old image boots); drop the old names with the compat.
+    let words: Vec<String> = cmdline
+        .split_whitespace()
+        .filter_map(|w| {
+            let key = w.split_once('=').map_or(w, |(k, _)| k);
+            if let Some(rest) = key.strip_prefix("hostside.") {
+                return Some(w.replacen("hostside.", "sb.", 1)).filter(|_| !rest.is_empty());
+            }
+            if let Some(rest) = key.strip_prefix("sb.") {
+                let new = format!("hostside.{rest}");
+                if cmdline.split_whitespace().any(|o| o == new || o.starts_with(&format!("{new}="))) {
+                    return None;
+                }
+            }
+            Some(w.to_string())
+        })
+        .collect();
+    for word in words.iter().map(String::as_str) {
         if word == "sb.no_bridge" {
             bridge_off = true;
             continue;
@@ -218,5 +236,16 @@ mod tests {
                 .as_deref(),
             Some(max_daemon.as_str())
         );
+    }
+
+    /// compat(HS-36): `hostside.X` and `sb.X` are one key; the new one wins when both are there.
+    #[test]
+    fn the_new_key_names_and_the_old() {
+        let new = parse("hostside.work=/dev/vdb hostside.port=2501 hostside.cap=1081").unwrap();
+        assert_eq!((new.work_dev.as_str(), new.port, new.cap_port), ("/dev/vdb", 2501, Some(1081)));
+        let both = parse("sb.port=2500 hostside.port=2502 sb.proxy=1080").unwrap();
+        assert_eq!((both.port, both.proxy_port), (2502, 1080));
+        assert!(parse("hostside.no_bridge sb.bridge=127.0.0.1:1080").unwrap().bridge.is_none());
+        assert!(parse("hostside.nope=1").is_err());
     }
 }

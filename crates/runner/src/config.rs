@@ -1,5 +1,5 @@
-//! The runner's configuration (`/etc/sandbox-broker/runner.toml`): what it
-//! takes, and what stops the start when it is wrong. `sb-runner
+//! The runner's configuration (`/etc/hostside/runner.toml`): what it
+//! takes, and what stops the start when it is wrong. `hostside-runner
 //! --check-config [PATH]` runs [`Config::check`] and starts nothing.
 
 use std::collections::BTreeMap;
@@ -31,14 +31,14 @@ pub const DEFAULT_LIMITS: Limits = Limits {
 };
 
 /// The default of `cap_front_sock` when `cap_service_uid` is set: the gateway's `[listen]
-/// front_sock` (deploy/sb-cap.toml).
-pub const DEFAULT_CAP_FRONT_SOCK: &str = "/run/sb-cap/front.sock";
+/// front_sock` (deploy/hostside-gateway.toml).
+pub const DEFAULT_CAP_FRONT_SOCK: &str = "/run/hostside-gateway/front.sock";
 /// The default of `cap_register_sock` when `cap_service_uid` is set: the gateway's `[listen]
 /// register_sock`.
-pub const DEFAULT_CAP_REGISTER_SOCK: &str = "/run/sb-cap/register.sock";
+pub const DEFAULT_CAP_REGISTER_SOCK: &str = "/run/hostside-gateway/register.sock";
 /// The default of `cap_front` when `cap_service_uid` is set: this file in the directory of the
-/// running `sb-runner` (`/opt/sb-runner/`, where deploy/ puts both).
-pub const CAP_FRONT_FILE: &str = "sb-cap-front";
+/// running `hostside-runner` (`/opt/hostside-runner/`, where deploy/ puts both).
+pub const CAP_FRONT_FILE: &str = "hostside-gateway-front";
 /// The default of `cap_uid_base` when `cap_service_uid` is set: where every example lays the
 /// fronts' range, past the guests' (900000) and the proxies' (910000) (deploy/runner.toml,
 /// docs/runner.md). A fixed number, not one counted from those two or from `slots`: the fronts'
@@ -46,14 +46,14 @@ pub const CAP_FRONT_FILE: &str = "sb-cap-front";
 /// ([`Config::check_filled`]).
 pub const DEFAULT_CAP_UID_BASE: u32 = 920_000;
 
-/// The default of `cap_front`: [`CAP_FRONT_FILE`] in the directory of the running `sb-runner`.
+/// The default of `cap_front`: [`CAP_FRONT_FILE`] in the directory of the running `hostside-runner`.
 fn default_cap_front() -> io::Result<PathBuf> {
     let exe = std::env::current_exe()?;
     let dir = exe.parent().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{} is not in a directory", exe.display())))?;
     Ok(dir.join(CAP_FRONT_FILE))
 }
 
-/// A uid as the config gives it: a number, or a user's name (`"sb-cap"`). Either parses, and
+/// A uid as the config gives it: a number, or a user's name (`"hostside-gateway"`). Either parses, and
 /// nothing is looked up until [`Uid::resolve`] (the check, which every load runs), so a file
 /// that names a user parses on any host.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -107,7 +107,7 @@ impl<'de> Deserialize<'de> for Uid {
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub listen: Listen,
-    /// `/var/lib/sb-runner`: the records and disks (`vms/<id>/`), the jails (`jail/`).
+    /// `/var/lib/hostside-runner`: the records and disks (`vms/<id>/`), the jails (`jail/`).
     pub state_dir: PathBuf,
     pub jailer: PathBuf,
     /// The Firecracker binary, at a file named `firecracker`: the jailer names the jail after it.
@@ -127,15 +127,15 @@ pub struct Config {
     /// Named read-only bundle images (`name = "/path/to/bundle.ext4"`), mounted at `/opt/bundle`.
     #[serde(default)]
     pub bundles: BTreeMap<String, PathBuf>,
-    /// The capability front binary (`sb-cap-front`) when capabilities are on ([`Config::cap_service_uid`]):
-    /// given, else [`CAP_FRONT_FILE`] in the directory of the running `sb-runner`.
+    /// The capability front binary (`hostside-gateway-front`) when capabilities are on ([`Config::cap_service_uid`]):
+    /// given, else [`CAP_FRONT_FILE`] in the directory of the running `hostside-runner`.
     #[serde(default)]
     pub cap_front: Option<PathBuf>,
-    /// Slot `n`'s `sb-cap-front` runs as uid and gid `cap_uid_base + n` when capabilities are on:
+    /// Slot `n`'s `hostside-gateway-front` runs as uid and gid `cap_uid_base + n` when capabilities are on:
     /// given, else [`DEFAULT_CAP_UID_BASE`].
     #[serde(default)]
     pub cap_uid_base: Option<u32>,
-    /// Host capability service front socket (`front.sock`), passed to `sb-cap-front --front`:
+    /// Host capability service front socket (`front.sock`), passed to `hostside-gateway-front --front`:
     /// given, else [`DEFAULT_CAP_FRONT_SOCK`].
     #[serde(default)]
     pub cap_front_sock: Option<PathBuf>,
@@ -155,7 +155,7 @@ pub struct Config {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Listen {
-    /// `/run/sb-runner/api.sock`.
+    /// `/run/hostside-runner/api.sock`.
     pub path: PathBuf,
     /// The broker's uid: a number or a user's name. Alone admitted.
     pub uid: String,
@@ -173,7 +173,7 @@ pub struct Limits {
     pub vmm_overhead_mib: u32,
     /// The proxy cgroup's `memory.max`.
     pub proxy_mem_mib: u32,
-    /// The `sb-cap-front` cgroup's `memory.max` when capabilities are enabled.
+    /// The `hostside-gateway-front` cgroup's `memory.max` when capabilities are enabled.
     pub cap_front_mem_mib: u32,
     pub disk_mib_max: u32,
     /// The sum of every guest's disk size, running or stopped.
@@ -255,7 +255,7 @@ impl Config {
             state_dir,
             jailer: "/nonexistent/jailer".into(),
             firecracker: "/nonexistent/firecracker".into(),
-            proxy: "/nonexistent/sb-proxy".into(),
+            proxy: "/nonexistent/hostside-proxy".into(),
             kernel: "/nonexistent/vmlinux".into(),
             image: "/nonexistent/sandbox-base.ext4".into(),
             vm_uid_base: 900000,
@@ -307,7 +307,7 @@ impl Config {
     /// Gives the other four `cap_*` keys theirs by default when `cap_service_uid` is set and they
     /// are not, and says which it filled (`--check-config` marks them `default`): `cap_uid_base`
     /// to [`DEFAULT_CAP_UID_BASE`], the two sockets to the gateway's, and `cap_front` to
-    /// [`CAP_FRONT_FILE`] in the directory of the running `sb-runner`, which is not to be had
+    /// [`CAP_FRONT_FILE`] in the directory of the running `hostside-runner`, which is not to be had
     /// without that directory and is then left and refused by [`Config::check_filled`]. Nothing is
     /// filled when capabilities are off.
     fn fill_cap_defaults(&mut self) -> Vec<&'static str> {
@@ -408,7 +408,7 @@ impl Config {
             if self.cap_front.is_none() {
                 let why = default_cap_front().err().map(|e| e.to_string()).unwrap_or_else(|| "not filled".into());
                 problems.push(format!(
-                    "cap_front: not set, and its default (`{CAP_FRONT_FILE}` in the directory of the running sb-runner) is not to be had: {why}"
+                    "cap_front: not set, and its default (`{CAP_FRONT_FILE}` in the directory of the running hostside-runner) is not to be had: {why}"
                 ));
             }
             if let Some(cap_base) = self.cap_uid_base {
@@ -591,7 +591,7 @@ impl Config {
         if defaulted.contains(&"cap_front") && problems.iter().any(|p| p.starts_with("cap_front:")) {
             let dir = self.cap_front.as_ref().and_then(|p| p.parent()).map(|d| d.display().to_string()).unwrap_or_default();
             problems.push(format!(
-                "cap_front is not set: its default is `{CAP_FRONT_FILE}` in the directory of the running sb-runner ({dir}); set cap_front to name another file"
+                "cap_front is not set: its default is `{CAP_FRONT_FILE}` in the directory of the running hostside-runner ({dir}); set cap_front to name another file"
             ));
         }
         if self.firecracker.file_name().map(|n| n != "firecracker").unwrap_or(true) {
@@ -737,13 +737,13 @@ mod tests {
     fn text() -> String {
         String::from(
             r#"
-listen = { path = "/run/sb-runner/api.sock", uid = "sandbox-broker" }
-state_dir = "/var/lib/sb-runner"
-jailer = "/opt/sb-runner/jailer"
-firecracker = "/opt/sb-runner/firecracker"
-proxy = "/opt/sb-runner/sb-proxy"
-kernel = "/var/lib/sb-runner/images/vmlinux-6.18.62"
-image = "/var/lib/sb-runner/images/sandbox-base.ext4"
+listen = { path = "/run/hostside-runner/api.sock", uid = "hostsided" }
+state_dir = "/var/lib/hostside-runner"
+jailer = "/opt/hostside-runner/jailer"
+firecracker = "/opt/hostside-runner/firecracker"
+proxy = "/opt/hostside-runner/hostside-proxy"
+kernel = "/var/lib/hostside-runner/images/vmlinux-6.18.62"
+image = "/var/lib/hostside-runner/images/sandbox-base.ext4"
 vm_uid_base = 900000
 proxy_uid_base = 910000
 slots = 8
@@ -826,7 +826,7 @@ slots = 8
         }
         let bin = dir.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
-        for name in ["jailer", "firecracker", "sb-proxy"] {
+        for name in ["jailer", "firecracker", "hostside-proxy"] {
             let p = bin.join(name);
             std::fs::write(&p, b"#!").unwrap();
             let mut m = std::fs::metadata(&p).unwrap().permissions();
@@ -844,7 +844,7 @@ slots = 8
         std::fs::create_dir(&state).unwrap();
         let t = format!(
             "listen = {{ path = \"/run/x.sock\", uid = \"0\" }}\nstate_dir = {:?}\njailer = {:?}\nfirecracker = {:?}\nproxy = {:?}\nkernel = {:?}\nimage = {:?}\nvm_uid_base = 900000\nproxy_uid_base = 910000\nslots = 8\n",
-            state, bin.join("jailer"), bin.join("firecracker"), bin.join("sb-proxy"), kernel, image
+            state, bin.join("jailer"), bin.join("firecracker"), bin.join("hostside-proxy"), kernel, image
         );
         let cfg: Config = toml::from_str(&t).unwrap();
         let report = cfg.check();
@@ -883,7 +883,7 @@ slots = 8
         }
         let bin = dir.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
-        for name in ["jailer", "firecracker", "sb-proxy"] {
+        for name in ["jailer", "firecracker", "hostside-proxy"] {
             let p = bin.join(name);
             std::fs::write(&p, b"#!").unwrap();
             let mut m = std::fs::metadata(&p).unwrap().permissions();
@@ -906,7 +906,7 @@ slots = 8
         std::fs::create_dir(&state).unwrap();
         let base = format!(
             "listen = {{ path = \"/run/x.sock\", uid = \"0\" }}\nstate_dir = {:?}\njailer = {:?}\nfirecracker = {:?}\nproxy = {:?}\nkernel = {:?}\nimage = {:?}\nvm_uid_base = 900000\nproxy_uid_base = 910000\nslots = 8\n",
-            state, bin.join("jailer"), bin.join("firecracker"), bin.join("sb-proxy"), kernel, image
+            state, bin.join("jailer"), bin.join("firecracker"), bin.join("hostside-proxy"), kernel, image
         );
 
         let seven_days = format!("{base}\n[limits]\nmax_lifetime_secs = 604800\n");
@@ -939,7 +939,7 @@ slots = 8
         }
         let bin = dir.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
-        for name in ["jailer", "firecracker", "sb-proxy"] {
+        for name in ["jailer", "firecracker", "hostside-proxy"] {
             let p = bin.join(name);
             std::fs::write(&p, b"#!").unwrap();
             let mut m = std::fs::metadata(&p).unwrap().permissions();
@@ -961,7 +961,7 @@ slots = 8
         std::fs::create_dir(&state).unwrap();
         let base = format!(
             "listen = {{ path = \"/run/x.sock\", uid = \"0\" }}\nstate_dir = {:?}\njailer = {:?}\nfirecracker = {:?}\nproxy = {:?}\nkernel = {:?}\nimage = {:?}\nvm_uid_base = 900000\nproxy_uid_base = 910000\nslots = 8\n",
-            state, bin.join("jailer"), bin.join("firecracker"), bin.join("sb-proxy"), kernel, image
+            state, bin.join("jailer"), bin.join("firecracker"), bin.join("hostside-proxy"), kernel, image
         );
 
         // Bad bundle id and relative path refused before stat.
@@ -1015,7 +1015,7 @@ slots = 8
         }
         let bin = dir.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
-        for name in ["jailer", "firecracker", "sb-proxy", "sb-cap-front"] {
+        for name in ["jailer", "firecracker", "hostside-proxy", "hostside-gateway-front"] {
             let p = bin.join(name);
             std::fs::write(&p, b"#!").unwrap();
             let mut m = std::fs::metadata(&p).unwrap().permissions();
@@ -1036,22 +1036,22 @@ slots = 8
         std::fs::create_dir(&state).unwrap();
         let base = format!(
             "listen = {{ path = \"/run/x.sock\", uid = \"0\" }}\nstate_dir = {:?}\njailer = {:?}\nfirecracker = {:?}\nproxy = {:?}\nkernel = {:?}\nimage = {:?}\nvm_uid_base = 900000\nproxy_uid_base = 910000\nslots = 8\n",
-            state, bin.join("jailer"), bin.join("firecracker"), bin.join("sb-proxy"), kernel, image
+            state, bin.join("jailer"), bin.join("firecracker"), bin.join("hostside-proxy"), kernel, image
         );
 
         // Partial cap config (including missing cap_service_uid) is refused.
-        let partial: Config = toml::from_str(&format!("{base}\ncap_front = {:?}\n", bin.join("sb-cap-front"))).unwrap();
+        let partial: Config = toml::from_str(&format!("{base}\ncap_front = {:?}\n", bin.join("hostside-gateway-front"))).unwrap();
         assert!(partial.check().unwrap_err().iter().any(|p| p.contains("set without cap_service_uid")));
         let missing_service_uid: Config = toml::from_str(&format!(
-            "{base}\ncap_front = {:?}\ncap_uid_base = 920000\ncap_front_sock = \"/run/sb-cap/front.sock\"\ncap_register_sock = \"/run/sb-cap/register.sock\"\n",
-            bin.join("sb-cap-front")
+            "{base}\ncap_front = {:?}\ncap_uid_base = 920000\ncap_front_sock = \"/run/hostside-gateway/front.sock\"\ncap_register_sock = \"/run/hostside-gateway/register.sock\"\n",
+            bin.join("hostside-gateway-front")
         ))
         .unwrap();
         assert!(missing_service_uid.check().unwrap_err().iter().any(|p| p.contains("set without cap_service_uid")));
         // cap_uid_base = 0 and overlap are refused.
         let cap_tail = format!(
-            "cap_front = {:?}\ncap_front_sock = \"/run/sb-cap/front.sock\"\ncap_register_sock = \"/run/sb-cap/register.sock\"\ncap_service_uid = 930000\n",
-            bin.join("sb-cap-front")
+            "cap_front = {:?}\ncap_front_sock = \"/run/hostside-gateway/front.sock\"\ncap_register_sock = \"/run/hostside-gateway/register.sock\"\ncap_service_uid = 930000\n",
+            bin.join("hostside-gateway-front")
         );
         let zero_uid: Config = toml::from_str(&format!("{base}\n{cap_tail}\ncap_uid_base = 0\n")).unwrap();
         assert!(zero_uid.check().unwrap_err().iter().any(|p| p.contains("cap_uid_base")));
@@ -1064,8 +1064,8 @@ slots = 8
 
         // Relative socket path refused.
         let rel: Config = toml::from_str(&format!(
-            "{base}\ncap_front = {:?}\ncap_uid_base = 920000\ncap_front_sock = \"front.sock\"\ncap_register_sock = \"/run/sb-cap/register.sock\"\ncap_service_uid = 930000\n",
-            bin.join("sb-cap-front")
+            "{base}\ncap_front = {:?}\ncap_uid_base = 920000\ncap_front_sock = \"front.sock\"\ncap_register_sock = \"/run/hostside-gateway/register.sock\"\ncap_service_uid = 930000\n",
+            bin.join("hostside-gateway-front")
         ))
         .unwrap();
         assert!(rel.check().unwrap_err().iter().any(|p| p.contains("cap_front_sock") && p.contains("absolute")));
@@ -1103,7 +1103,7 @@ slots = 8
         use std::os::unix::fs::PermissionsExt;
         let bin = dir.join("bin");
         std::fs::create_dir(&bin).unwrap();
-        for name in ["jailer", "firecracker", "sb-proxy", "sb-cap-front"] {
+        for name in ["jailer", "firecracker", "hostside-proxy", "hostside-gateway-front"] {
             let p = bin.join(name);
             std::fs::write(&p, b"#!").unwrap();
             let mut m = std::fs::metadata(&p).unwrap().permissions();
@@ -1124,7 +1124,7 @@ slots = 8
         std::fs::create_dir(&state).unwrap();
         format!(
             "listen = {{ path = \"/run/x.sock\", uid = \"0\" }}\nstate_dir = {:?}\njailer = {:?}\nfirecracker = {:?}\nproxy = {:?}\nkernel = {:?}\nimage = {:?}\nvm_uid_base = 900000\nproxy_uid_base = 910000\nslots = 8\n",
-            state, bin.join("jailer"), bin.join("firecracker"), bin.join("sb-proxy"), kernel, image
+            state, bin.join("jailer"), bin.join("firecracker"), bin.join("hostside-proxy"), kernel, image
         )
     }
 
@@ -1146,10 +1146,10 @@ slots = 8
             assert!(toml::from_str::<Config>(&format!("{base}{bad}\n{QUIET_LIMITS}")).is_err(), "{bad}");
         }
         // Nothing is looked up at the parse: a name the host has not parses, and the check says so.
-        let mut gone: Config = toml::from_str(&format!("{base}cap_service_uid = \"sb-no-such-user\"\ncap_uid_base = 920000\n{QUIET_LIMITS}")).unwrap();
+        let mut gone: Config = toml::from_str(&format!("{base}cap_service_uid = \"hostside-no-such-user\"\ncap_uid_base = 920000\n{QUIET_LIMITS}")).unwrap();
         let defaulted = gone.fill_cap_defaults();
         let said = gone.cap_report(&defaulted).unwrap_err();
-        assert_eq!(said, "cap_service_uid: sb-no-such-user: no user named sb-no-such-user");
+        assert_eq!(said, "cap_service_uid: hostside-no-such-user: no user named hostside-no-such-user");
         // The check of a name the host has ends in the report's line, as listen.uid's does.
         let mut named: Config = toml::from_str(&format!("{base}cap_service_uid = \"root\"\ncap_uid_base = 920000\n{QUIET_LIMITS}")).unwrap();
         let defaulted = named.fill_cap_defaults();
@@ -1160,9 +1160,9 @@ slots = 8
     fn the_other_four_cap_keys_are_refused_without_cap_service_uid() {
         let dir = tempfile::tempdir().unwrap();
         let base = base_with_files(dir.path());
-        let front = format!("cap_front = {:?}", dir.path().join("bin/sb-cap-front"));
-        let sock = "cap_front_sock = \"/run/sb-cap/front.sock\"";
-        let reg = "cap_register_sock = \"/run/sb-cap/register.sock\"";
+        let front = format!("cap_front = {:?}", dir.path().join("bin/hostside-gateway-front"));
+        let sock = "cap_front_sock = \"/run/hostside-gateway/front.sock\"";
+        let reg = "cap_register_sock = \"/run/hostside-gateway/register.sock\"";
         for (given, keys) in [
             (front.as_str(), "cap_front"),
             ("cap_uid_base = 920000", "cap_uid_base"),
@@ -1193,7 +1193,7 @@ slots = 8
             return;
         }
         let base = base_with_files(dir.path());
-        // The default `cap_front` is `sb-cap-front` beside the running binary: for a test, its own
+        // The default `cap_front` is `hostside-gateway-front` beside the running binary: for a test, its own
         // directory. A former run that ended before its cleanup is not to decide this one.
         let beside = default_cap_front().unwrap();
         assert_eq!(beside.file_name().and_then(|n| n.to_str()), Some(CAP_FRONT_FILE));
@@ -1207,7 +1207,7 @@ slots = 8
         let missing = problems.iter().find(|p| p.starts_with("cap_front:")).unwrap();
         assert!(missing.contains(&beside.display().to_string()), "{missing}");
         assert!(missing.contains("No such file"), "{missing}");
-        assert!(problems.iter().any(|p| p.starts_with("cap_front is not set: its default is `sb-cap-front` in the directory of the running sb-runner")), "{problems:?}");
+        assert!(problems.iter().any(|p| p.starts_with("cap_front is not set: its default is `hostside-gateway-front` in the directory of the running hostside-runner")), "{problems:?}");
 
         std::fs::write(&beside, b"#!").unwrap();
         let mut m = std::fs::metadata(&beside).unwrap().permissions();
@@ -1218,9 +1218,9 @@ slots = 8
             // A name the host has not is the one problem of an otherwise sound file (as non-root
             // the files' owners are said first, and this line with them is not reached).
             let gone = dir.path().join("gone.toml");
-            std::fs::write(&gone, format!("{base}cap_service_uid = \"sb-no-such-user\"\ncap_uid_base = 920000\n{QUIET_LIMITS}")).unwrap();
+            std::fs::write(&gone, format!("{base}cap_service_uid = \"hostside-no-such-user\"\ncap_uid_base = 920000\n{QUIET_LIMITS}")).unwrap();
             let problems = Config::load_and_check(&gone).unwrap_err();
-            assert_eq!(problems, ["cap_service_uid: sb-no-such-user: no user named sb-no-such-user"], "{problems:?}");
+            assert_eq!(problems, ["cap_service_uid: hostside-no-such-user: no user named hostside-no-such-user"], "{problems:?}");
             // Alone, `cap_uid_base` left out too: the load passes on that, with 920000 by default.
             let bare = dir.path().join("bare.toml");
             std::fs::write(&bare, format!("{base}cap_service_uid = \"root\"\n{QUIET_LIMITS}")).unwrap();
@@ -1239,8 +1239,8 @@ slots = 8
                 "cap_service_uid: root is uid 0 (given)",
                 &format!("cap_front: {} (default)", beside.display()),
                 "cap_uid_base: 920000 (given)",
-                "cap_front_sock: /run/sb-cap/front.sock (default)",
-                "cap_register_sock: /run/sb-cap/register.sock (default)",
+                "cap_front_sock: /run/hostside-gateway/front.sock (default)",
+                "cap_register_sock: /run/hostside-gateway/register.sock (default)",
             ]);
         };
         match loaded {
@@ -1293,8 +1293,8 @@ slots = 8
             "cap_service_uid: root is uid 0 (given)",
             &format!("cap_front: {} (default)", default_cap_front().unwrap().display()),
             "cap_uid_base: 920000 (default)",
-            "cap_front_sock: /run/sb-cap/front.sock (default)",
-            "cap_register_sock: /run/sb-cap/register.sock (default)",
+            "cap_front_sock: /run/hostside-gateway/front.sock (default)",
+            "cap_register_sock: /run/hostside-gateway/register.sock (default)",
         ]);
 
         // The default gets the checks a given one gets. A value's refusal is the one line on any
@@ -1335,25 +1335,25 @@ slots = 8
             "cap_service_uid: 950 (given)",
             &format!("cap_front: {} (default)", beside.display()),
             "cap_uid_base: 920000 (given)",
-            "cap_front_sock: /run/sb-cap/front.sock (default)",
-            "cap_register_sock: /run/sb-cap/register.sock (default)",
+            "cap_front_sock: /run/hostside-gateway/front.sock (default)",
+            "cap_register_sock: /run/hostside-gateway/register.sock (default)",
         ]);
         // Some given, the rest by default: each line says which.
         let mut some = Config::for_tests(dir.path().to_path_buf(), dir.path().join("api.sock"), quiet);
         some.cap_service_uid = Some(Uid::Number(950));
         some.cap_uid_base = Some(920000);
-        some.cap_front = Some(PathBuf::from("/opt/sb-runner/sb-cap-front"));
-        some.cap_register_sock = Some(PathBuf::from("/run/sb-cap/register.sock"));
+        some.cap_front = Some(PathBuf::from("/opt/hostside-runner/hostside-gateway-front"));
+        some.cap_register_sock = Some(PathBuf::from("/run/hostside-gateway/register.sock"));
         let defaulted = some.fill_cap_defaults();
         assert_eq!(defaulted, ["cap_front_sock"]);
         let lines = some.cap_report(&defaulted).unwrap();
         assert_eq!(lines, [
             "capabilities: on",
             "cap_service_uid: 950 (given)",
-            "cap_front: /opt/sb-runner/sb-cap-front (given)",
+            "cap_front: /opt/hostside-runner/hostside-gateway-front (given)",
             "cap_uid_base: 920000 (given)",
-            "cap_front_sock: /run/sb-cap/front.sock (default)",
-            "cap_register_sock: /run/sb-cap/register.sock (given)",
+            "cap_front_sock: /run/hostside-gateway/front.sock (default)",
+            "cap_register_sock: /run/hostside-gateway/register.sock (given)",
         ]);
 
         // The old shape, all five given: nothing is filled, no line is marked `default`, and no
@@ -1361,9 +1361,9 @@ slots = 8
         let mut old = Config::for_tests(dir.path().to_path_buf(), dir.path().join("api.sock"), quiet);
         old.cap_service_uid = Some(Uid::Number(950));
         old.cap_uid_base = Some(920000);
-        old.cap_front = Some(PathBuf::from("/opt/sb-runner/sb-cap-front"));
-        old.cap_front_sock = Some(PathBuf::from("/run/sb-cap/front.sock"));
-        old.cap_register_sock = Some(PathBuf::from("/run/sb-cap/register.sock"));
+        old.cap_front = Some(PathBuf::from("/opt/hostside-runner/hostside-gateway-front"));
+        old.cap_front_sock = Some(PathBuf::from("/run/hostside-gateway/front.sock"));
+        old.cap_register_sock = Some(PathBuf::from("/run/hostside-gateway/register.sock"));
         assert_eq!(old.fill_cap_defaults(), Vec::<&str>::new());
         let lines = old.cap_report(&[]).unwrap();
         assert_eq!(lines.len(), 6);

@@ -32,24 +32,24 @@ audit, and never logged on the way.*
 
 | crate | kind | runs as | what |
 |---|---|---|---|
-| `crates/proxy` (`sb-proxy`) | library **and** binary, tokio | a proxy uid of the guest's slot, no capabilities, one process per guest | the checking SOCKS5 proxy and the address rule |
-| `crates/runner` (`sb-runner`) | binary, tokio + axum | root, bounded by its unit | the API, the jail, disks, deadlines, usage; spawns the jailer and each guest's proxy |
+| `crates/proxy` (`hostside-proxy`) | library **and** binary, tokio | a proxy uid of the guest's slot, no capabilities, one process per guest | the checking SOCKS5 proxy and the address rule |
+| `crates/runner` (`hostside-runner`) | binary, tokio + axum | root, bounded by its unit | the API, the jail, disks, deadlines, usage; spawns the jailer and each guest's proxy |
 
-The runner does not depend on `sb-proxy` or on `sb-cap-front`: it starts each
+The runner does not depend on `hostside-proxy` or on `hostside-gateway-front`: it starts each
 binary and speaks a few JSON lines to it (*The proxy's process*, *The
 capability front*). The agent's protocol
-is `sb-proto` (`crates/proto`), its one definition, built on `sb-frame`
+is `hostside-proto` (`crates/proto`), its one definition, built on `hostside-frame`
 (`crates/frame`: the frame header codec, the type numbers and names, `VERSION`;
 std only). The runner needs only `CONNECT`, `ready`, `halt` and the frame
-header, and depends on `sb-frame` alone, not on `sb-proto`: the request
+header, and depends on `hostside-frame` alone, not on `hostside-proto`: the request
 deserializers and the reader of whole frames are not in its build, so H-8 is
-held by the dependency list (`cargo tree -p sb-runner` shows none of
-`sb-proto`, `sb-proxy`, `sb-cap-front` and `sb-cap-gateway`), not by nobody calling them. It reads no other frame.
+held by the dependency list (`cargo tree -p hostside-runner` shows none of
+`hostside-proto`, `hostside-proxy`, `hostside-gateway-front` and `hostside-gateway`), not by nobody calling them. It reads no other frame.
 
-## The proxy (`sb-proxy`)
+## The proxy (`hostside-proxy`)
 
 *Built (2026-11-29, `crates/proxy`): what this section says is what the
-code does, and `cargo test -p sb-proxy` tries it against a local echo
+code does, and `cargo test -p hostside-proxy` tries it against a local echo
 server.* *2026-11-29:* run against guests since: the runner's proof with the real
 proxy (*Security review of 2026-11-29*, below), and the deploy on the first
 host (*Proving it*).
@@ -149,7 +149,7 @@ that were each granted are counted. The names go to the control channel's `count
 alone: never to the log. A whole answer stays under 256 KiB (257 entries of
 253-byte names, every word at its largest, is about 203 KiB).
 
-**The address rule** (`crates/addr/src/address.rs`, the `sb-addr` crate, shared with the capability gateway), ported from another
+**The address rule** (`crates/addr/src/address.rs`, the `hostside-addr` crate, shared with the capability gateway), ported from another
 project's address module (`judge`, `judge_lookup`,
 `Prefix`; MIT OR Apache-2.0, the same owner; the file says where it came
 from, and its table of cases is the crate's `tests/addresses.txt`), allows
@@ -324,7 +324,7 @@ are in the `counters` answer on stdout, the runner's alone.
 
 ### The proxy's process
 
-`sb-proxy` (the binary) is started by the runner, with:
+`hostside-proxy` (the binary) is started by the runner, with:
 
 - **fd 3**: the listening socket, already bound at the jail's `v.sock_1080`
   by the runner (as root), chowned to the guest's slot uid, mode 0600, so
@@ -362,10 +362,10 @@ unprivileged) but refuses to run as uid 0. It runs on a current-thread
 tokio runtime (its `pids.max` is 32: one thread, one for stdin, at most
 eight for lookups).
 
-## The capability front (`sb-cap-front`)
+## The capability front (`hostside-gateway-front`)
 
 For a capability-enabled guest, the runner binds `v.sock_1081` in the jail,
-chowns it to the guest's slot uid, and starts one `sb-cap-front` as
+chowns it to the guest's slot uid, and starts one `hostside-gateway-front` as
 `cap_uid_base + slot`. Its `memory.max` is `limits.cap_front_mem_mib` and its
 `pids.max` is 16. The listener is fd 3. The binary gets `--front
 <cap_front_sock>`, an empty environment, and JSON-lines control on stdin/stdout: `ready`, `revoke`,
@@ -374,7 +374,7 @@ capabilities gets no front.
 
 The front accepts at most 64 framed guest tunnels and forwards HTTP/1.1 to
 `front.sock`, a fresh connection for each request; the gateway listening
-there is `sb-cap` ([cap.md](cap.md)).
+there is `hostside-gateway` ([cap.md](cap.md)).
 It accepts at most 64 headers and a 16 KiB header buffer, reads
 the request head for 30 s, limits bodies to 16 MiB and each request to 300 s,
 allows 16 requests in flight, and gives the upstream 5 s to connect. It
@@ -395,7 +395,7 @@ gateway acknowledged, which replaces whatever the slot's record was. What the
 runner expects of the gateway is that a registration connection's end wipes
 the slots that connection wrote, and those alone (proposal 0005, H-16).
 
-## The runner (`sb-runner`)
+## The runner (`hostside-runner`)
 
 *Built 2026-11-29 (`crates/runner`, 4 100 lines and 700 of tests), proven
 under docker as *Proving it* says. Paths, fields and limits are as the code
@@ -405,7 +405,7 @@ has them.*
 
 A systemd service on each host, and in docker for the proofs. It runs as **root**, because the jailer needs root to
 build each guest's jail, and drops every guest to a uid of its own. The unit
-(`deploy/sb-runner.service`) bounds it:
+(`deploy/hostside-runner.service`) bounds it:
 
 - `CapabilityBoundingSet=` **`CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_MKNOD
   CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_KILL CAP_SYS_ADMIN`**, and no more.
@@ -422,7 +422,7 @@ build each guest's jail, and drops every guest to a uid of its own. The unit
   `CAP_SYS_CHROOT` is not needed). Verified against the jailer under docker,
   capability by capability.
 - `ProtectSystem=strict` with `ReadWritePaths=` the state directory,
-  `/run/sb-runner`, and `/run/sb-cap` when present (the API and capability
+  `/run/hostside-runner`, and `/run/hostside-gateway` when present (the API and capability
   service sockets); `ProtectHome`, `PrivateTmp`, the kernel's knobs, clock, hostname
   and other users' processes protected (`ProtectProc=invisible`: the runner reads
   no other uid's `/proc`, it holds pidfds and the records' slots; see *A runner
@@ -449,7 +449,7 @@ build each guest's jail, and drops every guest to a uid of its own. The unit
 It is the only process that opens `/dev/kvm`; the broker never does.
 
 **Its cgroup**: at start the runner reads its own cgroup (`/proc/self/cgroup`,
-e.g. `/system.slice/sb-runner.service`), moves itself into a leaf
+e.g. `/system.slice/hostside-runner.service`), moves itself into a leaf
 `…/supervisor` (cgroup v2 allows no processes in a cgroup whose controllers
 are enabled for children), enables `cpu memory pids` in the subtree, and makes
 `…/guests` (the jailer's `--parent-cgroup`, given **relative** to the cgroup
@@ -470,26 +470,26 @@ What ends a guest whose runner died is its cgroup: systemd's
 outright, the proof's docker), the next runner's start kills whatever still
 runs in the stale cgroups (`cgroup.kill`) before it removes them.
 
-### Config (`/etc/sandbox-broker/runner.toml`)
+### Config (`/etc/hostside/runner.toml`)
 
 ```toml
-listen = { path = "/run/sb-runner/api.sock", uid = "sandbox-broker" }  # the broker's uid, alone: a number or a user's name
-state_dir = "/var/lib/sb-runner"
-jailer = "/opt/sb-runner/jailer"
-firecracker = "/opt/sb-runner/firecracker"   # the file must be named `firecracker`: the jailer names the jail after it
-proxy = "/opt/sb-runner/sb-proxy"
-kernel = "/var/lib/sb-runner/images/vmlinux-6.18.62"
-image = "/var/lib/sb-runner/images/sandbox-base.ext4"
+listen = { path = "/run/hostside-runner/api.sock", uid = "hostside" }  # the broker's uid, alone: a number or a user's name
+state_dir = "/var/lib/hostside-runner"
+jailer = "/opt/hostside-runner/jailer"
+firecracker = "/opt/hostside-runner/firecracker"   # the file must be named `firecracker`: the jailer names the jail after it
+proxy = "/opt/hostside-runner/hostside-proxy"
+kernel = "/var/lib/hostside-runner/images/vmlinux-6.18.62"
+image = "/var/lib/hostside-runner/images/sandbox-base.ext4"
 vm_uid_base = 900000          # slot n's guest runs as uid and gid vm_uid_base + n
 proxy_uid_base = 910000       # slot n's proxy runs as uid and gid proxy_uid_base + n
 slots = 12                    # the pool of uids and CIDs, one per running guest: rarely what binds (*Admission*, below)
 own_addresses = []            # beyond the interfaces' own prefixes, which are always refused: passed to the proxy as `--own`; a block like 10.0.0.0/8 or a bare address, never with host bits
-bundles = { agent = "/var/lib/sb-runner/images/agent.ext4" } # named read-only images, mounted at /opt/bundle
-cap_service_uid = "sb-cap"    # the gateway's user (or its uid as a number): register.sock's expected peer uid. Alone, it turns capabilities on
+bundles = { agent = "/var/lib/hostside-runner/images/agent.ext4" } # named read-only images, mounted at /opt/bundle
+cap_service_uid = "hostside-gateway"    # the gateway's user (or its uid as a number): register.sock's expected peer uid. Alone, it turns capabilities on
 cap_uid_base = 920000         # the default: where every example puts the fronts, past the guests' and the proxies' ranges
-cap_front = "/opt/sb-runner/sb-cap-front"        # the default: sb-cap-front in the directory of the running sb-runner
-cap_front_sock = "/run/sb-cap/front.sock"        # the default: the gateway's front.sock
-cap_register_sock = "/run/sb-cap/register.sock"  # the default: the gateway's register.sock
+cap_front = "/opt/hostside-runner/hostside-gateway-front"        # the default: hostside-gateway-front in the directory of the running hostside-runner
+cap_front_sock = "/run/hostside-gateway/front.sock"        # the default: the gateway's front.sock
+cap_register_sock = "/run/hostside-gateway/register.sock"  # the default: the gateway's register.sock
 
 [limits]
 vcpus_max = 2
@@ -510,10 +510,10 @@ console_keep_bytes = 1048576
 
 **Capabilities** are on when `cap_service_uid` is set, alone: the gateway's uid as a number
 or as its user's name, resolved when the file is loaded (a name that is no user stops the
-start: `cap_service_uid: sb-cap: no user named sb-cap`). The other four keys then default:
-`cap_uid_base` to 920000, `cap_front_sock` and `cap_register_sock` to `/run/sb-cap/front.sock`
-and `/run/sb-cap/register.sock` (the gateway's `[listen]`, deploy/sb-cap.toml), and
-`cap_front` to `sb-cap-front` in the directory of the running `sb-runner`, checked as an
+start: `cap_service_uid: hostside-gateway: no user named hostside-gateway`). The other four keys then default:
+`cap_uid_base` to 920000, `cap_front_sock` and `cap_register_sock` to `/run/hostside-gateway/front.sock`
+and `/run/hostside-gateway/register.sock` (the gateway's `[listen]`, deploy/hostside-gateway.toml), and
+`cap_front` to `hostside-gateway-front` in the directory of the running `hostside-runner`, checked as an
 explicit path is (root's, not writable by group or others, executable). The 920000 is a fixed
 number, not one counted from the other two bases or from `slots`: every example lays the
 ranges out as guests 900000, proxies 910000, fronts 920000, and a fixed number keeps the
@@ -524,9 +524,9 @@ slots overlap (920000 is the default: set cap_uid_base to `slots` uids that over
 the guests' nor the proxies', and not 0)`. Any of the four given without `cap_service_uid`
 is refused. The five given as before (a number for the uid) work unchanged and warn of
 nothing. `--check-config` ends with what is in force, each marked: `capabilities: on`;
-`cap_service_uid: sb-cap is uid 950 (given)`; `cap_front: /opt/sb-runner/sb-cap-front
-(default)`; `cap_uid_base: 920000 (default)`; `cap_front_sock: /run/sb-cap/front.sock
-(default)`; `cap_register_sock: /run/sb-cap/register.sock (default)`; or `capabilities: off`.
+`cap_service_uid: hostside-gateway is uid 950 (given)`; `cap_front: /opt/hostside-runner/hostside-gateway-front
+(default)`; `cap_uid_base: 920000 (default)`; `cap_front_sock: /run/hostside-gateway/front.sock
+(default)`; `cap_register_sock: /run/hostside-gateway/register.sock (default)`; or `capabilities: off`.
 
 **Admission.** A guest holding a slot (running, starting, or kept for a process
 that survived SIGKILL) takes `mem_mib + vmm_overhead_mib + proxy_mem_mib`, and
@@ -555,7 +555,7 @@ overheads) stops the start.
 `[limits]` may be left out but not half-written wrongly. The values above
 are the defaults, but three that the example sets for its host:
 `mem_budget_mib` (default 3584), `mem_mib_max` (default 2048) and
-`max_lifetime_secs` (default 86400). `sb-runner --check-config [PATH]`
+`max_lifetime_secs` (default 86400). `hostside-runner --check-config [PATH]`
 validates, prints what it found, and starts nothing.
 
 **The disks and the state filesystem.** Disks are sparse and admitted by
@@ -620,7 +620,7 @@ a chroot that already exists):
    and drops to the uid.
 3. The proxy: the runner binds `v.sock_1080` in the jail's root, chmods it
    0600 and chowns it to the slot's uid, makes `proxies/<id>` (`memory.max`
-   `proxy_mem_mib`, `pids.max` 32), and starts `sb-proxy` from the forking thread
+   `proxy_mem_mib`, `pids.max` 32), and starts `hostside-proxy` from the forking thread
    with the socket as fd 3, stdin and stdout the control channel, `--own
    <prefix>` for each of `own_addresses`, and in the child before the exec:
    the bounding set emptied (`PR_CAPBSET_DROP`, every capability), the groups
@@ -879,7 +879,7 @@ The entries are passed to the proxy as they are. `"any_name": true` stands for
 | `PUT /v1/vms/{id}/names` | `{"names":[…],"any_name":false}` | the proxy's policy swapped (`{"op":"policy"}`, `ok` awaited); a guest that is not running is `conflict` | the guest |
 | `PUT /v1/vms/{id}/grants` | `{"grants":{…}}` | replaces live capability grants, bumps the registration generation, and revokes the front when a grant is removed or changed | the guest; a stopped or capability-disabled guest is `conflict` |
 | `DELETE /v1/vms/{id}` | | ends it if it runs; removes its disk and record. Also the way out of a record a call left between two states (its task gone without an answer): `stopping` with its session parked, the end is taken up again; `starting` with no session, whatever still runs in the guest's three cgroups is killed through them (`cgroup.kill`, 5 s for the guest's and 2 s for each side's), the jail and the cgroups go, the slot's registration is cleared and the slot freed. A slot kept from an earlier end (*Ending a guest*) is asked about once more the same way | 204; a directory that will not go is `internal`, and the record stays; `conflict` while a slot is kept for a process that is still there (a survivor of SIGKILL, or of the `cgroup.kill` of an unfinished start) |
-| `POST /v1/vms/{id}/open` | `Connection: upgrade`, `Upgrade: sb-agent` (else `bad_request`) | connects to the agent's port (`CONNECT 2500\n` on `v.sock`, `OK …\n`, a byte at a time), answers 101, then relays bytes both ways until either side closes, reading none | 101, then the agent's protocol (its `ready` frame is the broker's to read) |
+| `POST /v1/vms/{id}/open` | `Connection: upgrade`, `Upgrade: hostside-agent` (else `bad_request`) | connects to the agent's port (`CONNECT 2500\n` on `v.sock`, `OK …\n`, a byte at a time), answers 101, then relays bytes both ways until either side closes, reading none | 101, then the agent's protocol (its `ready` frame is the broker's to read) |
 
 **Deadlines**: `deadline_ms` is milliseconds since the Unix epoch on the wire.
 A deadline in the past, or more than `max_lifetime_secs` after the session's
@@ -988,7 +988,7 @@ each with a test where one can be written:
 
 Also: a `start` interrupted by a runner's death no longer loses its guest's
 disk at the restart (it was taken for a create that never finished).
-`cargo test -p sb-runner`: 26 unit tests and 22 over the API. The proof with
+`cargo test -p hostside-runner`: 26 unit tests and 22 over the API. The proof with
 the real proxy, under docker: on the branch alone **14/15** both
 times, the one step that failed, *a live swap closes a tunnel* (the tunnel
 still open 11 s after the swap's `ok`), failing the same way before these
@@ -1029,7 +1029,7 @@ runner; all are taken, each with a test where one can be written:
 8. **The API socket's file** was another mode than 0600 between its bind and
    its chmod: it is 0600 from the bind (as the proxy's own).
 
-`cargo test -p sb-runner`: 30 unit tests and 25 over the API.
+`cargo test -p hostside-runner`: 30 unit tests and 25 over the API.
 
 ## The broker's side (step 3, sketched)
 
@@ -1083,7 +1083,7 @@ mounted writable whose tree the entry point lays out as `Delegate=yes` would
 (`/init` for PID 1, `/runner` for the service), and docker's seccomp profile
 off (it blocks the jailer's `pivot_root`; systemd has none). The runner is
 started into `/runner` and the proof drives the API alone, through the
-**fake proxy** (`sb-fake-proxy`, the crate's second binary: the control
+**fake proxy** (`hostside-fake-proxy`, the crate's second binary: the control
 protocol on stdin and stdout, fd 3 held, every connection counted and closed).
 Result of 2026-11-29 (and four more runs):
 **PROOF ok 11/11 in 9.5 s, a guest `ready` 1.10 to 1.24 s after its slot
@@ -1111,14 +1111,14 @@ the two still-running guests through their cgroups, removed the stale jails
 and cgroups, and booted one of them again on its disk; delete. One run in
 seven hung an `exec` over `open` right after a stop and start (no answer in
 120 s); four reruns did not reproduce it, and it is noted here for step 3 to
-watch. `cargo test -p sb-runner`: 22 unit tests (config, ids and names, the
+watch. `cargo test -p hostside-runner`: 22 unit tests (config, ids and names, the
 jail's layout, `vm.json`, the frame probe, the console's tail, the record,
 the bounded lines of a proxy) and 15 over the API with a fake launcher (the
 refusals, the state machine, deadlines, limits, `copy_of`, the end's reasons
 (and a session's task not ending the next one, a process that survives
 SIGKILL keeping its slot), a disk that grows and never shrinks, wildcard
 entries, `open`'s relay, the peer-uid wall, the reconciliation, and the
-proxy's process against `sb-fake-proxy`).
+proxy's process against `hostside-fake-proxy`).
 
 **Left for the real proxy** (`crates/proxy`, being built; the same proof
 with `--real-proxy` once it is merged): reaches a real name through the real

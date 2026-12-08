@@ -1,11 +1,12 @@
-//! sandbox-broker: lets the assistant and the chat bot use sandbox guests (Firecracker
+//! hostsided: lets the assistant and the chat bot use sandbox guests (Firecracker
 //! microVMs, started by a runner) through narrow, logged operations. See
 //! SPEC.md. The broker speaks to the runner (docs/runner.md) and, through its
 //! `open`, to the guest agent (docs/engine.md); `/v1` keeps its paths. What
 //! the agents ask of it is kept in its private audit (ADR-0009, `audit`),
-//! read on the host by `sandbox-broker audit` and `ps` (`admin`).
+//! read on the host by `hostsided audit` and `ps` (`admin`).
 
 pub mod admin;
+pub mod compat_hs36;
 pub mod agent;
 mod api;
 pub mod audit;
@@ -38,7 +39,7 @@ use tokio::net::{TcpListener, UnixListener, UnixStream};
 use tokio::sync::Notify;
 use tracing::{error, info, warn};
 
-/// Why a session ended, as `sandbox_broker_guest_ends_total{reason}` counts
+/// Why a session ended, as `hostside_guest_ends_total{reason}` counts
 /// it: closed words, nothing of a sandbox's own. The runner's own word for an
 /// end wins where it says more than the broker's cause (a stop that finds
 /// the guest ended by its deadline is a `timeout`); see `App::end_reason`.
@@ -238,7 +239,7 @@ impl App {
                 .long_calls_max
                 .saturating_sub(sem.available_permits());
             self.metrics.set(
-                "sandbox_broker_long_calls",
+                "hostside_long_calls",
                 &[("agent", agent.as_str())],
                 open as i64,
             );
@@ -362,7 +363,7 @@ impl App {
     }
 
     /// A command's end, once: its audit row's outcome filled in, and
-    /// `sandbox_broker_commands_total` counted. The lock is held.
+    /// `hostside_commands_total` counted. The lock is held.
     fn command_ended(&self, db: &Db, id: &str) {
         match db.command_and_agent(id) {
             Ok(Some((c, agent))) => {
@@ -370,7 +371,7 @@ impl App {
                     error!(kind = audit::kind::COMMAND, error = %e, "an audit row's end was not stored");
                 }
                 let o = audit::outcome_of(&c);
-                self.metrics.inc("sandbox_broker_commands_total", &[("agent", agent.as_str()), ("outcome", o)]);
+                self.metrics.inc("hostside_commands_total", &[("agent", agent.as_str()), ("outcome", o)]);
             }
             Ok(None) => {}
             Err(e) => error!(error = %e, cmd = %id, "a command's end was not read back"),
@@ -498,7 +499,7 @@ impl App {
     }
 
     /// A tainted sandbox (one holding an upload from its agent) has started
-    /// running off deny-all: the state `sandbox_broker_tainted_open` counts.
+    /// running off deny-all: the state `hostside_tainted_open` counts.
     /// One line as it enters that state, with names and profiles only.
     pub(crate) fn tainted_open(&self, agent: &str, sandbox: &str, profile: &str, how: &str) {
         warn!(agent = %agent, sandbox = %sandbox, profile = %profile, how, "a tainted sandbox is running off deny-all");
@@ -521,7 +522,7 @@ impl App {
     /// A session's end, ledgered once (the lock is held): its CPU into the
     /// ledger; its audit row, with its usage and the names its proxy granted
     /// and refused (ADR-0009); and those refusals counted by word in
-    /// `sandbox_broker_proxy_refusals_total`. `cause` is the broker's word
+    /// `hostside_proxy_refusals_total`. `cause` is the broker's word
     /// for the end (`end_reason`).
     pub(crate) fn session_ended(&self, db: &Db, row: &Row, sid: &str, cause: &'static str, guest: Option<&runner::Guest>) {
         let end = guest.and_then(|g| g.last_end.as_ref());
@@ -530,12 +531,12 @@ impl App {
         let (names, refused) = audit::names(usage.map_or(&Value::Null, |u| &u.names));
         for (word, n) in refused {
             let n = i64::try_from(n).unwrap_or(i64::MAX);
-            self.metrics.add("sandbox_broker_proxy_refusals_total", &[("agent", row.agent.as_str()), ("word", word)], n);
+            self.metrics.add("hostside_proxy_refusals_total", &[("agent", row.agent.as_str()), ("word", word)], n);
         }
         let (caps, cap_refused) = audit::caps(usage.map_or(&Value::Null, |u| &u.caps));
         for (word, n) in cap_refused {
             let n = i64::try_from(n).unwrap_or(i64::MAX);
-            self.metrics.add("sandbox_broker_cap_refusals_total", &[("agent", row.agent.as_str()), ("word", word)], n);
+            self.metrics.add("hostside_cap_refusals_total", &[("agent", row.agent.as_str()), ("word", word)], n);
         }
         // Each list within its own bound, so the row's last bound (`audit_in`) never has to
         // replace the session, its end and its usage because a guest asked for long names.
@@ -576,10 +577,10 @@ impl App {
         }
     }
 
-    /// A session's end, counted once: `sandbox_broker_guest_ends_total`.
+    /// A session's end, counted once: `hostside_guest_ends_total`.
     pub(crate) fn count_end(&self, cause: &'static str, guest: Option<&runner::Guest>) {
         let reason = Self::end_reason(cause, guest);
-        self.metrics.inc("sandbox_broker_guest_ends_total", &[("reason", reason)]);
+        self.metrics.inc("hostside_guest_ends_total", &[("reason", reason)]);
     }
 
     /// A guest the runner says ended (a stop, a deadline, a crash): the row
@@ -909,15 +910,15 @@ impl App {
             let r = async {
                 let runner = app.runner_of(&row).map_err(|_| agent::AgentError::Gone)?;
                 let mut a = agent::Agent::open(runner, row.vm_id.as_deref().ok_or(agent::AgentError::Gone)?).await?;
-                let k = sb_proto::proto::CmdKill { id: id.clone(), signal: "SIGKILL".into() };
-                a.send_json(sb_proto::proto::ty::CMD_KILL, &k).await?;
+                let k = hostside_proto::proto::CmdKill { id: id.clone(), signal: "SIGKILL".into() };
+                a.send_json(hostside_proto::proto::ty::CMD_KILL, &k).await?;
                 // The kill has gone to the agent whole: from here the command's end is due,
                 // whether the kill is answered or not (`kill_sent`). A kill that never
                 // reached the agent (the guest would not open, or did not take the frame)
                 // leaves the row running, with its mark: the command's true end is still to
                 // be written.
                 app.kill_sent(&row, &id);
-                a.expect_json_prompt::<sb_proto::proto::Ok>(sb_proto::proto::ty::OK).await
+                a.expect_json_prompt::<hostside_proto::proto::Ok>(hostside_proto::proto::ty::OK).await
             }
             .await;
             if let Err(e) = &r {
@@ -942,7 +943,7 @@ impl App {
         }
         let (app, row, cid) = (Arc::clone(self), row.clone(), cid.to_string());
         tokio::spawn(async move {
-            use sb_proto::proto::{self, ty};
+            use hostside_proto::proto::{self, ty};
             let said = async {
                 let asked = async {
                     let runner = app.runner_of(&row).map_err(|_| agent::AgentError::Gone)?;
@@ -1014,7 +1015,7 @@ impl App {
     pub(crate) fn watch_slot(self: &Arc<Self>, sandbox: i64, force: bool) -> Option<WatchSlot> {
         let mut w = self.watchers.lock().unwrap_or_else(|e| e.into_inner());
         let n = w.entry(sandbox).or_insert(0);
-        if *n >= sb_proto::proto::DETACHED_MAX && !force {
+        if *n >= hostside_proto::proto::DETACHED_MAX && !force {
             return None;
         }
         *n += 1;
@@ -1048,7 +1049,7 @@ impl App {
     pub(crate) fn spawn_watcher(self: &Arc<Self>, agent: String, row: Row, cid: String, notice: bool, slot: WatchSlot) {
         let app = Arc::clone(self);
         tokio::spawn(async move {
-            use sb_proto::proto::{self, code, ty};
+            use hostside_proto::proto::{self, code, ty};
             let lost = (None, None, false, false, false, true);
             let mut retry = WATCH_RETRY;
             // `None`: the row left `running` by another hand, and says how.
@@ -1167,29 +1168,29 @@ tokio::task_local! {
     pub(crate) static REQUEST_ID: String;
 }
 
-/// `sandbox_broker_request_seconds`' and `sandbox_broker_step_seconds`'
+/// `hostside_request_seconds`' and `hostside_step_seconds`'
 /// buckets (`+Inf` is added): from a call that only reads the table to one
 /// that runs into the runner's call limit (180 s).
 pub(crate) const CALL_BUCKETS: [f64; 9] = [0.01, 0.05, 0.25, 1.0, 2.5, 5.0, 15.0, 60.0, 180.0];
 
-/// `sandbox_broker_sweep_seconds`' buckets: a pass is a few table reads and
+/// `hostside_sweep_seconds`' buckets: a pass is a few table reads and
 /// two calls a runner, and may wait 30 s for one sandbox's lock.
 pub(crate) const SWEEP_BUCKETS: [f64; 7] = [0.1, 0.5, 1.0, 5.0, 15.0, 30.0, 120.0];
 
-/// `sandbox_broker_create_seconds`'s buckets: a create's request to its
+/// `hostside_create_seconds`'s buckets: a create's request to its
 /// guest running (`+Inf` is added).
 pub(crate) const CREATE_BUCKETS: [f64; 7] = [1.0, 2.0, 3.0, 5.0, 10.0, 30.0, 60.0];
 
 impl App {
     /// A create that reached running, timed from its request.
     pub(crate) fn observe_create(&self, agent: &str, secs: f64) {
-        self.metrics.observe("sandbox_broker_create_seconds", &[("agent", agent)], secs);
+        self.metrics.observe("hostside_create_seconds", &[("agent", agent)], secs);
     }
 }
 
 /// What an `exit` frame says, as the table keeps it: the code (128 + n for a
 /// signal), the signal's name, and the flags.
-pub(crate) fn exit_fields(e: &sb_proto::proto::Exit) -> (Option<i64>, Option<String>, bool, bool, bool, bool) {
+pub(crate) fn exit_fields(e: &hostside_proto::proto::Exit) -> (Option<i64>, Option<String>, bool, bool, bool, bool) {
     let lost = e.lost == Some(true);
     let signal = e.signal.clone().filter(|s| agent_signal(s));
     let code = match (e.code(), signal.as_deref()) {
@@ -1516,34 +1517,34 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
         #[cfg(feature = "test-hooks")]
         resume_pause_ms: std::sync::atomic::AtomicU64::new(0),
     });
-    app.metrics.add("sandbox_broker_orphans_total", &[], 0);
-    app.metrics.set("sandbox_broker_foreign_sandboxes", &[], 0);
+    app.metrics.add("hostside_orphans_total", &[], 0);
+    app.metrics.set("hostside_foreign_sandboxes", &[], 0);
     for reason in end::ALL {
-        app.metrics.add("sandbox_broker_guest_ends_total", &[("reason", reason)], 0);
+        app.metrics.add("hostside_guest_ends_total", &[("reason", reason)], 0);
     }
     if app.cfg.sweep.interval_secs > 0 {
         // 0 until the first pass ends: a rule on its age fires for a sweep
         // that never finished one, too.
-        app.metrics.set("sandbox_broker_sweep_last_end_timestamp_seconds", &[], 0);
-        app.metrics.histogram("sandbox_broker_sweep_seconds", &[], &SWEEP_BUCKETS);
+        app.metrics.set("hostside_sweep_last_end_timestamp_seconds", &[], 0);
+        app.metrics.histogram("hostside_sweep_seconds", &[], &SWEEP_BUCKETS);
     }
     for (agent, cfg) in &app.cfg.agents {
         let a = agent.as_str();
         for code in error::CODES {
-            app.metrics.add("sandbox_broker_refusals_total", &[("agent", a), ("code", code)], 0);
+            app.metrics.add("hostside_refusals_total", &[("agent", a), ("code", code)], 0);
         }
         for o in outcome::ALL {
-            app.metrics.add("sandbox_broker_commands_total", &[("agent", a), ("outcome", o)], 0);
+            app.metrics.add("hostside_commands_total", &[("agent", a), ("outcome", o)], 0);
         }
         for word in audit::PROXY_WORDS {
-            app.metrics.add("sandbox_broker_proxy_refusals_total", &[("agent", a), ("word", word)], 0);
+            app.metrics.add("hostside_proxy_refusals_total", &[("agent", a), ("word", word)], 0);
         }
         if cfg.has_caps() {
             for word in audit::CAP_WORDS {
-                app.metrics.add("sandbox_broker_cap_refusals_total", &[("agent", a), ("word", word)], 0);
+                app.metrics.add("hostside_cap_refusals_total", &[("agent", a), ("word", word)], 0);
             }
         }
-        app.metrics.histogram("sandbox_broker_create_seconds", &[("agent", a)], &CREATE_BUCKETS);
+        app.metrics.histogram("hostside_create_seconds", &[("agent", a)], &CREATE_BUCKETS);
     }
 
     if app.cfg.control.is_none() {
@@ -1600,9 +1601,9 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
         }
         info!(socket = %path.display(), uid, "listening (control unix)");
         for action in ["revoke", "revoke_stop", "stop", "release"] {
-            app.metrics.add("sandbox_broker_control_actions_total", &[("action", action)], 0);
+            app.metrics.add("hostside_control_actions_total", &[("action", action)], 0);
         }
-        app.metrics.add("sandbox_broker_guest_ends_total", &[("reason", end::CONTROL)], 0);
+        app.metrics.add("hostside_guest_ends_total", &[("reason", end::CONTROL)], 0);
         let router = control::router(app.clone());
         tokio::spawn(serve(listener, router));
     }
@@ -1651,7 +1652,7 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
 mod tests {
     #[test]
     fn a_signal_the_table_has_no_name_for_is_not_kept() {
-        use sb_proto::proto::Exit;
+        use hostside_proto::proto::Exit;
         let e = Exit { signal: Some("SIGKILL".into()), ..Default::default() };
         assert_eq!(super::exit_fields(&e).0, Some(137));
         assert_eq!(super::exit_fields(&e).1.as_deref(), Some("SIGKILL"));

@@ -48,7 +48,7 @@ pub fn boot() -> ! {
         libc::signal(libc::SIGCHLD, libc::SIG_DFL);
     }
     let build = crate::BUILD.map(|b| format!(", build {b}")).unwrap_or_default();
-    log!("pid 1, protocol version {}{build}", sb_proto::proto::VERSION);
+    log!("pid 1, protocol version {}{build}", hostside_proto::proto::VERSION);
 
     // 1. What the agent needs to see.
     mkdir("/proc", 0o555);
@@ -618,7 +618,7 @@ mod tests {
     #[test]
     fn ensure_owned_dir_replaces_symlinks_and_files_and_fixes_mode() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let dir = std::env::temp_dir().join(format!("sb-agent-init-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("hostside-agent-init-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let uid = unsafe { libc::geteuid() };

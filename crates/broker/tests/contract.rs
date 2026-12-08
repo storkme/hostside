@@ -79,9 +79,9 @@ fn pin(v: &mut Value) {
 const SECRET_SENT: &str = "<a made-up value with a secret's shape: sent, not recorded>";
 
 /// The broker's built-in shapes, compiled once for every step.
-fn shapes() -> &'static sandbox_broker::rules::Secrets {
-    static S: std::sync::OnceLock<sandbox_broker::rules::Secrets> = std::sync::OnceLock::new();
-    S.get_or_init(|| sandbox_broker::rules::Secrets::new(&[]).unwrap())
+fn shapes() -> &'static hostsided::rules::Secrets {
+    static S: std::sync::OnceLock<hostsided::rules::Secrets> = std::sync::OnceLock::new();
+    S.get_or_init(|| hostsided::rules::Secrets::new(&[]).unwrap())
 }
 
 fn mask(v: &mut Value) {

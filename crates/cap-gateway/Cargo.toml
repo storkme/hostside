@@ -1,18 +1,18 @@
 [package]
-name = "sb-cap-gateway"
+name = "hostside-gateway"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "The capability gateway of sandbox-broker (`sb-cap`): the one process that stands behind every guest's capability front, judges each call against a menu and a grant, and forwards it to a tool (docs/cap.md)"
+description = "The capability gateway of hostsided (`hostside-gateway`): the one process that stands behind every guest's capability front, judges each call against a menu and a grant, and forwards it to a tool (docs/cap.md)"
 publish.workspace = true
 
 [lib]
-name = "sb_cap_gateway"
+name = "hostside_gateway"
 path = "src/lib.rs"
 
 [[bin]]
-name = "sb-cap"
+name = "hostside-gateway"
 path = "src/main.rs"
 
 [dependencies]
@@ -36,14 +36,14 @@ base64 = "0.22"
 zeroize = "1"
 rustls-pki-types = { version = "1", features = ["std"] }
 # The address rule every outbound connection is judged by, and nothing of the proxy (H-15).
-sb-addr = { path = "../addr" }
+hostside-addr = { path = "../addr" }
 
 [dev-dependencies]
 tempfile = "3"
 # The runner's own registration client, so the tests speak register.sock as the runner does.
 # The other direction never holds: the runner links nothing of this crate (H-8).
-sb-runner = { path = "../runner" }
+hostside-runner = { path = "../runner" }
 # The broker's own check of what a session's capability counters may hold, so a test can
 # show that everything the gateway counts is something the broker keeps.
-sandbox-broker = { path = "../broker" }
+hostsided = { path = "../broker" }
 rcgen = "0.13"

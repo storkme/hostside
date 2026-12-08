@@ -1,5 +1,5 @@
 //! The kinds that carry a credential, end to end (proposal 0005, `H-15`,
-//! `H-17`, `H-18`, `H-19`, `R-17` to `R-19`): a real `sb-cap` on sockets in
+//! `H-17`, `H-18`, `H-19`, `R-17` to `R-19`): a real `hostside-gateway` on sockets in
 //! a temporary directory, the runner's own registration client, a caller on
 //! `front.sock` speaking the bytes a capability front would, and behind the
 //! gateway a code host of the test's own (`common::hub`): a token mint, an
@@ -25,9 +25,9 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
-use sb_cap_gateway::config::Config;
-use sb_cap_gateway::{start, Running};
-use sb_runner::cap::{CapRegistry, Principal};
+use hostside_gateway::config::Config;
+use hostside_gateway::{start, Running};
+use hostside_runner::cap::{CapRegistry, Principal};
 
 mod common;
 use common::hub::{Hub, Mint, NOT_KNOWN_YET};
@@ -379,13 +379,13 @@ impl Rig {
         self.send("POST", &format!("{base}/git-receive-pack"), &[("Content-Type", PUSH_TYPE)], body).await
     }
 
-    fn gateway(&self) -> &sb_cap_gateway::serve::Gateway {
+    fn gateway(&self) -> &hostside_gateway::serve::Gateway {
         &self.running.as_ref().unwrap().gateway
     }
 
     /// The audit's rows, once `n` of them are written.
-    async fn audit(&self, n: usize) -> Vec<sb_cap_gateway::store::AuditRow> {
-        let all = || sb_cap_gateway::store::read(&self.cfg.db_path, &sb_cap_gateway::store::Query { limit: 1000, ..Default::default() }).unwrap_or_default();
+    async fn audit(&self, n: usize) -> Vec<hostside_gateway::store::AuditRow> {
+        let all = || hostside_gateway::store::read(&self.cfg.db_path, &hostside_gateway::store::Query { limit: 1000, ..Default::default() }).unwrap_or_default();
         until("the audit's rows are written", || all().len() >= n).await;
         self.gateway().store.flush().await;
         all()
@@ -644,7 +644,7 @@ async fn only_the_menus_headers_and_the_gateways_credential_reach_an_api() {
     // Every header the code host was sent: the two the menu lists, and the gateway's own.
     assert_eq!(seen.names(), ["accept", "authorization", "content-length", "content-type", "host", "user-agent"]);
     assert_eq!(seen.header("authorization"), Some(format!("Bearer {}", issued[0].token).as_str()));
-    assert_eq!(seen.header("user-agent"), Some("sb-cap"));
+    assert_eq!(seen.header("user-agent"), Some("hostside-gateway"));
     assert_eq!(seen.header("host"), Some(rig.hub.authority().as_str()));
     assert_eq!(seen.header("content-type"), Some("application/json"));
     assert_eq!(seen.header("accept"), Some("application/vnd.github+json"));
@@ -990,8 +990,8 @@ async fn a_new_token_the_code_host_does_not_know_yet_is_asked_with_again_and_is_
     // The calls made again are counted, and each is a line of the log: the status and
     // which repeat it was. No upstream, no capability, no repository, no path, no token.
     let metrics = rig.metrics();
-    assert!(metrics.contains(&format!("sb_cap_github_new_token_retries_total {again}\n")), "{metrics}");
-    assert!(metrics.contains(&format!("sb_cap_github_token_mints_total{{outcome=\"ok\"}} {}\n", rig.hub.mints().len())), "{metrics}");
+    assert!(metrics.contains(&format!("hostside_gateway_github_new_token_retries_total {again}\n")), "{metrics}");
+    assert!(metrics.contains(&format!("hostside_gateway_github_token_mints_total{{outcome=\"ok\"}} {}\n", rig.hub.mints().len())), "{metrics}");
     let log = logged();
     let lines: Vec<&str> = log.lines().filter(|l| l.contains("a token minted a moment ago was refused")).collect();
     let said = |status: u16, attempt: usize| lines.iter().filter(|l| l.contains("INFO") && l.ends_with(&format!("after a wait what=\"call\" status={status} attempt={attempt}"))).count();
@@ -1229,7 +1229,7 @@ async fn no_token_jwt_or_secret_reaches_a_caller_the_audit_the_metrics_or_the_lo
     assert!(!audit.contains("a-secret-word") && !audit.contains("the-guests-own") && !audit.contains("Basic") && !audit.contains("Bearer"), "{audit}");
     let metrics = rig.metrics();
     clean("the metrics", &metrics);
-    assert!(metrics.contains("sb_cap_github_token_mints_total{outcome=\"failed\"} 2"), "{metrics}");
+    assert!(metrics.contains("hostside_gateway_github_token_mints_total{outcome=\"failed\"} 2"), "{metrics}");
     for name in ["example-org", "leaky", "unminted", "nobody-org"] {
         assert!(!metrics.contains(name), "a repository's name is a label: {metrics}");
     }
@@ -1240,7 +1240,7 @@ async fn no_token_jwt_or_secret_reaches_a_caller_the_audit_the_metrics_or_the_lo
     for said in ["a token could not be minted", "an upstream could not be connected to", "set refused"] {
         assert!(log.contains(said), "the log was not captured, or no longer says {said:?}");
     }
-    let ours: Vec<&str> = log.lines().filter(|l| l.contains("sb_cap_gateway")).collect();
+    let ours: Vec<&str> = log.lines().filter(|l| l.contains("hostside_gateway")).collect();
     assert!(!ours.is_empty());
     for line in ours {
         for name in ["example-org", "other-org", "nobody-org", "leaky", "unminted", "a-secret-word", "the-guests-own", "/repos/", "/call/", "pulls", "://", rig.hub.authority().as_str()] {
@@ -1853,7 +1853,7 @@ async fn a_push_that_calls_an_existing_branch_new_is_refused_by_the_code_host_it
     assert_eq!(repo.at("refs/heads/bot/taken").await, Some(repo.head.clone()));
 }
 
-/// `git-remote-cap`, if it has been built beside this test (`cargo build -p sb-agent`).
+/// `git-remote-cap`, if it has been built beside this test (`cargo build -p hostside-agent`).
 fn helper() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let found = exe.parent()?.parent()?.join("git-remote-cap");
@@ -1875,7 +1875,7 @@ async fn the_real_git_pushes_through_the_helper_and_the_gateway() {
     let new = repo.commit("two").await;
     let path = format!("{}:{}", helper.parent().unwrap().display(), std::env::var("PATH").unwrap_or_default());
     let front = rig.front();
-    let env = [("PATH", path.as_str()), ("SB_CAP_SOCK", front.to_str().unwrap())];
+    let env = [("PATH", path.as_str()), ("HOSTSIDE_CAP_SOCK", front.to_str().unwrap())];
 
     let out = git_in(&repo.work, &["push", "cap::github/example-org/one", "HEAD:refs/heads/bot/from-git"], None, &env).await;
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));

@@ -316,7 +316,7 @@ fn bed(name: &str) -> Option<Bed> {
         return None;
     }
     static N: AtomicUsize = AtomicUsize::new(0);
-    let dir = std::env::temp_dir().join(format!("sb-grc-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    let dir = std::env::temp_dir().join(format!("hostside-grc-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     let gateway = Gateway::start(&dir);
@@ -362,7 +362,7 @@ impl Bed {
             .env_clear()
             .env("PATH", path)
             .env("HOME", &self.dir)
-            .env("SB_CAP_SOCK", &self.gateway.sock)
+            .env("HOSTSIDE_CAP_SOCK", &self.gateway.sock)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_TERMINAL_PROMPT", "0")

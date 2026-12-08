@@ -25,8 +25,8 @@ http-body-util = "0.1"
 hyper = "1"
 hyper-util = "0.1"
 libc = "0.2"
-sb-frame = { path = "crates/frame" }
-sb-proto = { path = "crates/proto" }
+hostside-frame = { path = "crates/frame" }
+hostside-proto = { path = "crates/proto" }
 serde = "1"
 serde_json = "1"
 tar = "0.4"

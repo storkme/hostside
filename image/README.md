@@ -2,7 +2,7 @@
 
 `image/out/sandbox-base.ext4` is the root disk of a sandbox guest: a sparse
 ext4 file, 4 GiB as the guest sees it, that Firecracker boots read-only. The
-guest agent, `sb-agent` from `crates/agent`, is PID 1; it mounts the
+guest agent, `hostside-agent` from `crates/agent`, is PID 1; it mounts the
 workspace disk over `/work` and puts an overlay over the root, so nothing is
 ever written to this file. `docs/engine.md` is the spec;
 `docs/proposals/0003-off-vercel-the-engine-and-the-guest-half.md` (sections 4
@@ -19,7 +19,7 @@ pinned in `Dockerfile` (the apt packages are the archive's of the day):
 | Rust | 1.100.1 (released 2026-11-27): rustc 1.100.1 (20ddd0171 2026-11-25), cargo 1.100.1 (3acc79c0c 2026-11-05), the minimal profile with the `rustfmt` and `clippy` components of the same toolchain (rustfmt 1.11.0-stable, clippy 0.1.100, both of rustc's commit: the two tools are in the image, and a project's dependencies, which `cargo clippy` has to build, still come from a registry, by the profile), by rustup 1.29.0; under `/usr/local/rustup` and `/usr/local/cargo`, world-readable, first on `PATH` |
 | Node | 24.22.3 with npm 11.19.1 and the tarball's own corepack, under `/usr/local/node`; `node`, `npm`, `npx` and `corepack` linked into `/usr/local/bin`; npm's prefix is `/usr/local`. corepack fetches the package manager a project names from the npm registry, so it needs a profile that reaches it. Node's headers, which `node-gyp` builds a native addon against, are the tarball's own (`/usr/local/node/include`), and `sandbox` and `root` each have node-gyp's directory for them ready, `~/.cache/node-gyp/24.22.3` (a link to the headers and node-gyp's `installVersion`), so npm's node-gyp and pnpm's build an addon with no flag and without fetching them from `nodejs.org` |
 | pnpm | 12.25.1, a native executable, preinstalled so it runs with no network: the registry's `pnpm` and `@pnpm/exe.linux-x64` tarballs, each checked against a SHA-256 in `Dockerfile`, under `/usr/local/lib/node_modules/pnpm`; `pnpm`, `pn`, `pnpx` and `pnx` linked into `/usr/local/bin`. It is the pnpm that runs whatever a project's `packageManager` names (`pmOnFail: ignore` in `~/.config/pnpm/config.yaml` of `sandbox` and of `root`): `docs/engine.md` says why, and the way back |
-| the agent and helpers | `sb-agent`, `git-remote-cap`, `sb-cap-relay` and `hostside-pty`, static (musl), stripped, under `/usr/local/bin/`, root's |
+| the agent and helpers | `hostside-agent`, `git-remote-cap`, `hostside-gateway-relay` and `hostside-pty`, static (musl), stripped, under `/usr/local/bin/`, root's |
 | the user | `sandbox`, uid and gid 1000, home `/home/sandbox`, bash, passwordless sudo |
 | `/etc/hosts` | `localhost`, and `sandbox` on `127.0.1.1`: the guest's hostname, which the agent sets at boot. Written by `build.sh`, not `Dockerfile` (docker mounts its own at run time) |
 
@@ -93,7 +93,7 @@ cmake). It is idempotent: a second run takes what cargo and docker cached
 network, one to two minutes: apt and rustup about half, docker's own export
 of the layers and the untar into ext4 the rest.
 
-The agent is stamped before it is built: `SB_AGENT_BUILD` is the source's
+The agent is stamped before it is built: `HOSTSIDE_AGENT_BUILD` is the source's
 short commit (`git rev-parse --short HEAD`) with `+dirty` unless the tree
 is exactly that commit (staged, unstaged and untracked files all count;
 ignored ones do not), unless the environment set it, and then it must be a

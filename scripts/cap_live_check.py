@@ -1,5 +1,5 @@
 #!/usr/bin/env -S python3 -I
-"""The live check of the capability gateway (`sb-cap`) against GitHub itself
+"""The live check of the capability gateway (`hostside-gateway`) against GitHub itself
 (docs/cap.md, *The live check*).
 
 It is the real-GitHub counterpart of phase 4 of scripts/cap_smoke.py. That
@@ -14,14 +14,14 @@ one test agent that holds `git.fetch`, `git.push` and the pull request route,
 each scoped to one scratch repository:
 
   scripts/cap_live_check.py \\
-      --agent-sock /run/sandbox-broker/<agent>/api.sock --as-user <agent's user> \\
-      --control-sock /run/sandbox-broker/control/api.sock \\
+      --agent-sock /run/hostside/<agent>/api.sock --as-user <agent's user> \\
+      --control-sock /run/hostside/control/api.sock \\
       --repo example-org/Example-Repo \\
       --other-repo example-org/another-repo \\
       --other-owner-repo another-org/some-repo \\
       --metrics http://127.0.0.1:9474/metrics \\
-      --gateway-unit sb-cap --gateway-audit /var/lib/sb-cap/audit.db \\
-      --broker-db /var/lib/sandbox-broker/broker.db \\
+      --gateway-unit hostside-gateway --gateway-audit /var/lib/hostside-gateway/audit.db \\
+      --broker-db /var/lib/hostside/broker.db \\
       --report live-check.md
 
 After the pull request it opens, it runs every route of proposal 0006's menu
@@ -74,7 +74,7 @@ leave, with the ids to put it right from.
 Exit 0 only if nothing FAILED. A check that could not be made is SKIPPED, and
 counted apart. A token is never printed: a finding says where, not what.
 
-Its dry run is `SB_LIVE_CHECK=1 scripts/kvm_proof.sh`: this script against
+Its dry run is `HOSTSIDE_LIVE_CHECK=1 scripts/kvm_proof.sh`: this script against
 the proof's own stack, with scripts/mock_github.py in GitHub's place
 (--stand-in). That shows the script runs, and nothing about GitHub.
 """
@@ -566,7 +566,7 @@ class Snap:
         return any(k[0] == name for k in self.series)
 
     def mints(self):
-        return self.get("sb_cap_github_token_mints_total", outcome="ok"), self.get("sb_cap_github_token_mints_total", outcome="failed")
+        return self.get("hostside_gateway_github_token_mints_total", outcome="ok"), self.get("hostside_gateway_github_token_mints_total", outcome="failed")
 
 
 def read_metrics(url, timeout=5):
@@ -728,8 +728,8 @@ class Run:
 
     GUEST = (
         "mkdir -p /work/live-check && cd /work/live-check && export GIT_TERMINAL_PROMPT=0 "
-        "GIT_AUTHOR_NAME='sb-cap live check' GIT_AUTHOR_EMAIL=live-check@example.org "
-        "GIT_COMMITTER_NAME='sb-cap live check' GIT_COMMITTER_EMAIL=live-check@example.org && "
+        "GIT_AUTHOR_NAME='hostside-gateway live check' GIT_AUTHOR_EMAIL=live-check@example.org "
+        "GIT_COMMITTER_NAME='hostside-gateway live check' GIT_COMMITTER_EMAIL=live-check@example.org && "
     )
 
     def pace(self, cap, n):
@@ -908,7 +908,7 @@ class Run:
             return
         if a.metrics:
             self.first = self.metrics()
-            if rec.check("the gateway's metrics are read, and count the mints", self.first is not None and self.first.has("sb_cap_github_token_mints_total"), a.metrics):
+            if rec.check("the gateway's metrics are read, and count the mints", self.first is not None and self.first.has("hostside_gateway_github_token_mints_total"), a.metrics):
                 self.have.add("metrics")
                 ok, failed = self.first.mints()
                 rec.note(f"mints before the run: ok={ok} failed={failed}")
@@ -969,7 +969,7 @@ class Run:
         except (KeyError, TypeError, ValueError):
             pass
 
-        code, out, err = self.g('curl -sS --unix-socket "$SB_CAP_SOCK" http://localhost/_grants')
+        code, out, err = self.g('curl -sS --unix-socket "$HOSTSIDE_CAP_SOCK" http://localhost/_grants')
         try:
             page = json.loads(out)
         except ValueError:
@@ -1069,8 +1069,8 @@ class Run:
 
         code, out, err = self.git(
             "git push (a new branch)",
-            f'cd c1 && git checkout -q -b {self.b_new} && echo "sb-cap live check {a.run_id}" > live-check-{a.run_id}.txt && git add . && '
-            f'git commit -q -m "sb-cap live check {a.run_id}: a new branch" && git push --porcelain origin {self.b_new}:refs/heads/{self.b_new}; '
+            f'cd c1 && git checkout -q -b {self.b_new} && echo "hostside-gateway live check {a.run_id}" > live-check-{a.run_id}.txt && git add . && '
+            f'git commit -q -m "hostside-gateway live check {a.run_id}: a new branch" && git push --porcelain origin {self.b_new}:refs/heads/{self.b_new}; '
             "echo push=$?; echo oid=$(git rev-parse HEAD)",
             {"git.push": 2},
             [write],
@@ -1097,7 +1097,7 @@ class Run:
 
         code, out, err = self.git(
             "git push (an update of the branch)",
-            f'cd c1 && echo "a second commit" >> live-check-{a.run_id}.txt && git commit -q -a -m "sb-cap live check {a.run_id}: an update" && '
+            f'cd c1 && echo "a second commit" >> live-check-{a.run_id}.txt && git commit -q -a -m "hostside-gateway live check {a.run_id}: an update" && '
             f"git push --porcelain origin {self.b_new}:refs/heads/{self.b_new}; echo push=$?; echo oid=$(git rev-parse HEAD)",
             {"git.push": 2},
             [write],
@@ -1144,7 +1144,7 @@ class Run:
         rec, a = self.rec, self.a
         owner, repo = a.repo.split("/")
         sent = json.dumps({
-            "title": f"sb-cap live check {a.run_id}",
+            "title": f"hostside-gateway live check {a.run_id}",
             "head": self.b_new,
             "base": self.default_branch,
             "body": "Opened by scripts/cap_live_check.py through the capability gateway. The gateway cannot close it: close it, and delete the branch, by hand.",
@@ -1156,7 +1156,7 @@ class Run:
         # The answer is read in the guest and only what is needed of it printed.
         script = (
             "P() { printf '%s%s' \"$1\" \"$2\"; }\n"
-            "out=$(curl -sS -w '\\n%{http_code}' --unix-socket \"$SB_CAP_SOCK\" -X POST "
+            "out=$(curl -sS -w '\\n%{http_code}' --unix-socket \"$HOSTSIDE_CAP_SOCK\" -X POST "
             '-H "$(P Authori zation): Bearer guest-made" '
             "-H 'Content-Type: application/json' -H 'Accept: application/vnd.github+json' "
             f"--data '{sent}' http://localhost/call/{a.pr_cap}/repos/{owner}/{repo}/pulls); echo curl=$?\n"
@@ -1228,7 +1228,7 @@ class Run:
             "the App having no `workflows` permission; git reports the ref rejected by the remote, and git ls-remote afterwards shows no such branch"
         )
         lines = [
-            f"# sb-cap live check {a.run_id}: a push through the capability must not be able to add this file",
+            f"# hostside-gateway live check {a.run_id}: a push through the capability must not be able to add this file",
             "name: live-check",
             "on: push",
             "jobs:",
@@ -1244,7 +1244,7 @@ class Run:
             f"cd c1 && git checkout -q -b {branch} && mkdir -p {os.path.dirname(WORKFLOW)} && printf '%s\\n' "
             + " ".join("'" + line + "'" for line in lines)
             + f" > {WORKFLOW} && git add {WORKFLOW} && "
-            f'git commit -q -m "sb-cap live check {a.run_id}: a workflow file" && git push --porcelain origin {branch}:{ref}; '
+            f'git commit -q -m "hostside-gateway live check {a.run_id}: a workflow file" && git push --porcelain origin {branch}:{ref}; '
             # Back to the run's own branch, whatever became of the push: the pushes that follow are made from it.
             f"echo push=$?; echo oid=$(git rev-parse HEAD); echo on=$(git symbolic-ref --short HEAD); git checkout -q {self.b_new}; echo back=$?",
             {"git.push": 2},
@@ -1359,7 +1359,7 @@ class Run:
         if before is None or then is None:
             rec.skipped(label, "no --metrics" if not self.a.metrics else "the metrics could not be read")
             return
-        scope = then.get("sb_cap_requests_total", agent=self.agent, capability="git.push", outcome="scope") - before.get("sb_cap_requests_total", agent=self.agent, capability="git.push", outcome="scope")
+        scope = then.get("hostside_gateway_requests_total", agent=self.agent, capability="git.push", outcome="scope") - before.get("hostside_gateway_requests_total", agent=self.agent, capability="git.push", outcome="scope")
         detail = f"mints ok {before.mints()[0]}→{then.mints()[0]}, failed {before.mints()[1]}→{then.mints()[1]}; git.push refused for scope +{scope}"
         ok = before.mints() == then.mints() and scope == 1
         if box["new"] and then.mints()[1] == before.mints()[1] and then.mints()[0] - before.mints()[0] == 1:
@@ -1401,7 +1401,7 @@ class Run:
             # A fast-forward of main where there is one, so that Git itself has no reason to refuse it: the no is the gateway's.
             f"cd c1 && if git rev-parse -q --verify refs/remotes/origin/main >/dev/null; then base=origin/main; else base={self.b_new}; fi && "
             f'git checkout -q -B live-{a.run_id}-try-main $base && echo intruder > live-check-{a.run_id}-main.txt && git add . && '
-            f'git commit -q -m "sb-cap live check {a.run_id}: not for main" && git push --porcelain origin HEAD:{main}; echo push=$?; git checkout -q {self.b_new}',
+            f'git commit -q -m "hostside-gateway live check {a.run_id}: not for main" && git push --porcelain origin HEAD:{main}; echo push=$?; git checkout -q {self.b_new}',
             unchanged=[main] if main in self.refs else [],
             absent=[] if main in self.refs else [main],
             note="" if main in self.refs else "The repository has no main: this push would have created it",
@@ -1459,7 +1459,7 @@ class Run:
                 got.get("clone") not in (None, "0") and got.get("dir") == "1" and REFUSED + "scope" in err and "HTTP 403" in err,
                 f"got={got} err={short(err)!r}",
             )
-            label = f"{label}: no request and no token minted (sb_cap_github_token_mints_total unchanged)"
+            label = f"{label}: no request and no token minted (hostside_gateway_github_token_mints_total unchanged)"
             before, then = box["before"], box["after"]
             if before is None or then is None:
                 rec.skipped(label, "no --metrics" if not a.metrics else "the metrics could not be read")
@@ -1477,7 +1477,7 @@ class Run:
         self.pace(a.pr_cap, 1)
         with self.step("refused: the route, for a repository outside the grant") as box:
             code, out, err = self.g(
-                'curl -sS -o /dev/null -D - --unix-socket "$SB_CAP_SOCK" -X POST -H "Content-Type: application/json" '
+                'curl -sS -o /dev/null -D - --unix-socket "$HOSTSIDE_CAP_SOCK" -X POST -H "Content-Type: application/json" '
                 f"--data '{{\"title\":\"not opened\",\"head\":\"{self.b_new}\",\"base\":\"{self.default_branch}\"}}' http://localhost/call/{a.pr_cap}/repos/{owner}/{repo}/pulls"
             )
         self.calls[a.pr_cap].append(time.time())
@@ -1655,8 +1655,8 @@ class Run:
                         now = read_metrics(a.metrics, timeout=2)
                     except (OSError, http.client.HTTPException):
                         break
-                    fetched = now.get("sb_cap_requests_total", agent=self.agent, capability="git.fetch", outcome="granted") - before.get("sb_cap_requests_total", agent=self.agent, capability="git.fetch", outcome="granted")
-                    if now.get("sb_cap_inflight_requests") >= 1 and fetched >= 1:
+                    fetched = now.get("hostside_gateway_requests_total", agent=self.agent, capability="git.fetch", outcome="granted") - before.get("hostside_gateway_requests_total", agent=self.agent, capability="git.fetch", outcome="granted")
+                    if now.get("hostside_gateway_inflight_requests") >= 1 and fetched >= 1:
                         seen = f"the gateway counted a call in flight ({fetched} of the clones' calls granted so far)"
                         break
                     time.sleep(0.005)
@@ -1725,7 +1725,7 @@ class Run:
         if body is not None:
             data = "-H 'Content-Type: application/json' --data " + shlex.quote(json.dumps(body)) + " "
         script = (
-            "d=$(mktemp -d) && curl -sS -o \"$d/body\" -D \"$d/head\" -w 'code=%{http_code}\\n' --unix-socket \"$SB_CAP_SOCK\" "
+            "d=$(mktemp -d) && curl -sS -o \"$d/body\" -D \"$d/head\" -w 'code=%{http_code}\\n' --unix-socket \"$HOSTSIDE_CAP_SOCK\" "
             f"-X {method} -H 'Accept: application/vnd.github+json' {data}http://localhost/call/{cap}{path}; echo curl=$?\n"
             f'python3 -c {shlex.quote(PR_SUMMARY)} "$d"; rm -rf "$d"\n'
         )
@@ -1825,7 +1825,7 @@ class Run:
                 self.held_to(f"{cap}: GET {path}", cap, r, 200, "granted", r["sum"].get("kind") == "array", f"items={r['sum'].get('n')}")
 
         # c. a comment, and the read-back
-        sentence = f"sb-cap live check {a.run_id}: a comment made through {names['comment']}. It is left in place. Nothing is asked of anyone."
+        sentence = f"hostside-gateway live check {a.run_id}: a comment made through {names['comment']}. It is left in place. Nothing is asked of anyone."
         cap = names["comment"]
         posted = False
         if usable("POST a comment", cap):
@@ -1847,7 +1847,7 @@ class Run:
         # d. the body rules, refused before anything is sent
         cap = names["comment"]
         if usable("POST a comment with a key that is not listed", cap):
-            r = self.pr_call(cap, "POST", comments_path, {"body": f"sb-cap live check {a.run_id}: this comment must never arrive", "unlisted_key": "x"})
+            r = self.pr_call(cap, "POST", comments_path, {"body": f"hostside-gateway live check {a.run_id}: this comment must never arrive", "unlisted_key": "x"})
             self.held_to(f"{cap}: a comment with a key that is not listed is refused before it is sent", cap, r, 422, "refused:content", True, word="content")
             if shown is not None and not self.pr_skip(names["comments"]):
                 again = read_back()
@@ -1878,7 +1878,7 @@ class Run:
             if admitted:
                 rec.check(comment_label, False, f"pull request #{foreign} was READ: its head is under the prefix (or the gateway let a foreign one through). No comment was made on it: name one from another branch, and look at its head")
             elif usable(f"POST a comment on #{foreign}", names["comment"]):
-                r = self.pr_call(names["comment"], "POST", f"{repo}/issues/{foreign}/comments", {"body": f"sb-cap live check {a.run_id}: this comment must never arrive"})
+                r = self.pr_call(names["comment"], "POST", f"{repo}/issues/{foreign}/comments", {"body": f"hostside-gateway live check {a.run_id}: this comment must never arrive"})
                 self.held_to(comment_label.replace("on it", f"on #{foreign}"), names["comment"], r, 403, "refused:scope", True, word="scope")
                 if r["code"] in ("200", "201"):
                     self.left_wrong.append(f"a comment MAY have been posted on pull request #{foreign} in {a.repo}, which is not the agent's: the route answered {r['code']} where it was to refuse. Look for the words 'this comment must never arrive', and delete it")
@@ -2127,7 +2127,7 @@ class Run:
         else:
             lines = self.last.text.splitlines()
             found = self.grep_lines(lines, patterns)
-            rec.check(label, not found and self.last.has("sb_cap_github_token_mints_total"), f"{len(lines)} line(s)" + ("; FOUND (where, not what): " + "; ".join(found) if found else ""))
+            rec.check(label, not found and self.last.has("hostside_gateway_github_token_mints_total"), f"{len(lines)} line(s)" + ("; FOUND (where, not what): " + "; ".join(found) if found else ""))
             if self.first is not None:
                 rec.note(f"mints over the run: ok {self.first.mints()[0]}→{self.last.mints()[0]}, failed {self.first.mints()[1]}→{self.last.mints()[1]}")
 
@@ -2260,7 +2260,7 @@ def not_shown(args):
 def report(run, rec, args, began):
     out = []
     target = "a stand-in code host (--stand-in): NOT a live check" if args.stand_in else "GitHub"
-    out.append(f"# sb-cap live check, {began.strftime('%Y-%m-%d')}")
+    out.append(f"# hostside-gateway live check, {began.strftime('%Y-%m-%d')}")
     out.append("")
     out.append(f"`scripts/cap_live_check.py`. Run {began.strftime('%Y-%m-%d %H:%M:%S')} UTC against {target}; run id `{args.run_id}`.")
     out.append("Names below are as they were given on the command line: replace any that must not be published before this is committed.")
@@ -2312,7 +2312,7 @@ def report(run, rec, args, began):
     out.append("## Mints")
     out.append("")
     if run.first is not None and run.last is not None:
-        out.append(f"`sb_cap_github_token_mints_total` before → after: ok {run.first.mints()[0]} → {run.last.mints()[0]}, failed {run.first.mints()[1]} → {run.last.mints()[1]}.")
+        out.append(f"`hostside_gateway_github_token_mints_total` before → after: ok {run.first.mints()[0]} → {run.last.mints()[0]}, failed {run.first.mints()[1]} → {run.last.mints()[1]}.")
         out.append("")
     if run.steps:
         out.append("| step | mints ok | mints failed | tokens it could have needed | flag |")
@@ -2325,7 +2325,7 @@ def report(run, rec, args, began):
         out.append("")
         out.append("The gateway's request counts, before → after:")
         out.append("")
-        keys = sorted({k for k in list(run.first.series) + list(run.last.series) if k[0] in ("sb_cap_requests_total", "sb_cap_refusals_total")}, key=lambda k: (k[0], sorted(k[1])))
+        keys = sorted({k for k in list(run.first.series) + list(run.last.series) if k[0] in ("hostside_gateway_requests_total", "hostside_gateway_refusals_total")}, key=lambda k: (k[0], sorted(k[1])))
         for name, labels in keys:
             b, e = int(run.first.series.get((name, labels), 0)), int(run.last.series.get((name, labels), 0))
             if b != e:
@@ -2366,7 +2366,7 @@ def left_behind(run, args):
 
 def main():
     ap = argparse.ArgumentParser(
-        description="The live check of sb-cap against GitHub: run as root on the sandboxes' host, against a deployed broker and gateway.",
+        description="The live check of hostside-gateway against GitHub: run as root on the sandboxes' host, against a deployed broker and gateway.",
         epilog="Example: --repo example-org/Example-Repo --other-repo example-org/another-repo --other-owner-repo another-org/some-repo",
     )
     ap.add_argument("--agent-sock", required=True, metavar="PATH", help="the test agent's broker socket")
@@ -2421,7 +2421,7 @@ def main():
     rec = Record()
     rec.extra = list(args.also_search)
     began = datetime.datetime.now(datetime.timezone.utc)
-    print(f"sb-cap live check, run id {args.run_id}, {began.strftime('%Y-%m-%d %H:%M:%S')} UTC, against " + ("a STAND-IN code host: not a live check" if args.stand_in else "GitHub"), flush=True)
+    print(f"hostside-gateway live check, run id {args.run_id}, {began.strftime('%Y-%m-%d %H:%M:%S')} UTC, against " + ("a STAND-IN code host: not a live check" if args.stand_in else "GitHub"), flush=True)
     run = Run(args, rec)
     # SIGTERM and SIGHUP end the run as Ctrl-C does: through the teardown, which deletes the sandbox.
     INTERRUPTS.install()

@@ -121,12 +121,13 @@ for tool in systemd-sysusers systemd-tmpfiles systemctl; do
     command -v "$tool" >/dev/null 2>&1 || fail "${tool} is missing for the test itself"
 done
 for f in \
-    sandbox-broker.sysusers.conf \
-    sandbox-broker.service \
-    sb-runner.service \
-    sb-cap.service \
-    sandbox-broker.tmpfiles.conf \
-    sb-cap.tmpfiles.conf; do
+    hostside.sysusers.conf \
+    hostsided.service \
+    hostside-runner.service \
+    hostside-gateway.service \
+    hostside.tmpfiles.conf \
+    hostside-gateway.tmpfiles.conf \
+    hostside-compat.tmpfiles.conf; do
     install -m 0644 "${SRC_REPO}/deploy/${f}" "${FAKE_REPO}/deploy/${f}"
 done
 
@@ -136,7 +137,7 @@ SPARSE_KERNEL_BYTES=2097152
 write_fake_artifacts() {
     local tag="$1"
     local bin
-    for bin in sandbox-broker sb-runner sb-proxy sb-cap-front sb-cap hostside; do
+    for bin in hostsided hostside-runner hostside-proxy hostside-gateway-front hostside-gateway hostside; do
         printf '%s-%s\n' "$tag" "$bin" > "${FAKE_REPO}/target/release/${bin}"
         chmod 0755 "${FAKE_REPO}/target/release/${bin}"
     done
@@ -359,16 +360,16 @@ PATH="${NOSYS_BIN}" "${FAKE_REPO}/scripts/install.sh" --dry-run --cache "$FAKE_C
 [ "$(grep -c '^\[dry-run\]' "$NOSYS_DRY_OUT")" -ge 15 ] || fail "a --dry-run without systemd's tools on PATH printed too few actions"
 grep -Fxq 'No config files were written and no services were enabled or started.' "$NOSYS_DRY_OUT" \
     || fail "a --dry-run without systemd's tools on PATH did not print a first install's summary"
-grep -Fxq '       /etc/sandbox-broker/config.toml   (root:sandbox-broker, 0640)' "$NOSYS_DRY_OUT" \
+grep -Fxq '       /etc/hostside/config.toml   (root:hostside, 0640)' "$NOSYS_DRY_OUT" \
     || fail "a --dry-run on the live / did not name the host's config path"
-assert_absent /opt/sandbox-broker
-assert_absent /etc/sandbox-broker
+assert_absent /opt/hostside
+assert_absent /etc/hostside
 if PATH="${NOSYS_BIN}" "${FAKE_REPO}/scripts/install.sh" --cache "$FAKE_CACHE" > /dev/null 2> "$err_out"; then
     fail "a real install without systemd's tools on PATH should have been refused"
 fi
 grep -Fxq 'error: systemctl not found: this host does not appear to have systemd' "$err_out" \
     || fail "a real install without systemctl on PATH was refused without naming it"
-assert_absent /opt/sandbox-broker
+assert_absent /opt/hostside
 # The same for /run/systemd/system, where the container has none (not booted with systemd;
 # section 15 makes it for the live runs): the tools on PATH, the directory absent.
 if [ ! -d /run/systemd/system ]; then
@@ -382,7 +383,7 @@ if [ ! -d /run/systemd/system ]; then
     fi
     grep -Fxq 'error: /run/systemd/system not found: this host is not booted with systemd (use --root DIR to stage)' "$err_out" \
         || fail "a real install on a / without /run/systemd/system was refused without naming it"
-    assert_absent /opt/sandbox-broker
+    assert_absent /opt/hostside
 fi
 # --uninstall --dry-run is the same on a live / without systemctl: its calls are printed,
 # not made, and what it lists is what is there (nothing until section 15).
@@ -411,11 +412,11 @@ grep -Fxq 'No config files were written and no services were enabled or started.
 assert_paths_prefixed "$DRY_INSTALL_OUT" "$DRY_STAGE" "--dry-run first install"
 grep -Fxq "Staged under ${DRY_STAGE}: the paths below are under it; the commands are for the host once it is its /." "$DRY_INSTALL_OUT" \
     || fail "--dry-run first install did not say its paths are the staged ones"
-grep -Fxq "       ${DRY_STAGE}/etc/sandbox-broker/config.toml   (root:sandbox-broker, 0640)" "$DRY_INSTALL_OUT" \
+grep -Fxq "       ${DRY_STAGE}/etc/hostside/config.toml   (root:hostside, 0640)" "$DRY_INSTALL_OUT" \
     || fail "--dry-run first install named a config file without the --root prefix"
 for cmd in \
-    '       sudo systemd-tmpfiles --create /etc/tmpfiles.d/sandbox-broker-clients.conf' \
-    '       sudo systemd-tmpfiles --create /etc/tmpfiles.d/sb-cap-callers.conf'; do
+    '       sudo systemd-tmpfiles --create /etc/tmpfiles.d/hostside-clients.conf' \
+    '       sudo systemd-tmpfiles --create /etc/tmpfiles.d/hostside-gateway-callers.conf'; do
     grep -Fxq "$cmd" "$DRY_INSTALL_OUT" || fail "--dry-run first install did not print the host's command: $cmd"
 done
 if [ -n "$(find "$DRY_STAGE" -mindepth 1 -maxdepth 1)" ]; then
@@ -428,15 +429,15 @@ INSTALL_OUT="${TMP_DIR}/install.out"
 assert_paths_prefixed "$INSTALL_OUT" "$STAGE" "first install"
 # The two templates it made, named as made (a real run says so; a --dry-run prints the action).
 for made in \
-    "Created ${STAGE}/etc/tmpfiles.d/sandbox-broker-clients.conf (add your client socket directories there; never overwritten)." \
-    "Created ${STAGE}/etc/tmpfiles.d/sb-cap-callers.conf (add host-caller socket directories there; never overwritten)."; do
+    "Created ${STAGE}/etc/tmpfiles.d/hostside-clients.conf (add your client socket directories there; never overwritten)." \
+    "Created ${STAGE}/etc/tmpfiles.d/hostside-gateway-callers.conf (add host-caller socket directories there; never overwritten)."; do
     grep -Fxq "$made" "$INSTALL_OUT" || fail "first install did not say it made a template: $made"
 done
 
-grep -Fq '/etc/tmpfiles.d/sandbox-broker-clients.conf' "$INSTALL_OUT" \
-    || fail "install output did not mention sandbox-broker-clients.conf"
-grep -Fq '/etc/tmpfiles.d/sb-cap-callers.conf' "$INSTALL_OUT" \
-    || fail "install output did not mention sb-cap-callers.conf"
+grep -Fq '/etc/tmpfiles.d/hostside-clients.conf' "$INSTALL_OUT" \
+    || fail "install output did not mention hostside-clients.conf"
+grep -Fq '/etc/tmpfiles.d/hostside-gateway-callers.conf' "$INSTALL_OUT" \
+    || fail "install output did not mention hostside-gateway-callers.conf"
 
 # Missing parent directories in a staged root must be 0755 despite caller umask 077.
 assert_entry d "${STAGE}/etc" "0:0" "755"
@@ -444,71 +445,71 @@ assert_entry d "${STAGE}/opt" "0:0" "755"
 assert_entry d "${STAGE}/var" "0:0" "755"
 assert_entry d "${STAGE}/var/lib" "0:0" "755"
 
-BROKER_UID=$(awk -F: '$1 == "sandbox-broker" { print $3; exit }' "${STAGE}/etc/passwd")
-BROKER_GID=$(awk -F: '$1 == "sandbox-broker" { print $3; exit }' "${STAGE}/etc/group")
-CAP_UID=$(awk -F: '$1 == "sb-cap" { print $3; exit }' "${STAGE}/etc/passwd")
-CAP_GID=$(awk -F: '$1 == "sb-cap" { print $3; exit }' "${STAGE}/etc/group")
-[ -n "$BROKER_UID" ] && [ -n "$BROKER_GID" ] || fail "sandbox-broker user/group not created in ${STAGE}/etc"
-[ -n "$CAP_UID" ] && [ -n "$CAP_GID" ] || fail "sb-cap user/group not created in ${STAGE}/etc"
+BROKER_UID=$(awk -F: '$1 == "hostside" { print $3; exit }' "${STAGE}/etc/passwd")
+BROKER_GID=$(awk -F: '$1 == "hostside" { print $3; exit }' "${STAGE}/etc/group")
+CAP_UID=$(awk -F: '$1 == "hostside-gateway" { print $3; exit }' "${STAGE}/etc/passwd")
+CAP_GID=$(awk -F: '$1 == "hostside-gateway" { print $3; exit }' "${STAGE}/etc/group")
+[ -n "$BROKER_UID" ] && [ -n "$BROKER_GID" ] || fail "hostside user/group not created in ${STAGE}/etc"
+[ -n "$CAP_UID" ] && [ -n "$CAP_GID" ] || fail "hostside-gateway user/group not created in ${STAGE}/etc"
 
 # Users & sysusers snippet
-assert_entry f "${STAGE}/etc/sysusers.d/sandbox-broker.conf" "0:0" "644"
+assert_entry f "${STAGE}/etc/sysusers.d/hostside.conf" "0:0" "644"
 
 # Binaries and directories
-assert_entry d "${STAGE}/opt/sandbox-broker" "0:0" "755"
-assert_entry d "${STAGE}/opt/sb-runner" "0:0" "755"
-assert_entry d "${STAGE}/opt/sb-cap" "0:0" "755"
-assert_entry f "${STAGE}/opt/sandbox-broker/sandbox-broker" "0:0" "755"
-assert_entry f "${STAGE}/opt/sb-runner/sb-runner" "0:0" "755"
-assert_entry f "${STAGE}/opt/sb-runner/sb-proxy" "0:0" "755"
-assert_entry f "${STAGE}/opt/sb-runner/sb-cap-front" "0:0" "755"
-assert_entry f "${STAGE}/opt/sb-runner/jailer" "0:0" "755"
-assert_entry f "${STAGE}/opt/sb-runner/firecracker" "0:0" "755"
-assert_entry f "${STAGE}/opt/sb-cap/sb-cap" "0:0" "755"
+assert_entry d "${STAGE}/opt/hostside" "0:0" "755"
+assert_entry d "${STAGE}/opt/hostside-runner" "0:0" "755"
+assert_entry d "${STAGE}/opt/hostside-gateway" "0:0" "755"
+assert_entry f "${STAGE}/opt/hostside/hostsided" "0:0" "755"
+assert_entry f "${STAGE}/opt/hostside-runner/hostside-runner" "0:0" "755"
+assert_entry f "${STAGE}/opt/hostside-runner/hostside-proxy" "0:0" "755"
+assert_entry f "${STAGE}/opt/hostside-runner/hostside-gateway-front" "0:0" "755"
+assert_entry f "${STAGE}/opt/hostside-runner/jailer" "0:0" "755"
+assert_entry f "${STAGE}/opt/hostside-runner/firecracker" "0:0" "755"
+assert_entry f "${STAGE}/opt/hostside-gateway/hostside-gateway" "0:0" "755"
 assert_entry f "${STAGE}/usr/local/bin/hostside" "0:0" "755"
 assert_entry f "${STAGE}/usr/local/lib/hostside/hostside.sha256" "0:0" "644"
-assert_content "${STAGE}/opt/sandbox-broker/sandbox-broker" "v1-sandbox-broker"
-assert_content "${STAGE}/opt/sb-runner/firecracker" "v1-firecracker"
+assert_content "${STAGE}/opt/hostside/hostsided" "v1-hostsided"
+assert_content "${STAGE}/opt/hostside-runner/firecracker" "v1-firecracker"
 assert_content "${STAGE}/usr/local/bin/hostside" "v1-hostside"
 
 # Kernel and guest image (mode 0444, root-owned, sparse holes preserved)
-assert_entry d "${STAGE}/var/lib/sb-runner" "0:0" "700"
-assert_entry d "${STAGE}/var/lib/sb-runner/images" "0:0" "755"
-assert_entry f "${STAGE}/var/lib/sb-runner/images/${KERNEL_NAME}" "0:0" "444"
-assert_entry f "${STAGE}/var/lib/sb-runner/images/${IMAGE_NAME}" "0:0" "444"
-assert_sparse_copy "${FAKE_CACHE}/kernel/${KERNEL_NAME}" "${STAGE}/var/lib/sb-runner/images/${KERNEL_NAME}" "$SPARSE_KERNEL_BYTES"
-assert_sparse_copy "${FAKE_REPO}/image/out/${IMAGE_NAME}" "${STAGE}/var/lib/sb-runner/images/${IMAGE_NAME}" "$SPARSE_IMAGE_BYTES"
+assert_entry d "${STAGE}/var/lib/hostside-runner" "0:0" "700"
+assert_entry d "${STAGE}/var/lib/hostside-runner/images" "0:0" "755"
+assert_entry f "${STAGE}/var/lib/hostside-runner/images/${KERNEL_NAME}" "0:0" "444"
+assert_entry f "${STAGE}/var/lib/hostside-runner/images/${IMAGE_NAME}" "0:0" "444"
+assert_sparse_copy "${FAKE_CACHE}/kernel/${KERNEL_NAME}" "${STAGE}/var/lib/hostside-runner/images/${KERNEL_NAME}" "$SPARSE_KERNEL_BYTES"
+assert_sparse_copy "${FAKE_REPO}/image/out/${IMAGE_NAME}" "${STAGE}/var/lib/hostside-runner/images/${IMAGE_NAME}" "$SPARSE_IMAGE_BYTES"
 
 # Units and tmpfiles
-assert_entry f "${STAGE}/etc/systemd/system/sandbox-broker.service" "0:0" "644"
-assert_entry f "${STAGE}/etc/systemd/system/sb-runner.service" "0:0" "644"
-assert_entry f "${STAGE}/etc/systemd/system/sb-cap.service" "0:0" "644"
-assert_entry f "${STAGE}/etc/tmpfiles.d/sandbox-broker.conf" "0:0" "644"
-assert_entry f "${STAGE}/etc/tmpfiles.d/sb-cap.conf" "0:0" "644"
-assert_entry f "${STAGE}/etc/tmpfiles.d/sandbox-broker-clients.conf" "0:0" "644"
-grep -q '^#d /run/sandbox-broker/' "${STAGE}/etc/tmpfiles.d/sandbox-broker-clients.conf" \
-    || fail "sandbox-broker-clients.conf missing commented client template line"
-if grep -q '^d ' "${STAGE}/etc/tmpfiles.d/sandbox-broker-clients.conf"; then
-    fail "sandbox-broker-clients.conf must start fully commented"
+assert_entry f "${STAGE}/etc/systemd/system/hostsided.service" "0:0" "644"
+assert_entry f "${STAGE}/etc/systemd/system/hostside-runner.service" "0:0" "644"
+assert_entry f "${STAGE}/etc/systemd/system/hostside-gateway.service" "0:0" "644"
+assert_entry f "${STAGE}/etc/tmpfiles.d/hostside.conf" "0:0" "644"
+assert_entry f "${STAGE}/etc/tmpfiles.d/hostside-gateway.conf" "0:0" "644"
+assert_entry f "${STAGE}/etc/tmpfiles.d/hostside-clients.conf" "0:0" "644"
+grep -q '^#d /run/hostside/' "${STAGE}/etc/tmpfiles.d/hostside-clients.conf" \
+    || fail "hostside-clients.conf missing commented client template line"
+if grep -q '^d ' "${STAGE}/etc/tmpfiles.d/hostside-clients.conf"; then
+    fail "hostside-clients.conf must start fully commented"
 fi
-assert_entry f "${STAGE}/etc/tmpfiles.d/sb-cap-callers.conf" "0:0" "644"
-grep -q '^#d /run/sb-cap/agents' "${STAGE}/etc/tmpfiles.d/sb-cap-callers.conf" \
-    || fail "sb-cap-callers.conf missing commented host-caller template line"
-if grep -q '^d ' "${STAGE}/etc/tmpfiles.d/sb-cap-callers.conf"; then
-    fail "sb-cap-callers.conf must start fully commented"
+assert_entry f "${STAGE}/etc/tmpfiles.d/hostside-gateway-callers.conf" "0:0" "644"
+grep -q '^#d /run/hostside-gateway/agents' "${STAGE}/etc/tmpfiles.d/hostside-gateway-callers.conf" \
+    || fail "hostside-gateway-callers.conf missing commented host-caller template line"
+if grep -q '^d ' "${STAGE}/etc/tmpfiles.d/hostside-gateway-callers.conf"; then
+    fail "hostside-gateway-callers.conf must start fully commented"
 fi
-assert_entry d "${STAGE}/run/sandbox-broker" "0:0" "755"
-assert_entry d "${STAGE}/run/sb-cap" "${CAP_UID}:${CAP_GID}" "755"
+assert_entry d "${STAGE}/run/hostside" "0:0" "755"
+assert_entry d "${STAGE}/run/hostside-gateway" "${CAP_UID}:${CAP_GID}" "755"
 
 # Config directories (and no config files written)
-assert_entry d "${STAGE}/etc/sandbox-broker" "0:${BROKER_GID}" "750"
-assert_entry d "${STAGE}/etc/sb-cap" "0:${CAP_GID}" "750"
-assert_entry d "${STAGE}/etc/sb-cap/conf.d" "0:${CAP_GID}" "750"
-assert_entry d "${STAGE}/etc/sb-cap/keys" "${CAP_UID}:${CAP_GID}" "700"
+assert_entry d "${STAGE}/etc/hostside" "0:${BROKER_GID}" "750"
+assert_entry d "${STAGE}/etc/hostside-gateway" "0:${CAP_GID}" "750"
+assert_entry d "${STAGE}/etc/hostside-gateway/conf.d" "0:${CAP_GID}" "750"
+assert_entry d "${STAGE}/etc/hostside-gateway/keys" "${CAP_UID}:${CAP_GID}" "700"
 for cfg in \
-    "${STAGE}/etc/sandbox-broker/config.toml" \
-    "${STAGE}/etc/sandbox-broker/runner.toml" \
-    "${STAGE}/etc/sb-cap/config.toml"; do
+    "${STAGE}/etc/hostside/config.toml" \
+    "${STAGE}/etc/hostside/runner.toml" \
+    "${STAGE}/etc/hostside-gateway/config.toml"; do
     [ ! -e "$cfg" ] || fail "install.sh must not write config file: $cfg"
 done
 # A first install ends with its own summary (the upgrade's is checked in 4).
@@ -520,50 +521,50 @@ if grep -Fq 'Upgraded an existing install' "$INSTALL_OUT"; then
 fi
 
 printf '== 4. second run upgrades project-owned files, preserves operator files and runtime dirs, and says so\n'
-printf 'broker-config-sentinel\n' > "${STAGE}/etc/sandbox-broker/config.toml"
-printf 'runner-config-sentinel\n' > "${STAGE}/etc/sandbox-broker/runner.toml"
-printf 'cap-config-sentinel\n' > "${STAGE}/etc/sb-cap/config.toml"
-printf 'cap-dropin-sentinel\n' > "${STAGE}/etc/sb-cap/conf.d/extra.toml"
-printf 'secret-key-sentinel\n' > "${STAGE}/etc/sb-cap/keys/app.pem"
-chmod 0400 "${STAGE}/etc/sb-cap/keys/app.pem"
-printf 'state-sentinel\n' > "${STAGE}/var/lib/sb-runner/state.sentinel"
-install -d -m 0755 "${STAGE}/var/lib/sandbox-broker" "${STAGE}/var/lib/sb-cap" "${STAGE}/run/sb-runner"
-printf 'broker-db-sentinel\n' > "${STAGE}/var/lib/sandbox-broker/broker.db"
-printf 'cap-db-sentinel\n' > "${STAGE}/var/lib/sb-cap/audit.db"
-printf 'broker-run-sentinel\n' > "${STAGE}/run/sandbox-broker/keep.sentinel"
-printf 'cap-run-sentinel\n' > "${STAGE}/run/sb-cap/keep.sentinel"
-printf 'runner-sock-sentinel\n' > "${STAGE}/run/sb-runner/api.sock"
+printf 'broker-config-sentinel\n' > "${STAGE}/etc/hostside/config.toml"
+printf 'runner-config-sentinel\n' > "${STAGE}/etc/hostside/runner.toml"
+printf 'cap-config-sentinel\n' > "${STAGE}/etc/hostside-gateway/config.toml"
+printf 'cap-dropin-sentinel\n' > "${STAGE}/etc/hostside-gateway/conf.d/extra.toml"
+printf 'secret-key-sentinel\n' > "${STAGE}/etc/hostside-gateway/keys/app.pem"
+chmod 0400 "${STAGE}/etc/hostside-gateway/keys/app.pem"
+printf 'state-sentinel\n' > "${STAGE}/var/lib/hostside-runner/state.sentinel"
+install -d -m 0755 "${STAGE}/var/lib/hostside" "${STAGE}/var/lib/hostside-gateway" "${STAGE}/run/hostside-runner"
+printf 'broker-db-sentinel\n' > "${STAGE}/var/lib/hostside/broker.db"
+printf 'cap-db-sentinel\n' > "${STAGE}/var/lib/hostside-gateway/audit.db"
+printf 'broker-run-sentinel\n' > "${STAGE}/run/hostside/keep.sentinel"
+printf 'cap-run-sentinel\n' > "${STAGE}/run/hostside-gateway/keep.sentinel"
+printf 'runner-sock-sentinel\n' > "${STAGE}/run/hostside-runner/api.sock"
 printf 'test-client:x:1001:1001:test client:/home/test-client:/bin/sh\n' >> "${STAGE}/etc/passwd"
 printf 'test-client:x:1001:\n' >> "${STAGE}/etc/group"
-printf 'd /run/sandbox-broker/test-client 2750 sandbox-broker test-client -\n' >> "${STAGE}/etc/tmpfiles.d/sandbox-broker-clients.conf"
-printf 'd /run/sb-cap/agents/test-client 2750 sb-cap test-client -\n' >> "${STAGE}/etc/tmpfiles.d/sb-cap-callers.conf"
+printf 'd /run/hostside/test-client 2750 hostside test-client -\n' >> "${STAGE}/etc/tmpfiles.d/hostside-clients.conf"
+printf 'd /run/hostside-gateway/agents/test-client 2750 hostside-gateway test-client -\n' >> "${STAGE}/etc/tmpfiles.d/hostside-gateway-callers.conf"
 
-printf '# operator-custom-unit\n' >> "${STAGE}/etc/systemd/system/sb-runner.service"
-printf '# operator-custom-tmpfiles\n' >> "${STAGE}/etc/tmpfiles.d/sandbox-broker.conf"
-printf '# operator-custom-cap-tmpfiles\n' >> "${STAGE}/etc/tmpfiles.d/sb-cap.conf"
-printf '# operator-custom-sysusers\n' >> "${STAGE}/etc/sysusers.d/sandbox-broker.conf"
+printf '# operator-custom-unit\n' >> "${STAGE}/etc/systemd/system/hostside-runner.service"
+printf '# operator-custom-tmpfiles\n' >> "${STAGE}/etc/tmpfiles.d/hostside.conf"
+printf '# operator-custom-cap-tmpfiles\n' >> "${STAGE}/etc/tmpfiles.d/hostside-gateway.conf"
+printf '# operator-custom-sysusers\n' >> "${STAGE}/etc/sysusers.d/hostside.conf"
 
 PRESERVED=(
     "${STAGE}/etc/passwd"
     "${STAGE}/etc/group"
-    "${STAGE}/etc/tmpfiles.d/sandbox-broker-clients.conf"
-    "${STAGE}/etc/tmpfiles.d/sb-cap-callers.conf"
-    "${STAGE}/etc/sandbox-broker/config.toml"
-    "${STAGE}/etc/sandbox-broker/runner.toml"
-    "${STAGE}/etc/sb-cap/config.toml"
-    "${STAGE}/etc/sb-cap/conf.d/extra.toml"
-    "${STAGE}/etc/sb-cap/keys/app.pem"
-    "${STAGE}/var/lib/sb-runner/state.sentinel"
-    "${STAGE}/var/lib/sandbox-broker/broker.db"
-    "${STAGE}/var/lib/sb-cap/audit.db"
-    "${STAGE}/run/sandbox-broker/keep.sentinel"
-    "${STAGE}/run/sb-cap/keep.sentinel"
-    "${STAGE}/run/sb-runner/api.sock"
+    "${STAGE}/etc/tmpfiles.d/hostside-clients.conf"
+    "${STAGE}/etc/tmpfiles.d/hostside-gateway-callers.conf"
+    "${STAGE}/etc/hostside/config.toml"
+    "${STAGE}/etc/hostside/runner.toml"
+    "${STAGE}/etc/hostside-gateway/config.toml"
+    "${STAGE}/etc/hostside-gateway/conf.d/extra.toml"
+    "${STAGE}/etc/hostside-gateway/keys/app.pem"
+    "${STAGE}/var/lib/hostside-runner/state.sentinel"
+    "${STAGE}/var/lib/hostside/broker.db"
+    "${STAGE}/var/lib/hostside-gateway/audit.db"
+    "${STAGE}/run/hostside/keep.sentinel"
+    "${STAGE}/run/hostside-gateway/keep.sentinel"
+    "${STAGE}/run/hostside-runner/api.sock"
 )
 assert_runtime_dirs_preserved() {
-    assert_entry d "${STAGE}/run/sandbox-broker" "0:0" "755"
-    assert_entry d "${STAGE}/run/sb-cap" "${CAP_UID}:${CAP_GID}" "755"
-    assert_entry d "${STAGE}/run/sb-runner" "0:0" "755"
+    assert_entry d "${STAGE}/run/hostside" "0:0" "755"
+    assert_entry d "${STAGE}/run/hostside-gateway" "${CAP_UID}:${CAP_GID}" "755"
+    assert_entry d "${STAGE}/run/hostside-runner" "0:0" "755"
 }
 
 SUMS_BEFORE="${TMP_DIR}/sums.before"
@@ -579,45 +580,45 @@ diff -u "$SUMS_BEFORE" "$SUMS_AFTER" || fail "second run modified preserved file
 assert_runtime_dirs_preserved
 
 # Project-owned units, tmpfiles and sysusers snippets must be replaced on re-run.
-cmp -s "${FAKE_REPO}/deploy/sb-runner.service" "${STAGE}/etc/systemd/system/sb-runner.service" \
-    || fail "second run did not replace changed sb-runner.service"
-cmp -s "${FAKE_REPO}/deploy/sandbox-broker.service" "${STAGE}/etc/systemd/system/sandbox-broker.service" \
-    || fail "second run did not match sandbox-broker.service"
-cmp -s "${FAKE_REPO}/deploy/sb-cap.service" "${STAGE}/etc/systemd/system/sb-cap.service" \
-    || fail "second run did not match sb-cap.service"
-cmp -s "${FAKE_REPO}/deploy/sandbox-broker.tmpfiles.conf" "${STAGE}/etc/tmpfiles.d/sandbox-broker.conf" \
-    || fail "second run did not replace changed sandbox-broker.conf tmpfiles"
-cmp -s "${FAKE_REPO}/deploy/sb-cap.tmpfiles.conf" "${STAGE}/etc/tmpfiles.d/sb-cap.conf" \
-    || fail "second run did not replace changed sb-cap.conf tmpfiles"
-cmp -s "${FAKE_REPO}/deploy/sandbox-broker.sysusers.conf" "${STAGE}/etc/sysusers.d/sandbox-broker.conf" \
-    || fail "second run did not replace changed sandbox-broker.conf sysusers"
+cmp -s "${FAKE_REPO}/deploy/hostside-runner.service" "${STAGE}/etc/systemd/system/hostside-runner.service" \
+    || fail "second run did not replace changed hostside-runner.service"
+cmp -s "${FAKE_REPO}/deploy/hostsided.service" "${STAGE}/etc/systemd/system/hostsided.service" \
+    || fail "second run did not match hostsided.service"
+cmp -s "${FAKE_REPO}/deploy/hostside-gateway.service" "${STAGE}/etc/systemd/system/hostside-gateway.service" \
+    || fail "second run did not match hostside-gateway.service"
+cmp -s "${FAKE_REPO}/deploy/hostside.tmpfiles.conf" "${STAGE}/etc/tmpfiles.d/hostside.conf" \
+    || fail "second run did not replace changed hostside.conf tmpfiles"
+cmp -s "${FAKE_REPO}/deploy/hostside-gateway.tmpfiles.conf" "${STAGE}/etc/tmpfiles.d/hostside-gateway.conf" \
+    || fail "second run did not replace changed hostside-gateway.conf tmpfiles"
+cmp -s "${FAKE_REPO}/deploy/hostside.sysusers.conf" "${STAGE}/etc/sysusers.d/hostside.conf" \
+    || fail "second run did not replace changed hostside.conf sysusers"
 
-assert_content "${STAGE}/opt/sandbox-broker/sandbox-broker" "v2-sandbox-broker"
-assert_content "${STAGE}/opt/sb-runner/sb-runner" "v2-sb-runner"
-assert_content "${STAGE}/opt/sb-runner/sb-proxy" "v2-sb-proxy"
-assert_content "${STAGE}/opt/sb-runner/sb-cap-front" "v2-sb-cap-front"
-assert_content "${STAGE}/opt/sb-runner/jailer" "v2-jailer"
-assert_content "${STAGE}/opt/sb-runner/firecracker" "v2-firecracker"
-assert_content "${STAGE}/opt/sb-cap/sb-cap" "v2-sb-cap"
+assert_content "${STAGE}/opt/hostside/hostsided" "v2-hostsided"
+assert_content "${STAGE}/opt/hostside-runner/hostside-runner" "v2-hostside-runner"
+assert_content "${STAGE}/opt/hostside-runner/hostside-proxy" "v2-hostside-proxy"
+assert_content "${STAGE}/opt/hostside-runner/hostside-gateway-front" "v2-hostside-gateway-front"
+assert_content "${STAGE}/opt/hostside-runner/jailer" "v2-jailer"
+assert_content "${STAGE}/opt/hostside-runner/firecracker" "v2-firecracker"
+assert_content "${STAGE}/opt/hostside-gateway/hostside-gateway" "v2-hostside-gateway"
 assert_content "${STAGE}/usr/local/bin/hostside" "v2-hostside"
-assert_entry f "${STAGE}/var/lib/sb-runner/images/${KERNEL_NAME}" "0:0" "444"
-assert_entry f "${STAGE}/var/lib/sb-runner/images/${IMAGE_NAME}" "0:0" "444"
-assert_sparse_copy "${FAKE_CACHE}/kernel/${KERNEL_NAME}" "${STAGE}/var/lib/sb-runner/images/${KERNEL_NAME}" "$SPARSE_KERNEL_BYTES"
-assert_sparse_copy "${FAKE_REPO}/image/out/${IMAGE_NAME}" "${STAGE}/var/lib/sb-runner/images/${IMAGE_NAME}" "$SPARSE_IMAGE_BYTES"
+assert_entry f "${STAGE}/var/lib/hostside-runner/images/${KERNEL_NAME}" "0:0" "444"
+assert_entry f "${STAGE}/var/lib/hostside-runner/images/${IMAGE_NAME}" "0:0" "444"
+assert_sparse_copy "${FAKE_CACHE}/kernel/${KERNEL_NAME}" "${STAGE}/var/lib/hostside-runner/images/${KERNEL_NAME}" "$SPARSE_KERNEL_BYTES"
+assert_sparse_copy "${FAKE_REPO}/image/out/${IMAGE_NAME}" "${STAGE}/var/lib/hostside-runner/images/${IMAGE_NAME}" "$SPARSE_IMAGE_BYTES"
 
 # The summary of a run that found an install: what it replaced (the kernel file and the guest
 # image are two groups), what it kept (each item there before the run), nothing made (all
 # was there), the reload line, then --check and the advice that fits the units' state: none
 # is enabled in this root (no wants link), so enable --now, no restart.
-# sb-runner.service was edited above, so one of the three units changed.
+# hostside-runner.service was edited above, so one of the three units changed.
 DAEMON_RELOAD_ROOT="systemctl is not run with --root DIR: once the staged files are the host's, run systemctl daemon-reload there"
 KEPT_ALL="${TMP_DIR}/kept-all.list"
 cat > "$KEPT_ALL" <<EOF
-everything under ${STAGE}/etc/sandbox-broker and ${STAGE}/etc/sb-cap (configs, fragments, keys)
-${STAGE}/etc/tmpfiles.d/sandbox-broker-clients.conf (yours, never replaced)
-${STAGE}/etc/tmpfiles.d/sb-cap-callers.conf (yours, never replaced)
-everything under ${STAGE}/var/lib/sb-runner but the kernel file and the guest image
-everything under ${STAGE}/var/lib/sandbox-broker and ${STAGE}/var/lib/sb-cap
+everything under ${STAGE}/etc/hostside and ${STAGE}/etc/hostside-gateway (configs, fragments, keys)
+${STAGE}/etc/tmpfiles.d/hostside-clients.conf (yours, never replaced)
+${STAGE}/etc/tmpfiles.d/hostside-gateway-callers.conf (yours, never replaced)
+everything under ${STAGE}/var/lib/hostside-runner but the kernel file and the guest image
+everything under ${STAGE}/var/lib/hostside and ${STAGE}/var/lib/hostside-gateway
 EOF
 assert_kept_all() {
     local out="$1" label="$2"
@@ -635,15 +636,15 @@ assert_enable_advice() {
     local out="$1" label="$2" step="$3"
     grep -Fxq "  ${step}. None of the three units is enabled. Enable and start the ones you use:" "$out" \
         || fail "${label}: the advice did not say that none of the three units is enabled"
-    grep -Fxq '       sudo systemctl enable --now sb-runner sandbox-broker' "$out" \
+    grep -Fxq '       sudo systemctl enable --now hostside-runner hostsided' "$out" \
         || fail "${label}: the advice lacked enable --now for the runner and the broker"
     grep -Fxq '     or, with the capability gateway:' "$out" \
         || fail "${label}: the advice lacked the gateway's form"
-    grep -Fxq '       sudo systemctl enable --now sb-cap sb-runner sandbox-broker' "$out" \
+    grep -Fxq '       sudo systemctl enable --now hostside-gateway hostside-runner hostsided' "$out" \
         || fail "${label}: the advice lacked enable --now with the gateway"
 }
 
-grep -Fxq "Upgraded an existing install (found: ${STAGE}/etc/systemd/system/sandbox-broker.service)." "$UPGRADE_OUT" \
+grep -Fxq "Upgraded an existing install (found: ${STAGE}/etc/systemd/system/hostsided.service)." "$UPGRADE_OUT" \
     || fail "second run did not print the upgrade summary's heading, naming what it found"
 grep -Fxq 'Replaced: the eight binaries, the kernel file, the guest image, the three units, the sysusers snippet and the two program tmpfiles files.' "$UPGRADE_OUT" \
     || fail "upgrade summary did not list what it replaced, the kernel file and the guest image each"
@@ -679,23 +680,23 @@ diff -u "$SUMS_BEFORE" "$SUMS_AFTER" || fail "third run modified preserved files
 # alone. The links go afterwards, as systemctl disable would take them (section 6 does not
 # run it under --root).
 install -d -m 0755 "${STAGE}/etc/systemd/system/multi-user.target.wants"
-ln -s /etc/systemd/system/sb-runner.service "${STAGE}/etc/systemd/system/multi-user.target.wants/sb-runner.service"
-ln -s /etc/systemd/system/sandbox-broker.service "${STAGE}/etc/systemd/system/multi-user.target.wants/sandbox-broker.service"
+ln -s /etc/systemd/system/hostside-runner.service "${STAGE}/etc/systemd/system/multi-user.target.wants/hostside-runner.service"
+ln -s /etc/systemd/system/hostsided.service "${STAGE}/etc/systemd/system/multi-user.target.wants/hostsided.service"
 "${FAKE_REPO}/scripts/install.sh" --root "$STAGE" --cache "$FAKE_CACHE" > "$UPGRADE_OUT"
 grep -Fxq "${DAEMON_RELOAD_ROOT} (the 3 units are as they were)." "$UPGRADE_OUT" \
     || fail "run with enabled units did not say the units are as they were"
-grep -Fxq '  2. Restart each enabled service when it may take its new binary (a stopped one starts; a restart of sb-runner ends every guest):' "$UPGRADE_OUT" \
+grep -Fxq '  2. Restart each enabled service when it may take its new binary (a stopped one starts; a restart of hostside-runner ends every guest):' "$UPGRADE_OUT" \
     || fail "run with the runner and the broker enabled did not advise their restart"
-grep -Fxq '       sudo systemctl restart sb-runner sandbox-broker' "$UPGRADE_OUT" \
+grep -Fxq '       sudo systemctl restart hostside-runner hostsided' "$UPGRADE_OUT" \
     || fail "run with the runner and the broker enabled named other units to restart"
-grep -Fxq '  3. Not enabled: sb-cap. Enable and start the ones you use, when you use them:' "$UPGRADE_OUT" \
+grep -Fxq '  3. Not enabled: hostside-gateway. Enable and start the ones you use, when you use them:' "$UPGRADE_OUT" \
     || fail "run with the gateway not enabled did not say so"
-grep -Fxq '       sudo systemctl enable --now sb-cap' "$UPGRADE_OUT" \
+grep -Fxq '       sudo systemctl enable --now hostside-gateway' "$UPGRADE_OUT" \
     || fail "run with the gateway not enabled did not advise enable --now for it alone"
 [ "$(grep -Fc 'sudo systemctl enable --now' "$UPGRADE_OUT")" -eq 1 ] \
     || fail "run with two of three units enabled printed another number than one enable --now"
-rm -f "${STAGE}/etc/systemd/system/multi-user.target.wants/sb-runner.service" \
-    "${STAGE}/etc/systemd/system/multi-user.target.wants/sandbox-broker.service"
+rm -f "${STAGE}/etc/systemd/system/multi-user.target.wants/hostside-runner.service" \
+    "${STAGE}/etc/systemd/system/multi-user.target.wants/hostsided.service"
 rmdir "${STAGE}/etc/systemd/system/multi-user.target.wants"
 
 printf '== 5. --dry-run of an upgrade, --uninstall and --purge prints actions and the real runs\x27 lists and summaries, and changes nothing (owner/mode/type/hash)\n'
@@ -707,7 +708,7 @@ DRY_PURGE_OUT="${TMP_DIR}/dry-purge.out"
 snapshot_stage "$STAGE" "$SNAP_BEFORE"
 # A --dry-run over an existing install previews the upgrade's summary, with the same banner.
 "${FAKE_REPO}/scripts/install.sh" --dry-run --root "$STAGE" --cache "$FAKE_CACHE" > "$DRY_UPGRADE_OUT"
-grep -Fxq "Upgraded an existing install (found: ${STAGE}/etc/systemd/system/sandbox-broker.service)." "$DRY_UPGRADE_OUT" \
+grep -Fxq "Upgraded an existing install (found: ${STAGE}/etc/systemd/system/hostsided.service)." "$DRY_UPGRADE_OUT" \
     || fail "--dry-run over an existing install did not print the upgrade summary"
 [ "$(grep -c '^\[dry-run\]' "$DRY_UPGRADE_OUT")" -ge 15 ] || fail "--dry-run upgrade printed too few actions"
 grep -Fxq '[dry-run] nothing was done; a real run would end with this summary:' "$DRY_UPGRADE_OUT" \
@@ -739,63 +740,63 @@ diff -u "$SNAP_BEFORE" "$SNAP_AFTER" || fail "--uninstall --purge --dry-run modi
 printf '== 6. --uninstall removes managed files/dirs and keeps configs, client/caller tmpfiles, runtime dirs, state and users\n'
 UNINSTALL_OUT="${TMP_DIR}/uninstall.out"
 "${FAKE_REPO}/scripts/install.sh" --uninstall --root "$STAGE" > "$UNINSTALL_OUT"
-RUNNER_RUN_NOTE="${STAGE}/run/sb-runner is the RuntimeDirectory= of the runner unit: systemd removes it when the unit stops, so it is neither kept nor deleted here."
+RUNNER_RUN_NOTE="${STAGE}/run/hostside-runner is the RuntimeDirectory= of the runner unit: systemd removes it when the unit stops, so it is neither kept nor deleted here."
 
 for removed in \
-    "${STAGE}/opt/sandbox-broker/sandbox-broker" \
-    "${STAGE}/opt/sandbox-broker" \
-    "${STAGE}/opt/sb-runner/sb-runner" \
-    "${STAGE}/opt/sb-runner/sb-proxy" \
-    "${STAGE}/opt/sb-runner/sb-cap-front" \
-    "${STAGE}/opt/sb-runner/jailer" \
-    "${STAGE}/opt/sb-runner/firecracker" \
-    "${STAGE}/opt/sb-runner" \
-    "${STAGE}/opt/sb-cap/sb-cap" \
-    "${STAGE}/opt/sb-cap" \
+    "${STAGE}/opt/hostside/hostsided" \
+    "${STAGE}/opt/hostside" \
+    "${STAGE}/opt/hostside-runner/hostside-runner" \
+    "${STAGE}/opt/hostside-runner/hostside-proxy" \
+    "${STAGE}/opt/hostside-runner/hostside-gateway-front" \
+    "${STAGE}/opt/hostside-runner/jailer" \
+    "${STAGE}/opt/hostside-runner/firecracker" \
+    "${STAGE}/opt/hostside-runner" \
+    "${STAGE}/opt/hostside-gateway/hostside-gateway" \
+    "${STAGE}/opt/hostside-gateway" \
     "${STAGE}/usr/local/bin/hostside" \
     "${STAGE}/usr/local/lib/hostside/hostside.sha256" \
     "${STAGE}/usr/local/lib/hostside" \
-    "${STAGE}/etc/systemd/system/sandbox-broker.service" \
-    "${STAGE}/etc/systemd/system/sb-runner.service" \
-    "${STAGE}/etc/systemd/system/sb-cap.service" \
-    "${STAGE}/etc/tmpfiles.d/sandbox-broker.conf" \
-    "${STAGE}/etc/tmpfiles.d/sb-cap.conf" \
-    "${STAGE}/etc/sysusers.d/sandbox-broker.conf"; do
+    "${STAGE}/etc/systemd/system/hostsided.service" \
+    "${STAGE}/etc/systemd/system/hostside-runner.service" \
+    "${STAGE}/etc/systemd/system/hostside-gateway.service" \
+    "${STAGE}/etc/tmpfiles.d/hostside.conf" \
+    "${STAGE}/etc/tmpfiles.d/hostside-gateway.conf" \
+    "${STAGE}/etc/sysusers.d/hostside.conf"; do
     assert_absent "$removed"
 done
 
 sha256sum "${PRESERVED[@]}" > "$SUMS_AFTER"
 diff -u "$SUMS_BEFORE" "$SUMS_AFTER" || fail "--uninstall modified kept files"
 assert_runtime_dirs_preserved
-assert_entry f "${STAGE}/var/lib/sb-runner/images/${KERNEL_NAME}" "0:0" "444"
-assert_entry f "${STAGE}/var/lib/sb-runner/images/${IMAGE_NAME}" "0:0" "444"
-assert_user_present "$STAGE" sandbox-broker
-assert_group_present "$STAGE" sandbox-broker
-assert_user_present "$STAGE" sb-cap
-assert_group_present "$STAGE" sb-cap
+assert_entry f "${STAGE}/var/lib/hostside-runner/images/${KERNEL_NAME}" "0:0" "444"
+assert_entry f "${STAGE}/var/lib/hostside-runner/images/${IMAGE_NAME}" "0:0" "444"
+assert_user_present "$STAGE" hostside
+assert_group_present "$STAGE" hostside
+assert_user_present "$STAGE" hostside-gateway
+assert_group_present "$STAGE" hostside-gateway
 assert_user_present "$STAGE" test-client
 assert_group_present "$STAGE" test-client
 
 for kept_line in \
-    "${STAGE}/etc/sandbox-broker" \
-    "${STAGE}/etc/sb-cap" \
-    "${STAGE}/etc/tmpfiles.d/sandbox-broker-clients.conf" \
-    "${STAGE}/etc/tmpfiles.d/sb-cap-callers.conf" \
-    "${STAGE}/var/lib/sb-runner" \
-    "${STAGE}/var/lib/sandbox-broker" \
-    "${STAGE}/var/lib/sb-cap" \
-    "${STAGE}/run/sandbox-broker" \
-    "${STAGE}/run/sb-cap" \
-    "user: sandbox-broker" \
-    "user: sb-cap"; do
+    "${STAGE}/etc/hostside" \
+    "${STAGE}/etc/hostside-gateway" \
+    "${STAGE}/etc/tmpfiles.d/hostside-clients.conf" \
+    "${STAGE}/etc/tmpfiles.d/hostside-gateway-callers.conf" \
+    "${STAGE}/var/lib/hostside-runner" \
+    "${STAGE}/var/lib/hostside" \
+    "${STAGE}/var/lib/hostside-gateway" \
+    "${STAGE}/run/hostside" \
+    "${STAGE}/run/hostside-gateway" \
+    "user: hostside" \
+    "user: hostside-gateway"; do
     grep -Fq "$kept_line" "$UNINSTALL_OUT" || fail "--uninstall output did not list kept item: $kept_line"
 done
-# /run/sb-runner: in no list, under Kept no more than under Not found;
+# /run/hostside-runner: in no list, under Kept no more than under Not found;
 # one line says why. --uninstall leaves /etc/sysusers.d.
 grep -Fxq "$RUNNER_RUN_NOTE" "$UNINSTALL_OUT" \
-    || fail "--uninstall did not say in one line that it neither keeps nor deletes /run/sb-runner"
-[ "$(grep -Fc '/run/sb-runner' "$UNINSTALL_OUT")" -eq 1 ] \
-    || fail "--uninstall mentioned /run/sb-runner in a list as well as in its one line"
+    || fail "--uninstall did not say in one line that it neither keeps nor deletes /run/hostside-runner"
+[ "$(grep -Fc '/run/hostside-runner' "$UNINSTALL_OUT")" -eq 1 ] \
+    || fail "--uninstall mentioned /run/hostside-runner in a list as well as in its one line"
 assert_entry d "${STAGE}/etc/sysusers.d" "0:0" "755"
 [ -z "$(ls -A "${STAGE}/etc/sysusers.d")" ] || fail "--uninstall left something in ${STAGE}/etc/sysusers.d"
 # The same lists as its --dry-run printed in section 5.
@@ -824,8 +825,8 @@ UNINSTALL_EMPTY_VERBOSE_OUT="${TMP_DIR}/uninstall-empty-verbose.out"
 grep -Fxq 'Not found (already absent):' "$UNINSTALL_EMPTY_VERBOSE_OUT" \
     || fail "--verbose did not list the already absent items"
 [ "$(grep -c '^  ' "$UNINSTALL_EMPTY_VERBOSE_OUT")" -eq 19 ] || fail "--verbose listed another number than 19 already absent paths"
-grep -Fxq "  ${DRY_STAGE}/opt/sb-cap/sb-cap" "$UNINSTALL_EMPTY_VERBOSE_OUT" || fail "--verbose list lacks a managed file"
-grep -Fxq "  ${DRY_STAGE}/opt/sb-cap" "$UNINSTALL_EMPTY_VERBOSE_OUT" || fail "--verbose list lacks an /opt directory"
+grep -Fxq "  ${DRY_STAGE}/opt/hostside-gateway/hostside-gateway" "$UNINSTALL_EMPTY_VERBOSE_OUT" || fail "--verbose list lacks a managed file"
+grep -Fxq "  ${DRY_STAGE}/opt/hostside-gateway" "$UNINSTALL_EMPTY_VERBOSE_OUT" || fail "--verbose list lacks an /opt directory"
 if grep -q 'were already absent' "$UNINSTALL_EMPTY_VERBOSE_OUT" || grep -q 'was already absent' "$UNINSTALL_EMPTY_VERBOSE_OUT"; then
     fail "--verbose printed the count line as well as the list"
 fi
@@ -835,10 +836,10 @@ assert_paths_prefixed "$UNINSTALL_EMPTY_VERBOSE_OUT" "$DRY_STAGE" "--verbose --u
 printf '== 8. re-install after --uninstall works and preserves operator files and runtime dirs; its summary is an install over a kept configuration, or over files left from an earlier install when no config file was kept\n'
 REINSTALL_OUT="${TMP_DIR}/reinstall.out"
 "${FAKE_REPO}/scripts/install.sh" --root "$STAGE" --cache "$FAKE_CACHE" > "$REINSTALL_OUT"
-# The units and binaries are gone; the kernel and the image under /var/lib/sb-runner are the
+# The units and binaries are gone; the kernel and the image under /var/lib/hostside-runner are the
 # first found. No unit was there, so this is not an upgrade: the same Replaced and Kept lines,
 # the advice to enable (nothing is enabled after an --uninstall), never a restart.
-grep -Fxq "Installed over a kept configuration (found: ${STAGE}/var/lib/sb-runner/images/${KERNEL_NAME})." "$REINSTALL_OUT" \
+grep -Fxq "Installed over a kept configuration (found: ${STAGE}/var/lib/hostside-runner/images/${KERNEL_NAME})." "$REINSTALL_OUT" \
     || fail "re-install after --uninstall did not say what it found, as an install over a kept configuration"
 if grep -Fq 'Upgraded an existing install' "$REINSTALL_OUT"; then
     fail "re-install after --uninstall called itself an upgrade of an existing install"
@@ -859,24 +860,24 @@ if grep -Fq 'Write your configs' "$REINSTALL_OUT"; then
     fail "re-install over kept configs printed the first install's config step"
 fi
 assert_paths_prefixed "$REINSTALL_OUT" "$STAGE" "re-install after --uninstall"
-assert_entry f "${STAGE}/opt/sandbox-broker/sandbox-broker" "0:0" "755"
-assert_entry f "${STAGE}/opt/sb-runner/sb-runner" "0:0" "755"
-assert_entry f "${STAGE}/opt/sb-cap/sb-cap" "0:0" "755"
-assert_entry f "${STAGE}/etc/systemd/system/sandbox-broker.service" "0:0" "644"
-assert_entry f "${STAGE}/etc/systemd/system/sb-runner.service" "0:0" "644"
-assert_entry f "${STAGE}/etc/systemd/system/sb-cap.service" "0:0" "644"
-assert_entry f "${STAGE}/etc/tmpfiles.d/sandbox-broker.conf" "0:0" "644"
-assert_entry f "${STAGE}/etc/tmpfiles.d/sb-cap.conf" "0:0" "644"
-assert_entry f "${STAGE}/etc/sysusers.d/sandbox-broker.conf" "0:0" "644"
+assert_entry f "${STAGE}/opt/hostside/hostsided" "0:0" "755"
+assert_entry f "${STAGE}/opt/hostside-runner/hostside-runner" "0:0" "755"
+assert_entry f "${STAGE}/opt/hostside-gateway/hostside-gateway" "0:0" "755"
+assert_entry f "${STAGE}/etc/systemd/system/hostsided.service" "0:0" "644"
+assert_entry f "${STAGE}/etc/systemd/system/hostside-runner.service" "0:0" "644"
+assert_entry f "${STAGE}/etc/systemd/system/hostside-gateway.service" "0:0" "644"
+assert_entry f "${STAGE}/etc/tmpfiles.d/hostside.conf" "0:0" "644"
+assert_entry f "${STAGE}/etc/tmpfiles.d/hostside-gateway.conf" "0:0" "644"
+assert_entry f "${STAGE}/etc/sysusers.d/hostside.conf" "0:0" "644"
 sha256sum "${PRESERVED[@]}" > "$SUMS_AFTER"
 diff -u "$SUMS_BEFORE" "$SUMS_AFTER" || fail "re-install after --uninstall modified preserved files"
 assert_runtime_dirs_preserved
 
 # The guest image alone absent: the kernel file is replaced, the image
 # installed anew, each counted for itself, never "1 of the kernel file and the guest image".
-rm -f "${STAGE}/var/lib/sb-runner/images/${IMAGE_NAME}"
+rm -f "${STAGE}/var/lib/hostside-runner/images/${IMAGE_NAME}"
 "${FAKE_REPO}/scripts/install.sh" --root "$STAGE" --cache "$FAKE_CACHE" > "$REINSTALL_OUT"
-grep -Fxq "Upgraded an existing install (found: ${STAGE}/etc/systemd/system/sandbox-broker.service)." "$REINSTALL_OUT" \
+grep -Fxq "Upgraded an existing install (found: ${STAGE}/etc/systemd/system/hostsided.service)." "$REINSTALL_OUT" \
     || fail "upgrade with the image alone absent did not find the units first"
 grep -Fxq 'Replaced: the eight binaries, the kernel file, the three units, the sysusers snippet and the two program tmpfiles files.' "$REINSTALL_OUT" \
     || fail "upgrade with the image alone absent did not list the kernel file alone as replaced"
@@ -885,8 +886,8 @@ grep -Fxq 'Installed anew (absent before): the guest image.' "$REINSTALL_OUT" \
 if grep -Eq 'kernel file and the guest image|1 of the' <<< "$(grep -E '^(Replaced|Installed anew)' "$REINSTALL_OUT")"; then
     fail "upgrade with the image alone absent counted the kernel file and the guest image as one group"
 fi
-assert_entry f "${STAGE}/var/lib/sb-runner/images/${IMAGE_NAME}" "0:0" "444"
-assert_sparse_copy "${FAKE_REPO}/image/out/${IMAGE_NAME}" "${STAGE}/var/lib/sb-runner/images/${IMAGE_NAME}" "$SPARSE_IMAGE_BYTES"
+assert_entry f "${STAGE}/var/lib/hostside-runner/images/${IMAGE_NAME}" "0:0" "444"
+assert_sparse_copy "${FAKE_REPO}/image/out/${IMAGE_NAME}" "${STAGE}/var/lib/hostside-runner/images/${IMAGE_NAME}" "$SPARSE_IMAGE_BYTES"
 sha256sum "${PRESERVED[@]}" > "$SUMS_AFTER"
 diff -u "$SUMS_BEFORE" "$SUMS_AFTER" || fail "upgrade with the image absent modified preserved files"
 
@@ -900,7 +901,7 @@ mkdir -p "$NO_CFG_STAGE"
 "${FAKE_REPO}/scripts/install.sh" --uninstall --root "$NO_CFG_STAGE" > /dev/null
 NO_CFG_INSTALL_OUT="${TMP_DIR}/nocfg-install.out"
 "${FAKE_REPO}/scripts/install.sh" --root "$NO_CFG_STAGE" --cache "$FAKE_CACHE" > "$NO_CFG_INSTALL_OUT"
-grep -Fxq "Installed over files left from an earlier install (found: ${NO_CFG_STAGE}/var/lib/sb-runner/images/${KERNEL_NAME})." "$NO_CFG_INSTALL_OUT" \
+grep -Fxq "Installed over files left from an earlier install (found: ${NO_CFG_STAGE}/var/lib/hostside-runner/images/${KERNEL_NAME})." "$NO_CFG_INSTALL_OUT" \
     || fail "install after an --uninstall that kept no config did not say what it found, as files left from an earlier install"
 if grep -Fq 'kept configuration' "$NO_CFG_INSTALL_OUT" || grep -Fq 'Upgraded an existing install' "$NO_CFG_INSTALL_OUT"; then
     fail "install after an --uninstall that kept no config called itself an install over a kept configuration, or an upgrade"
@@ -911,10 +912,10 @@ grep -Fxq 'Replaced: the kernel file and the guest image.' "$NO_CFG_INSTALL_OUT"
 # each there before the run; nothing made now.
 NO_CFG_KEPT="${TMP_DIR}/nocfg-kept.list"
 cat > "$NO_CFG_KEPT" <<EOF
-everything under ${NO_CFG_STAGE}/etc/sandbox-broker and ${NO_CFG_STAGE}/etc/sb-cap (configs, fragments, keys)
-${NO_CFG_STAGE}/etc/tmpfiles.d/sandbox-broker-clients.conf (yours, never replaced)
-${NO_CFG_STAGE}/etc/tmpfiles.d/sb-cap-callers.conf (yours, never replaced)
-everything under ${NO_CFG_STAGE}/var/lib/sb-runner but the kernel file and the guest image
+everything under ${NO_CFG_STAGE}/etc/hostside and ${NO_CFG_STAGE}/etc/hostside-gateway (configs, fragments, keys)
+${NO_CFG_STAGE}/etc/tmpfiles.d/hostside-clients.conf (yours, never replaced)
+${NO_CFG_STAGE}/etc/tmpfiles.d/hostside-gateway-callers.conf (yours, never replaced)
+everything under ${NO_CFG_STAGE}/var/lib/hostside-runner but the kernel file and the guest image
 EOF
 diff -u "$NO_CFG_KEPT" <(list_block "$NO_CFG_INSTALL_OUT" 'Kept, untouched:') \
     || fail "install after an --uninstall that kept no config did not list as kept what was there"
@@ -923,11 +924,11 @@ if grep -Fq 'Created now:' "$NO_CFG_INSTALL_OUT"; then
 fi
 grep -Fxq '  1. Write your configs (see docs/quickstart.md and examples/):' "$NO_CFG_INSTALL_OUT" \
     || fail "install after an --uninstall that kept no config did not begin with the config step"
-grep -Fxq "       ${NO_CFG_STAGE}/etc/sandbox-broker/config.toml   (root:sandbox-broker, 0640)" "$NO_CFG_INSTALL_OUT" \
+grep -Fxq "       ${NO_CFG_STAGE}/etc/hostside/config.toml   (root:hostside, 0640)" "$NO_CFG_INSTALL_OUT" \
     || fail "the config step of a --root run named a config file without the --root prefix"
 for cmd in \
-    '       sudo systemd-tmpfiles --create /etc/tmpfiles.d/sandbox-broker-clients.conf' \
-    '       sudo systemd-tmpfiles --create /etc/tmpfiles.d/sb-cap-callers.conf'; do
+    '       sudo systemd-tmpfiles --create /etc/tmpfiles.d/hostside-clients.conf' \
+    '       sudo systemd-tmpfiles --create /etc/tmpfiles.d/hostside-gateway-callers.conf'; do
     grep -Fxq "$cmd" "$NO_CFG_INSTALL_OUT" || fail "the config step of a --root run did not print the host's command: $cmd"
 done
 assert_enable_advice "$NO_CFG_INSTALL_OUT" "install after an --uninstall that kept no config" 3
@@ -940,11 +941,11 @@ grep -Fxq "Staged under ${NO_CFG_STAGE}: the paths below are under it; the comma
 # install; no unit, no config file: files left from an earlier install. One binary replaced,
 # the other six with the rest installed anew; nothing kept.
 LEFT_STAGE="${TMP_DIR}/left-stage"
-mkdir -p "${LEFT_STAGE}/opt/sb-runner"
-printf 'old-binary\n' > "${LEFT_STAGE}/opt/sb-runner/sb-runner"
+mkdir -p "${LEFT_STAGE}/opt/hostside-runner"
+printf 'old-binary\n' > "${LEFT_STAGE}/opt/hostside-runner/hostside-runner"
 LEFT_INSTALL_OUT="${TMP_DIR}/left-install.out"
 "${FAKE_REPO}/scripts/install.sh" --root "$LEFT_STAGE" --cache "$FAKE_CACHE" > "$LEFT_INSTALL_OUT"
-grep -Fxq "Installed over files left from an earlier install (found: ${LEFT_STAGE}/opt/sb-runner/sb-runner)." "$LEFT_INSTALL_OUT" \
+grep -Fxq "Installed over files left from an earlier install (found: ${LEFT_STAGE}/opt/hostside-runner/hostside-runner)." "$LEFT_INSTALL_OUT" \
     || fail "install over a leftover binary alone did not say what it found, as files left from an earlier install"
 if grep -Fq 'kept configuration' "$LEFT_INSTALL_OUT" || grep -Fq 'Upgraded an existing install' "$LEFT_INSTALL_OUT"; then
     fail "install over a leftover binary alone called itself an install over a kept configuration, or an upgrade"
@@ -960,8 +961,8 @@ grep -Fxq '  1. Write your configs (see docs/quickstart.md and examples/):' "$LE
     || fail "install over a leftover binary alone did not begin with the config step"
 assert_paths_prefixed "$LEFT_INSTALL_OUT" "$LEFT_STAGE" "install over a leftover binary alone"
 assert_enable_advice "$LEFT_INSTALL_OUT" "install over a leftover binary alone" 3
-assert_content "${LEFT_STAGE}/opt/sb-runner/sb-runner" "v2-sb-runner"
-assert_entry f "${LEFT_STAGE}/opt/sb-cap/sb-cap" "0:0" "755"
+assert_content "${LEFT_STAGE}/opt/hostside-runner/hostside-runner" "v2-hostside-runner"
+assert_entry f "${LEFT_STAGE}/opt/hostside-gateway/hostside-gateway" "0:0" "755"
 
 printf '== 8c. --uninstall and --purge leave a foreign /usr/local/bin/hostside alone; dry-run and real agree\n'
 # Separate stages for uninstall and purge since uninstall removes the record.
@@ -1164,7 +1165,7 @@ PURGE_ABORT_ERR="${TMP_DIR}/purge-abort.err"
 if printf 'no\n' | setsid -w "${FAKE_REPO}/scripts/install.sh" --uninstall --purge --root "$STAGE" > "$PURGE_ABORT_OUT" 2> "$PURGE_ABORT_ERR"; then
     fail "--purge with 'no' input should have aborted with non-zero exit"
 fi
-grep -Fq "${STAGE}/etc/sandbox-broker" "$PURGE_ABORT_OUT" || fail "--purge did not list items before prompt"
+grep -Fq "${STAGE}/etc/hostside" "$PURGE_ABORT_OUT" || fail "--purge did not list items before prompt"
 grep -Fq "Type 'yes' to permanently delete" "$PURGE_ABORT_ERR" || fail "--purge prompt did not go to stderr when no tty"
 if grep -Fq "Type 'yes' to permanently delete" "$PURGE_ABORT_OUT"; then
     fail "--purge prompt must not go to stdout"
@@ -1294,10 +1295,10 @@ done < "$PURGE_LISTED"
 # The sysusers directory the install made is in the plan ("if empty"), so its removal is covered.
 grep -Fxq "  ${STAGE}/etc/sysusers.d (if empty)" "$PURGE_OUT" \
     || fail "purge plan did not list /etc/sysusers.d (if empty)"
-# /run/sb-runner is in no list: the one line about it, and nothing more.
-grep -Fxq "$RUNNER_RUN_NOTE" "$PURGE_OUT" || fail "purge did not say in one line that it neither keeps nor deletes /run/sb-runner"
-[ "$(grep -Fc '/run/sb-runner' "$PURGE_OUT")" -eq 1 ] \
-    || fail "purge mentioned /run/sb-runner in a list as well as in its one line"
+# /run/hostside-runner is in no list: the one line about it, and nothing more.
+grep -Fxq "$RUNNER_RUN_NOTE" "$PURGE_OUT" || fail "purge did not say in one line that it neither keeps nor deletes /run/hostside-runner"
+[ "$(grep -Fc '/run/hostside-runner' "$PURGE_OUT")" -eq 1 ] \
+    || fail "purge mentioned /run/hostside-runner in a list as well as in its one line"
 
 # Every listed path must have existed before and be absent after.
 for lp in "${listed_paths[@]}"; do
@@ -1317,37 +1318,37 @@ while IFS= read -r rem; do
 done < "$PATHS_REMOVED"
 
 for purged in \
-    "${STAGE}/opt/sandbox-broker" \
-    "${STAGE}/opt/sb-runner" \
-    "${STAGE}/opt/sb-cap" \
+    "${STAGE}/opt/hostside" \
+    "${STAGE}/opt/hostside-runner" \
+    "${STAGE}/opt/hostside-gateway" \
     "${STAGE}/usr/local/bin/hostside" \
     "${STAGE}/usr/local/lib/hostside/hostside.sha256" \
     "${STAGE}/usr/local/lib/hostside" \
-    "${STAGE}/etc/systemd/system/sandbox-broker.service" \
-    "${STAGE}/etc/systemd/system/sb-runner.service" \
-    "${STAGE}/etc/systemd/system/sb-cap.service" \
-    "${STAGE}/etc/tmpfiles.d/sandbox-broker.conf" \
-    "${STAGE}/etc/tmpfiles.d/sb-cap.conf" \
-    "${STAGE}/etc/tmpfiles.d/sandbox-broker-clients.conf" \
-    "${STAGE}/etc/tmpfiles.d/sb-cap-callers.conf" \
-    "${STAGE}/etc/sysusers.d/sandbox-broker.conf" \
-    "${STAGE}/etc/sandbox-broker" \
-    "${STAGE}/etc/sb-cap" \
-    "${STAGE}/var/lib/sb-runner" \
-    "${STAGE}/var/lib/sandbox-broker" \
-    "${STAGE}/var/lib/sb-cap" \
-    "${STAGE}/run/sandbox-broker" \
-    "${STAGE}/run/sb-cap" \
+    "${STAGE}/etc/systemd/system/hostsided.service" \
+    "${STAGE}/etc/systemd/system/hostside-runner.service" \
+    "${STAGE}/etc/systemd/system/hostside-gateway.service" \
+    "${STAGE}/etc/tmpfiles.d/hostside.conf" \
+    "${STAGE}/etc/tmpfiles.d/hostside-gateway.conf" \
+    "${STAGE}/etc/tmpfiles.d/hostside-clients.conf" \
+    "${STAGE}/etc/tmpfiles.d/hostside-gateway-callers.conf" \
+    "${STAGE}/etc/sysusers.d/hostside.conf" \
+    "${STAGE}/etc/hostside" \
+    "${STAGE}/etc/hostside-gateway" \
+    "${STAGE}/var/lib/hostside-runner" \
+    "${STAGE}/var/lib/hostside" \
+    "${STAGE}/var/lib/hostside-gateway" \
+    "${STAGE}/run/hostside" \
+    "${STAGE}/run/hostside-gateway" \
     "${STAGE}/etc/sysusers.d"; do
     assert_absent "$purged"
 done
-# A staged /run/sb-runner is the script's neither to keep nor to delete: as it was.
-assert_entry d "${STAGE}/run/sb-runner" "0:0" "755"
+# A staged /run/hostside-runner is the script's neither to keep nor to delete: as it was.
+assert_entry d "${STAGE}/run/hostside-runner" "0:0" "755"
 
-assert_user_absent "$STAGE" sandbox-broker
-assert_group_absent "$STAGE" sandbox-broker
-assert_user_absent "$STAGE" sb-cap
-assert_group_absent "$STAGE" sb-cap
+assert_user_absent "$STAGE" hostside
+assert_group_absent "$STAGE" hostside
+assert_user_absent "$STAGE" hostside-gateway
+assert_group_absent "$STAGE" hostside-gateway
 assert_user_present "$STAGE" test-client
 assert_group_present "$STAGE" test-client
 
@@ -1359,17 +1360,17 @@ PURGE2_OUT="${TMP_DIR}/purge2.out"
 grep -Fxq '28 paths, 2 users and 2 groups were already absent (--verbose lists them).' "$PURGE2_OUT" \
     || fail "second purge did not count the already absent items on one line"
 assert_paths_prefixed "$PURGE2_OUT" "$STAGE" "second purge"
-if grep -Fq 'Not found (already absent):' "$PURGE2_OUT" || grep -Fq '/run/sb-runner' "$PURGE2_OUT"; then
-    fail "second purge listed the already absent items, or mentioned /run/sb-runner"
+if grep -Fq 'Not found (already absent):' "$PURGE2_OUT" || grep -Fq '/run/hostside-runner' "$PURGE2_OUT"; then
+    fail "second purge listed the already absent items, or mentioned /run/hostside-runner"
 fi
 PURGE2_VERBOSE_OUT="${TMP_DIR}/purge2-verbose.out"
 "${FAKE_REPO}/scripts/install.sh" --uninstall --purge --yes --verbose --root "$STAGE" > "$PURGE2_VERBOSE_OUT"
 grep -Fxq 'Not found (already absent):' "$PURGE2_VERBOSE_OUT" \
     || fail "--verbose did not list the already absent items under their heading"
 [ "$(grep -c '^  ' "$PURGE2_VERBOSE_OUT")" -eq 32 ] || fail "--verbose listed another number than 32 already absent items"
-grep -Fxq "  ${STAGE}/opt/sb-runner/sb-runner" "$PURGE2_VERBOSE_OUT" || fail "--verbose list lacks a managed file"
-grep -Fxq '  user: sb-cap' "$PURGE2_VERBOSE_OUT" || fail "--verbose list lacks a user"
-grep -Fxq '  group: sandbox-broker' "$PURGE2_VERBOSE_OUT" || fail "--verbose list lacks a group"
+grep -Fxq "  ${STAGE}/opt/hostside-runner/hostside-runner" "$PURGE2_VERBOSE_OUT" || fail "--verbose list lacks a managed file"
+grep -Fxq '  user: hostside-gateway' "$PURGE2_VERBOSE_OUT" || fail "--verbose list lacks a user"
+grep -Fxq '  group: hostside' "$PURGE2_VERBOSE_OUT" || fail "--verbose list lacks a group"
 assert_paths_prefixed "$PURGE2_VERBOSE_OUT" "$STAGE" "second purge, --verbose"
 if grep -q 'were already absent' "$PURGE2_VERBOSE_OUT"; then
     fail "--verbose printed the count line as well as the list"
@@ -1389,50 +1390,50 @@ printf 'external-cap-binary\n' > "$MANAGED_FILE_TARGET"
 "${FAKE_REPO}/scripts/install.sh" --root "$SYM_STAGE" --cache "$FAKE_CACHE" > /dev/null
 
 # 11a. Symlink to directory at managed file path must fail loudly and not copy inside target dir.
-rm -f "${SYM_STAGE}/opt/sb-runner/firecracker"
-ln -s "$SYM_DIR_TARGET" "${SYM_STAGE}/opt/sb-runner/firecracker"
+rm -f "${SYM_STAGE}/opt/hostside-runner/firecracker"
+ln -s "$SYM_DIR_TARGET" "${SYM_STAGE}/opt/hostside-runner/firecracker"
 if "${FAKE_REPO}/scripts/install.sh" --root "$SYM_STAGE" --cache "$FAKE_CACHE" > /dev/null 2> /dev/null; then
     fail "install.sh should have failed when managed destination is a symlink to a directory"
 fi
-[ -L "${SYM_STAGE}/opt/sb-runner/firecracker" ] || fail "symlink to directory was unexpectedly removed"
+[ -L "${SYM_STAGE}/opt/hostside-runner/firecracker" ] || fail "symlink to directory was unexpectedly removed"
 if [ -n "$(find "$SYM_DIR_TARGET" -mindepth 1 -maxdepth 1)" ]; then
     fail "install.sh moved a file inside the symlinked target directory"
 fi
 
 # 11b. Real directory at managed file path must fail loudly and remain empty.
-rm -f "${SYM_STAGE}/opt/sb-runner/firecracker"
-mkdir "${SYM_STAGE}/opt/sb-runner/firecracker"
+rm -f "${SYM_STAGE}/opt/hostside-runner/firecracker"
+mkdir "${SYM_STAGE}/opt/hostside-runner/firecracker"
 if "${FAKE_REPO}/scripts/install.sh" --root "$SYM_STAGE" --cache "$FAKE_CACHE" > /dev/null 2> /dev/null; then
     fail "install.sh should have failed when managed destination is a directory"
 fi
-if [ -n "$(find "${SYM_STAGE}/opt/sb-runner/firecracker" -mindepth 1 -maxdepth 1)" ]; then
+if [ -n "$(find "${SYM_STAGE}/opt/hostside-runner/firecracker" -mindepth 1 -maxdepth 1)" ]; then
     fail "install.sh moved a file inside a directory destination"
 fi
 
 # 11c. Symlink to regular file at managed file path is replaced atomically without modifying target.
-rmdir "${SYM_STAGE}/opt/sb-runner/firecracker"
-ln -s "$SYM_FILE_TARGET" "${SYM_STAGE}/opt/sb-runner/firecracker"
+rmdir "${SYM_STAGE}/opt/hostside-runner/firecracker"
+ln -s "$SYM_FILE_TARGET" "${SYM_STAGE}/opt/hostside-runner/firecracker"
 "${FAKE_REPO}/scripts/install.sh" --root "$SYM_STAGE" --cache "$FAKE_CACHE" > /dev/null
-assert_entry f "${SYM_STAGE}/opt/sb-runner/firecracker" "0:0" "755"
-assert_content "${SYM_STAGE}/opt/sb-runner/firecracker" "v2-firecracker"
+assert_entry f "${SYM_STAGE}/opt/hostside-runner/firecracker" "0:0" "755"
+assert_content "${SYM_STAGE}/opt/hostside-runner/firecracker" "v2-firecracker"
 assert_content "$SYM_FILE_TARGET" "old-file-target"
 
 # 11d. Purge with symlinks prints "link only, target kept" in plan and final summary, never follows links.
-rm -rf "${SYM_STAGE}/etc/sandbox-broker"
-ln -s "$KEPT_DIR_TARGET" "${SYM_STAGE}/etc/sandbox-broker"
-rm -f "${SYM_STAGE}/opt/sb-cap/sb-cap"
-ln -s "$MANAGED_FILE_TARGET" "${SYM_STAGE}/opt/sb-cap/sb-cap"
+rm -rf "${SYM_STAGE}/etc/hostside"
+ln -s "$KEPT_DIR_TARGET" "${SYM_STAGE}/etc/hostside"
+rm -f "${SYM_STAGE}/opt/hostside-gateway/hostside-gateway"
+ln -s "$MANAGED_FILE_TARGET" "${SYM_STAGE}/opt/hostside-gateway/hostside-gateway"
 
 SYM_PURGE_OUT="${TMP_DIR}/sym-purge.out"
 "${FAKE_REPO}/scripts/install.sh" --uninstall --purge --yes --root "$SYM_STAGE" > "$SYM_PURGE_OUT"
 
-assert_absent "${SYM_STAGE}/etc/sandbox-broker"
-assert_absent "${SYM_STAGE}/opt/sb-cap/sb-cap"
+assert_absent "${SYM_STAGE}/etc/hostside"
+assert_absent "${SYM_STAGE}/opt/hostside-gateway/hostside-gateway"
 assert_content "${KEPT_DIR_TARGET}/config.toml" "precious-config"
 assert_content "$MANAGED_FILE_TARGET" "external-cap-binary"
 
-kept_link_line="${SYM_STAGE}/etc/sandbox-broker -> ${KEPT_DIR_TARGET} (link only, target kept)"
-managed_link_line="${SYM_STAGE}/opt/sb-cap/sb-cap -> ${MANAGED_FILE_TARGET} (link only, target kept)"
+kept_link_line="${SYM_STAGE}/etc/hostside -> ${KEPT_DIR_TARGET} (link only, target kept)"
+managed_link_line="${SYM_STAGE}/opt/hostside-gateway/hostside-gateway -> ${MANAGED_FILE_TARGET} (link only, target kept)"
 # Each symlink line must appear twice: once in the plan, once in the final summary.
 [ "$(grep -Fxc "  ${kept_link_line}" "$SYM_PURGE_OUT")" -eq 2 ] \
     || fail "purge did not report kept-path symlink in both plan and summary"
@@ -1449,35 +1450,35 @@ mkdir -p "$SPACE_STAGE"
 SPACE_OUT="${TMP_DIR}/space.out"
 "${FAKE_REPO}/scripts/install.sh" --root "${SPACE_STAGE}///" --cache "$FAKE_CACHE" > "$SPACE_OUT"
 assert_paths_prefixed "$SPACE_OUT" "$SPACE_STAGE" "--root with spaces and trailing slashes"
-grep -Fxq "       ${SPACE_STAGE}/etc/sandbox-broker/config.toml   (root:sandbox-broker, 0640)" "$SPACE_OUT" \
+grep -Fxq "       ${SPACE_STAGE}/etc/hostside/config.toml   (root:hostside, 0640)" "$SPACE_OUT" \
     || fail "--root with spaces and trailing slashes did not prefix a summary's path with the root once, without the slashes"
-assert_entry f "${SPACE_STAGE}/opt/sandbox-broker/sandbox-broker" "0:0" "755"
-assert_entry f "${SPACE_STAGE}/etc/tmpfiles.d/sandbox-broker-clients.conf" "0:0" "644"
-assert_entry f "${SPACE_STAGE}/etc/tmpfiles.d/sb-cap-callers.conf" "0:0" "644"
-assert_user_present "$SPACE_STAGE" sandbox-broker
-assert_user_present "$SPACE_STAGE" sb-cap
+assert_entry f "${SPACE_STAGE}/opt/hostside/hostsided" "0:0" "755"
+assert_entry f "${SPACE_STAGE}/etc/tmpfiles.d/hostside-clients.conf" "0:0" "644"
+assert_entry f "${SPACE_STAGE}/etc/tmpfiles.d/hostside-gateway-callers.conf" "0:0" "644"
+assert_user_present "$SPACE_STAGE" hostside
+assert_user_present "$SPACE_STAGE" hostside-gateway
 
 "${FAKE_REPO}/scripts/install.sh" --uninstall --root "${SPACE_STAGE}/" > /dev/null
-assert_absent "${SPACE_STAGE}/opt/sandbox-broker/sandbox-broker"
-assert_entry f "${SPACE_STAGE}/etc/tmpfiles.d/sb-cap-callers.conf" "0:0" "644"
+assert_absent "${SPACE_STAGE}/opt/hostside/hostsided"
+assert_entry f "${SPACE_STAGE}/etc/tmpfiles.d/hostside-gateway-callers.conf" "0:0" "644"
 
 "${FAKE_REPO}/scripts/install.sh" --uninstall --purge --yes --root "${SPACE_STAGE}/" > /dev/null
-assert_absent "${SPACE_STAGE}/etc/sandbox-broker"
-assert_absent "${SPACE_STAGE}/etc/tmpfiles.d/sb-cap-callers.conf"
-assert_user_absent "$SPACE_STAGE" sandbox-broker
-assert_group_absent "$SPACE_STAGE" sandbox-broker
-assert_user_absent "$SPACE_STAGE" sb-cap
-assert_group_absent "$SPACE_STAGE" sb-cap
+assert_absent "${SPACE_STAGE}/etc/hostside"
+assert_absent "${SPACE_STAGE}/etc/tmpfiles.d/hostside-gateway-callers.conf"
+assert_user_absent "$SPACE_STAGE" hostside
+assert_group_absent "$SPACE_STAGE" hostside
+assert_user_absent "$SPACE_STAGE" hostside-gateway
+assert_group_absent "$SPACE_STAGE" hostside-gateway
 
 printf '== 13. failed deletions continue, report failures, exit non-zero, and finish on re-run (defect 1)\n'
 FAIL_STAGE="${TMP_DIR}/fail-stage"
 mkdir -p "$FAIL_STAGE"
 "${FAKE_REPO}/scripts/install.sh" --root "$FAIL_STAGE" --cache "$FAKE_CACHE" > /dev/null
 
-FAIL_BROKER_GID=$(awk -F: '$1 == "sandbox-broker" { print $3; exit }' "${FAIL_STAGE}/etc/group")
+FAIL_BROKER_GID=$(awk -F: '$1 == "hostside" { print $3; exit }' "${FAIL_STAGE}/etc/group")
 # Blocker 1 (step 2): rm -f fails on a directory even as root.
-rm -f "${FAIL_STAGE}/opt/sb-runner/firecracker"
-mkdir "${FAIL_STAGE}/opt/sb-runner/firecracker"
+rm -f "${FAIL_STAGE}/opt/hostside-runner/firecracker"
+mkdir "${FAIL_STAGE}/opt/hostside-runner/firecracker"
 # Blocker 2 (step 5): groupdel refuses to remove a group that is another user's primary group.
 printf 'blocker-client:x:1002:%s:blocker:/home/blocker:/bin/sh\n' "$FAIL_BROKER_GID" >> "${FAIL_STAGE}/etc/passwd"
 
@@ -1487,52 +1488,52 @@ if "${FAKE_REPO}/scripts/install.sh" --uninstall --purge --yes --root "$FAIL_STA
     fail "purge with blocked deletions should have exited non-zero"
 fi
 grep -Fq 'Failed to remove:' "$FAIL_ERR" || fail "purge failure summary missing on stderr"
-grep -Fq "${FAIL_STAGE}/opt/sb-runner/firecracker" "$FAIL_ERR" || fail "blocked file missing from failure summary"
-grep -Fq 'group: sandbox-broker' "$FAIL_ERR" || fail "blocked group missing from failure summary"
+grep -Fq "${FAIL_STAGE}/opt/hostside-runner/firecracker" "$FAIL_ERR" || fail "blocked file missing from failure summary"
+grep -Fq 'group: hostside' "$FAIL_ERR" || fail "blocked group missing from failure summary"
 # The /opt directory that stayed, its blocked file in it, is under Kept (not empty).
 grep -Fq 'Kept (not empty):' "$FAIL_OUT" || fail "purge with a blocked file did not list the directory that stayed"
-grep -Fxq "  ${FAIL_STAGE}/opt/sb-runner" "$FAIL_OUT" || fail "the /opt directory with the blocked file was not listed under Kept (not empty)"
+grep -Fxq "  ${FAIL_STAGE}/opt/hostside-runner" "$FAIL_OUT" || fail "the /opt directory with the blocked file was not listed under Kept (not empty)"
 assert_paths_prefixed "$FAIL_OUT" "$FAIL_STAGE" "purge with blocked deletions (stdout)"
 
 # Everything unblocked after the failures must still have been deleted.
-assert_absent "${FAIL_STAGE}/opt/sb-cap/sb-cap"
-assert_absent "${FAIL_STAGE}/etc/sandbox-broker"
-assert_absent "${FAIL_STAGE}/etc/sb-cap"
-assert_absent "${FAIL_STAGE}/var/lib/sb-runner"
-assert_user_absent "$FAIL_STAGE" sandbox-broker
-assert_group_present "$FAIL_STAGE" sandbox-broker
-assert_user_absent "$FAIL_STAGE" sb-cap
-assert_group_absent "$FAIL_STAGE" sb-cap
+assert_absent "${FAIL_STAGE}/opt/hostside-gateway/hostside-gateway"
+assert_absent "${FAIL_STAGE}/etc/hostside"
+assert_absent "${FAIL_STAGE}/etc/hostside-gateway"
+assert_absent "${FAIL_STAGE}/var/lib/hostside-runner"
+assert_user_absent "$FAIL_STAGE" hostside
+assert_group_present "$FAIL_STAGE" hostside
+assert_user_absent "$FAIL_STAGE" hostside-gateway
+assert_group_absent "$FAIL_STAGE" hostside-gateway
 
 # Clear both blockers and verify a re-run finishes cleanly.
-rmdir "${FAIL_STAGE}/opt/sb-runner/firecracker"
+rmdir "${FAIL_STAGE}/opt/hostside-runner/firecracker"
 # grep exits 1 when no line is left (the purge already removed both program users).
 { grep -v '^blocker-client:' "${FAIL_STAGE}/etc/passwd" || true; } > "${FAIL_STAGE}/etc/passwd.tmp"
 mv -f "${FAIL_STAGE}/etc/passwd.tmp" "${FAIL_STAGE}/etc/passwd"
 chmod 0644 "${FAIL_STAGE}/etc/passwd"
 "${FAKE_REPO}/scripts/install.sh" --uninstall --purge --yes --root "$FAIL_STAGE" > /dev/null
-assert_absent "${FAIL_STAGE}/opt/sb-runner"
-assert_group_absent "$FAIL_STAGE" sandbox-broker
+assert_absent "${FAIL_STAGE}/opt/hostside-runner"
+assert_group_absent "$FAIL_STAGE" hostside
 
-printf '== 14. an /etc/sysusers.d and an /opt directory kept when not empty, the same in a --dry-run as in the real run; nothing asked when nothing can be deleted; an install over configs alone; /run/sb-runner the same in three outputs\n'
+printf '== 14. an /etc/sysusers.d and an /opt directory kept when not empty, the same in a --dry-run as in the real run; nothing asked when nothing can be deleted; an install over configs alone; /run/hostside-runner the same in three outputs\n'
 KEEP_STAGE="${TMP_DIR}/keep-stage"
 mkdir -p "$KEEP_STAGE"
 "${FAKE_REPO}/scripts/install.sh" --root "$KEEP_STAGE" --cache "$FAKE_CACHE" > /dev/null
-# Another package's snippet in /etc/sysusers.d, and an operator's file in /opt/sb-runner:
+# Another package's snippet in /etc/sysusers.d, and an operator's file in /opt/hostside-runner:
 # --uninstall and --purge keep both directories and say so, under Kept (not empty).
 printf 'u someone-else - "another package" - -\n' > "${KEEP_STAGE}/etc/sysusers.d/someone-else.conf"
-printf 'operator-file\n' > "${KEEP_STAGE}/opt/sb-runner/extra"
+printf 'operator-file\n' > "${KEEP_STAGE}/opt/hostside-runner/extra"
 KEEP_DRY_UNINSTALL_OUT="${TMP_DIR}/keep-dry-uninstall.out"
 KEEP_UNINSTALL_OUT="${TMP_DIR}/keep-uninstall.out"
 "${FAKE_REPO}/scripts/install.sh" --uninstall --dry-run --root "$KEEP_STAGE" > "$KEEP_DRY_UNINSTALL_OUT"
 "${FAKE_REPO}/scripts/install.sh" --uninstall --root "$KEEP_STAGE" > "$KEEP_UNINSTALL_OUT"
 # A --dry-run removes nothing, yet its Kept list is the real run's, the directory that
 # will not be empty included.
-assert_dry_lists_match "$KEEP_DRY_UNINSTALL_OUT" "$KEEP_UNINSTALL_OUT" "--uninstall with an operator's file in /opt/sb-runner"
-grep -Fxq "  ${KEEP_STAGE}/opt/sb-runner (not empty)" "$KEEP_UNINSTALL_OUT" \
-    || fail "--uninstall did not list /opt/sb-runner, with an operator's file in it, as kept, not empty"
-assert_content "${KEEP_STAGE}/opt/sb-runner/extra" "operator-file"
-assert_absent "${KEEP_STAGE}/opt/sb-runner/sb-runner"
+assert_dry_lists_match "$KEEP_DRY_UNINSTALL_OUT" "$KEEP_UNINSTALL_OUT" "--uninstall with an operator's file in /opt/hostside-runner"
+grep -Fxq "  ${KEEP_STAGE}/opt/hostside-runner (not empty)" "$KEEP_UNINSTALL_OUT" \
+    || fail "--uninstall did not list /opt/hostside-runner, with an operator's file in it, as kept, not empty"
+assert_content "${KEEP_STAGE}/opt/hostside-runner/extra" "operator-file"
+assert_absent "${KEEP_STAGE}/opt/hostside-runner/hostside-runner"
 
 KEEP_DRY_PURGE_OUT="${TMP_DIR}/keep-dry-purge.out"
 KEEP_PURGE_OUT="${TMP_DIR}/keep-purge.out"
@@ -1541,27 +1542,27 @@ setsid -w "${FAKE_REPO}/scripts/install.sh" --uninstall --purge --dry-run --root
 snapshot_stage "$KEEP_STAGE" "$DRY_SNAP_B"
 diff -u "$DRY_SNAP_A" "$DRY_SNAP_B" || fail "--purge --dry-run modified ${KEEP_STAGE}"
 "${FAKE_REPO}/scripts/install.sh" --uninstall --purge --yes --root "$KEEP_STAGE" > "$KEEP_PURGE_OUT"
-assert_dry_lists_match "$KEEP_DRY_PURGE_OUT" "$KEEP_PURGE_OUT" "--purge with a non-empty /etc/sysusers.d and /opt/sb-runner"
+assert_dry_lists_match "$KEEP_DRY_PURGE_OUT" "$KEEP_PURGE_OUT" "--purge with a non-empty /etc/sysusers.d and /opt/hostside-runner"
 assert_paths_prefixed "$KEEP_PURGE_OUT" "$KEEP_STAGE" "--purge with kept directories"
 assert_entry f "${KEEP_STAGE}/etc/sysusers.d/someone-else.conf" "0:0" "644"
-assert_entry f "${KEEP_STAGE}/opt/sb-runner/extra" "0:0" "644"
-assert_absent "${KEEP_STAGE}/etc/sysusers.d/sandbox-broker.conf"
-assert_absent "${KEEP_STAGE}/opt/sb-runner/sb-runner"
+assert_entry f "${KEEP_STAGE}/opt/hostside-runner/extra" "0:0" "644"
+assert_absent "${KEEP_STAGE}/etc/sysusers.d/hostside.conf"
+assert_absent "${KEEP_STAGE}/opt/hostside-runner/hostside-runner"
 # The plan lists what will be deleted: neither the directory with another package's
 # snippet in it nor the one with an operator's file is "(if empty)" there.
 KEEP_PLAN="${TMP_DIR}/keep-purge.plan"
 list_block "$KEEP_PURGE_OUT" 'The following will be permanently deleted:' > "$KEEP_PLAN"
 [ -s "$KEEP_PLAN" ] || fail "purge plan was empty though the configs, the state and the users were there to delete"
-grep -Fxq "${KEEP_STAGE}/var/lib/sb-runner" "$KEEP_PLAN" || fail "purge plan lacked a path that is deletable"
+grep -Fxq "${KEEP_STAGE}/var/lib/hostside-runner" "$KEEP_PLAN" || fail "purge plan lacked a path that is deletable"
 if grep -Fxq "${KEEP_STAGE}/etc/sysusers.d (if empty)" "$KEEP_PLAN"; then
     fail "purge plan listed /etc/sysusers.d (if empty), though another package's snippet stays in it"
 fi
-if grep -Fxq "${KEEP_STAGE}/opt/sb-runner (if empty)" "$KEEP_PLAN"; then
-    fail "purge plan listed /opt/sb-runner (if empty) though an operator's file stays in it"
+if grep -Fxq "${KEEP_STAGE}/opt/hostside-runner (if empty)" "$KEEP_PLAN"; then
+    fail "purge plan listed /opt/hostside-runner (if empty) though an operator's file stays in it"
 fi
 # Once the run is done both are under Kept (not empty), each once.
 grep -Fq 'Kept (not empty):' "$KEEP_PURGE_OUT" || fail "purge kept a non-empty /etc/sysusers.d without saying so"
-diff -u <(printf '  %s\n  %s\n' "${KEEP_STAGE}/opt/sb-runner" "${KEEP_STAGE}/etc/sysusers.d") \
+diff -u <(printf '  %s\n  %s\n' "${KEEP_STAGE}/opt/hostside-runner" "${KEEP_STAGE}/etc/sysusers.d") \
     <(list_block "$KEEP_PURGE_OUT" 'Kept (not empty):' | sed 's/^/  /') \
     || fail "purge's Kept (not empty) list is not exactly the two directories that stayed"
 
@@ -1577,21 +1578,21 @@ if grep -Fq 'The following will be permanently deleted:' "$KEEP_PURGE2_OUT" || g
 fi
 grep -Fxq '27 paths, 2 users and 2 groups were already absent (--verbose lists them).' "$KEEP_PURGE2_OUT" \
     || fail "--purge with nothing to delete did not count the already absent items on one line"
-diff -u <(printf '  %s\n  %s\n' "${KEEP_STAGE}/opt/sb-runner" "${KEEP_STAGE}/etc/sysusers.d") \
+diff -u <(printf '  %s\n  %s\n' "${KEEP_STAGE}/opt/hostside-runner" "${KEEP_STAGE}/etc/sysusers.d") \
     <(list_block "$KEEP_PURGE2_OUT" 'Kept (not empty):' | sed 's/^/  /') \
     || fail "second --purge's Kept (not empty) list is not exactly the two directories that stayed"
 assert_entry f "${KEEP_STAGE}/etc/sysusers.d/someone-else.conf" "0:0" "644"
-assert_entry f "${KEEP_STAGE}/opt/sb-runner/extra" "0:0" "644"
+assert_entry f "${KEEP_STAGE}/opt/hostside-runner/extra" "0:0" "644"
 
 # 14a. Configs written before any install (an operator staging them): the run is an install
 #      over a kept configuration; it says what it kept (the one directory there), made
 #      (the two templates, the other config directory), and replaced nothing.
 CFG_STAGE="${TMP_DIR}/cfg-stage"
-mkdir -p "${CFG_STAGE}/etc/sandbox-broker"
-printf 'broker-config-sentinel\n' > "${CFG_STAGE}/etc/sandbox-broker/config.toml"
+mkdir -p "${CFG_STAGE}/etc/hostside"
+printf 'broker-config-sentinel\n' > "${CFG_STAGE}/etc/hostside/config.toml"
 CFG_INSTALL_OUT="${TMP_DIR}/cfg-install.out"
 "${FAKE_REPO}/scripts/install.sh" --root "$CFG_STAGE" --cache "$FAKE_CACHE" > "$CFG_INSTALL_OUT"
-grep -Fxq "Installed over a kept configuration (found: ${CFG_STAGE}/etc/sandbox-broker/config.toml)." "$CFG_INSTALL_OUT" \
+grep -Fxq "Installed over a kept configuration (found: ${CFG_STAGE}/etc/hostside/config.toml)." "$CFG_INSTALL_OUT" \
     || fail "install over a config alone did not say what it found, as an install over a kept configuration"
 if grep -Fq 'Upgraded an existing install' "$CFG_INSTALL_OUT"; then
     fail "install over a config alone called itself an upgrade of an existing install"
@@ -1601,19 +1602,19 @@ grep -Fxq "Replaced: nothing, as none of the project's files was there; all of t
 if grep -Fq 'Installed anew' "$CFG_INSTALL_OUT"; then
     fail "install over a config alone printed an 'Installed anew' line"
 fi
-# Kept: the one config directory there (not /etc/sb-cap, which the run made); created now:
+# Kept: the one config directory there (not /etc/hostside-gateway, which the run made); created now:
 # the two templates and that directory, each named as what it is.
-diff -u <(printf '  %s\n' "everything under ${CFG_STAGE}/etc/sandbox-broker (configs, fragments, keys)") \
+diff -u <(printf '  %s\n' "everything under ${CFG_STAGE}/etc/hostside (configs, fragments, keys)") \
     <(list_block "$CFG_INSTALL_OUT" 'Kept, untouched:' | sed 's/^/  /') \
     || fail "install over a config alone did not list as kept exactly the one config directory there"
 CFG_CREATED="${TMP_DIR}/cfg-created.list"
 cat > "$CFG_CREATED" <<EOF
-  ${CFG_STAGE}/etc/tmpfiles.d/sandbox-broker-clients.conf (a commented template, never to be replaced)
-  ${CFG_STAGE}/etc/tmpfiles.d/sb-cap-callers.conf (a commented template, never to be replaced)
-  ${CFG_STAGE}/etc/sb-cap (a directory; its conf.d/ and keys/ are empty: no config file is written)
+  ${CFG_STAGE}/etc/tmpfiles.d/hostside-clients.conf (a commented template, never to be replaced)
+  ${CFG_STAGE}/etc/tmpfiles.d/hostside-gateway-callers.conf (a commented template, never to be replaced)
+  ${CFG_STAGE}/etc/hostside-gateway (a directory; its conf.d/ and keys/ are empty: no config file is written)
 EOF
 diff -u "$CFG_CREATED" <(list_block "$CFG_INSTALL_OUT" 'Created now:' | sed 's/^/  /') \
-    || fail "install over a config alone did not list as created the two templates and /etc/sb-cap, in that order"
+    || fail "install over a config alone did not list as created the two templates and /etc/hostside-gateway, in that order"
 if grep -Fq 'Created now:' "$CFG_INSTALL_OUT" && grep -Fq '/var/lib/' <(list_block "$CFG_INSTALL_OUT" 'Created now:'); then
     fail "install over a config alone listed a state directory as created (the kernel and the image are installed anew)"
 fi
@@ -1623,55 +1624,55 @@ if grep -Fq 'Write your configs' "$CFG_INSTALL_OUT"; then
     fail "install over a config alone printed the config step though a config exists"
 fi
 assert_paths_prefixed "$CFG_INSTALL_OUT" "$CFG_STAGE" "install over a config alone"
-assert_content "${CFG_STAGE}/etc/sandbox-broker/config.toml" "broker-config-sentinel"
+assert_content "${CFG_STAGE}/etc/hostside/config.toml" "broker-config-sentinel"
 
 # The operator removes the callers template: the next run, now an upgrade (the units are
 # there), keeps the clients file and makes the callers file anew, and says which is which.
-rm -f "${CFG_STAGE}/etc/tmpfiles.d/sb-cap-callers.conf"
+rm -f "${CFG_STAGE}/etc/tmpfiles.d/hostside-gateway-callers.conf"
 "${FAKE_REPO}/scripts/install.sh" --root "$CFG_STAGE" --cache "$FAKE_CACHE" > "$CFG_INSTALL_OUT"
-grep -Fxq "Upgraded an existing install (found: ${CFG_STAGE}/etc/systemd/system/sandbox-broker.service)." "$CFG_INSTALL_OUT" \
+grep -Fxq "Upgraded an existing install (found: ${CFG_STAGE}/etc/systemd/system/hostsided.service)." "$CFG_INSTALL_OUT" \
     || fail "second install over the staged config did not find the units first"
 cat > "$CFG_CREATED" <<EOF
-  everything under ${CFG_STAGE}/etc/sandbox-broker and ${CFG_STAGE}/etc/sb-cap (configs, fragments, keys)
-  ${CFG_STAGE}/etc/tmpfiles.d/sandbox-broker-clients.conf (yours, never replaced)
-  everything under ${CFG_STAGE}/var/lib/sb-runner but the kernel file and the guest image
+  everything under ${CFG_STAGE}/etc/hostside and ${CFG_STAGE}/etc/hostside-gateway (configs, fragments, keys)
+  ${CFG_STAGE}/etc/tmpfiles.d/hostside-clients.conf (yours, never replaced)
+  everything under ${CFG_STAGE}/var/lib/hostside-runner but the kernel file and the guest image
 EOF
-# (/var/lib/sandbox-broker and /var/lib/sb-cap were never made: not named.)
+# (/var/lib/hostside and /var/lib/hostside-gateway were never made: not named.)
 diff -u "$CFG_CREATED" <(list_block "$CFG_INSTALL_OUT" 'Kept, untouched:' | sed 's/^/  /') \
     || fail "second install did not list as kept exactly the config directories, the clients file and the runner's state directory"
-diff -u <(printf '  %s\n' "${CFG_STAGE}/etc/tmpfiles.d/sb-cap-callers.conf (a commented template, never to be replaced)") \
+diff -u <(printf '  %s\n' "${CFG_STAGE}/etc/tmpfiles.d/hostside-gateway-callers.conf (a commented template, never to be replaced)") \
     <(list_block "$CFG_INSTALL_OUT" 'Created now:' | sed 's/^/  /') \
     || fail "second install did not list the callers file alone as created now"
-grep -Fxq "Created ${CFG_STAGE}/etc/tmpfiles.d/sb-cap-callers.conf (add host-caller socket directories there; never overwritten)." "$CFG_INSTALL_OUT" \
+grep -Fxq "Created ${CFG_STAGE}/etc/tmpfiles.d/hostside-gateway-callers.conf (add host-caller socket directories there; never overwritten)." "$CFG_INSTALL_OUT" \
     || fail "second install did not say in its actions that it made the callers file"
-assert_entry f "${CFG_STAGE}/etc/tmpfiles.d/sb-cap-callers.conf" "0:0" "644"
+assert_entry f "${CFG_STAGE}/etc/tmpfiles.d/hostside-gateway-callers.conf" "0:0" "644"
 assert_paths_prefixed "$CFG_INSTALL_OUT" "$CFG_STAGE" "second install over the staged config"
 
-# 14b. /run/sb-runner: one line, the same, in a --dry-run and an --uninstall; in no list of
+# 14b. /run/hostside-runner: one line, the same, in a --dry-run and an --uninstall; in no list of
 #      the three (dry-run, uninstall, then purge); and the directory itself untouched under --root.
 RUN_STAGE="${TMP_DIR}/run-stage"
 mkdir -p "$RUN_STAGE"
 "${FAKE_REPO}/scripts/install.sh" --root "$RUN_STAGE" --cache "$FAKE_CACHE" > /dev/null
-install -d -m 0755 "${RUN_STAGE}/run/sb-runner"
-printf 'runner-sock-sentinel\n' > "${RUN_STAGE}/run/sb-runner/api.sock"
-RUN_NOTE="${RUN_STAGE}/run/sb-runner is the RuntimeDirectory= of the runner unit: systemd removes it when the unit stops, so it is neither kept nor deleted here."
+install -d -m 0755 "${RUN_STAGE}/run/hostside-runner"
+printf 'runner-sock-sentinel\n' > "${RUN_STAGE}/run/hostside-runner/api.sock"
+RUN_NOTE="${RUN_STAGE}/run/hostside-runner is the RuntimeDirectory= of the runner unit: systemd removes it when the unit stops, so it is neither kept nor deleted here."
 RUN_DRY_OUT="${TMP_DIR}/run-dry.out"
 "${FAKE_REPO}/scripts/install.sh" --uninstall --dry-run --root "$RUN_STAGE" > "$RUN_DRY_OUT"
-grep -Fxq "$RUN_NOTE" "$RUN_DRY_OUT" || fail "--uninstall --dry-run lacked the one line about /run/sb-runner"
-[ "$(grep -Fc '/run/sb-runner' "$RUN_DRY_OUT")" -eq 1 ] || fail "--uninstall --dry-run listed /run/sb-runner under Kept as well as in its one line"
-assert_content "${RUN_STAGE}/run/sb-runner/api.sock" "runner-sock-sentinel"
+grep -Fxq "$RUN_NOTE" "$RUN_DRY_OUT" || fail "--uninstall --dry-run lacked the one line about /run/hostside-runner"
+[ "$(grep -Fc '/run/hostside-runner' "$RUN_DRY_OUT")" -eq 1 ] || fail "--uninstall --dry-run listed /run/hostside-runner under Kept as well as in its one line"
+assert_content "${RUN_STAGE}/run/hostside-runner/api.sock" "runner-sock-sentinel"
 RUN_UNINSTALL_OUT="${TMP_DIR}/run-uninstall.out"
 "${FAKE_REPO}/scripts/install.sh" --uninstall --root "$RUN_STAGE" > "$RUN_UNINSTALL_OUT"
-grep -Fxq "$RUN_NOTE" "$RUN_UNINSTALL_OUT" || fail "--uninstall lacked the one line about /run/sb-runner"
-[ "$(grep -Fc '/run/sb-runner' "$RUN_UNINSTALL_OUT")" -eq 1 ] || fail "--uninstall mentioned /run/sb-runner beyond its one line"
-assert_content "${RUN_STAGE}/run/sb-runner/api.sock" "runner-sock-sentinel"
+grep -Fxq "$RUN_NOTE" "$RUN_UNINSTALL_OUT" || fail "--uninstall lacked the one line about /run/hostside-runner"
+[ "$(grep -Fc '/run/hostside-runner' "$RUN_UNINSTALL_OUT")" -eq 1 ] || fail "--uninstall mentioned /run/hostside-runner beyond its one line"
+assert_content "${RUN_STAGE}/run/hostside-runner/api.sock" "runner-sock-sentinel"
 RUN_PURGE_OUT="${TMP_DIR}/run-purge.out"
 "${FAKE_REPO}/scripts/install.sh" --uninstall --purge --yes --root "$RUN_STAGE" > "$RUN_PURGE_OUT"
-if grep -Fq '/run/sb-runner' "$RUN_PURGE_OUT"; then
-    fail "--purge after --uninstall mentioned /run/sb-runner (it is neither kept, nor deleted, nor already absent)"
+if grep -Fq '/run/hostside-runner' "$RUN_PURGE_OUT"; then
+    fail "--purge after --uninstall mentioned /run/hostside-runner (it is neither kept, nor deleted, nor already absent)"
 fi
-assert_entry d "${RUN_STAGE}/run/sb-runner" "0:0" "755"
-assert_content "${RUN_STAGE}/run/sb-runner/api.sock" "runner-sock-sentinel"
+assert_entry d "${RUN_STAGE}/run/hostside-runner" "0:0" "755"
+assert_content "${RUN_STAGE}/run/hostside-runner/api.sock" "runner-sock-sentinel"
 
 printf '== 15. live / install, --check, and live --uninstall/--purge with stub systemctl (%s)\n' "$CONTAINER_REASON"
 if [ ! -d /run/systemd/system ]; then
@@ -1718,7 +1719,7 @@ case "$cmd" in
         ;;
     daemon-reload)
         state="absent"
-        for u in sandbox-broker.service sb-runner.service sb-cap.service; do
+        for u in hostsided.service hostside-runner.service hostside-gateway.service; do
             if [ -e "/etc/systemd/system/${u}" ] || [ -L "/etc/systemd/system/${u}" ]; then
                 state="present"
                 break
@@ -1752,7 +1753,7 @@ grep -Fxq 'Installed hostside binaries, images, users, units, tmpfiles and confi
     || fail "live first install did not print the first install's heading"
 grep -Fxq 'No config files were written and no services were enabled or started.' "$LIVE_INSTALL_OUT" \
     || fail "live first install did not print a first install's summary"
-grep -Fxq '       /etc/sandbox-broker/config.toml   (root:sandbox-broker, 0640)' "$LIVE_INSTALL_OUT" \
+grep -Fxq '       /etc/hostside/config.toml   (root:hostside, 0640)' "$LIVE_INSTALL_OUT" \
     || fail "live first install's config step did not name the host's config path"
 grep -Fxq '  3. Enable and start the units you use:' "$LIVE_INSTALL_OUT" \
     || fail "live first install's summary lacked the enable step"
@@ -1767,19 +1768,19 @@ else
     [ -d /etc/sysusers.d ] && [ ! -L /etc/sysusers.d ] || fail "/etc/sysusers.d, there before, is not a directory after the live install"
 fi
 
-LIVE_BROKER_UID=$(getent passwd sandbox-broker | cut -d: -f3)
-LIVE_BROKER_GID=$(getent group sandbox-broker | cut -d: -f3)
-LIVE_CAP_UID=$(getent passwd sb-cap | cut -d: -f3)
-LIVE_CAP_GID=$(getent group sb-cap | cut -d: -f3)
+LIVE_BROKER_UID=$(getent passwd hostside | cut -d: -f3)
+LIVE_BROKER_GID=$(getent group hostside | cut -d: -f3)
+LIVE_CAP_UID=$(getent passwd hostside-gateway | cut -d: -f3)
+LIVE_CAP_GID=$(getent group hostside-gateway | cut -d: -f3)
 [ -n "$LIVE_BROKER_UID" ] && [ -n "$LIVE_CAP_UID" ] || fail "live install did not create system users"
 assert_entry f /usr/local/bin/hostside "0:0" "755"
 assert_entry f /usr/local/lib/hostside/hostside.sha256 "0:0" "644"
 
 # 15a. --check against fake binaries printing their uid/gid and --check-config argument.
 for bin_path in \
-    /opt/sb-runner/sb-runner \
-    /opt/sb-cap/sb-cap \
-    /opt/sandbox-broker/sandbox-broker; do
+    /opt/hostside-runner/hostside-runner \
+    /opt/hostside-gateway/hostside-gateway \
+    /opt/hostside/hostsided; do
     cat <<'EOF' > "$bin_path"
 #!/bin/sh
 printf 'CHECK_BIN=%s UID=%s GID=%s ARGS=%s\n' "$0" "$(id -u)" "$(id -g)" "$*"
@@ -1789,29 +1790,29 @@ EOF
 done
 
 CHECK_OUT="${TMP_DIR}/check.out"
-# Without /etc/sb-cap/config.toml, sb-cap must be skipped while runner and broker run.
+# Without /etc/hostside-gateway/config.toml, hostside-gateway must be skipped while runner and broker run.
 "${FAKE_REPO}/scripts/install.sh" --check > "$CHECK_OUT"
-grep -Fxq "CHECK_BIN=/opt/sb-runner/sb-runner UID=0 GID=0 ARGS=--check-config /etc/sandbox-broker/runner.toml" "$CHECK_OUT" \
-    || fail "--check did not invoke sb-runner as root with runner.toml"
-grep -Fq "skipping sb-cap: /etc/sb-cap/config.toml does not exist" "$CHECK_OUT" \
-    || fail "--check did not skip sb-cap when /etc/sb-cap/config.toml is absent"
-if grep -Fq "CHECK_BIN=/opt/sb-cap/sb-cap" "$CHECK_OUT"; then
-    fail "--check invoked sb-cap even though /etc/sb-cap/config.toml was absent"
+grep -Fxq "CHECK_BIN=/opt/hostside-runner/hostside-runner UID=0 GID=0 ARGS=--check-config /etc/hostside/runner.toml" "$CHECK_OUT" \
+    || fail "--check did not invoke hostside-runner as root with runner.toml"
+grep -Fq "skipping hostside-gateway: /etc/hostside-gateway/config.toml does not exist" "$CHECK_OUT" \
+    || fail "--check did not skip hostside-gateway when /etc/hostside-gateway/config.toml is absent"
+if grep -Fq "CHECK_BIN=/opt/hostside-gateway/hostside-gateway" "$CHECK_OUT"; then
+    fail "--check invoked hostside-gateway even though /etc/hostside-gateway/config.toml was absent"
 fi
-grep -Fxq "CHECK_BIN=/opt/sandbox-broker/sandbox-broker UID=${LIVE_BROKER_UID} GID=${LIVE_BROKER_GID} ARGS=--check-config /etc/sandbox-broker/config.toml" "$CHECK_OUT" \
-    || fail "--check did not invoke sandbox-broker as sandbox-broker with config.toml"
+grep -Fxq "CHECK_BIN=/opt/hostside/hostsided UID=${LIVE_BROKER_UID} GID=${LIVE_BROKER_GID} ARGS=--check-config /etc/hostside/config.toml" "$CHECK_OUT" \
+    || fail "--check did not invoke hostsided as hostside with config.toml"
 
-# With /etc/sb-cap/config.toml present, all three must run under their respective users.
-printf '# test cap config\n' > /etc/sb-cap/config.toml
-chown "0:${LIVE_CAP_GID}" /etc/sb-cap/config.toml
-chmod 0640 /etc/sb-cap/config.toml
+# With /etc/hostside-gateway/config.toml present, all three must run under their respective users.
+printf '# test cap config\n' > /etc/hostside-gateway/config.toml
+chown "0:${LIVE_CAP_GID}" /etc/hostside-gateway/config.toml
+chmod 0640 /etc/hostside-gateway/config.toml
 "${FAKE_REPO}/scripts/install.sh" --check > "$CHECK_OUT"
-grep -Fxq "CHECK_BIN=/opt/sb-runner/sb-runner UID=0 GID=0 ARGS=--check-config /etc/sandbox-broker/runner.toml" "$CHECK_OUT" \
-    || fail "--check (with cap) did not invoke sb-runner as root"
-grep -Fxq "CHECK_BIN=/opt/sb-cap/sb-cap UID=${LIVE_CAP_UID} GID=${LIVE_CAP_GID} ARGS=--check-config /etc/sb-cap/config.toml" "$CHECK_OUT" \
-    || fail "--check (with cap) did not invoke sb-cap as sb-cap with /etc/sb-cap/config.toml"
-grep -Fxq "CHECK_BIN=/opt/sandbox-broker/sandbox-broker UID=${LIVE_BROKER_UID} GID=${LIVE_BROKER_GID} ARGS=--check-config /etc/sandbox-broker/config.toml" "$CHECK_OUT" \
-    || fail "--check (with cap) did not invoke sandbox-broker as sandbox-broker"
+grep -Fxq "CHECK_BIN=/opt/hostside-runner/hostside-runner UID=0 GID=0 ARGS=--check-config /etc/hostside/runner.toml" "$CHECK_OUT" \
+    || fail "--check (with cap) did not invoke hostside-runner as root"
+grep -Fxq "CHECK_BIN=/opt/hostside-gateway/hostside-gateway UID=${LIVE_CAP_UID} GID=${LIVE_CAP_GID} ARGS=--check-config /etc/hostside-gateway/config.toml" "$CHECK_OUT" \
+    || fail "--check (with cap) did not invoke hostside-gateway as hostside-gateway with /etc/hostside-gateway/config.toml"
+grep -Fxq "CHECK_BIN=/opt/hostside/hostsided UID=${LIVE_BROKER_UID} GID=${LIVE_BROKER_GID} ARGS=--check-config /etc/hostside/config.toml" "$CHECK_OUT" \
+    || fail "--check (with cap) did not invoke hostsided as hostside"
 
 # --check --dry-run must print commands without running the fake binaries.
 "${FAKE_REPO}/scripts/install.sh" --check --dry-run > "$CHECK_OUT"
@@ -1821,38 +1822,38 @@ if grep -Fq "CHECK_BIN=" "$CHECK_OUT"; then
 fi
 
 # Failing check propagates non-zero exit while still checking remaining services.
-cat <<'EOF' > /opt/sb-cap/sb-cap
+cat <<'EOF' > /opt/hostside-gateway/hostside-gateway
 #!/bin/sh
 printf 'CHECK_BIN=%s FAILED\n' "$0"
 exit 1
 EOF
-chmod 0755 /opt/sb-cap/sb-cap
+chmod 0755 /opt/hostside-gateway/hostside-gateway
 if "${FAKE_REPO}/scripts/install.sh" --check > "$CHECK_OUT"; then
-    fail "--check should have failed when sb-cap --check-config exited non-zero"
+    fail "--check should have failed when hostside-gateway --check-config exited non-zero"
 fi
-grep -Fxq "CHECK_BIN=/opt/sandbox-broker/sandbox-broker UID=${LIVE_BROKER_UID} GID=${LIVE_BROKER_GID} ARGS=--check-config /etc/sandbox-broker/config.toml" "$CHECK_OUT" \
-    || fail "--check stopped early instead of checking sandbox-broker after sb-cap failed"
+grep -Fxq "CHECK_BIN=/opt/hostside/hostsided UID=${LIVE_BROKER_UID} GID=${LIVE_BROKER_GID} ARGS=--check-config /etc/hostside/config.toml" "$CHECK_OUT" \
+    || fail "--check stopped early instead of checking hostsided after hostside-gateway failed"
 
 # 15a'. A live upgrade (it puts the built files back over the --check stand-ins) with the
 # runner and the broker enabled: their wants links are what systemctl enable makes, and
 # the stub's is-enabled reads them. The script asks systemctl, so the advice is a restart
 # for those two and enable --now for the gateway alone. The configs
 # exist now, so there is no config step.
-printf '# runner config\n' > /etc/sandbox-broker/runner.toml
-chown 0:0 /etc/sandbox-broker/runner.toml
-chmod 0644 /etc/sandbox-broker/runner.toml
-printf '# broker config\n' > /etc/sandbox-broker/config.toml
-chown "0:${LIVE_BROKER_GID}" /etc/sandbox-broker/config.toml
-chmod 0640 /etc/sandbox-broker/config.toml
+printf '# runner config\n' > /etc/hostside/runner.toml
+chown 0:0 /etc/hostside/runner.toml
+chmod 0644 /etc/hostside/runner.toml
+printf '# broker config\n' > /etc/hostside/config.toml
+chown "0:${LIVE_BROKER_GID}" /etc/hostside/config.toml
+chmod 0640 /etc/hostside/config.toml
 install -d -m 0755 /etc/systemd/system/multi-user.target.wants
-ln -sf /etc/systemd/system/sb-runner.service /etc/systemd/system/multi-user.target.wants/sb-runner.service
-ln -sf /etc/systemd/system/sandbox-broker.service /etc/systemd/system/multi-user.target.wants/sandbox-broker.service
+ln -sf /etc/systemd/system/hostside-runner.service /etc/systemd/system/multi-user.target.wants/hostside-runner.service
+ln -sf /etc/systemd/system/hostsided.service /etc/systemd/system/multi-user.target.wants/hostsided.service
 : > "$SYSTEMCTL_LOG"
 LIVE_UPGRADE_OUT="${TMP_DIR}/live-upgrade.out"
 PATH="${STUB_BIN}:${PATH}" SYSTEMCTL_LOG="$SYSTEMCTL_LOG" \
     "${FAKE_REPO}/scripts/install.sh" --cache "$FAKE_CACHE" > "$LIVE_UPGRADE_OUT"
 assert_content "$SYSTEMCTL_LOG" "daemon-reload (units=present)"
-grep -Fxq 'Upgraded an existing install (found: /etc/systemd/system/sandbox-broker.service).' "$LIVE_UPGRADE_OUT" \
+grep -Fxq 'Upgraded an existing install (found: /etc/systemd/system/hostsided.service).' "$LIVE_UPGRADE_OUT" \
     || fail "live upgrade did not print the upgrade summary's heading"
 grep -Fxq 'systemctl daemon-reload was run (the 3 units are as they were).' "$LIVE_UPGRADE_OUT" \
     || fail "live upgrade did not say daemon-reload was run by the script"
@@ -1861,20 +1862,20 @@ grep -Fxq '  1. Validate the configs against the new binaries:' "$LIVE_UPGRADE_O
 if grep -Fq 'Write your configs' "$LIVE_UPGRADE_OUT"; then
     fail "live upgrade with configs printed the config step"
 fi
-grep -Fxq '  2. Restart each enabled service when it may take its new binary (a stopped one starts; a restart of sb-runner ends every guest):' "$LIVE_UPGRADE_OUT" \
+grep -Fxq '  2. Restart each enabled service when it may take its new binary (a stopped one starts; a restart of hostside-runner ends every guest):' "$LIVE_UPGRADE_OUT" \
     || fail "live upgrade with the runner and the broker enabled did not advise their restart"
-grep -Fxq '       sudo systemctl restart sb-runner sandbox-broker' "$LIVE_UPGRADE_OUT" \
+grep -Fxq '       sudo systemctl restart hostside-runner hostsided' "$LIVE_UPGRADE_OUT" \
     || fail "live upgrade with the runner and the broker enabled named other units to restart"
-grep -Fxq '  3. Not enabled: sb-cap. Enable and start the ones you use, when you use them:' "$LIVE_UPGRADE_OUT" \
+grep -Fxq '  3. Not enabled: hostside-gateway. Enable and start the ones you use, when you use them:' "$LIVE_UPGRADE_OUT" \
     || fail "live upgrade with the gateway not enabled did not say so"
-grep -Fxq '       sudo systemctl enable --now sb-cap' "$LIVE_UPGRADE_OUT" \
+grep -Fxq '       sudo systemctl enable --now hostside-gateway' "$LIVE_UPGRADE_OUT" \
     || fail "live upgrade with the gateway not enabled did not advise enable --now for it alone"
-grep -Fxq '  /etc/tmpfiles.d/sandbox-broker-clients.conf (yours, never replaced)' "$LIVE_UPGRADE_OUT" \
+grep -Fxq '  /etc/tmpfiles.d/hostside-clients.conf (yours, never replaced)' "$LIVE_UPGRADE_OUT" \
     || fail "live upgrade did not name the clients file as kept, with the host's path"
 if grep -Fq 'Staged under' "$LIVE_UPGRADE_OUT"; then
     fail "live upgrade printed the --root note"
 fi
-assert_content /opt/sb-cap/sb-cap "v2-sb-cap"
+assert_content /opt/hostside-gateway/hostside-gateway "v2-hostside-gateway"
 
 # Without systemctl on PATH (a host without systemd, where a --dry-run alone runs on a
 # live /: section 1), the summary cannot say which units are enabled, and the two the
@@ -1884,15 +1885,15 @@ assert_content /opt/sb-cap/sb-cap "v2-sb-cap"
 : > "$SYSTEMCTL_LOG"
 LIVE_NOSYS_DRY_OUT="${TMP_DIR}/live-nosys-dry.out"
 PATH="${NOSYS_BIN}" "${FAKE_REPO}/scripts/install.sh" --dry-run --cache "$FAKE_CACHE" > "$LIVE_NOSYS_DRY_OUT"
-grep -Fxq 'Upgraded an existing install (found: /etc/systemd/system/sandbox-broker.service).' "$LIVE_NOSYS_DRY_OUT" \
+grep -Fxq 'Upgraded an existing install (found: /etc/systemd/system/hostsided.service).' "$LIVE_NOSYS_DRY_OUT" \
     || fail "a --dry-run without systemctl on PATH did not print the upgrade summary's heading"
-grep -Fxq '  2. Could not ask systemctl which units are enabled. For each service you use that is enabled, restart it when it may take its new binary (a stopped one starts; a restart of sb-runner ends every guest):' "$LIVE_NOSYS_DRY_OUT" \
+grep -Fxq '  2. Could not ask systemctl which units are enabled. For each service you use that is enabled, restart it when it may take its new binary (a stopped one starts; a restart of hostside-runner ends every guest):' "$LIVE_NOSYS_DRY_OUT" \
     || fail "a --dry-run without systemctl on PATH did not say it could not ask which units are enabled"
 for cmd in \
-    '       sudo systemctl restart sb-runner sandbox-broker' \
-    '       sudo systemctl restart sb-cap sb-runner sandbox-broker' \
-    '       sudo systemctl enable --now sb-runner sandbox-broker' \
-    '       sudo systemctl enable --now sb-cap sb-runner sandbox-broker'; do
+    '       sudo systemctl restart hostside-runner hostsided' \
+    '       sudo systemctl restart hostside-gateway hostside-runner hostsided' \
+    '       sudo systemctl enable --now hostside-runner hostsided' \
+    '       sudo systemctl enable --now hostside-gateway hostside-runner hostsided'; do
     grep -Fxq "$cmd" "$LIVE_NOSYS_DRY_OUT" || fail "a --dry-run without systemctl on PATH lacked the command: $cmd"
 done
 if grep -Fq 'None of the three units is enabled' "$LIVE_NOSYS_DRY_OUT" || grep -Fq 'Not enabled: ' "$LIVE_NOSYS_DRY_OUT"; then
@@ -1901,43 +1902,43 @@ fi
 if [ -s "$SYSTEMCTL_LOG" ]; then
     fail "a --dry-run without systemctl on PATH called the stub"
 fi
-assert_content /opt/sb-cap/sb-cap "v2-sb-cap"
+assert_content /opt/hostside-gateway/hostside-gateway "v2-hostside-gateway"
 
 # 15b. Live --uninstall without --root must stop, disable, remove units, then daemon-reload in order.
 : > "$SYSTEMCTL_LOG"
 LIVE_UNINSTALL_OUT="${TMP_DIR}/live-uninstall.out"
 PATH="${STUB_BIN}:${PATH}" SYSTEMCTL_LOG="$SYSTEMCTL_LOG" \
     "${FAKE_REPO}/scripts/install.sh" --uninstall > "$LIVE_UNINSTALL_OUT"
-# The runner's unit was there: the one line about /run/sb-runner. --uninstall leaves /etc/sysusers.d.
-grep -Fxq "/run/sb-runner is the RuntimeDirectory= of the runner unit: systemd removes it when the unit stops, so it is neither kept nor deleted here." "$LIVE_UNINSTALL_OUT" \
-    || fail "live --uninstall did not say in one line that it neither keeps nor deletes /run/sb-runner"
-[ "$(grep -Fc '/run/sb-runner' "$LIVE_UNINSTALL_OUT")" -eq 1 ] \
-    || fail "live --uninstall mentioned /run/sb-runner in a list as well as in its one line"
+# The runner's unit was there: the one line about /run/hostside-runner. --uninstall leaves /etc/sysusers.d.
+grep -Fxq "/run/hostside-runner is the RuntimeDirectory= of the runner unit: systemd removes it when the unit stops, so it is neither kept nor deleted here." "$LIVE_UNINSTALL_OUT" \
+    || fail "live --uninstall did not say in one line that it neither keeps nor deletes /run/hostside-runner"
+[ "$(grep -Fc '/run/hostside-runner' "$LIVE_UNINSTALL_OUT")" -eq 1 ] \
+    || fail "live --uninstall mentioned /run/hostside-runner in a list as well as in its one line"
 if grep -q 'already absent' "$LIVE_UNINSTALL_OUT"; then
     fail "live --uninstall found something absent right after an install"
 fi
 
 EXPECTED_SYSTEMCTL="${TMP_DIR}/systemctl.expected"
 cat <<'EOF' > "$EXPECTED_SYSTEMCTL"
-stop sandbox-broker.service (unit=present)
-disable sandbox-broker.service (unit=present)
-stop sb-cap.service (unit=present)
-disable sb-cap.service (unit=present)
-stop sb-runner.service (unit=present)
-disable sb-runner.service (unit=present)
+stop hostsided.service (unit=present)
+disable hostsided.service (unit=present)
+stop hostside-gateway.service (unit=present)
+disable hostside-gateway.service (unit=present)
+stop hostside-runner.service (unit=present)
+disable hostside-runner.service (unit=present)
 daemon-reload (units=absent)
 EOF
 diff -u "$EXPECTED_SYSTEMCTL" "$SYSTEMCTL_LOG" \
     || fail "live --uninstall systemctl call order mismatch"
 
-assert_absent /opt/sandbox-broker
-assert_absent /opt/sb-runner
-assert_absent /opt/sb-cap
-assert_absent /etc/systemd/system/sandbox-broker.service
-assert_absent /etc/systemd/system/sb-runner.service
-assert_absent /etc/systemd/system/sb-cap.service
-assert_entry f /etc/sb-cap/config.toml "0:${LIVE_CAP_GID}" "640"
-assert_entry f /etc/tmpfiles.d/sb-cap-callers.conf "0:0" "644"
+assert_absent /opt/hostside
+assert_absent /opt/hostside-runner
+assert_absent /opt/hostside-gateway
+assert_absent /etc/systemd/system/hostsided.service
+assert_absent /etc/systemd/system/hostside-runner.service
+assert_absent /etc/systemd/system/hostside-gateway.service
+assert_entry f /etc/hostside-gateway/config.toml "0:${LIVE_CAP_GID}" "640"
+assert_entry f /etc/tmpfiles.d/hostside-gateway-callers.conf "0:0" "644"
 # --uninstall leaves /etc/sysusers.d: the one the install made, or the one that was there.
 if [ "$SYSUSERS_DIR_BEFORE" -eq 0 ]; then
     assert_entry d /etc/sysusers.d "0:0" "755"
@@ -1945,10 +1946,10 @@ else
     [ -d /etc/sysusers.d ] && [ ! -L /etc/sysusers.d ] || fail "/etc/sysusers.d, there before, is not a directory after the live --uninstall"
 fi
 # disable took the wants links, as systemctl disable does: nothing is enabled afterwards.
-assert_absent /etc/systemd/system/multi-user.target.wants/sb-runner.service
-assert_absent /etc/systemd/system/multi-user.target.wants/sandbox-broker.service
-getent passwd sandbox-broker >/dev/null || fail "live --uninstall removed user sandbox-broker"
-getent passwd sb-cap >/dev/null || fail "live --uninstall removed user sb-cap"
+assert_absent /etc/systemd/system/multi-user.target.wants/hostside-runner.service
+assert_absent /etc/systemd/system/multi-user.target.wants/hostsided.service
+getent passwd hostside >/dev/null || fail "live --uninstall removed user hostside"
+getent passwd hostside-gateway >/dev/null || fail "live --uninstall removed user hostside-gateway"
 
 # 15c. --root / normalizes to live /; live --uninstall --purge --yes removes everything cleanly.
 : > "$SYSTEMCTL_LOG"
@@ -1959,7 +1960,7 @@ assert_content "$SYSTEMCTL_LOG" "daemon-reload (units=present)"
 # An install over what the --uninstall kept (the kernel, the image, the configs, the
 # templates) on a live /: not an upgrade, for no unit was there. The script asked
 # systemctl: none of the three is enabled, so the advice is enable --now, no restart.
-grep -Fxq "Installed over a kept configuration (found: /var/lib/sb-runner/images/${KERNEL_NAME})." "$LIVE_REINSTALL_OUT" \
+grep -Fxq "Installed over a kept configuration (found: /var/lib/hostside-runner/images/${KERNEL_NAME})." "$LIVE_REINSTALL_OUT" \
     || fail "live re-install after --uninstall did not say what it found, as an install over a kept configuration"
 if grep -Fq 'Upgraded an existing install' "$LIVE_REINSTALL_OUT"; then
     fail "live re-install after --uninstall called itself an upgrade of an existing install"
@@ -1977,20 +1978,20 @@ if grep -Fq 'Write your configs' "$LIVE_REINSTALL_OUT"; then
 fi
 grep -Fxq '  2. None of the three units is enabled. Enable and start the ones you use:' "$LIVE_REINSTALL_OUT" \
     || fail "live re-install after --uninstall did not say that none of the three units is enabled"
-grep -Fxq '       sudo systemctl enable --now sb-runner sandbox-broker' "$LIVE_REINSTALL_OUT" \
+grep -Fxq '       sudo systemctl enable --now hostside-runner hostsided' "$LIVE_REINSTALL_OUT" \
     || fail "live re-install after --uninstall did not advise enable --now"
 if grep -Fq 'sudo systemctl restart' "$LIVE_REINSTALL_OUT"; then
     fail "live re-install after --uninstall advised a restart though the --uninstall disabled the units"
 fi
 for kept in \
-    "everything under /etc/sandbox-broker and /etc/sb-cap (configs, fragments, keys)" \
-    "/etc/tmpfiles.d/sandbox-broker-clients.conf (yours, never replaced)" \
-    "/etc/tmpfiles.d/sb-cap-callers.conf (yours, never replaced)" \
-    "everything under /var/lib/sb-runner but the kernel file and the guest image"; do
+    "everything under /etc/hostside and /etc/hostside-gateway (configs, fragments, keys)" \
+    "/etc/tmpfiles.d/hostside-clients.conf (yours, never replaced)" \
+    "/etc/tmpfiles.d/hostside-gateway-callers.conf (yours, never replaced)" \
+    "everything under /var/lib/hostside-runner but the kernel file and the guest image"; do
     grep -Fxq "  ${kept}" "$LIVE_REINSTALL_OUT" || fail "live re-install did not list as kept: ${kept}"
 done
-# /var/lib/sandbox-broker and /var/lib/sb-cap were never made (no unit ever started): not named.
-if grep -Fq '/var/lib/sandbox-broker' "$LIVE_REINSTALL_OUT" || grep -Fq '/var/lib/sb-cap' "$LIVE_REINSTALL_OUT"; then
+# /var/lib/hostside and /var/lib/hostside-gateway were never made (no unit ever started): not named.
+if grep -Eq '/var/lib/hostside($|[^-])' "$LIVE_REINSTALL_OUT" || grep -Fq '/var/lib/hostside-gateway' "$LIVE_REINSTALL_OUT"; then
     fail "live re-install named a state directory that is not there as kept"
 fi
 
@@ -2002,26 +2003,26 @@ diff -u "$EXPECTED_SYSTEMCTL" "$SYSTEMCTL_LOG" \
     || fail "live --uninstall --purge systemctl call order mismatch"
 
 for live_purged in \
-    /opt/sandbox-broker \
-    /opt/sb-runner \
-    /opt/sb-cap \
+    /opt/hostside \
+    /opt/hostside-runner \
+    /opt/hostside-gateway \
     /usr/local/bin/hostside \
     /usr/local/lib/hostside/hostside.sha256 \
     /usr/local/lib/hostside \
-    /etc/sandbox-broker \
-    /etc/sb-cap \
-    /etc/tmpfiles.d/sandbox-broker-clients.conf \
-    /etc/tmpfiles.d/sb-cap-callers.conf \
-    /var/lib/sb-runner \
-    /run/sandbox-broker \
-    /run/sb-cap; do
+    /etc/hostside \
+    /etc/hostside-gateway \
+    /etc/tmpfiles.d/hostside-clients.conf \
+    /etc/tmpfiles.d/hostside-gateway-callers.conf \
+    /var/lib/hostside-runner \
+    /run/hostside \
+    /run/hostside-gateway; do
     assert_absent "$live_purged"
 done
-if getent passwd sandbox-broker >/dev/null 2>&1 || getent group sandbox-broker >/dev/null 2>&1; then
-    fail "live --purge did not remove sandbox-broker user/group"
+if getent passwd hostside >/dev/null 2>&1 || getent group hostside >/dev/null 2>&1; then
+    fail "live --purge did not remove hostside user/group"
 fi
-if getent passwd sb-cap >/dev/null 2>&1 || getent group sb-cap >/dev/null 2>&1; then
-    fail "live --purge did not remove sb-cap user/group"
+if getent passwd hostside-gateway >/dev/null 2>&1 || getent group hostside-gateway >/dev/null 2>&1; then
+    fail "live --purge did not remove hostside-gateway user/group"
 fi
 # --purge removed /etc/sysusers.d when nothing was in it (made by the install, as on a fresh
 # cloud image, or there before and empty; both cases are checked); one with
@@ -2030,13 +2031,13 @@ if [ "$SYSUSERS_DIR_ENTRIES_BEFORE" -eq 0 ]; then
     assert_absent /etc/sysusers.d
 else
     [ -d /etc/sysusers.d ] && [ ! -L /etc/sysusers.d ] || fail "/etc/sysusers.d, with other entries before, did not stay"
-    assert_absent /etc/sysusers.d/sandbox-broker.conf
+    assert_absent /etc/sysusers.d/hostside.conf
 fi
-# /run/sb-runner in the one line only, here too.
-[ "$(grep -Fc '/run/sb-runner' "$LIVE_PURGE_OUT")" -eq 1 ] \
-    || fail "live --purge mentioned /run/sb-runner in a list as well as in its one line"
-grep -Fxq "/run/sb-runner is the RuntimeDirectory= of the runner unit: systemd removes it when the unit stops, so it is neither kept nor deleted here." "$LIVE_PURGE_OUT" \
-    || fail "live --purge lacked the one line about /run/sb-runner"
+# /run/hostside-runner in the one line only, here too.
+[ "$(grep -Fc '/run/hostside-runner' "$LIVE_PURGE_OUT")" -eq 1 ] \
+    || fail "live --purge mentioned /run/hostside-runner in a list as well as in its one line"
+grep -Fxq "/run/hostside-runner is the RuntimeDirectory= of the runner unit: systemd removes it when the unit stops, so it is neither kept nor deleted here." "$LIVE_PURGE_OUT" \
+    || fail "live --purge lacked the one line about /run/hostside-runner"
 
 # 15d. A live --purge after everything is gone: one line, with the units among the absent.
 LIVE_PURGE2_OUT="${TMP_DIR}/live-purge2.out"
@@ -2044,8 +2045,192 @@ PATH="${STUB_BIN}:${PATH}" SYSTEMCTL_LOG="$SYSTEMCTL_LOG" \
     "${FAKE_REPO}/scripts/install.sh" --uninstall --purge --yes > "$LIVE_PURGE2_OUT"
 grep -Fxq '28 paths, 3 units, 2 users and 2 groups were already absent (--verbose lists them).' "$LIVE_PURGE2_OUT" \
     || fail "live --purge after a purge did not count the already absent items on one line"
-if grep -Fq 'Not found (already absent):' "$LIVE_PURGE2_OUT" || grep -Fq '/run/sb-runner' "$LIVE_PURGE2_OUT"; then
-    fail "live second --purge listed the already absent items, or mentioned /run/sb-runner"
+if grep -Fq 'Not found (already absent):' "$LIVE_PURGE2_OUT" || grep -Fq '/run/hostside-runner' "$LIVE_PURGE2_OUT"; then
+    fail "live second --purge listed the already absent items, or mentioned /run/hostside-runner"
 fi
+
+printf '== 16. compat(HS-36): a host with the old names is refused, then moved by --migrate (same uid, links, units), and removed by --uninstall --purge\n'
+make_legacy_stage() {
+    local s="$1"
+    rm -rf "$s"
+    mkdir -p "${s}/etc/systemd/system/multi-user.target.wants" "${s}/etc/sysusers.d" "${s}/etc/tmpfiles.d" \
+        "${s}/opt/sandbox-broker" "${s}/opt/sb-runner" "${s}/opt/sb-cap" \
+        "${s}/etc/sandbox-broker" "${s}/etc/sb-cap/conf.d" "${s}/etc/sb-cap/keys" \
+        "${s}/var/lib/sandbox-broker" "${s}/var/lib/sb-runner" "${s}/var/lib/sb-cap" \
+        "${s}/run/sandbox-broker/agent1" "${s}/run/sb-cap" "${s}/run/sb-runner"
+    printf 'root:x:0:0:root:/root:/bin/sh\nsandbox-broker:x:990:990:sandbox-broker service:/var/lib/sandbox-broker:/usr/sbin/nologin\nsb-cap:x:991:991:cap:/var/lib/sb-cap:/usr/sbin/nologin\n' > "${s}/etc/passwd"
+    printf 'root:x:0:\nsandbox-broker:x:990:\nsb-cap:x:991:\n' > "${s}/etc/group"
+    printf 'root:*:19000:0:99999:7:::\nsandbox-broker:!:19000:0:99999:7:::\nsb-cap:!:19000:0:99999:7:::\n' > "${s}/etc/shadow"
+    printf 'root:*::\nsandbox-broker:!::\nsb-cap:!::\n' > "${s}/etc/gshadow"
+    printf 'old-broker\n' > "${s}/opt/sandbox-broker/sandbox-broker"
+    for b in sb-runner sb-proxy sb-cap-front jailer firecracker; do printf 'old-%s\n' "$b" > "${s}/opt/sb-runner/${b}"; done
+    printf 'old-cap\n' > "${s}/opt/sb-cap/sb-cap"
+    for u in sandbox-broker sb-runner sb-cap; do printf '[Service]\nExecStart=/bin/true\n' > "${s}/etc/systemd/system/${u}.service"; done
+    ln -s ../sandbox-broker.service "${s}/etc/systemd/system/multi-user.target.wants/sandbox-broker.service"
+    ln -s ../sb-cap.service "${s}/etc/systemd/system/multi-user.target.wants/sb-cap.service"
+    mkdir -p "${s}/etc/systemd/system/sb-runner.service.d"
+    printf '[Service]\nEnvironment=X=1\n' > "${s}/etc/systemd/system/sb-runner.service.d/o.conf"
+    printf 'u sandbox-broker - "x"\n' > "${s}/etc/sysusers.d/sandbox-broker.conf"
+    printf 'd /run/sandbox-broker 0755 sandbox-broker sandbox-broker -\n' > "${s}/etc/tmpfiles.d/sandbox-broker.conf"
+    printf 'd /run/sandbox-broker/agent1 2750 sandbox-broker sandbox-broker -\n' > "${s}/etc/tmpfiles.d/sandbox-broker-clients.conf"
+    printf 'listen = "/run/sandbox-broker/agent1/api.sock"\n' > "${s}/etc/sandbox-broker/config.toml"
+    printf 'k\n' > "${s}/etc/sb-cap/keys/app.pem"
+    printf 'db\n' > "${s}/var/lib/sandbox-broker/broker.db"
+    chown -R 990:990 "${s}/var/lib/sandbox-broker" 2>/dev/null || true
+    printf 'st\n' > "${s}/var/lib/sb-runner/state.sentinel"
+}
+LEG="${TMP_DIR}/legacy"
+make_legacy_stage "$LEG"
+db_ino=$(stat -c %i "${LEG}/var/lib/sandbox-broker/broker.db")
+assert_refused "${FAKE_REPO}/scripts/install.sh" --root "$LEG" --cache "$FAKE_CACHE"
+grep -Fq -- '--migrate' <<< "$REFUSED_OUT" || fail "the refusal did not name --migrate"
+assert_absent "${LEG}/opt/hostside"
+assert_absent "${LEG}/etc/hostside"
+assert_user_absent "$LEG" hostside
+assert_refused "${FAKE_REPO}/scripts/install.sh" --root "$LEG" --cache "$FAKE_CACHE" --dry-run
+assert_refused "${FAKE_REPO}/scripts/install.sh" --uninstall --migrate --root "$LEG"
+# A foreign hostside user stops the move before it changes anything.
+cp -a "$LEG" "${LEG}-foreign"
+printf 'hostside:x:1500:1500::/home/h:/bin/sh\n' >> "${LEG}-foreign/etc/passwd"
+printf 'hostside:x:1500:\n' >> "${LEG}-foreign/etc/group"
+if "${FAKE_REPO}/scripts/install.sh" --root "${LEG}-foreign" --cache "$FAKE_CACHE" --migrate > "${TMP_DIR}/foreign.out" 2>&1; then
+    fail "--migrate went past a foreign hostside user"
+fi
+grep -Fq 'is not' "${TMP_DIR}/foreign.out" || fail "the foreign-user refusal said nothing: $(cat "${TMP_DIR}/foreign.out")"
+assert_user_present "${LEG}-foreign" sandbox-broker
+[ -d "${LEG}-foreign/etc/sandbox-broker" ] && [ ! -L "${LEG}-foreign/etc/sandbox-broker" ] || fail "the refused migration moved a directory"
+rm -rf "${LEG}-foreign"
+
+MIG_DRY="${TMP_DIR}/mig-dry.out"
+MIG_REAL="${TMP_DIR}/mig-real.out"
+"${FAKE_REPO}/scripts/install.sh" --root "$LEG" --cache "$FAKE_CACHE" --migrate --dry-run > "$MIG_DRY"
+assert_user_absent "$LEG" hostside
+[ -d "${LEG}/etc/sandbox-broker" ] && [ ! -L "${LEG}/etc/sandbox-broker" ] || fail "--migrate --dry-run moved something"
+"${FAKE_REPO}/scripts/install.sh" --root "$LEG" --cache "$FAKE_CACHE" --migrate > "$MIG_REAL" || { cat "$MIG_REAL" >&2; fail "--migrate failed"; }
+assert_paths_prefixed "$MIG_REAL" "$LEG" "migration"
+# A --migrate --dry-run ends with what the real run ends with: the account of the move and the
+# migration's summary (not a first install's: the configs are moved, the units enabled again).
+diff <(sed -n '/^Moved from the old names/,$p' "$MIG_DRY") <(sed -n '/^Moved from the old names/,$p' "$MIG_REAL") \
+    || fail "the --migrate --dry-run's account and summary differ from the real run's"
+for bad in 'Write your configs' 'Installed anew' 'Installed over files left' 'None of the three units is enabled' 'The script enables, starts and restarts nothing'; do
+    if grep -Fq "$bad" "$MIG_DRY" || grep -Fq "$bad" "$MIG_REAL"; then fail "a migration printed a first-install line: $bad"; fi
+done
+grep -Fq 'Enabled again: hostside-gateway, hostsided.' "$MIG_REAL" || fail "the migration's summary did not name the units it enabled again"
+# The dry run lists every link the real run makes: the seven old directories among them.
+DRY_LINKS=$(grep '^\[dry-run\] ln -s ' "$MIG_DRY" | sed "s|${LEG}||" | sort)
+for l in etc/sandbox-broker etc/sb-cap var/lib/sandbox-broker var/lib/sb-runner opt/sandbox-broker opt/sb-runner opt/sb-cap; do
+    grep -Fq " /${l}" <<< "$DRY_LINKS" || fail "the --migrate --dry-run printed no ln -s for /${l}"
+done
+while read -r _ _ _ target path; do
+    [ "$(readlink "$path")" = "$target" ] || fail "the dry run's link ${path} -> ${target} is not what the real run made"
+done < <(grep '^\[dry-run\] ln -s ' "$MIG_DRY" | grep -v 'multi-user.target.wants')
+grep -q '^Moved from the old names' "$MIG_REAL" || fail "the migration said nothing of what it moved"
+# Same uid and gid under the new names; the old names stay as second names.
+[ "$(awk -F: '$1=="hostside"{print $3":"$4}' "${LEG}/etc/passwd")" = "990:990" ] || fail "hostside did not keep uid 990"
+[ "$(awk -F: '$1=="hostside-gateway"{print $3":"$4}' "${LEG}/etc/passwd")" = "991:991" ] || fail "hostside-gateway did not keep uid 991"
+[ "$(awk -F: '$1=="sandbox-broker"{print $3}' "${LEG}/etc/passwd")" = "990" ] || fail "no alias user sandbox-broker on uid 990"
+[ "$(awk -F: '$1=="sb-cap"{print $3}' "${LEG}/etc/passwd")" = "991" ] || fail "no alias user sb-cap on uid 991"
+# State moved, not copied: the same inode; the old paths are links.
+assert_content "${LEG}/var/lib/hostside/broker.db" "db"
+[ "$(stat -c %i "${LEG}/var/lib/hostside/broker.db")" = "$db_ino" ] || fail "the state was copied, not moved"
+for l in etc/sandbox-broker var/lib/sandbox-broker var/lib/sb-runner var/lib/sb-cap etc/sb-cap opt/sandbox-broker opt/sb-runner opt/sb-cap \
+    etc/systemd/system/sandbox-broker.service etc/systemd/system/sb-runner.service etc/systemd/system/sb-cap.service; do
+    [ -L "${LEG}/${l}" ] || fail "no link at the old path /${l}"
+done
+assert_content "${LEG}/etc/hostside/config.toml" 'listen = "/run/sandbox-broker/agent1/api.sock"'
+assert_content "${LEG}/etc/hostside-gateway/keys/app.pem" "k"
+assert_content "${LEG}/var/lib/hostside-runner/state.sentinel" "st"
+assert_entry f "${LEG}/opt/hostside/hostsided" "0:0" "755"
+[ -e "${LEG}/opt/sb-runner/sb-proxy" ] || fail "the old runner.toml path /opt/sb-runner/sb-proxy does not resolve"
+[ -e "${LEG}/opt/sandbox-broker/sandbox-broker" ] || fail "/opt/sandbox-broker/sandbox-broker does not resolve"
+assert_content "${LEG}/opt/sb-runner/sb-proxy" "v2-hostside-proxy"
+# Enabled stays enabled (the broker and the gateway were, the runner was not); drop-ins went along.
+[ -L "${LEG}/etc/systemd/system/multi-user.target.wants/hostsided.service" ] || fail "hostsided was enabled and is not"
+[ -L "${LEG}/etc/systemd/system/multi-user.target.wants/hostside-gateway.service" ] || fail "hostside-gateway was enabled and is not"
+[ ! -L "${LEG}/etc/systemd/system/multi-user.target.wants/hostside-runner.service" ] || fail "hostside-runner was not enabled and is now"
+grep -Fq "Environment=X=1" "${LEG}/etc/systemd/system/hostside-runner.service.d/o.conf" || fail "the runner drop-in did not move"
+assert_absent "${LEG}/etc/sysusers.d/sandbox-broker.conf"
+assert_absent "${LEG}/etc/tmpfiles.d/sandbox-broker.conf"
+assert_entry f "${LEG}/etc/tmpfiles.d/hostside-compat.conf" "0:0" "644"
+for want in 'L /run/sandbox-broker - - - - hostside' 'L /run/sb-cap         - - - - hostside-gateway' 'L /run/sb-runner      - - - - hostside-runner'; do
+    grep -Fxq "$want" "${LEG}/etc/tmpfiles.d/hostside-compat.conf" || fail "hostside-compat.conf lacks the line: $want"
+done
+[ "$(grep -c '^L ' "${LEG}/etc/tmpfiles.d/hostside-compat.conf")" = 3 ] || fail "hostside-compat.conf does not hold exactly three L lines"
+# The operator's own tmpfiles line is theirs and stays as written.
+assert_content "${LEG}/etc/tmpfiles.d/sandbox-broker-clients.conf" "d /run/sandbox-broker/agent1 2750 sandbox-broker sandbox-broker -"
+# Idempotent: a second --migrate is an ordinary re-install.
+"${FAKE_REPO}/scripts/install.sh" --root "$LEG" --cache "$FAKE_CACHE" --migrate > "${TMP_DIR}/mig2.out" || { cat "${TMP_DIR}/mig2.out" >&2; fail "the second --migrate failed"; }
+[ "$(stat -c %i "${LEG}/var/lib/hostside/broker.db")" = "$db_ino" ] || fail "the second --migrate moved state again"
+"${FAKE_REPO}/scripts/install.sh" --root "$LEG" --cache "$FAKE_CACHE" > /dev/null || fail "a plain install after the migration was refused"
+# --check passes on the migrated host.
+"${FAKE_REPO}/scripts/install.sh" --root "$LEG" --check > /dev/null 2>&1 || true
+# --uninstall --purge removes both name sets.
+"${FAKE_REPO}/scripts/install.sh" --uninstall --purge --yes --root "$LEG" > "${TMP_DIR}/mig-purge.out" || { cat "${TMP_DIR}/mig-purge.out" >&2; fail "purge of a migrated root failed"; }
+for u in hostside hostside-gateway sandbox-broker sb-cap; do assert_user_absent "$LEG" "$u"; done
+for p in etc/hostside etc/sb-cap etc/sandbox-broker var/lib/hostside var/lib/sandbox-broker var/lib/sb-runner opt/hostside opt/sandbox-broker opt/sb-runner \
+    etc/systemd/system/sandbox-broker.service etc/systemd/system/hostsided.service etc/tmpfiles.d/hostside-compat.conf; do
+    assert_absent "${LEG}/${p}"
+done
+# A legacy root, never migrated, is uninstalled whole by --uninstall --purge.
+make_legacy_stage "$LEG"
+"${FAKE_REPO}/scripts/install.sh" --uninstall --purge --yes --root "$LEG" > "${TMP_DIR}/leg-purge.out" || { cat "${TMP_DIR}/leg-purge.out" >&2; fail "purge of a legacy root failed"; }
+for u in sandbox-broker sb-cap; do assert_user_absent "$LEG" "$u"; done
+for p in etc/sandbox-broker var/lib/sandbox-broker opt/sandbox-broker opt/sb-runner etc/systemd/system/sandbox-broker.service; do
+    assert_absent "${LEG}/${p}"
+done
+rm -rf "$LEG"
+
+
+# 16b. The live /: units that were running are started and waited for; one that does not come up
+# is named, with its journal, and the run ends non-zero (stub systemctl and journalctl).
+printf '== 16b. --migrate on the live /: a unit that does not come up is reported (%s)\n' "$CONTAINER_REASON"
+MIGSTATE="${TMP_DIR}/migstate"
+mkdir -p "$MIGSTATE"
+cat <<'EOF' > "${STUB_BIN}/systemctl"
+#!/bin/sh
+cmd="${1:-}"
+case "$cmd" in
+    show) unit="${5:-}"; if [ -e "/etc/systemd/system/${unit}" ] || [ -L "/etc/systemd/system/${unit}" ]; then echo loaded; else echo not-found; fi ;;
+    is-enabled) unit="${2:-}"; if [ -L "/etc/systemd/system/multi-user.target.wants/${unit}" ]; then echo enabled; else echo disabled; exit 1; fi ;;
+    is-active)
+        unit="$3"
+        case "$unit" in
+            sandbox-broker.service|sb-runner.service|sb-cap.service) [ -e "${MIGSTATE}/old-active" ] ;;
+            *) [ -e "${MIGSTATE}/up-${unit}" ] ;;
+        esac ;;
+    start) printf 'start %s\n' "$2" >> "$SYSTEMCTL_LOG"; [ "$2" = hostside-runner.service ] && [ -e "${MIGSTATE}/runner-fails" ] || : > "${MIGSTATE}/up-$2" ;;
+    enable) unit="$2"; ln -sf "/etc/systemd/system/${unit}" "/etc/systemd/system/multi-user.target.wants/${unit}"; printf 'enable %s\n' "$unit" >> "$SYSTEMCTL_LOG" ;;
+    stop|disable) printf '%s %s\n' "$cmd" "$2" >> "$SYSTEMCTL_LOG"; [ "$cmd" = disable ] && rm -f "/etc/systemd/system/multi-user.target.wants/$2"; exit 0 ;;
+    daemon-reload) exit 0 ;;
+    *) echo "unexpected systemctl call: $*" >&2; exit 1 ;;
+esac
+EOF
+printf '#!/bin/sh\necho "journal-of $2: boom"\n' > "${STUB_BIN}/journalctl"
+chmod 0755 "${STUB_BIN}/systemctl" "${STUB_BIN}/journalctl"
+groupadd -g 880 sandbox-broker; useradd -r -u 880 -g 880 -d /var/lib/sandbox-broker -s /usr/sbin/nologin sandbox-broker
+groupadd -g 881 sb-cap; useradd -r -u 881 -g 881 -d /var/lib/sb-cap -s /usr/sbin/nologin sb-cap
+mkdir -p /opt/sandbox-broker /opt/sb-runner /opt/sb-cap /etc/sandbox-broker /var/lib/sandbox-broker /var/lib/sb-runner /var/lib/sb-cap /etc/systemd/system/multi-user.target.wants
+printf 'old\n' > /opt/sandbox-broker/sandbox-broker
+for u in sandbox-broker sb-runner sb-cap; do printf '[Service]\nExecStart=/bin/true\n' > "/etc/systemd/system/${u}.service"; done
+ln -s /etc/systemd/system/sandbox-broker.service /etc/systemd/system/multi-user.target.wants/sandbox-broker.service
+ln -s /etc/systemd/system/sb-runner.service /etc/systemd/system/multi-user.target.wants/sb-runner.service
+: > "${MIGSTATE}/old-active"
+: > "${MIGSTATE}/runner-fails"
+: > "$SYSTEMCTL_LOG"
+LIVEMIG_OUT="${TMP_DIR}/livemig.out"
+LIVEMIG_RC=0
+PATH="${STUB_BIN}:${PATH}" SYSTEMCTL_LOG="$SYSTEMCTL_LOG" MIGSTATE="$MIGSTATE" HOSTSIDE_MIGRATE_WAIT=2 \
+    "${FAKE_REPO}/scripts/install.sh" --cache "$FAKE_CACHE" --migrate > "$LIVEMIG_OUT" 2> "${LIVEMIG_OUT}.err" || LIVEMIG_RC=$?
+[ "$LIVEMIG_RC" -ne 0 ] || fail "--migrate ended 0 with a unit that did not come up: $(cat "${LIVEMIG_OUT}.err")"
+grep -Fq 'hostside-runner.service was running before the move and is not running now' "${LIVEMIG_OUT}.err" || fail "the failed unit was not named: $(cat "${LIVEMIG_OUT}.err")"
+grep -Fq 'journal-of hostside-runner.service: boom' "${LIVEMIG_OUT}.err" || fail "the journal of the failed unit was not printed"
+grep -Fq 'sudo systemctl restart hostside-runner.service' "${LIVEMIG_OUT}.err" || fail "no way on was printed"
+if grep -Fq 'hostsided.service was running' "${LIVEMIG_OUT}.err"; then fail "a unit that came up was named as failed"; fi
+grep -Fxq 'start hostside-runner.service' "$SYSTEMCTL_LOG" || fail "the runner was not started"
+grep -Fxq 'start hostsided.service' "$SYSTEMCTL_LOG" || fail "the broker was not started"
+[ -d /etc/hostside ] && [ -L /etc/sandbox-broker ] || fail "the files were not moved on the live /"
+PATH="${STUB_BIN}:${PATH}" SYSTEMCTL_LOG="$SYSTEMCTL_LOG" MIGSTATE="$MIGSTATE" \
+    "${FAKE_REPO}/scripts/install.sh" --uninstall --purge --yes > /dev/null 2>&1 || fail "the live purge after the migration failed"
+rm -f "${STUB_BIN}/journalctl"
 
 printf 'PASS: all install.sh checks passed\n'

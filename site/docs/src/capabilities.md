@@ -18,7 +18,7 @@ You write a **menu**: every operation any sandbox could ever ask for, each with 
     <text class="d-label" x="30" y="84">IN THE GUEST</text>
     <text class="d-t" x="119" y="120" text-anchor="middle">any process</text>
     <text class="d-s" x="119" y="140" text-anchor="middle">curl, git, your agent's code</text>
-    <text class="d-m" x="119" y="180" text-anchor="middle">/run/sb/cap.sock</text>
+    <text class="d-m" x="119" y="180" text-anchor="middle">/run/hostside/cap.sock</text>
 
     <line class="d-line l-cap" x1="224" y1="135" x2="318" y2="135" marker-end="url(#c-ah)"/>
     <text class="d-m" x="271" y="124" text-anchor="middle">HTTP</text>
@@ -52,14 +52,14 @@ Two consequences are meant, and worth knowing before you design a menu:
 
 ## Calling one, from inside a sandbox
 
-A sandbox with grants has a Unix socket at `$SB_CAP_SOCK`. It speaks plain HTTP/1.1, so anything that can make a request can use it. There is nothing to authenticate with: the sandbox's identity is fixed outside it.
+A sandbox with grants has a Unix socket at `$HOSTSIDE_CAP_SOCK`. It speaks plain HTTP/1.1, so anything that can make a request can use it. There is nothing to authenticate with: the sandbox's identity is fixed outside it.
 
 ### Ask what you hold
 
 `GET /_grants` lists the sandbox's capabilities, how to call each, its limits and what has been used today. It is a good first thing to show a model: the answer is the tool list.
 
 ```sh
-curl --unix-socket "$SB_CAP_SOCK" http://cap/_grants
+curl --unix-socket "$HOSTSIDE_CAP_SOCK" http://cap/_grants
 {"caller": "vm", "agent": "mybot",
  "sandbox": "sw-mybot-1", "session": "s-91",
  "capabilities": {
@@ -77,7 +77,7 @@ curl --unix-socket "$SB_CAP_SOCK" http://cap/_grants
 Every call is `/call/<capability>/<rest>`. What the rest may be is the menu's to say.
 
 ```sh
-curl --unix-socket "$SB_CAP_SOCK" \
+curl --unix-socket "$HOSTSIDE_CAP_SOCK" \
   http://cap/call/notes.read/notes/today
 ```
 
@@ -123,7 +123,7 @@ A menu entry has a kind. The kind says who carries the call out and who holds th
 
 ## Writing the menu
 
-The menu is the gateway's config, `/etc/sb-cap/config.toml`. Every table refuses a key it does not know, and `sb-cap --check-config` checks every rule at once without starting anything. These examples are from [deploy/sb-cap.toml](../../../deploy/sb-cap.toml).
+The menu is the gateway's config, `/etc/hostside-gateway/config.toml`. Every table refuses a key it does not know, and `hostside-gateway --check-config` checks every rule at once without starting anything. These examples are from [deploy/hostside-gateway.toml](../../../deploy/hostside-gateway.toml).
 
 ### A tool on this host
 
@@ -158,7 +158,7 @@ Which repositories the App can touch at all is where you install it. That is the
 kind = "github_app"
 app_id = 123456
 installations = { "acme" = 98765432 }
-private_key_file = "/etc/sb-cap/keys/github-app.pem"
+private_key_file = "/etc/hostside-gateway/keys/github-app.pem"
 
 [capabilities."git.fetch"]
 kind = "git_fetch"
@@ -206,7 +206,7 @@ ceiling = { per_day = 50, per_minute = 5, concurrent = 2, body_max_bytes = 65536
 [upstreams.example-api]
 kind = "http"
 base = "https://api.example.org/v1"
-auth = { kind = "bearer_file", file = "/etc/sb-cap/keys/example.token" }
+auth = { kind = "bearer_file", file = "/etc/hostside-gateway/keys/example.token" }
 ```
 
 ## Granting
@@ -255,8 +255,8 @@ b -X PUT http://broker/v1/sandboxes/sw-mybot-1/grants \
 Dropping a grant ends the calls that were using it. They are cut mid-stream, not left to finish. An operator can also revoke a sandbox from outside the agent: its network goes to none and its grants to nothing, and that sandbox can never be widened again.
 
 ```sh
-sandbox-broker control ls
-sandbox-broker control revoke sw-mybot-1
+hostsided control ls
+hostsided control revoke sw-mybot-1
 ```
 
 ## A tool of your own
@@ -288,7 +288,7 @@ A sandbox cannot forge these. Its own `Capability-*` headers are stripped before
 | `per_day` | agent and capability | The UTC day, kept in a database, so it survives a restart. Shared by the agent's sandboxes. A call refused before it is sent on spends none of it; one refused by the pull-request ownership rule has. |
 | `body_max_bytes`, `response_max_bytes` | call | A request over its size is refused. An answer over its size is broken off, so the caller sees a failed response and never a short one that looks whole. |
 
-Every call also ends 300 seconds after it began. Each one is written to a private audit on the host: who called, which capability, the method and path, whether it was granted or which word refused it, the status and the sizes. Never a query, a header or a byte of a body. `sb-cap audit` prints it; Prometheus metrics count requests and refusals by agent and capability.
+Every call also ends 300 seconds after it began. Each one is written to a private audit on the host: who called, which capability, the method and path, whether it was granted or which word refused it, the status and the sizes. Never a query, a header or a byte of a body. `hostside-gateway audit` prints it; Prometheus metrics count requests and refusals by agent and capability.
 
 ## What to keep off the menu
 

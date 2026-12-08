@@ -8,7 +8,7 @@
 
 ## Context
 
-The checking proxy (`sb-proxy`) is a guest's only way out: SOCKS5 by name,
+The checking proxy (`hostside-proxy`) is a guest's only way out: SOCKS5 by name,
 every lookup judged by the address rule (H-6). So it parses bytes from a
 guest whose root is hostile (ADV-6). The runner is root; it enforces every
 guest's deadline (H-7) and must never parse what it carries (H-8).
@@ -24,9 +24,9 @@ guest's deadline (H-7) and must never parse what it carries (H-8).
 - It is handed its listening socket, the jail's `v.sock_1080`, as fd 3; its
   control channel is its stdin and stdout, JSON lines (ADR-0008).
 - **The runner links no parser of a guest's bytes.** `crates/runner` does
-  not depend on `sb-proxy`, a test of H-8 anyone can read in its
+  not depend on `hostside-proxy`, a test of H-8 anyone can read in its
   `Cargo.toml`; of the agent's protocol it reads only `ready`, `halt` and
-  the frame header, from `sb-proto`.
+  the frame header, from `hostside-proto`.
 
 ## Consequences
 

@@ -28,14 +28,14 @@ listener*). `hostside` takes the first of:
 
 1. `--sock PATH`;
 2. `$HOSTSIDE_SOCK`;
-3. `/run/sandbox-broker/$USER/api.sock`, if it exists.
+3. `/run/hostside/$USER/api.sock`, if it exists.
 
 With none of them it says which to set, and exits 1 (an attached `run`, `logs` and
 `shell` exit 255 for it, as for any failure of theirs). Against a held stack
-(`SB_HOLD=1 scripts/kvm_proof.sh`, [README.md](../README.md), *Try it*):
+(`HOSTSIDE_HOLD=1 scripts/kvm_proof.sh`, [README.md](../README.md), *Try it*):
 
 ```sh
-export HOSTSIDE_SOCK=$SB_HOLD_DIR/dev/api.sock
+export HOSTSIDE_SOCK=$HOSTSIDE_HOLD_DIR/dev/api.sock
 ```
 
 ## Output and exit status
@@ -244,7 +244,7 @@ hostside rm sw-dev-1
 listener whose every connection is a stream of its own (`POST …/stream`) to
 `TARGET` in the sandbox: a TCP port on the guest's loopback (neither 1080 nor
 2500), or a Unix socket's path under `/work/` or `/run/`. It does what
-[scripts/sb_forward.py](../scripts/sb_forward.py) does: half-close travels
+[scripts/hostside_forward.py](../scripts/hostside_forward.py) does: half-close travels
 both ways, and both sockets are closed however a stream ends. Anyone who can
 connect to the listener reaches the service, so `--listen-tcp` takes loopback
 addresses alone (`127.0.0.1:PORT`, `[::1]:PORT`, `localhost`; port 0 picks

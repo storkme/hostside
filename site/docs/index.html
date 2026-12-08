@@ -90,11 +90,9 @@
 <aside class="alpha-note" role="note"><strong>Alpha docs.</strong> This is alpha software. These pages have not been thoroughly reviewed yet, and they will change. Read the <a href="./security.html#known-gaps">known gaps</a> before you rely on it, or <a href="https://github.com/storkme/hostside/issues/new/choose">send feedback</a>.</aside>
 <h1 id="hostside">hostside</h1>
 <p>Let an agent run code without handing it your keys.</p>
-<p>(The project is called hostside. Its binaries, crates, config paths and
-identifiers still carry its working name: <code>sandbox-broker</code> and <code>sb-*</code>.)</p>
 <p>hostside gives each agent a Firecracker microVM of its own, on a Linux
 host you run. Here an <em>agent</em> is one client of the broker: your tooling,
-with a Unix socket of its own (<code>sb-agent</code>, the program that is PID 1 in
+with a Unix socket of its own (<code>hostside-agent</code>, the program that is PID 1 in
 every guest, is not that). The machine has a disk and a toolchain and nothing worth
 stealing: no network card and, by default, no token or key. (An operator can
 deliberately let named environment variables of a command carry a credential
@@ -124,13 +122,13 @@ that asked.</p>
 It has had no outside security review and has not been audited. Read
 <a href="security.html">Security</a> before you rely on it for anything.</p>
 <h2 id="the-parts">The parts</h2>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th>part</th><th>what it is</th><th>read</th></tr></thead><tbody><tr><td>broker (<code>crates/broker</code>)</td><td>the <code>/v1</code> API your tooling calls; caps, usage ledger and private audit in SQLite; the sweep of orphaned and expired sandboxes</td><td><a href="spec.html">SPEC.md</a></td></tr><tr><td>runner (<code>crates/runner</code>)</td><td>starts and ends Firecracker guests through the jailer, their disks and deadlines, on a Unix socket API</td><td><a href="runner.html">docs/runner.md</a></td></tr><tr><td>guest agent (<code>crates/agent</code>, <code>sb-agent</code>)</td><td>PID 1 of a guest: the protocol over vsock, detached commands, the loopback bridge</td><td><a href="engine.html">docs/engine.md</a></td></tr><tr><td>per-guest proxy (<code>crates/proxy</code>)</td><td>a checking SOCKS5 proxy, one process per guest, the guest's only way to the network</td><td><a href="runner.html">docs/runner.md</a></td></tr><tr><td>capability gateway (<code>crates/cap-gateway</code>, <code>sb-cap</code>)</td><td>judges each capability call against a menu and a grant, then carries it out</td><td><a href="cap.html">docs/cap.md</a></td></tr></tbody></table></div>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>part</th><th>what it is</th><th>read</th></tr></thead><tbody><tr><td>broker (<code>crates/broker</code>)</td><td>the <code>/v1</code> API your tooling calls; caps, usage ledger and private audit in SQLite; the sweep of orphaned and expired sandboxes</td><td><a href="spec.html">SPEC.md</a></td></tr><tr><td>runner (<code>crates/runner</code>)</td><td>starts and ends Firecracker guests through the jailer, their disks and deadlines, on a Unix socket API</td><td><a href="runner.html">docs/runner.md</a></td></tr><tr><td>guest agent (<code>crates/agent</code>, <code>hostside-agent</code>)</td><td>PID 1 of a guest: the protocol over vsock, detached commands, the loopback bridge</td><td><a href="engine.html">docs/engine.md</a></td></tr><tr><td>per-guest proxy (<code>crates/proxy</code>)</td><td>a checking SOCKS5 proxy, one process per guest, the guest's only way to the network</td><td><a href="runner.html">docs/runner.md</a></td></tr><tr><td>capability gateway (<code>crates/cap-gateway</code>, <code>hostside-gateway</code>)</td><td>judges each capability call against a menu and a grant, then carries it out</td><td><a href="cap.html">docs/cap.md</a></td></tr></tbody></table></div>
 <p><a href="layout.html">docs/layout.md</a> maps the source tree. Why it is built so is
 in <a href="https://github.com/storkme/hostside/blob/main/docs/decisions/">docs/decisions/</a>; <a href="https://github.com/storkme/hostside/blob/main/docs/README.md">docs/README.md</a> says
 which document is the authority for what.</p>
 <p>The broker speaks to its runners alone, each over its Unix socket, and to a
 guest's agent through the runner's <code>open</code>: it dials nothing on the network.
-<code>sandbox-broker --check-config [PATH]</code> validates a config, refuses a key the
+<code>hostsided --check-config [PATH]</code> validates a config, refuses a key the
 broker no longer knows, and starts nothing. A create boots a guest in about
 1.8 s on the first host it was deployed to (<a href="runner.html">docs/runner.md</a>,
 <a href="runner.html#proving-it"><em>Proving it</em></a>).</p>

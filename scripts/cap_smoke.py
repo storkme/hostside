@@ -3,26 +3,26 @@
 capability gateway of Proposal 0005 (`R-21`) and the two rules of Proposal
 0006 (`R-22`, `R-23`).
 
-Drives a running sandbox-broker + sb-runner across seven phases (the seventh optional):
+Drives a running hostside + hostside-runner across seven phases (the seventh optional):
   Phase 1 (--sock): no-caps boot (G-15), git-remote-cap presence, inbound
           POST /v1/sandboxes/{name}/stream round-trip + half-close, H-13 refusals.
-  Phase 2 (--cap-agent-sock + --control-sock, against the real sb-cap with
+  Phase 2 (--cap-agent-sock + --control-sock, against the real hostside-gateway with
           scripts/cap_tool.py behind it):
-          guest curl --unix-socket "$SB_CAP_SOCK" -> vsock 1081 -> sb-cap-front
-          -> sb-cap (SO_PEERCRED) -> the tool, with the principal the gateway
+          guest curl --unix-socket "$HOSTSIDE_CAP_SOCK" -> vsock 1081 -> hostside-gateway-front
+          -> hostside-gateway (SO_PEERCRED) -> the tool, with the principal the gateway
           stamps and none of the guest's spoofed Capability-* / Capability_*
           headers; GET /_grants; refusals by scope, path form and query, each
           with its Capability-Refusal word; 403 on an ungranted capability; a
-          restart of sb-cap under the running guest (--sb-cap-restart); live
+          restart of hostside-gateway under the running guest (--hostside-gateway-restart); live
           control revoke cutting an open chunked stream at once; sticky revoke
           refusing widening (F-7); clean stop.
   Phase 3 (--bundle-agent-sock): read-only /opt/bundle mount + boot-launched
           daemon_entrypoint answering over /stream.
-  Phase 4 (--mock-url and its companions, against the real sb-cap with
+  Phase 4 (--mock-url and its companions, against the real hostside-gateway with
           scripts/mock_github.py as its code host): the kinds that carry a
           credential, each from inside the guest through the whole chain
-          (guest process -> /run/sb/cap.sock -> vsock -> sb-cap-front ->
-          sb-cap -> the code host). git clone, clone --depth 1, fetch and
+          (guest process -> /run/hostside/cap.sock -> vsock -> hostside-gateway-front ->
+          hostside-gateway -> the code host). git clone, clone --depth 1, fetch and
           push by git-remote-cap (`cap::github/<owner>/<repo>`); pushes the
           grant does not reach refused before the code host hears of them;
           an http_route with the gateway's token in place of the guest's
@@ -43,9 +43,9 @@ Drives a running sandbox-broker + sb-runner across seven phases (the seventh opt
           entry says no mentions; the audit's rows, and the broker keeping
           the word `content`.
 
-  Phase 6 (--model-url, against the real sb-cap with scripts/mock_model_api.py as
-          its model API): from inside a guest at deny-all, sb-cap-relay on
-          127.0.0.1 in front of /run/sb/cap.sock and `curl -N` through it to
+  Phase 6 (--model-url, against the real hostside-gateway with scripts/mock_model_api.py as
+          its model API): from inside a guest at deny-all, hostside-gateway-relay on
+          127.0.0.1 in front of /run/hostside/cap.sock and `curl -N` through it to
           POST /v1/messages: a chunked event stream with ping events, every event
           there byte for byte and spread over the time the stand-in took to send
           them; the gateway's key and not the guest's dummy ones at the stand-in,
@@ -59,7 +59,7 @@ Drives a running sandbox-broker + sb-runner across seven phases (the seventh opt
           relay and the gateway to the stand-in.
 
 Run via `scripts/kvm_proof.sh` locally, or directly against a live broker:
-  scripts/cap_smoke.py --sock /run/sandbox-broker/<agent>/api.sock
+  scripts/cap_smoke.py --sock /run/hostside/<agent>/api.sock
 """
 
 import argparse
@@ -154,6 +154,7 @@ def raw_stream_upgrade(sock_path, name, query):
         f"POST /v1/sandboxes/{name}/stream?{query} HTTP/1.1\r\n"
         f"Host: broker\r\n"
         f"Connection: upgrade\r\n"
+        # compat(HS-36): switch to hostside-stream when compat goes (a broker of the last release knows only sb-stream)
         f"Upgrade: sb-stream\r\n"
         f"Content-Length: 0\r\n\r\n"
     ).encode("ascii")
@@ -303,7 +304,7 @@ def smoke_no_caps_and_stream(sock_path):
             check("/stream bidirectional round-trip + half-close", got == b"ECHO:hello-firecracker-v3", f"got={got!r}")
 
         for label, q in [
-            ("H-13 refuses /run/sb/cap.sock", urllib.parse.urlencode({"unix": "/run/sb/cap.sock"})),
+            ("H-13 refuses /run/hostside/cap.sock", urllib.parse.urlencode({"unix": "/run/hostside/cap.sock"})),
             ("H-13 refuses /work/.sb/x", urllib.parse.urlencode({"unix": "/work/.sb/x"})),
             ("H-13 refuses bridge port 1080", "port=1080"),
         ]:
@@ -363,7 +364,7 @@ def smoke_caps_and_revoke(cap_sock_path, control_sock_path, restart_cmd=None):
         st, out, err, _ = run_cmd(
             cap_sock_path,
             name,
-            'curl -sS --fail --unix-socket "$SB_CAP_SOCK" '
+            'curl -sS --fail --unix-socket "$HOSTSIDE_CAP_SOCK" '
             '-H "Capability-Agent: evil" -H "Capability_Slot: 999" '
             'http://localhost/call/echo/hello',
         )
@@ -374,7 +375,7 @@ def smoke_caps_and_revoke(cap_sock_path, control_sock_path, restart_cmd=None):
             pass
         principal = payload.get("principal", {})
         check(
-            "guest -> vsock 1081 -> sb-cap-front -> sb-cap (SO_PEERCRED) -> tool: echo succeeds as this sandbox",
+            "guest -> vsock 1081 -> hostside-gateway-front -> hostside-gateway (SO_PEERCRED) -> tool: echo succeeds as this sandbox",
             st == 200 and payload.get("ok") is True and principal.get("sandbox") == name and payload.get("caller") == "vm",
             f"out={out!r} err={err!r}",
         )
@@ -387,7 +388,7 @@ def smoke_caps_and_revoke(cap_sock_path, control_sock_path, restart_cmd=None):
             f"principal={principal} scope={payload.get('scope')} headers={payload.get('headers')}",
         )
 
-        st, out, _, _ = run_cmd(cap_sock_path, name, 'curl -sS --unix-socket "$SB_CAP_SOCK" http://localhost/_grants')
+        st, out, _, _ = run_cmd(cap_sock_path, name, 'curl -sS --unix-socket "$HOSTSIDE_CAP_SOCK" http://localhost/_grants')
         page = {}
         try:
             page = json.loads(out)
@@ -412,7 +413,7 @@ def smoke_caps_and_revoke(cap_sock_path, control_sock_path, restart_cmd=None):
             st, out, _, _ = run_cmd(
                 cap_sock_path,
                 name,
-                'curl -sS --path-as-is -o /dev/null -D - --unix-socket "$SB_CAP_SOCK" '
+                'curl -sS --path-as-is -o /dev/null -D - --unix-socket "$HOSTSIDE_CAP_SOCK" '
                 f"'http://localhost{path}'",
             )
             head = out.lower()
@@ -422,7 +423,7 @@ def smoke_caps_and_revoke(cap_sock_path, control_sock_path, restart_cmd=None):
         st, out, _, _ = run_cmd(
             cap_sock_path,
             name,
-            'curl -sS -o /dev/null -w "%{http_code}" --unix-socket "$SB_CAP_SOCK" http://localhost/call/forbidden/x',
+            'curl -sS -o /dev/null -w "%{http_code}" --unix-socket "$HOSTSIDE_CAP_SOCK" http://localhost/call/forbidden/x',
         )
         check("ungranted capability returns 403", st == 200 and out == "403", f"code={out!r}")
 
@@ -434,13 +435,13 @@ def smoke_caps_and_revoke(cap_sock_path, control_sock_path, restart_cmd=None):
                 st, out, _, _ = run_cmd(
                     cap_sock_path,
                     name,
-                    'curl -sS -o /dev/null -w "%{http_code}" --unix-socket "$SB_CAP_SOCK" http://localhost/call/echo/hello',
+                    'curl -sS -o /dev/null -w "%{http_code}" --unix-socket "$HOSTSIDE_CAP_SOCK" http://localhost/call/echo/hello',
                 )
                 if st == 200 and out == "200":
                     ok_after = True
                     break
                 time.sleep(0.1)
-            check("sb-cap restarted under a running guest: the runner syncs and the guest's grants are back", rc == 0 and ok_after, f"rc={rc} last={out!r}")
+            check("hostside-gateway restarted under a running guest: the runner syncs and the guest's grants are back", rc == 0 and ok_after, f"rc={rc} last={out!r}")
 
         slow_result = {}
 
@@ -449,7 +450,7 @@ def smoke_caps_and_revoke(cap_sock_path, control_sock_path, restart_cmd=None):
             st_s, out_s, err_s, last_s = run_cmd(
                 cap_sock_path,
                 name,
-                'curl -sS --no-buffer --unix-socket "$SB_CAP_SOCK" http://localhost/call/slow/live',
+                'curl -sS --no-buffer --unix-socket "$HOSTSIDE_CAP_SOCK" http://localhost/call/slow/live',
                 timeout_ms=45000,
             )
             slow_result["elapsed"] = time.monotonic() - t0
@@ -482,7 +483,7 @@ def smoke_caps_and_revoke(cap_sock_path, control_sock_path, restart_cmd=None):
         st, out, _, _ = run_cmd(
             cap_sock_path,
             name,
-            'curl -sS -o /dev/null -w "%{http_code}" --unix-socket "$SB_CAP_SOCK" http://localhost/call/echo/after',
+            'curl -sS -o /dev/null -w "%{http_code}" --unix-socket "$HOSTSIDE_CAP_SOCK" http://localhost/call/echo/after',
         )
         check("capability call refused with 403 after revoke", st == 200 and out == "403", f"code={out!r}")
 
@@ -768,7 +769,7 @@ def smoke_credential_kinds(cap_sock_path, control_sock_path, mock, gw_log, gw_me
         )
 
         # --- what the guest is told it holds ---
-        code, out, err = g('curl -sS --unix-socket "$SB_CAP_SOCK" http://localhost/_grants')
+        code, out, err = g('curl -sS --unix-socket "$HOSTSIDE_CAP_SOCK" http://localhost/_grants')
         page = {}
         try:
             page = json.loads(out)
@@ -1349,7 +1350,7 @@ def smoke_credential_kinds(cap_sock_path, control_sock_path, mock, gw_log, gw_me
         # --- http_route ---
         sent = '{"title":"from the guest","head":"bot/smoke","base":"trunk"}'
         code, out, err = g(
-            'cd /work && curl -sS -D pr.head -o pr.body -w "code=%{http_code}\\n" --unix-socket "$SB_CAP_SOCK" -X POST '
+            'cd /work && curl -sS -D pr.head -o pr.body -w "code=%{http_code}\\n" --unix-socket "$HOSTSIDE_CAP_SOCK" -X POST '
             '-H "Authorization: Bearer guest-made" -H "Cookie: session=guest" -H "X-Evil: 1" '
             '-H "Content-Type: application/json" -H "Accept: application/vnd.github+json" '
             f"--data '{sent}' http://localhost/call/github.pr/repos/{ORG}/{REPO}/pulls; "
@@ -1393,7 +1394,7 @@ def smoke_credential_kinds(cap_sock_path, control_sock_path, mock, gw_log, gw_me
             and one.get("body") == sent
             and values.get("content-type") == "application/json"
             and values.get("accept") == "application/vnd.github+json"
-            and values.get("user-agent") == "sb-cap",
+            and values.get("user-agent") == "hostside-gateway",
             f"headers={one.get('headers')} values={values} body={one.get('body')!r}",
         )
         check(
@@ -1408,7 +1409,7 @@ def smoke_credential_kinds(cap_sock_path, control_sock_path, mock, gw_log, gw_me
             ("a query the route does not list is refused (400 bad_request)", f"/call/github.pr/repos/{ORG}/{REPO}/pulls?state=all", "400", "bad_request"),
         ]:
             code, out, err = g(
-                'curl -sS -o /dev/null -D - --unix-socket "$SB_CAP_SOCK" -X POST -H "Content-Type: application/json" '
+                'curl -sS -o /dev/null -D - --unix-socket "$HOSTSIDE_CAP_SOCK" -X POST -H "Content-Type: application/json" '
                 f"--data '{sent}' 'http://localhost{path}'"
             )
             head = out.lower()
@@ -1421,7 +1422,7 @@ def smoke_credential_kinds(cap_sock_path, control_sock_path, mock, gw_log, gw_me
         # request (which the gateway refuses, and answers in 1.0), and a body over the route's
         # ceiling (65536), which the gateway answers from its head and closes while it is sent.
         code, out, err = g(
-            'curl -sS --http1.0 -o /dev/null -D - --unix-socket "$SB_CAP_SOCK" -X POST -H "Content-Type: application/json" '
+            'curl -sS --http1.0 -o /dev/null -D - --unix-socket "$HOSTSIDE_CAP_SOCK" -X POST -H "Content-Type: application/json" '
             f"--data '{sent}' 'http://localhost/call/github.pr/repos/{ORG}/{REPO}/pulls'"
         )
         head = out.lower()
@@ -1433,7 +1434,7 @@ def smoke_credential_kinds(cap_sock_path, control_sock_path, mock, gw_log, gw_me
         )
         code, out, err = g(
             "head -c 70000 /dev/zero | tr '\\0' x > big.req; "
-            'curl -sS -o body.out -D - --unix-socket "$SB_CAP_SOCK" -X POST -H "Content-Type: application/json" '
+            'curl -sS -o body.out -D - --unix-socket "$HOSTSIDE_CAP_SOCK" -X POST -H "Content-Type: application/json" '
             f"--data-binary @big.req 'http://localhost/call/github.pr/repos/{ORG}/{REPO}/pulls'; echo; cat body.out"
         )
         head = out.lower()
@@ -1446,7 +1447,7 @@ def smoke_credential_kinds(cap_sock_path, control_sock_path, mock, gw_log, gw_me
         code, out, err = g(
             "python3 - <<'PY'\n"
             "import socket, os\n"
-            "s = socket.socket(socket.AF_UNIX); s.connect(os.environ['SB_CAP_SOCK'])\n"
+            "s = socket.socket(socket.AF_UNIX); s.connect(os.environ['HOSTSIDE_CAP_SOCK'])\n"
             f"s.sendall(b'POST /call/github.pr/repos/{ORG}/{REPO}/pulls HTTP/1.1\\r\\nHost: localhost\\r\\nContent-Type: application/json\\r\\nContent-Length: 5000\\r\\nConnection: close\\r\\n\\r\\n' + b'y' * 4000)\n"
             "s.shutdown(socket.SHUT_WR)\n"
             "out = b''\n"
@@ -1467,7 +1468,7 @@ def smoke_credential_kinds(cap_sock_path, control_sock_path, mock, gw_log, gw_me
         check("the code host's API still saw the one call and no other", len(mock.requests(kind="api")) == 1, f"api={len(mock.requests(kind='api'))}")
 
         code, out, err = g(
-            'curl -sS -o /dev/null -w "code=%{http_code}\\n" --unix-socket "$SB_CAP_SOCK" -X POST -H "Transfer-Encoding: chunked" '
+            'curl -sS -o /dev/null -w "code=%{http_code}\\n" --unix-socket "$HOSTSIDE_CAP_SOCK" -X POST -H "Transfer-Encoding: chunked" '
             f"-H \"Content-Type: application/json\" --data '{sent}' http://localhost/call/github.pr/repos/{ORG}/{REPO}/pulls"
         )
         seen = mock.requests(kind="api")
@@ -1677,7 +1678,7 @@ def smoke_credential_kinds(cap_sock_path, control_sock_path, mock, gw_log, gw_me
         st, raw = http_get(gw_metrics)
         metrics = raw.decode("utf-8", "replace")
         found = [what for what, s in secrets_and_names.items() if s in metrics]
-        minted = [line for line in metrics.splitlines() if line.startswith("sb_cap_github_token_mints_total")]
+        minted = [line for line in metrics.splitlines() if line.startswith("hostside_gateway_github_token_mints_total")]
         check(
             "the gateway's metrics hold none of them either, and count the mints",
             st == 200 and found == [] and 'capability="git.fetch"' in metrics and len(minted) > 0,
@@ -1696,7 +1697,7 @@ def smoke_credential_kinds(cap_sock_path, control_sock_path, mock, gw_log, gw_me
         granted = [x for x in git_rows if x["outcome"] == "granted"]
         refused_pushes = [x for x in git_rows if x["cap"] == "git.push" and x["method"] == "POST" and x["outcome"] == "refused:scope"]
         check(
-            "sb-cap audit: every Git call that was sent on is a row whose target is owner/repo, and the eight refused pushes are rows too",
+            "hostside-gateway audit: every Git call that was sent on is a row whose target is owner/repo, and the eight refused pushes are rows too",
             r.returncode == 0
             and len(granted) > 10
             and all(x["target"] in (f"{ORG}/{REPO}", f"{ORG}/{BIG}", f"{ORG}/{SLOW}", f"{ORG}/{EMPTY}") for x in granted)
@@ -1707,7 +1708,7 @@ def smoke_credential_kinds(cap_sock_path, control_sock_path, mock, gw_log, gw_me
         )
         found = [what for what, s in list(secrets_and_names.items())[:5] if s in r.stdout]
         check(
-            "sb-cap audit: no row holds a query, a token or a JWT",
+            "hostside-gateway audit: no row holds a query, a token or a JWT",
             len(rows) > 0 and "?" not in r.stdout and "service=" not in r.stdout and found == [],
             f"rows={len(rows)} found={found} query={'?' in r.stdout}",
         )
@@ -1772,7 +1773,7 @@ def cap_calls(g, calls):
             lines.append(f"printf %s '{base64.b64encode(body.encode()).decode()}' | base64 -d > {label}.req")
             data = f"-H 'Content-Type: application/json' --data-binary @{label}.req "
         lines.append(
-            f"code=$(curl -sS -o {label}.body -D {label}.head -w '%{{http_code}}' --unix-socket \"$SB_CAP_SOCK\" -X {method} "
+            f"code=$(curl -sS -o {label}.body -D {label}.head -w '%{{http_code}}' --unix-socket \"$HOSTSIDE_CAP_SOCK\" -X {method} "
             f"-H 'Accept: application/vnd.github.full+json' {data}'http://localhost/call/{path}'); "
             f"word=$(tr -d '\\r' < {label}.head | sed -n 's/^[Cc]apability-[Rr]efusal: //p' | head -n 1); "
             f'echo "{label}=$code/$word"; echo "{label}_answer=$(base64 -w0 < {label}.body)"'
@@ -1832,7 +1833,7 @@ def smoke_own_pulls(cap_sock_path, mock, gw_audit, broker_audit):
             return got
 
         def grants():
-            code, out, err = g('curl -sS --unix-socket "$SB_CAP_SOCK" http://localhost/_grants')
+            code, out, err = g('curl -sS --unix-socket "$HOSTSIDE_CAP_SOCK" http://localhost/_grants')
             try:
                 return json.loads(out).get("capabilities", {})
             except ValueError:
@@ -1963,7 +1964,7 @@ def smoke_own_pulls(cap_sock_path, mock, gw_audit, broker_audit):
             and set(one.get("headers", ["none"])) <= {"accept", "authorization", "content-length", "host", "user-agent"}
             and one.get("authorization_headers") == 1
             and one.get("header_values", {}).get("accept") == "application/vnd.github+json"
-            and one.get("header_values", {}).get("user-agent") == "sb-cap"
+            and one.get("header_values", {}).get("user-agent") == "hostside-gateway"
             and not one.get("query", "?")
             and call_itself.get("query") == "per_page=50"
             and call_itself.get("header_values", {}).get("accept") == "application/vnd.github.full+json"
@@ -2185,7 +2186,7 @@ def smoke_own_pulls(cap_sock_path, mock, gw_audit, broker_audit):
                 break
             time.sleep(0.1)
         check(
-            "sb-cap audit: one row for each call the guest made, refused:content and refused:scope where it was refused, and no row for a question the gateway asked",
+            "hostside-gateway audit: one row for each call the guest made, refused:content and refused:scope where it was refused, and no row for a question the gateway asked",
             r.returncode == 0
             and rows == want
             and sum(want.values()) == len(tally) == 65
@@ -2221,7 +2222,7 @@ def smoke_own_pulls(cap_sock_path, mock, gw_audit, broker_audit):
 
 # The proof's menu for it (scripts/kvm_proof.sh): an `http` upstream whose `x-api-key` is the
 # gateway's own, the stand-in model API (scripts/mock_model_api.py) behind it, and two
-# capabilities as deploy/sb-cap.toml has them, with smaller ceilings.
+# capabilities as deploy/hostside-gateway.toml has them, with smaller ceilings.
 MODEL = "model.messages"
 COUNT = "model.count_tokens"
 RELAY_PORT = 8787
@@ -2314,18 +2315,18 @@ def smoke_model_api(cap_sock_path, control_sock_path, model, gw_log, gw_metrics,
         # --- the relay, started as an ordinary command that outlives its call ---
         code, out, err = g(
             "mkdir -p /work/m; cd /work/m; "
-            f"setsid sb-cap-relay --port {RELAY_PORT} > relay.log 2>&1 < /dev/null &\n"
+            f"setsid hostside-gateway-relay --port {RELAY_PORT} > relay.log 2>&1 < /dev/null &\n"
             "for i in $(seq 1 50); do grep -q listening relay.log 2>/dev/null && break; sleep 0.1; done; "
             "cat relay.log; echo relay_user=$(id -un); "
             "echo listen=$(awk -v p=:%04X 'NR>1 && $4==\"0A\" && index($2, p) {print $2}' /proc/net/tcp | tr '\\n' ' ')" % RELAY_PORT
         )
         want = f"0100007F:{RELAY_PORT:04X}"
         check(
-            "guest: sb-cap-relay starts as a detached command and listens on 127.0.0.1 and no other address",
+            "guest: hostside-gateway-relay starts as a detached command and listens on 127.0.0.1 and no other address",
             code == 0 and f"listening on 127.0.0.1:{RELAY_PORT}" in out and fields(out).get("listen", "").split() == [want],
             f"exit={code} out={out!r} err={err!r} want listen {want}",
         )
-        alive = 'for d in /proc/[0-9]*; do [ "$(cat $d/comm 2>/dev/null)" = sb-cap-relay ] && echo y; done | head -n 1'
+        alive = 'for d in /proc/[0-9]*; do [ "$(cat $d/comm 2>/dev/null)" = hostside-gateway-relay ] && echo y; done | head -n 1'
         code, out, err = g(f"echo alive=$({alive}); sleep 1; echo still=$({alive})")
         check("the relay outlives the command that started it", fields(out).get("alive") == "y" and fields(out).get("still") == "y", f"out={out!r} err={err!r}")
 
@@ -2548,7 +2549,7 @@ def smoke_model_api(cap_sock_path, control_sock_path, model, gw_log, gw_metrics,
                 cap_sock_path,
                 other,
                 "mkdir -p /work/m && cd /work/m && "
-                f"(setsid sb-cap-relay --port {RELAY_PORT} > relay.log 2>&1 < /dev/null &) ; for i in $(seq 1 50); do grep -q listening relay.log 2>/dev/null && break; sleep 0.1; done; "
+                f"(setsid hostside-gateway-relay --port {RELAY_PORT} > relay.log 2>&1 < /dev/null &) ; for i in $(seq 1 50); do grep -q listening relay.log 2>/dev/null && break; sleep 0.1; done; "
                 f"curl -sS -D h.head -o h.body -X POST {GUEST_HEADERS} --data-binary '{plain_body}' 'http://127.0.0.1:{RELAY_PORT}/call/{MODEL}/v1/messages'; "
                 "echo word=$(tr -d '\\r' < h.head | sed -n 's/^[Cc]apability-[Rr]efusal: //p' | head -n 1); echo status=$(head -n 1 h.head | tr -d '\\r' | cut -d' ' -f2)",
             )
@@ -2673,20 +2674,20 @@ def smoke_model_api(cap_sock_path, control_sock_path, model, gw_log, gw_metrics,
                 break
             time.sleep(0.1)
         check(
-            "sb-cap audit: one row for each call the guest made, with its outcome: granted, and refused:bad_request, :scope, :too_large, :rate_limit and :not_granted where it was refused (a call outside /call/ under (others))",
+            "hostside-gateway audit: one row for each call the guest made, with its outcome: granted, and refused:bad_request, :scope, :too_large, :rate_limit and :not_granted where it was refused (a call outside /call/ under (others))",
             r.returncode == 0 and rows == want and sum(want.values()) == len(tally),
             f"rc={r.returncode} rows={dict(rows)} want={dict(want)} targets={sorted(targets)} err={r.stderr[:200]!r}",
         )
         check(
-            "sb-cap audit: no row holds the key or the guest's dummy credentials",
+            "hostside-gateway audit: no row holds the key or the guest's dummy credentials",
             key not in r.stdout and "guest-dummy" not in r.stdout and len(r.stdout) > 0,
             f"bytes={len(r.stdout)}",
         )
         delta = lambda line: int(metrics_value(metrics1, line)) - int(metrics_value(metrics0, line))
-        granted = delta(f'sb_cap_requests_total{{agent="captest",capability="{MODEL}",outcome="granted"}}')
-        count_granted = delta(f'sb_cap_requests_total{{agent="captest",capability="{COUNT}",outcome="granted"}}')
-        limited_n = delta('sb_cap_refusals_total{agent="captest",word="rate_limit"}')
-        large_n = delta('sb_cap_refusals_total{agent="captest",word="too_large"}')
+        granted = delta(f'hostside_gateway_requests_total{{agent="captest",capability="{MODEL}",outcome="granted"}}')
+        count_granted = delta(f'hostside_gateway_requests_total{{agent="captest",capability="{COUNT}",outcome="granted"}}')
+        limited_n = delta('hostside_gateway_refusals_total{agent="captest",word="rate_limit"}')
+        large_n = delta('hostside_gateway_refusals_total{agent="captest",word="too_large"}')
         check(
             "the gateway's metrics count them: model.messages granted 5 times (two streams, two plain, the one cut), model.count_tokens 3, and the words rate_limit twice and too_large once",
             (granted, count_granted, limited_n, large_n) == (5, 3, 2, 1),
@@ -2749,7 +2750,7 @@ def smoke_real_cli(cap_sock_path, model):
             recorder = f.read()
         code, out, err = g(f"cd {cwd} && printf %s '{base64.b64encode(recorder).decode()}' | base64 -d > recorder.py && echo guest-dummy-key > dummy.key")
         code, out, err = g(
-            f"cd {cwd}; setsid sb-cap-relay --port {RELAY_PORT} > relay.log 2>&1 < /dev/null &\n"
+            f"cd {cwd}; setsid hostside-gateway-relay --port {RELAY_PORT} > relay.log 2>&1 < /dev/null &\n"
             f"cd {cwd}; setsid python3 -I recorder.py --listen 127.0.0.1:8788 --key-file dummy.key --event-gap-ms 20 > recorder.log 2>&1 < /dev/null &\n"
             f"cd {cwd}; for i in $(seq 1 50); do grep -q listening relay.log 2>/dev/null && grep -q listening recorder.log 2>/dev/null && break; sleep 0.1; done; cat relay.log recorder.log"
         )
@@ -2821,18 +2822,18 @@ def main():
     ap.add_argument("--cap-agent-sock", help="Agent broker Unix socket with grants=['echo','slow']")
     ap.add_argument("--control-sock", help="Broker control.sock path (required with --cap-agent-sock)")
     ap.add_argument("--bundle-agent-sock", help="Agent broker Unix socket with bundle + daemon_entrypoint")
-    ap.add_argument("--sb-cap-restart", help="A command that restarts the capability gateway, to prove a restart under a running guest")
+    ap.add_argument("--hostside-gateway-restart", help="A command that restarts the capability gateway, to prove a restart under a running guest")
     ap.add_argument("--mock-url", help="scripts/mock_github.py's address: runs Phases 4 and 5 (with --cap-agent-sock, whose agent holds git.fetch, git.push, github.pr and proposal 0006's six capabilities)")
     ap.add_argument("--mock-root", help="The mock's bare repositories (<root>/<owner>/<repo>.git)")
     ap.add_argument("--mock-uid", type=int, help="The mock's uid: its repositories are read and written as it")
     ap.add_argument("--mock-tokens", help="The mock's --token-file")
-    ap.add_argument("--model-url", help="scripts/mock_model_api.py's address: runs Phase 6 (with --cap-agent-sock, whose agent holds model.messages and model.count_tokens), and needs --model-key-file and the --sb-cap-* arguments")
+    ap.add_argument("--model-url", help="scripts/mock_model_api.py's address: runs Phase 6 (with --cap-agent-sock, whose agent holds model.messages and model.count_tokens), and needs --model-key-file and the --hostside-gateway-* arguments")
     ap.add_argument("--model-key-file", help="The stand-in model API's key (the gateway's), to search for where it must not be")
     ap.add_argument("--claude-agent-sock", help="With --model-url: also Phase 7, Anthropic's own CLI (the file /opt/bundle/claude of this agent's bundle) run in a guest against the stand-in; the agent holds model.messages and model.count_tokens")
-    ap.add_argument("--sb-cap-log", help="The capability gateway's log file")
-    ap.add_argument("--sb-cap-metrics", help="The capability gateway's metrics URL")
-    ap.add_argument("--sb-cap-audit", help="A command that prints the capability gateway's audit (sb-cap audit --config ...), given its further arguments")
-    ap.add_argument("--broker-audit", help="A command that prints the broker's audit (sandbox-broker audit --config ...), given its further arguments")
+    ap.add_argument("--hostside-gateway-log", help="The capability gateway's log file")
+    ap.add_argument("--hostside-gateway-metrics", help="The capability gateway's metrics URL")
+    ap.add_argument("--hostside-gateway-audit", help="A command that prints the capability gateway's audit (hostside-gateway audit --config ...), given its further arguments")
+    ap.add_argument("--broker-audit", help="A command that prints the broker's audit (hostsided audit --config ...), given its further arguments")
     args = ap.parse_args()
 
     smoke_no_caps_and_stream(args.sock)
@@ -2840,25 +2841,25 @@ def main():
         if not args.control_sock:
             print("ERROR: --control-sock is required when --cap-agent-sock is set", file=sys.stderr)
             sys.exit(2)
-        smoke_caps_and_revoke(args.cap_agent_sock, args.control_sock, args.sb_cap_restart)
+        smoke_caps_and_revoke(args.cap_agent_sock, args.control_sock, args.hostside_gateway_restart)
     if args.bundle_agent_sock:
         smoke_bundle_and_boot_daemon(args.bundle_agent_sock)
     if args.mock_url:
-        needed = ["cap_agent_sock", "control_sock", "mock_root", "mock_uid", "mock_tokens", "sb_cap_log", "sb_cap_metrics", "sb_cap_audit"]
+        needed = ["cap_agent_sock", "control_sock", "mock_root", "mock_uid", "mock_tokens", "hostside_gateway_log", "hostside_gateway_metrics", "hostside_gateway_audit"]
         missing = [n for n in needed if getattr(args, n) is None]
         if missing:
             print("ERROR: --mock-url also needs --" + ", --".join(n.replace("_", "-") for n in missing), file=sys.stderr)
             sys.exit(2)
         mock = Mock(args.mock_url, args.mock_root, args.mock_uid, args.mock_tokens)
-        smoke_credential_kinds(args.cap_agent_sock, args.control_sock, mock, args.sb_cap_log, args.sb_cap_metrics, args.sb_cap_audit, args.broker_audit)
-        smoke_own_pulls(args.cap_agent_sock, mock, args.sb_cap_audit, args.broker_audit)
+        smoke_credential_kinds(args.cap_agent_sock, args.control_sock, mock, args.hostside_gateway_log, args.hostside_gateway_metrics, args.hostside_gateway_audit, args.broker_audit)
+        smoke_own_pulls(args.cap_agent_sock, mock, args.hostside_gateway_audit, args.broker_audit)
     if args.model_url:
-        needed = ["cap_agent_sock", "control_sock", "model_key_file", "sb_cap_log", "sb_cap_metrics", "sb_cap_audit"]
+        needed = ["cap_agent_sock", "control_sock", "model_key_file", "hostside_gateway_log", "hostside_gateway_metrics", "hostside_gateway_audit"]
         missing = [n for n in needed if getattr(args, n) is None]
         if missing:
             print("ERROR: --model-url also needs --" + ", --".join(n.replace("_", "-") for n in missing), file=sys.stderr)
             sys.exit(2)
-        smoke_model_api(args.cap_agent_sock, args.control_sock, Model(args.model_url, args.model_key_file), args.sb_cap_log, args.sb_cap_metrics, args.sb_cap_audit, args.broker_audit)
+        smoke_model_api(args.cap_agent_sock, args.control_sock, Model(args.model_url, args.model_key_file), args.hostside_gateway_log, args.hostside_gateway_metrics, args.hostside_gateway_audit, args.broker_audit)
         if args.claude_agent_sock:
             smoke_real_cli(args.claude_agent_sock, Model(args.model_url, args.model_key_file))
 

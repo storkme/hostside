@@ -1,5 +1,5 @@
-//! The gateway, end to end: a real `sb-cap` on sockets in a temporary
-//! directory, the runner's own registration client (`sb_runner::cap::
+//! The gateway, end to end: a real `hostside-gateway` on sockets in a temporary
+//! directory, the runner's own registration client (`hostside_runner::cap::
 //! CapRegistry`) on `register.sock`, a caller on `front.sock` speaking the
 //! bytes a capability front would, and a tool behind it.
 //!
@@ -27,9 +27,9 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 
-use sb_cap_gateway::config::Config;
-use sb_cap_gateway::{start, Running};
-use sb_runner::cap::{CapRegistry, Principal};
+use hostside_gateway::config::Config;
+use hostside_gateway::{start, Running};
+use hostside_runner::cap::{CapRegistry, Principal};
 
 mod common;
 use common::{call, parse, raw, request, uid, until, Reply};
@@ -261,7 +261,7 @@ impl Rig {
         call(&self.front(), &request("GET", path, &[], b"")).await
     }
 
-    fn gateway(&self) -> &sb_cap_gateway::serve::Gateway {
+    fn gateway(&self) -> &hostside_gateway::serve::Gateway {
         &self.running.as_ref().unwrap().gateway
     }
 }
@@ -307,7 +307,7 @@ async fn a_call_reaches_its_tool_as_the_gateway_says_who_it_is() {
     assert_eq!(h["capability-session"], "s-41");
     // The scope travels as ASCII: what is not is escaped, as JSON allows.
     assert_eq!(h["capability-scope"], format!("{{\"note\":\"na{}u00efve\",\"repos\":[\"example-org/thing\"]}}", '\\'));
-    assert_eq!(h["host"], "sb-cap");
+    assert_eq!(h["host"], "hostside-gateway");
     assert_eq!(h["x-request-id"], "r-1");
     assert_eq!(h["content-type"], "application/json");
     for gone in ["authorization", "cookie", "x-forwarded-for", "forwarded", "proxy-authorization", "x-hop", "connection"] {
@@ -386,13 +386,13 @@ async fn every_refusal_has_its_word_and_the_counters_keep_them() {
             "(others)": {"granted": 0, "refused": {"not_granted": 2, "bad_request": 11, "other": 2}},
         })
     );
-    let (kept, _) = sandbox_broker::audit::caps(&as_json);
+    let (kept, _) = hostsided::audit::caps(&as_json);
     assert_eq!(kept, as_json, "the broker's audit drops nothing the gateway counted");
-    for word in sb_cap_gateway::table::WORDS {
-        assert!(sandbox_broker::audit::CAP_WORDS.contains(&word), "{word} is not a word the broker keeps");
+    for word in hostside_gateway::table::WORDS {
+        assert!(hostsided::audit::CAP_WORDS.contains(&word), "{word} is not a word the broker keeps");
     }
     for name in ["web.fetch", "a", "a_b-c.d", "Bad", "-x", ""] {
-        assert_eq!(sb_cap_gateway::config::valid_cap_name(name), sandbox_broker::config::valid_cap_name(name), "{name:?}");
+        assert_eq!(hostside_gateway::config::valid_cap_name(name), hostsided::config::valid_cap_name(name), "{name:?}");
     }
     // A body over the limit, sent in pieces that each fit, never reached the tool in part.
     assert!(tool_saw("/echo") && !tool_saw("/echo/over-in-two"));
@@ -435,7 +435,7 @@ async fn a_tool_is_sent_one_framing_and_it_is_the_gateways() {
     // A request in absolute form names no host the gateway will follow: the path is all that is read.
     let r = call(&front, b"GET http://elsewhere.example/call/tool.echo/echo/abs HTTP/1.1\r\nHost: elsewhere.example\r\n\r\n").await;
     let seen = r.json();
-    assert_eq!((r.status, seen["target"].as_str(), seen["headers"]["host"].as_str()), (200, Some("/echo/abs"), Some("sb-cap")));
+    assert_eq!((r.status, seen["target"].as_str(), seen["headers"]["host"].as_str()), (200, Some("/echo/abs"), Some("hostside-gateway")));
 
     // An empty POST still says its length; a GET says none.
     let r = call(&front, &request("POST", "/call/tool.echo/echo/empty", &[], b"")).await;
@@ -600,7 +600,7 @@ async fn a_tool_that_misbehaves_is_an_upstream_error_and_never_a_short_answer() 
 async fn a_call_refused_after_it_was_sent_keeps_its_row_whatever_else_its_caller_was_refused() {
     let rig = Rig::new().await;
     rig.grant(json!({"tool.echo": {"limits": {"response_max_bytes": 4096}}})).await.unwrap();
-    for _ in 0..(sb_cap_gateway::store::REFUSAL_ROWS_PER_MINUTE + 5) {
+    for _ in 0..(hostside_gateway::store::REFUSAL_ROWS_PER_MINUTE + 5) {
         assert_eq!(rig.get("/call/no.such.thing/x").await.refusal(), (403, "not_granted"));
     }
     assert_eq!(rig.get("/call/tool.echo/big/sized").await.refusal(), (502, "too_large"));
@@ -608,7 +608,7 @@ async fn a_call_refused_after_it_was_sent_keeps_its_row_whatever_else_its_caller
     assert!(tool_saw("/big/sized") && tool_saw("/hang/late"), "the tool was asked both");
 
     rig.gateway().store.flush().await;
-    let rows = sb_cap_gateway::store::read(&rig.cfg.db_path, &sb_cap_gateway::store::Query { limit: 1000, ..Default::default() }).unwrap();
+    let rows = hostside_gateway::store::read(&rig.cfg.db_path, &hostside_gateway::store::Query { limit: 1000, ..Default::default() }).unwrap();
     let of = |target: &str| rows.iter().filter(|r| r.target == target).map(|r| (r.capability.as_str(), r.outcome.as_str(), r.end, r.status)).collect::<Vec<_>>();
     assert_eq!(of("/big/sized"), vec![("tool.echo", "refused:too_large", "refused", 502)]);
     assert_eq!(of("/hang/late"), vec![("tool.echo", "refused:upstream_timeout", "refused", 504)]);
@@ -647,13 +647,13 @@ grants = {{ "tool.echo" = {{}} }}
 "#,
         u = uid()
     );
-    let config = dir.path().join("sb-cap.toml");
+    let config = dir.path().join("hostside-gateway.toml");
     {
         use std::io::Write;
         std::fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&config).unwrap().write_all(text.as_bytes()).unwrap();
     }
     spawn_tool(&dir.path().join("tool.sock"));
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_sb-cap"))
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_hostside-gateway"))
         .arg("--config")
         .arg(&config)
         .stdin(std::process::Stdio::null())
@@ -693,7 +693,7 @@ grants = {{ "tool.echo" = {{}} }}
     .await;
     assert!(status.unwrap().success(), "{status:?}");
 
-    let rows = sb_cap_gateway::store::read(&db, &sb_cap_gateway::store::Query { limit: 100, ..Default::default() }).unwrap();
+    let rows = hostside_gateway::store::read(&db, &hostside_gateway::store::Query { limit: 100, ..Default::default() }).unwrap();
     let mut targets: Vec<&str> = rows.iter().map(|r| r.target.as_str()).collect();
     targets.sort();
     assert_eq!(targets, (0..CALLS).map(|n| format!("/hang/stop-{n}")).collect::<Vec<_>>(), "a row a call: {rows:?}");
@@ -764,12 +764,12 @@ async fn the_audit_keeps_a_row_a_call_and_no_query() {
     assert!(message.len() < 300 && message.is_ascii(), "{message:?}");
     let store = &rig.gateway().store;
     until("the granted call's row is written at its end", || {
-        let q = sb_cap_gateway::store::Query { limit: 100, ..Default::default() };
-        sb_cap_gateway::store::read(&rig.cfg.db_path, &q).map(|rows| rows.len() == 3).unwrap_or(false)
+        let q = hostside_gateway::store::Query { limit: 100, ..Default::default() };
+        hostside_gateway::store::read(&rig.cfg.db_path, &q).map(|rows| rows.len() == 3).unwrap_or(false)
     })
     .await;
     store.flush().await;
-    let rows = sb_cap_gateway::store::read(&rig.cfg.db_path, &sb_cap_gateway::store::Query { limit: 100, ..Default::default() }).unwrap();
+    let rows = hostside_gateway::store::read(&rig.cfg.db_path, &hostside_gateway::store::Query { limit: 100, ..Default::default() }).unwrap();
     let granted = rows.iter().find(|r| r.outcome == "granted").unwrap();
     assert_eq!((granted.caller, granted.agent.as_str(), granted.sandbox.as_str(), granted.session.as_str()), ("vm", "agent-a", "sw-agent-a-7", "s-41"));
     assert_eq!((granted.capability.as_str(), granted.method.as_str(), granted.target.as_str()), ("tool.echo", "POST", "/echo/x"));

@@ -1,9 +1,8 @@
-use sandbox_broker::config::Config;
+use hostsided::config::Config;
 use tracing::warn;
 use std::io::IsTerminal;
 use tracing_subscriber::EnvFilter;
 
-const DEFAULT_CONFIG: &str = "/etc/sandbox-broker/config.toml";
 
 #[tokio::main]
 async fn main() {
@@ -19,19 +18,19 @@ async fn main() {
         .init();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
-    const USAGE: &str = "usage: sandbox-broker [--config PATH] | sandbox-broker --check-config [PATH] | sandbox-broker audit [...] | sandbox-broker ps [...] | sandbox-broker control ls|revoke <sandbox>|stop <sandbox> [...]";
+    const USAGE: &str = "usage: hostsided [--config PATH] | hostsided --check-config [PATH] | hostsided audit [...] | hostsided ps [...] | hostsided control ls|revoke <sandbox>|stop <sandbox> [...]";
     // The admin commands (SPEC.md, *The audit*): the database read-only,
     // beside a running broker; their output is the terminal's alone.
     match args.first().map(String::as_str) {
         Some("audit") => {
-            match sandbox_broker::admin::audit(&args[1..], sandbox_broker::now_ms()) {
+            match hostsided::admin::audit(&args[1..], hostsided::now_ms()) {
                 Ok(out) => print!("{out}"),
                 Err(e) => fail(&e),
             }
             return;
         }
         Some("ps") => {
-            match sandbox_broker::admin::ps(&args[1..], sandbox_broker::now_ms()).await {
+            match hostsided::admin::ps(&args[1..], hostsided::now_ms()).await {
                 Ok(out) => print!("{out}"),
                 Err(e) => fail(&e),
             }
@@ -40,7 +39,7 @@ async fn main() {
         // The operator's client, over the control socket (SPEC.md, *Control
         // socket*): not the database's, the broker's own listener.
         Some("control") => {
-            match sandbox_broker::control::cli(&args[1..]).await {
+            match hostsided::control::cli(&args[1..]).await {
                 Ok(out) => print!("{out}"),
                 Err(e) => fail(&e),
             }
@@ -56,17 +55,25 @@ async fn main() {
     let check = args.first().map(String::as_str) == Some("--check-config");
     let rest = if check { &args[1..] } else { &args[..] };
     let path = match rest {
-        [] => DEFAULT_CONFIG.to_string(),
+        [] => {
+            let (path, warn) = hostsided::compat_hs36::default_config();
+            if let Some(w) = warn {
+                eprintln!("hostsided: WARNING: {w}");
+            }
+            path
+        }
         [flag, p] if flag == "--config" && !check => p.clone(),
         [p] if !p.starts_with('-') => p.clone(),
         _ => fail(USAGE),
     };
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| fail(&format!("{path}: {e}")));
     // Every problem, one per line, not the first alone.
-    let cfg = Config::parse_all(&text).unwrap_or_else(|problems| fail(&sandbox_broker::config::problem_lines(&path, &problems)));
+    let cfg = Config::parse_all(&text).unwrap_or_else(|problems| fail(&hostsided::config::problem_lines(&path, &problems)));
     // An old key name (the renames of 2026-12-06) is taken, and said once:
     // here (a warning on stderr), and in the log at the start below.
-    let old_names = cfg.old_name_lines(&path);
+    let mut old_names = cfg.old_name_lines(&path);
+    // compat(HS-36): an old path or user name in the config.
+    old_names.extend(hostsided::compat_hs36::old_names_in(&path, &text));
     // A named scope no grant uses is a warning of `--check-config`'s alone:
     // nothing is wrong, and a start has no use for the line.
     let unused_scopes = cfg.unused_scope_lines(&path);
@@ -89,26 +96,26 @@ async fn main() {
         // `share_agent_uid` allows it, and then said.
         problems.extend(cfg.control_uid_problem());
         if !problems.is_empty() {
-            fail(&sandbox_broker::config::problem_lines(&path, &problems));
+            fail(&hostsided::config::problem_lines(&path, &problems));
         }
-        // A warning on stderr, as sb-cap's are (`allow_private`), behind the
+        // A warning on stderr, as hostside-gateway's are (`allow_private`), behind the
         // program's name: stdout is the report alone, so a script that takes
         // it as such, or `>/dev/null`s it, cannot lose the line. The old key
         // names, then the named scopes no grant uses.
         for line in old_names.iter().chain(unused_scopes.iter()) {
-            eprintln!("sandbox-broker: WARNING: {line}");
+            eprintln!("hostsided: WARNING: {line}");
         }
         if let (Some(uid), names) = cfg.agents_on_control_uid() {
             if !names.is_empty() {
                 eprintln!(
-                    "sandbox-broker: WARNING: {path}: control: uid {uid} is also the uid of agent {} (share_agent_uid = true)",
+                    "hostsided: WARNING: {path}: control: uid {uid} is also the uid of agent {} (share_agent_uid = true)",
                     names.join(", ")
                 );
             } else if cfg.control.as_ref().is_some_and(|c| c.share_agent_uid) {
                 // A key left from a shared machine would let a later agent on
                 // the control's uid through without a refusal: say it is unused.
                 eprintln!(
-                    "sandbox-broker: WARNING: {path}: control: share_agent_uid = true, but no agent has uid {uid}: the key is not needed"
+                    "hostsided: WARNING: {path}: control: share_agent_uid = true, but no agent has uid {uid}: the key is not needed"
                 );
             }
         }
@@ -141,13 +148,13 @@ async fn main() {
     for line in &old_names {
         warn!("{line}");
     }
-    if let Err(e) = sandbox_broker::start(cfg).await {
+    if let Err(e) = hostsided::start(cfg).await {
         fail(&e);
     }
     std::future::pending::<()>().await;
 }
 
 fn fail(msg: &str) -> ! {
-    eprintln!("sandbox-broker: {msg}");
+    eprintln!("hostsided: {msg}");
     std::process::exit(1);
 }

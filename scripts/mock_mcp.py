@@ -68,7 +68,7 @@ wrong (a header the gateway carries, where it cannot carry a bad bearer).
 
 Usage:
   scripts/mock_mcp.py --tcp 127.0.0.1:19477 --token-file mcp.token [--test-hooks]
-  scripts/mock_mcp.py --unix $SB_HOLD_DIR/dev/tool.sock --allow-uid 930000 --allow-uid $(id -u)
+  scripts/mock_mcp.py --unix $HOSTSIDE_HOLD_DIR/dev/tool.sock --allow-uid 930000 --allow-uid $(id -u)
 """
 
 import argparse

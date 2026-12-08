@@ -1,18 +1,18 @@
 [package]
-name = "sb-cap-front"
+name = "hostside-gateway-front"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Per-guest outbound capability front for sandbox-broker: unwraps framed guest streams on v.sock_1081, bounds HTTP/1.1, strips Capability-* headers, and forwards to --front (docs/proposals/0004-capability-groundwork.md)"
+description = "Per-guest outbound capability front for hostsided: unwraps framed guest streams on v.sock_1081, bounds HTTP/1.1, strips Capability-* headers, and forwards to --front (docs/proposals/0004-capability-groundwork.md)"
 publish.workspace = true
 
 [[bin]]
-name = "sb-cap-front"
+name = "hostside-gateway-front"
 path = "src/main.rs"
 
 [dependencies]
-sb-frame.workspace = true
+hostside-frame.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["full"] }

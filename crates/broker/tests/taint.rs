@@ -36,7 +36,7 @@ async fn profile(h: &H, agent: &str, name: &str, p: &str) {
 }
 
 fn gauge(metrics: &str, agent: &str) -> Option<i64> {
-    let key = format!("sandbox_broker_tainted_open{{agent=\"{agent}\"}} ");
+    let key = format!("hostside_tainted_open{{agent=\"{agent}\"}} ");
     metrics
         .lines()
         .find_map(|l| l.strip_prefix(&key))

@@ -8,7 +8,7 @@
 //!
 //! - the host is looked up as an absolute name (`name.`, so no search
 //!   domain is tried), once;
-//! - every answer is judged by the address rule (`sb_addr`), against the
+//! - every answer is judged by the address rule (`hostside_addr`), against the
 //!   host's own prefixes as well: one answer that fails refuses the name;
 //! - the connection is made to a judged address itself. There is no second
 //!   lookup, so nothing can change between the judgment and the connection;
@@ -39,7 +39,7 @@ use hyper_util::rt::TokioIo;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
-use sb_addr::Prefix;
+use hostside_addr::Prefix;
 use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
 use tokio::time::{timeout_at, Instant};
@@ -332,7 +332,7 @@ pub struct Own {
 impl Own {
     /// The interfaces' addresses and on-link prefixes, as they are now.
     pub fn read() -> std::io::Result<Own> {
-        Ok(Own { list: RwLock::new(Arc::new(sb_addr::interface_prefixes()?)), live: true })
+        Ok(Own { list: RwLock::new(Arc::new(hostside_addr::interface_prefixes()?)), live: true })
     }
 
     /// A list that is given and stays: for tests. [`Own::refresh`] leaves it.
@@ -346,7 +346,7 @@ impl Own {
         if !self.live {
             return;
         }
-        if let Ok(v) = sb_addr::interface_prefixes() {
+        if let Ok(v) = hostside_addr::interface_prefixes() {
             *self.list.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(v);
         }
     }
@@ -440,7 +440,7 @@ fn judged(answers: Vec<IpAddr>, allow_private: bool, own: &[Prefix]) -> Result<V
     if allow_private {
         return Ok(once);
     }
-    sb_addr::judge_lookup(&once, own).map_err(|_| ConnectError::Refused)
+    hostside_addr::judge_lookup(&once, own).map_err(|_| ConnectError::Refused)
 }
 
 /// Connects to the first of `addrs` that accepts: to the address itself,
@@ -1215,11 +1215,11 @@ mod tests {
         let (seam, _) = resolver(vec![loopback()]);
         let target = Target::new(base(&format!("http://api.test.example:{port}/v3")), true, None).unwrap().with_resolver(seam);
         // The caller's own Host is not what goes out: the target's is.
-        let req = Request::builder().method("POST").uri("/v3/things?x=1").header("user-agent", "sb-cap").header(HOST, "other.example").body(Full::new(Bytes::from_static(b"payload"))).unwrap();
+        let req = Request::builder().method("POST").uri("/v3/things?x=1").header("user-agent", "hostside-gateway").header(HOST, "other.example").body(Full::new(Bytes::from_static(b"payload"))).unwrap();
         let (status, headers, body) = request(&target, &nothing_own(), req, SECOND, 1024).await.unwrap();
         assert_eq!(status, StatusCode::CREATED);
         assert_eq!(headers["x-answer"], "yes");
-        assert_eq!(body, format!("POST /v3/things?x=1 host=api.test.example:{port} agent=sb-cap payload").as_bytes());
+        assert_eq!(body, format!("POST /v3/things?x=1 host=api.test.example:{port} agent=hostside-gateway payload").as_bytes());
     }
 
     #[tokio::test]

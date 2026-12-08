@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Install hostside (sandbox-broker, sb-runner, sb-cap and helpers) from a built
+# Install hostside (hostsided, hostside-runner, hostside-gateway and helpers) from a built
 # checkout onto a systemd Linux host.
 #
 # Usage:
-#   sudo scripts/install.sh [--root DIR] [--cache DIR] [--dry-run]
+#   sudo scripts/install.sh [--root DIR] [--cache DIR] [--migrate] [--dry-run]
 #   sudo scripts/install.sh --check [--dry-run]
 #   sudo scripts/install.sh --uninstall [--purge [--yes]] [--verbose] [--root DIR] [--dry-run]
 #
@@ -11,7 +11,7 @@
 # units, tmpfiles snippets and config directories. Re-runs replace project-owned
 # files (binaries, kernel, image, units, sysusers and project tmpfiles snippets),
 # while never overwriting config files, keys, databases, state directories,
-# /etc/tmpfiles.d/sandbox-broker-clients.conf or /etc/tmpfiles.d/sb-cap-callers.conf,
+# /etc/tmpfiles.d/hostside-clients.conf or /etc/tmpfiles.d/hostside-gateway-callers.conf,
 # and never enabling or starting services. A checksum record at
 # /usr/local/lib/hostside/hostside.sha256 marks which /usr/local/bin/hostside the
 # script installed: a foreign hostside (one it did not install, or that differs from
@@ -41,6 +41,7 @@ DRY_RUN=0
 PURGE=0
 ASSUME_YES=0
 VERBOSE=0
+MIGRATE=0
 TMP_FILES=()
 
 cleanup() {
@@ -56,22 +57,22 @@ trap cleanup EXIT
 usage() {
     cat <<'EOF'
 Usage:
-  scripts/install.sh [--root DIR] [--cache DIR] [--dry-run]
+  scripts/install.sh [--root DIR] [--cache DIR] [--migrate] [--dry-run]
   scripts/install.sh --check [--dry-run]
   scripts/install.sh --uninstall [--purge [--yes]] [--verbose] [--root DIR] [--dry-run]
 
 Options:
-  --check      Run --check-config for sb-runner (as root), sb-cap (as sb-cap,
-               skipped when /etc/sb-cap/config.toml does not exist) and
-               sandbox-broker (as sandbox-broker).
-  --uninstall  Stop and disable sandbox-broker, sb-cap and sb-runner, remove
+  --check      Run --check-config for hostside-runner (as root), hostside-gateway (as hostside-gateway,
+               skipped when /etc/hostside-gateway/config.toml does not exist) and
+               hostsided (as hostside).
+  --uninstall  Stop and disable hostsided, hostside-gateway and hostside-runner, remove
                installed binaries, empty /opt directories, units, and managed
                tmpfiles/sysusers snippets. Keeps configs, keys, client/caller
                tmpfiles, state directories and users.
   --purge      With --uninstall: also delete configs, keys, client/caller
                tmpfiles, state directories, the two /run directories the tmpfiles
-               snippets make, an empty /etc/sysusers.d, and the sandbox-broker
-               and sb-cap users and groups. Prompts for 'yes'.
+               snippets make, an empty /etc/sysusers.d, and the hostside
+               and hostside-gateway users and groups. Prompts for 'yes'.
   --yes        With --uninstall --purge: skip the confirmation prompt.
   --verbose    With --uninstall only (exit 2 with the other modes): list every file,
                directory, unit, user and group that was already absent, instead of
@@ -80,8 +81,14 @@ Options:
                to systemd-sysusers/systemd-tmpfiles and --prefix to
                userdel/groupdel, skips systemctl).
   --cache DIR  Override the kernel/Firecracker cache directory (default:
-               $XDG_CACHE_HOME/sandbox-broker or ~/.cache/sandbox-broker for
+               $XDG_CACHE_HOME/hostside or ~/.cache/hostside for
                SUDO_USER when run under sudo).
+  --migrate    Move an install made under the old names (sandbox-broker, sb-runner,
+               sb-cap) to the hostside names: stop the three units (this ends every
+               guest), rename the users and groups (same uid), move the state, config
+               and runtime directories, install the new files, remove the old, leave
+               links for the old paths and unit names, and enable and start what was
+               enabled and running. Without it, a host with the old names is refused.
   --dry-run    Print each action without making changes. Needs neither root
                nor systemd (a real run's checks of them are skipped), so it can
                preview on a host that has neither.
@@ -126,6 +133,10 @@ while [ "$#" -gt 0 ]; do
             ;;
         --verbose)
             VERBOSE=1
+            shift
+            ;;
+        --migrate)
+            MIGRATE=1
             shift
             ;;
         --dry-run)
@@ -190,6 +201,11 @@ if [ "$ASSUME_YES" -eq 1 ] && { [ "$MODE" != "uninstall" ] || [ "$PURGE" -ne 1 ]
     usage >&2
     exit 2
 fi
+if [ "$MIGRATE" -eq 1 ] && [ "$MODE" != "install" ]; then
+    printf 'error: --migrate belongs to an install, not to --%s\n' "$MODE" >&2
+    usage >&2
+    exit 2
+fi
 if [ "$VERBOSE" -eq 1 ] && [ "$MODE" != "uninstall" ]; then
     printf 'error: --verbose requires --uninstall\n' >&2
     usage >&2
@@ -214,18 +230,24 @@ fi
 # Match image/fetch-kernel.sh's default cache path, using SUDO_USER's home when
 # invoked via sudo so root finds what the unprivileged user fetched.
 resolve_default_cache() {
-    local user_home=""
+    local user_home="" base=""
     if [ -n "${XDG_CACHE_HOME:-}" ]; then
-        printf '%s\n' "${XDG_CACHE_HOME}/sandbox-broker"
+        base="${XDG_CACHE_HOME}"
+    else
+        if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+            user_home=$(getent passwd "$SUDO_USER" | cut -d: -f6 || true)
+        fi
+        if [ -z "$user_home" ]; then
+            user_home="${HOME:-/root}"
+        fi
+        base="${user_home}/.cache"
+    fi
+    # compat(HS-36): the cache of the last release was named `sandbox-broker`; it is used while the new one is not there.
+    if [ ! -d "${base}/hostside" ] && [ -d "${base}/sandbox-broker" ]; then
+        printf '%s\n' "${base}/sandbox-broker"
         return 0
     fi
-    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
-        user_home=$(getent passwd "$SUDO_USER" | cut -d: -f6 || true)
-    fi
-    if [ -z "$user_home" ]; then
-        user_home="${HOME:-/root}"
-    fi
-    printf '%s\n' "${user_home}/.cache/sandbox-broker"
+    printf '%s\n' "${base}/hostside"
 }
 
 if [ -z "$CACHE" ]; then
@@ -451,7 +473,7 @@ install_upgrade_sparse() {
 # Create the operator-managed client tmpfiles snippet ONCE, if absent, as a
 # commented template showing one client's line. Never replaces an existing file.
 install_clients_tmpfiles() {
-    local rel="/etc/tmpfiles.d/sandbox-broker-clients.conf"
+    local rel="/etc/tmpfiles.d/hostside-clients.conf"
     local dst="${ROOT}${rel}"
     if [ -e "$dst" ] || [ -L "$dst" ]; then
         if [ "$DRY_RUN" -eq 1 ]; then
@@ -468,19 +490,19 @@ install_clients_tmpfiles() {
     tmp="${dst}.install.tmp.$$"
     TMP_FILES+=("$staged" "$tmp")
     cat <<'EOF' > "$staged"
-# Operator-managed client socket directories for sandbox-broker.
+# Operator-managed client socket directories for hostside.
 # Created once by scripts/install.sh and never overwritten. Apply changes with:
-#   systemd-tmpfiles --create /etc/tmpfiles.d/sandbox-broker-clients.conf
+#   systemd-tmpfiles --create /etc/tmpfiles.d/hostside-clients.conf
 #
-# One directory per unix-socket agent: owner sandbox-broker, group = that
+# One directory per unix-socket agent: owner hostside, group = that
 # agent's configured group, setgid so the socket inside takes the group. The
 # socket itself is 0660, and the broker also checks the peer's uid. A client
 # whose jails must not see the broker's other sockets masks
-# /run/sandbox-broker and binds back its own directory only (a drop-in on
+# /run/hostside and binds back its own directory only (a drop-in on
 # the client's unit, kept with the client's deployment).
 #
 # Uncomment and adapt one line per client agent:
-#d /run/sandbox-broker/assistant  2750 sandbox-broker assistant-watch -
+#d /run/hostside/assistant  2750 hostside assistant-watch -
 EOF
     rm -f "$tmp"
     install -o 0 -g 0 -m 0644 "$staged" "$tmp"
@@ -489,10 +511,10 @@ EOF
     printf 'Created %s (add your client socket directories there; never overwritten).\n' "$dst"
 }
 
-# Create the operator-managed sb-cap host-caller tmpfiles snippet ONCE, if
+# Create the operator-managed hostside-gateway host-caller tmpfiles snippet ONCE, if
 # absent, as a commented template. Never replaces an existing file.
 install_cap_callers_tmpfiles() {
-    local rel="/etc/tmpfiles.d/sb-cap-callers.conf"
+    local rel="/etc/tmpfiles.d/hostside-gateway-callers.conf"
     local dst="${ROOT}${rel}"
     if [ -e "$dst" ] || [ -L "$dst" ]; then
         if [ "$DRY_RUN" -eq 1 ]; then
@@ -509,17 +531,17 @@ install_cap_callers_tmpfiles() {
     tmp="${dst}.install.tmp.$$"
     TMP_FILES+=("$staged" "$tmp")
     cat <<'EOF' > "$staged"
-# Operator-managed host-caller socket directories for sb-cap.
+# Operator-managed host-caller socket directories for hostside-gateway.
 # Created once by scripts/install.sh and never overwritten. Apply changes with:
-#   systemd-tmpfiles --create /etc/tmpfiles.d/sb-cap-callers.conf
+#   systemd-tmpfiles --create /etc/tmpfiles.d/hostside-gateway-callers.conf
 #
 # One directory per agent on the host that calls the gateway itself ([host_callers.<name>]
 # in its config): setgid, the agent's group, so the socket inside takes the group.
 # The gateway also checks the peer's uid.
 #
-# Uncomment and adapt for each host agent that calls sb-cap directly:
-#d /run/sb-cap/agents          0755 root   root    -
-#d /run/sb-cap/agents/agent-b  2750 sb-cap agent-b -
+# Uncomment and adapt for each host agent that calls hostside-gateway directly:
+#d /run/hostside-gateway/agents          0755 root   root    -
+#d /run/hostside-gateway/agents/agent-b  2750 hostside-gateway agent-b -
 EOF
     rm -f "$tmp"
     install -o 0 -g 0 -m 0644 "$staged" "$tmp"
@@ -540,15 +562,15 @@ run_cmd() {
 
 run_check() {
     # Binary paths, config paths and users taken from deploy/*.service:
-    #   sb-runner.service:      root,           /opt/sb-runner/sb-runner,          /etc/sandbox-broker/runner.toml
-    #   sb-cap.service:         sb-cap,         /opt/sb-cap/sb-cap,                /etc/sb-cap/config.toml
-    #   sandbox-broker.service: sandbox-broker, /opt/sandbox-broker/sandbox-broker, /etc/sandbox-broker/config.toml
-    local runner_bin="/opt/sb-runner/sb-runner"
-    local runner_cfg="/etc/sandbox-broker/runner.toml"
-    local cap_bin="/opt/sb-cap/sb-cap"
-    local cap_cfg="/etc/sb-cap/config.toml"
-    local broker_bin="/opt/sandbox-broker/sandbox-broker"
-    local broker_cfg="/etc/sandbox-broker/config.toml"
+    #   hostside-runner.service:      root,           /opt/hostside-runner/hostside-runner,          /etc/hostside/runner.toml
+    #   hostside-gateway.service:         hostside-gateway,         /opt/hostside-gateway/hostside-gateway,                /etc/hostside-gateway/config.toml
+    #   hostsided.service:              hostside, /opt/hostside/hostsided, /etc/hostside/config.toml
+    local runner_bin="/opt/hostside-runner/hostside-runner"
+    local runner_cfg="/etc/hostside/runner.toml"
+    local cap_bin="/opt/hostside-gateway/hostside-gateway"
+    local cap_cfg="/etc/hostside-gateway/config.toml"
+    local broker_bin="/opt/hostside/hostsided"
+    local broker_cfg="/etc/hostside/config.toml"
     local problems=()
 
     if [ "$DRY_RUN" -eq 0 ] && [ "$(id -u)" -ne 0 ]; then
@@ -580,28 +602,28 @@ run_check() {
     if [ "$DRY_RUN" -eq 1 ]; then
         printf '[dry-run] %s --check-config %s\n' "$runner_bin" "$runner_cfg"
     else
-        printf '== checking sb-runner (%s) as root\n' "$runner_cfg"
+        printf '== checking hostside-runner (%s) as root\n' "$runner_cfg"
         if ! "$runner_bin" --check-config "$runner_cfg"; then
             failed=1
         fi
     fi
 
     if [ ! -e "$cap_cfg" ]; then
-        printf '== skipping sb-cap: %s does not exist\n' "$cap_cfg"
+        printf '== skipping hostside-gateway: %s does not exist\n' "$cap_cfg"
     elif [ "$DRY_RUN" -eq 1 ]; then
-        printf '[dry-run] setpriv --reuid sb-cap --regid sb-cap --init-groups %s --check-config %s\n' "$cap_bin" "$cap_cfg"
+        printf '[dry-run] setpriv --reuid hostside-gateway --regid hostside-gateway --init-groups %s --check-config %s\n' "$cap_bin" "$cap_cfg"
     else
-        printf '== checking sb-cap (%s) as sb-cap\n' "$cap_cfg"
-        if ! setpriv --reuid sb-cap --regid sb-cap --init-groups "$cap_bin" --check-config "$cap_cfg"; then
+        printf '== checking hostside-gateway (%s) as hostside-gateway\n' "$cap_cfg"
+        if ! setpriv --reuid hostside-gateway --regid hostside-gateway --init-groups "$cap_bin" --check-config "$cap_cfg"; then
             failed=1
         fi
     fi
 
     if [ "$DRY_RUN" -eq 1 ]; then
-        printf '[dry-run] setpriv --reuid sandbox-broker --regid sandbox-broker --init-groups %s --check-config %s\n' "$broker_bin" "$broker_cfg"
+        printf '[dry-run] setpriv --reuid hostside --regid hostside --init-groups %s --check-config %s\n' "$broker_bin" "$broker_cfg"
     else
-        printf '== checking sandbox-broker (%s) as sandbox-broker\n' "$broker_cfg"
-        if ! setpriv --reuid sandbox-broker --regid sandbox-broker --init-groups "$broker_bin" --check-config "$broker_cfg"; then
+        printf '== checking hostsided (%s) as hostside\n' "$broker_cfg"
+        if ! setpriv --reuid hostside --regid hostside --init-groups "$broker_bin" --check-config "$broker_cfg"; then
             failed=1
         fi
     fi
@@ -641,12 +663,12 @@ enable_commands() {
     local -a list
     read -r -a list <<< "$units"
     for u in "${list[@]}"; do
-        if [ "$u" != "sb-cap" ]; then
+        if [ "$u" != "hostside-gateway" ]; then
             without_cap="${without_cap:+$without_cap }$u"
         fi
     done
     if [ -z "$without_cap" ]; then
-        printf '       sudo systemctl enable --now sb-cap\n'
+        printf '       sudo systemctl enable --now hostside-gateway\n'
     elif [ "$without_cap" = "$units" ]; then
         printf '       sudo systemctl enable --now %s\n' "$units"
     else
@@ -671,14 +693,14 @@ staged_note() {
 config_step() {
     cat <<EOF
   $1. Write your configs (see docs/quickstart.md and examples/):
-       ${ROOT}/etc/sandbox-broker/config.toml   (root:sandbox-broker, 0640)
-       ${ROOT}/etc/sandbox-broker/runner.toml   (root:root, 0644)
-       ${ROOT}/etc/sb-cap/config.toml           (optional; root:sb-cap, 0640, keys in ${ROOT}/etc/sb-cap/keys/ as sb-cap 0400)
-     If enabling capabilities in runner.toml, set cap_service_uid to \`id -u sb-cap\`.
-     Add your client agent socket directories to ${ROOT}/etc/tmpfiles.d/sandbox-broker-clients.conf and run:
-       sudo systemd-tmpfiles --create /etc/tmpfiles.d/sandbox-broker-clients.conf
-     If host agents call sb-cap directly, add their socket directories to ${ROOT}/etc/tmpfiles.d/sb-cap-callers.conf and run:
-       sudo systemd-tmpfiles --create /etc/tmpfiles.d/sb-cap-callers.conf
+       ${ROOT}/etc/hostside/config.toml   (root:hostside, 0640)
+       ${ROOT}/etc/hostside/runner.toml   (root:root, 0644)
+       ${ROOT}/etc/hostside-gateway/config.toml           (optional; root:hostside-gateway, 0640, keys in ${ROOT}/etc/hostside-gateway/keys/ as hostside-gateway 0400)
+     If enabling capabilities in runner.toml, set cap_service_uid to \`id -u hostside-gateway\`.
+     Add your client agent socket directories to ${ROOT}/etc/tmpfiles.d/hostside-clients.conf and run:
+       sudo systemd-tmpfiles --create /etc/tmpfiles.d/hostside-clients.conf
+     If host agents call hostside-gateway directly, add their socket directories to ${ROOT}/etc/tmpfiles.d/hostside-gateway-callers.conf and run:
+       sudo systemd-tmpfiles --create /etc/tmpfiles.d/hostside-gateway-callers.conf
 
 EOF
 }
@@ -696,8 +718,8 @@ EOF
 # items, one per line, each there before the run; what the run made that is not the
 # project's own (the two operator tmpfiles templates, a config directory), one per
 # line; whether the units' enabled state is known (1) or not (0); the units that are
-# enabled and those that are not, both space-separated, in the order sb-cap,
-# sb-runner, sandbox-broker.
+# enabled and those that are not, both space-separated, in the order hostside-gateway,
+# hostside-runner, hostsided.
 upgrade_summary() {
     local existing="$1" n_binaries="$2" n_kernel="$3" n_image="$4" n_units="$5"
     local n_sysusers="$6" n_tmpfiles="$7" units_changed="$8" n_configs="$9" foreign_hostside="${10:-0}"
@@ -814,7 +836,7 @@ upgrade_summary() {
     # stopped one; a unit that is not enabled starts with enable --now, and stays so.
     local note="(a stopped one starts"
     case " ${enabled_units} " in
-        *" sb-runner "*) note="${note}; a restart of sb-runner ends every guest" ;;
+        *" hostside-runner "*) note="${note}; a restart of hostside-runner ends every guest" ;;
     esac
     note="${note})"
     if [ "$units_state_known" -eq 1 ]; then
@@ -834,14 +856,419 @@ upgrade_summary() {
             enable_commands "$other_units"
         fi
     else
-        printf '  %d. Could not ask systemctl which units are enabled. For each service you use that is enabled, restart it when it may take its new binary (a stopped one starts; a restart of sb-runner ends every guest):\n' "$step"
-        printf '       sudo systemctl restart sb-runner sandbox-broker\n'
-        printf '     or, with the capability gateway:\n       sudo systemctl restart sb-cap sb-runner sandbox-broker\n'
+        printf '  %d. Could not ask systemctl which units are enabled. For each service you use that is enabled, restart it when it may take its new binary (a stopped one starts; a restart of hostside-runner ends every guest):\n' "$step"
+        printf '       sudo systemctl restart hostside-runner hostsided\n'
+        printf '     or, with the capability gateway:\n       sudo systemctl restart hostside-gateway hostside-runner hostsided\n'
         printf '     and enable and start each one that is not enabled (as none is after an --uninstall, which disabled the units):\n'
-        printf '       sudo systemctl enable --now sb-runner sandbox-broker\n'
-        printf '     or, with the capability gateway:\n       sudo systemctl enable --now sb-cap sb-runner sandbox-broker\n'
+        printf '       sudo systemctl enable --now hostside-runner hostsided\n'
+        printf '     or, with the capability gateway:\n       sudo systemctl enable --now hostside-gateway hostside-runner hostsided\n'
     fi
 }
+
+# ---- compat(HS-36): the move from the sandbox-broker names. Remove this block, its three calls in
+# run_install and the old names in run_uninstall's lists with the compat release (git grep 'compat(HS-36)').
+#
+# The three units, the two users, the directories, and the links that keep the old paths and names
+# working for one release. Every `old:new` pair is "old name : new name".
+MIG_UNITS=(
+    "sandbox-broker.service:hostsided.service"
+    "sb-cap.service:hostside-gateway.service"
+    "sb-runner.service:hostside-runner.service"
+)
+MIG_USERS=(
+    "sandbox-broker:hostside:/var/lib/hostside"
+    "sb-cap:hostside-gateway:/var/lib/hostside-gateway"
+)
+MIG_DIRS=(
+    "/etc/sandbox-broker:/etc/hostside"
+    "/etc/sb-cap:/etc/hostside-gateway"
+    "/var/lib/sandbox-broker:/var/lib/hostside"
+    "/var/lib/sb-runner:/var/lib/hostside-runner"
+    "/var/lib/sb-cap:/var/lib/hostside-gateway"
+    "/run/sandbox-broker:/run/hostside"
+    "/run/sb-cap:/run/hostside-gateway"
+)
+# The links left behind: `path:target` (the target is relative to the link's directory).
+MIG_LINKS=(
+    "/etc/sandbox-broker:hostside"
+    "/etc/sb-cap:hostside-gateway"
+    "/var/lib/sandbox-broker:hostside"
+    "/var/lib/sb-runner:hostside-runner"
+    "/var/lib/sb-cap:hostside-gateway"
+    "/opt/sandbox-broker:hostside"
+    "/opt/sb-runner:hostside-runner"
+    "/opt/sb-cap:hostside-gateway"
+    "/opt/hostside/sandbox-broker:hostsided"
+    "/opt/hostside-runner/sb-runner:hostside-runner"
+    "/opt/hostside-runner/sb-proxy:hostside-proxy"
+    "/opt/hostside-runner/sb-cap-front:hostside-gateway-front"
+    "/opt/hostside-gateway/sb-cap:hostside-gateway"
+    "/etc/systemd/system/sandbox-broker.service:hostsided.service"
+    "/etc/systemd/system/sb-cap.service:hostside-gateway.service"
+    "/etc/systemd/system/sb-runner.service:hostside-runner.service"
+)
+# The old project-owned files: removed once the new ones are in.
+MIG_OLD_FILES=(
+    /etc/systemd/system/sandbox-broker.service
+    /etc/systemd/system/sb-runner.service
+    /etc/systemd/system/sb-cap.service
+    /etc/sysusers.d/sandbox-broker.conf
+    /etc/tmpfiles.d/sandbox-broker.conf
+    /etc/tmpfiles.d/sb-cap.conf
+    /opt/sandbox-broker/sandbox-broker
+    /opt/sb-runner/sb-runner
+    /opt/sb-runner/sb-proxy
+    /opt/sb-runner/sb-cap-front
+    /opt/sb-runner/jailer
+    /opt/sb-runner/firecracker
+    /opt/sb-cap/sb-cap
+)
+MIG_OLD_OPT_DIRS=(/opt/sandbox-broker /opt/sb-runner /opt/sb-cap)
+LEGACY_FOUND=()
+MIG_PROBLEMS=()
+MIG_LOG=()
+MIG_WAS_ENABLED=()
+MIG_WAS_ACTIVE=()
+MIG_FAILED=()
+
+mlog() { MIG_LOG+=("$1"); }
+
+passwd_gid() {
+    local name="$1"
+    if [ -n "$ROOT" ]; then
+        [ -f "${ROOT}/etc/passwd" ] || return 0
+        awk -F: -v n="$name" '$1 == n { print $4; exit }' "${ROOT}/etc/passwd"
+    else
+        getent passwd "$name" | cut -d: -f4 || true
+    fi
+}
+
+# True when something of the old install is there that is not a link this migration made: what
+# decides whether a host has the old names. A user counts when it has no new name yet.
+legacy_scan() {
+    LEGACY_FOUND=()
+    local p pair old new
+    for p in /etc/systemd/system/sandbox-broker.service /etc/systemd/system/sb-runner.service /etc/systemd/system/sb-cap.service \
+        /opt/sandbox-broker /opt/sb-runner /opt/sb-cap /etc/sandbox-broker /etc/sb-cap \
+        /var/lib/sandbox-broker /var/lib/sb-runner /var/lib/sb-cap /run/sandbox-broker /run/sb-cap; do
+        if [ -e "${ROOT}${p}" ] && [ ! -L "${ROOT}${p}" ]; then
+            LEGACY_FOUND+=("$p")
+        fi
+    done
+    for pair in "${MIG_USERS[@]}"; do
+        old=${pair%%:*}
+        new=${pair#*:}
+        new=${new%%:*}
+        if user_exists "$old" && ! user_exists "$new"; then
+            LEGACY_FOUND+=("user ${old}")
+        fi
+    done
+}
+
+migrate_refusal() {
+    printf 'error: this host has an install under the old names (sandbox-broker, sb-runner, sb-cap):\n' >&2
+    local f
+    for f in "${LEGACY_FOUND[@]}"; do
+        printf '  %s\n' "$f" >&2
+    done
+    printf 'Moving it to the hostside names stops the three units, which ends every guest. Re-run with --migrate\n(add --dry-run first to see every step); docs/install.md, "Upgrading from sandbox-broker".\n' >&2
+}
+
+# The checks that need nothing changed: all of them before the first change, none after.
+migrate_preflight() {
+    MIG_PROBLEMS=()
+    local pair old new uid_o uid_n t mounts
+    for pair in "${MIG_DIRS[@]}"; do
+        old=${pair%%:*}
+        new=${pair#*:}
+        if [ -d "${ROOT}${old}" ] && [ ! -L "${ROOT}${old}" ] && { [ -L "${ROOT}${new}" ] || [ -e "${ROOT}${new}" ]; }; then
+            if [ -L "${ROOT}${new}" ] || [ ! -d "${ROOT}${new}" ] || [ -n "$(ls -A "${ROOT}${new}")" ]; then
+                MIG_PROBLEMS+=("both ${old} and ${new} are there, and ${new} is not an empty directory: a half-made move? Put one aside and re-run")
+            fi
+        fi
+    done
+    for pair in "${MIG_USERS[@]}"; do
+        old=${pair%%:*}
+        new=${pair#*:}
+        new=${new%%:*}
+        if user_exists "$old"; then
+            if user_exists "$new"; then
+                uid_o=$(resolve_uid "$old")
+                uid_n=$(resolve_uid "$new")
+                if [ "$uid_o" != "$uid_n" ]; then
+                    MIG_PROBLEMS+=("a user ${new} (uid ${uid_n}) is there, and it is not ${old} (uid ${uid_o}): it is not the install's to take over; rename or remove it and re-run")
+                fi
+            elif group_exists "$new"; then
+                MIG_PROBLEMS+=("a group ${new} is there and no user ${new}: it is not the install's to take over; rename or remove it and re-run")
+            fi
+        fi
+    done
+    if [ "$DRY_RUN" -eq 0 ]; then
+        for t in usermod groupmod useradd groupadd; do
+            if ! find_sbin_cmd "$t" >/dev/null; then
+                MIG_PROBLEMS+=("missing required command for --migrate: ${t}")
+            fi
+        done
+        if [ -z "$ROOT" ] && command -v findmnt >/dev/null 2>&1; then
+            mounts=$(findmnt -rn -o TARGET 2>/dev/null | grep -E '^/var/lib/(sb-runner|sandbox-broker|sb-cap)(/|$)' || true)
+            if [ -n "$mounts" ]; then
+                MIG_PROBLEMS+=("something is mounted under the old state directories (a guest's jail?): $(printf '%s' "$mounts" | tr '\n' ' ')")
+            fi
+        fi
+    fi
+}
+
+# Step 1 to 3 of the move: stop, rename the users, move the directories. All of them with
+# the services stopped, each one idempotent (a directory moves only while the old one is a
+# real directory), so a run that stopped half way is finished by the same command again.
+migrate_apply() {
+    local pair old new home unit_state abs_root="" pfx=() uid gid
+    if [ -n "$ROOT" ] && [ -d "$ROOT" ]; then
+        abs_root=$(cd "$ROOT" && pwd)
+        pfx=(--prefix "$abs_root")
+    fi
+    MIG_WAS_ENABLED=()
+    MIG_WAS_ACTIVE=()
+    for pair in "${MIG_UNITS[@]}"; do
+        old=${pair%%:*}
+        new=${pair#*:}
+        if [ ! -e "${ROOT}/etc/systemd/system/${old}" ] || [ -L "${ROOT}/etc/systemd/system/${old}" ]; then
+            continue
+        fi
+        unit_state=$(unit_enabled_state "$old" || true)
+        if [ "$unit_state" = "enabled" ]; then
+            MIG_WAS_ENABLED+=("$new")
+        fi
+        if [ -z "$ROOT" ]; then
+            if systemctl is-active --quiet "$old" 2>/dev/null; then
+                MIG_WAS_ACTIVE+=("$new")
+            fi
+            run_cmd systemctl stop "$old"
+            if [ "$unit_state" = "enabled" ]; then
+                run_cmd systemctl disable "$old"
+            fi
+        else
+            run_cmd rm -f "${ROOT}/etc/systemd/system/multi-user.target.wants/${old}"
+        fi
+        mlog "stopped and disabled ${old}"
+    done
+    for pair in "${MIG_USERS[@]}"; do
+        old=${pair%%:*}
+        new=${pair#*:}
+        home=${new#*:}
+        new=${new%%:*}
+        if user_exists "$old" && ! user_exists "$new"; then
+            uid=$(resolve_uid "$old")
+            gid=$(passwd_gid "$old")
+            if group_exists "$old"; then
+                run_cmd groupmod "${pfx[@]}" -n "$new" "$old"
+            fi
+            run_cmd usermod "${pfx[@]}" -l "$new" -d "$home" "$old"
+            # The old names stay as a second name for the same uid and gid for one release: the
+            # operator's own files (runner.toml `uid = "sandbox-broker"`, tmpfiles lines naming
+            # the user) still resolve. The new name is first in /etc/passwd, so a uid is shown as it.
+            run_cmd groupadd "${pfx[@]}" -o -g "$gid" "$old"
+            run_cmd useradd "${pfx[@]}" -o -u "$uid" -g "$gid" -M -N -d /nonexistent -s /usr/sbin/nologin -c "compat(HS-36) the old name of ${new}" "$old"
+            mlog "user and group ${old} are now ${new} (uid ${uid}, gid ${gid} kept); ${old} stays as a second name for them until the next release"
+        fi
+    done
+    for pair in "${MIG_DIRS[@]}"; do
+        old=${pair%%:*}
+        new=${pair#*:}
+        if [ -d "${ROOT}${old}" ] && [ ! -L "${ROOT}${old}" ]; then
+            if [ -d "${ROOT}${new}" ] && [ ! -L "${ROOT}${new}" ]; then
+                run_cmd rmdir "${ROOT}${new}"
+            fi
+            run_cmd mv -T "${ROOT}${old}" "${ROOT}${new}"
+            mlog "moved ${ROOT}${old} to ${ROOT}${new}"
+        fi
+    done
+}
+
+# After the new files are in: drop the old ones, leave the links, bring back what ran.
+# Under --dry-run nothing has moved yet: a path that the move would take away (an old directory it
+# moves, an old file it deletes, an old /opt directory it empties and removes) is gone for what comes
+# after it, as it is in the real run, so the dry run lists the same links.
+migrate_removes() {
+    local rel="$1" x names
+    [ "$DRY_RUN" -eq 1 ] || return 1
+    [ -L "${ROOT}${rel}" ] && return 1
+    for x in "${MIG_DIRS[@]}"; do
+        [ "${x%%:*}" = "$rel" ] && [ -d "${ROOT}${rel}" ] && return 0
+    done
+    for x in "${MIG_OLD_FILES[@]}"; do
+        [ "$x" = "$rel" ] && [ -f "${ROOT}${rel}" ] && return 0
+    done
+    for x in "${MIG_OLD_OPT_DIRS[@]}"; do
+        if [ "$x" = "$rel" ] && [ -d "${ROOT}${rel}" ]; then
+            case "$rel" in
+                /opt/sandbox-broker) names="sandbox-broker" ;;
+                /opt/sb-runner) names="sb-runner sb-proxy sb-cap-front jailer firecracker" ;;
+                *) names="sb-cap" ;;
+            esac
+            dir_has_unmanaged "${ROOT}${rel}" "$names" || return 0
+        fi
+    done
+    return 1
+}
+
+migrate_finish() {
+    local pair old new rel dst target u opt names
+    # An operator's drop-in is keyed by the unit's name: it goes with the unit.
+    for pair in "${MIG_UNITS[@]}"; do
+        old=${pair%%:*}
+        new=${pair#*:}
+        if [ -d "${ROOT}/etc/systemd/system/${old}.d" ] && [ ! -L "${ROOT}/etc/systemd/system/${old}.d" ] && [ ! -e "${ROOT}/etc/systemd/system/${new}.d" ]; then
+            run_cmd mv -T "${ROOT}/etc/systemd/system/${old}.d" "${ROOT}/etc/systemd/system/${new}.d"
+            mlog "moved the drop-ins of ${old} to ${new}.d (in ${ROOT}/etc/systemd/system)"
+        fi
+    done
+    for rel in "${MIG_OLD_FILES[@]}"; do
+        dst="${ROOT}${rel}"
+        # Never through a link of the old directory's: that is the new file.
+        if [ -f "$dst" ] && [ ! -L "$dst" ] && [ ! -L "$(dirname "$dst")" ]; then
+            run_cmd rm -f "$dst"
+        fi
+    done
+    for opt in "${MIG_OLD_OPT_DIRS[@]}"; do
+        if [ -d "${ROOT}${opt}" ] && [ ! -L "${ROOT}${opt}" ]; then
+            case "$opt" in
+                /opt/sandbox-broker) names="sandbox-broker" ;;
+                /opt/sb-runner) names="sb-runner sb-proxy sb-cap-front jailer firecracker" ;;
+                *) names="sb-cap" ;;
+            esac
+            if dir_has_unmanaged "${ROOT}${opt}" "$names"; then
+                mlog "kept ${ROOT}${opt}: something of yours is in it"
+            else
+                run_cmd rmdir "${ROOT}${opt}"
+            fi
+        fi
+    done
+    for pair in "${MIG_LINKS[@]}"; do
+        rel=${pair%%:*}
+        target=${pair#*:}
+        dst="${ROOT}${rel}"
+        if { [ -e "$dst" ] || [ -L "$dst" ]; } && ! migrate_removes "$rel"; then
+            continue
+        fi
+        if [ -e "$(dirname "$dst")" ] || [ "$DRY_RUN" -eq 1 ]; then
+            run_cmd ln -s "$target" "$dst"
+        fi
+    done
+    mlog "links for the old names of the paths, the units and the binaries (compat(HS-36)), to go in the next release"
+    ensure_dir 0755 root root /etc/tmpfiles.d
+    install_upgrade 0644 "${REPO_ROOT}/deploy/hostside-compat.tmpfiles.conf" /etc/tmpfiles.d/hostside-compat.conf
+    if [ -n "$ROOT" ]; then
+        run_cmd systemd-tmpfiles --root "$ROOT" --create "${ROOT}/etc/tmpfiles.d/hostside-compat.conf"
+    else
+        run_cmd systemd-tmpfiles --create /etc/tmpfiles.d/hostside-compat.conf
+        run_cmd systemctl daemon-reload
+    fi
+    for u in "${MIG_WAS_ENABLED[@]}"; do
+        if [ -n "$ROOT" ]; then
+            run_cmd ln -sf "/etc/systemd/system/${u}" "${ROOT}/etc/systemd/system/multi-user.target.wants/${u}"
+        else
+            run_cmd systemctl enable "$u"
+        fi
+        mlog "enabled ${u}"
+    done
+    local -a started=()
+    for u in hostside-gateway.service hostside-runner.service hostsided.service; do
+        case " ${MIG_WAS_ACTIVE[*]:-} " in
+            *" ${u} "*)
+                run_cmd systemctl start "$u"
+                mlog "started ${u} (it was running)"
+                started+=("$u")
+                ;;
+        esac
+    done
+    # A unit that was running and is not running now is the one thing the move cannot undo for
+    # you: say so, with what to look at, and end non-zero once the summary is out.
+    # HOSTSIDE_MIGRATE_WAIT is the seconds to wait for each (20 by default).
+    if [ "$DRY_RUN" -eq 0 ] && [ -z "$ROOT" ]; then
+        local waited wait_max=${HOSTSIDE_MIGRATE_WAIT:-20}
+        # A value that is not a whole number of seconds would make `-ge` fail on
+        # every pass, and the wait would never end: take the default and say so.
+        case "$wait_max" in
+            ''|*[!0-9]*)
+                echo "install.sh: HOSTSIDE_MIGRATE_WAIT is not a whole number of seconds ('$wait_max'); waiting 20 s for each unit" >&2
+                wait_max=20 ;;
+        esac
+        for u in "${started[@]}"; do
+            waited=0
+            until systemctl is-active --quiet "$u" 2>/dev/null; do
+                if [ "$waited" -ge "$wait_max" ]; then
+                    MIG_FAILED+=("$u")
+                    break
+                fi
+                sleep 1
+                waited=$((waited + 1))
+            done
+        done
+    fi
+}
+
+# What a unit that did not come up gets: its journal, and the way on. The files stay moved.
+migrate_failed_report() {
+    local u
+    [ "${#MIG_FAILED[@]}" -gt 0 ] || return 0
+    for u in "${MIG_FAILED[@]}"; do
+        printf 'error: %s was running before the move and is not running now.\n' "$u" >&2
+        printf '  journalctl -u %s -n 20 --no-pager:\n' "$u" >&2
+        journalctl -u "$u" -n 20 --no-pager >&2 2>&1 || true
+    done
+    printf 'The move itself is done and is not rolled back: the files, users and links are under the new names.\n' >&2
+    printf 'Read the journal above, fix what it says (a config that names an old path or user is the likely cause: --check says which), then:\n' >&2
+    for u in "${MIG_FAILED[@]}"; do
+        printf '       sudo systemctl restart %s\n' "$u" >&2
+    done
+    return 1
+}
+
+# The closing summary of a migration, the same in a --dry-run and in the real run: what the move did
+# to the configs, the keys and the state, and which units it enabled and started again. It stands in
+# for the first-install and upgrade summaries, which speak of configs to write and units to enable.
+migrate_summary() {
+    local u kept="" off="" started=""
+    for u in hostside-gateway.service hostside-runner.service hostsided.service; do
+        case " ${MIG_WAS_ENABLED[*]:-} " in
+            *" ${u} "*) kept+="${kept:+, }${u%.service}" ;;
+            *) off+="${off:+, }${u%.service}" ;;
+        esac
+        case " ${MIG_WAS_ACTIVE[*]:-} " in
+            *" ${u} "*) started+="${started:+, }${u%.service}" ;;
+        esac
+    done
+    cat <<EOF
+Installed hostside over the install under the old names. No config file was written:
+your configs, keys and state were moved to ${ROOT}/etc/hostside, ${ROOT}/etc/hostside-gateway,
+${ROOT}/var/lib/hostside, ${ROOT}/var/lib/hostside-runner and ${ROOT}/var/lib/hostside-gateway, and the old paths link there.
+Units, sysusers and project tmpfiles snippets are replaced on every install;
+customize a unit via a drop-in (\`sudo systemctl edit <unit>\`).
+EOF
+    printf 'Enabled again: %s.\n' "${kept:-none}"
+    if [ -n "$started" ]; then
+        printf 'Started again (they were running): %s.\n' "$started"
+    else
+        printf 'Nothing was started: none of the units was running (or the units cannot be asked under --root).\n'
+    fi
+    if [ -n "$off" ]; then
+        printf 'Not enabled before, and left so: %s. Enable and start those you use, when you use them.\n' "$off"
+    fi
+    printf 'Check the configs: sudo scripts/install.sh --check\n'
+}
+
+migrate_report() {
+    local l
+    if [ "${#MIG_LOG[@]}" -gt 0 ]; then
+        printf 'Moved from the old names (sandbox-broker, sb-runner, sb-cap):\n'
+        for l in "${MIG_LOG[@]}"; do
+            printf '  %s\n' "$l"
+        done
+        printf 'Your own files that still name an old path or user (tmpfiles lines, configs) keep working until the next release; --check says which.\n\n'
+    fi
+}
+# ---- end of compat(HS-36)
 
 run_install() {
     local target_release="${REPO_ROOT}/target/release"
@@ -882,7 +1309,7 @@ run_install() {
     fi
 
     local bin
-    for bin in sandbox-broker sb-runner sb-proxy sb-cap-front sb-cap hostside; do
+    for bin in hostsided hostside-runner hostside-proxy hostside-gateway-front hostside-gateway hostside; do
         if [ ! -f "${target_release}/${bin}" ]; then
             problems+=("missing ${target_release}/${bin} (build with: cargo build --release --locked)")
         elif [ ! -x "${target_release}/${bin}" ]; then
@@ -908,12 +1335,12 @@ run_install() {
 
     local deploy_file
     for deploy_file in \
-        sandbox-broker.sysusers.conf \
-        sandbox-broker.service \
-        sb-runner.service \
-        sb-cap.service \
-        sandbox-broker.tmpfiles.conf \
-        sb-cap.tmpfiles.conf; do
+        hostside.sysusers.conf \
+        hostsided.service \
+        hostside-runner.service \
+        hostside-gateway.service \
+        hostside.tmpfiles.conf \
+        hostside-gateway.tmpfiles.conf; do
         if [ ! -f "${deploy_dir}/${deploy_file}" ]; then
             problems+=("missing ${deploy_dir}/${deploy_file} (expected in repository checkout)")
         fi
@@ -931,6 +1358,26 @@ run_install() {
         run_cmd install -d -o 0 -g 0 -m 0755 "$ROOT"
     fi
 
+    # compat(HS-36): a host with the old names is moved with --migrate, and refused without it.
+    legacy_scan
+    if [ "${#LEGACY_FOUND[@]}" -gt 0 ]; then
+        if [ "$MIGRATE" -eq 0 ]; then
+            migrate_refusal
+            exit 2
+        fi
+        migrate_preflight
+        if [ "${#MIG_PROBLEMS[@]}" -gt 0 ]; then
+            local mp
+            for mp in "${MIG_PROBLEMS[@]}"; do
+                printf 'error: %s\n' "$mp" >&2
+            done
+            exit 2
+        fi
+        migrate_apply
+    elif [ "$MIGRATE" -eq 1 ]; then
+        printf 'note: --migrate: no install under the old names was found; this is an ordinary install\n'
+    fi
+
     # What was there before this run writes anything: it decides between a first
     # install's summary and an upgrade's, and fills the latter. Any of the project's
     # files, or a config file, makes the run one over something found; the first found
@@ -942,25 +1389,25 @@ run_install() {
     local runner_state_there=0 broker_state_there=0 cap_state_there=0
     local foreign_hostside=0
     for p in \
-        /etc/systemd/system/sandbox-broker.service \
-        /etc/systemd/system/sb-runner.service \
-        /etc/systemd/system/sb-cap.service \
-        /opt/sandbox-broker/sandbox-broker \
-        /opt/sb-runner/sb-runner \
-        /opt/sb-runner/sb-proxy \
-        /opt/sb-runner/sb-cap-front \
-        /opt/sb-runner/jailer \
-        /opt/sb-runner/firecracker \
-        /opt/sb-cap/sb-cap \
+        /etc/systemd/system/hostsided.service \
+        /etc/systemd/system/hostside-runner.service \
+        /etc/systemd/system/hostside-gateway.service \
+        /opt/hostside/hostsided \
+        /opt/hostside-runner/hostside-runner \
+        /opt/hostside-runner/hostside-proxy \
+        /opt/hostside-runner/hostside-gateway-front \
+        /opt/hostside-runner/jailer \
+        /opt/hostside-runner/firecracker \
+        /opt/hostside-gateway/hostside-gateway \
         /usr/local/bin/hostside \
-        /etc/sysusers.d/sandbox-broker.conf \
-        /etc/tmpfiles.d/sandbox-broker.conf \
-        /etc/tmpfiles.d/sb-cap.conf \
-        "/var/lib/sb-runner/images/${KERNEL_NAME}" \
-        "/var/lib/sb-runner/images/${IMAGE_NAME}" \
-        /etc/sandbox-broker/config.toml \
-        /etc/sandbox-broker/runner.toml \
-        /etc/sb-cap/config.toml; do
+        /etc/sysusers.d/hostside.conf \
+        /etc/tmpfiles.d/hostside.conf \
+        /etc/tmpfiles.d/hostside-gateway.conf \
+        "/var/lib/hostside-runner/images/${KERNEL_NAME}" \
+        "/var/lib/hostside-runner/images/${IMAGE_NAME}" \
+        /etc/hostside/config.toml \
+        /etc/hostside/runner.toml \
+        /etc/hostside-gateway/config.toml; do
         if path_present "${ROOT}${p}"; then
             if [ -z "$existing" ]; then
                 existing="${ROOT}${p}"
@@ -977,8 +1424,8 @@ run_install() {
                         foreign_hostside=1  # foreign or not a regular file — leave
                     fi
                     ;;
-                "/var/lib/sb-runner/images/${KERNEL_NAME}") n_kernel=1 ;;
-                "/var/lib/sb-runner/images/${IMAGE_NAME}") n_image=1 ;;
+                "/var/lib/hostside-runner/images/${KERNEL_NAME}") n_kernel=1 ;;
+                "/var/lib/hostside-runner/images/${IMAGE_NAME}") n_image=1 ;;
                 /etc/systemd/*) n_units=$((n_units + 1)) ;;
                 /etc/sysusers.d/*) n_sysusers=1 ;;
                 /etc/tmpfiles.d/*) n_tmpfiles=$((n_tmpfiles + 1)) ;;
@@ -986,25 +1433,25 @@ run_install() {
             esac
         fi
     done
-    if path_present "${ROOT}/etc/sandbox-broker"; then
+    if path_present "${ROOT}/etc/hostside"; then
         broker_dir_there=1
     fi
-    if path_present "${ROOT}/etc/sb-cap"; then
+    if path_present "${ROOT}/etc/hostside-gateway"; then
         cap_dir_there=1
     fi
-    if path_present "${ROOT}/etc/tmpfiles.d/sandbox-broker-clients.conf"; then
+    if path_present "${ROOT}/etc/tmpfiles.d/hostside-clients.conf"; then
         clients_there=1
     fi
-    if path_present "${ROOT}/etc/tmpfiles.d/sb-cap-callers.conf"; then
+    if path_present "${ROOT}/etc/tmpfiles.d/hostside-gateway-callers.conf"; then
         callers_there=1
     fi
-    if path_present "${ROOT}/var/lib/sb-runner"; then
+    if path_present "${ROOT}/var/lib/hostside-runner"; then
         runner_state_there=1
     fi
-    if path_present "${ROOT}/var/lib/sandbox-broker"; then
+    if path_present "${ROOT}/var/lib/hostside"; then
         broker_state_there=1
     fi
-    if path_present "${ROOT}/var/lib/sb-cap"; then
+    if path_present "${ROOT}/var/lib/hostside-gateway"; then
         cap_state_there=1
     fi
 
@@ -1013,38 +1460,38 @@ run_install() {
     local kept_items="" created_items=""
     local -a config_dirs=() other_state_dirs=()
     if [ "$broker_dir_there" -eq 1 ]; then
-        config_dirs+=("${ROOT}/etc/sandbox-broker")
+        config_dirs+=("${ROOT}/etc/hostside")
     fi
     if [ "$cap_dir_there" -eq 1 ]; then
-        config_dirs+=("${ROOT}/etc/sb-cap")
+        config_dirs+=("${ROOT}/etc/hostside-gateway")
     fi
     if [ "${#config_dirs[@]}" -gt 0 ]; then
         kept_items+="everything under $(join_and "${config_dirs[@]}") (configs, fragments, keys)"$'\n'
     fi
     if [ "$clients_there" -eq 1 ]; then
-        kept_items+="${ROOT}/etc/tmpfiles.d/sandbox-broker-clients.conf (yours, never replaced)"$'\n'
+        kept_items+="${ROOT}/etc/tmpfiles.d/hostside-clients.conf (yours, never replaced)"$'\n'
     else
-        created_items+="${ROOT}/etc/tmpfiles.d/sandbox-broker-clients.conf (a commented template, never to be replaced)"$'\n'
+        created_items+="${ROOT}/etc/tmpfiles.d/hostside-clients.conf (a commented template, never to be replaced)"$'\n'
     fi
     if [ "$callers_there" -eq 1 ]; then
-        kept_items+="${ROOT}/etc/tmpfiles.d/sb-cap-callers.conf (yours, never replaced)"$'\n'
+        kept_items+="${ROOT}/etc/tmpfiles.d/hostside-gateway-callers.conf (yours, never replaced)"$'\n'
     else
-        created_items+="${ROOT}/etc/tmpfiles.d/sb-cap-callers.conf (a commented template, never to be replaced)"$'\n'
+        created_items+="${ROOT}/etc/tmpfiles.d/hostside-gateway-callers.conf (a commented template, never to be replaced)"$'\n'
     fi
     if [ "$broker_dir_there" -eq 0 ]; then
-        created_items+="${ROOT}/etc/sandbox-broker (a directory, empty: no config file is written)"$'\n'
+        created_items+="${ROOT}/etc/hostside (a directory, empty: no config file is written)"$'\n'
     fi
     if [ "$cap_dir_there" -eq 0 ]; then
-        created_items+="${ROOT}/etc/sb-cap (a directory; its conf.d/ and keys/ are empty: no config file is written)"$'\n'
+        created_items+="${ROOT}/etc/hostside-gateway (a directory; its conf.d/ and keys/ are empty: no config file is written)"$'\n'
     fi
     if [ "$runner_state_there" -eq 1 ]; then
-        kept_items+="everything under ${ROOT}/var/lib/sb-runner but the kernel file and the guest image"$'\n'
+        kept_items+="everything under ${ROOT}/var/lib/hostside-runner but the kernel file and the guest image"$'\n'
     fi
     if [ "$broker_state_there" -eq 1 ]; then
-        other_state_dirs+=("${ROOT}/var/lib/sandbox-broker")
+        other_state_dirs+=("${ROOT}/var/lib/hostside")
     fi
     if [ "$cap_state_there" -eq 1 ]; then
-        other_state_dirs+=("${ROOT}/var/lib/sb-cap")
+        other_state_dirs+=("${ROOT}/var/lib/hostside-gateway")
     fi
     if [ "${#other_state_dirs[@]}" -gt 0 ]; then
         kept_items+="everything under $(join_and "${other_state_dirs[@]}")"$'\n'
@@ -1056,25 +1503,25 @@ run_install() {
 
     # 1. Users (sysusers.d; project-owned snippet replaced on every run).
     ensure_dir 0755 root root /etc/sysusers.d
-    install_upgrade 0644 "${deploy_dir}/sandbox-broker.sysusers.conf" /etc/sysusers.d/sandbox-broker.conf
+    install_upgrade 0644 "${deploy_dir}/hostside.sysusers.conf" /etc/sysusers.d/hostside.conf
     if [ -n "$ROOT" ]; then
-        run_cmd systemd-sysusers --root "$ROOT" "${ROOT}/etc/sysusers.d/sandbox-broker.conf"
+        run_cmd systemd-sysusers --root "$ROOT" "${ROOT}/etc/sysusers.d/hostside.conf"
     else
-        run_cmd systemd-sysusers /etc/sysusers.d/sandbox-broker.conf
+        run_cmd systemd-sysusers /etc/sysusers.d/hostside.conf
     fi
 
     # 2. Binaries (always upgraded in place).
-    ensure_dir 0755 root root /opt/sandbox-broker
-    ensure_dir 0755 root root /opt/sb-runner
-    ensure_dir 0755 root root /opt/sb-cap
+    ensure_dir 0755 root root /opt/hostside
+    ensure_dir 0755 root root /opt/hostside-runner
+    ensure_dir 0755 root root /opt/hostside-gateway
     ensure_dir 0755 root root /usr/local/bin
-    install_upgrade 0755 "${target_release}/sandbox-broker" /opt/sandbox-broker/sandbox-broker
-    install_upgrade 0755 "${target_release}/sb-runner" /opt/sb-runner/sb-runner
-    install_upgrade 0755 "${target_release}/sb-proxy" /opt/sb-runner/sb-proxy
-    install_upgrade 0755 "${target_release}/sb-cap-front" /opt/sb-runner/sb-cap-front
-    install_upgrade 0755 "${fc_dir}/jailer-${FC_VERSION}-x86_64" /opt/sb-runner/jailer
-    install_upgrade 0755 "${fc_dir}/firecracker-${FC_VERSION}-x86_64" /opt/sb-runner/firecracker
-    install_upgrade 0755 "${target_release}/sb-cap" /opt/sb-cap/sb-cap
+    install_upgrade 0755 "${target_release}/hostsided" /opt/hostside/hostsided
+    install_upgrade 0755 "${target_release}/hostside-runner" /opt/hostside-runner/hostside-runner
+    install_upgrade 0755 "${target_release}/hostside-proxy" /opt/hostside-runner/hostside-proxy
+    install_upgrade 0755 "${target_release}/hostside-gateway-front" /opt/hostside-runner/hostside-gateway-front
+    install_upgrade 0755 "${fc_dir}/jailer-${FC_VERSION}-x86_64" /opt/hostside-runner/jailer
+    install_upgrade 0755 "${fc_dir}/firecracker-${FC_VERSION}-x86_64" /opt/hostside-runner/firecracker
+    install_upgrade 0755 "${target_release}/hostside-gateway" /opt/hostside-gateway/hostside-gateway
     if [ "$foreign_hostside" -eq 1 ]; then
         if [ "$DRY_RUN" -eq 0 ]; then
             printf '%s was left because this script did not install it (remove it and re-run, or copy target/release/hostside there by hand).\n' "${ROOT}/usr/local/bin/hostside"
@@ -1097,15 +1544,15 @@ run_install() {
     fi
 
     # 3. Kernel and guest image (under runner's state_dir so hard links share one filesystem).
-    ensure_dir 0700 root root /var/lib/sb-runner
-    ensure_dir 0755 root root /var/lib/sb-runner/images
-    install_upgrade_sparse 0444 "$kernel_src" "/var/lib/sb-runner/images/${KERNEL_NAME}"
-    install_upgrade_sparse 0444 "$image_src" "/var/lib/sb-runner/images/${IMAGE_NAME}"
+    ensure_dir 0700 root root /var/lib/hostside-runner
+    ensure_dir 0755 root root /var/lib/hostside-runner/images
+    install_upgrade_sparse 0444 "$kernel_src" "/var/lib/hostside-runner/images/${KERNEL_NAME}"
+    install_upgrade_sparse 0444 "$image_src" "/var/lib/hostside-runner/images/${IMAGE_NAME}"
 
     # 4. Systemd units and tmpfiles snippets (project-owned files replaced on every run;
     #    operator client/caller tmpfiles templates created once if absent).
     ensure_dir 0755 root root /etc/systemd/system
-    for unit in sandbox-broker.service sb-runner.service sb-cap.service; do
+    for unit in hostsided.service hostside-runner.service hostside-gateway.service; do
         # A unit that is a regular file equal to deploy/'s is replaced by its own content.
         if [ ! -f "${ROOT}/etc/systemd/system/${unit}" ] \
             || [ -L "${ROOT}/etc/systemd/system/${unit}" ] \
@@ -1116,37 +1563,46 @@ run_install() {
     done
 
     ensure_dir 0755 root root /etc/tmpfiles.d
-    install_upgrade 0644 "${deploy_dir}/sandbox-broker.tmpfiles.conf" /etc/tmpfiles.d/sandbox-broker.conf
-    install_upgrade 0644 "${deploy_dir}/sb-cap.tmpfiles.conf" /etc/tmpfiles.d/sb-cap.conf
+    install_upgrade 0644 "${deploy_dir}/hostside.tmpfiles.conf" /etc/tmpfiles.d/hostside.conf
+    install_upgrade 0644 "${deploy_dir}/hostside-gateway.tmpfiles.conf" /etc/tmpfiles.d/hostside-gateway.conf
     install_clients_tmpfiles
     install_cap_callers_tmpfiles
 
     if [ -n "$ROOT" ]; then
         run_cmd systemd-tmpfiles --root "$ROOT" --create \
-            "${ROOT}/etc/tmpfiles.d/sandbox-broker.conf" \
-            "${ROOT}/etc/tmpfiles.d/sb-cap.conf"
+            "${ROOT}/etc/tmpfiles.d/hostside.conf" \
+            "${ROOT}/etc/tmpfiles.d/hostside-gateway.conf"
     else
         run_cmd systemd-tmpfiles --create \
-            /etc/tmpfiles.d/sandbox-broker.conf \
-            /etc/tmpfiles.d/sb-cap.conf
+            /etc/tmpfiles.d/hostside.conf \
+            /etc/tmpfiles.d/hostside-gateway.conf
         run_cmd systemctl daemon-reload
     fi
 
     # 5. Config directories (never writes config files or alters existing directories).
-    ensure_dir 0750 root sandbox-broker /etc/sandbox-broker
-    ensure_dir 0750 root sb-cap /etc/sb-cap
-    ensure_dir 0750 root sb-cap /etc/sb-cap/conf.d
-    ensure_dir 0700 sb-cap sb-cap /etc/sb-cap/keys
+    ensure_dir 0750 root hostside /etc/hostside
+    ensure_dir 0750 root hostside-gateway /etc/hostside-gateway
+    ensure_dir 0750 root hostside-gateway /etc/hostside-gateway/conf.d
+    ensure_dir 0700 hostside-gateway hostside-gateway /etc/hostside-gateway/keys
 
+    if [ "${#LEGACY_FOUND[@]}" -gt 0 ]; then
+        migrate_finish
+    fi
     if [ "$DRY_RUN" -eq 1 ]; then
         printf '\n[dry-run] nothing was done; a real run would end with this summary:\n'
+    fi
+    migrate_report
+    if [ "${#LEGACY_FOUND[@]}" -gt 0 ]; then
+        migrate_summary
+        staged_note
+        return 0
     fi
     if [ -n "$existing" ]; then
         # Which units are enabled, for the advice: known on a live / (systemctl) and
         # under --root DIR (the wants link); unknown only without systemctl on a live
         # /, where a --dry-run alone runs (the preflight refuses a real run there).
         local enabled_units="" other_units="" units_state_known=1 u state
-        for u in sb-cap sb-runner sandbox-broker; do
+        for u in hostside-gateway hostside-runner hostsided; do
             if state=$(unit_enabled_state "${u}.service"); then
                 case "$state" in
                     enabled) enabled_units+="${enabled_units:+ }${u}" ;;
@@ -1178,9 +1634,9 @@ EOF
        sudo scripts/install.sh --check
 
   3. Enable and start the units you use:
-       sudo systemctl enable --now sb-runner sandbox-broker
+       sudo systemctl enable --now hostside-runner hostsided
      or, with the capability gateway:
-       sudo systemctl enable --now sb-cap sb-runner sandbox-broker
+       sudo systemctl enable --now hostside-gateway hostside-runner hostsided
 EOF
 }
 
@@ -1221,62 +1677,105 @@ run_uninstall() {
         return 1
     fi
 
-    # Stop/disable order: broker, cap, then runner (stopping sb-runner ends
-    # every guest because sb-runner.service uses KillMode=control-group).
+    # Stop/disable order: broker, cap, then runner (stopping hostside-runner ends
+    # every guest because hostside-runner.service uses KillMode=control-group).
     local units=(
-        sandbox-broker.service
-        sb-cap.service
-        sb-runner.service
+        hostsided.service
+        hostside-gateway.service
+        hostside-runner.service
     )
     local managed_files=(
-        /opt/sandbox-broker/sandbox-broker
-        /opt/sb-runner/sb-runner
-        /opt/sb-runner/sb-proxy
-        /opt/sb-runner/sb-cap-front
-        /opt/sb-runner/jailer
-        /opt/sb-runner/firecracker
-        /opt/sb-cap/sb-cap
+        /opt/hostside/hostsided
+        /opt/hostside-runner/hostside-runner
+        /opt/hostside-runner/hostside-proxy
+        /opt/hostside-runner/hostside-gateway-front
+        /opt/hostside-runner/jailer
+        /opt/hostside-runner/firecracker
+        /opt/hostside-gateway/hostside-gateway
         /usr/local/bin/hostside
         /usr/local/lib/hostside/hostside.sha256
-        /etc/systemd/system/sandbox-broker.service
-        /etc/systemd/system/sb-runner.service
-        /etc/systemd/system/sb-cap.service
-        /etc/tmpfiles.d/sandbox-broker.conf
-        /etc/tmpfiles.d/sb-cap.conf
-        /etc/sysusers.d/sandbox-broker.conf
+        /etc/systemd/system/hostsided.service
+        /etc/systemd/system/hostside-runner.service
+        /etc/systemd/system/hostside-gateway.service
+        /etc/tmpfiles.d/hostside.conf
+        /etc/tmpfiles.d/hostside-gateway.conf
+        /etc/sysusers.d/hostside.conf
     )
     local managed_opt_dirs=(
-        /opt/sandbox-broker
-        /opt/sb-runner
-        /opt/sb-cap
+        /opt/hostside
+        /opt/hostside-runner
+        /opt/hostside-gateway
     )
     # The managed files in each of them, space-separated, in the same order: the
     # directory goes once nothing else is in it.
     local managed_opt_names=(
-        "sandbox-broker"
-        "sb-runner sb-proxy sb-cap-front jailer firecracker"
-        "sb-cap"
+        "hostsided"
+        "hostside-runner hostside-proxy hostside-gateway-front jailer firecracker"
+        "hostside-gateway"
     )
     local kept_paths=(
-        /etc/sandbox-broker
-        /etc/sb-cap
-        /etc/tmpfiles.d/sandbox-broker-clients.conf
-        /etc/tmpfiles.d/sb-cap-callers.conf
-        /var/lib/sb-runner
-        /var/lib/sandbox-broker
-        /var/lib/sb-cap
+        /etc/hostside
+        /etc/hostside-gateway
+        /etc/tmpfiles.d/hostside-clients.conf
+        /etc/tmpfiles.d/hostside-gateway-callers.conf
+        /var/lib/hostside-runner
+        /var/lib/hostside
+        /var/lib/hostside-gateway
     )
-    # The two /run directories the tmpfiles snippets make. /run/sb-runner is not among
+    # The two /run directories the tmpfiles snippets make. /run/hostside-runner is not among
     # them: it is the runner unit's RuntimeDirectory=, which systemd removes when the
     # unit stops, so this script neither keeps nor deletes it (one line says so below).
     local runtime_dirs=(
-        /run/sandbox-broker
-        /run/sb-cap
+        /run/hostside
+        /run/hostside-gateway
     )
     local program_users=(
-        sandbox-broker
-        sb-cap
+        hostside
+        hostside-gateway
     )
+
+    # compat(HS-36): the old names, when any of them is there: an install not yet moved by
+    # --migrate, or what a move leaves for one release (links, aliases, one tmpfiles file).
+    local compat_there=0 cpath pair
+    for cpath in /etc/systemd/system/sandbox-broker.service /etc/systemd/system/sb-runner.service /etc/systemd/system/sb-cap.service \
+        /etc/tmpfiles.d/hostside-compat.conf /etc/sandbox-broker /etc/sb-cap /var/lib/sandbox-broker /var/lib/sb-runner /var/lib/sb-cap \
+        /opt/sandbox-broker /opt/sb-runner /opt/sb-cap /run/sandbox-broker /run/sb-cap /run/sb-runner; do
+        if [ -e "${ROOT}${cpath}" ] || [ -L "${ROOT}${cpath}" ]; then
+            compat_there=1
+        fi
+    done
+    if user_exists sandbox-broker || user_exists sb-cap; then
+        compat_there=1
+    fi
+    if [ "$compat_there" -eq 1 ]; then
+        units+=(sandbox-broker.service sb-cap.service sb-runner.service)
+        # The inner links first, the files of an old install, then the links that stand for its directories.
+        managed_files+=(/opt/hostside/sandbox-broker /opt/hostside-runner/sb-runner /opt/hostside-runner/sb-proxy
+            /opt/hostside-runner/sb-cap-front /opt/hostside-gateway/sb-cap)
+        managed_opt_names[0]="hostsided sandbox-broker"
+        managed_opt_names[1]="hostside-runner hostside-proxy hostside-gateway-front jailer firecracker sb-runner sb-proxy sb-cap-front"
+        managed_opt_names[2]="hostside-gateway sb-cap"
+        managed_files+=("${MIG_OLD_FILES[@]}" /etc/tmpfiles.d/hostside-compat.conf)
+        for cpath in /opt/sandbox-broker /opt/sb-runner /opt/sb-cap; do
+            if [ -L "${ROOT}${cpath}" ]; then
+                managed_files+=("$cpath")
+            else
+                case "$cpath" in
+                    /opt/sandbox-broker) managed_opt_dirs+=("$cpath"); managed_opt_names+=("sandbox-broker") ;;
+                    /opt/sb-runner) managed_opt_dirs+=("$cpath"); managed_opt_names+=("sb-runner sb-proxy sb-cap-front jailer firecracker") ;;
+                    *) managed_opt_dirs+=("$cpath"); managed_opt_names+=("sb-cap") ;;
+                esac
+            fi
+        done
+        if [ -L "${ROOT}/run/sb-runner" ]; then
+            managed_files+=(/run/sb-runner)
+        fi
+        kept_paths+=(/etc/sandbox-broker /etc/sb-cap /var/lib/sandbox-broker /var/lib/sb-runner /var/lib/sb-cap
+            /etc/tmpfiles.d/sandbox-broker-clients.conf /etc/tmpfiles.d/sb-cap-callers.conf)
+        runtime_dirs+=(/run/sandbox-broker /run/sb-cap)
+        # The second names first: they share the uid and gid of the new ones.
+        program_users=(sandbox-broker sb-cap hostside hostside-gateway)
+    fi
 
     local rel dst u unit load_state item link_target i
     local runner_unit_there=0
@@ -1310,7 +1809,7 @@ run_uninstall() {
             fi
         done
         dst="${ROOT}/etc/sysusers.d"
-        if [ -d "$dst" ] && [ ! -L "$dst" ] && ! dir_has_unmanaged "$dst" sandbox-broker.conf; then
+        if [ -d "$dst" ] && [ ! -L "$dst" ] && ! dir_has_unmanaged "$dst" hostside.conf; then
             purge_plan+=("${dst} (if empty)")
         fi
         dst="${ROOT}/usr/local/lib/hostside"
@@ -1376,7 +1875,7 @@ run_uninstall() {
         for unit in "${units[@]}"; do
             load_state=$(systemctl show -p LoadState --value "$unit" 2>/dev/null || true)
             if [ -e "/etc/systemd/system/${unit}" ] || [ -L "/etc/systemd/system/${unit}" ] || { [ -n "$load_state" ] && [ "$load_state" != "not-found" ]; }; then
-                if [ "$unit" = "sb-runner.service" ]; then
+                if [ "$unit" = "hostside-runner.service" ]; then
                     runner_unit_there=1
                 fi
                 run_cmd systemctl stop "$unit"
@@ -1388,7 +1887,7 @@ run_uninstall() {
             fi
         done
     else
-        if path_present "${ROOT}/etc/systemd/system/sb-runner.service"; then
+        if path_present "${ROOT}/etc/systemd/system/hostside-runner.service"; then
             runner_unit_there=1
         fi
     fi
@@ -1501,7 +2000,7 @@ run_uninstall() {
             if [ "$DRY_RUN" -eq 1 ]; then
                 printf '[dry-run] rmdir %s (if empty)\n' "$dst"
             fi
-            if dir_has_unmanaged "$dst" sandbox-broker.conf; then
+            if dir_has_unmanaged "$dst" hostside.conf; then
                 kept_nonempty_dirs+=("$dst")
             elif [ "$DRY_RUN" -eq 0 ] && ! rmdir "$dst" 2>/dev/null; then
                 kept_nonempty_dirs+=("$dst")
@@ -1512,11 +2011,13 @@ run_uninstall() {
             abs_root=$(cd "$ROOT" && pwd)
         fi
 
-        local had_group
+        # The users first, all of them, then the groups: with compat(HS-36) the old and the new
+        # name share a uid and a gid, and a group is not deleted while a user has it.
+        local -A had_group=()
         for u in "${program_users[@]}"; do
-            had_group=0
+            had_group[$u]=0
             if group_exists "$u"; then
-                had_group=1
+                had_group[$u]=1
             fi
             if user_exists "$u"; then
                 if [ -n "$ROOT" ]; then
@@ -1531,7 +2032,9 @@ run_uninstall() {
             else
                 not_found+=("user: ${u}")
             fi
-            if [ "$had_group" -eq 0 ]; then
+        done
+        for u in "${program_users[@]}"; do
+            if [ "${had_group[$u]}" -eq 0 ]; then
                 not_found+=("group: ${u}")
             elif group_exists "$u"; then
                 if [ -n "$ROOT" ]; then
@@ -1631,7 +2134,7 @@ run_uninstall() {
     # Said once, and only when the runner's unit was this run's to remove: the same
     # line in a --dry-run, an --uninstall and a --purge, so the three agree on it.
     if [ "$runner_unit_there" -eq 1 ]; then
-        printf '%s is the RuntimeDirectory= of the runner unit: systemd removes it when the unit stops, so it is neither kept nor deleted here.\n' "${ROOT}/run/sb-runner"
+        printf '%s is the RuntimeDirectory= of the runner unit: systemd removes it when the unit stops, so it is neither kept nor deleted here.\n' "${ROOT}/run/hostside-runner"
     fi
 
     if [ "${#failures[@]}" -gt 0 ]; then
@@ -1649,4 +2152,6 @@ elif [ "$MODE" = "uninstall" ]; then
     run_uninstall
 else
     run_install
+    # compat(HS-36): a unit the migration started that did not come up
+    migrate_failed_report
 fi

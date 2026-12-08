@@ -1,4 +1,4 @@
-# The sandbox image of sandbox-broker: the root disk a Firecracker guest
+# The sandbox image of hostside: the root disk a Firecracker guest
 # boots read-only (docs/proposals/0003, sections 4 and 11; docs/engine.md is
 # the spec). Docker builds it; image/build.sh turns the result into an ext4
 # file (docker export, then mke2fs -d). Ubuntu 24.04 with what the agents'
@@ -324,7 +324,10 @@ RUN set -eu; \
 # The agent, PID 1 of the guest: the kernel starts it as
 # init=/usr/local/bin/sb-agent. build.sh builds it static (musl) and puts it
 # into the context. Last, so that a new agent is one layer.
-COPY --chmod=0755 sb-agent /usr/local/bin/sb-agent
+COPY --chmod=0755 hostside-agent /usr/local/bin/hostside-agent
 COPY --chmod=0755 git-remote-cap /usr/local/bin/git-remote-cap
-COPY --chmod=0755 sb-cap-relay /usr/local/bin/sb-cap-relay
+COPY --chmod=0755 hostside-gateway-relay /usr/local/bin/hostside-gateway-relay
 COPY --chmod=0755 hostside-pty /usr/local/bin/hostside-pty
+# compat(HS-36): the runner boots init=/usr/local/bin/sb-agent, and a recipe may call
+# sb-cap-relay; both names stay, as links, until the release that removes the old names.
+RUN ln -s hostside-agent /usr/local/bin/sb-agent && ln -s hostside-gateway-relay /usr/local/bin/sb-cap-relay

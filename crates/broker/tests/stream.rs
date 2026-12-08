@@ -26,9 +26,13 @@ fn upgrade_req(path: &str) -> Req<'_> {
 }
 
 async fn open_stream(h: &H, agent: &str, path: &str) -> UnixStream {
+    open_stream_as(h, agent, path, "sb-stream").await
+}
+
+async fn open_stream_as(h: &H, agent: &str, path: &str, token: &str) -> UnixStream {
     let mut s = UnixStream::connect(h.sock(agent)).await.unwrap();
     let raw = format!(
-        "POST {path} HTTP/1.1\r\nHost: broker\r\nConnection: upgrade\r\nUpgrade: sb-stream\r\nContent-Length: 0\r\n\r\n"
+        "POST {path} HTTP/1.1\r\nHost: broker\r\nConnection: upgrade\r\nUpgrade: {token}\r\nContent-Length: 0\r\n\r\n"
     );
     s.write_all(raw.as_bytes()).await.unwrap();
     let mut head = Vec::new();
@@ -43,7 +47,7 @@ async fn open_stream(h: &H, agent: &str, path: &str) -> UnixStream {
     let head = String::from_utf8(head).unwrap();
     assert!(head.starts_with("HTTP/1.1 101"), "{head}");
     assert!(head.to_ascii_lowercase().contains("connection: upgrade"), "{head}");
-    assert!(head.to_ascii_lowercase().contains("upgrade: sb-stream"), "{head}");
+    assert!(head.to_ascii_lowercase().contains(&format!("upgrade: {token}")), "{head}");
     s
 }
 
@@ -145,7 +149,7 @@ async fn guest_half_close_then_idle_stop_releases_long_call_slot() {
     assert_eq!(h.status_of(&name), "stopped");
 
     // Stream task must notice agent EOF even after TUNNEL_FIN and release its long_calls_max permit.
-    let want0 = "sandbox_broker_long_calls{agent=\"assistant\"} 0\n";
+    let want0 = "hostside_long_calls{agent=\"assistant\"} 0\n";
     for _ in 0..200 {
         if h.metrics().await.contains(want0) {
             break;
@@ -249,6 +253,8 @@ async fn h13_refusals_return_403_broker_refused() {
 
     let connects_before = h.frames_to("connect").len();
     for query in [
+        "unix=/run/hostside/cap.sock",
+        "unix=/run/hostside",
         "unix=/run/sb/cap.sock",
         "unix=/run/sb",
         "unix=/work/.sb/x",
@@ -276,7 +282,7 @@ async fn h13_refusals_return_403_broker_refused() {
         "broker pre-checks refused before touching the guest"
     );
 
-    // Also verify guest-side `code::REFUSED` (e.g. symlink escape caught by sb-agent)
+    // Also verify guest-side `code::REFUSED` (e.g. symlink escape caught by hostside-agent)
     // maps to 403 broker_refused and leaves only {"refused":"broker_refused"} in audit.
     h.fake.lock().unwrap().refuse_next_connect = true;
     let r = h
@@ -320,7 +326,7 @@ async fn long_calls_cap_enforced_and_released_on_close() {
     let s1 = open_stream(&h, "assistant", &sb(&name, &format!("/stream?port={port}"))).await;
     let s2 = open_stream(&h, "assistant", &sb(&name, &format!("/stream?port={port}"))).await;
 
-    let want = "sandbox_broker_long_calls{agent=\"assistant\"} 2\n";
+    let want = "hostside_long_calls{agent=\"assistant\"} 2\n";
     for _ in 0..100 {
         if h.metrics().await.contains(want) {
             break;
@@ -338,7 +344,7 @@ async fn long_calls_cap_enforced_and_released_on_close() {
 
     // Closing one stream frees its slot.
     drop(s1);
-    let want1 = "sandbox_broker_long_calls{agent=\"assistant\"} 1\n";
+    let want1 = "hostside_long_calls{agent=\"assistant\"} 1\n";
     for _ in 0..200 {
         if h.metrics().await.contains(want1) {
             break;
@@ -416,7 +422,7 @@ async fn non_busy_throttled_last_used_and_idle_stop_eof() {
     assert!(opened_at > 0);
 
     // Move last_used back 500s; first active I/O bumps last_used immediately.
-    let stale = sandbox_broker::now() - 500;
+    let stale = hostsided::now() - 500;
     h.sql_exec("UPDATE sandboxes SET last_used = ?1 WHERE name = ?2", rusqlite::params![stale, &name]);
     s.write_all(b"ping").await.unwrap();
     let mut buf = [0u8; 4];
@@ -474,7 +480,7 @@ async fn client_closed_stream_with_silent_guest_releases_long_call_slot() {
     });
 
     let s = open_stream(&h, "assistant", &sb(&name, &format!("/stream?port={port}"))).await;
-    let want1 = "sandbox_broker_long_calls{agent=\"assistant\"} 1\n";
+    let want1 = "hostside_long_calls{agent=\"assistant\"} 1\n";
     for _ in 0..100 {
         if h.metrics().await.contains(want1) {
             break;
@@ -487,7 +493,7 @@ async fn client_closed_stream_with_silent_guest_releases_long_call_slot() {
     drop(s);
 
     // Linger expires promptly (~100ms), sends TUNNEL_RST, and releases the permit.
-    let want0 = "sandbox_broker_long_calls{agent=\"assistant\"} 0\n";
+    let want0 = "hostside_long_calls{agent=\"assistant\"} 0\n";
     for _ in 0..100 {
         if h.metrics().await.contains(want0) {
             break;
@@ -533,7 +539,7 @@ async fn guest_bytes_alone_do_not_refresh_last_used() {
     let mut s = open_stream(&h, "assistant", &sb(&name, &format!("/stream?port={port}"))).await;
 
     // Backdate last_used by 500s, then have the guest push bytes with zero client writes.
-    let stale = sandbox_broker::now() - 500;
+    let stale = hostsided::now() - 500;
     h.sql_exec(
         "UPDATE sandboxes SET last_used = ?1 WHERE name = ?2",
         rusqlite::params![stale, &name],
@@ -564,7 +570,7 @@ async fn deaf_stream(h: &H, linger_ms: u64) -> UnixStream {
     let name = h.create("assistant", json!({})).await;
     h.fake.lock().unwrap().deaf_tunnel = true;
     let s = open_stream(h, "assistant", &sb(&name, "/stream?port=8080")).await;
-    assert!(h.metrics().await.contains("sandbox_broker_long_calls{agent=\"assistant\"} 1\n"));
+    assert!(h.metrics().await.contains("hostside_long_calls{agent=\"assistant\"} 1\n"));
     s
 }
 
@@ -575,7 +581,7 @@ async fn one_long_call() -> H {
 /// Whether the agent's long-call slot comes back within five seconds.
 async fn slot_back(h: &H) -> bool {
     for _ in 0..100 {
-        if h.metrics().await.contains("sandbox_broker_long_calls{agent=\"assistant\"} 0\n") {
+        if h.metrics().await.contains("hostside_long_calls{agent=\"assistant\"} 0\n") {
             return true;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -600,7 +606,7 @@ async fn a_guest_whose_reader_pauses_keeps_its_stream_while_the_client_is_there(
         .unwrap();
     // Five lingers on, the stream is still there.
     tokio::time::sleep(Duration::from_millis(1500)).await;
-    assert!(h.metrics().await.contains("sandbox_broker_long_calls{agent=\"assistant\"} 1\n"), "a paused reader lost its stream");
+    assert!(h.metrics().await.contains("hostside_long_calls{agent=\"assistant\"} 1\n"), "a paused reader lost its stream");
     h.fake.lock().unwrap().deaf_tunnel = false;
     for _ in 0..500 {
         if h.fake.lock().unwrap().tunnel_taken == BLOCKS_A_WRITE {
@@ -621,7 +627,7 @@ async fn a_guest_that_stops_reading_does_not_keep_the_slot_of_a_client_that_went
     let mut s = deaf_stream(&h, 300).await;
     tokio::time::timeout(Duration::from_secs(10), s.write_all(&vec![7u8; BLOCKS_A_WRITE])).await.expect("not read ahead").unwrap();
     tokio::time::sleep(Duration::from_millis(1000)).await;
-    assert!(h.metrics().await.contains("sandbox_broker_long_calls{agent=\"assistant\"} 1\n"));
+    assert!(h.metrics().await.contains("hostside_long_calls{agent=\"assistant\"} 1\n"));
     drop(s);
     assert!(slot_back(&h).await, "the slot of a stream whose client went and whose guest reads nothing was not given back");
     h.fake.lock().unwrap().deaf_tunnel = false;
@@ -644,12 +650,12 @@ async fn a_guest_that_stops_reading_a_stream_does_not_keep_its_slot() {
     let name = h.create("assistant", json!({})).await;
     h.fake.lock().unwrap().deaf_tunnel = true;
     let mut s = open_stream(&h, "assistant", &sb(&name, "/stream?port=8080")).await;
-    let want1 = "sandbox_broker_long_calls{agent=\"assistant\"} 1\n";
+    let want1 = "hostside_long_calls{agent=\"assistant\"} 1\n";
     assert!(h.metrics().await.contains(want1));
     // More than the buffers on the way hold: the broker's write to the agent cannot finish.
     let big = vec![0u8; 8 << 20];
     let _ = tokio::time::timeout(Duration::from_secs(3), s.write_all(&big)).await;
-    let want0 = "sandbox_broker_long_calls{agent=\"assistant\"} 0\n";
+    let want0 = "hostside_long_calls{agent=\"assistant\"} 0\n";
     let mut back = false;
     for _ in 0..100 {
         if h.metrics().await.contains(want0) {
@@ -660,4 +666,24 @@ async fn a_guest_that_stops_reading_a_stream_does_not_keep_its_slot() {
     }
     assert!(back, "the slot of a stream whose guest reads nothing was not given back");
     h.fake.lock().unwrap().deaf_tunnel = false;
+}
+
+/// compat(HS-36): both names of the stream token upgrade, and the 101 answers with the one sent.
+#[tokio::test]
+async fn both_stream_tokens_upgrade_and_are_answered_alike() {
+    let h = start().await;
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    for token in ["hostside-stream", "sb-stream"] {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            c.write_all(b"hi").unwrap();
+        });
+        let mut s = open_stream_as(&h, "assistant", &sb(&name, &format!("/stream?port={port}")), token).await;
+        let mut got = Vec::new();
+        let _ = s.read_to_end(&mut got).await;
+        assert_eq!(got, b"hi", "{token}");
+        srv.join().unwrap();
+    }
 }

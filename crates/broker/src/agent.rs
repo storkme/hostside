@@ -4,7 +4,7 @@
 //! an end of a stream is always a frame: a connection that returns nothing
 //! is gone.
 //!
-//! The codec is `sb-proto`'s; the reading here is its sync `frame::read`
+//! The codec is `hostside-proto`'s; the reading here is its sync `frame::read`
 //! done asynchronously, judging a header exactly as it does. The agent's
 //! refusals (`error` frames) are kept as `AgentError::Refused` with the
 //! agent's word, and mapped to the broker's by `map_refusal` (the table in
@@ -13,8 +13,8 @@
 use axum::http::StatusCode;
 use hyper::upgrade::Upgraded;
 use hyper_util::rt::TokioIo;
-use sb_proto::frame;
-use sb_proto::proto::{self, ty};
+use hostside_proto::frame;
+use hostside_proto::proto::{self, ty};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -129,7 +129,7 @@ pub fn error_of(payload: &[u8]) -> Option<proto::Error> {
 }
 
 /// The frame type an agent's `unknown_frame` message names (`... (type 0x0e) ...`, as
-/// `sb-agent` writes it), if it names one. Nothing else of that message is used.
+/// `hostside-agent` writes it), if it names one. Nothing else of that message is used.
 fn frame_type_in(message: &str) -> Option<u8> {
     let at = message.find("type 0x")? + "type 0x".len();
     u8::from_str_radix(message.get(at..at + 2)?, 16).ok()

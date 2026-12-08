@@ -16,7 +16,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixStream};
 use tokio::task::JoinHandle;
 
-use sb_addr::{self as address, AddressReason, Prefix};
+use hostside_addr::{self as address, AddressReason, Prefix};
 use crate::proxy::{Hooks, Limits};
 use crate::{Counters, NameCounters, Policy, Proxy, Rules, NAMES_MAX, OTHERS};
 
@@ -47,9 +47,9 @@ pub(crate) fn temp_dir(tag: &str) -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     static SWEEP: std::sync::Once = std::sync::Once::new();
     // Not every test removes its directory; a run clears what earlier runs left.
-    SWEEP.call_once(|| sweep_dead_runs("sb-proxy-proxy-"));
+    SWEEP.call_once(|| sweep_dead_runs("hostside-proxy-proxy-"));
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("sb-proxy-{tag}-{}-{n}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("hostside-proxy-{tag}-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir

@@ -1,7 +1,7 @@
-//! `sb-cap-front`: per-guest outbound capability front (`R-9`, `P-12`).
+//! `hostside-gateway-front`: per-guest outbound capability front (`R-9`, `P-12`).
 //!
 //! Serves `fd 3` (`v.sock_1081`), unwraps framed guest tunnels
-//! (`sb_frame::ty::TUNNEL_DATA`/`FIN`/`RST`), parses and bounds HTTP/1.1
+//! (`hostside_frame::ty::TUNNEL_DATA`/`FIN`/`RST`), parses and bounds HTTP/1.1
 //! (`max_headers = 64`, `max_buf_size = 16 KiB`, `header_read_timeout = 30 s`,
 //! `BODY_MAX = 16 MiB`, `REQ_TIMEOUT = 300 s`), strips every guest-supplied header with
 //! `capability` anywhere in its name, and forwards each request over a fresh Unix socket
@@ -37,7 +37,7 @@ use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode, Uri};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use sb_frame::ty;
+use hostside_frame::ty;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
@@ -65,7 +65,7 @@ pub const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 pub const LINGER_TIMEOUT: Duration = Duration::from_secs(30);
 
 const FRAME_HEADER: usize = 5;
-const DATA_FRAME_MAX: usize = sb_frame::DATA_MAX + 1;
+const DATA_FRAME_MAX: usize = hostside_frame::DATA_MAX + 1;
 const RST_FRAME: [u8; FRAME_HEADER] = [0, 0, 0, 1, ty::TUNNEL_RST];
 const FIN_FRAME: [u8; FRAME_HEADER] = [0, 0, 0, 1, ty::TUNNEL_FIN];
 
@@ -183,7 +183,7 @@ impl Shared {
     }
 }
 
-/// Running `sb-cap-front` instance serving a listener socket.
+/// Running `hostside-gateway-front` instance serving a listener socket.
 pub struct CapFront {
     shared: Arc<Shared>,
     accept_task: JoinHandle<()>,
@@ -565,7 +565,7 @@ async fn read_tunnel_frame(guest: &mut UnixStream, buf: &mut [u8]) -> Result<Opt
         }
     }
     let head: [u8; 4] = buf[..4].try_into().expect("4 header bytes");
-    let len = sb_frame::length(head).map_err(|_| ())?;
+    let len = hostside_frame::length(head).map_err(|_| ())?;
     if len > DATA_FRAME_MAX {
         return Err(());
     }
@@ -589,7 +589,7 @@ async fn uplink(
     mut bridge_w: tokio::io::WriteHalf<tokio::io::DuplexStream>,
     counts: Arc<Counts>,
 ) -> (UpEnd, UnixStream) {
-    let mut buf = vec![0u8; sb_frame::DATA_MAX];
+    let mut buf = vec![0u8; hostside_frame::DATA_MAX];
     loop {
         match read_tunnel_frame(&mut guest, &mut buf).await {
             Ok(None) => return (UpEnd::Closed, guest),
@@ -613,7 +613,7 @@ async fn uplink(
 /// `server_io` (for example on an early `413`/`4xx` response to a `> 64 KiB` upload),
 /// so `downlink` can finish delivering the error response without tripping `BadFrame`.
 async fn drain_guest_frames(mut guest: UnixStream) -> (UpEnd, UnixStream) {
-    let mut buf = vec![0u8; sb_frame::DATA_MAX];
+    let mut buf = vec![0u8; hostside_frame::DATA_MAX];
     loop {
         match read_tunnel_frame(&mut guest, &mut buf).await {
             Ok(None) => return (UpEnd::Closed, guest),
@@ -669,7 +669,7 @@ async fn downlink_with(
     mut stop_rx: watch::Receiver<bool>,
     write_timeout: Duration,
 ) -> DownEnd {
-    let mut buf = vec![0u8; FRAME_HEADER + sb_frame::DATA_MAX];
+    let mut buf = vec![0u8; FRAME_HEADER + hostside_frame::DATA_MAX];
     loop {
         let read_res = tokio::select! {
             biased;
@@ -691,7 +691,7 @@ async fn downlink_with(
                 if *stop_rx.borrow() {
                     return DownEnd::Stopped;
                 }
-                buf[..4].copy_from_slice(&sb_frame::head(n + 1));
+                buf[..4].copy_from_slice(&hostside_frame::head(n + 1));
                 buf[4] = ty::TUNNEL_DATA;
                 let mut w = guest_w.lock().await;
                 match tokio::time::timeout(write_timeout, w.write_frame(&buf[..FRAME_HEADER + n])).await {
@@ -1213,7 +1213,7 @@ mod tests {
     fn temp_dir(name: &str) -> PathBuf {
         static N: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "sb-cap-front-{name}-{}-{}",
+            "hostside-gateway-front-{name}-{}-{}",
             std::process::id(),
             N.fetch_add(1, Ordering::Relaxed)
         ));
@@ -1224,7 +1224,7 @@ mod tests {
 
     async fn write_frame(s: &mut UnixStream, frame_ty: u8, payload: &[u8]) {
         let len = payload.len() + 1;
-        s.write_all(&sb_frame::head(len)).await.unwrap();
+        s.write_all(&hostside_frame::head(len)).await.unwrap();
         s.write_all(&[frame_ty]).await.unwrap();
         s.write_all(payload).await.unwrap();
     }
@@ -1232,7 +1232,7 @@ mod tests {
     /// A frame sent by a guest that does not mind the front hanging up on it.
     async fn try_frame(s: &mut UnixStream, frame_ty: u8, payload: &[u8]) -> bool {
         let len = payload.len() + 1;
-        s.write_all(&sb_frame::head(len)).await.is_ok() && s.write_all(&[frame_ty]).await.is_ok() && s.write_all(payload).await.is_ok()
+        s.write_all(&hostside_frame::head(len)).await.is_ok() && s.write_all(&[frame_ty]).await.is_ok() && s.write_all(payload).await.is_ok()
     }
 
     async fn read_frame(s: &mut UnixStream) -> Option<(u8, Vec<u8>)> {
@@ -1240,7 +1240,7 @@ mod tests {
         if s.read_exact(&mut head).await.is_err() {
             return None;
         }
-        let len = sb_frame::length(head[..4].try_into().unwrap()).unwrap();
+        let len = hostside_frame::length(head[..4].try_into().unwrap()).unwrap();
         let mut payload = vec![0u8; len - 1];
         s.read_exact(&mut payload).await.unwrap();
         Some((head[4], payload))
@@ -1403,7 +1403,7 @@ mod tests {
             frame_bytes.extend_from_slice(&chunk);
             frame_bytes.extend_from_slice(b"\r\n");
             // Split across <= 64 KiB frames.
-            for part in frame_bytes.chunks(sb_frame::DATA_MAX) {
+            for part in frame_bytes.chunks(hostside_frame::DATA_MAX) {
                 write_frame(&mut g2, ty::TUNNEL_DATA, part).await;
             }
         }

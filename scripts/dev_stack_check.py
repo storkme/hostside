@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A check of the held-open local stack (SB_HOLD=1 scripts/kvm_proof.sh), made from the host.
+"""A check of the held-open local stack (HOSTSIDE_HOLD=1 scripts/kvm_proof.sh), made from the host.
 
 It drives the broker's API on the `dev` agent's socket with `curl --unix-socket`, as a consumer
 would, through one persistent sandbox's life against the stand-in code host:
@@ -11,12 +11,12 @@ would, through one persistent sandbox's life against the stand-in code host:
 
 One line per step, `ok` or `FAIL`, with the HTTP status or the command's exit code. Exits 0 if
 every step was as expected, 1 if not (and the sandbox is deleted either way), 2 if the stack
-is not there or is not on the stand-in code host: a stack started with SB_HOLD_GH_* (GitHub itself)
+is not there or is not on the stand-in code host: a stack started with HOSTSIDE_HOLD_GH_* (GitHub itself)
 is refused before anything is sent, as is one whose gateway does not say which code host it has.
 Python stdlib and curl only.
 
 Usage:
-  python3 -I scripts/dev_stack_check.py --sock "$SB_HOLD_DIR/dev/api.sock"
+  python3 -I scripts/dev_stack_check.py --sock "$HOSTSIDE_HOLD_DIR/dev/api.sock"
 """
 import argparse
 import io
@@ -94,7 +94,7 @@ class Check:
         return ok, so, se
 
     STAND_IN = "Code host: the stack's stand-in."
-    REAL_CODE_HOST = "Code host: GitHub (SB_HOLD_GH_*)."
+    REAL_CODE_HOST = "Code host: GitHub (HOSTSIDE_HOLD_GH_*)."
 
     def which(self, cap, stand_in, real):
         """Which service the gateway says a capability is on, asked of the gateway itself (the menu's description
@@ -103,7 +103,7 @@ class Check:
         granted, the description is not text or ends with neither sentence). None is not a yes and is not a
         skip: the caller records a failed step and does not make the call it guards."""
         try:
-            code, so, se, st = self.run('curl -sS --max-time 20 --unix-socket "$SB_CAP_SOCK" http://localhost/_grants')
+            code, so, se, st = self.run('curl -sS --max-time 20 --unix-socket "$HOSTSIDE_CAP_SOCK" http://localhost/_grants')
             if st != 200 or code != 0:
                 return None
             d = json.loads(so)["capabilities"][cap]["description"]
@@ -123,12 +123,12 @@ class Check:
             return
         sets = doc.get("grant_sets", {})
         # read and work are exactly what the docs say, plus tools.mcp in both when the stack was started
-        # with SB_HOLD_TOOLS_IN_SETS=1 (the mode is read from the sets themselves: both or neither).
+        # with HOSTSIDE_HOLD_TOOLS_IN_SETS=1 (the mode is read from the sets themselves: both or neither).
         base_read = ["git.fetch", "github.pr.comments", "github.pr.read", "github.pr.review-comments", "github.pr.reviews"]
         base_work = sorted(base_read + ["git.push", "github.pr", "github.pr.close", "github.pr.comment", "github.pr.update"])
         mode = "tools.mcp" in sets.get("read", [])
         self.read_grants = sorted(base_read + (["tools.mcp"] if mode else []))
-        # `agent` and `think` (SB_CLAUDE_BIN) and `tools` (tools.mcp, for scripts/dev_stack_mcp_check.py) are sets of their own.
+        # `agent` and `think` (HOSTSIDE_CLAUDE_BIN) and `tools` (tools.mcp, for scripts/dev_stack_mcp_check.py) are sets of their own.
         self.say(sorted(sets) in (["read", "tools", "work"], ["agent", "read", "think", "tools", "work"])
                  and sets.get("read") == self.read_grants
                  and sets.get("work") == sorted(base_work + (["tools.mcp"] if mode else []))
@@ -137,7 +137,7 @@ class Check:
                  and ("think" not in sets or sets["think"] == sorted(base_read + ["tools.mcp", "model.count_tokens", "model.messages"]))
                  and doc.get("default_grant_set") is None
                  and doc.get("caps", {}).get("persistent_allowed") is True,
-                 "status: sets read and work (as documented" + (", plus tools.mcp: SB_HOLD_TOOLS_IN_SETS=1" if mode else "")
+                 "status: sets read and work (as documented" + (", plus tools.mcp: HOSTSIDE_HOLD_TOOLS_IN_SETS=1" if mode else "")
                  + "), tools, no default set, persistent allowed", json.dumps(sets))
 
         ok, sb = self.api("create: persistent, grant_set read", "POST", "/v1/sandboxes", 201,
@@ -157,7 +157,7 @@ class Check:
         script = ""
         if body is not None:
             script += "cat > /tmp/call.json <<'JSON'\n" + json.dumps(body) + "\nJSON\n"
-        script += ("curl -sS -w '\n%{http_code}' --unix-socket \"$SB_CAP_SOCK\" -X " + method
+        script += ("curl -sS -w '\n%{http_code}' --unix-socket \"$HOSTSIDE_CAP_SOCK\" -X " + method
                    + (" -H 'Content-Type: application/json' --data @/tmp/call.json" if body is not None else "")
                    + " http://localhost/call/" + path)
         code, so, se, st = self.run(script)
@@ -177,7 +177,7 @@ class Check:
         if kind != "stand-in":
             self.refused = True
             self.say(False, "refused: the code host is not the stack's stand-in" if kind == "real" else "refused: the gateway did not say which code host this is",
-                     ("git.fetch's description says GitHub itself (SB_HOLD_GH_*)" if kind == "real"
+                     ("git.fetch's description says GitHub itself (HOSTSIDE_HOLD_GH_*)" if kind == "real"
                       else "GET /_grants failed, or git.fetch is not granted, or its description ends with neither \"" + self.STAND_IN + "\" nor \"" + self.REAL_CODE_HOST + "\"")
                      + ": this check pushes, opens, comments on and closes pull requests, which would be real; nothing was sent")
             return
@@ -227,7 +227,7 @@ class Check:
                 "head": BRANCH, "base": base, "draft": True}
         code, so, se, st = self.run(
             "cat > /tmp/pr.json <<'JSON'\n" + json.dumps(body) + "\nJSON\n"
-            "curl -sS -w '\\n%{http_code}' --unix-socket \"$SB_CAP_SOCK\" -X POST "
+            "curl -sS -w '\\n%{http_code}' --unix-socket \"$HOSTSIDE_CAP_SOCK\" -X POST "
             "-H 'Content-Type: application/json' --data @/tmp/pr.json "
             f"http://localhost/call/github.pr/repos/{REPO}/pulls")
         got = so.rstrip("\n").rpartition("\n")
@@ -277,10 +277,11 @@ class Check:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--sock", default=os.path.join(os.environ.get("SB_HOLD_DIR", ""), "dev/api.sock"))
+    # compat(HS-36): SB_HOLD_DIR is the old name of HOSTSIDE_HOLD_DIR; read second
+    ap.add_argument("--sock", default=os.path.join((os.environ.get("HOSTSIDE_HOLD_DIR") or os.environ.get("SB_HOLD_DIR", "")), "dev/api.sock"))
     a = ap.parse_args()
     if not os.path.exists(a.sock):
-        print(f"the socket {a.sock} is not there: is the stack up (SB_HOLD=1 scripts/kvm_proof.sh)?", file=sys.stderr)
+        print(f"the socket {a.sock} is not there: is the stack up (HOSTSIDE_HOLD=1 scripts/kvm_proof.sh)?", file=sys.stderr)
         return 2
     c = Check(a.sock)
     c.main()

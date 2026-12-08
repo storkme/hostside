@@ -110,12 +110,12 @@ listener</em>). <code>hostside</code> takes the first of:</p>
 <ol>
 <li><code>--sock PATH</code>;</li>
 <li><code>$HOSTSIDE_SOCK</code>;</li>
-<li><code>/run/sandbox-broker/$USER/api.sock</code>, if it exists.</li>
+<li><code>/run/hostside/$USER/api.sock</code>, if it exists.</li>
 </ol>
 <p>With none of them it says which to set, and exits 1 (an attached <code>run</code>, <code>logs</code> and
 <code>shell</code> exit 255 for it, as for any failure of theirs). Against a held stack
-(<code>SB_HOLD=1 scripts/kvm_proof.sh</code>, <a href="index.html">README.md</a>, <em>Try it</em>):</p>
-<pre tabindex="0"><code class="language-sh"><span class="hl-keyword">export</span> <span class="hl-var">HOSTSIDE_SOCK</span><span class="hl-punct">=</span><span class="hl-var">$SB_HOLD_DIR</span>/dev/api.sock
+(<code>HOSTSIDE_HOLD=1 scripts/kvm_proof.sh</code>, <a href="index.html">README.md</a>, <em>Try it</em>):</p>
+<pre tabindex="0"><code class="language-sh"><span class="hl-keyword">export</span> <span class="hl-var">HOSTSIDE_SOCK</span><span class="hl-punct">=</span><span class="hl-var">$HOSTSIDE_HOLD_DIR</span>/dev/api.sock
 </code></pre>
 <h2 id="output-and-exit-status">Output and exit status</h2>
 <p>Output is for a person by default: aligned columns, sizes in KiB, MiB and
@@ -262,7 +262,7 @@ hostside rm sw-dev-1
 listener whose every connection is a stream of its own (<code>POST …/stream</code>) to
 <code>TARGET</code> in the sandbox: a TCP port on the guest's loopback (neither 1080 nor
 2500), or a Unix socket's path under <code>/work/</code> or <code>/run/</code>. It does what
-<a href="https://github.com/storkme/hostside/blob/main/scripts/sb_forward.py">scripts/sb_forward.py</a> does: half-close travels
+<a href="https://github.com/storkme/hostside/blob/main/scripts/hostside_forward.py">scripts/hostside_forward.py</a> does: half-close travels
 both ways, and both sockets are closed however a stream ends. Anyone who can
 connect to the listener reaches the service, so <code>--listen-tcp</code> takes loopback
 addresses alone (<code>127.0.0.1:PORT</code>, <code>[::1]:PORT</code>, <code>localhost</code>; port 0 picks

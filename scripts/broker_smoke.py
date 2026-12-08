@@ -5,10 +5,10 @@
 # (usage) -> gone. It boots a guest on the broker's runner for a few seconds.
 # Run by hand only, as the uid the agent's config names for the socket.
 #
-#   scripts/broker_smoke.py /run/sandbox-broker/assistant/api.sock
+#   scripts/broker_smoke.py /run/hostside/assistant/api.sock
 import http.client, io, json, socket, sys, tarfile, time
 
-SOCK = sys.argv[1] if len(sys.argv) > 1 else "/run/sandbox-broker/assistant/api.sock"
+SOCK = sys.argv[1] if len(sys.argv) > 1 else "/run/hostside/assistant/api.sock"
 results = []
 
 class UnixConn(http.client.HTTPConnection):

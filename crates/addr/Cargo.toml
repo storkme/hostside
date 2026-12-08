@@ -1,10 +1,10 @@
 [package]
-name = "sb-addr"
+name = "hostside-addr"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "The address rule of sandbox-broker: which addresses a connection made for a guest may go to. A crate of its own so that the proxy and the capability gateway hold one rule, and the gateway links none of the proxy's parsers (docs/runner.md, The address rule)"
+description = "The address rule of hostsided: which addresses a connection made for a guest may go to. A crate of its own so that the proxy and the capability gateway hold one rule, and the gateway links none of the proxy's parsers (docs/runner.md, The address rule)"
 publish.workspace = true
 
 [dependencies]

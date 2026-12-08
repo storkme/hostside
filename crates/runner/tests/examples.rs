@@ -12,7 +12,7 @@ fn every_example_is_a_config_the_runner_reads() {
     for entry in std::fs::read_dir(examples).unwrap() {
         let path = entry.unwrap().path().join("runner.toml");
         let Ok(text) = std::fs::read_to_string(&path) else { continue };
-        if let Err(e) = toml::from_str::<sb_runner::config::Config>(&text) {
+        if let Err(e) = toml::from_str::<hostside_runner::config::Config>(&text) {
             panic!("{}: {e}", path.display());
         }
         seen += 1;

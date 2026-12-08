@@ -1,6 +1,6 @@
 # Build outputs of build.sh.
 /out/
-/sb-agent
+/hostside-agent
 /git-remote-cap
-/sb-cap-relay
+/hostside-gateway-relay
 /hostside-pty

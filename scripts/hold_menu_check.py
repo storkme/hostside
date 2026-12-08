@@ -17,19 +17,19 @@ that is itself "--gh" or "--model" (both are valid ref prefixes) is a prefix.
 Always: the descriptions of git.fetch and github.pr end with GH_WORD, those of every capability on the
 `model` upstream with MODEL_WORD, git.push's names PREFIX; every branch_prefix and github_pull_head_prefix
 of the menu is PREFIX (ten of them); no capability on the `gh` upstream carries repos, tag_prefix or
-allow_tags, allow_delete or protected_refs (the menu has none; with --protected-refs NAMES, SB_HOLD_PROTECTED_REFS: git.push, and it alone, carries
+allow_tags, allow_delete or protected_refs (the menu has none; with --protected-refs NAMES, HOSTSIDE_HOLD_PROTECTED_REFS: git.push, and it alone, carries
 protected_refs, EXACTLY refs/heads/main, refs/heads/master and then the comma-separated NAMES, in that order: the switch adds to the gateway's
 default and never drops it); every grant of the broker's `dev` that names a repository names EXACTLY REPOS (one repository, or several
 separated by commas: the same list, in that order, on each) and no other, and
 every branch prefix in a grant of `dev` is PREFIX; the sets `read` and `think` hold no git.push and no
 writing github.pr grant, and `think` is there if and only if `agent` is. The gateway's host callers ([host_callers.<name>], the name since 2026-12-06; the old `agents` is refused here) are `dev` alone,
 holding jira.mcp alone, with no scope
-(with --host-pr, SB_HOLD_HOST_PR=1: jira.mcp, with no scope, and github.pr, and no other; github.pr's grant is a scope
+(with --host-pr, HOSTSIDE_HOLD_HOST_PR=1: jira.mcp, with no scope, and github.pr, and no other; github.pr's grant is a scope
 and nothing else, repos EXACTLY REPOS and branch_prefix PREFIX, and is the very grant the broker's `dev` has for github.pr). The
-key files the upstreams name are the three paths of /etc/sb-cap/keys (app.pem, model.key, mcp.token).
+key files the upstreams name are the three paths of /etc/hostside-gateway/keys (app.pem, model.key, mcp.token).
 The upstream `mcp` is written whole by kvm_proof.sh, not rewritten. The upstream's auth is bearer_file whatever the mode. Without --mcp-real (the stand-in), jira.mcp's
 description ends with "Upstream: the stack's stand-in."; with it, upstreams.mcp has that base, no allow_private
-and no ca_file, and jira.mcp's description ends with "Upstream: a service (SB_HOLD_MCP_BASE).".
+and no ca_file, and jira.mcp's description ends with "Upstream: a service (HOSTSIDE_HOLD_MCP_BASE).".
 Every capability on the model upstream has the template's body_max_bytes and response_max_bytes (4 MiB for
 model.messages, 64 KiB for model.count_tokens).
 Without --session-max-ms, agents.dev.timeout_max_ms must be 1800000; with it, that number; extend_max_ms must be 300000 either way.
@@ -70,7 +70,7 @@ def main(argv):
     run_max, kept_max = seen.get("--counts", ["", ""])
     running, kept = int(run_max or 2), int(kept_max or 2)
     host_pr = "--host-pr" in seen
-    # SB_HOLD_PROTECTED_REFS: what git.push must carry as protected_refs, the gateway's default two and then the names
+    # HOSTSIDE_HOLD_PROTECTED_REFS: what git.push must carry as protected_refs, the gateway's default two and then the names
     # given (said here and not taken from kvm_proof.sh's word, so that a list without main fails); None when the switch is not set.
     protected = ["refs/heads/main", "refs/heads/master"] + seen["--protected-refs"][0].split(",") if "--protected-refs" in seen else None
     with open(gw_path, "rb") as f:
@@ -104,7 +104,7 @@ def main(argv):
                     need("capabilities.git.push.protected_refs (exactly refs/heads/main, refs/heads/master, then the names given)", c.get(key) == protected)
                 else:
                     need(f"capabilities.{cap}.{key} (must be absent)", key not in c)
-    keys = "/etc/sb-cap/keys/"
+    keys = "/etc/hostside-gateway/keys/"
     need("upstreams.gh.private_key_file", ups.get("gh", {}).get("private_key_file") == keys + "app.pem")
     need("upstreams.model.auth.file", ups.get("model", {}).get("auth", {}).get("file") == keys + "model.key")
     need("upstreams.mcp.auth.file", ups.get("mcp", {}).get("auth", {}).get("file") == keys + "mcp.token")
@@ -114,7 +114,7 @@ def main(argv):
         need("upstreams.mcp.base", mcp.get("base") == mcp_real[0])
         need("upstreams.mcp.allow_private (must be absent)", "allow_private" not in mcp)
         need("upstreams.mcp.ca_file (must be absent)", "ca_file" not in mcp)
-        need("capabilities.jira.mcp.description", desc("jira.mcp").endswith(" Upstream: a service (SB_HOLD_MCP_BASE)."))
+        need("capabilities.jira.mcp.description", desc("jira.mcp").endswith(" Upstream: a service (HOSTSIDE_HOLD_MCP_BASE)."))
     else:
         need("capabilities.jira.mcp.description", desc("jira.mcp").endswith(" Upstream: the stack's stand-in."))
     limits = {"model.messages": (4194304, 4194304), "model.count_tokens": (65536, 65536)}
@@ -129,7 +129,7 @@ def main(argv):
     need("host_callers (the gateway's host callers are dev alone)", list(gw_callers) == ["dev"])
     gw_grants = gw_callers.get("dev", {}).get("grants", {})
     if host_pr:
-        # SB_HOLD_HOST_PR=1: the host agent may also open a pull request, and nothing else of the code host. Its grant
+        # HOSTSIDE_HOLD_HOST_PR=1: the host agent may also open a pull request, and nothing else of the code host. Its grant
         # is a scope alone (no limits of its own), the list and the prefix given, and the one the broker's dev has.
         need("host_callers.dev.grants (the gateway's, with --host-pr: jira.mcp and github.pr, no other)", sorted(gw_grants) == ["github.pr", "jira.mcp"])
         need("host_callers.dev.grants.jira.mcp (the gateway's: no scope)", not (isinstance(gw_grants.get("jira.mcp"), dict) and "scope" in gw_grants["jira.mcp"]))
@@ -193,14 +193,14 @@ def main(argv):
                              else {"allow": table.get(n)}))
     # Counts: how many of dev's sandboxes run at once and how many it keeps are what was asked, or 2 and 2.
     # (The broker's keys are those of 2026-12-06: budgets, widen, _mib; kvm_proof.sh writes no old name, so the broker says no warning.)
-    need("budgets.dev.max_running (what SB_HOLD_RUNNING_MAX asked, or 2)",
+    need("budgets.dev.max_running (what HOSTSIDE_HOLD_RUNNING_MAX asked, or 2)",
          br.get("budgets", {}).get("dev", {}).get("max_running") == running)
-    need("agents.dev.max_persistent (what SB_HOLD_KEPT_MAX asked, or 2)", dev.get("max_persistent") == kept)
+    need("agents.dev.max_persistent (what HOSTSIDE_HOLD_KEPT_MAX asked, or 2)", dev.get("max_persistent") == kept)
     need("agents.dev.workspaces_max (kept + running)", dev.get("workspaces_max") == kept + running)
     # Sizes: dev's ceilings are what was asked, or absent (the broker's own defaults); the runner follows only when asked.
-    need("agents.dev.mem_mib_max (what SB_HOLD_MEM_MB_MAX asked, or not set)",
+    need("agents.dev.mem_mib_max (what HOSTSIDE_HOLD_MEM_MB_MAX asked, or not set)",
          (dev.get("mem_mib_max") == int(mem_max)) if mem_max else ("mem_mib_max" not in dev and "mem_mb_max" not in dev))
-    need("agents.dev.disk_mib_max (what SB_HOLD_DISK_MB_MAX asked, or not set)",
+    need("agents.dev.disk_mib_max (what HOSTSIDE_HOLD_DISK_MB_MAX asked, or not set)",
          (dev.get("disk_mib_max") == int(disk_max)) if disk_max else ("disk_mib_max" not in dev and "disk_mb_max" not in dev))
     if runner:
         with open(runner[0], "rb") as f:
@@ -225,7 +225,7 @@ def main(argv):
     for other, oa in br.get("agents", {}).items():
         if other != "dev" and isinstance(oa, dict) and oa.get("profiles"):
             need(f"agents.{other}.profiles (no other agent has a named profile)", False)
-    need("agents.dev.timeout_max_ms (what SB_HOLD_SESSION_MAX_SECS asked)", str(dev.get("timeout_max_ms")) == session_ms)
+    need("agents.dev.timeout_max_ms (what HOSTSIDE_HOLD_SESSION_MAX_SECS asked)", str(dev.get("timeout_max_ms")) == session_ms)
     need("agents.dev.extend_max_ms (stays 300000)", dev.get("extend_max_ms") == 300000)
     writes = {"git.push", "github.pr", "github.pr.comment", "github.pr.close", "github.pr.update"}
     for sname in ("read", "think"):

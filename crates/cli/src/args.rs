@@ -23,9 +23,9 @@ pub struct Global {
         value_name = "PATH",
         global = true,
         display_order = 90,
-        help = "the broker's socket, $HOSTSIDE_SOCK or /run/sandbox-broker/$USER/api.sock",
+        help = "the broker's socket, $HOSTSIDE_SOCK or /run/hostside/$USER/api.sock",
         long_help = "Where the broker listens for you. The first of these is used: this, \
-                     $HOSTSIDE_SOCK, /run/sandbox-broker/$USER/api.sock (if it exists). With \
+                     $HOSTSIDE_SOCK, /run/hostside/$USER/api.sock (if it exists), else the old /run/sandbox-broker/$USER/api.sock with a warning (until the next release). With \
                      none, hostside says which to set and exits 1 (an attached run, logs and \
                      shell: 255, as for any failure of theirs)."
     )]
@@ -50,10 +50,10 @@ pub struct Global {
     name = "hostside",
     version,
     disable_help_flag = true,
-    about = "A client for the sandbox broker's /v1 API, on your agent's Unix socket",
+    about = "A client for hostsided's /v1 API, on your agent's Unix socket",
     after_help = "`hostside CMD --eli5` explains a command in plain words; `hostside schema` \
                  describes the whole command line for a program",
-    long_about = "hostside talks to the sandbox broker for you: it creates sandboxes, runs \
+    long_about = "hostside talks to hostsided for you: it creates sandboxes, runs \
                   commands in them and shows their output as it comes, copies files in and \
                   out, forwards a local port or socket to a service inside one, and opens an \
                   interactive shell. It uses the broker's /v1 API as it is, on your agent's own \
@@ -61,7 +61,7 @@ pub struct Global {
                   \n\
                   The socket is the identity: whoever may connect to it is you, and there is \
                   no token. The first of these is used: --sock PATH, $HOSTSIDE_SOCK, \
-                  /run/sandbox-broker/$USER/api.sock (if it exists). With none, hostside says \
+                  /run/hostside/$USER/api.sock (if it exists). With none, hostside says \
                   which to set and exits 1 (an attached run, logs and shell: 255, as for any \
                   failure of theirs).\n\
                   \n\
@@ -1330,7 +1330,7 @@ mod tests {
         assert_eq!((g.json, c), (true, Some(Cmd::Run(Run { name: "sw-a-1".into(), detach: true, argv: vec!["x".into()], ..Run::default() }))));
         assert_eq!(p("").unwrap().1, None, "hostside alone: the overview, and no command");
         let overview = help("--help");
-        assert!(overview.starts_with("A client for the sandbox broker"), "the first line says what it is: {overview}");
+        assert!(overview.starts_with("A client for hostsided"), "the first line says what it is: {overview}");
         assert!(overview.contains("`hostside CMD --eli5`") && overview.contains("`hostside schema`"), "the pointers: {overview}");
         assert!(help("help run").contains("Usage: hostside run"), "{}", help("help run"));
         assert!(help("help").contains("Usage: hostside [OPTIONS] [COMMAND]"), "{}", help("help"));
@@ -1721,7 +1721,7 @@ mod tests {
         }
         // The rule is the broker's own: what it accepts, this accepts.
         for s in ["web", "e2e-run-2", "-", "0", &"x".repeat(32), "", "Web", "a_b", "a b", "\u{e9}", &"x".repeat(33)] {
-            assert_eq!(is_task(s), sandbox_broker::rules::valid_task(s), "{s:?}");
+            assert_eq!(is_task(s), hostsided::rules::valid_task(s), "{s:?}");
         }
         // The help says the rule, in both its forms.
         assert!(help("new -h").contains("a label of yours: 1 to 32 of a-z, 0-9 and -"), "{}", help("new -h"));

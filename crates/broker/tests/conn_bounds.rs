@@ -13,7 +13,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
 fn short() {
-    sandbox_broker::agent::shorten_waits_for_tests(1500);
+    hostsided::agent::shorten_waits_for_tests(1500);
 }
 
 #[tokio::test]

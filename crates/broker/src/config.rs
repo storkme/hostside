@@ -312,7 +312,7 @@ pub struct AgentCfg {
     /// skips every sandbox of this agent, whatever its age.
     #[serde(default = "yes")]
     pub evictable: bool,
-    /// Optional daemon binary path launched at boot by `sb-agent` as the sandbox
+    /// Optional daemon binary path launched at boot by `hostside-agent` as the sandbox
     /// user (uid 1000). It holds what every process in its guest holds (ADR-0004).
     #[serde(default)]
     pub daemon_entrypoint: Option<String>,
@@ -406,7 +406,7 @@ fn yes() -> bool {
     true
 }
 
-/// The operator's control socket: a listener of its own, for `sandbox-broker
+/// The operator's control socket: a listener of its own, for `hostsided
 /// control` and the warden. Its uid is the operator's, never an agent's
 /// unless `share_agent_uid` says so, and its router is mounted on that one
 /// socket alone; the path may not be an agent's. (Proposal 0004, Part A:
@@ -634,7 +634,7 @@ impl TryFrom<toml::Table> for Listen {
                 // listener is gone.
                 "tcp" => {
                     return Err("listen kind \"tcp\" is gone: unix is the only kind, \
-                                listen = { path = \"/run/sandbox-broker/<agent>/api.sock\", uid = \"<user>\" } \
+                                listen = { path = \"/run/hostside/<agent>/api.sock\", uid = \"<user>\" } \
                                 (kind = \"unix\" need not be written; token_sha256 and allow_from went with it)"
                         .into())
                 }
@@ -841,8 +841,8 @@ impl Profile {
 }
 
 /// What every program that reads a config prints for its problems: each as
-/// `sandbox-broker: {path}: {problem}`. The result is for a caller whose
-/// failure is printed behind one leading `sandbox-broker: ` (main's `fail`),
+/// `hostsided: {path}: {problem}`. The result is for a caller whose
+/// failure is printed behind one leading `hostsided: ` (main's `fail`),
 /// so that prefix is left off the first line only; a problem that is itself
 /// several lines (a TOML error) carries it on its first line alone.
 pub fn problem_lines(path: &str, problems: &[String]) -> String {
@@ -850,7 +850,7 @@ pub fn problem_lines(path: &str, problems: &[String]) -> String {
         .iter()
         .map(|p| format!("{path}: {p}"))
         .collect::<Vec<_>>()
-        .join("\nsandbox-broker: ")
+        .join("\nhostsided: ")
 }
 
 impl Config {
@@ -885,7 +885,7 @@ impl Config {
 
     /// A line per old key name the file used: `<path>: `old` is now `new`;
     /// the old name is accepted for now`. `--check-config` prints them on
-    /// stderr, each behind `sandbox-broker: WARNING: ` (main; as sb-cap's
+    /// stderr, each behind `hostsided: WARNING: ` (main; as hostside-gateway's
     /// `allow_private` warning), and the start logs them.
     pub fn old_name_lines(&self, path: &str) -> Vec<String> {
         self.old_names.iter().map(|n| n.line(path)).collect()
@@ -917,7 +917,7 @@ impl Config {
     /// A line per named scope no grant of its agent uses, `<path>: agent <a>:
     /// scope <name> is not used by any grant`. A warning, never a problem:
     /// `--check-config` prints them on stderr, each behind
-    /// `sandbox-broker: WARNING: ` (main), and nothing is said at a start.
+    /// `hostsided: WARNING: ` (main), and nothing is said at a start.
     pub fn unused_scope_lines(&self, path: &str) -> Vec<String> {
         let mut lines = Vec::new();
         for (name, a) in &self.agents {
@@ -1297,7 +1297,7 @@ mod tests {
     const BASE: &str = r#"
         db_path = ":memory:"
         [runners.host1]
-        socket = "/run/sb-runner/api.sock"
+        socket = "/run/hostside-runner/api.sock"
         [agents.assistant]
         listen = { kind = "unix", path = "/tmp/x/assistant.sock", uid = 1 }
     "#;
@@ -1381,15 +1381,15 @@ mod tests {
         let said: Vec<OldName> = RENAMES.iter().map(|(_, _, n)| *n).collect();
         assert_eq!(cfg.old_names, said, "{all}");
         assert_eq!(
-            cfg.old_name_lines("/etc/sandbox-broker/config.toml"),
+            cfg.old_name_lines("/etc/hostside/config.toml"),
             [
-                "/etc/sandbox-broker/config.toml: `cap_groups` is now `budgets`; the old name is accepted for now",
-                "/etc/sandbox-broker/config.toml: `cap_group` is now `budget`; the old name is accepted for now",
-                "/etc/sandbox-broker/config.toml: `switch` is now `widen`; the old name is accepted for now",
-                "/etc/sandbox-broker/config.toml: `mem_mb_max` is now `mem_mib_max`; the old name is accepted for now",
-                "/etc/sandbox-broker/config.toml: `mem_mb_default` is now `mem_mib_default`; the old name is accepted for now",
-                "/etc/sandbox-broker/config.toml: `disk_mb_max` is now `disk_mib_max`; the old name is accepted for now",
-                "/etc/sandbox-broker/config.toml: `disk_mb_default` is now `disk_mib_default`; the old name is accepted for now",
+                "/etc/hostside/config.toml: `cap_groups` is now `budgets`; the old name is accepted for now",
+                "/etc/hostside/config.toml: `cap_group` is now `budget`; the old name is accepted for now",
+                "/etc/hostside/config.toml: `switch` is now `widen`; the old name is accepted for now",
+                "/etc/hostside/config.toml: `mem_mb_max` is now `mem_mib_max`; the old name is accepted for now",
+                "/etc/hostside/config.toml: `mem_mb_default` is now `mem_mib_default`; the old name is accepted for now",
+                "/etc/hostside/config.toml: `disk_mb_max` is now `disk_mib_max`; the old name is accepted for now",
+                "/etc/hostside/config.toml: `disk_mb_default` is now `disk_mib_default`; the old name is accepted for now",
             ]
         );
         let twice = two_agents("").replace("budget = \"g\"", "cap_group = \"g\"");
@@ -2026,7 +2026,7 @@ mod tests {
             r#"
         db_path = ":memory:"
         [runners.host1]
-        socket = "/run/sb-runner/api.sock"
+        socket = "/run/hostside-runner/api.sock"
         [budgets.g]
         max_running = 2
         [agents.a]
@@ -2045,7 +2045,7 @@ mod tests {
         // Three mistakes in three places: a runner's socket, one agent's
         // idle_secs, and the sweep's. Each is named, one per line.
         let text = two_agents("")
-            .replace("/run/sb-runner/api.sock", "relative.sock")
+            .replace("/run/hostside-runner/api.sock", "relative.sock")
             .replace(
                 "[agents.b]",
                 "[agents.b]\nidle_secs = -5",
@@ -2080,7 +2080,7 @@ mod tests {
             .unwrap();
         assert_eq!(old, ["agent b: mem_mib_default must be 1..=mem_mib_max (1024)".to_string()]);
         // No runners: said once, not once per agent that names one.
-        let none = two_agents("").replace("[runners.host1]\n        socket = \"/run/sb-runner/api.sock\"", "[runners]")
+        let none = two_agents("").replace("[runners.host1]\n        socket = \"/run/hostside-runner/api.sock\"", "[runners]")
             .replace("budget = \"g\"", "budget = \"g\"\n        runner = \"r\"");
         let all = Config::parse_all(&none).err().unwrap();
         assert_eq!(all.len(), 1, "{all:?}");
@@ -2118,7 +2118,7 @@ mod tests {
         let two = vec!["one".to_string(), "two\n  more of two".to_string()];
         assert_eq!(
             problem_lines("/c.toml", &two),
-            "/c.toml: one\nsandbox-broker: /c.toml: two\n  more of two"
+            "/c.toml: one\nhostsided: /c.toml: two\n  more of two"
         );
     }
 }

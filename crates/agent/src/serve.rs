@@ -21,7 +21,7 @@
 
 use std::sync::Arc;
 
-use sb_proto::proto::{self, code, parse, ty, Pong, Ready};
+use hostside_proto::proto::{self, code, parse, ty, Pong, Ready};
 
 use crate::cmd;
 use crate::conn::{read_frame, Conn};
@@ -73,6 +73,7 @@ fn handle(stream: Stream, state: Arc<State>) {
     };
     let ready = Ready {
         v: proto::VERSION,
+        // compat(HS-36): switch to "hostside-agent" when compat goes (a runner of the last release may compare it)
         agent: "sb-agent".to_string(),
         build: crate::BUILD.map(str::to_owned),
         work: state.work().as_str().to_string(),

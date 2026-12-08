@@ -1,5 +1,5 @@
-//! The `sb-cap-front` binary: one per capability-enabled guest, started by
-//! `sb-runner` with the listening socket (`v.sock_1081`) as fd 3, `--front
+//! The `hostside-gateway-front` binary: one per capability-enabled guest, started by
+//! `hostside-runner` with the listening socket (`v.sock_1081`) as fd 3, `--front
 //! <path>`, and a JSON-lines control channel on stdin and stdout.
 //!
 //! - Refuses `uid == 0` (exit 1).
@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Stdin};
 
-use sb_cap_front::CapFront;
+use hostside_gateway_front::CapFront;
 
 const LINE_MAX: usize = 256 << 10;
 

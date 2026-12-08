@@ -50,7 +50,7 @@ fn ms() -> u128 {
 /// it is dropped: the agent is PID 1, with no standard streams, and must
 /// not die of a log line.
 pub fn say(args: fmt::Arguments<'_>) {
-    let line = format!("sb-agent: [+{} ms] {}\n", ms(), args);
+    let line = format!("hostside-agent: [+{} ms] {}\n", ms(), args);
     // Serial consoles drop characters in bursts (the trials of 2026-11-28),
     // so the line is written whole, in one call, and a failure is dropped.
     if let Ok(mut slot) = CONSOLE.lock() {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A check, by hand, of the held stack's network profiles (SB_HOLD_PROFILES), made from the host.
+"""A check, by hand, of the held stack's network profiles (HOSTSIDE_HOLD_PROFILES), made from the host.
 
 NOT part of the plain proof or CI: it makes REAL network requests, from a guest through the stack's proxy, with no credential of any kind:
   - always: to github.com, two shallow clones of the one public repository it is given (default: a well-known public
@@ -12,10 +12,10 @@ NOT part of the plain proof or CI: it makes REAL network requests, from a guest 
 No other host is contacted: the refusal steps (github.com on a deps profile, example.org on github) are refused by the
 stack's proxy before any request is made.
 
-Start a stack with the profile `github` (and an own SB_HOLD_DIR):
-  SB_HOLD=1 SB_HOLD_PROFILES=github SB_HOLD_DIR=... scripts/kvm_proof.sh
+Start a stack with the profile `github` (and an own HOSTSIDE_HOLD_DIR):
+  HOSTSIDE_HOLD=1 HOSTSIDE_HOLD_PROFILES=github HOSTSIDE_HOLD_DIR=... scripts/kvm_proof.sh
 then:
-  python3 -I scripts/dev_stack_profiles_check.py --sock "$SB_HOLD_DIR/dev/api.sock" [--url https://github.com/<owner>/<repo>] [--profiles github,deps-npm]
+  python3 -I scripts/dev_stack_profiles_check.py --sock "$HOSTSIDE_HOLD_DIR/dev/api.sock" [--url https://github.com/<owner>/<repo>] [--profiles github,deps-npm]
 
 Steps: status lists the profiles; a guest on deny-all cannot clone; switched to `github` it clones (depth 1) and HEAD
 resolves; a file upload is accepted on an allowlist; on `github` another host fails (the proxy's refusal, and the
@@ -68,13 +68,14 @@ def deps(c, asked):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--sock", default=os.path.join(os.environ.get("SB_HOLD_DIR", ""), "dev/api.sock"))
+    # compat(HS-36): SB_HOLD_DIR is the old name of HOSTSIDE_HOLD_DIR; read second
+    ap.add_argument("--sock", default=os.path.join((os.environ.get("HOSTSIDE_HOLD_DIR") or os.environ.get("SB_HOLD_DIR", "")), "dev/api.sock"))
     ap.add_argument("--url", default=DEFAULT_URL)
     ap.add_argument("--profiles", default="github")
     ap.add_argument("--deps", action="store_true", help="also prove each deps-* profile named in --profiles with the image's own tools (a few small real requests to the registries' hosts)")
     a = ap.parse_args()
     if not os.path.exists(a.sock):
-        print(f"the socket {a.sock} is not there: is the stack up (SB_HOLD=1 SB_HOLD_PROFILES=github scripts/kvm_proof.sh)?", file=sys.stderr)
+        print(f"the socket {a.sock} is not there: is the stack up (HOSTSIDE_HOLD=1 HOSTSIDE_HOLD_PROFILES=github scripts/kvm_proof.sh)?", file=sys.stderr)
         return 2
     asked = [p for p in a.profiles.split(",") if p]
     c = dsc.Check(a.sock)

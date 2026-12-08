@@ -46,8 +46,8 @@ fn stray_guest(f: &mut Fake, id: &str, state: &str) {
         mem_mib: 1024,
         disk_mib: 2048,
         fs_mib: 2048,
-        started_ms: Some(sandbox_broker::now_ms()),
-        deadline_ms: Some(sandbox_broker::now_ms() + 3_600_000),
+        started_ms: Some(hostsided::now_ms()),
+        deadline_ms: Some(hostsided::now_ms() + 3_600_000),
         boot_ms: Some(0),
         names: vec![],
         any_name: false,
@@ -188,8 +188,8 @@ async fn only_this_databases_own_ids_are_deleted_as_orphans() {
         .await;
     assert_eq!(r.code(), "broker_not_running");
     let m = h.metrics().await;
-    assert!(m.contains("sandbox_broker_orphans_total 1"), "{m}");
-    assert!(m.contains("sandbox_broker_foreign_sandboxes 2"), "{m}");
+    assert!(m.contains("hostside_orphans_total 1"), "{m}");
+    assert!(m.contains("hostside_foreign_sandboxes 2"), "{m}");
 }
 
 impl Vm {
@@ -288,8 +288,8 @@ async fn a_guest_running_behind_the_tables_back_is_stopped_and_ledgered() {
         let vm = h.vm_id(&name);
         let v = f.vms.get_mut(&vm).unwrap();
         v.state = "running".into();
-        v.started_ms = Some(sandbox_broker::now_ms());
-        v.deadline_ms = Some(sandbox_broker::now_ms() + 600_000);
+        v.started_ms = Some(hostsided::now_ms());
+        v.deadline_ms = Some(hostsided::now_ms() + 600_000);
         v.last_end = None;
     }
     h.sweep(0).await;
@@ -744,25 +744,25 @@ async fn stale_creates_fail_and_stale_notices_count() {
     h.sweep(17 * MIN).await;
     let m = h.metrics().await;
     assert!(
-        m.contains("sandbox_broker_stale_notices{agent=\"assistant\"} 1"),
+        m.contains("hostside_stale_notices{agent=\"assistant\"} 1"),
         "{m}"
     );
     assert!(
-        m.contains("sandbox_broker_unacked_notices{agent=\"assistant\"} 1"),
+        m.contains("hostside_unacked_notices{agent=\"assistant\"} 1"),
         "{m}"
     );
     assert!(
-        m.contains("sandbox_broker_cpu_ms_month{agent=\"assistant\"} 1433"),
+        m.contains("hostside_cpu_ms_month{agent=\"assistant\"} 1433"),
         "{m}"
     );
     assert_eq!(h.sql::<i64>("SELECT stale_logged FROM notices"), 1);
 }
 
-/// Every `sandbox_broker_guest_ends_total` series, by its reason.
+/// Every `hostside_guest_ends_total` series, by its reason.
 fn ends(metrics: &str) -> std::collections::BTreeMap<String, i64> {
     metrics
         .lines()
-        .filter_map(|l| l.strip_prefix("sandbox_broker_guest_ends_total{reason=\""))
+        .filter_map(|l| l.strip_prefix("hostside_guest_ends_total{reason=\""))
         .map(|l| {
             let (reason, n) = l.split_once("\"} ").unwrap();
             (reason.to_string(), n.parse().unwrap())
@@ -781,7 +781,7 @@ async fn the_runners_health_is_read_by_the_sweep_never_by_a_scrape() {
     let h = start().await;
     let healths = |h: &H| h.reqs_to("GET", "/v1/health").len();
     let m = h.metrics().await;
-    assert_eq!(gauge(&m, "sandbox_broker_runner_up", "host1"), None, "nothing before a sweep");
+    assert_eq!(gauge(&m, "hostside_runner_up", "host1"), None, "nothing before a sweep");
     let a = h.create("assistant", json!({})).await;
     let b = h.create("assistant", json!({"persistent": true})).await;
     h.stop("assistant", &b).await;
@@ -798,18 +798,18 @@ async fn the_runners_health_is_read_by_the_sweep_never_by_a_scrape() {
     };
     let disks = 2 * (2048 << 20);
     for (family, want) in [
-        ("sandbox_broker_runner_up", 1),
-        ("sandbox_broker_runner_slots_free", slots - 1),
-        ("sandbox_broker_runner_guests_running", 1),
-        ("sandbox_broker_runner_state_free_bytes", state - disks),
-        ("sandbox_broker_runner_disks_bytes", disks),
-        ("sandbox_broker_runner_mem_available_bytes", 8 << 30),
-        ("sandbox_broker_runner_mem_budget_free_bytes", (3584 - 704) << 20),
+        ("hostside_runner_up", 1),
+        ("hostside_runner_slots_free", slots - 1),
+        ("hostside_runner_guests_running", 1),
+        ("hostside_runner_state_free_bytes", state - disks),
+        ("hostside_runner_disks_bytes", disks),
+        ("hostside_runner_mem_available_bytes", 8 << 30),
+        ("hostside_runner_mem_budget_free_bytes", (3584 - 704) << 20),
     ] {
         assert_eq!(gauge(&m, family, "host1"), Some(want), "{family}: {m}");
     }
     // The runner's name is the only label: nothing of a sandbox's.
-    let runner_lines: Vec<&str> = m.lines().filter(|l| l.starts_with("sandbox_broker_runner_")).collect();
+    let runner_lines: Vec<&str> = m.lines().filter(|l| l.starts_with("hostside_runner_")).collect();
     assert_eq!(runner_lines.len(), 7, "{runner_lines:?}");
     assert!(runner_lines.iter().all(|l| l.contains("{runner=\"host1\"} ")), "{runner_lines:?}");
     assert!(!m.contains(&a) && !m.contains(&b) && !m.contains(&h.tag()), "{m}");
@@ -819,20 +819,20 @@ async fn the_runners_health_is_read_by_the_sweep_never_by_a_scrape() {
     h.fake.lock().unwrap().fail_on = Some(("GET /v1/health".into(), 500, json!({"error": {"code": "internal"}})));
     h.sweep(0).await;
     let m = h.metrics().await;
-    assert_eq!(gauge(&m, "sandbox_broker_runner_up", "host1"), Some(0));
-    assert!(!m.contains("sandbox_broker_runner_slots_free") && !m.contains("sandbox_broker_runner_disks_bytes"), "{m}");
+    assert_eq!(gauge(&m, "hostside_runner_up", "host1"), Some(0));
+    assert!(!m.contains("hostside_runner_slots_free") && !m.contains("hostside_runner_disks_bytes"), "{m}");
     // Nor its list.
     h.fake.lock().unwrap().fail_on = Some(("GET /v1/vms ".into(), 500, json!({"error": {"code": "internal"}})));
     let before = healths(&h);
     h.sweep(0).await;
     assert_eq!(healths(&h), before, "a runner that did not answer its list is not asked its health: one timeout a sweep, not two");
     let m = h.metrics().await;
-    assert_eq!(gauge(&m, "sandbox_broker_runner_up", "host1"), Some(0));
-    assert_eq!(gauge(&m, "sandbox_broker_runner_guests_running", "host1"), None);
+    assert_eq!(gauge(&m, "hostside_runner_up", "host1"), Some(0));
+    assert_eq!(gauge(&m, "hostside_runner_guests_running", "host1"), None);
     h.sweep(0).await;
     let m = h.metrics().await;
-    assert_eq!(gauge(&m, "sandbox_broker_runner_up", "host1"), Some(1), "back");
-    assert_eq!(gauge(&m, "sandbox_broker_runner_guests_running", "host1"), Some(1));
+    assert_eq!(gauge(&m, "hostside_runner_up", "host1"), Some(1), "back");
+    assert_eq!(gauge(&m, "hostside_runner_guests_running", "host1"), Some(1));
 }
 
 #[tokio::test]
@@ -899,11 +899,11 @@ async fn every_sessions_end_is_counted_by_its_reason() {
 // Disk-pressure retention: no time expiry by default, LRU reclamation
 // instead (notes/workspace-retention.md).
 
-/// Every `sandbox_broker_sweep_actions_total` series, by its action.
+/// Every `hostside_sweep_actions_total` series, by its action.
 fn actions(metrics: &str) -> std::collections::BTreeMap<String, i64> {
     metrics
         .lines()
-        .filter_map(|l| l.strip_prefix("sandbox_broker_sweep_actions_total{action=\""))
+        .filter_map(|l| l.strip_prefix("hostside_sweep_actions_total{action=\""))
         .map(|l| {
             let (action, n) = l.split_once("\"} ").unwrap();
             (action.to_string(), n.parse().unwrap())
@@ -923,7 +923,7 @@ fn with_reclaim(s: String, keys: &str) -> String {
 fn used_ago(h: &H, name: &str, secs: i64) {
     let n = h.sql_exec(
         "UPDATE sandboxes SET last_used = ?1 WHERE name = ?2",
-        rusqlite::params![sandbox_broker::now() - secs, name],
+        rusqlite::params![hostsided::now() - secs, name],
     );
     assert_eq!(n, 1, "{name} in the table");
 }

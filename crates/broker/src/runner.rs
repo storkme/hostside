@@ -349,7 +349,7 @@ impl Runner {
     }
 
     /// `POST /v1/vms/{id}/open` with `Connection: upgrade`, `Upgrade:
-    /// sb-agent`: the 101, then the upgraded connection, which carries the
+    /// hostside-agent`: the 101, then the upgraded connection, which carries the
     /// agent's frames (`agent::Agent`).
     pub async fn open(&self, id: &str) -> Result<hyper::upgrade::Upgraded, RunnerError> {
         let mut req = Request::builder()
@@ -357,6 +357,7 @@ impl Runner {
             .uri(format!("/v1/vms/{id}/open"))
             .header("host", "runner")
             .header("connection", "upgrade")
+            // compat(HS-36): switch to "hostside-agent" when compat goes (a runner of the last release only knows the old name)
             .header("upgrade", "sb-agent");
         if let Some(id) = request_id() {
             req = req.header(REQUEST_ID_HEADER, id);

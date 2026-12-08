@@ -1,6 +1,6 @@
 //! `git-remote-cap`: pure-std Git remote helper for `cap::github/<owner>/<repo>`.
 //!
-//! Reads `SB_CAP_SOCK` (default `/run/sb/cap.sock`), validates the remote URL,
+//! Reads `HOSTSIDE_CAP_SOCK` (default `/run/hostside/cap.sock`), validates the remote URL,
 //! and speaks the Git remote-helper protocol (`capabilities`, `option`, `list`,
 //! `list for-push`, `fetch <oid> <name>`, `push <src>:<dst>`) over HTTP/1.1 on
 //! the capability Unix socket (`R-8`, `Q-29`, `R-19`).
@@ -55,7 +55,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 
-const DEFAULT_CAP_SOCK: &str = "/run/sb/cap.sock";
+const DEFAULT_CAP_SOCK: &str = "/run/hostside/cap.sock";
 const ZERO_OID_SHA1: &str = "0000000000000000000000000000000000000000";
 const ZERO_OID_SHA256: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 /// A push request body, and any response that is held in memory.
@@ -116,8 +116,11 @@ fn run() -> Result<(), String> {
         .or_else(|| args.get(1))
         .ok_or_else(|| "usage: git-remote-cap <remote> <url>".to_string())?;
     let remote = parse_github_url(raw_url)?;
-    let sock_path = env::var("SB_CAP_SOCK")
+    // compat(HS-36): `SB_CAP_SOCK` is the old name of `HOSTSIDE_CAP_SOCK`, read second and silently (a guest has nowhere to warn).
+    let sock_path = env::var("HOSTSIDE_CAP_SOCK")
         .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| env::var("SB_CAP_SOCK").ok())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| DEFAULT_CAP_SOCK.to_string());
 
@@ -2139,7 +2142,7 @@ mod tests {
     fn temp_dir(tag: &str) -> PathBuf {
         static N: AtomicUsize = AtomicUsize::new(0);
         let dir = env::temp_dir().join(format!(
-            "sb-git-remote-cap-{tag}-{}-{}",
+            "hostside-git-remote-cap-{tag}-{}-{}",
             std::process::id(),
             N.fetch_add(1, Ordering::Relaxed)
         ));

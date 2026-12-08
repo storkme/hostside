@@ -19,8 +19,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path};
 use std::sync::Arc;
 
-use sb_proto::frame;
-use sb_proto::proto::{code, ty, FilesGet, FilesPut, Format};
+use hostside_proto::frame;
+use hostside_proto::proto::{code, ty, FilesGet, FilesPut, Format};
 
 use crate::conn::{read_frame, Conn};
 use crate::state::{State, Work};
@@ -28,7 +28,7 @@ use crate::tarput::{self, Refusal};
 use crate::vsock::Stream;
 
 /// Where the workspace is mounted, and the agent's own directory on it.
-pub const WORK: &str = sb_proto::proto::WORK;
+pub const WORK: &str = hostside_proto::proto::WORK;
 pub const STAGE_DIR: &str = "/work/.sb/stage";
 /// The most tar the agent takes, whole: above the broker's own cap on an
 /// upload unpacked (512 MiB), so the broker's caps govern.
@@ -490,7 +490,7 @@ mod tests {
     fn what_an_upload_itself_caused_is_the_clients_and_a_fault_stays_one() {
         use std::io::Write;
         // A real unpack of a member whose name no filesystem holds (300 bytes in one component).
-        let dir = std::env::temp_dir().join(format!("sb-files-name-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("hostside-files-name-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut tar_bytes = Vec::new();
@@ -563,7 +563,7 @@ mod tests {
     fn a_fault_of_the_staging_tree_is_not_told_as_the_uploads() {
         // The staging root replaced by a regular file: ENOTDIR, an errno the upload's own faults
         // are told by, here of the agent's own tree, which no member's path caused.
-        let root = std::env::temp_dir().join(format!("sb-staging-file-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("hostside-staging-file-{}", std::process::id()));
         std::fs::write(&root, b"x").unwrap();
         let dst = std::fs::File::open("/").unwrap();
         let err = tarput::merge(&root, OwnedFd::from(dst)).unwrap_err();

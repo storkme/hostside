@@ -168,14 +168,14 @@ pub trait GuestHandle: Send + Sync {
     fn exit_now(&self) -> Waited;
     /// The proxy's policy swapped; `ok` awaited.
     fn set_policy<'a>(&'a self, policy: &'a Policy) -> BoxFut<'a, Result<(), String>>;
-    /// Aborts active guest tunnels on `sb-cap-front` (`TUNNEL_RST`).
+    /// Aborts active guest tunnels on `hostside-gateway-front` (`TUNNEL_RST`).
     fn revoke_cap_front(&self) -> BoxFut<'_, Result<(), String>>;
     fn counters(&self) -> BoxFut<'_, Result<Counters, String>>;
     /// The guest's cgroup `cpu.stat`, if the cgroup is still there.
     fn cpu_usec(&self) -> Option<u64>;
     /// Where the agent answers, and who must be listening there, for `open`.
     fn agent_endpoint(&self) -> Option<agent::Endpoint>;
-    /// Shuts down side processes (`sb-proxy` and `sb-cap-front`) and `cgroup.kill`s their cgroups
+    /// Shuts down side processes (`hostside-proxy` and `hostside-gateway-front`) and `cgroup.kill`s their cgroups
     /// without removing the guest's jail or cgroups (used when the guest process survived SIGKILL).
     fn shutdown_sides(&self) -> BoxFut<'_, Counters>;
     /// The proxy's last counters and shutdown; `cgroup.kill` to the guest's own cgroup;
@@ -299,7 +299,7 @@ impl RealLauncher {
             let proxy_empty = self.cg.kill_proxy(req.id).await;
             proxy_exited && proxy_empty
         };
-        // 3b. Optional capability front (`v.sock_1081`, `sb-cap-front`), skipped on empty-grants fast path (`G-15`).
+        // 3b. Optional capability front (`v.sock_1081`, `hostside-gateway-front`), skipped on empty-grants fast path (`G-15`).
         let cap_front = if req.cap_enabled {
             let (Some(cf_bin), Some(cf_sock), Some(cap_uid)) = (
                 cfg.cap_front.as_ref(),
@@ -456,7 +456,7 @@ impl RealLauncher {
         // Until the boot has its answer, this future is all that knows the process: a boot that
         // ends without one (a panic, a runtime that shuts down) kills it on its way out.
         let mut unanswered = KillUnlessAnswered(Some(pidfd.clone()));
-        let exit_rx = match crate::spawner::wait_in_thread(format!("sb-runner-wait-{pid}"), child) {
+        let exit_rx = match crate::spawner::wait_in_thread(format!("hostside-runner-wait-{pid}"), child) {
             Ok(rx) => rx,
             Err((e, ended)) => {
                 let sides_ended = shutdown_sides(proxy, cap_front).await;
@@ -609,7 +609,7 @@ impl RealGuest {
         !fin.cap_front_survived && !fin.proxy_survived && !fin.guest_survived
     }
 
-    /// Shuts down `sb-proxy` and `sb-cap-front` and `cgroup.kill`s their cgroups.
+    /// Shuts down `hostside-proxy` and `hostside-gateway-front` and `cgroup.kill`s their cgroups.
     /// Returns `(counters, proxy_survived, cap_front_survived)`.
     async fn shutdown_sides_inner(&self) -> (Counters, bool, bool) {
         let (counters, proxy_exited) = match self.proxy.lock().await.take() {
@@ -722,7 +722,7 @@ impl GuestHandle for RealGuest {
         Box::pin(async move {
             match self.cap_front.lock().await.as_mut() {
                 Some(cf) => cf.revoke().await.map_err(|e| e.to_string()),
-                None => Err("sb-cap-front is gone".into()),
+                None => Err("hostside-gateway-front is gone".into()),
             }
         })
     }
@@ -771,9 +771,9 @@ pub struct FakeBehaviours {
     pub ignore_halt: bool,
     /// SIGKILL does nothing either: an uninterruptible process; the slot must stay taken.
     pub ignore_kill: bool,
-    /// `sb-cap-front` survives SIGKILL at finish, quarantining the slot (`H-11`).
+    /// `hostside-gateway-front` survives SIGKILL at finish, quarantining the slot (`H-11`).
     pub cap_front_survives: bool,
-    /// `sb-proxy` survives SIGKILL at finish, quarantining the slot (`Q-1`).
+    /// `hostside-proxy` survives SIGKILL at finish, quarantining the slot (`Q-1`).
     pub proxy_survives: bool,
     /// The guest's own cgroup will not empty at finish: something its process left behind.
     pub guest_cgroup_survives: bool,

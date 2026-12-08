@@ -97,7 +97,7 @@ the files; <a href="recipes.html">recipes.md</a> shows the calls a client makes;
 <a href="quickstart.html">quickstart.md</a> has four setups as complete, small files.</em></p>
 <p><strong>Checking.</strong> Each program checks its own file, and each check needs a
 different user:</p>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th>run</th><th>as</th><th>a pass prints</th></tr></thead><tbody><tr><td><code>sandbox-broker --check-config</code></td><td>any user that can read the file</td><td><code>config OK: /etc/sandbox-broker/config.toml: N agent(s), N runner(s)</code>, then a line per runner, the control socket if any, the agents' sizes and the audit's days</td></tr><tr><td><code>sb-runner --check-config</code></td><td>root</td><td><code>sb-runner: /etc/sandbox-broker/runner.toml is valid</code>, then a line per thing it found (<code>listen.uid: sandbox-broker is uid …</code>, each file, the state filesystem's free bytes, any <code>warning:</code>)</td></tr><tr><td><code>sb-cap --check-config /etc/sb-cap/config.toml</code></td><td><code>sb-cap</code> (<code>sudo -u sb-cap …</code>)</td><td><code>ok: N capabilities, N upstreams, N host agents</code></td></tr></tbody></table></div>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>run</th><th>as</th><th>a pass prints</th></tr></thead><tbody><tr><td><code>hostsided --check-config</code></td><td>any user that can read the file</td><td><code>config OK: /etc/hostside/config.toml: N agent(s), N runner(s)</code>, then a line per runner, the control socket if any, the agents' sizes and the audit's days</td></tr><tr><td><code>hostside-runner --check-config</code></td><td>root</td><td><code>hostside-runner: /etc/hostside/runner.toml is valid</code>, then a line per thing it found (<code>listen.uid: hostside is uid …</code>, each file, the state filesystem's free bytes, any <code>warning:</code>)</td></tr><tr><td><code>hostside-gateway --check-config /etc/hostside-gateway/config.toml</code></td><td><code>hostside-gateway</code> (<code>sudo -u hostside-gateway …</code>)</td><td><code>ok: N capabilities, N upstreams, N host agents</code></td></tr></tbody></table></div>
 <h2 id="1-one-agent-that-only-runs-commands">1. One agent that only runs commands</h2>
 <p>A client gets sandboxes with no network (<code>deny-all</code>, built in) and no capability. The runner and the units are deploy/'s as they are; no gateway is needed.</p>
 <p><code>config.toml</code>:</p>
@@ -106,12 +106,12 @@ different user:</p>
 
 <span class="hl-section">[agents.assistant]</span>
 <span class="hl-key">budget</span> <span class="hl-punct">=</span> <span class="hl-string">"assistant"</span>
-<span class="hl-key">listen</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">path</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/sandbox-broker/assistant/api.sock"</span><span class="hl-punct">,</span> <span class="hl-key">uid</span> <span class="hl-punct">=</span> <span class="hl-string">"assistant-watch"</span> <span class="hl-punct">}</span>
+<span class="hl-key">listen</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">path</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/hostside/assistant/api.sock"</span><span class="hl-punct">,</span> <span class="hl-key">uid</span> <span class="hl-punct">=</span> <span class="hl-string">"assistant-watch"</span> <span class="hl-punct">}</span>
 <span class="hl-key">timeout_max_ms</span> <span class="hl-punct">=</span> <span class="hl-number">2700000</span>
 <span class="hl-key">disk_mib_default</span> <span class="hl-punct">=</span> <span class="hl-number">2048</span>
 </code></pre>
-<p><code>/etc/tmpfiles.d/sandbox-broker-clients.conf</code> (the operator's; docs/install.md):</p>
-<pre tabindex="0"><code>d /run/sandbox-broker/assistant  2750 sandbox-broker assistant-watch -
+<p><code>/etc/tmpfiles.d/hostside-clients.conf</code> (the operator's; docs/install.md):</p>
+<pre tabindex="0"><code>d /run/hostside/assistant  2750 hostside assistant-watch -
 </code></pre>
 <p><strong>Check it:</strong> the broker's and the runner's checks.</p>
 <h2 id="2-dependency-installs">2. Dependency installs</h2>
@@ -130,16 +130,16 @@ different user:</p>
 <span class="hl-key">disk_mib_max</span> <span class="hl-punct">=</span> <span class="hl-number">24576</span>               <span class="hl-comment"># the default is 16384</span>
 <span class="hl-key">disks_max_bytes</span> <span class="hl-punct">=</span> <span class="hl-number">113816633344</span>     <span class="hl-comment"># (4 x 24576 + 10240) MiB</span>
 </code></pre>
-<p><code>sb-runner.service</code>: <code>MemoryMax=</code> must hold <code>mem_budget_mib</code> plus the runner's own; deploy/ leaves the runner 512 MiB, which makes 9152 MiB here (<code>MemoryMax=9G</code> is 9216).</p>
+<p><code>hostside-runner.service</code>: <code>MemoryMax=</code> must hold <code>mem_budget_mib</code> plus the runner's own; deploy/ leaves the runner 512 MiB, which makes 9152 MiB here (<code>MemoryMax=9G</code> is 9216).</p>
 <p><strong>Check it:</strong> the broker's and the runner's checks; the runner's says <code>warning:</code> when the state filesystem is smaller than <code>disks_max_bytes</code> and <code>state_reserve_bytes</code> together. <strong>Runnable:</strong> recipe 6 (<code>scripts/recipes/06_rust_build_in_a_window.py</code>).</p>
 <h2 id="3-push-a-branch-to-one-repository-and-open-a-pull-request">3. Push a branch to one repository and open a pull request</h2>
 <p>A sandbox clones one repository, pushes branches under <code>bot/</code> and opens pull requests from them, with no credential in the guest.</p>
-<p><code>sb-cap.toml</code>:</p>
+<p><code>hostside-gateway.toml</code>:</p>
 <pre tabindex="0"><code class="language-toml"><span class="hl-section">[upstreams.github]</span>
 <span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"github_app"</span>
 <span class="hl-key">app_id</span> <span class="hl-punct">=</span> <span class="hl-number">123456</span>
 <span class="hl-key">installations</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">"example-org"</span> <span class="hl-punct">=</span> <span class="hl-number">98765432</span> <span class="hl-punct">}</span>
-<span class="hl-key">private_key_file</span> <span class="hl-punct">=</span> <span class="hl-string">"/etc/sb-cap/keys/github-app.pem"</span>
+<span class="hl-key">private_key_file</span> <span class="hl-punct">=</span> <span class="hl-string">"/etc/hostside-gateway/keys/github-app.pem"</span>
 
 <span class="hl-section">[capabilities."git.fetch"]</span>
 <span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"git_fetch"</span>
@@ -166,10 +166,10 @@ different user:</p>
 <span class="hl-key">github_pull_head_prefix</span> <span class="hl-punct">=</span> <span class="hl-string">"bot/"</span>
 <span class="hl-key">github_pull_head_key</span> <span class="hl-punct">=</span> <span class="hl-string">"head"</span>
 </code></pre>
-<p>The App's key goes in <code>/etc/sb-cap/keys/github-app.pem</code>, owned by <code>sb-cap</code>, mode 0400, in a directory of its own at 0700. deploy/sb-cap.toml also has the reads and writes of one's own pull requests (<code>github.pr.read</code>, <code>github.pr.comment</code>, <code>github.pr.close</code>, …), granted the same way.</p>
+<p>The App's key goes in <code>/etc/hostside-gateway/keys/github-app.pem</code>, owned by <code>hostside-gateway</code>, mode 0400, in a directory of its own at 0700. deploy/hostside-gateway.toml also has the reads and writes of one's own pull requests (<code>github.pr.read</code>, <code>github.pr.comment</code>, <code>github.pr.close</code>, …), granted the same way.</p>
 <p>Each capability above leaves <code>ceiling</code> out: every key of it takes its kind's default (docs/cap.md, <em>Each kind's default ceiling</em>).</p>
 <p><code>runner.toml</code>, the key that turns capabilities on:</p>
-<pre tabindex="0"><code class="language-toml"><span class="hl-key">cap_service_uid</span> <span class="hl-punct">=</span> <span class="hl-string">"sb-cap"</span>
+<pre tabindex="0"><code class="language-toml"><span class="hl-key">cap_service_uid</span> <span class="hl-punct">=</span> <span class="hl-string">"hostside-gateway"</span>
 </code></pre>
 <p>With <code>cap_service_uid</code> set, the other four keys (<code>cap_front</code>, <code>cap_uid_base</code>, <code>cap_front_sock</code>, <code>cap_register_sock</code>) take their defaults (docs/runner.md, <em>Config</em>).</p>
 <p><code>config.toml</code>, for the agent:</p>
@@ -193,11 +193,11 @@ different user:</p>
 <p><strong>Check it:</strong> all three checks. <strong>Runnable:</strong> recipe 1 (publish a branch) and recipe 5 (narrow while working, wider to publish).</p>
 <h2 id="4-a-model-cli-in-the-sandbox-its-key-on-the-host">4. A model CLI in the sandbox, its key on the host</h2>
 <p>A coding CLI runs in a <code>deny-all</code> guest; its model calls go through the gateway, which adds the key.</p>
-<p><code>sb-cap.toml</code>:</p>
+<p><code>hostside-gateway.toml</code>:</p>
 <pre tabindex="0"><code class="language-toml"><span class="hl-section">[upstreams.model]</span>
 <span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"http"</span>
 <span class="hl-key">base</span> <span class="hl-punct">=</span> <span class="hl-string">"https://api.anthropic.com"</span>
-<span class="hl-key">auth</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"header_file"</span><span class="hl-punct">,</span> <span class="hl-key">header</span> <span class="hl-punct">=</span> <span class="hl-string">"x-api-key"</span><span class="hl-punct">,</span> <span class="hl-key">file</span> <span class="hl-punct">=</span> <span class="hl-string">"/etc/sb-cap/keys/anthropic.key"</span> <span class="hl-punct">}</span>
+<span class="hl-key">auth</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"header_file"</span><span class="hl-punct">,</span> <span class="hl-key">header</span> <span class="hl-punct">=</span> <span class="hl-string">"x-api-key"</span><span class="hl-punct">,</span> <span class="hl-key">file</span> <span class="hl-punct">=</span> <span class="hl-string">"/etc/hostside-gateway/keys/anthropic.key"</span> <span class="hl-punct">}</span>
 <span class="hl-key">timeout_secs</span> <span class="hl-punct">=</span> <span class="hl-number">120</span>
 
 <span class="hl-section">[capabilities."model.messages"]</span>
@@ -209,9 +209,9 @@ different user:</p>
 <span class="hl-key">allow_query_keys</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"beta"</span><span class="hl-punct">]</span>
 <span class="hl-key">ceiling</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">per_day</span> <span class="hl-punct">=</span> <span class="hl-number">2000</span><span class="hl-punct">,</span> <span class="hl-key">per_minute</span> <span class="hl-punct">=</span> <span class="hl-number">30</span><span class="hl-punct">,</span> <span class="hl-key">concurrent</span> <span class="hl-punct">=</span> <span class="hl-number">4</span><span class="hl-punct">,</span> <span class="hl-key">body_max_bytes</span> <span class="hl-punct">=</span> <span class="hl-number">4194304</span><span class="hl-punct">,</span> <span class="hl-key">response_max_bytes</span> <span class="hl-punct">=</span> <span class="hl-number">16777216</span> <span class="hl-punct">}</span>
 </code></pre>
-<p>deploy/sb-cap.toml also has <code>model.count_tokens</code>, and says what the operator takes on: anything in a sandbox holding the grant can spend the key, and the prompts leave for the provider whatever the profile. The key file is an API key (not a subscription login), owned by <code>sb-cap</code>, mode 0400.</p>
-<p>The CLI reaches the guest as a bundle: a read-only ext4 image holding the CLI's binary, mounted at <code>/opt/bundle</code>. Its build lives in <code>scripts/kvm_proof.sh</code> today (<code>mke2fs -d</code> over a directory with the binary, then owned by root, mode 0444); nothing else in the repository makes one. <code>runner.toml</code> names it, on <code>state_dir</code>'s filesystem: <code>bundles = { claude-bundle = "/var/lib/sb-runner/images/claude-bundle.ext4" }</code>.</p>
-<p><code>config.toml</code> (with the runner's <code>cap_service_uid = "sb-cap"</code> from setup 3):</p>
+<p>deploy/hostside-gateway.toml also has <code>model.count_tokens</code>, and says what the operator takes on: anything in a sandbox holding the grant can spend the key, and the prompts leave for the provider whatever the profile. The key file is an API key (not a subscription login), owned by <code>hostside-gateway</code>, mode 0400.</p>
+<p>The CLI reaches the guest as a bundle: a read-only ext4 image holding the CLI's binary, mounted at <code>/opt/bundle</code>. Its build lives in <code>scripts/kvm_proof.sh</code> today (<code>mke2fs -d</code> over a directory with the binary, then owned by root, mode 0444); nothing else in the repository makes one. <code>runner.toml</code> names it, on <code>state_dir</code>'s filesystem: <code>bundles = { claude-bundle = "/var/lib/hostside-runner/images/claude-bundle.ext4" }</code>.</p>
+<p><code>config.toml</code> (with the runner's <code>cap_service_uid = "hostside-gateway"</code> from setup 3):</p>
 <pre tabindex="0"><code class="language-toml"><span class="hl-section">[agents.chatbot-a]</span>
 <span class="hl-comment"># ...</span>
 <span class="hl-key">mem_mib_default</span> <span class="hl-punct">=</span> <span class="hl-number">1024</span>
@@ -220,15 +220,15 @@ different user:</p>
 
 <span class="hl-section">[agents.chatbot-a.grants."model.messages"]</span>
 </code></pre>
-<p>Grant <code>model.count_tokens</code> the same way if the menu has it. The grants have no scope: an <code>http</code> upstream's calls name no repository. Per command, the client starts <code>sb-cap-relay --port 18787</code> in the guest (the CLI speaks to a URL, not to <code>$SB_CAP_SOCK</code>) and runs the CLI with <code>ANTHROPIC_BASE_URL=http://127.0.0.1:18787/call/model.messages</code> and a dummy <code>ANTHROPIC_API_KEY</code>.</p>
+<p>Grant <code>model.count_tokens</code> the same way if the menu has it. The grants have no scope: an <code>http</code> upstream's calls name no repository. Per command, the client starts <code>hostside-gateway-relay --port 18787</code> in the guest (the CLI speaks to a URL, not to <code>$HOSTSIDE_CAP_SOCK</code>) and runs the CLI with <code>ANTHROPIC_BASE_URL=http://127.0.0.1:18787/call/model.messages</code> and a dummy <code>ANTHROPIC_API_KEY</code>.</p>
 <p><strong>Check it:</strong> all three checks; the runner's reports the bundle's file. <strong>Runnable:</strong> recipe 4.</p>
 <h2 id="5-an-mcp-server-or-a-home-made-tool-as-a-capability">5. An MCP server, or a home-made tool, as a capability</h2>
 <p>A hosted MCP service is reached with a token only the gateway holds; a tool of the host's own is offered to sandboxes on a Unix socket.</p>
-<p><code>sb-cap.toml</code>:</p>
+<p><code>hostside-gateway.toml</code>:</p>
 <pre tabindex="0"><code class="language-toml"><span class="hl-section">[upstreams.mcp]</span>
 <span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"http"</span>
 <span class="hl-key">base</span> <span class="hl-punct">=</span> <span class="hl-string">"https://mcp.example.com"</span>
-<span class="hl-key">auth</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"bearer_file"</span><span class="hl-punct">,</span> <span class="hl-key">file</span> <span class="hl-punct">=</span> <span class="hl-string">"/etc/sb-cap/keys/mcp.token"</span> <span class="hl-punct">}</span>
+<span class="hl-key">auth</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"bearer_file"</span><span class="hl-punct">,</span> <span class="hl-key">file</span> <span class="hl-punct">=</span> <span class="hl-string">"/etc/hostside-gateway/keys/mcp.token"</span> <span class="hl-punct">}</span>
 <span class="hl-key">timeout_secs</span> <span class="hl-punct">=</span> <span class="hl-number">120</span>
 
 <span class="hl-section">[capabilities."jira.mcp"]</span>
@@ -252,15 +252,15 @@ different user:</p>
 <span class="hl-key">ceiling</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">per_day</span> <span class="hl-punct">=</span> <span class="hl-number">10000</span><span class="hl-punct">,</span> <span class="hl-key">per_minute</span> <span class="hl-punct">=</span> <span class="hl-number">600</span><span class="hl-punct">,</span> <span class="hl-key">concurrent</span> <span class="hl-punct">=</span> <span class="hl-number">4</span><span class="hl-punct">,</span> <span class="hl-key">body_max_bytes</span> <span class="hl-punct">=</span> <span class="hl-number">4194304</span><span class="hl-punct">,</span> <span class="hl-key">response_max_bytes</span> <span class="hl-punct">=</span> <span class="hl-number">8388608</span> <span class="hl-punct">}</span>
 
 <span class="hl-section">[host_callers.chatbot-a]</span>
-<span class="hl-key">listen</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">path</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/sb-cap/agents/chatbot-a/api.sock"</span><span class="hl-punct">,</span> <span class="hl-key">uid</span> <span class="hl-punct">=</span> <span class="hl-string">"chatbot"</span> <span class="hl-punct">}</span>
+<span class="hl-key">listen</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">path</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/hostside-gateway/agents/chatbot-a/api.sock"</span><span class="hl-punct">,</span> <span class="hl-key">uid</span> <span class="hl-punct">=</span> <span class="hl-string">"chatbot"</span> <span class="hl-punct">}</span>
 <span class="hl-section">[host_callers.chatbot-a.grants."jira.mcp"]</span>
 </code></pre>
-<p>An MCP server over streamable HTTP needs <code>mcp-session-id</code> and <code>mcp-protocol-version</code> in <code>allow_headers</code>, and <code>DELETE</code> to end a session. A host caller's grants live here, in sb-cap.toml's <code>[host_callers.&lt;name&gt;]</code>, with a socket of its own; a guest's live in config.toml. The tool's socket admits the gateway's uid; for a <code>backend</code> the grant's <code>scope</code> is handed to the tool as it is.</p>
-<p><code>/etc/tmpfiles.d/sb-cap-callers.conf</code> (the operator's; docs/install.md), for the host caller:</p>
-<pre tabindex="0"><code>d /run/sb-cap/agents            0755 root   root    -
-d /run/sb-cap/agents/chatbot-a  2750 sb-cap chatbot -
+<p>An MCP server over streamable HTTP needs <code>mcp-session-id</code> and <code>mcp-protocol-version</code> in <code>allow_headers</code>, and <code>DELETE</code> to end a session. A host caller's grants live here, in hostside-gateway.toml's <code>[host_callers.&lt;name&gt;]</code>, with a socket of its own; a guest's live in config.toml. The tool's socket admits the gateway's uid; for a <code>backend</code> the grant's <code>scope</code> is handed to the tool as it is.</p>
+<p><code>/etc/tmpfiles.d/hostside-gateway-callers.conf</code> (the operator's; docs/install.md), for the host caller:</p>
+<pre tabindex="0"><code>d /run/hostside-gateway/agents            0755 root   root    -
+d /run/hostside-gateway/agents/chatbot-a  2750 hostside-gateway chatbot -
 </code></pre>
-<p>To give the tool to the agent's sandboxes, add <code>[agents.chatbot-a.grants."tools.mcp"]</code> to config.toml (with the runner's <code>cap_service_uid = "sb-cap"</code> from setup 3).</p>
+<p>To give the tool to the agent's sandboxes, add <code>[agents.chatbot-a.grants."tools.mcp"]</code> to config.toml (with the runner's <code>cap_service_uid = "hostside-gateway"</code> from setup 3).</p>
 <p><strong>Check it:</strong> the gateway's check (it judges the host caller's grants against the menu), and the broker's. <strong>Runnable:</strong> recipe 2 (a host agent and a hosted MCP service) and recipe 3 (an agent's own tools in its sandboxes).</p>
 <h2 id="6-a-second-agent-with-different-limits">6. A second agent with different limits</h2>
 <p>Another client, or another role of one client, with sizes, lifetimes and caps of its own.</p>
@@ -271,7 +271,7 @@ d /run/sb-cap/agents/chatbot-a  2750 sb-cap chatbot -
 
 <span class="hl-section">[agents.chatbot-a]</span>
 <span class="hl-key">budget</span> <span class="hl-punct">=</span> <span class="hl-string">"shared"</span>
-<span class="hl-key">listen</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">path</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/sandbox-broker/chatbot-a/api.sock"</span><span class="hl-punct">,</span> <span class="hl-key">uid</span> <span class="hl-punct">=</span> <span class="hl-string">"chatbot"</span> <span class="hl-punct">}</span>
+<span class="hl-key">listen</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">path</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/hostside/chatbot-a/api.sock"</span><span class="hl-punct">,</span> <span class="hl-key">uid</span> <span class="hl-punct">=</span> <span class="hl-string">"chatbot"</span> <span class="hl-punct">}</span>
 <span class="hl-key">widen</span> <span class="hl-punct">=</span> <span class="hl-string">"own-profiles"</span>
 <span class="hl-key">persistent_allowed</span> <span class="hl-punct">=</span> <span class="hl-keyword">true</span>
 <span class="hl-key">max_persistent</span> <span class="hl-punct">=</span> <span class="hl-number">3</span>
@@ -279,22 +279,22 @@ d /run/sb-cap/agents/chatbot-a  2750 sb-cap chatbot -
 <span class="hl-key">disk_mib_max</span> <span class="hl-punct">=</span> <span class="hl-number">8192</span>
 </code></pre>
 <p>Caps live on the group, shared by every agent that names it; sizes, lifetimes and profiles are each agent's own. Two agents may share a uid (deploy/'s <code>chatbot-a</code> and <code>chatbot-b</code>): the broker tells them apart by the socket. The runner's <code>mem_mib_max</code> and <code>disk_mib_max</code> must cover the new maxima (config-map.md).</p>
-<p><code>/etc/tmpfiles.d/sandbox-broker-clients.conf</code>:</p>
-<pre tabindex="0"><code>d /run/sandbox-broker/chatbot-a  2750 sandbox-broker chatbot -
+<p><code>/etc/tmpfiles.d/hostside-clients.conf</code>:</p>
+<pre tabindex="0"><code>d /run/hostside/chatbot-a  2750 hostside chatbot -
 </code></pre>
 <p><strong>Check it:</strong> the broker's check lists each agent's long calls, memory, disk, workspaces and runner.</p>
 <h2 id="7-the-operators-control-socket">7. The operator's control socket</h2>
 <p>The operator lists every sandbox, revokes one's grants, stops one and holds it stopped, or releases it, over a socket no agent can reach.</p>
 <p><code>config.toml</code>:</p>
 <pre tabindex="0"><code class="language-toml"><span class="hl-section">[control]</span>
-<span class="hl-key">listen</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">path</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/sandbox-broker/control/api.sock"</span><span class="hl-punct">,</span> <span class="hl-key">uid</span> <span class="hl-punct">=</span> <span class="hl-string">"root"</span> <span class="hl-punct">}</span>
+<span class="hl-key">listen</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">path</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/hostside/control/api.sock"</span><span class="hl-punct">,</span> <span class="hl-key">uid</span> <span class="hl-punct">=</span> <span class="hl-string">"root"</span> <span class="hl-punct">}</span>
 <span class="hl-key">stop_holds</span> <span class="hl-punct">=</span> <span class="hl-keyword">true</span>
 </code></pre>
-<p><code>/etc/tmpfiles.d/sandbox-broker-clients.conf</code> (the line deploy/sandbox-broker.tmpfiles.conf shows, commented out):</p>
-<pre tabindex="0"><code>d /run/sandbox-broker/control 0750 sandbox-broker root -
+<p><code>/etc/tmpfiles.d/hostside-clients.conf</code> (the line deploy/hostside.tmpfiles.conf shows, commented out):</p>
+<pre tabindex="0"><code>d /run/hostside/control 0750 hostside root -
 </code></pre>
-<p>The uid is the operator's or a warden account's, never an agent's (the broker refuses an agent's uid unless <code>share_agent_uid = true</code> is in <code>[control]</code>, for a machine where every listener runs as one uid), and the path is no agent's. With <code>stop_holds</code> (the default; <code>false</code> turns it off), a stop of a kept sandbox holds it: the agent's resume and delete are refused with <code>broker_held</code> until <code>sandbox-broker control release &lt;sandbox&gt;</code>, and the sweep does not delete it. <code>sandbox-broker control ls|revoke &lt;sandbox&gt;|stop &lt;sandbox&gt;|release &lt;sandbox&gt;</code>, run as that uid, finds the socket in the config (or <code>--socket PATH</code>).</p>
-<p><strong>Check it:</strong> the broker's check prints a <code>control: /run/sandbox-broker/control/api.sock</code> line.</p>
+<p>The uid is the operator's or a warden account's, never an agent's (the broker refuses an agent's uid unless <code>share_agent_uid = true</code> is in <code>[control]</code>, for a machine where every listener runs as one uid), and the path is no agent's. With <code>stop_holds</code> (the default; <code>false</code> turns it off), a stop of a kept sandbox holds it: the agent's resume and delete are refused with <code>broker_held</code> until <code>hostsided control release &lt;sandbox&gt;</code>, and the sweep does not delete it. <code>hostsided control ls|revoke &lt;sandbox&gt;|stop &lt;sandbox&gt;|release &lt;sandbox&gt;</code>, run as that uid, finds the socket in the config (or <code>--socket PATH</code>).</p>
+<p><strong>Check it:</strong> the broker's check prints a <code>control: /run/hostside/control/api.sock</code> line.</p>
       <nav class="pager" aria-label="Adjacent pages">
         <a class="prev" href="./recipes.html"><span>Previous</span><strong>← Recipes</strong></a>
         <a class="next" href="./config-map.html"><span>Next</span><strong>Config map →</strong></a>

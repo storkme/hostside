@@ -1,13 +1,13 @@
-db_path = "/var/lib/sandbox-broker/broker.db"
+db_path = "/var/lib/hostside/broker.db"
 
 [runners.main]
-socket = "/run/sb-runner/api.sock"
+socket = "/run/hostside-runner/api.sock"
 
 [budgets.default]
 
 [agents.assistant]
 budget = "default"
-listen = { path = "/run/sandbox-broker/assistant/api.sock", uid = "assistant" }
+listen = { path = "/run/hostside/assistant/api.sock", uid = "assistant" }
 widen = "own-profiles"
 profiles.deps-npm = { allow = ["registry.npmjs.org"] }
 bundle = "claude-bundle"

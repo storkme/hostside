@@ -25,7 +25,7 @@ fn logs() -> &'static Logs {
         let w = l.clone();
         let _ = tracing_subscriber::fmt()
             .with_ansi(false)
-            .with_env_filter(tracing_subscriber::EnvFilter::new("sandbox_broker=debug,info"))
+            .with_env_filter(tracing_subscriber::EnvFilter::new("hostsided=debug,info"))
             .with_writer(move || w.clone())
             .try_init();
         l
@@ -499,7 +499,7 @@ async fn control_revoke_cuts_both_and_resume_never_widens() {
     assert!(grants_of(&h, &fail_sb).is_empty());
     let m = h.metrics().await;
     assert!(
-        m.contains("sandbox_broker_control_actions_total{action=\"revoke_stop\"} 1"),
+        m.contains("hostside_control_actions_total{action=\"revoke_stop\"} 1"),
         "{m}"
     );
     let res = h
@@ -657,7 +657,7 @@ async fn taint_accounting_for_egress_and_non_egress_grants() {
     h.sweep(0).await;
     let m = h.metrics().await;
     assert_eq!(
-        metric(&m, "sandbox_broker_tainted_open{agent=\"assistant\"}"),
+        metric(&m, "hostside_tainted_open{agent=\"assistant\"}"),
         Some(1),
         "{m}"
     );
@@ -670,7 +670,7 @@ async fn taint_accounting_for_egress_and_non_egress_grants() {
     h.sweep(0).await;
     let m = h.metrics().await;
     assert_eq!(
-        metric(&m, "sandbox_broker_tainted_open{agent=\"assistant\"}"),
+        metric(&m, "hostside_tainted_open{agent=\"assistant\"}"),
         Some(0),
         "{m}"
     );
@@ -687,7 +687,7 @@ async fn taint_accounting_for_egress_and_non_egress_grants() {
     );
     h.sweep(0).await;
     assert_eq!(
-        metric(&h.metrics().await, "sandbox_broker_tainted_open{agent=\"chatbot-a\"}"),
+        metric(&h.metrics().await, "hostside_tainted_open{agent=\"chatbot-a\"}"),
         Some(0)
     );
     assert_eq!(
@@ -703,7 +703,7 @@ async fn taint_accounting_for_egress_and_non_egress_grants() {
     );
     h.sweep(0).await;
     assert_eq!(
-        metric(&h.metrics().await, "sandbox_broker_tainted_open{agent=\"chatbot-a\"}"),
+        metric(&h.metrics().await, "hostside_tainted_open{agent=\"chatbot-a\"}"),
         Some(1)
     );
 }
@@ -726,12 +726,12 @@ async fn private_audit_and_metrics_record_caps_and_shared_logs_leak_zero_cap_nam
     // Pre-registered cap refusal series for agents with caps.
     let m0 = h.metrics().await;
     assert_eq!(
-        metric(&m0, "sandbox_broker_cap_refusals_total{agent=\"assistant\",word=\"scope\"}"),
+        metric(&m0, "hostside_cap_refusals_total{agent=\"assistant\",word=\"scope\"}"),
         Some(0),
         "{m0}"
     );
     assert_eq!(
-        metric(&m0, "sandbox_broker_cap_refusals_total{agent=\"chatbot-b\",word=\"scope\"}"),
+        metric(&m0, "hostside_cap_refusals_total{agent=\"chatbot-b\",word=\"scope\"}"),
         None,
         "agent without caps does not pre-register cap_refusals"
     );
@@ -781,12 +781,12 @@ async fn private_audit_and_metrics_record_caps_and_shared_logs_leak_zero_cap_nam
     // Verify metrics incremented from sanitized caps only.
     let m1 = h.metrics().await;
     assert_eq!(
-        metric(&m1, "sandbox_broker_cap_refusals_total{agent=\"assistant\",word=\"scope\"}"),
+        metric(&m1, "hostside_cap_refusals_total{agent=\"assistant\",word=\"scope\"}"),
         Some(2),
         "{m1}"
     );
     assert_eq!(
-        metric(&m1, "sandbox_broker_cap_refusals_total{agent=\"assistant\",word=\"not_granted\"}"),
+        metric(&m1, "hostside_cap_refusals_total{agent=\"assistant\",word=\"not_granted\"}"),
         Some(1),
         "{m1}"
     );
@@ -885,7 +885,7 @@ async fn revoke_cuts_runner_grants_even_after_config_drops_caps() {
         no_caps_cfg.trim_end_matches('\n'),
         h.dir.to_str().unwrap()
     );
-    let _restarted = sandbox_broker::start(sandbox_broker::config::Config::parse(&no_caps_cfg).unwrap())
+    let _restarted = hostsided::start(hostsided::config::Config::parse(&no_caps_cfg).unwrap())
         .await
         .unwrap();
 
@@ -934,7 +934,7 @@ async fn revoke_cuts_runner_grants_even_after_config_drops_caps() {
         .trim_end_matches('\n'),
         h2.dir.to_str().unwrap()
     );
-    let _restarted2 = sandbox_broker::start(sandbox_broker::config::Config::parse(&with_caps_cfg).unwrap())
+    let _restarted2 = hostsided::start(hostsided::config::Config::parse(&with_caps_cfg).unwrap())
         .await
         .unwrap();
 

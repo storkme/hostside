@@ -15,8 +15,8 @@
 #   names   optional: a word from a private list, as a whole word,
 #           case-insensitive. A maintainer may keep words they do not want
 #           committed (hostnames, people, project names) in a file outside the
-#           repository, named by SB_SCRUB_NAMES (default
-#           ~/.config/sandbox-broker/scrub-names.txt). Without the file the
+#           repository, named by HOSTSIDE_SCRUB_NAMES (default
+#           ~/.config/hostside/scrub-names.txt, or the old ~/.config/sandbox-broker/scrub-names.txt until the next release). Without the file the
 #           check does not run and the run says so; with a path that does not
 #           read, the run fails.
 #   keys    a value with a key's or token's shape (`sbk_…`, `ghp_…`, `AKIA…`,
@@ -98,10 +98,18 @@ tmp=$(mktemp)
 tmp2=$(mktemp)
 trap 'rm -f "$tmp" "$tmp2"' EXIT
 
-names_file=${SB_SCRUB_NAMES:-$HOME/.config/sandbox-broker/scrub-names.txt}
+# compat(HS-36): SB_SCRUB_NAMES and ~/.config/sandbox-broker/ are the old names of both, read second.
+if [ -z "${HOSTSIDE_SCRUB_NAMES:-}" ] && [ -n "${SB_SCRUB_NAMES:-}" ]; then
+  echo "scrub: warning: SB_SCRUB_NAMES is now HOSTSIDE_SCRUB_NAMES (the old name works until the next release)" >&2
+  HOSTSIDE_SCRUB_NAMES=$SB_SCRUB_NAMES
+fi
+names_file=${HOSTSIDE_SCRUB_NAMES:-$HOME/.config/hostside/scrub-names.txt}
+if [ -z "${HOSTSIDE_SCRUB_NAMES:-}" ] && [ ! -r "$names_file" ] && [ -r "$HOME/.config/sandbox-broker/scrub-names.txt" ]; then
+  names_file=$HOME/.config/sandbox-broker/scrub-names.txt
+fi
 names_ok=skip                       # skip: no file, the check does not run
-if [ -n "${SB_SCRUB_NAMES:-}" ] && [ ! -r "$names_file" ]; then
-  echo "scrub: SB_SCRUB_NAMES names a file that does not read: $names_file" >&2
+if [ -n "${HOSTSIDE_SCRUB_NAMES:-}" ] && [ ! -r "$names_file" ]; then
+  echo "scrub: HOSTSIDE_SCRUB_NAMES names a file that does not read: $names_file" >&2
   exit 2
 elif [ -r "$names_file" ]; then
   # Strip # comments and blank lines so scrub-names.txt follows the same

@@ -35,7 +35,7 @@ pub const STDERR: u8 = 2;
 pub const HEADER: usize = 5;
 /// The most bytes of one record: a reader of a pipe takes at most a data
 /// frame's worth at a time, so a record is never more than one frame.
-pub const RECORD_MAX: usize = sb_proto::frame::DATA_MAX;
+pub const RECORD_MAX: usize = hostside_proto::frame::DATA_MAX;
 /// The most output a detached command's log holds, stdout and stderr
 /// together (`LOG_MAX`; the broker's `stream_byte_cap`). At it the command
 /// is killed and its exit says `capped`.
@@ -382,7 +382,7 @@ mod tests {
         use std::os::unix::io::FromRawFd;
         use std::sync::atomic::{AtomicUsize, Ordering};
         static N: AtomicUsize = AtomicUsize::new(0);
-        let name = format!("/tmp/sb-agent-cmdlog-{}-{}\0", std::process::id(), N.fetch_add(1, Ordering::SeqCst));
+        let name = format!("/tmp/hostside-agent-cmdlog-{}-{}\0", std::process::id(), N.fetch_add(1, Ordering::SeqCst));
         let fd = unsafe { libc::open(name.as_ptr() as *const _, libc::O_RDWR | libc::O_CREAT | libc::O_EXCL, 0o600) };
         assert!(fd >= 0);
         unsafe {

@@ -62,7 +62,7 @@ The goals that shape this note, as the owner's brief gave them:
 - **Who first.** Not settled; consider the IRC bot as well as the assistant.
 - **The pace.** Exploratory: no rush to build.
 
-The session then proposed a shape: extend sandbox-broker as the gateway and
+The session then proposed a shape: extend hostside as the gateway and
 leave the web-fetch broker out; a runner as its own small spec; caps without
 a quota; the runner's threat model; the bot's `run_python` as a first
 caller. The owner has not said yes to it. This note assumes it
@@ -124,7 +124,7 @@ the secret-shape check, the ledger, notices, and the sweep's rule.
 ## 4. Three parts that do not exist, and who does what
 
 ```
-The assistant, the bot ──► sandbox-broker `/v1` (unchanged for its callers)
+The assistant, the bot ──► hostside `/v1` (unchanged for its callers)
                      │  a Unix socket on the host; a network listener and a bearer token to the desktop (Q-14)
                      ▼
           the runner (new; one on each host; the one thing that opens /dev/kvm)
@@ -353,10 +353,10 @@ open). Open: Q-18 and Q-24.
 
 - **Q-17 The runner and the keys.** — answered in part: the runner, see
   [ADR-0005](../decisions/0005-the-first-runner-on-the-brokers-host.md). The gateway
-  was never decided by the owner: sandbox-broker is the gateway only as built
+  was never decided by the owner: hostside is the gateway only as built
   (SPEC.md), and that half is open. Is the runner on
   the host, beside the keys held there, or on a machine
-  that holds no key? And is sandbox-broker the gateway, as this note
+  that holds no key? And is hostside the gateway, as this note
   proposed, or the web-fetch broker, as the owner presumed ("presumably the
   [web-fetch broker]")? Section 6 has what the host has.
   *Answered in part, 2026-11-28:* "first runner on the host for now, yes." So
@@ -375,7 +375,7 @@ open). Open: Q-18 and Q-24.
   *2026-11-29: the broker's side is built: each agent names its runner in
   its settings (`runner`, G-10). The question stands.*
 - **Q-19 The guest agent.** — answered: see
-  [ADR-0003](../decisions/0003-our-own-guest-agent.md); our own, `sb-agent`,
+  [ADR-0003](../decisions/0003-our-own-guest-agent.md); our own, `hostside-agent`,
   as built (docs/engine.md). Our own, small and static, on a line protocol
   of this broker's over the vsock; or an existing one, read first? Known
   of on 2026-11-28, none of them read: kata-agent (Rust, about 300 KB,

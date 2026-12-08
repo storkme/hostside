@@ -4,7 +4,7 @@
 //! a guest's bytes (H-8): what is parsed here is the agent's own small JSON,
 //! bounded at [`PROBE_FRAME_MAX`] and read from connections the runner opens
 //! itself; `open` relays without reading. The frame's header and the type
-//! numbers are `sb-proto`'s codec (judged as the agent judges them, then held
+//! numbers are `hostside-proto`'s codec (judged as the agent judges them, then held
 //! to the probe's own bound); the `ready` body is read here, leniently, for
 //! the three fields the runner keeps, and nothing else of the protocol is.
 
@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use sb_frame::{self as frame, ty, VERSION};
+use hostside_frame::{self as frame, ty, VERSION};
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -168,7 +168,7 @@ pub async fn connect(ep: &Endpoint, limit: Duration) -> Result<Conn, AgentError>
     let (tx, rx) = tokio::sync::oneshot::channel();
     let ep2 = ep.clone();
     std::thread::Builder::new()
-        .name("sb-runner-vsock".into())
+        .name("hostside-runner-vsock".into())
         .spawn(move || {
             let _ = tx.send(connect_checked(&ep2));
         })
@@ -263,7 +263,7 @@ mod tests {
     use std::path::Path;
     use tokio::net::UnixListener;
 
-    /// One frame, whole, as `sb-proto` writes it.
+    /// One frame, whole, as `hostside-proto` writes it.
     fn framed(t: u8, payload: &[u8]) -> Vec<u8> {
         let mut v = Vec::new();
         frame::write(&mut v, t, payload).unwrap();
@@ -397,6 +397,16 @@ mod tests {
         let e = read_ready(&mut conn.stream, Duration::from_secs(2)).await.unwrap_err();
         assert!(matches!(e, AgentError::Bad("a frame of a length the probe does not read")), "{e}");
         drop(conn);
+        h.await.unwrap();
+    }
+
+    /// compat(HS-36): a `ready` that says `"agent":"hostside-agent"` is accepted, as the old `sb-agent` is.
+    #[tokio::test]
+    async fn a_ready_that_names_the_agent_by_its_new_name_is_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (r, h) = probe(dir.path(), [b"OK 2500\n".to_vec(), ready_of(&format!(r#"{{"v":{VERSION},"agent":"hostside-agent","work":"rw","boot_ms":12}}"#))].concat()).await;
+        let ready = r.unwrap();
+        assert_eq!(ready.work, Some("rw"));
         h.await.unwrap();
     }
 

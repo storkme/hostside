@@ -384,7 +384,7 @@ mod tests {
 
     #[test]
     fn extract_then_merge_into_a_tree() {
-        let base = std::env::temp_dir().join(format!("sb-agent-test-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("hostside-agent-test-{}", std::process::id()));
         let work = base.join("work");
         let stage = base.join("stage");
         std::fs::create_dir_all(work.join("d/old")).unwrap();
@@ -420,7 +420,7 @@ mod tests {
 
     #[test]
     fn a_symlink_in_the_way_is_replaced_not_followed() {
-        let base = std::env::temp_dir().join(format!("sb-agent-test-{}-link", std::process::id()));
+        let base = std::env::temp_dir().join(format!("hostside-agent-test-{}-link", std::process::id()));
         let work = base.join("work");
         let stage = base.join("stage");
         let elsewhere = base.join("elsewhere");

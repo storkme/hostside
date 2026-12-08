@@ -30,7 +30,7 @@ of what was asked, kept somewhere a sandbox's content can't spread from.
   `PRAGMA wal_checkpoint(TRUNCATE)`, and the rows do not linger in
   `broker.db-wal` (unless a reader holds the log, in which case the next
   prune that deletes something does it). It is never logged and never
-  served over `/v1`; `sandbox-broker audit` and `sandbox-broker ps` read it
+  served over `/v1`; `hostsided audit` and `hostsided ps` read it
   on the host.
 - **Recorded**: per command, the agent, sandbox, argv (at most 4096 bytes in all, cut on a
   char boundary, with `argv_bytes` and `argv_truncated: true` when cut), cwd, root or

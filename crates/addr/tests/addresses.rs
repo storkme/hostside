@@ -3,7 +3,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use sb_addr::{AddressReason, Prefix, judge, judge_lookup};
+use hostside_addr::{AddressReason, Prefix, judge, judge_lookup};
 
 const CASES: &str = include_str!("addresses.txt");
 
@@ -160,7 +160,7 @@ fn the_table_names_the_deployments_own_addresses() {
 fn the_host_s_own_on_link_prefixes_are_refused() {
     // Every interface's address and on-link prefix, as the proxy reads them
     // when it starts: each address is refused as the host's own.
-    let prefixes = sb_addr::interface_prefixes().expect("getifaddrs");
+    let prefixes = hostside_addr::interface_prefixes().expect("getifaddrs");
     assert!(
         prefixes.iter().any(|p| p.len == 8 && p.first() == "127.0.0.0".parse::<IpAddr>().unwrap()),
         "loopback's on-link prefix, 127.0.0.0/8, is among {:?}",

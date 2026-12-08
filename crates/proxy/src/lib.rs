@@ -1,11 +1,11 @@
-//! sb-proxy: the checking SOCKS5 proxy, one process per guest, serving the
+//! hostside-proxy: the checking SOCKS5 proxy, one process per guest, serving the
 //! Unix socket Firecracker connects to for a guest's connections to host port
 //! 1080 (`<uds_path>_1080`). docs/runner.md, *The proxy*, is its spec; the
 //! binary (`src/main.rs`) is what the runner starts.
 //!
 //! A guest has no network device (proposal 0003, H-6): every connection it
 //! makes comes here by name, the name is judged by the policy, every answer
-//! of its lookup by the address rule (the `sb-addr` crate), and the connection goes
+//! of its lookup by the address rule (the `hostside-addr` crate), and the connection goes
 //! to a judged address itself. The tunnel that follows is framed on the
 //! guest's side (`tunnel`), as the guest's bridge frames it.
 //!
@@ -28,8 +28,8 @@ mod tunnel;
 #[cfg(test)]
 mod tests;
 
-// The address rule is a crate of its own (`sb-addr`), shared with the
+// The address rule is a crate of its own (`hostside-addr`), shared with the
 // capability gateway; the runner and this crate's users find it here as before.
-pub use sb_addr::{AddressReason, Prefix, interface_prefixes, judge, judge_lookup};
+pub use hostside_addr::{AddressReason, Prefix, interface_prefixes, judge, judge_lookup};
 pub use proxy::{CAP, Counters, NAMES_MAX, NameCounters, OTHERS, Policy, Proxy, Rules};
 pub use refusal::{REFUSAL_WORDS, Refusal};

@@ -97,12 +97,12 @@ page to the files.</em></p>
 <p>This page is the config and nothing else. Building the programs, the
 kernel and the image, and installing them, is <a href="install.html">install.md</a>'s:
 <code>scripts/install.sh</code> puts the units and the tmpfiles lines of the programs'
-own directories (<code>/run/sandbox-broker</code>, <code>/run/sb-cap</code>) in place, makes the
-users <code>sandbox-broker</code> and <code>sb-cap</code>, and installs the client, <code>hostside</code>,
+own directories (<code>/run/hostside</code>, <code>/run/hostside-gateway</code>) in place, makes the
+users <code>hostside</code> and <code>hostside-gateway</code>, and installs the client, <code>hostside</code>,
 at <code>/usr/local/bin/hostside</code> (its manual is <a href="cli.html">cli.md</a>). The client
 users, and the tmpfiles
-lines of the clients' socket directories (<code>/etc/tmpfiles.d/sandbox-broker-clients.conf</code>,
-and <code>/etc/tmpfiles.d/sb-cap-callers.conf</code> for a host caller of the gateway),
+lines of the clients' socket directories (<code>/etc/tmpfiles.d/hostside-clients.conf</code>,
+and <code>/etc/tmpfiles.d/hostside-gateway-callers.conf</code> for a host caller of the gateway),
 are yours to make.
 <a href="config-cookbook.html">config-cookbook.md</a> has more setups, as additions to
 deploy/'s fuller files, and <a href="config-map.html">config-map.md</a> says which values
@@ -112,19 +112,19 @@ must agree across the files.</p>
 no network and no capability. Two programs: the broker, which the client
 talks to, and the runner, which boots the microVMs.</p>
 <p><code>examples/01-run-commands/config.toml</code>:</p>
-<pre tabindex="0"><code class="language-toml"><span class="hl-key">db_path</span> <span class="hl-punct">=</span> <span class="hl-string">"/var/lib/sandbox-broker/broker.db"</span>
+<pre tabindex="0"><code class="language-toml"><span class="hl-key">db_path</span> <span class="hl-punct">=</span> <span class="hl-string">"/var/lib/hostside/broker.db"</span>
 
 <span class="hl-section">[runners.main]</span>
-<span class="hl-key">socket</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/sb-runner/api.sock"</span>
+<span class="hl-key">socket</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/hostside-runner/api.sock"</span>
 
 <span class="hl-section">[budgets.default]</span>
 
 <span class="hl-section">[agents.assistant]</span>
 <span class="hl-key">budget</span> <span class="hl-punct">=</span> <span class="hl-string">"default"</span>
-<span class="hl-key">listen</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">path</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/sandbox-broker/assistant/api.sock"</span><span class="hl-punct">,</span> <span class="hl-key">uid</span> <span class="hl-punct">=</span> <span class="hl-string">"assistant"</span> <span class="hl-punct">}</span>
+<span class="hl-key">listen</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">path</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/hostside/assistant/api.sock"</span><span class="hl-punct">,</span> <span class="hl-key">uid</span> <span class="hl-punct">=</span> <span class="hl-string">"assistant"</span> <span class="hl-punct">}</span>
 </code></pre>
 <ul>
-<li><code>db_path</code>: the broker's database, in the directory systemd gives the service (<code>StateDirectory=sandbox-broker</code>, so <code>/var/lib/sandbox-broker</code>).</li>
+<li><code>db_path</code>: the broker's database, in the directory systemd gives the service (<code>StateDirectory=hostside</code>, so <code>/var/lib/hostside</code>).</li>
 <li><code>[runners.main] socket</code>: where the runner listens. The same path as the runner's <code>listen.path</code>.</li>
 <li><code>[budgets.default]</code>: a budget. Empty, it sets no cap; every agent must name one.</li>
 <li><code>[agents.assistant]</code>: one client. <code>listen</code> is its own socket, and <code>uid</code> the only user that may connect to it: the socket is the client's identity, and there is no token.</li>
@@ -132,18 +132,18 @@ talks to, and the runner, which boots the microVMs.</p>
 <p>The keys the file leaves out have defaults: a session may run 30 minutes in
 all, extends included, and one extend adds at most 10 (<code>timeout_max_ms</code>,
 <code>extend_max_ms</code>).</p>
-<p><code>sandbox-broker --check-config /etc/sandbox-broker/config.toml</code> prints the most this agent may ask:
+<p><code>hostsided --check-config /etc/hostside/config.toml</code> prints the most this agent may ask:
 <code>agents: assistant 24 (1024 MiB mem, 4096 MiB disk, 8 workspaces, runner main); 24 long calls in all</code>.
 A sandbox is 512 MiB of memory and a 2048 MiB disk unless the create asks
 otherwise, and its network is <code>deny-all</code>: no hostname at all.</p>
 <p><code>examples/01-run-commands/runner.toml</code>:</p>
-<pre tabindex="0"><code class="language-toml"><span class="hl-key">listen</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">path</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/sb-runner/api.sock"</span><span class="hl-punct">,</span> <span class="hl-key">uid</span> <span class="hl-punct">=</span> <span class="hl-string">"sandbox-broker"</span> <span class="hl-punct">}</span>
-<span class="hl-key">state_dir</span> <span class="hl-punct">=</span> <span class="hl-string">"/var/lib/sb-runner"</span>
-<span class="hl-key">jailer</span> <span class="hl-punct">=</span> <span class="hl-string">"/opt/sb-runner/jailer"</span>
-<span class="hl-key">firecracker</span> <span class="hl-punct">=</span> <span class="hl-string">"/opt/sb-runner/firecracker"</span>
-<span class="hl-key">proxy</span> <span class="hl-punct">=</span> <span class="hl-string">"/opt/sb-runner/sb-proxy"</span>
-<span class="hl-key">kernel</span> <span class="hl-punct">=</span> <span class="hl-string">"/var/lib/sb-runner/images/vmlinux-6.18.62"</span>
-<span class="hl-key">image</span> <span class="hl-punct">=</span> <span class="hl-string">"/var/lib/sb-runner/images/sandbox-base.ext4"</span>
+<pre tabindex="0"><code class="language-toml"><span class="hl-key">listen</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">path</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/hostside-runner/api.sock"</span><span class="hl-punct">,</span> <span class="hl-key">uid</span> <span class="hl-punct">=</span> <span class="hl-string">"hostside"</span> <span class="hl-punct">}</span>
+<span class="hl-key">state_dir</span> <span class="hl-punct">=</span> <span class="hl-string">"/var/lib/hostside-runner"</span>
+<span class="hl-key">jailer</span> <span class="hl-punct">=</span> <span class="hl-string">"/opt/hostside-runner/jailer"</span>
+<span class="hl-key">firecracker</span> <span class="hl-punct">=</span> <span class="hl-string">"/opt/hostside-runner/firecracker"</span>
+<span class="hl-key">proxy</span> <span class="hl-punct">=</span> <span class="hl-string">"/opt/hostside-runner/hostside-proxy"</span>
+<span class="hl-key">kernel</span> <span class="hl-punct">=</span> <span class="hl-string">"/var/lib/hostside-runner/images/vmlinux-6.18.62"</span>
+<span class="hl-key">image</span> <span class="hl-punct">=</span> <span class="hl-string">"/var/lib/hostside-runner/images/sandbox-base.ext4"</span>
 <span class="hl-key">vm_uid_base</span> <span class="hl-punct">=</span> <span class="hl-number">900000</span>
 <span class="hl-key">proxy_uid_base</span> <span class="hl-punct">=</span> <span class="hl-number">910000</span>
 <span class="hl-key">slots</span> <span class="hl-punct">=</span> <span class="hl-number">4</span>
@@ -159,20 +159,20 @@ otherwise, and its network is <code>deny-all</code>: no hostname at all.</p>
 3584 MiB, and a guest costs its memory and 192 MiB more: five guests of
 the default 512 MiB fit (3520), a sixth does not. <code>[limits] mem_budget_mib</code>
 raises it.</p>
-<p><code>examples/01-run-commands/sandbox-broker-clients.conf</code>:</p>
-<pre tabindex="0"><code class="language-text">d /run/sandbox-broker/assistant  2750 sandbox-broker assistant -
+<p><code>examples/01-run-commands/hostside-clients.conf</code>:</p>
+<pre tabindex="0"><code class="language-text">d /run/hostside/assistant  2750 hostside assistant -
 </code></pre>
 <p>The client's socket directory, one line per agent, which goes in
-<code>/etc/tmpfiles.d/sandbox-broker-clients.conf</code>: the install wrote that file
+<code>/etc/tmpfiles.d/hostside-clients.conf</code>: the install wrote that file
 as a commented template and never replaces it, and <code>assistant</code> is a user
-you make. (<code>/run/sandbox-broker</code> itself is the program's line, in the
-<code>/etc/tmpfiles.d/sandbox-broker.conf</code> the install put in place.) The
+you make. (<code>/run/hostside</code> itself is the program's line, in the
+<code>/etc/tmpfiles.d/hostside.conf</code> the install put in place.) The
 broker makes the socket 0660, and the leading 2 (setgid) gives it the
 directory's group, the client's: without it the socket would be the
 broker's group and the client could not connect.</p>
 <p>The client's steps. Its own tooling runs as <code>assistant</code>, the user its
 <code>uid</code> names: the socket is that user's, and hostside defaults to
-<code>/run/sandbox-broker/$USER/api.sock</code>, so the client passes no options.
+<code>/run/hostside/$USER/api.sock</code>, so the client passes no options.
 Here <code>sudo -u assistant</code> stands in for that tooling:</p>
 <pre tabindex="0"><code class="language-sh"><span class="hl-var">box</span><span class="hl-punct">=</span><span class="hl-punct">$(</span>sudo -u assistant hostside new --task hello<span class="hl-punct">)</span>   <span class="hl-comment"># prints the name, one line</span>
 sudo -u assistant hostside run <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span> -- sh -c <span class="hl-string">'uname -a &gt; /work/sandbox/uname.txt'</span>
@@ -208,20 +208,20 @@ sudo -u assistant hostside profile <span class="hl-string">"</span><span class="
 <h2 id="3-open-a-pull-request">3. Open a pull request</h2>
 <p>The sandbox clones one repository, pushes branches under <code>bot/</code> and opens
 pull requests from them. The credential is a GitHub App's key, held by a
-third program, the capability gateway (<code>sb-cap</code>); the guest holds nothing.</p>
-<p><code>examples/03-open-a-pull-request/sb-cap.toml</code>:</p>
-<pre tabindex="0"><code class="language-toml"><span class="hl-key">db_path</span> <span class="hl-punct">=</span> <span class="hl-string">"/var/lib/sb-cap/audit.db"</span>
+third program, the capability gateway (<code>hostside-gateway</code>); the guest holds nothing.</p>
+<p><code>examples/03-open-a-pull-request/hostside-gateway.toml</code>:</p>
+<pre tabindex="0"><code class="language-toml"><span class="hl-key">db_path</span> <span class="hl-punct">=</span> <span class="hl-string">"/var/lib/hostside-gateway/audit.db"</span>
 
 <span class="hl-section">[listen]</span>
-<span class="hl-key">front_sock</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/sb-cap/front.sock"</span>
-<span class="hl-key">register_sock</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/sb-cap/register.sock"</span>
+<span class="hl-key">front_sock</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/hostside-gateway/front.sock"</span>
+<span class="hl-key">register_sock</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/hostside-gateway/register.sock"</span>
 <span class="hl-key">runner_uid</span> <span class="hl-punct">=</span> <span class="hl-string">"root"</span>
 
 <span class="hl-section">[upstreams.github]</span>
 <span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"github_app"</span>
 <span class="hl-key">app_id</span> <span class="hl-punct">=</span> <span class="hl-number">123456</span>
 <span class="hl-key">installations</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">"example-org"</span> <span class="hl-punct">=</span> <span class="hl-number">98765432</span> <span class="hl-punct">}</span>
-<span class="hl-key">private_key_file</span> <span class="hl-punct">=</span> <span class="hl-string">"/etc/sb-cap/keys/github-app.pem"</span>
+<span class="hl-key">private_key_file</span> <span class="hl-punct">=</span> <span class="hl-string">"/etc/hostside-gateway/keys/github-app.pem"</span>
 
 <span class="hl-section">[capabilities."git.fetch"]</span>
 <span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"git_fetch"</span>
@@ -248,27 +248,27 @@ third program, the capability gateway (<code>sb-cap</code>); the guest holds not
 <span class="hl-key">github_pull_head_prefix</span> <span class="hl-punct">=</span> <span class="hl-string">"bot/"</span>
 <span class="hl-key">github_pull_head_key</span> <span class="hl-punct">=</span> <span class="hl-string">"head"</span>
 </code></pre>
-<p>This file goes to <code>/etc/sb-cap/config.toml</code>, the path the gateway's unit
-starts it with (deploy/sb-cap.service).</p>
+<p>This file goes to <code>/etc/hostside-gateway/config.toml</code>, the path the gateway's unit
+starts it with (deploy/hostside-gateway.service).</p>
 <ul>
 <li><code>[listen]</code>: <code>front_sock</code>, where each guest's capability front connects; <code>register_sock</code>, where the runner registers a guest and its grants; and <code>runner_uid</code>, the one user that may register.</li>
-<li><code>[upstreams.github]</code>: where the credential is. The App's id, its installation id for each owner, and its key file. Make the App as <a href="cap.html#registering-the-github-app"><em>Registering the GitHub App</em></a> says; its steps put the private key at the path <code>private_key_file</code> names, owned by <code>sb-cap</code>, mode 0400 — the gateway refuses a key its group or anyone else can read.</li>
+<li><code>[upstreams.github]</code>: where the credential is. The App's id, its installation id for each owner, and its key file. Make the App as <a href="cap.html#registering-the-github-app"><em>Registering the GitHub App</em></a> says; its steps put the private key at the path <code>private_key_file</code> names, owned by <code>hostside-gateway</code>, mode 0400 — the gateway refuses a key its group or anyone else can read.</li>
 <li><code>[capabilities."&lt;name&gt;"]</code>: one thing a holder may do. Together they are the menu. <code>permissions</code> is what the minted token is cut down to; <code>ceiling</code> is the most any grant of it may allow; it has no default.</li>
 <li><code>git.push</code> takes only branches under <code>branch_prefix</code>; <code>github.pr</code> only pull requests whose head is under <code>github_pull_head_prefix</code>, and only the body keys listed.</li>
 </ul>
-<p><code>/run/sb-cap</code>, the gateway's socket directory, is the program's own
-tmpfiles line, in the <code>/etc/tmpfiles.d/sb-cap.conf</code> the install put in
+<p><code>/run/hostside-gateway</code>, the gateway's socket directory, is the program's own
+tmpfiles line, in the <code>/etc/tmpfiles.d/hostside-gateway.conf</code> the install put in
 place; the example adds none for it. (A host agent that called the gateway
 itself would have its directory's line in
-<code>/etc/tmpfiles.d/sb-cap-callers.conf</code>: <a href="config-cookbook.html">config-cookbook.md</a>,
+<code>/etc/tmpfiles.d/hostside-gateway-callers.conf</code>: <a href="config-cookbook.html">config-cookbook.md</a>,
 setup 5.)</p>
 <p><code>examples/03-open-a-pull-request/runner.toml</code> adds:</p>
-<pre tabindex="0"><code class="language-toml"><span class="hl-key">cap_service_uid</span> <span class="hl-punct">=</span> <span class="hl-string">"sb-cap"</span>
+<pre tabindex="0"><code class="language-toml"><span class="hl-key">cap_service_uid</span> <span class="hl-punct">=</span> <span class="hl-string">"hostside-gateway"</span>
 </code></pre>
-<p>The gateway's user, by name (a number, <code>id -u sb-cap</code>'s, works too). Setting
+<p>The gateway's user, by name (a number, <code>id -u hostside-gateway</code>'s, works too). Setting
 it turns capabilities on, and the rest takes defaults: the front binary
-beside the runner's own (<code>sb-cap-front</code> in the runner's directory, which a
-deploy puts at <code>/opt/sb-runner</code>), the fronts' uid base 920000, and the two
+beside the runner's own (<code>hostside-gateway-front</code> in the runner's directory, which a
+deploy puts at <code>/opt/hostside-runner</code>), the fronts' uid base 920000, and the two
 sockets, the gateway's <code>[listen]</code> paths.</p>
 <p><code>examples/03-open-a-pull-request/config.toml</code> adds:</p>
 <pre tabindex="0"><code class="language-toml"><span class="hl-section">[agents.assistant.scopes.pr]</span>
@@ -303,16 +303,16 @@ into the guest at <code>/opt/bundle</code> — and nothing in the repository bui
 but the proof script's step (<a href="https://github.com/storkme/hostside/blob/main/scripts/kvm_proof.sh">scripts/kvm_proof.sh</a>),
 which is these four lines:</p>
 <pre tabindex="0"><code class="language-sh">mkdir -p /tmp/claude-root <span class="hl-punct">&amp;&amp;</span> cp claude /tmp/claude-root/claude   <span class="hl-comment"># the CLI's file, one file in the image's root</span>
-mke2fs -q -d /tmp/claude-root -t ext4 -F -b <span class="hl-number">4096</span> /var/lib/sb-runner/images/claude-bundle.ext4 640M
-chown 0:0 /var/lib/sb-runner/images/claude-bundle.ext4
-chmod <span class="hl-number">0444</span> /var/lib/sb-runner/images/claude-bundle.ext4
+mke2fs -q -d /tmp/claude-root -t ext4 -F -b <span class="hl-number">4096</span> /var/lib/hostside-runner/images/claude-bundle.ext4 640M
+chown 0:0 /var/lib/hostside-runner/images/claude-bundle.ext4
+chmod <span class="hl-number">0444</span> /var/lib/hostside-runner/images/claude-bundle.ext4
 </code></pre>
 <p>The image lands on the runner's <code>state_dir</code>'s filesystem, root's, 0444.</p>
-<p><code>examples/04-model-cli/sb-cap.toml</code> adds:</p>
+<p><code>examples/04-model-cli/hostside-gateway.toml</code> adds:</p>
 <pre tabindex="0"><code class="language-toml"><span class="hl-section">[upstreams.model]</span>
 <span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"http"</span>
 <span class="hl-key">base</span> <span class="hl-punct">=</span> <span class="hl-string">"https://api.anthropic.com"</span>
-<span class="hl-key">auth</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"header_file"</span><span class="hl-punct">,</span> <span class="hl-key">header</span> <span class="hl-punct">=</span> <span class="hl-string">"x-api-key"</span><span class="hl-punct">,</span> <span class="hl-key">file</span> <span class="hl-punct">=</span> <span class="hl-string">"/etc/sb-cap/keys/anthropic.key"</span> <span class="hl-punct">}</span>
+<span class="hl-key">auth</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"header_file"</span><span class="hl-punct">,</span> <span class="hl-key">header</span> <span class="hl-punct">=</span> <span class="hl-string">"x-api-key"</span><span class="hl-punct">,</span> <span class="hl-key">file</span> <span class="hl-punct">=</span> <span class="hl-string">"/etc/hostside-gateway/keys/anthropic.key"</span> <span class="hl-punct">}</span>
 <span class="hl-key">timeout_secs</span> <span class="hl-punct">=</span> <span class="hl-number">120</span>
 
 <span class="hl-section">[capabilities."model.messages"]</span>
@@ -328,7 +328,7 @@ chmod <span class="hl-number">0444</span> /var/lib/sb-runner/images/claude-bundl
 it. Anything in a sandbox that holds the grant can spend the key, and what
 it sends leaves for the provider whatever the network profile.</p>
 <p><code>examples/04-model-cli/runner.toml</code> adds:</p>
-<pre tabindex="0"><code class="language-toml"><span class="hl-key">bundles</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">claude-bundle</span> <span class="hl-punct">=</span> <span class="hl-string">"/var/lib/sb-runner/images/claude-bundle.ext4"</span> <span class="hl-punct">}</span>
+<pre tabindex="0"><code class="language-toml"><span class="hl-key">bundles</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">claude-bundle</span> <span class="hl-punct">=</span> <span class="hl-string">"/var/lib/hostside-runner/images/claude-bundle.ext4"</span> <span class="hl-punct">}</span>
 </code></pre>
 <p><code>bundle = "claude-bundle"</code> in <code>[agents.assistant]</code> names it, and the grant
 turns the route on:</p>
@@ -346,7 +346,7 @@ sudo -u assistant hostside rm <span class="hl-string">"</span><span class="hl-va
 <h2 id="the-raw-api">The raw API</h2>
 <p><code>hostside</code> is a thin client: every step above is one HTTP call on the
 socket. The create of setup 1, raw:</p>
-<pre tabindex="0"><code class="language-sh">curl -s --unix-socket /run/sandbox-broker/assistant/api.sock <span class="hl-punct">\</span>
+<pre tabindex="0"><code class="language-sh">curl -s --unix-socket /run/hostside/assistant/api.sock <span class="hl-punct">\</span>
   -X POST http://broker/v1/sandboxes -d <span class="hl-string">'{"task":"hello"}'</span>
 </code></pre>
 <p>The routes, way by way, are <a href="channels.html">Ways out</a>; the

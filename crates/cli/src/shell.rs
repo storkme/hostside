@@ -377,11 +377,11 @@ mod tests {
 
     #[test]
     fn missing_helper_detection() {
-        assert!(is_missing_helper(Some(127), "sb-agent: exec /usr/local/bin/hostside-pty: 2\n"));
+        assert!(is_missing_helper(Some(127), "hostside-agent: exec /usr/local/bin/hostside-pty: 2\n"));
         assert!(is_missing_helper(Some(127), "sh: /usr/local/bin/hostside-pty: not found\n"));
         assert!(is_missing_helper(Some(127), "/usr/local/bin/hostside-pty: No such file or directory"));
         assert!(is_missing_helper(Some(127), ""));
-        assert!(!is_missing_helper(Some(127), "sb-agent: exec /usr/local/bin/hostside-pty: 13\n"));
+        assert!(!is_missing_helper(Some(127), "hostside-agent: exec /usr/local/bin/hostside-pty: 13\n"));
         assert!(!is_missing_helper(Some(1), "hostside-helper: bind: permission denied"));
         assert!(!is_missing_helper(None, ""));
     }

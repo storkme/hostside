@@ -41,7 +41,7 @@ fn judge(f: &Facts, euid: u32) -> Result<(), &'static str> {
         return Err("readable or writable by group or other (its mode must be 0600 or 0400)");
     }
     if f.uid != 0 && f.uid != euid {
-        return Err("owned by neither root nor the user this process runs as (check the config as the gateway's own user: sudo -u sb-cap sb-cap --check-config ...)");
+        return Err("owned by neither root nor the user this process runs as (check the config as the gateway's own user: sudo -u hostside-gateway hostside-gateway --check-config ...)");
     }
     if f.len > MAX_BYTES as u64 {
         return Err("larger than 64 KiB");

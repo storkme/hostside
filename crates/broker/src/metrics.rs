@@ -101,7 +101,15 @@ impl Metrics {
         self.observe(family, l, v);
     }
 
+    /// The text of `/metrics`: every family under its name, then again under the old name
+    /// (`legacy_twin`), so dashboards and alerts on `sandbox_broker_*` keep working while they move.
     pub fn render(&self) -> String {
+        let new = self.render_new();
+        let twin = legacy_twin(&new, "hostside_", "sandbox_broker_");
+        new + &twin
+    }
+
+    fn render_new(&self) -> String {
         let m = self.m.lock().unwrap();
         let mut out = String::new();
         let mut last = "";
@@ -137,6 +145,25 @@ impl Metrics {
     }
 }
 
+/// compat(HS-36): remove with the old metric names, in the release after the rename.
+/// Every line of `text` that starts with `from` (a sample, or a `# TYPE` line), again, starting with `to`.
+pub fn legacy_twin(text: &str, from: &str, to: &str) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix(from) {
+            out.push_str(to);
+            out.push_str(rest);
+            out.push('\n');
+        } else if let Some(rest) = line.strip_prefix("# TYPE ").and_then(|r| r.strip_prefix(from)) {
+            out.push_str("# TYPE ");
+            out.push_str(to);
+            out.push_str(rest);
+            out.push('\n');
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -160,5 +187,23 @@ mod tests {
              x_seconds_sum{agent=\"assistant\"} 102\n\
              x_seconds_count{agent=\"assistant\"} 3\n"
         );
+    }
+
+    #[test]
+    fn every_family_is_also_there_under_the_old_name() {
+        let m = Metrics::default();
+        m.inc("hostside_commands_total", &[("agent", "a")]);
+        m.histogram("hostside_step_seconds", &[], &[1.0]);
+        m.observe("hostside_step_seconds", &[], 0.5);
+        let t = m.render();
+        for (new, old) in [
+            ("# TYPE hostside_commands_total counter", "# TYPE sandbox_broker_commands_total counter"),
+            ("hostside_commands_total{agent=\"a\"} 1", "sandbox_broker_commands_total{agent=\"a\"} 1"),
+            ("hostside_step_seconds_bucket{le=\"1\"} 1", "sandbox_broker_step_seconds_bucket{le=\"1\"} 1"),
+            ("hostside_step_seconds_count 1", "sandbox_broker_step_seconds_count 1"),
+        ] {
+            assert_eq!(t.lines().filter(|l| *l == new).count(), 1, "{new}");
+            assert_eq!(t.lines().filter(|l| *l == old).count(), 1, "{old}");
+        }
     }
 }

@@ -1,5 +1,5 @@
 //! `hostside forward`: a local socket that reaches a service inside a
-//! sandbox, as scripts/sb_forward.py does. Each connection to the listener
+//! sandbox, as scripts/hostside_forward.py does. Each connection to the listener
 //! is a stream of its own (`POST …/stream`), with half-close both ways, and
 //! both sockets are closed however the stream ends.
 //!

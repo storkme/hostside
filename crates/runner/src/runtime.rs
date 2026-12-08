@@ -271,7 +271,7 @@ impl Runtime {
     }
 
     /// What a guest of `mem_mib` takes of the budget: its memory, its VMM's headroom, its
-    /// proxy's ceiling, and (when `cap_enabled`) its `sb-cap-front` ceiling.
+    /// proxy's ceiling, and (when `cap_enabled`) its `hostside-gateway-front` ceiling.
     fn cost_mib(&self, mem_mib: u32, cap_enabled: bool) -> u64 {
         let l = &self.cfg.limits;
         let cap = if cap_enabled && self.cfg.cap_front.is_some() { l.cap_front_mem_mib as u64 } else { 0 };
@@ -894,7 +894,7 @@ impl Runtime {
         let lim = &self.cfg.limits;
         guest.update(|m| m.state = State::Stopping);
         guest.persist();
-        // F-5(b): clear capability slot registration and revoke `sb-cap-front` BEFORE halt/grace
+        // F-5(b): clear capability slot registration and revoke `hostside-gateway-front` BEFORE halt/grace
         // so a stopping or revoked guest cannot spend grants during the shutdown window.
         let (mut caps, clear_acked) = if live.cap_enabled {
             match &self.cap_registry {
@@ -940,7 +940,7 @@ impl Runtime {
         }
         let fin = if slot_stays {
             // Nothing is removed under a live guest process: still shut down side processes
-            // (`sb-proxy` / `sb-cap-front`) and `cgroup.kill` their cgroups, take the cgroup's
+            // (`hostside-proxy` / `hostside-gateway-front`) and `cgroup.kill` their cgroups, take the cgroup's
             // reading, and leave the disk, jail, and guest cgroup as they are.
             let counters = live.handle.shutdown_sides().await;
             if let Some(cg) = &self.cg {
@@ -1173,7 +1173,7 @@ impl Runtime {
     }
 
     /// Updates capability grants live (`PUT /v1/vms/{id}/grants`), bumping generation on
-    /// `register.sock` and issuing `revoke` to `sb-cap-front` when any previously-present
+    /// `register.sock` and issuing `revoke` to `hostside-gateway-front` when any previously-present
     /// grant was removed or its value changed (`F-22`).
     pub async fn set_grants(&self, id: &str, grants: serde_json::Value) -> Result<GuestView, ApiError> {
         if !grants.is_object() {
@@ -1210,7 +1210,7 @@ impl Runtime {
             live.handle
                 .revoke_cap_front()
                 .await
-                .map_err(|e| ApiError::internal(format!("sb-cap-front: {e}")))?;
+                .map_err(|e| ApiError::internal(format!("hostside-gateway-front: {e}")))?;
         }
         tracing::info!(id, generation, "the capability grants swapped");
         Ok(guest.view())
@@ -1378,7 +1378,7 @@ impl Runtime {
         tracing::info!(guests = found, jails = removed, cgroups = gone, still_running = stuck.len(), "reconciled the state the last runner left");
     }
 
-    /// The slot of a guest's uid, of its proxy's, or of its `sb-cap-front`'s.
+    /// The slot of a guest's uid, of its proxy's, or of its `hostside-gateway-front`'s.
     fn slot_of_uid(&self, uid: u32) -> Option<u16> {
         let slots = self.cfg.slots as u32;
         for base in [Some(self.cfg.vm_uid_base), Some(self.cfg.proxy_uid_base), self.cfg.cap_uid_base].into_iter().flatten() {

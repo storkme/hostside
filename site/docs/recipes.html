@@ -102,21 +102,21 @@ the held stack's own, not a recommended interface; a deployment names its own. T
 <p>You need the built binaries and the guest image (see the README), Docker, and <code>/dev/kvm</code>. Start the stack in one
 terminal and leave it:</p>
 <pre tabindex="0"><code class="language-sh">mkdir -p <span class="hl-string">"</span><span class="hl-var">$HOME</span><span class="hl-string">/recipes-stack"</span>
-<span class="hl-keyword">export</span> <span class="hl-var">SB_HOLD_DIR</span><span class="hl-punct">=</span><span class="hl-var">$HOME</span>/recipes-stack          <span class="hl-comment"># an existing directory of yours, with no dev/ in it</span>
-<span class="hl-var">SB_HOLD</span><span class="hl-punct">=</span><span class="hl-number">1</span> scripts/kvm_proof.sh
+<span class="hl-keyword">export</span> <span class="hl-var">HOSTSIDE_HOLD_DIR</span><span class="hl-punct">=</span><span class="hl-var">$HOME</span>/recipes-stack          <span class="hl-comment"># an existing directory of yours, with no dev/ in it</span>
+<span class="hl-var">HOSTSIDE_HOLD</span><span class="hl-punct">=</span><span class="hl-number">1</span> scripts/kvm_proof.sh
 </code></pre>
 <p>Run it from the repository root. It takes the binaries from <code>target/release</code> of the checkout (from
-<code>$CARGO_TARGET_DIR/release</code> if that is set) and the image from <code>image/out</code>; <code>SB_BIN_DIR</code> and <code>SB_IMAGE_DIR</code> name
-other places. Each of the three, where set, must be an absolute path (the directories are bind-mounted). <code>SB_HOLD_DIR</code> is an absolute path too, of the characters <code>A-Z a-z 0-9 . _ / + -</code> only. It prints
-<code>HELD-OPEN STACK: up</code> when it is ready, and stops when <code>touch $SB_HOLD_DIR/stop</code>. The recipes talk to
-<code>$SB_HOLD_DIR/dev/api.sock</code> (the broker, as agent <code>dev</code>), <code>dev/cap.sock</code> (the gateway, as the same caller) and
+<code>$CARGO_TARGET_DIR/release</code> if that is set) and the image from <code>image/out</code>; <code>HOSTSIDE_BIN_DIR</code> and <code>HOSTSIDE_IMAGE_DIR</code> name
+other places. Each of the three, where set, must be an absolute path (the directories are bind-mounted). <code>HOSTSIDE_HOLD_DIR</code> is an absolute path too, of the characters <code>A-Z a-z 0-9 . _ / + -</code> only. It prints
+<code>HELD-OPEN STACK: up</code> when it is ready, and stops when <code>touch $HOSTSIDE_HOLD_DIR/stop</code>. The recipes talk to
+<code>$HOSTSIDE_HOLD_DIR/dev/api.sock</code> (the broker, as agent <code>dev</code>), <code>dev/cap.sock</code> (the gateway, as the same caller) and
 <code>dev/tool.sock</code> (where an agent offers its own tools). Run a recipe from the repository root, with the standard
 library only:</p>
-<pre tabindex="0"><code class="language-sh">python3 scripts/recipes/01_publish_a_branch.py --dir <span class="hl-string">"</span><span class="hl-var">$SB_HOLD_DIR</span><span class="hl-string">"</span>
+<pre tabindex="0"><code class="language-sh">python3 scripts/recipes/01_publish_a_branch.py --dir <span class="hl-string">"</span><span class="hl-var">$HOSTSIDE_HOLD_DIR</span><span class="hl-string">"</span>
 </code></pre>
-<p>or six of them together: <code>python3 scripts/recipes/run_all.py --dir "$SB_HOLD_DIR"</code>. Recipes 1, 2, 3, 5 and 7 need
+<p>or six of them together: <code>python3 scripts/recipes/run_all.py --dir "$HOSTSIDE_HOLD_DIR"</code>. Recipes 1, 2, 3, 5 and 7 need
 nothing more. Recipe 4 runs a model CLI in the guest, and needs the stack started with one more switch,
-<code>SB_CLAUDE_BIN=$(readlink -f "$(command -v claude)")</code> (Anthropic's CLI, a native executable; the link is resolved
+<code>HOSTSIDE_CLAUDE_BIN=$(readlink -f "$(command -v claude)")</code> (Anthropic's CLI, a native executable; the link is resolved
 because the file itself goes on a disk); without it recipe 4 prints why and is skipped, and recipe 5 uses the
 sets <code>read</code> and <code>work</code> in place of <code>think</code> and <code>agent</code>. Only one recipe should run at a time against a stack, and
 each deletes the sandbox it made. They share one small client, <a href="https://github.com/storkme/hostside/blob/main/scripts/recipes/rlib.py">rlib.py</a>, that is harness, not reading material; a recipe
@@ -138,7 +138,7 @@ which branches.</p>
 The sandbox is a Firecracker guest with no network and no credential. Everything it does to the code host goes
 through the gateway, which holds the GitHub App key and decides what a call may do: here, one repository and
 branches under `bot/`.
-    python3 scripts/recipes/01_publish_a_branch.py --dir "$SB_HOLD_DIR"
+    python3 scripts/recipes/01_publish_a_branch.py --dir "$HOSTSIDE_HOLD_DIR"
 """</span>
 <span class="hl-keyword">import</span> secrets
 <span class="hl-keyword">import</span> json
@@ -180,7 +180,7 @@ cases the sandbox gets an HTTP 403 and a one-line reason that says what would wo
 never reached the code host (the push's listing of the remote's refs, which the grant allows, did).</p>
 <p><strong>Limits.</strong> The stand-in's pull requests have GitHub's shape in the fields that matter, not all its fields. The gateway
 judges where a ref may move, not its history.</p>
-<p><strong>The real service.</strong> <code>SB_HOLD_GH_*</code> (an App's id, an installation, a key file, one repository or up to four, and
+<p><strong>The real service.</strong> <code>HOSTSIDE_HOLD_GH_*</code> (an App's id, an installation, a key file, one repository or up to four, and
 optionally a branch prefix) puts a real code host behind the same capabilities; this recipe will then refuse to run.</p>
 <h2 id="2-a-host-agent-uses-a-hosted-mcp-service-holding-no-credential">2. A host agent uses a hosted MCP service, holding no credential</h2>
 <p><strong>What it shows.</strong> A process on the host, the agent, calls a hosted service speaking MCP (the streamable-HTTP
@@ -193,10 +193,10 @@ gateway reads; the agent sends none, and if it sends one of its own the gateway 
 
 The process on the host calls its own socket, `cap.sock`, as agent `dev`. The capability `jira.mcp` is an
 `http_route` to the service; the gateway adds the bearer token, which is a file only it can read. Here the service
-is the stack's stand-in (scripts/mock_mcp.py). On a stack whose `jira.mcp` points at a real service (SB_HOLD_MCP_BASE)
+is the stack's stand-in (scripts/mock_mcp.py). On a stack whose `jira.mcp` points at a real service (HOSTSIDE_HOLD_MCP_BASE)
 this recipe refuses to run (exit 2): it expects the stand-in's path and tools. The check for a real service is
 scripts/dev_stack_mcp_check.py --real-upstream.
-    python3 scripts/recipes/02_hosted_mcp_service.py --dir "$SB_HOLD_DIR"
+    python3 scripts/recipes/02_hosted_mcp_service.py --dir "$HOSTSIDE_HOLD_DIR"
 """</span>
 <span class="hl-keyword">import</span> json
 <span class="hl-keyword">from</span> rlib <span class="hl-keyword">import</span> STAND_IN_MCP<span class="hl-punct">,</span> expect<span class="hl-punct">,</span> open_stack<span class="hl-punct">,</span> request<span class="hl-punct">,</span> rpc<span class="hl-punct">,</span> say<span class="hl-punct">,</span> sse_json
@@ -250,7 +250,7 @@ header; nothing in the recipe holds it.</p>
 <code>DELETE</code>; a capability this caller was not granted, by the gateway, <code>not_granted</code>.</p>
 <p><strong>Limits.</strong> The gateway does not read MCP: it carries bytes, counts calls (not tokens or money), and cuts a call
 at 300 seconds. Filtering tools is the server's job, or the agent's.</p>
-<p><strong>The real service.</strong> <code>SB_HOLD_MCP_BASE</code>, <code>SB_HOLD_MCP_PATH</code> and <code>SB_HOLD_MCP_TOKEN_FILE</code> point <code>jira.mcp</code> at a
+<p><strong>The real service.</strong> <code>HOSTSIDE_HOLD_MCP_BASE</code>, <code>HOSTSIDE_HOLD_MCP_PATH</code> and <code>HOSTSIDE_HOLD_MCP_TOKEN_FILE</code> point <code>jira.mcp</code> at a
 hosted service with a token in a file. This recipe then refuses to run (exit 2), before it calls the service: it
 expects the stand-in's path (<code>/v2/mcp</code>) and tools (<code>echo</code>, <code>whoami</code>).
 <code>scripts/dev_stack_mcp_check.py --real-upstream</code> is the check made for a real service.</p>
@@ -266,7 +266,7 @@ calling (<code>Capability-Agent</code>, <code>-Caller</code>, <code>-Name</code>
 The agent (this process) listens on `tool.sock`. The capability `tools.mcp` is a `backend` on that socket: a guest's
 call reaches it through the gateway, which stamps who is calling (Capability-* headers) and is the one peer the
 server admits. The guest holds the grant set `tools`, which is that capability and nothing else.
-    python3 scripts/recipes/03_own_tools_in_a_guest.py --dir "$SB_HOLD_DIR"
+    python3 scripts/recipes/03_own_tools_in_a_guest.py --dir "$HOSTSIDE_HOLD_DIR"
 """</span>
 <span class="hl-keyword">import</span> json
 <span class="hl-keyword">from</span> rlib <span class="hl-keyword">import</span> GATEWAY_UID<span class="hl-punct">,</span> ToolServer<span class="hl-punct">,</span> expect<span class="hl-punct">,</span> failed<span class="hl-punct">,</span> open_stack<span class="hl-punct">,</span> request<span class="hl-punct">,</span> rpc<span class="hl-punct">,</span> say<span class="hl-punct">,</span> sse_json
@@ -323,28 +323,28 @@ check is the uid, which is what makes it safe, not the file. A server whose dire
 <h2 id="4-a-model-cli-in-a-deny-all-guest">4. A model CLI in a deny-all guest</h2>
 <p><strong>What it shows.</strong> Anthropic's CLI runs in a guest with no network. Its model API is the capability <code>model.messages</code>:
 a route to the API with the key in a file only the gateway reads (the CLI is given a dummy, because it insists on
-one). Its MCP tools are recipe 3's, over a small relay inside the guest (<code>sb-cap-relay</code>, a TCP port that forwards to the
+one). Its MCP tools are recipe 3's, over a small relay inside the guest (<code>hostside-gateway-relay</code>, a TCP port that forwards to the
 guest's socket) because the CLI speaks HTTP to a URL, not to a socket.</p>
-<p><strong>Start the stack:</strong> with <code>SB_CLAUDE_BIN</code> (see <em>Before you start</em>). Without it the recipe prints a line that begins
+<p><strong>Start the stack:</strong> with <code>HOSTSIDE_CLAUDE_BIN</code> (see <em>Before you start</em>). Without it the recipe prints a line that begins
 <code>SKIP this stack has no grant set `agent` </code> and exits 3, which the runner counts as a skip.</p>
 <!-- script: 04_model_cli_in_a_guest.py -->
 <pre tabindex="0"><code class="language-python"><span class="hl-comment">#!/usr/bin/env python3</span>
 <span class="hl-string">"""Recipe 4: a model CLI in a deny-all guest, with the model API and the agent's tools, and no key of its own.
 
-The guest runs Anthropic's CLI (the stack's SB_CLAUDE_BIN) against the gateway: `model.messages` is a route to the
+The guest runs Anthropic's CLI (the stack's HOSTSIDE_CLAUDE_BIN) against the gateway: `model.messages` is a route to the
 model API, with the API key in a file only the gateway reads (the CLI is given a dummy), and `tools.mcp` is the agent's
 own tool server (recipe 3). Here the model is the stack's stand-in, which scripts one tool call and then repeats the
-tool's answer. On a stack started with SB_HOLD_MODEL_* (a real model API) this recipe refuses to run (exit 2): it
+tool's answer. On a stack started with HOSTSIDE_HOLD_MODEL_* (a real model API) this recipe refuses to run (exit 2): it
 asserts the stand-in's echo and would spend money.
-    python3 scripts/recipes/04_model_cli_in_a_guest.py --dir "$SB_HOLD_DIR"
-Needs the stack started with SB_CLAUDE_BIN=&lt;the CLI's file&gt;; without it the recipe says so and skips.
+    python3 scripts/recipes/04_model_cli_in_a_guest.py --dir "$HOSTSIDE_HOLD_DIR"
+Needs the stack started with HOSTSIDE_CLAUDE_BIN=&lt;the CLI's file&gt;; without it the recipe says so and skips.
 """</span>
 <span class="hl-keyword">import</span> json
 <span class="hl-keyword">from</span> rlib <span class="hl-keyword">import</span> GATEWAY_UID<span class="hl-punct">,</span> STAND_IN_MODEL<span class="hl-punct">,</span> ToolServer<span class="hl-punct">,</span> expect<span class="hl-punct">,</span> open_stack<span class="hl-punct">,</span> say<span class="hl-punct">,</span> skip
 
 stack <span class="hl-punct">=</span> open_stack<span class="hl-punct">(</span><span class="hl-punct">)</span>
 <span class="hl-keyword">if</span> <span class="hl-string">"agent"</span> <span class="hl-keyword">not</span> <span class="hl-keyword">in</span> stack<span class="hl-punct">.</span>status<span class="hl-punct">(</span><span class="hl-punct">)</span><span class="hl-punct">[</span><span class="hl-string">"grant_sets"</span><span class="hl-punct">]</span><span class="hl-punct">:</span>
-    skip<span class="hl-punct">(</span><span class="hl-string">"this stack has no grant set `agent`: start it with SB_CLAUDE_BIN=&lt;the CLI's file&gt; (docs/recipes.md, recipe 4)"</span><span class="hl-punct">)</span>
+    skip<span class="hl-punct">(</span><span class="hl-string">"this stack has no grant set `agent`: start it with HOSTSIDE_CLAUDE_BIN=&lt;the CLI's file&gt; (docs/recipes.md, recipe 4)"</span><span class="hl-punct">)</span>
 
 tools <span class="hl-punct">=</span> ToolServer<span class="hl-punct">(</span>stack<span class="hl-punct">.</span>tool_sock<span class="hl-punct">,</span> <span class="hl-punct">{</span><span class="hl-string">"whoami"</span><span class="hl-punct">:</span> <span class="hl-keyword">lambda</span> arguments<span class="hl-punct">,</span> who<span class="hl-punct">:</span> <span class="hl-string">"caller "</span> <span class="hl-punct">+</span> who<span class="hl-punct">[</span><span class="hl-string">"capability-caller"</span><span class="hl-punct">]</span> <span class="hl-punct">+</span> <span class="hl-string">", sandbox "</span> <span class="hl-punct">+</span> who<span class="hl-punct">[</span><span class="hl-string">"capability-sandbox"</span><span class="hl-punct">]</span><span class="hl-punct">}</span><span class="hl-punct">,</span> <span class="hl-punct">[</span>GATEWAY_UID<span class="hl-punct">]</span><span class="hl-punct">)</span>
 <span class="hl-keyword">try</span><span class="hl-punct">:</span>
@@ -354,11 +354,11 @@ tools <span class="hl-punct">=</span> ToolServer<span class="hl-punct">(</span>s
         code<span class="hl-punct">,</span> out<span class="hl-punct">,</span> err <span class="hl-punct">=</span> sb<span class="hl-punct">.</span>run<span class="hl-punct">(</span><span class="hl-string">"mkdir -p /work/sandbox &amp;&amp; cp /opt/bundle/claude /work/sandbox/claude &amp;&amp; chmod 0755 /work/sandbox/claude &amp;&amp; HOME=/home/sandbox /work/sandbox/claude --version"</span><span class="hl-punct">,</span> <span class="hl-number">180000</span><span class="hl-punct">)</span>
         expect<span class="hl-punct">(</span>code <span class="hl-punct">==</span> <span class="hl-number">0</span><span class="hl-punct">,</span> <span class="hl-string">"the CLI is in the guest (a read-only bundle disk), version "</span> <span class="hl-punct">+</span> out<span class="hl-punct">.</span>strip<span class="hl-punct">(</span><span class="hl-punct">)</span><span class="hl-punct">,</span> err<span class="hl-punct">[</span><span class="hl-punct">-</span><span class="hl-number">200</span><span class="hl-punct">:</span><span class="hl-punct">]</span><span class="hl-punct">)</span>
 
-        base <span class="hl-punct">=</span> <span class="hl-string">"http://127.0.0.1:18787"</span>      <span class="hl-comment"># sb-cap-relay: a TCP port in the guest that forwards to $SB_CAP_SOCK, for clients that cannot speak to a socket</span>
+        base <span class="hl-punct">=</span> <span class="hl-string">"http://127.0.0.1:18787"</span>      <span class="hl-comment"># hostside-gateway-relay: a TCP port in the guest that forwards to $HOSTSIDE_CAP_SOCK, for clients that cannot speak to a socket</span>
         mcp_json <span class="hl-punct">=</span> json<span class="hl-punct">.</span>dumps<span class="hl-punct">(</span><span class="hl-punct">{</span><span class="hl-string">"mcpServers"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span><span class="hl-string">"bot"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span><span class="hl-string">"type"</span><span class="hl-punct">:</span> <span class="hl-string">"http"</span><span class="hl-punct">,</span> <span class="hl-string">"url"</span><span class="hl-punct">:</span> base <span class="hl-punct">+</span> <span class="hl-string">"/call/tools.mcp/mcp"</span><span class="hl-punct">}</span><span class="hl-punct">}</span><span class="hl-punct">}</span><span class="hl-punct">)</span>
-        code<span class="hl-punct">,</span> out<span class="hl-punct">,</span> err <span class="hl-punct">=</span> sb<span class="hl-punct">.</span>run<span class="hl-punct">(</span><span class="hl-string">f"cd /work/sandbox; setsid sb-cap-relay --port 18787 &gt; relay.log 2&gt;&amp;1 &lt; /dev/null &amp;\n"</span>
+        code<span class="hl-punct">,</span> out<span class="hl-punct">,</span> err <span class="hl-punct">=</span> sb<span class="hl-punct">.</span>run<span class="hl-punct">(</span><span class="hl-string">f"cd /work/sandbox; setsid hostside-gateway-relay --port 18787 &gt; relay.log 2&gt;&amp;1 &lt; /dev/null &amp;\n"</span>
                                 <span class="hl-string">"for i in $(seq 1 50); do (exec 3&lt;&gt;/dev/tcp/127.0.0.1/18787) 2&gt;/dev/null &amp;&amp; exit 0; sleep 0.1; done; cat relay.log; exit 1"</span><span class="hl-punct">)</span>
-        expect<span class="hl-punct">(</span>code <span class="hl-punct">==</span> <span class="hl-number">0</span><span class="hl-punct">,</span> <span class="hl-string">"sb-cap-relay is listening in the guest"</span><span class="hl-punct">,</span> out<span class="hl-punct">[</span><span class="hl-punct">-</span><span class="hl-number">200</span><span class="hl-punct">:</span><span class="hl-punct">]</span> <span class="hl-punct">+</span> err<span class="hl-punct">[</span><span class="hl-punct">-</span><span class="hl-number">200</span><span class="hl-punct">:</span><span class="hl-punct">]</span><span class="hl-punct">)</span>
+        expect<span class="hl-punct">(</span>code <span class="hl-punct">==</span> <span class="hl-number">0</span><span class="hl-punct">,</span> <span class="hl-string">"hostside-gateway-relay is listening in the guest"</span><span class="hl-punct">,</span> out<span class="hl-punct">[</span><span class="hl-punct">-</span><span class="hl-number">200</span><span class="hl-punct">:</span><span class="hl-punct">]</span> <span class="hl-punct">+</span> err<span class="hl-punct">[</span><span class="hl-punct">-</span><span class="hl-number">200</span><span class="hl-punct">:</span><span class="hl-punct">]</span><span class="hl-punct">)</span>
         code<span class="hl-punct">,</span> out<span class="hl-punct">,</span> err <span class="hl-punct">=</span> sb<span class="hl-punct">.</span>run<span class="hl-punct">(</span><span class="hl-string">f"""cd /work/sandbox &amp;&amp; echo '{mcp_json}' &gt; mcp.json
             export HOME=/home/sandbox CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 NO_COLOR=1 ENABLE_TOOL_SEARCH=false \\
                    ANTHROPIC_API_KEY=guest-dummy-key ANTHROPIC_BASE_URL={base}/call/model.messages
@@ -380,7 +380,7 @@ profile. The guest never held a key.</p>
 <p><strong>Limits.</strong> The gateway does not read a messages body, so it cannot hold a model to one name or tell a tool use from
 text: it counts calls and enforces body sizes. Say which model to use in the CLI's flags, and put the spend limit on the
 key. The recipe's model is a stand-in that scripts one tool use; it shows the plumbing, not a model.</p>
-<p><strong>The real service.</strong> <code>SB_HOLD_MODEL_BASE</code>, <code>SB_HOLD_MODEL_KEY_FILE</code> and <code>SB_HOLD_MODEL_PER_DAY</code> put a real model API
+<p><strong>The real service.</strong> <code>HOSTSIDE_HOLD_MODEL_BASE</code>, <code>HOSTSIDE_HOLD_MODEL_KEY_FILE</code> and <code>HOSTSIDE_HOLD_MODEL_PER_DAY</code> put a real model API
 behind <code>model.messages</code>, with an API key in a file; this recipe will then refuse to run (exit 2), because it
 asserts the stand-in's scripted answer and would spend money. An API key is the one pattern shown here: do not run
 an agent that others can instruct on someone's personal or subscription credentials.</p>
@@ -389,7 +389,7 @@ an agent that others can instruct on someone's personal or subscription credenti
 use the agent's tools and the model), but cannot push or open a pull request. When there is something to publish, the agent (the one that holds the broker's
 socket) widens that sandbox's grants with <code>PUT /v1/sandboxes/&lt;name&gt;/grants</code>, the sandbox pushes, and the agent
 narrows it again. What a sandbox may do is whatever its grant set is at that moment, set from outside.</p>
-<p><strong>Start the stack:</strong> with <code>SB_CLAUDE_BIN</code>, the narrow set is <code>think</code> and the wide one <code>agent</code>; without it, <code>read</code> and <code>work</code>.
+<p><strong>Start the stack:</strong> with <code>HOSTSIDE_CLAUDE_BIN</code>, the narrow set is <code>think</code> and the wide one <code>agent</code>; without it, <code>read</code> and <code>work</code>.
 The recipe prints which.</p>
 <!-- script: 05_narrow_then_wide.py -->
 <pre tabindex="0"><code class="language-python"><span class="hl-comment">#!/usr/bin/env python3</span>
@@ -399,8 +399,8 @@ A sandbox holds a small grant set while the agent works in it: it can read the c
 agent's tools and the model), but cannot push or open a pull request. To publish, the agent (the process that holds the broker's socket) widens the sandbox's
 grants with PUT /v1/sandboxes/&lt;name&gt;/grants, the sandbox pushes, and the agent narrows it again. The sandbox never
 holds a credential, and what it may do is whatever the broker's grant sets say at that moment.
-    python3 scripts/recipes/05_narrow_then_wide.py --dir "$SB_HOLD_DIR"
-With SB_CLAUDE_BIN the narrow set is `think` (reads, the agent's tools and the model) and the wide one `agent`; without it
+    python3 scripts/recipes/05_narrow_then_wide.py --dir "$HOSTSIDE_HOLD_DIR"
+With HOSTSIDE_CLAUDE_BIN the narrow set is `think` (reads, the agent's tools and the model) and the wide one `agent`; without it
 they are `read` and `work`. The recipe says which.
 """</span>
 <span class="hl-keyword">import</span> secrets
@@ -460,10 +460,10 @@ The program is built and run after the cut. What the recipe does not show, becau
 script: <code>cargo fetch</code> only downloads, so a dependency's build script would first run in the build, after the cut too.</p>
 <p><strong>Start the stack:</strong> a stack of its own (stop the other first, or use another directory), with a profile and bigger
 sandboxes:</p>
-<pre tabindex="0"><code class="language-sh"><span class="hl-var">SB_HOLD_PROFILES</span><span class="hl-punct">=</span>deps-rust <span class="hl-var">SB_HOLD_PROFILE_OPEN_SECS</span><span class="hl-punct">=</span><span class="hl-number">1800</span> <span class="hl-var">SB_HOLD_MEM_MB_MAX</span><span class="hl-punct">=</span><span class="hl-number">4096</span> <span class="hl-var">SB_HOLD_DISK_MB_MAX</span><span class="hl-punct">=</span><span class="hl-number">24576</span> <span class="hl-var">SB_HOLD</span><span class="hl-punct">=</span><span class="hl-number">1</span> scripts/kvm_proof.sh
+<pre tabindex="0"><code class="language-sh"><span class="hl-var">HOSTSIDE_HOLD_PROFILES</span><span class="hl-punct">=</span>deps-rust <span class="hl-var">HOSTSIDE_HOLD_PROFILE_OPEN_SECS</span><span class="hl-punct">=</span><span class="hl-number">1800</span> <span class="hl-var">HOSTSIDE_HOLD_MEM_MB_MAX</span><span class="hl-punct">=</span><span class="hl-number">4096</span> <span class="hl-var">HOSTSIDE_HOLD_DISK_MB_MAX</span><span class="hl-punct">=</span><span class="hl-number">24576</span> <span class="hl-var">HOSTSIDE_HOLD</span><span class="hl-punct">=</span><span class="hl-number">1</span> scripts/kvm_proof.sh
 </code></pre>
-<p>then <code>python3 scripts/recipes/06_rust_build_in_a_window.py --dir "$SB_HOLD_DIR" --real-network</code>. On a stack without
-these switches the recipe prints which are missing and exits 3. <code>SB_HOLD_PROFILE_OPEN_SECS</code> (301 to 86400; 900
+<p>then <code>python3 scripts/recipes/06_rust_build_in_a_window.py --dir "$HOSTSIDE_HOLD_DIR" --real-network</code>. On a stack without
+these switches the recipe prints which are missing and exits 3. <code>HOSTSIDE_HOLD_PROFILE_OPEN_SECS</code> (301 to 86400; 900
 without it) is how long a sandbox may stay on a <code>deps-*</code> profile; the recipe needs seconds, a real project's fetch
 may need the longer window. The two sizes are ceilings for the agent <code>dev</code>; a create still asks for what it wants.</p>
 <!-- script: 06_rust_build_in_a_window.py -->
@@ -477,8 +477,8 @@ does nothing without --real-network.
 A sandbox starts on `deny-all`. The agent opens the profile `deps-rust` (an allowlist of the registry's two hosts),
 the guest runs `cargo fetch`, the agent cuts the sandbox back to `deny-all`, and the build runs offline: what is
 compiled and run has no network.
-    python3 scripts/recipes/06_rust_build_in_a_window.py --dir "$SB_HOLD_DIR" --real-network
-Needs the stack started with SB_HOLD_PROFILES=deps-rust SB_HOLD_MEM_MB_MAX=4096 SB_HOLD_DISK_MB_MAX=24576 (see the
+    python3 scripts/recipes/06_rust_build_in_a_window.py --dir "$HOSTSIDE_HOLD_DIR" --real-network
+Needs the stack started with HOSTSIDE_HOLD_PROFILES=deps-rust HOSTSIDE_HOLD_MEM_MB_MAX=4096 HOSTSIDE_HOLD_DISK_MB_MAX=24576 (see the
 page); without them the recipe says so and skips.
 """</span>
 <span class="hl-keyword">import</span> json
@@ -488,7 +488,7 @@ stack <span class="hl-punct">=</span> open_stack<span class="hl-punct">(</span><
 status <span class="hl-punct">=</span> stack<span class="hl-punct">.</span>status<span class="hl-punct">(</span><span class="hl-punct">)</span>
 caps <span class="hl-punct">=</span> status<span class="hl-punct">[</span><span class="hl-string">"caps"</span><span class="hl-punct">]</span>
 <span class="hl-keyword">if</span> <span class="hl-string">"deps-rust"</span> <span class="hl-keyword">not</span> <span class="hl-keyword">in</span> status<span class="hl-punct">[</span><span class="hl-string">"profiles"</span><span class="hl-punct">]</span> <span class="hl-keyword">or</span> caps<span class="hl-punct">[</span><span class="hl-string">"mem_mb_max"</span><span class="hl-punct">]</span> <span class="hl-punct">&lt;</span> <span class="hl-number">4096</span> <span class="hl-keyword">or</span> caps<span class="hl-punct">[</span><span class="hl-string">"disk_mb_max"</span><span class="hl-punct">]</span> <span class="hl-punct">&lt;</span> <span class="hl-number">24576</span><span class="hl-punct">:</span>
-    skip<span class="hl-punct">(</span><span class="hl-string">"this stack has no profile `deps-rust`, or only small sandboxes: start it with SB_HOLD_PROFILES=deps-rust SB_HOLD_MEM_MB_MAX=4096 SB_HOLD_DISK_MB_MAX=24576 (docs/recipes.md, recipe 6)"</span><span class="hl-punct">)</span>
+    skip<span class="hl-punct">(</span><span class="hl-string">"this stack has no profile `deps-rust`, or only small sandboxes: start it with HOSTSIDE_HOLD_PROFILES=deps-rust HOSTSIDE_HOLD_MEM_MB_MAX=4096 HOSTSIDE_HOLD_DISK_MB_MAX=24576 (docs/recipes.md, recipe 6)"</span><span class="hl-punct">)</span>
 <span class="hl-keyword">if</span> <span class="hl-keyword">not</span> stack<span class="hl-punct">.</span>real_network<span class="hl-punct">:</span>
     skip<span class="hl-punct">(</span><span class="hl-string">"this recipe makes real requests to the public crate registry: to run it, add --real-network"</span><span class="hl-punct">)</span>
 
@@ -548,18 +548,19 @@ recipe closes its own window and does not wait for that.</p>
 an allowed host could carry the workspace out to it, so open it for the fetch and for nothing else. A client cannot
 renew a window, only cut it and open it again. Two guests may run at once, so the stack writes the runner a memory
 budget for two of the ceiling, and a disk is a sparse file that grows as the guest writes: the real limit is the
-disk under the stack. The registry's hosts are a closed set of the held stack's (<code>SB_HOLD_PROFILES</code> takes names, not hosts); a
+disk under the stack. The registry's hosts are a closed set of the held stack's (<code>HOSTSIDE_HOLD_PROFILES</code> takes names, not hosts); a
 deployment lists its own in the broker's config.</p>
 <h2 id="7-a-host-program-reaches-a-service-inside-the-sandbox">7. A host program reaches a service inside the sandbox</h2>
 <p><strong>What it shows.</strong> A service that runs inside the guest, started by a command with <code>detach: true</code> and listening on
 the guest's own loopback: <code>python3 -m http.server</code> on <code>127.0.0.1:8080</code>, serving a file under <code>/work</code>. Nothing outside
 the guest can reach that port, and the guest's network is <code>deny-all</code>. A program on the host reaches it through the
-broker: <code>POST /v1/sandboxes/&lt;name&gt;/stream?port=8080</code> with <code>Connection: upgrade</code> and <code>Upgrade: sb-stream</code> on the
+broker: <code>POST /v1/sandboxes/&lt;name&gt;/stream?port=8080</code> with <code>Connection: upgrade</code> and <code>Upgrade: hostside-stream</code> (the recipe still sends <code>sb-stream</code>, its old name, so it works
+with a broker of the last release too) on the
 agent's socket answers <code>101</code>, and from there the connection is raw bytes in both ways, one connection to the service.
 The recipe writes a plain HTTP/1.0 request to it, ends its half, and reads the answer with a bound on the bytes.
 Then a second service, on another port, that reads until EOF and answers with the count of bytes it read: the recipe
 sends N bytes, ends its half, and expects N back, which shows that the client's half-close reached the service (the
-broker sends the guest a finish). Then <a href="https://github.com/storkme/hostside/blob/main/scripts/sb_forward.py">scripts/sb_forward.py</a> listens on a socket of its
+broker sends the guest a finish). Then <a href="https://github.com/storkme/hostside/blob/main/scripts/hostside_forward.py">scripts/hostside_forward.py</a> listens on a socket of its
 own and opens a stream per connection, so an ordinary client (curl, a browser, a database client) uses the service
 without knowing the broker is there: two requests over its Unix socket, and the half-close check once more over its
 TCP one (port 0: the system's pick, which its log says). It waits for the services to listen with a check command in
@@ -571,14 +572,14 @@ the guest (bash's <code>/dev/tcp</code>), not with a stream: a stream to a port 
 
 The service is `python3 -m http.server` on the guest's own loopback (127.0.0.1:8080), started detached by a command,
 serving a file under /work. The host reaches it through the broker: POST /v1/sandboxes/&lt;name&gt;/stream?port=8080 with
-`Connection: upgrade` and `Upgrade: sb-stream` on the agent's socket answers 101, and from there the connection is raw
+`Connection: upgrade` and `Upgrade: hostside-stream` (sent here as `sb-stream`, its old name, until the next release) on the agent's socket answers 101, and from there the connection is raw
 bytes both ways, one connection to the service. The recipe writes a plain HTTP/1.0 GET to it and reads the answer with
-a bound on the bytes (a stream is not byte-capped), then puts scripts/sb_forward.py in front of the same service for an
+a bound on the bytes (a stream is not byte-capped), then puts scripts/hostside_forward.py in front of the same service for an
 ordinary client. A second service, on another port, reads until EOF and answers with the count of bytes it read: the
 client's half-close has to travel (the broker sends the guest a finish), so the recipe sends N bytes, ends its half,
 and expects N back, directly and through the forwarder. The sandbox is on deny-all, the default profile, with no
 grants: the service has the sandbox's network, which is none.
-    python3 scripts/recipes/07_reach_a_service_in_a_guest.py --dir "$SB_HOLD_DIR"
+    python3 scripts/recipes/07_reach_a_service_in_a_guest.py --dir "$HOSTSIDE_HOLD_DIR"
 """</span>
 <span class="hl-keyword">import</span> json
 <span class="hl-keyword">import</span> os
@@ -593,7 +594,8 @@ grants: the service has the sandbox's network, which is none.
 
 stack <span class="hl-punct">=</span> open_stack<span class="hl-punct">(</span><span class="hl-punct">)</span>
 PORT<span class="hl-punct">,</span> TEXT<span class="hl-punct">,</span> LIMIT <span class="hl-punct">=</span> <span class="hl-number">8080</span><span class="hl-punct">,</span> <span class="hl-string">"hello from inside the sandbox\n"</span><span class="hl-punct">,</span> <span class="hl-number">65536</span>   <span class="hl-comment"># LIMIT: the most this client reads of a service it does not trust</span>
-FORWARDER <span class="hl-punct">=</span> os<span class="hl-punct">.</span>path<span class="hl-punct">.</span>join<span class="hl-punct">(</span>os<span class="hl-punct">.</span>path<span class="hl-punct">.</span>dirname<span class="hl-punct">(</span>os<span class="hl-punct">.</span>path<span class="hl-punct">.</span>abspath<span class="hl-punct">(</span>__file__<span class="hl-punct">)</span><span class="hl-punct">)</span><span class="hl-punct">,</span> <span class="hl-string">".."</span><span class="hl-punct">,</span> <span class="hl-string">"sb_forward.py"</span><span class="hl-punct">)</span>
+FORWARDER <span class="hl-punct">=</span> os<span class="hl-punct">.</span>path<span class="hl-punct">.</span>join<span class="hl-punct">(</span>os<span class="hl-punct">.</span>path<span class="hl-punct">.</span>dirname<span class="hl-punct">(</span>os<span class="hl-punct">.</span>path<span class="hl-punct">.</span>abspath<span class="hl-punct">(</span>__file__<span class="hl-punct">)</span><span class="hl-punct">)</span><span class="hl-punct">,</span> <span class="hl-string">".."</span><span class="hl-punct">,</span> <span class="hl-string">"hostside_forward.py"</span><span class="hl-punct">)</span>
+<span class="hl-comment"># compat(HS-36): switch to hostside-stream when compat goes (a broker of the last release knows only sb-stream)</span>
 UPGRADE <span class="hl-punct">=</span> <span class="hl-punct">{</span><span class="hl-string">"Connection"</span><span class="hl-punct">:</span> <span class="hl-string">"upgrade"</span><span class="hl-punct">,</span> <span class="hl-string">"Upgrade"</span><span class="hl-punct">:</span> <span class="hl-string">"sb-stream"</span><span class="hl-punct">}</span>
 N <span class="hl-punct">=</span> <span class="hl-number">256</span> <span class="hl-punct">*</span> <span class="hl-number">256</span>                                                          <span class="hl-comment"># the half-close check's bytes: 64 KiB, every value 256 times</span>
 PAYLOAD <span class="hl-punct">=</span> bytes<span class="hl-punct">(</span>range<span class="hl-punct">(</span><span class="hl-number">256</span><span class="hl-punct">)</span><span class="hl-punct">)</span> <span class="hl-punct">*</span> <span class="hl-number">256</span>
@@ -623,6 +625,7 @@ while True:
     s <span class="hl-punct">=</span> socket<span class="hl-punct">.</span>socket<span class="hl-punct">(</span>socket<span class="hl-punct">.</span>AF_UNIX<span class="hl-punct">,</span> socket<span class="hl-punct">.</span>SOCK_STREAM<span class="hl-punct">)</span>
     s<span class="hl-punct">.</span>settimeout<span class="hl-punct">(</span><span class="hl-number">30</span><span class="hl-punct">)</span>
     s<span class="hl-punct">.</span>connect<span class="hl-punct">(</span>stack<span class="hl-punct">.</span>api_sock<span class="hl-punct">)</span>
+    <span class="hl-comment"># compat(HS-36): switch to hostside-stream when compat goes (a broker of the last release knows only sb-stream)</span>
     s<span class="hl-punct">.</span>sendall<span class="hl-punct">(</span><span class="hl-string">f"POST /v1/sandboxes/{sb.name}/stream?{query} HTTP/1.1\r\nHost: broker\r\n"</span>
               <span class="hl-string">"Connection: upgrade\r\nUpgrade: sb-stream\r\nContent-Length: 0\r\n\r\n"</span><span class="hl-punct">.</span>encode<span class="hl-punct">(</span><span class="hl-punct">)</span><span class="hl-punct">)</span>
     head <span class="hl-punct">=</span> <span class="hl-string">b""</span>
@@ -735,7 +738,7 @@ while True:
         expect<span class="hl-punct">(</span>st <span class="hl-punct">==</span> <span class="hl-number">403</span> <span class="hl-keyword">and</span> code <span class="hl-punct">==</span> <span class="hl-string">"broker_refused"</span><span class="hl-punct">,</span> <span class="hl-string">"the broker: a Unix socket outside /run/ and /work/"</span><span class="hl-punct">,</span> <span class="hl-string">f"{st} {out}"</span><span class="hl-punct">)</span>
         say<span class="hl-punct">(</span><span class="hl-string">f"  {st} {out}"</span><span class="hl-punct">)</span>
 
-        say<span class="hl-punct">(</span><span class="hl-string">"\nthrough scripts/sb_forward.py, as an ordinary client (http.client over its Unix socket; a socket over its TCP one):"</span><span class="hl-punct">)</span>
+        say<span class="hl-punct">(</span><span class="hl-string">"\nthrough scripts/hostside_forward.py, as an ordinary client (http.client over its Unix socket; a socket over its TCP one):"</span><span class="hl-punct">)</span>
         <span class="hl-keyword">with</span> tempfile<span class="hl-punct">.</span>TemporaryDirectory<span class="hl-punct">(</span><span class="hl-punct">)</span> <span class="hl-keyword">as</span> tmp<span class="hl-punct">:</span>
             listen<span class="hl-punct">,</span> log<span class="hl-punct">,</span> tcp_log <span class="hl-punct">=</span> os<span class="hl-punct">.</span>path<span class="hl-punct">.</span>join<span class="hl-punct">(</span>tmp<span class="hl-punct">,</span> <span class="hl-string">"forward.sock"</span><span class="hl-punct">)</span><span class="hl-punct">,</span> os<span class="hl-punct">.</span>path<span class="hl-punct">.</span>join<span class="hl-punct">(</span>tmp<span class="hl-punct">,</span> <span class="hl-string">"forwarder.log"</span><span class="hl-punct">)</span><span class="hl-punct">,</span> os<span class="hl-punct">.</span>path<span class="hl-punct">.</span>join<span class="hl-punct">(</span>tmp<span class="hl-punct">,</span> <span class="hl-string">"forwarder-tcp.log"</span><span class="hl-punct">)</span>
             fwd <span class="hl-punct">=</span> <span class="hl-punct">[</span>sys<span class="hl-punct">.</span>executable<span class="hl-punct">,</span> FORWARDER<span class="hl-punct">,</span> <span class="hl-string">"--sock"</span><span class="hl-punct">,</span> stack<span class="hl-punct">.</span>api_sock<span class="hl-punct">,</span> <span class="hl-string">"--sandbox"</span><span class="hl-punct">,</span> sb<span class="hl-punct">.</span>name<span class="hl-punct">]</span>
@@ -790,17 +793,17 @@ count once more over TCP; their logs show every stream opened and closed, and th
 Unix one's socket gone with it (the forwarders are stopped before the sandbox).</p>
 <p><strong>What is refused, and by whom.</strong> The broker, before the guest is asked: port 1080, <code>403 broker_refused</code>, the bridge
 on the guest's loopback through which every guest tool reaches its proxy (port 2500, the agent's own vsock port, and
-the reserved directories <code>/run/sb</code> and <code>/work/.sb</code>, with anything under them: <code>/run/sb</code> is the agent's, holding
-<code>/run/sb/cap.sock</code>, the guest's end of every capability call; <code>/work/.sb</code> is the agent's too, root's <code>0700</code>, where
+the reserved directories <code>/run/hostside</code> and <code>/work/.sb</code>, with anything under them: <code>/run/hostside</code> is the agent's, holding
+<code>/run/hostside/cap.sock</code>, the guest's end of every capability call; <code>/work/.sb</code> is the agent's too, root's <code>0700</code>, where
 uploads are staged, the overlay's upper lives and commands keep their logs); and a Unix socket outside <code>/run/</code> and
 <code>/work/</code>, <code>403 broker_refused</code>. The guest's agent: a port nothing listens on, which comes back <code>502 broker_upstream</code>
 (<code>could not connect to the guest target</code>: the agent's <code>io_error</code>, a failure of the guest, not a refusal). And the
 forwarder itself: a listener on anything but loopback, or on a port no TCP has.</p>
 <p><strong>Limits.</strong> A stream is opened by the host, and only by a caller of the agent's own socket: the guest cannot open
 one toward the host (its ways out are its proxy, by name, under its profile, and, where it has grants,
-<code>/run/sb/cap.sock</code>, the capability socket of <em>Capabilities</em>). A stream's target is in the guest, reached through the
+<code>/run/hostside/cap.sock</code>, the capability socket of <em>Capabilities</em>). A stream's target is in the guest, reached through the
 guest's agent alone: it is never a socket of the runner's or the capability gateway's (the broker does dial the
-runner's own API socket, <code>/run/sb-runner/api.sock</code>, for every create and call, a stream included; that is the road,
+runner's own API socket, <code>/run/hostside-runner/api.sock</code>, for every create and call, a stream included; that is the road,
 not the target). Each stream is one connection to the service and holds one of the agent's <code>long_calls_max</code> slots
 while it is open, so a client closes what it opens. A stream is not byte-capped (<code>stream_byte_cap</code> is for command
 output and file reads), so a client of a service it does not trust bounds what it reads itself, as the recipe does.
@@ -813,7 +816,7 @@ grants, and nothing more: a hostile one reaches what <code>deny-all</code> allow
 uploaded, and may call the sandbox's grants (this sandbox has none).</p>
 <h2 id="to-come">To come</h2>
 <ul>
-<li>The real code host with a list of repositories (<code>SB_HOLD_GH_REPO</code> takes one, or up to four, separated by commas):
+<li>The real code host with a list of repositories (<code>HOSTSIDE_HOLD_GH_REPO</code> takes one, or up to four, separated by commas):
 no recipe yet. It cannot run on the stand-in, and every repository of the list is pushable under the prefix by any
 sandbox that holds <code>git.push</code>.</li>
 <li>A shared branch for several sessions: no recipe yet. The guest's git helper refuses an unforced non-fast-forward

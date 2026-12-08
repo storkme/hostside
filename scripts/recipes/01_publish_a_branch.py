@@ -4,7 +4,7 @@
 The sandbox is a Firecracker guest with no network and no credential. Everything it does to the code host goes
 through the gateway, which holds the GitHub App key and decides what a call may do: here, one repository and
 branches under `bot/`.
-    python3 scripts/recipes/01_publish_a_branch.py --dir "$SB_HOLD_DIR"
+    python3 scripts/recipes/01_publish_a_branch.py --dir "$HOSTSIDE_HOLD_DIR"
 """
 import secrets
 import json

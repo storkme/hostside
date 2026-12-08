@@ -11,8 +11,8 @@ use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 
-use sb_proto::frame;
-use sb_proto::proto::ty;
+use hostside_proto::frame;
+use hostside_proto::proto::ty;
 
 use crate::conn::Conn;
 use crate::vsock::Stream;

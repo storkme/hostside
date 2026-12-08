@@ -1,4 +1,4 @@
-//! `sb-cap --check-config` and the start, on what the owner decided on
+//! `hostside-gateway --check-config` and the start, on what the owner decided on
 //! 2026-12-06: a capability's ceiling takes its kind's default for every key
 //! it leaves out, and the check prints, per capability, the ceiling in force
 //! and which keys came from the default; and `[host_callers.<name>]` is the
@@ -12,11 +12,11 @@ use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use sb_cap_gateway::config::Config;
+use hostside_gateway::config::Config;
 
 mod common;
 
-const BIN: &str = env!("CARGO_BIN_EXE_sb-cap");
+const BIN: &str = env!("CARGO_BIN_EXE_hostside-gateway");
 const OLD: &str = "`agents` is now `host_callers`; the old name is accepted for now";
 const BOTH: &str = "the config gives `agents` and `host_callers`: `agents` is now `host_callers`, so give `host_callers` alone";
 
@@ -81,7 +81,7 @@ const CEILINGS: [&str; 3] = [
     "capabilities.\"notes.whole\": ceiling in force: per_day = 7, per_minute = 3, concurrent = 1, body_max_bytes = 5, response_max_bytes = 6; from the backend default: none",
     "capabilities.\"notes.write\": ceiling in force: per_day = 50, per_minute = 10, concurrent = 2, body_max_bytes = 65536, response_max_bytes = 1048576; from the backend default: per_minute, concurrent, body_max_bytes, response_max_bytes",
 ];
-const PULL_WARNING: &str = "sb-cap: WARNING: capabilities.hub.pr creates pull requests (POST .../pulls) without github_pull_head_key: a caller may open one from any branch of the repository";
+const PULL_WARNING: &str = "hostside-gateway: WARNING: capabilities.hub.pr creates pull requests (POST .../pulls) without github_pull_head_key: a caller may open one from any branch of the repository";
 const OK: &str = "ok: 3 capabilities, 1 upstreams, 1 host agents";
 
 #[test]
@@ -98,7 +98,7 @@ fn check_config_prints_each_ceiling_in_force_and_its_defaulted_keys() {
     let out = check(&file);
     assert!(out.status.success());
     assert_eq!(lines(&out.stdout), [CEILINGS[0], CEILINGS[1], CEILINGS[2], OK]);
-    assert_eq!(lines(&out.stderr), [format!("sb-cap: WARNING: {}: {OLD}", file.display())]);
+    assert_eq!(lines(&out.stderr), [format!("hostside-gateway: WARNING: {}: {OLD}", file.display())]);
     // Once: the check does not say it a second time for the host caller's own rules.
     assert_eq!(String::from_utf8_lossy(&out.stderr).matches(OLD).count(), 1);
 }
@@ -187,12 +187,12 @@ listen = {{ path = "{d}/agents/a.sock", uid = {} }}
 fn a_config_with_both_names_is_refused_in_one_line_naming_both() {
     let dir = tempfile::tempdir().unwrap();
     let mut text = config(dir.path(), "host_callers", "");
-    text.push_str("[agents.b]\nlisten = { path = \"/run/sb-cap/b.sock\", uid = 1000 }\n");
+    text.push_str("[agents.b]\nlisten = { path = \"/run/hostside-gateway/b.sock\", uid = 1000 }\n");
     let file = written(dir.path(), &text);
     let out = check(&file);
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(out.stdout, b"", "nothing is said of ceilings the config does not hold");
-    assert_eq!(lines(&out.stderr), [format!("sb-cap: {}: {BOTH}", file.display())]);
+    assert_eq!(lines(&out.stderr), [format!("hostside-gateway: {}: {BOTH}", file.display())]);
 }
 
 #[test]
@@ -224,23 +224,23 @@ fn check_config_says_none_for_a_ceiling_written_whole_as_before() {
     let file = written(dir.path(), &text);
     let out = check(&file);
     assert_eq!(out.status.code(), Some(1));
-    assert_eq!(lines(&out.stderr), ["sb-cap: host_callers.a.grants.\"notes.old\": over_ceiling"]);
+    assert_eq!(lines(&out.stderr), ["hostside-gateway: host_callers.a.grants.\"notes.old\": over_ceiling"]);
 }
 
 #[test]
 fn audit_says_the_old_names_warning_as_the_check_does() {
-    // `sb-cap audit` loads the config as `--check-config` does, and warns of an old key the
+    // `hostside-gateway audit` loads the config as `--check-config` does, and warns of an old key the
     // same way, before its rows; its answer is the same as with the new name.
     let dir = tempfile::tempdir().unwrap();
     // An audit's database, made as the gateway makes it, so that the rows read is an empty one.
-    let store = sb_cap_gateway::store::Store::open(&dir.path().join("audit.db"), 30).unwrap();
+    let store = hostside_gateway::store::Store::open(&dir.path().join("audit.db"), 30).unwrap();
     store.flush_blocking();
     drop(store);
     let file = written(dir.path(), &config(dir.path(), "agents", ""));
     let out = Command::new(BIN).arg("audit").arg("--config").arg(&file).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(out.stdout, b"", "no rows");
-    assert_eq!(lines(&out.stderr), [format!("sb-cap: WARNING: {}: {OLD}", file.display())]);
+    assert_eq!(lines(&out.stderr), [format!("hostside-gateway: WARNING: {}: {OLD}", file.display())]);
     let file = written(dir.path(), &config(dir.path(), "host_callers", ""));
     let out = Command::new(BIN).arg("audit").arg("--config").arg(&file).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -256,7 +256,7 @@ fn a_grant_is_judged_against_the_default_ceiling() {
         let out = check(&file);
         assert_eq!(out.status.success(), ok, "{limits}: {}", String::from_utf8_lossy(&out.stderr));
         if !ok {
-            assert_eq!(lines(&out.stderr), ["sb-cap: host_callers.a.grants.\"notes.read\": over_ceiling".to_string()]);
+            assert_eq!(lines(&out.stderr), ["hostside-gateway: host_callers.a.grants.\"notes.read\": over_ceiling".to_string()]);
         }
     }
     // The write's is 50 a day, as given.

@@ -1,13 +1,13 @@
-//! The `sb-cap` binary (docs/cap.md, *Running it*).
+//! The `hostside-gateway` binary (docs/cap.md, *Running it*).
 //!
-//! - `sb-cap --config PATH`: serve.
-//! - `sb-cap --check-config PATH`: every rule of the config at once; exit 0
+//! - `hostside-gateway --config PATH`: serve.
+//! - `hostside-gateway --check-config PATH`: every rule of the config at once; exit 0
 //!   if it holds, 1 with each problem on a line if not. Every credential
 //!   file is read, as the start would read it. Binds nothing. Then, per
 //!   capability, the ceiling in force and which of its keys came from its
 //!   kind's default; and a warning for each old key the config used, which
 //!   the start logs as well.
-//! - `sb-cap audit --config PATH [--agent A] [--sandbox S] [--hours N]
+//! - `hostside-gateway audit --config PATH [--agent A] [--sandbox S] [--hours N]
 //!   [--limit N]`: the private audit's rows, oldest first. The config's
 //!   warnings are said on stderr first, as `--check-config` says them.
 //!
@@ -20,22 +20,29 @@
 
 use std::path::PathBuf;
 
-use sb_cap_gateway::config::Config;
-use sb_cap_gateway::store;
+use hostside_gateway::config::Config;
+use hostside_gateway::store;
 
-const USAGE: &str = "usage: sb-cap --config PATH | --check-config PATH | audit --config PATH [--agent A] [--sandbox S] [--hours N] [--limit N]";
+const USAGE: &str = "usage: hostside-gateway --config PATH | --check-config PATH | audit --config PATH [--agent A] [--sandbox S] [--hours N] [--limit N]";
 
 fn main() {
     std::process::exit(run(std::env::args().skip(1).collect()));
 }
 
 fn load(path: &str) -> Result<Config, i32> {
-    Config::load(&PathBuf::from(path)).map_err(|problems| {
+    let cfg = Config::load(&PathBuf::from(path)).map_err(|problems| {
         for p in problems {
-            eprintln!("sb-cap: {p}");
+            eprintln!("hostside-gateway: {p}");
         }
         1
-    })
+    })?;
+    // compat(HS-36): an old path or user name in the config: said, and still taken.
+    if let Ok(text) = std::fs::read_to_string(path) {
+        for line in hostside_gateway::compat_hs36::old_names_in(path, &text) {
+            eprintln!("hostside-gateway: WARNING: {line}");
+        }
+    }
+    Ok(cfg)
 }
 
 fn run(args: Vec<String>) -> i32 {
@@ -44,19 +51,19 @@ fn run(args: Vec<String>) -> i32 {
         ["--check-config", path] => match load(path) {
             Ok(cfg) => {
                 for w in &cfg.warnings {
-                    eprintln!("sb-cap: WARNING: {w}");
+                    eprintln!("hostside-gateway: WARNING: {w}");
                 }
-                if let Err(problems) = sb_cap_gateway::net::Net::build(&cfg.upstreams) {
+                if let Err(problems) = hostside_gateway::net::Net::build(&cfg.upstreams) {
                     for p in problems {
-                        eprintln!("sb-cap: {p}");
+                        eprintln!("hostside-gateway: {p}");
                     }
                     return 1;
                 }
-                for name in sb_cap_gateway::net::Net::private(&cfg.upstreams) {
-                    eprintln!("sb-cap: WARNING: upstreams.{name} sets allow_private: it is reached without the address rule, and may be reached without TLS");
+                for name in hostside_gateway::net::Net::private(&cfg.upstreams) {
+                    eprintln!("hostside-gateway: WARNING: upstreams.{name} sets allow_private: it is reached without the address rule, and may be reached without TLS");
                 }
                 for name in cfg.pulls_without_head_key() {
-                    eprintln!("sb-cap: WARNING: capabilities.{name} creates pull requests (POST .../pulls) without github_pull_head_key: a caller may open one from any branch of the repository");
+                    eprintln!("hostside-gateway: WARNING: capabilities.{name} creates pull requests (POST .../pulls) without github_pull_head_key: a caller may open one from any branch of the repository");
                 }
                 for line in cfg.ceiling_report() {
                     println!("{line}");
@@ -84,19 +91,19 @@ const RUNTIME_END: std::time::Duration = std::time::Duration::from_secs(5);
 
 fn serve(cfg: Config) -> i32 {
     if unsafe { libc::geteuid() } == 0 {
-        eprintln!("sb-cap: refusing to run as root");
+        eprintln!("hostside-gateway: refusing to run as root");
         return 1;
     }
     let _ = tracing_subscriber::fmt().with_writer(std::io::stderr).without_time().with_target(false).with_ansi(false).compact().try_init();
     let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(rt) => rt,
         Err(e) => {
-            eprintln!("sb-cap: {e}");
+            eprintln!("hostside-gateway: {e}");
             return 1;
         }
     };
     let (code, store) = rt.block_on(async move {
-        let running = match sb_cap_gateway::start(&cfg).await {
+        let running = match hostside_gateway::start(&cfg).await {
             Ok(r) => r,
             Err(e) => {
                 tracing::error!(error = %e, "could not start");
@@ -188,7 +195,7 @@ fn audit(args: &[&str]) -> i32 {
     };
     // What `--check-config` would say of this config, said here too: an old key it used.
     for w in &cfg.warnings {
-        eprintln!("sb-cap: WARNING: {w}");
+        eprintln!("hostside-gateway: WARNING: {w}");
     }
     match store::read(&cfg.db_path, &q) {
         Ok(rows) => {
@@ -214,7 +221,7 @@ fn audit(args: &[&str]) -> i32 {
             0
         }
         Err(e) => {
-            eprintln!("sb-cap: {}: {e}", cfg.db_path.display());
+            eprintln!("hostside-gateway: {}: {e}", cfg.db_path.display());
             1
         }
     }

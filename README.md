@@ -2,12 +2,9 @@
 
 Let an agent run code without handing it your keys.
 
-(The project is called hostside. Its binaries, crates, config paths and
-identifiers still carry its working name: `sandbox-broker` and `sb-*`.)
-
 hostside gives each agent a Firecracker microVM of its own, on a Linux
 host you run. Here an *agent* is one client of the broker: your tooling,
-with a Unix socket of its own (`sb-agent`, the program that is PID 1 in
+with a Unix socket of its own (`hostside-agent`, the program that is PID 1 in
 every guest, is not that). The machine has a disk and a toolchain and nothing worth
 stealing: no network card and, by default, no token or key. (An operator can
 deliberately let named environment variables of a command carry a credential
@@ -44,9 +41,9 @@ It has had no outside security review and has not been audited. Read
 |---|---|---|
 | broker (`crates/broker`) | the `/v1` API your tooling calls; caps, usage ledger and private audit in SQLite; the sweep of orphaned and expired sandboxes | [SPEC.md](SPEC.md) |
 | runner (`crates/runner`) | starts and ends Firecracker guests through the jailer, their disks and deadlines, on a Unix socket API | [docs/runner.md](docs/runner.md) |
-| guest agent (`crates/agent`, `sb-agent`) | PID 1 of a guest: the protocol over vsock, detached commands, the loopback bridge | [docs/engine.md](docs/engine.md) |
+| guest agent (`crates/agent`, `hostside-agent`) | PID 1 of a guest: the protocol over vsock, detached commands, the loopback bridge | [docs/engine.md](docs/engine.md) |
 | per-guest proxy (`crates/proxy`) | a checking SOCKS5 proxy, one process per guest, the guest's only way to the network | [docs/runner.md](docs/runner.md) |
-| capability gateway (`crates/cap-gateway`, `sb-cap`) | judges each capability call against a menu and a grant, then carries it out | [docs/cap.md](docs/cap.md) |
+| capability gateway (`crates/cap-gateway`, `hostside-gateway`) | judges each capability call against a menu and a grant, then carries it out | [docs/cap.md](docs/cap.md) |
 
 [docs/layout.md](docs/layout.md) maps the source tree. Why it is built so is
 in [docs/decisions/](docs/decisions/); [docs/README.md](docs/README.md) says
@@ -54,7 +51,7 @@ which document is the authority for what.
 
 The broker speaks to its runners alone, each over its Unix socket, and to a
 guest's agent through the runner's `open`: it dials nothing on the network.
-`sandbox-broker --check-config [PATH]` validates a config, refuses a key the
+`hostsided --check-config [PATH]` validates a config, refuses a key the
 broker no longer knows, and starts nothing. A create boots a guest in about
 1.8 s on the first host it was deployed to ([docs/runner.md](docs/runner.md),
 [*Proving it*](docs/runner.md#proving-it)).
@@ -68,15 +65,15 @@ broker no longer knows, and starts nothing. A create boots a guest in about
   privileges before starting Firecracker) and gives each guest and each
   proxy a uid of its own.
 - Docker, to build the guest image and to run the live proof.
-- Rust, stable, with the `x86_64-unknown-linux-musl` target for `sb-agent`
+- Rust, stable, with the `x86_64-unknown-linux-musl` target for `hostside-agent`
   (`rustup target add x86_64-unknown-linux-musl`). The workspace uses edition
   2021 and pins no minimum version: CI builds with the current stable
   toolchain, and the tree has been built with 1.94.
 - `image/fetch-kernel.sh` downloads Firecracker's CI kernel 6.18.62 (28 MB)
   from `s3.amazonaws.com`, checked against a SHA-256 pinned in the script,
   and Firecracker v1.18.0 from its GitHub release, checked against the
-  published sum. Both go into `~/.cache/sandbox-broker/` by default
-  (`$XDG_CACHE_HOME/sandbox-broker/` if that is set).
+  published sum. Both go into `~/.cache/hostside/` by default
+  (`$XDG_CACHE_HOME/hostside/` if that is set).
 - Disk, roughly: 5 GB for a release build's `target/`, 2.2 GB for the docker
   image, and 1.6 GB for the guest's filesystem (`image/out/sandbox-base.ext4`,
   a sparse 4 GiB file). The tests leave small directories behind in the temp
@@ -88,8 +85,8 @@ What each activity needs:
 |---|---|
 | `cargo test --workspace --locked` | Rust stable and a C linker; no KVM, docker or network at run time |
 | `image/fetch-kernel.sh` | `curl`, `sha256sum`, `sed`, `grep`, `tar`, network access to the two hosts above |
-| `image/build.sh` | docker; cargo with the musl target (it builds `sb-agent` and three helpers, `git-remote-cap`, `sb-cap-relay` and `hostside-pty`, static); `strip`; `taskset`; `git` (it stamps the build with the commit); network access for the docker build, which installs Ubuntu packages and downloads Rust and Node; root inside a container, which docker gives |
-| `scripts/kvm_proof.sh` | the above done first; `/dev/kvm`, cgroups v2; a user who can run docker, who need not be able to open the device (docker's daemon, as root, gives it to the container). The container it starts runs the image `image/build.sh` tagged `sandbox-base:local` (or `SB_IMAGE_TAG`), which holds the Python 3, Git, OpenSSL, curl and e2fsprogs the script needs; the script builds and pulls nothing itself |
+| `image/build.sh` | docker; cargo with the musl target (it builds `hostside-agent` and three helpers, `git-remote-cap`, `hostside-gateway-relay` and `hostside-pty`, static); `strip`; `taskset`; `git` (it stamps the build with the commit); network access for the docker build, which installs Ubuntu packages and downloads Rust and Node; root inside a container, which docker gives |
+| `scripts/kvm_proof.sh` | the above done first; `/dev/kvm`, cgroups v2; a user who can run docker, who need not be able to open the device (docker's daemon, as root, gives it to the container). The container it starts runs the image `image/build.sh` tagged `sandbox-base:local` (or `HOSTSIDE_IMAGE_TAG`), which holds the Python 3, Git, OpenSSL, curl and e2fsprogs the script needs; the script builds and pulls nothing itself |
 
 ## Build and test
 
@@ -100,14 +97,14 @@ cargo test --workspace --locked
 
 Run the tests as an unprivileged user: the gateway, the proxy and the
 capability front each refuse to run as root. The broker binary is dynamic
-glibc: `target/release/sandbox-broker`. On a machine shared with other work,
+glibc: `target/release/hostside`. On a machine shared with other work,
 `taskset -c 0-3` and `-j 4` keep cargo to four cores (optional).
 
 The tests run the real broker against a fake runner in
 [crates/broker/tests/common/fake_runner.rs](crates/broker/tests/common/fake_runner.rs): the runner's API
 on a Unix socket, guests in memory, and behind `open` a fake agent
 ([crates/broker/tests/common/fake_runner/agent.rs](crates/broker/tests/common/fake_runner/agent.rs))
-that speaks the real protocol through `sb-proto` (`crates/proto`, the frame
+that speaks the real protocol through `hostside-proto` (`crates/proto`, the frame
 codec and bodies the agent itself speaks). `SBX_LOG=debug` shows the
 broker's log in a test.
 
@@ -127,7 +124,7 @@ client ever receives: it is logged when a client hangs up on a read), and
 got in `target/contract-broker-<name>.json`. After an intended change:
 
 ```sh
-UPDATE_CONTRACT=1 cargo test -p sandbox-broker --test contract
+UPDATE_CONTRACT=1 cargo test -p hostside --test contract
 git diff contract/broker/
 ```
 
@@ -149,7 +146,7 @@ for the container (it is not `--privileged`), with a stand-in
 code host in GitHub's place. It runs `scripts/cap_smoke.py` across its
 phases. A default run leaves out the last one, which runs Anthropic's CLI in
 a guest against the stand-in model API: it needs that CLI's executable, named
-in `SB_CLAUDE_BIN`. Its header lists every environment variable. Build what
+in `HOSTSIDE_CLAUDE_BIN`. Its header lists every environment variable. Build what
 it needs first; it runs no cargo and builds no image:
 
 ```sh
@@ -174,26 +171,26 @@ You need a user who can run docker. That user need not be able to open
 container the device. No credential outlives the run: the stand-in App's key
 is made inside the container and goes with it.
 
-To develop a consumer against a real stack, `SB_HOLD=1` sets the same stack
+To develop a consumer against a real stack, `HOSTSIDE_HOLD=1` sets the same stack
 up and, in place of the smoke test, stays up:
 
 ```sh
-SB_HOLD=1 SB_HOLD_DIR=/path/to/a/directory/of/yours scripts/kvm_proof.sh
+HOSTSIDE_HOLD=1 HOSTSIDE_HOLD_DIR=/path/to/a/directory/of/yours scripts/kvm_proof.sh
 ```
 
-It defines one agent, `dev`, whose API socket is `$SB_HOLD_DIR/dev/api.sock`
+It defines one agent, `dev`, whose API socket is `$HOSTSIDE_HOLD_DIR/dev/api.sock`
 and whose caller is your uid, prints a block saying so, and stops when
-`$SB_HOLD_DIR/stop` exists, on SIGTERM, or after `SB_HOLD_MAX_SECS` (12 hours
+`$HOSTSIDE_HOLD_DIR/stop` exists, on SIGTERM, or after `HOSTSIDE_HOLD_MAX_SECS` (12 hours
 by default). [docs/cap.md](docs/cap.md), [*A local stack to develop a consumer
 against*](docs/cap.md#a-local-stack-to-develop-a-consumer-against), has the details. The image is described in
 [image/README.md](image/README.md).
 
 Once it has printed `=== HELD-OPEN STACK: up ===`, the usual flow, from
-another shell, with `SB_HOLD_DIR` the same directory:
+another shell, with `HOSTSIDE_HOLD_DIR` the same directory:
 
 ```sh
-SB_HOLD_DIR=/path/to/a/directory/of/yours
-c() { curl -s --unix-socket "$SB_HOLD_DIR/dev/api.sock" "$@"; echo; }
+HOSTSIDE_HOLD_DIR=/path/to/a/directory/of/yours
+c() { curl -s --unix-socket "$HOSTSIDE_HOLD_DIR/dev/api.sock" "$@"; echo; }
 c http://broker/v1/status
 c -X POST http://broker/v1/sandboxes -d '{"task":"smoke","persistent":true}'
 c -X POST http://broker/v1/sandboxes/sw-dev-1/commands -d '{"command":"echo","args":["hi"]}'
@@ -210,7 +207,7 @@ the number goes up with every create. A create that names no `timeout_ms`
 gets five minutes. This sandbox holds no capability and has no network: `dev`
 has no default grant set and, without more, the one profile, `deny-all`.
 `"grant_set":"work"` in the create gives it the stack's Git and pull-request
-capabilities. A stack started with `SB_HOLD_PROFILES=deps-npm` as well has a
+capabilities. A stack started with `HOSTSIDE_HOLD_PROFILES=deps-npm` as well has a
 profile of that name, which allows the real `registry.npmjs.org`:
 `"profile":"deps-npm"` in the create puts the sandbox on it, and
 `c -X PUT http://broker/v1/sandboxes/sw-dev-1/profile -d '{"profile":"deny-all"}'`
@@ -220,7 +217,7 @@ cuts it off again.
 that has a runner. It needs an agent with a profile `deps-npm` and the
 default profile rule (`tighten-only`), and its guest asks the real
 `registry.npmjs.org` for one package's version. On a held stack started with
-`SB_HOLD_PROFILES=deps-npm` (the socket is `"$SB_HOLD_DIR/dev/api.sock"`)
+`HOSTSIDE_HOLD_PROFILES=deps-npm` (the socket is `"$HOSTSIDE_HOLD_DIR/dev/api.sock"`)
 every check passes but `widen refused`, and it exits 1: `dev`'s rule is
 `own-profiles`, which lets a sandbox back onto a profile of its own.
 
@@ -254,8 +251,8 @@ timeout_max_ms = 600000
 extend_max_ms = 60000
 profiles.deps-npm = { allow = ["registry.npmjs.org"] }
 EOF
-target/release/sandbox-broker --check-config /tmp/sb/config.toml
-target/release/sandbox-broker --config /tmp/sb/config.toml &
+target/release/hostsided --check-config /tmp/sb/config.toml
+target/release/hostsided --config /tmp/sb/config.toml &
 broker=$!
 for i in $(seq 30); do curl -sf --unix-socket /tmp/sb/mybot/api.sock http://broker/v1/status && break; sleep 1; done; echo
 kill $broker
@@ -272,7 +269,7 @@ snippets: `scripts/install.sh` installs the units and the snippets
 [docs/config-map.md](docs/config-map.md) for which values must agree across
 them. `--check-config` checks a config against the host's users, so it passes only once the users exist. It does not look at the
 socket directories: make them with the client lines in
-`/etc/tmpfiles.d/sandbox-broker-clients.conf` before the first start.
+`/etc/tmpfiles.d/hostside-clients.conf` before the first start.
 
 ## Identity is the listener
 
@@ -282,7 +279,7 @@ connect (`SO_PEERCRED`); no `Authorization` header is needed or read.
 Nothing in a request can move it to another agent's sandboxes or caps.
 
 - Each socket's directory comes from tmpfiles.d with the agent's group,
-  setgid: a line of the operator's `/etc/tmpfiles.d/sandbox-broker-clients.conf`
+  setgid: a line of the operator's `/etc/tmpfiles.d/hostside-clients.conf`
   ([docs/install.md](docs/install.md)).
 - Agents that share a uid are told apart by the socket alone: each client
   unit sees only its own directory (a drop-in on the client's units).
@@ -295,7 +292,7 @@ Nothing in a request can move it to another agent's sandboxes or caps.
 
 By default a guest holds no credential and has no network of its own. What it may do
 beyond its disk is on a menu: named operations with ceilings, each carried
-out by a tool on the host. `sb-cap`, the capability gateway
+out by a tool on the host. `hostside-gateway`, the capability gateway
 ([docs/cap.md](docs/cap.md)), judges every call (who, by the kernel's word
 for the connection; what, by the menu and the grant; how much) and then
 carries it out: by passing it to a tool with the caller's identity stamped
@@ -304,8 +301,8 @@ credential that only the gateway holds.
 
 ```sh
 # in a guest that holds grants
-curl --unix-socket "$SB_CAP_SOCK" http://cap/_grants                  # what it holds, and how to call it
-curl --unix-socket "$SB_CAP_SOCK" http://cap/call/notes.read/notes/today
+curl --unix-socket "$HOSTSIDE_CAP_SOCK" http://cap/_grants                  # what it holds, and how to call it
+curl --unix-socket "$HOSTSIDE_CAP_SOCK" http://cap/call/notes.read/notes/today
 git clone cap::github/example-org/example-repo                         # no token in the guest
 git push origin HEAD:bot/my-change                                     # each ref judged before it leaves the host
 ```
@@ -338,10 +335,10 @@ Two admin commands read it on the host, from the database opened
 read-only, beside the running broker:
 
 ```sh
-sudo /opt/sandbox-broker/sandbox-broker audit             # everything kept, newest last
-sudo /opt/sandbox-broker/sandbox-broker audit --agent mybot --kind command --since 2h
-sudo /opt/sandbox-broker/sandbox-broker audit --sandbox sw-mybot-3 --json   # JSON lines, for jq
-sudo -u sandbox-broker /opt/sandbox-broker/sandbox-broker ps   # sandboxes, running commands, the runner's own list
+sudo /opt/hostside/hostsided audit             # everything kept, newest last
+sudo /opt/hostside/hostsided audit --agent mybot --kind command --since 2h
+sudo /opt/hostside/hostsided audit --sandbox sw-mybot-3 --json   # JSON lines, for jq
+sudo -u hostside /opt/hostside/hostsided ps   # sandboxes, running commands, the runner's own list
 ```
 
 `--since` takes `30m`, `2h`, `2d`, `1w` or a UTC time (`2026-11-29`,
@@ -350,9 +347,9 @@ as root too, but the runner admits the broker's uid alone, so its column is
 `?` unless run as that user. Agents' and guests' strings are printed with
 their control characters escaped.
 
-Beside it, in the metrics: `sandbox_broker_commands_total{agent,outcome}`,
-`sandbox_broker_proxy_refusals_total{agent,word}` and the
-`sandbox_broker_create_seconds{agent}` histogram ([SPEC.md](SPEC.md), [*Metrics*](SPEC.md#metrics)).
+Beside it, in the metrics: `hostside_commands_total{agent,outcome}`,
+`hostside_proxy_refusals_total{agent,word}` and the
+`hostside_create_seconds{agent}` histogram ([SPEC.md](SPEC.md), [*Metrics*](SPEC.md#metrics)).
 
 ## API
 
@@ -362,7 +359,7 @@ status keys and the refusal codes. In short:
 | | |
 |---|---|
 | sandboxes | `POST/GET /v1/sandboxes`, `GET/DELETE /v1/sandboxes/{name}`, `POST …/{name}/stop`, `…/resume` (optional `{"disk_mib"}`, old name `disk_mb` still taken), `…/extend` (`{"ms"}`), `PUT …/{name}/profile` (`{"profile"}`), `PUT …/{name}/grants` (`{"grants"}` or `{"grant_set"}`) |
-| files and stream | `PUT …/{name}/files?cwd=` (a tar.gz body), `GET …/{name}/files?path=&cwd=` (the bytes), `POST …/{name}/stream` (`Upgrade: sb-stream`, `?port=` or `?unix=`) |
+| files and stream | `PUT …/{name}/files?cwd=` (a tar.gz body), `GET …/{name}/files?path=&cwd=` (the bytes), `POST …/{name}/stream` (`Upgrade: hostside-stream`, `?port=` or `?unix=`) |
 | commands | `POST …/{name}/commands`, `GET …/commands` (the list, newest first), `GET …/commands/{id}` (`?wait=true`, `?wait=<s>`), `…/commands/{id}/logs` (`?tail_bytes=N`), `POST …/commands/{id}/kill` |
 | broker | `GET /v1/notices?wait=<s>` (long-poll, at most 120 s), `POST /v1/notices/{id}/ack` (204), `GET /v1/status` |
 

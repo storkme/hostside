@@ -20,9 +20,9 @@ use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 
-use sb_cap_gateway::config::Config;
-use sb_cap_gateway::{start, Running};
-use sb_runner::cap::{CapRegistry, Principal};
+use hostside_gateway::config::Config;
+use hostside_gateway::{start, Running};
+use hostside_runner::cap::{CapRegistry, Principal};
 
 mod common;
 use common::{call, request, uid, until};
@@ -125,9 +125,9 @@ grants = {{ "t.c" = {{}} }}
         self.dir.path().join("front.sock")
     }
 
-    async fn rows(&self) -> Vec<sb_cap_gateway::store::AuditRow> {
+    async fn rows(&self) -> Vec<hostside_gateway::store::AuditRow> {
         self.running.gateway.store.flush().await;
-        sb_cap_gateway::store::read(&self.cfg.db_path, &sb_cap_gateway::store::Query { limit: 100, ..Default::default() }).unwrap()
+        hostside_gateway::store::read(&self.cfg.db_path, &hostside_gateway::store::Query { limit: 100, ..Default::default() }).unwrap()
     }
 }
 
@@ -203,11 +203,11 @@ async fn a_refusals_row_never_keeps_a_callers_long_method() {
 fn a_dot_dot_semicolon_segment_is_not_plain() {
     let prefixes = vec!["/public".to_string()];
     for p in ["/public/..;/admin", "/public/.;/x", "/public/..;x=1/admin", "/public/.;"] {
-        assert!(!sb_cap_gateway::path::canonical(p), "{p}");
+        assert!(!hostside_gateway::path::canonical(p), "{p}");
     }
     for p in ["/public/a;b", "/public/...;x", "/public/x..;"] {
-        assert!(sb_cap_gateway::path::canonical(p), "{p}");
-        assert!(sb_cap_gateway::path::prefix_allows(&prefixes, p), "{p}");
+        assert!(hostside_gateway::path::canonical(p), "{p}");
+        assert!(hostside_gateway::path::prefix_allows(&prefixes, p), "{p}");
     }
 }
 
@@ -271,16 +271,16 @@ async fn idle_connections_do_not_pile_up_on_the_metrics_listener() {
             Err(_) => kept.push(s),
         }
     }
-    assert!(kept.len() <= sb_cap_gateway::METRICS_CONNS, "{} idle connections are still open", kept.len());
+    assert!(kept.len() <= hostside_gateway::METRICS_CONNS, "{} idle connections are still open", kept.len());
     // And the ones that were let in are closed after the listener's few seconds.
     for mut s in kept {
         let mut buf = [0u8; 1];
-        let n = tokio::time::timeout(sb_cap_gateway::METRICS_CONN_TIME + Duration::from_secs(5), s.read(&mut buf)).await.expect("an idle connection was kept open");
+        let n = tokio::time::timeout(hostside_gateway::METRICS_CONN_TIME + Duration::from_secs(5), s.read(&mut buf)).await.expect("an idle connection was kept open");
         assert!(matches!(n, Ok(0) | Err(_)), "an idle connection was answered");
     }
     let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     s.write_all(b"GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n").await.unwrap();
     let mut raw = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut raw)).await.expect("no answer to a scrape");
-    assert!(String::from_utf8_lossy(&raw).contains("sb_cap_active_slots"), "{}", String::from_utf8_lossy(&raw));
+    assert!(String::from_utf8_lossy(&raw).contains("hostside_gateway_active_slots"), "{}", String::from_utf8_lossy(&raw));
 }

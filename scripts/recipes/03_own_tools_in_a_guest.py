@@ -4,7 +4,7 @@
 The agent (this process) listens on `tool.sock`. The capability `tools.mcp` is a `backend` on that socket: a guest's
 call reaches it through the gateway, which stamps who is calling (Capability-* headers) and is the one peer the
 server admits. The guest holds the grant set `tools`, which is that capability and nothing else.
-    python3 scripts/recipes/03_own_tools_in_a_guest.py --dir "$SB_HOLD_DIR"
+    python3 scripts/recipes/03_own_tools_in_a_guest.py --dir "$HOSTSIDE_HOLD_DIR"
 """
 import json
 from rlib import GATEWAY_UID, ToolServer, expect, failed, open_stack, request, rpc, say, sse_json

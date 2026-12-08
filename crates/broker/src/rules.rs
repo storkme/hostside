@@ -860,7 +860,7 @@ mod tests {
     const CFG: &str = r#"
         db_path = ":memory:"
         [runners.host1]
-        socket = "/run/sb-runner/api.sock"
+        socket = "/run/hostside-runner/api.sock"
         [limits]
         clone_secs = 120
         snapshot_expiration_max_ms = 604800000
@@ -1511,9 +1511,9 @@ mod tests {
             CFG.replace("[limits]", "[limits]\ncreate_wait_secs = 1"),
             CFG.replace("[limits]", "[limits]\nmax_running_total = 1"),
             // Runners.
-            CFG.replace("[runners.host1]\n        socket = \"/run/sb-runner/api.sock\"", "[runners.host1]\n        socket = \"relative/path\""),
+            CFG.replace("[runners.host1]\n        socket = \"/run/hostside-runner/api.sock\"", "[runners.host1]\n        socket = \"relative/path\""),
             CFG.replace("        runner = \"host1\"\n        widen", "        runner = \"elsewhere\"\n        widen"),
-            format!("{CFG}\n[runners.desktop]\nsocket = \"/run/sb-runner/api.sock\"\n"),
+            format!("{CFG}\n[runners.desktop]\nsocket = \"/run/hostside-runner/api.sock\"\n"),
             // The new caps.
             CFG.replace("extend_max_ms = 60000", "extend_max_ms = 60000\nmem_mib_default = 4096"),
             CFG.replace("extend_max_ms = 60000", "extend_max_ms = 60000\ndisk_mib_max = 0"),
@@ -1530,7 +1530,7 @@ mod tests {
         );
         let e = Config::parse(&tcp).unwrap_err();
         assert!(e.contains("listen kind \"tcp\" is gone: unix is the only kind"), "{e}");
-        let two = format!("{CFG}\n[runners.desktop]\nsocket = \"/run/sb-runner/api.sock\"\n");
+        let two = format!("{CFG}\n[runners.desktop]\nsocket = \"/run/hostside-runner/api.sock\"\n");
         assert!(Config::parse(&two).unwrap_err().contains("every agent names its runner"));
         let two = two.replace("        budget = \"assistant\"", "        runner = \"host1\"\n        budget = \"assistant\"");
         assert!(Config::parse(&two).is_ok());

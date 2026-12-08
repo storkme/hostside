@@ -82,11 +82,11 @@ impl std::ops::DerefMut for BrokerError {
 }
 
 /// Every code a refused call carries, wherever it is made (here, `rules`,
-/// `api`, `control`), for `sandbox_broker_refusals_total`: each is there at
+/// `api`, `control`), for `hostside_refusals_total`: each is there at
 /// 0 for every agent from the start, so a rule's `increase()` sees a code's
 /// first refusal. `new` holds a new code to this list. `broker_stream_cap`
 /// is not one: it is a stream's last line, never a call's refusal, and
-/// `sandbox_broker_stream_truncated_total` counts it.
+/// `hostside_stream_truncated_total` counts it.
 pub const CODES: &[&str] = &[
     "broker_bad_request",
     "broker_client_gone",

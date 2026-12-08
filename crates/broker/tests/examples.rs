@@ -26,7 +26,7 @@ fn every_example_is_a_config_the_broker_accepts() {
     for dir in dirs {
         let path = dir.join("config.toml");
         let text = std::fs::read_to_string(&path).unwrap();
-        if let Err(problems) = sandbox_broker::config::Config::parse_all(&text) {
+        if let Err(problems) = hostsided::config::Config::parse_all(&text) {
             panic!("{}: {problems:#?}", path.display());
         }
     }

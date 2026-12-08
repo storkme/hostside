@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 # Repeatable local live Firecracker KVM proof for Proposal 0004 (Stages 1-4),
-# Proposal 0005 (the capability gateway, sb-cap: R-21), Proposal 0006 (pull
+# Proposal 0005 (the capability gateway, hostside-gateway: R-21), Proposal 0006 (pull
 # requests of one's own: R-22 and R-23, Stage 2) and a model API behind the
-# gateway (scripts/mock_model_api.py, sb-cap-relay: docs/cap.md).
+# gateway (scripts/mock_model_api.py, hostside-gateway-relay: docs/cap.md).
 #
-# Runs real Firecracker v1.18.0 + jailer + cgroups v2 + sb-runner + sb-proxy +
-# sb-cap-front + sandbox-broker + sb-cap (as a uid of its own, never root) with
+# Runs real Firecracker v1.18.0 + jailer + cgroups v2 + hostside-runner + hostside-proxy +
+# hostside-gateway-front + hostside + hostside-gateway (as a uid of its own, never root) with
 # scripts/cap_tool.py behind it (as another uid) and scripts/mock_github.py as
 # its code host (as a third: a GitHub App's token mint, Git over smart HTTP by
 # `git http-backend`, the API's routes for pull requests), inside Docker with the runner unit's exact
 # nine capabilities and /dev/kvm, then executes
-# scripts/cap_smoke.py across its phases (the seventh only with SB_CLAUDE_BIN, below).
+# scripts/cap_smoke.py across its phases (the seventh only with HOSTSIDE_CLAUDE_BIN, below).
 #
 # No credential outlives the run: the App's key is made by `openssl genrsa`
 # inside the container and goes with it.
@@ -18,7 +18,7 @@
 # Prerequisites:
 #   image/fetch-kernel.sh
 #   image/build.sh       (the guest's image: it holds git-remote-cap and
-#                         sb-cap-relay, so it is built again whenever a helper changes)
+#                         hostside-gateway-relay, so it is built again whenever a helper changes)
 #   cargo build --release --locked
 #                        (the whole workspace, as in the README: a build of named packages,
 #                         -p, turns one shared crate's features on differently, so the
@@ -28,31 +28,31 @@
 # optional:
 #   CARGO_TARGET_DIR   cargo's own variable: the binaries are taken from its
 #                      release/ (default: target/ of this checkout)
-#   SB_BIN_DIR         or from exactly this directory
-#   SB_IMAGE_DIR       where sandbox-base.ext4 is (default: image/out)
-#   SB_IMAGE_TAG       the docker image the proof runs in (default
+#   HOSTSIDE_BIN_DIR         or from exactly this directory
+#   HOSTSIDE_IMAGE_DIR       where sandbox-base.ext4 is (default: image/out)
+#   HOSTSIDE_IMAGE_TAG       the docker image the proof runs in (default
 #                      sandbox-base:local); it needs python3, git, openssl,
 #                      curl and e2fsprogs, and need not be the guest's own
-#   SB_CLAUDE_BIN      a file: Anthropic's own CLI (a native executable). It goes
+#   HOSTSIDE_CLAUDE_BIN      a file: Anthropic's own CLI (a native executable). It goes
 #                      into a bundle (a read-only disk) of an agent of its own, and
 #                      is run in a guest there against the stand-in model API (phase
 #                      7 of the smoke test). Off by default; nothing reaches the
 #                      internet. (An upload by PUT /files would be refused: the broker
 #                      refuses what looks like a secret, and such a file holds some.)
-#   SB_LIVE_CHECK      set to 1: after the smoke test, the dry run of
+#   HOSTSIDE_LIVE_CHECK      set to 1: after the smoke test, the dry run of
 #                      scripts/cap_live_check.py (the live check)
 #                      against this same stack, the stand-in in GitHub's
 #                      place. Off by default, and the smoke test is the same
-#                      either way. SB_LIVE_CHECK_ARGS: more arguments for it
+#                      either way. HOSTSIDE_LIVE_CHECK_ARGS: more arguments for it
 #                      (--delete-branches also starts the gateway again on a menu
 #                      whose git.push allows deletes)
-#   SB_HOLD            set to 1: the held-open mode, a local stack to develop a consumer
+#   HOSTSIDE_HOLD            set to 1: the held-open mode, a local stack to develop a consumer
 #                      against (docs/cap.md, *A local stack to develop a consumer
 #                      against*). The stack is set up as usual (the same stand-in code
 #                      host, gateway menu and guest image), but the smoke test is not run:
 #                      one more agent, `dev`, is defined for the host's caller, and the
 #                      script stays up until it is stopped.
-#                        - its API socket is $SB_HOLD_DIR/dev/api.sock on the host, and the
+#                        - its API socket is $HOSTSIDE_HOLD_DIR/dev/api.sock on the host, and the
 #                          caller is the host uid that ran the script (`id -u`): the broker
 #                          admits that uid by SO_PEERCRED, and the socket is given to it
 #                          (docker here has no user-namespace remap, so the uid is the same
@@ -64,11 +64,11 @@
 #                          grant sets: read = fetch + the four reads, work = read + push,
 #                          github.pr, github.pr.comment, github.pr.close, github.pr.update;
 #                          no default_grant_set;
-#                        - it prints a block saying so, and stops when $SB_HOLD_DIR/stop
+#                        - it prints a block saying so, and stops when $HOSTSIDE_HOLD_DIR/stop
 #                          exists or on SIGTERM, tearing down as a run does (the container
-#                          goes; $SB_HOLD_DIR is left with what the run's stdout was
+#                          goes; $HOSTSIDE_HOLD_DIR is left with what the run's stdout was
 #                          redirected to, and nothing else of the run's).
-#   SB_HOLD_MEM_MB_MAX, SB_HOLD_DISK_MB_MAX  with SB_HOLD: bigger sandboxes for the agent `dev`: its
+#   HOSTSIDE_HOLD_MEM_MB_MAX, HOSTSIDE_HOLD_DISK_MB_MAX  with HOSTSIDE_HOLD: bigger sandboxes for the agent `dev`: its
 #                      mem_mib_max (whole MB, 1024 to 8192; the broker's default ceiling is 1024) and disk_mib_max
 #                      (4096 to 32768; default 4096). Each optional; set but empty is refused; unset leaves the
 #                      generated configs exactly as they were. A create still asks for the size it wants (its
@@ -78,14 +78,14 @@
 #                      costing its memory + 128 + 64 + 32), and disks_max_bytes (if over its 100 GiB default) to
 #                      admit four disks of the ceiling. A disk is a sparse file that grows in the container's
 #                      filesystem as the guest writes: the real limit is the disk under it, not what df says here.
-#   SB_HOLD_RUNNING_MAX, SB_HOLD_KEPT_MAX  with SB_HOLD: more sandboxes for the agent `dev`: how many run at once
+#   HOSTSIDE_HOLD_RUNNING_MAX, HOSTSIDE_HOLD_KEPT_MAX  with HOSTSIDE_HOLD: more sandboxes for the agent `dev`: how many run at once
 #                      (2 to 4; the runner here has 4 slots) and how many it keeps as persistent workspaces, stopped
 #                      or running (2 to 16). Each optional; set but empty is refused; unset leaves the generated
 #                      configs exactly as they were (2 and 2). `dev`'s workspaces_max is the two summed. The runner
 #                      follows only when one is set: mem_budget_mib = running x (mem ceiling + 224), never under
 #                      3072, and disks_max_bytes to admit that many disks of the disk ceiling, if over 100 GiB.
 #                      Memory is real: four running guests of 4096 MB are 17 GB of the machine. Disks are sparse.
-#   SB_HOLD_PROFILES   with SB_HOLD: network profiles for the agent `dev`, which has only `deny-all` without
+#   HOSTSIDE_HOLD_PROFILES   with HOSTSIDE_HOLD: network profiles for the agent `dev`, which has only `deny-all` without
 #                      this (the guest has no network device; every connection goes by name through a proxy
 #                      that holds the profile's list). A comma list, each at most once, from a CLOSED set,
 #                      with the host lists of deploy/config.toml's example and SPEC.md's table:
@@ -105,12 +105,12 @@
 #                      renew a window without cutting it), at the sweep's next pass (every 120 s). The pattern: fetch under the
 #                      allowlist, tighten to deny-all, then run. Real network: a guest on a profile
 #                      reaches the real host, with no credential of yours.
-#   SB_HOLD_PROFILE_OPEN_SECS  with SB_HOLD and a deps-* name in SB_HOLD_PROFILES: the `open_secs` of the
+#   HOSTSIDE_HOLD_PROFILE_OPEN_SECS  with HOSTSIDE_HOLD and a deps-* name in HOSTSIDE_HOLD_PROFILES: the `open_secs` of the
 #                      deps-* profiles only (not `github`): how long a sandbox may stay off deny-all
 #                      before the sweep's cut, in place of 900. Whole seconds, 301 to 86400 (the
 #                      broker's config refuses an open_secs that is not more than the 300 s warning).
 #                      Unset: 900; set but empty is refused. For a long agent run under a deps profile.
-#   SB_HOLD_SESSION_MAX_SECS  with SB_HOLD: the broker's ceiling on one session of the agent `dev`
+#   HOSTSIDE_HOLD_SESSION_MAX_SECS  with HOSTSIDE_HOLD: the broker's ceiling on one session of the agent `dev`
 #                      (its timeout_max_ms), whole seconds, 60 to 86400, default 1800 (30 min); set but
 #                      empty is refused, not read as the default. A session is the time from a create or a
 #                      resume of a stopped sandbox to a stop or to its deadline; the ceiling is measured from the latest start,
@@ -123,92 +123,92 @@
 #                      it to 691200 (8 days) so that a kept workspace can be resumed for as long as the
 #                      stack lives: a stopped persistent sandbox's workspace is not expired here (the
 #                      broker's snapshot_expiration_max_ms and [sweep] persistent_unused_secs are
-#                      left at their default, 0: never), the stack lives at most SB_HOLD_MAX_SECS =
+#                      left at their default, 0: never), the stack lives at most HOSTSIDE_HOLD_MAX_SECS =
 #                      604800 (7 days), and 691200 is that plus one day, the longest session the knob
 #                      allows. The plain proof keeps the runner's default (86400).
-#   SB_HOLD_MAX_SECS   with SB_HOLD: the stack stops by itself after this many seconds, 1 to
+#   HOSTSIDE_HOLD_MAX_SECS   with HOSTSIDE_HOLD: the stack stops by itself after this many seconds, 1 to
 #                      604800 (default 43200, 12 h; read as base 10, so 08 is 8), as if the stop file had appeared; the block says when.
 #                      If the client that started the script (the docker client, which has
 #                      the script's pid) is killed with -9, the container goes on and the
-#                      stop file, and SB_HOLD_MAX_SECS, still stop it; if all else fails the
+#                      stop file, and HOSTSIDE_HOLD_MAX_SECS, still stop it; if all else fails the
 #                      block prints one command that finds it by its label and removes it.
-#   SB_HOLD_DIR        required with SB_HOLD: an absolute path to an existing directory of
+#   HOSTSIDE_HOLD_DIR        required with HOSTSIDE_HOLD: an absolute path to an existing directory of
 #                      yours, of the characters A-Z a-z 0-9 . _ / + - only (the block prints
 #                      commands that name it); it is bind-mounted into the container. To run it detached:
-#                      `SB_HOLD=1 SB_HOLD_DIR=$d setsid nohup scripts/kvm_proof.sh >$d/stack.log 2>&1 &`
+#                      `HOSTSIDE_HOLD=1 HOSTSIDE_HOLD_DIR=$d setsid nohup scripts/kvm_proof.sh >$d/stack.log 2>&1 &`
 #                      The held stack holds no lock. Its container is unnamed, so a proof
 #                      run alongside is another container; docs/cap.md, the same section,
 #                      says what was seen of two stacks at once (each runner counts its
 #                      guests' vsock CIDs from 3, so they have the same ones: no harm seen).
 #
-#   With SB_HOLD, MCP (streamable HTTP) is carried two ways (docs/cap.md, the same section;
+#   With HOSTSIDE_HOLD, MCP (streamable HTTP) is carried two ways (docs/cap.md, the same section;
 #   the capability names are this stack's own, not a recommended interface):
 #     - the HOST LEG: the host's caller calls the gateway directly, holding no upstream token.
-#       The gateway has a host agent `dev` (same uid as the broker's) on $SB_HOLD_DIR/dev/cap.sock,
+#       The gateway has a host agent `dev` (same uid as the broker's) on $HOSTSIDE_HOLD_DIR/dev/cap.sock,
 #       granted `jira.mcp`: POST and DELETE, to an `http` upstream that adds the bearer token.
 #       By default that upstream is scripts/mock_mcp.py on loopback in the container, with a
-#       token made at run time. SB_HOLD_MCP_BASE, SB_HOLD_MCP_PATH and SB_HOLD_MCP_TOKEN_FILE
+#       token made at run time. HOSTSIDE_HOLD_MCP_BASE, HOSTSIDE_HOLD_MCP_PATH and HOSTSIDE_HOLD_MCP_TOKEN_FILE
 #       point it at a service instead, with no edit to this script (below).
 #     - the GUEST LEG: a guest calls a server the caller runs on the host. The gateway has a
-#       `backend` `tools.mcp` (GET, POST, DELETE, paths under /mcp) to $SB_HOLD_DIR/dev/tool.sock,
+#       `backend` `tools.mcp` (GET, POST, DELETE, paths under /mcp) to $HOSTSIDE_HOLD_DIR/dev/tool.sock,
 #       and the broker's agent `dev` has it in the grant set `tools` (`read` and `work` are as
 #       they were; a create that needs both names the grants out: {"grants": [...]}). Nothing
 #       need listen on tool.sock when the stack starts; a call is then `upstream_error`.
 #       The listener runs on the host as the invoking uid, and the gateway connects from the
 #       container as uid 930000 (printed in the block): the socket must be mode 0666 for that
 #       (a host user cannot chgrp it to the gateway's group, and the directory is the wall:
-#       $SB_HOLD_DIR/dev is the invoking user's, group 930000, mode 0770), and the listener
+#       $HOSTSIDE_HOLD_DIR/dev is the invoking user's, group 930000, mode 0770), and the listener
 #       should admit peer uid 930000 alone, by SO_PEERCRED, which also is what makes the
 #       Capability-* headers it is sent worth believing.
-#   SB_HOLD_TOOLS_IN_SETS   1 (or unset; nothing else is accepted): the grant sets `read` and `work`
+#   HOSTSIDE_HOLD_TOOLS_IN_SETS   1 (or unset; nothing else is accepted): the grant sets `read` and `work`
 #                           also hold tools.mcp, so that a consumer that names its usual set gets
 #                           git and the host's MCP server in one sandbox. Unset, they are exactly
 #                           what they were, and `tools` (tools.mcp alone) is the way to it.
-#   SB_HOLD_HOST_PR         1 (or unset; nothing else is accepted): the gateway's host agent `dev` (the
-#                           caller on the host, on $SB_HOLD_DIR/dev/cap.sock) also holds `github.pr`, so
+#   HOSTSIDE_HOLD_HOST_PR         1 (or unset; nothing else is accepted): the gateway's host agent `dev` (the
+#                           caller on the host, on $HOSTSIDE_HOLD_DIR/dev/cap.sock) also holds `github.pr`, so
 #                           that it can open a pull request itself: POST /call/github.pr/repos/<owner>/<repo>/pulls
 #                           over cap.sock. Its scope is the one the broker's `dev` gives a sandbox for
 #                           github.pr: the same repositories and the same branch prefix for the head
-#                           (test-org/test-repo and bot/ on the stand-in; with SB_HOLD_GH_*, GitHub's, and
+#                           (test-org/test-repo and bot/ on the stand-in; with HOSTSIDE_HOLD_GH_*, GitHub's, and
 #                           the pull request is then a REAL one). Nothing else of the code host: no
 #                           git.push, no comment, close or read. The push stays a sandbox's. Unset, the
 #                           host agent holds jira.mcp alone, as it always did.
-#   With SB_CLAUDE_BIN (a file, as above) and SB_HOLD, agent `dev` also has the bundle that holds the
+#   With HOSTSIDE_CLAUDE_BIN (a file, as above) and HOSTSIDE_HOLD, agent `dev` also has the bundle that holds the
 #   CLI (/opt/bundle/claude in a guest), the grants model.messages and model.count_tokens, and two
 #   more grant sets: `agent` = work + tools.mcp + the two model grants, and `think` = read + tools.mcp + the two
 #   model grants (no git.push, no github.pr write: a workspace while the agent works; `agent` is for the push) (chosen so that one name gives a
 #   guest everything the CLI needs: the CLI's way to the model, the host's MCP server, git). The
 #   model stand-in then also scripts a tool_use (scripts/mock_model_api.py --script-tool-use). The CLI
-#   is passed read-only; resolve a symlink first (SB_CLAUDE_BIN=$(readlink -f ...)), as docker would.
-#   SB_HOLD_GH_APP_ID, SB_HOLD_GH_INSTALLATION, SB_HOLD_GH_KEY_FILE, SB_HOLD_GH_REPO (all four, or none),
-#   and optionally SB_HOLD_GH_BRANCH_PREFIX: GitHub itself as the code host in place of the stand-in.
-#     SB_HOLD_GH_APP_ID        digits, the App's id (for example 4242)
-#     SB_HOLD_GH_INSTALLATION  <owner>=<digits>, the owner in lowercase and the installation's id
+#   is passed read-only; resolve a symlink first (HOSTSIDE_CLAUDE_BIN=$(readlink -f ...)), as docker would.
+#   HOSTSIDE_HOLD_GH_APP_ID, HOSTSIDE_HOLD_GH_INSTALLATION, HOSTSIDE_HOLD_GH_KEY_FILE, HOSTSIDE_HOLD_GH_REPO (all four, or none),
+#   and optionally HOSTSIDE_HOLD_GH_BRANCH_PREFIX: GitHub itself as the code host in place of the stand-in.
+#     HOSTSIDE_HOLD_GH_APP_ID        digits, the App's id (for example 4242)
+#     HOSTSIDE_HOLD_GH_INSTALLATION  <owner>=<digits>, the owner in lowercase and the installation's id
 #                              (for example example-org=11)
-#     SB_HOLD_GH_REPO          <owner>/<name>, the repository `dev` is granted, the owner being the
+#     HOSTSIDE_HOLD_GH_REPO          <owner>/<name>, the repository `dev` is granted, the owner being the
 #                              installation's (for example example-org/example-repo): ONE, or up to FOUR
 #                              separated by commas (no spaces, no duplicates in any case, no empty element: no leading, doubled or trailing comma), all of
 #                              that owner, each by the rule of the one. They all go into `repos` of every grant
 #                              of `dev` that names a repository, with the same prefix: any sandbox holding
 #                              git.push can push to each of them (a scope is one per capability and agent,
 #                              and a guest's git helper addresses git.fetch and git.push by name alone)
-#     SB_HOLD_GH_KEY_FILE      an absolute path of the App's private key, PEM, on the host (its path of
+#     HOSTSIDE_HOLD_GH_KEY_FILE      an absolute path of the App's private key, PEM, on the host (its path of
 #                              A-Z a-z 0-9 . _ / + - only, no . or .. component; a regular file, not a
 #                              link, its first line a PEM private key's). Mounted READ-ONLY INTO THE
 #                              CONTAINER (its root can read it; a mode open to group or other is warned
 #                              of) and installed 0400 for the gateway's uid; never printed, never copied
-#                              into $SB_HOLD_DIR
-#     SB_HOLD_GH_BRANCH_PREFIX what a push and a pull request's head may begin with after refs/heads/,
+#                              into $HOSTSIDE_HOLD_DIR
+#     HOSTSIDE_HOLD_GH_BRANCH_PREFIX what a push and a pull request's head may begin with after refs/heads/,
 #                              default bot/ (the gateway's own rule for a prefix)
 #   The menu's `gh` upstream is then rewritten in place (the one the proof's other agents share too, not
 #   run in a held stack): this App, this installation and this key, and GitHub's own api_base and git_base
 #   (the defaults), with no allow_private and no ca_file. `dev`'s git.fetch, git.push and github.pr* grants
-#   name SB_HOLD_GH_REPO and the prefix. A PUSH BY THE CONSUMER IS THEN A REAL PUSH, a pull request a real
+#   name HOSTSIDE_HOLD_GH_REPO and the prefix. A PUSH BY THE CONSUMER IS THEN A REAL PUSH, a pull request a real
 #   one, and the repository's CI runs. The menu's git.fetch and github.pr descriptions say which code host
-#   it is ("Code host: the stack's stand-in." or "Code host: GitHub (SB_HOLD_GH_*)."), and
+#   it is ("Code host: the stack's stand-in." or "Code host: GitHub (HOSTSIDE_HOLD_GH_*)."), and
 #   scripts/dev_stack_check.py, which pushes and opens, comments on and closes pull requests, refuses to
 #   run on the second. mock_github.py still starts in the container, unused.
-#   SB_HOLD_PROTECTED_REFS  optional, on the stand-in and with SB_HOLD_GH_* alike (it is about the code
+#   HOSTSIDE_HOLD_PROTECTED_REFS  optional, on the stand-in and with HOSTSIDE_HOLD_GH_* alike (it is about the code
 #                           host's refs, whichever the code host is): full ref names that NO sandbox may
 #                           write, whatever the prefix allows, separated by commas (for example
 #                           refs/heads/bot/shared, or refs/heads/bot/shared,refs/tags/bot/v1). It is for a
@@ -224,33 +224,33 @@
 #                           case, is refused as a duplicate). The gateway compares without regard to case,
 #                           and a push that names one is refused whole ("the ref is protected"). Unset,
 #                           the menu has no such key, as before, and the gateway's default applies.
-#   SB_HOLD_MODEL_BASE and SB_HOLD_MODEL_KEY_FILE (both, or neither), and optionally SB_HOLD_MODEL_PER_DAY:
+#   HOSTSIDE_HOLD_MODEL_BASE and HOSTSIDE_HOLD_MODEL_KEY_FILE (both, or neither), and optionally HOSTSIDE_HOLD_MODEL_PER_DAY:
 #   a real model API in place of the stand-in, for the model.messages and model.count_tokens that `dev` is
-#   granted (with SB_CLAUDE_BIN; without it `dev` has no model grant and the upstream is only rewritten).
-#     SB_HOLD_MODEL_BASE       an https base URL, https://host[:port][/prefix] (in docs: https://api.anthropic.com)
-#     SB_HOLD_MODEL_KEY_FILE   an absolute path of a file on the host holding an API KEY, one line, checked
+#   granted (with HOSTSIDE_CLAUDE_BIN; without it `dev` has no model grant and the upstream is only rewritten).
+#     HOSTSIDE_HOLD_MODEL_BASE       an https base URL, https://host[:port][/prefix] (in docs: https://api.anthropic.com)
+#     HOSTSIDE_HOLD_MODEL_KEY_FILE   an absolute path of a file on the host holding an API KEY, one line, checked
 #                              as the MCP token file is (the gateway's rule for a secret; mounted READ-ONLY
 #                              into the container, a 0400 copy for the gateway's uid, never printed, never
-#                              copied into $SB_HOLD_DIR, a mode open to group or other warned of)
-#     SB_HOLD_MODEL_PER_DAY    digits, 1 to 10000, default 300: the day's ceiling of calls for each model
+#                              copied into $HOSTSIDE_HOLD_DIR, a mode open to group or other warned of)
+#     HOSTSIDE_HOLD_MODEL_PER_DAY    digits, 1 to 10000, default 300: the day's ceiling of calls for each model
 #                              capability (the minute's is 20, at once 2: what a mistake cannot run away with)
 #   THIS TAKES AN API KEY, sent as x-api-key: never a subscription login or an OAuth token. THE GATEWAY COUNTS
 #   CALLS, NOT TOKENS OR MONEY: the spend limit belongs on the key, at the provider. The menu's `model`
 #   upstream is rewritten in place (that base, no allow_private); the stand-in model is then not used by
-#   `dev`. The two descriptions say "Model: the stack's stand-in." or "Model: a service (SB_HOLD_MODEL_BASE).",
+#   `dev`. The two descriptions say "Model: the stack's stand-in." or "Model: a service (HOSTSIDE_HOLD_MODEL_BASE).",
 #   and scripts/dev_stack_mcp_check.py skips its CLI leg on the second (it would spend money).
-#   SB_HOLD_MCP_BASE        an https base URL, https://host[:port][/prefix], of a service to use
+#   HOSTSIDE_HOLD_MCP_BASE        an https base URL, https://host[:port][/prefix], of a service to use
 #                           in place of the stand-in as the host leg's upstream (no plain http,
 #                           no address in place of a name, no credentials, query or fragment).
 #                           Needs the token file; with neither it, nor the path, the stand-in is used.
-#   SB_HOLD_MCP_PATH        the route's path template, the path the service is called at
+#   HOSTSIDE_HOLD_MCP_PATH        the route's path template, the path the service is called at
 #                           (default /v2/mcp, which the stand-in uses): the caller then calls
 #                           /call/jira.mcp<path>. Plain segments; {name} for one that varies.
-#   SB_HOLD_MCP_TOKEN_FILE  an absolute path of a file on the host holding the bearer token, one
+#   HOSTSIDE_HOLD_MCP_TOKEN_FILE  an absolute path of a file on the host holding the bearer token, one
 #                           line: mounted READ-ONLY INTO THE CONTAINER (so the container's root can
 #                           read it, and a mode that is open to group or other on the host is
 #                           warned of, not refused), and a 0400 copy made for the gateway's uid
-#                           (its owner); never printed, never copied into $SB_HOLD_DIR. A regular
+#                           (its owner); never printed, never copied into $HOSTSIDE_HOLD_DIR. A regular
 #                           file, not a link; its path has no . or .. component and only the
 #                           characters A-Z a-z 0-9 . _ / + - (no spaces); its content is the
 #                           gateway's rule for a secret: printable ASCII, one line, at most one line
@@ -260,7 +260,17 @@
 #   scripts/kvm_proof.sh
 set -euo pipefail
 
-# SB_HOLD: the checks that the held stack's variables share, made on the host before Docker.
+# compat(HS-36): the SB_* names of these inputs are now HOSTSIDE_*; an old one set in the environment is taken, with a warning.
+for _v in $(compgen -v SB_ || true); do
+    _n=HOSTSIDE_${_v#SB_}
+    if [ -z "${!_n+x}" ]; then
+        export "$_n=${!_v}"
+        echo "warning: $_v is now $_n (the old name works until the next release)" >&2
+    fi
+done
+unset _v _n
+
+# HOSTSIDE_HOLD: the checks that the held stack's variables share, made on the host before Docker.
 # An https base URL (an upstream's `base`): a name, no credentials, query or fragment, plain segments.
 hold_check_base() {
     local var=$1 value=$2 LC_ALL=C
@@ -324,7 +334,7 @@ else:
 # message names the variable and never a content.
 hold_install_key() {
     local var=$1 src=$2 dst=$3 standin_sum=${4:-} now
-    install -m 0400 -o "$SB_CAP_UID" -g "$SB_CAP_UID" "$src" "$dst"
+    install -m 0400 -o "$HOSTSIDE_CAP_UID" -g "$HOSTSIDE_CAP_UID" "$src" "$dst"
     cmp -s "$src" "$dst" || { echo "kvm_proof.sh: $var: the copy installed for the gateway is not the file given" >&2; exit 1; }
     if [ -n "$standin_sum" ]; then
         now=$(sha256sum < "$dst")
@@ -333,9 +343,9 @@ hold_install_key() {
 }
 
 run_inner() {
-    # SB_HOLD: a failure of the setup, before cleanup's own trap is there, leaves nothing in the
+    # HOSTSIDE_HOLD: a failure of the setup, before cleanup's own trap is there, leaves nothing in the
     # caller's directory (/hold/dev is made only after that trap, but a stop file may be there).
-    if [ -n "${SB_HOLD:-}" ]; then
+    if [ -n "${HOSTSIDE_HOLD:-}" ]; then
         trap 'rm -rf /hold/dev /hold/stop' EXIT
     fi
     mount -o remount,rw /sys/fs/cgroup || true
@@ -343,35 +353,35 @@ run_inner() {
     echo $$ > /sys/fs/cgroup/init/cgroup.procs
     echo "+cpu +memory +pids" > /sys/fs/cgroup/cgroup.subtree_control
 
-    mkdir -p /opt/sb-runner /opt/sandbox-broker /etc/sandbox-broker \
-             /var/lib/sb-runner/images /var/lib/sandbox-broker \
-             /run/sb-runner /run/sb-cap /run/sb-tool /opt/sb-cap /etc/sb-cap/keys /var/lib/sb-cap \
+    mkdir -p /opt/hostside-runner /opt/hostside /etc/hostside \
+             /var/lib/hostside-runner/images /var/lib/hostside \
+             /run/hostside-runner /run/hostside-gateway /run/hostside-tool /opt/hostside-gateway /etc/hostside-gateway/keys /var/lib/hostside-gateway \
              /var/lib/mock-github/repos \
-             /run/sandbox-broker/nocap /run/sandbox-broker/captest \
-             /run/sandbox-broker/bundlebot /run/sandbox-broker/control
+             /run/hostside/nocap /run/hostside/captest \
+             /run/hostside/bundlebot /run/hostside/control
 
-    install -m 0755 -o 0 -g 0 /host/fc/firecracker-v1.18.0-x86_64 /opt/sb-runner/firecracker
-    install -m 0755 -o 0 -g 0 /host/fc/jailer-v1.18.0-x86_64 /opt/sb-runner/jailer
-    install -m 0755 -o 0 -g 0 /host/bin/sb-runner /opt/sb-runner/sb-runner
-    install -m 0755 -o 0 -g 0 /host/bin/sb-proxy /opt/sb-runner/sb-proxy
-    install -m 0755 -o 0 -g 0 /host/bin/sb-cap-front /opt/sb-runner/sb-cap-front
-    install -m 0755 -o 0 -g 0 /host/bin/sandbox-broker /opt/sandbox-broker/sandbox-broker
-    install -m 0755 -o 0 -g 0 /host/bin/sb-cap /opt/sb-cap/sb-cap
+    install -m 0755 -o 0 -g 0 /host/fc/firecracker-v1.18.0-x86_64 /opt/hostside-runner/firecracker
+    install -m 0755 -o 0 -g 0 /host/fc/jailer-v1.18.0-x86_64 /opt/hostside-runner/jailer
+    install -m 0755 -o 0 -g 0 /host/bin/hostside-runner /opt/hostside-runner/hostside-runner
+    install -m 0755 -o 0 -g 0 /host/bin/hostside-proxy /opt/hostside-runner/hostside-proxy
+    install -m 0755 -o 0 -g 0 /host/bin/hostside-gateway-front /opt/hostside-runner/hostside-gateway-front
+    install -m 0755 -o 0 -g 0 /host/bin/hostside /opt/hostside/hostsided
+    install -m 0755 -o 0 -g 0 /host/bin/hostside-gateway /opt/hostside-gateway/hostside-gateway
 
     # The gateway, its tool and its code host run as uids of their own: the gateway refuses
     # root, the runner checks the gateway's uid on register.sock, the tool admits the gateway's
     # alone, and the code host's repositories and the tokens it issues are nobody else's.
-    SB_CAP_UID=930000
-    SB_TOOL_UID=930001
-    SB_MOCK_UID=930002
+    HOSTSIDE_CAP_UID=930000
+    HOSTSIDE_TOOL_UID=930001
+    HOSTSIDE_MOCK_UID=930002
     MOCK_PORT=19475
     MODEL_PORT=19476
     MOCK_HOME=/var/lib/mock-github
-    chown "$SB_CAP_UID:$SB_CAP_UID" /run/sb-cap /var/lib/sb-cap /etc/sb-cap/keys
-    chmod 0755 /run/sb-cap
-    chmod 0700 /var/lib/sb-cap /etc/sb-cap/keys
-    chown "$SB_TOOL_UID:$SB_TOOL_UID" /run/sb-tool
-    chown -R "$SB_MOCK_UID:$SB_MOCK_UID" "$MOCK_HOME"
+    chown "$HOSTSIDE_CAP_UID:$HOSTSIDE_CAP_UID" /run/hostside-gateway /var/lib/hostside-gateway /etc/hostside-gateway/keys
+    chmod 0755 /run/hostside-gateway
+    chmod 0700 /var/lib/hostside-gateway /etc/hostside-gateway/keys
+    chown "$HOSTSIDE_TOOL_UID:$HOSTSIDE_TOOL_UID" /run/hostside-tool
+    chown -R "$HOSTSIDE_MOCK_UID:$HOSTSIDE_MOCK_UID" "$MOCK_HOME"
     chmod 0700 "$MOCK_HOME"
     cat > /usr/local/bin/as-uid <<'PYEOF'
 #!/usr/bin/python3 -I
@@ -384,48 +394,48 @@ os.execv(sys.argv[2], sys.argv[2:])
 PYEOF
     chmod 0755 /usr/local/bin/as-uid
 
-    cp /host/kernel/vmlinux-6.18.62 /var/lib/sb-runner/images/vmlinux-6.18.62
-    cp /host/image/sandbox-base.ext4 /var/lib/sb-runner/images/sandbox-base.ext4
-    chown 0:0 /var/lib/sb-runner/images/vmlinux-6.18.62 /var/lib/sb-runner/images/sandbox-base.ext4
-    chmod 0444 /var/lib/sb-runner/images/vmlinux-6.18.62 /var/lib/sb-runner/images/sandbox-base.ext4
+    cp /host/kernel/vmlinux-6.18.62 /var/lib/hostside-runner/images/vmlinux-6.18.62
+    cp /host/image/sandbox-base.ext4 /var/lib/hostside-runner/images/sandbox-base.ext4
+    chown 0:0 /var/lib/hostside-runner/images/vmlinux-6.18.62 /var/lib/hostside-runner/images/sandbox-base.ext4
+    chmod 0444 /var/lib/hostside-runner/images/vmlinux-6.18.62 /var/lib/hostside-runner/images/sandbox-base.ext4
 
     # The App's key: made here, the gateway's alone (0400), gone with the container. The code
     # host is given the public half, to verify what the gateway signs.
-    openssl genrsa -out /etc/sb-cap/keys/app.pem 2048 2>/dev/null
-    openssl rsa -in /etc/sb-cap/keys/app.pem -pubout -out "$MOCK_HOME/app.pub.pem" 2>/dev/null
-    chown "$SB_CAP_UID:$SB_CAP_UID" /etc/sb-cap/keys/app.pem
-    chmod 0400 /etc/sb-cap/keys/app.pem
-    [ -z "${SB_HOLD:-}" ] || gh_standin_sum=$(sha256sum < /etc/sb-cap/keys/app.pem)
-    chown "$SB_MOCK_UID:$SB_MOCK_UID" "$MOCK_HOME/app.pub.pem"
+    openssl genrsa -out /etc/hostside-gateway/keys/app.pem 2048 2>/dev/null
+    openssl rsa -in /etc/hostside-gateway/keys/app.pem -pubout -out "$MOCK_HOME/app.pub.pem" 2>/dev/null
+    chown "$HOSTSIDE_CAP_UID:$HOSTSIDE_CAP_UID" /etc/hostside-gateway/keys/app.pem
+    chmod 0400 /etc/hostside-gateway/keys/app.pem
+    [ -z "${HOSTSIDE_HOLD:-}" ] || gh_standin_sum=$(sha256sum < /etc/hostside-gateway/keys/app.pem)
+    chown "$HOSTSIDE_MOCK_UID:$HOSTSIDE_MOCK_UID" "$MOCK_HOME/app.pub.pem"
 
     # The stand-in model API's key: the gateway's alone (0400, its x-api-key) and the stand-in's
     # copy to check it against. Made here, gone with the container. Its `sk-mock-` is what the
     # smoke test searches the guest for.
     model_key="sk-mock-$(openssl rand -hex 24)"
-    printf '%s\n' "$model_key" > /etc/sb-cap/keys/model.key
+    printf '%s\n' "$model_key" > /etc/hostside-gateway/keys/model.key
     printf '%s\n' "$model_key" > "$MOCK_HOME/model.key"
     unset model_key
-    chown "$SB_CAP_UID:$SB_CAP_UID" /etc/sb-cap/keys/model.key
-    chown "$SB_MOCK_UID:$SB_MOCK_UID" "$MOCK_HOME/model.key"
-    chmod 0400 /etc/sb-cap/keys/model.key "$MOCK_HOME/model.key"
+    chown "$HOSTSIDE_CAP_UID:$HOSTSIDE_CAP_UID" /etc/hostside-gateway/keys/model.key
+    chown "$HOSTSIDE_MOCK_UID:$HOSTSIDE_MOCK_UID" "$MOCK_HOME/model.key"
+    chmod 0400 /etc/hostside-gateway/keys/model.key "$MOCK_HOME/model.key"
 
-    # SB_HOLD: the bearer token of the `mcp` upstream (the host leg's `jira.mcp`). By default the
+    # HOSTSIDE_HOLD: the bearer token of the `mcp` upstream (the host leg's `jira.mcp`). By default the
     # stand-in's: made here, the gateway's alone (0400) and the stand-in's copy to check it against,
-    # gone with the container, and no literal of it anywhere. With SB_HOLD_MCP_BASE it is the
+    # gone with the container, and no literal of it anywhere. With HOSTSIDE_HOLD_MCP_BASE it is the
     # operator's own file, mounted read-only at /host/mcp-token: installed for the gateway
     # alone (the owner and the mode it demands) and never printed or copied anywhere else.
     MCP_PORT=19477
-    if [ -n "${SB_HOLD:-}" ]; then
-        if [ -n "${SB_HOLD_MCP_BASE:-}" ]; then
-            hold_install_key SB_HOLD_MCP_TOKEN_FILE /host/mcp-token /etc/sb-cap/keys/mcp.token
+    if [ -n "${HOSTSIDE_HOLD:-}" ]; then
+        if [ -n "${HOSTSIDE_HOLD_MCP_BASE:-}" ]; then
+            hold_install_key HOSTSIDE_HOLD_MCP_TOKEN_FILE /host/mcp-token /etc/hostside-gateway/keys/mcp.token
         else
             mcp_token="mcp-mock-$(openssl rand -hex 24)"
-            printf '%s\n' "$mcp_token" > /etc/sb-cap/keys/mcp.token
+            printf '%s\n' "$mcp_token" > /etc/hostside-gateway/keys/mcp.token
             printf '%s\n' "$mcp_token" > "$MOCK_HOME/mcp.token"
             unset mcp_token
-            chown "$SB_CAP_UID:$SB_CAP_UID" /etc/sb-cap/keys/mcp.token
-            chown "$SB_MOCK_UID:$SB_MOCK_UID" "$MOCK_HOME/mcp.token"
-            chmod 0400 /etc/sb-cap/keys/mcp.token "$MOCK_HOME/mcp.token"
+            chown "$HOSTSIDE_CAP_UID:$HOSTSIDE_CAP_UID" /etc/hostside-gateway/keys/mcp.token
+            chown "$HOSTSIDE_MOCK_UID:$HOSTSIDE_MOCK_UID" "$MOCK_HOME/mcp.token"
+            chmod 0400 /etc/hostside-gateway/keys/mcp.token "$MOCK_HOME/mcp.token"
         fi
     fi
 
@@ -480,7 +490,7 @@ echo "in nobody's grant" > README
 git add README && git commit -q -m "the first commit"
 git push -q "$root/test-org/other-repo.git" trunk
 SHEOF
-    as-uid "$SB_MOCK_UID" /bin/bash /tmp/mock-seed.sh "$MOCK_HOME/repos" "$MOCK_HOME"
+    as-uid "$HOSTSIDE_MOCK_UID" /bin/bash /tmp/mock-seed.sh "$MOCK_HOME/repos" "$MOCK_HOME"
 
     mkdir -p /tmp/bundle-root
     cat > /tmp/bundle-root/daemon.py <<'PYEOF'
@@ -505,99 +515,99 @@ while True:
     c.close()
 PYEOF
     chmod 0755 /tmp/bundle-root/daemon.py
-    mke2fs -q -d /tmp/bundle-root -t ext4 -F -b 4096 /var/lib/sb-runner/images/test-bundle.ext4 4M
-    chown 0:0 /var/lib/sb-runner/images/test-bundle.ext4
-    chmod 0444 /var/lib/sb-runner/images/test-bundle.ext4
+    mke2fs -q -d /tmp/bundle-root -t ext4 -F -b 4096 /var/lib/hostside-runner/images/test-bundle.ext4 4M
+    chown 0:0 /var/lib/hostside-runner/images/test-bundle.ext4
+    chmod 0444 /var/lib/hostside-runner/images/test-bundle.ext4
 
-    # SB_CLAUDE_BIN: the CLI is the one file of a bundle, a read-only disk of its own.
+    # HOSTSIDE_CLAUDE_BIN: the CLI is the one file of a bundle, a read-only disk of its own.
     if [ -e /host/claude ]; then
         mkdir -p /tmp/claude-root
         cp /host/claude /tmp/claude-root/claude
-        mke2fs -q -d /tmp/claude-root -t ext4 -F -b 4096 /var/lib/sb-runner/images/claude-bundle.ext4 640M
+        mke2fs -q -d /tmp/claude-root -t ext4 -F -b 4096 /var/lib/hostside-runner/images/claude-bundle.ext4 640M
         rm -rf /tmp/claude-root
-        chown 0:0 /var/lib/sb-runner/images/claude-bundle.ext4
-        chmod 0444 /var/lib/sb-runner/images/claude-bundle.ext4
+        chown 0:0 /var/lib/hostside-runner/images/claude-bundle.ext4
+        chmod 0444 /var/lib/hostside-runner/images/claude-bundle.ext4
     fi
 
-    cat > /etc/sandbox-broker/runner.toml <<'EOF'
+    cat > /etc/hostside/runner.toml <<'EOF'
 
-state_dir = "/var/lib/sb-runner"
-jailer = "/opt/sb-runner/jailer"
-firecracker = "/opt/sb-runner/firecracker"
-proxy = "/opt/sb-runner/sb-proxy"
-kernel = "/var/lib/sb-runner/images/vmlinux-6.18.62"
-image = "/var/lib/sb-runner/images/sandbox-base.ext4"
+state_dir = "/var/lib/hostside-runner"
+jailer = "/opt/hostside-runner/jailer"
+firecracker = "/opt/hostside-runner/firecracker"
+proxy = "/opt/hostside-runner/hostside-proxy"
+kernel = "/var/lib/hostside-runner/images/vmlinux-6.18.62"
+image = "/var/lib/hostside-runner/images/sandbox-base.ext4"
 vm_uid_base = 900000
 proxy_uid_base = 910000
 slots = 4
 
-cap_front = "/opt/sb-runner/sb-cap-front"
+cap_front = "/opt/hostside-runner/hostside-gateway-front"
 cap_uid_base = 920000
-cap_front_sock = "/run/sb-cap/front.sock"
-cap_register_sock = "/run/sb-cap/register.sock"
+cap_front_sock = "/run/hostside-gateway/front.sock"
+cap_register_sock = "/run/hostside-gateway/register.sock"
 cap_service_uid = 930000
 
 [listen]
-path = "/run/sb-runner/api.sock"
+path = "/run/hostside-runner/api.sock"
 uid = "0"
 
 [bundles]
-test-bundle = "/var/lib/sb-runner/images/test-bundle.ext4"
+test-bundle = "/var/lib/hostside-runner/images/test-bundle.ext4"
 
 [limits]
 mem_budget_mib = 3072
 state_reserve_bytes = 536870912
 EOF
 
-    # SB_HOLD only: the runner counts max_lifetime_secs from a sandbox's FIRST start and a resume does not reset it, so
+    # HOSTSIDE_HOLD only: the runner counts max_lifetime_secs from a sandbox's FIRST start and a resume does not reset it, so
     # the default (86400) would refuse to resume a kept workspace more than a day after its create. Here a kept
     # workspace is never expired (the broker's snapshot_expiration_max_ms and [sweep] persistent_unused_secs are
-    # their default, 0), so it lives as long as the stack, at most SB_HOLD_MAX_SECS = 604800 s; 691200 s is that plus
+    # their default, 0), so it lives as long as the stack, at most HOSTSIDE_HOLD_MAX_SECS = 604800 s; 691200 s is that plus
     # one day (the longest session the knob allows), so a workspace made at the stack's start can be resumed at its
     # end. The plain proof's runner.toml is as it was.
     HOLD_RUNNER_LIFETIME_SECS=691200
-    [ -z "${SB_HOLD:-}" ] || sed -i "/^state_reserve_bytes = /a max_lifetime_secs = $HOLD_RUNNER_LIFETIME_SECS" /etc/sandbox-broker/runner.toml
-    # SB_HOLD_MEM_MB_MAX / SB_HOLD_DISK_MB_MAX: bigger sandboxes for `dev`. The broker's ceilings are `dev`'s mem_mib_max and
+    [ -z "${HOSTSIDE_HOLD:-}" ] || sed -i "/^state_reserve_bytes = /a max_lifetime_secs = $HOLD_RUNNER_LIFETIME_SECS" /etc/hostside/runner.toml
+    # HOSTSIDE_HOLD_MEM_MB_MAX / HOSTSIDE_HOLD_DISK_MB_MAX: bigger sandboxes for `dev`. The broker's ceilings are `dev`'s mem_mib_max and
     # disk_mib_max (below); the runner has limits of its own that must follow or it refuses what the broker admits:
     # mem_mib_max (default 2048) and disk_mib_max (default 16384) per guest; mem_budget_mib (3072 here) for the guests
     # running at once, each costing its memory + 128 (vmm) + 64 (proxy) + 32 (cap front), and `dev` runs 2; and
     # disks_max_bytes (default 100 GiB) for every disk summed, `dev` keeping 4 sandboxes. Without the variables none of
     # these lines is written, and runner.toml is what it always was.
-    # SB_HOLD_RUNNING_MAX / SB_HOLD_KEPT_MAX: more of them. The budget is for as many guests as run at once (2 without the
+    # HOSTSIDE_HOLD_RUNNING_MAX / HOSTSIDE_HOLD_KEPT_MAX: more of them. The budget is for as many guests as run at once (2 without the
     # variable) and the disks for as many as `dev` may hold (kept + running, 2 + 2 without them), each at the ceiling
     # asked or, without a size variable, at the broker's default (1024 MB, 4096 MB).
-    if [ -n "${SB_HOLD_MEM_MB_MAX:-}${SB_HOLD_DISK_MB_MAX:-}${SB_HOLD_RUNNING_MAX:-}${SB_HOLD_KEPT_MAX:-}" ]; then
+    if [ -n "${HOSTSIDE_HOLD_MEM_MB_MAX:-}${HOSTSIDE_HOLD_DISK_MB_MAX:-}${HOSTSIDE_HOLD_RUNNING_MAX:-}${HOSTSIDE_HOLD_KEPT_MAX:-}" ]; then
         : > /tmp/runner-sizes.toml
-        hold_run=${SB_HOLD_RUNNING_MAX:-2}
-        hold_held=$(( ${SB_HOLD_KEPT_MAX:-2} + hold_run ))
-        if [ -n "${SB_HOLD_MEM_MB_MAX:-}${SB_HOLD_RUNNING_MAX:-}" ]; then
-            hold_budget=$((hold_run * (${SB_HOLD_MEM_MB_MAX:-1024} + 128 + 64 + 32)))
+        hold_run=${HOSTSIDE_HOLD_RUNNING_MAX:-2}
+        hold_held=$(( ${HOSTSIDE_HOLD_KEPT_MAX:-2} + hold_run ))
+        if [ -n "${HOSTSIDE_HOLD_MEM_MB_MAX:-}${HOSTSIDE_HOLD_RUNNING_MAX:-}" ]; then
+            hold_budget=$((hold_run * (${HOSTSIDE_HOLD_MEM_MB_MAX:-1024} + 128 + 64 + 32)))
             [ "$hold_budget" -ge 3072 ] || hold_budget=3072
-            [ "${SB_HOLD_MEM_MB_MAX:-1024}" -le 2048 ] || echo "mem_mib_max = $SB_HOLD_MEM_MB_MAX" >> /tmp/runner-sizes.toml
+            [ "${HOSTSIDE_HOLD_MEM_MB_MAX:-1024}" -le 2048 ] || echo "mem_mib_max = $HOSTSIDE_HOLD_MEM_MB_MAX" >> /tmp/runner-sizes.toml
             echo "mem_budget_mib = $hold_budget" >> /tmp/runner-sizes.toml
-            sed -i '/^mem_budget_mib = /d' /etc/sandbox-broker/runner.toml
+            sed -i '/^mem_budget_mib = /d' /etc/hostside/runner.toml
         fi
-        if [ -n "${SB_HOLD_DISK_MB_MAX:-}${SB_HOLD_RUNNING_MAX:-}${SB_HOLD_KEPT_MAX:-}" ]; then
-            [ "${SB_HOLD_DISK_MB_MAX:-4096}" -le 16384 ] || echo "disk_mib_max = $SB_HOLD_DISK_MB_MAX" >> /tmp/runner-sizes.toml
-            hold_disks=$(( (hold_held * ${SB_HOLD_DISK_MB_MAX:-4096} + 10240) * 1048576 ))
+        if [ -n "${HOSTSIDE_HOLD_DISK_MB_MAX:-}${HOSTSIDE_HOLD_RUNNING_MAX:-}${HOSTSIDE_HOLD_KEPT_MAX:-}" ]; then
+            [ "${HOSTSIDE_HOLD_DISK_MB_MAX:-4096}" -le 16384 ] || echo "disk_mib_max = $HOSTSIDE_HOLD_DISK_MB_MAX" >> /tmp/runner-sizes.toml
+            hold_disks=$(( (hold_held * ${HOSTSIDE_HOLD_DISK_MB_MAX:-4096} + 10240) * 1048576 ))
             [ "$hold_disks" -le 107374182400 ] || echo "disks_max_bytes = $hold_disks" >> /tmp/runner-sizes.toml
         fi
-        sed -i '/^state_reserve_bytes = /r /tmp/runner-sizes.toml' /etc/sandbox-broker/runner.toml
+        sed -i '/^state_reserve_bytes = /r /tmp/runner-sizes.toml' /etc/hostside/runner.toml
         rm -f /tmp/runner-sizes.toml
     fi
 
-    [ ! -e /host/claude ] || sed -i '/^test-bundle = /a claude-bundle = "/var/lib/sb-runner/images/claude-bundle.ext4"' /etc/sandbox-broker/runner.toml
+    [ ! -e /host/claude ] || sed -i '/^test-bundle = /a claude-bundle = "/var/lib/hostside-runner/images/claude-bundle.ext4"' /etc/hostside/runner.toml
 
-    cat > /etc/sandbox-broker/config.toml <<'EOF'
+    cat > /etc/hostside/config.toml <<'EOF'
 
-db_path = "/var/lib/sandbox-broker/broker.db"
+db_path = "/var/lib/hostside/broker.db"
 metrics_listen = "127.0.0.1:19473"
 
 [runners.main]
-socket = "/run/sb-runner/api.sock"
+socket = "/run/hostside-runner/api.sock"
 
 [control]
-listen = { kind = "unix", path = "/run/sandbox-broker/control/api.sock", uid = "root" }
+listen = { kind = "unix", path = "/run/hostside/control/api.sock", uid = "root" }
 # Every listener here is root's (the container has one uid), so the control socket shares
 # the agents' uid: refused without this key (HS-38).
 share_agent_uid = true
@@ -608,7 +618,7 @@ max_vcpus = 2
 
 [agents.nocap]
 budget = "smoke"
-listen = { kind = "unix", path = "/run/sandbox-broker/nocap/api.sock", uid = "root" }
+listen = { kind = "unix", path = "/run/hostside/nocap/api.sock", uid = "root" }
 widen = "tighten-only"
 timeout_max_ms = 600000
 extend_max_ms = 300000
@@ -617,7 +627,7 @@ disk_mib_default = 1024
 
 [agents.captest]
 budget = "smoke"
-listen = { kind = "unix", path = "/run/sandbox-broker/captest/api.sock", uid = "root" }
+listen = { kind = "unix", path = "/run/hostside/captest/api.sock", uid = "root" }
 widen = "own-profiles"
 timeout_max_ms = 600000
 extend_max_ms = 300000
@@ -659,7 +669,7 @@ scope = { repos = ["test-org/test-repo"], branch_prefix = "bot/quiet/" }
 
 [agents.bundlebot]
 budget = "smoke"
-listen = { kind = "unix", path = "/run/sandbox-broker/bundlebot/api.sock", uid = "root" }
+listen = { kind = "unix", path = "/run/hostside/bundlebot/api.sock", uid = "root" }
 widen = "tighten-only"
 timeout_max_ms = 600000
 extend_max_ms = 300000
@@ -669,23 +679,23 @@ bundle = "test-bundle"
 daemon_entrypoint = "/opt/bundle/daemon.py"
 EOF
 
-    # SB_HOLD: the agent `dev` for the host's caller. Its socket is in $SB_HOLD_DIR (/hold
-    # here); the caller is the host uid that ran the script, SB_HOLD_UID, admitted by SO_PEERCRED
+    # HOSTSIDE_HOLD: the agent `dev` for the host's caller. Its socket is in $HOSTSIDE_HOLD_DIR (/hold
+    # here); the caller is the host uid that ran the script, HOSTSIDE_HOLD_UID, admitted by SO_PEERCRED
     # like any agent's. Its grants are the proof's menu's, on test-org/test-repo.
-    if [ -n "${SB_HOLD:-}" ]; then
-        # The grant sets of `dev`. read and work are as documented; with SB_HOLD_TOOLS_IN_SETS=1 each also
-        # holds tools.mcp. With SB_CLAUDE_BIN there is one more, `agent`: work + tools.mcp + the two model
+    if [ -n "${HOSTSIDE_HOLD:-}" ]; then
+        # The grant sets of `dev`. read and work are as documented; with HOSTSIDE_HOLD_TOOLS_IN_SETS=1 each also
+        # holds tools.mcp. With HOSTSIDE_CLAUDE_BIN there is one more, `agent`: work + tools.mcp + the two model
         # grants, and the agent has the bundle that holds the CLI.
-        # The code host `dev` is on: the stand-in's test-org/test-repo, or, with SB_HOLD_GH_*, GitHub's.
-        GH_REPO=${SB_HOLD_GH_REPO:-test-org/test-repo}
+        # The code host `dev` is on: the stand-in's test-org/test-repo, or, with HOSTSIDE_HOLD_GH_*, GitHub's.
+        GH_REPO=${HOSTSIDE_HOLD_GH_REPO:-test-org/test-repo}
         # One repository, or a comma-separated list (the host has checked it): `repos = ["a/b", "c/d"]`.
         GH_REPOS_TOML="\"${GH_REPO//,/\", \"}\""
-        GH_PREFIX=${SB_HOLD_GH_BRANCH_PREFIX:-bot/}
+        GH_PREFIX=${HOSTSIDE_HOLD_GH_BRANCH_PREFIX:-bot/}
         dev_read='"git.fetch", "github.pr.read", "github.pr.reviews", "github.pr.review-comments", "github.pr.comments"'
         dev_work="$dev_read"', "git.push", "github.pr", "github.pr.comment", "github.pr.close", "github.pr.update"'
         dev_agent_set=""
         dev_bundle=""
-        if [ "${SB_HOLD_TOOLS_IN_SETS:-}" = 1 ]; then
+        if [ "${HOSTSIDE_HOLD_TOOLS_IN_SETS:-}" = 1 ]; then
             dev_read="$dev_read"', "tools.mcp"'
             dev_work="$dev_work"', "tools.mcp"'
         fi
@@ -696,23 +706,23 @@ EOF
             dev_agent_set="$dev_agent_set"', agent = ["git.fetch", "github.pr.read", "github.pr.reviews", "github.pr.review-comments", "github.pr.comments", "git.push", "github.pr", "github.pr.comment", "github.pr.close", "github.pr.update", "tools.mcp", "model.messages", "model.count_tokens"]'
             dev_bundle='bundle = "claude-bundle"'
         fi
-        cat >> /etc/sandbox-broker/config.toml <<EOF
+        cat >> /etc/hostside/config.toml <<EOF
 
 [budgets.dev]
-max_running = ${SB_HOLD_RUNNING_MAX:-2}
+max_running = ${HOSTSIDE_HOLD_RUNNING_MAX:-2}
 max_vcpus = 2
 
 [agents.dev]
 budget = "dev"
-listen = { kind = "unix", path = "/hold/dev/api.sock", uid = $SB_HOLD_UID }
+listen = { kind = "unix", path = "/hold/dev/api.sock", uid = $HOSTSIDE_HOLD_UID }
 widen = "own-profiles"
-timeout_max_ms = ${SB_HOLD_SESSION_MS:-1800000}
+timeout_max_ms = ${HOSTSIDE_HOLD_SESSION_MS:-1800000}
 extend_max_ms = 300000
 mem_mib_default = 512
 disk_mib_default = 1024
 persistent_allowed = true
-max_persistent = ${SB_HOLD_KEPT_MAX:-2}
-workspaces_max = $(( ${SB_HOLD_KEPT_MAX:-2} + ${SB_HOLD_RUNNING_MAX:-2} ))
+max_persistent = ${HOSTSIDE_HOLD_KEPT_MAX:-2}
+workspaces_max = $(( ${HOSTSIDE_HOLD_KEPT_MAX:-2} + ${HOSTSIDE_HOLD_RUNNING_MAX:-2} ))
 $dev_bundle
 grant_sets = { read = [$dev_read], work = [$dev_work], tools = ["tools.mcp"]$dev_agent_set }
 
@@ -741,49 +751,49 @@ scope = { repos = [$GH_REPOS_TOML], branch_prefix = "$GH_PREFIX" }
 # guest that needs both says {"grants": ["git.fetch", ..., "tools.mcp"]}.
 [agents.dev.grants."tools.mcp"]
 EOF
-        # SB_HOLD_MEM_MB_MAX / SB_HOLD_DISK_MB_MAX: `dev`'s mem_mib_max and disk_mib_max (the broker's defaults, 1024 and 4096, when
+        # HOSTSIDE_HOLD_MEM_MB_MAX / HOSTSIDE_HOLD_DISK_MB_MAX: `dev`'s mem_mib_max and disk_mib_max (the broker's defaults, 1024 and 4096, when
         # not set: the file is then what it always was), written after its `widen` line. The defaults a create gets are not
         # touched: a caller asks for more.
-        if [ -n "${SB_HOLD_MEM_MB_MAX:-}${SB_HOLD_DISK_MB_MAX:-}" ]; then
+        if [ -n "${HOSTSIDE_HOLD_MEM_MB_MAX:-}${HOSTSIDE_HOLD_DISK_MB_MAX:-}" ]; then
             : > /tmp/dev-sizes.toml
-            [ -z "${SB_HOLD_MEM_MB_MAX:-}" ] || echo "mem_mib_max = $SB_HOLD_MEM_MB_MAX" >> /tmp/dev-sizes.toml
-            [ -z "${SB_HOLD_DISK_MB_MAX:-}" ] || echo "disk_mib_max = $SB_HOLD_DISK_MB_MAX" >> /tmp/dev-sizes.toml
+            [ -z "${HOSTSIDE_HOLD_MEM_MB_MAX:-}" ] || echo "mem_mib_max = $HOSTSIDE_HOLD_MEM_MB_MAX" >> /tmp/dev-sizes.toml
+            [ -z "${HOSTSIDE_HOLD_DISK_MB_MAX:-}" ] || echo "disk_mib_max = $HOSTSIDE_HOLD_DISK_MB_MAX" >> /tmp/dev-sizes.toml
             awk 'BEGIN { inside = 0 }
                  /^\[/ { inside = ($0 == "[agents.dev]") }
                  { print }
                  inside && $0 == "widen = \"own-profiles\"" { while ((getline l < "/tmp/dev-sizes.toml") > 0) print l }' \
-                /etc/sandbox-broker/config.toml > /tmp/config.toml.new
-            cat /tmp/config.toml.new > /etc/sandbox-broker/config.toml
+                /etc/hostside/config.toml > /tmp/config.toml.new
+            cat /tmp/config.toml.new > /etc/hostside/config.toml
             rm -f /tmp/config.toml.new /tmp/dev-sizes.toml
         fi
-        # SB_HOLD_PROFILES: network profiles for `dev`, from a CLOSED set (the host lists are the ones of deploy/config.toml's
+        # HOSTSIDE_HOLD_PROFILES: network profiles for `dev`, from a CLOSED set (the host lists are the ones of deploy/config.toml's
         # example and SPEC.md's table; no host name comes from the environment). Written into [agents.dev] only, after its
         # `widen` line. Without the variable nothing is written: the file is what it always was.
-        if [ -n "${SB_HOLD_PROFILES:-}" ]; then
+        if [ -n "${HOSTSIDE_HOLD_PROFILES:-}" ]; then
             : > /tmp/dev-profiles.toml
-            for hold_p in $(printf %s "$SB_HOLD_PROFILES" | tr , ' '); do
+            for hold_p in $(printf %s "$HOSTSIDE_HOLD_PROFILES" | tr , ' '); do
                 case "$hold_p" in
                     github)    hold_hosts='"github.com"' ;;
                     deps-npm)  hold_hosts='"registry.npmjs.org"' ;;
                     deps-rust) hold_hosts='"index.crates.io", "static.crates.io"' ;;
                     deps-py)   hold_hosts='"pypi.org", "files.pythonhosted.org"' ;;
-                    *) echo "kvm_proof.sh: SB_HOLD_PROFILES: no profile $hold_p" >&2; exit 1 ;;
+                    *) echo "kvm_proof.sh: HOSTSIDE_HOLD_PROFILES: no profile $hold_p" >&2; exit 1 ;;
                 esac
                 hold_open=
-                case "$hold_p" in deps-*) [ -z "${SB_HOLD_PROFILE_OPEN_SECS:-}" ] || hold_open=", open_secs = $SB_HOLD_PROFILE_OPEN_SECS" ;; esac
+                case "$hold_p" in deps-*) [ -z "${HOSTSIDE_HOLD_PROFILE_OPEN_SECS:-}" ] || hold_open=", open_secs = $HOSTSIDE_HOLD_PROFILE_OPEN_SECS" ;; esac
                 echo "profiles.$hold_p = { allow = [$hold_hosts]$hold_open }" >> /tmp/dev-profiles.toml
             done
             awk 'BEGIN { inside = 0 }
                  /^\[/ { inside = ($0 == "[agents.dev]") }
                  { print }
                  inside && $0 == "widen = \"own-profiles\"" { while ((getline l < "/tmp/dev-profiles.toml") > 0) print l }' \
-                /etc/sandbox-broker/config.toml > /tmp/config.toml.new
-            cat /tmp/config.toml.new > /etc/sandbox-broker/config.toml
+                /etc/hostside/config.toml > /tmp/config.toml.new
+            cat /tmp/config.toml.new > /etc/hostside/config.toml
             rm -f /tmp/config.toml.new /tmp/dev-profiles.toml
         fi
-        # SB_CLAUDE_BIN: the CLI as a guest's client of the model route (the stand-in) and of tools.mcp.
+        # HOSTSIDE_CLAUDE_BIN: the CLI as a guest's client of the model route (the stand-in) and of tools.mcp.
         if [ -e /host/claude ]; then
-            cat >> /etc/sandbox-broker/config.toml <<'EOF'
+            cat >> /etc/hostside/config.toml <<'EOF'
 [agents.dev.grants."model.messages"]
 [agents.dev.grants."model.count_tokens"]
 EOF
@@ -791,14 +801,14 @@ EOF
         unset dev_read dev_work dev_agent_set dev_bundle
     fi
 
-    # SB_CLAUDE_BIN: the agent that runs the CLI, with the bundle that holds it and the two model grants.
+    # HOSTSIDE_CLAUDE_BIN: the agent that runs the CLI, with the bundle that holds it and the two model grants.
     if [ -e /host/claude ]; then
-        mkdir -p /run/sandbox-broker/claudebot
-        cat >> /etc/sandbox-broker/config.toml <<'EOF'
+        mkdir -p /run/hostside/claudebot
+        cat >> /etc/hostside/config.toml <<'EOF'
 
 [agents.claudebot]
 budget = "smoke"
-listen = { kind = "unix", path = "/run/sandbox-broker/claudebot/api.sock", uid = "root" }
+listen = { kind = "unix", path = "/run/hostside/claudebot/api.sock", uid = "root" }
 widen = "tighten-only"
 timeout_max_ms = 1800000
 extend_max_ms = 300000
@@ -811,23 +821,23 @@ bundle = "claude-bundle"
 EOF
     fi
 
-    # SB_LIVE_CHECK: the agent scripts/cap_live_check.py makes its sandbox as. Its socket admits
+    # HOSTSIDE_LIVE_CHECK: the agent scripts/cap_live_check.py makes its sandbox as. Its socket admits
     # a uid that is not root's, as a deployed agent's does, so that the script's --as-user is
     # run for real; its grants are what the live check asks of the test agent (and a fetch of the
     # slow repository, for a clone that lasts long enough to be cut). The socket's directory
-    # is the agent's group's, as a client line of sandbox-broker-clients.conf makes one; the socket
+    # is the agent's group's, as a client line of hostside-clients.conf makes one; the socket
     # (0660) is given that group in run_live_check, since this container has no CAP_FSETID
     # to make the directory setgid with.
-    SB_LIVE_UID=930003
-    if [ -n "${SB_LIVE_CHECK:-}" ]; then
-        mkdir -p /run/sandbox-broker/livecheck
-        chown "0:$SB_LIVE_UID" /run/sandbox-broker/livecheck
-        chmod 0750 /run/sandbox-broker/livecheck
-        cat >> /etc/sandbox-broker/config.toml <<'EOF'
+    HOSTSIDE_LIVE_UID=930003
+    if [ -n "${HOSTSIDE_LIVE_CHECK:-}" ]; then
+        mkdir -p /run/hostside/livecheck
+        chown "0:$HOSTSIDE_LIVE_UID" /run/hostside/livecheck
+        chmod 0750 /run/hostside/livecheck
+        cat >> /etc/hostside/config.toml <<'EOF'
 
 [agents.livecheck]
 budget = "smoke"
-listen = { kind = "unix", path = "/run/sandbox-broker/livecheck/api.sock", uid = 930003 }
+listen = { kind = "unix", path = "/run/hostside/livecheck/api.sock", uid = 930003 }
 widen = "tighten-only"
 timeout_max_ms = 1800000
 extend_max_ms = 300000
@@ -855,18 +865,18 @@ scope = { repos = ["test-org/test-repo"] }
 EOF
     fi
 
-    cat > /etc/sb-cap/config.toml <<'EOF'
-db_path = "/var/lib/sb-cap/audit.db"
+    cat > /etc/hostside-gateway/config.toml <<'EOF'
+db_path = "/var/lib/hostside-gateway/audit.db"
 metrics_listen = "127.0.0.1:19474"
 
 [listen]
-front_sock = "/run/sb-cap/front.sock"
-register_sock = "/run/sb-cap/register.sock"
+front_sock = "/run/hostside-gateway/front.sock"
+register_sock = "/run/hostside-gateway/register.sock"
 runner_uid = 0
 
 [upstreams.tool]
 kind = "unix"
-socket = "/run/sb-tool/cap.sock"
+socket = "/run/hostside-tool/cap.sock"
 timeout_secs = 10
 
 # The code host of the proof: scripts/mock_github.py on loopback, plain HTTP, which is what
@@ -875,7 +885,7 @@ timeout_secs = 10
 kind = "github_app"
 app_id = 4242
 installations = { "test-org" = 7 }
-private_key_file = "/etc/sb-cap/keys/app.pem"
+private_key_file = "/etc/hostside-gateway/keys/app.pem"
 api_base = "http://127.0.0.1:19475"
 git_base = "http://127.0.0.1:19475"
 allow_private = true
@@ -1038,13 +1048,13 @@ allow_headers = ["content-type", "accept"]
 body_keys = ["title", "body"]
 ceiling = { per_day = 100, per_minute = 60, concurrent = 2, body_max_bytes = 65536, response_max_bytes = 65536 }
 
-# A model API, as deploy/sb-cap.toml has one: scripts/mock_model_api.py on loopback, plain HTTP
+# A model API, as deploy/hostside-gateway.toml has one: scripts/mock_model_api.py on loopback, plain HTTP
 # (allow_private), and the gateway's key in x-api-key. The ceilings are the example's, but for
 # the day's and the response's (smaller here), and for count_tokens' body (64 KiB).
 [upstreams.model]
 kind = "http"
 base = "http://127.0.0.1:19476"
-auth = { kind = "header_file", header = "x-api-key", file = "/etc/sb-cap/keys/model.key" }
+auth = { kind = "header_file", header = "x-api-key", file = "/etc/hostside-gateway/keys/model.key" }
 allow_private = true
 timeout_secs = 30
 
@@ -1084,7 +1094,7 @@ allow_prefixes = ["/live"]
 ceiling = { per_day = 100, concurrent = 2, body_max_bytes = 1, response_max_bytes = 1048576 }
 EOF
 
-    # SB_HOLD: the gateway's side of the two MCP paths (docs/cap.md, *A local stack to develop a
+    # HOSTSIDE_HOLD: the gateway's side of the two MCP paths (docs/cap.md, *A local stack to develop a
     # consumer against*). The names are this stack's own, not a recommended interface.
     #   host leg   agent `dev` here, the caller on the host: its socket /hold/dev/cap.sock, and
     #              `jira.mcp`, one route (POST, and DELETE: a DELETE may carry a body, and
@@ -1092,11 +1102,11 @@ EOF
     #   guest leg  `tools.mcp`, a `backend` to /hold/dev/tool.sock, a server the host's caller
     #              runs there; the broker's agent `dev` may grant it to a sandbox (set `tools`).
     # Nothing need listen on tool.sock for the gateway to start: a call is then `upstream_error`.
-    if [ -n "${SB_HOLD:-}" ]; then
-        if [ -n "${SB_HOLD_MCP_BASE:-}" ]; then
-            mcp_base=$SB_HOLD_MCP_BASE
+    if [ -n "${HOSTSIDE_HOLD:-}" ]; then
+        if [ -n "${HOSTSIDE_HOLD_MCP_BASE:-}" ]; then
+            mcp_base=$HOSTSIDE_HOLD_MCP_BASE
             mcp_private=""
-            mcp_desc="Upstream: a service (SB_HOLD_MCP_BASE)."
+            mcp_desc="Upstream: a service (HOSTSIDE_HOLD_MCP_BASE)."
         else
             mcp_base="http://127.0.0.1:$MCP_PORT"
             mcp_private="allow_private = true"
@@ -1104,12 +1114,12 @@ EOF
         fi
         # The description says which, and GET /_grants gives it to the caller: the check
         # (scripts/dev_stack_mcp_check.py) runs its stand-in steps only where the gateway says so.
-        cat >> /etc/sb-cap/config.toml <<EOF
+        cat >> /etc/hostside-gateway/config.toml <<EOF
 
 [upstreams.mcp]
 kind = "http"
 base = "$mcp_base"
-auth = { kind = "bearer_file", file = "/etc/sb-cap/keys/mcp.token" }
+auth = { kind = "bearer_file", file = "/etc/hostside-gateway/keys/mcp.token" }
 $mcp_private
 timeout_secs = 120
 
@@ -1121,9 +1131,9 @@ timeout_secs = 120
 [capabilities."jira.mcp"]
 kind = "http_route"
 upstream = "mcp"
-description = "An MCP server (streamable HTTP): POST /call/jira.mcp$SB_HOLD_MCP_PATH, DELETE to end a session. $mcp_desc"
+description = "An MCP server (streamable HTTP): POST /call/jira.mcp$HOSTSIDE_HOLD_MCP_PATH, DELETE to end a session. $mcp_desc"
 methods = ["POST", "DELETE"]
-path_template = "$SB_HOLD_MCP_PATH"
+path_template = "$HOSTSIDE_HOLD_MCP_PATH"
 allow_headers = ["content-type", "accept", "mcp-session-id", "mcp-protocol-version"]
 ceiling = { per_day = 10000, per_minute = 600, concurrent = 4, body_max_bytes = 4194304, response_max_bytes = 8388608 }
 
@@ -1138,91 +1148,91 @@ ceiling = { per_day = 10000, per_minute = 600, concurrent = 4, body_max_bytes = 
 # The host's caller, admitted by SO_PEERCRED as the broker's dev is: the same uid. [host_callers.<name>]
 # is the name since 2026-12-06 (the old one, [agents.<name>], is still read, with a warning).
 [host_callers.dev]
-listen = { path = "/hold/dev/cap.sock", uid = $SB_HOLD_UID }
+listen = { path = "/hold/dev/cap.sock", uid = $HOSTSIDE_HOLD_UID }
 
 [host_callers.dev.grants."jira.mcp"]
 EOF
-        # SB_HOLD_HOST_PR=1: the host's caller may also open a pull request itself, under the scope the
+        # HOSTSIDE_HOLD_HOST_PR=1: the host's caller may also open a pull request itself, under the scope the
         # broker's `dev` gives a sandbox for github.pr (the same repositories, the same prefix for the
         # head). That one capability and no other of the code host: the push stays a sandbox's.
-        if [ "${SB_HOLD_HOST_PR:-}" = 1 ]; then
-            cat >> /etc/sb-cap/config.toml <<EOF
+        if [ "${HOSTSIDE_HOLD_HOST_PR:-}" = 1 ]; then
+            cat >> /etc/hostside-gateway/config.toml <<EOF
 [host_callers.dev.grants."github.pr"]
 scope = { repos = [$GH_REPOS_TOML], branch_prefix = "$GH_PREFIX" }
 EOF
         fi
         unset mcp_base mcp_private
-        # The code host, in the menu's words (so that a check can ask the gateway), and, with SB_HOLD_GH_*,
+        # The code host, in the menu's words (so that a check can ask the gateway), and, with HOSTSIDE_HOLD_GH_*,
         # GitHub itself in place of the stand-in: the one `gh` upstream the menu has, which the proof's other
         # agents (not run in a held stack) share, is rewritten in place, so that the menu is as it was
         # in every other word. No api_base or git_base is left: the defaults are GitHub's own, and with no
         # allow_private nor ca_file the address rule, TLS and the public roots apply as for any real upstream.
-        if [ -n "${SB_HOLD_GH_APP_ID:-}" ]; then
-            gh_word="Code host: GitHub (SB_HOLD_GH_*)."
+        if [ -n "${HOSTSIDE_HOLD_GH_APP_ID:-}" ]; then
+            gh_word="Code host: GitHub (HOSTSIDE_HOLD_GH_*)."
             gh_say="Repositories: ${GH_REPO//,/, }. "
             sed -i "/^\[upstreams\.gh\]\$/,/^\$/ {
-                s/^app_id = .*/app_id = $SB_HOLD_GH_APP_ID/
-                s/^installations = .*/installations = { \"${SB_HOLD_GH_INSTALLATION%%=*}\" = ${SB_HOLD_GH_INSTALLATION#*=} }/
+                s/^app_id = .*/app_id = $HOSTSIDE_HOLD_GH_APP_ID/
+                s/^installations = .*/installations = { \"${HOSTSIDE_HOLD_GH_INSTALLATION%%=*}\" = ${HOSTSIDE_HOLD_GH_INSTALLATION#*=} }/
                 /^api_base = /d
                 /^git_base = /d
                 /^allow_private = /d
-            }" /etc/sb-cap/config.toml
+            }" /etc/hostside-gateway/config.toml
             # The App's key: the operator's file, in place of the throwaway one made above, for the gateway alone.
-            hold_install_key SB_HOLD_GH_KEY_FILE /host/gh-key /etc/sb-cap/keys/app.pem "$gh_standin_sum"
+            hold_install_key HOSTSIDE_HOLD_GH_KEY_FILE /host/gh-key /etc/hostside-gateway/keys/app.pem "$gh_standin_sum"
         else
             gh_word="Code host: the stack's stand-in."
             gh_say=""
         fi
-        # The model API, in the menu's words, and with SB_HOLD_MODEL_*, a service in place of the stand-in: the
+        # The model API, in the menu's words, and with HOSTSIDE_HOLD_MODEL_*, a service in place of the stand-in: the
         # model upstream is rewritten in place (its base, timeout_secs 120 for a real model's first byte, no allow_private; the header and the file's path
         # are as they were, the file the operator's own, 0400 for the gateway), and the two model capabilities'
-        # ceilings are lowered to what a mistake cannot run away with: SB_HOLD_MODEL_PER_DAY (default 300) a day,
+        # ceilings are lowered to what a mistake cannot run away with: HOSTSIDE_HOLD_MODEL_PER_DAY (default 300) a day,
         # 20 a minute, 2 at once. The gateway counts calls, not tokens or money.
-        if [ -n "${SB_HOLD_MODEL_BASE:-}" ]; then
-            model_word="Model: a service (SB_HOLD_MODEL_BASE)."
+        if [ -n "${HOSTSIDE_HOLD_MODEL_BASE:-}" ]; then
+            model_word="Model: a service (HOSTSIDE_HOLD_MODEL_BASE)."
             sed -i "/^\[upstreams\.model\]\$/,/^\$/ {
-                s|^base = .*|base = \"$SB_HOLD_MODEL_BASE\"|
+                s|^base = .*|base = \"$HOSTSIDE_HOLD_MODEL_BASE\"|
                 s|^timeout_secs = .*|timeout_secs = 120|
                 /^allow_private = /d
             }
-            /^\[capabilities\.\"model\.messages\"\]\$/,/^\$/ s/^ceiling = .*/ceiling = { per_day = $SB_HOLD_MODEL_PER_DAY, per_minute = 20, concurrent = 2, body_max_bytes = 4194304, response_max_bytes = 4194304 }/
-            /^\[capabilities\.\"model\.count_tokens\"\]\$/,/^\$/ s/^ceiling = .*/ceiling = { per_day = $SB_HOLD_MODEL_PER_DAY, per_minute = 20, concurrent = 2, body_max_bytes = 65536, response_max_bytes = 65536 }/" /etc/sb-cap/config.toml
-            hold_install_key SB_HOLD_MODEL_KEY_FILE /host/model-key /etc/sb-cap/keys/model.key "$(sha256sum < "$MOCK_HOME/model.key")"
+            /^\[capabilities\.\"model\.messages\"\]\$/,/^\$/ s/^ceiling = .*/ceiling = { per_day = $HOSTSIDE_HOLD_MODEL_PER_DAY, per_minute = 20, concurrent = 2, body_max_bytes = 4194304, response_max_bytes = 4194304 }/
+            /^\[capabilities\.\"model\.count_tokens\"\]\$/,/^\$/ s/^ceiling = .*/ceiling = { per_day = $HOSTSIDE_HOLD_MODEL_PER_DAY, per_minute = 20, concurrent = 2, body_max_bytes = 65536, response_max_bytes = 65536 }/" /etc/hostside-gateway/config.toml
+            hold_install_key HOSTSIDE_HOLD_MODEL_KEY_FILE /host/model-key /etc/hostside-gateway/keys/model.key "$(sha256sum < "$MOCK_HOME/model.key")"
         else
             model_word="Model: the stack's stand-in."
         fi
-        sed -i "s|^description = \"A model call: POST /call/model.messages/v1/messages\"\$|description = \"A model call: POST /call/model.messages/v1/messages. $model_word\"|; s|^description = \"Count a prompt's tokens: POST /call/model.count_tokens/v1/messages/count_tokens\"\$|description = \"Count a prompt's tokens: POST /call/model.count_tokens/v1/messages/count_tokens. $model_word\"|" /etc/sb-cap/config.toml
-        sed -i "s|^description = \"Clone and fetch: git clone cap::github/<owner>/<repo>\"\$|description = \"Clone and fetch: git clone cap::github/<owner>/<repo>. $gh_say$gh_word\"|; s|^description = \"Open a pull request: POST /call/github.pr/repos/<owner>/<repo>/pulls\"\$|description = \"Open a pull request: POST /call/github.pr/repos/<owner>/<repo>/pulls. $gh_say$gh_word\"|; s|^branch_prefix = \"bot/\"\$|branch_prefix = \"$GH_PREFIX\"|; s|^github_pull_head_prefix = \"bot/\"\$|github_pull_head_prefix = \"$GH_PREFIX\"|" /etc/sb-cap/config.toml
+        sed -i "s|^description = \"A model call: POST /call/model.messages/v1/messages\"\$|description = \"A model call: POST /call/model.messages/v1/messages. $model_word\"|; s|^description = \"Count a prompt's tokens: POST /call/model.count_tokens/v1/messages/count_tokens\"\$|description = \"Count a prompt's tokens: POST /call/model.count_tokens/v1/messages/count_tokens. $model_word\"|" /etc/hostside-gateway/config.toml
+        sed -i "s|^description = \"Clone and fetch: git clone cap::github/<owner>/<repo>\"\$|description = \"Clone and fetch: git clone cap::github/<owner>/<repo>. $gh_say$gh_word\"|; s|^description = \"Open a pull request: POST /call/github.pr/repos/<owner>/<repo>/pulls\"\$|description = \"Open a pull request: POST /call/github.pr/repos/<owner>/<repo>/pulls. $gh_say$gh_word\"|; s|^branch_prefix = \"bot/\"\$|branch_prefix = \"$GH_PREFIX\"|; s|^github_pull_head_prefix = \"bot/\"\$|github_pull_head_prefix = \"$GH_PREFIX\"|" /etc/hostside-gateway/config.toml
         # git.push's description names the prefix that is in force.
-        sed -i "s|^description = \"Push a branch under bot/\"\$|description = \"Push a branch under $GH_PREFIX\"|" /etc/sb-cap/config.toml
-        # SB_HOLD_PROTECTED_REFS: full ref names that no sandbox may write, whatever the prefix allows (a
+        sed -i "s|^description = \"Push a branch under bot/\"\$|description = \"Push a branch under $GH_PREFIX\"|" /etc/hostside-gateway/config.toml
+        # HOSTSIDE_HOLD_PROTECTED_REFS: full ref names that no sandbox may write, whatever the prefix allows (a
         # repository whose default or shared branch lies under the pushable prefix), on the stand-in and on
         # GitHub alike. A protected_refs in the menu takes the place of the gateway's default
         # (refs/heads/main, refs/heads/master), and setting the switch must never drop a protection: the
         # list written is those two and then the names given, in that order. The host has checked the value
         # (A-Z a-z 0-9 . _ - / and commas, neither of the two among them), so it needs no escaping in sed
         # or in TOML. Unset, no line is added and the menu is what it was.
-        if [ -n "${SB_HOLD_PROTECTED_REFS:-}" ]; then
-            protected_toml="\"refs/heads/main\", \"refs/heads/master\", \"${SB_HOLD_PROTECTED_REFS//,/\", \"}\""
-            sed -i "/^\[capabilities\.\"git\.push\"\]\$/,/^\$/ s|^allow_update_existing = true\$|&\nprotected_refs = [$protected_toml]|" /etc/sb-cap/config.toml
+        if [ -n "${HOSTSIDE_HOLD_PROTECTED_REFS:-}" ]; then
+            protected_toml="\"refs/heads/main\", \"refs/heads/master\", \"${HOSTSIDE_HOLD_PROTECTED_REFS//,/\", \"}\""
+            sed -i "/^\[capabilities\.\"git\.push\"\]\$/,/^\$/ s|^allow_update_existing = true\$|&\nprotected_refs = [$protected_toml]|" /etc/hostside-gateway/config.toml
         fi
         # What the seds above did, held: the generated files read as TOML, field by field (scripts/hold_menu_check.py).
         # A sed that matched nothing exits 0; this is what says so, and the stack does not start on it.
-        menu_check=(/host/scripts/hold_menu_check.py /etc/sb-cap/config.toml /etc/sandbox-broker/config.toml "$gh_word" "$model_word" "$GH_PREFIX" "$GH_REPO")
-        menu_check+=(--sizes "${SB_HOLD_MEM_MB_MAX:-}" "${SB_HOLD_DISK_MB_MAX:-}" --counts "${SB_HOLD_RUNNING_MAX:-}" "${SB_HOLD_KEPT_MAX:-}")
-        menu_check+=(--profiles "${SB_HOLD_PROFILES:-}" --open-secs "${SB_HOLD_PROFILE_OPEN_SECS:-}")
-        menu_check+=(--session-max-ms "${SB_HOLD_SESSION_MS:-1800000}" --runner-toml /etc/sandbox-broker/runner.toml "$HOLD_RUNNER_LIFETIME_SECS")
-        [ -z "${SB_HOLD_GH_APP_ID:-}" ] || menu_check+=(--gh "$SB_HOLD_GH_APP_ID" "${SB_HOLD_GH_INSTALLATION%%=*}" "${SB_HOLD_GH_INSTALLATION#*=}")
-        [ -z "${SB_HOLD_MODEL_BASE:-}" ] || menu_check+=(--model "$SB_HOLD_MODEL_BASE" "$SB_HOLD_MODEL_PER_DAY")
-        [ -z "${SB_HOLD_MCP_BASE:-}" ] || menu_check+=(--mcp-real "$SB_HOLD_MCP_BASE")
-        [ "${SB_HOLD_HOST_PR:-}" != 1 ] || menu_check+=(--host-pr)
-        [ -z "${SB_HOLD_PROTECTED_REFS:-}" ] || menu_check+=(--protected-refs "$SB_HOLD_PROTECTED_REFS")
+        menu_check=(/host/scripts/hold_menu_check.py /etc/hostside-gateway/config.toml /etc/hostside/config.toml "$gh_word" "$model_word" "$GH_PREFIX" "$GH_REPO")
+        menu_check+=(--sizes "${HOSTSIDE_HOLD_MEM_MB_MAX:-}" "${HOSTSIDE_HOLD_DISK_MB_MAX:-}" --counts "${HOSTSIDE_HOLD_RUNNING_MAX:-}" "${HOSTSIDE_HOLD_KEPT_MAX:-}")
+        menu_check+=(--profiles "${HOSTSIDE_HOLD_PROFILES:-}" --open-secs "${HOSTSIDE_HOLD_PROFILE_OPEN_SECS:-}")
+        menu_check+=(--session-max-ms "${HOSTSIDE_HOLD_SESSION_MS:-1800000}" --runner-toml /etc/hostside/runner.toml "$HOLD_RUNNER_LIFETIME_SECS")
+        [ -z "${HOSTSIDE_HOLD_GH_APP_ID:-}" ] || menu_check+=(--gh "$HOSTSIDE_HOLD_GH_APP_ID" "${HOSTSIDE_HOLD_GH_INSTALLATION%%=*}" "${HOSTSIDE_HOLD_GH_INSTALLATION#*=}")
+        [ -z "${HOSTSIDE_HOLD_MODEL_BASE:-}" ] || menu_check+=(--model "$HOSTSIDE_HOLD_MODEL_BASE" "$HOSTSIDE_HOLD_MODEL_PER_DAY")
+        [ -z "${HOSTSIDE_HOLD_MCP_BASE:-}" ] || menu_check+=(--mcp-real "$HOSTSIDE_HOLD_MCP_BASE")
+        [ "${HOSTSIDE_HOLD_HOST_PR:-}" != 1 ] || menu_check+=(--host-pr)
+        [ -z "${HOSTSIDE_HOLD_PROTECTED_REFS:-}" ] || menu_check+=(--protected-refs "$HOSTSIDE_HOLD_PROTECTED_REFS")
         menu_said=$(python3 -I "${menu_check[@]}" 2>&1) || { echo "kvm_proof.sh: the generated menu or grants are not what the variables say: $menu_said" >&2; exit 1; }
     fi
 
-    as-uid "$SB_CAP_UID" /opt/sb-cap/sb-cap --check-config /etc/sb-cap/config.toml
-    /opt/sb-runner/sb-runner --check-config /etc/sandbox-broker/runner.toml
-    /opt/sandbox-broker/sandbox-broker --check-config /etc/sandbox-broker/config.toml
+    as-uid "$HOSTSIDE_CAP_UID" /opt/hostside-gateway/hostside-gateway --check-config /etc/hostside-gateway/config.toml
+    /opt/hostside-runner/hostside-runner --check-config /etc/hostside/runner.toml
+    /opt/hostside/hostsided --check-config /etc/hostside/config.toml
 
     TOOL_PID=""
     MOCK_PID=""
@@ -1235,14 +1245,14 @@ EOF
         echo "=== SB-CAP LOG ==="
         cat /tmp/cap.log 2>/dev/null || true
         echo "=== SB-CAP AUDIT ==="
-        as-uid "$SB_CAP_UID" /opt/sb-cap/sb-cap audit --config /etc/sb-cap/config.toml 2>/dev/null || true
+        as-uid "$HOSTSIDE_CAP_UID" /opt/hostside-gateway/hostside-gateway audit --config /etc/hostside-gateway/config.toml 2>/dev/null || true
         echo "=== TOOL LOG ==="
         cat /tmp/tool.log 2>/dev/null || true
         echo "=== MOCK CODE HOST LOG ==="
         cat /tmp/mock.log 2>/dev/null || true
         echo "=== MOCK MODEL API LOG ==="
         cat /tmp/model.log 2>/dev/null || true
-        if [ -n "${SB_HOLD:-}" ]; then
+        if [ -n "${HOSTSIDE_HOLD:-}" ]; then
             echo "=== MOCK MCP LOG ==="
             cat /tmp/mcp.log 2>/dev/null || true
         fi
@@ -1250,24 +1260,24 @@ EOF
         cat /tmp/runner.log 2>/dev/null || true
         echo "=== BROKER LOG ==="
         cat /tmp/broker.log 2>/dev/null || true
-        for p in "$BROKER_PID" "$RUNNER_PID" "$(cat /tmp/sb-cap.pid 2>/dev/null)" "$TOOL_PID" "$MOCK_PID" "$MODEL_PID" "$MCP_PID"; do
+        for p in "$BROKER_PID" "$RUNNER_PID" "$(cat /tmp/hostside-gateway.pid 2>/dev/null)" "$TOOL_PID" "$MOCK_PID" "$MODEL_PID" "$MCP_PID"; do
             [ -n "$p" ] && kill "$p" 2>/dev/null || true
         done
         wait 2>/dev/null || true
-        if [ -n "${SB_HOLD:-}" ]; then
+        if [ -n "${HOSTSIDE_HOLD:-}" ]; then
             rm -rf /hold/dev /hold/stop
         fi
         exit "$rc"
     }
     trap cleanup EXIT INT TERM
-    # SB_HOLD: what is made in the caller's directory is made here, after the trap that removes it.
-    if [ -n "${SB_HOLD:-}" ]; then
+    # HOSTSIDE_HOLD: what is made in the caller's directory is made here, after the trap that removes it.
+    if [ -n "${HOSTSIDE_HOLD:-}" ]; then
         mkdir -p /hold/dev
         # The host's caller owns it; the gateway's group has the rest, for the two sockets the
         # gateway makes and reaches in it (cap.sock: it binds it here; tool.sock: it connects to
         # it). Nobody else has any of it, so the socket tool.sock, mode 0666, is open to the
         # gateway alone: the directory is the wall and the peer's uid the check.
-        chown "$SB_HOLD_UID:$SB_CAP_UID" /hold/dev
+        chown "$HOSTSIDE_HOLD_UID:$HOSTSIDE_CAP_UID" /hold/dev
         chmod 0770 /hold/dev
     fi
 
@@ -1290,11 +1300,11 @@ EOF
         return 1
     }
 
-    as-uid "$SB_TOOL_UID" /usr/bin/python3 -I /host/scripts/cap_tool.py --socket /run/sb-tool/cap.sock --allow-uid "$SB_CAP_UID" > /tmp/tool.log 2>&1 &
+    as-uid "$HOSTSIDE_TOOL_UID" /usr/bin/python3 -I /host/scripts/cap_tool.py --socket /run/hostside-tool/cap.sock --allow-uid "$HOSTSIDE_CAP_UID" > /tmp/tool.log 2>&1 &
     TOOL_PID=$!
-    wait_ready cap_tool "$TOOL_PID" 50 /run/sb-tool/cap.sock
+    wait_ready cap_tool "$TOOL_PID" 50 /run/hostside-tool/cap.sock
 
-    as-uid "$SB_MOCK_UID" /usr/bin/python3 -I /host/scripts/mock_github.py \
+    as-uid "$HOSTSIDE_MOCK_UID" /usr/bin/python3 -I /host/scripts/mock_github.py \
         --listen "127.0.0.1:$MOCK_PORT" --root "$MOCK_HOME/repos" \
         --app-id 4242 --installation test-org=7 --app-public-key "$MOCK_HOME/app.pub.pem" \
         --token-file "$MOCK_HOME/tokens.json" \
@@ -1310,13 +1320,13 @@ EOF
     done
     curl -sf -o /dev/null "http://127.0.0.1:$MOCK_PORT/_mock/log"
 
-    # SB_HOLD with the CLI: the stand-in's second behaviour, a tool_use for a tool named *whoami and then
+    # HOSTSIDE_HOLD with the CLI: the stand-in's second behaviour, a tool_use for a tool named *whoami and then
     # an echo of the tool_result (the plain proof's run does not have it: it is off unless asked for).
     model_flags=()
-    if [ -n "${SB_HOLD:-}" ] && [ -e /host/claude ]; then
+    if [ -n "${HOSTSIDE_HOLD:-}" ] && [ -e /host/claude ]; then
         model_flags=(--script-tool-use)
     fi
-    as-uid "$SB_MOCK_UID" /usr/bin/python3 -I /host/scripts/mock_model_api.py \
+    as-uid "$HOSTSIDE_MOCK_UID" /usr/bin/python3 -I /host/scripts/mock_model_api.py \
         --listen "127.0.0.1:$MODEL_PORT" --key-file "$MOCK_HOME/model.key" ${model_flags[@]+"${model_flags[@]}"} > /tmp/model.log 2>&1 &
     MODEL_PID=$!
     for _ in $(seq 1 50); do
@@ -1329,9 +1339,9 @@ EOF
     done
     curl -sf -o /dev/null "http://127.0.0.1:$MODEL_PORT/_mock/log"
 
-    # SB_HOLD: the stand-in MCP server behind `jira.mcp`, unless SB_HOLD_MCP_BASE names a service.
-    if [ -n "${SB_HOLD:-}" ] && [ -z "${SB_HOLD_MCP_BASE:-}" ]; then
-        as-uid "$SB_MOCK_UID" /usr/bin/python3 -I /host/scripts/mock_mcp.py \
+    # HOSTSIDE_HOLD: the stand-in MCP server behind `jira.mcp`, unless HOSTSIDE_HOLD_MCP_BASE names a service.
+    if [ -n "${HOSTSIDE_HOLD:-}" ] && [ -z "${HOSTSIDE_HOLD_MCP_BASE:-}" ]; then
+        as-uid "$HOSTSIDE_MOCK_UID" /usr/bin/python3 -I /host/scripts/mock_mcp.py \
             --tcp "127.0.0.1:$MCP_PORT" --token-file "$MOCK_HOME/mcp.token" --test-hooks > /tmp/mcp.log 2>&1 &
         MCP_PID=$!
         for _ in $(seq 1 50); do
@@ -1346,151 +1356,151 @@ EOF
     fi
 
     # The gateway's audit, read as the gateway's own uid: the database is 0600.
-    cat > /tmp/sb-cap-audit.sh <<'SHEOF'
+    cat > /tmp/hostside-gateway-audit.sh <<'SHEOF'
 #!/usr/bin/env bash
-exec as-uid 930000 /opt/sb-cap/sb-cap audit --config /etc/sb-cap/config.toml "$@"
+exec as-uid 930000 /opt/hostside-gateway/hostside-gateway audit --config /etc/hostside-gateway/config.toml "$@"
 SHEOF
     cat > /tmp/broker-audit.sh <<'SHEOF'
 #!/usr/bin/env bash
-exec /opt/sandbox-broker/sandbox-broker audit --config /etc/sandbox-broker/config.toml "$@"
+exec /opt/hostside/hostsided audit --config /etc/hostside/config.toml "$@"
 SHEOF
-    chmod 0755 /tmp/sb-cap-audit.sh /tmp/broker-audit.sh
+    chmod 0755 /tmp/hostside-gateway-audit.sh /tmp/broker-audit.sh
 
     # Starts the gateway, ending one that runs: the smoke test runs it again to prove a
     # restart under a running guest.
-    cat > /tmp/sb-cap-start.sh <<'SHEOF'
+    cat > /tmp/hostside-gateway-start.sh <<'SHEOF'
 #!/usr/bin/env bash
 set -euo pipefail
-if [ -s /tmp/sb-cap.pid ]; then
-    old=$(cat /tmp/sb-cap.pid)
+if [ -s /tmp/hostside-gateway.pid ]; then
+    old=$(cat /tmp/hostside-gateway.pid)
     kill "$old" 2>/dev/null || true
     while kill -0 "$old" 2>/dev/null; do sleep 0.05; done
 fi
-as-uid 930000 /opt/sb-cap/sb-cap --config /etc/sb-cap/config.toml >> /tmp/cap.log 2>&1 &
-echo $! > /tmp/sb-cap.pid
+as-uid 930000 /opt/hostside-gateway/hostside-gateway --config /etc/hostside-gateway/config.toml >> /tmp/cap.log 2>&1 &
+echo $! > /tmp/hostside-gateway.pid
 SHEOF
-    chmod 0755 /tmp/sb-cap-start.sh
-    /tmp/sb-cap-start.sh
-    wait_ready sb-cap "$(cat /tmp/sb-cap.pid)" 50 /run/sb-cap/front.sock /run/sb-cap/register.sock
+    chmod 0755 /tmp/hostside-gateway-start.sh
+    /tmp/hostside-gateway-start.sh
+    wait_ready hostside-gateway "$(cat /tmp/hostside-gateway.pid)" 50 /run/hostside-gateway/front.sock /run/hostside-gateway/register.sock
 
-    (echo $BASHPID > /sys/fs/cgroup/runner/cgroup.procs; exec env RUST_LOG=info /opt/sb-runner/sb-runner --config /etc/sandbox-broker/runner.toml) > /tmp/runner.log 2>&1 &
+    (echo $BASHPID > /sys/fs/cgroup/runner/cgroup.procs; exec env RUST_LOG=info /opt/hostside-runner/hostside-runner --config /etc/hostside/runner.toml) > /tmp/runner.log 2>&1 &
     RUNNER_PID=$!
-    wait_ready sb-runner "$RUNNER_PID" 50 /run/sb-runner/api.sock
+    wait_ready hostside-runner "$RUNNER_PID" 50 /run/hostside-runner/api.sock
 
-    RUST_LOG=info /opt/sandbox-broker/sandbox-broker --config /etc/sandbox-broker/config.toml > /tmp/broker.log 2>&1 &
+    RUST_LOG=info /opt/hostside/hostsided --config /etc/hostside/config.toml > /tmp/broker.log 2>&1 &
     BROKER_PID=$!
-    wait_ready sandbox-broker "$BROKER_PID" 50 \
-        /run/sandbox-broker/nocap/api.sock \
-        /run/sandbox-broker/captest/api.sock \
-        /run/sandbox-broker/bundlebot/api.sock \
-        /run/sandbox-broker/control/api.sock
-    if [ -n "${SB_HOLD:-}" ]; then
+    wait_ready hostside "$BROKER_PID" 50 \
+        /run/hostside/nocap/api.sock \
+        /run/hostside/captest/api.sock \
+        /run/hostside/bundlebot/api.sock \
+        /run/hostside/control/api.sock
+    if [ -n "${HOSTSIDE_HOLD:-}" ]; then
         run_hold
         return 0
     fi
     claude_arg=()
     if [ -e /host/claude ]; then
-        wait_ready sandbox-broker "$BROKER_PID" 50 /run/sandbox-broker/claudebot/api.sock
-        claude_arg=(--claude-agent-sock /run/sandbox-broker/claudebot/api.sock)
+        wait_ready hostside "$BROKER_PID" 50 /run/hostside/claudebot/api.sock
+        claude_arg=(--claude-agent-sock /run/hostside/claudebot/api.sock)
     fi
     python3 /host/scripts/cap_smoke.py \
-        --sock /run/sandbox-broker/nocap/api.sock \
-        --cap-agent-sock /run/sandbox-broker/captest/api.sock \
-        --control-sock /run/sandbox-broker/control/api.sock \
-        --bundle-agent-sock /run/sandbox-broker/bundlebot/api.sock \
-        --sb-cap-restart /tmp/sb-cap-start.sh \
+        --sock /run/hostside/nocap/api.sock \
+        --cap-agent-sock /run/hostside/captest/api.sock \
+        --control-sock /run/hostside/control/api.sock \
+        --bundle-agent-sock /run/hostside/bundlebot/api.sock \
+        --hostside-gateway-restart /tmp/hostside-gateway-start.sh \
         --mock-url "http://127.0.0.1:$MOCK_PORT" \
         --mock-root "$MOCK_HOME/repos" \
-        --mock-uid "$SB_MOCK_UID" \
+        --mock-uid "$HOSTSIDE_MOCK_UID" \
         --mock-tokens "$MOCK_HOME/tokens.json" \
         --model-url "http://127.0.0.1:$MODEL_PORT" \
         --model-key-file "$MOCK_HOME/model.key" \
         "${claude_arg[@]}" \
-        --sb-cap-log /tmp/cap.log \
-        --sb-cap-metrics http://127.0.0.1:19474/metrics \
-        --sb-cap-audit /tmp/sb-cap-audit.sh \
+        --hostside-gateway-log /tmp/cap.log \
+        --hostside-gateway-metrics http://127.0.0.1:19474/metrics \
+        --hostside-gateway-audit /tmp/hostside-gateway-audit.sh \
         --broker-audit /tmp/broker-audit.sh
 
-    if [ -n "${SB_LIVE_CHECK:-}" ]; then
+    if [ -n "${HOSTSIDE_LIVE_CHECK:-}" ]; then
         run_live_check
     fi
 }
 
-# SB_HOLD: the stack is up; say how to use it, and wait for the stop.
+# HOSTSIDE_HOLD: the stack is up; say how to use it, and wait for the stop.
 run_hold() {
-    wait_ready sandbox-broker "$BROKER_PID" 50 /hold/dev/api.sock
+    wait_ready hostside "$BROKER_PID" 50 /hold/dev/api.sock
     # Until this chown the sockets are not open to anyone: the broker's and the gateway's listeners
-    # themselves admit one uid alone, SB_HOLD_UID, by SO_PEERCRED on every accept (crates/broker/src/lib.rs,
+    # themselves admit one uid alone, HOSTSIDE_HOLD_UID, by SO_PEERCRED on every accept (crates/broker/src/lib.rs,
     # the `accept` that compares `c.uid()` with the agent's; crates/cap-gateway/src/lib.rs, the host
     # agents' loop, `cred.uid() == uid`), and the directory is the caller's, group the gateway's, mode 0770.
     # The chown is for the caller's own connect() to be allowed by the file's mode, not for its admission.
-    chown "$SB_HOLD_UID" /hold/dev/api.sock
+    chown "$HOSTSIDE_HOLD_UID" /hold/dev/api.sock
     chmod 0600 /hold/dev/api.sock
     # The gateway's socket for the caller on the host: made by the gateway (its uid, mode 0660,
     # bound before register.sock, so it is there by now); given to the caller as the broker's is.
-    wait_ready sb-cap "$(cat /tmp/sb-cap.pid)" 50 /hold/dev/cap.sock
-    chown "$SB_HOLD_UID" /hold/dev/cap.sock
+    wait_ready hostside-gateway "$(cat /tmp/hostside-gateway.pid)" 50 /hold/dev/cap.sock
+    chown "$HOSTSIDE_HOLD_UID" /hold/dev/cap.sock
     chmod 0600 /hold/dev/cap.sock
     local sets_text code_host_text model_text grants_text
-    if [ -n "${SB_HOLD_GH_APP_ID:-}" ]; then
-        code_host_text="code host   GitHub itself (SB_HOLD_GH_*: app ${SB_HOLD_GH_APP_ID}, installation of ${SB_HOLD_GH_INSTALLATION%%=*}); dev is granted ${SB_HOLD_GH_REPO//,/, } (the same prefix on each), branch prefix ${SB_HOLD_GH_BRANCH_PREFIX:-bot/}
+    if [ -n "${HOSTSIDE_HOLD_GH_APP_ID:-}" ]; then
+        code_host_text="code host   GitHub itself (HOSTSIDE_HOLD_GH_*: app ${HOSTSIDE_HOLD_GH_APP_ID}, installation of ${HOSTSIDE_HOLD_GH_INSTALLATION%%=*}); dev is granted ${HOSTSIDE_HOLD_GH_REPO//,/, } (the same prefix on each), branch prefix ${HOSTSIDE_HOLD_GH_BRANCH_PREFIX:-bot/}
            a push is a REAL push, and a pull request a real one: the repository's CI runs. dev_stack_check.py refuses this stack.
            (scripts/mock_github.py still runs in the container, unused.)"
     else
         code_host_text="repo       test-org/test-repo, branch prefix bot/   (the stand-in code host, scripts/mock_github.py)"
     fi
-    # SB_HOLD_PROTECTED_REFS: said under the code host's lines (nothing is added when it is not set).
-    [ -z "${SB_HOLD_PROTECTED_REFS:-}" ] || code_host_text="$code_host_text
-protected  refs/heads/main, refs/heads/master, ${SB_HOLD_PROTECTED_REFS//,/, }   (main and master stay protected; SB_HOLD_PROTECTED_REFS adds the rest)
+    # HOSTSIDE_HOLD_PROTECTED_REFS: said under the code host's lines (nothing is added when it is not set).
+    [ -z "${HOSTSIDE_HOLD_PROTECTED_REFS:-}" ] || code_host_text="$code_host_text
+protected  refs/heads/main, refs/heads/master, ${HOSTSIDE_HOLD_PROTECTED_REFS//,/, }   (main and master stay protected; HOSTSIDE_HOLD_PROTECTED_REFS adds the rest)
            no sandbox can write these, whatever the prefix allows: git.push refuses the whole push (\"the ref is protected\"); GET /_grants
            shows them as git.push's push.protected_refs."
-    profiles_text="deny-all is the default; dev may switch to its own profiles (widen own-profiles), none are defined here (SB_HOLD_PROFILES)"
-    [ -z "${SB_HOLD_PROFILES:-}" ] || profiles_text="deny-all is the default; dev may switch to its own (widen own-profiles): ${SB_HOLD_PROFILES//,/, } (SB_HOLD_PROFILES). Each is an allowlist of hosts, not a closed network; the sweep cuts one back to deny-all 900 s after the network left deny-all (the deps-* profiles: see below when SB_HOLD_PROFILE_OPEN_SECS is set), at its next pass (every 120 s), whatever runs; a client cannot renew the window, only cut and reopen"
-    [ -z "${SB_HOLD_PROFILE_OPEN_SECS:-}" ] || profiles_text="$profiles_text; SB_HOLD_PROFILE_OPEN_SECS=$SB_HOLD_PROFILE_OPEN_SECS makes that window $SB_HOLD_PROFILE_OPEN_SECS s for the deps-* profiles (github keeps 900)"
-    if [ "${SB_HOLD_TOOLS_IN_SETS:-}" = 1 ]; then
+    profiles_text="deny-all is the default; dev may switch to its own profiles (widen own-profiles), none are defined here (HOSTSIDE_HOLD_PROFILES)"
+    [ -z "${HOSTSIDE_HOLD_PROFILES:-}" ] || profiles_text="deny-all is the default; dev may switch to its own (widen own-profiles): ${HOSTSIDE_HOLD_PROFILES//,/, } (HOSTSIDE_HOLD_PROFILES). Each is an allowlist of hosts, not a closed network; the sweep cuts one back to deny-all 900 s after the network left deny-all (the deps-* profiles: see below when HOSTSIDE_HOLD_PROFILE_OPEN_SECS is set), at its next pass (every 120 s), whatever runs; a client cannot renew the window, only cut and reopen"
+    [ -z "${HOSTSIDE_HOLD_PROFILE_OPEN_SECS:-}" ] || profiles_text="$profiles_text; HOSTSIDE_HOLD_PROFILE_OPEN_SECS=$HOSTSIDE_HOLD_PROFILE_OPEN_SECS makes that window $HOSTSIDE_HOLD_PROFILE_OPEN_SECS s for the deps-* profiles (github keeps 900)"
+    if [ "${HOSTSIDE_HOLD_TOOLS_IN_SETS:-}" = 1 ]; then
         sets_text='sets       read = git.fetch github.pr.read github.pr.reviews github.pr.review-comments github.pr.comments + tools.mcp
            work = read + git.push github.pr github.pr.comment github.pr.close github.pr.update   (so it holds tools.mcp too)
-           tools = tools.mcp   (SB_HOLD_TOOLS_IN_SETS=1: read and work include tools.mcp; a create names one set, or an explicit {"grants": [...]})'
+           tools = tools.mcp   (HOSTSIDE_HOLD_TOOLS_IN_SETS=1: read and work include tools.mcp; a create names one set, or an explicit {"grants": [...]})'
     else
         sets_text='sets       read = git.fetch github.pr.read github.pr.reviews github.pr.review-comments github.pr.comments
            work = read + git.push github.pr github.pr.comment github.pr.close github.pr.update
-           tools = tools.mcp   (a create names one set, or an explicit {"grants": [...]} to mix; SB_HOLD_TOOLS_IN_SETS=1 would add it to read and work)'
+           tools = tools.mcp   (a create names one set, or an explicit {"grants": [...]} to mix; HOSTSIDE_HOLD_TOOLS_IN_SETS=1 would add it to read and work)'
     fi
     if [ -e /host/claude ]; then
         sets_text="$sets_text
-           think = read + tools.mcp + model.messages + model.count_tokens   (SB_CLAUDE_BIN: no git.push, no github.pr, comment, close or update: a workspace while the agent works)
-           agent = work + tools.mcp + model.messages + model.count_tokens   (SB_CLAUDE_BIN: agent dev has the bundle /opt/bundle/claude, the CLI;
+           think = read + tools.mcp + model.messages + model.count_tokens   (HOSTSIDE_CLAUDE_BIN: no git.push, no github.pr, comment, close or update: a workspace while the agent works)
+           agent = work + tools.mcp + model.messages + model.count_tokens   (HOSTSIDE_CLAUDE_BIN: agent dev has the bundle /opt/bundle/claude, the CLI;
                    the model route is the one above; the stand-in also scripts a tool_use for a tool named *whoami and then echoes the tool_result)"
     fi
     grants_text="git.fetch git.push github.pr github.pr.read github.pr.reviews github.pr.review-comments
            github.pr.comments github.pr.comment github.pr.close github.pr.update tools.mcp"
     [ ! -e /host/claude ] || grants_text="$grants_text model.messages model.count_tokens"
-    if [ -n "${SB_HOLD_MODEL_BASE:-}" ]; then
-        model_text="model      a service (SB_HOLD_MODEL_BASE ${SB_HOLD_MODEL_BASE}), API key x-api-key from SB_HOLD_MODEL_KEY_FILE (an API key, never a subscription login or OAuth token);
-           ceilings per_day ${SB_HOLD_MODEL_PER_DAY}, per_minute 20, concurrent 2. The gateway counts calls, not tokens or money: set the spend limit on the key, at the provider."
+    if [ -n "${HOSTSIDE_HOLD_MODEL_BASE:-}" ]; then
+        model_text="model      a service (HOSTSIDE_HOLD_MODEL_BASE ${HOSTSIDE_HOLD_MODEL_BASE}), API key x-api-key from HOSTSIDE_HOLD_MODEL_KEY_FILE (an API key, never a subscription login or OAuth token);
+           ceilings per_day ${HOSTSIDE_HOLD_MODEL_PER_DAY}, per_minute 20, concurrent 2. The gateway counts calls, not tokens or money: set the spend limit on the key, at the provider."
     else
         model_text="model      the stack's stand-in (scripts/mock_model_api.py, no real service)"
     fi
     local mcp_what="the stand-in, scripts/mock_mcp.py, on 127.0.0.1:$MCP_PORT in the container"
-    [ -z "${SB_HOLD_MCP_BASE:-}" ] || mcp_what="$SB_HOLD_MCP_BASE (SB_HOLD_MCP_BASE; the token is the file of SB_HOLD_MCP_TOKEN_FILE)"
-    # SB_HOLD_HOST_PR=1: what else the host agent holds, said after the host leg's own lines (nothing is added when it is not set).
+    [ -z "${HOSTSIDE_HOLD_MCP_BASE:-}" ] || mcp_what="$HOSTSIDE_HOLD_MCP_BASE (HOSTSIDE_HOLD_MCP_BASE; the token is the file of HOSTSIDE_HOLD_MCP_TOKEN_FILE)"
+    # HOSTSIDE_HOLD_HOST_PR=1: what else the host agent holds, said after the host leg's own lines (nothing is added when it is not set).
     local host_pr_text=""
-    if [ "${SB_HOLD_HOST_PR:-}" = 1 ]; then
-        local host_pr_repos=${SB_HOLD_GH_REPO:-test-org/test-repo}
+    if [ "${HOSTSIDE_HOLD_HOST_PR:-}" = 1 ]; then
+        local host_pr_repos=${HOSTSIDE_HOLD_GH_REPO:-test-org/test-repo}
         host_pr_text="
-the host agent also holds (SB_HOLD_HOST_PR=1; you call it on the gateway as above, over cap.sock):
+the host agent also holds (HOSTSIDE_HOLD_HOST_PR=1; you call it on the gateway as above, over cap.sock):
 capability github.pr: POST http://localhost/call/github.pr/repos/<owner>/<repo>/pulls opens a pull request
-           scope: repos ${host_pr_repos//,/, }, a head under ${SB_HOLD_GH_BRANCH_PREFIX:-bot/} (what the broker's dev gives a sandbox for github.pr)
+           scope: repos ${host_pr_repos//,/, }, a head under ${HOSTSIDE_HOLD_GH_BRANCH_PREFIX:-bot/} (what the broker's dev gives a sandbox for github.pr)
            and nothing else of the code host: no git.push, no github.pr.comment, .close or read. The push stays a sandbox's."
     fi
-    local deadline=$(( $(date +%s) + SB_HOLD_MAX_SECS ))
+    local deadline=$(( $(date +%s) + HOSTSIDE_HOLD_MAX_SECS ))
     cat <<EOF
 === HELD-OPEN STACK: up ===
-socket     $SB_HOLD_HOST_DIR/dev/api.sock   (the broker's API; the caller is uid $SB_HOLD_UID, by SO_PEERCRED)
-agent      dev   (budget dev: ${SB_HOLD_RUNNING_MAX:-2} running, 2 vCPUs each; $(( ${SB_HOLD_KEPT_MAX:-2} + ${SB_HOLD_RUNNING_MAX:-2} )) sandboxes, ${SB_HOLD_KEPT_MAX:-2} persistent; SB_HOLD_RUNNING_MAX, SB_HOLD_KEPT_MAX)
-sizes      dev's ceilings: ${SB_HOLD_MEM_MB_MAX:-1024} MB memory, ${SB_HOLD_DISK_MB_MAX:-4096} MB disk, 2 vCPUs (SB_HOLD_MEM_MB_MAX, SB_HOLD_DISK_MB_MAX; a create asks, its default stays 512 / 1024)
+socket     $HOSTSIDE_HOLD_HOST_DIR/dev/api.sock   (the broker's API; the caller is uid $HOSTSIDE_HOLD_UID, by SO_PEERCRED)
+agent      dev   (budget dev: ${HOSTSIDE_HOLD_RUNNING_MAX:-2} running, 2 vCPUs each; $(( ${HOSTSIDE_HOLD_KEPT_MAX:-2} + ${HOSTSIDE_HOLD_RUNNING_MAX:-2} )) sandboxes, ${HOSTSIDE_HOLD_KEPT_MAX:-2} persistent; HOSTSIDE_HOLD_RUNNING_MAX, HOSTSIDE_HOLD_KEPT_MAX)
+sizes      dev's ceilings: ${HOSTSIDE_HOLD_MEM_MB_MAX:-1024} MB memory, ${HOSTSIDE_HOLD_DISK_MB_MAX:-4096} MB disk, 2 vCPUs (HOSTSIDE_HOLD_MEM_MB_MAX, HOSTSIDE_HOLD_DISK_MB_MAX; a create asks, its default stays 512 / 1024)
            a guest's disk is a sparse file: it grows in this container's filesystem as the guest writes, so the real limit is the host's disk under it, not df here
-session    the broker's ceiling is $((${SB_HOLD_SESSION_MS:-1800000} / 1000)) s from the latest create or resume (SB_HOLD_SESSION_MAX_SECS; timeout_max_ms);
+session    the broker's ceiling is $((${HOSTSIDE_HOLD_SESSION_MS:-1800000} / 1000)) s from the latest create or resume (HOSTSIDE_HOLD_SESSION_MAX_SECS; timeout_max_ms);
            a create with no timeout_ms gets 300 s, so ask for the time you want; kept alive by extends of at most 300 s (extend_max_ms);
            the runner refuses a deadline over $HOLD_RUNNER_LIFETIME_SECS s after a sandbox's first start (pinned here; its default is 86400)
 $code_host_text
@@ -1498,32 +1508,32 @@ $model_text
 grants     $grants_text
 $sets_text
            default_grant_set: none
-MCP, the three sockets, all under $SB_HOLD_HOST_DIR/dev (a directory of yours, group $SB_CAP_UID, mode 0770):
-  api.sock   the broker's. Made by the broker; given to you (uid $SB_HOLD_UID, mode 0600). The broker requires peer uid $SB_HOLD_UID.
-  cap.sock   the gateway's, for you. Made by the gateway; given to you (uid $SB_HOLD_UID, mode 0600). The gateway requires peer uid $SB_HOLD_UID.
-  tool.sock  yours: YOU make it, as uid $SB_HOLD_UID, and chmod it 0666 (you cannot give it to group $SB_CAP_UID, and the gateway,
-             uid $SB_CAP_UID in the container, needs write access to connect). A socket made on the host in this bind-mounted
-             directory is connectable from inside the container. The peer uid you see on each connection is $SB_CAP_UID, the
+MCP, the three sockets, all under $HOSTSIDE_HOLD_HOST_DIR/dev (a directory of yours, group $HOSTSIDE_CAP_UID, mode 0770):
+  api.sock   the broker's. Made by the broker; given to you (uid $HOSTSIDE_HOLD_UID, mode 0600). The broker requires peer uid $HOSTSIDE_HOLD_UID.
+  cap.sock   the gateway's, for you. Made by the gateway; given to you (uid $HOSTSIDE_HOLD_UID, mode 0600). The gateway requires peer uid $HOSTSIDE_HOLD_UID.
+  tool.sock  yours: YOU make it, as uid $HOSTSIDE_HOLD_UID, and chmod it 0666 (you cannot give it to group $HOSTSIDE_CAP_UID, and the gateway,
+             uid $HOSTSIDE_CAP_UID in the container, needs write access to connect). A socket made on the host in this bind-mounted
+             directory is connectable from inside the container. The peer uid you see on each connection is $HOSTSIDE_CAP_UID, the
              gateway's: admit that uid alone (SO_PEERCRED). Nothing need listen on it when the stack starts; a call is then upstream_error (502).
 MCP, the host leg (you call a capability on the gateway, holding no upstream token):
-capability jira.mcp: POST and DELETE http://localhost/call/jira.mcp$SB_HOLD_MCP_PATH over cap.sock
+capability jira.mcp: POST and DELETE http://localhost/call/jira.mcp$HOSTSIDE_HOLD_MCP_PATH over cap.sock
            (headers that pass: content-type accept mcp-session-id mcp-protocol-version; Authorization never does; GET is refused: 405 bad_request)
 upstream   $mcp_what$host_pr_text
 MCP, the guest leg (a guest calls a server that you run on the host):
 capability tools.mcp: GET, POST and DELETE .../call/tools.mcp/mcp from a guest (under /mcp), which holds it by grant set tools;
            your server is sent Capability-Agent (dev), Capability-Caller (vm), Capability-Sandbox, Capability-Session, Capability-Name,
            and Capability-Scope when the grant has one (it has none here), and the caller's other headers but Authorization and the like
-gateway uid $SB_CAP_UID
+gateway uid $HOSTSIDE_CAP_UID
 profiles   $profiles_text
-try        curl --unix-socket $SB_HOLD_HOST_DIR/dev/api.sock http://localhost/v1/status
-stop       touch $SB_HOLD_HOST_DIR/stop     (or: kill $SB_HOLD_PID)
+try        curl --unix-socket $HOSTSIDE_HOLD_HOST_DIR/dev/api.sock http://localhost/v1/status
+stop       touch $HOSTSIDE_HOLD_HOST_DIR/stop     (or: kill $HOSTSIDE_HOLD_PID)
            the stop file works even if the client that started the script is killed (kill -9)
-           it also stops by itself at $(date -u -d "@$deadline" +%FT%TZ) (SB_HOLD_MAX_SECS=$SB_HOLD_MAX_SECS)
-last resort  docker rm -f \$(docker ps -q --filter 'label=sb-hold=$SB_HOLD_HOST_DIR'); rm -rf '$SB_HOLD_HOST_DIR/dev' '$SB_HOLD_HOST_DIR/stop'
+           it also stops by itself at $(date -u -d "@$deadline" +%FT%TZ) (HOSTSIDE_HOLD_MAX_SECS=$HOSTSIDE_HOLD_MAX_SECS)
+last resort  docker rm -f \$(docker ps -q --filter 'label=hostside-hold=$HOSTSIDE_HOLD_HOST_DIR'); rm -rf '$HOSTSIDE_HOLD_HOST_DIR/dev' '$HOSTSIDE_HOLD_HOST_DIR/stop'
 EOF
     while [ ! -e /hold/stop ]; do
         if [ "$(date +%s)" -ge "$deadline" ]; then
-            echo "=== HELD-OPEN STACK: SB_HOLD_MAX_SECS ($SB_HOLD_MAX_SECS) reached ==="
+            echo "=== HELD-OPEN STACK: HOSTSIDE_HOLD_MAX_SECS ($HOSTSIDE_HOLD_MAX_SECS) reached ==="
             return 0
         fi
         for p in "$BROKER_PID" "$RUNNER_PID"; do
@@ -1538,7 +1548,7 @@ EOF
     echo "=== HELD-OPEN STACK: stop file seen ==="
 }
 
-# SB_LIVE_CHECK: the dry run of scripts/cap_live_check.py, against the stack the smoke test
+# HOSTSIDE_LIVE_CHECK: the dry run of scripts/cap_live_check.py, against the stack the smoke test
 # has just used. What is not GitHub's here, the script is told (--stand-in) and says:
 #   - the code host is scripts/mock_github.py, whose tokens begin tok-<marker>-, not ghs_:
 #     the marker is given to the script to search for besides (--also-search);
@@ -1547,25 +1557,25 @@ EOF
 #   - the gateway is sent SIGHUP first, as an operator would before a live run, so that it
 #     holds no token and the run sees each token's first use.
 run_live_check() {
-    wait_ready sandbox-broker "$BROKER_PID" 50 /run/sandbox-broker/livecheck/api.sock
-    chgrp "$SB_LIVE_UID" /run/sandbox-broker/livecheck/api.sock
+    wait_ready hostside "$BROKER_PID" 50 /run/hostside/livecheck/api.sock
+    chgrp "$HOSTSIDE_LIVE_UID" /run/hostside/livecheck/api.sock
     mkdir -p /tmp/live-bin
     cat > /tmp/live-bin/journalctl <<'SHEOF'
 #!/usr/bin/env bash
 exec cat /tmp/cap.log
 SHEOF
     chmod 0755 /tmp/live-bin/journalctl
-    # --delete-branches in SB_LIVE_CHECK_ARGS: the menu's git.push allows deletes for this run (the
+    # --delete-branches in HOSTSIDE_LIVE_CHECK_ARGS: the menu's git.push allows deletes for this run (the
     # smoke test, which holds that a delete is refused, is over), and the gateway is started again
     # on it. Without the argument the menu is the smoke test's, the run's delete check is SKIPPED,
     # and the script's own check that a delete is refused is made.
-    case " ${SB_LIVE_CHECK_ARGS:-} " in
+    case " ${HOSTSIDE_LIVE_CHECK_ARGS:-} " in
         *" --delete-branches "*)
-            sed -i 's/^allow_update_existing = true$/&\nallow_delete = true/' /etc/sb-cap/config.toml
-            grep -q '^allow_delete = true$' /etc/sb-cap/config.toml
-            as-uid "$SB_CAP_UID" /opt/sb-cap/sb-cap --check-config /etc/sb-cap/config.toml
-            /tmp/sb-cap-start.sh
-            wait_ready sb-cap "$(cat /tmp/sb-cap.pid)" 50 /run/sb-cap/front.sock /run/sb-cap/register.sock
+            sed -i 's/^allow_update_existing = true$/&\nallow_delete = true/' /etc/hostside-gateway/config.toml
+            grep -q '^allow_delete = true$' /etc/hostside-gateway/config.toml
+            as-uid "$HOSTSIDE_CAP_UID" /opt/hostside-gateway/hostside-gateway --check-config /etc/hostside-gateway/config.toml
+            /tmp/hostside-gateway-start.sh
+            wait_ready hostside-gateway "$(cat /tmp/hostside-gateway.pid)" 50 /run/hostside-gateway/front.sock /run/hostside-gateway/register.sock
             # The sockets are the old process's files until the new one has made its own: its
             # metrics, which it opens last, are what says it is up.
             for _ in $(seq 1 100); do
@@ -1575,7 +1585,7 @@ SHEOF
             curl -sf -o /dev/null http://127.0.0.1:19474/metrics
             ;;
     esac
-    kill -HUP "$(cat /tmp/sb-cap.pid)"
+    kill -HUP "$(cat /tmp/hostside-gateway.pid)"
     # A pull request of the repository that a person opened, from a branch outside bot/ and from
     # another repository: what --foreign-pull is for. The stand-in's own hand makes it, not the gateway.
     local foreign
@@ -1587,21 +1597,21 @@ SHEOF
     # shellcheck disable=SC2086
     PATH=/tmp/live-bin:$PATH python3 -I /host/scripts/cap_live_check.py \
         --stand-in \
-        --agent-sock /run/sandbox-broker/livecheck/api.sock \
-        --as-user "$SB_LIVE_UID" \
-        --control-sock /run/sandbox-broker/control/api.sock \
+        --agent-sock /run/hostside/livecheck/api.sock \
+        --as-user "$HOSTSIDE_LIVE_UID" \
+        --control-sock /run/hostside/control/api.sock \
         --repo test-org/test-repo \
         --other-repo test-org/other-repo \
         --other-owner-repo other-org/test-repo \
         --revoke-repo test-org/slow-repo \
         --metrics http://127.0.0.1:19474/metrics \
-        --gateway-unit sb-cap \
-        --gateway-audit /var/lib/sb-cap/audit.db \
-        --broker-db /var/lib/sandbox-broker/broker.db \
+        --gateway-unit hostside-gateway \
+        --gateway-audit /var/lib/hostside-gateway/audit.db \
+        --broker-db /var/lib/hostside/broker.db \
         --also-search "tok-$marker" \
         --foreign-pull "$foreign" \
         --report /tmp/live-check.md \
-        ${SB_LIVE_CHECK_ARGS:-} || rc=$?
+        ${HOSTSIDE_LIVE_CHECK_ARGS:-} || rc=$?
     echo "=== LIVE CHECK RECORD (--report) ==="
     cat /tmp/live-check.md 2>/dev/null || true
     return "$rc"
@@ -1613,23 +1623,23 @@ if [ "${1:-}" = "--inner" ]; then
 fi
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-CACHE=${XDG_CACHE_HOME:-$HOME/.cache}/sandbox-broker
+CACHE=${XDG_CACHE_HOME:-$HOME/.cache}/hostside
 FC_DIR="$CACHE/firecracker-v1.18.0/release/release-v1.18.0-x86_64"
 KERNEL_DIR="$CACHE/kernel"
-TAG=${SB_IMAGE_TAG:-sandbox-base:local}
-BIN_DIR=${SB_BIN_DIR:-${CARGO_TARGET_DIR:-$ROOT/target}/release}
-IMAGE_DIR=${SB_IMAGE_DIR:-$ROOT/image/out}
+TAG=${HOSTSIDE_IMAGE_TAG:-sandbox-base:local}
+BIN_DIR=${HOSTSIDE_BIN_DIR:-${CARGO_TARGET_DIR:-$ROOT/target}/release}
+IMAGE_DIR=${HOSTSIDE_IMAGE_DIR:-$ROOT/image/out}
 
 for req in \
     "$FC_DIR/firecracker-v1.18.0-x86_64" \
     "$FC_DIR/jailer-v1.18.0-x86_64" \
     "$KERNEL_DIR/vmlinux-6.18.62" \
     "$IMAGE_DIR/sandbox-base.ext4" \
-    "$BIN_DIR/sandbox-broker" \
-    "$BIN_DIR/sb-runner" \
-    "$BIN_DIR/sb-proxy" \
-    "$BIN_DIR/sb-cap-front" \
-    "$BIN_DIR/sb-cap"
+    "$BIN_DIR/hostside" \
+    "$BIN_DIR/hostside-runner" \
+    "$BIN_DIR/hostside-proxy" \
+    "$BIN_DIR/hostside-gateway-front" \
+    "$BIN_DIR/hostside-gateway"
 do
     if [ ! -e "$req" ]; then
         echo "kvm_proof.sh: missing prerequisite: $req" >&2
@@ -1638,35 +1648,35 @@ do
 done
 
 hold_args=()
-if [ -n "${SB_HOLD:-}" ]; then
+if [ -n "${HOSTSIDE_HOLD:-}" ]; then
     hold_lc_set=${LC_ALL+set}
     hold_lc_was=${LC_ALL-}
     # Every case pattern below is about ASCII bytes: [a-z] must not match A-Y or a letter of some locale.
     # Put back as it was after the block, so that the operator's own LC_ALL, exported or not, reaches docker.
     LC_ALL=C
-    HOLD_DIR=${SB_HOLD_DIR:-}
+    HOLD_DIR=${HOSTSIDE_HOLD_DIR:-}
     case "$HOLD_DIR" in
         /*) ;;
-        *) echo "kvm_proof.sh: SB_HOLD needs SB_HOLD_DIR, an absolute path to an existing directory" >&2; exit 1 ;;
+        *) echo "kvm_proof.sh: HOSTSIDE_HOLD needs HOSTSIDE_HOLD_DIR, an absolute path to an existing directory" >&2; exit 1 ;;
     esac
     case "$HOLD_DIR" in
-        *[!A-Za-z0-9._/+-]*) echo "kvm_proof.sh: SB_HOLD_DIR may hold only the characters A-Z a-z 0-9 . _ / + - (the block prints commands that name it)" >&2; exit 1 ;;
+        *[!A-Za-z0-9._/+-]*) echo "kvm_proof.sh: HOSTSIDE_HOLD_DIR may hold only the characters A-Z a-z 0-9 . _ / + - (the block prints commands that name it)" >&2; exit 1 ;;
     esac
     if [ ! -d "$HOLD_DIR" ] || [ ! -O "$HOLD_DIR" ]; then
-        echo "kvm_proof.sh: SB_HOLD_DIR $HOLD_DIR is not a directory of yours" >&2
+        echo "kvm_proof.sh: HOSTSIDE_HOLD_DIR $HOLD_DIR is not a directory of yours" >&2
         exit 1
     fi
     if [ -e "$HOLD_DIR/dev" ]; then
         echo "kvm_proof.sh: $HOLD_DIR/dev exists: a held stack may be up there (touch $HOLD_DIR/stop), or remove it" >&2
         exit 1
     fi
-    HOLD_MAX=${SB_HOLD_MAX_SECS:-43200}
+    HOLD_MAX=${HOSTSIDE_HOLD_MAX_SECS:-43200}
     case "$HOLD_MAX" in
         ''|*[!0-9]*|???????*) HOLD_MAX=bad ;;
         *) HOLD_MAX=$((10#$HOLD_MAX)) ;;
     esac
     if [ "$HOLD_MAX" = bad ] || [ "$HOLD_MAX" -lt 1 ] || [ "$HOLD_MAX" -gt 604800 ]; then
-        echo "kvm_proof.sh: SB_HOLD_MAX_SECS must be a whole number of seconds, 1 to 604800 (got '${SB_HOLD_MAX_SECS:-}')" >&2
+        echo "kvm_proof.sh: HOSTSIDE_HOLD_MAX_SECS must be a whole number of seconds, 1 to 604800 (got '${HOSTSIDE_HOLD_MAX_SECS:-}')" >&2
         exit 1
     fi
     # dev's size ceilings: whole MB, memory 1024 to 8192 (the broker's default is 1024; 8192 because two running guests cost
@@ -1680,7 +1690,7 @@ if [ -n "${SB_HOLD:-}" ]; then
     HOLD_KEPT=
     for hold_v in RUNNING:RUN:2:4 KEPT:KEPT:2:16; do
         IFS=: read -r hold_k hold_to hold_lo hold_hi <<< "$hold_v"
-        hold_name=SB_HOLD_${hold_k}_MAX
+        hold_name=HOSTSIDE_HOLD_${hold_k}_MAX
         if [ "${!hold_name+set}" = set ]; then
             hold_val=${!hold_name}
             case "$hold_val" in
@@ -1696,7 +1706,7 @@ if [ -n "${SB_HOLD:-}" ]; then
     done
     for hold_v in MEM:1024:8192 DISK:4096:32768; do
         IFS=: read -r hold_k hold_lo hold_hi <<< "$hold_v"
-        hold_name=SB_HOLD_${hold_k}_MB_MAX
+        hold_name=HOSTSIDE_HOLD_${hold_k}_MB_MAX
         if [ "${!hold_name+set}" = set ]; then
             hold_val=${!hold_name}
             case "$hold_val" in
@@ -1711,11 +1721,11 @@ if [ -n "${SB_HOLD:-}" ]; then
         fi
     done
     # dev's network profiles: a comma list of names from a closed set, each at most once, four at most. Unset is none, as
-    # always; set but empty is refused (a line `SB_HOLD_PROFILES=` is more likely a mistake than a request for none).
+    # always; set but empty is refused (a line `HOSTSIDE_HOLD_PROFILES=` is more likely a mistake than a request for none).
     HOLD_PROFILES=
-    if [ "${SB_HOLD_PROFILES+set}" = set ]; then
-        HOLD_PROFILES=$SB_HOLD_PROFILES
-        hold_prof_msg="SB_HOLD_PROFILES is a comma-separated list, each at most once, of: github deps-npm deps-rust deps-py (got '$HOLD_PROFILES')"
+    if [ "${HOSTSIDE_HOLD_PROFILES+set}" = set ]; then
+        HOLD_PROFILES=$HOSTSIDE_HOLD_PROFILES
+        hold_prof_msg="HOSTSIDE_HOLD_PROFILES is a comma-separated list, each at most once, of: github deps-npm deps-rust deps-py (got '$HOLD_PROFILES')"
         case "$HOLD_PROFILES" in
             ''|*[!a-z,-]*|,*|*,|*,,*) echo "kvm_proof.sh: $hold_prof_msg" >&2; exit 1 ;;
         esac
@@ -1733,97 +1743,97 @@ if [ -n "${SB_HOLD:-}" ]; then
     # The window a deps-* profile may stay open (its open_secs): whole seconds, more than the sweep's warning (300), to 86400; only
     # with a deps-* profile (else it would be ignored, which is worse than refused); set but empty is refused.
     HOLD_OPEN=
-    if [ "${SB_HOLD_PROFILE_OPEN_SECS+set}" = set ]; then
-        HOLD_OPEN=$SB_HOLD_PROFILE_OPEN_SECS
+    if [ "${HOSTSIDE_HOLD_PROFILE_OPEN_SECS+set}" = set ]; then
+        HOLD_OPEN=$HOSTSIDE_HOLD_PROFILE_OPEN_SECS
         case "$HOLD_OPEN" in
             ''|*[!0-9]*|??????*) HOLD_OPEN=bad ;;
             *) HOLD_OPEN=$((10#$HOLD_OPEN)) ;;
         esac
         if [ "$HOLD_OPEN" = bad ] || [ "$HOLD_OPEN" -lt 301 ] || [ "$HOLD_OPEN" -gt 86400 ]; then
-            echo "kvm_proof.sh: SB_HOLD_PROFILE_OPEN_SECS must be a whole number of seconds, 301 to 86400 (more than the sweep's 300 s warning; got '${SB_HOLD_PROFILE_OPEN_SECS:-}')" >&2
+            echo "kvm_proof.sh: HOSTSIDE_HOLD_PROFILE_OPEN_SECS must be a whole number of seconds, 301 to 86400 (more than the sweep's 300 s warning; got '${HOSTSIDE_HOLD_PROFILE_OPEN_SECS:-}')" >&2
             exit 1
         fi
         case ",$HOLD_PROFILES," in
             *,deps-*) ;;
-            *) echo "kvm_proof.sh: SB_HOLD_PROFILE_OPEN_SECS goes with a deps-* profile in SB_HOLD_PROFILES; without one it would be ignored" >&2; exit 1 ;;
+            *) echo "kvm_proof.sh: HOSTSIDE_HOLD_PROFILE_OPEN_SECS goes with a deps-* profile in HOSTSIDE_HOLD_PROFILES; without one it would be ignored" >&2; exit 1 ;;
         esac
     fi
     # dev's session ceiling (timeout_max_ms): whole seconds, 60 to 86400, inside the runner's pinned max_lifetime_secs (691200, in the container's part).
-    HOLD_SESSION=${SB_HOLD_SESSION_MAX_SECS-1800}   # set but empty is refused, not the default
+    HOLD_SESSION=${HOSTSIDE_HOLD_SESSION_MAX_SECS-1800}   # set but empty is refused, not the default
     case "$HOLD_SESSION" in
         ''|*[!0-9]*|??????*) HOLD_SESSION=bad ;;
         *) HOLD_SESSION=$((10#$HOLD_SESSION)) ;;
     esac
     if [ "$HOLD_SESSION" = bad ] || [ "$HOLD_SESSION" -lt 60 ] || [ "$HOLD_SESSION" -gt 86400 ]; then
-        echo "kvm_proof.sh: SB_HOLD_SESSION_MAX_SECS must be a whole number of seconds, 60 to 86400 (got '${SB_HOLD_SESSION_MAX_SECS:-}')" >&2
+        echo "kvm_proof.sh: HOSTSIDE_HOLD_SESSION_MAX_SECS must be a whole number of seconds, 60 to 86400 (got '${HOSTSIDE_HOLD_SESSION_MAX_SECS:-}')" >&2
         exit 1
     fi
     # The MCP upstream: the stand-in, or a service of one's own. The three go together: a path or a
     # token file without a base would be ignored, which is worse than refused. Each is a value the
     # gateway's menu is written with, so each is held to what that file can carry unquoted.
-    MCP_BASE=${SB_HOLD_MCP_BASE:-}
-    MCP_PATH=${SB_HOLD_MCP_PATH:-}
-    MCP_TOKEN_FILE=${SB_HOLD_MCP_TOKEN_FILE:-}
+    MCP_BASE=${HOSTSIDE_HOLD_MCP_BASE:-}
+    MCP_PATH=${HOSTSIDE_HOLD_MCP_PATH:-}
+    MCP_TOKEN_FILE=${HOSTSIDE_HOLD_MCP_TOKEN_FILE:-}
     mcp_args=()
     if [ -z "$MCP_BASE" ]; then
         if [ -n "$MCP_PATH" ] || [ -n "$MCP_TOKEN_FILE" ]; then
-            echo "kvm_proof.sh: SB_HOLD_MCP_PATH and SB_HOLD_MCP_TOKEN_FILE go with SB_HOLD_MCP_BASE (an https base URL); without it the stand-in is used and they would be ignored" >&2
+            echo "kvm_proof.sh: HOSTSIDE_HOLD_MCP_PATH and HOSTSIDE_HOLD_MCP_TOKEN_FILE go with HOSTSIDE_HOLD_MCP_BASE (an https base URL); without it the stand-in is used and they would be ignored" >&2
             exit 1
         fi
         MCP_PATH=/v2/mcp
     else
-        hold_check_base SB_HOLD_MCP_BASE "$MCP_BASE"
+        hold_check_base HOSTSIDE_HOLD_MCP_BASE "$MCP_BASE"
         MCP_PATH=${MCP_PATH:-/v2/mcp}
         case "$MCP_PATH" in
             /*) ;;
-            *) echo "kvm_proof.sh: SB_HOLD_MCP_PATH must begin with / (the route's path template)" >&2; exit 1 ;;
+            *) echo "kvm_proof.sh: HOSTSIDE_HOLD_MCP_PATH must begin with / (the route's path template)" >&2; exit 1 ;;
         esac
         case "$MCP_PATH" in
             *[!A-Za-z0-9._/{}-]*|*//*|*/|*/./*|*/../*|*/.|*/..)
-                echo "kvm_proof.sh: SB_HOLD_MCP_PATH may hold only the characters A-Z a-z 0-9 . _ - / { } , in plain segments, and no trailing slash" >&2; exit 1 ;;
+                echo "kvm_proof.sh: HOSTSIDE_HOLD_MCP_PATH may hold only the characters A-Z a-z 0-9 . _ - / { } , in plain segments, and no trailing slash" >&2; exit 1 ;;
         esac
-        hold_check_secret_file SB_HOLD_MCP_TOKEN_FILE "$MCP_TOKEN_FILE" "the bearer token"
-        mcp_args=(-v "$MCP_TOKEN_FILE:/host/mcp-token:ro" -e "SB_HOLD_MCP_BASE=$MCP_BASE")
+        hold_check_secret_file HOSTSIDE_HOLD_MCP_TOKEN_FILE "$MCP_TOKEN_FILE" "the bearer token"
+        mcp_args=(-v "$MCP_TOKEN_FILE:/host/mcp-token:ro" -e "HOSTSIDE_HOLD_MCP_BASE=$MCP_BASE")
     fi
     # The model API: a service in place of the stand-in, for `dev`'s model grants. Both, or neither. An API KEY
     # (one line, sent as x-api-key): never a subscription login or an OAuth token.
-    MODEL_BASE=${SB_HOLD_MODEL_BASE:-}
-    MODEL_KEY_FILE=${SB_HOLD_MODEL_KEY_FILE:-}
-    MODEL_PER_DAY=${SB_HOLD_MODEL_PER_DAY:-}
+    MODEL_BASE=${HOSTSIDE_HOLD_MODEL_BASE:-}
+    MODEL_KEY_FILE=${HOSTSIDE_HOLD_MODEL_KEY_FILE:-}
+    MODEL_PER_DAY=${HOSTSIDE_HOLD_MODEL_PER_DAY:-}
     model_args=()
     if [ -n "$MODEL_BASE$MODEL_KEY_FILE$MODEL_PER_DAY" ]; then
         if [ -z "$MODEL_BASE" ] || [ -z "$MODEL_KEY_FILE" ]; then
-            echo "kvm_proof.sh: SB_HOLD_MODEL_BASE and SB_HOLD_MODEL_KEY_FILE go together (SB_HOLD_MODEL_PER_DAY is optional, and only with them)" >&2
+            echo "kvm_proof.sh: HOSTSIDE_HOLD_MODEL_BASE and HOSTSIDE_HOLD_MODEL_KEY_FILE go together (HOSTSIDE_HOLD_MODEL_PER_DAY is optional, and only with them)" >&2
             exit 1
         fi
-        hold_check_base SB_HOLD_MODEL_BASE "$MODEL_BASE"
-        hold_check_secret_file SB_HOLD_MODEL_KEY_FILE "$MODEL_KEY_FILE" "an API key"
+        hold_check_base HOSTSIDE_HOLD_MODEL_BASE "$MODEL_BASE"
+        hold_check_secret_file HOSTSIDE_HOLD_MODEL_KEY_FILE "$MODEL_KEY_FILE" "an API key"
         case "$MODEL_PER_DAY" in
             '') MODEL_PER_DAY=300 ;;
-            *[!0-9]*|0*|??????*) echo "kvm_proof.sh: SB_HOLD_MODEL_PER_DAY must be digits, 1 to 10000" >&2; exit 1 ;;
-            *) [ "$MODEL_PER_DAY" -le 10000 ] || { echo "kvm_proof.sh: SB_HOLD_MODEL_PER_DAY must be digits, 1 to 10000" >&2; exit 1; } ;;
+            *[!0-9]*|0*|??????*) echo "kvm_proof.sh: HOSTSIDE_HOLD_MODEL_PER_DAY must be digits, 1 to 10000" >&2; exit 1 ;;
+            *) [ "$MODEL_PER_DAY" -le 10000 ] || { echo "kvm_proof.sh: HOSTSIDE_HOLD_MODEL_PER_DAY must be digits, 1 to 10000" >&2; exit 1; } ;;
         esac
-        model_args=(-v "$MODEL_KEY_FILE:/host/model-key:ro" -e "SB_HOLD_MODEL_BASE=$MODEL_BASE" -e "SB_HOLD_MODEL_PER_DAY=$MODEL_PER_DAY")
+        model_args=(-v "$MODEL_KEY_FILE:/host/model-key:ro" -e "HOSTSIDE_HOLD_MODEL_BASE=$MODEL_BASE" -e "HOSTSIDE_HOLD_MODEL_PER_DAY=$MODEL_PER_DAY")
     fi
     # The code host: GitHub in place of the stand-in. All of the four, or none; the prefix is optional with them.
-    GH_APP_ID=${SB_HOLD_GH_APP_ID:-}
-    GH_INSTALLATION=${SB_HOLD_GH_INSTALLATION:-}
-    GH_KEY_FILE=${SB_HOLD_GH_KEY_FILE:-}
-    GH_REPO=${SB_HOLD_GH_REPO:-}
-    GH_PREFIX=${SB_HOLD_GH_BRANCH_PREFIX:-}
+    GH_APP_ID=${HOSTSIDE_HOLD_GH_APP_ID:-}
+    GH_INSTALLATION=${HOSTSIDE_HOLD_GH_INSTALLATION:-}
+    GH_KEY_FILE=${HOSTSIDE_HOLD_GH_KEY_FILE:-}
+    GH_REPO=${HOSTSIDE_HOLD_GH_REPO:-}
+    GH_PREFIX=${HOSTSIDE_HOLD_GH_BRANCH_PREFIX:-}
     gh_args=()
     if [ -n "$GH_APP_ID$GH_INSTALLATION$GH_KEY_FILE$GH_REPO$GH_PREFIX" ]; then
         if [ -z "$GH_APP_ID" ] || [ -z "$GH_INSTALLATION" ] || [ -z "$GH_KEY_FILE" ] || [ -z "$GH_REPO" ]; then
-            echo "kvm_proof.sh: SB_HOLD_GH_APP_ID, SB_HOLD_GH_INSTALLATION, SB_HOLD_GH_KEY_FILE and SB_HOLD_GH_REPO go together (SB_HOLD_GH_BRANCH_PREFIX is optional, and only with them)" >&2
+            echo "kvm_proof.sh: HOSTSIDE_HOLD_GH_APP_ID, HOSTSIDE_HOLD_GH_INSTALLATION, HOSTSIDE_HOLD_GH_KEY_FILE and HOSTSIDE_HOLD_GH_REPO go together (HOSTSIDE_HOLD_GH_BRANCH_PREFIX is optional, and only with them)" >&2
             exit 1
         fi
         case "$GH_APP_ID" in
-            ''|*[!0-9]*|0*) echo "kvm_proof.sh: SB_HOLD_GH_APP_ID must be digits (no leading zero, at most 13)" >&2; exit 1 ;;
+            ''|*[!0-9]*|0*) echo "kvm_proof.sh: HOSTSIDE_HOLD_GH_APP_ID must be digits (no leading zero, at most 13)" >&2; exit 1 ;;
         esac
-        [ "${#GH_APP_ID}" -le 13 ] || { echo "kvm_proof.sh: SB_HOLD_GH_APP_ID must be digits (no leading zero, at most 13)" >&2; exit 1; }
+        [ "${#GH_APP_ID}" -le 13 ] || { echo "kvm_proof.sh: HOSTSIDE_HOLD_GH_APP_ID must be digits (no leading zero, at most 13)" >&2; exit 1; }
         case "$GH_INSTALLATION" in
             [a-z0-9]*=[1-9]*) ;;
-            *) echo "kvm_proof.sh: SB_HOLD_GH_INSTALLATION must be <owner>=<digits>, the owner in lowercase" >&2; exit 1 ;;
+            *) echo "kvm_proof.sh: HOSTSIDE_HOLD_GH_INSTALLATION must be <owner>=<digits>, the owner in lowercase" >&2; exit 1 ;;
         esac
         gh_owner=${GH_INSTALLATION%%=*}
         gh_inst=${GH_INSTALLATION#*=}
@@ -1831,38 +1841,38 @@ if [ -n "${SB_HOLD:-}" ]; then
         # (scope.rs, valid_segment) and the installations' owners to lowercase (config.rs); --check-config in the
         # container is the judge of the rest.
         case "$gh_owner" in
-            *[!a-z0-9-]*|-*|*-) echo "kvm_proof.sh: SB_HOLD_GH_INSTALLATION's owner is lowercase letters, digits and - only (at most 39), not beginning or ending with -" >&2; exit 1 ;;
+            *[!a-z0-9-]*|-*|*-) echo "kvm_proof.sh: HOSTSIDE_HOLD_GH_INSTALLATION's owner is lowercase letters, digits and - only (at most 39), not beginning or ending with -" >&2; exit 1 ;;
         esac
-        [ "${#gh_owner}" -le 39 ] || { echo "kvm_proof.sh: SB_HOLD_GH_INSTALLATION's owner is lowercase letters, digits and - only (at most 39), not beginning or ending with -" >&2; exit 1; }
+        [ "${#gh_owner}" -le 39 ] || { echo "kvm_proof.sh: HOSTSIDE_HOLD_GH_INSTALLATION's owner is lowercase letters, digits and - only (at most 39), not beginning or ending with -" >&2; exit 1; }
         case "$gh_inst" in
-            ''|*[!0-9]*) echo "kvm_proof.sh: SB_HOLD_GH_INSTALLATION's id must be digits (at most 13)" >&2; exit 1 ;;
+            ''|*[!0-9]*) echo "kvm_proof.sh: HOSTSIDE_HOLD_GH_INSTALLATION's id must be digits (at most 13)" >&2; exit 1 ;;
         esac
-        [ "${#gh_inst}" -le 13 ] || { echo "kvm_proof.sh: SB_HOLD_GH_INSTALLATION's id must be digits (at most 13)" >&2; exit 1; }
+        [ "${#gh_inst}" -le 13 ] || { echo "kvm_proof.sh: HOSTSIDE_HOLD_GH_INSTALLATION's id must be digits (at most 13)" >&2; exit 1; }
         # One repository or up to four, comma-separated; no empty element (a leading, trailing or doubled comma). The
         # whole value's characters first: `read` below takes one line, so a newline would hide the rest from the checks.
         case "$GH_REPO" in
-            *[!A-Za-z0-9._/,-]*) echo "kvm_proof.sh: SB_HOLD_GH_REPO may hold only the characters A-Z a-z 0-9 . _ - / and commas (one <owner>/<name>, or up to four)" >&2; exit 1 ;;
+            *[!A-Za-z0-9._/,-]*) echo "kvm_proof.sh: HOSTSIDE_HOLD_GH_REPO may hold only the characters A-Z a-z 0-9 . _ - / and commas (one <owner>/<name>, or up to four)" >&2; exit 1 ;;
         esac
         case "$GH_REPO" in
-            ,*|*,|*,,*) echo "kvm_proof.sh: SB_HOLD_GH_REPO is one <owner>/<name> or up to four separated by commas (no empty element)" >&2; exit 1 ;;
+            ,*|*,|*,,*) echo "kvm_proof.sh: HOSTSIDE_HOLD_GH_REPO is one <owner>/<name> or up to four separated by commas (no empty element)" >&2; exit 1 ;;
         esac
         IFS=, read -r -a gh_repos <<< "$GH_REPO"
-        [ "${#gh_repos[@]}" -le 4 ] || { echo "kvm_proof.sh: SB_HOLD_GH_REPO is one <owner>/<name> or up to four separated by commas (got ${#gh_repos[@]})" >&2; exit 1; }
+        [ "${#gh_repos[@]}" -le 4 ] || { echo "kvm_proof.sh: HOSTSIDE_HOLD_GH_REPO is one <owner>/<name> or up to four separated by commas (got ${#gh_repos[@]})" >&2; exit 1; }
         gh_seen=,
         for gh_one in "${gh_repos[@]}"; do
             case "$gh_one" in
                 "$gh_owner"/?*) ;;
-                *) echo "kvm_proof.sh: SB_HOLD_GH_REPO must be <owner>/<name> with the installation's owner ($gh_owner), each element" >&2; exit 1 ;;
+                *) echo "kvm_proof.sh: HOSTSIDE_HOLD_GH_REPO must be <owner>/<name> with the installation's owner ($gh_owner), each element" >&2; exit 1 ;;
             esac
             gh_name=${gh_one#*/}
             gh_name_lc=${gh_name,,}
             case "$gh_name_lc" in
-                *[!a-z0-9._-]*|.*|*.git) echo "kvm_proof.sh: SB_HOLD_GH_REPO's names are A-Z a-z 0-9 . _ - only, at most 100, not beginning with . nor ending .git" >&2; exit 1 ;;
+                *[!a-z0-9._-]*|.*|*.git) echo "kvm_proof.sh: HOSTSIDE_HOLD_GH_REPO's names are A-Z a-z 0-9 . _ - only, at most 100, not beginning with . nor ending .git" >&2; exit 1 ;;
             esac
-            [ "${#gh_name}" -le 100 ] || { echo "kvm_proof.sh: SB_HOLD_GH_REPO's names are A-Z a-z 0-9 . _ - only, at most 100, not beginning with . nor ending .git" >&2; exit 1 ; }
+            [ "${#gh_name}" -le 100 ] || { echo "kvm_proof.sh: HOSTSIDE_HOLD_GH_REPO's names are A-Z a-z 0-9 . _ - only, at most 100, not beginning with . nor ending .git" >&2; exit 1 ; }
             # GitHub does not tell A/B from a/b: a repeat in any case is a duplicate.
             case "$gh_seen" in
-                *,"${gh_one,,}",*) echo "kvm_proof.sh: SB_HOLD_GH_REPO names a repository twice" >&2; exit 1 ;;
+                *,"${gh_one,,}",*) echo "kvm_proof.sh: HOSTSIDE_HOLD_GH_REPO names a repository twice" >&2; exit 1 ;;
             esac
             gh_seen="$gh_seen${gh_one,,},"
         done
@@ -1870,20 +1880,20 @@ if [ -n "${SB_HOLD:-}" ]; then
             # The gateway's rule for what may follow refs/heads/ (crates/cap-gateway/src/scope.rs, valid_ref_prefix: 1 to 128 bytes).
             case "$GH_PREFIX" in
                 *[!A-Za-z0-9._/-]*|/*|*//*|*..*|.*|*/.*|*.lock|*.lock/*)
-                    echo "kvm_proof.sh: SB_HOLD_GH_BRANCH_PREFIX is what may follow refs/heads/: A-Z a-z 0-9 . _ - / only, at most 128, not beginning with /, no // or .., no component beginning . or ending .lock" >&2; exit 1 ;;
+                    echo "kvm_proof.sh: HOSTSIDE_HOLD_GH_BRANCH_PREFIX is what may follow refs/heads/: A-Z a-z 0-9 . _ - / only, at most 128, not beginning with /, no // or .., no component beginning . or ending .lock" >&2; exit 1 ;;
             esac
-            [ "${#GH_PREFIX}" -le 128 ] || { echo "kvm_proof.sh: SB_HOLD_GH_BRANCH_PREFIX is what may follow refs/heads/: A-Z a-z 0-9 . _ - / only, at most 128, not beginning with /, no // or .., no component beginning . or ending .lock" >&2; exit 1; }
+            [ "${#GH_PREFIX}" -le 128 ] || { echo "kvm_proof.sh: HOSTSIDE_HOLD_GH_BRANCH_PREFIX is what may follow refs/heads/: A-Z a-z 0-9 . _ - / only, at most 128, not beginning with /, no // or .., no component beginning . or ending .lock" >&2; exit 1; }
         fi
         case "$GH_KEY_FILE" in
             /*) ;;
-            *) echo "kvm_proof.sh: SB_HOLD_GH_KEY_FILE must be an absolute path" >&2; exit 1 ;;
+            *) echo "kvm_proof.sh: HOSTSIDE_HOLD_GH_KEY_FILE must be an absolute path" >&2; exit 1 ;;
         esac
         case "$GH_KEY_FILE" in
-            *[!A-Za-z0-9._/+-]*) echo "kvm_proof.sh: SB_HOLD_GH_KEY_FILE may hold only the characters A-Z a-z 0-9 . _ / + - (no spaces)" >&2; exit 1 ;;
-            */../*|*/..|*/./*|*/.|*//*) echo "kvm_proof.sh: SB_HOLD_GH_KEY_FILE may not have a . or .. component, or an empty one" >&2; exit 1 ;;
+            *[!A-Za-z0-9._/+-]*) echo "kvm_proof.sh: HOSTSIDE_HOLD_GH_KEY_FILE may hold only the characters A-Z a-z 0-9 . _ / + - (no spaces)" >&2; exit 1 ;;
+            */../*|*/..|*/./*|*/.|*//*) echo "kvm_proof.sh: HOSTSIDE_HOLD_GH_KEY_FILE may not have a . or .. component, or an empty one" >&2; exit 1 ;;
         esac
         if [ ! -f "$GH_KEY_FILE" ] || [ -L "$GH_KEY_FILE" ] || [ ! -r "$GH_KEY_FILE" ] || [ ! -s "$GH_KEY_FILE" ]; then
-            echo "kvm_proof.sh: SB_HOLD_GH_KEY_FILE $GH_KEY_FILE is not a readable regular file with something in it (a link is refused)" >&2
+            echo "kvm_proof.sh: HOSTSIDE_HOLD_GH_KEY_FILE $GH_KEY_FILE is not a readable regular file with something in it (a link is refused)" >&2
             exit 1
         fi
         # A PEM private key by its first line, and by its size; the content is never shown.
@@ -1891,67 +1901,67 @@ if [ -n "${SB_HOLD:-}" ]; then
 b = open(sys.argv[1], "rb").read(16385)
 first = b.split(b"\n", 1)[0].rstrip(b"\r")
 print("ok" if len(b) <= 16384 and first in (b"-----BEGIN RSA " + b"PRIVATE KEY-----", b"-----BEGIN " + b"PRIVATE KEY-----") else "bad")' "$GH_KEY_FILE" 2>/dev/null)" != ok ]; then
-            echo "kvm_proof.sh: SB_HOLD_GH_KEY_FILE must be a PEM private key (its first line a BEGIN line of an RSA private key or of a PKCS#8 one), at most 16 KiB" >&2
+            echo "kvm_proof.sh: HOSTSIDE_HOLD_GH_KEY_FILE must be a PEM private key (its first line a BEGIN line of an RSA private key or of a PKCS#8 one), at most 16 KiB" >&2
             exit 1
         fi
         gh_mode=$(stat -c %04a "$GH_KEY_FILE")
         case "$gh_mode" in
-            ??[1-7]?|???[1-7]) echo "kvm_proof.sh: WARNING: SB_HOLD_GH_KEY_FILE is mode $gh_mode, readable by group or other on this host" >&2 ;;
+            ??[1-7]?|???[1-7]) echo "kvm_proof.sh: WARNING: HOSTSIDE_HOLD_GH_KEY_FILE is mode $gh_mode, readable by group or other on this host" >&2 ;;
         esac
-        gh_args=(-v "$GH_KEY_FILE:/host/gh-key:ro" -e "SB_HOLD_GH_APP_ID=$GH_APP_ID" -e "SB_HOLD_GH_INSTALLATION=$GH_INSTALLATION" -e "SB_HOLD_GH_REPO=$GH_REPO")
-        [ -z "$GH_PREFIX" ] || gh_args+=(-e "SB_HOLD_GH_BRANCH_PREFIX=$GH_PREFIX")
+        gh_args=(-v "$GH_KEY_FILE:/host/gh-key:ro" -e "HOSTSIDE_HOLD_GH_APP_ID=$GH_APP_ID" -e "HOSTSIDE_HOLD_GH_INSTALLATION=$GH_INSTALLATION" -e "HOSTSIDE_HOLD_GH_REPO=$GH_REPO")
+        [ -z "$GH_PREFIX" ] || gh_args+=(-e "HOSTSIDE_HOLD_GH_BRANCH_PREFIX=$GH_PREFIX")
     fi
-    case "${SB_HOLD_TOOLS_IN_SETS:-}" in
+    case "${HOSTSIDE_HOLD_TOOLS_IN_SETS:-}" in
         ''|1) ;;
-        *) echo "kvm_proof.sh: SB_HOLD_TOOLS_IN_SETS must be 1 or unset" >&2; exit 1 ;;
+        *) echo "kvm_proof.sh: HOSTSIDE_HOLD_TOOLS_IN_SETS must be 1 or unset" >&2; exit 1 ;;
     esac
-    [ -z "${SB_HOLD_TOOLS_IN_SETS:-}" ] || mcp_args+=(-e SB_HOLD_TOOLS_IN_SETS=1)
-    case "${SB_HOLD_HOST_PR:-}" in
+    [ -z "${HOSTSIDE_HOLD_TOOLS_IN_SETS:-}" ] || mcp_args+=(-e HOSTSIDE_HOLD_TOOLS_IN_SETS=1)
+    case "${HOSTSIDE_HOLD_HOST_PR:-}" in
         ''|1) ;;
-        *) echo "kvm_proof.sh: SB_HOLD_HOST_PR must be 1 or unset" >&2; exit 1 ;;
+        *) echo "kvm_proof.sh: HOSTSIDE_HOLD_HOST_PR must be 1 or unset" >&2; exit 1 ;;
     esac
-    [ -z "${SB_HOLD_HOST_PR:-}" ] || mcp_args+=(-e SB_HOLD_HOST_PR=1)
+    [ -z "${HOSTSIDE_HOLD_HOST_PR:-}" ] || mcp_args+=(-e HOSTSIDE_HOLD_HOST_PR=1)
     # Refs that no sandbox may write (protected_refs on the menu's git.push), on the stand-in and with
-    # SB_HOLD_GH_* alike: full ref names separated by commas. The whole value's characters first (`read`
+    # HOSTSIDE_HOLD_GH_* alike: full ref names separated by commas. The whole value's characters first (`read`
     # below takes one line, so a newline would hide the rest from the checks), then each name by the
     # gateway's rule for a full ref name (crates/cap-gateway/src/gitpkt.rs, check_ref_format), held here
     # to the alphabet of a prefix, which is narrower: no space, quote, backslash or other byte that sed or
-    # TOML would read as its own. sb-cap --check-config in the container is the judge of the rest.
+    # TOML would read as its own. hostside-gateway --check-config in the container is the judge of the rest.
     # refs/heads/main and refs/heads/master are always in the list the stack writes (the gateway's default,
     # which a list in the menu would otherwise replace), so either of them here is a duplicate.
-    HOLD_PROTECTED=${SB_HOLD_PROTECTED_REFS:-}
+    HOLD_PROTECTED=${HOSTSIDE_HOLD_PROTECTED_REFS:-}
     if [ -n "$HOLD_PROTECTED" ]; then
         case "$HOLD_PROTECTED" in
-            *[!A-Za-z0-9._/,-]*) echo "kvm_proof.sh: SB_HOLD_PROTECTED_REFS may hold only the characters A-Z a-z 0-9 . _ - / and commas (full ref names separated by commas: no spaces, no quotes, no backslash)" >&2; exit 1 ;;
+            *[!A-Za-z0-9._/,-]*) echo "kvm_proof.sh: HOSTSIDE_HOLD_PROTECTED_REFS may hold only the characters A-Z a-z 0-9 . _ - / and commas (full ref names separated by commas: no spaces, no quotes, no backslash)" >&2; exit 1 ;;
         esac
         case "$HOLD_PROTECTED" in
-            ,*|*,|*,,*) echo "kvm_proof.sh: SB_HOLD_PROTECTED_REFS is one full ref name or several separated by commas (no empty element: no leading, doubled or trailing comma)" >&2; exit 1 ;;
+            ,*|*,|*,,*) echo "kvm_proof.sh: HOSTSIDE_HOLD_PROTECTED_REFS is one full ref name or several separated by commas (no empty element: no leading, doubled or trailing comma)" >&2; exit 1 ;;
         esac
         IFS=, read -r -a hold_protected <<< "$HOLD_PROTECTED"
-        [ "${#hold_protected[@]}" -le 8 ] || { echo "kvm_proof.sh: SB_HOLD_PROTECTED_REFS is at most 8 names (got ${#hold_protected[@]})" >&2; exit 1; }
+        [ "${#hold_protected[@]}" -le 8 ] || { echo "kvm_proof.sh: HOSTSIDE_HOLD_PROTECTED_REFS is at most 8 names (got ${#hold_protected[@]})" >&2; exit 1; }
         protected_seen=,
         for protected_one in "${hold_protected[@]}"; do
             case "$protected_one" in
                 refs/heads/?*|refs/tags/?*) ;;
-                *) echo "kvm_proof.sh: SB_HOLD_PROTECTED_REFS: $protected_one is not a full ref name; each begins refs/heads/ or refs/tags/ and names something after it (for example refs/heads/bot/shared)" >&2; exit 1 ;;
+                *) echo "kvm_proof.sh: HOSTSIDE_HOLD_PROTECTED_REFS: $protected_one is not a full ref name; each begins refs/heads/ or refs/tags/ and names something after it (for example refs/heads/bot/shared)" >&2; exit 1 ;;
             esac
             case "$protected_one" in
-                *//*|*..*|*/|*.|*/.*|*.lock|*.lock/*) echo "kvm_proof.sh: SB_HOLD_PROTECTED_REFS: $protected_one is not a ref name Git would take: no // or .., no component beginning . or ending .lock, not ending / or ." >&2; exit 1 ;;
+                *//*|*..*|*/|*.|*/.*|*.lock|*.lock/*) echo "kvm_proof.sh: HOSTSIDE_HOLD_PROTECTED_REFS: $protected_one is not a ref name Git would take: no // or .., no component beginning . or ending .lock, not ending / or ." >&2; exit 1 ;;
             esac
-            [ "${#protected_one}" -le 200 ] || { echo "kvm_proof.sh: SB_HOLD_PROTECTED_REFS: a name is at most 200 bytes" >&2; exit 1; }
+            [ "${#protected_one}" -le 200 ] || { echo "kvm_proof.sh: HOSTSIDE_HOLD_PROTECTED_REFS: a name is at most 200 bytes" >&2; exit 1; }
             # The gateway compares a protected ref without regard to case: a repeat in any case is a duplicate.
             case "${protected_one,,}" in
-                refs/heads/main|refs/heads/master) echo "kvm_proof.sh: SB_HOLD_PROTECTED_REFS: $protected_one is a duplicate; refs/heads/main and refs/heads/master are always in the list (they stay protected, and the names given are added to them), so name neither" >&2; exit 1 ;;
+                refs/heads/main|refs/heads/master) echo "kvm_proof.sh: HOSTSIDE_HOLD_PROTECTED_REFS: $protected_one is a duplicate; refs/heads/main and refs/heads/master are always in the list (they stay protected, and the names given are added to them), so name neither" >&2; exit 1 ;;
             esac
             case "$protected_seen" in
-                *,"${protected_one,,}",*) echo "kvm_proof.sh: SB_HOLD_PROTECTED_REFS names a ref twice (the gateway compares them without regard to case)" >&2; exit 1 ;;
+                *,"${protected_one,,}",*) echo "kvm_proof.sh: HOSTSIDE_HOLD_PROTECTED_REFS names a ref twice (the gateway compares them without regard to case)" >&2; exit 1 ;;
             esac
             protected_seen="$protected_seen${protected_one,,},"
         done
-        mcp_args+=(-e "SB_HOLD_PROTECTED_REFS=$HOLD_PROTECTED")
+        mcp_args+=(-e "HOSTSIDE_HOLD_PROTECTED_REFS=$HOLD_PROTECTED")
     fi
     rm -f "$HOLD_DIR/stop"
-    hold_args=(-v "$HOLD_DIR:/hold" --label "sb-hold=$HOLD_DIR" -e "SB_HOLD_MAX_SECS=$HOLD_MAX" -e "SB_HOLD_SESSION_MS=$((HOLD_SESSION * 1000))" ${HOLD_PROFILES:+-e "SB_HOLD_PROFILES=$HOLD_PROFILES"} ${HOLD_OPEN:+-e "SB_HOLD_PROFILE_OPEN_SECS=$HOLD_OPEN"} ${HOLD_MEM:+-e "SB_HOLD_MEM_MB_MAX=$HOLD_MEM"} ${HOLD_DISK:+-e "SB_HOLD_DISK_MB_MAX=$HOLD_DISK"} ${HOLD_RUN:+-e "SB_HOLD_RUNNING_MAX=$HOLD_RUN"} ${HOLD_KEPT:+-e "SB_HOLD_KEPT_MAX=$HOLD_KEPT"} -e SB_HOLD -e "SB_HOLD_HOST_DIR=$HOLD_DIR" -e "SB_HOLD_UID=$(id -u)" -e "SB_HOLD_PID=$$" -e "SB_HOLD_MCP_PATH=$MCP_PATH" ${mcp_args[@]+"${mcp_args[@]}"} ${gh_args[@]+"${gh_args[@]}"} ${model_args[@]+"${model_args[@]}"})
+    hold_args=(-v "$HOLD_DIR:/hold" --label "hostside-hold=$HOLD_DIR" -e "HOSTSIDE_HOLD_MAX_SECS=$HOLD_MAX" -e "HOSTSIDE_HOLD_SESSION_MS=$((HOLD_SESSION * 1000))" ${HOLD_PROFILES:+-e "HOSTSIDE_HOLD_PROFILES=$HOLD_PROFILES"} ${HOLD_OPEN:+-e "HOSTSIDE_HOLD_PROFILE_OPEN_SECS=$HOLD_OPEN"} ${HOLD_MEM:+-e "HOSTSIDE_HOLD_MEM_MB_MAX=$HOLD_MEM"} ${HOLD_DISK:+-e "HOSTSIDE_HOLD_DISK_MB_MAX=$HOLD_DISK"} ${HOLD_RUN:+-e "HOSTSIDE_HOLD_RUNNING_MAX=$HOLD_RUN"} ${HOLD_KEPT:+-e "HOSTSIDE_HOLD_KEPT_MAX=$HOLD_KEPT"} -e HOSTSIDE_HOLD -e "HOSTSIDE_HOLD_HOST_DIR=$HOLD_DIR" -e "HOSTSIDE_HOLD_UID=$(id -u)" -e "HOSTSIDE_HOLD_PID=$$" -e "HOSTSIDE_HOLD_MCP_PATH=$MCP_PATH" ${mcp_args[@]+"${mcp_args[@]}"} ${gh_args[@]+"${gh_args[@]}"} ${model_args[@]+"${model_args[@]}"})
     if [ -n "$hold_lc_set" ]; then LC_ALL=$hold_lc_was; else unset LC_ALL; fi
 fi
 
@@ -1974,10 +1984,10 @@ exec docker run --rm \
     -v "$IMAGE_DIR:/host/image:ro" \
     -v "$BIN_DIR:/host/bin:ro" \
     -v "$ROOT/scripts:/host/scripts:ro" \
-    ${SB_CLAUDE_BIN:+-v "$SB_CLAUDE_BIN:/host/claude:ro"} \
+    ${HOSTSIDE_CLAUDE_BIN:+-v "$HOSTSIDE_CLAUDE_BIN:/host/claude:ro"} \
     ${hold_args[@]+"${hold_args[@]}"} \
-    -e SB_LIVE_CHECK \
-    -e SB_LIVE_CHECK_ARGS \
+    -e HOSTSIDE_LIVE_CHECK \
+    -e HOSTSIDE_LIVE_CHECK_ARGS \
     --entrypoint bash \
     "$TAG" \
     /host/scripts/kvm_proof.sh --inner

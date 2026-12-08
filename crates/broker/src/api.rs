@@ -20,7 +20,7 @@ use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
 use rusqlite::params;
 use serde_json::{json, Map, Value};
-use sb_proto::proto::{self, ty};
+use hostside_proto::proto::{self, ty};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -82,13 +82,13 @@ impl Timings {
         out
     }
 
-    /// Every step into `sandbox_broker_step_seconds{op,step}`: what
+    /// Every step into `hostside_step_seconds{op,step}`: what
     /// `Server-Timing` told the one client, kept for everyone.
     fn observe(&self, app: &App, op: &str) {
         for (step, ms) in &self.0 {
             let l = [("op", op), ("step", *step)];
             app.metrics
-                .observe_new("sandbox_broker_step_seconds", &l, &crate::CALL_BUCKETS, *ms as f64 / 1000.0);
+                .observe_new("hostside_step_seconds", &l, &crate::CALL_BUCKETS, *ms as f64 / 1000.0);
         }
     }
 
@@ -231,7 +231,7 @@ async fn serve(
         Ok(r) => r,
         Err(e) => {
             let l = [("agent", &*ctx.agent), ("code", e.code)];
-            ctx.app.metrics.inc("sandbox_broker_refusals_total", &l);
+            ctx.app.metrics.inc("hostside_refusals_total", &l);
             // A refused call is kept by its kind, its sandbox and its code
             // alone: never what it asked with (a secret-shaped argument
             // among them).
@@ -262,7 +262,7 @@ async fn serve(
         ("op", meta.op),
         ("status", st.as_str()),
     ];
-    ctx.app.metrics.inc("sandbox_broker_requests_total", &l);
+    ctx.app.metrics.inc("hostside_requests_total", &l);
     meta.timings.observe(&ctx.app, meta.op);
     // The call's own time, to its answer (a stream's: to its head). Not a
     // call the client asked to wait (`?wait`: the time is the wait's), and
@@ -270,7 +270,7 @@ async fn serve(
     if !asked_to_wait(&uri) && !(400..500).contains(&status) {
         ctx.app
             .metrics
-            .observe_new("sandbox_broker_request_seconds", &[("op", meta.op)], &crate::CALL_BUCKETS, took);
+            .observe_new("hostside_request_seconds", &[("op", meta.op)], &crate::CALL_BUCKETS, took);
     }
     if !streamed {
         info!(request_id = %meta.request_id, agent = %ctx.agent, op = meta.op, status, sandbox = ?meta.sandbox, "call");
@@ -707,7 +707,7 @@ async fn abandon(app: &App, row: &Row, why: &str) {
 }
 
 async fn create(ctx: &Ctx, meta: &mut Meta, body: Body) -> Result<Response, BrokerError> {
-    // `sandbox_broker_create_seconds`: from here to the guest running.
+    // `hostside_create_seconds`: from here to the guest running.
     let asked = Instant::now();
     let app = &ctx.app;
     let a = app.agent(&ctx.agent);
@@ -961,7 +961,7 @@ async fn create(ctx: &Ctx, meta: &mut Meta, body: Body) -> Result<Response, Brok
     if undone {
         warn!(agent = %ctx.agent, sandbox = %name, "created, but the client had hung up before the answer; deleting it");
         let l = [("agent", &*ctx.agent)];
-        app.metrics.inc("sandbox_broker_creates_undone_total", &l);
+        app.metrics.inc("hostside_creates_undone_total", &l);
         app.event(&ctx.agent, "create_undone", Some(&name), 200, None, 0, 0);
         if let Err(e) = app.delete_row(&row, crate::end::CREATE_UNDONE).await {
             warn!(sandbox = %name, code = e.code, "could not delete it; the sweep stops it once idle");
@@ -1315,7 +1315,7 @@ async fn sandbox_op(
                 // request no longer than one that stops answering.
                 crate::agent::within(crate::agent::UPLOAD_TIMEOUT, "an upload", async {
                     ag.send_json(ty::FILES_PUT, &put).await?;
-                    for chunk in data.chunks(sb_proto::frame::DATA_MAX) {
+                    for chunk in data.chunks(hostside_proto::frame::DATA_MAX) {
                         ag.send(ty::DATA, chunk).await?;
                     }
                     ag.send(ty::END, b"{}").await?;
@@ -1399,18 +1399,31 @@ async fn sandbox_op(
     }
 }
 
-fn wants_sb_stream(headers: &HeaderMap) -> bool {
+/// The stream token the request upgrades to: `hostside-stream`, or `sb-stream` (its old name;
+/// compat(HS-36): drop the old with the compat release), when the request upgrades at all.
+fn wanted_stream_token(headers: &HeaderMap) -> Option<&'static str> {
     let has_upgrade = headers
         .get_all(header::CONNECTION)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade")));
-    let has_proto = headers
-        .get_all(header::UPGRADE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("sb-stream")));
-    has_upgrade && has_proto
+    let has = |want: &str| {
+        headers
+            .get_all(header::UPGRADE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case(want)))
+    };
+    if !has_upgrade {
+        return None;
+    }
+    if has("hostside-stream") {
+        Some("hostside-stream")
+    } else if has("sb-stream") {
+        Some("sb-stream")
+    } else {
+        None
+    }
 }
 
 fn parse_stream_target(q: &Query) -> Result<proto::Connect, BrokerError> {
@@ -1438,7 +1451,9 @@ fn parse_stream_target(q: &Query) -> Result<proto::Connect, BrokerError> {
                     "unix socket path must be under /run/ or /work/",
                 ));
             }
-            if path == "/run/sb"
+            if path == "/run/hostside"
+                || path.starts_with("/run/hostside/")
+                || path == "/run/sb" // compat(HS-36): the old name of /run/hostside
                 || path.starts_with("/run/sb/")
                 || path == "/work/.sb"
                 || path.starts_with("/work/.sb/")
@@ -1471,11 +1486,11 @@ async fn stream(
     body: Body,
     on_upgrade: Option<OnUpgrade>,
 ) -> Result<Response, BrokerError> {
-    if !wants_sb_stream(headers) {
+    let Some(token) = wanted_stream_token(headers) else {
         return Err(BrokerError::bad(
-            "stream needs `Connection: upgrade` and `Upgrade: sb-stream`",
+            "stream needs `Connection: upgrade` and `Upgrade: hostside-stream` (`sb-stream` is accepted until the next release)",
         ));
-    }
+    };
     if headers.contains_key(header::TRANSFER_ENCODING) {
         return Err(BrokerError::bad("stream does not accept a request body"));
     }
@@ -1544,7 +1559,7 @@ async fn stream(
     resp.headers_mut()
         .insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
     resp.headers_mut()
-        .insert(header::UPGRADE, HeaderValue::from_static("sb-stream"));
+        .insert(header::UPGRADE, HeaderValue::from_static(token)); // the token the client sent
     resp.extensions_mut().insert(Streamed);
     Ok(resp)
 }
@@ -1642,7 +1657,7 @@ async fn relay_stream(
 
     /// The most of a client's bytes held for a guest that is not taking them, a stream: the
     /// frame being written and what is read ahead of it, sixteen frames (1 MiB) in all.
-    const AHEAD_MAX: usize = 16 * sb_proto::frame::DATA_MAX;
+    const AHEAD_MAX: usize = 16 * hostside_proto::frame::DATA_MAX;
 
     /// The client's `fin` toward the guest, taken within the stream's linger: the client has
     /// closed its side, and a guest that takes no frame would keep the stream otherwise.
@@ -1668,7 +1683,7 @@ async fn relay_stream(
         let kill_down = kill_down.clone();
         let want_rst = want_rst.clone();
         async move {
-            let mut buf = vec![0u8; sb_proto::frame::DATA_MAX];
+            let mut buf = vec![0u8; hostside_proto::frame::DATA_MAX];
             // The client's bytes read ahead of a frame the guest has not taken yet (below), and
             // their count, the frame being written included.
             let mut ahead: std::collections::VecDeque<Vec<u8>> = std::collections::VecDeque::new();
@@ -1762,7 +1777,7 @@ async fn relay_stream(
                     let write = agent::write_frame(&mut agent_w, ty::TUNNEL_DATA, &chunk);
                     tokio::pin!(write);
                     loop {
-                        let room = ahead_bytes + sb_proto::frame::DATA_MAX <= AHEAD_MAX;
+                        let room = ahead_bytes + hostside_proto::frame::DATA_MAX <= AHEAD_MAX;
                         if owed.is_none() && (closed || !room) {
                             owed = Some(Box::pin(tokio::time::sleep(linger)));
                         }
@@ -2711,7 +2726,7 @@ fn raw_stream(
                     if f.sent + payload.len() as u64 > cap {
                         drop(f);
                         let l = [("agent", agent.as_ref()), ("op", "files_get")];
-                        app.metrics.inc("sandbox_broker_stream_truncated_total", &l);
+                        app.metrics.inc("hostside_stream_truncated_total", &l);
                         warn!(sandbox = %sandbox, cap, "file read aborted at the byte cap");
                         return Some((Err(std::io::Error::other("byte cap reached")), next));
                     }
@@ -2853,7 +2868,7 @@ impl Lines {
     async fn capped(&mut self) {
         let (app, sb) = (self.app.clone(), self.sandbox.clone());
         let l = [("agent", &*self.agent_name), ("op", self.fin.op)];
-        app.metrics.inc("sandbox_broker_stream_truncated_total", &l);
+        app.metrics.inc("hostside_stream_truncated_total", &l);
         warn!(sandbox = %sb, cap = self.cap, "output cut at the byte cap; killing the command");
         self.kill_now("SIGTERM").await;
         let msg = format!("output cut at {} bytes; the command was killed", self.cap);
@@ -2900,7 +2915,7 @@ impl Lines {
         }
         if capped {
             let l = [("agent", &*self.agent_name), ("op", self.fin.op)];
-            self.app.metrics.inc("sandbox_broker_stream_truncated_total", &l);
+            self.app.metrics.inc("hostside_stream_truncated_total", &l);
             let msg = "the command's log reached its cap; the command was killed";
             return self.last(json!({"error": {"code": "broker_stream_cap", "message": msg}}));
         }

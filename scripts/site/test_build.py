@@ -279,8 +279,8 @@ class LinkRewritingTest(unittest.TestCase):
             "https://github.com/storkme/hostside/blob/main/docs/no-such-page.html",
         )
         self.assertEqual(
-            rw_cap("../deploy/sb-cap.toml"),
-            "https://github.com/storkme/hostside/blob/main/deploy/sb-cap.toml",
+            rw_cap("../deploy/hostside-gateway.toml"),
+            "https://github.com/storkme/hostside/blob/main/deploy/hostside-gateway.toml",
         )
 
 
@@ -308,15 +308,15 @@ class HighlightTest(unittest.TestCase):
 
     def test_highlight_sh_bash_console(self) -> None:
         src = (
-            '$ export SB_HOLD_DIR="$HOME/stack" # dir\n'
-            'SB_HOLD=1 scripts/kvm_proof.sh && echo \'ok\'\n'
+            '$ export HOSTSIDE_HOLD_DIR="$HOME/stack" # dir\n'
+            'HOSTSIDE_HOLD=1 scripts/kvm_proof.sh && echo \'ok\'\n'
         )
         for alias in ("sh", "bash", "console"):
             out = self._assert_roundtrip(src, alias)
             self.assertIn('<span class="hl-keyword">export</span>', out)
-            self.assertIn('<span class="hl-var">SB_HOLD_DIR</span>', out)
+            self.assertIn('<span class="hl-var">HOSTSIDE_HOLD_DIR</span>', out)
             self.assertIn('<span class="hl-var">$HOME</span>', out)
-            self.assertIn('<span class="hl-var">SB_HOLD</span>', out)
+            self.assertIn('<span class="hl-var">HOSTSIDE_HOLD</span>', out)
             self.assertIn('<span class="hl-number">1</span>', out)
             self.assertIn('<span class="hl-punct">&amp;&amp;</span>', out)
             self.assertIn("<span class=\"hl-string\">'ok'</span>", out)
@@ -390,13 +390,13 @@ class HighlightTest(unittest.TestCase):
         md = (
             "Inline `{\"a\": 1}` and `export FOO=1` stay plain.\n\n"
             "```text\n"
-            "d /run/sb-cap 0755 sb-cap sb-cap -\n"
+            "d /run/hostside-gateway 0755 hostside-gateway hostside-gateway -\n"
             "```\n"
         )
         out, _, _ = build.convert_markdown(md)
         self.assertIn('<code>{"a": 1}</code>', out)
         self.assertIn("<code>export FOO=1</code>", out)
-        self.assertIn('<code class="language-text">d /run/sb-cap 0755 sb-cap sb-cap -\n</code>', out)
+        self.assertIn('<code class="language-text">d /run/hostside-gateway 0755 hostside-gateway hostside-gateway -\n</code>', out)
         self.assertNotIn("<span", out)
 
     def test_no_language_inference(self) -> None:
@@ -414,7 +414,7 @@ class HighlightTest(unittest.TestCase):
         self.assertEqual(build.infer_language('ANTHROPIC_API_KEY=dummy\n'), "sh")
         self.assertEqual(build.infer_language('#!/bin/bash\nmy_custom_tool\n'), "sh")
         # Conservative plain fallbacks
-        self.assertEqual(build.infer_language("d /run/sb-cap 0755 root root -"), "")
+        self.assertEqual(build.infer_language("d /run/hostside-gateway 0755 root root -"), "")
         self.assertEqual(build.infer_language("frame = u32_be length | u8 type"), "")
         self.assertEqual(build.infer_language("console=ttyS0 reboot=k panic=1"), "")
         self.assertEqual(build.infer_language("plain <block>"), "")

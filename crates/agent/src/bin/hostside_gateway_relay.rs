@@ -1,16 +1,16 @@
-//! sb-cap-relay: a loopback TCP port in front of the guest's capability socket.
+//! hostside-gateway-relay: a loopback TCP port in front of the guest's capability socket.
 //!
 //! A program that wants an HTTP base URL on TCP (a coding-agent CLI's
-//! `ANTHROPIC_BASE_URL`, say) cannot dial `$SB_CAP_SOCK`, the Unix socket the
+//! `ANTHROPIC_BASE_URL`, say) cannot dial `$HOSTSIDE_CAP_SOCK`, the Unix socket the
 //! capability gateway is reached by. This listens on `127.0.0.1:<port>` and
 //! relays each accepted connection, byte for byte and in both directions, to
 //! that socket. It reads no HTTP, adds nothing, removes nothing and keeps nothing:
 //! `http://127.0.0.1:<port>/call/<capability>/<path>` is exactly
-//! `curl --unix-socket "$SB_CAP_SOCK" http://localhost/call/<capability>/<path>`.
+//! `curl --unix-socket "$HOSTSIDE_CAP_SOCK" http://localhost/call/<capability>/<path>`.
 //! Whatever a call may do is the gateway's menu and the sandbox's grants
 //! (docs/cap.md); this holds no credential and decides nothing.
 //!
-//!     sb-cap-relay --port 8787 [--sock PATH] [--max-conns N] [--idle-secs N]
+//!     hostside-gateway-relay --port 8787 [--sock PATH] [--max-conns N] [--idle-secs N]
 //!
 //! * **Loopback only.** The address is `127.0.0.1` and there is no option to
 //!   change it: nothing outside the guest can reach it, and the guest has no
@@ -40,7 +40,7 @@
 //!   what is relayed.
 //!
 //! Run it as any command that outlives the call that started it, for example
-//! `setsid sb-cap-relay --port 8787 >/work/relay.log 2>&1 </dev/null &`, or as a
+//! `setsid hostside-gateway-relay --port 8787 >/work/relay.log 2>&1 </dev/null &`, or as a
 //! detached command of the broker's API.
 
 use std::collections::HashMap;
@@ -53,8 +53,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Where the guest's agent puts the capability socket (`SB_CAP_SOCK` names it).
-const DEFAULT_SOCK: &str = "/run/sb/cap.sock";
+/// Where the guest's agent puts the capability socket (`HOSTSIDE_CAP_SOCK` names it).
+const DEFAULT_SOCK: &str = "/run/hostside/cap.sock";
 /// The agent's own limit on connections to that socket (`crates/agent/src/cap.rs`).
 const MAX_CONNS_LIMIT: usize = 64;
 const DEFAULT_MAX_CONNS: usize = 32;
@@ -85,9 +85,9 @@ struct Args {
     config: Config,
 }
 
-const USAGE: &str = "usage: sb-cap-relay --port PORT [--sock PATH] [--max-conns N] [--idle-secs N]\n\
+const USAGE: &str = "usage: hostside-gateway-relay --port PORT [--sock PATH] [--max-conns N] [--idle-secs N]\n\
   listens on 127.0.0.1:PORT (loopback only; 0 picks a port and says which) and relays each\n\
-  connection byte for byte to the capability socket: --sock, else $SB_CAP_SOCK, else /run/sb/cap.sock\n\
+  connection byte for byte to the capability socket: --sock, else $HOSTSIDE_CAP_SOCK, else /run/hostside/cap.sock\n\
   --max-conns N   connections at once, 1 to 64 (default 32)\n\
   --idle-secs N   close a connection that moved no byte for N seconds, 1 to 3600 (default 330)";
 
@@ -149,27 +149,28 @@ fn main() -> ExitCode {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
-    let args = match parse_args(&argv, std::env::var("SB_CAP_SOCK").ok()) {
+    let args = match parse_args(&argv, // compat(HS-36): `SB_CAP_SOCK` is the old name, read second and silently.
+        std::env::var("HOSTSIDE_CAP_SOCK").ok().filter(|s| !s.is_empty()).or_else(|| std::env::var("SB_CAP_SOCK").ok())) {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("sb-cap-relay: {e}\n{USAGE}");
+            eprintln!("hostside-gateway-relay: {e}\n{USAGE}");
             return ExitCode::from(2);
         }
     };
     let listener = match bind_loopback(args.port) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("sb-cap-relay: cannot listen on 127.0.0.1:{}: {e}", args.port);
+            eprintln!("hostside-gateway-relay: cannot listen on 127.0.0.1:{}: {e}", args.port);
             return ExitCode::from(1);
         }
     };
     let bound = listener.local_addr().map(|a| a.port()).unwrap_or(args.port);
     install_signals();
-    println!("sb-cap-relay: listening on 127.0.0.1:{bound}, relaying to {}", args.config.sock.display());
+    println!("hostside-gateway-relay: listening on 127.0.0.1:{bound}, relaying to {}", args.config.sock.display());
     let _ = io::stdout().flush();
     let stop = Arc::new(AtomicBool::new(false));
     serve(listener, args.config, stop, Some(&STOP_SIGNAL));
-    eprintln!("sb-cap-relay: stopped");
+    eprintln!("hostside-gateway-relay: stopped");
     ExitCode::SUCCESS
 }
 
@@ -180,7 +181,7 @@ type Live = Arc<Mutex<HashMap<u64, (TcpStream, UnixStream)>>>;
 /// and waits at most `STOP_WAIT` for the workers to be gone.
 fn serve(listener: TcpListener, config: Config, stop: Arc<AtomicBool>, signal: Option<&'static AtomicBool>) {
     if listener.set_nonblocking(true).is_err() {
-        eprintln!("sb-cap-relay: cannot poll the listener");
+        eprintln!("hostside-gateway-relay: cannot poll the listener");
         return;
     }
     let live = Arc::new(AtomicUsize::new(0));
@@ -195,7 +196,7 @@ fn serve(listener: TcpListener, config: Config, stop: Arc<AtomicBool>, signal: O
                 count += 1;
                 if live.fetch_add(1, Ordering::SeqCst) >= config.max_conns {
                     live.fetch_sub(1, Ordering::SeqCst);
-                    eprintln!("sb-cap-relay: connection {count} closed at the limit of {}", config.max_conns);
+                    eprintln!("hostside-gateway-relay: connection {count} closed at the limit of {}", config.max_conns);
                     continue;
                 }
                 let (held, stop, config, registry) = (Arc::clone(&live), Arc::clone(&stop), config.clone(), Arc::clone(&registry));
@@ -228,7 +229,7 @@ fn handle(client: TcpStream, n: u64, config: &Config, stop: &Arc<AtomicBool>, si
     let up = match UnixStream::connect(&config.sock) {
         Ok(u) => u,
         Err(e) => {
-            eprintln!("sb-cap-relay: connection {n}: cannot reach {}: {}", config.sock.display(), e.kind());
+            eprintln!("hostside-gateway-relay: connection {n}: cannot reach {}: {}", config.sock.display(), e.kind());
             return;
         }
     };
@@ -250,7 +251,7 @@ fn handle(client: TcpStream, n: u64, config: &Config, stop: &Arc<AtomicBool>, si
     // A stop that came between the accept and the registration is seen here.
     if !ctl.stopped() {
         if let End::Idle = relay(client, up, &ctl) {
-            eprintln!("sb-cap-relay: connection {n} closed after {} s without a byte", config.idle.as_secs());
+            eprintln!("hostside-gateway-relay: connection {n} closed after {} s without a byte", config.idle.as_secs());
         }
     }
     registry.lock().unwrap().remove(&n);
@@ -423,7 +424,7 @@ mod tests {
 
     fn temp_sock(name: &str) -> PathBuf {
         static N: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!("sb-cap-relay-{name}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+        let dir = std::env::temp_dir().join(format!("hostside-gateway-relay-{name}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir.join("cap.sock")

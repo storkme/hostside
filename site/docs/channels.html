@@ -105,10 +105,10 @@
 
 <span class="hl-section">[agents.mybot]</span>
 <span class="hl-key">cap_group</span> <span class="hl-punct">=</span> <span class="hl-string">"bots"</span>
-<span class="hl-key">listen</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"unix"</span><span class="hl-punct">,</span> <span class="hl-key">path</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/sandbox-broker/mybot/api.sock"</span><span class="hl-punct">,</span> <span class="hl-key">uid</span> <span class="hl-punct">=</span> <span class="hl-string">"mybot"</span> <span class="hl-punct">}</span>
+<span class="hl-key">listen</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"unix"</span><span class="hl-punct">,</span> <span class="hl-key">path</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/hostside/mybot/api.sock"</span><span class="hl-punct">,</span> <span class="hl-key">uid</span> <span class="hl-punct">=</span> <span class="hl-string">"mybot"</span> <span class="hl-punct">}</span>
 </code></pre>
 <pre tabindex="0"><code class="language-sh"><span class="hl-comment"># your tooling</span>
-<span class="hl-var">SOCK</span><span class="hl-punct">=</span>/run/sandbox-broker/mybot/api.sock
+<span class="hl-var">SOCK</span><span class="hl-punct">=</span>/run/hostside/mybot/api.sock
 b<span class="hl-punct">(</span><span class="hl-punct">)</span> <span class="hl-punct">{</span> curl -s --unix-socket <span class="hl-string">"</span><span class="hl-var">$SOCK</span><span class="hl-string">"</span> <span class="hl-string">"</span><span class="hl-var">$@</span><span class="hl-string">"</span><span class="hl-punct">;</span> <span class="hl-punct">}</span>
 b http://broker/v1/status
 </code></pre>
@@ -135,7 +135,7 @@ b <span class="hl-string">'http://broker/v1/sandboxes/sw-mybot-1/commands/c-2/lo
 <p>If the agent starts a server in its sandbox, such as a dev server, a language server or an MCP server, your tooling can open a byte stream straight to its port or its Unix socket. Nothing is exposed on any network to do it.</p>
 <pre tabindex="0"><code class="language-http"><span class="hl-keyword">POST</span> /v1/sandboxes/sw-mybot-1/stream?port=3000 <span class="hl-keyword">HTTP/1.1</span>
 <span class="hl-key">Connection</span><span class="hl-punct">:</span> Upgrade
-<span class="hl-key">Upgrade</span><span class="hl-punct">:</span> sb-stream
+<span class="hl-key">Upgrade</span><span class="hl-punct">:</span> hostside-stream
 
 <span class="hl-keyword">HTTP/1.1</span> <span class="hl-number">101</span> Switching Protocols
 … raw bytes, both ways …
@@ -179,8 +179,8 @@ b -X PUT http://broker/v1/sandboxes/sw-mybot-1/profile <span class="hl-punct">\<
 <p><strong>A list reduces the risk; it does not close it.</strong> Anything that can reach an allowed host can send data to it. Package registries and code hosts are poor places to send stolen data, but not impossible ones. That is why secrets go through capabilities, and why the pattern ends in <code>deny-all</code>.</p>
 </blockquote>
 <h2 id="3-capabilities">3 · Capabilities</h2>
-<p>A sandbox with grants has a second socket, <code>$SB_CAP_SOCK</code>. Through it the code in the sandbox asks the host to do a named thing: clone a private repository, push a branch under a prefix, call one route of an API, or call a tool you wrote. The host checks the request, applies its limits, and carries it out with a credential the sandbox never sees.</p>
-<pre tabindex="0"><code class="language-sh">curl --unix-socket <span class="hl-string">"</span><span class="hl-var">$SB_CAP_SOCK</span><span class="hl-string">"</span> http://cap/_grants
+<p>A sandbox with grants has a second socket, <code>$HOSTSIDE_CAP_SOCK</code>. Through it the code in the sandbox asks the host to do a named thing: clone a private repository, push a branch under a prefix, call one route of an API, or call a tool you wrote. The host checks the request, applies its limits, and carries it out with a credential the sandbox never sees.</p>
+<pre tabindex="0"><code class="language-sh">curl --unix-socket <span class="hl-string">"</span><span class="hl-var">$HOSTSIDE_CAP_SOCK</span><span class="hl-string">"</span> http://cap/_grants
 git clone cap::github/acme/web
 git push origin HEAD:bot/fix-123
 </code></pre>

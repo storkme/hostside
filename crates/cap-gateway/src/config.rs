@@ -146,7 +146,7 @@ pub enum Upstream {
         #[serde(default = "sixty")]
         timeout_secs: u64,
         /// Off: `https` only, and every address the name resolves to must
-        /// pass the address rule (`sb-addr`: global unicast, and none of
+        /// pass the address rule (`hostside-addr`: global unicast, and none of
         /// this host's own). On: none of that. For a service on this host
         /// or its own network, and for tests.
         #[serde(default)]
@@ -1522,10 +1522,10 @@ mod tests {
     use serde_json::json;
 
     const BASE: &str = r#"
-db_path = "/var/lib/sb-cap/audit.db"
+db_path = "/var/lib/hostside-gateway/audit.db"
 [listen]
-front_sock = "/run/sb-cap/front.sock"
-register_sock = "/run/sb-cap/register.sock"
+front_sock = "/run/hostside-gateway/front.sock"
+register_sock = "/run/hostside-gateway/register.sock"
 [upstreams.notes]
 kind = "unix"
 socket = "/run/notes/cap.sock"
@@ -1587,9 +1587,9 @@ ceiling = { per_day = 100, per_minute = 10, concurrent = 2, body_max_bytes = 102
             (cap("methods = [\"GET\"]\nallow_prefixes = [\"/a\"]\nceiling = { per_day = 1, concurrent = 1, body_max_bytes = 1, response_max_bytes = 0 }"), "response_max_bytes"),
             (cap("methods = [\"GET\"]\nallow_prefixes = [\"/a\"]\nceiling = { per_day = 1, per_minute = 0, concurrent = 1, body_max_bytes = 1, response_max_bytes = 1 }"), "per_minute"),
             ("[capabilities.\"Bad\"]\nkind = \"backend\"\nupstream = \"notes\"\nmethods = [\"GET\"]\nallow_prefixes = [\"/\"]\nceiling = { per_day = 1, concurrent = 1, body_max_bytes = 1, response_max_bytes = 1 }".to_string(), "a name is"),
-            ("[upstreams.again]\nkind = \"unix\"\nsocket = \"/run/sb-cap/front.sock\"".to_string(), "own listeners"),
+            ("[upstreams.again]\nkind = \"unix\"\nsocket = \"/run/hostside-gateway/front.sock\"".to_string(), "own listeners"),
             ("[upstreams.slow]\nkind = \"unix\"\nsocket = \"/x\"\ntimeout_secs = 0".to_string(), "timeout_secs"),
-            ("[agents.a]\nlisten = { path = \"/run/sb-cap/front.sock\", uid = 1000 }".to_string(), "another listener"),
+            ("[agents.a]\nlisten = { path = \"/run/hostside-gateway/front.sock\", uid = 1000 }".to_string(), "another listener"),
             ("[agents.a]\nlisten = { path = \"/run/a.sock\", uid = 0 }".to_string(), "not root"),
             ("[agents.a]\nlisten = { path = \"/run/a.sock\", uid = 1000 }\n[agents.b]\nlisten = { path = \"/run/b.sock\", uid = 1000 }".to_string(), "has it"),
             ("[agents.a]\nlisten = { path = \"/run/a.sock\", uid = 1000 }\n[agents.a.grants.\"notes.write\"]".to_string(), "not on the menu"),
@@ -1678,7 +1678,7 @@ ceiling = { per_day = 100, per_minute = 10, concurrent = 2, body_max_bytes = 102
 kind = "github_app"
 app_id = 1
 installations = { "example-org" = 7 }
-private_key_file = "/etc/sb-cap/keys/app.pem"
+private_key_file = "/etc/hostside-gateway/keys/app.pem"
 [capabilities."git.push"]
 kind = "git_push"
 upstream = "gh"
@@ -1723,7 +1723,7 @@ ceiling = { per_day = 10, concurrent = 1, body_max_bytes = 65536, response_max_b
     fn an_upstream_on_a_network_is_https_and_a_name_unless_it_says_private() {
         let http = |base: &str, extra: &str| problems(&format!("[upstreams.api]\nkind = \"http\"\nbase = {base:?}\n{extra}"));
         assert_eq!(http("https://api.example.org", ""), "");
-        assert_eq!(http("https://api.example.org/v1", "auth = { kind = \"bearer_file\", file = \"/etc/sb-cap/keys/t\" }"), "");
+        assert_eq!(http("https://api.example.org/v1", "auth = { kind = \"bearer_file\", file = \"/etc/hostside-gateway/keys/t\" }"), "");
         assert!(http("http://api.example.org", "").contains("unless allow_private"));
         assert!(http("https://192.0.2.1", "").contains("unless allow_private"));
         assert_eq!(http("http://127.0.0.1:8080", "allow_private = true"), "");
@@ -2214,7 +2214,7 @@ path_template = "/items"
         }
         // From config text: an old http_route's ceiling, whole under the old rule, and a grant
         // above the kind's 5 a minute: it holds, as it did.
-        let caller = "[host_callers.a]\nlisten = { path = \"/run/sb-cap/a.sock\", uid = 1000 }\n[host_callers.a.grants.\"api.read\"]\nlimits = { per_minute = 30 }\n";
+        let caller = "[host_callers.a]\nlisten = { path = \"/run/hostside-gateway/a.sock\", uid = 1000 }\n[host_callers.a.grants.\"api.read\"]\nlimits = { per_minute = 30 }\n";
         let old_ceiling = "ceiling = { per_day = 500, concurrent = 4, body_max_bytes = 1, response_max_bytes = 65536 }\n";
         let menu = |ceiling: &str| format!("{}{}", BARE.replacen("path_template = \"/items\"\n", &format!("path_template = \"/items\"\n{ceiling}"), 1), caller);
         let errs = |text: &str| Config::parse(&format!("{BASE}\n{text}")).err().map(|v| v.join("; ")).unwrap_or_default();
@@ -2328,7 +2328,7 @@ path_template = "/items"
 
     #[test]
     fn host_callers_is_the_name_and_agents_is_still_read() {
-        const CALLER: &str = "listen = { path = \"/run/sb-cap/a.sock\", uid = 1000 }\n[{}.grants.\"notes.read\"]\nlimits = { per_day = 100 }\n";
+        const CALLER: &str = "listen = { path = \"/run/hostside-gateway/a.sock\", uid = 1000 }\n[{}.grants.\"notes.read\"]\nlimits = { per_day = 100 }\n";
         const WARN: &str = "`agents` is now `host_callers`; the old name is accepted for now";
         const BOTH: &str = "the config gives `agents` and `host_callers`: `agents` is now `host_callers`, so give `host_callers` alone";
         let new = Config::parse(&format!("{BASE}\n[host_callers.a]\n{}", CALLER.replacen("{}", "host_callers.a", 1))).unwrap();

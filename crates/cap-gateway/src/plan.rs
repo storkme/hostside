@@ -204,7 +204,7 @@ pub fn plan(net: &Net, upstreams: &BTreeMap<String, Upstream>, entry: &Capabilit
                     headers.append(name.clone(), v.clone());
                 }
             }
-            headers.insert(USER_AGENT, HeaderValue::from_static("sb-cap"));
+            headers.insert(USER_AGENT, HeaderValue::from_static("hostside-gateway"));
             // A body under rules is judged as JSON, so it leaves as JSON: the type
             // is the gateway's word and not the caller's, or a caller could have an
             // upstream read as a form what was judged as an object.
@@ -516,7 +516,7 @@ pub async fn pull_head(net: &Net, plan: &Plan, cancel: &mut watch::Receiver<bool
         };
         let credential = Credential::bearer(&token).ok_or(backend::UPSTREAM_ERROR)?;
         let mut headers = HeaderMap::new();
-        headers.insert(USER_AGENT, HeaderValue::from_static("sb-cap"));
+        headers.insert(USER_AGENT, HeaderValue::from_static("hostside-gateway"));
         headers.insert(ACCEPT, HeaderValue::from_static("application/vnd.github+json"));
         headers.insert(credential.name, credential.value);
         let io = connect(target, net, cancel).await?;
@@ -605,7 +605,7 @@ pub async fn send(net: &Net, plan: &Plan, method: &Method, payload: Payload, can
     match &plan.dest {
         Dest::Unix { socket, timeout } => {
             let io = backend::connect_unix(socket, cancel).await?;
-            backend::exchange(io, *timeout, outgoing(plan.headers.clone(), "sb-cap".into())?, cancel).await
+            backend::exchange(io, *timeout, outgoing(plan.headers.clone(), "hostside-gateway".into())?, cancel).await
         }
         Dest::Http(up) => {
             let mut headers = plan.headers.clone();
@@ -670,10 +670,10 @@ mod tests {
     use serde_json::json;
 
     const MENU: &str = r#"
-db_path = "/var/lib/sb-cap/audit.db"
+db_path = "/var/lib/hostside-gateway/audit.db"
 [listen]
-front_sock = "/run/sb-cap/front.sock"
-register_sock = "/run/sb-cap/register.sock"
+front_sock = "/run/hostside-gateway/front.sock"
+register_sock = "/run/hostside-gateway/register.sock"
 [upstreams.api]
 kind = "http"
 base = "http://127.0.0.1:9"
@@ -682,7 +682,7 @@ allow_private = true
 kind = "github_app"
 app_id = 1
 installations = { "example-org" = 7 }
-private_key_file = "/etc/sb-cap/keys/app.pem"
+private_key_file = "/etc/hostside-gateway/keys/app.pem"
 [capabilities."api.items"]
 kind = "http_route"
 upstream = "api"
@@ -795,10 +795,10 @@ ceiling = { per_day = 1, concurrent = 1, body_max_bytes = 1, response_max_bytes 
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     const HUB: &str = r#"
-db_path = "/var/lib/sb-cap/audit.db"
+db_path = "/var/lib/hostside-gateway/audit.db"
 [listen]
-front_sock = "/run/sb-cap/front.sock"
-register_sock = "/run/sb-cap/register.sock"
+front_sock = "/run/hostside-gateway/front.sock"
+register_sock = "/run/hostside-gateway/register.sock"
 [upstreams.hub]
 kind = "github_app"
 app_id = 1

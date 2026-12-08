@@ -1,20 +1,20 @@
-# An example /etc/sb-cap/config.toml: the capability gateway's menu (docs/cap.md).
-# Check it with: sb-cap --check-config /etc/sb-cap/config.toml
+# An example /etc/hostside-gateway/config.toml: the capability gateway's menu (docs/cap.md).
+# Check it with: hostside-gateway --check-config /etc/hostside-gateway/config.toml
 # What must agree with the other files in deploy/: docs/config-map.md.
 #
 # This file, conf_dir and every fragment in it must be root's or the gateway's own user's, and
 # writable by their owner alone: whoever writes the menu decides what every guest may ask.
 
-db_path = "/var/lib/sb-cap/audit.db"
+db_path = "/var/lib/hostside-gateway/audit.db"
 metrics_listen = "127.0.0.1:9474"        # loopback only; leave out for none
 
 # More [upstreams.*] and [capabilities.*] tables, one file per tool: how a tool that is not this
 # repository's ships its own menu entry. A fragment may add and never replace.
-conf_dir = "/etc/sb-cap/conf.d"
+conf_dir = "/etc/hostside-gateway/conf.d"
 
 [listen]
-front_sock = "/run/sb-cap/front.sock"
-register_sock = "/run/sb-cap/register.sock"
+front_sock = "/run/hostside-gateway/front.sock"
+register_sock = "/run/hostside-gateway/register.sock"
 runner_uid = "root"                      # the one uid that may register slots
 
 [audit]
@@ -64,7 +64,7 @@ ceiling = { per_day = 200, per_minute = 10, concurrent = 2, body_max_bytes = 655
 #kind = "github_app"
 #app_id = 123456
 #installations = { "example-org" = 98765432 }     # every owner the gateway acts for, lowercase; no default
-#private_key_file = "/etc/sb-cap/keys/github-app.pem"   # the gateway's user's alone: 0400
+#private_key_file = "/etc/hostside-gateway/keys/github-app.pem"   # the gateway's user's alone: 0400
 
 #[capabilities."git.fetch"]
 #kind = "git_fetch"
@@ -233,7 +233,7 @@ ceiling = { per_day = 200, per_minute = 10, concurrent = 2, body_max_bytes = 655
 #[upstreams.example-api]
 #kind = "http"
 #base = "https://api.example.org/v1"
-#auth = { kind = "bearer_file", file = "/etc/sb-cap/keys/example.token" }
+#auth = { kind = "bearer_file", file = "/etc/hostside-gateway/keys/example.token" }
 #[capabilities."example.search"]
 #kind = "http_route"
 #upstream = "example-api"
@@ -262,7 +262,7 @@ ceiling = { per_day = 200, per_minute = 10, concurrent = 2, body_max_bytes = 655
 #[upstreams.model]
 #kind = "http"
 #base = "https://api.anthropic.com"
-#auth = { kind = "header_file", header = "x-api-key", file = "/etc/sb-cap/keys/anthropic.key" }
+#auth = { kind = "header_file", header = "x-api-key", file = "/etc/hostside-gateway/keys/anthropic.key" }
 #timeout_secs = 120
 
 # The one operation a CLI needs. allow_headers is the whole list of what rides along from the
@@ -279,7 +279,7 @@ ceiling = { per_day = 200, per_minute = 10, concurrent = 2, body_max_bytes = 655
 #[capabilities."model.messages"]
 #kind = "http_route"
 #upstream = "model"
-#description = "A model call: POST /call/model.messages/v1/messages. Point a CLI's base URL at http://127.0.0.1:<port>/call/model.messages through sb-cap-relay."
+#description = "A model call: POST /call/model.messages/v1/messages. Point a CLI's base URL at http://127.0.0.1:<port>/call/model.messages through hostside-gateway-relay."
 #methods = ["POST"]
 #path_template = "/v1/messages"
 #allow_headers = ["content-type", "accept", "anthropic-version", "anthropic-beta"]
@@ -317,7 +317,7 @@ ceiling = { per_day = 200, per_minute = 10, concurrent = 2, body_max_bytes = 655
 # --- Callers on the host that call the gateway themselves: a socket each, the peer's uid checked. ---
 
 #[host_callers.agent-b]
-#listen = { path = "/run/sb-cap/agents/agent-b/api.sock", uid = "agent-b" }
+#listen = { path = "/run/hostside-gateway/agents/agent-b/api.sock", uid = "agent-b" }
 #[host_callers.agent-b.grants."notes.read"]
 #scope = { workspace = "shared" }        # handed to the tool as it is, in Capability-Scope
 #limits = { per_day = 100 }

@@ -5,7 +5,7 @@
 #
 #     git config core.hooksPath hooks
 #
-# The optional private word list is read from the file named by SB_SCRUB_NAMES,
-# else ~/.config/sandbox-broker/scrub-names.txt; without it the names check
+# The optional private word list is read from the file named by HOSTSIDE_SCRUB_NAMES,
+# else ~/.config/hostside/scrub-names.txt (or, until the next release, ~/.config/sandbox-broker/scrub-names.txt); without it the names check
 # does not run and the run says so.
 exec scripts/scrub.sh --staged

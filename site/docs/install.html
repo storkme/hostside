@@ -130,7 +130,7 @@ that built them.</p>
 <p><strong>Get the code, and build:</strong></p>
 <pre tabindex="0"><code class="language-sh">git clone https://github.com/storkme/hostside.git
 cd hostside
-image/fetch-kernel.sh            <span class="hl-comment"># the kernel and Firecracker into ~/.cache/sandbox-broker/ ($XDG_CACHE_HOME/sandbox-broker/ when set)</span>
+image/fetch-kernel.sh            <span class="hl-comment"># the kernel and Firecracker into ~/.cache/hostside/ ($XDG_CACHE_HOME/hostside/ when set)</span>
 image/build.sh                   <span class="hl-comment"># image/out/sandbox-base.ext4 (builds the guest's agent too; needs git)</span>
 cargo build --release --locked   <span class="hl-comment"># the whole workspace, never with -p</span>
 </code></pre>
@@ -139,12 +139,12 @@ changes nothing): no config is written, nothing is enabled or started.</p>
 <p><strong>Write the configs</strong> (<a href="quickstart.html">quickstart.md</a>, the small files in
 <a href="https://github.com/storkme/hostside/blob/main/examples/">examples/</a>; <code>deploy/</code> has fuller ones), with the owners and
 modes the checks insist on:</p>
-<pre tabindex="0"><code class="language-text">/etc/sandbox-broker/config.toml   root:sandbox-broker 0640   the broker's
-/etc/sandbox-broker/runner.toml   root:root           0644   the runner's
-/etc/sb-cap/config.toml           root:sb-cap         0640   the gateway's, with it only
-/etc/sb-cap/keys/*                sb-cap:sb-cap       0400   its credentials, made by hand
+<pre tabindex="0"><code class="language-text">/etc/hostside/config.toml   root:hostside 0640   the broker's
+/etc/hostside/runner.toml   root:root           0644   the runner's
+/etc/hostside-gateway/config.toml           root:hostside-gateway         0640   the gateway's, with it only
+/etc/hostside-gateway/keys/*                hostside-gateway:hostside-gateway       0400   its credentials, made by hand
 </code></pre>
-<p>With capabilities, <code>cap_service_uid</code> in runner.toml is <code>id -u sb-cap</code>: the
+<p>With capabilities, <code>cap_service_uid</code> in runner.toml is <code>id -u hostside-gateway</code>: the
 user is given its uid at the first install, by <code>systemd-sysusers</code>. The
 runner's check also judges the jail's files, the kernel and the image, at
 the modes the script gives them; a bundle (<code>bundles</code> in runner.toml) is
@@ -152,8 +152,8 @@ yours, exactly 0444 (docs/runner.md, <em>Config</em>).</p>
 <p><strong>A warning on a small disk.</strong> <code>deploy/runner.toml</code> sizes the guest disks
 as a whole for a state directory on a filesystem of its own, 110 GiB or
 larger: <code>limits.disks_max_bytes</code> (100 GiB) and <code>limits.state_reserve_bytes</code>
-(10 GiB). Where <code>/var/lib/sb-runner</code> sits on a smaller one, as on a 40 GB
-system disk, <code>sb-runner</code>'s check (the first of <code>--check</code>'s three) ends with
+(10 GiB). Where <code>/var/lib/hostside-runner</code> sits on a smaller one, as on a 40 GB
+system disk, <code>hostside-runner</code>'s check (the first of <code>--check</code>'s three) ends with
 a <code>warning:</code>, and the runner's log says the same at every start:
 <code>limits.disks_max_bytes (107374182400) and limits.state_reserve_bytes (10737418240) are 118111600640 bytes together, more than the state filesystem holds (N bytes): guests writing the disks they were admitted with can fill it; lower disks_max_bytes or give the state directory a larger filesystem</code>. It is a warning, not a refusal: the runner starts. It
 means the two limits cannot do their whole work there, since the disks are
@@ -161,8 +161,8 @@ sparse and a guest may fill the one it was admitted with. The way out it
 names first is to lower <code>limits.disks_max_bytes</code> in runner.toml, to fit
 the filesystem; the detail is <a href="config-map.html">config-map.md</a>'s
 <code>disks_max_bytes</code> row.</p>
-<p><strong>The client users are yours</strong>: the script makes <code>sandbox-broker</code> and
-<code>sb-cap</code>, never a client. One per client that calls the broker, in this
+<p><strong>The client users are yours</strong>: the script makes <code>hostside</code> and
+<code>hostside-gateway</code>, never a client. One per client that calls the broker, in this
 form:</p>
 <pre tabindex="0"><code class="language-sh">sudo useradd --system --home-dir /var/lib/<span class="hl-punct">&lt;</span>client<span class="hl-punct">&gt;</span> --shell /usr/sbin/nologin <span class="hl-punct">&lt;</span>client<span class="hl-punct">&gt;</span>
 </code></pre>
@@ -172,34 +172,34 @@ member connects (<a href="config-map.html">config-map.md</a>). A client's group 
 carry its own name; its line names it. The broker's
 <code>--check-config</code> refuses a uid that is not a user, so the users come first.</p>
 <p><strong>Add your clients' socket directories</strong> to
-<code>/etc/tmpfiles.d/sandbox-broker-clients.conf</code>, which the script wrote once
+<code>/etc/tmpfiles.d/hostside-clients.conf</code>, which the script wrote once
 as a commented template it never replaces: one <code>d</code> line per client agent,
 with a group that client's uid is in.</p>
-<pre tabindex="0"><code class="language-text">d /run/sandbox-broker/&lt;agent&gt;   2750 sandbox-broker &lt;group&gt;  -
+<pre tabindex="0"><code class="language-text">d /run/hostside/&lt;agent&gt;   2750 hostside &lt;group&gt;  -
 </code></pre>
-<p><code>/etc/tmpfiles.d/sb-cap-callers.conf</code>, written once the same way, is for a
+<p><code>/etc/tmpfiles.d/hostside-gateway-callers.conf</code>, written once the same way, is for a
 host agent that calls the gateway itself (<code>[host_callers.&lt;name&gt;]</code> in its config).
 It takes two lines per agent: the parent directory, which nothing else
-makes (<code>deploy/sb-cap.tmpfiles.conf</code> makes <code>/run/sb-cap</code> alone), then the
+makes (<code>deploy/hostside-gateway.tmpfiles.conf</code> makes <code>/run/hostside-gateway</code> alone), then the
 agent's, in the template's form:</p>
-<pre tabindex="0"><code class="language-text">d /run/sb-cap/agents          0755 root   root      -
-d /run/sb-cap/agents/&lt;agent&gt;  2750 sb-cap &lt;group&gt;   -
+<pre tabindex="0"><code class="language-text">d /run/hostside-gateway/agents          0755 root   root      -
+d /run/hostside-gateway/agents/&lt;agent&gt;  2750 hostside-gateway &lt;group&gt;   -
 </code></pre>
 <p>A client whose jails must not see the broker's other sockets masks
-<code>/run/sandbox-broker</code> and binds back its own directory: a drop-in on the
+<code>/run/hostside</code> and binds back its own directory: a drop-in on the
 client's unit.</p>
 <p><strong>Check, then start</strong> the units you use:</p>
-<pre tabindex="0"><code class="language-sh">sudo systemd-tmpfiles --create /etc/tmpfiles.d/sandbox-broker-clients.conf   <span class="hl-comment"># once the lines are in</span>
-sudo systemd-tmpfiles --create /etc/tmpfiles.d/sb-cap-callers.conf           <span class="hl-comment"># the same, with host callers of the gateway</span>
+<pre tabindex="0"><code class="language-sh">sudo systemd-tmpfiles --create /etc/tmpfiles.d/hostside-clients.conf   <span class="hl-comment"># once the lines are in</span>
+sudo systemd-tmpfiles --create /etc/tmpfiles.d/hostside-gateway-callers.conf           <span class="hl-comment"># the same, with host callers of the gateway</span>
 sudo scripts/install.sh --check
-sudo systemctl enable --now sb-runner sandbox-broker     <span class="hl-comment"># with the gateway: sb-cap sb-runner sandbox-broker</span>
+sudo systemctl enable --now hostside-runner hostside     <span class="hl-comment"># with the gateway: hostside-gateway hostside-runner hostside</span>
 </code></pre>
 <p><code>--check</code> (never with <code>--root</code>: the binaries judge paths and users against
 the live <code>/</code>) runs each program's <code>--check-config</code> as its own user: the
-runner's as root, the gateway's as <code>sb-cap</code> (skipped while
-<code>/etc/sb-cap/config.toml</code> is absent), the broker's as <code>sandbox-broker</code>.
+runner's as root, the gateway's as <code>hostside-gateway</code> (skipped while
+<code>/etc/hostside-gateway/config.toml</code> is absent), the broker's as <code>hostside</code>.
 Each judges its own file, starts nothing and says one problem per line; a
-pass prints <code>sb-runner: … is valid</code>, <code>ok: N capabilities, N upstreams, N host agents</code> and <code>config OK: …: N agent(s), N runner(s)</code>. All three pass
+pass prints <code>hostside-runner: … is valid</code>, <code>ok: N capabilities, N upstreams, N host agents</code> and <code>config OK: …: N agent(s), N runner(s)</code>. All three pass
 before anything starts. A first call, as the client user, is
 <a href="quickstart.html">quickstart.md</a> §1's.</p>
 <h2 id="2-what-the-script-does">2. What the script does</h2>
@@ -210,22 +210,22 @@ replaced on every run, through a sibling temporary file and a rename (the
 record's write uses the same <code>install_upgrade</code> helper), so a running
 service keeps its old file until it is restarted. The two operator tmpfiles
 files,
-<code>sandbox-broker-clients.conf</code> and <code>sb-cap-callers.conf</code>, are written once,
+<code>hostside-clients.conf</code> and <code>hostside-gateway-callers.conf</code>, are written once,
 if absent, as commented templates, and never replaced. A directory is made
 if it is absent, with the owner and the mode below; one that exists keeps
 its own.</p>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th>path</th><th>owner:group</th><th>mode</th><th>from</th></tr></thead><tbody><tr><td><code>/etc/sysusers.d/sandbox-broker.conf</code></td><td>root:root</td><td>0644</td><td><code>deploy/sandbox-broker.sysusers.conf</code>, applied with <code>systemd-sysusers</code>: the users and groups <code>sandbox-broker</code> and <code>sb-cap</code>, uids allocated at the first run</td></tr><tr><td><code>/opt/sandbox-broker/</code>, <code>/opt/sb-runner/</code>, <code>/opt/sb-cap/</code></td><td>root:root</td><td>0755</td><td>directories</td></tr><tr><td><code>/opt/sandbox-broker/sandbox-broker</code></td><td>root:root</td><td>0755</td><td><code>target/release/sandbox-broker</code></td></tr><tr><td><code>/opt/sb-runner/sb-runner</code>, <code>/opt/sb-runner/sb-proxy</code>, <code>/opt/sb-runner/sb-cap-front</code></td><td>root:root</td><td>0755</td><td><code>target/release/</code></td></tr><tr><td><code>/opt/sb-runner/jailer</code>, <code>/opt/sb-runner/firecracker</code></td><td>root:root</td><td>0755</td><td>the cache's <code>jailer-v1.18.0-x86_64</code>, <code>firecracker-v1.18.0-x86_64</code></td></tr><tr><td><code>/opt/sb-cap/sb-cap</code></td><td>root:root</td><td>0755</td><td><code>target/release/sb-cap</code></td></tr><tr><td><code>/usr/local/bin/hostside</code></td><td>root:root</td><td>0755</td><td><code>target/release/hostside</code>; the client CLI, see <a href="cli.html">docs/cli.md</a></td></tr><tr><td><code>/usr/local/lib/hostside/</code></td><td>root:root</td><td>0755</td><td>directory holding the checksum record</td></tr><tr><td><code>/usr/local/lib/hostside/hostside.sha256</code></td><td>root:root</td><td>0644</td><td>the checksum record that marks what this script installed; written via sibling temp + rename; <code>--uninstall</code>/<code>--purge</code> leave a non-matching hostside alone</td></tr><tr><td><code>/var/lib/sb-runner/</code></td><td>root:root</td><td>0700</td><td>directory</td></tr><tr><td><code>/var/lib/sb-runner/images/</code></td><td>root:root</td><td>0755</td><td>directory</td></tr><tr><td><code>/var/lib/sb-runner/images/vmlinux-6.18.62</code>, <code>/var/lib/sb-runner/images/sandbox-base.ext4</code></td><td>root:root</td><td>0444</td><td>the cache's kernel, <code>image/out/</code>; copied sparse</td></tr><tr><td><code>/etc/systemd/system/sandbox-broker.service</code>, <code>sb-runner.service</code>, <code>sb-cap.service</code></td><td>root:root</td><td>0644</td><td><code>deploy/</code>, as they are</td></tr><tr><td><code>/etc/tmpfiles.d/sandbox-broker.conf</code></td><td>root:root</td><td>0644</td><td><code>deploy/sandbox-broker.tmpfiles.conf</code>: <code>/run/sandbox-broker</code> alone</td></tr><tr><td><code>/etc/tmpfiles.d/sb-cap.conf</code></td><td>root:root</td><td>0644</td><td><code>deploy/sb-cap.tmpfiles.conf</code>: <code>/run/sb-cap</code> alone</td></tr><tr><td><code>/run/sandbox-broker</code></td><td>root:root</td><td>0755</td><td><code>systemd-tmpfiles --create</code> on the two above</td></tr><tr><td><code>/run/sb-cap</code></td><td>sb-cap:sb-cap</td><td>0755</td><td>the same</td></tr><tr><td><code>/etc/sandbox-broker/</code></td><td>root:sandbox-broker</td><td>0750</td><td>directory, for config.toml and runner.toml</td></tr><tr><td><code>/etc/sb-cap/</code>, <code>/etc/sb-cap/conf.d/</code></td><td>root:sb-cap</td><td>0750</td><td>directories</td></tr><tr><td><code>/etc/sb-cap/keys/</code></td><td>sb-cap:sb-cap</td><td>0700</td><td>directory</td></tr><tr><td><code>/etc/tmpfiles.d/sandbox-broker-clients.conf</code></td><td>root:root</td><td>0644</td><td>written once, if absent, as a commented template; never replaced</td></tr><tr><td><code>/etc/tmpfiles.d/sb-cap-callers.conf</code></td><td>root:root</td><td>0644</td><td>the same, for host callers of the gateway</td></tr></tbody></table></div>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>path</th><th>owner:group</th><th>mode</th><th>from</th></tr></thead><tbody><tr><td><code>/etc/sysusers.d/hostside.conf</code></td><td>root:root</td><td>0644</td><td><code>deploy/hostside.sysusers.conf</code>, applied with <code>systemd-sysusers</code>: the users and groups <code>hostside</code> and <code>hostside-gateway</code>, uids allocated at the first run</td></tr><tr><td><code>/opt/hostside/</code>, <code>/opt/hostside-runner/</code>, <code>/opt/hostside-gateway/</code></td><td>root:root</td><td>0755</td><td>directories</td></tr><tr><td><code>/opt/hostside/hostsided</code></td><td>root:root</td><td>0755</td><td><code>target/release/hostside</code></td></tr><tr><td><code>/opt/hostside-runner/hostside-runner</code>, <code>/opt/hostside-runner/hostside-proxy</code>, <code>/opt/hostside-runner/hostside-gateway-front</code></td><td>root:root</td><td>0755</td><td><code>target/release/</code></td></tr><tr><td><code>/opt/hostside-runner/jailer</code>, <code>/opt/hostside-runner/firecracker</code></td><td>root:root</td><td>0755</td><td>the cache's <code>jailer-v1.18.0-x86_64</code>, <code>firecracker-v1.18.0-x86_64</code></td></tr><tr><td><code>/opt/hostside-gateway/hostside-gateway</code></td><td>root:root</td><td>0755</td><td><code>target/release/hostside-gateway</code></td></tr><tr><td><code>/usr/local/bin/hostside</code></td><td>root:root</td><td>0755</td><td><code>target/release/hostside</code>; the client CLI, see <a href="cli.html">docs/cli.md</a></td></tr><tr><td><code>/usr/local/lib/hostside/</code></td><td>root:root</td><td>0755</td><td>directory holding the checksum record</td></tr><tr><td><code>/usr/local/lib/hostside/hostside.sha256</code></td><td>root:root</td><td>0644</td><td>the checksum record that marks what this script installed; written via sibling temp + rename; <code>--uninstall</code>/<code>--purge</code> leave a non-matching hostside alone</td></tr><tr><td><code>/var/lib/hostside-runner/</code></td><td>root:root</td><td>0700</td><td>directory</td></tr><tr><td><code>/var/lib/hostside-runner/images/</code></td><td>root:root</td><td>0755</td><td>directory</td></tr><tr><td><code>/var/lib/hostside-runner/images/vmlinux-6.18.62</code>, <code>/var/lib/hostside-runner/images/sandbox-base.ext4</code></td><td>root:root</td><td>0444</td><td>the cache's kernel, <code>image/out/</code>; copied sparse</td></tr><tr><td><code>/etc/systemd/system/hostsided.service</code>, <code>hostside-runner.service</code>, <code>hostside-gateway.service</code></td><td>root:root</td><td>0644</td><td><code>deploy/</code>, as they are</td></tr><tr><td><code>/etc/tmpfiles.d/hostside.conf</code></td><td>root:root</td><td>0644</td><td><code>deploy/hostside.tmpfiles.conf</code>: <code>/run/hostside</code> alone</td></tr><tr><td><code>/etc/tmpfiles.d/hostside-gateway.conf</code></td><td>root:root</td><td>0644</td><td><code>deploy/hostside-gateway.tmpfiles.conf</code>: <code>/run/hostside-gateway</code> alone</td></tr><tr><td><code>/run/hostside</code></td><td>root:root</td><td>0755</td><td><code>systemd-tmpfiles --create</code> on the two above</td></tr><tr><td><code>/run/hostside-gateway</code></td><td>hostside-gateway:hostside-gateway</td><td>0755</td><td>the same</td></tr><tr><td><code>/etc/hostside/</code></td><td>root:hostside</td><td>0750</td><td>directory, for config.toml and runner.toml</td></tr><tr><td><code>/etc/hostside-gateway/</code>, <code>/etc/hostside-gateway/conf.d/</code></td><td>root:hostside-gateway</td><td>0750</td><td>directories</td></tr><tr><td><code>/etc/hostside-gateway/keys/</code></td><td>hostside-gateway:hostside-gateway</td><td>0700</td><td>directory</td></tr><tr><td><code>/etc/tmpfiles.d/hostside-clients.conf</code></td><td>root:root</td><td>0644</td><td>written once, if absent, as a commented template; never replaced</td></tr><tr><td><code>/etc/tmpfiles.d/hostside-gateway-callers.conf</code></td><td>root:root</td><td>0644</td><td>the same, for host callers of the gateway</td></tr></tbody></table></div>
 <p>A directory it has to make (<code>/etc/sysusers.d</code>, <code>/etc/systemd/system</code>,
 <code>/etc/tmpfiles.d</code>, <code>/opt</code>, <code>/var/lib</code>, …) is 0755 root:root whatever the
 umask; then <code>systemctl daemon-reload</code>.</p>
 <p>It never touches: a config file, a key or a fragment (<code>--check</code> is the
 only thing it runs on them); an existing directory's owner or mode;
-<code>/var/lib/sandbox-broker</code> and <code>/var/lib/sb-cap</code>, which the units'
+<code>/var/lib/hostside</code> and <code>/var/lib/hostside-gateway</code>, which the units'
 <code>StateDirectory=</code> makes, 0700, at the first start; everything in
-<code>/var/lib/sb-runner</code> but the two files it replaces there,
+<code>/var/lib/hostside-runner</code> but the two files it replaces there,
 <code>images/vmlinux-6.18.62</code> and <code>images/sandbox-base.ext4</code>: <code>vms/</code>, <code>jail/</code>,
 and any other file in <code>images/</code>, a bundle's (<code>bundles</code> in runner.toml);
-<code>/run/sb-runner</code> (the runner unit's <code>RuntimeDirectory=</code>); the two operator
+<code>/run/hostside-runner</code> (the runner unit's <code>RuntimeDirectory=</code>); the two operator
 tmpfiles files once they exist; a unit's drop-in directory; a client's user
 or group. It enables, starts, stops and restarts nothing.</p>
 <p><code>--root DIR</code> stages all of it under <code>DIR</code> as if <code>/</code>: paths are prefixed,
@@ -234,11 +234,11 @@ users and groups are read from <code>DIR/etc/passwd</code> and <code>DIR/etc/gro
 <code>--uninstall --purge</code> gives <code>userdel</code> and <code>groupdel</code> <code>--prefix</code> (the same
 <code>DIR</code>, made absolute); <code>systemctl</code> is not run. Every path its summaries name
 is the staged one, under <code>DIR</code>; the commands in them are the host's, to be
-run once <code>DIR</code> is its <code>/</code> (<code>sudo systemd-tmpfiles --create /etc/tmpfiles.d/sandbox-broker-clients.conf</code>, never a path under <code>DIR</code>),
+run once <code>DIR</code> is its <code>/</code> (<code>sudo systemd-tmpfiles --create /etc/tmpfiles.d/hostside-clients.conf</code>, never a path under <code>DIR</code>),
 and one line says so. <code>--cache DIR</code> names another
 kernel and Firecracker cache. Without it the script takes
-<code>$XDG_CACHE_HOME/sandbox-broker/</code> when <code>XDG_CACHE_HOME</code> is set in its own
-environment, else the <code>.cache/sandbox-broker/</code> of <code>SUDO_USER</code>'s home (the
+<code>$XDG_CACHE_HOME/hostside/</code> when <code>XDG_CACHE_HOME</code> is set in its own
+environment, else the <code>.cache/hostside/</code> of <code>SUDO_USER</code>'s home (the
 user under whose <code>sudo</code> it runs), else of <code>$HOME</code> (<code>/root/</code> in a root
 shell). <code>sudo</code>'s <code>env_reset</code> drops <code>XDG_CACHE_HOME</code> as a rule, so a fetch
 made with <code>XDG_CACHE_HOME</code> set is found only through <code>--cache</code>; the
@@ -248,8 +248,8 @@ script's error names the directory it looked in.</p>
 more. <code>image/fetch-kernel.sh</code> fetches nothing while the cache holds the
 kernel and Firecracker: it downloads only what is missing or fails its
 check. <code>image/build.sh</code> can be skipped only while <code>image/</code> and the guest
-agent's and its two helpers' sources (<code>crates/agent</code>: <code>sb-agent</code>,
-<code>git-remote-cap</code>, <code>sb-cap-relay</code>) are as they were when
+agent's and its two helpers' sources (<code>crates/agent</code>: <code>hostside-agent</code>,
+<code>git-remote-cap</code>, <code>hostside-gateway-relay</code>) are as they were when
 <code>image/out/sandbox-base.ext4</code> was built, for it compiles the three into
 the image: an image kept across a change to them is installed as it is,
 and every new guest runs the old agent, or, if the agent now speaks
@@ -262,7 +262,7 @@ the two operator tmpfiles files, the state directories and their
 contents, the users and the uids they were given. Nothing is restarted:
 a running service keeps its old binary until <code>sudo systemctl restart</code>
 names it, a stopped one starts at the same command, and a restart of
-<code>sb-runner</code> ends every guest (<code>KillMode=control-group</code>); run <code>--check</code>
+<code>hostside-runner</code> ends every guest (<code>KillMode=control-group</code>); run <code>--check</code>
 first. A unit is replaced as <code>deploy/</code> has it, so an edit
 made in <code>/etc/systemd/system/&lt;unit&gt;.service</code> is lost at the next install:
 change one by a drop-in, <code>sudo systemctl edit &lt;unit&gt;</code>, which the script
@@ -293,7 +293,7 @@ the run.</li>
 directories that exist (<code>configs, fragments, keys</code>), the operator tmpfiles
 files that exist (<code>yours, never replaced</code>), and everything under each state
 directory that exists, but the kernel file and the guest image under
-<code>/var/lib/sb-runner</code>. A foreign <code>/usr/local/bin/hostside</code> is listed
+<code>/var/lib/hostside-runner</code>. A foreign <code>/usr/local/bin/hostside</code> is listed
 here as <code>(not this script's install)</code>.</li>
 <li><code>Created now:</code>, a list of what the run made that is not the project's
 own: an operator tmpfiles file that was absent (<code>a commented template, never to be replaced</code>), a config directory that was absent (empty: no
@@ -310,38 +310,44 @@ the units, which nothing has enabled or restarted yet. The script asks
 links in <code>DIR/etc/systemd/system/multi-user.target.wants/</code> under
 <code>--root DIR</code> (each unit is <code>WantedBy=multi-user.target</code>). For the enabled
 ones, <code>sudo systemctl restart &lt;units&gt;</code>: a stopped one starts, and a
-restart of <code>sb-runner</code> ends every guest. For the others, <code>sudo systemctl enable --now &lt;units&gt;</code>, in the first install's two forms when the gateway
-is among them: <code>Not enabled: sb-cap. …</code> when some are enabled, <code>None of the three units is enabled. …</code> after an <code>--uninstall</code>, which disabled
+restart of <code>hostside-runner</code> ends every guest. For the others, <code>sudo systemctl enable --now &lt;units&gt;</code>, in the first install's two forms when the gateway
+is among them: <code>Not enabled: hostside-gateway. …</code> when some are enabled, <code>None of the three units is enabled. …</code> after an <code>--uninstall</code>, which disabled
 them. (Without <code>systemctl</code> to ask, as on the live <code>/</code> of a host without
 systemd, where only a <code>--dry-run</code> runs, it prints both forms of each.)</li>
 </ul>
+<h3 id="upgrading-from-sandbox-broker">Upgrading from sandbox-broker</h3>
+<p>The project was called sandbox-broker, with <code>sb-runner</code> and <code>sb-cap</code> for the runner and the gateway. A host installed under those names is refused by <code>scripts/install.sh</code> until you say <code>--migrate</code>; run it with <code>--dry-run</code> first to read every step.</p>
+<pre tabindex="0"><code class="language-sh">sudo scripts/install.sh --migrate --dry-run
+sudo scripts/install.sh --migrate
+</code></pre>
+<p><code>--migrate</code> stops the three old units (this ends every guest), renames the users and groups (same uid and gid; the old names stay as second names for them), moves <code>/etc</code>, <code>/var/lib</code> and <code>/run</code> directories to the new names with <code>mv</code> (the same inodes), installs the new files, removes the old, and enables and starts the new units that were enabled and running. For one release the old paths, unit names and binary names are links to the new ones, so a config or tmpfiles line of yours that still names them works; <code>--check</code> says which of your files do. Metrics are emitted under both <code>hostside_*</code> and the old <code>sandbox_broker_*</code> and <code>sb_cap_*</code> names for the same release. Every piece of this is marked <code>compat(HS-36)</code> in the tree and goes in the release after.</p>
 <h2 id="4-uninstalling">4. Uninstalling</h2>
 <pre tabindex="0"><code class="language-sh">sudo scripts/install.sh --uninstall [--purge [--yes]] [--verbose] [--root DIR] [--dry-run]
 </code></pre>
-<p><code>--uninstall</code> stops and disables <code>sandbox-broker</code>, <code>sb-cap</code>, then
-<code>sb-runner</code>: stopping <code>sb-runner</code> ends every guest, since its unit kills
+<p><code>--uninstall</code> stops and disables <code>hostside</code>, <code>hostside-gateway</code>, then
+<code>hostside-runner</code>: stopping <code>hostside-runner</code> ends every guest, since its unit kills
 the whole control group (<code>KillMode=control-group</code>), the guests' proxies
 with it. It then removes the eight binaries,
 the <code>/opt</code> directories once empty, the three units,
-<code>/etc/tmpfiles.d/sandbox-broker.conf</code>,
-<code>/etc/tmpfiles.d/sb-cap.conf</code>, the sysusers snippet and the empty
+<code>/etc/tmpfiles.d/hostside.conf</code>,
+<code>/etc/tmpfiles.d/hostside-gateway.conf</code>, the sysusers snippet and the empty
 <code>/usr/local/lib/hostside</code> directory, and reloads systemd.
 <code>/usr/local/bin/hostside</code> is removed only when its checksum matches the
 record at <code>/usr/local/lib/hostside/hostside.sha256</code>: a foreign binary
 (one the script did not install, or that differs from the record) is left
 alone, and the path is listed under <code>Kept (re-run with --uninstall --purge to remove):</code> as <code>(foreign binary)</code>; with <code>--purge</code>, under <code>Kept (foreign binary, left alone):</code>. With <code>--verbose</code> a bare line <code>(foreign binary, left alone)</code> is also printed before the lists. The same check is applied
 by <code>--purge</code> and in <code>--dry-run</code>, so the three agree.
-It keeps <code>/etc/sandbox-broker</code> and <code>/etc/sb-cap</code> (configs,
-fragments, keys), the two operator tmpfiles files, <code>/var/lib/sb-runner</code>
+It keeps <code>/etc/hostside</code> and <code>/etc/hostside-gateway</code> (configs,
+fragments, keys), the two operator tmpfiles files, <code>/var/lib/hostside-runner</code>
 (the kernel, the image, every guest's disk and record),
-<code>/var/lib/sandbox-broker</code>, <code>/var/lib/sb-cap</code>, the two <code>/run</code> directories
-the tmpfiles snippets make (<code>sandbox-broker</code>, <code>sb-cap</code>), and the users and
-groups <code>sandbox-broker</code> and <code>sb-cap</code>; it lists them under <code>Kept (re-run with --uninstall --purge to remove)</code>. <code>/etc/sysusers.d</code>, which the install
+<code>/var/lib/hostside</code>, <code>/var/lib/hostside-gateway</code>, the two <code>/run</code> directories
+the tmpfiles snippets make (<code>hostside</code>, <code>hostside-gateway</code>), and the users and
+groups <code>hostside</code> and <code>hostside-gateway</code>; it lists them under <code>Kept (re-run with --uninstall --purge to remove)</code>. <code>/etc/sysusers.d</code>, which the install
 made if the host had none (a fresh Ubuntu cloud image has none), stays.
-<code>/run/sb-runner</code> is in no list: it is the runner unit's <code>RuntimeDirectory=</code>,
+<code>/run/hostside-runner</code> is in no list: it is the runner unit's <code>RuntimeDirectory=</code>,
 which systemd removes when the unit stops, so the script neither keeps
 nor deletes it, and says so in one line, the same in <code>--dry-run</code>,
-<code>--uninstall</code> and <code>--purge</code> while <code>sb-runner.service</code> is there to stop
+<code>--uninstall</code> and <code>--purge</code> while <code>hostside-runner.service</code> is there to stop
 (after an <code>--uninstall</code> it is gone, so a <code>--purge</code> after that does not say
 it again). What was already absent is one line, <code>N paths were already absent (--verbose lists them).</code>, with <code>N units</code>, <code>N users</code> and
 <code>N groups</code> added when there were any; <code>--verbose</code> prints the list instead,
@@ -382,7 +388,7 @@ touched.</p>
 <li>Sizing: <code>MemoryMax=</code> and <code>mem_budget_mib</code> (docs/config-map.md, <em>Capacity</em>); the guest disks and the state filesystem's size (§1's warning; config-map.md's <code>disks_max_bytes</code> row). Values on a live host can differ from <code>deploy/</code>'s. Backups: no source says what to keep.</li>
 <li>The control socket, bundles, tools, <code>conf.d</code> fragments, metrics scraping, a host firewall; a client's own unit and the drop-in that hides the other agents' sockets.</li>
 <li>Enabling cgroups v2; who may open <code>/dev/kvm</code>; which glibc the host needs for the dynamic broker (not stated).</li>
-<li><code>SystemCallFilter=</code> and <code>MemoryDenyWriteExecute=</code> on the runner's unit: left for a live trial (deploy/sb-runner.service; docs/runner.md).</li>
+<li><code>SystemCallFilter=</code> and <code>MemoryDenyWriteExecute=</code> on the runner's unit: left for a live trial (deploy/hostside-runner.service; docs/runner.md).</li>
 </ul>
       <nav class="pager" aria-label="Adjacent pages">
         <a class="prev" href="./index.html"><span>Previous</span><strong>← Overview</strong></a>
@@ -399,6 +405,7 @@ touched.</p>
 <li class="toc-2"><a href="#1-the-short-path">1. The short path</a></li>
 <li class="toc-2"><a href="#2-what-the-script-does">2. What the script does</a></li>
 <li class="toc-2"><a href="#3-upgrading">3. Upgrading</a></li>
+<li class="toc-3"><a href="#upgrading-from-sandbox-broker">Upgrading from sandbox-broker</a></li>
 <li class="toc-2"><a href="#4-uninstalling">4. Uninstalling</a></li>
 <li class="toc-2"><a href="#5-what-this-page-does-not-cover">5. What this page does not cover</a></li>
 </ul>

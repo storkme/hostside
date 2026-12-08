@@ -20,7 +20,7 @@ impl Spawner {
     pub fn new() -> (Spawner, JoinHandle<()>) {
         let (tx, rx) = mpsc::channel::<Box<dyn FnOnce() + Send>>();
         let handle = std::thread::Builder::new()
-            .name("sb-runner-spawner".into())
+            .name("hostside-runner-spawner".into())
             .spawn(move || {
                 for job in rx {
                     job();

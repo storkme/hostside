@@ -198,6 +198,7 @@ impl Client {
             .uri(format!("{}?{query}", sb(name, "/stream")))
             .header("host", "broker")
             .header("connection", "upgrade")
+            // compat(HS-36): switch to "hostside-stream" when compat goes (a broker of the last release knows only the old name)
             .header("upgrade", "sb-stream")
             .body(Full::new(Bytes::new()))
             .map_err(|e| Error::other(format!("a request: {e}")))?;

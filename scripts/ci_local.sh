@@ -44,7 +44,7 @@ STEPS=(
   "python3 scripts/site/build.py --check"
   "python3 -m unittest scripts/site/test_build.py"
   "cargo test --workspace --locked"
-  "cargo build --release --locked -p sb-agent --target x86_64-unknown-linux-musl"
+  "cargo build --release --locked -p hostside-agent --target x86_64-unknown-linux-musl"
 )
 
 # The workflows' steps, one command a line. A multi-line step (`run: |`) is

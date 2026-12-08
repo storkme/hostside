@@ -1,6 +1,6 @@
 //! The fake agent: the guest agent's protocol (docs/engine.md) over the
-//! socketpair the fake runner hands it, through `sb-proto`'s own codec, as
-//! `sb-agent` speaks it over its vsock. One connection per operation, a
+//! socketpair the fake runner hands it, through `hostside-proto`'s own codec, as
+//! `hostside-agent` speaks it over its vsock. One connection per operation, a
 //! `ready` first, the host's first frame saying what the connection is for.
 //!
 //! Commands are scripted programs (`Program`); a detached one is kept in its
@@ -10,8 +10,8 @@
 //! of paths under `/work`. The refusal words are the agent's.
 
 use super::{end_vm, now_ms, Cmd, Fake, FakeRef, FrameRec, Program};
-use sb_proto::frame::{self, Found};
-use sb_proto::proto::{self, code, ty, Attach, Attached, Error, Exec, FilesGet, FilesPut, Format, Ok, Pong, Ready};
+use hostside_proto::frame::{self, Found};
+use hostside_proto::proto::{self, code, ty, Attach, Attached, Error, Exec, FilesGet, FilesPut, Format, Ok, Pong, Ready};
 use serde_json::json;
 use std::io::Read;
 use std::os::unix::net::UnixStream;
@@ -971,7 +971,7 @@ fn connect(f: &FakeRef, vm: &str, stream: &mut UnixStream, req: proto::Connect) 
                 }
             }
             if !(path.starts_with("/run/") || path.starts_with("/work/"))
-                || path == "/run/sb"
+                || path == "/run/hostside" || path.starts_with("/run/hostside/") || path == "/run/sb"
                 || path.starts_with("/run/sb/")
                 || path == "/work/.sb"
                 || path.starts_with("/work/.sb/")

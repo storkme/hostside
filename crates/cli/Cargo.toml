@@ -32,8 +32,8 @@ flate2.workspace = true
 # The integration test runs the real broker against the broker's own fake runner
 # (crates/broker/tests/common, included by path), so it needs what that harness uses.
 [dev-dependencies]
-sandbox-broker = { path = "../broker", features = ["test-hooks"] }
-sb-proto.workspace = true
+hostsided = { path = "../broker", features = ["test-hooks"] }
+hostside-proto.workspace = true
 serde.workspace = true
 axum.workspace = true
 tokio = { workspace = true, features = ["full"] }

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # Fetches the guest kernel, Firecracker's CI kernel 6.18.62, into
-# ~/.cache/sandbox-broker/kernel/ (not into the repository: 28 MB), and
+# ~/.cache/hostside/kernel/ (not into the repository: 28 MB), and
 # checks it against the SHA-256 pinned here, which is the file's that both
 # trials of 2026-11-28 used (the CI bucket publishes none). Also the pinned
 # Firecracker release, checked against the published sum. Nothing else.
@@ -9,7 +9,9 @@ set -euo pipefail
 V=v1.18.0
 KEY=firecracker-ci/20261125-454a9e84e707-0/x86_64/vmlinux-6.18.62
 KERNEL_SHA256=a05918a04e7e6a62b09d7ba6a5cc5c192c6b6cf3bbc8a7278906dc93bf066ddc
-CACHE=${XDG_CACHE_HOME:-$HOME/.cache}/sandbox-broker
+CACHE=${XDG_CACHE_HOME:-$HOME/.cache}/hostside
+# compat(HS-36): the cache of the last release was named `sandbox-broker`; used while the new one is not there.
+if [ ! -d "$CACHE" ] && [ -d "${XDG_CACHE_HOME:-$HOME/.cache}/sandbox-broker" ]; then CACHE=${XDG_CACHE_HOME:-$HOME/.cache}/sandbox-broker; fi
 mkdir -p "$CACHE/kernel" "$CACHE/firecracker-$V"
 k="$CACHE/kernel/vmlinux-6.18.62"
 if [ ! -s "$k" ] || ! echo "$KERNEL_SHA256  $k" | sha256sum -c --quiet >/dev/null 2>&1; then

@@ -45,8 +45,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use sb_proto::frame;
-use sb_proto::proto::{code, id_is_well_formed, ty, Attach, Attached, CmdForget, CmdKill, Wait, DETACHED_MAX};
+use hostside_proto::frame;
+use hostside_proto::proto::{code, id_is_well_formed, ty, Attach, Attached, CmdForget, CmdKill, Wait, DETACHED_MAX};
 
 use crate::cmdlog::{self, LogReader, Next, Outcome, Writer, LOG_MAX, STDERR, STDOUT};
 use crate::conn::{read_frame, Conn};
@@ -1435,7 +1435,7 @@ fn close(fd: RawFd) {
 mod tests {
     use super::*;
     use crate::cmdlog::{header, Next};
-    use sb_proto::frame::Found;
+    use hostside_proto::frame::Found;
     use std::os::fd::IntoRawFd;
     use std::os::unix::fs::{FileExt, PermissionsExt};
 
@@ -1716,7 +1716,7 @@ mod tests {
     fn scratch() -> (std::path::PathBuf, OwnedFd) {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static N: AtomicUsize = AtomicUsize::new(0);
-        let path = std::env::temp_dir().join(format!("sb-agent-cmddir-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        let path = std::env::temp_dir().join(format!("hostside-agent-cmddir-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
         std::fs::create_dir(&path).unwrap();
         let cpath = CString::new(std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str())).unwrap();
         let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
@@ -1728,7 +1728,7 @@ mod tests {
     fn temp() -> File {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static N: AtomicUsize = AtomicUsize::new(0);
-        let name = CString::new(format!("/tmp/sb-agent-cmdfile-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst))).unwrap();
+        let name = CString::new(format!("/tmp/hostside-agent-cmdfile-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst))).unwrap();
         let fd = unsafe { libc::open(name.as_ptr(), libc::O_RDWR | libc::O_CREAT | libc::O_EXCL, 0o600) };
         assert!(fd >= 0);
         unsafe {

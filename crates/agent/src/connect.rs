@@ -11,7 +11,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use sb_proto::proto::{self, code, ty, Connect};
+use hostside_proto::proto::{self, code, ty, Connect};
 
 use crate::conn::Conn;
 use crate::files::{is_in_the_way, open_beneath};
@@ -31,7 +31,8 @@ enum Target {
 
 struct Root<'a> {
     prefix: &'a str,
-    reserved: &'a str,
+    /// First path components under `prefix` that are the agent's own (`/run/hostside`; `/run/sb` is its old name, compat(HS-36)).
+    reserved: &'a [&'a str],
     dir: &'a Path,
 }
 
@@ -41,8 +42,8 @@ pub fn handle(conn: &Arc<Conn>, reader: Stream, req: Connect, state: &State) {
     let target = match (req.unix.as_deref(), req.tcp_port) {
         (Some(path), None) => {
             let roots = [
-                Root { prefix: "/run/", reserved: "sb", dir: Path::new("/run") },
-                Root { prefix: "/work/", reserved: ".sb", dir: Path::new("/work") },
+                Root { prefix: "/run/", reserved: &["hostside", "sb"], dir: Path::new("/run") },
+                Root { prefix: "/work/", reserved: &[".sb"], dir: Path::new("/work") },
             ];
             connect_unix(path, &roots, true, CONNECT_TIMEOUT).map(Target::Unix)
         }
@@ -103,8 +104,8 @@ fn validate_unix_path<'a>(
     for root in roots {
         if let Some(rel) = path.strip_prefix(root.prefix) {
             let first = rel.split('/').next().unwrap_or("");
-            if first == root.reserved {
-                return Err((code::REFUSED, format!("unix socket path under {}{} is refused", root.prefix, root.reserved)));
+            if root.reserved.contains(&first) {
+                return Err((code::REFUSED, format!("unix socket path under {}{} is refused", root.prefix, first)));
             }
             return Ok((root, rel));
         }
@@ -298,8 +299,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
 
-    use sb_proto::frame::{self, Found};
-    use sb_proto::proto::Error as ProtoError;
+    use hostside_proto::frame::{self, Found};
+    use hostside_proto::proto::Error as ProtoError;
 
     use crate::cmdline::Config;
     use crate::state::Work;
@@ -323,7 +324,7 @@ mod tests {
     fn temp_dir(name: &str) -> std::path::PathBuf {
         static N: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "sb-connect-{name}-{}-{}",
+            "hostside-connect-{name}-{}-{}",
             std::process::id(),
             N.fetch_add(1, Ordering::Relaxed)
         ));
@@ -360,8 +361,8 @@ mod tests {
         });
 
         let roots = [
-            Root { prefix: "/run/", reserved: "sb", dir: &run_dir },
-            Root { prefix: "/work/", reserved: ".sb", dir: &work_dir },
+            Root { prefix: "/run/", reserved: &["hostside", "sb"], dir: &run_dir },
+            Root { prefix: "/work/", reserved: &[".sb"], dir: &work_dir },
         ];
         // Note: test listener runs in the same process, so pass reject_self_pid = false
         // here; `self_pid_is_refused` tests `reject_self_pid = true` explicitly.
@@ -430,6 +431,7 @@ mod tests {
         let run_dir = dir.join("run");
         let work_dir = dir.join("work");
         std::fs::create_dir_all(run_dir.join("sb")).unwrap();
+        std::fs::create_dir_all(run_dir.join("hostside")).unwrap();
         std::fs::create_dir_all(run_dir.join("bot")).unwrap();
         std::fs::create_dir_all(work_dir.join(".sb")).unwrap();
 
@@ -451,11 +453,13 @@ mod tests {
         std::fs::write(work_dir.join("plain.txt"), b"hi").unwrap();
 
         let roots = [
-            Root { prefix: "/run/", reserved: "sb", dir: &run_dir },
-            Root { prefix: "/work/", reserved: ".sb", dir: &work_dir },
+            Root { prefix: "/run/", reserved: &["hostside", "sb"], dir: &run_dir },
+            Root { prefix: "/work/", reserved: &[".sb"], dir: &work_dir },
         ];
 
         for bad in [
+            "/run/hostside/cap.sock",
+            "/run/hostside",
             "/run/sb/cap.sock",
             "/run/sb",
             "/work/.sb/x",
@@ -514,8 +518,8 @@ mod tests {
         let _listener = UnixListener::bind(&sock_path).unwrap();
 
         let roots = [
-            Root { prefix: "/run/", reserved: "sb", dir: &run_dir },
-            Root { prefix: "/work/", reserved: ".sb", dir: &work_dir },
+            Root { prefix: "/run/", reserved: &["hostside", "sb"], dir: &run_dir },
+            Root { prefix: "/work/", reserved: &[".sb"], dir: &work_dir },
         ];
         let err = connect_unix("/run/bot/self.sock", &roots, true, CONNECT_TIMEOUT).unwrap_err();
         assert_eq!(err.0, code::REFUSED);
@@ -569,8 +573,8 @@ mod tests {
         assert!(!held.is_empty(), "fill loop held 0; last attempt: {last_fill}");
 
         let roots = [
-            Root { prefix: "/run/", reserved: "sb", dir: &run_dir },
-            Root { prefix: "/work/", reserved: ".sb", dir: &work_dir },
+            Root { prefix: "/run/", reserved: &["hostside", "sb"], dir: &run_dir },
+            Root { prefix: "/work/", reserved: &[".sb"], dir: &work_dir },
         ];
         let started = Instant::now();
         let err = connect_unix("/run/bot/full.sock", &roots, false, Duration::from_millis(100)).unwrap_err();

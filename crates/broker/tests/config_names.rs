@@ -48,9 +48,9 @@ impl Drop for Cfg {
     }
 }
 
-/// `sandbox-broker --check-config PATH`: (exit code, stdout, stderr).
+/// `hostsided --check-config PATH`: (exit code, stdout, stderr).
 fn check(path: &Path) -> (Option<i32>, String, String) {
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_sandbox-broker"))
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_hostsided"))
         .arg("--check-config")
         .arg(path)
         .output()
@@ -98,9 +98,9 @@ fn said(path: &str, old: &str, new: &str) -> String {
 }
 
 /// `--check-config`'s line for an old key name: a warning on stderr, behind
-/// the program's name, as sb-cap's are.
+/// the program's name, as hostside-gateway's are.
 fn warning(path: &str, old: &str, new: &str) -> String {
-    format!("sandbox-broker: WARNING: {}", said(path, old, new))
+    format!("hostsided: WARNING: {}", said(path, old, new))
 }
 
 #[test]
@@ -140,13 +140,13 @@ fn check_config_says_each_old_key_name_once_with_the_file() {
     assert_eq!(code, Some(1));
     assert!(out.is_empty(), "{out}");
     assert!(
-        err.lines().all(|l| l.starts_with("sandbox-broker: ") && !l.contains("WARNING")),
+        err.lines().all(|l| l.starts_with("hostsided: ") && !l.contains("WARNING")),
         "a refusal is no warning\n{err}"
     );
     assert_eq!(
         err,
         format!(
-            "sandbox-broker: {}: agent chatbot-b: `mem_mb_default` is now `mem_mib_default`, and the config gives both: keep `mem_mib_default` alone\n",
+            "hostsided: {}: agent chatbot-b: `mem_mb_default` is now `mem_mib_default`, and the config gives both: keep `mem_mib_default` alone\n",
             c.shown()
         )
     );
@@ -158,6 +158,30 @@ fn check_config_says_each_old_key_name_once_with_the_file() {
         err.contains(&format!("{}: `cap_groups` is now `budgets`, and the config gives both: keep `budgets` alone", c.shown())),
         "{err}"
     );
+}
+
+/// compat(HS-36): an old path or user name in the config is said, once each, and the config is still valid.
+#[test]
+fn check_config_says_an_old_path_and_an_old_user_name() {
+    let c = Cfg::new("oldpaths", "");
+    let base = c.base();
+    std::fs::write(&c.path, &base).unwrap();
+    let (code, _, err) = check(&c.path);
+    assert_eq!((code, err.as_str()), (Some(0), ""));
+    let runner_sock = c.dir.join("runner.sock");
+    let old = base.replace(runner_sock.to_str().unwrap(), "/run/sb-runner/api.sock");
+    assert_ne!(old, base);
+    std::fs::write(&c.path, &old).unwrap();
+    let (code, out, err) = check(&c.path);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(
+        err,
+        format!(
+            "hostsided: WARNING: {}: `runners.host1.socket` is /run/sb-runner/api.sock: the name is now /run/hostside-runner/api.sock; the old one works until the next release\n",
+            c.shown()
+        )
+    );
+    assert!(out.contains("config OK"), "{out}");
 }
 
 #[test]
@@ -206,7 +230,7 @@ fn check_config_says_each_agents_grants_and_how_they_reach_a_sandbox() {
 /// or `secs` pass: (the lines, the child).
 async fn start_broker(path: &Path, until: impl Fn(&[String]) -> bool, secs: u64) -> (Vec<String>, tokio::process::Child) {
     use tokio::io::{AsyncBufReadExt, BufReader};
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_sandbox-broker"))
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_hostsided"))
         .arg("--config")
         .arg(path)
         .stdout(Stdio::null())

@@ -7,7 +7,7 @@
 //!
 //! This module holds its closed words and what is made of the runner's and
 //! the table's records for it; the rows are written by `App::audit` (and
-//! `Db::audit`), and read on the host by `sandbox-broker audit` and `ps`
+//! `Db::audit`), and read on the host by `hostsided audit` and `ps`
 //! (`admin`).
 
 use crate::db::CmdRow;
@@ -54,7 +54,7 @@ pub fn of_op(op: &str) -> Option<&'static str> {
     })
 }
 
-/// How a command ended, as `sandbox_broker_commands_total{outcome}` counts
+/// How a command ended, as `hostside_commands_total{outcome}` counts
 /// it and its audit row says: closed words.
 pub mod outcome {
     /// It exited 0.
@@ -76,7 +76,7 @@ pub mod outcome {
 }
 
 /// The proxy's refusal words, closed (docs/runner.md, *Refusal words*): the
-/// only `word` labels of `sandbox_broker_proxy_refusals_total`, and the only
+/// only `word` labels of `hostside_proxy_refusals_total`, and the only
 /// words a session's row keeps. A word the runner gives that is none of them
 /// is dropped.
 pub const PROXY_WORDS: [&str; 15] = [
@@ -98,7 +98,7 @@ pub const PROXY_WORDS: [&str; 15] = [
 ];
 
 /// Closed refusal words for capability grants (`R-11`), used for
-/// `sandbox_broker_cap_refusals_total` and `session` audit rows.
+/// `hostside_cap_refusals_total` and `session` audit rows.
 pub const CAP_WORDS: [&str; 13] = [
     "not_granted",
     "scope",

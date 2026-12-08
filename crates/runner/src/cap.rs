@@ -1,14 +1,14 @@
-//! Per-guest `sb-cap-front` process management and persistent capability
+//! Per-guest `hostside-gateway-front` process management and persistent capability
 //! service slot registration (`register.sock`, `R-9`, `H-11`, `H-12`).
 //!
-//! Like `proxy.rs`, `sb-runner` links nothing of `sb-cap-front` (`H-8`): it
+//! Like `proxy.rs`, `hostside-runner` links nothing of `hostside-gateway-front` (`H-8`): it
 //! launches the binary with `fd 3 = v.sock_1081`, `--front <cap_front_sock>`,
 //! `cap_uid`, and `cap_fronts/<id>` cgroup, and speaks JSON-lines over
 //! stdin/stdout (`ready`, `revoke`, `counters`, `shutdown`).
 //!
 //! `CapRegistry` maintains a persistent Unix connection to `cap_register_sock`,
 //! re-syncing all active slots on initial connect or capability-service
-//! restart, registering slots (`set`) before `sb-cap-front` starts, bumping
+//! restart, registering slots (`set`) before `hostside-gateway-front` starts, bumping
 //! `generation` on live `PUT /v1/vms/{id}/grants`, and clearing slots (`clear`)
 //! unconditionally in `end()` (returning per-capability `{granted, refused}`
 //! counters for `last_end.usage.caps`).
@@ -48,7 +48,7 @@ struct Op<'a> {
     op: &'a str,
 }
 
-/// Transport-level counters emitted by `sb-cap-front` (`G-9`).
+/// Transport-level counters emitted by `hostside-gateway-front` (`G-9`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapFrontCounters {
     #[serde(default)]
@@ -87,12 +87,12 @@ pub enum CapFrontError {
 impl std::fmt::Display for CapFrontError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            CapFrontError::Spawn(e) => write!(f, "sb-cap-front did not start: {e}"),
-            CapFrontError::Io(e) => write!(f, "sb-cap-front control channel: {e}"),
-            CapFrontError::Gone(Some(s)) => write!(f, "sb-cap-front is gone ({s})"),
-            CapFrontError::Gone(None) => f.write_str("sb-cap-front is gone"),
-            CapFrontError::TimedOut(w) => write!(f, "sb-cap-front did not answer {w} in time"),
-            CapFrontError::Bad(w) => write!(f, "sb-cap-front answer: {w}"),
+            CapFrontError::Spawn(e) => write!(f, "hostside-gateway-front did not start: {e}"),
+            CapFrontError::Io(e) => write!(f, "hostside-gateway-front control channel: {e}"),
+            CapFrontError::Gone(Some(s)) => write!(f, "hostside-gateway-front is gone ({s})"),
+            CapFrontError::Gone(None) => f.write_str("hostside-gateway-front is gone"),
+            CapFrontError::TimedOut(w) => write!(f, "hostside-gateway-front did not answer {w} in time"),
+            CapFrontError::Bad(w) => write!(f, "hostside-gateway-front answer: {w}"),
         }
     }
 }
@@ -164,7 +164,7 @@ impl CapFrontProcess {
         let stdin = child.stdin.take().expect("stdin is piped");
         let stdout = child.stdout.take().expect("stdout is piped");
         let stderr = child.stderr.take().expect("stderr is piped");
-        let mut exited = crate::spawner::wait_in_thread(format!("sb-cap-front-wait-{pid}"), child)
+        let mut exited = crate::spawner::wait_in_thread(format!("hostside-gateway-front-wait-{pid}"), child)
             .map_err(|(e, _)| CapFrontError::Spawn(e))?;
         let streams = (|| -> io::Result<(ChildStdin, ChildStdout, ChildStderr)> {
             Ok((
@@ -231,7 +231,7 @@ impl CapFrontProcess {
     async fn send_op<T: Serialize>(&mut self, body: &T) -> Result<(), CapFrontError> {
         while let Ok(m) = self.rx.try_recv() {
             if !matches!(m, Msg::Gone) {
-                tracing::debug!(pid = self.pid, "a late answer of sb-cap-front dropped");
+                tracing::debug!(pid = self.pid, "a late answer of hostside-gateway-front dropped");
             }
         }
         let mut line = serde_json::to_vec(body).map_err(|_| CapFrontError::Bad("a line that does not encode"))?;
@@ -278,22 +278,22 @@ impl CapFrontProcess {
         }
     }
 
-    /// Shuts down `sb-cap-front` and returns `(last_counters, exited)`.
+    /// Shuts down `hostside-gateway-front` and returns `(last_counters, exited)`.
     /// `exited == false` means the child survived `SIGKILL` and its slot must stay quarantined.
     pub async fn shutdown(mut self) -> (CapFrontCounters, bool) {
         let last = match self.send_op(&Op { op: "shutdown" }).await {
             Err(e) => {
-                tracing::warn!(error = %e, pid = self.pid, "sb-cap-front shutdown was not written");
+                tracing::warn!(error = %e, pid = self.pid, "hostside-gateway-front shutdown was not written");
                 None
             }
             Ok(()) => match self.expect("counters", REPLY_TIMEOUT).await {
                 Ok(Msg::Counters(c)) => Some(c),
                 Ok(_) => {
-                    tracing::warn!(pid = self.pid, "sb-cap-front answered shutdown with something else");
+                    tracing::warn!(pid = self.pid, "hostside-gateway-front answered shutdown with something else");
                     None
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, pid = self.pid, "sb-cap-front gave no last counters");
+                    tracing::warn!(error = %e, pid = self.pid, "hostside-gateway-front gave no last counters");
                     None
                 }
             },
@@ -310,7 +310,7 @@ impl CapFrontProcess {
         let (status, exited) = match first {
             Some(s) => (s, true),
             None => {
-                tracing::warn!(pid = self.pid, "sb-cap-front did not exit after shutdown: SIGKILL");
+                tracing::warn!(pid = self.pid, "hostside-gateway-front did not exit after shutdown: SIGKILL");
                 let _ = self.pidfd.kill();
                 match tokio::time::timeout(EXIT_TIMEOUT, self.exited.wait_for(|s| s.is_some())).await {
                     Ok(Ok(s)) => ((*s).flatten(), true),
@@ -324,7 +324,7 @@ impl CapFrontProcess {
             status = status.map(|s| s.to_string()).unwrap_or_else(|| "unknown".into()).as_str(),
             stderr_lines = self.stderr.lines.load(Ordering::Relaxed),
             stderr_bytes = self.stderr.bytes.load(Ordering::Relaxed),
-            "sb-cap-front exited"
+            "hostside-gateway-front exited"
         );
         (self.last.clone(), exited)
     }
@@ -340,14 +340,14 @@ async fn read_stdout(stdout: ChildStdout, tx: mpsc::Sender<Msg>, pidfd: Arc<Pidf
     let mut reader = BufReader::new(stdout);
     let mut unknown = 0u32;
     let flooded = |why: &'static str| {
-        tracing::error!(why, "sb-cap-front wrote what nobody asked for: killed, and its guest with it");
+        tracing::error!(why, "hostside-gateway-front wrote what nobody asked for: killed, and its guest with it");
         let _ = pidfd.kill();
     };
     loop {
         let line = match read_line_bounded(&mut reader).await {
             Ok(None) => break,
             Ok(Some(None)) => {
-                tracing::warn!("sb-cap-front wrote a line over 256 KiB: dropped");
+                tracing::warn!("hostside-gateway-front wrote a line over 256 KiB: dropped");
                 unknown += 1;
                 if unknown >= UNKNOWN_MAX {
                     flooded("lines it does not speak");
@@ -364,7 +364,7 @@ async fn read_stdout(stdout: ChildStdout, tx: mpsc::Sender<Msg>, pidfd: Arc<Pidf
             Ok(Inbound::Ok { ok: true }) => Some(Msg::Ok),
             Ok(Inbound::Counters { counters }) => Some(Msg::Counters(counters)),
             Ok(_) | Err(_) => {
-                tracing::warn!(bytes = line.len(), "sb-cap-front wrote a line the runner does not know");
+                tracing::warn!(bytes = line.len(), "hostside-gateway-front wrote a line the runner does not know");
                 unknown += 1;
                 if unknown >= UNKNOWN_MAX {
                     flooded("lines it does not speak");
@@ -387,7 +387,7 @@ async fn read_stdout(stdout: ChildStdout, tx: mpsc::Sender<Msg>, pidfd: Arc<Pidf
     let _ = tx.try_send(Msg::Gone);
 }
 
-/// A guest does not outlive its `sb-cap-front`: if `sb-cap-front` dies while the guest runs,
+/// A guest does not outlive its `hostside-gateway-front`: if `hostside-gateway-front` dies while the guest runs,
 /// kill the guest so it cannot hold a broken or orphaned capability pipe.
 pub fn end_the_guest_with_its_cap_front(
     mut cap_exit: watch::Receiver<Option<Option<ExitStatus>>>,
@@ -399,7 +399,7 @@ pub fn end_the_guest_with_its_cap_front(
         tokio::select! {
             _ = cap_exit.wait_for(|s| s.is_some()) => {
                 if guest_now.borrow().is_none() {
-                    tracing::error!("the guest's sb-cap-front ended while the guest ran: the guest is killed");
+                    tracing::error!("the guest's hostside-gateway-front ended while the guest ran: the guest is killed");
                     let _ = guest.kill();
                 }
             }
@@ -460,7 +460,7 @@ enum RegCmd {
     },
 }
 
-/// Persistent registration client for `/run/sb-cap/register.sock`.
+/// Persistent registration client for `/run/hostside-gateway/register.sock`.
 ///
 /// Protocol contract (`F-10` / `Q-3`): the capability service must scope its EOF wipe
 /// to the specific `register.sock` connection that registered those slots, so that

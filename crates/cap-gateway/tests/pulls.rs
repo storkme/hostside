@@ -1,5 +1,5 @@
 //! Pull requests of one's own, end to end (proposal 0006, `H-20`, `H-21`,
-//! `R-22`, `R-23`): a real `sb-cap`, the runner's own registration client,
+//! `R-22`, `R-23`): a real `hostside-gateway`, the runner's own registration client,
 //! a caller on `front.sock`, and behind the gateway the tests' code host
 //! (`common::hub`) with pull requests a test puts there.
 //!
@@ -16,9 +16,9 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
-use sb_cap_gateway::config::Config;
-use sb_cap_gateway::{start, Running};
-use sb_runner::cap::{CapRegistry, Principal};
+use hostside_gateway::config::Config;
+use hostside_gateway::{start, Running};
+use hostside_runner::cap::{CapRegistry, Principal};
 
 mod common;
 use common::hub::{Hub, Seen};
@@ -275,12 +275,12 @@ impl Rig {
         self.get("/_grants").await.json()["capabilities"][cap]["used_today"].as_u64().unwrap()
     }
 
-    fn gateway(&self) -> &sb_cap_gateway::serve::Gateway {
+    fn gateway(&self) -> &hostside_gateway::serve::Gateway {
         &self.running.as_ref().unwrap().gateway
     }
 
-    async fn audit(&self, n: usize) -> Vec<sb_cap_gateway::store::AuditRow> {
-        let all = || sb_cap_gateway::store::read(&self.cfg.db_path, &sb_cap_gateway::store::Query { limit: 1000, ..Default::default() }).unwrap_or_default();
+    async fn audit(&self, n: usize) -> Vec<hostside_gateway::store::AuditRow> {
+        let all = || hostside_gateway::store::read(&self.cfg.db_path, &hostside_gateway::store::Query { limit: 1000, ..Default::default() }).unwrap_or_default();
         until("the audit's rows are written", || all().len() >= n).await;
         self.gateway().store.flush().await;
         all()
@@ -406,7 +406,7 @@ async fn the_lookup_is_the_gateways_own_question_and_its_answer_goes_no_further(
     assert_eq!((asked.method.as_str(), asked.target().as_str()), ("GET", "/repos/example-org/one/pulls/7"));
     assert_eq!(asked.names(), vec!["accept", "authorization", "host", "user-agent"]);
     assert_eq!(asked.header("accept"), Some("application/vnd.github+json"));
-    assert_eq!(asked.header("user-agent"), Some("sb-cap"));
+    assert_eq!(asked.header("user-agent"), Some("hostside-gateway"));
     assert!(asked.body.is_empty());
     // One token, minted for the one repository with the capability's permissions: the
     // question and the call carry the same one.
@@ -840,7 +840,7 @@ async fn a_lookup_that_does_not_say_yes_admits_nothing() {
         (201, own.to_string(), (502, "upstream_error")),
         (206, own.to_string(), (502, "upstream_error")),
         // An answer over the bound, though it says yes.
-        (200, json!({"number": 7, "head": own["head"], "base": own["base"], "body": "x".repeat(sb_cap_gateway::pull::ANSWER_MAX)}).to_string(), (502, "upstream_error")),
+        (200, json!({"number": 7, "head": own["head"], "base": own["base"], "body": "x".repeat(hostside_gateway::pull::ANSWER_MAX)}).to_string(), (502, "upstream_error")),
     ];
     let want_rows = |word: &str| says.iter().filter(|(_, _, want)| want.1 == word).count();
     let (want_scope, want_upstream) = (want_rows("scope"), want_rows("upstream_error"));
@@ -863,7 +863,7 @@ async fn a_lookup_that_does_not_say_yes_admits_nothing() {
     assert_eq!(count("granted"), 0, "no call was sent: {rows:?}");
 
     // An answer just under the bound that says yes is read whole, and is a yes.
-    let padded = json!({"number": 7, "head": own["head"], "base": own["base"], "body": "x".repeat(sb_cap_gateway::pull::ANSWER_MAX - 4096)}).to_string();
+    let padded = json!({"number": 7, "head": own["head"], "base": own["base"], "body": "x".repeat(hostside_gateway::pull::ANSWER_MAX - 4096)}).to_string();
     rig.hub.knob(|k| k.pull_says = Some((200, padded)));
     rig.gateway().pulls.forget();
     assert_eq!(rig.get(&read).await.status, 200);
@@ -1095,9 +1095,9 @@ async fn a_body_the_rules_refuse_never_arrives_and_one_they_pass_arrives_byte_fo
     assert_eq!(caps["pr.comment.loud"], json!({"granted": 1, "refused": {"content": 2}}));
     assert_eq!(caps["pr.close"]["refused"], json!({"content": bad_closes.len()}));
     assert_eq!(caps["pr.open"], json!({"granted": 1, "refused": {"content": opens, "scope": outside.len()}}));
-    let (kept, _) = sandbox_broker::audit::caps(&caps);
+    let (kept, _) = hostsided::audit::caps(&caps);
     assert_eq!(kept, caps, "the broker's audit drops nothing the gateway counted");
-    assert!(sb_cap_gateway::table::WORDS.contains(&"content") && sandbox_broker::audit::CAP_WORDS.contains(&"content"));
+    assert!(hostside_gateway::table::WORDS.contains(&"content") && hostsided::audit::CAP_WORDS.contains(&"content"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

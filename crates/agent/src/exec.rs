@@ -31,8 +31,8 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use sb_proto::frame;
-use sb_proto::proto::{code, id_is_well_formed, ty, Exec, Signal};
+use hostside_proto::frame;
+use hostside_proto::proto::{code, id_is_well_formed, ty, Exec, Signal};
 
 use crate::conn::{read_frame, Conn};
 use crate::vsock::Stream;
@@ -52,9 +52,11 @@ pub fn default_env(home: &str, bridge: Option<&str>, cap_sock: Option<&str>) -> 
     put("CARGO_HOME", "/work/.cargo".into());
     put("NPM_CONFIG_CACHE", "/work/.npm".into());
     put("PIP_CACHE_DIR", "/work/.cache/pip".into());
-    put("SB_WORK", "/work".into());
+    put("HOSTSIDE_WORK", "/work".into());
+    put("SB_WORK", "/work".into()); // compat(HS-36): the old name, for programs not yet moved; remove with the compat
     if let Some(sock) = cap_sock {
-        put("SB_CAP_SOCK", sock.into());
+        put("HOSTSIDE_CAP_SOCK", sock.into());
+        put("SB_CAP_SOCK", sock.into()); // compat(HS-36): same
     }
     // A clone or a commit never waits on a terminal there is not, and a
     // checkout never smudges LFS; depth and submodules are
@@ -424,8 +426,8 @@ fn spawn_daemon_as(
         cwd: ccwd,
         uid,
         gid,
-        exec_prefix: format!("sb-agent: exec {path}: ").into_bytes(),
-        cd_prefix: format!("sb-agent: cd {cwd}: ").into_bytes(),
+        exec_prefix: format!("hostside-agent: exec {path}: ").into_bytes(),
+        cd_prefix: format!("hostside-agent: cd {cwd}: ").into_bytes(),
     };
     let null = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
     if null < 0 {
@@ -506,7 +508,7 @@ pub(crate) struct ChildPlan {
     cwd: CString,
     uid: u32,
     gid: u32,
-    /// `sb-agent: exec <argv0>: ` and `sb-agent: cd <cwd>: ` as bytes.
+    /// `hostside-agent: exec <argv0>: ` and `hostside-agent: cd <cwd>: ` as bytes.
     exec_prefix: Vec<u8>,
     cd_prefix: Vec<u8>,
 }
@@ -521,8 +523,8 @@ impl ChildPlan {
             cwd: req.cwd.clone(),
             uid: req.uid,
             gid: req.gid,
-            exec_prefix: format!("sb-agent: exec {argv0}: ").into_bytes(),
-            cd_prefix: format!("sb-agent: cd {cwd}: ").into_bytes(),
+            exec_prefix: format!("hostside-agent: exec {argv0}: ").into_bytes(),
+            cd_prefix: format!("hostside-agent: cd {cwd}: ").into_bytes(),
         }
     }
 
@@ -542,10 +544,10 @@ impl ChildPlan {
         for (target, src) in [(0, stdin_r), (1, out_w), (2, err_w)] {
             if src == target {
                 if libc::fcntl(target, libc::F_SETFD, 0) < 0 {
-                    fail_child(status_w, b"sb-agent: stdio: ", 127);
+                    fail_child(status_w, b"hostside-agent: stdio: ", 127);
                 }
             } else if libc::dup2(src, target) < 0 {
-                fail_child(status_w, b"sb-agent: stdio: ", 127);
+                fail_child(status_w, b"hostside-agent: stdio: ", 127);
             }
         }
         match status_w {
@@ -576,7 +578,7 @@ impl ChildPlan {
             || libc::setresgid(gid, gid, gid) < 0
             || libc::setresuid(self.uid, self.uid, self.uid) < 0
         {
-            fail_child(status_w, b"sb-agent: the user cannot be taken: ", 126);
+            fail_child(status_w, b"hostside-agent: the user cannot be taken: ", 126);
         }
         if libc::chdir(self.cwd.as_ptr()) < 0 {
             fail_child(status_w, &self.cd_prefix, 1);
@@ -597,7 +599,7 @@ impl ChildPlan {
             0,
         );
         if mem == libc::MAP_FAILED {
-            fail_child(status_w, b"sb-agent: exec: ", 127);
+            fail_child(status_w, b"hostside-agent: exec: ", 127);
         }
         let argv_buf = mem as *mut *const libc::c_char;
         let envp_buf = (mem as *mut u8).add(argv_size) as *mut *const libc::c_char;
@@ -769,12 +771,14 @@ mod tests {
 
     #[test]
     fn defaults() {
-        let env = default_env("/home/sandbox", Some("127.0.0.1:1080"), Some("/run/sb/cap.sock"));
+        let env = default_env("/home/sandbox", Some("127.0.0.1:1080"), Some("/run/hostside/cap.sock"));
         assert_eq!(env["HOME"], "/home/sandbox");
         assert_eq!(env["CARGO_HOME"], "/work/.cargo");
         assert_eq!(env["NPM_CONFIG_CACHE"], "/work/.npm");
         assert_eq!(env["PIP_CACHE_DIR"], "/work/.cache/pip");
-        assert_eq!(env["SB_CAP_SOCK"], "/run/sb/cap.sock");
+        assert_eq!(env["HOSTSIDE_CAP_SOCK"], "/run/hostside/cap.sock");
+        assert_eq!(env["SB_CAP_SOCK"], "/run/hostside/cap.sock"); // compat(HS-36)
+        assert_eq!(env["SB_WORK"], "/work");
         assert_eq!(env["https_proxy"], "http://127.0.0.1:1080");
         assert_eq!(env["ALL_PROXY"], "socks5h://127.0.0.1:1080");
         assert_eq!(env["GIT_TERMINAL_PROMPT"], "0");
@@ -786,7 +790,7 @@ mod tests {
         assert_eq!(env["NO_PROXY"], "localhost,127.0.0.1,::1,sandbox,127.0.1.1");
         assert_eq!(env["no_proxy"], env["NO_PROXY"]);
         assert!(!env.contains_key("HTTPS_PROXY"));
-        assert!(!env.contains_key("SB_CAP_SOCK"));
+        assert!(!env.contains_key("HOSTSIDE_CAP_SOCK"));
     }
 
     #[test]
@@ -811,15 +815,15 @@ mod tests {
     fn the_env_over_the_default() {
         let req: Exec =
             serde_json::from_str(r#"{"argv":["sh"],"env":{"HOME":"/work/x"}}"#).unwrap();
-        let checked = check(req, Some("127.0.0.1:1"), Some("/run/sb/cap.sock")).unwrap();
+        let checked = check(req, Some("127.0.0.1:1"), Some("/run/hostside/cap.sock")).unwrap();
         assert!(checked.env.iter().any(|e| e.to_bytes() == b"HOME=/work/x"));
-        assert!(checked.env.iter().any(|e| e.to_bytes() == b"SB_CAP_SOCK=/run/sb/cap.sock"));
+        assert!(checked.env.iter().any(|e| e.to_bytes() == b"HOSTSIDE_CAP_SOCK=/run/hostside/cap.sock"));
         assert_eq!(checked.cwd.to_bytes(), b"/work");
         assert_eq!(checked.uid, 1000);
         assert_eq!(checked.argv[0].to_bytes(), b"sh");
         let plan = ChildPlan::build(&checked);
-        assert_eq!(plan.exec_prefix, b"sb-agent: exec sh: ");
-        assert_eq!(plan.cd_prefix, b"sb-agent: cd /work: ");
+        assert_eq!(plan.exec_prefix, b"hostside-agent: exec sh: ");
+        assert_eq!(plan.cd_prefix, b"hostside-agent: cd /work: ");
     }
 
     #[test]
@@ -845,17 +849,17 @@ mod tests {
         assert!(serde_json::from_str::<Exec>(r#"{"argv":["true"],"detach":"yes"}"#).is_err());
     }
 
-    /// The broker writes the same type (`sb-proto`'s, the absent fields left out):
+    /// The broker writes the same type (`hostside-proto`'s, the absent fields left out):
     /// what it sends is what the agent checks.
     #[test]
     fn the_broker_s_exec_is_the_agent_s() {
-        let sent = Exec { argv: vec!["make".into()], env: Default::default(), cwd: sb_proto::proto::SANDBOX.into(), uid: 1000, id: None, detach: false };
-        let body = sb_proto::proto::body(&sent);
+        let sent = Exec { argv: vec!["make".into()], env: Default::default(), cwd: hostside_proto::proto::SANDBOX.into(), uid: 1000, id: None, detach: false };
+        let body = hostside_proto::proto::body(&sent);
         assert_eq!(body, br#"{"argv":["make"],"env":{},"cwd":"/work/sandbox","uid":1000}"#);
-        let checked = check(sb_proto::proto::parse(&body).unwrap(), None, None).unwrap();
+        let checked = check(hostside_proto::proto::parse(&body).unwrap(), None, None).unwrap();
         assert_eq!((checked.cwd.to_bytes(), checked.id, checked.detach), (&b"/work/sandbox"[..], None, false));
         let sent = Exec { id: Some("c-7".into()), detach: true, ..sent };
-        let checked = check(sb_proto::proto::parse(&sb_proto::proto::body(&sent)).unwrap(), None, None).unwrap();
+        let checked = check(hostside_proto::proto::parse(&hostside_proto::proto::body(&sent)).unwrap(), None, None).unwrap();
         assert_eq!((checked.id.as_deref(), checked.detach), (Some("c-7"), true));
     }
 
@@ -872,11 +876,11 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::NotFound, "{err}");
 
         // Nonexistent cwd fails via status pipe too.
-        let err = spawn_daemon_as("/bin/true", "/nonexistent-cwd-for-sb-agent-test", "/tmp", None, None, uid, gid).unwrap_err();
+        let err = spawn_daemon_as("/bin/true", "/nonexistent-cwd-for-hostside-agent-test", "/tmp", None, None, uid, gid).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound, "{err}");
 
         // Valid binary succeeds and is reaped cleanly.
-        let pid = spawn_daemon_as("/bin/true", "/tmp", "/tmp", None, Some("/run/sb/cap.sock"), uid, gid).unwrap();
+        let pid = spawn_daemon_as("/bin/true", "/tmp", "/tmp", None, Some("/run/hostside/cap.sock"), uid, gid).unwrap();
         assert!(pid > 0);
     }
 

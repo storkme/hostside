@@ -25,7 +25,7 @@
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-pub use sb_frame::ty;
+pub use hostside_frame::ty;
 
 /// The refusal words, a closed list. Each is the `code` of an `error`
 /// frame; `message` may add the cause, never content.
@@ -53,7 +53,7 @@ pub mod code {
     pub const REFUSED: &str = "refused";
 }
 
-pub use sb_frame::VERSION;
+pub use hostside_frame::VERSION;
 /// The most bytes of an `error` frame's message.
 pub const MESSAGE_MAX: usize = 256;
 /// The workspace, where every file and every command's cwd lives.
@@ -81,7 +81,7 @@ pub fn cut(mut s: String, max: usize) -> String {
 pub struct Ready {
     pub v: u8,
     pub agent: String,
-    /// The agent's build, as `image/build.sh` baked it in (`SB_AGENT_BUILD`: the
+    /// The agent's build, as `image/build.sh` baked it in (`HOSTSIDE_AGENT_BUILD`: the
     /// source's short commit, `+dirty` when the tree was not clean); absent when
     /// the agent was built without it. The runner keeps it as a word and logs it
     /// at the guest's `ready`, so the journal says which image a guest is of.

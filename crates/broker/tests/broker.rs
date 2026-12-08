@@ -307,6 +307,21 @@ async fn runner_errors_are_wrapped_never_raw() {
     assert_eq!((r.status, r.code().as_str()), (403, "broker_quota"));
     assert_eq!(r.json()["error"]["cap"], "capacity");
 
+    // More time than the host gives one session (the runner's `max_lifetime_secs`, two minutes
+    // of the fake's here): the client's to shorten, said with the most. Nothing moved.
+    let name = h.create("assistant", json!({})).await;
+    let expires = |h: &H| h.sql::<i64>(&format!("SELECT expires_ms FROM sandboxes WHERE name = '{name}'"));
+    let before = expires(&h);
+    h.fake.lock().unwrap().limits.max_lifetime_secs = 120;
+    let r = h
+        .call("assistant", "POST", &sb(&name, "/extend"), Some(json!({"ms": 300_000})))
+        .await;
+    assert_eq!((r.status, r.code().as_str()), (400, "broker_bad_request"));
+    let m = r.json()["error"]["message"].as_str().unwrap().to_string();
+    assert_eq!(m, "this host allows at most 2 min per session (the runner's max_lifetime_secs); ask a shorter --timeout or extend less");
+    assert_eq!((h.status_of(&name), expires(&h)), ("running".to_string(), before), "the refused extend moved nothing");
+    h.fake.lock().unwrap().limits.max_lifetime_secs = 86_400;
+
     let name = h.create("assistant", json!({})).await;
     h.fake.lock().unwrap().fail_next = Some((502, json!({"error": {"code": "boot_failed"}})));
     let r = h

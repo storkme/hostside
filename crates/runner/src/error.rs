@@ -17,6 +17,13 @@ impl ApiError {
     pub fn bad_request(message: impl Into<String>) -> ApiError {
         ApiError { status: StatusCode::BAD_REQUEST, code: "bad_request", message: message.into() }
     }
+    /// A deadline further than `max_lifetime_secs` after the session's start: the call asks for
+    /// a longer session than the host gives one. The message is "no deadline further than N s
+    /// after the session's start", and the broker answers from its N (`lifetime_secs_in`,
+    /// crates/broker/src/runner.rs): the words keep that shape.
+    pub fn too_long(message: impl Into<String>) -> ApiError {
+        ApiError { status: StatusCode::BAD_REQUEST, code: "too_long", message: message.into() }
+    }
     pub fn not_found(message: impl Into<String>) -> ApiError {
         ApiError { status: StatusCode::NOT_FOUND, code: "not_found", message: message.into() }
     }

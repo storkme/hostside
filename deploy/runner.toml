@@ -55,11 +55,14 @@ disk_mib_max = 16384
 # every start, and as a `warning:` line of --check-config).
 disks_max_bytes = 107374182400      # the sum of every guest's disk size, running or stopped
 state_reserve_bytes = 10737418240   # a create is refused while the state filesystem has less free
-# No deadline further than this after a sandbox's FIRST start (its create): a stop and resume
-# does not reset it, so it also bounds how late a kept workspace can be resumed. Set it no smaller
-# than the longest time the broker keeps a stopped sandbox ([sweep] persistent_unused_secs and
-# snapshot_expiration_max_ms: 7 days in deploy/config.toml), here that plus a day = 8 days. It is
-# not a session length: one session stays bounded by the broker's per-agent timeout_max_ms.
+# A backstop on one session: no deadline further than this after the session's start, a create's
+# or a resume's, extends included. Every start counts anew, so a kept workspace is resumed however
+# old its create is; how long it is kept is the broker's ([sweep] persistent_unused_secs and
+# snapshot_expiration_max_ms in config.toml). Set it no smaller than the longest session any agent
+# may have: the broker's largest timeout_max_ms (45 min in deploy/config.toml), a whole session,
+# extends included. The broker clamps to that and refuses an extend past it itself, so the
+# runner's `too_long` (which the broker answers as a 400) comes only where the two files
+# disagree. 8 days here, well past it.
 max_lifetime_secs = 691200
 halt_grace_secs = 10
 halt_ack_secs = 2

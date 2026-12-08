@@ -74,10 +74,11 @@ pub struct Meta {
     pub vcpus: u32,
     pub mem_mib: u32,
     pub disk_size_bytes: u64,
-    /// When the sandbox's first session started: no deadline may be further than
-    /// `max_lifetime_secs` from it.
+    /// When the current session was started, at a create or at a start (every start that
+    /// succeeds sets it anew): no deadline may be further than `max_lifetime_secs` from it, so
+    /// that is the most one session lasts, extends included.
     pub session_start_ms: i64,
-    /// When the current (or last) session started.
+    /// When the current (or last) session was booted (its guest said `ready`).
     #[serde(default)]
     pub started_ms: Option<i64>,
     #[serde(default)]

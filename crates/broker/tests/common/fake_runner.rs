@@ -157,6 +157,8 @@ pub struct Vm {
     /// The filesystem's size as the agent has it: the disk's, resized at
     /// every boot (the `resize2fs` of step 2's follow-ups).
     pub fs_mib: i64,
+    /// As the runner's: when the session started, at the create or at the last start.
+    pub session_start_ms: Option<i64>,
     pub started_ms: Option<i64>,
     pub deadline_ms: Option<i64>,
     pub boot_ms: Option<i64>,
@@ -192,6 +194,7 @@ impl Vm {
         json!({
             "id": id, "state": self.state, "vcpus": self.vcpus, "mem_mib": self.mem_mib,
             "disk_size_bytes": self.disk_mib << 20, "disk_used_bytes": self.disk_used_bytes(),
+            "session_start_ms": self.session_start_ms,
             "started_ms": self.started_ms, "deadline_ms": self.deadline_ms, "boot_ms": self.boot_ms,
             "work": self.work, "last_end": self.last_end,
         })
@@ -493,9 +496,13 @@ impl Fake {
         if vcpus > lim.vcpus_max || mem_mib > lim.mem_mib_max {
             return Err(error(StatusCode::TOO_MANY_REQUESTS, "limit", "over a limit of this runner"));
         }
+        // As the runner: a session starts at each boot, and runs at most `max_lifetime_secs` from it.
         let max = lim.max_lifetime_secs * 1000;
-        if deadline_ms <= t || deadline_ms > t + max {
-            return Err(error(StatusCode::BAD_REQUEST, "bad_request", "the deadline is in the past or too far"));
+        if deadline_ms <= t {
+            return Err(error(StatusCode::BAD_REQUEST, "bad_request", "the deadline is in the past"));
+        }
+        if deadline_ms > t + max {
+            return Err(error(StatusCode::BAD_REQUEST, "too_long", &too_far(lim.max_lifetime_secs)));
         }
         let vm = self.vms.get_mut(id).unwrap();
         for c in vm.ws.cmds.values_mut().filter(|c| c.running()) {
@@ -507,6 +514,7 @@ impl Fake {
         vm.mem_mib = mem_mib;
         vm.names = names;
         vm.any_name = any_name;
+        vm.session_start_ms = Some(t);
         vm.started_ms = Some(t);
         vm.deadline_ms = Some(deadline_ms);
         vm.boot_ms = Some(self.boot_ms as i64);
@@ -596,6 +604,13 @@ pub(crate) fn end_vm(vm: &mut Vm, reason: &str, u: &Usage) {
         cmd.exit = Some(json!({"exit_code": null, "lost": true, "ended_ms": t}));
         cmd.wake.1.notify_all();
     }
+}
+
+/// The runner's own words for a `too_long` (`Runtime::check_lifetime`): the broker's `map_err`
+/// reads the limit out of them, and the runner's `a_session_past_max_lifetime_is_too_long`
+/// (crates/runner/tests/api.rs) holds it to the text.
+fn too_far(max_lifetime_secs: i64) -> String {
+    format!("no deadline further than {max_lifetime_secs} s after the session's start")
 }
 
 fn error(status: StatusCode, code: &str, message: &str) -> Response {
@@ -856,6 +871,7 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
                                 mem_mib,
                                 disk_mib: src.disk_mib,
                                 fs_mib: 0,
+                                session_start_ms: None,
                                 started_ms: None,
                                 deadline_ms: None,
                                 boot_ms: None,
@@ -897,6 +913,7 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
                         mem_mib,
                         disk_mib,
                         fs_mib: 0,
+                        session_start_ms: None,
                         started_ms: None,
                         deadline_ms: None,
                         boot_ms: None,
@@ -990,8 +1007,14 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
             if !vm.running() {
                 return refuse(StatusCode::CONFLICT, "conflict", "the guest is not running");
             }
-            if deadline_ms <= t || deadline_ms > t + max || vm.started_ms.is_some_and(|s| deadline_ms > s + max) {
-                return refuse(StatusCode::BAD_REQUEST, "bad_request", "the deadline is in the past or too far");
+            if deadline_ms <= t {
+                return refuse(StatusCode::BAD_REQUEST, "bad_request", "the deadline is in the past");
+            }
+            // From the session's own start, as the runner's `check_lifetime`
+            // (`session_start_ms`, falling back to the boot's end).
+            let start = vm.session_start_ms.or(vm.started_ms);
+            if deadline_ms > t + max || start.is_some_and(|s| deadline_ms > s + max) {
+                return refuse(StatusCode::BAD_REQUEST, "too_long", &too_far(g.limits.max_lifetime_secs));
             }
             vm.deadline_ms = Some(deadline_ms);
             ok(vm.obj(id))

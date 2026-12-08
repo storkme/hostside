@@ -180,7 +180,9 @@ pub struct Limits {
     pub disks_max_bytes: u64,
     /// A create is refused while the state filesystem has less free.
     pub state_reserve_bytes: u64,
-    /// No deadline further than this from a session's start.
+    /// No deadline further than this from a session's start (a create's or a start's): a
+    /// backstop on one session, extends included. No smaller than the broker's largest
+    /// `timeout_max_ms`.
     pub max_lifetime_secs: u64,
     pub halt_grace_secs: u64,
     pub halt_ack_secs: u64,

@@ -501,7 +501,7 @@ cap_front_mem_mib = 32              # each capability front's memory.max
 disk_mib_max = 16384
 disks_max_bytes = 107374182400      # the sum of every guest's disk size, running or stopped
 state_reserve_bytes = 10737418240   # a create is refused while the state filesystem has less free
-max_lifetime_secs = 691200          # no deadline further than this after a sandbox's first start (8 days: the broker's 7-day keep of a stopped sandbox, and a day)
+max_lifetime_secs = 691200          # a backstop on one session: no deadline further than this after the session's start (above the broker's largest timeout_max_ms, by a minute or more)
 halt_grace_secs = 10
 halt_ack_secs = 2
 ready_timeout_secs = 30
@@ -846,8 +846,10 @@ unit's `KillMode=control-group`).
 
 Errors are `{"error":{"code","message"}}`, with a closed `code`:
 `bad_request` (400), `not_found` (404), `exists` (409), `conflict` (409: the
-guest is in the wrong state), `limit` (429: no slot, no memory budget, over a limit, or the
-state filesystem below its reserve), `boot_failed` (502), `internal` (500);
+guest is in the wrong state), `too_long` (400: a deadline further than
+`max_lifetime_secs` after the session's start), `limit` (429: no slot, no
+memory budget, over a limit, or the state filesystem below its reserve),
+`boot_failed` (502), `internal` (500);
 a path that is not the API's, or a method it does not take there, is
 `not_found`.
 
@@ -869,37 +871,46 @@ The entries are passed to the proxy as they are. `"any_name": true` stands for
 | call | body | does | answers |
 |---|---|---|---|
 | `GET /v1/health` | | | `{"version","running","slots_free","mem_budget_mib","mem_budget_free_mib","state_free_bytes","disks_bytes","mem_available_bytes","kvm"}`: `running` counts the guests not stopped; `mem_budget_free_mib` is `mem_budget_mib` less what the guests holding a slot take; `mem_available_bytes` is the lesser of the host's `MemAvailable` and the service cgroup's `memory.max` less `memory.current`; `kvm` is true when `/dev/kvm` is a character device (no sandbox starts without it) |
-| `POST /v1/vms` | `{"id","vcpus","mem_mib","disk":{"new_mib":n} or {"copy_of":"<id>"},"names":[…],"any_name":false,"deadline_ms"}`, and optionally `"principal":{"agent","sandbox","session"}`, `"grants":{…}`, `"cap_enabled":false`, `"daemon_entrypoint":"/opt/bundle/…"`, `"bundle":"<name>"` | claims the id under the map's lock (of two creates of one id, one is `exists` and takes nothing), reserves the disk's bytes (so two creates at once cannot both pass `disks_max_bytes`; released on every failure) and takes a slot; makes the disk (sparse and blank, or a copy of a **stopped** guest's with `cp --reflink=auto --sparse=always`, **holding the source's turn** for the copy, 600 s at most, `cp` killed at the limit); with `cap_enabled`, registers the slot's principal and grants (`set`) and starts the capability front before the boot (a registration the service refuses is `boot_failed`); boots, waits for `ready` | 201, the guest; on any failure everything made is removed, jail and cgroups too (`boot_failed`, 502), unless its process survives SIGKILL: then nothing of it is removed, its record (`starting`, its slot) kept for a restart, its slot taken, and a create of its id is `conflict` until a restart finds the process gone |
+| `POST /v1/vms` | `{"id","vcpus","mem_mib","disk":{"new_mib":n} or {"copy_of":"<id>"},"names":[…],"any_name":false,"deadline_ms"}`, and optionally `"principal":{"agent","sandbox","session"}`, `"grants":{…}`, `"cap_enabled":false`, `"daemon_entrypoint":"/opt/bundle/…"`, `"bundle":"<name>"` | claims the id under the map's lock (of two creates of one id, one is `exists` and takes nothing), reserves the disk's bytes (so two creates at once cannot both pass `disks_max_bytes`; released on every failure) and takes a slot; makes the disk (sparse and blank, or a copy of a **stopped** guest's with `cp --reflink=auto --sparse=always`, **holding the source's turn** for the copy, 600 s at most, `cp` killed at the limit); with `cap_enabled`, registers the slot's principal and grants (`set`) and starts the capability front before the boot (a registration the service refuses is `boot_failed`); boots, waits for `ready` | a deadline further than `max_lifetime_secs` from now is `too_long`, with nothing made; 201, the guest; on any failure everything made is removed, jail and cgroups too (`boot_failed`, 502), unless its process survives SIGKILL: then nothing of it is removed, its record (`starting`, its slot) kept for a restart, its slot taken, and a create of its id is `conflict` until a restart finds the process gone |
 | `GET /v1/vms` | | | `{"vms":[guest…]}` |
 | `GET /v1/vms/{id}` | | | the guest |
-| `POST /v1/vms/{id}/start` | `{"vcpus","mem_mib","names","any_name","deadline_ms","principal","grants","cap_enabled","daemon_entrypoint","bundle"}` | boots a stopped guest on its disk and registers capability fields when enabled | the guest; a failed boot is `boot_failed` and the guest stays stopped, its disk kept |
+| `POST /v1/vms/{id}/start` | `{"vcpus","mem_mib","names","any_name","deadline_ms","principal","grants","cap_enabled","daemon_entrypoint","bundle"}` | boots a stopped guest on its disk, a session of its own (the record's `session_start_ms` is now, however old the create), and registers capability fields when enabled | the guest; a failed boot is `boot_failed` and the guest stays stopped, its disk kept; a deadline further than `max_lifetime_secs` from now is `too_long` |
 | `POST /v1/vms/{id}/stop` | | ends it (*Ending a guest*); keeps the disk. A guest left `stopping` by an end that stopped half-way is taken up and ended | the guest, with `last_end`; `conflict` for a guest that is stopped or `starting` |
 | `POST /v1/vms/{id}/disk` | `{"new_mib"}` | step 3: grows a **stopped** guest's disk (a sparse truncate of `work.ext4`, the record's `disk_size_bytes` with it); within `disk_mib_max`, the growth within `disks_max_bytes`; the agent grows the filesystem at its next boot | the guest; a shrink is `bad_request`, a running guest `conflict`, the same size no change |
-| `POST /v1/vms/{id}/deadline` | `{"deadline_ms"}` | moves the deadline of a running guest (its task re-arms); on a stopped guest it is kept in the record, and a `start` sends its own | the guest |
+| `POST /v1/vms/{id}/deadline` | `{"deadline_ms"}` | moves the deadline of a running guest (its task re-arms); on a stopped guest it is kept in the record, and a `start` sends its own; further than `max_lifetime_secs` after the session's start is `too_long` | the guest |
 | `PUT /v1/vms/{id}/names` | `{"names":[…],"any_name":false}` | the proxy's policy swapped (`{"op":"policy"}`, `ok` awaited); a guest that is not running is `conflict` | the guest |
 | `PUT /v1/vms/{id}/grants` | `{"grants":{…}}` | replaces live capability grants, bumps the registration generation, and revokes the front when a grant is removed or changed | the guest; a stopped or capability-disabled guest is `conflict` |
 | `DELETE /v1/vms/{id}` | | ends it if it runs; removes its disk and record. Also the way out of a record a call left between two states (its task gone without an answer): `stopping` with its session parked, the end is taken up again; `starting` with no session, whatever still runs in the guest's three cgroups is killed through them (`cgroup.kill`, 5 s for the guest's and 2 s for each side's), the jail and the cgroups go, the slot's registration is cleared and the slot freed. A slot kept from an earlier end (*Ending a guest*) is asked about once more the same way | 204; a directory that will not go is `internal`, and the record stays; `conflict` while a slot is kept for a process that is still there (a survivor of SIGKILL, or of the `cgroup.kill` of an unfinished start) |
 | `POST /v1/vms/{id}/open` | `Connection: upgrade`, `Upgrade: hostside-agent` (else `bad_request`) | connects to the agent's port (`CONNECT 2500\n` on `v.sock`, `OK …\n`, a byte at a time), answers 101, then relays bytes both ways until either side closes, reading none | 101, then the agent's protocol (its `ready` frame is the broker's to read) |
 
 **Deadlines**: `deadline_ms` is milliseconds since the Unix epoch on the wire.
-A deadline in the past, or more than `max_lifetime_secs` after the session's
-start (the first start of the sandbox, kept in the record across stops and
-restarts: `session_start_ms`), is `bad_request`. The runner turns it into a
-time on the **monotonic** clock when it takes the call, so a step of the wall
-clock moves nothing; a deadline that passes while a disk is copied is
-`bad_request` too, with nothing kept. At the deadline the guest is ended
+A deadline in the past is `bad_request`. One more than `max_lifetime_secs`
+after the session's start is `too_long` (400). The runner turns the deadline
+into a time on the **monotonic** clock when it takes the call, so a step of
+the wall clock moves nothing; a deadline that passes while a disk is copied
+is `bad_request` too, with nothing kept. At the deadline the guest is ended
 (*Ending a guest*, `reason = "deadline"`), whatever the broker does (H-7),
 including a broker that never connects again. The broker clamps to its caps;
 the runner checks only its own `limits`.
 
-Because the start is the sandbox's first and a stop and resume does not reset
-it, `max_lifetime_secs` is also how long after its create a sandbox can still
-be resumed (a `start` or a deadline change past it is `bad_request`). Set it no
-smaller than the longest time the broker keeps a stopped sandbox: with the
-example's `persistent_unused_secs` and `snapshot_expiration_max_ms` of 7 days,
-691200 (8 days, a day more) lets a kept workspace be resumed on its last day.
-It does not lengthen a session: that stays bounded by the broker's per-agent
-`timeout_max_ms`.
+`max_lifetime_secs` is a backstop on one session. A session starts at the
+create or at a `start`, and every start that succeeds sets the record's
+`session_start_ms` anew, with its `running` record (a start that fails
+leaves the session's before). Before 2026-12-08 it was the create's time,
+kept across stops and restarts; a record from before holds that until the
+guest's next start, and needs no migration. From its start to its deadline,
+every extend included, a session runs at most that long; a stop and a resume spend none of it, so a
+kept workspace is resumed however old its create is. How long it is kept is
+the broker's (`persistent_unused_secs`, `snapshot_expiration_max_ms`), which
+`max_lifetime_secs` no longer has to cover. (A `POST …/deadline` on a
+stopped guest is judged from its last session's start, as the record stands;
+the next `start` sends its own deadline.) Set `max_lifetime_secs` above the
+longest session any agent may have, the broker's largest `timeout_max_ms`,
+by a minute or more: the broker counts a session from the boot's end and
+the runner from its start request, so with the two equal a call can still
+meet the runner's `too_long`. The broker clamps a session to
+`timeout_max_ms` and refuses an extend past it itself; it answers the
+`too_long` `broker_bad_request` (400), naming the host's most.
 
 **The guest object**:
 
@@ -914,8 +925,10 @@ It does not lengthen a session: that stays bounded by the broker's per-agent
 ```
 
 `state` is `starting`, `running`, `stopping` or `stopped`. `disk_used_bytes`
-is what the sparse file holds (`st_blocks × 512`). `started_ms` is the
-current (or last) session's start; `boot_ms` and `work` are its boot's.
+is what the sparse file holds (`st_blocks × 512`). `session_start_ms` is
+when the current session was started, at the create or at a start:
+`max_lifetime_secs` is counted from it. `started_ms` is when its boot was
+done; `boot_ms` and `work` are its boot's.
 `last_end` is `null` until a first session ends, and stays from the session
 before while a new one runs. **Usage of a session**: `cpu_usec` as above;
 `duration_ms` from the runner's monotonic clock, the jailer's start to the

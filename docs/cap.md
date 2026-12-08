@@ -1714,14 +1714,11 @@ refused), sets that ceiling and nothing else. A create that names no `timeout_ms
 so a client asks for the time it wants; a `timeout_ms` above the ceiling is clamped, and the sandbox object's
 `expires_at` shows the effective expiry. `extend_max_ms` stays 300000: a client keeps a long session alive with
 extends of at most five minutes, which is the heartbeat that ends a sandbox whose owner died, and an extend never goes
-past the ceiling. Separately, the runner refuses any deadline later than its `max_lifetime_secs` after the sandbox's
-**first** start, and a resume does not reset that (`docs/runner.md`, *Deadlines*); its default of 86400 would refuse to
-resume a kept workspace a day after its create. The held stack pins it to 691200 (8 days), in the stack only; a plain
-proof's runner keeps the default. The reason: on this stack a stopped persistent sandbox's workspace is not expired (the
-broker's `snapshot_expiration_max_ms` and `[sweep]`'s `persistent_unused_secs` are left at their default, 0: never), so it
-lives as long as the stack, at most `HOSTSIDE_HOLD_MAX_SECS` (604800, 7 days), and 691200 is that plus one day, the longest
-session the knob allows: a workspace made at the stack's start can still be resumed at its end. (A deployment that keeps
-a workspace 7 days, as `deploy/config.toml`'s example does, needs the same number for its own reason.)
+past the ceiling. Separately, the runner refuses any deadline later than its `max_lifetime_secs` after the session's start,
+a resume's as much as a create's (`docs/runner.md`, *Deadlines*): a backstop on one session, never a bound on how late a
+kept workspace is resumed. It has to be at least the longest session the knob allows (86400 s), which the default (86400)
+is exactly; the held stack pins it to 691200 (8 days), well over that, in the stack only, and a plain proof's runner keeps
+the default.
 It stops when `$HOSTSIDE_HOLD_DIR/stop` exists, on SIGTERM, or by itself after `HOSTSIDE_HOLD_MAX_SECS`
 (default 43200), and tears down as a run does; started detached, its log is whatever the start
 redirected stdout to. If the client that started it is killed with `-9`, the container goes on,

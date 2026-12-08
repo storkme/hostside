@@ -408,7 +408,9 @@ async fn read_body(body: Incoming) -> Result<Bytes, RunnerError> {
 /// The broker's refusal for a runner call that failed (the table in
 /// SPEC.md, *Refusals*): `bad_request`, `exists` and `conflict`
 /// are the broker's own fault and say so in the log; `limit` is the host's
-/// room; `not_found` is the caller's (`App::runner_err`: the row is `gone`); the rest
+/// room; `too_long` is a deadline past the host's `max_lifetime_secs` after the
+/// session's start, which the caller can only fix by asking for less;
+/// `not_found` is the caller's (`App::runner_err`: the row is `gone`); the rest
 /// is `broker_upstream`, always 502.
 pub fn map_err(e: RunnerError, what: &str) -> BrokerError {
     match e {
@@ -426,6 +428,12 @@ pub fn map_err(e: RunnerError, what: &str) -> BrokerError {
                 None,
                 )
             }
+            "too_long" => {
+                // The runner's own words stay in the broker's log; of them the limit alone is
+                // kept for the client, when they are the runner's own shape.
+                warn!(runner_status = status, code = %code, message = %message, what, "the runner refused a deadline past its max_lifetime_secs");
+                BrokerError::bad(too_long_message(&message))
+            }
             _ => {
                 // The runner's own words stay in the broker's log.
                 warn!(runner_status = status, code = %code, message = %message, what, "the runner failed a call");
@@ -437,6 +445,25 @@ pub fn map_err(e: RunnerError, what: &str) -> BrokerError {
             BrokerError::upstream(format!("the runner did not answer {what}"))
         }
     }
+}
+
+/// The `max_lifetime_secs` in the runner's `too_long` message ("no deadline further than N s
+/// after the session's start"), when the words are those: a number alone reaches a client,
+/// and a runner of another wording changes the message, never the code.
+fn lifetime_secs_in(message: &str) -> Option<u64> {
+    let digits = message.strip_prefix("no deadline further than ")?.strip_suffix(" s after the session's start")?;
+    digits.parse().ok()
+}
+
+/// What a client can do about a `too_long`: ask for a shorter session. The host's most is said
+/// in whole minutes when it has them, else in seconds.
+fn too_long_message(runner_message: &str) -> String {
+    let allowed = match lifetime_secs_in(runner_message) {
+        Some(secs) if secs % 60 == 0 => format!("at most {} min per session", secs / 60),
+        Some(secs) => format!("at most {secs} s per session"),
+        None => "less per session than was asked for".to_string(),
+    };
+    format!("this host allows {allowed} (the runner's max_lifetime_secs); ask a shorter --timeout or extend less")
 }
 
 #[cfg(test)]
@@ -473,5 +500,68 @@ mod map_err_tests {
         assert!(out.contains("no slot free: 8 of 8 taken"), "{out}");
         // The fields by name: a bare "429" is also in a timestamp's microseconds now and then.
         assert!(out.contains("runner_status=429") && out.contains("code=limit") && out.contains("a create"), "{out}");
+    }
+
+    #[test]
+    fn a_deadline_past_the_host_s_max_lifetime_is_the_caller_s_to_shorten() {
+        // The runner's words, whole: `a_session_past_max_lifetime_is_too_long`
+        // (crates/runner/tests/api.rs) has the runner say this text for an hour's limit.
+        let said = "no deadline further than 3600 s after the session's start";
+        let sink = Sink::default();
+        let w = sink.clone();
+        let log = tracing_subscriber::fmt().with_writer(move || w.clone()).with_ansi(false).finish();
+        let e = tracing::subscriber::with_default(log, || {
+            map_err(RunnerError::Refused { status: 400, code: "too_long".into(), message: said.into() }, "an extend")
+        });
+        assert_eq!((e.status, e.code), (StatusCode::BAD_REQUEST, "broker_bad_request"));
+        assert_eq!(e.upstream, None, "nothing of the runner's travels as fields");
+        assert_eq!(
+            e.message,
+            "this host allows at most 60 min per session (the runner's max_lifetime_secs); ask a shorter --timeout or extend less"
+        );
+        // The runner's words are in the log, and the call that was refused.
+        let out = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        assert!(out.contains("WARN") && out.contains(said) && out.contains("runner_status=400") && out.contains("code=too_long") && out.contains("an extend"), "{out}");
+        // The deploy's limit, said as the docs say it.
+        let e = map_err(RunnerError::Refused { status: 400, code: "too_long".into(), message: "no deadline further than 691200 s after the session's start".into() }, "an extend");
+        assert_eq!(
+            e.message,
+            "this host allows at most 11520 min per session (the runner's max_lifetime_secs); ask a shorter --timeout or extend less"
+        );
+    }
+
+    #[test]
+    fn a_max_lifetime_without_whole_minutes_is_said_in_seconds() {
+        assert_eq!(lifetime_secs_in("no deadline further than 90 s after the session's start"), Some(90));
+        assert_eq!(lifetime_secs_in("no deadline further than 691200 s after the session's start"), Some(691200));
+        for other in ["", "no deadline further than s after the session's start", "no deadline further than 12x s after the session's start", "no deadline further than -5 s after the session's start", "no deadline further than 99999999999999999999 s after the session's start", "no deadline further than 12 s after the session's starts", "no deadline further than 12", "a disk's path, private"] {
+            assert_eq!(lifetime_secs_in(other), None, "{other:?}");
+        }
+        let e = map_err(RunnerError::Refused { status: 400, code: "too_long".into(), message: "no deadline further than 90 s after the session's start".into() }, "a resume");
+        assert_eq!(e.code, "broker_bad_request");
+        assert_eq!(e.message, "this host allows at most 90 s per session (the runner's max_lifetime_secs); ask a shorter --timeout or extend less");
+    }
+
+    /// A runner whose words are not the shape: the code is mapped all the same, and nothing of
+    /// its text reaches the client.
+    #[test]
+    fn a_too_long_of_other_words_is_still_bad_request_and_names_no_number() {
+        let e = map_err(RunnerError::Refused { status: 400, code: "too_long".into(), message: "a disk's path, private".into() }, "a create");
+        assert_eq!((e.status, e.code), (StatusCode::BAD_REQUEST, "broker_bad_request"));
+        assert_eq!(e.message, "this host allows less per session than was asked for (the runner's max_lifetime_secs); ask a shorter --timeout or extend less");
+        assert!(!e.message.contains("private"));
+    }
+
+    #[test]
+    fn a_past_deadline_is_still_the_broker_s_own_fault() {
+        let sink = Sink::default();
+        let w = sink.clone();
+        let log = tracing_subscriber::fmt().with_writer(move || w.clone()).with_ansi(false).finish();
+        let e = tracing::subscriber::with_default(log, || {
+            map_err(RunnerError::Refused { status: 400, code: "bad_request".into(), message: "the deadline is in the past".into() }, "a resume")
+        });
+        assert_eq!((e.status, e.code), (StatusCode::INTERNAL_SERVER_ERROR, "broker_internal"));
+        let out = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        assert!(out.contains("the broker made a call the runner refused"), "{out}");
     }
 }

@@ -1560,14 +1560,11 @@ refused), sets that ceiling and nothing else. A create that names no <code>timeo
 so a client asks for the time it wants; a <code>timeout_ms</code> above the ceiling is clamped, and the sandbox object's
 <code>expires_at</code> shows the effective expiry. <code>extend_max_ms</code> stays 300000: a client keeps a long session alive with
 extends of at most five minutes, which is the heartbeat that ends a sandbox whose owner died, and an extend never goes
-past the ceiling. Separately, the runner refuses any deadline later than its <code>max_lifetime_secs</code> after the sandbox's
-<strong>first</strong> start, and a resume does not reset that (<code>docs/runner.md</code>, <em>Deadlines</em>); its default of 86400 would refuse to
-resume a kept workspace a day after its create. The held stack pins it to 691200 (8 days), in the stack only; a plain
-proof's runner keeps the default. The reason: on this stack a stopped persistent sandbox's workspace is not expired (the
-broker's <code>snapshot_expiration_max_ms</code> and <code>[sweep]</code>'s <code>persistent_unused_secs</code> are left at their default, 0: never), so it
-lives as long as the stack, at most <code>HOSTSIDE_HOLD_MAX_SECS</code> (604800, 7 days), and 691200 is that plus one day, the longest
-session the knob allows: a workspace made at the stack's start can still be resumed at its end. (A deployment that keeps
-a workspace 7 days, as <code>deploy/config.toml</code>'s example does, needs the same number for its own reason.)
+past the ceiling. Separately, the runner refuses any deadline later than its <code>max_lifetime_secs</code> after the session's start,
+a resume's as much as a create's (<code>docs/runner.md</code>, <em>Deadlines</em>): a backstop on one session, never a bound on how late a
+kept workspace is resumed. It has to be at least the longest session the knob allows (86400 s), which the default (86400)
+is exactly; the held stack pins it to 691200 (8 days), well over that, in the stack only, and a plain proof's runner keeps
+the default.
 It stops when <code>$HOSTSIDE_HOLD_DIR/stop</code> exists, on SIGTERM, or by itself after <code>HOSTSIDE_HOLD_MAX_SECS</code>
 (default 43200), and tears down as a run does; started detached, its log is whatever the start
 redirected stdout to. If the client that started it is killed with <code>-9</code>, the container goes on,

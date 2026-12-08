@@ -397,10 +397,19 @@ impl Runtime {
         Ok(Instant::now() + Duration::from_millis((deadline_ms - now) as u64))
     }
 
+    /// `max_lifetime_secs` is a backstop on one session: from its start to its deadline, every
+    /// extend included, a session runs at most that long. The start is the create's or the last
+    /// one's (`session_start_ms`), and every start that succeeds sets it anew, so a kept guest
+    /// is resumed however old its create is. Past it is `too_long`, a refusal of its own, which
+    /// the broker answers as the client's to fix: it reads the limit from the number in these
+    /// words, so they keep their shape.
     fn check_lifetime(&self, deadline_ms: i64, session_start_ms: i64) -> Result<(), ApiError> {
         let max = self.cfg.limits.max_lifetime_secs.saturating_mul(1000);
         if deadline_ms > session_start_ms.saturating_add(max as i64) {
-            return Err(ApiError::bad_request(format!("no deadline further than {} s after the session's start", self.cfg.limits.max_lifetime_secs)));
+            // The broker's `map_err` parses these words for the number (`lifetime_secs_in`,
+            // crates/broker/src/runner.rs), so their shape is the two's.
+            // `a_session_past_max_lifetime_is_too_long` (tests/api.rs) holds the whole text.
+            return Err(ApiError::too_long(format!("no deadline further than {} s after the session's start", self.cfg.limits.max_lifetime_secs)));
         }
         Ok(())
     }
@@ -558,8 +567,10 @@ impl Runtime {
         Ok((Some(p), grants))
     }
 
-    /// Boots a guest on its disk with its slot: the record's `starting` is the caller's. On a
-    /// failure the launcher has removed what it made; the caller decides what else goes.
+    /// Boots a guest on its disk with its slot: the record's `starting` is the caller's, and
+    /// the `running` one is written here, with `session_start_ms`, the start the caller checked
+    /// the deadline against. On a failure the launcher has removed what it made; the caller
+    /// decides what else goes.
     #[allow(clippy::too_many_arguments)]
     async fn boot(
         self: &Arc<Self>,
@@ -569,6 +580,7 @@ impl Runtime {
         mem_mib: u32,
         policy: &Policy,
         deadline: Instant,
+        session_start_ms: i64,
         daemon_entrypoint: Option<String>,
         bundle: Option<&Path>,
         cap_enabled: bool,
@@ -604,6 +616,7 @@ impl Runtime {
             m.state = State::Running;
             m.vcpus = vcpus;
             m.mem_mib = mem_mib;
+            m.session_start_ms = session_start_ms;
             m.started_ms = Some(now_ms());
             m.boot_ms = Some(booted.boot_ms);
             m.work = booted.work.map(str::to_string);
@@ -755,6 +768,7 @@ impl Runtime {
                 req.mem_mib,
                 &req.policy,
                 deadline,
+                now,
                 req.daemon_entrypoint,
                 bundle_path.as_deref(),
                 req.cap_enabled,
@@ -804,7 +818,13 @@ impl Runtime {
         if Instant::now() >= deadline {
             return Err(ApiError::bad_request("the deadline is in the past"));
         }
-        self.check_lifetime(req.deadline_ms, guest.meta().session_start_ms)?;
+        // A session starts here, as at a create: its deadline is bounded from now, and the
+        // record's `session_start_ms` will say so for the extends that follow, whatever it said
+        // of the session before (a kept guest's create may be days old). The boot writes it,
+        // with the `running` record: a start that fails, at whatever step, leaves the record of
+        // the session before, as a start that never finished does.
+        let now = now_ms();
+        self.check_lifetime(req.deadline_ms, now)?;
         if self.slot_kept_by(id) {
             return Err(ApiError::conflict("a process of this guest's last session survived SIGKILL: its slot and jail stay until the runner restarts"));
         }
@@ -842,6 +862,7 @@ impl Runtime {
                 req.mem_mib,
                 &req.policy,
                 deadline,
+                now,
                 req.daemon_entrypoint,
                 bundle_path.as_deref(),
                 req.cap_enabled,

@@ -119,13 +119,12 @@
 #                      nothing else: extend_max_ms stays 300000, so a client keeps a long session alive
 #                      by extends of at most 5 minutes, the heartbeat that ends a sandbox whose owner
 #                      died. Separately, the runner refuses any deadline later than its max_lifetime_secs
-#                      after the sandbox's FIRST start (a resume does not reset that); this stack pins
-#                      it to 691200 (8 days) so that a kept workspace can be resumed for as long as the
-#                      stack lives: a stopped persistent sandbox's workspace is not expired here (the
-#                      broker's snapshot_expiration_max_ms and [sweep] persistent_unused_secs are
-#                      left at their default, 0: never), the stack lives at most HOSTSIDE_HOLD_MAX_SECS =
-#                      604800 (7 days), and 691200 is that plus one day, the longest session the knob
-#                      allows. The plain proof keeps the runner's default (86400).
+#                      after a session's start, a resume's as much as a create's (a backstop on one
+#                      session; how late a kept workspace is resumed is not the runner's). It must be
+#                      at least the longest session the knob allows (86400 s), which the runner's
+#                      default is exactly; this stack pins it to 691200 (8 days), well over that, as
+#                      it was when it also bounded how late a kept workspace could be resumed. A plain
+#                      proof's runner keeps the default.
 #   HOSTSIDE_HOLD_MAX_SECS   with HOSTSIDE_HOLD: the stack stops by itself after this many seconds, 1 to
 #                      604800 (default 43200, 12 h; read as base 10, so 08 is 8), as if the stop file had appeared; the block says when.
 #                      If the client that started the script (the docker client, which has
@@ -559,12 +558,12 @@ mem_budget_mib = 3072
 state_reserve_bytes = 536870912
 EOF
 
-    # HOSTSIDE_HOLD only: the runner counts max_lifetime_secs from a sandbox's FIRST start and a resume does not reset it, so
-    # the default (86400) would refuse to resume a kept workspace more than a day after its create. Here a kept
-    # workspace is never expired (the broker's snapshot_expiration_max_ms and [sweep] persistent_unused_secs are
-    # their default, 0), so it lives as long as the stack, at most HOSTSIDE_HOLD_MAX_SECS = 604800 s; 691200 s is that plus
-    # one day (the longest session the knob allows), so a workspace made at the stack's start can be resumed at its
-    # end. The plain proof's runner.toml is as it was.
+    # HOSTSIDE_HOLD only: the runner's max_lifetime_secs is a backstop on one session, from its start (a create's or a
+    # resume's), so it must be at least the longest session the knob allows (HOSTSIDE_HOLD_SESSION_MAX_SECS, 86400 s at
+    # most), which the default (86400) is exactly. It is pinned to 691200 s (8 days) here, well over it, as it was
+    # when it also bounded how late a kept workspace could be resumed (it no longer does: a kept workspace is never
+    # expired here, the broker's snapshot_expiration_max_ms and [sweep] persistent_unused_secs being their default, 0,
+    # and is resumed as long as the stack lives, at most HOSTSIDE_HOLD_MAX_SECS). The plain proof's runner.toml is as it was.
     HOLD_RUNNER_LIFETIME_SECS=691200
     [ -z "${HOSTSIDE_HOLD:-}" ] || sed -i "/^state_reserve_bytes = /a max_lifetime_secs = $HOLD_RUNNER_LIFETIME_SECS" /etc/hostside/runner.toml
     # HOSTSIDE_HOLD_MEM_MB_MAX / HOSTSIDE_HOLD_DISK_MB_MAX: bigger sandboxes for `dev`. The broker's ceilings are `dev`'s mem_mib_max and
@@ -1502,7 +1501,7 @@ sizes      dev's ceilings: ${HOSTSIDE_HOLD_MEM_MB_MAX:-1024} MB memory, ${HOSTSI
            a guest's disk is a sparse file: it grows in this container's filesystem as the guest writes, so the real limit is the host's disk under it, not df here
 session    the broker's ceiling is $((${HOSTSIDE_HOLD_SESSION_MS:-1800000} / 1000)) s from the latest create or resume (HOSTSIDE_HOLD_SESSION_MAX_SECS; timeout_max_ms);
            a create with no timeout_ms gets 300 s, so ask for the time you want; kept alive by extends of at most 300 s (extend_max_ms);
-           the runner refuses a deadline over $HOLD_RUNNER_LIFETIME_SECS s after a sandbox's first start (pinned here; its default is 86400)
+           the runner refuses a deadline over $HOLD_RUNNER_LIFETIME_SECS s after a session's start (pinned here; its default is 86400)
 $code_host_text
 $model_text
 grants     $grants_text

@@ -383,8 +383,9 @@ status keys and the refusal codes. In short:
 - Extend is clamped to `extend_max_ms` and to what is left of the session's
   lifetime: with every extend, a session runs at most `timeout_max_ms`.
   Past that, `broker_quota` (`cap: "lifetime"`); a stop and resume starts a
-  new session (the runner's `max_lifetime_secs`, counted from the sandbox's
-  first start and not reset by a resume, still bounds how late it can resume).
+  new session. The runner's `max_lifetime_secs` is a backstop on one session,
+  counted from each start: it never limits how late a kept workspace is
+  resumed.
 - Stop returns the sandbox object plus `usage` (`active_cpu_ms`,
   `duration_ms`, `ingress_bytes`, `egress_bytes`) for the session it
   stopped. A persistent sandbox keeps its workspace (its `snapshot`) until

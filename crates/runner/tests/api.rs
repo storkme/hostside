@@ -264,7 +264,7 @@ async fn ids_names_and_limits() {
         (format!(r#"{{"id":"v-2","vcpus":1,"mem_mib":1024,"disk":{{"new_mib":64}},"names":["NoDot"],"any_name":false,"deadline_ms":{}}}"#, soon), "bad_request"),
         (format!(r#"{{"id":"v-2","vcpus":1,"mem_mib":1024,"disk":{{"new_mib":64}},"names":["127.0.0.1"],"any_name":false,"deadline_ms":{}}}"#, soon), "bad_request"),
         (format!(r#"{{"id":"v-2","vcpus":1,"mem_mib":1024,"disk":{{"copy_of":"nope"}},"names":[],"any_name":false,"deadline_ms":{}}}"#, now_ms() + 60_000), "not_found"),
-        (format!(r#"{{"id":"v-2","vcpus":1,"mem_mib":1024,"disk":{{"new_mib":64}},"names":[],"any_name":false,"deadline_ms":{}}}"#, now_ms() + 3600 * 1000 + 5_000), "bad_request"),
+        (format!(r#"{{"id":"v-2","vcpus":1,"mem_mib":1024,"disk":{{"new_mib":64}},"names":[],"any_name":false,"deadline_ms":{}}}"#, now_ms() + 3600 * 1000 + 5_000), "too_long"), // a session over max_lifetime_secs (an hour here)
     ] {
         let (status, _, resp) = http(&sock, "POST", "/v1/vms", Some(&body), &[]);
         let text = String::from_utf8_lossy(&resp).to_string();
@@ -325,6 +325,128 @@ async fn deadlines_end_the_guest_whatever_the_broker_does() {
     assert_eq!(status, 200);
     let v = wait_state(&sock, "v-3", "stopped", Duration::from_secs(10)).await;
     assert_eq!(v["last_end"]["reason"], "deadline");
+}
+
+/// `max_lifetime_secs` bounds one session, from its own start: a guest whose create is older
+/// than that is resumed as any other (a kept workspace lives as long as it is used), and the
+/// session it then runs is bounded from the resume, not from the create.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_guest_is_resumed_whatever_the_age_of_its_create() {
+    let mut limits = Limits::default();
+    limits.max_lifetime_secs = 3600;
+    let (dir, rt, _fake, server, sock) = setup("lifetime-resume", limits, None);
+    let (status, v) = create(&sock, "v-1", now_ms() + 60_000);
+    assert_eq!(status, 201, "{v}");
+    let created = v["session_start_ms"].as_i64().unwrap();
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-1/stop", None, &[]);
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+
+    // A create ten days back: the record says so on disk too, as one an older runner wrote.
+    let ten_days_ago = created - 10 * 86_400_000;
+    let g = rt.get("v-1").unwrap();
+    g.update(|m| m.session_start_ms = ten_days_ago);
+    g.persist();
+    let record = std::fs::read(dir.path().join("state/vms/v-1/meta.json")).unwrap();
+    assert_eq!(json(&record)["session_start_ms"], ten_days_ago);
+
+    // Resumed all the same, for a minute: the session starts now, and the record says so.
+    let before = now_ms();
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-1/start", Some(&start_body()), &[]);
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let v = json(&body);
+    let started = v["session_start_ms"].as_i64().unwrap();
+    assert!(before <= started && started <= now_ms(), "the session's start is this start: {started}");
+    let record = std::fs::read(dir.path().join("state/vms/v-1/meta.json")).unwrap();
+    assert_eq!(json(&record)["session_start_ms"], started, "the record on disk says so too");
+
+    // That session has the hour from its own start: an extend past it is `too_long` and moves
+    // nothing; one within it moves the deadline.
+    let past = started + 3600 * 1000 + 1;
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-1/deadline", Some(&format!(r#"{{"deadline_ms":{past}}}"#)), &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (400, "too_long"), "{}", String::from_utf8_lossy(&body));
+    assert_eq!(get(&sock, "v-1")["deadline_ms"], v["deadline_ms"], "the deadline did not move");
+    let within = now_ms() + 3_000_000;
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-1/deadline", Some(&format!(r#"{{"deadline_ms":{within}}}"#)), &[]);
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(json(&body)["deadline_ms"], within);
+    let (status, _, _) = http(&sock, "DELETE", "/v1/vms/v-1", None, &[]);
+    assert_eq!(status, 204);
+    server.abort();
+}
+
+/// What stays refused: a session asked to run for more than `max_lifetime_secs`, at a create, a
+/// start or an extend. It is `too_long`, a code of its own, and nothing moves. The words are
+/// asserted whole, for the hour's limit: the broker's `map_err` (crates/broker/src/runner.rs)
+/// reads the number out of them (`lifetime_secs_in`) to answer the client, and its test says
+/// this same text, so a change of them is a change there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_past_max_lifetime_is_too_long() {
+    let mut limits = Limits::default();
+    limits.max_lifetime_secs = 3600;
+    let (_dir, rt, _fake, server, sock) = setup("lifetime-limit", limits, None);
+    let far = now_ms() + 3600 * 1000 + 60_000;
+    let too_long = |status: u16, body: &[u8]| {
+        let e = &json(body)["error"];
+        assert_eq!((status, e["code"].as_str().unwrap(), e["message"].as_str().unwrap()), (400, "too_long", "no deadline further than 3600 s after the session's start"), "{}", String::from_utf8_lossy(body));
+    };
+    let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&create_body("v-2", far)), &[]);
+    too_long(status, &body);
+    let (status, v) = create(&sock, "v-1", now_ms() + 60_000);
+    assert_eq!(status, 201, "{v}");
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-1/deadline", Some(&format!(r#"{{"deadline_ms":{far}}}"#)), &[]);
+    too_long(status, &body);
+    assert_eq!(get(&sock, "v-1")["deadline_ms"], v["deadline_ms"], "the deadline did not move");
+
+    // Stopped, then a start that asks for as much: refused, and the guest is as it was.
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-1/stop", None, &[]);
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let stopped = get(&sock, "v-1");
+    let start = format!(r#"{{"vcpus":1,"mem_mib":512,"names":[],"any_name":false,"deadline_ms":{far}}}"#);
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-1/start", Some(&start), &[]);
+    too_long(status, &body);
+    assert_eq!(get(&sock, "v-1"), stopped, "a refused start changes nothing");
+    assert_eq!(rt.slots_held(), vec![None, None]);
+    assert!(rt.get("v-2").is_err(), "the refused create made nothing");
+    // The hour is a whole session's: a start within it runs.
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-1/start", Some(&start_body()), &[]);
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let (status, _, _) = http(&sock, "DELETE", "/v1/vms/v-1", None, &[]);
+    assert_eq!(status, 204);
+    server.abort();
+}
+
+/// A start that fails after its deadline was checked leaves the record's `session_start_ms`
+/// where it was: the new session's start is written with its `running` record alone, so a
+/// guest whose start failed still says the session before, on disk too, until a start runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_that_fails_leaves_the_session_s_start_as_it_was() {
+    let (dir, _rt, fake, server, sock) = setup("lifetime-failed-start", Limits::default(), None);
+    let (status, v) = create(&sock, "v-1", now_ms() + 60_000);
+    assert_eq!(status, 201, "{v}");
+    let created = v["session_start_ms"].as_i64().unwrap();
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-1/stop", None, &[]);
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let on_disk = || json(&std::fs::read(dir.path().join("state/vms/v-1/meta.json")).unwrap());
+
+    fake.set(|b| b.fail_boot = true);
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-1/start", Some(&start_body()), &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (502, "boot_failed"), "{}", String::from_utf8_lossy(&body));
+    assert_eq!(get(&sock, "v-1")["state"], "stopped");
+    assert_eq!(get(&sock, "v-1")["session_start_ms"], created, "the guest says the session before");
+    assert_eq!(on_disk()["state"], "stopped");
+    assert_eq!(on_disk()["session_start_ms"], created, "and so does the record on disk");
+
+    // The start that runs is the one the record says.
+    fake.set(|b| b.fail_boot = false);
+    let before = now_ms();
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-1/start", Some(&start_body()), &[]);
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let started = json(&body)["session_start_ms"].as_i64().unwrap();
+    assert!(before <= started && started <= now_ms(), "{started}");
+    assert_eq!(on_disk()["session_start_ms"], started, "the record on disk says so too");
+    let (status, _, _) = http(&sock, "DELETE", "/v1/vms/v-1", None, &[]);
+    assert_eq!(status, 204);
+    server.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -510,7 +510,7 @@ which may name a path of its host's, stays in the broker's log).
 
 | code | HTTP | when |
 |---|---|---|
-| `broker_bad_request` | 400 | malformed JSON, a bad ID, a bad field type; a body the agent judged malformed (a path not under `/work`); a request's body that did not arrive within 60 s |
+| `broker_bad_request` | 400 | malformed JSON, a bad ID, a bad field type; a body the agent judged malformed (a path not under `/work`); a request's body that did not arrive within 60 s; a session or an extend longer than the host allows one session (the runner's `too_long`; the message names the host's most, so the client asks for less) |
 | `broker_unknown_profile` | 400 | the profile isn't one of this agent's |
 | `broker_refused` | 403 | a forbidden field or value (env on persistent, an unknown create field, a `source` that isn't git or from, …); an upload the agent refused whole (`reason`: `escape`, `unsupported_entry`) |
 | `broker_widen` | 403 | a profile change the agent's `widen` rule doesn't allow |
@@ -552,6 +552,7 @@ How the runner's and the agent's words map:
 | runner | `bad_request`, `exists`, `conflict` | `broker_internal` (the broker built a bad call), logged; `conflict` on `open` (the guest is not running) is `broker_not_running` |
 | runner | `not_found` | the row `gone` (with the sweep's notice), then `broker_not_found` |
 | runner | `limit` | `broker_quota`, `cap: "capacity"` |
+| runner | `too_long` (a deadline past the host's `max_lifetime_secs` after the session's start: a create's or a resume's, extends included) | `broker_bad_request`, "this host allows at most N min per session (the runner's max_lifetime_secs); ask a shorter --timeout or extend less"; of the runner's message only its number is read, for N |
 | runner | `boot_failed`, `internal`, any other, unreachable | `broker_upstream` |
 | agent | `too_many` | `broker_quota`, `cap: "detached"` |
 | agent | `disk_full` | `broker_disk_full` |
@@ -591,7 +592,14 @@ How the runner's and the agent's words map:
   `broker_quota` (`cap: "lifetime"`). A resume starts a new session, and
   with it a new lifetime; a non-persistent sandbox can't be resumed, so it
   needs a new sandbox. The runner enforces the deadline whatever the broker
-  does (H-7).
+  does (H-7). The runner has a backstop of its own, `max_lifetime_secs` from
+  each session's start (a resume's as much as a create's, so a kept
+  workspace is resumed however old its create is): a deadline past it is its
+  `too_long`, answered `broker_bad_request`. The broker counts a session
+  from the boot's end and the runner from its start request, so the two set
+  equal can still meet the `too_long`: set `max_lifetime_secs` above the
+  largest `timeout_max_ms`, by a minute or more (docs/config-map.md), and no
+  call meets it.
 - **Long calls past `long_calls_max` are refused** with `broker_quota`, at
   once and before the agent is asked (see *Long calls*).
 - **Log retention** (step 3): the agent keeps the logs of the **64** most

@@ -421,7 +421,9 @@ pub enum Commands {
     #[command(
         about = "Create a sandbox and print its name",
         long_about = "Creates a sandbox, waits until it runs, and prints its name, so \
-                      `box=$(hostside new)` works. What you leave out (sizes, the session's \
+                      `box=$(hostside new)` works. Without --timeout or --json, it also \
+                      says on stderr when the sandbox ends (`expires in 4m59s (--timeout \
+                      to change)`). What you leave out (sizes, the session's \
                       time, the profile, the grants) comes from the broker's config for your \
                       agent, and what you give, the broker may clamp to your caps (`hostside \
                       status`).\n\

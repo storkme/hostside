@@ -29,6 +29,7 @@ max_vcpus = 2
 budget = "assistant"
 listen = { path = "/run/hostside/assistant/api.sock", uid = "assistant-watch" }
 timeout_max_ms = 2700000
+timeout_default_ms = 300000   # 5 min: a create without --timeout; at most timeout_max_ms
 disk_mib_default = 2048
 ```
 

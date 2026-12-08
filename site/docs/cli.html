@@ -178,7 +178,9 @@ hostside ls -q
 hostside show sw-dev-1
 </code></pre>
 <p><strong><code>new</code></strong>: creates a sandbox, waits until it runs, and prints its name, so
-<code>box=$(hostside new)</code> works. <code>--task TEXT</code> (a label of yours: 1 to 32 of <code>a-z</code>,
+<code>box=$(hostside new)</code> works. It says on stderr when the sandbox ends
+(<code>expires in 5m (--timeout to change)</code>), unless you gave <code>--timeout</code> or
+<code>--json</code>. <code>--task TEXT</code> (a label of yours: 1 to 32 of <code>a-z</code>,
 <code>0-9</code> and <code>-</code>, the broker's rule; hostside checks it, so any other is a usage
 error), <code>--profile NAME</code>, <code>--keep</code> (a
 persistent sandbox: its workspace is kept when it stops), <code>--keep-for DURATION</code> (how long a stopped kept workspace lasts), <code>--vcpus N</code>, <code>--mem SIZE</code>, <code>--disk SIZE</code>, <code>--timeout DURATION</code> (the session's), <code>--grant NAME</code>

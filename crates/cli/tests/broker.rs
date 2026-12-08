@@ -57,6 +57,33 @@ async fn hs(sock: &Path, args: &[&str]) -> Out {
     hs_in(sock, args, b"").await
 }
 
+/// Seconds in the hint `new` prints (`expires in 4m59s (--timeout to change)`):
+/// the duration's shape is `units::fmt_ms`'s.
+fn hint_secs(stderr: &str) -> u64 {
+    let d = stderr
+        .trim()
+        .strip_prefix("expires in ")
+        .and_then(|t| t.strip_suffix(" (--timeout to change)"))
+        .unwrap_or_else(|| panic!("{stderr:?}"));
+    let (mut n, mut total) = (0u64, 0u64);
+    for c in d.chars() {
+        match c {
+            '0'..='9' => n = n * 10 + u64::from(c as u8 - b'0'),
+            'm' => {
+                total += n * 60;
+                n = 0;
+            }
+            's' => {
+                total += n;
+                n = 0;
+            }
+            _ => panic!("{d:?} is not a printed duration"),
+        }
+    }
+    assert_eq!(n, 0, "{d:?}");
+    total
+}
+
 fn program(h: &H, argv0: &str, p: Program) {
     h.fake.lock().unwrap().programs.insert(argv0.into(), p);
 }
@@ -168,6 +195,55 @@ async fn sandboxes_commands_and_refusals() {
     assert_eq!((o.code, o.stdout.as_str()), (0, ""), "{o:?}");
     let o = hs(&sock, &["show", &name]).await;
     assert!(o.code == 1 && o.stderr.contains("broker_not_found"), "{o:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_says_when_the_sandbox_expires() {
+    let h = start().await;
+    let sock = h.sock("assistant");
+
+    // Without --timeout: the name alone on stdout, the expiry beside it on
+    // stderr (this agent's default is 5 min).
+    let o = hs(&sock, &["new", "--task", "hint"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let name = o.stdout.trim().to_string();
+    assert!(name.starts_with("sw-assistant-"), "{o:?}");
+    assert_eq!(o.stdout, format!("{name}\n"), "{o:?}");
+    assert_eq!(o.stderr.lines().count(), 1, "{o:?}");
+    let dur = hint_secs(&o.stderr);
+    // expires_at is whole seconds and the create takes time: just under 5m.
+    assert!((290..=300).contains(&dur), "{o:?}");
+
+    // --json: the broker's answer as it came, the expiry in it; nothing added.
+    let o = hs(&sock, &["--json", "new", "--task", "hint-json"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    assert!(o.stderr.is_empty(), "{o:?}");
+    let v: Value = serde_json::from_str(&o.stdout).unwrap_or_else(|e| panic!("{e}: {o:?}"));
+    assert!(v["expires_at"].is_string(), "{o:?}");
+
+    // With --timeout: no hint, the caller chose.
+    let o = hs(&sock, &["new", "--task", "own-timeout", "--timeout", "10m"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    assert_eq!(o.stderr, "", "{o:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_hints_at_the_agents_timeout_default() {
+    // This agent's timeout_default_ms is 7m30s: the hint names it, not 5m.
+    let h = start_with(|s| {
+        s.replace(
+            "timeout_max_ms = 2700000",
+            "timeout_max_ms = 2700000\ntimeout_default_ms = 450000",
+        )
+    })
+    .await;
+    let sock = h.sock("assistant");
+
+    let o = hs(&sock, &["new", "--task", "hint-default"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let dur = hint_secs(&o.stderr);
+    // expires_at is whole seconds and the create takes time: just under 7m30s.
+    assert!((440..=450).contains(&dur), "{o:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

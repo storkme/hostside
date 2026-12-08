@@ -411,9 +411,22 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
         Cmd::Show { name } => show!(Method::GET, sb(&name, ""), None, show::sandbox),
         Cmd::New(n) => {
             let body = create_body(&n);
-            show!(Method::POST, "/v1/sandboxes", Some(&body), |v: &Value| {
-                format!("{}\n", v.get("name").and_then(Value::as_str).unwrap_or(""))
-            })
+            let (v, bytes) = c.json(Method::POST, "/v1/sandboxes", Some(&body)).await?;
+            if json_out {
+                raw(&bytes);
+            } else {
+                let name = v.get("name").and_then(Value::as_str).unwrap_or("");
+                out(&format!("{name}\n"));
+                // A create without --timeout ends when the agent's default says
+                // so (5 min unless timeout_default_ms sets another): say when,
+                // on stderr, so stdout stays the name alone.
+                if n.timeout_ms.is_none() {
+                    if let Some(t) = v.get("expires_at").and_then(Value::as_str) {
+                        eprintln!("expires {} (--timeout to change)", units::when(t));
+                    }
+                }
+            }
+            Ok(0)
         }
         Cmd::Stop { name } => show!(Method::POST, sb(&name, "/stop"), None, show::stopped),
         Cmd::Rm { name } => {

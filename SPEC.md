@@ -685,7 +685,8 @@ request itself, and **always sets**:
   disk_mib}` (default `disk_mib_default`), or for `source.from`, `{"copy_of":
   <the source's guest>}` (its size is the source's); the create profile's
   `names` (`allow-all` is `any_name`); `deadline_ms`, now plus the clamped
-  `timeout_ms` (default the smaller of `timeout_max_ms` and 5 minutes).
+  `timeout_ms` (default `timeout_default_ms`, else the smaller of
+  `timeout_max_ms` and 5 minutes).
 - Then, over `open`, as the sandbox user: `mkdir -p /work/sandbox`, and for
   `source.git`, `git clone --depth <depth, default 1> --no-recurse-submodules
   [--branch <revision>] -- <url> /work/sandbox`, a plain exec under the

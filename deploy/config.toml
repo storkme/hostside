@@ -110,6 +110,7 @@ max_persistent = 4
 # persistent_unused_secs = 0             # this agent's own idle expiry, overriding [sweep]'s (0: never)
 timeout_max_ms = 2700000      # 45 min: a session's whole lifetime, extends included
 extend_max_ms = 600000        # per extend
+timeout_default_ms = 300000   # 5 min: a create without --timeout; at most timeout_max_ms
 long_calls_max = 24           # calls a client may hold open at once (an attached command's stream, a wait, a logs stream, a file read); SPEC.md, Long calls
 # Per-agent sizes of a sandbox (MiB): what a create gets, and the most it may ask.
 # A create's memory is 512 MiB when it asks for none (the code's default too).
@@ -144,6 +145,7 @@ persistent_allowed = true
 max_persistent = 3
 timeout_max_ms = 1800000      # 30 min, extends included
 extend_max_ms = 600000
+timeout_default_ms = 300000   # 5 min: a create without --timeout; at most timeout_max_ms
 long_calls_max = 24
 mem_mib_max = 1536            # this client builds: more memory and disk than the assistant's; the example runner allows 1536 a guest
 mem_mib_default = 512
@@ -164,6 +166,7 @@ persistent_allowed = true
 max_persistent = 3
 timeout_max_ms = 1800000
 extend_max_ms = 600000
+timeout_default_ms = 300000   # 5 min: a create without --timeout; at most timeout_max_ms
 long_calls_max = 24
 mem_mib_max = 1536
 mem_mib_default = 512

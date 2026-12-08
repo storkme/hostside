@@ -44,6 +44,7 @@ socket = "/run/hostside-runner/api.sock"
 [agents.assistant]
 budget = "default"
 listen = { path = "/run/hostside/assistant/api.sock", uid = "assistant" }
+timeout_default_ms = 300000   # 5 min: a create without --timeout; at most timeout_max_ms
 ```
 
 - `db_path`: the broker's database, in the directory systemd gives the service (`StateDirectory=hostside`, so `/var/lib/hostside`).
@@ -53,7 +54,8 @@ listen = { path = "/run/hostside/assistant/api.sock", uid = "assistant" }
 
 The keys the file leaves out have defaults: a session may run 30 minutes in
 all, extends included, and one extend adds at most 10 (`timeout_max_ms`,
-`extend_max_ms`).
+`extend_max_ms`). A create without `--timeout` lives 5 minutes, unless
+`timeout_default_ms` says otherwise.
 
 `hostsided --check-config /etc/hostside/config.toml` prints the most this agent may ask:
 `agents: assistant 24 (1024 MiB mem, 4096 MiB disk, 8 workspaces, runner main); 24 long calls in all`.
@@ -105,14 +107,16 @@ The client's steps. Its own tooling runs as `assistant`, the user its
 Here `sudo -u assistant` stands in for that tooling:
 
 ```sh
-box=$(sudo -u assistant hostside new --task hello)   # prints the name, one line
+box=$(sudo -u assistant hostside new --task hello)   # the name on stdout
 sudo -u assistant hostside run "$box" -- sh -c 'uname -a > /work/sandbox/uname.txt'
 sudo -u assistant hostside cp "$box:/work/sandbox/uname.txt" .
 sudo -u assistant hostside rm "$box"
 ```
 
-`new` prints the sandbox's name, one line, so `box=$(hostside new …)` holds
-it. `run` streams the command's output as it comes and exits with the
+`new` puts the sandbox's name on stdout, one line, so `box=$(hostside new …)`
+holds it. Without `--timeout` or `--json` it says on stderr too, one line,
+when the sandbox ends (`expires in 4m59s (--timeout to change)`). `run`
+streams the command's output as it comes and exits with the
 command's own status. `cp` takes a file or a directory in and brings a file
 out; one side is `BOX:PATH`. `rm` deletes the sandbox and its workspace.
 

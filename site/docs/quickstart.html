@@ -122,6 +122,7 @@ talks to, and the runner, which boots the microVMs.</p>
 <span class="hl-section">[agents.assistant]</span>
 <span class="hl-key">budget</span> <span class="hl-punct">=</span> <span class="hl-string">"default"</span>
 <span class="hl-key">listen</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">path</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/hostside/assistant/api.sock"</span><span class="hl-punct">,</span> <span class="hl-key">uid</span> <span class="hl-punct">=</span> <span class="hl-string">"assistant"</span> <span class="hl-punct">}</span>
+<span class="hl-key">timeout_default_ms</span> <span class="hl-punct">=</span> <span class="hl-number">300000</span>   <span class="hl-comment"># 5 min: a create without --timeout; at most timeout_max_ms</span>
 </code></pre>
 <ul>
 <li><code>db_path</code>: the broker's database, in the directory systemd gives the service (<code>StateDirectory=hostside</code>, so <code>/var/lib/hostside</code>).</li>
@@ -131,7 +132,8 @@ talks to, and the runner, which boots the microVMs.</p>
 </ul>
 <p>The keys the file leaves out have defaults: a session may run 30 minutes in
 all, extends included, and one extend adds at most 10 (<code>timeout_max_ms</code>,
-<code>extend_max_ms</code>).</p>
+<code>extend_max_ms</code>). A create without <code>--timeout</code> lives 5 minutes, unless
+<code>timeout_default_ms</code> says otherwise.</p>
 <p><code>hostsided --check-config /etc/hostside/config.toml</code> prints the most this agent may ask:
 <code>agents: assistant 24 (1024 MiB mem, 4096 MiB disk, 8 workspaces, runner main); 24 long calls in all</code>.
 A sandbox is 512 MiB of memory and a 2048 MiB disk unless the create asks
@@ -174,13 +176,15 @@ broker's group and the client could not connect.</p>
 <code>uid</code> names: the socket is that user's, and hostside defaults to
 <code>/run/hostside/$USER/api.sock</code>, so the client passes no options.
 Here <code>sudo -u assistant</code> stands in for that tooling:</p>
-<pre tabindex="0"><code class="language-sh"><span class="hl-var">box</span><span class="hl-punct">=</span><span class="hl-punct">$(</span>sudo -u assistant hostside new --task hello<span class="hl-punct">)</span>   <span class="hl-comment"># prints the name, one line</span>
+<pre tabindex="0"><code class="language-sh"><span class="hl-var">box</span><span class="hl-punct">=</span><span class="hl-punct">$(</span>sudo -u assistant hostside new --task hello<span class="hl-punct">)</span>   <span class="hl-comment"># the name on stdout</span>
 sudo -u assistant hostside run <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span> -- sh -c <span class="hl-string">'uname -a &gt; /work/sandbox/uname.txt'</span>
 sudo -u assistant hostside cp <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">:/work/sandbox/uname.txt"</span> .
 sudo -u assistant hostside rm <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span>
 </code></pre>
-<p><code>new</code> prints the sandbox's name, one line, so <code>box=$(hostside new …)</code> holds
-it. <code>run</code> streams the command's output as it comes and exits with the
+<p><code>new</code> puts the sandbox's name on stdout, one line, so <code>box=$(hostside new …)</code>
+holds it. Without <code>--timeout</code> or <code>--json</code> it says on stderr too, one line,
+when the sandbox ends (<code>expires in 4m59s (--timeout to change)</code>). <code>run</code>
+streams the command's output as it comes and exits with the
 command's own status. <code>cp</code> takes a file or a directory in and brings a file
 out; one side is <code>BOX:PATH</code>. <code>rm</code> deletes the sandbox and its workspace.</p>
 <h2 id="2-install-dependencies">2. Install dependencies</h2>

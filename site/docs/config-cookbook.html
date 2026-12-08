@@ -108,6 +108,7 @@ different user:</p>
 <span class="hl-key">budget</span> <span class="hl-punct">=</span> <span class="hl-string">"assistant"</span>
 <span class="hl-key">listen</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">path</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/hostside/assistant/api.sock"</span><span class="hl-punct">,</span> <span class="hl-key">uid</span> <span class="hl-punct">=</span> <span class="hl-string">"assistant-watch"</span> <span class="hl-punct">}</span>
 <span class="hl-key">timeout_max_ms</span> <span class="hl-punct">=</span> <span class="hl-number">2700000</span>
+<span class="hl-key">timeout_default_ms</span> <span class="hl-punct">=</span> <span class="hl-number">300000</span>   <span class="hl-comment"># 5 min: a create without --timeout; at most timeout_max_ms</span>
 <span class="hl-key">disk_mib_default</span> <span class="hl-punct">=</span> <span class="hl-number">2048</span>
 </code></pre>
 <p><code>/etc/tmpfiles.d/hostside-clients.conf</code> (the operator's; docs/install.md):</p>

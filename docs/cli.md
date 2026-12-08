@@ -136,7 +136,9 @@ hostside show sw-dev-1
 ```
 
 **`new`**: creates a sandbox, waits until it runs, and prints its name, so
-`box=$(hostside new)` works. `--task TEXT` (a label of yours: 1 to 32 of `a-z`,
+`box=$(hostside new)` works. It says on stderr when the sandbox ends
+(`expires in 5m (--timeout to change)`), unless you gave `--timeout` or
+`--json`. `--task TEXT` (a label of yours: 1 to 32 of `a-z`,
 `0-9` and `-`, the broker's rule; hostside checks it, so any other is a usage
 error), `--profile NAME`, `--keep` (a
 persistent sandbox: its workspace is kept when it stops), `--keep-for

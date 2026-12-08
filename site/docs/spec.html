@@ -642,7 +642,8 @@ request itself, and <strong>always sets</strong>:</p>
 <code>mem_mib</code> (the create's <code>mem_mib</code>, <code>mem_mb</code> before 2026-12-06; default
 <code>mem_mib_default</code>, 512); <code>disk</code>: <code>{"new_mib": disk_mib}</code> (default <code>disk_mib_default</code>), or for <code>source.from</code>, <code>{"copy_of": &lt;the source's guest&gt;}</code> (its size is the source's); the create profile's
 <code>names</code> (<code>allow-all</code> is <code>any_name</code>); <code>deadline_ms</code>, now plus the clamped
-<code>timeout_ms</code> (default the smaller of <code>timeout_max_ms</code> and 5 minutes).</li>
+<code>timeout_ms</code> (default <code>timeout_default_ms</code>, else the smaller of
+<code>timeout_max_ms</code> and 5 minutes).</li>
 <li>Then, over <code>open</code>, as the sandbox user: <code>mkdir -p /work/sandbox</code>, and for
 <code>source.git</code>, <code>git clone --depth &lt;depth, default 1&gt; --no-recurse-submodules [--branch &lt;revision&gt;] -- &lt;url&gt; /work/sandbox</code>, a plain exec under the
 create profile (the guest reaches the git host through its proxy),

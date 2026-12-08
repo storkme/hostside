@@ -93,6 +93,7 @@ async fn run_attached(c: &Client, name: &str, body: &Value, json_out: bool) -> R
     let mut int = signal(SignalKind::interrupt()).map_err(|e| Error::other(format!("signals: {e}")))?;
     let again = |name: &str| format!("interrupted again; the command may still run: hostside cmds {name}");
     let sent = units::now_ms();
+    let sent_at = std::time::Instant::now();
     let path = sb(name, "/commands");
     let open = c.open(Method::POST, &path, Some(body));
     tokio::pin!(open);
@@ -122,7 +123,14 @@ async fn run_attached(c: &Client, name: &str, body: &Value, json_out: bool) -> R
             }
         }
     };
-    let answered = units::now_ms();
+    // The window's end is `sent` plus the time elapsed on the monotonic clock, not a second wall
+    // clock reading: a step of the wall clock between the request and the answer (seen under
+    // load on WSL2, HS-42) would otherwise invert the window. A step in the few ms between `sent`
+    // and the broker's stamp of `started_at` can still move this run's command out of the
+    // window: then it is "not found, none stopped", or, if another command of this sandbox was
+    // stamped in the window just before the step, that one is taken for this run's. The second
+    // was as possible with two wall-clock readings; the monotonic end does not widen the window.
+    let answered = sent + sent_at.elapsed().as_millis() as i64;
     let cmd_id = command_id(resp.headers());
     if !interrupted {
         // The stream's end comes first when both are ready, so a finished command's status is

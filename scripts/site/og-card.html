@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<!-- The link preview (site/og.png, 1200x630): what a chat or a feed shows for a link to
+     hostside.dev. Its colours and fonts are site/index.html's. To render it again:
+     scripts/site/og_card.sh -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<style>
+  @font-face { font-family: "Atkinson Hyperlegible Next"; src: url("../../site/fonts/AtkinsonHyperlegibleNext-latin.woff2") format("woff2"); font-weight: 200 800; }
+  :root { --paper: #f8f7f2; --ground: #e7e4db; --ink: #24272e; --muted: #5e636d; --brand: #8c3219; }
+  * { margin: 0; box-sizing: border-box; }
+  html, body { width: 1200px; height: 630px; overflow: hidden; }
+  body { font-family: "Atkinson Hyperlegible Next", system-ui, sans-serif; color: var(--ink); background: var(--paper); position: relative; }
+  .host-side { position: absolute; inset: 0 600px 0 0; background: linear-gradient(160deg, #ead9cc 0%, var(--ground) 55%, #e2ded3 100%); }
+  .wall { position: absolute; top: 0; bottom: 0; left: 597px; width: 6px; background: var(--brand); }
+  .mark { position: absolute; top: 118px; left: 0; right: 0; display: flex; font-size: 172px; line-height: 1; letter-spacing: -0.045em; }
+  .mark .h { width: 600px; text-align: right; padding-right: 24px; font-weight: 700; }
+  .mark .s { padding-left: 26px; font-weight: 300; }
+  .lines { position: absolute; top: 352px; left: 0; right: 0; display: flex; font-size: 34px; line-height: 1.22; }
+  .lines .l { width: 600px; text-align: right; padding-right: 30px; font-weight: 700; }
+  .lines .r { padding-left: 32px; font-weight: 300; }
+  .foot { position: absolute; bottom: 44px; left: 0; right: 0; display: flex; font-size: 23px; color: var(--muted); }
+  .foot .l { width: 600px; text-align: right; padding-right: 30px; }
+  .foot .r { padding-left: 32px; }
+  .foot b { color: var(--ink); font-weight: 700; }
+</style>
+</head>
+<body>
+  <div class="host-side"></div>
+  <div class="wall"></div>
+  <div class="mark"><span class="h">host</span><span class="s">side</span></div>
+  <div class="lines">
+    <div class="l">Holds the keys.<br>Makes the rules.</div>
+    <div class="r">MicroVMs run the code.<br>And hold nothing.</div>
+  </div>
+  <div class="foot">
+    <div class="l">Sandboxes for coding agents</div>
+    <div class="r"><b>hostside.dev</b> · open source</div>
+  </div>
+</body>
+</html>

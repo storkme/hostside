@@ -675,6 +675,46 @@ impl Dir {
         ret(unsafe { libc::linkat(libc::AT_FDCWD, src.as_ptr(), self.fd(), c.as_ptr(), 0) })
     }
 
+    /// Whether [`Self::hard_link`] of `from` at `name` here would hold, asked by making one and
+    /// removing it at once. `Ok(true)`: the link holds, and a hard link does not cross a
+    /// filesystem. `Ok(false)`: `link(2)` refused it with `EXDEV`, as it does across filesystems
+    /// and across mounts (a bind mount of one filesystem too), between an overlay filesystem's
+    /// own paths and a path beside it on its upper layer's filesystem, and between two overlays
+    /// over one filesystem; a lower layer's file links into the overlay, which copies it up.
+    /// `Err`: the link could not be tried, and the question stays open: this directory is not
+    /// the caller's to write, the filesystem is read-only or full, `fs.protected_hardlinks` stops
+    /// a caller who neither owns the file nor may write it. `name` is the caller's own probe name:
+    /// what is already there is a probe an earlier check left (one killed between the link and its
+    /// removal, whose pid this process now has), and is removed before the link is tried once more,
+    /// so that a leftover does not turn every later check with that pid back to the device
+    /// numbers. The link is the file itself: one that a failed removal leaves behind is harmless,
+    /// and is said in the log.
+    pub fn hard_link_holds(&self, from: &Path, name: &str) -> io::Result<bool> {
+        let made = match self.hard_link(from, name) {
+            Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {
+                self.remove(name)?;
+                self.hard_link(from, name)
+            }
+            other => other,
+        };
+        match made {
+            Ok(()) => {
+                if let Err(e) = self.remove(name) {
+                    tracing::warn!(error = %e, name, "a link tried by a check was not removed");
+                }
+                Ok(true)
+            }
+            Err(e) if e.raw_os_error() == Some(libc::EXDEV) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `unlinkat` of `name` here, never of a directory.
+    fn remove(&self, name: &str) -> io::Result<()> {
+        let c = cname(name)?;
+        ret(unsafe { libc::unlinkat(self.fd(), c.as_ptr(), 0) })
+    }
+
     /// The mode and the owner of the entry `name`, opened `O_PATH | O_NOFOLLOW` and changed
     /// through `/proc/self/fd`, never through its name (refusing a symlink).
     pub fn set_entry(&self, name: &str, mode: u32, owner: Option<(u32, u32)>) -> io::Result<()> {
@@ -717,9 +757,118 @@ impl Dir {
     }
 }
 
+/// For the tests of hard links across filesystems: an empty directory on another filesystem than
+/// the temporary one's (`TMPDIR`), where `link(2)` says `EXDEV` for real: `/dev/shm`, or
+/// `/run/user/<uid>` when that is not, whichever is a directory on another filesystem than
+/// `tempfile::tempdir()`'s, as the device numbers `stat(2)` reports say of two directories (on an
+/// overlay filesystem a directory reports the overlay's own, never its layers'). `None`, after
+/// saying why, where neither is: the refusal across filesystems cannot be had on such a host.
+#[cfg(test)]
+pub fn a_directory_on_another_filesystem() -> Option<tempfile::TempDir> {
+    let here = tempfile::tempdir().unwrap();
+    let dev = stat(here.path()).unwrap().dev;
+    for base in ["/dev/shm".to_owned(), format!("/run/user/{}", unsafe { libc::getuid() })] {
+        let Ok(other) = stat(Path::new(&base)) else { continue };
+        if other.dev == dev || other.kind != Kind::Dir {
+            continue;
+        }
+        if let Ok(dir) = tempfile::Builder::new().prefix(".hostside-test-").tempdir_in(&base) {
+            return Some(dir);
+        }
+    }
+    eprintln!("skipping: neither /dev/shm nor /run/user/<uid> is a directory on another filesystem than the temporary directory's (device number {dev}): a hard link across filesystems cannot be tried on this host");
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    /// The names in `dir`.
+    fn names(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()
+    }
+
+    #[test]
+    fn a_hard_link_within_one_filesystem_holds_and_the_probe_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("vmlinux");
+        std::fs::write(&file, b"k").unwrap();
+        // The state directory, and the directory a jail's root is (a level below it).
+        let state = dir.path().join("state");
+        std::fs::create_dir(&state).unwrap();
+        let jail = state.join("jail");
+        std::fs::create_dir(&jail).unwrap();
+        assert!(Dir::open(&state).unwrap().hard_link_holds(&file, ".probe").unwrap());
+        assert!(Dir::open(&jail).unwrap().hard_link_holds(&file, ".probe").unwrap());
+        assert_eq!(names(&state), ["jail".to_string()], "the link is removed at once: only what the test made is there");
+        assert_eq!(names(&jail), Vec::<String>::new());
+        assert_eq!(std::fs::metadata(&file).unwrap().nlink(), 1, "and the file's link count is back");
+        // Twice over: the name is free again after the first.
+        assert!(Dir::open(&state).unwrap().hard_link_holds(&file, ".probe").unwrap());
+        assert_eq!(names(&state), ["jail".to_string()]);
+    }
+
+    #[test]
+    fn a_probe_an_earlier_check_left_is_removed_and_the_link_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("vmlinux");
+        std::fs::write(&file, b"k").unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir(&state).unwrap();
+        // What a check killed between its link and the removal leaves: the probe name, taken.
+        std::fs::write(state.join(".probe"), b"left").unwrap();
+        assert!(Dir::open(&state).unwrap().hard_link_holds(&file, ".probe").unwrap(), "a verdict, not EEXIST");
+        assert_eq!(names(&state), Vec::<String>::new(), "the leftover is gone, and the new link too");
+        // A directory at the name is not removed (unlinkat without AT_REMOVEDIR): no verdict.
+        std::fs::create_dir(state.join(".probe")).unwrap();
+        assert!(Dir::open(&state).unwrap().hard_link_holds(&file, ".probe").is_err());
+        assert_eq!(names(&state), [".probe".to_string()]);
+    }
+
+    #[test]
+    fn a_hard_link_across_filesystems_is_exdev_a_verdict_not_an_error() {
+        let Some(other) = a_directory_on_another_filesystem() else { return };
+        let here = tempfile::tempdir().unwrap();
+        let file = here.path().join("vmlinux");
+        std::fs::write(&file, b"k").unwrap();
+        // The jail's direction: a file here, the state directory on the other filesystem.
+        assert!(!Dir::open(other.path()).unwrap().hard_link_holds(&file, ".probe").unwrap(), "EXDEV");
+        assert_eq!(names(other.path()), Vec::<String>::new(), "nothing was made there");
+        // And the other way round.
+        let file = other.path().join("vmlinux");
+        std::fs::write(&file, b"k").unwrap();
+        assert!(!Dir::open(here.path()).unwrap().hard_link_holds(&file, ".probe").unwrap(), "EXDEV");
+        assert_eq!(names(here.path()), ["vmlinux".to_string()]);
+    }
+
+    #[test]
+    fn a_hard_link_that_cannot_be_tried_is_no_verdict() {
+        let dir = tempfile::tempdir().unwrap();
+        let into = Dir::open(dir.path()).unwrap();
+        // A file that is not there.
+        let e = into.hard_link_holds(&dir.path().join("gone"), ".probe").unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::ENOENT), "{e}");
+        // A directory is never linked (EPERM): not a verdict of two filesystems.
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let e = into.hard_link_holds(&sub, ".probe").unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::EPERM), "{e}");
+        assert_eq!(names(dir.path()), ["sub".to_string()], "nothing was made");
+        // (A name that is taken is a leftover probe, removed: a_probe_an_earlier_check_left_….)
+        let file = dir.path().join("vmlinux");
+        std::fs::write(&file, b"k").unwrap();
+        // A directory the caller cannot write to: a verdict for root alone, who writes anywhere.
+        if !is_root() {
+            let locked = tempfile::tempdir().unwrap();
+            std::fs::set_permissions(locked.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+            let e = Dir::open(locked.path()).unwrap().hard_link_holds(&file, ".probe").unwrap_err();
+            std::fs::set_permissions(locked.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(e.raw_os_error(), Some(libc::EACCES), "{e}");
+            assert_eq!(names(locked.path()), Vec::<String>::new());
+        }
+    }
 
     #[test]
     fn a_private_socket_is_0600_from_its_bind_and_listens() {

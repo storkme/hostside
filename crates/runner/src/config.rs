@@ -619,9 +619,28 @@ impl Config {
         for (name, path) in &self.bundles {
             same_fs.push((format!("bundles.{name}"), path));
         }
+        // The jail hard-links each of these into the state directory, which `link(2)` allows
+        // within one filesystem alone, so the link itself is asked: one is made in the state
+        // directory under a name of this process's and removed at once ([`linux::Dir::hard_link_holds`]),
+        // wherever that can be done (the start and a check as root: the directory is root's and
+        // writable), and its `EXDEV` is the refusal. The trial is the jail's link in miniature, and
+        // does to a file what that does: nothing, but for a file on an overlay's lower layer, which
+        // is copied up. Where the link could not be tried (a check by an operator who cannot write
+        // the state directory, a read-only or full filesystem, `fs.protected_hardlinks` for a file
+        // that is not the caller's) the device numbers `stat(2)` reports decide, as they alone did
+        // before. They are not enough by themselves: on an overlay filesystem whose layers are on
+        // two filesystems (a tmpfs upper over an ext4 lower) a directory reports the overlay's own
+        // number and a file its layer's, so they said of every kernel and image that it was not on
+        // one filesystem with the state directory, however it was laid out, though the link holds
+        // (the file is copied up).
+        let probe = linux::Dir::open(&self.state_dir).ok().map(|dir| (dir, link_probe_name()));
         for (name, path) in same_fs {
             if let Ok(st) = linux::stat(path) {
-                if st.dev != state.dev {
+                let holds = match &probe {
+                    Some((dir, probe_name)) => dir.hard_link_holds(path, probe_name).unwrap_or(st.dev == state.dev),
+                    None => st.dev == state.dev,
+                };
+                if !holds {
                     problems.push(format!(
                         "{name}: {} and the state directory are not on one filesystem: the jail's hard links need it",
                         path.display()
@@ -651,6 +670,13 @@ impl Config {
 
 fn valid_prefix(p: &str) -> bool {
     parse_prefix(p).is_some()
+}
+
+/// The name under which [`Config::check_filled`] tries the jail's hard link in the state directory:
+/// this process's, so that two checks at once do not meet in one state directory, and one
+/// nothing else reads (the state directory holds `vms/`, `jail/` and, by the install, `images/`).
+fn link_probe_name() -> String {
+    format!(".hostside-link-probe-{}", std::process::id())
 }
 
 /// A prefix `10.0.0.0/8` or `fd00::/8`, as `own_addresses` holds them.
@@ -703,36 +729,6 @@ fn first_address(addr: std::net::IpAddr, len: u8) -> std::net::IpAddr {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Whether a directory and a file made under `dir` are on one filesystem as the check judges
-    /// it: [`Config::check_filled`] compares the device number `stat(2)` reports for the kernel
-    /// and the image with the state directory's, and the tests below keep all of them under one
-    /// temporary directory. `false`, after saying why, where they are not: the host's temporary
-    /// directory is then on an overlay filesystem whose upper and lower layers are on two
-    /// filesystems (a tmpfs over the root filesystem, say), where a directory and a file beside it
-    /// report different device numbers though a hard link from one to the other holds. There the
-    /// check says of every kernel and image that it is not on one filesystem with the state
-    /// directory, however the test lays them out, and the number of findings these tests count
-    /// cannot be had. A test that counts them skips there; one whose assertions as non-root count
-    /// the `not root` findings alone, which hold there too, skips as root only. `TMPDIR` on
-    /// another filesystem runs it.
-    fn one_filesystem_for_the_check(dir: &Path) -> bool {
-        let probe = dir.join("probe");
-        std::fs::create_dir(&probe).unwrap();
-        let file = probe.join("file");
-        std::fs::write(&file, b"").unwrap();
-        let (of_dir, of_file) = (linux::stat(&probe).unwrap().dev, linux::stat(&file).unwrap().dev);
-        if of_dir == of_file {
-            return true;
-        }
-        eprintln!(
-            "skipping: under {} a directory reports device number {} and a file beside it {}, so the check says of every kernel and image that it is not on one filesystem with the state directory, however they are laid out: an overlay filesystem whose layers are on two filesystems is like this. The findings this test counts cannot be had here; set TMPDIR to a directory on another filesystem to run it",
-            dir.display(),
-            of_dir,
-            of_file
-        );
-        false
-    }
 
     fn text() -> String {
         String::from(
@@ -819,11 +815,6 @@ slots = 8
     #[test]
     fn checks_the_files() {
         let dir = tempfile::tempdir().unwrap();
-        // As root the check must pass outright, which needs the kernel and the state directory on
-        // one filesystem for it; as non-root the `not root` findings are counted alone.
-        if linux::is_root() && !one_filesystem_for_the_check(dir.path()) {
-            return;
-        }
         let bin = dir.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
         for name in ["jailer", "firecracker", "hostside-proxy"] {
@@ -848,6 +839,8 @@ slots = 8
         );
         let cfg: Config = toml::from_str(&t).unwrap();
         let report = cfg.check();
+        // The check tried its link in the state directory and removed it: nothing is there.
+        assert_eq!(std::fs::read_dir(&state).unwrap().count(), 0);
         if linux::is_root() {
             assert!(report.is_ok(), "{report:?}");
         } else {
@@ -861,6 +854,101 @@ slots = 8
         let cfg2: Config = toml::from_str(&t2).unwrap();
         let problems = cfg2.check().unwrap_err();
         assert!(problems.iter().any(|p| p.contains("named `firecracker`")), "{problems:?}");
+    }
+
+    /// The refusal itself, asked of the link: the kernel and the image on the temporary directory's
+    /// filesystem, the state directory on another's. The link is tried as root and as non-root
+    /// here alike (the state directory is the test's own), so the two lines are had on any host,
+    /// whatever the host's filesystems report; as root they are the whole of the problems, as
+    /// non-root the files' owners are said with them. That it is the link that asks, and not the
+    /// device numbers alone, is what makes the check right on an overlay filesystem whose layers
+    /// are on two filesystems, where the numbers disagree though the link holds (HS-41): a host
+    /// to have by `TMPDIR` on such an overlay, where these tests then run without a skip.
+    #[test]
+    fn files_on_another_filesystem_than_the_state_directory_are_refused_by_the_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(other) = linux::a_directory_on_another_filesystem() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let base = base_with_files(dir.path());
+        // The kernel and the image moved to the other filesystem (a copy keeps the mode).
+        let (kernel, image) = (other.path().join("vmlinux"), other.path().join("sandbox-base.ext4"));
+        for (from, to) in [(dir.path().join("img/vmlinux"), &kernel), (dir.path().join("img/sandbox-base.ext4"), &image)] {
+            std::fs::copy(from, to).unwrap();
+            assert_eq!(std::fs::metadata(to).unwrap().permissions().mode() & 0o777, 0o644);
+        }
+        let t = base
+            .replace(&format!("kernel = {:?}", dir.path().join("img/vmlinux")), &format!("kernel = {kernel:?}"))
+            .replace(&format!("image = {:?}", dir.path().join("img/sandbox-base.ext4")), &format!("image = {image:?}"));
+        assert_ne!(t, base);
+        let cfg: Config = toml::from_str(&t).unwrap();
+        let problems = cfg.check().unwrap_err();
+        let said = "and the state directory are not on one filesystem: the jail's hard links need it";
+        let (kernel_said, image_said) = (format!("kernel: {} {said}", kernel.display()), format!("image: {} {said}", image.display()));
+        assert_eq!(
+            problems.iter().filter(|p| p.contains("one filesystem")).map(String::as_str).collect::<Vec<&str>>(),
+            [kernel_said.as_str(), image_said.as_str()],
+            "{problems:?}"
+        );
+        if linux::is_root() {
+            assert_eq!(problems.len(), 2, "the two lines alone: {problems:?}");
+        } else {
+            assert_eq!(problems.iter().filter(|p| p.contains("not root")).count(), 5, "{problems:?}");
+            assert_eq!(problems.len(), 7, "and the five owners': {problems:?}");
+        }
+        // Nothing was left where the link was tried, nor where it was tried from.
+        let mut there: Vec<String> = std::fs::read_dir(other.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        there.sort();
+        assert_eq!(there, ["sandbox-base.ext4", "vmlinux"]);
+        assert_eq!(std::fs::read_dir(dir.path().join("state")).unwrap().count(), 0);
+    }
+
+    /// Where the link cannot be tried, the device numbers decide, as they did before the link was
+    /// asked: as non-root, with a state directory the checker cannot write to, the check says of
+    /// each file exactly what the numbers `stat(2)` reports say (on most hosts they agree with the
+    /// state directory's for a kernel beside it, and nothing is said; on an overlay filesystem
+    /// whose layers are on two filesystems they do not, and the old refusal is had there, confined
+    /// now to where the link was not tried), so a kernel on another filesystem is refused. Root
+    /// writes anywhere, so the link is always tried for root: the test skips as root.
+    #[test]
+    fn where_the_link_cannot_be_tried_the_device_numbers_decide() {
+        use std::os::unix::fs::PermissionsExt;
+        if linux::is_root() {
+            eprintln!("skipping: root writes into any directory, so the link is always tried");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let base = base_with_files(dir.path());
+        let state = dir.path().join("state");
+        let (locked, opened) = (std::fs::Permissions::from_mode(0o500), std::fs::Permissions::from_mode(0o700));
+        // What the numbers say of each file is exactly what the check says: not on one filesystem
+        // with the state directory when its number differs from the directory's, and nothing else.
+        let as_the_numbers_say = |problems: &[String], files: &[(&str, &Path)]| {
+            let state_dev = linux::stat(&state).unwrap().dev;
+            let lines: Vec<String> = files.iter().map(|(name, path)| format!("{name}: {} and the state directory are not on one filesystem: the jail's hard links need it", path.display())).collect();
+            let expected: Vec<&String> = lines.iter().zip(files).filter(|(_, (_, path))| linux::stat(path).unwrap().dev != state_dev).map(|(line, _)| line).collect();
+            assert_eq!(problems.iter().filter(|p| p.contains("one filesystem")).collect::<Vec<&String>>(), expected, "{problems:?}");
+        };
+        // The kernel and the image beside the state directory.
+        let (kernel, image) = (dir.path().join("img/vmlinux"), dir.path().join("img/sandbox-base.ext4"));
+        std::fs::set_permissions(&state, locked.clone()).unwrap();
+        let cfg: Config = toml::from_str(&base).unwrap();
+        let problems = cfg.check().unwrap_err();
+        std::fs::set_permissions(&state, opened.clone()).unwrap();
+        as_the_numbers_say(&problems, &[("kernel", &kernel), ("image", &image)]);
+        // The kernel on another filesystem: its number differs from the directory's on every host,
+        // and the link would be refused too.
+        let Some(other) = linux::a_directory_on_another_filesystem() else { return };
+        let kernel = other.path().join("vmlinux");
+        std::fs::copy(dir.path().join("img/vmlinux"), &kernel).unwrap();
+        let t = base.replace(&format!("kernel = {:?}", dir.path().join("img/vmlinux")), &format!("kernel = {kernel:?}"));
+        assert_ne!(t, base);
+        std::fs::set_permissions(&state, locked).unwrap();
+        let cfg: Config = toml::from_str(&t).unwrap();
+        let problems = cfg.check().unwrap_err();
+        std::fs::set_permissions(&state, opened).unwrap();
+        assert!(problems.iter().any(|p| p.starts_with(&format!("kernel: {} and the state directory are not on one filesystem", kernel.display()))), "{problems:?}");
+        as_the_numbers_say(&problems, &[("kernel", &kernel), ("image", &image)]);
+        assert_eq!(std::fs::read_dir(&state).unwrap().count(), 0);
     }
 
     #[test]
@@ -878,9 +966,6 @@ slots = 8
     #[test]
     fn max_lifetime_accepts_over_24h_and_rejects_zero() {
         let dir = tempfile::tempdir().unwrap();
-        if !one_filesystem_for_the_check(dir.path()) {
-            return;
-        }
         let bin = dir.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
         for name in ["jailer", "firecracker", "hostside-proxy"] {
@@ -934,9 +1019,6 @@ slots = 8
     fn bundles_are_validated_like_image() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        if !one_filesystem_for_the_check(dir.path()) {
-            return;
-        }
         let bin = dir.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
         for name in ["jailer", "firecracker", "hostside-proxy"] {
@@ -1010,9 +1092,6 @@ slots = 8
     fn cap_config_validation() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        if !one_filesystem_for_the_check(dir.path()) {
-            return;
-        }
         let bin = dir.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
         for name in ["jailer", "firecracker", "hostside-proxy", "hostside-gateway-front"] {
@@ -1186,12 +1265,6 @@ slots = 8
     fn cap_service_uid_turns_capabilities_on_and_the_rest_takes_its_defaults() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        // As root the loads below must pass outright, which needs the kernel and the state
-        // directory on one filesystem for the check; as non-root the `not root` findings are
-        // counted alone.
-        if linux::is_root() && !one_filesystem_for_the_check(dir.path()) {
-            return;
-        }
         let base = base_with_files(dir.path());
         // The default `cap_front` is `hostside-gateway-front` beside the running binary: for a test, its own
         // directory. A former run that ended before its cleanup is not to decide this one.

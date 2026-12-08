@@ -22,17 +22,25 @@ to `s3.amazonaws.com`, `github.com` and the image's docker build; about
 booted with systemd, `setpriv` for `--check`, and root. A guest's vsock
 needs nothing on the host: it is Firecracker's own device over a Unix
 socket in the guest's jail, and guests boot and run with `vhost_vsock`,
-`vsock` and `vhost` all unloaded. The script checks for neither of the
-first two, and neither does `--check`: the operator confirms them, one
-command each (a `c` first in `ls`'s mode is a character device; `stat`
-prints `cgroup2fs` for v2 alone, `tmpfs` for v1's layout or a hybrid one):
+`vsock` and `vhost` all unloaded. The script and `--check` both look for
+`/dev/kvm` and for cgroups v2, and refuse, before they change anything,
+when either is missing: a real install stops with the cause and the fix,
+and a `--dry-run` prints the same line as a warning and goes on, so it
+previews on any host. `--skip-host-check` relaxes both looks, for an
+install you know will not run here (a guest will not start without KVM,
+and the runner refuses to start without cgroups v2). Under `--root` the
+host is not the target, so the look is not made. To look for yourself,
+the two commands are (a `c` first in `ls`'s mode is a character device;
+`stat` prints `cgroup2fs` for v2 alone, `tmpfs` for v1's layout or a
+hybrid one):
 
 ```sh
 ls -l /dev/kvm               # a character device: kvm is loaded (the jailer makes the jail's own node)
 stat -fc %T /sys/fs/cgroup   # cgroup2fs: the runner refuses to start on anything else
 ```
 
-What the script does check, and names, is what it needs to run: root;
+What the script does check, and names, is what it needs to run: KVM and
+cgroups v2 (above); root;
 systemd (`systemd-sysusers`, `systemd-tmpfiles`, and on a live `/`
 `systemctl` and `/run/systemd/system`); the built binaries in
 `target/release/`, the kernel and Firecracker in the cache,

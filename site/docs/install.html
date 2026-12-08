@@ -108,14 +108,22 @@ to <code>s3.amazonaws.com</code>, <code>github.com</code> and the image's docker
 booted with systemd, <code>setpriv</code> for <code>--check</code>, and root. A guest's vsock
 needs nothing on the host: it is Firecracker's own device over a Unix
 socket in the guest's jail, and guests boot and run with <code>vhost_vsock</code>,
-<code>vsock</code> and <code>vhost</code> all unloaded. The script checks for neither of the
-first two, and neither does <code>--check</code>: the operator confirms them, one
-command each (a <code>c</code> first in <code>ls</code>'s mode is a character device; <code>stat</code>
-prints <code>cgroup2fs</code> for v2 alone, <code>tmpfs</code> for v1's layout or a hybrid one):</p>
+<code>vsock</code> and <code>vhost</code> all unloaded. The script and <code>--check</code> both look for
+<code>/dev/kvm</code> and for cgroups v2, and refuse, before they change anything,
+when either is missing: a real install stops with the cause and the fix,
+and a <code>--dry-run</code> prints the same line as a warning and goes on, so it
+previews on any host. <code>--skip-host-check</code> relaxes both looks, for an
+install you know will not run here (a guest will not start without KVM,
+and the runner refuses to start without cgroups v2). Under <code>--root</code> the
+host is not the target, so the look is not made. To look for yourself,
+the two commands are (a <code>c</code> first in <code>ls</code>'s mode is a character device;
+<code>stat</code> prints <code>cgroup2fs</code> for v2 alone, <code>tmpfs</code> for v1's layout or a
+hybrid one):</p>
 <pre tabindex="0"><code class="language-sh">ls -l /dev/kvm               <span class="hl-comment"># a character device: kvm is loaded (the jailer makes the jail's own node)</span>
 stat -fc %T /sys/fs/cgroup   <span class="hl-comment"># cgroup2fs: the runner refuses to start on anything else</span>
 </code></pre>
-<p>What the script does check, and names, is what it needs to run: root;
+<p>What the script does check, and names, is what it needs to run: KVM and
+cgroups v2 (above); root;
 systemd (<code>systemd-sysusers</code>, <code>systemd-tmpfiles</code>, and on a live <code>/</code>
 <code>systemctl</code> and <code>/run/systemd/system</code>); the built binaries in
 <code>target/release/</code>, the kernel and Firecracker in the cache,

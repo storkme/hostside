@@ -2,7 +2,7 @@
 # Test scripts/install.sh against temporary --root directories and (inside a
 # throwaway container) against live / using fake built files created in a
 # temporary checkout copy (no cargo build, kernel fetch or guest image build
-# needed). 15 sections.
+# needed). 17 sections.
 #
 # A --dry-run must print the lists the real run prints right after it (Kept (not empty)
 # included), every path a --root run's summary names must be under the root while every
@@ -1698,6 +1698,56 @@ fi
 assert_entry d "${RUN_STAGE}/run/hostside-runner" "0:0" "755"
 assert_content "${RUN_STAGE}/run/hostside-runner/api.sock" "runner-sock-sentinel"
 
+# 14c. The host check (HS-49). On a live / without /dev/kvm a real install is refused before it
+# changes anything, and a --dry-run warns and goes on; with /dev/kvm the dry-run warns only about
+# the cgroup check, never about /dev/kvm; under --root the host is not looked at. This runs
+# before the first live install, while the live / still has none of the install's files.
+printf '== 14c. host check: a live install without /dev/kvm refuses before any change; a live --dry-run warns; --root is not checked (%s)\n' "$CONTAINER_REASON"
+HOSTCHK_ERR="${TMP_DIR}/hostcheck-live.err"
+HOSTCHK_OUT="${TMP_DIR}/hostcheck-live.out"
+HOSTCHK_DRY_ERR="${TMP_DIR}/hostcheck-live-dry.err"
+HOSTCHK_ROOT_ERR="${TMP_DIR}/hostcheck-root-dry.err"
+if [ ! -c /dev/kvm ]; then
+    # The install is refused here for another reason too (this container is not booted with
+    # systemd), so the exit status alone proves nothing: the greps for /dev/kvm and the flag do.
+    if "${FAKE_REPO}/scripts/install.sh" --cache "$FAKE_CACHE" > "$HOSTCHK_OUT" 2> "$HOSTCHK_ERR"; then
+        fail "a live install without /dev/kvm should have been refused"
+    fi
+    grep -Fq '/dev/kvm' "$HOSTCHK_ERR" || fail "the live refusal without /dev/kvm does not name /dev/kvm: $(cat "$HOSTCHK_ERR")"
+    grep -Fq -- '--skip-host-check' "$HOSTCHK_ERR" || fail "the live refusal without /dev/kvm does not name --skip-host-check"
+    assert_absent /opt/hostside
+    assert_absent /opt/hostside-runner
+    assert_absent /etc/systemd/system/hostsided.service
+    assert_absent /etc/hostside
+    assert_absent /usr/local/bin/hostside
+    assert_user_absent / hostside
+    "${FAKE_REPO}/scripts/install.sh" --dry-run --cache "$FAKE_CACHE" > /dev/null 2> "$HOSTCHK_DRY_ERR" \
+        || { cat "$HOSTCHK_DRY_ERR" >&2; fail "a live --dry-run without /dev/kvm should exit 0"; }
+    grep -Fq 'a real run would refuse' "$HOSTCHK_DRY_ERR" \
+        || fail "a live --dry-run without /dev/kvm did not warn that a real run would refuse"
+    grep -Fq '/dev/kvm' "$HOSTCHK_DRY_ERR" || fail "the live --dry-run warning does not name /dev/kvm"
+else
+    "${FAKE_REPO}/scripts/install.sh" --dry-run --cache "$FAKE_CACHE" > /dev/null 2> "$HOSTCHK_DRY_ERR" \
+        || { cat "$HOSTCHK_DRY_ERR" >&2; fail "a live --dry-run with /dev/kvm should exit 0"; }
+    hostchk_refusals=$(grep -F 'a real run would refuse' "$HOSTCHK_DRY_ERR" || true)
+    if [ -n "$hostchk_refusals" ]; then
+        # Only the cgroup check may speak here, and it must not name /dev/kvm.
+        case "$hostchk_refusals" in
+            *'/dev/kvm'*) fail "a live --dry-run warned about /dev/kvm although /dev/kvm is present" ;;
+        esac
+        case "$hostchk_refusals" in
+            *'cgroups v2'*) ;;
+            *) fail "a live --dry-run warned, but not about cgroups v2: $hostchk_refusals" ;;
+        esac
+    fi
+fi
+"${FAKE_REPO}/scripts/install.sh" --dry-run --root "$DRY_STAGE" --cache "$FAKE_CACHE" > /dev/null 2> "$HOSTCHK_ROOT_ERR" \
+    || { cat "$HOSTCHK_ROOT_ERR" >&2; fail "a --root dry-run should exit 0"; }
+if grep -Fq 'a real run would refuse' "$HOSTCHK_ROOT_ERR"; then
+    fail "a --root dry-run spoke of the host's KVM or cgroups: $(cat "$HOSTCHK_ROOT_ERR")"
+fi
+
+
 printf '== 15. live / install, --check, and live --uninstall/--purge with stub systemctl (%s)\n' "$CONTAINER_REASON"
 if [ ! -d /run/systemd/system ]; then
     mkdir -p /run/systemd/system
@@ -1770,7 +1820,7 @@ fi
 LIVE_INSTALL_OUT="${TMP_DIR}/live-install.out"
 : > "$SYSTEMCTL_LOG"
 PATH="${STUB_BIN}:${PATH}" SYSTEMCTL_LOG="$SYSTEMCTL_LOG" \
-    "${FAKE_REPO}/scripts/install.sh" --cache "$FAKE_CACHE" > "$LIVE_INSTALL_OUT"
+    "${FAKE_REPO}/scripts/install.sh" --cache "$FAKE_CACHE" --skip-host-check > "$LIVE_INSTALL_OUT"
 assert_content "$SYSTEMCTL_LOG" "daemon-reload (units=present)"
 # A first install on the live /: the first install's summary, with the host's paths.
 grep -Fxq 'Installed hostside binaries, images, users, units, tmpfiles and config directories.' "$LIVE_INSTALL_OUT" \
@@ -1815,7 +1865,7 @@ done
 
 CHECK_OUT="${TMP_DIR}/check.out"
 # Without /etc/hostside-gateway/config.toml, hostside-gateway must be skipped while runner and broker run.
-"${FAKE_REPO}/scripts/install.sh" --check > "$CHECK_OUT"
+"${FAKE_REPO}/scripts/install.sh" --check --skip-host-check > "$CHECK_OUT"
 grep -Fxq "CHECK_BIN=/opt/hostside-runner/hostside-runner UID=0 GID=0 ARGS=--check-config /etc/hostside/runner.toml" "$CHECK_OUT" \
     || fail "--check did not invoke hostside-runner as root with runner.toml"
 grep -Fq "skipping hostside-gateway: /etc/hostside-gateway/config.toml does not exist" "$CHECK_OUT" \
@@ -1830,7 +1880,7 @@ grep -Fxq "CHECK_BIN=/opt/hostside/hostsided UID=${LIVE_BROKER_UID} GID=${LIVE_B
 printf '# test cap config\n' > /etc/hostside-gateway/config.toml
 chown "0:${LIVE_CAP_GID}" /etc/hostside-gateway/config.toml
 chmod 0640 /etc/hostside-gateway/config.toml
-"${FAKE_REPO}/scripts/install.sh" --check > "$CHECK_OUT"
+"${FAKE_REPO}/scripts/install.sh" --check --skip-host-check > "$CHECK_OUT"
 grep -Fxq "CHECK_BIN=/opt/hostside-runner/hostside-runner UID=0 GID=0 ARGS=--check-config /etc/hostside/runner.toml" "$CHECK_OUT" \
     || fail "--check (with cap) did not invoke hostside-runner as root"
 grep -Fxq "CHECK_BIN=/opt/hostside-gateway/hostside-gateway UID=${LIVE_CAP_UID} GID=${LIVE_CAP_GID} ARGS=--check-config /etc/hostside-gateway/config.toml" "$CHECK_OUT" \
@@ -1838,8 +1888,25 @@ grep -Fxq "CHECK_BIN=/opt/hostside-gateway/hostside-gateway UID=${LIVE_CAP_UID} 
 grep -Fxq "CHECK_BIN=/opt/hostside/hostsided UID=${LIVE_BROKER_UID} GID=${LIVE_BROKER_GID} ARGS=--check-config /etc/hostside/config.toml" "$CHECK_OUT" \
     || fail "--check (with cap) did not invoke hostsided as hostside"
 
+# Without --skip-host-check and without /dev/kvm (HS-49): --check refuses, naming /dev/kvm, and
+# runs no binary; --check --dry-run warns and goes on.
+if [ ! -c /dev/kvm ]; then
+    HOSTCHK_CHECK_ERR="${TMP_DIR}/hostcheck-check.err"
+    if "${FAKE_REPO}/scripts/install.sh" --check > "$CHECK_OUT" 2> "$HOSTCHK_CHECK_ERR"; then
+        fail "--check without /dev/kvm should have been refused"
+    fi
+    grep -Fq 'no /dev/kvm' "$HOSTCHK_CHECK_ERR" || fail "--check's refusal does not name /dev/kvm: $(cat "$HOSTCHK_CHECK_ERR")"
+    if grep -Fq "CHECK_BIN=" "$CHECK_OUT"; then
+        fail "--check without /dev/kvm ran a binary before refusing"
+    fi
+    "${FAKE_REPO}/scripts/install.sh" --check --dry-run > "$CHECK_OUT" 2> "$HOSTCHK_CHECK_ERR" \
+        || { cat "$HOSTCHK_CHECK_ERR" >&2; fail "--check --dry-run without /dev/kvm should exit 0"; }
+    grep -Fq 'a real run would refuse: no /dev/kvm' "$HOSTCHK_CHECK_ERR" \
+        || fail "--check --dry-run without /dev/kvm did not warn: $(cat "$HOSTCHK_CHECK_ERR")"
+fi
+
 # --check --dry-run must print commands without running the fake binaries.
-"${FAKE_REPO}/scripts/install.sh" --check --dry-run > "$CHECK_OUT"
+"${FAKE_REPO}/scripts/install.sh" --check --dry-run --skip-host-check > "$CHECK_OUT"
 [ "$(grep -c '\[dry-run\]' "$CHECK_OUT")" -eq 3 ] || fail "--check --dry-run did not print 3 commands"
 if grep -Fq "CHECK_BIN=" "$CHECK_OUT"; then
     fail "--check --dry-run executed fake binaries"
@@ -1852,7 +1919,7 @@ printf 'CHECK_BIN=%s FAILED\n' "$0"
 exit 1
 EOF
 chmod 0755 /opt/hostside-gateway/hostside-gateway
-if "${FAKE_REPO}/scripts/install.sh" --check > "$CHECK_OUT"; then
+if "${FAKE_REPO}/scripts/install.sh" --check --skip-host-check > "$CHECK_OUT"; then
     fail "--check should have failed when hostside-gateway --check-config exited non-zero"
 fi
 grep -Fxq "CHECK_BIN=/opt/hostside/hostsided UID=${LIVE_BROKER_UID} GID=${LIVE_BROKER_GID} ARGS=--check-config /etc/hostside/config.toml" "$CHECK_OUT" \
@@ -1875,7 +1942,7 @@ ln -sf /etc/systemd/system/hostsided.service /etc/systemd/system/multi-user.targ
 : > "$SYSTEMCTL_LOG"
 LIVE_UPGRADE_OUT="${TMP_DIR}/live-upgrade.out"
 PATH="${STUB_BIN}:${PATH}" SYSTEMCTL_LOG="$SYSTEMCTL_LOG" \
-    "${FAKE_REPO}/scripts/install.sh" --cache "$FAKE_CACHE" > "$LIVE_UPGRADE_OUT"
+    "${FAKE_REPO}/scripts/install.sh" --cache "$FAKE_CACHE" --skip-host-check > "$LIVE_UPGRADE_OUT"
 assert_content "$SYSTEMCTL_LOG" "daemon-reload (units=present)"
 grep -Fxq 'Upgraded an existing install (found: /etc/systemd/system/hostsided.service).' "$LIVE_UPGRADE_OUT" \
     || fail "live upgrade did not print the upgrade summary's heading"
@@ -1908,7 +1975,7 @@ assert_content /opt/hostside-gateway/hostside-gateway "v2-hostside-gateway"
 # PATH, is not called (the fallback is reached).
 : > "$SYSTEMCTL_LOG"
 LIVE_NOSYS_DRY_OUT="${TMP_DIR}/live-nosys-dry.out"
-PATH="${NOSYS_BIN}" "${FAKE_REPO}/scripts/install.sh" --dry-run --cache "$FAKE_CACHE" > "$LIVE_NOSYS_DRY_OUT"
+PATH="${NOSYS_BIN}" "${FAKE_REPO}/scripts/install.sh" --dry-run --cache "$FAKE_CACHE" --skip-host-check > "$LIVE_NOSYS_DRY_OUT"
 grep -Fxq 'Upgraded an existing install (found: /etc/systemd/system/hostsided.service).' "$LIVE_NOSYS_DRY_OUT" \
     || fail "a --dry-run without systemctl on PATH did not print the upgrade summary's heading"
 grep -Fxq '  2. Could not ask systemctl which units are enabled. For each service you use that is enabled, restart it when it may take its new binary (a stopped one starts; a restart of hostside-runner ends every guest):' "$LIVE_NOSYS_DRY_OUT" \
@@ -1979,7 +2046,7 @@ getent passwd hostside-gateway >/dev/null || fail "live --uninstall removed user
 : > "$SYSTEMCTL_LOG"
 LIVE_REINSTALL_OUT="${TMP_DIR}/live-reinstall.out"
 PATH="${STUB_BIN}:${PATH}" SYSTEMCTL_LOG="$SYSTEMCTL_LOG" \
-    "${FAKE_REPO}/scripts/install.sh" --root / --cache "$FAKE_CACHE" > "$LIVE_REINSTALL_OUT"
+    "${FAKE_REPO}/scripts/install.sh" --root / --cache "$FAKE_CACHE" --skip-host-check > "$LIVE_REINSTALL_OUT"
 assert_content "$SYSTEMCTL_LOG" "daemon-reload (units=present)"
 # An install over what the --uninstall kept (the kernel, the image, the configs, the
 # templates) on a live /: not an upgrade, for no unit was there. The script asked
@@ -2244,7 +2311,7 @@ ln -s /etc/systemd/system/sb-runner.service /etc/systemd/system/multi-user.targe
 LIVEMIG_OUT="${TMP_DIR}/livemig.out"
 LIVEMIG_RC=0
 PATH="${STUB_BIN}:${PATH}" SYSTEMCTL_LOG="$SYSTEMCTL_LOG" MIGSTATE="$MIGSTATE" HOSTSIDE_MIGRATE_WAIT=2 \
-    "${FAKE_REPO}/scripts/install.sh" --cache "$FAKE_CACHE" --migrate > "$LIVEMIG_OUT" 2> "${LIVEMIG_OUT}.err" || LIVEMIG_RC=$?
+    "${FAKE_REPO}/scripts/install.sh" --cache "$FAKE_CACHE" --migrate --skip-host-check > "$LIVEMIG_OUT" 2> "${LIVEMIG_OUT}.err" || LIVEMIG_RC=$?
 [ "$LIVEMIG_RC" -ne 0 ] || fail "--migrate ended 0 with a unit that did not come up: $(cat "${LIVEMIG_OUT}.err")"
 grep -Fq 'hostside-runner.service was running before the move and is not running now' "${LIVEMIG_OUT}.err" || fail "the failed unit was not named: $(cat "${LIVEMIG_OUT}.err")"
 grep -Fq 'journal-of hostside-runner.service: boom' "${LIVEMIG_OUT}.err" || fail "the journal of the failed unit was not printed"

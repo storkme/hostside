@@ -3,8 +3,8 @@
 # checkout onto a systemd Linux host.
 #
 # Usage:
-#   sudo scripts/install.sh [--root DIR] [--cache DIR] [--migrate] [--dry-run]
-#   sudo scripts/install.sh --check [--dry-run]
+#   sudo scripts/install.sh [--root DIR] [--cache DIR] [--migrate] [--dry-run] [--skip-host-check]
+#   sudo scripts/install.sh --check [--dry-run] [--skip-host-check]
 #   sudo scripts/install.sh --uninstall [--purge [--yes]] [--verbose] [--root DIR] [--dry-run]
 #
 # Installs system users (sysusers.d), binaries, kernel, guest image, systemd
@@ -38,6 +38,7 @@ MODE_SET=0
 ROOT=""
 CACHE=""
 DRY_RUN=0
+SKIP_HOST_CHECK=0
 PURGE=0
 ASSUME_YES=0
 VERBOSE=0
@@ -57,8 +58,8 @@ trap cleanup EXIT
 usage() {
     cat <<'EOF'
 Usage:
-  scripts/install.sh [--root DIR] [--cache DIR] [--migrate] [--dry-run]
-  scripts/install.sh --check [--dry-run]
+  scripts/install.sh [--root DIR] [--cache DIR] [--migrate] [--dry-run] [--skip-host-check]
+  scripts/install.sh --check [--dry-run] [--skip-host-check]
   scripts/install.sh --uninstall [--purge [--yes]] [--verbose] [--root DIR] [--dry-run]
 
 Options:
@@ -92,6 +93,10 @@ Options:
   --dry-run    Print each action without making changes. Needs neither root
                nor systemd (a real run's checks of them are skipped), so it can
                preview on a host that has neither.
+  --skip-host-check
+               Install and --check look for /dev/kvm and cgroups v2 and refuse
+               without them; this skips that look. Under --root it is not run.
+               The other modes accept the flag and ignore it.
 
 A checksum record at /usr/local/lib/hostside/hostside.sha256 marks the
 /usr/local/bin/hostside the script installed: --uninstall and --purge leave a
@@ -141,6 +146,10 @@ while [ "$#" -gt 0 ]; do
             ;;
         --dry-run)
             DRY_RUN=1
+            shift
+            ;;
+        --skip-host-check)
+            SKIP_HOST_CHECK=1
             shift
             ;;
         --root)
@@ -560,6 +569,35 @@ run_cmd() {
     "$@"
 }
 
+# The host's KVM and cgroups v2, as a list of problems, one line each. Each line
+# names its cause and says how to go on. Prints nothing on a host that passes.
+host_check_problems() {
+    local suffix=" (or pass --skip-host-check to install anyway)"
+    local flags="" fs="" found=""
+
+    if [ ! -c /dev/kvm ]; then
+        flags=$(sed -n 's/^flags[[:space:]]*:[[:space:]]*//p' /proc/cpuinfo 2>/dev/null | head -n 1 || true)
+        case " ${flags} " in
+            *" vmx "*|*" svm "*)
+                if [ ! -d /sys/module/kvm_intel ] && [ ! -d /sys/module/kvm_amd ]; then
+                    printf 'no /dev/kvm: the kvm module is not loaded (try: modprobe kvm_intel, or modprobe kvm_amd on AMD)%s\n' "$suffix"
+                else
+                    printf 'no /dev/kvm although kvm is loaded: the device node is missing (check devtmpfs and udev)%s\n' "$suffix"
+                fi
+                ;;
+            *)
+                printf 'no /dev/kvm: the CPU offers no hardware virtualisation (no vmx or svm in /proc/cpuinfo); enable it in the firmware, or ask the provider for nested virtualisation%s\n' "$suffix"
+                ;;
+        esac
+    fi
+
+    fs=$(stat -fc %T /sys/fs/cgroup 2>/dev/null) || fs=""
+    if [ "$fs" != "cgroup2fs" ]; then
+        found="${fs:-nothing}"
+        printf 'cgroups v2 is not mounted at /sys/fs/cgroup (found: %s); the runner refuses to start without it (boot with systemd.unified_cgroup_hierarchy=1)%s\n' "$found" "$suffix"
+    fi
+}
+
 run_check() {
     # Binary paths, config paths and users taken from deploy/*.service:
     #   hostside-runner.service:      root,           /opt/hostside-runner/hostside-runner,          /etc/hostside/runner.toml
@@ -578,6 +616,21 @@ run_check() {
     fi
     if ! command -v setpriv >/dev/null 2>&1; then
         problems+=("missing required command: setpriv")
+    fi
+    # The host's KVM and cgroups v2: a problem under --check, a warning under --check --dry-run
+    # (as for an install's --dry-run, so a preview runs on any host).
+    if [ "$SKIP_HOST_CHECK" -eq 0 ]; then
+        local hp
+        while IFS= read -r hp; do
+            if [ -z "$hp" ]; then
+                continue
+            fi
+            if [ "$DRY_RUN" -eq 1 ]; then
+                printf '[dry-run] warning: a real run would refuse: %s\n' "$hp" >&2
+            else
+                problems+=("$hp")
+            fi
+        done <<<"$(host_check_problems)"
     fi
     if [ ! -x "$runner_bin" ]; then
         problems+=("missing executable: ${runner_bin} (run scripts/install.sh first)")
@@ -1300,6 +1353,21 @@ run_install() {
                 problems+=("/run/systemd/system not found: this host is not booted with systemd (use --root DIR to stage)")
             fi
         fi
+    fi
+    # The host's KVM and cgroups v2. A --dry-run still previews on a host that fails them:
+    # each problem is a warning there. Under --root the host is not the target, so not checked.
+    if [ -z "$ROOT" ] && [ "$SKIP_HOST_CHECK" -eq 0 ]; then
+        local hp
+        while IFS= read -r hp; do
+            if [ -z "$hp" ]; then
+                continue
+            fi
+            if [ "$DRY_RUN" -eq 1 ]; then
+                printf '[dry-run] warning: a real run would refuse: %s\n' "$hp" >&2
+            else
+                problems+=("$hp")
+            fi
+        done <<<"$(host_check_problems)"
     fi
     if ! command -v cmp >/dev/null 2>&1; then
         problems+=("missing required command: cmp")

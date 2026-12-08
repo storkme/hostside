@@ -93,6 +93,9 @@ pub struct AuditRow {
 
 /// `hostsided audit`: the rows that pass the filters, oldest first (so
 /// the newest is last, by the prompt), as a table or as JSON lines.
+/// "Oldest" is the order the broker wrote them in (HS-47): a row's time is
+/// the wall clock's, which can step back, so two rows may show times out of
+/// order, never the rows themselves.
 pub fn audit(args: &[String], now_ms: i64) -> Result<String, String> {
     let f = flags(args, &["--config", "--agent", "--sandbox", "--kind", "--since", "--json"], AUDIT_USAGE)?;
     let config = config_arg(&f);
@@ -114,13 +117,16 @@ pub fn audit(args: &[String], now_ms: i64) -> Result<String, String> {
     Ok(if f.contains_key("--json") { json_lines(&rows) } else { table(&rows) })
 }
 
-/// The rows that pass the filters, oldest first.
+/// The rows that pass the filters, oldest first: in the order they were
+/// written (`id`), not by their time, which a wall clock stepping back can
+/// put out of order. With `--since` this reads the whole table rather than
+/// the `audit_at` index: 30 days of rows, read by an operator's command.
 pub fn query(conn: &Connection, agent: Option<&str>, sandbox: Option<&str>, kind: Option<&str>, since_ms: Option<i64>) -> Result<Vec<AuditRow>, String> {
     let mut st = conn
         .prepare(
             "SELECT id, at, agent, sandbox, kind, details FROM audit
              WHERE (?1 IS NULL OR agent = ?1) AND (?2 IS NULL OR sandbox = ?2) AND (?3 IS NULL OR kind = ?3) AND at >= ?4
-             ORDER BY at, id",
+             ORDER BY id",
         )
         .map_err(|e| e.to_string())?;
     let rows = st
@@ -592,6 +598,21 @@ mod tests {
         assert!(j.contains("\\u001b") && j.contains("\\u009b"), "{j}");
         let v: Value = serde_json::from_str(j.trim()).unwrap();
         assert_eq!(v["details"]["argv"][1], "\u{9b}", "still the same JSON");
+    }
+
+    #[test]
+    fn rows_come_in_the_order_they_were_written_whatever_their_times() {
+        // A wall clock that steps back (NTP, or WSL2's ~1.8 s) stamps a later
+        // row with an earlier time: the order stays the order of writing (HS-47).
+        let db = crate::db::Db::open(std::path::Path::new(":memory:")).unwrap();
+        for (at, what) in [(5_000, "first"), (3_000, "second"), (4_000, "third")] {
+            db.audit(at, "a", None, "command", None, &json!({ "what": what })).unwrap();
+        }
+        let rows = query(&db.conn, None, None, None, None).unwrap();
+        let order: Vec<&str> = rows.iter().map(|r| r.details["what"].as_str().unwrap()).collect();
+        assert_eq!(order, ["first", "second", "third"]);
+        let since = query(&db.conn, None, None, None, Some(4_000)).unwrap();
+        assert_eq!(since.iter().map(|r| r.details["what"].as_str().unwrap()).collect::<Vec<_>>(), ["first", "third"], "--since still judges by time");
     }
 
     #[test]

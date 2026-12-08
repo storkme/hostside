@@ -1352,7 +1352,8 @@ runner's list in `ps` answers the broker's uid alone.
 
 - `hostsided audit [--config PATH] [--agent A] [--sandbox NAME] [--kind K]
   [--since 1h|2d|ISO] [--json]`: the rows that pass, oldest first (the newest
-  last, by the prompt), as a table (`TIME AGENT SANDBOX KIND WHAT`, the
+  last, by the prompt) in the order the broker wrote them (a row's time is
+  the wall clock's, which can step back, so two times may not ascend), as a table (`TIME AGENT SANDBOX KIND WHAT`, the
   WHAT a line per kind) or, with `--json`, a JSON object a line (`id`, `at`,
   `at_ms`, `agent`, `sandbox`, `kind`, `details`). `--since` takes an age
   (`<n>` and `s`, `m`, `h`, `d` or `w`) or a UTC time (`2026-11-29`,

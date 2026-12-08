@@ -803,7 +803,7 @@ async fn forward_request(
         }
     };
 
-    let (mut sender, conn) = match hyper::client::conn::http1::handshake(TokioIo::new(upstream)).await {
+    let (mut sender, conn) = match hyper::client::conn::http1::handshake(TokioIo::new(EarlyAnswerIo::new(upstream))).await {
         Ok(x) => x,
         Err(_) => {
             shared.counts.upstream_err.fetch_add(1, Ordering::Relaxed);
@@ -867,6 +867,73 @@ async fn forward_request(
                 tracing::info!("upstream_err");
                 text_response(StatusCode::BAD_GATEWAY, "capability upstream error")
             }
+        }
+    }
+}
+
+/// The upstream's stream, for a gateway that answers early. The gateway answers a body over
+/// a route's ceiling from the head (a `413`, its refusal word and sentence) and closes
+/// without reading the rest; on a unix socket the front's next write then fails with
+/// `EPIPE`/`ECONNRESET` while the answer is already queued to be read. hyper turns that
+/// write error into the exchange's error, drops the answer, and the guest got a `502` of the
+/// front's instead (HS-27). So once the upstream has refused writes, further writes are
+/// discarded (reported as written) and reads go on: an answer that was sent is still read
+/// whole, and an upstream that sent none ends the read in a reset or EOF, which is still the
+/// exchange's error and still a `502`. Nothing more is sent upstream than before, and the
+/// body is still bounded by `LimitedBody`.
+struct EarlyAnswerIo<T> {
+    inner: T,
+    write_refused: bool,
+}
+
+impl<T> EarlyAnswerIo<T> {
+    fn new(inner: T) -> Self {
+        Self { inner, write_refused: false }
+    }
+}
+
+fn upstream_closed(e: &std::io::Error) -> bool {
+    matches!(e.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset)
+}
+
+impl<T: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for EarlyAnswerIo<T> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut tokio::io::ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<T: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for EarlyAnswerIo<T> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        if self.write_refused {
+            return Poll::Ready(Ok(buf.len()));
+        }
+        match Pin::new(&mut self.inner).poll_write(cx, buf) {
+            Poll::Ready(Err(e)) if upstream_closed(&e) => {
+                self.write_refused = true;
+                Poll::Ready(Ok(buf.len()))
+            }
+            other => other,
+        }
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        if self.write_refused {
+            return Poll::Ready(Ok(()));
+        }
+        match Pin::new(&mut self.inner).poll_flush(cx) {
+            Poll::Ready(Err(e)) if upstream_closed(&e) => {
+                self.write_refused = true;
+                Poll::Ready(Ok(()))
+            }
+            other => other,
+        }
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        if self.write_refused {
+            return Poll::Ready(Ok(()));
+        }
+        match Pin::new(&mut self.inner).poll_shutdown(cx) {
+            Poll::Ready(Err(e)) if upstream_closed(&e) => Poll::Ready(Ok(())),
+            other => other,
         }
     }
 }
@@ -2031,6 +2098,98 @@ mod tests {
             srv.await.unwrap();
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// The gateway's real shape: a hyper server (keep-alive off) that answers `413` from the
+    /// head at once, never reads the body and drops the connection. The guest sends a body far
+    /// over what the socket buffers hold. It gets the gateway's `413` with its refusal word,
+    /// every time, not a 502 of the front's. (HS-27.)
+    #[tokio::test]
+    async fn a_large_body_over_the_ceiling_gets_the_gateways_413_every_time() {
+        let rounds: usize = std::env::var("HS27_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(15);
+        for round in 0..rounds {
+            let slow = round % 4 == 3;
+            let dir = temp_dir("hs27");
+            let front_sock = dir.join("front.sock");
+            let guest_sock = dir.join("v.sock_1081");
+            let upstream_listener = UnixListener::bind(&front_sock).unwrap();
+            let srv = tokio::spawn(async move {
+                let (s, _) = upstream_listener.accept().await.unwrap();
+                let service = service_fn(|_req: Request<Incoming>| async {
+                    let body = "the request body is over this capability's limit";
+                    Ok::<_, std::convert::Infallible>(
+                        Response::builder()
+                            .status(StatusCode::PAYLOAD_TOO_LARGE)
+                            .header("capability-refusal", "too_large")
+                            .header("content-length", body.len())
+                            .body(Full::new(Bytes::from(body)))
+                            .unwrap(),
+                    )
+                });
+                let _ = hyper::server::conn::http1::Builder::new().keep_alive(false).serve_connection(TokioIo::new(s), service).await;
+            });
+            let listener = StdUnixListener::bind(&guest_sock).unwrap();
+            let front = CapFront::from_listener(listener, front_sock).unwrap();
+
+            let mut g = UnixStream::connect(&guest_sock).await.unwrap();
+            let len = 8 << 20;
+            let head = format!("POST /call/tool.echo/echo HTTP/1.1\r\nHost: cap\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n");
+            try_frame(&mut g, ty::TUNNEL_DATA, head.as_bytes()).await;
+            let chunk = vec![b'x'; 16 * 1024];
+            for _ in 0..(len / chunk.len()) {
+                if !try_frame(&mut g, ty::TUNNEL_DATA, &chunk).await {
+                    break;
+                }
+                if slow {
+                    tokio::task::yield_now().await;
+                }
+            }
+            try_frame(&mut g, ty::TUNNEL_FIN, &[]).await;
+            let (resp, fin) = tokio::time::timeout(Duration::from_secs(60), read_all_frames(&mut g)).await.expect("the front answered within 60 s");
+            let text = String::from_utf8_lossy(&resp).to_string();
+            assert!(text.starts_with("HTTP/1.1 413 Payload Too Large\r\n"), "round {round}: {text}");
+            assert!(text.to_ascii_lowercase().contains("capability-refusal: too_large\r\n"), "round {round}: {text}");
+            // The whole answer, not a head cut short: its sentence, then the tunnel's end.
+            assert!(text.ends_with("the request body is over this capability's limit"), "round {round}: {text}");
+            assert!(fin, "round {round}: the answer was cut, not ended");
+            front.shutdown().await;
+            srv.await.unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// The early-answer allowance is for an answer that was sent: a gateway that takes the
+    /// head and drops the connection without answering is still a `502` of the front's.
+    #[tokio::test]
+    async fn an_upstream_that_closes_without_answering_is_still_a_bad_gateway() {
+        let dir = temp_dir("hs27-none");
+        let front_sock = dir.join("front.sock");
+        let guest_sock = dir.join("v.sock_1081");
+        let upstream_listener = UnixListener::bind(&front_sock).unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut s, _) = upstream_listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf).await;
+        });
+        let listener = StdUnixListener::bind(&guest_sock).unwrap();
+        let front = CapFront::from_listener(listener, front_sock).unwrap();
+        let mut g = UnixStream::connect(&guest_sock).await.unwrap();
+        let len = 4 << 20;
+        let head = format!("POST /call/tool.echo/echo HTTP/1.1\r\nHost: cap\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n");
+        try_frame(&mut g, ty::TUNNEL_DATA, head.as_bytes()).await;
+        let chunk = vec![b'x'; 16 * 1024];
+        for _ in 0..(len / chunk.len()) {
+            if !try_frame(&mut g, ty::TUNNEL_DATA, &chunk).await {
+                break;
+            }
+        }
+        try_frame(&mut g, ty::TUNNEL_FIN, &[]).await;
+        let (resp, _) = tokio::time::timeout(Duration::from_secs(60), read_all_frames(&mut g)).await.expect("the front answered within 60 s");
+        let text = String::from_utf8_lossy(&resp).to_string();
+        assert!(text.starts_with("HTTP/1.1 502 Bad Gateway\r\n"), "{text}");
+        front.shutdown().await;
+        srv.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A guest whose request ends before its body does is told so as the gateway tells it

@@ -37,11 +37,7 @@ async fn in_time(h: &H, what: &str, f: impl Fn(&H) -> bool) {
     panic!("timed out waiting for {what}");
 }
 
-/// How long after its start a command's end was written, by the broker's own two times.
-fn ran_ms(h: &H, id: &str) -> i64 {
-    h.sql(&format!("SELECT ended_ms - started_ms FROM commands WHERE id = '{id}'"))
-}
-
+/// A command's status, as its row says.
 fn cmd_status(h: &H, id: &str) -> String {
     h.sql(&format!("SELECT status FROM commands WHERE id = '{id}'"))
 }
@@ -133,12 +129,19 @@ async fn a_command_whose_timeouts_kill_was_answered_and_that_never_ends_is_lost(
     let name = h.create("assistant", json!({})).await;
     // The agent says `ok` to the kill, kills nothing, and holds every wait.
     h.fake.lock().unwrap().kill_ignored = true;
+    // Timed on the monotonic clock: the rows' `ended_ms - started_ms` is wall-clock time, and
+    // the host's wall clock steps back by seconds (WSL2's time sync), which made it negative.
+    let t0 = std::time::Instant::now();
     let r = detached(&h, &name, json!({"command": "sleep", "args": ["infinity"], "detach": true, "timeout_ms": 300})).await;
     assert_eq!(r.status, 200, "{}", r.json());
     let id = r.json()["id"].as_str().unwrap().to_string();
     in_time(&h, "the row to say lost", |h| cmd_status(h, &id) == "lost").await;
     // Not before the agent had its time to say the end: the timeout, then the wait (1.5 s here).
-    assert!(ran_ms(&h, &id) >= 300 + 1500, "lost after {} ms", ran_ms(&h, &id));
+    // (`t0` is before the send and `ran` is read after the poll that saw `lost`, so `ran` is
+    // over the command's own run by the send and one 20 ms poll at most: an early `lost` still
+    // fails by hundreds of ms.)
+    let ran = t0.elapsed();
+    assert!(ran >= Duration::from_millis(300 + 1500), "lost after {} ms", ran.as_millis());
     // The end was asked for when the kill went, besides the watcher's own asking.
     assert!(h.frames_to("wait").len() >= 2, "the end was not asked for after the kill");
     h.until("its watcher to go", |h| h.app.watchers_alive() == 0).await;

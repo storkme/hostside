@@ -230,6 +230,8 @@ pub struct Fake {
     pub requests: Vec<Recorded>,
     pub frames: Vec<FrameRec>,
     pub limits: Limits,
+    /// What the health says of `/dev/kvm`; None leaves the field out (a runner older than it).
+    pub kvm: Option<bool>,
     /// The next runner request answers with this status and body.
     pub fail_next: Option<(u16, Value)>,
     /// The next runner request whose `"<METHOD> <path> <body>"` contains the
@@ -351,6 +353,7 @@ impl Default for Fake {
             requests: vec![],
             frames: vec![],
             limits: Limits::default(),
+            kvm: Some(true),
             fail_next: None,
             fail_on: None,
             delay: vec![],
@@ -809,14 +812,19 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
     match (method.as_str(), segs.as_slice()) {
         ("GET", ["v1", "health"]) => {
             let g = f.lock().unwrap();
-            ok(json!({
+            let mut body = json!({
                 "version": 1, "running": g.vms.values().filter(|v| v.running()).count(),
                 "slots_free": g.limits.slots.saturating_sub(g.vms.values().filter(|v| v.running()).count()),
                 "state_free_bytes": g.free().max(0), "disks_bytes": g.disks_bytes(),
                 "mem_available_bytes": 8_i64 << 30,
                 // A budget of 3584 MiB, each running guest taking 704 (512 and the overheads).
                 "mem_budget_mib": 3584, "mem_budget_free_mib": 3584 - 704 * g.vms.values().filter(|v| v.running()).count() as i64,
-            }))
+            });
+            // Whether the fake's /dev/kvm is a character device; None leaves the field out, as a runner older than it does.
+            if let Some(kvm) = g.kvm {
+                body["kvm"] = json!(kvm);
+            }
+            ok(body)
         }
         ("POST", ["v1", "vms"]) => {
             let id = jb["id"].as_str().unwrap_or("").to_string();

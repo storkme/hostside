@@ -145,6 +145,10 @@ async fn health_and_the_refusals() {
     assert_eq!(h["running"], 0);
     assert_eq!(h["slots_free"], 2);
     assert!(h["version"].is_string() && h["state_free_bytes"].is_u64());
+    // Computed here the same way the runner computes it: a character device at /dev/kvm.
+    let kvm = std::fs::metadata("/dev/kvm").map(|m| std::os::unix::fs::FileTypeExt::is_char_device(&m.file_type())).unwrap_or(false);
+    assert!(h["kvm"].is_boolean(), "{h}");
+    assert_eq!(h["kvm"].as_bool(), Some(kvm), "{h}");
 
     let (status, _, body) = http(&sock, "GET", "/v1/vms/nope", None, &[]);
     assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (404, "not_found"));

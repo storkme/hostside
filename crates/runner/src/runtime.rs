@@ -84,6 +84,8 @@ pub struct Health {
     pub state_free_bytes: u64,
     pub disks_bytes: u64,
     pub mem_available_bytes: u64,
+    /// Whether `/dev/kvm` is a character device: no sandbox starts without it.
+    pub kvm: bool,
 }
 
 pub struct Runtime {
@@ -376,6 +378,7 @@ impl Runtime {
             state_free_bytes: state_free,
             disks_bytes: guests.iter().map(|g| g.meta().disk_size_bytes).sum(),
             mem_available_bytes: mem,
+            kvm: crate::linux::kvm_present(),
         }
     }
 

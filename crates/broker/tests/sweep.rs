@@ -805,12 +805,13 @@ async fn the_runners_health_is_read_by_the_sweep_never_by_a_scrape() {
         ("hostside_runner_disks_bytes", disks),
         ("hostside_runner_mem_available_bytes", 8 << 30),
         ("hostside_runner_mem_budget_free_bytes", (3584 - 704) << 20),
+        ("hostside_runner_kvm", 1),
     ] {
         assert_eq!(gauge(&m, family, "host1"), Some(want), "{family}: {m}");
     }
     // The runner's name is the only label: nothing of a sandbox's.
     let runner_lines: Vec<&str> = m.lines().filter(|l| l.starts_with("hostside_runner_")).collect();
-    assert_eq!(runner_lines.len(), 7, "{runner_lines:?}");
+    assert_eq!(runner_lines.len(), 8, "{runner_lines:?}");
     assert!(runner_lines.iter().all(|l| l.contains("{runner=\"host1\"} ")), "{runner_lines:?}");
     assert!(!m.contains(&a) && !m.contains(&b) && !m.contains(&h.tag()), "{m}");
 
@@ -1350,4 +1351,25 @@ async fn a_row_whose_runner_left_the_config_does_not_stop_the_sweep() {
     assert_eq!((r.status, r.code().as_str()), (502, "broker_upstream"), "{}", r.json());
     // And the next pass still runs.
     h.sweep(10 * MIN + SLACK).await;
+}
+
+#[tokio::test]
+async fn the_runner_kvm_gauge_is_1_or_0_and_absent_from_an_older_runner() {
+    let h = start().await;
+    let kvm = |m: &str| gauge(m, "hostside_runner_kvm", "host1");
+    h.sweep(0).await;
+    assert_eq!(kvm(&h.metrics().await), Some(1), "kvm true by default");
+
+    h.fake.lock().unwrap().kvm = Some(false);
+    h.sweep(0).await;
+    assert_eq!(kvm(&h.metrics().await), Some(0), "kvm false");
+
+    // A runner older than the field has no such key: no series at all, and the rest are still there.
+    h.fake.lock().unwrap().kvm = None;
+    h.sweep(0).await;
+    let m = h.metrics().await;
+    assert_eq!(kvm(&m), None, "{m}");
+    assert_eq!(gauge(&m, "hostside_runner_up", "host1"), Some(1), "{m}");
+    let slots = gauge(&m, "hostside_runner_slots_free", "host1");
+    assert!(slots.is_some(), "{m}");
 }

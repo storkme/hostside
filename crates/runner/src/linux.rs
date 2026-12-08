@@ -179,6 +179,14 @@ pub fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
+/// Whether `/dev/kvm` is there and is a character device. Any error is false.
+pub fn kvm_present() -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    std::fs::metadata("/dev/kvm")
+        .map(|m| m.file_type().is_char_device())
+        .unwrap_or(false)
+}
+
 /// The uid of a user by name (`getpwnam_r`); a number is taken as itself.
 pub fn resolve_uid(name: &str) -> io::Result<u32> {
     if let Ok(n) = name.parse::<u32>() {

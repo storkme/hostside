@@ -1549,8 +1549,9 @@ runner anything, and reads what the last sweep left (every `interval_secs`,
 | `hostside_runner_disks_bytes` | `disks_bytes`: every guest's disk size, summed, running or stopped |
 | `hostside_runner_mem_available_bytes` | `mem_available_bytes`: the lesser of the host's and its cgroup's |
 | `hostside_runner_mem_budget_free_bytes` | `mem_budget_free_mib` in bytes: what of the runner's memory budget (its admission of guests, `limits.mem_budget_mib`) no guest holds; a create or start is refused `capacity` when its guest does not fit |
+| `hostside_runner_kvm` | 1 when the runner's `/dev/kvm` is a character device, 0 when not; absent for a runner older than the field |
 
-A runner that did not answer both is `up` 0 and has none of the other six
+A runner that did not answer both is `up` 0 and has none of the other seven
 until it does, rather than figures from an earlier pass.
 
 `hostside_guest_ends_total{reason}` counts each session's end the

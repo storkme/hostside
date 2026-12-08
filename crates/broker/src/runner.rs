@@ -121,6 +121,9 @@ pub struct Health {
     /// What of its memory budget no guest has taken, in MiB; absent from a runner older than the budget.
     #[serde(default)]
     pub mem_budget_free_mib: Option<u64>,
+    /// Whether the runner's `/dev/kvm` is a character device; absent from a runner older than this field.
+    #[serde(default)]
+    pub kvm: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default)]

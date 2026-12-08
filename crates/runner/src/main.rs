@@ -115,6 +115,9 @@ async fn serve(cfg: Config) {
     for warning in cfg.warnings() {
         tracing::warn!("{warning}");
     }
+    if !hostside_runner::linux::kvm_present() {
+        tracing::warn!("/dev/kvm is not a character device: no sandbox can start until it is (see docs/install.md section 1)");
+    }
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("SIGTERM can be caught");
     let mut int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).expect("SIGINT can be caught");
     let server = axum::serve(listener, router);

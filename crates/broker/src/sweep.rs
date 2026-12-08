@@ -94,13 +94,14 @@ async fn list(
 /// stopped. A runner that did not answer both has `up` 0 and none of the
 /// rest, rather than figures from an earlier pass.
 fn runner_health(app: &App, name: &str, health: Option<&runner::Health>, listed: Option<&[runner::Guest]>) {
-    const FIGURES: [&str; 6] = [
+    const FIGURES: [&str; 7] = [
         "hostside_runner_slots_free",
         "hostside_runner_guests_running",
         "hostside_runner_state_free_bytes",
         "hostside_runner_disks_bytes",
         "hostside_runner_mem_available_bytes",
         "hostside_runner_mem_budget_free_bytes",
+        "hostside_runner_kvm",
     ];
     let l = [("runner", name)];
     let (Some(h), Some(vms)) = (health, listed) else {
@@ -115,7 +116,18 @@ fn runner_health(app: &App, name: &str, health: Option<&runner::Health>, listed:
     app.metrics.set("hostside_runner_up", &l, 1);
     // In bytes, as the others are; a runner without a budget has no such figure.
     let budget_free = h.mem_budget_free_mib.map(|m| m.saturating_mul(1 << 20));
-    for (f, v) in FIGURES.into_iter().zip([Some(h.slots_free), Some(running), Some(h.state_free_bytes), Some(h.disks_bytes), Some(h.mem_available_bytes), budget_free]) {
+    // 1 when the runner's /dev/kvm is a character device, 0 when not; absent from a runner older than the field.
+    let kvm = h.kvm.map(u64::from);
+    let figures = [
+        Some(h.slots_free),
+        Some(running),
+        Some(h.state_free_bytes),
+        Some(h.disks_bytes),
+        Some(h.mem_available_bytes),
+        budget_free,
+        kvm,
+    ];
+    for (f, v) in FIGURES.into_iter().zip(figures) {
         match v {
             Some(v) => app.metrics.set(f, &l, n(v)),
             None => app.metrics.remove(f, &l),

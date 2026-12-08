@@ -306,6 +306,12 @@ exceed 8 GiB of disk; for one such build, no debug info and no incremental
 artifacts cut it from over 7 GiB to 1.4 GiB:</p>
 <pre tabindex="0"><code class="language-sh">hostside run <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span> --env CARGO_PROFILE_DEV_DEBUG=0 --env CARGO_PROFILE_TEST_DEBUG=0 --env CARGO_INCREMENTAL=0 -- cargo build
 </code></pre>
+<p>The image's Rust toolchain has one target, the guest's own
+(<code>x86_64-unknown-linux-gnu</code>), and it is on the read-only root, so a target
+cannot be added to it in a sandbox: a build for <code>x86_64-unknown-linux-musl</code>
+does not run there.
+<a href="https://github.com/storkme/hostside/blob/main/CONTRIBUTING.md">CONTRIBUTING.md</a> says which of hostside's own checks run
+in one.</p>
 <h2 id="the-shell">The shell</h2>
 <pre tabindex="0"><code class="language-sh">hostside shell sw-dev-1                  <span class="hl-comment"># bash -l</span>
 hostside shell sw-dev-1 --sudo -- htop   <span class="hl-comment"># any command, on a terminal, as root</span>

@@ -31,6 +31,23 @@ pull request. A run on a tree with uncommitted changes says so and does not
 count. Hosted CI runs on pull requests and on `main` only. When it cannot run,
 that line is what the pull request is merged on.
 
+In a hostside sandbox the script refuses to start (exit 2): the image's Rust
+toolchain is on the guest's read-only root and has no
+`x86_64-unknown-linux-musl` target, so the guest agent's static build cannot
+run there. The other four steps can. Size the sandbox and fetch the
+dependencies first as [docs/cli.md](docs/cli.md), *A build in a sandbox*,
+says, then:
+
+```sh
+scripts/scrub.sh
+python3 scripts/site/build.py --check
+python3 -m unittest scripts/site/test_build.py
+TMPDIR=/tmp cargo test --workspace --locked
+```
+
+Such a run is a check, not the record a pull request is merged on: it has no
+last line, and it skips the static build.
+
 ## The scrub check
 
 ```sh

@@ -302,6 +302,13 @@ artifacts cut it from over 7 GiB to 1.4 GiB:
 hostside run "$box" --env CARGO_PROFILE_DEV_DEBUG=0 --env CARGO_PROFILE_TEST_DEBUG=0 --env CARGO_INCREMENTAL=0 -- cargo build
 ```
 
+The image's Rust toolchain has one target, the guest's own
+(`x86_64-unknown-linux-gnu`), and it is on the read-only root, so a target
+cannot be added to it in a sandbox: a build for `x86_64-unknown-linux-musl`
+does not run there.
+[CONTRIBUTING.md](../CONTRIBUTING.md) says which of hostside's own checks run
+in one.
+
 ## The shell
 
 ```sh

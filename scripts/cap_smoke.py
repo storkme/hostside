@@ -1800,7 +1800,7 @@ def said(answer):
     return [c.get("body") for c in answer] if isinstance(answer, list) and all(isinstance(c, dict) for c in answer) else None
 
 
-def smoke_own_pulls(cap_sock_path, mock, gw_audit, broker_audit):
+def smoke_own_pulls(cap_sock_path, mock, gw_audit, broker_audit, gw_metrics=None):
     print(f"\n=== Phase 5: pull requests of one's own, and what a body may say ({cap_sock_path}) ===", flush=True)
     name = None
     at_sign = chr(64)
@@ -2108,16 +2108,34 @@ def smoke_own_pulls(cap_sock_path, mock, gw_audit, broker_audit):
                 # the calls above) to be that new still, and then the six questions counted here
                 # would be up to twelve, by the clock. So they are asked once both tokens are past
                 # that age: six seconds, one more than the five, since the gateway counts whole seconds.
-                time.sleep(6)
+                # Waited out on the wall clock, which is the gateway's clock for a token's age: a
+                # monotonic sleep could end while a step back of the wall clock left a token under five
+                # seconds old to the gateway, and one question asked twice (HS-44).
+                until = time.time() + 6
+                while time.time() < until:
+                    time.sleep(0.2)
+            # A question the gateway asked again for a token it took for new is counted by the
+            # gateway itself; with the wait above there should be none, but a step back of the wall
+            # clock during the six could still make one (HS-44), and that is not a question too many.
+            # The counter is read inside the code host's log window, so a repeat it does not count
+            # fails the check rather than being balanced by one outside it. One step makes two
+            # repeats at most: the six go one after another (cap_calls), the one in flight waits a
+            # second and is asked again (a second time after two more if still new), and by the next
+            # its token is old again. More than two is the gateway taking old tokens for new, which
+            # this check is to catch.
             at = len(api())
+            again0 = new_token_retries(gw_metrics)
             got = ask(six(n))
+            again1 = new_token_retries(gw_metrics)
             new = api()[at:]
+            again = again1 - again0 if again0 is not None and again1 is not None else None
             check(
                 f"guest: for a pull request {what}, each of the six routes is refused (403 scope); {how} (answered {answered}), and it saw no call",
                 all(got[label][:2] == ("403", "scope") for label, _, _, _ in six(n))
-                and len(new) == questions
+                and again is not None and 0 <= again <= 2
+                and len(new) == questions + again
                 and all(r.get("route") == "pulls.get" and r.get("method") == "GET" and r.get("number") == n and r.get("status") == answered for r in new),
-                f"got={ {label: got[label][:2] for label, _, _, _ in six(n)} } new={[(r.get('method'), r.get('route'), r.get('number'), r.get('status')) for r in new]}",
+                f"got={ {label: got[label][:2] for label, _, _, _ in six(n)} } asked again for a new token: {again} new={[(r.get('method'), r.get('route'), r.get('number'), r.get('status')) for r in new]}",
             )
 
         at = len(mock.log()["requests"])
@@ -2326,7 +2344,9 @@ def smoke_model_api(cap_sock_path, control_sock_path, model, gw_log, gw_metrics,
             code == 0 and f"listening on 127.0.0.1:{RELAY_PORT}" in out and fields(out).get("listen", "").split() == [want],
             f"exit={code} out={out!r} err={err!r} want listen {want}",
         )
-        alive = 'for d in /proc/[0-9]*; do [ "$(cat $d/comm 2>/dev/null)" = hostside-gateway-relay ] && echo y; done | head -n 1'
+        # By the program a process runs, not by its comm, which the kernel cuts to 15 bytes
+        # ("hostside-gatewa"); the old name, sb-cap-relay, is a link to the same file.
+        alive = 'for d in /proc/[0-9]*; do [ "$(readlink $d/exe 2>/dev/null)" = /usr/local/bin/hostside-gateway-relay ] && echo y; done | head -n 1'
         code, out, err = g(f"echo alive=$({alive}); sleep 1; echo still=$({alive})")
         check("the relay outlives the command that started it", fields(out).get("alive") == "y" and fields(out).get("still") == "y", f"out={out!r} err={err!r}")
 
@@ -2709,6 +2729,18 @@ def smoke_model_api(cap_sock_path, control_sock_path, model, gw_log, gw_metrics,
                 safe_delete(cap_sock_path, n)
 
 
+def new_token_retries(gw_metrics):
+    """The gateway's count of calls made again because a token minted a moment ago was refused:
+    0 without a metrics URL, None when the metrics cannot be read (which fails the check)."""
+    if not gw_metrics:
+        return 0
+    try:
+        st, raw = http_get(gw_metrics)
+    except (OSError, http.client.HTTPException):
+        return None
+    return int(metrics_value(raw.decode("utf-8", "replace"), "hostside_gateway_github_new_token_retries_total")) if st == 200 else None
+
+
 def metrics_value(text, series):
     """A counter's value in the metrics' text, 0 if the series is not there yet."""
     for line in text.splitlines():
@@ -2852,7 +2884,7 @@ def main():
             sys.exit(2)
         mock = Mock(args.mock_url, args.mock_root, args.mock_uid, args.mock_tokens)
         smoke_credential_kinds(args.cap_agent_sock, args.control_sock, mock, args.hostside_gateway_log, args.hostside_gateway_metrics, args.hostside_gateway_audit, args.broker_audit)
-        smoke_own_pulls(args.cap_agent_sock, mock, args.hostside_gateway_audit, args.broker_audit)
+        smoke_own_pulls(args.cap_agent_sock, mock, args.hostside_gateway_audit, args.broker_audit, args.hostside_gateway_metrics)
     if args.model_url:
         needed = ["cap_agent_sock", "control_sock", "model_key_file", "hostside_gateway_log", "hostside_gateway_metrics", "hostside_gateway_audit"]
         missing = [n for n in needed if getattr(args, n) is None]

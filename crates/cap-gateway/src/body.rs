@@ -6,7 +6,7 @@
 //! what the entry is for: those top-level keys and no other, each once,
 //! each a string, a number or a boolean. On that it may say more: that
 //! some keys hold no mention (`no_mentions`), that some hold one of a few
-//! strings (`body_values`), and that one names the head branch of a new
+//! strings (`body_values`), that some must be there (`body_require`), and that one names the head branch of a new
 //! pull request, under the calling grant's prefix (`github_pull_head_key`).
 //!
 //! A body is judged from its own bytes, read whole, before anything is
@@ -38,6 +38,7 @@ pub const KEY: Refusal = content("the body has a key this capability does not ta
 pub const NESTED: Refusal = content("a value in the body is not a string, a number or a boolean");
 pub const NOT_TEXT: Refusal = content("a value in the body that must be a string is not one");
 pub const MENTION: Refusal = content("the body holds an @ or a character reference (&#, &commat) where this capability takes none");
+pub const MISSING: Refusal = content("the body lacks a key this capability requires");
 pub const VALUE: Refusal = content("a value in the body is not one this capability takes");
 pub const HEAD: Refusal = content("the body does not name a branch as the pull request's head");
 /// The one failure of a body that is not `content`: the head is a branch,
@@ -56,6 +57,8 @@ pub struct BodyRules {
     pub no_mentions: Vec<String>,
     /// A key to the strings its value may be.
     pub values: BTreeMap<String, Vec<String>>,
+    /// The keys that must be there.
+    pub require: Vec<String>,
     /// The key that names a new pull request's head branch, and the prefix
     /// that branch must be under.
     pub head: Option<(String, String)>,
@@ -182,6 +185,9 @@ impl BodyRules {
             if matches!(leaf, Leaf::Other) {
                 return Err(NESTED);
             }
+        }
+        if self.require.iter().any(|key| !top.iter().any(|(k, _)| k == key)) {
+            return Err(MISSING);
         }
         let value = |key: &str| top.iter().find(|(k, _)| k == key).map(|(_, leaf)| leaf);
         for key in &self.no_mentions {
@@ -420,6 +426,35 @@ mod tests {
         for bad in [&br#"{"state":"open"}"#[..], br#"{"state":"Closed"}"#, br#"{"state":"closed "}"#, br#"{"state":""}"#, br#"{"state":true}"#, br#"{"state":0}"#] {
             assert_eq!(r.judge(bad), Err(VALUE), "{:?}", String::from_utf8_lossy(bad));
         }
+    }
+
+    #[test]
+    fn a_required_key_is_there() {
+        let r = BodyRules { keys: vec!["organization".into(), "default_branch_only".into()], require: vec!["organization".into()], ..Default::default() };
+        assert_eq!(r.judge(br#"{"organization":"example-org"}"#), Ok(()));
+        assert_eq!(r.judge(br#"{"organization":"example-org","default_branch_only":true}"#), Ok(()));
+        for bad in [&b"{}"[..], br#"{"default_branch_only":true}"#] {
+            assert_eq!(r.judge(bad), Err(MISSING), "{:?}", String::from_utf8_lossy(bad));
+        }
+        // The key spelt with an escape decodes to the same name, and meets the requirement.
+        let escaped = format!("{{\"{}u006frganization\":\"example-org\"}}", '\\');
+        assert!(escaped.contains("\\u006f"), "{escaped}");
+        assert_eq!(r.judge(escaped.as_bytes()), Ok(()));
+        // Presence is all it reads: an empty or false value is there.
+        assert_eq!(r.judge(br#"{"organization":""}"#), Ok(()));
+        assert_eq!(r.judge(br#"{"organization":false}"#), Ok(()));
+        // A body that is not an object is told first, as is a key not taken.
+        assert_eq!(r.judge(b""), Err(NOT_AN_OBJECT));
+        assert_eq!(r.judge(br#"{"other":"x"}"#), Err(KEY));
+        // Present, it is judged as any other value: with values.
+        let v = BodyRules { values: BTreeMap::from([("organization".to_string(), vec!["example-org".to_string()])]), ..r.clone() };
+        assert_eq!(v.judge(br#"{"organization":"example-org"}"#), Ok(()));
+        assert_eq!(v.judge(br#"{"organization":"other-org"}"#), Err(VALUE));
+        assert_eq!(v.judge(br#"{"default_branch_only":true}"#), Err(MISSING));
+        // And with no_mentions: present and not text is refused as before.
+        let m = BodyRules { no_mentions: vec!["organization".into()], ..r };
+        assert_eq!(m.judge(br#"{"organization":7}"#), Err(NOT_TEXT));
+        assert_eq!(m.judge(br#"{"organization":"@x"}"#), Err(MENTION));
     }
 
     #[test]

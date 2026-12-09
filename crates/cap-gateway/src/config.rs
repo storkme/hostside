@@ -271,9 +271,12 @@ pub enum Capability {
         /// those of them whose values hold no mention;
         #[serde(default)]
         no_mentions: Option<Vec<String>>,
-        /// and those whose value is one of a few strings.
+        /// those whose value is one of a few strings;
         #[serde(default)]
         body_values: BTreeMap<String, Vec<String>>,
+        /// and those that must be there.
+        #[serde(default)]
+        body_require: Option<Vec<String>>,
         #[serde(default)]
         ceiling: CeilingSpec,
     },
@@ -792,10 +795,11 @@ impl Capability {
     /// came without.
     pub fn body_rules(&self, head_prefix: Option<&str>) -> BodyRules {
         match self {
-            Capability::HttpRoute { body_keys: Some(keys), no_mentions, body_values, github_pull_head_key, .. } => BodyRules {
+            Capability::HttpRoute { body_keys: Some(keys), no_mentions, body_values, body_require, github_pull_head_key, .. } => BodyRules {
                 keys: keys.clone(),
                 no_mentions: no_mentions.clone().unwrap_or_default(),
                 values: body_values.clone(),
+                require: body_require.clone().unwrap_or_default(),
                 head: github_pull_head_key.as_ref().zip(head_prefix).map(|(key, prefix)| (key.clone(), prefix.to_string())),
             },
             _ => BodyRules::default(),
@@ -1116,11 +1120,12 @@ impl Config {
                     body_keys,
                     no_mentions,
                     body_values,
+                    body_require,
                     ..
                 } => {
                     check_methods(&mut bad, &at, methods);
                     check_query_keys(&mut bad, &at, allow_query_keys);
-                    check_body_rules(&mut bad, &at, methods, body_keys.as_deref(), no_mentions.as_deref(), body_values, github_pull_head_key.as_deref());
+                    check_body_rules(&mut bad, &at, methods, body_keys.as_deref(), no_mentions.as_deref(), body_values, body_require.as_deref(), github_pull_head_key.as_deref());
                     let names = match Template::parse(path_template) {
                         Ok(t) => t.placeholders(),
                         Err(e) => {
@@ -1338,17 +1343,17 @@ fn body_key(k: &str) -> bool {
 /// what makes a body one the gateway reads, so every other rule needs it;
 /// a rule about a key it does not list is a menu that contradicts itself;
 /// and no rule goes with a method that carries no body.
-fn check_body_rules(bad: &mut Vec<String>, at: &str, methods: &[String], keys: Option<&[String]>, no_mentions: Option<&[String]>, values: &BTreeMap<String, Vec<String>>, head_key: Option<&str>) {
-    if keys.is_none() && no_mentions.is_none() && values.is_empty() && head_key.is_none() {
+fn check_body_rules(bad: &mut Vec<String>, at: &str, methods: &[String], keys: Option<&[String]>, no_mentions: Option<&[String]>, values: &BTreeMap<String, Vec<String>>, require: Option<&[String]>, head_key: Option<&str>) {
+    if keys.is_none() && no_mentions.is_none() && values.is_empty() && require.is_none() && head_key.is_none() {
         return;
     }
     // A GET or a HEAD carries no body (it is refused one), so on a capability
     // that takes either, a rule would refuse every such call or hold nothing.
     if methods.iter().any(|m| m == "GET" || m == "HEAD") {
-        bad.push(format!("{at}: body_keys, no_mentions, body_values and github_pull_head_key go with methods that carry a body, and GET and HEAD carry none"));
+        bad.push(format!("{at}: body_keys, no_mentions, body_values, body_require and github_pull_head_key go with methods that carry a body, and GET and HEAD carry none"));
     }
     let Some(keys) = keys else {
-        bad.push(format!("{at}: no_mentions, body_values and github_pull_head_key need body_keys, the keys a body may have"));
+        bad.push(format!("{at}: no_mentions, body_values, body_require and github_pull_head_key need body_keys, the keys a body may have"));
         return;
     };
     let plain = |bad: &mut Vec<String>, name: &str, list: &[String]| {
@@ -1377,6 +1382,12 @@ fn check_body_rules(bad: &mut Vec<String>, at: &str, methods: &[String], keys: O
         }
         if allowed.is_empty() || allowed.len() > 32 || allowed.iter().any(|v| v.len() > 256) {
             bad.push(format!("{at}.body_values.{k}: 1 to 32 strings of at most 256 bytes: the values the key may have"));
+        }
+    }
+    if let Some(list) = require {
+        plain(bad, "body_require", list);
+        for k in list.iter().filter(|k| !keys.contains(k)) {
+            bad.push(format!("{at}.body_require: {k:?} is not one of body_keys"));
         }
     }
     if head_key.is_some_and(|k| !keys.iter().any(|x| x == k)) {
@@ -2078,6 +2089,19 @@ ceiling = { per_day = 10, concurrent = 1, body_max_bytes = 65536, response_max_b
         assert!(!own_problems("no_mentions = [\"body\"]", "body_values = { body = [true] }").is_empty());
         assert!(!own_problems("no_mentions = [\"body\"]", "body_values = { body = \"closed\" }").is_empty());
         assert!(own_problems("no_mentions = [\"body\"]", &format!("body_values = {{ body = [{:?}] }}", "v".repeat(257))).contains("body_values.body: 1 to 32 strings"));
+
+        // body_require: the keys that must be there, plain, once each, and listed.
+        assert_eq!(own_problems("body_keys = [\"body\"]", "body_keys = [\"body\", \"state\"]\nbody_require = [\"state\"]"), "");
+        assert_eq!(own_problems("body_keys = [\"body\"]", "body_keys = [\"body\", \"state\"]\nbody_require = [\"state\", \"body\"]\nbody_values = { state = [\"closed\"] }"), "");
+        assert!(own_problems("body_keys = [\"body\"]", "body_keys = [\"body\"]\nbody_require = []").contains("body_require: at least one key"));
+        assert!(own_problems("body_keys = [\"body\"]", "body_keys = [\"body\"]\nbody_require = [\"a b\"]").contains("body_require: \"a b\" is not [A-Za-z0-9_-]{1,64}"));
+        assert!(own_problems("body_keys = [\"body\"]", "body_keys = [\"body\"]\nbody_require = [\"body\", \"body\"]").contains("body_require: \"body\" is named twice"));
+        assert!(own_problems("body_keys = [\"body\"]", "body_keys = [\"body\"]\nbody_require = [\"state\"]").contains("body_require: \"state\" is not one of body_keys"));
+        assert!(own_problems("body_keys = [\"body\"]\nno_mentions = [\"body\"]", "body_require = [\"body\"]").contains("need body_keys"));
+        for methods in ["[\"GET\"]", "[\"POST\", \"HEAD\"]"] {
+            let p = own_problems("methods = [\"POST\"]", &format!("methods = {methods}\nbody_require = [\"body\"]"));
+            assert!(p.contains("GET and HEAD carry none"), "{methods}: {p}");
+        }
 
         // A rule the menu does not have is a key nobody knows.
         assert!(!open_problems("github_pull_head_key = \"head\"", "body_prefixes = { head = \"bot/\" }").is_empty());

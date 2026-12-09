@@ -132,7 +132,7 @@ of an HTTP API.
 | `github_pull_head_prefix` | on a `github_app` upstream, optional: the head branches that are the capability's own (*Pull requests of one's own*, below). What may follow `refs/heads/`, by the rules of a push's `branch_prefix`, and like it **a grant may narrow it and never widen it**. Required by either of the next two, and refused alone: it would hold nothing |
 | `github_pull_placeholder` | the ownership rule: which placeholder names a pull request. Taken only where the template begins `/repos/{owner}/{repo}/pulls/{p}` or `/repos/{owner}/{repo}/issues/{p}`, `{owner}` and `{repo}` being the two GitHub placeholders above and `{p}` this one: anywhere else the number is not a pull request's (`…/issues/comments/{id}` is a comment's). The `permissions` must hold `pull_requests`, at either level (the rule asks GitHub with the capability's own token), and **the ceiling in force must have a `per_minute`** (*Limits*): given, or the kind's default. Only a ceiling written whole as before 2026-12-06, with the four keys once required and no `per_minute`, has none, and the check refuses it here (`ceiling.per_minute: required with github_pull_placeholder`), as it always did |
 | `github_pull_head_key` | which key of the body names the head of a new pull request: one of `body_keys`. A `POST` route whose template ends `/pulls` on a `github_app` upstream without it lets a caller open a pull request from any branch of the repository: allowed, and `--check-config` and the start both warn |
-| `body_keys`, `no_mentions`, `body_values` | optional: the body rules (same section), each off unless set. `body_keys = ["body"]`: the body is a JSON object with these top-level keys and no other, each value a string, a number or a boolean. `no_mentions = ["body"]`: these keys' values hold no `@`. `body_values = { state = ["closed"] }`: the strings this key may be (1 to 32 of them, 256 bytes each at most). A key is `[A-Za-z0-9_-]{1,64}`, named once; a list is not empty. **`body_keys` is required by the others** (and by `github_pull_head_key`), which name only keys it lists. **Never on a capability whose methods include `GET` or `HEAD`**, which carry no body |
+| `body_keys`, `no_mentions`, `body_values`, `body_require` | optional: the body rules (same section), each off unless set. `body_keys = ["body"]`: the body is a JSON object with these top-level keys and no other, each value a string, a number or a boolean. `no_mentions = ["body"]`: these keys' values hold no `@`. `body_values = { state = ["closed"] }`: the strings this key may be (1 to 32 of them, 256 bytes each at most). `body_require = ["organization"]`: these keys must be in the body. A key is `[A-Za-z0-9_-]{1,64}`, named once; a list is not empty. **`body_keys` is required by the others** (and by `github_pull_head_key`), which name only keys it lists. **Never on a capability whose methods include `GET` or `HEAD`**, which carry no body |
 
 `kind = "git_fetch"` and `kind = "git_push"` (upstream: `github_app`): Git
 over HTTP with one repository (*Git*, below).
@@ -478,8 +478,8 @@ learn.
 `GET /_grants` answers what the caller holds, and is not counted. An
 `http_route` shows its `methods`, `path`, `headers` and `query`, and each
 of `github_pull_head_prefix`, `github_pull_placeholder`,
-`github_pull_head_key`, `body_keys`, `no_mentions` and `body_values` that
-is set, by those names: a caller can read why a pull request is not its
+`github_pull_head_key`, `body_keys`, `no_mentions`, `body_values` and
+`body_require` that is set, by those names: a caller can read why a pull request is not its
 own, and what a body may say. The prefix shown is **this grant's**: the
 menu's, or the narrower one the grant carries. A Git capability shows its `remote` and, for a push, the
 policy in force.
@@ -515,7 +515,7 @@ own answer.
 |---|---|---|
 | `not_granted` | 403 | the capability is not on the menu, or the caller does not hold it |
 | `scope` | 403 | a path outside the capability's prefixes or its template; a repository or a placeholder's value outside the grant; an owner the gateway acts for no installation of; a push that names a ref it may not write; under the ownership rule, a pull request that is not one made from the grant's own branches (or a number that is not a number); under `github_pull_head_key`, a new pull request whose head is a branch outside them |
-| `content` | 422 | under the body rules: a body that is not one JSON object with each key once; a key the capability does not take; a value that is an array, an object or `null`; an `@` where `no_mentions` takes none; a value `body_values` does not list; a head that is missing or is not a plain branch name. "Change what you sent", where `scope` says "this is not yours to touch" |
+| `content` | 422 | under the body rules: a body that is not one JSON object with each key once; a key the capability does not take; a value that is an array, an object or `null`; an `@` where `no_mentions` takes none; a value `body_values` does not list; a key `body_require` names that is not there; a head that is missing or is not a plain branch name. "Change what you sent", where `scope` says "this is not yours to touch" |
 | `bad_request` | 400, 404, 405, 408, 415 | a path not in the plain form; not `/call/…`; a method or a query the entry does not take; HTTP/1.0; a body that did not arrive; for Git, a path that is not a service's, a wrong `Content-Type`, a `Content-Encoding`, a `Git-Protocol`, or a push whose bytes are not a push this gateway reads |
 | `too_large` | 413, 502 | a request body over the limit (413); a tool's answer that says it is over the limit (502) |
 | `concurrency` | 429 | too many of the capability's calls in flight; or no room to hold another request body |
@@ -909,6 +909,12 @@ on **exactly as it came** (`H-21`). The gateway never rewrites a body.
 - **`body_values`**: a listed key's value, where the key is present, is
   one of the strings given. `{ state = ["closed"] }` makes a route that
   closes and cannot open again.
+- **`body_require`**: each listed key is in the body. A key a body may leave
+  out is the default; this makes one it may not. Where the key is there, the
+  other rules judge its value as they would. A key it lists must be one of
+  `body_keys`, as for `no_mentions` and `body_values`. It reads presence
+  only: `{"organization":""}`, `false` and `0` pass it, so pair it with
+  `body_values` wherever a value the upstream treats as missing would matter.
 - **`github_pull_head_key`**: the key is there, a string, and a name Git
   would take for a branch (so not `owner:branch`, which names another
   repository's). Then it must be under the calling grant's prefix.
@@ -970,6 +976,41 @@ closes it. **Merging is not here**, and cannot be: it needs
 Whether each permission set is enough is GitHub's documentation's word
 (read 2026-12-04), not something run: `github.pr` taught that the two can
 differ (*Permissions*, above).
+
+**A route that must name a key: a fork.** Not a GitHub App route: it is on an
+`http` upstream whose `auth` is a bearer token, so it is outside the table
+above and has no ownership rule. Without `organization`, GitHub forks into
+the token owner's personal account, so the menu requires it and lists the
+one value it may have (`<org>` is a placeholder for the operator's
+organization). `body_require` reads that the key is there and no more: `{"organization":""}`,
+`false` and `0` pass it, so it goes with `body_values` wherever a value the
+upstream treats as missing would matter:
+
+| capability | operation | upstream | body rules |
+|---|---|---|---|
+| `github.fork` | `POST /repos/{owner}/{repo}/forks` | `http`, `auth = { kind = "bearer_file", file = … }` | `body_keys` `organization`, `default_branch_only`; `body_require` `organization`; `body_values`: `organization` is `<org>`. Ceiling `per_day = 20`, `per_minute = 2`, `concurrent = 1` |
+
+A grant narrows by placeholder: the route has no repository ceiling of its
+own, so a grant of `{}` can fork any repository the token can see, and
+`{"scope": {"owner": ["example-owner"]}}` holds it to one owner's.
+
+```toml
+[upstreams.github-api]
+kind = "http"
+base = "https://api.github.com"
+auth = { kind = "bearer_file", file = "/etc/hostside-gateway/keys/<file>" }
+
+[capabilities."github.fork"]
+kind = "http_route"
+upstream = "github-api"
+methods = ["POST"]
+path_template = "/repos/{owner}/{repo}/forks"
+allow_headers = ["content-type", "accept"]
+body_keys = ["organization", "default_branch_only"]
+body_require = ["organization"]
+body_values = { organization = ["<org>"] }
+ceiling = { per_day = 20, per_minute = 2, concurrent = 1, body_max_bytes = 65536, response_max_bytes = 1048576 }
+```
 
 ### What a read returns
 
@@ -2271,7 +2312,9 @@ Of the ownership rule and the body rules (proposal 0006):
   or merged is still the caller's own: it can be read and commented on.
 - **`body_keys` says which keys, and little of what they hold.** A value
   is a string, a number or a boolean; beyond that only `no_mentions`,
-  `body_values` and `github_pull_head_key` read one. `github.pr`'s
+  `body_values` and `github_pull_head_key` read one; `body_require` reads
+  whether a key is there, and not what it holds (`""`, `false` and `0` are
+  there), so it goes with `body_values` where such a value would matter. `github.pr`'s
   `base` may name any branch, and its `title` and `body` say what the
   agent writes.
 - **Only what the rules can read is sent**, so a route whose upstream

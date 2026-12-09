@@ -360,6 +360,7 @@ impl Gateway {
                     body_keys,
                     no_mentions,
                     body_values,
+                    body_require,
                     ..
                 } => {
                     cap["methods"] = json!(methods);
@@ -387,6 +388,9 @@ impl Gateway {
                     }
                     if !body_values.is_empty() {
                         cap["body_values"] = json!(body_values);
+                    }
+                    if let Some(keys) = body_require {
+                        cap["body_require"] = json!(keys);
                     }
                 }
                 Capability::GitPush { .. } | Capability::GitFetch { .. } => {

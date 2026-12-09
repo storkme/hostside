@@ -199,6 +199,18 @@ allow_headers = ["content-type"]
 body_keys = ["text"]
 no_mentions = ["text"]
 ceiling = { per_day = 1000, per_minute = 600, concurrent = 8, body_max_bytes = 65536, response_max_bytes = 1048576 }
+
+# A body that must say one thing and may say it only one way.
+[capabilities."notes.fork"]
+kind = "http_route"
+upstream = "plain"
+methods = ["POST"]
+path_template = "/forks"
+allow_headers = ["content-type"]
+body_keys = ["organization", "default_branch_only"]
+body_require = ["organization"]
+body_values = { organization = ["example-org"] }
+ceiling = { per_day = 1000, per_minute = 600, concurrent = 8, body_max_bytes = 65536, response_max_bytes = 1048576 }
 "#;
 
 /// The repository every test's pull requests are in, and the id the code host gives it.
@@ -258,7 +270,7 @@ impl Rig {
         let one = json!({"scope": {"repos": [REPO]}});
         let mut grants = serde_json::Map::new();
         for name in self.cfg.capabilities.keys() {
-            grants.insert(name.clone(), if name == "notes.post" { json!({}) } else { one.clone() });
+            grants.insert(name.clone(), if name.starts_with("notes.") { json!({}) } else { one.clone() });
         }
         self.grant(Value::Object(grants)).await;
     }
@@ -667,6 +679,27 @@ async fn a_pull_request_one_grant_was_admitted_to_is_not_thereby_anothers() {
         let refused = rig.reg.set(3, uid(), Principal { agent: "agent-a".into(), sandbox: "sw-agent-a-7".into(), session: "s-42".into() }, json!({ cap: { "scope": scope } })).await;
         assert!(refused.is_err(), "{cap} {scope}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_required_key_is_asked_of_every_call() {
+    let rig = Rig::new().await;
+    rig.grant_all().await;
+    let json_type = [("Content-Type", "application/json")];
+    let fork = "/call/notes.fork/forks";
+    let good = br#"{"organization":"example-org","default_branch_only":true}"#;
+    assert_eq!(rig.send("POST", fork, &json_type, good).await.status, 200);
+    assert_eq!(rig.hub.calls().last().unwrap().body, good);
+    let before = rig.hub.seen().len();
+    // Missing: change what you sent. Present and wrong: as body_values says.
+    for body in [&b"{}"[..], br#"{"default_branch_only":true}"#, br#"{"organization":"other-org"}"#, br#"{"organization":true}"#] {
+        let r = rig.send("POST", fork, &json_type, body).await;
+        assert_eq!(r.refusal(), (422, "content"), "{:?}: {}", String::from_utf8_lossy(body), r.text());
+    }
+    assert_eq!(rig.hub.seen().len(), before, "nothing was sent on");
+    assert_eq!(rig.get("/_grants").await.json()["capabilities"]["notes.fork"]["body_require"], json!(["organization"]));
+    let caps = serde_json::to_value(rig.reg.clear(3).await).unwrap();
+    assert_eq!(caps["notes.fork"]["refused"], json!({"content": 4}));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1147,7 +1180,7 @@ async fn a_caller_sees_the_rules_of_what_it_holds() {
     // A rule that is not set is not shown as an empty one.
     let read = caps["pr.read"].as_object().unwrap();
     assert_eq!(read["github_pull_head_prefix"], "bot/");
-    assert!(!read.contains_key("body_keys") && !read.contains_key("no_mentions") && !read.contains_key("body_values") && !read.contains_key("github_pull_head_key"));
+    assert!(!read.contains_key("body_keys") && !read.contains_key("no_mentions") && !read.contains_key("body_values") && !read.contains_key("body_require") && !read.contains_key("github_pull_head_key"));
     assert_eq!(caps["pr.read.other"]["github_pull_head_prefix"], "other/");
     assert_eq!(caps["pr.close"]["body_keys"], json!(["state"]));
     assert_eq!(caps["pr.close"]["body_values"], json!({"state": ["closed"]}));

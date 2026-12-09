@@ -354,3 +354,29 @@ async fn a_command_runs_on_after_its_client_hangs_up() {
     let r = h.call("assistant", "GET", &sb(&name, "/commands"), None).await;
     assert_eq!(r.json()["commands"][0]["status"], "finished");
 }
+
+/// A network read the runner answers is a long call (HS-59): refused at the cap like the
+/// rest, its slot back when it ends. One answered from the row (a deleted sandbox's) asks
+/// nothing that waits, and takes none.
+#[tokio::test]
+async fn a_network_read_takes_a_slot_when_it_asks_the_runner() {
+    let h = start_with(capped(1)).await;
+    let (name, ids) = with_a_command(&h).await;
+    let (_, running) = ids.split_once(' ').unwrap();
+    let gone = h.create("assistant", json!({})).await;
+    assert_eq!(h.call("assistant", "DELETE", &sb(&gone, ""), None).await.status, 204);
+    let network = |n: &str| sb(n, "/network");
+    let r = h.call("assistant", "GET", &network(&name), None).await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    open_within(&h, "assistant", 0, 3000).await;
+    let wait = held(&h, "GET", &sb(&name, &format!("/commands/{running}?wait=true")), "").await;
+    until_open(&h, "assistant", 1).await;
+    let r = h.call("assistant", "GET", &network(&name), None).await;
+    refused_for_long_calls(&r, "assistant");
+    let r = h.call("assistant", "GET", &network(&gone), None).await;
+    assert_eq!(r.status, 200, "from the row: {}", String::from_utf8_lossy(&r.body));
+    drop(wait);
+    open_within(&h, "assistant", 0, 3000).await;
+    let r = h.call("assistant", "GET", &network(&name), None).await;
+    assert_eq!(r.status, 200);
+}

@@ -287,6 +287,62 @@ async fn a_session_s_row_keeps_its_fields_when_its_names_are_too_many_to_keep() 
     assert_eq!(metric(&m, "hostside_proxy_refusals_total{agent=\"chatbot-a\",word=\"not_allowed\"}"), Some(120), "{m}");
 }
 
+/// HS-59: a session whose counts were lost (here a clear the gateway never acked, its proxy's
+/// names read) has `counts_lost` in its row, and neither names nor caps: the record never says
+/// it asked for nothing, nor gives a part of its counts as the whole.
+#[tokio::test]
+async fn a_session_whose_counts_were_lost_says_so_in_its_row() {
+    let h = start().await;
+    let me = "chatbot-a";
+    let name = h.create(me, json!({"profile": "github", "persistent": true})).await;
+    let sid = h.sid(&name);
+    let vm = h.vm_id(&name);
+    {
+        let mut f = h.fake.lock().unwrap();
+        let v = f.vms.get_mut(&vm).unwrap();
+        v.next_caps = json!({"github.pr": {"granted": 2, "refused": {}}});
+        v.next_counts_lost = true;
+    }
+    h.stop(me, &name).await;
+    let s = &of_kind(&h, "session")[0];
+    assert_eq!((s.details["session"].as_str(), s.details["end"].as_str()), (Some(sid.as_str()), Some("stop")));
+    assert_eq!(s.details["counts_lost"], true, "{}", s.details);
+    assert!(s.details.get("names").is_none() && s.details.get("caps").is_none(), "{}", s.details);
+    assert_eq!(s.details["usage"]["egress_bytes"], 7555, "its usage stays: {}", s.details);
+    // The next session's counts are read: its row has them, and no `counts_lost`.
+    h.fake.lock().unwrap().vms.get_mut(&vm).unwrap().next_counts_lost = false;
+    assert_eq!(h.call(me, "POST", &sb(&name, "/resume"), None).await.status, 200);
+    h.stop(me, &name).await;
+    let s = &of_kind(&h, "session")[1];
+    assert!(s.details.get("counts_lost").is_none(), "{}", s.details);
+    assert_eq!(s.details["names"]["github.com"]["granted"], 2, "{}", s.details);
+    assert_eq!(s.details["caps"]["github.pr"]["granted"], 2, "{}", s.details);
+}
+
+/// HS-59: a session whose end came with no usage (the runner reports its guest stopped with no
+/// last end: a start it reconciled to stopped, an older runner) read no counts: its row says
+/// `counts_lost`, with neither names nor caps, as for counts that were lost.
+#[tokio::test]
+async fn a_session_whose_end_had_no_usage_says_its_counts_were_lost() {
+    let h = start().await;
+    let me = "chatbot-a";
+    let name = h.create(me, json!({"profile": "github", "persistent": true})).await;
+    {
+        let mut f = h.fake.lock().unwrap();
+        let vm = h.vm_id(&name);
+        let v = f.vms.get_mut(&vm).unwrap();
+        v.state = "stopped".into();
+        v.last_end = None;
+    }
+    h.sweep(0).await;
+    assert_eq!(h.status_of(&name), "stopped");
+    let s = &of_kind(&h, "session")[0];
+    assert_eq!(s.sandbox.as_deref(), Some(name.as_str()));
+    assert_eq!(s.details["counts_lost"], true, "{}", s.details);
+    assert!(s.details.get("names").is_none() && s.details.get("caps").is_none(), "{}", s.details);
+    assert!(s.details["usage"]["egress_bytes"].is_null(), "no usage: {}", s.details);
+}
+
 #[tokio::test]
 async fn a_session_s_row_carries_its_usage_and_the_names_its_proxy_saw() {
     let h = start().await;

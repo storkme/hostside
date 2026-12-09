@@ -151,6 +151,14 @@ const TABLE: &[(&str, Io)] = &[
             ends: &[DONE, (Code(EXIT_REFUSED), "the broker refused, could not be reached, or the stream broke"), USAGE],
         },
     ),
+    (
+        "network",
+        Io {
+            human: "whose session the counts are (running, read now; or the last), then a table of names (name, granted, refused by word) and one of capabilities when any were called",
+            json: "GET …/network: the broker's JSON as it came",
+            ends: ORDINARY,
+        },
+    ),
     ("kill", Io { human: "nothing", json: "nothing (the call is the same)", ends: ORDINARY }),
     ("cp", Io { human: "nothing (to a LOCAL of `-`: the file's bytes)", json: "nothing (the call is the same)", ends: ORDINARY }),
     (

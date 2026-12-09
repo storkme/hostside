@@ -40,6 +40,14 @@ pub struct Usage {
     /// `clear(slot)` (`R-9`, `R-11`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub caps: BTreeMap<String, CapCounts>,
+    /// The session's counts were not all read: a runner that restarted under the session
+    /// lost its names and caps, a proxy that never gave its counters (or an end that took up
+    /// one which had taken them) its names, and a slot's `clear` the gateway never acked its
+    /// caps.
+    /// What is empty is then so because nothing was read, not because nothing was asked,
+    /// and the broker keeps and serves none of them (HS-59).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub counts_lost: bool,
 }
 
 /// One hostname's counts, as the proxy gives them: its grants, and its refusals by word.
@@ -65,6 +73,12 @@ pub struct LastEnd {
     pub reason: String,
     pub at_ms: i64,
     pub usage: Usage,
+    /// The number of the session this end ended (`Meta::session`): what tells an end written
+    /// for the session under way from an earlier session's, exactly and whatever the clock
+    /// did. None in a record from before HS-59. The record's alone: never in the API's guest
+    /// object.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -98,6 +112,11 @@ pub struct Meta {
     /// `/proc` will not show. The record's alone: never in the API's guest object.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot: Option<u16>,
+    /// The current (or last) session's number, one more at each boot (None before the first
+    /// boot since HS-59): an end's record carries it (`LastEnd::session`). The record's alone:
+    /// never in the API's guest object.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<u64>,
 }
 
 /// The API's guest object: the record and what the disk holds.
@@ -129,6 +148,7 @@ impl Meta {
             last_end: None,
             last_cpu_usec: None,
             slot: None,
+            session: None,
         }
     }
 }

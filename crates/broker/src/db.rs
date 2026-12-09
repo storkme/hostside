@@ -52,7 +52,8 @@ CREATE TABLE IF NOT EXISTS sandboxes (
     cap_enabled      INTEGER NOT NULL DEFAULT 0, -- whether the guest booted with capabilities enabled
     revoked          INTEGER NOT NULL DEFAULT 0, -- sticky operator revoke: never widens again
     held             INTEGER NOT NULL DEFAULT 0, -- an operator's stop holds it: no resume or delete by the agent, no sweep
-    logs_until       INTEGER          -- unix s: its console is served until then once it has ended (SPEC.md, *The console*); set once
+    logs_until       INTEGER,         -- unix s: its console is served until then once it has ended (SPEC.md, *The console*); set once
+    network          TEXT             -- its last session's names and caps counts as JSON, as its end gave them (bounded as the audit's): served for a sandbox gone or deleted, until logs_until (SPEC.md, *The network counts*)
 );
 -- Commands the broker started, by the agent's id (c-<n>), on their sandbox.
 CREATE TABLE IF NOT EXISTS commands (
@@ -115,6 +116,7 @@ const ADDED: &[(&str, &str, &str)] = &[
     ("sandboxes", "revoked", "INTEGER NOT NULL DEFAULT 0"),
     ("sandboxes", "held", "INTEGER NOT NULL DEFAULT 0"),
     ("sandboxes", "logs_until", "INTEGER"),
+    ("sandboxes", "network", "TEXT"),
     ("commands", "status", "TEXT"),
     ("commands", "started_ms", "INTEGER"),
     ("commands", "ended_ms", "INTEGER"),
@@ -611,6 +613,36 @@ impl Db {
             .query_row("SELECT logs_until FROM sandboxes WHERE id = ?1", params![id], |r| r.get(0))
             .optional()
             .map(Option::flatten)
+    }
+
+    /// The row's last session's network counts, `{"names","caps"}` as JSON, as its end gave
+    /// them; `None` for an end that gave none, which replaces an earlier session's.
+    pub fn set_network(&self, id: i64, network: Option<&str>) -> rusqlite::Result<()> {
+        self.conn.execute("UPDATE sandboxes SET network = ?1 WHERE id = ?2", params![network, id])?;
+        Ok(())
+    }
+
+    pub fn network_of(&self, id: i64) -> rusqlite::Result<Option<String>> {
+        self.conn
+            .query_row("SELECT network FROM sandboxes WHERE id = ?1", params![id], |r| r.get(0))
+            .optional()
+            .map(Option::flatten)
+    }
+
+    /// The network counts past their time go: of sandboxes gone or deleted whose `logs_until`
+    /// has passed (it is set once), of deleted ones that have none, and of gone ones that have
+    /// none `retention_secs` after their last use. The row keeps no time of its going gone, and
+    /// its last use is no later than its last session's end by more than that session's idle
+    /// stop or timeout, so a gone sandbox keeps its hostnames about `[logs] retention_secs`
+    /// after it was last used, never for ever. How many rows.
+    pub fn drop_network_past(&self, now: i64, retention_secs: i64) -> rusqlite::Result<usize> {
+        self.conn.execute(
+            "UPDATE sandboxes SET network = NULL WHERE network IS NOT NULL
+             AND ((status = 'deleted' AND (logs_until IS NULL OR logs_until <= ?1))
+                  OR (status = 'gone' AND logs_until <= ?1)
+                  OR (status = 'gone' AND logs_until IS NULL AND last_used + ?2 <= ?1))",
+            params![now, retention_secs],
+        )
     }
 
     pub fn set_status(&self, id: i64, status: &str) -> rusqlite::Result<()> {

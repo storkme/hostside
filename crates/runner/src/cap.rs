@@ -41,7 +41,7 @@ use crate::proxy::{
 };
 use crate::spawner::Spawner;
 
-const REG_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const REG_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 const REG_RECONNECT_INTERVAL: Duration = Duration::from_millis(100);
 const CAP_NAMES_MAX: usize = 256;
 
@@ -460,6 +460,10 @@ enum RegCmd {
         slot: u16,
         reply: oneshot::Sender<(BTreeMap<String, CapCounts>, bool)>,
     },
+    Counts {
+        slot: u16,
+        reply: oneshot::Sender<Option<BTreeMap<String, CapCounts>>>,
+    },
 }
 
 /// Persistent registration client for `/run/hostside-gateway/register.sock`.
@@ -542,6 +546,17 @@ impl CapRegistry {
     /// returning per-capability counters (or empty map if the capability service is unreachable).
     pub async fn clear(&self, slot: u16) -> BTreeMap<String, CapCounts> {
         self.clear_status(slot).await.0
+    }
+
+    /// The per-capability counters of `slot` so far, as `clear` would return them, the slot
+    /// left registered (HS-59: a running session's counts, for its own agent). `None` when the
+    /// service did not give them: unreachable, or one from before the `counts` op. A slot this
+    /// runner has not registered has none.
+    pub async fn counts(&self, slot: u16) -> Option<BTreeMap<String, CapCounts>> {
+        self.ensure_started();
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx.send(RegCmd::Counts { slot, reply: tx }).await.ok()?;
+        rx.await.ok().flatten()
     }
 }
 
@@ -775,6 +790,10 @@ async fn handle_reg_cmd(
             let res = handle_clear(register_sock, service_uid, conn, active, slot).await;
             let _ = reply.send(res);
         }
+        RegCmd::Counts { slot, reply } => {
+            let res = handle_counts(register_sock, service_uid, conn, active, slot).await;
+            let _ = reply.send(res);
+        }
     }
 }
 
@@ -874,6 +893,11 @@ async fn handle_clear(
         *conn = None;
         return (BTreeMap::new(), false);
     }
+    (caps_of(&resp), true)
+}
+
+/// The `caps` of a `clear` or `counts` answer: at most [`CAP_NAMES_MAX`] of them.
+fn caps_of(resp: &serde_json::Value) -> BTreeMap<String, CapCounts> {
     let mut caps: BTreeMap<String, CapCounts> = resp
         .get("caps")
         .and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -881,7 +905,45 @@ async fn handle_clear(
     if caps.len() > CAP_NAMES_MAX {
         caps = caps.into_iter().take(CAP_NAMES_MAX).collect();
     }
-    (caps, true)
+    caps
+}
+
+/// `counts` for a slot: its counters so far, the slot left registered. A refusal leaves the
+/// connection as it is (a gateway from before the op says `unknown op`, and every other call
+/// still works on it); a connection that broke is dropped, as at `clear`.
+async fn handle_counts(
+    register_sock: &PathBuf,
+    service_uid: Option<u32>,
+    conn: &mut Option<RegConn>,
+    active: &BTreeMap<u16, SlotReg>,
+    slot: u16,
+) -> Option<BTreeMap<String, CapCounts>> {
+    if !active.contains_key(&slot) {
+        return Some(BTreeMap::new());
+    }
+    if conn.is_none() {
+        match connect_and_sync(register_sock, service_uid, active).await {
+            Ok(c) => *conn = Some(c),
+            Err(_) => {
+                tracing::warn!(slot, "cap register.sock unreachable for counts");
+                return None;
+            }
+        }
+    }
+    let resp = match conn.as_mut()?.roundtrip(&serde_json::json!({ "op": "counts", "slot": slot })).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(slot, error = %e, "cap register.sock counts failed");
+            *conn = None;
+            return None;
+        }
+    };
+    if check_ok(&resp).is_err() {
+        // At every read of a running sandbox's counts: not a warning each time.
+        tracing::debug!(slot, "cap register.sock counts refused (a gateway from before the counts op)");
+        return None;
+    }
+    Some(caps_of(&resp))
 }
 
 #[cfg(test)]

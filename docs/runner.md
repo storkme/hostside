@@ -26,7 +26,11 @@ asked for, no argument, no byte of a tunnel or of `open`, no console line).
 *Amended 2026-11-29 by [ADR-0009](decisions/0009-a-private-audit.md): still
 so for every log here; the names a guest asked for are counted by its proxy
 and carried, in the guest's `last_end.usage.names`, to the broker's private
-audit, and never logged on the way.*
+audit, and never logged on the way. Amended 2026-12-09 by
+[ADR-0010](decisions/0010-a-sandboxs-own-console-and-network-counts.md):
+the runner also serves the broker a guest's console and its session's
+counts (`GET /v1/vms/{id}/network`), for that sandbox's own agent; still
+never logged.*
 
 ## Pieces
 
@@ -392,6 +396,10 @@ call's own `grants` and ends in one of its closed words, `boot_failed`
 otherwise; a change of grants is `internal` as before); a failed `clear`
 drops the registration connection and retries
 the clear before freeing the slot. A reconnect synchronises active slots.
+A network read (`GET /v1/vms/{id}/network`) sends `counts`, which reads the
+slot's counters and changes nothing; a failed one drops the connection (the
+next call reconnects and synchronises) and the read fails, and a refused one
+fails the read alone.
 An unacknowledged `clear` does not hold the slot: a slot's uid is of use only
 to a front the runner started, and it starts one only after a `set` the
 gateway acknowledged, which replaces whatever the slot's record was. What the
@@ -616,6 +624,42 @@ every read take the guest's console lock, so a read never sees a cut half
 done. The runner serves it to the broker alone (`GET /v1/vms/{id}/console`),
 and the broker to the sandbox's own agent alone (SPEC.md, *The console*).
 
+**A guest's network counts** (HS-59) are served to the broker alone too
+(`GET /v1/vms/{id}/network`): `{"live", "names", "caps"}`. A running
+guest's are `live: true`, read now: its proxy's counters' `names` and, for a
+capability-enabled guest, its slot's counts from the gateway (`counts` on
+`register.sock`); the proxy's client is held only while the question is
+written (5 s at most, for a proxy that stops reading), never across its
+answer, so a read holds up a policy swap or an end no longer than that; a
+read behind a policy swap waits for the client, 35 s at most (*The proxy's
+process*). A guest whose end is under way is waited for, up to the end's own
+worst case: its halt's ack and grace, and every step past them at its limit
+(the slot's `clear` before the halt and again after, three registry replies
+each; the front's `revoke`; the halt's connection and a SIGKILL's wait;
+`finish`'s shutdowns of the proxy and the front, their cgroups, the
+console's task and the guest's cgroup), and 10 s more: 123 s at the
+defaults. No swap is ever under way in an end (both hold the guest's turn),
+so the swap's 35 s is not in that wait but before it: a read behind a swap
+at its bound, its own steps each at their limit (its line and its answer,
+10 s; the gateway's counts, a reconnect, its `sync` and the count, 15 s),
+then an end that begins just as they finish and takes its whole 123 s, is
+183 s. Its end's counts are answered; an end that outlasts the wait is
+`internal` (the broker's `broker_upstream`), as is a read past the broker's
+own 180 s.
+Otherwise they are its record's `last_end.usage` (`live: false`; empty
+before its first end). An end that a runner's restart made (`runner_restart`)
+read nothing, one whose proxy never gave its counters (or that took up an end
+which had taken them, *An end that stops half-way*) read no names, and the
+end of a capability-enabled guest whose slot's `clear` was never
+acknowledged read no caps (with no grants too: the gateway counts a guest's
+refused calls): its usage says `counts_lost: true`, and the read carries it,
+so the broker keeps and serves none of it (never an empty answer for counts
+that were lost). A read changes nothing and logs nothing of them. A gateway that cannot give
+a running session's counts (one from before `counts`, a dropped connection,
+a refusal) makes the read `internal`: a session's caps are never answered as
+none when they were not read. `not_found` for an id with no guest (the
+broker answers a deleted sandbox's from its own row).
+
 **What a delete keeps.** A delete with `?keep_until_ms=<unix ms>` in the
 future moves the guest's `console.log` and `console.cut` into
 `<state_dir>/kept/<id>/` with `kept.json`, before the guest's directory
@@ -642,9 +686,11 @@ create takes, but no lock on the guests held across it. It fails
 (`internal`, having taken nothing) if they will not go, so a read of the id
 never finds an earlier guest's console as the new one's, and no trim later
 finishes an earlier guest's keep into the id's entry. The pool is the runner's own record: a restart
-keeps it, each entry with its time. It is built to hold what else a deleted
-guest's agent may still read for the broker's retention (HS-59: the last
-session's counters), beside the console. The proxy's stderr,
+keeps it, each entry with its time. It holds consoles alone: a deleted
+guest's last session's counters, which its agent may still read for the
+broker's retention (HS-59), the broker keeps on its own row from the end's
+`last_end.usage` (SPEC.md, *The network counts*), so the pool's trim never
+takes them and a sandbox without a console still has them. The proxy's stderr,
 too, is drained and counted (lines and bytes: what the log says of it), never
 kept.
 
@@ -696,15 +742,50 @@ a chroot that already exists):
    binary without close-on-exec (a `dup2` onto its own number leaves the
    flag: the runner clears it). It sends
    the policy and waits for `ready` (10 s); every line to the proxy and every
-   answer of its is waited for 5 s, and a line of its over 256 KiB (16 KiB
+   answer of its is waited for 5 s (a policy swap's `ok` in its turn, below),
+   and a line of its over 256 KiB (16 KiB
    before 2026-11-29: its counters carry `names` now) is dropped,
-   so a proxy that stops reading or floods its stdout holds no turn. Its
-   answers are queued **4 at most** (the runner asks one thing at a time and
-   drops a late answer before the next): a line past that, or the 8th line
-   that is none of its answers, is a compromised proxy, killed through its
-   pidfd. **A guest does not outlive its proxy**: a proxy that ends while its
-   guest runs (killed so, or failed) has the guest killed with it, which ends
-   as `crash`.
+   so a proxy that stops reading or floods its stdout holds no turn. The
+   proxy answers each line with one, in order, so each answer goes to the
+   oldest question still waiting for one, and is never queued: a question
+   that gave up keeps its place, and its late answer is dropped, never taken
+   for a later question's. A network read's `counters` holds the proxy's
+   client only while its line is written (5 s at most, for a proxy that
+   stops reading), and waits for its answer holding nothing (since HS-59, so
+   a read holds up a policy swap or an end no longer than that); a policy
+   swap holds the client for its whole round trip, its line's write (5 s at
+   most) and its `ok`'s wait in its turn (30 s at most, below), so a read or
+   a shutdown behind it waits up to 35 s; a swap's caller holds the guest's
+   turn throughout, so a stop, a delete or the deadline waits that long too,
+   and no end begins under a swap. The **5th**
+   answer that comes with no question waiting, or the 8th line that is none
+   of its answers, is a compromised proxy, killed through its pidfd; so is one
+that has gone silent: a question that finds an earlier one given up (its
+time ran out, or its caller went) still unanswered, and nothing answered for
+**30 s** since that one was asked or since the last answer, whichever came
+later, is not asked. A proxy that answers, however slowly, is never killed
+for its silence; past **64** questions given up and unanswered, a network read's is
+refused instead (`internal`), the proxy left as it is, while a policy swap
+and a shutdown are always asked. An exited proxy is gone to every question.
+A question still waiting when the proxy is killed is answered at once that
+it is gone, as at its stdout's end. **A policy swap the proxy does not
+confirm ends the sandbox** (since HS-59). A swap's `ok` is waited for in its
+turn, behind the answers owed to the questions asked before it: **5 s** from
+the later of its asking and the last answer the proxy gave to any question
+(so each answer ahead of it starts the 5 s again, and a slow proxy's swap is
+waited for), and never past **30 s** from its asking. A swap whose line is
+not written whole, whose `ok` does not come in that time, that is answered
+otherwise, or that finds the proxy gone has the proxy killed through its
+pidfd, so the guest never runs on names it may no longer hold; the caller's
+error is the swap's own, as before. The 30 s is the one bound a proxy that
+answers can pass: more than 30 s of answers owed ahead of a swap, each in
+under 5 s (64 reads given up, each answered 0.5 s late, would be 32 s), ends
+the sandbox too. **A guest
+does not outlive its proxy**: a proxy that ends while its
+   guest runs (killed so, or failed) has the guest killed with it, which
+   normally ends as `crash` (a stop, a deadline or a delete that takes the
+   guest's turn first records its own reason: `halt`, `deadline` or
+   `killed`).
 4. The jailer, with Firecracker's own arguments after `--`:
 
    ```
@@ -766,7 +847,10 @@ and no metrics file: Firecracker's warnings go to its stderr, the console.)
 
 **Ending a guest** (stop, deadline, a crash, delete): first clear the
 capability registration and revoke the capability front; clear again before
-freeing the slot if the first clear was not acknowledged. Then send `halt` to
+freeing the slot if the first clear was not acknowledged (the session's caps
+are then lost, `counts_lost`: a clear that was not acknowledged ended the
+registration connection, or found it ended, and the gateway drops a
+connection's slots with their counters). Then send `halt` to
 the agent (a
 fresh connection; its `ready` frame read first; `halting` awaited for
 `halt_ack_secs`; a failure is logged in the host's words and the end goes
@@ -811,8 +895,14 @@ record `stopping` and the session parked with its slot, its jail and its
 cgroups. Whoever next has the guest's turn for an end takes it up from the
 start, each step safe to repeat: the session's own task at the deadline (H-7)
 or when the process ends, a `stop`, and `delete`. What the first attempt had
-already read of the proxy's last counters is lost with it, so that session's
-bytes and names may be missing. Its reason is the one the first attempt had
+already read of the proxy's last counters (at its shutdown) is lost with it:
+the end has no bytes, and says `counts_lost`, its names never read (HS-59).
+A first attempt that had written the session's end into the record and
+stopped after it (before the end was whole) leaves that end, which the
+second keeps. That end is the session's by its number (`meta.json`'s
+`session`, one more at each boot, which an end's record carries; neither is
+in the API's guest object), never by the clock, so an earlier session's end
+is never taken for it whatever the clock did. Its reason is the one the first attempt had
 come to (`halt` for a stop whose guest then ended by that halt, not `crash`;
 `killed` once either attempt's grace ran out); what asks for the second
 attempt decides it only when the first stopped before it had one.
@@ -843,7 +933,8 @@ nobody asks.
 **A runner that starts** finds what the last one left: every guest that was
 `running` or `stopping` is marked stopped (`last_end.reason =
 "runner_restart"`, its usage the last CPU reading and the time since the
-session's start, no bytes), its disk chowned back, and stale jails, sockets
+session's start, no bytes, and `counts_lost: true`: its names and caps were
+never read, HS-59), its disk chowned back, and stale jails, sockets
 and cgroups removed (a stale cgroup that still holds a process is killed
 through `cgroup.kill` first, and waited for, 5 s at most). A guest that was
 still `starting` never answered its create: its record and disk go, unless
@@ -947,9 +1038,10 @@ The entries are passed to the proxy as they are. `"any_name": true` stands for
 | `POST /v1/vms/{id}/stop` | | ends it (*Ending a guest*); keeps the disk. A guest left `stopping` by an end that stopped half-way is taken up and ended | the guest, with `last_end`; `conflict` for a guest that is stopped or `starting` |
 | `POST /v1/vms/{id}/disk` | `{"new_mib"}` | step 3: grows a **stopped** guest's disk (a sparse truncate of `work.ext4`, the record's `disk_size_bytes` with it); within `disk_mib_max`, the growth within `disks_max_bytes`; the agent grows the filesystem at its next boot | the guest; a shrink is `bad_request`, a running guest `conflict`, the same size no change |
 | `POST /v1/vms/{id}/deadline` | `{"deadline_ms"}` | moves the deadline of a running guest (its task re-arms); on a stopped guest it is kept in the record, and a `start` sends its own; further than `max_lifetime_secs` after the session's start is `too_long` | the guest |
-| `PUT /v1/vms/{id}/names` | `{"names":[…],"any_name":false}` | the proxy's policy swapped (`{"op":"policy"}`, `ok` awaited); a guest that is not running is `conflict` | the guest |
+| `PUT /v1/vms/{id}/names` | `{"names":[…],"any_name":false}` | the proxy's policy swapped (`{"op":"policy"}`, `ok` awaited); a guest that is not running is `conflict`; a swap the proxy does not confirm (no `ok` in its turn: 5 s from the later of its asking and the proxy's last answer, 30 s from its asking at most; another answer; the proxy gone) is `internal`, and the proxy is killed and the guest with it, normally an end as `crash` (*The proxy's process*) | the guest |
 | `PUT /v1/vms/{id}/grants` | `{"grants":{…}}` | replaces live capability grants, bumps the registration generation, and revokes the front when a grant is removed or changed | the guest; a stopped or capability-disabled guest is `conflict` |
 | `GET /v1/vms/{id}/console` | `?tail_bytes=N` | the guest's console: a running or stopped guest's, else a deleted guest's that the pool still keeps; its most recent `console_keep_bytes` at most, and at most the last N | 200, the bytes as they are (`application/octet-stream`), and the header `console-cut: true` or `false`: whether its start is left out (the file was cut to its tail, or N left it out). A guest with no console yet is 200 and empty; `not_found` for an id with neither a guest nor a kept console |
+| `GET /v1/vms/{id}/network` | | the guest's session's counts: a running guest's now (the proxy's `names`; the gateway's `counts` of its slot when it has capabilities), one whose end is under way once the end is done, else its `last_end.usage`'s (*The proxy's process*, *A guest's network counts*) | `{"live", "names", "caps"}`, and `"counts_lost": true` when the last session's were lost (a restart, a proxy that never gave its counters, an end taken up after the first had taken them, a `clear` never acknowledged); `internal` when a running guest's capability counts could not be read, or its end outlasted the wait; `not_found` for an id with no guest |
 | `DELETE /v1/vms/{id}` | `?keep_until_ms=<unix ms>` (optional) | ends it if it runs; removes its disk and record, and keeps its console until then (*What a delete keeps*). Also the way out of a record a call left between two states (its task gone without an answer): `stopping` with its session parked, the end is taken up again; `starting` with no session, whatever still runs in the guest's three cgroups is killed through them (`cgroup.kill`, 5 s for the guest's and 2 s for each side's), the jail and the cgroups go, the slot's registration is cleared and the slot freed. A slot kept from an earlier end (*Ending a guest*) is asked about once more the same way | 204; a directory that will not go is `internal`, and the record stays; `conflict` while a slot is kept for a process that is still there (a survivor of SIGKILL, or of the `cgroup.kill` of an unfinished start) |
 | `POST /v1/vms/{id}/open` | `Connection: upgrade`, `Upgrade: hostside-agent` (else `bad_request`) | connects to the agent's port (`CONNECT 2500\n` on `v.sock`, `OK …\n`, a byte at a time), answers 101, then relays bytes both ways until either side closes, reading none | 101, then the agent's protocol (its `ready` frame is the broker's to read) |
 
@@ -1007,7 +1099,10 @@ done; `boot_ms` and `work` are its boot's.
 `last_end` is `null` until a first session ends, and stays from the session
 before while a new one runs. **Usage of a session**: `cpu_usec` as above;
 `duration_ms` from the runner's monotonic clock, the jailer's start to the
-process's end; the bytes from the proxy's last counters, and `names`, the
+process's end; the bytes from the proxy's last counters (its answer to
+`shutdown`, or from a proxy that gives none the last it gave: real counts,
+which may miss its last moments; from one that never gave any, none, and
+`counts_lost`), and `names`, the
 hostnames those counters give (*The library*, `Counters::names`), as they
 are where they are what a proxy counts (a hostname as a policy's exact entry
 is judged, or `(others)`; 257 at most; a refusal's word of at most 32
@@ -1016,7 +1111,13 @@ proxy that was taken over writes nothing else into the record; `caps`, the per-c
 likewise for the broker's private audit (ADR-0009), in the answer and the
 record (root's `meta.json`, until the guest's next end or its delete) and
 nowhere else. An end the runner did not see the proxy's last counters of
-(`runner_restart`) has no bytes and no names.
+(`runner_restart`) has no bytes and no names, and says `counts_lost: true`
+(left out when false), so its empty names are never read as a session that
+asked for none; so does an end whose proxy never gave its counters (killed,
+ended or deaf before its first counters answer: a read's or the
+shutdown's), or that took up an end which had taken them (*An end that
+stops half-way*), whose names were never read, and the end of a capability-enabled guest whose slot's `clear`
+was never acknowledged, whose caps were never read.
 
 **What it logs**: ids, states, reasons, counts and times (slots, attempts,
 bytes, lines), and the broker's request id for a call that carries one

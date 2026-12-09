@@ -27,6 +27,23 @@ pub const SAMPLE_EVERY: Duration = Duration::from_secs(5);
 /// How long a SIGKILL is given to end a process.
 const KILL_WAIT: Duration = Duration::from_secs(5);
 
+/// The longest an end takes, past its halt's ack and grace: what a network read that finds a
+/// session ending waits for before it gives up (HS-59). Each part is a step's own limit, in
+/// the end's order. Before the halt: the slot's `clear` (a reconnect, its `sync` and the
+/// clear: three registry replies) and the front's `revoke` (a line written, its answer). The
+/// halt's connection, and a SIGKILL's wait once the grace is out. `finish`: the proxy's and the
+/// front's shutdowns (each a line written, its last counters, its exit, its exit after
+/// SIGKILL), their cgroups' kills, the console's task, the guest's cgroup's kill. A `clear`
+/// again when the first was not acked. And 10 s for the rest (the record, the disk).
+fn end_beyond_the_halt() -> Duration {
+    use crate::proxy::{EXIT_TIMEOUT, REPLY_TIMEOUT};
+    let clear = 3 * crate::cap::REG_REPLY_TIMEOUT;
+    let revoke = 2 * REPLY_TIMEOUT;
+    let side = 2 * REPLY_TIMEOUT + 2 * EXIT_TIMEOUT + crate::cgroup::CGROUP_KILL_WAIT;
+    let finish = 2 * side + crate::launcher::CONSOLE_DRAIN_WAIT + crate::cgroup::GUEST_KILL_WAIT;
+    clear + revoke + crate::launcher::HALT_CONNECT + KILL_WAIT + finish + clear + Duration::from_secs(10)
+}
+
 /// What disk a create makes.
 #[derive(Clone, Debug)]
 pub enum DiskSpec {
@@ -140,6 +157,19 @@ pub struct Guest {
 /// The temporary records' names: one per write, never two writes on one file.
 static PERSIST_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// A guest's network counts, as `GET /v1/vms/{id}/network` answers them (HS-59).
+#[derive(serde::Serialize, Debug, Default)]
+pub struct Network {
+    /// Whether they are a running session's, read now.
+    pub live: bool,
+    pub names: BTreeMap<String, crate::meta::NameCounts>,
+    pub caps: BTreeMap<String, crate::meta::CapCounts>,
+    /// The last session's counts were lost (`Usage::counts_lost`): what is empty is so for
+    /// want of a reading, not a count of nothing.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub counts_lost: bool,
+}
+
 pub struct Live {
     pub handle: Arc<dyn crate::launcher::GuestHandle>,
     pub slot: Slot,
@@ -152,6 +182,8 @@ pub struct Live {
     pub cap_enabled: bool,
     pub principal: Option<Principal>,
     pub grants: Mutex<serde_json::Value>,
+    /// The session's number (`Meta::session`), which its end's record carries.
+    pub session: u64,
 }
 
 impl Guest {
@@ -204,7 +236,12 @@ impl Guest {
 
     pub fn view(&self) -> GuestView {
         let mut meta = self.meta();
-        meta.slot = None; // the record's, not the API's
+        // The record's, not the API's.
+        meta.slot = None;
+        meta.session = None;
+        if let Some(e) = meta.last_end.as_mut() {
+            e.session = None;
+        }
         GuestView { meta, disk_used_bytes: self.disk_used_bytes() }
     }
 
@@ -610,6 +647,7 @@ impl Runtime {
             fresh_console,
         };
         let booted = self.launcher.boot(req).await?;
+        let session = guest.meta().session.unwrap_or(0) + 1;
         let (deadline_tx, deadline_rx) = watch::channel(deadline);
         let (done_tx, done_rx) = watch::channel(false);
         let live = Arc::new(Live {
@@ -621,9 +659,11 @@ impl Runtime {
             cap_enabled,
             principal,
             grants: Mutex::new(grants),
+            session,
         });
         guest.update(|m| {
             m.state = State::Running;
+            m.session = Some(session);
             m.vcpus = vcpus;
             m.mem_mib = mem_mib;
             m.session_start_ms = session_start_ms;
@@ -959,14 +999,18 @@ impl Runtime {
     /// The session is the guest's, or the one an earlier end took and did not finish: an end
     /// whose task stopped half-way left the record `stopping`, and this one goes through every
     /// step again (each is safe to repeat) and frees the slot. What the first one had already
-    /// collected of the proxy's counters is lost with it.
+    /// collected of the proxy's counters is lost with it (`counts_lost`), unless it had written
+    /// the session's end into the record: that end stands.
     pub async fn end(&self, guest: &Arc<Guest>, trigger: Trigger) -> Option<LastEnd> {
-        let (live, begun) = {
+        let (live, begun, taken_up) = {
             let mut ending = guest.ending.lock().unwrap();
-            if let Some(live) = guest.live.lock().unwrap().take() {
+            let fresh = guest.live.lock().unwrap().take();
+            let taken_up = fresh.is_none();
+            if let Some(live) = fresh {
                 *ending = Some((live, None));
             }
-            ending.clone()?
+            let (live, begun) = ending.clone()?;
+            (live, begun, taken_up)
         };
         let id = guest.id.clone();
         let lim = &self.cfg.limits;
@@ -974,7 +1018,7 @@ impl Runtime {
         guest.persist();
         // F-5(b): clear capability slot registration and revoke `hostside-gateway-front` BEFORE halt/grace
         // so a stopping or revoked guest cannot spend grants during the shutdown window.
-        let (mut caps, clear_acked) = if live.cap_enabled {
+        let (caps, clear_acked) = if live.cap_enabled {
             match &self.cap_registry {
                 Some(reg) => reg.clear_status(live.slot.n).await,
                 None => (BTreeMap::new(), true),
@@ -1033,26 +1077,23 @@ impl Runtime {
             slot_stays = true;
         }
         // Idempotently finalize clear before `free_slot` if the pre-halt clear was not acked (`F-5(b)` / `H-11`).
+        // Its answer is no count of the session: a clear that was not acked ended the registration
+        // connection, or found it ended, and the gateway drops a connection's slots, counters and all.
         if live.cap_enabled && !clear_acked {
             if let Some(reg) = &self.cap_registry {
-                let (c2, _) = reg.clear_status(live.slot.n).await;
-                if !c2.is_empty() {
-                    caps = c2;
-                }
+                let _ = reg.clear(live.slot.n).await;
             }
         }
-        let cpu_usec = fin.cpu_usec.or_else(|| guest.meta().last_cpu_usec).unwrap_or(0);
-        let usage = Usage {
-            cpu_usec,
-            duration_ms: live.started.elapsed().as_millis() as u64,
-            egress_bytes: fin.counters.egress_bytes,
-            ingress_bytes: fin.counters.ingress_bytes,
-            // For the broker's audit (ADR-0009), in the record and the answer alone: the line
-            // below logs the counts, never a name.
-            names: fin.counters.names,
-            caps,
+        // An end taken up from one that had written this session's end into the record and
+        // stopped after it (a panic before `ending` was cleared): that one read the counts, from
+        // a proxy that is gone now, so its end stands rather than one that says they were lost.
+        // The record's end is this session's by its number alone, never by the clock.
+        let written = taken_up.then(|| guest.meta().last_end.filter(|e| e.session == Some(live.session))).flatten();
+        let last_end = match written {
+            Some(e) => e,
+            None => self.last_end_of(&live, guest, fin, reason, caps, clear_acked),
         };
-        let last_end = LastEnd { reason: reason.to_string(), at_ms: now_ms(), usage: usage.clone() };
+        let (usage, cpu_usec) = (&last_end.usage, last_end.usage.cpu_usec);
         guest.update(|m| {
             m.state = State::Stopped;
             m.last_end = Some(last_end.clone());
@@ -1068,8 +1109,41 @@ impl Runtime {
         // The end is whole: nothing of this session is left for another end to take up.
         *guest.ending.lock().unwrap() = None;
         let _ = live.done.send(true);
-        tracing::info!(id = %id, reason, cpu_usec = usage.cpu_usec, duration_ms = usage.duration_ms, egress = usage.egress_bytes, ingress = usage.ingress_bytes, "ended");
+        tracing::info!(id = %id, reason = last_end.reason.as_str(), cpu_usec = usage.cpu_usec, duration_ms = usage.duration_ms, egress = usage.egress_bytes, ingress = usage.ingress_bytes, "ended");
         Some(last_end)
+    }
+
+    /// A session's end as `end` read it: its usage from the end's reading of the guest.
+    fn last_end_of(
+        &self,
+        live: &Live,
+        guest: &Guest,
+        fin: Final,
+        reason: &str,
+        caps: BTreeMap<String, crate::meta::CapCounts>,
+        clear_acked: bool,
+    ) -> LastEnd {
+        let cpu_usec = fin.cpu_usec.or_else(|| guest.meta().last_cpu_usec).unwrap_or(0);
+        // A proxy that never gave its counters (killed, ended or deaf before its first counters
+        // answer, a read's or the shutdown's): its names were never read (HS-59), and its bytes
+        // are none.
+        let counters_read = fin.counters.is_some();
+        let counters = fin.counters.unwrap_or_default();
+        let usage = Usage {
+            cpu_usec,
+            duration_ms: live.started.elapsed().as_millis() as u64,
+            egress_bytes: counters.egress_bytes,
+            ingress_bytes: counters.ingress_bytes,
+            // For the broker's audit (ADR-0009), in the record and the answer alone: the line
+            // below logs the counts, never a name.
+            names: counters.names,
+            caps,
+            // Names never read, or a capability-enabled session's caps, whose clear was never
+            // acked: an empty map would say it asked for nothing (HS-59). With capabilities and
+            // no grants it can still have made calls: the gateway counts its refusals.
+            counts_lost: !counters_read || (live.cap_enabled && !clear_acked),
+        };
+        LastEnd { reason: reason.to_string(), at_ms: now_ms(), usage, session: Some(live.session) }
     }
 
     /// The task's and the deadline's way in: takes the turn, ends the guest if it runs. Says
@@ -1185,6 +1259,49 @@ impl Runtime {
         });
         guest.persist();
         Ok(())
+    }
+
+    /// A guest's network counts (`GET /v1/vms/{id}/network`, HS-59): a running session's,
+    /// live (`live: true`), from its proxy's counters and, with capabilities, the gateway's
+    /// counts of its slot; else the last session's, as its `last_end.usage` has them (none
+    /// before the first end). A read in an end's window waits for the end (as long as an end
+    /// may take) and answers the session it ended. Never the guest's turn: a read waits on no
+    /// call. Guest-chosen names, as the proxy and the gateway keep them: never logged here.
+    pub async fn network(&self, id: &str) -> Result<Network, ApiError> {
+        let guest = self.get(id)?;
+        if let Some(live) = guest.live() {
+            match self.live_network(&live).await {
+                // Still this session's once both were read: a session that ended under the
+                // read (its slot cleared first) is answered by its end, below.
+                Ok(n) if guest.live().is_some_and(|l| Arc::ptr_eq(&l, &live)) => return Ok(n),
+                Ok(_) => {}
+                Err(e) if guest.live().is_some_and(|l| Arc::ptr_eq(&l, &live)) => return Err(e),
+                Err(_) => {}
+            }
+        }
+        if let Some(ending) = guest.ending() {
+            let lim = &self.cfg.limits;
+            let wait = lim.halt_ack() + lim.halt_grace() + end_beyond_the_halt();
+            let mut done = ending.done.subscribe();
+            let _ = tokio::time::timeout(wait, done.wait_for(|d| *d)).await;
+            if guest.ending().is_some_and(|l| Arc::ptr_eq(&l, &ending)) {
+                return Err(ApiError::internal("the guest's session is still ending: its counts come with its end"));
+            }
+        }
+        let usage = guest.meta().last_end.map(|e| e.usage).unwrap_or_default();
+        Ok(Network { live: false, names: usage.names, caps: usage.caps, counts_lost: usage.counts_lost })
+    }
+
+    async fn live_network(&self, live: &Live) -> Result<Network, ApiError> {
+        let counters = live.handle.counters().await.map_err(|e| ApiError::internal(format!("the proxy's counters: {e}")))?;
+        let caps = match (&self.cap_registry, live.cap_enabled) {
+            (Some(reg), true) => reg
+                .counts(live.slot.n)
+                .await
+                .ok_or_else(|| ApiError::internal("the capability gateway gave no counts of the session"))?,
+            _ => BTreeMap::new(),
+        };
+        Ok(Network { live: true, names: counters.names, caps, counts_lost: false })
     }
 
     /// A guest's console (`GET /v1/vms/{id}/console`): its last `console_keep_bytes` at most,
@@ -1493,7 +1610,9 @@ impl Runtime {
                 meta.last_end = Some(LastEnd {
                     reason: REASON_RESTART.to_string(),
                     at_ms: now,
-                    usage: Usage { cpu_usec: cpu, duration_ms, egress_bytes: 0, ingress_bytes: 0, names: Default::default(), caps: Default::default() },
+                    // Its names and caps went with the runner: lost, not none (HS-59).
+                    usage: Usage { cpu_usec: cpu, duration_ms, egress_bytes: 0, ingress_bytes: 0, names: Default::default(), caps: Default::default(), counts_lost: true },
+                    session: meta.session,
                 });
                 meta.state = State::Stopped;
                 tracing::warn!(id, cpu_usec = cpu, was, "stopped: runner_restart");
@@ -1678,6 +1797,82 @@ mod tests {
         assert_eq!(rt.slots_held(), vec![Some("g".to_string()), None]);
         rt.free_slot(kept.n, "h");
         assert_eq!(rt.slots_held(), vec![Some("g".to_string()), None], "a slot is freed only for the guest that holds it");
+    }
+
+    /// An end that wrote this session's end into the record and stopped before `ending` was
+    /// cleared (a panic there) is taken up by an end that finds the proxy gone: the written end
+    /// stands, its counts read, and is never written over by one that says they were lost
+    /// (HS-59). An end of an earlier session in the record is not this one's: that is made anew.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_end_taken_up_after_it_wrote_the_record_keeps_what_it_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Arc::new(Config::for_tests(dir.path().to_path_buf(), dir.path().join("api.sock"), Default::default()));
+        let fake = Arc::new(crate::launcher::FakeLauncher::new());
+        let rt = Runtime::new(cfg, fake.clone(), None);
+        rt.reconcile();
+        let req = |id: &str| CreateReq {
+            id: id.into(),
+            vcpus: 1,
+            mem_mib: 512,
+            disk: DiskSpec::New(1),
+            policy: Policy { names: vec![], any_name: false },
+            deadline_ms: now_ms() + 600_000,
+            daemon_entrypoint: None,
+            bundle: None,
+            cap_enabled: false,
+            principal: None,
+            grants: serde_json::Value::Null,
+        };
+        fake.set(|b| b.no_counters = true); // the proxy is gone by the time the end is taken up
+        // Which session the record's end is (this one's, the one before, one from a record that
+        // has no number), and its time against this session's boot: the number alone decides,
+        // so neither a clock stepped back during the session ("j") nor one stepped back before
+        // it ("i": the earlier end's time is later than this boot) is taken for the other.
+        enum Of {
+            This,
+            Before,
+            Unnumbered,
+        }
+        for (id, of, at_offset_ms) in [("g", Of::This, 0), ("h", Of::Before, -1), ("i", Of::Before, 60_000), ("j", Of::This, -60_000), ("k", Of::Unnumbered, 60_000)] {
+            rt.create(req(id)).await.unwrap();
+            let guest = rt.get(id).unwrap();
+            let started = guest.meta().started_ms.expect("booted");
+            let session = guest.meta().session.expect("numbered at its boot");
+            assert!(guest.view().meta.session.is_none(), "the record's alone");
+            // The first end's half: its session taken out, its end written (or, but for "g"
+            // and "j", the record's end an earlier session's), and `ending` never cleared.
+            let live = guest.live.lock().unwrap().take().unwrap();
+            assert_eq!(live.session, session);
+            *guest.ending.lock().unwrap() = Some((live, Some(REASON_HALT)));
+            let names = [("example.com".to_string(), crate::meta::NameCounts { granted: 1, refused: Default::default() })].into_iter().collect();
+            let this_session = matches!(of, Of::This);
+            let marker = match of {
+                Of::This => Some(session),
+                Of::Before => Some(session - 1),
+                Of::Unnumbered => None,
+            };
+            let at_ms = started + at_offset_ms;
+            let written = LastEnd { reason: REASON_HALT.into(), at_ms, usage: Usage { cpu_usec: 7, names, ..Default::default() }, session: marker };
+            guest.update(|m| {
+                m.state = State::Stopped;
+                m.last_end = Some(written.clone());
+            });
+            // As a delete takes it up: with the guest's turn held.
+            let end = {
+                let _turn = guest.turn.lock().await;
+                rt.end(&guest, Trigger::Delete).await.expect("taken up")
+            };
+            assert!(guest.ending().is_none(), "{id}");
+            assert_eq!(guest.meta().state, State::Stopped, "{id}");
+            assert_eq!(guest.meta().last_end.as_ref(), Some(&end), "{id}");
+            if this_session {
+                assert_eq!(end, written, "{id}: the end it wrote stands");
+            } else {
+                assert!(end.usage.counts_lost && end.session == Some(session), "{id}: made anew, its counts lost with the proxy: {end:?}");
+            }
+            assert!(guest.view().meta.last_end.is_some_and(|e| e.session.is_none()), "{id}: the record's alone");
+        }
+        assert_eq!(rt.slots_held().iter().flatten().count(), 0, "every slot freed");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

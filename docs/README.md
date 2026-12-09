@@ -52,7 +52,8 @@ the code does. Where a spec and the code disagree, that is a finding.
 | [0006](decisions/0006-detached-commands.md) | Detached commands are the agent's; every /v1 command runs detached in the guest | Accepted |
 | [0007](decisions/0007-a-proxy-process-per-guest.md) | The checking proxy is a process of its own per guest; the runner links no parser of a guest's bytes | Accepted |
 | [0008](decisions/0008-http-over-unix-sockets.md) | HTTP/1.1 over Unix sockets for /v1 and the runner; identity is the socket | Accepted |
-| [0009](decisions/0009-a-private-audit.md) | A private audit: the broker keeps what its agents ask of it, in its own database, for 30 days; G-9 amended | Accepted |
+| [0009](decisions/0009-a-private-audit.md) | A private audit: the broker keeps what its agents ask of it, in its own database, for 30 days; G-9 amended | Accepted; amended by 0010 |
+| [0010](decisions/0010-a-sandboxs-own-console-and-network-counts.md) | A sandbox's console and its session's network counts are served to its own agent; ADR-0009 amended | Accepted |
 
 ## Stable IDs
 

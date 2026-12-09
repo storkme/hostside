@@ -337,7 +337,11 @@ change (widen); the lifecycle (create, stop, resume, delete, extend); and per
 session, the hostnames its proxy granted and refused, with counts. Never
 output, file contents, env values, addresses or bytes; a refused call by
 its code alone. It lives in `broker.db` (0600), is never logged and never
-served over `/v1`, and is pruned after `[audit] retention_days` (30).
+served over `/v1`, and is pruned after `[audit] retention_days` (30). A
+sandbox's own agent can read that sandbox's console and its session's
+counts of names and capability calls (`hostside console`, `hostside
+network`), which come from the runner, not from the audit
+([ADR-0010](docs/decisions/0010-a-sandboxs-own-console-and-network-counts.md)).
 
 Two admin commands read it on the host, from the database opened
 read-only, beside the running broker:

@@ -300,6 +300,17 @@ impl SlotTable {
         Ok(counters_json(&rec.counters))
     }
 
+    /// A slot's counters so far, as [`SlotTable::clear`] would answer them, the slot left as it
+    /// is: what the runner serves of a running session to its sandbox's own agent (HS-59). A
+    /// slot that is not held has none.
+    pub fn counts(&self, conn: u64, slot: u16) -> Result<Value, String> {
+        let inner = self.inner.lock().unwrap();
+        if conn != inner.active_conn {
+            return Err("stale connection".into());
+        }
+        Ok(inner.slots.get(&slot).map_or_else(|| json!({}), |rec| counters_json(&rec.counters)))
+    }
+
     /// A registration connection's end: what it owned is gone. How many.
     pub fn drop_conn(&self, conn: u64) -> usize {
         let mut inner = self.inner.lock().unwrap();
@@ -520,6 +531,12 @@ mod tests {
         // A grant change keeps the session's counts.
         t.set(1, raw(slot(0, 920000, "s-1", json!({}))), &m).unwrap();
         t.count(920000, &p, "a.read", Some("not_granted"));
+        let so_far = json!({"a.read": {"granted": 2, "refused": {"rate_limit": 1, "not_granted": 1}}, "(others)": {"granted": 0, "refused": {"not_granted": 1}}});
+        assert_eq!(t.counts(1, 0).unwrap(), so_far, "the counts so far, the slot left held");
+        assert_eq!(t.counts(1, 0).unwrap(), so_far);
+        assert_eq!(t.counts(2, 0).unwrap_err(), "stale connection");
+        assert_eq!(t.counts(1, 7).unwrap(), json!({}), "a slot not held has none");
+        assert!(!matches!(t.lookup(920000, "a.read"), Lookup::Nobody), "the slot still held");
         assert_eq!(
             t.clear(1, 0).unwrap(),
             json!({"a.read": {"granted": 2, "refused": {"rate_limit": 1, "not_granted": 1}}, "(others)": {"granted": 0, "refused": {"not_granted": 1}}})

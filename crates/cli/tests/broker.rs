@@ -227,6 +227,46 @@ async fn new_says_when_the_sandbox_expires() {
     assert_eq!(o.stderr, "", "{o:?}");
 }
 
+/// `network`: whose session the counts are, then the names and the capabilities as columns;
+/// `--json` the broker's JSON; a deleted sandbox's within its time; exit 1 for a refusal.
+#[tokio::test]
+async fn network_reads_the_sandboxs_counts() {
+    let h = start().await;
+    let sock = h.sock("assistant");
+    let o = hs(&sock, &["new", "--task", "net"]).await;
+    let name = o.stdout.trim().to_string();
+    {
+        let vm = h.vm_id(&name);
+        let mut f = h.fake.lock().unwrap();
+        f.names = json!({"registry.npmjs.org": {"granted": 41, "refused": {}}, "(others)": {"granted": 0, "refused": {"not_allowed": 12}}});
+        f.vms.get_mut(&vm).unwrap().next_caps = json!({"github.pr": {"granted": 2, "refused": {"too_large": 1}}});
+    }
+    let o = hs(&sock, &["network", &name]).await;
+    assert_eq!(
+        (o.code, o.stdout.as_str(), o.stderr.as_str()),
+        (
+            0,
+            "the running session, counted now\n\n\
+             NAME                GRANTED  REFUSED\n\
+             (others)            0        not_allowed 12\n\
+             registry.npmjs.org  41       -\n\n\
+             CAPABILITY  GRANTED  REFUSED\n\
+             github.pr   2        too_large 1\n",
+            ""
+        ),
+        "{o:?}"
+    );
+    let o = hs(&sock, &["--json", "network", &name]).await;
+    let v: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!((o.code, v["live"].as_bool(), v["names"]["registry.npmjs.org"]["granted"].as_u64()), (0, Some(true), Some(41)), "{o:?}");
+    // Deleted: the last session's, within its time.
+    assert_eq!(hs(&sock, &["rm", &name]).await.code, 0);
+    let o = hs(&sock, &["network", &name]).await;
+    assert!(o.code == 0 && o.stdout.starts_with("the last session\n\nNAME"), "{o:?}");
+    let o = hs(&sock, &["network", "sw-assistant-404"]).await;
+    assert!(o.code == 1 && o.stderr.starts_with("hostside: broker_not_found: "), "{o:?}");
+}
+
 /// `console`: the text to stdout, a line on stderr when its start is left out, `--tail`,
 /// `--json`'s lines as they came, a deleted sandbox's within its time, and exit 1 for a
 /// refusal and for a stream that broke.

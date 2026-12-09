@@ -1006,11 +1006,15 @@ async fn sandbox_op(
         (&Method::POST, ["commands", _, "kill"]) => "kill",
         (&Method::POST, ["stream"]) => "stream",
         (&Method::GET, ["console"]) => "console",
+        (&Method::GET, ["network"]) => "network",
         _ => return Err(BrokerError::not_allowed()),
     };
+    // Reads of a deleted sandbox too, within its retention: their own lookup.
     if meta.op == "console" {
-        // Read of a deleted sandbox too, within its retention: its own lookup.
         return console(ctx, meta, name, q).await;
+    }
+    if meta.op == "network" {
+        return network(ctx, meta, name).await;
     }
     let app = &ctx.app;
     let row = app.own(&ctx.agent, name)?;
@@ -1163,6 +1167,11 @@ async fn sandbox_op(
                                           "persistent": row.persistent});
                         app.notice(&row.agent, body);
                         app.after_stop(&row).await;
+                    } else if let Some(state) = app.runner_of(&row)?.get(row.vm_id.as_deref().unwrap_or("")).await.ok().map(|g| g.state).filter(|s| s != "running") {
+                        // The runner ends a guest whose proxy did not confirm a swap itself (its
+                        // proxy killed, the guest with it): the stop found it ended or ending,
+                        // and its end comes to the row as any end of its own does.
+                        warn!(sandbox = %row.name, state = %state, "a profile change failed at the runner, which ended the guest itself");
                     } else {
                         // Neither the swap nor the stop is known to have been made: the guest
                         // may run on with the list that was asked for while its row names
@@ -2652,8 +2661,9 @@ async fn console(ctx: &Ctx, meta: &mut Meta, name: &str, q: &Query) -> Result<Re
         )?
         .ok_or_else(|| BrokerError::not_found("sandbox"))?;
     meta.sandbox = Some(row.name.clone());
-    let deleted = row.status == "deleted";
-    if !deleted {
+    // A read of what a gone or deleted sandbox left is no use of it: not touched, as a network
+    // read's is not (its last_used then dates its network counts' drop, HS-59).
+    if row.status != "deleted" && row.status != "gone" {
         app.touch(row.id);
     }
     let id = row.vm_id.clone().ok_or_else(|| BrokerError::not_found("sandbox"))?;
@@ -2674,6 +2684,87 @@ async fn console(ctx: &Ctx, meta: &mut Meta, name: &str, q: &Query) -> Result<Re
         Some(Err(e)) => return Err(crate::runner::map_err(e, "a console read")),
     };
     Ok(console_lines(ctx, &row, con, slot))
+}
+
+/// `GET /v1/sandboxes/{name}/network` (HS-59, ADR-0010): the names its proxy granted and
+/// refused and its capabilities' counts, in the audit's `session` shapes, with `live`. A
+/// sandbox the runner has (starting, running, stopped) is read from the runner: a running
+/// session's counts now, else its last session's. One gone or deleted is answered from the
+/// last session's its end kept on the row, until its `logs_until` (the console's gate and
+/// refusals). Guest-chosen strings, kept as the audit keeps them and never logged. A read
+/// changes nothing: never `runner_err`, whose `not_found` marks the row gone.
+async fn network(ctx: &Ctx, meta: &mut Meta, name: &str) -> Result<Response, BrokerError> {
+    let app = &ctx.app;
+    if !rules::valid_id(name) {
+        return Err(BrokerError::bad("names must match ^[A-Za-z0-9_-]+$"));
+    }
+    let row = app
+        .db()
+        .one(
+            &format!("agent = ?1 AND name = ?2 AND ({VISIBLE} OR (status = 'deleted' AND logs_until > ?3))"),
+            params![&*ctx.agent, name, now()],
+        )?
+        .ok_or_else(|| BrokerError::not_found("sandbox"))?;
+    meta.sandbox = Some(row.name.clone());
+    if row.status == "gone" || row.status == "deleted" {
+        return kept_network(app, &row);
+    }
+    app.touch(row.id);
+    let id = row.vm_id.clone().ok_or_else(|| BrokerError::not_found("sandbox"))?;
+    let runner = app.runner_of(&row)?;
+    // A read the runner answers may wait for a session's end (two minutes at the most): a
+    // long call, as the console's is, so an agent cannot stack them.
+    let _slot = app.long_call(&ctx.agent)?;
+    let read = meta
+        .timings
+        .timed("runner", async { unless_gone(&meta.hangup, runner.network(&id)).await })
+        .await;
+    match read {
+        None => Err(BrokerError::client_gone()),
+        Some(Ok(n)) if n.counts_lost => Err(BrokerError::logs_gone(
+            "the host lost the network counts of this sandbox's last session: its runner restarted while it ran, or its proxy or the capability gateway did not give them at its end",
+        )),
+        Some(Ok(n)) => Ok(network_answer(n.live, &n.names, &n.caps)),
+        Some(Err(RunnerError::Refused { status, code, .. })) if code == "not_found" => {
+            if row.logs_until.is_some_and(|u| u > now()) {
+                // Ended for good, its guest deleted under the read: what its end kept.
+                return kept_network(app, &row);
+            }
+            if row.status == "starting" {
+                // A create the runner has not taken yet: no session so far.
+                return Ok(network_answer(false, &Value::Null, &Value::Null));
+            }
+            warn!(
+                sandbox = %row.name,
+                runner_status = status,
+                "the runner answered not_found to a network read of a sandbox the table has: a runner from before the network call (it is served once the runner restarts), or a guest that has just ended (the sweep will see)"
+            );
+            Err(BrokerError::runner_failed(status, "not_found", "a network read"))
+        }
+        Some(Err(e)) => Err(crate::runner::map_err(e, "a network read")),
+    }
+}
+
+/// A sandbox's last session's network counts as its end kept them on the row: until its
+/// `logs_until`, past which it is none; `broker_logs_gone` when its end kept none (a guest the
+/// runner lost, or an end before HS-59).
+fn kept_network(app: &App, row: &Row) -> Result<Response, BrokerError> {
+    if !row.logs_until.is_some_and(|u| u > now()) {
+        return Err(BrokerError::not_found("sandbox"));
+    }
+    let kept = app.db().network_of(row.id)?.and_then(|s| serde_json::from_str::<Value>(&s).ok());
+    match kept {
+        Some(v) => Ok(network_answer(false, &v["names"], &v["caps"])),
+        None => Err(BrokerError::logs_gone("the host keeps no network counts of this sandbox's last session")),
+    }
+}
+
+/// The answer: `names` and `caps` kept as the audit's `session` row keeps them (name-shaped
+/// keys, closed words, whole counts, within its byte bounds), whatever gave them.
+fn network_answer(live: bool, names: &Value, caps: &Value) -> Response {
+    let names = crate::audit::fit(crate::audit::names(names).0, crate::audit::NAMES_BYTES_MAX);
+    let caps = crate::audit::fit(crate::audit::caps(caps).0, crate::audit::CAPS_BYTES_MAX);
+    Json(json!({"live": live, "names": names, "caps": caps})).into_response()
 }
 
 /// The runner's `not_found` to a console read, answered without touching the row: a read

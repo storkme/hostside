@@ -6,6 +6,7 @@
 | **Recorded** | 2026-11-29, by Claude (Opus 5.5), with the build |
 | **Built** | 2026-11-29, in the broker |
 | **Amends** | G-9 ([proposal 0003](../proposals/0003-off-vercel-the-engine-and-the-guest-half.md) §7) |
+| **Amended by** | [ADR-0010](0010-a-sandboxs-own-console-and-network-counts.md) (2026-12-09): a sandbox's console and its session's names and capability counts are served to that sandbox's own agent, read from the runner; the audit itself is still never served |
 
 ## Context
 
@@ -55,7 +56,10 @@ of what was asked, kept somewhere a sandbox's content can't spread from.
   past that, `"(others)"`) into its `counters` answer and still logs none;
   the runner carries the last counters' names into its guest's
   `last_end.usage.names`, and logs none; the broker writes them into the
-  session's row when it ledgers the end.
+  session's row when it ledgers the end. A session whose counts were not
+  all read (HS-59, ADR-0010: a runner's restart, a proxy or a gateway that
+  never gave them) or whose end came with no usage has `counts_lost: true`
+  in their place, never an empty `names`.
 
 ## Consequences
 

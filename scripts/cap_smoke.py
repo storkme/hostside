@@ -17,6 +17,14 @@ Drives a running hostsided + hostside-runner across seven phases (the seventh op
           resumed: its console runs across the boots, the panic still in it
           and the runner's second `hostside-runner: boot at` line after it,
           each boot begun by one; its stopped notice has no logs_until.
+  Phase 1d (--sock; HS-59): a persistent guest at deny-all asks for a name
+          twice: its network counts while it runs (live, the name refused
+          twice as not_allowed), once stopped (the last session's, from the
+          runner) and once deleted (the same, from the broker's row);
+          another agent's read of them broker_not_found; and, with
+          --broker-log and --runner-log, the name in neither log. (Phase 4
+          reads a running session's capability counts, live from the gateway,
+          and the same after its end.)
   Phase 2 (--cap-agent-sock + --control-sock, against the real hostside-gateway with
           scripts/cap_tool.py behind it):
           guest curl --unix-socket "$HOSTSIDE_CAP_SOCK" -> vsock 1081 -> hostside-gateway-front
@@ -579,6 +587,87 @@ def smoke_console_across_resume(sock_path):
             st == 200 and len(marks) == 2 and 0 <= panic < marks[1] < second_boot and last == {"cut": False},
             f"HTTP {st} last={last} boot_lines_at={marks} panic_at={panic} second_linux_at={second_boot}",
         )
+    finally:
+        if name:
+            safe_delete(sock_path, name)
+
+
+# A name the guest asks for in Phase 1d: under example.com, and nowhere else in the proof.
+NET_NAME = "hs59-netcount.example.com"
+
+
+def network_of(sock_path, name):
+    """GET /v1/sandboxes/{name}/network: (status, its answer or the refusal)."""
+    st, body = call(sock_path, "GET", f"/v1/sandboxes/{name}/network")
+    return st, (body if isinstance(body, dict) else {})
+
+
+def smoke_network_counts(sock_path, other_sock_path=None, broker_log=None, runner_log=None):
+    print(f"\n=== Phase 1d: a sandbox's network counts, to its own agent (HS-59) ({sock_path}) ===", flush=True)
+    name = None
+    try:
+        st, sb = call(sock_path, "POST", "/v1/sandboxes", {"task": "kvm-network", "vcpus": 1, "timeout_ms": 300000, "persistent": True})
+        if not check("create a persistent sandbox at deny-all", st == 201 and isinstance(sb, dict) and sb.get("profile") == "deny-all", f"HTTP {st} {sb}"):
+            return
+        name = sb["name"]
+        code, out, err = guest(
+            sock_path, name, f"for i in 1 2; do curl -sS -m 20 -o /dev/null -w 'connect=%{{http_connect}}\\n' https://{NET_NAME}; done; true"
+        )
+        connects = [l for l in out.splitlines() if l.startswith("connect=")]
+        check(
+            "guest at deny-all: two HTTPS requests for one name, each refused by the host's proxy (CONNECT 403)",
+            code == 0 and connects == ["connect=403", "connect=403"],
+            f"exit={code} out={out!r} err={err[-300:]!r}",
+        )
+        want = {"granted": 0, "refused": {"not_allowed": 2}}
+        st, live = network_of(sock_path, name)
+        check(
+            "its network counts while it runs: live, the name refused twice as not_allowed and never granted, no capabilities",
+            st == 200 and set(live) == {"live", "names", "caps"} and live["live"] is True and live["names"].get(NET_NAME) == want and live["caps"] == {},
+            f"HTTP {st} {live}",
+        )
+        if other_sock_path:
+            st, err = network_of(other_sock_path, name)
+            check(
+                "another agent's read of them is broker_not_found",
+                st == 404 and err.get("error", {}).get("code") == "broker_not_found",
+                f"HTTP {st} {err}",
+            )
+        st, _ = call(sock_path, "POST", f"/v1/sandboxes/{name}/stop")
+        check("stop it", st == 200, f"HTTP {st}")
+        st, last = network_of(sock_path, name)
+        check(
+            "its network counts once stopped: the last session's (live false), the name as it was",
+            st == 200 and last.get("live") is False and last.get("names", {}).get(NET_NAME) == want and last.get("caps") == {},
+            f"HTTP {st} {last}",
+        )
+        st, _ = call(sock_path, "DELETE", f"/v1/sandboxes/{name}")
+        check("delete it", st == 204, f"HTTP {st}")
+        deleted, name = name, None
+        st, kept = network_of(sock_path, deleted)
+        st_row, _ = call(sock_path, "GET", f"/v1/sandboxes/{deleted}")
+        check(
+            "its network counts after the delete: the last session's still, the same as when stopped, while the sandbox itself is none",
+            st == 200 and kept == last and st_row == 404,
+            f"HTTP {st} {kept} (the sandbox: HTTP {st_row})",
+        )
+        if other_sock_path:
+            st, err = network_of(other_sock_path, deleted)
+            check(
+                "another agent's read of them after the delete is broker_not_found",
+                st == 404 and err.get("error", {}).get("code") == "broker_not_found",
+                f"HTTP {st} {err}",
+            )
+        for label, path in (("the broker's", broker_log), ("the runner's", runner_log)):
+            if not path:
+                continue
+            try:
+                with open(path, "r", errors="replace") as f:
+                    log = f.read()
+            except OSError as e:
+                check(f"{label} log is readable", False, str(e))
+                continue
+            check(f"{label} log holds no name the guest asked for", "hs59-netcount" not in log, path)
     finally:
         if name:
             safe_delete(sock_path, name)
@@ -1846,10 +1935,34 @@ def smoke_credential_kinds(cap_sock_path, control_sock_path, mock, gw_log, gw_me
             f"got={ {k: v for k, v in got.items() if not k.startswith('canary')} }",
         )
 
+        # HS-59: the running session's counts, its capabilities' read from the gateway now
+        # (`counts`), and the names its proxy refused at deny-all (example.com, above).
+        st, live = network_of(cap_sock_path, name)
+        live_caps = live.get("caps", {})
+        example = live.get("names", {}).get("example.com", {})
+        check(
+            "its network counts while it runs: live; the gateway's counts of the session now, git.push refused eight times for scope, "
+            "git.fetch and github.pr granted; example.com refused as not_allowed, never granted",
+            st == 200
+            and live.get("live") is True
+            and live_caps.get("git.push", {}).get("refused", {}).get("scope") == 8
+            and live_caps.get("git.fetch", {}).get("granted", 0) > 5
+            and live_caps.get("github.pr", {}).get("granted") == 2
+            and example.get("granted") == 0
+            and example.get("refused", {}).get("not_allowed", 0) >= 2,
+            f"HTTP {st} caps={live_caps} example.com={example}",
+        )
+
         st, _ = call(cap_sock_path, "POST", f"/v1/sandboxes/{name}/stop")
         check("clean stop of the sandbox", st == 200, f"HTTP {st}")
         stopped = name
         name = None
+        st, after = network_of(cap_sock_path, stopped)
+        check(
+            "its network counts after its stop: the last session's (live false), the same counts as read while it ran",
+            st == 200 and after.get("live") is False and after.get("caps") == live_caps and after.get("names") == live.get("names"),
+            f"HTTP {st} {after}",
+        )
 
         # --- what the code host was asked, over the whole run ---
         log = mock.log()
@@ -3111,6 +3224,7 @@ def main():
     smoke_no_caps_and_stream(args.sock)
     smoke_console_after_crash(args.sock, args.cap_agent_sock, args.broker_log, args.runner_log)
     smoke_console_across_resume(args.sock)
+    smoke_network_counts(args.sock, args.cap_agent_sock, args.broker_log, args.runner_log)
     if args.cap_agent_sock:
         if not args.control_sock:
             print("ERROR: --control-sock is required when --cap-agent-sock is set", file=sys.stderr)

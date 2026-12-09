@@ -574,6 +574,25 @@ pub enum Commands {
     },
 
     #[command(
+        about = "The names the sandbox's network asked for, and its capability calls, counted",
+        long_about = "What the sandbox's session asked of the network, as the host counted it: \
+                      each name its proxy granted or refused (and why), the names past the \
+                      first 256 together as (others), and each capability's calls granted or \
+                      refused. While the sandbox runs, the running session's counts, read now; \
+                      once it has stopped, the last session's; and for a while after it ends \
+                      and is deleted (a day by default; a notice's logs_until says until when).\n\
+                      \n\
+                      hostside network sw-dev-1",
+        after_long_help = "Exit status: 0 read; 1 the broker refused (broker_not_found: no such \
+                          sandbox, or its time ran out; broker_logs_gone: the host kept no \
+                          counts of its last session) or could not be reached; 2 a usage error."
+    )]
+    Network {
+        #[arg(value_name = "BOX", help = "the sandbox")]
+        name: String,
+    },
+
+    #[command(
         about = "Send a signal to a running command (default TERM)",
         long_about = "Sends a signal to a running command in the sandbox: by number (1 to \
                       64) or by name, with or without SIG (HUP, INT, QUIT, KILL, USR1, \
@@ -965,6 +984,7 @@ pub enum Cmd {
     Cmds { name: String, id: Option<String> },
     Logs { name: String, id: String, tail: Option<u64> },
     Console { name: String, tail: Option<u64> },
+    Network { name: String },
     Kill { name: String, id: String, signal: Option<i64> },
     Cp { from: Loc, to: Loc },
     Profile { name: String, profile: String },
@@ -1157,6 +1177,7 @@ impl Commands {
             Commands::Cmds { name, id } => Cmd::Cmds { name, id },
             Commands::Logs { name, id, tail } => Cmd::Logs { name, id, tail },
             Commands::Console { name, tail } => Cmd::Console { name, tail },
+            Commands::Network { name } => Cmd::Network { name },
             Commands::Kill { name, id, signal } => Cmd::Kill { name, id, signal },
             Commands::Cp { src, dst } => {
                 let (from, to) = (loc(&src), loc(&dst));
@@ -1241,7 +1262,7 @@ impl NewOpts {
 /// The command words, clap's `help` among them: what tells [`normalise`] where the command
 /// word is. A test keeps the list equal to the tree.
 const COMMANDS: &[&str] = &[
-    "ls", "show", "status", "new", "run", "cmds", "logs", "console", "kill", "cp", "profile", "grants", "extend", "resume", "stop",
+    "ls", "show", "status", "new", "run", "cmds", "logs", "console", "network", "kill", "cp", "profile", "grants", "extend", "resume", "stop",
     "rm", "forward", "shell", "schema", "completions", "help",
 ];
 
@@ -1772,6 +1793,7 @@ mod tests {
         assert_eq!(cmd("console sw-a-1"), Cmd::Console { name: "sw-a-1".into(), tail: None });
         assert_eq!(cmd("console sw-a-1 --tail 1M"), Cmd::Console { name: "sw-a-1".into(), tail: Some(1 << 20) });
         assert_eq!(cmd("console sw-a-1 --tail 300"), Cmd::Console { name: "sw-a-1".into(), tail: Some(300) });
+        assert_eq!(cmd("network sw-a-1"), Cmd::Network { name: "sw-a-1".into() });
         assert_eq!(cmd("kill sw-a-1 c-2 --signal KILL"), Cmd::Kill { name: "sw-a-1".into(), id: "c-2".into(), signal: Some(9) });
         assert_eq!(cmd("kill sw-a-1 c-2"), Cmd::Kill { name: "sw-a-1".into(), id: "c-2".into(), signal: None });
         assert!(err("kill sw-a-1 c-2 --signal FOO").contains("--signal"), "{}", err("kill sw-a-1 c-2 --signal FOO"));

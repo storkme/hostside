@@ -539,9 +539,11 @@ impl App {
 
     /// A session's end, ledgered once (the lock is held): its CPU into the
     /// ledger; its audit row, with its usage and the names its proxy granted
-    /// and refused (ADR-0009); and those refusals counted by word in
-    /// `hostside_proxy_refusals_total`. `cause` is the broker's word
-    /// for the end (`end_reason`).
+    /// and refused (ADR-0009); those refusals counted by word in
+    /// `hostside_proxy_refusals_total`; and the same names and caps, as the
+    /// row's `network`, for its own agent to read once the sandbox is gone
+    /// or deleted (HS-59, ADR-0010). `cause` is the broker's word for the
+    /// end (`end_reason`).
     pub(crate) fn session_ended(&self, db: &Db, row: &Row, sid: &str, cause: &'static str, guest: Option<&runner::Guest>) {
         let end = guest.and_then(|g| g.last_end.as_ref());
         let usage = end.and_then(|e| e.usage.as_ref());
@@ -558,15 +560,31 @@ impl App {
         }
         // Each list within its own bound, so the row's last bound (`audit_in`) never has to
         // replace the session, its end and its usage because a guest asked for long names.
+        let names = audit::fit(names, audit::NAMES_BYTES_MAX);
+        let caps = audit::fit(caps, audit::CAPS_BYTES_MAX);
+        // An end without usage (a guest the runner lost), or whose counts were lost (its
+        // runner's restart under it, a proxy that never gave them, a clear the gateway never
+        // acked), keeps none: the earlier session's goes, so a read never takes it for this
+        // one's, and lost counts are never served as none.
+        let network = usage.filter(|u| !u.counts_lost).map(|_| json!({"names": names, "caps": caps}).to_string());
+        if let Err(e) = db.set_network(row.id, network.as_deref()) {
+            error!(error = %e, "a session's network counts not kept");
+        }
         let mut details = json!({
             "session": sid,
             "end": Self::end_reason(cause, guest),
             "runner_reason": end.map(|e| e.reason.as_str()),
             "usage": Self::usage_json(&usage.cloned()),
-            "names": audit::fit(names, audit::NAMES_BYTES_MAX),
         });
-        if !caps.as_object().is_none_or(|m| m.is_empty()) {
-            details["caps"] = audit::fit(caps, audit::CAPS_BYTES_MAX);
+        if usage.is_none_or(|u| u.counts_lost) {
+            // Counts that were not all read, or none at all (an end without usage): none of
+            // them, so the record never says the session asked for nothing (HS-59).
+            details["counts_lost"] = json!(true);
+        } else {
+            details["names"] = names;
+            if !caps.as_object().is_none_or(|m| m.is_empty()) {
+                details["caps"] = caps;
+            }
         }
         Self::audit_in(db, &row.agent, Some(&row.name), audit::kind::SESSION, None, details);
     }
@@ -716,12 +734,14 @@ impl App {
         // The end is counted by the transition that makes it, never by the
         // caller's copy of the row, which a watcher or the sweep may have
         // moved on (a `stopped` row's end is already counted): only the
-        // UPDATE that finds the row `running` counts, once.
+        // UPDATE that finds the row `running` counts, once. That session
+        // ended without counts: an earlier one's are not kept for it
+        // (SPEC.md, *The network counts*).
         let (ran, marked) = {
             let db = self.db();
             let ran = db
                 .conn
-                .execute("UPDATE sandboxes SET status = 'gone' WHERE id = ?1 AND status = 'running'", params![row.id])
+                .execute("UPDATE sandboxes SET status = 'gone', network = NULL WHERE id = ?1 AND status = 'running'", params![row.id])
                 .unwrap_or(0);
             let marked = if ran == 1 {
                 1

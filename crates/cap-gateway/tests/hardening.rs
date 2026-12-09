@@ -155,8 +155,14 @@ async fn a_caller_that_hangs_up_mid_call_is_still_audited_and_counted() {
     assert_eq!((hung.outcome.as_str(), hung.end), ("granted", "error"));
     let page = call(&rig.front(), &request("GET", "/_grants", &[], b"")).await.json();
     assert_eq!(page["capabilities"]["t.c"]["used_today"], 2, "the day counted both");
+    // HS-59: the counts so far, read over register.sock, leave the slot held.
+    let so_far = rig.reg.counts(3).await.expect("the gateway gives its counts");
+    assert_eq!(so_far["t.c"].granted, 2);
+    assert_eq!(rig.reg.counts(3).await.expect("again")["t.c"].granted, 2);
+    assert_eq!(rig.reg.counts(4).await, Some(Default::default()), "a slot not registered has none");
+    assert_eq!(call(&rig.front(), &request("GET", "/call/t.c/normal", &[], b"")).await.status, 200, "still granted");
     let caps = rig.reg.clear(3).await;
-    assert_eq!(caps["t.c"].granted, 2, "the session's counters count both");
+    assert_eq!(caps["t.c"].granted, 3, "the session's counters count all three");
 }
 
 /// A caller that stops reading its answer is cut when its grant goes, even

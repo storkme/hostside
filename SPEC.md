@@ -14,7 +14,9 @@ guests (Firecracker microVMs, one per sandbox, each with a disk of its own)
 through narrow, logged operations. It has **no model in it** and **never
 reads command output** it is not streaming to the client that asked. What
 its agents ask of it is kept in a **private audit**, in its own database and
-never in a log (*The audit*; ADR-0009).
+never in a log (*The audit*; ADR-0009). A sandbox's console and its
+session's network counts go back to that sandbox's own agent alone, on
+request (*The console*, *The network counts*; ADR-0010).
 
 It owns: which settings sandboxes are created with, which way the network
 may move, budgets, cleanup, and telling agents about their sandboxes.
@@ -146,7 +148,8 @@ hold open. Counted, one slot each:
 - `GET …/commands/{id}` with `?wait=true` or `?wait=<s>`, while it waits;
 - a logs stream;
 - a file read;
-- a console read (*The console*).
+- a console read (*The console*);
+- a network read the runner answers (*The network counts*).
 
 **Not counted**: the broker's own calls (a command's watcher, a timeout's
 kill, the sweep), so nothing an agent holds can make its network cut or an
@@ -164,7 +167,8 @@ up. `hostside_long_calls{agent}` shows the slots in use;
 **When the client hangs up** (2026-11-14; step 3):
 
 - **A call that only reads is dropped**: a wait, or a logs stream, a file
-  read or a console read whose answer has not started yet. Its connection to the
+  read, a console read or a network read whose answer has not started
+  yet. Its connection to the
   agent closes and the slot is back at once. The broker logs
   `broker_client_gone`. A wait changes nothing: the command runs on, and its
   watcher still records its end (and sends the `done` notice of a detached
@@ -238,6 +242,7 @@ bodies noted.
 | GET | `/v1/sandboxes/{name}/commands/{id}` | `?wait=true` or `?wait=<s>` | the command object |
 | GET | `/v1/sandboxes/{name}/commands/{id}/logs` | `?tail_bytes=N` | an ND-JSON stream |
 | GET | `/v1/sandboxes/{name}/console` | `?tail_bytes=N` | an ND-JSON stream of the sandbox's serial console, a snapshot; also of a deleted sandbox until its `logs_until` (see *The console*) |
+| GET | `/v1/sandboxes/{name}/network` | | `{"live", "names", "caps"}`: the names its session's proxy granted and refused and its capability calls, counted; also of a deleted sandbox until its `logs_until` (see *The network counts*) |
 | POST | `/v1/sandboxes/{name}/commands/{id}/kill` | optional `{"signal": n}` (15) | 204 |
 | GET | `/v1/notices` | `?wait=<s>` | `{"notices": [notice…]}`, unacked ones for this listener (long-poll, at most 120 s) |
 | POST | `/v1/notices/{id}/ack` | | 204; ack once the notice is **durably recorded on the agent's side** (see *Notices*) |
@@ -248,8 +253,9 @@ refused with `broker_not_running` (409): a command, an extend, a profile
 change, files, and (step 3) **a command's logs**, which live in the guest.
 The sandbox's GET, its commands' GET and their list are served from the
 table whatever its state; `resume`, `delete` and `stop` take any state. The
-console is served in any state, and after the delete (*The console*). The
-client resumes explicitly; nothing resumes implicitly.
+console and the network counts are served in any state, and after the
+delete (*The console*, *The network counts*). The client resumes
+explicitly; nothing resumes implicitly.
 
 **Every answer carries** `Broker-Request-Id: <16 hex>` (also in the broker's
 log line for the call) and `Server-Timing` with the steps it spent
@@ -490,6 +496,75 @@ never in a notice, never in the audit.
   read is a long call (*Long calls*) and counts in `hostside_requests_total`
   as `op="console"`.
 
+### The network counts
+
+*Since HS-59 (2026-12-09; [ADR-0010](docs/decisions/0010-a-sandboxs-own-console-and-network-counts.md)).*
+`GET /v1/sandboxes/{name}/network` is what the sandbox's session asked of
+the network, as the host counted it: each name its proxy granted or refused,
+its refusals by word, and each capability's calls, granted or refused. They
+are the counts the audit's `session` row keeps (*The audit*), in its shapes
+and bounds, but read from the runner, never from the audit:
+
+```
+{"live": true,
+ "names": {"registry.npmjs.org": {"granted": 41, "refused": {}},
+           "pastebin.com": {"granted": 0, "refused": {"not_allowed": 3}},
+           "(others)": {"granted": 0, "refused": {"not_allowed": 12}}},
+ "caps": {"github.pr": {"granted": 2, "refused": {"too_large": 1}}}}
+```
+
+- **`live: true`** is the running session's, read now: the proxy's counters
+  and the gateway's counts of the session's slot. **`live: false`** is the
+  last session's, as its end gave them: a stopped sandbox's from the
+  runner, a gone or deleted one's from its row, where the broker keeps a
+  copy at every session's end whose counts it could read. Before the first
+  session ends, none. A read
+  while a session is ending waits for the end and answers that session: up
+  to the end's own worst case (its halt's ack and grace, and every step of
+  the end past them at its limit: about two minutes at the defaults). One
+  that outlasts it, or the broker's 180 s limit on a call to the runner, is
+  `broker_upstream` (502), and the sandbox goes on with its end.
+- **`names`** are hostnames as the proxy counts them, its first 256, the
+  rest together as `(others)`; their `refused` words are the proxy's
+  (`not_allowed`, …). **`caps`** are capability names, by the gateway's
+  words (`too_large`, `rate_limit`, …); `{}` for a sandbox without
+  capabilities. Both are the guest's choosing: kept as the audit keeps them
+  (name-shaped keys, closed words, whole counts; `names` within 20 KiB of
+  JSON and `caps` within 8 KiB, the rest folded into `(others)`), never
+  logged, never in a notice.
+- **When it answers:** as the console. While the sandbox runs, while it is
+  stopped, and once it is gone or deleted until its `logs_until`; past it,
+  `broker_not_found`. A sandbox whose end kept no counts (a guest the
+  runner lost while it ran, which is `gone`: an earlier session's counts
+  are not taken for that one's; an end before HS-59) is
+  `broker_logs_gone` (410) until its `logs_until`. A persistent sandbox
+  lost while stopped keeps its last session's, served once a delete sets
+  its `logs_until` (a `gone` one has none of its own, as for the console),
+  if the delete comes within `[logs] retention_secs` of its last use: the
+  sweep drops them after. A sandbox whose last session's counts the host
+  lost (a runner that restarted while the session ran; a proxy that never
+  gave its counters, killed or ended before it answered for them; an end
+  that stopped half-way after taking the proxy's last counters, which the
+  end that takes it up cannot read again; for one with capabilities, a
+  gateway that never answered the end's clear, which carries its caps) is
+  `broker_logs_gone` whatever its state, until its `logs_until` once it
+  has one: counts that were lost are never answered as none.
+  Another agent's sandbox looks like none.
+- **A read changes nothing.** It never marks a sandbox gone or ends it. A
+  runner from before this call (until it restarts) is `broker_upstream`
+  (502, with the runner's 404) for a sandbox it has, as is one that cannot
+  read a running session's counts (its gateway from before HS-59, or not
+  answering, for a sandbox with capabilities: a session's caps are never
+  answered as none when they were not read). The sandbox goes on as it was.
+- No setting turns it off for an agent. A read the runner answers is a
+  long call (*Long calls*), as a console read is, so an agent cannot stack
+  reads that wait for an end; one answered from the row (a sandbox gone or
+  deleted) is not. It counts in `hostside_requests_total` as
+  `op="network"`, and like every read it is not audited. A read of a
+  sandbox the runner has is a use of it (`last_used`, as every call by
+  name); one of a sandbox gone or deleted is not, nor is a console read of
+  one.
+
 **The runner and the agent stay inside.** Every identifier is validated
 before use. Paths are rebuilt from the broker's own table, never from
 client strings. Every answer of the runner's and frame of the agent's is
@@ -594,14 +669,14 @@ which may name a path of its host's, stays in the broker's log).
 | `broker_not_owner` | 403 | a `source.from` that isn't the caller's persistent sandbox |
 | `broker_not_allowed` | 404 | an unknown endpoint |
 | `broker_no_such_file` | 404 | a file read of a path that doesn't exist in the sandbox |
-| `broker_not_found` | 404 | not the caller's sandbox or command (another agent's looks the same as none); a sandbox whose guest the runner no longer has (the row is then `gone`); a deleted sandbox's console past its `logs_until` (*The console*) |
+| `broker_not_found` | 404 | not the caller's sandbox or command (another agent's looks the same as none); a sandbox whose guest the runner no longer has (the row is then `gone`); a deleted sandbox's console or network counts past its `logs_until` (*The console*, *The network counts*) |
 | `broker_not_running` | 409 | a call that needs the guest, on a sandbox that isn't running; resume first |
 | `broker_grant_refused` | 409 | a create's grant the host refused: `grant` is one of that create's own grants (never a name it did not ask for), `word` the gateway's closed reason (`unknown_capability`, `bad_grant`, `bad_scope`, `scope_too_large`, `bad_limits`, `over_ceiling`) or `unavailable` (the runner has no capability setup: an operator's fix). The message carries a short gloss (*Capabilities*) |
 | `broker_held` | 409 | the agent's resume or delete of a sandbox an operator's stop holds; it clears when the operator releases it (*Control socket*) |
 | `broker_conflict` | 409 | a running session was not booted with capabilities but a grant was added, or a control call races a starting sandbox |
 | `broker_not_a_file` | 409 | a file read of a directory, a device or a symlink (`reason`: `not_a_file`, `symlink`); a symlink is never followed |
 | `broker_workspace_unavailable` | 409 | the guest's workspace is `ro` or `none`: no upload, no detached command |
-| `broker_logs_gone` | 410 | the logs of a command the agent no longer keeps (see *Limits*); its object stays. The console of a sandbox that ended, which the host dropped before its `logs_until` (*The console*) |
+| `broker_logs_gone` | 410 | the logs of a command the agent no longer keeps (see *Limits*); its object stays. The console of a sandbox that ended, which the host dropped before its `logs_until` (*The console*); the network counts of one whose end kept none, or whose counts the host lost (a runner's restart, a proxy or a gateway that never gave them) (*The network counts*) |
 | `broker_too_large` | 413 | a JSON body over 1 MiB, an upload over 32 MiB, one that unpacks past its cap, a file over the agent's 64 MiB |
 | `broker_clone_failed` | 422 | a create's `git clone` failed or ran out of `clone_secs`: git's `exit_code` (128 + the signal's number if a signal ended it, as every command's) and `stderr_tail` (its last 2 KiB of stderr, the caller's own content returned to the caller, never logged); the sandbox is stopped and deleted, its usage ledgered |
 | `broker_upstream` | 502 | the runner failed or did not answer, or the guest closed a connection mid-call: `upstream_status` and `upstream_code` are the runner's (null when it did not answer), save one case in the runner-mapping table below: a grant refused at a resume reads `502`, `boot_failed`, as before HS-9. Nothing is mirrored any more: always 502 |
@@ -626,7 +701,7 @@ How the runner's and the agent's words map:
 | from | code | → `/v1` |
 |---|---|---|
 | runner | `bad_request`, `exists`, `conflict` | `broker_internal` (the broker built a bad call), logged; `conflict` on `open` (the guest is not running) is `broker_not_running` |
-| runner | `not_found` | the row `gone` (with the sweep's notice), then `broker_not_found`. At a console read the row is left as it is: `broker_logs_gone` while its `logs_until` is to come, `broker_not_found` for a sandbox gone or deleted, else `broker_upstream` with the runner's 404 and `not_found` (a runner from before the console call answers every guest so; the sweep finds a guest that is really gone) |
+| runner | `not_found` | the row `gone` (with the sweep's notice), then `broker_not_found`. At a console read the row is left as it is: `broker_logs_gone` while its `logs_until` is to come, `broker_not_found` for a sandbox gone or deleted, else `broker_upstream` with the runner's 404 and `not_found` (a runner from before the console call answers every guest so; the sweep finds a guest that is really gone). At a network read likewise, except that within its `logs_until` the row's own copy answers, and a sandbox still `starting` has no counts yet |
 | runner | `limit` | `broker_quota`, `cap: "capacity"` |
 | runner | `too_long` (a deadline past the host's `max_lifetime_secs` after the session's start: a create's or a resume's, extends included) | `broker_bad_request`, "this host allows at most N min per session (the runner's max_lifetime_secs); ask a shorter --timeout or extend less"; of the runner's message only its number is read, for N |
 | runner | `grant_refused` (with `grant` and `word`), at a create whose grants hold that name | `broker_grant_refused`, with the `grant` and the `word` |
@@ -699,7 +774,8 @@ How the runner's and the agent's words map:
   ends for good, and the runner keeps the deleted guests' consoles in
   `consoles_kept_max_bytes` (256 MiB) altogether, the oldest dropped first
   (*The console*). `hostside-check` refuses a broker that serves them with a
-  runner that keeps none.
+  runner that keeps none. A sandbox's last network counts are served for the
+  same time, from its row (*The network counts*).
 - **At most eight detached commands run at once in a guest** (the agent's
   limit; every command starts as one). A ninth `/v1` detach is
   `broker_quota`, `cap: "detached"`; an attached command at the limit runs
@@ -1000,7 +1076,13 @@ error, or no whole answer; not its refusal of a change it will not make) may
 have reached the proxy all the same, so it **fails closed, as a grants change
 does**: the guest is stopped (a `stopped` notice, reason `sweep`), the call
 is `broker_upstream`, and the row's profile is unchanged, so a proxy never
-runs on with a list its row does not record. (Not covered: a broker that
+runs on with a list its row does not record. The runner fails closed on its
+side too: a swap its proxy does not confirm (no `ok` in time: 5 s from the
+later of its asking and the proxy's last answer, so a slow proxy's answers
+ahead of it each start the 5 s again, and 30 s from its asking at most;
+another answer; the proxy gone) has the proxy killed and the guest with it,
+normally an end as `crash` (docs/runner.md, *The proxy's process*), so the
+sandbox ends even when the broker's stop does not reach it. (Not covered: a broker that
 dies between the runner's answer and its own write of the row; nothing
 compares a running proxy's list with the row afterwards.) Plain HTTP is not served (the guest's
 bridge answers it 405); every allowed connection is a TLS or other stream to
@@ -1202,9 +1284,9 @@ for the metrics (*Metrics*).
 | running in the table, but the runner has it stopped (its deadline, a crash, the grace run out, the runner's restart) | ledger its `last_end.usage`; mark stopped; its running commands lost | `stopped`, reason `timeout` (`deadline`), `crash` (`crash`, `killed`) or `host_restart` (`runner_restart`) |
 | the broker's own row (stopped, or not live at all), but the runner runs its guest: a resume or create whose answer was never recorded | stop it and record its usage; a stopped row keeps it as its last session | none; metric |
 | idle 10 min | stop (a persistent one keeps its workspace) | `stopped` (reason `idle`, with `persistent`) |
-| stopped and not persistent (by any path: idle, timeout, the agent's own stop) | delete it; a non-persistent sandbox has nothing to resume. Its console is kept until its `logs_until` (*The console*) | none |
+| stopped and not persistent (by any path: idle, timeout, the agent's own stop) | delete it; a non-persistent sandbox has nothing to resume. Its console and its network counts are kept until its `logs_until` (*The console*, *The network counts*) | none |
 | off `deny-all` for 15 min (`[sweep].network_open_secs`, or the profile's own `open_secs` in its place) of **wall-clock** time since it last left `deny-all`, whatever the activity | switch to `deny-all` (`PUT …/names`; no readback); if the runner will not, stop it; stored grants are left alone | `warning` `network_warn_secs` (5 min) before, then `done` (action `cut_network`); `stopped` (reason `sweep`) for the stop |
-| persistent and unused past its effective `persistent_unused_secs` (the agent's own, else `[sweep]`'s; 0 — the default — disables idle expiry), or stopped past its kept workspace's expiry; never one an operator holds (*Control socket*) | delete it and its workspace; its console is kept until its `logs_until` | `warning` a day before, then `done` (action `delete`, with `logs_until`) |
+| persistent and unused past its effective `persistent_unused_secs` (the agent's own, else `[sweep]`'s; 0 — the default — disables idle expiry), or stopped past its kept workspace's expiry; never one an operator holds (*Control socket*) | delete it and its workspace; its console and its network counts are kept until its `logs_until` | `warning` a day before, then `done` (action `delete`, with `logs_until`) |
 | a runner under disk pressure (its `disk_reclaim_below_bytes` / `disks_reclaim_above_bytes`) | delete its stopped, evictable persistent sandboxes, least-recently-used first, until the target (`disk_reclaim_target_bytes` / `disks_reclaim_target_bytes`, defaulting to the trigger) is reached, or the pass's `disk_reclaim_max_per_sweep` is hit; never one used more recently than `disk_reclaim_min_age_secs`, or of an agent with `evictable = false`, or held by an operator (*Control socket*); the runner's health is read again after each delete, so the space really freed is what stops it | `done` (action `delete`, reason `disk_pressure`) |
 | persistent, any age | none | `reminder`, at least daily |
 
@@ -1214,7 +1296,8 @@ it.
 **"Used"**, for the idle expiry and the reclaim's order, is `last_used`, and
 every call its agent makes on a sandbox by name moves it: a status read and
 a call that is then refused included, not only a create, a resume, a
-command or an upload. An agent that reads its stopped workspaces' status
+command or an upload. (Not a console read or a network read of a sandbox
+gone or deleted: those read what it left.) An agent that reads its stopped workspaces' status
 often enough therefore keeps them from ever being "unused" or the least
 recently used; `evictable` and the reclaim's order are no defence against
 an agent that wants its workspaces kept.
@@ -1338,8 +1421,8 @@ notice is its own business.
     left out of every other `stopped` notice.
 - Async command completion is a `done` with `action: cmd_finished`, `cmd`
   and `exit_code` (null for a command that was lost or never spawned).
-- `logs_until` (RFC 3339, UTC, as `at`): until when the sandbox's console is
-  served (*The console*). On the `stopped` notice of a non-persistent
+- `logs_until` (RFC 3339, UTC, as `at`): until when the sandbox's console
+  and its network counts are served (*The console*, *The network counts*). On the `stopped` notice of a non-persistent
   sandbox and on a `done` with `action: delete`; never on a persistent
   sandbox's `stopped`, whose console lives as long as it does. It is set
   once, by the first of the notice and the delete, so the two agree.
@@ -1373,9 +1456,15 @@ notice is its own business.
   workspace: its size, its expiry, the create's `snapshot_expiry_ms`), and
   when the running session started and times out (for extend's lifetime
   cap), active `grants` (JSON names), `cap_enabled` and sticky `revoked` and `held` (an operator's stop holds it),
-  and `logs_until` (unix s, set once when it ends for good: until when its
-  console is served, *The console*). A deleted sandbox's row stays
-  (`deleted`); only its console is served from it.
+  `logs_until` (unix s, set once when it ends for good: until when its
+  console is served, *The console*), and `network` (its last session's
+  names and caps counts as JSON, as the audit bounds them, written at every
+  session's end; served once it is gone or deleted, until `logs_until`, and
+  emptied by the sweep after; a `gone` row without a `logs_until` keeps it
+  `[logs] retention_secs` after its `last_used`, as the row keeps no time of
+  its going gone, *The network counts*). A deleted sandbox's row
+  stays (`deleted`); only its console and its network counts are served
+  from it.
   Columns added since the first version are added to an existing
   database when the broker opens it.
 - `commands`: the broker's record of every command (`c-<n>`) of a sandbox,
@@ -1429,12 +1518,17 @@ It is never logged (a row that could not be stored is logged by its kind),
 never served over `/v1` (no endpoint reads it; `contract/broker/` is as it
 was), and pruned by the sweep, and at each start, after
 `[audit] retention_days` (default 30; `0` is refused at load, `--check-config`
-first).
+first). Since 2026-12-09
+([ADR-0010](docs/decisions/0010-a-sandboxs-own-console-and-network-counts.md),
+which amends ADR-0009), a sandbox's console and its session's names and caps
+counts are served to that sandbox's own agent (*The console*, *The network
+counts*): read from the runner and the sandbox's row, not from the audit,
+which no endpoint reads still.
 
 A row per request that asks something of a sandbox, written once the call
 has done it (a command's, once the broker's own checks have passed and the
 agent is open, as the exec is sent); reads (a sandbox's GET, the lists, a command's status, its
-logs, a console), kills and notices are not kept:
+logs, a console, network counts), kills and notices are not kept:
 
 | `kind` | `details` |
 |---|---|
@@ -1448,7 +1542,7 @@ logs, a console), kills and notices are not kept:
 | `release` | `by: "control"`: the operator cleared a hold (written only if it was held) |
 | `resume` | `was`, `profile` (the one it booted under), `disk_mb` (a growth, if any) |
 | `delete` | `was` |
-| `session` | one per session whose end is ledgered (any end: a stop, a delete, the sweep's, a deadline or a crash it saw): `session`, `end` (the word of `hostside_guest_ends_total`), `runner_reason`, `usage` (as the stop's answer has it), `names`: the hostnames its proxy granted and refused, and `caps`: per-grant `{"granted": n, "refused": {"<word>": n}}` counters from the runner, each bounded to 256 names plus `"(others)"` (docs/runner.md, *The library*), and to 20 KiB (`names`) and 8 KiB (`caps`) of JSON: a list over that keeps the entries something was granted under first, then the refused-only ones while they fit, and adds the counts of the rest to `"(others)"`, so a guest that makes its proxy refuse many long names shortens that list and nothing else of the row |
+| `session` | one per session whose end is ledgered (any end: a stop, a delete, the sweep's, a deadline or a crash it saw): `session`, `end` (the word of `hostside_guest_ends_total`), `runner_reason`, `usage` (as the stop's answer has it), `names`: the hostnames its proxy granted and refused, and `caps`: per-grant `{"granted": n, "refused": {"<word>": n}}` counters from the runner, each bounded to 256 names plus `"(others)"` (docs/runner.md, *The library*), and to 20 KiB (`names`) and 8 KiB (`caps`) of JSON: a list over that keeps the entries something was granted under first, then the refused-only ones while they fit, and adds the counts of the rest to `"(others)"`, so a guest that makes its proxy refuse many long names shortens that list and nothing else of the row. A session whose counts the host lost (*The network counts*), or whose end came with no usage, has `counts_lost: true` in place of `names` and `caps`, never a session that asked for nothing |
 | `grants` | a change of active grant names: `from`, `to`; a control revoke has `by: "control"` |
 | `stream` | the target `unix` path or `port`; never its bytes |
 
@@ -1811,8 +1905,10 @@ loopback that is its only way out.
 
 - A network request log. The proxy logs counts and refusal words alone,
   never a name a guest asked for; since 2026-11-29 (ADR-0009) it counts the
-  names per session for the private audit (*The audit*), never their
-  addresses, times or bytes.
+  names per session for the private audit (*The audit*), and since
+  2026-12-09 (ADR-0010) the same counts go to the sandbox's own agent on
+  request (*The network counts*): never their addresses, times or bytes,
+  and no request one by one.
 - Approvals for widening a profile.
 - Conformance test notices.
 - Any model in the broker.

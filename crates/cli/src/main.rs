@@ -448,6 +448,7 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
             Ok(0)
         }
         Cmd::Show { name } => show!(Method::GET, sb(&name, ""), None, show::sandbox),
+        Cmd::Network { name } => show!(Method::GET, sb(&name, "/network"), None, show::network),
         Cmd::New(n) => {
             let body = create_body(&n);
             let (v, bytes) = c.json(Method::POST, "/v1/sandboxes", Some(&body)).await?;

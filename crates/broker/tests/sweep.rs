@@ -63,6 +63,7 @@ fn stray_guest(f: &mut Fake, id: &str, state: &str) {
         principal: None,
         grants: None,
         next_caps: Value::Null,
+        next_counts_lost: false,
         console: vec![],
         console_cut: false,
     };
@@ -221,6 +222,7 @@ impl Vm {
             principal: self.principal.clone(),
             grants: self.grants.clone(),
             next_caps: self.next_caps.clone(),
+            next_counts_lost: self.next_counts_lost,
             console: self.console.clone(),
             console_cut: self.console_cut,
         }

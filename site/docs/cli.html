@@ -242,6 +242,31 @@ for them was full) is <code>broker_logs_gone</code>. Exit 0, or 1 for a refusal 
 stream that broke (SPEC.md, <em>The console</em>).</p>
 <pre tabindex="0"><code class="language-sh">hostside console sw-dev-1 --tail 4K
 </code></pre>
+<p><strong><code>network BOX</code></strong>: what the sandbox's session asked of the network, as the
+host counted it: each name its proxy granted or refused (with the refusal's
+word, such as <code>not_allowed</code>), the names past the first 256 together as
+<code>(others)</code>, and each capability's calls, granted or refused. While the
+sandbox runs, the running session's, read now; once it has stopped, its
+last session's; and, like the console, for a while after it ends and is
+deleted (until its <code>logs_until</code>). A first line says which, then the names
+as columns, then the capabilities if any were called; <code>--json</code> prints the
+broker's <code>{"live", "names", "caps"}</code>. A sandbox past its time is
+<code>broker_not_found</code>; one whose end kept no counts (a guest the host lost, or
+counts the host lost: a runner's restart, a proxy or a gateway that never
+gave them, an end taken up after the first had taken them) is
+<code>broker_logs_gone</code>. Exit 0, or 1 for a refusal (SPEC.md, <em>The network
+counts</em>).</p>
+<pre tabindex="0"><code>$ hostside network sw-dev-1
+the running session, counted now
+
+NAME                GRANTED  REFUSED
+(others)            0        not_allowed 12
+pastebin.com        0        not_allowed 3
+registry.npmjs.org  41       -
+
+CAPABILITY  GRANTED  REFUSED
+github.pr   2        too_large 1
+</code></pre>
 <p><strong><code>cp SRC DST</code></strong>: one side is <code>BOX:PATH</code>.</p>
 <ul>
 <li>In: a file, or a directory with everything under it: files, directories

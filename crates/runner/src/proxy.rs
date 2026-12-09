@@ -4,20 +4,20 @@
 //! the proxy (H-8): it starts the binary and speaks these few lines. What
 //! the proxy writes to its stderr is drained and counted, never kept.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::CString;
 use std::io;
 use std::os::unix::io::RawFd;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{oneshot, watch};
 
 use crate::linux::{JailerDrop, Pidfd, ProxyDrop};
 use crate::meta::NameCounts;
@@ -35,12 +35,26 @@ pub const READY_TIMEOUT: Duration = Duration::from_secs(10);
 pub const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the proxy has to exit after its shutdown.
 pub const EXIT_TIMEOUT: Duration = Duration::from_secs(5);
-/// The proxy's answers waiting to be read, at most. The runner asks one thing at a time and
-/// drops a late answer before it asks the next, so a proxy that is the runner's own never has
-/// more than one waiting: one that writes lines nobody asked for past this is a compromised
-/// proxy (it parses a hostile guest's bytes), and it is killed, its guest with it. Without the
-/// bound its lines would grow the runner's memory until the unit's `MemoryMax` ended every guest.
+/// The proxy's answers that nobody asked for, at most. Each answer goes to the question it
+/// answers (the proxy answers in order, one line each) and is never queued; a proxy that is the
+/// runner's own writes none past them, so one that writes more than this is a compromised proxy
+/// (it parses a hostile guest's bytes), and it is killed, its guest with it. (`cap.rs` bounds
+/// its front's queue of answers by the same number.)
 pub const QUEUE_MAX: usize = 4;
+/// How long a proxy may owe an answer and give none before it is taken for one that does not
+/// answer: a question that gave up (its time ran out, or its caller went) still unanswered, and
+/// nothing answered for this long, since that question was asked or since the last answer to
+/// any question, whichever came later. The next question is then not asked, and the proxy is
+/// killed (through its pidfd), its guest with it. A proxy that answers, however slowly, is never
+/// killed so: each answer starts the time again. It is also the most a policy swap waits for
+/// its `ok` from its asking, however the questions ahead of it are answered
+/// ([`ProxyProcess::set_policy`]).
+pub const SILENCE_MAX: Duration = Duration::from_secs(30);
+/// Questions that gave up and still have no answer, at most, before a network read's question
+/// is refused (not asked; the proxy left as it is): each keeps its place until its answer
+/// comes, so a proxy that answers slower than it is read would otherwise have the runner keep
+/// a place for every read. A policy swap and a shutdown are always asked.
+pub const UNANSWERED_MAX: usize = 64;
 /// Lines of the proxy's that are none of its answers (or over [`LINE_MAX`]), at most, before
 /// the proxy is killed: they are never queued, but each is a line of the runner's log.
 pub const UNKNOWN_MAX: u32 = 8;
@@ -152,7 +166,128 @@ enum Msg {
     Ready,
     Ok,
     Counters(Counters),
-    Gone,
+}
+
+/// The questions asked of the proxy whose answers have not come, oldest first. The proxy
+/// answers each line it is sent with one line, in order, so its next answer is the oldest
+/// question's. A question that gave up (its time ran out) keeps its place, and its answer is
+/// dropped when it comes: never taken for a later question's. An [`Answer`] is waited for
+/// holding nothing, so a read's (`ask_counters`) slow answer holds up no other caller of the
+/// proxy (HS-59: a network read holds up a policy's swap or an end no longer than its line's
+/// write); `set_policy` waits for its own with the client held, and `shutdown` with it taken
+/// out of the guest for good.
+#[derive(Default)]
+struct Asked {
+    waiting: VecDeque<Place>,
+    /// The proxy's stdout has ended: no answer is to come.
+    ended: bool,
+    /// Answers that came with no question waiting.
+    unasked: usize,
+    /// The last counters any answer gave: `None` while none has.
+    last: Option<Counters>,
+    /// When the last answer was handed to its question (given up or not).
+    last_answer: Option<Instant>,
+}
+
+/// One question's place among the answers to come.
+struct Place {
+    tx: oneshot::Sender<Msg>,
+    /// When it was asked.
+    at: Instant,
+}
+
+/// What a new question finds of the ones before it ([`SILENCE_MAX`], [`UNANSWERED_MAX`]).
+#[derive(Debug, PartialEq, Eq)]
+enum Turn {
+    Ask,
+    /// Too many have given up unanswered: a read is not asked.
+    Crowded,
+    /// The proxy has owed an answer for [`SILENCE_MAX`] (or the bound given) and given none.
+    Silent,
+}
+
+impl Asked {
+    fn turn(&self, now: Instant, silence: Duration) -> Turn {
+        let mut gave_up = self.waiting.iter().filter(|p| p.tx.is_closed());
+        let Some(oldest) = gave_up.next() else {
+            return Turn::Ask;
+        };
+        let owed_since = self.last_answer.map_or(oldest.at, |t| t.max(oldest.at));
+        if now.saturating_duration_since(owed_since) >= silence {
+            return Turn::Silent;
+        }
+        if 1 + gave_up.count() >= UNANSWERED_MAX {
+            return Turn::Crowded;
+        }
+        Turn::Ask
+    }
+}
+
+/// The answer to one question, waited for with no hold on the proxy.
+pub struct Answer {
+    rx: oneshot::Receiver<Msg>,
+    what: &'static str,
+    exited: watch::Receiver<Option<Option<ExitStatus>>>,
+    /// When its question took its place.
+    at: Instant,
+}
+
+impl Answer {
+    async fn wait(self, limit: Duration) -> Result<Msg, ProxyError> {
+        let Answer { mut rx, what, exited, .. } = self;
+        match tokio::time::timeout(limit, &mut rx).await {
+            Err(_) => Self::at_its_time(&mut rx, what, &exited),
+            Ok(Err(_)) => Err(ProxyError::Gone(status_of(&exited))),
+            Ok(Ok(m)) => Ok(m),
+        }
+    }
+
+    /// Its time is out: an answer that came as the timer fired is taken all the same (the
+    /// timer and the answer race), and only none is `TimedOut`.
+    fn at_its_time(rx: &mut oneshot::Receiver<Msg>, what: &'static str, exited: &watch::Receiver<Option<Option<ExitStatus>>>) -> Result<Msg, ProxyError> {
+        match rx.try_recv() {
+            Ok(m) => Ok(m),
+            Err(oneshot::error::TryRecvError::Closed) => Err(ProxyError::Gone(status_of(exited))),
+            Err(oneshot::error::TryRecvError::Empty) => Err(ProxyError::TimedOut(what)),
+        }
+    }
+
+    /// The answer waited for in its turn, behind the answers owed before it: [`REPLY_TIMEOUT`]
+    /// from the later of its asking and the last answer handed to any question (so each answer
+    /// ahead of it starts the time again, and a proxy that answers slowly is waited for), and
+    /// never past `bound` from its asking.
+    async fn wait_in_turn(self, asked: &Mutex<Asked>, bound: Duration) -> Result<Msg, ProxyError> {
+        let Answer { mut rx, what, exited, at } = self;
+        let last = at + bound;
+        loop {
+            let since = asked.lock().unwrap_or_else(|e| e.into_inner()).last_answer.map_or(at, |t| t.max(at));
+            let until = (since + REPLY_TIMEOUT).min(last);
+            if Instant::now() >= until {
+                return Self::at_its_time(&mut rx, what, &exited);
+            }
+            match tokio::time::timeout_at(until.into(), &mut rx).await {
+                // Its time ran out unless an answer ahead of it came meanwhile: asked again.
+                Err(_) => continue,
+                Ok(Err(_)) => return Err(ProxyError::Gone(status_of(&exited))),
+                Ok(Ok(m)) => return Ok(m),
+            }
+        }
+    }
+
+    /// The counters a `counters` question was answered with, [`REPLY_TIMEOUT`] at most.
+    pub async fn counters(self) -> Result<Counters, ProxyError> {
+        match self.wait(REPLY_TIMEOUT).await? {
+            Msg::Counters(c) => Ok(c),
+            _ => Err(ProxyError::Bad("another answer than the counters")),
+        }
+    }
+}
+
+fn status_of(exited: &watch::Receiver<Option<Option<ExitStatus>>>) -> Option<ExitStatus> {
+    match &*exited.borrow() {
+        None => None,
+        Some(s) => *s,
+    }
 }
 
 /// What may be logged of a proxy's stderr: how much came in.
@@ -182,11 +317,15 @@ pub struct ProxyProcess {
     /// runner sends the proxy goes through it, never through the pid.
     pidfd: Arc<Pidfd>,
     stdin: Option<ChildStdin>,
-    rx: mpsc::Receiver<Msg>,
-    last: Counters,
+    asked: Arc<Mutex<Asked>>,
     /// None while it runs; `Some(status)` once it has ended (`None` inside when the status is unknown).
     exited: watch::Receiver<Option<Option<ExitStatus>>>,
     pub stderr: Arc<StderrCounts>,
+    /// [`SILENCE_MAX`], unless a test gave a shorter bound.
+    silence: Duration,
+    /// How long a policy swap waits for its `ok` at most, from its asking ([`SILENCE_MAX`],
+    /// unless a test gave a shorter bound).
+    swap_bound: Duration,
 }
 
 impl ProxyProcess {
@@ -235,11 +374,11 @@ impl ProxyProcess {
                 return Err(ProxyError::Io(e));
             }
         };
-        let (tx, rx) = mpsc::channel(QUEUE_MAX);
+        let asked = Arc::new(Mutex::new(Asked::default()));
         let stderr_counts = Arc::new(StderrCounts::default());
         tokio::spawn(drain_stderr(stderr, stderr_counts.clone()));
-        tokio::spawn(read_stdout(stdout, tx, pidfd.clone()));
-        let mut p = ProxyProcess { pid, pidfd, stdin: Some(stdin), rx, last: Counters::default(), exited, stderr: stderr_counts };
+        tokio::spawn(read_stdout(stdout, asked.clone(), pidfd.clone()));
+        let mut p = ProxyProcess { pid, pidfd, stdin: Some(stdin), asked, exited, stderr: stderr_counts, silence: SILENCE_MAX, swap_bound: SILENCE_MAX };
         if let Err(e) = p.first_policy(policy).await {
             end_unstarted(pid, &p.pidfd, &mut p.exited).await;
             return Err(e);
@@ -249,8 +388,8 @@ impl ProxyProcess {
 
     /// The start's policy, and `ready` awaited.
     async fn first_policy(&mut self, policy: &Policy) -> Result<(), ProxyError> {
-        self.send_op(&PolicyLine { op: "policy", names: &policy.names, ports: &PORTS, any_name: policy.any_name }).await?;
-        match self.expect("ready", READY_TIMEOUT).await? {
+        let answer = self.ask(&PolicyLine { op: "policy", names: &policy.names, ports: &PORTS, any_name: policy.any_name }, "ready", false).await?;
+        match answer.wait(READY_TIMEOUT).await? {
             Msg::Ready => Ok(()),
             _ => Err(ProxyError::Bad("another answer than ready")),
         }
@@ -281,82 +420,108 @@ impl ProxyProcess {
         }
     }
 
-    async fn send_op<T: Serialize>(&mut self, body: &T) -> Result<(), ProxyError> {
-        // An answer still waiting is a late one (its question timed out): never the next one's.
-        while let Ok(m) = self.rx.try_recv() {
-            if !matches!(m, Msg::Gone) {
-                tracing::debug!(pid = self.pid, "a late answer of the proxy's dropped");
-            }
-        }
+    /// A question: its place among the answers to come taken first (so its answer can never
+    /// come before it), then its line written. The answer is waited for apart, holding nothing.
+    /// A read's question (`read`) is refused when [`UNANSWERED_MAX`] have given up unanswered;
+    /// any question finds a proxy silent for [`SILENCE_MAX`] killed.
+    async fn ask<T: Serialize>(&mut self, body: &T, what: &'static str, read: bool) -> Result<Answer, ProxyError> {
         let mut line = serde_json::to_vec(body).map_err(|_| ProxyError::Bad("a line that does not encode"))?;
         line.push(b'\n');
-        self.send_line(line).await
-    }
-
-    async fn expect(&mut self, what: &'static str, limit: Duration) -> Result<Msg, ProxyError> {
-        let msg = match tokio::time::timeout(limit, self.rx.recv()).await {
-            Err(_) => return Err(ProxyError::TimedOut(what)),
-            Ok(None) => Msg::Gone,
-            Ok(Some(m)) => m,
-        };
-        match msg {
-            Msg::Gone => Err(ProxyError::Gone(self.exit_status())),
-            m => Ok(m),
+        if self.stdin.is_none() {
+            return Err(ProxyError::Gone(None));
         }
+        let (tx, rx) = oneshot::channel();
+        let now = Instant::now();
+        {
+            let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
+            // An exited proxy is gone, whether or not its stdout's end has been read yet.
+            if asked.ended || self.exited.borrow().is_some() {
+                return Err(ProxyError::Gone(self.exit_status()));
+            }
+            match asked.turn(now, self.silence) {
+                Turn::Ask => {}
+                Turn::Crowded if !read => {}
+                Turn::Crowded => return Err(ProxyError::TimedOut("its earlier questions")),
+                Turn::Silent => {
+                    // As at its stdout's end: every question waiting is answered at once, and
+                    // none is asked again.
+                    asked.ended = true;
+                    asked.waiting.clear();
+                    drop(asked);
+                    tracing::error!(silence_secs = self.silence.as_secs(), "the proxy has answered nothing for its bound with an answer owed: killed, and its guest with it");
+                    let _ = self.pidfd.kill();
+                    return Err(ProxyError::TimedOut("its earlier questions"));
+                }
+            }
+            asked.waiting.push_back(Place { tx, at: now });
+        }
+        // A line not written whole takes stdin with it (`send_line`): nothing is asked of this
+        // proxy again, so the place it leaves can be taken by no other question's answer.
+        self.send_line(line).await?;
+        Ok(Answer { rx, what, exited: self.exited.clone(), at: now })
     }
 
-    /// Swaps the policy; `ok` is awaited.
+    /// Swaps the policy; `ok` is awaited in its turn ([`Answer::wait_in_turn`]): 5 s from the
+    /// later of its asking and the last answer the proxy gave, so a slow proxy's answers to the
+    /// questions ahead of it each start the time again, and [`SILENCE_MAX`] from its asking at
+    /// most. A swap whose outcome is unknown (its line not written whole, no `ok` in that
+    /// time, another answer, the proxy gone) fails closed: the proxy is killed through its
+    /// pidfd, and its guest with it ([`end_the_guest_with_its_proxy`]), rather than let the
+    /// guest run on names it may no longer hold. The error is the swap's own.
     pub async fn set_policy(&mut self, policy: &Policy) -> Result<(), ProxyError> {
-        self.send_op(&PolicyLine { op: "policy", names: &policy.names, ports: &PORTS, any_name: policy.any_name }).await?;
-        match self.expect("ok", REPLY_TIMEOUT).await? {
-            Msg::Ok => Ok(()),
-            _ => Err(ProxyError::Bad("another answer than ok")),
+        let swapped = match self.ask(&PolicyLine { op: "policy", names: &policy.names, ports: &PORTS, any_name: policy.any_name }, "ok", false).await {
+            Ok(answer) => match answer.wait_in_turn(&self.asked, self.swap_bound).await {
+                Ok(Msg::Ok) => Ok(()),
+                Ok(_) => Err(ProxyError::Bad("another answer than ok")),
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        };
+        if let Err(e) = &swapped {
+            // As at its stdout's end: every question waiting is answered at once, and none is
+            // asked again.
+            {
+                let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
+                asked.ended = true;
+                asked.waiting.clear();
+            }
+            tracing::error!(error = %e, pid = self.pid, "a policy swap the proxy did not confirm: the proxy is killed, and its guest with it");
+            let _ = self.pidfd.kill();
         }
+        swapped
+    }
+
+    /// Asks for the counters: their answer, to be waited for with no hold on the proxy.
+    pub async fn ask_counters(&mut self) -> Result<Answer, ProxyError> {
+        self.ask(&Op { op: "counters" }, "counters", true).await
     }
 
     /// The counters now.
     pub async fn counters(&mut self) -> Result<Counters, ProxyError> {
-        self.send_op(&Op { op: "counters" }).await?;
-        match self.expect("counters", REPLY_TIMEOUT).await? {
-            Msg::Counters(c) => {
-                self.last = c.clone();
-                Ok(c)
-            }
-            _ => Err(ProxyError::Bad("another answer than the counters")),
-        }
+        self.ask_counters().await?.counters().await
     }
 
-    /// The last counters the proxy gave.
-    pub fn last_counters(&self) -> Counters {
-        self.last.clone()
+    /// The last counters the proxy gave, to any question: `None` if it never gave any.
+    pub fn last_counters(&self) -> Option<Counters> {
+        self.asked.lock().unwrap_or_else(|e| e.into_inner()).last.clone()
     }
 
     /// `shutdown`: the last counters, then the exit. After this the proxy is gone, whatever it did.
-    pub async fn shutdown(self) -> Counters {
+    pub async fn shutdown(self) -> Option<Counters> {
         self.shutdown_checked().await.0
     }
 
     /// `shutdown`: returns `(last_counters, exited)`. `exited == false` means the proxy survived `SIGKILL`.
-    pub async fn shutdown_checked(mut self) -> (Counters, bool) {
-        let last = match self.send_op(&Op { op: "shutdown" }).await {
-            Err(e) => {
-                tracing::warn!(error = %e, pid = self.pid, "the proxy's shutdown was not written");
-                None
-            }
-            Ok(()) => match self.expect("counters", REPLY_TIMEOUT).await {
-                Ok(Msg::Counters(c)) => Some(c),
-                Ok(_) => {
-                    tracing::warn!(pid = self.pid, "the proxy answered shutdown with something else");
-                    None
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, pid = self.pid, "the proxy gave no last counters");
-                    None
-                }
+    /// The counters are its answer to the shutdown, or, from a proxy that gives none, the last it
+    /// gave (real counts, which may miss its last moments); `None` from one that never gave any.
+    pub async fn shutdown_checked(mut self) -> (Option<Counters>, bool) {
+        match self.ask(&Op { op: "shutdown" }, "counters", false).await {
+            Err(e) => tracing::warn!(error = %e, pid = self.pid, "the proxy's shutdown was not written"),
+            Ok(answer) => match answer.wait(REPLY_TIMEOUT).await {
+                Ok(Msg::Counters(_)) => {} // kept as the last counters as it came
+                Ok(_) => tracing::warn!(pid = self.pid, "the proxy answered shutdown with something else"),
+                Err(e) => tracing::warn!(error = %e, pid = self.pid, "the proxy gave no last counters"),
             },
-        };
-        if let Some(c) = &last {
-            self.last = c.clone();
         }
         self.stdin = None; // stdin's end is a shutdown too
         let first: Option<Option<ExitStatus>> = match tokio::time::timeout(EXIT_TIMEOUT, self.exited.wait_for(|s| s.is_some())).await {
@@ -382,14 +547,21 @@ impl ProxyProcess {
             stderr_bytes = self.stderr.bytes.load(Ordering::Relaxed),
             "the proxy exited"
         );
-        (self.last.clone(), exited)
+        (self.last_counters(), exited)
     }
 
     pub fn exit_status(&self) -> Option<ExitStatus> {
-        match &*self.exited.borrow() {
-            None => None,
-            Some(s) => *s,
-        }
+        status_of(&self.exited)
+    }
+
+    /// The tests' way to a shorter bound than [`SILENCE_MAX`].
+    pub fn silence_after(&mut self, bound: Duration) {
+        self.silence = bound;
+    }
+
+    /// The tests' way to a shorter bound than [`SILENCE_MAX`] on a policy swap's wait.
+    pub fn swap_within(&mut self, bound: Duration) {
+        self.swap_bound = bound;
     }
 
     /// A line written as it is (the tests' way to a proxy's "a line that does not parse").
@@ -425,8 +597,8 @@ impl Drop for ProxyProcess {
 
 /// The most one line of the proxy's may hold. Its counters carry up to 257 names (256 and
 /// `"(others)"`) of up to 253 bytes, each with every word at its largest: about 203 KiB (a
-/// test below builds it). Four queued at most ([`QUEUE_MAX`]), so a proxy holds about 1 MiB of
-/// the runner's at worst.
+/// test below builds it). An answer is held only by the question it answers (and the last
+/// counters), so a proxy holds a line's worth of the runner's for each question waiting.
 const LINE_MAX: usize = 256 * 1024;
 
 /// Reads one line of at most `LINE_MAX` bytes: `Ok(None)` at the end, `Ok(Some(None))` for a
@@ -458,10 +630,12 @@ pub(crate) async fn read_line_bounded<R: tokio::io::AsyncBufRead + Unpin>(reader
     }
 }
 
-/// The proxy's stdout, read into a queue of [`QUEUE_MAX`]. A line that finds the queue full, or
-/// the [`UNKNOWN_MAX`]th line that is none of the proxy's answers, kills the proxy (through its
-/// pidfd) and stops the reading; its guest ends with it ([`end_the_guest_with_its_proxy`]).
-async fn read_stdout(stdout: ChildStdout, tx: mpsc::Sender<Msg>, pidfd: Arc<Pidfd>) {
+/// The proxy's stdout, each answer handed to the oldest question waiting ([`Asked`]). The answer
+/// past [`QUEUE_MAX`] that came with no question waiting, or the [`UNKNOWN_MAX`]th line that is
+/// none of the proxy's answers, kills the proxy (through its pidfd) and stops the reading; its
+/// guest ends with it ([`end_the_guest_with_its_proxy`]). At its end, stdout's or a kill's,
+/// every question still waiting is answered `Gone` at once.
+async fn read_stdout(stdout: ChildStdout, asked: Arc<Mutex<Asked>>, pidfd: Arc<Pidfd>) {
     let mut reader = BufReader::new(stdout);
     let mut unknown = 0u32;
     let flooded = |why: &'static str| {
@@ -476,7 +650,7 @@ async fn read_stdout(stdout: ChildStdout, tx: mpsc::Sender<Msg>, pidfd: Arc<Pidf
                 unknown += 1;
                 if unknown >= UNKNOWN_MAX {
                     flooded("lines it does not speak");
-                    return;
+                    break;
                 }
                 continue;
             }
@@ -489,6 +663,7 @@ async fn read_stdout(stdout: ChildStdout, tx: mpsc::Sender<Msg>, pidfd: Arc<Pidf
             Ok(Inbound::Ok { ok: true }) => Some(Msg::Ok),
             Ok(Inbound::Counters { mut counters }) => {
                 counters.keep_names_alone();
+                asked.lock().unwrap_or_else(|e| e.into_inner()).last = Some(counters.clone());
                 Some(Msg::Counters(counters))
             }
             Ok(_) | Err(_) => {
@@ -497,24 +672,35 @@ async fn read_stdout(stdout: ChildStdout, tx: mpsc::Sender<Msg>, pidfd: Arc<Pidf
                 unknown += 1;
                 if unknown >= UNKNOWN_MAX {
                     flooded("lines it does not speak");
-                    return;
+                    break;
                 }
                 None
             }
         };
         if let Some(m) = msg {
-            match tx.try_send(m) {
-                Ok(()) => {}
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    flooded("answers past the queue's bound");
-                    return;
+            let mut a = asked.lock().unwrap_or_else(|e| e.into_inner());
+            match a.waiting.pop_front() {
+                // A question that gave up has dropped its end: its late answer goes with it.
+                Some(place) => {
+                    a.last_answer = Some(Instant::now());
+                    let _ = place.tx.send(m);
                 }
-                Err(mpsc::error::TrySendError::Closed(_)) => return,
+                None => {
+                    a.unasked += 1;
+                    if a.unasked > QUEUE_MAX {
+                        drop(a);
+                        flooded("answers nobody asked for");
+                        break;
+                    }
+                }
             }
         }
     }
-    // The end of stdout: whatever is queued is still read, then the channel's end says `Gone`.
-    let _ = tx.try_send(Msg::Gone);
+    // The end of stdout, or of its reading (a kill above): no answer is to come, to a question
+    // waiting or to one asked later.
+    let mut a = asked.lock().unwrap_or_else(|e| e.into_inner());
+    a.ended = true;
+    a.waiting.clear();
 }
 
 /// A guest does not outlive its proxy: when the proxy ends while the guest runs (killed for a
@@ -586,6 +772,49 @@ pub fn describe(status: Option<ExitStatus>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A place at `at`; given up (its receiver dropped) unless `live`.
+    fn place(at: Instant, live: bool) -> (Place, Option<oneshot::Receiver<Msg>>) {
+        let (tx, rx) = oneshot::channel();
+        (Place { tx, at }, live.then_some(rx))
+    }
+
+    #[test]
+    fn a_proxy_is_silent_only_when_it_has_answered_nothing_for_the_bound_with_an_answer_owed() {
+        let t0 = Instant::now();
+        let s = Duration::from_secs(30);
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        let mut a = Asked::default();
+        assert_eq!(a.turn(at(100), s), Turn::Ask, "nothing owed");
+        // A question still waiting is not one that gave up, however old.
+        let (p, _rx) = place(t0, true);
+        a.waiting.push_back(p);
+        assert_eq!(a.turn(at(100), s), Turn::Ask);
+        // One that gave up, asked at 10: owed from then.
+        let (p, _) = place(at(10), false);
+        a.waiting.push_back(p);
+        assert_eq!(a.turn(at(39), s), Turn::Ask);
+        assert_eq!(a.turn(at(40), s), Turn::Silent);
+        // An answer at 30 (to an older question) starts the time again: a slow proxy.
+        a.last_answer = Some(at(30));
+        assert_eq!(a.turn(at(59), s), Turn::Ask);
+        assert_eq!(a.turn(at(60), s), Turn::Silent, "and then nothing for 30 s");
+        // An answer before the question was asked counts from the question.
+        a.last_answer = Some(at(5));
+        assert_eq!((a.turn(at(39), s), a.turn(at(40), s)), (Turn::Ask, Turn::Silent));
+    }
+
+    #[test]
+    fn too_many_given_up_crowd_out_a_read_but_never_make_a_proxy_silent() {
+        let t0 = Instant::now();
+        let mut a = Asked { last_answer: Some(t0), ..Default::default() };
+        for _ in 0..UNANSWERED_MAX - 1 {
+            a.waiting.push_back(place(t0, false).0);
+        }
+        assert_eq!(a.turn(t0, SILENCE_MAX), Turn::Ask);
+        a.waiting.push_back(place(t0, false).0);
+        assert_eq!(a.turn(t0, SILENCE_MAX), Turn::Crowded);
+    }
 
     #[tokio::test]
     async fn lines_are_bounded() {

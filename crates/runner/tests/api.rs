@@ -702,6 +702,11 @@ async fn a_start_finds_what_the_last_runner_left() {
     assert!((3900..=5000).contains(&d), "duration {d}");
     assert!(r.meta().last_end.unwrap().usage.egress_bytes == 0);
     assert!(r.meta().last_end.unwrap().usage.names.is_empty(), "no last counters: no names");
+    assert!(r.meta().last_end.unwrap().usage.counts_lost, "its names and caps were lost, not none (HS-59)");
+    let n = serde_json::to_value(rt.network("running-1").await.unwrap()).unwrap();
+    assert_eq!(n, serde_json::json!({"live": false, "names": {}, "caps": {}, "counts_lost": true}), "the read says they were lost");
+    let n = serde_json::to_value(rt.network("stopped-1").await.unwrap()).unwrap();
+    assert_eq!(n, serde_json::json!({"live": false, "names": {}, "caps": {}}), "a guest with no end has none, and lost none");
     let s = rt.get("stopped-1").unwrap();
     assert!(s.meta().last_end.is_none(), "a stopped guest is left as it was");
     assert!(rt.get("starting-1").is_err(), "a create that never finished goes");
@@ -739,8 +744,13 @@ async fn the_proxy_process_speaks_the_control_protocol() {
     let example = hostside_runner::meta::NameCounts { granted: 1, refused: [("policy_changed".to_string(), 1)].into_iter().collect() };
     assert_eq!(c.names, [("example.com".to_string(), example.clone())].into_iter().collect());
     assert_eq!(std::fs::read_to_string(&cgroup).unwrap_or_default(), "0\n", "the proxy joined its cgroup before exec");
-    p.set_policy(&Policy { names: vec!["github.com".into()], any_name: false }).await.expect("ok");
-    let last = p.shutdown().await;
+    // Two questions at once: the counters asked, their answer not yet waited for, then a policy
+    // swapped. Each answer goes to its own question (HS-59: a read holds the client for its
+    // question alone).
+    let asked = p.ask_counters().await.expect("asked");
+    p.set_policy(&Policy { names: vec!["github.com".into()], any_name: false }).await.expect("ok, while the counters' answer waits");
+    assert_eq!(asked.counters().await.expect("the counters went to their own question").names.len(), 1);
+    let last = p.shutdown().await.expect("the shutdown's counters");
     assert_eq!((last.tunnels_open, last.granted, last.egress_bytes, last.ingress_bytes), (0, 0, 0, 0));
     let github = hostside_runner::meta::NameCounts { granted: 1, refused: Default::default() };
     assert_eq!(last.names, [("example.com".to_string(), example), ("github.com".to_string(), github)].into_iter().collect(), "the last counters carry the names");
@@ -764,12 +774,227 @@ async fn the_proxy_process_speaks_the_control_protocol() {
     assert!(!Path::new(&format!("/proc/{pid}")).exists(), "the proxy ended with stdin");
 }
 
+/// A question that gave up keeps its place: its answer, when it comes late, is dropped, and
+/// never taken for the next question's (the fake proxy started as `-slow` answers its first
+/// `counters` 6 s late, past the runner's 5 s).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_answer_of_the_proxy_s_goes_to_no_later_question() {
+    use std::os::unix::io::AsRawFd;
+    let dir = tempfile::tempdir().unwrap();
+    let slow = dir.path().join("hostside-fake-proxy-slow");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_hostside-fake-proxy"), &slow).unwrap();
+    let (spawner, _thread) = hostside_runner::spawner::Spawner::new();
+    let listener = std::os::unix::net::UnixListener::bind(dir.path().join("v.sock_1080")).unwrap();
+    let cgroup = dir.path().join("cgroup.procs");
+    std::fs::write(&cgroup, "").unwrap();
+    let spec = ProxySpec {
+        path: slow,
+        own: vec![],
+        uid: unsafe { libc::getuid() },
+        gid: unsafe { libc::getgid() },
+        listener: listener.as_raw_fd(),
+        cgroup_procs: std::ffi::CString::new(cgroup.as_os_str().as_encoded_bytes()).unwrap(),
+    };
+    let mut p = ProxyProcess::start(&spawner, spec, &Policy { names: vec!["example.com".into()], any_name: false }).await.expect("ready");
+    let late = p.counters().await.expect_err("the first counters come too late");
+    assert!(matches!(late, hostside_runner::proxy::ProxyError::TimedOut(_)), "{late}");
+    // The late counters come before this one's ok: dropped, and the ok is the swap's.
+    p.set_policy(&Policy { names: vec!["github.com".into()], any_name: false }).await.expect("ok, never the late counters");
+    let c = p.counters().await.expect("the next counters are this question's");
+    assert_eq!(c.names.len(), 2, "{c:?}");
+    p.shutdown().await;
+}
+
+/// A proxy killed for the lines it writes answers the question waiting `Gone` at once, as its
+/// stdout's end would: never at the question's time's end (the fake proxy started as `-babble`
+/// answers `counters` with eight lines it does not speak).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_proxy_killed_for_its_lines_answers_the_question_waiting_gone_at_once() {
+    use std::os::unix::io::AsRawFd;
+    use std::os::unix::process::ExitStatusExt;
+    let dir = tempfile::tempdir().unwrap();
+    let babble = dir.path().join("hostside-fake-proxy-babble");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_hostside-fake-proxy"), &babble).unwrap();
+    let (spawner, _thread) = hostside_runner::spawner::Spawner::new();
+    let listener = std::os::unix::net::UnixListener::bind(dir.path().join("v.sock_1080")).unwrap();
+    let cgroup = dir.path().join("cgroup.procs");
+    std::fs::write(&cgroup, "").unwrap();
+    let spec = ProxySpec {
+        path: babble,
+        own: vec![],
+        uid: unsafe { libc::getuid() },
+        gid: unsafe { libc::getgid() },
+        listener: listener.as_raw_fd(),
+        cgroup_procs: std::ffi::CString::new(cgroup.as_os_str().as_encoded_bytes()).unwrap(),
+    };
+    let mut p = ProxyProcess::start(&spawner, spec, &Policy::default()).await.expect("ready");
+    let t0 = Instant::now();
+    let e = p.counters().await.expect_err("no counters from a proxy killed for its lines");
+    assert!(matches!(e, hostside_runner::proxy::ProxyError::Gone(_)), "{e}");
+    assert!(t0.elapsed() < Duration::from_secs(3), "answered at the kill, not at the 5 s limit: {:?}", t0.elapsed());
+    let status = p.exited().await.expect("the proxy was ended");
+    assert_eq!(status.signal(), Some(libc::SIGKILL), "{status:?}");
+}
+
+/// The fake proxy started under the name `hostside-fake-proxy-<as>` (a symlink in `dir`), with
+/// the listener it is given as fd 3 (kept open until it has started).
+fn fake_proxy_as(dir: &Path, r#as: &str) -> (ProxySpec, std::os::unix::net::UnixListener) {
+    use std::os::unix::io::AsRawFd;
+    let path = dir.join(format!("hostside-fake-proxy-{as}"));
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_hostside-fake-proxy"), &path).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(dir.join(format!("{as}.sock_1080"))).unwrap();
+    let cgroup = dir.join(format!("{as}.cgroup.procs"));
+    std::fs::write(&cgroup, "").unwrap();
+    let spec = ProxySpec {
+        path,
+        own: vec![],
+        uid: unsafe { libc::getuid() },
+        gid: unsafe { libc::getgid() },
+        listener: listener.as_raw_fd(),
+        cgroup_procs: std::ffi::CString::new(cgroup.as_os_str().as_encoded_bytes()).unwrap(),
+    };
+    (spec, listener)
+}
+
+/// A proxy that reads its questions and answers none is killed once it has owed an answer for
+/// its bound (`SILENCE_MAX`, here 1 s) and given none (the fake proxy started as `-mute`), and a
+/// question still waiting is answered at once; never before the bound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_proxy_that_answers_nothing_is_killed_once_silent_for_its_bound() {
+    use std::os::unix::process::ExitStatusExt;
+    let dir = tempfile::tempdir().unwrap();
+    let (spawner, _thread) = hostside_runner::spawner::Spawner::new();
+    let (spec, _listener) = fake_proxy_as(dir.path(), "mute");
+    let mut p = ProxyProcess::start(&spawner, spec, &Policy::default()).await.expect("ready");
+    p.silence_after(Duration::from_secs(1));
+    // One question still waiting, then one that gives up (its caller goes).
+    let waiting = p.ask_counters().await.expect("asked");
+    drop(p.ask_counters().await.unwrap_or_else(|e| panic!("asked: {e}")));
+    drop(p.ask_counters().await.unwrap_or_else(|e| panic!("not silent yet: {e}")));
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    let t0 = Instant::now();
+    let e = p.ask_counters().await.err().expect("a question to a silent proxy is not asked");
+    assert!(matches!(e, hostside_runner::proxy::ProxyError::TimedOut(_)), "{e}");
+    let e = waiting.counters().await.expect_err("the question waiting has no answer");
+    assert!(matches!(e, hostside_runner::proxy::ProxyError::Gone(_)), "{e}");
+    assert!(t0.elapsed() < Duration::from_secs(3), "answered at the kill: {:?}", t0.elapsed());
+    let status = p.exited().await.expect("the proxy was ended");
+    assert_eq!(status.signal(), Some(libc::SIGKILL), "{status:?}");
+    // It never gave its counters: its end has none, never an empty set (HS-59).
+    let (last, exited) = p.shutdown_checked().await;
+    assert_eq!((last, exited), (None, true));
+}
+
+/// A swap waits in its turn: behind 30 reads that gave up, which a slow proxy answers 250 ms
+/// each (7.5 s in all, past the 5 s one answer is waited for), each answer ahead of it starts
+/// its time again, so its `ok` is taken and the proxy lives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_swap_behind_a_slow_proxy_s_answers_is_confirmed_in_its_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spawner, _thread) = hostside_runner::spawner::Spawner::new();
+    let (spec, _listener) = fake_proxy_as(dir.path(), "sluggish");
+    let mut p = ProxyProcess::start(&spawner, spec, &Policy::default()).await.expect("ready");
+    for n in 0..30 {
+        drop(p.ask_counters().await.unwrap_or_else(|e| panic!("question {n} is asked: {e}")));
+    }
+    let t0 = Instant::now();
+    p.set_policy(&Policy { names: vec!["github.com".into()], any_name: false }).await.expect("the swap is confirmed in its turn");
+    assert!(t0.elapsed() > Duration::from_secs(6), "it waited behind the reads: {:?}", t0.elapsed());
+    assert!(p.exit_status().is_none(), "it runs");
+    let c = p.counters().await.expect("the next question has its own answer");
+    assert_eq!(c.names.len(), 1, "{c:?}");
+    assert!(p.shutdown().await.is_some(), "its last counters");
+}
+
+/// A swap's turn has a bound all the same: past it (`SILENCE_MAX`, here 3 s) from its asking,
+/// however the proxy answers the questions ahead of it, the swap fails closed and the proxy is
+/// killed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_swap_still_unconfirmed_at_its_bound_kills_the_proxy_however_it_answers_the_rest() {
+    use std::os::unix::process::ExitStatusExt;
+    let dir = tempfile::tempdir().unwrap();
+    let (spawner, _thread) = hostside_runner::spawner::Spawner::new();
+    let (spec, _listener) = fake_proxy_as(dir.path(), "sluggish");
+    let mut p = ProxyProcess::start(&spawner, spec, &Policy::default()).await.expect("ready");
+    p.swap_within(Duration::from_secs(3));
+    for n in 0..30 {
+        drop(p.ask_counters().await.unwrap_or_else(|e| panic!("question {n} is asked: {e}")));
+    }
+    let t0 = Instant::now();
+    let e = p.set_policy(&Policy { names: vec![], any_name: false }).await.expect_err("not confirmed in its bound");
+    assert!(matches!(e, hostside_runner::proxy::ProxyError::TimedOut(_)), "{e}");
+    // Under 8 s for a loaded machine: TimedOut alone shows the bound fired, as the swap would
+    // have been confirmed at about 7.5 s.
+    assert!(t0.elapsed() >= Duration::from_secs(3) && t0.elapsed() < Duration::from_secs(8), "at its bound: {:?}", t0.elapsed());
+    assert_eq!(p.exited().await.expect("killed").signal(), Some(libc::SIGKILL));
+}
+
+/// A policy swap the proxy does not confirm fails closed: at the swap's 5 s the proxy is killed
+/// through its pidfd, and the guest (here a `sleep`, as Firecracker would be) with it, rather
+/// than run on names it may no longer hold. The swap's error is the caller's, as it was (the
+/// fake proxy started as `-mute` answers nothing after `ready`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_swap_the_proxy_does_not_confirm_kills_it_and_its_guest() {
+    use std::os::unix::process::ExitStatusExt;
+    let dir = tempfile::tempdir().unwrap();
+    let (spawner, _thread) = hostside_runner::spawner::Spawner::new();
+    let (spec, _listener) = fake_proxy_as(dir.path(), "mute");
+    let mut guest = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+    let guest_pidfd = Arc::new(hostside_runner::linux::Pidfd::open(guest.id()).unwrap());
+    let (guest_tx, guest_rx) = tokio::sync::watch::channel(None);
+    let waiter = std::thread::spawn(move || {
+        let _ = guest_tx.send(Some(guest.wait().ok()));
+    });
+    let mut p = ProxyProcess::start(&spawner, spec, &Policy::default()).await.expect("ready");
+    hostside_runner::proxy::end_the_guest_with_its_proxy(p.exit_watch(), guest_rx.clone(), guest_pidfd);
+    let t0 = Instant::now();
+    let e = p.set_policy(&Policy { names: vec![], any_name: false }).await.expect_err("no ok came");
+    assert!(matches!(e, hostside_runner::proxy::ProxyError::TimedOut(_)), "the swap's own error: {e}");
+    assert!(t0.elapsed() >= Duration::from_secs(5) && t0.elapsed() < Duration::from_secs(8), "at the swap's time: {:?}", t0.elapsed());
+    let status = p.exited().await.expect("the proxy was killed");
+    assert_eq!(status.signal(), Some(libc::SIGKILL), "{status:?}");
+    let mut rx = guest_rx;
+    let ended = *tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|s| s.is_some())).await.expect("the guest ended with its proxy").unwrap();
+    assert_eq!(ended.flatten().and_then(|s| s.signal()), Some(libc::SIGKILL));
+    waiter.join().unwrap();
+    // Nothing is asked of it again, and its end has no counters, as it never gave any.
+    assert!(matches!(p.ask_counters().await.err(), Some(hostside_runner::proxy::ProxyError::Gone(_))));
+    assert_eq!(p.shutdown_checked().await, (None, true));
+}
+
+/// A proxy that answers, however slowly, is never killed for it: questions that gave up pile
+/// up past the bound's age while each answer (the fake proxy started as `-sluggish` gives one
+/// every 250 ms) starts its time again, and the last question has its own answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_proxy_that_answers_is_never_killed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spawner, _thread) = hostside_runner::spawner::Spawner::new();
+    let (spec, _listener) = fake_proxy_as(dir.path(), "sluggish");
+    let mut p = ProxyProcess::start(&spawner, spec, &Policy::default()).await.expect("ready");
+    p.silence_after(Duration::from_secs(1));
+    // Eight that give up at once (more than a count of four would let live), then 2 s of
+    // them, the oldest well past the 1 s bound.
+    for n in 0..8 {
+        drop(p.ask_counters().await.unwrap_or_else(|e| panic!("question {n} is asked: {e}")));
+    }
+    for n in 0..8 {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        drop(p.ask_counters().await.unwrap_or_else(|e| panic!("question {} is asked of a proxy that answers: {e}", 8 + n)));
+    }
+    p.set_policy(&Policy { names: vec!["github.com".into()], any_name: false }).await.expect("a swap is asked, and answered in its turn");
+    let c = p.counters().await.expect("the last question has its own answer");
+    assert_eq!(c.names.len(), 1, "{c:?}");
+    assert!(p.exit_status().is_none(), "it runs");
+    assert!(p.shutdown().await.is_some(), "its last counters");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_proxy_that_floods_the_runner_is_killed_and_its_guest_with_it() {
     use std::os::unix::io::AsRawFd;
     // The fake proxy started under a name ending in `-flood` writes answers nobody asked for,
-    // without end. The runner queues QUEUE_MAX of them at most, then kills it through its pidfd;
-    // the guest (here a `sleep`, as Firecracker would be) is killed with it.
+    // without end. The runner drops QUEUE_MAX of them (none is queued), and the next, the 5th
+    // with no question waiting, kills it through its pidfd; the guest (here a `sleep`, as
+    // Firecracker would be) is killed with it.
     let dir = tempfile::tempdir().unwrap();
     let flood = dir.path().join("hostside-fake-proxy-flood");
     std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_hostside-fake-proxy"), &flood).unwrap();
@@ -1195,6 +1420,89 @@ async fn the_proxy_s_names_are_in_the_session_s_usage() {
     server.abort();
 }
 
+/// HS-59: an end whose proxy never gave its counters (killed, ended or deaf before its first
+/// counters answer, a read's or the shutdown's) read no names: its usage says they were lost,
+/// never an empty set, and the next session's end, whose proxy gives them, lost none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_end_without_the_proxy_s_counters_says_its_counts_were_lost() {
+    let (_dir, rt, fake, server, sock) = setup("no-counters", Limits::default(), None);
+    assert_eq!(create(&sock, "v-1", now_ms() + 60_000).0, 201);
+    fake.set(|b| b.no_counters = true);
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-1/stop", None, &[]);
+    assert_eq!(status, 200);
+    let usage = json(&body)["last_end"]["usage"].clone();
+    assert_eq!(usage["counts_lost"], true, "{usage}");
+    let (status, _, body) = http(&sock, "GET", "/v1/vms/v-1/network", None, &[]);
+    assert_eq!((status, json(&body)), (200, serde_json::json!({"live": false, "names": {}, "caps": {}, "counts_lost": true})));
+
+    fake.set(|b| b.no_counters = false);
+    let start = format!(r#"{{"vcpus":1,"mem_mib":512,"names":[],"any_name":false,"deadline_ms":{}}}"#, now_ms() + 60_000);
+    assert_eq!(http(&sock, "POST", "/v1/vms/v-1/start", Some(&start), &[]).0, 200);
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-1/stop", None, &[]);
+    assert_eq!(status, 200);
+    assert!(json(&body)["last_end"]["usage"].get("counts_lost").is_none(), "{}", String::from_utf8_lossy(&body));
+    drop(rt);
+    server.abort();
+}
+
+/// HS-59: a guest's network counts, a running session's live from its proxy, then the last
+/// session's once it has ended, whatever its proxy reports after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_guest_s_network_counts_are_live_then_its_last_session_s() {
+    let (_dir, rt, fake, server, sock) = setup("network", Limits::default(), None);
+    let names = |n: u64| -> std::collections::BTreeMap<String, hostside_runner::meta::NameCounts> {
+        [
+            ("registry.npmjs.org".to_string(), hostside_runner::meta::NameCounts { granted: n, refused: Default::default() }),
+            ("(others)".to_string(), hostside_runner::meta::NameCounts { granted: 0, refused: [("not_allowed".to_string(), 12)].into_iter().collect() }),
+        ]
+        .into_iter()
+        .collect()
+    };
+    assert_eq!(create(&sock, "v-1", now_ms() + 60_000).0, 201);
+    let (status, _, body) = http(&sock, "GET", "/v1/vms/v-1/network", None, &[]);
+    assert_eq!((status, json(&body)), (200, serde_json::json!({"live": true, "names": {}, "caps": {}})));
+    *fake.state.names.lock().unwrap() = names(41);
+    let want = serde_json::json!({"registry.npmjs.org": {"granted": 41, "refused": {}}, "(others)": {"granted": 0, "refused": {"not_allowed": 12}}});
+    let (_, _, body) = http(&sock, "GET", "/v1/vms/v-1/network", None, &[]);
+    assert_eq!(json(&body), serde_json::json!({"live": true, "names": want, "caps": {}}), "read now");
+    assert_eq!(http(&sock, "POST", "/v1/vms/v-1/stop", None, &[]).0, 200);
+    *fake.state.names.lock().unwrap() = names(7);
+    let (_, _, body) = http(&sock, "GET", "/v1/vms/v-1/network", None, &[]);
+    assert_eq!(json(&body), serde_json::json!({"live": false, "names": want, "caps": {}}), "the last session's");
+    let (status, _, body) = http(&sock, "GET", "/v1/vms/v-9/network", None, &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str()), (404, Some("not_found")));
+    drop(rt);
+    server.abort();
+}
+
+/// A read that finds the session ending waits for its end (its halt, then its finish), and
+/// answers the counts that end gave: never the session as it was, never an error for an end
+/// that is merely slow.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_network_read_during_an_end_waits_for_the_end() {
+    let (_dir, _rt, fake, server, sock) = setup("network-end", Limits::default(), None);
+    assert_eq!(create(&sock, "v-1", now_ms() + 60_000).0, 201);
+    *fake.state.names.lock().unwrap() =
+        [("registry.npmjs.org".to_string(), hostside_runner::meta::NameCounts { granted: 3, refused: Default::default() })].into_iter().collect();
+    fake.set(|b| b.halt_takes = Duration::from_millis(1500));
+    let stop = {
+        let sock = sock.clone();
+        std::thread::spawn(move || http(&sock, "POST", "/v1/vms/v-1/stop", None, &[]).0)
+    };
+    let t0 = Instant::now();
+    while fake.state.halts.load(Ordering::SeqCst) == 0 {
+        assert!(t0.elapsed() < Duration::from_secs(5), "no halt");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(get(&sock, "v-1")["state"], "stopping");
+    let (status, _, body) = http(&sock, "GET", "/v1/vms/v-1/network", None, &[]);
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(json(&body), serde_json::json!({"live": false, "names": {"registry.npmjs.org": {"granted": 3, "refused": {}}}, "caps": {}}));
+    assert_eq!(get(&sock, "v-1")["state"], "stopped", "answered once the end was whole");
+    assert_eq!(stop.join().unwrap(), 200);
+    server.abort();
+}
+
 // ---------------------------------------------------------------- the memory budget
 
 /// What a guest of `mem` MiB takes of the budget with the overheads' defaults (128 and 64).
@@ -1432,6 +1740,9 @@ struct StandInCapState {
     /// The refusal's last word (one of the gateway's closed words unless a test says otherwise).
     reject_word: Option<String>,
     clear_caps: serde_json::Value,
+    /// How many `clear`s to read and never answer (a gateway that is stuck): the slot stays
+    /// until the connection ends, as the gateway's does.
+    withhold_clears: usize,
     /// How many connections have ended: each end clears every slot.
     ended: usize,
 }
@@ -1502,6 +1813,10 @@ fn spawn_standin_cap_server(
                                     serde_json::json!({ "ok": true })
                                 }
                             }
+                            "clear" if s.withhold_clears > 0 => {
+                                s.withhold_clears -= 1;
+                                serde_json::Value::Null
+                            }
                             "clear" => {
                                 let slot = v["slot"].as_u64().unwrap() as u16;
                                 s.slots.remove(&slot);
@@ -1510,6 +1825,9 @@ fn spawn_standin_cap_server(
                             _ => serde_json::json!({ "error": "bad op" }),
                         }
                     };
+                    if reply.is_null() {
+                        continue; // withheld: no answer
+                    }
                     let mut out = serde_json::to_vec(&reply).unwrap();
                     out.push(b'\n');
                     if w.write_all(&out).await.is_err() {
@@ -1918,6 +2236,58 @@ async fn end_clears_cap_registry_and_revokes_before_halt_grace() {
         4,
         "early clear counters must still be preserved in last_end.usage.caps"
     );
+    assert!(json(&resp)["last_end"]["usage"].get("counts_lost").is_none(), "an acked clear's caps are read");
+
+    server.abort();
+    let _ = stop.send(true);
+    t.await.unwrap();
+}
+
+/// HS-59: an end whose slot's clear the gateway never answers did not read the session's caps,
+/// and says so (`counts_lost`), with grants and without (the gateway counts a guest's refused
+/// calls). The second clear, on a new connection, is answered, with counts this stand-in gives
+/// whatever it holds: no count of the session is taken from it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_end_whose_clear_is_never_answered_says_its_counts_were_lost() {
+    let cap_dir = tempfile::tempdir().unwrap();
+    let reg_sock = cap_dir.path().join("register.sock");
+    let front_sock = cap_dir.path().join("front.sock");
+    let st = Arc::new(std::sync::Mutex::new(StandInCapState {
+        clear_caps: serde_json::json!({ "git.push": { "granted": 4, "refused": {} } }),
+        ..Default::default()
+    }));
+    let (stop, t) = spawn_standin_cap_server(&reg_sock, Arc::clone(&st));
+
+    let mut limits = Limits::default();
+    limits.mem_budget_mib = 1 << 20;
+    limits.halt_grace_secs = 1;
+    limits.halt_ack_secs = 1;
+    let (_dir, _rt, _fake, server, sock) = setup_with_cap("cap-clear-lost", limits, 2, reg_sock, front_sock);
+
+    for (id, grants) in [("v-granted", r#"{"git.push":{}}"#), ("v-ungranted", "{}")] {
+        let body = format!(
+            r#"{{"id":"{id}","vcpus":1,"mem_mib":256,"disk":{{"new_mib":32}},"deadline_ms":{},"cap_enabled":true,"principal":{{"agent":"agent-a","sandbox":"sb-1","session":"s-1"}},"grants":{grants}}}"#,
+            now_ms() + 60_000
+        );
+        assert_eq!(http(&sock, "POST", "/v1/vms", Some(&body), &[]).0, 201, "{id}");
+        st.lock().unwrap().withhold_clears = 1;
+
+        let sock_stop = sock.clone();
+        let path = format!("/v1/vms/{id}/stop");
+        let (status, _, resp) = tokio::task::spawn_blocking(move || http(&sock_stop, "POST", &path, None, &[])).await.unwrap();
+        assert_eq!(status, 200, "{id}: {}", String::from_utf8_lossy(&resp));
+        assert_eq!(st.lock().unwrap().withhold_clears, 0, "{id}: the first clear was withheld");
+        let usage = &json(&resp)["last_end"]["usage"];
+        assert_eq!(usage["counts_lost"], true, "{id}: caps never read are lost, not none");
+        assert!(usage.get("caps").is_none(), "{id}: the second clear's answer is no count of the session: {usage}");
+
+        let sock_read = sock.clone();
+        let path = format!("/v1/vms/{id}/network");
+        let (status, _, body) = tokio::task::spawn_blocking(move || http(&sock_read, "GET", &path, None, &[])).await.unwrap();
+        assert_eq!(status, 200, "{id}");
+        let n = json(&body);
+        assert_eq!((n["live"].as_bool(), n["counts_lost"].as_bool()), (Some(false), Some(true)), "{id}: the read says they were lost: {n}");
+    }
 
     server.abort();
     let _ = stop.send(true);

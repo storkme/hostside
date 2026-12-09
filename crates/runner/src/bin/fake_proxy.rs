@@ -15,6 +15,20 @@
 //! proxy: after `ready` it writes answers nobody asked for, without end, and the runner must
 //! kill it rather than queue them.
 //!
+//! Started under a name ending in `-slow`, it answers its first `counters` 6 s late (past the
+//! runner's 5 s): the runner must drop that answer when it comes, never take it for the next
+//! question's.
+//!
+//! Started under a name ending in `-babble`, it answers each `counters` with eight lines that
+//! are none of its answers: the runner must kill it, and answer the question waiting `Gone` at
+//! once, not at its time's end.
+//!
+//! Started under a name ending in `-mute`, it reads every line after `ready` and answers none:
+//! the runner must not keep a place for each question it asks for ever.
+//!
+//! Started under a name ending in `-sluggish`, it answers each `counters` 250 ms after it reads
+//! it: slow, but answering, which the runner must never kill for its slowness.
+//!
 //! Started under a name ending in `-deaf`, it is a proxy that hangs at its start: it writes its
 //! pid to `<its name>.pid`, closes its stdin and stdout (so the runner's start fails at once),
 //! and never exits on its own. The runner must kill it, not leave it.
@@ -125,6 +139,10 @@ fn main() {
             }
         }
     }
+    let mut slow = std::env::args().next().map(|a| a.ends_with("-slow")).unwrap_or(false);
+    let babble = me.ends_with("-babble");
+    let mute = me.ends_with("-mute");
+    let sluggish = me.ends_with("-sluggish");
     loop {
         line.clear();
         if stdin.read_line(&mut line).unwrap_or(0) == 0 {
@@ -134,13 +152,27 @@ fn main() {
             Ok(m) => m,
             Err(_) => std::process::exit(2),
         };
+        if mute {
+            continue;
+        }
         match msg.get("op").and_then(|o| o.as_str()) {
             Some("policy") => {
                 counts.policies.fetch_add(1, Ordering::Relaxed);
                 names.policy(&msg);
                 writeln!(out, r#"{{"ok":true}}"#).unwrap();
             }
+            Some("counters") if babble => {
+                for _ in 0..8 {
+                    writeln!(out, r#"{{"babble":true}}"#).unwrap();
+                }
+            }
             Some("counters") => {
+                if std::mem::take(&mut slow) {
+                    std::thread::sleep(std::time::Duration::from_secs(6));
+                }
+                if sluggish {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
                 writeln!(out, "{}", counters(&counts, &names)).unwrap();
             }
             Some("shutdown") => {

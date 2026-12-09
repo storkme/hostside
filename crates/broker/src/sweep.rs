@@ -216,6 +216,12 @@ pub async fn run(app: &Arc<App>, now: i64) {
 async fn pass(app: &Arc<App>, now: i64) {
     // The private audit keeps audit.retention_days (ADR-0009).
     app.prune_audit(now);
+    // A gone or deleted sandbox's last network counts go once their time has passed: its
+    // logs_until, or, for a gone one with none, [logs] retention_secs after its last use (HS-59).
+    let retention = i64::try_from(app.cfg.logs.retention_secs).unwrap_or(i64::MAX);
+    if let Err(e) = app.db().drop_network_past(now, retention) {
+        error!(error = %e, "network counts past their time not dropped");
+    }
     // A create the broker never heard back from is failed; if its guest
     // exists on a runner, the orphan rule below deletes it.
     exec(
@@ -302,9 +308,11 @@ async fn reconcile(app: &Arc<App>, listed: &HashMap<String, Seen>, answered: &Ha
             if now.status != row.status {
                 continue;
             }
+            // A running session lost so ended without counts: an earlier session's are not
+            // kept for it (SPEC.md, *The network counts*); a stopped one's last are its own.
             exec(
                 app,
-                "UPDATE sandboxes SET status = 'gone' WHERE id = ?1",
+                "UPDATE sandboxes SET status = 'gone', network = CASE status WHEN 'running' THEN NULL ELSE network END WHERE id = ?1",
                 params![row.id],
             );
             if now.status == "running" {

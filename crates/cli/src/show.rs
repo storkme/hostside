@@ -30,6 +30,40 @@ pub fn table(rows: &[Vec<String>]) -> String {
     out
 }
 
+/// `GET /v1/sandboxes/{name}/network`: whose session the counts are, then the names and the
+/// capabilities, each with its grants and its refusals by word (`not_allowed 3, port 1`). The
+/// names are the guest's choosing and the broker keeps them name-shaped: printed as they came.
+pub fn network(v: &Value) -> String {
+    let mut out = String::from(if v.get("live").and_then(Value::as_bool) == Some(true) {
+        "the running session, counted now\n"
+    } else {
+        "the last session\n"
+    });
+    let rows_of = |head: &str, m: Option<&serde_json::Map<String, Value>>| -> Option<String> {
+        let m = m.filter(|m| !m.is_empty())?;
+        let mut rows = vec![vec![head.to_string(), "GRANTED".into(), "REFUSED".into()]];
+        for (name, c) in m {
+            let refused: Vec<String> = c
+                .get("refused")
+                .and_then(Value::as_object)
+                .into_iter()
+                .flatten()
+                .map(|(word, n)| format!("{word} {}", n.as_u64().unwrap_or(0)))
+                .collect();
+            let refused = if refused.is_empty() { "-".to_string() } else { refused.join(", ") };
+            rows.push(vec![name.clone(), u(c, "granted").unwrap_or(0).to_string(), refused]);
+        }
+        Some(table(&rows))
+    };
+    out.push('\n');
+    out.push_str(&rows_of("NAME", v.get("names").and_then(Value::as_object)).unwrap_or_else(|| "no names asked for\n".into()));
+    if let Some(caps) = rows_of("CAPABILITY", v.get("caps").and_then(Value::as_object)) {
+        out.push('\n');
+        out.push_str(&caps);
+    }
+    out
+}
+
 fn s<'a>(v: &'a Value, k: &str) -> &'a str {
     v.get(k).and_then(Value::as_str).unwrap_or("")
 }
@@ -309,6 +343,26 @@ pub fn status(v: &Value) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_network_reads_as_names_and_capabilities() {
+        let v = serde_json::json!({"live": true, "names": {
+            "registry.npmjs.org": {"granted": 41, "refused": {}},
+            "registry.yarnpkg.com": {"granted": 0, "refused": {"not_allowed": 3}},
+            "(others)": {"granted": 0, "refused": {"not_allowed": 12, "port": 1}}},
+            "caps": {"github.pr": {"granted": 2, "refused": {"too_large": 1}}}});
+        assert_eq!(
+            network(&v),
+            "the running session, counted now\n\n\
+             NAME                  GRANTED  REFUSED\n\
+             (others)              0        not_allowed 12, port 1\n\
+             registry.npmjs.org    41       -\n\
+             registry.yarnpkg.com  0        not_allowed 3\n\n\
+             CAPABILITY  GRANTED  REFUSED\n\
+             github.pr   2        too_large 1\n"
+        );
+        assert_eq!(network(&serde_json::json!({"live": false, "names": {}, "caps": {}})), "the last session\n\nno names asked for\n");
+    }
 
     #[test]
     fn columns_line_up() {

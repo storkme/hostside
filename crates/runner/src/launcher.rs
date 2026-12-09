@@ -33,6 +33,11 @@ use crate::spawner::Spawner;
 
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// How long a halt's connection to the agent may take, before its ack is waited for.
+pub const HALT_CONNECT: Duration = Duration::from_secs(2);
+/// How long a finish waits for the console's task to write what it has.
+pub const CONSOLE_DRAIN_WAIT: Duration = Duration::from_secs(5);
+
 /// Everything a boot needs, from the runtime.
 pub struct BootRequest<'a> {
     pub id: &'a str,
@@ -118,7 +123,10 @@ impl BootError {
 #[derive(Clone, Debug, Default)]
 pub struct Final {
     pub cpu_usec: Option<u64>,
-    pub counters: Counters,
+    /// The proxy's last counters: `None` when it never gave any (killed, ended or deaf before
+    /// its first counters answer; or taken already by an end that stopped half-way), so the
+    /// session's names were never read.
+    pub counters: Option<Counters>,
     pub cap_front_survived: bool,
     pub proxy_survived: bool,
     /// `guests/<id>` still held a process after its `cgroup.kill`: something the guest's
@@ -181,7 +189,7 @@ pub trait GuestHandle: Send + Sync {
     fn agent_endpoint(&self) -> Option<agent::Endpoint>;
     /// Shuts down side processes (`hostside-proxy` and `hostside-gateway-front`) and `cgroup.kill`s their cgroups
     /// without removing the guest's jail or cgroups (used when the guest process survived SIGKILL).
-    fn shutdown_sides(&self) -> BoxFut<'_, Counters>;
+    fn shutdown_sides(&self) -> BoxFut<'_, Option<Counters>>;
     /// The proxy's last counters and shutdown; `cgroup.kill` to the guest's own cgroup;
     /// `cpu.stat` once more; the disk taken back; the jail and the cgroups removed. Once the
     /// process is gone.
@@ -615,10 +623,10 @@ impl RealGuest {
 
     /// Shuts down `hostside-proxy` and `hostside-gateway-front` and `cgroup.kill`s their cgroups.
     /// Returns `(counters, proxy_survived, cap_front_survived)`.
-    async fn shutdown_sides_inner(&self) -> (Counters, bool, bool) {
+    async fn shutdown_sides_inner(&self) -> (Option<Counters>, bool, bool) {
         let (counters, proxy_exited) = match self.proxy.lock().await.take() {
             Some(p) => p.shutdown_checked().await,
-            None => (Counters::default(), true),
+            None => (None, true),
         };
         let proxy_empty = self.cg.kill_proxy(&self.id).await;
         let proxy_survived = !proxy_exited || !proxy_empty;
@@ -639,7 +647,7 @@ impl RealGuest {
         self.stdin_w.lock().unwrap().take();
         let console = self.console.lock().unwrap().take();
         if let Some(task) = console {
-            let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+            let _ = tokio::time::timeout(CONSOLE_DRAIN_WAIT, task).await;
         }
         // The guest's own cgroup: its process is gone (this runs once it is), so whatever is
         // still in `guests/<id>` is something it left behind under the slot's uid. Killed
@@ -670,8 +678,9 @@ impl RealGuest {
         tracing::debug!(
             id = %self.id,
             cpu_usec,
-            egress = counters.egress_bytes,
-            ingress = counters.ingress_bytes,
+            counters_read = counters.is_some(),
+            egress = counters.as_ref().map_or(0, |c| c.egress_bytes),
+            ingress = counters.as_ref().map_or(0, |c| c.ingress_bytes),
             cap_front_survived,
             proxy_survived,
             guest_survived,
@@ -698,7 +707,7 @@ impl RealGuest {
 
 impl GuestHandle for RealGuest {
     fn halt(&self, ack: Duration) -> BoxFut<'_, Result<(), String>> {
-        Box::pin(async move { agent::halt(&self.endpoint(), Duration::from_secs(2), ack).await.map_err(|e| e.to_string()) })
+        Box::pin(async move { agent::halt(&self.endpoint(), HALT_CONNECT, ack).await.map_err(|e| e.to_string()) })
     }
 
     fn wait_exit(&self, limit: Duration) -> BoxFut<'_, Waited> {
@@ -715,6 +724,10 @@ impl GuestHandle for RealGuest {
 
     fn set_policy<'a>(&'a self, policy: &'a Policy) -> BoxFut<'a, Result<(), String>> {
         Box::pin(async move {
+            // The client is held for the whole swap: its line's write (5 s at most) and its
+            // `ok`'s wait in its turn (`SILENCE_MAX`, 30 s, at most), so a read or a shutdown
+            // behind it waits up to 35 s. The swap's caller holds the guest's turn throughout, so
+            // no end begins under it.
             match self.proxy.lock().await.as_mut() {
                 Some(p) => p.set_policy(policy).await.map_err(|e| e.to_string()),
                 None => Err("the proxy is gone".into()),
@@ -733,10 +746,14 @@ impl GuestHandle for RealGuest {
 
     fn counters(&self) -> BoxFut<'_, Result<Counters, String>> {
         Box::pin(async move {
-            match self.proxy.lock().await.as_mut() {
-                Some(p) => p.counters().await.map_err(|e| e.to_string()),
-                None => Err("the proxy is gone".into()),
-            }
+            // The client is held for the question alone (its place, then its line, whose write
+            // takes 5 s at most); the answer is waited for with it free, so a read holds up a
+            // policy swap or an end no longer than that (HS-59).
+            let answer = match self.proxy.lock().await.as_mut() {
+                Some(p) => p.ask_counters().await.map_err(|e| e.to_string())?,
+                None => return Err("the proxy is gone".into()),
+            };
+            answer.counters().await.map_err(|e| e.to_string())
         })
     }
 
@@ -748,7 +765,7 @@ impl GuestHandle for RealGuest {
         Some(self.endpoint())
     }
 
-    fn shutdown_sides(&self) -> BoxFut<'_, Counters> {
+    fn shutdown_sides(&self) -> BoxFut<'_, Option<Counters>> {
         Box::pin(async move { self.shutdown_sides_inner().await.0 })
     }
 
@@ -785,6 +802,8 @@ pub struct FakeBehaviours {
     /// The agent's socket is served by another process than the guest's (a planted socket):
     /// the pid the guest's process is said to have.
     pub agent_peer_pid: Option<u32>,
+    /// The proxy never gave its counters (killed, or deaf to every question): the end has none.
+    pub no_counters: bool,
 }
 
 /// A boot recorded by [`FakeLauncher`], for tests.
@@ -991,8 +1010,8 @@ impl GuestHandle for FakeGuest {
         Some(ep)
     }
 
-    fn shutdown_sides(&self) -> BoxFut<'_, Counters> {
-        Box::pin(async move { self.counters_now() })
+    fn shutdown_sides(&self) -> BoxFut<'_, Option<Counters>> {
+        Box::pin(async move { self.last_counters() })
     }
 
     fn finish(&self) -> BoxFut<'_, Final> {
@@ -1004,12 +1023,17 @@ impl GuestHandle for FakeGuest {
             let proxy_survived = b.proxy_survives;
             let guest_survived = b.guest_cgroup_survives;
             drop(b);
-            Final { cpu_usec: self.cpu_usec(), counters: self.counters_now(), cap_front_survived, proxy_survived, guest_survived }
+            Final { cpu_usec: self.cpu_usec(), counters: self.last_counters(), cap_front_survived, proxy_survived, guest_survived }
         })
     }
 }
 
 impl FakeGuest {
+    /// What the end has of the proxy's counters.
+    fn last_counters(&self) -> Option<Counters> {
+        (!self.state.behaviours.lock().unwrap().no_counters).then(|| self.counters_now())
+    }
+
     fn counters_now(&self) -> Counters {
         Counters {
             granted: 0,

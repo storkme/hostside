@@ -391,6 +391,7 @@ runner's client is [runner.md](runner.md), *The capability front*.
 | `{"op":"sync","slots":[slot…]}` | `{"ok":true}` | the whole table, as a connection that has just arrived gives it. The connection becomes the one whose words count. A slot or a grant that does not pass is **left out** and counted (`hostside_gateway_sync_rejected_total`, and an error in the log), and the rest stands: one stale guest after the menu tightened does not take the others' grants with it |
 | `{"op":"set","slot":n,"uid":n,"generation":n,"principal":{"agent","sandbox","session"},"grants":{"<capability>":{…}}}` | `{"ok":true}` or `{"ok":false,"error":"…"}` | one slot registered or changed. Refused **whole** if any part does not pass, and then nothing changes. A refused grant's `error` is `grant <name>: <word>`: the name as the runner sent it, and why in one closed word (`unknown_capability`, not on the menu; `bad_grant`, `bad_scope`, `scope_too_large`, `bad_limits`, `over_ceiling`: *Grants* above). The runner answers a create with the two ([runner.md](runner.md), *The API*) and the broker hands them to the client (SPEC.md, *Capabilities*); the gateway's own log keeps the word alone |
 | `{"op":"clear","slot":n}` | `{"ok":true,"caps":{…}}` | the slot's end; `caps` is its counters (*Counters*) |
+| `{"op":"counts","slot":n}` | `{"ok":true,"caps":{…}}` | the slot's counters so far, the same shape as `clear`'s; `{}` for a slot not held. It reads and changes nothing (HS-59: a running session's counts for its own agent, SPEC.md *The network counts*). A connection that is not the latest is refused, as for `clear`. Not logged |
 
 - **A connection owns what it wrote.** Its end removes the slots it wrote,
   and ends their calls: a runner that died holds no grants. A connection
@@ -1304,7 +1305,9 @@ through the real front and gateway:
 
 **Counters.** A slot's `clear` answers `{"<capability>":{"granted":n,
 "refused":{"<word>":n}}}`, which the runner carries to the broker's
-private audit as the session's `usage.caps`. The keys are **menu names
+private audit as the session's `usage.caps`; `counts` answers the same
+while the slot is held, for the sandbox's own agent (SPEC.md, *The network
+counts*; ADR-0010). The keys are **menu names
 and `(others)` alone**: every call for a name the menu does not hold, and
 every call too malformed to name one, is counted under `(others)`. A
 guest's own strings never become keys.

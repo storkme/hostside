@@ -9,6 +9,8 @@
 //! - `{"op":"set","slot":…,"uid":…,"generation":…,"principal":{…},"grants":{…}}`
 //!   → `{"ok":true}` or `{"ok":false,"error":"…"}`
 //! - `{"op":"clear","slot":…}` → `{"ok":true,"caps":{…}}`
+//! - `{"op":"counts","slot":…}` → `{"ok":true,"caps":{…}}`: the counters so far, as `clear`
+//!   would answer them, the slot left held (HS-59: a running session's, for its own agent)
 //!
 //! The connection's end is the runner's end, as far as this side can know:
 //! every slot it wrote is removed and every call under them ends.
@@ -167,6 +169,16 @@ fn answer(gw: &Gateway, conn: u64, line: &[u8]) -> Value {
                     tracing::info!(conn, slot, "clear");
                     json!({ "ok": true, "caps": caps })
                 }
+                Err(e) => no(&e),
+            }
+        }
+        Some("counts") => {
+            let Some(slot) = msg.get("slot").and_then(Value::as_u64).and_then(|n| u16::try_from(n).ok()) else {
+                return no("counts: no slot");
+            };
+            // Asked at every read of a running sandbox's counts: not logged, as a read.
+            match gw.table.counts(conn, slot) {
+                Ok(caps) => json!({ "ok": true, "caps": caps }),
                 Err(e) => no(&e),
             }
         }

@@ -182,6 +182,9 @@ pub struct Vm {
     pub principal: Option<Value>,
     pub grants: Option<Value>,
     pub next_caps: Value,
+    /// Its session's end says its counts were lost (HS-59: a proxy that never gave them, a
+    /// clear the gateway never acked), the names and caps it has kept as they are.
+    pub next_counts_lost: bool,
     /// Its console's bytes as the runner keeps them, and whether its start was dropped.
     pub console: Vec<u8>,
     pub console_cut: bool,
@@ -459,12 +462,17 @@ impl Fake {
         }
     }
 
-    /// The runner restarted: every guest that ran is stopped, `runner_restart`.
+    /// The runner restarted: every guest that ran is stopped, `runner_restart`, its names and
+    /// caps lost with the runner (`counts_lost`, HS-59), as the real one records them.
     pub fn restart(&mut self) {
         self.tick();
         let u = self.usage_values();
         for vm in self.vms.values_mut().filter(|v| v.running()) {
             end_vm(vm, "runner_restart", &u);
+            let usage = &mut vm.last_end.as_mut().unwrap()["usage"];
+            usage["names"] = json!({});
+            usage.as_object_mut().unwrap().remove("caps");
+            usage["counts_lost"] = json!(true);
         }
     }
 
@@ -614,6 +622,9 @@ pub(crate) fn end_vm(vm: &mut Vm, reason: &str, u: &Usage) {
     });
     if !vm.next_caps.is_null() {
         usage["caps"] = vm.next_caps.clone();
+    }
+    if vm.next_counts_lost {
+        usage["counts_lost"] = json!(true);
     }
     vm.last_end = Some(json!({
         "reason": reason, "at_ms": t,
@@ -911,6 +922,7 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
                                 principal: None,
                                 grants: None,
                                 next_caps: Value::Null,
+                                next_counts_lost: false,
                                 console: vec![],
                                 console_cut: false,
                             };
@@ -955,6 +967,7 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
                         principal: None,
                         grants: None,
                         next_caps: Value::Null,
+                        next_counts_lost: false,
                         console: vec![],
                         console_cut: false,
                     },
@@ -1122,6 +1135,26 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
             // The usage of a guest deleted while it runs is ledgered by the
             // broker before it deletes: the runner's answer is 204 alone.
             Ok(StatusCode::NO_CONTENT.into_response())
+        }
+        ("GET", ["v1", "vms", id, "network"]) => {
+            // HS-59: a running session's counts now (the fake's names, the guest's next caps),
+            // else the last session's.
+            let g = f.lock().unwrap();
+            let Some(vm) = g.vms.get(*id) else {
+                return refuse(StatusCode::NOT_FOUND, "not_found", "no such guest");
+            };
+            let or_empty = |v: &Value| if v.is_null() { json!({}) } else { v.clone() };
+            let body = if vm.state == "running" {
+                json!({"live": true, "names": or_empty(&g.names), "caps": or_empty(&vm.next_caps)})
+            } else {
+                let usage = vm.last_end.as_ref().map(|e| e["usage"].clone()).unwrap_or(Value::Null);
+                let mut b = json!({"live": false, "names": or_empty(&usage["names"]), "caps": or_empty(&usage["caps"])});
+                if usage["counts_lost"] == json!(true) {
+                    b["counts_lost"] = json!(true);
+                }
+                b
+            };
+            Ok(Json(body).into_response())
         }
         ("GET", ["v1", "vms", id, "console"]) => {
             let tail = match query_i64(&uri, "tail_bytes") {

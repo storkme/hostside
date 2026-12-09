@@ -333,6 +333,12 @@ async fn delete_vm(State(rt): State<Shared>, Path(id): Path<String>, RawQuery(qu
 /// The header that says whether a console's start was dropped: `true` or `false`.
 pub const CONSOLE_CUT_HEADER: &str = "console-cut";
 
+/// `GET /v1/vms/{id}/network` (HS-59): the guest's network counts, a running session's live,
+/// else its last session's.
+async fn network(State(rt): State<Shared>, Path(id): Path<String>) -> R {
+    ok(rt.network(&id).await?)
+}
+
 /// `GET /v1/vms/{id}/console`, `?tail_bytes=N`: the console's bytes as they are (guest
 /// content: passed, never read), and [`CONSOLE_CUT_HEADER`].
 async fn console(State(rt): State<Shared>, Path(id): Path<String>, RawQuery(query): RawQuery) -> R {
@@ -453,6 +459,7 @@ pub fn router(rt: Shared) -> Router {
         .route("/v1/vms/{id}/grants", put(grants))
         .route("/v1/vms/{id}/open", post(open))
         .route("/v1/vms/{id}/console", get(console))
+        .route("/v1/vms/{id}/network", get(network))
         .fallback(fallback)
         .layer(axum::middleware::from_fn(json_errors))
         .layer(axum::middleware::from_fn(call_log))

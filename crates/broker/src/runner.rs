@@ -88,6 +88,22 @@ pub struct LastEnd {
     pub usage: Option<Usage>,
 }
 
+/// The runner's network counts of a guest (HS-59). `names` and `caps` are guest-chosen (a
+/// guest asks for the names; a proxy or gateway that was taken could write anything): read as
+/// values and kept only as `audit::names` and `audit::caps` keep them, never logged.
+#[derive(Deserialize, Debug)]
+pub struct Network {
+    pub live: bool,
+    #[serde(default)]
+    pub names: Value,
+    #[serde(default)]
+    pub caps: Value,
+    /// The last session's counts were lost (its runner restarted under it, its proxy never
+    /// gave them, or the gateway never acked its slot's clear): none to serve.
+    #[serde(default)]
+    pub counts_lost: bool,
+}
+
 #[derive(Deserialize, Debug, Clone)]
 pub struct Usage {
     pub cpu_usec: i64,
@@ -97,13 +113,20 @@ pub struct Usage {
     /// The hostnames the guest's proxy granted and refused (ADR-0009), as
     /// the runner gives them: read as a value, never trusted for its shape
     /// (`audit::names` keeps what is name-shaped), so no answer fails to
-    /// read for it. For the audit alone: never logged, never over `/v1`.
+    /// read for it. For the audit, and the sandbox's own agent's network
+    /// counts (HS-59, ADR-0010): never logged.
     #[serde(default)]
     pub names: Value,
     /// Per-capability `{granted, refused}` counters from the capability service (`R-11`).
-    /// For the private audit and metrics alone: never logged, never over `/v1`.
+    /// For the audit, the metrics and the network counts: never logged.
     #[serde(default)]
     pub caps: Value,
+    /// The session's counts were not all read (a runner that restarted under the session; a
+    /// proxy that never gave its counters, or an end taken up after the first had taken them;
+    /// a slot's clear the gateway never acked): the end keeps no network counts, so none is
+    /// served as if nothing had been asked.
+    #[serde(default)]
+    pub counts_lost: bool,
 }
 
 #[derive(Deserialize)]
@@ -389,6 +412,12 @@ impl Runner {
             _ => return Err(RunnerError::Unreachable("a console answer without its console-cut".into())),
         };
         Ok(Console { cut, body: resp.into_body(), _sender: sender })
+    }
+
+    /// `GET /v1/vms/{id}/network` (HS-59): a running session's names and caps counts, read
+    /// now, else the last session's.
+    pub async fn network(&self, id: &str) -> Result<Network, RunnerError> {
+        self.json(Method::GET, &format!("/v1/vms/{id}/network"), None).await
     }
 
     /// `POST /v1/vms/{id}/open` with `Connection: upgrade`, `Upgrade:

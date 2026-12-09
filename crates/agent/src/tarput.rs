@@ -9,7 +9,11 @@
 //!    target, followed lexically from the entry's directory, stays inside
 //!    the destination. Nothing else is taken: no hard links, no devices, no
 //!    fifos, no sparse files. One bad entry refuses the whole upload
-//!    (`escape` or `unsupported_entry`) and nothing is written.
+//!    (`escape` or `unsupported_entry`) and nothing is written. A pax global
+//!    header (`g`, as `git archive` writes first, with the commit id) is
+//!    metadata, not an entry: validation and extraction both pass over it,
+//!    and none of its keywords is applied, so each entry's path is its own
+//!    header's.
 //! 2. **Extraction** into a fresh staging directory under `.sb`, where no
 //!    symlink of the sandbox's own can be walked: `tar`'s own checks are a
 //!    second wall. Every path written is the sandbox user's, with the
@@ -51,9 +55,21 @@ pub fn validate<R: Read>(archive: &mut tar::Archive<R>) -> Result<Stats, Refusal
     let entries = archive.entries().map_err(|_| Refusal::BadTar)?;
     for entry in entries {
         let entry = entry.map_err(|_| Refusal::BadTar)?;
+        if passed_over(&entry) {
+            continue;
+        }
         check_entry(&entry, &mut stats)?;
     }
     Ok(stats)
+}
+
+/// A pax global header (`g`): metadata for the archive, not an entry to write. The tar crate
+/// folds a GNU long name and a pax `x` header into the entry they describe, but hands a `g`
+/// header on as an entry of its own; `git archive` writes one first, carrying the commit id
+/// (HS-55). Its keywords are not applied to what follows: each entry's path and type stay its
+/// own header's, judged by [`check_entry`] as any other.
+fn passed_over<R: Read>(entry: &tar::Entry<'_, R>) -> bool {
+    entry.header().entry_type().is_pax_global_extensions()
 }
 
 /// Pass 2: everything written, as the sandbox user, under `stage`.
@@ -71,6 +87,9 @@ pub fn extract<R: Read>(
     let entries = archive.entries()?;
     for entry in entries {
         let mut entry = entry?;
+        if passed_over(&entry) {
+            continue;
+        }
         check_entry(&entry, &mut stats).map_err(|r| io_other(format!("{r:?}")))?;
         // A name the filesystem cannot hold is told here, for a directory as for a file: the
         // tar crate's own unpack of a directory does not keep the errno.
@@ -435,6 +454,105 @@ mod tests {
         assert!(work.join("d/x").is_file());
         assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// A real `git archive` (HS-55), made by testdata/make-git-archive.sh: a pax global header
+    /// first, with the commit id, then a pax `x` header for a name over 100 bytes, files, an
+    /// executable, a directory and a symlink.
+    const GIT_ARCHIVE: &[u8] = include_bytes!("../testdata/git-archive.tar");
+    const LONG_NAME: &str =
+        "dir/a-file-whose-own-name-is-over-a-hundred-bytes-so-that-ustar-cannot-split-it-and-git-writes-a-pax-x-header.txt";
+
+    /// One pax record, "<len> <key>=<value>\n", its length counting itself.
+    fn pax_record(key: &str, value: &str) -> Vec<u8> {
+        let body = format!(" {key}={value}\n");
+        let mut len = body.len() + 1;
+        while format!("{len}").len() + body.len() != len {
+            len += 1;
+        }
+        format!("{len}{body}").into_bytes()
+    }
+
+    #[test]
+    fn a_git_archive_is_taken() {
+        assert_eq!(validate_bytes(GIT_ARCHIVE).unwrap(), Stats { files: 3, dirs: 2, symlinks: 1 });
+    }
+
+    #[test]
+    fn a_git_archive_unpacks_as_its_tree_and_nothing_else() {
+        let base = std::env::temp_dir().join(format!("hostside-agent-test-{}-git", std::process::id()));
+        let work = base.join("work");
+        let stage = base.join("stage");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&stage).unwrap();
+        let me = (unsafe { libc::getuid() }, unsafe { libc::getgid() });
+        let stats = extract(&mut tar::Archive::new(GIT_ARCHIVE), &stage, me).unwrap();
+        assert_eq!(stats, Stats { files: 3, dirs: 2, symlinks: 1 });
+        merge(&stage, open(&work).unwrap()).unwrap();
+        assert_eq!(std::fs::read(work.join("README")).unwrap(), b"hello\n");
+        assert_eq!(std::fs::read(work.join(LONG_NAME)).unwrap(), b"deep\n");
+        let run = std::fs::metadata(work.join("bin/run.sh")).unwrap();
+        assert_eq!(run.permissions().mode() & 0o111, 0o111, "the executable bit is kept");
+        assert_eq!(std::fs::read_link(work.join("link")).unwrap(), Path::new("README"));
+        let mut names: Vec<String> = std::fs::read_dir(&work)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["README", "bin", "dir", "link"], "no pax_global_header or PaxHeader file");
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn a_global_headers_keywords_are_not_applied() {
+        // A `g` header that names a path outside, a link target and a size, before an entry and
+        // between two: passed over, and each entry is written at its own header's path, with its
+        // own target and its own bytes.
+        for (out, lands) in [("../escaped", None), ("/tmp/hostside-agent-test-escaped", Some("/tmp/hostside-agent-test-escaped"))] {
+            let mut g = pax_record("path", out);
+            g.extend(pax_record("linkpath", "/etc"));
+            g.extend(pax_record("size", "0"));
+            let bytes = tar_of(&[
+                ("pax_global_header", &g, tar::EntryType::XGlobalHeader, None),
+                ("a", b"a", tar::EntryType::Regular, None),
+                ("pax_global_header", &g, tar::EntryType::XGlobalHeader, None),
+                ("l", b"", tar::EntryType::Symlink, Some(b"a")),
+                ("b", b"b", tar::EntryType::Regular, None),
+            ]);
+            assert_eq!(validate_bytes(&bytes).unwrap(), Stats { files: 2, dirs: 0, symlinks: 1 }, "{out}");
+            let base = std::env::temp_dir().join(format!("hostside-agent-test-{}-g", std::process::id()));
+            let stage = base.join("stage");
+            std::fs::create_dir_all(&stage).unwrap();
+            let me = (unsafe { libc::getuid() }, unsafe { libc::getgid() });
+            extract(&mut tar::Archive::new(bytes.as_slice()), &stage, me).unwrap();
+            let mut names: Vec<String> = std::fs::read_dir(&stage)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            assert_eq!(names, ["a", "b", "l"], "{out}");
+            assert_eq!(std::fs::read(stage.join("a")).unwrap(), b"a", "{out}");
+            assert_eq!(std::fs::read(stage.join("b")).unwrap(), b"b", "{out}");
+            assert_eq!(std::fs::read_link(stage.join("l")).unwrap(), Path::new("a"), "{out}");
+            // Where an applied `path` would have put a file: `..` from the stage, or the absolute path.
+            assert!(!base.join("escaped").exists(), "{out}");
+            if let Some(abs) = lands {
+                assert!(!Path::new(abs).exists(), "{out}");
+            }
+            std::fs::remove_dir_all(base).unwrap();
+        }
+        // A `g` header does not make an entry after it acceptable: a bad one is still refused.
+        let g = pax_record("comment", "0d4809f098aba14b4acc3590c997d441957734c2");
+        let bytes = tar_of(&[
+            ("pax_global_header", &g, tar::EntryType::XGlobalHeader, None),
+            ("../x", b"", tar::EntryType::Regular, None),
+        ]);
+        assert_eq!(validate_bytes(&bytes), Err(Refusal::Escape));
+        let bytes = tar_of(&[
+            ("pax_global_header", &g, tar::EntryType::XGlobalHeader, None),
+            ("p", b"", tar::EntryType::Fifo, None),
+        ]);
+        assert_eq!(validate_bytes(&bytes), Err(Refusal::Unsupported));
     }
 
     #[test]

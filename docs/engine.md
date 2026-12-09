@@ -317,6 +317,7 @@ the workspace (`/work/.sb/stage/`, root's alone), never in memory, and
 | directory | its path is relative, with no `..` and no root |
 | regular file | the same, and with a name of its own |
 | symlink | the same, and its target, followed lexically from the entry's directory, never climbs above the destination (absolute targets are refused) |
+| a pax global header (`g`) | always, as metadata and not an entry: passed over, its keywords not applied (`git archive` writes one first, with the commit id; HS-55). A GNU long name and a pax `x` header are folded into the entry they describe |
 | anything else | **never**: hard links, devices, fifos, sparse files → `unsupported_entry` |
 
 One bad entry refuses the whole upload (`escape`), and nothing is written.

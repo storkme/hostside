@@ -1156,6 +1156,26 @@ async fn the_agents_refusals_of_files() {
 }
 
 #[tokio::test]
+async fn a_git_archive_upload_is_taken() {
+    // HS-55: `git archive`'s own tar, its pax global header first, as a client that uploads its
+    // HEAD sends it. The agent passes the header over; the tree is written, and nothing else.
+    let h = start().await;
+    let text = |r: &Resp| String::from_utf8_lossy(&r.body).into_owned();
+    let name = h.create("assistant", json!({"profile": "deps-npm"})).await;
+    let tar = include_bytes!("../../agent/testdata/git-archive.tar");
+    let mut gz = flate2::read::GzEncoder::new(&tar[..], flate2::Compression::fast());
+    use std::io::Read;
+    let mut body = vec![];
+    gz.read_to_end(&mut body).unwrap();
+    let r = h.send("assistant", &Req::new("PUT", &sb(&name, "/files")).gzip(body)).await;
+    assert_eq!(r.status, 204, "{}", text(&r));
+    let r = h.call("assistant", "GET", &sb(&name, "/files?path=README"), None).await;
+    assert_eq!((r.status, text(&r)), (200, "hello\n".to_string()));
+    let r = h.call("assistant", "GET", &sb(&name, "/files?path=pax_global_header"), None).await;
+    assert_eq!((r.status, r.code().as_str()), (404, "broker_no_such_file"), "the header is not a file: {}", text(&r));
+}
+
+#[tokio::test]
 async fn an_upload_with_a_secret_names_the_file_and_the_shape() {
     let h = start().await;
     let name = h.create("assistant", json!({"profile": "deps-npm"})).await;

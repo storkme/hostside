@@ -65,12 +65,14 @@ Run via `scripts/kvm_proof.sh` locally, or directly against a live broker:
 import argparse
 import base64
 import collections
+import gzip
 import http.client
 import json
 import os
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -123,6 +125,35 @@ def call(sock_path, method, path, body=None, timeout=120):
         return r.status, raw
     finally:
         c.close()
+
+
+def put_files(sock_path, name, targz, timeout=120):
+    """PUT /files with a tar.gz body: (status, the answer's JSON or its bytes)."""
+    c = UnixHTTP(sock_path, timeout=timeout)
+    try:
+        c.request("PUT", f"/v1/sandboxes/{name}/files", body=targz, headers={"Content-Type": "application/gzip"})
+        r = c.getresponse()
+        raw = r.read()
+        if "json" in r.getheader("Content-Type", "") and raw:
+            return r.status, json.loads(raw)
+        return r.status, raw
+    finally:
+        c.close()
+
+
+def git_archive_targz():
+    """A real `git archive --format=tar HEAD`, gzipped: its first entry is the pax global header
+    git writes with the commit id (HS-55), then a README."""
+    with tempfile.TemporaryDirectory() as d:
+        env = dict(os.environ, GIT_AUTHOR_DATE="2026-12-09T00:00:00Z", GIT_COMMITTER_DATE="2026-12-09T00:00:00Z")
+        git = ["git", "-c", "user.name=smoke", "-c", "user.email=smoke@example.org", "-C", d]
+        subprocess.run(["git", "init", "-q", d], check=True, env=env)
+        with open(os.path.join(d, "README"), "w") as f:
+            f.write("from git archive\n")
+        subprocess.run(git + ["add", "README"], check=True, env=env)
+        subprocess.run(git + ["commit", "-q", "-m", "smoke"], check=True, env=env)
+        tar = subprocess.run(git + ["archive", "--format=tar", "HEAD"], check=True, capture_output=True, env=env).stdout
+    return tar, gzip.compress(tar)
 
 
 def run_cmd(sock_path, name, script, timeout_ms=60000, sudo=False, http_timeout=120):
@@ -197,6 +228,17 @@ def smoke_no_caps_and_stream(sock_path):
 
         st, out, err, _ = run_cmd(sock_path, name, "test -x /usr/local/bin/git-remote-cap && echo ok")
         check("git-remote-cap installed in image", st == 200 and out == "ok", f"out={out!r} err={err!r}")
+
+        # HS-55: `git archive HEAD` puts a pax global header (type g) first, and the guest agent
+        # refused the whole upload for it (403 broker_refused, unsupported_entry). It is passed over.
+        tar, targz = git_archive_targz()
+        st, b = put_files(sock_path, name, targz)
+        st_r, out, err, _ = run_cmd(sock_path, name, "cat README; test -e pax_global_header && echo HEADER-WRITTEN; true")
+        check(
+            "a `git archive HEAD` upload (a pax global header first) is taken, and the header is not written",
+            tar[156:157] == b"g" and st == 204 and st_r == 200 and out == "from git archive",
+            f"first typeflag={tar[156:157]!r} HTTP {st} {b if st != 204 else ''} read={st_r} out={out!r} err={err!r}",
+        )
 
         # Found by Phase 4's first search of the guest, which used `grep -f - <(env)`: the guest's
         # /dev was a bare devtmpfs, with none of the links a shell expects there, and a command's

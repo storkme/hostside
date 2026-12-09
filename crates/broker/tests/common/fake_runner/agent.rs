@@ -809,6 +809,11 @@ fn files_put(f: &FakeRef, vm: &str, stream: &mut UnixStream, req: FilesPut) {
     let mut links: Vec<(String, String)> = vec![];
     for entry in entries.flatten() {
         let mut entry = entry;
+        // A pax global header (`git archive` writes one first) is metadata, passed over as the
+        // real agent does (HS-55, crates/agent/src/tarput.rs).
+        if entry.header().entry_type().is_pax_global_extensions() {
+            continue;
+        }
         let path = match entry.path() {
             Ok(p) => p.to_string_lossy().into_owned(),
             Err(_) => return refuse(f, vm, stream, code::ESCAPE, "an entry has no path"),

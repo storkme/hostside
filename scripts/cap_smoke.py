@@ -6,6 +6,17 @@ capability gateway of Proposal 0005 (`R-21`) and the two rules of Proposal
 Drives a running hostsided + hostside-runner across seven phases (the seventh optional):
   Phase 1 (--sock): no-caps boot (G-15), git-remote-cap presence, inbound
           POST /v1/sandboxes/{name}/stream round-trip + half-close, H-13 refusals.
+  Phase 1b (--sock; HS-57): a non-persistent guest crashed by its own root
+          (`echo c > /proc/sysrq-trigger`, the guest booting with panic=1
+          reboot=k): its console read while it ran, the `stopped` notice with
+          reason crash and logs_until, and its console read again after the
+          broker deleted the sandbox: the kernel's panic in it, the cut line
+          last; another agent's read of it broker_not_found; and, with
+          --broker-log and --runner-log, the panic in neither log.
+  Phase 1c (--sock; HS-57): a persistent guest crashed the same way, then
+          resumed: its console runs across the boots, the panic still in it
+          and the runner's second `hostside-runner: boot at` line after it,
+          each boot begun by one; its stopped notice has no logs_until.
   Phase 2 (--cap-agent-sock + --control-sock, against the real hostside-gateway with
           scripts/cap_tool.py behind it):
           guest curl --unix-socket "$HOSTSIDE_CAP_SOCK" -> vsock 1081 -> hostside-gateway-front
@@ -69,6 +80,7 @@ import gzip
 import http.client
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -383,6 +395,190 @@ def smoke_no_caps_and_stream(sock_path):
         st, _ = call(sock_path, "POST", f"/v1/sandboxes/{name}/stop")
         check("clean stop of no-caps sandbox", st == 200, f"HTTP {st}")
         name = None
+    finally:
+        if name:
+            safe_delete(sock_path, name)
+
+
+def console_of(sock_path, name, query=""):
+    """GET /v1/sandboxes/{name}/console: (status, its text, its last line or the refusal)."""
+    st, body = call(sock_path, "GET", f"/v1/sandboxes/{name}/console" + (f"?{query}" if query else ""))
+    if st != 200 or not isinstance(body, list):
+        return st, "", body
+    data = [l for l in body[:-1] if isinstance(l, dict) and l.get("stream") == "console"]
+    text = "".join(l.get("data", "") for l in data)
+    shapes_ok = len(data) == len(body) - 1 and all(set(l) == {"stream", "data"} for l in data)
+    last = body[-1] if body else {}
+    return st, text, (last if shapes_ok else {"bad_lines": body[:-1][:3]})
+
+
+def smoke_console_after_crash(sock_path, other_sock_path=None, broker_log=None, runner_log=None):
+    print(f"\n=== Phase 1b: a crashed guest's console, after its delete (HS-57) ({sock_path}) ===", flush=True)
+    name = None
+    try:
+        st, sb = call(sock_path, "POST", "/v1/sandboxes", {"task": "kvm-crash", "vcpus": 1, "timeout_ms": 300000})
+        if not check("create a non-persistent sandbox to crash", st == 201 and isinstance(sb, dict) and sb.get("persistent") is False, f"HTTP {st} {sb}"):
+            return
+        name = sb["name"]
+
+        st, text, last = console_of(sock_path, name)
+        check(
+            "its console while it runs: the kernel's boot and the agent's lines, then {\"cut\": false}",
+            st == 200 and "Linux version" in text and "hostside-agent:" in text and last == {"cut": False},
+            f"HTTP {st} last={last} bytes={len(text)}",
+        )
+        st, tail, last = console_of(sock_path, name, "tail_bytes=64")
+        check(
+            "tail_bytes=64: at most its last 64 bytes, and the start said left out",
+            st == 200 and 0 < len(tail.encode()) <= 64 and text.endswith(tail) and last == {"cut": True},
+            f"HTTP {st} last={last} tail={tail!r}",
+        )
+        if other_sock_path:
+            st, _, err = console_of(other_sock_path, name)
+            check(
+                "another agent's read of it is broker_not_found",
+                st == 404 and isinstance(err, dict) and err.get("error", {}).get("code") == "broker_not_found",
+                f"HTTP {st} {err}",
+            )
+
+        # Its own root crashes the kernel, a second after the detached command's answer.
+        st, d = call(
+            sock_path,
+            "POST",
+            f"/v1/sandboxes/{name}/commands",
+            {"command": "bash", "args": ["-c", "sleep 1; echo c > /proc/sysrq-trigger"], "sudo": True, "detach": True},
+        )
+        check("a root command crashes the guest (sysrq c)", st in (200, 202) and isinstance(d, dict) and d.get("status") == "running", f"HTTP {st} {d}")
+
+        # The sweep finds the guest ended (its pass is every 120 s): the stopped notice.
+        notice = None
+        deadline = time.time() + 300
+        while notice is None and time.time() < deadline:
+            st, got = call(sock_path, "GET", "/v1/notices?wait=30", timeout=60)
+            for n in (got or {}).get("notices", []) if isinstance(got, dict) else []:
+                if n.get("sandbox") == name and n.get("type") == "stopped":
+                    notice = n
+            if notice is None:
+                time.sleep(1)  # an older notice answers the long poll at once
+        ok = notice is not None and notice.get("reason") == "crash" and notice.get("persistent") is False
+        check("its stopped notice: reason crash", ok, f"{notice}")
+        until = (notice or {}).get("logs_until")
+        try:
+            from datetime import datetime
+
+            at_s = datetime.strptime(notice["at"], "%Y-%m-%dT%H:%M:%SZ").timestamp()
+            until_s = datetime.strptime(until, "%Y-%m-%dT%H:%M:%SZ").timestamp()
+            same_form = len(until) == len(notice["at"])
+        except Exception as e:
+            at_s, until_s, same_form = 0, -1, False
+        check(
+            "the notice's logs_until: RFC 3339 UTC as its at, the broker's retention (a day) after it",
+            same_form and abs(until_s - at_s - 86400) <= 5,
+            f"at={(notice or {}).get('at')} logs_until={until}",
+        )
+        if notice is not None:
+            call(sock_path, "POST", f"/v1/notices/{notice['id']}/ack")
+
+        # Not persistent: the broker deletes it after its stop. Gone everywhere, but its console.
+        gone = False
+        deadline = time.time() + 60
+        while not gone and time.time() < deadline:
+            st, _ = call(sock_path, "GET", f"/v1/sandboxes/{name}")
+            gone = st == 404
+            if not gone:
+                time.sleep(1)
+        st, lst = call(sock_path, "GET", "/v1/sandboxes")
+        listed = isinstance(lst, dict) and any(x.get("name") == name for x in lst.get("sandboxes", []))
+        check("the broker deleted it: its GET 404, absent from the list", gone and not listed, f"listed={listed}")
+
+        st, text, last = console_of(sock_path, name)
+        check(
+            "its console after the delete: the kernel's panic, the cut line last",
+            st == 200 and "Kernel panic - not syncing" in text and "sysrq triggered crash" in text and isinstance(last, dict) and set(last) == {"cut"} and isinstance(last["cut"], bool),
+            f"HTTP {st} last={last} bytes={len(text)} panic_at={text.find('Kernel panic')}",
+        )
+        if other_sock_path:
+            st, _, err = console_of(other_sock_path, name)
+            check("another agent's read of the deleted one is broker_not_found", st == 404, f"HTTP {st} {err}")
+        for label, path in (("the broker's", broker_log), ("the runner's", runner_log)):
+            if not path:
+                continue
+            try:
+                with open(path, "r", errors="replace") as f:
+                    log = f.read()
+            except OSError as e:
+                check(f"{label} log is readable", False, str(e))
+                continue
+            check(f"{label} log holds nothing of the console (no panic line)", "sysrq triggered crash" not in log and "Kernel panic" not in log, path)
+        if runner_log:
+            with open(runner_log, "r", errors="replace") as f:
+                check("the runner's log says a console was kept, by its size", "its console is kept" in f.read(), runner_log)
+        name = None
+    finally:
+        if name:
+            safe_delete(sock_path, name)
+
+
+BOOT_LINE = re.compile(r"^hostside-runner: boot at \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$", re.M)
+
+
+def smoke_console_across_resume(sock_path):
+    print(f"\n=== Phase 1c: a persistent guest's console across a crash and its resume (HS-57) ({sock_path}) ===", flush=True)
+    name = None
+    try:
+        st, sb = call(sock_path, "POST", "/v1/sandboxes", {"task": "kvm-resume", "vcpus": 1, "timeout_ms": 300000, "persistent": True})
+        if not check("create a persistent sandbox to crash", st == 201 and isinstance(sb, dict) and sb.get("persistent") is True, f"HTTP {st} {sb}"):
+            return
+        name = sb["name"]
+        st, text, last = console_of(sock_path, name)
+        boots = BOOT_LINE.findall(text)
+        check(
+            "its console begins with the runner's boot line, one of them",
+            st == 200 and text.startswith("hostside-runner: boot at ") and len(boots) == 1 and "Linux version" in text,
+            f"HTTP {st} last={last} boots={boots} starts={text[:60]!r}",
+        )
+
+        st, d = call(
+            sock_path,
+            "POST",
+            f"/v1/sandboxes/{name}/commands",
+            {"command": "bash", "args": ["-c", "sleep 1; echo c > /proc/sysrq-trigger"], "sudo": True, "detach": True},
+        )
+        check("a root command crashes the guest (sysrq c)", st in (200, 202) and isinstance(d, dict) and d.get("status") == "running", f"HTTP {st} {d}")
+        notice = None
+        deadline = time.time() + 300
+        while notice is None and time.time() < deadline:
+            st, got = call(sock_path, "GET", "/v1/notices?wait=30", timeout=60)
+            for n in (got or {}).get("notices", []) if isinstance(got, dict) else []:
+                if n.get("sandbox") == name and n.get("type") == "stopped":
+                    notice = n
+            if notice is None:
+                time.sleep(1)
+        check(
+            "its stopped notice: reason crash, persistent, no logs_until",
+            notice is not None and notice.get("reason") == "crash" and notice.get("persistent") is True and "logs_until" not in notice,
+            f"{notice}",
+        )
+        if notice is not None:
+            call(sock_path, "POST", f"/v1/notices/{notice['id']}/ack")
+        st, text, last = console_of(sock_path, name)
+        check(
+            "its console while stopped: the kernel's panic",
+            st == 200 and "sysrq triggered crash" in text and len(BOOT_LINE.findall(text)) == 1,
+            f"HTTP {st} last={last} bytes={len(text)}",
+        )
+
+        st, sb = call(sock_path, "POST", f"/v1/sandboxes/{name}/resume", {})
+        check("resume it", st == 200 and isinstance(sb, dict) and sb.get("status") == "running", f"HTTP {st} {sb}")
+        st, text, last = console_of(sock_path, name)
+        marks = [m.start() for m in BOOT_LINE.finditer(text)]
+        panic = text.find("sysrq triggered crash")
+        second_boot = text.find("Linux version", marks[1]) if len(marks) == 2 else -1
+        check(
+            "its console after the resume: the panic, then the runner's second boot line, then the new boot",
+            st == 200 and len(marks) == 2 and 0 <= panic < marks[1] < second_boot and last == {"cut": False},
+            f"HTTP {st} last={last} boot_lines_at={marks} panic_at={panic} second_linux_at={second_boot}",
+        )
     finally:
         if name:
             safe_delete(sock_path, name)
@@ -2908,9 +3104,13 @@ def main():
     ap.add_argument("--hostside-gateway-metrics", help="The capability gateway's metrics URL")
     ap.add_argument("--hostside-gateway-audit", help="A command that prints the capability gateway's audit (hostside-gateway audit --config ...), given its further arguments")
     ap.add_argument("--broker-audit", help="A command that prints the broker's audit (hostsided audit --config ...), given its further arguments")
+    ap.add_argument("--broker-log", help="The broker's log file: Phase 1b checks the console reached none of it")
+    ap.add_argument("--runner-log", help="The runner's log file: Phase 1b checks the console reached none of it")
     args = ap.parse_args()
 
     smoke_no_caps_and_stream(args.sock)
+    smoke_console_after_crash(args.sock, args.cap_agent_sock, args.broker_log, args.runner_log)
+    smoke_console_across_resume(args.sock)
     if args.cap_agent_sock:
         if not args.control_sock:
             print("ERROR: --control-sock is required when --cap-agent-sock is set", file=sys.stderr)

@@ -2461,3 +2461,166 @@ async fn open_takes_the_new_upgrade_token_too() {
     assert!(head.starts_with("HTTP/1.1 101"), "{head}");
     assert!(head.to_ascii_lowercase().contains("upgrade: hostside-agent"), "{head}");
 }
+
+fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+}
+
+/// `GET /v1/vms/{id}/console`: a guest's console from its directory while the runner has it,
+/// from the pool once a delete kept it, until its time; `console-cut` says whether its start
+/// was dropped; the pool keeps its cap, oldest first out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_console_while_it_runs_and_after_its_delete() {
+    let mut limits = Limits::default();
+    limits.console_keep_bytes = 4096;
+    // Each entry is counted its console and 4096 (kept::ENTRY_BYTES): room for "tail of it" and
+    // one full console, not two.
+    limits.consoles_kept_max_bytes = 13_000;
+    let (dir, rt, fake, server, sock) = setup("console", limits, Some(4));
+    let state = dir.path().join("state");
+    assert_eq!(create(&sock, "v-1", now_ms() + 60_000).0, 201);
+    // The fake launcher writes no console: the test does, as the console's reader would.
+    let console = |id: &str| state.join("vms").join(id).join("console.log");
+    // A guest whose console has nothing yet reads as empty and whole.
+    let (status, h, body) = http(&sock, "GET", "/v1/vms/v-1/console", None, &[]);
+    assert_eq!((status, header(&h, "console-cut"), body.len()), (200, Some("false"), 0));
+    let mut text = b"boot\n".to_vec();
+    text.extend_from_slice(&[0xE2, 0x82, 0xAC, 0xFF, b'\n']); // a euro sign, and a byte that is no UTF-8: passed as they are
+    std::fs::write(console("v-1"), &text).unwrap();
+    let (status, h, body) = http(&sock, "GET", "/v1/vms/v-1/console", None, &[]);
+    assert_eq!(status, 200);
+    assert_eq!(header(&h, "content-type"), Some("application/octet-stream"));
+    assert_eq!(header(&h, "console-cut"), Some("false"));
+    assert_eq!(body, text, "the bytes as they are");
+    let (_, h, body) = http(&sock, "GET", "/v1/vms/v-1/console?tail_bytes=3", None, &[]);
+    assert_eq!((header(&h, "console-cut"), body.as_slice()), (Some("true"), &[0xAC, 0xFF, b'\n'][..]), "a tail leaves the start out");
+    let (_, h, body) = http(&sock, "GET", "/v1/vms/v-1/console?tail_bytes=1000", None, &[]);
+    assert_eq!((header(&h, "console-cut"), body.len()), (Some("false"), text.len()));
+    // A file over the keep (between two compactions) is read to its last console_keep_bytes.
+    std::fs::write(console("v-1"), vec![b'z'; 5000]).unwrap();
+    let (_, h, body) = http(&sock, "GET", "/v1/vms/v-1/console", None, &[]);
+    assert_eq!((header(&h, "console-cut"), body.len()), (Some("true"), 4096));
+    // The mark of a compacted console: cut, however much is read.
+    std::fs::write(console("v-1"), b"tail of it").unwrap();
+    std::fs::write(state.join("vms/v-1/console.cut"), b"").unwrap();
+    let (_, h, body) = http(&sock, "GET", "/v1/vms/v-1/console", None, &[]);
+    assert_eq!((header(&h, "console-cut"), body.as_slice()), (Some("true"), &b"tail of it"[..]));
+    // The queries.
+    for q in ["tail_bytes=-1", "tail_bytes=x", "tail_bytes=1&tail_bytes=2", "other=1"] {
+        let (status, _, body) = http(&sock, "GET", &format!("/v1/vms/v-1/console?{q}"), None, &[]);
+        assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (400, "bad_request"), "{q}");
+    }
+    let (status, _, body) = http(&sock, "GET", "/v1/vms/v-9/console", None, &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (404, "not_found"));
+    let (status, _, body) = http(&sock, "DELETE", "/v1/vms/v-1?keep_until_ms=soon", None, &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (400, "bad_request"));
+    assert!(rt.get("v-1").is_ok(), "a refused delete deletes nothing");
+
+    // A delete that keeps: the guest is gone, its console read from the pool.
+    let until = now_ms() + 60_000;
+    let (status, _, _) = http(&sock, "DELETE", &format!("/v1/vms/v-1?keep_until_ms={until}"), None, &[]);
+    assert_eq!(status, 204);
+    assert!(!state.join("vms/v-1").exists());
+    let (status, _, _) = http(&sock, "GET", "/v1/vms/v-1", None, &[]);
+    assert_eq!(status, 404, "the guest is gone");
+    let (status, h, body) = http(&sock, "GET", "/v1/vms/v-1/console", None, &[]);
+    assert_eq!((status, header(&h, "console-cut"), body.as_slice()), (200, Some("true"), &b"tail of it"[..]));
+    assert!(!http(&sock, "GET", "/v1/vms", None, &[]).2.windows(3).any(|w| w == b"v-1"), "nor in the list");
+
+    // A delete without the query keeps nothing; one whose time has passed neither.
+    for (id, q) in [("v-2", String::new()), ("v-3", format!("?keep_until_ms={}", now_ms() - 1))] {
+        assert_eq!(create(&sock, id, now_ms() + 60_000).0, 201);
+        std::fs::write(console(id), b"x").unwrap();
+        assert_eq!(http(&sock, "DELETE", &format!("/v1/vms/{id}{q}"), None, &[]).0, 204);
+        let (status, _, body) = http(&sock, "GET", &format!("/v1/vms/{id}/console"), None, &[]);
+        assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (404, "not_found"), "{id}");
+    }
+
+    // The pool's cap (13 000 bytes): a second full console drops the first kept, then the next.
+    for id in ["v-4", "v-5"] {
+        assert_eq!(create(&sock, id, now_ms() + 60_000).0, 201);
+        std::fs::write(console(id), vec![b'k'; 4096]).unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await; // a later `at_ms`
+        assert_eq!(http(&sock, "DELETE", &format!("/v1/vms/{id}?keep_until_ms={until}"), None, &[]).0, 204);
+    }
+    assert_eq!(http(&sock, "GET", "/v1/vms/v-1/console", None, &[]).0, 404, "the oldest kept went first");
+    assert_eq!(http(&sock, "GET", "/v1/vms/v-4/console", None, &[]).0, 404, "then the next, while over the cap");
+    let (status, _, body) = http(&sock, "GET", "/v1/vms/v-5/console", None, &[]);
+    assert_eq!((status, body.len()), (200, 4096), "the newest stays");
+
+    // A kept console's time runs out: gone at the next read or trim.
+    assert_eq!(create(&sock, "v-6", now_ms() + 60_000).0, 201);
+    std::fs::write(console("v-6"), b"short-lived").unwrap();
+    assert_eq!(http(&sock, "DELETE", &format!("/v1/vms/v-6?keep_until_ms={}", now_ms() + 300), None, &[]).0, 204);
+    assert_eq!(http(&sock, "GET", "/v1/vms/v-6/console", None, &[]).0, 200);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    rt.trim_kept();
+    assert!(!state.join("kept/v-6").exists(), "the trim took it");
+    assert_eq!(http(&sock, "GET", "/v1/vms/v-6/console", None, &[]).0, 404);
+
+    // A create's boot starts its console empty; a start's goes on after the earlier boots'
+    // (the real launcher's reader: console.rs).
+    assert_eq!(create(&sock, "v-7", now_ms() + 60_000).0, 201);
+    assert_eq!(http(&sock, "POST", "/v1/vms/v-7/stop", None, &[]).0, 200);
+    assert_eq!(http(&sock, "POST", "/v1/vms/v-7/start", Some(&start_body()), &[]).0, 200);
+    let boots: Vec<bool> =
+        fake.state.boots.lock().unwrap().iter().filter(|b| b.id == "v-7").map(|b| b.fresh_console).collect();
+    assert_eq!(boots, [true, false]);
+
+    // A create of an id whose console is kept starts with none of it.
+    assert_eq!(create(&sock, "v-5", now_ms() + 60_000).0, 201);
+    let (status, h, body) = http(&sock, "GET", "/v1/vms/v-5/console", None, &[]);
+    assert_eq!((status, header(&h, "console-cut"), body.len()), (200, Some("false"), 0));
+    assert!(!state.join("kept/v-5").exists());
+
+    // One kept of an earlier guest that will not go: the create fails, having claimed nothing,
+    // so no read of the id finds that console as a new guest's. (Root removes it whatever the
+    // mode: the refusal is seen only by a user that is not.)
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let stuck = state.join("kept/v-8/held");
+    std::fs::create_dir_all(&stuck).unwrap();
+    std::fs::write(stuck.join("f"), b"").unwrap();
+    std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o500)).unwrap();
+    if std::fs::metadata(&stuck).unwrap().uid() != 0 {
+        let (status, body) = create(&sock, "v-8", now_ms() + 60_000);
+        assert_eq!((status, body["error"]["code"].as_str().unwrap()), (500, "internal"));
+        assert_eq!(http(&sock, "GET", "/v1/vms/v-8", None, &[]).0, 404, "the id is not claimed");
+        assert!(!state.join("vms/v-8").exists());
+    }
+    std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(create(&sock, "v-8", now_ms() + 60_000).0, 201, "nothing of the refused create is held");
+    assert!(!state.join("kept/v-8").exists());
+    assert_eq!(http(&sock, "GET", "/v1/vms/v-8/console", None, &[]).2.len(), 0);
+    server.abort();
+}
+
+/// A runner that starts finds the pool as it was left: a keep it died in after the console
+/// moved is finished; what is past its time, and what is not a whole entry, goes; the rest is
+/// read as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_keeps_the_kept_consoles_in_their_time() {
+    let (dir, rt, _fake, server, sock) = setup("console-restart", Limits::default(), None);
+    let state = dir.path().join("state");
+    assert_eq!(create(&sock, "v-1", now_ms() + 60_000).0, 201);
+    std::fs::write(state.join("vms/v-1/console.log"), b"kept across").unwrap();
+    assert_eq!(http(&sock, "DELETE", &format!("/v1/vms/v-1?keep_until_ms={}", now_ms() + 60_000), None, &[]).0, 204);
+    std::fs::create_dir_all(state.join("kept/.v-2.new")).unwrap();
+    std::fs::create_dir_all(state.join("kept/v-3")).unwrap();
+    // A keep the runner died in after the console moved: its record, then the console.
+    let half = state.join("kept/.v-4.new");
+    std::fs::create_dir_all(&half).unwrap();
+    std::fs::write(half.join("kept.json"), format!("{{\"at_ms\":1,\"until_ms\":{}}}", now_ms() + 60_000)).unwrap();
+    std::fs::write(half.join("console.log"), b"died keeping").unwrap();
+    server.abort();
+    drop(rt);
+    let sock2 = dir.path().join("api2.sock");
+    let mut cfg = Config::for_tests(state.clone(), sock2.clone(), Limits::default());
+    cfg.limits.mem_budget_mib = 1 << 20;
+    let rt2 = Runtime::new(Arc::new(cfg), Arc::new(FakeLauncher::new()) as Arc<dyn hostside_runner::launcher::Launcher>, None);
+    rt2.reconcile();
+    assert_eq!(std::fs::read_dir(state.join("kept")).unwrap().count(), 2, "the broken entries went, the half-kept one was finished");
+    let read = rt2.console("v-1", None).unwrap();
+    assert_eq!((read.bytes.as_slice(), read.cut), (&b"kept across"[..], false));
+    assert_eq!(rt2.console("v-4", None).unwrap().bytes, b"died keeping");
+    assert!(rt2.list().is_empty(), "a kept console is no guest");
+}

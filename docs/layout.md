@@ -30,6 +30,7 @@ repository root.
 | `crates/broker/tests/observe.rs` | what an operator sees: a call's id reaches the runner, every refusal code at 0 from the start, the sweep's last end and its time, a call's time and its steps' |
 | `crates/broker/tests/audit*.rs` | the private audit: its rows, refusals, sessions' names, retention, the admin commands, its metrics; and that none of it is logged |
 | `crates/broker/tests/contract.rs` | the contract/broker recordings |
+| `crates/broker/tests/console.rs` | a sandbox's console (HS-57): running, stopped, deleted within its `logs_until` and past it, dropped early, its cut line and UTF-8 carry, another agent's, and `logs_until` on the right notices |
 | `contract/broker/` | the goldens: agent ↔ broker, one JSON file per scenario |
 | `.github/workflows/` | CI: `test.yml` (the workspace's tests and the static agent build), `scrub.yml` (the scrub check), `pages.yml` (deploys `site/`) |
 | `hooks/` | `pre-commit`, which runs `scripts/scrub.sh --staged`; enable it once per clone with `git config core.hooksPath hooks` |

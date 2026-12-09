@@ -10,6 +10,7 @@
 //! [`linux`] (the syscalls), [`cgroup`] (the subtree), [`jail`] and
 //! [`vmconfig`] (what the jailer takes), [`agent`] (the ready probe and
 //! `halt`), [`proxy`] (the proxy's process), [`console`] (the serial port),
+//! [`kept`] (what a delete keeps: the console, for the broker's retention),
 //! [`spawner`] (the one thread that forks), [`meta`] (the record),
 //! [`launcher`] (what boots a guest: real and fake), [`runtime`] (turns,
 //! slots, deadlines, the end), [`error`] and [`api`] (the HTTP surface).
@@ -24,6 +25,7 @@ pub mod console;
 pub mod error;
 pub mod id;
 pub mod jail;
+pub mod kept;
 pub mod launcher;
 pub mod linux;
 pub mod meta;

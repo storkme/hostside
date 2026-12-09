@@ -7,7 +7,9 @@
 //! a guest that cannot boot, no room (slots, disks, the state filesystem), a
 //! full disk, a missing file, a directory, a symlink, a read-only workspace,
 //! a guest that crashes, a runner that restarts, a command that is OOM-killed
-//! or cannot spawn, pruned logs, a character split across two frames. Every
+//! or cannot spawn, pruned logs, a character split across two frames, a
+//! guest's console (sent in pieces, or broken off) and the consoles a delete
+//! keeps. Every
 //! request the runner receives and every frame the agent exchanges is kept.
 //!
 //! Nothing here is a test of the real runner or the real agent: it keeps the
@@ -23,6 +25,7 @@ use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
+use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -179,6 +182,17 @@ pub struct Vm {
     pub principal: Option<Value>,
     pub grants: Option<Value>,
     pub next_caps: Value,
+    /// Its console's bytes as the runner keeps them, and whether its start was dropped.
+    pub console: Vec<u8>,
+    pub console_cut: bool,
+}
+
+/// A console a delete kept (`DELETE …?keep_until_ms=`): its bytes, its cut, until when.
+#[derive(Debug, Clone)]
+pub struct KeptConsole {
+    pub bytes: Vec<u8>,
+    pub cut: bool,
+    pub until_ms: i64,
 }
 
 impl Vm {
@@ -346,6 +360,12 @@ pub struct Fake {
     pub fail_grants: bool,
     /// Set: the next `POST /v1/vms/{id}/start` boots the VM and then fails with 500.
     pub fail_start_after_boot: bool,
+    /// The consoles deleted guests' deletes kept, by id (the runner's pool).
+    pub kept: BTreeMap<String, KeptConsole>,
+    /// Set: a console is sent in pieces of this many bytes, each its own chunk (0: one).
+    pub console_piece: usize,
+    /// Set: a console's body breaks off after its first piece.
+    pub console_break: bool,
     n: AtomicU64,
 }
 
@@ -410,6 +430,9 @@ impl Default for Fake {
             refuse_next_connect: false,
             fail_grants: false,
             fail_start_after_boot: false,
+            kept: BTreeMap::new(),
+            console_piece: 0,
+            console_break: false,
             n: AtomicU64::new(0),
         }
     }
@@ -888,6 +911,8 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
                                 principal: None,
                                 grants: None,
                                 next_caps: Value::Null,
+                                console: vec![],
+                                console_cut: false,
                             };
                             // A copy holds the source's turn (its sparse file
                             // is read), as the runner's `cp` does.
@@ -930,6 +955,8 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
                         principal: None,
                         grants: None,
                         next_caps: Value::Null,
+                        console: vec![],
+                        console_cut: false,
                     },
                 );
                 Ok(())
@@ -1082,14 +1109,75 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
             if !g.vms.contains_key(*id) {
                 return refuse(StatusCode::NOT_FOUND, "not_found", "no such guest");
             }
+            let keep_until_ms = match query_i64(&uri, "keep_until_ms") {
+                Ok(k) => k,
+                Err(r) => return Err(r),
+            };
             g.stop_vm(id);
-            let _vm = g.vms.remove(*id).unwrap();
+            let vm = g.vms.remove(*id).unwrap();
+            // As the runner: the console goes into the pool until the time asked, if it is to come.
+            if let Some(until_ms) = keep_until_ms.filter(|&u| u > now_ms()) {
+                g.kept.insert(id.to_string(), KeptConsole { bytes: vm.console, cut: vm.console_cut, until_ms });
+            }
             // The usage of a guest deleted while it runs is ledgered by the
             // broker before it deletes: the runner's answer is 204 alone.
             Ok(StatusCode::NO_CONTENT.into_response())
         }
+        ("GET", ["v1", "vms", id, "console"]) => {
+            let tail = match query_i64(&uri, "tail_bytes") {
+                Ok(t) => t,
+                Err(r) => return Err(r),
+            };
+            let g = f.lock().unwrap();
+            let (bytes, cut) = if let Some(vm) = g.vms.get(*id) {
+                (vm.console.clone(), vm.console_cut)
+            } else {
+                match g.kept.get(*id).filter(|k| k.until_ms > now_ms()) {
+                    Some(k) => (k.bytes.clone(), k.cut),
+                    None => return refuse(StatusCode::NOT_FOUND, "not_found", "no such guest, and no console kept of one"),
+                }
+            };
+            let n = tail.map_or(bytes.len(), |t| (t.max(0) as usize).min(bytes.len()));
+            let part = bytes[bytes.len() - n..].to_vec();
+            let cut = cut || n < bytes.len();
+            let piece = if g.console_piece == 0 { part.len().max(1) } else { g.console_piece };
+            let broken = g.console_break;
+            drop(g);
+            let mut pieces: Vec<Vec<u8>> = part.chunks(piece).map(<[u8]>::to_vec).collect();
+            if broken {
+                pieces.truncate(1);
+            }
+            // Each piece its own chunk, a moment apart; a break comes after what went before it
+            // was sent (the head with it), as a runner's that dies mid-read.
+            let mut items: Vec<Result<Bytes, std::io::Error>> = pieces.into_iter().map(|p| Ok(Bytes::from(p))).collect();
+            if broken {
+                items.push(Err(std::io::Error::other("broken off")));
+            }
+            let s = futures_util::stream::iter(items.into_iter().enumerate()).then(|(i, item)| async move {
+                if i > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                item
+            });
+            let mut r = Response::new(axum::body::Body::from_stream(s));
+            r.headers_mut().insert("content-type", "application/octet-stream".parse().unwrap());
+            r.headers_mut().insert("console-cut", if cut { "true" } else { "false" }.parse().unwrap());
+            Ok(r)
+        }
         _ => refuse(StatusCode::NOT_FOUND, "not_found", "no such call"),
     }
+}
+
+/// A query's whole number, as the runner's queries take one.
+fn query_i64(uri: &Uri, name: &str) -> Result<Option<i64>, Response> {
+    for pair in uri.query().unwrap_or("").split('&').filter(|p| !p.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if k != name {
+            return Err(error(StatusCode::BAD_REQUEST, "bad_request", "an unknown query"));
+        }
+        return v.parse().map(Some).map_err(|_| error(StatusCode::BAD_REQUEST, "bad_request", "a whole number"));
+    }
+    Ok(None)
 }
 
 /// A copy of a workspace: its files, directories and symlinks, none of its

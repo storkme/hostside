@@ -110,6 +110,18 @@ async fn serve(cfg: Config) {
     let launcher: Arc<dyn Launcher> = Arc::new(RealLauncher { cfg: cfg.clone(), cg: cg.clone().expect("cgroups"), spawner });
     let rt = Runtime::new(cfg.clone(), launcher, cg);
     rt.reconcile();
+    // The kept consoles' times run out whether or not anything is deleted or read.
+    {
+        let rt = rt.clone();
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(std::time::Duration::from_secs(60));
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                every.tick().await;
+                rt.trim_kept();
+            }
+        });
+    }
     let router = api::router(rt.clone());
     tracing::info!(version = hostside_runner::runtime::VERSION, state_dir = %cfg.state_dir.display(), "hostside-runner starts");
     for warning in cfg.warnings() {

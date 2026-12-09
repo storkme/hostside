@@ -36,6 +36,7 @@ hostsided = { path = "../broker", features = ["test-hooks"] }
 hostside-proto.workspace = true
 serde.workspace = true
 axum.workspace = true
+futures-util = "0.3"
 tokio = { workspace = true, features = ["full"] }
 hyper = { workspace = true, features = ["client", "http1", "server"] }
 hyper-util = { workspace = true, features = ["tokio"] }

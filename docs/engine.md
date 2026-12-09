@@ -706,7 +706,16 @@ The bridge logs counts and the proxy's reply codes, never a name.
   own doing (`bad_request`, `not_under_work` for a name too long or something in the way) is
   not proof about the upload's bytes, only that the unpacking met that errno.
 - The console (`serial`) is the host's to keep: it holds the agent's
-  lines and the kernel's, and nothing of a sandbox's content.
+  lines and the kernel's, and nothing of a sandbox's content that the agent
+  writes. Since HS-57 it is also served, on request, to the sandbox's own
+  agent (SPEC.md, *The console*), while the sandbox lives and for the
+  broker's `[logs] retention_secs` (a day) after it ends, so a crash's cause
+  can be read. It runs across a persistent sandbox's boots, each begun by
+  the runner's line `hostside-runner: boot at <time>`, so a crash's last
+  words are still there after a resume. A guest's root can write
+  anything to it, so the host holds it as guest content all the same:
+  served to that agent alone, never logged, never shipped to the shared
+  logs, never in a notice.
 
 ## What is logged, and what is never
 

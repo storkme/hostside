@@ -508,8 +508,17 @@ max_lifetime_secs = 691200          # a backstop on one session: no deadline fur
 halt_grace_secs = 10
 halt_ack_secs = 2
 ready_timeout_secs = 30
-console_keep_bytes = 1048576
+console_keep_bytes = 1048576        # of a guest's serial console, the most recent this many bytes (at least 4096)
+consoles_kept_max_bytes = 268435456 # the consoles of deleted guests kept for the broker, all together, 4096 more each (0: none)
 ```
+
+`consoles_kept_max_bytes` bounds the pool of consoles a delete keeps (*What a
+delete keeps*), each entry counted its console and 4096 bytes: past it the
+oldest kept go first. 0 keeps none. `--check-config` warns when it is over 0
+and under one full entry (`console_keep_bytes` and 4096), as a console the
+guest filled would then be dropped as soon as it is kept, and
+hostside-check refuses a broker that serves deleted consoles (`[logs]
+retention_secs` over 0) beside a runner that keeps none.
 
 **Capabilities** are on when `cap_service_uid` is set, alone: the gateway's uid as a number
 or as its user's name, resolved when the file is loaded (a name that is no user stops the
@@ -581,6 +590,8 @@ log.
 <state_dir>/vms/<id>/meta.json     the guest's record: sizes, times, the last end and its usage, the last CPU reading
 <state_dir>/vms/<id>/work.ext4     its workspace disk (sparse); root's 0600 while it is stopped
 <state_dir>/vms/<id>/console.log   the guest's serial console, its last console_keep_bytes: guest content, root's 0600
+<state_dir>/vms/<id>/console.cut   there when the console was cut to its tail, at any boot since the guest's create: empty, root's 0600
+<state_dir>/kept/<id>/             a deleted guest's console.log and console.cut, and kept.json ({"at_ms","until_ms"}): root's 0700
 <state_dir>/jail/firecracker/<id>/root/   the jail while it runs (the jailer's own layout: <base>/<exec file's name>/<id>/root)
 ```
 
@@ -588,7 +599,52 @@ log.
 its serial port. The runner reads the console's pipe into the file and keeps
 it from growing past twice `console_keep_bytes` (cut to its last
 `console_keep_bytes` when it would, and once more at the end); it is root's
-0600, never logged or shipped, and read with `cat -v`. The proxy's stderr,
+0600, never logged or shipped, and read with `cat -v`. It runs across the
+guest's boots: a create's boot begins it empty and removes `console.cut`; a
+start's goes on from its end, `console.cut` kept (what was dropped stays
+dropped), so a crash's last words are still there after the guest is started
+again. (A start finds no file to go on from in one case: a delete that moved
+the console into the pool, *What a delete keeps*, then failed to remove the
+directory. That start begins a new file, which the guest's reads are served
+from; the kept one is replaced at the next delete that keeps.) Each boot
+first writes one line of the runner's own, `hostside-runner: boot at
+<RFC 3339 UTC>` (to the second; after a newline if the file did not end with
+one, a `\r` at its end included), before anything of the guest's: nothing in
+it is the guest's, though a guest can write the same bytes. The first cut that
+drops bytes makes `console.cut`, so a read knows the start is gone. The writer and
+every read take the guest's console lock, so a read never sees a cut half
+done. The runner serves it to the broker alone (`GET /v1/vms/{id}/console`),
+and the broker to the sandbox's own agent alone (SPEC.md, *The console*).
+
+**What a delete keeps.** A delete with `?keep_until_ms=<unix ms>` in the
+future moves the guest's `console.log` and `console.cut` into
+`<state_dir>/kept/<id>/` with `kept.json`, before the guest's directory
+goes; without it, or with a time past, nothing is kept, as before. The entry
+is built as `kept/.<id>.new` and renamed into place, and its console moves
+last (`kept.json`, then `console.cut`, then `console.log`). A runner that dies
+in a keep leaves a `.new` that has the console with its record, which the next
+trim (the start's) finishes as the keep would have, or one without it, which
+goes: the console is then still in the guest's directory, which the delete,
+failed with the runner, left, and a delete asked again keeps it. A
+`console.cut` that had moved goes back beside it first, so its start stays
+marked as dropped; a keep that fails puts back what it moved the same way. The broker
+sends `keep_until_ms` at every delete its client could still ask after
+(SPEC.md, *The console*). An entry goes at its `until_ms` (a read past it
+finds none, and removes it), and the pool is held to
+`consoles_kept_max_bytes`, the oldest kept going first, at every keep, the
+runner's start, and once a minute: each entry counts its console's bytes and
+4096 more (`kept::ENTRY_BYTES`, for its directory, record and mark), so
+entries of empty consoles are bounded in number too (65536 in the default
+256 MiB). The log says how many bytes were kept and what a trim did, never a
+byte of them. A create of an id removes an entry of it, and a `.new` of it
+a keep left, before the id is claimed: under the pool's lock, which every
+create takes, but no lock on the guests held across it. It fails
+(`internal`, having taken nothing) if they will not go, so a read of the id
+never finds an earlier guest's console as the new one's, and no trim later
+finishes an earlier guest's keep into the id's entry. The pool is the runner's own record: a restart
+keeps it, each entry with its time. It is built to hold what else a deleted
+guest's agent may still read for the broker's retention (HS-59: the last
+session's counters), beside the console. The proxy's stderr,
 too, is drained and counted (lines and bytes: what the log says of it), never
 kept.
 
@@ -893,7 +949,8 @@ The entries are passed to the proxy as they are. `"any_name": true` stands for
 | `POST /v1/vms/{id}/deadline` | `{"deadline_ms"}` | moves the deadline of a running guest (its task re-arms); on a stopped guest it is kept in the record, and a `start` sends its own; further than `max_lifetime_secs` after the session's start is `too_long` | the guest |
 | `PUT /v1/vms/{id}/names` | `{"names":[…],"any_name":false}` | the proxy's policy swapped (`{"op":"policy"}`, `ok` awaited); a guest that is not running is `conflict` | the guest |
 | `PUT /v1/vms/{id}/grants` | `{"grants":{…}}` | replaces live capability grants, bumps the registration generation, and revokes the front when a grant is removed or changed | the guest; a stopped or capability-disabled guest is `conflict` |
-| `DELETE /v1/vms/{id}` | | ends it if it runs; removes its disk and record. Also the way out of a record a call left between two states (its task gone without an answer): `stopping` with its session parked, the end is taken up again; `starting` with no session, whatever still runs in the guest's three cgroups is killed through them (`cgroup.kill`, 5 s for the guest's and 2 s for each side's), the jail and the cgroups go, the slot's registration is cleared and the slot freed. A slot kept from an earlier end (*Ending a guest*) is asked about once more the same way | 204; a directory that will not go is `internal`, and the record stays; `conflict` while a slot is kept for a process that is still there (a survivor of SIGKILL, or of the `cgroup.kill` of an unfinished start) |
+| `GET /v1/vms/{id}/console` | `?tail_bytes=N` | the guest's console: a running or stopped guest's, else a deleted guest's that the pool still keeps; its most recent `console_keep_bytes` at most, and at most the last N | 200, the bytes as they are (`application/octet-stream`), and the header `console-cut: true` or `false`: whether its start is left out (the file was cut to its tail, or N left it out). A guest with no console yet is 200 and empty; `not_found` for an id with neither a guest nor a kept console |
+| `DELETE /v1/vms/{id}` | `?keep_until_ms=<unix ms>` (optional) | ends it if it runs; removes its disk and record, and keeps its console until then (*What a delete keeps*). Also the way out of a record a call left between two states (its task gone without an answer): `stopping` with its session parked, the end is taken up again; `starting` with no session, whatever still runs in the guest's three cgroups is killed through them (`cgroup.kill`, 5 s for the guest's and 2 s for each side's), the jail and the cgroups go, the slot's registration is cleared and the slot freed. A slot kept from an earlier end (*Ending a guest*) is asked about once more the same way | 204; a directory that will not go is `internal`, and the record stays; `conflict` while a slot is kept for a process that is still there (a survivor of SIGKILL, or of the `cgroup.kill` of an unfinished start) |
 | `POST /v1/vms/{id}/open` | `Connection: upgrade`, `Upgrade: hostside-agent` (else `bad_request`) | connects to the agent's port (`CONNECT 2500\n` on `v.sock`, `OK …\n`, a byte at a time), answers 101, then relays bytes both ways until either side closes, reading none | 101, then the agent's protocol (its `ready` frame is the broker's to read) |
 
 **Deadlines**: `deadline_ms` is milliseconds since the Unix epoch on the wire.

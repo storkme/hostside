@@ -377,6 +377,45 @@ async fn stream_out(resp: hyper::Response<hyper::body::Incoming>, json_out: bool
     code
 }
 
+/// A console (SPEC.md, *The console*): its pieces to stdout as they come, and on stderr a
+/// line when its start is left out. 0 when it ended with its last line; 1 otherwise (an error
+/// line, a stream that broke), as for every call that is not a command's.
+async fn console_out(resp: hyper::Response<hyper::body::Incoming>, json_out: bool) -> i32 {
+    let mut so = std::io::stdout();
+    let end = ndjson::follow(resp.into_body(), |l, bytes| {
+        if json_out {
+            let _ = so.write_all(bytes);
+            let _ = so.write_all(b"\n");
+        } else if let Line::Console { data } = l {
+            let _ = so.write_all(data.as_bytes());
+        }
+        let _ = so.flush();
+    })
+    .await;
+    match end {
+        ndjson::End::Cut(cut) => {
+            if cut && !json_out {
+                eprintln!("the console's start is left out: the host keeps its most recent part, or --tail asked for less");
+            }
+            0
+        }
+        ndjson::End::Error { code, message } => {
+            if !json_out {
+                eprintln!("hostside: {code}: {message}");
+            }
+            EXIT_REFUSED
+        }
+        ndjson::End::Exit { .. } => {
+            eprintln!("hostside: the console stream ended with a command's exit line");
+            EXIT_REFUSED
+        }
+        ndjson::End::Broke(why) => {
+            eprintln!("hostside: the console stream ended without its last line: {why}");
+            EXIT_REFUSED
+        }
+    }
+}
+
 /// One command, done. Its exit status.
 async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
     let sock = socket(g).map_err(Error::other)?;
@@ -475,6 +514,14 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
             }
             let resp = c.open(Method::GET, &path, None).await?;
             Ok(stream_out(resp, json_out).await)
+        }
+        Cmd::Console { name, tail } => {
+            let mut path = sb(&name, "/console");
+            if let Some(t) = tail {
+                path.push_str(&format!("?tail_bytes={t}"));
+            }
+            let resp = c.open(Method::GET, &path, None).await?;
+            Ok(console_out(resp, json_out).await)
         }
         Cmd::Run(r) => {
             let mut body = json!({"command": r.argv[0], "args": r.argv[1..]});

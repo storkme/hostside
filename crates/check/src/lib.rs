@@ -136,6 +136,9 @@ impl Finding {
 ///    runner's bound, short of a backward step of the wall clock between the two
 ///    or a row from before the broker kept its start (HS-51). The broker's keep
 ///    times are not set against it.
+/// 9. A broker that serves a deleted sandbox's console for a while (`[logs]
+///    retention_secs` over 0) has a runner that keeps some (`limits.consoles_kept_max_bytes`
+///    over 0).
 ///
 /// A rule that rests on something found wrong is not made: with no runner of
 /// the broker on the runner file's socket, the agents are not checked against
@@ -163,6 +166,19 @@ pub fn check(
         return findings;
     };
     sockets(runner, gateway, &mut findings);
+    // 9. The consoles a delete keeps.
+    if broker.logs.retention_secs > 0 && runner.limits.consoles_kept_max_bytes == 0 {
+        findings.push(Finding::error(
+            File::Runner,
+            "limits.consoles_kept_max_bytes",
+            format!(
+                "0 keeps no deleted guest's console, and the broker serves one for {} s after its sandbox ends ([logs] retention_secs): \
+                 every console read after a delete is broker_logs_gone, though the notice's logs_until says it is kept; \
+                 give the pool room, or set retention_secs = 0",
+                broker.logs.retention_secs
+            ),
+        ));
+    }
     let mut budgets_said = BTreeSet::new();
     for (agent, a) in &broker.agents {
         if broker.runner(agent) == name {

@@ -2,12 +2,19 @@
 //! lines, then exactly one last line, `{"exit_code", "duration_ms"}` (with
 //! `"timed_out": true` when the command reached its timeout) or
 //! `{"error": {...}}`. A stream that ends without one of them broke.
+//!
+//! A console (SPEC.md, *The console*) is the same shape with its own stream's
+//! name, `console`, and its own last line, `{"cut": bool}`.
 
 use serde_json::Value;
 
 #[derive(Debug, PartialEq)]
 pub enum Line {
     Out { stderr: bool, data: String },
+    /// A console's piece.
+    Console { data: String },
+    /// A console's last line: whether its start was dropped.
+    Cut { cut: bool },
     Exit { code: Option<i64>, duration_ms: Option<u64>, timed_out: bool },
     Error { code: String, message: String },
     /// A line of a shape this client does not know: passed over.
@@ -24,8 +31,12 @@ pub fn parse(line: &[u8]) -> Line {
         return match stream {
             "stdout" => Line::Out { stderr: false, data: data.to_string() },
             "stderr" => Line::Out { stderr: true, data: data.to_string() },
+            "console" => Line::Console { data: data.to_string() },
             _ => Line::Other,
         };
+    }
+    if let Some(cut) = v.get("cut").and_then(Value::as_bool) {
+        return Line::Cut { cut };
     }
     if v.get("exit_code").is_some() || v.get("duration_ms").is_some() {
         return Line::Exit {
@@ -69,6 +80,8 @@ impl Splitter {
 pub enum End {
     Exit { code: Option<i64>, duration_ms: Option<u64>, timed_out: bool },
     Error { code: String, message: String },
+    /// A console's last line.
+    Cut(bool),
     /// No last line: the connection broke (why).
     Broke(String),
 }
@@ -92,6 +105,8 @@ pub fn outcome(end: &End) -> (i32, Option<String>) {
             (EXIT_NOT_STARTED, Some("the command could not be started in the sandbox (no exit code)".into()))
         }
         End::Error { code, message } => (EXIT_FAILED, Some(format!("{code}: {message}"))),
+        // No command's stream ends so: one that does is no command's.
+        End::Cut(_) => (EXIT_FAILED, Some("the output stream ended with a console's last line".into())),
         End::Broke(why) => (EXIT_FAILED, Some(format!("the output stream ended without an exit line: {why}"))),
     }
 }
@@ -111,6 +126,7 @@ pub async fn follow(body: hyper::body::Incoming, mut each: impl FnMut(&Line, &[u
         match l {
             Line::Exit { code, duration_ms, timed_out } => *end = Some(End::Exit { code, duration_ms, timed_out }),
             Line::Error { code, message } => *end = Some(End::Error { code, message }),
+            Line::Cut { cut } => *end = Some(End::Cut(cut)),
             _ => {}
         }
     };
@@ -159,6 +175,10 @@ mod tests {
             parse(br#"{"error":{"code":"broker_stream_cap","message":"the stream reached its cap"}}"#),
             Line::Error { code: "broker_stream_cap".into(), message: "the stream reached its cap".into() }
         );
+        assert_eq!(parse(br#"{"stream":"console","data":"[ 0.1] boot\n"}"#), Line::Console { data: "[ 0.1] boot\n".into() });
+        assert_eq!(parse(br#"{"cut":true}"#), Line::Cut { cut: true });
+        assert_eq!(parse(br#"{"cut":false}"#), Line::Cut { cut: false });
+        assert_eq!(parse(br#"{"cut":"yes"}"#), Line::Other);
         assert_eq!(parse(b"not json"), Line::Other);
         assert_eq!(parse(br#"{"stream":"other","data":"x"}"#), Line::Other);
         assert_eq!(parse(br#"{"something":"new"}"#), Line::Other);

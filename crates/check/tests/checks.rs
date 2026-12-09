@@ -640,6 +640,22 @@ fn the_runners_lifetime_covers_the_longest_timeout() {
 }
 
 #[test]
+fn a_broker_that_serves_a_deleted_console_has_a_runner_that_keeps_one() {
+    // 9. The defaults agree (a day, 256 MiB); a runner that keeps none does not.
+    let none = changed(RUNNER, CAPS_ON, &format!("{CAPS_ON}[limits]\nconsoles_kept_max_bytes = 0\n"));
+    let got = findings(BROKER, &none, GATEWAY);
+    assert_eq!(
+        got,
+        ["error: runner.toml: limits.consoles_kept_max_bytes: 0 keeps no deleted guest's console, and the broker serves one for 86400 s after its sandbox ends ([logs] retention_secs): \
+          every console read after a delete is broker_logs_gone, though the notice's logs_until says it is kept; give the pool room, or set retention_secs = 0"]
+    );
+    // A broker that serves none after a delete asks nothing of the pool.
+    let zero = changed(BROKER, "db_path = \":memory:\"", "db_path = \":memory:\"\n[logs]\nretention_secs = 0");
+    let got = findings(&zero, &none, GATEWAY);
+    assert!(got.is_empty(), "{got:#?}");
+}
+
+#[test]
 fn without_a_file_the_checks_that_need_it_are_not_made() {
     let (b, g) = (broker(BROKER), gateway(GATEWAY));
     // No gateway: the menu and the sockets are not looked at; the runner alone still is.

@@ -348,13 +348,47 @@ impl Runner {
             .await
     }
 
-    /// `DELETE /v1/vms/{id}`: 204 (a 404 is as good).
-    pub async fn delete(&self, id: &str) -> Result<(), RunnerError> {
-        let (status, _, bytes) = self.call(Method::DELETE, &format!("/v1/vms/{id}"), None).await?;
+    /// `DELETE /v1/vms/{id}`: 204 (a 404 is as good). With `keep_until_ms`, the runner keeps
+    /// the guest's console until then (`?keep_until_ms=`).
+    pub async fn delete(&self, id: &str, keep_until_ms: Option<i64>) -> Result<(), RunnerError> {
+        let path = match keep_until_ms {
+            Some(ms) => format!("/v1/vms/{id}?keep_until_ms={ms}"),
+            None => format!("/v1/vms/{id}"),
+        };
+        let (status, _, bytes) = self.call(Method::DELETE, &path, None).await?;
         if status.is_success() || status == StatusCode::NOT_FOUND {
             return Ok(());
         }
         Err(Self::refusal(status, &bytes))
+    }
+
+    /// `GET /v1/vms/{id}/console`, `?tail_bytes=N`: whether its start was dropped (the
+    /// runner's `console-cut`), and its bytes, unread (guest content: passed on as lines to
+    /// the sandbox's own agent, never logged, never buffered whole).
+    pub async fn console(&self, id: &str, tail_bytes: Option<u64>) -> Result<Console, RunnerError> {
+        let path = match tail_bytes {
+            Some(n) => format!("/v1/vms/{id}/console?tail_bytes={}", n.min(i64::MAX as u64)),
+            None => format!("/v1/vms/{id}/console"),
+        };
+        let mut req = Request::builder().method(Method::GET).uri(path).header("host", "runner");
+        if let Some(id) = request_id() {
+            req = req.header(REQUEST_ID_HEADER, id);
+        }
+        let req = req
+            .body(Full::new(Bytes::new()))
+            .map_err(|_| RunnerError::Unreachable("a request that does not build".into()))?;
+        let (sender, resp) = self.roundtrip_timeout(req, CALL_TIMEOUT).await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let bytes = read_body(resp.into_body()).await?;
+            return Err(Self::refusal(status, &bytes));
+        }
+        let cut = match resp.headers().get(CONSOLE_CUT_HEADER).and_then(|v| v.to_str().ok()) {
+            Some("true") => true,
+            Some("false") => false,
+            _ => return Err(RunnerError::Unreachable("a console answer without its console-cut".into())),
+        };
+        Ok(Console { cut, body: resp.into_body(), _sender: sender })
     }
 
     /// `POST /v1/vms/{id}/open` with `Connection: upgrade`, `Upgrade:
@@ -386,6 +420,35 @@ impl Runner {
             .await
             .map_err(|_| RunnerError::Unreachable("the upgrade never came".into()))?
             .map_err(|e| RunnerError::Unreachable(format!("the upgrade failed: {e}")))
+    }
+}
+
+/// The runner's header on a console's answer: `true` when its start was dropped.
+pub const CONSOLE_CUT_HEADER: &str = "console-cut";
+
+/// A console's answer from the runner, its body still to read.
+pub struct Console {
+    pub cut: bool,
+    pub body: Incoming,
+    /// The connection's sender, kept while the body is read.
+    _sender: http1::SendRequest<Full<Bytes>>,
+}
+
+impl Console {
+    /// The body's next piece of bytes: `None` at its end, an error when it broke off or
+    /// stalled past [`CALL_TIMEOUT`].
+    pub async fn next(&mut self) -> Option<Result<Bytes, RunnerError>> {
+        loop {
+            let frame = match tokio::time::timeout(CALL_TIMEOUT, self.body.frame()).await {
+                Err(_) => return Some(Err(RunnerError::Unreachable("the runner's console stalled".into()))),
+                Ok(None) => return None,
+                Ok(Some(Err(e))) => return Some(Err(RunnerError::Unreachable(format!("the runner's console broke off: {e}")))),
+                Ok(Some(Ok(f))) => f,
+            };
+            if let Ok(data) = frame.into_data() {
+                return Some(Ok(data));
+            }
+        }
     }
 }
 

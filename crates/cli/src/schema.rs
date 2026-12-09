@@ -143,6 +143,14 @@ const TABLE: &[(&str, Io)] = &[
             ends: &[OWN, TIMED_OUT, NOT_STARTED, (Code(EXIT_FAILED), STREAM_FAILED), USAGE],
         },
     ),
+    (
+        "console",
+        Io {
+            human: "the console's text as it comes (on stderr, a line when its start is left out)",
+            json: "the console's ND-JSON lines as they came, its last `{\"cut\": bool}`",
+            ends: &[DONE, (Code(EXIT_REFUSED), "the broker refused, could not be reached, or the stream broke"), USAGE],
+        },
+    ),
     ("kill", Io { human: "nothing", json: "nothing (the call is the same)", ends: ORDINARY }),
     ("cp", Io { human: "nothing (to a LOCAL of `-`: the file's bytes)", json: "nothing (the call is the same)", ends: ORDINARY }),
     (

@@ -28,6 +28,7 @@ pub const DEFAULT_LIMITS: Limits = Limits {
     halt_ack_secs: 2,
     ready_timeout_secs: 30,
     console_keep_bytes: 1_048_576,
+    consoles_kept_max_bytes: 268_435_456,
 };
 
 /// The default of `cap_front_sock` when `cap_service_uid` is set: the gateway's `[listen]
@@ -189,6 +190,9 @@ pub struct Limits {
     pub ready_timeout_secs: u64,
     /// The last of the console that is kept, in bytes.
     pub console_keep_bytes: usize,
+    /// The most the consoles of deleted guests hold together, in bytes (`kept.rs`): past it
+    /// the oldest kept go first. 0 keeps none.
+    pub consoles_kept_max_bytes: u64,
 }
 
 impl Default for Limits {
@@ -212,6 +216,21 @@ impl Limits {
     /// state filesystem of `total` bytes holds. The disks are sparse and admitted by their
     /// sizes, and the reserve is asked only at a create and a growth: over a filesystem smaller
     /// than the two, guests writing their own admitted disks can fill it.
+    /// A pool of kept consoles with room, but less than one guest's console and its entry: a
+    /// deleted guest's console that the guest filled is dropped as soon as it is kept (0 keeps
+    /// none, as meant).
+    pub fn pool_under_one_console(&self) -> Option<String> {
+        let keep = self.console_keep_bytes as u64;
+        let one = keep + crate::kept::ENTRY_BYTES;
+        (self.consoles_kept_max_bytes > 0 && self.consoles_kept_max_bytes < one).then(|| {
+            format!(
+                "limits.consoles_kept_max_bytes ({}) is less than one kept console, limits.console_keep_bytes ({keep}) and {} for its entry: a deleted guest's console that reached its keep does not fit the pool, and is dropped as soon as it is kept",
+                self.consoles_kept_max_bytes,
+                crate::kept::ENTRY_BYTES
+            )
+        })
+    }
+
     pub fn over_filesystem(&self, total: u64) -> Option<String> {
         let wanted = self.disks_max_bytes.saturating_add(self.state_reserve_bytes);
         (wanted > total).then(|| {
@@ -281,6 +300,7 @@ impl Config {
         if let Ok(total) = linux::statfs_total(&self.state_dir) {
             warnings.extend(self.limits.over_filesystem(total));
         }
+        warnings.extend(self.limits.pool_under_one_console());
         warnings
     }
 
@@ -776,6 +796,28 @@ slots = 8
         cfg.limits.disks_max_bytes = 1;
         cfg.limits.state_reserve_bytes = 1;
         assert!(cfg.warnings().is_empty());
+        // A pool of kept consoles smaller than one console.
+        cfg.limits.consoles_kept_max_bytes = 4096;
+        let said = cfg.warnings();
+        assert!(said.len() == 1 && said[0].contains("consoles_kept_max_bytes (4096)"), "{said:?}");
+        cfg.limits.consoles_kept_max_bytes = 0;
+        assert!(cfg.warnings().is_empty(), "0 keeps none, as meant");
+        cfg.limits.consoles_kept_max_bytes = cfg.limits.console_keep_bytes as u64;
+        assert_eq!(cfg.warnings().len(), 1, "a console that fills its keep, and its entry");
+        cfg.limits.consoles_kept_max_bytes = cfg.limits.console_keep_bytes as u64 + crate::kept::ENTRY_BYTES;
+        assert!(cfg.warnings().is_empty());
+    }
+
+    #[test]
+    fn the_pool_of_kept_consoles_is_256_mib_unless_set() {
+        let cfg: Config = toml::from_str(&text()).unwrap();
+        assert_eq!(cfg.limits.consoles_kept_max_bytes, 268_435_456);
+        let t = text() + "\nlimits = { consoles_kept_max_bytes = 0 }\n";
+        let cfg: Config = toml::from_str(&t).unwrap();
+        assert_eq!(cfg.limits.consoles_kept_max_bytes, 0, "0 keeps none");
+        assert_eq!(cfg.limits.console_keep_bytes, 1_048_576, "the others keep their defaults");
+        let t = text() + "\nlimits = { consoles_kept_max_bytes = -1 }\n";
+        assert!(toml::from_str::<Config>(&t).is_err());
     }
 
     #[test]

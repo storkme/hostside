@@ -227,6 +227,60 @@ async fn new_says_when_the_sandbox_expires() {
     assert_eq!(o.stderr, "", "{o:?}");
 }
 
+/// `console`: the text to stdout, a line on stderr when its start is left out, `--tail`,
+/// `--json`'s lines as they came, a deleted sandbox's within its time, and exit 1 for a
+/// refusal and for a stream that broke.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn console_reads_the_sandboxs_console() {
+    let h = start().await;
+    let sock = h.sock("assistant");
+    let o = hs(&sock, &["new", "--task", "con"]).await;
+    let name = o.stdout.trim().to_string();
+    let set = |bytes: &[u8], cut: bool| {
+        let vm = h.vm_id(&name);
+        let mut f = h.fake.lock().unwrap();
+        let v = f.vms.get_mut(&vm).unwrap();
+        v.console = bytes.to_vec();
+        v.console_cut = cut;
+    };
+    set("[ 0.5] booted \u{e9}\nKernel panic - not syncing\n".as_bytes(), false);
+    h.fake.lock().unwrap().console_piece = 5;
+    let o = hs(&sock, &["console", &name]).await;
+    assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (0, "[ 0.5] booted \u{e9}\nKernel panic - not syncing\n", ""), "{o:?}");
+    // A tail shorter than the console: its start is left out, and said so on stderr alone.
+    let o = hs(&sock, &["console", &name, "--tail", "13"]).await;
+    assert_eq!((o.code, o.stdout.as_str()), (0, " not syncing\n"), "{o:?}");
+    assert!(o.stderr.starts_with("the console's start is left out"), "{o:?}");
+    // --json: the lines as they came, the last one the cut; nothing on stderr.
+    let o = hs(&sock, &["--json", "console", &name, "--tail", "13"]).await;
+    let lines: Vec<Value> = o.stdout.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!((o.code, o.stderr.as_str()), (0, ""), "{o:?}");
+    assert_eq!(lines.last().unwrap(), &json!({"cut": true}), "{o:?}");
+    assert!(lines[..lines.len() - 1].iter().all(|l| l["stream"] == "console"), "{o:?}");
+    // Deleted: still read, within its time.
+    assert_eq!(hs(&sock, &["rm", &name]).await.code, 0);
+    let o = hs(&sock, &["console", &name]).await;
+    assert_eq!((o.code, o.stdout.as_str()), (0, "[ 0.5] booted \u{e9}\nKernel panic - not syncing\n"), "{o:?}");
+    // The host dropped it early: refused, 1.
+    h.fake.lock().unwrap().kept.clear();
+    let o = hs(&sock, &["console", &name]).await;
+    assert!(o.code == 1 && o.stderr.starts_with("hostside: broker_logs_gone: "), "{o:?}");
+    let o = hs(&sock, &["console", "sw-assistant-404"]).await;
+    assert!(o.code == 1 && o.stderr.starts_with("hostside: broker_not_found: "), "{o:?}");
+    // A stream that broke off: what came, then said, and 1.
+    let o = hs(&sock, &["new", "--task", "con2"]).await;
+    let other = o.stdout.trim().to_string();
+    {
+        let vm = h.vm_id(&other);
+        let mut f = h.fake.lock().unwrap();
+        f.vms.get_mut(&vm).unwrap().console = b"0123456789".to_vec();
+        f.console_break = true;
+    }
+    let o = hs(&sock, &["console", &other]).await;
+    assert_eq!(o.code, 1, "{o:?}");
+    assert!(o.stderr.contains("the console stream ended without its last line"), "{o:?}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn new_hints_at_the_agents_timeout_default() {
     // This agent's timeout_default_ms is 7m30s: the hint names it, not 5m.
@@ -962,8 +1016,8 @@ async fn help_schema_completions_and_quiet_ls() {
     let doc: Value = serde_json::from_str(&o.stdout).unwrap_or_else(|e| panic!("{e}: {o:?}"));
     assert_eq!(doc["name"], json!("hostside"));
     assert!(doc["socket"]["rule"].as_array().is_some_and(|r| r.len() == 4), "{doc}");
-    for c in ["ls", "show", "status", "new", "run", "cmds", "logs", "kill", "cp", "profile", "grants", "extend", "resume", "stop", "rm",
-              "forward", "shell", "schema", "completions", "help"] {
+    for c in ["ls", "show", "status", "new", "run", "cmds", "logs", "console", "kill", "cp", "profile", "grants", "extend", "resume", "stop",
+              "rm", "forward", "shell", "schema", "completions", "help"] {
         let c = &doc["commands"][c];
         assert!(c["stdout"]["human"].is_string() && c["stdout"]["json"].is_string(), "{c}");
         assert!(c["exit_codes"].as_array().is_some_and(|e| e[0]["code"] == json!(0) || e[0]["code"].is_null()), "{c}");

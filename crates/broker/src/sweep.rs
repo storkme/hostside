@@ -366,7 +366,7 @@ async fn orphan(app: &Arc<App>, id: &str, seen: &Seen) {
         None => false,
     };
     let deleted = match app.runners_map().get(&seen.runner) {
-        Some(r) => matches!(tokio::time::timeout(crate::agent::waits(ORPHAN_DELETE_WAIT), r.delete(id)).await, Ok(Ok(()))),
+        Some(r) => matches!(tokio::time::timeout(crate::agent::waits(ORPHAN_DELETE_WAIT), r.delete(id, None)).await, Ok(Ok(()))),
         None => false,
     };
     if deleted {

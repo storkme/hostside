@@ -51,7 +51,8 @@ CREATE TABLE IF NOT EXISTS sandboxes (
     grants           TEXT,            -- active capability grant names, JSON array of strings
     cap_enabled      INTEGER NOT NULL DEFAULT 0, -- whether the guest booted with capabilities enabled
     revoked          INTEGER NOT NULL DEFAULT 0, -- sticky operator revoke: never widens again
-    held             INTEGER NOT NULL DEFAULT 0  -- an operator's stop holds it: no resume or delete by the agent, no sweep
+    held             INTEGER NOT NULL DEFAULT 0, -- an operator's stop holds it: no resume or delete by the agent, no sweep
+    logs_until       INTEGER          -- unix s: its console is served until then once it has ended (SPEC.md, *The console*); set once
 );
 -- Commands the broker started, by the agent's id (c-<n>), on their sandbox.
 CREATE TABLE IF NOT EXISTS commands (
@@ -113,6 +114,7 @@ const ADDED: &[(&str, &str, &str)] = &[
     ("sandboxes", "cap_enabled", "INTEGER NOT NULL DEFAULT 0"),
     ("sandboxes", "revoked", "INTEGER NOT NULL DEFAULT 0"),
     ("sandboxes", "held", "INTEGER NOT NULL DEFAULT 0"),
+    ("sandboxes", "logs_until", "INTEGER"),
     ("commands", "status", "TEXT"),
     ("commands", "started_ms", "INTEGER"),
     ("commands", "ended_ms", "INTEGER"),
@@ -168,6 +170,9 @@ pub struct Row {
     pub cap_enabled: bool,
     pub revoked: bool,
     pub held: bool,
+    /// Unix s: once the sandbox has ended for good (a non-persistent one's stop, any one's
+    /// delete), its console is served until then. Set once, never moved.
+    pub logs_until: Option<i64>,
 }
 
 impl Row {
@@ -191,7 +196,7 @@ impl Row {
 const COLS: &str = "id, name, agent, task, session_id, profile, persistent, vcpus, created, last_used, \
                     status, net_since, net_warned, delete_warned, reminded, snapshot_size, \
                     snapshot_expires, cwd, expires_ms, started_ms, tainted, vm_id, runner, timeout_ms, \
-                    env, mem_mb, disk_mb, snapshot_expiry_ms, work, grants, cap_enabled, revoked, held";
+                    env, mem_mb, disk_mb, snapshot_expiry_ms, work, grants, cap_enabled, revoked, held, logs_until";
 
 fn row(r: &SqlRow) -> rusqlite::Result<Row> {
     Ok(Row {
@@ -228,6 +233,7 @@ fn row(r: &SqlRow) -> rusqlite::Result<Row> {
         cap_enabled: r.get(30)?,
         revoked: r.get(31)?,
         held: r.get(32)?,
+        logs_until: r.get(33)?,
     })
 }
 
@@ -591,6 +597,20 @@ impl Db {
             params![id],
         )?;
         Ok(n == 1)
+    }
+
+    /// The row's `logs_until`: the one it has, or `at` now (unix s), written once. Whichever
+    /// comes first of the notice that names it and the delete that keeps the console sets it,
+    /// and the other reads it.
+    pub fn logs_until(&self, id: i64, at: i64) -> rusqlite::Result<Option<i64>> {
+        self.conn.execute(
+            "UPDATE sandboxes SET logs_until = ?1 WHERE id = ?2 AND logs_until IS NULL",
+            params![at, id],
+        )?;
+        self.conn
+            .query_row("SELECT logs_until FROM sandboxes WHERE id = ?1", params![id], |r| r.get(0))
+            .optional()
+            .map(Option::flatten)
     }
 
     pub fn set_status(&self, id: i64, status: &str) -> rusqlite::Result<()> {

@@ -117,6 +117,7 @@ async fn main() {
             }
         }
         println!("audit: kept {} days", cfg.audit.retention_days);
+        println!("logs: a sandbox's console kept {} s after it ends", cfg.logs.retention_secs);
         return;
     }
     for line in &old_names {

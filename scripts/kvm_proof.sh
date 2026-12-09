@@ -628,6 +628,9 @@ timeout_max_ms = 600000
 extend_max_ms = 300000
 mem_mib_default = 512
 disk_mib_default = 1024
+# One persistent sandbox: cap_smoke.py's Phase 1c crashes it and resumes it.
+persistent_allowed = true
+max_persistent = 1
 
 [agents.captest]
 budget = "smoke"
@@ -1427,7 +1430,9 @@ SHEOF
         --hostside-gateway-log /tmp/cap.log \
         --hostside-gateway-metrics http://127.0.0.1:19474/metrics \
         --hostside-gateway-audit /tmp/hostside-gateway-audit.sh \
-        --broker-audit /tmp/broker-audit.sh
+        --broker-audit /tmp/broker-audit.sh \
+        --broker-log /tmp/broker.log \
+        --runner-log /tmp/runner.log
 
     if [ -n "${HOSTSIDE_LIVE_CHECK:-}" ]; then
         run_live_check

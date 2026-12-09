@@ -46,6 +46,10 @@ pub struct BootRequest<'a> {
     pub daemon_entrypoint: Option<String>,
     pub bundle: Option<&'a Path>,
     pub cap_enabled: bool,
+    /// The guest's console lock: the console's reader takes it for each write.
+    pub console_lock: console::Lock,
+    /// A create's boot: the console starts empty. A start's goes on after the last boot's.
+    pub fresh_console: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -464,7 +468,7 @@ impl RealLauncher {
             }
         };
         let console_path = Jail::console_path(&cfg.state_dir, req.id);
-        let (_counts, console_task) = console::spawn(con, console_path, cfg.limits.console_keep_bytes);
+        let (_counts, console_task) = console::spawn(con, console_path, cfg.limits.console_keep_bytes, req.console_lock.clone(), req.fresh_console);
         // The guest does not outlive its proxy or cap_front (killed for flooding, or crashed):
         // the guest is killed with it, and ends as a crash.
         proxy::end_the_guest_with_its_proxy(proxy.exit_watch(), exit_rx.clone(), pidfd.clone());
@@ -790,6 +794,7 @@ pub struct RecordedBoot {
     pub daemon_entrypoint: Option<String>,
     pub bundle: Option<PathBuf>,
     pub cap_enabled: bool,
+    pub fresh_console: bool,
 }
 
 /// What the fake launcher and its guests share.
@@ -878,6 +883,7 @@ impl Launcher for FakeLauncher {
                 daemon_entrypoint: req.daemon_entrypoint.clone(),
                 bundle: req.bundle.map(Path::to_path_buf),
                 cap_enabled: req.cap_enabled,
+                fresh_console: req.fresh_console,
             });
             let b = self.state.behaviours.lock().unwrap().clone();
             tokio::time::sleep(b.boot_delay).await;

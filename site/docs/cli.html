@@ -120,8 +120,8 @@ listener</em>). <code>hostside</code> takes the first of:</p>
 <h2 id="output-and-exit-status">Output and exit status</h2>
 <p>Output is for a person by default: aligned columns, sizes in KiB, MiB and
 GiB, durations as <code>4m30s</code>, times as how long ago or how soon. <code>--json</code> prints
-the broker's JSON as it came instead (for <code>run</code> and <code>logs</code>, its ND-JSON
-lines), and on a refusal also prints the broker's error body on stdout.</p>
+the broker's JSON as it came instead (for <code>run</code>, <code>logs</code> and <code>console</code>, its
+ND-JSON lines), and on a refusal also prints the broker's error body on stdout.</p>
 <p>A refusal is one line on stderr, the broker's code and message, with its
 extra fields and the HTTP status:</p>
 <pre tabindex="0"><code>hostside: broker_quota: the agent's running cap is reached (cap: running, scope: agent) [HTTP 403]
@@ -130,7 +130,7 @@ hostside: broker_grant_refused: the grant "git.push" was refused: unknown_capabi
 <p>The second is a create whose grant the host's gateway refused: <code>grant</code> is
 one the create named, <code>word</code> the gateway's reason or <code>unavailable</code> (the
 runner has no capability setup), and the message carries a short gloss.</p>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th>exit</th><th>when</th></tr></thead><tbody><tr><td>0</td><td>done</td></tr><tr><td>1</td><td>the broker refused, or could not be reached: every command but an attached <code>run</code>, <code>logs</code> and <code>shell</code>, which exit 255 for it (<code>forward</code>: its listener could not be set up)</td></tr><tr><td>2</td><td>a usage error</td></tr><tr><td>the command's own</td><td><code>run</code>, <code>logs</code> and <code>shell</code> exit with the command's exit status (<code>shell</code>: 128 + n for a command ended by signal n)</td></tr><tr><td>124</td><td><code>run</code> or <code>logs</code>: the command reached its timeout and was killed</td></tr><tr><td>127</td><td><code>run</code> or <code>logs</code>: the command could not be started (no exit code); <code>shell</code>: the image has no <code>/usr/local/bin/hostside-pty</code></td></tr><tr><td>129, 131, 143</td><td><code>shell</code>: hostside itself was ended by SIGHUP (or the local terminal's input ended), SIGQUIT or SIGTERM, before the session opened or during it; the shell there was hung up</td></tr><tr><td>130</td><td><code>run</code>: interrupted by Ctrl-C (the command was sent SIGTERM); <code>shell</code>: ended by SIGINT, as above</td></tr><tr><td>255</td><td>an attached <code>run</code>, <code>logs</code> and <code>shell</code>: hostside, the broker or the stream failed (as ssh does): no socket, a refusal before the stream, an error line on the stream, a stream that broke; <code>shell</code> also when it disconnected (<code>~.</code>)</td></tr></tbody></table></div>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>exit</th><th>when</th></tr></thead><tbody><tr><td>0</td><td>done</td></tr><tr><td>1</td><td>the broker refused, or could not be reached: every command but an attached <code>run</code>, <code>logs</code> and <code>shell</code>, which exit 255 for it (<code>forward</code>: its listener could not be set up; <code>console</code>: also a stream that broke)</td></tr><tr><td>2</td><td>a usage error</td></tr><tr><td>the command's own</td><td><code>run</code>, <code>logs</code> and <code>shell</code> exit with the command's exit status (<code>shell</code>: 128 + n for a command ended by signal n)</td></tr><tr><td>124</td><td><code>run</code> or <code>logs</code>: the command reached its timeout and was killed</td></tr><tr><td>127</td><td><code>run</code> or <code>logs</code>: the command could not be started (no exit code); <code>shell</code>: the image has no <code>/usr/local/bin/hostside-pty</code></td></tr><tr><td>129, 131, 143</td><td><code>shell</code>: hostside itself was ended by SIGHUP (or the local terminal's input ended), SIGQUIT or SIGTERM, before the session opened or during it; the shell there was hung up</td></tr><tr><td>130</td><td><code>run</code>: interrupted by Ctrl-C (the command was sent SIGTERM); <code>shell</code>: ended by SIGINT, as above</td></tr><tr><td>255</td><td>an attached <code>run</code>, <code>logs</code> and <code>shell</code>: hostside, the broker or the stream failed (as ssh does): no socket, a refusal before the stream, an error line on the stream, a stream that broke; <code>shell</code> also when it disconnected (<code>~.</code>)</td></tr></tbody></table></div>
 <p>Durations are <code>90</code> (seconds), <code>500ms</code>, <code>30s</code>, <code>10m</code>, <code>2h</code>, <code>1h30m</code>, <code>2d</code>.
 Sizes are <code>512M</code>, <code>512MiB</code>, <code>2G</code>, <code>1.5GiB</code> (all 1024-based); for <code>--mem</code> and
 <code>--disk</code> a bare number is MiB. Sizes are shown in MiB and GiB.</p>
@@ -226,6 +226,21 @@ command ends, as <code>run</code> does), and a signal
 <pre tabindex="0"><code class="language-sh"><span class="hl-var">id</span><span class="hl-punct">=</span><span class="hl-punct">$(</span>hostside run sw-dev-1 --detach -- make -j2<span class="hl-punct">)</span>
 hostside logs sw-dev-1 <span class="hl-string">"</span><span class="hl-var">$id</span><span class="hl-string">"</span> --tail 4K
 hostside kill sw-dev-1 <span class="hl-string">"</span><span class="hl-var">$id</span><span class="hl-string">"</span> --signal INT
+</code></pre>
+<p><strong><code>console BOX [--tail SIZE]</code></strong>: the sandbox's serial console, as the host
+keeps it: the kernel's and the boot's lines, and a crash's last words, across
+a persistent sandbox's resumes (each boot begun by a line
+<code>hostside-runner: boot at &lt;time&gt;</code>). It is read once, not followed: at most the most recent part the host keeps (1 MiB
+by default), or its last <code>SIZE</code> bytes. It answers while the sandbox runs,
+while it is stopped, and for a while after it ends and is deleted (a day by
+default; the <code>stopped</code> or <code>done</code> notice's <code>logs_until</code> says until when), so
+a crash's cause can be read after the broker has deleted the sandbox. When
+the console's start is left out, a line on stderr says so (<code>--json</code> prints
+the lines as they came, the last <code>{"cut": true}</code>). A sandbox past its time
+is <code>broker_not_found</code>; one whose console the host dropped early (its room
+for them was full) is <code>broker_logs_gone</code>. Exit 0, or 1 for a refusal or a
+stream that broke (SPEC.md, <em>The console</em>).</p>
+<pre tabindex="0"><code class="language-sh">hostside console sw-dev-1 --tail 4K
 </code></pre>
 <p><strong><code>cp SRC DST</code></strong>: one side is <code>BOX:PATH</code>.</p>
 <ul>

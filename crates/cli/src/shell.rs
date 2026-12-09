@@ -133,7 +133,8 @@ async fn wait_ready(c: &Client, name: &str, id: &str) -> Result<String, ReadyFai
                     return Err(ReadyFail::Err(Error::other(format!("the helper ended (exit code {code}): {}", said.trim()))));
                 }
                 Line::Error { code, message } => return Err(ReadyFail::Err(Error::other(format!("the helper's log: {code}: {message}")))),
-                Line::Other => {}
+                // A console's lines are no command's: passed over, as an unknown line is.
+                Line::Console { .. } | Line::Cut { .. } | Line::Other => {}
             }
         }
     }

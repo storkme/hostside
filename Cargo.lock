@@ -450,6 +450,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "flate2",
+ "futures-util",
  "hostside-proto",
  "hostsided",
  "http-body-util",

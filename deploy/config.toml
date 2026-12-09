@@ -84,6 +84,15 @@ delete_delay_ms = 2000        # after a non-persistent sandbox stops
 [audit]
 retention_days = 30
 
+# A sandbox's serial console (SPEC.md, *The console*) is served to its own agent
+# while it runs, while it is stopped, and this long after it ends and is
+# deleted: a stopped notice of a non-persistent sandbox and a done notice of a
+# delete say until when (logs_until). The runner keeps the deleted ones in a
+# pool of its own (consoles_kept_max_bytes in runner.toml); 0 here serves none
+# after the delete.
+[logs]
+retention_secs = 86400
+
 # Caps live on budgets; agents share them through `budget`. Omitted = not
 # capped. An agent with no `budget` has one of its own that sets nothing.
 [budgets.assistant]

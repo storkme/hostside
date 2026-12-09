@@ -42,8 +42,8 @@ export HOSTSIDE_SOCK=$HOSTSIDE_HOLD_DIR/dev/api.sock
 
 Output is for a person by default: aligned columns, sizes in KiB, MiB and
 GiB, durations as `4m30s`, times as how long ago or how soon. `--json` prints
-the broker's JSON as it came instead (for `run` and `logs`, its ND-JSON
-lines), and on a refusal also prints the broker's error body on stdout.
+the broker's JSON as it came instead (for `run`, `logs` and `console`, its
+ND-JSON lines), and on a refusal also prints the broker's error body on stdout.
 
 A refusal is one line on stderr, the broker's code and message, with its
 extra fields and the HTTP status:
@@ -60,7 +60,7 @@ runner has no capability setup), and the message carries a short gloss.
 | exit | when |
 |---|---|
 | 0 | done |
-| 1 | the broker refused, or could not be reached: every command but an attached `run`, `logs` and `shell`, which exit 255 for it (`forward`: its listener could not be set up) |
+| 1 | the broker refused, or could not be reached: every command but an attached `run`, `logs` and `shell`, which exit 255 for it (`forward`: its listener could not be set up; `console`: also a stream that broke) |
 | 2 | a usage error |
 | the command's own | `run`, `logs` and `shell` exit with the command's exit status (`shell`: 128 + n for a command ended by signal n) |
 | 124 | `run` or `logs`: the command reached its timeout and was killed |
@@ -198,6 +198,24 @@ command ends, as `run` does), and a signal
 id=$(hostside run sw-dev-1 --detach -- make -j2)
 hostside logs sw-dev-1 "$id" --tail 4K
 hostside kill sw-dev-1 "$id" --signal INT
+```
+
+**`console BOX [--tail SIZE]`**: the sandbox's serial console, as the host
+keeps it: the kernel's and the boot's lines, and a crash's last words, across
+a persistent sandbox's resumes (each boot begun by a line
+`hostside-runner: boot at <time>`). It is read once, not followed: at most the most recent part the host keeps (1 MiB
+by default), or its last `SIZE` bytes. It answers while the sandbox runs,
+while it is stopped, and for a while after it ends and is deleted (a day by
+default; the `stopped` or `done` notice's `logs_until` says until when), so
+a crash's cause can be read after the broker has deleted the sandbox. When
+the console's start is left out, a line on stderr says so (`--json` prints
+the lines as they came, the last `{"cut": true}`). A sandbox past its time
+is `broker_not_found`; one whose console the host dropped early (its room
+for them was full) is `broker_logs_gone`. Exit 0, or 1 for a refusal or a
+stream that broke (SPEC.md, *The console*).
+
+```sh
+hostside console sw-dev-1 --tail 4K
 ```
 
 **`cp SRC DST`**: one side is `BOX:PATH`.

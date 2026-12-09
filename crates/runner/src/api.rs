@@ -2,13 +2,14 @@
 //! broker alone (a peer whose uid is not the configured one is closed before
 //! a byte is read), and `open`, which relays bytes to the agent without
 //! reading them. Handlers call the runtime; nothing here logs a name a
-//! guest asked for, a byte of a body, or a line of a console.
+//! guest asked for, a byte of a body, or a line of a console (which
+//! `console` passes to the broker as it is, unread).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, MatchedPath, Path, State};
+use axum::extract::{DefaultBodyLimit, MatchedPath, Path, RawQuery, State};
 use axum::http::{header, HeaderMap, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
@@ -301,12 +302,52 @@ async fn grants(State(rt): State<Shared>, Path(id): Path<String>, body: JR<Grant
     to_its_end(async move { ok(rt.set_grants(&id, b.grants).await?) }).await
 }
 
-async fn delete_vm(State(rt): State<Shared>, Path(id): Path<String>) -> R {
+/// A query of `name=value` pairs, every name one of `known` and given once, every value a
+/// whole number: what the runner's two queries are (`keep_until_ms`, `tail_bytes`).
+fn numbers(query: Option<&str>, known: &[&str]) -> Result<Vec<(String, i64)>, ApiError> {
+    let mut out: Vec<(String, i64)> = Vec::new();
+    for pair in query.unwrap_or("").split('&').filter(|p| !p.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let Some(name) = known.iter().find(|n| **n == k) else {
+            return Err(ApiError::bad_request(format!("the query takes {}", known.join(" and "))));
+        };
+        if out.iter().any(|(n, _)| n == name) {
+            return Err(ApiError::bad_request(format!("{name} is given twice")));
+        }
+        let n: i64 = v.parse().map_err(|_| ApiError::bad_request(format!("{name} is a whole number")))?;
+        out.push((name.to_string(), n));
+    }
+    Ok(out)
+}
+
+/// `DELETE /v1/vms/{id}`, and with `?keep_until_ms=<unix ms>` the console is kept until then.
+async fn delete_vm(State(rt): State<Shared>, Path(id): Path<String>, RawQuery(query): RawQuery) -> R {
+    let keep_until_ms = numbers(query.as_deref(), &["keep_until_ms"])?.first().map(|(_, n)| *n);
     to_its_end(async move {
-        rt.delete(&id).await?;
+        rt.delete_keeping(&id, keep_until_ms).await?;
         Ok(StatusCode::NO_CONTENT.into_response())
     })
     .await
+}
+
+/// The header that says whether a console's start was dropped: `true` or `false`.
+pub const CONSOLE_CUT_HEADER: &str = "console-cut";
+
+/// `GET /v1/vms/{id}/console`, `?tail_bytes=N`: the console's bytes as they are (guest
+/// content: passed, never read), and [`CONSOLE_CUT_HEADER`].
+async fn console(State(rt): State<Shared>, Path(id): Path<String>, RawQuery(query): RawQuery) -> R {
+    let tail = match numbers(query.as_deref(), &["tail_bytes"])?.first() {
+        Some((_, n)) if *n < 0 => return Err(ApiError::bad_request("tail_bytes is a whole number")),
+        Some((_, n)) => Some(*n as u64),
+        None => None,
+    };
+    let read = rt.console(&id, tail)?;
+    let mut response = Response::new(Body::from(read.bytes));
+    response.headers_mut().insert(header::CONTENT_TYPE, header::HeaderValue::from_static("application/octet-stream"));
+    response
+        .headers_mut()
+        .insert(CONSOLE_CUT_HEADER, header::HeaderValue::from_static(if read.cut { "true" } else { "false" }));
+    Ok(response)
 }
 
 /// `POST /v1/vms/{id}/open` with `Connection: upgrade` and `Upgrade: sb-agent`: the agent's
@@ -411,6 +452,7 @@ pub fn router(rt: Shared) -> Router {
         .route("/v1/vms/{id}/names", put(names))
         .route("/v1/vms/{id}/grants", put(grants))
         .route("/v1/vms/{id}/open", post(open))
+        .route("/v1/vms/{id}/console", get(console))
         .fallback(fallback)
         .layer(axum::middleware::from_fn(json_errors))
         .layer(axum::middleware::from_fn(call_log))

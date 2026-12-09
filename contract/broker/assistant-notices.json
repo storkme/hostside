@@ -166,6 +166,7 @@
             "at": "2026-11-08T12:00:00Z",
             "id": 2,
             "idle_min": 11,
+            "logs_until": "2026-11-09T12:00:00Z",
             "persistent": false,
             "reason": "idle",
             "sandbox": "sw-assistant-1",

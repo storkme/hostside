@@ -1005,8 +1005,13 @@ async fn sandbox_op(
         (&Method::GET, ["commands", _, "logs"]) => "logs",
         (&Method::POST, ["commands", _, "kill"]) => "kill",
         (&Method::POST, ["stream"]) => "stream",
+        (&Method::GET, ["console"]) => "console",
         _ => return Err(BrokerError::not_allowed()),
     };
+    if meta.op == "console" {
+        // Read of a deleted sandbox too, within its retention: its own lookup.
+        return console(ctx, meta, name, q).await;
+    }
     let app = &ctx.app;
     let row = app.own(&ctx.agent, name)?;
     meta.sandbox = Some(row.name.clone());
@@ -2623,6 +2628,133 @@ async fn logs(
     Ok(lines(ctx, row, &cid, ag, 0, slot, None, Kind::Logs))
 }
 
+/// `GET …/console`, `?tail_bytes=N` (SPEC.md, *The console*): the sandbox's serial console
+/// as the runner keeps it, a snapshot, in a command's line shapes: `{"stream": "console",
+/// "data"}` lines, then `{"cut": bool}`, the last line, which a stream that broke lacks. The
+/// caller's own sandbox alone (another agent's is none): one it can see, or one deleted whose
+/// `logs_until` has not passed. A read of what the runner should keep and does not (its pool
+/// dropped it early) is `broker_logs_gone`. A long call, as a file read is. The bytes are
+/// guest content: passed on, never logged, never in a notice.
+async fn console(ctx: &Ctx, meta: &mut Meta, name: &str, q: &Query) -> Result<Response, BrokerError> {
+    let app = &ctx.app;
+    if !rules::valid_id(name) {
+        return Err(BrokerError::bad("names must match ^[A-Za-z0-9_-]+$"));
+    }
+    let tail = match q.get("tail_bytes") {
+        None => None,
+        Some(s) => Some(s.parse::<u64>().map_err(|_| BrokerError::bad("tail_bytes is a whole number of bytes"))?),
+    };
+    let row = app
+        .db()
+        .one(
+            &format!("agent = ?1 AND name = ?2 AND ({VISIBLE} OR (status = 'deleted' AND logs_until > ?3))"),
+            params![&*ctx.agent, name, now()],
+        )?
+        .ok_or_else(|| BrokerError::not_found("sandbox"))?;
+    meta.sandbox = Some(row.name.clone());
+    let deleted = row.status == "deleted";
+    if !deleted {
+        app.touch(row.id);
+    }
+    let id = row.vm_id.clone().ok_or_else(|| BrokerError::not_found("sandbox"))?;
+    let runner = app.runner_of(&row)?;
+    let slot = app.long_call(&ctx.agent)?;
+    let read = meta
+        .timings
+        .timed("runner", async { unless_gone(&meta.hangup, runner.console(&id, tail)).await })
+        .await;
+    let con = match read {
+        None => return Err(BrokerError::client_gone()),
+        Some(Ok(c)) => c,
+        Some(Err(crate::runner::RunnerError::Refused { status, code, .. })) if code == "not_found" => {
+            return Err(console_not_found(&row, status))
+        }
+        // A read changes nothing, whatever the runner says: never `runner_err`, whose
+        // `not_found` marks the row gone.
+        Some(Err(e)) => return Err(crate::runner::map_err(e, "a console read")),
+    };
+    Ok(console_lines(ctx, &row, con, slot))
+}
+
+/// The runner's `not_found` to a console read, answered without touching the row: a read
+/// never marks a sandbox gone or ends it. A sandbox whose `logs_until` is still to come
+/// ended for good and its console was to be kept: the host dropped it (its pool's room), or
+/// never had it to keep (a guest that vanished, a runner from before the console). A
+/// sandbox that is gone or deleted (past its time, as the gate let through) is none. A
+/// sandbox the table has as live is the runner's failure: one built before the console call
+/// answers every guest so, and a guest that has just vanished the sweep will mark gone.
+fn console_not_found(row: &Row, status: u16) -> BrokerError {
+    if row.logs_until.is_some_and(|u| u > now()) {
+        return BrokerError::logs_gone("the host no longer keeps this sandbox's console: it keeps the most recent within its room");
+    }
+    if row.status == "gone" || row.status == "deleted" {
+        return BrokerError::not_found("sandbox");
+    }
+    warn!(
+        sandbox = %row.name,
+        runner_status = status,
+        "the runner answered not_found to a console read of a sandbox the table has: a runner from before the console call (it is served once the runner restarts), or a guest that has just ended (the sweep will see)"
+    );
+    BrokerError::runner_failed(status, "not_found", "a console read")
+}
+
+/// The console's bytes as lines: each piece the runner sends, decoded as a command's output
+/// is ([`take_text`], an incomplete character carried to the next), then the rest of the
+/// carry and the `cut` line. A body that breaks off ends the stream without its last line.
+fn console_lines(ctx: &Ctx, row: &Row, con: crate::runner::Console, slot: tokio::sync::OwnedSemaphorePermit) -> Response {
+    struct State {
+        con: crate::runner::Console,
+        carry: Vec<u8>,
+        ended: bool,
+        fin: Finish,
+    }
+    let line = |v: Value| {
+        let mut b = serde_json::to_vec(&v).expect("a line serializes");
+        b.push(b'\n');
+        Bytes::from(b)
+    };
+    let fin = Finish::new(ctx, "console", row, 0, slot);
+    let state = State { con, carry: Vec::new(), ended: false, fin };
+    let s = futures_util::stream::unfold(state, move |mut st| async move {
+        if st.ended {
+            return None;
+        }
+        loop {
+            let out = match st.con.next().await {
+                Some(Ok(piece)) => {
+                    let text = take_text(&mut st.carry, &piece);
+                    if text.is_empty() {
+                        continue;
+                    }
+                    line(json!({"stream": "console", "data": text}))
+                }
+                None => {
+                    st.ended = true;
+                    let rest = std::mem::take(&mut st.carry);
+                    let mut b = Vec::new();
+                    if !rest.is_empty() {
+                        b.extend_from_slice(&line(json!({"stream": "console", "data": String::from_utf8_lossy(&rest)})));
+                    }
+                    b.extend_from_slice(&line(json!({"cut": st.con.cut})));
+                    Bytes::from(b)
+                }
+                Some(Err(e)) => {
+                    st.ended = true;
+                    let why = match e {
+                        crate::runner::RunnerError::Unreachable(why) => why,
+                        crate::runner::RunnerError::Refused { code, .. } => code,
+                    };
+                    warn!(sandbox = %st.fin.sandbox, error = %why, "a console read broke off: its stream ends without its last line");
+                    return Some((Err(std::io::Error::other("the runner's console broke off")), st));
+                }
+            };
+            st.fin.sent += out.len() as u64;
+            return Some((Ok::<Bytes, std::io::Error>(out), st));
+        }
+    });
+    streamed(Body::from_stream(s), "application/x-ndjson")
+}
+
 /// What a `Lines` stream is: an attached command's (`plain` on a guest whose
 /// workspace cannot keep a detached command's log), or a logs read.
 #[derive(Clone, Copy)]
@@ -3195,6 +3327,7 @@ mod tests {
             cap_enabled: false,
             revoked: false,
             held: false,
+            logs_until: None,
         }
     }
 

@@ -543,6 +543,37 @@ pub enum Commands {
     },
 
     #[command(
+        about = "The sandbox's serial console: what its kernel and boot wrote, kept by the host",
+        long_about = "The sandbox's serial console as the host keeps it: the kernel's and the \
+                      boot's lines, and a crash's last words. Its most recent part, at most \
+                      what the host keeps of one (console_keep_bytes), or its last SIZE bytes \
+                      (`--tail 4K`). It is read once, not followed. It answers while the \
+                      sandbox runs, while it is stopped, and for a while after it ends and is \
+                      deleted (a day by default; a notice's logs_until says until when). When \
+                      the start was dropped, a line on stderr says so.\n\
+                      \n\
+                      hostside console sw-dev-1\n\
+                      hostside console sw-dev-1 --tail 4K",
+        after_long_help = "Exit status: 0 the console was read whole; 1 the broker refused \
+                          (broker_not_found: no such sandbox, or its console's time ran out; \
+                          broker_logs_gone: the host dropped it early), could not be reached, \
+                          or the stream broke; 2 a usage error."
+    )]
+    Console {
+        #[arg(value_name = "BOX", help = "the sandbox")]
+        name: String,
+        #[arg(
+            long,
+            value_name = "SIZE",
+            value_parser = size,
+            help = "the last SIZE bytes of the console (e.g. 4K)",
+            long_help = "Only the last SIZE bytes of what the host keeps of the console. \
+                         A size: 4K, 1M (1024-based); a bare number is bytes."
+        )]
+        tail: Option<u64>,
+    },
+
+    #[command(
         about = "Send a signal to a running command (default TERM)",
         long_about = "Sends a signal to a running command in the sandbox: by number (1 to \
                       64) or by name, with or without SIG (HUP, INT, QUIT, KILL, USR1, \
@@ -933,6 +964,7 @@ pub enum Cmd {
     Run(Run),
     Cmds { name: String, id: Option<String> },
     Logs { name: String, id: String, tail: Option<u64> },
+    Console { name: String, tail: Option<u64> },
     Kill { name: String, id: String, signal: Option<i64> },
     Cp { from: Loc, to: Loc },
     Profile { name: String, profile: String },
@@ -1124,6 +1156,7 @@ impl Commands {
             Commands::Shell { exec, argv } => Cmd::Shell(Run { detach: false, argv, ..exec.into_run() }),
             Commands::Cmds { name, id } => Cmd::Cmds { name, id },
             Commands::Logs { name, id, tail } => Cmd::Logs { name, id, tail },
+            Commands::Console { name, tail } => Cmd::Console { name, tail },
             Commands::Kill { name, id, signal } => Cmd::Kill { name, id, signal },
             Commands::Cp { src, dst } => {
                 let (from, to) = (loc(&src), loc(&dst));
@@ -1208,8 +1241,8 @@ impl NewOpts {
 /// The command words, clap's `help` among them: what tells [`normalise`] where the command
 /// word is. A test keeps the list equal to the tree.
 const COMMANDS: &[&str] = &[
-    "ls", "show", "status", "new", "run", "cmds", "logs", "kill", "cp", "profile", "grants", "extend", "resume", "stop", "rm",
-    "forward", "shell", "schema", "completions", "help",
+    "ls", "show", "status", "new", "run", "cmds", "logs", "console", "kill", "cp", "profile", "grants", "extend", "resume", "stop",
+    "rm", "forward", "shell", "schema", "completions", "help",
 ];
 
 /// `argv` (the program's name first) with `--eli5` where it prints the help meant: one before
@@ -1736,6 +1769,9 @@ mod tests {
         assert_eq!(cmd("cmds sw-a-1"), Cmd::Cmds { name: "sw-a-1".into(), id: None });
         assert_eq!(cmd("cmds sw-a-1 c-2"), Cmd::Cmds { name: "sw-a-1".into(), id: Some("c-2".into()) });
         assert_eq!(cmd("logs sw-a-1 c-2 --tail 4K"), Cmd::Logs { name: "sw-a-1".into(), id: "c-2".into(), tail: Some(4096) });
+        assert_eq!(cmd("console sw-a-1"), Cmd::Console { name: "sw-a-1".into(), tail: None });
+        assert_eq!(cmd("console sw-a-1 --tail 1M"), Cmd::Console { name: "sw-a-1".into(), tail: Some(1 << 20) });
+        assert_eq!(cmd("console sw-a-1 --tail 300"), Cmd::Console { name: "sw-a-1".into(), tail: Some(300) });
         assert_eq!(cmd("kill sw-a-1 c-2 --signal KILL"), Cmd::Kill { name: "sw-a-1".into(), id: "c-2".into(), signal: Some(9) });
         assert_eq!(cmd("kill sw-a-1 c-2"), Cmd::Kill { name: "sw-a-1".into(), id: "c-2".into(), signal: None });
         assert!(err("kill sw-a-1 c-2 --signal FOO").contains("--signal"), "{}", err("kill sw-a-1 c-2 --signal FOO"));
@@ -1755,6 +1791,7 @@ mod tests {
         assert_eq!(cmd("ls -q"), Cmd::Ls { quiet: true });
         assert_eq!(cmd("ls --quiet"), Cmd::Ls { quiet: true });
         assert!(err("logs sw-a-1 c-2 --tail soon").contains("is not a size"), "{}", err("logs sw-a-1 c-2 --tail soon"));
+        assert!(err("console sw-a-1 --tail soon").contains("is not a size"), "{}", err("console sw-a-1 --tail soon"));
         assert!(err("cp").contains("<SRC> <DST>"), "{}", err("cp"));
     }
 

@@ -99,6 +99,9 @@ pub struct Runtime {
     /// Bytes of the disks being made by creates in flight: counted by `check_space` before the
     /// guests are in the map, so that two creates at once cannot both pass `disks_max_bytes`.
     reserved: std::sync::Mutex<u64>,
+    /// The pool of deleted guests' consoles (`kept.rs`): held by every keep, trim and read of
+    /// it, so none of them crosses another.
+    kept: Mutex<()>,
 }
 
 /// The slots (uids and CIDs) and the memory budget their holders have taken: one lock, so a
@@ -130,6 +133,8 @@ pub struct Guest {
     /// without the turn, so two writes at once must not interleave, and the last rename is
     /// always of the latest record.
     persisting: Mutex<()>,
+    /// Its console's lock (`console.rs`): the console's writer, a read, and a delete's keep.
+    pub console_lock: crate::console::Lock,
 }
 
 /// The temporary records' names: one per write, never two writes on one file.
@@ -161,6 +166,7 @@ impl Guest {
             live: Mutex::new(None),
             ending: Mutex::new(None),
             persisting: Mutex::new(()),
+            console_lock: crate::console::new_lock(),
         }
     }
 
@@ -243,6 +249,7 @@ impl Runtime {
             guests: RwLock::new(HashMap::new()),
             slots: Mutex::new(slots),
             reserved: std::sync::Mutex::new(0),
+            kept: Mutex::new(()),
         })
     }
 
@@ -586,6 +593,7 @@ impl Runtime {
         cap_enabled: bool,
         principal: Option<Principal>,
         grants: serde_json::Value,
+        fresh_console: bool,
     ) -> Result<(), crate::launcher::BootError> {
         let req = BootRequest {
             id: &guest.id,
@@ -598,6 +606,8 @@ impl Runtime {
             daemon_entrypoint,
             bundle,
             cap_enabled,
+            console_lock: guest.console_lock.clone(),
+            fresh_console,
         };
         let booted = self.launcher.boot(req).await?;
         let (deadline_tx, deadline_rx) = watch::channel(deadline);
@@ -684,23 +694,49 @@ impl Runtime {
         let _turn = guest.turn.try_lock().expect("a new guest's turn is free");
         // The disk's bytes, reserved until the guest is in the map, where they are counted.
         self.check_space(size)?;
-        // The id is claimed under the map's write lock, before any slot is taken: of two creates
-        // of one id, one is `exists` and takes nothing.
+        // The id is claimed under the pool's lock, taken first and held to the claim (its order
+        // everywhere: pool, then map). Every create takes it, so creates are one at a time from
+        // the checks to the claim: of two creates of one id, one is `exists` and takes nothing,
+        // and what the map says at the checks still holds at the claim (only a create and the
+        // start's reconcile put a guest in the map). A console kept of an earlier guest of this
+        // id goes between the two, under the pool's lock but with no lock on the map held across
+        // its filesystem work: a read of the id never finds that console as this guest's
+        // (`console` falls to the pool while the guest has none of its own), and a keep, which
+        // takes the pool's lock too, never runs beside it. A delete keeps its guest's console
+        // before it takes the guest out of the map, so once the checks find no guest of the id,
+        // the keep of any earlier one is done and its entry is the one that goes here. If it
+        // will not go, the create fails, having taken nothing.
         {
+            let _pool = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+            let refused = {
+                let map = self.guests.read().unwrap();
+                if map.contains_key(&req.id) {
+                    Some(ApiError::exists("a guest of this id is already there"))
+                } else if self.slot_kept_by(&req.id) {
+                    // A slot kept under this id, with no guest of it in the map, is an earlier
+                    // guest's whose process survived SIGKILL. Judged under the map's lock and
+                    // the pool's: a create of the same id that is under way has its claim in
+                    // the map before it takes a slot, so its slot is never mistaken for a
+                    // survivor's (it is `exists`).
+                    Some(ApiError::conflict("a process of an earlier guest of this id survived SIGKILL: its slot and jail stay until the runner restarts"))
+                } else {
+                    None
+                }
+            };
+            if let Some(e) = refused {
+                self.unreserve(size);
+                return Err(e);
+            }
+            if let Err(e) = crate::kept::remove(&self.cfg.state_dir, &req.id) {
+                self.unreserve(size);
+                tracing::error!(id = %req.id, error = %e, "an earlier guest's kept console would not go: the create is refused");
+                return Err(ApiError::internal("a console kept of an earlier guest of this id could not be removed"));
+            }
             let mut map = self.guests.write().unwrap();
             if map.contains_key(&req.id) {
                 drop(map);
                 self.unreserve(size);
                 return Err(ApiError::exists("a guest of this id is already there"));
-            }
-            // A slot kept under this id, with no guest of it in the map, is an earlier
-            // guest's whose process survived SIGKILL. Judged here, under the map's lock: a
-            // create of the same id that is under way has its claim in the map before it
-            // takes a slot, so its slot is never mistaken for a survivor's (it is `exists`).
-            if self.slot_kept_by(&req.id) {
-                drop(map);
-                self.unreserve(size);
-                return Err(ApiError::conflict("a process of an earlier guest of this id survived SIGKILL: its slot and jail stay until the runner restarts"));
             }
             map.insert(req.id.clone(), guest.clone());
         }
@@ -788,6 +824,7 @@ impl Runtime {
                 req.cap_enabled,
                 principal,
                 grants,
+                true, // a create's boot: the console starts empty
             )
             .await;
         if booted.is_err() && req.cap_enabled {
@@ -884,6 +921,7 @@ impl Runtime {
                 req.cap_enabled,
                 principal,
                 grants,
+                false, // a start's: the console goes on after the earlier boots'
             )
             .await;
         if booted.is_err() && req.cap_enabled {
@@ -1077,6 +1115,13 @@ impl Runtime {
     }
 
     pub async fn delete(&self, id: &str) -> Result<(), ApiError> {
+        self.delete_keeping(id, None).await
+    }
+
+    /// `delete`, and with `keep_until_ms` (a time to come) its console is kept until then
+    /// (`kept.rs`): moved into the pool before the directory goes. A console that is not kept
+    /// (a pool that will not take it) is said in the log, and the delete goes on.
+    pub async fn delete_keeping(&self, id: &str, keep_until_ms: Option<i64>) -> Result<(), ApiError> {
         let guest = self.get(id)?;
         let _turn = self.turn_of(&guest).await?;
         let mut tried = false;
@@ -1099,6 +1144,9 @@ impl Runtime {
             self.free_slots_of(id);
             guest.update(|m| m.slot = None);
             guest.persist();
+        }
+        if let Some(until) = keep_until_ms.filter(|&u| u > now_ms()) {
+            self.keep_console(&guest, until);
         }
         if let Err(e) = std::fs::remove_dir_all(&guest.dir) {
             if guest.dir.exists() {
@@ -1137,6 +1185,74 @@ impl Runtime {
         });
         guest.persist();
         Ok(())
+    }
+
+    /// A guest's console (`GET /v1/vms/{id}/console`): its last `console_keep_bytes` at most,
+    /// and at most `tail` when one is asked, and whether its start was dropped. A guest the
+    /// runner has is read from its directory (nothing yet, before its first boot's console
+    /// opens: empty); a deleted one from the pool, until its time. `not_found` when neither
+    /// has it. Taken under the console's lock, never the guest's turn: a read waits on no call.
+    pub fn console(&self, id: &str, tail: Option<u64>) -> Result<crate::console::Snapshot, ApiError> {
+        if !valid_id(id) {
+            return Err(ApiError::bad_request("an id is ^[a-z0-9][a-z0-9-]{0,39}$"));
+        }
+        let keep = self.cfg.limits.console_keep_bytes as u64;
+        let io = |e: std::io::Error| {
+            tracing::error!(id, error = %e, "a console was not read");
+            ApiError::internal("the console could not be read")
+        };
+        let guest = self.guests.read().unwrap().get(id).cloned();
+        if let Some(guest) = &guest {
+            let _l = guest.console_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(read) = crate::console::read(&guest.dir, keep, tail).map_err(io)? {
+                return Ok(read);
+            }
+        }
+        // Not in its directory: kept by a delete (one whose directory would not go leaves the
+        // guest in the map, its console in the pool), or never made.
+        let kept = {
+            let _pool = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+            crate::kept::read(&self.cfg.state_dir, id, now_ms(), keep, tail).map_err(io)?
+        };
+        match (kept, guest) {
+            (Some(read), _) => Ok(read),
+            (None, Some(_)) => Ok(crate::console::Snapshot { bytes: Vec::new(), cut: false }),
+            (None, None) => Err(ApiError::not_found("no such guest, and no console kept of one")),
+        }
+    }
+
+    /// Moves a deleted guest's console into the pool until `until_ms`, then trims the pool.
+    fn keep_console(&self, guest: &Arc<Guest>, until_ms: i64) {
+        let id = guest.id.as_str();
+        let _pool = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+        let kept = {
+            let _l = guest.console_lock.lock().unwrap_or_else(|e| e.into_inner());
+            crate::kept::keep(&self.cfg.state_dir, id, &guest.dir, now_ms(), until_ms)
+        };
+        match kept {
+            Ok(Some(bytes)) => tracing::info!(id, bytes, until_ms, "its console is kept"),
+            Ok(None) => {}
+            Err(e) => tracing::warn!(id, error = %e, "its console was not kept"),
+        }
+        self.trim_kept_locked();
+    }
+
+    /// The pool of kept consoles, trimmed: what is past its time goes, then the oldest while it
+    /// holds more than `consoles_kept_max_bytes`. At every keep, at the start, and once a minute.
+    pub fn trim_kept(&self) {
+        let _pool = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+        self.trim_kept_locked();
+    }
+
+    fn trim_kept_locked(&self) {
+        match crate::kept::trim(&self.cfg.state_dir, now_ms(), self.cfg.limits.consoles_kept_max_bytes) {
+            Ok(t) => {
+                if t.finished + t.expired + t.over_cap + t.broken > 0 {
+                    tracing::info!(finished = t.finished, expired = t.expired, over_cap = t.over_cap, broken = t.broken, bytes = t.bytes, "kept consoles trimmed");
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "the kept consoles were not trimmed"),
+        }
     }
 
     pub async fn set_deadline(&self, id: &str, deadline_ms: i64) -> Result<GuestView, ApiError> {
@@ -1416,6 +1532,7 @@ impl Runtime {
             }
         }
         tracing::info!(guests = found, jails = removed, cgroups = gone, still_running = stuck.len(), "reconciled the state the last runner left");
+        self.trim_kept();
     }
 
     /// The slot of a guest's uid, of its proxy's, or of its `hostside-gateway-front`'s.

@@ -62,6 +62,8 @@ fn pin(v: &mut Value) {
                     ("at" | "created_at" | "last_used_at" | "expires_at" | "started_at" | "ended_at", true) => {
                         *x = json!("2026-11-08T12:00:00Z")
                     }
+                    // A day after, as the default retention has it.
+                    ("logs_until", true) => *x = json!("2026-11-09T12:00:00Z"),
                     // A measured time (the broker's clock between a command's
                     // start and its exit): pinned, like the dates. A
                     // session's usage is the runner's, and stays.

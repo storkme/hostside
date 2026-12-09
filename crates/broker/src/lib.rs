@@ -393,6 +393,24 @@ impl App {
     pub(crate) fn notice(&self, agent: &str, mut body: Value) {
         let t = now();
         body["at"] = rfc3339(t).into();
+        // A sandbox that has ended for good is told until when its console is served: a
+        // non-persistent one's `stopped` (it is deleted next), and any `done` of a delete.
+        // A persistent one's `stopped` says nothing: its console lives as long as it does.
+        let ends = match (body["type"].as_str(), body["action"].as_str()) {
+            (Some("stopped"), _) => true,
+            (Some("done"), Some("delete")) => true,
+            _ => false,
+        };
+        if ends {
+            let row = body["sandbox"]
+                .as_str()
+                .and_then(|name| self.db().one("agent = ?1 AND name = ?2", params![agent, name]).ok().flatten());
+            if let Some(row) = row.filter(|r| body["type"] == "done" || !r.persistent) {
+                if let Some(until) = self.logs_until(row.id) {
+                    body["logs_until"] = rfc3339(until).into();
+                }
+            }
+        }
         match self.db().insert_notice(agent, t, &body) {
             Ok(id) => info!(agent, id, kind = %body["type"], sandbox = %body["sandbox"], "notice"),
             Err(e) => error!(error = %e, agent, "notice not stored"),
@@ -756,13 +774,36 @@ impl App {
         self.notice(&row.agent, body);
     }
 
+    /// The row's `logs_until` (unix s): the one it has, else now plus `[logs] retention_secs`,
+    /// written once. `None` only when the table cannot be read or written (logged).
+    pub(crate) fn logs_until(&self, id: i64) -> Option<i64> {
+        let at = now().saturating_add(i64::try_from(self.cfg.logs.retention_secs).unwrap_or(i64::MAX));
+        match self.db().logs_until(id, at) {
+            Ok(until) => until,
+            Err(e) => {
+                error!(error = %e, "logs_until not written");
+                None
+            }
+        }
+    }
+
+    /// What a delete of the row asks the runner to keep its console until (unix ms): the
+    /// row's `logs_until`. A create the client never heard the name of keeps nothing.
+    fn keep_until_ms(&self, row: &Row, cause: &'static str) -> Option<i64> {
+        if matches!(cause, end::CREATE_FAILED | end::CREATE_UNDONE) {
+            return None;
+        }
+        self.logs_until(row.id).map(|s| s.saturating_mul(1000))
+    }
+
     /// What follows any stop: a non-persistent sandbox has nothing to resume,
     /// so its guest and row are deleted; a persistent one keeps its workspace.
+    /// Its console is kept for `[logs] retention_secs` (its `logs_until`).
     pub(crate) async fn after_stop(&self, row: &Row) {
         if row.persistent {
             return;
         }
-        if self.delete_guest(row).await {
+        if self.delete_guest(row, self.keep_until_ms(row, end::STOP)).await {
             let _ = self.db().set_status(row.id, "deleted");
             info!(sandbox = %row.name, "deleted after its stop (not persistent)");
         }
@@ -777,11 +818,12 @@ impl App {
         });
     }
 
-    /// `DELETE /v1/vms/{id}` on the row's guest; a guest already gone counts.
-    async fn delete_guest(&self, row: &Row) -> bool {
+    /// `DELETE /v1/vms/{id}` on the row's guest, its console kept until `keep_until_ms`; a
+    /// guest already gone counts.
+    async fn delete_guest(&self, row: &Row, keep_until_ms: Option<i64>) -> bool {
         let Some(runner) = self.runner_of(row).ok() else { return false };
         let Some(id) = row.vm_id.as_deref() else { return false };
-        match runner.delete(id).await {
+        match runner.delete(id, keep_until_ms).await {
             Ok(()) => true,
             Err(e) => {
                 warn!(sandbox = %row.name, code = "delete", "the runner could not delete the guest");
@@ -793,7 +835,9 @@ impl App {
 
     /// Delete a sandbox: if it runs, its guest is stopped and the usage
     /// ledgered first (SPEC's sweep requires it), the end counted under
-    /// `cause`, then the guest and the row.
+    /// `cause`, then the guest and the row. Its console is kept for
+    /// `[logs] retention_secs` (its `logs_until`), but a failed or undone
+    /// create's, whose name its client never had.
     pub(crate) async fn delete_row(&self, row: &Row, cause: &'static str) -> Result<(), BrokerError> {
         if row.status == "running" {
             let _ = self.stop_session(row, cause).await?;
@@ -801,7 +845,7 @@ impl App {
         let runner = self.runner_of(row)?;
         let id = row.vm_id.clone().ok_or_else(BrokerError::internal)?;
         runner
-            .delete(&id)
+            .delete(&id, self.keep_until_ms(row, cause))
             .await
             .map_err(|e| self.runner_err(row, e, "a delete"))?;
         self.db().set_status(row.id, "deleted")?;

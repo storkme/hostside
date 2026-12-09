@@ -35,6 +35,9 @@ pub struct Config {
     /// The private audit (ADR-0009): how long its rows are kept.
     #[serde(default)]
     pub audit: AuditCfg,
+    /// What of a sandbox is kept after it ends (its console): for how long.
+    #[serde(default)]
+    pub logs: LogsCfg,
     /// Extra secret shapes (regexes, matched over bytes, ASCII mode).
     #[serde(default)]
     pub secret_patterns_extra: Vec<String>,
@@ -226,6 +229,21 @@ pub struct AuditCfg {
 impl Default for AuditCfg {
     fn default() -> Self {
         AuditCfg { retention_days: 30 }
+    }
+}
+
+/// What of a sandbox is kept after it ends, and for how long (SPEC.md, *The console*).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct LogsCfg {
+    /// A sandbox's console is served this long after its end (its `logs_until`): after a
+    /// non-persistent one's stop, or any one's delete. 0 keeps nothing after the delete.
+    pub retention_secs: u64,
+}
+
+impl Default for LogsCfg {
+    fn default() -> Self {
+        LogsCfg { retention_secs: 86_400 }
     }
 }
 
@@ -1519,6 +1537,19 @@ mod tests {
         let set = Config::parse(&with("timeout_max_ms = 900000\nextend_max_ms = 60000\nmem_mib_default = 1024")).unwrap();
         let s = &set.agents["assistant"];
         assert_eq!((s.timeout_max_ms, s.extend_max_ms, s.mem_mib_default), (900_000, 60_000, 1024));
+    }
+
+    #[test]
+    fn a_console_is_kept_a_day_after_its_sandbox_ends_unless_logs_says() {
+        assert_eq!(Config::parse(BASE).unwrap().logs.retention_secs, 86_400);
+        let set = Config::parse(&format!("{BASE}\n[logs]\nretention_secs = 3600\n")).unwrap();
+        assert_eq!(set.logs.retention_secs, 3600);
+        // 0 serves none after the delete: the operator's to choose.
+        let none = Config::parse(&format!("{BASE}\n[logs]\nretention_secs = 0\n")).unwrap();
+        assert_eq!(none.logs.retention_secs, 0);
+        for bad in ["retention_days = 1", "retention_secs = -1", "retention_secs = \"1d\""] {
+            assert!(Config::parse(&format!("{BASE}\n[logs]\n{bad}\n")).is_err(), "{bad}");
+        }
     }
 
     #[test]

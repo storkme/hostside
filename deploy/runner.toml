@@ -67,4 +67,7 @@ max_lifetime_secs = 691200
 halt_grace_secs = 10
 halt_ack_secs = 2
 ready_timeout_secs = 30
-console_keep_bytes = 1048576
+console_keep_bytes = 1048576       # of a guest's serial console, the most recent this many bytes
+consoles_kept_max_bytes = 268435456  # the consoles of deleted guests, kept for the broker's [logs]
+                                     # retention_secs, all together, each counted 4096 bytes more;
+                                     # the oldest go first past it (0: none)

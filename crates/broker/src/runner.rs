@@ -630,6 +630,13 @@ fn failed_call(status: u16, code: &str, message: &str, word: Option<&str>, what:
 /// no capability name goes to the shared logs (G-9, as proposal 0004's
 /// acceptance tests hold).
 pub fn map_create_err(e: RunnerError, agent: &str, sandbox: &str, grants: &[String], runner: &str) -> BrokerError {
+    map_grant_refused(e, agent, sandbox, grants, runner, "a create", "the gateway refused a grant of a create")
+}
+
+/// A runner's `grant_refused` for one of `grants` as the broker's own refusal (409), the log and
+/// the fallback naming `what` (a create, a grants change, a resume). The same for every call:
+/// the gateway judges all grants before it changes any, so nothing was applied.
+pub fn map_grant_refused(e: RunnerError, agent: &str, sandbox: &str, grants: &[String], runner: &str, what: &str, how_refused: &str) -> BrokerError {
     if let RunnerError::Refused { status, code, message, grant } = &e {
         let refused = |grant: &str, word: &'static str, gloss: &'static str, how: &str| {
             error!(agent = %agent, sandbox = %sandbox, runner = %runner, word = %word, runner_status = status, how);
@@ -639,14 +646,14 @@ pub fn map_create_err(e: RunnerError, agent: &str, sandbox: &str, grants: &[Stri
             if let Some((grant, word)) = grant {
                 if grants.iter().any(|g| g == grant) {
                     if let Some((word, gloss)) = grant_word::closed(word) {
-                        return refused(grant, word, gloss, "the gateway refused a grant of a create");
+                        return refused(grant, word, gloss, how_refused);
                     }
                 }
             }
             // Not passed on: 502 with the runner's words as they came, here alone.
-            return failed_call(*status, code, message, word_of(grant), "a create");
+            return failed_call(*status, code, message, word_of(grant), what);
         }
-        if code == "no_capabilities" {
+        if what == "a create" && code == "no_capabilities" {
             if let Some(grant) = grants.first() {
                 let (word, gloss) = grant_word::closed(grant_word::UNAVAILABLE).expect("a closed word");
                 return refused(grant, word, gloss, "the runner has no capability setup (its cap_* keys are missing): a grant of a create cannot be registered");
@@ -655,7 +662,7 @@ pub fn map_create_err(e: RunnerError, agent: &str, sandbox: &str, grants: &[Stri
             return BrokerError::runner_failed(*status, code, "a create");
         }
     }
-    map_err(e, "a create")
+    map_err(e, what)
 }
 
 #[cfg(test)]

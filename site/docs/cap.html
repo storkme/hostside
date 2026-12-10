@@ -362,6 +362,11 @@ the grant</strong>: a misspelt constraint is an error, never one that is
 silently off. So does <code>repos</code> on a route whose upstream is not a
 <code>github_app</code>: nothing there would hold a call to it.</li>
 </ul></li>
+<li><strong>Narrowed for one sandbox.</strong> A client of the broker may narrow a grant's
+scope per sandbox with <code>narrow</code> (<a href="spec.html">SPEC.md</a>, <em>Narrowing a
+grant's scope</em>); the broker checks the narrow against the configured
+scope and registers the effective one here, which the gateway judges as
+it judges any scope, against the menu.</li>
 <li><strong><code>repos</code></strong>: a list of <code>owner/repo</code>, or, in that one form, a whole
 owner: <code>owner/*</code>. No other pattern. Names are compared lowercased, a
 trailing <code>.git</code> taken off. Where the menu's entry has <code>repos</code> of its

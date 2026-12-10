@@ -279,7 +279,7 @@ The three numbers above are constants today, not config keys. The unit sets <cod
 broker maps a name to its guest and current session internally. One version
 prefix, <code>/v1</code>, for everything. JSON in, JSON out, except the file and stream
 bodies noted.</p>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th>method</th><th>path</th><th>body / query</th><th>returns</th></tr></thead><tbody><tr><td>POST</td><td><code>/v1/sandboxes</code></td><td>see <em>Create</em></td><td>the sandbox object, 201</td></tr><tr><td>GET</td><td><code>/v1/sandboxes</code></td><td></td><td><code>{"sandboxes": [sandbox…]}</code>, the caller's only</td></tr><tr><td>GET</td><td><code>/v1/sandboxes/{name}</code></td><td></td><td>the sandbox object</td></tr><tr><td>DELETE</td><td><code>/v1/sandboxes/{name}</code></td><td></td><td>204; stops it first if it's running (its usage ledgered), and removes its workspace; <code>broker_held</code> (409) while an operator holds it (<em>Control socket</em>)</td></tr><tr><td>POST</td><td><code>/v1/sandboxes/{name}/stop</code></td><td></td><td>the sandbox object plus <code>usage</code> for the session just stopped: <code>{"active_cpu_ms", "duration_ms", "ingress_bytes", "egress_bytes"}</code> (null fields if nothing ran); a persistent one keeps its workspace</td></tr><tr><td>POST</td><td><code>/v1/sandboxes/{name}/resume</code></td><td>optional <code>{"disk_mib": n}</code> (<code>disk_mb</code>, the old name, kept for now), and <code>{"grants": ["&lt;name&gt;"…]}</code> or <code>{"grant_set": "&lt;name&gt;"}</code> (a selection of the stored grants; see <em>Resume</em>)</td><td>the sandbox object, booted on its kept workspace (see <em>Resume</em>); <code>broker_held</code> (409) while an operator holds it (<em>Control socket</em>)</td></tr><tr><td>POST</td><td><code>/v1/sandboxes/{name}/extend</code></td><td><code>{"ms": n}</code></td><td>the sandbox object; clamped, and refused once the session has reached its maximum lifetime (see <em>Limits</em>)</td></tr><tr><td>PUT</td><td><code>/v1/sandboxes/{name}/profile</code></td><td><code>{"profile": "&lt;name&gt;"}</code></td><td>the sandbox object; see <em>Network</em></td></tr><tr><td>PUT</td><td><code>/v1/sandboxes/{name}/grants</code></td><td><code>{"grants": ["&lt;name&gt;"…]}</code> or <code>{"grant_set": "&lt;name&gt;"}</code></td><td>the sandbox object; see <em>Capabilities</em></td></tr><tr><td>PUT</td><td><code>/v1/sandboxes/{name}/files?cwd=&lt;dir&gt;</code></td><td>tar.gz body, ≤ 32 MiB: directories, regular files and symlinks that stay inside (<code>git archive</code>'s own tar is taken; docs/engine.md, <em>files_put</em>)</td><td>204; refused while the profile is allow-all</td></tr><tr><td>GET</td><td><code>/v1/sandboxes/{name}/files?path=&lt;p&gt;&amp;cwd=&lt;dir&gt;</code></td><td></td><td>the file's bytes (<code>application/octet-stream</code>)</td></tr><tr><td>POST</td><td><code>/v1/sandboxes/{name}/commands</code></td><td>see <em>Commands</em></td><td>an ND-JSON stream, or <code>{"id", "status"}</code> when <code>detach</code></td></tr><tr><td>POST</td><td><code>/v1/sandboxes/{name}/stream</code></td><td><code>Upgrade: hostside-stream</code>; <code>?unix=&lt;path&gt;</code> or <code>?port=&lt;n&gt;</code></td><td>101 and a raw bidirectional byte stream; see <em>Stream</em></td></tr><tr><td>GET</td><td><code>/v1/sandboxes/{name}/commands</code></td><td></td><td><code>{"commands": [command…]}</code>, newest first</td></tr><tr><td>GET</td><td><code>/v1/sandboxes/{name}/commands/{id}</code></td><td><code>?wait=true</code> or <code>?wait=&lt;s&gt;</code></td><td>the command object</td></tr><tr><td>GET</td><td><code>/v1/sandboxes/{name}/commands/{id}/logs</code></td><td><code>?tail_bytes=N</code></td><td>an ND-JSON stream</td></tr><tr><td>GET</td><td><code>/v1/sandboxes/{name}/console</code></td><td><code>?tail_bytes=N</code></td><td>an ND-JSON stream of the sandbox's serial console, a snapshot; also of a deleted sandbox until its <code>logs_until</code> (see <em>The console</em>)</td></tr><tr><td>GET</td><td><code>/v1/sandboxes/{name}/network</code></td><td></td><td><code>{"live", "names", "caps"}</code>: the names its session's proxy granted and refused and its capability calls, counted; also of a deleted sandbox until its <code>logs_until</code> (see <em>The network counts</em>)</td></tr><tr><td>POST</td><td><code>/v1/sandboxes/{name}/commands/{id}/kill</code></td><td>optional <code>{"signal": n}</code> (15)</td><td>204</td></tr><tr><td>GET</td><td><code>/v1/notices</code></td><td><code>?wait=&lt;s&gt;</code></td><td><code>{"notices": [notice…]}</code>, unacked ones for this listener (long-poll, at most 120 s)</td></tr><tr><td>POST</td><td><code>/v1/notices/{id}/ack</code></td><td></td><td>204; ack once the notice is <strong>durably recorded on the agent's side</strong> (see <em>Notices</em>)</td></tr><tr><td>GET</td><td><code>/v1/status</code></td><td></td><td>see below</td></tr></tbody></table></div>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>method</th><th>path</th><th>body / query</th><th>returns</th></tr></thead><tbody><tr><td>POST</td><td><code>/v1/sandboxes</code></td><td>see <em>Create</em></td><td>the sandbox object, 201</td></tr><tr><td>GET</td><td><code>/v1/sandboxes</code></td><td></td><td><code>{"sandboxes": [sandbox…]}</code>, the caller's only</td></tr><tr><td>GET</td><td><code>/v1/sandboxes/{name}</code></td><td></td><td>the sandbox object</td></tr><tr><td>DELETE</td><td><code>/v1/sandboxes/{name}</code></td><td></td><td>204; stops it first if it's running (its usage ledgered), and removes its workspace; <code>broker_held</code> (409) while an operator holds it (<em>Control socket</em>)</td></tr><tr><td>POST</td><td><code>/v1/sandboxes/{name}/stop</code></td><td></td><td>the sandbox object plus <code>usage</code> for the session just stopped: <code>{"active_cpu_ms", "duration_ms", "ingress_bytes", "egress_bytes"}</code> (null fields if nothing ran); a persistent one keeps its workspace</td></tr><tr><td>POST</td><td><code>/v1/sandboxes/{name}/resume</code></td><td>optional <code>{"disk_mib": n}</code> (<code>disk_mb</code>, the old name, kept for now), and <code>{"grants": ["&lt;name&gt;"…]}</code> or <code>{"grant_set": "&lt;name&gt;"}</code> (a selection of the stored grants; see <em>Resume</em>), and <code>narrow</code> (see <em>Narrowing a grant's scope</em>)</td><td>the sandbox object, booted on its kept workspace (see <em>Resume</em>); <code>broker_held</code> (409) while an operator holds it (<em>Control socket</em>)</td></tr><tr><td>POST</td><td><code>/v1/sandboxes/{name}/extend</code></td><td><code>{"ms": n}</code></td><td>the sandbox object; clamped, and refused once the session has reached its maximum lifetime (see <em>Limits</em>)</td></tr><tr><td>PUT</td><td><code>/v1/sandboxes/{name}/profile</code></td><td><code>{"profile": "&lt;name&gt;"}</code></td><td>the sandbox object; see <em>Network</em></td></tr><tr><td>PUT</td><td><code>/v1/sandboxes/{name}/grants</code></td><td><code>{"grants": ["&lt;name&gt;"…]}</code> or <code>{"grant_set": "&lt;name&gt;"}</code>, and optionally <code>narrow</code> (see <em>Narrowing a grant's scope</em>)</td><td>the sandbox object; see <em>Capabilities</em></td></tr><tr><td>PUT</td><td><code>/v1/sandboxes/{name}/files?cwd=&lt;dir&gt;</code></td><td>tar.gz body, ≤ 32 MiB: directories, regular files and symlinks that stay inside (<code>git archive</code>'s own tar is taken; docs/engine.md, <em>files_put</em>)</td><td>204; refused while the profile is allow-all</td></tr><tr><td>GET</td><td><code>/v1/sandboxes/{name}/files?path=&lt;p&gt;&amp;cwd=&lt;dir&gt;</code></td><td></td><td>the file's bytes (<code>application/octet-stream</code>)</td></tr><tr><td>POST</td><td><code>/v1/sandboxes/{name}/commands</code></td><td>see <em>Commands</em></td><td>an ND-JSON stream, or <code>{"id", "status"}</code> when <code>detach</code></td></tr><tr><td>POST</td><td><code>/v1/sandboxes/{name}/stream</code></td><td><code>Upgrade: hostside-stream</code>; <code>?unix=&lt;path&gt;</code> or <code>?port=&lt;n&gt;</code></td><td>101 and a raw bidirectional byte stream; see <em>Stream</em></td></tr><tr><td>GET</td><td><code>/v1/sandboxes/{name}/commands</code></td><td></td><td><code>{"commands": [command…]}</code>, newest first</td></tr><tr><td>GET</td><td><code>/v1/sandboxes/{name}/commands/{id}</code></td><td><code>?wait=true</code> or <code>?wait=&lt;s&gt;</code></td><td>the command object</td></tr><tr><td>GET</td><td><code>/v1/sandboxes/{name}/commands/{id}/logs</code></td><td><code>?tail_bytes=N</code></td><td>an ND-JSON stream</td></tr><tr><td>GET</td><td><code>/v1/sandboxes/{name}/console</code></td><td><code>?tail_bytes=N</code></td><td>an ND-JSON stream of the sandbox's serial console, a snapshot; also of a deleted sandbox until its <code>logs_until</code> (see <em>The console</em>)</td></tr><tr><td>GET</td><td><code>/v1/sandboxes/{name}/network</code></td><td></td><td><code>{"live", "names", "caps"}</code>: the names its session's proxy granted and refused and its capability calls, counted; also of a deleted sandbox until its <code>logs_until</code> (see <em>The network counts</em>)</td></tr><tr><td>POST</td><td><code>/v1/sandboxes/{name}/commands/{id}/kill</code></td><td>optional <code>{"signal": n}</code> (15)</td><td>204</td></tr><tr><td>GET</td><td><code>/v1/notices</code></td><td><code>?wait=&lt;s&gt;</code></td><td><code>{"notices": [notice…]}</code>, unacked ones for this listener (long-poll, at most 120 s)</td></tr><tr><td>POST</td><td><code>/v1/notices/{id}/ack</code></td><td></td><td>204; ack once the notice is <strong>durably recorded on the agent's side</strong> (see <em>Notices</em>)</td></tr><tr><td>GET</td><td><code>/v1/status</code></td><td></td><td>see below</td></tr></tbody></table></div>
 <p><strong>A call that needs the guest, on a sandbox that isn't running</strong>, is
 refused with <code>broker_not_running</code> (409): a command, an extend, a profile
 change, files, and (step 3) <strong>a command's logs</strong>, which live in the guest.
@@ -361,6 +361,7 @@ grants. An explicit <code>"grants": []</code> is a selection of none, and does n
 fall back to the default. An unknown grant or set is <code>broker_widen</code> (403). Stored grants are
 used on resume, with removed config grants dropped; a resume body may select
 only a subset.</p>
+<p><code>narrow</code> is optional (HS-64): see <em>Narrowing a grant's scope</em>.</p>
 <p><strong>Commands</strong> body:</p>
 <pre tabindex="0"><code class="language-json"><span class="hl-punct">{</span><span class="hl-key">"command"</span><span class="hl-punct">:</span> <span class="hl-string">"npm"</span><span class="hl-punct">,</span> <span class="hl-key">"args"</span><span class="hl-punct">:</span> <span class="hl-punct">[</span><span class="hl-string">"test"</span><span class="hl-punct">]</span><span class="hl-punct">,</span> <span class="hl-key">"cwd"</span><span class="hl-punct">:</span> <span class="hl-string">"/work/sandbox"</span><span class="hl-punct">,</span>
  <span class="hl-key">"env"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span><span class="hl-punct">}</span><span class="hl-punct">,</span> <span class="hl-key">"sudo"</span><span class="hl-punct">:</span> <span class="hl-keyword">false</span><span class="hl-punct">,</span> <span class="hl-key">"timeout_ms"</span><span class="hl-punct">:</span> <span class="hl-number">600000</span><span class="hl-punct">,</span> <span class="hl-key">"detach"</span><span class="hl-punct">:</span> <span class="hl-keyword">false</span><span class="hl-punct">}</span>
@@ -944,8 +945,67 @@ a runner with no capability setup it fails too, <code>broker_upstream</code> (50
 log names the runner and its missing <code>cap_*</code> keys. The word is a create's
 alone: a resume whose grant the gateway refused is answered as before,
 <code>broker_upstream</code> with <code>upstream_status</code> 502 and <code>upstream_code</code>
-<code>boot_failed</code> (a change of grants is <code>internal</code>, as it always was), and the
+<code>boot_failed</code> (a change of grants the gateway refuses for a grant it sent is <code>broker_grant_refused</code> (409) and the guest keeps running and its grants, as the gateway judges every grant before it changes any; any other failure of a change of grants is <code>internal</code>, and fails closed by stopping the guest, as it always did), and the
 runner's words stay in the broker's log.</p>
+<h3 id="narrowing-a-grants-scope">Narrowing a grant's scope</h3>
+<p>A grant's scope (which repositories, which branch prefix, which values a
+placeholder may take) comes from the agent's config alone. A create, a
+<code>PUT …/grants</code> and a resume may carry <strong><code>narrow</code></strong>, which narrows it for
+that sandbox: an object keyed by grant name, each value a scope object in
+the vocabulary the config's <code>scope</code> uses for that grant.</p>
+<pre tabindex="0"><code class="language-json"><span class="hl-punct">{</span><span class="hl-key">"grant_set"</span><span class="hl-punct">:</span> <span class="hl-string">"push"</span><span class="hl-punct">,</span> <span class="hl-key">"narrow"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span><span class="hl-key">"git.push"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span><span class="hl-key">"repos"</span><span class="hl-punct">:</span> <span class="hl-punct">[</span><span class="hl-string">"org/the-fork"</span><span class="hl-punct">]</span><span class="hl-punct">,</span> <span class="hl-key">"branch_prefix"</span><span class="hl-punct">:</span> <span class="hl-string">"bot/job-42/"</span><span class="hl-punct">}</span><span class="hl-punct">}</span><span class="hl-punct">}</span>
+</code></pre>
+<ul>
+<li>The grants it names must be among those the request selects (on a
+resume with no selection, the stored ones); otherwise, or when it or a
+value of it is malformed, <code>broker_bad_request</code> (400), the message naming
+the grant and the key.</li>
+<li>Each key must be within the agent's configured scope for the grant,
+else <code>broker_widen</code> (403), e.g. <code>narrow."git.push".repos: "other/x" is not within this agent's scope for git.push</code>. The broker does not hold the
+gateway's menu, so it judges by the key's name: <code>repos</code> entries
+(<code>owner/repo</code> or <code>owner/*</code>, compared lowercased, <code>.git</code> off) each covered by a configured
+entry (<code>owner/*</code> is covered only by <code>owner/*</code>); <code>branch_prefix</code> and
+<code>tag_prefix</code> must begin with the configured one; <code>allow_tags</code>, <code>allow_delete</code>
+and <code>allow_update_existing</code> may be <code>false</code>, and <code>true</code> only where the
+config does not say <code>false</code>; <code>protected_refs</code> must hold every configured
+entry; any other key is a placeholder's list of values, a subset of the
+configured list. Where the config has no value for a key, any
+well-formed one passes the broker, and the gateway judges it against its
+menu at registration (<code>broker_grant_refused</code>, 409, as for any scope),
+which also refuses a key it does not know.</li>
+<li>A key a narrow omits keeps the value the grant has now: its stored scope
+if it holds one, else the configured. For a grant the sandbox does not
+hold yet the base is the configured scope. So a resume or a change can
+narrow one key without restating the others, and widening a key back
+(under <code>own-profiles</code>) means stating it, within the configured scope.
+The effective scope is that base with the narrowed keys replaced; the broker stores it
+with the sandbox's grants and sends it to the runner in place of the
+configured one. A grant not narrowed has the configured scope.</li>
+<li>A stored scope is kept by a resume with no <code>narrow</code>, and by a <code>PUT …/grants</code> that keeps the grant and says no <code>narrow</code> for it. A resume's
+<code>narrow</code> may not come out wider than what is stored, for either <code>widen</code>
+rule (<code>broker_widen</code>). A grants change whose effective scope for a grant
+it keeps is not within the current one counts as a widen: <code>tighten-only</code>
+refuses it, and <code>own-profiles</code> allows it as it allows the grants (an empty
+set, a subset or a configured named <code>grant_set</code>), the narrow having been
+held to the configured scope. A change that only narrows is allowed
+under both. Dropping a grant drops its stored scope; a revoke clears them.</li>
+<li>Keys neither configured nor stored are judged by the gateway at
+registration (409, not 403), and a <code>protected_refs</code> entry's ref format is
+the gateway's to check. Stored scopes that cannot be read fail closed:
+<code>broker_internal</code> (500) on a resume, a grants change or a <code>source.from</code>
+copy, never the configured scope.</li>
+<li>A stored scope is checked against the agent's current configured scope
+whenever it is kept (a resume, or a grants change that keeps the grant):
+if the operator has tightened the config past it, the call is <code>broker_widen</code>
+(403) naming the grant and key. A <code>narrow</code> for that grant replaces the
+stored scope: only the stored keys past the configured scope take the
+configured value, and the other stored keys stand as the base for the keys
+the narrow omits. A key a scope leaves out is the menu's value, so a
+narrow naming one the configured and stored scopes both lack adds a
+constraint (or restates the menu's) and widens nothing.</li>
+<li><code>source.from</code> takes the new sandbox's scopes from its own request, and a
+scope past the source's counts as a widen as above.</li>
+</ul>
 <p><code>tighten-only</code> permits only a subset of the current grant names. <code>own-profiles</code>
 permits an empty set, a subset, or a configured named <code>grant_set</code>; it does not
 permit an arbitrary widening. A grant set is only a selection of configured
@@ -1749,6 +1809,7 @@ applies in the body.</em></p>
 <li class="toc-3"><a href="#other-request-rules">Other request rules</a></li>
 <li class="toc-2"><a href="#what-the-broker-asks-of-the-runner-on-create">What the broker asks of the runner on create</a></li>
 <li class="toc-2"><a href="#capabilities">Capabilities</a></li>
+<li class="toc-3"><a href="#narrowing-a-grants-scope">Narrowing a grant's scope</a></li>
 <li class="toc-2"><a href="#stream">Stream</a></li>
 <li class="toc-2"><a href="#network">Network</a></li>
 <li class="toc-2"><a href="#resume">Resume</a></li>

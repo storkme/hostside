@@ -2335,11 +2335,15 @@ async fn principal_validation_and_set_grants_revoke_semantics_and_f18() {
     assert_eq!(http(&sock, "POST", "/v1/vms", Some(&ok_body), &[]).0, 201);
     assert_eq!(fake.state.cap_revokes.load(Ordering::SeqCst), 0);
 
-    // F-18: service refusal on set_grants must not leak capability names in API response.
+    // F-18: the gateway's refusal of a grant the call sent is `grant_refused` (HS-64: the change is
+    // refused whole, nothing applied), naming that grant and the closed word, as a create's does,
+    // and says nothing else of the gateway; the message is the runner's own.
     let (status, _, body) = http(&sock, "PUT", "/v1/vms/v-g/grants", Some(r#"{"grants":{"secret.cap":{}}}"#), &[]);
-    assert_eq!(status, 500);
+    let err = json(&body);
+    assert_eq!((status, err["error"]["code"].as_str()), (400, Some("grant_refused")), "{err}");
+    assert_eq!(err["error"]["grant"], "secret.cap");
     let err_msg = String::from_utf8_lossy(&body);
-    assert!(!err_msg.contains("secret.cap") && !err_msg.contains("unknown capability"), "F-18 leaked: {err_msg}");
+    assert!(!err_msg.contains("unknown capability"), "F-18 leaked: {err_msg}");
     assert!(err_msg.contains("capability registration failed"), "{err_msg}");
 
     // F-22: pure no-op does NOT revoke cap_front.

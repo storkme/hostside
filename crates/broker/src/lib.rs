@@ -14,6 +14,7 @@ pub mod config;
 pub mod control;
 mod db;
 pub mod error;
+pub mod narrow;
 mod metrics;
 pub mod rules;
 pub mod runner;

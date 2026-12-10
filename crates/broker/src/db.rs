@@ -117,6 +117,7 @@ const ADDED: &[(&str, &str, &str)] = &[
     ("sandboxes", "held", "INTEGER NOT NULL DEFAULT 0"),
     ("sandboxes", "logs_until", "INTEGER"),
     ("sandboxes", "network", "TEXT"),
+    ("sandboxes", "grant_scopes", "TEXT"),
     ("commands", "status", "TEXT"),
     ("commands", "started_ms", "INTEGER"),
     ("commands", "ended_ms", "INTEGER"),
@@ -175,6 +176,9 @@ pub struct Row {
     /// Unix s: once the sandbox has ended for good (a non-persistent one's stop, any one's
     /// delete), its console is served until then. Set once, never moved.
     pub logs_until: Option<i64>,
+    /// The effective scopes of the grants narrowed on this sandbox (JSON object, capability to
+    /// scope); a grant not in it has its configured scope (HS-64).
+    pub grant_scopes: Option<String>,
 }
 
 impl Row {
@@ -184,6 +188,23 @@ impl Row {
             .as_deref()
             .and_then(|e| serde_json::from_str(e).ok())
             .unwrap_or_default()
+    }
+
+    /// The narrowed grants' effective scopes, parsed.
+    /// Fails closed: stored scopes that cannot be read are `broker_internal`, never the
+    /// (wider) configured scopes.
+    pub fn grant_scopes(&self) -> Result<crate::narrow::Scopes, crate::error::BrokerError> {
+        match self.grant_scopes.as_deref() {
+            None => Ok(Default::default()),
+            Some(g) => serde_json::from_str(g).map_err(|_| {
+                tracing::error!(sandbox = %self.name, "the stored grant scopes are unreadable");
+                crate::error::BrokerError::new(
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    "broker_internal",
+                    "the stored scopes of this sandbox's grants are unreadable; see the broker's log",
+                )
+            }),
+        }
     }
 
     /// Active capability grant names, parsed from the stored JSON array of strings.
@@ -198,7 +219,7 @@ impl Row {
 const COLS: &str = "id, name, agent, task, session_id, profile, persistent, vcpus, created, last_used, \
                     status, net_since, net_warned, delete_warned, reminded, snapshot_size, \
                     snapshot_expires, cwd, expires_ms, started_ms, tainted, vm_id, runner, timeout_ms, \
-                    env, mem_mb, disk_mb, snapshot_expiry_ms, work, grants, cap_enabled, revoked, held, logs_until";
+                    env, mem_mb, disk_mb, snapshot_expiry_ms, work, grants, cap_enabled, revoked, held, logs_until, grant_scopes";
 
 fn row(r: &SqlRow) -> rusqlite::Result<Row> {
     Ok(Row {
@@ -236,6 +257,7 @@ fn row(r: &SqlRow) -> rusqlite::Result<Row> {
         revoked: r.get(31)?,
         held: r.get(32)?,
         logs_until: r.get(33)?,
+        grant_scopes: r.get(34)?,
     })
 }
 
@@ -471,11 +493,23 @@ impl Db {
         Ok((id, name))
     }
 
+    /// Sets the grants and drops every narrowed scope: a revoke's.
     pub fn set_grants(&self, id: i64, grants: &[String]) -> rusqlite::Result<()> {
+        self.set_grants_scoped(id, grants, &crate::narrow::Scopes::new())
+    }
+
+    /// Sets the grants and the effective scopes of those narrowed.
+    pub fn set_grants_scoped(
+        &self,
+        id: i64,
+        grants: &[String],
+        scopes: &crate::narrow::Scopes,
+    ) -> rusqlite::Result<()> {
         let json = serde_json::to_string(grants).unwrap_or_else(|_| "[]".into());
+        let scopes = (!scopes.is_empty()).then(|| serde_json::Value::Object(scopes.clone()).to_string());
         self.conn.execute(
-            "UPDATE sandboxes SET grants = ?1 WHERE id = ?2",
-            params![json, id],
+            "UPDATE sandboxes SET grants = ?1, grant_scopes = ?2 WHERE id = ?3",
+            params![json, scopes, id],
         )?;
         Ok(())
     }

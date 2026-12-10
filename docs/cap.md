@@ -363,6 +363,11 @@ capability of the menu.
     the grant**: a misspelt constraint is an error, never one that is
     silently off. So does `repos` on a route whose upstream is not a
     `github_app`: nothing there would hold a call to it.
+- **Narrowed for one sandbox.** A client of the broker may narrow a grant's
+  scope per sandbox with `narrow` ([SPEC.md](../SPEC.md), *Narrowing a
+  grant's scope*); the broker checks the narrow against the configured
+  scope and registers the effective one here, which the gateway judges as
+  it judges any scope, against the menu.
 - **`repos`**: a list of `owner/repo`, or, in that one form, a whole
   owner: `owner/*`. No other pattern. Names are compared lowercased, a
   trailing `.git` taken off. Where the menu's entry has `repos` of its

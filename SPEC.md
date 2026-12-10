@@ -230,10 +230,10 @@ bodies noted.
 | GET | `/v1/sandboxes/{name}` | | the sandbox object |
 | DELETE | `/v1/sandboxes/{name}` | | 204; stops it first if it's running (its usage ledgered), and removes its workspace; `broker_held` (409) while an operator holds it (*Control socket*) |
 | POST | `/v1/sandboxes/{name}/stop` | | the sandbox object plus `usage` for the session just stopped: `{"active_cpu_ms", "duration_ms", "ingress_bytes", "egress_bytes"}` (null fields if nothing ran); a persistent one keeps its workspace |
-| POST | `/v1/sandboxes/{name}/resume` | optional `{"disk_mib": n}` (`disk_mb`, the old name, kept for now), and `{"grants": ["<name>"…]}` or `{"grant_set": "<name>"}` (a selection of the stored grants; see *Resume*) | the sandbox object, booted on its kept workspace (see *Resume*); `broker_held` (409) while an operator holds it (*Control socket*) |
+| POST | `/v1/sandboxes/{name}/resume` | optional `{"disk_mib": n}` (`disk_mb`, the old name, kept for now), and `{"grants": ["<name>"…]}` or `{"grant_set": "<name>"}` (a selection of the stored grants; see *Resume*), and `narrow` (see *Narrowing a grant's scope*) | the sandbox object, booted on its kept workspace (see *Resume*); `broker_held` (409) while an operator holds it (*Control socket*) |
 | POST | `/v1/sandboxes/{name}/extend` | `{"ms": n}` | the sandbox object; clamped, and refused once the session has reached its maximum lifetime (see *Limits*) |
 | PUT | `/v1/sandboxes/{name}/profile` | `{"profile": "<name>"}` | the sandbox object; see *Network* |
-| PUT | `/v1/sandboxes/{name}/grants` | `{"grants": ["<name>"…]}` or `{"grant_set": "<name>"}` | the sandbox object; see *Capabilities* |
+| PUT | `/v1/sandboxes/{name}/grants` | `{"grants": ["<name>"…]}` or `{"grant_set": "<name>"}`, and optionally `narrow` (see *Narrowing a grant's scope*) | the sandbox object; see *Capabilities* |
 | PUT | `/v1/sandboxes/{name}/files?cwd=<dir>` | tar.gz body, ≤ 32 MiB: directories, regular files and symlinks that stay inside (`git archive`'s own tar is taken; docs/engine.md, *files_put*) | 204; refused while the profile is allow-all |
 | GET | `/v1/sandboxes/{name}/files?path=<p>&cwd=<dir>` | | the file's bytes (`application/octet-stream`) |
 | POST | `/v1/sandboxes/{name}/commands` | see *Commands* | an ND-JSON stream, or `{"id", "status"}` when `detach` |
@@ -340,6 +340,8 @@ grants. An explicit `"grants": []` is a selection of none, and does not
 fall back to the default. An unknown grant or set is `broker_widen` (403). Stored grants are
 used on resume, with removed config grants dropped; a resume body may select
 only a subset.
+
+`narrow` is optional (HS-64): see *Narrowing a grant's scope*.
 
 **Commands** body:
 
@@ -1014,8 +1016,72 @@ a runner with no capability setup it fails too, `broker_upstream` (502) with
 log names the runner and its missing `cap_*` keys. The word is a create's
 alone: a resume whose grant the gateway refused is answered as before,
 `broker_upstream` with `upstream_status` 502 and `upstream_code`
-`boot_failed` (a change of grants is `internal`, as it always was), and the
+`boot_failed` (a change of grants the gateway refuses for a grant it sent is `broker_grant_refused` (409) and the guest keeps running and its grants, as the gateway judges every grant before it changes any; any other failure of a change of grants is `internal`, and fails closed by stopping the guest, as it always did), and the
 runner's words stay in the broker's log.
+
+### Narrowing a grant's scope
+
+A grant's scope (which repositories, which branch prefix, which values a
+placeholder may take) comes from the agent's config alone. A create, a
+`PUT …/grants` and a resume may carry **`narrow`**, which narrows it for
+that sandbox: an object keyed by grant name, each value a scope object in
+the vocabulary the config's `scope` uses for that grant.
+
+```json
+{"grant_set": "push", "narrow": {"git.push": {"repos": ["org/the-fork"], "branch_prefix": "bot/job-42/"}}}
+```
+
+- The grants it names must be among those the request selects (on a
+  resume with no selection, the stored ones); otherwise, or when it or a
+  value of it is malformed, `broker_bad_request` (400), the message naming
+  the grant and the key.
+- Each key must be within the agent's configured scope for the grant,
+  else `broker_widen` (403), e.g. `narrow."git.push".repos: "other/x" is not
+  within this agent's scope for git.push`. The broker does not hold the
+  gateway's menu, so it judges by the key's name: `repos` entries
+  (`owner/repo` or `owner/*`, compared lowercased, `.git` off) each covered by a configured
+  entry (`owner/*` is covered only by `owner/*`); `branch_prefix` and
+  `tag_prefix` must begin with the configured one; `allow_tags`, `allow_delete`
+  and `allow_update_existing` may be `false`, and `true` only where the
+  config does not say `false`; `protected_refs` must hold every configured
+  entry; any other key is a placeholder's list of values, a subset of the
+  configured list. Where the config has no value for a key, any
+  well-formed one passes the broker, and the gateway judges it against its
+  menu at registration (`broker_grant_refused`, 409, as for any scope),
+  which also refuses a key it does not know.
+- A key a narrow omits keeps the value the grant has now: its stored scope
+  if it holds one, else the configured. For a grant the sandbox does not
+  hold yet the base is the configured scope. So a resume or a change can
+  narrow one key without restating the others, and widening a key back
+  (under `own-profiles`) means stating it, within the configured scope.
+  The effective scope is that base with the narrowed keys replaced; the broker stores it
+  with the sandbox's grants and sends it to the runner in place of the
+  configured one. A grant not narrowed has the configured scope.
+- A stored scope is kept by a resume with no `narrow`, and by a `PUT
+  …/grants` that keeps the grant and says no `narrow` for it. A resume's
+  `narrow` may not come out wider than what is stored, for either `widen`
+  rule (`broker_widen`). A grants change whose effective scope for a grant
+  it keeps is not within the current one counts as a widen: `tighten-only`
+  refuses it, and `own-profiles` allows it as it allows the grants (an empty
+  set, a subset or a configured named `grant_set`), the narrow having been
+  held to the configured scope. A change that only narrows is allowed
+  under both. Dropping a grant drops its stored scope; a revoke clears them.
+- Keys neither configured nor stored are judged by the gateway at
+  registration (409, not 403), and a `protected_refs` entry's ref format is
+  the gateway's to check. Stored scopes that cannot be read fail closed:
+  `broker_internal` (500) on a resume, a grants change or a `source.from`
+  copy, never the configured scope.
+- A stored scope is checked against the agent's current configured scope
+  whenever it is kept (a resume, or a grants change that keeps the grant):
+  if the operator has tightened the config past it, the call is `broker_widen`
+  (403) naming the grant and key. A `narrow` for that grant replaces the
+  stored scope: only the stored keys past the configured scope take the
+  configured value, and the other stored keys stand as the base for the keys
+  the narrow omits. A key a scope leaves out is the menu's value, so a
+  narrow naming one the configured and stored scopes both lack adds a
+  constraint (or restates the menu's) and widens nothing.
+- `source.from` takes the new sandbox's scopes from its own request, and a
+  scope past the source's counts as a widen as above.
 
 `tighten-only` permits only a subset of the current grant names. `own-profiles`
 permits an empty set, a subset, or a configured named `grant_set`; it does not

@@ -490,13 +490,23 @@ impl AgentCfg {
 
     /// Resolves `active` capability names into `{ "<name>": { "scope": ..., "limits": ... } }`.
     pub fn resolve_grants_json(&self, active: &[String]) -> serde_json::Value {
+        self.resolve_grants_json_with(active, &serde_json::Map::new())
+    }
+
+    /// [`Self::resolve_grants_json`] with the scopes in `scopes` (a sandbox's narrowed
+    /// ones, HS-64) in place of the configured ones.
+    pub fn resolve_grants_json_with(
+        &self,
+        active: &[String],
+        scopes: &crate::narrow::Scopes,
+    ) -> serde_json::Value {
         let mut map = serde_json::Map::new();
         for name in active {
             if let Some(g) = self.grants.get(name) {
                 map.insert(
                     name.clone(),
                     serde_json::json!({
-                        "scope": g.scope,
+                        "scope": scopes.get(name).unwrap_or(&g.scope),
                         "limits": g.limits,
                     }),
                 );

@@ -85,6 +85,8 @@ pub struct CreatePlan {
     pub grants: Vec<String>,
     /// Named grant set selected (or defaulted) on create, for `source.from` `own-profiles` checks.
     pub grant_set: Option<String>,
+    /// The effective scopes of the grants the create narrowed (HS-64).
+    pub scopes: crate::narrow::Scopes,
 }
 
 #[derive(Debug, Clone)]
@@ -148,6 +150,7 @@ const CREATE_FIELDS: &[&str] = &[
     "source",
     "grants",
     "grant_set",
+    "narrow",
 ];
 const COMMAND_FIELDS: &[&str] = &[
     "command",
@@ -314,6 +317,7 @@ pub fn plan_create(
         Some((g, gs)) => (g, gs),
         None => (a.default_grants(), a.default_grant_set.clone()),
     };
+    let scopes = crate::narrow::effective(a, &[], &grants, crate::narrow::parse(m)?, &Default::default())?;
     Ok(CreatePlan {
         profile_name,
         profile,
@@ -329,6 +333,7 @@ pub fn plan_create(
         source_from,
         grants,
         grant_set,
+        scopes,
     })
 }
 
@@ -572,16 +577,20 @@ pub fn check_grant_switch(
     next: &[String],
     next_set: Option<&str>,
 ) -> Result<Vec<String>, BrokerError> {
-    check_grant_switch_revoked(a, cur, next, next_set, false)
+    check_grant_switch_revoked(a, cur, next, next_set, false, false)
 }
 
 /// Like [`check_grant_switch`], enforcing tighten-only when `revoked` is set (`F-7`).
+/// `scope_widens`: some kept grant's scope comes out past its current one
+/// ([`crate::narrow::widens`]), which tighten-only refuses; own-profiles allows
+/// it as it allows the names (the narrow was held to the configured scope).
 pub fn check_grant_switch_revoked(
     a: &AgentCfg,
     cur: &[String],
     next: &[String],
     next_set: Option<&str>,
     revoked: bool,
+    scope_widens: bool,
 ) -> Result<Vec<String>, BrokerError> {
     let cur_set: BTreeSet<&str> = cur
         .iter()
@@ -598,7 +607,7 @@ pub fn check_grant_switch_revoked(
         next_set_names.insert(n.as_str());
     }
     let ok = match (revoked, a.widen) {
-        (true, _) | (false, Widen::TightenOnly) => next_set_names.is_subset(&cur_set),
+        (true, _) | (false, Widen::TightenOnly) => next_set_names.is_subset(&cur_set) && !scope_widens,
         (false, Widen::OwnProfiles) => {
             next_set_names.is_empty()
                 || next_set_names.is_subset(&cur_set)
@@ -1637,13 +1646,13 @@ mod tests {
         );
         assert!(check_profile_switch(bot, "deny-all", "deny-all", true).is_ok());
         assert_eq!(
-            check_grant_switch_revoked(bot, &[], &["gh.read".into()], Some("read"), true)
+            check_grant_switch_revoked(bot, &[], &["gh.read".into()], Some("read"), true, false)
                 .unwrap_err()
                 .code,
             "broker_widen"
         );
         assert_eq!(
-            check_grant_switch_revoked(bot, &[], &[], None, true).unwrap(),
+            check_grant_switch_revoked(bot, &[], &[], None, true, false).unwrap(),
             Vec::<String>::new()
         );
     }

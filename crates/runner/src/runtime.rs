@@ -691,6 +691,17 @@ impl Runtime {
         }
     }
 
+    /// A grants change's registration failure as the call's answer. The gateway judges every grant
+    /// before it changes anything, so a refusal of a grant this call sent (`grant_refused`, with
+    /// the grant and the word) means nothing changed: the broker keeps the guest running. Any
+    /// other failure may have been applied in part, and stays `internal` (the broker fails closed).
+    fn grant_change_failed(e: SetError, grants: &serde_json::Value) -> ApiError {
+        match e {
+            SetError::Grant { grant, word } if grants.get(&grant).is_some() => ApiError::grant_refused(grant, word),
+            _ => ApiError::internal("capability registration failed"),
+        }
+    }
+
     pub async fn create(self: &Arc<Self>, req: CreateReq) -> Result<GuestView, ApiError> {
         if !valid_id(&req.id) {
             return Err(ApiError::bad_request("an id is ^[a-z0-9][a-z0-9-]{0,39}$"));
@@ -1476,7 +1487,7 @@ impl Runtime {
             .await
             .map_err(|e| {
                 tracing::error!(id, slot = live.slot.n, error = %e, "capability registration failed");
-                ApiError::internal("capability registration failed")
+                Self::grant_change_failed(e, &grants)
             })?;
         *live.grants.lock().unwrap() = grants.clone();
         if grants_shrunk_or_changed(&prev_grants, &grants) {
@@ -2148,6 +2159,24 @@ mod tests {
         // An empty `grants` names nothing: the gateway's name is never the caller's.
         let e = Runtime::registration_failed(SetError::Grant { grant: "git.push".into(), word: "bad_scope" }, &serde_json::json!({}));
         assert_eq!((e.code, e.grant.is_none()), ("boot_failed", true));
+    }
+
+    /// A grants change the gateway refused for a grant the call sent is `grant_refused`; any
+    /// other failure stays `internal`, which the broker answers by failing closed.
+    #[test]
+    fn a_refused_grants_change_is_grant_refused_only_for_a_grant_the_call_sent() {
+        let sent = serde_json::json!({"git.push": {}});
+        let e = Runtime::grant_change_failed(SetError::Grant { grant: "git.push".into(), word: "bad_scope" }, &sent);
+        assert_eq!((e.status, e.code), (axum::http::StatusCode::BAD_REQUEST, "grant_refused"));
+        assert_eq!(e.grant.as_ref().map(|g| (g.grant.as_str(), g.word)), Some(("git.push", "bad_scope")));
+        for other in [
+            SetError::Grant { grant: "not.sent".into(), word: "bad_scope" },
+            SetError::Other("register.sock connect /run/x: no such file".into()),
+            SetError::Other("the gateway refused the registration: stale connection".into()),
+        ] {
+            let e = Runtime::grant_change_failed(other.clone(), &sent);
+            assert_eq!((e.status, e.code, e.grant.is_none()), (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "internal", true), "{other:?}");
+        }
     }
 
     /// `cap_enabled` on a runner with no capability setup is `no_capabilities`

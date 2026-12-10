@@ -6,6 +6,7 @@ use crate::audit::kind;
 use crate::config::Profile;
 use crate::db::{CmdRow, Row, LIVE, VISIBLE};
 use crate::error::{cap, BrokerError};
+use crate::narrow;
 use crate::rules::{self, printable};
 use crate::runner::{Guest, RunnerError};
 use crate::{agent, day, month, now, now_ms, rfc3339, rfc3339_ms, runner, App};
@@ -760,6 +761,8 @@ async fn create(ctx: &Ctx, meta: &mut Meta, body: Body) -> Result<Response, Brok
                     &plan.grants,
                     plan.grant_set.as_deref(),
                     src.revoked,
+                    // A copy takes the scopes this create gives it, not the source's.
+                    narrow::widens(a, &src.grant_names(), &src.grant_scopes()?, &plan.grants, &plan.scopes),
                 )?;
                 (src.vm_id.clone(), src.tainted, src.revoked, src.disk_mb.unwrap_or(plan.disk_mb))
             }
@@ -790,6 +793,9 @@ async fn create(ctx: &Ctx, meta: &mut Meta, body: Body) -> Result<Response, Brok
             cap_enabled,
             revoked,
         )?;
+        if !plan.scopes.is_empty() {
+            db.set_grants_scoped(id, &plan.grants, &plan.scopes)?;
+        }
         // What the source was given travels in its workspace.
         if tainted {
             db.taint(id)?;
@@ -821,7 +827,7 @@ async fn create(ctx: &Ctx, meta: &mut Meta, body: Body) -> Result<Response, Brok
                 "session": &sid,
             })
         }),
-        grants: cap_enabled.then(|| a.resolve_grants_json(&plan.grants)),
+        grants: cap_enabled.then(|| a.resolve_grants_json_with(&plan.grants, &plan.scopes)),
     };
     let made = meta
         .timings
@@ -952,6 +958,9 @@ async fn create(ctx: &Ctx, meta: &mut Meta, body: Body) -> Result<Response, Brok
         crate::audit::put_opt(o, "from", plan.source_from.as_deref());
         if a.has_caps() || !plan.grants.is_empty() {
             o.insert("grants".into(), json!(plan.grants));
+        }
+        if !plan.scopes.is_empty() {
+            o.insert("scopes".into(), Value::Object(plan.scopes.clone()));
         }
     }
     if undone {
@@ -1202,9 +1211,9 @@ async fn sandbox_op(
         "grants" => {
             let (m, n) = read_json(body, false).await?;
             meta.bytes_in = n;
-            if m.is_empty() || m.keys().any(|k| !matches!(k.as_str(), "grants" | "grant_set")) {
+            if m.is_empty() || m.keys().any(|k| !matches!(k.as_str(), "grants" | "grant_set" | "narrow")) {
                 return Err(BrokerError::bad(
-                    "body must be {\"grants\": [...]} or {\"grant_set\": \"<name>\"}",
+                    "body must be {\"grants\": [...]} or {\"grant_set\": \"<name>\"}, and may carry \"narrow\"",
                 ));
             }
             let Some((req, req_set)) = rules::parse_grant_selection(a, &m)? else {
@@ -1215,7 +1224,10 @@ async fn sandbox_op(
             let (_held, row) = locked(ctx, &row).await?;
             session(&row)?;
             let cur = row.grant_names();
-            let next = rules::check_grant_switch_revoked(a, &cur, &req, req_set.as_deref(), row.revoked)?;
+            let cur_scopes = row.grant_scopes()?;
+            let scopes = narrow::effective(a, &cur, &req, narrow::parse(&m)?, &cur_scopes)?;
+            let widens = narrow::widens(a, &cur, &cur_scopes, &req, &scopes);
+            let next = rules::check_grant_switch_revoked(a, &cur, &req, req_set.as_deref(), row.revoked, widens)?;
             if !row.cap_enabled && !next.is_empty() {
                 return Err(BrokerError::new(
                     StatusCode::CONFLICT,
@@ -1230,13 +1242,27 @@ async fn sandbox_op(
                         "runner",
                         app.runner_of(&row)?.grants(
                             row.vm_id.as_deref().unwrap_or(""),
-                            &a.resolve_grants_json(&next),
+                            &a.resolve_grants_json_with(&next, &scopes),
                         ),
                     )
                     .await;
                 if let Err(e) = res {
                     if matches!(e, RunnerError::Refused { ref code, .. } if code == "not_found") {
                         return Err(app.runner_err(&row, e, "a grants change"));
+                    }
+                    // The gateway refused a grant of this change: it judged all before it
+                    // changed any, so nothing was applied. The guest keeps its grants and the
+                    // row is not written.
+                    if matches!(e, RunnerError::Refused { ref code, .. } if code == "grant_refused") {
+                        return Err(runner::map_grant_refused(
+                            e,
+                            &ctx.agent,
+                            &row.name,
+                            &next,
+                            &row.runner.clone().unwrap_or_default(),
+                            "a grants change",
+                            "the gateway refused a grant of a grants change",
+                        ));
                     }
                     // F-5(c): The runner may have applied `set` on the capability service
                     // before failing (e.g. `revoke_cap_front` timeout). Fail closed by
@@ -1251,11 +1277,15 @@ async fn sandbox_op(
                     return Err(app.runner_err(&row, e, "a grants change"));
                 }
             }
-            app.db().set_grants(row.id, &next)?;
+            app.db().set_grants_scoped(row.id, &next, &scopes)?;
             if row.tainted && !a.has_egress_grant(&cur) && a.has_egress_grant(&next) {
                 app.tainted_open(&ctx.agent, &row.name, &row.profile, "added egress grant");
             }
-            audit(ctx, meta, kind::GRANTS, None, json!({"from": cur, "to": next}));
+            let mut details = json!({"from": cur, "to": next});
+            if scopes != cur_scopes {
+                details["scopes"] = Value::Object(scopes.clone());
+            }
+            audit(ctx, meta, kind::GRANTS, None, details);
             reply(app, row.id).await
         }
         "files_put" => {
@@ -2282,9 +2312,9 @@ async fn resume(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Value>) -> 
     let runner = app.runner_of(&row)?;
     let a = app.agent(&row.agent);
     // `disk_mib` is the name since 2026-12-06; `disk_mb` the old one, kept for now.
-    if m.keys().any(|k| !matches!(k.as_str(), "disk_mb" | "disk_mib" | "grants" | "grant_set")) {
+    if m.keys().any(|k| !matches!(k.as_str(), "disk_mb" | "disk_mib" | "grants" | "grant_set" | "narrow")) {
         return Err(BrokerError::bad(
-            "body may only contain disk_mib (disk_mb), grants, or grant_set",
+            "body may only contain disk_mib (disk_mb), grants, grant_set, or narrow",
         ));
     }
     // Both names of the size: one field, so one of them.
@@ -2293,10 +2323,22 @@ async fn resume(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Value>) -> 
     let active_grants = match rules::parse_grant_selection(a, &m)? {
         Some((req_grants, _)) => rules::check_grant_narrow_only(a, &cur_grants, &req_grants)?,
         None => cur_grants
-            .into_iter()
-            .filter(|g| a.grants.contains_key(g))
+            .iter()
+            .filter(|g| a.grants.contains_key(*g))
+            .cloned()
             .collect(),
     };
+    // The stored scopes stay unless a narrow takes keys of them further in; it may not
+    // take a key past what is stored.
+    let cur_scopes = row.grant_scopes()?;
+    let scopes = narrow::effective(a, &cur_grants, &active_grants, narrow::parse(&m)?, &cur_scopes)?;
+    if narrow::widens(a, &cur_grants, &cur_scopes, &active_grants, &scopes) {
+        return Err(BrokerError::new(
+            StatusCode::FORBIDDEN,
+            "broker_widen",
+            "resume may not widen a grant's scope past its stored scope",
+        ));
+    }
     // An optional body grows the stopped workspace first: the runner's disk
     // grows (grow only), and the agent grows the filesystem at the boot.
     let grow_to = match disk {
@@ -2381,16 +2423,30 @@ async fn resume(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Value>) -> 
             .timed("runner", runner.names(&vm_id, &names, any_name))
             .await
             .map_err(|e| app.runner_err(&row, e, "a resume"))?;
-        if row.cap_enabled && active_grants != row.grant_names() {
+        if row.cap_enabled && (active_grants != row.grant_names() || scopes != cur_scopes) {
             let res = meta
                 .timings
-                .timed("runner", runner.grants(&vm_id, &a.resolve_grants_json(&active_grants)))
+                .timed("runner", runner.grants(&vm_id, &a.resolve_grants_json_with(&active_grants, &scopes)))
                 .await;
             match res {
                 Ok(g) => g,
                 Err(e) => {
                     if matches!(e, RunnerError::Refused { ref code, .. } if code == "not_found") {
                         return Err(app.runner_err(&row, e, "a resume"));
+                    }
+                    // As a grants change: a refusal of a grant of this resume applied nothing, so the
+                    // guest keeps running and its grants, and the row (no write has been made
+                    // for an already-running resume) is as it was.
+                    if matches!(e, RunnerError::Refused { ref code, .. } if code == "grant_refused") {
+                        return Err(runner::map_grant_refused(
+                            e,
+                            &row.agent,
+                            &row.name,
+                            &active_grants,
+                            &row.runner.clone().unwrap_or_default(),
+                            "a resume",
+                            "the gateway refused a grant of a resume",
+                        ));
                     }
                     warn!(sandbox = %row.name, "resume grants swap failed; stopping guest to fail closed");
                     if app.stop_row(&row, crate::end::CUT_NETWORK).await {
@@ -2423,7 +2479,7 @@ async fn resume(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Value>) -> 
                     "session": sid.as_deref().unwrap_or(""),
                 })
             }),
-            grants: cap_enabled.then(|| a.resolve_grants_json(&active_grants)),
+            grants: cap_enabled.then(|| a.resolve_grants_json_with(&active_grants, &scopes)),
         };
         meta.timings
             .timed_both(
@@ -2449,7 +2505,7 @@ async fn resume(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Value>) -> 
              net_since = ?4, net_warned = ?5, started_ms = ?6, expires_ms = ?7, work = ?8 WHERE id = ?9",
             params![sid, pname, t, since, warned, started_ms.or(started.started_ms), started.deadline_ms, started.work, row.id],
         )?;
-        db.set_grants(row.id, &active_grants)?;
+        db.set_grants_scoped(row.id, &active_grants, &scopes)?;
     }
     drop(slot);
     if row.tainted && !same && (profile != Profile::DenyAll || a.has_egress_grant(&active_grants)) {
@@ -2464,6 +2520,9 @@ async fn resume(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Value>) -> 
     let mut details = json!({"was": row.status, "profile": pname, "disk_mb": grow_to});
     if cap_enabled || !active_grants.is_empty() {
         details["grants"] = json!(active_grants);
+    }
+    if scopes != cur_scopes {
+        details["scopes"] = Value::Object(scopes.clone());
     }
     audit(ctx, meta, kind::RESUME, None, details);
     reply(app, row.id).await
@@ -3419,6 +3478,7 @@ mod tests {
             revoked: false,
             held: false,
             logs_until: None,
+            grant_scopes: None,
         }
     }
 

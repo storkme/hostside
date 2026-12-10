@@ -48,6 +48,11 @@ Drives a running hostsided + hostside-runner across seven phases (the seventh op
           Authorization; no token in the guest afterwards; a live control
           revoke cutting a clone in flight; and nothing of a credential or a
           repository's name in the gateway's log, metrics or audit.
+  Phase 4b (the same arguments; HS-64): a sandbox created with git.push narrowed
+          to one repository of the agent's configured scope pushes there and is
+          refused (scope) for the other; a create that narrows past the
+          configured scope is refused by the broker; a grants change moves the
+          narrowed scope on the running sandbox.
   Phase 5 (the same arguments; the agent also holds the capabilities of
           proposal 0006's menu): from inside the guest, each route reaching a
           pull request made from one of its own branches, and refused for one
@@ -2098,6 +2103,94 @@ def session_caps(broker_audit, sandbox):
     return rb, caps
 
 
+# --- Phase 4b: a grant narrowed to one repository for one sandbox (HS-64) ---
+#
+# The proof's agent may push to ORG/REPO and ORG/EMPTY (scripts/kvm_proof.sh). A sandbox created with
+# `narrow` holds git.push for one of them only: the gateway enforces the narrowed scope, which the
+# runner registered, and the other repository, in the configured scope, is refused.
+
+def smoke_narrowed_push(cap_sock_path, mock):
+    print(f"\n=== Phase 4b: a grant narrowed to one repository (HS-64) ({cap_sock_path}) ===", flush=True)
+    name = None
+    try:
+        # A narrow past the configured scope is the broker's refusal, and makes no sandbox.
+        st, out = call(
+            cap_sock_path,
+            "POST",
+            "/v1/sandboxes",
+            {"task": "kvm-narrow", "grants": ["git.push"], "narrow": {"git.push": {"repos": [f"{ORG}/{OTHER}"]}}},
+        )
+        code = (out.get("error") or {}).get("code") if isinstance(out, dict) else None
+        check(
+            "a create that narrows git.push to a repository outside the configured scope is refused (403 broker_widen)",
+            st == 403 and code == "broker_widen",
+            f"HTTP {st} {out}",
+        )
+        st, sb = call(
+            cap_sock_path,
+            "POST",
+            "/v1/sandboxes",
+            {
+                "task": "kvm-narrow",
+                "vcpus": 1,
+                "timeout_ms": 300000,
+                "grants": ["git.fetch", "git.push"],
+                "narrow": {"git.push": {"repos": [f"{ORG}/{EMPTY}"]}},
+            },
+        )
+        if not check("create a sandbox with git.push narrowed to one repository", st == 201 and isinstance(sb, dict) and sb.get("status") == "running", f"HTTP {st} {sb}"):
+            return
+        name = sb["name"]
+
+        def g(script, **kw):
+            return guest(cap_sock_path, name, script, **kw)
+
+        def push_to(repo, branch):
+            return g(
+                GUEST_GIT + f"rm -rf n-{branch} && git clone -q cap::github/{ORG}/{EMPTY} n-{branch} && cd n-{branch} && git checkout -q -b bot/{branch} && "
+                f'echo "{branch}" > NARROW-{branch} && git add . && git commit -q -m "{branch}" && echo oid=$(git rev-parse HEAD) && '
+                f"git remote add target cap::github/{ORG}/{repo} && git push -q target bot/{branch}; echo push=$?",
+                timeout_ms=120000,
+            )
+
+        code, out, err = push_to(EMPTY, "inside")
+        got = fields(out)
+        check(
+            "guest: a push to the repository the grant was narrowed to lands",
+            got.get("push") == "0" and got.get("oid") and mock.ref(EMPTY, "refs/heads/bot/inside") == got.get("oid"),
+            f"got={got} host={mock.ref(EMPTY, 'refs/heads/bot/inside')} err={err!r}",
+        )
+        code, out, err = push_to(REPO, "outside")
+        got = fields(out)
+        check(
+            "guest: a push to the other repository of the configured scope is refused by the gateway (scope), and the code host has no such branch",
+            got.get("push") not in (None, "0") and REFUSED + "scope" in err and mock.ref(REPO, "refs/heads/bot/outside") is None,
+            f"got={got} host={mock.ref(REPO, 'refs/heads/bot/outside')} err={err!r}",
+        )
+
+        # A grants change that names a wider scope, within the configured one, takes on the live
+        # sandbox, and a narrower one cuts what it had.
+        st, out = call(cap_sock_path, "PUT", f"/v1/sandboxes/{name}/grants", {"grants": ["git.fetch", "git.push"], "narrow": {"git.push": {"repos": [f"{ORG}/{REPO}"]}}})
+        check("a grants change moves the narrowed scope to the other repository", st == 200, f"HTTP {st} {out}")
+        code, out, err = push_to(REPO, "moved")
+        got = fields(out)
+        check(
+            "guest: after it a push to that repository lands",
+            got.get("push") == "0" and got.get("oid") and mock.ref(REPO, "refs/heads/bot/moved") == got.get("oid"),
+            f"got={got} host={mock.ref(REPO, 'refs/heads/bot/moved')} err={err!r}",
+        )
+        code, out, err = push_to(EMPTY, "left")
+        got = fields(out)
+        check(
+            "guest: and a push to the repository it was narrowed to before is refused (scope)",
+            got.get("push") not in (None, "0") and REFUSED + "scope" in err and mock.ref(EMPTY, "refs/heads/bot/left") is None,
+            f"got={got} err={err!r}",
+        )
+    finally:
+        if name:
+            safe_delete(cap_sock_path, name)
+
+
 # --- Phase 5: pull requests of one's own, and what a body may say (proposal 0006) ---
 
 # The proof's menu for them (scripts/kvm_proof.sh): github.pr with its head held to `bot/`, six
@@ -3241,6 +3334,7 @@ def main():
         mock = Mock(args.mock_url, args.mock_root, args.mock_uid, args.mock_tokens)
         smoke_credential_kinds(args.cap_agent_sock, args.control_sock, mock, args.hostside_gateway_log, args.hostside_gateway_metrics, args.hostside_gateway_audit, args.broker_audit)
         smoke_own_pulls(args.cap_agent_sock, mock, args.hostside_gateway_audit, args.broker_audit, args.hostside_gateway_metrics)
+        smoke_narrowed_push(args.cap_agent_sock, mock)
     if args.model_url:
         needed = ["cap_agent_sock", "control_sock", "model_key_file", "hostside_gateway_log", "hostside_gateway_metrics", "hostside_gateway_audit"]
         missing = [n for n in needed if getattr(args, n) is None]

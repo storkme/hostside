@@ -829,6 +829,7 @@ async fn handle_set(
         "principal": principal,
         "grants": grants,
     });
+    let mut retried = false;
     let resp = match conn.as_mut().unwrap().roundtrip(&msg).await {
         Ok(r) => r,
         Err(first_err) => {
@@ -851,10 +852,20 @@ async fn handle_set(
                 .await
                 .map_err(|e| SetError::Other(format!("register.sock set: {e}")))?;
             *conn = Some(fresh);
+            retried = true;
             r
         }
     };
-    check_ok(&resp)?;
+    match check_ok(&resp) {
+        Ok(()) => {}
+        // A refusal of the retry: the slot has left `active` and the service holds nothing for
+        // it, so the change is not "nothing changed". Not `Grant`, which callers answer as a
+        // refused change that leaves the guest as it was: the caller fails closed.
+        Err(SetError::Grant { word, .. }) if retried => {
+            return Err(SetError::Other(format!("the gateway refused the retried registration: {word}")));
+        }
+        Err(e) => return Err(e),
+    }
     active.insert(slot, SlotReg { slot, uid, generation: gen, principal, grants });
     Ok(gen)
 }
@@ -1107,6 +1118,63 @@ mod tests {
 
         let _ = stop2.send(true);
         t2.await.unwrap();
+    }
+
+    /// A refusal of a grant on the first roundtrip is `Grant` (nothing changed, the slot stays in
+    /// `active`). One that comes from the retry after a dropped connection is `Other`: the slot
+    /// left `active` and the restarted service holds nothing for it, so the caller must fail closed.
+    #[tokio::test]
+    async fn a_grant_refusal_after_a_reconnect_is_not_a_clean_refusal() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let principal = Principal { agent: "agent-a".into(), sandbox: "sw-agent-a-1".into(), session: "s-1".into() };
+        for drop_first in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let sock = dir.path().join("register.sock");
+            let listener = UnixListener::bind(&sock).unwrap();
+            let conns = Arc::new(AtomicUsize::new(0));
+            let conns_srv = Arc::clone(&conns);
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else { break };
+                    let n = conns_srv.fetch_add(1, Ordering::SeqCst);
+                    tokio::spawn(async move {
+                        let (r, mut w) = stream.into_split();
+                        let mut reader = BufReader::new(r);
+                        let mut line = String::new();
+                        loop {
+                            line.clear();
+                            if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                                break;
+                            }
+                            let v: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                            let reply = match v["op"].as_str().unwrap() {
+                                // The first connection dies on its first set, unanswered.
+                                "set" if drop_first && n == 0 => break,
+                                "set" => serde_json::json!({ "error": "grant git.push: bad_scope" }),
+                                _ => serde_json::json!({ "ok": true }),
+                            };
+                            let mut out = serde_json::to_vec(&reply).unwrap();
+                            out.push(b'\n');
+                            if w.write_all(&out).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+            let reg = CapRegistry::new(sock.clone(), Some(unsafe { libc::geteuid() }));
+            let err = reg
+                .set(0, 920000, principal.clone(), serde_json::json!({"git.push": {}}))
+                .await
+                .unwrap_err();
+            if drop_first {
+                assert!(matches!(err, SetError::Other(_)), "{err:?}");
+                assert!(conns.load(Ordering::SeqCst) >= 2, "it reconnected and retried");
+            } else {
+                assert!(matches!(err, SetError::Grant { word: "bad_scope", .. }), "{err:?}");
+            }
+            srv.abort();
+        }
     }
 
     #[tokio::test]

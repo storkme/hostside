@@ -25,6 +25,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the changelog check compares the branch with its base
       - run: scripts/scrub.sh
+      - run: scripts/changelog_check.sh
       - run: python3 scripts/site/build.py --check
       - run: python3 -m unittest scripts/site/test_build.py

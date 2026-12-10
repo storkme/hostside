@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# What CI runs, run here: the scrub check, the workspace's tests and the
-# guest agent's static build, exactly the `run:` steps of
-# .github/workflows/scrub.yml and .github/workflows/test.yml.
+# What CI runs, run here: the scrub check, the changelog check, the
+# workspace's tests and the guest agent's static build, exactly the `run:`
+# steps of .github/workflows/scrub.yml and .github/workflows/test.yml.
 #
 #   scripts/ci_local.sh
 #
@@ -41,6 +41,7 @@ cd "$(dirname "$0")/.." || exit 2
 SETUP="rustup toolchain install stable --profile minimal && rustup target add x86_64-unknown-linux-musl"
 STEPS=(
   "scripts/scrub.sh"
+  "scripts/changelog_check.sh"
   "python3 scripts/site/build.py --check"
   "python3 -m unittest scripts/site/test_build.py"
   "cargo test --workspace --locked"

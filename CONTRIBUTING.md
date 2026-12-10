@@ -48,6 +48,29 @@ TMPDIR=/tmp cargo test --workspace --locked
 Such a run is a check, not the record a pull request is merged on: it has no
 last line, and it skips the static build.
 
+## The changelog
+
+[CHANGELOG.md](CHANGELOG.md) lists the changes to what people build on:
+the HTTP API, the config files, the CLI and tools, what the guest sees, and
+the metrics. A pull request that changes one of them adds its row in the same
+pull request, dated, at the top of its table. Mark a change
+that makes an existing client, config or script stop working, or behave
+differently, as **Breaking:** and say what to do instead.
+
+`scripts/changelog_check.sh`, part of the scrub workflow and of
+`ci_local.sh`, holds you to it. It fails a branch that changes a file that
+defines an interface (its list is at the top of the script) without changing
+CHANGELOG.md. When the change is invisible to anyone building on hostside (a
+refactor, a comment, a test helper), end a commit message with the trailer
+`Changelog: none (why)` instead. The branch merges as one commit, so one
+trailer covers it all. The check compares the branch with `origin/main`; for
+a branch stacked on another, run it and `ci_local.sh` with
+`GITHUB_BASE_REF=<that branch>`. It needs a git checkout, so it is not one of
+the steps a sandbox runs above.
+
+The rows name no pull request, ticket or commit: the public repository is a
+copy whose history and numbers differ.
+
 ## The scrub check
 
 ```sh

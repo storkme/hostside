@@ -236,6 +236,12 @@ fn default_uid() -> u32 {
     1000
 }
 
+/// The id the agent answers to for the boot daemon's output: `attach {id: "daemon"}` reads
+/// it as it reads a command's log (HS-58). It is a well-formed id, and **reserved**: no
+/// detached command is ever started under it, and the broker's own ids (`c-<n>`) never
+/// are it.
+pub const DAEMON_ID: &str = "daemon";
+
 /// Whether an id is one the agent takes for a detached command:
 /// `^[a-z0-9][a-z0-9-]{0,63}$`, one component of a name with nothing of a
 /// path in it (the agent names the command's directory by it).

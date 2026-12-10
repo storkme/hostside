@@ -37,6 +37,8 @@ Drives a running hostsided + hostside-runner across seven phases (the seventh op
           refusing widening (F-7); clean stop.
   Phase 3 (--bundle-agent-sock): read-only /opt/bundle mount + boot-launched
           daemon_entrypoint answering over /stream.
+  Phase 3b (--daemon-agent-sock; HS-58): the boot daemon's output at /commands/daemon/logs, its
+          end on the console, the log fresh at the next boot.
   Phase 4 (--mock-url and its companions, against the real hostside-gateway with
           scripts/mock_github.py as its code host): the kinds that carry a
           credential, each from inside the guest through the whole chain
@@ -673,6 +675,76 @@ def smoke_network_counts(sock_path, other_sock_path=None, broker_log=None, runne
                 check(f"{label} log is readable", False, str(e))
                 continue
             check(f"{label} log holds no name the guest asked for", "hs59-netcount" not in log, path)
+    finally:
+        if name:
+            safe_delete(sock_path, name)
+
+
+def daemon_logs_of(sock_path, name, query=""):
+    """GET .../commands/daemon/logs: (status, stdout text, stderr text, last line or the body)."""
+    st, body = call(sock_path, "GET", f"/v1/sandboxes/{name}/commands/daemon/logs" + (f"?{query}" if query else ""))
+    if st != 200 or not isinstance(body, list) or not body:
+        return st, "", "", body
+    data = [l for l in body[:-1] if isinstance(l, dict)]
+    out = "".join(l.get("data", "") for l in data if l.get("stream") == "stdout")
+    err = "".join(l.get("data", "") for l in data if l.get("stream") == "stderr")
+    return st, out, err, body[-1]
+
+
+def smoke_daemon_log(sock_path):
+    print(f"\n=== Phase 3b: the boot daemon's output and its end (HS-58) ({sock_path}) ===", flush=True)
+    name = None
+    try:
+        st, sb = call(sock_path, "POST", "/v1/sandboxes", {"task": "kvm-daemon-log", "vcpus": 1, "timeout_ms": 300000, "persistent": True})
+        if not check("create a persistent sandbox whose daemon prints and ends with status 3", st == 201 and isinstance(sb, dict) and sb.get("status") == "running", f"HTTP {st} {sb}"):
+            return
+        name = sb["name"]
+        want_out, want_err = "daemon-line-1\ndaemon-line-2\n", "daemon-err-1\n"
+        got = (0, "", "", None)
+        for _ in range(50):
+            got = daemon_logs_of(sock_path, name)
+            if got[0] == 200 and isinstance(got[3], dict) and "exit_code" in got[3]:
+                break
+            time.sleep(0.2)
+        st, out, err, last = got
+        check("its logs: both streams, as it printed them", st == 200 and (out, err) == (want_out, want_err), f"HTTP {st} out={out!r} err={err!r} last={last}")
+        check("its logs end with the daemon's exit: status 3, no duration (it is no command)", last == {"exit_code": 3, "duration_ms": None}, f"{last}")
+        st, out, err, last = daemon_logs_of(sock_path, name, "tail_bytes=10")
+        check("tail_bytes=10 is the last 10 bytes of its output", st == 200 and len(out) + len(err) == 10, f"HTTP {st} out={out!r} err={err!r}")
+        st, body = call(sock_path, "GET", f"/v1/sandboxes/{name}/commands/daemon")
+        check("daemon is no command: its object is not found", st == 404, f"HTTP {st} {body}")
+        st, lst = call(sock_path, "GET", f"/v1/sandboxes/{name}/commands")
+        check("daemon is not in the command list", st == 200 and isinstance(lst, dict) and all(c.get("id") != "daemon" for c in lst.get("commands", [])), f"HTTP {st} {lst}")
+
+        # The log is the agent's, under .sb: root's 0600; the sandbox user cannot read it.
+        st, out, err, _ = run_cmd(sock_path, name, "stat -c '%U %a' /work/.sb/daemon/log", sudo=True)
+        check("the log on the workspace is root's, mode 600", st == 200 and out == "root 600", f"out={out!r} err={err!r}")
+        st, out, err, _ = run_cmd(sock_path, name, "cat /work/.sb/daemon/log >/dev/null 2>&1 && echo READABLE || echo DENIED")
+        check("the sandbox user cannot read it", st == 200 and out.endswith("DENIED"), f"out={out!r} err={err!r}")
+
+        # The console: one line of the end, nothing of the output.
+        st, text, last = console_of(sock_path, name)
+        check(
+            "the console has the daemon's end, and none of its output",
+            st == 200 and text.count("daemon exited: status 3") == 1 and "daemon-line" not in text and "daemon-err" not in text,
+            f"HTTP {st} last={last} exits={text.count('daemon exited: status 3')}",
+        )
+
+        # Fresh at each boot: a stop and a resume, and the log is this boot's alone.
+        st, _ = call(sock_path, "POST", f"/v1/sandboxes/{name}/stop")
+        check("stop it", st == 200, f"HTTP {st}")
+        st, sb = call(sock_path, "POST", f"/v1/sandboxes/{name}/resume", {})
+        check("resume it", st == 200 and isinstance(sb, dict) and sb.get("status") == "running", f"HTTP {st} {sb}")
+        got = (0, "", "", None)
+        for _ in range(50):
+            got = daemon_logs_of(sock_path, name)
+            if got[0] == 200 and isinstance(got[3], dict) and "exit_code" in got[3]:
+                break
+            time.sleep(0.2)
+        st, out, err, last = got
+        check("after the resume the log is the new boot's alone, not twice over", st == 200 and (out, err) == (want_out, want_err) and last.get("exit_code") == 3, f"HTTP {st} out={out!r} err={err!r} last={last}")
+        st, text, last = console_of(sock_path, name)
+        check("the console, kept across the boots, has the end of each", st == 200 and text.count("daemon exited: status 3") == 2, f"HTTP {st} exits={text.count('daemon exited: status 3')}")
     finally:
         if name:
             safe_delete(sock_path, name)
@@ -3299,6 +3371,7 @@ def main():
     ap.add_argument("--control-sock", help="Broker control.sock path (required with --cap-agent-sock)")
     ap.add_argument("--bundle-agent-sock", help="Agent broker Unix socket with bundle + daemon_entrypoint")
     ap.add_argument("--hostside-gateway-restart", help="A command that restarts the capability gateway, to prove a restart under a running guest")
+    ap.add_argument("--daemon-agent-sock", help="Agent broker Unix socket whose daemon prints and ends with status 3 (Phase 3b, HS-58)")
     ap.add_argument("--mock-url", help="scripts/mock_github.py's address: runs Phases 4 and 5 (with --cap-agent-sock, whose agent holds git.fetch, git.push, github.pr and proposal 0006's six capabilities)")
     ap.add_argument("--mock-root", help="The mock's bare repositories (<root>/<owner>/<repo>.git)")
     ap.add_argument("--mock-uid", type=int, help="The mock's uid: its repositories are read and written as it")
@@ -3325,6 +3398,8 @@ def main():
         smoke_caps_and_revoke(args.cap_agent_sock, args.control_sock, args.hostside_gateway_restart)
     if args.bundle_agent_sock:
         smoke_bundle_and_boot_daemon(args.bundle_agent_sock)
+    if args.daemon_agent_sock:
+        smoke_daemon_log(args.daemon_agent_sock)
     if args.mock_url:
         needed = ["cap_agent_sock", "control_sock", "mock_root", "mock_uid", "mock_tokens", "hostside_gateway_log", "hostside_gateway_metrics", "hostside_gateway_audit"]
         missing = [n for n in needed if getattr(args, n) is None]

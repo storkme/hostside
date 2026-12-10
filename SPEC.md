@@ -241,6 +241,7 @@ bodies noted.
 | GET | `/v1/sandboxes/{name}/commands` | | `{"commands": [command…]}`, newest first |
 | GET | `/v1/sandboxes/{name}/commands/{id}` | `?wait=true` or `?wait=<s>` | the command object |
 | GET | `/v1/sandboxes/{name}/commands/{id}/logs` | `?tail_bytes=N` | an ND-JSON stream |
+| GET | `/v1/sandboxes/{name}/commands/daemon/logs` | `?tail_bytes=N` | the boot daemon's output, as a command's logs are (see *Commands*) |
 | GET | `/v1/sandboxes/{name}/console` | `?tail_bytes=N` | an ND-JSON stream of the sandbox's serial console, a snapshot; also of a deleted sandbox until its `logs_until` (see *The console*) |
 | GET | `/v1/sandboxes/{name}/network` | | `{"live", "names", "caps"}`: the names its session's proxy granted and refused and its capability calls, counted; also of a deleted sandbox until its `logs_until` (see *The network counts*) |
 | POST | `/v1/sandboxes/{name}/commands/{id}/kill` | optional `{"signal": n}` (15) | 204 |
@@ -391,6 +392,26 @@ true; its meaning is the command object's, below). With `detach: true`, the resp
 same line shapes: from the first byte, or the last `tail_bytes`; while the
 command runs the stream follows it, and it ends with the exit line.
 
+**The daemon's log.** An agent with a `daemon_entrypoint` has a daemon
+started at boot (*Create*); its stdout and stderr are kept, and
+`GET …/commands/daemon/logs` serves them as a pretend command's: the same
+`?tail_bytes=N`, the same lines, and the same last line, `{"exit_code",
+"duration_ms"}` once the daemon has ended (`duration_ms` is null: the daemon is
+no command of the table, and `…/commands/daemon` itself, its kill and its list
+entry are not there). `daemon` is never a command's id (the broker's are
+`c-<n>`). The log is the guest's: its disk's, 16 MiB at most, **fresh at each
+boot**, with no copy out and no retention beyond the workspace's own; at the
+cap or with no room the logging stops and the daemon runs on. The log ends
+when the daemon does, even if a process it started still holds its output;
+what such a process writes afterwards is not kept, and while one holds the output the
+last of the daemon's own may be cut if it is not logged within half a second of its exit. The sandbox must
+be running, as for a command's logs. A sandbox with no daemon log (none
+configured, none started yet, or a guest image from before this) answers 404
+`broker_not_found`, "this sandbox has no daemon log". The daemon's end is
+also one line on the sandbox's console (*The console*): `daemon exited:
+status 3` or `daemon exited: killed by signal 9`. Its bytes are the guest's,
+passed on as a command's are, and never logged or put in a notice.
+
 **Stream lines.** One line for each frame of output the agent sends. Its
 bytes are decoded as UTF-8 with an incomplete sequence at a frame's end
 **carried to that stream's next frame**, so a line never splits a
@@ -435,7 +456,9 @@ init wrote to it, the boot's lines and a crash's last words. The runner
 keeps the most recent `console_keep_bytes` of it (1 MiB; docs/runner.md),
 and that is all a read can have. It is the guest's content: served to the
 sandbox's own agent alone, never logged (by the broker or the runner),
-never in a notice, never in the audit.
+never in a notice, never in the audit. The guest's agent writes the end of the
+boot daemon to it as one line (`daemon exited: status 3`, or `killed by signal 9`),
+never a byte of its output.
 
 ```
 {"stream": "console", "data": "[    0.000000] Linux version 6.1.141 …\n"}
@@ -671,7 +694,7 @@ which may name a path of its host's, stays in the broker's log).
 | `broker_not_owner` | 403 | a `source.from` that isn't the caller's persistent sandbox |
 | `broker_not_allowed` | 404 | an unknown endpoint |
 | `broker_no_such_file` | 404 | a file read of a path that doesn't exist in the sandbox |
-| `broker_not_found` | 404 | not the caller's sandbox or command (another agent's looks the same as none); a sandbox whose guest the runner no longer has (the row is then `gone`); a deleted sandbox's console or network counts past its `logs_until` (*The console*, *The network counts*) |
+| `broker_not_found` | 404 | not the caller's sandbox or command (another agent's looks the same as none); a sandbox with no daemon log, asked for `…/commands/daemon/logs`; a sandbox whose guest the runner no longer has (the row is then `gone`); a deleted sandbox's console or network counts past its `logs_until` (*The console*, *The network counts*) |
 | `broker_not_running` | 409 | a call that needs the guest, on a sandbox that isn't running; resume first |
 | `broker_grant_refused` | 409 | a create's grant the host refused: `grant` is one of that create's own grants (never a name it did not ask for), `word` the gateway's closed reason (`unknown_capability`, `bad_grant`, `bad_scope`, `scope_too_large`, `bad_limits`, `over_ceiling`) or `unavailable` (the runner has no capability setup: an operator's fix). The message carries a short gloss (*Capabilities*) |
 | `broker_held` | 409 | the agent's resume or delete of a sandbox an operator's stop holds; it clears when the operator releases it (*Control socket*) |

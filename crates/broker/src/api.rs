@@ -1029,7 +1029,10 @@ async fn sandbox_op(
     let row = app.own(&ctx.agent, name)?;
     meta.sandbox = Some(row.name.clone());
     app.touch(row.id);
-    // A command's id, valid and the sandbox's own.
+    // A command's id, valid and the sandbox's own. `daemon` is no command's: it is the
+    // boot daemon's output, which `logs` alone reads (HS-58), and the table's ids are
+    // `c-<n>`, so it is never a command's id either.
+    let op = meta.op;
     let cmd_id = || -> Result<String, BrokerError> {
         let Some(c) = (match rest {
             ["commands", c, ..] => Some(*c),
@@ -1039,6 +1042,9 @@ async fn sandbox_op(
         };
         if !rules::valid_id(c) {
             return Err(BrokerError::bad("command IDs must match ^[A-Za-z0-9_-]+$"));
+        }
+        if op == "logs" && c == proto::DAEMON_ID {
+            return Ok(c.to_string());
         }
         if app.db().command_on(c, row.id)?.is_none() {
             return Err(BrokerError::not_found("command"));
@@ -2682,6 +2688,11 @@ async fn logs(
     };
     let (ag, _attached) = match r {
         Some(Ok(v)) => v,
+        // The daemon's log is the guest's alone: no daemon configured, none started (or a
+        // guest from before the daemon's log, which has no such id) is a command unknown.
+        Some(Err(AgentError::Refused { code, .. })) if code == proto::code::NO_SUCH_COMMAND && cid == proto::DAEMON_ID => {
+            return Err(BrokerError::no_daemon())
+        }
         // Logs the agent pruned (or never kept: a plain exec's) are gone;
         // the command's object stays in the table.
         Some(Err(AgentError::Refused { code, .. })) if code == proto::code::NO_SUCH_COMMAND => {
@@ -3151,6 +3162,13 @@ impl Lines {
         let (app, sb) = (self.app.clone(), self.sandbox.clone());
         let l = [("agent", &*self.agent_name), ("op", self.fin.op)];
         app.metrics.inc("hostside_stream_truncated_total", &l);
+        // The daemon's log is a read of what the guest keeps, not a command: nothing is
+        // killed, the read alone ends.
+        if self.cid == proto::DAEMON_ID {
+            warn!(sandbox = %sb, cap = self.cap, "the daemon's log read cut at the byte cap; the read ends, the daemon is not touched");
+            let msg = format!("output cut at {} bytes; the read ended (the daemon was not touched)", self.cap);
+            return self.last(json!({"error": {"code": "broker_stream_cap", "message": msg}}));
+        }
         warn!(sandbox = %sb, cap = self.cap, "output cut at the byte cap; killing the command");
         self.kill_now("SIGTERM").await;
         let msg = format!("output cut at {} bytes; the command was killed", self.cap);
@@ -3187,6 +3205,11 @@ impl Lines {
         self.flush_carry();
         let e = proto::parse::<proto::Exit>(payload).unwrap_or_default();
         let (code, signal, capped, log_full, oom, lost) = crate::exit_fields(&e);
+        // The daemon is no row of the table: its end is the guest's word, said as it is.
+        if self.cid == proto::DAEMON_ID {
+            self.fin.exit = code;
+            return self.last(exit_line(None, code, None));
+        }
         if self.app.end_command(&self.cid, code, signal.as_deref(), capped, log_full, oom, lost) {
             self.app.touch(self.fin.row_id);
         }

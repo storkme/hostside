@@ -37,7 +37,7 @@ use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -46,7 +46,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use hostside_proto::frame;
-use hostside_proto::proto::{code, id_is_well_formed, ty, Attach, Attached, CmdForget, CmdKill, Wait, DETACHED_MAX};
+use hostside_proto::proto::{code, id_is_well_formed, ty, Attach, Attached, CmdForget, CmdKill, Wait, DAEMON_ID, DETACHED_MAX};
 
 use crate::cmdlog::{self, LogReader, Next, Outcome, Writer, LOG_MAX, STDERR, STDOUT};
 use crate::conn::{read_frame, Conn};
@@ -928,10 +928,19 @@ pub fn attach(conn: &Arc<Conn>, mut reader: Stream, req: Attach, state: &Arc<Sta
     conn.close();
 }
 
+/// The command an `attach` names: the daemon's log under its reserved id (`daemon`, this
+/// boot's, if it has one), else the table's.
+fn find_cmd(state: &State, id: &str, daemon: Option<Arc<Cmd>>) -> Option<Arc<Cmd>> {
+    if id == DAEMON_ID {
+        daemon
+    } else {
+        state.cmds.get(id)
+    }
+}
+
 fn attach_from(conn: &Arc<Conn>, reader: &mut Stream, req: &Attach, state: &Arc<State>) -> Result<(), Refused> {
-    let cmd = state
-        .cmds
-        .get(&req.id)
+    // The daemon's output is read as a command's log, under its reserved id.
+    let cmd = find_cmd(state, &req.id, daemon())
         .ok_or_else(|| (code::NO_SUCH_COMMAND, "no command of this guest has that id".to_string()))?;
     let bytes = cmd.bytes().map_err(io_error("the log"))?;
     let from = match (req.offset, req.tail) {
@@ -1086,6 +1095,9 @@ fn start(conn: &Arc<Conn>, reader: &mut Stream, req: &Checked, state: &Arc<State
     let Some(id) = req.id.as_deref() else {
         return Err((code::BAD_REQUEST, "a detached exec needs an id".to_string()));
     };
+    if id == DAEMON_ID {
+        return Err((code::BAD_REQUEST, "the id is reserved for the daemon's log".to_string()));
+    }
     if state.work() != Work::Rw {
         return Err((code::WORK_UNAVAILABLE, "a detached command needs a writable workspace".to_string()));
     }
@@ -1223,37 +1235,70 @@ fn reader_thread(pipe: RawFd, stream: u8, tx: SyncSender<Chunk>) -> io::Result<s
         })
 }
 
-/// The one writer of a command's log: the records in order, the cap, a disk
-/// without room. When both streams have ended and the reaper has spoken,
-/// the log is put on the disk and the exit file written over it; then every
-/// follower is woken and told.
-fn writer_thread(cmd: Arc<Cmd>, mut log: Writer, dir: OwnedFd, rx: Receiver<Chunk>, status: Receiver<i32>) {
+/// What the one writer does with what the pipes' readers send, until both
+/// streams have ended: the records in order; at the cap `on_cap` (a command is
+/// killed, the daemon is not); a disk without room or a failed write ends the
+/// *logging*, and the chunks go on being taken, so a pipe is never left full
+/// under the process that fills it. `write` puts a chunk in the log and gives
+/// its outcome with the log's counts, or `None` when the log takes no more. `what` names the
+/// log's owner for the console ("the daemon's"), `who` the process that goes on ("the daemon").
+fn pump(
+    cmd: &Cmd,
+    rx: &Receiver<Chunk>,
+    what: &str,
+    who: &str,
+    on_cap: impl Fn(),
+    mut write: impl FnMut(u8, &[u8]) -> Option<(io::Result<Outcome>, u64, u64)>,
+) {
     let mut ended = [false; 2];
     while !(ended[0] && ended[1]) {
         let Ok(chunk) = rx.recv() else { break };
         match chunk {
             Chunk::End(s) => ended[usize::from(s == STDERR)] = true,
-            Chunk::Bytes(s, bytes) => match log.write(s, &bytes) {
-                Ok(Outcome::Wrote) => {
-                    cmd.progress(log.out_bytes(), log.file_len());
-                    cmd.notify();
+            Chunk::Bytes(s, bytes) => {
+                let Some((outcome, out_bytes, file_len)) = write(s, &bytes) else { continue };
+                match outcome {
+                    Ok(Outcome::Wrote) => {
+                        cmd.progress(out_bytes, file_len);
+                        cmd.notify();
+                    }
+                    Ok(Outcome::Capped) => {
+                        cmd.progress(out_bytes, file_len);
+                        cmd.notify();
+                        on_cap();
+                    }
+                    Ok(Outcome::Full) => {
+                        crate::log!("{what} log: the workspace has no room; logging stopped, {who} goes on")
+                    }
+                    Ok(Outcome::Stopped) => {}
+                    Err(e) => {
+                        crate::log!("{what} log: a write failed ({}); logging stopped, {what} process goes on", e.kind())
+                    }
                 }
-                Ok(Outcome::Capped) => {
-                    cmd.progress(log.out_bytes(), log.file_len());
-                    cmd.notify();
-                    crate::log!("a detached command's log reached its cap of {LOG_MAX} bytes; its process group is killed");
-                    cmd.kill_at_cap();
-                }
-                Ok(Outcome::Full) => {
-                    crate::log!("a detached command's log: the workspace has no room; logging stopped, the command goes on")
-                }
-                Ok(Outcome::Stopped) => {}
-                Err(e) => {
-                    crate::log!("a detached command's log: a write failed ({}); logging stopped, the command goes on", e.kind())
-                }
-            },
+            }
         }
     }
+}
+
+/// The one writer of a command's log: the records in order, the cap, a disk
+/// without room. When both streams have ended and the reaper has spoken,
+/// the log is put on the disk and the exit file written over it; then every
+/// follower is woken and told.
+fn writer_thread(cmd: Arc<Cmd>, mut log: Writer, dir: OwnedFd, rx: Receiver<Chunk>, status: Receiver<i32>) {
+    pump(
+        &cmd,
+        &rx,
+        "a detached command's",
+        "the command",
+        || {
+            crate::log!("a detached command's log reached its cap of {LOG_MAX} bytes; its process group is killed");
+            cmd.kill_at_cap();
+        },
+        |s, b| {
+            let r = log.write(s, b);
+            Some((r, log.out_bytes(), log.file_len()))
+        },
+    );
     let status = status.recv().unwrap_or(0);
     // The command's end: whether the guest's OOM killer killed while it ran is read now.
     let oom = cmd.oom_while_it_ran();
@@ -1292,6 +1337,147 @@ fn end_of(status: i32, capped: bool, log_full: bool, oom: bool) -> Exit {
     let mut exit = Exit::from_status(status, capped, log_full, now_ms());
     exit.oom = oom.then_some(true);
     exit
+}
+
+// ---------------------------------------------------------------- the boot daemon
+
+/// The daemon's output, as the agent keeps it: a [`Cmd`] of its own, outside the
+/// table (it is no command: not listed, not waited for, not signalled, never
+/// pruned), read through the same `attach` as a command's log under the reserved
+/// id [`DAEMON_ID`]. Set once, when the daemon's log is made.
+static DAEMON: OnceLock<Arc<Cmd>> = OnceLock::new();
+
+/// The daemon's log, if this boot made one.
+pub fn daemon() -> Option<Arc<Cmd>> {
+    DAEMON.get().cloned()
+}
+
+/// `.sb/daemon`: the daemon's directory beside the commands', through `/work`'s
+/// descriptor and under no symlink; made when it is not there.
+fn open_daemon_dir(work: RawFd) -> io::Result<OwnedFd> {
+    loop {
+        match open_beneath(work, c".sb/daemon", libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC, 0) {
+            Ok(fd) => return Ok(fd),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let rc = unsafe { libc::mkdirat(work, c".sb/daemon".as_ptr(), 0o700) };
+                if rc < 0 {
+                    let e = io::Error::last_os_error();
+                    if e.kind() != io::ErrorKind::AlreadyExists {
+                        return Err(e);
+                    }
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// What the daemon's fork is given to keep its output: the writing ends of
+/// its two pipes (the parent's copies close when this is dropped), and the
+/// channel its status is passed on by.
+pub(crate) struct DaemonPipes {
+    pub out_w: OwnedFd,
+    pub err_w: OwnedFd,
+    pub ended: SyncSender<i32>,
+}
+
+/// The daemon's log for this boot, **fresh**: the last boot's is truncated as
+/// it is opened. Its two readers and its one writer are started, and the
+/// pipes' writing ends are for the fork.
+pub(crate) fn daemon_log() -> io::Result<DaemonPipes> {
+    let work = unsafe { libc::open(c"/work".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+    if work < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let work = unsafe { OwnedFd::from_raw_fd(work) };
+    let (pipes, cmd) = daemon_log_under(work.as_raw_fd())?;
+    let _ = DAEMON.set(cmd);
+    Ok(pipes)
+}
+
+/// [`daemon_log`] under a workspace's directory descriptor.
+fn daemon_log_under(work: RawFd) -> io::Result<(DaemonPipes, Arc<Cmd>)> {
+    let dir = open_daemon_dir(work)?;
+    let log = File::from(open_beneath(
+        dir.as_raw_fd(),
+        LOG,
+        libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC,
+        0o600,
+    )?);
+    daemon_log_in(dir, log)
+}
+
+fn daemon_log_in(dir: OwnedFd, log: File) -> io::Result<(DaemonPipes, Arc<Cmd>)> {
+    let cmd = Arc::new(Cmd::new(DAEMON_ID, now_ms(), true));
+    cmd.set_dir(dir);
+    let (out_r, out_w) = exec::pipe()?;
+    let (out_r, out_w) = unsafe { (OwnedFd::from_raw_fd(out_r), OwnedFd::from_raw_fd(out_w)) };
+    let (err_r, err_w) = exec::pipe()?;
+    let (err_r, err_w) = unsafe { (OwnedFd::from_raw_fd(err_r), OwnedFd::from_raw_fd(err_w)) };
+    let (tx, rx) = sync_channel::<Chunk>(8);
+    let (ended, status) = sync_channel::<i32>(1);
+    let (drained_tx, drained) = sync_channel::<()>(1);
+    // The log is shared by its two threads: the one that takes the output and the one
+    // that ends it at the daemon's exit, after which nothing more is written.
+    let shared = Arc::new(Mutex::new((Writer::new(log), false)));
+    let (kept, mine) = (Arc::clone(&cmd), Arc::clone(&shared));
+    std::thread::Builder::new().spawn(move || daemon_writer(kept, mine, rx, drained_tx))?;
+    let kept = Arc::clone(&cmd);
+    std::thread::Builder::new().spawn(move || daemon_end(kept, shared, status, drained))?;
+    // A reader owns its pipe from the call, and closes it if its thread cannot start.
+    reader_thread(out_r.into_raw_fd(), STDOUT, tx.clone())?;
+    reader_thread(err_r.into_raw_fd(), STDERR, tx)?;
+    Ok((DaemonPipes { out_w, err_w, ended }, cmd))
+}
+
+/// How long after the daemon's exit the output it wrote before is still taken from the pipes.
+const DAEMON_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The daemon's log, and whether its end has closed it.
+type DaemonWriter = Mutex<(Writer, bool)>;
+
+/// The one writer of the daemon's log: as a command's, but the cap and a disk
+/// without room end the *logging* only, the daemon is not touched. It takes the
+/// pipes to their ends, whatever the daemon has done: after the daemon's exit
+/// ([`daemon_end`]) what a process it left behind writes is dropped, so that one
+/// is never blocked or sent SIGPIPE.
+fn daemon_writer(cmd: Arc<Cmd>, log: Arc<DaemonWriter>, rx: Receiver<Chunk>, drained: SyncSender<()>) {
+    pump(
+        &cmd,
+        &rx,
+        "the daemon's",
+        "the daemon",
+        || crate::log!("the daemon's log reached its cap of {LOG_MAX} bytes; logging stopped, the daemon goes on"),
+        |s, b| {
+            let mut g = log.lock().unwrap_or_else(|e| e.into_inner());
+            if g.1 {
+                return None;
+            }
+            let r = g.0.write(s, b);
+            Some((r, g.0.out_bytes(), g.0.file_len()))
+        },
+    );
+    let _ = drained.try_send(());
+}
+
+/// The daemon's end: when the reaper gives its status (not when the pipes close: a
+/// process it started may hold them), the log is given a moment to take what the
+/// daemon had written, then closed, and the exit is the log's last word.
+fn daemon_end(cmd: Arc<Cmd>, log: Arc<DaemonWriter>, status: Receiver<i32>, drained: Receiver<()>) {
+    let exit = match status.recv() {
+        Ok(status) => Exit::from_status(status, false, false, now_ms()),
+        Err(_) => Exit::lost(now_ms()),
+    };
+    let _ = drained.recv_timeout(DAEMON_GRACE);
+    {
+        let mut g = log.lock().unwrap_or_else(|e| e.into_inner());
+        g.1 = true;
+        // A record the writer put in the log under this lock may not have been published
+        // yet (it does so after letting the lock go): it is, before the exit is.
+        cmd.progress(g.0.out_bytes(), g.0.file_len());
+        let _ = g.0.sync();
+    }
+    cmd.finish(exit, false);
 }
 
 // ---------------------------------------------------------------- following
@@ -2189,5 +2375,201 @@ mod tests {
         assert_eq!(rd.locate(50, 0).unwrap(), crate::cmdlog::Located { file_pos: 0, offset: 0, mid: None });
         assert_eq!(rd.next_record(0).unwrap(), Next::Wait);
         std::fs::remove_dir_all(&path).unwrap();
+    }
+
+    // ------------------------------------------------ the boot daemon (HS-58)
+
+    /// A daemon's log over `log`, and a child writing to its pipes as the daemon would;
+    /// the status goes to the writer as the exec's thread passes it on.
+    fn daemon_run(dir: OwnedFd, log: File, script: &str) -> (Arc<Cmd>, std::thread::JoinHandle<i32>) {
+        let (pipes, cmd) = daemon_log_in(dir, log).unwrap();
+        let DaemonPipes { out_w, err_w, ended } = pipes;
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", script])
+            .current_dir("/tmp")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::from(out_w))
+            .stderr(std::process::Stdio::from(err_w))
+            .spawn()
+            .unwrap();
+        let reaper = std::thread::spawn(move || {
+            let st = child.wait().unwrap();
+            let status = std::os::unix::process::ExitStatusExt::into_raw(st);
+            let _ = ended.send(status);
+            status
+        });
+        (cmd, reaper)
+    }
+
+    fn follow_all(cmd: &Arc<Cmd>, from: u64) -> (Vec<(u8, Vec<u8>)>, Exit) {
+        let (conn, reader, host) = pair();
+        let host = reading(host);
+        let mut rd = LogReader::new(cmd.open_log().unwrap());
+        let found = rd.locate(from, cmd.limit().unwrap()).unwrap();
+        match found.mid {
+            Some((stream, left)) => rd.start_mid(stream, left, found.file_pos),
+            None => rd.seek(found.file_pos),
+        }
+        following(Arc::clone(&conn), reader, Arc::clone(cmd), rd).unwrap();
+        conn.close();
+        let got = joined(host);
+        let exit: Exit = serde_json::from_slice(&got.last().unwrap().1).unwrap();
+        let mut streams: Vec<(u8, Vec<u8>)> = got[..got.len() - 1].to_vec();
+        streams.sort();
+        (streams, exit)
+    }
+
+    #[test]
+    fn the_daemon_s_output_is_kept_and_read_as_a_command_s() {
+        let (path, dir) = scratch();
+        let log = File::from(open_beneath(dir.as_raw_fd(), LOG, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC, 0o600).unwrap());
+        let (cmd, reaper) = daemon_run(dir, log, "echo one; echo err >&2; echo two; exit 3");
+        let (streams, exit) = follow_all(&cmd, 0);
+        joined(reaper);
+        assert_eq!(cmd.id(), DAEMON_ID);
+        let out: Vec<u8> = streams.iter().filter(|(t, _)| *t == ty::STDOUT).flat_map(|(_, p)| p.clone()).collect();
+        let err: Vec<u8> = streams.iter().filter(|(t, _)| *t == ty::STDERR).flat_map(|(_, p)| p.clone()).collect();
+        assert_eq!((out, err), (b"one\ntwo\n".to_vec(), b"err\n".to_vec()));
+        // Its end is a command's: the code, and neither mark of a log that stopped.
+        assert_eq!((exit.exit_code, exit.code, exit.capped, exit.log_full, exit.lost), (Some(3), Some(3), None, None, None));
+        assert_eq!(cmd.bytes().unwrap(), 12);
+        // A tail from inside the output reads the rest, as a command's does.
+        let (rest, _) = follow_all(&cmd, 9);
+        let rest: Vec<u8> = rest.iter().flat_map(|(_, p)| p.clone()).collect();
+        assert_eq!(rest.len(), 3);
+        // Root's, and 0600.
+        let md = std::fs::metadata(path.join("log")).unwrap();
+        assert_eq!(md.permissions().mode() & 0o777, 0o600);
+        std::fs::remove_dir_all(&path).unwrap();
+    }
+
+    #[test]
+    fn a_daemon_killed_by_a_signal_ends_with_it() {
+        let (path, dir) = scratch();
+        let log = File::from(open_beneath(dir.as_raw_fd(), LOG, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC, 0o600).unwrap());
+        let (cmd, reaper) = daemon_run(dir, log, "echo before; kill -9 $$");
+        let (_, exit) = follow_all(&cmd, 0);
+        joined(reaper);
+        assert_eq!((exit.exit_code, exit.signal.as_deref()), (Some(137), Some("SIGKILL")));
+        std::fs::remove_dir_all(&path).unwrap();
+    }
+
+    #[test]
+    fn the_cap_ends_the_logging_and_the_daemon_goes_on() {
+        let (path, dir) = scratch();
+        let log = File::from(open_beneath(dir.as_raw_fd(), LOG, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC, 0o600).unwrap());
+        // More than the cap, then a line and a clean end: a daemon killed at the cap, or
+        // blocked on a pipe nobody reads, would not get to its end.
+        let (cmd, reaper) = daemon_run(dir, log, &format!("head -c {} /dev/zero; echo after; echo after >&2; exit 0", LOG_MAX + 1_000_000));
+        let status = within(60, move || joined(reaper));
+        assert_eq!(status, 0, "the daemon was not stopped");
+        let done = within(20, {
+            let cmd = Arc::clone(&cmd);
+            move || {
+                while !cmd.is_finished() {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                cmd.exit().unwrap()
+            }
+        });
+        // It is no command: its end does not say the log was capped (that is a kill's mark).
+        assert_eq!((done.exit_code, done.capped, done.log_full), (Some(0), None, None));
+        assert_eq!(cmd.bytes().unwrap(), LOG_MAX);
+        std::fs::remove_dir_all(&path).unwrap();
+    }
+
+    #[test]
+    fn a_disk_without_room_ends_the_logging_and_the_daemon_goes_on() {
+        let (path, dir) = scratch();
+        // /dev/full: every write is ENOSPC, as a workspace without room answers.
+        let full = std::fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
+        let (cmd, reaper) = daemon_run(dir, full, "head -c 300000 /dev/zero | tr '\\0' x; head -c 300000 /dev/zero | tr '\\0' y >&2; echo done >&2; exit 4");
+        let status = within(60, move || joined(reaper));
+        // Far more than a pipe holds, written after the disk was full: not killed by SIGPIPE, not stuck.
+        assert!(libc::WIFEXITED(status), "the daemon was ended by a signal: {status}");
+        assert_eq!(libc::WEXITSTATUS(status), 4, "the daemon ran to its end");
+        within(20, {
+            let cmd = Arc::clone(&cmd);
+            move || while !cmd.is_finished() {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        });
+        assert_eq!(cmd.exit().unwrap().exit_code, Some(4));
+        assert_eq!(cmd.bytes().unwrap(), 0);
+        std::fs::remove_dir_all(&path).unwrap();
+    }
+
+    #[test]
+    fn a_process_the_daemon_left_holding_its_output_does_not_hold_the_exit() {
+        let (path, dir) = scratch();
+        let log = File::from(open_beneath(dir.as_raw_fd(), LOG, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC, 0o600).unwrap());
+        // `sleep 5` keeps the daemon's stdout open for five seconds after it has exited.
+        let started = std::time::Instant::now();
+        let (cmd, reaper) = daemon_run(dir, log, "sleep 5 & echo before; exit 3");
+        let (streams, exit) = follow_all(&cmd, 0);
+        assert!(started.elapsed() < std::time::Duration::from_secs(4), "the read waited for the leftover process: {:?}", started.elapsed());
+        joined(reaper);
+        assert_eq!(exit.exit_code, Some(3));
+        assert_eq!(streams.iter().flat_map(|(_, p)| p.clone()).collect::<Vec<u8>>(), b"before\n");
+        std::fs::remove_dir_all(&path).unwrap();
+    }
+
+    #[test]
+    fn the_log_is_fresh_at_each_start() {
+        let (path, work) = scratch();
+        std::fs::create_dir(path.join(".sb")).unwrap();
+        let mut seen = Vec::new();
+        for text in ["first", "second"] {
+            let (pipes, cmd) = daemon_log_under(work.as_raw_fd()).unwrap();
+            // The log is empty as it is opened, whatever the last boot left.
+            seen.push(std::fs::metadata(path.join(".sb/daemon/log")).unwrap().len());
+            let DaemonPipes { out_w, err_w, ended } = pipes;
+            let mut child = std::process::Command::new("/bin/sh")
+                .args(["-c", &format!("echo {text}")])
+                .stdout(std::process::Stdio::from(out_w))
+                .stderr(std::process::Stdio::from(err_w))
+                .spawn()
+                .unwrap();
+            let st = std::os::unix::process::ExitStatusExt::into_raw(child.wait().unwrap());
+            ended.send(st).unwrap();
+            let (streams, _) = follow_all(&cmd, 0);
+            assert_eq!(streams.len(), 1);
+            assert_eq!(streams[0].1, format!("{text}\n").into_bytes());
+        }
+        assert_eq!(seen, vec![0, 0]);
+        let md = std::fs::metadata(path.join(".sb/daemon")).unwrap();
+        assert_eq!(md.permissions().mode() & 0o777, 0o700);
+        std::fs::remove_dir_all(&path).unwrap();
+    }
+
+    #[test]
+    fn no_command_takes_the_daemon_s_id() {
+        use crate::cmdline::Config;
+        use crate::state::Work;
+        let state = Arc::new(State::new(Config::default(), Work::Rw, std::time::Instant::now(), 1));
+        let exec = hostside_proto::proto::Exec {
+            argv: vec!["true".into()],
+            env: Default::default(),
+            cwd: hostside_proto::proto::SANDBOX.into(),
+            uid: 1000,
+            id: Some(DAEMON_ID.into()),
+            detach: true,
+        };
+        let checked = exec::check(exec, None, None).unwrap();
+        let (conn, mut reader, _host) = pair();
+        let refused = start(&conn, &mut reader, &checked, &state).unwrap_err();
+        assert_eq!(refused.0, code::BAD_REQUEST);
+        assert!(refused.1.contains("reserved"), "{}", refused.1);
+        assert_eq!(state.cmds.len(), 0);
+        // `attach` of the reserved id is the daemon's log or nothing, never a table's command
+        // (the daemon is passed in, so no global is read).
+        assert!(find_cmd(&state, DAEMON_ID, None).is_none());
+        let (dir_path, dir) = scratch();
+        let log = File::from(open_beneath(dir.as_raw_fd(), LOG, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC, 0o600).unwrap());
+        let (_pipes, daemon) = daemon_log_in(dir, log).unwrap();
+        let found = find_cmd(&state, DAEMON_ID, Some(Arc::clone(&daemon))).unwrap();
+        assert!(Arc::ptr_eq(&found, &daemon));
+        assert!(find_cmd(&state, "c-1", Some(daemon)).is_none());
+        std::fs::remove_dir_all(&dir_path).unwrap();
     }
 }

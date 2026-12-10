@@ -217,6 +217,16 @@ impl BrokerError {
             format!("no such {what} for this agent"),
         )
     }
+    /// `GET …/commands/daemon/logs` of a sandbox with no daemon log to read: none is
+    /// configured, none has started, or its guest is from before the log. A command's
+    /// unknown id answers as this does: `broker_not_found`.
+    pub fn no_daemon() -> Self {
+        Self::new(
+            StatusCode::NOT_FOUND,
+            "broker_not_found",
+            "this sandbox has no daemon log: its agent has no daemon_entrypoint, or its guest's agent is from before the daemon's log",
+        )
+    }
     pub fn no_such_file() -> Self {
         Self::new(
             StatusCode::NOT_FOUND,

@@ -17,7 +17,7 @@
 //! bytes, so records never interleave, and it alone finds the cap
 //! ([`LOG_MAX`]: the record that reaches it is cut to fit, and nothing more
 //! is written) and a disk without room ([`Outcome::Full`]: logging stops, the
-//! command does not). A writer commits a record by the length it says the
+//! process whose output it is does not). A writer commits a record by the length it says the
 //! file has ([`Writer::file_len`]); a reader takes a record only whole, within
 //! that length, so it never sees half of one being written. A file that ends
 //! inside a record was cut by a guest that ended under it: a reader stops
@@ -79,7 +79,7 @@ pub enum Outcome {
     /// Its record filled the log to its cap: nothing more is written, and
     /// the command is to be killed.
     Capped,
-    /// The disk had no room: nothing more is written, and the command goes on.
+    /// The disk had no room: nothing more is written, and the process whose output it is goes on.
     Full,
     /// Nothing was written: the log is already at its cap, or stopped.
     Stopped,

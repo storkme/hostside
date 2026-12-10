@@ -155,7 +155,8 @@ As PID 1, with no systemd, in order (each step timed on the console):
    and relays framed tunnels to host CID `sb.cid`, vsock port 1081. The mode
    is not a wall: every process in the guest can use the guest's grants
    (proposal 0004, P-15). The boot daemon is launched once as uid 1000, with
-   its stdio attached to `/dev/null`; it is not restarted if it exits.
+   its stdin on `/dev/null` and its stdout and stderr kept in a log on the
+   workspace (*The boot daemon*, below); it is not restarted if it exits.
 
 A fault in 1 to 6 ends the guest (as above), which the runner sees as the
 VM's exit. The agent's exit is the kernel's panic (`panic=1`): a guest
@@ -203,7 +204,7 @@ close). The host's first frame says what the connection is for.
 | `0x15` | `stdin_eof` | host → agent | `{}` | the command's stdin is closed: the end of input as a frame |
 | `0x16` | `exit` | agent → host | `{"code":0}` or `{"signal":"SIGKILL"}` or `{"error":"spawn","message":"…"}` | **the last frame**; the agent then closes |
 | `0x17` | `kill` | host → agent | `{"signal":"SIGTERM"}` | the process group is signalled (`SIGKILL` by default); `exit` follows |
-| `0x18` | `attach` | host → agent | `{"id":"…","offset":n}` or `{"id":"…","tail":n}`; neither: from the first byte | `attached`, then `stdout`/`stderr` from that point (live while it runs), then `exit` |
+| `0x18` | `attach` | host → agent | `{"id":"…","offset":n}` or `{"id":"…","tail":n}`; neither: from the first byte | `attached`, then `stdout`/`stderr` from that point (live while it runs), then `exit`; the id `daemon` reads the boot daemon's log (*The boot daemon*) |
 | `0x19` | `attached` | agent → host | `{"offset":n,"size":n,"running":bool}` | `offset` is where it starts (for `tail`, the size less `tail`, at least 0) |
 | `0x1a` | `cmds` | host → agent | `{}` | `cmd_list` |
 | `0x1b` | `cmd_list` | agent → host | `{"cmds":[{"id","running","pid","started_ms","bytes","exit":{…}|null}]}` | newest first |
@@ -579,6 +580,65 @@ it speaks to the agent (step 3), or the alphabet grows. *Settled by step 3
 (2026-11-29): the broker's command ids are `c-<n>` now, within the alphabet,
 and the same id on both sides; the goldens were re-recorded.*
 
+## The boot daemon
+
+*HS-58, 2026-12-10. Before it, the daemon's stdout and stderr went to
+`/dev/null` and the host saw only `pong.daemon_alive`.*
+
+The daemon (`sb.daemon`, an agent's `daemon_entrypoint`) is launched once
+at boot as uid 1000, in the sandbox user's home, with the image's default
+environment. It is no detached command: it has no id of the host's, it is
+not in the table, `cmds` does not list it, and nothing signals, waits for or
+forgets it. What it prints is kept:
+
+| | |
+|---|---|
+| where | `/work/.sb/daemon/log`, root's, `0600`, under `.sb` which the sandbox user cannot enter |
+| framing | a detached command's log, record for record (`cmdlog.rs`): `u8 stream \| u32_be length \| bytes`, one writer for the two pipes, so records never interleave |
+| cap | **16 MiB** of output, stdout and stderr together, as a command's (`LOG_MAX`); the record that reaches it is cut to fit |
+| fresh | the log is **truncated each time the daemon starts**, which is each boot: it holds this boot's output, never an earlier one's |
+| needs | a workspace mounted `rw`; with none (`ro`, `none`), or a log that cannot be made, the output goes nowhere, as before, and the console says so |
+
+**The log ends the logging, never the daemon.** At the cap, and when the
+workspace has no room (`ENOSPC`, `EDQUOT`) or a write fails, nothing more is
+written and the console says so once; the agent goes on taking the daemon's
+output from its pipes and drops it, so a daemon that writes more than the log
+holds is not blocked on a full pipe, and is not killed at the cap as a command
+is. The log's length is what a reader may read to, as a command's.
+
+**The daemon's end is the reaper's status, not its pipes' ends.** A process
+the daemon started may keep its stdout or stderr open after it has exited
+(`helper &`, then exit). When the reaper gives the status, the log is given
+half a second to take what the daemon had written, then closed: the read gets
+its `exit` frame and ends. The agent goes on taking both pipes to their ends
+and drops the bytes, so a process left behind is never blocked or sent SIGPIPE:
+**output written after the daemon exits, by processes it left behind, is not
+kept**; and while such a process holds the pipes, the last of the daemon's own
+output may be cut if it is not logged within that half second. A command keeps its rule (its log ends when its pipes do).
+
+**Reading it** is the command log's read: `attach {"id": "daemon"}`, with
+`offset` or `tail` as for a command, answered `attached`, then `stdout` and
+`stderr` frames from there, live while the daemon runs, then `exit` when it
+ends (with its `exit_code` and, for a signal, `signal`; never `capped`, since
+nothing is killed). No new frame type: an agent from before the daemon's log
+answers `no_such_command`, as does one with no daemon (none configured, or
+the log not made). **`daemon` is reserved**: a detached `exec` with that id is
+`bad_request` ("the id is reserved for the daemon's log"), and the broker's
+own ids are `c-<n>`. The broker serves it at
+`GET /v1/sandboxes/{name}/commands/daemon/logs` (SPEC.md, *Commands*).
+
+**The console** has one line when the daemon ends, from the reaper's status:
+`hostside-agent: [+n ms] daemon exited: status 3`, or
+`daemon exited: killed by signal 9`. It is kept across boots and for a day
+after the sandbox's end (HS-57). It carries the status or the signal and
+nothing else: **never a byte of the daemon's output, and no path**. The log's
+cap reached and a log with no room are each one line of words too.
+
+The log does not outlive the sandbox's disk: there is no copy out and no
+retention beyond what the workspace gives. A deleted sandbox's daemon log is
+gone with it, and a stopped one's is read again once it is resumed and the
+daemon has started (a new boot makes it fresh).
+
 ## The bridge
 
 Listens on `sb.bridge` (`127.0.0.1:1080`), loopback alone, and speaks what
@@ -727,11 +787,13 @@ each refusal's code; the bridge's connections (numbered, dialect, the
 proxy's reply); the reaper's orphans; a detached command's start (with how
 many run), end, the cap reached, a disk without room, a signal from the
 host, a forget, an attach to a running or a finished command, a wait on a
-running command, an end with the guest out of memory; at boot,
+running command, an end with the guest out of memory; the boot daemon's end
+(`daemon exited: status n` or `killed by signal n`), its log's cap reached,
+its log's disk without room or a failed write; at boot,
 `commands at boot: n kept, n lost, n pruned` and the resize's sizes; `halt`
 with a count. **Never**:
 an argument, a path of the sandbox's, a name asked for, a command's id, a
-byte of a command's output or of a file, a frame's body, an I/O error's text
+byte of a command's output or of the daemon's, or of a file, a frame's body, an I/O error's text
 where it might hold a path.
 
 ## Capability relay

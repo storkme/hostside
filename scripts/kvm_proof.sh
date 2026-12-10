@@ -361,7 +361,7 @@ run_inner() {
              /run/hostside-runner /run/hostside-gateway /run/hostside-tool /opt/hostside-gateway /etc/hostside-gateway/keys /var/lib/hostside-gateway \
              /var/lib/mock-github/repos \
              /run/hostside/nocap /run/hostside/captest \
-             /run/hostside/bundlebot /run/hostside/control
+             /run/hostside/bundlebot /run/hostside/daemonbot /run/hostside/control
 
     install -m 0755 -o 0 -g 0 /host/fc/firecracker-v1.18.0-x86_64 /opt/hostside-runner/firecracker
     install -m 0755 -o 0 -g 0 /host/fc/jailer-v1.18.0-x86_64 /opt/hostside-runner/jailer
@@ -519,6 +519,16 @@ while True:
     c.close()
 PYEOF
     chmod 0755 /tmp/bundle-root/daemon.py
+    # HS-58: a daemon that prints a few lines on each stream and ends with status 3, for Phase 3b.
+    cat > /tmp/bundle-root/daemon-exit.py <<'PYEOF'
+#!/usr/bin/env python3
+import sys
+print("daemon-line-1")
+print("daemon-line-2")
+print("daemon-err-1", file=sys.stderr)
+sys.exit(3)
+PYEOF
+    chmod 0755 /tmp/bundle-root/daemon-exit.py
     mke2fs -q -d /tmp/bundle-root -t ext4 -F -b 4096 /var/lib/hostside-runner/images/test-bundle.ext4 4M
     chown 0:0 /var/lib/hostside-runner/images/test-bundle.ext4
     chmod 0444 /var/lib/hostside-runner/images/test-bundle.ext4
@@ -684,6 +694,21 @@ mem_mib_default = 512
 disk_mib_default = 1024
 bundle = "test-bundle"
 daemon_entrypoint = "/opt/bundle/daemon.py"
+
+# HS-58: its daemon prints and ends with status 3 (cap_smoke.py's Phase 3b); one persistent
+# sandbox, stopped and resumed, shows the daemon's log fresh at the second boot.
+[agents.daemonbot]
+budget = "smoke"
+listen = { kind = "unix", path = "/run/hostside/daemonbot/api.sock", uid = "root" }
+widen = "tighten-only"
+timeout_max_ms = 600000
+extend_max_ms = 300000
+mem_mib_default = 512
+disk_mib_default = 1024
+persistent_allowed = true
+max_persistent = 1
+bundle = "test-bundle"
+daemon_entrypoint = "/opt/bundle/daemon-exit.py"
 EOF
 
     # HOSTSIDE_HOLD: the agent `dev` for the host's caller. Its socket is in $HOSTSIDE_HOLD_DIR (/hold
@@ -1404,6 +1429,7 @@ SHEOF
         /run/hostside/nocap/api.sock \
         /run/hostside/captest/api.sock \
         /run/hostside/bundlebot/api.sock \
+        /run/hostside/daemonbot/api.sock \
         /run/hostside/control/api.sock
     if [ -n "${HOSTSIDE_HOLD:-}" ]; then
         run_hold
@@ -1419,6 +1445,7 @@ SHEOF
         --cap-agent-sock /run/hostside/captest/api.sock \
         --control-sock /run/hostside/control/api.sock \
         --bundle-agent-sock /run/hostside/bundlebot/api.sock \
+        --daemon-agent-sock /run/hostside/daemonbot/api.sock \
         --hostside-gateway-restart /tmp/hostside-gateway-start.sh \
         --mock-url "http://127.0.0.1:$MOCK_PORT" \
         --mock-root "$MOCK_HOME/repos" \

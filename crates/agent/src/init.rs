@@ -204,7 +204,21 @@ pub fn boot() -> ! {
     if let Some(path) = &cfg.daemon_entrypoint {
         let bridge_url = cfg.bridge.map(|a| a.to_string());
         let cap_sock = cfg.cap_port.map(|_| crate::cap::CAP_SOCK);
-        match exec::spawn_daemon(path, bridge_url.as_deref(), cap_sock) {
+        // Its output is kept on a workspace that takes writes; with none, it goes nowhere,
+        // as it did before there was a log. A log that cannot be made does not stop the daemon.
+        let pipes = if work == Work::Rw {
+            match crate::cmd::daemon_log() {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    log!("daemon log: not made ({}); the daemon's output is not kept", e.kind());
+                    None
+                }
+            }
+        } else {
+            log!("daemon log: the workspace is not writable; the daemon's output is not kept");
+            None
+        };
+        match exec::spawn_daemon(path, bridge_url.as_deref(), cap_sock, pipes) {
             Ok(pid) => log!("daemon started: {path} (pid {pid})"),
             Err(e) => fail(format!("daemon {path}: {e}")),
         }
@@ -309,7 +323,7 @@ fn agent_dirs() {
         let _ = std::fs::remove_dir_all(&sb);
         let _ = std::fs::remove_file(&sb);
     }
-    for d in ["/.sb", "/.sb/root", "/.sb/stage", "/.sb/cmd"] {
+    for d in ["/.sb", "/.sb/root", "/.sb/stage", "/.sb/cmd", "/.sb/daemon"] {
         mkdir(&format!("{WS_MOUNT}{d}"), 0o700);
     }
     // The overlay's root takes its mode from the upper directory's root, so

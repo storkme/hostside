@@ -30,6 +30,8 @@ const DETACHED_MAX: usize = proto::DETACHED_MAX;
 enum At {
     Plain(u64),
     Detached(String),
+    /// The boot daemon's log, which `attach` alone reads (HS-58).
+    Daemon,
 }
 
 /// Reads a command under the lock, if it is still there.
@@ -38,6 +40,7 @@ fn with_cmd<T>(f: &FakeRef, vm: &str, at: &At, t: impl FnOnce(&Cmd) -> T) -> Opt
     match at {
         At::Plain(h) => g.plain.get(h).map(t),
         At::Detached(id) => g.vms.get(vm)?.ws.cmds.get(id).map(t),
+        At::Daemon => g.vms.get(vm)?.ws.daemon.as_ref().map(t),
     }
 }
 
@@ -49,6 +52,7 @@ fn with_cmd_mut(f: &FakeRef, vm: &str, at: &At, t: impl FnOnce(&mut Cmd)) -> boo
             Some(vm) => vm.ws.cmds.get_mut(id).map(t).is_some(),
             None => false,
         },
+        At::Daemon => g.vms.get_mut(vm).and_then(|v| v.ws.daemon.as_mut()).map(t).is_some(),
     }
 }
 
@@ -230,6 +234,9 @@ fn exec(f: &FakeRef, vm: &str, stream: &mut UnixStream, req: Exec) {
             if !proto::id_is_well_formed(id) {
                 return bad(code::BAD_REQUEST, "the id is not one the agent takes");
             }
+            if id == proto::DAEMON_ID {
+                return bad(code::BAD_REQUEST, "the id is reserved for the daemon's log");
+            }
             // Judged under the lock, refused after it: a refusal records its
             // frame, which takes the lock again.
             let refused = {
@@ -283,6 +290,8 @@ fn exec(f: &FakeRef, vm: &str, stream: &mut UnixStream, req: Exec) {
                 ws.order.insert(0, id.clone());
                 prune(&mut g, vm);
             }
+            // An exec is never the daemon's: its id is refused above.
+            At::Daemon => unreachable!("no exec has the daemon's place"),
         }
         (fail, pid)
     };
@@ -355,7 +364,7 @@ impl At {
     fn plain(&self) -> Option<u64> {
         match self {
             At::Plain(h) => Some(*h),
-            At::Detached(_) => None,
+            At::Detached(_) | At::Daemon => None,
         }
     }
 }
@@ -540,6 +549,10 @@ fn follow(f: &FakeRef, vm: &str, stream: &mut UnixStream, at: &At, from: u64, wi
                     Some(c) => (records_from(&c.log, sent), c.exit.clone(), Some(c.wake.clone())),
                     None => return,
                 },
+                At::Daemon => match g.vms.get(vm).and_then(|v| v.ws.daemon.as_ref()) {
+                    Some(c) => (records_from(&c.log, sent), c.exit.clone(), Some(c.wake.clone())),
+                    None => return,
+                },
             }
         };
         if with_output {
@@ -576,7 +589,8 @@ fn attach(f: &FakeRef, vm: &str, stream: &mut UnixStream, req: Attach) {
     if let (Some(_), Some(_)) = (req.offset, req.tail) {
         return refuse(f, vm, stream, code::BAD_REQUEST, "offset and tail together: one of the two");
     }
-    let at = At::Detached(req.id.clone());
+    // The daemon's log is read under its reserved id, as a command's is.
+    let at = if req.id == proto::DAEMON_ID { At::Daemon } else { At::Detached(req.id.clone()) };
     let Some((bytes, running)) = with_cmd(f, vm, &at, |c| (c.bytes, c.running())) else {
         return refuse(f, vm, stream, code::NO_SUCH_COMMAND, "no command of this guest has that id");
     };

@@ -128,6 +128,26 @@ pub struct Cmd {
 }
 
 impl Cmd {
+    /// The boot daemon's log: `log` as records, and its end (`None`: it runs).
+    pub fn daemon_log(log: Vec<(u8, Vec<u8>)>, exit: Option<Value>) -> Cmd {
+        Cmd {
+            argv: vec![],
+            env: BTreeMap::new(),
+            cwd: String::new(),
+            uid: 1000,
+            program: Program::detached(),
+            bytes: log.iter().map(|(_, b)| b.len() as u64).sum(),
+            log,
+            started_ms: 0,
+            pid: 0,
+            exit,
+            killed: None,
+            wake: Arc::new((Mutex::new(false), Condvar::new())),
+            oom: false,
+            capped: false,
+        }
+    }
+
     pub(crate) fn running(&self) -> bool {
         self.exit.is_none()
     }
@@ -148,6 +168,10 @@ pub struct Workspace {
     pub cmds: BTreeMap<String, Cmd>,
     /// Newest first, the order of `cmd_list`.
     pub order: Vec<String>,
+    /// The boot daemon's output as the agent keeps it (HS-58): a command's log under the
+    /// reserved id `daemon`, outside the table (never listed, pruned or counted), read by
+    /// `attach` alone. Set by a test; none of a boot's keeps it.
+    pub daemon: Option<Cmd>,
 }
 
 /// A guest on the runner.
@@ -1222,6 +1246,7 @@ fn clone_ws(ws: &Workspace) -> Workspace {
         symlinks: ws.symlinks.clone(),
         cmds: BTreeMap::new(),
         order: vec![],
+        daemon: None,
     }
 }
 

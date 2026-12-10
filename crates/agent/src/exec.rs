@@ -34,6 +34,7 @@ use std::time::Duration;
 use hostside_proto::frame;
 use hostside_proto::proto::{code, id_is_well_formed, ty, Exec, Signal};
 
+use crate::cmd::DaemonPipes;
 use crate::conn::{read_frame, Conn};
 use crate::vsock::Stream;
 
@@ -397,13 +398,21 @@ fn host_side(
 const SANDBOX_UID: u32 = 1000;
 
 /// Spawns the boot-launched workspace daemon as the sandbox user, in its home, outside
-/// `cmd`'s `running_count` / `DETACHED_MAX` table, with stdio wired to `/dev/null`.
-/// It holds no more than any other command in the guest (ADR-0004).
-pub(crate) fn spawn_daemon(path: &str, bridge: Option<&str>, cap_sock: Option<&str>) -> io::Result<Pid> {
+/// `cmd`'s `running_count` / `DETACHED_MAX` table. Its stdin is `/dev/null`; its stdout and
+/// stderr are the writing ends of `pipes` (its log, [`crate::cmd::daemon_log`]), or
+/// `/dev/null` when there is no log to keep. It holds no more than any other command in the
+/// guest (ADR-0004).
+pub(crate) fn spawn_daemon(
+    path: &str,
+    bridge: Option<&str>,
+    cap_sock: Option<&str>,
+    pipes: Option<DaemonPipes>,
+) -> io::Result<Pid> {
     let (gid, home) = passwd(SANDBOX_UID);
-    spawn_daemon_as(path, &home, &home, bridge, cap_sock, SANDBOX_UID, gid)
+    spawn_daemon_as(path, &home, &home, bridge, cap_sock, SANDBOX_UID, gid, pipes)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_daemon_as(
     path: &str,
     cwd: &str,
@@ -412,6 +421,7 @@ fn spawn_daemon_as(
     cap_sock: Option<&str>,
     uid: u32,
     gid: u32,
+    pipes: Option<DaemonPipes>,
 ) -> io::Result<Pid> {
     let cpath = CString::new(path).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "daemon path holds NUL"))?;
     let ccwd = CString::new(cwd).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "daemon cwd holds NUL"))?;
@@ -443,11 +453,18 @@ fn spawn_daemon_as(
         }
     };
     let (tx, rx) = sync_channel(1);
-    let forked = fork_exec_with_status(&plan, null, null, null, tx, Some(status_w));
+    // The daemon's output: the log's pipes when it has one. The parent's copies of their
+    // writing ends close at the return, whatever it is.
+    let (out, err, ended) = match &pipes {
+        Some(p) => (p.out_w.as_raw_fd(), p.err_w.as_raw_fd(), Some(p.ended.clone())),
+        None => (null, null, None),
+    };
+    let forked = fork_exec_with_status(&plan, null, out, err, tx, Some(status_w));
     if null >= 3 {
         close(null);
     }
     close(status_w);
+    drop(pipes);
     let mut status_reader = unsafe { std::fs::File::from_raw_fd(status_r) };
     let pid = forked?;
     let mut err_buf = [0u8; 4];
@@ -472,20 +489,29 @@ fn spawn_daemon_as(
         return Err(io::Error::other("daemon exec failed"));
     }
     DAEMON_STATE.store(1, Ordering::SeqCst);
-    let path_owned = path.to_string();
     let _ = std::thread::Builder::new().spawn(move || {
         if let Ok(status) = rx.recv() {
             DAEMON_STATE.store(2, Ordering::SeqCst);
-            if libc::WIFEXITED(status) {
-                crate::log!("daemon exited (code {}): {path_owned}", libc::WEXITSTATUS(status));
-            } else if libc::WIFSIGNALED(status) {
-                crate::log!("daemon exited (signal {}): {path_owned}", libc::WTERMSIG(status));
-            } else {
-                crate::log!("daemon exited (status {status}): {path_owned}");
+            // The one line the console has of its end: a status or a signal, never a
+            // path, never a byte of its output.
+            crate::log!("daemon exited: {}", daemon_end(status));
+            if let Some(ended) = ended {
+                let _ = ended.send(status);
             }
         }
     });
     Ok(pid)
+}
+
+/// How the daemon ended, as the console says it: `status 3` or `killed by signal 9`.
+fn daemon_end(status: i32) -> String {
+    if libc::WIFEXITED(status) {
+        format!("status {}", libc::WEXITSTATUS(status))
+    } else if libc::WIFSIGNALED(status) {
+        format!("killed by signal {}", libc::WTERMSIG(status))
+    } else {
+        format!("status {status}")
+    }
 }
 
 fn reap_pid(pid: Pid, rx: &Receiver<i32>) {
@@ -869,19 +895,28 @@ mod tests {
         let gid = unsafe { libc::getegid() };
 
         // Nonexistent path fails (with ENOENT when running as current uid, or EPERM/ENOENT via spawn_daemon).
-        let err = spawn_daemon("/nonexistent/bot-daemon", None, None).unwrap_err();
+        let err = spawn_daemon("/nonexistent/bot-daemon", None, None, None).unwrap_err();
         assert!(err.raw_os_error().is_some(), "{err}");
 
-        let err = spawn_daemon_as("/nonexistent/bot-daemon", "/tmp", "/tmp", None, None, uid, gid).unwrap_err();
+        let err = spawn_daemon_as("/nonexistent/bot-daemon", "/tmp", "/tmp", None, None, uid, gid, None).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound, "{err}");
 
         // Nonexistent cwd fails via status pipe too.
-        let err = spawn_daemon_as("/bin/true", "/nonexistent-cwd-for-hostside-agent-test", "/tmp", None, None, uid, gid).unwrap_err();
+        let err = spawn_daemon_as("/bin/true", "/nonexistent-cwd-for-hostside-agent-test", "/tmp", None, None, uid, gid, None).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound, "{err}");
 
         // Valid binary succeeds and is reaped cleanly.
-        let pid = spawn_daemon_as("/bin/true", "/tmp", "/tmp", None, Some("/run/hostside/cap.sock"), uid, gid).unwrap();
+        let pid = spawn_daemon_as("/bin/true", "/tmp", "/tmp", None, Some("/run/hostside/cap.sock"), uid, gid, None).unwrap();
         assert!(pid > 0);
+    }
+
+    #[test]
+    fn the_console_says_how_the_daemon_ended() {
+        // `daemon exited: status 3`, `daemon exited: killed by signal 9`: no path, no output.
+        assert_eq!(daemon_end(3 << 8), "status 3");
+        assert_eq!(daemon_end(0), "status 0");
+        assert_eq!(daemon_end(libc::SIGKILL), "killed by signal 9");
+        assert_eq!(daemon_end(libc::SIGSEGV | 0x80), "killed by signal 11");
     }
 
     #[test]

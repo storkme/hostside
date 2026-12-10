@@ -349,6 +349,8 @@ sudo scripts/install.sh --migrate
 
 `--migrate` stops the three old units (this ends every guest), renames the users and groups (same uid and gid; the old names stay as second names for them), moves `/etc`, `/var/lib` and `/run` directories to the new names with `mv` (the same inodes), installs the new files, removes the old, and enables and starts the new units that were enabled and running. For one release the old paths, unit names and binary names are links to the new ones, so a config or tmpfiles line of yours that still names them works; `--check` says which of your files do. Metrics are emitted under both `hostside_*` and the old `sandbox_broker_*` and `sb_cap_*` names for the same release. Every piece of this is marked `compat(HS-36)` in the tree and goes in the release after.
 
+If `--migrate` stops part way (a failed command, a lost connection), run the same command again. Before it stops the first unit it writes down which units were enabled and running, and which users it will rename, in `/var/lib/hostside-migrate.state`; a re-run reads that file, finishes the renames, the links and `hostside-compat.conf`, enables and starts the units as they were, and removes the file. A line in it that names anything but the three units and the two old users stops the run before any change. Without `--migrate` such a host is refused, as an unmoved one is. `--uninstall` removes a leftover state file.
+
 ## 4. Uninstalling
 
 ```sh

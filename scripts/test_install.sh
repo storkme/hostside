@@ -2338,6 +2338,85 @@ done
 rm -rf "$LEG"
 
 
+# 16a. HS-48: a --migrate that stops part way is finished by running it again. The test hook
+# HOSTSIDE_TEST_MIGRATE_FAIL_AT makes a real --migrate exit 1 at a named point.
+printf '== 16a. HS-48: --migrate stopped at each point, then run again, ends as a run that never stopped\n'
+for point in mid-stop after-stop after-groupmod after-usermod after-opt-rmdir; do
+    L="${TMP_DIR}/legacy-${point}"
+    make_legacy_stage "$L"
+    if HOSTSIDE_TEST_MIGRATE_FAIL_AT="$point" "${FAKE_REPO}/scripts/install.sh" --root "$L" --cache "$FAKE_CACHE" --migrate > "${TMP_DIR}/fp-${point}.out" 2>&1; then
+        fail "--migrate did not stop at ${point}"
+    fi
+    grep -Fq "failing --migrate at ${point}" "${TMP_DIR}/fp-${point}.out" || fail "the hook did not fire at ${point}: $(cat "${TMP_DIR}/fp-${point}.out")"
+    [ -f "${L}/var/lib/hostside-migrate.state" ] || fail "no state file after a stop at ${point}"
+    grep -Fxq 'enabled hostsided.service' "${L}/var/lib/hostside-migrate.state" || fail "the state file lost what was enabled (${point})"
+    grep -Fxq 'enabled hostside-gateway.service' "${L}/var/lib/hostside-migrate.state" || fail "the state file lost the gateway's enable (${point})"
+    [ "$(grep -c '^enabled ' "${L}/var/lib/hostside-migrate.state")" = 2 ] || fail "the state file does not hold exactly two enabled units (${point})"
+    grep -Fxq 'user sandbox-broker' "${L}/var/lib/hostside-migrate.state" || fail "the state file lacks the user to rename (${point})"
+    grep -Fxq 'user sb-cap' "${L}/var/lib/hostside-migrate.state" || fail "the state file lacks the second user to rename (${point})"
+    [ "$(grep -c '^active ' "${L}/var/lib/hostside-migrate.state")" = 0 ] || fail "under --root nothing is running, yet the state file has an active line (${point})"
+    # Without --migrate the host is refused, not installed over.
+    assert_refused "${FAKE_REPO}/scripts/install.sh" --root "$L" --cache "$FAKE_CACHE"
+    grep -Fq -- '--migrate' <<< "$REFUSED_OUT" || fail "the refusal after a stop at ${point} did not name --migrate"
+    if [ "$point" = after-opt-rmdir ]; then
+        grep -Fq 'stopped part way' <<< "$REFUSED_OUT" || fail "the refusal of a left state file did not say a --migrate stopped: $REFUSED_OUT"
+        if grep -Fq 'has an install under the old names' <<< "$REFUSED_OUT"; then fail "the refusal of a left state file spoke of an old install"; fi
+    fi
+    "${FAKE_REPO}/scripts/install.sh" --root "$L" --cache "$FAKE_CACHE" --migrate > "${TMP_DIR}/fp2-${point}.out" 2>&1 || { cat "${TMP_DIR}/fp2-${point}.out" >&2; fail "the re-run after a stop at ${point} failed"; }
+    [ ! -e "${L}/var/lib/hostside-migrate.state" ] || fail "the state file is still there after the re-run (${point})"
+    [ "$(awk -F: '$1=="hostside"{print $3":"$4}' "${L}/etc/passwd")" = "990:990" ] || fail "${point}: hostside is not uid 990 gid 990"
+    [ "$(awk -F: '$1=="hostside-gateway"{print $3":"$4}' "${L}/etc/passwd")" = "991:991" ] || fail "${point}: hostside-gateway is not uid 991 gid 991"
+    [ "$(awk -F: '$1=="sandbox-broker"{print $3":"$4}' "${L}/etc/passwd")" = "990:990" ] || fail "${point}: no alias user sandbox-broker"
+    [ "$(awk -F: '$1=="sb-cap"{print $3":"$4}' "${L}/etc/passwd")" = "991:991" ] || fail "${point}: no alias user sb-cap"
+    [ "$(awk -F: '$1=="sandbox-broker"{print $3}' "${L}/etc/group")" = "990" ] || fail "${point}: no alias group sandbox-broker"
+    [ "$(awk -F: '$1=="hostside"{print $3}' "${L}/etc/group")" = "990" ] || fail "${point}: group hostside is not gid 990"
+    for l in etc/sandbox-broker etc/sb-cap var/lib/sandbox-broker var/lib/sb-runner var/lib/sb-cap opt/sandbox-broker opt/sb-runner opt/sb-cap \
+        opt/hostside/sandbox-broker opt/hostside-runner/sb-proxy opt/hostside-runner/sb-runner opt/hostside-gateway/sb-cap \
+        etc/systemd/system/sandbox-broker.service etc/systemd/system/sb-runner.service etc/systemd/system/sb-cap.service; do
+        [ -L "${L}/${l}" ] || fail "${point}: no link at the old path /${l}"
+    done
+    assert_entry f "${L}/etc/tmpfiles.d/hostside-compat.conf" "0:0" "644"
+    [ -L "${L}/etc/systemd/system/multi-user.target.wants/hostsided.service" ] || fail "${point}: hostsided was enabled and is not"
+    [ -L "${L}/etc/systemd/system/multi-user.target.wants/hostside-gateway.service" ] || fail "${point}: hostside-gateway was enabled and is not"
+    [ ! -L "${L}/etc/systemd/system/multi-user.target.wants/hostside-runner.service" ] || fail "${point}: hostside-runner was not enabled and is now"
+    grep -Fq 'finishing a move that stopped part way' "${TMP_DIR}/fp2-${point}.out" || fail "${point}: the re-run did not say it was finishing a move"
+    grep -Fq 'will enable: hostsided.service hostside-gateway.service' "${TMP_DIR}/fp2-${point}.out" || fail "${point}: the re-run did not say what it will enable"
+    grep -Fq 'Enabled again: hostside-gateway, hostsided.' "${TMP_DIR}/fp2-${point}.out" || fail "${point}: the summary does not name the units enabled again"
+    if grep -Fq 'Not enabled before, and left so: hostside-gateway' "${TMP_DIR}/fp2-${point}.out" || grep -Fq 'Not enabled before, and left so: hostsided' "${TMP_DIR}/fp2-${point}.out"; then
+        fail "${point}: the summary says an enabled unit was not enabled"
+    fi
+    assert_content "${L}/var/lib/hostside/broker.db" "db"
+    # A further --migrate is an ordinary re-install, as after a run that never stopped.
+    "${FAKE_REPO}/scripts/install.sh" --root "$L" --cache "$FAKE_CACHE" --migrate > "${TMP_DIR}/fp3-${point}.out" 2>&1 || fail "${point}: a third --migrate failed"
+    "${FAKE_REPO}/scripts/install.sh" --root "$L" --cache "$FAKE_CACHE" > /dev/null || fail "${point}: a plain install after the finished move was refused"
+    [ -L "${L}/etc/systemd/system/multi-user.target.wants/hostsided.service" ] || fail "${point}: hostsided lost its enable on a later run"
+    # An --uninstall removes a leftover state file, so a later install is not taken for a move.
+    make_legacy_stage "$L"
+    HOSTSIDE_TEST_MIGRATE_FAIL_AT="$point" "${FAKE_REPO}/scripts/install.sh" --root "$L" --cache "$FAKE_CACHE" --migrate > /dev/null 2>&1 && fail "second stop at ${point} did not stop"
+    "${FAKE_REPO}/scripts/install.sh" --uninstall --purge --yes --root "$L" > /dev/null 2>&1 || fail "${point}: --uninstall --purge of a half-moved root failed"
+    [ ! -e "${L}/var/lib/hostside-migrate.state" ] || fail "${point}: --uninstall left the state file"
+    rm -rf "$L"
+done
+# A state file that names anything this move does not know is refused before a change; a stale .tmp is cleaned.
+L="${TMP_DIR}/legacy-badstate"
+make_legacy_stage "$L"
+HOSTSIDE_TEST_MIGRATE_FAIL_AT=after-stop "${FAKE_REPO}/scripts/install.sh" --root "$L" --cache "$FAKE_CACHE" --migrate > /dev/null 2>&1 && fail "bad-state setup did not stop"
+printf 'enabled evil.service\n' >> "${L}/var/lib/hostside-migrate.state"
+if "${FAKE_REPO}/scripts/install.sh" --root "$L" --cache "$FAKE_CACHE" --migrate > "${TMP_DIR}/badstate.out" 2>&1; then fail "--migrate acted on a state file naming evil.service"; fi
+grep -Fq 'hostside-migrate.state line' "${TMP_DIR}/badstate.out" || fail "the bad state file was not named: $(cat "${TMP_DIR}/badstate.out")"
+[ -d "${L}/etc/sandbox-broker" ] || [ -L "${L}/etc/sandbox-broker" ] || fail "a refused state file still changed the host"
+assert_user_absent "$L" hostside
+head -n -1 "${L}/var/lib/hostside-migrate.state" > "${L}/state.fixed" && mv "${L}/state.fixed" "${L}/var/lib/hostside-migrate.state"
+printf 'stale\n' > "${L}/var/lib/hostside-migrate.state.tmp"
+"${FAKE_REPO}/scripts/install.sh" --root "$L" --cache "$FAKE_CACHE" --migrate > /dev/null 2>&1 || fail "the re-run with a stale .tmp failed"
+[ ! -e "${L}/var/lib/hostside-migrate.state.tmp" ] || fail "the stale .tmp stayed after the move"
+make_legacy_stage "$L"
+HOSTSIDE_TEST_MIGRATE_FAIL_AT=after-stop "${FAKE_REPO}/scripts/install.sh" --root "$L" --cache "$FAKE_CACHE" --migrate > /dev/null 2>&1 && fail "tmp setup did not stop"
+printf 'stale\n' > "${L}/var/lib/hostside-migrate.state.tmp"
+"${FAKE_REPO}/scripts/install.sh" --uninstall --purge --yes --root "$L" > /dev/null 2>&1 || fail "uninstall with a stale .tmp failed"
+[ ! -e "${L}/var/lib/hostside-migrate.state.tmp" ] || fail "--uninstall left the stale .tmp"
+rm -rf "$L"
+
 # 16b. The live /: units that were running are started and waited for; one that does not come up
 # is named, with its journal, and the run ends non-zero (stub systemctl and journalctl).
 printf '== 16b. --migrate on the live /: a unit that does not come up is reported (%s)\n' "$CONTAINER_REASON"
@@ -2376,6 +2455,16 @@ ln -s /etc/systemd/system/sb-runner.service /etc/systemd/system/multi-user.targe
 : > "$SYSTEMCTL_LOG"
 LIVEMIG_OUT="${TMP_DIR}/livemig.out"
 LIVEMIG_RC=0
+# HS-48: stop it once after the units are stopped (a hooked failure); the run below is then the re-run
+# that must enable and start the units from the state file alone (the stub's disable removed the links).
+if PATH="${STUB_BIN}:${PATH}" SYSTEMCTL_LOG="$SYSTEMCTL_LOG" MIGSTATE="$MIGSTATE" HOSTSIDE_TEST_MIGRATE_FAIL_AT=after-stop \
+    "${FAKE_REPO}/scripts/install.sh" --cache "$FAKE_CACHE" --migrate --skip-host-preflight > /dev/null 2>&1; then
+    fail "the hooked live --migrate did not stop"
+fi
+grep -Fxq 'enabled hostsided.service' /var/lib/hostside-migrate.state || fail "the live state file lacks the enabled broker"
+grep -Fxq 'active hostside-runner.service' /var/lib/hostside-migrate.state || fail "the live state file lacks the running runner"
+grep -Fxq 'active hostsided.service' /var/lib/hostside-migrate.state || fail "the live state file lacks the running broker"
+[ ! -L /etc/systemd/system/multi-user.target.wants/sandbox-broker.service ] || fail "the hooked live run did not disable the old broker"
 PATH="${STUB_BIN}:${PATH}" SYSTEMCTL_LOG="$SYSTEMCTL_LOG" MIGSTATE="$MIGSTATE" HOSTSIDE_MIGRATE_WAIT=2 \
     "${FAKE_REPO}/scripts/install.sh" --cache "$FAKE_CACHE" --migrate --skip-host-preflight > "$LIVEMIG_OUT" 2> "${LIVEMIG_OUT}.err" || LIVEMIG_RC=$?
 [ "$LIVEMIG_RC" -ne 0 ] || fail "--migrate ended 0 with a unit that did not come up: $(cat "${LIVEMIG_OUT}.err")"
@@ -2385,6 +2474,8 @@ grep -Fq 'sudo systemctl restart hostside-runner.service' "${LIVEMIG_OUT}.err" |
 if grep -Fq 'hostsided.service was running' "${LIVEMIG_OUT}.err"; then fail "a unit that came up was named as failed"; fi
 grep -Fxq 'start hostside-runner.service' "$SYSTEMCTL_LOG" || fail "the runner was not started"
 grep -Fxq 'start hostsided.service' "$SYSTEMCTL_LOG" || fail "the broker was not started"
+grep -Fxq 'enable hostsided.service' "$SYSTEMCTL_LOG" || fail "the re-run did not enable the broker from the state file"
+[ ! -e /var/lib/hostside-migrate.state ] || fail "the live state file stayed after the move"
 [ -d /etc/hostside ] && [ -L /etc/sandbox-broker ] || fail "the files were not moved on the live /"
 PATH="${STUB_BIN}:${PATH}" SYSTEMCTL_LOG="$SYSTEMCTL_LOG" MIGSTATE="$MIGSTATE" \
     "${FAKE_REPO}/scripts/install.sh" --uninstall --purge --yes > /dev/null 2>&1 || fail "the live purge after the migration failed"

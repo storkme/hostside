@@ -1031,8 +1031,79 @@ MIG_LOG=()
 MIG_WAS_ENABLED=()
 MIG_WAS_ACTIVE=()
 MIG_FAILED=()
+MIG_STATE_USERS=()
+# What the move must remember if it stops part way (HS-48): which units were enabled and running, and which
+# users it set out to rename. A file in /var/lib (not a directory: the new state directory must be empty
+# when the old one moves), written before the first unit is stopped, read back by a re-run, removed when
+# the move is done. While it is there, a host counts as one with an unfinished move.
+MIG_STATE=/var/lib/hostside-migrate.state
 
 mlog() { MIG_LOG+=("$1"); }
+
+# TEST HOOK, not a feature: with HOSTSIDE_TEST_MIGRATE_FAIL_AT=<point> in the environment a real (not
+# --dry-run) --migrate exits 1 when it reaches that point, so scripts/test_install.sh can stop a move
+# part way and re-run it. Points: mid-stop (after the first unit is stopped), after-stop, after-groupmod,
+# after-usermod, after-opt-rmdir.
+migrate_fail_point() {
+    if [ "$DRY_RUN" -eq 0 ] && [ "${HOSTSIDE_TEST_MIGRATE_FAIL_AT:-}" = "$1" ]; then
+        printf 'install.sh: test hook: failing --migrate at %s\n' "$1" >&2
+        exit 1
+    fi
+}
+
+# Write the state (units enabled and running, users to rename) atomically; read it back.
+migrate_state_save() {
+    local f="${ROOT}${MIG_STATE}" u
+    [ "$DRY_RUN" -eq 0 ] || return 0
+    install -d -m 0755 "$(dirname "$f")"
+    rm -f "${f}.tmp"
+    {
+        printf '# hostside --migrate state: removed when the move is done\n'
+        for u in "${MIG_WAS_ENABLED[@]}"; do printf 'enabled %s\n' "$u"; done
+        for u in "${MIG_WAS_ACTIVE[@]}"; do printf 'active %s\n' "$u"; done
+        for u in "${MIG_STATE_USERS[@]}"; do printf 'user %s\n' "$u"; done
+    } > "${f}.tmp"
+    mv -f "${f}.tmp" "$f"
+}
+
+migrate_state_load() {
+    local kind val
+    while read -r kind val; do
+        case "$kind" in
+            enabled) MIG_WAS_ENABLED+=("$val") ;;
+            active) MIG_WAS_ACTIVE+=("$val") ;;
+            user) MIG_STATE_USERS+=("$val") ;;
+        esac
+    done < "${ROOT}${MIG_STATE}"
+}
+
+# What is wrong with the state file, one line each: it is read as root and acted on, so only the
+# names this move knows are accepted.
+migrate_state_problems() {
+    local f="${ROOT}${MIG_STATE}" kind val line n=0 ok pair
+    [ -f "$f" ] || return 0
+    while IFS= read -r line || [ -n "$line" ]; do
+        n=$((n + 1))
+        case "$line" in ''|'#'*) continue ;; esac
+        kind=${line%% *}
+        val=${line#* }
+        ok=0
+        case "$kind" in
+            enabled|active)
+                for pair in "${MIG_UNITS[@]}"; do [ "${pair#*:}" = "$val" ] && ok=1; done ;;
+            user)
+                for pair in "${MIG_USERS[@]}"; do [ "${pair%%:*}" = "$val" ] && ok=1; done ;;
+        esac
+        if [ "$ok" -eq 0 ]; then
+            printf '%s line %d is not one this move wrote (%s): not acted on; read it, fix or remove the file, and re-run\n' "$f" "$n" "$line"
+        fi
+    done < "$f"
+}
+
+migrate_state_has_user() {
+    case " ${MIG_STATE_USERS[*]:-} " in *" $1 "*) return 0 ;; esac
+    return 1
+}
 
 passwd_gid() {
     local name="$1"
@@ -1064,9 +1135,17 @@ legacy_scan() {
             LEGACY_FOUND+=("user ${old}")
         fi
     done
+    if [ -f "${ROOT}${MIG_STATE}" ]; then
+        LEGACY_FOUND+=("an unfinished --migrate (${MIG_STATE})")
+    fi
 }
 
 migrate_refusal() {
+    if [ "${#LEGACY_FOUND[@]}" -eq 1 ] && [ "${LEGACY_FOUND[0]#an unfinished}" != "${LEGACY_FOUND[0]}" ]; then
+        printf 'error: an earlier --migrate stopped part way (%s is left): finish it by running the same command again with --migrate\n' "${ROOT}${MIG_STATE}" >&2
+        printf '(add --dry-run first to see every step); docs/install.md, "Upgrading from sandbox-broker".\n' >&2
+        return 0
+    fi
     printf 'error: this host has an install under the old names (sandbox-broker, sb-runner, sb-cap):\n' >&2
     local f
     for f in "${LEGACY_FOUND[@]}"; do
@@ -1099,11 +1178,17 @@ migrate_preflight() {
                 if [ "$uid_o" != "$uid_n" ]; then
                     MIG_PROBLEMS+=("a user ${new} (uid ${uid_n}) is there, and it is not ${old} (uid ${uid_o}): it is not the install's to take over; rename or remove it and re-run")
                 fi
-            elif group_exists "$new"; then
+            elif group_exists "$new" && ! { ! group_exists "$old" && [ "$(resolve_gid "$new")" = "$(passwd_gid "$old")" ]; }; then
+                # (A group already renamed to the new name with the old gid, and the old group gone, is
+                # this move's own, stopped between groupmod and usermod: the re-run finishes it.)
                 MIG_PROBLEMS+=("a group ${new} is there and no user ${new}: it is not the install's to take over; rename or remove it and re-run")
             fi
         fi
     done
+    local sp
+    while IFS= read -r sp; do
+        [ -n "$sp" ] && MIG_PROBLEMS+=("$sp")
+    done < <(migrate_state_problems)
     if [ "$DRY_RUN" -eq 0 ]; then
         for t in usermod groupmod useradd groupadd; do
             if ! find_sbin_cmd "$t" >/dev/null; then
@@ -1130,20 +1215,44 @@ migrate_apply() {
     fi
     MIG_WAS_ENABLED=()
     MIG_WAS_ACTIVE=()
+    MIG_STATE_USERS=()
+    if [ -f "${ROOT}${MIG_STATE}" ]; then
+        # A move that stopped part way: the units are stopped and disabled by now, so what they were
+        # is what the first run wrote down, not what is asked now.
+        migrate_state_load
+        mlog "finishing a move that stopped part way: state read from ${ROOT}${MIG_STATE}, written $(stat -c %y "${ROOT}${MIG_STATE}" 2>/dev/null || echo '?'); will enable: ${MIG_WAS_ENABLED[*]:-nothing}; will start: ${MIG_WAS_ACTIVE[*]:-nothing}"
+    else
+        for pair in "${MIG_UNITS[@]}"; do
+            old=${pair%%:*}
+            new=${pair#*:}
+            if [ ! -e "${ROOT}/etc/systemd/system/${old}" ] || [ -L "${ROOT}/etc/systemd/system/${old}" ]; then
+                continue
+            fi
+            unit_state=$(unit_enabled_state "$old" || true)
+            if [ "$unit_state" = "enabled" ]; then
+                MIG_WAS_ENABLED+=("$new")
+            fi
+            if [ -z "$ROOT" ] && systemctl is-active --quiet "$old" 2>/dev/null; then
+                MIG_WAS_ACTIVE+=("$new")
+            fi
+        done
+        for pair in "${MIG_USERS[@]}"; do
+            old=${pair%%:*}
+            new=${pair#*:}
+            new=${new%%:*}
+            if user_exists "$old" && ! user_exists "$new"; then
+                MIG_STATE_USERS+=("$old")
+            fi
+        done
+        migrate_state_save
+    fi
     for pair in "${MIG_UNITS[@]}"; do
         old=${pair%%:*}
-        new=${pair#*:}
         if [ ! -e "${ROOT}/etc/systemd/system/${old}" ] || [ -L "${ROOT}/etc/systemd/system/${old}" ]; then
             continue
         fi
         unit_state=$(unit_enabled_state "$old" || true)
-        if [ "$unit_state" = "enabled" ]; then
-            MIG_WAS_ENABLED+=("$new")
-        fi
         if [ -z "$ROOT" ]; then
-            if systemctl is-active --quiet "$old" 2>/dev/null; then
-                MIG_WAS_ACTIVE+=("$new")
-            fi
             run_cmd systemctl stop "$old"
             if [ "$unit_state" = "enabled" ]; then
                 run_cmd systemctl disable "$old"
@@ -1152,24 +1261,41 @@ migrate_apply() {
             run_cmd rm -f "${ROOT}/etc/systemd/system/multi-user.target.wants/${old}"
         fi
         mlog "stopped and disabled ${old}"
+        migrate_fail_point mid-stop
     done
+    migrate_fail_point after-stop
     for pair in "${MIG_USERS[@]}"; do
         old=${pair%%:*}
         new=${pair#*:}
         home=${new#*:}
         new=${new%%:*}
+        local renamed=0
         if user_exists "$old" && ! user_exists "$new"; then
             uid=$(resolve_uid "$old")
             gid=$(passwd_gid "$old")
-            if group_exists "$old"; then
+            if group_exists "$old" && ! group_exists "$new"; then
                 run_cmd groupmod "${pfx[@]}" -n "$new" "$old"
             fi
+            migrate_fail_point after-groupmod
             run_cmd usermod "${pfx[@]}" -l "$new" -d "$home" "$old"
+            migrate_fail_point after-usermod
+            renamed=1
+        elif migrate_state_has_user "$old" && user_exists "$new"; then
+            # Renamed by the run that stopped: only the second name may be missing.
+            uid=$(resolve_uid "$new")
+            gid=$(passwd_gid "$new")
+            renamed=1
+        fi
+        if [ "$renamed" -eq 1 ]; then
             # The old names stay as a second name for the same uid and gid for one release: the
             # operator's own files (runner.toml `uid = "sandbox-broker"`, tmpfiles lines naming
             # the user) still resolve. The new name is first in /etc/passwd, so a uid is shown as it.
-            run_cmd groupadd "${pfx[@]}" -o -g "$gid" "$old"
-            run_cmd useradd "${pfx[@]}" -o -u "$uid" -g "$gid" -M -N -d /nonexistent -s /usr/sbin/nologin -c "compat(HS-36) the old name of ${new}" "$old"
+            if ! group_exists "$old"; then
+                run_cmd groupadd "${pfx[@]}" -o -g "$gid" "$old"
+            fi
+            if ! user_exists "$old"; then
+                run_cmd useradd "${pfx[@]}" -o -u "$uid" -g "$gid" -M -N -d /nonexistent -s /usr/sbin/nologin -c "compat(HS-36) the old name of ${new}" "$old"
+            fi
             mlog "user and group ${old} are now ${new} (uid ${uid}, gid ${gid} kept); ${old} stays as a second name for them until the next release"
         fi
     done
@@ -1245,6 +1371,7 @@ migrate_finish() {
             fi
         fi
     done
+    migrate_fail_point after-opt-rmdir
     for pair in "${MIG_LINKS[@]}"; do
         rel=${pair%%:*}
         target=${pair#*:}
@@ -1306,6 +1433,10 @@ migrate_finish() {
                 waited=$((waited + 1))
             done
         done
+    fi
+    # The move is done: what it remembered for a re-run is not needed.
+    if [ "$DRY_RUN" -eq 0 ]; then
+        rm -f "${ROOT}${MIG_STATE}" "${ROOT}${MIG_STATE}.tmp"
     fi
 }
 
@@ -1991,6 +2122,10 @@ run_uninstall() {
     local kept_nonempty_dirs=()
     local unlinked_symlinks=()
     local failures=()
+    # compat(HS-48): what a --migrate that stopped part way left (its state file) is not for a host without the install.
+    if [ "$DRY_RUN" -eq 0 ]; then
+        rm -f "${ROOT}${MIG_STATE}" "${ROOT}${MIG_STATE}.tmp"
+    fi
 
     # 1. Stop and disable units (skipped when --root DIR is set).
     if [ -z "$ROOT" ]; then

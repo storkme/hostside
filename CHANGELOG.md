@@ -39,6 +39,7 @@ are added.
 
 | date | change |
 |---|---|
+| 2026-12-10 | `scripts/install.sh --migrate` can now be run again to finish a move that stopped part way (a failed command, a lost connection). It keeps what it needs for that, which units were enabled and running and which users it will rename, in `/var/lib/hostside-migrate.state` until the move is done. Without `--migrate` such a host is refused. ([docs/install.md](docs/install.md)) |
 | 2026-12-10 | `hostside-check` now looks for the runner's default `cap_front` in `/opt/hostside-runner`, as the runner does. It used to look in its own directory and refuse a runner file that the runner's own `--check-config` passes. ([docs/config-map.md](docs/config-map.md)) |
 | 2026-12-09 | New `hostside network BOX` prints the sandbox's session network counts, or with `--json` prints `{"live", "names", "caps"}`. Exit 0, or 1 for a refusal. ([docs/cli.md](docs/cli.md)) |
 | 2026-12-09 | New `hostside console BOX [--tail SIZE]` prints the sandbox's serial console, and `--json` prints the ND-JSON lines. Exit 0, or 1 for a refusal or a broken stream. `hostside-check` now errors when `[logs] retention_secs` is over 0 and the runner's `limits.consoles_kept_max_bytes` is 0. ([docs/cli.md](docs/cli.md)) |

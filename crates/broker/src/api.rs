@@ -1131,7 +1131,10 @@ async fn sandbox_op(
             let (_held, row) = locked(ctx, &row).await?;
             let left = lifetime_left(app, &row).await?;
             let ms = ms.min(left);
-            let deadline = row.expires_ms.unwrap_or(0) + ms as i64;
+            // lifetime_left may have refreshed the expiry from the guest (a row from before
+            // the broker kept it): build the deadline from the stored one, not the stale read.
+            let expires = app.row(row.id)?.expires_ms.ok_or_else(BrokerError::internal)?;
+            let deadline = expires + ms as i64;
             let r = meta
                 .timings
                 .timed("runner", app.runner_of(&row)?.deadline(row.vm_id.as_deref().unwrap_or(""), deadline))

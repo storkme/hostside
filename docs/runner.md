@@ -1076,6 +1076,10 @@ every extend by its own count. A minute or more to spare covers the rest:
 a backward step of the host's wall clock between the broker's reading and
 the runner's, and a sandbox from before the broker kept a session's start,
 whose extends it counts from the boot's end (the guest's `started_ms`).
+The broker then sees such a session as younger than it is, by the boot time, so
+an extend may take it up to the boot time past `timeout_max_ms`; the runner's own
+`max_lifetime_secs` still bounds it. That is accepted: the broker cannot tell a
+runner that sends `session_start_ms` per session from an older one.
 The broker clamps a session to
 `timeout_max_ms` and refuses an extend past it itself; it answers the
 `too_long` `broker_bad_request` (400), naming the host's most.

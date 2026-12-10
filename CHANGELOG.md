@@ -15,6 +15,8 @@ are added.
 
 | date | change |
 |---|---|
+| 2026-12-10 | `POST /v1/sandboxes/{name}/extend` on a running sandbox from before the broker kept its start or expiry now succeeds, with a deadline counted from the guest's own; before, it answered `broker_internal` (500). |
+| 2026-12-10 | When the gateway refuses a grant that a `PUT /v1/sandboxes/{name}/grants`, or a resume of a running sandbox, sent, and gives a closed word for it, the answer is now `broker_grant_refused` (409) with the `grant` and `word`: the guest keeps running and nothing changes. Before, it was `broker_internal` (500) and the guest was stopped. Any other failure answers as before. ([SPEC.md](SPEC.md)) |
 | 2026-12-10 | New `GET /v1/sandboxes/{name}/commands/daemon/logs?tail_bytes=N` serves the boot daemon's stdout and stderr as a command's logs are served, ending with `{"exit_code", "duration_ms"}` once it ends. A sandbox with no daemon log answers `broker_not_found` (404). ([SPEC.md](SPEC.md)) |
 | 2026-12-10 | Requests to `POST /v1/sandboxes`, `PUT /v1/sandboxes/{name}/grants` and `POST /v1/sandboxes/{name}/resume` may carry `narrow`, which narrows a grant's scope for one sandbox. A key past the configured scope is `broker_widen` (403), and a malformed `narrow` is `broker_bad_request` (400). ([SPEC.md](SPEC.md)) |
 | 2026-12-09 | New `GET /v1/sandboxes/{name}/network` returns `{"live", "names", "caps"}`, the session's network and capability-call counts, to the sandbox's own agent. It stays readable after the sandbox ends, until its `logs_until`. `broker_logs_gone` (410) means the counts were lost. ([SPEC.md](SPEC.md)) |

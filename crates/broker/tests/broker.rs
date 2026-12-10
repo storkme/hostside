@@ -1497,6 +1497,24 @@ async fn extends_never_take_a_session_past_its_maximum_lifetime() {
         .is_some());
 }
 
+/// A sandbox from before the broker kept its start and expiry: an extend builds its deadline
+/// from the guest's own expiry, read first, not from the missing one (which was 0).
+#[tokio::test]
+async fn an_extend_of_a_row_with_no_start_or_expiry_counts_from_the_guests_expiry() {
+    let h = start().await;
+    let name = h.create("chatbot-a", json!({"timeout_ms": 60_000})).await;
+    let vm = h.vm_id(&name);
+    let guest = h.fake.lock().unwrap().vms[&vm].deadline_ms.expect("a running guest has a deadline");
+    h.db()
+        .execute("UPDATE sandboxes SET started_ms = NULL, expires_ms = NULL", [])
+        .unwrap();
+    let r = h.call("chatbot-a", "POST", &sb(&name, "/extend"), Some(json!({"ms": 30_000}))).await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let sent = h.reqs_to("POST", "/deadline").pop().unwrap().json()["deadline_ms"].as_i64().unwrap();
+    assert_eq!(sent, guest + 30_000);
+    assert_eq!(h.sql::<i64>(&format!("SELECT expires_ms FROM sandboxes WHERE name = '{name}'")), guest + 30_000);
+}
+
 #[tokio::test]
 async fn a_widen_finishes_after_the_client_hangs_up() {
     let h = start_with(|s| s.replace("idle_secs = 600", "idle_secs = 99999")).await;

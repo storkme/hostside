@@ -397,3 +397,51 @@ fn the_gateways_file_is_judged_by_its_users() {
     );
     assert_eq!(code, Some(1), "{out}");
 }
+
+#[test]
+fn the_runners_cap_front_default_is_the_installed_runners_not_hostside_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    // `cap_service_uid` is a top-level key: before the [limits] table.
+    let text = runner_text(dir.path()).replace(
+        "[limits]",
+        "cap_service_uid = \"root\"\ncap_uid_base = 920000\n[limits]",
+    );
+    let runner = write(dir.path(), "runner.toml", &text);
+    let broker = write(dir.path(), "config.toml", BROKER);
+    let (_, out, _) = run(
+        dir.path(),
+        &[
+            "--broker",
+            &broker,
+            "--runner",
+            &runner,
+            "--gateway",
+            "none.toml",
+        ],
+    );
+    // Before HS-63 the default was looked for beside the running binary, which here is
+    // hostside-check in cargo's target dir: the check named that path (missing, or not root's)
+    // whoever ran it. It must not now.
+    let own = Path::new(env!("CARGO_BIN_EXE_hostside-check"))
+        .parent()
+        .unwrap()
+        .join("hostside-gateway-front");
+    assert!(!out.contains(&own.display().to_string()), "{out}");
+    // It is looked for in the installed runner's directory. Where no runner is installed (CI),
+    // that file is missing and the check says so, with the way out. On an installed host it
+    // is root's and passes, and the runner's check says nothing of it on a failure.
+    if !Path::new("/opt/hostside-runner/hostside-gateway-front").exists() {
+        assert!(
+            out.contains("cap_front: /opt/hostside-runner/hostside-gateway-front: "),
+            "{out}"
+        );
+        assert!(
+            out.contains("in the runner's directory (/opt/hostside-runner)"),
+            "{out}"
+        );
+        assert!(
+            out.contains("looked for in the installed runner's directory, /opt/hostside-runner"),
+            "{out}"
+        );
+    }
+}

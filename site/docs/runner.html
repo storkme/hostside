@@ -544,7 +544,8 @@ or as its user's name, resolved when the file is loaded (a name that is no user 
 start: <code>cap_service_uid: hostside-gateway: no user named hostside-gateway</code>). The other four keys then default:
 <code>cap_uid_base</code> to 920000, <code>cap_front_sock</code> and <code>cap_register_sock</code> to <code>/run/hostside-gateway/front.sock</code>
 and <code>/run/hostside-gateway/register.sock</code> (the gateway's <code>[listen]</code>, deploy/hostside-gateway.toml), and
-<code>cap_front</code> to <code>hostside-gateway-front</code> in the directory of the running <code>hostside-runner</code>, checked as an
+<code>cap_front</code> to <code>hostside-gateway-front</code> in the directory of the running <code>hostside-runner</code> (for
+<code>hostside-check</code>, which loads the same file, the installed runner's, <code>/opt/hostside-runner</code>), checked as an
 explicit path is (root's, not writable by group or others, executable). The 920000 is a fixed
 number, not one counted from the other two bases or from <code>slots</code>: every example lays the
 ranges out as guests 900000, proxies 910000, fronts 920000, and a fixed number keeps the

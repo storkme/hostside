@@ -31,6 +31,10 @@ const DEFAULT_GATEWAY: &str = "/etc/hostside-gateway/config.toml";
 /// The user the gateway runs as (deploy/hostside-gateway.service's `User=`): its config is
 /// judged by its uid, as the gateway's own check judges it.
 const DEFAULT_GATEWAY_USER: &str = "hostside-gateway";
+/// The installed runner's directory (scripts/install.sh puts `hostside-runner` and
+/// `hostside-gateway-front` there; hostside-check itself is in /opt/hostside): where the runner's
+/// `cap_front` default is resolved, since the running binary here is hostside-check.
+const INSTALLED_RUNNER_DIR: &str = "/opt/hostside-runner";
 
 const HELP: &str = "hostside-check: the broker's, the runner's and the gateway's configs read together (docs/config-map.md)
 
@@ -43,6 +47,9 @@ with grants is on a runner with capabilities on; the runner's capability sockets
 gateway's; the broker names the runner's socket; each agent's bundle, memory, disk, vCPUs and
 longest timeout are within the runner's. A runner or gateway file that is not there is no
 error: the checks that need it are skipped, and a note says which.
+The runner's `cap_front`, when left out, defaults to hostside-gateway-front in the installed
+runner's directory, /opt/hostside-runner, not in this program's own; set cap_front in the
+runner's file if the front is elsewhere.
 
   --broker PATH        /etc/hostside/config.toml by default; it must be there
   --runner PATH        /etc/hostside/runner.toml by default
@@ -361,7 +368,7 @@ fn own_check_runner(path: &str, report: &mut Report) -> Loaded<RunnerConfig> {
     ) else {
         return Loaded::Missing;
     };
-    match RunnerConfig::load_and_check(Path::new(path)) {
+    match RunnerConfig::load_and_check_beside(Path::new(path), Path::new(INSTALLED_RUNNER_DIR)) {
         Ok((cfg, lines)) => {
             println!("ok: {path}: the runner's own rules hold");
             // Its report's `warning:` lines (the state filesystem), as its `--check-config` prints them.
@@ -377,8 +384,16 @@ fn own_check_runner(path: &str, report: &mut Report) -> Loaded<RunnerConfig> {
             Loaded::There(cfg)
         }
         Err(problems) => {
+            let front = problems
+                .iter()
+                .any(|p| p.starts_with("cap_front is not set:"));
             for p in problems {
                 report.error(with_path(path, &p));
+            }
+            if front {
+                report.note(format!(
+                    "{path}: cap_front's default was looked for in the installed runner's directory, {INSTALLED_RUNNER_DIR} (hostside-check is not the runner and does not look beside itself); set cap_front to name the file if it is elsewhere"
+                ));
             }
             report.skipped_note(format!("{path}: the checks that need the runner's file were skipped: it did not pass its own check"));
             Loaded::Failed

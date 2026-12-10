@@ -37,8 +37,9 @@ pub const DEFAULT_CAP_FRONT_SOCK: &str = "/run/hostside-gateway/front.sock";
 /// The default of `cap_register_sock` when `cap_service_uid` is set: the gateway's `[listen]
 /// register_sock`.
 pub const DEFAULT_CAP_REGISTER_SOCK: &str = "/run/hostside-gateway/register.sock";
-/// The default of `cap_front` when `cap_service_uid` is set: this file in the directory of the
-/// running `hostside-runner` (`/opt/hostside-runner/`, where deploy/ puts both).
+/// The default of `cap_front` when `cap_service_uid` is set: this file in the runner's directory:
+/// the running `hostside-runner`'s (`/opt/hostside-runner/`, where deploy/ puts both), or the
+/// directory a caller that is not the runner names ([`Config::load_and_check_beside`]).
 pub const CAP_FRONT_FILE: &str = "hostside-gateway-front";
 /// The default of `cap_uid_base` when `cap_service_uid` is set: where every example lays the
 /// fronts' range, past the guests' (900000) and the proxies' (910000) (deploy/runner.toml,
@@ -47,11 +48,21 @@ pub const CAP_FRONT_FILE: &str = "hostside-gateway-front";
 /// ([`Config::check_filled`]).
 pub const DEFAULT_CAP_UID_BASE: u32 = 920_000;
 
-/// The default of `cap_front`: [`CAP_FRONT_FILE`] in the directory of the running `hostside-runner`.
-fn default_cap_front() -> io::Result<PathBuf> {
+/// The directory of the running binary: where [`CAP_FRONT_FILE`] is looked for when the caller is
+/// the runner itself.
+fn running_dir() -> io::Result<PathBuf> {
     let exe = std::env::current_exe()?;
     let dir = exe.parent().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{} is not in a directory", exe.display())))?;
-    Ok(dir.join(CAP_FRONT_FILE))
+    Ok(dir.to_path_buf())
+}
+
+/// The default of `cap_front`: [`CAP_FRONT_FILE`] in `runner_dir`, the runner's directory (the
+/// running binary's, for the runner; a caller that is not the runner names the installed one).
+fn default_cap_front(runner_dir: &io::Result<PathBuf>) -> io::Result<PathBuf> {
+    match runner_dir {
+        Ok(dir) => Ok(dir.join(CAP_FRONT_FILE)),
+        Err(e) => Err(io::Error::new(e.kind(), e.to_string())),
+    }
 }
 
 /// A uid as the config gives it: a number, or a user's name (`"hostside-gateway"`). Either parses, and
@@ -129,7 +140,7 @@ pub struct Config {
     #[serde(default)]
     pub bundles: BTreeMap<String, PathBuf>,
     /// The capability front binary (`hostside-gateway-front`) when capabilities are on ([`Config::cap_service_uid`]):
-    /// given, else [`CAP_FRONT_FILE`] in the directory of the running `hostside-runner`.
+    /// given, else [`CAP_FRONT_FILE`] in the runner's directory (the running `hostside-runner`'s).
     #[serde(default)]
     pub cap_front: Option<PathBuf>,
     /// Slot `n`'s `hostside-gateway-front` runs as uid and gid `cap_uid_base + n` when capabilities are on:
@@ -309,12 +320,25 @@ impl Config {
     /// without starting: values, paths, the image and the state directory on one filesystem,
     /// the uids the broker and the gateway will come from, and the owners of the files a
     /// guest's jail is built from. Every problem is a line; the first is the error, the rest
-    /// are said too.
+    /// are said too. `cap_front`'s default is looked for beside the running binary, which is the
+    /// runner's own directory when this is the runner; a caller that is another program uses
+    /// [`Config::load_and_check_beside`].
     pub fn load_and_check(path: &Path) -> Result<(Config, Vec<String>), Vec<String>> {
+        Self::load_and_check_in(path, &running_dir())
+    }
+
+    /// [`Config::load_and_check`] for a caller that is not the runner (`hostside-check`): the
+    /// default of `cap_front` is `hostside-gateway-front` in `runner_dir`, the installed
+    /// runner's directory, not the caller's own.
+    pub fn load_and_check_beside(path: &Path, runner_dir: &Path) -> Result<(Config, Vec<String>), Vec<String>> {
+        Self::load_and_check_in(path, &Ok(runner_dir.to_path_buf()))
+    }
+
+    fn load_and_check_in(path: &Path, runner_dir: &io::Result<PathBuf>) -> Result<(Config, Vec<String>), Vec<String>> {
         let text = std::fs::read_to_string(path).map_err(|e| vec![format!("{}: {e}", path.display())])?;
         let mut cfg: Config = toml::from_str(&text).map_err(|e| vec![format!("{path:?}: {e}")])?;
-        let defaulted = cfg.fill_cap_defaults();
-        let report = cfg.check_filled(&defaulted)?;
+        let defaulted = cfg.fill_cap_defaults(runner_dir);
+        let report = cfg.check_filled(&defaulted, runner_dir)?;
         Ok((cfg, report))
     }
 
@@ -322,17 +346,18 @@ impl Config {
     /// does before it): what is in force is what is checked and said.
     pub fn check(&self) -> Result<Vec<String>, Vec<String>> {
         let mut filled = self.clone();
-        let defaulted = filled.fill_cap_defaults();
-        filled.check_filled(&defaulted)
+        let dir = running_dir();
+        let defaulted = filled.fill_cap_defaults(&dir);
+        filled.check_filled(&defaulted, &dir)
     }
 
     /// Gives the other four `cap_*` keys theirs by default when `cap_service_uid` is set and they
     /// are not, and says which it filled (`--check-config` marks them `default`): `cap_uid_base`
     /// to [`DEFAULT_CAP_UID_BASE`], the two sockets to the gateway's, and `cap_front` to
-    /// [`CAP_FRONT_FILE`] in the directory of the running `hostside-runner`, which is not to be had
+    /// [`CAP_FRONT_FILE`] in `runner_dir`, the runner's directory, which is not to be had
     /// without that directory and is then left and refused by [`Config::check_filled`]. Nothing is
     /// filled when capabilities are off.
-    fn fill_cap_defaults(&mut self) -> Vec<&'static str> {
+    fn fill_cap_defaults(&mut self, runner_dir: &io::Result<PathBuf>) -> Vec<&'static str> {
         let mut defaulted = Vec::new();
         if self.cap_service_uid.is_none() {
             return defaulted;
@@ -350,7 +375,7 @@ impl Config {
             defaulted.push("cap_register_sock");
         }
         if self.cap_front.is_none() {
-            if let Ok(path) = default_cap_front() {
+            if let Ok(path) = default_cap_front(runner_dir) {
                 self.cap_front = Some(path);
                 defaulted.push("cap_front");
             }
@@ -388,7 +413,7 @@ impl Config {
 
     /// The check, over a config whose capability defaults are filled in (`defaulted` says which
     /// were). [`Config::check`] and [`Config::load_and_check`] are the way in.
-    fn check_filled(&self, defaulted: &[&'static str]) -> Result<Vec<String>, Vec<String>> {
+    fn check_filled(&self, defaulted: &[&'static str], runner_dir: &io::Result<PathBuf>) -> Result<Vec<String>, Vec<String>> {
         let mut problems = Vec::new();
         let mut report = Vec::new();
         let lim = &self.limits;
@@ -428,9 +453,9 @@ impl Config {
         }
         if on {
             if self.cap_front.is_none() {
-                let why = default_cap_front().err().map(|e| e.to_string()).unwrap_or_else(|| "not filled".into());
+                let why = default_cap_front(runner_dir).err().map(|e| e.to_string()).unwrap_or_else(|| "not filled".into());
                 problems.push(format!(
-                    "cap_front: not set, and its default (`{CAP_FRONT_FILE}` in the directory of the running hostside-runner) is not to be had: {why}"
+                    "cap_front: not set, and its default (`{CAP_FRONT_FILE}` in the runner's directory) is not to be had: {why}"
                 ));
             }
             if let Some(cap_base) = self.cap_uid_base {
@@ -613,7 +638,7 @@ impl Config {
         if defaulted.contains(&"cap_front") && problems.iter().any(|p| p.starts_with("cap_front:")) {
             let dir = self.cap_front.as_ref().and_then(|p| p.parent()).map(|d| d.display().to_string()).unwrap_or_default();
             problems.push(format!(
-                "cap_front is not set: its default is `{CAP_FRONT_FILE}` in the directory of the running hostside-runner ({dir}); set cap_front to name another file"
+                "cap_front is not set: its default is `{CAP_FRONT_FILE}` in the runner's directory ({dir}); set cap_front to name another file"
             ));
         }
         if self.firecracker.file_name().map(|n| n != "firecracker").unwrap_or(true) {
@@ -1270,12 +1295,12 @@ slots = 8
         }
         // Nothing is looked up at the parse: a name the host has not parses, and the check says so.
         let mut gone: Config = toml::from_str(&format!("{base}cap_service_uid = \"hostside-no-such-user\"\ncap_uid_base = 920000\n{QUIET_LIMITS}")).unwrap();
-        let defaulted = gone.fill_cap_defaults();
+        let defaulted = gone.fill_cap_defaults(&running_dir());
         let said = gone.cap_report(&defaulted).unwrap_err();
         assert_eq!(said, "cap_service_uid: hostside-no-such-user: no user named hostside-no-such-user");
         // The check of a name the host has ends in the report's line, as listen.uid's does.
         let mut named: Config = toml::from_str(&format!("{base}cap_service_uid = \"root\"\ncap_uid_base = 920000\n{QUIET_LIMITS}")).unwrap();
-        let defaulted = named.fill_cap_defaults();
+        let defaulted = named.fill_cap_defaults(&running_dir());
         assert!(named.cap_report(&defaulted).unwrap().contains(&"cap_service_uid: root is uid 0 (given)".to_string()));
     }
 
@@ -1301,7 +1326,7 @@ slots = 8
         }
         // None of the five: capabilities are off, nothing is filled, and the check says `off`.
         let mut off: Config = toml::from_str(&format!("{base}{QUIET_LIMITS}")).unwrap();
-        assert_eq!(off.fill_cap_defaults(), Vec::<&str>::new());
+        assert_eq!(off.fill_cap_defaults(&running_dir()), Vec::<&str>::new());
         assert_eq!(off.cap_report(&[]).unwrap(), ["capabilities: off"]);
     }
 
@@ -1312,7 +1337,7 @@ slots = 8
         let base = base_with_files(dir.path());
         // The default `cap_front` is `hostside-gateway-front` beside the running binary: for a test, its own
         // directory. A former run that ended before its cleanup is not to decide this one.
-        let beside = default_cap_front().unwrap();
+        let beside = default_cap_front(&running_dir()).unwrap();
         assert_eq!(beside.file_name().and_then(|n| n.to_str()), Some(CAP_FRONT_FILE));
         let _ = std::fs::remove_file(&beside);
         let file = dir.path().join("runner.toml");
@@ -1324,7 +1349,7 @@ slots = 8
         let missing = problems.iter().find(|p| p.starts_with("cap_front:")).unwrap();
         assert!(missing.contains(&beside.display().to_string()), "{missing}");
         assert!(missing.contains("No such file"), "{missing}");
-        assert!(problems.iter().any(|p| p.starts_with("cap_front is not set: its default is `hostside-gateway-front` in the directory of the running hostside-runner")), "{problems:?}");
+        assert!(problems.iter().any(|p| p.starts_with("cap_front is not set: its default is `hostside-gateway-front` in the runner's directory")), "{problems:?}");
 
         std::fs::write(&beside, b"#!").unwrap();
         let mut m = std::fs::metadata(&beside).unwrap().permissions();
@@ -1373,7 +1398,7 @@ slots = 8
                 assert!(problems.iter().any(|p| p.starts_with(&format!("cap_front: {} is owned by", beside.display()))), "{problems:?}");
                 assert!(problems.iter().any(|p| p.starts_with("cap_front is not set: its default is")), "{problems:?}");
                 let mut cfg: Config = toml::from_str(&text).unwrap();
-                let defaulted = cfg.fill_cap_defaults();
+                let defaulted = cfg.fill_cap_defaults(&running_dir());
                 assert_eq!(defaulted, ["cap_front_sock", "cap_register_sock", "cap_front"]);
                 expect_lines(&cfg, &defaulted);
             }
@@ -1401,14 +1426,14 @@ slots = 8
         // `cap_service_uid_turns_capabilities_on_and_the_rest_takes_its_defaults`.)
         let mut alone: Config = toml::from_str(&format!("{base}cap_service_uid = \"root\"\n{QUIET_LIMITS}")).unwrap();
         assert_eq!(alone.cap_uid_base, None, "nothing is filled at the parse");
-        let defaulted = alone.fill_cap_defaults();
+        let defaulted = alone.fill_cap_defaults(&running_dir());
         assert_eq!(defaulted, ["cap_uid_base", "cap_front_sock", "cap_register_sock", "cap_front"]);
         assert_eq!(alone.cap_uid_base, Some(DEFAULT_CAP_UID_BASE));
         assert_eq!(alone.slot(7).cap_uid, Some(920_007));
         assert_eq!(alone.cap_report(&defaulted).unwrap(), [
             "capabilities: on",
             "cap_service_uid: root is uid 0 (given)",
-            &format!("cap_front: {} (default)", default_cap_front().unwrap().display()),
+            &format!("cap_front: {} (default)", default_cap_front(&running_dir()).unwrap().display()),
             "cap_uid_base: 920000 (default)",
             "cap_front_sock: /run/hostside-gateway/front.sock (default)",
             "cap_register_sock: /run/hostside-gateway/register.sock (default)",
@@ -1428,7 +1453,7 @@ slots = 8
         // A given one is kept as it is and marked `given`, and its refusals do not speak of a default:
         // not even the default's own number, given.
         let mut other: Config = toml::from_str(&format!("{over_guests}cap_service_uid = \"root\"\ncap_uid_base = 930000\n{QUIET_LIMITS}")).unwrap();
-        let defaulted = other.fill_cap_defaults();
+        let defaulted = other.fill_cap_defaults(&running_dir());
         assert!(!defaulted.contains(&"cap_uid_base"), "{defaulted:?}");
         assert_eq!(other.slot(7).cap_uid, Some(930_007));
         assert!(other.cap_report(&defaulted).unwrap().contains(&"cap_uid_base: 930000 (given)".to_string()));
@@ -1437,15 +1462,35 @@ slots = 8
     }
 
     #[test]
+    fn cap_front_default_is_looked_for_in_the_directory_the_caller_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = base_with_files(dir.path());
+        let file = dir.path().join("runner.toml");
+        std::fs::write(&file, format!("{base}cap_service_uid = \"root\"\ncap_uid_base = 920000\n{QUIET_LIMITS}")).unwrap();
+        let elsewhere = dir.path().join("installed-runner");
+        let want = elsewhere.join(CAP_FRONT_FILE);
+        let problems = Config::load_and_check_beside(&file, &elsewhere).unwrap_err();
+        let missing = problems.iter().find(|p| p.starts_with("cap_front:")).unwrap();
+        assert!(missing.contains(&want.display().to_string()), "{missing}");
+        let said = problems.iter().find(|p| p.starts_with("cap_front is not set:")).unwrap();
+        assert!(said.contains(&format!("in the runner's directory ({})", elsewhere.display())), "{said}");
+        assert!(!said.contains(&running_dir().unwrap().display().to_string()), "{said}");
+        let mut cfg: Config = toml::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let defaulted = cfg.fill_cap_defaults(&Ok(elsewhere.clone()));
+        assert!(defaulted.contains(&"cap_front"));
+        assert_eq!(cfg.cap_front.as_deref(), Some(want.as_path()));
+    }
+
+    #[test]
     fn check_config_marks_each_capability_setting_given_or_default() {
         let dir = tempfile::tempdir().unwrap();
         let quiet = Limits { disks_max_bytes: 1, ..Limits::default() }; // no warning of the state filesystem
-        let beside = default_cap_front().unwrap();
+        let beside = default_cap_front(&running_dir()).unwrap();
         let mut cfg = Config::for_tests(dir.path().to_path_buf(), dir.path().join("api.sock"), quiet);
         assert_eq!(cfg.cap_report(&[]).unwrap(), ["capabilities: off"]);
         cfg.cap_service_uid = Some(Uid::Number(950));
         cfg.cap_uid_base = Some(920000);
-        let defaulted = cfg.fill_cap_defaults();
+        let defaulted = cfg.fill_cap_defaults(&running_dir());
         assert_eq!(defaulted, ["cap_front_sock", "cap_register_sock", "cap_front"]);
         assert_eq!(cfg.cap_report(&defaulted).unwrap(), [
             "capabilities: on",
@@ -1461,7 +1506,7 @@ slots = 8
         some.cap_uid_base = Some(920000);
         some.cap_front = Some(PathBuf::from("/opt/hostside-runner/hostside-gateway-front"));
         some.cap_register_sock = Some(PathBuf::from("/run/hostside-gateway/register.sock"));
-        let defaulted = some.fill_cap_defaults();
+        let defaulted = some.fill_cap_defaults(&running_dir());
         assert_eq!(defaulted, ["cap_front_sock"]);
         let lines = some.cap_report(&defaulted).unwrap();
         assert_eq!(lines, [
@@ -1481,7 +1526,7 @@ slots = 8
         old.cap_front = Some(PathBuf::from("/opt/hostside-runner/hostside-gateway-front"));
         old.cap_front_sock = Some(PathBuf::from("/run/hostside-gateway/front.sock"));
         old.cap_register_sock = Some(PathBuf::from("/run/hostside-gateway/register.sock"));
-        assert_eq!(old.fill_cap_defaults(), Vec::<&str>::new());
+        assert_eq!(old.fill_cap_defaults(&running_dir()), Vec::<&str>::new());
         let lines = old.cap_report(&[]).unwrap();
         assert_eq!(lines.len(), 6);
         assert!(lines.iter().skip(1).all(|l| l.ends_with("(given)")), "{lines:?}");

@@ -918,7 +918,29 @@ impl Config {
         let mut cfg: Config = toml::Value::Table(root).try_into().map_err(|e| vec![at(e.to_string())])?;
         cfg.warnings = warnings;
         cfg.check()?;
+        cfg.warnings
+            .extend(cfg.check_warnings().into_iter().map(at));
         Ok(cfg)
+    }
+
+    /// What is allowed but not as an operator may mean it, said at the check and the
+    /// start and never refused. A `body_require` key with no `body_values` entry
+    /// passes any value, an empty one included.
+    pub fn check_warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for (name, cap) in &self.capabilities {
+            if let Capability::HttpRoute {
+                body_require: Some(require),
+                body_values,
+                ..
+            } = cap
+            {
+                for key in require.iter().filter(|k| !body_values.contains_key(*k)) {
+                    out.push(format!("capabilities.{name:?}.body_require: {key:?} has no body_values entry, so any value passes, an empty one included; add body_values.{key} to say which values it may have"));
+                }
+            }
+        }
+        out
     }
 
     /// The `http_route` capabilities that can open a GitHub pull request
@@ -1125,6 +1147,12 @@ impl Config {
                 } => {
                     check_methods(&mut bad, &at, methods);
                     check_query_keys(&mut bad, &at, allow_query_keys);
+                    // A key the body rules judge must not come in the query too: the query could carry another value.
+                    if let Some(keys) = body_keys {
+                        for k in allow_query_keys.iter().filter(|k| keys.contains(k)) {
+                            bad.push(format!("{at}: {k:?} is in both allow_query_keys and body_keys: the body rules would judge one value while the query could carry another"));
+                        }
+                    }
                     check_body_rules(&mut bad, &at, methods, body_keys.as_deref(), no_mentions.as_deref(), body_values, body_require.as_deref(), github_pull_head_key.as_deref());
                     let names = match Template::parse(path_template) {
                         Ok(t) => t.placeholders(),
@@ -1927,6 +1955,85 @@ ceiling = { per_day = 10, concurrent = 1, body_max_bytes = 65536, response_max_b
         // An http upstream is out of scope: the key is for a github_app one.
         let http = "[upstreams.web]\nkind = \"http\"\nbase = \"https://api.example.org\"\n[capabilities.\"web.pr\"]\nkind = \"http_route\"\nupstream = \"web\"\nmethods = [\"POST\"]\npath_template = \"/repos/x/y/pulls\"\n";
         assert!(Config::parse(&format!("{BASE}\n{http}")).unwrap().pulls_without_head_key().is_empty());
+    }
+
+    #[test]
+    fn a_body_require_key_with_no_body_values_entry_is_warned_of() {
+        const ONE: &str = "capabilities.\"github.pr\".body_require: \"title\" has no body_values entry, so any value passes, an empty one included; add body_values.title to say which values it may have";
+        // The github.pr route of APP, with body rules added before its allow_headers.
+        let menu = |rules: &str| {
+            APP.replacen("allow_headers = [\"content-type\", \"accept\"]", &format!("body_keys = [\"title\", \"base\", \"body\"]\n{rules}\nallow_headers = [\"content-type\", \"accept\"]"), 1)
+        };
+        let with = |rules: &str| {
+            Config::parse(&format!("{BASE}\n{}", menu(rules)))
+                .unwrap_or_else(|e| panic!("{rules}: {e:?}"))
+                .warnings
+        };
+        // (a) Presence only: it loads, and the one line is said.
+        assert_eq!(with("body_require = [\"title\"]"), [ONE]);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.toml");
+        std::fs::write(
+            &file,
+            format!("{BASE}\n{}", menu("body_require = [\"title\"]")),
+        )
+        .unwrap();
+        assert_eq!(
+            Config::load(&file).unwrap().warnings,
+            [format!("{}: {ONE}", file.display())]
+        );
+        // (b) A value list covers the key: no warning.
+        assert!(with("body_require = [\"title\"]\nbody_values = { title = [\"x\"] }").is_empty());
+        // (c) Two required keys, one covered: one warning, naming the other.
+        let two = with("body_require = [\"title\", \"base\"]\nbody_values = { base = [\"main\"] }");
+        assert_eq!(two.len(), 1, "{two:?}");
+        assert!(
+            two[0].contains("\"title\" has no body_values entry"),
+            "{two:?}"
+        );
+        // No body_require, no warning.
+        assert!(with("").is_empty());
+    }
+
+    #[test]
+    fn a_query_key_is_not_also_a_body_key() {
+        // The github.pr route of APP, with body rules and a query allowance added before its allow_headers.
+        let with = |rules: &str| {
+            let menu = APP.replacen(
+                "allow_headers = [\"content-type\", \"accept\"]",
+                &format!("{rules}\nallow_headers = [\"content-type\", \"accept\"]"),
+                1,
+            );
+            Config::parse(&format!("{BASE}\n{menu}"))
+                .err()
+                .map(|v| v.join("; "))
+                .unwrap_or_default()
+        };
+        // Refused with an overlap, and the message names the key.
+        let one =
+            with("body_keys = [\"title\", \"base\", \"body\"]\nallow_query_keys = [\"title\"]");
+        assert!(
+            one.contains("\"title\" is in both allow_query_keys and body_keys"),
+            "{one}"
+        );
+        // Each overlapping key is named.
+        let two = with("body_keys = [\"title\", \"base\", \"body\"]\nallow_query_keys = [\"title\", \"base\", \"page\"]");
+        assert!(
+            two.contains("\"title\" is in both")
+                && two.contains("\"base\" is in both")
+                && !two.contains("\"page\""),
+            "{two}"
+        );
+        // Accepted without one, with or without body_keys.
+        assert_eq!(
+            with("body_keys = [\"title\", \"body\"]\nallow_query_keys = [\"page\"]"),
+            ""
+        );
+        assert_eq!(
+            with("allow_query_keys = [\"title\"]"),
+            "",
+            "no body_keys: nothing to overlap"
+        );
     }
 
     fn problems_in(menu: &str, from: &str, to: &str) -> String {

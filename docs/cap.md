@@ -124,7 +124,7 @@ of an HTTP API.
 | `methods` | as above |
 | `path_template` | `/repos/{owner}/{repo}/pulls`: a call's path under `/call/<name>` matches it **segment for segment**, a literal by equality, a `{placeholder}` by one segment of `[A-Za-z0-9._-]` (1 to 128 bytes). Nothing shorter, nothing longer |
 | `allow_headers` | the caller's headers that go on (lowercase). **No other does.** Never `authorization`, `cookie`, `host`, `user-agent`, `content-length`, anything hop-by-hop, `proxy-*`, `x-forwarded-*`, anything with `capability` in its name, a method override, or a header some servers reroute a request by (`x-original-url`, `x-rewrite-url`, `x-override-url`, `x-original-host`, `x-host`, `x-forwarded`, `via`): `--check-config` refuses them |
-| `allow_query_keys` | the query keys a call may carry, and no raw `;`. Default: a query is refused |
+| `allow_query_keys` | the query keys a call may carry, and no raw `;`. A key may not be in both `allow_query_keys` and `body_keys`. Default: a query is refused |
 | (bodies) | a `GET` or a `HEAD` carries none: one that does is refused |
 | `github_owner_placeholder`, `github_repo_placeholder` | on a `github_app` upstream, required: which placeholders name the repository a token is minted for |
 | `permissions` | on a `github_app` upstream, required and never empty: the token's permissions, all of them (below). Never `contents = "write"`: a route reads a repository's contents and never changes them, which is a `git_push`'s alone |
@@ -916,6 +916,9 @@ on **exactly as it came** (`H-21`). The gateway never rewrites a body.
   `body_keys`, as for `no_mentions` and `body_values`. It reads presence
   only: `{"organization":""}`, `false` and `0` pass it, so pair it with
   `body_values` wherever a value the upstream treats as missing would matter.
+  `--check-config` and the start warn of a required key with no `body_values`
+  entry, and load it all the same: a free-text key, a title say, has no list
+  to give.
 - **`github_pull_head_key`**: the key is there, a string, and a name Git
   would take for a branch (so not `owner:branch`, which names another
   repository's). Then it must be under the calling grant's prefix.

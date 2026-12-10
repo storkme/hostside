@@ -127,11 +127,10 @@
   .window code { font-size: 0.8em; }
 
   /* the last thing in the hero: a standout frosted-glass card floating over the wall and opening spikes */
-  .intro-wrap { position: relative; z-index: 3; padding: clamp(8px, 1.4vw, 18px) clamp(16px, 3vw, 32px) clamp(24px, 3vw, 40px); }
-  .intro { position: relative; max-width: 860px; margin: 0 auto; display: flex; flex-direction: column; align-items: center; gap: 18px; padding: clamp(24px, 3vw, 34px) clamp(22px, 4vw, 48px); border: 1.5px solid color-mix(in srgb, var(--ink) 20%, transparent); border-radius: 14px; background: color-mix(in srgb, var(--paper) 78%, transparent); -webkit-backdrop-filter: blur(16px) saturate(1.25); backdrop-filter: blur(16px) saturate(1.25); box-shadow: 0 24px 56px -26px rgb(0 0 0 / .24), inset 0 1px 0 color-mix(in srgb, #ffffff 78%, transparent); text-align: center; }
-  @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .intro { background: color-mix(in srgb, var(--ground) 72%, color-mix(in srgb, var(--paper) 14%, transparent)); border-color: color-mix(in srgb, #ffffff 18%, transparent); box-shadow: 0 28px 64px -24px rgb(0 0 0 / .65), inset 0 1px 0 color-mix(in srgb, #ffffff 12%, transparent); } }
-  :root[data-theme="dark"] .intro { background: color-mix(in srgb, var(--ground) 72%, color-mix(in srgb, var(--paper) 14%, transparent)); border-color: color-mix(in srgb, #ffffff 18%, transparent); box-shadow: 0 28px 64px -24px rgb(0 0 0 / .65), inset 0 1px 0 color-mix(in srgb, #ffffff 12%, transparent); }
-  .intro .sub { margin: 0; max-width: 44em; font-size: clamp(17px, 1.45vw, 20px); line-height: 1.45; color: var(--muted); }
+  /* the intro is not a card: the page ground, full width, under a hairline that spans both sides and ends the wall */
+  .intro-wrap { position: relative; z-index: 3; background: var(--paper); border-top: 1px solid var(--rule); padding: clamp(30px, 4vw, 56px) clamp(16px, 3vw, 32px) clamp(28px, 3.4vw, 44px); }
+  .intro { position: relative; max-width: 860px; margin: 0 auto; display: flex; flex-direction: column; align-items: center; gap: 20px; text-align: center; }
+  .intro .sub { margin: 0; max-width: 35em; text-wrap: balance; font-size: clamp(17px, 1.45vw, 20px); line-height: 1.45; color: var(--muted); }
   .intro .sub b { color: var(--ink); font-weight: 700; }
   .cta { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; margin: 0; }
   .page .btn { display: inline-block; transition: background-color .25s var(--ease), border-color .25s var(--ease), color .25s var(--ease), transform .22s var(--ease), box-shadow .22s var(--ease); padding: 11px 20px 12px; border: 1.5px solid var(--ink); border-radius: 3px; background: var(--ink); color: var(--paper); text-decoration: none; font-weight: 700; font-size: 16px; line-height: 1.2; }
@@ -574,8 +573,8 @@
     .top { position: relative; z-index: 2; gap: 8px 14px; padding-top: 14px; padding-bottom: 14px; background: var(--paper); }
     .top nav { gap: 4px 14px; font-size: 14px; }
     .top .out { font-size: 14px; }
-    .intro-wrap { padding: 4px 14px 20px; }
-    .intro { align-items: flex-start; padding: 20px 18px 22px; text-align: left; border-radius: 12px; }
+    .intro-wrap { padding: 28px 18px 24px; }
+    .intro { align-items: flex-start; text-align: left; }
     .cta { justify-content: flex-start; }
     /* on phones the hero keeps the wall; the story stacks full-width so terminals and config stay readable */
     .story { position: relative; z-index: 2; background: var(--paper); --lane-w: 0%; gap: 40px; padding: 36px 18px 64px; }

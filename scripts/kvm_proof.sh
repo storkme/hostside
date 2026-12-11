@@ -759,29 +759,37 @@ $dev_bundle
 grant_sets = { read = [$dev_read], work = [$dev_work], tools = ["tools.mcp"]$dev_agent_set }
 
 [agents.dev.grants."git.fetch"]
-scope = { repos = [$GH_REPOS_TOML] }
+scope = "repo-read"
 [agents.dev.grants."git.push"]
-scope = { repos = [$GH_REPOS_TOML], branch_prefix = "$GH_PREFIX" }
+scope = "repo-write"
 [agents.dev.grants."github.pr"]
-scope = { repos = [$GH_REPOS_TOML], branch_prefix = "$GH_PREFIX" }
+scope = "repo-write"
 [agents.dev.grants."github.pr.read"]
-scope = { repos = [$GH_REPOS_TOML], branch_prefix = "$GH_PREFIX" }
+scope = "repo-write"
 [agents.dev.grants."github.pr.reviews"]
-scope = { repos = [$GH_REPOS_TOML], branch_prefix = "$GH_PREFIX" }
+scope = "repo-write"
 [agents.dev.grants."github.pr.review-comments"]
-scope = { repos = [$GH_REPOS_TOML], branch_prefix = "$GH_PREFIX" }
+scope = "repo-write"
 [agents.dev.grants."github.pr.comments"]
-scope = { repos = [$GH_REPOS_TOML], branch_prefix = "$GH_PREFIX" }
+scope = "repo-write"
 [agents.dev.grants."github.pr.comment"]
-scope = { repos = [$GH_REPOS_TOML], branch_prefix = "$GH_PREFIX" }
+scope = "repo-write"
 [agents.dev.grants."github.pr.close"]
-scope = { repos = [$GH_REPOS_TOML], branch_prefix = "$GH_PREFIX" }
+scope = "repo-write"
 [agents.dev.grants."github.pr.update"]
-scope = { repos = [$GH_REPOS_TOML], branch_prefix = "$GH_PREFIX" }
+scope = "repo-write"
 # The host's own MCP server behind the gateway's tools.mcp (below): a set of its own, so that
 # read and work mean what they always did. A create names one set or an explicit list, so a
 # guest that needs both says {"grants": ["git.fetch", ..., "tools.mcp"]}.
 [agents.dev.grants."tools.mcp"]
+# The named scopes the grants above name (the broker's scope = "<name>"): each value written once. repo-read is
+# git.fetch's (it holds repos only: git.fetch refuses a branch_prefix); repo-write is the other repository grants'
+# (repos and the prefix). This block is an unquoted heredoc: no backtick in it.
+[agents.dev.scopes.repo-read]
+repos = [$GH_REPOS_TOML]
+[agents.dev.scopes.repo-write]
+repos = [$GH_REPOS_TOML]
+branch_prefix = "$GH_PREFIX"
 EOF
         # HOSTSIDE_HOLD_MEM_MB_MAX / HOSTSIDE_HOLD_DISK_MB_MAX: `dev`'s mem_mib_max and disk_mib_max (the broker's defaults, 1024 and 4096, when
         # not set: the file is then what it always was), written after its `widen` line. The defaults a create gets are not

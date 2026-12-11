@@ -21,11 +21,17 @@ allow_tags, allow_delete or protected_refs (the menu has none; with --protected-
 protected_refs, EXACTLY refs/heads/main, refs/heads/master and then the comma-separated NAMES, in that order: the switch adds to the gateway's
 default and never drops it); every grant of the broker's `dev` that names a repository names EXACTLY REPOS (one repository, or several
 separated by commas: the same list, in that order, on each) and no other, and
-every branch prefix in a grant of `dev` is PREFIX; the sets `read` and `think` hold no git.push and no
+every branch prefix in a grant of `dev` is PREFIX. A grant's `scope` may be a name instead of a table (`scope = "repo-write"`,
+the name of one of `dev`'s `[agents.dev.scopes.<name>]`): it is read as that table, and a name `dev` does not have is bad. Every
+table under `dev`'s scopes holds only repos and branch_prefix, and those are REPOS and PREFIX (a stray key, or another value, is bad
+and a table no grant names is bad). Each of the ten grants that name a repository is there, and its scope, resolved,
+holds exactly repos (git.fetch) or exactly repos and branch_prefix (the other nine); dev's other grants have no `scope` key at all.
+The sets `read` and `think` hold no git.push and no
 writing github.pr grant, and `think` is there if and only if `agent` is. The gateway's host callers ([host_callers.<name>], the name since 2026-12-06; the old `agents` is refused here) are `dev` alone,
 holding jira.mcp alone, with no scope
 (with --host-pr, HOSTSIDE_HOLD_HOST_PR=1: jira.mcp, with no scope, and github.pr, and no other; github.pr's grant is a scope
-and nothing else, repos EXACTLY REPOS and branch_prefix PREFIX, and is the very grant the broker's `dev` has for github.pr). The
+and nothing else, repos EXACTLY REPOS and branch_prefix PREFIX, and is the very grant the broker's `dev` has for github.pr, with
+its scope name, if it has one, read as the table it names). The
 key files the upstreams name are the three paths of /etc/hostside-gateway/keys (app.pem, model.key, mcp.token).
 The upstream `mcp` is written whole by kvm_proof.sh, not rewritten. The upstream's auth is bearer_file whatever the mode. Without --mcp-real (the stand-in), jira.mcp's
 description ends with "Upstream: the stack's stand-in."; with it, upstreams.mcp has that base, no allow_private
@@ -45,6 +51,81 @@ allow_private, and both model capabilities' ceilings carry per_day = PER_DAY, pe
 """
 import sys
 import tomllib
+
+
+def resolved_grant(dev, name):
+    """dev's grant `name` with its scope read as a table: a scope written as a name is the table of that name in
+    dev's scopes (the broker's rule, so the other keys of the grant are as they are). None when there is no such
+    grant, or its scope names a scope dev does not have."""
+    g = dev.get("grants", {}).get(name)
+    if not isinstance(g, dict):
+        return None
+    s = g.get("scope", {})
+    if isinstance(s, str):
+        scopes = dev.get("scopes", {})
+        if not isinstance(scopes, dict) or s not in scopes:
+            return None
+        return dict(g, scope=scopes[s])
+    return g
+
+
+# The grants of dev that name a repository, and the keys each one's scope holds, exactly: git.fetch refuses a
+# branch_prefix; every other one has the prefix. dev's other grants (tools.mcp, the model's) have no scope.
+DEV_REPO_GRANTS = {"git.fetch": {"repos"}} | {g: {"repos", "branch_prefix"} for g in (
+    "git.push", "github.pr", "github.pr.read", "github.pr.reviews", "github.pr.review-comments",
+    "github.pr.comments", "github.pr.comment", "github.pr.close", "github.pr.update")}
+
+
+def dev_scope_bad(dev, repos, prefix):
+    """The names of what is wrong with dev's scope tables and grants (not with the gateway): each table under
+    dev's scopes holds only repos and branch_prefix, as given, and is named by a grant; each of the ten grants that
+    name a repository is there, and its scope (resolved) holds exactly the keys DEV_REPO_GRANTS says, as given;
+    every other grant has no scope."""
+    bad = []
+    scopes = dev.get("scopes", {})
+    if not isinstance(scopes, dict):
+        return ["agents.dev.scopes (a table of tables)"]
+    for name, table in scopes.items():
+        if not isinstance(table, dict):
+            bad.append(f"agents.dev.scopes.{name} (a table)")
+            continue
+        for key in table:
+            if key not in ("repos", "branch_prefix"):
+                bad.append(f"agents.dev.scopes.{name}.{key} (not one this check knows)")
+        if "repos" in table and table["repos"] != repos:
+            bad.append(f"agents.dev.scopes.{name}.repos (exactly the list given)")
+        if "branch_prefix" in table and table["branch_prefix"] != prefix:
+            bad.append(f"agents.dev.scopes.{name}.branch_prefix")
+    grants = dev.get("grants", {})
+    used = set()
+    for name in grants:
+        g = grants[name]
+        if isinstance(g, dict) and isinstance(g.get("scope"), str):
+            used.add(g["scope"])
+        r = resolved_grant(dev, name)
+        if r is None:
+            bad.append(f"agents.dev.grants.{name}.scope (a table, or the name of one of dev's scopes)")
+            continue
+        scope = r.get("scope", {})
+        if not isinstance(scope, dict):
+            bad.append(f"agents.dev.grants.{name}.scope (a table)")
+            continue
+        want = DEV_REPO_GRANTS.get(name, set())
+        if not want and isinstance(g, dict) and "scope" in g:
+            bad.append(f"agents.dev.grants.{name}.scope (must be absent)")
+        elif set(scope) != want:
+            bad.append(f"agents.dev.grants.{name}.scope (keys: exactly {', '.join(sorted(want)) or 'none'})")
+        if "repos" in scope and scope["repos"] != repos:
+            bad.append(f"agents.dev.grants.{name}.scope.repos (exactly the list given)")
+        if "branch_prefix" in scope and scope["branch_prefix"] != prefix:
+            bad.append(f"agents.dev.grants.{name}.scope.branch_prefix")
+    for name in DEV_REPO_GRANTS:
+        if name not in grants:
+            bad.append(f"agents.dev.grants.{name} (must be there)")
+    for name in scopes:
+        if name not in used:
+            bad.append(f"agents.dev.scopes.{name} (named by no grant)")
+    return bad
 
 
 def main(argv):
@@ -78,6 +159,7 @@ def main(argv):
     with open(br_path, "rb") as f:
         br = tomllib.load(f)
     bad = []
+    dev = br.get("agents", {}).get("dev", {})
 
     def need(name, cond):
         if not cond:
@@ -135,8 +217,8 @@ def main(argv):
         need("host_callers.dev.grants.jira.mcp (the gateway's: no scope)", not (isinstance(gw_grants.get("jira.mcp"), dict) and "scope" in gw_grants["jira.mcp"]))
         need("host_callers.dev.grants.github.pr (the gateway's: a scope alone, exactly the list given and the prefix)",
              gw_grants.get("github.pr") == {"scope": {"repos": repos, "branch_prefix": prefix}})
-        need("host_callers.dev.grants.github.pr (the gateway's is the broker's dev's)",
-             "github.pr" in gw_grants and gw_grants["github.pr"] == br.get("agents", {}).get("dev", {}).get("grants", {}).get("github.pr"))
+        need("host_callers.dev.grants.github.pr (the gateway's is the broker's dev's, its scope name read as the table)",
+             "github.pr" in gw_grants and gw_grants["github.pr"] == resolved_grant(dev, "github.pr"))
     else:
         need("host_callers.dev.grants (the gateway's: jira.mcp alone)", list(gw_grants) == ["jira.mcp"])
         for name, g in gw_grants.items():
@@ -181,7 +263,6 @@ def main(argv):
         need("runner limits.max_lifetime_secs (what the start pinned)", str(lifetime) == runner[1])
         need("agents.dev.timeout_max_ms (inside the runner's max_lifetime_secs)",
              isinstance(lifetime, int) and int(session_ms) <= lifetime * 1000)
-    dev = br.get("agents", {}).get("dev", {})
     sets = dev.get("grant_sets", {})
     table = {"github": ["github.com"], "deps-npm": ["registry.npmjs.org"],
              "deps-rust": ["index.crates.io", "static.crates.io"], "deps-py": ["pypi.org", "files.pythonhosted.org"]}
@@ -235,19 +316,7 @@ def main(argv):
                  isinstance(lst, list) and not (set(lst) & writes))
     need("agents.dev.grant_sets.read (must be there)", "read" in sets)
     need("agents.dev.grant_sets (think if and only if agent)", ("think" in sets) == ("agent" in sets))
-    grants = dev.get("grants", {})
-    named = 0
-    for name, g in grants.items():
-        scope = g.get("scope", {}) if isinstance(g, dict) else {}
-        if "repos" in scope:
-            named += 1
-            need(f"agents.dev.grants.{name}.scope.repos (exactly the list given)", scope["repos"] == repos)
-        if "branch_prefix" in scope:
-            need(f"agents.dev.grants.{name}.scope.branch_prefix", scope["branch_prefix"] == prefix)
-        for key in scope:
-            if key not in ("repos", "branch_prefix"):
-                need(f"agents.dev.grants.{name}.scope.{key} (not one this check knows)", False)
-    need("agents.dev.grants (those that name a repository: ten)", named == 10)
+    bad.extend(dev_scope_bad(dev, repos, prefix))
     print("ok" if not bad else "bad: " + ", ".join(bad))
     return 0 if not bad else 1
 

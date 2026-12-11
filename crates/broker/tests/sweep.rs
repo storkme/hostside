@@ -511,7 +511,10 @@ async fn the_network_clock_is_wall_clock_since_leaving_deny_all() {
         .status,
         200
     );
-    h.sweep(MIN).await;
+    // Run past the 15-minute mark, not on it: the sweep's clock is the wall clock, and on a
+    // loaded WSL2 guest it has been seen to step back by about two seconds, which at the exact
+    // threshold would leave the network open for one more pass (a warning, no cut).
+    h.sweep(MIN + SLACK).await;
     assert_eq!(kinds(&h.notices("chatbot-a").await), ["done/cut_network"]);
     // Out of deny-all again: a fresh 15 minutes.
     assert_eq!(
@@ -617,7 +620,7 @@ async fn resuming_a_running_sandbox_keeps_the_network_clock() {
     assert_eq!(h.sid(&name), sid, "already running: the same session");
     assert!(h.reqs_to("POST", "/start").is_empty(), "nothing booted");
     assert_eq!(h.sql::<i64>("SELECT net_warned FROM sandboxes"), 1);
-    h.sweep(MIN).await;
+    h.sweep(MIN + SLACK).await;
     assert_eq!(
         kinds(&h.notices("assistant").await),
         ["warning/cut_network", "done/cut_network"]

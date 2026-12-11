@@ -5,6 +5,9 @@
 
 mod common;
 use common::*;
+
+/// Headroom past a sweep threshold, so a clock step back under load cannot leave it uncrossed.
+const SLACK: i64 = 30;
 use serde_json::{json, Value};
 
 fn network_path(name: &str) -> String {
@@ -215,7 +218,7 @@ async fn a_lost_session_keeps_no_earlier_session_s_counts() {
     assert_eq!(h.status_of(&name), "gone");
     h.sweep(86_400 - 60).await;
     assert!(kept_network(&h, &name).is_some(), "within a day of its last use");
-    h.sweep(86_400 + 1).await;
+    h.sweep(86_400 + SLACK).await;
     assert_eq!(kept_network(&h, &name), None, "a day after its last use: dropped");
 
     // A call that finds the running guest gone (not the sweep) drops an earlier session's too.

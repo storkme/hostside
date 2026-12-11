@@ -2,6 +2,9 @@
 
 mod common;
 use common::*;
+
+/// Headroom past a sweep threshold, so a clock step back under load cannot leave it uncrossed.
+const SLACK: i64 = 30;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -605,7 +608,8 @@ async fn sweep_network_open_secs_cuts_1080_without_touching_1081_grants() {
     let vm_id = h.vm_id(&name);
     let grants_reqs_before = h.reqs_to("PUT", "/grants").len();
 
-    h.sweep(901).await;
+    // Past network_open_secs (900): the cut is due.
+    h.sweep(900 + SLACK).await;
 
     // 1080 cut to deny-all.
     assert_eq!(h.on_runner(&name), ("running".into(), vec![], false));

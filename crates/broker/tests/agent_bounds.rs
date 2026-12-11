@@ -11,6 +11,9 @@
 
 mod common;
 use common::*;
+
+/// Headroom past a sweep threshold, so a clock step back under load cannot leave it uncrossed.
+const SLACK: i64 = 30;
 use serde_json::json;
 use std::time::Duration;
 
@@ -258,7 +261,7 @@ async fn a_slow_orphan_delete_does_not_hold_the_sweeps_cut_of_another_sandbox() 
     }
     let began = std::time::Instant::now();
     // Past network_open_secs (900): the cut is due.
-    h.sweep(901).await;
+    h.sweep(900 + SLACK).await;
     assert!(began.elapsed() < Duration::from_secs(10), "the pass took {:?}", began.elapsed());
     // The sweep's promise after a pass: the sandbox past its bound is either cut to deny-all
     // and running, or stopped. A cut that fails (the runner's call) stops the guest instead,

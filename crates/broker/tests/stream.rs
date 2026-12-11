@@ -5,6 +5,9 @@
 
 mod common;
 use common::*;
+
+/// Headroom past a sweep threshold, so a clock step back under load cannot leave it uncrossed.
+const SLACK: i64 = 30;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -579,8 +582,8 @@ async fn guest_bytes_alone_do_not_refresh_last_used() {
         "guest->client bytes must not refresh last_used"
     );
 
-    // Sweeping past idle_secs (500 + 101 > 600) stops the guest despite its output.
-    h.sweep(101).await;
+    // Sweeping past idle_secs (500 + 130 > 600) stops the guest despite its output.
+    h.sweep(100 + SLACK).await;
     assert_eq!(h.status_of(&name), "stopped");
 
     let _ = done_tx.send(());

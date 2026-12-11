@@ -7,6 +7,9 @@
 
 mod common;
 use common::*;
+
+/// Headroom past a sweep threshold, so a clock step back under load cannot leave it uncrossed.
+const SLACK: i64 = 30;
 use serde_json::json;
 use std::time::{Duration, Instant};
 
@@ -113,7 +116,7 @@ async fn a_stalled_upload_does_not_hold_the_sweeps_network_cut() {
     let name = h.create("assistant", json!({"profile": "deps-npm"})).await;
     let mut upload = stalled_upload(&h, "assistant", &name).await;
     // Past network_open_secs (900): the cut is due.
-    prompt("the sweep's cut", &mut upload, h.sweep(901)).await;
+    prompt("the sweep's cut", &mut upload, h.sweep(900 + SLACK)).await;
     assert_eq!(h.sql::<String>(&format!("SELECT profile FROM sandboxes WHERE name = '{name}'")), "deny-all");
     assert_eq!(h.on_runner(&name).1, Vec::<String>::new(), "the proxy's list was not cut");
     // Past idle_secs (600) too, but a call is open on it: the upload is use, as a file read

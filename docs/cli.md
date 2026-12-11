@@ -338,7 +338,8 @@ output and exits with the command's status when it ends. The command does not
 depend on your connection: if `logs` is cut off, the output stays in the
 sandbox and `logs` again picks it up. `--tail` starts from the end, so what is
 already written does not count against the output cap (`output at most`; past
-it the stream is cut, its command killed, and `logs` exits 255).
+it the read ends, `logs` exits 255, and the command runs on: `logs --tail`
+picks it up again).
 
 ```sh
 id=$(hostside run "$box" --detach -- cargo test --workspace)

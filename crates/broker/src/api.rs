@@ -3173,16 +3173,23 @@ impl Lines {
         }
     }
 
-    /// One line saying why, and the command killed so it doesn't run on.
+    /// One line saying why. Only a command's own stream (`POST …/commands`) kills
+    /// the command at the cap; a logs read, of a command or of the daemon, ends the
+    /// read and leaves what it reads running.
     async fn capped(&mut self) {
         let (app, sb) = (self.app.clone(), self.sandbox.clone());
         let l = [("agent", &*self.agent_name), ("op", self.fin.op)];
         app.metrics.inc("hostside_stream_truncated_total", &l);
-        // The daemon's log is a read of what the guest keeps, not a command: nothing is
-        // killed, the read alone ends.
-        if self.cid == proto::DAEMON_ID {
-            warn!(sandbox = %sb, cap = self.cap, "the daemon's log read cut at the byte cap; the read ends, the daemon is not touched");
-            let msg = format!("output cut at {} bytes; the read ended (the daemon was not touched)", self.cap);
+        // A log is a read of what the guest keeps, not a command: nothing is killed,
+        // the read alone ends. The daemon's log says so by name.
+        if matches!(self.kind, Kind::Logs) || self.cid == proto::DAEMON_ID {
+            let msg = if self.cid == proto::DAEMON_ID {
+                warn!(sandbox = %sb, cap = self.cap, "the daemon's log read cut at the byte cap; the read ends, the daemon is not touched");
+                format!("output cut at {} bytes; the read ended (the daemon was not touched)", self.cap)
+            } else {
+                warn!(sandbox = %sb, cap = self.cap, "a logs read cut at the byte cap; the read ends, the command is not touched");
+                format!("output cut at {} bytes; the read ended (the command was not touched)", self.cap)
+            };
             return self.last(json!({"error": {"code": "broker_stream_cap", "message": msg}}));
         }
         warn!(sandbox = %sb, cap = self.cap, "output cut at the byte cap; killing the command");

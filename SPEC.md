@@ -708,7 +708,7 @@ which may name a path of its host's, stays in the broker's log).
 | `broker_disk_full` | 507 | the workspace had no room for an upload |
 | `broker_internal` | 500 | a broker bug (or a call the runner refused as badly built) |
 | `broker_client_gone` | 499 (nobody receives it) | the client hung up while a call that only reads was still waiting, so the call was dropped (*Long calls*). It exists for the broker's log and `hostside_refusals_total`. |
-| `broker_stream_cap` | (none; a stream line) | the last line of a command or logs stream that hit `stream_byte_cap`, or of a command whose log reached the agent's cap. The command is killed. See *Byte caps on streams*. |
+| `broker_stream_cap` | (none; a stream line) | the last line of a command or logs stream that hit `stream_byte_cap`, or of a command whose log reached the agent's cap. A command's own stream kills the command; a logs read ends and leaves the command running. See *Byte caps on streams*. |
 | `broker_resume_policy` | 409 | **reserved, never sent** since step 3: a resume's network needs no readback, as the proxy's list is the policy |
 
 `broker_quota`'s **`cap`** is a closed word: `running`, `persistent`,
@@ -817,10 +817,13 @@ How the runner's and the agent's words map:
 
 - **Command output and logs (ND-JSON):** at `stream_byte_cap`, the broker
   writes one final line, `{"error":{"code":"broker_stream_cap","message":…}}`,
-  ends the stream, and **kills the command** in the guest. No `exit_code` line
-  arrives, so clients treat the marker as a failed command. A command whose
-  log reached the agent's own cap (16 MiB, the default `stream_byte_cap`) ends
-  the same way.
+  and ends the stream. On a command's own stream (`POST …/commands`, attached)
+  it also **kills the command** in the guest. A logs read (`GET
+  …/commands/{id}/logs`, or the daemon's log) ends the read and leaves the
+  command running. No `exit_code` line arrives either way, so clients treat the
+  marker as a failed read or command. A command whose log reached the agent's
+  own cap (16 MiB, the default `stream_byte_cap`) still ends the command, as
+  before.
 - **A console** is not held to `stream_byte_cap`: it is at most the
   runner's `console_keep_bytes`.
 - **File reads:** over the cap, the response body is aborted mid-transfer, so

@@ -494,6 +494,42 @@ async fn the_stream_cap_cuts_and_kills() {
 }
 
 #[tokio::test]
+async fn a_logs_read_at_the_stream_cap_ends_the_read_and_leaves_the_command() {
+    let h = start().await;
+    let name = h.create("assistant", json!({})).await;
+    // Output past the cap, then nothing until the test lets the command go: it is
+    // still running when its log is read.
+    h.fake
+        .lock()
+        .unwrap()
+        .programs
+        .insert("big".into(), Program::Held { stdout: vec![b'x'; 10_000], exit: 0 });
+    let r = h
+        .call(
+            "assistant",
+            "POST",
+            &sb(&name, "/commands"),
+            Some(json!({"command": "big", "detach": true})),
+        )
+        .await;
+    let id = r.json()["id"].as_str().unwrap().to_string();
+    let r = h
+        .call("assistant", "GET", &sb(&name, &format!("/commands/{id}/logs")), None)
+        .await;
+    let ls = lines(&r);
+    assert_eq!(ls.last().unwrap()["error"]["code"], "broker_stream_cap");
+    assert!(ls.last().unwrap()["error"]["message"].as_str().unwrap().contains("not touched"));
+    assert!(ls.iter().all(|l| l.get("exit_code").is_none()));
+    assert!(h.frames_to("cmd_kill").is_empty(), "the logs read killed the command");
+    let r = h.call("assistant", "GET", &sb(&name, &format!("/commands/{id}")), None).await;
+    assert_eq!(r.json()["status"], "running", "{:?}", r.body);
+    assert!(h
+        .metrics()
+        .await
+        .contains("hostside_stream_truncated_total{agent=\"assistant\",op=\"logs\"} 1"));
+}
+
+#[tokio::test]
 async fn detached_commands_status_logs_kill_and_notice() {
     let h = start().await;
     let name = h.create("assistant", json!({})).await;

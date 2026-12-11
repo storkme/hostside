@@ -15,6 +15,7 @@ are added.
 
 | date | change |
 |---|---|
+| 2026-12-11 | A logs read (`GET /v1/sandboxes/{name}/commands/{id}/logs`) that reaches `stream_byte_cap` now ends the read with `broker_stream_cap` and leaves the command running. Before, it killed the command. Only the attached stream of `POST /v1/sandboxes/{name}/commands` still kills at the cap. ([SPEC.md](SPEC.md)) |
 | 2026-12-11 | An extend of a sandbox that is no longer running (a stop raced it, or its guest ended before the broker noticed) now answers `broker_not_running` (409), as any call on a sandbox that isn't running. It could answer 200, with the sandbox already stopped, or `broker_internal` (500) before. |
 | 2026-12-10 | `POST /v1/sandboxes/{name}/extend` on a running sandbox from before the broker kept its start or expiry now succeeds, with a deadline counted from the guest's own; before, it answered `broker_internal` (500). |
 | 2026-12-10 | When the gateway refuses a grant that a `PUT /v1/sandboxes/{name}/grants`, or a resume of a running sandbox, sent, and gives a closed word for it, the answer is now `broker_grant_refused` (409) with the `grant` and `word`: the guest keeps running and nothing changes. Before, it was `broker_internal` (500) and the guest was stopped. Any other failure answers as before. ([SPEC.md](SPEC.md)) |

@@ -517,8 +517,8 @@ pub enum Commands {
                       stderr to yours as they come. It exits with the command's status when it \
                       ends, as `run` does: for a command still running and for one that has \
                       already ended, with or without --tail, which changes only where the output \
-                      starts. Past the output cap the broker kills the command and ends \
-                      the stream with an error, and it exits 255.\n\
+                      starts. Past the output cap the broker ends the read with an error \
+                      and leaves the command running, and it exits 255.\n\
                       \n\
                       hostside logs sw-dev-1 c-3 --tail 4K\n\
                       id=$(hostside run sw-dev-1 --detach -- make -j2); hostside logs sw-dev-1 \"$id\"",

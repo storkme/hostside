@@ -1681,11 +1681,12 @@ command does not make the sandbox look idle. The pattern is fetch under the allo
 run. One honest sentence for the other pattern, a profile open while an agent runs: whatever runs in the guest (the agent,
 a package's install script) can connect to that profile's hosts and to no other name or address, and a registry that also accepts uploads on
 the same host (npm's does) is a way out for the workspace if the guest is given a publish token: mitigated, not closed.
-"That profile's hosts" is what the proxy judges, the name asked for and the addresses it resolves to; the proxy does not
+"That profile's hosts" is what the proxy judges, the name asked for and the addresses it resolves to, and, where the runner's
+<code>tls_name_check</code> is <code>enforce</code>, the TLS server name of the first record. Without it the proxy does not
 read what goes through the tunnel, so the TLS server name and the <code>Host</code> inside are the guest's to choose. Where a listed
-name is served from an edge it shares with other sites (a CDN), the guest can therefore very likely reach those other
+name is served from an edge it shares with other sites (a CDN), the guest can therefore reach those other
 sites through it, one of its own among them, which reads back what it is sent: for such a name the allowlist is the edge,
-not the host (not tested against a real edge; docs/runner.md, <em>One connection</em>).
+not the host, unless the runner's <code>tls_name_check</code> is <code>enforce</code>: then the first TLS record of each connection must name the host the profile allows (tested on one real edge, 2026-12-11; docs/runner.md, <em>One connection</em>, step 8).
 The image has <code>curl</code>, <code>git</code>, <code>npm</code>, <code>pnpm</code> and <code>node</code>, <code>cargo</code> and <code>rustc</code>, <code>pip3</code>, <code>python3</code> and its CA certificates, so
 <code>npm view</code>, <code>cargo fetch</code> and <code>pip3 download</code> work through the proxy variables the guest's <code>hostside-agent</code> sets for each command (<code>crates/agent/src/exec.rs</code>).
 <code>scripts/dev_stack_profiles_check.py</code> is a check by hand of <code>github</code> (it makes real requests to one public repository, and with <code>--deps</code> a handful more to the registries' hosts, so

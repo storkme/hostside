@@ -15,7 +15,9 @@
 //! It drops nothing itself (the runner starts it unprivileged) but refuses
 //! to run as uid 0 (exit 1). The address rule's `own` is its own business:
 //! `--own <prefix>` arguments (the runner's config) and
-//! `interface_prefixes()`, read as it starts.
+//! `interface_prefixes()`, read as it starts. `--tls-name-check
+//! <off|log|enforce>` (the runner's config; absent is `log`) is what is done
+//! with each tunnel's first TLS record.
 //!
 //! Stderr is words and counts, one line an event (the library's `tracing`
 //! events, formatted bare), nothing of a guest's (G-9): `ready`, `granted`,
@@ -29,7 +31,7 @@ use std::os::unix::net::UnixListener;
 use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Stdin};
 
-use hostside_proxy::{Policy, Prefix, Proxy, Rules, interface_prefixes};
+use hostside_proxy::{Policy, Prefix, Proxy, Rules, TlsNameCheck, interface_prefixes};
 
 /// The most bytes of one control line.
 const LINE_MAX: usize = 256 << 10;
@@ -53,8 +55,8 @@ async fn run() -> i32 {
         tracing::error!("uid0");
         return 1;
     }
-    let own = match own_prefixes() {
-        Ok(own) => own,
+    let (own, tls_name_check) = match arguments() {
+        Ok(args) => args,
         Err(word) => {
             tracing::error!("{}", word);
             return 1;
@@ -94,7 +96,7 @@ async fn run() -> i32 {
             return 2;
         }
     };
-    let proxy = match Proxy::from_listener(listener, policy, Rules { own }) {
+    let proxy = match Proxy::from_listener(listener, policy, Rules { own, tls_name_check }) {
         Ok(proxy) => proxy,
         Err(_) => {
             tracing::error!("fd3");
@@ -259,27 +261,36 @@ impl Lines {
     }
 }
 
-/// `--own <prefix>`, as many as given; anything else on the command line
-/// is refused. The interfaces' own prefixes are added.
-fn own_prefixes() -> Result<Vec<Prefix>, &'static str> {
+/// `--own <prefix>`, as many as given, and `--tls-name-check <off|log|
+/// enforce>`, once (absent: `log`); anything else on the command line is
+/// refused. The interfaces' own prefixes are added to the `own` ones.
+fn arguments() -> Result<(Vec<Prefix>, TlsNameCheck), &'static str> {
     let mut own = Vec::new();
+    let mut tls_name_check = None;
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
-        if arg != "--own" {
-            return Err("bad_arg");
-        }
         let Some(value) = args.next() else {
             return Err("bad_arg");
         };
-        match value.to_str().and_then(|text| Prefix::parse(text).ok()) {
-            Some(prefix) => own.push(prefix),
-            None => return Err("bad_own"),
+        if arg == "--own" {
+            match value.to_str().and_then(|text| Prefix::parse(text).ok()) {
+                Some(prefix) => own.push(prefix),
+                None => return Err("bad_own"),
+            }
+        } else if arg == "--tls-name-check" {
+            match value.to_str().and_then(|text| text.parse::<TlsNameCheck>().ok()) {
+                Some(mode) if tls_name_check.is_none() => tls_name_check = Some(mode),
+                _ => return Err("bad_tls_name_check"),
+            }
+        } else {
+            return Err("bad_arg");
         }
     }
     let interfaces = interface_prefixes().map_err(|_| "interfaces")?;
-    tracing::info!(config = own.len(), interfaces = interfaces.len(), "own");
+    let tls_name_check = tls_name_check.unwrap_or(TlsNameCheck::Log);
+    tracing::info!(config = own.len(), interfaces = interfaces.len(), tls_name_check = tls_name_check.word(), "own");
     own.extend(interfaces);
-    Ok(own)
+    Ok((own, tls_name_check))
 }
 
 /// fd 3, which must be a listening Unix stream socket; the runner made it.

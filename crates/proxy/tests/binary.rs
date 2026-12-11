@@ -324,6 +324,21 @@ fn what_keeps_it_from_starting() {
     let (code, stderr) = proxy.finish(Duration::from_secs(5));
     assert_eq!(code, 1, "{stderr}");
     assert_eq!(stderr, "bad_arg\n");
+    // The name check's mode: three words, once; a word that is not one, or a second, is refused.
+    for (n, args) in [&["--tls-name-check", "Enforce"][..], &["--tls-name-check"], &["--tls-name-check", "log", "--tls-name-check", "off"]].into_iter().enumerate() {
+        let mut proxy = spawn(&dir.join(format!("m{n}.sock")), true, args);
+        proxy.send(POLICY);
+        let (code, stderr) = proxy.finish(Duration::from_secs(5));
+        assert_eq!(code, 1, "{args:?}: {stderr}");
+        assert!(stderr == "bad_tls_name_check\n" || stderr == "bad_arg\n", "{args:?}: {stderr}");
+    }
+    for (n, mode) in ["off", "log", "enforce"].into_iter().enumerate() {
+        let mut proxy = spawn(&dir.join(format!("ok{n}.sock")), true, &["--tls-name-check", mode, "--own", "10.0.0.0/8"]);
+        proxy.send(POLICY);
+        proxy.expect(serde_json::json!({"ready": true}));
+        proxy.send(r#"{"op":"shutdown"}"#);
+        assert_eq!(proxy.finish(Duration::from_secs(5)).0, 0, "{mode}");
+    }
     let _ = std::fs::remove_dir_all(dir);
 }
 

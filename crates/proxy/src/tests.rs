@@ -57,7 +57,7 @@ pub(crate) fn temp_dir(tag: &str) -> PathBuf {
 
 /// The limits a test runs with: short enough to be tried.
 fn short_limits() -> Limits {
-    Limits { handshake: Duration::from_millis(600), lookup: Duration::from_millis(300), connect: Duration::from_millis(300) }
+    Limits { handshake: Duration::from_millis(600), lookup: Duration::from_millis(300), connect: Duration::from_millis(300), tls_first: Duration::from_millis(400) }
 }
 
 const NAMES: [&str; 9] = ["echo.com", "err.com", "none.com", "slow.com", "private.com", "loop.com", "closed.com", "far.com", "hold.com"];
@@ -114,6 +114,8 @@ struct Server {
     read_errors: Arc<Mutex<Vec<io::ErrorKind>>>,
     /// The bytes its floods wrote, so far.
     written: Arc<AtomicU64>,
+    /// The bytes an echo connection read, so far.
+    received: Arc<AtomicU64>,
     task: JoinHandle<()>,
 }
 
@@ -124,18 +126,19 @@ impl Server {
         let connections = Arc::new(AtomicU64::new(0));
         let read_errors = Arc::new(Mutex::new(Vec::new()));
         let written = Arc::new(AtomicU64::new(0));
-        let (c, e, w) = (connections.clone(), read_errors.clone(), written.clone());
+        let received = Arc::new(AtomicU64::new(0));
+        let (c, e, w, r) = (connections.clone(), read_errors.clone(), written.clone(), received.clone());
         let task = tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else { continue };
                 c.fetch_add(1, Ordering::SeqCst);
-                let (e, w) = (e.clone(), w.clone());
+                let (e, w, r) = (e.clone(), w.clone(), r.clone());
                 tokio::spawn(async move {
-                    let _ = serve_connection(stream, behaviour, e, w).await;
+                    let _ = serve_connection(stream, behaviour, e, w, r).await;
                 });
             }
         });
-        Server { port, connections, read_errors, written, task }
+        Server { port, connections, read_errors, written, received, task }
     }
 
     fn seen_reset(&self) -> bool {
@@ -147,15 +150,23 @@ impl Server {
     }
 }
 
-async fn serve_connection(mut stream: TcpStream, behaviour: Behaviour, read_errors: Arc<Mutex<Vec<io::ErrorKind>>>, written: Arc<AtomicU64>) -> io::Result<()> {
+async fn serve_connection(mut stream: TcpStream, behaviour: Behaviour, read_errors: Arc<Mutex<Vec<io::ErrorKind>>>, written: Arc<AtomicU64>, received: Arc<AtomicU64>) -> io::Result<()> {
     match behaviour {
         Behaviour::Echo => {
             let (mut r, mut w) = stream.into_split();
-            match tokio::io::copy(&mut r, &mut w).await {
-                Ok(_) => Ok(()),
-                Err(e) => {
-                    read_errors.lock().unwrap().push(e.kind());
-                    Err(e)
+            let mut buf = vec![0u8; 64 << 10];
+            loop {
+                let n = match r.read(&mut buf).await {
+                    Ok(0) => break Ok(()),
+                    Ok(n) => n,
+                    Err(e) => {
+                        read_errors.lock().unwrap().push(e.kind());
+                        break Err(e);
+                    }
+                };
+                received.fetch_add(n as u64, Ordering::SeqCst);
+                if let Err(e) = w.write_all(&buf[..n]).await {
+                    break Err(e);
                 }
             }
         }
@@ -251,14 +262,18 @@ struct Harness {
 }
 
 impl Harness {
-    async fn start(behaviour: Behaviour, mut policy: Policy, resolve: Resolve, extra: &'static [&'static str]) -> Harness {
+    async fn start(behaviour: Behaviour, policy: Policy, resolve: Resolve, extra: &'static [&'static str]) -> Harness {
+        Harness::start_with(behaviour, policy, resolve, extra, Rules::default()).await
+    }
+
+    async fn start_with(behaviour: Behaviour, mut policy: Policy, resolve: Resolve, extra: &'static [&'static str], rules: Rules) -> Harness {
         let path = temp_dir("proxy").join("v.sock_1080");
         let server = Server::start(behaviour).await;
         // The server's port is on the policy's.
         policy.ports.push(server.port);
         let asked = Asked::default();
         let hooks = Hooks { resolve, judge: Arc::new(judge_allowing(extra)), limits: short_limits() };
-        let proxy = Proxy::bind_for_test(&path, policy, Rules::default(), hooks).await.unwrap();
+        let proxy = Proxy::bind_for_test(&path, policy, rules, hooks).await.unwrap();
         Harness { proxy, path, server, asked }
     }
 
@@ -1098,7 +1113,7 @@ async fn names_are_counted_by_what_became_of_them() {
     assert_eq!(recv_frame(&mut tunnel).await, Some((0x02, vec![])), "the rst");
     until(|| refused(&h.proxy.counters(), "policy_changed") == 1).await;
     let names = h.proxy.counters().names;
-    let n = |granted: u64, refused: &[(&'static str, u64)]| NameCounters { granted, refused: refused.iter().copied().collect() };
+    let n = |granted: u64, refused: &[(&'static str, u64)]| NameCounters { granted, refused: refused.iter().copied().collect(), warned: Default::default() };
     assert_eq!(names["echo.com"], n(2, &[("port", 1), ("policy_changed", 1)]), "normalised: one name");
     assert_eq!(names["other.com"], n(0, &[("not_allowed", 2)]));
     assert_eq!(names["private.com"], n(0, &[("address_rule", 1)]));
@@ -1131,7 +1146,7 @@ async fn the_names_are_bounded_and_a_granted_name_is_kept_before_a_refused_one()
     assert_eq!(names.len(), NAMES_MAX + 1, "the names and (others)");
     assert_eq!(names[&format!("n{}.example.net", NAMES_MAX - 1)].refused.get("not_allowed"), Some(&2));
     assert!(!names.contains_key(&format!("n{NAMES_MAX}.example.net")));
-    assert_eq!(names[OTHERS], NameCounters { granted: 0, refused: [("not_allowed", extra as u64)].into_iter().collect() });
+    assert_eq!(names[OTHERS], NameCounters { granted: 0, refused: [("not_allowed", extra as u64)].into_iter().collect(), warned: Default::default() });
 
     // Every place is a refused name's. Two names are granted, one of them twice:
     // each has a place, and what the names that gave way were refused is (others)'s.
@@ -1155,5 +1170,401 @@ async fn the_names_are_bounded_and_a_granted_name_is_kept_before_a_refused_one()
     assert_eq!(ask(&mut s, "late.example.net", 443).await, 0x02);
     let names = h.proxy.counters().names;
     assert!(!names.contains_key("late.example.net") && names.contains_key("echo.com") && names.contains_key("loop.com"));
+    h.shutdown().await;
+}
+
+// ------------------------------------------------- the TLS name check (HS-71)
+
+use crate::TlsNameCheck;
+use crate::tls::hello;
+
+/// An echo server behind a proxy whose first records are checked as `mode`
+/// says, the policy as `policy`.
+async fn checked(mode: TlsNameCheck, policy: Policy) -> Harness {
+    let (resolve, asked) = resolver();
+    let mut h = Harness::start_with(Behaviour::Echo, policy, resolve, &[], Rules { tls_name_check: mode, ..Rules::default() }).await;
+    h.asked = asked;
+    h
+}
+
+fn names_policy() -> Policy {
+    policy(vec![])
+}
+
+/// What the guest reads back, up to `n` bytes, as the data frames' payloads.
+async fn read_back(s: &mut UnixStream, n: usize) -> Vec<u8> {
+    let mut back = Vec::new();
+    while back.len() < n {
+        let (ty, payload) = tokio::time::timeout(Duration::from_secs(5), recv_frame(s)).await.expect("in time").expect("a frame");
+        assert_eq!(ty, 0x00);
+        back.extend_from_slice(&payload);
+    }
+    back
+}
+
+/// The tunnel was refused by the name check: an `rst`, then the close; the
+/// outside never saw a byte; the word is counted as a refusal, for the
+/// name, and not as a warning.
+async fn assert_refused(h: &Harness, s: &mut UnixStream, name: &str, word: &str) {
+    assert_eq!(recv_frame(s).await, Some((0x02, vec![])), "an rst to the guest, for {word}");
+    assert!(closed(s).await);
+    until(|| refused(&h.proxy.counters(), word) == 1).await;
+    let counters = h.proxy.counters();
+    assert_eq!(counters.granted, 1, "a connection can be a grant and a refusal");
+    assert_eq!(counters.refused.len(), 1, "{:?}", counters.refused);
+    assert_eq!(counters.names[name].refused.get(word), Some(&1));
+    assert!(counters.warned.is_empty() && counters.names[name].warned.is_empty());
+    assert_eq!(h.server.received.load(Ordering::SeqCst), 0, "the outside got no byte");
+}
+
+#[tokio::test]
+async fn enforce_passes_the_granted_name_and_what_follows_it() {
+    let h = checked(TlsNameCheck::Enforce, names_policy()).await;
+    let hello = hello::for_host("Echo.com");
+    let mut s = granted(&h, "echo.com").await;
+    send_frame(&mut s, 0x00, &hello).await;
+    assert_eq!(read_back(&mut s, hello.len()).await, hello, "the record reached the outside unchanged");
+    // Later bytes are not looked at.
+    send_frame(&mut s, 0x00, b"not tls at all").await;
+    assert_eq!(read_back(&mut s, 14).await, b"not tls at all");
+    // A hello and what follows it in one frame: all of it passes.
+    let mut s2 = granted(&h, "echo.com").await;
+    let mut both = hello.clone();
+    both.extend_from_slice(b"more");
+    send_frame(&mut s2, 0x00, &both).await;
+    assert_eq!(read_back(&mut s2, both.len()).await, both);
+    let counters = h.proxy.counters();
+    assert!(counters.refused.is_empty() && counters.warned.is_empty(), "{counters:?}");
+    assert_eq!(counters.egress_bytes, (hello.len() + 14 + both.len()) as u64);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn enforce_holds_a_hello_split_over_frames_until_it_is_whole() {
+    let h = checked(TlsNameCheck::Enforce, names_policy()).await;
+    let hello = hello::for_host("echo.com");
+    let mut s = granted(&h, "echo.com").await;
+    let (a, rest) = hello.split_at(3);
+    let (b, c) = rest.split_at(20);
+    send_frame(&mut s, 0x00, a).await;
+    send_frame(&mut s, 0x00, b"").await;
+    send_frame(&mut s, 0x00, b).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(h.server.received.load(Ordering::SeqCst), 0, "held: the record is not whole");
+    send_frame(&mut s, 0x00, c).await;
+    assert_eq!(read_back(&mut s, hello.len()).await, hello);
+    assert_eq!(h.server.received.load(Ordering::SeqCst), hello.len() as u64);
+    assert!(h.proxy.counters().refused.is_empty());
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn enforce_refuses_what_the_check_refuses_with_nothing_written_outside() {
+    let ech = hello::record(&[hello::sni_extension("echo.com"), hello::extension(0xfe0d, &[0, 1, 2])]);
+    let mut overlong = hello::for_host("echo.com");
+    overlong[8] = 0xff;
+    let cases: Vec<(&str, Vec<u8>, &str)> = vec![
+        ("another name", hello::for_host("other.com"), "tls_name"),
+        ("a name the policy allows, but not this one", hello::for_host("loop.com"), "tls_name"),
+        ("no name", hello::record(&[]), "tls_no_name"),
+        ("ECH, with the outer name right", ech, "tls_ech"),
+        ("another protocol", b"GET / HTTP/1.1\r\nHost: echo.com\r\n\r\n".to_vec(), "not_tls"),
+        ("a hello longer than its record", overlong, "not_tls"),
+        ("a record that cannot be one", vec![0x16, 3, 1, 0xff, 0xff, 0], "not_tls"),
+    ];
+    for (what, bytes, word) in cases {
+        let h = checked(TlsNameCheck::Enforce, names_policy()).await;
+        let mut s = granted(&h, "echo.com").await;
+        send_frame(&mut s, 0x00, &bytes).await;
+        assert_refused(&h, &mut s, "echo.com", word).await;
+        eprintln!("ok: {what}");
+        h.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn enforce_wants_the_name_equal_under_a_wildcard_too() {
+    let policy = Policy { names: vec!["*.example.org".into()], ports: vec![], any_name: false };
+    let h = checked(TlsNameCheck::Enforce, policy.clone()).await;
+    let mut s = granted(&h, "a.example.org").await;
+    send_frame(&mut s, 0x00, &hello::for_host("b.example.org")).await;
+    assert_refused(&h, &mut s, "a.example.org", "tls_name").await;
+    h.shutdown().await;
+    let h = checked(TlsNameCheck::Enforce, policy).await;
+    let mut s = granted(&h, "a.example.org").await;
+    let hello = hello::for_host("a.example.org");
+    send_frame(&mut s, 0x00, &hello).await;
+    assert_eq!(read_back(&mut s, hello.len()).await, hello);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn enforce_refuses_a_record_that_is_not_whole_in_time_or_before_a_fin() {
+    let h = checked(TlsNameCheck::Enforce, names_policy()).await;
+    let mut s = granted(&h, "echo.com").await;
+    send_frame(&mut s, 0x00, &hello::for_host("echo.com")[..10]).await;
+    assert_refused(&h, &mut s, "echo.com", "not_tls").await;
+    h.shutdown().await;
+    // Nothing at all within the limit.
+    let h = checked(TlsNameCheck::Enforce, names_policy()).await;
+    let mut s = granted(&h, "echo.com").await;
+    assert_refused(&h, &mut s, "echo.com", "not_tls").await;
+    h.shutdown().await;
+    // A fin inside the record.
+    let h = checked(TlsNameCheck::Enforce, names_policy()).await;
+    let mut s = granted(&h, "echo.com").await;
+    send_frame(&mut s, 0x00, &hello::for_host("echo.com")[..10]).await;
+    send_frame(&mut s, 0x01, b"").await;
+    assert_refused(&h, &mut s, "echo.com", "not_tls").await;
+    h.shutdown().await;
+    // A fin before any byte is a close, not a refusal.
+    let h = checked(TlsNameCheck::Enforce, names_policy()).await;
+    let mut s = granted(&h, "echo.com").await;
+    send_frame(&mut s, 0x01, b"").await;
+    assert_eq!(recv_frame(&mut s).await, Some((0x01, vec![])));
+    assert!(closed(&mut s).await);
+    assert!(h.proxy.counters().refused.is_empty());
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn enforce_leaves_an_any_name_policy_unchecked() {
+    let policy = Policy { names: vec![], ports: vec![], any_name: true };
+    let h = checked(TlsNameCheck::Enforce, policy).await;
+    let mut s = granted(&h, "anything.example.net").await;
+    send_frame(&mut s, 0x00, b"plain bytes").await;
+    assert_eq!(read_back(&mut s, 11).await, b"plain bytes");
+    let counters = h.proxy.counters();
+    assert!(counters.refused.is_empty() && counters.warned.is_empty());
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn log_passes_every_byte_at_once_and_counts_what_enforce_would_refuse() {
+    let h = checked(TlsNameCheck::Log, names_policy()).await;
+    // A hello for another name: through, unchanged, and counted.
+    let hello = hello::for_host("other.com");
+    let mut s = granted(&h, "echo.com").await;
+    send_frame(&mut s, 0x00, &hello[..7]).await;
+    // Not held: the first bytes are echoed before the record is whole.
+    assert_eq!(read_back(&mut s, 7).await, hello[..7].to_vec());
+    send_frame(&mut s, 0x00, &hello[7..]).await;
+    assert_eq!(read_back(&mut s, hello.len() - 7).await, hello[7..].to_vec());
+    until(|| h.proxy.counters().warned.get("tls_name") == Some(&1)).await;
+    // Only the first record is looked at.
+    send_frame(&mut s, 0x00, &hello::record(&[])).await;
+    read_back(&mut s, hello::record(&[]).len()).await;
+    // Another protocol, a hello that is right (nothing counted), and a record cut short by the close.
+    let mut plain = granted(&h, "echo.com").await;
+    send_frame(&mut plain, 0x00, b"hello there").await;
+    assert_eq!(read_back(&mut plain, 11).await, b"hello there");
+    let mut right = granted(&h, "echo.com").await;
+    let good = hello::for_host("echo.com");
+    send_frame(&mut right, 0x00, &good).await;
+    assert_eq!(read_back(&mut right, good.len()).await, good);
+    let mut cut = granted(&h, "echo.com").await;
+    send_frame(&mut cut, 0x00, &good[..9]).await;
+    assert_eq!(read_back(&mut cut, 9).await, good[..9].to_vec());
+    send_frame(&mut cut, 0x01, b"").await;
+    until(|| h.proxy.counters().warned.get("not_tls") == Some(&2)).await;
+    let counters = h.proxy.counters();
+    assert!(counters.refused.is_empty(), "log refuses nothing: {:?}", counters.refused);
+    assert_eq!(counters.warned, [("not_tls", 2), ("tls_name", 1)].into_iter().collect());
+    assert_eq!(counters.names["echo.com"].warned, counters.warned, "by name too");
+    assert_eq!(counters.granted, 4);
+    // Each is a closed word of the same list.
+    for word in counters.warned.keys() {
+        assert!(crate::REFUSAL_WORDS.contains(word));
+    }
+    // The answer carries `warned` only when there is one.
+    let json = serde_json::to_value(&counters).unwrap();
+    assert_eq!(json["warned"]["tls_name"], 1);
+    assert_eq!(json["names"]["echo.com"]["warned"]["not_tls"], 2);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn off_checks_and_counts_nothing_and_a_clean_answer_has_no_warned() {
+    let h = checked(TlsNameCheck::Off, names_policy()).await;
+    let mut s = granted(&h, "echo.com").await;
+    send_frame(&mut s, 0x00, &hello::for_host("other.com")).await;
+    read_back(&mut s, hello::for_host("other.com").len()).await;
+    send_frame(&mut s, 0x00, b"junk").await;
+    read_back(&mut s, 4).await;
+    let counters = h.proxy.counters();
+    assert!(counters.refused.is_empty() && counters.warned.is_empty());
+    let json = serde_json::to_string(&counters).unwrap();
+    assert!(!json.contains("warned"), "{json}");
+    h.shutdown().await;
+}
+
+/// The mode of the library's own default is `off`: what the test harness's
+/// `Rules::default()` has meant all along.
+#[test]
+fn the_library_default_is_off() {
+    assert_eq!(Rules::default().tls_name_check, TlsNameCheck::Off);
+}
+
+// ----------------------------------- real ClientHellos, and the first record's bounds
+
+/// Whole first records of real clients, captured with a local listener that read the first TLS
+/// record each client sent when it was asked to connect with the server name
+/// `registry.npmjs.org`: `curl` (517 bytes), `openssl s_client` (320), Python's `ssl` (517) and
+/// Node 24 (1595, with an X25519MLKEM768 key share). `openssl-nosni` is `openssl s_client` with
+/// no server name (293). They hold random bytes and no secret.
+const REAL: [(&str, &[u8]); 4] = [
+    ("curl", include_bytes!("../testdata/hellos/curl.bin")),
+    ("openssl", include_bytes!("../testdata/hellos/openssl.bin")),
+    ("python", include_bytes!("../testdata/hellos/python.bin")),
+    ("node", include_bytes!("../testdata/hellos/node.bin")),
+];
+const REAL_NO_SNI: &[u8] = include_bytes!("../testdata/hellos/openssl-nosni.bin");
+const REAL_NAME: &str = "registry.npmjs.org";
+
+fn real_policy() -> Policy {
+    Policy { names: vec![REAL_NAME.into(), "other.example.org".into()], ports: vec![], any_name: false }
+}
+
+#[tokio::test]
+async fn real_client_hellos_pass_enforce_for_their_name() {
+    for (client, hello) in REAL {
+        let h = checked(TlsNameCheck::Enforce, real_policy()).await;
+        let mut s = granted(&h, REAL_NAME).await;
+        send_frame(&mut s, 0x00, hello).await;
+        assert_eq!(read_back(&mut s, hello.len()).await, hello, "{client}");
+        assert!(h.proxy.counters().refused.is_empty(), "{client}");
+        h.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn real_client_hellos_are_refused_for_another_name_or_none() {
+    for (client, hello) in REAL {
+        let h = checked(TlsNameCheck::Enforce, real_policy()).await;
+        let mut s = granted(&h, "other.example.org").await;
+        send_frame(&mut s, 0x00, hello).await;
+        eprintln!("{client}");
+        assert_refused(&h, &mut s, "other.example.org", "tls_name").await;
+        h.shutdown().await;
+    }
+    let h = checked(TlsNameCheck::Enforce, real_policy()).await;
+    let mut s = granted(&h, REAL_NAME).await;
+    send_frame(&mut s, 0x00, REAL_NO_SNI).await;
+    assert_refused(&h, &mut s, REAL_NAME, "tls_no_name").await;
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_real_hello_split_anywhere_across_frames_still_passes() {
+    let node = REAL[3].1;
+    for cuts in [vec![1], vec![4], vec![5], vec![6], vec![100], vec![800], vec![node.len() - 1], vec![3, 9, 700, 1500]] {
+        let h = checked(TlsNameCheck::Enforce, real_policy()).await;
+        let mut s = granted(&h, REAL_NAME).await;
+        let mut at = 0;
+        for cut in cuts.iter().copied().chain([node.len()]) {
+            send_frame(&mut s, 0x00, &node[at..cut]).await;
+            at = cut;
+            if at < node.len() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                assert_eq!(h.server.received.load(Ordering::SeqCst), 0, "{cuts:?}: held until whole");
+            }
+        }
+        assert_eq!(read_back(&mut s, node.len()).await, node, "{cuts:?}");
+        h.shutdown().await;
+    }
+}
+
+/// A valid ClientHello record of the largest size a record can be, 5 + 2^14 bytes.
+fn largest_hello(host: &str) -> Vec<u8> {
+    let probe = hello::record(&[hello::sni_extension(host), hello::extension(21, &[])]);
+    let pad = 5 + (1 << 14) - probe.len();
+    let record = hello::record(&[hello::sni_extension(host), hello::extension(21, &vec![0u8; pad])]);
+    assert_eq!(record.len(), 5 + (1 << 14));
+    record
+}
+
+/// What follows the first record in the frame that completes it is not held with it, and goes
+/// after it, intact and in order, once the record passes. (That at most the record's own
+/// 5 + 2^14 bytes are ever held is `tls::wanted`'s, tried in its own test.)
+#[tokio::test]
+async fn bytes_after_the_first_record_in_its_frame_follow_it_intact() {
+    let h = checked(TlsNameCheck::Enforce, names_policy()).await;
+    let mut frame = largest_hello("echo.com");
+    let tail: Vec<u8> = (0..(64 << 10) - frame.len()).map(|i| (i % 253) as u8).collect();
+    frame.extend_from_slice(&tail);
+    assert_eq!(frame.len(), 64 << 10);
+    let mut s = granted(&h, "echo.com").await;
+    send_frame(&mut s, 0x00, &frame).await;
+    assert_eq!(read_back(&mut s, frame.len()).await, frame);
+    assert_eq!(h.server.received.load(Ordering::SeqCst), frame.len() as u64);
+    assert!(h.proxy.counters().refused.is_empty());
+    h.shutdown().await;
+    // A failing record with a full frame behind it: refused, and none of the frame written.
+    let h = checked(TlsNameCheck::Enforce, names_policy()).await;
+    let mut frame = largest_hello("other.com");
+    frame.resize(64 << 10, 7);
+    let mut s = granted(&h, "echo.com").await;
+    send_frame(&mut s, 0x00, &frame).await;
+    assert_refused(&h, &mut s, "echo.com", "tls_name").await;
+    h.shutdown().await;
+}
+
+/// The guest's connection ending inside a frame, or between frames, with part of the first
+/// record held, is `not_tls`, counted; a close with nothing held is a close.
+#[tokio::test]
+async fn enforce_counts_a_guest_that_vanishes_with_a_part_of_the_record_held() {
+    let hello = hello::for_host("echo.com");
+    let (a, b) = (hello.len() / 2, hello.len());
+    // Between frames.
+    let h = checked(TlsNameCheck::Enforce, names_policy()).await;
+    let mut s = granted(&h, "echo.com").await;
+    send_frame(&mut s, 0x00, &hello[..a]).await;
+    drop(s);
+    until(|| refused(&h.proxy.counters(), "not_tls") == 1).await;
+    assert_eq!(h.server.received.load(Ordering::SeqCst), 0);
+    assert_eq!(h.proxy.counters().names["echo.com"].refused.get("not_tls"), Some(&1));
+    h.shutdown().await;
+    // Inside a frame: its header and part of its payload.
+    let h = checked(TlsNameCheck::Enforce, names_policy()).await;
+    let mut s = granted(&h, "echo.com").await;
+    send_frame(&mut s, 0x00, &hello[..a]).await;
+    let mut cut = ((b - a) as u32 + 1).to_be_bytes().to_vec();
+    cut.push(0x00);
+    cut.extend_from_slice(&hello[a..a + 3]);
+    s.write_all(&cut).await.unwrap();
+    drop(s);
+    until(|| refused(&h.proxy.counters(), "not_tls") == 1).await;
+    assert_eq!(h.server.received.load(Ordering::SeqCst), 0);
+    h.shutdown().await;
+    // A first frame whose header promises 100 bytes, of which 10 come: not_tls, none outside.
+    let h = checked(TlsNameCheck::Enforce, names_policy()).await;
+    let mut s = granted(&h, "echo.com").await;
+    let mut cut = 101u32.to_be_bytes().to_vec();
+    cut.push(0x00);
+    cut.extend_from_slice(&hello[..10]);
+    s.write_all(&cut).await.unwrap();
+    drop(s);
+    until(|| refused(&h.proxy.counters(), "not_tls") == 1).await;
+    assert_eq!(h.server.received.load(Ordering::SeqCst), 0);
+    h.shutdown().await;
+    // Under log the same is counted as a warning, and nothing was written.
+    let h = checked(TlsNameCheck::Log, names_policy()).await;
+    let mut s = granted(&h, "echo.com").await;
+    s.write_all(&cut).await.unwrap();
+    drop(s);
+    until(|| h.proxy.counters().warned.get("not_tls") == Some(&1)).await;
+    assert_eq!(h.server.received.load(Ordering::SeqCst), 0);
+    assert!(h.proxy.counters().refused.is_empty());
+    h.shutdown().await;
+    // Inside the first frame's header, with nothing held: a close.
+    let h = checked(TlsNameCheck::Enforce, names_policy()).await;
+    let mut s = granted(&h, "echo.com").await;
+    s.write_all(&[0, 0]).await.unwrap();
+    drop(s);
+    // And at a boundary with nothing held.
+    let s = granted(&h, "echo.com").await;
+    drop(s);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(h.proxy.counters().refused.is_empty(), "{:?}", h.proxy.counters().refused);
     h.shutdown().await;
 }

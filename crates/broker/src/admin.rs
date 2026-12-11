@@ -361,6 +361,10 @@ fn what(r: &AuditRow) -> String {
                             if !refused.is_empty() {
                                 s += &format!(" (refused: {})", refused.join(", "));
                             }
+                            let warned: Vec<String> = c["warned"].as_object().map(|w| w.iter().map(|(k, n)| format!("{} {}", clean(k), text(n))).collect()).unwrap_or_default();
+                            if !warned.is_empty() {
+                                s += &format!(" (warned: {})", warned.join(", "));
+                            }
                             s
                         })
                         .collect()

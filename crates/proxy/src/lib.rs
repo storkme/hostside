@@ -24,6 +24,7 @@ mod name;
 mod proxy;
 mod refusal;
 mod socks;
+mod tls;
 mod tunnel;
 #[cfg(test)]
 mod tests;
@@ -33,3 +34,4 @@ mod tests;
 pub use hostside_addr::{AddressReason, Prefix, interface_prefixes, judge, judge_lookup};
 pub use proxy::{CAP, Counters, NAMES_MAX, NameCounters, OTHERS, Policy, Proxy, Rules};
 pub use refusal::{REFUSAL_WORDS, Refusal};
+pub use tls::TlsNameCheck;

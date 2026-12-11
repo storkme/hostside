@@ -41,17 +41,28 @@ pub fn network(v: &Value) -> String {
     });
     let rows_of = |head: &str, m: Option<&serde_json::Map<String, Value>>| -> Option<String> {
         let m = m.filter(|m| !m.is_empty())?;
-        let mut rows = vec![vec![head.to_string(), "GRANTED".into(), "REFUSED".into()]];
-        for (name, c) in m {
-            let refused: Vec<String> = c
-                .get("refused")
+        let words = |c: &Value, key: &str| -> String {
+            let words: Vec<String> = c
+                .get(key)
                 .and_then(Value::as_object)
                 .into_iter()
                 .flatten()
                 .map(|(word, n)| format!("{word} {}", n.as_u64().unwrap_or(0)))
                 .collect();
-            let refused = if refused.is_empty() { "-".to_string() } else { refused.join(", ") };
-            rows.push(vec![name.clone(), u(c, "granted").unwrap_or(0).to_string(), refused]);
+            if words.is_empty() { "-".to_string() } else { words.join(", ") }
+        };
+        // What the name check's `log` mode would have refused: a column only when something has one.
+        let warned = m.values().any(|c| c.get("warned").and_then(Value::as_object).is_some_and(|w| !w.is_empty()));
+        let mut rows = vec![vec![head.to_string(), "GRANTED".into(), "REFUSED".into()]];
+        if warned {
+            rows[0].push("WARNED".into());
+        }
+        for (name, c) in m {
+            let mut row = vec![name.clone(), u(c, "granted").unwrap_or(0).to_string(), words(c, "refused")];
+            if warned {
+                row.push(words(c, "warned"));
+            }
+            rows.push(row);
         }
         Some(table(&rows))
     };
@@ -362,6 +373,17 @@ mod tests {
              github.pr   2        too_large 1\n"
         );
         assert_eq!(network(&serde_json::json!({"live": false, "names": {}, "caps": {}})), "the last session\n\nno names asked for\n");
+        // A name with warnings (the name check under `log`) adds a column.
+        let v = serde_json::json!({"live": false, "names": {
+            "registry.npmjs.org": {"granted": 4, "refused": {}, "warned": {"tls_name": 2}},
+            "github.com": {"granted": 1, "refused": {}}}, "caps": {}});
+        assert_eq!(
+            network(&v),
+            "the last session\n\n\
+             NAME                GRANTED  REFUSED  WARNED\n\
+             github.com          1        -        -\n\
+             registry.npmjs.org  4        -        tls_name 2\n"
+        );
     }
 
     #[test]

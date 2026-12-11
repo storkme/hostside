@@ -1855,7 +1855,7 @@ mod tests {
             let live = guest.live.lock().unwrap().take().unwrap();
             assert_eq!(live.session, session);
             *guest.ending.lock().unwrap() = Some((live, Some(REASON_HALT)));
-            let names = [("example.com".to_string(), crate::meta::NameCounts { granted: 1, refused: Default::default() })].into_iter().collect();
+            let names = [("example.com".to_string(), crate::meta::NameCounts { granted: 1, refused: Default::default(), warned: Default::default() })].into_iter().collect();
             let this_session = matches!(of, Of::This);
             let marker = match of {
                 Of::This => Some(session),

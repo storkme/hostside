@@ -730,6 +730,7 @@ async fn the_proxy_process_speaks_the_control_protocol() {
     let spec = ProxySpec {
         path: PathBuf::from(env!("CARGO_BIN_EXE_hostside-fake-proxy")),
         own: vec!["10.0.0.0/8".into()],
+        tls_name_check: Default::default(),
         uid: unsafe { libc::getuid() },
         gid: unsafe { libc::getgid() },
         listener: listener.as_raw_fd(),
@@ -741,7 +742,7 @@ async fn the_proxy_process_speaks_the_control_protocol() {
     let c = p.counters().await.expect("counters");
     assert_eq!((c.tunnels_open, c.granted, c.egress_bytes, c.ingress_bytes), (0, 0, 0, 0));
     // The names, as the fake counts its policies: one grant for the start's, and its drop.
-    let example = hostside_runner::meta::NameCounts { granted: 1, refused: [("policy_changed".to_string(), 1)].into_iter().collect() };
+    let example = hostside_runner::meta::NameCounts { granted: 1, refused: [("policy_changed".to_string(), 1)].into_iter().collect(), warned: Default::default() };
     assert_eq!(c.names, [("example.com".to_string(), example.clone())].into_iter().collect());
     assert_eq!(std::fs::read_to_string(&cgroup).unwrap_or_default(), "0\n", "the proxy joined its cgroup before exec");
     // Two questions at once: the counters asked, their answer not yet waited for, then a policy
@@ -752,7 +753,7 @@ async fn the_proxy_process_speaks_the_control_protocol() {
     assert_eq!(asked.counters().await.expect("the counters went to their own question").names.len(), 1);
     let last = p.shutdown().await.expect("the shutdown's counters");
     assert_eq!((last.tunnels_open, last.granted, last.egress_bytes, last.ingress_bytes), (0, 0, 0, 0));
-    let github = hostside_runner::meta::NameCounts { granted: 1, refused: Default::default() };
+    let github = hostside_runner::meta::NameCounts { granted: 1, refused: Default::default(), warned: Default::default() };
     assert_eq!(last.names, [("example.com".to_string(), example), ("github.com".to_string(), github)].into_iter().collect(), "the last counters carry the names");
     // A line that does not parse ends the proxy: exit 2.
     let listener2 = std::os::unix::net::UnixListener::bind(dir.path().join("v2.sock_1080")).unwrap();
@@ -790,6 +791,7 @@ async fn a_late_answer_of_the_proxy_s_goes_to_no_later_question() {
     let spec = ProxySpec {
         path: slow,
         own: vec![],
+        tls_name_check: Default::default(),
         uid: unsafe { libc::getuid() },
         gid: unsafe { libc::getgid() },
         listener: listener.as_raw_fd(),
@@ -822,6 +824,7 @@ async fn a_proxy_killed_for_its_lines_answers_the_question_waiting_gone_at_once(
     let spec = ProxySpec {
         path: babble,
         own: vec![],
+        tls_name_check: Default::default(),
         uid: unsafe { libc::getuid() },
         gid: unsafe { libc::getgid() },
         listener: listener.as_raw_fd(),
@@ -848,6 +851,7 @@ fn fake_proxy_as(dir: &Path, r#as: &str) -> (ProxySpec, std::os::unix::net::Unix
     let spec = ProxySpec {
         path,
         own: vec![],
+        tls_name_check: Default::default(),
         uid: unsafe { libc::getuid() },
         gid: unsafe { libc::getgid() },
         listener: listener.as_raw_fd(),
@@ -1005,6 +1009,7 @@ async fn a_proxy_that_floods_the_runner_is_killed_and_its_guest_with_it() {
     let spec = ProxySpec {
         path: flood,
         own: vec![],
+        tls_name_check: Default::default(),
         uid: unsafe { libc::getuid() },
         gid: unsafe { libc::getgid() },
         listener: listener.as_raw_fd(),
@@ -1044,6 +1049,7 @@ async fn a_proxy_whose_start_fails_is_killed_and_reaped_before_the_error() {
     let spec = ProxySpec {
         path: deaf.clone(),
         own: vec![],
+        tls_name_check: Default::default(),
         uid: unsafe { libc::getuid() },
         gid: unsafe { libc::getgid() },
         listener: listener.as_raw_fd(),
@@ -1389,8 +1395,8 @@ async fn the_proxy_s_names_are_in_the_session_s_usage() {
     let (dir, rt, fake, server, sock) = setup("names", Limits::default(), None);
     let names = |n: u64| -> std::collections::BTreeMap<String, hostside_runner::meta::NameCounts> {
         [
-            ("github.com".to_string(), hostside_runner::meta::NameCounts { granted: n, refused: Default::default() }),
-            ("evil.example.com".to_string(), hostside_runner::meta::NameCounts { granted: 0, refused: [("not_allowed".to_string(), 2)].into_iter().collect() }),
+            ("github.com".to_string(), hostside_runner::meta::NameCounts { granted: n, refused: Default::default(), warned: Default::default() }),
+            ("evil.example.com".to_string(), hostside_runner::meta::NameCounts { granted: 0, refused: [("not_allowed".to_string(), 2)].into_iter().collect(), warned: Default::default() }),
         ]
         .into_iter()
         .collect()
@@ -1452,8 +1458,8 @@ async fn a_guest_s_network_counts_are_live_then_its_last_session_s() {
     let (_dir, rt, fake, server, sock) = setup("network", Limits::default(), None);
     let names = |n: u64| -> std::collections::BTreeMap<String, hostside_runner::meta::NameCounts> {
         [
-            ("registry.npmjs.org".to_string(), hostside_runner::meta::NameCounts { granted: n, refused: Default::default() }),
-            ("(others)".to_string(), hostside_runner::meta::NameCounts { granted: 0, refused: [("not_allowed".to_string(), 12)].into_iter().collect() }),
+            ("registry.npmjs.org".to_string(), hostside_runner::meta::NameCounts { granted: n, refused: Default::default(), warned: Default::default() }),
+            ("(others)".to_string(), hostside_runner::meta::NameCounts { granted: 0, refused: [("not_allowed".to_string(), 12)].into_iter().collect(), warned: Default::default() }),
         ]
         .into_iter()
         .collect()
@@ -1483,7 +1489,7 @@ async fn a_network_read_during_an_end_waits_for_the_end() {
     let (_dir, _rt, fake, server, sock) = setup("network-end", Limits::default(), None);
     assert_eq!(create(&sock, "v-1", now_ms() + 60_000).0, 201);
     *fake.state.names.lock().unwrap() =
-        [("registry.npmjs.org".to_string(), hostside_runner::meta::NameCounts { granted: 3, refused: Default::default() })].into_iter().collect();
+        [("registry.npmjs.org".to_string(), hostside_runner::meta::NameCounts { granted: 3, refused: Default::default(), warned: Default::default() })].into_iter().collect();
     fake.set(|b| b.halt_takes = Duration::from_millis(1500));
     let stop = {
         let sock = sock.clone();

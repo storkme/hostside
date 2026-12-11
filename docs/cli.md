@@ -221,7 +221,10 @@ hostside console sw-dev-1 --tail 4K
 **`network BOX`**: what the sandbox's session asked of the network, as the
 host counted it: each name its proxy granted or refused (with the refusal's
 word, such as `not_allowed`), the names past the first 256 together as
-`(others)`, and each capability's calls, granted or refused. While the
+`(others)`, and each capability's calls, granted or refused. A name that
+the runner's TLS name check (`tls_name_check = "log"`) would have refused
+has a `WARNED` column, by the same words (`tls_name`, …): the connection
+went through. While the
 sandbox runs, the running session's, read now; once it has stopped, its
 last session's; and, like the console, for a while after it ends and is
 deleted (until its `logs_until`). A first line says which, then the names

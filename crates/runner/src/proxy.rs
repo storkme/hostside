@@ -89,6 +89,9 @@ pub struct Counters {
     pub granted: u64,
     #[serde(default)]
     pub refused: BTreeMap<String, u64>,
+    /// The name check's words under `log` (HS-71); left out when there are none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub warned: BTreeMap<String, u64>,
     #[serde(default)]
     pub egress_bytes: u64,
     #[serde(default)]
@@ -103,6 +106,9 @@ const NAMES_MAX: usize = 257;
 /// The one entry of `names` that is not a hostname: the names past the proxy's 256.
 const OTHERS: &str = "(others)";
 
+/// The only words `warned` holds: the name check's four (docs/runner.md, *Refusal words*).
+const WARNED_WORDS: [&str; 4] = ["tls_name", "tls_no_name", "tls_ech", "not_tls"];
+
 impl Counters {
     /// Keeps of `names` only what a proxy that works sends: hostnames as the proxy counts them
     /// (lower-case, as a policy's exact names are judged) and `(others)`, 257 at most, each
@@ -115,7 +121,9 @@ impl Counters {
         }
         for counts in self.names.values_mut() {
             counts.refused.retain(|word, _| !word.is_empty() && word.len() <= 32 && word.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'));
+            counts.warned.retain(|word, _| WARNED_WORDS.contains(&word.as_str()));
         }
+        self.warned.retain(|word, _| WARNED_WORDS.contains(&word.as_str()));
     }
 }
 
@@ -303,6 +311,8 @@ pub struct ProxySpec {
     pub path: std::path::PathBuf,
     /// `--own <prefix>` for each of the config's `own_addresses`.
     pub own: Vec<String>,
+    /// `--tls-name-check <off|log|enforce>`: the config's `tls_name_check`, always passed.
+    pub tls_name_check: crate::config::TlsNameCheck,
     pub uid: u32,
     pub gid: u32,
     /// The listener, already bound: it becomes fd 3.
@@ -331,11 +341,12 @@ pub struct ProxyProcess {
 impl ProxyProcess {
     /// Starts the proxy with the first policy line, from the spawner's thread.
     pub async fn start(spawner: &Spawner, spec: ProxySpec, policy: &Policy) -> Result<ProxyProcess, ProxyError> {
-        let ProxySpec { path, own, uid, gid, listener, cgroup_procs } = spec;
+        let ProxySpec { path, own, tls_name_check, uid, gid, listener, cgroup_procs } = spec;
         let mut cmd = Command::new(&path);
         for prefix in &own {
             cmd.arg("--own").arg(prefix);
         }
+        cmd.arg("--tls-name-check").arg(tls_name_check.word());
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         // Its whole environment: nothing of the runner's own reaches the proxy.
         cmd.env_clear();
@@ -832,34 +843,40 @@ mod tests {
     /// too. It fits in a line, and reads back whole.
     #[tokio::test]
     async fn the_largest_counters_fit_in_a_line() {
-        const WORDS: [&str; 15] = [
+        const WORDS: [&str; 19] = [
             "greeting", "command", "address_type", "bad_name", "not_allowed", "port", "no_answer", "lookup_timeout",
             "address_rule", "refused", "unreachable", "handshake_timeout", "policy_changed", "bad_frame", "cap",
+            "tls_name", "tls_no_name", "tls_ech", "not_tls",
         ];
         let label = "a".repeat(63);
-        let every = |n: u64| WORDS.iter().map(|w| (w.to_string(), n)).collect::<BTreeMap<_, _>>();
-        let mut names: BTreeMap<String, NameCounts> = (0..256)
-            .map(|i| {
-                let name = format!("{i:03}{}.{label}.{label}.{}", &label[3..], &label[2..]);
-                assert_eq!(name.len(), 253);
-                (name, NameCounts { granted: u64::MAX, refused: every(u64::MAX) })
-            })
-            .collect();
-        names.insert("(others)".into(), NameCounts { granted: u64::MAX, refused: every(u64::MAX) });
-        assert_eq!(names.len(), 257);
-        assert!(names.keys().all(|n| n.len() <= 253));
-        let c = Counters { tunnels_open: u64::MAX, granted: u64::MAX, refused: every(u64::MAX), egress_bytes: u64::MAX, ingress_bytes: u64::MAX, names };
-        let line = format!("{}\n", serde_json::json!({ "counters": c }));
-        assert!(line.len() < LINE_MAX, "{} bytes", line.len());
-        let mut r = BufReader::new(std::io::Cursor::new(line.clone().into_bytes()));
-        let read = read_line_bounded(&mut r).await.unwrap().unwrap().expect("not dropped");
-        match serde_json::from_slice::<Inbound>(&read).unwrap() {
-            Inbound::Counters { mut counters } => {
-                assert_eq!(counters, c);
-                counters.keep_names_alone();
-                assert_eq!(counters, c, "the largest counters of a proxy that works are kept whole");
+        let some = |words: &[&str], n: u64| words.iter().map(|w| (w.to_string(), n)).collect::<BTreeMap<_, _>>();
+        // A proxy that `enforce`s counts the name check's four as refusals (19 words), one that
+        // `log`s as warnings (15 and 4), never both.
+        for (refused, warned) in [(&WORDS[..], &WORDS[..0]), (&WORDS[..15], &WORDS[15..])] {
+            let counts = || NameCounts { granted: u64::MAX, refused: some(refused, u64::MAX), warned: some(warned, u64::MAX) };
+            let mut names: BTreeMap<String, NameCounts> = (0..256)
+                .map(|i| {
+                    let name = format!("{i:03}{}.{label}.{label}.{}", &label[3..], &label[2..]);
+                    assert_eq!(name.len(), 253);
+                    (name, counts())
+                })
+                .collect();
+            names.insert("(others)".into(), counts());
+            assert_eq!(names.len(), 257);
+            assert!(names.keys().all(|n| n.len() <= 253));
+            let c = Counters { tunnels_open: u64::MAX, granted: u64::MAX, refused: some(refused, u64::MAX), warned: some(warned, u64::MAX), egress_bytes: u64::MAX, ingress_bytes: u64::MAX, names };
+            let line = format!("{}\n", serde_json::json!({ "counters": c }));
+            assert!(line.len() < LINE_MAX, "{} bytes", line.len());
+            let mut r = BufReader::new(std::io::Cursor::new(line.clone().into_bytes()));
+            let read = read_line_bounded(&mut r).await.unwrap().unwrap().expect("not dropped");
+            match serde_json::from_slice::<Inbound>(&read).unwrap() {
+                Inbound::Counters { mut counters } => {
+                    assert_eq!(counters, c);
+                    counters.keep_names_alone();
+                    assert_eq!(counters, c, "the largest counters of a proxy that works are kept whole");
+                }
+                _ => panic!("not counters"),
             }
-            _ => panic!("not counters"),
         }
     }
 
@@ -867,7 +884,7 @@ mod tests {
     /// counts them, and `(others)`, reach the record and the audit, 257 at most.
     #[test]
     fn counters_keep_names_alone() {
-        let one = |word: &str| NameCounts { granted: 1, refused: BTreeMap::from([(word.to_string(), 1)]) };
+        let one = |word: &str| NameCounts { granted: 1, refused: BTreeMap::from([(word.to_string(), 1)]), warned: Default::default() };
         let mut c = Counters::default();
         for name in ["github.com", "a-b.example.org", "(others)"] {
             c.names.insert(name.into(), one("not_allowed"));
@@ -880,9 +897,15 @@ mod tests {
         c.keep_names_alone();
         assert_eq!(c.names, kept);
         // A refusal's word is a short lower-case word: anything else under a name goes.
-        c.names.insert("example.com".into(), NameCounts { granted: 0, refused: BTreeMap::from([("address_rule".to_string(), 2), ("Not a word".to_string(), 1), (String::new(), 1), ("x".repeat(33), 1)]) });
+        c.names.insert("example.com".into(), NameCounts { granted: 0, refused: BTreeMap::from([("address_rule".to_string(), 2), ("Not a word".to_string(), 1), (String::new(), 1), ("x".repeat(33), 1)]), warned: Default::default() });
         c.keep_names_alone();
         assert_eq!(c.names["example.com"].refused, BTreeMap::from([("address_rule".to_string(), 2)]));
+        // `warned` holds the name check's four words and no other, a refusal word included.
+        c.names.get_mut("example.com").unwrap().warned = BTreeMap::from([("not_allowed".to_string(), u64::MAX), ("tls_name".to_string(), 2), ("made_up".to_string(), 1)]);
+        c.warned = BTreeMap::from([("port".to_string(), 1), ("not_tls".to_string(), 3)]);
+        c.keep_names_alone();
+        assert_eq!(c.names["example.com"].warned, BTreeMap::from([("tls_name".to_string(), 2)]));
+        assert_eq!(c.warned, BTreeMap::from([("not_tls".to_string(), 3)]));
         // Never more than a proxy's 256 and `(others)`.
         for i in 0..400 {
             c.names.insert(format!("n{i}.example.com"), NameCounts::default());

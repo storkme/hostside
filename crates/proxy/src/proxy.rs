@@ -46,6 +46,7 @@ use tokio::time::{timeout_at, Instant};
 use hostside_addr::{self as address, AddressReason, Prefix};
 use crate::refusal::{Refusal, REFUSAL_WORDS};
 use crate::socks::Step;
+use crate::tls::TlsNameCheck;
 use crate::tunnel;
 
 /// The grant: `VER=5 REP=0 RSV=0 ATYP=1 BND.ADDR=0.0.0.0 BND.PORT=0`. The
@@ -60,6 +61,8 @@ pub const LOOKUPS_AT_ONCE: usize = 8;
 pub const HANDSHAKE_LIMIT: Duration = Duration::from_secs(10);
 /// One lookup.
 pub const LOOKUP_LIMIT: Duration = Duration::from_secs(5);
+/// The tunnel's first TLS record, whole, under `enforce`.
+pub const TLS_FIRST_LIMIT: Duration = Duration::from_secs(10);
 /// One connection attempt.
 pub const CONNECT_LIMIT: Duration = Duration::from_secs(10);
 /// The most hostnames counted each on their own; past it, under [`OTHERS`].
@@ -90,6 +93,9 @@ pub struct Rules {
     /// The host's own prefixes: the config's, plus every interface's address
     /// and on-link prefix.
     pub own: Vec<Prefix>,
+    /// What is done with each tunnel's first TLS record (the runner's
+    /// `tls_name_check`); never applied under an `any_name` policy.
+    pub tls_name_check: TlsNameCheck,
 }
 
 /// Counts since `bind`, and the binary's `{"counters":…}` on the wire.
@@ -105,6 +111,11 @@ pub struct Counters {
     pub granted: u64,
     /// By closed word (docs/runner.md, *Refusal words*); only those seen.
     pub refused: BTreeMap<&'static str, u64>,
+    /// By closed word, the name check's four under `log`: what `enforce`
+    /// would have refused. Only those seen, and left out of the answer
+    /// when there are none.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub warned: BTreeMap<&'static str, u64>,
     /// Guest → outside.
     pub egress_bytes: u64,
     /// Outside → guest.
@@ -122,6 +133,10 @@ pub struct NameCounters {
     pub granted: u64,
     /// By closed word; only those seen.
     pub refused: BTreeMap<&'static str, u64>,
+    /// By closed word, under `log`; only those seen, and left out of the
+    /// answer when there are none.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub warned: BTreeMap<&'static str, u64>,
 }
 
 /// One hostname's counts, as they are kept.
@@ -129,6 +144,7 @@ pub struct NameCounters {
 struct NameCount {
     granted: u64,
     refused: [u64; REFUSAL_WORDS.len()],
+    warned: [u64; REFUSAL_WORDS.len()],
 }
 
 /// The counts, as they are kept.
@@ -137,6 +153,7 @@ pub(crate) struct Counts {
     tunnels_open: AtomicU64,
     granted: AtomicU64,
     refused: [AtomicU64; REFUSAL_WORDS.len()],
+    warned: [AtomicU64; REFUSAL_WORDS.len()],
     pub(crate) egress: AtomicU64,
     pub(crate) ingress: AtomicU64,
     /// By name, bounded ([`NAMES_MAX`] and [`OTHERS`]).
@@ -154,6 +171,12 @@ impl Counts {
             })
             .filter(|(_, n)| *n > 0)
             .collect();
+        let warned = REFUSAL_WORDS
+            .iter()
+            .enumerate()
+            .map(|(i, word)| (*word, self.warned[i].load(Ordering::Relaxed)))
+            .filter(|(_, n)| *n > 0)
+            .collect();
         let names = self
             .names()
             .iter()
@@ -164,13 +187,20 @@ impl Counts {
                     .filter(|(_, n)| *n > 0)
                     .map(|(word, n)| (*word, n))
                     .collect();
-                (name.clone(), NameCounters { granted: c.granted, refused })
+                let warned = REFUSAL_WORDS
+                    .iter()
+                    .zip(c.warned)
+                    .filter(|(_, n)| *n > 0)
+                    .map(|(word, n)| (*word, n))
+                    .collect();
+                (name.clone(), NameCounters { granted: c.granted, refused, warned })
             })
             .collect();
         Counters {
             tunnels_open: self.tunnels_open.load(Ordering::Relaxed),
             granted: self.granted.load(Ordering::Relaxed),
             refused,
+            warned,
             egress_bytes: self.egress.load(Ordering::Relaxed),
             ingress_bytes: self.ingress.load(Ordering::Relaxed),
             names,
@@ -202,6 +232,9 @@ impl Counts {
                 for (sum, n) in others.refused.iter_mut().zip(gone.refused) {
                     *sum += n;
                 }
+                for (sum, n) in others.warned.iter_mut().zip(gone.warned) {
+                    *sum += n;
+                }
                 mine = true;
             }
         }
@@ -226,6 +259,14 @@ impl Counts {
             self.of_name(name, false, |c| c.refused[refusal.index()] += 1);
         }
         tracing::info!(word = refusal.word(), "refused");
+    }
+
+    /// A refusal that `log` did not make: the word the name check would
+    /// have refused the tunnel of `name` by. The log has the word alone (G-9).
+    pub(crate) fn warn(&self, word: Refusal, name: &str) {
+        self.warned[word.index()].fetch_add(1, Ordering::Relaxed);
+        self.of_name(name, false, |c| c.warned[word.index()] += 1);
+        tracing::info!(word = word.word(), "warned");
     }
 }
 
@@ -285,11 +326,12 @@ pub(crate) struct Limits {
     pub handshake: Duration,
     pub lookup: Duration,
     pub connect: Duration,
+    pub tls_first: Duration,
 }
 
 impl Default for Limits {
     fn default() -> Limits {
-        Limits { handshake: HANDSHAKE_LIMIT, lookup: LOOKUP_LIMIT, connect: CONNECT_LIMIT }
+        Limits { handshake: HANDSHAKE_LIMIT, lookup: LOOKUP_LIMIT, connect: CONNECT_LIMIT, tls_first: TLS_FIRST_LIMIT }
     }
 }
 
@@ -582,7 +624,17 @@ async fn serve(mut guest: UnixStream, shared: Arc<Shared>, _permit: OwnedSemapho
             }
             shared.counts.grant(&granted.live.name);
             tracing::info!("granted");
-            let end = tunnel::run(guest, granted.outside, &granted.live, &shared).await;
+            // The name check, unless any name passes anyway.
+            let first = match shared.rules.tls_name_check {
+                TlsNameCheck::Off => None,
+                _ if granted.any_name => None,
+                mode => Some(tunnel::First {
+                    enforce: mode == TlsNameCheck::Enforce,
+                    name: granted.live.name.clone(),
+                    deadline: Instant::now() + shared.limits.tls_first,
+                }),
+            };
+            let end = tunnel::run(guest, granted.outside, &granted.live, &shared, first).await;
             shared.lock().tunnels.remove(&granted.live.id);
             if let Some(refusal) = end.refusal() {
                 shared.counts.refuse(refusal, Some(&granted.live.name));
@@ -623,6 +675,8 @@ const REPLY_01: [u8; 10] = [5, 1, 0, 1, 0, 0, 0, 0, 0, 0];
 struct Granted {
     outside: TcpStream,
     live: Arc<Live>,
+    /// Whether the policy it passed lets any name through.
+    any_name: bool,
 }
 
 fn step(step: Step) -> Hs {
@@ -667,7 +721,7 @@ async fn handshake(guest: &mut UnixStream, shared: &Shared, deadline: Instant, a
         NotGranted::PolicyChanged => Hs::Refused(Refusal::PolicyChanged),
         NotGranted::Stopped => Hs::Stopped,
     })?;
-    Ok(Granted { outside, live })
+    Ok(Granted { outside, live, any_name: passed.policy.any_name })
 }
 
 /// Step 5: the judged addresses in order, each within `connect` and within
@@ -770,7 +824,7 @@ mod tests {
         let names = counts.snapshot().names;
         assert_eq!(names.len(), NAMES_MAX + 1);
         assert!(!names.contains_key("one-more.example.net") && !names.contains_key("junk.example.net"));
-        assert_eq!(names[OTHERS], NameCounters { granted: 1, refused: [("not_allowed", 1)].into_iter().collect() });
+        assert_eq!(names[OTHERS], NameCounters { granted: 1, refused: [("not_allowed", 1)].into_iter().collect(), warned: Default::default() });
         assert!(names.iter().all(|(name, c)| name == OTHERS || c.granted == 1));
     }
 

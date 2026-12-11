@@ -83,8 +83,9 @@ pub struct Policy {
     pub any_name: bool,       // `allow-all`: any name passes; the address rule still judges every answer
 }
 
-/// The address rule's inputs beyond its fixed ranges.
-pub struct Rules { pub own: Vec<Prefix> }
+/// The address rule's inputs beyond its fixed ranges, and what is done with a tunnel's first
+/// TLS record (`tls_name_check`, *One connection* step 8; `Off` is the library's default).
+pub struct Rules { pub own: Vec<Prefix>, pub tls_name_check: TlsNameCheck }
 
 pub struct Proxy { /* … */ }
 
@@ -106,6 +107,7 @@ pub struct Counters {
     pub tunnels_open: u64,
     pub granted: u64,
     pub refused: BTreeMap<&'static str, u64>,   // by closed word, below; only those seen
+    pub warned: BTreeMap<&'static str, u64>,    // the name check's words under `log`; left out of the JSON when empty
     pub egress_bytes: u64,                      // guest → outside, data frames' payloads
     pub ingress_bytes: u64,                     // outside → guest
     pub names: BTreeMap<String, NameCounters>,  // by hostname asked for (ADR-0009): at most
@@ -115,6 +117,7 @@ pub struct Counters {
 pub struct NameCounters {
     pub granted: u64,
     pub refused: BTreeMap<&'static str, u64>,   // by closed word; only those seen
+    pub warned: BTreeMap<&'static str, u64>,    // by closed word, under `log`; left out of the JSON when empty
 }
 
 /// The host's own addresses and their on-link prefixes, from `getifaddrs` (address and netmask).
@@ -123,7 +126,8 @@ pub fn interface_prefixes() -> io::Result<Vec<Prefix>>;
 // Also exported, as the runner may want them:
 //   `judge(ip, &own)`, `judge_lookup(&answers, &own)` and `AddressReason` (the address rule),
 //   `Prefix { pub addr: IpAddr, pub len: u8 }` with `Prefix::parse(&str) -> Result<Prefix, String>`,
-//   `Refusal` (the fifteen words below, each with the reply it sends) and `REFUSAL_WORDS`,
+//   `Refusal` (the nineteen words below, each with the reply it sends), `REFUSAL_WORDS` and
+//   `TlsNameCheck` (`Off | Log | Enforce`, the mode `Rules::tls_name_check` carries),
 //   `CAP` (64), `NAMES_MAX` (256) and `OTHERS` ("(others)").
 ```
 
@@ -152,6 +156,15 @@ ever refused, whose refusals move to `"(others)"`. A guest that asks for
 that were each granted are counted. The names go to the control channel's `counters` answer
 alone: never to the log. A whole answer stays under 256 KiB (257 entries of
 253-byte names, every word at its largest, is about 203 KiB).
+
+**`warned`** (HS-71) is a map of the same shape as `refused`, in the totals and
+in each name's counts, and its words are the same closed ones: the name
+check's four, counted there when the check runs in `log` mode and a
+tunnel would have been refused (step 8). A connection counted in it is
+still a grant, and its bytes went through. It is left out of the answer
+while it is empty, so the answer of a proxy that has warned of nothing,
+or runs in `off` or `enforce`, is as it was before. A proxy runs in one
+mode, so it has the four under `refused` or under `warned`, not both.
 
 **The address rule** (`crates/addr/src/address.rs`, the `hostside-addr` crate, shared with the capability gateway), ported from another
 project's address module (`judge`, `judge_lookup`,
@@ -267,17 +280,77 @@ socket. Per connection, in order:
    directions run on one task and the end is decided in one place, so a
    guest's `rst` never interleaves with a data frame.
 
-   **What the tunnel carries is not read.** The proxy judged the name in
-   the request (step 3) and the addresses it resolved to (step 4), and
-   nothing after: the TLS the guest then speaks, its server name (SNI)
-   and the `Host` inside it are the guest's own. For a name on its own
+   **The tunnel's first bytes: the name check** (`tls_name_check`, HS-71).
+   The name the proxy judged in step 3 and the addresses of step 4 say where
+   the connection goes, not whom the guest then asks for: the server name
+   (SNI) in its TLS hello is the guest's own. For a name on its own
    addresses that is the same thing. For a name served from an edge it
    shares with other sites (a CDN) it is not: the connection goes to the
-   allowed name's address, and which site answers there is chosen by the
-   server name the guest sends. So a guest on an allowlist can very
-   likely reach every site on the same edge as a listed name, one of its
-   own included (inferred from how such edges route; not tested against
-   one).
+   allowed name's address, and the edge picks the site by the server name
+   the guest sends. Tested (2026-12-11): the address of `registry.npmjs.org`
+   is a Cloudflare edge, and a TLS connection to it with the server name of an
+   unrelated site on that edge was answered by that site with a valid
+   certificate;
+   so an allowlist that has one name on such an edge has every site on
+   it. (That edge does refuse a request whose `Host` is another site's
+   when the server name is the allowed one, so the server name is what
+   needs checking.) So the proxy reads the guest's **first data**, as the
+   data frames of the tunnel carry it, and it must be **one TLS record of
+   type handshake (`0x16`, major version 3) holding a whole ClientHello**
+   (the record's own length at most 2^14 and at least a handshake header,
+   the hello within the record, no fragment of it in a second record). The
+   hello's `server_name` extension (type 0) must have a `host_name` equal
+   to the name the connection was granted for, as step 2 normalised it
+   (lower-case, one trailing dot dropped), compared ASCII
+   case-insensitively and **exactly**: a name that is on the policy is not
+   enough, and with a `*.example.org` entry and a `CONNECT` to
+   `a.example.org` the server name must be `a.example.org`. The
+   record may arrive in several data frames. The check, and its words
+   (below), by what it finds, the first that applies:
+
+   - the first bytes are not one handshake record holding a whole
+     ClientHello, or it is malformed (a length that overruns, two
+     `server_name` extensions or two host names, bytes after the
+     extensions), or the hello does not fit in the first record, or the
+     record is not whole in 10 s: `not_tls`;
+   - an `encrypted_client_hello` extension (`0xfe0d`) is there, whatever
+     the outer server name: `tls_ech` (the edge routes by the inner hello,
+     which the proxy cannot read);
+   - there is no `server_name` with a `host_name`: `tls_no_name`;
+   - it is another name: `tls_name`.
+
+   What is done with a failure is the mode's, `tls_name_check` in the
+   runner's config (*Config*), passed to the proxy as `--tls-name-check`:
+
+   - **`enforce`**: nothing is written to the outside until the first record
+     is whole and passes: the guest's data is held (the record is at most
+     16 389 bytes, so what is held is under 80 KiB) and written, in
+     order, once it passes, with whatever followed the record in the same
+     data frames. The record has **10 s** from the grant to arrive. A
+     failure is an `rst` to the guest, the outside dropped at once without
+     a byte written (a reset, as for `bad_frame`), and the word counted as
+     a refusal, in the totals and under the name (`Counters::refused`). The
+     connection was granted, so it is also a grant, as `bad_frame` is. A
+     `fin` before the record is whole, or the guest's connection ending
+     with part of it held (between frames or inside one), is `not_tls`
+     unless nothing at all came first, which is a close and no refusal.
+     The check holds at most the record's own 5 + 2^14 bytes: what follows
+     it in the frame that completes it waits unwritten and goes after it.
+   - **`log`** (the default for now): the guest's bytes go to the outside
+     as they come, unchanged and without delay, never held. The check reads
+     a copy of the first record as it passes. A failure is counted in
+     `warned` (above), in the totals and under the name, never refused,
+     and the log has the word alone (`warned word=…`). A first record that
+     never became whole is counted `not_tls` when the tunnel ends, if
+     some bytes of it had come. Nothing is checked after the first record.
+   - **`off`**: no check and no count.
+
+   No mode is applied under a policy with `any_name` set: any name passes
+   there, so the server name is not the guest's to be held to. `enforce`
+   becomes the default once the traffic of real agent tools has been seen
+   under `log`. Only the first record is read: what follows it is
+   not looked at. What the guest sent is never logged (G-9): the log has a
+   word, and the counts are the control channel's alone.
 
 At most **64 tunnels** per proxy at once (and handshakes count); past that a
 connection is closed before its greeting is read (`cap`).
@@ -313,16 +386,22 @@ each one sends before the close:
 | `policy_changed` | `02` before a grant; an `rst` to a live tunnel | the policy moved under it |
 | `bad_frame` | an `rst` | a frame that is not the tunnel's |
 | `cap` | none: closed unread | past the 64 |
+| `tls_name` | an `rst` | the first hello's server name is not the granted name (`enforce`; `warned` under `log`) |
+| `tls_no_name` | an `rst` | the first hello has no server name |
+| `tls_ech` | an `rst` | the first hello carries `encrypted_client_hello` |
+| `not_tls` | an `rst` | the first bytes are not one record holding a whole ClientHello, or not whole in 10 s |
 
 **What it logs** (stderr, which the runner keeps as counts and words, not
 lines): one line an event, a word alone or a word and `field=count` fields,
 nothing else. `ready`, `shutdown`; `granted`; `left` (closed before its
-reply); `refused word=<one of the fifteen>`; `ended how=<both_fin |
+reply); `refused word=<one of the nineteen>`; `warned word=<one of the
+four of the name check>`; `ended how=<both_fin |
 guest_rst | outside_rst | guest_closed | outside_failed | bad_frame |
-policy_changed | shutdown | fault> egress=<n> ingress=<n>`; `policy
+policy_changed | shutdown | fault | tls_name | tls_no_name | tls_ech |
+not_tls> egress=<n> ingress=<n>`; `policy
 generation=<n> names=<n> any_name=<bool> closed=<n>`; `own config=<n>
-interfaces=<n>`; and one word for a start that failed (`uid0`, `bad_arg`,
-`bad_own`, `interfaces`, `fd3`) or `bad_line`. Never the name asked for, an
+interfaces=<n> tls_name_check=<off|log|enforce>`; and one word for a start that failed (`uid0`, `bad_arg`,
+`bad_own`, `bad_tls_name_check`, `interfaces`, `fd3`) or `bad_line`. Never the name asked for, an
 address it resolved to, or any byte of a tunnel (G-9): the names counted
 are in the `counters` answer on stdout, the runner's alone.
 
@@ -343,13 +422,16 @@ are in the `counters` answer on stdout, the runner's alone.
 - the proxy uid and gid already set, supplementary groups dropped, no
   capabilities, `no_new_privs`, its cgroup joined, `PR_SET_PDEATHSIG`.
 - arguments: `--own <prefix>`, as many as the runner's config has; the
-  interfaces' own prefixes (`interface_prefixes()`) are added by the binary.
+  interfaces' own prefixes (`interface_prefixes()`) are added by the binary;
+  and `--tls-name-check <off|log|enforce>` once (the runner always passes
+  the config's `tls_name_check`; the binary takes `log` when it is absent,
+  and refuses another value or a second one, `bad_tls_name_check`).
 
 | runner → proxy (stdin) | proxy → runner (stdout) |
 |---|---|
 | | `{"ready":true}` once it serves fd 3 |
 | `{"op":"policy","names":[…],"ports":[443],"any_name":false}` (the first line, before `ready`, is the start policy; its `op` may be left out of that one line) | `{"ok":true}` once the swap is done |
-| `{"op":"counters"}` | `{"counters":{"tunnels_open":n,"granted":n,"refused":{…},"egress_bytes":n,"ingress_bytes":n,"names":{"github.com":{"granted":n,"refused":{…}},…}}}` |
+| `{"op":"counters"}` | `{"counters":{"tunnels_open":n,"granted":n,"refused":{…},"egress_bytes":n,"ingress_bytes":n,"names":{"github.com":{"granted":n,"refused":{…}},…}}}` (and `"warned":{…}` beside each `refused` that has one) |
 | `{"op":"shutdown"}` | the last `{"counters":…}`, then exit 0 |
 
 The three fields of a policy line are all needed, and no other is taken; the
@@ -495,6 +577,7 @@ vm_uid_base = 900000          # slot n's guest runs as uid and gid vm_uid_base +
 proxy_uid_base = 910000       # slot n's proxy runs as uid and gid proxy_uid_base + n
 slots = 12                    # the pool of uids and CIDs, one per running guest: rarely what binds (*Admission*, below)
 own_addresses = []            # beyond the interfaces' own prefixes, which are always refused: passed to the proxy as `--own`; a block like 10.0.0.0/8 or a bare address, never with host bits
+tls_name_check = "log"        # `off`, `log` or `enforce`: what the proxy does with a tunnel's first TLS record, whose server name must be the granted name (*One connection*, step 8). `log` (the default) lets every byte through and counts a record `enforce` would refuse as `warned`; passed to the proxy as `--tls-name-check`
 bundles = { agent = "/var/lib/hostside-runner/images/agent.ext4" } # named read-only images, mounted at /opt/bundle
 cap_service_uid = "hostside-gateway"    # the gateway's user (or its uid as a number): register.sock's expected peer uid. Alone, it turns capabilities on
 cap_uid_base = 920000         # the default: where every example puts the fronts, past the guests' and the proxies' ranges
@@ -728,7 +811,8 @@ a chroot that already exists):
    0600 and chowns it to the slot's uid, makes `proxies/<id>` (`memory.max`
    `proxy_mem_mib`, `pids.max` 32), and starts `hostside-proxy` from the forking thread
    with the socket as fd 3, stdin and stdout the control channel, `--own
-   <prefix>` for each of `own_addresses`, and in the child before the exec:
+   <prefix>` for each of `own_addresses`, `--tls-name-check` with the config's
+   `tls_name_check`, and in the child before the exec:
    the bounding set emptied (`PR_CAPBSET_DROP`, every capability), the groups
    joined to its cgroup (while still root: the cgroup's files are root's),
    `RLIMIT_NOFILE` raised to 65536 within the unit's hard limit (a tunnel

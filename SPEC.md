@@ -585,6 +585,7 @@ and bounds, but read from the runner, never from the audit:
 {"live": true,
  "names": {"registry.npmjs.org": {"granted": 41, "refused": {}},
            "pastebin.com": {"granted": 0, "refused": {"not_allowed": 3}},
+           "files.pythonhosted.org": {"granted": 7, "refused": {}, "warned": {"tls_name": 1}},
            "(others)": {"granted": 0, "refused": {"not_allowed": 12}}},
  "caps": {"github.pr": {"granted": 2, "refused": {"too_large": 1}}}}
 ```
@@ -602,7 +603,13 @@ and bounds, but read from the runner, never from the audit:
   `broker_upstream` (502), and the sandbox goes on with its end.
 - **`names`** are hostnames as the proxy counts them, its first 256, the
   rest together as `(others)`; their `refused` words are the proxy's
-  (`not_allowed`, …). **`caps`** are capability names, by the gateway's
+  (`not_allowed`, …). A name has a **`warned`** map beside `refused` only
+  when it has a warning: the proxy's `tls_name`, `tls_no_name`, `tls_ech`
+  or `not_tls` counted under the runner's `tls_name_check = "log"`, a
+  connection that `enforce` would have refused and that went through
+  (docs/runner.md, *One connection*, step 8). Each is a grant too. The same
+  closed words, whole counts, bounds and `(others)` as `refused`; with no
+  warning anywhere the answer is as it was. **`caps`** are capability names, by the gateway's
   words (`too_large`, `rate_limit`, …); `{}` for a sandbox without
   capabilities. Both are the guest's choosing: kept as the audit keeps them
   (name-shaped keys, closed words, whole counts; `names` within 20 KiB of
@@ -1247,11 +1254,25 @@ after running untrusted code. Those hosts themselves are poor exfiltration
 channels (nothing reads anonymous requests back to an attacker), but not
 zero. That holds for a name served from its own addresses. A name served
 from an edge it shares with other sites (most package registries are behind
-a CDN) very likely admits every site on that edge, an attacker's own among
-them, because the proxy judges the name asked for and its addresses and
-does not read the TLS inside the tunnel (docs/runner.md, *One connection*).
-(That the proxy does not read it is the code's; what a shared edge then
-does with the connection is inferred, not tested.)
+a CDN) admits every site on that edge, an attacker's own among them, if the
+proxy judges only the name asked for and its addresses, as it did until
+HS-71. Tested on 2026-12-11: `registry.npmjs.org` resolves to a Cloudflare
+address, and a TLS connection to that address with the server name
+the name of an unrelated site on that edge was answered by that site, with a valid certificate.
+So the proxy now also reads the first record of each tunnel and holds
+the guest's TLS server name to the name the connection was granted for,
+exactly (the runner's `tls_name_check`, docs/runner.md, *One connection*,
+step 8): it must be one ClientHello with that `server_name`, with no
+`encrypted_client_hello`. Under `enforce` a tunnel that fails is refused
+before a byte reaches the outside; under `log`, which is the default for
+now, it is let through and counted as `warned`; under `off` it is not
+looked at. That closes a shared edge that, like that one, refuses a
+request whose `Host` is another site's when the server name is the allowed
+one (tested: the allowed server name with another site's `Host` is a
+403). It does not close what the check cannot see: the first record is
+the only one read, a connection under an `allow-all` profile is not
+checked, and a host that routes by anything the guest's first record does
+not carry is not helped.
 
 File uploads (`PUT …/files`) are refused while a sandbox is `allow-all`. They
 are allowed under an allowlist, because an `npm ci` under an npm-registry allowlist needs `package.json` and the lockfile
@@ -1960,9 +1981,9 @@ first that holds of `lost` (the guest ended under it), `oom`, `capped`,
 
 `hostside_proxy_refusals_total{agent,word}` sums the refusals in each
 ledgered session's names (*The audit*) by the proxy's closed refusal word
-(docs/runner.md, *Refusal words*: `greeting` … `cap`), every one at 0 for
+(docs/runner.md, *Refusal words*: `greeting` … `not_tls`), every one at 0 for
 every agent from the start; a word the runner gives that is none of them is
-not counted. No name is a label.
+not counted. A `warned` count is not a refusal and is not in it. No name is a label.
 
 `hostside_control_actions_total{action}` counts what the control
 socket did (*Control socket*), at 0 from the start when `[control]` is

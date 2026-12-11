@@ -15,6 +15,7 @@ are added.
 
 | date | change |
 |---|---|
+| 2026-12-11 | `GET /v1/sandboxes/{name}/network`, and the `names` of the audit's `session` row, may now carry a `warned` map beside a name's `refused`, with the proxy's new words `tls_name`, `tls_no_name`, `tls_ech` and `not_tls`, counted where the runner's `tls_name_check` is `log`. The answer is as before while there is no warning. ([SPEC.md](SPEC.md)) |
 | 2026-12-11 | A logs read (`GET /v1/sandboxes/{name}/commands/{id}/logs`) that reaches `stream_byte_cap` now ends the read with `broker_stream_cap` and leaves the command running. Before, it killed the command. Only the attached stream of `POST /v1/sandboxes/{name}/commands` still kills at the cap. ([SPEC.md](SPEC.md)) |
 | 2026-12-11 | An extend of a sandbox that is no longer running (a stop raced it, or its guest ended before the broker noticed) now answers `broker_not_running` (409), as any call on a sandbox that isn't running. It could answer 200, with the sandbox already stopped, or `broker_internal` (500) before. |
 | 2026-12-10 | `POST /v1/sandboxes/{name}/extend` on a running sandbox from before the broker kept its start or expiry now succeeds, with a deadline counted from the guest's own; before, it answered `broker_internal` (500). |
@@ -33,6 +34,7 @@ are added.
 
 | date | change |
 |---|---|
+| 2026-12-11 | New runner key `tls_name_check` (`"off"`, `"log"` or `"enforce"`; default `"log"`): the proxy reads the first TLS record of each connection and holds its server name to the name the connection was granted for. `log` lets every byte through and counts a mismatch as `warned`; `enforce` refuses it before a byte reaches the outside, and will become the default; an unknown value is refused when the config is read. Not applied under `allow-all`. ([docs/runner.md](docs/runner.md)) |
 | 2026-12-10 | **Breaking:** the gateway now refuses a config where one key is in both `allow_query_keys` and `body_keys`. Remove the key from one list. A `body_require` key with no `body_values` entry is a warning only. ([docs/cap.md](docs/cap.md)) |
 | 2026-12-09 | New gateway key `body_require` on an `http_route` capability lists the body keys a request must contain. A request without one is refused with `content` (422). Each listed key must also be in `body_keys`. ([docs/cap.md](docs/cap.md)) |
 | 2026-12-09 | New broker key `[logs] retention_secs` (default 86400; 0 serves no console after a delete) sets how long a console and network counts are served after a sandbox ends. New runner key `limits.consoles_kept_max_bytes` (default 268435456) bounds the pool of deleted guests' consoles. ([docs/config-map.md](docs/config-map.md)) |
@@ -43,6 +45,7 @@ are added.
 
 | date | change |
 |---|---|
+| 2026-12-11 | `hostside network BOX` adds a `WARNED` column when a name has warnings from the TLS name check. `hostsided audit` lists them as `(warned: …)` after a name's refusals. ([docs/cli.md](docs/cli.md)) |
 | 2026-12-11 | The old `/run/sandbox-broker`, `/run/sb-cap` and `/run/sb-runner` links that `scripts/install.sh --migrate` leaves are now made over a directory found at those paths, empty or not, so a host whose initramfs was built before the move keeps its old socket paths. `--migrate` and `--check` warn when the running kernel's initramfs still has the old tmpfiles snippets, and name the command that rebuilds it; install.sh does not run it. ([docs/install.md](docs/install.md)) |
 | 2026-12-10 | `scripts/install.sh --migrate` can now be run again to finish a move that stopped part way (a failed command, a lost connection). It keeps what it needs for that, which units were enabled and running and which users it will rename, in `/var/lib/hostside-migrate.state` until the move is done. Without `--migrate` such a host is refused. ([docs/install.md](docs/install.md)) |
 | 2026-12-10 | `hostside-check` now looks for the runner's default `cap_front` in `/opt/hostside-runner`, as the runner does. It used to look in its own directory and refuse a runner file that the runner's own `--check-config` passes. ([docs/config-map.md](docs/config-map.md)) |
@@ -68,6 +71,7 @@ are added.
 
 | date | change |
 |---|---|
+| 2026-12-11 | `hostside_proxy_refusals_total` has four new `word` values, `tls_name`, `tls_no_name`, `tls_ech` and `not_tls`, at 0 for every agent from the start, counted where the runner's `tls_name_check` is `enforce`. ([SPEC.md](SPEC.md)) |
 | 2026-12-09 | The broker's `hostside_requests_total` now counts console and network reads under `op="console"` and `op="network"`. ([SPEC.md](SPEC.md)) |
 | 2026-12-08 | The runner's `GET /v1/health` now has `kvm`, true when `/dev/kvm` is a character device. The broker exports it as the gauge `hostside_runner_kvm{runner}`: 1, 0, or absent for an older runner. ([docs/runner.md](docs/runner.md)) |
 | 2026-12-08 | Metrics are renamed to `hostside_*` for the broker (was `sandbox_broker_*`) and `hostside_gateway_*` for the gateway (was `sb_cap_*`). Both names are exported for one release, so move dashboards and alerts to the new ones. ([docs/install.md](docs/install.md)) |

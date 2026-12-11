@@ -587,6 +587,7 @@ and bounds, but read from the runner, never from the audit:</p>
 <pre tabindex="0"><code class="language-json"><span class="hl-punct">{</span><span class="hl-key">"live"</span><span class="hl-punct">:</span> <span class="hl-keyword">true</span><span class="hl-punct">,</span>
  <span class="hl-key">"names"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span><span class="hl-key">"registry.npmjs.org"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span><span class="hl-key">"granted"</span><span class="hl-punct">:</span> <span class="hl-number">41</span><span class="hl-punct">,</span> <span class="hl-key">"refused"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span><span class="hl-punct">}</span><span class="hl-punct">}</span><span class="hl-punct">,</span>
            <span class="hl-key">"pastebin.com"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span><span class="hl-key">"granted"</span><span class="hl-punct">:</span> <span class="hl-number">0</span><span class="hl-punct">,</span> <span class="hl-key">"refused"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span><span class="hl-key">"not_allowed"</span><span class="hl-punct">:</span> <span class="hl-number">3</span><span class="hl-punct">}</span><span class="hl-punct">}</span><span class="hl-punct">,</span>
+           <span class="hl-key">"files.pythonhosted.org"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span><span class="hl-key">"granted"</span><span class="hl-punct">:</span> <span class="hl-number">7</span><span class="hl-punct">,</span> <span class="hl-key">"refused"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span><span class="hl-punct">}</span><span class="hl-punct">,</span> <span class="hl-key">"warned"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span><span class="hl-key">"tls_name"</span><span class="hl-punct">:</span> <span class="hl-number">1</span><span class="hl-punct">}</span><span class="hl-punct">}</span><span class="hl-punct">,</span>
            <span class="hl-key">"(others)"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span><span class="hl-key">"granted"</span><span class="hl-punct">:</span> <span class="hl-number">0</span><span class="hl-punct">,</span> <span class="hl-key">"refused"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span><span class="hl-key">"not_allowed"</span><span class="hl-punct">:</span> <span class="hl-number">12</span><span class="hl-punct">}</span><span class="hl-punct">}</span><span class="hl-punct">}</span><span class="hl-punct">,</span>
  <span class="hl-key">"caps"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span><span class="hl-key">"github.pr"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span><span class="hl-key">"granted"</span><span class="hl-punct">:</span> <span class="hl-number">2</span><span class="hl-punct">,</span> <span class="hl-key">"refused"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span><span class="hl-key">"too_large"</span><span class="hl-punct">:</span> <span class="hl-number">1</span><span class="hl-punct">}</span><span class="hl-punct">}</span><span class="hl-punct">}</span><span class="hl-punct">}</span>
 </code></pre>
@@ -604,7 +605,13 @@ that outlasts it, or the broker's 180 s limit on a call to the runner, is
 <code>broker_upstream</code> (502), and the sandbox goes on with its end.</li>
 <li><strong><code>names</code></strong> are hostnames as the proxy counts them, its first 256, the
 rest together as <code>(others)</code>; their <code>refused</code> words are the proxy's
-(<code>not_allowed</code>, …). <strong><code>caps</code></strong> are capability names, by the gateway's
+(<code>not_allowed</code>, …). A name has a <strong><code>warned</code></strong> map beside <code>refused</code> only
+when it has a warning: the proxy's <code>tls_name</code>, <code>tls_no_name</code>, <code>tls_ech</code>
+or <code>not_tls</code> counted under the runner's <code>tls_name_check = "log"</code>, a
+connection that <code>enforce</code> would have refused and that went through
+(docs/runner.md, <em>One connection</em>, step 8). Each is a grant too. The same
+closed words, whole counts, bounds and <code>(others)</code> as <code>refused</code>; with no
+warning anywhere the answer is as it was. <strong><code>caps</code></strong> are capability names, by the gateway's
 words (<code>too_large</code>, <code>rate_limit</code>, …); <code>{}</code> for a sandbox without
 capabilities. Both are the guest's choosing: kept as the audit keeps them
 (name-shaped keys, closed words, whole counts; <code>names</code> within 20 KiB of
@@ -1151,11 +1158,25 @@ after running untrusted code. Those hosts themselves are poor exfiltration
 channels (nothing reads anonymous requests back to an attacker), but not
 zero. That holds for a name served from its own addresses. A name served
 from an edge it shares with other sites (most package registries are behind
-a CDN) very likely admits every site on that edge, an attacker's own among
-them, because the proxy judges the name asked for and its addresses and
-does not read the TLS inside the tunnel (docs/runner.md, <em>One connection</em>).
-(That the proxy does not read it is the code's; what a shared edge then
-does with the connection is inferred, not tested.)</p>
+a CDN) admits every site on that edge, an attacker's own among them, if the
+proxy judges only the name asked for and its addresses, as it did until
+HS-71. Tested on 2026-12-11: <code>registry.npmjs.org</code> resolves to a Cloudflare
+address, and a TLS connection to that address with the server name
+the name of an unrelated site on that edge was answered by that site, with a valid certificate.
+So the proxy now also reads the first record of each tunnel and holds
+the guest's TLS server name to the name the connection was granted for,
+exactly (the runner's <code>tls_name_check</code>, docs/runner.md, <em>One connection</em>,
+step 8): it must be one ClientHello with that <code>server_name</code>, with no
+<code>encrypted_client_hello</code>. Under <code>enforce</code> a tunnel that fails is refused
+before a byte reaches the outside; under <code>log</code>, which is the default for
+now, it is let through and counted as <code>warned</code>; under <code>off</code> it is not
+looked at. That closes a shared edge that, like that one, refuses a
+request whose <code>Host</code> is another site's when the server name is the allowed
+one (tested: the allowed server name with another site's <code>Host</code> is a
+403). It does not close what the check cannot see: the first record is
+the only one read, a connection under an <code>allow-all</code> profile is not
+checked, and a host that routes by anything the guest's first record does
+not carry is not helped.</p>
 <p>File uploads (<code>PUT …/files</code>) are refused while a sandbox is <code>allow-all</code>. They
 are allowed under an allowlist, because an <code>npm ci</code> under an npm-registry allowlist needs <code>package.json</code> and the lockfile
 present. An allowlist with its
@@ -1718,9 +1739,9 @@ first that holds of <code>lost</code> (the guest ended under it), <code>oom</cod
 <code>spawn_failed</code> (the agent could not spawn it).</p>
 <p><code>hostside_proxy_refusals_total{agent,word}</code> sums the refusals in each
 ledgered session's names (<em>The audit</em>) by the proxy's closed refusal word
-(docs/runner.md, <em>Refusal words</em>: <code>greeting</code> … <code>cap</code>), every one at 0 for
+(docs/runner.md, <em>Refusal words</em>: <code>greeting</code> … <code>not_tls</code>), every one at 0 for
 every agent from the start; a word the runner gives that is none of them is
-not counted. No name is a label.</p>
+not counted. A <code>warned</code> count is not a refusal and is not in it. No name is a label.</p>
 <p><code>hostside_control_actions_total{action}</code> counts what the control
 socket did (<em>Control socket</em>), at 0 from the start when <code>[control]</code> is
 configured: <code>revoke</code> (a swap to <code>deny-all</code>, or a stopped sandbox's stored

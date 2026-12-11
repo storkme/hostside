@@ -19,6 +19,11 @@ proxy_uid_base = 910000       # slot n's proxy runs as uid and gid proxy_uid_bas
 # pool of uids and vsock CIDs, one per running guest, and rarely what binds.
 slots = 12                    # guests at once, at most
 own_addresses = []            # beyond the interfaces' own prefixes, which are always refused
+# What each guest's proxy does with the first TLS record of a connection: its server name must be
+# the name the connection was granted for (docs/runner.md, "One connection"). "log" (the default)
+# lets every byte through and counts a connection that "enforce" would refuse as `warned`;
+# "enforce" refuses it; "off" does not look.
+tls_name_check = "log"
 # Capabilities (docs/cap.md): needed as soon as one agent in the broker's config has a grant.
 # Without them the runner refuses every create of such an agent: the client gets a 500
 # (`broker_internal`), and the broker's log has the runner's words, "capabilities are not

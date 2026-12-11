@@ -2,7 +2,8 @@
 //! each one sends the guest before its connection is closed.
 //!
 //! A word is all the proxy says of a refusal, in its log and in
-//! [`Counters::refused`](crate::Counters::refused): never the name asked
+//! [`Counters::refused`](crate::Counters::refused) (and, for the name
+//! check's four under `log`, [`Counters::warned`](crate::Counters::warned)): never the name asked
 //! for, nor an address, nor a byte (G-9).
 
 use std::fmt;
@@ -44,11 +45,23 @@ pub enum Refusal {
     BadFrame,
     /// Past the cap of tunnels at once: closed before its greeting was read.
     Cap,
+    /// The tunnel's first ClientHello names a host other than the one the
+    /// connection was granted for (the name check, `tls_name_check`).
+    TlsName,
+    /// The first ClientHello has no `server_name`.
+    TlsNoName,
+    /// The first ClientHello carries `encrypted_client_hello`: the edge
+    /// would route by the inner hello.
+    TlsEch,
+    /// The tunnel's first bytes are not one TLS handshake record holding a
+    /// whole ClientHello: another protocol, a malformed or fragmented
+    /// hello, or a record that was not whole in time.
+    NotTls,
 }
 
 impl Refusal {
     /// Every one, in the order of the words list.
-    pub const ALL: [Refusal; 15] = [
+    pub const ALL: [Refusal; 19] = [
         Refusal::Greeting,
         Refusal::Command,
         Refusal::AddressType,
@@ -64,6 +77,10 @@ impl Refusal {
         Refusal::PolicyChanged,
         Refusal::BadFrame,
         Refusal::Cap,
+        Refusal::TlsName,
+        Refusal::TlsNoName,
+        Refusal::TlsEch,
+        Refusal::NotTls,
     ];
 
     /// The word.
@@ -84,6 +101,10 @@ impl Refusal {
             Refusal::PolicyChanged => "policy_changed",
             Refusal::BadFrame => "bad_frame",
             Refusal::Cap => "cap",
+            Refusal::TlsName => "tls_name",
+            Refusal::TlsNoName => "tls_no_name",
+            Refusal::TlsEch => "tls_ech",
+            Refusal::NotTls => "not_tls",
         }
     }
 
@@ -94,9 +115,9 @@ impl Refusal {
 
     /// What is written to the guest for it, before the connection is
     /// closed: a SOCKS5 reply, the bound address always zero; for a
-    /// greeting, the method selection `05 ff`. Nothing for the two that
-    /// send none: a tunnel's `bad_frame` is an `rst` of its own, and a
-    /// connection past the cap is closed unread.
+    /// greeting, the method selection `05 ff`. Nothing for those that send
+    /// none: a tunnel's `bad_frame` and the name check's four are an `rst`
+    /// of the tunnel's own, and a connection past the cap is closed unread.
     pub const fn reply(self) -> &'static [u8] {
         match self {
             Refusal::Greeting => &[5, 0xff],
@@ -112,7 +133,12 @@ impl Refusal {
             | Refusal::Unreachable
             | Refusal::HandshakeTimeout => &[5, 0x04, 0, 1, 0, 0, 0, 0, 0, 0],
             Refusal::Refused => &[5, 0x05, 0, 1, 0, 0, 0, 0, 0, 0],
-            Refusal::BadFrame | Refusal::Cap => &[],
+            Refusal::BadFrame
+            | Refusal::Cap
+            | Refusal::TlsName
+            | Refusal::TlsNoName
+            | Refusal::TlsEch
+            | Refusal::NotTls => &[],
         }
     }
 }
@@ -124,7 +150,7 @@ impl fmt::Display for Refusal {
 }
 
 /// The words, closed, in the order of [`Refusal::ALL`].
-pub const REFUSAL_WORDS: [&str; 15] = [
+pub const REFUSAL_WORDS: [&str; 19] = [
     "greeting",
     "command",
     "address_type",
@@ -140,6 +166,10 @@ pub const REFUSAL_WORDS: [&str; 15] = [
     "policy_changed",
     "bad_frame",
     "cap",
+    "tls_name",
+    "tls_no_name",
+    "tls_ech",
+    "not_tls",
 ];
 
 #[cfg(test)]
@@ -177,6 +207,9 @@ mod tests {
         assert_eq!(rep(Refusal::PolicyChanged), 0x02);
         assert!(Refusal::BadFrame.reply().is_empty());
         assert!(Refusal::Cap.reply().is_empty());
+        for r in [Refusal::TlsName, Refusal::TlsNoName, Refusal::TlsEch, Refusal::NotTls] {
+            assert!(r.reply().is_empty(), "{r}: an rst of the tunnel's, no SOCKS5 reply");
+        }
         for r in Refusal::ALL {
             assert!(r.reply().len() == 10 || r == Refusal::Greeting || r.reply().is_empty());
         }

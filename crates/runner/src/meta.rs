@@ -57,6 +57,10 @@ pub struct NameCounts {
     pub granted: u64,
     #[serde(default)]
     pub refused: BTreeMap<String, u64>,
+    /// What the name check (`tls_name_check = "log"`) would have refused, by word; left out
+    /// when there is none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub warned: BTreeMap<String, u64>,
 }
 
 /// One capability's counts, as the capability service returns them on `clear(slot)`.

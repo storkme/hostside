@@ -76,6 +76,43 @@ async fn the_network_counts_of_a_running_then_a_stopped_sandbox() {
     assert_eq!(r.status, 400);
 }
 
+/// The name check's warnings (HS-71, `tls_name_check = "log"`) reach the answer, live and after
+/// the stop, by closed word and beside `refused`; a name with none is as it was.
+#[tokio::test]
+async fn warned_reaches_the_network_answer_and_the_kept_copy() {
+    let h = start().await;
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    let counted = json!({
+        "registry.npmjs.org": {"granted": 41, "refused": {}, "warned": {"tls_name": 2, "not_tls": 1}},
+        "registry.yarnpkg.com": {"granted": 3, "refused": {"not_allowed": 1}},
+    });
+    set_counts(&h, &name, counted.clone(), json!({}));
+    let r = h.call("assistant", "GET", &network_path(&name), None).await;
+    assert_eq!(r.json(), json!({"live": true, "names": counted, "caps": {}}));
+    // A word that is not the proxy's, and a warned that is not a map, are not kept.
+    let mut hostile = counted.clone();
+    hostile["registry.npmjs.org"]["warned"]["made_up_word"] = json!(5);
+    hostile["registry.yarnpkg.com"]["warned"] = json!("tls_name");
+    set_counts(&h, &name, hostile, json!({}));
+    let r = h.call("assistant", "GET", &network_path(&name), None).await;
+    assert_eq!(r.json(), json!({"live": true, "names": counted, "caps": {}}));
+    // The row keeps it across the stop, and the session's audit row has it.
+    set_counts(&h, &name, counted.clone(), json!({}));
+    h.stop("assistant", &name).await;
+    let r = h.call("assistant", "GET", &network_path(&name), None).await;
+    assert_eq!(r.json(), json!({"live": false, "names": counted, "caps": {}}));
+    let kept: Value = serde_json::from_str(&kept_network(&h, &name).expect("kept")).unwrap();
+    assert_eq!(kept["names"], counted);
+    // The counts go into the audit's `session` row, as the row's own bound keeps them.
+    let rows: Vec<String> = {
+        let db = h.db();
+        let mut q = db.prepare("SELECT details FROM audit WHERE kind = 'session'").unwrap();
+        q.query_map([], |r| r.get::<_, String>(0)).unwrap().map(Result::unwrap).collect()
+    };
+    let row: Value = serde_json::from_str(rows.last().expect("a session row")).unwrap();
+    assert_eq!(row["names"], counted);
+}
+
 #[tokio::test]
 async fn a_deleted_sandbox_s_network_counts_are_served_until_its_logs_until() {
     let h = start().await;

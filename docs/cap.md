@@ -1860,11 +1860,12 @@ command does not make the sandbox look idle. The pattern is fetch under the allo
 run. One honest sentence for the other pattern, a profile open while an agent runs: whatever runs in the guest (the agent,
 a package's install script) can connect to that profile's hosts and to no other name or address, and a registry that also accepts uploads on
 the same host (npm's does) is a way out for the workspace if the guest is given a publish token: mitigated, not closed.
-"That profile's hosts" is what the proxy judges, the name asked for and the addresses it resolves to; the proxy does not
+"That profile's hosts" is what the proxy judges, the name asked for and the addresses it resolves to, and, where the runner's
+`tls_name_check` is `enforce`, the TLS server name of the first record. Without it the proxy does not
 read what goes through the tunnel, so the TLS server name and the `Host` inside are the guest's to choose. Where a listed
-name is served from an edge it shares with other sites (a CDN), the guest can therefore very likely reach those other
+name is served from an edge it shares with other sites (a CDN), the guest can therefore reach those other
 sites through it, one of its own among them, which reads back what it is sent: for such a name the allowlist is the edge,
-not the host (not tested against a real edge; docs/runner.md, *One connection*).
+not the host, unless the runner's `tls_name_check` is `enforce`: then the first TLS record of each connection must name the host the profile allows (tested on one real edge, 2026-12-11; docs/runner.md, *One connection*, step 8).
 The image has `curl`, `git`, `npm`, `pnpm` and `node`, `cargo` and `rustc`, `pip3`, `python3` and its CA certificates, so
 `npm view`, `cargo fetch` and `pip3 download` work through the proxy variables the guest's `hostside-agent` sets for each command (`crates/agent/src/exec.rs`).
 `scripts/dev_stack_profiles_check.py` is a check by hand of `github` (it makes real requests to one public repository, and with `--deps` a handful more to the registries' hosts, so

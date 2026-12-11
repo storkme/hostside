@@ -284,6 +284,7 @@ impl RealLauncher {
         let spec = proxy::ProxySpec {
             path: cfg.proxy.clone(),
             own: cfg.own_addresses.clone(),
+            tls_name_check: cfg.tls_name_check,
             uid: req.slot.proxy_uid,
             gid: req.slot.proxy_uid,
             listener: listener.as_raw_fd(),
@@ -1039,6 +1040,7 @@ impl FakeGuest {
             granted: 0,
             tunnels_open: 0,
             refused: Default::default(),
+            warned: Default::default(),
             egress_bytes: self.state.egress.load(Ordering::SeqCst),
             ingress_bytes: self.state.ingress.load(Ordering::SeqCst),
             names: self.state.names.lock().unwrap().clone(),

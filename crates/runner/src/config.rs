@@ -8,7 +8,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::linux;
 
@@ -136,6 +136,11 @@ pub struct Config {
     /// Beyond the interfaces' own prefixes, which are always refused: passed to the proxy as `--own`.
     #[serde(default)]
     pub own_addresses: Vec<String>,
+    /// What each guest's proxy does with the first TLS record of a tunnel (HS-71): `off`, `log`
+    /// (the default: the bytes pass and a record `enforce` would refuse is counted as a
+    /// warning) or `enforce` (the tunnel is refused). Passed to the proxy as `--tls-name-check`.
+    #[serde(default)]
+    pub tls_name_check: TlsNameCheck,
     /// Named read-only bundle images (`name = "/path/to/bundle.ext4"`), mounted at `/opt/bundle`.
     #[serde(default)]
     pub bundles: BTreeMap<String, PathBuf>,
@@ -294,6 +299,7 @@ impl Config {
             proxy_uid_base: 910000,
             slots: 2,
             own_addresses: vec![],
+            tls_name_check: TlsNameCheck::default(),
             bundles: BTreeMap::new(),
             cap_front: None,
             cap_uid_base: None,
@@ -726,6 +732,27 @@ fn link_probe_name() -> String {
     format!(".hostside-link-probe-{}", std::process::id())
 }
 
+/// The values of `tls_name_check`, as the proxy's `--tls-name-check` takes them. An unknown
+/// value is refused when the config is read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TlsNameCheck {
+    Off,
+    #[default]
+    Log,
+    Enforce,
+}
+
+impl TlsNameCheck {
+    pub const fn word(self) -> &'static str {
+        match self {
+            TlsNameCheck::Off => "off",
+            TlsNameCheck::Log => "log",
+            TlsNameCheck::Enforce => "enforce",
+        }
+    }
+}
+
 /// A prefix `10.0.0.0/8` or `fd00::/8`, as `own_addresses` holds them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cidr {
@@ -802,6 +829,20 @@ slots = 8
         assert_eq!(cfg.slot(3).proxy_uid, 910003);
         assert_eq!(cfg.slot(3).cid, 6);
         assert!(cfg.own_addresses.is_empty());
+        assert_eq!(cfg.tls_name_check, TlsNameCheck::Log, "log until the default is made enforce");
+    }
+
+    #[test]
+    fn tls_name_check_takes_its_three_words_and_no_other() {
+        let with = |value: &str| toml::from_str::<Config>(&(text() + &format!("\ntls_name_check = {value}\n")));
+        for (value, mode) in [("\"off\"", TlsNameCheck::Off), ("\"log\"", TlsNameCheck::Log), ("\"enforce\"", TlsNameCheck::Enforce)] {
+            let cfg = with(value).unwrap();
+            assert_eq!(cfg.tls_name_check, mode);
+            assert_eq!(mode.word(), value.trim_matches('"'));
+        }
+        for bad in ["\"Enforce\"", "\"warn\"", "\"\"", "true", "1"] {
+            assert!(with(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

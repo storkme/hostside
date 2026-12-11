@@ -40,6 +40,7 @@ use tokio::net::{TcpStream, UnixStream};
 
 use crate::proxy::Shared;
 use crate::refusal::Refusal;
+use crate::tls::{self, Verdict};
 
 /// The most payload of a data frame, each way.
 pub const DATA_MAX: usize = 64 << 10;
@@ -75,6 +76,8 @@ pub enum End {
     Shutdown,
     /// A socket could not be cloned for the tunnel's directions.
     Fault,
+    /// The name check refused the first record, for this word.
+    Tls(Refusal),
 }
 
 impl End {
@@ -89,6 +92,7 @@ impl End {
             End::PolicyChanged => "policy_changed",
             End::Shutdown => "shutdown",
             End::Fault => "fault",
+            End::Tls(refusal) => refusal.word(),
         }
     }
 
@@ -97,13 +101,14 @@ impl End {
         match self {
             End::BadFrame => Some(Refusal::BadFrame),
             End::PolicyChanged => Some(Refusal::PolicyChanged),
+            End::Tls(refusal) => Some(refusal),
             _ => None,
         }
     }
 
     /// Whether an `rst` is written to the guest before the close.
     const fn resets_guest(self) -> bool {
-        matches!(self, End::BadFrame | End::OutsideRst | End::PolicyChanged)
+        matches!(self, End::BadFrame | End::OutsideRst | End::PolicyChanged | End::Tls(_))
     }
 
     /// Whether the outside is dropped with a reset rather than closed.
@@ -112,9 +117,21 @@ impl End {
     }
 }
 
+/// The name check of the tunnel's first record (`tls`), as one tunnel has
+/// it: under `enforce` nothing is written to the outside until the record
+/// is whole and passes; under `log` the bytes pass as they come and a copy
+/// is judged.
+pub struct First {
+    pub enforce: bool,
+    /// The name the tunnel was granted for.
+    pub name: String,
+    /// By when the whole record must be in, under `enforce`.
+    pub deadline: tokio::time::Instant,
+}
+
 /// Runs one tunnel until its end, which it logs (the word and the bytes
 /// each way; never a name, an address or a byte).
-pub async fn run(guest: UnixStream, outside: TcpStream, live: &crate::proxy::Live, shared: &Arc<Shared>) -> End {
+pub async fn run(guest: UnixStream, outside: TcpStream, live: &crate::proxy::Live, shared: &Arc<Shared>, first: Option<First>) -> End {
     let guest = guest;
     let outside = outside;
     let counts = Arc::clone(&shared.counts);
@@ -134,7 +151,7 @@ pub async fn run(guest: UnixStream, outside: TcpStream, live: &crate::proxy::Liv
             return End::Fault;
         }
     };
-    let mut up: Option<Up> = Some(Box::pin(uplink(guest_r, outside_w, Arc::clone(&counts))));
+    let mut up: Option<Up> = Some(Box::pin(uplink(guest_r, outside_w, Arc::clone(&counts), first)));
     let mut down: Option<Down> = Some(Box::pin(downlink(outside_r, guest_w, Arc::clone(&counts))));
     let mut stop = Box::pin(live.stop.notified());
     let (mut guest_fin, mut outside_fin) = (false, false);
@@ -164,6 +181,7 @@ pub async fn run(guest: UnixStream, outside: TcpStream, live: &crate::proxy::Liv
                         break 'tunnel Outcome::Teardown(End::GuestClosed);
                     }
                     UpEnd::BadFrame => break 'tunnel Outcome::Teardown(End::BadFrame),
+                    UpEnd::Tls(refusal) => break 'tunnel Outcome::Teardown(End::Tls(refusal)),
                     UpEnd::OutsideFailed => {
                         if outside_fin {
                             break 'tunnel Outcome::Done(End::OutsideFailed);
@@ -230,6 +248,8 @@ enum UpEnd {
     BadFrame,
     /// A write to the outside failed.
     OutsideFailed,
+    /// The first record failed the name check, under `enforce`.
+    Tls(Refusal),
 }
 
 enum DownEnd {
@@ -288,15 +308,21 @@ enum Got {
     Data(usize),
     Fin,
     Rst,
+    /// The guest's connection ended inside a frame, after this many bytes of its payload.
+    Cut(usize),
 }
 
 /// Reads one frame from the guest: its header, judged before a byte of
 /// payload is read, then its payload into `buf`. `Ok(None)` is the guest's
-/// connection ended (at a frame's boundary, or cut inside one); `Err` is a
+/// connection ended at a frame's boundary, `Got::Cut` inside one; `Err` is a
 /// header that is not the tunnel's.
 async fn read_frame(guest: &mut UnixStream, buf: &mut [u8]) -> Result<Option<Got>, ()> {
-    if guest.read_exact(&mut buf[..HEADER]).await.is_err() {
-        return Ok(None);
+    match guest.read(&mut buf[..1]).await {
+        Ok(1) => {}
+        _ => return Ok(None),
+    }
+    if guest.read_exact(&mut buf[1..HEADER]).await.is_err() {
+        return Ok(Some(Got::Cut(0)));
     }
     let len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
     let got = match (len, buf[4]) {
@@ -306,8 +332,13 @@ async fn read_frame(guest: &mut UnixStream, buf: &mut [u8]) -> Result<Option<Got
         _ => return Err(()),
     };
     if let Got::Data(n) = got {
-        if n > 0 && guest.read_exact(&mut buf[HEADER..HEADER + n]).await.is_err() {
-            return Ok(None);
+        // Read by hand, to know how much of a cut payload came.
+        let mut got = 0;
+        while got < n {
+            match guest.read(&mut buf[HEADER + got..HEADER + n]).await {
+                Ok(0) | Err(_) => return Ok(Some(Got::Cut(got))),
+                Ok(m) => got += m,
+            }
         }
     }
     Ok(Some(got))
@@ -315,27 +346,108 @@ async fn read_frame(guest: &mut UnixStream, buf: &mut [u8]) -> Result<Option<Got
 
 /// The guest to the outside, until the guest's fin, its rst, its close, a
 /// bad frame, or the outside's failure.
-async fn uplink(mut guest_r: UnixStream, mut outside_w: TcpStream, counts: Arc<crate::proxy::Counts>) -> (UpEnd, UnixStream, u64) {
+///
+/// With a `first`, the tunnel's first record is checked (`tls`). Under
+/// `enforce` the payloads are held, unwritten, until the record is whole
+/// and passes (then all held is written, in the order it came), or until it
+/// fails or is late: the held bytes are dropped and the tunnel is refused.
+/// Under `log` every payload is written as it arrives, before it is looked
+/// at, and a copy of the first bytes is judged; a failure is counted as a
+/// warning, and the tunnel goes on.
+async fn uplink(mut guest_r: UnixStream, mut outside_w: TcpStream, counts: Arc<crate::proxy::Counts>, mut first: Option<First>) -> (UpEnd, UnixStream, u64) {
     let mut buf = vec![0u8; HEADER + DATA_MAX];
     let mut sent = 0u64;
+    // The first bytes: held under `enforce`, a copy under `log`.
+    let mut seen: Vec<u8> = Vec::new();
+    let mut cut = false;
     let end = loop {
-        match read_frame(&mut guest_r, &mut buf).await {
-            Ok(None) => break UpEnd::Closed,
+        let frame = match &first {
+            Some(f) if f.enforce => match tokio::time::timeout_at(f.deadline, read_frame(&mut guest_r, &mut buf)).await {
+                Ok(frame) => frame,
+                Err(_) => break UpEnd::Tls(Refusal::NotTls),
+            },
+            _ => read_frame(&mut guest_r, &mut buf).await,
+        };
+        match frame {
+            // The guest's end, at a frame's boundary or inside one: a plain close, unless
+            // `enforce` holds some of a first record, which it will never be whole.
+            Ok(None) => {
+                break if first.as_ref().is_some_and(|f| f.enforce) && !seen.is_empty() { UpEnd::Tls(Refusal::NotTls) } else { UpEnd::Closed };
+            }
+            Ok(Some(Got::Cut(partial))) => {
+                // Payload bytes of a first frame that were cut are bytes of a first record that
+                // will never be whole, though none was held.
+                cut = partial > 0;
+                break if first.as_ref().is_some_and(|f| f.enforce) && (cut || !seen.is_empty()) { UpEnd::Tls(Refusal::NotTls) } else { UpEnd::Closed };
+            }
             Err(()) => break UpEnd::BadFrame,
             Ok(Some(Got::Data(n))) => {
-                if outside_w.write_all(&buf[HEADER..HEADER + n]).await.is_err() {
+                let payload = &buf[HEADER..HEADER + n];
+                if let Some(f) = first.as_ref().filter(|f| f.enforce) {
+                    // Only the first record is held, never more than its own 5 + 2^14 bytes:
+                    // what follows it in this frame stays in the frame's buffer, unwritten, and
+                    // goes after the record once it passes.
+                    let mut rest = payload;
+                    let mut verdict = Verdict::More;
+                    while !rest.is_empty() {
+                        let take = tls::wanted(&seen).min(rest.len());
+                        seen.extend_from_slice(&rest[..take]);
+                        rest = &rest[take..];
+                        verdict = tls::verdict(&seen, &f.name);
+                        if verdict != Verdict::More {
+                            break;
+                        }
+                    }
+                    match verdict {
+                        Verdict::More => continue,
+                        Verdict::Fail(word) => break UpEnd::Tls(word),
+                        Verdict::Pass => {}
+                    }
+                    if outside_w.write_all(&seen).await.is_err() || outside_w.write_all(rest).await.is_err() {
+                        break UpEnd::OutsideFailed;
+                    }
+                    let n = (seen.len() + rest.len()) as u64;
+                    sent += n;
+                    counts.egress.fetch_add(n, Ordering::Relaxed);
+                    seen = Vec::new();
+                    first = None;
+                    continue;
+                }
+                if outside_w.write_all(payload).await.is_err() {
                     break UpEnd::OutsideFailed;
                 }
                 sent += n as u64;
                 counts.egress.fetch_add(n as u64, Ordering::Relaxed);
+                if let Some(f) = &first {
+                    seen.extend_from_slice(payload);
+                    match tls::verdict(&seen, &f.name) {
+                        Verdict::More => {}
+                        Verdict::Fail(word) => {
+                            counts.warn(word, &f.name);
+                            first = None;
+                            seen = Vec::new();
+                        }
+                        Verdict::Pass => {
+                            first = None;
+                            seen = Vec::new();
+                        }
+                    }
+                }
             }
             Ok(Some(Got::Fin)) => {
+                if first.as_ref().is_some_and(|f| f.enforce) && !seen.is_empty() {
+                    break UpEnd::Tls(Refusal::NotTls);
+                }
                 let _ = outside_w.shutdown().await;
                 break UpEnd::FinSent;
             }
             Ok(Some(Got::Rst)) => break UpEnd::Rst,
         }
     };
+    // Under `log`, a first record that never became whole is not one.
+    if let Some(f) = first.as_ref().filter(|f| !f.enforce && (cut || !seen.is_empty())) {
+        counts.warn(Refusal::NotTls, &f.name);
+    }
     (end, guest_r, sent)
 }
 
@@ -451,13 +563,15 @@ mod tests {
         assert_eq!(End::BadFrame.refusal(), Some(Refusal::BadFrame));
         assert_eq!(End::PolicyChanged.refusal(), Some(Refusal::PolicyChanged));
         assert_eq!(End::BothFin.refusal(), None);
-        for end in [End::GuestRst, End::GuestClosed, End::BadFrame, End::OutsideRst, End::PolicyChanged, End::Shutdown, End::Fault] {
+        assert_eq!(End::Tls(Refusal::TlsName).refusal(), Some(Refusal::TlsName));
+        assert_eq!(End::Tls(Refusal::NotTls).word(), "not_tls");
+        for end in [End::GuestRst, End::GuestClosed, End::BadFrame, End::OutsideRst, End::PolicyChanged, End::Shutdown, End::Fault, End::Tls(Refusal::TlsEch)] {
             assert!(end.drops_outside(), "{end:?}");
         }
         for end in [End::BothFin, End::OutsideFailed] {
             assert!(!end.drops_outside(), "{end:?}");
         }
-        for end in [End::BadFrame, End::OutsideRst, End::PolicyChanged] {
+        for end in [End::BadFrame, End::OutsideRst, End::PolicyChanged, End::Tls(Refusal::TlsNoName)] {
             assert!(end.resets_guest(), "{end:?}");
         }
         for end in [End::BothFin, End::GuestRst, End::GuestClosed, End::OutsideFailed, End::Shutdown, End::Fault] {

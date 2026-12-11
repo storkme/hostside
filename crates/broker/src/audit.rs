@@ -79,7 +79,7 @@ pub mod outcome {
 /// only `word` labels of `hostside_proxy_refusals_total`, and the only
 /// words a session's row keeps. A word the runner gives that is none of them
 /// is dropped.
-pub const PROXY_WORDS: [&str; 15] = [
+pub const PROXY_WORDS: [&str; 19] = [
     "greeting",
     "command",
     "address_type",
@@ -95,6 +95,10 @@ pub const PROXY_WORDS: [&str; 15] = [
     "policy_changed",
     "bad_frame",
     "cap",
+    "tls_name",
+    "tls_no_name",
+    "tls_ech",
+    "not_tls",
 ];
 
 /// Closed refusal words for capability grants (`R-11`), used for
@@ -160,8 +164,9 @@ pub const DETAILS_MAX: usize = 32 * 1024;
 /// last bound never replaces a session's row.
 pub const NAMES_BYTES_MAX: usize = 20 * 1024;
 pub const CAPS_BYTES_MAX: usize = 8 * 1024;
-/// Room kept for `(others)` when a list is shortened: every closed word with a full count.
-const OTHERS_ROOM: usize = 768;
+/// Room kept for `(others)` when a list is shortened: every closed word with a full count, as
+/// a refusal and as a warning.
+const OTHERS_ROOM: usize = 1536;
 
 /// A session's `names` or `caps` (as [`names`] and [`caps`] give them), within `max` bytes of
 /// JSON. A list over that is shortened, never dropped: the entries something was granted
@@ -174,11 +179,14 @@ pub fn fit(counts: Value, max: usize) -> Value {
     }
     let granted_of = |c: &Value| c.get("granted").and_then(Value::as_u64).unwrap_or(0);
     let (mut granted, mut refused): (u64, BTreeMap<String, u64>) = (0, BTreeMap::new());
+    let mut warned: BTreeMap<String, u64> = BTreeMap::new();
     let mut fold = |c: &Value| {
         granted = granted.saturating_add(granted_of(c));
-        for (word, n) in c.get("refused").and_then(Value::as_object).into_iter().flatten() {
-            let sum = refused.entry(word.clone()).or_default();
-            *sum = sum.saturating_add(n.as_u64().unwrap_or(0));
+        for (words, sums) in [("refused", &mut refused), ("warned", &mut warned)] {
+            for (word, n) in c.get(words).and_then(Value::as_object).into_iter().flatten() {
+                let sum = sums.entry(word.clone()).or_default();
+                *sum = sum.saturating_add(n.as_u64().unwrap_or(0));
+            }
         }
     };
     if let Some(others) = all.remove(OTHERS) {
@@ -198,7 +206,11 @@ pub fn fit(counts: Value, max: usize) -> Value {
             }
         }
     }
-    kept.insert(OTHERS.into(), json!({"granted": granted, "refused": refused}));
+    let mut others = json!({"granted": granted, "refused": refused});
+    if !warned.is_empty() {
+        others["warned"] = json!(warned);
+    }
+    kept.insert(OTHERS.into(), others);
     Value::Object(kept)
 }
 
@@ -320,10 +332,14 @@ fn cap_shaped(s: &str) -> bool {
     s == OTHERS || crate::config::valid_cap_name(s)
 }
 
+/// The only words a `warned` map holds: the name check's four.
+pub const WARNED_WORDS: [&str; 4] = ["tls_name", "tls_no_name", "tls_ech", "not_tls"];
+
 fn sanitize_usage_counts(
     given: &Value,
     shape: fn(&str) -> bool,
     allowed_words: &'static [&'static str],
+    warned_words: &'static [&'static str],
 ) -> (Value, BTreeMap<&'static str, u64>) {
     let mut kept = Map::new();
     let mut by_word: BTreeMap<&'static str, u64> = BTreeMap::new();
@@ -339,25 +355,39 @@ fn sanitize_usage_counts(
                 *sum = sum.saturating_add(n);
             }
         }
-        kept.insert(name.clone(), json!({"granted": granted, "refused": refused}));
+        // What the name check's `log` mode would have refused (HS-71): the same closed words,
+        // kept beside `refused` only when there is one, so a name without any is as it was.
+        let mut warned = Map::new();
+        if let Some(words) = counts.get("warned").and_then(Value::as_object) {
+            for (word, n) in words {
+                let (Some(word), Some(n)) = (warned_words.iter().find(|w| **w == word), n.as_u64()) else { continue };
+                warned.insert(word.to_string(), json!(n));
+            }
+        }
+        let mut entry = json!({"granted": granted, "refused": refused});
+        if !warned.is_empty() {
+            entry["warned"] = Value::Object(warned);
+        }
+        kept.insert(name.clone(), entry);
     }
     (Value::Object(kept), by_word)
 }
 
 /// A session's names as the runner's `last_end.usage.names` gives them,
 /// kept as the proxy's own shape (`{"<name>": {"granted": n, "refused":
-/// {"<word>": n}}}`), and the refusals summed by word. Only name-shaped
+/// {"<word>": n}, "warned": {"<word>": n}}}`, `warned` only when there is
+/// one), and the refusals summed by word (warnings are not refusals). Only name-shaped
 /// keys, the proxy's closed words and whole counts are kept, at most
 /// [`NAMES_MAX`] names.
 pub fn names(given: &Value) -> (Value, BTreeMap<&'static str, u64>) {
-    sanitize_usage_counts(given, name_shaped, &PROXY_WORDS)
+    sanitize_usage_counts(given, name_shaped, &PROXY_WORDS, &WARNED_WORDS)
 }
 
 /// A session's capability counters as `last_end.usage.caps` gives them,
 /// bounded at [`NAMES_MAX`] valid capability names (or `"(others)"`) and
 /// closed [`CAP_WORDS`].
 pub fn caps(given: &Value) -> (Value, BTreeMap<&'static str, u64>) {
-    sanitize_usage_counts(given, cap_shaped, &CAP_WORDS)
+    sanitize_usage_counts(given, cap_shaped, &CAP_WORDS, &[])
 }
 
 #[cfg(test)]
@@ -382,6 +412,36 @@ mod tests {
             kind: "attached".into(),
             timed_out: false,
         }
+    }
+
+    #[test]
+    fn warned_is_kept_by_closed_word_and_folds_into_others() {
+        let given = json!({
+            "a.example.com": {"granted": 2, "refused": {"port": 1}, "warned": {"tls_name": 3, "not_tls": 1, "bogus": 9, "tls_ech": -1}},
+            "b.example.com": {"granted": 1, "refused": {}},
+        });
+        let (kept, refused) = names(&given);
+        assert_eq!(kept["a.example.com"], json!({"granted": 2, "refused": {"port": 1}, "warned": {"tls_name": 3, "not_tls": 1}}));
+        assert_eq!(kept["b.example.com"], json!({"granted": 1, "refused": {}}), "no warned key when there is none");
+        assert_eq!(refused, [("port", 1)].into_iter().collect(), "a warning is not a refusal");
+        // A refusal word is not a warning's: it is dropped, whatever its count.
+        let (kept, _) = names(&json!({"a.example.com": {"granted": 1, "refused": {}, "warned": {"not_allowed": u64::MAX, "tls_ech": 1}}}));
+        assert_eq!(kept["a.example.com"]["warned"], json!({"tls_ech": 1}));
+        let (kept, _) = names(&json!({"a.example.com": {"granted": 1, "refused": {}, "warned": {"not_allowed": u64::MAX}}}));
+        assert!(kept["a.example.com"].get("warned").is_none());
+        // Over the bound, the warnings of the names folded away are summed into `(others)`.
+        let long = |i: usize| format!("{i:03}{}.example.com", "x".repeat(240));
+        let mut all: Map<String, Value> = (0..40).map(|i| (long(i), json!({"granted": 0, "refused": {"not_allowed": 1}, "warned": {"tls_name": 2}}))).collect();
+        all.insert("keep.example.com".into(), json!({"granted": 5, "refused": {}}));
+        let fitted = fit(Value::Object(all), 4096);
+        let others = &fitted[OTHERS];
+        let shown = fitted.as_object().unwrap().len() as u64 - 2;
+        assert_eq!(others["warned"]["tls_name"], json!((40 - shown) * 2));
+        assert_eq!(others["refused"]["not_allowed"], json!(40 - shown));
+        assert!(fitted.get("keep.example.com").is_some());
+        // None to fold: `(others)` has no `warned`.
+        let plain: Map<String, Value> = (0..40).map(|i| (long(i), json!({"granted": 0, "refused": {"not_allowed": 1}}))).collect();
+        assert!(fit(Value::Object(plain), 4096)[OTHERS].get("warned").is_none());
     }
 
     #[test]

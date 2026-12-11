@@ -1656,8 +1656,10 @@ its proxy, which holds the profile's list, and <code>deny-all</code> allows noth
 list of names from a <strong>closed set</strong>, adds profiles of those names to <code>[agents.dev]</code> and to nothing else, with the host
 lists of <code>deploy/config.toml</code>'s example and SPEC.md's table of the profiles agreed so far:</p>
 <div class="table-wrap" tabindex="0"><table><thead><tr><th>name</th><th>allows</th></tr></thead><tbody><tr><td><code>github</code></td><td><code>github.com</code></td></tr><tr><td><code>deps-npm</code></td><td><code>registry.npmjs.org</code></td></tr><tr><td><code>deps-rust</code></td><td><code>index.crates.io</code>, <code>static.crates.io</code></td></tr><tr><td><code>deps-py</code></td><td><code>pypi.org</code>, <code>files.pythonhosted.org</code></td></tr></tbody></table></div>
-<p>No host name comes from the environment: an arbitrary list is a different decision. The value is checked on the host
-before Docker: its whole characters first, then each name against the set, no duplicate, no empty element, at most the four;
+<p>No host name comes from the environment. A host list comes only from the closed set above or from the file named by
+<code>HOSTSIDE_HOLD_PROFILES_FILE</code> (below), which is the operator's own decision, a file they keep. The value is checked on
+the host before Docker: its whole characters first, then each name against the set (and the file's profiles), no
+duplicate, no empty element, at most the four of the set, or twenty with a file (its sixteen profiles and the four);
 unset is none, as ever, and <strong>set but empty is refused</strong>. <code>dev</code> has <code>widen = "own-profiles"</code> (<code>switch</code> before
 2026-12-06), so a client puts a
 sandbox on one of them, and back to <code>deny-all</code>, with <code>PUT /v1/sandboxes/&lt;name&gt;/profile</code> <code>{"profile": "github"}</code> (or
@@ -1692,6 +1694,37 @@ The image has <code>curl</code>, <code>git</code>, <code>npm</code>, <code>pnpm<
 <code>scripts/dev_stack_profiles_check.py</code> is a check by hand of <code>github</code> (it makes real requests to one public repository, and with <code>--deps</code> a handful more to the registries' hosts, so
 it is in no proof and no CI): a clone fails on <code>deny-all</code>, works on <code>github</code>, another host fails on <code>github</code> (the proxy
 refuses; the guest has no DNS), and the clone fails again after the switch back.</p>
+<h4 id="three-optional-settings-for-a-consumer-of-the-held-stack">Three optional settings for a consumer of the held stack</h4>
+<p>A tool that runs agent CLIs in the guests needs more than the closed set gives. These three settings, each optional and
+each only with <code>HOSTSIDE_HOLD=1</code>, are checked on the host before Docker, and a wrong value is a one-line
+<code>kvm_proof.sh: ...</code> and exit 1. What the consumer's own settings name (its vendors' host lists, its token names, its CLI
+files) stays in the consumer's repository.</p>
+<p><code>HOSTSIDE_HOLD_PROFILES_FILE=PATH</code>, an absolute path of a TOML file of the host, holds <code>[profiles.&lt;name&gt;]</code> tables, each
+<code>allow = ["host", ...]</code> and optionally <code>open_secs = N</code>, and nothing else. Its names may then stand in
+<code>HOSTSIDE_HOLD_PROFILES</code> beside the closed set. A name is the broker's profile-name rule (<code>A-Z a-z 0-9 _ -</code>, 1 to 128),
+is not <code>deny-all</code> or one of the four, and at most sixteen are defined. Each host is a lowercase DNS name of two or more
+labels (<code>a-z 0-9 -</code>, a label at most 63, the name at most 253), none twice, because it is written into TOML and into the
+proxy's list. <code>open_secs</code> is a whole number, 301 to 86400 (more than the sweep's 300 s warning, as for
+<code>HOSTSIDE_HOLD_PROFILE_OPEN_SECS</code>, which keeps applying to the <code>deps-*</code> profiles of the set and never to the file's). The file is refused
+if it does nothing: <code>HOSTSIDE_HOLD_PROFILES</code> must name at least one of its profiles, and a name that is neither in the set nor
+in the file is refused, as an unknown name always was. The file is read once, on the host, where it is checked: the container
+is handed the listed profiles as that check passed them (JSON in <code>HOSTSIDE_HOLD_FILE_PROFILES</code>), never the file. The start then
+checks that <code>dev</code> has each file profile with exactly the file's <code>allow</code> and <code>open_secs</code>, and nothing else in it.</p>
+<p><code>HOSTSIDE_HOLD_SECRET_ENV_ALLOW=NAME,NAME</code> writes <code>secret_env_allow = ["NAME", ...]</code> on <code>[agents.dev]</code>: the names a
+command's <code>env</code> may carry a secret under. The broker's rules hold on the host: 1 to 16 names, each
+<code>^[A-Za-z_][A-Za-z0-9_]{0,63}$</code>, case-sensitive, none twice; set but empty is refused. Unset, <code>dev</code> has no
+<code>secret_env_allow</code> and the start checks that it has none; set, the start checks that it is exactly the list, in its order.</p>
+<p><code>HOSTSIDE_HOLD_BUNDLE_DIR=PATH</code>, an absolute path of a directory of the host, with <code>HOSTSIDE_CLAUDE_BIN</code> (refused without it:
+the bundle is made only with it), puts the directory's contents on the bundle disk beside <code>claude</code>, at the same relative paths
+(<code>/opt/bundle/&lt;path&gt;</code> in a guest). It is mounted read-only at <code>/host/bundle-extra</code>. A top-level entry named <code>claude</code> is refused
+(it would shadow the CLI), and the CLI is copied last, over anything of that name. Symlinks are copied as symlinks and never
+followed, so nothing outside the directory is read: each is followed on the host as a guest will follow it, step by step and link by link,
+and must never leave the directory on the way, so that in a guest it points where it did on the host; an absolute one, one
+that climbs out (even to come back in), one that passes through a file or points to nothing, an unreadable entry, and anything that is
+not a file, a directory or a symlink are refused with the path. The files
+are owned by root, as the CLI is, with their modes. The disk is sized from the contents: (the CLI and the contents, each
+file rounded up to 4 KiB, and 16 KiB more for each entry, which keeps ext4's inodes ahead of a tree of many small files; a tree that grows past the disk after the check makes the disk's build fail, and the stack does not start) x 1.25 + 64 MiB, rounded up, never under 640, at most 16384; without the directory it is the 640M
+it always was.</p>
 <h4 id="mcp-through-the-held-stack">MCP through the held stack</h4>
 <p>The held stack also carries MCP (the streamable-HTTP transport) both ways, with
 <a href="https://github.com/storkme/hostside/blob/main/scripts/mock_mcp.py">scripts/mock_mcp.py</a> standing in for the server. <strong>The capability names
@@ -1864,7 +1897,7 @@ limits, descriptions), the nine prefixes, the descriptions, no <code>repos</code
 <code>allow_delete</code> or <code>protected_refs</code> on a <code>gh</code> capability (with <code>HOSTSIDE_HOLD_PROTECTED_REFS</code>: <code>protected_refs</code> on <code>git.push</code> and on no other, exactly <code>refs/heads/main</code>, <code>refs/heads/master</code> and then the names given, in that order), <code>dev</code>'s repository grants, exactly the list given and in its order, in the broker's grants, <code>dev</code>'s <code>timeout_max_ms</code> (what
 <code>HOSTSIDE_HOLD_SESSION_MAX_SECS</code> asked, and no more than the runner's pinned <code>max_lifetime_secs</code>) and <code>extend_max_ms</code> (300000), that
 pin itself in the runner's config, the
-<code>dev</code>'s profiles (exactly the names of <code>HOSTSIDE_HOLD_PROFILES</code>, each with exactly its hosts, and no other), the
+<code>dev</code>'s profiles (exactly the names of <code>HOSTSIDE_HOLD_PROFILES</code>, each with exactly its hosts, those of a file profile as the file says, and no other), <code>dev</code>'s <code>secret_env_allow</code> (exactly <code>HOSTSIDE_HOLD_SECRET_ENV_ALLOW</code>, or absent), the
 sets <code>read</code> (which must be there) and <code>think</code> free of <code>git.push</code> and the writing <code>github.pr</code> grants and <code>think</code> there if and only
 if <code>agent</code> is, and the gateway's one host agent holding <code>jira.mcp</code> alone (with <code>HOSTSIDE_HOLD_HOST_PR=1</code>: <code>jira.mcp</code> and
 <code>github.pr</code> and no other, the second a scope alone, with exactly the repository list and the prefix, and equal to the

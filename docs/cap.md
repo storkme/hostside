@@ -1834,8 +1834,10 @@ lists of `deploy/config.toml`'s example and SPEC.md's table of the profiles agre
 | `deps-rust` | `index.crates.io`, `static.crates.io` |
 | `deps-py` | `pypi.org`, `files.pythonhosted.org` |
 
-No host name comes from the environment: an arbitrary list is a different decision. The value is checked on the host
-before Docker: its whole characters first, then each name against the set, no duplicate, no empty element, at most the four;
+No host name comes from the environment. A host list comes only from the closed set above or from the file named by
+`HOSTSIDE_HOLD_PROFILES_FILE` (below), which is the operator's own decision, a file they keep. The value is checked on
+the host before Docker: its whole characters first, then each name against the set (and the file's profiles), no
+duplicate, no empty element, at most the four of the set, or twenty with a file (its sixteen profiles and the four);
 unset is none, as ever, and **set but empty is refused**. `dev` has `widen = "own-profiles"` (`switch` before
 2026-12-06), so a client puts a
 sandbox on one of them, and back to `deny-all`, with `PUT /v1/sandboxes/<name>/profile` `{"profile": "github"}` (or
@@ -1871,6 +1873,42 @@ The image has `curl`, `git`, `npm`, `pnpm` and `node`, `cargo` and `rustc`, `pip
 `scripts/dev_stack_profiles_check.py` is a check by hand of `github` (it makes real requests to one public repository, and with `--deps` a handful more to the registries' hosts, so
 it is in no proof and no CI): a clone fails on `deny-all`, works on `github`, another host fails on `github` (the proxy
 refuses; the guest has no DNS), and the clone fails again after the switch back.
+
+#### Three optional settings for a consumer of the held stack
+
+A tool that runs agent CLIs in the guests needs more than the closed set gives. These three settings, each optional and
+each only with `HOSTSIDE_HOLD=1`, are checked on the host before Docker, and a wrong value is a one-line
+`kvm_proof.sh: ...` and exit 1. What the consumer's own settings name (its vendors' host lists, its token names, its CLI
+files) stays in the consumer's repository.
+
+`HOSTSIDE_HOLD_PROFILES_FILE=PATH`, an absolute path of a TOML file of the host, holds `[profiles.<name>]` tables, each
+`allow = ["host", ...]` and optionally `open_secs = N`, and nothing else. Its names may then stand in
+`HOSTSIDE_HOLD_PROFILES` beside the closed set. A name is the broker's profile-name rule (`A-Z a-z 0-9 _ -`, 1 to 128),
+is not `deny-all` or one of the four, and at most sixteen are defined. Each host is a lowercase DNS name of two or more
+labels (`a-z 0-9 -`, a label at most 63, the name at most 253), none twice, because it is written into TOML and into the
+proxy's list. `open_secs` is a whole number, 301 to 86400 (more than the sweep's 300 s warning, as for
+`HOSTSIDE_HOLD_PROFILE_OPEN_SECS`, which keeps applying to the `deps-*` profiles of the set and never to the file's). The file is refused
+if it does nothing: `HOSTSIDE_HOLD_PROFILES` must name at least one of its profiles, and a name that is neither in the set nor
+in the file is refused, as an unknown name always was. The file is read once, on the host, where it is checked: the container
+is handed the listed profiles as that check passed them (JSON in `HOSTSIDE_HOLD_FILE_PROFILES`), never the file. The start then
+checks that `dev` has each file profile with exactly the file's `allow` and `open_secs`, and nothing else in it.
+
+`HOSTSIDE_HOLD_SECRET_ENV_ALLOW=NAME,NAME` writes `secret_env_allow = ["NAME", ...]` on `[agents.dev]`: the names a
+command's `env` may carry a secret under. The broker's rules hold on the host: 1 to 16 names, each
+`^[A-Za-z_][A-Za-z0-9_]{0,63}$`, case-sensitive, none twice; set but empty is refused. Unset, `dev` has no
+`secret_env_allow` and the start checks that it has none; set, the start checks that it is exactly the list, in its order.
+
+`HOSTSIDE_HOLD_BUNDLE_DIR=PATH`, an absolute path of a directory of the host, with `HOSTSIDE_CLAUDE_BIN` (refused without it:
+the bundle is made only with it), puts the directory's contents on the bundle disk beside `claude`, at the same relative paths
+(`/opt/bundle/<path>` in a guest). It is mounted read-only at `/host/bundle-extra`. A top-level entry named `claude` is refused
+(it would shadow the CLI), and the CLI is copied last, over anything of that name. Symlinks are copied as symlinks and never
+followed, so nothing outside the directory is read: each is followed on the host as a guest will follow it, step by step and link by link,
+and must never leave the directory on the way, so that in a guest it points where it did on the host; an absolute one, one
+that climbs out (even to come back in), one that passes through a file or points to nothing, an unreadable entry, and anything that is
+not a file, a directory or a symlink are refused with the path. The files
+are owned by root, as the CLI is, with their modes. The disk is sized from the contents: (the CLI and the contents, each
+file rounded up to 4 KiB, and 16 KiB more for each entry, which keeps ext4's inodes ahead of a tree of many small files; a tree that grows past the disk after the check makes the disk's build fail, and the stack does not start) x 1.25 + 64 MiB, rounded up, never under 640, at most 16384; without the directory it is the 640M
+it always was.
 
 #### MCP through the held stack
 
@@ -2095,7 +2133,7 @@ limits, descriptions), the nine prefixes, the descriptions, no `repos`, `tag_pre
 `allow_delete` or `protected_refs` on a `gh` capability (with `HOSTSIDE_HOLD_PROTECTED_REFS`: `protected_refs` on `git.push` and on no other, exactly `refs/heads/main`, `refs/heads/master` and then the names given, in that order), `dev`'s repository grants, exactly the list given and in its order, in the broker's grants, `dev`'s `timeout_max_ms` (what
 `HOSTSIDE_HOLD_SESSION_MAX_SECS` asked, and no more than the runner's pinned `max_lifetime_secs`) and `extend_max_ms` (300000), that
 pin itself in the runner's config, the
-`dev`'s profiles (exactly the names of `HOSTSIDE_HOLD_PROFILES`, each with exactly its hosts, and no other), the
+`dev`'s profiles (exactly the names of `HOSTSIDE_HOLD_PROFILES`, each with exactly its hosts, those of a file profile as the file says, and no other), `dev`'s `secret_env_allow` (exactly `HOSTSIDE_HOLD_SECRET_ENV_ALLOW`, or absent), the
 sets `read` (which must be there) and `think` free of `git.push` and the writing `github.pr` grants and `think` there if and only
 if `agent` is, and the gateway's one host agent holding `jira.mcp` alone (with `HOSTSIDE_HOLD_HOST_PR=1`: `jira.mcp` and
 `github.pr` and no other, the second a scope alone, with exactly the repository list and the prefix, and equal to the

@@ -92,13 +92,15 @@
 #   HOSTSIDE_HOLD_PROFILES   with HOSTSIDE_HOLD: network profiles for the agent `dev`, which has only `deny-all` without
 #                      this (the guest has no network device; every connection goes by name through a proxy
 #                      that holds the profile's list). A comma list, each at most once, from a CLOSED set,
+#                      (and, with HOSTSIDE_HOLD_PROFILES_FILE below, the profiles of that file),
 #                      with the host lists of deploy/config.toml's example and SPEC.md's table:
 #                        github     github.com
 #                        deps-npm   registry.npmjs.org
 #                        deps-rust  index.crates.io, static.crates.io
 #                        deps-py    pypi.org, files.pythonhosted.org
 #                      Unset: none, as ever; set but empty is refused. No host name comes from the
-#                      environment: an arbitrary list is another decision. They are written into
+#                      environment: a host list comes only from the set above or from the file named by
+#                      HOSTSIDE_HOLD_PROFILES_FILE (the operator's own decision, a file they keep). They are written into
 #                      [agents.dev] only (it already has widen = "own-profiles": a client moves a sandbox
 #                      between them and deny-all with PUT /v1/sandboxes/<name>/profile, or names one in a
 #                      create, which a create's git source needs for its host). An allowlist with the
@@ -109,6 +111,26 @@
 #                      renew a window without cutting it), at the sweep's next pass (every 120 s). The pattern: fetch under the
 #                      allowlist, tighten to deny-all, then run. Real network: a guest on a profile
 #                      reaches the real host, with no credential of yours.
+#   HOSTSIDE_HOLD_PROFILES_FILE  with HOSTSIDE_HOLD: an absolute path (A-Z a-z 0-9 . _ / + -) of a TOML file of the host with
+#                      [profiles.<name>] tables, each `allow = ["host", ...]` and optionally `open_secs = N`, and nothing else.
+#                      Its names may be used in HOSTSIDE_HOLD_PROFILES beside the set above (a name is the broker's rule,
+#                      A-Z a-z 0-9 _ -, and not deny-all or one of the four; at most 16 are defined, so the list is at most 20).
+#                      A host is a lowercase DNS name of 2+ labels (a-z 0-9 -, a label at most 63, the name at most 253), none
+#                      twice; open_secs is 301 to 86400. HOSTSIDE_HOLD_PROFILES must name at least one of the file's profiles
+#                      (a file that does nothing is refused), and a name in neither the set nor the file is refused.
+#                      Checked on the host by scripts/hold_inputs_check.py, which hands the container the listed profiles
+#                      as JSON (HOSTSIDE_HOLD_FILE_PROFILES): the file is read once, on the host, and not mounted.
+#                      HOSTSIDE_HOLD_PROFILE_OPEN_SECS still applies to the deps-* profiles of the set alone.
+#   HOSTSIDE_HOLD_SECRET_ENV_ALLOW  with HOSTSIDE_HOLD: NAME,NAME... become `secret_env_allow = [...]` on [agents.dev]: the broker's
+#                      rules (1 to 16 names, each ^[A-Za-z_][A-Za-z0-9_]{0,63}$, case-sensitive, none twice). Unset: no line
+#                      (and the start checks there is none); set but empty is refused.
+#   HOSTSIDE_HOLD_BUNDLE_DIR  with HOSTSIDE_HOLD and HOSTSIDE_CLAUDE_BIN (refused without it): an absolute path (same characters
+#                      as above) of a directory of the host whose contents are copied onto the claude bundle disk beside
+#                      `claude`, at the same relative paths (/opt/bundle/<path> in a guest), read-only at /host/bundle-extra.
+#                      Symlinks are copied as symlinks, never followed: each must resolve, step by step, without leaving the
+#                      directory (an absolute one, one that climbs out or points to nothing is an error naming it); an unreadable entry is an
+#                      error; a top-level `claude` is refused (and the CLI is copied last, over anything of that name). The disk is (CLI + contents, in 4 KiB blocks,
+#                      + 16 KiB an entry for its inode) x 1.25 + 64 MiB, never under 640 (so without the directory it is 640M as ever), at most 16384.
 #   HOSTSIDE_HOLD_PROFILE_OPEN_SECS  with HOSTSIDE_HOLD and a deps-* name in HOSTSIDE_HOLD_PROFILES: the `open_secs` of the
 #                      deps-* profiles only (not `github`): how long a sandbox may stay off deny-all
 #                      before the sweep's cut, in place of 900. Whole seconds, 301 to 86400 (the
@@ -536,8 +558,18 @@ PYEOF
     # HOSTSIDE_CLAUDE_BIN: the CLI is the one file of a bundle, a read-only disk of its own.
     if [ -e /host/claude ]; then
         mkdir -p /tmp/claude-root
+        # HOSTSIDE_HOLD_BUNDLE_DIR (the host has checked the tree: relative symlinks that stay inside it, none dangling, no
+        # top-level `claude`): its contents beside the CLI at the same relative paths, owned by root as the CLI is, modes
+        # kept. Symlinks are copied as symlinks and never followed here, so nothing outside the directory is read. The CLI
+        # goes in last, over anything of that name. The disk is the size the host worked out, else 640M as ever (a tree
+        # that grows past the disk after the check makes mke2fs fail, and the stack does not start).
+        if [ -d /host/bundle-extra ]; then
+            cp -R --no-dereference --preserve=mode,links /host/bundle-extra/. /tmp/claude-root/
+            rm -rf /tmp/claude-root/claude
+            chmod 0755 /tmp/claude-root   # the copy gives it the host directory's mode (a mktemp -d is 0700): /opt/bundle stays open
+        fi
         cp /host/claude /tmp/claude-root/claude
-        mke2fs -q -d /tmp/claude-root -t ext4 -F -b 4096 /var/lib/hostside-runner/images/claude-bundle.ext4 640M
+        mke2fs -q -d /tmp/claude-root -t ext4 -F -b 4096 /var/lib/hostside-runner/images/claude-bundle.ext4 "${HOSTSIDE_HOLD_BUNDLE_MB:-640}M"
         rm -rf /tmp/claude-root
         chown 0:0 /var/lib/hostside-runner/images/claude-bundle.ext4
         chmod 0444 /var/lib/hostside-runner/images/claude-bundle.ext4
@@ -727,6 +759,11 @@ EOF
         dev_work="$dev_read"', "git.push", "github.pr", "github.pr.comment", "github.pr.close", "github.pr.update"'
         dev_agent_set=""
         dev_bundle=""
+        # HOSTSIDE_HOLD_SECRET_ENV_ALLOW: the host has checked every name (A-Za-z0-9_ only, so nothing here can expand or end a string).
+        dev_secret_env=""
+        if [ -n "${HOSTSIDE_HOLD_SECRET_ENV_ALLOW:-}" ]; then
+            dev_secret_env="secret_env_allow = [\"${HOSTSIDE_HOLD_SECRET_ENV_ALLOW//,/\", \"}\"]"
+        fi
         if [ "${HOSTSIDE_HOLD_TOOLS_IN_SETS:-}" = 1 ]; then
             dev_read="$dev_read"', "tools.mcp"'
             dev_work="$dev_work"', "tools.mcp"'
@@ -756,6 +793,7 @@ persistent_allowed = true
 max_persistent = ${HOSTSIDE_HOLD_KEPT_MAX:-2}
 workspaces_max = $(( ${HOSTSIDE_HOLD_KEPT_MAX:-2} + ${HOSTSIDE_HOLD_RUNNING_MAX:-2} ))
 $dev_bundle
+$dev_secret_env
 grant_sets = { read = [$dev_read], work = [$dev_work], tools = ["tools.mcp"]$dev_agent_set }
 
 [agents.dev.grants."git.fetch"]
@@ -817,11 +855,26 @@ EOF
                     deps-npm)  hold_hosts='"registry.npmjs.org"' ;;
                     deps-rust) hold_hosts='"index.crates.io", "static.crates.io"' ;;
                     deps-py)   hold_hosts='"pypi.org", "files.pythonhosted.org"' ;;
-                    *) echo "kvm_proof.sh: HOSTSIDE_HOLD_PROFILES: no profile $hold_p" >&2; exit 1 ;;
+                    *) hold_hosts= ;;
                 esac
                 hold_open=
-                case "$hold_p" in deps-*) [ -z "${HOSTSIDE_HOLD_PROFILE_OPEN_SECS:-}" ] || hold_open=", open_secs = $HOSTSIDE_HOLD_PROFILE_OPEN_SECS" ;; esac
-                echo "profiles.$hold_p = { allow = [$hold_hosts]$hold_open }" >> /tmp/dev-profiles.toml
+                case "$hold_p" in deps-npm|deps-rust|deps-py) [ -z "${HOSTSIDE_HOLD_PROFILE_OPEN_SECS:-}" ] || hold_open=", open_secs = $HOSTSIDE_HOLD_PROFILE_OPEN_SECS" ;; esac
+                if [ -n "$hold_hosts" ]; then
+                    echo "profiles.$hold_p = { allow = [$hold_hosts]$hold_open }" >> /tmp/dev-profiles.toml
+                elif [ -n "${HOSTSIDE_HOLD_FILE_PROFILES:-}" ]; then
+                    # A profile of HOSTSIDE_HOLD_PROFILES_FILE, as the host checked it (strict host names, open_secs 301..86400)
+                    # and passed it, as JSON in HOSTSIDE_HOLD_FILE_PROFILES: the file itself is not read here.
+                    python3 -I -c '
+import json, os, sys
+t = json.loads(os.environ["HOSTSIDE_HOLD_FILE_PROFILES"])[sys.argv[1]]
+line = "profiles." + sys.argv[1] + " = { allow = [" + ", ".join(json.dumps(h) for h in t["allow"]) + "]"
+if "open_secs" in t:
+    line += ", open_secs = " + str(int(t["open_secs"]))
+print(line + " }")
+' "$hold_p" >> /tmp/dev-profiles.toml || { echo "kvm_proof.sh: HOSTSIDE_HOLD_PROFILES: no profile $hold_p" >&2; exit 1; }
+                else
+                    echo "kvm_proof.sh: HOSTSIDE_HOLD_PROFILES: no profile $hold_p" >&2; exit 1
+                fi
             done
             awk 'BEGIN { inside = 0 }
                  /^\[/ { inside = ($0 == "[agents.dev]") }
@@ -838,7 +891,7 @@ EOF
 [agents.dev.grants."model.count_tokens"]
 EOF
         fi
-        unset dev_read dev_work dev_agent_set dev_bundle
+        unset dev_read dev_work dev_agent_set dev_bundle dev_secret_env
     fi
 
     # HOSTSIDE_CLAUDE_BIN: the agent that runs the CLI, with the bundle that holds it and the two model grants.
@@ -1261,6 +1314,8 @@ EOF
         menu_check=(/host/scripts/hold_menu_check.py /etc/hostside-gateway/config.toml /etc/hostside/config.toml "$gh_word" "$model_word" "$GH_PREFIX" "$GH_REPO")
         menu_check+=(--sizes "${HOSTSIDE_HOLD_MEM_MB_MAX:-}" "${HOSTSIDE_HOLD_DISK_MB_MAX:-}" --counts "${HOSTSIDE_HOLD_RUNNING_MAX:-}" "${HOSTSIDE_HOLD_KEPT_MAX:-}")
         menu_check+=(--profiles "${HOSTSIDE_HOLD_PROFILES:-}" --open-secs "${HOSTSIDE_HOLD_PROFILE_OPEN_SECS:-}")
+        [ -z "${HOSTSIDE_HOLD_FILE_PROFILES:-}" ] || menu_check+=(--file-profiles "$HOSTSIDE_HOLD_FILE_PROFILES")
+        [ -z "${HOSTSIDE_HOLD_SECRET_ENV_ALLOW:-}" ] || menu_check+=(--secret-env-allow "$HOSTSIDE_HOLD_SECRET_ENV_ALLOW")
         menu_check+=(--session-max-ms "${HOSTSIDE_HOLD_SESSION_MS:-1800000}" --runner-toml /etc/hostside/runner.toml "$HOLD_RUNNER_LIFETIME_SECS")
         [ -z "${HOSTSIDE_HOLD_GH_APP_ID:-}" ] || menu_check+=(--gh "$HOSTSIDE_HOLD_GH_APP_ID" "${HOSTSIDE_HOLD_GH_INSTALLATION%%=*}" "${HOSTSIDE_HOLD_GH_INSTALLATION#*=}")
         [ -z "${HOSTSIDE_HOLD_MODEL_BASE:-}" ] || menu_check+=(--model "$HOSTSIDE_HOLD_MODEL_BASE" "$HOSTSIDE_HOLD_MODEL_PER_DAY")
@@ -1503,7 +1558,7 @@ protected  refs/heads/main, refs/heads/master, ${HOSTSIDE_HOLD_PROTECTED_REFS//,
            no sandbox can write these, whatever the prefix allows: git.push refuses the whole push (\"the ref is protected\"); GET /_grants
            shows them as git.push's push.protected_refs."
     profiles_text="deny-all is the default; dev may switch to its own profiles (widen own-profiles), none are defined here (HOSTSIDE_HOLD_PROFILES)"
-    [ -z "${HOSTSIDE_HOLD_PROFILES:-}" ] || profiles_text="deny-all is the default; dev may switch to its own (widen own-profiles): ${HOSTSIDE_HOLD_PROFILES//,/, } (HOSTSIDE_HOLD_PROFILES). Each is an allowlist of hosts, not a closed network; the sweep cuts one back to deny-all 900 s after the network left deny-all (the deps-* profiles: see below when HOSTSIDE_HOLD_PROFILE_OPEN_SECS is set), at its next pass (every 120 s), whatever runs; a client cannot renew the window, only cut and reopen"
+    [ -z "${HOSTSIDE_HOLD_PROFILES:-}" ] || profiles_text="deny-all is the default; dev may switch to its own (widen own-profiles): ${HOSTSIDE_HOLD_PROFILES//,/, } (HOSTSIDE_HOLD_PROFILES). Each is an allowlist of hosts, not a closed network; the sweep cuts one back to deny-all 900 s after the network left deny-all (the deps-* profiles: see below when HOSTSIDE_HOLD_PROFILE_OPEN_SECS is set; a profile of HOSTSIDE_HOLD_PROFILES_FILE has its own open_secs if it gives one), at its next pass (every 120 s), whatever runs; a client cannot renew the window, only cut and reopen"
     [ -z "${HOSTSIDE_HOLD_PROFILE_OPEN_SECS:-}" ] || profiles_text="$profiles_text; HOSTSIDE_HOLD_PROFILE_OPEN_SECS=$HOSTSIDE_HOLD_PROFILE_OPEN_SECS makes that window $HOSTSIDE_HOLD_PROFILE_OPEN_SECS s for the deps-* profiles (github keeps 900)"
     if [ "${HOSTSIDE_HOLD_TOOLS_IN_SETS:-}" = 1 ]; then
         sets_text='sets       read = git.fetch github.pr.read github.pr.reviews github.pr.review-comments github.pr.comments + tools.mcp
@@ -1772,25 +1827,47 @@ if [ -n "${HOSTSIDE_HOLD:-}" ]; then
             printf -v "HOLD_$hold_k" %s "$hold_val"
         fi
     done
-    # dev's network profiles: a comma list of names from a closed set, each at most once, four at most. Unset is none, as
-    # always; set but empty is refused (a line `HOSTSIDE_HOLD_PROFILES=` is more likely a mistake than a request for none).
+    # dev's network profiles: a comma list of names, each at most once, from a closed set of four (github deps-npm deps-rust
+    # deps-py) and, with HOSTSIDE_HOLD_PROFILES_FILE, from the profiles that file defines (at most 16 of them, so the list is at
+    # most 20: the only cap there is, since the broker has none). Unset is none, as always; set but empty is refused (a line
+    # `HOSTSIDE_HOLD_PROFILES=` is more likely a mistake than a request for none).
+    HOLD_PFILE=
+    HOLD_FILE_PROFILES=
+    if [ "${HOSTSIDE_HOLD_PROFILES_FILE+set}" = set ]; then
+        HOLD_PFILE=$HOSTSIDE_HOLD_PROFILES_FILE
+        case "$HOLD_PFILE" in
+            /*) ;;
+            *) echo "kvm_proof.sh: HOSTSIDE_HOLD_PROFILES_FILE must be an absolute path to a file (got '$HOLD_PFILE')" >&2; exit 1 ;;
+        esac
+        case "$HOLD_PFILE" in
+            *[!A-Za-z0-9._/+-]*) echo "kvm_proof.sh: HOSTSIDE_HOLD_PROFILES_FILE may hold only the characters A-Z a-z 0-9 . _ / + - (it is named in the messages the start prints)" >&2; exit 1 ;;
+        esac
+        [ -n "${HOSTSIDE_HOLD_PROFILES:-}" ] || { echo "kvm_proof.sh: HOSTSIDE_HOLD_PROFILES_FILE goes with HOSTSIDE_HOLD_PROFILES naming at least one of its profiles; alone it would do nothing" >&2; exit 1; }
+    fi
     HOLD_PROFILES=
     if [ "${HOSTSIDE_HOLD_PROFILES+set}" = set ]; then
         HOLD_PROFILES=$HOSTSIDE_HOLD_PROFILES
         hold_prof_msg="HOSTSIDE_HOLD_PROFILES is a comma-separated list, each at most once, of: github deps-npm deps-rust deps-py (got '$HOLD_PROFILES')"
+        [ -z "$HOLD_PFILE" ] || hold_prof_msg="HOSTSIDE_HOLD_PROFILES is a comma-separated list, each at most once, of: github deps-npm deps-rust deps-py and the profiles of HOSTSIDE_HOLD_PROFILES_FILE (got '$HOLD_PROFILES')"
         case "$HOLD_PROFILES" in
-            ''|*[!a-z,-]*|,*|*,|*,,*) echo "kvm_proof.sh: $hold_prof_msg" >&2; exit 1 ;;
+            ''|,*|*,|*,,*) echo "kvm_proof.sh: $hold_prof_msg" >&2; exit 1 ;;
         esac
+        if [ -n "$HOLD_PFILE" ]; then
+            case "$HOLD_PROFILES" in *[!A-Za-z0-9_,-]*) echo "kvm_proof.sh: $hold_prof_msg" >&2; exit 1 ;; esac
+        else
+            case "$HOLD_PROFILES" in *[!a-z,-]*) echo "kvm_proof.sh: $hold_prof_msg" >&2; exit 1 ;; esac
+        fi
         hold_seen=,
         IFS=, read -r -a hold_names <<< "$HOLD_PROFILES"
         for hold_n in "${hold_names[@]}"; do
             case "$hold_n" in
                 github|deps-npm|deps-rust|deps-py) ;;
-                *) echo "kvm_proof.sh: $hold_prof_msg" >&2; exit 1 ;;
+                *) [ -n "$HOLD_PFILE" ] || { echo "kvm_proof.sh: $hold_prof_msg" >&2; exit 1; } ;;   # with the file: its checker below says
             esac
             case "$hold_seen" in *,"$hold_n",*) echo "kvm_proof.sh: $hold_prof_msg" >&2; exit 1 ;; esac
             hold_seen="$hold_seen$hold_n,"
         done
+        [ -z "$HOLD_PFILE" ] || HOLD_FILE_PROFILES=$(python3 -I "$ROOT/scripts/hold_inputs_check.py" profiles "$HOLD_PFILE" "$HOLD_PROFILES") || exit 1
     fi
     # The window a deps-* profile may stay open (its open_secs): whole seconds, more than the sweep's warning (300), to 86400; only
     # with a deps-* profile (else it would be ignored, which is worse than refused); set but empty is refused.
@@ -1806,9 +1883,46 @@ if [ -n "${HOSTSIDE_HOLD:-}" ]; then
             exit 1
         fi
         case ",$HOLD_PROFILES," in
-            *,deps-*) ;;
+            *,deps-npm,*|*,deps-rust,*|*,deps-py,*) ;;
             *) echo "kvm_proof.sh: HOSTSIDE_HOLD_PROFILE_OPEN_SECS goes with a deps-* profile in HOSTSIDE_HOLD_PROFILES; without one it would be ignored" >&2; exit 1 ;;
         esac
+    fi
+    # dev's secret_env_allow (the names a command's env may carry a secret under): a comma list the broker's own rules hold
+    # (crates/broker/src/config.rs): 1 to 16 names, each ^[A-Za-z_][A-Za-z0-9_]{0,63}$ (case-sensitive), none twice. Only a
+    # name that passed goes into the container and from there into a TOML line. Unset: no line; set but empty is refused.
+    HOLD_SECRET_ENV=
+    if [ "${HOSTSIDE_HOLD_SECRET_ENV_ALLOW+set}" = set ]; then
+        HOLD_SECRET_ENV=$HOSTSIDE_HOLD_SECRET_ENV_ALLOW
+        hold_se_msg="HOSTSIDE_HOLD_SECRET_ENV_ALLOW is a comma-separated list of 1 to 16 variable names, each [A-Za-z_][A-Za-z0-9_]* of at most 64 bytes and at most once, case-sensitive (got ${#HOLD_SECRET_ENV} bytes)"
+        case "$HOLD_SECRET_ENV" in
+            ''|,*|*,|*,,*|*[!A-Za-z0-9_,]*) echo "kvm_proof.sh: $hold_se_msg" >&2; exit 1 ;;
+        esac
+        IFS=, read -r -a hold_se_names <<< "$HOLD_SECRET_ENV"
+        [ "${#hold_se_names[@]}" -le 16 ] || { echo "kvm_proof.sh: $hold_se_msg" >&2; exit 1; }
+        hold_se_seen=,
+        for hold_se in "${hold_se_names[@]}"; do
+            case "$hold_se" in [0-9]*) echo "kvm_proof.sh: $hold_se_msg" >&2; exit 1 ;; esac
+            [ "${#hold_se}" -le 64 ] || { echo "kvm_proof.sh: $hold_se_msg" >&2; exit 1; }
+            case "$hold_se_seen" in *,"$hold_se",*) echo "kvm_proof.sh: $hold_se_msg" >&2; exit 1 ;; esac
+            hold_se_seen="$hold_se_seen$hold_se,"
+        done
+    fi
+    # HOSTSIDE_HOLD_BUNDLE_DIR: a directory whose contents go onto the claude bundle disk beside `claude`. Only with
+    # HOSTSIDE_CLAUDE_BIN (the bundle is made only with it). scripts/hold_inputs_check.py judges the tree (symlinks that leave
+    # it or point to nothing, a top-level `claude`) and says how big the disk must be (never under 640 MiB, as before).
+    HOLD_BUNDLE_DIR=
+    HOLD_BUNDLE_MB=
+    if [ "${HOSTSIDE_HOLD_BUNDLE_DIR+set}" = set ]; then
+        HOLD_BUNDLE_DIR=$HOSTSIDE_HOLD_BUNDLE_DIR
+        case "$HOLD_BUNDLE_DIR" in
+            /*) ;;
+            *) echo "kvm_proof.sh: HOSTSIDE_HOLD_BUNDLE_DIR must be an absolute path to a directory (got '$HOLD_BUNDLE_DIR')" >&2; exit 1 ;;
+        esac
+        case "$HOLD_BUNDLE_DIR" in
+            *[!A-Za-z0-9._/+-]*) echo "kvm_proof.sh: HOSTSIDE_HOLD_BUNDLE_DIR may hold only the characters A-Z a-z 0-9 . _ / + - (it goes into a docker mount)" >&2; exit 1 ;;
+        esac
+        [ -n "${HOSTSIDE_CLAUDE_BIN:-}" ] || { echo "kvm_proof.sh: HOSTSIDE_HOLD_BUNDLE_DIR goes with HOSTSIDE_CLAUDE_BIN (the bundle is made only with it)" >&2; exit 1; }
+        HOLD_BUNDLE_MB=$(python3 -I "$ROOT/scripts/hold_inputs_check.py" bundle "$HOLD_BUNDLE_DIR" "$HOSTSIDE_CLAUDE_BIN") || exit 1
     fi
     # dev's session ceiling (timeout_max_ms): whole seconds, 60 to 86400, inside the runner's pinned max_lifetime_secs (691200, in the container's part).
     HOLD_SESSION=${HOSTSIDE_HOLD_SESSION_MAX_SECS-1800}   # set but empty is refused, not the default
@@ -2013,7 +2127,10 @@ print("ok" if len(b) <= 16384 and first in (b"-----BEGIN RSA " + b"PRIVATE KEY--
         mcp_args+=(-e "HOSTSIDE_HOLD_PROTECTED_REFS=$HOLD_PROTECTED")
     fi
     rm -f "$HOLD_DIR/stop"
-    hold_args=(-v "$HOLD_DIR:/hold" --label "hostside-hold=$HOLD_DIR" -e "HOSTSIDE_HOLD_MAX_SECS=$HOLD_MAX" -e "HOSTSIDE_HOLD_SESSION_MS=$((HOLD_SESSION * 1000))" ${HOLD_PROFILES:+-e "HOSTSIDE_HOLD_PROFILES=$HOLD_PROFILES"} ${HOLD_OPEN:+-e "HOSTSIDE_HOLD_PROFILE_OPEN_SECS=$HOLD_OPEN"} ${HOLD_MEM:+-e "HOSTSIDE_HOLD_MEM_MB_MAX=$HOLD_MEM"} ${HOLD_DISK:+-e "HOSTSIDE_HOLD_DISK_MB_MAX=$HOLD_DISK"} ${HOLD_RUN:+-e "HOSTSIDE_HOLD_RUNNING_MAX=$HOLD_RUN"} ${HOLD_KEPT:+-e "HOSTSIDE_HOLD_KEPT_MAX=$HOLD_KEPT"} -e HOSTSIDE_HOLD -e "HOSTSIDE_HOLD_HOST_DIR=$HOLD_DIR" -e "HOSTSIDE_HOLD_UID=$(id -u)" -e "HOSTSIDE_HOLD_PID=$$" -e "HOSTSIDE_HOLD_MCP_PATH=$MCP_PATH" ${mcp_args[@]+"${mcp_args[@]}"} ${gh_args[@]+"${gh_args[@]}"} ${model_args[@]+"${model_args[@]}"})
+    # The checked profiles of HOSTSIDE_HOLD_PROFILES_FILE go in as one JSON value; the file is not mounted.
+    fp_args=()
+    [ -z "$HOLD_FILE_PROFILES" ] || fp_args=(-e "HOSTSIDE_HOLD_FILE_PROFILES=$HOLD_FILE_PROFILES")
+    hold_args=(-v "$HOLD_DIR:/hold" --label "hostside-hold=$HOLD_DIR" -e "HOSTSIDE_HOLD_MAX_SECS=$HOLD_MAX" -e "HOSTSIDE_HOLD_SESSION_MS=$((HOLD_SESSION * 1000))" ${HOLD_PROFILES:+-e "HOSTSIDE_HOLD_PROFILES=$HOLD_PROFILES"} ${HOLD_OPEN:+-e "HOSTSIDE_HOLD_PROFILE_OPEN_SECS=$HOLD_OPEN"} ${fp_args[@]+"${fp_args[@]}"} ${HOLD_SECRET_ENV:+-e "HOSTSIDE_HOLD_SECRET_ENV_ALLOW=$HOLD_SECRET_ENV"} ${HOLD_BUNDLE_DIR:+-v "$HOLD_BUNDLE_DIR:/host/bundle-extra:ro" -e "HOSTSIDE_HOLD_BUNDLE_MB=$HOLD_BUNDLE_MB"} ${HOLD_MEM:+-e "HOSTSIDE_HOLD_MEM_MB_MAX=$HOLD_MEM"} ${HOLD_DISK:+-e "HOSTSIDE_HOLD_DISK_MB_MAX=$HOLD_DISK"} ${HOLD_RUN:+-e "HOSTSIDE_HOLD_RUNNING_MAX=$HOLD_RUN"} ${HOLD_KEPT:+-e "HOSTSIDE_HOLD_KEPT_MAX=$HOLD_KEPT"} -e HOSTSIDE_HOLD -e "HOSTSIDE_HOLD_HOST_DIR=$HOLD_DIR" -e "HOSTSIDE_HOLD_UID=$(id -u)" -e "HOSTSIDE_HOLD_PID=$$" -e "HOSTSIDE_HOLD_MCP_PATH=$MCP_PATH" ${mcp_args[@]+"${mcp_args[@]}"} ${gh_args[@]+"${gh_args[@]}"} ${model_args[@]+"${model_args[@]}"})
     if [ -n "$hold_lc_set" ]; then LC_ALL=$hold_lc_was; else unset LC_ALL; fi
 fi
 

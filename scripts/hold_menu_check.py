@@ -8,7 +8,7 @@ the name of each field that is not what it should be, one line. It prints no val
 secret in either of them (a secret is a path of a file).
 
     hold_menu_check.py GATEWAY_TOML BROKER_TOML GH_WORD MODEL_WORD PREFIX REPOS
-        [--gh APP_ID OWNER INSTALLATION_ID] [--model BASE PER_DAY] [--mcp-real BASE] [--session-max-ms MS] [--runner-toml PATH MAX_LIFETIME_SECS] [--profiles NAMES] [--open-secs SECS] [--sizes MEM_MB DISK_MB] [--counts RUNNING KEPT] [--host-pr] [--protected-refs NAMES]
+        [--gh APP_ID OWNER INSTALLATION_ID] [--model BASE PER_DAY] [--mcp-real BASE] [--session-max-ms MS] [--runner-toml PATH MAX_LIFETIME_SECS] [--profiles NAMES] [--file-profiles JSON] [--secret-env-allow NAMES] [--open-secs SECS] [--sizes MEM_MB DISK_MB] [--counts RUNNING KEPT] [--host-pr] [--protected-refs NAMES]
 
 The six words are taken by position first, and only what follows them is read for the flags, one after the
 other (each at most once, each with exactly its words: a malformed interleaving is an error), so that a prefix
@@ -43,12 +43,18 @@ With --open-secs SECS: the deps-* profiles also carry open_secs = SECS and githu
 With --profiles NAMES (comma list, "" for none): [agents.dev] has profiles.<name> = { allow = [hosts] } for exactly those names, with
 the closed set's hosts (github: github.com; deps-npm: registry.npmjs.org; deps-rust: index.crates.io, static.crates.io; deps-py:
 pypi.org, files.pythonhosted.org) and no other profile.
+With --file-profiles JSON (HOSTSIDE_HOLD_FILE_PROFILES: the profiles of HOSTSIDE_HOLD_PROFILES_FILE as the host checked them, the file
+itself never read here): each name of --profiles that is not of the closed set is taken from that JSON and must be in dev's profiles with EXACTLY the file's allow list and, only if the file
+gives one, its open_secs, and nothing else in it (--open-secs does not apply to it, whatever its name). Names of the closed set are as above.
+With --secret-env-allow NAMES (comma list): agents.dev.secret_env_allow is EXACTLY those names, in that order. Without the flag it must be absent.
+No other agent has a secret_env_allow either. Only field names are printed, never a value of the files.
 With --runner-toml PATH SECS: the runner's [limits] max_lifetime_secs is SECS, and dev's timeout_max_ms is no more than it.
 With --gh: the descriptions of git.fetch and github.pr say "Repositories: a, b." before GH_WORD; [upstreams.gh] has exactly that app_id and that one installation, and none of api_base, git_base,
 allow_private, ca_file.
 With --model: [upstreams.model] has that base, header_file auth with header x-api-key, timeout_secs 120 and no
 allow_private, and both model capabilities' ceilings carry per_day = PER_DAY, per_minute = 20, concurrent = 2.
 """
+import json
 import sys
 import tomllib
 
@@ -134,7 +140,7 @@ def main(argv):
     # The flags, one after the other, each at most once, each with exactly its words; anything else is an error.
     gh = model = mcp_real = None
     rest = list(argv[6:])
-    arity = {"--gh": 3, "--model": 2, "--mcp-real": 1, "--session-max-ms": 1, "--runner-toml": 2, "--profiles": 1, "--open-secs": 1, "--sizes": 2, "--counts": 2, "--host-pr": 0, "--protected-refs": 1}
+    arity = {"--gh": 3, "--model": 2, "--mcp-real": 1, "--session-max-ms": 1, "--runner-toml": 2, "--profiles": 1, "--file-profiles": 1, "--secret-env-allow": 1, "--open-secs": 1, "--sizes": 2, "--counts": 2, "--host-pr": 0, "--protected-refs": 1}
     seen = {}
     while rest:
         flag = rest.pop(0)
@@ -147,6 +153,8 @@ def main(argv):
     runner = seen.get("--runner-toml")
     asked = [n for n in seen.get("--profiles", [""])[0].split(",") if n]
     open_secs = seen.get("--open-secs", [""])[0]
+    file_profiles = seen.get("--file-profiles", [None])[0]
+    secret_env = [n for n in seen["--secret-env-allow"][0].split(",") if n] if "--secret-env-allow" in seen else None
     mem_max, disk_max = seen.get("--sizes", ["", ""])
     run_max, kept_max = seen.get("--counts", ["", ""])
     running, kept = int(run_max or 2), int(kept_max or 2)
@@ -268,10 +276,23 @@ def main(argv):
              "deps-rust": ["index.crates.io", "static.crates.io"], "deps-py": ["pypi.org", "files.pythonhosted.org"]}
     have = dev.get("profiles", {})
     need("agents.dev.profiles (exactly the names asked)", sorted(have) == sorted(asked))
+    from_file = {}
+    if file_profiles is not None:
+        from_file = json.loads(file_profiles)
     for n in asked:
-        need(f"agents.dev.profiles.{n} (exactly its hosts, and nothing else in it)",
-             have.get(n) == ({"allow": table.get(n), "open_secs": int(open_secs)} if open_secs and n.startswith("deps-")
-                             else {"allow": table.get(n)}))
+        if n in table:
+            want = {"allow": table[n], "open_secs": int(open_secs)} if open_secs and n.startswith("deps-") else {"allow": table[n]}
+        elif n in from_file and isinstance(from_file[n], dict):
+            want = {k: from_file[n][k] for k in ("allow", "open_secs") if k in from_file[n]}
+        else:
+            want = None
+        need(f"agents.dev.profiles.{n} (exactly its hosts, and nothing else in it)", want is not None and have.get(n) == want)
+    # HOSTSIDE_HOLD_SECRET_ENV_ALLOW: dev's list is exactly the names given, in order; without the switch there is none (and no other agent has one).
+    need("agents.dev.secret_env_allow (exactly the names asked, in order)" if secret_env is not None else "agents.dev.secret_env_allow (must be absent)",
+         dev.get("secret_env_allow") == secret_env if secret_env is not None else "secret_env_allow" not in dev)
+    for other, oa in br.get("agents", {}).items():
+        if other != "dev" and isinstance(oa, dict) and "secret_env_allow" in oa:
+            need(f"agents.{other}.secret_env_allow (no other agent has one)", False)
     # Counts: how many of dev's sandboxes run at once and how many it keeps are what was asked, or 2 and 2.
     # (The broker's keys are those of 2026-12-06: budgets, widen, _mib; kvm_proof.sh writes no old name, so the broker says no warning.)
     need("budgets.dev.max_running (what HOSTSIDE_HOLD_RUNNING_MAX asked, or 2)",

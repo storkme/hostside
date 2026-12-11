@@ -701,6 +701,8 @@ run_check() {
         fi
     fi
 
+    # compat(HS-36): the initramfs warning, as the end of --migrate (a warning only; never fails --check).
+    compat_initramfs_warning
     return "$failed"
 }
 
@@ -1498,6 +1500,25 @@ migrate_report() {
             printf '  %s\n' "$l"
         done
         printf 'Your own files that still name an old path or user (tmpfiles lines, configs) keep working until the next release; --check says which.\n\n'
+    fi
+}
+
+# compat(HS-36), HS-70: the running kernel's initramfs, built before the move, still carries the old
+# tmpfiles snippets. Its systemd-tmpfiles runs at boot, before the root's, and makes the old /run
+# directories first. A warning only: the rebuild is named, never run. Live / only (under --root DIR
+# the image is not the one that boots that root), and quiet when lsinitramfs or the image is absent.
+compat_initramfs_warning() {
+    local img list
+    if [ -n "$ROOT" ] || ! command -v lsinitramfs >/dev/null 2>&1; then
+        return 0
+    fi
+    img="/boot/initrd.img-$(uname -r)"
+    if [ ! -f "$img" ]; then
+        return 0
+    fi
+    list=$(lsinitramfs "$img" 2>/dev/null) || return 0
+    if grep -Fxq -e 'etc/tmpfiles.d/sandbox-broker.conf' -e 'etc/tmpfiles.d/sb-cap.conf' <<<"$list"; then
+        printf 'warning: the initramfs of the running kernel (%s) still carries the old tmpfiles snippets (etc/tmpfiles.d/sandbox-broker.conf or sb-cap.conf), from before the move. At boot it makes the old /run directories before the root'"'"'s snippets run. Rebuild it (sudo update-initramfs -u on Debian and Ubuntu), then reboot when you can. install.sh did not rebuild it.\n' "$img" >&2
     fi
 }
 # ---- end of compat(HS-36)
@@ -2422,6 +2443,10 @@ elif [ "$MODE" = "uninstall" ]; then
 else
     nonroot_dry_run_note
     run_install
+    # compat(HS-36): the initramfs warning at the end of --migrate (every path of it, dry run too)
+    if [ "$MIGRATE" -eq 1 ]; then
+        compat_initramfs_warning
+    fi
     # compat(HS-36): a unit the migration started that did not come up
     migrate_failed_report
     nonroot_dry_run_note

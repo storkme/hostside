@@ -2309,10 +2309,10 @@ grep -Fq "Environment=X=1" "${LEG}/etc/systemd/system/hostside-runner.service.d/
 assert_absent "${LEG}/etc/sysusers.d/sandbox-broker.conf"
 assert_absent "${LEG}/etc/tmpfiles.d/sandbox-broker.conf"
 assert_entry f "${LEG}/etc/tmpfiles.d/hostside-compat.conf" "0:0" "644"
-for want in 'L /run/sandbox-broker - - - - hostside' 'L /run/sb-cap         - - - - hostside-gateway' 'L /run/sb-runner      - - - - hostside-runner'; do
+for want in 'L+ /run/sandbox-broker - - - - hostside' 'L+ /run/sb-cap         - - - - hostside-gateway' 'L+ /run/sb-runner      - - - - hostside-runner'; do
     grep -Fxq "$want" "${LEG}/etc/tmpfiles.d/hostside-compat.conf" || fail "hostside-compat.conf lacks the line: $want"
 done
-[ "$(grep -c '^L ' "${LEG}/etc/tmpfiles.d/hostside-compat.conf")" = 3 ] || fail "hostside-compat.conf does not hold exactly three L lines"
+[ "$(grep -c '^L+ ' "${LEG}/etc/tmpfiles.d/hostside-compat.conf")" = 3 ] || fail "hostside-compat.conf does not hold exactly three L lines"
 # The operator's own tmpfiles line is theirs and stays as written.
 assert_content "${LEG}/etc/tmpfiles.d/sandbox-broker-clients.conf" "d /run/sandbox-broker/agent1 2750 sandbox-broker sandbox-broker -"
 # Idempotent: a second --migrate is an ordinary re-install.
@@ -2337,6 +2337,42 @@ for p in etc/sandbox-broker var/lib/sandbox-broker opt/sandbox-broker opt/sb-run
 done
 rm -rf "$LEG"
 
+
+# 16c. HS-70: a host whose initramfs was built before the move has a directory at /run/sandbox-broker
+# when the compat snippet is applied (it is made at boot, before the root's tmpfiles run). The snippet's
+# `L+` lines must replace it, empty or not, and the link must reach hostside; an operator's `d` line
+# under the old path must land in /run/hostside. The boot's own step is simulated: the link the move made
+# is removed, a directory is put in its place, and the installed snippet is applied to that state.
+printf '== 16c. HS-70: the compat snippet links over a directory at an old path, empty or with contents, and an operator d line lands in hostside\n'
+for filler in empty full; do
+    L="${TMP_DIR}/compat-${filler}"
+    make_legacy_stage "$L"
+    "${FAKE_REPO}/scripts/install.sh" --root "$L" --cache "$FAKE_CACHE" --migrate > "${TMP_DIR}/compat-${filler}.out" 2>&1 \
+        || { cat "${TMP_DIR}/compat-${filler}.out" >&2; fail "--migrate failed for the HS-70 case (${filler})"; }
+    [ -L "${L}/run/sandbox-broker" ] || fail "--migrate made no link at /run/sandbox-broker (${filler})"
+    [ -d "${L}/run/hostside" ] || fail "--migrate left no /run/hostside (${filler})"
+    for l in sandbox-broker sb-cap sb-runner; do
+        rm -f "${L}/run/${l}"
+        mkdir "${L}/run/${l}"
+        if [ "$filler" = full ]; then : > "${L}/run/${l}/leftover"; fi
+    done
+    if [ "$filler" = full ]; then
+        mkdir "${L}/run/sandbox-broker/agent1"
+        : > "${L}/run/sandbox-broker/agent1/api.sock"
+    fi
+    printf 'd /run/sandbox-broker/agent2 2750 root root -\n' > "${L}/etc/tmpfiles.d/operator-agents.conf"
+    systemd-tmpfiles --root "$L" --create "${L}/etc/tmpfiles.d/operator-agents.conf" "${L}/etc/tmpfiles.d/hostside-compat.conf" \
+        || fail "systemd-tmpfiles failed on the compat snippet over a directory (${filler})"
+    [ -d "${L}/run/hostside/agent2" ] || fail "the operator's d line under the old path did not land in /run/hostside (${filler})"
+    [ ! -e "${L}/run/hostside/agent1/api.sock" ] || fail "a socket made under the old path survived the link (${filler})"
+    for pair in sandbox-broker:hostside sb-cap:hostside-gateway sb-runner:hostside-runner; do
+        l=${pair%%:*}
+        t=${pair#*:}
+        [ -L "${L}/run/${l}" ] && [ "$(readlink "${L}/run/${l}")" = "$t" ] \
+            || fail "the compat snippet did not replace a directory at /run/${l} with a link to ${t} (${filler})"
+    done
+    rm -rf "$L"
+done
 
 # 16a. HS-48: a --migrate that stops part way is finished by running it again. The test hook
 # HOSTSIDE_TEST_MIGRATE_FAIL_AT makes a real --migrate exit 1 at a named point.
@@ -2480,5 +2516,44 @@ grep -Fxq 'enable hostsided.service' "$SYSTEMCTL_LOG" || fail "the re-run did no
 PATH="${STUB_BIN}:${PATH}" SYSTEMCTL_LOG="$SYSTEMCTL_LOG" MIGSTATE="$MIGSTATE" \
     "${FAKE_REPO}/scripts/install.sh" --uninstall --purge --yes > /dev/null 2>&1 || fail "the live purge after the migration failed"
 rm -f "${STUB_BIN}/journalctl"
+
+# 16d. HS-70: --migrate warns, at its end, when the running kernel's initramfs still carries the old
+# tmpfiles snippets; the warning names the image and the rebuild, and does not run it. A stub lsinitramfs
+# stands in for the tool (the container has none); without the tool, or without the image, nothing is printed.
+# The case needs a stand-in image at /boot: it is skipped, saying so, when /boot is not writable or the
+# host's image already exists (the test never overwrites or keeps a host's file).
+printf '== 16d. HS-70: the initramfs warning at the end of --migrate (stub lsinitramfs; %s)\n' "$CONTAINER_REASON"
+INITRD_IMG="/boot/initrd.img-$(uname -r)"
+hs70_initramfs_case() {
+    trap 'rm -f "$INITRD_IMG"; cleanup' EXIT
+    : > "$INITRD_IMG"
+    printf '#!/bin/sh\nprintf "etc/tmpfiles.d/sandbox-broker.conf\\nusr/bin/true\\n"\n' > "${STUB_BIN}/lsinitramfs"
+    chmod 0755 "${STUB_BIN}/lsinitramfs"
+    HS70_OUT="${TMP_DIR}/hs70-warn.out"
+    PATH="${STUB_BIN}:${PATH}" "${FAKE_REPO}/scripts/install.sh" --cache "$FAKE_CACHE" --migrate --dry-run --skip-host-preflight > "$HS70_OUT" 2> "${HS70_OUT}.err" \
+        || { cat "${HS70_OUT}.err" >&2; fail "--migrate --dry-run on the live / failed"; }
+    grep -Fq 'still carries the old tmpfiles snippets' "${HS70_OUT}.err" || fail "--migrate printed no initramfs warning: $(cat "${HS70_OUT}.err")"
+    grep -Fq "(${INITRD_IMG})" "${HS70_OUT}.err" || fail "the initramfs warning does not name the image ${INITRD_IMG}: $(cat "${HS70_OUT}.err")"
+    grep -Fq 'sudo update-initramfs -u' "${HS70_OUT}.err" || fail "the initramfs warning names no rebuild command"
+    if grep -Fq 'sudo update-initramfs -u' "$HS70_OUT"; then fail "the rebuild command went to stdout"; fi
+    printf '#!/bin/sh\nprintf "etc/tmpfiles.d/hostside-compat.conf\\nusr/bin/true\\n"\n' > "${STUB_BIN}/lsinitramfs"
+    PATH="${STUB_BIN}:${PATH}" "${FAKE_REPO}/scripts/install.sh" --cache "$FAKE_CACHE" --migrate --dry-run --skip-host-preflight > /dev/null 2> "${HS70_OUT}.clean.err" \
+        || fail "--migrate --dry-run with a clean initramfs failed"
+    if grep -Fq 'initramfs' "${HS70_OUT}.clean.err"; then fail "a clean initramfs was warned about"; fi
+    rm -f "${STUB_BIN}/lsinitramfs"
+    if command -v lsinitramfs >/dev/null 2>&1; then fail "lsinitramfs is on the container's PATH, so the no-tool case cannot be run"; fi
+    "${FAKE_REPO}/scripts/install.sh" --cache "$FAKE_CACHE" --migrate --dry-run --skip-host-preflight > /dev/null 2> "${HS70_OUT}.none.err" \
+        || fail "--migrate --dry-run without lsinitramfs failed"
+    if grep -Fq 'initramfs' "${HS70_OUT}.none.err"; then fail "a missing lsinitramfs was not skipped quietly"; fi
+    rm -f "$INITRD_IMG"
+    trap cleanup EXIT
+}
+if [ -e "$INITRD_IMG" ]; then
+    printf '   skipped: %s already exists on this host; the test does not overwrite or keep it\n' "$INITRD_IMG"
+elif [ ! -d /boot ] || [ ! -w /boot ]; then
+    printf '   skipped: /boot is not writable, so no stand-in image can be placed there\n'
+else
+    hs70_initramfs_case
+fi
 
 printf 'PASS: all install.sh checks passed\n'

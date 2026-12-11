@@ -41,6 +41,7 @@ are added.
 
 | date | change |
 |---|---|
+| 2026-12-11 | The old `/run/sandbox-broker`, `/run/sb-cap` and `/run/sb-runner` links that `scripts/install.sh --migrate` leaves are now made over a directory found at those paths, empty or not, so a host whose initramfs was built before the move keeps its old socket paths. `--migrate` and `--check` warn when the running kernel's initramfs still has the old tmpfiles snippets, and name the command that rebuilds it; install.sh does not run it. ([docs/install.md](docs/install.md)) |
 | 2026-12-10 | `scripts/install.sh --migrate` can now be run again to finish a move that stopped part way (a failed command, a lost connection). It keeps what it needs for that, which units were enabled and running and which users it will rename, in `/var/lib/hostside-migrate.state` until the move is done. Without `--migrate` such a host is refused. ([docs/install.md](docs/install.md)) |
 | 2026-12-10 | `hostside-check` now looks for the runner's default `cap_front` in `/opt/hostside-runner`, as the runner does. It used to look in its own directory and refuse a runner file that the runner's own `--check-config` passes. ([docs/config-map.md](docs/config-map.md)) |
 | 2026-12-09 | New `hostside network BOX` prints the sandbox's session network counts, or with `--json` prints `{"live", "names", "caps"}`. Exit 0, or 1 for a refusal. ([docs/cli.md](docs/cli.md)) |

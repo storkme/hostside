@@ -383,7 +383,7 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static N: AtomicUsize = AtomicUsize::new(0);
         let name = format!("/tmp/hostside-agent-cmdlog-{}-{}\0", std::process::id(), N.fetch_add(1, Ordering::SeqCst));
-        let fd = unsafe { libc::open(name.as_ptr() as *const _, libc::O_RDWR | libc::O_CREAT | libc::O_EXCL, 0o600) };
+        let fd = unsafe { libc::open(name.as_ptr() as *const _, libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC, 0o600) };
         assert!(fd >= 0);
         unsafe {
             libc::unlink(name.as_ptr() as *const _);

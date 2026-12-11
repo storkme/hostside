@@ -98,7 +98,7 @@ mod tests {
     #[test]
     fn a_refusal_is_one_error_frame() {
         let mut fds = [0i32; 2];
-        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) }, 0);
+        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0, fds.as_mut_ptr()) }, 0);
         let (conn, _reader) = Conn::new(Stream::from_raw(fds[0])).unwrap();
         let mut host = Stream::from_raw(fds[1]);
         conn.refuse(code::ESCAPE, "3 entries");

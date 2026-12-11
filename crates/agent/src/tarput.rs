@@ -430,7 +430,7 @@ mod tests {
 
     fn open(path: &Path) -> io::Result<OwnedFd> {
         let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
-        let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY) };
+        let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }

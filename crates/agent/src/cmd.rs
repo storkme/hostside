@@ -735,7 +735,7 @@ fn names_in(dir: RawFd) -> io::Result<Vec<CString>> {
     unsafe {
         libc::lseek(dir, 0, libc::SEEK_SET);
     }
-    let dup = unsafe { libc::dup(dir) };
+    let dup = unsafe { libc::fcntl(dir, libc::F_DUPFD_CLOEXEC, 0) };
     if dup < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -1915,7 +1915,7 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static N: AtomicUsize = AtomicUsize::new(0);
         let name = CString::new(format!("/tmp/hostside-agent-cmdfile-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst))).unwrap();
-        let fd = unsafe { libc::open(name.as_ptr(), libc::O_RDWR | libc::O_CREAT | libc::O_EXCL, 0o600) };
+        let fd = unsafe { libc::open(name.as_ptr(), libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC, 0o600) };
         assert!(fd >= 0);
         unsafe {
             libc::unlink(name.as_ptr());

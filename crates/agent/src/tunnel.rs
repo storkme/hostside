@@ -150,7 +150,7 @@ mod tests {
     #[test]
     fn fin_then_rst_or_eof_tears_down_peer() {
         let mut host_fds = [0i32; 2];
-        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, host_fds.as_mut_ptr()) }, 0);
+        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0, host_fds.as_mut_ptr()) }, 0);
         let (conn, reader) = Conn::new(Stream::from_raw(host_fds[0])).unwrap();
         let mut host = Stream::from_raw(host_fds[1]);
 

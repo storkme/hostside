@@ -94,7 +94,7 @@ impl Stream {
 
     /// Another handle on the same socket, for a thread of its own.
     pub fn try_clone(&self) -> io::Result<Stream> {
-        let fd = unsafe { libc::dup(self.fd.as_raw_fd()) };
+        let fd = unsafe { libc::fcntl(self.fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
         if fd < 0 {
             return Err(last_os_error("vsock dup"));
         }
@@ -179,7 +179,7 @@ impl Listener {
     /// The next connection and its peer's CID. A connection that fails at
     /// accept is skipped by the caller, as a listener does.
     pub fn accept(&self) -> io::Result<(Stream, u32)> {
-        let fd = unsafe { libc::accept(self.fd.as_raw_fd(), std::ptr::null_mut(), std::ptr::null_mut()) };
+        let fd = unsafe { libc::accept4(self.fd.as_raw_fd(), std::ptr::null_mut(), std::ptr::null_mut(), libc::SOCK_CLOEXEC) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }

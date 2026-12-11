@@ -315,7 +315,7 @@ mod tests {
 
     fn pair() -> (Arc<Conn>, Stream, Stream) {
         let mut fds = [0i32; 2];
-        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) }, 0);
+        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0, fds.as_mut_ptr()) }, 0);
         let (conn, reader) = Conn::new(Stream::from_raw(fds[0])).unwrap();
         let host = Stream::from_raw(fds[1]);
         (conn, reader, host)

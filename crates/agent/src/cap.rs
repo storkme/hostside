@@ -210,7 +210,7 @@ mod tests {
         let (host_tx, host_rx) = mpsc::channel::<Stream>();
         let dial = Arc::new(move || {
             let mut fds = [0i32; 2];
-            if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) } != 0 {
+            if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0, fds.as_mut_ptr()) } != 0 {
                 return Err(io::Error::last_os_error());
             }
             host_tx.send(Stream::from_raw(fds[1])).map_err(io::Error::other)?;

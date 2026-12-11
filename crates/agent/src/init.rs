@@ -413,12 +413,15 @@ fn run(argv: &[&str]) -> i32 {
     let pid = unsafe { libc::fork() };
     if pid == 0 {
         unsafe {
-            let _ = libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32);
+            crate::exec::close_fds(3, u32::MAX);
             let console = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
             if console >= 0 {
                 libc::dup2(console, 0);
                 libc::dup2(console, 1);
                 libc::dup2(console, 2);
+                if console > 2 {
+                    libc::close(console);
+                }
             }
             let cargs: Vec<std::ffi::CString> = argv.iter().map(|a| std::ffi::CString::new(*a).unwrap()).collect();
             let mut args: Vec<*const libc::c_char> = cargs.iter().map(|a| a.as_ptr()).collect();

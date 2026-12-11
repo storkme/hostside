@@ -539,6 +539,34 @@ pub(crate) struct ChildPlan {
     cd_prefix: Vec<u8>,
 }
 
+/// Test switch: behave as on a kernel without `close_range`.
+#[cfg(test)]
+pub(crate) static NO_CLOSE_RANGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Closes every descriptor from `first` to `last` inclusive. `close_range` when the
+/// kernel has it (5.9) and a filter lets it through; else each one up to the
+/// `RLIMIT_NOFILE` soft limit (at most 1 << 20), so a failure of the call never
+/// leaves a descriptor to a child. Raw syscalls only: safe in a fork child.
+pub(crate) unsafe fn close_fds(first: u32, last: u32) {
+    #[cfg(test)]
+    let skip = NO_CLOSE_RANGE.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(test))]
+    let skip = false;
+    if !skip && libc::syscall(libc::SYS_close_range, first, last, 0u32) == 0 {
+        return;
+    }
+    let mut rl: libc::rlimit64 = std::mem::zeroed();
+    let mut top: u64 = 1 << 20;
+    if libc::syscall(libc::SYS_prlimit64, 0, libc::RLIMIT_NOFILE, std::ptr::null::<libc::rlimit64>(), &mut rl as *mut libc::rlimit64) == 0 && (rl.rlim_cur as u64) < top {
+        top = rl.rlim_cur as u64;
+    }
+    let mut fd = first as u64;
+    while fd < top && fd <= last as u64 {
+        libc::close(fd as i32);
+        fd += 1;
+    }
+}
+
 impl ChildPlan {
     pub(crate) fn build(req: &Checked) -> ChildPlan {
         let argv0 = String::from_utf8_lossy(req.argv[0].to_bytes()).into_owned();
@@ -579,13 +607,11 @@ impl ChildPlan {
         match status_w {
             Some(sfd) if sfd >= 3 => {
                 if sfd > 3 {
-                    libc::syscall(libc::SYS_close_range, 3u32, (sfd - 1) as u32, 0u32);
+                    close_fds(3, (sfd - 1) as u32);
                 }
-                libc::syscall(libc::SYS_close_range, (sfd as u32) + 1, u32::MAX, 0u32);
+                close_fds((sfd as u32) + 1, u32::MAX);
             }
-            _ => {
-                libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32);
-            }
+            _ => close_fds(3, u32::MAX),
         }
         let gid = self.gid;
         // A pipe made by the agent is root's, and opening it again by name
@@ -908,6 +934,47 @@ mod tests {
         // Valid binary succeeds and is reaped cleanly.
         let pid = spawn_daemon_as("/bin/true", "/tmp", "/tmp", None, Some("/run/hostside/cap.sock"), uid, gid, None).unwrap();
         assert!(pid > 0);
+    }
+
+    /// The descriptors a command's child has once it runs: stdio and nothing else,
+    /// with `close_range` and without it (the fallback closing one by one).
+    #[test]
+    fn a_command_child_holds_no_descriptor_past_stdio() {
+        use std::os::fd::AsRawFd;
+        /// Clears the switch on the way out, a panic included.
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                NO_CLOSE_RANGE.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let _reset = Reset;
+        for no_close_range in [false, true] {
+            NO_CLOSE_RANGE.store(no_close_range, std::sync::atomic::Ordering::Relaxed);
+            // A descriptor that would leak: not close-on-exec, and well above 3.
+            let leak = std::fs::File::open("/dev/null").unwrap();
+            let dup = unsafe { libc::fcntl(leak.as_raw_fd(), libc::F_DUPFD, 40) };
+            assert!(dup >= 40);
+            let mut fds = [0i32; 2];
+            assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+            let uid = unsafe { libc::geteuid() };
+            let req: Exec = serde_json::from_str(&format!(
+                r#"{{"argv":["sh","-c","for f in /proc/$$/fd/*; do [ -e $f ] && echo $f; done"],"cwd":"/tmp","uid":{uid}}}"#
+            ))
+            .unwrap();
+            let plan = ChildPlan::build(&check(req, None, None).unwrap());
+            let null = std::fs::File::open("/dev/null").unwrap();
+            let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+            let pid = fork_exec_with_status(&plan, null.as_raw_fd(), fds[1], fds[1], tx, None).unwrap();
+            unsafe { libc::close(fds[1]) };
+            let mut out = String::new();
+            std::io::Read::read_to_string(&mut unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fds[0]) }, &mut out).unwrap();
+            let mut st = 0;
+            unsafe { libc::waitpid(pid, &mut st, 0) };
+            let held: Vec<&str> = out.split_whitespace().map(|p| p.rsplit('/').next().unwrap()).collect();
+            assert_eq!(held, ["0", "1", "2"], "no_close_range={no_close_range}: {out}");
+            unsafe { libc::close(dup) };
+        }
     }
 
     #[test]

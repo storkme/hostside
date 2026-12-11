@@ -268,6 +268,11 @@ pub struct AgentCfg {
     pub persistent_allowed: bool,
     #[serde(default)]
     pub max_persistent: i64,
+    /// How many of this agent's kept sandboxes may be protected at once (a protected one is a
+    /// template: it is not changed, deleted, expired or reclaimed early). They count here
+    /// instead of against `max_persistent`. 4 when absent; 0 means the agent cannot protect.
+    #[serde(default = "default_protected_max")]
+    pub protected_max: i64,
     /// A session's whole lifetime, extends included. 30 min when absent
     /// (2026-12-06).
     #[serde(default = "default_timeout_max_ms")]
@@ -294,9 +299,9 @@ pub struct AgentCfg {
     #[serde(default = "default_disk_default", alias = "disk_mb_default")]
     pub disk_mib_default: i64,
     /// How many of this agent's sandboxes may hold a disk at once, running
-    /// or kept. `None`: `max_persistent` plus the budget's running cap (8,
-    /// the runner's default slots, when the budget has none, as an agent
-    /// without one has).
+    /// or kept. `None`: `max_persistent` plus `protected_max` (for an agent that
+    /// may keep sandboxes) plus the budget's running cap (8, the runner's default
+    /// slots, when the budget has none, as an agent without one has).
     pub workspaces_max: Option<i64>,
     #[serde(default)]
     pub profiles: BTreeMap<String, ProfileCfg>,
@@ -418,6 +423,11 @@ fn default_timeout_max_ms() -> u64 {
 fn default_extend_max_ms() -> u64 {
     DEFAULT_EXTEND_MAX_MS
 }
+/// `protected_max` when absent.
+const DEFAULT_PROTECTED_MAX: i64 = 4;
+fn default_protected_max() -> i64 {
+    DEFAULT_PROTECTED_MAX
+}
 
 /// The running cap a budget without one is given, for `workspaces_max`'s
 /// default: the runner's default `slots`.
@@ -444,7 +454,7 @@ pub struct Control {
     pub stop_holds: bool,
     /// Whether the control socket may have an agent's uid (HS-38, the owner,
     /// 2026-12-07). Off, the start and `--check-config` refuse it: that
-    /// agent's clients could stop, revoke and release every agent's
+    /// agent's clients could stop, revoke, release and unprotect every agent's
     /// sandboxes. On, for a machine where every listener is one uid (a
     /// desktop, a test), the start says so in its log.
     #[serde(default)]
@@ -787,7 +797,7 @@ impl Config {
         }
         Some(format!(
             "control: uid {uid} is also the uid of agent {}: their clients could reach the control socket \
-             and stop, revoke or release every agent's sandboxes. Give [control] a uid of its own (root, or an \
+             and stop, revoke, release or unprotect every agent's sandboxes. Give [control] a uid of its own (root, or an \
              operator's account), or set share_agent_uid = true in [control] to allow it",
             names.join(", ")
         ))
@@ -1073,7 +1083,11 @@ impl Config {
     /// The most sandboxes of `agent` holding a disk at once.
     pub fn workspaces_max(&self, agent: &str) -> i64 {
         self.agents[agent].workspaces_max.unwrap_or_else(|| {
-            self.agents[agent].max_persistent
+            let a = &self.agents[agent];
+            // Protected sandboxes count against `protected_max`, not `max_persistent`, but
+            // hold a disk all the same: the derived bound has room for both.
+            a.max_persistent
+                + if a.persistent_allowed { a.protected_max.max(0) } else { 0 }
                 + self.budget(agent).max_running.unwrap_or(UNCAPPED_RUNNING)
         })
     }
@@ -1185,6 +1199,9 @@ impl Config {
                 p.push(format!(
                     "agent {name}: long_calls_max must be 1..={MAX_LONG_CALLS}"
                 ));
+            }
+            if a.protected_max < 0 {
+                p.push(format!("agent {name}: protected_max must be 0 or more"));
             }
             if !a.persistent_allowed && a.max_persistent > 0 {
                 p.push(format!(
@@ -1547,6 +1564,27 @@ mod tests {
         let set = Config::parse(&with("timeout_max_ms = 900000\nextend_max_ms = 60000\nmem_mib_default = 1024")).unwrap();
         let s = &set.agents["assistant"];
         assert_eq!((s.timeout_max_ms, s.extend_max_ms, s.mem_mib_default), (900_000, 60_000, 1024));
+    }
+
+    #[test]
+    fn protected_max_defaults_to_four_and_adds_to_the_derived_workspaces_max() {
+        let with = |extra: &str| BASE.replacen("[agents.assistant]\n", &format!("[agents.assistant]\n{extra}\n"), 1);
+        let base = Config::parse(&with("")).unwrap();
+        assert_eq!(base.agents["assistant"].protected_max, 4);
+        // An agent that may not keep sandboxes has nothing to protect: the bound is as it was.
+        assert_eq!(base.workspaces_max("assistant"), 8);
+        let kept = Config::parse(&with("persistent_allowed = true\nmax_persistent = 2")).unwrap();
+        assert_eq!(kept.workspaces_max("assistant"), 2 + 4 + 8, "kept + protected + running");
+        let set = Config::parse(&with("persistent_allowed = true\nmax_persistent = 2\nprotected_max = 1")).unwrap();
+        assert_eq!((set.agents["assistant"].protected_max, set.workspaces_max("assistant")), (1, 11));
+        let none = Config::parse(&with("persistent_allowed = true\nprotected_max = 0")).unwrap();
+        assert_eq!(none.agents["assistant"].protected_max, 0, "0 is allowed: the agent cannot protect");
+        // An explicit workspaces_max stays what it says.
+        let fixed = Config::parse(&with("persistent_allowed = true\nworkspaces_max = 3")).unwrap();
+        assert_eq!(fixed.workspaces_max("assistant"), 3);
+        let bad = Config::parse(&with("protected_max = -1")).unwrap_err().to_string();
+        assert!(bad.contains("protected_max"), "{bad}");
+        assert!(Config::parse(&with("protected_max = \"4\"")).is_err());
     }
 
     #[test]

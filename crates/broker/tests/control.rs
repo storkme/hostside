@@ -887,3 +887,110 @@ async fn a_failed_stop_of_a_running_guest_holds_nothing_and_a_retry_holds() {
     assert_eq!(h.status_of(&name), "stopped");
     assert_eq!(held_of(&h, &name), 1);
 }
+
+/// The operator's unprotect: any agent's protected sandbox, after which the agent's resume and
+/// delete work; an unprotected one is a no-op; the audit row says it was the operator.
+#[tokio::test]
+async fn unprotect_by_the_operator_gives_the_sandbox_back_to_its_agent() {
+    let h = start_ctl().await;
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    h.stop("assistant", &name).await;
+    let r = h.call("assistant", "PUT", &format!("/v1/sandboxes/{name}/protected"), Some(json!({"protected": true}))).await;
+    assert_eq!(r.status, 200);
+    let r = h.call("assistant", "DELETE", &format!("/v1/sandboxes/{name}"), None).await;
+    assert_eq!(r.code(), "broker_protected");
+    let r = h.ctl("POST", &ctl(&format!("/{name}/unprotect")), None).await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let v = r.json();
+    assert_eq!((v["sandbox"].clone(), v["agent"].clone(), v["status"].clone()), (json!(name), json!("assistant"), json!("stopped")));
+    assert_eq!((v["protected"].clone(), v["changed"].clone()), (json!(false), json!(true)));
+    assert_eq!(h.sql::<i64>(&format!("SELECT protected FROM sandboxes WHERE name = '{name}'")), 0);
+    let audit = |h: &H| h.sql::<i64>(&format!(
+        "SELECT COUNT(*) FROM audit WHERE kind = 'protect' AND sandbox = '{name}' AND details LIKE '%\"by\":\"control\"%' AND details LIKE '%\"protected\":false%'"));
+    assert_eq!(audit(&h), 1);
+    assert!(h.metrics().await.contains("hostside_control_actions_total{action=\"unprotect\"} 1"));
+    // A no-op writes nothing.
+    let r = h.ctl("POST", &ctl(&format!("/{name}/unprotect")), None).await;
+    assert_eq!((r.status, r.json()["changed"].clone()), (200, json!(false)));
+    assert_eq!(audit(&h), 1);
+    // Unknown, and the agent's socket has no such call.
+    let r = h.ctl("POST", "/control/v1/sandboxes/sw-assistant-999/unprotect", None).await;
+    assert_eq!((r.status, r.code().as_str()), (404, "broker_not_found"));
+    let r = h.call("assistant", "POST", &ctl(&format!("/{name}/unprotect")), None).await;
+    assert_eq!(r.status, 404);
+    // The agent's own calls work again.
+    let r = h.call("assistant", "POST", &format!("/v1/sandboxes/{name}/resume"), Some(json!({}))).await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    h.stop("assistant", &name).await;
+    let r = h.call("assistant", "DELETE", &format!("/v1/sandboxes/{name}"), None).await;
+    assert_eq!(r.status, 204);
+    // A deleted sandbox is the other control calls' 409.
+    let r = h.ctl("POST", &ctl(&format!("/{name}/unprotect")), None).await;
+    assert_eq!((r.status, r.code().as_str()), (409, "broker_conflict"));
+}
+
+/// An aged template, unprotected by the operator, is warned before a delete, as a released one is.
+#[tokio::test]
+async fn an_operator_unprotect_of_an_aged_template_warns_before_a_delete() {
+    let h = start_ctl().await;
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    h.stop("assistant", &name).await;
+    h.call("assistant", "PUT", &format!("/v1/sandboxes/{name}/protected"), Some(json!({"protected": true}))).await;
+    h.sql_exec("UPDATE sandboxes SET last_used = ?1 WHERE name = ?2", rusqlite::params![hostsided::now() - 8 * 86_400, name]);
+    h.sweep(0).await;
+    assert_eq!(h.status_of(&name), "stopped", "protected: not deleted for its unused days");
+    let r = h.ctl("POST", &ctl(&format!("/{name}/unprotect")), None).await;
+    assert_eq!(r.status, 200);
+    h.sweep(120).await;
+    assert_eq!(h.status_of(&name), "stopped", "a full warning period first, not an unwarned delete");
+    let ns = h.notices("assistant").await;
+    assert!(ns.iter().any(|n| n["type"] == json!("warning") && n["action"] == json!("delete") && n["sandbox"] == json!(name)), "{ns:?}");
+    h.sweep(2 * 86_400).await;
+    assert_eq!(h.status_of(&name), "deleted", "and then the limit applies");
+}
+
+/// The operator's override does not ask `max_persistent`: the agent ends over its limit and can
+/// keep no more until it is under.
+#[tokio::test]
+async fn an_operator_unprotect_may_leave_the_agent_over_its_kept_limit() {
+    let h = start_ctl().await;
+    // max_persistent is 2 for the assistant: one protected, two kept.
+    let mut names = vec![];
+    for _ in 0..3 {
+        let n = h.create("assistant", json!({"persistent": true})).await;
+        h.stop("assistant", &n).await;
+        names.push(n);
+        if names.len() == 1 {
+            let r = h.call("assistant", "PUT", &format!("/v1/sandboxes/{}/protected", names[0]), Some(json!({"protected": true}))).await;
+            assert_eq!(r.status, 200);
+        }
+    }
+    let r = h.call("assistant", "PUT", &format!("/v1/sandboxes/{}/protected", names[0]), Some(json!({"protected": false}))).await;
+    assert_eq!(r.json()["error"]["cap"], json!("persistent"), "the agent's own unprotect is held to the limit");
+    let r = h.ctl("POST", &ctl(&format!("/{}/unprotect", names[0])), None).await;
+    assert_eq!((r.status, r.json()["changed"].clone()), (200, json!(true)));
+    let r = h.call("assistant", "POST", "/v1/sandboxes", Some(json!({"persistent": true}))).await;
+    assert_eq!((r.status, r.json()["error"]["cap"].clone()), (403, json!("persistent")), "three kept, the limit 2");
+}
+
+/// `hostsided control unprotect`: its line, its no-op line, and an unknown name's refusal.
+#[tokio::test]
+async fn the_operators_client_unprotects() {
+    let h = start_ctl().await;
+    let sock = h.csock().to_str().unwrap().to_string();
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    h.stop("assistant", &name).await;
+    h.call("assistant", "PUT", &format!("/v1/sandboxes/{name}/protected"), Some(json!({"protected": true}))).await;
+    let run = |args: Vec<String>| async move {
+        let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_hostsided")).arg("control").args(args).output().await.unwrap();
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let a = |n: &str| vec!["unprotect".to_string(), n.to_string(), "--socket".into(), sock.clone()];
+    let (code, out, err) = run(a(&name)).await;
+    assert_eq!((code, out.as_str()), (Some(0), format!("{name}: unprotected\n").as_str()), "{err}");
+    let (code, out, _) = run(a(&name)).await;
+    assert_eq!((code, out.as_str()), (Some(0), format!("{name}: was not protected\n").as_str()));
+    let (code, _, err) = run(a("sw-assistant-999")).await;
+    assert_eq!(code, Some(1));
+    assert!(err.contains("no such sandbox"), "{err}");
+}

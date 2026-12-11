@@ -64,6 +64,8 @@ the boot belongs to the session.
     and *Sweep* for what deletes a kept one.
   - `source.from` copies it into a new sandbox, and a resume's `disk_mib`
     grows it.
+  - `protected` keeps a kept one from a resume, a delete or an expiry while
+    still letting `source.from` copy it (*Protected sandboxes*).
   - It has no name or id of its own in the API. It is reached through its
     sandbox, one workspace each, and it is deleted with its sandbox.
 - **A session** is one boot of the guest on the workspace, from a create or
@@ -279,12 +281,13 @@ bodies noted.
 | POST | `/v1/sandboxes` | see *Create* | the sandbox object, 201 |
 | GET | `/v1/sandboxes` | | `{"sandboxes": [sandbox…]}`, the caller's only |
 | GET | `/v1/sandboxes/{name}` | | the sandbox object |
-| DELETE | `/v1/sandboxes/{name}` | | 204; stops it first if it's running (its usage ledgered), and removes its workspace; `broker_held` (409) while an operator holds it (*Control socket*) |
+| DELETE | `/v1/sandboxes/{name}` | | 204; stops it first if it's running (its usage ledgered), and removes its workspace; `broker_held` (409) while an operator holds it (*Control socket*); `broker_protected` (409) while it is protected (*Protected sandboxes*) |
 | POST | `/v1/sandboxes/{name}/stop` | | the sandbox object plus `usage` for the session just stopped: `{"active_cpu_ms", "duration_ms", "ingress_bytes", "egress_bytes"}` (null fields if nothing ran); a persistent one keeps its workspace |
-| POST | `/v1/sandboxes/{name}/resume` | optional `{"disk_mib": n}` (`disk_mb`, the old name, kept for now), and `{"grants": ["<name>"…]}` or `{"grant_set": "<name>"}` (a selection of the stored grants; see *Resume*), and `narrow` (see *Narrowing a grant's scope*) | the sandbox object, booted on its kept workspace (see *Resume*); `broker_held` (409) while an operator holds it (*Control socket*) |
+| POST | `/v1/sandboxes/{name}/resume` | optional `{"disk_mib": n}` (`disk_mb`, the old name, kept for now), and `{"grants": ["<name>"…]}` or `{"grant_set": "<name>"}` (a selection of the stored grants; see *Resume*), and `narrow` (see *Narrowing a grant's scope*) | the sandbox object, booted on its kept workspace (see *Resume*); `broker_held` (409) while an operator holds it (*Control socket*); `broker_protected` (409) while it is protected (*Protected sandboxes*) |
 | POST | `/v1/sandboxes/{name}/extend` | `{"ms": n}` | the sandbox object; clamped, and refused once the session has reached its maximum lifetime (see *Limits*) |
 | PUT | `/v1/sandboxes/{name}/profile` | `{"profile": "<name>"}` | the sandbox object; see *Network* |
 | PUT | `/v1/sandboxes/{name}/grants` | `{"grants": ["<name>"…]}` or `{"grant_set": "<name>"}`, and optionally `narrow` (see *Narrowing a grant's scope*) | the sandbox object; see *Capabilities* |
+| PUT | `/v1/sandboxes/{name}/protected` | `{"protected": true}` or `{"protected": false}` | the sandbox object; see *Protected sandboxes* |
 | PUT | `/v1/sandboxes/{name}/files?cwd=<dir>` | tar.gz body, ≤ 32 MiB: directories, regular files and symlinks that stay inside (`git archive`'s own tar is taken; docs/engine.md, *files_put*) | 204; refused while the profile is allow-all |
 | GET | `/v1/sandboxes/{name}/files?path=<p>&cwd=<dir>` | | the file's bytes (`application/octet-stream`) |
 | POST | `/v1/sandboxes/{name}/commands` | see *Commands* | an ND-JSON stream, or `{"id", "status"}` when `detach` |
@@ -331,7 +334,8 @@ and the steps' times are kept as histograms (*Metrics*).
 ```
 
 A sandbox an operator holds (*Control socket*) also has `"held": true`; the
-field is left out otherwise.
+field is left out otherwise. A sandbox its agent protected (*Protected
+sandboxes*) also has `"protected": true`, left out otherwise in the same way.
 
 - `status` is `starting`, `running`, `stopped` or `gone`: the runner's
   `starting` is `starting`, its `running` and `stopping` are `running`, its
@@ -677,7 +681,8 @@ agents. Caps that don't apply are `null`, never a magic number.
     "group_cpu_ms_today": 30000,
     "pool_cpu_ms": 400000,
     "disk_bytes": 4294967296,
-    "workspaces": 2
+    "workspaces": 2,
+    "protected": 1
   },
   "caps": {
     "cpu_ms_month": null,
@@ -691,11 +696,12 @@ agents. Caps that don't apply are `null`, never a magic number.
     "stream_byte_cap": 16777216,
     "persistent_allowed": true,
     "max_persistent": 3,
+    "protected_max": 4,
     "mem_mb_max": 1024,
     "disk_mb_max": 4096,
     "mem_mib_max": 1024,
     "disk_mib_max": 4096,
-    "workspaces_max": 11
+    "workspaces_max": 15
   },
   "sandboxes": [
     {"name": "sw-assistant-17", "task": "suite", "status": "running",
@@ -711,7 +717,10 @@ agents. Caps that don't apply are `null`, never a magic number.
   value). `pool_cpu_ms` is every agent's, together.
 - `usage.disk_bytes` is the agent's workspaces' `disk_mb`, summed, in bytes,
   and `usage.workspaces` their count: its sandboxes that hold a disk on a
-  runner, running or kept.
+  runner, running or kept. `usage.protected` is the count of its protected
+  sandboxes (*Protected sandboxes*), and `caps.protected_max` the most it
+  may protect: `null` for an agent that may not keep sandboxes, as
+  `caps.max_persistent` is.
 - `caps.cpu_ms_month` and `caps.cpu_ms_day` apply to the group.
 - `caps.cpu_ms_month_pool` was Vercel Hobby's team-wide pool. A runner has
   none, so it is always `null` (the key stays, reserved).
@@ -756,6 +765,7 @@ which may name a path of its host's, stays in the broker's log).
 | `broker_not_running` | 409 | a call that needs the guest, on a sandbox that isn't running; resume first |
 | `broker_grant_refused` | 409 | a grant the host refused at a create, at a live change of grants, or at a resume of a sandbox already running: `grant` is one of the grants that call sent (never a name it did not ask for), `word` the gateway's closed reason (`unknown_capability`, `bad_grant`, `bad_scope`, `scope_too_large`, `bad_limits`, `over_ceiling`) or `unavailable` (the runner has no capability setup: an operator's fix). The message carries a short gloss (*Capabilities*) |
 | `broker_held` | 409 | the agent's resume or delete of a sandbox an operator's stop holds; it clears when the operator releases it (*Control socket*) |
+| `broker_protected` | 409 | the agent's resume or delete of a sandbox it protected; it clears when the agent unprotects it (*Protected sandboxes*). The message names the call and the CLI command that does |
 | `broker_conflict` | 409 | a running session was not booted with capabilities but a grant was added, or a control call races a starting sandbox |
 | `broker_not_a_file` | 409 | a file read of a directory, a device or a symlink (`reason`: `not_a_file`, `symlink`); a symlink is never followed |
 | `broker_workspace_unavailable` | 409 | the guest's workspace is `ro` or `none`: no upload, no detached command |
@@ -771,8 +781,8 @@ which may name a path of its host's, stays in the broker's log).
 
 `broker_quota`'s **`cap`** is a closed word: `running`, `persistent`,
 `workspaces`, `disk`, `mem`, `cpu_day`, `cpu_month`, `lifetime`,
-`long_calls`, `detached`, `capacity`; `running`, `persistent`,
-`workspaces`, `cpu_day` and `cpu_month` carry **`scope`**, `agent` or
+`long_calls`, `detached`, `capacity`, `protected`; `running`, `persistent`,
+`protected`, `workspaces`, `cpu_day` and `cpu_month` carry **`scope`**, `agent` or
 `group`. `capacity`: the host has no room now (the runner's `limit`): wait.
 `detached`: the guest already runs eight detached commands (a `/v1`
 detach is refused; an attached command at the limit runs as a plain exec
@@ -905,7 +915,7 @@ How the runner's and the agent's words map:
   event. The broker can't see a client that goes after that check, so a
   client that gave up on a create still looks at its list.
 - **Calls that change one sandbox take turns:** create, delete, stop,
-  resume, extend, profile and grants. Each holds the sandbox's lock
+  resume, extend, profile, grants and protected. Each holds the sandbox's lock
   from its first runner call to its last table write, and reads the sandbox
   again once it has the lock, since the call before it may have changed it.
   A request body is read and checked before the lock is taken, so a slow
@@ -1039,7 +1049,7 @@ for a long review loop, on a profile that reaches only the key's own API.
 only when `<name>` is one of the **caller's own** persistent sandboxes, with
 its workspace kept. Otherwise it is refused with `broker_not_owner`; a
 source that is running is `broker_refused` (stop it first: its workspace is
-in use); one an operator holds (*Control socket*) is `broker_held`. The runner copies the stopped workspace. The new sandbox's profile
+in use); one an operator holds (*Control socket*) is `broker_held`. A protected source (*Protected sandboxes*) is copied as any is, and the copy is not protected. The runner copies the stopped workspace. The new sandbox's profile
 is checked against the source sandbox's last profile under the agent's
 switch rule, as if the source had switched to it (the agent's `widen`
 setting). Taint travels with the
@@ -1320,6 +1330,65 @@ row says running: the cap is checked and the place claimed in one step, so
 resumes at once cannot pass it together. Its place is given up however the resume ends, whether it
 succeeds, fails or the client hangs up.
 
+## Protected sandboxes
+
+*Since 2026-12-11.* A kept sandbox's workspace keeps what was installed into
+it: the root's overlay and the cargo, npm and pip caches. An agent can
+protect a stopped kept sandbox so that it stays as a template, and create
+new sandboxes from it with `source.from` (*Create*).
+
+`PUT /v1/sandboxes/{name}/protected` with `{"protected": true}` or
+`{"protected": false}`, by the sandbox's own agent; the answer is the sandbox
+object, which has `"protected": true` while it is protected and no such
+field otherwise. The call takes the sandbox's turn (*Calls that change one
+sandbox take turns*) and judges the row once it has it.
+
+- Protecting needs a persistent sandbox that is stopped: any other is
+  `broker_refused` (403), as a `source.from` that is running is. Unprotecting
+  works on a protected sandbox. Setting the value a sandbox already has
+  changes nothing and answers 200.
+- While it is protected, the agent's `resume` and `DELETE` are
+  `broker_protected` (409); its message says so and names the call and the
+  CLI command that unprotect it. A create with `source.from` it works, and the
+  copy is not protected. A status read and the other reads work as on any
+  stopped sandbox.
+- **What an operator can do with a protected sandbox.** The operator can see
+  it (the control fleet list and `hostsided ps` show `protected`), stop it
+  (which holds it), revoke it, release it, and **unprotect** it
+  (`POST /control/v1/sandboxes/{name}/unprotect`, *Control socket*). Once
+  unprotected the normal rules apply to it: its agent may resume and delete
+  it, the time limits and disk pressure reach it, and no expiry is restored.
+  The control socket still has no delete of its own. Lowering the agent's
+  `protected_max` or turning persistence off frees nothing: the protected
+  sandboxes stay until unprotected. The agent's own unprotect is held to its
+  `max_persistent`, so with `max_persistent = 0` or `persistent_allowed =
+  false` it is refused (`cap: persistent`) however few it keeps, and the
+  operator's `unprotect` is the way out; the agent's other calls on it are
+  `broker_protected`.
+- Protecting clears the time expiry: the create's `snapshot_expiry_ms` and
+  the workspace expiry it set. Unprotecting restores none. The days-unused
+  rule (`persistent_unused_secs`) never deletes a protected sandbox, and the
+  sweep sends it no deletion `warning`.
+- Disk pressure (*Sweep*) reclaims protected sandboxes last: only once every
+  other candidate has gone, and least recently used first among the
+  protected. Its other exemptions apply to them as to any: `disk_reclaim_min_age_secs`,
+  `evictable = false` and an operator's hold.
+- **The limit** is the agent's `protected_max` (`[agents.<name>]`, 4 when
+  absent; 0 lets the agent protect none, and an agent with `persistent_allowed
+  = false` has none too: `caps.protected_max` is `null` in `/v1/status` then,
+  and a protect is refused `cap: protected`). A protected sandbox counts against
+  it and **not** against `max_persistent`, so templates take no place among
+  the kept sandboxes: protecting needs a free place among `protected_max`
+  (`broker_quota`, `cap: protected`, scope `agent`), and unprotecting needs a
+  free place among `max_persistent` (`broker_quota`, `cap: persistent`), since
+  the sandbox is then one of the kept. A protected sandbox still holds a disk,
+  so it counts against `workspaces_max` and the agent's disk figures.
+  `workspaces_max`, when it is derived, is `max_persistent` plus
+  `protected_max` plus the budget's running cap, for an agent that may keep
+  sandboxes (`persistent_allowed`): the bound stays one that everything the
+  agent can hold fits under. An explicit `workspaces_max` is as it says.
+- Each call is in the audit (`protect`, *The audit*).
+
 ## Persistence and reminders
 
 Persistence is the requester's choice per sandbox, within its socket's
@@ -1339,7 +1408,7 @@ disk pressure reclaims it (*Sweep*); `[sweep]`'s `persistent_unused_secs`
 or the agent's own `persistent_unused_secs` (0, the default, disables it
 outright) opt back into deleting after so many days unused; and a create's
 explicit `snapshot_expiry_ms` deletes the kept workspace then, whatever the
-defaults.
+defaults. A sandbox its agent protected (*Protected sandboxes*) has neither.
 
 **On upgrade** (2026-11-29): a database of the seven-day-default binary
 keeps its workspaces — the broker's first open clears the implicit
@@ -1378,8 +1447,11 @@ Per agent: `mem_mib_max` and `mem_mib_default` (1024, 512; `mem_mb_*` before
 and `disk_mib_default` (4096, 2048; `disk_mb_*` before), `timeout_max_ms`
 (1800000 when absent, 30 min: a session's whole lifetime), `extend_max_ms`
 (600000 when absent, 10 min), `workspaces_max` (its sandboxes holding
-a disk, running or kept; default `max_persistent` plus the budget's running
-cap, or 8 when the budget has none), `max_persistent`, `long_calls_max`.
+a disk, running or kept; default `max_persistent` plus `protected_max` (for an
+agent with `persistent_allowed`) plus the budget's running cap, or 8 when the
+budget has none), `max_persistent`, `protected_max` (4 when absent; how many
+of its kept sandboxes the agent may protect, *Protected sandboxes*; 0 or more),
+`long_calls_max`.
 All sizes are MiB, named `_mib` as the runner's are; `/v1` takes `mem_mib`
 and `disk_mib` (`mem_mb` and `disk_mb` kept for now).
 
@@ -1450,8 +1522,8 @@ for the metrics (*Metrics*).
 | idle 10 min | stop (a persistent one keeps its workspace) | `stopped` (reason `idle`, with `persistent`) |
 | stopped and not persistent (by any path: idle, timeout, the agent's own stop) | delete it; a non-persistent sandbox has nothing to resume. Its console and its network counts are kept until its `logs_until` (*The console*, *The network counts*) | none |
 | off `deny-all` for 15 min (`[sweep].network_open_secs`, or the profile's own `open_secs` in its place) of **wall-clock** time since it last left `deny-all`, whatever the activity | switch to `deny-all` (`PUT …/names`; no readback); if the runner will not, stop it; stored grants are left alone | `warning` `network_warn_secs` (5 min) before, then `done` (action `cut_network`); `stopped` (reason `sweep`) for the stop |
-| persistent and unused past its effective `persistent_unused_secs` (the agent's own, else `[sweep]`'s; 0 — the default — disables idle expiry), or stopped past its kept workspace's expiry; never one an operator holds (*Control socket*) | delete it and its workspace; its console and its network counts are kept until its `logs_until` | `warning` a day before, then `done` (action `delete`, with `logs_until`) |
-| a runner under disk pressure (its `disk_reclaim_below_bytes` / `disks_reclaim_above_bytes`) | delete its stopped, evictable persistent sandboxes, least-recently-used first, until the target (`disk_reclaim_target_bytes` / `disks_reclaim_target_bytes`, defaulting to the trigger) is reached, or the pass's `disk_reclaim_max_per_sweep` is hit; never one used more recently than `disk_reclaim_min_age_secs`, or of an agent with `evictable = false`, or held by an operator (*Control socket*); the runner's health is read again after each delete, so the space really freed is what stops it | `done` (action `delete`, reason `disk_pressure`) |
+| persistent and unused past its effective `persistent_unused_secs` (the agent's own, else `[sweep]`'s; 0 — the default — disables idle expiry), or stopped past its kept workspace's expiry; never one an operator holds (*Control socket*), nor one its agent protected (*Protected sandboxes*) | delete it and its workspace; its console and its network counts are kept until its `logs_until` | `warning` a day before, then `done` (action `delete`, with `logs_until`) |
+| a runner under disk pressure (its `disk_reclaim_below_bytes` / `disks_reclaim_above_bytes`) | delete its stopped, evictable persistent sandboxes, least-recently-used first (the agent's protected ones, *Protected sandboxes*, after every other), until the target (`disk_reclaim_target_bytes` / `disks_reclaim_target_bytes`, defaulting to the trigger) is reached, or the pass's `disk_reclaim_max_per_sweep` is hit; never one used more recently than `disk_reclaim_min_age_secs`, or of an agent with `evictable = false`, or held by an operator (*Control socket*); the runner's health is read again after each delete, so the space really freed is what stops it | `done` (action `delete`, reason `disk_pressure`) |
 | persistent, any age | none | `reminder`, at least daily |
 
 There is no snapshot pass: a kept workspace is the sandbox's, and goes with
@@ -1619,7 +1691,7 @@ notice is its own business.
   workspace as the agent found it at the last boot), `snapshot_*` (the kept
   workspace: its size, its expiry, the create's `snapshot_expiry_ms`), and
   when the running session started and times out (for extend's lifetime
-  cap), active `grants` (JSON names), `cap_enabled` and sticky `revoked` and `held` (an operator's stop holds it),
+  cap), active `grants` (JSON names), `cap_enabled` and sticky `revoked` and `held` (an operator's stop holds it), `protected` (its agent's protect),
   `logs_until` (unix s, set once when it ends for good: until when its
   console is served, *The console*), and `network` (its last session's
   names and caps counts as JSON, as the audit bounds them, written at every
@@ -1703,6 +1775,7 @@ logs, a console, network counts), kills and notices are not kept:
 | `profile` | `from`, `to` |
 | `extend` | `asked_ms`, `ms` (as clamped), `expires_ms` |
 | `stop` | `was` (its status), `session` (the one it stopped, if any); a control stop has `by: "control"`, and `held: true` when it held the sandbox |
+| `protect` | `protected` (the value asked), `was` (the value it had), `by: "control"` for the operator's unprotect; a refused one has `refused` and the code, as any refusal's row |
 | `release` | `by: "control"`: the operator cleared a hold (written only if it was held) |
 | `resume` | `was`, `profile` (the one it booted under), `disk_mb` (a growth, if any) |
 | `delete` | `was` |
@@ -1786,7 +1859,7 @@ share_agent_uid = false   # the default; true: the uid may be an agent's
 Its uid is the operator's or a dedicated warden account's, never an
 agent's: the start and `--check-config` resolve every listener's uid and
 refuse a control socket whose uid is an agent's, because that agent's
-clients could then stop, revoke and release every agent's sandboxes
+clients could then stop, revoke, release and unprotect every agent's sandboxes
 (HS-38). `share_agent_uid = true` allows it, for a machine where every
 listener runs as one uid (a desktop, a test); `--check-config` then warns
 and the start logs a warning, each naming the agents. `--check-config` also
@@ -1801,9 +1874,10 @@ exactly what it was.
 
 | call | what it does |
 |---|---|
-| `GET /control/v1/sandboxes` | the fleet: every agent's sandboxes that are not deleted, newest first, with name, agent, status, profile, `grants`, `persistent`, `tainted`, `revoked`, `held`, runner, `mem_mb`, `disk_mb` (`mem_mib` and `disk_mib` beside them, the same value, as in every sandbox object), `created`, `last_used`, and `net_since` (null on `deny-all` or stopped) |
+| `GET /control/v1/sandboxes` | the fleet: every agent's sandboxes that are not deleted, newest first, with name, agent, status, profile, `grants`, `persistent`, `tainted`, `revoked`, `held`, `protected`, runner, `mem_mb`, `disk_mb` (`mem_mib` and `disk_mib` beside them, the same value, as in every sandbox object), `created`, `last_used`, and `net_since` (null on `deny-all` or stopped) |
 | `POST /control/v1/sandboxes/{name}/revoke` | network and capabilities revoked. A running sandbox: its proxy list is swapped to `deny-all` and its grants to `{}`; the network swap kills open tunnels and the grant swap cuts capability streams. A stopped one: its stored profile is forced to `deny-all` and its stored grants to `[]`, so the next resume starts shut. If either runner update fails, the guest is stopped instead (fail closed). The `revoked` mark is sticky. |
 | `POST /control/v1/sandboxes/{name}/stop` | the emergency stop: any running sandbox, from outside the agent. A non-persistent one is deleted by the stop, as any stop's is. With `stop_holds` (the default) a persistent one is also **held**: see below. A persistent sandbox that is already stopped is held as it lies (`changed: false`, `held: true`). The answer carries `held`. |
+| `POST /control/v1/sandboxes/{name}/unprotect` | the operator's override of an agent's protect (*Protected sandboxes*): clears `protected` under the sandbox's turn, any agent's, and the sandbox is then under the normal kept-sandbox rules again; no expiry is restored. The agent's `max_persistent` is **not** asked, so an agent left over it cannot keep another sandbox until it is under. As a release does for a held sandbox, it gives one that is past its unused days (`persistent_unused_secs` above 0) a full warning period from then, with the `warning` sent at once, rather than leaving it to an unwarned delete at the next sweep. The answer is `{"agent", "sandbox", "status", "protected": false, "changed"}`, with `changed` true only if it was protected; an unprotected sandbox is a no-op (200, nothing written), an unknown name `broker_not_found` (404) and a deleted one `broker_conflict` (409), as the other calls. |
 | `POST /control/v1/sandboxes/{name}/release` | clears the hold. The answer is `{"agent", "sandbox", "status", "held": false, "changed"}`, with `changed` true only if it was held. |
 
 **The hold.** A sandbox held by a control stop is the operator's until the
@@ -1838,7 +1912,7 @@ broker logs a warning at start with the count of held sandboxes, since nothing
 can release them. `hostsided ps` marks a held one `HELD`, and `audit`
 prints a control stop's `held` and a `release` row in words.
 
-A revoke, a stop and a release take the sandbox's turn as any change does, behind a
+A revoke, a stop, a release and an unprotect take the sandbox's turn as any change does, behind a
 call already mid-way on it; no such call's length is the guest's to set
 (an upload's exchange with the agent is outside the turn), so they wait
 for the broker's and the runner's own bounded steps at most (the longest:
@@ -1857,7 +1931,7 @@ had to come down to a stop).
 Everything the socket does is kept in the private audit (*The audit*) with
 `"by": "control"`: a `profile` row for a swap or a forced close, a `grants`
 row when stored grants were cut, and a `stop` row for a stop (`reason:
-"revoke_fallback"` when it was the fallback, `held: true` when the stop held the sandbox), and a `release` row for a release that cleared a hold. The agent hears the usual
+"revoke_fallback"` when it was the fallback, `held: true` when the stop held the sandbox), a `release` row for a release that cleared a hold, and a `protect` row (`protected: false`, `was: true`) for an unprotect that changed one. The agent hears the usual
 notice: `done` (action `cut_network` or `cut_grants`, `by: "control"`) or
 `stopped` (reason `control`).
 
@@ -1869,6 +1943,7 @@ hostsided control ls     [--config PATH | --socket PATH] [--json]
 hostsided control revoke <sandbox> [--config PATH | --socket PATH]
 hostsided control stop   <sandbox> [--config PATH | --socket PATH]
 hostsided control release <sandbox> [--config PATH | --socket PATH]
+hostsided control unprotect <sandbox> [--config PATH | --socket PATH]
 ```
 
 The socket comes from `--socket`, else from `[control]` in `--config`
@@ -1989,7 +2064,7 @@ not counted. A `warned` count is not a refusal and is not in it. No name is a la
 socket did (*Control socket*), at 0 from the start when `[control]` is
 configured: `revoke` (a swap to `deny-all`, or a stopped sandbox's stored
 profile forced closed), `revoke_stop` (a revoke whose swap the runner
-refused, and the fallback's stop), `stop` (the emergency stop, including one that only holds an already stopped sandbox) and `release` (a hold cleared).
+refused, and the fallback's stop), `stop` (the emergency stop, including one that only holds an already stopped sandbox), `release` (a hold cleared) and `unprotect` (a protect cleared).
 
 `hostside_create_seconds{agent}` is a histogram (`_bucket{le=…}`,
 `_sum`, `_count`; `le` 1, 2, 3, 5, 10, 30, 60 and `+Inf`) of a create's time

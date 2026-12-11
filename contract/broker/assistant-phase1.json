@@ -221,12 +221,13 @@
           "mem_mb_max": 1024,
           "mem_mib_max": 1024,
           "persistent_allowed": true,
+          "protected_max": 4,
           "running": null,
           "stream_byte_cap": 16777216,
           "timeout_max_ms": 2700000,
           "upload_max_bytes": 33554432,
           "vcpus_per_sandbox": 2,
-          "workspaces_max": 10
+          "workspaces_max": 14
         },
         "default_grant_set": null,
         "grant_sets": {},
@@ -265,6 +266,7 @@
           "group_cpu_ms": 0,
           "group_cpu_ms_today": 0,
           "pool_cpu_ms": 0,
+          "protected": 0,
           "workspaces": 1
         }
       },
@@ -352,12 +354,13 @@
           "mem_mb_max": 1024,
           "mem_mib_max": 1024,
           "persistent_allowed": true,
+          "protected_max": 4,
           "running": null,
           "stream_byte_cap": 16777216,
           "timeout_max_ms": 2700000,
           "upload_max_bytes": 33554432,
           "vcpus_per_sandbox": 2,
-          "workspaces_max": 10
+          "workspaces_max": 14
         },
         "default_grant_set": null,
         "grant_sets": {},
@@ -375,6 +378,7 @@
           "group_cpu_ms": 1433,
           "group_cpu_ms_today": 1433,
           "pool_cpu_ms": 1433,
+          "protected": 0,
           "workspaces": 0
         }
       },

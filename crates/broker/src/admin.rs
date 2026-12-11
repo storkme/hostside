@@ -327,6 +327,13 @@ fn what(r: &AuditRow) -> String {
             }
             out
         }
+        kind::PROTECT => {
+            let mut out = if d["protected"] == true { "protected" } else { "unprotected" }.to_string();
+            if d["by"] == "control" {
+                out += " (by control)";
+            }
+            out
+        }
         kind::RELEASE => format!("hold released{}", if d["by"] == "control" { " (by control)" } else { "" }),
         kind::RESUME => {
             let mut out = format!("was {}, profile {}", text(&d["was"]), text(&d["profile"]));
@@ -489,12 +496,15 @@ pub fn ps_text(conn: &Connection, cfg: &Config, live: &BTreeMap<String, Result<B
             (Some(Err(_)), _) => "?".into(),
             _ => "-".into(),
         };
-        let held: i64 = conn
-            .query_row("SELECT held FROM sandboxes WHERE id = ?1", params![id], |r| r.get(0))
-            .unwrap_or(0);
+        let (held, protected): (i64, i64) = conn
+            .query_row("SELECT held, protected FROM sandboxes WHERE id = ?1", params![id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap_or((0, 0));
         let mut shown_status = if *persistent && status == "stopped" { "stopped (kept)".to_string() } else { status.clone() };
         if held == 1 {
             shown_status += ", HELD";
+        }
+        if protected == 1 {
+            shown_status += ", PROTECTED";
         }
         let mut cmds = Vec::new();
         let mut cst = conn
@@ -624,6 +634,21 @@ mod tests {
         assert_eq!(duration(1234), "1.2s");
         assert_eq!(duration(61_000), "1m01s");
         assert_eq!(duration(3_723_000), "1h02m");
+    }
+
+    #[test]
+    fn what_says_protected_or_unprotected() {
+        let mk = |details: Value| AuditRow {
+            id: 1,
+            at: 0,
+            agent: "bot".into(),
+            sandbox: Some("sw-bot-1".into()),
+            kind: kind::PROTECT.into(),
+            details,
+        };
+        assert_eq!(what(&mk(json!({"protected": true, "was": false}))), "protected");
+        assert_eq!(what(&mk(json!({"protected": false, "was": true}))), "unprotected");
+        assert_eq!(what(&mk(json!({"protected": false, "was": true, "by": "control"}))), "unprotected (by control)");
     }
 
     #[test]

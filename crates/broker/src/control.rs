@@ -55,6 +55,10 @@ async fn handle(State(app): State<Arc<App>>, method: Method, uri: Uri, body: Bod
             let (app, name) = (app.clone(), name.to_string());
             to_its_end(async move { release(&app, &name, body).await }).await
         }
+        (Method::POST, ["control", "v1", "sandboxes", name, "unprotect"]) => {
+            let (app, name) = (app.clone(), name.to_string());
+            to_its_end(async move { unprotect(&app, &name, body).await }).await
+        }
         (Method::POST, ["control", "v1", "sandboxes", name, "stop"]) => {
             let (app, name) = (app.clone(), name.to_string());
             to_its_end(async move { stop(&app, &name, body).await }).await
@@ -104,6 +108,7 @@ fn controlled(r: &Row) -> Value {
         "tainted": r.tainted,
         "revoked": r.revoked,
         "held": r.held,
+        "protected": r.protected,
         "runner": r.runner,
         // Each size under both its names (2026-12-06), the same value, as every sandbox object on `/v1`.
         "mem_mb": r.mem_mb,
@@ -396,6 +401,37 @@ async fn release(app: &Arc<App>, name: &str, body: Body) -> Result<Response, Bro
     .into_response())
 }
 
+/// The operator's unprotect of a sandbox its agent protected: the agent's own rules apply
+/// to it again (resume, delete, expiry, disk pressure). It is the operator's override, so
+/// the agent's `max_persistent` is not asked: an agent left over it cannot keep another
+/// sandbox until it is under. No expiry is restored.
+async fn unprotect(app: &Arc<App>, name: &str, body: Body) -> Result<Response, BrokerError> {
+    no_fields(body).await?;
+    let row = row_by_name(app, name)?;
+    let _held = app.lock(row.id).await;
+    let row = app.row(row.id)?;
+    if row.status == "deleted" {
+        return Err(is_deleted(&row));
+    }
+    let changed = row.protected;
+    if changed {
+        app.db().set_protected(row.id, false)?;
+        // A protected sandbox was skipped by the time limits, as a held one was: one that is
+        // past its unused days now is given a full warning period first, not deleted unwarned.
+        if !row.held {
+            warn_after_hold(app, &Row { protected: false, ..row.clone() });
+        }
+        app.audit(&row.agent, Some(&row.name), kind::PROTECT, None, json!({"protected": false, "was": true, "by": "control"}));
+        app.metrics.inc("hostside_control_actions_total", &[("action", "unprotect")]);
+        info!(agent = %row.agent, sandbox = %row.name, "unprotected (control)");
+    }
+    Ok(Json(json!({
+        "sandbox": row.name, "agent": row.agent, "status": row.status,
+        "protected": false, "changed": changed,
+    }))
+    .into_response())
+}
+
 /// A held sandbox was skipped by the time limits, so on release one that is due
 /// (or within its warning window) is given a full warning period first: its
 /// limits are moved to that far from now, the flag is set and the `warning` goes
@@ -482,7 +518,7 @@ fn set_revoked(app: &App, row: &Row) -> Result<(), BrokerError> {
 
 // -------------------------------------------------------------- the client
 
-pub const USAGE: &str = "usage: hostsided control ls [--config PATH | --socket PATH] [--json] | hostsided control revoke <sandbox> [--config PATH | --socket PATH] | hostsided control stop <sandbox> [--config PATH | --socket PATH] | hostsided control release <sandbox> [--config PATH | --socket PATH]";
+pub const USAGE: &str = "usage: hostsided control ls [--config PATH | --socket PATH] [--json] | hostsided control revoke <sandbox> [--config PATH | --socket PATH] | hostsided control stop <sandbox> [--config PATH | --socket PATH] | hostsided control release <sandbox> [--config PATH | --socket PATH] | hostsided control unprotect <sandbox> [--config PATH | --socket PATH]";
 
 
 /// `hostsided control`: the operator's client, over the control socket.
@@ -530,7 +566,7 @@ pub async fn cli(args: &[String]) -> Result<String, String> {
             let v = call(&path, Method::GET, "/control/v1/sandboxes", None).await?;
             Ok(if json { format!("{v}\n") } else { ls_table(&v) })
         }
-        ("revoke", [name]) | ("stop", [name]) | ("release", [name]) => {
+        ("revoke", [name]) | ("stop", [name]) | ("release", [name]) | ("unprotect", [name]) => {
             if !rules::valid_id(name) {
                 return Err("sandbox names must match ^[A-Za-z0-9_-]+$".into());
             }
@@ -601,6 +637,12 @@ fn action_line(op: &str, v: &Value) -> String {
         } else {
             format!("{name}: already on deny-all\n")
         }
+    } else if op == "unprotect" {
+        if v["changed"] == true {
+            format!("{name}: unprotected\n")
+        } else {
+            format!("{name}: was not protected\n")
+        }
     } else if op == "release" {
         if v["changed"] == true {
             format!("{name}: released\n")
@@ -624,7 +666,7 @@ fn action_line(op: &str, v: &Value) -> String {
 /// as `admin` prints the audit's.
 fn ls_table(v: &Value) -> String {
     let head = [
-        "AGENT", "SANDBOX", "STATUS", "PROFILE", "PERSIST", "TAINTED", "HELD", "MEM_MB", "DISK_MB",
+        "AGENT", "SANDBOX", "STATUS", "PROFILE", "PERSIST", "TAINTED", "HELD", "PROTECTED", "MEM_MB", "DISK_MB",
         "RUNNER", "CREATED", "NET SINCE",
     ];
     let clean = |v: &Value| crate::admin::clean(v.as_str().unwrap_or("-"));
@@ -645,6 +687,7 @@ fn ls_table(v: &Value) -> String {
                 flag(&r["persistent"]).into(),
                 flag(&r["tainted"]).into(),
                 flag(&r["held"]).into(),
+                flag(&r["protected"]).into(),
                 num(&r["mem_mb"]),
                 num(&r["disk_mb"]),
                 clean(&r["runner"]),

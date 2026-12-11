@@ -296,6 +296,22 @@ hostside stop sw-dev-1 && hostside resume sw-dev-1
 hostside rm sw-dev-1
 ```
 
+**`protect BOX`**, **`unprotect BOX`**: protect a stopped kept sandbox as a
+template, or lift it. While it is protected you cannot resume or delete it
+(`broker_protected`), no expiry or unused time deletes it (protecting clears
+any expiry it had, and unprotecting does not bring it back), and the broker
+reclaims it last when disk is short. `hostside new --from BOX` still copies
+it, and the copy is not protected. Protected sandboxes count against your
+agent's `protected_max` (`hostside status` shows it) and not against its
+kept-sandbox limit; unprotecting one needs a place among the kept (with none allowed, or none free, the operator's `hostsided control unprotect` lifts it). They print
+the one line `changed` prints, with `protected` at its end while it is.
+
+```sh
+hostside stop sw-dev-1 && hostside protect sw-dev-1
+hostside new --from sw-dev-1
+hostside unprotect sw-dev-1
+```
+
 **`forward BOX TARGET [--listen-tcp ADDR | --listen-unix PATH]`**: a local
 listener whose every connection is a stream of its own (`POST …/stream`) to
 `TARGET` in the sandbox: a TCP port on the guest's loopback (neither 1080 nor

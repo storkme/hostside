@@ -124,7 +124,12 @@ pub fn sandboxes(v: &Value) -> String {
             s(b, "name").into(),
             s(b, "status").into(),
             s(b, "profile").into(),
-            if b.get("persistent").and_then(Value::as_bool) == Some(true) { "yes" } else { "no" }.into(),
+            match (b.get("persistent").and_then(Value::as_bool) == Some(true), b.get("protected").and_then(Value::as_bool) == Some(true)) {
+                (_, true) => "protected",
+                (true, _) => "yes",
+                _ => "no",
+            }
+            .into(),
             dash(u(b, "vcpus").map(|n| n.to_string())),
             dash(mib(fields::read(b, fields::MEM_READ))),
             disk,
@@ -159,7 +164,15 @@ pub fn sandbox(b: &Value) -> String {
     if let Some(g) = names(b.get("grants")) {
         add("grants", g);
     }
-    add("kept", if b.get("persistent").and_then(Value::as_bool) == Some(true) { "yes (a persistent workspace)" } else { "no" }.into());
+    add(
+        "kept",
+        match (b.get("persistent").and_then(Value::as_bool) == Some(true), b.get("protected").and_then(Value::as_bool) == Some(true)) {
+            (_, true) => "yes (a persistent workspace), protected",
+            (true, _) => "yes (a persistent workspace)",
+            _ => "no",
+        }
+        .into(),
+    );
     add("vcpus", dash(u(b, "vcpus").map(|n| n.to_string())));
     let mut mem = dash(mib(fields::read(b, fields::MEM_READ)));
     if let Some(a) = u(b, "mem_available_bytes") {
@@ -226,7 +239,7 @@ pub fn stopped(b: &Value) -> String {
     out
 }
 
-/// `extend`, `profile`, `grants`, `resume`: the one line that changed.
+/// `extend`, `profile`, `grants`, `resume`, `protect`, `unprotect`: the one line that changed.
 pub fn changed(b: &Value) -> String {
     let mut parts = vec![format!("{} {}", s(b, "name"), s(b, "status")), format!("profile {}", s(b, "profile"))];
     if let Some(g) = names(b.get("grants")) {
@@ -234,6 +247,9 @@ pub fn changed(b: &Value) -> String {
     }
     if let Some(t) = b.get("expires_at").and_then(Value::as_str) {
         parts.push(format!("expires {}", when(t)));
+    }
+    if b.get("protected").and_then(Value::as_bool) == Some(true) {
+        parts.push("protected".into());
     }
     parts.join(", ") + "\n"
 }
@@ -345,6 +361,11 @@ pub fn status(v: &Value) -> String {
         _ => "-".into(),
     };
     add("kept sandboxes", kept);
+    if caps.get("persistent_allowed").and_then(Value::as_bool) == Some(true) {
+        if let Some(max) = u(&caps, "protected_max") {
+            add("protected", of(u(&us, "protected").map(|n| n.to_string()), Some(max.to_string())));
+        }
+    }
     let n = v.get("sandboxes").and_then(Value::as_array).map(Vec::len).unwrap_or(0);
     add("sandboxes", n.to_string());
     table(&rows)

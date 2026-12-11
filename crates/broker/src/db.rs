@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS sandboxes (
     cap_enabled      INTEGER NOT NULL DEFAULT 0, -- whether the guest booted with capabilities enabled
     revoked          INTEGER NOT NULL DEFAULT 0, -- sticky operator revoke: never widens again
     held             INTEGER NOT NULL DEFAULT 0, -- an operator's stop holds it: no resume or delete by the agent, no sweep
+    protected        INTEGER NOT NULL DEFAULT 0, -- the agent protected it (a template): no resume or delete by the agent, no time expiry, reclaimed last
     logs_until       INTEGER,         -- unix s: its console is served until then once it has ended (SPEC.md, *The console*); set once
     network          TEXT             -- its last session's names and caps counts as JSON, as its end gave them (bounded as the audit's): served for a sandbox gone or deleted, until logs_until (SPEC.md, *The network counts*)
 );
@@ -118,6 +119,7 @@ const ADDED: &[(&str, &str, &str)] = &[
     ("sandboxes", "logs_until", "INTEGER"),
     ("sandboxes", "network", "TEXT"),
     ("sandboxes", "grant_scopes", "TEXT"),
+    ("sandboxes", "protected", "INTEGER NOT NULL DEFAULT 0"),
     ("commands", "status", "TEXT"),
     ("commands", "started_ms", "INTEGER"),
     ("commands", "ended_ms", "INTEGER"),
@@ -179,6 +181,10 @@ pub struct Row {
     /// The effective scopes of the grants narrowed on this sandbox (JSON object, capability to
     /// scope); a grant not in it has its configured scope (HS-64).
     pub grant_scopes: Option<String>,
+    /// The agent protected this (stopped, persistent) sandbox: it is a template. Its agent may
+    /// neither resume nor delete it until it unprotects it; no time limit deletes it, and
+    /// disk pressure reclaims it last (SPEC.md, *Protected sandboxes*).
+    pub protected: bool,
 }
 
 impl Row {
@@ -219,7 +225,7 @@ impl Row {
 const COLS: &str = "id, name, agent, task, session_id, profile, persistent, vcpus, created, last_used, \
                     status, net_since, net_warned, delete_warned, reminded, snapshot_size, \
                     snapshot_expires, cwd, expires_ms, started_ms, tainted, vm_id, runner, timeout_ms, \
-                    env, mem_mb, disk_mb, snapshot_expiry_ms, work, grants, cap_enabled, revoked, held, logs_until, grant_scopes";
+                    env, mem_mb, disk_mb, snapshot_expiry_ms, work, grants, cap_enabled, revoked, held, logs_until, grant_scopes, protected";
 
 fn row(r: &SqlRow) -> rusqlite::Result<Row> {
     Ok(Row {
@@ -258,6 +264,7 @@ fn row(r: &SqlRow) -> rusqlite::Result<Row> {
         held: r.get(32)?,
         logs_until: r.get(33)?,
         grant_scopes: r.get(34)?,
+        protected: r.get(35)?,
     })
 }
 
@@ -730,14 +737,40 @@ impl Db {
             .fold((0, 0), |(n, s), (_, v)| (n + 1, s + v)))
     }
 
+    /// The agent's kept sandboxes that count against `max_persistent`: a protected one counts
+    /// against `protected_max` instead.
     pub fn persistent_count(&self, agent: &str) -> rusqlite::Result<i64> {
         self.conn.query_row(
             &format!(
-                "SELECT COUNT(*) FROM sandboxes WHERE {LIVE} AND persistent = 1 AND agent = ?1"
+                "SELECT COUNT(*) FROM sandboxes WHERE {LIVE} AND persistent = 1 AND protected = 0 AND agent = ?1"
             ),
             params![agent],
             |r| r.get(0),
         )
+    }
+
+    /// The agent's protected sandboxes (`protected_max` counts them).
+    pub fn protected_count(&self, agent: &str) -> rusqlite::Result<i64> {
+        self.conn.query_row(
+            &format!("SELECT COUNT(*) FROM sandboxes WHERE {LIVE} AND protected = 1 AND agent = ?1"),
+            params![agent],
+            |r| r.get(0),
+        )
+    }
+
+    /// Protect or unprotect a row. Protecting also clears its time expiry (the create's
+    /// `snapshot_expiry_ms` and the expiry it set); unprotecting restores none.
+    pub fn set_protected(&self, id: i64, on: bool) -> rusqlite::Result<()> {
+        if on {
+            self.conn.execute(
+                "UPDATE sandboxes SET protected = 1, snapshot_expiry_ms = 0, snapshot_expires = NULL,
+                 delete_warned = 0 WHERE id = ?1",
+                params![id],
+            )?;
+        } else {
+            self.conn.execute("UPDATE sandboxes SET protected = 0 WHERE id = ?1", params![id])?;
+        }
+        Ok(())
     }
 
     /// The agent's sandboxes that hold a disk on a runner: running or kept.
@@ -1004,9 +1037,10 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
                     r.cap_enabled,
                     r.revoked,
                     r.held,
+                    r.protected,
                     r.vm_id.as_deref()
                 ),
-                ("running", "deps-npm", Some(99000), None, false, false, false, false, None)
+                ("running", "deps-npm", Some(99000), None, false, false, false, false, false, None)
             );
             assert_eq!(db.tag().len(), 6);
             if tag.is_empty() {

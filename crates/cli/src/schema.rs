@@ -194,6 +194,22 @@ const TABLE: &[(&str, Io)] = &[
         },
     ),
     (
+        "protect",
+        Io {
+            human: "one line: `BOX status, profile P, protected`",
+            json: "the sandbox's JSON as the broker answered it",
+            ends: ORDINARY,
+        },
+    ),
+    (
+        "unprotect",
+        Io {
+            human: "one line: `BOX status, profile P`",
+            json: "the sandbox's JSON as the broker answered it",
+            ends: ORDINARY,
+        },
+    ),
+    (
         "stop",
         Io {
             human: "one line: `BOX stopped: ran 4m30s, cpu 1.4s, in 12 KiB, out 7.4 KiB`, and the workspace's keeping",

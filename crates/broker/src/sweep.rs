@@ -513,8 +513,12 @@ fn evictable(app: &App, agent: &str) -> bool {
 /// workspace's expiry (the stop's time plus the create's
 /// `snapshot_expiry_ms`, moved at every stop), whichever comes first. Unix
 /// seconds. `None`: no time limit applies, so nothing ever deletes it for
-/// time.
+/// time; a protected sandbox is always so.
 pub(crate) fn delete_due(app: &App, row: &Row) -> Option<i64> {
+    // A protected sandbox is never deleted for time: its agent chose to keep it as it is.
+    if row.protected {
+        return None;
+    }
     let eff = eff_unused(app, row);
     let unused_due = (eff > 0).then(|| row.last_used + eff);
     let snap_due = match (row.status.as_str(), row.snapshot_expires) {
@@ -564,15 +568,24 @@ async fn persistent(app: &Arc<App>, now: i64) {
             continue;
         }
         if let Some(due) = due {
+            // Judged under the lock, on the row as it is then: a protect, a hold or a use since
+            // the list moves or removes the deletion this warns of.
             if now >= due - s.persistent_warn_secs && !row.delete_warned {
-                exec(
-                    app,
-                    "UPDATE sandboxes SET delete_warned = 1 WHERE id = ?1",
-                    params![row.id],
-                );
-                let in_min = (due - now + 59) / 60;
-                let body = json!({"type": "warning", "action": "delete", "sandbox": row.name, "in_min": in_min});
-                app.notice(&row.agent, body);
+                if let Some((_held, fresh)) = hold(app, &row).await {
+                    let fresh_due = (matches!(fresh.status.as_str(), "running" | "stopped") && !fresh.held && !fresh.delete_warned)
+                        .then(|| delete_due(app, &fresh))
+                        .flatten();
+                    if let Some(due) = fresh_due.filter(|due| now >= due - s.persistent_warn_secs) {
+                        exec(
+                            app,
+                            "UPDATE sandboxes SET delete_warned = 1 WHERE id = ?1",
+                            params![row.id],
+                        );
+                        let in_min = (due - now + 59) / 60;
+                        let body = json!({"type": "warning", "action": "delete", "sandbox": row.name, "in_min": in_min});
+                        app.notice(&row.agent, body);
+                    }
+                }
             }
         }
         if now - row.reminded >= s.reminder_secs {
@@ -590,7 +603,7 @@ async fn persistent(app: &Arc<App>, now: i64) {
 }
 
 /// Disk pressure on a runner: its stopped, evictable persistent sandboxes,
-/// least-recently-used first, are deleted until the pressure is relieved
+/// the protected ones last, least-recently-used first within each, are deleted until the pressure is relieved
 /// (or the pass's cap is hit). The thresholds are the runner's config, 0
 /// (the default) disabling the pass. The health figures are the sweep's
 /// own reads, re-read after every delete: a workspace's disk is a sparse
@@ -626,7 +639,9 @@ async fn reclaim_disk(app: &Arc<App>, now: i64, healths: &HashMap<String, runner
             "persistent = 1 AND status = 'stopped' AND runner = ?1",
             params![name],
         );
-        candidates.sort_by_key(|row| (row.last_used, row.id));
+        // Unprotected first, least recently used first among each: a protected sandbox (a
+        // template) goes only once every other candidate has.
+        candidates.sort_by_key(|row| (row.protected, row.last_used, row.id));
         let mut deleted = 0;
         for row in candidates {
             if deleted >= rc.disk_reclaim_max_per_sweep {
@@ -652,11 +667,15 @@ async fn reclaim_disk(app: &Arc<App>, now: i64, healths: &HashMap<String, runner
                       "sweep: held by an operator, so disk pressure passes it over");
                 continue;
             }
+            // Its place in the order was judged on this read: a protect since is not
+            // one the order allowed for, so the candidate is left for the next pass.
+            let was_protected = row.protected;
             let Some((_held, row)) = hold(app, &row).await else {
                 continue;
             };
             let fresh_enough = now - row.last_used >= rc.disk_reclaim_min_age_secs;
             if row.status != "stopped"
+                || row.protected != was_protected
                 || row.held
                 || !row.persistent
                 || !evictable(app, &row.agent)

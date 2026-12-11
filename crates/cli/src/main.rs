@@ -468,6 +468,12 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
             }
             Ok(0)
         }
+        Cmd::Protect { name } => {
+            show!(Method::PUT, sb(&name, "/protected"), Some(&json!({"protected": true})), show::changed)
+        }
+        Cmd::Unprotect { name } => {
+            show!(Method::PUT, sb(&name, "/protected"), Some(&json!({"protected": false})), show::changed)
+        }
         Cmd::Stop { name } => show!(Method::POST, sb(&name, "/stop"), None, show::stopped),
         Cmd::Rm { name } => {
             c.call(Method::DELETE, &sb(&name, ""), None).await?;

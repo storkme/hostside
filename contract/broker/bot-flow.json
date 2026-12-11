@@ -639,12 +639,13 @@
           "mem_mb_max": 2048,
           "mem_mib_max": 2048,
           "persistent_allowed": true,
+          "protected_max": 4,
           "running": 2,
           "stream_byte_cap": 16777216,
           "timeout_max_ms": 1800000,
           "upload_max_bytes": 33554432,
           "vcpus_per_sandbox": 2,
-          "workspaces_max": 5
+          "workspaces_max": 9
         },
         "default_grant_set": null,
         "grant_sets": {},
@@ -664,6 +665,7 @@
           "group_cpu_ms": 2866,
           "group_cpu_ms_today": 2866,
           "pool_cpu_ms": 2866,
+          "protected": 0,
           "workspaces": 0
         }
       },

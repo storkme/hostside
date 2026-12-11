@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 pub mod cap {
     pub const RUNNING: &str = "running";
     pub const PERSISTENT: &str = "persistent";
+    pub const PROTECTED: &str = "protected";
     pub const WORKSPACES: &str = "workspaces";
     pub const DISK: &str = "disk";
     pub const MEM: &str = "mem";
@@ -28,6 +29,7 @@ pub mod cap {
     pub const ALL: &[&str] = &[
         RUNNING,
         PERSISTENT,
+        PROTECTED,
         WORKSPACES,
         DISK,
         MEM,
@@ -138,6 +140,7 @@ pub const CODES: &[&str] = &[
     "broker_not_found",
     "broker_not_owner",
     "broker_not_running",
+    "broker_protected",
     "broker_quota",
     "broker_refused",
     "broker_secret",
@@ -169,6 +172,17 @@ impl BrokerError {
             StatusCode::CONFLICT,
             "broker_held",
             "an operator stopped this sandbox and holds it; it can be resumed once the operator releases it",
+        )
+    }
+    /// The agent protected this sandbox: it may neither resume nor delete it until it
+    /// unprotects it.
+    pub fn protected(name: &str) -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "broker_protected",
+            format!(
+                "{name} is protected; unprotect it first (PUT /v1/sandboxes/{name}/protected with {{\"protected\": false}}, or `hostside unprotect {name}`)"
+            ),
         )
     }
     /// A create's `source.from` is a sandbox an operator holds.

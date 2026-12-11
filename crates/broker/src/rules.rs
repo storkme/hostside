@@ -1493,7 +1493,7 @@ mod tests {
         assert_eq!(c.runner("assistant"), "host1", "optional while there is one runner");
         assert_eq!(c.runner("bot"), "host1");
         assert_eq!(c.workspaces_max("bot"), 2, "max_persistent (0) + the budget's running cap");
-        assert_eq!(c.workspaces_max("assistant"), 10, "a budget without a running cap counts 8");
+        assert_eq!(c.workspaces_max("assistant"), 14, "max_persistent (2) + protected_max (4) + 8, the count of a budget without a running cap");
     }
 
     #[test]

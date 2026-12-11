@@ -502,6 +502,9 @@ fn object(r: &Row, live: Option<&Live>, show_grants: bool) -> Value {
     if r.held {
         o["held"] = json!(true);
     }
+    if r.protected {
+        o["protected"] = json!(true);
+    }
     if let Some(l) = live {
         if status == "running" {
             if let Some(w) = l.work_free_bytes {
@@ -1006,6 +1009,7 @@ async fn sandbox_op(
         (&Method::POST, ["extend"]) => "extend",
         (&Method::PUT, ["profile"]) => "profile",
         (&Method::PUT, ["grants"]) => "grants",
+        (&Method::PUT, ["protected"]) => "protected",
         (&Method::PUT, ["files"]) => "files_put",
         (&Method::GET, ["files"]) => "files_get",
         (&Method::POST, ["commands"]) => "cmd",
@@ -1065,6 +1069,9 @@ async fn sandbox_op(
             if row.held {
                 return Err(BrokerError::held());
             }
+            if row.protected {
+                return Err(BrokerError::protected(&row.name));
+            }
             meta.timings
                 .timed("runner", app.delete_row(&row, crate::end::DELETE))
                 .await?;
@@ -1097,6 +1104,37 @@ async fn sandbox_op(
             let mut o = object(&stopped_row, live.as_ref(), show_grants);
             o["usage"] = usage;
             return Ok(Json(o).into_response());
+        }
+        "protected" => {
+            let (m, n) = read_json(body, false).await?;
+            meta.bytes_in = n;
+            let on = match (m.len(), m.get("protected")) {
+                (1, Some(Value::Bool(b))) => *b,
+                _ => return Err(BrokerError::bad("body must be {\"protected\": true} or {\"protected\": false}")),
+            };
+            // Judged on the row as it stands once this call's turn comes.
+            let (_held, row) = locked(ctx, &row).await?;
+            if row.protected != on {
+                if on {
+                    if !row.persistent {
+                        return Err(BrokerError::refused("only a persistent sandbox can be protected"));
+                    }
+                    if row.status != "stopped" || row.vm_id.is_none() {
+                        return Err(BrokerError::refused("only a stopped sandbox can be protected: stop it first"));
+                    }
+                }
+                // Checked and written under one guard: two calls on different sandboxes of the
+                // agent cannot both take the last place.
+                let db = app.db();
+                if on {
+                    app.check_protect_cap(&db, &row.agent)?;
+                } else {
+                    app.check_unprotect_cap(&db, &row.agent)?;
+                }
+                db.set_protected(row.id, on)?;
+            }
+            audit(ctx, meta, kind::PROTECT, None, json!({"protected": on, "was": row.protected}));
+            return reply(app, row.id).await;
         }
         "resume" => {
             // Its body is read before the turn is taken, as every call's is: a client that
@@ -2318,6 +2356,9 @@ async fn resume(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Value>) -> 
     if row.held {
         return Err(BrokerError::held());
     }
+    if row.protected {
+        return Err(BrokerError::protected(&row.name));
+    }
     match row.status.as_str() {
         "gone" | "starting" => return Err(BrokerError::not_running(&row.name, &row.status)),
         "stopped" if !row.persistent => {
@@ -3394,12 +3435,16 @@ async fn status(ctx: &Ctx) -> Result<Response, BrokerError> {
     let all: Vec<&str> = app.cfg.agents.keys().map(String::as_str).collect();
     let t = now();
     let (m, d) = (month(t), day(t));
-    let (rows, disk_bytes, workspaces, cpu, group_cpu, today, pool) = {
+    let (rows, disk_bytes, workspaces, protected, cpu, group_cpu, today, pool) = {
         let db = app.db();
         let rows = db.rows(&format!("agent = ?1 AND {VISIBLE}"), params![agent])?;
         let workspaces = rows
             .iter()
             .filter(|r| matches!(r.status.as_str(), "starting" | "running" | "stopped") && r.vm_id.is_some())
+            .count();
+        let protected = rows
+            .iter()
+            .filter(|r| r.protected && matches!(r.status.as_str(), "starting" | "running" | "stopped"))
             .count();
         let disk_bytes: i64 = rows
             .iter()
@@ -3411,6 +3456,7 @@ async fn status(ctx: &Ctx) -> Result<Response, BrokerError> {
             rows,
             disk_bytes,
             workspaces,
+            protected,
             db.usage(&[agent], &m)?,
             db.usage(&members, &m)?,
             db.usage(&members, &d)?,
@@ -3449,6 +3495,7 @@ async fn status(ctx: &Ctx) -> Result<Response, BrokerError> {
             "pool_cpu_ms": pool,
             "disk_bytes": disk_bytes,
             "workspaces": workspaces,
+            "protected": protected,
         },
         "caps": {
             "cpu_ms_month": b.cpu_ms_month,
@@ -3463,6 +3510,7 @@ async fn status(ctx: &Ctx) -> Result<Response, BrokerError> {
             "stream_byte_cap": app.cfg.limits.stream_byte_cap,
             "persistent_allowed": a.persistent_allowed,
             "max_persistent": a.persistent_allowed.then_some(a.max_persistent),
+            "protected_max": a.persistent_allowed.then_some(a.protected_max),
             // Each size under both its names (2026-12-06), the same value.
             "mem_mb_max": a.mem_mib_max,
             "disk_mb_max": a.disk_mib_max,
@@ -3525,6 +3573,7 @@ mod tests {
             held: false,
             logs_until: None,
             grant_scopes: None,
+            protected: false,
         }
     }
 

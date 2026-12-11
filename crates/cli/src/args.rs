@@ -408,7 +408,7 @@ pub enum Commands {
                       that decides which profile moves it allows, its network profiles, its \
                       grants and grant sets, and its caps (how many sandboxes run at once, \
                       vCPUs, memory and disk a sandbox, the session's and the extend's \
-                      maximum, upload and output caps, kept sandboxes) beside what it has \
+                      maximum, upload and output caps, kept and protected sandboxes) beside what it has \
                       used. `hostside extend` with no duration takes the extend cap from \
                       here.\n\
                       \n\
@@ -746,6 +746,44 @@ pub enum Commands {
     },
 
     #[command(
+        about = "Protect a stopped kept sandbox as a template",
+        long_about = "Protects a stopped kept sandbox: it keeps its workspace as it is. You \
+                      cannot resume or delete it while it is protected, no expiry or unused \
+                      time deletes it, and the broker reclaims it last when its disk is \
+                      short. `hostside new --from` still copies it, and the copy is not \
+                      protected. Protecting clears any expiry the sandbox had, and \
+                      `hostside unprotect` does not bring it back. Your agent's `protected_max` \
+                      says how many you may protect; they do not count against your kept \
+                      sandboxes.\n\
+                      \n\
+                      hostside stop sw-dev-1 && hostside protect sw-dev-1",
+        after_long_help = "Exit status: 0; 1 the broker refused (it is not kept, or not \
+                          stopped, or you are at your protected limit), or could not be reached; \
+                          2 a usage error."
+    )]
+    Protect {
+        #[arg(value_name = "BOX", help = "the sandbox")]
+        name: String,
+    },
+
+    #[command(
+        about = "Lift a sandbox's protection",
+        long_about = "Lifts the protection of a sandbox, so it can be resumed, deleted and \
+                      expired again. It becomes one of your kept sandboxes, so it is refused \
+                      if you are at your kept-sandbox limit, and always when your agent may keep no sandboxes \
+                      (max_persistent 0): the operator's `hostsided control unprotect` lifts it \
+                      then. No expiry is restored.\n\
+                      \n\
+                      hostside unprotect sw-dev-1",
+        after_long_help = "Exit status: 0; 1 the broker refused, or could not be reached; 2 a \
+                          usage error."
+    )]
+    Unprotect {
+        #[arg(value_name = "BOX", help = "the sandbox")]
+        name: String,
+    },
+
+    #[command(
         about = "Stop the sandbox (a kept one keeps its workspace)",
         long_about = "Stops the sandbox and prints what its session used, as `sw-dev-1 \
                       stopped: ran 4m30s, cpu 1.4s, in 12 KiB, out 7.4 KiB`. A kept sandbox \
@@ -991,6 +1029,8 @@ pub enum Cmd {
     Grants { name: String, sel: GrantSel },
     Extend { name: String, ms: Option<u64> },
     Resume { name: String, disk_mib: Option<u64>, grants: Option<GrantSel> },
+    Protect { name: String },
+    Unprotect { name: String },
     Stop { name: String },
     Rm { name: String },
     Forward { name: String, target: Target, listen: Listen },
@@ -1201,6 +1241,8 @@ impl Commands {
             },
             Commands::Extend { name, ms } => Cmd::Extend { name, ms },
             Commands::Resume { name, disk_mib, grants } => Cmd::Resume { name, disk_mib, grants: grants.select() },
+            Commands::Protect { name } => Cmd::Protect { name },
+            Commands::Unprotect { name } => Cmd::Unprotect { name },
             Commands::Stop { name } => Cmd::Stop { name },
             Commands::Rm { name } => Cmd::Rm { name },
             Commands::Forward { name, target, listen_tcp, listen_unix } => {
@@ -1262,7 +1304,7 @@ impl NewOpts {
 /// The command words, clap's `help` among them: what tells [`normalise`] where the command
 /// word is. A test keeps the list equal to the tree.
 const COMMANDS: &[&str] = &[
-    "ls", "show", "status", "new", "run", "cmds", "logs", "console", "network", "kill", "cp", "profile", "grants", "extend", "resume", "stop",
+    "ls", "show", "status", "new", "run", "cmds", "logs", "console", "network", "kill", "cp", "profile", "grants", "extend", "resume", "protect", "unprotect", "stop",
     "rm", "forward", "shell", "schema", "completions", "help",
 ];
 
@@ -1807,6 +1849,8 @@ mod tests {
         assert_eq!(cmd("grants sw-a-1 --no-grants"), Cmd::Grants { name: "sw-a-1".into(), sel: GrantSel::None });
         assert!(err("grants sw-a-1").contains("--grant"), "{}", err("grants sw-a-1"));
         assert!(err("grants sw-a-1").contains("Usage: hostside grants"), "{}", err("grants sw-a-1"));
+        assert_eq!(cmd("protect sw-a-1"), Cmd::Protect { name: "sw-a-1".into() });
+        assert_eq!(cmd("unprotect sw-a-1"), Cmd::Unprotect { name: "sw-a-1".into() });
         assert_eq!(cmd("stop sw-a-1"), Cmd::Stop { name: "sw-a-1".into() });
         assert_eq!(cmd("rm sw-a-1"), Cmd::Rm { name: "sw-a-1".into() });
         assert_eq!(cmd("status"), Cmd::Status);

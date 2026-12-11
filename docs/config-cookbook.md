@@ -267,7 +267,7 @@ d /run/hostside/chatbot-a  2750 hostside chatbot -
 
 ## 7. The operator's control socket
 
-The operator lists every sandbox, revokes one's grants, stops one and holds it stopped, or releases it, over a socket no agent can reach.
+The operator lists every sandbox, revokes one's grants, stops one and holds it stopped, releases it, or lifts an agent's protection of one, over a socket no agent can reach.
 
 `config.toml`:
 ```toml
@@ -281,6 +281,6 @@ stop_holds = true
 d /run/hostside/control 0750 hostside root -
 ```
 
-The uid is the operator's or a warden account's, never an agent's (the broker refuses an agent's uid unless `share_agent_uid = true` is in `[control]`, for a machine where every listener runs as one uid), and the path is no agent's. With `stop_holds` (the default; `false` turns it off), a stop of a kept sandbox holds it: the agent's resume and delete are refused with `broker_held` until `hostsided control release <sandbox>`, and the sweep does not delete it. `hostsided control ls|revoke <sandbox>|stop <sandbox>|release <sandbox>`, run as that uid, finds the socket in the config (or `--socket PATH`).
+The uid is the operator's or a warden account's, never an agent's (the broker refuses an agent's uid unless `share_agent_uid = true` is in `[control]`, for a machine where every listener runs as one uid), and the path is no agent's. With `stop_holds` (the default; `false` turns it off), a stop of a kept sandbox holds it: the agent's resume and delete are refused with `broker_held` until `hostsided control release <sandbox>`, and the sweep does not delete it. `hostsided control ls|revoke <sandbox>|stop <sandbox>|release <sandbox>|unprotect <sandbox>` (the last lifts an agent's protection of a template, so the agent can resume and delete it again), run as that uid, finds the socket in the config (or `--socket PATH`).
 
 **Check it:** the broker's check prints a `control: /run/hostside/control/api.sock` line.

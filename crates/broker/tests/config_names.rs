@@ -426,9 +426,9 @@ async fn an_agent_with_no_budget_counts_alone_and_shows_no_group() {
     // `bot`, full, does not bound the assistant: a fifth of its own.
     a.push(h.create("assistant", json!({})).await);
     // What each budgetless one sees of itself: no group to name, under either key; the caps of a budget that
-    // sets nothing (its workspace ceiling is its `max_persistent` plus 8, the runner's default slots); and its
+    // sets nothing (its workspace ceiling is its `max_persistent` plus `protected_max` plus 8, the runner's default slots); and its
     // own sandboxes alone.
-    for (agent, n, workspaces_max) in [("assistant", 5, 10), ("chatbot-b", 2, 11)] {
+    for (agent, n, workspaces_max) in [("assistant", 5, 14), ("chatbot-b", 2, 15)] {
         let s = h.call(agent, "GET", "/v1/status", None).await.json();
         assert_eq!((s["cap_group"].clone(), s["budget"].clone()), (Value::Null, Value::Null), "{agent}: no budget: no group to name");
         assert!(

@@ -15,6 +15,7 @@ are added.
 
 | date | change |
 |---|---|
+| 2026-12-11 | New `PUT /v1/sandboxes/{name}/protected` with `{"protected": true}` or `{"protected": false}` protects a stopped kept sandbox as a template, or lifts it. A protected sandbox has `"protected": true` in its object; its agent's resume and delete are refused with the new `broker_protected` (409); `source.from` still copies it, and the copy is not protected; no time expiry or unused-days rule deletes it, and disk pressure reclaims it last. Protecting is `broker_refused` (403) on a sandbox that is not persistent or not stopped, and `broker_quota` (403) with the new `cap` `protected` at the agent's `protected_max`. `GET /v1/status` gains `caps.protected_max` and `usage.protected`. ([SPEC.md](SPEC.md)) |
 | 2026-12-11 | `GET /v1/sandboxes/{name}/network`, and the `names` of the audit's `session` row, may now carry a `warned` map beside a name's `refused`, with the proxy's new words `tls_name`, `tls_no_name`, `tls_ech` and `not_tls`, counted where the runner's `tls_name_check` is `log`. The answer is as before while there is no warning. ([SPEC.md](SPEC.md)) |
 | 2026-12-11 | A logs read (`GET /v1/sandboxes/{name}/commands/{id}/logs`) that reaches `stream_byte_cap` now ends the read with `broker_stream_cap` and leaves the command running. Before, it killed the command. Only the attached stream of `POST /v1/sandboxes/{name}/commands` still kills at the cap. ([SPEC.md](SPEC.md)) |
 | 2026-12-11 | An extend of a sandbox that is no longer running (a stop raced it, or its guest ended before the broker noticed) now answers `broker_not_running` (409), as any call on a sandbox that isn't running. It could answer 200, with the sandbox already stopped, or `broker_internal` (500) before. |
@@ -34,6 +35,7 @@ are added.
 
 | date | change |
 |---|---|
+| 2026-12-11 | New `[agents.<name>] protected_max` (default 4; 0 lets the agent protect none) is how many of its kept sandboxes an agent may protect. They count against it instead of `max_persistent`. When `workspaces_max` is not set, it is now `max_persistent` plus `protected_max` plus the running cap for an agent with `persistent_allowed`, so an agent's default bound rises by 4. ([SPEC.md](SPEC.md)) |
 | 2026-12-11 | New runner key `tls_name_check` (`"off"`, `"log"` or `"enforce"`; default `"log"`): the proxy reads the first TLS record of each connection and holds its server name to the name the connection was granted for. `log` lets every byte through and counts a mismatch as `warned`; `enforce` refuses it before a byte reaches the outside, and will become the default; an unknown value is refused when the config is read. Not applied under `allow-all`. ([docs/runner.md](docs/runner.md)) |
 | 2026-12-10 | **Breaking:** the gateway now refuses a config where one key is in both `allow_query_keys` and `body_keys`. Remove the key from one list. A `body_require` key with no `body_values` entry is a warning only. ([docs/cap.md](docs/cap.md)) |
 | 2026-12-09 | New gateway key `body_require` on an `http_route` capability lists the body keys a request must contain. A request without one is refused with `content` (422). Each listed key must also be in `body_keys`. ([docs/cap.md](docs/cap.md)) |
@@ -45,6 +47,9 @@ are added.
 
 | date | change |
 |---|---|
+| 2026-12-11 | New `POST /control/v1/sandboxes/{name}/unprotect` on the control socket, and `hostsided control unprotect <sandbox>`, lift an agent's protection of a sandbox. The sandbox is then under the normal rules, and the agent's `max_persistent` is not asked. ([SPEC.md](SPEC.md)) |
+| 2026-12-11 | The control socket's fleet list has `protected` beside `held`, and `hostsided control ls` and `hostsided ps` show it. ([SPEC.md](SPEC.md)) |
+| 2026-12-11 | New `hostside protect BOX` and `hostside unprotect BOX` protect a stopped kept sandbox as a template and lift it. `hostside ls` and `show` mark a protected sandbox, and `hostside status` shows `protected` beside the kept-sandbox limit. ([docs/cli.md](docs/cli.md)) |
 | 2026-12-11 | `hostside network BOX` adds a `WARNED` column when a name has warnings from the TLS name check. `hostsided audit` lists them as `(warned: …)` after a name's refusals. ([docs/cli.md](docs/cli.md)) |
 | 2026-12-11 | The old `/run/sandbox-broker`, `/run/sb-cap` and `/run/sb-runner` links that `scripts/install.sh --migrate` leaves are now made over a directory found at those paths, empty or not, so a host whose initramfs was built before the move keeps its old socket paths. `--migrate` and `--check` warn when the running kernel's initramfs still has the old tmpfiles snippets, and name the command that rebuilds it; install.sh does not run it. ([docs/install.md](docs/install.md)) |
 | 2026-12-10 | `scripts/install.sh --migrate` can now be run again to finish a move that stopped part way (a failed command, a lost connection). It keeps what it needs for that, which units were enabled and running and which users it will rename, in `/var/lib/hostside-migrate.state` until the move is done. Without `--migrate` such a host is refused. ([docs/install.md](docs/install.md)) |

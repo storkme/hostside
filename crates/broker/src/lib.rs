@@ -461,6 +461,49 @@ impl App {
         Ok(())
     }
 
+    /// Whether `agent` may protect one more sandbox: its `protected_max`.
+    pub(crate) fn check_protect_cap(&self, db: &Db, agent: &str) -> Result<(), BrokerError> {
+        use error::{cap, scope};
+        // An agent that may not keep sandboxes has none to protect: its limit is 0, as
+        // `/v1/status` says (null), so a sandbox cannot be protected that it could not unprotect.
+        let a = self.agent(agent);
+        let max = if a.persistent_allowed { a.protected_max } else { 0 };
+        let n = db.protected_count(agent)?;
+        if n >= max {
+            let msg = if max == 0 {
+                format!("{agent} may protect none: its protected_max is 0, or it may not keep sandboxes")
+            } else {
+                format!("{agent} has reached its {max} protected sandboxes")
+            };
+            return Err(BrokerError::quota_cap(
+                msg,
+                cap::PROTECTED,
+                Some(scope::AGENT),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether an unprotected sandbox of `agent` fits among its kept ones: a protected one is
+    /// not counted against `max_persistent`, so unprotecting is a keep and is held to it.
+    pub(crate) fn check_unprotect_cap(&self, db: &Db, agent: &str) -> Result<(), BrokerError> {
+        use error::{cap, scope};
+        let max = self.agent(agent).max_persistent;
+        if db.persistent_count(agent)? >= max {
+            let msg = if max == 0 {
+                format!("{agent} may keep no sandboxes (max_persistent is 0); only the operator's `hostsided control unprotect` lifts this protection")
+            } else {
+                format!("{agent} has reached its {max} persistent sandboxes; delete one before unprotecting this (or ask the operator, whose `hostsided control unprotect` is not held to the limit)")
+            };
+            return Err(BrokerError::quota_cap(
+                msg,
+                cap::PERSISTENT,
+                Some(scope::AGENT),
+            ));
+        }
+        Ok(())
+    }
+
     /// Caps for a resume: the running count and the CPU budgets (a resume
     /// adds no workspace).
     pub(crate) fn check_resume_caps(&self, db: &Db, agent: &str) -> Result<(), BrokerError> {
@@ -1665,7 +1708,7 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
             warn!(uid, agents = %sharing.join(", "), "the control socket's uid is an agent's uid too (share_agent_uid = true): their clients may reach the control socket");
         }
         info!(socket = %path.display(), uid, "listening (control unix)");
-        for action in ["revoke", "revoke_stop", "stop", "release"] {
+        for action in ["revoke", "revoke_stop", "stop", "release", "unprotect"] {
             app.metrics.add("hostside_control_actions_total", &[("action", action)], 0);
         }
         app.metrics.add("hostside_guest_ends_total", &[("reason", end::CONTROL)], 0);

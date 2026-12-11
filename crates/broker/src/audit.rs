@@ -30,8 +30,10 @@ pub mod kind {
     pub const STREAM: &str = "stream";
     /// The operator's release of a held sandbox (control socket only).
     pub const RELEASE: &str = "release";
+    /// The agent's protect or unprotect of a sandbox (`protected` says which).
+    pub const PROTECT: &str = "protect";
 
-    pub const ALL: [&str; 13] = [COMMAND, FILES_PUT, FILES_GET, PROFILE, GRANTS, CREATE, STOP, RESUME, DELETE, EXTEND, SESSION, STREAM, RELEASE];
+    pub const ALL: [&str; 14] = [COMMAND, FILES_PUT, FILES_GET, PROFILE, GRANTS, CREATE, STOP, RESUME, DELETE, EXTEND, SESSION, STREAM, RELEASE, PROTECT];
 }
 
 /// The kind of row a `/v1` call is kept under, by the broker's op: the
@@ -46,6 +48,7 @@ pub fn of_op(op: &str) -> Option<&'static str> {
         "extend" => kind::EXTEND,
         "profile" => kind::PROFILE,
         "grants" => kind::GRANTS,
+        "protected" => kind::PROTECT,
         "files_put" => kind::FILES_PUT,
         "files_get" => kind::FILES_GET,
         "cmd" => kind::COMMAND,
@@ -547,6 +550,7 @@ mod tests {
         assert_eq!(of_op("files_get"), Some(kind::FILES_GET));
         assert_eq!(of_op("stream"), Some(kind::STREAM));
         assert_eq!(of_op("grants"), Some(kind::GRANTS));
+        assert_eq!(of_op("protected"), Some(kind::PROTECT));
         for op in ["get", "list", "cmd_list", "cmd_get", "logs", "kill", "notices", "ack", "status", "unknown"] {
             assert_eq!(of_op(op), None, "{op}");
         }

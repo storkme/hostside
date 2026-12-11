@@ -2007,6 +2007,7 @@ async fn status_has_the_stable_keys() {
             "group_cpu_ms",
             "group_cpu_ms_today",
             "pool_cpu_ms",
+            "protected",
             "workspaces"
         ]
     );
@@ -2023,6 +2024,7 @@ async fn status_has_the_stable_keys() {
             "mem_mb_max",
             "mem_mib_max",
             "persistent_allowed",
+            "protected_max",
             "running",
             "stream_byte_cap",
             "timeout_max_ms",
@@ -2040,7 +2042,7 @@ async fn status_has_the_stable_keys() {
             s["caps"]["disk_mb_max"].as_i64(),
             s["caps"]["workspaces_max"].as_i64()
         ),
-        (Some("tighten-only"), Value::Null, Value::Null, Some(1024), Some(4096), Some(5))
+        (Some("tighten-only"), Value::Null, Value::Null, Some(1024), Some(4096), Some(9))
     );
     // `budget` is `cap_group` beside (2026-12-06), and each cap size is under both its names.
     assert_eq!(s["budget"], s["cap_group"], "{}", s["cap_group"]);
@@ -2068,7 +2070,7 @@ async fn status_has_the_stable_keys() {
             b["profile_rule"].as_str(),
             b["caps"]["workspaces_max"].as_i64()
         ),
-        (Some(1_800_000), Some(2), Some("own-profiles"), Some(5))
+        (Some(1_800_000), Some(2), Some("own-profiles"), Some(9))
     );
     let m = h.metrics().await;
     for line in [

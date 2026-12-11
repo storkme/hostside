@@ -1056,7 +1056,7 @@ async fn help_schema_completions_and_quiet_ls() {
     let doc: Value = serde_json::from_str(&o.stdout).unwrap_or_else(|e| panic!("{e}: {o:?}"));
     assert_eq!(doc["name"], json!("hostside"));
     assert!(doc["socket"]["rule"].as_array().is_some_and(|r| r.len() == 4), "{doc}");
-    for c in ["ls", "show", "status", "new", "run", "cmds", "logs", "console", "kill", "cp", "profile", "grants", "extend", "resume", "stop",
+    for c in ["ls", "show", "status", "new", "run", "cmds", "logs", "console", "kill", "cp", "profile", "grants", "extend", "resume", "protect", "unprotect", "stop",
               "rm", "forward", "shell", "schema", "completions", "help"] {
         let c = &doc["commands"][c];
         assert!(c["stdout"]["human"].is_string() && c["stdout"]["json"].is_string(), "{c}");
@@ -1118,4 +1118,37 @@ async fn help_schema_completions_and_quiet_ls() {
         let o = hs(&sock, &["rm", &n]).await;
         assert_eq!(o.code, 0, "{o:?}");
     }
+}
+
+/// `protect` and `unprotect`: the one line that changed, `protected` in it, in `ls` and `show`,
+/// the limit in `status`; a protected sandbox is refused its `rm`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn protect_and_unprotect_read_as_one_line_and_show_in_the_listings() {
+    let h = start().await;
+    let sock = h.sock("assistant");
+    let o = hs(&sock, &["new", "--keep", "--profile", "deps-npm"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let name = o.stdout.trim().to_string();
+    let o = hs(&sock, &["protect", &name]).await;
+    assert!(o.code == 1 && o.stderr.starts_with("hostside: broker_refused: "), "running: {o:?}");
+    assert_eq!(hs(&sock, &["stop", &name]).await.code, 0);
+    let o = hs(&sock, &["protect", &name]).await;
+    assert_eq!((o.code, o.stdout.as_str()), (0, format!("{name} stopped, profile deps-npm, protected\n").as_str()), "{o:?}");
+    let o = hs(&sock, &["ls"]).await;
+    assert!(o.stdout.lines().any(|l| l.starts_with(&name) && l.contains("protected")), "{o:?}");
+    let o = hs(&sock, &["show", &name]).await;
+    assert!(o.stdout.contains("yes (a persistent workspace), protected"), "{o:?}");
+    let o = hs(&sock, &["status"]).await;
+    assert!(o.stdout.lines().any(|l| l.starts_with("protected") && l.contains("1 of 4")), "{o:?}");
+    let o = hs(&sock, &["--json", "show", &name]).await;
+    let v: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(v["protected"], json!(true));
+    let o = hs(&sock, &["rm", &name]).await;
+    assert!(o.code == 1 && o.stderr.starts_with("hostside: broker_protected: ") && o.stderr.contains("hostside unprotect"), "{o:?}");
+    let o = hs(&sock, &["unprotect", &name]).await;
+    assert_eq!((o.code, o.stdout.as_str()), (0, format!("{name} stopped, profile deps-npm\n").as_str()), "{o:?}");
+    let o = hs(&sock, &["ls"]).await;
+    assert!(o.stdout.lines().any(|l| l.starts_with(&name) && l.contains("yes")) && !o.stdout.contains("protected"), "{o:?}");
+    let o = hs(&sock, &["rm", &name]).await;
+    assert_eq!(o.code, 0, "{o:?}");
 }

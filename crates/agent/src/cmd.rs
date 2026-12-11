@@ -2055,7 +2055,9 @@ mod tests {
     /// A pair of sockets as the agent and the host have them.
     fn pair() -> (Arc<Conn>, Stream, Stream) {
         let mut fds = [0i32; 2];
-        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) }, 0);
+        // Close-on-exec: a process another test starts (the daemon test's `sleep 5`) must not
+        // inherit the host's end, or the host's going is not seen until that process ends.
+        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0, fds.as_mut_ptr()) }, 0);
         let (conn, reader) = Conn::new(Stream::from_raw(fds[0])).unwrap();
         (conn, reader, Stream::from_raw(fds[1]))
     }
@@ -2207,7 +2209,9 @@ mod tests {
         let file = temp();
         // The command goes on writing after the host has gone.
         let steps: Vec<(u8, &'static [u8])> = vec![(STDOUT, b"first"), (STDOUT, b"second"), (STDOUT, b"third")];
-        let writer = written(Arc::clone(&cmd), &file, steps, 0, std::time::Duration::from_millis(150));
+        // The next record is two seconds off: a follower that waited for it would take about
+        // that long, so under a second is the host's going waking it, with headroom for load.
+        let writer = written(Arc::clone(&cmd), &file, steps, 0, std::time::Duration::from_secs(2));
         let followed = Arc::clone(&cmd);
         let rd = LogReader::new(file.try_clone().unwrap());
         let peek = host.try_clone().unwrap();
@@ -2219,7 +2223,7 @@ mod tests {
         drop(host); // the host closes the connection: the follower ends, the command does not
         let t = std::time::Instant::now();
         joined(follower);
-        assert!(t.elapsed() < std::time::Duration::from_millis(140), "woken at once by the host's going, not by the next record");
+        assert!(t.elapsed() < std::time::Duration::from_secs(1), "woken at once by the host's going, not by the next record: {:?}", t.elapsed());
         joined(writer);
         assert_eq!(cmd.bytes().unwrap(), 16, "the writer went on to the end");
         assert!(cmd.is_finished());

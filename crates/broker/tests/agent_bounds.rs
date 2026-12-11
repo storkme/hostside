@@ -260,9 +260,55 @@ async fn a_slow_orphan_delete_does_not_hold_the_sweeps_cut_of_another_sandbox() 
     // Past network_open_secs (900): the cut is due.
     h.sweep(901).await;
     assert!(began.elapsed() < Duration::from_secs(10), "the pass took {:?}", began.elapsed());
-    assert_eq!(h.sql::<String>(&format!("SELECT profile FROM sandboxes WHERE name = '{name}'")), "deny-all");
-    assert_eq!(h.on_runner(&name).1, Vec::<String>::new(), "the proxy's list was not cut");
-    assert!(h.metrics().await.contains("hostside_orphans_total 2"), "the pass had no orphan to wait for");
+    // The sweep's promise after a pass: the sandbox past its bound is either cut to deny-all
+    // and running, or stopped. A cut that fails (the runner's call) stops the guest instead,
+    // which is the fail-closed path. Which one fired is named from the sweep's action metric.
+    let status = h.sql::<String>(&format!("SELECT status FROM sandboxes WHERE name = '{name}'"));
+    let profile = h.sql::<String>(&format!("SELECT profile FROM sandboxes WHERE name = '{name}'"));
+    let metrics = h.metrics().await;
+    assert!(metrics.contains("hostside_orphans_total 2"), "the pass had no orphan to wait for");
+    let fired: Vec<&str> = ["cut_network", "cut_network_stop", "idle_stop"]
+        .into_iter()
+        .filter(|a| metrics.contains(&format!("hostside_sweep_actions_total{{action=\"{a}\"}} 1")))
+        .collect();
+    eprintln!("sweep path for {name}: status={status} profile={profile} actions={fired:?}");
+    match fired.as_slice() {
+        ["cut_network"] => {
+            assert_eq!((status.as_str(), profile.as_str()), ("running", "deny-all"), "the cut did not land");
+            assert_eq!(h.on_runner(&name).1, Vec::<String>::new(), "the proxy's list was not cut");
+        }
+        // Fail closed: a cut the runner refused stops the guest, and a non-persistent one is
+        // then deleted (so `deleted`, not `stopped`). Either way it is no longer running.
+        // The proxy's list is not read: the guest may be gone.
+        ["cut_network_stop"] => assert_ne!(status, "running", "a refused cut left the guest running"),
+        // An idle stop means the detached command was not counted as running, so the cut
+        // was never what the test exercised.
+        other => panic!("the pass neither cut nor failed-closed the sandbox; actions {other:?}"),
+    }
+}
+
+/// The fail-closed path, forced: the runner refuses the cut's names call, so the sweep stops
+/// the guest instead, and a non-persistent guest is deleted after its stop. Nothing is left
+/// running on the old profile.
+#[tokio::test]
+async fn a_refused_cut_stops_the_guest_when_the_pass_is_past_its_bound() {
+    short();
+    let h = start().await;
+    let name = h.create("assistant", json!({"profile": "deps-npm"})).await;
+    let r = detached(&h, &name, json!({"command": "sleep", "args": ["infinity"], "detach": true})).await;
+    assert_eq!(r.status, 200, "{}", r.json());
+    let vm = h.vm_id(&name);
+    h.fake.lock().unwrap().fail_on = Some((
+        format!("PUT /v1/vms/{vm}/names"),
+        500,
+        json!({"error": {"code": "internal", "message": "names refused"}}),
+    ));
+    h.sweep(901).await;
+    let status = h.sql::<String>(&format!("SELECT status FROM sandboxes WHERE name = '{name}'"));
+    let metrics = h.metrics().await;
+    assert!(metrics.contains("hostside_sweep_actions_total{action=\"cut_network_stop\"} 1"), "the refused cut did not stop the guest: {status}");
+    assert!(!metrics.contains("hostside_sweep_actions_total{action=\"cut_network\"}"), "a cut landed after a refusal");
+    assert_eq!(status, "deleted", "the stopped guest of a non-persistent sandbox is deleted");
 }
 
 

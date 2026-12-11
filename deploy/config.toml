@@ -42,7 +42,9 @@ socket = "/run/hostside-runner/api.sock"
 
 # The operator's control socket (SPEC.md, *Control socket*), commented out
 # until you want it: `hostsided control ls|revoke <sandbox>|stop
-# <sandbox>` and the warden's fleet list, live revoke and emergency stop.
+# <sandbox>|release <sandbox>|unprotect <sandbox>` and the warden's fleet
+# list, live revoke and emergency stop. `release` clears a stop's hold;
+# `unprotect` lifts an agent's protection of a sandbox.
 # Its uid is the operator's or a dedicated warden account's (root here),
 # never an agent's: an agent's uid is refused unless share_agent_uid = true
 # (for a machine where every listener is one uid). The path is a listener of
@@ -50,6 +52,8 @@ socket = "/run/hostside-runner/api.sock"
 # Leave it out and the broker is exactly what it was.
 # [control]
 # listen = { path = "/run/hostside/control/api.sock", uid = "root" }
+# stop_holds = true        # a control stop holds a kept sandbox; false: it holds nothing
+# share_agent_uid = false  # true: the control uid may be an agent's (one-uid machines only)
 
 # Extra secret shapes (regex, ASCII, matched over bytes). The built-in list
 # covers common API keys and private key headers (crates/broker/src/rules.rs),

@@ -1652,7 +1652,8 @@ notice is its own business.
     carries no `reason`);
   - `stopped`, with a `reason` of `timeout`, `idle`, `sweep`, `crash` (the
     guest ended on its own, or a halt ran out of grace, outside a client's
-    stop) or `host_restart` (the runner restarted);
+    stop), `host_restart` (the runner restarted) or `control` (an operator's
+    stop, or a revoke's fallback stop: *Control socket*);
     a `control` stop of a held sandbox has `"held": true`, and the field is
     left out of every other `stopped` notice.
 - Async command completion is a `done` with `action: cmd_finished`, `cmd`
@@ -1829,7 +1830,9 @@ runner's list in `ps` answers the broker's uid alone.
   sizes and last use, and under each its running commands with their age
   and argv (from the audit); beside each, what its runner's list says (its
   state, the deadline, the disk used; `missing`, or `?` when the runner did
-  not answer), and a line per runner.
+  not answer), and a line per runner. A held sandbox whose guest is `gone` is
+  in `hostsided control ls` and not here: this lists only the starting, running
+  and stopped ones.
 
 Every string of an agent's or a guest's is printed with its control
 characters and bidirectional overrides escaped (`\u{1b}`), so a row cannot
@@ -1874,7 +1877,7 @@ exactly what it was.
 
 | call | what it does |
 |---|---|
-| `GET /control/v1/sandboxes` | the fleet: every agent's sandboxes that are not deleted, newest first, with name, agent, status, profile, `grants`, `persistent`, `tainted`, `revoked`, `held`, `protected`, runner, `mem_mb`, `disk_mb` (`mem_mib` and `disk_mib` beside them, the same value, as in every sandbox object), `created`, `last_used`, and `net_since` (null on `deny-all` or stopped) |
+| `GET /control/v1/sandboxes` | the fleet: every agent's sandboxes that are not deleted, newest first, with name, agent, status, profile, `grants`, `persistent`, `tainted`, `revoked`, `held`, `protected`, runner, `mem_mb`, `disk_mb` (`mem_mib` and `disk_mib` beside them, the same value, as in every sandbox object), `created`, `last_used`, and `net_since` (null on `deny-all` or stopped); a held `gone` one is not in `hostsided ps` |
 | `POST /control/v1/sandboxes/{name}/revoke` | network and capabilities revoked. A running sandbox: its proxy list is swapped to `deny-all` and its grants to `{}`; the network swap kills open tunnels and the grant swap cuts capability streams. A stopped one: its stored profile is forced to `deny-all` and its stored grants to `[]`, so the next resume starts shut. If either runner update fails, the guest is stopped instead (fail closed). The `revoked` mark is sticky. |
 | `POST /control/v1/sandboxes/{name}/stop` | the emergency stop: any running sandbox, from outside the agent. A non-persistent one is deleted by the stop, as any stop's is. With `stop_holds` (the default) a persistent one is also **held**: see below. A persistent sandbox that is already stopped is held as it lies (`changed: false`, `held: true`). The answer carries `held`. |
 | `POST /control/v1/sandboxes/{name}/unprotect` | the operator's override of an agent's protect (*Protected sandboxes*): clears `protected` under the sandbox's turn, any agent's, and the sandbox is then under the normal kept-sandbox rules again; no expiry is restored. The agent's `max_persistent` is **not** asked, so an agent left over it cannot keep another sandbox until it is under. As a release does for a held sandbox, it gives one that is past its unused days (`persistent_unused_secs` above 0) a full warning period from then, with the `warning` sent at once, rather than leaving it to an unwarned delete at the next sweep. The answer is `{"agent", "sandbox", "status", "protected": false, "changed"}`, with `changed` true only if it was protected; an unprotected sandbox is a no-op (200, nothing written), an unknown name `broker_not_found` (404) and a deleted one `broker_conflict` (409), as the other calls. |
@@ -2039,13 +2042,13 @@ word wins: a stop that finds the guest ended by its deadline is a
 | `stop` | the agent's own stop |
 | `delete` | a delete of a running sandbox: the agent's, or the sweep's of an unused persistent one |
 | `idle` | the sweep's idle stop |
-| `cut_network` | the sweep stopped it because the runner would not cut its network |
+| `cut_network` | the runner would not cut its network, so the sweep stopped it, or a control revoke did (its fallback) |
 | `create_failed` | a create that failed once its guest ran (the clone, the workspace), stopped and deleted again |
 | `create_undone` | a create whose client hung up before the answer, deleted again |
 | `stray` | a guest the runner ran that the table did not count as running, stopped by the sweep, or ended by its orphan delete |
 | `gone` | the runner no longer had a running sandbox's guest |
 | `other` | an end the runner gave a word the broker does not know |
-| `control` | the control socket's stop (`POST /control/v1/sandboxes/{name}/stop`), or a revoke whose swap the runner refused and that stopped the guest instead; its series is there from the start only when `[control]` is configured (*Control socket*) |
+| `control` | the control socket's stop (`POST /control/v1/sandboxes/{name}/stop`); its series is there from the start only when `[control]` is configured (*Control socket*) |
 
 `hostside_commands_total{agent,outcome}` counts each command's end
 once, whoever records it first (its stream, a wait, the watcher, a stop),

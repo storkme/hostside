@@ -2,9 +2,7 @@ name: pages
 on:
   push:
     branches: [main]
-    paths:
-      - site/**
-      - .github/workflows/pages.yml
+    # The Changes page lists every merge, so every push to main republishes.
   workflow_dispatch:
 
 permissions:
@@ -18,11 +16,18 @@ concurrency:
 
 jobs:
   build:
+    # hostside.dev is published from the public repository; the private one's
+    # history carries ticket keys and PR numbers, which the page must not show.
+    if: github.repository == 'storkme/hostside'
     runs-on: ubuntu-latest
     outputs:
       artifact: github-pages-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The Changes page reads the whole history.
+          fetch-depth: 0
+      - run: python3 scripts/site/build.py --merges
       - uses: actions/configure-pages@v5
       # The artifact's name carries the run and its attempt. An artifact belongs
       # to the run, not the attempt, so with the default name a re-run of a

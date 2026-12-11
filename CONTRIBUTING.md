@@ -57,6 +57,11 @@ pull request, dated, at the top of its table. Mark a change
 that makes an existing client, config or script stop working, or behave
 differently, as **Breaking:** and say what to do instead.
 
+hostside.dev's Changes page shows the changelog and, below it, every merge.
+The Pages workflow fills that list in from the public repository's history
+when it publishes, and gives each changelog row the commit that added it
+(`git blame`); locally the page shows a placeholder and no commit column.
+
 `scripts/changelog_check.sh`, part of the scrub workflow and of
 `ci_local.sh`, holds you to it. It fails a branch that changes a file that
 defines an interface (its list is at the top of the script) without changing

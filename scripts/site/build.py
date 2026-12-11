@@ -8,8 +8,10 @@ import dataclasses
 import html
 import json
 import keyword
+import os
 import posixpath
 import re
+import subprocess
 import sys
 import tomllib
 from pathlib import Path
@@ -52,6 +54,9 @@ class PageSpec:
     # Site-only first heading. When set, it replaces the Markdown source's
     # own H1 on the site (the source keeps its H1 for GitHub).
     h1: str | None = None
+    # The page ends with the "Every merge" section: a placeholder in the
+    # committed page, filled in by `build.py --merges` when the site is published.
+    merges: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -92,6 +97,7 @@ def load_manifest(path: Path = DEFAULT_MANIFEST) -> Manifest:
                     start_heading=entry.get("start_heading"),
                     end_heading=entry.get("end_heading"),
                     h1=entry.get("h1"),
+                    merges=bool(entry.get("merges", False)),
                 )
             )
         sections.append((sec_title, tuple(pages)))
@@ -2265,7 +2271,7 @@ def render_page_html(
         f"{nav_html}\n"
         "  </nav>\n"
         '  <main class="content" id="content">\n'
-        '    <article class="doc">\n'
+        f'    <article class="doc{" changes" if page.merges else ""}">\n'
         f"{ALPHA_NOTE}\n"
         f"{body_html}\n"
         f"{pager_html}"
@@ -2307,10 +2313,205 @@ def build_all(
     outputs: dict[str, str] = {}
     for page in manifest.pages:
         rewriter = make_link_rewriter(manifest, page, page_ids, source_slices)
-        body_html, headings, _ = convert_markdown(sliced_md[page.slug], rewrite_link=rewriter)
+        body_html, headings, ids = convert_markdown(sliced_md[page.slug], rewrite_link=rewriter)
+        if page.merges:
+            if MERGES_ID in ids:
+                raise ValueError(f"{page.source}: an id {MERGES_ID!r} collides with the Every merge section")
+            repo_home = manifest.github_base.split("/blob/", 1)[0]
+            body_html += merges_placeholder_html(repo_home)
+            headings = list(headings) + [(2, MERGES_ID, "Every merge")]
         outputs[f"{page.slug}.html"] = render_page_html(manifest, page, body_html, headings)
 
     return outputs
+
+
+MERGES_ID = "every-merge"
+MERGES_START = "<!-- merges:start -->"
+MERGES_END = "<!-- merges:end -->"
+MERGES_PAGE = "changes.html"
+MERGES_TOP_ID = "changes"  # the page's H1, from slugify_heading("Changes")
+
+
+def merges_placeholder_html(repo_home: str) -> str:
+    """The "Every merge" section as committed: a placeholder between markers."""
+    commits = escape_attr(f"{repo_home}/commits/main")
+    return (
+        f'\n<h2 id="{MERGES_ID}">Every merge</h2>\n'
+        "<p>Every change merged to main, newest first, as the public repository's "
+        "history records it. Interface changes are also in the tables above.</p>\n"
+        f"{MERGES_START}\n"
+        "<p>The list is written when the site is published. Until then, see the "
+        f'<a href="{commits}">commits on GitHub</a>.</p>\n'
+        f"{MERGES_END}\n"
+    )
+
+
+def _git(root: Path, *args: str) -> str:
+    env = dict(os.environ, TZ="UTC")
+    try:
+        # Bytes, decoded here: text mode would turn a CR inside a subject into a newline.
+        proc = subprocess.run(
+            ["git", "-C", str(root), *args],
+            capture_output=True,
+            env=env,
+            check=False,
+        )
+    except OSError as exc:
+        raise RuntimeError(f"cannot run git: {exc}") from exc
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", "replace").strip()
+        raise RuntimeError(f"git {' '.join(args)} failed: {err}")
+    return proc.stdout.decode("utf-8", "replace")
+
+
+def render_merges(root: Path, repo_home: str, limit: int = 500) -> str:
+    """A table of the first-parent commits of HEAD in `root`, newest first."""
+    if _git(root, "rev-parse", "--is-shallow-repository").strip() == "true":
+        raise RuntimeError("the history is shallow; check out with fetch-depth: 0")
+    log = _git(
+        root,
+        "log",
+        "--first-parent",
+        "--date=format-local:%Y-%m-%d",
+        # One record per commit, ended by a NUL: a subject can hold any other
+        # character, line separators (CR, U+2028) included.
+        "--format=%H%x1f%cd%x1f%s%x00",
+    )
+    commits = []
+    for record in log.split("\x00"):
+        record = record.lstrip("\n")
+        if not record:
+            continue
+        fields = record.split("\x1f", 2)
+        if len(fields) != 3 or not re.fullmatch(r"[0-9a-f]{40,64}", fields[0]):
+            raise RuntimeError(f"git log gave a record that isn't sha, date, subject: {record[:80]!r}")
+        commits.append(fields)
+    if not commits:
+        raise RuntimeError("git log found no commits")
+    touched = set(_git(root, "log", "--first-parent", "--format=%H", "--", "CHANGELOG.md").split())
+
+    parts = [
+        '<div class="table-wrap" tabindex="0"><table>',
+        "<thead><tr><th>Date</th><th>Change</th><th>Commit</th></tr></thead>",
+        "<tbody>",
+    ]
+    last_date = None
+    for sha, date, subject in commits[:limit]:
+        shown = date if date != last_date else ""
+        last_date = date
+        change = escape_text(subject) if subject.strip() else "(no title)"
+        if sha in touched:
+            change += f' <a class="cl" href="#{MERGES_TOP_ID}">changelog</a>'
+        link = f'<a href="{escape_attr(repo_home)}/commit/{sha}"><code>{sha[:7]}</code></a>'
+        parts.append(f'<tr><td class="nw">{shown}</td><td>{change}</td><td class="nw">{link}</td></tr>')
+    parts.append("</tbody></table></div>")
+    if len(commits) > limit:
+        parts.append(
+            f'<p>Older merges are in the <a href="{escape_attr(repo_home)}/commits/main">'
+            "commit history on GitHub</a>.</p>"
+        )
+    return "\n".join(parts)
+
+
+def _row_key(cells: list[str]) -> str:
+    """A row's letters and digits, lower case: what a markdown row and its
+    rendered HTML have in common, whatever the markup."""
+    return re.sub(r"[^0-9a-z]+", "", " ".join(cells).lower())
+
+
+def changelog_row_commits(root: Path, source: str = "CHANGELOG.md") -> list[tuple[str, str | None]]:
+    """Each table row of the changelog, as a key of its text, with the commit
+    behind it, in file order.
+
+    `git blame --first-parent` names the merge that last changed each line. A
+    row from the commit that created the file was backfilled when the changelog
+    began, so its commit says nothing about the change: None.
+    """
+    blame = _git(root, "blame", "--first-parent", "--porcelain", "HEAD", "--", source)
+    first = _git(root, "log", "--first-parent", "--diff-filter=A", "--format=%H", "--", source).split()
+    created = first[-1] if first else None
+    lines: list[tuple[str, str]] = []
+    sha = ""
+    header_re = re.compile(r"([0-9a-f]{40,64}) \d+ \d+(?: \d+)?")
+    for raw in blame.split("\n"):
+        if raw.startswith("\t"):
+            lines.append((sha, raw[1:].rstrip("\r")))
+        elif m := header_re.fullmatch(raw):
+            sha = m.group(1)
+    rows: list[tuple[str, str | None]] = []
+    in_table = False
+    for i, (sha, text) in enumerate(lines):
+        if TABLE_SEP_RE.match(text) and i > 0 and "|" in lines[i - 1][1]:
+            in_table = True
+            continue
+        if in_table and "|" in text and text.strip():
+            cells = [strip_markdown_inline(c) for c in _split_table_row(text)]
+            rows.append((_row_key(cells), None if sha == created else sha))
+        else:
+            in_table = False
+    return rows
+
+
+def annotate_changelog(html_text: str, rows: list[tuple[str, str | None]], repo_home: str) -> str:
+    """Give each changelog table a commit column, before the merges section.
+
+    Rendered rows are paired with `rows` in order, and each pair must have the
+    same text, so a row can't take another's commit. Raises ValueError when
+    they don't pair up.
+    """
+    cut = html_text.find(f'<h2 id="{MERGES_ID}"')
+    if cut < 0:
+        raise ValueError("the page has no Every merge heading")
+    head, tail = html_text[:cut], html_text[cut:]
+    # A table's body may not run past its own </table>.
+    table_re = re.compile(r"<table>(<thead><tr>(?:(?!</table>).)*?</tr></thead>)(<tbody>(?:(?!</table>).)*?</tbody>)</table>", re.S)
+    row_re = re.compile(r"<tr>(.*?)</tr>", re.S)
+    pending = list(rows)
+
+    def row(m: re.Match) -> str:
+        if not pending:
+            raise ValueError("the page has more changelog rows than git")
+        key, sha = pending.pop(0)
+        cells = [html.unescape(re.sub(r"<[^>]+>", "", c)) for c in re.findall(r"<td[^>]*>(.*?)</td>", m.group(1), re.S)]
+        if _row_key(cells) != key:
+            raise ValueError(f"a changelog row doesn't match git's: {' '.join(cells)[:60]!r}")
+        if sha is None:
+            cell = '<td class="nw"><span class="cl">backfilled</span></td>'
+        else:
+            cell = f'<td class="nw"><a href="{escape_attr(repo_home)}/commit/{sha}"><code>{sha[:7]}</code></a></td>'
+        return f"<tr>{m.group(1)}{cell}</tr>"
+
+    def table(m: re.Match) -> str:
+        thead = m.group(1).replace("</tr></thead>", "<th>commit</th></tr></thead>")
+        return f"<table>{thead}{row_re.sub(row, m.group(2))}</table>"
+
+    out = table_re.sub(table, head)
+    if pending:
+        raise ValueError(f"git has {len(pending)} changelog rows the page doesn't")
+    return out + tail
+
+
+def fill_merges(page_path: Path, root: Path, repo_home: str) -> None:
+    """Replace what is between the merges markers in a built page, and give the
+    changelog's tables their commits (skipped, with a warning, if they don't pair up)."""
+    if not page_path.is_file():
+        raise RuntimeError(f"{page_path} does not exist; build the site first")
+    text = page_path.read_text(encoding="utf-8")
+    if (
+        text.count(MERGES_START) != 1
+        or text.count(MERGES_END) != 1
+        or text.index(MERGES_START) > text.index(MERGES_END)
+    ):
+        raise RuntimeError(f"{page_path} has no merges markers, or they are out of order")
+    head, rest = text.split(MERGES_START)
+    mid, tail = rest.split(MERGES_END)
+    text = head + MERGES_START + "\n" + render_merges(root, repo_home) + "\n" + MERGES_END + tail
+    try:
+        text = annotate_changelog(text, changelog_row_commits(root), repo_home)
+    except (ValueError, RuntimeError) as exc:
+        # The merge list is worth publishing without the commit column.
+        print(f"::warning::the changelog's commit column was left out: {exc}")
+    page_path.write_text(text, encoding="utf-8")
 
 
 def write_or_check(
@@ -2359,7 +2560,27 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Exit 1 and list files if site/docs/ differs from generated output.",
     )
+    parser.add_argument(
+        "--merges",
+        action="store_true",
+        help="For the publish workflow: fill the Every merge list from git history "
+        "into the built site/docs/changes.html. Afterwards --check reports "
+        "changes.html out of date until the page is rebuilt.",
+    )
     args = parser.parse_args(argv)
+
+    if args.merges:
+        if args.check:
+            parser.error("--merges and --check cannot be used together")
+        try:
+            manifest = load_manifest()
+            repo_home = manifest.github_base.split("/blob/", 1)[0]
+            fill_merges(OUT_DIR / MERGES_PAGE, ROOT, repo_home)
+        except (RuntimeError, ValueError) as exc:
+            print(f"docs-site: {exc}", file=sys.stderr)
+            return 1
+        print(f"docs-site: filled the merges list in {MERGES_PAGE}")
+        return 0
 
     diffs = write_or_check(check=args.check)
     if args.check:

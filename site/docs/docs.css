@@ -411,6 +411,13 @@ body {
 .doc details > *:last-child { margin-bottom: 18px; }
 .doc table .us { background: var(--ground); }
 
+/* --- the Changes page's merge list --- */
+
+.doc td.nw { white-space: nowrap; }
+/* the changelog's tables: a date column that never breaks at its hyphens */
+.doc.changes td:first-child { white-space: nowrap; }
+.doc a.cl { font-size: 12px; color: var(--muted); margin-left: 6px; }
+
 /* --- diagrams (inline SVG figures) --- */
 
 .figure {

@@ -3,10 +3,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import html
+import io
 import os
 import posixpath
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -454,7 +457,7 @@ class PageChromeTest(unittest.TestCase):
                 note = '<aside class="alpha-note" role="note">'
                 note_pos = out.find(note)
                 self.assertGreaterEqual(note_pos, 0, f"{name}: alpha note missing")
-                article_pos = out.find('<article class="doc">')
+                article_pos = out.find('<article class="doc')
                 self.assertGreaterEqual(article_pos, 0)
                 self.assertLess(article_pos, note_pos, f"{name}: alpha note not first child of article")
                 h1_pos = out.find("<h1")
@@ -561,6 +564,238 @@ class SiteIntegrityTest(unittest.TestCase):
                         broken.append(f"{rel_src}: missing fragment #{frag} in {target.relative_to(SITE_DIR)}")
 
         self.assertEqual(broken, [], "Broken internal links:\n" + "\n".join(broken))
+
+
+class MergesTest(unittest.TestCase):
+    HOME = "https://github.com/example/repo"
+
+    def _git(self, repo: Path, *args: str, date: str | None = None) -> str:
+        env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null")
+        if date:
+            env["GIT_AUTHOR_DATE"] = env["GIT_COMMITTER_DATE"] = date
+        return subprocess.run(
+            ["git", "-C", str(repo), *args], check=True, capture_output=True, text=True, env=env
+        ).stdout.strip()
+
+    def _make_repo(self, tmp: str) -> Path:
+        repo = Path(tmp) / "repo"
+        repo.mkdir()
+        self._git(repo, "init", "-q", "-b", "main")
+        for k, v in (("user.name", "T"), ("user.email", "t@example.com"), ("commit.gpgsign", "false")):
+            self._git(repo, "config", k, v)
+        plan = [
+            ("a.txt", "Add a", "2026-12-01T10:00:00+00:00"),
+            ("CHANGELOG.md", "Change the API", "2026-12-01T12:00:00+00:00"),
+            ("b.txt", "Escape <b>&amp; things", "2026-12-02T09:00:00+00:00"),
+            ("c.txt", "Add c", "2026-12-02T11:00:00+00:00"),
+        ]
+        for fname, subject, date in plan:
+            (repo / fname).write_text(subject)
+            self._git(repo, "add", fname)
+            self._git(repo, "commit", "-q", "-m", subject, date=date)
+        return repo
+
+    def test_rows_dates_escaping_links(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._make_repo(tmp)
+            shas = self._git(repo, "log", "--format=%H").splitlines()  # newest first
+            out = build.render_merges(repo, self.HOME)
+        rows = re.findall(r"<tr><td[^>]*>.*?</tr>", out)
+        self.assertEqual(len(rows), 4)
+        self.assertIn("Add c", rows[0])
+        self.assertIn("Add a", rows[3])
+        self.assertIn("2026-12-02", rows[0])
+        self.assertNotIn("2026-12-02", rows[1])
+        self.assertIn("2026-12-01", rows[2])
+        self.assertNotIn("2026-12-01", rows[3])
+        self.assertEqual(out.count("2026-12-02"), 1)
+        self.assertEqual(out.count("2026-12-01"), 1)
+        self.assertIn("Escape &lt;b&gt;&amp;amp; things", rows[1])
+        self.assertNotIn("<b>", out)
+        self.assertEqual(out.count('class="cl"'), 1)
+        self.assertIn('class="cl"', rows[2])
+        self.assertIn("Change the API", rows[2])
+        for row, sha in zip(rows, shas):
+            self.assertIn(f'<a href="{self.HOME}/commit/{sha}"><code>{sha[:7]}</code></a>', row)
+        self.assertNotIn("Older merges", out)
+        self.assertTrue(out.startswith('<div class="table-wrap" tabindex="0"><table>'))
+
+    def test_odd_subjects_stay_one_row_each(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._make_repo(tmp)
+            (repo / "d.txt").write_text("d")
+            self._git(repo, "add", "d.txt")
+            self._git(repo, "commit", "-q", "-m", "Line\u2028separator\rand CR", date="2026-12-03T09:00:00+00:00")
+            (repo / "e.txt").write_text("e")
+            self._git(repo, "add", "e.txt")
+            self._git(repo, "commit", "-q", "--allow-empty-message", "-m", "", date="2026-12-03T10:00:00+00:00")
+            out = build.render_merges(repo, self.HOME)
+        rows = re.findall(r"<tr><td[^>]*>.*?</tr>", out, re.S)
+        self.assertEqual(len(rows), 6)
+        self.assertIn("(no title)", rows[0])
+        self.assertIn("Line\u2028separator", rows[1])
+
+    def test_first_parent_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._make_repo(tmp)
+            self._git(repo, "checkout", "-q", "-b", "side")
+            (repo / "s.txt").write_text("s")
+            self._git(repo, "add", "s.txt")
+            self._git(repo, "commit", "-q", "-m", "A side commit", date="2026-12-03T09:00:00+00:00")
+            self._git(repo, "checkout", "-q", "main")
+            self._git(repo, "merge", "-q", "--no-ff", "-m", "Merge the side", "side", date="2026-12-03T10:00:00+00:00")
+            out = build.render_merges(repo, self.HOME)
+        self.assertIn("Merge the side", out)
+        self.assertNotIn("A side commit", out)
+
+    def test_fill_refuses_markers_out_of_order(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._make_repo(tmp)
+            page = Path(tmp) / "changes.html"
+            page.write_text(f"a{build.MERGES_END}b{build.MERGES_START}c")
+            with self.assertRaises(RuntimeError):
+                build.fill_merges(page, repo, self.HOME)
+            self.assertEqual(page.read_text(), f"a{build.MERGES_END}b{build.MERGES_START}c")
+
+    def _changelog_repo(self, tmp: str) -> tuple[Path, str, str]:
+        repo = Path(tmp) / "cl"
+        repo.mkdir()
+        self._git(repo, "init", "-q", "-b", "main")
+        for k, v in (("user.name", "T"), ("user.email", "t@example.com"), ("commit.gpgsign", "false")):
+            self._git(repo, "config", k, v)
+        first = "# Changelog\n\n## A\n\n| date | change |\n|---|---|\n| 2 | old two |\n| 1 | old one |\n\n## B\n\n| date | change |\n|---|---|\n| 1 | old b |\n"
+        (repo / "CHANGELOG.md").write_text(first)
+        self._git(repo, "add", "CHANGELOG.md")
+        self._git(repo, "commit", "-q", "-m", "Start the changelog", date="2026-12-01T10:00:00+00:00")
+        created = self._git(repo, "rev-parse", "HEAD")
+        (repo / "CHANGELOG.md").write_text(first.replace("|---|---|\n| 2 | old two |", "|---|---|\n| 3 | new |\n| 2 | old two |", 1))
+        self._git(repo, "commit", "-q", "-am", "A change with its row", date="2026-12-02T10:00:00+00:00")
+        return repo, created, self._git(repo, "rev-parse", "HEAD")
+
+    def test_changelog_row_commits(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, created, later = self._changelog_repo(tmp)
+            rows = build.changelog_row_commits(repo)
+        self.assertEqual([sha for _, sha in rows], [later, None, None, None])
+        self.assertEqual([key for key, _ in rows], ["3new", "2oldtwo", "1oldone", "1oldb"])
+
+    def test_changelog_row_commits_name_the_merge_not_the_side_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, _, _ = self._changelog_repo(tmp)
+            self._git(repo, "checkout", "-q", "-b", "side")
+            text = (repo / "CHANGELOG.md").read_text()
+            (repo / "CHANGELOG.md").write_text(text.replace("| 1 | old b |", "| 4 | from a branch |\n| 1 | old b |"))
+            self._git(repo, "commit", "-q", "-am", "On the side", date="2026-12-03T09:00:00+00:00")
+            self._git(repo, "checkout", "-q", "main")
+            self._git(repo, "merge", "-q", "--no-ff", "-m", "Merge it", "side", date="2026-12-03T10:00:00+00:00")
+            merge = self._git(repo, "rev-parse", "HEAD")
+            rows = dict(build.changelog_row_commits(repo))
+        self.assertEqual(rows["4fromabranch"], merge)
+
+    def _changes_page(self, markdown: str) -> str:
+        body, _, _ = build.convert_markdown(markdown)
+        return body + f'<h2 id="{build.MERGES_ID}">Every merge</h2>' + "<table><thead><tr><th>Date</th></tr></thead><tbody><tr><td>x</td></tr></tbody></table>"
+
+    def test_annotate_changelog_gives_each_row_its_own_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, _, later = self._changelog_repo(tmp)
+            page = self._changes_page((repo / "CHANGELOG.md").read_text())
+            out = build.annotate_changelog(page, build.changelog_row_commits(repo), self.HOME)
+        head, tail = out.split(f'<h2 id="{build.MERGES_ID}"')
+        self.assertEqual(head.count("<th>commit</th>"), 2)
+        rows = re.findall(r"<tr><td>.*?</tr>", head)
+        self.assertEqual(len(rows), 4)
+        self.assertIn("new", rows[0])
+        self.assertIn(f'{self.HOME}/commit/{later}"><code>{later[:7]}</code>', rows[0])
+        for r in rows[1:]:
+            self.assertIn(">backfilled<", r)
+        self.assertEqual(tail, page.split(f'<h2 id="{build.MERGES_ID}"')[1])
+
+    def test_annotate_changelog_refuses_rows_that_dont_match(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, _, _ = self._changelog_repo(tmp)
+            rows = build.changelog_row_commits(repo)
+            page = self._changes_page((repo / "CHANGELOG.md").read_text().replace("old two", "edited two"))
+        with self.assertRaises(ValueError):
+            build.annotate_changelog(page, rows, self.HOME)  # same count, other text
+        with self.assertRaises(ValueError):
+            build.annotate_changelog(page, rows[:-1], self.HOME)
+
+    def test_fill_adds_the_commit_column_or_warns_and_still_fills(self) -> None:
+        built = build.build_all()[build.MERGES_PAGE]
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, _, _ = self._changelog_repo(tmp)  # four rows: not this repo's CHANGELOG.md
+            page = Path(tmp) / "changes.html"
+            page.write_text(built)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                build.fill_merges(page, repo, self.HOME)
+            text = page.read_text()
+        self.assertIn("::warning::", out.getvalue())
+        self.assertIn("A change with its row", text)
+        self.assertNotIn("<th>commit</th>", text)
+
+    def test_limit_adds_older_paragraph(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._make_repo(tmp)
+            out = build.render_merges(repo, self.HOME, limit=2)
+        self.assertEqual(len(re.findall(r"<tr><td", out)), 2)
+        self.assertIn(f'<a href="{self.HOME}/commits/main">', out.split("</table></div>")[1])
+
+    def test_shallow_clone_raises(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._make_repo(tmp)
+            clone = Path(tmp) / "clone"
+            subprocess.run(
+                ["git", "clone", "-q", "--depth", "1", f"file://{repo}", str(clone)],
+                check=True,
+                capture_output=True,
+            )
+            with self.assertRaisesRegex(RuntimeError, "shallow"):
+                build.render_merges(clone, self.HOME)
+
+    def test_not_a_repo_raises(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(RuntimeError):
+                build.render_merges(Path(tmp), self.HOME)
+
+    def test_built_page_has_markers_placeholder_and_toc(self) -> None:
+        page = build.build_all()["changes.html"]
+        self.assertEqual(page.count(build.MERGES_START), 1)
+        self.assertEqual(page.count(build.MERGES_END), 1)
+        self.assertIn("The list is written when the site is published", page)
+        self.assertRegex(page, r'<li class="toc-2"><a href="#every-merge">Every merge</a></li>')
+        self.assertIn('<h2 id="every-merge">Every merge</h2>', page)
+
+    def test_fill_replaces_only_between_markers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._make_repo(tmp)
+            page = Path(tmp) / "changes.html"
+            before, after = "<p>before</p>\n", "\n<p>after</p>\n"
+            page.write_text(
+                f"{before}{build.MERGES_START}\n<p>old</p>\n{build.MERGES_END}{after}", encoding="utf-8"
+            )
+            with contextlib.redirect_stdout(io.StringIO()):  # no changelog here: its warning
+                build.fill_merges(page, repo, self.HOME)
+            text = page.read_text(encoding="utf-8")
+        self.assertTrue(text.startswith(before + build.MERGES_START))
+        self.assertTrue(text.endswith(build.MERGES_END + after))
+        self.assertNotIn("old", text)
+        self.assertIn("Add c", text)
+
+    def test_cli_exit_codes(self) -> None:
+        import contextlib
+        import io
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "changes.html").write_text("<p>no markers</p>", encoding="utf-8")
+            err = io.StringIO()
+            with mock.patch.object(build, "OUT_DIR", Path(tmp)), contextlib.redirect_stderr(err):
+                self.assertEqual(build.main(["--merges"]), 1)
+            self.assertIn("markers", err.getvalue())
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            build.main(["--merges", "--check"])
 
 
 if __name__ == "__main__":

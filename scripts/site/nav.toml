@@ -94,6 +94,13 @@ title = "Reference"
   source = "docs/cap.md"
   h1 = "The capability gateway"
 
+  [[sections.pages]]
+  slug = "changes"
+  title = "Changes"
+  source = "CHANGELOG.md"
+  h1 = "Changes"
+  merges = true
+
 [[sections]]
 title = "Internals"
 

@@ -1129,17 +1129,27 @@ async fn sandbox_op(
                 }
             };
             let (_held, row) = locked(ctx, &row).await?;
+            // The body was read before the turn came: a stop may have landed meanwhile.
+            session(&row)?;
             let left = lifetime_left(app, &row).await?;
             let ms = ms.min(left);
             // lifetime_left may have refreshed the expiry from the guest (a row from before
             // the broker kept it): build the deadline from the stored one, not the stale read.
             let expires = app.row(row.id)?.expires_ms.ok_or_else(BrokerError::internal)?;
+            // The guest's deadline passed before the sweep marked the row: the session has
+            // ended. Ask the runner nothing: it would take the new deadline onto the ended
+            // guest's record, which is not an extend.
+            if expires <= now_ms() {
+                return Err(BrokerError::not_running(&row.name, "stopped"));
+            }
             let deadline = expires + ms as i64;
             let r = meta
                 .timings
                 .timed("runner", app.runner_of(&row)?.deadline(row.vm_id.as_deref().unwrap_or(""), deadline))
                 .await;
             match r {
+                // The runner takes a deadline on a guest that has ended: that is not an extend.
+                Ok(g) if !g.running() => return Err(BrokerError::not_running(&row.name, "stopped")),
                 Ok(g) => {
                     app.db().conn.execute(
                         "UPDATE sandboxes SET expires_ms = ?1 WHERE id = ?2",
@@ -2592,6 +2602,9 @@ async fn lifetime_left(app: &App, row: &Row) -> Result<u64, BrokerError> {
             .get(&id)
             .await
             .map_err(|e| app.runner_err(row, e, "a read of the session"))?;
+        if !g.running() {
+            return Err(BrokerError::not_running(&row.name, "stopped"));
+        }
         app.db().conn.execute(
             "UPDATE sandboxes SET started_ms = ?1, expires_ms = ?2 WHERE id = ?3",
             params![g.started_ms, g.deadline_ms, row.id],

@@ -1068,9 +1068,8 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
             let Some(vm) = g.vms.get_mut(*id) else {
                 return refuse(StatusCode::NOT_FOUND, "not_found", "no such guest");
             };
-            if !vm.running() {
-                return refuse(StatusCode::CONFLICT, "conflict", "the guest is not running");
-            }
+            // As the real runner: a deadline is taken on a guest that has ended too, and kept in
+            // its record (runtime.rs `set_deadline`); the broker must not count on a refusal.
             if deadline_ms <= t {
                 return refuse(StatusCode::BAD_REQUEST, "bad_request", "the deadline is in the past");
             }

@@ -36,6 +36,57 @@ Why one service rather than a client in each agent:
   (docs/runner.md, H-5), and holds no credential; the agents reach a guest
   only through `/v1`.
 
+## Sandbox, workspace, session
+
+The word "sandbox" covers three things with different lifetimes. The API
+reaches all three by the sandbox's name. This section says which one each
+property belongs to, so that a new property lands on the right one: what
+outlives a boot belongs to the sandbox or its workspace, and what ends with
+the boot belongs to the session.
+
+- **The sandbox** is a name (`sw-<agent>-<n>`, never reused) and its agent,
+  and what is stored for it:
+  - whether it is persistent, and its `task`;
+  - its vcpus and memory, the create's `timeout_ms`, and the create's `env`
+    (only a sandbox that isn't persistent has one);
+  - its current profile;
+  - its stored grants with their narrowed scopes (*Narrowing a grant's
+    scope*);
+  - `last_used`, an operator's hold, and an operator's revoke.
+
+  It lasts until it is deleted: by its agent, by the sweep, or at the stop of
+  a sandbox that isn't persistent.
+- **The workspace** is the sandbox's disk (`disk_mib`, `disk_used_bytes`).
+  It holds what was uploaded or installed, the overlay of the root's changes,
+  the guest's caches (*Inside the guest*), and the logs of its commands and
+  its daemon (*Log retention*, *The daemon's log*).
+  - A persistent sandbox keeps its workspace between sessions: `snapshot`,
+    and *Sweep* for what deletes a kept one.
+  - `source.from` copies it into a new sandbox, and a resume's `disk_mib`
+    grows it.
+  - It has no name or id of its own in the API. It is reached through its
+    sandbox, one workspace each, and it is deleted with its sandbox.
+- **A session** is one boot of the guest on the workspace, from a create or
+  a resume to its end: a stop, a delete, the sweep's, its deadline, a crash
+  or the runner's restart. Its id (`s-<n>`) is kept with its commands and in
+  the audit, and is sent to the gateway as `principal.session` when
+  capabilities are on. These belong to it:
+  - its deadline (`expires_at`) and `extend`, within the session's longest
+    lifetime;
+  - the grants it booted with (the stored ones, or a resume's selection of
+    them), and whether it booted with capabilities on;
+  - the time it has been off `deny-all`, which *Sweep* cuts at its limit (the
+    cut also sets the stored profile to `deny-all`, so the next session
+    starts shut), and the idle stop;
+  - the usage its end gives the ledger, and a stop answers;
+  - its network counts (`live` for the running session, else the last
+    one's);
+  - the commands run in it.
+
+Where the API names a sandbox for something that is its workspace's
+(`source.from`) or a session's (`/network`, a stop's `usage`), the text there
+says which.
+
 ## Reference deployment
 
 | | |

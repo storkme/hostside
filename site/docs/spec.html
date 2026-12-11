@@ -121,6 +121,60 @@ would each need their own.</li>
 (docs/runner.md, H-5), and holds no credential; the agents reach a guest
 only through <code>/v1</code>.</li>
 </ul>
+<h2 id="sandbox-workspace-session">Sandbox, workspace, session</h2>
+<p>The word "sandbox" covers three things with different lifetimes. The API
+reaches all three by the sandbox's name. This section says which one each
+property belongs to, so that a new property lands on the right one: what
+outlives a boot belongs to the sandbox or its workspace, and what ends with
+the boot belongs to the session.</p>
+<ul>
+<li><p><strong>The sandbox</strong> is a name (<code>sw-&lt;agent&gt;-&lt;n&gt;</code>, never reused) and its agent,
+and what is stored for it:</p>
+<ul>
+<li>whether it is persistent, and its <code>task</code>;</li>
+<li>its vcpus and memory, the create's <code>timeout_ms</code>, and the create's <code>env</code>
+(only a sandbox that isn't persistent has one);</li>
+<li>its current profile;</li>
+<li>its stored grants with their narrowed scopes (<em>Narrowing a grant's
+scope</em>);</li>
+<li><code>last_used</code>, an operator's hold, and an operator's revoke.</li>
+</ul>
+<p>It lasts until it is deleted: by its agent, by the sweep, or at the stop of
+a sandbox that isn't persistent.</p></li>
+<li><p><strong>The workspace</strong> is the sandbox's disk (<code>disk_mib</code>, <code>disk_used_bytes</code>).
+It holds what was uploaded or installed, the overlay of the root's changes,
+the guest's caches (<em>Inside the guest</em>), and the logs of its commands and
+its daemon (<em>Log retention</em>, <em>The daemon's log</em>).</p>
+<ul>
+<li>A persistent sandbox keeps its workspace between sessions: <code>snapshot</code>,
+and <em>Sweep</em> for what deletes a kept one.</li>
+<li><code>source.from</code> copies it into a new sandbox, and a resume's <code>disk_mib</code>
+grows it.</li>
+<li>It has no name or id of its own in the API. It is reached through its
+sandbox, one workspace each, and it is deleted with its sandbox.</li>
+</ul></li>
+<li><p><strong>A session</strong> is one boot of the guest on the workspace, from a create or
+a resume to its end: a stop, a delete, the sweep's, its deadline, a crash
+or the runner's restart. Its id (<code>s-&lt;n&gt;</code>) is kept with its commands and in
+the audit, and is sent to the gateway as <code>principal.session</code> when
+capabilities are on. These belong to it:</p>
+<ul>
+<li>its deadline (<code>expires_at</code>) and <code>extend</code>, within the session's longest
+lifetime;</li>
+<li>the grants it booted with (the stored ones, or a resume's selection of
+them), and whether it booted with capabilities on;</li>
+<li>the time it has been off <code>deny-all</code>, which <em>Sweep</em> cuts at its limit (the
+cut also sets the stored profile to <code>deny-all</code>, so the next session
+starts shut), and the idle stop;</li>
+<li>the usage its end gives the ledger, and a stop answers;</li>
+<li>its network counts (<code>live</code> for the running session, else the last
+one's);</li>
+<li>the commands run in it.</li>
+</ul></li>
+</ul>
+<p>Where the API names a sandbox for something that is its workspace's
+(<code>source.from</code>) or a session's (<code>/network</code>, a stop's <code>usage</code>), the text there
+says which.</p>
 <h2 id="reference-deployment">Reference deployment</h2>
 <div class="table-wrap" tabindex="0"><table><thead><tr><th></th><th></th></tr></thead><tbody><tr><td>host</td><td>the machine the broker runs on</td></tr><tr><td>user</td><td><code>hostside</code>, unprivileged, its own group</td></tr><tr><td>binary</td><td><code>/opt/hostside/hostsided</code> (dynamic glibc)</td></tr><tr><td>config</td><td><code>/etc/hostside/config.toml</code> (<a href="https://github.com/storkme/hostside/blob/main/deploy/config.toml">deploy/config.toml</a> is the example)</td></tr><tr><td>state</td><td><code>/var/lib/hostside/broker.db</code> (SQLite, WAL; mode 0600, in a 0700 directory: the audit is in it)</td></tr><tr><td>sockets</td><td><code>/run/hostside/&lt;agent&gt;/api.sock</code>, one per agent</td></tr><tr><td>metrics</td><td><code>127.0.0.1:&lt;port&gt;/metrics</code>, Prometheus text</td></tr><tr><td>runner</td><td>each <code>[runners.&lt;name&gt;]</code>'s Unix socket (<code>/run/hostside-runner/api.sock</code>): the runner's API, which admits the broker's uid alone</td></tr><tr><td>egress</td><td>none: the broker dials nothing on the network. See <em>The runner</em>.</td></tr><tr><td>unit</td><td>systemd, <code>Restart=always</code>, the usual hardening (<code>ProtectSystem=strict</code>, <code>NoNewPrivileges</code>, etc.)</td></tr></tbody></table></div>
 <p><strong>Identity is the listener.</strong> Every listener belongs to exactly one agent,
@@ -1817,6 +1871,7 @@ applies in the body.</em></p>
 <h2>On this page</h2>
 <ul>
 <li class="toc-2"><a href="#what-it-is">What it is</a></li>
+<li class="toc-2"><a href="#sandbox-workspace-session">Sandbox, workspace, session</a></li>
 <li class="toc-2"><a href="#reference-deployment">Reference deployment</a></li>
 <li class="toc-2"><a href="#the-runner">The runner</a></li>
 <li class="toc-2"><a href="#long-calls-longcallsmax">Long calls (long_calls_max)</a></li>

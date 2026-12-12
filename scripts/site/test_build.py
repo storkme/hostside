@@ -702,7 +702,7 @@ class MergesTest(unittest.TestCase):
             page = self._changes_page((repo / "CHANGELOG.md").read_text())
             out = build.annotate_changelog(page, build.changelog_row_commits(repo), self.HOME)
         head, tail = out.split(f'<h2 id="{build.MERGES_ID}"')
-        self.assertEqual(head.count("<th>commit</th>"), 2)
+        self.assertEqual(head.count("<th>last changed</th>"), 2)
         rows = re.findall(r"<tr><td>.*?</tr>", head)
         self.assertEqual(len(rows), 4)
         self.assertIn("new", rows[0])
@@ -733,7 +733,7 @@ class MergesTest(unittest.TestCase):
             text = page.read_text()
         self.assertIn("::warning::", out.getvalue())
         self.assertIn("A change with its row", text)
-        self.assertNotIn("<th>commit</th>", text)
+        self.assertNotIn("<th>last changed</th>", text)
 
     def test_limit_adds_older_paragraph(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

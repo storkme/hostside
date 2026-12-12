@@ -59,8 +59,11 @@ differently, as **Breaking:** and say what to do instead.
 
 hostside.dev's Changes page shows the changelog and, below it, every merge.
 The Pages workflow fills that list in from the public repository's history
-when it publishes, and gives each changelog row the commit that added it
-(`git blame`); locally the page shows a placeholder and no commit column.
+when it publishes, and gives each changelog row the merge that last changed
+it (`git blame --first-parent`): a row reworded later names the rewording, not
+the change it records. Rows from the changelog's first commit say
+"backfilled" until they are changed. Locally the page shows a placeholder and
+no commit column.
 
 `scripts/changelog_check.sh`, part of the scrub workflow and of
 `ci_local.sh`, holds you to it. It fails a branch that changes a file that

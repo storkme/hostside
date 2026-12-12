@@ -2423,9 +2423,11 @@ def changelog_row_commits(root: Path, source: str = "CHANGELOG.md") -> list[tupl
     """Each table row of the changelog, as a key of its text, with the commit
     behind it, in file order.
 
-    `git blame --first-parent` names the merge that last changed each line. A
-    row from the commit that created the file was backfilled when the changelog
-    began, so its commit says nothing about the change: None.
+    `git blame --first-parent` names the merge that last changed each line, and
+    that is what the page shows ("last changed"): a row reworded later names the
+    rewording. A row still as it was in the commit that created the file was
+    backfilled when the changelog began, so its commit says nothing about the
+    change: None.
     """
     blame = _git(root, "blame", "--first-parent", "--porcelain", "HEAD", "--", source)
     first = _git(root, "log", "--first-parent", "--diff-filter=A", "--format=%H", "--", source).split()
@@ -2482,7 +2484,7 @@ def annotate_changelog(html_text: str, rows: list[tuple[str, str | None]], repo_
         return f"<tr>{m.group(1)}{cell}</tr>"
 
     def table(m: re.Match) -> str:
-        thead = m.group(1).replace("</tr></thead>", "<th>commit</th></tr></thead>")
+        thead = m.group(1).replace("</tr></thead>", "<th>last changed</th></tr></thead>")
         return f"<table>{thead}{row_re.sub(row, m.group(2))}</table>"
 
     out = table_re.sub(table, head)

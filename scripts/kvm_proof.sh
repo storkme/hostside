@@ -16,6 +16,17 @@
 # No credential outlives the run: the App's key is made by `openssl genrsa`
 # inside the container and goes with it.
 #
+# Which files were proved (HS-79): before the container starts, the script prints two blocks
+# of sha256sum lines (LC_ALL=C sorted, the release's SHA256SUMS format). The first, "files under
+# proof", is every regular file directly in the release directory as release/<name>, and
+# image/sandbox-base.ext4. The second, "also used", is the firecracker, jailer and kernel
+# named by their absolute paths. Inside the container each file the proof runs is a copy:
+# its sha256 must equal the printed one (the copy's name is given on failure). After the last
+# check, every file of both blocks is hashed again and a change fails the proof, naming the
+# file; with success it prints `kvm_proof: files unchanged after the proof`, after the smoke
+# test's Summary line and before the stack's logs. In HOSTSIDE_HOLD mode the re-hash runs when the stack stops (the stop file or
+# HOSTSIDE_HOLD_MAX_SECS), not on SIGTERM.
+#
 # Prerequisites:
 #   image/fetch-kernel.sh
 #   image/build.sh       (the guest's image: it holds git-remote-cap and
@@ -367,6 +378,51 @@ hold_install_key() {
     fi
 }
 
+# HS-79: the hashes the host printed (HOSTSIDE_PROOF_FILES_UNDER and _USED, made before docker run below),
+# by a file's basename. The files are read here through their mounts (/host/bin, /host/image, /host/fc,
+# /host/kernel, all read-only), so what is hashed is what the host hashed.
+proof_printed() {
+    printf '%s\n%s\n' "$HOSTSIDE_PROOF_FILES_UNDER" "$HOSTSIDE_PROOF_FILES_USED" |
+        awk -v k="$1" '{ i = index($0, "  "); if (!i) next; n = split(substr($0, i + 2), p, "/"); if (p[n] == k) print substr($0, 1, i - 1) }'
+}
+
+# The copy the proof runs must be the file the host named: $1 the copy, $2 the file's basename.
+check_copy() {
+    local want got
+    want=$(proof_printed "$2")
+    got=$(sha256sum "$1" | cut -d' ' -f1)
+    if [ -z "$want" ] || [ "$got" != "$want" ]; then
+        echo "kvm_proof.sh: $1, the copy the proof runs of $2, is not the file the log names (sha256 $got, printed ${want:-nothing})" >&2
+        exit 1
+    fi
+}
+
+# After the last check: every file of both blocks against its printed hash. Lists each that changed.
+proof_files_unchanged() {
+    local hash name path base now bad=0
+    while read -r hash name; do
+        case "$name" in
+            release/*) path=/host/bin/${name#release/} ;;
+            image/*) path=/host/image/${name#image/} ;;
+            *) base=${name##*/}; path=/host/fc/$base; [ -e "$path" ] || path=/host/kernel/$base ;;
+        esac
+        now=$(sha256sum "$path" 2>/dev/null | cut -d' ' -f1) || true
+        if [ "$now" != "$hash" ]; then
+            echo "kvm_proof.sh: CHANGED during the proof: $name (sha256 now ${now:-unreadable}, printed $hash)" >&2
+            bad=1
+        fi
+    done <<< "$(printf '%s\n%s\n' "$HOSTSIDE_PROOF_FILES_UNDER" "$HOSTSIDE_PROOF_FILES_USED")"
+    return "$bad"
+}
+
+proof_files_checked() {
+    if ! proof_files_unchanged; then
+        echo "kvm_proof.sh: FAILED: a file the proof names changed during the run (named above)" >&2
+        exit 1
+    fi
+    echo "kvm_proof: files unchanged after the proof"
+}
+
 run_inner() {
     # HOSTSIDE_HOLD: a failure of the setup, before cleanup's own trap is there, leaves nothing in the
     # caller's directory (/hold/dev is made only after that trap, but a stop file may be there).
@@ -424,6 +480,18 @@ PYEOF
     cp /host/image/sandbox-base.ext4 /var/lib/hostside-runner/images/sandbox-base.ext4
     chown 0:0 /var/lib/hostside-runner/images/vmlinux-6.18.62 /var/lib/hostside-runner/images/sandbox-base.ext4
     chmod 0444 /var/lib/hostside-runner/images/vmlinux-6.18.62 /var/lib/hostside-runner/images/sandbox-base.ext4
+
+    # HS-79: what runs is these copies; each must be the file the host named.
+    check_copy /opt/hostside-runner/firecracker firecracker-v1.18.0-x86_64
+    check_copy /opt/hostside-runner/jailer jailer-v1.18.0-x86_64
+    check_copy /opt/hostside-runner/hostside-runner hostside-runner
+    check_copy /opt/hostside-runner/hostside-proxy hostside-proxy
+    check_copy /opt/hostside-runner/hostside-gateway-front hostside-gateway-front
+    check_copy /opt/hostside/hostsided hostsided
+    check_copy /opt/hostside/hostside-check hostside-check
+    check_copy /opt/hostside-gateway/hostside-gateway hostside-gateway
+    check_copy /var/lib/hostside-runner/images/vmlinux-6.18.62 vmlinux-6.18.62
+    check_copy /var/lib/hostside-runner/images/sandbox-base.ext4 sandbox-base.ext4
 
     # The App's key: made here, the gateway's alone (0400), gone with the container. The code
     # host is given the public half, to verify what the gateway signs.
@@ -1527,6 +1595,7 @@ SHEOF
     if [ -n "${HOSTSIDE_LIVE_CHECK:-}" ]; then
         run_live_check
     fi
+    proof_files_checked
 }
 
 # HOSTSIDE_HOLD: the stack is up; say how to use it, and wait for the stop.
@@ -1637,6 +1706,7 @@ EOF
     while [ ! -e /hold/stop ]; do
         if [ "$(date +%s)" -ge "$deadline" ]; then
             echo "=== HELD-OPEN STACK: HOSTSIDE_HOLD_MAX_SECS ($HOSTSIDE_HOLD_MAX_SECS) reached ==="
+            proof_files_checked
             return 0
         fi
         for p in "$BROKER_PID" "$RUNNER_PID"; do
@@ -1649,6 +1719,7 @@ EOF
         wait $! || true
     done
     echo "=== HELD-OPEN STACK: stop file seen ==="
+    proof_files_checked
 }
 
 # HOSTSIDE_LIVE_CHECK: the dry run of scripts/cap_live_check.py, against the stack the smoke test
@@ -1753,6 +1824,41 @@ do
         exit 1
     fi
 done
+
+# HS-79: the files the proof names, hashed here before the container starts and printed (the container
+# checks its copies against these, and re-hashes them after the last check). Each line is sha256sum's:
+# the hash, two spaces, the name. Both blocks sorted with LC_ALL=C, as `sort SHA256SUMS` sorts a release's.
+# A file that cannot be hashed ends the run here: the lines are made in this shell, not in a
+# command substitution or a pipeline, where set -e would not see the failure.
+proof_add() { # $1 the block's variable, $2 the file, $3 the name it is printed as
+    local h
+    if ! h=$(sha256sum < "$2") || [ "${#h}" -lt 64 ]; then
+        echo "kvm_proof.sh: cannot hash $2" >&2
+        exit 1
+    fi
+    printf -v "$1" '%s%s  %s\n' "${!1}" "${h%% *}" "$3"
+}
+proof_under='' proof_used=''
+# -H: a release directory named by a link is followed (as the docker mount follows it); links
+# inside it are not files of the release.
+proof_names=$(find -H "$BIN_DIR" -mindepth 1 -maxdepth 1 -type f -printf '%f\n')
+while IFS= read -r proof_f; do
+    if [ -n "$proof_f" ]; then
+        proof_add proof_under "$BIN_DIR/$proof_f" "release/$proof_f"
+    fi
+done <<< "$proof_names"
+proof_add proof_under "$IMAGE_DIR/sandbox-base.ext4" image/sandbox-base.ext4
+for proof_p in "$FC_DIR/firecracker-v1.18.0-x86_64" "$FC_DIR/jailer-v1.18.0-x86_64" "$KERNEL_DIR/vmlinux-6.18.62"; do
+    proof_add proof_used "$proof_p" "$proof_p"
+done
+proof_under=$(printf '%s' "$proof_under" | LC_ALL=C sort)
+proof_used=$(printf '%s' "$proof_used" | LC_ALL=C sort)
+echo "kvm_proof: files under proof (sha256sum format, paths as in SHA256SUMS)"
+printf '%s\n' "$proof_under"
+echo "kvm_proof: also used (sha256sum format, absolute paths)"
+printf '%s\n' "$proof_used"
+echo "kvm_proof: end of files under proof"
+export HOSTSIDE_PROOF_FILES_UNDER=$proof_under HOSTSIDE_PROOF_FILES_USED=$proof_used
 
 hold_args=()
 if [ -n "${HOSTSIDE_HOLD:-}" ]; then
@@ -2157,6 +2263,8 @@ exec docker run --rm \
     ${hold_args[@]+"${hold_args[@]}"} \
     -e HOSTSIDE_LIVE_CHECK \
     -e HOSTSIDE_LIVE_CHECK_ARGS \
+    -e HOSTSIDE_PROOF_FILES_UNDER \
+    -e HOSTSIDE_PROOF_FILES_USED \
     --entrypoint bash \
     "$TAG" \
     /host/scripts/kvm_proof.sh --inner

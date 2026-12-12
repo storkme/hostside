@@ -171,6 +171,15 @@ exits 0. That line is not the last one: the stack's logs follow it, so search
 the output for `Summary:`. A run takes about a minute once everything is
 built (48 s on a desktop machine, 2026-12-06).
 
+Before the stack starts, the run prints the files it proves, as sha256sum lines
+under `kvm_proof: files under proof` (every file of the release directory as
+`release/<name>`, and `image/sandbox-base.ext4`, sorted as `LC_ALL=C sort
+SHA256SUMS` sorts a release's) and `kvm_proof: also used`
+(the firecracker, jailer and kernel by absolute path). The copies the proof
+runs must match those hashes, and after the last check every listed file is
+hashed again: a change fails the run and names the file, and a clean run prints
+`kvm_proof: files unchanged after the proof` before the logs.
+
 You need a user who can run docker. That user need not be able to open
 `/dev/kvm` (need not be in group `kvm`): docker's daemon, as root, gives the
 container the device. No credential outlives the run: the stand-in App's key

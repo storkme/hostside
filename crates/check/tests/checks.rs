@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use hostside_check::{check, File, Files, Level};
+use hostside_check::{check, subordinate_ranges, File, Files, Level};
 use hostside_gateway::config::Config as GatewayConfig;
 use hostside_runner::config::Config as RunnerConfig;
 use hostsided::config::Config as BrokerConfig;
@@ -130,6 +130,8 @@ fn files() -> Files<'static> {
         broker: Path::new("config.toml"),
         runner: Path::new("runner.toml"),
         gateway: Path::new("hostside-gateway.toml"),
+        subuid: Path::new("subuid"),
+        subgid: Path::new("subgid"),
     }
 }
 
@@ -719,6 +721,8 @@ fn a_line_names_the_file_and_the_key() {
         broker: Path::new("/etc/hostside/config.toml"),
         runner: Path::new("/etc/hostside/runner.toml"),
         gateway: Path::new("/etc/hostside-gateway/config.toml"),
+        subuid: Path::new("/etc/subuid"),
+        subgid: Path::new("/etc/subgid"),
     };
     let f = hostside_check::Finding::error(
         File::Broker,
@@ -738,4 +742,92 @@ fn a_line_names_the_file_and_the_key() {
         g.line(&files),
         "error: /etc/hostside-gateway/config.toml: listen.front_sock: said"
     );
+}
+
+/// The subordinate files' findings against a runner's text, as `warning: <file>: <path>: <sentence>`.
+fn subids(subuid: Option<&str>, subgid: Option<&str>, runner_text: &str) -> Vec<String> {
+    subordinate_ranges(subuid, subgid, &runner(runner_text))
+        .iter()
+        .map(|f| {
+            assert_eq!(f.level, Level::Warning, "a subordinate range is a warning: {f:?}");
+            f.line(&files())
+        })
+        .collect()
+}
+
+#[test]
+fn a_subordinate_range_over_a_front_warns_by_name_range_file_and_runner_range() {
+    // HS-80. Capabilities on: the fronts are 920000..920007 (the default base, 8 slots).
+    let got = subids(Some("alice:919990:100\n"), None, RUNNER);
+    assert_eq!(
+        got,
+        ["warning: subuid: line 1: alice's range 919990:100 overlaps the fronts' uids 920000..920007 (cap_uid_base 920000, 8 slots): a user namespace mapped from this line can hold those uids"]
+    );
+}
+
+#[test]
+fn a_subgid_range_over_guests_warns_about_gids() {
+    // The guests run as gid vm_uid_base + n too: /etc/subgid is checked against them.
+    let got = subids(None, Some("bob:899999:2\n"), RUNNER);
+    assert_eq!(
+        got,
+        ["warning: subgid: line 1: bob's range 899999:2 overlaps the guests' gids 900000..900000 (vm_uid_base 900000, 8 slots): a user namespace mapped from this line can hold those gids"]
+    );
+    // And the same range in subuid is a uid finding, in the same words.
+    let got = subids(Some("bob:899999:2\n"), None, RUNNER);
+    assert_eq!(got.len(), 1);
+    assert!(got[0].starts_with("warning: subuid: line 1: bob's range 899999:2 overlaps the guests' uids 900000..900000"), "{got:#?}");
+}
+
+#[test]
+fn a_range_that_ends_just_below_a_base_does_not_warn() {
+    // Ends at 899999 (the guests start at 900000), and one that starts past the last front.
+    let got = subids(Some("carol:899992:8\ndan:920008:5\n"), Some("carol:899992:8\n"), RUNNER);
+    assert!(got.is_empty(), "{got:#?}");
+}
+
+#[test]
+fn a_range_over_several_runner_ranges_warns_for_each() {
+    // 900000..919999 holds the guests' (900000..900007) and the proxies' (910000..910007), not the fronts'.
+    let got = subids(Some("frank:900000:20000\n"), None, RUNNER);
+    assert_eq!(got.len(), 2, "{got:#?}");
+    assert!(got[0].contains("the guests' uids 900000..900007"), "{got:#?}");
+    assert!(got[1].contains("the proxies' uids 910000..910007 (proxy_uid_base 910000, 8 slots)"), "{got:#?}");
+}
+
+#[test]
+fn absent_files_give_nothing() {
+    assert!(subids(None, None, RUNNER).is_empty());
+    assert!(subids(Some(""), None, RUNNER).is_empty());
+}
+
+#[test]
+fn a_malformed_line_is_a_warning_and_the_others_are_read() {
+    // Blank lines and comments are skipped; the malformed ones say so; the good one still warns.
+    let text = "\n# a comment\n   # indented comment\ndave:notanumber:5\na:b\nerin:900000:1:extra\n:900000:1\nfrank:919999:2\nhal:920000:0\n";
+    let got = subids(Some(text), None, RUNNER);
+    assert_eq!(got.len(), 6, "{got:#?}");
+    // A count of 0 (line 9) is no range: malformed, not silently nothing.
+    for (i, line) in ["line 4", "line 5", "line 6", "line 7"].iter().enumerate() {
+        assert!(got[i].starts_with(&format!("warning: subuid: {line}: malformed: expected name:start:count")), "{got:#?}");
+    }
+    // A line without a name is malformed too; the last one reaches the first front's uid (920000).
+    assert_eq!(got[4], "warning: subuid: line 8: frank's range 919999:2 overlaps the fronts' uids 920000..920000 (cap_uid_base 920000, 8 slots): a user namespace mapped from this line can hold those uids");
+    assert!(got[5].starts_with("warning: subuid: line 9: malformed: expected name:start:count"), "{got:#?}");
+}
+
+#[test]
+fn a_range_near_u32_max_does_not_overflow() {
+    // start + count past u32 is no overlap, and no panic: the arithmetic is u64.
+    let got = subids(Some("gus:4294967295:4294967295\n"), None, RUNNER);
+    assert!(got.is_empty(), "{got:#?}");
+}
+
+#[test]
+fn fronts_are_not_checked_without_capabilities() {
+    // No cap_service_uid: capabilities are off, so 920000 is no runner's id.
+    let plain = RUNNER.replace(CAPS_ON, "");
+    assert!(subids(Some("eve:920000:8\n"), None, &plain).is_empty());
+    // The same line with capabilities on warns.
+    assert_eq!(subids(Some("eve:920000:8\n"), None, RUNNER).len(), 1);
 }

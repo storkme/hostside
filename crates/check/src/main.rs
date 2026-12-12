@@ -17,7 +17,7 @@
 use std::io::ErrorKind;
 use std::path::Path;
 
-use hostside_check::{check, Files, Level};
+use hostside_check::{check, subordinate_ranges, Files, Level};
 use hostside_gateway::config::Config as GatewayConfig;
 use hostside_runner::config::Config as RunnerConfig;
 use hostsided::config::Config as BrokerConfig;
@@ -31,6 +31,10 @@ const DEFAULT_GATEWAY: &str = "/etc/hostside-gateway/config.toml";
 /// The user the gateway runs as (deploy/hostside-gateway.service's `User=`): its config is
 /// judged by its uid, as the gateway's own check judges it.
 const DEFAULT_GATEWAY_USER: &str = "hostside-gateway";
+/// The subordinate id ranges, read where the system keeps them (shadow-utils). Read when present:
+/// a file that is not there is no finding.
+const SUBUID: &str = "/etc/subuid";
+const SUBGID: &str = "/etc/subgid";
 /// The installed runner's directory (scripts/install.sh puts `hostside-runner` and
 /// `hostside-gateway-front` there; hostside-check itself is in /opt/hostside): where the runner's
 /// `cap_front` default is resolved, since the running binary here is hostside-check.
@@ -42,7 +46,8 @@ const HELP: &str = "hostside-check: the broker's, the runner's and the gateway's
 
 Each file's own check runs first, through its program's own loader (the gateway's credential
 files are its own user's to read: scripts/install.sh --check reads them there), then the
-three are compared. Every grant is on the gateway's menu and within its judgement; an agent
+three are compared, and the runner's uids and gids against /etc/subuid and /etc/subgid when
+they are there (a warning for a range that covers one of them). Every grant is on the gateway's menu and within its judgement; an agent
 with grants is on a runner with capabilities on; the runner's capability sockets are the
 gateway's; the broker names the runner's socket; each agent's bundle, memory, disk, vCPUs and
 longest timeout are within the runner's. A runner or gateway file that is not there is no
@@ -144,6 +149,8 @@ fn run(args: Vec<String>) -> i32 {
         broker: Path::new(&broker),
         runner: Path::new(&runner),
         gateway: Path::new(&gateway),
+        subuid: Path::new(SUBUID),
+        subgid: Path::new(SUBGID),
     };
     let broker = own_check_broker(&broker, &mut report);
     let runner = own_check_runner(&runner, &mut report);
@@ -158,11 +165,33 @@ fn run(args: Vec<String>) -> i32 {
                 .to_string(),
         );
     }
+    if let Some(runner) = runner.there() {
+        let subuid = read_subids(SUBUID, &mut report);
+        let subgid = read_subids(SUBGID, &mut report);
+        for finding in subordinate_ranges(subuid.as_deref(), subgid.as_deref(), runner) {
+            report.line(finding.level, finding.line(&files));
+        }
+    }
     report.summary();
     if report.errors == 0 {
         0
     } else {
         1
+    }
+}
+
+/// `/etc/subuid` or `/etc/subgid`: its text when it is there. Not there is no note (most hosts
+/// have both); one there that cannot be read is said, and its ranges are not checked.
+fn read_subids(path: &str, report: &mut Report) -> Option<String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => {
+            report.skipped_note(format!(
+                "{path}: cannot be read ({e}): the ranges it gives were not checked against the runner's ids"
+            ));
+            None
+        }
     }
 }
 

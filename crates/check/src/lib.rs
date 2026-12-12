@@ -28,20 +28,30 @@ use hostside_runner::config::{
 use hostsided::config::{AgentCfg, Config as BrokerConfig};
 use serde_json::{json, Value};
 
+mod subids;
+pub use subids::subordinate_ranges;
+
 /// Which file a finding is about: the one whose key it names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum File {
     Broker,
     Runner,
     Gateway,
+    /// `/etc/subuid`: the subordinate uid ranges ([`subordinate_ranges`]).
+    Subuid,
+    /// `/etc/subgid`: the subordinate gid ranges ([`subordinate_ranges`]).
+    Subgid,
 }
 
-/// The three files, as the binary was given them: a finding's line names its own.
+/// The three files, as the binary was given them, and the two subordinate
+/// files: a finding's line names its own.
 #[derive(Debug, Clone, Copy)]
 pub struct Files<'a> {
     pub broker: &'a Path,
     pub runner: &'a Path,
     pub gateway: &'a Path,
+    pub subuid: &'a Path,
+    pub subgid: &'a Path,
 }
 
 impl Files<'_> {
@@ -50,6 +60,8 @@ impl Files<'_> {
             File::Broker => self.broker,
             File::Runner => self.runner,
             File::Gateway => self.gateway,
+            File::Subuid => self.subuid,
+            File::Subgid => self.subgid,
         }
     }
 }

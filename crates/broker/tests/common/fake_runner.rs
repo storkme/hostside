@@ -1216,8 +1216,14 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
                     Err(error(StatusCode::NOT_FOUND, "not_found", "no such guest"))
                 } else {
                     g.tick();
-                    g.stop_vm(id);
-                    Ok(g.boot_ms as i64)
+                    // As the runner (docs/runner.md, the API table; runtime.rs `stop`): a guest
+                    // that is stopped, by its own end or by an earlier stop, is `conflict`.
+                    if g.vms[*id].running() {
+                        g.stop_vm(id);
+                        Ok(g.boot_ms as i64)
+                    } else {
+                        Err(error(StatusCode::CONFLICT, "conflict", &format!("the guest is {}", g.vms[*id].state)))
+                    }
                 }
             };
             let boot = match stopped {

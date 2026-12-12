@@ -279,6 +279,133 @@ async fn a_guest_that_hit_its_deadline_is_a_timeout() {
 }
 
 #[tokio::test]
+async fn a_stop_or_a_delete_that_finds_the_guest_ended_records_that_end() {
+    // HS-96. The runner ended each guest (one at its deadline, one by a crash) and no sweep has
+    // run: the table still says running, and the runner refuses a stop of a stopped guest
+    // (`conflict`, docs/runner.md). The client's stop and its delete go on with the guest's end.
+    let h = start().await;
+    let kept = h.create("assistant", json!({"persistent": true})).await;
+    let plain = h.create("assistant", json!({})).await;
+    let (kept_vm, plain_vm) = (h.vm_id(&kept), h.vm_id(&plain));
+    {
+        let mut f = h.fake.lock().unwrap();
+        f.vms.get_mut(&kept_vm).unwrap().deadline_ms = Some(1);
+        f.tick();
+        f.crash(&plain_vm);
+    }
+    assert_eq!((h.status_of(&kept).as_str(), h.status_of(&plain).as_str()), ("running", "running"), "no sweep ran");
+
+    // The stop: the sandbox object and that session's usage, from the runner's `last_end`.
+    let gets = |h: &H| h.reqs_to("GET", &format!("/v1/vms/{kept_vm}")).len();
+    let gets_before = gets(&h);
+    let r = h.call("assistant", "POST", &sb(&kept, "/stop"), None).await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let o = r.json();
+    assert_eq!((o["status"].as_str(), o["usage"]["active_cpu_ms"].as_i64()), (Some("stopped"), Some(1433)), "{o}");
+    assert_eq!(h.status_of(&kept), "stopped");
+    assert_eq!(h.sql::<i64>("SELECT SUM(cpu_ms) FROM usage"), 1433, "ledgered from the runner's last_end");
+    assert_eq!(h.sql::<i64>(&format!("SELECT snapshot_size FROM sandboxes WHERE name = '{kept}'")), 183500800);
+    // The guest had ended on its own, so the client is told, as the sweep would tell it.
+    assert_eq!(kinds(&h.notices("assistant").await), ["stopped/timeout"]);
+    // The runner was asked to stop it once, refused, and was read once for the end.
+    assert_eq!(h.reqs_to("POST", &format!("{kept_vm}/stop")).len(), 1);
+    assert_eq!(gets(&h) - gets_before, 1, "the guest was read more than once, or not at all");
+
+    // The delete: the usage ledgered first, then the guest and the row go.
+    let r = h.call("assistant", "DELETE", &sb(&plain, ""), None).await;
+    assert_eq!(r.status, 204, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(h.status_of(&plain), "deleted");
+    assert!(!h.fake.lock().unwrap().vms.contains_key(&plain_vm), "the guest is still on the runner");
+    assert_eq!(h.sql::<i64>("SELECT SUM(cpu_ms) FROM usage"), 2 * 1433);
+
+    // Each end is counted once, under the runner's word, not as the client's stop or delete.
+    let counted = |m: &str| ends(m).into_iter().filter(|(_, n)| *n > 0).collect::<Vec<_>>();
+    let want = [("crash".to_string(), 1), ("timeout".to_string(), 1)];
+    assert_eq!(counted(&h.metrics().await), want);
+    // A sweep finds nothing left to record or to tell.
+    h.sweep(0).await;
+    assert_eq!(counted(&h.metrics().await), want);
+    assert_eq!(kinds(&h.notices("assistant").await), ["stopped/timeout"]);
+    assert_eq!(h.sql::<i64>("SELECT SUM(cpu_ms) FROM usage"), 2 * 1433, "ledgered twice");
+}
+
+#[tokio::test]
+async fn a_stop_of_a_sandbox_not_kept_that_the_runners_restart_ended_is_a_host_restart() {
+    // HS-96, the other kind of sandbox and another of the runner's reasons: the notice carries
+    // `logs_until`, and the sandbox is deleted after the stop as after any stop of its kind.
+    let h = start().await;
+    let name = h.create("assistant", json!({})).await;
+    h.fake.lock().unwrap().restart();
+    assert_eq!(h.status_of(&name), "running", "no sweep ran");
+    let r = h.call("assistant", "POST", &sb(&name, "/stop"), None).await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.json()["usage"]["active_cpu_ms"].as_i64(), Some(1433), "{}", r.json());
+    let ns = h.notices("assistant").await;
+    assert_eq!(kinds(&ns), ["stopped/host_restart"]);
+    assert!(ns[0]["logs_until"].is_string(), "{}", ns[0]);
+    h.until("the delete after the stop", |h| h.status_of(&name) == "deleted").await;
+    let ended: Vec<_> = ends(&h.metrics().await).into_iter().filter(|(_, n)| *n > 0).collect();
+    assert_eq!(ended, [("host_restart".to_string(), 1)]);
+}
+
+#[tokio::test]
+async fn a_refused_stop_whose_read_of_the_guest_fails_is_answered_by_that_failure() {
+    // HS-96: after the runner's `conflict` the guest is read. A read the runner fails is the
+    // runner's failure (`broker_upstream`), with nothing recorded, and a retry works; a guest
+    // the runner no longer has makes the row `gone`, as at any call.
+    let h = start().await;
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    let vm = h.vm_id(&name);
+    {
+        let mut f = h.fake.lock().unwrap();
+        f.crash(&vm);
+        f.get_fails.insert(vm.clone(), (500, "internal"));
+    }
+    let r = h.call("assistant", "POST", &sb(&name, "/stop"), None).await;
+    assert_eq!((r.status, r.code().as_str()), (502, "broker_upstream"), "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(h.status_of(&name), "running", "the row was changed");
+    assert_eq!(h.sql::<i64>("SELECT COUNT(*) FROM usage"), 0, "a session was ledgered");
+    assert!(h.notices("assistant").await.is_empty());
+    // The same call once the runner answers: the end is recorded.
+    h.fake.lock().unwrap().get_fails.clear();
+    let r = h.call("assistant", "POST", &sb(&name, "/stop"), None).await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(kinds(&h.notices("assistant").await), ["stopped/crash"]);
+
+    // A guest the runner does not have when it is read.
+    let lost = h.create("assistant", json!({"persistent": true})).await;
+    let lost_vm = h.vm_id(&lost);
+    {
+        let mut f = h.fake.lock().unwrap();
+        f.crash(&lost_vm);
+        f.get_fails.insert(lost_vm.clone(), (404, "not_found"));
+    }
+    let r = h.call("assistant", "DELETE", &sb(&lost, ""), None).await;
+    assert_eq!((r.status, r.code().as_str()), (404, "broker_not_found"), "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(h.status_of(&lost), "gone");
+    assert_eq!(kinds(&h.notices("assistant").await), ["stopped/crash", "stopped/sweep"]);
+}
+
+#[tokio::test]
+async fn a_stop_the_runner_refuses_for_a_guest_that_is_not_stopped_is_still_the_brokers_fault() {
+    // The runner's `conflict` is also its word for a guest that is `starting`. Only a guest that
+    // reads back `stopped` is an end to record: here nothing is recorded, and the call is the
+    // broker's fault as before (`broker_internal`).
+    let h = start().await;
+    let name = h.create("assistant", json!({})).await;
+    let vm = h.vm_id(&name);
+    h.fake.lock().unwrap().vms.get_mut(&vm).unwrap().state = "starting".into();
+    for (method, path) in [("POST", sb(&name, "/stop")), ("DELETE", sb(&name, ""))] {
+        let r = h.call("assistant", method, &path, None).await;
+        assert_eq!((r.status, r.code().as_str()), (500, "broker_internal"), "{method}: {}", String::from_utf8_lossy(&r.body));
+    }
+    assert_eq!(h.status_of(&name), "running", "the row was changed");
+    assert_eq!(h.sql::<i64>("SELECT COUNT(*) FROM usage"), 0, "a session was ledgered");
+    assert!(h.fake.lock().unwrap().vms.contains_key(&vm), "the guest was deleted");
+    assert!(h.notices("assistant").await.is_empty());
+}
+
+#[tokio::test]
 async fn a_guest_running_behind_the_tables_back_is_stopped_and_ledgered() {
     let h = std::sync::Arc::new(start().await);
     let name = h

@@ -888,6 +888,35 @@ async fn a_failed_stop_of_a_running_guest_holds_nothing_and_a_retry_holds() {
     assert_eq!(held_of(&h, &name), 1);
 }
 
+/// HS-96 left the broker's own stops as they were: a guest that ended on its own before a sweep
+/// saw it is not one the operator's stop stopped. The runner refuses the stop (`conflict`), the
+/// call fails and holds nothing, no `control` notice goes out, and the end comes to the row by
+/// the sweep under its own reason; the operator's stop then holds the sandbox as it lies.
+#[tokio::test]
+async fn a_control_stop_of_a_guest_that_ended_on_its_own_is_not_the_operators_stop() {
+    let h = start_ctl().await;
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    let vm = h.vm_id(&name);
+    {
+        let mut f = h.fake.lock().unwrap();
+        f.vms.get_mut(&vm).unwrap().deadline_ms = Some(1);
+        f.tick();
+    }
+    let r = h.ctl("POST", &ctl(&format!("/{name}/stop")), None).await;
+    assert_eq!(r.status, 502, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!((h.status_of(&name).as_str(), held_of(&h, &name)), ("running", 0));
+    assert!(h.notices("assistant").await.is_empty(), "a notice for a stop that was not made");
+    assert_eq!(h.sql::<i64>("SELECT COUNT(*) FROM usage"), 0, "a session was ledgered by a failed stop");
+    h.sweep(0).await;
+    assert_eq!(h.status_of(&name), "stopped");
+    let ns = h.notices("assistant").await;
+    assert_eq!(ns.len(), 1, "{ns:?}");
+    assert_eq!((ns[0]["type"].as_str(), ns[0]["reason"].as_str(), ns[0].get("held")), (Some("stopped"), Some("timeout"), None));
+    let r = h.ctl("POST", &ctl(&format!("/{name}/stop")), None).await;
+    assert_eq!((r.status, r.json()["changed"].clone(), r.json()["held"].clone()), (200, json!(false), json!(true)), "{}", r.json());
+    assert_eq!(h.notices("assistant").await.len(), 1, "a notice for holding a sandbox that was stopped");
+}
+
 /// The operator's unprotect: any client's protected sandbox, after which the client's resume and
 /// delete work; an unprotected one is a no-op; the audit row says it was the operator.
 #[tokio::test]

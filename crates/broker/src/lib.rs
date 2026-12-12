@@ -841,30 +841,55 @@ impl App {
         }
     }
 
-    /// Stop a row's guest: the runner ends it and answers its `last_end`;
-    /// the row is stopped and the usage ledgered once, the end counted under
-    /// `cause`. The answer's `usage` and the end's reason (a stop may find the
-    /// guest already ended by its deadline) come back.
+    /// Stop a row's guest for the client's stop and for every delete: the
+    /// runner ends it and answers its `last_end`; the row is stopped and the
+    /// usage ledgered once, the end counted under `cause`. The answer's
+    /// `usage` and the end's reason come back.
+    ///
+    /// The stop may find the guest already ended on its own (its deadline, a
+    /// crash, the runner's restart) before a sweep recorded it. The runner
+    /// refuses that stop (`conflict`, docs/runner.md), so the guest is read,
+    /// and its `last_end` is the end recorded, as the sweep would record it
+    /// (HS-96). The reason that comes back is then that end's: the guest's own,
+    /// or `halt` when an earlier stop that got no answer was what ended it.
     pub(crate) async fn stop_session(
         &self,
         row: &Row,
         cause: &'static str,
     ) -> Result<(Value, Option<String>, runner::Guest), BrokerError> {
-        self.stop_session_held(row, cause, false).await
+        self.stop_session_held(row, cause, false, true).await
     }
 
-    /// `stop_session`, with the hold recorded by the stop's own write when `hold`.
+    /// `stop_session`, with the hold recorded by the stop's own write when
+    /// `hold`. `take_ended` says what a stop the runner refuses for a stopped
+    /// guest is: with it, the end that guest had (`stop_session`); without it,
+    /// a stop that failed, as every other refusal is (`stop_row_held`).
     pub(crate) async fn stop_session_held(
         &self,
         row: &Row,
         cause: &'static str,
         hold: bool,
+        take_ended: bool,
     ) -> Result<(Value, Option<String>, runner::Guest), BrokerError> {
         let runner = self.runner_of(row)?;
-        let guest = runner
-            .stop(&row.vm_id.clone().ok_or_else(BrokerError::internal)?)
-            .await
-            .map_err(|e| self.runner_err(row, e, "a stop"))?;
+        let id = row.vm_id.clone().ok_or_else(BrokerError::internal)?;
+        let guest = match runner.stop(&id).await {
+            Ok(g) => g,
+            Err(e) => {
+                // `conflict` is the runner's word for a guest it will not stop because it
+                // is not running. Only one that reads back `stopped` is an end to record;
+                // any other state, and every other refusal, is answered as before.
+                let conflict = matches!(&e, runner::RunnerError::Refused { code, .. } if code == "conflict");
+                let seen = match take_ended && conflict {
+                    true => Some(runner.get(&id).await.map_err(|e| self.runner_err(row, e, "a stop"))?),
+                    false => None,
+                };
+                match seen {
+                    Some(g) if g.state == "stopped" => g,
+                    _ => return Err(self.runner_err(row, e, "a stop")),
+                }
+            }
+        };
         let sid = row.session_id.clone().unwrap_or_default();
         let reason = guest.last_end.as_ref().map(|e| e.reason.clone());
         if self.stopped_held(row, &sid, Some(&guest), cause, hold) {
@@ -928,13 +953,19 @@ impl App {
         BrokerError::not_found("sandbox")
     }
 
-    /// `stop_session` for the broker's own stops, which only need to know.
+    /// The broker's own stops (the sweep's, a fail-closed stop, the control
+    /// socket's), which only need to know whether this call stopped the guest.
+    /// Each caller then tells the client that the broker stopped it (`idle`,
+    /// `sweep`, `control`), which would be false of a guest that had ended on
+    /// its own. So a stop the runner refuses for a stopped guest is a stop
+    /// that failed here: that end comes to the row by the sweep, with its own
+    /// reason and notice, as the callers are written to expect.
     pub(crate) async fn stop_row(&self, row: &Row, cause: &'static str) -> bool {
         self.stop_row_held(row, cause, false).await
     }
 
     pub(crate) async fn stop_row_held(&self, row: &Row, cause: &'static str, hold: bool) -> bool {
-        match self.stop_session_held(row, cause, hold).await {
+        match self.stop_session_held(row, cause, hold, false).await {
             Ok(_) => true,
             Err(e) => {
                 warn!(sandbox = %row.name, code = e.code, "stop failed");

@@ -2927,8 +2927,10 @@ async fn the_console_while_it_runs_and_after_its_delete() {
     assert_eq!((status, header(&h, "console-cut"), body.as_slice()), (200, Some("true"), &b"tail of it"[..]));
     assert!(!http(&sock, "GET", "/v1/vms", None, &[]).2.windows(3).any(|w| w == b"v-1"), "nor in the list");
 
-    // A delete without the query keeps nothing; one whose time has passed neither.
-    for (id, q) in [("v-2", String::new()), ("v-3", format!("?keep_until_ms={}", now_ms() - 1))] {
+    // A delete without the query keeps nothing; one whose time has passed neither. "Passed" by
+    // a minute: a time sync can step the wall clock back by about a second between this and
+    // the runner's own reading (HS-81), and a millisecond ago would then be to come.
+    for (id, q) in [("v-2", String::new()), ("v-3", format!("?keep_until_ms={}", now_ms() - 60_000))] {
         assert_eq!(create(&sock, id, now_ms() + 60_000).0, 201);
         std::fs::write(console(id), b"x").unwrap();
         assert_eq!(http(&sock, "DELETE", &format!("/v1/vms/{id}{q}"), None, &[]).0, 204);
@@ -2951,11 +2953,25 @@ async fn the_console_while_it_runs_and_after_its_delete() {
     // A kept console's time runs out: gone at the next read or trim.
     assert_eq!(create(&sock, "v-6", now_ms() + 60_000).0, 201);
     std::fs::write(console("v-6"), b"short-lived").unwrap();
-    assert_eq!(http(&sock, "DELETE", &format!("/v1/vms/v-6?keep_until_ms={}", now_ms() + 300), None, &[]).0, 204);
+    let until_v6 = now_ms() + 300;
+    assert_eq!(http(&sock, "DELETE", &format!("/v1/vms/v-6?keep_until_ms={until_v6}"), None, &[]).0, 204);
     assert_eq!(http(&sock, "GET", "/v1/vms/v-6/console", None, &[]).0, 200);
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    rt.trim_kept();
-    assert!(!state.join("kept/v-6").exists(), "the trim took it");
+    // Wait on the wall clock the pool reads, not for a fixed time on the monotonic one: a
+    // time sync steps the wall clock back by about a second (HS-81).
+    while now_ms() <= until_v6 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // The clock can step back between that reading and the trim's, so the trim is asked until
+    // its own reading is past the time too.
+    let t0 = std::time::Instant::now();
+    loop {
+        rt.trim_kept();
+        if !state.join("kept/v-6").exists() {
+            break;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(10), "the trim took it");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     assert_eq!(http(&sock, "GET", "/v1/vms/v-6/console", None, &[]).0, 404);
 
     // A create's boot starts its console empty; a start's goes on after the earlier boots'

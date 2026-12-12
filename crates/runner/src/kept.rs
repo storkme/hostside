@@ -47,7 +47,8 @@ pub const ENTRY_BYTES: u64 = 4096;
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Record {
-    /// When the delete kept it: the pool's order, oldest first out.
+    /// When the delete kept it, by the wall clock, or the newest kept's if the clock had
+    /// stepped back since: the pool's order, oldest first out.
     pub at_ms: i64,
     /// Until when: past it the entry goes.
     pub until_ms: i64,
@@ -83,6 +84,10 @@ pub fn keep(state_dir: &Path, id: &str, from: &Path, at_ms: i64, until_ms: i64) 
     let tmp = root.join(format!(".{id}.new"));
     remove_any(&tmp)?;
     make_private_dir(&tmp)?;
+    // The pool's order is the order of the keeps, strictly: a wall clock that stepped back
+    // since the newest entry was kept (a time sync does), or two keeps in one millisecond, do
+    // not put this one before it or beside it (a tie would fall to the ids).
+    let at_ms = newest_at_ms(&root, id).map_or(at_ms, |newest| at_ms.max(newest.saturating_add(1)));
     let record = Record { at_ms, until_ms };
     let built = (|| -> io::Result<()> {
         write_private(&tmp.join(RECORD), &serde_json::to_vec(&record).expect("a record serializes"))?;
@@ -99,6 +104,21 @@ pub fn keep(state_dir: &Path, id: &str, from: &Path, at_ms: i64, until_ms: i64) 
         return Err(e);
     }
     Ok(Some(bytes))
+}
+
+/// The latest `at_ms` of the whole entries of the pool other than `id`'s, a keep a runner died
+/// in included (a trim may yet finish it).
+fn newest_at_ms(root: &Path, id: &str) -> Option<i64> {
+    std::fs::read_dir(root)
+        .ok()?
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name();
+            let other = |n: &str| n != id;
+            name.to_str().is_some_and(|n| valid_id(n) && other(n)) || unfinished(&name).is_some_and(other)
+        })
+        .filter_map(|e| whole(&e.path()).map(|(r, _)| r.at_ms))
+        .max()
 }
 
 /// The kept console of `id`, if the pool has it and its time has not passed (one past it goes
@@ -162,13 +182,15 @@ fn finish(state_dir: &Path, id: &str, tmp: &Path) -> io::Result<()> {
 
 /// What a trim did: keeps a runner died in that it finished, entries gone past their time,
 /// entries gone for the pool's cap, what was not a whole entry (a keep a runner died in
-/// before its console moved), and the bytes left, [`ENTRY_BYTES`] an entry included.
+/// before its console moved), what could not be removed or finished (each logged; the pass
+/// went on past it), and the bytes left, [`ENTRY_BYTES`] an entry included.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Trimmed {
     pub finished: usize,
     pub expired: usize,
     pub over_cap: usize,
     pub broken: usize,
+    pub failed: usize,
     pub bytes: u64,
 }
 
@@ -190,8 +212,11 @@ fn unfinished(name: &std::ffi::OsStr) -> Option<&str> {
 /// there ([`put_back`]: a failure leaves it to go with the `.new`, the mark lost); then every
 /// entry past its time goes, and whatever is not an entry; then, while the pool
 /// holds more than `max_bytes` (each entry its console and [`ENTRY_BYTES`]), the oldest kept
-/// goes. Under the pool's lock a keep never runs beside a trim, so a `.new` a trim finds is
-/// a dead keep's.
+/// goes. One entry that cannot be removed or finished is logged and counted in `failed`, and the
+/// pass goes on with the rest: it never stops the expiry of the entries after it. A keep that
+/// cannot be finished stays as it is, its console with it, for the next pass; what will not go
+/// is still on the disk, so what is left of it counts towards the cap and in `bytes`. Under the
+/// pool's lock a keep never runs beside a trim, so a `.new` a trim finds is a dead keep's.
 pub fn trim(state_dir: &Path, now_ms: i64, max_bytes: u64) -> io::Result<Trimmed> {
     let root = root(state_dir);
     let mut out = Trimmed::default();
@@ -200,20 +225,47 @@ pub fn trim(state_dir: &Path, now_ms: i64, max_bytes: u64) -> io::Result<Trimmed
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(out),
         Err(e) => return Err(e),
     };
+    // Bytes on the disk that this pass could not take away.
+    let mut stuck: u64 = 0;
+    // Keeps that could not be finished: left as they are, not taken for broken below.
+    let mut not_finished: Vec<&std::ffi::OsString> = Vec::new();
     for name in &names {
         let Some(id) = unfinished(name) else { continue };
         let tmp = root.join(name);
-        if whole(&tmp).is_some_and(|(r, _)| r.until_ms > now_ms) {
-            finish(state_dir, id, &tmp)?;
-            out.finished += 1;
-        } else {
-            let _ = put_back(&tmp, &guest_dir(state_dir, id));
+        match whole(&tmp) {
+            Some((r, bytes)) if r.until_ms > now_ms => match finish(state_dir, id, &tmp) {
+                Ok(()) => out.finished += 1,
+                Err(e) => {
+                    tracing::warn!(id, error = %e, "a keep a runner died in was not finished");
+                    out.failed += 1;
+                    stuck = stuck.saturating_add(bytes.saturating_add(ENTRY_BYTES));
+                    not_finished.push(name);
+                }
+            },
+            _ => {
+                let _ = put_back(&tmp, &guest_dir(state_dir, id));
+            }
         }
     }
     let mut live: Vec<Entry> = Vec::new();
+    // What goes, or is logged and counted when it will not (the entry stays for the next pass).
+    let remove = |path: &Path, out: &mut Trimmed, count: fn(&mut Trimmed)| match remove_any(path) {
+        Ok(()) => {
+            count(out);
+            true
+        }
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "a kept entry was not removed");
+            out.failed += 1;
+            false
+        }
+    };
     for entry in std::fs::read_dir(&root)?.flatten() {
         let path = entry.path();
         let name = entry.file_name();
+        if not_finished.contains(&&name) {
+            continue;
+        }
         let id = name.to_str().filter(|n| valid_id(n));
         let whole = id.and_then(|id| {
             let (record, bytes) = whole(&path)?;
@@ -222,27 +274,51 @@ pub fn trim(state_dir: &Path, now_ms: i64, max_bytes: u64) -> io::Result<Trimmed
         match whole {
             Some(e) if e.record.until_ms > now_ms => live.push(e),
             Some(_) => {
-                remove_any(&path)?;
-                out.expired += 1;
+                if !remove(&path, &mut out, |o| o.expired += 1) {
+                    stuck = stuck.saturating_add(left(&path));
+                }
             }
+            // Not whole (a keep's leftovers, or what a removal that stopped half-way left):
+            // what will not go still counts, as much of it as is there.
             None => {
-                remove_any(&path)?;
-                out.broken += 1;
+                if !remove(&path, &mut out, |o| o.broken += 1) {
+                    stuck = stuck.saturating_add(left(&path));
+                }
             }
         }
     }
     live.sort_by(|a, b| a.record.at_ms.cmp(&b.record.at_ms).then_with(|| a.id.cmp(&b.id)));
-    let mut total: u64 = live.iter().map(|e| e.bytes).sum();
+    let mut total: u64 = live.iter().map(|e| e.bytes).sum::<u64>().saturating_add(stuck);
     for e in &live {
         if total <= max_bytes {
             break;
         }
-        remove_any(&dir(state_dir, &e.id))?;
-        total -= e.bytes;
-        out.over_cap += 1;
+        match remove_any(&dir(state_dir, &e.id)) {
+            Ok(()) => {
+                total -= e.bytes;
+                out.over_cap += 1;
+            }
+            Err(err) => {
+                tracing::warn!(id = %e.id, error = %err, "a kept entry was not removed");
+                out.failed += 1;
+                // A removal can stop half-way: what is left is what counts.
+                total = total.saturating_sub(e.bytes).saturating_add(left(&dir(state_dir, &e.id)));
+            }
+        }
     }
     out.bytes = total;
     Ok(out)
+}
+
+/// What a removal that stopped half-way left at `at`, as the pool counts it: its console if
+/// that is still there (with or without its record) and [`ENTRY_BYTES`] while the directory
+/// is; 0 when nothing is.
+fn left(at: &Path) -> u64 {
+    if !std::fs::symlink_metadata(at).is_ok_and(|m| m.is_dir()) {
+        return 0;
+    }
+    let console = std::fs::symlink_metadata(at.join(console::LOG)).ok().filter(|m| m.is_file()).map_or(0, |m| m.len());
+    console.saturating_add(ENTRY_BYTES)
 }
 
 fn record_of(at: &Path) -> Option<Record> {
@@ -328,10 +404,134 @@ mod tests {
     }
 
     #[test]
+    fn a_clock_that_stepped_back_does_not_reorder_the_pool() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        // v-2 is kept first, then v-1 after the clock stepped back: the ids sort the other way.
+        for (id, at) in [("v-2", 5_000), ("v-1", 3_900)] {
+            let g = guest_with_console(state, id, &[b'x'; 10], false);
+            keep(state, id, &g, at, 100_000).unwrap();
+        }
+        assert_eq!(record_of(&dir(state, "v-1")).unwrap().at_ms, 5_001, "kept after v-2, whatever the clock said, and not beside it");
+        // Over the cap by one entry: v-2, the earlier keep, goes.
+        let r = trim(state, 0, 4096 + 10 + 1).unwrap();
+        assert_eq!(r.over_cap, 1);
+        assert!(!dir(state, "v-2").exists() && dir(state, "v-1").exists());
+    }
+
+    #[test]
+    fn a_trim_goes_on_past_an_entry_it_cannot_remove() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        for n in 1..=6 {
+            let id = format!("v-{n}");
+            let g = guest_with_console(state, &id, b"x", false);
+            keep(state, &id, &g, 1, 50).unwrap();
+        }
+        // v-3 cannot be emptied: its directory is read-only.
+        let bad = dir(state, "v-3");
+        std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let can_still_write = std::fs::write(bad.join("probe"), b"").is_ok(); // root ignores the mode
+        let r = trim(state, 100, 1 << 20).unwrap();
+        std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if can_still_write {
+            return;
+        }
+        // What would not go is still on the disk: its bytes are counted.
+        assert_eq!(r, Trimmed { expired: 5, failed: 1, bytes: 1 + ENTRY_BYTES, ..Trimmed::default() });
+        for n in [1, 2, 4, 5, 6] {
+            assert!(!dir(state, &format!("v-{n}")).exists(), "v-{n}, past its time, went");
+        }
+        assert!(bad.exists(), "the one that would not go stays for the next pass");
+        // The next pass takes it once it can.
+        assert_eq!(trim(state, 100, 1 << 20).unwrap(), Trimmed { expired: 1, ..Trimmed::default() });
+    }
+
+    #[test]
+    fn a_broken_entry_that_will_not_go_is_counted() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        // What a removal that stopped half-way left: a console without its record, and a
+        // directory that cannot be emptied.
+        let at = dir(state, "v-4");
+        std::fs::create_dir_all(&at).unwrap();
+        std::fs::write(at.join(console::LOG), [b'x'; 10]).unwrap();
+        std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let can_still_write = std::fs::write(at.join("probe"), b"").is_ok(); // root ignores the mode
+        let r = trim(state, 100, 1 << 20).unwrap();
+        std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if can_still_write {
+            return;
+        }
+        assert_eq!(r, Trimmed { failed: 1, bytes: 10 + ENTRY_BYTES, ..Trimmed::default() });
+    }
+
+    #[test]
+    fn what_a_removal_left_is_counted_record_or_not() {
+        let t = tempfile::tempdir().unwrap();
+        let at = t.path().join("v-9");
+        assert_eq!(left(&at), 0, "nothing there");
+        std::fs::create_dir_all(&at).unwrap();
+        assert_eq!(left(&at), ENTRY_BYTES, "an empty directory");
+        // Its record went, its console did not.
+        std::fs::write(at.join(console::LOG), [b'x'; 10]).unwrap();
+        assert_eq!(left(&at), 10 + ENTRY_BYTES);
+        std::fs::write(at.join(RECORD), serde_json::to_vec(&Record { at_ms: 1, until_ms: 2 }).unwrap()).unwrap();
+        assert_eq!(left(&at), 10 + ENTRY_BYTES, "whole");
+    }
+
+    #[test]
+    fn a_keep_is_ordered_after_a_keep_a_runner_died_in() {
+        // A dead keep's `.new` (a trim may finish it later) is newer than the clock now says:
+        // the next keep still goes after it.
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        let tmp = root(state).join(".v-8.new");
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join(RECORD), serde_json::to_vec(&Record { at_ms: 10_000, until_ms: 100_000 }).unwrap()).unwrap();
+        std::fs::write(tmp.join(console::LOG), b"x").unwrap();
+        let g = guest_with_console(state, "v-1", b"x", false);
+        keep(state, "v-1", &g, 3_900, 100_000).unwrap();
+        assert_eq!(record_of(&dir(state, "v-1")).unwrap().at_ms, 10_001);
+    }
+
+    #[test]
+    fn a_keep_that_cannot_be_finished_stays_with_its_console() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        // An older entry of v-7 that cannot be removed (read-only, with a file in it), so the
+        // finish of the dead keep's `.new` fails.
+        let g = guest_with_console(state, "v-7", b"older", false);
+        keep(state, "v-7", &g, 1, 10_000).unwrap();
+        let tmp = root(state).join(".v-7.new");
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join(RECORD), serde_json::to_vec(&Record { at_ms: 2, until_ms: 10_000 }).unwrap()).unwrap();
+        std::fs::write(tmp.join(console::LOG), b"its last words").unwrap();
+        let old = dir(state, "v-7");
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let can_still_write = std::fs::write(old.join("probe"), b"").is_ok(); // root ignores the mode
+        let r = trim(state, 100, 1 << 20).unwrap();
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if can_still_write {
+            return;
+        }
+        assert_eq!(r.failed, 1, "{r:?}");
+        assert_eq!(r.broken, 0, "the keep it could not finish was taken for broken: {r:?}");
+        assert_eq!(std::fs::read(tmp.join(console::LOG)).unwrap(), b"its last words", "the console went");
+        // The next pass, once it can, finishes it.
+        let r = trim(state, 100, 1 << 20).unwrap();
+        assert_eq!((r.finished, r.failed), (1, 0), "{r:?}");
+        assert_eq!(std::fs::read(old.join(console::LOG)).unwrap(), b"its last words");
+    }
+
+    #[test]
     fn the_pool_drops_the_oldest_first_and_what_is_past_its_time() {
         let t = tempfile::tempdir().unwrap();
         let state = t.path();
-        for (n, at) in [(1, 300), (2, 100), (3, 200)] {
+        for (n, at) in [(2, 100), (3, 200), (1, 300)] {
             let id = format!("v-{n}");
             let g = guest_with_console(state, &id, &[b'x'; 10], false);
             keep(state, &id, &g, at, 10_000).unwrap();

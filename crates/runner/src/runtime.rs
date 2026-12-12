@@ -1385,8 +1385,8 @@ impl Runtime {
     fn trim_kept_locked(&self) {
         match crate::kept::trim(&self.cfg.state_dir, now_ms(), self.cfg.limits.consoles_kept_max_bytes) {
             Ok(t) => {
-                if t.finished + t.expired + t.over_cap + t.broken > 0 {
-                    tracing::info!(finished = t.finished, expired = t.expired, over_cap = t.over_cap, broken = t.broken, bytes = t.bytes, "kept consoles trimmed");
+                if t.finished + t.expired + t.over_cap + t.broken + t.failed > 0 {
+                    tracing::info!(finished = t.finished, expired = t.expired, over_cap = t.over_cap, broken = t.broken, failed = t.failed, bytes = t.bytes, "kept consoles trimmed");
                 }
             }
             Err(e) => tracing::warn!(error = %e, "the kept consoles were not trimmed"),

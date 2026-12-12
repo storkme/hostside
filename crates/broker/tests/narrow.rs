@@ -1,5 +1,5 @@
 //! A grant's scope narrowed per sandbox (HS-64): on create, on a grants change and
-//! on resume, within the agent's configured scope.
+//! on resume, within the client's configured scope.
 
 mod common;
 use common::*;
@@ -13,13 +13,13 @@ fn sb(name: &str, rest: &str) -> String {
 fn config(base: String) -> String {
     let grants = |a: &str| {
         format!(
-            "[agents.{a}.grants.\"git.push\"]\n\
+            "[clients.{a}.grants.\"git.push\"]\n\
              scope = {{ repos = [\"org/*\", \"example-org/one\"], branch_prefix = \"bot/\" }}\n\
-             [agents.{a}.grants.\"github.fork\"]\n\
+             [clients.{a}.grants.\"github.fork\"]\n\
              scope = {{ owner = [\"friend\", \"other\"] }}\n\
-             [agents.{a}.grants.\"git.fetch\"]\n\
+             [clients.{a}.grants.\"git.fetch\"]\n\
              scope = {{ repos = [\"org/*\"] }}\n\
-             [agents.{a}.grant_sets]\n\
+             [clients.{a}.grant_sets]\n\
              push = [\"git.push\"]\n\
              fork = [\"github.fork\"]\n\
              both = [\"git.push\", \"github.fork\"]\n"
@@ -36,8 +36,8 @@ fn scope(h: &H, name: &str, cap: &str) -> Value {
     vm_grants(h, name)[cap]["scope"].clone()
 }
 
-async fn put(h: &H, agent: &str, name: &str, body: Value) -> (u16, String, Value) {
-    let r = h.call(agent, "PUT", &sb(name, "/grants"), Some(body)).await;
+async fn put(h: &H, client: &str, name: &str, body: Value) -> (u16, String, Value) {
+    let r = h.call(client, "PUT", &sb(name, "/grants"), Some(body)).await;
     let code = if r.status < 300 { String::new() } else { r.code() };
     (r.status, code, r.json())
 }
@@ -113,10 +113,10 @@ async fn a_narrow_outside_the_configured_scope_is_widen_and_a_malformed_one_is_b
         assert_eq!((status, code.as_str()), (403, "broker_widen"), "{narrow}: {msg}");
         let cap = narrow.as_object().unwrap().keys().next().unwrap().clone();
         assert!(msg.contains(&format!("narrow.\"{cap}\".{key}")), "{msg}");
-        assert!(msg.contains("is not within this agent's scope"), "{msg}");
+        assert!(msg.contains("is not within this client's scope"), "{msg}");
     }
     let (_, _, msg) = create(json!({"git.push": {"repos": ["other/x"]}})).await;
-    assert_eq!(msg, "narrow.\"git.push\".repos: \"other/x\" is not within this agent's scope for git.push");
+    assert_eq!(msg, "narrow.\"git.push\".repos: \"other/x\" is not within this client's scope for git.push");
 
     for narrow in [
         json!("org/x"),
@@ -144,53 +144,53 @@ async fn a_narrow_outside_the_configured_scope_is_widen_and_a_malformed_one_is_b
 #[tokio::test]
 async fn a_put_that_only_narrows_is_allowed_under_both_rules() {
     let h = start_with(config).await;
-    for agent in ["assistant", "chatbot-a"] {
-        let name = h.create(agent, json!({"grant_set": "push"})).await;
+    for client in ["assistant", "chatbot-a"] {
+        let name = h.create(client, json!({"grant_set": "push"})).await;
         let (status, _, body) = put(
             &h,
-            agent,
+            client,
             &name,
             json!({"grants": ["git.push"], "narrow": {"git.push": {"repos": ["org/a"]}}}),
         )
         .await;
-        assert_eq!(status, 200, "{agent}: {body}");
-        assert_eq!(scope(&h, &name, "git.push")["repos"], json!(["org/a"]), "{agent}");
+        assert_eq!(status, 200, "{client}: {body}");
+        assert_eq!(scope(&h, &name, "git.push")["repos"], json!(["org/a"]), "{client}");
         // Narrower still.
         let (status, ..) = put(
             &h,
-            agent,
+            client,
             &name,
             json!({"grants": ["git.push"], "narrow": {"git.push": {"repos": ["org/a"], "branch_prefix": "bot/job-1/"}}}),
         )
         .await;
-        assert_eq!(status, 200, "{agent}");
+        assert_eq!(status, 200, "{client}");
         assert_eq!(
             scope(&h, &name, "git.push"),
             json!({"repos": ["org/a"], "branch_prefix": "bot/job-1/"})
         );
         // The same grants again, no narrow: the stored scope stays.
-        let (status, ..) = put(&h, agent, &name, json!({"grants": ["git.push"]})).await;
-        assert_eq!(status, 200, "{agent}");
+        let (status, ..) = put(&h, client, &name, json!({"grants": ["git.push"]})).await;
+        assert_eq!(status, 200, "{client}");
         assert_eq!(scope(&h, &name, "git.push")["branch_prefix"], json!("bot/job-1/"));
         // Out of the configured scope, or not among the grants, or malformed.
         let (status, code, _) = put(
             &h,
-            agent,
+            client,
             &name,
             json!({"grants": ["git.push"], "narrow": {"git.push": {"repos": ["other/x"]}}}),
         )
         .await;
-        assert_eq!((status, code.as_str()), (403, "broker_widen"), "{agent}");
+        assert_eq!((status, code.as_str()), (403, "broker_widen"), "{client}");
         let (status, code, _) = put(
             &h,
-            agent,
+            client,
             &name,
             json!({"grants": ["git.push"], "narrow": {"github.fork": {"owner": ["friend"]}}}),
         )
         .await;
-        assert_eq!((status, code.as_str()), (400, "broker_bad_request"), "{agent}");
-        let (status, code, _) = put(&h, agent, &name, json!({"narrow": {"git.push": {"repos": ["org/a"]}}})).await;
-        assert_eq!((status, code.as_str()), (400, "broker_bad_request"), "{agent}");
+        assert_eq!((status, code.as_str()), (400, "broker_bad_request"), "{client}");
+        let (status, code, _) = put(&h, client, &name, json!({"narrow": {"git.push": {"repos": ["org/a"]}}})).await;
+        assert_eq!((status, code.as_str()), (400, "broker_bad_request"), "{client}");
         // Nothing of the refused ones took.
         assert_eq!(
             scope(&h, &name, "git.push"),
@@ -202,21 +202,21 @@ async fn a_put_that_only_narrows_is_allowed_under_both_rules() {
 #[tokio::test]
 async fn a_put_that_widens_a_scope_is_refused_by_tighten_only_and_allowed_by_own_profiles() {
     let h = start_with(config).await;
-    for (agent, allowed) in [("assistant", false), ("chatbot-a", true)] {
-        let name = h.create(agent, json!({"grants": ["git.push"], "narrow": {"git.push": {"repos": ["org/a"]}}})).await;
+    for (client, allowed) in [("assistant", false), ("chatbot-a", true)] {
+        let name = h.create(client, json!({"grants": ["git.push"], "narrow": {"git.push": {"repos": ["org/a"]}}})).await;
         // Same grants, a scope past the current one but within the configured.
         let (status, code, _) = put(
             &h,
-            agent,
+            client,
             &name,
             json!({"grants": ["git.push"], "narrow": {"git.push": {"repos": ["org/b"]}}}),
         )
         .await;
         if allowed {
-            assert_eq!(status, 200, "{agent}");
+            assert_eq!(status, 200, "{client}");
             assert_eq!(scope(&h, &name, "git.push")["repos"], json!(["org/b"]));
         } else {
-            assert_eq!((status, code.as_str()), (403, "broker_widen"), "{agent}");
+            assert_eq!((status, code.as_str()), (403, "broker_widen"), "{client}");
             assert_eq!(scope(&h, &name, "git.push")["repos"], json!(["org/a"]), "the grant is as it was");
         }
     }
@@ -225,12 +225,12 @@ async fn a_put_that_widens_a_scope_is_refused_by_tighten_only_and_allowed_by_own
 #[tokio::test]
 async fn the_fork_flow_runs_under_own_profiles_and_its_second_step_is_refused_by_tighten_only() {
     let h = start_with(config).await;
-    for (agent, allowed) in [("assistant", false), ("chatbot-a", true)] {
-        let name = h.create(agent, json!({"grants": []})).await;
+    for (client, allowed) in [("assistant", false), ("chatbot-a", true)] {
+        let name = h.create(client, json!({"grants": []})).await;
         // Step 1: the fork grant, narrowed to the friend's project (a widen from nothing).
         let (s1, c1, _) = put(
             &h,
-            agent,
+            client,
             &name,
             json!({"grant_set": "fork", "narrow": {"github.fork": {"owner": ["friend"]}}}),
         )
@@ -238,17 +238,17 @@ async fn the_fork_flow_runs_under_own_profiles_and_its_second_step_is_refused_by
         // Step 2: a set holding git.push, narrowed to the fork.
         let (s2, c2, _) = put(
             &h,
-            agent,
+            client,
             &name,
             json!({"grant_set": "push", "narrow": {"git.push": {"repos": ["org/the-fork"]}}}),
         )
         .await;
         if allowed {
-            assert_eq!((s1, s2), (200, 200), "{agent}");
+            assert_eq!((s1, s2), (200, 200), "{client}");
             assert_eq!(scope(&h, &name, "git.push")["repos"], json!(["org/the-fork"]));
         } else {
-            assert_eq!((s1, c1.as_str()), (403, "broker_widen"), "{agent}");
-            assert_eq!((s2, c2.as_str()), (403, "broker_widen"), "{agent}");
+            assert_eq!((s1, c1.as_str()), (403, "broker_widen"), "{client}");
+            assert_eq!((s2, c2.as_str()), (403, "broker_widen"), "{client}");
         }
     }
 }
@@ -423,35 +423,35 @@ async fn a_narrow_keeps_the_current_value_of_the_keys_it_omits() {
 #[tokio::test]
 async fn a_copy_of_a_narrowed_source_may_not_widen_under_tighten_only() {
     let h = start_with(config).await;
-    for (agent, allowed) in [("assistant", false), ("chatbot-a", true)] {
+    for (client, allowed) in [("assistant", false), ("chatbot-a", true)] {
         let src = h
-            .create(agent, json!({"persistent": true, "grants": ["git.push"], "narrow": {"git.push": {"repos": ["org/a"]}}}))
+            .create(client, json!({"persistent": true, "grants": ["git.push"], "narrow": {"git.push": {"repos": ["org/a"]}}}))
             .await;
-        h.stop(agent, &src).await;
+        h.stop(client, &src).await;
         let r = h
-            .call(agent, "POST", "/v1/sandboxes", Some(json!({"source": {"from": src}, "grants": ["git.push"]})))
+            .call(client, "POST", "/v1/sandboxes", Some(json!({"source": {"from": src}, "grants": ["git.push"]})))
             .await;
         if allowed {
-            assert_eq!(r.status, 201, "{agent}: {}", String::from_utf8_lossy(&r.body));
+            assert_eq!(r.status, 201, "{client}: {}", String::from_utf8_lossy(&r.body));
             let copy = r.json()["name"].as_str().unwrap().to_string();
             assert_eq!(scope(&h, &copy, "git.push")["repos"], json!(["org/*", "example-org/one"]));
-            h.stop(agent, &copy).await;
+            h.stop(client, &copy).await;
         } else {
-            assert_eq!((r.status, r.code().as_str()), (403, "broker_widen"), "{agent}");
+            assert_eq!((r.status, r.code().as_str()), (403, "broker_widen"), "{client}");
         }
         // The same scope as the source's is no widen under either rule.
         let r = h
             .call(
-                agent,
+                client,
                 "POST",
                 "/v1/sandboxes",
                 Some(json!({"source": {"from": src}, "grants": ["git.push"], "narrow": {"git.push": {"repos": ["org/a"]}}})),
             )
             .await;
-        assert_eq!(r.status, 201, "{agent}: {}", String::from_utf8_lossy(&r.body));
+        assert_eq!(r.status, 201, "{client}: {}", String::from_utf8_lossy(&r.body));
         let copy = r.json()["name"].as_str().unwrap().to_string();
         assert_eq!(scope(&h, &copy, "git.push")["repos"], json!(["org/a"]));
-        h.stop(agent, &copy).await;
+        h.stop(client, &copy).await;
     }
 }
 
@@ -535,9 +535,9 @@ async fn the_audit_shows_a_change_of_scopes_and_its_lifting() {
 
 fn flags_config(base: String) -> String {
     format!(
-        "{}\n[agents.assistant.grants.\"git.flags\"]\n\
+        "{}\n[clients.assistant.grants.\"git.flags\"]\n\
          scope = {{ repos = [\"org/*\"], allow_tags = false, allow_update_existing = true, allow_delete = false, protected_refs = [\"refs/heads/main\"] }}\n\
-         [agents.assistant.grants.\"git.del\"]\n\
+         [clients.assistant.grants.\"git.del\"]\n\
          scope = {{ repos = [\"org/*\"], allow_delete = true, allow_update_existing = true }}\n",
         config(base)
     )

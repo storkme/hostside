@@ -1,5 +1,5 @@
 //! What one client can hold of the broker by connecting and saying little has bounds: a socket
-//! serves so many connections at once (and another agent's socket does not wait on them), a
+//! serves so many connections at once (and another client's socket does not wait on them), a
 //! connection that sends no request is closed, and a request whose body does not come is
 //! answered and let go.
 //!
@@ -28,10 +28,10 @@ async fn a_sockets_connections_have_a_bound_that_is_its_own() {
     // One more connects (the kernel queues it) and is not served.
     let one_more = tokio::time::timeout(Duration::from_millis(600), h.call("assistant", "GET", "/v1/sandboxes", None)).await;
     assert!(one_more.is_err(), "a 257th connection was served: {}", one_more.unwrap().status);
-    // Another agent's socket has its own places.
+    // Another client's socket has its own places.
     let r = tokio::time::timeout(Duration::from_secs(2), h.call("chatbot-a", "GET", "/v1/sandboxes", None))
         .await
-        .expect("another agent's socket waited on the assistant's connections");
+        .expect("another client's socket waited on the assistant's connections");
     assert_eq!(r.status, 200);
     // A place comes back with a connection's end.
     drop(held);

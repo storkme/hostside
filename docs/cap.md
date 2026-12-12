@@ -55,7 +55,7 @@ document.
 |---|---|---|
 | the gateway, of a caller on `front.sock` | nothing but its uid | the kernel reports it (`SO_PEERCRED`); the runner gave each slot a uid of its own and registered it before the front started |
 | the gateway, of the runner | which slot is whose, and each slot's grants | `register.sock` admits the runner's uid alone |
-| a tool, of the gateway | the `Capability-*` headers | the tool's socket admits the gateway's uid alone, a guest's own headers with `capability` anywhere in the name (any case, any separator: `Capability-Agent`, `Capability.Agent`, `Capability2-Agent`, `X-Capability-Agent`) are stripped by its front, one named `Capability-…` or `Capability_…` that reaches the gateway is refused, and a tool is sent none with the word in its name |
+| a tool, of the gateway | the `Capability-*` headers | the tool's socket admits the gateway's uid alone, a guest's own headers with `capability` anywhere in the name (any case, any separator: `Capability-Client`, `Capability.Client`, `Capability2-Client`, `X-Capability-Client`) are stripped by its front, one named `Capability-…` or `Capability_…` that reaches the gateway is refused, and a tool is sent none with the word in its name |
 | an upstream, of the gateway | the credential | only the gateway holds it; a caller's own `Authorization` never goes on |
 | a guest, of anything | nothing it need act on | it asks, and is answered or refused |
 
@@ -349,7 +349,7 @@ capability of the menu.
     is required. Where the capability has `github_pull_head_prefix`, the
     grant may carry **`branch_prefix`**, the key a push's grant narrows
     by, and with a push's rule: it must begin with the menu's, so it
-    tightens and never widens. One scope then serves an agent's push and
+    tightens and never widens. One scope then serves a client's push and
     its routes: `{"repos": ["o/r"], "branch_prefix": "bot/agent-a/"}`. On
     a capability with no such prefix the key is one the gateway does not
     know. The body rules are the menu's alone: a grant can set, loosen or
@@ -377,11 +377,10 @@ capability of the menu.
 
 Where they come from:
 
-- **A guest's**: the broker's config (`[agents.<name>.grants]`,
+- **A guest's**: the broker's config (`[clients.<name>.grants]`,
   [SPEC.md](../SPEC.md)). The broker picks which of them a sandbox holds
-  and sends them to the runner, which registers them here. A client of the
-  broker can choose among its agent's grants by name and can never write
-  one.
+  and sends them to the runner, which registers them here. A client can
+  choose among its own grants by name and can never write one.
 - **A host caller's**: `[host_callers.<name>.grants]` here, checked when the
   config is.
 
@@ -394,9 +393,9 @@ runner's client is [runner.md](runner.md), *The capability front*.
 | line | answer | |
 |---|---|---|
 | `{"op":"sync","slots":[slot…]}` | `{"ok":true}` | the whole table, as a connection that has just arrived gives it. The connection becomes the one whose words count. A slot or a grant that does not pass is **left out** and counted (`hostside_gateway_sync_rejected_total`, and an error in the log), and the rest stands: one stale guest after the menu tightened does not take the others' grants with it |
-| `{"op":"set","slot":n,"uid":n,"generation":n,"principal":{"agent","sandbox","session"},"grants":{"<capability>":{…}}}` | `{"ok":true}` or `{"ok":false,"error":"…"}` | one slot registered or changed. Refused **whole** if any part does not pass, and then nothing changes. A refused grant's `error` is `grant <name>: <word>`: the name as the runner sent it, and why in one closed word (`unknown_capability`, not on the menu; `bad_grant`, `bad_scope`, `scope_too_large`, `bad_limits`, `over_ceiling`: *Grants* above). The runner answers a create with the two ([runner.md](runner.md), *The API*) and the broker hands them to the client (SPEC.md, *Capabilities*); the gateway's own log keeps the word alone |
+| `{"op":"set","slot":n,"uid":n,"generation":n,"principal":{"client","sandbox","session"},"grants":{"<capability>":{…}}}` | `{"ok":true}` or `{"ok":false,"error":"…"}` | one slot registered or changed. Refused **whole** if any part does not pass, and then nothing changes. A refused grant's `error` is `grant <name>: <word>`: the name as the runner sent it, and why in one closed word (`unknown_capability`, not on the menu; `bad_grant`, `bad_scope`, `scope_too_large`, `bad_limits`, `over_ceiling`: *Grants* above). The runner answers a create with the two ([runner.md](runner.md), *The API*) and the broker hands them to the client (SPEC.md, *Capabilities*); the gateway's own log keeps the word alone |
 | `{"op":"clear","slot":n}` | `{"ok":true,"caps":{…}}` | the slot's end; `caps` is its counters (*Counters*) |
-| `{"op":"counts","slot":n}` | `{"ok":true,"caps":{…}}` | the slot's counters so far, the same shape as `clear`'s; `{}` for a slot not held. It reads and changes nothing (HS-59: a running session's counts for its own agent, SPEC.md *The network counts*). A connection that is not the latest is refused, as for `clear`. Not logged |
+| `{"op":"counts","slot":n}` | `{"ok":true,"caps":{…}}` | the slot's counters so far, the same shape as `clear`'s; `{}` for a slot not held. It reads and changes nothing (HS-59: a running session's counts for its own client, SPEC.md *The network counts*). A connection that is not the latest is refused, as for `clear`. Not logged |
 
 - **A connection owns what it wrote.** Its end removes the slots it wrote,
   and ends their calls: a runner that died holds no grants. A connection
@@ -425,9 +424,9 @@ grants. A registered uid may hold 64 connections, and all of them together
 guests at their 64 cannot shut the others out. A connection carries one
 request.
 
-An agent on the host has a socket of its own (`0660`), its peer's uid
+A host caller has a socket of its own (`0660`), its peer's uid
 checked at the accept, and keeps its connection alive. It may hold 64
-connections, and all host agents together 256.
+connections, and all host callers together 256.
 
 Each request is judged in this order, and each step refuses before the
 next is looked at:
@@ -438,9 +437,9 @@ next is looked at:
    holds.)
 2. **No claim to be the gateway.** A header named `Capability-…`, in any
    case and with `_` for `-`, is refused: `500` from a guest's front
-   (which should have stripped it), `400` from a host agent. Any other header
-   with `capability` in its name (`Capability.Agent`, `Capability2-Agent`,
-   `X-Capability-Agent`) is not a claim the gateway refuses: the front strips
+   (which should have stripped it), `400` from a host caller. Any other header
+   with `capability` in its name (`Capability.Client`, `Capability2-Client`,
+   `X-Capability-Client`) is not a claim the gateway refuses: the front strips
    it, and for a tool the gateway does too (*Writing a tool*, step 2).
 3. **The path**, in one plain form: `/` and whole segments of the bytes a
    URI leaves unreserved or uses as sub-delimiters. So **no `%`** (nothing
@@ -491,7 +490,7 @@ menu's, or the narrower one the grant carries. A Git capability shows its `remot
 policy in force.
 
 ```json
-{"caller":"vm","agent":"agent-b","sandbox":"sw-agent-b-17","session":"s-91",
+{"caller":"vm","client":"agent-b","sandbox":"sw-agent-b-17","session":"s-91",
  "capabilities":{"notes.read":{"kind":"backend","description":"…","call":"/call/notes.read",
    "methods":["GET"],"paths":["/notes"],"query":["q"],
    "limits":{"per_day":2000,"per_minute":60,"concurrent":4,"body_max_bytes":1024,"response_max_bytes":1048576},
@@ -550,7 +549,7 @@ two lists together. (`budget` is the broker's too; nothing says it yet.)
 - **Bodies held whole share 64 MiB.** One that says its length takes that
   much; one that does not takes its limit while it is read and gives back
   what it did not need; and the room is free again once the request has
-  been sent. One caller (a sandbox, or an agent on the host) holds at most
+  been sent. One caller (a sandbox, or a host caller) holds at most
   a quarter of it at once: 16 MiB, one body of the largest size. With no
   room left, its own or the gateway's, the call is refused (`concurrency`).
 - **The gateway writes the framing a tool sees**: one `Content-Length`,
@@ -583,14 +582,14 @@ two lists together. (`budget` is the broker's too; nothing says it yet.)
 
 | | counted per | kept in | |
 |---|---|---|---|
-| `concurrent` | sandbox (by name) and capability; host agent and capability | memory | taken before a request body is read |
+| `concurrent` | sandbox (by name) and capability; host caller and capability | memory | taken before a request body is read |
 | `per_minute` | the same | memory | a sliding 60 s. A call these two limits refuse is not counted, nor one refused before them (a body whose `Content-Length` is over its limit); one that passes them and is refused later (a chunked body over its limit, a push that names a ref it may not write) is. Keyed by the sandbox's name, not its session: stopping and resuming does not start a new minute |
-| `per_day` | **agent** and capability | `daily_usage` in the database | the UTC day. Read and raised in one step by the store's one thread, last of all before the call is sent on; a store that cannot answer refuses |
+| `per_day` | **client** and capability | `daily_usage` in the database | the UTC day. Read and raised in one step by the store's one thread, last of all before the call is sent on; a store that cannot answer refuses |
 
 A restart of the gateway forgets the first two and keeps the third
 (`K-22`). **The day counts calls the gateway set out to send**: a request
 it refused spends nothing of it, so one sandbox's refused requests cannot
-use up what its agent's other sandboxes share. The count is taken just
+use up what its client's other sandboxes share. The count is taken just
 before the gateway reaches out, so a call whose tool or upstream then
 failed (or could not be reached, or whose token could not be minted) has
 spent a unit. A caller that hangs up while the count is being taken has
@@ -614,12 +613,12 @@ the kind's default; only a ceiling written whole as before 2026-12-06, with
 the four keys once required and no `per_minute`, has none, and the check
 refuses such a route), for without it one
 sandbox could spend a day's count in one burst against a quota that every
-agent of the installation shares. **With it, an agent still can, across
+client of the installation shares. **With it, a client still can, across
 sandboxes**: `per_minute` and `concurrent` are counted per sandbox, so
-each sandbox an agent makes has a minute and an in-flight count of its
-own, and only `per_day` is the agent's (*Known weaknesses*). An agent on
-the host is counted as `host:<name>`: it is another namespace than the
-broker's agents, and may share a name with one.
+each sandbox a client makes has a minute and an in-flight count of its
+own, and only `per_day` is the client's (*Known weaknesses*). A host
+caller is counted as `host:<name>`: it is another namespace than the
+broker's clients, and may share a name with one.
 
 ## Git
 
@@ -728,7 +727,7 @@ else will allow it. The sentence is built from the grant's own policy, never
 from a ref the caller sent; a prefix that is not plain is not written into it.
 The words (`scope`, `not_granted`) and the statuses are the same as before.
 `not_granted` names the capability when its name is plain, says that the
-sandbox (or, to a host agent, the caller) does not hold it now, that a
+sandbox (or, to a host caller, the caller) does not hold it now, that a
 sandbox's grants are set by whoever made it, that they are listed at
 `GET /_grants`, and that retrying will not help unless its grants change: the
 gateway does not know what the creator intends, so it offers no alternative.
@@ -782,7 +781,7 @@ Both rules stand on one prefix: `github_pull_head_prefix = "bot/"` says
 which head branches are the capability's own, as `branch_prefix` says
 which a `git_push` may write. A grant may narrow it, by the same key and
 the same rule as a push's (*Grants*): `bot/agent-a/` under `bot/`. So two
-agents on one menu are held apart by their grants, as their pushes are.
+clients on one menu are held apart by their grants, as their pushes are.
 The prefix a call is judged by is always **its own grant's**. A branch is
 under a prefix when it begins with it and goes on, on the bytes as they
 are, as a push's ref is read.
@@ -793,7 +792,7 @@ same one is the operator's to do: the gateway does not tie the two.
 ### The ownership rule
 
 A token is scoped by repository and by permission. GitHub has no scope
-for "the pull requests made from this agent's branches": a route
+for "the pull requests made from this client's branches": a route
 `PATCH /repos/{owner}/{repo}/pulls/{number}` with nothing more closes
 anyone's. A capability with `github_pull_placeholder` is never sent on
 for a pull request whose head is not a branch under the grant's prefix
@@ -881,11 +880,11 @@ a call that is waiting on it; and what GitHub answers to it goes no
 further than the gateway: not to the caller, the audit or a log.
 
 **"Its own" is "made from a branch under the prefix", not "opened by this
-agent".** A pull request does not say which App opened it, a bot's login
+client".** A pull request does not say which App opened it, a bot's login
 would have to be looked up and can change, and the branch is what a
-`git_push` already holds the agent to. So a pull request a person opens
-from the agent's branch is within reach, and whoever can create a branch
-under the prefix in the repository is trusted as the agent is (`A-19`).
+`git_push` already holds the client to. So a pull request a person opens
+from the client's branch is within reach, and whoever can create a branch
+under the prefix in the repository is trusted as the client is (`A-19`).
 
 Because the question is always `…/pulls/{number}`, a route under
 `…/issues/{number}/…` reaches a pull request and never a plain issue.
@@ -937,7 +936,7 @@ spends anything of the day. And a body under rules leaves as
 judged as JSON, so it is sent as JSON.
 
 **The mention rule is off unless a menu entry lists keys for it**, and
-the example menu does not: an agent's pull requests and comments may
+the example menu does not: a client's pull requests and comments may
 mention people, as a person's may. An operator asks for it where an agent
 writes what strangers ask it to, and a mention would be a stranger's way
 to notify whom they please. Where it is on, **it is "no `@` at all" on
@@ -974,9 +973,9 @@ commented out, for the operator who wants it.
 The lists take `per_page` and `page` and no other query. Each operation
 is its own capability with its own limits, so a sandbox can hold the
 reads without the writes. With the head key on `github.pr`, every pull
-request the agent opens is one of its own. The two sets are not the
+request the client opens is one of its own. The two sets are not the
 same: "its own" is by the head branch, so a pull request a person opens
-from a branch under the prefix is the agent's own too (`A-19`, above).
+from a branch under the prefix is the client's own too (`A-19`, above).
 **Deleting one's branches** needs nothing new: `allow_delete = true`
 on the `git_push`, and deleting the head branch of an open pull request
 closes it. **Merging is not here**, and cannot be: it needs
@@ -1052,7 +1051,7 @@ one the live proof runs.
    | header | |
    |---|---|
    | `Capability-Name` | the capability called |
-   | `Capability-Agent` | the agent |
+   | `Capability-Client` | the client |
    | `Capability-Caller` | `vm` or `host` |
    | `Capability-Sandbox`, `Capability-Session` | a guest's: the sandbox's name and its session |
    | `Capability-Scope` | the grant's scope, when it has one: compact JSON, ASCII, at most 4 KiB |
@@ -1065,7 +1064,7 @@ one the live proof runs.
    some servers reroute a request by (`X-Original-URL`, `X-Rewrite-URL`,
    `X-Host`, `Via`, …) and every header with `capability` in its name, in any
    position, any case and with any separator (`Capability-*` and also
-   `Capability.Agent`, `Capability2-Agent`, `X-Capability-Agent`); and the body, with a
+   `Capability.Client`, `Capability2-Client`, `X-Capability-Client`); and the body, with a
    `Content-Length`. A path reaches a tool as it was judged: a `;` in a
    segment is a byte like any other, so a tool must not read path
    parameters to mean something the prefix did not admit.
@@ -1084,7 +1083,7 @@ calling gives every holder of the capability the same reach.
 
 To add one: its own unit and user; an `[upstreams.*]` and one or more
 `[capabilities.*]` tables, in the config or as a fragment in `conf_dir`;
-a grant in the broker's config for each agent that should hold it. No
+a grant in the broker's config for each client that should hold it. No
 change to the broker, the runner or the gateway.
 
 ## A model API behind the gateway
@@ -1174,7 +1173,7 @@ placeholders of its template, of which these have none. A grant is the
 capability, all of it, and its `limits` may be under the ceiling:
 
 ```toml
-[agents.coder.grants."model.messages"]
+[clients.coder.grants."model.messages"]
 limits = { per_day = 500 }
 ```
 
@@ -1269,7 +1268,7 @@ through the real front and gateway:
   scripts/kvm_proof.sh`, Phase 7, 7 more checks; off by default, as it
   needs the operator's own copy of the CLI): Anthropic's CLI (Claude Code
   2.1.337, a 428 MB native executable) as the one file of a read-only
-  bundle of its own agent, run in a guest at `deny-all` as
+  bundle of its own client, run in a guest at `deny-all` as
   `ANTHROPIC_BASE_URL=http://127.0.0.1:8787/call/model.messages
   ANTHROPIC_API_KEY=guest-dummy-key CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
   claude -p "say hi" --output-format json`. Against a recorder in the guest
@@ -1314,14 +1313,14 @@ through the real front and gateway:
 **Counters.** A slot's `clear` answers `{"<capability>":{"granted":n,
 "refused":{"<word>":n}}}`, which the runner carries to the broker's
 private audit as the session's `usage.caps`; `counts` answers the same
-while the slot is held, for the sandbox's own agent (SPEC.md, *The network
+while the slot is held, for the sandbox's own client (SPEC.md, *The network
 counts*; ADR-0010). The keys are **menu names
 and `(others)` alone**: every call for a name the menu does not hold, and
 every call too malformed to name one, is counted under `(others)`. A
 guest's own strings never become keys.
 
 **The audit** (`db_path`, table `cap_audit`): a row a call, kept
-`retention_days`. Who (`vm` or `host`, agent, sandbox, session); the
+`retention_days`. Who (`vm` or `host`, client, sandbox, session); the
 capability (a menu name or `(others)`); the method; the path under the
 capability (for Git, `owner/repo`), for a call that got as far as its
 grant, and nothing for one that did not; `granted` or `refused:<word>`; how a granted call's answer
@@ -1374,11 +1373,11 @@ its day's unit, refused or not: there are no more of those in a day than
 an error in the log, `audit rows were not kept`, with a closed `reason`
 (`queue_full`, `write_failed`) and how many, at most one line every ten
 seconds; there is no metric for it yet. `hostside-gateway audit
---config PATH [--agent A] [--sandbox S] [--hours N] [--limit N]` prints
+--config PATH [--client A] [--sandbox S] [--hours N] [--limit N]` prints
 the rows, control characters escaped.
 
-**Metrics** (`metrics_listen`): `hostside_gateway_requests_total{agent,capability,
-outcome}`, `hostside_gateway_refusals_total{agent,word}`,
+**Metrics** (`metrics_listen`): `hostside_gateway_requests_total{client,capability,
+outcome}`, `hostside_gateway_refusals_total{client,word}`,
 `hostside_gateway_unknown_callers_total`, `hostside_gateway_sync_rejected_total`,
 `hostside_gateway_active_slots`, `hostside_gateway_inflight_requests`,
 `hostside_gateway_register_connected`, `hostside_gateway_github_token_mints_total{outcome}`,
@@ -1386,7 +1385,7 @@ outcome}`, `hostside_gateway_refusals_total{agent,word}`,
 token minted less than five seconds ago was answered `401`, `403` or
 `404`; counted when the wait is over and the request goes out, so a call
 that ended during its wait is not counted).
-Every label is the operator's own word: an agent (a host agent as
+Every label is the operator's own word: a client (a host caller as
 `host:<name>`), a menu name or `(others)`, a closed outcome. The listener
 serves 16 connections at once, each for 5 seconds at most; one over the
 count is closed unread.
@@ -1472,7 +1471,7 @@ was is in the audit, by the time.
     every refusal's word, and that the counters are ones the broker's
     audit keeps whole; the limits, and the day across a restart; a
     revoke, a clear and the runner's end each cutting a call in flight; a
-    tool that misbehaves; a host agent's socket; the audit's rows.
+    tool that misbehaves; a host caller's socket; the audit's rows.
   - End to end against a stand-in code host (`tests/credentials.rs`, with
     `git http-backend` behind it): only the menu's headers and the
     gateway's credential reach an API, and for Git only the gateway's own
@@ -1610,12 +1609,12 @@ runs the sandboxes it needs:
 - the broker, the runner and the gateway deployed, the gateway with a
   `github_app` upstream and `git.fetch`, `git.push` and the pull request
   route on its menu ([deploy/hostside-gateway.toml](../deploy/hostside-gateway.toml));
-- one test agent in the broker's config that holds the three, each with
+- one test client in the broker's config that holds the three, each with
   `scope = { repos = ["<owner>/<scratch repository>"] }`, and, to run the
   checks of *Pull requests of one's own*, the six routes of its menu
   (`github.pr.read`, `.reviews`, `.review-comments`, `.comments`, `.comment`
   and `.close`; their names are `--pr-cap` and the suffix). A route the
-  agent is not configured for, or the sandbox's `/_grants` does not list,
+  client is not configured for, or the sandbox's `/_grants` does not list,
   is `SKIPPED` ("not granted on this host"), not failed: a menu that lags
   the script is the operator's to bring up;
 - a scratch repository the App is installed on, with a commit in it and an
@@ -1623,14 +1622,14 @@ runs the sandboxes it needs:
   that owner which is not granted, and of a repository of an owner the
   gateway acts for no installation of. Neither of those two is reached;
 - root. It reads the gateway's audit and journal, and makes its calls on
-  the agent's socket as the agent's user (`--as-user`): for each
+  the client's socket as the client's user (`--as-user`): for each
   connection it takes that user's effective uid, gid and groups, connects,
   and takes root's back.
 
 ```sh
 sudo systemctl kill -s HUP hostside-gateway    # forget every minted token, so that the run sees a token's first use
 sudo scripts/cap_live_check.py \
-    --agent-sock /run/hostside/<agent>/api.sock --as-user <the agent's user> \
+    --client-sock /run/hostside/<client>/api.sock --as-user <the client's user> \
     --control-sock /run/hostside/control/api.sock \
     --repo example-org/Example-Repo \
     --other-repo example-org/another-repo \
@@ -1678,7 +1677,7 @@ What it checks, in the order it runs:
   list then shows it, by a bot. Then what is refused before anything is
   sent, `content` (`422`) with a `refused:content` row and no `granted`
   one: a comment with a key that is not listed, a close with
-  `{"state": "open"}`; and what is refused as not the agent's, `scope`
+  `{"state": "open"}`; and what is refused as not the client's, `scope`
   (`403`): a number no pull request has (987654321), and, with
   `--foreign-pull`, a read and a comment on that pull request. Last the
   close (`.close`, `{"state": "closed"}`): `200`, `state` closed, and a
@@ -1741,7 +1740,7 @@ and nothing about GitHub: there the pull request's answer names no user,
 the repository's name has no uppercase letter, and the stand-in takes the
 push with the workflow file as it takes any other. The script says
 `SKIPPED` to all three. The proof's menu holds the six routes and the
-dry run's agent holds them; the stand-in's own hand makes the foreign pull
+dry run's client holds them; the stand-in's own hand makes the foreign pull
 request (`--foreign-pull`). `HOSTSIDE_LIVE_CHECK_ARGS=--delete-branches` makes the
 dry run start the gateway again on a menu whose `git.push` allows deletes,
 which skips the script's own check that a delete is refused: without it
@@ -1753,7 +1752,7 @@ run was of the script before these additions.
 `HOSTSIDE_HOLD=1 HOSTSIDE_HOLD_DIR=<a directory of yours> scripts/kvm_proof.sh` sets the proof's stack up
 (a real broker, runner, front, gateway and Firecracker guests, with `scripts/mock_github.py` as
 the code host) and, in place of the smoke test, stays up for a process on the host to use. It
-defines one more agent, `dev`, whose API socket is `$HOSTSIDE_HOLD_DIR/dev/api.sock` and whose caller
+defines one more client, `dev`, whose API socket is `$HOSTSIDE_HOLD_DIR/dev/api.sock` and whose caller
 is the uid that ran the script (the broker's usual `SO_PEERCRED` check; Docker here maps no
 uids, so the host's uid is the container's). `dev` may keep 2 persistent sandboxes of 4, runs 2
 at a time, and holds the proof's menu on `test-org/test-repo` with branch prefix `bot/`:
@@ -1815,7 +1814,7 @@ When one is set the two rows above use it in place of their 2 and their 4: `mem_
 ceiling, or 1024, + 224), never under 3072, and `disks_max_bytes` = ((kept + running) x the disk ceiling, or 4096, + 10240
 MiB), if over 100 GiB. Memory is real: four running guests of 4096 MB are about 17 GB of the machine.
 
-`state_reserve_bytes` (512 MiB of the state filesystem's free space) is not changed. The proof's other agents share the
+`state_reserve_bytes` (512 MiB of the state filesystem's free space) is not changed. The proof's other clients share the
 runner's budget but run when `dev` does not. A guest's disk is a sparse file that grows in the container's filesystem as
 the guest writes: its real limit is the disk under it, not what `df` says in the container.
 The start check asserts `dev`'s two ceilings (or their absence) and the four runner lines (or their absence).
@@ -1824,7 +1823,7 @@ The start check asserts `dev`'s two ceilings (or their absence) and the four run
 
 Without more, `dev` has the one profile `deny-all` (a guest has no network device: every connection goes by name through
 its proxy, which holds the profile's list, and `deny-all` allows nothing, DNS included). `HOSTSIDE_HOLD_PROFILES`, a comma
-list of names from a **closed set**, adds profiles of those names to `[agents.dev]` and to nothing else, with the host
+list of names from a **closed set**, adds profiles of those names to `[clients.dev]` and to nothing else, with the host
 lists of `deploy/config.toml`'s example and SPEC.md's table of the profiles agreed so far:
 
 | name | allows |
@@ -1852,7 +1851,7 @@ profile may set its own `open_secs`) after the network last left `deny-all`, at 
 to two minutes later), whatever the sandbox is doing. A switch between open profiles, or to the same one again, does not
 restart that count, so a client cannot renew a window: it can cut (switch to `deny-all`, which closes the tunnels that are
 open) and open again. `HOSTSIDE_HOLD_PROFILE_OPEN_SECS` (whole seconds, 301 to 86400, only with a `deps-*` name; set but empty
-is refused) writes `open_secs` on the `deps-*` profiles alone, for an agent that runs longer than 900 s under one; the
+is refused) writes `open_secs` on the `deps-*` profiles alone, for a run that lasts longer than 900 s under one; the
 broker's config refuses an `open_secs` that is not more than the 300 s warning, hence 301. The sweep says so in
 `GET /v1/notices` (the sandbox object shows only the profile, back to `deny-all` after a cut): a warning
 `{"type":"warning","action":"cut_network","sandbox","profile","open_min","in_min"}` once the open time is within
@@ -1893,7 +1892,7 @@ in the file is refused, as an unknown name always was. The file is read once, on
 is handed the listed profiles as that check passed them (JSON in `HOSTSIDE_HOLD_FILE_PROFILES`), never the file. The start then
 checks that `dev` has each file profile with exactly the file's `allow` and `open_secs`, and nothing else in it.
 
-`HOSTSIDE_HOLD_SECRET_ENV_ALLOW=NAME,NAME` writes `secret_env_allow = ["NAME", ...]` on `[agents.dev]`: the names a
+`HOSTSIDE_HOLD_SECRET_ENV_ALLOW=NAME,NAME` writes `secret_env_allow = ["NAME", ...]` on `[clients.dev]`: the names a
 command's `env` may carry a secret under. The broker's rules hold on the host: 1 to 16 names, each
 `^[A-Za-z_][A-Za-z0-9_]{0,63}$`, case-sensitive, none twice; set but empty is refused. Unset, `dev` has no
 `secret_env_allow` and the start checks that it has none; set, the start checks that it is exactly the list, in its order.
@@ -1920,11 +1919,11 @@ deployment names its own.
 | | the host leg | the guest leg |
 |---|---|---|
 | who calls | the caller on the host, holding no token of the upstream's | a guest |
-| socket | `$HOSTSIDE_HOLD_DIR/dev/cap.sock`, the gateway's, for the host agent `dev` (the same uid as the broker's) | `$HOSTSIDE_CAP_SOCK` in the guest (and `hostside-gateway-relay`) |
+| socket | `$HOSTSIDE_HOLD_DIR/dev/cap.sock`, the gateway's, for the host caller `dev` (the same uid as the broker's) | `$HOSTSIDE_CAP_SOCK` in the guest (and `hostside-gateway-relay`) |
 | capability | `jira.mcp`: an `http_route`, `POST` and `DELETE`, one path (`/v2/mcp` by default) | `tools.mcp`: a `backend`, `GET`, `POST` and `DELETE`, paths under `/mcp` (the server answers a `GET`, with its 405 if it likes) |
 | URL | `http://localhost/call/jira.mcp/v2/mcp` over the socket | `http://localhost/call/tools.mcp/mcp` over `$HOSTSIDE_CAP_SOCK`, or `http://127.0.0.1:<port>/call/tools.mcp/mcp` through `hostside-gateway-relay --port <port>` |
 | goes to | an `http` upstream whose `auth` is `bearer_file`: the gateway adds `Authorization: Bearer …`. By default the stand-in, on loopback in the container, with a token made at run time | a `unix` upstream, `$HOSTSIDE_HOLD_DIR/dev/tool.sock`: a server **the caller runs on the host**, as the invoking user |
-| grant | `[host_callers.dev.grants."jira.mcp"]` in the gateway's menu: `GET /_grants` shows it (with `HOSTSIDE_HOLD_HOST_PR=1` the host agent also holds `github.pr`, below) | the broker's agent `dev` holds `tools.mcp`, in the grant set **`tools`** (`{"grant_set": "tools"}` in a create). `read` and `work` are as they were, because this check and these docs name their exact lists; a guest that needs both writes the names out, `{"grants": ["git.fetch", …, "tools.mcp"]}`, since a create takes a set or a list and not both |
+| grant | `[host_callers.dev.grants."jira.mcp"]` in the gateway's menu: `GET /_grants` shows it (with `HOSTSIDE_HOLD_HOST_PR=1` the host caller also holds `github.pr`, below) | the broker's client `dev` holds `tools.mcp`, in the grant set **`tools`** (`{"grant_set": "tools"}` in a create). `read` and `work` are as they were, because this check and these docs name their exact lists; a guest that needs both writes the names out, `{"grants": ["git.fetch", …, "tools.mcp"]}`, since a create takes a set or a list and not both |
 
 *The host leg.* The stand-in answers as a hosted MCP service was seen to: every request gets `200 text/event-stream` with one `event: message` (JSON-RPC and tool errors too), a notification `202`, `Accept` must name both `application/json` and `text/event-stream` (else `406`), `initialize` issues `Mcp-Session-Id` and a later request needs one but it is not judged, `DELETE` is `200` empty, no or a wrong bearer is `401` with `WWW-Authenticate` (the gateway passes both on as the upstream's own, with no `Capability-Refusal`), and `tools/list` is over 40 KB. A `GET`, which that service answers with an event stream held open, is not on the route: the gateway refuses it, `405 bad_request`. The headers that go on are `content-type`, `accept`, `mcp-session-id` and
 `mcp-protocol-version`, and **no other** (*The menu*): a caller's `Authorization` is not refused, it
@@ -1934,7 +1933,7 @@ to open a stream of the server's own, is not on the route: it would be cut at 30
 The stand-in has a `mock_log` tool (`tools/call`, not listed by `tools/list`) so that a caller who
 reaches it only through the gateway can read its log of what it was sent.
 
-*The host agent's pull request, and its switch.* By default the host agent `dev` holds `jira.mcp` and nothing
+*The host caller's pull request, and its switch.* By default the host caller `dev` holds `jira.mcp` and nothing
 else. **`HOSTSIDE_HOLD_HOST_PR=1`** (the one value it takes; anything else is refused at the start) also gives it
 `github.pr`, in the gateway's own config (`[host_callers.dev.grants."github.pr"]`, *Where they come from*), so that the
 caller on the host can open a pull request itself, holding no token of the code host's:
@@ -1958,7 +1957,7 @@ block prints, as `gateway uid`). Three things follow, and the stack makes them s
   of the host need have); and the container's root, which has `DAC_OVERRIDE`. Nobody else. The
   sockets are not open to those either before the stack gives `api.sock` and `cap.sock` to the
   invoking user: each listener admits one uid alone by `SO_PEERCRED` on every accept (the
-  broker's `accept` and the gateway's host-agent loop), and a connect that the file's mode allows
+  broker's `accept` and the gateway's host-caller loop), and a connect that the file's mode allows
   is closed unread for any other uid.
 - `tool.sock` must be **mode 0666**, for the gateway to connect: the invoking user cannot hand a
   socket to group 930000 (a user may only `chgrp` to a group of their own). That a socket open to
@@ -1968,14 +1967,14 @@ block prints, as `gateway uid`). Three things follow, and the stack makes them s
   gateway's uid by its file's owner or group as well as by `SO_PEERCRED`.
 - The listener must therefore **check the peer's uid** on every connection (`SO_PEERCRED`) against
   930000 and close any other: that check, and nothing in the file's mode, is what makes the
-  `Capability-Agent`, `Capability-Caller` (`vm`), `Capability-Sandbox`, `Capability-Session` and
+  `Capability-Client`, `Capability-Caller` (`vm`), `Capability-Sandbox`, `Capability-Session` and
   `Capability-Name` it is sent worth believing (*Writing a tool*). `scripts/mock_mcp.py --unix PATH
   --allow-uid 930000` does.
 
 The stack starts when nothing listens on `tool.sock`: the upstream is only connected to by a call, which
 is then `upstream_error` (502). A gateway that is started again would bind `cap.sock` anew, owned by the
 gateway, and nothing in the stack gives it back to the caller (not exercised: the stack never
-restarts it); stop the stack and start it again instead. `uid = 0` is refused for a host agent, so the stack is not started as root.
+restarts it); stop the stack and start it again instead. `uid = 0` is refused for a host caller, so the stack is not started as root.
 
 *Three variables* point the host leg at another service **without editing the script**; with none
 of them set the stand-in is used, and a path or a token file without a base is an error, not
@@ -2046,14 +2045,14 @@ does not name them. The key refuses a push through this gateway and is not a bra
 code host: whoever else may write the repository still may. Unset, the menu has no such key and
 the generated configs are what they were.
 
-The menu's one `gh` upstream is rewritten in place (the proof's other agents share it, and are not
+The menu's one `gh` upstream is rewritten in place (the proof's other clients share it, and are not
 run in a held stack, so a second upstream would have bought nothing): that app, installation and
 key, GitHub's own `api_base` and `git_base` (the defaults) and **no `allow_private` and no
 `ca_file`**, so the address rule, TLS and the public roots apply as to any real upstream. The
 permissions lists are the proof's, which are the example menu's (`github.pr` holds
 `pull_requests = "write"` and `contents = "read"`: a private repository answers 422 to a token
 without the second). `git.fetch`, `git.push` and `github.pr*` are granted on that repository (or on each of the list, in that order, the
-same prefix for all) and prefix. A limit of the list: a grant has one scope per capability and agent, and a guest's git
+same prefix for all) and prefix. A limit of the list: a grant has one scope per capability and client, and a guest's git
 helper addresses `git.fetch` and `git.push` by those names alone, so every repository of the list is pushable under
 the prefix by any sandbox holding `git.push` (no prefix of its own for one of them, and no second push capability). The descriptions of `git.fetch` and `github.pr` end `Code host: the stack's stand-in.` or
 `Repositories: a/b, c/d. Code host: GitHub (HOSTSIDE_HOLD_GH_*).`, and the HOSTSIDE_HOLD block says which (the `git.push` description names the prefix in force, not the code host). **A push by the consumer is
@@ -2067,7 +2066,7 @@ in the container, unused.
 
 *The CLI as an MCP client in a guest.* With `HOSTSIDE_CLAUDE_BIN=<the CLI's file>` (resolve a symlink
 first; the file is mounted read-only and made the one file of a bundle, as the proof's phase 7
-does), agent `dev` also has that bundle (`/opt/bundle/claude` in its guests), the grants
+does), client `dev` also has that bundle (`/opt/bundle/claude` in its guests), the grants
 `model.messages` and `model.count_tokens`, and one more grant set, **`agent`** = `work` +
 `tools.mcp` + the two model grants, so that one name gives a guest the CLI's way to the model, the
 host's server and git. A further set, **`think`** = `read` + `tools.mcp` + the two model grants, has
@@ -2135,7 +2134,7 @@ limits, descriptions), the nine prefixes, the descriptions, no `repos`, `tag_pre
 pin itself in the runner's config, the
 `dev`'s profiles (exactly the names of `HOSTSIDE_HOLD_PROFILES`, each with exactly its hosts, those of a file profile as the file says, and no other), `dev`'s `secret_env_allow` (exactly `HOSTSIDE_HOLD_SECRET_ENV_ALLOW`, or absent), the
 sets `read` (which must be there) and `think` free of `git.push` and the writing `github.pr` grants and `think` there if and only
-if `agent` is, and the gateway's one host agent holding `jira.mcp` alone (with `HOSTSIDE_HOLD_HOST_PR=1`: `jira.mcp` and
+if `agent` is, and the gateway's one host caller holding `jira.mcp` alone (with `HOSTSIDE_HOLD_HOST_PR=1`: `jira.mcp` and
 `github.pr` and no other, the second a scope alone, with exactly the repository list and the prefix, and equal to the
 broker's `dev`'s own `github.pr` grant). For `jira.mcp` it checks the words
 of its description (the stand-in's or the service's) and, with `HOSTSIDE_HOLD_MCP_BASE`, that the `mcp` upstream has
@@ -2152,11 +2151,11 @@ such a stack is refused the stand-in's host leg) (it starts
 that leg if something already listens there). Every sandbox it makes has a per-run nonce at the end of its task name (`mcp-check-<8 hex>`);
 after a SIGTERM or SIGINT it cleans up as an exit does, and deletes by that nonce any sandbox whose create was still
 in flight, and no one else's. Where `GET /_grants` over `cap.sock` lists `github.pr` (`HOSTSIDE_HOLD_HOST_PR=1`), and only there,
-it also proves the host agent's pull request, with the host leg: the host agent holds the two capabilities and no other, a
+it also proves the host caller's pull request, with the host leg: the host caller holds the two capabilities and no other, a
 `POST /call/github.pr/repos/test-org/test-repo/pulls` from the host socket with a head under the prefix is answered 201,
 and one with a head outside it is refused (403, `scope`). That step runs on the stand-in code host alone: it is skipped
 with a line where the gateway says GitHub itself and with `--no-code-host`, and is a failed step, with no call made,
-where the gateway does not say. The pull request stays open on the stand-in (the host agent holds nothing that closes one). `scripts/dev_stack_check.py` asserts the grant sets (which now have `tools`, and `agent` and `think` with
+where the gateway does not say. The pull request stays open on the stand-in (the host caller holds nothing that closes one). `scripts/dev_stack_check.py` asserts the grant sets (which now have `tools`, and `agent` and `think` with
 `HOSTSIDE_CLAUDE_BIN`) and refuses (exit 2) a stack whose code host is GitHub itself or is not said.
 
 ## Known weaknesses
@@ -2170,18 +2169,18 @@ where the gateway does not say. The pull request stays open on the stand-in (the
 - **A tool is trusted with its own meaning.** The gateway cannot tell a
   tool that checks the principal from one that does not.
 - **The minute and the in-flight counts reset with the gateway.**
-- **The day is the agent's**, shared by its sandboxes: one of them can
+- **The day is the client's**, shared by its sandboxes: one of them can
   spend it for the others.
 - **One slow tool** holds its callers' `concurrent` places until its
   upstream's timeout; it holds no other capability's.
-- **`per_minute` and `concurrent` are a sandbox's, not an agent's.** Both
-  are counted by sandbox name (*Limits*), and only `per_day` by agent. An
-  agent that may create sandboxes has a fresh minute and a fresh in-flight
+- **`per_minute` and `concurrent` are a sandbox's, not a client's.** Both
+  are counted by sandbox name (*Limits*), and only `per_day` by client. A
+  client that may create sandboxes has a fresh minute and a fresh in-flight
   count in each, so it can spend a capability's whole day in one burst:
   with `per_day = 50, per_minute = 5`, ten sandboxes make fifty counted
   calls (up to four hundred requests to GitHub under the ownership rule)
   inside a minute. `per_minute` bounds what one sandbox, and so one
-  guest, can do; it does not bound the agent that holds the key to the
+  guest, can do; it does not bound the client that holds the key to the
   broker. **Nothing here holds that**: size `per_day` as the burst.
 
 Of the kinds that carry a credential:
@@ -2306,8 +2305,8 @@ Of the ownership rule and the body rules (proposal 0006):
   - *Closing keywords.* `Fixes #12`, or the same with another
     repository's issue, in a pull request's description closes that
     issue when a person merges the pull request to the default branch.
-    The agent cannot merge, and the person who does is shown the link;
-    it still reaches past the agent's own pull requests.
+    The client cannot merge, and the person who does is shown the link;
+    it still reaches past the client's own pull requests.
   - *References.* `#123`, or a link to an issue anywhere on GitHub, puts
     a line on that issue's timeline.
   - *Review requests.* Opening a pull request asks the owners of the
@@ -2328,7 +2327,7 @@ Of the ownership rule and the body rules (proposal 0006):
   the call's own time limit, and it is a unit of the day whether it
   admits or not.
 - **"Its own" is by the branch, not by who opened it** (`K-31`, `A-19`).
-  Two agents whose grants carry the same prefix reach each other's pull
+  Two clients whose grants carry the same prefix reach each other's pull
   requests, and can open pull requests from each other's branches.
   Narrow each grant's `branch_prefix`, as their pushes' are.
 - **A read returns more than the review, to wherever the consumer's model

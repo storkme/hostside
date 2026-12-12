@@ -42,9 +42,9 @@ const BROKER: &str = r#"
 db_path = ":memory:"
 [runners.main]
 socket = "/run/hostside-runner/api.sock"
-[agents.assistant]
+[clients.assistant]
 listen = { path = "/run/hostside/assistant/api.sock", uid = 1001 }
-[agents.assistant.grants."notes.read"]
+[clients.assistant.grants."notes.read"]
 "#;
 
 const GATEWAY: &str = r#"
@@ -162,7 +162,7 @@ fn a_file_that_is_not_there_or_not_toml_ends_the_run_with_2() {
     write(
         dir.path(),
         "broken.toml",
-        "db_path = \":memory:\"\n[agents.a\n",
+        "db_path = \":memory:\"\n[clients.a\n",
     );
     let (code, out, err) = run(dir.path(), &["--broker", "broken.toml"]);
     assert_eq!(code, Some(2));
@@ -194,7 +194,7 @@ fn a_file_that_is_not_there_or_not_toml_ends_the_run_with_2() {
 #[test]
 fn a_config_that_fails_its_own_check_is_not_compared() {
     let dir = tempfile::tempdir().unwrap();
-    let broker = write(dir.path(), "config.toml", "db_path = \":memory:\"\n[runners.r]\nsocket = \"runner.sock\"\n[agents.a]\nlisten = { path = \"/x/a.sock\", uid = 1 }\n");
+    let broker = write(dir.path(), "config.toml", "db_path = \":memory:\"\n[runners.r]\nsocket = \"runner.sock\"\n[clients.a]\nlisten = { path = \"/x/a.sock\", uid = 1 }\n");
     let gateway = write(dir.path(), "gateway.toml", GATEWAY);
     let (code, out, err) = run(
         dir.path(),
@@ -242,7 +242,7 @@ fn the_grants_are_judged_against_the_menu_without_a_runner() {
     assert_eq!(
         out,
         format!(
-            "ok: config.toml: the broker's own rules hold (1 agent(s), 1 runner(s))\n\
+            "ok: config.toml: the broker's own rules hold (1 client(s), 1 runner(s))\n\
              {RUNNER_SKIPPED}\
              ok: gateway.toml: the gateway's own rules hold (1 capabilities, 1 upstreams)\n\
              hostside-check: no errors, no warnings; 1 note said what was not checked\n"
@@ -251,8 +251,8 @@ fn the_grants_are_judged_against_the_menu_without_a_runner() {
     assert_eq!(code, Some(0), "{out}");
     // A grant over the ceiling, and one off the menu: the daemons' line, with the key between.
     let off = BROKER.replace(
-        "[agents.assistant.grants.\"notes.read\"]",
-        "[agents.assistant.grants.\"notes.read\"]\nlimits = { per_day = 101 }\n[agents.assistant.grants.\"notes.wrie\"]",
+        "[clients.assistant.grants.\"notes.read\"]",
+        "[clients.assistant.grants.\"notes.read\"]\nlimits = { per_day = 101 }\n[clients.assistant.grants.\"notes.wrie\"]",
     );
     let broker = write(dir.path(), "config.toml", &off);
     let (code, out, err) = run(
@@ -270,11 +270,11 @@ fn the_grants_are_judged_against_the_menu_without_a_runner() {
     assert_eq!(
         out,
         format!(
-            "ok: config.toml: the broker's own rules hold (1 agent(s), 1 runner(s))\n\
+            "ok: config.toml: the broker's own rules hold (1 client(s), 1 runner(s))\n\
              {RUNNER_SKIPPED}\
              ok: gateway.toml: the gateway's own rules hold (1 capabilities, 1 upstreams)\n\
-             error: config.toml: agents.assistant.grants.\"notes.read\".limits.per_day: over_ceiling: per_day = 101, and the capability's ceiling is 100\n\
-             error: config.toml: agents.assistant.grants.\"notes.wrie\": not on the gateway's menu (has: notes.read)\n\
+             error: config.toml: clients.assistant.grants.\"notes.read\".limits.per_day: over_ceiling: per_day = 101, and the capability's ceiling is 100\n\
+             error: config.toml: clients.assistant.grants.\"notes.wrie\": not on the gateway's menu (has: notes.read)\n\
              hostside-check: 2 errors, no warnings; 1 note said what was not checked\n"
         )
     );
@@ -306,12 +306,12 @@ fn the_runners_own_check_runs_as_its_program_does() {
     assert!(out.contains(GATEWAY_SKIPPED), "{out}");
     if hostside_runner::linux::is_root() {
         // The files are root's, as the runner's check wants them: the runner passes, and the
-        // comparison runs. The runner has no cap_service_uid, and the agent has a grant.
+        // comparison runs. The runner has no cap_service_uid, and the client has a grant.
         assert!(
             out.contains("ok: runner.toml: the runner's own rules hold\n"),
             "{out}"
         );
-        assert!(out.contains("error: config.toml: agents.assistant.grants: every create of assistant with grants fails"), "{out}");
+        assert!(out.contains("error: config.toml: clients.assistant.grants: every create of assistant with grants fails"), "{out}");
         assert!(
             out.ends_with(
                 "hostside-check: 1 error, no warnings; 1 note said what was not checked\n"

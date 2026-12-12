@@ -412,7 +412,7 @@ pub fn end_the_guest_with_its_cap_front(
 
 // ------------------------------------------------------------------ slot registration
 
-/// Maximum length in bytes for each `Principal` field (`agent`, `sandbox`, `session`).
+/// Maximum length in bytes for each `Principal` field (`client`, `sandbox`, `session`).
 pub const PRINCIPAL_FIELD_MAX: usize = 128;
 
 /// Returns `true` if `s` is non-empty, at most [`PRINCIPAL_FIELD_MAX`] bytes, and printable
@@ -425,7 +425,9 @@ pub fn valid_principal_field(s: &str) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Principal {
-    pub agent: String,
+    // compat(HS-86): `agent` is the old key, from a peer daemon not yet redeployed.
+    #[serde(alias = "agent")]
+    pub client: String,
     pub sandbox: String,
     pub session: String,
 }
@@ -433,7 +435,7 @@ pub struct Principal {
 impl Principal {
     /// Validates all fields of the principal (`F-22`).
     pub fn is_valid(&self) -> bool {
-        valid_principal_field(&self.agent)
+        valid_principal_field(&self.client)
             && valid_principal_field(&self.sandbox)
             && valid_principal_field(&self.session)
     }
@@ -549,7 +551,7 @@ impl CapRegistry {
     }
 
     /// The per-capability counters of `slot` so far, as `clear` would return them, the slot
-    /// left registered (HS-59: a running session's counts, for its own agent). `None` when the
+    /// left registered (HS-59: a running session's counts, for its own client). `None` when the
     /// service did not give them: unreachable, or one from before the `counts` op. A slot this
     /// runner has not registered has none.
     pub async fn counts(&self, slot: u16) -> Option<BTreeMap<String, CapCounts>> {
@@ -959,6 +961,17 @@ async fn handle_counts(
 
 #[cfg(test)]
 mod tests {
+    /// compat(HS-86): a broker not yet redeployed names the principal's first field `agent`.
+    #[test]
+    fn a_principal_under_the_old_agent_key_is_read_and_both_keys_are_refused() {
+        let old: Principal = serde_json::from_str(r#"{"agent":"agent-a","sandbox":"sw-agent-a-1","session":"s-1"}"#).unwrap();
+        let new: Principal = serde_json::from_str(r#"{"client":"agent-a","sandbox":"sw-agent-a-1","session":"s-1"}"#).unwrap();
+        assert_eq!(old, new);
+        assert_eq!(serde_json::to_value(&new).unwrap()["client"], "agent-a");
+        assert!(serde_json::to_value(&new).unwrap().get("agent").is_none());
+        assert!(serde_json::from_str::<Principal>(r#"{"agent":"a","client":"a","sandbox":"s","session":"1"}"#).is_err());
+    }
+
     use super::*;
     use tokio::net::UnixListener;
 
@@ -1056,7 +1069,7 @@ mod tests {
         let reg = CapRegistry::new(reg_sock.clone(), Some(unsafe { libc::geteuid() }));
 
         let principal = Principal {
-            agent: "agent-a".into(),
+            client: "agent-a".into(),
             sandbox: "sw-agent-a-1".into(),
             session: "s-1".into(),
         };
@@ -1126,7 +1139,7 @@ mod tests {
     #[tokio::test]
     async fn a_grant_refusal_after_a_reconnect_is_not_a_clean_refusal() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let principal = Principal { agent: "agent-a".into(), sandbox: "sw-agent-a-1".into(), session: "s-1".into() };
+        let principal = Principal { client: "agent-a".into(), sandbox: "sw-agent-a-1".into(), session: "s-1".into() };
         for drop_first in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let sock = dir.path().join("register.sock");
@@ -1295,7 +1308,7 @@ mod tests {
 
         let reg = CapRegistry::new(sock.clone(), Some(unsafe { libc::geteuid() }));
         let principal = Principal {
-            agent: "agent-a".into(),
+            client: "agent-a".into(),
             sandbox: "sw-a-1".into(),
             session: "s-1".into(),
         };
@@ -1403,7 +1416,7 @@ mod tests {
 
         let reg = CapRegistry::new(sock.clone(), Some(unsafe { libc::geteuid() }));
         let principal = Principal {
-            agent: "agent-a".into(),
+            client: "agent-a".into(),
             sandbox: "sw-a-1".into(),
             session: "s-1".into(),
         };
@@ -1437,7 +1450,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("register.sock");
         let principal = Principal {
-            agent: "agent-a".into(),
+            client: "agent-a".into(),
             sandbox: "sw-agent-a-1".into(),
             session: "s-1".into(),
         };

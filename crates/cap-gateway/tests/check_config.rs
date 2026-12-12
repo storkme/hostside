@@ -82,7 +82,7 @@ const CEILINGS: [&str; 3] = [
     "capabilities.\"notes.write\": ceiling in force: per_day = 50, per_minute = 10, concurrent = 2, body_max_bytes = 65536, response_max_bytes = 1048576; from the backend default: per_minute, concurrent, body_max_bytes, response_max_bytes",
 ];
 const PULL_WARNING: &str = "hostside-gateway: WARNING: capabilities.hub.pr creates pull requests (POST .../pulls) without github_pull_head_key: a caller may open one from any branch of the repository";
-const OK: &str = "ok: 3 capabilities, 1 upstreams, 1 host agents";
+const OK: &str = "ok: 3 capabilities, 1 upstreams, 1 host callers";
 
 #[test]
 fn check_config_prints_each_ceiling_in_force_and_its_defaulted_keys() {
@@ -178,7 +178,7 @@ listen = {{ path = "{d}/agents/a.sock", uid = {} }}
             "capabilities.\"git.push\": ceiling in force: per_day = 100, per_minute = 10, concurrent = 2, pack_max_bytes = 1024, response_max_bytes = 1048576; from the git_push default: per_day, per_minute, concurrent, response_max_bytes",
             "capabilities.\"hub.pr\": ceiling in force: per_day = 7, per_minute = 3, concurrent = 1, body_max_bytes = 5, response_max_bytes = 6; from the http_route default: none",
             "capabilities.\"tool.call\": ceiling in force: per_day = 200, per_minute = 10, concurrent = 2, body_max_bytes = 65536, response_max_bytes = 1048576; from the backend default: per_day, per_minute, concurrent, body_max_bytes, response_max_bytes",
-            "ok: 5 capabilities, 3 upstreams, 1 host agents",
+            "ok: 5 capabilities, 3 upstreams, 1 host callers",
         ]
     );
 }
@@ -215,7 +215,7 @@ fn check_config_says_none_for_a_ceiling_written_whole_as_before() {
             CEILINGS[0],
             CEILINGS[1],
             CEILINGS[2],
-            "ok: 4 capabilities, 1 upstreams, 1 host agents",
+            "ok: 4 capabilities, 1 upstreams, 1 host callers",
         ]
     );
     // The same ceiling with one of the four left out: per_minute is the kind's, and the

@@ -1,7 +1,7 @@
 # hostside, the command-line client
 
 `hostside` is a client for the broker's `/v1` API ([SPEC.md](../SPEC.md)) on
-your agent's own Unix socket: sandboxes, commands in them, files in and out,
+your client's own Unix socket: sandboxes, commands in them, files in and out,
 a forward to a service inside one, and an interactive shell. It uses the API
 as it is, so it can do nothing a client of the socket could not do with
 `curl`. `hostside schema` describes the whole command line to a program as
@@ -18,12 +18,12 @@ cargo build --release --locked
 install -m 0755 target/release/hostside ~/.local/bin/    # or anywhere on your PATH
 ```
 
-Every client user on the host runs `hostside` to connect to the agent's socket.
+Every client user on the host runs `hostside` to connect to the client's socket.
 
 ## The socket
 
-The socket is the identity: whoever may connect to an agent's socket is that
-agent, and there is no token ([README.md](../README.md), *Identity is the
+The socket is the identity: whoever may connect to a client's socket is that
+client, and there is no token ([README.md](../README.md), *Identity is the
 listener*). `hostside` takes the first of:
 
 1. `--sock PATH`;
@@ -49,7 +49,7 @@ A refusal is one line on stderr, the broker's code and message, with its
 extra fields and the HTTP status:
 
 ```
-hostside: broker_quota: the agent's running cap is reached (cap: running, scope: agent) [HTTP 403]
+hostside: broker_quota: the client's running cap is reached (cap: running, scope: client) [HTTP 403]
 hostside: broker_grant_refused: the grant "git.push" was refused: unknown_capability (not on this host's menu) (grant: git.push, word: unknown_capability) [HTTP 409]
 ```
 
@@ -124,7 +124,7 @@ and one line, for scripts.
 
 ## Commands
 
-**`status`**: your agent's profiles, grants and grant sets, caps and usage.
+**`status`**: your client's profiles, grants and grant sets, caps and usage.
 
 ```sh
 hostside status
@@ -153,7 +153,7 @@ SIZE`, `--disk SIZE`, `--timeout DURATION` (the session's), `--grant NAME`
 (repeated), `--git URL [--rev REV] [--depth N]` (a public clone into
 `/work/sandbox`), `--from BOX` (a copy of a stopped kept sandbox). hostside
 sends only what you give: what you leave out (sizes, the session's time, the
-profile, the grants) comes from the broker's config for your agent, and what
+profile, the grants) comes from the broker's config for your client, and what
 you give the broker may clamp (SPEC.md, *Limits*).
 
 ```sh
@@ -259,8 +259,8 @@ github.pr   2        too_large 1
   to copy into, under the local name; otherwise `PATH` is the copy's own name.
   A relative `PATH` is under `/work/sandbox`. Modes are kept (at most `0777`);
   the owner is the sandbox user. Refused while the sandbox's profile is
-  allow-all, and up to the agent's upload cap (`hostside status`). An upload
-  marks the sandbox tainted where the agent's `uploads_taint` is on (SPEC.md,
+  allow-all, and up to the client's upload cap (`hostside status`). An upload
+  marks the sandbox tainted where the client's `uploads_taint` is on (SPEC.md,
   *State*).
 - Out: one regular file (the API reads files, not directories, and never
   follows a symlink). `LOCAL` may be a directory to copy into. The file is
@@ -275,10 +275,10 @@ hostside cp sw-dev-1:out.json - | jq .
 ```
 
 **`profile BOX PROFILE`**, **`grants BOX ...`**, **`extend BOX
-[DURATION]`**: a network profile (your agent's rule decides which moves it
+[DURATION]`**: a network profile (your client's rule decides which moves it
 allows), the capability grants (`--grant NAME`, repeated, or `--grant-set
 NAME`, or `--no-grants`), and the session's expiry (by `DURATION`, or with
-none given by your agent's extend cap as `hostside status` shows it; clamped
+none given by your client's extend cap as `hostside status` shows it; clamped
 to the extend cap and to what is left of the session's lifetime).
 
 ```sh
@@ -302,7 +302,7 @@ template, or lift it. While it is protected you cannot resume or delete it
 any expiry it had, and unprotecting does not bring it back), and the broker
 reclaims it last when disk is short. `hostside new --from BOX` still copies
 it, and the copy is not protected. Protected sandboxes count against your
-agent's `protected_max` (`hostside status` shows it) and not against its
+client's `protected_max` (`hostside status` shows it) and not against its
 kept-sandbox limit; unprotecting one needs a place among the kept (with none allowed, or none free, the operator's `hostsided control unprotect` lifts it). They print
 the one line `changed` prints, with `protected` at its end while it is.
 
@@ -323,7 +323,7 @@ addresses alone (`127.0.0.1:PORT`, `[::1]:PORT`, `localhost`; port 0 picks
 one, and `--listen-unix` makes its socket 0600 from its first moment and
 removes it at the end. For a port `TARGET` the default listener is `127.0.0.1`
 and the same port; a socket `TARGET` needs `--listen-unix` or `--listen-tcp`.
-Each open connection holds one of the agent's long-call slots. It exits 1
+Each open connection holds one of the client's long-call slots. It exits 1
 only when the listener cannot be set up; a stream the broker refuses or that
 fails is logged on stderr (`hostside forward: stream 1: refused: ...`) and
 the listener goes on. Ctrl-C (or SIGTERM, or SIGHUP) stops it, exit 0.
@@ -337,12 +337,12 @@ curl http://127.0.0.1:8080/
 ## A build in a sandbox
 
 Ask for the size up front: a running sandbox cannot be resized (`resume --disk`
-grows a kept one once stopped), and what you ask is bounded by your agent's
+grows a kept one once stopped), and what you ask is bounded by your client's
 caps, which `hostside status` shows (`vcpus a sandbox`, `memory a sandbox`,
 `disk a sandbox`, `session at most`): vCPUs and the timeout are clamped to them,
 memory or disk over them refused (`broker_quota`, exit 1). Fetch on a dependency
 profile, then move back to `deny-all` to build and test with the network closed
-(your agent's rule decides which moves it allows; `tighten-only`, the default,
+(your client's rule decides which moves it allows; `tighten-only`, the default,
 only narrows, so create on the profile you need first):
 
 ```sh
@@ -444,7 +444,7 @@ What it costs and what to know:
   is needed in the sandbox). Without it, hostside says so and exits 127.
 - **The helper is a detached command**: it is in `hostside cmds`, it counts
   against the eight a guest runs at once, it needs a writable `/work` for
-  its socket, and its end sends your agent a `done` notice
+  its socket, and its end sends your client a `done` notice
   (`cmd_finished`), as any detached command's does. Its arguments (its
   socket path, terminal size and shell command) are in the broker's audit as
   any command's are. The open stream holds one long-call slot.

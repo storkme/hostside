@@ -13,27 +13,34 @@ A small Rust service on the host that lets the assistant and the bot use sandbox
 guests (Firecracker microVMs, one per sandbox, each with a disk of its own)
 through narrow, logged operations. It has **no model in it** and **never
 reads command output** it is not streaming to the client that asked. What
-its agents ask of it is kept in a **private audit**, in its own database and
+its clients ask of it is kept in a **private audit**, in its own database and
 never in a log (*The audit*; ADR-0009). A sandbox's console and its
-session's network counts go back to that sandbox's own agent alone, on
+session's network counts go back to that sandbox's own client alone, on
 request (*The console*, *The network counts*; ADR-0010).
 
 It owns: which settings sandboxes are created with, which way the network
-may move, budgets, cleanup, and telling agents about their sandboxes.
+may move, budgets, cleanup, and telling clients about their sandboxes.
+
+A **client** is one identity the broker is configured with: a Unix socket of
+its own, and the caps, profiles and grants that go with it
+(`[clients.<name>]`). Until December 2026 it was called an *agent*, and the
+config's `[agents.<name>]` is still read for one release. *Agent* now means the
+program in the guest (`hostside-agent`, PID 1 of every guest) and, in a few
+sentences, the AI agent that a client's tooling runs.
 
 Each agent owns: what runs, what goes in, how output is wrapped before its
 model sees it, and where results land.
 
-Why one service rather than a client in each agent:
+Why one service rather than the same code in each agent:
 
 - **The budget is shared.** Caps belong to budgets (`[budgets.<name>]`,
   `cap_groups` before 2026-12-06), and "what's left this
   month" only exists as a ledger someone keeps.
-- **Cleanup happens in one place.** One sweep finds orphans; two agents
+- **Cleanup happens in one place.** One sweep finds orphans; two clients
   would each need their own.
 - **Safe settings are forced in one place,** rather than in each client.
-- **The runner stays out of both agents.** It admits one uid, the broker's
-  (docs/runner.md, H-5), and holds no credential; the agents reach a guest
+- **The runner stays out of both clients.** It admits one uid, the broker's
+  (docs/runner.md, H-5), and holds no credential; the clients reach a guest
   only through `/v1`.
 
 ## Sandbox, workspace, session
@@ -44,7 +51,7 @@ property belongs to, so that a new property lands on the right one: what
 outlives a boot belongs to the sandbox or its workspace, and what ends with
 the boot belongs to the session.
 
-- **The sandbox** is a name (`sw-<agent>-<n>`, never reused) and its agent,
+- **The sandbox** is a name (`sw-<client>-<n>`, never reused) and its client,
   and what is stored for it:
   - whether it is persistent, and its `task`;
   - its vcpus and memory, the create's `timeout_ms`, and the create's `env`
@@ -54,7 +61,7 @@ the boot belongs to the session.
     scope*);
   - `last_used`, an operator's hold, and an operator's revoke.
 
-  It lasts until it is deleted: by its agent, by the sweep, or at the stop of
+  It lasts until it is deleted: by its client, by the sweep, or at the stop of
   a sandbox that isn't persistent.
 - **The workspace** is the sandbox's disk (`disk_mib`, `disk_used_bytes`).
   It holds what was uploaded or installed, the overlay of the root's changes,
@@ -98,39 +105,39 @@ says which.
 | binary | `/opt/hostside/hostsided` (dynamic glibc) |
 | config | `/etc/hostside/config.toml` ([deploy/config.toml](deploy/config.toml) is the example) |
 | state | `/var/lib/hostside/broker.db` (SQLite, WAL; mode 0600, in a 0700 directory: the audit is in it) |
-| sockets | `/run/hostside/<agent>/api.sock`, one per agent |
+| sockets | `/run/hostside/<client>/api.sock`, one per client |
 | metrics | `127.0.0.1:<port>/metrics`, Prometheus text |
 | runner | each `[runners.<name>]`'s Unix socket (`/run/hostside-runner/api.sock`): the runner's API, which admits the broker's uid alone |
 | egress | none: the broker dials nothing on the network. See *The runner*. |
 | unit | systemd, `Restart=always`, the usual hardening (`ProtectSystem=strict`, `NoNewPrivileges`, etc.) |
 
-**Identity is the listener.** Every listener belongs to exactly one agent,
+**Identity is the listener.** Every listener belongs to exactly one client,
 and every listener is a Unix socket (`listen = { path, uid }`; `kind` is
 optional since 2026-12-06, and `"unix"`, the only kind, is its default),
 
-- systemd-tmpfiles creates `/run/hostside/<agent>/`, owned by
-  `hostside` with the agent's configured group and mode `2750`
+- systemd-tmpfiles creates `/run/hostside/<client>/`, owned by
+  `hostside` with the client's configured group and mode `2750`
   (setgid). The sockets are `/run/hostside/assistant/api.sock`,
   `…/chatbot-a/api.sock` and `…/chatbot-b/api.sock`. No client sends an
   `Authorization` header, and a listener must not require one. The socket
-  inherits the agent's group, so the broker needs no `CAP_CHOWN`, and the
+  inherits the client's group, so the broker needs no `CAP_CHOWN`, and the
   socket is mode 0660. The broker reads `SO_PEERCRED` and refuses a peer
   whose uid isn't the configured one.
-  - This uid check is what keeps out **other uids in the agent's group**.
+  - This uid check is what keeps out **other uids in the client's group**.
   - The uid check does **not** guard against processes that run as the
-    agent's own uid, such as its children. Against those, the only guard is
+    client's own uid, such as its children. Against those, the only guard is
     a mount mask on `/run/hostside` in the client's own sandboxing,
     added only when the directory exists.
-  - **Two agents may share a uid** (`chatbot-a` and `chatbot-b` do), so the uid
+  - **Two clients may share a uid** (`chatbot-a` and `chatbot-b` do), so the uid
     check cannot tell them apart; the socket does. Each of their processes
     sees only its own socket directory: an empty tmpfs over
     `/run/hostside`, and its own directory bound back (a drop-in over
     each client's own unit, kept with the client's deployment; proven live
     on 2026-11-29).
-  - A listener maps to exactly one agent in config. Nothing a request says
-    can move it to another agent's sandboxes or allowance.
+  - A listener maps to exactly one client in config. Nothing a request says
+    can move it to another client's sandboxes or allowance.
 - **There is no TCP listener** (removed 2026-11-29), and no bearer tokens:
-  every agent uses a unix socket, and a config with
+  every client uses a unix socket, and a config with
   `kind = "tcp"` (or its `token_sha256` and `allow_from`) is refused at
   load, `--check-config` first. Network identity was never trusted, and
   nothing of the broker's listens beyond loopback (`metrics_listen` must be a
@@ -145,13 +152,13 @@ which the connection carries the agent's frames (docs/engine.md, *The
 protocol*; the codec, type numbers, refusal words and bodies are the
 `hostside-proto` crate, `crates/proto`). One operation, one connection.
 
-- **Config**: `[runners.<name>] socket = "…"`; an agent names its runner
-  with `runner = "<name>"` (G-10: the agent's setting, never the request's),
+- **Config**: `[runners.<name>] socket = "…"`; a client names its runner
+  with `runner = "<name>"` (G-10: the client's setting, never the request's),
   optional while one runner is configured. A key the broker no longer knows
   (the Vercel days' `vercel_api`, `token_file`, `project_id`, `region`,
   `egress_proxy`) is refused, so an old config fails loudly, at
   `hostsided --check-config` first. The renames of 2026-12-06 are the
-  exception (`[cap_groups.<name>]` for `[budgets.<name>]`, an agent's
+  exception (`[cap_groups.<name>]` for `[budgets.<name>]`, a client's
   `cap_group` for `budget` and `switch` for `widen`, and the `_mb` size keys
   for `_mib`): an old name is still taken, and `--check-config` says and the
   start logs one line per old name (`<file>: `old` is now `new`; the old
@@ -167,12 +174,12 @@ protocol*; the codec, type numbers, refusal words and bodies are the
 
   | thing | id | where |
   |---|---|---|
-  | a sandbox | `sw-<agent>-<n>`, `<n>` the table's row | `/v1` |
+  | a sandbox | `sw-<client>-<n>`, `<n>` the table's row | `/v1` |
   | its guest | `v-<tag>-<n>`: `<tag>` is 6 hex made once per database (the `meta` table), `<n>` a counter there that never goes back | the runner |
   | a session (one boot) | `s-<n>`, from the same counter | the table |
   | a command | `c-<n>`, from one counter for the whole broker (not per sandbox) that never goes back, so a fresh sandbox's first command need not be `c-1`; also the agent's id of the command | `/v1` and the agent |
 
-  The runner never sees an agent's name or a task, and no frame carries one
+  The runner never sees a client's name or a task, and no frame carries one
   (docs/engine.md: the guest knows no name of the broker's). Runner ids,
   sessions and the runner's name never reach a client.
 - **Every call has a limit** (180 s for one runner call; a create boots and
@@ -192,7 +199,7 @@ protocol*; the codec, type numbers, refusal words and bodies are the
 
 ## Long calls (`long_calls_max`)
 
-Each agent may hold at most `long_calls_max` (default 24, at most 64) calls
+Each client may hold at most `long_calls_max` (default 24, at most 64) calls
 open at once that last as long as a command runs or its reader reads. The cap was once
 a proxy's tunnel lane (2026-11-14); since step 3 it bounds what a client can
 hold open. Counted, one slot each:
@@ -205,7 +212,7 @@ hold open. Counted, one slot each:
 - a network read the runner answers (*The network counts*).
 
 **Not counted**: the broker's own calls (a command's watcher, a timeout's
-kill, the sweep), so nothing an agent holds can make its network cut or an
+kill, the sweep), so nothing a client holds can make its network cut or an
 idle stop wait. (Nor can what it holds elsewhere: a sandbox's lock is never
 held across a wait whose length a guest or a client decides, *Calls that
 change one sandbox take turns*; a sandbox has at most eight watchers; and a
@@ -213,9 +220,9 @@ socket is served at most 256 connections at once, *What a client can hold
 open*.) Each slot is taken before the runner or the agent is asked,
 and given back when the call ends, however it ends. One past the cap is
 refused at once with `broker_quota` (`cap: "long_calls"`), never queued: it
-clears as the agent's own long calls end, so retry later rather than give
-up. `hostside_long_calls{agent}` shows the slots in use;
-`hostsided --check-config` prints every agent's cap and their sum.
+clears as the client's own long calls end, so retry later rather than give
+up. `hostside_long_calls{client}` shows the slots in use;
+`hostsided --check-config` prints every client's cap and their sum.
 
 **When the client hangs up** (2026-11-14; step 3):
 
@@ -241,7 +248,7 @@ up. `hostside_long_calls{agent}` shows the slots in use;
 - **A call that changes something is not dropped**: an attached command
   being started, a create, a resume. It runs to its end and is recorded.
 
-So a client that times out and retries cannot fill its agent's cap with
+So a caller that times out and retries cannot fill its own cap with
 orphans.
 
 ## API
@@ -251,27 +258,27 @@ orphans.
 **The broker owns its API.** Clients never see the runner's paths, ids,
 sessions or field names, nor the agent's frames. This was decided on
 2026-11-08, when the provider was Vercel: a passthrough would tie both
-agents to one provider. Step 3 changed the provider and kept the API.
+clients to one provider. Step 3 changed the provider and kept the API.
 
 **What a client can hold open** has bounds of the broker's own, since its
-descriptors and memory are every agent's (and the sweep's: it reaches the
-runner over a connection of its own each time). Each listener (an agent's
+descriptors and memory are every client's (and the sweep's: it reaches the
+runner over a connection of its own each time). Each listener (a client's
 socket, the control's, the metrics port) is served at most 256 connections
 at once; one more waits unaccepted until one of that listener's ends, and
-another agent's socket is not affected. A connection that sends no request's head for 120 s, at its
+another client's socket is not affected. A connection that sends no request's head for 120 s, at its
 start or between two requests, is closed (a client keeping a connection
 alive opens another). A request's body has 60 s to arrive whole, else the
 call is `broker_bad_request`. An upload's body (up to `upload_max_bytes`) is
 in memory until the guest has it, and the guest sets that pace, so a body
 is read only when its upload's turn at its sandbox has come: one body a
 sandbox, and an upload waits, unread, on nothing but another upload to the
-same sandbox. What an agent's uploads hold is so at most `upload_max_bytes`
+same sandbox. What a client's uploads hold is so at most `upload_max_bytes`
 times the sandboxes it may have (`workspaces_max`, which is also a hard
 ceiling on its bodies: it matters only for a client that sends bodies for
 sandboxes it has since stopped or deleted, whose next body then waits).
 The three numbers above are constants today, not config keys. The unit sets `LimitNOFILE=65536`.
 
-**Sandboxes are addressed by the broker's name** (`sw-<agent>-<n>`). The
+**Sandboxes are addressed by the broker's name** (`sw-<client>-<n>`). The
 broker maps a name to its guest and current session internally. One version
 prefix, `/v1`, for everything. JSON in, JSON out, except the file and stream
 bodies noted.
@@ -300,7 +307,7 @@ bodies noted.
 | GET | `/v1/sandboxes/{name}/network` | | `{"live", "names", "caps"}`: the names its session's proxy granted and refused and its capability calls, counted; also of a deleted sandbox until its `logs_until` (see *The network counts*) |
 | POST | `/v1/sandboxes/{name}/commands/{id}/kill` | optional `{"signal": n}` (15) | 204 |
 | GET | `/v1/notices` | `?wait=<s>` | `{"notices": [notice…]}`, unacked ones for this listener (long-poll, at most 120 s) |
-| POST | `/v1/notices/{id}/ack` | | 204; ack once the notice is **durably recorded on the agent's side** (see *Notices*) |
+| POST | `/v1/notices/{id}/ack` | | 204; ack once the notice is **durably recorded on the client's side** (see *Notices*) |
 | GET | `/v1/status` | | see below |
 
 **A call that needs the guest, on a sandbox that isn't running**, is
@@ -334,7 +341,7 @@ and the steps' times are kept as histograms (*Metrics*).
 ```
 
 A sandbox an operator holds (*Control socket*) also has `"held": true`; the
-field is left out otherwise. A sandbox its agent protected (*Protected
+field is left out otherwise. A sandbox its client protected (*Protected
 sandboxes*) also has `"protected": true`, left out otherwise in the same way.
 
 - `status` is `starting`, `running`, `stopped` or `gone`: the runner's
@@ -363,7 +370,7 @@ sandboxes*) also has `"protected": true`, left out otherwise in the same way.
   the stop's time plus `snapshot_expiry_ms`, moved at every stop. The sweep
   deletes the sandbox then (see *Sweep*).
 
-`grants` is present in the sandbox object when this agent has configured
+`grants` is present in the sandbox object when this client has configured
 grants, or when this sandbox has stored grant names. It is an array of active
 grant names, including `[]`; otherwise the key is omitted. The same rule
 applies to sandbox objects nested in `/v1/status` and in the sandbox list.
@@ -390,7 +397,7 @@ or `{"from": "<one of the caller's own sandbox names>"}`, which starts from a
 copy of that sandbox's kept workspace. Anything else is refused.
 
 `grants` and `grant_set` are optional and mutually exclusive. They select
-configured grants for the agent; inline scopes and limits are not accepted.
+configured grants for the client; inline scopes and limits are not accepted.
 An omitted selection uses `default_grant_set`, if configured, otherwise no
 grants. An explicit `"grants": []` is a selection of none, and does not
 fall back to the default. An unknown grant or set is `broker_widen` (403). Stored grants are
@@ -447,7 +454,7 @@ true; its meaning is the command object's, below). With `detach: true`, the resp
 same line shapes: from the first byte, or the last `tail_bytes`; while the
 command runs the stream follows it, and it ends with the exit line.
 
-**The daemon's log.** An agent with a `daemon_entrypoint` has a daemon
+**The daemon's log.** A client with a `daemon_entrypoint` has a daemon
 started at boot (*Create*); its stdout and stderr are kept, and
 `GET …/commands/daemon/logs` serves them as a pretend command's: the same
 `?tail_bytes=N`, the same lines, and the same last line, `{"exit_code",
@@ -510,7 +517,7 @@ sandbox's serial console as the host keeps it: what the guest's kernel and
 init wrote to it, the boot's lines and a crash's last words. The runner
 keeps the most recent `console_keep_bytes` of it (1 MiB; docs/runner.md),
 and that is all a read can have. It is the guest's content: served to the
-sandbox's own agent alone, never logged (by the broker or the runner),
+sandbox's own client alone, never logged (by the broker or the runner),
 never in a notice, never in the audit. The guest's agent writes the end of the
 boot daemon to it as one line (`daemon exited: status 3`, or `killed by signal 9`),
 never a byte of its output.
@@ -572,7 +579,7 @@ never a byte of its output.
   and proves none.
 - A create that failed (its clone, or one undone when its client hung up)
   keeps nothing: its client never had the name.
-- Another agent's sandbox looks like none: `broker_not_found`. A console
+- Another client's sandbox looks like none: `broker_not_found`. A console
   read is a long call (*Long calls*) and counts in `hostside_requests_total`
   as `op="console"`.
 
@@ -636,15 +643,15 @@ and bounds, but read from the runner, never from the audit:
   gateway that never answered the end's clear, which carries its caps) is
   `broker_logs_gone` whatever its state, until its `logs_until` once it
   has one: counts that were lost are never answered as none.
-  Another agent's sandbox looks like none.
+  Another client's sandbox looks like none.
 - **A read changes nothing.** It never marks a sandbox gone or ends it. A
   runner from before this call (until it restarts) is `broker_upstream`
   (502, with the runner's 404) for a sandbox it has, as is one that cannot
   read a running session's counts (its gateway from before HS-59, or not
   answering, for a sandbox with capabilities: a session's caps are never
   answered as none when they were not read). The sandbox goes on as it was.
-- No setting turns it off for an agent. A read the runner answers is a
-  long call (*Long calls*), as a console read is, so an agent cannot stack
+- No setting turns it off for a client. A read the runner answers is a
+  long call (*Long calls*), as a console read is, so a client cannot stack
   reads that wait for an end; one answered from the row (a sandbox gone or
   deleted) is not. It counts in `hostside_requests_total` as
   `op="network"`, and like every read it is not audited. A read of a
@@ -663,11 +670,11 @@ the runner: planned, not done). When the provider changes, only the inside chang
 ### `/v1/status` (stable keys)
 
 Clients depend on these keys, so they don't change without a note to both
-agents. Caps that don't apply are `null`, never a magic number.
+clients. Caps that don't apply are `null`, never a magic number.
 
 ```json
 {
-  "agent": "assistant",
+  "client": "assistant",
   "cap_group": "assistant",
   "budget": "assistant",
   "profile_rule": "tighten-only",
@@ -710,25 +717,25 @@ agents. Caps that don't apply are `null`, never a magic number.
 }
 ```
 
-- `usage.cpu_ms` is this agent's usage this UTC month, and `group_*` is its
-  budget's (`cap_group` names it: the agent's `budget`, or `null` when it
+- `usage.cpu_ms` is this client's usage this UTC month, and `group_*` is its
+  budget's (`cap_group` names it: the client's `budget`, or `null` when it
   has none, since 2026-12-06, and it then shares no cap with any other
-  agent; `budget` is beside `cap_group` since the same date, the same
-  value). `pool_cpu_ms` is every agent's, together.
-- `usage.disk_bytes` is the agent's workspaces' `disk_mb`, summed, in bytes,
+  client; `budget` is beside `cap_group` since the same date, the same
+  value). `pool_cpu_ms` is every client's, together.
+- `usage.disk_bytes` is the client's workspaces' `disk_mb`, summed, in bytes,
   and `usage.workspaces` their count: its sandboxes that hold a disk on a
   runner, running or kept. `usage.protected` is the count of its protected
   sandboxes (*Protected sandboxes*), and `caps.protected_max` the most it
-  may protect: `null` for an agent that may not keep sandboxes, as
+  may protect: `null` for a client that may not keep sandboxes, as
   `caps.max_persistent` is.
 - `caps.cpu_ms_month` and `caps.cpu_ms_day` apply to the group.
 - `caps.cpu_ms_month_pool` was Vercel Hobby's team-wide pool. A runner has
   none, so it is always `null` (the key stays, reserved).
-- `grants`, `grant_sets` and `default_grant_set` are this agent's configured
-  grant names, by name only: no scope, no limits, nothing of another agent's,
+- `grants`, `grant_sets` and `default_grant_set` are this client's configured
+  grant names, by name only: no scope, no limits, nothing of another client's,
   and nothing of the gateway's menu, which the broker does not know. `grants`
   is sorted; `grant_sets` maps each set's name to its sorted grant names;
-  `default_grant_set` is a set's name or `null`. An agent with none
+  `default_grant_set` is a set's name or `null`. A client with none
   configured has `[]`, `{}` and `null`. A consumer can check a name against
   them before a create that would otherwise be refused `broker_widen`.
 - **These spellings are the contract.** The code uses exactly these names,
@@ -753,19 +760,19 @@ which may name a path of its host's, stays in the broker's log).
 | code | HTTP | when |
 |---|---|---|
 | `broker_bad_request` | 400 | malformed JSON, a bad ID, a bad field type; a body the agent judged malformed (a path not under `/work`); a request's body that did not arrive within 60 s; a session or an extend longer than the host allows one session (the runner's `too_long`; the message names the host's most, so the client asks for less) |
-| `broker_unknown_profile` | 400 | the profile isn't one of this agent's |
+| `broker_unknown_profile` | 400 | the profile isn't one of this client's |
 | `broker_refused` | 403 | a forbidden field or value (env on persistent, an unknown create field, a `source` that isn't git or from, …); an upload the agent refused whole (`reason`: `escape`, `unsupported_entry`) |
-| `broker_widen` | 403 | a profile change the agent's `widen` rule doesn't allow |
+| `broker_widen` | 403 | a profile change the client's `widen` rule doesn't allow |
 | `broker_quota` | 403 | a cap is reached; `cap` says which (below). Always 403, never 429. Most caps are budgets; `long_calls`, `detached` and `capacity` clear by themselves, so retry later rather than give up |
 | `broker_secret` | 403 | a secret shape in env, args or an upload |
 | `broker_not_owner` | 403 | a `source.from` that isn't the caller's persistent sandbox |
 | `broker_not_allowed` | 404 | an unknown endpoint |
 | `broker_no_such_file` | 404 | a file read of a path that doesn't exist in the sandbox |
-| `broker_not_found` | 404 | not the caller's sandbox or command (another agent's looks the same as none); a sandbox with no daemon log, asked for `…/commands/daemon/logs`; a sandbox whose guest the runner no longer has (the row is then `gone`); a deleted sandbox's console or network counts past its `logs_until` (*The console*, *The network counts*) |
+| `broker_not_found` | 404 | not the caller's sandbox or command (another client's looks the same as none); a sandbox with no daemon log, asked for `…/commands/daemon/logs`; a sandbox whose guest the runner no longer has (the row is then `gone`); a deleted sandbox's console or network counts past its `logs_until` (*The console*, *The network counts*) |
 | `broker_not_running` | 409 | a call that needs the guest, on a sandbox that isn't running; resume first |
 | `broker_grant_refused` | 409 | a grant the host refused at a create, at a live change of grants, or at a resume of a sandbox already running: `grant` is one of the grants that call sent (never a name it did not ask for), `word` the gateway's closed reason (`unknown_capability`, `bad_grant`, `bad_scope`, `scope_too_large`, `bad_limits`, `over_ceiling`) or `unavailable` (the runner has no capability setup: an operator's fix). The message carries a short gloss (*Capabilities*) |
-| `broker_held` | 409 | the agent's resume or delete of a sandbox an operator's stop holds; it clears when the operator releases it (*Control socket*) |
-| `broker_protected` | 409 | the agent's resume or delete of a sandbox it protected; it clears when the agent unprotects it (*Protected sandboxes*). The message names the call and the CLI command that does |
+| `broker_held` | 409 | the client's resume or delete of a sandbox an operator's stop holds; it clears when the operator releases it (*Control socket*) |
+| `broker_protected` | 409 | the client's resume or delete of a sandbox it protected; it clears when the client unprotects it (*Protected sandboxes*). The message names the call and the CLI command that does |
 | `broker_conflict` | 409 | a running session was not booted with capabilities but a grant was added, or a control call races a starting sandbox |
 | `broker_not_a_file` | 409 | a file read of a directory, a device or a symlink (`reason`: `not_a_file`, `symlink`); a symlink is never followed |
 | `broker_workspace_unavailable` | 409 | the guest's workspace is `ro` or `none`: no upload, no detached command |
@@ -782,7 +789,7 @@ which may name a path of its host's, stays in the broker's log).
 `broker_quota`'s **`cap`** is a closed word: `running`, `persistent`,
 `workspaces`, `disk`, `mem`, `cpu_day`, `cpu_month`, `lifetime`,
 `long_calls`, `detached`, `capacity`, `protected`; `running`, `persistent`,
-`protected`, `workspaces`, `cpu_day` and `cpu_month` carry **`scope`**, `agent` or
+`protected`, `workspaces`, `cpu_day` and `cpu_month` carry **`scope`**, `client` or
 `group`. `capacity`: the host has no room now (the runner's `limit`): wait.
 `detached`: the guest already runs eight detached commands (a `/v1`
 detach is refused; an attached command at the limit runs as a plain exec
@@ -819,7 +826,7 @@ How the runner's and the agent's words map:
 
 ### Limits: clamped or refused
 
-- **Durations and counts are clamped** to the agent's caps: `timeout_ms`,
+- **Durations and counts are clamped** to the client's caps: `timeout_ms`,
   `extend`'s `ms`, `snapshot_expiry_ms` and `vcpus`. The response shows the
   effective value (in `expires_at`, `vcpus` and `snapshot`). Clamping only
   ever narrows, so it can't widen anything. Both clients asked for it.
@@ -836,7 +843,7 @@ How the runner's and the agent's words map:
   cap (`broker_too_large`) and a reached budget (`broker_quota`). A resume's
   `disk_mib` only grows a workspace (`broker_bad_request` otherwise).
 - **A session's lifetime is capped as a whole.** From its start to its
-  expiry, across every extend, a session never runs longer than the agent's
+  expiry, across every extend, a session never runs longer than the client's
   `timeout_max_ms`. So `extend`'s `ms` is clamped to `extend_max_ms` and to
   the room left. With no room left, the extend is refused with
   `broker_quota` (`cap: "lifetime"`). A resume starts a new session, and
@@ -949,7 +956,7 @@ How the runner's and the agent's words map:
 
 Clients only ever send the `/v1` create body. Unknown fields are refused
 (`broker_refused`). The broker writes the row first (its name
-`sw-<agent>-<row>`, its guest's id `v-<tag>-<n>`), then builds the runner's
+`sw-<client>-<row>`, its guest's id `v-<tag>-<n>`), then builds the runner's
 request itself, and **always sets**:
 
 - `POST /v1/vms` with the guest's `id`; `vcpus` (clamped, default 1);
@@ -971,7 +978,7 @@ request itself, and **always sets**:
   guest (its usage ledgered).
 
 When capabilities are enabled, the create/start options also contain
-`principal: {"agent", "sandbox", "session"}`, the resolved `grants`, and
+`principal: {"client", "sandbox", "session"}`, the resolved `grants`, and
 `cap_enabled: true`. The configured `daemon_entrypoint` and `bundle` are
 included when present. The session id is stored before the runner start call.
 
@@ -985,7 +992,7 @@ with credentials, and git URLs on a host the create profile doesn't allow.
 **Secret-shape check** on `env`, the command string, command `args` and
 uploaded tar contents. It refuses; it never strips. It is a default, there
 to stop a token being put in a sandbox by mistake, and an operator can relax
-it per agent, by name, for one place only (*Naming an env variable exempt*,
+it per client, by name, for one place only (*Naming an env variable exempt*,
 below).
 
 - **Full shapes, not prefixes.** Each pattern is anchored with its real
@@ -1007,7 +1014,7 @@ below).
 - **Test fixtures** build fake credentials from pieces at runtime, so no
   literal secret shape sits in the repository.
 
-**Naming an env variable exempt.** `[agents.<name>] secret_env_allow =
+**Naming an env variable exempt.** `[clients.<name>] secret_env_allow =
 ["ANTHROPIC_API_KEY"]` lists env names whose **values** skip the check, in a
 **command's** `env` alone. The use is one spend-limited, revocable key in one
 command's environment, for example to run a coding-agent CLI in a sandbox
@@ -1018,8 +1025,8 @@ for a long review loop, on a profile that reaches only the key's own API.
   is checked as before.
 - **What is not:** every other env name; the command string; its `args`;
   uploads; and a create's `env` (which is still refused on a persistent
-  sandbox). Another agent's list does not count: the list is the calling
-  agent's own.
+  sandbox). Another client's list does not count: the list is the calling
+  client's own.
 - **What the broker keeps:** the broker does not store or echo a value from
   the **request**: it is passed to the guest and nowhere else. No database
   column, audit row, notice, error, log line, or GET of the command (its
@@ -1050,8 +1057,8 @@ only when `<name>` is one of the **caller's own** persistent sandboxes, with
 its workspace kept. Otherwise it is refused with `broker_not_owner`; a
 source that is running is `broker_refused` (stop it first: its workspace is
 in use); one an operator holds (*Control socket*) is `broker_held`. A protected source (*Protected sandboxes*) is copied as any is, and the copy is not protected. The runner copies the stopped workspace. The new sandbox's profile
-is checked against the source sandbox's last profile under the agent's
-switch rule, as if the source had switched to it (the agent's `widen`
+is checked against the source sandbox's last profile under the client's
+switch rule, as if the source had switched to it (the client's `widen`
 setting). Taint travels with the
 copy.
 
@@ -1073,13 +1080,13 @@ why.
 
 ## Capabilities
 
-Grants are opaque names configured per agent. The broker resolves a selected
+Grants are opaque names configured per client. The broker resolves a selected
 name to its configured `scope` and `limits` and sends that object to the
 runner, which registers it with the capability gateway
 ([docs/cap.md](docs/cap.md)): what a grant's name means, and what its scope
 and limits may be, are the gateway's menu's to say, and the broker reads
 neither. A grant's `scope` is written as a table, or as the name of one of
-the agent's `[agents.<name>.scopes.<scope>]` tables (a named scope, since
+the client's `[clients.<name>.scopes.<scope>]` tables (a named scope, since
 2026-12-06): the broker puts the table in the name's place when the config
 is loaded, so the runner and the gateway see what they would had it been
 written on the grant. `PUT …/grants`
@@ -1101,10 +1108,10 @@ when it is one of that create's own grants and the word is one of these:
 any other refusal of the registration (a name the create never asked for, a
 timeout, the gateway down) is `broker_upstream` as before, and the runner's
 words stay in the broker's log. The broker's log has one error line with the
-agent, the sandbox, the runner and the word; no capability name goes to the
+client, the sandbox, the runner and the word; no capability name goes to the
 shared logs (G-9), so the grant's name is in the client's answer alone.
 A create that asks for no grant is still made with capabilities on when the
-agent has grants configured (so that grants can be added while it runs): on
+client has grants configured (so that grants can be added while it runs): on
 a runner with no capability setup it fails too, `broker_upstream` (502) with
 `upstream_code: "no_capabilities"`, as any other runner failure; the broker's
 log names the runner and its missing `cap_*` keys. The word is a create's
@@ -1116,7 +1123,7 @@ runner's words stay in the broker's log.
 ### Narrowing a grant's scope
 
 A grant's scope (which repositories, which branch prefix, which values a
-placeholder may take) comes from the agent's config alone. A create, a
+placeholder may take) comes from the client's config alone. A create, a
 `PUT …/grants` and a resume may carry **`narrow`**, which narrows it for
 that sandbox: an object keyed by grant name, each value a scope object in
 the vocabulary the config's `scope` uses for that grant.
@@ -1129,9 +1136,9 @@ the vocabulary the config's `scope` uses for that grant.
   resume with no selection, the stored ones); otherwise, or when it or a
   value of it is malformed, `broker_bad_request` (400), the message naming
   the grant and the key.
-- Each key must be within the agent's configured scope for the grant,
+- Each key must be within the client's configured scope for the grant,
   else `broker_widen` (403), e.g. `narrow."git.push".repos: "other/x" is not
-  within this agent's scope for git.push`. The broker does not hold the
+  within this client's scope for git.push`. The broker does not hold the
   gateway's menu, so it judges by the key's name: `repos` entries
   (`owner/repo` or `owner/*`, compared lowercased, `.git` off) each covered by a configured
   entry (`owner/*` is covered only by `owner/*`); `branch_prefix` and
@@ -1165,7 +1172,7 @@ the vocabulary the config's `scope` uses for that grant.
   the gateway's to check. Stored scopes that cannot be read fail closed:
   `broker_internal` (500) on a resume, a grants change or a `source.from`
   copy, never the configured scope.
-- A stored scope is checked against the agent's current configured scope
+- A stored scope is checked against the client's current configured scope
   whenever it is kept (a resume, or a grants change that keeps the grant):
   if the operator has tightened the config past it, the call is `broker_widen`
   (403) naming the grant and key. A `narrow` for that grant replaces the
@@ -1186,7 +1193,7 @@ tighten-only under either rule, including `PUT /profile`, `PUT /grants`,
 the broker clears it and there is no unrevoke operation. A new sandbox is the
 way to obtain grants again.
 
-The broker sends the runner `principal: {"agent", "sandbox", "session"}`,
+The broker sends the runner `principal: {"client", "sandbox", "session"}`,
 the resolved `grants`, `cap_enabled: true`, and, when configured,
 `daemon_entrypoint` and `bundle`. These options are sent on create and on a
 new-session resume. The session id is written to SQLite before the runner is
@@ -1223,7 +1230,7 @@ stream to them and exposes none of them to `/v1` clients:
 
 ## Network
 
-Profiles are named in config, per agent. Each is `deny-all`, `allow-all`, or
+Profiles are named in config, per client. Each is `deny-all`, `allow-all`, or
 a domain allowlist. **The proxy's list is the policy**: a guest has no
 network device, and every connection it makes goes by name through its
 proxy (docs/runner.md, *The proxy*), which takes the profile's names as
@@ -1248,16 +1255,16 @@ compares a running proxy's list with the row afterwards.) Plain HTTP is not serv
 bridge answers it 405); every allowed connection is a TLS or other stream to
 port 443.
 
-Which changes are allowed is a per-agent setting, `widen` (`switch` before
+Which changes are allowed is a per-client setting, `widen` (`switch` before
 2026-12-06; its values are as they were). The same setting governs
 profiles and grants, with the grant-specific rules above:
 
-| setting | allows | agents |
+| setting | allows | clients |
 |---|---|---|
 | `tighten-only` (default) | the new profile's allowed set must be a subset of the current one; `deny-all` is always allowed | the assistant. Its VM holds its private repo from the first write, so widening would reopen the route its plan closes. If it needs network after its tree is in, the answer is a new sandbox, not a widen. |
-| `own-profiles` | switching to any of the agent's own named profiles, in either direction, but **never to `allow-all`** | the bot (the owner, 2026-11-08: "add a dependency" after the network is cut needs a way back) |
+| `own-profiles` | switching to any of the client's own named profiles, in either direction, but **never to `allow-all`** | the bot (the owner, 2026-11-08: "add a dependency" after the network is cut needs a way back) |
 
-Anything else is refused with `broker_widen`. Widening beyond an agent's own
+Anything else is refused with `broker_widen`. Widening beyond a client's own
 named profiles is out of scope for the MVP (later it is an approval). Under
 `own-profiles`, a sandbox can reach `github.com` or a package registry again
 after running untrusted code. Those hosts themselves are poor exfiltration
@@ -1333,12 +1340,12 @@ succeeds, fails or the client hangs up.
 ## Protected sandboxes
 
 *Since 2026-12-11.* A kept sandbox's workspace keeps what was installed into
-it: the root's overlay and the cargo, npm and pip caches. An agent can
+it: the root's overlay and the cargo, npm and pip caches. A client can
 protect a stopped kept sandbox so that it stays as a template, and create
 new sandboxes from it with `source.from` (*Create*).
 
 `PUT /v1/sandboxes/{name}/protected` with `{"protected": true}` or
-`{"protected": false}`, by the sandbox's own agent; the answer is the sandbox
+`{"protected": false}`, by the sandbox's own client; the answer is the sandbox
 object, which has `"protected": true` while it is protected and no such
 field otherwise. The call takes the sandbox's turn (*Calls that change one
 sandbox take turns*) and judges the row once it has it.
@@ -1347,7 +1354,7 @@ sandbox take turns*) and judges the row once it has it.
   `broker_refused` (403), as a `source.from` that is running is. Unprotecting
   works on a protected sandbox. Setting the value a sandbox already has
   changes nothing and answers 200.
-- While it is protected, the agent's `resume` and `DELETE` are
+- While it is protected, the client's `resume` and `DELETE` are
   `broker_protected` (409); its message says so and names the call and the
   CLI command that unprotect it. A create with `source.from` it works, and the
   copy is not protected. A status read and the other reads work as on any
@@ -1356,14 +1363,14 @@ sandbox take turns*) and judges the row once it has it.
   it (the control fleet list and `hostsided ps` show `protected`), stop it
   (which holds it), revoke it, release it, and **unprotect** it
   (`POST /control/v1/sandboxes/{name}/unprotect`, *Control socket*). Once
-  unprotected the normal rules apply to it: its agent may resume and delete
+  unprotected the normal rules apply to it: its client may resume and delete
   it, the time limits and disk pressure reach it, and no expiry is restored.
-  The control socket still has no delete of its own. Lowering the agent's
+  The control socket still has no delete of its own. Lowering the client's
   `protected_max` or turning persistence off frees nothing: the protected
-  sandboxes stay until unprotected. The agent's own unprotect is held to its
+  sandboxes stay until unprotected. The client's own unprotect is held to its
   `max_persistent`, so with `max_persistent = 0` or `persistent_allowed =
   false` it is refused (`cap: persistent`) however few it keeps, and the
-  operator's `unprotect` is the way out; the agent's other calls on it are
+  operator's `unprotect` is the way out; the client's other calls on it are
   `broker_protected`.
 - Protecting clears the time expiry: the create's `snapshot_expiry_ms` and
   the workspace expiry it set. Unprotecting restores none. The days-unused
@@ -1373,20 +1380,20 @@ sandbox take turns*) and judges the row once it has it.
   other candidate has gone, and least recently used first among the
   protected. Its other exemptions apply to them as to any: `disk_reclaim_min_age_secs`,
   `evictable = false` and an operator's hold.
-- **The limit** is the agent's `protected_max` (`[agents.<name>]`, 4 when
-  absent; 0 lets the agent protect none, and an agent with `persistent_allowed
+- **The limit** is the client's `protected_max` (`[clients.<name>]`, 4 when
+  absent; 0 lets the client protect none, and a client with `persistent_allowed
   = false` has none too: `caps.protected_max` is `null` in `/v1/status` then,
   and a protect is refused `cap: protected`). A protected sandbox counts against
   it and **not** against `max_persistent`, so templates take no place among
   the kept sandboxes: protecting needs a free place among `protected_max`
-  (`broker_quota`, `cap: protected`, scope `agent`), and unprotecting needs a
+  (`broker_quota`, `cap: protected`, scope `client`), and unprotecting needs a
   free place among `max_persistent` (`broker_quota`, `cap: persistent`), since
   the sandbox is then one of the kept. A protected sandbox still holds a disk,
-  so it counts against `workspaces_max` and the agent's disk figures.
+  so it counts against `workspaces_max` and the client's disk figures.
   `workspaces_max`, when it is derived, is `max_persistent` plus
-  `protected_max` plus the budget's running cap, for an agent that may keep
+  `protected_max` plus the budget's running cap, for a client that may keep
   sandboxes (`persistent_allowed`): the bound stays one that everything the
-  agent can hold fits under. An explicit `workspaces_max` is as it says.
+  client can hold fits under. An explicit `workspaces_max` is as it says.
 - Each call is in the audit (`protect`, *The audit*).
 
 ## Persistence and reminders
@@ -1394,21 +1401,21 @@ sandbox take turns*) and judges the row once it has it.
 Persistence is the requester's choice per sandbox, within its socket's
 allowance:
 
-| agent | persistent allowed | max persistent sandboxes |
+| client | persistent allowed | max persistent sandboxes |
 |---|---|---|
 | assistant | **yes** (the owner, 2026-11-08) | config |
 | bot (`chatbot-a`, `chatbot-b`) | **yes** (the owner, 2026-11-08) | 3 each |
 
 The bot's use case is "check out this repo, explain how X works, add a test
 and run it", with the owner working on someone's code across many turns and
-several sessions. So sandboxes persist and agent sessions don't. A
+several sessions. So sandboxes persist and client sessions don't. A
 persistent sandbox's **workspace is kept** on its runner's disk when it
 stops, and kept until it is reclaimed: by default (**no time expiry**) only
 disk pressure reclaims it (*Sweep*); `[sweep]`'s `persistent_unused_secs`
-or the agent's own `persistent_unused_secs` (0, the default, disables it
+or the client's own `persistent_unused_secs` (0, the default, disables it
 outright) opt back into deleting after so many days unused; and a create's
 explicit `snapshot_expiry_ms` deletes the kept workspace then, whatever the
-defaults. A sandbox its agent protected (*Protected sandboxes*) has neither.
+defaults. A sandbox its client protected (*Protected sandboxes*) has neither.
 
 **On upgrade** (2026-11-29): a database of the seven-day-default binary
 keeps its workspaces — the broker's first open clears the implicit
@@ -1423,17 +1430,17 @@ new contract — `0` under the default config — from the first.
 For every persistent sandbox, the broker sends a `reminder` **at least
 daily** while it exists (the owner asked for reminders, at least daily, that a
 sandbox is still on). Every workspace, running or kept, counts against the
-agent's `workspaces_max`.
+client's `workspaces_max`.
 
 ## Budgets and caps
 
 Caps belong to a **budget**, `[budgets.<name>]` (`[cap_groups.<name>]` before
-2026-12-06), and one or more agents share one through `budget = "<name>"`
-(`cap_group` before 2026-12-06). The key is optional: an agent without one
-has a budget that sets nothing, so it shares no cap with any other agent
+2026-12-06), and one or more clients share one through `budget = "<name>"`
+(`cap_group` before 2026-12-06). The key is optional: a client without one
+has a budget that sets nothing, so it shares no cap with any other client
 (its running count and CPU ledger are its own alone, and `/v1/status`'s
-`cap_group`, with `budget` beside it, is `null`). Agents `chatbot-a` and `chatbot-b`
-are separate agents, so
+`cap_group`, with `budget` beside it, is `null`). Clients `chatbot-a` and `chatbot-b`
+are separate clients, so
 each has its own listener, notices and attribution, and `chatbot-b`'s sandboxes
 stay separately sweepable. They share the `bot` budget.
 
@@ -1442,54 +1449,54 @@ stay separately sweepable. They share the `bot` budget.
 | `assistant` | config (not capped by default) | ≤ 2 | not capped | not capped |
 | `bot` | 2 | ≤ 2 | **150 min** | **30 min** |
 
-Per agent: `mem_mib_max` and `mem_mib_default` (1024, 512; `mem_mb_*` before
+Per client: `mem_mib_max` and `mem_mib_default` (1024, 512; `mem_mb_*` before
 2026-12-06), `disk_mib_max`
 and `disk_mib_default` (4096, 2048; `disk_mb_*` before), `timeout_max_ms`
 (1800000 when absent, 30 min: a session's whole lifetime), `extend_max_ms`
 (600000 when absent, 10 min), `workspaces_max` (its sandboxes holding
-a disk, running or kept; default `max_persistent` plus `protected_max` (for an
-agent with `persistent_allowed`) plus the budget's running cap, or 8 when the
+a disk, running or kept; default `max_persistent` plus `protected_max` (for a
+client with `persistent_allowed`) plus the budget's running cap, or 8 when the
 budget has none), `max_persistent`, `protected_max` (4 when absent; how many
-of its kept sandboxes the agent may protect, *Protected sandboxes*; 0 or more),
+of its kept sandboxes the client may protect, *Protected sandboxes*; 0 or more),
 `long_calls_max`.
 All sizes are MiB, named `_mib` as the runner's are; `/v1` takes `mem_mib`
 and `disk_mib` (`mem_mb` and `disk_mb` kept for now).
 
-**Agent configuration.** `[agents.<name>]` may set `idle_secs` (non-negative;
-0 disables that agent's idle stop) and `timeout_default_ms` (1 through
+**Client configuration.** `[clients.<name>]` may set `idle_secs` (non-negative;
+0 disables that client's idle stop) and `timeout_default_ms` (1 through
 `timeout_max_ms`). `daemon_entrypoint` must be an absolute, printable
 non-whitespace ASCII path of at most 256 bytes with no `..` and no double
 quote. `bundle` must
 match `^[a-z0-9][a-z0-9-]{0,39}$`. `grants` is a table of names matching
 `^[a-z0-9][a-z0-9._-]{0,63}$`; each grant's `limits` must be a TOML table
 and `egress` defaults to true. A grant's `scope` is a TOML table, or a
-string naming one of the agent's `scopes` (`[agents.<name>.scopes.<scope>]`,
+string naming one of the client's `scopes` (`[clients.<name>.scopes.<scope>]`,
 since 2026-12-06): a scope that several grants take is written once there,
 as a table of the shape an inline scope takes (the broker reads no key of
 it), and each grant names it. A scope's name is under the grant's rule, and
 is resolved when the config is loaded, so everything past the config (the
 stored grants, the runner, the gateway, `/v1`) sees the table as though it
 were written on the grant. `grant_sets` names must be ordinary
-agent ids and may contain only configured grants. `default_grant_set` must
+client ids and may contain only configured grants. `default_grant_set` must
 name one of those sets. `secret_env_allow` is described under *Secret-shape
 check*. A profile written with an allow list may set `open_secs` (60 through
 86400, and more than `[sweep].network_warn_secs`): how long a sandbox on it
 may stay off `deny-all` before the sweep's cut, in place of
 `[sweep].network_open_secs`. A profile without it, `allow-all`, and
 `deny-all` use the sweep's. Invalid values, unknown grant references, a
-scope name that is not one of the agent's and unknown keys are refused by
-`--check-config`, which also prints, for each agent with grants, one line
+scope name that is not one of the client's and unknown keys are refused by
+`--check-config`, which also prints, for each client with grants, one line
 naming them (a grant that takes a named scope says so:
 `git.fetch (scope repo)`) and that none reaches a sandbox unless a create
-names it or the agent's `default_grant_set` gives it (the
+names it or the client's `default_grant_set` gives it (the
 set and its grants, when there is one). A named scope no grant uses is a
 warning on stderr, behind the program's name (`hostsided: WARNING:
-<file>: agent <name>: scope <scope> is not used by any grant`), not an
+<file>: client <name>: scope <scope> is not used by any grant`), not an
 error.
 
 - **Kept as is for now** (the owner, 2026-11-09: "leave the cpu budgets in place for now i think. let's see how it pans out"). Revisit with real usage from `/v1/status` and `hostside_cpu_ms_month`.
   A single Rust build can take several CPU minutes.
-- The broker knows agents, not a client's users or channels: a limit per
+- The broker knows clients, not a client's users or channels: a limit per
   user or per channel is the client's to keep.
 - The runner's own limits apply on top (its slots, the most vCPUs, memory
   and disk a guest may have, the sum of every guest's disk, the state
@@ -1520,23 +1527,23 @@ for the metrics (*Metrics*).
 | running in the table, but the runner has it stopped (its deadline, a crash, the grace run out, the runner's restart) | ledger its `last_end.usage`; mark stopped; its running commands lost | `stopped`, reason `timeout` (`deadline`), `crash` (`crash`, `killed`) or `host_restart` (`runner_restart`) |
 | the broker's own row (stopped, or not live at all), but the runner runs its guest: a resume or create whose answer was never recorded | stop it and record its usage; a stopped row keeps it as its last session | none; metric |
 | idle 10 min | stop (a persistent one keeps its workspace) | `stopped` (reason `idle`, with `persistent`) |
-| stopped and not persistent (by any path: idle, timeout, the agent's own stop) | delete it; a non-persistent sandbox has nothing to resume. Its console and its network counts are kept until its `logs_until` (*The console*, *The network counts*) | none |
+| stopped and not persistent (by any path: idle, timeout, the client's own stop) | delete it; a non-persistent sandbox has nothing to resume. Its console and its network counts are kept until its `logs_until` (*The console*, *The network counts*) | none |
 | off `deny-all` for 15 min (`[sweep].network_open_secs`, or the profile's own `open_secs` in its place) of **wall-clock** time since it last left `deny-all`, whatever the activity | switch to `deny-all` (`PUT …/names`; no readback); if the runner will not, stop it; stored grants are left alone | `warning` `network_warn_secs` (5 min) before, then `done` (action `cut_network`); `stopped` (reason `sweep`) for the stop |
-| persistent and unused past its effective `persistent_unused_secs` (the agent's own, else `[sweep]`'s; 0 — the default — disables idle expiry), or stopped past its kept workspace's expiry; never one an operator holds (*Control socket*), nor one its agent protected (*Protected sandboxes*) | delete it and its workspace; its console and its network counts are kept until its `logs_until` | `warning` a day before, then `done` (action `delete`, with `logs_until`) |
-| a runner under disk pressure (its `disk_reclaim_below_bytes` / `disks_reclaim_above_bytes`) | delete its stopped, evictable persistent sandboxes, least-recently-used first (the agent's protected ones, *Protected sandboxes*, after every other), until the target (`disk_reclaim_target_bytes` / `disks_reclaim_target_bytes`, defaulting to the trigger) is reached, or the pass's `disk_reclaim_max_per_sweep` is hit; never one used more recently than `disk_reclaim_min_age_secs`, or of an agent with `evictable = false`, or held by an operator (*Control socket*); the runner's health is read again after each delete, so the space really freed is what stops it | `done` (action `delete`, reason `disk_pressure`) |
+| persistent and unused past its effective `persistent_unused_secs` (the client's own, else `[sweep]`'s; 0 — the default — disables idle expiry), or stopped past its kept workspace's expiry; never one an operator holds (*Control socket*), nor one its client protected (*Protected sandboxes*) | delete it and its workspace; its console and its network counts are kept until its `logs_until` | `warning` a day before, then `done` (action `delete`, with `logs_until`) |
+| a runner under disk pressure (its `disk_reclaim_below_bytes` / `disks_reclaim_above_bytes`) | delete its stopped, evictable persistent sandboxes, least-recently-used first (the client's protected ones, *Protected sandboxes*, after every other), until the target (`disk_reclaim_target_bytes` / `disks_reclaim_target_bytes`, defaulting to the trigger) is reached, or the pass's `disk_reclaim_max_per_sweep` is hit; never one used more recently than `disk_reclaim_min_age_secs`, or of a client with `evictable = false`, or held by an operator (*Control socket*); the runner's health is read again after each delete, so the space really freed is what stops it | `done` (action `delete`, reason `disk_pressure`) |
 | persistent, any age | none | `reminder`, at least daily |
 
 There is no snapshot pass: a kept workspace is the sandbox's, and goes with
 it.
 
 **"Used"**, for the idle expiry and the reclaim's order, is `last_used`, and
-every call its agent makes on a sandbox by name moves it: a status read and
+every call its client makes on a sandbox by name moves it: a status read and
 a call that is then refused included, not only a create, a resume, a
 command or an upload. (Not a console read or a network read of a sandbox
-gone or deleted: those read what it left.) An agent that reads its stopped workspaces' status
+gone or deleted: those read what it left.) A client that reads its stopped workspaces' status
 often enough therefore keeps them from ever being "unused" or the least
 recently used; `evictable` and the reclaim's order are no defence against
-an agent that wants its workspaces kept.
+a client that wants its workspaces kept.
 
 **The network clock and profile limits.** The clock is `net_since`, the time
 the network last left `deny-all`; a switch from one open profile to another
@@ -1557,18 +1564,18 @@ fails leaves the rest of the runner's candidates to the next pass. A
 deepest pressure — the runner's health answers 0 when its statfs fails —
 so a broken measurement cannot turn into evictions; a disk driven to
 genuinely 0 was crossed through any positive threshold on the way down,
-and the `disks_bytes` trigger reads this figure not at all. The agent's
+and the `disks_bytes` trigger reads this figure not at all. The client's
 notice is a `done` with `action: delete` and `reason:
 "disk_pressure"` — the same shape as a time delete, with the reason added.
-A row of an agent no longer in config is judged by the defaults (the
+A row of a client no longer in config is judged by the defaults (the
 sweep's `persistent_unused_secs`, `evictable` true) — a config edit must
 never stop the sweep. A row whose runner is no longer in config is left as
 it is, with an error in the log at every pass: its guest cannot be reached
-from this broker (a call on it by its agent is `broker_upstream`), and the
+from this broker (a call on it by its client is `broker_upstream`), and the
 runner's own deadline is what ends it. Each pass runs in a task of its own,
 so one that fails costs that pass, and the next runs at its time.
 
-**A delete on a running sandbox** (the agent's or the sweep's): the broker
+**A delete on a running sandbox** (the client's or the sweep's): the broker
 stops it first, so the stop's usage reaches the ledger, then deletes it.
 The disk-pressure pass never deletes a running sandbox: it has no kept
 workspace to reclaim, and stopping a working one for disk would be a
@@ -1587,7 +1594,7 @@ Thresholds are config; the numbers above are the example config's
 (`deploy/config.toml`). The code defaults differ where it matters: no time
 expiry at all (`persistent_unused_secs` 0, `snapshot_expiration_max_ms` 0)
 and no disk-pressure reclamation (the runner's `disk_reclaim_*` 0) — a
-workspace is kept until its agent's client deletes it, unless config opts
+workspace is kept until its client deletes it, unless config opts
 in. **Safety actions never
 wait for an ack.**
 
@@ -1595,7 +1602,7 @@ wait for an ack.**
 async job (one may take 15–30 minutes) makes no broker calls while it
 runs, so counting only calls would kill it mid-run.
 
-The idle threshold is the agent's `idle_secs` when set; otherwise
+The idle threshold is the client's `idle_secs` when set; otherwise
 `[sweep].idle_secs`.
 
 **How the broker learns a command finished.** Every command (all are the
@@ -1620,7 +1627,7 @@ with it), and **a SIGKILL sent to a command is an end that is due**,
 the timeout's and the owner's own (`…/kill` with `signal` 9) alike: once
 the kill has gone to the agent (answered or not), the broker asks the agent
 for the command's end itself, on a connection of its own, whatever the
-watcher is doing. An end the agent says within 10 s of being asked is
+watcher is doing. An end the client says within 10 s of being asked is
 recorded as it is; so is one another hand writes meanwhile. An agent that
 was asked and did not say it, or that took the kill and would not be asked,
 has the command `lost` and its watcher released, so a guest cannot keep a
@@ -1671,13 +1678,13 @@ notice is its own business.
   sandbox.
 - Kept in SQLite until acked, redelivered on every poll until then. IDs are
   stable, so redelivery is idempotent.
-- **An agent acks once the notice is durably recorded on its side,** not when
+- **A client acks once the notice is durably recorded on its side,** not when
   its model reads it. A model may not wake for 15 minutes, or may be
   mid-wander, so getting the notice to the model is the agent's job from
   there.
 - Each listener polls its own notices. Two pollers on one listener would ack
   each other's notices, which is why a client that polls from two processes
-  uses two agents.
+  uses two clients.
 - Unacked notices older than a day are logged and counted in a metric.
 
 ## State (SQLite)
@@ -1685,14 +1692,14 @@ notice is its own business.
 - `meta`: this database's `tag` (6 hex, made once), and the two counters
   that never go back (`counter` for guests and sessions, `cmd_counter` for
   commands).
-- `sandboxes`: rowid, name, agent, `task` tag, `vm_id` (`v-<tag>-<n>`), its
+- `sandboxes`: rowid, name, client, `task` tag, `vm_id` (`v-<tag>-<n>`), its
   `runner`, `session_id` (`s-<n>`), profile, persistent, vcpus, `mem_mb`,
   `disk_mb`, created, last_used, status, the create's `timeout_ms` (a
   resume's lifetime) and `env` (JSON, under every command's), `work` (the
   workspace as the agent found it at the last boot), `snapshot_*` (the kept
   workspace: its size, its expiry, the create's `snapshot_expiry_ms`), and
   when the running session started and times out (for extend's lifetime
-  cap), active `grants` (JSON names), `cap_enabled` and sticky `revoked` and `held` (an operator's stop holds it), `protected` (its agent's protect),
+  cap), active `grants` (JSON names), `cap_enabled` and sticky `revoked` and `held` (an operator's stop holds it), `protected` (its client's protect),
   `logs_until` (unix s, set once when it ends for good: until when its
   console is served, *The console*), and `network` (its last session's
   names and caps counts as JSON, as the audit bounds them, written at every
@@ -1710,12 +1717,12 @@ notice is its own business.
   `kind` (`attached` or `detached`, as `/v1` asked) and `timed_out` (it
   was still `running` when its `timeout_at` passed). A command from
   before step 3 is `lost`.
-- `events`: time, agent, op, sandbox, HTTP status, exit code, bytes in and
+- `events`: time, client, op, sandbox, HTTP status, exit code, bytes in and
   out. **Never content.**
-- `usage`: per agent per UTC day, active CPU ms, from ended sessions. Months
+- `usage`: per client per UTC day, active CPU ms, from ended sessions. Months
   are sums of days.
-- `notices`: id, agent, created, acked, JSON body.
-- `audit`: the private audit (*The audit*): id, `at` (unix ms), agent,
+- `notices`: id, client, created, acked, JSON body.
+- `audit`: the private audit (*The audit*): id, `at` (unix ms), client,
   sandbox name, `kind`, `cmd` (a command's id, for its row) and JSON
   `details`. Pruned after `audit.retention_days`.
 
@@ -1730,14 +1737,14 @@ wal_checkpoint(TRUNCATE)`, which empties the log (a reader holding it, the
 prune that deletes something).
 
 **Taint is recorded, not enforced.** A sandbox is *tainted* once it has had
-an upload from its agent, because an upload can carry the agent's private
+an upload from its client, because an upload can carry the client's private
 data. The `tainted` column on `sandboxes` is set when
-the broker accepts a `PUT …/files` from an agent whose `uploads_taint` is on
+the broker accepts a `PUT …/files` from a client whose `uploads_taint` is on
 (the default). It is set before the write is sent, so a write that fails
 part-way still counts, and it is never cleared: a cut to `deny-all`, a stop
 or a resume leaves it set. A sandbox created with `source: {"from": …}`
 from a tainted one is tainted too, since the copied workspace carries the
-upload. An agent may set `uploads_taint = false`; where every sandbox gets a
+upload. A client may set `uploads_taint = false`; where every sandbox gets a
 routine upload, the flag would otherwise mark all of them.
 Nothing is refused on taint, and clients never see it. When a sandbox enters
 the state the gauge below counts (an upload while off `deny-all`, a move off
@@ -1749,7 +1756,7 @@ profile), the broker logs one warning, with names and profiles only.
 *Since 2026-11-29 ([ADR-0009](docs/decisions/0009-a-private-audit.md),
 which amends G-9).* Nothing of a sandbox's content goes to the host's shared
 logs (journald, Loki): not from the broker, the runner or the proxy. The
-broker keeps a **private audit** of what its agents ask of it, in its own
+broker keeps a **private audit** of what its clients ask of it, in its own
 database (`audit`, *State*), readable by root and the broker's user alone.
 It is never logged (a row that could not be stored is logged by its kind),
 never served over `/v1` (no endpoint reads it; `contract/broker/` is as it
@@ -1758,13 +1765,13 @@ was), and pruned by the sweep, and at each start, after
 first). Since 2026-12-09
 ([ADR-0010](docs/decisions/0010-a-sandboxs-own-console-and-network-counts.md),
 which amends ADR-0009), a sandbox's console and its session's names and caps
-counts are served to that sandbox's own agent (*The console*, *The network
+counts are served to that sandbox's own client (*The console*, *The network
 counts*): read from the runner and the sandbox's row, not from the audit,
 which no endpoint reads still.
 
 A row per request that asks something of a sandbox, written once the call
 has done it (a command's, once the broker's own checks have passed and the
-agent is open, as the exec is sent); reads (a sandbox's GET, the lists, a command's status, its
+client is open, as the exec is sent); reads (a sandbox's GET, the lists, a command's status, its
 logs, a console, network counts), kills and notices are not kept:
 
 | `kind` | `details` |
@@ -1788,14 +1795,14 @@ logs, a console, network counts), kills and notices are not kept:
   alone), addresses, bytes of a tunnel. Of a session's names and caps, only
   name-shaped keys, closed refusal words and whole counts are kept (a runner
   that was taken could write anything there).
-- **A refused call** is kept by its kind, agent, sandbox (when the call
+- **A refused call** is kept by its kind, client, sandbox (when the call
   named one of its own) and code alone: `{"refused": "broker_secret"}`. A
   command the broker's own checks refuse, or whose guest would not open (the
   exec never sent), is a refusal alone: its args are never written. One the
   agent refused after the exec was sent (eight run, the guest went) has its
   row, with `outcome: "refused: <code>"`; one whose answer never came whole
   has `outcome: "unknown"`.
-- **Bounded.** What an agent supplies is cut when kept: a command's argv at
+- **Bounded.** What a client supplies is cut when kept: a command's argv at
   4096 bytes in all, any other string (`cwd`, a path, a git URL, `task`, an
   env name) at 1024 bytes, at most 64 env names, each with `<key>_bytes` and
   `<key>_truncated: true` beside it when cut; and no row's details exceed 32
@@ -1817,15 +1824,15 @@ work beside a running broker (WAL); they make nothing and migrate nothing.
 Run them as root or as the broker's user (`sudo -u hostside …`); the
 runner's list in `ps` answers the broker's uid alone.
 
-- `hostsided audit [--config PATH] [--agent A] [--sandbox NAME] [--kind K]
+- `hostsided audit [--config PATH] [--client A] [--sandbox NAME] [--kind K]
   [--since 1h|2d|ISO] [--json]`: the rows that pass, oldest first (the newest
   last, by the prompt) in the order the broker wrote them (a row's time is
-  the wall clock's, which can step back, so two times may not ascend), as a table (`TIME AGENT SANDBOX KIND WHAT`, the
+  the wall clock's, which can step back, so two times may not ascend), as a table (`TIME CLIENT SANDBOX KIND WHAT`, the
   WHAT a line per kind) or, with `--json`, a JSON object a line (`id`, `at`,
-  `at_ms`, `agent`, `sandbox`, `kind`, `details`). `--since` takes an age
+  `at_ms`, `client`, `sandbox`, `kind`, `details`). `--since` takes an age
   (`<n>` and `s`, `m`, `h`, `d` or `w`) or a UTC time (`2026-11-29`,
   `2026-11-29T14:00`, `…:SS`, a space for the `T`, a `Z` taken).
-- `hostsided ps [--config PATH]`: every agent's sandboxes that hold a
+- `hostsided ps [--config PATH]`: every client's sandboxes that hold a
   guest (starting, running, stopped and kept), with status, profile, vCPUs,
   sizes and last use, and under each its running commands with their age
   and argv (from the audit); beside each, what its runner's list says (its
@@ -1834,12 +1841,12 @@ runner's list in `ps` answers the broker's uid alone.
   in `hostsided control ls` and not here: this lists only the starting, running
   and stopped ones.
 
-Every string of an agent's or a guest's is printed with its control
+Every string of a client's or a guest's is printed with its control
 characters and bidirectional overrides escaped (`\u{1b}`), so a row cannot
 move the cursor or recolour the terminal; `--json` escapes them as JSON does.
 
 ```
-TIME                  AGENT      SANDBOX         KIND     WHAT
+TIME                  CLIENT      SANDBOX         KIND     WHAT
 2026-11-29T15:12:24Z  chatbot-a  sw-chatbot-a-1  create   profile github, persistent, 1 vcpu, 1024 MiB, disk 2048 MiB, git https://github.com/o/r
 2026-11-29T15:12:24Z  chatbot-a  sw-chatbot-a-1  command  c-1 cargo test -- 'it'\''s'  (cwd /work/sandbox; env RUST_LOG)  => nonzero exit 3 in 0.0s
 2026-11-29T15:12:24Z  chatbot-a  sw-chatbot-a-1  command  c-2 [detach] yes  (cwd /work/sandbox)  running
@@ -1850,41 +1857,41 @@ TIME                  AGENT      SANDBOX         KIND     WHAT
 ## Control socket
 
 An optional listener of its own, for the operator and the warden, that no
-agent or guest can reach:
+client or guest can reach:
 
 ```toml
 [control]
 listen = { path = "/run/hostside/control/api.sock", uid = "root" }   # `kind = "unix"` need not be written since 2026-12-06
 stop_holds = true   # the default; false: a stop holds nothing
-share_agent_uid = false   # the default; true: the uid may be an agent's
+share_client_uid = false   # the default; true: the uid may be a client's
 ```
 
-Its uid is the operator's or a dedicated warden account's, never an
-agent's: the start and `--check-config` resolve every listener's uid and
-refuse a control socket whose uid is an agent's, because that agent's
-clients could then stop, revoke, release and unprotect every agent's sandboxes
-(HS-38). `share_agent_uid = true` allows it, for a machine where every
+Its uid is the operator's or a dedicated warden account's, never a
+client's: the start and `--check-config` resolve every listener's uid and
+refuse a control socket whose uid is a client's, because whatever runs
+as that uid could then stop, revoke, release and unprotect every client's sandboxes
+(HS-38). `share_client_uid = true` allows it, for a machine where every
 listener runs as one uid (a desktop, a test); `--check-config` then warns
-and the start logs a warning, each naming the agents. `--check-config` also
-warns when the key is set and no agent has the control socket's uid: the
-key is not needed, and left in place it would let a later agent on that uid
-through. Its path may not be an agent's listener's
-(`--check-config` refuses that too). The router it serves is mounted on that one socket alone: an
-agent's socket keeps `/v1`, and `/control/v1/*` there is a 404 like any
+and the start logs a warning, each naming the clients. `--check-config` also
+warns when the key is set and no client has the control socket's uid: the
+key is not needed, and left in place it would let a later client on that uid
+through. Its path may not be a client's listener's
+(`--check-config` refuses that too). The router it serves is mounted on that one socket alone: a
+client's socket keeps `/v1`, and `/control/v1/*` there is a 404 like any
 path it does not know. The wall between the two is the bind and the peer's
 uid, not a check in a handler. Leave `[control]` out and the broker is
 exactly what it was.
 
 | call | what it does |
 |---|---|
-| `GET /control/v1/sandboxes` | the fleet: every agent's sandboxes that are not deleted, newest first, with name, agent, status, profile, `grants`, `persistent`, `tainted`, `revoked`, `held`, `protected`, runner, `mem_mb`, `disk_mb` (`mem_mib` and `disk_mib` beside them, the same value, as in every sandbox object), `created`, `last_used`, and `net_since` (null on `deny-all` or stopped); a held `gone` one is not in `hostsided ps` |
+| `GET /control/v1/sandboxes` | the fleet: every client's sandboxes that are not deleted, newest first, with name, client, status, profile, `grants`, `persistent`, `tainted`, `revoked`, `held`, `protected`, runner, `mem_mb`, `disk_mb` (`mem_mib` and `disk_mib` beside them, the same value, as in every sandbox object), `created`, `last_used`, and `net_since` (null on `deny-all` or stopped); a held `gone` one is not in `hostsided ps` |
 | `POST /control/v1/sandboxes/{name}/revoke` | network and capabilities revoked. A running sandbox: its proxy list is swapped to `deny-all` and its grants to `{}`; the network swap kills open tunnels and the grant swap cuts capability streams. A stopped one: its stored profile is forced to `deny-all` and its stored grants to `[]`, so the next resume starts shut. If either runner update fails, the guest is stopped instead (fail closed). The `revoked` mark is sticky. |
-| `POST /control/v1/sandboxes/{name}/stop` | the emergency stop: any running sandbox, from outside the agent. A non-persistent one is deleted by the stop, as any stop's is. With `stop_holds` (the default) a persistent one is also **held**: see below. A persistent sandbox that is already stopped is held as it lies (`changed: false`, `held: true`). The answer carries `held`. |
-| `POST /control/v1/sandboxes/{name}/unprotect` | the operator's override of an agent's protect (*Protected sandboxes*): clears `protected` under the sandbox's turn, any agent's, and the sandbox is then under the normal kept-sandbox rules again; no expiry is restored. The agent's `max_persistent` is **not** asked, so an agent left over it cannot keep another sandbox until it is under. As a release does for a held sandbox, it gives one that is past its unused days (`persistent_unused_secs` above 0) a full warning period from then, with the `warning` sent at once, rather than leaving it to an unwarned delete at the next sweep. The answer is `{"agent", "sandbox", "status", "protected": false, "changed"}`, with `changed` true only if it was protected; an unprotected sandbox is a no-op (200, nothing written), an unknown name `broker_not_found` (404) and a deleted one `broker_conflict` (409), as the other calls. |
-| `POST /control/v1/sandboxes/{name}/release` | clears the hold. The answer is `{"agent", "sandbox", "status", "held": false, "changed"}`, with `changed` true only if it was held. |
+| `POST /control/v1/sandboxes/{name}/stop` | the emergency stop: any running sandbox, from outside the client. A non-persistent one is deleted by the stop, as any stop's is. With `stop_holds` (the default) a persistent one is also **held**: see below. A persistent sandbox that is already stopped is held as it lies (`changed: false`, `held: true`). The answer carries `held`. |
+| `POST /control/v1/sandboxes/{name}/unprotect` | the operator's override of a client's protect (*Protected sandboxes*): clears `protected` under the sandbox's turn, any client's, and the sandbox is then under the normal kept-sandbox rules again; no expiry is restored. The client's `max_persistent` is **not** asked, so a client left over it cannot keep another sandbox until it is under. As a release does for a held sandbox, it gives one that is past its unused days (`persistent_unused_secs` above 0) a full warning period from then, with the `warning` sent at once, rather than leaving it to an unwarned delete at the next sweep. The answer is `{"client", "sandbox", "status", "protected": false, "changed"}`, with `changed` true only if it was protected; an unprotected sandbox is a no-op (200, nothing written), an unknown name `broker_not_found` (404) and a deleted one `broker_conflict` (409), as the other calls. |
+| `POST /control/v1/sandboxes/{name}/release` | clears the hold. The answer is `{"client", "sandbox", "status", "held": false, "changed"}`, with `changed` true only if it was held. |
 
 **The hold.** A sandbox held by a control stop is the operator's until the
-operator releases it. The agent's `resume` and `delete` of it are refused
+operator releases it. The client's `resume` and `delete` of it are refused
 with `broker_held` (409), and so is a create whose `source.from` is it (a copy
 would be a sandbox nobody holds); every other call on it behaves as on any
 stopped sandbox, and its object has `"held": true`. The sweep leaves it alone in
@@ -1893,7 +1900,7 @@ workspace-expiry limits, and disk pressure), and says so in its log, with the
 sandbox's name, once a pass; the orphan rule does not delete the guest of a
 held row the runner had lost and lists again, and if that guest runs the
 sweep stops it (its end is not counted or ledgered a second time). The daily `reminder` pauses while
-it is held (the agent can do nothing about it), and the time-limit `warning`
+it is held (the client can do nothing about it), and the time-limit `warning`
 is not sent. When the operator releases a sandbox that is past its time limit,
 or within its warning window, the limits move to a warning period from then,
 and the `warning` goes out at once, so the delete comes a full period later.
@@ -1903,7 +1910,7 @@ to delete that guest as an orphan, since the row is no longer held.
 The `stopped` notice of a held stop has
 `"held": true`; the field is left out otherwise. The mark is a column of the
 sandbox's row, so it survives a restart. Set `stop_holds = false` in
-`[control]` and a stop holds nothing: the agent may resume at once, as before
+`[control]` and a stop holds nothing: the client may resume at once, as before
 holds existed. A stop that finds its sandbox stopped already does nothing
 then, as before.
 
@@ -1934,7 +1941,7 @@ had to come down to a stop).
 Everything the socket does is kept in the private audit (*The audit*) with
 `"by": "control"`: a `profile` row for a swap or a forced close, a `grants`
 row when stored grants were cut, and a `stop` row for a stop (`reason:
-"revoke_fallback"` when it was the fallback, `held: true` when the stop held the sandbox), a `release` row for a release that cleared a hold, and a `protect` row (`protected: false`, `was: true`) for an unprotect that changed one. The agent hears the usual
+"revoke_fallback"` when it was the fallback, `held: true` when the stop held the sandbox), a `release` row for a release that cleared a hold, and a `protect` row (`protected: false`, `was: true`) for an unprotect that changed one. The client hears the usual
 notice: `done` (action `cut_network` or `cut_grants`, `by: "control"`) or
 `stopped` (reason `control`).
 
@@ -1951,7 +1958,7 @@ hostsided control unprotect <sandbox> [--config PATH | --socket PATH]
 
 The socket comes from `--socket`, else from `[control]` in `--config`
 (default `/etc/hostside/config.toml`; a config without it is told
-apart plainly). `ls` prints a table — every string of an agent's or a
+apart plainly). `ls` prints a table — every string of a client's or a
 sandbox's escaped, as `audit` prints its rows — or, with `--json`, the
 answer as it came. Anything from 400 up, or a socket that will not answer,
 is a non-zero exit with the reason on stderr.
@@ -1961,11 +1968,11 @@ is a non-zero exit with the reason on stderr.
 Counters for requests by op and status, refusals by code, sweep actions
 (`persistent_delete`, `disk_pressure_delete` for the sweep's disk-pressure
 evictions, `idle_stop`, `cut_network`, …), orphans found, creates undone,
-streams cut at the cap, unacked and stale notices, and CPU ms per agent
+streams cut at the cap, unacked and stale notices, and CPU ms per client
 this month.
 
-`hostside_refusals_total{agent,code}` has every code a call can be
-refused with (*Refusals*, and `broker_client_gone`) at 0 for every agent
+`hostside_refusals_total{client,code}` has every code a call can be
+refused with (*Refusals*, and `broker_client_gone`) at 0 for every client
 from the start, so a rule's `increase()` sees a code's first refusal.
 `broker_stream_cap` is not among them: it is a stream's last line, counted
 by `hostside_stream_truncated_total`.
@@ -1989,18 +1996,18 @@ first observation, since which steps an op takes is the code's to say.
 | `hostside_request_seconds{op}` | a call's time from its request to its answer, by the op the request counter has; a streamed answer's is to its head. Not observed: a call that asked to wait (`?wait`: a notices long-poll, a command's wait, whose time is the client's choice), and a call refused as the caller's own (any 4xx: counted in the request and refusal counters). A 5xx is observed: its caller waited for it, so a runner call that ran into its limit shows as the op's tail |
 | `hostside_step_seconds{op,step}` | each step of a call, as its `Server-Timing` named it (`runner`, `boot`, `clone`, `exec`, `files`, `stream`), whatever the call's status |
 
-When at least one agent has configured grants,
-`hostside_cap_refusals_total{agent,word}` counts the closed capability
+When at least one client has configured grants,
+`hostside_cap_refusals_total{client,word}` counts the closed capability
 service refusal words in ended sessions. The session audit keeps the same
 grant counters; no grant name is a metric label.
 
-`hostside_tainted_open{agent}` is a gauge: the agent's running
+`hostside_tainted_open{client}` is a gauge: the client's running
 sandboxes that are tainted and either not on `deny-all` or holding a grant
 whose configured `egress` is true (a profile since removed from config
-counts as not `deny-all`). Each sweep computes it with the other per-agent
+counts as not `deny-all`). Each sweep computes it with the other per-client
 gauges.
 
-`hostside_long_calls{agent}` is a gauge: the agent's long calls open
+`hostside_long_calls{client}` is a gauge: the client's long calls open
 now, out of its `long_calls_max` (*Long calls*). It is read when `/metrics` is.
 
 `hostside_foreign_sandboxes` counts the guests on a runner that are
@@ -2039,8 +2046,8 @@ word wins: a stop that finds the guest ended by its deadline is a
 | `crash` | the guest crashed, or a halt ran out of grace and it was killed (`crash`, `killed`) |
 | `host_restart` | the runner restarted under it (`runner_restart`) |
 | `halt` | the guest halted on its own, and the sweep saw it (its notice says `sweep`) |
-| `stop` | the agent's own stop |
-| `delete` | a delete of a running sandbox: the agent's, or the sweep's of an unused persistent one |
+| `stop` | the client's own stop |
+| `delete` | a delete of a running sandbox: the client's, or the sweep's of an unused persistent one |
 | `idle` | the sweep's idle stop |
 | `cut_network` | the runner would not cut its network, so the sweep stopped it, or a control revoke did (its fallback) |
 | `create_failed` | a create that failed once its guest ran (the clone, the workspace), stopped and deleted again |
@@ -2050,17 +2057,17 @@ word wins: a stop that finds the guest ended by its deadline is a
 | `other` | an end the runner gave a word the broker does not know |
 | `control` | the control socket's stop (`POST /control/v1/sandboxes/{name}/stop`); its series is there from the start only when `[control]` is configured (*Control socket*) |
 
-`hostside_commands_total{agent,outcome}` counts each command's end
+`hostside_commands_total{client,outcome}` counts each command's end
 once, whoever records it first (its stream, a wait, the watcher, a stop),
-by a closed `outcome`, every one at 0 for every agent from the start: the
+by a closed `outcome`, every one at 0 for every client from the start: the
 first that holds of `lost` (the guest ended under it), `oom`, `capped`,
 `signal` (a kill, a timeout), then `ok` (exit 0) or `nonzero`, and
 `spawn_failed` (the agent could not spawn it).
 
-`hostside_proxy_refusals_total{agent,word}` sums the refusals in each
+`hostside_proxy_refusals_total{client,word}` sums the refusals in each
 ledgered session's names (*The audit*) by the proxy's closed refusal word
 (docs/runner.md, *Refusal words*: `greeting` … `not_tls`), every one at 0 for
-every agent from the start; a word the runner gives that is none of them is
+every client from the start; a word the runner gives that is none of them is
 not counted. A `warned` count is not a refusal and is not in it. No name is a label.
 
 `hostside_control_actions_total{action}` counts what the control
@@ -2069,13 +2076,13 @@ configured: `revoke` (a swap to `deny-all`, or a stopped sandbox's stored
 profile forced closed), `revoke_stop` (a revoke whose swap the runner
 refused, and the fallback's stop), `stop` (the emergency stop, including one that only holds an already stopped sandbox), `release` (a hold cleared) and `unprotect` (a protect cleared).
 
-`hostside_create_seconds{agent}` is a histogram (`_bucket{le=…}`,
+`hostside_create_seconds{client}` is a histogram (`_bucket{le=…}`,
 `_sum`, `_count`; `le` 1, 2, 3, 5, 10, 30, 60 and `+Inf`) of a create's time
 from its request to its guest running (the disk made or copied, the boot,
 the agent's `ready`; the clone after it is not in it). Only a create that
 reached running is observed.
 
-Every label is a closed word or an agent's name.
+Every label is a closed word or a client's name.
 
 ## Tests
 
@@ -2101,7 +2108,7 @@ Every label is a closed word or an agent's name.
     and their `cap` words, status, the refusal mappings, `--check-config`.
   - `crates/broker/tests/sweep.rs`: every row of the sweep's table, notices,
     the runner's health in the metrics and every session's end by its reason.
-  - `crates/broker/tests/long_calls.rs`: the cap holds per agent, other agents and the
+  - `crates/broker/tests/long_calls.rs`: the cap holds per client, other clients and the
     broker's own calls are not counted, every kind of long call takes a
     slot, a call that ends frees it, a client that hangs up frees it at
     once, and a command whose client hangs up runs on and is recorded.
@@ -2120,7 +2127,7 @@ Every label is a closed word or an agent's name.
   an **array** (not an object) of `{request: {method, path, query, body_json | body_b64}, response:
   {status, body_json | ndjson: [lines] | body_b64}}`. There are no auth
   headers anywhere.
-  - `contract/broker/`: agent ↔ broker, recorded by running the **real**
+  - `contract/broker/`: client ↔ broker, recorded by running the **real**
     broker against the fake runner, so the two can't drift. Re-recorded on
     purpose for step 3 (`UPDATE_CONTRACT=1`).
   - `contract/runner/` (planned, not done; the directory does not exist): real runner exchanges recorded by step 2's
@@ -2148,7 +2155,7 @@ loopback that is its only way out.
 - A network request log. The proxy logs counts and refusal words alone,
   never a name a guest asked for; since 2026-11-29 (ADR-0009) it counts the
   names per session for the private audit (*The audit*), and since
-  2026-12-09 (ADR-0010) the same counts go to the sandbox's own agent on
+  2026-12-09 (ADR-0010) the same counts go to the sandbox's own client on
   request (*The network counts*): never their addresses, times or bytes,
   and no request one by one.
 - Approvals for widening a profile.
@@ -2183,10 +2190,10 @@ loopback that is its only way out.
   3. builds and test runs `detach: true`, read with `?wait=<s>`, the command
      list and `?tail_bytes`, so that no single call has to last as long as
      the build.
-- **Calls from one agent are alike.** The broker doesn't care which of an
-  agent's processes creates a sandbox or switches its network.
-- **One sandbox, one owner.** Who owns a sandbox within an agent is the
-  client's rule; the broker only knows the agent.
+- **Calls from one client are alike.** The broker doesn't care which of a
+  client's processes creates a sandbox or switches its network.
+- **One sandbox, one owner.** Who owns a sandbox within a client is the
+  client's rule; the broker only knows the client.
 - **Output from the VM is untrusted.** A client should cap it and label it
   untrusted before any model sees it.
 

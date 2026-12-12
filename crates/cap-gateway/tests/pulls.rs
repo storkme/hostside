@@ -163,7 +163,7 @@ allow_headers = ["content-type", "accept"]
 body_keys = ["body"]
 ceiling = { per_day = 1000, per_minute = 600, concurrent = 8, body_max_bytes = 65536, response_max_bytes = 1048576 }
 
-# The same operation as pr.read, for another agent's branches.
+# The same operation as pr.read, for another client's branches.
 [capabilities."pr.read.other"]
 kind = "http_route"
 upstream = "hub"
@@ -261,7 +261,7 @@ impl Rig {
 
     /// Registers this process's uid as slot 3, as the runner would a guest's front.
     async fn grant(&self, grants: Value) {
-        let principal = Principal { agent: "agent-a".into(), sandbox: "sw-agent-a-7".into(), session: "s-41".into() };
+        let principal = Principal { client: "agent-a".into(), sandbox: "sw-agent-a-7".into(), session: "s-41".into() };
         self.reg.set(3, uid(), principal, grants).await.unwrap();
     }
 
@@ -669,14 +669,14 @@ async fn a_pull_request_one_grant_was_admitted_to_is_not_thereby_anothers() {
     assert_eq!(rig.hub.seen().len(), before);
     assert_eq!(rig.send("POST", &open, &[], br#"{"title":"t","head":"bot/agent-a/fix","base":"main"}"#).await.status, 200);
 
-    // The other agent's grant is the mirror of it.
+    // The other client's grant is the mirror of it.
     rig.grant(narrowed("bot/agent-b/")).await;
     assert_eq!(rig.get(&read(22)).await.status, 200);
     assert_eq!(rig.get(&read(21)).await.refusal(), (403, "scope"));
 
     // A grant cannot widen the prefix, or name one on a capability that has none.
     for (cap, scope) in [("pr.read", json!({"repos": [REPO], "branch_prefix": "feature/"})), ("pr.read", json!({"repos": [REPO], "branch_prefix": "bo"})), ("notes.post", json!({"branch_prefix": "bot/"}))] {
-        let refused = rig.reg.set(3, uid(), Principal { agent: "agent-a".into(), sandbox: "sw-agent-a-7".into(), session: "s-42".into() }, json!({ cap: { "scope": scope } })).await;
+        let refused = rig.reg.set(3, uid(), Principal { client: "agent-a".into(), sandbox: "sw-agent-a-7".into(), session: "s-42".into() }, json!({ cap: { "scope": scope } })).await;
         assert!(refused.is_err(), "{cap} {scope}");
     }
 }

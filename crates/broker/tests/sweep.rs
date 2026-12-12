@@ -24,10 +24,10 @@ fn kinds(ns: &[Value]) -> Vec<String> {
         .collect()
 }
 
-async fn ack_all(h: &H, agent: &str) {
-    for n in h.notices(agent).await {
+async fn ack_all(h: &H, client: &str) {
+    for n in h.notices(client).await {
         let r = h
-            .call(agent, "POST", &format!("/v1/notices/{}/ack", n["id"]), None)
+            .call(client, "POST", &format!("/v1/notices/{}/ack", n["id"]), None)
             .await;
         assert_eq!(r.status, 204);
     }
@@ -284,9 +284,9 @@ async fn a_guest_running_behind_the_tables_back_is_stopped_and_ledgered() {
         )
         .await;
     h.stop("chatbot-a", &name).await;
-    let usage = |h: &H, agent: &str| {
+    let usage = |h: &H, client: &str| {
         h.sql::<i64>(&format!(
-            "SELECT COALESCE(SUM(cpu_ms), 0) FROM usage WHERE agent = '{agent}'"
+            "SELECT COALESCE(SUM(cpu_ms), 0) FROM usage WHERE agent = '{client}'"
         ))
     };
     assert_eq!(usage(&h, "chatbot-a"), 1433);
@@ -308,7 +308,7 @@ async fn a_guest_running_behind_the_tables_back_is_stopped_and_ledgered() {
     assert_eq!(h.status_of(&name), "stopped");
     assert!(
         h.notices("chatbot-a").await.is_empty(),
-        "nothing changed that the agent could see"
+        "nothing changed that the client could see"
     );
     h.sweep(0).await;
     assert_eq!(
@@ -756,15 +756,15 @@ async fn stale_creates_fail_and_stale_notices_count() {
     h.sweep(17 * MIN).await;
     let m = h.metrics().await;
     assert!(
-        m.contains("hostside_stale_notices{agent=\"assistant\"} 1"),
+        m.contains("hostside_stale_notices{client=\"assistant\"} 1"),
         "{m}"
     );
     assert!(
-        m.contains("hostside_unacked_notices{agent=\"assistant\"} 1"),
+        m.contains("hostside_unacked_notices{client=\"assistant\"} 1"),
         "{m}"
     );
     assert!(
-        m.contains("hostside_cpu_ms_month{agent=\"assistant\"} 1433"),
+        m.contains("hostside_cpu_ms_month{client=\"assistant\"} 1433"),
         "{m}"
     );
     assert_eq!(h.sql::<i64>("SELECT stale_logged FROM notices"), 1);
@@ -860,7 +860,7 @@ async fn every_sessions_end_is_counted_by_its_reason() {
     let counted = |m: &str| ends(m).into_iter().filter(|(_, n)| *n > 0).collect::<Vec<_>>();
     let one = |w: &str| (w.to_string(), 1);
 
-    // The agent's stop, and its delete of a running sandbox.
+    // The client's stop, and its delete of a running sandbox.
     let kept = h.create("assistant", json!({"persistent": true})).await;
     h.stop("assistant", &kept).await;
     let gone = h.create("assistant", json!({})).await;
@@ -1008,10 +1008,10 @@ async fn the_snapshot_expiry_holds_without_the_idle_one() {
     assert!(!h.fake.lock().unwrap().vms.contains_key(&vm));
 }
 
-/// A per-agent override: the global default deletes after a day; the
-/// agent's own 0 keeps its sandboxes for good.
+/// A per-client override: the global default deletes after a day; the
+/// client's own 0 keeps its sandboxes for good.
 #[tokio::test]
-async fn an_agent_may_opt_out_of_the_idle_expiry() {
+async fn a_client_may_opt_out_of_the_idle_expiry() {
     let h = start_with(|s| {
         let s = s.replace("persistent_unused_secs = 604800", "persistent_unused_secs = 86400");
         // The two bots' blocks are identical but for their names, and
@@ -1120,10 +1120,10 @@ async fn disk_pressure_on_total_disk_bytes() {
     assert_eq!(actions(&h.metrics().await)["disk_pressure_delete"], 1);
 }
 
-/// An agent with `evictable = false` is skipped; the next-oldest evictable
+/// A client with `evictable = false` is skipped; the next-oldest evictable
 /// goes instead.
 #[tokio::test]
-async fn a_protected_agent_is_not_evicted() {
+async fn a_protected_client_is_not_evicted() {
     let h = start_with(|s| {
         let s = with_reclaim(
             s,
@@ -1157,7 +1157,7 @@ async fn a_protected_agent_is_not_evicted() {
     assert_eq!(actions(&h.metrics().await)["disk_pressure_delete"], 1);
     assert!(
         h.notices("chatbot-a").await.iter().all(|n| n["action"] != json!("delete")),
-        "the protected agent hears of no eviction"
+        "the protected client hears of no eviction"
     );
 }
 
@@ -1210,11 +1210,11 @@ async fn the_eviction_cap_holds_per_pass() {
     .await;
     let mut names = vec![];
     for i in 0..6 {
-        let agent = if i < 3 { "chatbot-a" } else { "chatbot-b" };
+        let client = if i < 3 { "chatbot-a" } else { "chatbot-b" };
         let n = h
-            .create(agent, json!({"persistent": true, "profile": "github", "disk_mb": 512}))
+            .create(client, json!({"persistent": true, "profile": "github", "disk_mb": 512}))
             .await;
-        h.stop(agent, &n).await;
+        h.stop(client, &n).await;
         // The oldest is the first made.
         used_ago(&h, &n, (16 - i) * HOUR);
         names.push(n);
@@ -1248,19 +1248,19 @@ async fn the_eviction_cap_holds_per_pass() {
         "relieved: 9 GiB free is over the 3 GiB trigger"
     );
 }
-/// A row of an agent no longer in config (the config was edited under a
+/// A row of a client no longer in config (the config was edited under a
 /// running table): the sweep judges it by the global default and by
 /// `evictable`'s default, and never stops the sweep.
 #[tokio::test]
-async fn a_row_of_a_removed_agent_is_judged_by_the_defaults() {
+async fn a_row_of_a_removed_client_is_judged_by_the_defaults() {
     let h = start().await;
     let name = h
         .create("chatbot-b", json!({"persistent": true, "profile": "github"}))
         .await;
     h.stop("chatbot-b", &name).await;
     used_ago(&h, &name, 8 * DAY);
-    // The config edit that drops the agent, under a table that keeps its
-    // row: the agent column points at no `[agents.x]` any more.
+    // The config edit that drops the client, under a table that keeps its
+    // row: the client column points at no `[clients.x]` any more.
     h.sql_exec(
         "UPDATE sandboxes SET agent = 'moved' WHERE name = ?1",
         rusqlite::params![name],
@@ -1270,11 +1270,11 @@ async fn a_row_of_a_removed_agent_is_judged_by_the_defaults() {
 }
 
 #[tokio::test]
-async fn an_agent_with_idle_secs_zero_stays_running_past_global_idle() {
+async fn a_client_with_idle_secs_zero_stays_running_past_global_idle() {
     let h = start_with(|s| {
         s.replace(
-            "[agents.chatbot-a]\n",
-            "[agents.chatbot-a]\nidle_secs = 0\n",
+            "[clients.chatbot-a]\n",
+            "[clients.chatbot-a]\nidle_secs = 0\n",
         )
     })
     .await;
@@ -1293,11 +1293,11 @@ async fn an_agent_with_idle_secs_zero_stays_running_past_global_idle() {
 }
 
 #[tokio::test]
-async fn an_agent_with_idle_secs_zero_still_has_open_network_cut() {
+async fn a_client_with_idle_secs_zero_still_has_open_network_cut() {
     let h = start_with(|s| {
         s.replace(
-            "[agents.chatbot-a]\n",
-            "[agents.chatbot-a]\nidle_secs = 0\n",
+            "[clients.chatbot-a]\n",
+            "[clients.chatbot-a]\nidle_secs = 0\n",
         )
     })
     .await;
@@ -1319,11 +1319,11 @@ async fn an_agent_with_idle_secs_zero_still_has_open_network_cut() {
 }
 
 #[tokio::test]
-async fn an_agent_with_custom_positive_idle_secs_uses_its_own_threshold() {
+async fn a_client_with_custom_positive_idle_secs_uses_its_own_threshold() {
     let h = start_with(|s| {
         s.replace(
-            "[agents.chatbot-a]\n",
-            "[agents.chatbot-a]\nidle_secs = 3600\n",
+            "[clients.chatbot-a]\n",
+            "[clients.chatbot-a]\nidle_secs = 3600\n",
         )
     })
     .await;
@@ -1356,7 +1356,7 @@ async fn a_row_whose_runner_left_the_config_does_not_stop_the_sweep() {
     h.sweep(10 * MIN + SLACK).await;
     assert_eq!(h.status_of(&other), "deleted", "stopped for idle and, not being kept, deleted");
     assert_eq!(h.status_of(&orphan), "running", "left as it is: its guest cannot be reached");
-    // The agent's own call on it is answered, as a failure of what is behind the broker.
+    // The client's own call on it is answered, as a failure of what is behind the broker.
     let r = h.call("assistant", "POST", &sb(&orphan, "/stop"), None).await;
     assert_eq!((r.status, r.code().as_str()), (502, "broker_upstream"), "{}", r.json());
     let r = h.call("assistant", "DELETE", &sb(&orphan, ""), None).await;

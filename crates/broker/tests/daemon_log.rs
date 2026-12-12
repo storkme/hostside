@@ -82,7 +82,7 @@ async fn a_sandbox_with_no_daemon_answers_as_an_unknown_command_does() {
     let r = h.call("assistant", "GET", &sb(&name, "/commands/c-99/logs"), None).await;
     assert_eq!((r.status, r.code().as_str()), (404, "broker_not_found"));
     // An older guest's agent has no such id either (the fake answers `no_such_command` as it does):
-    // that is this answer, not a 500. Another agent's sandbox is none of ours.
+    // that is this answer, not a 500. Another client's sandbox is none of ours.
     let r = h.call("chatbot-a", "GET", &daemon_path(&name), None).await;
     assert_eq!((r.status, r.code().as_str()), (404, "broker_not_found"));
     // A stopped sandbox has no guest to read: as a command's logs say.

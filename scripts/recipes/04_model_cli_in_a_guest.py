@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Recipe 4: a model CLI in a deny-all guest, with the model API and the agent's tools, and no key of its own.
+"""Recipe 4: a model CLI in a deny-all guest, with the model API and the client's tools, and no key of its own.
 
 The guest runs Anthropic's CLI (the stack's HOSTSIDE_CLAUDE_BIN) against the gateway: `model.messages` is a route to the
-model API, with the API key in a file only the gateway reads (the CLI is given a dummy), and `tools.mcp` is the agent's
+model API, with the API key in a file only the gateway reads (the CLI is given a dummy), and `tools.mcp` is the client's
 own tool server (recipe 3). Here the model is the stack's stand-in, which scripts one tool call and then repeats the
 tool's answer. On a stack started with HOSTSIDE_HOLD_MODEL_* (a real model API) this recipe refuses to run (exit 2): it
 asserts the stand-in's echo and would spend money.
@@ -36,8 +36,8 @@ try:
                    --mcp-config mcp.json --strict-mcp-config --allowedTools mcp__bot__whoami --output-format json < /dev/null""", 200000)
         result = json.loads(out.strip().splitlines()[0]).get("result", "") if code == 0 and out.strip() else ""
         say("  the CLI said: " + result)
-        expect(sb.name in result and "caller vm" in result, "the model asked for the agent's tool, the gateway carried the call, the CLI told the answer", err[-200:])
-        expect(any(m == "tools/call" for _, m, _ in tools.seen), "the agent's own server saw the tools/call, from the gateway's uid", str(tools.seen[-3:]))
+        expect(sb.name in result and "caller vm" in result, "the model asked for the client's tool, the gateway carried the call, the CLI told the answer", err[-200:])
+        expect(any(m == "tools/call" for _, m, _ in tools.seen), "the client's own server saw the tools/call, from the gateway's uid", str(tools.seen[-3:]))
         code, out, _ = sb.run("env | grep -c -i -E 'sk-ant|sk-mock' || true")
         expect(out.strip() == "0", "a fresh shell in the guest holds no model key", out)
 finally:

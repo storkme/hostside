@@ -1,4 +1,4 @@
-//! Contract fixtures: contract/broker/ is agent <-> broker, recorded by
+//! Contract fixtures: contract/broker/ is client <-> broker, recorded by
 //! driving the REAL broker against the fake runner. The files are golden: a
 //! run that differs fails. `UPDATE_CONTRACT=1 cargo test --test contract`
 //! rewrites them.
@@ -42,8 +42,8 @@ fn ndjson_lines(body: &[u8]) -> Vec<Value> {
         .collect()
 }
 
-/// Records agent <-> broker exchanges as a top-level array of `{request,
-/// response}`, with the agent each request came from and its listener (always
+/// Records client <-> broker exchanges as a top-level array of `{request,
+/// response}`, with the client each request came from and its listener (always
 /// `unix` since the TCP listener went; the key stays so the files keep their
 /// shape). There are no auth headers. Query values are recorded decoded.
 struct Rec<'h> {
@@ -114,8 +114,8 @@ impl<'h> Rec<'h> {
         Rec { h, steps: vec![] }
     }
 
-    async fn step(&mut self, agent: &str, req: Req<'_>) -> Resp {
-        let resp = self.h.try_send(agent, &req).await.unwrap();
+    async fn step(&mut self, client: &str, req: Req<'_>) -> Resp {
+        let resp = self.h.try_send(client, &req).await.unwrap();
         let (path, q) = req.path.split_once('?').unwrap_or((req.path, ""));
         let query: Map<String, Value> = q
             .split('&')
@@ -125,7 +125,7 @@ impl<'h> Rec<'h> {
                 (k.to_string(), json!(decode(v)))
             })
             .collect();
-        let mut rq = json!({"agent": agent, "listener": "unix",
+        let mut rq = json!({"client": client, "listener": "unix",
                             "method": req.method, "path": path, "query": query});
         if !req.body.is_empty() {
             match req.ctype {
@@ -182,7 +182,7 @@ fn repo() -> PathBuf {
     broker.parent().and_then(|crates| crates.parent()).expect("crates/broker is two below the root").to_path_buf()
 }
 
-/// The agents' real profiles and deploy/config.toml's caps, so the fixtures
+/// The clients' real profiles and deploy/config.toml's caps, so the fixtures
 /// show what clients will meet rather than the tight test config.
 fn real_config(s: String) -> String {
     let s = s
@@ -434,9 +434,9 @@ async fn bot_flow() {
 
 /// The refusal codes and the new exchanges the other scenarios don't reach.
 /// Recorded with 4 KiB upload and stream caps, so `broker_too_large` and
-/// `broker_stream_cap` fit in a fixture, and one long call an agent
+/// `broker_stream_cap` fit in a fixture, and one long call a client
 /// (2026-11-14, `long_calls_max`), so the refusal past it does. The CPU
-/// budget is last: past it, nothing of the agent's group runs. Every
+/// budget is last: past it, nothing of the client's group runs. Every
 /// `cap` word a client can meet is here (`persistent` and `cpu_month` from a
 /// second broker, where the workspaces cap is not in their way).
 #[tokio::test]
@@ -550,7 +550,7 @@ async fn bot_refusals() {
     .await;
     h.fake.lock().unwrap().stdout_bytes = 0;
     // Past `long_calls_max` (1 here): an attached stream of a command that
-    // runs until this test lets it go holds the agent's one slot, so a logs
+    // runs until this test lets it go holds the client's one slot, so a logs
     // stream is refused before the agent is asked.
     h.fake.lock().unwrap().programs.insert("e2e".into(), Program::Held { stdout: b"0\n".to_vec(), exit: 0 });
     let id = h.sql::<String>("SELECT id FROM commands ORDER BY rowid DESC LIMIT 1");
@@ -664,12 +664,12 @@ async fn bot_refusals() {
     rec.finish("bot-refusals");
 }
 
-/// A create whose grant the host refused (HS-9): the agent's own grant and
+/// A create whose grant the host refused (HS-9): the client's own grant and
 /// the gateway's closed word come back as `broker_grant_refused`, never a
 /// name the create did not ask for. A create that names no grant is made with
 /// capabilities on all the same, and a runner without them fails it as any
 /// other runner failure. The word is a create's alone: a resume refused for a
-/// grant is answered as it was before, `boot_failed`. The agent is `chatbot-a`
+/// grant is answered as it was before, `boot_failed`. The client is `chatbot-a`
 /// with the grants deploy/config.toml has commented out (its runner example
 /// has capabilities off), written here.
 #[tokio::test]
@@ -677,14 +677,14 @@ async fn bot_grant_refused() {
     let h = start_with(|s| {
         format!(
             "{}\n\
-            [agents.chatbot-a.scopes.repo]\n\
+            [clients.chatbot-a.scopes.repo]\n\
             repos = [\"example-org/example-repo\"]\n\
-            [agents.chatbot-a.grants.\"git.fetch\"]\n\
+            [clients.chatbot-a.grants.\"git.fetch\"]\n\
             scope = \"repo\"\n\
-            [agents.chatbot-a.grants.\"git.push\"]\n\
+            [clients.chatbot-a.grants.\"git.push\"]\n\
             scope = \"repo\"\n\
             limits = {{ per_minute = 5 }}\n\
-            [agents.chatbot-a.grants.\"github.pr\"]\n\
+            [clients.chatbot-a.grants.\"github.pr\"]\n\
             scope = \"repo\"\n",
             real_config(s)
         )
@@ -709,7 +709,7 @@ async fn bot_grant_refused() {
     // The runner names a grant the create did not ask for: today's 502, nothing of the name.
     h.fake.lock().unwrap().fail_on = refused("grant_refused", "capability registration failed: the gateway refused a grant", Some("github.pr"));
     rec.step("chatbot-a", post("/v1/sandboxes", create)).await;
-    // A create that names no grant still has capabilities on (the agent has grants, to add while
+    // A create that names no grant still has capabilities on (the client has grants, to add while
     // it runs): the runner without them fails it, 502 with the runner's code.
     h.fake.lock().unwrap().fail_on = refused("no_capabilities", "capabilities are not configured on this runner", None);
     rec.step("chatbot-a", post("/v1/sandboxes", json!({"task": "push", "persistent": true}))).await;

@@ -35,7 +35,7 @@ not name, a bundle, a memory, a disk, a vCPU count or a session length the
 runner refuses, all pass them and fail at the first create.
 `hostside-check` runs the three checks, then reads the files together and
 names each mistake by its file and key (`error: /etc/hostside/config.toml:
-agents.assistant.grants."git.puush": not on the gateway's menu (has: …)`),
+clients.assistant.grants."git.puush": not on the gateway's menu (has: …)`),
 and must end `hostside-check: no errors` before anything starts. It takes
 the installed paths by default; `--broker`, `--runner` and `--gateway` name
 others, and a runner or gateway file that is not there is no error (a note
@@ -43,7 +43,7 @@ says which checks were skipped).
 
 ## 1. Run commands
 
-One client, `assistant`: in the config, one agent. It gets sandboxes with
+One client, `assistant`: in the config, one client. It gets sandboxes with
 no network and no capability. Two programs: the broker, which the client
 talks to, and the runner, which boots the microVMs.
 
@@ -56,7 +56,7 @@ socket = "/run/hostside-runner/api.sock"
 
 [budgets.default]
 
-[agents.assistant]
+[clients.assistant]
 budget = "default"
 listen = { path = "/run/hostside/assistant/api.sock", uid = "assistant" }
 timeout_default_ms = 300000   # 5 min: a create without --timeout; at most timeout_max_ms
@@ -64,16 +64,16 @@ timeout_default_ms = 300000   # 5 min: a create without --timeout; at most timeo
 
 - `db_path`: the broker's database, in the directory systemd gives the service (`StateDirectory=hostside`, so `/var/lib/hostside`).
 - `[runners.main] socket`: where the runner listens. The same path as the runner's `listen.path`.
-- `[budgets.default]`: a budget. Empty, it sets no cap; every agent must name one.
-- `[agents.assistant]`: one client. `listen` is its own socket, and `uid` the only user that may connect to it: the socket is the client's identity, and there is no token.
+- `[budgets.default]`: a budget. Empty, it sets no cap; every client must name one.
+- `[clients.assistant]`: one client. `listen` is its own socket, and `uid` the only user that may connect to it: the socket is the client's identity, and there is no token.
 
 The keys the file leaves out have defaults: a session may run 30 minutes in
 all, extends included, and one extend adds at most 10 (`timeout_max_ms`,
 `extend_max_ms`). A create without `--timeout` lives 5 minutes, unless
 `timeout_default_ms` says otherwise.
 
-`hostsided --check-config /etc/hostside/config.toml` prints the most this agent may ask:
-`agents: assistant 24 (1024 MiB mem, 4096 MiB disk, 8 workspaces, runner main); 24 long calls in all`.
+`hostsided --check-config /etc/hostside/config.toml` prints the most this client may ask:
+`clients: assistant 24 (1024 MiB mem, 4096 MiB disk, 8 workspaces, runner main); 24 long calls in all`.
 A sandbox is 512 MiB of memory and a 2048 MiB disk unless the create asks
 otherwise, and its network is `deny-all`: no hostname at all.
 
@@ -107,7 +107,7 @@ raises it.
 d /run/hostside/assistant  2750 hostside assistant -
 ```
 
-The client's socket directory, one line per agent, which goes in
+The client's socket directory, one line per client, which goes in
 `/etc/tmpfiles.d/hostside-clients.conf`: the install wrote that file
 as a commented template and never replaces it, and `assistant` is a user
 you make. (`/run/hostside` itself is the program's line, in the
@@ -147,7 +147,7 @@ profiles.deps-npm = { allow = ["registry.npmjs.org"] }
 ```
 
 - `profiles.<name>`: a named list of hosts. The proxy on the host lets the guest reach these and refuses every other.
-- `widen = "own-profiles"`: a running sandbox may move between `deny-all` and the agent's own profiles. The default, `tighten-only`, lets it only narrow.
+- `widen = "own-profiles"`: a running sandbox may move between `deny-all` and the client's own profiles. The default, `tighten-only`, lets it only narrow.
 
 The file also carries commented profiles other installs asked for
 (Playwright's browser CDN, Prisma's engines, a rustup toolchain), each with
@@ -222,7 +222,7 @@ starts it with (deploy/hostside-gateway.service).
 
 `/run/hostside-gateway`, the gateway's socket directory, is the program's own
 tmpfiles line, in the `/etc/tmpfiles.d/hostside-gateway.conf` the install put in
-place; the example adds none for it. (A host agent that called the gateway
+place; the example adds none for it. (A host caller that called the gateway
 itself would have its directory's line in
 `/etc/tmpfiles.d/hostside-gateway-callers.conf`: [config-cookbook.md](config-cookbook.md),
 setup 5.)
@@ -240,30 +240,30 @@ sockets, the gateway's `[listen]` paths.
 
 `examples/03-open-a-pull-request/config.toml` adds:
 ```toml
-[agents.assistant.scopes.pr]
+[clients.assistant.scopes.pr]
 repos = ["example-org/example-repo"]
 branch_prefix = "bot/"
 
-[agents.assistant.grants."git.fetch"]
+[clients.assistant.grants."git.fetch"]
 scope = { repos = ["example-org/example-repo"] }
 
-[agents.assistant.grants."git.push"]
+[clients.assistant.grants."git.push"]
 scope = "pr"
 
-[agents.assistant.grants."github.pr"]
+[clients.assistant.grants."github.pr"]
 scope = "pr"
 ```
 
-A grant gives this agent's sandboxes one capability of the menu, narrowed
+A grant gives this client's sandboxes one capability of the menu, narrowed
 by `scope`: here one repository, and branches under `bot/`. The names must
 be the menu's. Two grants share one scope, so it is named once in
-`[agents.assistant.scopes.pr]` and they take it as `scope = "pr"`. Neither
+`[clients.assistant.scopes.pr]` and they take it as `scope = "pr"`. Neither
 program can see a name that is not on the menu, each reading its own file
 alone: `hostside-check` reads the two together and says so (the runner's
-file too, which must have capabilities on for an agent with grants).
+file too, which must have capabilities on for a client with grants).
 
 A create names the grants it wants. With none named it gets none here:
-this agent has no `default_grant_set`.
+this client has no `default_grant_set`.
 
 ```sh
 box=$(sudo -u assistant hostside new --task pr --grant git.fetch --grant git.push --grant github.pr)
@@ -318,12 +318,12 @@ it sends leaves for the provider whatever the network profile.
 bundles = { claude-bundle = "/var/lib/hostside-runner/images/claude-bundle.ext4" }
 ```
 
-`bundle = "claude-bundle"` in `[agents.assistant]` names it, and the grant
+`bundle = "claude-bundle"` in `[clients.assistant]` names it, and the grant
 turns the route on:
 
 `examples/04-model-cli/config.toml` adds:
 ```toml
-[agents.assistant.grants."model.messages"]
+[clients.assistant.grants."model.messages"]
 ```
 
 The grant has no scope: the route names no repository. What the client sets

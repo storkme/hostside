@@ -37,6 +37,8 @@ pub const TARGET_MAX: usize = 256;
 /// where it is made; this is the store's own bound).
 pub const SHORT_MAX: usize = 160;
 
+// HS-86: the Rust side says `client`, but every `agent` column below keeps its name, with no
+// migration: a renamed column would make a rollback to the previous release fail on this database.
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS daily_usage(
   day INTEGER NOT NULL, agent TEXT NOT NULL, capability TEXT NOT NULL, count INTEGER NOT NULL,
@@ -55,7 +57,7 @@ pub struct AuditRow {
     pub ts_ms: i64,
     /// `vm` or `host`.
     pub caller: &'static str,
-    pub agent: String,
+    pub client: String,
     pub sandbox: String,
     pub session: String,
     /// A menu name, or `(others)`.
@@ -78,16 +80,16 @@ pub struct AuditRow {
 }
 
 enum Cmd {
-    Take { day: i64, agent: String, cap: String, limit: u64, reply: oneshot::Sender<bool> },
+    Take { day: i64, client: String, cap: String, limit: u64, reply: oneshot::Sender<bool> },
     /// A unit taken for a caller that left before it heard so.
-    GiveBack { day: i64, agent: String, cap: String },
-    Used { day: i64, agent: String, reply: oneshot::Sender<BTreeMap<String, u64>> },
+    GiveBack { day: i64, client: String, cap: String },
+    Used { day: i64, client: String, reply: oneshot::Sender<BTreeMap<String, u64>> },
     Audit(Box<AuditRow>),
     Prune { before_ms: i64, before_day: i64 },
     Flush(oneshot::Sender<()>),
 }
 
-/// The minute being counted, and the refusal rows each caller (agent,
+/// The minute being counted, and the refusal rows each caller (client,
 /// sandbox) has sent in it.
 type RefusalRows = (i64, HashMap<(String, String), u32>);
 
@@ -165,7 +167,7 @@ struct Taking<'a> {
     store: &'a Store,
     rx: oneshot::Receiver<bool>,
     day: i64,
-    agent: &'a str,
+    client: &'a str,
     cap: &'a str,
     heard: bool,
 }
@@ -180,7 +182,7 @@ impl Drop for Taking<'_> {
         // has, the answer is here, and giving the unit back is this side's.
         self.rx.close();
         if let Ok(true) = self.rx.try_recv() {
-            let back = Cmd::GiveBack { day: self.day, agent: self.agent.into(), cap: self.cap.into() };
+            let back = Cmd::GiveBack { day: self.day, client: self.client.into(), cap: self.cap.into() };
             if self.store.tx.try_send(back).is_err() {
                 self.store.lost_units.one();
             }
@@ -227,32 +229,32 @@ impl Store {
         Ok(store)
     }
 
-    /// Takes one unit of `agent`'s day for `cap` if fewer than `limit` are
+    /// Takes one unit of `client`'s day for `cap` if fewer than `limit` are
     /// taken. A store that cannot answer refuses: the quota fails closed.
     ///
     /// `true` is a unit taken and heard of. A caller that drops this future
     /// before it answers has taken nothing: a unit the store had already
     /// counted for it is given back (`Taking`), so no unit is spent that no
     /// call and no row accounts for.
-    pub async fn take(&self, agent: &str, cap: &str, limit: u64) -> bool {
+    pub async fn take(&self, client: &str, cap: &str, limit: u64) -> bool {
         if limit == 0 {
             return false;
         }
         let day = today();
         let (reply, rx) = oneshot::channel();
-        if self.tx.try_send(Cmd::Take { day, agent: agent.into(), cap: cap.into(), limit, reply }).is_err() {
+        if self.tx.try_send(Cmd::Take { day, client: client.into(), cap: cap.into(), limit, reply }).is_err() {
             return false;
         }
-        let mut asked = Taking { store: self, rx, day, agent, cap, heard: false };
+        let mut asked = Taking { store: self, rx, day, client, cap, heard: false };
         let took = (&mut asked.rx).await.unwrap_or(false);
         asked.heard = true;
         took
     }
 
-    /// What `agent` has taken today, by capability.
-    pub async fn used_today(&self, agent: &str) -> BTreeMap<String, u64> {
+    /// What `client` has taken today, by capability.
+    pub async fn used_today(&self, client: &str) -> BTreeMap<String, u64> {
         let (reply, rx) = oneshot::channel();
-        if self.tx.try_send(Cmd::Used { day: today(), agent: agent.into(), reply }).is_err() {
+        if self.tx.try_send(Cmd::Used { day: today(), client: client.into(), reply }).is_err() {
             return BTreeMap::new();
         }
         rx.await.unwrap_or_default()
@@ -270,7 +272,7 @@ impl Store {
             if seen.0 != minute {
                 *seen = (minute, HashMap::new());
             }
-            let n = seen.1.entry((row.agent.clone(), row.sandbox.clone())).or_default();
+            let n = seen.1.entry((row.client.clone(), row.sandbox.clone())).or_default();
             *n += 1;
             if *n > REFUSAL_ROWS_PER_MINUTE {
                 return;
@@ -343,8 +345,8 @@ impl Store {
     }
 }
 
-fn give_back(conn: &Connection, day: i64, agent: &str, cap: &str, lost: &Lost) {
-    let back = conn.execute("UPDATE daily_usage SET count = count - 1 WHERE day = ?1 AND agent = ?2 AND capability = ?3 AND count > 0", params![day, agent, cap]);
+fn give_back(conn: &Connection, day: i64, client: &str, cap: &str, lost: &Lost) {
+    let back = conn.execute("UPDATE daily_usage SET count = count - 1 WHERE day = ?1 AND agent = ?2 AND capability = ?3 AND count > 0", params![day, client, cap]);
     if back.is_err() {
         lost.one();
     }
@@ -353,26 +355,26 @@ fn give_back(conn: &Connection, day: i64, agent: &str, cap: &str, lost: &Lost) {
 fn run(conn: Connection, rx: mpsc::Receiver<Cmd>, lost_write: &Lost, lost_units: &Lost) {
     for cmd in rx {
         match cmd {
-            Cmd::Take { day, agent, cap, limit, reply } => {
+            Cmd::Take { day, client, cap, limit, reply } => {
                 let took = conn
                     .execute(
                         "INSERT INTO daily_usage(day, agent, capability, count) VALUES(?1, ?2, ?3, 1)
                          ON CONFLICT(day, agent, capability) DO UPDATE SET count = count + 1 WHERE count < ?4",
-                        params![day, agent, cap, limit.min(i64::MAX as u64) as i64],
+                        params![day, client, cap, limit.min(i64::MAX as u64) as i64],
                     )
                     .map(|n| n == 1)
                     .unwrap_or(false);
                 // Nobody to tell: the caller hung up while this was asked, so the
                 // call was never sent and nothing will say the unit was taken.
                 if reply.send(took).is_err() && took {
-                    give_back(&conn, day, &agent, &cap, lost_units);
+                    give_back(&conn, day, &client, &cap, lost_units);
                 }
             }
-            Cmd::GiveBack { day, agent, cap } => give_back(&conn, day, &agent, &cap, lost_units),
-            Cmd::Used { day, agent, reply } => {
+            Cmd::GiveBack { day, client, cap } => give_back(&conn, day, &client, &cap, lost_units),
+            Cmd::Used { day, client, reply } => {
                 let mut out = BTreeMap::new();
                 if let Ok(mut st) = conn.prepare_cached("SELECT capability, count FROM daily_usage WHERE day = ?1 AND agent = ?2") {
-                    if let Ok(rows) = st.query_map(params![day, agent], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))) {
+                    if let Ok(rows) = st.query_map(params![day, client], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))) {
                         for (cap, n) in rows.flatten() {
                             out.insert(cap, n.max(0) as u64);
                         }
@@ -385,15 +387,15 @@ fn run(conn: Connection, rx: mpsc::Receiver<Cmd>, lost_write: &Lost, lost_units:
                 // a row is never a caller's to fill (an earlier review found this).
                 let target: String = row.target.chars().take(TARGET_MAX).collect();
                 let short = |s: &str| -> String { s.chars().take(SHORT_MAX).collect() };
-                let (agent, sandbox, session, capability, method, outcome) =
-                    (short(&row.agent), short(&row.sandbox), short(&row.session), short(&row.capability), short(&row.method), short(&row.outcome));
+                let (client, sandbox, session, capability, method, outcome) =
+                    (short(&row.client), short(&row.sandbox), short(&row.session), short(&row.capability), short(&row.method), short(&row.outcome));
                 let kept = conn.execute(
                     "INSERT INTO cap_audit(ts_ms, caller, agent, sandbox, session, capability, method, target, outcome, end, status, duration_ms, req_bytes, resp_bytes)
                      VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                     params![
                         row.ts_ms,
                         row.caller,
-                        agent,
+                        client,
                         sandbox,
                         session,
                         capability,
@@ -429,7 +431,7 @@ fn end_word(s: &str) -> &'static str {
 /// What `hostside-gateway audit` asks for.
 #[derive(Debug, Default)]
 pub struct Query {
-    pub agent: Option<String>,
+    pub client: Option<String>,
     pub sandbox: Option<String>,
     pub since_ms: i64,
     pub limit: u32,
@@ -446,11 +448,11 @@ pub fn read(path: &Path, q: &Query) -> io::Result<Vec<AuditRow>> {
         )
         .map_err(io::Error::other)?;
     let rows = st
-        .query_map(params![q.since_ms, q.agent, q.sandbox, q.limit], |r| {
+        .query_map(params![q.since_ms, q.client, q.sandbox, q.limit], |r| {
             Ok(AuditRow {
                 ts_ms: r.get(0)?,
                 caller: if r.get::<_, String>(1)? == "host" { "host" } else { "vm" },
-                agent: r.get(2)?,
+                client: r.get(2)?,
                 sandbox: r.get(3)?,
                 session: r.get(4)?,
                 capability: r.get(5)?,
@@ -479,7 +481,7 @@ mod tests {
         AuditRow {
             ts_ms: now_ms(),
             caller: "vm",
-            agent: "agent-a".into(),
+            client: "agent-a".into(),
             sandbox: sandbox.into(),
             session: "s-1".into(),
             capability: "a.read".into(),
@@ -512,7 +514,7 @@ mod tests {
         assert_eq!(took, 5);
         assert!(!store.take("agent-a", "a.read", 5).await);
         assert!(store.take("agent-a", "a.write", 5).await, "another capability's day");
-        assert!(store.take("agent-b", "a.read", 5).await, "another agent's day");
+        assert!(store.take("agent-b", "a.read", 5).await, "another client's day");
         assert!(!store.take("agent-a", "zero", 0).await);
         assert_eq!(store.used_today("agent-a").await, BTreeMap::from([("a.read".to_string(), 5), ("a.write".to_string(), 1)]));
     }
@@ -558,7 +560,7 @@ mod tests {
         store.flush().await;
         let kept = read(&path, &Query { sandbox: Some("sw-1".into()), limit: 100, ..Default::default() }).unwrap();
         assert_eq!(kept.len(), 2, "the row past its 30 days is gone");
-        let none = read(&path, &Query { agent: Some("agent-z".into()), limit: 100, ..Default::default() }).unwrap();
+        let none = read(&path, &Query { client: Some("agent-z".into()), limit: 100, ..Default::default() }).unwrap();
         assert!(none.is_empty());
     }
 

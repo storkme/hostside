@@ -10,7 +10,7 @@ copy. A tool is any HTTP/1.1 server on a Unix socket. What makes it a tool:
     Capability-* headers: nobody else can send it any.
   * It reads who is calling from those headers, never from the request's
     own content:
-        Capability-Agent, Capability-Caller (vm | host), Capability-Name,
+        Capability-Client, Capability-Caller (vm | host), Capability-Name,
         Capability-Sandbox, Capability-Session (a vm's), Capability-Scope
         (the grant's scope, compact JSON, when it has one).
   * It answers with a Content-Length or chunked. An answer that just ends
@@ -78,7 +78,7 @@ class Handler(BaseHTTPRequestHandler):
             "cap": cap,
             "caller": self.headers.get("Capability-Caller"),
             "principal": {
-                "agent": self.headers.get("Capability-Agent"),
+                "client": self.headers.get("Capability-Client"),
                 "sandbox": self.headers.get("Capability-Sandbox"),
                 "session": self.headers.get("Capability-Session"),
             },

@@ -1,9 +1,9 @@
 //! The operator's control socket (`[control]`, SPEC.md, *Control socket*):
 //! the fleet's list, a live network revoke, an emergency stop that holds the sandbox, and its release, for the
 //! operator and the warden. It is a listener of its own, mounted beside the
-//! agents' `/v1` and never on an agent's socket (H-10): an agent's or a
+//! clients' `/v1` and never on a client's socket (H-10): a client's or a
 //! guest's uid cannot connect (SO_PEERCRED), and nothing here is reachable
-//! from `/v1` — a request for `/control/v1/*` on an agent's socket stays
+//! from `/v1` — a request for `/control/v1/*` on a client's socket stays
 //! with `api::handle` and is refused as an unknown path. Part A only: no
 //! `ask` switch rule, no pending grants, no event stream (Part B).
 //!
@@ -32,7 +32,7 @@ use std::sync::Arc;
 use tracing::{error, info, warn};
 
 /// The control socket's router. Mounted on the control listener alone; an
-/// agent's socket keeps `api::handle` and answers `/control/v1/*` with its
+/// client's socket keeps `api::handle` and answers `/control/v1/*` with its
 /// own 404 (the wall between the two is the bind, not a check in a handler).
 pub fn router(app: Arc<App>) -> Router {
     Router::new().fallback(handle).with_state(app)
@@ -88,7 +88,7 @@ async fn to_its_end(
     })
 }
 
-/// The fleet, over all agents, newest first: the table, nothing of the
+/// The fleet, over all clients, newest first: the table, nothing of the
 /// runner's or the guest's side.
 async fn list(app: &Arc<App>) -> Result<Response, BrokerError> {
     let rows = app.db().list_active_all()?;
@@ -100,7 +100,7 @@ async fn list(app: &Arc<App>) -> Result<Response, BrokerError> {
 fn controlled(r: &Row) -> Value {
     json!({
         "name": r.name,
-        "agent": r.agent,
+        "client": r.client,
         "status": r.status,
         "profile": r.profile,
         "grants": r.grant_names(),
@@ -183,7 +183,7 @@ async fn revoke_running(app: &Arc<App>, row: &Row) -> Result<Response, BrokerErr
         let changed = prev != "deny-all" || !prev_grants.is_empty() || !row.revoked;
         if changed {
             app.audit(
-                &row.agent,
+                &row.client,
                 Some(&row.name),
                 kind::PROFILE,
                 None,
@@ -192,7 +192,7 @@ async fn revoke_running(app: &Arc<App>, row: &Row) -> Result<Response, BrokerErr
         }
         if !prev_grants.is_empty() {
             app.audit(
-                &row.agent,
+                &row.client,
                 Some(&row.name),
                 kind::GRANTS,
                 None,
@@ -202,16 +202,16 @@ async fn revoke_running(app: &Arc<App>, row: &Row) -> Result<Response, BrokerErr
         if prev != "deny-all" {
             let body = json!({"type": "done", "action": "cut_network", "sandbox": row.name,
                               "profile": "deny-all", "by": "control"});
-            app.notice(&row.agent, body);
+            app.notice(&row.client, body);
         } else if !prev_grants.is_empty() {
             let body = json!({"type": "done", "action": "cut_grants", "sandbox": row.name,
                               "profile": "deny-all", "by": "control"});
-            app.notice(&row.agent, body);
+            app.notice(&row.client, body);
         }
         app.metrics.inc("hostside_control_actions_total", &[("action", "revoke")]);
-        info!(agent = %row.agent, sandbox = %row.name, "revoked (network to deny-all)");
+        info!(client = %row.client, sandbox = %row.name, "revoked (network to deny-all)");
         Ok(Json(json!({
-            "sandbox": row.name, "agent": row.agent, "status": "running",
+            "sandbox": row.name, "client": row.client, "status": "running",
             "profile": "deny-all", "grants": [], "changed": changed, "stopped": false,
         }))
         .into_response())
@@ -228,10 +228,10 @@ async fn revoke_running(app: &Arc<App>, row: &Row) -> Result<Response, BrokerErr
         }
         let body = json!({"type": "stopped", "reason": "control", "sandbox": row.name,
                           "persistent": row.persistent});
-        app.notice(&row.agent, body);
+        app.notice(&row.client, body);
         app.after_stop(row).await;
         app.audit(
-            &row.agent,
+            &row.client,
             Some(&row.name),
             kind::STOP,
             None,
@@ -239,7 +239,7 @@ async fn revoke_running(app: &Arc<App>, row: &Row) -> Result<Response, BrokerErr
         );
         app.metrics.inc("hostside_control_actions_total", &[("action", "revoke_stop")]);
         Ok(Json(json!({
-            "sandbox": row.name, "agent": row.agent, "status": "stopped",
+            "sandbox": row.name, "client": row.client, "status": "stopped",
             "profile": "deny-all", "grants": [], "changed": true, "stopped": true,
         }))
         .into_response())
@@ -257,7 +257,7 @@ async fn revoke_stopped(app: &Arc<App>, row: &Row) -> Result<Response, BrokerErr
         set_revoked(app, row)?;
         if prev != "deny-all" {
             app.audit(
-                &row.agent,
+                &row.client,
                 Some(&row.name),
                 kind::PROFILE,
                 None,
@@ -266,7 +266,7 @@ async fn revoke_stopped(app: &Arc<App>, row: &Row) -> Result<Response, BrokerErr
         }
         if !prev_grants.is_empty() {
             app.audit(
-                &row.agent,
+                &row.client,
                 Some(&row.name),
                 kind::GRANTS,
                 None,
@@ -276,13 +276,13 @@ async fn revoke_stopped(app: &Arc<App>, row: &Row) -> Result<Response, BrokerErr
         app.metrics.inc("hostside_control_actions_total", &[("action", "revoke")]);
     }
     Ok(Json(json!({
-        "sandbox": row.name, "agent": row.agent, "status": row.status,
+        "sandbox": row.name, "client": row.client, "status": row.status,
         "profile": "deny-all", "grants": [], "changed": changed, "stopped": false,
     }))
     .into_response())
 }
 
-/// An emergency stop: any running sandbox, from outside the agent. A
+/// An emergency stop: any running sandbox, from outside the client. A
 /// non-persistent one is deleted by `after_stop`, as any stop's is, and is
 /// never held. With `stop_holds` (the default) a persistent one is held: its
 /// hold is recorded before the runner is asked and kept by the stop's own write.
@@ -309,17 +309,17 @@ async fn stop(app: &Arc<App>, name: &str, body: Body) -> Result<Response, Broker
             if hold && !row.held {
                 set_held(app, row.id, true)?;
                 app.audit(
-                    &row.agent,
+                    &row.client,
                     Some(&row.name),
                     kind::STOP,
                     None,
                     json!({"by": "control", "was": row.status, "held": true}),
                 );
                 app.metrics.inc("hostside_control_actions_total", &[("action", "stop")]);
-                info!(agent = %row.agent, sandbox = %row.name, "held (control stop of a stopped sandbox)");
+                info!(client = %row.client, sandbox = %row.name, "held (control stop of a stopped sandbox)");
             }
             return Ok(Json(json!({
-                "sandbox": row.name, "agent": row.agent, "status": row.status, "changed": false,
+                "sandbox": row.name, "client": row.client, "status": row.status, "changed": false,
                 "held": row.held || hold,
             }))
             .into_response());
@@ -344,7 +344,7 @@ async fn stop(app: &Arc<App>, name: &str, body: Body) -> Result<Response, Broker
                 }
             } else {
                 app.audit(
-                    &row.agent,
+                    &row.client,
                     Some(&row.name),
                     kind::STOP,
                     None,
@@ -360,23 +360,23 @@ async fn stop(app: &Arc<App>, name: &str, body: Body) -> Result<Response, Broker
     if hold {
         body["held"] = json!(true);
     }
-    app.notice(&row.agent, body);
+    app.notice(&row.client, body);
     app.after_stop(&row).await;
     let mut details = json!({"by": "control"});
     if hold {
         details["held"] = json!(true);
     }
-    app.audit(&row.agent, Some(&row.name), kind::STOP, None, details);
+    app.audit(&row.client, Some(&row.name), kind::STOP, None, details);
     app.metrics.inc("hostside_control_actions_total", &[("action", "stop")]);
-    info!(agent = %row.agent, sandbox = %row.name, held = hold, "stopped (control)");
+    info!(client = %row.client, sandbox = %row.name, held = hold, "stopped (control)");
     Ok(Json(json!({
-        "sandbox": row.name, "agent": row.agent, "status": "stopped", "changed": true,
+        "sandbox": row.name, "client": row.client, "status": "stopped", "changed": true,
         "held": hold,
     }))
     .into_response())
 }
 
-/// The operator's release of a held sandbox: the agent may resume and
+/// The operator's release of a held sandbox: the client may resume and
 /// delete it again, and the sweep's limits apply to it again.
 async fn release(app: &Arc<App>, name: &str, body: Body) -> Result<Response, BrokerError> {
     no_fields(body).await?;
@@ -390,20 +390,20 @@ async fn release(app: &Arc<App>, name: &str, body: Body) -> Result<Response, Bro
     if changed {
         set_held(app, row.id, false)?;
         warn_after_hold(app, &row);
-        app.audit(&row.agent, Some(&row.name), kind::RELEASE, None, json!({"by": "control"}));
+        app.audit(&row.client, Some(&row.name), kind::RELEASE, None, json!({"by": "control"}));
         app.metrics.inc("hostside_control_actions_total", &[("action", "release")]);
-        info!(agent = %row.agent, sandbox = %row.name, "released (control)");
+        info!(client = %row.client, sandbox = %row.name, "released (control)");
     }
     Ok(Json(json!({
-        "sandbox": row.name, "agent": row.agent, "status": row.status,
+        "sandbox": row.name, "client": row.client, "status": row.status,
         "held": false, "changed": changed,
     }))
     .into_response())
 }
 
-/// The operator's unprotect of a sandbox its agent protected: the agent's own rules apply
+/// The operator's unprotect of a sandbox its client protected: the client's own rules apply
 /// to it again (resume, delete, expiry, disk pressure). It is the operator's override, so
-/// the agent's `max_persistent` is not asked: an agent left over it cannot keep another
+/// the client's `max_persistent` is not asked: a client left over it cannot keep another
 /// sandbox until it is under. No expiry is restored.
 async fn unprotect(app: &Arc<App>, name: &str, body: Body) -> Result<Response, BrokerError> {
     no_fields(body).await?;
@@ -421,12 +421,12 @@ async fn unprotect(app: &Arc<App>, name: &str, body: Body) -> Result<Response, B
         if !row.held {
             warn_after_hold(app, &Row { protected: false, ..row.clone() });
         }
-        app.audit(&row.agent, Some(&row.name), kind::PROTECT, None, json!({"protected": false, "was": true, "by": "control"}));
+        app.audit(&row.client, Some(&row.name), kind::PROTECT, None, json!({"protected": false, "was": true, "by": "control"}));
         app.metrics.inc("hostside_control_actions_total", &[("action", "unprotect")]);
-        info!(agent = %row.agent, sandbox = %row.name, "unprotected (control)");
+        info!(client = %row.client, sandbox = %row.name, "unprotected (control)");
     }
     Ok(Json(json!({
-        "sandbox": row.name, "agent": row.agent, "status": row.status,
+        "sandbox": row.name, "client": row.client, "status": row.status,
         "protected": false, "changed": changed,
     }))
     .into_response())
@@ -458,7 +458,7 @@ fn warn_after_hold(app: &App, row: &Row) {
     );
     drop(db);
     let in_min = (warn + 59) / 60;
-    app.notice(&row.agent, json!({"type": "warning", "action": "delete", "sandbox": row.name, "in_min": in_min}));
+    app.notice(&row.client, json!({"type": "warning", "action": "delete", "sandbox": row.name, "in_min": in_min}));
 }
 
 /// The hold's mark on the row.
@@ -482,7 +482,7 @@ async fn no_fields(body: Body) -> Result<(), BrokerError> {
     }
 }
 
-/// The row a control call names, whatever agent owns it: the name must be a
+/// The row a control call names, whatever client owns it: the name must be a
 /// sandbox's shape, the sandbox must exist (404) and not be deleted (409).
 /// The state is judged again once the call holds the sandbox's lock.
 fn row_by_name(app: &App, name: &str) -> Result<Row, BrokerError> {
@@ -661,12 +661,12 @@ fn action_line(op: &str, v: &Value) -> String {
     }
 }
 
-/// The fleet as a table, for the person at the terminal: every string of an
-/// agent's or a sandbox's is printed with its control characters escaped,
+/// The fleet as a table, for the person at the terminal: every string of a
+/// client's or a sandbox's is printed with its control characters escaped,
 /// as `admin` prints the audit's.
 fn ls_table(v: &Value) -> String {
     let head = [
-        "AGENT", "SANDBOX", "STATUS", "PROFILE", "PERSIST", "TAINTED", "HELD", "PROTECTED", "MEM_MB", "DISK_MB",
+        "CLIENT", "SANDBOX", "STATUS", "PROFILE", "PERSIST", "TAINTED", "HELD", "PROTECTED", "MEM_MB", "DISK_MB",
         "RUNNER", "CREATED", "NET SINCE",
     ];
     let clean = |v: &Value| crate::admin::clean(v.as_str().unwrap_or("-"));
@@ -680,7 +680,8 @@ fn ls_table(v: &Value) -> String {
         .iter()
         .map(|r| {
             vec![
-                clean(&r["agent"]),
+                // compat(HS-86): `agent` is the old key, from a broker not yet restarted on the new binary.
+                clean(if r.get("client").is_some() { &r["client"] } else { &r["agent"] }),
                 clean(&r["name"]),
                 clean(&r["status"]),
                 clean(&r["profile"]),
@@ -719,4 +720,21 @@ fn ls_table(v: &Value) -> String {
         out += &row(l);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_fleet_table_shows_the_client_under_either_key_and_the_new_one_wins() {
+        let who = |row: Value| {
+            let t = ls_table(&json!({"sandboxes": [row]}));
+            t.lines().nth(1).unwrap().split_whitespace().next().unwrap().to_string()
+        };
+        // compat(HS-86): `agent` is the old key, from a broker not yet restarted on the new binary.
+        assert_eq!(who(json!({"agent": "old", "name": "sw-old-1"})), "old");
+        assert_eq!(who(json!({"client": "new", "name": "sw-new-1"})), "new");
+        assert_eq!(who(json!({"client": "new", "agent": "old", "name": "sw-new-1"})), "new");
+    }
 }

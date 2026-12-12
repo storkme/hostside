@@ -70,7 +70,7 @@ const EVERY_END: &[(End, &str)] = &[
 const DEFAULTS: &[(&str, &str, &str)] = &[
     ("kill", "signal", "TERM"),
     ("forward", "listen_tcp", "127.0.0.1, and TARGET's port, when TARGET is a port"),
-    ("extend", "ms", "the agent's extend cap, as /v1/status names it"),
+    ("extend", "ms", "the client's extend cap, as /v1/status names it"),
     ("shell", "argv", "bash -l"),
 ];
 
@@ -81,7 +81,7 @@ const TABLE: &[(&str, Io)] = &[
     (
         "status",
         Io {
-            human: "your agent as `key  value` lines: budget, profile rule, profiles, grants, grant sets, caps and usage",
+            human: "your client as `key  value` lines: budget, profile rule, profiles, grants, grant sets, caps and usage",
             json: "GET /v1/status: the broker's JSON as it came",
             ends: ORDINARY,
         },
@@ -558,7 +558,7 @@ mod tests {
         assert_eq!(flag(&commands["kill"], "signal")["default"], json!("TERM"));
         assert_eq!(flag(&commands["run"], "cwd")["default"], Value::Null);
         assert_eq!(flag(forward, "listen-tcp")["default"], json!("127.0.0.1, and TARGET's port, when TARGET is a port"));
-        assert_eq!(commands["extend"]["positionals"][1]["default"], json!("the agent's extend cap, as /v1/status names it"));
+        assert_eq!(commands["extend"]["positionals"][1]["default"], json!("the client's extend cap, as /v1/status names it"));
         assert_eq!(commands["completions"]["positionals"][0]["possible_values"], json!(["bash", "zsh", "fish", "elvish", "powershell"]));
         assert_eq!(flag(&commands["completions"], "json")["possible_values"], json!([]));
         // What a program cannot guess from the usage: the groups, the trailing command, -V.

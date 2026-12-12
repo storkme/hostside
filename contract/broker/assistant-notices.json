@@ -1,10 +1,10 @@
 [
   {
     "request": {
-      "agent": "assistant",
       "body_json": {
         "task": "e2e"
       },
+      "client": "assistant",
       "listener": "unix",
       "method": "POST",
       "path": "/v1/sandboxes",
@@ -37,7 +37,6 @@
   },
   {
     "request": {
-      "agent": "assistant",
       "body_json": {
         "args": [
           "-lc",
@@ -46,6 +45,7 @@
         "command": "bash",
         "detach": true
       },
+      "client": "assistant",
       "listener": "unix",
       "method": "POST",
       "path": "/v1/sandboxes/sw-assistant-1/commands",
@@ -62,7 +62,7 @@
   },
   {
     "request": {
-      "agent": "assistant",
+      "client": "assistant",
       "listener": "unix",
       "method": "GET",
       "path": "/v1/notices",
@@ -90,7 +90,7 @@
   },
   {
     "request": {
-      "agent": "assistant",
+      "client": "assistant",
       "listener": "unix",
       "method": "POST",
       "path": "/v1/notices/1/ack",
@@ -102,7 +102,7 @@
   },
   {
     "request": {
-      "agent": "assistant",
+      "client": "assistant",
       "listener": "unix",
       "method": "GET",
       "path": "/v1/sandboxes/sw-assistant-1/commands/c-1",
@@ -128,7 +128,7 @@
   },
   {
     "request": {
-      "agent": "assistant",
+      "client": "assistant",
       "listener": "unix",
       "method": "GET",
       "path": "/v1/sandboxes/sw-assistant-1/commands/c-1/logs",
@@ -151,7 +151,7 @@
   },
   {
     "request": {
-      "agent": "assistant",
+      "client": "assistant",
       "listener": "unix",
       "method": "GET",
       "path": "/v1/notices",
@@ -180,7 +180,7 @@
   },
   {
     "request": {
-      "agent": "assistant",
+      "client": "assistant",
       "listener": "unix",
       "method": "POST",
       "path": "/v1/notices/2/ack",
@@ -192,7 +192,7 @@
   },
   {
     "request": {
-      "agent": "assistant",
+      "client": "assistant",
       "listener": "unix",
       "method": "GET",
       "path": "/v1/notices",
@@ -208,7 +208,7 @@
   },
   {
     "request": {
-      "agent": "assistant",
+      "client": "assistant",
       "listener": "unix",
       "method": "POST",
       "path": "/v1/notices/99/ack",
@@ -218,7 +218,7 @@
       "body_json": {
         "error": {
           "code": "broker_not_found",
-          "message": "no such notice for this agent"
+          "message": "no such notice for this client"
         }
       },
       "content_type": "application/json",

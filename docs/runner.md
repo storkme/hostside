@@ -29,7 +29,7 @@ and carried, in the guest's `last_end.usage.names`, to the broker's private
 audit, and never logged on the way. Amended 2026-12-09 by
 [ADR-0010](decisions/0010-a-sandboxs-own-console-and-network-counts.md):
 the runner also serves the broker a guest's console and its session's
-counts (`GET /v1/vms/{id}/network`), for that sandbox's own agent; still
+counts (`GET /v1/vms/{id}/network`), for that sandbox's own client; still
 never logged.*
 
 ## Pieces
@@ -706,7 +706,7 @@ it is the guest's, though a guest can write the same bytes. The first cut that
 drops bytes makes `console.cut`, so a read knows the start is gone. The writer and
 every read take the guest's console lock, so a read never sees a cut half
 done. The runner serves it to the broker alone (`GET /v1/vms/{id}/console`),
-and the broker to the sandbox's own agent alone (SPEC.md, *The console*).
+and the broker to the sandbox's own client alone (SPEC.md, *The console*).
 
 **A guest's network counts** (HS-59) are served to the broker alone too
 (`GET /v1/vms/{id}/network`): `{"live", "names", "caps"}`. A running
@@ -771,7 +771,7 @@ create takes, but no lock on the guests held across it. It fails
 never finds an earlier guest's console as the new one's, and no trim later
 finishes an earlier guest's keep into the id's entry. The pool is the runner's own record: a restart
 keeps it, each entry with its time. It holds consoles alone: a deleted
-guest's last session's counters, which its agent may still read for the
+guest's last session's counters, which its client may still read for the
 broker's retention (HS-59), the broker keeps on its own row from the end's
 `last_end.usage` (SPEC.md, *The network counts*), so the pool's trim never
 takes them and a sandbox without a console still has them. The proxy's stderr,
@@ -1116,7 +1116,7 @@ The entries are passed to the proxy as they are. `"any_name": true` stands for
 | call | body | does | answers |
 |---|---|---|---|
 | `GET /v1/health` | | | `{"version","running","slots_free","mem_budget_mib","mem_budget_free_mib","state_free_bytes","disks_bytes","mem_available_bytes","kvm"}`: `running` counts the guests not stopped; `mem_budget_free_mib` is `mem_budget_mib` less what the guests holding a slot take; `mem_available_bytes` is the lesser of the host's `MemAvailable` and the service cgroup's `memory.max` less `memory.current`; `kvm` is true when `/dev/kvm` is a character device (no sandbox starts without it) |
-| `POST /v1/vms` | `{"id","vcpus","mem_mib","disk":{"new_mib":n} or {"copy_of":"<id>"},"names":[…],"any_name":false,"deadline_ms"}`, and optionally `"principal":{"agent","sandbox","session"}`, `"grants":{…}`, `"cap_enabled":false`, `"daemon_entrypoint":"/opt/bundle/…"`, `"bundle":"<name>"` | claims the id under the map's lock (of two creates of one id, one is `exists` and takes nothing), reserves the disk's bytes (so two creates at once cannot both pass `disks_max_bytes`; released on every failure) and takes a slot; makes the disk (sparse and blank, or a copy of a **stopped** guest's with `cp --reflink=auto --sparse=always`, **holding the source's turn** for the copy, 600 s at most, `cp` killed at the limit); with `cap_enabled`, registers the slot's principal and grants (`set`) and starts the capability front before the boot (a grant the service refuses is `grant_refused`; any other refused registration is `boot_failed`); boots, waits for `ready` | a deadline further than `max_lifetime_secs` from now is `too_long`, with nothing made; 201, the guest; on any failure everything made is removed, jail and cgroups too (`boot_failed`, 502), unless its process survives SIGKILL: then nothing of it is removed, its record (`starting`, its slot) kept for a restart, its slot taken, and a create of its id is `conflict` until a restart finds the process gone |
+| `POST /v1/vms` | `{"id","vcpus","mem_mib","disk":{"new_mib":n} or {"copy_of":"<id>"},"names":[…],"any_name":false,"deadline_ms"}`, and optionally `"principal":{"client","sandbox","session"}`, `"grants":{…}`, `"cap_enabled":false`, `"daemon_entrypoint":"/opt/bundle/…"`, `"bundle":"<name>"` | claims the id under the map's lock (of two creates of one id, one is `exists` and takes nothing), reserves the disk's bytes (so two creates at once cannot both pass `disks_max_bytes`; released on every failure) and takes a slot; makes the disk (sparse and blank, or a copy of a **stopped** guest's with `cp --reflink=auto --sparse=always`, **holding the source's turn** for the copy, 600 s at most, `cp` killed at the limit); with `cap_enabled`, registers the slot's principal and grants (`set`) and starts the capability front before the boot (a grant the service refuses is `grant_refused`; any other refused registration is `boot_failed`); boots, waits for `ready` | a deadline further than `max_lifetime_secs` from now is `too_long`, with nothing made; 201, the guest; on any failure everything made is removed, jail and cgroups too (`boot_failed`, 502), unless its process survives SIGKILL: then nothing of it is removed, its record (`starting`, its slot) kept for a restart, its slot taken, and a create of its id is `conflict` until a restart finds the process gone |
 | `GET /v1/vms` | | | `{"vms":[guest…]}` |
 | `GET /v1/vms/{id}` | | | the guest |
 | `POST /v1/vms/{id}/start` | `{"vcpus","mem_mib","names","any_name","deadline_ms","principal","grants","cap_enabled","daemon_entrypoint","bundle"}` | boots a stopped guest on its disk, a session of its own (the record's `session_start_ms` is now, however old the create), and registers capability fields when enabled (a grant the service refuses is `grant_refused`) | the guest; a failed boot is `boot_failed` and the guest stays stopped, its disk kept; a deadline further than `max_lifetime_secs` from now is `too_long` |
@@ -1151,7 +1151,7 @@ kept workspace is resumed however old its create is. How long it is kept is
 the broker's (`persistent_unused_secs`, `snapshot_expiration_max_ms`), which
 `max_lifetime_secs` no longer has to cover. (Only a running guest's deadline
 moves, by `POST …/deadline`; a `start` sends its own.) Set `max_lifetime_secs` no smaller
-than the longest session any agent may have, the broker's largest
+than the longest session any client may have, the broker's largest
 `timeout_max_ms`. With the two equal, no session the broker starts meets
 `too_long`: the broker takes a session's start before it calls the runner,
 which counts from its own start request, later, and the broker bounds

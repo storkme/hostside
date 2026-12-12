@@ -24,8 +24,8 @@ own_addresses = []            # beyond the interfaces' own prefixes, which are a
 # lets every byte through and counts a connection that "enforce" would refuse as `warned`;
 # "enforce" refuses it; "off" does not look.
 tls_name_check = "log"
-# Capabilities (docs/cap.md): needed as soon as one agent in the broker's config has a grant.
-# Without them the runner refuses every create of such an agent: the client gets a 500
+# Capabilities (docs/cap.md): needed as soon as one client in the broker's config has a grant.
+# Without them the runner refuses every create of such a client: the caller gets a 500
 # (`broker_internal`), and the broker's log has the runner's words, "capabilities are not
 # configured on this runner". `cap_service_uid` alone turns them on: the four other cap_* keys
 # default (cap_uid_base to 920000, the rest as shown below), and `hostside-runner --check-config`
@@ -63,7 +63,7 @@ state_reserve_bytes = 10737418240   # a create is refused while the state filesy
 # A backstop on one session: no deadline further than this after the session's start, a create's
 # or a resume's, extends included. Every start counts anew, so a kept workspace is resumed however
 # old its create is; how long it is kept is the broker's ([sweep] persistent_unused_secs and
-# snapshot_expiration_max_ms in config.toml). Set it no smaller than the longest session any agent
+# snapshot_expiration_max_ms in config.toml). Set it no smaller than the longest session any client
 # may have: the broker's largest timeout_max_ms (45 min in deploy/config.toml), a whole session,
 # extends included. The broker clamps to that and refuses an extend past it itself, so the
 # runner's `too_long` (which the broker answers as a 400) comes only where the two files

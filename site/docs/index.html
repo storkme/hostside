@@ -91,8 +91,8 @@
 <aside class="alpha-note" role="note"><strong>Alpha docs.</strong> This is alpha software. These pages have not been thoroughly reviewed yet, and they will change. Read the <a href="./security.html#known-gaps">known gaps</a> before you rely on it, or <a href="https://github.com/storkme/hostside/issues/new/choose">send feedback</a>.</aside>
 <h1 id="hostside">hostside</h1>
 <p>Let an agent run code without handing it your keys.</p>
-<p>hostside gives each agent a Firecracker microVM of its own, on a Linux
-host you run. Here an <em>agent</em> is one client of the broker: your tooling,
+<p>hostside gives each client a Firecracker microVM of its own, on a Linux
+host you run. Here a <em>client</em> is one identity of the broker: your tooling,
 with a Unix socket of its own (<code>hostside-agent</code>, the program that is PID 1 in
 every guest, is not that). The machine has a disk and a toolchain and nothing worth
 stealing: no network card and, by default, no token or key. (An operator can

@@ -79,6 +79,11 @@ fn s<'a>(v: &'a Value, k: &str) -> &'a str {
     v.get(k).and_then(Value::as_str).unwrap_or("")
 }
 
+/// The client's name: `client`, else the old key `agent` (compat(HS-86)); the new key wins.
+fn client_of(v: &Value) -> &str {
+    v.get("client").and_then(Value::as_str).or_else(|| v.get("agent").and_then(Value::as_str)).unwrap_or("")
+}
+
 fn u(v: &Value, k: &str) -> Option<u64> {
     v.get(k).and_then(Value::as_u64)
 }
@@ -321,7 +326,8 @@ pub fn command(c: &Value) -> String {
 pub fn status(v: &Value) -> String {
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut add = |k: &str, v: String| rows.push(vec![k.to_string(), v]);
-    add("agent", s(v, "agent").into());
+    // compat(HS-86): `agent` is the old key, from a broker not yet restarted on the new binary.
+    add("client", client_of(v).into());
     add("budget", fields::read_str(v, fields::BUDGET_READ).unwrap_or("(none)").into());
     add("profile rule", s(v, "profile_rule").into());
     add("profiles", dash(names(v.get("profiles"))));
@@ -374,6 +380,14 @@ pub fn status(v: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_status_names_its_client_under_either_key_and_the_new_one_wins() {
+        let row = |v: Value| status(&v).lines().next().unwrap().split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(row(serde_json::json!({"agent": "old"})), "client old");
+        assert_eq!(row(serde_json::json!({"client": "new"})), "client new");
+        assert_eq!(row(serde_json::json!({"client": "new", "agent": "old"})), "client new");
+    }
     use serde_json::json;
 
     #[test]

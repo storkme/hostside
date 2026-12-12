@@ -1,13 +1,13 @@
 [
   {
     "request": {
-      "agent": "chatbot-a",
       "body_json": {
         "grants": [
           "git.push"
         ],
         "task": "push"
       },
+      "client": "chatbot-a",
       "listener": "unix",
       "method": "POST",
       "path": "/v1/sandboxes",
@@ -28,13 +28,13 @@
   },
   {
     "request": {
-      "agent": "chatbot-a",
       "body_json": {
         "grants": [
           "git.push"
         ],
         "task": "push"
       },
+      "client": "chatbot-a",
       "listener": "unix",
       "method": "POST",
       "path": "/v1/sandboxes",
@@ -55,13 +55,13 @@
   },
   {
     "request": {
-      "agent": "chatbot-a",
       "body_json": {
         "grants": [
           "git.push"
         ],
         "task": "push"
       },
+      "client": "chatbot-a",
       "listener": "unix",
       "method": "POST",
       "path": "/v1/sandboxes",
@@ -82,11 +82,11 @@
   },
   {
     "request": {
-      "agent": "chatbot-a",
       "body_json": {
         "persistent": true,
         "task": "push"
       },
+      "client": "chatbot-a",
       "listener": "unix",
       "method": "POST",
       "path": "/v1/sandboxes",
@@ -107,7 +107,6 @@
   },
   {
     "request": {
-      "agent": "chatbot-a",
       "body_json": {
         "grants": [
           "git.fetch"
@@ -115,6 +114,7 @@
         "persistent": true,
         "task": "push"
       },
+      "client": "chatbot-a",
       "listener": "unix",
       "method": "POST",
       "path": "/v1/sandboxes",
@@ -150,8 +150,8 @@
   },
   {
     "request": {
-      "agent": "chatbot-a",
       "body_json": {},
+      "client": "chatbot-a",
       "listener": "unix",
       "method": "POST",
       "path": "/v1/sandboxes/sw-chatbot-a-5/stop",
@@ -194,8 +194,8 @@
   },
   {
     "request": {
-      "agent": "chatbot-a",
       "body_json": {},
+      "client": "chatbot-a",
       "listener": "unix",
       "method": "POST",
       "path": "/v1/sandboxes/sw-chatbot-a-5/resume",

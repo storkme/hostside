@@ -2291,7 +2291,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = Arc::new(Config::for_tests(dir.path().to_path_buf(), dir.path().join("api.sock"), Default::default()));
         let rt = Runtime::new(cfg, Arc::new(crate::launcher::FakeLauncher::new()), None);
-        let principal = Principal { agent: "a".into(), sandbox: "s".into(), session: "1".into() };
+        let principal = Principal { client: "a".into(), sandbox: "s".into(), session: "1".into() };
         let e = rt.resolve_cap_opts(true, Some(principal), serde_json::json!({})).unwrap_err();
         assert_eq!((e.status, e.code, e.grant.is_none()), (axum::http::StatusCode::BAD_REQUEST, "no_capabilities", true));
         assert_eq!(e.message, "capabilities are not configured on this runner");

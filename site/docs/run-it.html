@@ -130,15 +130,15 @@ on a Unix socket, guests in memory, and behind <code>open</code> a fake agent
 that speaks the real protocol through <code>hostside-proto</code> (<code>crates/proto</code>, the frame
 codec and bodies the agent itself speaks). <code>SBX_LOG=debug</code> shows the
 broker's log in a test.</p>
-<p><a href="https://github.com/storkme/hostside/blob/main/contract/broker/">contract/broker/</a> is agent &lt;-&gt; broker, recorded by the same
+<p><a href="https://github.com/storkme/hostside/blob/main/contract/broker/">contract/broker/</a> is client &lt;-&gt; broker, recorded by the same
 tests driving the real broker: a top-level array of <code>{request, response}</code>,
-with <code>agent</code> and <code>listener</code> (always <code>unix</code>) on each request, and no
+with <code>client</code> and <code>listener</code> (always <code>unix</code>) on each request, and no
 headers. Broker-made times and a command's measured <code>duration_ms</code> are
 pinned. The scenarios run
-with deploy/config.toml's caps and the sample agents' profiles, except
+with deploy/config.toml's caps and the sample clients' profiles, except
 the refusals scenario, which uses 4 KiB upload and stream caps so
 <code>broker_too_large</code> and <code>broker_stream_cap</code> fit in a fixture, one long call
-an agent so the refusal past <code>long_calls_max</code> does, and a small CPU budget,
+a client so the refusal past <code>long_calls_max</code> does, and a small CPU budget,
 so every <code>cap</code> word a client can meet is in it. Between them the files hold
 every refusal code but <code>broker_internal</code> and <code>broker_client_gone</code> (which no
 client ever receives: it is logged when a client hangs up on a read), and
@@ -192,7 +192,7 @@ is made inside the container and goes with it.</p>
 up and, in place of the smoke test, stays up:</p>
 <pre tabindex="0"><code class="language-sh"><span class="hl-var">HOSTSIDE_HOLD</span><span class="hl-punct">=</span><span class="hl-number">1</span> <span class="hl-var">HOSTSIDE_HOLD_DIR</span><span class="hl-punct">=</span>/path/to/a/directory/of/yours scripts/kvm_proof.sh
 </code></pre>
-<p>It defines one agent, <code>dev</code>, whose API socket is <code>$HOSTSIDE_HOLD_DIR/dev/api.sock</code>
+<p>It defines one client, <code>dev</code>, whose API socket is <code>$HOSTSIDE_HOLD_DIR/dev/api.sock</code>
 and whose caller is your uid, prints a block saying so, and stops when
 <code>$HOSTSIDE_HOLD_DIR/stop</code> exists, on SIGTERM, or after <code>HOSTSIDE_HOLD_MAX_SECS</code> (12 hours
 by default). <a href="cap.html">docs/cap.md</a>, <a href="cap.html#a-local-stack-to-develop-a-consumer-against"><em>A local stack to develop a consumer
@@ -223,7 +223,7 @@ profile of that name, which allows the real <code>registry.npmjs.org</code>:
 <code>c -X PUT http://broker/v1/sandboxes/sw-dev-1/profile -d '{"profile":"deny-all"}'</code>
 cuts it off again.</p>
 <p><code>scripts/broker_smoke.py SOCKET</code> runs a sample flow against a running broker
-that has a runner. It needs an agent with a profile <code>deps-npm</code> and the
+that has a runner. It needs a client with a profile <code>deps-npm</code> and the
 default profile rule (<code>tighten-only</code>), and its guest asks the real
 <code>registry.npmjs.org</code> for one package's version. On a held stack started with
 <code>HOSTSIDE_HOLD_PROFILES=deps-npm</code> (the socket is <code>"$HOSTSIDE_HOLD_DIR/dev/api.sock"</code>)
@@ -246,7 +246,7 @@ cat <span class="hl-punct">&gt;</span> /tmp/sb/config.toml <span class="hl-punct
 <span class="hl-string">[sweep]</span>
 <span class="hl-string">interval_secs = 0</span>
 <span class="hl-string">[budgets.mybot]</span>
-<span class="hl-string">[agents.mybot]</span>
+<span class="hl-string">[clients.mybot]</span>
 <span class="hl-string">budget = "mybot"</span>
 <span class="hl-string">listen = { kind = "unix", path = "/tmp/sb/mybot/api.sock", uid = $(id -u) }</span>
 <span class="hl-string">persistent_allowed = true</span>

@@ -1,4 +1,4 @@
-//! HTTP/1.1 to the broker on the agent's Unix socket: one connection a call,
+//! HTTP/1.1 to the broker on the client's Unix socket: one connection a call,
 //! as the broker's own clients do. The socket is the identity; nothing else
 //! is sent to prove who calls.
 
@@ -248,7 +248,7 @@ pub mod fields {
     /// Read from a sandbox object, in MiB.
     pub const MEM_READ: &[&str] = &["mem_mib", "mem_mb"];
     pub const DISK_READ: &[&str] = &["disk_mib", "disk_mb"];
-    /// Read from `/v1/status`: its caps (MiB), and the agent's budget (its cap group).
+    /// Read from `/v1/status`: its caps (MiB), and the client's budget (its cap group).
     pub const MEM_MAX_READ: &[&str] = &["mem_mib_max", "mem_mb_max"];
     pub const DISK_MAX_READ: &[&str] = &["disk_mib_max", "disk_mb_max"];
     pub const BUDGET_READ: &[&str] = &["budget", "cap_group"];
@@ -270,10 +270,10 @@ mod tests {
 
     #[test]
     fn refusals_read_as_one_line() {
-        let body = Bytes::from_static(br#"{"error":{"code":"broker_quota","message":"the running cap is reached","cap":"running","scope":"agent"}}"#);
+        let body = Bytes::from_static(br#"{"error":{"code":"broker_quota","message":"the running cap is reached","cap":"running","scope":"client"}}"#);
         let e = refusal(403, body);
         assert_eq!(e.code(), Some("broker_quota"));
-        assert_eq!(e.to_string(), "broker_quota: the running cap is reached (cap: running, scope: agent) [HTTP 403]");
+        assert_eq!(e.to_string(), "broker_quota: the running cap is reached (cap: running, scope: client) [HTTP 403]");
 
         let body = Bytes::from_static(br#"{"error":{"code":"broker_not_found","message":"no such sandbox"}}"#);
         assert_eq!(refusal(404, body).to_string(), "broker_not_found: no such sandbox [HTTP 404]");

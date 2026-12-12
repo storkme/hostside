@@ -3,7 +3,7 @@
 //! broker's database opened read-only, so they work beside a running broker
 //! (WAL: a reader never holds up its writer). Nothing here writes, logs or
 //! serves: what they print is for the person at the terminal, and every
-//! string of an agent's or a guest's is printed with its control characters
+//! string of a client's or a guest's is printed with its control characters
 //! escaped.
 
 use crate::audit::kind;
@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
-pub const AUDIT_USAGE: &str = "usage: hostsided audit [--config PATH] [--agent A] [--sandbox NAME] [--kind K] [--since 1h|2d|ISO] [--json]";
+pub const AUDIT_USAGE: &str = "usage: hostsided audit [--config PATH] [--client A] [--sandbox NAME] [--kind K] [--since 1h|2d|ISO] [--json]";
 pub const PS_USAGE: &str = "usage: hostsided ps [--config PATH]";
 
 /// `--config`, else the default (compat(HS-36): the old path when only that one is there, with a line on stderr).
@@ -32,7 +32,7 @@ fn config_arg(f: &std::collections::BTreeMap<String, String>) -> String {
 /// How long `ps` waits for a runner's list.
 const RUNNER_WAIT: Duration = Duration::from_secs(5);
 
-/// The config (for its `db_path`, its agents and runners), and the database
+/// The config (for its `db_path`, its clients and runners), and the database
 /// opened read-only.
 fn open(config: &str) -> Result<(Config, Connection), String> {
     let text = std::fs::read_to_string(config).map_err(|e| format!("{config}: {e}"))?;
@@ -85,7 +85,7 @@ fn flags(args: &[String], takes: &[&str], usage: &str) -> Result<BTreeMap<String
 pub struct AuditRow {
     pub id: i64,
     pub at: i64,
-    pub agent: String,
+    pub client: String,
     pub sandbox: Option<String>,
     pub kind: String,
     pub details: Value,
@@ -97,7 +97,7 @@ pub struct AuditRow {
 /// the wall clock's, which can step back, so two rows may show times out of
 /// order, never the rows themselves.
 pub fn audit(args: &[String], now_ms: i64) -> Result<String, String> {
-    let f = flags(args, &["--config", "--agent", "--sandbox", "--kind", "--since", "--json"], AUDIT_USAGE)?;
+    let f = flags(args, &["--config", "--client", "--sandbox", "--kind", "--since", "--json"], AUDIT_USAGE)?;
     let config = config_arg(&f);
     let config = config.as_str();
     if let Some(k) = f.get("--kind") {
@@ -113,7 +113,7 @@ pub fn audit(args: &[String], now_ms: i64) -> Result<String, String> {
     if !has_table(&conn, "audit")? {
         return Err("this database has no audit yet: the broker makes it at its next start".into());
     }
-    let rows = query(&conn, f.get("--agent").map(String::as_str), f.get("--sandbox").map(String::as_str), f.get("--kind").map(String::as_str), since)?;
+    let rows = query(&conn, f.get("--client").map(String::as_str), f.get("--sandbox").map(String::as_str), f.get("--kind").map(String::as_str), since)?;
     Ok(if f.contains_key("--json") { json_lines(&rows) } else { table(&rows) })
 }
 
@@ -121,7 +121,7 @@ pub fn audit(args: &[String], now_ms: i64) -> Result<String, String> {
 /// written (`id`), not by their time, which a wall clock stepping back can
 /// put out of order. With `--since` this reads the whole table rather than
 /// the `audit_at` index: 30 days of rows, read by an operator's command.
-pub fn query(conn: &Connection, agent: Option<&str>, sandbox: Option<&str>, kind: Option<&str>, since_ms: Option<i64>) -> Result<Vec<AuditRow>, String> {
+pub fn query(conn: &Connection, client: Option<&str>, sandbox: Option<&str>, kind: Option<&str>, since_ms: Option<i64>) -> Result<Vec<AuditRow>, String> {
     let mut st = conn
         .prepare(
             "SELECT id, at, agent, sandbox, kind, details FROM audit
@@ -130,12 +130,12 @@ pub fn query(conn: &Connection, agent: Option<&str>, sandbox: Option<&str>, kind
         )
         .map_err(|e| e.to_string())?;
     let rows = st
-        .query_map(params![agent, sandbox, kind, since_ms.unwrap_or(i64::MIN)], |r| {
+        .query_map(params![client, sandbox, kind, since_ms.unwrap_or(i64::MIN)], |r| {
             let details: String = r.get(5)?;
             Ok(AuditRow {
                 id: r.get(0)?,
                 at: r.get(1)?,
-                agent: r.get(2)?,
+                client: r.get(2)?,
                 sandbox: r.get(3)?,
                 kind: r.get(4)?,
                 details: serde_json::from_str(&details).unwrap_or(Value::Null),
@@ -206,7 +206,7 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// A string of an agent's or a guest's, safe to print: every control
+/// A string of a client's or a guest's, safe to print: every control
 /// character (an escape, a newline, C1's) and every bidirectional override
 /// escaped, so a row cannot move the cursor, colour the terminal or hide
 /// what follows.
@@ -396,16 +396,16 @@ fn duration(ms: i64) -> String {
     }
 }
 
-/// The rows as a table: time, agent, sandbox, kind, and what.
+/// The rows as a table: time, client, sandbox, kind, and what.
 pub fn table(rows: &[AuditRow]) -> String {
     if rows.is_empty() {
         return "no audit rows\n".into();
     }
     let lines: Vec<[String; 5]> = rows
         .iter()
-        .map(|r| [rfc3339(r.at.div_euclid(1000)), clean(&r.agent), r.sandbox.as_deref().map(clean).unwrap_or_else(|| "-".into()), clean(&r.kind), what(r)])
+        .map(|r| [rfc3339(r.at.div_euclid(1000)), clean(&r.client), r.sandbox.as_deref().map(clean).unwrap_or_else(|| "-".into()), clean(&r.kind), what(r)])
         .collect();
-    let head = ["TIME", "AGENT", "SANDBOX", "KIND", "WHAT"].map(String::from);
+    let head = ["TIME", "CLIENT", "SANDBOX", "KIND", "WHAT"].map(String::from);
     let width = |i: usize| lines.iter().map(|l| l[i].chars().count()).chain([head[i].len()]).max().unwrap_or(0);
     let w = [width(0), width(1), width(2), width(3)];
     let mut out = String::new();
@@ -421,7 +421,7 @@ pub fn table(rows: &[AuditRow]) -> String {
 pub fn json_lines(rows: &[AuditRow]) -> String {
     let mut out = String::new();
     for r in rows {
-        let v = json!({"id": r.id, "at": rfc3339_ms(r.at), "at_ms": r.at, "agent": r.agent, "sandbox": r.sandbox, "kind": r.kind, "details": r.details});
+        let v = json!({"id": r.id, "at": rfc3339_ms(r.at), "at_ms": r.at, "client": r.client, "sandbox": r.sandbox, "kind": r.kind, "details": r.details});
         for c in v.to_string().chars() {
             let bidi = matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
             if c.is_control() || bidi {
@@ -437,7 +437,7 @@ pub fn json_lines(rows: &[AuditRow]) -> String {
 
 // ---------------------------------------------------------------------- ps
 
-/// `hostsided ps`: every agent's sandboxes that hold a guest (starting,
+/// `hostsided ps`: every client's sandboxes that hold a guest (starting,
 /// running, or stopped and kept), with their profile and sizes, and their
 /// running commands with their age; from the table, with each runner's own
 /// list beside it when the runner answers (it admits the broker's uid alone:
@@ -478,9 +478,9 @@ pub fn ps_text(conn: &Connection, cfg: &Config, live: &BTreeMap<String, Result<B
         .map_err(|e| e.to_string())?;
     let audited = has_table(conn, "audit")?;
     let mut out = String::new();
-    let head = ["AGENT", "SANDBOX", "STATUS", "PROFILE", "VCPUS", "MEM_MB", "DISK_MB", "LAST USED", "ON ITS RUNNER"].map(String::from);
+    let head = ["CLIENT", "SANDBOX", "STATUS", "PROFILE", "VCPUS", "MEM_MB", "DISK_MB", "LAST USED", "ON ITS RUNNER"].map(String::from);
     let mut lines: Vec<([String; 9], Vec<String>)> = Vec::new();
-    for (id, agent, name, status, profile, persistent, vcpus, mem, disk, last_used, vm, on) in &rows {
+    for (id, client, name, status, profile, persistent, vcpus, mem, disk, last_used, vm, on) in &rows {
         let runner_says = match (on.as_deref().and_then(|r| live.get(r)), vm) {
             (Some(Ok(guests)), Some(vm)) => match guests.get(vm) {
                 Some(g) => {
@@ -533,7 +533,7 @@ pub fn ps_text(conn: &Connection, cfg: &Config, live: &BTreeMap<String, Result<B
         }
         let opt = |v: &Option<i64>| v.map(|x| x.to_string()).unwrap_or_else(|| "-".into());
         lines.push((
-            [clean(agent), clean(name), shown_status, clean(profile), vcpus.to_string(), opt(mem), opt(disk), rfc3339(*last_used), runner_says],
+            [clean(client), clean(name), shown_status, clean(profile), vcpus.to_string(), opt(mem), opt(disk), rfc3339(*last_used), runner_says],
             cmds,
         ));
     }
@@ -606,7 +606,7 @@ mod tests {
         assert_eq!(word("two words"), "'two words'");
         assert_eq!(word("it's"), r"'it'\''s'");
         assert_eq!(word(""), "''");
-        let rows = [AuditRow { id: 1, at: 0, agent: "a".into(), sandbox: None, kind: "command".into(), details: json!({"argv": ["\u{1b}]0;x\u{7}", "\u{9b}"]}) }];
+        let rows = [AuditRow { id: 1, at: 0, client: "a".into(), sandbox: None, kind: "command".into(), details: json!({"argv": ["\u{1b}]0;x\u{7}", "\u{9b}"]}) }];
         let j = json_lines(&rows);
         assert!(!j.chars().any(|c| c.is_control() && c != '\n'), "{j:?}");
         assert!(j.contains("\\u001b") && j.contains("\\u009b"), "{j}");
@@ -641,7 +641,7 @@ mod tests {
         let mk = |details: Value| AuditRow {
             id: 1,
             at: 0,
-            agent: "bot".into(),
+            client: "bot".into(),
             sandbox: Some("sw-bot-1".into()),
             kind: kind::PROTECT.into(),
             details,
@@ -656,7 +656,7 @@ mod tests {
         let mk = |details: Value| AuditRow {
             id: 1,
             at: 0,
-            agent: "bot".into(),
+            client: "bot".into(),
             sandbox: Some("sw-bot-1".into()),
             kind: kind::COMMAND.into(),
             details,

@@ -5,7 +5,7 @@ socket = "/run/hostside-runner/api.sock"
 
 [budgets.default]
 
-[agents.assistant]
+[clients.assistant]
 budget = "default"
 listen = { path = "/run/hostside/assistant/api.sock", uid = "assistant" }
 timeout_default_ms = 300000   # 5 min: a create without --timeout; at most timeout_max_ms

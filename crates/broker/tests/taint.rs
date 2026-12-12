@@ -1,4 +1,4 @@
-//! Taint: a sandbox that has had an upload from its agent. The broker records
+//! Taint: a sandbox that has had an upload from its client. The broker records
 //! it as a fact (SPEC.md, *State* and *Metrics*); nothing is refused on it.
 
 mod common;
@@ -15,18 +15,18 @@ fn tainted(h: &H, name: &str) -> bool {
     ))
 }
 
-async fn upload(h: &H, agent: &str, name: &str) {
+async fn upload(h: &H, client: &str, name: &str) {
     let tree = targz(&[("notes.txt", &b"private notes\n"[..])]);
     let r = h
-        .send(agent, &Req::new("PUT", &sb(name, "/files")).gzip(tree))
+        .send(client, &Req::new("PUT", &sb(name, "/files")).gzip(tree))
         .await;
     assert_eq!(r.status, 204, "{}", String::from_utf8_lossy(&r.body));
 }
 
-async fn profile(h: &H, agent: &str, name: &str, p: &str) {
+async fn profile(h: &H, client: &str, name: &str, p: &str) {
     let r = h
         .call(
-            agent,
+            client,
             "PUT",
             &sb(name, "/profile"),
             Some(json!({"profile": p})),
@@ -35,8 +35,8 @@ async fn profile(h: &H, agent: &str, name: &str, p: &str) {
     assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
 }
 
-fn gauge(metrics: &str, agent: &str) -> Option<i64> {
-    let key = format!("hostside_tainted_open{{agent=\"{agent}\"}} ");
+fn gauge(metrics: &str, client: &str) -> Option<i64> {
+    let key = format!("hostside_tainted_open{{client=\"{client}\"}} ");
     metrics
         .lines()
         .find_map(|l| l.strip_prefix(&key))
@@ -84,7 +84,7 @@ async fn an_upload_taints_for_good_and_a_snapshot_carries_it() {
 }
 
 #[tokio::test]
-async fn an_agent_with_uploads_taint_off_taints_nothing() {
+async fn a_client_with_uploads_taint_off_taints_nothing() {
     // chatbot-a's section comes first in the test config.
     let h = start_with(|s| {
         s.replacen(
@@ -156,7 +156,7 @@ CREATE TABLE IF NOT EXISTS sandboxes (
     expires_ms       INTEGER          -- unix ms the running session times out
 );
 -- Every Vercel session the broker has seen, so a snapshot's source session
--- can be traced to its sandbox. Never shown to clients.
+-- can be traced to its sandbox. Never shown to agents.
 CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY, sandbox INTEGER NOT NULL, created INTEGER NOT NULL
 );

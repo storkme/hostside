@@ -171,34 +171,34 @@ mod tests {
     #[test]
     fn a_histogram_in_prometheus_text() {
         let m = Metrics::default();
-        m.histogram("x_seconds", &[("agent", "assistant")], &[1.0, 2.5, 10.0]);
-        m.observe("x_seconds", &[("agent", "assistant")], 0.5);
-        m.observe("x_seconds", &[("agent", "assistant")], 2.5);
-        m.observe("x_seconds", &[("agent", "assistant")], 99.0);
-        m.observe("x_seconds", &[("agent", "bot")], 1.0); // no series: not counted
-        m.histogram("x_seconds", &[("agent", "assistant")], &[5.0]); // there already: left
+        m.histogram("x_seconds", &[("client", "assistant")], &[1.0, 2.5, 10.0]);
+        m.observe("x_seconds", &[("client", "assistant")], 0.5);
+        m.observe("x_seconds", &[("client", "assistant")], 2.5);
+        m.observe("x_seconds", &[("client", "assistant")], 99.0);
+        m.observe("x_seconds", &[("client", "bot")], 1.0); // no series: not counted
+        m.histogram("x_seconds", &[("client", "assistant")], &[5.0]); // there already: left
         assert_eq!(
             m.render(),
             "# TYPE x_seconds histogram\n\
-             x_seconds_bucket{agent=\"assistant\",le=\"1\"} 1\n\
-             x_seconds_bucket{agent=\"assistant\",le=\"2.5\"} 2\n\
-             x_seconds_bucket{agent=\"assistant\",le=\"10\"} 2\n\
-             x_seconds_bucket{agent=\"assistant\",le=\"+Inf\"} 3\n\
-             x_seconds_sum{agent=\"assistant\"} 102\n\
-             x_seconds_count{agent=\"assistant\"} 3\n"
+             x_seconds_bucket{client=\"assistant\",le=\"1\"} 1\n\
+             x_seconds_bucket{client=\"assistant\",le=\"2.5\"} 2\n\
+             x_seconds_bucket{client=\"assistant\",le=\"10\"} 2\n\
+             x_seconds_bucket{client=\"assistant\",le=\"+Inf\"} 3\n\
+             x_seconds_sum{client=\"assistant\"} 102\n\
+             x_seconds_count{client=\"assistant\"} 3\n"
         );
     }
 
     #[test]
     fn every_family_is_also_there_under_the_old_name() {
         let m = Metrics::default();
-        m.inc("hostside_commands_total", &[("agent", "a")]);
+        m.inc("hostside_commands_total", &[("client", "a")]);
         m.histogram("hostside_step_seconds", &[], &[1.0]);
         m.observe("hostside_step_seconds", &[], 0.5);
         let t = m.render();
         for (new, old) in [
             ("# TYPE hostside_commands_total counter", "# TYPE sandbox_broker_commands_total counter"),
-            ("hostside_commands_total{agent=\"a\"} 1", "sandbox_broker_commands_total{agent=\"a\"} 1"),
+            ("hostside_commands_total{client=\"a\"} 1", "sandbox_broker_commands_total{client=\"a\"} 1"),
             ("hostside_step_seconds_bucket{le=\"1\"} 1", "sandbox_broker_step_seconds_bucket{le=\"1\"} 1"),
             ("hostside_step_seconds_count 1", "sandbox_broker_step_seconds_count 1"),
         ] {

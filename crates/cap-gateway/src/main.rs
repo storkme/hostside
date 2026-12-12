@@ -7,7 +7,7 @@
 //!   capability, the ceiling in force and which of its keys came from its
 //!   kind's default; and a warning for each old key the config used, which
 //!   the start logs as well.
-//! - `hostside-gateway audit --config PATH [--agent A] [--sandbox S] [--hours N]
+//! - `hostside-gateway audit --config PATH [--client A] [--sandbox S] [--hours N]
 //!   [--limit N]`: the private audit's rows, oldest first. The config's
 //!   warnings are said on stderr first, as `--check-config` says them.
 //!
@@ -23,7 +23,7 @@ use std::path::PathBuf;
 use hostside_gateway::config::Config;
 use hostside_gateway::store;
 
-const USAGE: &str = "usage: hostside-gateway --config PATH | --check-config PATH | audit --config PATH [--agent A] [--sandbox S] [--hours N] [--limit N]";
+const USAGE: &str = "usage: hostside-gateway --config PATH | --check-config PATH | audit --config PATH [--client A] [--sandbox S] [--hours N] [--limit N]";
 
 fn main() {
     std::process::exit(run(std::env::args().skip(1).collect()));
@@ -68,7 +68,7 @@ fn run(args: Vec<String>) -> i32 {
                 for line in cfg.ceiling_report() {
                     println!("{line}");
                 }
-                println!("ok: {} capabilities, {} upstreams, {} host agents", cfg.capabilities.len(), cfg.upstreams.len(), cfg.host_callers.len());
+                println!("ok: {} capabilities, {} upstreams, {} host callers", cfg.capabilities.len(), cfg.upstreams.len(), cfg.host_callers.len());
                 0
             }
             Err(code) => code,
@@ -169,7 +169,7 @@ fn audit(args: &[&str]) -> i32 {
         };
         match *flag {
             "--config" => config = Some(value.to_string()),
-            "--agent" => q.agent = Some(value.to_string()),
+            "--client" => q.client = Some(value.to_string()),
             "--sandbox" => q.sandbox = Some(value.to_string()),
             "--hours" => match value.parse::<i64>() {
                 Ok(h) if h > 0 => q.since_ms = store::now_ms() - h * 3_600_000,
@@ -204,7 +204,7 @@ fn audit(args: &[&str]) -> i32 {
                     "{}\t{}\t{}\t{}\t{}\t{}\t{} {}\t{}\t{}\t{}\t{}ms\t{}>\t<{}",
                     r.ts_ms,
                     r.caller,
-                    shown(&r.agent),
+                    shown(&r.client),
                     shown(&r.sandbox),
                     shown(&r.session),
                     shown(&r.capability),

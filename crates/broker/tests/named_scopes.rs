@@ -1,8 +1,8 @@
 //! Named scopes (2026-12-06), end to end: a scope written once under
-//! `[agents.<a>.scopes.<name>]` and named by a grant reaches the runner, and
+//! `[clients.<a>.scopes.<name>]` and named by a grant reaches the runner, and
 //! `/v1`, as the table written on the grant would; `--check-config` shows
 //! which grants take one, warns of one no grant uses, and refuses a name the
-//! agent does not have.
+//! client does not have.
 
 mod common;
 use common::*;
@@ -59,25 +59,25 @@ impl Drop for Cfg {
 fn with_named_scopes(base: &str) -> String {
     format!(
         "{}\n\
-         [agents.assistant.scopes.repo]\n\
+         [clients.assistant.scopes.repo]\n\
          repos = [\"example-org/example-repo\"]\n\
-         [agents.assistant.scopes.docs]\n\
+         [clients.assistant.scopes.docs]\n\
          hosts = [\"docs.example.org\"]\n\
-         [agents.assistant.grants.\"git.fetch\"]\n\
+         [clients.assistant.grants.\"git.fetch\"]\n\
          scope = \"repo\"\n\
-         [agents.assistant.grants.\"git.push\"]\n\
+         [clients.assistant.grants.\"git.push\"]\n\
          scope = \"repo\"\n\
          limits = {{ rpm = 5 }}\n\
-         [agents.assistant.grants.\"github.pr\"]\n\
+         [clients.assistant.grants.\"github.pr\"]\n\
          scope = \"repo\"\n\
-         [agents.chatbot-a.grants.\"github.pr\"]\n\
+         [clients.chatbot-a.grants.\"github.pr\"]\n\
          scope = {{ repos = [\"example-org/example-repo\"] }}\n",
         base.trim_end_matches('\n')
     )
 }
 
 /// The grants of `with_named_scopes`, as `--check-config` lists them.
-const ASSISTANT_LINE: &str = "agent assistant: grants git.fetch (scope repo), git.push (scope repo), github.pr (scope repo); none is given unless a create names it (no default_grant_set)";
+const ASSISTANT_LINE: &str = "client assistant: grants git.fetch (scope repo), git.push (scope repo), github.pr (scope repo); none is given unless a create names it (no default_grant_set)";
 
 #[test]
 fn check_config_shows_which_grants_take_a_named_scope_and_warns_of_one_unused() {
@@ -87,33 +87,33 @@ fn check_config_shows_which_grants_take_a_named_scope_and_warns_of_one_unused() 
     let (code, out, err) = c.check(&pr_config(&c.base(), false));
     assert_eq!(code, Some(0), "{err}");
     assert!(err.is_empty(), "{err}");
-    let lines: Vec<&str> = out.lines().filter(|l| l.starts_with("agent ")).collect();
+    let lines: Vec<&str> = out.lines().filter(|l| l.starts_with("client ")).collect();
     assert_eq!(
         lines,
-        ["agent assistant: grants git.fetch, git.push, github.pr; none is given unless a create names it or the default_grant_set \"pr\" gives it (git.fetch, git.push, github.pr)"]
+        ["client assistant: grants git.fetch, git.push, github.pr; none is given unless a create names it or the default_grant_set \"pr\" gives it (git.fetch, git.push, github.pr)"]
     );
     assert!(!out.contains("(scope "), "{out}");
     let (code, out, err) = c.check(&with_named_scopes(&c.base()));
     assert_eq!(code, Some(0), "{err}");
-    let lines: Vec<&str> = out.lines().filter(|l| l.starts_with("agent ")).collect();
+    let lines: Vec<&str> = out.lines().filter(|l| l.starts_with("client ")).collect();
     assert_eq!(
         lines,
         [
             ASSISTANT_LINE,
-            "agent chatbot-a: grants github.pr; none is given unless a create names it (no default_grant_set)",
+            "client chatbot-a: grants github.pr; none is given unless a create names it (no default_grant_set)",
         ]
     );
     // The scope no grant uses: a warning on stderr, behind the program's name,
     // with the file; stdout is the report alone.
     assert_eq!(
         err,
-        format!("hostsided: WARNING: {}: agent assistant: scope docs is not used by any grant\n", c.shown())
+        format!("hostsided: WARNING: {}: client assistant: scope docs is not used by any grant\n", c.shown())
     );
     assert!(!out.contains("scope docs") && !out.contains("WARNING"), "{out}");
     // Once a grant takes it, nothing is said; and the line says which scope that grant takes.
     let used = with_named_scopes(&c.base()).replace(
-        "[agents.assistant.grants.\"github.pr\"]\nscope = \"repo\"\n",
-        "[agents.assistant.grants.\"github.pr\"]\nscope = \"docs\"\n",
+        "[clients.assistant.grants.\"github.pr\"]\nscope = \"repo\"\n",
+        "[clients.assistant.grants.\"github.pr\"]\nscope = \"docs\"\n",
     );
     assert_ne!(used, with_named_scopes(&c.base()));
     let (code, out, err) = c.check(&used);
@@ -130,8 +130,8 @@ fn check_config_refuses_an_unknown_or_bad_scope_name_one_line_each() {
     // assistant's, which is not its own. Two lines, each its own, and no warning.
     let text = with_named_scopes(&c.base())
         .replace(
-            "[agents.assistant.grants.\"git.fetch\"]\nscope = \"repo\"\n",
-            "[agents.assistant.grants.\"git.fetch\"]\nscope = \"nope\"\n",
+            "[clients.assistant.grants.\"git.fetch\"]\nscope = \"repo\"\n",
+            "[clients.assistant.grants.\"git.fetch\"]\nscope = \"nope\"\n",
         )
         .replace("scope = { repos = [\"example-org/example-repo\"] }", "scope = \"repo\"");
     let (code, out, err) = c.check(&text);
@@ -140,16 +140,16 @@ fn check_config_refuses_an_unknown_or_bad_scope_name_one_line_each() {
     assert_eq!(
         err,
         format!(
-            "hostsided: {p}: agent assistant: grant \"git.fetch\" names scope \"nope\", which is not one of this agent's scopes (it has: docs, repo)\n\
-             hostsided: {p}: agent chatbot-a: grant \"github.pr\" names scope \"repo\", which is not one of this agent's scopes (it has none)\n"
+            "hostsided: {p}: client assistant: grant \"git.fetch\" names scope \"nope\", which is not one of this client's scopes (it has: docs, repo)\n\
+             hostsided: {p}: client chatbot-a: grant \"github.pr\" names scope \"repo\", which is not one of this client's scopes (it has none)\n"
         )
     );
     // A name under no rule, and a scope that is no table (a header makes a
     // table, so this one is a dotted key): refused the same way.
     let text = format!(
-        "{}\n[agents.assistant.scopes.\"Bot Repo\"]\nrepos = [\"o/r\"]\n",
+        "{}\n[clients.assistant.scopes.\"Bot Repo\"]\nrepos = [\"o/r\"]\n",
         c.base()
-            .replacen("[agents.chatbot-b]\n", "[agents.chatbot-b]\nscopes.docs = \"o/r\"\n", 1)
+            .replacen("[clients.chatbot-b]\n", "[clients.chatbot-b]\nscopes.docs = \"o/r\"\n", 1)
             .trim_end_matches('\n')
     );
     assert!(text.contains("scopes.docs"), "the key went under chatbot-b");
@@ -159,8 +159,8 @@ fn check_config_refuses_an_unknown_or_bad_scope_name_one_line_each() {
     assert_eq!(
         err,
         format!(
-            "hostsided: {p}: agent assistant: scope \"Bot Repo\" must match ^[a-z0-9][a-z0-9._-]{{0,63}}$\n\
-             hostsided: {p}: agent chatbot-b: scope \"docs\" must be a table/object\n"
+            "hostsided: {p}: client assistant: scope \"Bot Repo\" must match ^[a-z0-9][a-z0-9._-]{{0,63}}$\n\
+             hostsided: {p}: client chatbot-b: scope \"docs\" must be a table/object\n"
         )
     );
 }
@@ -174,13 +174,13 @@ fn pr_config(base: &str, named: bool) -> String {
         "repos = [\"example-org/example-repo\"], branch_prefix = \"bot/\"",
     );
     let scopes = if named {
-        format!("[agents.assistant.scopes.bot]\n{table}\n")
+        format!("[clients.assistant.scopes.bot]\n{table}\n")
     } else {
         String::new()
     };
     let grant = |cap: &str, extra: &str| {
         let scope = if named { "scope = \"bot\"".to_string() } else { format!("scope = {{ {inline} }}") };
-        format!("[agents.assistant.grants.\"{cap}\"]\n{scope}\n{extra}\n")
+        format!("[clients.assistant.grants.\"{cap}\"]\n{scope}\n{extra}\n")
     };
     let was = base.to_string();
     let base = base.replacen(
@@ -188,9 +188,9 @@ fn pr_config(base: &str, named: bool) -> String {
         "profiles.open = { mode = \"allow-all\" }\ndefault_grant_set = \"pr\"\n",
         1,
     );
-    assert_ne!(base, was, "the default set went under the agent");
+    assert_ne!(base, was, "the default set went under the client");
     format!(
-        "{}\n{scopes}{}{}{}[agents.assistant.grant_sets]\npr = [\"git.fetch\", \"git.push\", \"github.pr\"]\nread = [\"git.fetch\"]\n",
+        "{}\n{scopes}{}{}{}[clients.assistant.grant_sets]\npr = [\"git.fetch\", \"git.push\", \"github.pr\"]\nread = [\"git.fetch\"]\n",
         base.trim_end_matches('\n'),
         grant("git.fetch", ""),
         grant("git.push", "limits = { rpm = 5 }"),
@@ -250,7 +250,7 @@ fn check_config_of_the_default_set_setup_is_as_before() {
         let (code, out, err) = c.check(&pr_config(&c.base(), named));
         assert_eq!(code, Some(0), "named: {named}: {err}");
         assert!(err.is_empty(), "named: {named}: {err}");
-        let said = out.lines().find(|l| l.starts_with("agent assistant: grants")).unwrap();
+        let said = out.lines().find(|l| l.starts_with("client assistant: grants")).unwrap();
         let scopes = if named {
             "git.fetch (scope bot), git.push (scope bot), github.pr (scope bot)"
         } else {
@@ -258,7 +258,7 @@ fn check_config_of_the_default_set_setup_is_as_before() {
         };
         assert_eq!(
             said,
-            format!("agent assistant: grants {scopes}; none is given unless a create names it or the default_grant_set \"pr\" gives it (git.fetch, git.push, github.pr)"),
+            format!("client assistant: grants {scopes}; none is given unless a create names it or the default_grant_set \"pr\" gives it (git.fetch, git.push, github.pr)"),
             "named: {named}"
         );
     }

@@ -1,6 +1,6 @@
 //! Counts for Prometheus, served as text on loopback (proposal 0005, `R-20`).
 //!
-//! Every label is the operator's own word: an agent's name, a capability
+//! Every label is the operator's own word: a client's name, a capability
 //! of the menu or `(others)`, a closed outcome. Nothing a caller sent is a
 //! label, so a caller cannot grow the series.
 
@@ -11,17 +11,17 @@ use std::sync::Mutex;
 
 #[derive(Default)]
 pub struct Metrics {
-    /// `(agent, capability, outcome)`: outcome is `granted` or a refusal word.
+    /// `(client, capability, outcome)`: outcome is `granted` or a refusal word.
     requests: Mutex<BTreeMap<(String, String, &'static str), u64>>,
-    /// Calls from a uid no slot has: nobody's, so no agent to count them under.
+    /// Calls from a uid no slot has: nobody's, so no client to count them under.
     pub unknown_callers: AtomicU64,
     pub sync_rejected: AtomicU64,
     pub register_connections: AtomicU64,
 }
 
 impl Metrics {
-    pub fn count(&self, agent: &str, capability: &str, outcome: &'static str) {
-        *self.requests.lock().unwrap().entry((agent.to_string(), capability.to_string(), outcome)).or_default() += 1;
+    pub fn count(&self, client: &str, capability: &str, outcome: &'static str) {
+        *self.requests.lock().unwrap().entry((client.to_string(), capability.to_string(), outcome)).or_default() += 1;
     }
 
     /// `mints`: those that succeeded and those that failed. `new_token_retries`:
@@ -38,15 +38,15 @@ impl Metrics {
         out.push_str("# TYPE hostside_gateway_requests_total counter\n");
         let mut refusals: BTreeMap<(&str, &str), u64> = BTreeMap::new();
         let requests = self.requests.lock().unwrap();
-        for ((agent, cap, outcome), n) in requests.iter() {
-            let _ = writeln!(out, "hostside_gateway_requests_total{{agent=\"{}\",capability=\"{}\",outcome=\"{outcome}\"}} {n}", esc(agent), esc(cap));
+        for ((client, cap, outcome), n) in requests.iter() {
+            let _ = writeln!(out, "hostside_gateway_requests_total{{client=\"{}\",capability=\"{}\",outcome=\"{outcome}\"}} {n}", esc(client), esc(cap));
             if *outcome != "granted" {
-                *refusals.entry((agent.as_str(), outcome)).or_default() += n;
+                *refusals.entry((client.as_str(), outcome)).or_default() += n;
             }
         }
         out.push_str("# TYPE hostside_gateway_refusals_total counter\n");
-        for ((agent, word), n) in &refusals {
-            let _ = writeln!(out, "hostside_gateway_refusals_total{{agent=\"{}\",word=\"{word}\"}} {n}", esc(agent));
+        for ((client, word), n) in &refusals {
+            let _ = writeln!(out, "hostside_gateway_refusals_total{{client=\"{}\",word=\"{word}\"}} {n}", esc(client));
         }
         let _ = writeln!(out, "# TYPE hostside_gateway_unknown_callers_total counter\nhostside_gateway_unknown_callers_total {}", self.unknown_callers.load(Ordering::Relaxed));
         let _ = writeln!(out, "# TYPE hostside_gateway_sync_rejected_total counter\nhostside_gateway_sync_rejected_total {}", self.sync_rejected.load(Ordering::Relaxed));
@@ -84,8 +84,8 @@ mod tests {
         m.count("agent-a", "(others)", "quota");
         m.sync_rejected.fetch_add(3, Ordering::Relaxed);
         let text = m.render(2, 1, (3, 0), 4);
-        assert!(text.contains("hostside_gateway_requests_total{agent=\"agent-a\",capability=\"a.read\",outcome=\"granted\"} 2"));
-        assert!(text.contains("hostside_gateway_refusals_total{agent=\"agent-a\",word=\"quota\"} 2"));
+        assert!(text.contains("hostside_gateway_requests_total{client=\"agent-a\",capability=\"a.read\",outcome=\"granted\"} 2"));
+        assert!(text.contains("hostside_gateway_refusals_total{client=\"agent-a\",word=\"quota\"} 2"));
         assert!(text.contains("hostside_gateway_sync_rejected_total 3"));
         assert!(text.contains("hostside_gateway_active_slots 2"));
         assert!(text.contains("hostside_gateway_inflight_requests 1"));

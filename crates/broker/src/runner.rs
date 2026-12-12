@@ -113,7 +113,7 @@ pub struct Usage {
     /// The hostnames the guest's proxy granted and refused (ADR-0009), as
     /// the runner gives them: read as a value, never trusted for its shape
     /// (`audit::names` keeps what is name-shaped), so no answer fails to
-    /// read for it. For the audit, and the sandbox's own agent's network
+    /// read for it. For the audit, and the sandbox's own client's network
     /// counts (HS-59, ADR-0010): never logged.
     #[serde(default)]
     pub names: Value,
@@ -387,7 +387,7 @@ impl Runner {
 
     /// `GET /v1/vms/{id}/console`, `?tail_bytes=N`: whether its start was dropped (the
     /// runner's `console-cut`), and its bytes, unread (guest content: passed on as lines to
-    /// the sandbox's own agent, never logged, never buffered whole).
+    /// the sandbox's own client, never logged, never buffered whole).
     pub async fn console(&self, id: &str, tail_bytes: Option<u64>) -> Result<Console, RunnerError> {
         let path = match tail_bytes {
             Some(n) => format!("/v1/vms/{id}/console?tail_bytes={}", n.min(i64::MAX as u64)),
@@ -620,26 +620,26 @@ fn failed_call(status: u16, code: &str, message: &str, word: Option<&str>, what:
 /// - `no_capabilities`: the runner has no capability setup, so a grant cannot
 ///   be registered. A create with grants is refused with its first grant and
 ///   the word `unavailable`; the log names the runner. A create with none
-///   still has capabilities on when the agent has grants (so that grants can
+///   still has capabilities on when the client has grants (so that grants can
 ///   be added while it runs), and cannot be made on this runner either: 502
 ///   with the runner's code, as any other runner failure, the log naming the
 ///   runner and its missing keys.
 ///
-/// Each is one error line in the broker's log, with the agent, the sandbox,
+/// Each is one error line in the broker's log, with the client, the sandbox,
 /// the runner and the word. The grant's name is in the client's answer alone:
 /// no capability name goes to the shared logs (G-9, as proposal 0004's
 /// acceptance tests hold).
-pub fn map_create_err(e: RunnerError, agent: &str, sandbox: &str, grants: &[String], runner: &str) -> BrokerError {
-    map_grant_refused(e, agent, sandbox, grants, runner, "a create", "the gateway refused a grant of a create")
+pub fn map_create_err(e: RunnerError, client: &str, sandbox: &str, grants: &[String], runner: &str) -> BrokerError {
+    map_grant_refused(e, client, sandbox, grants, runner, "a create", "the gateway refused a grant of a create")
 }
 
 /// A runner's `grant_refused` for one of `grants` as the broker's own refusal (409), the log and
 /// the fallback naming `what` (a create, a grants change, a resume). The same for every call:
 /// the gateway judges all grants before it changes any, so nothing was applied.
-pub fn map_grant_refused(e: RunnerError, agent: &str, sandbox: &str, grants: &[String], runner: &str, what: &str, how_refused: &str) -> BrokerError {
+pub fn map_grant_refused(e: RunnerError, client: &str, sandbox: &str, grants: &[String], runner: &str, what: &str, how_refused: &str) -> BrokerError {
     if let RunnerError::Refused { status, code, message, grant } = &e {
         let refused = |grant: &str, word: &'static str, gloss: &'static str, how: &str| {
-            error!(agent = %agent, sandbox = %sandbox, runner = %runner, word = %word, runner_status = status, how);
+            error!(client = %client, sandbox = %sandbox, runner = %runner, word = %word, runner_status = status, how);
             BrokerError::grant_refused(grant, word, gloss)
         };
         if code == "grant_refused" {
@@ -658,7 +658,7 @@ pub fn map_grant_refused(e: RunnerError, agent: &str, sandbox: &str, grants: &[S
                 let (word, gloss) = grant_word::closed(grant_word::UNAVAILABLE).expect("a closed word");
                 return refused(grant, word, gloss, "the runner has no capability setup (its cap_* keys are missing): a grant of a create cannot be registered");
             }
-            error!(agent = %agent, sandbox = %sandbox, runner = %runner, runner_status = status, code = %code, message = %message, "the runner has no capability setup (its cap_* keys are missing), and this create asked for no grant");
+            error!(client = %client, sandbox = %sandbox, runner = %runner, runner_status = status, code = %code, message = %message, "the runner has no capability setup (its cap_* keys are missing), and this create asked for no grant");
             return BrokerError::runner_failed(*status, code, "a create");
         }
     }
@@ -718,11 +718,11 @@ mod map_err_tests {
                 "word": "over_ceiling",
             }})
         );
-        // One error line, with the agent, the sandbox, the runner and the word on it, and the
+        // One error line, with the client, the sandbox, the runner and the word on it, and the
         // grant's name nowhere in the log (G-9): the client's answer alone has it.
         assert_eq!(out.lines().count(), 1, "{out}");
         assert!(out.contains("ERROR"), "{out}");
-        for field in ["agent=assistant", "sandbox=sw-assistant-1", "word=over_ceiling", "runner=host1", "runner_status=400"] {
+        for field in ["client=assistant", "sandbox=sw-assistant-1", "word=over_ceiling", "runner=host1", "runner_status=400"] {
             assert!(out.contains(field), "{field} is missing from:\n{out}");
         }
         assert!(out.contains("the gateway refused a grant of a create"), "{out}");
@@ -808,7 +808,7 @@ mod map_err_tests {
             }})
         );
         assert!(out.contains("ERROR") && out.contains("cap_* keys are missing") && out.contains("runner=host1") && out.contains("word=unavailable") && !out.contains("gh.read"), "{out}");
-        // No grant asked for: the create still has capabilities on (an agent with grants adds
+        // No grant asked for: the create still has capabilities on (a client with grants adds
         // them while it runs), and this runner cannot register any. 502 as any other runner
         // failure, with the runner's code; one error line naming the runner and the keys.
         let (out, e) = logged(|| map_create_err(refused(400, "no_capabilities", None), "assistant", "sw-assistant-1", &[], "host1"));
@@ -825,7 +825,7 @@ mod map_err_tests {
         );
         assert!(e.body()["error"].get("grant").is_none() && e.body()["error"].get("word").is_none());
         assert_eq!(out.lines().count(), 1, "{out}");
-        assert!(out.contains("ERROR") && out.contains("runner=host1") && out.contains("agent=assistant") && out.contains("sandbox=sw-assistant-1") && out.contains("cap_* keys are missing") && out.contains("asked for no grant"), "{out}");
+        assert!(out.contains("ERROR") && out.contains("runner=host1") && out.contains("client=assistant") && out.contains("sandbox=sw-assistant-1") && out.contains("cap_* keys are missing") && out.contains("asked for no grant"), "{out}");
         assert!(!out.contains("WARN") && !out.contains("the runner failed a call"), "one line, not two:\n{out}");
         // Any other call: 500, as before (the runner's `bad_request` was `broker_internal`), the
         // cause in the log.

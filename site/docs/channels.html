@@ -92,19 +92,19 @@
 <h1 id="the-three-ways-out">The three ways out</h1>
 <p>A sandbox is a virtual machine with a disk and no network device. It has exactly three links to the world, and each is a process on the host that you configure.</p>
 <h2 id="which-one-do-i-use">Which one do I use?</h2>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th>way out</th><th>use it to</th><th>what holds it in</th></tr></thead><tbody><tr><td><strong>1 · Control</strong> (on the landing page: you drive it)<br>your tooling → sandbox</td><td>Create a sandbox, run commands, move files, talk to a server inside it, stop it.</td><td>Each agent has a socket of its own and sees only its own sandboxes. The sandbox cannot call this API at all.</td></tr><tr><td><strong>2 · Network</strong> (on the landing page: it can fetch)<br>sandbox → internet</td><td>Fetch public things that need no credential: packages, a public repository.</td><td>A list of hostnames per sandbox, empty by default. Public addresses only, port 443 only.</td></tr><tr><td><strong>3 · Capabilities</strong> (on the landing page: it can ask)<br>sandbox → host</td><td>Anything that needs a credential or touches your own systems: a private repository, an API, a tool of yours.</td><td>A menu, a grant per agent, and limits on every entry. The credential stays on the host.</td></tr></tbody></table></div>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>way out</th><th>use it to</th><th>what holds it in</th></tr></thead><tbody><tr><td><strong>1 · Control</strong> (on the landing page: you drive it)<br>your tooling → sandbox</td><td>Create a sandbox, run commands, move files, talk to a server inside it, stop it.</td><td>Each client has a socket of its own and sees only its own sandboxes. The sandbox cannot call this API at all.</td></tr><tr><td><strong>2 · Network</strong> (on the landing page: it can fetch)<br>sandbox → internet</td><td>Fetch public things that need no credential: packages, a public repository.</td><td>A list of hostnames per sandbox, empty by default. Public addresses only, port 443 only.</td></tr><tr><td><strong>3 · Capabilities</strong> (on the landing page: it can ask)<br>sandbox → host</td><td>Anything that needs a credential or touches your own systems: a private repository, an API, a tool of yours.</td><td>A menu, a grant per client, and limits on every entry. The credential stays on the host.</td></tr></tbody></table></div>
 <blockquote>
 <p><strong>A rule of thumb.</strong> If the far end would accept the request from anyone, it is network. If it needs to know who is asking, it is a capability. A token should never be the reason a hostname is on a list.</p>
 </blockquote>
 <h2 id="1-the-control-api">1 · The control API</h2>
 <p>The broker serves a small HTTP API, <code>/v1</code>, with JSON in and JSON out. This is what your agent's tooling calls. The full reference is <a href="spec.html">SPEC.md</a>.</p>
 <h3 id="the-socket-is-the-identity">The socket is the identity</h3>
-<p>Each agent has one Unix socket, fixed in the broker's config, and only the configured user may connect to it. There is no API key and no <code>Authorization</code> header: the kernel says who is on the other end.</p>
-<p>Nothing in a request can move a caller to another agent's sandboxes. Another agent's sandbox answers <code>404</code>, the same as one that does not exist.</p>
+<p>Each client has one Unix socket, fixed in the broker's config, and only the configured user may connect to it. There is no API key and no <code>Authorization</code> header: the kernel says who is on the other end.</p>
+<p>Nothing in a request can move a caller to another client's sandboxes. Another client's sandbox answers <code>404</code>, the same as one that does not exist.</p>
 <pre tabindex="0"><code class="language-toml"><span class="hl-comment"># the broker's config</span>
 <span class="hl-section">[cap_groups.bots]</span>
 
-<span class="hl-section">[agents.mybot]</span>
+<span class="hl-section">[clients.mybot]</span>
 <span class="hl-key">cap_group</span> <span class="hl-punct">=</span> <span class="hl-string">"bots"</span>
 <span class="hl-key">listen</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"unix"</span><span class="hl-punct">,</span> <span class="hl-key">path</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/hostside/mybot/api.sock"</span><span class="hl-punct">,</span> <span class="hl-key">uid</span> <span class="hl-punct">=</span> <span class="hl-string">"mybot"</span> <span class="hl-punct">}</span>
 </code></pre>
@@ -142,10 +142,10 @@ b <span class="hl-string">'http://broker/v1/sandboxes/sw-mybot-1/commands/c-2/lo
 … raw bytes, both ways …
 </code></pre>
 <h3 id="lifetimes-and-what-is-cleaned-up-for-you">Lifetimes, and what is cleaned up for you</h3>
-<p>Every session has a deadline, and you can extend it up to a maximum set per agent. A sandbox that sits idle is stopped. One that is not <code>persistent</code> is deleted when it stops; a persistent one keeps its disk until you delete it, and can be resumed.</p>
+<p>Every session has a deadline, and you can extend it up to a maximum set per client. A sandbox that sits idle is stopped. One that is not <code>persistent</code> is deleted when it stops; a persistent one keeps its disk until you delete it, and can be resumed.</p>
 <p>A sweep runs every two minutes and settles whatever a crash or a lost reply left behind, so a caller that retries cannot pile up orphans.</p>
 <h3 id="budgets">Budgets</h3>
-<p>Agents belong to a cap group. A group can cap how many sandboxes run at once and how much CPU time they use per day and per month. Each agent has ceilings on CPUs, memory, disk and the number of kept workspaces.</p>
+<p>Clients belong to a cap group. A group can cap how many sandboxes run at once and how much CPU time they use per day and per month. Each client has ceilings on CPUs, memory, disk and the number of kept workspaces.</p>
 <p>Sizes and budgets over the cap are refused with <code>broker_quota</code> and say which cap. Durations are clamped, and the answer shows the value in force.</p>
 <h3 id="errors-you-can-branch-on">Errors you can branch on</h3>
 <p>Every refusal has the same shape and a code from a closed list: <code>broker_not_running</code>, <code>broker_quota</code>, <code>broker_widen</code>, <code>broker_too_large</code> and so on. The internals behind the API never leak through it.</p>
@@ -156,9 +156,9 @@ b <span class="hl-string">'http://broker/v1/sandboxes/sw-mybot-1/commands/c-2/lo
 <h2 id="2-network-by-hostname">2 · Network by hostname</h2>
 <p>There is no network card in the guest. Programs in it use the usual proxy settings, which point at a small bridge on the guest's loopback. The bridge forwards each connection, by name, to a proxy process on the host that belongs to this one sandbox. Whether the name is allowed is the host's decision alone.</p>
 <h3 id="profiles">Profiles</h3>
-<p>A profile is a named list of hostnames, written per agent in the broker's config. <code>deny-all</code> always exists and allows nothing, DNS included. A sandbox is created under one profile and can be moved to another while it runs.</p>
+<p>A profile is a named list of hostnames, written per client in the broker's config. <code>deny-all</code> always exists and allows nothing, DNS included. A sandbox is created under one profile and can be moved to another while it runs.</p>
 <p>When a profile changes, <strong>open connections the new list does not allow are closed</strong>, not left to drain.</p>
-<pre tabindex="0"><code class="language-toml"><span class="hl-section">[agents.mybot]</span>
+<pre tabindex="0"><code class="language-toml"><span class="hl-section">[clients.mybot]</span>
 <span class="hl-key">switch</span> <span class="hl-punct">=</span> <span class="hl-string">"own-profiles"</span>
 <span class="hl-key">profiles</span><span class="hl-punct">.</span><span class="hl-key">github</span>    <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">allow</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"github.com"</span><span class="hl-punct">]</span> <span class="hl-punct">}</span>
 <span class="hl-key">profiles</span><span class="hl-punct">.</span><span class="hl-key">deps-npm</span>  <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">allow</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"registry.npmjs.org"</span><span class="hl-punct">]</span> <span class="hl-punct">}</span>
@@ -166,7 +166,7 @@ b <span class="hl-string">'http://broker/v1/sandboxes/sw-mybot-1/commands/c-2/lo
 <span class="hl-key">profiles</span><span class="hl-punct">.</span><span class="hl-key">deps-rust</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">allow</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"index.crates.io"</span><span class="hl-punct">,</span> <span class="hl-string">"static.crates.io"</span><span class="hl-punct">]</span> <span class="hl-punct">}</span>
 </code></pre>
 <h3 id="what-the-proxy-enforces">What the proxy enforces</h3>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th>rule</th><th>meaning</th></tr></thead><tbody><tr><td>By name</td><td>A connection is asked for by hostname and matched against the profile. The guest never resolves a name itself.</td></tr><tr><td>Public addresses only</td><td>Every address a name resolves to is checked. A name that points at your LAN, the host itself or any private range is refused, even if it is on the list.</td></tr><tr><td>Port 443 only</td><td>Plain HTTP is not carried. The bridge answers it <code>405</code>.</td></tr><tr><td>Which way it may change</td><td>Per agent. <code>tighten-only</code>: a sandbox's list can only shrink. <code>own-profiles</code>: it may switch among the agent's named profiles, in either direction. Neither can move a running sandbox to a profile that allows every name.</td></tr><tr><td>Not left open</td><td>A sandbox that has been off <code>deny-all</code> for about 15 minutes (the cut lands on the sweep's next pass, every 120 seconds) is switched back, with a notice five minutes before. A profile may set its own limit, <code>open_secs</code>: 60 seconds to 24 hours.</td></tr></tbody></table></div>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>rule</th><th>meaning</th></tr></thead><tbody><tr><td>By name</td><td>A connection is asked for by hostname and matched against the profile. The guest never resolves a name itself.</td></tr><tr><td>Public addresses only</td><td>Every address a name resolves to is checked. A name that points at your LAN, the host itself or any private range is refused, even if it is on the list.</td></tr><tr><td>Port 443 only</td><td>Plain HTTP is not carried. The bridge answers it <code>405</code>.</td></tr><tr><td>Which way it may change</td><td>Per client. <code>tighten-only</code>: a sandbox's list can only shrink. <code>own-profiles</code>: it may switch among the client's named profiles, in either direction. Neither can move a running sandbox to a profile that allows every name.</td></tr><tr><td>Not left open</td><td>A sandbox that has been off <code>deny-all</code> for about 15 minutes (the cut lands on the sweep's next pass, every 120 seconds) is switched back, with a notice five minutes before. A profile may set its own limit, <code>open_secs</code>: 60 seconds to 24 hours.</td></tr></tbody></table></div>
 <h3 id="the-pattern-fetch-tighten-run">The pattern: fetch, tighten, run</h3>
 <p>Dependencies need the network and untrusted code should not have it. So do them in that order, in the same sandbox.</p>
 <p>The proxy counts bytes in and out per session, and which names were asked for, for the private audit. It does not throttle: there is no bandwidth limit yet.</p>
@@ -188,17 +188,17 @@ git push origin HEAD:bot/fix-123
 <p>This is the way out that makes a sandbox useful for real work, and it has <a href="capabilities.html">a page of its own</a>.</p>
 <h2 id="inside-the-sandbox">Inside the sandbox</h2>
 <h3 id="the-machine">The machine</h3>
-<p>Ubuntu 24.04 with git, Node, Python and Rust. CPUs, memory and disk are what the create asked for, within the agent's ceilings.</p>
+<p>Ubuntu 24.04 with git, Node, Python and Rust. CPUs, memory and disk are what the create asked for, within the client's ceilings.</p>
 <h3 id="the-workspace">The workspace</h3>
 <p>A disk of its own, mounted at <code>/work</code>; the working directory is <code>/work/sandbox</code>. Packages the agent installs and the caches of cargo, npm and pip live on it, so they last as long as the workspace does.</p>
 <h3 id="no-walls-inside">No walls inside</h3>
 <p>The sandbox user has passwordless <code>sudo</code>. That is deliberate: the boundary is the virtual machine, not anything in it. Do not rely on file permissions inside a sandbox to keep two things apart.</p>
 <h3 id="what-goes-in-is-checked">What goes in is checked</h3>
-<p>By default, uploads, command arguments and environment variables that contain something shaped like a well-known credential are refused, so a token is not placed in a sandbox by mistake. An operator can list environment variable names per agent, <code>secret_env_allow</code>, whose values a command may carry. Everything in that sandbox can read such a value and it can leave by any open profile, so its protection is the key's own spend limit and revocation.</p>
+<p>By default, uploads, command arguments and environment variables that contain something shaped like a well-known credential are refused, so a token is not placed in a sandbox by mistake. An operator can list environment variable names per client, <code>secret_env_allow</code>, whose values a command may carry. Everything in that sandbox can read such a value and it can leave by any open profile, so its protection is the key's own spend limit and revocation.</p>
 <h3 id="what-is-kept-about-it">What is kept about it</h3>
 <p>Each command's arguments, each file moved and each profile change go to a private audit on the host. Command output and file contents do not. Nothing of a sandbox's content is written to the host's logs.</p>
 <h3 id="your-own-process-at-boot">Your own process at boot</h3>
-<p>An agent can be configured with a read-only bundle and an entry point that is started in every one of its sandboxes at boot: a place for your harness's in-sandbox half.</p>
+<p>A client can be configured with a read-only bundle and an entry point that is started in every one of its sandboxes at boot: a place for your harness's in-sandbox half.</p>
 <hr>
 <p>Specifications: <a href="spec.html">SPEC.md</a> (the API, limits, budgets, the sweep), <a href="runner.html">docs/runner.md</a> (the proxy) and <a href="engine.html">docs/engine.md</a> (the guest).</p>
       <nav class="pager" aria-label="Adjacent pages">

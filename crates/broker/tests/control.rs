@@ -1,5 +1,5 @@
 //! The operator's control socket (`[control]`, SPEC.md, *Control socket*):
-//! the wall H-10 (nothing of it on an agent's socket), the fleet's list, the
+//! the wall H-10 (nothing of it on a client's socket), the fleet's list, the
 //! live revoke and its fail-closed stop, the stopped one, the emergency
 //! stop, the refusals, the config's rules, and the `hostsided control`
 //! client.
@@ -18,11 +18,11 @@ fn profile_of(h: &H, name: &str) -> String {
     ))
 }
 
-/// H-10: the control API lives on the control listener alone. An agent's
+/// H-10: the control API lives on the control listener alone. A client's
 /// socket keeps the `/v1` router, and `/control/v1/*` there is a 404 — the
 /// wall is the bind and the peer's uid, not a check in a handler.
 #[tokio::test]
-async fn an_agents_socket_serves_nothing_of_the_control_api() {
+async fn a_clients_socket_serves_nothing_of_the_control_api() {
     let h = start_ctl().await;
     let name = h.create("assistant", json!({"profile": "deps-npm"})).await;
     for (method, path) in [
@@ -37,7 +37,7 @@ async fn an_agents_socket_serves_nothing_of_the_control_api() {
             "{method} {path}: {}",
             String::from_utf8_lossy(&r.body)
         );
-        // The agent router's own word for an unknown path; the status is
+        // The client router's own word for an unknown path; the status is
         // the wall, and the sandbox is none the wiser for it.
         assert_eq!(r.code(), "broker_not_allowed", "{}", r.code());
     }
@@ -49,9 +49,9 @@ async fn an_agents_socket_serves_nothing_of_the_control_api() {
     assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
 }
 
-/// One list over all the agents: both sandboxes, with what the table has.
+/// One list over all the clients: both sandboxes, with what the table has.
 #[tokio::test]
-async fn the_list_covers_every_agent() {
+async fn the_list_covers_every_client() {
     let h = start_ctl().await;
     let a = h.create("assistant", json!({"profile": "deps-npm"})).await;
     let b = h
@@ -71,7 +71,7 @@ async fn the_list_covers_every_agent() {
     let of = |n: &str| boxes.iter().find(|s| s["name"] == n).unwrap().clone();
     let (a, b) = (of(&a), of(&b));
     // The running one: open network since its create, tainted by its upload.
-    assert_eq!(a["agent"], "assistant");
+    assert_eq!(a["client"], "assistant");
     assert_eq!(a["status"], "running");
     assert_eq!(a["profile"], "deps-npm");
     assert_eq!(a["persistent"], false);
@@ -89,7 +89,7 @@ async fn the_list_covers_every_agent() {
     let since = a["net_since"].as_str().unwrap();
     assert!(since.contains('T') && since.ends_with('Z'), "{since}");
     // The stopped persistent one: closed since its stop, never tainted.
-    assert_eq!(b["agent"], "chatbot-a");
+    assert_eq!(b["client"], "chatbot-a");
     assert_eq!(b["status"], "stopped");
     assert_eq!(b["profile"], "github");
     assert_eq!(b["persistent"], true);
@@ -100,7 +100,7 @@ async fn the_list_covers_every_agent() {
 }
 
 /// A live revoke: the proxy's list is the policy, swapped to deny-all with
-/// no readback; the table closes; the agent is told; the audit keeps it by
+/// no readback; the table closes; the client is told; the audit keeps it by
 /// `control`; and the action is counted.
 #[tokio::test]
 async fn a_live_revoke_swaps_the_proxy_to_deny_all() {
@@ -112,7 +112,7 @@ async fn a_live_revoke_swaps_the_proxy_to_deny_all() {
     assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
     let v = r.json();
     assert_eq!(v["sandbox"], name.as_str());
-    assert_eq!(v["agent"], "assistant");
+    assert_eq!(v["client"], "assistant");
     assert_eq!(v["status"], "running");
     assert_eq!(v["profile"], "deny-all");
     assert_eq!(v["changed"], true);
@@ -134,7 +134,7 @@ async fn a_live_revoke_swaps_the_proxy_to_deny_all() {
         )
         .unwrap();
     assert_eq!((net_since, warned), (None, 0));
-    // The agent heard of it, by control.
+    // The client heard of it, by control.
     let notices = h.notices("assistant").await;
     let done = notices.iter().find(|n| n["action"] == "cut_network").unwrap();
     assert_eq!(done["type"], "done");
@@ -182,7 +182,7 @@ async fn a_revoke_the_runner_refuses_stops_the_guest() {
     assert_eq!(h.on_runner(&name).0, "stopped");
     assert_eq!(h.status_of(&name), "stopped");
     assert_eq!(profile_of(&h, &name), "deny-all");
-    // The agent heard a stop from control.
+    // The client heard a stop from control.
     let notices = h.notices("assistant").await;
     let stopped = notices.iter().find(|n| n["type"] == "stopped").unwrap();
     assert_eq!(stopped["reason"], "control");
@@ -251,7 +251,7 @@ async fn a_stopped_sandbox_is_revoked_in_the_table_and_boots_shut() {
     assert_eq!(h.on_runner(&name), ("running".into(), vec![], false));
 }
 
-/// The emergency stop: any running sandbox, from outside the agent; the end
+/// The emergency stop: any running sandbox, from outside the client; the end
 /// counted under `control`; a non-persistent one deleted by the stop, as
 /// any stop's is.
 #[tokio::test]
@@ -262,11 +262,11 @@ async fn a_control_stop_ends_the_guest_and_counts_control() {
     assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
     let v = r.json();
     assert_eq!(v["sandbox"], kept.as_str());
-    assert_eq!(v["agent"], "assistant");
+    assert_eq!(v["client"], "assistant");
     assert_eq!(v["status"], "stopped");
     assert_eq!(v["changed"], true);
     assert_eq!(h.status_of(&kept), "stopped");
-    // The agent heard a stop from control.
+    // The client heard a stop from control.
     let notices = h.notices("assistant").await;
     let stopped = notices.iter().find(|n| n["type"] == "stopped").unwrap();
     assert_eq!(stopped["reason"], "control");
@@ -338,8 +338,8 @@ async fn the_refusals_and_the_idempotent_stop() {
     );
 }
 
-/// The config's rules: the control socket may not share an agent's path,
-/// nor an agent's uid unless `share_agent_uid` says so (HS-38);
+/// The config's rules: the control socket may not share a client's path,
+/// nor a client's uid unless `share_client_uid` says so (HS-38);
 /// `--check-config` shows the socket (and refuses a uid that is not a user).
 #[test]
 fn the_control_socket_is_its_own_listener_by_config() {
@@ -355,7 +355,7 @@ fn the_control_socket_is_its_own_listener_by_config() {
     );
     let err = hostsided::config::Config::parse(&dup).unwrap_err();
     assert!(err.contains("control") && err.contains("listener reused"), "{err}");
-    // A path of its own parses. Its uid is the agents' (1000): parsing takes
+    // A path of its own parses. Its uid is the clients' (1000): parsing takes
     // it, and --check-config refuses it, naming the key that would allow it.
     let control = format!(
         "[control]\nlisten = {{ kind = \"unix\", path = \"{d}/control/api.sock\", uid = 1000 }}"
@@ -364,7 +364,7 @@ fn the_control_socket_is_its_own_listener_by_config() {
     let cfg = hostsided::config::Config::parse(&shared).unwrap();
     let c = cfg.control.unwrap();
     assert_eq!(c.listen.path.display().to_string(), format!("{d}/control/api.sock"));
-    assert!(!c.share_agent_uid, "off unless written");
+    assert!(!c.share_client_uid, "off unless written");
     let path = dir.join("config.toml");
     let check = |text: &str| {
         std::fs::write(&path, text).unwrap();
@@ -382,34 +382,34 @@ fn the_control_socket_is_its_own_listener_by_config() {
     let (code, _, stderr) = check(&shared);
     assert_eq!(code, Some(1), "{stderr}");
     assert!(
-        stderr.contains("control: uid 1000 is also the uid of agent") && stderr.contains("share_agent_uid = true"),
+        stderr.contains("control: uid 1000 is also the uid of client") && stderr.contains("share_client_uid = true"),
         "{stderr}"
     );
-    // A uid of its own (root) passes, and says nothing of agents.
+    // A uid of its own (root) passes, and says nothing of clients.
     let (code, stdout, stderr) = check(&shared.replace(
         &format!("path = \"{d}/control/api.sock\", uid = 1000"),
         &format!("path = \"{d}/control/api.sock\", uid = 0"),
     ));
     assert_eq!(code, Some(0), "{stderr}");
     assert!(stdout.contains(&format!("control: {d}/control/api.sock")), "{stdout}");
-    assert!(!stderr.contains("share_agent_uid"), "{stderr}");
-    // The key on a uid no agent has: passes, and says the key is not needed.
+    assert!(!stderr.contains("share_client_uid"), "{stderr}");
+    // The key on a uid no client has: passes, and says the key is not needed.
     let (code, _, stderr) = check(&format!(
-        "{}\n[control]\nlisten = {{ kind = \"unix\", path = \"{d}/control/api.sock\", uid = 0 }}\nshare_agent_uid = true\n",
+        "{}\n[control]\nlisten = {{ kind = \"unix\", path = \"{d}/control/api.sock\", uid = 0 }}\nshare_client_uid = true\n",
         base.trim_end_matches('\n')
     ));
     assert_eq!(code, Some(0), "{stderr}");
-    assert!(stderr.contains("share_agent_uid = true, but no agent has uid 0: the key is not needed"), "{stderr}");
-    // Allowed by the key: it passes, with a warning that names the agents.
-    let own = format!("{}\n{control}\nshare_agent_uid = true\n", base.trim_end_matches('\n'));
+    assert!(stderr.contains("share_client_uid = true, but no client has uid 0: the key is not needed"), "{stderr}");
+    // Allowed by the key: it passes, with a warning that names the clients.
+    let own = format!("{}\n{control}\nshare_client_uid = true\n", base.trim_end_matches('\n'));
     let (code, stdout, stderr) = check(&own);
     assert_eq!(code, Some(0), "{stderr}");
     assert!(stdout.contains(&format!("control: {d}/control/api.sock")), "{stdout}");
     assert!(
-        stderr.contains("WARNING") && stderr.contains("uid 1000 is also the uid of agent") && stderr.contains("(share_agent_uid = true)"),
+        stderr.contains("WARNING") && stderr.contains("uid 1000 is also the uid of client") && stderr.contains("(share_client_uid = true)"),
         "{stderr}"
     );
-    // A uid that is not a user stops the check, as an agent's would.
+    // A uid that is not a user stops the check, as a client's would.
     let bad = own.replace(
         &format!("path = \"{d}/control/api.sock\", uid = 1000"),
         &format!("path = \"{d}/control/api.sock\", uid = \"no-such-account-sbx\""),
@@ -426,12 +426,12 @@ fn the_control_socket_is_its_own_listener_by_config() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The start refuses a control socket on an agent's uid before it opens or
+/// The start refuses a control socket on a client's uid before it opens or
 /// binds anything, uids compared as resolved: here the control's is this
-/// process's user by name and the agents' the same uid by number (HS-38).
-/// With `share_agent_uid = true` the same config starts.
+/// process's user by name and the clients' the same uid by number (HS-38).
+/// With `share_client_uid = true` the same config starts.
 #[tokio::test]
-async fn the_start_refuses_a_control_socket_on_an_agents_uid() {
+async fn the_start_refuses_a_control_socket_on_an_clients_uid() {
     let uid = unsafe { libc::getuid() };
     // By name where this uid has one (a container's user may not); by number else.
     let pw = unsafe { libc::getpwuid(uid) };
@@ -453,16 +453,16 @@ async fn the_start_refuses_a_control_socket_on_an_agents_uid() {
     };
     let cfg = hostsided::config::Config::parse(&text("")).unwrap();
     let err = match hostsided::start(cfg).await {
-        Ok(_) => panic!("started with the control socket on an agent's uid"),
+        Ok(_) => panic!("started with the control socket on a client's uid"),
         Err(e) => e,
     };
-    assert!(err.contains(&format!("control: uid {uid} is also the uid of agent")), "{err}");
-    assert!(err.contains("share_agent_uid = true"), "{err}");
+    assert!(err.contains(&format!("control: uid {uid} is also the uid of client")), "{err}");
+    assert!(err.contains("share_client_uid = true"), "{err}");
     for file in ["control.sock", "broker.db", "assistant/api.sock"] {
         assert!(!dir.join(file).exists(), "refused before anything is opened or bound: {file}");
     }
-    let cfg = hostsided::config::Config::parse(&text("share_agent_uid = true")).unwrap();
-    let _running = hostsided::start(cfg).await.expect("allowed by share_agent_uid");
+    let cfg = hostsided::config::Config::parse(&text("share_client_uid = true")).unwrap();
+    let _running = hostsided::start(cfg).await.expect("allowed by share_client_uid");
     assert!(dir.join("control.sock").exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -553,10 +553,10 @@ fn held_of(h: &H, name: &str) -> i64 {
 }
 
 /// A control stop holds a kept sandbox: the answer and the notice say so, the
-/// agent's resume and delete are refused with `broker_held`, every other call
+/// client's resume and delete are refused with `broker_held`, every other call
 /// is as on any stopped sandbox, and the list shows the hold.
 #[tokio::test]
-async fn a_control_stop_holds_and_refuses_the_agents_resume_and_delete() {
+async fn a_control_stop_holds_and_refuses_the_clients_resume_and_delete() {
     let h = start_ctl().await;
     let name = h.create("assistant", json!({"persistent": true})).await;
     let r = h.ctl("POST", &ctl(&format!("/{name}/stop")), None).await;
@@ -568,7 +568,7 @@ async fn a_control_stop_holds_and_refuses_the_agents_resume_and_delete() {
     let stopped = notices.iter().find(|n| n["type"] == "stopped").unwrap();
     assert_eq!(stopped["reason"], "control");
     assert_eq!(stopped["held"], true);
-    // The agent's resume and delete.
+    // The client's resume and delete.
     let r = h.call("assistant", "POST", &resume_path(&name), None).await;
     assert_eq!(r.status, 409, "{}", String::from_utf8_lossy(&r.body));
     assert_eq!(r.code(), "broker_held");
@@ -577,13 +577,13 @@ async fn a_control_stop_holds_and_refuses_the_agents_resume_and_delete() {
     assert_eq!(r.status, 409, "{}", String::from_utf8_lossy(&r.body));
     assert_eq!(r.code(), "broker_held");
     assert_eq!(h.status_of(&name), "stopped");
-    // The agent sees the hold on the object; the list shows it as it shows revoked.
+    // The client sees the hold on the object; the list shows it as it shows revoked.
     let r = h.call("assistant", "GET", &format!("/v1/sandboxes/{name}"), None).await;
     assert_eq!(r.json()["held"], true);
     let r = h.ctl("GET", "/control/v1/sandboxes", None).await;
     assert_eq!(r.json()["sandboxes"][0]["held"], true);
     let m = h.metrics().await;
-    assert!(m.contains("hostside_refusals_total{agent=\"assistant\",code=\"broker_held\"} 2"), "{m}");
+    assert!(m.contains("hostside_refusals_total{client=\"assistant\",code=\"broker_held\"} 2"), "{m}");
     // A non-persistent sandbox is deleted by the stop and never held.
     let tmp = h.create("assistant", json!({})).await;
     let r = h.ctl("POST", &ctl(&format!("/{tmp}/stop")), None).await;
@@ -591,10 +591,10 @@ async fn a_control_stop_holds_and_refuses_the_agents_resume_and_delete() {
     assert_eq!(held_of(&h, &tmp), 0);
 }
 
-/// Release clears the hold, writes its audit row, and the agent's resume
+/// Release clears the hold, writes its audit row, and the client's resume
 /// works; releasing an unheld sandbox changes nothing and writes nothing.
 #[tokio::test]
-async fn release_lets_the_agent_resume() {
+async fn release_lets_the_client_resume() {
     let h = start_ctl().await;
     let name = h.create("assistant", json!({"persistent": true})).await;
     h.ctl("POST", &ctl(&format!("/{name}/stop")), None).await;
@@ -602,7 +602,7 @@ async fn release_lets_the_agent_resume() {
     assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
     let v = r.json();
     assert_eq!(v["sandbox"], name.as_str());
-    assert_eq!(v["agent"], "assistant");
+    assert_eq!(v["client"], "assistant");
     assert_eq!(v["status"], "stopped");
     assert_eq!((v["held"].clone(), v["changed"].clone()), (json!(false), json!(true)));
     assert_eq!(held_of(&h, &name), 0);
@@ -624,7 +624,7 @@ async fn release_lets_the_agent_resume() {
     // Unknown: the other control calls' not-found.
     let r = h.ctl("POST", "/control/v1/sandboxes/sw-assistant-999/release", None).await;
     assert_eq!((r.status, r.code().as_str()), (404, "broker_not_found"));
-    // And the agent's socket has no release.
+    // And the client's socket has no release.
     let r = h.call("assistant", "POST", &ctl(&format!("/{name}/release")), None).await;
     assert_eq!(r.status, 404);
 }
@@ -651,7 +651,7 @@ async fn a_control_stop_of_a_stopped_sandbox_holds_it() {
 }
 
 /// `stop_holds = false` keeps a control stop as it was: nothing held, the
-/// agent resumes at once, the notice has no `held`.
+/// client resumes at once, the notice has no `held`.
 #[tokio::test]
 async fn with_stop_holds_off_a_control_stop_holds_nothing() {
     let h = start_ctl_extra("stop_holds = false").await;
@@ -712,7 +712,7 @@ async fn disk_pressure_skips_a_held_sandbox() {
 }
 
 /// An old config table parses without `stop_holds` (held by default), and
-/// the key parses as a bool. (`share_agent_uid` is off unless written.)
+/// the key parses as a bool. (`share_client_uid` is off unless written.)
 #[test]
 fn stop_holds_is_a_control_key() {
     let base = base_config("/run/hostside-runner/api.sock", "/tmp/x", 1000);
@@ -725,16 +725,16 @@ fn stop_holds_is_a_control_key() {
     let on = hostsided::config::Config::parse(&with("")).unwrap();
     let c = on.control.unwrap();
     assert!(c.stop_holds);
-    assert!(!c.share_agent_uid);
+    assert!(!c.share_client_uid);
     let off = hostsided::config::Config::parse(&with("stop_holds = false")).unwrap();
     assert!(!off.control.unwrap().stop_holds);
     assert!(hostsided::config::Config::parse(&with("stop_holds = 3")).is_err());
 }
 
-/// "Every other call is as on any stopped sandbox": the agent's own stop, its
+/// "Every other call is as on any stopped sandbox": the client's own stop, its
 /// GET, its list and its commands' list all work on a held one.
 #[tokio::test]
-async fn a_held_sandbox_answers_the_agents_other_calls() {
+async fn a_held_sandbox_answers_the_clients_other_calls() {
     let h = start_ctl().await;
     let name = h.create("assistant", json!({"persistent": true})).await;
     h.ctl("POST", &ctl(&format!("/{name}/stop")), None).await;
@@ -888,10 +888,10 @@ async fn a_failed_stop_of_a_running_guest_holds_nothing_and_a_retry_holds() {
     assert_eq!(held_of(&h, &name), 1);
 }
 
-/// The operator's unprotect: any agent's protected sandbox, after which the agent's resume and
+/// The operator's unprotect: any client's protected sandbox, after which the client's resume and
 /// delete work; an unprotected one is a no-op; the audit row says it was the operator.
 #[tokio::test]
-async fn unprotect_by_the_operator_gives_the_sandbox_back_to_its_agent() {
+async fn unprotect_by_the_operator_gives_the_sandbox_back_to_its_client() {
     let h = start_ctl().await;
     let name = h.create("assistant", json!({"persistent": true})).await;
     h.stop("assistant", &name).await;
@@ -902,7 +902,7 @@ async fn unprotect_by_the_operator_gives_the_sandbox_back_to_its_agent() {
     let r = h.ctl("POST", &ctl(&format!("/{name}/unprotect")), None).await;
     assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
     let v = r.json();
-    assert_eq!((v["sandbox"].clone(), v["agent"].clone(), v["status"].clone()), (json!(name), json!("assistant"), json!("stopped")));
+    assert_eq!((v["sandbox"].clone(), v["client"].clone(), v["status"].clone()), (json!(name), json!("assistant"), json!("stopped")));
     assert_eq!((v["protected"].clone(), v["changed"].clone()), (json!(false), json!(true)));
     assert_eq!(h.sql::<i64>(&format!("SELECT protected FROM sandboxes WHERE name = '{name}'")), 0);
     let audit = |h: &H| h.sql::<i64>(&format!(
@@ -913,12 +913,12 @@ async fn unprotect_by_the_operator_gives_the_sandbox_back_to_its_agent() {
     let r = h.ctl("POST", &ctl(&format!("/{name}/unprotect")), None).await;
     assert_eq!((r.status, r.json()["changed"].clone()), (200, json!(false)));
     assert_eq!(audit(&h), 1);
-    // Unknown, and the agent's socket has no such call.
+    // Unknown, and the client's socket has no such call.
     let r = h.ctl("POST", "/control/v1/sandboxes/sw-assistant-999/unprotect", None).await;
     assert_eq!((r.status, r.code().as_str()), (404, "broker_not_found"));
     let r = h.call("assistant", "POST", &ctl(&format!("/{name}/unprotect")), None).await;
     assert_eq!(r.status, 404);
-    // The agent's own calls work again.
+    // The client's own calls work again.
     let r = h.call("assistant", "POST", &format!("/v1/sandboxes/{name}/resume"), Some(json!({}))).await;
     assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
     h.stop("assistant", &name).await;
@@ -949,10 +949,10 @@ async fn an_operator_unprotect_of_an_aged_template_warns_before_a_delete() {
     assert_eq!(h.status_of(&name), "deleted", "and then the limit applies");
 }
 
-/// The operator's override does not ask `max_persistent`: the agent ends over its limit and can
+/// The operator's override does not ask `max_persistent`: the client ends over its limit and can
 /// keep no more until it is under.
 #[tokio::test]
-async fn an_operator_unprotect_may_leave_the_agent_over_its_kept_limit() {
+async fn an_operator_unprotect_may_leave_the_client_over_its_kept_limit() {
     let h = start_ctl().await;
     // max_persistent is 2 for the assistant: one protected, two kept.
     let mut names = vec![];
@@ -966,7 +966,7 @@ async fn an_operator_unprotect_may_leave_the_agent_over_its_kept_limit() {
         }
     }
     let r = h.call("assistant", "PUT", &format!("/v1/sandboxes/{}/protected", names[0]), Some(json!({"protected": false}))).await;
-    assert_eq!(r.json()["error"]["cap"], json!("persistent"), "the agent's own unprotect is held to the limit");
+    assert_eq!(r.json()["error"]["cap"], json!("persistent"), "the client's own unprotect is held to the limit");
     let r = h.ctl("POST", &ctl(&format!("/{}/unprotect", names[0])), None).await;
     assert_eq!((r.status, r.json()["changed"].clone()), (200, json!(true)));
     let r = h.call("assistant", "POST", "/v1/sandboxes", Some(json!({"persistent": true}))).await;

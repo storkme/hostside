@@ -16,7 +16,7 @@ fn sb(name: &str, rest: &str) -> String {
 /// One audit row as the table has it.
 #[derive(Debug, Clone)]
 struct Row {
-    agent: String,
+    client: String,
     sandbox: Option<String>,
     kind: String,
     cmd: Option<String>,
@@ -28,7 +28,7 @@ fn rows(h: &H) -> Vec<Row> {
     let mut st = db.prepare("SELECT agent, sandbox, kind, cmd, details FROM audit ORDER BY id").unwrap();
     st.query_map([], |r| {
         let d: String = r.get(4)?;
-        Ok(Row { agent: r.get(0)?, sandbox: r.get(1)?, kind: r.get(2)?, cmd: r.get(3)?, details: serde_json::from_str(&d).unwrap() })
+        Ok(Row { client: r.get(0)?, sandbox: r.get(1)?, kind: r.get(2)?, cmd: r.get(3)?, details: serde_json::from_str(&d).unwrap() })
     })
     .unwrap()
     .collect::<Result<_, _>>()
@@ -112,13 +112,13 @@ async fn every_kind_has_its_row_and_none_holds_output_contents_or_env_values() {
     assert_eq!(rows(&h).len(), before, "reads are not audited");
 
     let all = rows(&h);
-    let kinds: Vec<&str> = all.iter().filter(|r| r.agent == me).map(|r| r.kind.as_str()).collect();
+    let kinds: Vec<&str> = all.iter().filter(|r| r.client == me).map(|r| r.kind.as_str()).collect();
     assert_eq!(
         kinds,
         ["create", "command", "command", "files_put", "files_get", "profile", "extend", "session", "stop", "resume", "session", "delete"],
         "{all:#?}"
     );
-    assert!(all.iter().filter(|r| r.agent == me).all(|r| r.sandbox.as_deref() == Some(name.as_str())));
+    assert!(all.iter().filter(|r| r.client == me).all(|r| r.sandbox.as_deref() == Some(name.as_str())));
 
     let create = &of_kind(&h, "create")[0];
     assert_eq!(
@@ -127,7 +127,7 @@ async fn every_kind_has_its_row_and_none_holds_output_contents_or_env_values() {
                "env_names": [], "git": {"url": "https://github.com/o/r", "revision": "main", "depth": 1}, "from": null})
     );
     let assistant = &of_kind(&h, "create")[1];
-    assert_eq!((assistant.agent.as_str(), assistant.sandbox.as_deref()), ("assistant", Some(other.as_str())));
+    assert_eq!((assistant.client.as_str(), assistant.sandbox.as_deref()), ("assistant", Some(other.as_str())));
     assert_eq!(assistant.details["env_names"], json!(["CREATE_VAR"]), "the names, never the values");
 
     let cmds = of_kind(&h, "command");
@@ -183,7 +183,7 @@ async fn a_refused_call_is_kept_by_its_code_alone() {
     h.fake.lock().unwrap().fail_next = Some((409, json!({"error": {"code": "conflict", "message": "not running"}})));
     let r = h.call(me, "POST", &sb(&name, "/commands"), Some(json!({"command": "touch", "args": ["REFUSED-ARG-77"]}))).await;
     assert_eq!(r.code(), "broker_not_running", "{} {}", r.status, String::from_utf8_lossy(&r.body));
-    // A switch the rule does not allow, and another agent's sandbox.
+    // A switch the rule does not allow, and another client's sandbox.
     let r = h.call(me, "PUT", &sb(&name, "/profile"), Some(json!({"profile": "allow-all"}))).await;
     assert_eq!(r.status, 400);
     let r = h.call("chatbot-a", "POST", &sb(&name, "/stop"), None).await;
@@ -191,7 +191,7 @@ async fn a_refused_call_is_kept_by_its_code_alone() {
 
     let refused: Vec<Row> = rows(&h).into_iter().filter(|r| r.details.get("refused").is_some()).collect();
     let got: Vec<(&str, Option<&str>, &str, Value)> =
-        refused.iter().map(|r| (r.agent.as_str(), r.sandbox.as_deref(), r.kind.as_str(), r.details.clone())).collect();
+        refused.iter().map(|r| (r.client.as_str(), r.sandbox.as_deref(), r.kind.as_str(), r.details.clone())).collect();
     assert_eq!(
         got,
         [
@@ -284,7 +284,7 @@ async fn a_session_s_row_keeps_its_fields_when_its_names_are_too_many_to_keep() 
     assert_eq!(kept["(others)"], json!({"granted": 0, "refused": {"not_allowed": 120 - shown}}));
     // The metric counts every refusal, shown by name or not.
     let m = h.metrics().await;
-    assert_eq!(metric(&m, "hostside_proxy_refusals_total{agent=\"chatbot-a\",word=\"not_allowed\"}"), Some(120), "{m}");
+    assert_eq!(metric(&m, "hostside_proxy_refusals_total{client=\"chatbot-a\",word=\"not_allowed\"}"), Some(120), "{m}");
 }
 
 /// HS-59: a session whose counts were lost (here a clear the gateway never acked, its proxy's
@@ -376,13 +376,13 @@ async fn a_session_s_row_carries_its_usage_and_the_names_its_proxy_saw() {
         s.details["names"],
         json!({"github.com": {"granted": 5, "refused": {"policy_changed": 1}}, "evil.example.com": {"granted": 0, "refused": {"not_allowed": 4}}})
     );
-    // The proxy's refusals, by agent and word, from every session's names.
+    // The proxy's refusals, by client and word, from every session's names.
     let m = h.metrics().await;
-    assert_eq!(metric(&m, "hostside_proxy_refusals_total{agent=\"chatbot-a\",word=\"not_allowed\"}"), Some(5), "{m}");
-    assert_eq!(metric(&m, "hostside_proxy_refusals_total{agent=\"chatbot-a\",word=\"policy_changed\"}"), Some(1));
-    assert_eq!(metric(&m, "hostside_proxy_refusals_total{agent=\"chatbot-a\",word=\"address_rule\"}"), Some(0), "every word from the start");
-    assert_eq!(metric(&m, "hostside_proxy_refusals_total{agent=\"assistant\",word=\"not_allowed\"}"), Some(0));
-    assert!(!m.contains("made_up") && !m.contains("example.com") && !m.contains("github.com"), "closed words and agents alone: {m}");
+    assert_eq!(metric(&m, "hostside_proxy_refusals_total{client=\"chatbot-a\",word=\"not_allowed\"}"), Some(5), "{m}");
+    assert_eq!(metric(&m, "hostside_proxy_refusals_total{client=\"chatbot-a\",word=\"policy_changed\"}"), Some(1));
+    assert_eq!(metric(&m, "hostside_proxy_refusals_total{client=\"chatbot-a\",word=\"address_rule\"}"), Some(0), "every word from the start");
+    assert_eq!(metric(&m, "hostside_proxy_refusals_total{client=\"assistant\",word=\"not_allowed\"}"), Some(0));
+    assert!(!m.contains("made_up") && !m.contains("example.com") && !m.contains("github.com"), "closed words and clients alone: {m}");
     // Nothing of it over /v1.
     let status = h.call(me, "GET", "/v1/status", None).await;
     assert!(!String::from_utf8_lossy(&status.body).contains("example.com"));
@@ -426,14 +426,14 @@ async fn commands_are_counted_once_by_how_they_ended() {
     h.until("every command's end recorded", |h| h.sql::<i64>("SELECT COUNT(*) FROM commands WHERE status = 'running'") == 0).await;
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     let m = h.metrics().await;
-    let count = |o: &str| metric(&m, &format!("hostside_commands_total{{agent=\"{me}\",outcome=\"{o}\"}}"));
+    let count = |o: &str| metric(&m, &format!("hostside_commands_total{{client=\"{me}\",outcome=\"{o}\"}}"));
     let got: Vec<(&str, Option<i64>)> = ["ok", "nonzero", "signal", "oom", "capped", "lost", "spawn_failed"].iter().map(|o| (*o, count(o))).collect();
     assert_eq!(
         got,
         [("ok", Some(1)), ("nonzero", Some(1)), ("signal", Some(1)), ("oom", Some(1)), ("capped", Some(1)), ("lost", Some(2)), ("spawn_failed", Some(1))],
         "{m}"
     );
-    assert_eq!(metric(&m, "hostside_commands_total{agent=\"assistant\",outcome=\"ok\"}"), Some(0), "every word from the start");
+    assert_eq!(metric(&m, "hostside_commands_total{client=\"assistant\",outcome=\"ok\"}"), Some(0), "every word from the start");
     // And each command's row says the same.
     let outcomes: Vec<String> = of_kind(&h, "command").iter().map(|r| r.details["outcome"].as_str().unwrap_or("?").to_string()).collect();
     assert_eq!(outcomes, ["ok", "nonzero", "spawn_failed", "oom", "capped", "signal", "lost", "lost"]);
@@ -444,7 +444,7 @@ async fn the_create_s_time_to_running_is_a_histogram() {
     let h = start().await;
     let m = h.metrics().await;
     assert!(m.contains("# TYPE hostside_create_seconds histogram\n"), "{m}");
-    assert_eq!(metric(&m, "hostside_create_seconds_count{agent=\"assistant\"}"), Some(0), "every agent's from the start");
+    assert_eq!(metric(&m, "hostside_create_seconds_count{client=\"assistant\"}"), Some(0), "every client's from the start");
     h.create("assistant", json!({})).await;
     h.fake.lock().unwrap().boot_ms = 1200;
     h.create("assistant", json!({})).await;
@@ -452,7 +452,7 @@ async fn the_create_s_time_to_running_is_a_histogram() {
     h.fake.lock().unwrap().boot_fail = true;
     assert_eq!(h.call("assistant", "POST", "/v1/sandboxes", Some(json!({}))).await.status, 502);
     let m = h.metrics().await;
-    let bucket = |le: &str| metric(&m, &format!("hostside_create_seconds_bucket{{agent=\"assistant\",le=\"{le}\"}}"));
+    let bucket = |le: &str| metric(&m, &format!("hostside_create_seconds_bucket{{client=\"assistant\",le=\"{le}\"}}"));
     let got: Vec<Option<i64>> = ["1", "2", "3", "5", "10", "30", "60", "+Inf"].iter().map(|le| bucket(le)).collect();
     // The broker times a create on the real clock, so only what holds on any machine is
     // asserted: the 1.2 s boot is never under a second, each bucket holds the ones below it,
@@ -461,8 +461,8 @@ async fn the_create_s_time_to_running_is_a_histogram() {
     assert!(got[0] <= 1, "a 1.2 s boot is not under a second: {m}");
     assert!(got.windows(2).all(|w| w[0] <= w[1]), "cumulative: {m}");
     assert_eq!(got.last(), Some(&2), "{m}");
-    assert_eq!(metric(&m, "hostside_create_seconds_count{agent=\"assistant\"}"), Some(2));
-    let sum: f64 = m.lines().find_map(|l| l.strip_prefix("hostside_create_seconds_sum{agent=\"assistant\"} ")).unwrap().parse().unwrap();
+    assert_eq!(metric(&m, "hostside_create_seconds_count{client=\"assistant\"}"), Some(2));
+    let sum: f64 = m.lines().find_map(|l| l.strip_prefix("hostside_create_seconds_sum{client=\"assistant\"} ")).unwrap().parse().unwrap();
     assert!(sum >= 1.2, "{sum}");
 }
 
@@ -483,7 +483,7 @@ async fn the_admin_commands_read_it_beside_the_running_broker() {
 
     let all = admin::audit(&args(&[]), now).unwrap();
     let lines: Vec<&str> = all.lines().collect();
-    assert!(lines[0].starts_with("TIME") && lines[0].contains("AGENT") && lines[0].ends_with("WHAT"), "{all}");
+    assert!(lines[0].starts_with("TIME") && lines[0].contains("CLIENT") && lines[0].ends_with("WHAT"), "{all}");
     assert_eq!(lines.len(), 1 + 6, "{all}");
     assert!(lines.last().unwrap().contains("refused: broker_secret"), "newest last: {all}");
     // No size asked for: the defaults, 512 MiB of memory since 2026-12-06.
@@ -493,7 +493,7 @@ async fn the_admin_commands_read_it_beside_the_running_broker() {
     assert!(!all.contains('\u{1b}') && !all.contains('\u{7}') && all.contains("\\u{1b}]0;pwned\\u{7}"), "control characters escaped: {all:?}");
     eprintln!("{all}");
 
-    let only = admin::audit(&args(&["--agent", assistant]), now).unwrap();
+    let only = admin::audit(&args(&["--client", assistant]), now).unwrap();
     assert_eq!(only.lines().count(), 1 + 2, "{only}");
     assert!(only.lines().skip(1).all(|l| l.contains(" assistant ")), "{only}");
     let cmds = admin::audit(&args(&["--sandbox", &a, "--kind", "command"]), now).unwrap();
@@ -504,20 +504,20 @@ async fn the_admin_commands_read_it_beside_the_running_broker() {
     let json = admin::audit(&args(&["--json", "--kind", "create"]), now).unwrap();
     let parsed: Vec<Value> = json.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     assert_eq!(parsed.len(), 2);
-    assert_eq!((parsed[0]["agent"].as_str(), parsed[0]["sandbox"].as_str()), (Some(lib), Some(a.as_str())));
+    assert_eq!((parsed[0]["client"].as_str(), parsed[0]["sandbox"].as_str()), (Some(lib), Some(a.as_str())));
     assert_eq!(parsed[0]["details"]["git"]["url"], "https://github.com/o/r");
     assert!(parsed[0]["at"].as_str().unwrap().ends_with('Z') && parsed[0]["at_ms"].as_i64().is_some());
-    for bad in [&["--kind", "nonsense"][..], &["--since", "soon"], &["--agent"], &["--what"]] {
+    for bad in [&["--kind", "nonsense"][..], &["--since", "soon"], &["--client"], &["--what"]] {
         assert!(admin::audit(&args(bad), now).is_err(), "{bad:?}");
     }
 
-    // ps: every agent's sandboxes and their running commands, with the runner's own word.
+    // ps: every client's sandboxes and their running commands, with the runner's own word.
     // (Its age is counted from the command's own start, not from this test's clock.)
     let started = h.sql::<i64>("SELECT started_ms FROM commands WHERE status = 'running'");
     let ps = admin::ps(&args(&[]), started + 65_000).await.unwrap();
     eprintln!("{ps}");
     let header = ps.lines().next().unwrap();
-    assert!(header.starts_with("AGENT") && header.contains("ON ITS RUNNER"), "{ps}");
+    assert!(header.starts_with("CLIENT") && header.contains("ON ITS RUNNER"), "{ps}");
     let row_a = ps.lines().find(|l| l.contains(&a)).unwrap();
     // No size asked for: the default, 512 MiB of memory since 2026-12-06.
     assert!(row_a.starts_with(lib) && row_a.contains("running") && row_a.contains("github") && row_a.contains("512") && row_a.contains("2048"), "{row_a}");
@@ -561,7 +561,7 @@ async fn the_database_is_its_user_s_alone() {
 }
 
 #[tokio::test]
-async fn what_an_agent_supplies_is_cut_in_the_row() {
+async fn what_an_client_supplies_is_cut_in_the_row() {
     let h = start().await;
     let me = "chatbot-a";
     let name = h.create(me, json!({"profile": "github"})).await;
@@ -607,7 +607,7 @@ fn rows_len(h: &H) -> i64 {
 }
 
 #[tokio::test]
-async fn a_command_the_agent_refused_or_that_may_have_run_is_recorded_with_its_outcome() {
+async fn a_command_the_client_refused_or_that_may_have_run_is_recorded_with_its_outcome() {
     let h = start().await;
     let me = "chatbot-a";
     let name = h.create(me, json!({"profile": "github"})).await;
@@ -686,7 +686,7 @@ async fn an_exempt_env_value_is_never_kept_or_echoed_and_the_row_names_it() {
     let r = h.call("chatbot-a", "POST", &sb(&name, "/commands"), Some(json!({"command": "true", "env": {"OTHER": key}}))).await;
     assert_eq!(r.status, 403, "another name is still checked");
     assert!(!String::from_utf8_lossy(&r.body).contains(&key));
-    // The agent that does not list it is refused, and the refusal is a code alone.
+    // The client that does not list it is refused, and the refusal is a code alone.
     let other = h.create("assistant", json!({})).await;
     let r = h.call("assistant", "POST", &sb(&other, "/commands"), Some(body(&key))).await;
     assert_eq!(r.status, 403);
@@ -785,7 +785,7 @@ async fn the_other_env_rules_still_apply_to_a_listed_name() {
         let unlisted = h.call("assistant", "POST", &sb(&other, "/commands"), Some(body.clone())).await;
         assert!(listed.status >= 400, "{}", listed.status);
         assert!(!String::from_utf8_lossy(&listed.body).contains(&key));
-        // Whatever the rule refuses for an unlisted agent is refused, with the
+        // Whatever the rule refuses for an unlisted client is refused, with the
         // same status, for the listing one (the secret check aside).
         if !env.to_string().contains(&key) {
             assert_eq!(listed.status, unlisted.status, "{env:.60}");

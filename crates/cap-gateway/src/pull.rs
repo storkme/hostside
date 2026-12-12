@@ -2,7 +2,7 @@
 //! proposal 0006, `R-22`, `H-20`).
 //!
 //! A token is scoped by repository and by permission. GitHub has no scope
-//! for "the pull requests made from this agent's branches", so a route that
+//! for "the pull requests made from this client's branches", so a route that
 //! names a pull request by its number would reach anyone's. A capability
 //! under the ownership rule is held to its own: before a call is sent, the
 //! gateway asks the code host for the pull request the call names, and
@@ -18,7 +18,7 @@
 //! head branch, for the pull requests whose head is in the repository
 //! itself. Whether that branch is the caller's is judged for every call,
 //! against the prefix of the grant that call was made under. So a pull
-//! request one capability or one agent was admitted to is not thereby
+//! request one capability or one client was admitted to is not thereby
 //! another's.
 
 use std::collections::{HashMap, VecDeque};

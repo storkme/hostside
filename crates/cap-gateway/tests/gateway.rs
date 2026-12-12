@@ -101,7 +101,7 @@ async fn tool_answer(req: Request<Incoming>) -> Result<Response<BoxBody<Bytes, I
         let h = r.headers_mut();
         h.insert("set-cookie", "session=1".parse().unwrap());
         h.insert("capability-refusal", "quota".parse().unwrap());
-        h.insert("capability_agent", "someone-else".parse().unwrap());
+        h.insert("capability_client", "someone-else".parse().unwrap());
         h.insert("connection", "x-internal".parse().unwrap());
         h.insert("x-internal", "1".parse().unwrap());
         h.insert("authorization", "Bearer echoed".parse().unwrap());
@@ -249,7 +249,7 @@ impl Rig {
     }
 
     fn principal() -> Principal {
-        Principal { agent: "agent-a".into(), sandbox: "sw-agent-a-7".into(), session: "s-41".into() }
+        Principal { client: "agent-a".into(), sandbox: "sw-agent-a-7".into(), session: "s-41".into() }
     }
 
     /// Registers this process's uid as slot 3, as the runner would a guest's front.
@@ -300,7 +300,7 @@ async fn a_call_reaches_its_tool_as_the_gateway_says_who_it_is() {
     assert_eq!(seen["target"], "/echo/a/b?q=two%20words", "the path under the capability, and the query as it came");
     assert_eq!(seen["body"], "{\"hello\":1}");
     let h = &seen["headers"];
-    assert_eq!(h["capability-agent"], "agent-a");
+    assert_eq!(h["capability-client"], "agent-a");
     assert_eq!(h["capability-caller"], "vm");
     assert_eq!(h["capability-name"], "tool.echo");
     assert_eq!(h["capability-sandbox"], "sw-agent-a-7");
@@ -318,7 +318,7 @@ async fn a_call_reaches_its_tool_as_the_gateway_says_who_it_is() {
     let r = rig.get("/call/tool.echo/forge").await;
     assert_eq!((r.status, r.body.as_slice()), (200, b"forged".as_slice()));
     assert_eq!(r.header("x-kept"), Some("1"));
-    for gone in ["set-cookie", "capability-refusal", "capability_agent", "x-internal", "authorization", "proxy-authorization"] {
+    for gone in ["set-cookie", "capability-refusal", "capability_client", "x-internal", "authorization", "proxy-authorization"] {
         assert!(r.header(gone).is_none(), "{gone} came back to the caller");
     }
 
@@ -355,6 +355,8 @@ async fn every_refusal_has_its_word_and_the_counters_keep_them() {
         (request("GET", "/call/tool.echo/echo?q=1&admin=1", &[], b""), (400, "bad_request")),
         (request("GET", "/elsewhere", &[], b""), (404, "bad_request")),
         (request("POST", "/_grants", &[], b""), (405, "bad_request")),
+        (request("GET", "/call/tool.echo/echo", &[("Capability-Client", "admin")], b""), (500, "other")),
+        // The old header name is refused as the new one is (HS-86): the check is by the `capability` prefix.
         (request("GET", "/call/tool.echo/echo", &[("Capability-Agent", "admin")], b""), (500, "other")),
         (request("GET", "/call/tool.echo/echo", &[("Capability_Sandbox", "sw-other-1")], b""), (500, "other")),
         (request("POST", "/call/tool.echo/echo", &[], &[b'x'; 17]), (413, "too_large")),
@@ -383,7 +385,7 @@ async fn every_refusal_has_its_word_and_the_counters_keep_them() {
         json!({
             "tool.echo": {"granted": 2, "refused": {"bad_request": 3, "scope": 3, "too_large": 3}},
             "tool.slow": {"granted": 0, "refused": {"not_granted": 1}},
-            "(others)": {"granted": 0, "refused": {"not_granted": 2, "bad_request": 11, "other": 2}},
+            "(others)": {"granted": 0, "refused": {"not_granted": 2, "bad_request": 11, "other": 3}},
         })
     );
     let (kept, _) = hostsided::audit::caps(&as_json);
@@ -470,7 +472,7 @@ async fn the_limits_hold() {
     assert_eq!(rig.get("/call/tool.small/b").await.status, 200);
     assert_eq!(rig.get("/call/tool.small/c").await.refusal(), (429, "rate_limit"));
 
-    // Three a day, for the agent: a narrower grant, with no minute of its own
+    // Three a day, for the client: a narrower grant, with no minute of its own
     // to stand in the way. Two are spent already.
     rig.grant(json!({"tool.small": {"limits": {"per_minute": 2}}, "tool.slow": {}})).await.unwrap();
     assert_eq!(rig.get("/call/tool.small/c").await.refusal(), (429, "rate_limit"), "a new grant is not a new minute");
@@ -490,7 +492,7 @@ async fn the_limits_hold() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_day_is_the_agents_and_outlives_a_restart() {
+async fn the_day_is_the_clients_and_outlives_a_restart() {
     let mut rig = Rig::new().await;
     rig.grant(json!({"tool.small": {"limits": {"per_minute": 100}}})).await.unwrap_err();
     // (per_minute 100 is over the menu's 2: refused whole, and nothing is held.)
@@ -702,7 +704,7 @@ grants = {{ "tool.echo" = {{}} }}
     // runtime happened to end things in.
     for r in &rows {
         let how = (r.outcome.as_str(), r.end, r.status);
-        assert!((r.caller, r.agent.as_str()) == ("host", "agent-h") && (how == ("granted", "error", 0) || how == ("refused:upstream_error", "refused", 502)), "{r:?}");
+        assert!((r.caller, r.client.as_str()) == ("host", "agent-h") && (how == ("granted", "error", 0) || how == ("refused:upstream_error", "refused", 502)), "{r:?}");
     }
     drop(held);
 }
@@ -713,7 +715,7 @@ async fn a_caller_can_ask_what_it_holds() {
     rig.grant(json!({"tool.echo": {"scope": {"repos": ["a/b"]}, "limits": {"per_day": 7}}})).await.unwrap();
     let page = rig.get("/_grants").await.json();
     assert_eq!(page["caller"], "vm");
-    assert_eq!(page["agent"], "agent-a");
+    assert_eq!(page["client"], "agent-a");
     assert_eq!(page["sandbox"], "sw-agent-a-7");
     let cap = &page["capabilities"]["tool.echo"];
     assert_eq!(cap["description"], "Says back what it was asked.");
@@ -728,23 +730,23 @@ async fn a_caller_can_ask_what_it_holds() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_agent_on_the_host_calls_on_its_own_socket() {
+async fn a_client_on_the_host_calls_on_its_own_socket() {
     let rig = Rig::new().await;
     let sock = rig.dir.path().join("agent-h.sock");
-    // No slot is registered: the agent's grants are config's, by its socket.
+    // No slot is registered: the client's grants are config's, by its socket.
     let r = call(&sock, &request("GET", "/call/tool.echo/echo", &[("Connection", "close")], b"")).await;
     assert_eq!(r.status, 200);
     let h = &r.json()["headers"];
-    assert_eq!((h["capability-agent"].as_str(), h["capability-caller"].as_str()), (Some("agent-h"), Some("host")));
+    assert_eq!((h["capability-client"].as_str(), h["capability-caller"].as_str()), (Some("agent-h"), Some("host")));
     assert!(h.get("capability-sandbox").is_none() && h.get("capability-session").is_none());
 
     assert_eq!(call(&sock, &request("GET", "/call/tool.small/x", &[("Connection", "close")], b"")).await.refusal(), (403, "not_granted"));
     assert_eq!(
-        call(&sock, &request("GET", "/call/tool.echo/echo", &[("Connection", "close"), ("Capability-Agent", "agent-a")], b"")).await.refusal(),
+        call(&sock, &request("GET", "/call/tool.echo/echo", &[("Connection", "close"), ("Capability-Client", "agent-a")], b"")).await.refusal(),
         (400, "bad_request")
     );
     let page = call(&sock, &request("GET", "/_grants", &[("Connection", "close")], b"")).await.json();
-    assert_eq!((page["caller"].as_str(), page["agent"].as_str()), (Some("host"), Some("agent-h")));
+    assert_eq!((page["caller"].as_str(), page["client"].as_str()), (Some("host"), Some("agent-h")));
     assert_eq!(page["capabilities"]["tool.echo"]["limits"]["per_day"], 5);
     assert!(page.get("sandbox").is_none());
 }
@@ -771,7 +773,7 @@ async fn the_audit_keeps_a_row_a_call_and_no_query() {
     store.flush().await;
     let rows = hostside_gateway::store::read(&rig.cfg.db_path, &hostside_gateway::store::Query { limit: 100, ..Default::default() }).unwrap();
     let granted = rows.iter().find(|r| r.outcome == "granted").unwrap();
-    assert_eq!((granted.caller, granted.agent.as_str(), granted.sandbox.as_str(), granted.session.as_str()), ("vm", "agent-a", "sw-agent-a-7", "s-41"));
+    assert_eq!((granted.caller, granted.client.as_str(), granted.sandbox.as_str(), granted.session.as_str()), ("vm", "agent-a", "sw-agent-a-7", "s-41"));
     assert_eq!((granted.capability.as_str(), granted.method.as_str(), granted.target.as_str()), ("tool.echo", "POST", "/echo/x"));
     assert_eq!((granted.end, granted.status, granted.req_bytes), ("ok", 200, 5));
     assert!(granted.resp_bytes > 0);

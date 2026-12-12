@@ -2,7 +2,7 @@
 //! microVMs, started by a runner) through narrow, logged operations. See
 //! SPEC.md. The broker speaks to the runner (docs/runner.md) and, through its
 //! `open`, to the guest agent (docs/engine.md); `/v1` keeps its paths. What
-//! the agents ask of it is kept in its private audit (ADR-0009, `audit`),
+//! the clients ask of it is kept in its private audit (ADR-0009, `audit`),
 //! read on the host by `hostsided audit` and `ps` (`admin`).
 
 pub mod admin;
@@ -21,7 +21,7 @@ pub mod runner;
 pub mod sweep;
 mod tar_entries;
 
-use crate::config::{AgentCfg, Config};
+use crate::config::{ClientCfg, Config};
 use crate::db::{CmdRow, Db, Row, VISIBLE};
 use crate::audit::outcome;
 use crate::error::BrokerError;
@@ -45,9 +45,9 @@ use tracing::{error, info, warn};
 /// end wins where it says more than the broker's cause (a stop that finds
 /// the guest ended by its deadline is a `timeout`); see `App::end_reason`.
 pub mod end {
-    /// The agent's own stop.
+    /// The client's own stop.
     pub const STOP: &str = "stop";
-    /// A delete of a running sandbox: the agent's, or the sweep's of an
+    /// A delete of a running sandbox: the client's, or the sweep's of an
     /// unused persistent one.
     pub const DELETE: &str = "delete";
     /// The sweep's idle stop.
@@ -99,7 +99,7 @@ pub struct App {
     locks: Turns,
     /// One more per sandbox with an upload under way or waiting (see `upload_turn`).
     uploads: Turns,
-    /// Each agent's slots for long calls (`long_call`), `long_calls_max` each.
+    /// Each client's slots for long calls (`long_call`), `long_calls_max` each.
     long: HashMap<String, Arc<tokio::sync::Semaphore>>,
     /// The watchers alive, per sandbox (`watch_slot`).
     watchers: Mutex<HashMap<i64, usize>>,
@@ -149,8 +149,8 @@ impl App {
         self.db.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub(crate) fn agent(&self, name: &str) -> &AgentCfg {
-        &self.cfg.agents[name]
+    pub(crate) fn client(&self, name: &str) -> &ClientCfg {
+        &self.cfg.clients[name]
     }
 
     /// Every runner, by name.
@@ -158,9 +158,9 @@ impl App {
         &self.runners
     }
 
-    /// The runner this agent's sandboxes run on (the agent's setting).
-    pub(crate) fn runner(&self, agent: &str) -> &runner::Runner {
-        &self.runners[self.cfg.runner(agent)]
+    /// The runner this client's sandboxes run on (the client's setting).
+    pub(crate) fn runner(&self, client: &str) -> &runner::Runner {
+        &self.runners[self.cfg.runner(client)]
     }
 
     /// The runner a row's guest is on (a row from before the broker moved onto the runner has none).
@@ -207,22 +207,22 @@ impl App {
         }
     }
 
-    /// A slot for one long call of `agent`'s: a call a client holds open as
+    /// A slot for one long call of `client`'s: a call a client holds open as
     /// long as a command runs, its reader reads, or an inbound `/stream` stays
     /// open. Held until the call ends however it ends (the permit rides in the
-    /// stream's `Finish` / `StreamFinish`), and refused at once when the agent
+    /// stream's `Finish` / `StreamFinish`), and refused at once when the client
     /// has `long_calls_max` open: never queued. The broker's own calls
-    /// (watchers, timeouts, the sweep) take none, so nothing an agent holds
+    /// (watchers, timeouts, the sweep) take none, so nothing a client holds
     /// can make its network cut or an idle stop wait.
     pub(crate) fn long_call(
         &self,
-        agent: &str,
+        client: &str,
     ) -> Result<tokio::sync::OwnedSemaphorePermit, BrokerError> {
-        self.long[agent].clone().try_acquire_owned().map_err(|_| {
-            let max = self.agent(agent).long_calls_max;
+        self.long[client].clone().try_acquire_owned().map_err(|_| {
+            let max = self.client(client).long_calls_max;
             BrokerError::quota_cap(
                 format!(
-                    "{agent} is at its long_calls_max ({max}): that many calls are already held \
+                    "{client} is at its long_calls_max ({max}): that many calls are already held \
                      open (an attached command's stream, a status being waited on, a logs stream, \
                      a file read). Wait for one to end."
                 ),
@@ -232,16 +232,16 @@ impl App {
         })
     }
 
-    /// The open long calls, per agent, as a gauge; set when /metrics is read.
+    /// The open long calls, per client, as a gauge; set when /metrics is read.
     fn note_long_calls(&self) {
-        for (agent, sem) in &self.long {
+        for (client, sem) in &self.long {
             let open = self
-                .agent(agent)
+                .client(client)
                 .long_calls_max
                 .saturating_sub(sem.available_permits());
             self.metrics.set(
                 "hostside_long_calls",
-                &[("agent", agent.as_str())],
+                &[("client", client.as_str())],
                 open as i64,
             );
         }
@@ -282,14 +282,14 @@ impl App {
     }
 
     /// The caller's sandbox by name: one it can see (`gone` included).
-    pub(crate) fn own(&self, agent: &str, name: &str) -> Result<Row, BrokerError> {
+    pub(crate) fn own(&self, client: &str, name: &str) -> Result<Row, BrokerError> {
         if !rules::valid_id(name) {
             return Err(BrokerError::bad("names must match ^[A-Za-z0-9_-]+$"));
         }
         self.db()
             .one(
                 &format!("agent = ?1 AND name = ?2 AND {VISIBLE}"),
-                params![agent, name],
+                params![client, name],
             )?
             .ok_or_else(|| BrokerError::not_found("sandbox"))
     }
@@ -327,7 +327,7 @@ impl App {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn event(
         &self,
-        agent: &str,
+        client: &str,
         op: &str,
         sandbox: Option<&str>,
         status: u16,
@@ -337,28 +337,28 @@ impl App {
     ) {
         if let Err(e) =
             self.db()
-                .event(now(), agent, op, sandbox, status, exit, bytes_in, bytes_out)
+                .event(now(), client, op, sandbox, status, exit, bytes_in, bytes_out)
         {
             error!(error = %e, "event log");
         }
     }
 
-    /// An audit row (ADR-0009): what an agent asked of the broker, in the
+    /// An audit row (ADR-0009): what a client asked of the broker, in the
     /// table alone. Never logged: a row that could not be stored says so by
     /// its kind.
-    pub(crate) fn audit(&self, agent: &str, sandbox: Option<&str>, kind: &'static str, cmd: Option<&str>, details: Value) {
-        Self::audit_in(&self.db(), agent, sandbox, kind, cmd, details);
+    pub(crate) fn audit(&self, client: &str, sandbox: Option<&str>, kind: &'static str, cmd: Option<&str>, details: Value) {
+        Self::audit_in(&self.db(), client, sandbox, kind, cmd, details);
     }
 
     /// `audit`, with the table's lock already held.
-    pub(crate) fn audit_in(db: &Db, agent: &str, sandbox: Option<&str>, kind: &'static str, cmd: Option<&str>, details: Value) {
+    pub(crate) fn audit_in(db: &Db, client: &str, sandbox: Option<&str>, kind: &'static str, cmd: Option<&str>, details: Value) {
         // The last bound: whatever a handler put in, a row is not larger
         // than `audit::DETAILS_MAX` (its strings are cut one by one first).
         let details = match details.to_string().len() {
             n if n > audit::DETAILS_MAX => json!({"details_truncated": true, "details_bytes": n}),
             _ => details,
         };
-        if let Err(e) = db.audit(now_ms(), agent, sandbox, kind, cmd, &details) {
+        if let Err(e) = db.audit(now_ms(), client, sandbox, kind, cmd, &details) {
             error!(kind, error = %e, "an audit row was not stored");
         }
     }
@@ -366,13 +366,13 @@ impl App {
     /// A command's end, once: its audit row's outcome filled in, and
     /// `hostside_commands_total` counted. The lock is held.
     fn command_ended(&self, db: &Db, id: &str) {
-        match db.command_and_agent(id) {
-            Ok(Some((c, agent))) => {
+        match db.command_and_client(id) {
+            Ok(Some((c, client))) => {
                 if let Err(e) = db.audit_end(id, &audit::command_end(&c)) {
                     error!(kind = audit::kind::COMMAND, error = %e, "an audit row's end was not stored");
                 }
                 let o = audit::outcome_of(&c);
-                self.metrics.inc("hostside_commands_total", &[("agent", agent.as_str()), ("outcome", o)]);
+                self.metrics.inc("hostside_commands_total", &[("client", client.as_str()), ("outcome", o)]);
             }
             Ok(None) => {}
             Err(e) => error!(error = %e, cmd = %id, "a command's end was not read back"),
@@ -391,7 +391,7 @@ impl App {
     }
 
     /// Queue a notice. Bodies are built from broker-made values only.
-    pub(crate) fn notice(&self, agent: &str, mut body: Value) {
+    pub(crate) fn notice(&self, client: &str, mut body: Value) {
         let t = now();
         body["at"] = rfc3339(t).into();
         // A sandbox that has ended for good is told until when its console is served: a
@@ -405,36 +405,36 @@ impl App {
         if ends {
             let row = body["sandbox"]
                 .as_str()
-                .and_then(|name| self.db().one("agent = ?1 AND name = ?2", params![agent, name]).ok().flatten());
+                .and_then(|name| self.db().one("agent = ?1 AND name = ?2", params![client, name]).ok().flatten());
             if let Some(row) = row.filter(|r| body["type"] == "done" || !r.persistent) {
                 if let Some(until) = self.logs_until(row.id) {
                     body["logs_until"] = rfc3339(until).into();
                 }
             }
         }
-        match self.db().insert_notice(agent, t, &body) {
-            Ok(id) => info!(agent, id, kind = %body["type"], sandbox = %body["sandbox"], "notice"),
-            Err(e) => error!(error = %e, agent, "notice not stored"),
+        match self.db().insert_notice(client, t, &body) {
+            Ok(id) => info!(client, id, kind = %body["type"], sandbox = %body["sandbox"], "notice"),
+            Err(e) => error!(error = %e, client, "notice not stored"),
         }
-        if let Some(n) = self.notify.get(agent) {
+        if let Some(n) = self.notify.get(client) {
             n.notify_waiters();
         }
     }
 
     /// Caps for a new workspace (a create): the budget's running count, the
-    /// agent's persistent and workspace allowances, and the CPU budgets. An
-    /// agent with no budget has none of the budget's, and counts alone.
+    /// client's persistent and workspace allowances, and the CPU budgets. An
+    /// client with no budget has none of the budget's, and counts alone.
     /// The host's room is the runner's to refuse (`limit`, `cap: capacity`).
     pub(crate) fn check_caps(
         &self,
         db: &Db,
-        agent: &str,
+        client: &str,
         _vcpus: i64,
         new_persistent: bool,
     ) -> Result<(), BrokerError> {
         use error::{cap, scope};
-        let (b, name) = (self.cfg.budget(agent), self.cfg.budget_name(agent));
-        let (running, _) = db.active(Some(&self.cfg.budget_agents(agent)))?;
+        let (b, name) = (self.cfg.budget(client), self.cfg.budget_name(client));
+        let (running, _) = db.active(Some(&self.cfg.budget_clients(client)))?;
         if let Some(max) = b.max_running.filter(|m| running >= *m) {
             return Err(BrokerError::quota_cap(
                 format!("cap group {name} has {running} running sandboxes; the cap is {max}"),
@@ -442,63 +442,63 @@ impl App {
                 Some(scope::GROUP),
             ));
         }
-        self.check_cpu(db, agent)?;
-        if new_persistent && db.persistent_count(agent)? >= self.agent(agent).max_persistent {
+        self.check_cpu(db, client)?;
+        if new_persistent && db.persistent_count(client)? >= self.client(client).max_persistent {
             return Err(BrokerError::quota_cap(
-                format!("{agent} has reached its {} persistent sandboxes", self.agent(agent).max_persistent),
+                format!("{client} has reached its {} persistent sandboxes", self.client(client).max_persistent),
                 cap::PERSISTENT,
-                Some(scope::AGENT),
+                Some(scope::CLIENT),
             ));
         }
-        let (kept, max) = (db.workspaces(agent)?, self.cfg.workspaces_max(agent));
+        let (kept, max) = (db.workspaces(client)?, self.cfg.workspaces_max(client));
         if kept >= max {
             return Err(BrokerError::quota_cap(
-                format!("{agent} has {kept} sandboxes holding a disk; the cap is {max} (workspaces_max)"),
+                format!("{client} has {kept} sandboxes holding a disk; the cap is {max} (workspaces_max)"),
                 cap::WORKSPACES,
-                Some(scope::AGENT),
+                Some(scope::CLIENT),
             ));
         }
         Ok(())
     }
 
-    /// Whether `agent` may protect one more sandbox: its `protected_max`.
-    pub(crate) fn check_protect_cap(&self, db: &Db, agent: &str) -> Result<(), BrokerError> {
+    /// Whether `client` may protect one more sandbox: its `protected_max`.
+    pub(crate) fn check_protect_cap(&self, db: &Db, client: &str) -> Result<(), BrokerError> {
         use error::{cap, scope};
-        // An agent that may not keep sandboxes has none to protect: its limit is 0, as
+        // A client that may not keep sandboxes has none to protect: its limit is 0, as
         // `/v1/status` says (null), so a sandbox cannot be protected that it could not unprotect.
-        let a = self.agent(agent);
+        let a = self.client(client);
         let max = if a.persistent_allowed { a.protected_max } else { 0 };
-        let n = db.protected_count(agent)?;
+        let n = db.protected_count(client)?;
         if n >= max {
             let msg = if max == 0 {
-                format!("{agent} may protect none: its protected_max is 0, or it may not keep sandboxes")
+                format!("{client} may protect none: its protected_max is 0, or it may not keep sandboxes")
             } else {
-                format!("{agent} has reached its {max} protected sandboxes")
+                format!("{client} has reached its {max} protected sandboxes")
             };
             return Err(BrokerError::quota_cap(
                 msg,
                 cap::PROTECTED,
-                Some(scope::AGENT),
+                Some(scope::CLIENT),
             ));
         }
         Ok(())
     }
 
-    /// Whether an unprotected sandbox of `agent` fits among its kept ones: a protected one is
+    /// Whether an unprotected sandbox of `client` fits among its kept ones: a protected one is
     /// not counted against `max_persistent`, so unprotecting is a keep and is held to it.
-    pub(crate) fn check_unprotect_cap(&self, db: &Db, agent: &str) -> Result<(), BrokerError> {
+    pub(crate) fn check_unprotect_cap(&self, db: &Db, client: &str) -> Result<(), BrokerError> {
         use error::{cap, scope};
-        let max = self.agent(agent).max_persistent;
-        if db.persistent_count(agent)? >= max {
+        let max = self.client(client).max_persistent;
+        if db.persistent_count(client)? >= max {
             let msg = if max == 0 {
-                format!("{agent} may keep no sandboxes (max_persistent is 0); only the operator's `hostsided control unprotect` lifts this protection")
+                format!("{client} may keep no sandboxes (max_persistent is 0); only the operator's `hostsided control unprotect` lifts this protection")
             } else {
-                format!("{agent} has reached its {max} persistent sandboxes; delete one before unprotecting this (or ask the operator, whose `hostsided control unprotect` is not held to the limit)")
+                format!("{client} has reached its {max} persistent sandboxes; delete one before unprotecting this (or ask the operator, whose `hostsided control unprotect` is not held to the limit)")
             };
             return Err(BrokerError::quota_cap(
                 msg,
                 cap::PERSISTENT,
-                Some(scope::AGENT),
+                Some(scope::CLIENT),
             ));
         }
         Ok(())
@@ -506,10 +506,10 @@ impl App {
 
     /// Caps for a resume: the running count and the CPU budgets (a resume
     /// adds no workspace).
-    pub(crate) fn check_resume_caps(&self, db: &Db, agent: &str) -> Result<(), BrokerError> {
+    pub(crate) fn check_resume_caps(&self, db: &Db, client: &str) -> Result<(), BrokerError> {
         use error::{cap, scope};
-        let (b, name) = (self.cfg.budget(agent), self.cfg.budget_name(agent));
-        let (running, _) = db.active(Some(&self.cfg.budget_agents(agent)))?;
+        let (b, name) = (self.cfg.budget(client), self.cfg.budget_name(client));
+        let (running, _) = db.active(Some(&self.cfg.budget_clients(client)))?;
         if let Some(max) = b.max_running.filter(|m| running >= *m) {
             return Err(BrokerError::quota_cap(
                 format!("cap group {name} has {running} running sandboxes; the cap is {max}"),
@@ -517,14 +517,14 @@ impl App {
                 Some(scope::GROUP),
             ));
         }
-        self.check_cpu(db, agent)
+        self.check_cpu(db, client)
     }
 
     /// The cap group's active-CPU caps, against the ledger of ended sessions.
-    pub(crate) fn check_cpu(&self, db: &Db, agent: &str) -> Result<(), BrokerError> {
+    pub(crate) fn check_cpu(&self, db: &Db, client: &str) -> Result<(), BrokerError> {
         use error::{cap, scope};
-        let (b, name) = (self.cfg.budget(agent), self.cfg.budget_name(agent));
-        let members = self.cfg.budget_agents(agent);
+        let (b, name) = (self.cfg.budget(client), self.cfg.budget_name(client));
+        let members = self.cfg.budget_clients(client);
         let t = now();
         for (c, period, key, word) in [
             (b.cpu_ms_month, "month", month(t), cap::CPU_MONTH),
@@ -543,35 +543,35 @@ impl App {
         Ok(())
     }
 
-    /// Does this profile of the agent's let the network out? Anything but
+    /// Does this profile of the client's let the network out? Anything but
     /// deny-all does; so does a profile since removed from config.
-    pub(crate) fn off_deny_all(&self, agent: &str, profile: &str) -> bool {
-        self.agent(agent).profile(profile) != Some(config::Profile::DenyAll)
+    pub(crate) fn off_deny_all(&self, client: &str, profile: &str) -> bool {
+        self.client(client).profile(profile) != Some(config::Profile::DenyAll)
     }
 
-    pub(crate) fn agent_has_caps(&self, agent: &str) -> bool {
-        self.cfg.agents.get(agent).is_some_and(AgentCfg::has_caps)
+    pub(crate) fn client_has_caps(&self, client: &str) -> bool {
+        self.cfg.clients.get(client).is_some_and(ClientCfg::has_caps)
     }
 
-    pub(crate) fn has_egress_grant(&self, agent: &str, active: &[String]) -> bool {
+    pub(crate) fn has_egress_grant(&self, client: &str, active: &[String]) -> bool {
         self.cfg
-            .agents
-            .get(agent)
+            .clients
+            .get(client)
             .is_some_and(|a| a.has_egress_grant(active))
     }
 
-    /// A tainted sandbox (one holding an upload from its agent) has started
+    /// A tainted sandbox (one holding an upload from its client) has started
     /// running off deny-all: the state `hostside_tainted_open` counts.
     /// One line as it enters that state, with names and profiles only.
-    pub(crate) fn tainted_open(&self, agent: &str, sandbox: &str, profile: &str, how: &str) {
-        warn!(agent = %agent, sandbox = %sandbox, profile = %profile, how, "a tainted sandbox is running off deny-all");
+    pub(crate) fn tainted_open(&self, client: &str, sandbox: &str, profile: &str, how: &str) {
+        warn!(client = %client, sandbox = %sandbox, profile = %profile, how, "a tainted sandbox is running off deny-all");
     }
 
-    /// An ended session's active CPU, into the agent's ledger for today.
+    /// An ended session's active CPU, into the client's ledger for today.
     pub(crate) fn ledger(&self, db: &Db, row: &Row, cpu_ms: Option<i64>) {
         match cpu_ms {
             Some(ms) => {
-                if let Err(e) = db.add_usage(&row.agent, &day(now()), ms) {
+                if let Err(e) = db.add_usage(&row.client, &day(now()), ms) {
                     error!(error = %e, "usage not recorded");
                 }
             }
@@ -585,7 +585,7 @@ impl App {
     /// ledger; its audit row, with its usage and the names its proxy granted
     /// and refused (ADR-0009); those refusals counted by word in
     /// `hostside_proxy_refusals_total`; and the same names and caps, as the
-    /// row's `network`, for its own agent to read once the sandbox is gone
+    /// row's `network`, for its own client to read once the sandbox is gone
     /// or deleted (HS-59, ADR-0010). `cause` is the broker's word for the
     /// end (`end_reason`).
     pub(crate) fn session_ended(&self, db: &Db, row: &Row, sid: &str, cause: &'static str, guest: Option<&runner::Guest>) {
@@ -595,12 +595,12 @@ impl App {
         let (names, refused) = audit::names(usage.map_or(&Value::Null, |u| &u.names));
         for (word, n) in refused {
             let n = i64::try_from(n).unwrap_or(i64::MAX);
-            self.metrics.add("hostside_proxy_refusals_total", &[("agent", row.agent.as_str()), ("word", word)], n);
+            self.metrics.add("hostside_proxy_refusals_total", &[("client", row.client.as_str()), ("word", word)], n);
         }
         let (caps, cap_refused) = audit::caps(usage.map_or(&Value::Null, |u| &u.caps));
         for (word, n) in cap_refused {
             let n = i64::try_from(n).unwrap_or(i64::MAX);
-            self.metrics.add("hostside_cap_refusals_total", &[("agent", row.agent.as_str()), ("word", word)], n);
+            self.metrics.add("hostside_cap_refusals_total", &[("client", row.client.as_str()), ("word", word)], n);
         }
         // Each list within its own bound, so the row's last bound (`audit_in`) never has to
         // replace the session, its end and its usage because a guest asked for long names.
@@ -630,7 +630,7 @@ impl App {
                 details["caps"] = caps;
             }
         }
-        Self::audit_in(db, &row.agent, Some(&row.name), audit::kind::SESSION, None, details);
+        Self::audit_in(db, &row.client, Some(&row.name), audit::kind::SESSION, None, details);
     }
 
     /// A session's usage as `/v1`'s stop answer has it.
@@ -802,7 +802,7 @@ impl App {
         if marked == 1 {
             warn!(sandbox = %row.name, "the runner no longer has this sandbox's guest; it is gone");
             let body = json!({"type": "stopped", "reason": "sweep", "sandbox": row.name, "persistent": row.persistent});
-            self.notice(&row.agent, body);
+            self.notice(&row.client, body);
         }
         BrokerError::not_found("sandbox")
     }
@@ -835,7 +835,7 @@ impl App {
             _ => return,
         };
         let body = json!({"type": "stopped", "reason": reason, "sandbox": row.name, "persistent": row.persistent});
-        self.notice(&row.agent, body);
+        self.notice(&row.client, body);
     }
 
     /// The row's `logs_until` (unix s): the one it has, else now plus `[logs] retention_secs`,
@@ -941,7 +941,7 @@ impl App {
             }
             // What the last broker watched is watched again, whatever their number.
             let slot = self.watch_slot(row.id, true).expect("a forced slot");
-            self.spawn_watcher(row.agent.clone(), row, cmd.id, cmd.kind == "detached", slot);
+            self.spawn_watcher(row.client.clone(), row, cmd.id, cmd.kind == "detached", slot);
         }
     }
 
@@ -1154,7 +1154,7 @@ impl App {
     /// (`while_running`: an end written by a stream, a stop or a timeout
     /// releases it at once), any frame on it but the `exit` is a fault, and
     /// the watchers of one sandbox are at most `proto::DETACHED_MAX` (`slot`).
-    pub(crate) fn spawn_watcher(self: &Arc<Self>, agent: String, row: Row, cid: String, notice: bool, slot: WatchSlot) {
+    pub(crate) fn spawn_watcher(self: &Arc<Self>, client: String, row: Row, cid: String, notice: bool, slot: WatchSlot) {
         let app = Arc::clone(self);
         tokio::spawn(async move {
             use hostside_proto::proto::{self, code, ty};
@@ -1215,7 +1215,7 @@ impl App {
                 // The end as the table has it (a stop may have recorded it first).
                 let exit_code = app.db().command_on(&cid, row.id).ok().flatten().and_then(|c| c.exit_code);
                 let body = json!({"type": "done", "action": "cmd_finished", "sandbox": row.name, "cmd": cid, "exit_code": exit_code});
-                app.notice(&agent, body);
+                app.notice(&client, body);
             }
         });
     }
@@ -1291,8 +1291,8 @@ pub(crate) const CREATE_BUCKETS: [f64; 7] = [1.0, 2.0, 3.0, 5.0, 10.0, 30.0, 60.
 
 impl App {
     /// A create that reached running, timed from its request.
-    pub(crate) fn observe_create(&self, agent: &str, secs: f64) {
-        self.metrics.observe("hostside_create_seconds", &[("agent", agent)], secs);
+    pub(crate) fn observe_create(&self, client: &str, secs: f64) {
+        self.metrics.observe("hostside_create_seconds", &[("client", client)], secs);
     }
 }
 
@@ -1421,9 +1421,9 @@ pub fn day(t: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-/// The most connections one listener (an agent's socket, the control's, the metrics port) is
+/// The most connections one listener (a client's socket, the control's, the metrics port) is
 /// served at once. Each is a descriptor and a task, and descriptors are the whole broker's:
-/// the runner client and every other agent's socket need them too. At the bound a listener's
+/// the runner client and every other client's socket need them too. At the bound a listener's
 /// next connection waits in its queue, unaccepted, until one of its own ends: what a client
 /// can use up is the listener it reached.
 const CONNS_MAX: usize = 256;
@@ -1436,11 +1436,11 @@ const HEAD_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long a request's body may take to arrive whole, once its head has.
 pub(crate) const BODY_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// The most places an agent's uploads have for a body at once, whatever its `workspaces_max`:
+/// The most places a client's uploads have for a body at once, whatever its `workspaces_max`:
 /// a config may write "no cap" as a number no semaphore takes.
 const UPLOAD_PLACES_MAX: i64 = 4096;
 
-/// The places an agent's uploads have for a body at once: as many as it may have sandboxes
+/// The places a client's uploads have for a body at once: as many as it may have sandboxes
 /// (`api::Ctx::uploads`), within `UPLOAD_PLACES_MAX`. The cap on sandboxes itself is as
 /// configured.
 fn upload_places(workspaces_max: i64) -> usize {
@@ -1451,10 +1451,10 @@ fn upload_places(workspaces_max: i64) -> usize {
 struct PeerChecked {
     inner: UnixListener,
     uid: u32,
-    agent: String,
+    client: String,
 }
 
-/// What `serve` takes connections from: an agent's or the control's socket (peers of its uid
+/// What `serve` takes connections from: a client's or the control's socket (peers of its uid
 /// alone), or the metrics port.
 trait Accepts: Send + 'static {
     type Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static;
@@ -1539,14 +1539,14 @@ impl Accepts for PeerChecked {
                 Ok((s, _)) => match s.peer_cred() {
                     Ok(c) if c.uid() == self.uid => return s,
                     Ok(c) => {
-                        warn!(agent = %self.agent, uid = c.uid(), "refused a peer with the wrong uid")
+                        warn!(client = %self.client, uid = c.uid(), "refused a peer with the wrong uid")
                     }
                     Err(e) => {
-                        warn!(agent = %self.agent, error = %e, "no peer credentials; refused")
+                        warn!(client = %self.client, error = %e, "no peer credentials; refused")
                     }
                 },
                 Err(e) => {
-                    warn!(agent = %self.agent, error = %e, "accept failed");
+                    warn!(client = %self.client, error = %e, "accept failed");
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             }
@@ -1578,10 +1578,10 @@ pub struct Running {
     pub metrics_addr: Option<SocketAddr>,
 }
 
-/// Open the DB, bind every agent's listener and the metrics port, re-arm what
+/// Open the DB, bind every client's listener and the metrics port, re-arm what
 /// the last broker left, start the sweep.
 pub async fn start(cfg: Config) -> Result<Running, String> {
-    // Before anything is opened or bound: a control socket on an agent's uid,
+    // Before anything is opened or bound: a control socket on a client's uid,
     // unless the config allows it (HS-38).
     if let Some(problem) = cfg.control_uid_problem() {
         return Err(problem);
@@ -1595,12 +1595,12 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
         .map(|(n, r)| (n.clone(), runner::Runner::new(n, &r.socket)))
         .collect();
     let notify = cfg
-        .agents
+        .clients
         .keys()
         .map(|a| (a.clone(), Notify::new()))
         .collect();
     let long = cfg
-        .agents
+        .clients
         .iter()
         .map(|(n, a)| {
             let sem = Arc::new(tokio::sync::Semaphore::new(a.long_calls_max));
@@ -1636,23 +1636,23 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
         app.metrics.set("hostside_sweep_last_end_timestamp_seconds", &[], 0);
         app.metrics.histogram("hostside_sweep_seconds", &[], &SWEEP_BUCKETS);
     }
-    for (agent, cfg) in &app.cfg.agents {
-        let a = agent.as_str();
+    for (client, cfg) in &app.cfg.clients {
+        let a = client.as_str();
         for code in error::CODES {
-            app.metrics.add("hostside_refusals_total", &[("agent", a), ("code", code)], 0);
+            app.metrics.add("hostside_refusals_total", &[("client", a), ("code", code)], 0);
         }
         for o in outcome::ALL {
-            app.metrics.add("hostside_commands_total", &[("agent", a), ("outcome", o)], 0);
+            app.metrics.add("hostside_commands_total", &[("client", a), ("outcome", o)], 0);
         }
         for word in audit::PROXY_WORDS {
-            app.metrics.add("hostside_proxy_refusals_total", &[("agent", a), ("word", word)], 0);
+            app.metrics.add("hostside_proxy_refusals_total", &[("client", a), ("word", word)], 0);
         }
         if cfg.has_caps() {
             for word in audit::CAP_WORDS {
-                app.metrics.add("hostside_cap_refusals_total", &[("agent", a), ("word", word)], 0);
+                app.metrics.add("hostside_cap_refusals_total", &[("client", a), ("word", word)], 0);
             }
         }
-        app.metrics.histogram("hostside_create_seconds", &[("agent", a)], &CREATE_BUCKETS);
+        app.metrics.histogram("hostside_create_seconds", &[("client", a)], &CREATE_BUCKETS);
     }
 
     if app.cfg.control.is_none() {
@@ -1662,32 +1662,32 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
             .query_row("SELECT COUNT(*) FROM sandboxes WHERE held = 1 AND status != 'deleted'", [], |r| r.get(0))
             .unwrap_or(0);
         if held > 0 {
-            warn!(held, "sandboxes are held by an operator's stop, but config has no [control]: nothing can release them, so their agents can neither resume nor delete them and the sweep keeps them");
+            warn!(held, "sandboxes are held by an operator's stop, but config has no [control]: nothing can release them, so their clients can neither resume nor delete them and the sweep keeps them");
         }
     }
 
-    for (name, a) in &app.cfg.agents {
+    for (name, a) in &app.cfg.clients {
         let ctx = api::Ctx {
             app: app.clone(),
-            agent: name.as_str().into(),
+            client: name.as_str().into(),
             uploads: Arc::new(tokio::sync::Semaphore::new(upload_places(app.cfg.workspaces_max(name)))),
         };
         let path = &a.listen.path;
-        let uid = a.listen.uid.resolve().map_err(|e| format!("agent {name}: {e}"))?;
-        let inner = bind_socket(path).map_err(|e| format!("agent {name}: {}: {e}", path.display()))?;
+        let uid = a.listen.uid.resolve().map_err(|e| format!("client {name}: {e}"))?;
+        let inner = bind_socket(path).map_err(|e| format!("client {name}: {}: {e}", path.display()))?;
         let listener = PeerChecked {
             inner,
             uid,
-            agent: name.clone(),
+            client: name.clone(),
         };
         let router = Router::new().fallback(api::handle).with_state(ctx);
-        info!(agent = %name, socket = %path.display(), uid, runner = %app.cfg.runner(name), "listening (unix)");
+        info!(client = %name, socket = %path.display(), uid, runner = %app.cfg.runner(name), "listening (unix)");
         tokio::spawn(serve(listener, router));
     }
 
     // The operator's control socket, if the config has one: a listener of
     // its own, whose router is mounted on that one socket and nowhere else —
-    // an agent's socket keeps api::handle, and `/control/v1/*` there is a
+    // a client's socket keeps api::handle, and `/control/v1/*` there is a
     // 404. The wall between the two is the bind and the peer's uid, not a
     // check in a handler (H-10).
     if let Some(c) = &app.cfg.control {
@@ -1697,15 +1697,15 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
         let listener = PeerChecked {
             inner,
             uid,
-            agent: "control".into(),
+            client: "control".into(),
         };
-        let (_, sharing) = app.cfg.agents_on_control_uid();
+        let (_, sharing) = app.cfg.clients_on_control_uid();
         if !sharing.is_empty() {
-            // Only with `share_agent_uid` (the check at the top of `start`
+            // Only with `share_client_uid` (the check at the top of `start`
             // refuses it otherwise): a single-UID machine's tests and
             // desktops. Said loudly: a deploy keeps control on root or a
-            // dedicated operator/warden account, never an agent's uid.
-            warn!(uid, agents = %sharing.join(", "), "the control socket's uid is an agent's uid too (share_agent_uid = true): their clients may reach the control socket");
+            // dedicated operator/warden account, never a client's uid.
+            warn!(uid, clients = %sharing.join(", "), "the control socket's uid is a client's uid too (share_client_uid = true): the processes of that uid may reach the control socket");
         }
         info!(socket = %path.display(), uid, "listening (control unix)");
         for action in ["revoke", "revoke_stop", "stop", "release", "unprotect"] {

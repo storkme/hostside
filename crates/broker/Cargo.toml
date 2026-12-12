@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "The broker of hostsided: the /v1 API agents call over a Unix socket each, caps and a usage ledger, the sweep, notices and a private audit, in front of the runner (SPEC.md)"
+description = "The broker of hostsided: the /v1 API clients call over a Unix socket each, caps and a usage ledger, the sweep, notices and a private audit, in front of the runner (SPEC.md)"
 publish.workspace = true
 
 [dependencies]
@@ -28,7 +28,7 @@ http-body-util.workspace = true
 hostside-proto.workspace = true
 
 [features]
-# Shortens the waits on an agent, for the stall tests. Only the test targets turn it on (the
+# Shortens the waits on the guest agent, for the stall tests. Only the test targets turn it on (the
 # dev-dependency on this crate below); a release build has no such code.
 test-hooks = []
 

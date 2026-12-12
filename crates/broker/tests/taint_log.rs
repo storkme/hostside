@@ -13,18 +13,18 @@ fn sb(name: &str, rest: &str) -> String {
     format!("/v1/sandboxes/{name}{rest}")
 }
 
-async fn upload(h: &H, agent: &str, name: &str) {
+async fn upload(h: &H, client: &str, name: &str) {
     let tree = targz(&[("notes.txt", &b"private notes\n"[..])]);
     let r = h
-        .send(agent, &Req::new("PUT", &sb(name, "/files")).gzip(tree))
+        .send(client, &Req::new("PUT", &sb(name, "/files")).gzip(tree))
         .await;
     assert_eq!(r.status, 204, "{}", String::from_utf8_lossy(&r.body));
 }
 
-async fn profile(h: &H, agent: &str, name: &str, p: &str) {
+async fn profile(h: &H, client: &str, name: &str, p: &str) {
     let r = h
         .call(
-            agent,
+            client,
             "PUT",
             &sb(name, "/profile"),
             Some(json!({"profile": p})),

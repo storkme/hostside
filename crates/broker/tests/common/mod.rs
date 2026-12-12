@@ -1,6 +1,6 @@
 //! The harness: a fake runner with a fake agent behind `open`
 //! (fake_runner.rs) on a Unix socket, and the real broker against it, with
-//! the assistant and the bot's two agents each on a unix socket of its own.
+//! the assistant and the bot's two clients each on a unix socket of its own.
 #![allow(dead_code)]
 
 pub mod fake_runner;
@@ -35,7 +35,7 @@ pub fn base_config(socket: &str, dir: &str, uid: u32) -> String {
     let bot = |name: &str| {
         format!(
             r#"
-[agents.{name}]
+[clients.{name}]
 budget = "bot"
 listen = {{ kind = "unix", path = "{dir}/{name}/api.sock", uid = {uid} }}
 runner = "host1"
@@ -87,7 +87,7 @@ max_vcpus = 2
 cpu_ms_month = 9000000
 cpu_ms_day = 1800000
 
-[agents.assistant]
+[clients.assistant]
 budget = "assistant"
 listen = {{ kind = "unix", path = "{dir}/assistant/api.sock", uid = {uid} }}
 persistent_allowed = true
@@ -152,7 +152,7 @@ pub async fn start_ctl() -> H {
 
 /// Like `start`, plus the operator's `[control]` section on
 /// `<dir>/control.sock` (uid = this test process's own, as a single-UID
-/// machine's deploy would be, so with `share_agent_uid = true`; the broker
+/// machine's deploy would be, so with `share_client_uid = true`; the broker
 /// warns). The config file the H
 /// carries has the section too, so the `control` client's `--config` round
 /// trip can be tested against the same broker.
@@ -187,7 +187,7 @@ async fn start_inner(tweak: impl FnOnce(String) -> String, control: bool, contro
     let mut text = tweak(base_config(socket.to_str().unwrap(), dir.to_str().unwrap(), uid));
     if control {
         text = format!(
-            "{}\n[control]\nlisten = {{ kind = \"unix\", path = \"{}/control.sock\", uid = {uid} }}\nshare_agent_uid = true\n{control_extra}\n",
+            "{}\n[control]\nlisten = {{ kind = \"unix\", path = \"{}/control.sock\", uid = {uid} }}\nshare_client_uid = true\n{control_extra}\n",
             text.trim_end_matches('\n'),
             dir.to_str().unwrap(),
         );
@@ -289,8 +289,8 @@ where
 }
 
 impl H {
-    pub fn sock(&self, agent: &str) -> PathBuf {
-        self.dir.join(agent).join("api.sock")
+    pub fn sock(&self, client: &str) -> PathBuf {
+        self.dir.join(client).join("api.sock")
     }
 
     /// The control socket (`start_ctl`'s brokers).
@@ -308,24 +308,24 @@ impl H {
         send(io, &r).await.unwrap()
     }
 
-    pub async fn try_send(&self, agent: &str, req: &Req<'_>) -> Result<Resp, String> {
+    pub async fn try_send(&self, client: &str, req: &Req<'_>) -> Result<Resp, String> {
         let err = |e: &dyn std::fmt::Display| e.to_string();
-        let io = tokio::net::UnixStream::connect(self.sock(agent))
+        let io = tokio::net::UnixStream::connect(self.sock(client))
             .await
             .map_err(|e| err(&e))?;
         send(io, req).await.map_err(|e| err(&e))
     }
 
-    pub async fn send(&self, agent: &str, req: &Req<'_>) -> Resp {
-        self.try_send(agent, req).await.unwrap()
+    pub async fn send(&self, client: &str, req: &Req<'_>) -> Resp {
+        self.try_send(client, req).await.unwrap()
     }
 
-    /// Send a request on a raw connection to the agent's socket, and
+    /// Send a request on a raw connection to the client's socket, and
     /// hang up without reading an answer as soon as `reached(h)` holds (say,
     /// once the fake runner has the call the request makes).
     pub async fn hang_up(
         &self,
-        agent: &str,
+        client: &str,
         method: &str,
         path: &str,
         body: Option<Value>,
@@ -341,24 +341,24 @@ impl H {
             raw += "content-type: application/json\r\n";
         }
         raw += &format!("\r\n{body}");
-        let mut s = tokio::net::UnixStream::connect(self.sock(agent))
+        let mut s = tokio::net::UnixStream::connect(self.sock(client))
             .await
             .unwrap();
         s.write_all(raw.as_bytes()).await.unwrap();
         self.until("the request to get that far", reached).await;
     }
 
-    pub async fn call(&self, agent: &str, method: &str, path: &str, body: Option<Value>) -> Resp {
+    pub async fn call(&self, client: &str, method: &str, path: &str, body: Option<Value>) -> Resp {
         let mut r = Req::new(method, path);
         if let Some(b) = &body {
             r = r.json(b);
         }
-        self.send(agent, &r).await
+        self.send(client, &r).await
     }
 
     /// Create through the broker; returns the sandbox's name.
-    pub async fn create(&self, agent: &str, body: Value) -> String {
-        let r = self.call(agent, "POST", "/v1/sandboxes", Some(body)).await;
+    pub async fn create(&self, client: &str, body: Value) -> String {
+        let r = self.call(client, "POST", "/v1/sandboxes", Some(body)).await;
         if r.status != 201 {
             eprintln!("create failed: {} {}", r.status, String::from_utf8_lossy(&r.body));
         }
@@ -371,9 +371,9 @@ impl H {
         r.json()["name"].as_str().unwrap().into()
     }
 
-    pub async fn stop(&self, agent: &str, name: &str) -> Resp {
+    pub async fn stop(&self, client: &str, name: &str) -> Resp {
         let r = self
-            .call(agent, "POST", &format!("/v1/sandboxes/{name}/stop"), None)
+            .call(client, "POST", &format!("/v1/sandboxes/{name}/stop"), None)
             .await;
         assert_eq!(r.status, 200, "stop: {}", String::from_utf8_lossy(&r.body));
         r
@@ -478,8 +478,8 @@ impl H {
         panic!("timed out waiting for {what}");
     }
 
-    pub async fn notices(&self, agent: &str) -> Vec<Value> {
-        let r = self.call(agent, "GET", "/v1/notices", None).await;
+    pub async fn notices(&self, client: &str) -> Vec<Value> {
+        let r = self.call(client, "GET", "/v1/notices", None).await;
         r.json()["notices"].as_array().unwrap().clone()
     }
 

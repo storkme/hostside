@@ -80,7 +80,7 @@ fn old_names(base: &str) -> String {
 }
 
 /// The seven renames, in the order the file made by `old_names` is said in:
-/// the table, then the agent keys as the config lists them, each where it
+/// the table, then the client keys as the config lists them, each where it
 /// was first met (`assistant`'s `cap_group`, then all of `chatbot-a`'s).
 const RENAMES: [(&str, &str); 7] = [
     ("cap_groups", "budgets"),
@@ -113,7 +113,7 @@ fn check_config_says_each_old_key_name_once_with_the_file() {
     assert!(out.contains("config OK"), "{out}");
     assert!(!out.contains("is now `"), "{out}");
     assert!(err.is_empty(), "{err}");
-    // Under the old ones (three agents, so `cap_group` is in the file three
+    // Under the old ones (three clients, so `cap_group` is in the file three
     // times): one line each on stderr, a warning behind the program's name,
     // and stdout the report alone; still a valid config.
     let old = old_names(&c.base());
@@ -146,7 +146,7 @@ fn check_config_says_each_old_key_name_once_with_the_file() {
     assert_eq!(
         err,
         format!(
-            "hostsided: {}: agent chatbot-b: `mem_mb_default` is now `mem_mib_default`, and the config gives both: keep `mem_mib_default` alone\n",
+            "hostsided: {}: client chatbot-b: `mem_mb_default` is now `mem_mib_default`, and the config gives both: keep `mem_mib_default` alone\n",
             c.shown()
         )
     );
@@ -158,6 +158,40 @@ fn check_config_says_each_old_key_name_once_with_the_file() {
         err.contains(&format!("{}: `cap_groups` is now `budgets`, and the config gives both: keep `budgets` alone", c.shown())),
         "{err}"
     );
+}
+
+/// compat(HS-86): `[agents.<name>]` and `[control] share_agent_uid` are still read, and said once each;
+/// the old and the new name together are refused.
+#[test]
+fn check_config_says_the_old_table_of_the_clients_and_the_old_share_key() {
+    let c = Cfg::new("oldclients", "");
+    let uid = 1000;
+    let control = format!(
+        "\n[control]\nlisten = {{ kind = \"unix\", path = \"{}/control.sock\", uid = {uid} }}\nshare_client_uid = true\n",
+        c.dir.display()
+    );
+    let base = format!("{}{control}", c.base());
+    let old = base.replace("[clients.", "[agents.").replace("share_client_uid", "share_agent_uid");
+    assert_ne!(old, base);
+    std::fs::write(&c.path, &old).unwrap();
+    let (code, out, err) = check(&c.path);
+    assert_eq!(code, Some(0), "{err}");
+    let p = c.shown();
+    assert_eq!(
+        err.lines().take(2).collect::<Vec<_>>(),
+        [warning(&p, "agents", "clients"), warning(&p, "share_agent_uid", "share_client_uid")],
+        "{err}"
+    );
+    // The third line is the start's own note about the shared uid, not a name.
+    assert_eq!(err.lines().count(), 3, "{err}");
+    assert!(out.contains("config OK") && out.contains("client(s)") && !out.contains("agent"), "{out}");
+    // Old and new together: one line that names both.
+    let both = format!("{}\n[clients.extra]\nlisten = {{ path = \"{}/extra.sock\", uid = {uid} }}\n", old.trim_end_matches('\n'), c.dir.display());
+    std::fs::write(&c.path, both).unwrap();
+    let (code, out, err) = check(&c.path);
+    assert_eq!(code, Some(1));
+    assert!(out.is_empty(), "{out}");
+    assert!(err.contains(&format!("{p}: `agents` is now `clients`, and the config gives both: keep `clients` alone")), "{err}");
 }
 
 /// compat(HS-36): an old path or user name in the config is said, once each, and the config is still valid.
@@ -185,26 +219,26 @@ fn check_config_says_an_old_path_and_an_old_user_name() {
 }
 
 #[test]
-fn check_config_says_each_agents_grants_and_how_they_reach_a_sandbox() {
+fn check_config_says_each_clients_grants_and_how_they_reach_a_sandbox() {
     let c = Cfg::new("grants", "");
-    // The harness's config: no agent has a grant, so no line.
+    // The harness's config: no client has a grant, so no line.
     std::fs::write(&c.path, c.base()).unwrap();
     let (code, out, err) = check(&c.path);
     assert_eq!(code, Some(0), "{err}");
     assert!(!out.contains(": grants "), "{out}");
     // Grants for two of the three; a default set for one of them (its keys go under
-    // the agent's own header, not under a grant's table).
+    // the client's own header, not under a grant's table).
     let with_grants = format!(
         "{}\n\
-         [agents.assistant.grants.\"github.pr\"]\n\
-         [agents.assistant.grants.\"git.push\"]\n\
-         [agents.assistant.grants.\"git.fetch\"]\n\
-         [agents.chatbot-a.grants.\"github.pr\"]\n\
-         [agents.chatbot-a.grants.\"git.fetch\"]\n",
+         [clients.assistant.grants.\"github.pr\"]\n\
+         [clients.assistant.grants.\"git.push\"]\n\
+         [clients.assistant.grants.\"git.fetch\"]\n\
+         [clients.chatbot-a.grants.\"github.pr\"]\n\
+         [clients.chatbot-a.grants.\"git.fetch\"]\n",
         c.base()
             .replacen(
-                "[agents.chatbot-a]\n",
-                "[agents.chatbot-a]\ngrant_sets = { readonly = [\"git.fetch\", \"git.fetch\"] }\ndefault_grant_set = \"readonly\"\n",
+                "[clients.chatbot-a]\n",
+                "[clients.chatbot-a]\ngrant_sets = { readonly = [\"git.fetch\", \"git.fetch\"] }\ndefault_grant_set = \"readonly\"\n",
                 1,
             )
             .trim_end_matches('\n')
@@ -212,17 +246,17 @@ fn check_config_says_each_agents_grants_and_how_they_reach_a_sandbox() {
     std::fs::write(&c.path, &with_grants).unwrap();
     let (code, out, err) = check(&c.path);
     assert_eq!(code, Some(0), "{err}");
-    let lines: Vec<&str> = out.lines().filter(|l| l.starts_with("agent ")).collect();
+    let lines: Vec<&str> = out.lines().filter(|l| l.starts_with("client ")).collect();
     assert_eq!(
         lines,
         [
-            "agent assistant: grants git.fetch, git.push, github.pr; none is given unless a create names it (no default_grant_set)",
-            "agent chatbot-a: grants git.fetch, github.pr; none is given unless a create names it or the default_grant_set \"readonly\" gives it (git.fetch)",
+            "client assistant: grants git.fetch, git.push, github.pr; none is given unless a create names it (no default_grant_set)",
+            "client chatbot-a: grants git.fetch, github.pr; none is given unless a create names it or the default_grant_set \"readonly\" gives it (git.fetch)",
         ]
     );
-    // After the agents' line and before the audit's.
+    // After the clients' line and before the audit's.
     let at = |word: &str| out.lines().position(|l| l.contains(word)).unwrap();
-    assert!(at("long calls in all") < at("agent assistant: grants") && at("agent chatbot-a: grants") < at("audit: kept"), "{out}");
+    assert!(at("long calls in all") < at("client assistant: grants") && at("client chatbot-a: grants") < at("audit: kept"), "{out}");
 }
 
 /// The broker as it is started (`--config PATH`), its stderr read until the
@@ -255,7 +289,7 @@ async fn start_broker(path: &Path, until: impl Fn(&[String]) -> bool, secs: u64)
     (seen, child)
 }
 
-/// Started with every agent listening: one `listening (unix)` line per agent.
+/// Started with every client listening: one `listening (unix)` line per client.
 fn listening(seen: &[String]) -> bool {
     seen.iter().filter(|l| l.contains("listening (unix)")).count() == 3
 }
@@ -384,14 +418,14 @@ async fn the_sizes_go_by_either_name_on_v1_and_every_object_has_both() {
 }
 
 #[tokio::test]
-async fn an_agent_with_no_budget_counts_alone_and_shows_no_group() {
-    // Two agents with no `budget`, the assistant and chatbot-b; chatbot-a alone in the bot's, which has room
-    // for one. A budgetless agent's running count and CPU ledger are its own alone, and each of those is shown
+async fn a_client_with_no_budget_counts_alone_and_shows_no_group() {
+    // Two clients with no `budget`, the assistant and chatbot-b; chatbot-a alone in the bot's, which has room
+    // for one. A budgetless client's running count and CPU ledger are its own alone, and each of those is shown
     // where a shared one would refuse or sum: `[budgets.assistant]` (max_running = 3) is still in the config and
-    // must not bound the assistant; no budgetless agent may be counted in `bot`; and the two share no ledger.
+    // must not bound the assistant; no budgetless client may be counted in `bot`; and the two share no ledger.
     let h = start_with(|s| {
-        let s = s.replace("[agents.assistant]\nbudget = \"assistant\"\n", "[agents.assistant]\n");
-        let s = s.replace("[agents.chatbot-b]\nbudget = \"bot\"\n", "[agents.chatbot-b]\n");
+        let s = s.replace("[clients.assistant]\nbudget = \"assistant\"\n", "[clients.assistant]\n");
+        let s = s.replace("[clients.chatbot-b]\nbudget = \"bot\"\n", "[clients.chatbot-b]\n");
         s.replace("[budgets.bot]\nmax_running = 2", "[budgets.bot]\nmax_running = 1")
     })
     .await;
@@ -428,39 +462,39 @@ async fn an_agent_with_no_budget_counts_alone_and_shows_no_group() {
     // What each budgetless one sees of itself: no group to name, under either key; the caps of a budget that
     // sets nothing (its workspace ceiling is its `max_persistent` plus `protected_max` plus 8, the runner's default slots); and its
     // own sandboxes alone.
-    for (agent, n, workspaces_max) in [("assistant", 5, 14), ("chatbot-b", 2, 15)] {
-        let s = h.call(agent, "GET", "/v1/status", None).await.json();
-        assert_eq!((s["cap_group"].clone(), s["budget"].clone()), (Value::Null, Value::Null), "{agent}: no budget: no group to name");
+    for (client, n, workspaces_max) in [("assistant", 5, 14), ("chatbot-b", 2, 15)] {
+        let s = h.call(client, "GET", "/v1/status", None).await.json();
+        assert_eq!((s["cap_group"].clone(), s["budget"].clone()), (Value::Null, Value::Null), "{client}: no budget: no group to name");
         assert!(
             s["caps"]["running"].is_null() && s["caps"]["cpu_ms_month"].is_null() && s["caps"]["cpu_ms_day"].is_null(),
-            "{agent}: {}",
+            "{client}: {}",
             s["caps"]
         );
         assert_eq!(
             (s["caps"]["vcpus_per_sandbox"].as_i64(), s["caps"]["workspaces_max"].as_i64()),
             (Some(2), Some(workspaces_max)),
-            "{agent}"
+            "{client}"
         );
-        assert_eq!(s["sandboxes"].as_array().unwrap().len(), n, "{agent}: its own sandboxes alone");
+        assert_eq!(s["sandboxes"].as_array().unwrap().len(), n, "{client}: its own sandboxes alone");
     }
     let bot = h.call("chatbot-a", "GET", "/v1/status", None).await.json();
     assert_eq!((bot["cap_group"].as_str(), bot["budget"].as_str()), (Some("bot"), Some("bot")));
     assert_eq!((bot["caps"]["running"].as_i64(), bot["usage"]["group_cpu_ms"].as_i64()), (Some(1), Some(0)));
-    // The CPU ledger, with something in it: an ended session's CPU (the runner's report) goes to its agent.
+    // The CPU ledger, with something in it: an ended session's CPU (the runner's report) goes to its client.
     // One ended session each ...
     h.stop("assistant", &a[0]).await;
     h.stop("chatbot-b", &b[0]).await;
     h.stop("chatbot-a", &c).await;
     // ... and each status shows its own 1433 ms as its group's: a group of one. The assistant's is not
-    // chatbot-b's too (2866), nor every agent's (4299, which `pool_cpu_ms` alone sums); `bot`'s is chatbot-a's.
-    for agent in ["assistant", "chatbot-b", "chatbot-a"] {
-        let s = h.call(agent, "GET", "/v1/status", None).await.json();
+    // chatbot-b's too (2866), nor every client's (4299, which `pool_cpu_ms` alone sums); `bot`'s is chatbot-a's.
+    for client in ["assistant", "chatbot-b", "chatbot-a"] {
+        let s = h.call(client, "GET", "/v1/status", None).await.json();
         let u = &s["usage"];
         assert_eq!(
             (u["cpu_ms"].as_i64(), u["group_cpu_ms"].as_i64(), u["group_cpu_ms_today"].as_i64()),
             (Some(1433), Some(1433), Some(1433)),
-            "{agent}: {u}"
+            "{client}: {u}"
         );
-        assert_eq!(u["pool_cpu_ms"], 3 * 1433, "{agent}: {u}");
+        assert_eq!(u["pool_cpu_ms"], 3 * 1433, "{client}: {u}");
     }
 }

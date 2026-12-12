@@ -55,24 +55,24 @@ fn metric(m: &str, line: &str) -> Option<i64> {
 fn with_caps_config(base: String) -> String {
     format!(
         "{base}\n\
-        [agents.assistant.grants.\"gh.read\"]\n\
+        [clients.assistant.grants.\"gh.read\"]\n\
         scope = {{ repos = [\"org/repo\"] }}\n\
         limits = {{ rpm = 30 }}\n\
-        [agents.assistant.grants.\"gh.write\"]\n\
+        [clients.assistant.grants.\"gh.write\"]\n\
         scope = {{ repos = [\"org/repo\"] }}\n\
         limits = {{ rpm = 5 }}\n\
-        [agents.assistant.grants.\"local.kv\"]\n\
+        [clients.assistant.grants.\"local.kv\"]\n\
         egress = false\n\
         scope = {{ prefix = \"tmp/\" }}\n\
-        [agents.assistant.grant_sets]\n\
+        [clients.assistant.grant_sets]\n\
         readonly = [\"gh.read\", \"local.kv\"]\n\
         full = [\"gh.read\", \"gh.write\", \"local.kv\"]\n\
         local = [\"local.kv\"]\n\
-        [agents.chatbot-a.grants.\"gh.read\"]\n\
+        [clients.chatbot-a.grants.\"gh.read\"]\n\
         scope = {{ repos = [\"org/bot\"] }}\n\
-        [agents.chatbot-a.grants.\"docs.search\"]\n\
+        [clients.chatbot-a.grants.\"docs.search\"]\n\
         egress = false\n\
-        [agents.chatbot-a.grant_sets]\n\
+        [clients.chatbot-a.grant_sets]\n\
         read = [\"gh.read\"]\n\
         docs = [\"docs.search\"]\n\
         both = [\"gh.read\", \"docs.search\"]\n"
@@ -94,7 +94,7 @@ async fn empty_grants_fast_path_omits_v1_field_and_runner_cap_fields() {
     );
     let name = body["name"].as_str().unwrap().to_string();
 
-    // GET, list, status, stop all omit `grants` when agent has no configured grants.
+    // GET, list, status, stop all omit `grants` when client has no configured grants.
     let get = h.call("assistant", "GET", &sb(&name, ""), None).await.json();
     assert!(get.get("grants").is_none(), "{get}");
     let list = h.call("assistant", "GET", "/v1/sandboxes", None).await.json();
@@ -119,7 +119,7 @@ async fn empty_grants_fast_path_omits_v1_field_and_runner_cap_fields() {
     let stop = h.stop("assistant", &name).await.json();
     assert!(stop.get("grants").is_none(), "{stop}");
 
-    // Agents with no caps return 403 broker_widen on non-empty grants/grant_set,
+    // Clients with no caps return 403 broker_widen on non-empty grants/grant_set,
     // and omit `grants` when given explicit `grants: []`.
     let r = h
         .call("assistant", "POST", "/v1/sandboxes", Some(json!({"grants": ["gh.read"]})))
@@ -172,7 +172,7 @@ async fn create_subsetting_defaults_refusals_and_exact_principal_stamping() {
         assert_eq!(
             vm.principal,
             Some(json!({
-                "agent": "assistant",
+                "client": "assistant",
                 "sandbox": name,
                 "session": sid,
             }))
@@ -381,7 +381,7 @@ async fn control_revoke_cuts_both_and_resume_never_widens() {
     let _ = logs();
     let h = start_ctl_with(with_caps_config).await;
 
-    // 1. Running sandbox with profile + grants on own-profiles agent (`chatbot-a`).
+    // 1. Running sandbox with profile + grants on own-profiles client (`chatbot-a`).
     let bot_sb = h
         .create(
             "chatbot-a",
@@ -477,7 +477,7 @@ async fn control_revoke_cuts_both_and_resume_never_widens() {
         let vm = &f.vms[&h.vm_id(&assistant_sb)];
         assert_eq!(
             vm.principal,
-            Some(json!({"agent": "assistant", "sandbox": assistant_sb, "session": sid2}))
+            Some(json!({"client": "assistant", "sandbox": assistant_sb, "session": sid2}))
         );
         assert_eq!(
             vm.grants,
@@ -661,7 +661,7 @@ async fn taint_accounting_for_egress_and_non_egress_grants() {
     h.sweep(0).await;
     let m = h.metrics().await;
     assert_eq!(
-        metric(&m, "hostside_tainted_open{agent=\"assistant\"}"),
+        metric(&m, "hostside_tainted_open{client=\"assistant\"}"),
         Some(1),
         "{m}"
     );
@@ -674,7 +674,7 @@ async fn taint_accounting_for_egress_and_non_egress_grants() {
     h.sweep(0).await;
     let m = h.metrics().await;
     assert_eq!(
-        metric(&m, "hostside_tainted_open{agent=\"assistant\"}"),
+        metric(&m, "hostside_tainted_open{client=\"assistant\"}"),
         Some(0),
         "{m}"
     );
@@ -691,7 +691,7 @@ async fn taint_accounting_for_egress_and_non_egress_grants() {
     );
     h.sweep(0).await;
     assert_eq!(
-        metric(&h.metrics().await, "hostside_tainted_open{agent=\"chatbot-a\"}"),
+        metric(&h.metrics().await, "hostside_tainted_open{client=\"chatbot-a\"}"),
         Some(0)
     );
     assert_eq!(
@@ -707,7 +707,7 @@ async fn taint_accounting_for_egress_and_non_egress_grants() {
     );
     h.sweep(0).await;
     assert_eq!(
-        metric(&h.metrics().await, "hostside_tainted_open{agent=\"chatbot-a\"}"),
+        metric(&h.metrics().await, "hostside_tainted_open{client=\"chatbot-a\"}"),
         Some(1)
     );
 }
@@ -718,26 +718,26 @@ async fn private_audit_and_metrics_record_caps_and_shared_logs_leak_zero_cap_nam
     let h = start_ctl_with(|s| {
         format!(
             "{}\n\
-            [agents.assistant.grants.\"cap.marker.99\"]\n\
+            [clients.assistant.grants.\"cap.marker.99\"]\n\
             scope = {{ kind = \"secret-scope\" }}\n\
-            [agents.assistant.grants.\"cap.other.88\"]\n\
+            [clients.assistant.grants.\"cap.other.88\"]\n\
             egress = false\n",
             with_caps_config(s)
         )
     })
     .await;
 
-    // Pre-registered cap refusal series for agents with caps.
+    // Pre-registered cap refusal series for clients with caps.
     let m0 = h.metrics().await;
     assert_eq!(
-        metric(&m0, "hostside_cap_refusals_total{agent=\"assistant\",word=\"scope\"}"),
+        metric(&m0, "hostside_cap_refusals_total{client=\"assistant\",word=\"scope\"}"),
         Some(0),
         "{m0}"
     );
     assert_eq!(
-        metric(&m0, "hostside_cap_refusals_total{agent=\"chatbot-b\",word=\"scope\"}"),
+        metric(&m0, "hostside_cap_refusals_total{client=\"chatbot-b\",word=\"scope\"}"),
         None,
-        "agent without caps does not pre-register cap_refusals"
+        "client without caps does not pre-register cap_refusals"
     );
 
     let name = h
@@ -785,12 +785,12 @@ async fn private_audit_and_metrics_record_caps_and_shared_logs_leak_zero_cap_nam
     // Verify metrics incremented from sanitized caps only.
     let m1 = h.metrics().await;
     assert_eq!(
-        metric(&m1, "hostside_cap_refusals_total{agent=\"assistant\",word=\"scope\"}"),
+        metric(&m1, "hostside_cap_refusals_total{client=\"assistant\",word=\"scope\"}"),
         Some(2),
         "{m1}"
     );
     assert_eq!(
-        metric(&m1, "hostside_cap_refusals_total{agent=\"assistant\",word=\"not_granted\"}"),
+        metric(&m1, "hostside_cap_refusals_total{client=\"assistant\",word=\"not_granted\"}"),
         Some(1),
         "{m1}"
     );
@@ -885,7 +885,7 @@ async fn revoke_cuts_runner_grants_even_after_config_drops_caps() {
     let uid = unsafe { libc::getuid() };
     let mut no_caps_cfg = base_config(h.socket.to_str().unwrap(), h.dir.to_str().unwrap(), uid);
     no_caps_cfg = format!(
-        "{}\n[control]\nlisten = {{ kind = \"unix\", path = \"{}/control.sock\", uid = {uid} }}\nshare_agent_uid = true\n",
+        "{}\n[control]\nlisten = {{ kind = \"unix\", path = \"{}/control.sock\", uid = {uid} }}\nshare_client_uid = true\n",
         no_caps_cfg.trim_end_matches('\n'),
         h.dir.to_str().unwrap()
     );
@@ -929,7 +929,7 @@ async fn revoke_cuts_runner_grants_even_after_config_drops_caps() {
         0
     );
     let with_caps_cfg = format!(
-        "{}\n[control]\nlisten = {{ kind = \"unix\", path = \"{}/control.sock\", uid = {uid} }}\nshare_agent_uid = true\n",
+        "{}\n[control]\nlisten = {{ kind = \"unix\", path = \"{}/control.sock\", uid = {uid} }}\nshare_client_uid = true\n",
         with_caps_config(base_config(
             h2.socket.to_str().unwrap(),
             h2.dir.to_str().unwrap(),
@@ -992,7 +992,7 @@ async fn revoke_cuts_runner_grants_even_after_config_drops_caps() {
 }
 
 /// F-7: `control revoke` sets a sticky `revoked = 1` mark on the row so even an
-/// `own-profiles` agent cannot undo it via `PUT /grants`, `PUT /profile`, or
+/// `own-profiles` client cannot undo it via `PUT /grants`, `PUT /profile`, or
 /// `source.from`.
 #[tokio::test]
 async fn own_profiles_cannot_undo_control_revoke_via_put_or_from() {
@@ -1252,12 +1252,12 @@ async fn resume_records_new_sid_before_start_for_stray_cleanup() {
 }
 
 #[tokio::test]
-async fn status_lists_this_agents_grant_names_and_nothing_else() {
+async fn status_lists_this_clients_grant_names_and_nothing_else() {
     // Grants and sets with a default, sets written unsorted and with a repeat.
     let h = start_with(|base| {
         let base = base.replace(
-            "[agents.assistant]\nbudget = \"assistant\"\n",
-            "[agents.assistant]\nbudget = \"assistant\"\ndefault_grant_set = \"readonly\"\n",
+            "[clients.assistant]\nbudget = \"assistant\"\n",
+            "[clients.assistant]\nbudget = \"assistant\"\ndefault_grant_set = \"readonly\"\n",
         );
         with_caps_config(base).replace(
             "readonly = [\"gh.read\", \"local.kv\"]",
@@ -1283,7 +1283,7 @@ async fn status_lists_this_agents_grant_names_and_nothing_else() {
             "default_grant_set": "readonly"
         })
     );
-    // Names only, and nothing of another agent's.
+    // Names only, and nothing of another client's.
     let text = s.to_string();
     for leak in ["org/repo", "rpm", "scope", "limits", "prefix", "docs.search", "org/bot"] {
         assert!(!text.contains(leak), "{leak} in {text}");
@@ -1297,8 +1297,8 @@ async fn status_lists_this_agents_grant_names_and_nothing_else() {
     // Grants without any set.
     let h = start_with(|base| {
         format!(
-            "{base}\n[agents.assistant.grants.\"gh.read\"]\nscope = {{ repos = [\"org/repo\"] }}\n\
-             [agents.assistant.grants.\"a.first\"]\negress = false\n"
+            "{base}\n[clients.assistant.grants.\"gh.read\"]\nscope = {{ repos = [\"org/repo\"] }}\n\
+             [clients.assistant.grants.\"a.first\"]\negress = false\n"
         )
     })
     .await;
@@ -1310,7 +1310,7 @@ async fn status_lists_this_agents_grant_names_and_nothing_else() {
 }
 
 #[tokio::test]
-async fn status_of_an_agent_without_grants_shows_empty_ones() {
+async fn status_of_an_client_without_grants_shows_empty_ones() {
     let h = start().await;
     let s = h.call("assistant", "GET", "/v1/status", None).await.json();
     assert_eq!(
@@ -1321,7 +1321,7 @@ async fn status_of_an_agent_without_grants_shows_empty_ones() {
 
 /// HS-9: a grant the gateway refused is the client's to know. A create that asked for the grant
 /// is refused 409 `broker_grant_refused` with the grant and the gateway's closed word; the
-/// broker's log has the agent, the sandbox, the runner and the word on one error line, and the
+/// broker's log has the client, the sandbox, the runner and the word on one error line, and the
 /// grant's name nowhere (G-9: no capability name in the shared logs). A name the create did not
 /// ask for, or a word that is not one of the gateway's, is not passed on: 502, as before.
 #[tokio::test]
@@ -1329,8 +1329,8 @@ async fn a_refused_grant_is_a_409_that_names_the_grant_and_its_word() {
     let logs = logs();
     let h = start_with(with_caps_config).await;
     let m0 = h.metrics().await;
-    assert_eq!(metric(&m0, "hostside_refusals_total{agent=\"assistant\",code=\"broker_grant_refused\"}"), Some(0), "{m0}");
-    let m0_upstream = metric(&m0, "hostside_refusals_total{agent=\"assistant\",code=\"broker_upstream\"}").expect("every code is exported at 0");
+    assert_eq!(metric(&m0, "hostside_refusals_total{client=\"assistant\",code=\"broker_grant_refused\"}"), Some(0), "{m0}");
+    let m0_upstream = metric(&m0, "hostside_refusals_total{client=\"assistant\",code=\"broker_upstream\"}").expect("every code is exported at 0");
     // The fake runner answers the next create (`POST /v1/vms`) as a runner whose gateway refused a grant.
     let refuse_next_create = |grant: Option<&str>, word: &str| {
         let mut error = json!({"code": "grant_refused", "message": "capability registration failed: the gateway refused a grant"});
@@ -1386,7 +1386,7 @@ async fn a_refused_grant_is_a_409_that_names_the_grant_and_its_word() {
         assert_eq!(e["message"], format!("the grant \"local.kv\" was refused: {word} ({gloss})"));
     }
 
-    // 3. A name the create did not ask for (another agent's grant, or none at all): 502, as before.
+    // 3. A name the create did not ask for (another client's grant, or none at all): 502, as before.
     for grant in [Some("docs.search"), None] {
         refuse_next_create(grant, "unknown_capability");
         let r = h
@@ -1450,12 +1450,12 @@ async fn a_refused_grant_is_a_409_that_names_the_grant_and_its_word() {
     // Every refused create leaves its row `failed`, as a create the runner failed always did.
     assert_eq!(failed_rows(&h), failed + 10);
     // The counter: the 409s alone are `broker_grant_refused`; the last create is `broker_upstream`.
-    assert_eq!(metric(&h.metrics().await, "hostside_refusals_total{agent=\"assistant\",code=\"broker_upstream\"}"), Some(m0_upstream + 4), "steps 3, 4 and 5: three 502s for a refused grant, one for no capabilities");
+    assert_eq!(metric(&h.metrics().await, "hostside_refusals_total{client=\"assistant\",code=\"broker_upstream\"}"), Some(m0_upstream + 4), "steps 3, 4 and 5: three 502s for a refused grant, one for no capabilities");
 
-    // The counter and the log. The log's error lines: agent, sandbox, runner and word on one
+    // The counter and the log. The log's error lines: client, sandbox, runner and word on one
     // line each, and no capability name anywhere in the log (G-9).
     let m1 = h.metrics().await;
-    assert_eq!(metric(&m1, "hostside_refusals_total{agent=\"assistant\",code=\"broker_grant_refused\"}"), Some(7), "{m1}");
+    assert_eq!(metric(&m1, "hostside_refusals_total{client=\"assistant\",code=\"broker_grant_refused\"}"), Some(7), "{m1}");
     let log_text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
     let lines: Vec<&str> = log_text.lines().filter(|l| l.contains("ERROR")).collect();
     let grant_lines: Vec<&str> = lines.iter().copied().filter(|l| l.contains("the gateway refused a grant of a create")).collect();
@@ -1463,12 +1463,12 @@ async fn a_refused_grant_is_a_409_that_names_the_grant_and_its_word() {
     for (l, word) in grant_lines.iter().zip([
         "unknown_capability", "bad_grant", "bad_scope", "scope_too_large", "bad_limits", "over_ceiling",
     ]) {
-        assert!(l.contains("ERROR") && l.contains("agent=assistant") && l.contains("sandbox=") && l.contains(&format!("word={word}")) && l.contains("runner=host1"), "{word}: {l}");
+        assert!(l.contains("ERROR") && l.contains("client=assistant") && l.contains("sandbox=") && l.contains(&format!("word={word}")) && l.contains("runner=host1"), "{word}: {l}");
     }
     let unavailable: Vec<&str> = lines.iter().copied().filter(|l| l.contains("cap_* keys are missing")).collect();
     assert_eq!(unavailable.len(), 2, "{log_text}");
-    assert!(unavailable[0].contains("agent=assistant") && unavailable[0].contains("word=unavailable") && unavailable[0].contains("runner=host1"), "{}", unavailable[0]);
-    assert!(unavailable[1].contains("agent=assistant") && unavailable[1].contains("runner=host1") && unavailable[1].contains("asked for no grant"), "{}", unavailable[1]);
+    assert!(unavailable[0].contains("client=assistant") && unavailable[0].contains("word=unavailable") && unavailable[0].contains("runner=host1"), "{}", unavailable[0]);
+    assert!(unavailable[1].contains("client=assistant") && unavailable[1].contains("runner=host1") && unavailable[1].contains("asked for no grant"), "{}", unavailable[1]);
     assert!(!log_text.contains("the broker made a call the runner refused"), "{log_text}");
     // The 502s' words stay in the log too; the grant's name never (G-9).
     assert!(log_text.contains("code=grant_refused") && log_text.contains("word=Some(\"unknown_capability\")"), "{log_text}");
@@ -1505,7 +1505,7 @@ async fn a_refused_grant_at_a_resume_is_answered_as_before() {
     };
     let resume = format!("/v1/sandboxes/{name}/resume");
     let m0 = h.metrics().await;
-    let upstream0 = metric(&m0, "hostside_refusals_total{agent=\"assistant\",code=\"broker_upstream\"}").unwrap();
+    let upstream0 = metric(&m0, "hostside_refusals_total{client=\"assistant\",code=\"broker_upstream\"}").unwrap();
 
     for _ in 0..2 {
         refuse_start();
@@ -1529,8 +1529,8 @@ async fn a_refused_grant_at_a_resume_is_answered_as_before() {
     assert_eq!(h.status_of(&name), "running");
 
     let m1 = h.metrics().await;
-    assert_eq!(metric(&m1, "hostside_refusals_total{agent=\"assistant\",code=\"broker_grant_refused\"}"), Some(0), "{m1}");
-    assert_eq!(metric(&m1, "hostside_refusals_total{agent=\"assistant\",code=\"broker_upstream\"}"), Some(upstream0 + 2), "{m1}");
+    assert_eq!(metric(&m1, "hostside_refusals_total{client=\"assistant\",code=\"broker_grant_refused\"}"), Some(0), "{m1}");
+    assert_eq!(metric(&m1, "hostside_refusals_total{client=\"assistant\",code=\"broker_upstream\"}"), Some(upstream0 + 2), "{m1}");
     // The broker's log has the runner's own words for each: the word, and never the grant's
     // name (G-9). (The buffer is the whole file's: a create's lines are the other test's.)
     let log_text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();

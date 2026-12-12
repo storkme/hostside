@@ -54,18 +54,18 @@ async fn failed_as_a_guest_that_went(h: &H, name: &str, upload: &mut (impl std::
 }
 
 /// An upload of one small file, as a future that owns what it sends.
-async fn put(h: &H, agent: &str, name: &str, file: &str) -> Resp {
+async fn put(h: &H, client: &str, name: &str, file: &str) -> Resp {
     let path = sb(name, "/files");
     let req = Req::new("PUT", &path).gzip(targz(&[(file, b"hello")]));
-    h.send(agent, &req).await
+    h.send(client, &req).await
 }
 
 /// An upload the agent has read and will never answer. Its future is returned: it stays pending,
 /// and dropping it is the client's hang-up.
-async fn stalled_upload<'a>(h: &'a H, agent: &'a str, name: &'a str) -> std::pin::Pin<Box<dyn std::future::Future<Output = Resp> + 'a>> {
+async fn stalled_upload<'a>(h: &'a H, client: &'a str, name: &'a str) -> std::pin::Pin<Box<dyn std::future::Future<Output = Resp> + 'a>> {
     h.fake.lock().unwrap().silent_put = true;
     let before = h.frames_to("files_put").len();
-    let mut upload: std::pin::Pin<Box<dyn std::future::Future<Output = Resp> + 'a>> = Box::pin(put(h, agent, name, "a.txt"));
+    let mut upload: std::pin::Pin<Box<dyn std::future::Future<Output = Resp> + 'a>> = Box::pin(put(h, client, name, "a.txt"));
     tokio::select! {
         r = &mut upload => panic!("the stalled upload answered {}", r.status),
         _ = h.until("the upload to reach the agent", |h| h.frames_to("files_put").len() > before) => {}
@@ -74,7 +74,7 @@ async fn stalled_upload<'a>(h: &'a H, agent: &'a str, name: &'a str) -> std::pin
 }
 
 #[tokio::test]
-async fn a_stalled_upload_does_not_hold_the_agents_own_stop_or_delete() {
+async fn a_stalled_upload_does_not_hold_the_clients_own_stop_or_delete() {
     let h = start().await;
     let name = h.create("assistant", json!({"persistent": true})).await;
     let mut upload = stalled_upload(&h, "assistant", &name).await;
@@ -219,7 +219,7 @@ async fn a_sandbox_holds_one_upload_body_at_most() {
 }
 
 /// Guests that stall their uploads hold nothing of another sandbox's: an upload to a sandbox
-/// whose guest answers completes while four others of the same agent are held by theirs.
+/// whose guest answers completes while four others of the same client are held by theirs.
 #[tokio::test]
 async fn guests_that_stall_their_uploads_do_not_hold_an_upload_to_another_sandbox() {
     let h = start_with(|s| s.replace("[budgets.assistant]\nmax_running = 3", "[budgets.assistant]\nmax_running = 5")).await;
@@ -242,15 +242,15 @@ async fn guests_that_stall_their_uploads_do_not_hold_an_upload_to_another_sandbo
     assert_eq!(r.status, 204, "{}", r.json());
 }
 
-/// The ceiling behind the turns: an agent holds no more bodies than it may have sandboxes
+/// The ceiling behind the turns: a client holds no more bodies than it may have sandboxes
 /// (`workspaces_max`). Its guests cannot reach that; a client can, by sending a body for a
 /// sandbox it has since deleted, and then its next body waits unread.
 #[tokio::test]
-async fn an_agent_holds_no_more_bodies_than_it_may_have_sandboxes() {
+async fn a_client_holds_no_more_bodies_than_it_may_have_sandboxes() {
     use tokio::io::AsyncWriteExt;
     let h = start_with(|s| {
         s.replace("upload_max_bytes = 65536", "upload_max_bytes = 8388608")
-            .replace("[agents.assistant]\n", "[agents.assistant]\nworkspaces_max = 2\n")
+            .replace("[clients.assistant]\n", "[clients.assistant]\nworkspaces_max = 2\n")
     })
     .await;
     let gone = h.create("assistant", json!({})).await;
@@ -277,11 +277,11 @@ async fn an_agent_holds_no_more_bodies_than_it_may_have_sandboxes() {
     tokio::time::timeout(PROMPT, &mut write).await.expect("the third upload was never read").unwrap();
 }
 
-/// The ceiling is as many places as the agent may have sandboxes, and a config may write "no
+/// The ceiling is as many places as the client may have sandboxes, and a config may write "no
 /// cap" as a number far past what a semaphore takes: the broker starts, and uploads work.
 #[tokio::test]
 async fn a_huge_workspaces_max_starts_and_uploads() {
-    let h = start_with(|s| s.replace("[agents.assistant]\n", "[agents.assistant]\nworkspaces_max = 9000000000000000000\n")).await;
+    let h = start_with(|s| s.replace("[clients.assistant]\n", "[clients.assistant]\nworkspaces_max = 9000000000000000000\n")).await;
     let name = h.create("assistant", json!({})).await;
     let r = put(&h, "assistant", &name, "a.txt").await;
     assert_eq!(r.status, 204, "{}", r.json());

@@ -279,7 +279,7 @@ fn own_command(list: &Value, from_ms: i64, to_ms: i64) -> Own {
 }
 
 /// A create's body: only what was given. Whatever is left out (sizes, the session's time, the
-/// profile, the grants) is the broker's to decide, from its config for this agent.
+/// profile, the grants) is the broker's to decide, from its config for this client.
 fn create_body(n: &New) -> Value {
     let mut body = json!({});
     if let Some(t) = &n.task {
@@ -457,7 +457,7 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
             } else {
                 let name = v.get("name").and_then(Value::as_str).unwrap_or("");
                 out(&format!("{name}\n"));
-                // A create without --timeout ends when the agent's default says
+                // A create without --timeout ends when the client's default says
                 // so (5 min unless timeout_default_ms sets another): say when,
                 // on stderr, so stdout stays the name alone.
                 if n.timeout_ms.is_none() {
@@ -480,7 +480,7 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
             Ok(0)
         }
         Cmd::Extend { name, ms } => {
-            // With no duration: the agent's own extend cap, as /v1/status says it (the broker
+            // With no duration: the client's own extend cap, as /v1/status says it (the broker
             // clamps that to what is left of the session's lifetime). No number of this client's.
             let ms = match ms {
                 Some(ms) => ms,

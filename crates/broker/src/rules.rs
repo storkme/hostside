@@ -2,7 +2,7 @@
 //! which way the network may move, the secret-shape check, and the paths a
 //! client sends as the guest's.
 
-use crate::config::{AgentCfg, Config, Profile, Widen};
+use crate::config::{ClientCfg, Config, Profile, Widen};
 use crate::error::{cap, BrokerError};
 use axum::http::StatusCode;
 use serde_json::{Map, Value};
@@ -62,7 +62,7 @@ pub fn resolve_path(cwd: Option<&str>, path: &str) -> String {
 }
 
 /// A create request after the rules: what the broker sends the runner and
-/// the agent, and what it remembers. The runner's body is built from it.
+/// the client, and what it remembers. The runner's body is built from it.
 #[derive(Debug)]
 pub struct CreatePlan {
     pub profile_name: String,
@@ -123,7 +123,7 @@ pub struct CommandPlan {
     pub argv: Vec<String>,
     pub env: BTreeMap<String, String>,
     /// The names in `env` whose value was secret-shaped and let through
-    /// because the agent lists them in `secret_env_allow`. Names only.
+    /// because the client lists them in `secret_env_allow`. Names only.
     pub secret_env_used: Vec<String>,
     /// The cwd in the guest's terms; `None` is the agent's default (`/work`).
     pub cwd: Option<String>,
@@ -230,11 +230,11 @@ fn env_map(
 
 pub fn plan_create(
     cfg: &Config,
-    agent: &str,
+    client: &str,
     secrets: &Secrets,
     m: &Map<String, Value>,
 ) -> Result<CreatePlan, BrokerError> {
-    let a = &cfg.agents[agent];
+    let a = &cfg.clients[client];
     only(m, CREATE_FIELDS)?;
     let task = opt_str(m, "task")?.map(String::from);
     if task.as_deref().is_some_and(|t| !valid_task(t)) {
@@ -247,17 +247,17 @@ pub fn plan_create(
     let persistent = opt_bool(m, "persistent")?.unwrap_or(false);
     if persistent && !a.persistent_allowed {
         return Err(BrokerError::refused(
-            "persistence is not allowed for this agent",
+            "persistence is not allowed for this client",
         ));
     }
-    let max_vcpus = cfg.budget(agent).max_vcpus as u64;
+    let max_vcpus = cfg.budget(client).max_vcpus as u64;
     let vcpus = opt_clamped(m, "vcpus", max_vcpus)?.unwrap_or(1) as i64;
     let timeout = opt_clamped(m, "timeout_ms", a.timeout_max_ms)?.unwrap_or_else(|| a.timeout_default());
     // Sizes are refused over the cap, never clamped (SPEC.md, *Limits*).
     let mem_mb = opt_pos(m, "mem_mb", "mem_mib")?.unwrap_or(a.mem_mib_default);
     if mem_mb > a.mem_mib_max {
         return Err(BrokerError::quota_cap(
-            format!("{mem_mb} MiB of memory is over {agent}'s mem_mib_max ({})", a.mem_mib_max),
+            format!("{mem_mb} MiB of memory is over {client}'s mem_mib_max ({})", a.mem_mib_max),
             cap::MEM,
             None,
         ));
@@ -265,7 +265,7 @@ pub fn plan_create(
     let disk_mb = opt_pos(m, "disk_mb", "disk_mib")?.unwrap_or(a.disk_mib_default);
     if disk_mb > a.disk_mib_max {
         return Err(BrokerError::quota_cap(
-            format!("{disk_mb} MiB of disk is over {agent}'s disk_mib_max ({})", a.disk_mib_max),
+            format!("{disk_mb} MiB of disk is over {client}'s disk_mib_max ({})", a.disk_mib_max),
             cap::DISK,
             None,
         ));
@@ -461,7 +461,7 @@ fn host_allowed(profile: &Profile, host: &str) -> bool {
     }
 }
 
-pub fn plan_command(a: &AgentCfg, secrets: &Secrets, m: &Map<String, Value>) -> Result<CommandPlan, BrokerError> {
+pub fn plan_command(a: &ClientCfg, secrets: &Secrets, m: &Map<String, Value>) -> Result<CommandPlan, BrokerError> {
     only(m, COMMAND_FIELDS)?;
     let command = opt_str(m, "command")?
         .filter(|c| !c.is_empty())
@@ -516,7 +516,7 @@ pub fn unknown_profile(name: &str) -> BrokerError {
     BrokerError::new(
         StatusCode::BAD_REQUEST,
         "broker_unknown_profile",
-        format!("no profile {name:?} for this agent"),
+        format!("no profile {name:?} for this client"),
     )
 }
 
@@ -529,7 +529,7 @@ pub type GrantSelection = (Vec<String>, Option<String>);
 /// Parses `"grants"` or `"grant_set"` from a request body (`R-10`, `H-12`).
 /// Returns `Ok(None)` if neither field is present.
 pub fn parse_grant_selection(
-    a: &AgentCfg,
+    a: &ClientCfg,
     m: &Map<String, Value>,
 ) -> Result<Option<GrantSelection>, BrokerError> {
     match (m.get("grants"), m.get("grant_set")) {
@@ -548,7 +548,7 @@ pub fn parse_grant_selection(
                 })?;
                 if !a.grants.contains_key(s) {
                     return Err(widen_err(format!(
-                        "capability grant {s:?} is not configured for this agent"
+                        "capability grant {s:?} is not configured for this client"
                     )));
                 }
                 set.insert(s.to_string());
@@ -561,7 +561,7 @@ pub fn parse_grant_selection(
             };
             let Some(list) = a.grant_sets.get(name) else {
                 return Err(widen_err(format!(
-                    "grant_set {name:?} is not configured for this agent"
+                    "grant_set {name:?} is not configured for this client"
                 )));
             };
             let sorted: Vec<String> = list.iter().cloned().collect::<BTreeSet<_>>().into_iter().collect();
@@ -572,7 +572,7 @@ pub fn parse_grant_selection(
 
 /// Validates and normalizes a grant change from `cur` to `next` under `a.widen` (`R-10`, `H-12`).
 pub fn check_grant_switch(
-    a: &AgentCfg,
+    a: &ClientCfg,
     cur: &[String],
     next: &[String],
     next_set: Option<&str>,
@@ -585,7 +585,7 @@ pub fn check_grant_switch(
 /// ([`crate::narrow::widens`]), which tighten-only refuses; own-profiles allows
 /// it as it allows the names (the narrow was held to the configured scope).
 pub fn check_grant_switch_revoked(
-    a: &AgentCfg,
+    a: &ClientCfg,
     cur: &[String],
     next: &[String],
     next_set: Option<&str>,
@@ -601,7 +601,7 @@ pub fn check_grant_switch_revoked(
     for n in next {
         if !a.grants.contains_key(n) {
             return Err(widen_err(format!(
-                "capability grant {n:?} is not configured for this agent"
+                "capability grant {n:?} is not configured for this client"
             )));
         }
         next_set_names.insert(n.as_str());
@@ -616,7 +616,7 @@ pub fn check_grant_switch_revoked(
     };
     if !ok {
         return Err(widen_err(
-            "this agent may not widen capability grants on this sandbox",
+            "this client may not widen capability grants on this sandbox",
         ));
     }
     Ok(next_set_names.into_iter().map(String::from).collect())
@@ -624,7 +624,7 @@ pub fn check_grant_switch_revoked(
 
 /// Validates that `next` only preserves or narrows `cur` (used on `resume`, `H-12`).
 pub fn check_grant_narrow_only(
-    a: &AgentCfg,
+    a: &ClientCfg,
     cur: &[String],
     next: &[String],
 ) -> Result<Vec<String>, BrokerError> {
@@ -637,7 +637,7 @@ pub fn check_grant_narrow_only(
     for n in next {
         if !a.grants.contains_key(n) {
             return Err(widen_err(format!(
-                "capability grant {n:?} is not configured for this agent"
+                "capability grant {n:?} is not configured for this client"
             )));
         }
         next_set_names.insert(n.as_str());
@@ -650,15 +650,15 @@ pub fn check_grant_narrow_only(
     Ok(next_set_names.into_iter().map(String::from).collect())
 }
 
-/// May a sandbox under profile `cur` move to profile `new`, under this agent's
+/// May a sandbox under profile `cur` move to profile `new`, under this client's
 /// `widen` rule? Returns the new profile.
-pub fn check_switch(a: &AgentCfg, cur: &str, new: &str) -> Result<Profile, BrokerError> {
+pub fn check_switch(a: &ClientCfg, cur: &str, new: &str) -> Result<Profile, BrokerError> {
     check_profile_switch(a, cur, new, false)
 }
 
 /// Like [`check_switch`], enforcing tighten-only when `revoked` is set (`F-7`).
 pub fn check_profile_switch(
-    a: &AgentCfg,
+    a: &ClientCfg,
     cur: &str,
     new: &str,
     revoked: bool,
@@ -678,7 +678,7 @@ pub fn check_profile_switch(
         false => Err(BrokerError::new(
             StatusCode::FORBIDDEN,
             "broker_widen",
-            format!("this agent may not move from profile {cur} to {new}"),
+            format!("this client may not move from profile {cur} to {new}"),
         )),
     }
 }
@@ -711,7 +711,7 @@ const OWN_PATTERN: &str = "a pattern from secret_patterns_extra";
 /// The longest entry name a refusal shows; a longer one is left out.
 const PATH_MAX: usize = 1024;
 
-/// The bearer tokens the bot's agents held while they reached the broker over
+/// The bearer tokens the bot's clients held while they reached the broker over
 /// TCP: `sbk_` and 32 random bytes in base64url. None is made or accepted any
 /// more (every listener is a unix socket), but the bot's host may still hold
 /// its old two, and no ordinary text has this shape, so env, args and uploads
@@ -876,7 +876,7 @@ mod tests {
         [budgets.bot]
         max_running = 2
         max_vcpus = 1
-        [agents.assistant]
+        [clients.assistant]
         budget = "assistant"
         listen = { kind = "unix", path = "/tmp/x/assistant.sock", uid = 1 }
         persistent_allowed = true
@@ -887,7 +887,7 @@ mod tests {
         profiles.narrow = { allow = ["example.com"] }
         profiles.wild = { allow = ["*.example.org", "Docs.RS"] }
         profiles.open = { mode = "allow-all" }
-        [agents.bot]
+        [clients.bot]
         budget = "bot"
         listen = { kind = "unix", path = "/tmp/x/bot.sock", uid = "chatbot" }
         runner = "host1"
@@ -905,11 +905,11 @@ mod tests {
     fn secrets() -> Secrets {
         Secrets::new(&[]).unwrap()
     }
-    fn plan(agent: &str, body: Value) -> Result<CreatePlan, BrokerError> {
-        plan_create(&cfg(), agent, &secrets(), body.as_object().unwrap())
+    fn plan(client: &str, body: Value) -> Result<CreatePlan, BrokerError> {
+        plan_create(&cfg(), client, &secrets(), body.as_object().unwrap())
     }
-    fn refused(agent: &str, body: Value) -> &'static str {
-        plan(agent, body).unwrap_err().code
+    fn refused(client: &str, body: Value) -> &'static str {
+        plan(client, body).unwrap_err().code
     }
 
     #[test]
@@ -948,7 +948,7 @@ mod tests {
         assert_eq!((p.task.as_deref(), p.vcpus, p.persistent), (Some("web"), 2, false));
         assert_eq!(p.timeout_ms, 600_000, "clamped to timeout_max_ms");
         assert_eq!((p.mem_mb, p.disk_mb), (512, 2048), "the defaults (512 MiB of memory since 2026-12-06)");
-        assert_eq!(p.profile, cfg().agents["assistant"].profile("docs").unwrap());
+        assert_eq!(p.profile, cfg().clients["assistant"].profile("docs").unwrap());
         assert!(p.source_git.is_none() && p.source_from.is_none());
         let p = plan("assistant", json!({})).unwrap();
         assert_eq!(p.timeout_ms, 300_000);
@@ -969,7 +969,7 @@ mod tests {
         ))
         .unwrap();
         let omitted = plan_create(&c, "assistant", &secrets(), json!({}).as_object().unwrap()).unwrap();
-        assert_eq!(omitted.timeout_ms, 480_000, "uses agent timeout_default_ms when omitted");
+        assert_eq!(omitted.timeout_ms, 480_000, "uses client timeout_default_ms when omitted");
 
         let explicit = plan_create(
             &c,
@@ -992,11 +992,11 @@ mod tests {
 
     #[test]
     fn sizes_over_the_cap_are_refused() {
-        for (agent, body, word) in [
+        for (client, body, word) in [
             ("assistant", json!({"mem_mb": 1025}), "mem"),
             ("assistant", json!({"disk_mb": 4097}), "disk"),
         ] {
-            let e = plan(agent, body.clone()).unwrap_err();
+            let e = plan(client, body.clone()).unwrap_err();
             assert_eq!((e.code, e.cap.map(|c| c.0)), ("broker_quota", Some(word)), "{body}");
         }
         assert_eq!(refused("assistant", json!({"mem_mb": 0})), "broker_bad_request");
@@ -1064,7 +1064,7 @@ mod tests {
     fn git_sources_come_from_a_host_the_profile_allows() {
         let git =
             |profile: &str, url: &str| json!({"profile": profile, "source": {"git": {"url": url}}});
-        for (agent, profile, url) in [
+        for (client, profile, url) in [
             ("bot", "github", "https://github.com/o/r"),
             ("bot", "github", "https://GitHub.COM/o/r.git"),
             ("bot", "github", "https://github.com?x=1"),
@@ -1074,11 +1074,11 @@ mod tests {
             ("assistant", "wild", "https://a.b.example.org/o/r"),
             ("assistant", "wild", "https://docs.rs/o/r"),
         ] {
-            let p = plan(agent, git(profile, url));
-            assert!(p.is_ok(), "{agent} {profile} {url}: {p:?}");
+            let p = plan(client, git(profile, url));
+            assert!(p.is_ok(), "{client} {profile} {url}: {p:?}");
             assert_eq!(p.unwrap().source_git.unwrap().url, url, "sent as given");
         }
-        for (agent, profile, url) in [
+        for (client, profile, url) in [
             ("assistant", "deny-all", "https://github.com/o/r"),
             ("bot", "deny-all", "https://github.com/o/r"),
             ("bot", "github", "https://gist.github.com/o/r"),
@@ -1096,8 +1096,8 @@ mod tests {
             ("assistant", "open", "https://host:8080/o/r"),
             ("assistant", "open", "https://under_score.example/o/r"),
         ] {
-            let e = plan(agent, git(profile, url)).unwrap_err();
-            assert_eq!(e.code, "broker_refused", "{agent} {profile} {url}");
+            let e = plan(client, git(profile, url)).unwrap_err();
+            assert_eq!(e.code, "broker_refused", "{client} {profile} {url}");
         }
         let e = plan("bot", git("github", "https://gitlab.com/o/r")).unwrap_err();
         assert_eq!(
@@ -1132,15 +1132,15 @@ mod tests {
             ("assistant", json!({"timeout_ms": "soon"}), "broker_bad_request"),
             ("assistant", json!({"env": {"A B": "x"}}), "broker_bad_request"),
         ];
-        for (agent, body, code) in cases {
-            assert_eq!(refused(agent, body.clone()), code, "{body}");
+        for (client, body, code) in cases {
+            assert_eq!(refused(client, body.clone()), code, "{body}");
         }
     }
 
     #[test]
     fn commands() {
         let c = cfg();
-        let a = &c.agents["assistant"];
+        let a = &c.clients["assistant"];
         let m = |v: Value| v.as_object().unwrap().clone();
         let p = plan_command(a, &secrets(), &m(json!({"command": "npm", "args": ["ci"], "timeout_ms": 9_999_999}))).unwrap();
         assert_eq!(p.argv, vec!["npm", "ci"]);
@@ -1223,20 +1223,20 @@ mod tests {
     #[test]
     fn secret_env_allow_exempts_one_commands_env_value_by_name() {
         let c = cfg_allow();
-        let (assistant, bot) = (&c.agents["assistant"], &c.agents["bot"]);
+        let (assistant, bot) = (&c.clients["assistant"], &c.clients["bot"]);
         let s = secrets();
         let m = |v: Value| v.as_object().unwrap().clone();
         let key = join(&["sk", "-ant-api03-", &"Ab1".repeat(12)]);
         let ghp = join(&["gh", "p_", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"]);
-        let run = |a: &AgentCfg, body: Value| plan_command(a, &s, &m(body));
-        // Accepted for the agent that lists the name, and recorded by name.
+        let run = |a: &ClientCfg, body: Value| plan_command(a, &s, &m(body));
+        // Accepted for the client that lists the name, and recorded by name.
         let p = run(assistant, json!({"command": "agent", "env": {"ANTHROPIC_API_KEY": key, "OTHER": "plain"}})).unwrap();
         assert_eq!(p.env["ANTHROPIC_API_KEY"], key, "the value is passed on as it is");
         assert_eq!(p.secret_env_used, vec!["ANTHROPIC_API_KEY"]);
         // A listed name with an ordinary value is not recorded as an exemption.
         let p = run(assistant, json!({"command": "agent", "env": {"ANTHROPIC_API_KEY": "plain"}})).unwrap();
         assert!(p.secret_env_used.is_empty());
-        // Refused for another agent, another name (case-sensitive), and in
+        // Refused for another client, another name (case-sensitive), and in
         // args, the command string and a create's env.
         for (a, body) in [
             (bot, json!({"command": "agent", "env": {"ANTHROPIC_API_KEY": key}})),
@@ -1248,15 +1248,15 @@ mod tests {
         ] {
             assert_eq!(run(a, body.clone()).unwrap_err().code, "broker_secret", "{body}");
         }
-        for agent in ["assistant", "bot"] {
+        for client in ["assistant", "bot"] {
             let body = json!({"env": {"ANTHROPIC_API_KEY": key}});
-            let e = plan_create(&c, agent, &s, body.as_object().unwrap()).unwrap_err();
-            assert_eq!(e.code, "broker_secret", "{agent}");
+            let e = plan_create(&c, client, &s, body.as_object().unwrap()).unwrap_err();
+            assert_eq!(e.code, "broker_secret", "{client}");
         }
         // The persistent-sandbox refusal of a create's env is untouched.
         let body = json!({"persistent": true, "env": {"ANTHROPIC_API_KEY": "plain"}});
         assert_eq!(plan_create(&c, "assistant", &s, body.as_object().unwrap()).unwrap_err().code, "broker_refused");
-        // An upload is checked whoever the agent is.
+        // An upload is checked whoever the client is.
         assert_eq!(s.check_targz(&gz(key.as_bytes()), 1 << 20).unwrap_err().code, "broker_secret");
         // No message holds a value.
         let e = run(bot, json!({"command": "agent", "env": {"ANTHROPIC_API_KEY": key}})).unwrap_err();
@@ -1269,7 +1269,7 @@ mod tests {
         let c = cfg();
         let key = join(&["sk", "-ant-api03-", &"Ab1".repeat(12)]);
         let body = json!({"command": "agent", "env": {"ANTHROPIC_API_KEY": key}});
-        let e = plan_command(&c.agents["assistant"], &secrets(), body.as_object().unwrap()).unwrap_err();
+        let e = plan_command(&c.clients["assistant"], &secrets(), body.as_object().unwrap()).unwrap_err();
         assert_eq!(e.code, "broker_secret");
     }
 
@@ -1459,7 +1459,7 @@ mod tests {
     #[test]
     fn tighten_only() {
         let c = cfg();
-        let a = &c.agents["assistant"];
+        let a = &c.clients["assistant"];
         for (cur, new) in [("deny-all", "deny-all"), ("narrow", "deny-all"), ("open", "deny-all"), ("docs", "narrow"), ("open", "narrow"), ("docs", "docs"), ("open", "docs"), ("open", "open")] {
             assert!(check_switch(a, cur, new).is_ok(), "{cur} -> {new}");
         }
@@ -1472,7 +1472,7 @@ mod tests {
     #[test]
     fn own_profiles() {
         let c = cfg();
-        let a = &c.agents["bot"];
+        let a = &c.clients["bot"];
         for (cur, new) in [("github", "deny-all"), ("deny-all", "deps-rust"), ("deps-rust", "github"), ("deny-all", "github")] {
             assert!(check_switch(a, cur, new).is_ok(), "{cur} -> {new}");
         }
@@ -1483,10 +1483,10 @@ mod tests {
     #[test]
     fn the_names_the_runner_takes() {
         let c = cfg();
-        assert_eq!(c.agents["assistant"].profile("deny-all").unwrap().runner_names(), (vec![], false));
-        assert_eq!(c.agents["assistant"].profile("open").unwrap().runner_names(), (vec![], true));
+        assert_eq!(c.clients["assistant"].profile("deny-all").unwrap().runner_names(), (vec![], false));
+        assert_eq!(c.clients["assistant"].profile("open").unwrap().runner_names(), (vec![], true));
         assert_eq!(
-            c.agents["assistant"].profile("wild").unwrap().runner_names(),
+            c.clients["assistant"].profile("wild").unwrap().runner_names(),
             (vec!["*.example.org".to_string(), "docs.rs".to_string()], false),
             "a *.suffix entry passes as it is"
         );
@@ -1499,9 +1499,9 @@ mod tests {
     #[test]
     fn config_rejects() {
         let bad = [
-            CFG.replace("profiles.open = { mode = \"allow-all\" }\n        [agents.bot]", "profiles.deny-all = { mode = \"allow-all\" }\n        [agents.bot]"),
+            CFG.replace("profiles.open = { mode = \"allow-all\" }\n        [clients.bot]", "profiles.deny-all = { mode = \"allow-all\" }\n        [clients.bot]"),
             format!("metrics_listen = \"0.0.0.0:9\"\n{CFG}"),
-            // Unix is the only kind of listener, one per agent.
+            // Unix is the only kind of listener, one per client.
             CFG.replace("/tmp/x/bot.sock", "/tmp/x/assistant.sock"),
             CFG.replace("kind = \"unix\", path = \"/tmp/x/bot.sock\"", "kind = \"vsock\", path = \"/tmp/x/bot.sock\""),
             CFG.replace("uid = \"chatbot\"", "uid = \"chatbot\", allow_from = [\"127.0.0.1\"]"),
@@ -1539,7 +1539,7 @@ mod tests {
         let e = Config::parse(&tcp).unwrap_err();
         assert!(e.contains("listen kind \"tcp\" is gone: unix is the only kind"), "{e}");
         let two = format!("{CFG}\n[runners.desktop]\nsocket = \"/run/hostside-runner/api.sock\"\n");
-        assert!(Config::parse(&two).unwrap_err().contains("every agent names its runner"));
+        assert!(Config::parse(&two).unwrap_err().contains("every client names its runner"));
         let two = two.replace("        budget = \"assistant\"", "        runner = \"host1\"\n        budget = \"assistant\"");
         assert!(Config::parse(&two).is_ok());
     }
@@ -1548,19 +1548,19 @@ mod tests {
     fn grant_selection_and_switch_rules() {
         let cfg_text = format!(
             "{CFG}\n\
-            [agents.assistant.grants.\"gh.read\"]\n\
-            [agents.assistant.grants.\"gh.write\"]\n\
-            [agents.assistant.grant_sets]\n\
+            [clients.assistant.grants.\"gh.read\"]\n\
+            [clients.assistant.grants.\"gh.write\"]\n\
+            [clients.assistant.grant_sets]\n\
             read = [\"gh.read\"]\n\
-            [agents.bot.grants.\"gh.read\"]\n\
-            [agents.bot.grants.\"docs.search\"]\n\
-            [agents.bot.grant_sets]\n\
+            [clients.bot.grants.\"gh.read\"]\n\
+            [clients.bot.grants.\"docs.search\"]\n\
+            [clients.bot.grant_sets]\n\
             read = [\"gh.read\"]\n\
             docs = [\"docs.search\"]\n"
         );
         let c = Config::parse(&cfg_text).unwrap();
-        let assistant = &c.agents["assistant"];
-        let bot = &c.agents["bot"];
+        let assistant = &c.clients["assistant"];
+        let bot = &c.clients["bot"];
 
         // parse_grant_selection: none, grants array, grant_set, rejections.
         assert_eq!(parse_grant_selection(assistant, json!({}).as_object().unwrap()).unwrap(), None);

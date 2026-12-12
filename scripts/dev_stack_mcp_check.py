@@ -20,19 +20,19 @@ path and a header the route does not take are refused with the gateway's word. T
 own log is read through the stand-in's `mock_log` tool, the one thing a process with no way in
 but the gateway has.
 
-THE HOST AGENT'S PULL REQUEST (a stack started with HOSTSIDE_HOLD_HOST_PR=1; run with the host leg, and only where
+THE HOST CALLER'S PULL REQUEST (a stack started with HOSTSIDE_HOLD_HOST_PR=1; run with the host leg, and only where
 `GET /_grants` over cap.sock lists `github.pr`: on any other stack nothing is run and nothing is said): the host
-agent holds `jira.mcp` and `github.pr` and no other capability; over cap.sock,
+caller holds `jira.mcp` and `github.pr` and no other capability; over cap.sock,
 `POST /call/github.pr/repos/test-org/test-repo/pulls` with a head under the grant's prefix opens a pull request
 (201), and one with a head outside it is refused (403, `scope`). Only on the stack's stand-in code host: where
 the gateway says GitHub itself (HOSTSIDE_HOLD_GH_*), or with --no-code-host, it is skipped with a line, and where the
 gateway does not say which, that is a failed step and no call is made. The pull request it opens on the stand-in
-stays open: the host agent holds nothing that closes one.
+stays open: the host caller holds nothing that closes one.
 
 GUEST LEG: this script starts scripts/mock_mcp.py on $HOSTSIDE_HOLD_DIR/dev/tool.sock as the invoking
 user, makes a sandbox with the grant set `tools`, and from inside the guest calls
 `$HOSTSIDE_CAP_SOCK` path /call/tools.mcp/mcp (initialize, tools/list, whoami, whose answer must say
-the caller is `vm`, of agent `dev` and this sandbox) and then the same through `hostside-gateway-relay`
+the caller is `vm`, of client `dev` and this sandbox) and then the same through `hostside-gateway-relay`
 on a port of the guest's own. First, with nothing listening on tool.sock, a call is
 `upstream_error`. A sandbox made without the grant is refused (`not_granted`); a path outside
 /mcp, and a method the capability does not list, are refused. At the end the sandbox is deleted,
@@ -206,7 +206,7 @@ class McpCheck(dsc.Check):
             grants = json.loads(out)
             held = grants["capabilities"]["jira.mcp"]
             self.want("host: /_grants lists jira.mcp, a route for POST and DELETE, caller host",
-                      grants.get("caller") == "host" and grants.get("agent") == "dev"
+                      grants.get("caller") == "host" and grants.get("client") == "dev"
                       and held.get("kind") == "http_route" and sorted(held.get("methods")) == ["DELETE", "POST"],
                       json.dumps({k: held.get(k) for k in ("kind", "methods", "path", "headers")}))
             self.want("host: jira.mcp's headers are the four, never authorization",
@@ -299,7 +299,7 @@ class McpCheck(dsc.Check):
             ("GET is refused, even one that asks for an event stream (the route lists POST and DELETE)", "GET", path,
              [("Accept", "text/event-stream"), ("Mcp-Session-Id", sid)], "bad_request"),
             ("a path outside the template is refused", "POST", "/call/jira.mcp/other", base, "scope"),
-            ("a Capability-* header from the caller is refused", "POST", path, base + [("Capability-Agent", "x")], "bad_request"),
+            ("a Capability-* header from the caller is refused", "POST", path, base + [("Capability-Client", "x")], "bad_request"),
             ("a capability the caller does not hold is refused", "POST", "/call/tools.mcp/mcp", base, "not_granted"),
         ):
             try:
@@ -394,7 +394,7 @@ class McpCheck(dsc.Check):
         self.want("host (real upstream): and is not counted in used_today", used() == before, f"{before} before, {used()} after")
         for step, p, hdrs, word in (
             ("a path outside the template is refused (scope)", "/call/jira.mcp/outside", base, "scope"),
-            ("a Capability-* header from the caller is refused (400)", path, base + [("Capability-Agent", "x")], "bad_request"),
+            ("a Capability-* header from the caller is refused (400)", path, base + [("Capability-Client", "x")], "bad_request"),
             ("a capability the caller does not hold is refused (not_granted)", "/call/tools.mcp/mcp", base, "not_granted"),
         ):
             try:
@@ -403,10 +403,10 @@ class McpCheck(dsc.Check):
             except (OSError, ValueError, IndexError) as e:
                 self.say(False, f"host (real upstream): {step}", type(e).__name__)
 
-    # ---- the host agent's pull request (HOSTSIDE_HOLD_HOST_PR=1) ---------------------------------
+    # ---- the host caller's pull request (HOSTSIDE_HOLD_HOST_PR=1) ---------------------------------
 
     def host_pr(self):
-        """Only where the gateway says the host agent holds github.pr (GET /_grants over cap.sock), and only on the
+        """Only where the gateway says the host caller holds github.pr (GET /_grants over cap.sock), and only on the
         stack's stand-in code host: a pull request opened from the host socket with a head under the grant's prefix
         (201), and one with a head outside it refused (403 scope). Nothing is sent to GitHub itself."""
         cap = self.cap_sock
@@ -424,7 +424,7 @@ class McpCheck(dsc.Check):
             return self.say(False, "host pr: /_grants lists github.pr as an object", type(held).__name__)
         prefix = held.get("github_pull_head_prefix")
         scope = held.get("scope")
-        self.want("host pr: the host agent holds jira.mcp and github.pr and no other capability (HOSTSIDE_HOLD_HOST_PR=1)",
+        self.want("host pr: the host caller holds jira.mcp and github.pr and no other capability (HOSTSIDE_HOLD_HOST_PR=1)",
                   sorted(caps) == ["github.pr", "jira.mcp"], json.dumps(sorted(caps)))
         ok = self.want("host pr: github.pr is a route for POST alone, its scope repos and a branch_prefix, which is the head prefix shown",
                        held.get("kind") == "http_route" and held.get("methods") == ["POST"] and isinstance(scope, dict)
@@ -449,7 +449,7 @@ class McpCheck(dsc.Check):
         outside = next(b for b in ("host-pr-outside-" + self.nonce, "zz-outside-" + self.nonce) if not b.startswith(prefix))
         try:
             st, h, out, _ = raw_http(cap, "POST", path, hdrs, json.dumps(
-                {"title": "From the host agent", "body": "Opened by scripts/dev_stack_mcp_check.py over cap.sock.", "head": head, "base": "trunk", "draft": True}).encode())
+                {"title": "From the host caller", "body": "Opened by scripts/dev_stack_mcp_check.py over cap.sock.", "head": head, "base": "trunk", "draft": True}).encode())
             try:
                 pr = json.loads(out)
             except ValueError:
@@ -459,7 +459,7 @@ class McpCheck(dsc.Check):
                       st == 201 and isinstance(pr.get("number"), int) and pr.get("state") == "open" and pr.get("draft") is True
                       and isinstance(pr.get("head"), dict) and pr["head"].get("ref") == head and first(h, "capability-refusal") is None,
                       f"HTTP {st}, number {pr.get('number')!r}, head {head!r}" + ("" if st == 201 else f" Capability-Refusal {first(h, 'capability-refusal')!r} body={out[:200]!r}"))
-            st, h, out, _ = raw_http(cap, "POST", path, hdrs, json.dumps({"title": "From the host agent, outside", "head": outside, "base": "trunk"}).encode())
+            st, h, out, _ = raw_http(cap, "POST", path, hdrs, json.dumps({"title": "From the host caller, outside", "head": outside, "base": "trunk"}).encode())
             got = first(h, "capability-refusal")
             self.want("host pr: the same call with a head outside the prefix is refused (403 scope)", st == 403 and got == "scope",
                       f"HTTP {st}, Capability-Refusal {got!r}, head {outside!r}")
@@ -567,7 +567,7 @@ class McpCheck(dsc.Check):
     def sweep(self):
         """After a signal: a create that was in flight when it landed made a sandbox this check never learned the name
         of. Those whose task name ends with THIS run's nonce are deleted, and only those (never another run's, another
-        client's of the same agent, or one made just before this run began)."""
+        process's of the same client, or one made just before this run began)."""
         try:
             st, out = self.curl("GET", "/v1/sandboxes", timeout=30)
             if st != 200:
@@ -580,7 +580,7 @@ class McpCheck(dsc.Check):
             self.say(False, "cleanup after the signal: the sandboxes are listed", type(e).__name__)
 
     def guest_leg(self):
-        ok, doc = self.api("status: the broker's agent has the grant set tools", "GET", "/v1/status", 200)
+        ok, doc = self.api("status: the broker's client has the grant set tools", "GET", "/v1/status", 200)
         sets = doc.get("grant_sets", {}) if isinstance(doc, dict) else {}
         self.mode = "tools.mcp" in sets.get("read", [])
         self.say(sets.get("tools") == ["tools.mcp"] and ("tools.mcp" in sets.get("work", [])) == self.mode,
@@ -766,9 +766,9 @@ class McpCheck(dsc.Check):
                 return
             seen = [(r.get("method"), r.get("rpc"), r.get("tool"), r.get("status")) for r in log]
             print(f"     the MCP stand-in saw, for this sandbox: {seen}", flush=True)
-            self.want("cli: the MCP stand-in saw initialize, tools/list and tools/call of whoami, all from Capability-Caller vm, agent dev, this sandbox",
+            self.want("cli: the MCP stand-in saw initialize, tools/list and tools/call of whoami, all from Capability-Caller vm, client dev, this sandbox",
                       {"initialize", "tools/list"} <= {r.get("rpc") for r in log} and any(r.get("rpc") == "tools/call" and r.get("tool") == "whoami" for r in log)
-                      and all(r["capability"].get("capability-caller") == "vm" and r["capability"].get("capability-agent") == "dev" for r in log), f"{len(log)} requests")
+                      and all(r["capability"].get("capability-caller") == "vm" and r["capability"].get("capability-client") == "dev" for r in log), f"{len(log)} requests")
         finally:
             self.drop()
 
@@ -803,8 +803,8 @@ class McpCheck(dsc.Check):
                                 rpc("tools/call", 3, {"name": "whoami", "arguments": {}}), hs, via)
             try:
                 who = json.loads(json.loads(out)["result"]["content"][0]["text"])
-                self.want(f"guest via {label}: whoami says Capability-Caller vm, agent dev, this sandbox, a session; peer uid the gateway's",
-                          who.get("caller") == "vm" and who.get("agent") == "dev" and who.get("sandbox") == n
+                self.want(f"guest via {label}: whoami says Capability-Caller vm, client dev, this sandbox, a session; peer uid the gateway's",
+                          who.get("caller") == "vm" and who.get("client") == "dev" and who.get("sandbox") == n
                           and bool(who.get("session")) and who.get("name") == "tools.mcp" and who.get("peer_uid") == self.gw, json.dumps(who, sort_keys=True))
             except (ValueError, KeyError, TypeError, IndexError):
                 self.say(False, f"guest via {label}: whoami's answer", repr(out[:200]))
@@ -822,8 +822,8 @@ class McpCheck(dsc.Check):
         try:
             log = [r for r in self.tool_log() if r.get("path") == "/mcp"]
             vm = [r for r in log if r.get("capability", {}).get("capability-caller") == "vm"]
-            self.want("guest: the stand-in saw every call with Capability-Caller vm, agent dev, this sandbox, and the gateway's uid as its peer",
-                      len(vm) >= 6 and len(vm) == len(log) and all(r["capability"].get("capability-agent") == "dev"
+            self.want("guest: the stand-in saw every call with Capability-Caller vm, client dev, this sandbox, and the gateway's uid as its peer",
+                      len(vm) >= 6 and len(vm) == len(log) and all(r["capability"].get("capability-client") == "dev"
                       and r["capability"].get("capability-sandbox") == n and r["capability"].get("capability-name") == "tools.mcp"
                       and r.get("peer_uid") == self.gw for r in vm), f"{len(vm)} of {len(log)} requests")
             self.want("guest: no Authorization reached it", all(r.get("authorization_count") == 0 for r in log))
@@ -890,7 +890,7 @@ def main():
         elif not a.no_host_leg:
             c.host_leg()
         if not a.no_host_leg:
-            c.host_pr()  # only where the host agent holds github.pr (HOSTSIDE_HOLD_HOST_PR=1), and only on the stand-in code host
+            c.host_pr()  # only where the host caller holds github.pr (HOSTSIDE_HOLD_HOST_PR=1), and only on the stand-in code host
         if not a.no_guest_leg:
             c.guest_leg()
     finally:

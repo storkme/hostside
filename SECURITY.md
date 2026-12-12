@@ -25,7 +25,7 @@ not, though a better way to close one is welcome as an issue.
   live in one process on the host. An operator can deliberately let named
   environment variables of a command carry a credential into a guest
   (`secret_env_allow`, SPEC.md), and then owns that key's risk ([site/security.html](site/security.html), *What a sandbox cannot do*).
-- It defends one agent's sandboxes from another agent: identity is the Unix
+- It defends one client's sandboxes from another client: identity is the Unix
   socket a caller connects to, as the kernel reports it, so there is no key
   to leak ([site/security.html](site/security.html), *The boundary*).
 - It defends the network: a sandbox reaches only the hostnames its profile

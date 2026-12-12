@@ -13,6 +13,9 @@ PRAGMA secure_delete = ON;
 -- This database's own: its tag (the runner's ids are v-<tag>-<n>), and two
 -- counters that never go back: `counter` for a sandbox's guest and a session,
 -- `cmd_counter` for a command, so no id is ever reused.
+-- HS-86: the configured identity is a client, and the Rust side says so, but
+-- every `agent` column below keeps its name, with no migration: a renamed
+-- column would make a rollback to the previous release fail on this database.
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -39,7 +42,7 @@ CREATE TABLE IF NOT EXISTS sandboxes (
     cwd              TEXT,            -- /work/sandbox
     expires_ms       INTEGER,         -- unix ms the running session times out
     started_ms       INTEGER,         -- unix ms the running session started
-    tainted          INTEGER NOT NULL DEFAULT 0,  -- has had an upload from its agent; never cleared
+    tainted          INTEGER NOT NULL DEFAULT 0,  -- has had an upload from its client; never cleared
     vm_id            TEXT,            -- v-<tag>-<n>, the guest on the runner
     runner           TEXT,            -- which runner
     timeout_ms       INTEGER,         -- the create's, clamped: a resume's new lifetime
@@ -51,8 +54,8 @@ CREATE TABLE IF NOT EXISTS sandboxes (
     grants           TEXT,            -- active capability grant names, JSON array of strings
     cap_enabled      INTEGER NOT NULL DEFAULT 0, -- whether the guest booted with capabilities enabled
     revoked          INTEGER NOT NULL DEFAULT 0, -- sticky operator revoke: never widens again
-    held             INTEGER NOT NULL DEFAULT 0, -- an operator's stop holds it: no resume or delete by the agent, no sweep
-    protected        INTEGER NOT NULL DEFAULT 0, -- the agent protected it (a template): no resume or delete by the agent, no time expiry, reclaimed last
+    held             INTEGER NOT NULL DEFAULT 0, -- an operator's stop holds it: no resume or delete by the client, no sweep
+    protected        INTEGER NOT NULL DEFAULT 0, -- the client protected it (a template): no resume or delete by the client, no time expiry, reclaimed last
     logs_until       INTEGER,         -- unix s: its console is served until then once it has ended (SPEC.md, *The console*); set once
     network          TEXT             -- its last session's names and caps counts as JSON, as its end gave them (bounded as the audit's): served for a sandbox gone or deleted, until logs_until (SPEC.md, *The network counts*)
 );
@@ -72,7 +75,7 @@ CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY, time INTEGER NOT NULL, agent TEXT NOT NULL, op TEXT NOT NULL,
     sandbox TEXT, status INTEGER, exit_code INTEGER, bytes_in INTEGER, bytes_out INTEGER
 );
--- Per agent per UTC day; months are sums of days.
+-- Per client per UTC day; months are sums of days.
 CREATE TABLE IF NOT EXISTS usage (
     agent TEXT NOT NULL, day TEXT NOT NULL, cpu_ms INTEGER NOT NULL, PRIMARY KEY (agent, day)
 );
@@ -80,14 +83,14 @@ CREATE TABLE IF NOT EXISTS notices (
     id INTEGER PRIMARY KEY, agent TEXT NOT NULL, created INTEGER NOT NULL, acked INTEGER,
     body TEXT NOT NULL, stale_logged INTEGER NOT NULL DEFAULT 0
 );
--- The private audit (ADR-0009): what the agents asked of the broker, never
+-- The private audit (ADR-0009): what the clients asked of the broker, never
 -- logged and never over /v1, pruned after audit.retention_days. Never output,
 -- file contents or env values.
 CREATE TABLE IF NOT EXISTS audit (
     id      INTEGER PRIMARY KEY,
     at      INTEGER NOT NULL,         -- unix ms
     agent   TEXT NOT NULL,
-    sandbox TEXT,                     -- sw-<agent>-<n>; null where the call had none
+    sandbox TEXT,                     -- sw-<client>-<n>; null where the call had none
     -- command | files_put | files_get | profile | create | stop | resume |
     -- delete | extend | session
     kind    TEXT NOT NULL,
@@ -144,7 +147,7 @@ pub const ACTIVE: &str = "status IN ('starting','running')";
 pub struct Row {
     pub id: i64,
     pub name: String,
-    pub agent: String,
+    pub client: String,
     pub task: Option<String>,
     pub session_id: Option<String>,
     pub profile: String,
@@ -181,7 +184,7 @@ pub struct Row {
     /// The effective scopes of the grants narrowed on this sandbox (JSON object, capability to
     /// scope); a grant not in it has its configured scope (HS-64).
     pub grant_scopes: Option<String>,
-    /// The agent protected this (stopped, persistent) sandbox: it is a template. Its agent may
+    /// The client protected this (stopped, persistent) sandbox: it is a template. Its client may
     /// neither resume nor delete it until it unprotects it; no time limit deletes it, and
     /// disk pressure reclaims it last (SPEC.md, *Protected sandboxes*).
     pub protected: bool,
@@ -231,7 +234,7 @@ fn row(r: &SqlRow) -> rusqlite::Result<Row> {
     Ok(Row {
         id: r.get(0)?,
         name: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
-        agent: r.get(2)?,
+        client: r.get(2)?,
         task: r.get(3)?,
         session_id: r.get(4)?,
         profile: r.get(5)?,
@@ -317,7 +320,7 @@ fn cmd_row(r: &SqlRow) -> rusqlite::Result<CmdRow> {
 
 pub struct Db {
     pub conn: Connection,
-    /// Resumes in flight: row id -> (agent, vcpus). They count against caps.
+    /// Resumes in flight: row id -> (client, vcpus). They count against caps.
     pub resuming: HashMap<i64, (String, i64)>,
     /// Open streams per row; a sandbox with any is not idle.
     pub inflight: HashMap<i64, u32>,
@@ -444,13 +447,13 @@ impl Db {
             .optional()
     }
 
-    /// The sandbox by name, on any agent's (the name is unique over all of
-    /// them, `sw-<agent>-<n>`): the control socket's way in.
+    /// The sandbox by name, on any client's (the name is unique over all of
+    /// them, `sw-<client>-<n>`): the control socket's way in.
     pub fn by_name_any(&self, name: &str) -> rusqlite::Result<Option<Row>> {
         self.one("name = ?1", params![name])
     }
 
-    /// Every sandbox but a deleted one, over all agents, newest first: the
+    /// Every sandbox but a deleted one, over all clients, newest first: the
     /// control socket's list of the fleet.
     pub fn list_active_all(&self) -> rusqlite::Result<Vec<Row>> {
         let mut st = self.conn.prepare(&format!(
@@ -465,7 +468,7 @@ impl Db {
     #[allow(clippy::too_many_arguments)]
     pub fn insert_starting(
         &self,
-        agent: &str,
+        client: &str,
         task: Option<&str>,
         session_id: &str,
         profile: &str,
@@ -488,11 +491,11 @@ impl Db {
             "INSERT INTO sandboxes (agent, task, session_id, profile, persistent, vcpus, created, last_used, status, reminded,
                                     vm_id, runner, timeout_ms, env, mem_mb, disk_mb, snapshot_expiry_ms, grants, cap_enabled, revoked)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, 'starting', ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
-            params![agent, task, session_id, profile, persistent, vcpus, now, vm_id, runner, timeout_ms, env,
+            params![client, task, session_id, profile, persistent, vcpus, now, vm_id, runner, timeout_ms, env,
                     mem_mb, disk_mb, snapshot_expiry_ms, grants_json, cap_enabled, revoked],
         )?;
         let id = self.conn.last_insert_rowid();
-        let name = format!("sw-{agent}-{id}");
+        let name = format!("sw-{client}-{id}");
         self.conn.execute(
             "UPDATE sandboxes SET name = ?1 WHERE id = ?2",
             params![name, id],
@@ -718,16 +721,16 @@ impl Db {
         Ok(())
     }
 
-    /// Running sandboxes and their vCPUs among `agents` (all if `None`),
+    /// Running sandboxes and their vCPUs among `clients` (all if `None`),
     /// counting resumes in flight.
-    pub fn active(&self, agents: Option<&[&str]>) -> rusqlite::Result<(i64, i64)> {
+    pub fn active(&self, clients: Option<&[&str]>) -> rusqlite::Result<(i64, i64)> {
         let mut st = self.conn.prepare(&format!(
             "SELECT agent, vcpus FROM sandboxes WHERE {ACTIVE}"
         ))?;
         let rows: Vec<(String, i64)> = st
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
-        let mine = |a: &str| agents.is_none_or(|list| list.contains(&a));
+        let mine = |a: &str| clients.is_none_or(|list| list.contains(&a));
         let all = rows
             .iter()
             .map(|(a, v)| (a.as_str(), *v))
@@ -737,23 +740,23 @@ impl Db {
             .fold((0, 0), |(n, s), (_, v)| (n + 1, s + v)))
     }
 
-    /// The agent's kept sandboxes that count against `max_persistent`: a protected one counts
+    /// The client's kept sandboxes that count against `max_persistent`: a protected one counts
     /// against `protected_max` instead.
-    pub fn persistent_count(&self, agent: &str) -> rusqlite::Result<i64> {
+    pub fn persistent_count(&self, client: &str) -> rusqlite::Result<i64> {
         self.conn.query_row(
             &format!(
                 "SELECT COUNT(*) FROM sandboxes WHERE {LIVE} AND persistent = 1 AND protected = 0 AND agent = ?1"
             ),
-            params![agent],
+            params![client],
             |r| r.get(0),
         )
     }
 
-    /// The agent's protected sandboxes (`protected_max` counts them).
-    pub fn protected_count(&self, agent: &str) -> rusqlite::Result<i64> {
+    /// The client's protected sandboxes (`protected_max` counts them).
+    pub fn protected_count(&self, client: &str) -> rusqlite::Result<i64> {
         self.conn.query_row(
             &format!("SELECT COUNT(*) FROM sandboxes WHERE {LIVE} AND protected = 1 AND agent = ?1"),
-            params![agent],
+            params![client],
             |r| r.get(0),
         )
     }
@@ -773,22 +776,22 @@ impl Db {
         Ok(())
     }
 
-    /// The agent's sandboxes that hold a disk on a runner: running or kept.
-    pub fn workspaces(&self, agent: &str) -> rusqlite::Result<i64> {
+    /// The client's sandboxes that hold a disk on a runner: running or kept.
+    pub fn workspaces(&self, client: &str) -> rusqlite::Result<i64> {
         self.conn.query_row(
             &format!(
                 "SELECT COUNT(*) FROM sandboxes WHERE {LIVE} AND vm_id IS NOT NULL AND agent = ?1"
             ),
-            params![agent],
+            params![client],
             |r| r.get(0),
         )
     }
 
-    /// Active CPU ms for `agents` over days starting with `prefix`
+    /// Active CPU ms for `clients` over days starting with `prefix`
     /// (`YYYY-MM` for a month, `YYYY-MM-DD` for a day).
-    pub fn usage(&self, agents: &[&str], prefix: &str) -> rusqlite::Result<i64> {
+    pub fn usage(&self, clients: &[&str], prefix: &str) -> rusqlite::Result<i64> {
         let mut total = 0;
-        for a in agents {
+        for a in clients {
             total += self.conn.query_row(
                 "SELECT COALESCE(SUM(cpu_ms), 0) FROM usage WHERE agent = ?1 AND substr(day, 1, length(?2)) = ?2",
                 params![a, prefix],
@@ -798,11 +801,11 @@ impl Db {
         Ok(total)
     }
 
-    pub fn add_usage(&self, agent: &str, day: &str, ms: i64) -> rusqlite::Result<()> {
+    pub fn add_usage(&self, client: &str, day: &str, ms: i64) -> rusqlite::Result<()> {
         self.conn.execute(
             "INSERT INTO usage (agent, day, cpu_ms) VALUES (?1, ?2, ?3)
              ON CONFLICT (agent, day) DO UPDATE SET cpu_ms = cpu_ms + excluded.cpu_ms",
-            params![agent, day, ms],
+            params![client, day, ms],
         )?;
         Ok(())
     }
@@ -811,7 +814,7 @@ impl Db {
     pub fn event(
         &self,
         now: i64,
-        agent: &str,
+        client: &str,
         op: &str,
         sandbox: Option<&str>,
         status: u16,
@@ -824,7 +827,7 @@ impl Db {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 now,
-                agent,
+                client,
                 op,
                 sandbox,
                 status,
@@ -836,21 +839,21 @@ impl Db {
         Ok(())
     }
 
-    pub fn insert_notice(&self, agent: &str, now: i64, body: &Value) -> rusqlite::Result<i64> {
+    pub fn insert_notice(&self, client: &str, now: i64, body: &Value) -> rusqlite::Result<i64> {
         self.conn.execute(
             "INSERT INTO notices (agent, created, body) VALUES (?1, ?2, ?3)",
-            params![agent, now, body.to_string()],
+            params![client, now, body.to_string()],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
 
     /// Unacked notices, oldest first, with their stable IDs merged in.
-    pub fn unacked(&self, agent: &str) -> rusqlite::Result<Vec<Value>> {
+    pub fn unacked(&self, client: &str) -> rusqlite::Result<Vec<Value>> {
         let mut st = self.conn.prepare(
             "SELECT id, body FROM notices WHERE agent = ?1 AND acked IS NULL ORDER BY id",
         )?;
         let out = st
-            .query_map(params![agent], |r| {
+            .query_map(params![client], |r| {
                 let (id, body): (i64, String) = (r.get(0)?, r.get(1)?);
                 let mut v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
                 if let Some(o) = v.as_object_mut() {
@@ -864,10 +867,10 @@ impl Db {
 
     /// An audit row (ADR-0009). Its details are broker-built: never output,
     /// file contents or env values.
-    pub fn audit(&self, at_ms: i64, agent: &str, sandbox: Option<&str>, kind: &str, cmd: Option<&str>, details: &Value) -> rusqlite::Result<()> {
+    pub fn audit(&self, at_ms: i64, client: &str, sandbox: Option<&str>, kind: &str, cmd: Option<&str>, details: &Value) -> rusqlite::Result<()> {
         self.conn.execute(
             "INSERT INTO audit (at, agent, sandbox, kind, cmd, details) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![at_ms, agent, sandbox, kind, cmd, details.to_string()],
+            params![at_ms, client, sandbox, kind, cmd, details.to_string()],
         )?;
         Ok(())
     }
@@ -915,8 +918,8 @@ impl Db {
         out
     }
 
-    /// A command and the agent whose sandbox it ran on.
-    pub fn command_and_agent(&self, id: &str) -> rusqlite::Result<Option<(CmdRow, String)>> {
+    /// A command and the client whose sandbox it ran on.
+    pub fn command_and_client(&self, id: &str) -> rusqlite::Result<Option<(CmdRow, String)>> {
         let owner: Option<(i64, String)> = self
             .conn
             .query_row(
@@ -925,14 +928,14 @@ impl Db {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        let Some((sandbox, agent)) = owner else { return Ok(None) };
-        Ok(self.command_on(id, sandbox)?.map(|c| (c, agent)))
+        let Some((sandbox, client)) = owner else { return Ok(None) };
+        Ok(self.command_on(id, sandbox)?.map(|c| (c, client)))
     }
 
-    pub fn ack(&self, agent: &str, id: i64, now: i64) -> rusqlite::Result<bool> {
+    pub fn ack(&self, client: &str, id: i64, now: i64) -> rusqlite::Result<bool> {
         let n = self.conn.execute(
             "UPDATE notices SET acked = COALESCE(acked, ?1) WHERE id = ?2 AND agent = ?3",
-            params![now, id, agent],
+            params![now, id, client],
         )?;
         Ok(n == 1)
     }
@@ -1148,9 +1151,9 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
         let db = Db::open(&path).unwrap();
         let tag = db.tag();
         let now = crate::now();
-        let seven = |agent: &str, persistent: bool| {
+        let seven = |client: &str, persistent: bool| {
             let (_, name) = db
-                .insert_starting(agent, None, "s-1", "deny-all", persistent, 1, now, &format!("v-{tag}-{agent}"), "r", 60000, "{}", 1024, 2048, 604800000, &[], false, false)
+                .insert_starting(client, None, "s-1", "deny-all", persistent, 1, now, &format!("v-{tag}-{client}"), "r", 60000, "{}", 1024, 2048, 604800000, &[], false, false)
                 .unwrap();
             db.conn
                 .execute(

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "hostside: a command-line client for the broker's /v1 API on an agent's Unix socket, with a shell into a sandbox (docs/cli.md)"
+description = "hostside: a command-line client for the broker's /v1 API on your own Unix socket, with a shell into a sandbox (docs/cli.md)"
 publish.workspace = true
 
 [[bin]]

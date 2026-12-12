@@ -116,13 +116,13 @@ on the gateway's menu, or over its ceiling, a runner socket the broker does
 not name, a bundle, a memory, a disk, a vCPU count or a session length the
 runner refuses, all pass them and fail at the first create.
 <code>hostside-check</code> runs the three checks, then reads the files together and
-names each mistake by its file and key (<code>error: /etc/hostside/config.toml: agents.assistant.grants."git.puush": not on the gateway's menu (has: …)</code>),
+names each mistake by its file and key (<code>error: /etc/hostside/config.toml: clients.assistant.grants."git.puush": not on the gateway's menu (has: …)</code>),
 and must end <code>hostside-check: no errors</code> before anything starts. It takes
 the installed paths by default; <code>--broker</code>, <code>--runner</code> and <code>--gateway</code> name
 others, and a runner or gateway file that is not there is no error (a note
 says which checks were skipped).</p>
 <h2 id="1-run-commands">1. Run commands</h2>
-<p>One client, <code>assistant</code>: in the config, one agent. It gets sandboxes with
+<p>One client, <code>assistant</code>: in the config, one client. It gets sandboxes with
 no network and no capability. Two programs: the broker, which the client
 talks to, and the runner, which boots the microVMs.</p>
 <p><code>examples/01-run-commands/config.toml</code>:</p>
@@ -133,7 +133,7 @@ talks to, and the runner, which boots the microVMs.</p>
 
 <span class="hl-section">[budgets.default]</span>
 
-<span class="hl-section">[agents.assistant]</span>
+<span class="hl-section">[clients.assistant]</span>
 <span class="hl-key">budget</span> <span class="hl-punct">=</span> <span class="hl-string">"default"</span>
 <span class="hl-key">listen</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">path</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/hostside/assistant/api.sock"</span><span class="hl-punct">,</span> <span class="hl-key">uid</span> <span class="hl-punct">=</span> <span class="hl-string">"assistant"</span> <span class="hl-punct">}</span>
 <span class="hl-key">timeout_default_ms</span> <span class="hl-punct">=</span> <span class="hl-number">300000</span>   <span class="hl-comment"># 5 min: a create without --timeout; at most timeout_max_ms</span>
@@ -141,15 +141,15 @@ talks to, and the runner, which boots the microVMs.</p>
 <ul>
 <li><code>db_path</code>: the broker's database, in the directory systemd gives the service (<code>StateDirectory=hostside</code>, so <code>/var/lib/hostside</code>).</li>
 <li><code>[runners.main] socket</code>: where the runner listens. The same path as the runner's <code>listen.path</code>.</li>
-<li><code>[budgets.default]</code>: a budget. Empty, it sets no cap; every agent must name one.</li>
-<li><code>[agents.assistant]</code>: one client. <code>listen</code> is its own socket, and <code>uid</code> the only user that may connect to it: the socket is the client's identity, and there is no token.</li>
+<li><code>[budgets.default]</code>: a budget. Empty, it sets no cap; every client must name one.</li>
+<li><code>[clients.assistant]</code>: one client. <code>listen</code> is its own socket, and <code>uid</code> the only user that may connect to it: the socket is the client's identity, and there is no token.</li>
 </ul>
 <p>The keys the file leaves out have defaults: a session may run 30 minutes in
 all, extends included, and one extend adds at most 10 (<code>timeout_max_ms</code>,
 <code>extend_max_ms</code>). A create without <code>--timeout</code> lives 5 minutes, unless
 <code>timeout_default_ms</code> says otherwise.</p>
-<p><code>hostsided --check-config /etc/hostside/config.toml</code> prints the most this agent may ask:
-<code>agents: assistant 24 (1024 MiB mem, 4096 MiB disk, 8 workspaces, runner main); 24 long calls in all</code>.
+<p><code>hostsided --check-config /etc/hostside/config.toml</code> prints the most this client may ask:
+<code>clients: assistant 24 (1024 MiB mem, 4096 MiB disk, 8 workspaces, runner main); 24 long calls in all</code>.
 A sandbox is 512 MiB of memory and a 2048 MiB disk unless the create asks
 otherwise, and its network is <code>deny-all</code>: no hostname at all.</p>
 <p><code>examples/01-run-commands/runner.toml</code>:</p>
@@ -178,7 +178,7 @@ raises it.</p>
 <p><code>examples/01-run-commands/hostside-clients.conf</code>:</p>
 <pre tabindex="0"><code class="language-text">d /run/hostside/assistant  2750 hostside assistant -
 </code></pre>
-<p>The client's socket directory, one line per agent, which goes in
+<p>The client's socket directory, one line per client, which goes in
 <code>/etc/tmpfiles.d/hostside-clients.conf</code>: the install wrote that file
 as a commented template and never replaces it, and <code>assistant</code> is a user
 you make. (<code>/run/hostside</code> itself is the program's line, in the
@@ -210,7 +210,7 @@ closes it again.</p>
 </code></pre>
 <ul>
 <li><code>profiles.&lt;name&gt;</code>: a named list of hosts. The proxy on the host lets the guest reach these and refuses every other.</li>
-<li><code>widen = "own-profiles"</code>: a running sandbox may move between <code>deny-all</code> and the agent's own profiles. The default, <code>tighten-only</code>, lets it only narrow.</li>
+<li><code>widen = "own-profiles"</code>: a running sandbox may move between <code>deny-all</code> and the client's own profiles. The default, <code>tighten-only</code>, lets it only narrow.</li>
 </ul>
 <p>The file also carries commented profiles other installs asked for
 (Playwright's browser CDN, Prisma's engines, a rustup toolchain), each with
@@ -276,7 +276,7 @@ starts it with (deploy/hostside-gateway.service).</p>
 </ul>
 <p><code>/run/hostside-gateway</code>, the gateway's socket directory, is the program's own
 tmpfiles line, in the <code>/etc/tmpfiles.d/hostside-gateway.conf</code> the install put in
-place; the example adds none for it. (A host agent that called the gateway
+place; the example adds none for it. (A host caller that called the gateway
 itself would have its directory's line in
 <code>/etc/tmpfiles.d/hostside-gateway-callers.conf</code>: <a href="config-cookbook.html">config-cookbook.md</a>,
 setup 5.)</p>
@@ -289,28 +289,28 @@ beside the runner's own (<code>hostside-gateway-front</code> in the runner's dir
 deploy puts at <code>/opt/hostside-runner</code>), the fronts' uid base 920000, and the two
 sockets, the gateway's <code>[listen]</code> paths.</p>
 <p><code>examples/03-open-a-pull-request/config.toml</code> adds:</p>
-<pre tabindex="0"><code class="language-toml"><span class="hl-section">[agents.assistant.scopes.pr]</span>
+<pre tabindex="0"><code class="language-toml"><span class="hl-section">[clients.assistant.scopes.pr]</span>
 <span class="hl-key">repos</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"example-org/example-repo"</span><span class="hl-punct">]</span>
 <span class="hl-key">branch_prefix</span> <span class="hl-punct">=</span> <span class="hl-string">"bot/"</span>
 
-<span class="hl-section">[agents.assistant.grants."git.fetch"]</span>
+<span class="hl-section">[clients.assistant.grants."git.fetch"]</span>
 <span class="hl-key">scope</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">repos</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"example-org/example-repo"</span><span class="hl-punct">]</span> <span class="hl-punct">}</span>
 
-<span class="hl-section">[agents.assistant.grants."git.push"]</span>
+<span class="hl-section">[clients.assistant.grants."git.push"]</span>
 <span class="hl-key">scope</span> <span class="hl-punct">=</span> <span class="hl-string">"pr"</span>
 
-<span class="hl-section">[agents.assistant.grants."github.pr"]</span>
+<span class="hl-section">[clients.assistant.grants."github.pr"]</span>
 <span class="hl-key">scope</span> <span class="hl-punct">=</span> <span class="hl-string">"pr"</span>
 </code></pre>
-<p>A grant gives this agent's sandboxes one capability of the menu, narrowed
+<p>A grant gives this client's sandboxes one capability of the menu, narrowed
 by <code>scope</code>: here one repository, and branches under <code>bot/</code>. The names must
 be the menu's. Two grants share one scope, so it is named once in
-<code>[agents.assistant.scopes.pr]</code> and they take it as <code>scope = "pr"</code>. Neither
+<code>[clients.assistant.scopes.pr]</code> and they take it as <code>scope = "pr"</code>. Neither
 program can see a name that is not on the menu, each reading its own file
 alone: <code>hostside-check</code> reads the two together and says so (the runner's
-file too, which must have capabilities on for an agent with grants).</p>
+file too, which must have capabilities on for a client with grants).</p>
 <p>A create names the grants it wants. With none named it gets none here:
-this agent has no <code>default_grant_set</code>.</p>
+this client has no <code>default_grant_set</code>.</p>
 <pre tabindex="0"><code class="language-sh"><span class="hl-var">box</span><span class="hl-punct">=</span><span class="hl-punct">$(</span>sudo -u assistant hostside new --task pr --grant git.fetch --grant git.push --grant github.pr<span class="hl-punct">)</span>
 sudo -u assistant hostside run <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span> -- git clone cap::github/example-org/example-repo
 </code></pre>
@@ -351,10 +351,10 @@ it sends leaves for the provider whatever the network profile.</p>
 <p><code>examples/04-model-cli/runner.toml</code> adds:</p>
 <pre tabindex="0"><code class="language-toml"><span class="hl-key">bundles</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">claude-bundle</span> <span class="hl-punct">=</span> <span class="hl-string">"/var/lib/hostside-runner/images/claude-bundle.ext4"</span> <span class="hl-punct">}</span>
 </code></pre>
-<p><code>bundle = "claude-bundle"</code> in <code>[agents.assistant]</code> names it, and the grant
+<p><code>bundle = "claude-bundle"</code> in <code>[clients.assistant]</code> names it, and the grant
 turns the route on:</p>
 <p><code>examples/04-model-cli/config.toml</code> adds:</p>
-<pre tabindex="0"><code class="language-toml"><span class="hl-section">[agents.assistant.grants."model.messages"]</span>
+<pre tabindex="0"><code class="language-toml"><span class="hl-section">[clients.assistant.grants."model.messages"]</span>
 </code></pre>
 <p>The grant has no scope: the route names no repository. What the client sets
 for each command — the relay, the base URL, a dummy key — is in

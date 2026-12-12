@@ -72,7 +72,7 @@ pub struct Config {
     /// Callers on the host: a socket each, the peer's uid checked. `[agents.<name>]`
     /// until 2026-12-06, a name still read ([`Config::load`]).
     #[serde(default)]
-    pub host_callers: BTreeMap<String, AgentCfg>,
+    pub host_callers: BTreeMap<String, CallerCfg>,
     /// What a valid config still wants an operator to see: one line per old key it
     /// used, as `--check-config` prints it and the start logs it.
     #[serde(skip)]
@@ -513,8 +513,8 @@ pub struct Effective {
 /// until 2026-12-06).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct AgentCfg {
-    pub listen: AgentListen,
+pub struct CallerCfg {
+    pub listen: CallerListen,
     #[serde(default)]
     pub grants: BTreeMap<String, Value>,
 }
@@ -522,7 +522,7 @@ pub struct AgentCfg {
 /// A host caller's listener: a socket, and the uid its peers must have.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct AgentListen {
+pub struct CallerListen {
     pub path: PathBuf,
     pub uid: UidSpec,
 }
@@ -1224,7 +1224,7 @@ impl Config {
                                 // One counted call is up to eight requests to GitHub (the question
                                 // and the call, each at most four: twice more while its token is new
                                 // and once more with a fresh one after a 401 to an older one,
-                                // `plan::send`), against a quota every agent of the
+                                // `plan::send`), against a quota every client of the
                                 // installation shares. Without a minute's limit a day's count could
                                 // be spent on it in one burst. It is judged on the ceiling in force
                                 // (`c`): given, or the kind's default, it has one, but for a
@@ -1895,7 +1895,7 @@ ceiling = { per_day = 10, concurrent = 1, body_max_bytes = 65536, response_max_b
         assert!(app_problems("github_owner_placeholder = \"owner\"\n", "").contains("say which repository"));
         assert!(app_problems("github_repo_placeholder = \"repo\"", "github_repo_placeholder = \"project\"").contains("not a placeholder"));
         assert!(app_problems("path_template = \"/repos/{owner}/{repo}/pulls\"", "path_template = \"/repos/{owner}/{repo}/../x\"").contains("path_template"));
-        for h in ["authorization", "cookie", "x-forwarded-for", "Content-Type", "capability-agent", "host", "x-http-method-override", "x-http-method", "x-method-override", "x-capability-agent", "capability.agent"] {
+        for h in ["authorization", "cookie", "x-forwarded-for", "Content-Type", "capability-client", "host", "x-http-method-override", "x-http-method", "x-method-override", "x-capability-client", "capability.client"] {
             assert!(app_problems("allow_headers = [\"content-type\", \"accept\"]", &format!("allow_headers = [{h:?}]")).contains("allow_headers"), "{h}");
         }
     }

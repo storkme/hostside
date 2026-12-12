@@ -4,12 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Command-line client · hostside</title>
-<meta name="description" content="hostside is a client for the broker&#x27;s /v1 API (SPEC.md) on your agent&#x27;s own Unix socket: sandboxes, commands in them, files in and out, a forward to a">
+<meta name="description" content="hostside is a client for the broker&#x27;s /v1 API (SPEC.md) on your client&#x27;s own Unix socket: sandboxes, commands in them, files in and out, a forward to a">
 <link rel="canonical" href="https://hostside.dev/docs/cli.html">
 <meta property="og:type" content="article">
 <meta property="og:site_name" content="hostside">
 <meta property="og:title" content="Command-line client · hostside">
-<meta property="og:description" content="hostside is a client for the broker&#x27;s /v1 API (SPEC.md) on your agent&#x27;s own Unix socket: sandboxes, commands in them, files in and out, a forward to a">
+<meta property="og:description" content="hostside is a client for the broker&#x27;s /v1 API (SPEC.md) on your client&#x27;s own Unix socket: sandboxes, commands in them, files in and out, a forward to a">
 <meta property="og:url" content="https://hostside.dev/docs/cli.html">
 <meta property="og:image" content="https://hostside.dev/og.png">
 <meta property="og:image:type" content="image/png">
@@ -91,7 +91,7 @@
 <aside class="alpha-note" role="note"><strong>Alpha docs.</strong> This is alpha software. These pages have not been thoroughly reviewed yet, and they will change. Read the <a href="./security.html#known-gaps">known gaps</a> before you rely on it, or <a href="https://github.com/storkme/hostside/issues/new/choose">send feedback</a>.</aside>
 <h1 id="hostside-the-command-line-client">hostside, the command-line client</h1>
 <p><code>hostside</code> is a client for the broker's <code>/v1</code> API (<a href="spec.html">SPEC.md</a>) on
-your agent's own Unix socket: sandboxes, commands in them, files in and out,
+your client's own Unix socket: sandboxes, commands in them, files in and out,
 a forward to a service inside one, and an interactive shell. It uses the API
 as it is, so it can do nothing a client of the socket could not do with
 <code>curl</code>. <code>hostside schema</code> describes the whole command line to a program as
@@ -103,10 +103,10 @@ mode 0755, root-owned. It is also built with the workspace:</p>
 <pre tabindex="0"><code class="language-sh">cargo build --release --locked
 install -m <span class="hl-number">0755</span> target/release/hostside ~/.local/bin/    <span class="hl-comment"># or anywhere on your PATH</span>
 </code></pre>
-<p>Every client user on the host runs <code>hostside</code> to connect to the agent's socket.</p>
+<p>Every client user on the host runs <code>hostside</code> to connect to the client's socket.</p>
 <h2 id="the-socket">The socket</h2>
-<p>The socket is the identity: whoever may connect to an agent's socket is that
-agent, and there is no token (<a href="index.html">README.md</a>, <em>Identity is the
+<p>The socket is the identity: whoever may connect to a client's socket is that
+client, and there is no token (<a href="index.html">README.md</a>, <em>Identity is the
 listener</em>). <code>hostside</code> takes the first of:</p>
 <ol>
 <li><code>--sock PATH</code>;</li>
@@ -125,7 +125,7 @@ the broker's JSON as it came instead (for <code>run</code>, <code>logs</code> an
 ND-JSON lines), and on a refusal also prints the broker's error body on stdout.</p>
 <p>A refusal is one line on stderr, the broker's code and message, with its
 extra fields and the HTTP status:</p>
-<pre tabindex="0"><code>hostside: broker_quota: the agent's running cap is reached (cap: running, scope: agent) [HTTP 403]
+<pre tabindex="0"><code>hostside: broker_quota: the client's running cap is reached (cap: running, scope: client) [HTTP 403]
 hostside: broker_grant_refused: the grant "git.push" was refused: unknown_capability (not on this host's menu) (grant: git.push, word: unknown_capability) [HTTP 409]
 </code></pre>
 <p>The second is a create whose grant the host's gateway refused: <code>grant</code> is
@@ -173,7 +173,7 @@ elsewhere, or with <code>NO_COLOR</code> set (<code>CLICOLOR_FORCE</code> styles
 hostside's own error lines (<code>hostside: code: message ...</code>) are always plain
 and one line, for scripts.</p>
 <h2 id="commands">Commands</h2>
-<p><strong><code>status</code></strong>: your agent's profiles, grants and grant sets, caps and usage.</p>
+<p><strong><code>status</code></strong>: your client's profiles, grants and grant sets, caps and usage.</p>
 <pre tabindex="0"><code class="language-sh">hostside status
 </code></pre>
 <p><strong><code>ls</code></strong>, <strong><code>show BOX</code></strong>: your sandboxes, or one in full. <code>ls -q</code> prints the
@@ -193,7 +193,7 @@ persistent sandbox: its workspace is kept when it stops), <code>--keep-for DURAT
 (repeated), <code>--git URL [--rev REV] [--depth N]</code> (a public clone into
 <code>/work/sandbox</code>), <code>--from BOX</code> (a copy of a stopped kept sandbox). hostside
 sends only what you give: what you leave out (sizes, the session's time, the
-profile, the grants) comes from the broker's config for your agent, and what
+profile, the grants) comes from the broker's config for your client, and what
 you give the broker may clamp (SPEC.md, <em>Limits</em>).</p>
 <pre tabindex="0"><code class="language-sh"><span class="hl-var">box</span><span class="hl-punct">=</span><span class="hl-punct">$(</span>hostside new --task review --keep --mem 2G --timeout 30m --grant-set work<span class="hl-punct">)</span>
 </code></pre>
@@ -281,8 +281,8 @@ unpacks and merges into what is there. <code>PATH</code> ending in <code>/</code
 to copy into, under the local name; otherwise <code>PATH</code> is the copy's own name.
 A relative <code>PATH</code> is under <code>/work/sandbox</code>. Modes are kept (at most <code>0777</code>);
 the owner is the sandbox user. Refused while the sandbox's profile is
-allow-all, and up to the agent's upload cap (<code>hostside status</code>). An upload
-marks the sandbox tainted where the agent's <code>uploads_taint</code> is on (SPEC.md,
+allow-all, and up to the client's upload cap (<code>hostside status</code>). An upload
+marks the sandbox tainted where the client's <code>uploads_taint</code> is on (SPEC.md,
 <em>State</em>).</li>
 <li>Out: one regular file (the API reads files, not directories, and never
 follows a symlink). <code>LOCAL</code> may be a directory to copy into. The file is
@@ -294,9 +294,9 @@ short file behind.</li>
 hostside cp sw-dev-1:coverage/report.txt .
 hostside cp sw-dev-1:out.json - <span class="hl-punct">|</span> jq .
 </code></pre>
-<p><strong><code>profile BOX PROFILE</code></strong>, <strong><code>grants BOX ...</code></strong>, <strong><code>extend BOX [DURATION]</code></strong>: a network profile (your agent's rule decides which moves it
+<p><strong><code>profile BOX PROFILE</code></strong>, <strong><code>grants BOX ...</code></strong>, <strong><code>extend BOX [DURATION]</code></strong>: a network profile (your client's rule decides which moves it
 allows), the capability grants (<code>--grant NAME</code>, repeated, or <code>--grant-set NAME</code>, or <code>--no-grants</code>), and the session's expiry (by <code>DURATION</code>, or with
-none given by your agent's extend cap as <code>hostside status</code> shows it; clamped
+none given by your client's extend cap as <code>hostside status</code> shows it; clamped
 to the extend cap and to what is left of the session's lifetime).</p>
 <pre tabindex="0"><code class="language-sh">hostside profile sw-dev-1 deny-all
 hostside extend sw-dev-1 15m
@@ -314,7 +314,7 @@ template, or lift it. While it is protected you cannot resume or delete it
 any expiry it had, and unprotecting does not bring it back), and the broker
 reclaims it last when disk is short. <code>hostside new --from BOX</code> still copies
 it, and the copy is not protected. Protected sandboxes count against your
-agent's <code>protected_max</code> (<code>hostside status</code> shows it) and not against its
+client's <code>protected_max</code> (<code>hostside status</code> shows it) and not against its
 kept-sandbox limit; unprotecting one needs a place among the kept (with none allowed, or none free, the operator's <code>hostsided control unprotect</code> lifts it). They print
 the one line <code>changed</code> prints, with <code>protected</code> at its end while it is.</p>
 <pre tabindex="0"><code class="language-sh">hostside stop sw-dev-1 <span class="hl-punct">&amp;&amp;</span> hostside protect sw-dev-1
@@ -332,7 +332,7 @@ addresses alone (<code>127.0.0.1:PORT</code>, <code>[::1]:PORT</code>, <code>loc
 one, and <code>--listen-unix</code> makes its socket 0600 from its first moment and
 removes it at the end. For a port <code>TARGET</code> the default listener is <code>127.0.0.1</code>
 and the same port; a socket <code>TARGET</code> needs <code>--listen-unix</code> or <code>--listen-tcp</code>.
-Each open connection holds one of the agent's long-call slots. It exits 1
+Each open connection holds one of the client's long-call slots. It exits 1
 only when the listener cannot be set up; a stream the broker refuses or that
 fails is logged on stderr (<code>hostside forward: stream 1: refused: ...</code>) and
 the listener goes on. Ctrl-C (or SIGTERM, or SIGHUP) stops it, exit 0.</p>
@@ -342,12 +342,12 @@ curl http://127.0.0.1:8080/
 </code></pre>
 <h2 id="a-build-in-a-sandbox">A build in a sandbox</h2>
 <p>Ask for the size up front: a running sandbox cannot be resized (<code>resume --disk</code>
-grows a kept one once stopped), and what you ask is bounded by your agent's
+grows a kept one once stopped), and what you ask is bounded by your client's
 caps, which <code>hostside status</code> shows (<code>vcpus a sandbox</code>, <code>memory a sandbox</code>,
 <code>disk a sandbox</code>, <code>session at most</code>): vCPUs and the timeout are clamped to them,
 memory or disk over them refused (<code>broker_quota</code>, exit 1). Fetch on a dependency
 profile, then move back to <code>deny-all</code> to build and test with the network closed
-(your agent's rule decides which moves it allows; <code>tighten-only</code>, the default,
+(your client's rule decides which moves it allows; <code>tighten-only</code>, the default,
 only narrows, so create on the profile you need first):</p>
 <pre tabindex="0"><code class="language-sh"><span class="hl-var">box</span><span class="hl-punct">=</span><span class="hl-punct">$(</span>hostside new --task build --mem 4G --disk 8G --vcpus <span class="hl-number">2</span> --timeout 1h --profile deps-rust<span class="hl-punct">)</span>
 hostside run <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span> -- cargo fetch
@@ -434,7 +434,7 @@ group, then SIGKILL after 3 s). It leaves no files.</li>
 is needed in the sandbox). Without it, hostside says so and exits 127.</li>
 <li><strong>The helper is a detached command</strong>: it is in <code>hostside cmds</code>, it counts
 against the eight a guest runs at once, it needs a writable <code>/work</code> for
-its socket, and its end sends your agent a <code>done</code> notice
+its socket, and its end sends your client a <code>done</code> notice
 (<code>cmd_finished</code>), as any detached command's does. Its arguments (its
 socket path, terminal size and shell command) are in the broker's audit as
 any command's are. The open stream holds one long-call slot.</li>

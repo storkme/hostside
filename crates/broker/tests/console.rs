@@ -1,4 +1,4 @@
-//! A sandbox's console (HS-57, SPEC.md *The console*): served to its own agent while it runs,
+//! A sandbox's console (HS-57, SPEC.md *The console*): served to its own client while it runs,
 //! while it is stopped, and for `[logs] retention_secs` after it is deleted; `logs_until` on
 //! the notices of a sandbox that has ended for good; the runner told to keep the console at
 //! every delete a client could ask after.
@@ -97,7 +97,7 @@ async fn the_console_of_a_running_and_of_a_stopped_sandbox() {
         assert_eq!((r.status, r.code().as_str()), (400, "broker_bad_request"), "{q}");
     }
     let m = h.metrics().await;
-    assert!(m.contains("hostside_requests_total{agent=\"assistant\",op=\"console\",status=\"200\"}"), "{m}");
+    assert!(m.contains("hostside_requests_total{client=\"assistant\",op=\"console\",status=\"200\"}"), "{m}");
 }
 
 /// A deleted sandbox is gone everywhere but here, until its `logs_until`; then it is none.
@@ -124,7 +124,7 @@ async fn a_deleted_sandbox_s_console_is_served_until_its_logs_until() {
     assert_eq!(r.code(), "broker_not_found");
     let r = h.call("assistant", "GET", &console_path(&name), None).await;
     assert_eq!(read_lines(&r), ("[ 1.0] Kernel panic - not syncing\n".to_string(), json!({"cut": false})));
-    // Another agent's looks like none, deleted or not.
+    // Another client's looks like none, deleted or not.
     let r = h.call("chatbot-a", "GET", &console_path(&name), None).await;
     assert_eq!((r.status, r.code().as_str()), (404, "broker_not_found"));
     let theirs = h.create("chatbot-a", json!({})).await;
@@ -309,7 +309,7 @@ async fn a_console_that_breaks_off_has_no_cut_line() {
     let r = h.try_send("assistant", &Req::new("GET", &console_path(&name))).await;
     assert!(r.is_err(), "a broken stream has no end: {:?}", r.map(|r| String::from_utf8_lossy(&r.body).to_string()));
     let m = h.metrics().await;
-    assert!(m.contains("hostside_requests_total{agent=\"assistant\",op=\"console\",status=\"200\"}"), "{m}");
+    assert!(m.contains("hostside_requests_total{client=\"assistant\",op=\"console\",status=\"200\"}"), "{m}");
 }
 
 /// `[logs] retention_secs`: how long after its end a console is served; 0 serves none after

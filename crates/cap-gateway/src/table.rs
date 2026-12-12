@@ -60,14 +60,16 @@ fn valid_field(s: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Principal {
-    pub agent: String,
+    // compat(HS-86): `agent` is the old key, from a peer daemon not yet redeployed.
+    #[serde(alias = "agent")]
+    pub client: String,
     pub sandbox: String,
     pub session: String,
 }
 
 impl Principal {
     fn is_valid(&self) -> bool {
-        valid_field(&self.agent) && valid_field(&self.sandbox) && valid_field(&self.session)
+        valid_field(&self.client) && valid_field(&self.sandbox) && valid_field(&self.session)
     }
 }
 
@@ -301,7 +303,7 @@ impl SlotTable {
     }
 
     /// A slot's counters so far, as [`SlotTable::clear`] would answer them, the slot left as it
-    /// is: what the runner serves of a running session to its sandbox's own agent (HS-59). A
+    /// is: what the runner serves of a running session to its sandbox's own client (HS-59). A
     /// slot that is not held has none.
     pub fn counts(&self, conn: u64, slot: u16) -> Result<Value, String> {
         let inner = self.inner.lock().unwrap();
@@ -414,11 +416,21 @@ mod tests {
     }
 
     fn slot(slot: u16, uid: u32, session: &str, grants: Value) -> Value {
-        json!({"slot": slot, "uid": uid, "generation": 1, "principal": {"agent": "agent-a", "sandbox": format!("sw-agent-a-{slot}"), "session": session}, "grants": grants})
+        json!({"slot": slot, "uid": uid, "generation": 1, "principal": {"client": "agent-a", "sandbox": format!("sw-agent-a-{slot}"), "session": session}, "grants": grants})
     }
 
     fn raw(v: Value) -> RawSlot {
         serde_json::from_value(v).unwrap()
+    }
+
+    /// compat(HS-86): a runner not yet redeployed registers the principal with the old `agent` key.
+    #[test]
+    fn a_principal_under_the_old_agent_key_is_read_and_both_keys_are_refused() {
+        let old = json!({"slot": 1, "uid": 920001, "principal": {"agent": "agent-a", "sandbox": "sw-agent-a-1", "session": "s-1"}});
+        let new = json!({"slot": 1, "uid": 920001, "principal": {"client": "agent-a", "sandbox": "sw-agent-a-1", "session": "s-1"}});
+        assert_eq!(raw(old).principal, raw(new).principal);
+        let both = json!({"slot": 1, "uid": 920001, "principal": {"agent": "a", "client": "a", "sandbox": "s", "session": "1"}});
+        assert!(serde_json::from_value::<RawSlot>(both).is_err());
     }
 
     fn granted(t: &SlotTable, uid: u32, cap: &str) -> Option<Arc<Held>> {
@@ -464,9 +476,9 @@ mod tests {
             assert!(err.starts_with("grant "), "{bad}: {err}");
         }
         assert!(t.set(1, raw(slot(0, 0, "s-1", json!({}))), &m).is_err(), "uid 0");
-        let mut no_agent = raw(slot(0, 920000, "s-1", json!({})));
-        no_agent.principal.agent = "two words".into();
-        assert!(t.set(1, no_agent, &m).is_err());
+        let mut no_client = raw(slot(0, 920000, "s-1", json!({})));
+        no_client.principal.client = "two words".into();
+        assert!(t.set(1, no_client, &m).is_err());
         let after = granted(&t, 920000, "a.read").unwrap();
         assert!(Arc::ptr_eq(&before, &after) && !*before.cancel.subscribe().borrow());
     }

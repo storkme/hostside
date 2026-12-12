@@ -10,7 +10,7 @@
 //!   → `{"ok":true}` or `{"ok":false,"error":"…"}`
 //! - `{"op":"clear","slot":…}` → `{"ok":true,"caps":{…}}`
 //! - `{"op":"counts","slot":…}` → `{"ok":true,"caps":{…}}`: the counters so far, as `clear`
-//!   would answer them, the slot left held (HS-59: a running session's, for its own agent)
+//!   would answer them, the slot left held (HS-59: a running session's, for its own client)
 //!
 //! The connection's end is the runner's end, as far as this side can know:
 //! every slot it wrote is removed and every call under them ends.

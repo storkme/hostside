@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Recipe 3: an agent offers its own tools to its sandboxes, and a guest uses them without reaching anything else.
+"""Recipe 3: a client offers its own tools to its sandboxes, and a guest uses them without reaching anything else.
 
-The agent (this process) listens on `tool.sock`. The capability `tools.mcp` is a `backend` on that socket: a guest's
+The client (this process) listens on `tool.sock`. The capability `tools.mcp` is a `backend` on that socket: a guest's
 call reaches it through the gateway, which stamps who is calling (Capability-* headers) and is the one peer the
 server admits. The guest holds the grant set `tools`, which is that capability and nothing else.
     python3 scripts/recipes/03_own_tools_in_a_guest.py --dir "$HOSTSIDE_HOLD_DIR"
@@ -29,13 +29,13 @@ try:
         mcp = lambda doc: sb.call("POST", "tools.mcp/mcp", doc, ["Accept: application/json, text/event-stream"])
 
         status, _, body = mcp(rpc("initialize", 1, {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "guest", "version": "0"}}))
-        expect(status == 200, "the guest initializes the agent's server through the gateway", f"{status} {body[:100]}")
+        expect(status == 200, "the guest initializes the client's server through the gateway", f"{status} {body[:100]}")
         status, _, body = mcp(rpc("tools/list", 2))
         names = [t["name"] for t in sse_json(body)["result"]["tools"]]
-        expect(names == ["greet", "whoami"], "the guest lists the agent's tools", str(names))
+        expect(names == ["greet", "whoami"], "the guest lists the client's tools", str(names))
         status, _, body = mcp(rpc("tools/call", 3, {"name": "whoami", "arguments": {}}))
         stamped = json.loads(sse_json(body)["result"]["content"][0]["text"])
-        expect(stamped.get("capability-sandbox") == sb.name and stamped.get("capability-agent") == "dev", "the server is told who is calling", str(stamped))
+        expect(stamped.get("capability-sandbox") == sb.name and stamped.get("capability-client") == "dev", "the server is told who is calling", str(stamped))
         say(f"  stamped by the gateway: {stamped}")
 
         say("\nwhat is refused, and by whom:")

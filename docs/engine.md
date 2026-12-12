@@ -31,7 +31,7 @@ parses a disk or a frame: the check of the workspace is the guest's
 `e2fsck`, and the runner relays bytes), **G-9** (nothing of a sandbox's
 content is logged: not on the console, which is the host's). Two more,
 raised by the bot's side: **the guest knows no
-name of the broker's** (no sandbox name, no task, no agent: the kernel's
+name of the broker's** (no sandbox name, no task, no client: the kernel's
 command line carries `sb.*` keys and device names alone, and no frame
 carries one), and **no address of the host's is in the guest**: not in its
 environment (the proxy variables name `127.0.0.1` alone), its command
@@ -585,7 +585,7 @@ and the same id on both sides; the goldens were re-recorded.*
 *HS-58, 2026-12-10. Before it, the daemon's stdout and stderr went to
 `/dev/null` and the host saw only `pong.daemon_alive`.*
 
-The daemon (`sb.daemon`, an agent's `daemon_entrypoint`) is launched once
+The daemon (`sb.daemon`, a client's `daemon_entrypoint`) is launched once
 at boot as uid 1000, in the sandbox user's home, with the image's default
 environment. It is no detached command: it has no id of the host's, it is
 not in the table, `cmds` does not list it, and nothing signals, waits for or
@@ -768,13 +768,13 @@ The bridge logs counts and the proxy's reply codes, never a name.
 - The console (`serial`) is the host's to keep: it holds the agent's
   lines and the kernel's, and nothing of a sandbox's content that the agent
   writes. Since HS-57 it is also served, on request, to the sandbox's own
-  agent (SPEC.md, *The console*), while the sandbox lives and for the
+  client (SPEC.md, *The console*), while the sandbox lives and for the
   broker's `[logs] retention_secs` (a day) after it ends, so a crash's cause
   can be read. It runs across a persistent sandbox's boots, each begun by
   the runner's line `hostside-runner: boot at <time>`, so a crash's last
   words are still there after a resume. A guest's root can write
   anything to it, so the host holds it as guest content all the same:
-  served to that agent alone, never logged, never shipped to the shared
+  served to that client alone, never logged, never shipped to the shared
   logs, never in a notice.
 
 ## What is logged, and what is never

@@ -50,13 +50,13 @@ pub struct Global {
     name = "hostside",
     version,
     disable_help_flag = true,
-    about = "A client for hostsided's /v1 API, on your agent's Unix socket",
+    about = "A client for hostsided's /v1 API, on your own Unix socket",
     after_help = "`hostside CMD --eli5` explains a command in plain words; `hostside schema` \
                  describes the whole command line for a program",
     long_about = "hostside talks to hostsided for you: it creates sandboxes, runs \
                   commands in them and shows their output as it comes, copies files in and \
                   out, forwards a local port or socket to a service inside one, and opens an \
-                  interactive shell. It uses the broker's /v1 API as it is, on your agent's own \
+                  interactive shell. It uses the broker's /v1 API as it is, on your client's own \
                   Unix socket, so it can do nothing you could not do with curl.\n\
                   \n\
                   The socket is the identity: whoever may connect to it is you, and there is \
@@ -69,8 +69,8 @@ pub struct Global {
                   GiB, durations as 4m30s, times as how long ago or how soon. --json prints \
                   the broker's JSON as it came instead (for run and logs, its ND-JSON lines), \
                   and on a refusal prints the broker's error body on stdout too. A refusal is \
-                  one line on stderr, as: hostside: broker_quota: the agent's running cap is \
-                  reached (cap: running, scope: agent) [HTTP 403].\n\
+                  one line on stderr, as: hostside: broker_quota: the client's running cap is \
+                  reached (cap: running, scope: client) [HTTP 403].\n\
                   \n\
                   Every command takes --sock, --json and --eli5 before or after its command \
                   word. `hostside CMD --eli5` explains one command; `hostside schema` \
@@ -120,7 +120,7 @@ pub struct Cli {
 }
 
 /// The three ways to choose a sandbox's grants. They conflict pairwise; left out, the
-/// broker's config for the agent decides (for `new`), or the grants stay as they are.
+/// broker's config for the client decides (for `new`), or the grants stay as they are.
 #[derive(Args, Debug, Default, PartialEq)]
 pub struct GrantArgs {
     #[arg(
@@ -138,7 +138,7 @@ pub struct GrantArgs {
         value_name = "NAME",
         conflicts_with_all = ["grant", "no_grants"],
         help = "a configured set of grants (hostside status lists them)",
-        long_help = "All the grants of one of your agent's configured sets, by name. One \
+        long_help = "All the grants of one of your client's configured sets, by name. One \
                      choice with --grant and --no-grants."
     )]
     grant_set: Option<String>,
@@ -147,7 +147,7 @@ pub struct GrantArgs {
         long = "no-grants",
         conflicts_with_all = ["grant", "grant_set"],
         help = "explicitly none (an empty list)",
-        long_help = "No grants at all: an empty list, rather than your agent's default. One \
+        long_help = "No grants at all: an empty list, rather than your client's default. One \
                      choice with --grant and --grant-set."
     )]
     no_grants: bool,
@@ -185,8 +185,8 @@ pub struct NewOpts {
         long,
         value_name = "NAME",
         help = "a network profile (hostside status lists yours)",
-        long_help = "The sandbox's network profile, one of your agent's. Left out: your \
-                     agent's default."
+        long_help = "The sandbox's network profile, one of your client's. Left out: your \
+                     client's default."
     )]
     profile: Option<String>,
 
@@ -204,7 +204,7 @@ pub struct NewOpts {
         value_parser = duration_ms,
         help = "how long a stopped kept workspace lasts (clamped to the cap)",
         long_help = "For a kept sandbox: how long its workspace lasts once it has stopped, \
-                     before the broker deletes it. Clamped to what your agent may have. A \
+                     before the broker deletes it. Clamped to what your client may have. A \
                      duration: 6h, 2d."
     )]
     keep_for_ms: Option<u64>,
@@ -215,7 +215,7 @@ pub struct NewOpts {
         value_parser = above_zero,
         help = "vCPUs (clamped to the cap)",
         long_help = "The sandbox's virtual CPUs: a whole number above zero, clamped to your \
-                     agent's cap for a sandbox."
+                     client's cap for a sandbox."
     )]
     vcpus: Option<u64>,
 
@@ -335,7 +335,7 @@ pub struct Exec {
         value_parser = duration_ms,
         help = "kill it at this (clamped to the cap)",
         long_help = "How long the command may run. At the end the sandbox kills it, and run \
-                     and logs exit 124. Clamped to your agent's cap."
+                     and logs exit 124. Clamped to your client's cap."
     )]
     pub timeout_ms: Option<u64>,
 }
@@ -403,8 +403,8 @@ pub enum Commands {
     },
 
     #[command(
-        about = "Your agent: profiles, grants and grant sets, caps and usage",
-        long_about = "What your agent may do, as `key  value` lines: its budget, the rule \
+        about = "Your client: profiles, grants and grant sets, caps and usage",
+        long_about = "What your client may do, as `key  value` lines: its budget, the rule \
                       that decides which profile moves it allows, its network profiles, its \
                       grants and grant sets, and its caps (how many sandboxes run at once, \
                       vCPUs, memory and disk a sandbox, the session's and the extend's \
@@ -425,7 +425,7 @@ pub enum Commands {
                       says on stderr when the sandbox ends (`expires in 4m59s (--timeout \
                       to change)`). What you leave out (sizes, the session's \
                       time, the profile, the grants) comes from the broker's config for your \
-                      agent, and what you give, the broker may clamp to your caps (`hostside \
+                      client, and what you give, the broker may clamp to your caps (`hostside \
                       status`).\n\
                       \n\
                       box=$(hostside new --task review --keep --mem 2G --timeout 30m --grant-set work)\n\
@@ -642,8 +642,8 @@ pub enum Commands {
                       hostside cp sw-dev-1:out.json - | jq .\n\
                       \n\
                       Watch for: an upload is refused while the sandbox's profile is \
-                      allow-all, is capped by your agent's upload cap (`hostside status`), \
-                      and marks the sandbox tainted where your agent's `uploads_taint` is \
+                      allow-all, is capped by your client's upload cap (`hostside status`), \
+                      and marks the sandbox tainted where your client's `uploads_taint` is \
                       on. A fifo, socket or device among the files stops the copy before a \
                       byte is sent; a symlink whose target leads out of what is copied makes \
                       the sandbox refuse the whole upload (as `escape`).",
@@ -661,7 +661,7 @@ pub enum Commands {
     #[command(
         about = "Move the sandbox to another network profile",
         long_about = "Moves the sandbox to another of your network profiles (`hostside \
-                      status` lists them). Your agent's rule decides which moves it allows; \
+                      status` lists them). Your client's rule decides which moves it allows; \
                       one it does not is a refusal, `hostside: broker_widen: ...`, exit 1.\n\
                       \n\
                       hostside profile sw-dev-1 deny-all",
@@ -697,7 +697,7 @@ pub enum Commands {
     #[command(
         about = "Push the running session's expiry out",
         long_about = "Pushes the running session's expiry out by DURATION; with none given, \
-                      by your agent's extend cap, as `hostside status` shows it. Clamped to \
+                      by your client's extend cap, as `hostside status` shows it. Clamped to \
                       the extend cap and to what is left of the session's lifetime.\n\
                       \n\
                       hostside extend sw-dev-1 15m\n\
@@ -711,9 +711,9 @@ pub enum Commands {
         #[arg(
             value_name = "DURATION",
             value_parser = duration_ms,
-            help = "how far to push the expiry (default: the agent's extend cap)",
+            help = "how far to push the expiry (default: the client's extend cap)",
             long_help = "How far to push the expiry: a duration, as 15m, 1h30m or 2d. Left \
-                         out, your agent's extend cap is used."
+                         out, your client's extend cap is used."
         )]
         ms: Option<u64>,
     },
@@ -752,7 +752,7 @@ pub enum Commands {
                       time deletes it, and the broker reclaims it last when its disk is \
                       short. `hostside new --from` still copies it, and the copy is not \
                       protected. Protecting clears any expiry the sandbox had, and \
-                      `hostside unprotect` does not bring it back. Your agent's `protected_max` \
+                      `hostside unprotect` does not bring it back. Your client's `protected_max` \
                       says how many you may protect; they do not count against your kept \
                       sandboxes.\n\
                       \n\
@@ -770,7 +770,7 @@ pub enum Commands {
         about = "Lift a sandbox's protection",
         long_about = "Lifts the protection of a sandbox, so it can be resumed, deleted and \
                       expired again. It becomes one of your kept sandboxes, so it is refused \
-                      if you are at your kept-sandbox limit, and always when your agent may keep no sandboxes \
+                      if you are at your kept-sandbox limit, and always when your client may keep no sandboxes \
                       (max_persistent 0): the operator's `hostsided control unprotect` lifts it \
                       then. No expiry is restored.\n\
                       \n\
@@ -820,7 +820,7 @@ pub enum Commands {
                       1080 nor 2500), or a Unix socket's path under /work/ or /run/. \
                       Half-close travels both ways, and both sockets are closed however a \
                       stream ends. Each connection is logged on stderr (`stream 1: opened`), \
-                      and each open one holds one of your agent's long-call slots.\n\
+                      and each open one holds one of your client's long-call slots.\n\
                       \n\
                       hostside run sw-dev-1 --detach -- python3 -m http.server 8080 --bind 127.0.0.1\n\
                       hostside forward sw-dev-1 8080 &\n\
@@ -891,10 +891,10 @@ pub enum Commands {
                       (without it, hostside says so and exits 127). That helper is started there as a detached \
                       command: it is in `hostside cmds`, counts against the eight commands a \
                       guest runs at once, needs a writable /work, and its end sends your \
-                      agent a `done` notice. The shell lasts as long as the sandbox's \
+                      client a `done` notice. The shell lasts as long as the sandbox's \
                       session (`hostside extend` moves the expiry). A `--timeout` is the \
                       helper's: at it the shell is hung up. After a disconnect there is no \
-                      reattaching; there is no agent or X11 forwarding, and no port \
+                      reattaching; there is no client or X11 forwarding, and no port \
                       forwarding inside the session (`hostside forward` is for that).",
         after_long_help = "Exit status: the shell's own (128 + n when it ended by signal n); \
                           128 + n when hostside itself was ended by signal n (143 for \

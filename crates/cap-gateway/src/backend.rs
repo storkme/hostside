@@ -110,8 +110,8 @@ pub fn is_capability_header(name: &HeaderName) -> bool {
 }
 
 /// Whether a caller's header name has `capability` in it, in any position and with any
-/// separator (ASCII case-insensitive): `Capability.Agent`, `Capability2-Agent` and
-/// `X-Capability-Agent` as much as `Capability-Agent`. A tool whose stack folds `.` or
+/// separator (ASCII case-insensitive): `Capability.Client`, `Capability2-Client` and
+/// `X-Capability-Client` as much as `Capability-Client`. A tool whose stack folds `.` or
 /// reads a prefix could take such a header for the gateway's own. Not passed to a tool.
 pub fn names_capability(name: &HeaderName) -> bool {
     str_names_capability(name.as_str())
@@ -310,10 +310,10 @@ mod tests {
 
     #[test]
     fn a_claim_to_be_the_gateway_is_seen_in_either_spelling() {
-        for yes in ["capability-agent", "Capability-Sandbox", "capability_scope", "CAPABILITY_X", "capability-"] {
+        for yes in ["capability-client", "Capability-Agent", "Capability-Sandbox", "capability_scope", "CAPABILITY_X", "capability-"] {
             assert!(is_capability_header(&name(yes)), "{yes}");
         }
-        for no in ["capability", "capabilityagent", "x-capability-agent", "capabilities-agent", "cap-agent"] {
+        for no in ["capability", "capabilityclient", "x-capability-client", "capabilities-client", "cap-client"] {
             assert!(!is_capability_header(&name(no)), "{no}");
         }
     }
@@ -324,20 +324,20 @@ mod tests {
         for gone in [
             "authorization", "host", "cookie", "forwarded", "expect", "connection", "keep-alive", "te", "trailer", "upgrade",
             "transfer-encoding", "proxy-authorization", "proxy-connection", "proxy-anything", "x-forwarded-for", "x-forwarded-host",
-            "capability-agent", "capability_sandbox", "x-hop",
+            "capability-client", "capability-agent", "capability_sandbox", "x-hop",
             // Any name with the word in it, whatever stands around or between.
-            "capability.agent", "capability.sandbox", "capability2-agent", "x-capability-agent", "x-capability", "my-capability", "CAPABILITY", "xcapabilityx",
+            "capability.client", "capability.sandbox", "capability2-client", "x-capability-client", "x-capability", "my-capability", "CAPABILITY", "xcapabilityx",
             "x-http-method-override", "x-http-method", "x-method-override",
             "x-original-url", "x-rewrite-url", "x-override-url", "x-original-host", "x-host", "x-forwarded", "via",
         ] {
             assert!(stripped_from_request(&name(gone), &tokens), "{gone}");
         }
         assert!(stripped_from_request(&name("content-length"), &tokens), "the gateway writes its own");
-        assert!(!stripped_from_request(&name("capabilities-agent"), &tokens), "only the word itself");
+        assert!(!stripped_from_request(&name("capabilities-client"), &tokens), "only the word itself");
         for kept in ["content-type", "accept", "user-agent", "x-request-id", "if-none-match"] {
             assert!(!stripped_from_request(&name(kept), &tokens), "{kept}");
         }
-        for gone in ["set-cookie", "set-cookie2", "connection", "transfer-encoding", "capability-refusal", "capability_agent", "capability.refusal", "x-capability-refusal", "x-hop", "authorization", "proxy-authorization"] {
+        for gone in ["set-cookie", "set-cookie2", "connection", "transfer-encoding", "capability-refusal", "capability_client", "capability.refusal", "x-capability-refusal", "x-hop", "authorization", "proxy-authorization"] {
             assert!(stripped_from_response(&name(gone), &tokens), "{gone}");
         }
         for kept in ["content-type", "content-length", "etag", "www-authenticate", "retry-after"] {

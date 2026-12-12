@@ -297,11 +297,11 @@ class HighlightTest(unittest.TestCase):
 
     def test_highlight_toml(self) -> None:
         src = (
-            '[agents.assistant.grants."git.fetch"]\n'
+            '[clients.assistant.grants."git.fetch"]\n'
             'scope = { repos = ["org/repo"], count = 42, ok = true } # note\n'
         )
         out = self._assert_roundtrip(src, "toml")
-        self.assertIn('<span class="hl-section">[agents.assistant.grants."git.fetch"]</span>', out)
+        self.assertIn('<span class="hl-section">[clients.assistant.grants."git.fetch"]</span>', out)
         self.assertIn('<span class="hl-key">scope</span>', out)
         self.assertIn('<span class="hl-key">repos</span>', out)
         self.assertIn('<span class="hl-string">"org/repo"</span>', out)

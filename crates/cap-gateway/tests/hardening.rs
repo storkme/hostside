@@ -78,7 +78,7 @@ struct Rig {
 }
 
 fn principal() -> Principal {
-    Principal { agent: "agent-a".into(), sandbox: "sw-a-1".into(), session: "s-1".into() }
+    Principal { client: "agent-a".into(), sandbox: "sw-a-1".into(), session: "s-1".into() }
 }
 
 impl Rig {
@@ -238,7 +238,7 @@ async fn one_caller_cannot_hold_all_the_room_for_request_bodies() {
     let n = tokio::time::timeout(Duration::from_secs(5), stalled[3].read(&mut refused)).await.expect("the fourth upload was not answered").unwrap();
     let refused = String::from_utf8_lossy(&refused[..n]).to_string();
     assert!(refused.starts_with("HTTP/1.1 429") && refused.contains("this caller is holding too many request bodies"), "{refused}");
-    // Another caller (an agent on the host), with a small body of no stated length.
+    // Another caller (a client on the host), with a small body of no stated length.
     let helper = rig.dir.path().join("helper.sock");
     let reply = call(&helper, &request("POST", "/call/t.c/small", &[("Transfer-Encoding", "chunked"), ("Connection", "close")], b"2\r\nhi\r\n0\r\n\r\n")).await;
     assert_eq!(reply.refusal(), (200, "-"), "{}", reply.text());

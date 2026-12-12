@@ -1,6 +1,6 @@
 //! Narrowing a grant's scope for one sandbox (HS-64).
 //!
-//! A grant's scope comes from the agent's config. A request may carry
+//! A grant's scope comes from the client's config. A request may carry
 //! `narrow`: `{"<capability>": {<scope keys>}}`, which replaces keys of the
 //! configured scope with narrower values. The broker reads no scope as a
 //! whole (the gateway's menu is the vocabulary, and the broker does not have
@@ -29,7 +29,7 @@
 
 use serde_json::{Map, Value};
 
-use crate::config::AgentCfg;
+use crate::config::ClientCfg;
 use crate::error::BrokerError;
 
 /// Capability name to its effective scope, for the grants whose scope is not
@@ -162,14 +162,14 @@ pub fn parse(m: &Map<String, Value>) -> Result<Option<&Map<String, Value>>, Brok
     }
 }
 
-fn configured(a: &AgentCfg, cap: &str) -> Map<String, Value> {
+fn configured(a: &ClientCfg, cap: &str) -> Map<String, Value> {
     a.grants.get(cap).and_then(|g| g.scope.as_object().cloned()).unwrap_or_default()
 }
 
 /// The scope sandbox grant `cap` has now: the configured one with the stored keys laid over it,
 /// except a stored key that is past the configured scope (the operator tightened the config
 /// since): that key has the configured value, and the others stand.
-fn current(a: &AgentCfg, stored: &Scopes, cap: &str) -> Map<String, Value> {
+fn current(a: &ClientCfg, stored: &Scopes, cap: &str) -> Map<String, Value> {
     let base = configured(a, cap);
     let Some(Value::Object(held)) = stored.get(cap) else { return base };
     let mut out = base.clone();
@@ -184,7 +184,7 @@ fn current(a: &AgentCfg, stored: &Scopes, cap: &str) -> Map<String, Value> {
 /// The first key of a stored scope that is no longer within the configured scope of `cap`
 /// (the operator tightened the config since it was stored), or one the config now holds that
 /// the stored scope lacks.
-fn past_config(a: &AgentCfg, cap: &str, stored: &Value) -> Option<String> {
+fn past_config(a: &ClientCfg, cap: &str, stored: &Value) -> Option<String> {
     let base = configured(a, cap);
     let empty = Map::new();
     let have = stored.as_object().unwrap_or(&empty);
@@ -201,7 +201,7 @@ fn past_config(a: &AgentCfg, cap: &str, stored: &Value) -> Option<String> {
 /// a narrow for that grant replaces it). Only a scope
 /// that differs from the configured one is kept.
 pub fn effective(
-    a: &AgentCfg,
+    a: &ClientCfg,
     held: &[String],
     names: &[String],
     narrow: Option<&Map<String, Value>>,
@@ -228,7 +228,7 @@ pub fn effective(
                         Fail::Outside(v) => BrokerError::new(
                             axum::http::StatusCode::FORBIDDEN,
                             "broker_widen",
-                            format!("narrow.{cap:?}.{key}: {v} is not within this agent's scope for {cap}"),
+                            format!("narrow.{cap:?}.{key}: {v} is not within this client's scope for {cap}"),
                         ),
                     })?;
                     eff.insert(key.clone(), val.clone());
@@ -255,7 +255,7 @@ pub fn effective(
                             axum::http::StatusCode::FORBIDDEN,
                             "broker_widen",
                             format!(
-                                "narrow.{cap:?}.{key}: this sandbox's stored scope for {cap} is past the agent's configured scope (the config changed); send a narrow within the configured scope"
+                                "narrow.{cap:?}.{key}: this sandbox's stored scope for {cap} is past the client's configured scope (the config changed); send a narrow within the configured scope"
                             ),
                         ));
                     }
@@ -270,7 +270,7 @@ pub fn effective(
 /// Whether some grant in both `cur` and `next` has, in `next`, a scope not
 /// within its scope in `cur`: a key the current scope holds dropped, or a
 /// value past the current one.
-pub fn widens(a: &AgentCfg, cur: &[String], cur_scopes: &Scopes, next: &[String], next_scopes: &Scopes) -> bool {
+pub fn widens(a: &ClientCfg, cur: &[String], cur_scopes: &Scopes, next: &[String], next_scopes: &Scopes) -> bool {
     next.iter().filter(|c| cur.contains(c)).any(|cap| {
         let was = current(a, cur_scopes, cap);
         let now = current(a, next_scopes, cap);

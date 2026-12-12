@@ -53,12 +53,12 @@ impl ClosedPort {
     }
 }
 
-async fn open_stream(h: &H, agent: &str, path: &str) -> UnixStream {
-    open_stream_as(h, agent, path, "sb-stream").await
+async fn open_stream(h: &H, client: &str, path: &str) -> UnixStream {
+    open_stream_as(h, client, path, "sb-stream").await
 }
 
-async fn open_stream_as(h: &H, agent: &str, path: &str, token: &str) -> UnixStream {
-    let mut s = UnixStream::connect(h.sock(agent)).await.unwrap();
+async fn open_stream_as(h: &H, client: &str, path: &str, token: &str) -> UnixStream {
+    let mut s = UnixStream::connect(h.sock(client)).await.unwrap();
     let raw = format!(
         "POST {path} HTTP/1.1\r\nHost: broker\r\nConnection: upgrade\r\nUpgrade: {token}\r\nContent-Length: 0\r\n\r\n"
     );
@@ -175,7 +175,7 @@ async fn guest_half_close_then_idle_stop_releases_long_call_slot() {
     assert_eq!(h.status_of(&name), "stopped");
 
     // Stream task must notice agent EOF even after TUNNEL_FIN and release its long_calls_max permit.
-    let want0 = "hostside_long_calls{agent=\"assistant\"} 0\n";
+    let want0 = "hostside_long_calls{client=\"assistant\"} 0\n";
     for _ in 0..200 {
         if h.metrics().await.contains(want0) {
             break;
@@ -352,7 +352,7 @@ async fn long_calls_cap_enforced_and_released_on_close() {
     let s1 = open_stream(&h, "assistant", &sb(&name, &format!("/stream?port={port}"))).await;
     let s2 = open_stream(&h, "assistant", &sb(&name, &format!("/stream?port={port}"))).await;
 
-    let want = "hostside_long_calls{agent=\"assistant\"} 2\n";
+    let want = "hostside_long_calls{client=\"assistant\"} 2\n";
     for _ in 0..100 {
         if h.metrics().await.contains(want) {
             break;
@@ -370,7 +370,7 @@ async fn long_calls_cap_enforced_and_released_on_close() {
 
     // Closing one stream frees its slot.
     drop(s1);
-    let want1 = "hostside_long_calls{agent=\"assistant\"} 1\n";
+    let want1 = "hostside_long_calls{client=\"assistant\"} 1\n";
     for _ in 0..200 {
         if h.metrics().await.contains(want1) {
             break;
@@ -506,7 +506,7 @@ async fn client_closed_stream_with_silent_guest_releases_long_call_slot() {
     });
 
     let s = open_stream(&h, "assistant", &sb(&name, &format!("/stream?port={port}"))).await;
-    let want1 = "hostside_long_calls{agent=\"assistant\"} 1\n";
+    let want1 = "hostside_long_calls{client=\"assistant\"} 1\n";
     for _ in 0..100 {
         if h.metrics().await.contains(want1) {
             break;
@@ -519,7 +519,7 @@ async fn client_closed_stream_with_silent_guest_releases_long_call_slot() {
     drop(s);
 
     // Linger expires promptly (~100ms), sends TUNNEL_RST, and releases the permit.
-    let want0 = "hostside_long_calls{agent=\"assistant\"} 0\n";
+    let want0 = "hostside_long_calls{client=\"assistant\"} 0\n";
     for _ in 0..100 {
         if h.metrics().await.contains(want0) {
             break;
@@ -596,7 +596,7 @@ async fn deaf_stream(h: &H, linger_ms: u64) -> UnixStream {
     let name = h.create("assistant", json!({})).await;
     h.fake.lock().unwrap().deaf_tunnel = true;
     let s = open_stream(h, "assistant", &sb(&name, "/stream?port=8080")).await;
-    assert!(h.metrics().await.contains("hostside_long_calls{agent=\"assistant\"} 1\n"));
+    assert!(h.metrics().await.contains("hostside_long_calls{client=\"assistant\"} 1\n"));
     s
 }
 
@@ -604,10 +604,10 @@ async fn one_long_call() -> H {
     start_with(|s| s.replacen("extend_max_ms = 600000\n", "extend_max_ms = 600000\nlong_calls_max = 1\n", 1)).await
 }
 
-/// Whether the agent's long-call slot comes back within five seconds.
+/// Whether the client's long-call slot comes back within five seconds.
 async fn slot_back(h: &H) -> bool {
     for _ in 0..100 {
-        if h.metrics().await.contains("hostside_long_calls{agent=\"assistant\"} 0\n") {
+        if h.metrics().await.contains("hostside_long_calls{client=\"assistant\"} 0\n") {
             return true;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -632,7 +632,7 @@ async fn a_guest_whose_reader_pauses_keeps_its_stream_while_the_client_is_there(
         .unwrap();
     // Five lingers on, the stream is still there.
     tokio::time::sleep(Duration::from_millis(1500)).await;
-    assert!(h.metrics().await.contains("hostside_long_calls{agent=\"assistant\"} 1\n"), "a paused reader lost its stream");
+    assert!(h.metrics().await.contains("hostside_long_calls{client=\"assistant\"} 1\n"), "a paused reader lost its stream");
     h.fake.lock().unwrap().deaf_tunnel = false;
     for _ in 0..500 {
         if h.fake.lock().unwrap().tunnel_taken == BLOCKS_A_WRITE {
@@ -653,7 +653,7 @@ async fn a_guest_that_stops_reading_does_not_keep_the_slot_of_a_client_that_went
     let mut s = deaf_stream(&h, 300).await;
     tokio::time::timeout(Duration::from_secs(10), s.write_all(&vec![7u8; BLOCKS_A_WRITE])).await.expect("not read ahead").unwrap();
     tokio::time::sleep(Duration::from_millis(1000)).await;
-    assert!(h.metrics().await.contains("hostside_long_calls{agent=\"assistant\"} 1\n"));
+    assert!(h.metrics().await.contains("hostside_long_calls{client=\"assistant\"} 1\n"));
     drop(s);
     assert!(slot_back(&h).await, "the slot of a stream whose client went and whose guest reads nothing was not given back");
     h.fake.lock().unwrap().deaf_tunnel = false;
@@ -676,12 +676,12 @@ async fn a_guest_that_stops_reading_a_stream_does_not_keep_its_slot() {
     let name = h.create("assistant", json!({})).await;
     h.fake.lock().unwrap().deaf_tunnel = true;
     let mut s = open_stream(&h, "assistant", &sb(&name, "/stream?port=8080")).await;
-    let want1 = "hostside_long_calls{agent=\"assistant\"} 1\n";
+    let want1 = "hostside_long_calls{client=\"assistant\"} 1\n";
     assert!(h.metrics().await.contains(want1));
     // More than the buffers on the way hold: the broker's write to the agent cannot finish.
     let big = vec![0u8; 8 << 20];
     let _ = tokio::time::timeout(Duration::from_secs(3), s.write_all(&big)).await;
-    let want0 = "hostside_long_calls{agent=\"assistant\"} 0\n";
+    let want0 = "hostside_long_calls{client=\"assistant\"} 0\n";
     let mut back = false;
     for _ in 0..100 {
         if h.metrics().await.contains(want0) {

@@ -2,8 +2,8 @@
 
 Let an agent run code without handing it your keys.
 
-hostside gives each agent a Firecracker microVM of its own, on a Linux
-host you run. Here an *agent* is one client of the broker: your tooling,
+hostside gives each client a Firecracker microVM of its own, on a Linux
+host you run. Here a *client* is one identity of the broker: your tooling,
 with a Unix socket of its own (`hostside-agent`, the program that is PID 1 in
 every guest, is not that). The machine has a disk and a toolchain and nothing worth
 stealing: no network card and, by default, no token or key. (An operator can
@@ -113,15 +113,15 @@ that speaks the real protocol through `hostside-proto` (`crates/proto`, the fram
 codec and bodies the agent itself speaks). `SBX_LOG=debug` shows the
 broker's log in a test.
 
-[contract/broker/](contract/broker/) is agent <-> broker, recorded by the same
+[contract/broker/](contract/broker/) is client <-> broker, recorded by the same
 tests driving the real broker: a top-level array of `{request, response}`,
-with `agent` and `listener` (always `unix`) on each request, and no
+with `client` and `listener` (always `unix`) on each request, and no
 headers. Broker-made times and a command's measured `duration_ms` are
 pinned. The scenarios run
-with deploy/config.toml's caps and the sample agents' profiles, except
+with deploy/config.toml's caps and the sample clients' profiles, except
 the refusals scenario, which uses 4 KiB upload and stream caps so
 `broker_too_large` and `broker_stream_cap` fit in a fixture, one long call
-an agent so the refusal past `long_calls_max` does, and a small CPU budget,
+a client so the refusal past `long_calls_max` does, and a small CPU budget,
 so every `cap` word a client can meet is in it. Between them the files hold
 every refusal code but `broker_internal` and `broker_client_gone` (which no
 client ever receives: it is logged when a client hangs up on a read), and
@@ -192,7 +192,7 @@ up and, in place of the smoke test, stays up:
 HOSTSIDE_HOLD=1 HOSTSIDE_HOLD_DIR=/path/to/a/directory/of/yours scripts/kvm_proof.sh
 ```
 
-It defines one agent, `dev`, whose API socket is `$HOSTSIDE_HOLD_DIR/dev/api.sock`
+It defines one client, `dev`, whose API socket is `$HOSTSIDE_HOLD_DIR/dev/api.sock`
 and whose caller is your uid, prints a block saying so, and stops when
 `$HOSTSIDE_HOLD_DIR/stop` exists, on SIGTERM, or after `HOSTSIDE_HOLD_MAX_SECS` (12 hours
 by default). [docs/cap.md](docs/cap.md), [*A local stack to develop a consumer
@@ -228,7 +228,7 @@ profile of that name, which allows the real `registry.npmjs.org`:
 cuts it off again.
 
 `scripts/broker_smoke.py SOCKET` runs a sample flow against a running broker
-that has a runner. It needs an agent with a profile `deps-npm` and the
+that has a runner. It needs a client with a profile `deps-npm` and the
 default profile rule (`tighten-only`), and its guest asks the real
 `registry.npmjs.org` for one package's version. On a held stack started with
 `HOSTSIDE_HOLD_PROFILES=deps-npm` (the socket is `"$HOSTSIDE_HOLD_DIR/dev/api.sock"`)
@@ -256,7 +256,7 @@ socket = "/tmp/sb/runner.sock"
 [sweep]
 interval_secs = 0
 [budgets.mybot]
-[agents.mybot]
+[clients.mybot]
 budget = "mybot"
 listen = { kind = "unix", path = "/tmp/sb/mybot/api.sock", uid = $(id -u) }
 persistent_allowed = true
@@ -290,15 +290,15 @@ four.
 
 ## Identity is the listener
 
-Each agent has exactly one listener, fixed in config: a Unix socket of its
+Each client has exactly one listener, fixed in config: a Unix socket of its
 own, `listen = { kind = "unix", path, uid }`. Only the configured uid may
 connect (`SO_PEERCRED`); no `Authorization` header is needed or read.
-Nothing in a request can move it to another agent's sandboxes or caps.
+Nothing in a request can move it to another client's sandboxes or caps.
 
-- Each socket's directory comes from tmpfiles.d with the agent's group,
+- Each socket's directory comes from tmpfiles.d with the client's group,
   setgid: a line of the operator's `/etc/tmpfiles.d/hostside-clients.conf`
   ([docs/install.md](docs/install.md)).
-- Agents that share a uid are told apart by the socket alone: each client
+- Clients that share a uid are told apart by the socket alone: each client
   unit sees only its own directory (a drop-in on the client's units).
 - There is no TCP listener. An earlier version had one, with a bearer token
   each; a config with `kind = "tcp"` is refused by `--check-config`. The
@@ -327,7 +327,7 @@ git push origin HEAD:bot/my-change                                     # each re
 A tool is an HTTP server on a Unix socket, in any language, in any
 repository: `scripts/cap_tool.py` is one in a page. Adding one is a menu
 entry in the gateway's config and a grant in the broker's
-(`[agents.<name>.grants]`); nothing here changes.
+(`[clients.<name>.grants]`); nothing here changes.
 
 For a code host the gateway is a GitHub App: it mints a token for the one
 repository a call names, with the permissions the menu's entry lists, and
@@ -338,7 +338,7 @@ the walls are not.
 
 ## Oversight
 
-The broker keeps a private audit of what its agents ask of it
+The broker keeps a private audit of what its clients ask of it
 ([ADR-0009](docs/decisions/0009-a-private-audit.md); [SPEC.md](SPEC.md), [*The audit*](SPEC.md#the-audit)):
 every command's full argv, cwd, root or not and env **names**, with its
 outcome; every file transfer's direction, path and size; every profile
@@ -347,7 +347,7 @@ session, the hostnames its proxy granted and refused, with counts. Never
 output, file contents, env values, addresses or bytes; a refused call by
 its code alone. It lives in `broker.db` (0600), is never logged and never
 served over `/v1`, and is pruned after `[audit] retention_days` (30). A
-sandbox's own agent can read that sandbox's console and its session's
+sandbox's own client can read that sandbox's console and its session's
 counts of names and capability calls (`hostside console`, `hostside
 network`), which come from the runner, not from the audit
 ([ADR-0010](docs/decisions/0010-a-sandboxs-own-console-and-network-counts.md)).
@@ -357,7 +357,7 @@ read-only, beside the running broker:
 
 ```sh
 sudo /opt/hostside/hostsided audit             # everything kept, newest last
-sudo /opt/hostside/hostsided audit --agent mybot --kind command --since 2h
+sudo /opt/hostside/hostsided audit --client mybot --kind command --since 2h
 sudo /opt/hostside/hostsided audit --sandbox sw-mybot-3 --json   # JSON lines, for jq
 sudo -u hostside /opt/hostside/hostsided ps   # sandboxes, running commands, the runner's own list
 ```
@@ -365,12 +365,12 @@ sudo -u hostside /opt/hostside/hostsided ps   # sandboxes, running commands, the
 `--since` takes `30m`, `2h`, `2d`, `1w` or a UTC time (`2026-11-29`,
 `2026-11-29T14:00`); `--config PATH` as the service's. `ps` lists the table
 as root too, but the runner admits the broker's uid alone, so its column is
-`?` unless run as that user. Agents' and guests' strings are printed with
+`?` unless run as that user. Clients' and guests' strings are printed with
 their control characters escaped.
 
-Beside it, in the metrics: `hostside_commands_total{agent,outcome}`,
-`hostside_proxy_refusals_total{agent,word}` and the
-`hostside_create_seconds{agent}` histogram ([SPEC.md](SPEC.md), [*Metrics*](SPEC.md#metrics)).
+Beside it, in the metrics: `hostside_commands_total{client,outcome}`,
+`hostside_proxy_refusals_total{client,word}` and the
+`hostside_create_seconds{client}` histogram ([SPEC.md](SPEC.md), [*Metrics*](SPEC.md#metrics)).
 
 ## API
 
@@ -436,7 +436,7 @@ status keys and the refusal codes. In short:
   about. That word is a create's alone: any other call refused for a grant
   is answered as before, `boot_failed`.
 - Caps are checked at create, resume and command, and `broker_quota` says
-  which (`cap`, and `scope` for the group's and the agent's own); there are
+  which (`cap`, and `scope` for the group's and the client's own); there are
   no mid-run stops.
 - A call runs to its end even if the client hangs up, and calls that change
   one sandbox take turns (the sweep too). A guest the runner runs that the

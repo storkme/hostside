@@ -15,21 +15,21 @@ fn sb(name: &str, rest: &str) -> String {
     format!("/v1/sandboxes/{name}{rest}")
 }
 
-async fn protect(h: &H, agent: &str, name: &str, on: bool) -> Resp {
-    h.call(agent, "PUT", &sb(name, "/protected"), Some(json!({"protected": on}))).await
+async fn protect(h: &H, client: &str, name: &str, on: bool) -> Resp {
+    h.call(client, "PUT", &sb(name, "/protected"), Some(json!({"protected": on}))).await
 }
 
-/// A stopped kept sandbox of `agent`.
-async fn kept(h: &H, agent: &str, body: Value) -> String {
+/// A stopped kept sandbox of `client`.
+async fn kept(h: &H, client: &str, body: Value) -> String {
     let mut b = json!({"persistent": true});
-    if agent != "assistant" {
+    if client != "assistant" {
         b["profile"] = json!("github");
     }
     for (k, v) in body.as_object().unwrap() {
         b[k] = v.clone();
     }
-    let name = h.create(agent, b).await;
-    h.stop(agent, &name).await;
+    let name = h.create(client, b).await;
+    h.stop(client, &name).await;
     name
 }
 
@@ -104,7 +104,7 @@ async fn protecting_is_refused_for_a_running_or_a_non_persistent_sandbox_and_a_b
     let r = protect(&h, "assistant", &plain, true).await;
     assert_eq!((r.status, r.code().as_str()), (403, "broker_refused"));
     assert!(r.json()["error"]["message"].as_str().unwrap().contains("persistent"));
-    // Another agent's sandbox looks like none.
+    // Another client's sandbox looks like none.
     h.stop("assistant", &running).await;
     let r = protect(&h, "chatbot-a", &running, true).await;
     assert_eq!((r.status, r.code().as_str()), (404, "broker_not_found"));
@@ -134,7 +134,7 @@ async fn a_protected_sandbox_is_not_resumed_or_deleted_until_unprotected() {
     // Reads and a stop work as on any stopped sandbox.
     assert_eq!(h.call("assistant", "GET", &sb(&name, ""), None).await.status, 200);
     assert_eq!(h.call("assistant", "GET", &sb(&name, "/commands"), None).await.status, 200);
-    assert!(h.metrics().await.contains("hostside_refusals_total{agent=\"assistant\",code=\"broker_protected\"} 2"));
+    assert!(h.metrics().await.contains("hostside_refusals_total{client=\"assistant\",code=\"broker_protected\"} 2"));
 
     protect(&h, "assistant", &name, false).await;
     let r = h.call("assistant", "POST", &sb(&name, "/resume"), Some(json!({}))).await;
@@ -175,7 +175,7 @@ async fn protected_max_bounds_protecting_and_templates_take_no_kept_place() {
     let c = kept(&h, "assistant", json!({})).await;
     let r = protect(&h, "assistant", &b, true).await;
     assert_eq!((r.status, r.code().as_str()), (403, "broker_quota"), "{}", String::from_utf8_lossy(&r.body));
-    assert_eq!((r.json()["error"]["cap"].clone(), r.json()["error"]["scope"].clone()), (json!("protected"), json!("agent")));
+    assert_eq!((r.json()["error"]["cap"].clone(), r.json()["error"]["scope"].clone()), (json!("protected"), json!("client")));
     // The kept count is full now (b and c); a create is refused as before.
     let r = h.call("assistant", "POST", "/v1/sandboxes", Some(json!({"persistent": true}))).await;
     assert_eq!((r.status, r.json()["error"]["cap"].clone()), (403, json!("persistent")));
@@ -208,7 +208,7 @@ async fn a_protected_sandbox_still_counts_against_workspaces_max() {
 }
 
 #[tokio::test]
-async fn protected_max_zero_lets_an_agent_protect_none() {
+async fn protected_max_zero_lets_an_client_protect_none() {
     let h = start_with(|s| assistant_has(s, "protected_max = 0")).await;
     let a = kept(&h, "assistant", json!({})).await;
     let r = protect(&h, "assistant", &a, true).await;
@@ -313,7 +313,7 @@ async fn disk_pressure_reclaims_protected_sandboxes_last() {
 }
 
 /// The exemptions stay: a protected sandbox too young for reclamation is passed over, as is
-/// one of an agent with `evictable = false`.
+/// one of a client with `evictable = false`.
 #[tokio::test]
 async fn the_reclaim_exemptions_still_cover_a_protected_sandbox() {
     let h = start_with(|s| with_reclaim(s, "disk_reclaim_below_bytes = 3221225472\ndisk_reclaim_min_age_secs = 7200\n")).await;
@@ -333,7 +333,7 @@ async fn the_reclaim_exemptions_still_cover_a_protected_sandbox() {
 }
 
 /// The control socket is as it was: a stop of a protected sandbox holds it, and the held
-/// refusal is the one the agent sees (the operator's hold is the stronger).
+/// refusal is the one the client sees (the operator's hold is the stronger).
 #[tokio::test]
 async fn the_control_socket_acts_on_a_protected_sandbox_as_on_any() {
     let h = start_ctl().await;
@@ -348,22 +348,22 @@ async fn the_control_socket_acts_on_a_protected_sandbox_as_on_any() {
     let r = h.ctl("POST", &format!("/control/v1/sandboxes/{name}/release"), None).await;
     assert_eq!(r.status, 200);
     let r = h.call("assistant", "DELETE", &sb(&name, ""), None).await;
-    assert_eq!(r.code(), "broker_protected", "released, it is still its agent's template");
+    assert_eq!(r.code(), "broker_protected", "released, it is still its client's template");
     let o = h.call("assistant", "GET", &sb(&name, ""), None).await.json();
     assert_eq!(o["protected"], json!(true));
 }
 
-/// An agent that may not keep sandboxes has a protected limit of 0, as its status says (null):
+/// A client that may not keep sandboxes has a protected limit of 0, as its status says (null):
 /// it cannot protect a sandbox it could then never unprotect.
 #[tokio::test]
-async fn an_agent_that_may_not_keep_sandboxes_cannot_protect() {
+async fn a_client_that_may_not_keep_sandboxes_cannot_protect() {
     let h = start_with(|s| {
-        let (head, tail) = s.split_once("[agents.chatbot-b]").unwrap();
+        let (head, tail) = s.split_once("[clients.chatbot-b]").unwrap();
         let tail = tail.replacen("persistent_allowed = true\nmax_persistent = 3\n", "persistent_allowed = false\n", 1);
-        format!("{head}[agents.chatbot-b]{tail}")
+        format!("{head}[clients.chatbot-b]{tail}")
     })
     .await;
-    // A kept sandbox the agent has from before persistence was turned off.
+    // A kept sandbox the client has from before persistence was turned off.
     let n = kept(&h, "chatbot-a", json!({})).await;
     h.sql_exec("UPDATE sandboxes SET agent = 'chatbot-b' WHERE name = ?1", rusqlite::params![n]);
     let st = h.call("chatbot-b", "GET", "/v1/status", None).await.json();

@@ -5,7 +5,7 @@ socket = "/run/hostside-runner/api.sock"
 
 [budgets.default]
 
-[agents.assistant]
+[clients.assistant]
 budget = "default"
 listen = { path = "/run/hostside/assistant/api.sock", uid = "assistant" }
 timeout_default_ms = 300000   # 5 min: a create without --timeout; at most timeout_max_ms
@@ -13,17 +13,17 @@ widen = "own-profiles"
 profiles.deps-npm = { allow = ["registry.npmjs.org"] }
 bundle = "claude-bundle"
 
-[agents.assistant.scopes.pr]
+[clients.assistant.scopes.pr]
 repos = ["example-org/example-repo"]
 branch_prefix = "bot/"
 
-[agents.assistant.grants."git.fetch"]
+[clients.assistant.grants."git.fetch"]
 scope = { repos = ["example-org/example-repo"] }
 
-[agents.assistant.grants."git.push"]
+[clients.assistant.grants."git.push"]
 scope = "pr"
 
-[agents.assistant.grants."github.pr"]
+[clients.assistant.grants."github.pr"]
 scope = "pr"
 
-[agents.assistant.grants."model.messages"]
+[clients.assistant.grants."model.messages"]

@@ -108,7 +108,7 @@ class Sandbox:
 
 
 class Stack:
-    """The held stack at $HOSTSIDE_HOLD_DIR (HOSTSIDE_HOLD=1 scripts/kvm_proof.sh): the broker's API as agent `dev`, and the
+    """The held stack at $HOSTSIDE_HOLD_DIR (HOSTSIDE_HOLD=1 scripts/kvm_proof.sh): the broker's API as client `dev`, and the
     gateway's socket for the same caller."""
 
     def __init__(self, hold_dir):

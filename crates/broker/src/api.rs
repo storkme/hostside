@@ -50,13 +50,13 @@ const BRIDGE_PORT: u16 = 1080;
 /// Guest agent vsock control port (`H-13`, `Q-4`).
 const AGENT_PORT: u16 = 2500;
 
-/// One per listener. The listener fixes the agent (its socket and the peer's
+/// One per listener. The listener fixes the client (its socket and the peer's
 /// uid); nothing in a request can change it, and no header is read for it.
 #[derive(Clone)]
 pub struct Ctx {
     pub app: Arc<App>,
-    pub agent: Arc<str>,
-    /// The agent's uploads that may hold a body at once: as many as it may have sandboxes
+    pub client: Arc<str>,
+    /// The client's uploads that may hold a body at once: as many as it may have sandboxes
     /// (`workspaces_max`). A ceiling only: see the upload's own turn in `files_put`.
     pub uploads: Arc<tokio::sync::Semaphore>,
 }
@@ -122,7 +122,7 @@ struct Meta {
 /// The call's audit row (ADR-0009, `crate::audit`), written by its handler
 /// once the call has done what it asked: in the table alone, never logged.
 fn audit(ctx: &Ctx, meta: &mut Meta, kind: &'static str, cmd: Option<&str>, details: Value) {
-    ctx.app.audit(&ctx.agent, meta.sandbox.as_deref(), kind, cmd, details);
+    ctx.app.audit(&ctx.client, meta.sandbox.as_deref(), kind, cmd, details);
     meta.audited = true;
 }
 
@@ -139,8 +139,8 @@ impl Drop for Gone {
 }
 
 /// `call`, unless the client hangs up first (2026-11-14, the fence's second
-/// review, N1). Then `call` is dropped: its connection to the agent closes,
-/// and the agent's long-call slot it was holding comes back. Only for calls
+/// review, N1). Then `call` is dropped: its connection to the client closes,
+/// and the client's long-call slot it was holding comes back. Only for calls
 /// that only READ: a `wait` status, a logs stream's start, a file read's
 /// start. A call that changes something is never raced: `handle` lets it run
 /// to its end and record it. `None` is the hang-up.
@@ -231,19 +231,19 @@ async fn serve(
     let mut resp = match res {
         Ok(r) => r,
         Err(e) => {
-            let l = [("agent", &*ctx.agent), ("code", e.code)];
+            let l = [("client", &*ctx.client), ("code", e.code)];
             ctx.app.metrics.inc("hostside_refusals_total", &l);
             // A refused call is kept by its kind, its sandbox and its code
             // alone: never what it asked with (a secret-shaped argument
             // among them).
             if let Some(kind) = crate::audit::of_op(meta.op).filter(|_| !meta.audited) {
-                ctx.app.audit(&ctx.agent, meta.sandbox.as_deref(), kind, None, json!({"refused": e.code}));
+                ctx.app.audit(&ctx.client, meta.sandbox.as_deref(), kind, None, json!({"refused": e.code}));
             }
             if e.code == "broker_client_gone" {
                 // Nobody receives it: the log and the counter are its whole life.
-                info!(request_id = %meta.request_id, agent = %ctx.agent, op = meta.op, sandbox = ?meta.sandbox, "broker_client_gone: the client hung up; the read was dropped");
+                info!(request_id = %meta.request_id, client = %ctx.client, op = meta.op, sandbox = ?meta.sandbox, "broker_client_gone: the client hung up; the read was dropped");
             } else {
-                info!(request_id = %meta.request_id, agent = %ctx.agent, op = meta.op, code = e.code, sandbox = ?meta.sandbox, "refused");
+                info!(request_id = %meta.request_id, client = %ctx.client, op = meta.op, code = e.code, sandbox = ?meta.sandbox, "refused");
             }
             e.into_response()
         }
@@ -259,7 +259,7 @@ async fn serve(
     let streamed = resp.extensions().get::<Streamed>().is_some();
     let st = status.to_string();
     let l = [
-        ("agent", &*ctx.agent),
+        ("client", &*ctx.client),
         ("op", meta.op),
         ("status", st.as_str()),
     ];
@@ -274,11 +274,11 @@ async fn serve(
             .observe_new("hostside_request_seconds", &[("op", meta.op)], &crate::CALL_BUCKETS, took);
     }
     if !streamed {
-        info!(request_id = %meta.request_id, agent = %ctx.agent, op = meta.op, status, sandbox = ?meta.sandbox, "call");
+        info!(request_id = %meta.request_id, client = %ctx.client, op = meta.op, status, sandbox = ?meta.sandbox, "call");
         let out = resp.body().size_hint().exact().unwrap_or(0);
         let sandbox = meta.sandbox.as_deref();
         ctx.app.event(
-            &ctx.agent,
+            &ctx.client,
             meta.op,
             sandbox,
             status,
@@ -287,7 +287,7 @@ async fn serve(
             out,
         );
     } else {
-        info!(request_id = %meta.request_id, agent = %ctx.agent, op = meta.op, status, sandbox = ?meta.sandbox, "call: streaming");
+        info!(request_id = %meta.request_id, client = %ctx.client, op = meta.op, status, sandbox = ?meta.sandbox, "call: streaming");
     }
     resp
 }
@@ -369,10 +369,10 @@ async fn dispatch(
             meta.op = "list";
             let rows = {
                 let db = ctx.app.db();
-                db.rows(&format!("agent = ?1 AND {VISIBLE}"), params![&*ctx.agent])?
+                db.rows(&format!("agent = ?1 AND {VISIBLE}"), params![&*ctx.client])?
             };
             let live = live_map(ctx.app.as_ref(), &rows).await;
-            let a = ctx.app.agent(&ctx.agent);
+            let a = ctx.app.client(&ctx.client);
             let all: Vec<Value> = rows
                 .iter()
                 .map(|r| object(r, live.get(&r.id), a.has_caps() || !r.grant_names().is_empty()))
@@ -391,7 +391,7 @@ async fn dispatch(
             let id: i64 = id
                 .parse()
                 .map_err(|_| BrokerError::bad("notice ids are integers"))?;
-            match ctx.app.db().ack(&ctx.agent, id, now())? {
+            match ctx.app.db().ack(&ctx.client, id, now())? {
                 true => Ok(StatusCode::NO_CONTENT.into_response()),
                 false => Err(BrokerError::not_found("notice")),
             }
@@ -578,7 +578,7 @@ async fn live_of(app: &App, r: &Row) -> Live {
 }
 
 /// The live fields of many rows from one `GET /v1/vms` of each runner the
-/// rows are on (a sandbox stays on the runner its disk is on, so one agent's
+/// rows are on (a sandbox stays on the runner its disk is on, so one client's
 /// rows may be on several), and the pongs of those that run. A runner that
 /// does not answer leaves its rows' live fields unknown, as `live_of` does:
 /// never `missing`, which would show them `gone`.
@@ -619,7 +619,7 @@ async fn live_map(app: &App, rows: &[Row]) -> BTreeMap<i64, Live> {
         out.insert(r.id, live);
     }
     // All at once: a guest whose agent says nothing costs the call one `PONG_TIMEOUT`, however
-    // many of them there are (they are at most the agent's running sandboxes).
+    // many of them there are (they are at most the client's running sandboxes).
     let (ids, pongs): (Vec<i64>, Vec<_>) = pings.into_iter().unzip();
     for (id, p) in ids.into_iter().zip(futures_util::future::join_all(pongs).await) {
         if let Some(p) = p {
@@ -636,7 +636,7 @@ async fn live_map(app: &App, rows: &[Row]) -> BTreeMap<i64, Live> {
 async fn reply(app: &App, id: i64) -> Result<Response, BrokerError> {
     let row = app.row(id)?;
     let live = live_of(app, &row).await;
-    let show_grants = app.agent_has_caps(&row.agent) || !row.grant_names().is_empty();
+    let show_grants = app.client_has_caps(&row.client) || !row.grant_names().is_empty();
     Ok(Json(object(&row, Some(&live), show_grants)).into_response())
 }
 
@@ -714,11 +714,11 @@ async fn create(ctx: &Ctx, meta: &mut Meta, body: Body) -> Result<Response, Brok
     // `hostside_create_seconds`: from here to the guest running.
     let asked = Instant::now();
     let app = &ctx.app;
-    let a = app.agent(&ctx.agent);
+    let a = app.client(&ctx.client);
     let (m, n) = read_json(body, true).await?;
     meta.bytes_in = n;
-    let plan = rules::plan_create(&app.cfg, &ctx.agent, &app.secrets, &m)?;
-    let runner = app.runner(&ctx.agent);
+    let plan = rules::plan_create(&app.cfg, &ctx.client, &app.secrets, &m)?;
+    let runner = app.runner(&ctx.client);
 
     let cap_enabled = a.has_caps();
     // F-22: take the source sandbox's turn lock before reading its state so a
@@ -726,9 +726,9 @@ async fn create(ctx: &Ctx, meta: &mut Meta, body: Body) -> Result<Response, Brok
     let src_held = match &plan.source_from {
         Some(from) => {
             let cond = format!("agent = ?1 AND name = ?2 AND {LIVE} AND persistent = 1 AND vm_id IS NOT NULL");
-            let src = app.db().one(&cond, params![&*ctx.agent, from])?.ok_or_else(|| {
+            let src = app.db().one(&cond, params![&*ctx.client, from])?.ok_or_else(|| {
                 BrokerError::not_owner(
-                    "source.from is not one of this agent's persistent sandboxes",
+                    "source.from is not one of this client's persistent sandboxes",
                 )
             })?;
             Some(app.lock(src.id).await)
@@ -742,9 +742,9 @@ async fn create(ctx: &Ctx, meta: &mut Meta, body: Body) -> Result<Response, Brok
         let (copy_of, tainted, revoked, disk_mb) = match &plan.source_from {
             Some(from) => {
                 let cond = format!("agent = ?1 AND name = ?2 AND {LIVE} AND persistent = 1 AND vm_id IS NOT NULL");
-                let src = db.one(&cond, params![&*ctx.agent, from])?.ok_or_else(|| {
+                let src = db.one(&cond, params![&*ctx.client, from])?.ok_or_else(|| {
                     BrokerError::not_owner(
-                        "source.from is not one of this agent's persistent sandboxes",
+                        "source.from is not one of this client's persistent sandboxes",
                     )
                 })?;
                 // Under the source's turn: a copy of a held workspace would be a
@@ -771,14 +771,14 @@ async fn create(ctx: &Ctx, meta: &mut Meta, body: Body) -> Result<Response, Brok
             }
             None => (None, false, false, plan.disk_mb),
         };
-        app.check_caps(&db, &ctx.agent, plan.vcpus, plan.persistent)?;
+        app.check_caps(&db, &ctx.client, plan.vcpus, plan.persistent)?;
         let n = db.next_id()?;
         let vm_id = format!("v-{}-{n}", db.tag());
         let s = db.next_id()?;
         let sid = format!("s-{s}");
         let env: Value = plan.env.iter().map(|(k, v)| (k.clone(), json!(v))).collect::<Map<_, _>>().into();
         let (id, name) = db.insert_starting(
-            &ctx.agent,
+            &ctx.client,
             plan.task.as_deref(),
             &sid,
             &plan.profile_name,
@@ -825,7 +825,7 @@ async fn create(ctx: &Ctx, meta: &mut Meta, body: Body) -> Result<Response, Brok
         cap_enabled,
         principal: cap_enabled.then(|| {
             json!({
-                "agent": &*ctx.agent,
+                "client": &*ctx.client,
                 "sandbox": &name,
                 "session": &sid,
             })
@@ -847,7 +847,7 @@ async fn create(ctx: &Ctx, meta: &mut Meta, body: Body) -> Result<Response, Brok
         }
         Err(e) => {
             app.db().set_status(id, "failed")?;
-            return Err(runner::map_create_err(e, &ctx.agent, &name, &plan.grants, &runner.name));
+            return Err(runner::map_create_err(e, &ctx.client, &name, &plan.grants, &runner.name));
         }
     };
     let t = now();
@@ -860,7 +860,7 @@ async fn create(ctx: &Ctx, meta: &mut Meta, body: Body) -> Result<Response, Brok
                     guest.deadline_ms, guest.work, rules::SANDBOX_CWD, id],
         )?;
     }
-    app.observe_create(&ctx.agent, asked.elapsed().as_secs_f64());
+    app.observe_create(&ctx.client, asked.elapsed().as_secs_f64());
     let row = app.row(id)?;
 
     // Then over `open`: the sandbox's directory, and the clone.
@@ -929,20 +929,20 @@ async fn create(ctx: &Ctx, meta: &mut Meta, body: Body) -> Result<Response, Brok
         }
     }
     let row = app.row(id)?;
-    info!(agent = %ctx.agent, sandbox = %name, profile = %plan.profile_name, persistent = plan.persistent, "created");
+    info!(client = %ctx.client, sandbox = %name, profile = %plan.profile_name, persistent = plan.persistent, "created");
     if tainted && (plan.profile != Profile::DenyAll || a.has_egress_grant(&plan.grants)) {
         let how = if plan.profile != Profile::DenyAll {
             "created off deny-all from a tainted sandbox"
         } else {
             "created with egress grants from a tainted sandbox"
         };
-        app.tainted_open(&ctx.agent, &name, &plan.profile_name, how);
+        app.tainted_open(&ctx.client, &name, &plan.profile_name, how);
     }
-    // The client hung up before it could hear the name, so its agent can't
+    // The client hung up before it could hear the name, so its client can't
     // know this sandbox exists: deleted, rather than left to idle and (if
     // persistent) be kept. The lock is still held.
     let undone = meta.gone.load(Ordering::SeqCst);
-    // What an agent supplies as a string is cut (`audit::put`): the row is bounded.
+    // What a client supplies as a string is cut (`audit::put`): the row is bounded.
     let mut details = json!({
         "profile": plan.profile_name, "persistent": plan.persistent, "vcpus": plan.vcpus,
         "mem_mb": plan.mem_mb, "disk_mb": disk_mb, "timeout_ms": plan.timeout_ms,
@@ -971,10 +971,10 @@ async fn create(ctx: &Ctx, meta: &mut Meta, body: Body) -> Result<Response, Brok
     }
     audit(ctx, meta, kind::CREATE, None, details);
     if undone {
-        warn!(agent = %ctx.agent, sandbox = %name, "created, but the client had hung up before the answer; deleting it");
-        let l = [("agent", &*ctx.agent)];
+        warn!(client = %ctx.client, sandbox = %name, "created, but the client had hung up before the answer; deleting it");
+        let l = [("client", &*ctx.client)];
         app.metrics.inc("hostside_creates_undone_total", &l);
-        app.event(&ctx.agent, "create_undone", Some(&name), 200, None, 0, 0);
+        app.event(&ctx.client, "create_undone", Some(&name), 200, None, 0, 0);
         if let Err(e) = app.delete_row(&row, crate::end::CREATE_UNDONE).await {
             warn!(sandbox = %name, code = e.code, "could not delete it; the sweep stops it once idle");
         }
@@ -1030,7 +1030,7 @@ async fn sandbox_op(
         return network(ctx, meta, name).await;
     }
     let app = &ctx.app;
-    let row = app.own(&ctx.agent, name)?;
+    let row = app.own(&ctx.client, name)?;
     meta.sandbox = Some(row.name.clone());
     app.touch(row.id);
     // A command's id, valid and the sandbox's own. `daemon` is no command's: it is the
@@ -1100,7 +1100,7 @@ async fn sandbox_op(
             let session = row.session_id.as_deref().filter(|_| row.status == "running");
             audit(ctx, meta, kind::STOP, None, json!({"was": row.status, "session": session}));
             let stopped_row = app.row(row.id)?;
-            let show_grants = app.agent(&ctx.agent).has_caps() || !stopped_row.grant_names().is_empty();
+            let show_grants = app.client(&ctx.client).has_caps() || !stopped_row.grant_names().is_empty();
             let mut o = object(&stopped_row, live.as_ref(), show_grants);
             o["usage"] = usage;
             return Ok(Json(o).into_response());
@@ -1124,12 +1124,12 @@ async fn sandbox_op(
                     }
                 }
                 // Checked and written under one guard: two calls on different sandboxes of the
-                // agent cannot both take the last place.
+                // client cannot both take the last place.
                 let db = app.db();
                 if on {
-                    app.check_protect_cap(&db, &row.agent)?;
+                    app.check_protect_cap(&db, &row.client)?;
                 } else {
-                    app.check_unprotect_cap(&db, &row.agent)?;
+                    app.check_unprotect_cap(&db, &row.client)?;
                 }
                 db.set_protected(row.id, on)?;
             }
@@ -1148,7 +1148,7 @@ async fn sandbox_op(
     }
     // Everything else needs a running guest: logs and files live in it.
     let sid = session(&row)?;
-    let a = app.agent(&ctx.agent);
+    let a = app.client(&ctx.client);
     let cmd = match rest {
         ["commands", _, ..] => Some(cmd_id()?),
         _ => None,
@@ -1257,7 +1257,7 @@ async fn sandbox_op(
                     if app.stop_row(&row, crate::end::CUT_NETWORK).await {
                         let body = json!({"type": "stopped", "reason": "sweep", "sandbox": row.name,
                                           "persistent": row.persistent});
-                        app.notice(&row.agent, body);
+                        app.notice(&row.client, body);
                         app.after_stop(&row).await;
                     } else if let Some(state) = app.runner_of(&row)?.get(row.vm_id.as_deref().unwrap_or("")).await.ok().map(|g| g.state).filter(|s| s != "running") {
                         // The runner ends a guest whose proxy did not confirm a swap itself (its
@@ -1277,7 +1277,7 @@ async fn sandbox_op(
             // The clock runs from when the network last left deny-all, and the
             // limit it is held against is the new profile's own (`open_secs`, else
             // the sweep's). A warning given under another limit is given again.
-            let same_limit = app.cfg.open_limit(&ctx.agent, &row.profile) == app.cfg.open_limit(&ctx.agent, &name);
+            let same_limit = app.cfg.open_limit(&ctx.client, &row.profile) == app.cfg.open_limit(&ctx.client, &name);
             let since = (new != Profile::DenyAll).then(|| row.net_since.unwrap_or_else(crate::now));
             app.db().conn.execute(
                 "UPDATE sandboxes SET profile = ?1, net_since = ?2,
@@ -1285,8 +1285,8 @@ async fn sandbox_op(
                  WHERE id = ?3",
                 params![name, since, row.id, same_limit],
             )?;
-            if row.tainted && !app.off_deny_all(&ctx.agent, &row.profile) && since.is_some() {
-                app.tainted_open(&ctx.agent, &row.name, &name, "moved off deny-all");
+            if row.tainted && !app.off_deny_all(&ctx.client, &row.profile) && since.is_some() {
+                app.tainted_open(&ctx.client, &row.name, &name, "moved off deny-all");
             }
             audit(ctx, meta, kind::PROFILE, None, json!({"from": row.profile, "to": name}));
             reply(app, row.id).await
@@ -1339,7 +1339,7 @@ async fn sandbox_op(
                     if matches!(e, RunnerError::Refused { ref code, .. } if code == "grant_refused") {
                         return Err(runner::map_grant_refused(
                             e,
-                            &ctx.agent,
+                            &ctx.client,
                             &row.name,
                             &next,
                             &row.runner.clone().unwrap_or_default(),
@@ -1354,7 +1354,7 @@ async fn sandbox_op(
                     if app.stop_row(&row, crate::end::CUT_NETWORK).await {
                         let body = json!({"type": "stopped", "reason": "sweep", "sandbox": row.name,
                                           "persistent": row.persistent});
-                        app.notice(&row.agent, body);
+                        app.notice(&row.client, body);
                         app.after_stop(&row).await;
                     }
                     return Err(app.runner_err(&row, e, "a grants change"));
@@ -1362,7 +1362,7 @@ async fn sandbox_op(
             }
             app.db().set_grants_scoped(row.id, &next, &scopes)?;
             if row.tainted && !a.has_egress_grant(&cur) && a.has_egress_grant(&next) {
-                app.tainted_open(&ctx.agent, &row.name, &row.profile, "added egress grant");
+                app.tainted_open(&ctx.client, &row.name, &row.profile, "added egress grant");
             }
             let mut details = json!({"from": cur, "to": next});
             if scopes != cur_scopes {
@@ -1383,7 +1383,7 @@ async fn sandbox_op(
             // is read only by the one whose turn it is: a body is kept in memory until the
             // guest has it, and the guest sets that pace, so each sandbox holds one body at
             // most and an upload waits (its body unread) on nothing but its own sandbox's.
-            // The agent's count after it is a ceiling, as many as it may have sandboxes: its
+            // The client's count after it is a ceiling, as many as it may have sandboxes: its
             // guests cannot take it all, since each holds one place at most and they are
             // fewer than that with another sandbox to upload to. It holds only against a
             // client that keeps sending bodies for sandboxes it has since stopped or deleted.
@@ -1415,20 +1415,20 @@ async fn sandbox_op(
                 }
                 // Recorded before the write, so one that fails part-way still counts.
                 if a.uploads_taint && app.db().taint(row.id)? {
-                    info!(agent = %ctx.agent, sandbox = %row.name, "tainted: an upload from its agent");
-                    let off_deny = app.off_deny_all(&ctx.agent, &row.profile);
+                    info!(client = %ctx.client, sandbox = %row.name, "tainted: an upload from its client");
+                    let off_deny = app.off_deny_all(&ctx.client, &row.profile);
                     if off_deny || a.has_egress_grant(&row.grant_names()) {
                         let how = if off_deny {
                             "an upload while off deny-all"
                         } else {
                             "an upload while holding an egress grant"
                         };
-                        app.tainted_open(&ctx.agent, &row.name, &row.profile, how);
+                        app.tainted_open(&ctx.client, &row.name, &row.profile, how);
                     }
                 }
                 row
             };
-            // In use while the agent has it, as a file read is: the sandbox is not idle.
+            // In use while the client has it, as a file read is: the sandbox is not idle.
             let _in_use = InUse::begin(app, row.id);
             let dest = rules::resolve_path(cwd.as_deref().or(row.cwd.as_deref()), "");
             let put = proto::FilesPut {
@@ -1464,9 +1464,9 @@ async fn sandbox_op(
                 .text("path")?
                 .ok_or_else(|| BrokerError::bad("path is required"))?;
             let full = rules::resolve_path(q.text("cwd")?.or(row.cwd.as_deref()), path);
-            // Streamed for as long as the agent reads: a long call. It only
-            // reads, so a hang-up before the agent answers drops it.
-            let slot = app.long_call(&ctx.agent)?;
+            // Streamed for as long as the client reads: a long call. It only
+            // reads, so a hang-up before the client answers drops it.
+            let slot = app.long_call(&ctx.client)?;
             let app2 = app.clone();
             let row2 = row.clone();
             let path = full.clone();
@@ -1636,7 +1636,7 @@ async fn stream(
         BrokerError::bad("stream requires an HTTP/1.1 upgradeable connection")
     })?;
     let app = &ctx.app;
-    let slot = app.long_call(&ctx.agent)?;
+    let slot = app.long_call(&ctx.client)?;
     let app2 = app.clone();
     let row2 = row.clone();
     let req2 = connect_req.clone();
@@ -1674,11 +1674,11 @@ async fn stream(
     drop(body);
 
     let app_relay = app.clone();
-    let agent_name = ctx.agent.clone();
+    let client_name = ctx.client.clone();
     let sandbox_name = row.name.clone();
     let row_id = row.id;
     tokio::spawn(async move {
-        relay_stream(on_upgrade, ag, app_relay, agent_name, sandbox_name, row_id, slot).await;
+        relay_stream(on_upgrade, ag, app_relay, client_name, sandbox_name, row_id, slot).await;
     });
 
     let mut resp = Response::new(Body::empty());
@@ -1693,7 +1693,7 @@ async fn stream(
 
 struct StreamFinish {
     app: Arc<App>,
-    agent: Arc<str>,
+    client: Arc<str>,
     sandbox: String,
     bytes_in: Arc<AtomicU64>,
     bytes_out: Arc<AtomicU64>,
@@ -1705,7 +1705,7 @@ impl Drop for StreamFinish {
     fn drop(&mut self) {
         let status = if self.upgraded { 101 } else { 502 };
         self.app.event(
-            &self.agent,
+            &self.client,
             "stream",
             Some(&self.sandbox),
             status,
@@ -1737,7 +1737,7 @@ async fn relay_stream(
     on_upgrade: OnUpgrade,
     ag: Agent,
     app: Arc<App>,
-    agent_name: Arc<str>,
+    client_name: Arc<str>,
     sandbox: String,
     row_id: i64,
     slot: tokio::sync::OwnedSemaphorePermit,
@@ -1746,7 +1746,7 @@ async fn relay_stream(
     let bytes_out = Arc::new(AtomicU64::new(0));
     let mut fin = StreamFinish {
         app: app.clone(),
-        agent: agent_name,
+        client: client_name,
         sandbox,
         bytes_in: bytes_in.clone(),
         bytes_out: bytes_out.clone(),
@@ -1756,11 +1756,11 @@ async fn relay_stream(
     let upgraded = match tokio::time::timeout(crate::runner::OPEN_TIMEOUT, on_upgrade).await {
         Ok(Ok(u)) => u,
         Ok(Err(e)) => {
-            warn!(agent = %fin.agent, sandbox = %fin.sandbox, error = %e, "stream upgrade failed");
+            warn!(client = %fin.client, sandbox = %fin.sandbox, error = %e, "stream upgrade failed");
             return;
         }
         Err(_) => {
-            warn!(agent = %fin.agent, sandbox = %fin.sandbox, "stream upgrade timed out");
+            warn!(client = %fin.client, sandbox = %fin.sandbox, "stream upgrade timed out");
             return;
         }
     };
@@ -2028,11 +2028,11 @@ async fn command(
     body: Body,
 ) -> Result<Response, BrokerError> {
     let app = &ctx.app;
-    let a = app.agent(&ctx.agent);
+    let a = app.client(&ctx.client);
     let (m, n) = read_json(body, false).await?;
     meta.bytes_in = n;
     let plan = rules::plan_command(a, &app.secrets, &m)?;
-    app.check_cpu(&app.db(), &ctx.agent)?;
+    app.check_cpu(&app.db(), &ctx.client)?;
     // As the exec below has it: a guest whose workspace is not known to be `rw` (none
     // recorded, as an older row) runs a plain exec, which keeps no log to detach from.
     if plan.detach && row.work.as_deref() != Some("rw") {
@@ -2051,7 +2051,7 @@ async fn command(
     // Attached, the stream lasts as long as the command: a long call, its
     // slot taken before the agent is asked so a stream never runs uncounted.
     // Detached, nothing is held: the broker's watcher takes no slot.
-    let slot = if plan.detach { None } else { Some(app.long_call(&ctx.agent)?) };
+    let slot = if plan.detach { None } else { Some(app.long_call(&ctx.client)?) };
     let cwd = plan.cwd.clone().unwrap_or_else(|| row.cwd.clone().unwrap_or_else(|| rules::SANDBOX_CWD.into()));
     let cid = {
         let mut db = app.db();
@@ -2066,7 +2066,7 @@ async fn command(
     // secret-shaped argument was refused by `plan_command`, and a guest that
     // would not open leaves only the refusal's code, `serve`), and from the
     // first byte sent a command that may have run is recorded. Its env by its
-    // names; what an agent supplies is bounded (`audit::argv`, `audit::put`).
+    // names; what a client supplies is bounded (`audit::argv`, `audit::put`).
     // An end already recorded (a stop raced it) is in it from the first; a
     // later one is filled in by `App::end_command`, under the same lock. The
     // agent's answer sets the outcome below if it is a refusal or never came
@@ -2092,7 +2092,7 @@ async fn command(
         if let Some(c) = db.command_on(&cid, row.id).ok().flatten().filter(|c| c.status != "running") {
             details.extend(crate::audit::command_end(&c));
         }
-        App::audit_in(&db, &ctx.agent, Some(&row.name), kind::COMMAND, Some(&cid), Value::Object(details));
+        App::audit_in(&db, &ctx.client, Some(&row.name), kind::COMMAND, Some(&cid), Value::Object(details));
     };
     // The create's env under the command's.
     let mut env = row.env_map();
@@ -2162,7 +2162,7 @@ async fn command(
             app.end_command(&cid, None, None, false, false, false, false);
             let line = json!({"exit_code": null, "duration_ms": 0});
             if plan.detach {
-                app.notice(&ctx.agent, json!({"type": "done", "action": "cmd_finished", "sandbox": row.name, "cmd": cid, "exit_code": null}));
+                app.notice(&ctx.client, json!({"type": "done", "action": "cmd_finished", "sandbox": row.name, "cmd": cid, "exit_code": null}));
                 return Ok(with_command_id(Json(json!({"id": cid, "status": "finished", "exit_code": null})).into_response(), &cid));
             }
             return Ok(with_command_id(one_line(ctx, row, n, slot.unwrap(), line), &cid));
@@ -2196,7 +2196,7 @@ async fn command(
                     }
                 }
                 if let Some(w) = watch.take() {
-                    app.spawn_watcher(ctx.agent.to_string(), row.clone(), cid.clone(), false, w);
+                    app.spawn_watcher(ctx.client.to_string(), row.clone(), cid.clone(), false, w);
                 }
                 kill_quietly(app, row, &cid);
             }
@@ -2229,7 +2229,7 @@ async fn command(
             app.arm_timeout(&cid, row.id, at);
         }
         if let Some(w) = watch.take() {
-            app.spawn_watcher(ctx.agent.to_string(), row.clone(), cid.clone(), plan.detach, w);
+            app.spawn_watcher(ctx.client.to_string(), row.clone(), cid.clone(), plan.detach, w);
         }
         if plan.detach {
             // The agent's connection is an attach from the first byte:
@@ -2311,10 +2311,10 @@ async fn command_get(
     let Some(secs) = wait.filter(|_| c.status == "running" && row.status == "running") else {
         return Ok(Json(command_object(&c)).into_response());
     };
-    // While it waits, the sandbox is in use and the agent holds a long
+    // While it waits, the sandbox is in use and the client holds a long
     // call's slot, given back when the answer comes or the client hangs up
     // (it only reads; the command runs on).
-    let _slot = app.long_call(&ctx.agent)?;
+    let _slot = app.long_call(&ctx.client)?;
     app.begin_use(row.id);
     // A guest whose workspace keeps no log ran it as a plain exec, which the
     // agent cannot be asked about: its stream records the end, and the table
@@ -2396,7 +2396,7 @@ async fn resume(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Value>) -> 
     }
     let vm_id = row.vm_id.clone().ok_or_else(|| BrokerError::not_running(&row.name, "gone"))?;
     let runner = app.runner_of(&row)?;
-    let a = app.agent(&row.agent);
+    let a = app.client(&row.client);
     // `disk_mib` is the name since 2026-12-06; `disk_mb` the old one, kept for now.
     if m.keys().any(|k| !matches!(k.as_str(), "disk_mb" | "disk_mib" | "grants" | "grant_set" | "narrow")) {
         return Err(BrokerError::bad(
@@ -2438,7 +2438,7 @@ async fn resume(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Value>) -> 
             let max = a.disk_mib_max;
             if mb > max {
                 return Err(BrokerError::quota_cap(
-                    format!("{mb} MiB of disk is over {}'s disk_mib_max ({max})", row.agent),
+                    format!("{mb} MiB of disk is over {}'s disk_mib_max ({max})", row.client),
                     cap::DISK,
                     None,
                 ));
@@ -2459,10 +2459,10 @@ async fn resume(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Value>) -> 
             // Checked and claimed under one guard: between the two, another resume (or a
             // create) of the same cap group would pass the same check.
             let mut db = app.db();
-            app.check_resume_caps(&db, &row.agent)?;
+            app.check_resume_caps(&db, &row.client)?;
             #[cfg(feature = "test-hooks")]
             app.resume_pause();
-            db.resuming.insert(row.id, (row.agent.clone(), row.vcpus));
+            db.resuming.insert(row.id, (row.client.clone(), row.vcpus));
             drop(db);
             Some(Resuming(app, row.id))
         }
@@ -2526,7 +2526,7 @@ async fn resume(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Value>) -> 
                     if matches!(e, RunnerError::Refused { ref code, .. } if code == "grant_refused") {
                         return Err(runner::map_grant_refused(
                             e,
-                            &row.agent,
+                            &row.client,
                             &row.name,
                             &active_grants,
                             &row.runner.clone().unwrap_or_default(),
@@ -2538,7 +2538,7 @@ async fn resume(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Value>) -> 
                     if app.stop_row(&row, crate::end::CUT_NETWORK).await {
                         let body = json!({"type": "stopped", "reason": "sweep", "sandbox": row.name,
                                           "persistent": row.persistent});
-                        app.notice(&row.agent, body);
+                        app.notice(&row.client, body);
                         app.after_stop(&row).await;
                     }
                     return Err(app.runner_err(&row, e, "a resume"));
@@ -2560,7 +2560,7 @@ async fn resume(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Value>) -> 
             cap_enabled,
             principal: cap_enabled.then(|| {
                 json!({
-                    "agent": &row.agent,
+                    "client": &row.client,
                     "sandbox": &row.name,
                     "session": sid.as_deref().unwrap_or(""),
                 })
@@ -2600,7 +2600,7 @@ async fn resume(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Value>) -> 
         } else {
             "resumed with egress grants"
         };
-        app.tainted_open(&row.agent, &row.name, &pname, how);
+        app.tainted_open(&row.client, &row.name, &pname, how);
     }
     info!(sandbox = %row.name, profile = %pname, "resumed");
     let mut details = json!({"was": row.status, "profile": pname, "disk_mb": grow_to});
@@ -2645,7 +2645,7 @@ impl Drop for InUse<'_> {
 /// that had it first may have changed the row, or deleted it.
 async fn locked(ctx: &Ctx, row: &Row) -> Result<(OwnedMutexGuard<()>, Row), BrokerError> {
     let held = ctx.app.lock(row.id).await;
-    Ok((held, ctx.app.own(&ctx.agent, &row.name)?))
+    Ok((held, ctx.app.own(&ctx.client, &row.name)?))
 }
 
 /// The sandbox's running session, or `broker_not_running`.
@@ -2681,7 +2681,7 @@ async fn fill_legacy_times(app: &App, row: &Row) -> Result<(), BrokerError> {
 
 /// How much longer the running session may be extended. A session's whole
 /// lifetime, from its start to its expiry across every extend, stays within
-/// the agent's `timeout_max_ms`; a resume starts a new session and a new
+/// the client's `timeout_max_ms`; a resume starts a new session and a new
 /// lifetime. With no room left, `broker_quota` (`cap: lifetime`). The caller has run
 /// `fill_legacy_times` and checked the session has not already expired.
 async fn lifetime_left(app: &App, row: &Row) -> Result<u64, BrokerError> {
@@ -2691,7 +2691,7 @@ async fn lifetime_left(app: &App, row: &Row) -> Result<u64, BrokerError> {
             "the runner didn't say when the session started or times out",
         ));
     };
-    let max = app.agent(&row.agent).timeout_max_ms as i64;
+    let max = app.client(&row.client).timeout_max_ms as i64;
     match max - (end - start) {
         left if left > 0 => Ok(left as u64),
         _ => Err(BrokerError::quota_cap(
@@ -2763,8 +2763,8 @@ async fn logs(
     };
     let attach = proto::Attach { id: cid.clone(), offset: tail.is_none().then_some(0), tail };
     // Streamed until the command ends: a long call. It only reads, so a
-    // hang-up before the agent answers drops it.
-    let slot = app.long_call(&ctx.agent)?;
+    // hang-up before the client answers drops it.
+    let slot = app.long_call(&ctx.client)?;
     let app2 = app.clone();
     let row2 = row.clone();
     let opened = async move {
@@ -2801,7 +2801,7 @@ async fn logs(
 /// `GET …/console`, `?tail_bytes=N` (SPEC.md, *The console*): the sandbox's serial console
 /// as the runner keeps it, a snapshot, in a command's line shapes: `{"stream": "console",
 /// "data"}` lines, then `{"cut": bool}`, the last line, which a stream that broke lacks. The
-/// caller's own sandbox alone (another agent's is none): one it can see, or one deleted whose
+/// caller's own sandbox alone (another client's is none): one it can see, or one deleted whose
 /// `logs_until` has not passed. A read of what the runner should keep and does not (its pool
 /// dropped it early) is `broker_logs_gone`. A long call, as a file read is. The bytes are
 /// guest content: passed on, never logged, never in a notice.
@@ -2818,7 +2818,7 @@ async fn console(ctx: &Ctx, meta: &mut Meta, name: &str, q: &Query) -> Result<Re
         .db()
         .one(
             &format!("agent = ?1 AND name = ?2 AND ({VISIBLE} OR (status = 'deleted' AND logs_until > ?3))"),
-            params![&*ctx.agent, name, now()],
+            params![&*ctx.client, name, now()],
         )?
         .ok_or_else(|| BrokerError::not_found("sandbox"))?;
     meta.sandbox = Some(row.name.clone());
@@ -2829,7 +2829,7 @@ async fn console(ctx: &Ctx, meta: &mut Meta, name: &str, q: &Query) -> Result<Re
     }
     let id = row.vm_id.clone().ok_or_else(|| BrokerError::not_found("sandbox"))?;
     let runner = app.runner_of(&row)?;
-    let slot = app.long_call(&ctx.agent)?;
+    let slot = app.long_call(&ctx.client)?;
     let read = meta
         .timings
         .timed("runner", async { unless_gone(&meta.hangup, runner.console(&id, tail)).await })
@@ -2863,7 +2863,7 @@ async fn network(ctx: &Ctx, meta: &mut Meta, name: &str) -> Result<Response, Bro
         .db()
         .one(
             &format!("agent = ?1 AND name = ?2 AND ({VISIBLE} OR (status = 'deleted' AND logs_until > ?3))"),
-            params![&*ctx.agent, name, now()],
+            params![&*ctx.client, name, now()],
         )?
         .ok_or_else(|| BrokerError::not_found("sandbox"))?;
     meta.sandbox = Some(row.name.clone());
@@ -2874,8 +2874,8 @@ async fn network(ctx: &Ctx, meta: &mut Meta, name: &str) -> Result<Response, Bro
     let id = row.vm_id.clone().ok_or_else(|| BrokerError::not_found("sandbox"))?;
     let runner = app.runner_of(&row)?;
     // A read the runner answers may wait for a session's end (two minutes at the most): a
-    // long call, as the console's is, so an agent cannot stack them.
-    let _slot = app.long_call(&ctx.agent)?;
+    // long call, as the console's is, so a client cannot stack them.
+    let _slot = app.long_call(&ctx.client)?;
     let read = meta
         .timings
         .timed("runner", async { unless_gone(&meta.hangup, runner.network(&id)).await })
@@ -3016,10 +3016,10 @@ enum Kind {
 }
 
 /// Written when a streamed response ends, however it ends: the event, the
-/// sandbox released for the idle rule, and the agent's long-call slot freed.
+/// sandbox released for the idle rule, and the client's long-call slot freed.
 struct Finish {
     app: Arc<App>,
-    agent: Arc<str>,
+    client: Arc<str>,
     op: &'static str,
     row_id: i64,
     sandbox: String,
@@ -3042,10 +3042,10 @@ impl Finish {
         slot: tokio::sync::OwnedSemaphorePermit,
     ) -> Self {
         ctx.app.begin_use(row.id);
-        let (app, agent, sandbox) = (ctx.app.clone(), ctx.agent.clone(), row.name.clone());
+        let (app, client, sandbox) = (ctx.app.clone(), ctx.client.clone(), row.name.clone());
         Finish {
             app,
-            agent,
+            client,
             op,
             row_id: row.id,
             sandbox,
@@ -3066,7 +3066,7 @@ impl Drop for Finish {
         self.app.end_use(self.row_id);
         let sb = Some(self.sandbox.as_str());
         self.app.event(
-            &self.agent,
+            &self.client,
             self.op,
             sb,
             200,
@@ -3097,10 +3097,10 @@ fn raw_stream(
     let fin = Arc::new(std::sync::Mutex::new(Finish::new(ctx, "files_get", row, 0, slot)));
     let cap = ctx.app.cfg.limits.stream_byte_cap;
     let app = ctx.app.clone();
-    let agent = ctx.agent.clone();
+    let client = ctx.client.clone();
     let sandbox = row.name.clone();
     let s = futures_util::stream::unfold(ag, move |mut ag| {
-        let (fin, app, agent, sandbox) = (fin.clone(), app.clone(), agent.clone(), sandbox.clone());
+        let (fin, app, client, sandbox) = (fin.clone(), app.clone(), client.clone(), sandbox.clone());
         async move {
             let frame = ag.recv().await;
             let next = ag;
@@ -3109,7 +3109,7 @@ fn raw_stream(
                     let mut f = fin.lock().unwrap_or_else(|e| e.into_inner());
                     if f.sent + payload.len() as u64 > cap {
                         drop(f);
-                        let l = [("agent", agent.as_ref()), ("op", "files_get")];
+                        let l = [("client", client.as_ref()), ("op", "files_get")];
                         app.metrics.inc("hostside_stream_truncated_total", &l);
                         warn!(sandbox = %sandbox, cap, "file read aborted at the byte cap");
                         return Some((Err(std::io::Error::other("byte cap reached")), next));
@@ -3176,7 +3176,7 @@ struct Lines {
     agent: Agent,
     /// The sandbox and the command, for the kill at the cap and the record.
     app: Arc<App>,
-    agent_name: Arc<str>,
+    client_name: Arc<str>,
     sandbox: String,
     cid: String,
     /// The bytes of an unfinished character, per stream (stdout, stderr).
@@ -3253,7 +3253,7 @@ impl Lines {
     /// read and leaves what it reads running.
     async fn capped(&mut self) {
         let (app, sb) = (self.app.clone(), self.sandbox.clone());
-        let l = [("agent", &*self.agent_name), ("op", self.fin.op)];
+        let l = [("client", &*self.client_name), ("op", self.fin.op)];
         app.metrics.inc("hostside_stream_truncated_total", &l);
         // A log is a read of what the guest keeps, not a command: nothing is killed,
         // the read alone ends. The daemon's log says so by name.
@@ -3317,7 +3317,7 @@ impl Lines {
             return self.capped().await;
         }
         if capped {
-            let l = [("agent", &*self.agent_name), ("op", self.fin.op)];
+            let l = [("client", &*self.client_name), ("op", self.fin.op)];
             self.app.metrics.inc("hostside_stream_truncated_total", &l);
             let msg = "the command's log reached its cap; the command was killed";
             return self.last(json!({"error": {"code": "broker_stream_cap", "message": msg}}));
@@ -3379,7 +3379,7 @@ fn lines(
     let st = Lines {
         agent,
         app: ctx.app.clone(),
-        agent_name: ctx.agent.clone(),
+        client_name: ctx.client.clone(),
         sandbox: row.name.clone(),
         cid: cid.to_string(),
         carry: [Vec::new(), Vec::new()],
@@ -3449,29 +3449,29 @@ async fn notices(ctx: &Ctx, q: &Query) -> Result<Response, BrokerError> {
             .map_err(|_| BrokerError::bad("wait is whole seconds"))?
             .min(NOTICE_WAIT_MAX),
     };
-    let notify = &ctx.app.notify[&*ctx.agent];
+    let notify = &ctx.app.notify[&*ctx.client];
     let woken = notify.notified();
     tokio::pin!(woken);
     woken.as_mut().enable();
-    let mut list = ctx.app.db().unacked(&ctx.agent)?;
+    let mut list = ctx.app.db().unacked(&ctx.client)?;
     if list.is_empty() && wait > 0 {
         let _ = tokio::time::timeout(Duration::from_secs(wait), woken).await;
-        list = ctx.app.db().unacked(&ctx.agent)?;
+        list = ctx.app.db().unacked(&ctx.client)?;
     }
     Ok(Json(json!({"notices": list})).into_response())
 }
 
 /// `/v1/status`, with the spec's stable keys. Caps that don't apply are null.
 async fn status(ctx: &Ctx) -> Result<Response, BrokerError> {
-    let (app, agent) = (&ctx.app, &*ctx.agent);
-    let (a, b) = (app.agent(agent), app.cfg.budget(agent));
-    let members = app.cfg.budget_agents(agent);
-    let all: Vec<&str> = app.cfg.agents.keys().map(String::as_str).collect();
+    let (app, client) = (&ctx.app, &*ctx.client);
+    let (a, b) = (app.client(client), app.cfg.budget(client));
+    let members = app.cfg.budget_clients(client);
+    let all: Vec<&str> = app.cfg.clients.keys().map(String::as_str).collect();
     let t = now();
     let (m, d) = (month(t), day(t));
     let (rows, disk_bytes, workspaces, protected, cpu, group_cpu, today, pool) = {
         let db = app.db();
-        let rows = db.rows(&format!("agent = ?1 AND {VISIBLE}"), params![agent])?;
+        let rows = db.rows(&format!("agent = ?1 AND {VISIBLE}"), params![client])?;
         let workspaces = rows
             .iter()
             .filter(|r| matches!(r.status.as_str(), "starting" | "running" | "stopped") && r.vm_id.is_some())
@@ -3491,7 +3491,7 @@ async fn status(ctx: &Ctx) -> Result<Response, BrokerError> {
             disk_bytes,
             workspaces,
             protected,
-            db.usage(&[agent], &m)?,
+            db.usage(&[client], &m)?,
             db.usage(&members, &m)?,
             db.usage(&members, &d)?,
             db.usage(&all, &m)?,
@@ -3505,8 +3505,8 @@ async fn status(ctx: &Ctx) -> Result<Response, BrokerError> {
         crate::config::Widen::OwnProfiles => "own-profiles",
     };
     Ok(Json(json!({
-        "agent": agent,
-        // The stable key keeps its name; an agent with no budget has none.
+        "client": client,
+        // The stable key keeps its name; a client with no budget has none.
         // `budget` is the config's word (2026-12-06), beside it, the same value.
         "cap_group": a.budget,
         "budget": a.budget,
@@ -3550,7 +3550,7 @@ async fn status(ctx: &Ctx) -> Result<Response, BrokerError> {
             "disk_mb_max": a.disk_mib_max,
             "mem_mib_max": a.mem_mib_max,
             "disk_mib_max": a.disk_mib_max,
-            "workspaces_max": app.cfg.workspaces_max(agent),
+            "workspaces_max": app.cfg.workspaces_max(client),
         },
         "sandboxes": rows.iter().map(|r| object(r, live.get(&r.id), a.has_caps() || !r.grant_names().is_empty())).collect::<Vec<_>>(),
     }))
@@ -3574,7 +3574,7 @@ mod tests {
         Row {
             id: 1,
             name: "sw-assistant-1".into(),
-            agent: "assistant".into(),
+            client: "assistant".into(),
             task: None,
             session_id: Some("s-1".into()),
             profile: "deny-all".into(),

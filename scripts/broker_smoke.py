@@ -3,7 +3,7 @@
 # status -> create (deps-npm) -> upload -> command with network -> tighten to
 # deny-all -> command (network cut) -> widen refused -> read file -> stop
 # (usage) -> gone. It boots a guest on the broker's runner for a few seconds.
-# Run by hand only, as the uid the agent's config names for the socket.
+# Run by hand only, as the uid the client's config names for the socket.
 #
 #   scripts/broker_smoke.py /run/hostside/assistant/api.sock
 import http.client, io, json, socket, sys, tarfile, time
@@ -47,7 +47,7 @@ def run(name, script):
 name = None
 try:
     st, s = call("GET", "/v1/status")
-    check("status", st == 200 and isinstance(s, dict), f"agent={s.get('agent')} profiles={s.get('profiles')}" if isinstance(s, dict) else str(s)[:200])
+    check("status", st == 200 and isinstance(s, dict), f"client={s.get('client')} profiles={s.get('profiles')}" if isinstance(s, dict) else str(s)[:200])
 
     st, sb = call("POST", "/v1/sandboxes", {"task": "smoke", "profile": "deps-npm", "vcpus": 1, "timeout_ms": 180000})
     check("create returns 201 running", st == 201 and sb.get("status") == "running", f"HTTP {st} {sb if st != 201 else ''}")

@@ -116,22 +116,22 @@ carry its own name; its line names it. The broker's
 
 **Add your clients' socket directories** to
 `/etc/tmpfiles.d/hostside-clients.conf`, which the script wrote once
-as a commented template it never replaces: one `d` line per client agent,
+as a commented template it never replaces: one `d` line per client,
 with a group that client's uid is in.
 
 ```text
-d /run/hostside/<agent>   2750 hostside <group>  -
+d /run/hostside/<client>   2750 hostside <group>  -
 ```
 
 `/etc/tmpfiles.d/hostside-gateway-callers.conf`, written once the same way, is for a
-host agent that calls the gateway itself (`[host_callers.<name>]` in its config).
-It takes two lines per agent: the parent directory, which nothing else
+host caller that calls the gateway itself (`[host_callers.<name>]` in its config).
+It takes two lines per host caller: the parent directory, which nothing else
 makes (`deploy/hostside-gateway.tmpfiles.conf` makes `/run/hostside-gateway` alone), then the
-agent's, in the template's form:
+host caller's, in the template's form:
 
 ```text
 d /run/hostside-gateway/agents          0755 root   root      -
-d /run/hostside-gateway/agents/<agent>  2750 hostside-gateway <group>   -
+d /run/hostside-gateway/agents/<client>  2750 hostside-gateway <group>   -
 ```
 
 A client whose jails must not see the broker's other sockets masks
@@ -159,12 +159,12 @@ runner's as root, the gateway's as `hostside-gateway` (skipped while
 `/etc/hostside-gateway/config.toml` is absent), the broker's as `hostside`.
 Each judges its own file, starts nothing and says one problem per line; a
 pass prints `hostside-runner: … is valid`, `ok: N capabilities, N upstreams, N
-host agents` and `config OK: …: N agent(s), N runner(s)`. Last comes
+host callers` and `config OK: …: N client(s), N runner(s)`. Last comes
 `hostside-check`, as root: each file's own rules once more (the gateway's
 file judged by its user's uid, `--gateway-user`, and without its credential
 files, which are that user's to read), and then the three against each other,
 which none of the three does. Each reads its own file alone, so a grant that
-is not on the gateway's menu or over its ceiling, an agent with grants on a
+is not on the gateway's menu or over its ceiling, a client with grants on a
 runner without capabilities, a runner socket the broker does not name, a
 bundle, a memory, a disk, a vCPU count or a session length the runner refuses
 passes all three and fails at the first create. `hostside-check` reports each
@@ -426,6 +426,6 @@ touched.
 - TLS: none of the three listens on TCP; the gateway's own TLS to its upstreams, and `ca_file`, are docs/cap.md's.
 - The gateway's credentials: how a key or a token is made (docs/cap.md); here only the files' modes.
 - Sizing: `MemoryMax=` and `mem_budget_mib` (docs/config-map.md, *Capacity*); the guest disks and the state filesystem's size (§1's warning; config-map.md's `disks_max_bytes` row). Values on a live host can differ from `deploy/`'s. Backups: no source says what to keep.
-- The control socket, bundles, tools, `conf.d` fragments, metrics scraping, a host firewall; a client's own unit and the drop-in that hides the other agents' sockets.
+- The control socket, bundles, tools, `conf.d` fragments, metrics scraping, a host firewall; a client's own unit and the drop-in that hides the other clients' sockets.
 - Enabling cgroups v2; who may open `/dev/kvm`; which glibc the host needs for the dynamic broker (not stated).
 - `SystemCallFilter=` and `MemoryDenyWriteExecute=` on the runner's unit: left for a live trial (deploy/hostside-runner.service; docs/runner.md).

@@ -110,7 +110,7 @@ parses a disk or a frame: the check of the workspace is the guest's
 <code>e2fsck</code>, and the runner relays bytes), <strong>G-9</strong> (nothing of a sandbox's
 content is logged: not on the console, which is the host's). Two more,
 raised by the bot's side: <strong>the guest knows no
-name of the broker's</strong> (no sandbox name, no task, no agent: the kernel's
+name of the broker's</strong> (no sandbox name, no task, no client: the kernel's
 command line carries <code>sb.*</code> keys and device names alone, and no frame
 carries one), and <strong>no address of the host's is in the guest</strong>: not in its
 environment (the proxy variables name <code>127.0.0.1</code> alone), its command
@@ -497,7 +497,7 @@ and the same id on both sides; the goldens were re-recorded.</em></p>
 <h2 id="the-boot-daemon">The boot daemon</h2>
 <p><em>HS-58, 2026-12-10. Before it, the daemon's stdout and stderr went to
 <code>/dev/null</code> and the host saw only <code>pong.daemon_alive</code>.</em></p>
-<p>The daemon (<code>sb.daemon</code>, an agent's <code>daemon_entrypoint</code>) is launched once
+<p>The daemon (<code>sb.daemon</code>, a client's <code>daemon_entrypoint</code>) is launched once
 at boot as uid 1000, in the sandbox user's home, with the image's default
 environment. It is no detached command: it has no id of the host's, it is
 not in the table, <code>cmds</code> does not list it, and nothing signals, waits for or
@@ -649,13 +649,13 @@ not proof about the upload's bytes, only that the unpacking met that errno.</li>
 <li>The console (<code>serial</code>) is the host's to keep: it holds the agent's
 lines and the kernel's, and nothing of a sandbox's content that the agent
 writes. Since HS-57 it is also served, on request, to the sandbox's own
-agent (SPEC.md, <em>The console</em>), while the sandbox lives and for the
+client (SPEC.md, <em>The console</em>), while the sandbox lives and for the
 broker's <code>[logs] retention_secs</code> (a day) after it ends, so a crash's cause
 can be read. It runs across a persistent sandbox's boots, each begun by
 the runner's line <code>hostside-runner: boot at &lt;time&gt;</code>, so a crash's last
 words are still there after a resume. A guest's root can write
 anything to it, so the host holds it as guest content all the same:
-served to that agent alone, never logged, never shipped to the shared
+served to that client alone, never logged, never shipped to the shared
 logs, never in a notice.</li>
 </ul>
 <h2 id="what-is-logged-and-what-is-never">What is logged, and what is never</h2>

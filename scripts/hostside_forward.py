@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """hostside_forward.py: an ordinary client (curl, a browser, a database client) reaches a service that runs inside a sandbox.
 
-    python3 scripts/hostside_forward.py --sock /run/hostside/<agent>/api.sock --sandbox <name> \\
+    python3 scripts/hostside_forward.py --sock /run/hostside/<client>/api.sock --sandbox <name> \\
         (--port N | --unix /work/app.sock) (--listen-unix PATH | --listen-tcp 127.0.0.1:PORT)
     curl --unix-socket PATH http://localhost/      # a client of a --listen-unix listener
     curl http://127.0.0.1:PORT/                    # a client of a --listen-tcp one
 
 Each connection to the listener is a stream of its own: POST /v1/sandboxes/<name>/stream (Connection: upgrade,
-Upgrade: sb-stream) on the agent's socket, 101, then the bytes both ways, with half-close (a client that shuts its
+Upgrade: sb-stream) on the client's socket, 101, then the bytes both ways, with half-close (a client that shuts its
 write side ends the service's read side, and the service's end reaches the client). Both sockets are closed when the
 stream ends, however it ends: a half-close both ways, a reset on either side, a client gone. A failed upgrade closes
 that connection and logs one line with the broker's status and code. Standard library only.
@@ -15,13 +15,13 @@ that connection and logs one line with the broker's status and code. Standard li
 What it rests on (SPEC.md, *Stream*, *Capabilities*):
 - Trust: anyone who can connect to the listener reaches the guest's service, so --listen-tcp takes loopback addresses
   alone and --listen-unix makes its socket 0600. Where it listens is yours to choose.
-- The stream is opened by the host, by a caller of the agent's own socket: a guest cannot open one toward the host.
+- The stream is opened by the host, by a caller of the client's own socket: a guest cannot open one toward the host.
 - The service has the sandbox's network profile and its grants, and no more: a hostile one reaches what that profile
   allows, and may call the sandbox's grants through /run/hostside/cap.sock.
 - A stream's target is in the guest: never a socket of the runner's or the capability gateway's.
 - A stream is not byte-capped (stream_byte_cap is for command output and file reads): a client of a service it does
   not trust bounds what it reads itself.
-- Each open connection holds one of the agent's long-call slots (long_calls_max) while it is open: close what you open.
+- Each open connection holds one of the client's long-call slots (long_calls_max) while it is open: close what you open.
 - Bytes from the client keep the sandbox from idling (last_used, at most once every 30 s); bytes from the guest do
   not, and an open stream is not a call in progress for the idle rule.
 """
@@ -93,7 +93,7 @@ def open_stream(sock_path, name, query):
             if not chunk:
                 break
             rest += chunk
-    except OSError:                   # the agent's socket, a timeout, an answer cut short: what was read is not enough
+    except OSError:                   # the client's socket, a timeout, an answer cut short: what was read is not enough
         close(s)
         raise
     except Refused:
@@ -136,7 +136,7 @@ def serve(conn, n, a, query):
         close(conn)
         return
     except OSError as e:
-        log(f"stream {n}: the agent's socket: {e}")
+        log(f"stream {n}: the client's socket: {e}")
         close(conn)
         return
     log(f"stream {n}: opened")
@@ -186,8 +186,8 @@ def listener(a):
 
 def main():
     ap = argparse.ArgumentParser(description="A local socket that reaches a service inside a sandbox: one stream per connection.")
-    ap.add_argument("--sock", required=True, help="the broker's API socket of an agent: the caller's own")
-    ap.add_argument("--sandbox", required=True, help="the sandbox's name (sw-<agent>-<n>)")
+    ap.add_argument("--sock", required=True, help="the broker's API socket of a client: the caller's own")
+    ap.add_argument("--sandbox", required=True, help="the sandbox's name (sw-<client>-<n>)")
     target = ap.add_mutually_exclusive_group(required=True)
     target.add_argument("--port", type=int, help="a TCP port on the guest's loopback (neither 1080 nor 2500)")
     target.add_argument("--unix", help="a Unix socket in the guest, under /run/ or /work/")

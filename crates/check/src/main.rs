@@ -47,9 +47,9 @@ const HELP: &str = "hostside-check: the broker's, the runner's and the gateway's
 Each file's own check runs first, through its program's own loader (the gateway's credential
 files are its own user's to read: scripts/install.sh --check reads them there), then the
 three are compared, and the runner's uids and gids against /etc/subuid and /etc/subgid when
-they are there (a warning for a range that covers one of them). Every grant is on the gateway's menu and within its judgement; an agent
+they are there (a warning for a range that covers one of them). Every grant is on the gateway's menu and within its judgement; a client
 with grants is on a runner with capabilities on; the runner's capability sockets are the
-gateway's; the broker names the runner's socket; each agent's bundle, memory, disk, vCPUs and
+gateway's; the broker names the runner's socket; each client's bundle, memory, disk, vCPUs and
 longest timeout are within the runner's. A runner or gateway file that is not there is no
 error: the checks that need it are skipped, and a note says which.
 The runner's `cap_front`, when left out, defaults to hostside-gateway-front in the installed
@@ -371,8 +371,8 @@ fn own_check_broker(path: &str, report: &mut Report) -> Loaded<BrokerConfig> {
         return Loaded::Failed;
     }
     println!(
-        "ok: {path}: the broker's own rules hold ({} agent(s), {} runner(s))",
-        cfg.agents.len(),
+        "ok: {path}: the broker's own rules hold ({} client(s), {} runner(s))",
+        cfg.clients.len(),
         cfg.runners.len()
     );
     for line in cfg

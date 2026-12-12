@@ -366,7 +366,7 @@ impl State {
         let h = r.headers_mut();
         h.insert("set-cookie", "hub=1".parse().unwrap());
         h.insert("capability-refusal", "quota".parse().unwrap());
-        h.insert("capability_agent", "someone-else".parse().unwrap());
+        h.insert("capability_client", "someone-else".parse().unwrap());
         h.insert("x-hub", "1".parse().unwrap());
         // What an upstream that echoes its request would send: the credential, under whatever name.
         h.insert("authorization", "Bearer echoed".parse().unwrap());

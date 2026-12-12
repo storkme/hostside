@@ -6,9 +6,9 @@ A sandbox is a virtual machine with a disk and no network device. It has exactly
 
 | way out | use it to | what holds it in |
 |---|---|---|
-| **1 · Control** (on the landing page: you drive it)<br>your tooling → sandbox | Create a sandbox, run commands, move files, talk to a server inside it, stop it. | Each agent has a socket of its own and sees only its own sandboxes. The sandbox cannot call this API at all. |
+| **1 · Control** (on the landing page: you drive it)<br>your tooling → sandbox | Create a sandbox, run commands, move files, talk to a server inside it, stop it. | Each client has a socket of its own and sees only its own sandboxes. The sandbox cannot call this API at all. |
 | **2 · Network** (on the landing page: it can fetch)<br>sandbox → internet | Fetch public things that need no credential: packages, a public repository. | A list of hostnames per sandbox, empty by default. Public addresses only, port 443 only. |
-| **3 · Capabilities** (on the landing page: it can ask)<br>sandbox → host | Anything that needs a credential or touches your own systems: a private repository, an API, a tool of yours. | A menu, a grant per agent, and limits on every entry. The credential stays on the host. |
+| **3 · Capabilities** (on the landing page: it can ask)<br>sandbox → host | Anything that needs a credential or touches your own systems: a private repository, an API, a tool of yours. | A menu, a grant per client, and limits on every entry. The credential stays on the host. |
 
 > **A rule of thumb.** If the far end would accept the request from anyone, it is network. If it needs to know who is asking, it is a capability. A token should never be the reason a hostname is on a list.
 
@@ -18,15 +18,15 @@ The broker serves a small HTTP API, `/v1`, with JSON in and JSON out. This is wh
 
 ### The socket is the identity
 
-Each agent has one Unix socket, fixed in the broker's config, and only the configured user may connect to it. There is no API key and no `Authorization` header: the kernel says who is on the other end.
+Each client has one Unix socket, fixed in the broker's config, and only the configured user may connect to it. There is no API key and no `Authorization` header: the kernel says who is on the other end.
 
-Nothing in a request can move a caller to another agent's sandboxes. Another agent's sandbox answers `404`, the same as one that does not exist.
+Nothing in a request can move a caller to another client's sandboxes. Another client's sandbox answers `404`, the same as one that does not exist.
 
 ```toml
 # the broker's config
 [cap_groups.bots]
 
-[agents.mybot]
+[clients.mybot]
 cap_group = "bots"
 listen = { kind = "unix", path = "/run/hostside/mybot/api.sock", uid = "mybot" }
 ```
@@ -90,13 +90,13 @@ HTTP/1.1 101 Switching Protocols
 
 ### Lifetimes, and what is cleaned up for you
 
-Every session has a deadline, and you can extend it up to a maximum set per agent. A sandbox that sits idle is stopped. One that is not `persistent` is deleted when it stops; a persistent one keeps its disk until you delete it, and can be resumed.
+Every session has a deadline, and you can extend it up to a maximum set per client. A sandbox that sits idle is stopped. One that is not `persistent` is deleted when it stops; a persistent one keeps its disk until you delete it, and can be resumed.
 
 A sweep runs every two minutes and settles whatever a crash or a lost reply left behind, so a caller that retries cannot pile up orphans.
 
 ### Budgets
 
-Agents belong to a cap group. A group can cap how many sandboxes run at once and how much CPU time they use per day and per month. Each agent has ceilings on CPUs, memory, disk and the number of kept workspaces.
+Clients belong to a cap group. A group can cap how many sandboxes run at once and how much CPU time they use per day and per month. Each client has ceilings on CPUs, memory, disk and the number of kept workspaces.
 
 Sizes and budgets over the cap are refused with `broker_quota` and say which cap. Durations are clamped, and the answer shows the value in force.
 
@@ -116,12 +116,12 @@ There is no network card in the guest. Programs in it use the usual proxy settin
 
 ### Profiles
 
-A profile is a named list of hostnames, written per agent in the broker's config. `deny-all` always exists and allows nothing, DNS included. A sandbox is created under one profile and can be moved to another while it runs.
+A profile is a named list of hostnames, written per client in the broker's config. `deny-all` always exists and allows nothing, DNS included. A sandbox is created under one profile and can be moved to another while it runs.
 
 When a profile changes, **open connections the new list does not allow are closed**, not left to drain.
 
 ```toml
-[agents.mybot]
+[clients.mybot]
 switch = "own-profiles"
 profiles.github    = { allow = ["github.com"] }
 profiles.deps-npm  = { allow = ["registry.npmjs.org"] }
@@ -136,7 +136,7 @@ profiles.deps-rust = { allow = ["index.crates.io", "static.crates.io"] }
 | By name | A connection is asked for by hostname and matched against the profile. The guest never resolves a name itself. |
 | Public addresses only | Every address a name resolves to is checked. A name that points at your LAN, the host itself or any private range is refused, even if it is on the list. |
 | Port 443 only | Plain HTTP is not carried. The bridge answers it `405`. |
-| Which way it may change | Per agent. `tighten-only`: a sandbox's list can only shrink. `own-profiles`: it may switch among the agent's named profiles, in either direction. Neither can move a running sandbox to a profile that allows every name. |
+| Which way it may change | Per client. `tighten-only`: a sandbox's list can only shrink. `own-profiles`: it may switch among the client's named profiles, in either direction. Neither can move a running sandbox to a profile that allows every name. |
 | Not left open | A sandbox that has been off `deny-all` for about 15 minutes (the cut lands on the sweep's next pass, every 120 seconds) is switched back, with a notice five minutes before. A profile may set its own limit, `open_secs`: 60 seconds to 24 hours. |
 
 ### The pattern: fetch, tighten, run
@@ -171,7 +171,7 @@ This is the way out that makes a sandbox useful for real work, and it has [a pag
 
 ### The machine
 
-Ubuntu 24.04 with git, Node, Python and Rust. CPUs, memory and disk are what the create asked for, within the agent's ceilings.
+Ubuntu 24.04 with git, Node, Python and Rust. CPUs, memory and disk are what the create asked for, within the client's ceilings.
 
 ### The workspace
 
@@ -183,7 +183,7 @@ The sandbox user has passwordless `sudo`. That is deliberate: the boundary is th
 
 ### What goes in is checked
 
-By default, uploads, command arguments and environment variables that contain something shaped like a well-known credential are refused, so a token is not placed in a sandbox by mistake. An operator can list environment variable names per agent, `secret_env_allow`, whose values a command may carry. Everything in that sandbox can read such a value and it can leave by any open profile, so its protection is the key's own spend limit and revocation.
+By default, uploads, command arguments and environment variables that contain something shaped like a well-known credential are refused, so a token is not placed in a sandbox by mistake. An operator can list environment variable names per client, `secret_env_allow`, whose values a command may carry. Everything in that sandbox can read such a value and it can leave by any open profile, so its protection is the key's own spend limit and revocation.
 
 ### What is kept about it
 
@@ -191,7 +191,7 @@ Each command's arguments, each file moved and each profile change go to a privat
 
 ### Your own process at boot
 
-An agent can be configured with a read-only bundle and an entry point that is started in every one of its sandboxes at boot: a place for your harness's in-sandbox half.
+A client can be configured with a read-only bundle and an entry point that is started in every one of its sandboxes at boot: a place for your harness's in-sandbox half.
 
 ---
 

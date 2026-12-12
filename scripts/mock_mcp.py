@@ -32,7 +32,7 @@ by default `vendor` on --tcp and `plain` on --unix:
   notifications/initialized   202, no body, no content-type
   tools/list                  `echo`, `whoami`, `slow_echo`; in the vendor style also pad_NN
                               tools, so that the list is --pad-kb (40) KB
-  tools/call                  echo {text}: the text back. whoami: the Capability-Agent,
+  tools/call                  echo {text}: the text back. whoami: the Capability-Client,
                               Capability-Caller, Capability-Sandbox, Capability-Session,
                               Capability-Scope and Capability-Name this request carried, and the
                               peer's uid (on the Unix socket). slow_echo {text}: chunked, one
@@ -95,7 +95,7 @@ SESSIONS_MAX = 1000
 READ_DEADLINE_SECS = 30
 LOG_MAX = 2000
 SEEN_VALUES = ("content-type", "accept", "mcp-session-id", "mcp-protocol-version", "user-agent")
-CAP_HEADERS = ("capability-agent", "capability-caller", "capability-sandbox", "capability-session", "capability-scope", "capability-name")
+CAP_HEADERS = ("capability-client", "capability-caller", "capability-sandbox", "capability-session", "capability-scope", "capability-name")
 TOOLS = [
     {"name": "echo", "description": "Says the text back.",
      "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}},

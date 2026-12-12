@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Recipe 2: a host process uses a hosted MCP service through the gateway, holding no credential of the service's.
 
-The process on the host calls its own socket, `cap.sock`, as agent `dev`. The capability `jira.mcp` is an
+The process on the host calls its own socket, `cap.sock`, as client `dev`. The capability `jira.mcp` is an
 `http_route` to the service; the gateway adds the bearer token, which is a file only it can read. Here the service
 is the stack's stand-in (scripts/mock_mcp.py). On a stack whose `jira.mcp` points at a real service (HOSTSIDE_HOLD_MCP_BASE)
 this recipe refuses to run (exit 2): it expects the stand-in's path and tools. The check for a real service is

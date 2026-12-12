@@ -2,11 +2,11 @@
 # host with a drop-in (systemctl edit hostsided), not in place.
 # What must agree with the other files in deploy/: docs/config-map.md.
 [Unit]
-Description=hostside: microVM sandboxes for its agents, on the runner
+Description=hostside: microVM sandboxes for its clients, on the runner
 # The broker's one outbound thing is the runner's Unix socket (docs/runner.md),
 # which admits the broker's uid alone; ordering only (the broker retries until
 # the runner answers, and a create meanwhile is broker_upstream). In: each
-# agent's unix socket, and the metrics scrape on loopback.
+# client's unix socket, and the metrics scrape on loopback.
 After=hostside-runner.service
 Wants=hostside-runner.service
 # A unit that cannot start (a missing or broken config, say) is not retried forever: after 10
@@ -31,7 +31,7 @@ Environment=RUST_LOG=info
 # the private audit is in it (ADR-0009), and the broker sets the database 0600.
 StateDirectory=hostside
 StateDirectoryMode=0700
-# Sockets: /run/hostside/<agent>/, made by tmpfiles.d (setgid, the agent's
+# Sockets: /run/hostside/<client>/, made by tmpfiles.d (setgid, the client's
 # group), so each socket takes that group and the broker needs no CAP_CHOWN.
 ReadWritePaths=/run/hostside
 UMask=0007
@@ -65,9 +65,9 @@ MemoryDenyWriteExecute=true
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM
-# Descriptors: each socket (an agent's, the control's) is served at most 256 connections at
+# Descriptors: each socket (a client's, the control's) is served at most 256 connections at
 # once, and each running sandbox can hold a few more toward its runner (a stream, an upload,
-# eight watchers). systemd's default soft limit of 1024 is under one busy agent's share; at
+# eight watchers). systemd's default soft limit of 1024 is under one busy client's share; at
 # the limit the broker cannot dial the runner, and then the sweep cuts and stops nothing.
 LimitNOFILE=65536
 

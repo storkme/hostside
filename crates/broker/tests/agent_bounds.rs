@@ -335,5 +335,5 @@ async fn an_exec_the_agent_does_not_take_is_a_502_in_time() {
     h.fake.lock().unwrap().deaf_after_ready = false;
     // The attached call's long-call slot is back.
     h.until("the slot to come back", |_| true).await;
-    assert!(h.metrics().await.contains("hostside_long_calls{agent=\"assistant\"} 0\n"));
+    assert!(h.metrics().await.contains("hostside_long_calls{client=\"assistant\"} 0\n"));
 }

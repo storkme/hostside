@@ -50,7 +50,7 @@ use std::time::{Duration, Instant};
 use tokio::net::UnixListener;
 
 use config::Config;
-use serve::{Caller, Gateway, HostAgent};
+use serve::{Caller, Gateway, HostCaller};
 use table::Held;
 
 /// Binds a Unix socket at `path` with `mode`, replacing a socket left there
@@ -91,7 +91,7 @@ impl Drop for Running {
 }
 
 /// Opens the store, binds every listener and serves. `front.sock` and the
-/// agents' sockets are listening before `register.sock` exists, so a runner
+/// clients' sockets are listening before `register.sock` exists, so a runner
 /// that finds the one finds the others ready.
 pub async fn start(cfg: &Config) -> io::Result<Running> {
     let bad = |e: String| io::Error::new(io::ErrorKind::InvalidInput, e);
@@ -112,7 +112,7 @@ pub async fn start(cfg: &Config) -> io::Result<Running> {
     let mut tasks = Vec::new();
 
     let front = bind(&cfg.listen.front_sock, 0o666)?;
-    let mut agents = Vec::new();
+    let mut clients = Vec::new();
     for (name, a) in &cfg.host_callers {
         let uid = a.listen.uid.resolve().map_err(bad)?;
         let mut grants = BTreeMap::new();
@@ -122,7 +122,7 @@ pub async fn start(cfg: &Config) -> io::Result<Running> {
             grants.insert(cap.clone(), Held::new(grant, raw.clone()));
         }
         let listener = bind(&a.listen.path, 0o660)?;
-        agents.push((listener, uid, Arc::new(HostAgent { name: name.clone(), grants })));
+        clients.push((listener, uid, Arc::new(HostCaller { name: name.clone(), grants })));
     }
     let register = bind(&cfg.listen.register_sock, 0o600)?;
 
@@ -151,12 +151,12 @@ pub async fn start(cfg: &Config) -> io::Result<Running> {
             }
         }));
     }
-    for (listener, uid, agent) in agents {
+    for (listener, uid, client) in clients {
         let gw = Arc::clone(&gw);
-        // Its own connections are bounded, and all agents' together: a socket
+        // Its own connections are bounded, and all clients' together: a socket
         // that keeps connections alive must not take the descriptors every
         // guest's calls need.
-        let own = Arc::new(tokio::sync::Semaphore::new(serve::HOST_CONNS_PER_AGENT));
+        let own = Arc::new(tokio::sync::Semaphore::new(serve::HOST_CONNS_PER_CLIENT));
         tasks.push(tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
@@ -172,9 +172,9 @@ pub async fn start(cfg: &Config) -> io::Result<Running> {
                 }
                 let Ok(mine) = Arc::clone(&own).try_acquire_owned() else { continue };
                 let Ok(all) = Arc::clone(&gw.host_conns).try_acquire_owned() else { continue };
-                let (gw, agent) = (Arc::clone(&gw), Arc::clone(&agent));
+                let (gw, client) = (Arc::clone(&gw), Arc::clone(&client));
                 tokio::spawn(async move {
-                    serve::serve_conn(gw, stream, Caller::Host(agent)).await;
+                    serve::serve_conn(gw, stream, Caller::Host(client)).await;
                     drop((mine, all));
                 });
             }
@@ -201,7 +201,7 @@ pub async fn start(cfg: &Config) -> io::Result<Running> {
     if let Some(addr) = cfg.metrics_listen {
         let listener = tokio::net::TcpListener::bind(addr).await?;
         let gw = Arc::clone(&gw);
-        // Anything on this host can connect to a loopback port, an agent a
+        // Anything on this host can connect to a loopback port, a client a
         // stranger steers included. So this listener is bounded like the
         // others: a few connections at once, each for a few seconds, and a
         // connection over the count is closed unread. Without that, idle

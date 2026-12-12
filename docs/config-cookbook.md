@@ -12,9 +12,9 @@ different user:
 
 | run | as | a pass prints |
 |---|---|---|
-| `hostsided --check-config` | any user that can read the file | `config OK: /etc/hostside/config.toml: N agent(s), N runner(s)`, then a line per runner, the control socket if any, the agents' sizes and the audit's days |
+| `hostsided --check-config` | any user that can read the file | `config OK: /etc/hostside/config.toml: N client(s), N runner(s)`, then a line per runner, the control socket if any, the clients' sizes and the audit's days |
 | `hostside-runner --check-config` | root | `hostside-runner: /etc/hostside/runner.toml is valid`, then a line per thing it found (`listen.uid: hostside is uid …`, each file, the state filesystem's free bytes, any `warning:`) |
-| `hostside-gateway --check-config /etc/hostside-gateway/config.toml` | `hostside-gateway` (`sudo -u hostside-gateway …`) | `ok: N capabilities, N upstreams, N host agents` |
+| `hostside-gateway --check-config /etc/hostside-gateway/config.toml` | `hostside-gateway` (`sudo -u hostside-gateway …`) | `ok: N capabilities, N upstreams, N host callers` |
 | `hostside-check` | root (`sudo hostside-check`) | `ok:` per file, then `hostside-check: no errors, no warnings`: the three files against each other, after each one's own rules |
 
 The first three read one file each. The fourth reads all three, so it is
@@ -22,7 +22,7 @@ the one that sees a grant off the menu, a runner socket the broker does not
 name or a size the runner refuses; `sudo scripts/install.sh --check` runs
 the four.
 
-## 1. One agent that only runs commands
+## 1. One client that only runs commands
 
 A client gets sandboxes with no network (`deny-all`, built in) and no capability. The runner and the units are deploy/'s as they are; no gateway is needed.
 
@@ -31,7 +31,7 @@ A client gets sandboxes with no network (`deny-all`, built in) and no capability
 [budgets.assistant]
 max_vcpus = 2
 
-[agents.assistant]
+[clients.assistant]
 budget = "assistant"
 listen = { path = "/run/hostside/assistant/api.sock", uid = "assistant-watch" }
 timeout_max_ms = 2700000
@@ -50,7 +50,7 @@ d /run/hostside/assistant  2750 hostside assistant-watch -
 
 A sandbox may open the network to a registry's hosts for a while, then goes back to `deny-all`; sized for a real Rust build.
 
-`config.toml`, in the agent's table:
+`config.toml`, in the client's table:
 ```toml
 widen = "own-profiles"
 mem_mib_max = 4096
@@ -59,7 +59,7 @@ profiles.deps-npm = { allow = ["registry.npmjs.org"] }
 profiles.deps-rust = { allow = ["index.crates.io", "static.crates.io"], open_secs = 1800 }
 ```
 
-`widen = "own-profiles"` lets a running sandbox move between `deny-all` and the agent's own allowlist profiles (never to `allow-all`). With `tighten-only` (the default, which is the only option when no profile is given) a running sandbox can only narrow: to a subset of what it has, or to `deny-all`. After a control `revoke` a sandbox is held to `tighten-only` whatever the agent's `widen`. A profile is open for `[sweep] network_open_secs` (900 in deploy/), or its own `open_secs` (60 to 86400, and more than `[sweep] network_warn_secs`). The sizes are recipe 6's, a build of 2 vCPUs, 4 GB and a 24 GB disk.
+`widen = "own-profiles"` lets a running sandbox move between `deny-all` and the client's own allowlist profiles (never to `allow-all`). With `tighten-only` (the default, which is the only option when no profile is given) a running sandbox can only narrow: to a subset of what it has, or to `deny-all`. After a control `revoke` a sandbox is held to `tighten-only` whatever the client's `widen`. A profile is open for `[sweep] network_open_secs` (900 in deploy/), or its own `open_secs` (60 to 86400, and more than `[sweep] network_warn_secs`). The sizes are recipe 6's, a build of 2 vCPUs, 4 GB and a 24 GB disk.
 
 `runner.toml`, `[limits]` (what `kvm_proof.sh` derives for two such guests at once, and four disks kept or running):
 ```toml
@@ -122,27 +122,27 @@ cap_service_uid = "hostside-gateway"
 
 With `cap_service_uid` set, the other four keys (`cap_front`, `cap_uid_base`, `cap_front_sock`, `cap_register_sock`) take their defaults (docs/runner.md, *Config*).
 
-`config.toml`, for the agent:
+`config.toml`, for the client:
 ```toml
-[agents.chatbot-a]
+[clients.chatbot-a]
 # ...
 grant_sets = { read = ["git.fetch"], work = ["git.fetch", "git.push", "github.pr"] }
 
-[agents.chatbot-a.scopes.pr]
+[clients.chatbot-a.scopes.pr]
 repos = ["example-org/example-repo"]
 branch_prefix = "bot/"
 
-[agents.chatbot-a.grants."git.fetch"]
+[clients.chatbot-a.grants."git.fetch"]
 scope = { repos = ["example-org/example-repo"] }
-[agents.chatbot-a.grants."git.push"]
+[clients.chatbot-a.grants."git.push"]
 scope = "pr"
-[agents.chatbot-a.grants."github.pr"]
+[clients.chatbot-a.grants."github.pr"]
 scope = "pr"
 ```
 
-A scope written once as `[agents.<name>.scopes.<name>]` is named by the grants that share it, saving a repeated table.
+A scope written once as `[clients.<name>.scopes.<name>]` is named by the grants that share it, saving a repeated table.
 
-A create names a set (`"grant_set": "work"`) or a list (`"grants": [...]`); with neither it gets `default_grant_set` if the agent has one, else no grant. The gateway's unit and tmpfiles snippet go in as deploy/ has them.
+A create names a set (`"grant_set": "work"`) or a list (`"grants": [...]`); with neither it gets `default_grant_set` if the client has one, else no grant. The gateway's unit and tmpfiles snippet go in as deploy/ has them.
 
 **Check it:** all three checks. **Runnable:** recipe 1 (publish a branch) and recipe 5 (narrow while working, wider to publish).
 
@@ -174,13 +174,13 @@ The CLI reaches the guest as a bundle: a read-only ext4 image holding the CLI's 
 
 `config.toml` (with the runner's `cap_service_uid = "hostside-gateway"` from setup 3):
 ```toml
-[agents.chatbot-a]
+[clients.chatbot-a]
 # ...
 mem_mib_default = 1024
 disk_mib_default = 2048
 bundle = "claude-bundle"
 
-[agents.chatbot-a.grants."model.messages"]
+[clients.chatbot-a.grants."model.messages"]
 ```
 
 Grant `model.count_tokens` the same way if the menu has it. The grants have no scope: an `http` upstream's calls name no repository. Per command, the client starts `hostside-gateway-relay --port 18787` in the guest (the CLI speaks to a URL, not to `$HOSTSIDE_CAP_SOCK`) and runs the CLI with `ANTHROPIC_BASE_URL=http://127.0.0.1:18787/call/model.messages` and a dummy `ANTHROPIC_API_KEY`.
@@ -232,11 +232,11 @@ d /run/hostside-gateway/agents            0755 root   root    -
 d /run/hostside-gateway/agents/chatbot-a  2750 hostside-gateway chatbot -
 ```
 
-To give the tool to the agent's sandboxes, add `[agents.chatbot-a.grants."tools.mcp"]` to config.toml (with the runner's `cap_service_uid = "hostside-gateway"` from setup 3).
+To give the tool to the client's sandboxes, add `[clients.chatbot-a.grants."tools.mcp"]` to config.toml (with the runner's `cap_service_uid = "hostside-gateway"` from setup 3).
 
-**Check it:** the gateway's check (it judges the host caller's grants against the menu), and the broker's. **Runnable:** recipe 2 (a host agent and a hosted MCP service) and recipe 3 (an agent's own tools in its sandboxes).
+**Check it:** the gateway's check (it judges the host caller's grants against the menu), and the broker's. **Runnable:** recipe 2 (a host caller and a hosted MCP service) and recipe 3 (a client's own tools in its sandboxes).
 
-## 6. A second agent with different limits
+## 6. A second client with different limits
 
 Another client, or another role of one client, with sizes, lifetimes and caps of its own.
 
@@ -246,7 +246,7 @@ Another client, or another role of one client, with sizes, lifetimes and caps of
 max_running = 6
 cpu_ms_day = 1800000                # 30 min a UTC day
 
-[agents.chatbot-a]
+[clients.chatbot-a]
 budget = "shared"
 listen = { path = "/run/hostside/chatbot-a/api.sock", uid = "chatbot" }
 widen = "own-profiles"
@@ -256,18 +256,18 @@ mem_mib_max = 1536
 disk_mib_max = 8192
 ```
 
-Caps live on the group, shared by every agent that names it; sizes, lifetimes and profiles are each agent's own. Two agents may share a uid (deploy/'s `chatbot-a` and `chatbot-b`): the broker tells them apart by the socket. The runner's `mem_mib_max` and `disk_mib_max` must cover the new maxima (config-map.md).
+Caps live on the group, shared by every client that names it; sizes, lifetimes and profiles are each client's own. Two clients may share a uid (deploy/'s `chatbot-a` and `chatbot-b`): the broker tells them apart by the socket. The runner's `mem_mib_max` and `disk_mib_max` must cover the new maxima (config-map.md).
 
 `/etc/tmpfiles.d/hostside-clients.conf`:
 ```
 d /run/hostside/chatbot-a  2750 hostside chatbot -
 ```
 
-**Check it:** the broker's check lists each agent's long calls, memory, disk, workspaces and runner.
+**Check it:** the broker's check lists each client's long calls, memory, disk, workspaces and runner.
 
 ## 7. The operator's control socket
 
-The operator lists every sandbox, revokes one's grants, stops one and holds it stopped, releases it, or lifts an agent's protection of one, over a socket no agent can reach.
+The operator lists every sandbox, revokes one's grants, stops one and holds it stopped, releases it, or lifts a client's protection of one, over a socket no client can reach.
 
 `config.toml`:
 ```toml
@@ -281,6 +281,6 @@ stop_holds = true
 d /run/hostside/control 0750 hostside root -
 ```
 
-The uid is the operator's or a warden account's, never an agent's (the broker refuses an agent's uid unless `share_agent_uid = true` is in `[control]`, for a machine where every listener runs as one uid), and the path is no agent's. A stop deletes a non-persistent sandbox, as any stop does, and only a kept one can be held. To cut a running sandbox's network and keep it, use `revoke`: the guest stays up on `deny-all`, unless the runner refuses the change, and then it is stopped (a non-persistent one is deleted). With `stop_holds` (the default; `false` turns it off), a stop of a kept sandbox holds it: the agent's resume and delete are refused with `broker_held` until `hostsided control release <sandbox>`, and the sweep does not delete it. `hostsided control ls|revoke <sandbox>|stop <sandbox>|release <sandbox>|unprotect <sandbox>` (the last lifts an agent's protection of a template, so the agent can resume and delete it again), run as that uid, finds the socket in the config (or `--socket PATH`).
+The uid is the operator's or a warden account's, never a client's (the broker refuses a client's uid unless `share_client_uid = true` is in `[control]`, for a machine where every listener runs as one uid), and the path is no client's. A stop deletes a non-persistent sandbox, as any stop does, and only a kept one can be held. To cut a running sandbox's network and keep it, use `revoke`: the guest stays up on `deny-all`, unless the runner refuses the change, and then it is stopped (a non-persistent one is deleted). With `stop_holds` (the default; `false` turns it off), a stop of a kept sandbox holds it: the client's resume and delete are refused with `broker_held` until `hostsided control release <sandbox>`, and the sweep does not delete it. `hostsided control ls|revoke <sandbox>|stop <sandbox>|release <sandbox>|unprotect <sandbox>` (the last lifts a client's protection of a template, so the client can resume and delete it again), run as that uid, finds the socket in the config (or `--socket PATH`).
 
 **Check it:** the broker's check prints a `control: /run/hostside/control/api.sock` line.

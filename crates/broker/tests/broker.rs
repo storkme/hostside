@@ -187,7 +187,7 @@ async fn unix_needs_no_authorization_and_ignores_one() {
 }
 
 #[tokio::test]
-async fn a_listener_never_reaches_another_agents_sandboxes_or_caps() {
+async fn a_listener_never_reaches_another_clients_sandboxes_or_caps() {
     let h = start().await;
     let assistant = h.create("assistant", json!({})).await;
     let chatbot_b = h.create("chatbot-b", json!({})).await;
@@ -221,7 +221,7 @@ async fn a_listener_never_reaches_another_agents_sandboxes_or_caps() {
     let names: Vec<&str> = items.iter().map(|s| s["name"].as_str().unwrap()).collect();
     assert_eq!(names, vec![assistant.as_str()]);
     assert_eq!(keys(&items[0]), RUNNING_KEYS, "a list joins the pong fields too");
-    // The assistant's sandboxes don't count against the bot group; its two agents share one.
+    // The assistant's sandboxes don't count against the bot group; its two clients share one.
     h.create("assistant", json!({})).await;
     h.create("chatbot-a", json!({})).await;
     let r = h
@@ -490,7 +490,7 @@ async fn the_stream_cap_cuts_and_kills() {
     assert!(h
         .metrics()
         .await
-        .contains("hostside_stream_truncated_total{agent=\"assistant\",op=\"cmd\"} 1"));
+        .contains("hostside_stream_truncated_total{client=\"assistant\",op=\"cmd\"} 1"));
 }
 
 #[tokio::test]
@@ -526,7 +526,7 @@ async fn a_logs_read_at_the_stream_cap_ends_the_read_and_leaves_the_command() {
     assert!(h
         .metrics()
         .await
-        .contains("hostside_stream_truncated_total{agent=\"assistant\",op=\"logs\"} 1"));
+        .contains("hostside_stream_truncated_total{client=\"assistant\",op=\"logs\"} 1"));
 }
 
 #[tokio::test]
@@ -1150,7 +1150,7 @@ async fn files_round_trip_and_rules() {
 }
 
 #[tokio::test]
-async fn the_agents_refusals_of_files() {
+async fn the_clients_refusals_of_files() {
     let h = start().await;
     let name = h.create("assistant", json!({"profile": "deps-npm"})).await;
     let vm = h.vm_id(&name);
@@ -1472,9 +1472,9 @@ async fn extends_never_take_a_session_past_its_maximum_lifetime() {
         )
         .await;
     async fn extend(h: &H, name: &str, ms: u64) -> Resp {
-        let agent = name.rsplit_once('-').unwrap().0.trim_start_matches("sw-");
+        let client = name.rsplit_once('-').unwrap().0.trim_start_matches("sw-");
         let path = sb(name, "/extend");
-        h.call(agent, "POST", &path, Some(json!({"ms": ms}))).await
+        h.call(client, "POST", &path, Some(json!({"ms": ms}))).await
     }
     // 60 s at create and nine extends of 60 s: the 10 minutes allowed.
     for _ in 0..9 {
@@ -1613,7 +1613,7 @@ async fn a_create_whose_client_hung_up_is_deleted() {
         "gone from the runner, its usage ledgered first"
     );
     assert_eq!(h.reqs_to("POST", "/stop").len(), 1);
-    let undone = "hostside_creates_undone_total{agent=\"chatbot-a\"} 1";
+    let undone = "hostside_creates_undone_total{client=\"chatbot-a\"} 1";
     let m = h.metrics().await;
     assert!(m.contains(undone));
     assert!(m.contains("hostside_guest_ends_total{reason=\"create_undone\"} 1"), "{m}");
@@ -1707,7 +1707,7 @@ async fn caps_are_checked_at_create_resume_and_cmd() {
     let kept = h.create("chatbot-a", json!({"persistent": true})).await;
     let running = h.create("chatbot-b", json!({})).await;
     h.stop("chatbot-a", &kept).await;
-    for (agent, m, p, b) in [
+    for (client, m, p, b) in [
         (
             "chatbot-b",
             "POST",
@@ -1722,7 +1722,7 @@ async fn caps_are_checked_at_create_resume_and_cmd() {
             Some(json!({"command": "ls"})),
         ),
     ] {
-        let r = h.call(agent, m, &p, b).await;
+        let r = h.call(client, m, &p, b).await;
         assert_eq!(
             (r.status, r.code().as_str()),
             (403, "broker_quota"),
@@ -1744,7 +1744,7 @@ async fn caps_are_checked_at_create_resume_and_cmd() {
         .await;
     assert_eq!((r.status, r.code().as_str(), r.json()["error"]["cap"].as_str()), (403, "broker_quota", Some("capacity")));
 
-    // The agent's workspaces: running or kept, `workspaces_max` (2 here,
+    // The client's workspaces: running or kept, `workspaces_max` (2 here,
     // under the assistant's running cap of 3): a kept one counts as a running one does.
     let h = start_with(|s| s.replace("max_persistent = 2\n", "max_persistent = 2\nworkspaces_max = 2\n")).await;
     let kept = h.create("assistant", json!({"persistent": true})).await;
@@ -1753,7 +1753,7 @@ async fn caps_are_checked_at_create_resume_and_cmd() {
     let r = h
         .call("assistant", "POST", "/v1/sandboxes", Some(json!({})))
         .await;
-    assert_eq!((r.code().as_str(), r.json()["error"]["cap"].as_str(), r.json()["error"]["scope"].as_str()), ("broker_quota", Some("workspaces"), Some("agent")));
+    assert_eq!((r.code().as_str(), r.json()["error"]["cap"].as_str(), r.json()["error"]["scope"].as_str()), ("broker_quota", Some("workspaces"), Some("client")));
     // A deleted one frees its place.
     assert_eq!(h.call("assistant", "DELETE", &sb(&kept, ""), None).await.status, 204);
     h.create("assistant", json!({})).await;
@@ -1774,7 +1774,7 @@ async fn persistence_allowance() {
         )
         .await;
     assert_eq!(r.code(), "broker_quota", "assistant's max_persistent is 2 here");
-    assert_eq!((r.json()["error"]["cap"].as_str(), r.json()["error"]["scope"].as_str()), (Some("persistent"), Some("agent")));
+    assert_eq!((r.json()["error"]["cap"].as_str(), r.json()["error"]["scope"].as_str()), (Some("persistent"), Some("client")));
     let r = h
         .call(
             "assistant",
@@ -1850,7 +1850,7 @@ async fn create_from_another_sandbox_is_owned_and_no_wider() {
             Some(from("github", &src)),
         )
         .await;
-    assert_eq!(r.code(), "broker_not_owner", "another agent's sandbox");
+    assert_eq!(r.code(), "broker_not_owner", "another client's sandbox");
     let r = h
         .call(
             "chatbot-a",
@@ -1890,14 +1890,14 @@ async fn create_from_another_sandbox_is_owned_and_no_wider() {
 async fn a_git_source_is_cloned_in_the_guest() {
     let h = start().await;
     let git = |p: &str, url: &str| json!({"profile": p, "source": {"git": {"url": url}}});
-    for (agent, body) in [
+    for (client, body) in [
         ("assistant", git("deny-all", "https://github.com/o/r")),
         ("assistant", git("deps-npm", "https://example.net/o/r")),
         ("chatbot-a", git("github", "https://gist.github.com/o/r")),
         ("chatbot-a", git("github", "https://github.com:8443/o/r")),
     ] {
         let r = h
-            .call(agent, "POST", "/v1/sandboxes", Some(body.clone()))
+            .call(client, "POST", "/v1/sandboxes", Some(body.clone()))
             .await;
         assert_eq!(
             (r.status, r.code().as_str()),
@@ -1986,10 +1986,10 @@ async fn status_has_the_stable_keys() {
     assert_eq!(
         keys(&s),
         [
-            "agent",
             "budget",
             "cap_group",
             "caps",
+            "client",
             "default_grant_set",
             "grant_sets",
             "grants",
@@ -2074,8 +2074,8 @@ async fn status_has_the_stable_keys() {
     );
     let m = h.metrics().await;
     for line in [
-        "hostside_requests_total{agent=\"assistant\",op=\"create\",status=\"201\"} 2",
-        "hostside_refusals_total{agent=\"assistant\",code=\"broker_refused\"} 1",
+        "hostside_requests_total{client=\"assistant\",op=\"create\",status=\"201\"} 2",
+        "hostside_refusals_total{client=\"assistant\",code=\"broker_refused\"} 1",
         "hostside_orphans_total 0",
     ] {
         assert!(m.contains(line), "missing {line}\n{m}");
@@ -2129,7 +2129,7 @@ async fn a_guest_without_a_writable_workspace() {
 }
 
 #[tokio::test]
-async fn the_agents_own_limits_and_faults() {
+async fn the_clients_own_limits_and_faults() {
     let h = start().await;
     let name = h.create("assistant", json!({})).await;
     // Eight detached commands run; a ninth is `too_many`.
@@ -2211,7 +2211,7 @@ async fn the_agents_own_limits_and_faults() {
         .await;
     assert_eq!((r.status, r.code().as_str()), (410, "broker_logs_gone"));
     let c = h.call("assistant", "GET", &sb(&name, &format!("/commands/{pruned}")), None).await.json();
-    assert_eq!(c["status"], "finished", "the broker's record outlives the agent's");
+    assert_eq!(c["status"], "finished", "the broker's record outlives the client's");
 }
 
 /// A broker that starts again finds its running commands in the table: each
@@ -2319,14 +2319,14 @@ async fn a_stale_row_is_not_counted_gone_twice() {
 
 #[tokio::test]
 async fn a_list_asks_every_runner_its_rows_are_on() {
-    // One agent's sandboxes on two runners (one made before its runner changed: a sandbox
+    // One client's sandboxes on two runners (one made before its runner changed: a sandbox
     // stays where its disk is). The list and the status ask each runner for its own guests,
     // once: none of them is shown `gone` for being on the other.
     let (second, sock2) = start_fake().await;
     let sock2 = sock2.to_str().unwrap().to_string();
     let h = start_with(move |s| {
         s.replace("\n[limits]\n", &format!("\n[runners.second]\nsocket = \"{sock2}\"\n\n[limits]\n"))
-            .replace("[agents.assistant]\nbudget = \"assistant\"\n", "[agents.assistant]\nbudget = \"assistant\"\nrunner = \"host1\"\n")
+            .replace("[clients.assistant]\nbudget = \"assistant\"\n", "[clients.assistant]\nbudget = \"assistant\"\nrunner = \"host1\"\n")
     })
     .await;
     let here = h.create("assistant", json!({})).await;
@@ -2443,22 +2443,22 @@ fn check_config_validates_without_starting() {
 fn the_deploy_example_config_parses() {
     let cfg = hostsided::config::Config::parse(include_str!("../../../deploy/config.toml")).unwrap();
     assert_eq!(
-        cfg.agents.keys().collect::<Vec<_>>(),
+        cfg.clients.keys().collect::<Vec<_>>(),
         ["assistant", "chatbot-a", "chatbot-b"]
     );
-    assert!(cfg.agents.values().all(|a| a.persistent_allowed));
+    assert!(cfg.clients.values().all(|a| a.persistent_allowed));
     assert_eq!(cfg.runners.keys().collect::<Vec<_>>(), ["main"]);
-    assert!(cfg.agents.keys().all(|a| cfg.runner(a) == "main"));
+    assert!(cfg.clients.keys().all(|a| cfg.runner(a) == "main"));
     assert_eq!(
-        cfg.agents["assistant"].profiles.keys().collect::<Vec<_>>(),
+        cfg.clients["assistant"].profiles.keys().collect::<Vec<_>>(),
         ["deps-e2e", "deps-npm"]
     );
-    let chatbot_a = cfg.agents["chatbot-a"].profiles.keys().collect::<Vec<_>>();
+    let chatbot_a = cfg.clients["chatbot-a"].profiles.keys().collect::<Vec<_>>();
     assert_eq!(chatbot_a, ["deps-npm", "deps-py", "deps-rust", "github"]);
-    // Every agent on a socket of its own under /run/hostside; the two
-    // agents of one client share a uid, and the socket alone tells them apart.
+    // Every client on a socket of its own under /run/hostside; the two
+    // processes of one client share a uid, and the socket alone tells them apart.
     let listeners: Vec<(String, String)> = cfg
-        .agents
+        .clients
         .values()
         .map(|a| (a.listen.path.display().to_string(), format!("{:?}", a.listen.uid)))
         .collect();
@@ -2470,7 +2470,7 @@ fn the_deploy_example_config_parses() {
             ("/run/hostside/chatbot-b/api.sock".into(), "Name(\"chatbot\")".into()),
         ]
     );
-    let taint: Vec<bool> = cfg.agents.values().map(|a| a.uploads_taint).collect();
+    let taint: Vec<bool> = cfg.clients.values().map(|a| a.uploads_taint).collect();
     assert_eq!(
         taint,
         [true, false, false],
@@ -2608,8 +2608,8 @@ async fn sudo_picks_the_uid_and_there_is_no_user_field() {
 async fn daemon_entrypoint_and_bundle_forwarded_on_create_and_resume() {
     let h = start_with(|cfg| {
         cfg.replace(
-            "[agents.chatbot-a]\n",
-            "[agents.chatbot-a]\ndaemon_entrypoint = \"/opt/bundle/bot-daemon\"\nbundle = \"bot-runtime\"\n",
+            "[clients.chatbot-a]\n",
+            "[clients.chatbot-a]\ndaemon_entrypoint = \"/opt/bundle/bot-daemon\"\nbundle = \"bot-runtime\"\n",
         )
     })
     .await;

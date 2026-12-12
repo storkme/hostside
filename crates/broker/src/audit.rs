@@ -1,8 +1,8 @@
-//! The private audit (ADR-0009; SPEC.md, *The audit*): what the agents ask
+//! The private audit (ADR-0009; SPEC.md, *The audit*): what the clients ask
 //! of the broker, kept in its own database (the `audit` table), never logged
 //! and never served over `/v1`, pruned by the sweep after
 //! `audit.retention_days`. Never command output, file contents, env values,
-//! addresses or bytes of a tunnel. A refused call is kept by its kind, agent,
+//! addresses or bytes of a tunnel. A refused call is kept by its kind, client,
 //! sandbox and code alone.
 //!
 //! This module holds its closed words and what is made of the runner's and
@@ -30,7 +30,7 @@ pub mod kind {
     pub const STREAM: &str = "stream";
     /// The operator's release of a held sandbox (control socket only).
     pub const RELEASE: &str = "release";
-    /// The agent's protect or unprotect of a sandbox (`protected` says which).
+    /// The client's protect or unprotect of a sandbox (`protected` says which).
     pub const PROTECT: &str = "protect";
 
     pub const ALL: [&str; 14] = [COMMAND, FILES_PUT, FILES_GET, PROFILE, GRANTS, CREATE, STOP, RESUME, DELETE, EXTEND, SESSION, STREAM, RELEASE, PROTECT];
@@ -152,7 +152,7 @@ pub fn outcome_of(c: &CmdRow) -> &'static str {
 /// together: what a steered client sends is bounded by the JSON body (1 MiB)
 /// alone, and the audit would otherwise grow with it.
 pub const ARGV_MAX: usize = 4096;
-/// The most bytes of any other string an agent supplies that a row keeps
+/// The most bytes of any other string a client supplies that a row keeps
 /// (a cwd, a path, a git URL, a task, an env name).
 pub const STRING_MAX: usize = 1024;
 /// The most env names a row keeps.

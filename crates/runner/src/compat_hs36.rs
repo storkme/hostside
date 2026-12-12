@@ -87,11 +87,11 @@ mod tests {
 
     #[test]
     fn old_paths_and_users_are_said_and_new_ones_are_not() {
-        let old = "db_path = \"/var/lib/sandbox-broker/broker.db\"\n[agents.a]\nlisten = { path = \"/run/sandbox-broker/a/api.sock\", uid = \"sandbox-broker\" }\n[runners.r]\nsocket = \"/run/sb-runner/api.sock\"\n";
+        let old = "db_path = \"/var/lib/sandbox-broker/broker.db\"\n[clients.a]\nlisten = { path = \"/run/sandbox-broker/a/api.sock\", uid = \"sandbox-broker\" }\n[runners.r]\nsocket = \"/run/sb-runner/api.sock\"\n";
         let lines = old_names_in("/c.toml", old);
         assert_eq!(lines.len(), 4, "{lines:?}");
-        assert!(lines[0].contains("`agents.a.listen.path` is /run/sandbox-broker/a/api.sock: the name is now /run/hostside/a/api.sock"), "{lines:?}");
-        assert!(lines.iter().any(|l| l.contains("`agents.a.listen.uid` is sandbox-broker: the name is now hostside")));
+        assert!(lines[0].contains("`clients.a.listen.path` is /run/sandbox-broker/a/api.sock: the name is now /run/hostside/a/api.sock"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("`clients.a.listen.uid` is sandbox-broker: the name is now hostside")));
         let new = "db_path = \"/var/lib/hostside/broker.db\"\n[runners.r]\nsocket = \"/run/hostside-runner/api.sock\"\n";
         assert!(old_names_in("/c.toml", new).is_empty());
         assert_eq!(renamed("/run/sandbox-brokerage"), None, "a prefix ends at a path component");

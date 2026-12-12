@@ -147,7 +147,7 @@ fn own_tag(app: &App, id: &str) -> bool {
 /// A guest the runner runs that the table does not count as running (a
 /// resume or a create whose answer was never recorded): stopped, so its usage
 /// reaches the ledger, and kept as the row's last session; its end counted
-/// as `stray`. No notice: nothing changed that the agent could see. Returns
+/// as `stray`. No notice: nothing changed that the client could see. Returns
 /// whether it was stopped.
 async fn stop_stray(app: &App, row: &Row, seen: &Seen) -> bool {
     error!(sandbox = %row.name, status = %row.status, "a guest runs on the runner that the table doesn't count as running; stopping it");
@@ -321,7 +321,7 @@ async fn reconcile(app: &Arc<App>, listed: &HashMap<String, Seen>, answered: &Ha
             act(app, "gone");
             let body = json!({"type": "stopped", "reason": "sweep", "sandbox": row.name,
                               "persistent": row.persistent});
-            app.notice(&row.agent, body);
+            app.notice(&row.client, body);
             continue;
         };
         // A kept workspace's size is the runner's, read while it is there.
@@ -396,10 +396,10 @@ fn busy(app: &App, row: &Row) -> bool {
     app.db().running_count(row.id).unwrap_or(0) > 0
 }
 
-/// The agent's own idle stop threshold, else the sweep's. An agent no longer
+/// The client's own idle stop threshold, else the sweep's. A client no longer
 /// in config gets the sweep's; `<= 0` disables idle stop for that sandbox.
 fn eff_idle(app: &App, row: &Row) -> i64 {
-    match app.cfg.agents.get(&row.agent) {
+    match app.cfg.clients.get(&row.client) {
         Some(a) => a.idle_secs.unwrap_or(app.cfg.sweep.idle_secs),
         None => app.cfg.sweep.idle_secs,
     }
@@ -408,10 +408,10 @@ fn eff_idle(app: &App, row: &Row) -> i64 {
 /// How long the network may stay open for this sandbox: its current
 /// profile's `open_secs` if it sets one, else the sweep's `network_open_secs`.
 /// Measured from `net_since`, which a switch between open profiles keeps, so
-/// the limit that applies is always the current profile's. An agent or
+/// the limit that applies is always the current profile's. A client or
 /// profile no longer in config gets the sweep's.
 fn eff_open(app: &App, row: &Row) -> i64 {
-    app.cfg.open_limit(&row.agent, &row.profile)
+    app.cfg.open_limit(&row.client, &row.profile)
 }
 
 async fn running(app: &Arc<App>, now: i64) {
@@ -439,7 +439,7 @@ async fn running(app: &Arc<App>, now: i64) {
                 act(app, "idle_stop");
                 let body = json!({"type": "stopped", "reason": "idle", "sandbox": row.name,
                                   "persistent": row.persistent, "idle_min": idle / 60});
-                app.notice(&row.agent, body);
+                app.notice(&row.client, body);
                 app.after_stop(&row).await;
             }
             continue;
@@ -463,14 +463,14 @@ async fn running(app: &Arc<App>, now: i64) {
                 act(app, "cut_network");
                 let body = json!({"type": "done", "action": "cut_network", "sandbox": row.name,
                                   "profile": "deny-all", "open_min": open / 60});
-                app.notice(&row.agent, body);
+                app.notice(&row.client, body);
             } else {
                 error!(sandbox = %row.name, "could not cut the network to deny-all; stopping the guest instead");
                 if app.stop_row(&row, end::CUT_NETWORK).await {
                     act(app, "cut_network_stop");
                     let body = json!({"type": "stopped", "reason": "sweep", "sandbox": row.name,
                                       "persistent": row.persistent});
-                    app.notice(&row.agent, body);
+                    app.notice(&row.client, body);
                     app.after_stop(&row).await;
                 }
             }
@@ -483,16 +483,16 @@ async fn running(app: &Arc<App>, now: i64) {
             let in_min = (limit - open + 59) / 60;
             let body = json!({"type": "warning", "action": "cut_network", "sandbox": row.name,
                               "profile": row.profile, "open_min": open / 60, "in_min": in_min});
-            app.notice(&row.agent, body);
+            app.notice(&row.client, body);
         }
     }
 }
 
-/// The agent's own idle expiry, else the sweep's. An agent no longer in
+/// The client's own idle expiry, else the sweep's. A client no longer in
 /// config gets the sweep's: its rows live on in the table after a config
-/// edit, and a removed `[agents.x]` must never stop the sweep.
+/// edit, and a removed `[clients.x]` must never stop the sweep.
 pub(crate) fn eff_unused(app: &App, row: &Row) -> i64 {
-    match app.cfg.agents.get(&row.agent) {
+    match app.cfg.clients.get(&row.client) {
         Some(a) => a
             .persistent_unused_secs
             .unwrap_or(app.cfg.sweep.persistent_unused_secs),
@@ -500,11 +500,11 @@ pub(crate) fn eff_unused(app: &App, row: &Row) -> i64 {
     }
 }
 
-/// Whether the agent's kept workspaces may be reclaimed under disk
-/// pressure; an agent no longer in config counts as evictable, the
+/// Whether the client's kept workspaces may be reclaimed under disk
+/// pressure; a client no longer in config counts as evictable, the
 /// default.
-fn evictable(app: &App, agent: &str) -> bool {
-    app.cfg.agents.get(agent).is_none_or(|a| a.evictable)
+fn evictable(app: &App, client: &str) -> bool {
+    app.cfg.clients.get(client).is_none_or(|a| a.evictable)
 }
 
 /// When a persistent sandbox is deleted: unused for its effective
@@ -515,7 +515,7 @@ fn evictable(app: &App, agent: &str) -> bool {
 /// seconds. `None`: no time limit applies, so nothing ever deletes it for
 /// time; a protected sandbox is always so.
 pub(crate) fn delete_due(app: &App, row: &Row) -> Option<i64> {
-    // A protected sandbox is never deleted for time: its agent chose to keep it as it is.
+    // A protected sandbox is never deleted for time: its client chose to keep it as it is.
     if row.protected {
         return None;
     }
@@ -563,7 +563,7 @@ async fn persistent(app: &Arc<App>, now: i64) {
                 act(app, "persistent_delete");
                 let body = json!({"type": "done", "action": "delete", "sandbox": row.name,
                                   "unused_days": unused / 86_400});
-                app.notice(&row.agent, body);
+                app.notice(&row.client, body);
             }
             continue;
         }
@@ -583,7 +583,7 @@ async fn persistent(app: &Arc<App>, now: i64) {
                         );
                         let in_min = (due - now + 59) / 60;
                         let body = json!({"type": "warning", "action": "delete", "sandbox": row.name, "in_min": in_min});
-                        app.notice(&row.agent, body);
+                        app.notice(&row.client, body);
                     }
                 }
             }
@@ -597,7 +597,7 @@ async fn persistent(app: &Arc<App>, now: i64) {
             let body = json!({"type": "reminder", "sandbox": row.name, "status": row.status,
                               "profile": row.profile, "persistent": true,
                               "unused_days": unused / 86_400, "age_days": (now - row.created) / 86_400});
-            app.notice(&row.agent, body);
+            app.notice(&row.client, body);
         }
     }
 }
@@ -648,7 +648,7 @@ async fn reclaim_disk(app: &Arc<App>, now: i64, healths: &HashMap<String, runner
                 break;
             }
             let fresh_enough = now - row.last_used >= rc.disk_reclaim_min_age_secs;
-            if !evictable(app, &row.agent) || !fresh_enough {
+            if !evictable(app, &row.client) || !fresh_enough {
                 continue;
             }
             // Relieved: stop reclaiming this runner. The triggers and the
@@ -678,7 +678,7 @@ async fn reclaim_disk(app: &Arc<App>, now: i64, healths: &HashMap<String, runner
                 || row.protected != was_protected
                 || row.held
                 || !row.persistent
-                || !evictable(app, &row.agent)
+                || !evictable(app, &row.client)
                 || !fresh_enough
             {
                 continue;
@@ -690,7 +690,7 @@ async fn reclaim_disk(app: &Arc<App>, now: i64, healths: &HashMap<String, runner
                     let body = json!({"type": "done", "action": "delete",
                                       "reason": "disk_pressure", "sandbox": row.name,
                                       "unused_days": (now - row.last_used) / 86_400});
-                    app.notice(&row.agent, body);
+                    app.notice(&row.client, body);
                     // The next candidate is judged on the space really freed.
                     match app.runners_map()[name].health().await {
                         Ok(h) => {
@@ -722,40 +722,40 @@ fn notices(app: &App, now: i64) {
         .prepare("SELECT id, agent FROM notices WHERE acked IS NULL AND created <= ?1 AND stale_logged = 0")
         .and_then(|mut st| st.query_map(params![cutoff], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
         .unwrap_or_default();
-    for (id, agent) in &stale {
-        warn!(agent = %agent, id, "notice unacked for over a day");
+    for (id, client) in &stale {
+        warn!(client = %client, id, "notice unacked for over a day");
     }
     let _ = db.conn.execute(
         "UPDATE notices SET stale_logged = 1 WHERE acked IS NULL AND created <= ?1",
         params![cutoff],
     );
     let m = month(now);
-    for agent in app.cfg.agents.keys() {
+    for client in app.cfg.clients.keys() {
         let (unacked, stale): (i64, i64) = db
             .conn
             .query_row(
                 "SELECT COUNT(*), COALESCE(SUM(created <= ?2), 0) FROM notices WHERE agent = ?1 AND acked IS NULL",
-                params![agent, cutoff],
+                params![client, cutoff],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap_or((0, 0));
-        let l = [("agent", agent.as_str())];
+        let l = [("client", client.as_str())];
         app.metrics
             .set("hostside_unacked_notices", &l, unacked);
         app.metrics.set("hostside_stale_notices", &l, stale);
-        let cpu = db.usage(&[agent.as_str()], &m).unwrap_or(0);
+        let cpu = db.usage(&[client.as_str()], &m).unwrap_or(0);
         app.metrics.set("hostside_cpu_ms_month", &l, cpu);
-        // Running sandboxes holding an upload from their agent, off deny-all or holding an egress grant.
+        // Running sandboxes holding an upload from their client, off deny-all or holding an egress grant.
         let open = db
             .rows(
                 "agent = ?1 AND status = 'running' AND tainted = 1",
-                params![agent],
+                params![client],
             )
             .map(|rs| {
                 rs.iter()
                     .filter(|r| {
-                        app.off_deny_all(agent, &r.profile)
-                            || app.has_egress_grant(agent, &r.grant_names())
+                        app.off_deny_all(client, &r.profile)
+                            || app.has_egress_grant(client, &r.grant_names())
                     })
                     .count()
             })

@@ -7,15 +7,15 @@
 # threshold has a default (crates/broker/src/config.rs); the spec's
 # numbers are written out here so they can be read in one place.
 #
-# Every agent listens on a unix socket of its own; the socket and the peer's
+# Every client listens on a unix socket of its own; the socket and the peer's
 # uid are its identity, and the broker holds no token. A key it does not know
 # (an old config's vercel_api, token_file, egress_proxy, a listener of
 # kind = "tcp") is refused, and `hostsided --check-config` says so.
 #
 # Renamed on 2026-12-06, the old names still taken for now (each said once
 # by `--check-config` and in the log at a start): [budgets.<name>] was
-# [cap_groups.<name>]; an agent's `budget` was `cap_group` (and is optional:
-# an agent without one shares no cap with any other agent); `widen` was
+# [cap_groups.<name>]; a client's `budget` was `cap_group` (and is optional:
+# a client without one shares no cap with any other client); `widen` was
 # `switch`; mem_mib_max, mem_mib_default, disk_mib_max and disk_mib_default
 # were mem_mb_max, mem_mb_default, disk_mb_max and disk_mb_default. A key
 # given under both names is refused.
@@ -44,16 +44,16 @@ socket = "/run/hostside-runner/api.sock"
 # until you want it: `hostsided control ls|revoke <sandbox>|stop
 # <sandbox>|release <sandbox>|unprotect <sandbox>` and the warden's fleet
 # list, live revoke and emergency stop. `release` clears a stop's hold;
-# `unprotect` lifts an agent's protection of a sandbox.
+# `unprotect` lifts a client's protection of a sandbox.
 # Its uid is the operator's or a dedicated warden account's (root here),
-# never an agent's: an agent's uid is refused unless share_agent_uid = true
+# never a client's: a client's uid is refused unless share_client_uid = true
 # (for a machine where every listener is one uid). The path is a listener of
-# its own — a path an agent already listens on is refused by `--check-config`.
+# its own — a path a client already listens on is refused by `--check-config`.
 # Leave it out and the broker is exactly what it was.
 # [control]
 # listen = { path = "/run/hostside/control/api.sock", uid = "root" }
 # stop_holds = true        # a control stop holds a kept sandbox; false: it holds nothing
-# share_agent_uid = false  # true: the control uid may be an agent's (one-uid machines only)
+# share_client_uid = false  # true: the control uid may be a client's (one-uid machines only)
 
 # Extra secret shapes (regex, ASCII, matched over bytes). The built-in list
 # covers common API keys and private key headers (crates/broker/src/rules.rs),
@@ -82,13 +82,13 @@ starting_stale_secs = 300
 notice_stale_secs = 86400
 delete_delay_ms = 2000        # after a non-persistent sandbox stops
 
-# The private audit (ADR-0009): what the agents ask of the broker, kept in
+# The private audit (ADR-0009): what the clients ask of the broker, kept in
 # broker.db and never logged; the sweep prunes rows older than this. Read it
 # with `hostsided audit` and `hostsided ps`.
 [audit]
 retention_days = 30
 
-# A sandbox's serial console (SPEC.md, *The console*) is served to its own agent
+# A sandbox's serial console (SPEC.md, *The console*) is served to its own client
 # while it runs, while it is stopped, and this long after it ends and is
 # deleted: a stopped notice of a non-persistent sandbox and a done notice of a
 # delete say until when (logs_until). The runner keeps the deleted ones in a
@@ -97,36 +97,36 @@ retention_days = 30
 [logs]
 retention_secs = 86400
 
-# Caps live on budgets; agents share them through `budget`. Omitted = not
-# capped. An agent with no `budget` has one of its own that sets nothing.
+# Caps live on budgets; clients share them through `budget`. Omitted = not
+# capped. A client with no `budget` has one of its own that sets nothing.
 [budgets.assistant]
 max_vcpus = 2
 
-[budgets.shared]              # several agents of one client share one
+[budgets.shared]              # several clients share one
 max_running = 6               # by memory the example runner admits 8 guests of 512 MiB, or 9 of 384; one fewer of 512 with capabilities on (deploy/runner.toml)
 max_vcpus = 2
 cpu_ms_month = 9000000        # 150 min
 cpu_ms_day = 1800000          # 30 min, UTC days
 
-[agents.assistant]
+[clients.assistant]
 budget = "assistant"
 # The directory is made by tmpfiles.d with group assistant-watch (setgid); only
 # the assistant-watch uid may connect. It sends no Authorization header.
 listen = { path = "/run/hostside/assistant/api.sock", uid = "assistant-watch" }
 # runner = "main"             # which machine its sandboxes run on (G-10: the
-                              # agent's setting, never the request's); optional while
+                              # client's setting, never the request's); optional while
                               # one runner is configured
 widen = "tighten-only"         # which network-profile and grant changes it may make
 persistent_allowed = true
 max_persistent = 4
 # protected_max = 4                      # how many of its kept sandboxes it may protect as templates (SPEC.md, Protected sandboxes); they count here, not in max_persistent; 0: none
-# evictable = false                      # keep this agent's workspaces out of disk-pressure reclamation
-# persistent_unused_secs = 0             # this agent's own idle expiry, overriding [sweep]'s (0: never)
+# evictable = false                      # keep this client's workspaces out of disk-pressure reclamation
+# persistent_unused_secs = 0             # this client's own idle expiry, overriding [sweep]'s (0: never)
 timeout_max_ms = 2700000      # 45 min: a session's whole lifetime, extends included
 extend_max_ms = 600000        # per extend
 timeout_default_ms = 300000   # 5 min: a create without --timeout; at most timeout_max_ms
 long_calls_max = 24           # calls a client may hold open at once (an attached command's stream, a wait, a logs stream, a file read); SPEC.md, Long calls
-# Per-agent sizes of a sandbox (MiB): what a create gets, and the most it may ask.
+# Per-client sizes of a sandbox (MiB): what a create gets, and the most it may ask.
 # A create's memory is 512 MiB when it asks for none (the code's default too).
 mem_mib_max = 1024
 mem_mib_default = 512         # small by default, big when asked (the runner admits guests by memory budget)
@@ -146,11 +146,11 @@ profiles.deps-e2e = { allow = ["archive.ubuntu.com", "security.ubuntu.com", "reg
 # secret_env_allow = ["MODEL_API_KEY"]
 # No allow-all profile for the assistant.
 
-# Two agents of one client, sharing a uid and a budget: the broker tells
+# Two clients, sharing a uid and a budget: the broker tells
 # them apart by the socket alone, and each client unit sees only its own
 # socket directory (a drop-in on the client's units, kept with the client's
 # deployment; the directories are your lines in /etc/tmpfiles.d/hostside-clients.conf).
-[agents.chatbot-a]
+[clients.chatbot-a]
 budget = "shared"
 listen = { path = "/run/hostside/chatbot-a/api.sock", uid = "chatbot" }
 runner = "main"
@@ -171,7 +171,7 @@ profiles.deps-npm = { allow = ["registry.npmjs.org"] }
 profiles.deps-rust = { allow = ["index.crates.io", "static.crates.io"] }
 profiles.deps-py = { allow = ["pypi.org", "files.pythonhosted.org"] }
 
-[agents.chatbot-b]
+[clients.chatbot-b]
 budget = "shared"
 listen = { path = "/run/hostside/chatbot-b/api.sock", uid = "chatbot" }
 runner = "main"
@@ -192,22 +192,22 @@ profiles.deps-npm = { allow = ["registry.npmjs.org"] }
 profiles.deps-rust = { allow = ["index.crates.io", "static.crates.io"] }
 profiles.deps-py = { allow = ["pypi.org", "files.pythonhosted.org"] }
 
-# Capabilities (SPEC.md, *Capabilities*; docs/cap.md): an agent's grants, by
+# Capabilities (SPEC.md, *Capabilities*; docs/cap.md): a client's grants, by
 # capability name, each with the `scope` and `limits` the gateway judges. A
 # scope that several grants take is written once, under
-# [agents.<name>.scopes.<scope>], and named by each grant: the broker puts the
+# [clients.<name>.scopes.<scope>], and named by each grant: the broker puts the
 # table in where the name is when the config is loaded, so the runner and the
 # gateway see what they would had it been written on every grant. A scope's
-# name is under the grant's rule, and is this agent's alone. Commented out
-# here: an agent with one grant creates every one of its sandboxes with
+# name is under the grant's rule, and is this client's alone. Commented out
+# here: a client with one grant creates every one of its sandboxes with
 # capabilities on, which the example runner (deploy/runner.toml) has off; and
 # `--check-config` warns of a named scope no grant uses.
-# [agents.chatbot-a.scopes.repo]
+# [clients.chatbot-a.scopes.repo]
 # repos = ["example-org/example-repo"]
-# [agents.chatbot-a.grants."git.fetch"]
+# [clients.chatbot-a.grants."git.fetch"]
 # scope = "repo"
-# [agents.chatbot-a.grants."git.push"]
+# [clients.chatbot-a.grants."git.push"]
 # scope = "repo"
 # limits = { per_minute = 5 }
-# [agents.chatbot-a.grants."github.pr"]
+# [clients.chatbot-a.grants."github.pr"]
 # scope = "repo"

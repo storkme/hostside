@@ -1060,7 +1060,7 @@ fn sanitize_request(
         .filter(|name| {
             let s = name.as_str();
             // Any header whose name has `capability` in it, in any position and any
-            // separator (`Capability.Agent`, `Capability2-Agent`, `X-Capability-Agent`):
+            // separator (`Capability.Client`, `Capability2-Client`, `X-Capability-Client`):
             // a tool's stack may fold or match them as the gateway's own identity headers.
             s.to_ascii_lowercase().contains("capability")
                 || matches!(
@@ -1315,7 +1315,7 @@ mod tests {
         // 1. GET with spoofed Capability-* headers (mixed case), hop-by-hop Connection tokens
         //    (including `host`, which must be preserved), and Proxy-Authorization + TUNNEL_FIN.
         let mut g1 = UnixStream::connect(&guest_sock).await.unwrap();
-        let req1 = b"GET /_grants HTTP/1.1\r\nHost: cap\r\nCapability-Principal-Agent: evil\r\ncapability-principal-sandbox: evil-sb\r\nCapability-Foo: bar\r\nConnection: close, x-hop-secret, host\r\nX-Hop-Secret: leak\r\nProxy-Authorization: secret\r\nX-Custom: ok\r\n\r\n";
+        let req1 = b"GET /_grants HTTP/1.1\r\nHost: cap\r\nCapability-Principal-Client: evil\r\ncapability-principal-sandbox: evil-sb\r\nCapability-Foo: bar\r\nConnection: close, x-hop-secret, host\r\nX-Hop-Secret: leak\r\nProxy-Authorization: secret\r\nX-Custom: ok\r\n\r\n";
         write_frame(&mut g1, ty::TUNNEL_DATA, req1).await;
         write_frame(&mut g1, ty::TUNNEL_FIN, &[]).await;
         let (resp1, fin1) = read_all_frames(&mut g1).await;
@@ -2024,7 +2024,7 @@ mod tests {
         let front = CapFront::from_listener(listener, front_sock).unwrap();
 
         let mut g = UnixStream::connect(&guest_sock).await.unwrap();
-        let req = b"GET /_grants HTTP/1.1\r\nHost: cap\r\nCapability-Agent: evil1\r\nCapability_Agent: evil2\r\ncapability_slot: evil3\r\nCapability.Agent: evil4\r\nCapability2-Agent: evil5\r\nX-Capability-Agent: evil6\r\nxCAPABILITYx: evil7\r\nX-Normal: ok\r\nConnection: close\r\n\r\n";
+        let req = b"GET /_grants HTTP/1.1\r\nHost: cap\r\nCapability-Client: evil1\r\nCapability-Agent: evil0\r\nCapability_Client: evil2\r\ncapability_slot: evil3\r\nCapability.Client: evil4\r\nCapability2-Client: evil5\r\nX-Capability-Client: evil6\r\nxCAPABILITYx: evil7\r\nX-Normal: ok\r\nConnection: close\r\n\r\n";
         write_frame(&mut g, ty::TUNNEL_DATA, req).await;
         write_frame(&mut g, ty::TUNNEL_FIN, &[]).await;
         let (resp, fin) = read_all_frames(&mut g).await;

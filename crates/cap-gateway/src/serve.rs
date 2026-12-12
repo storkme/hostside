@@ -4,7 +4,7 @@
 //!
 //! 1. **Who.** On `front.sock`, the uid the kernel reports for the
 //!    connection, looked up in the slot table for this request. On an
-//!    agent's socket, the agent that socket was bound for. Nothing the
+//!    client's socket, the client that socket was bound for. Nothing the
 //!    caller sent is read for this.
 //! 2. **No claim to be the gateway.** A `Capability-*` header from a caller
 //!    is refused, not ignored: a guest's front strips them, so one that
@@ -86,10 +86,10 @@ pub const FRONT_CONNS: usize = 1024;
 /// connection and shut the other guests out.
 pub const FRONT_RESERVE: usize = 256;
 pub const FRONT_RESERVE_PER_UID: u32 = 4;
-/// The most connections one agent on the host may hold, and all of them
-/// together: a host agent's socket keeps its connections alive, so without a
-/// bound one agent could take the process's descriptors from every guest.
-pub const HOST_CONNS_PER_AGENT: usize = 64;
+/// The most connections one client on the host may hold, and all of them
+/// together: a host client's socket keeps its connections alive, so without a
+/// bound one client could take the process's descriptors from every guest.
+pub const HOST_CONNS_PER_CLIENT: usize = 64;
 pub const HOST_CONNS: usize = 256;
 /// The methods an audit row keeps by name; any other is kept as `(other)`.
 /// A method is a token of the caller's, of any length the head allows, and a
@@ -121,14 +121,14 @@ impl Drop for ForgetUnlessLearned<'_> {
 /// are sent on (those with no `Content-Length`): each takes its
 /// capability's `body_max_bytes` of this for as long as its call lasts.
 pub const BUFFER_BUDGET: u64 = 64 << 20;
-/// The most of that room one caller (a sandbox, or an agent on the host) may
+/// The most of that room one caller (a sandbox, or a client on the host) may
 /// hold at once: a quarter, which is one body of the largest size a menu may
 /// allow. A caller that starts uploads and stalls them holds its own share
 /// and no more, so it cannot have every other caller's body refused.
 pub const BUFFER_PER_CALLER: u64 = BUFFER_BUDGET / 4;
 
-/// An agent on the host: its name, and what config grants it.
-pub struct HostAgent {
+/// A client on the host: its name, and what config grants it.
+pub struct HostCaller {
     pub name: String,
     pub grants: BTreeMap<String, Arc<Held>>,
 }
@@ -138,8 +138,8 @@ pub struct HostAgent {
 pub enum Caller {
     /// `front.sock`, by the peer's uid.
     Front(u32),
-    /// An agent's own socket, its peer's uid checked at the accept.
-    Host(Arc<HostAgent>),
+    /// A client's own socket, its peer's uid checked at the accept.
+    Host(Arc<HostCaller>),
 }
 
 pub struct Gateway {
@@ -162,7 +162,7 @@ pub struct Gateway {
     /// room kept back for a uid that holds few (`FRONT_RESERVE`).
     pub(crate) front_conns: Arc<tokio::sync::Semaphore>,
     pub(crate) front_reserve: Arc<tokio::sync::Semaphore>,
-    /// Room for connections on the host agents' sockets, all agents together.
+    /// Room for connections on the host clients' sockets, all clients together.
     pub(crate) host_conns: Arc<tokio::sync::Semaphore>,
     /// Ends every connection's task: the gateway's own end (`crate::Running`).
     pub(crate) stop: tokio::sync::watch::Sender<bool>,
@@ -194,7 +194,7 @@ impl Gateway {
 #[derive(Clone)]
 enum Who {
     Vm { uid: u32, principal: Arc<Principal> },
-    Host(Arc<HostAgent>),
+    Host(Arc<HostCaller>),
 }
 
 impl Who {
@@ -205,9 +205,9 @@ impl Who {
         }
     }
 
-    fn agent(&self) -> &str {
+    fn client(&self) -> &str {
         match self {
-            Who::Vm { principal, .. } => &principal.agent,
+            Who::Vm { principal, .. } => &principal.client,
             Who::Host(a) => &a.name,
         }
     }
@@ -227,12 +227,12 @@ impl Who {
     }
 
     /// Whose day a call is counted in, and whose series it is in the metrics:
-    /// the agent's. An agent on the host is another namespace than the
-    /// broker's agents (the two are configured in different files, and may
-    /// share a name), so its account is marked: `:` is in no agent's name.
+    /// the client's. A client on the host is another namespace than the
+    /// broker's clients (the two are configured in different files, and may
+    /// share a name), so its account is marked: `:` is in no client's name.
     fn account(&self) -> String {
         match self {
-            Who::Vm { principal, .. } => principal.agent.clone(),
+            Who::Vm { principal, .. } => principal.client.clone(),
             Who::Host(a) => format!("host:{}", a.name),
         }
     }
@@ -254,12 +254,12 @@ fn refusal(word: &'static str, status: StatusCode, message: &'static str) -> Ref
 /// the caller sent, so it is echoed only when it is a plain capability name; the
 /// gateway does not know what the sandbox's creator intends, so it offers no
 /// alternative.
-fn not_granted(cap: &str, host_agent: bool) -> Refusal {
+fn not_granted(cap: &str, host_caller: bool) -> Refusal {
     let plain = !cap.is_empty() && cap.len() <= 64 && cap.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
     let which = if plain { format!("the capability {cap}") } else { "that capability".to_string() };
     let mut r = refusal("not_granted", StatusCode::FORBIDDEN, "");
-    // A host agent is not a sandbox, and its grants are not a sandbox creator's.
-    r.message = if host_agent {
+    // A host client is not a sandbox, and its grants are not a sandbox creator's.
+    r.message = if host_caller {
         format!("this caller does not hold {which} now: its grants are listed at GET /_grants, so retrying will not help unless its grants change")
     } else {
         format!("this sandbox does not hold {which} now: its grants are set by whoever made the sandbox and are listed at GET /_grants, so retrying will not help unless its grants change")
@@ -315,7 +315,7 @@ impl Gateway {
         keep(&self.store, AuditRow {
             ts_ms: store::now_ms(),
             caller: who.kind(),
-            agent: who.agent().to_string(),
+            client: who.client().to_string(),
             sandbox: who.sandbox().to_string(),
             session: who.session().to_string(),
             capability: key.to_string(),
@@ -409,7 +409,7 @@ impl Gateway {
             }
             caps.insert(name.clone(), cap);
         }
-        let mut page = json!({ "caller": who.kind(), "agent": who.agent(), "capabilities": caps });
+        let mut page = json!({ "caller": who.kind(), "client": who.client(), "capabilities": caps });
         if let Who::Vm { principal, .. } = who {
             page["sandbox"] = json!(principal.sandbox);
             page["session"] = json!(principal.session);
@@ -432,9 +432,9 @@ pub async fn handle(gw: Arc<Gateway>, caller: Caller, req: Request<Incoming>, ki
                 return refuse(refusal("not_granted", StatusCode::FORBIDDEN, "no sandbox is registered for this connection"));
             }
         },
-        Caller::Host(agent) => {
-            let holds = agent.grants.iter().map(|(n, h)| (n.clone(), Arc::clone(h))).collect();
-            (Who::Host(agent), holds)
+        Caller::Host(client) => {
+            let holds = client.grants.iter().map(|(n, h)| (n.clone(), Arc::clone(h))).collect();
+            (Who::Host(client), holds)
         }
     };
     let early = |r: Refusal| gw.refused(&who, OTHERS, &method, "", r, started, 0, false);
@@ -477,7 +477,7 @@ pub async fn handle(gw: Arc<Gateway>, caller: Caller, req: Request<Incoming>, ki
 
     // 5. What this kind of capability takes, then the size.
     let mut stamps: Vec<(&'static str, String)> = vec![
-        ("capability-agent", who.agent().to_string()),
+        ("capability-client", who.client().to_string()),
         ("capability-caller", who.kind().to_string()),
         ("capability-name", cap.to_string()),
     ];
@@ -503,7 +503,7 @@ pub async fn handle(gw: Arc<Gateway>, caller: Caller, req: Request<Incoming>, ki
 
     // 6. The limits: in flight and this minute. (Today's is taken last of
     // all, below: the day counts calls that were sent on, so a caller's
-    // refused requests cannot spend what its agent's other sandboxes share.)
+    // refused requests cannot spend what its client's other sandboxes share.)
     let permit = match gw.quotas.admit(&who.quota_key(), cap, limits.concurrent, limits.per_minute, started) {
         Ok(p) => p,
         Err(Denied::Concurrency) => return no(refusal("concurrency", StatusCode::TOO_MANY_REQUESTS, "too many of this capability's calls are in flight")),
@@ -650,7 +650,7 @@ pub async fn handle(gw: Arc<Gateway>, caller: Caller, req: Request<Incoming>, ki
         row: Some(AuditRow {
             ts_ms: store::now_ms(),
             caller: who.kind(),
-            agent: who.agent().to_string(),
+            client: who.client().to_string(),
             sandbox: who.sandbox().to_string(),
             session: who.session().to_string(),
             capability: cap.to_string(),
@@ -996,7 +996,7 @@ impl Drop for ConnGuard {
 }
 
 /// Serves one connection. On `front.sock` a connection carries one request
-/// and a uid holds a bounded number of them; an agent's socket keeps alive.
+/// and a uid holds a bounded number of them; a client's socket keeps alive.
 pub async fn serve_conn(gw: Arc<Gateway>, stream: UnixStream, caller: Caller) {
     let _guard = match &caller {
         Caller::Front(uid) => {

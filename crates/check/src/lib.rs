@@ -25,7 +25,7 @@ use hostside_gateway::config::{
 use hostside_runner::config::{
     Config as RunnerConfig, DEFAULT_CAP_FRONT_SOCK, DEFAULT_CAP_REGISTER_SOCK,
 };
-use hostsided::config::{AgentCfg, Config as BrokerConfig};
+use hostsided::config::{ClientCfg, Config as BrokerConfig};
 use serde_json::{json, Value};
 
 mod subids;
@@ -87,7 +87,7 @@ impl Level {
 pub struct Finding {
     pub level: Level,
     pub file: File,
-    /// The key at fault, as its config names it: `agents.coder.grants."git-push"`.
+    /// The key at fault, as its config names it: `clients.coder.grants."git-push"`.
     pub path: String,
     pub text: String,
 }
@@ -129,19 +129,19 @@ impl Finding {
 }
 
 /// Every agreement of the three configs that a create depends on, a [`Finding`]
-/// per mistake, in the order the agents and their grants are written: empty
+/// per mistake, in the order the clients and their grants are written: empty
 /// when they agree. `runner` and `gateway` are `None` when their files were
 /// not given, and the checks that need them are not made.
 ///
-/// 1. Every grant an agent has is on the gateway's menu.
+/// 1. Every grant a client has is on the gateway's menu.
 /// 2. Each grant's scope and limits pass the gateway's own judgement of them.
-/// 3. An agent with grants runs on a runner with capabilities on.
+/// 3. A client with grants runs on a runner with capabilities on.
 /// 4. The runner's two capability sockets are the gateway's two listeners.
 /// 5. The broker names the runner file's socket: the runner is matched to one
-///    of the broker's runners by it, and the agents on that one are checked.
-/// 6. An agent's bundle is one of the runner's.
-/// 7. The agents' memory, disk and vCPU maxima fit the runner's limits.
-/// 8. The runner's `max_lifetime_secs` is at least each agent's `timeout_max_ms`,
+///    of the broker's runners by it, and the clients on that one are checked.
+/// 6. A client's bundle is one of the runner's.
+/// 7. The clients' memory, disk and vCPU maxima fit the runner's limits.
+/// 8. The runner's `max_lifetime_secs` is at least each client's `timeout_max_ms`,
 ///    a session's whole lifetime, extends included (HS-14: the limit bounds one
 ///    session, counted from each start). Equal is enough: the broker takes a
 ///    session's start before it calls the runner, so its deadline is within the
@@ -153,9 +153,9 @@ impl Finding {
 ///    over 0).
 ///
 /// A rule that rests on something found wrong is not made: with no runner of
-/// the broker on the runner file's socket, the agents are not checked against
+/// the broker on the runner file's socket, the clients are not checked against
 /// that file. `broker` is as its program loaded it, its own rules held:
-/// [`BrokerConfig::runner`], which picks each agent's, panics on a config
+/// [`BrokerConfig::runner`], which picks each client's, panics on a config
 /// they refused.
 pub fn check(
     broker: &BrokerConfig,
@@ -163,8 +163,8 @@ pub fn check(
     gateway: Option<&GatewayConfig>,
 ) -> Vec<Finding> {
     let mut findings = Vec::new();
-    for (agent, a) in &broker.agents {
-        grants(a, agent, gateway, &mut findings);
+    for (client, a) in &broker.clients {
+        grants(a, client, gateway, &mut findings);
     }
     let Some(runner) = runner else {
         return findings;
@@ -192,9 +192,9 @@ pub fn check(
         ));
     }
     let mut budgets_said = BTreeSet::new();
-    for (agent, a) in &broker.agents {
-        if broker.runner(agent) == name {
-            on_runner(broker, agent, a, runner, &mut budgets_said, &mut findings);
+    for (client, a) in &broker.clients {
+        if broker.runner(client) == name {
+            on_runner(broker, client, a, runner, &mut budgets_said, &mut findings);
         }
     }
     findings
@@ -227,17 +227,17 @@ fn no_runner_matches(broker: &BrokerConfig, runner: &RunnerConfig) -> String {
     };
     format!(
         "no runner of the broker listens on {}, the runner file's listen.path ({has}): the broker cannot reach this runner, \
-         and the agents were not checked against it (their grants, bundles, sizes and timeouts)",
+         and the clients were not checked against it (their grants, bundles, sizes and timeouts)",
         runner.listen.path.display()
     )
 }
 
-/// Checks 1 and 2: an agent's grants against the gateway's menu, each by the
+/// Checks 1 and 2: a client's grants against the gateway's menu, each by the
 /// gateway's own judge. Nothing without a gateway.
-fn grants(a: &AgentCfg, agent: &str, gateway: Option<&GatewayConfig>, findings: &mut Vec<Finding>) {
+fn grants(a: &ClientCfg, client: &str, gateway: Option<&GatewayConfig>, findings: &mut Vec<Finding>) {
     let Some(gateway) = gateway else { return };
     for (cap, g) in &a.grants {
-        let at = format!("agents.{agent}.grants.{cap:?}");
+        let at = format!("clients.{client}.grants.{cap:?}");
         let Some(entry) = gateway.capabilities.get(cap) else {
             findings.push(Finding::error(
                 File::Broker,
@@ -264,10 +264,10 @@ fn grants(a: &AgentCfg, agent: &str, gateway: Option<&GatewayConfig>, findings: 
             _ => None,
         };
         if let Some(e) = scope {
-            findings.push(scope_finding(agent, cap, entry, &g.scope, e));
+            findings.push(scope_finding(client, cap, entry, &g.scope, e));
         }
         if let Some(e) = limits {
-            findings.extend(limit_findings(agent, cap, entry, &g.limits, e));
+            findings.extend(limit_findings(client, cap, entry, &g.limits, e));
         }
         if scope.is_none() && limits.is_none() {
             // Neither field alone: the grant as a whole, a shape the broker's file cannot write.
@@ -300,7 +300,7 @@ fn menu_listed(gateway: &GatewayConfig) -> String {
 /// A refused scope: the gateway's word, what it means for the capability's kind, and the key
 /// at fault when one key alone is.
 fn scope_finding(
-    agent: &str,
+    client: &str,
     cap: &str,
     entry: &Capability,
     scope: &Value,
@@ -320,8 +320,8 @@ fn scope_finding(
         .then(|| key_at_fault(entry, scope))
         .flatten();
     let path = match &key {
-        Some(k) => format!("agents.{agent}.grants.{cap:?}.scope.{k}"),
-        None => format!("agents.{agent}.grants.{cap:?}.scope"),
+        Some(k) => format!("clients.{client}.grants.{cap:?}.scope.{k}"),
+        None => format!("clients.{client}.grants.{cap:?}.scope"),
     };
     Finding::error(File::Broker, path, format!("{e}: {why}"))
 }
@@ -348,7 +348,7 @@ fn key_at_fault(entry: &Capability, scope: &Value) -> Option<String> {
 
 /// Refused limits: a finding per key at fault, each judged alone (one limit never depends on another).
 fn limit_findings(
-    agent: &str,
+    client: &str,
     cap: &str,
     entry: &Capability,
     limits: &Value,
@@ -373,7 +373,7 @@ fn limit_findings(
             };
             out.push(Finding::error(
                 File::Broker,
-                format!("agents.{agent}.grants.{cap:?}.limits.{key}"),
+                format!("clients.{client}.grants.{cap:?}.limits.{key}"),
                 text,
             ));
         }
@@ -381,7 +381,7 @@ fn limit_findings(
     if out.is_empty() {
         out.push(Finding::error(
             File::Broker,
-            format!("agents.{agent}.grants.{cap:?}.limits"),
+            format!("clients.{client}.grants.{cap:?}.limits"),
             format!("{whole}: the gateway refuses the grant's limits"),
         ));
     }
@@ -400,23 +400,23 @@ fn ceiling_of(ceiling: &Ceiling, key: &str) -> Option<u64> {
     }
 }
 
-/// Checks 3, 6, 7 and 8, for one agent of the runner the file belongs to.
+/// Checks 3, 6, 7 and 8, for one client of the runner the file belongs to.
 fn on_runner(
     broker: &BrokerConfig,
-    agent: &str,
-    a: &AgentCfg,
+    client: &str,
+    a: &ClientCfg,
     runner: &RunnerConfig,
     budgets_said: &mut BTreeSet<String>,
     findings: &mut Vec<Finding>,
 ) {
     let lim = &runner.limits;
-    // 3. The broker turns capabilities on for every sandbox of an agent that has one grant.
+    // 3. The broker turns capabilities on for every sandbox of a client that has one grant.
     if a.has_caps() && runner.cap_service_uid.is_none() {
         findings.push(Finding::error(
             File::Broker,
-            format!("agents.{agent}.grants"),
+            format!("clients.{client}.grants"),
             format!(
-                "every create of {agent} with grants fails: the runner's config has no cap_service_uid, so capabilities are off there \
+                "every create of {client} with grants fails: the runner's config has no cap_service_uid, so capabilities are off there \
                  and it refuses a create with grants (\"capabilities are not configured on this runner\")"
             ),
         ));
@@ -442,8 +442,8 @@ fn on_runner(
         };
         findings.push(Finding::error(
             File::Broker,
-            format!("agents.{agent}.bundle"),
-            format!("{bundle:?} is not one of the runner's bundles ({has}): every create of {agent} fails (\"unknown bundle\")"),
+            format!("clients.{client}.bundle"),
+            format!("{bundle:?} is not one of the runner's bundles ({has}): every create of {client} fails (\"unknown bundle\")"),
         ));
     }
     // 7. Memory and disk: the broker's MiB are the runner's MiB (its `_mb` names are the old ones of the `_mib` keys).
@@ -461,7 +461,7 @@ fn on_runner(
             continue;
         }
         let text = if default > runner_max as i64 {
-            format!("{max} MiB is more than the runner's limits.{what}_max ({runner_max}), and so is the default {default} MiB: every create of {agent} is refused by the runner, and {as_full_host}")
+            format!("{max} MiB is more than the runner's limits.{what}_max ({runner_max}), and so is the default {default} MiB: every create of {client} is refused by the runner, and {as_full_host}")
         } else {
             format!(
                 "{max} MiB is more than the runner's limits.{what}_max ({runner_max}): a create asking for more than {runner_max} MiB is refused by the runner, and {as_full_host}; the default {default} MiB fits"
@@ -469,12 +469,12 @@ fn on_runner(
         };
         findings.push(Finding::error(
             File::Broker,
-            format!("agents.{agent}.{what}_max"),
+            format!("clients.{client}.{what}_max"),
             text,
         ));
     }
-    // 7. vCPUs: the agent's budget's cap, which is the built-in one when it names no budget. A budget is said once.
-    let vcpus = broker.budget(agent).max_vcpus;
+    // 7. vCPUs: the client's budget's cap, which is the built-in one when it names no budget. A budget is said once.
+    let vcpus = broker.budget(client).max_vcpus;
     if vcpus > lim.vcpus_max as i64 {
         let cost = format!("such a create is refused by the runner, and {as_full_host}");
         match a.budget.as_deref().filter(|b| broker.budgets.contains_key(*b)) {
@@ -486,9 +486,9 @@ fn on_runner(
             Some(_) => {}
             None => findings.push(Finding::error(
                 File::Broker,
-                format!("agents.{agent}.budget"),
+                format!("clients.{client}.budget"),
                 format!(
-                    "a create of {agent} may ask for {vcpus} vCPUs (the built-in max_vcpus, as the agent has no budget), and the runner's limits.vcpus_max is {}: {cost}",
+                    "a create of {client} may ask for {vcpus} vCPUs (the built-in max_vcpus, as the client has no budget), and the runner's limits.vcpus_max is {}: {cost}",
                     lim.vcpus_max
                 ),
             )),
@@ -501,7 +501,7 @@ fn on_runner(
         let text = if a.timeout_default() > max_ms {
             format!(
                 "{} ms is more than the runner's limits.max_lifetime_secs ({} s), and so is the default {} ms a create gets: \
-                 every create of {agent} that asks for no timeout fails, as {refused}",
+                 every create of {client} that asks for no timeout fails, as {refused}",
                 a.timeout_max_ms,
                 lim.max_lifetime_secs,
                 a.timeout_default()
@@ -509,7 +509,7 @@ fn on_runner(
         } else {
             format!(
                 "{} ms (a session's whole lifetime, extends included) is more than the runner's limits.max_lifetime_secs ({} s): \
-                 a create or a resume that asks for the agent's longest timeout fails, as {refused}; the default {} ms fits",
+                 a create or a resume that asks for the client's longest timeout fails, as {refused}; the default {} ms fits",
                 a.timeout_max_ms,
                 lim.max_lifetime_secs,
                 a.timeout_default()
@@ -517,7 +517,7 @@ fn on_runner(
         };
         findings.push(Finding::error(
             File::Broker,
-            format!("agents.{agent}.timeout_max_ms"),
+            format!("clients.{client}.timeout_max_ms"),
             text,
         ));
     }
@@ -545,7 +545,7 @@ fn sockets(runner: &RunnerConfig, gateway: Option<&GatewayConfig>, findings: &mu
             Path::new(DEFAULT_CAP_REGISTER_SOCK),
             &gateway.listen.register_sock,
             "listen.register_sock",
-            "every create or resume of an agent with grants fails (\"capability registration failed\")",
+            "every create or resume of a client with grants fails (\"capability registration failed\")",
         ),
     ] {
         let (mine, by_default) = match mine {

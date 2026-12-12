@@ -3,7 +3,7 @@
 //! `R-20`). The day's count is the store's (`crate::store`), and outlives a
 //! restart; these two do not (`K-22`).
 //!
-//! A caller here is a sandbox by name, or an agent on the host. The window
+//! A caller here is a sandbox by name, or a client on the host. The window
 //! is keyed by the sandbox's name and not its session, so stopping and
 //! resuming a sandbox does not hand it a fresh minute.
 

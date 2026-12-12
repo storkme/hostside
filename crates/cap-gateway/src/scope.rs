@@ -155,7 +155,7 @@ fn repos_of(scope: &serde_json::Map<String, Value>, required: bool, ceiling: Opt
 ///
 /// `menu_head_prefix`: the capability's `github_pull_head_prefix`. With
 /// one, a grant may carry `branch_prefix`, the key a push's grant narrows
-/// its branches by, and it only narrows: so one scope serves an agent's
+/// its branches by, and it only narrows: so one scope serves a client's
 /// push and its routes. Without one the key is refused like any other the
 /// capability does not know.
 pub fn route_rules(scope: &Value, placeholders: &[String], repo_scoped: bool, ceiling: Option<&RepoSet>, menu_head_prefix: Option<&str>) -> Result<Rules, GrantError> {

@@ -1,8 +1,8 @@
 //! Long calls (2026-11-14, the egress fence's review, M1; re-scoped when the broker moved onto the runner):
-//! an agent may hold `long_calls_max` calls open at once (an attached
+//! a client may hold `long_calls_max` calls open at once (an attached
 //! command's stream, a `wait=true` or `wait=<s>` status while it waits, a logs
 //! stream, a file read). One more is refused at once, never queued; another
-//! agent's calls, its own short calls and the broker's own (watchers,
+//! client's calls, its own short calls and the broker's own (watchers,
 //! timeouts, the sweep) are not counted; a call that ends frees its slot, and
 //! so does a client that hangs up, at once. The fake's `slow_ms` keeps a
 //! command's stream open, its `frame_delay` holds an agent's answer, a `yes`
@@ -49,20 +49,20 @@ fn attached_until_killed() -> Option<Value> {
     Some(json!({"command": "yes"}))
 }
 
-fn refused_for_long_calls(r: &Resp, agent: &str) {
+fn refused_for_long_calls(r: &Resp, client: &str) {
     assert_eq!(r.status, 403, "{}", String::from_utf8_lossy(&r.body));
     assert_eq!(r.code(), "broker_quota");
     assert_eq!(r.json()["error"]["cap"], "long_calls");
     let msg = r.json()["error"]["message"].as_str().unwrap().to_string();
     assert!(
-        msg.starts_with(&format!("{agent} is at its long_calls_max")),
+        msg.starts_with(&format!("{client} is at its long_calls_max")),
         "{msg}"
     );
 }
 
-/// Wait (up to 10 s) until /metrics shows `agent` holding `n` long calls.
-async fn until_open(h: &H, agent: &str, n: usize) {
-    let want = format!("hostside_long_calls{{agent=\"{agent}\"}} {n}\n");
+/// Wait (up to 10 s) until /metrics shows `client` holding `n` long calls.
+async fn until_open(h: &H, client: &str, n: usize) {
+    let want = format!("hostside_long_calls{{client=\"{client}\"}} {n}\n");
     for _ in 0..500 {
         if h.metrics().await.contains(&want) {
             return;
@@ -73,7 +73,7 @@ async fn until_open(h: &H, agent: &str, n: usize) {
 }
 
 #[tokio::test]
-async fn an_agent_at_its_cap_is_refused_and_nothing_else_is() {
+async fn a_client_at_its_cap_is_refused_and_nothing_else_is() {
     let h = Arc::new(start_with(capped(2)).await);
     let mine = h.create("assistant", json!({"profile": "deps-npm"})).await;
     let theirs = h.create("chatbot-a", json!({})).await;
@@ -127,7 +127,7 @@ async fn an_agent_at_its_cap_is_refused_and_nothing_else_is() {
         200
     );
 
-    // Another agent's long calls are its own.
+    // Another client's long calls are its own.
     let r = h
         .call("chatbot-a", "POST", &sb(&theirs, "/commands"), attached())
         .await;
@@ -175,10 +175,10 @@ fn long_calls_max_is_checked_at_load() {
     };
     let cfg = parse(None).unwrap();
     assert!(
-        cfg.agents.values().all(|a| a.long_calls_max == 24),
+        cfg.clients.values().all(|a| a.long_calls_max == 24),
         "the default"
     );
-    assert_eq!(parse(Some(64)).unwrap().agents["assistant"].long_calls_max, 64);
+    assert_eq!(parse(Some(64)).unwrap().clients["assistant"].long_calls_max, 64);
     for bad in [0, 65] {
         let e = parse(Some(bad)).unwrap_err();
         assert!(e.contains("long_calls_max must be 1..=64"), "{bad}: {e}");
@@ -210,8 +210,8 @@ async fn held(h: &H, method: &str, path: &str, body: &str) -> tokio::net::UnixSt
 
 /// Like `until_open`, but it must happen within `ms`: a slot that comes back
 /// only when the agent finally answers is too late.
-async fn open_within(h: &H, agent: &str, n: usize, ms: u64) {
-    let want = format!("hostside_long_calls{{agent=\"{agent}\"}} {n}\n");
+async fn open_within(h: &H, client: &str, n: usize, ms: u64) {
+    let want = format!("hostside_long_calls{{client=\"{client}\"}} {n}\n");
     let until = std::time::Instant::now() + Duration::from_millis(ms);
     while std::time::Instant::now() < until {
         if h.metrics().await.contains(&want) {
@@ -255,7 +255,7 @@ async fn two_held_then_hung_up(_kind: &str, path: impl Fn(&str, &str, &str) -> S
     let before = h.reqs().len() + h.frames().len();
     let a = held(&h, "GET", &path(&name, cid, running), "").await;
     let b = held(&h, "GET", &path(&name, cid, running), "").await;
-    h.until("both calls at the agent", |h| {
+    h.until("both calls at the client", |h| {
         h.reqs().len() + h.frames().len() >= before + 2
     })
     .await;

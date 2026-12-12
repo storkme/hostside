@@ -11,7 +11,7 @@ Drives a running hostsided + hostside-runner across seven phases (the seventh op
           reboot=k): its console read while it ran, the `stopped` notice with
           reason crash and logs_until, and its console read again after the
           broker deleted the sandbox: the kernel's panic in it, the cut line
-          last; another agent's read of it broker_not_found; and, with
+          last; another client's read of it broker_not_found; and, with
           --broker-log and --runner-log, the panic in neither log.
   Phase 1c (--sock; HS-57): a persistent guest crashed the same way, then
           resumed: its console runs across the boots, the panic still in it
@@ -21,11 +21,11 @@ Drives a running hostsided + hostside-runner across seven phases (the seventh op
           twice: its network counts while it runs (live, the name refused
           twice as not_allowed), once stopped (the last session's, from the
           runner) and once deleted (the same, from the broker's row);
-          another agent's read of them broker_not_found; and, with
+          another client's read of them broker_not_found; and, with
           --broker-log and --runner-log, the name in neither log. (Phase 4
           reads a running session's capability counts, live from the gateway,
           and the same after its end.)
-  Phase 2 (--cap-agent-sock + --control-sock, against the real hostside-gateway with
+  Phase 2 (--cap-client-sock + --control-sock, against the real hostside-gateway with
           scripts/cap_tool.py behind it):
           guest curl --unix-socket "$HOSTSIDE_CAP_SOCK" -> vsock 1081 -> hostside-gateway-front
           -> hostside-gateway (SO_PEERCRED) -> the tool, with the principal the gateway
@@ -35,9 +35,9 @@ Drives a running hostsided + hostside-runner across seven phases (the seventh op
           restart of hostside-gateway under the running guest (--hostside-gateway-restart); live
           control revoke cutting an open chunked stream at once; sticky revoke
           refusing widening (F-7); clean stop.
-  Phase 3 (--bundle-agent-sock): read-only /opt/bundle mount + boot-launched
+  Phase 3 (--bundle-client-sock): read-only /opt/bundle mount + boot-launched
           daemon_entrypoint answering over /stream.
-  Phase 3b (--daemon-agent-sock; HS-58): the boot daemon's output at /commands/daemon/logs, its
+  Phase 3b (--daemon-client-sock; HS-58): the boot daemon's output at /commands/daemon/logs, its
           end on the console, the log fresh at the next boot.
   Phase 4 (--mock-url and its companions, against the real hostside-gateway with
           scripts/mock_github.py as its code host): the kinds that carry a
@@ -51,11 +51,11 @@ Drives a running hostsided + hostside-runner across seven phases (the seventh op
           revoke cutting a clone in flight; and nothing of a credential or a
           repository's name in the gateway's log, metrics or audit.
   Phase 4b (the same arguments; HS-64): a sandbox created with git.push narrowed
-          to one repository of the agent's configured scope pushes there and is
+          to one repository of the client's configured scope pushes there and is
           refused (scope) for the other; a create that narrows past the
           configured scope is refused by the broker; a grants change moves the
           narrowed scope on the running sandbox.
-  Phase 5 (the same arguments; the agent also holds the capabilities of
+  Phase 5 (the same arguments; the client also holds the capabilities of
           proposal 0006's menu): from inside the guest, each route reaching a
           pull request made from one of its own branches, and refused for one
           from another branch, from a fork's branch of the same name, from a
@@ -79,13 +79,13 @@ Drives a running hostsided + hostside-runner across seven phases (the seventh op
           the refusals (a path or a method off the menu, no grant, a body over
           its limit, the per-minute ceiling) by their words, the audit's rows
           and the metrics; and a revoke cutting a stream in flight.
-  Phase 7 (--claude-agent-sock, optional: the host's own copy of Anthropic's CLI,
+  Phase 7 (--claude-client-sock, optional: the host's own copy of Anthropic's CLI,
           as the file of a bundle): that CLI run in a guest at deny-all, first at
           a recorder in the guest to say what it asks for, then through the
           relay and the gateway to the stand-in.
 
 Run via `scripts/kvm_proof.sh` locally, or directly against a live broker:
-  scripts/cap_smoke.py --sock /run/hostside/<agent>/api.sock
+  scripts/cap_smoke.py --sock /run/hostside/<client>/api.sock
 """
 
 import argparse
@@ -451,7 +451,7 @@ def smoke_console_after_crash(sock_path, other_sock_path=None, broker_log=None, 
         if other_sock_path:
             st, _, err = console_of(other_sock_path, name)
             check(
-                "another agent's read of it is broker_not_found",
+                "another client's read of it is broker_not_found",
                 st == 404 and isinstance(err, dict) and err.get("error", {}).get("code") == "broker_not_found",
                 f"HTTP {st} {err}",
             )
@@ -514,7 +514,7 @@ def smoke_console_after_crash(sock_path, other_sock_path=None, broker_log=None, 
         )
         if other_sock_path:
             st, _, err = console_of(other_sock_path, name)
-            check("another agent's read of the deleted one is broker_not_found", st == 404, f"HTTP {st} {err}")
+            check("another client's read of the deleted one is broker_not_found", st == 404, f"HTTP {st} {err}")
         for label, path in (("the broker's", broker_log), ("the runner's", runner_log)):
             if not path:
                 continue
@@ -610,7 +610,7 @@ def network_of(sock_path, name):
 
 
 def smoke_network_counts(sock_path, other_sock_path=None, broker_log=None, runner_log=None):
-    print(f"\n=== Phase 1d: a sandbox's network counts, to its own agent (HS-59) ({sock_path}) ===", flush=True)
+    print(f"\n=== Phase 1d: a sandbox's network counts, to its own client (HS-59) ({sock_path}) ===", flush=True)
     name = None
     try:
         st, sb = call(sock_path, "POST", "/v1/sandboxes", {"task": "kvm-network", "vcpus": 1, "timeout_ms": 300000, "persistent": True})
@@ -636,7 +636,7 @@ def smoke_network_counts(sock_path, other_sock_path=None, broker_log=None, runne
         if other_sock_path:
             st, err = network_of(other_sock_path, name)
             check(
-                "another agent's read of them is broker_not_found",
+                "another client's read of them is broker_not_found",
                 st == 404 and err.get("error", {}).get("code") == "broker_not_found",
                 f"HTTP {st} {err}",
             )
@@ -661,7 +661,7 @@ def smoke_network_counts(sock_path, other_sock_path=None, broker_log=None, runne
         if other_sock_path:
             st, err = network_of(other_sock_path, deleted)
             check(
-                "another agent's read of them after the delete is broker_not_found",
+                "another client's read of them after the delete is broker_not_found",
                 st == 404 and err.get("error", {}).get("code") == "broker_not_found",
                 f"HTTP {st} {err}",
             )
@@ -769,7 +769,7 @@ def smoke_caps_and_revoke(cap_sock_path, control_sock_path, restart_cmd=None):
             cap_sock_path,
             name,
             'curl -sS --fail --unix-socket "$HOSTSIDE_CAP_SOCK" '
-            '-H "Capability-Agent: evil" -H "Capability_Slot: 999" '
+            '-H "Capability-Client: evil" -H "Capability_Slot: 999" '
             'http://localhost/call/echo/hello',
         )
         payload = {}
@@ -784,8 +784,8 @@ def smoke_caps_and_revoke(cap_sock_path, control_sock_path, restart_cmd=None):
             f"out={out!r} err={err!r}",
         )
         check(
-            "the tool is told the agent by the gateway, not by the guest's spoofed Capability-* headers",
-            principal.get("agent") == "captest"
+            "the tool is told the client by the gateway, not by the guest's spoofed Capability-* headers",
+            principal.get("client") == "captest"
             and str(principal.get("session", "")).startswith("s-")
             and "capability_slot" not in payload.get("headers", [])
             and payload.get("scope") == {"note": "from the broker's config"},
@@ -2177,7 +2177,7 @@ def session_caps(broker_audit, sandbox):
 
 # --- Phase 4b: a grant narrowed to one repository for one sandbox (HS-64) ---
 #
-# The proof's agent may push to ORG/REPO and ORG/EMPTY (scripts/kvm_proof.sh). A sandbox created with
+# The proof's client may push to ORG/REPO and ORG/EMPTY (scripts/kvm_proof.sh). A sandbox created with
 # `narrow` holds git.push for one of them only: the gateway enforces the narrowed scope, which the
 # runner registered, and the other repository, in the configured scope, is refused.
 
@@ -3220,10 +3220,10 @@ def smoke_model_api(cap_sock_path, control_sock_path, model, gw_log, gw_metrics,
             f"bytes={len(r.stdout)}",
         )
         delta = lambda line: int(metrics_value(metrics1, line)) - int(metrics_value(metrics0, line))
-        granted = delta(f'hostside_gateway_requests_total{{agent="captest",capability="{MODEL}",outcome="granted"}}')
-        count_granted = delta(f'hostside_gateway_requests_total{{agent="captest",capability="{COUNT}",outcome="granted"}}')
-        limited_n = delta('hostside_gateway_refusals_total{agent="captest",word="rate_limit"}')
-        large_n = delta('hostside_gateway_refusals_total{agent="captest",word="too_large"}')
+        granted = delta(f'hostside_gateway_requests_total{{client="captest",capability="{MODEL}",outcome="granted"}}')
+        count_granted = delta(f'hostside_gateway_requests_total{{client="captest",capability="{COUNT}",outcome="granted"}}')
+        limited_n = delta('hostside_gateway_refusals_total{client="captest",word="rate_limit"}')
+        large_n = delta('hostside_gateway_refusals_total{client="captest",word="too_large"}')
         check(
             "the gateway's metrics count them: model.messages granted 5 times (two streams, two plain, the one cut), model.count_tokens 3, and the words rate_limit twice and too_large once",
             (granted, count_granted, limited_n, large_n) == (5, 3, 2, 1),
@@ -3279,7 +3279,7 @@ def smoke_real_cli(cap_sock_path, model):
         def g(script, **kw):
             return guest(cap_sock_path, name, script, **kw)
 
-        # The CLI is a file of the agent's bundle, a read-only disk at /opt/bundle (the operator's: the broker
+        # The CLI is a file of the client's bundle, a read-only disk at /opt/bundle (the operator's: the broker
         # refuses an upload that holds what looks like a secret, and a native CLI's file does).
         code, out, err = g("ls -l /opt/bundle/claude | awk '{print \"size=\" $5}'; mount | grep ' /opt/bundle ' | head -n 1")
         print(f"     bundle: {out!r}", flush=True)
@@ -3366,19 +3366,19 @@ def find_key(doc, key):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--sock", required=True, help="Agent broker Unix socket (no-caps agent)")
-    ap.add_argument("--cap-agent-sock", help="Agent broker Unix socket with grants=['echo','slow']")
-    ap.add_argument("--control-sock", help="Broker control.sock path (required with --cap-agent-sock)")
-    ap.add_argument("--bundle-agent-sock", help="Agent broker Unix socket with bundle + daemon_entrypoint")
+    ap.add_argument("--sock", required=True, help="Client broker Unix socket (no-caps client)")
+    ap.add_argument("--cap-client-sock", help="Client broker Unix socket with grants=['echo','slow']")
+    ap.add_argument("--control-sock", help="Broker control.sock path (required with --cap-client-sock)")
+    ap.add_argument("--bundle-client-sock", help="Client broker Unix socket with bundle + daemon_entrypoint")
     ap.add_argument("--hostside-gateway-restart", help="A command that restarts the capability gateway, to prove a restart under a running guest")
-    ap.add_argument("--daemon-agent-sock", help="Agent broker Unix socket whose daemon prints and ends with status 3 (Phase 3b, HS-58)")
-    ap.add_argument("--mock-url", help="scripts/mock_github.py's address: runs Phases 4 and 5 (with --cap-agent-sock, whose agent holds git.fetch, git.push, github.pr and proposal 0006's six capabilities)")
+    ap.add_argument("--daemon-client-sock", help="Client broker Unix socket whose daemon prints and ends with status 3 (Phase 3b, HS-58)")
+    ap.add_argument("--mock-url", help="scripts/mock_github.py's address: runs Phases 4 and 5 (with --cap-client-sock, whose client holds git.fetch, git.push, github.pr and proposal 0006's six capabilities)")
     ap.add_argument("--mock-root", help="The mock's bare repositories (<root>/<owner>/<repo>.git)")
     ap.add_argument("--mock-uid", type=int, help="The mock's uid: its repositories are read and written as it")
     ap.add_argument("--mock-tokens", help="The mock's --token-file")
-    ap.add_argument("--model-url", help="scripts/mock_model_api.py's address: runs Phase 6 (with --cap-agent-sock, whose agent holds model.messages and model.count_tokens), and needs --model-key-file and the --hostside-gateway-* arguments")
+    ap.add_argument("--model-url", help="scripts/mock_model_api.py's address: runs Phase 6 (with --cap-client-sock, whose client holds model.messages and model.count_tokens), and needs --model-key-file and the --hostside-gateway-* arguments")
     ap.add_argument("--model-key-file", help="The stand-in model API's key (the gateway's), to search for where it must not be")
-    ap.add_argument("--claude-agent-sock", help="With --model-url: also Phase 7, Anthropic's own CLI (the file /opt/bundle/claude of this agent's bundle) run in a guest against the stand-in; the agent holds model.messages and model.count_tokens")
+    ap.add_argument("--claude-client-sock", help="With --model-url: also Phase 7, Anthropic's own CLI (the file /opt/bundle/claude of this client's bundle) run in a guest against the stand-in; the client holds model.messages and model.count_tokens")
     ap.add_argument("--hostside-gateway-log", help="The capability gateway's log file")
     ap.add_argument("--hostside-gateway-metrics", help="The capability gateway's metrics URL")
     ap.add_argument("--hostside-gateway-audit", help="A command that prints the capability gateway's audit (hostside-gateway audit --config ...), given its further arguments")
@@ -3388,37 +3388,37 @@ def main():
     args = ap.parse_args()
 
     smoke_no_caps_and_stream(args.sock)
-    smoke_console_after_crash(args.sock, args.cap_agent_sock, args.broker_log, args.runner_log)
+    smoke_console_after_crash(args.sock, args.cap_client_sock, args.broker_log, args.runner_log)
     smoke_console_across_resume(args.sock)
-    smoke_network_counts(args.sock, args.cap_agent_sock, args.broker_log, args.runner_log)
-    if args.cap_agent_sock:
+    smoke_network_counts(args.sock, args.cap_client_sock, args.broker_log, args.runner_log)
+    if args.cap_client_sock:
         if not args.control_sock:
-            print("ERROR: --control-sock is required when --cap-agent-sock is set", file=sys.stderr)
+            print("ERROR: --control-sock is required when --cap-client-sock is set", file=sys.stderr)
             sys.exit(2)
-        smoke_caps_and_revoke(args.cap_agent_sock, args.control_sock, args.hostside_gateway_restart)
-    if args.bundle_agent_sock:
-        smoke_bundle_and_boot_daemon(args.bundle_agent_sock)
-    if args.daemon_agent_sock:
-        smoke_daemon_log(args.daemon_agent_sock)
+        smoke_caps_and_revoke(args.cap_client_sock, args.control_sock, args.hostside_gateway_restart)
+    if args.bundle_client_sock:
+        smoke_bundle_and_boot_daemon(args.bundle_client_sock)
+    if args.daemon_client_sock:
+        smoke_daemon_log(args.daemon_client_sock)
     if args.mock_url:
-        needed = ["cap_agent_sock", "control_sock", "mock_root", "mock_uid", "mock_tokens", "hostside_gateway_log", "hostside_gateway_metrics", "hostside_gateway_audit"]
+        needed = ["cap_client_sock", "control_sock", "mock_root", "mock_uid", "mock_tokens", "hostside_gateway_log", "hostside_gateway_metrics", "hostside_gateway_audit"]
         missing = [n for n in needed if getattr(args, n) is None]
         if missing:
             print("ERROR: --mock-url also needs --" + ", --".join(n.replace("_", "-") for n in missing), file=sys.stderr)
             sys.exit(2)
         mock = Mock(args.mock_url, args.mock_root, args.mock_uid, args.mock_tokens)
-        smoke_credential_kinds(args.cap_agent_sock, args.control_sock, mock, args.hostside_gateway_log, args.hostside_gateway_metrics, args.hostside_gateway_audit, args.broker_audit)
-        smoke_own_pulls(args.cap_agent_sock, mock, args.hostside_gateway_audit, args.broker_audit, args.hostside_gateway_metrics)
-        smoke_narrowed_push(args.cap_agent_sock, mock)
+        smoke_credential_kinds(args.cap_client_sock, args.control_sock, mock, args.hostside_gateway_log, args.hostside_gateway_metrics, args.hostside_gateway_audit, args.broker_audit)
+        smoke_own_pulls(args.cap_client_sock, mock, args.hostside_gateway_audit, args.broker_audit, args.hostside_gateway_metrics)
+        smoke_narrowed_push(args.cap_client_sock, mock)
     if args.model_url:
-        needed = ["cap_agent_sock", "control_sock", "model_key_file", "hostside_gateway_log", "hostside_gateway_metrics", "hostside_gateway_audit"]
+        needed = ["cap_client_sock", "control_sock", "model_key_file", "hostside_gateway_log", "hostside_gateway_metrics", "hostside_gateway_audit"]
         missing = [n for n in needed if getattr(args, n) is None]
         if missing:
             print("ERROR: --model-url also needs --" + ", --".join(n.replace("_", "-") for n in missing), file=sys.stderr)
             sys.exit(2)
-        smoke_model_api(args.cap_agent_sock, args.control_sock, Model(args.model_url, args.model_key_file), args.hostside_gateway_log, args.hostside_gateway_metrics, args.hostside_gateway_audit, args.broker_audit)
-        if args.claude_agent_sock:
-            smoke_real_cli(args.claude_agent_sock, Model(args.model_url, args.model_key_file))
+        smoke_model_api(args.cap_client_sock, args.control_sock, Model(args.model_url, args.model_key_file), args.hostside_gateway_log, args.hostside_gateway_metrics, args.hostside_gateway_audit, args.broker_audit)
+        if args.claude_client_sock:
+            smoke_real_cli(args.claude_client_sock, Model(args.model_url, args.model_key_file))
 
     still = len(known) - sum(known)
     print(f"\nSummary: {sum(results)}/{len(results)} checks passed" + (f"; {still} known failure(s), marked XFAIL above" if still else ""))

@@ -9,8 +9,8 @@ The design assumes that **the code in a sandbox is hostile**. Not buggy: steered
 | **Reach the host or another sandbox** | It runs in a virtual machine of its own, with a disk of its own and no network device. Its only links to the host are virtual sockets answered by three processes that parse everything and trust nothing it says. |
 | **Get hold of a credential** | By default none is placed in it (an operator may exempt named environment variables of a command, and then owns that key's risk). Upstream credentials live in one process on the host, and tokens that process mints are used there and never returned. The Firecracker proof ends by searching the guest's files and processes, and the gateway's log, metrics and audit, for any token: there is none. |
 | **Reach an address you did not allow** | Connections are asked for by hostname and matched against the sandbox's list on the host. Every address a name resolves to must be public: a name that points at your LAN or the host itself is refused even when it is on the list. |
-| **Pass as another sandbox or agent** | Identity is never something a caller says. It is which socket a connection arrived on and which user the kernel reports at the other end. Each sandbox's helpers run as a user of their own; headers that claim an identity are stripped, and refused if they arrive anyway. |
-| **Use more than its share** | CPUs, memory, disk and lifetime are fixed from outside. Every capability has limits in flight, per minute and per day, and agents share CPU budgets you set. |
+| **Pass as another sandbox or client** | Identity is never something a caller says. It is which socket a connection arrived on and which user the kernel reports at the other end. Each sandbox's helpers run as a user of their own; headers that claim an identity are stripped, and refused if they arrive anyway. |
+| **Use more than its share** | CPUs, memory, disk and lifetime are fixed from outside. Every capability has limits in flight, per minute and per day, and clients share CPU budgets you set. |
 | **Act without a record** | Every command, file transfer, profile change and capability call is written to an audit on the host that the sandbox cannot reach. |
 
 ## The boundary
@@ -36,7 +36,7 @@ Every hop checks the one before it by something the kernel reports, not by somet
 
 | who | believes | because |
 |---|---|---|
-| The broker, of your tooling | Which agent it is, and nothing else | Each agent has a Unix socket of its own, and only the configured user may connect to it. |
+| The broker, of your tooling | Which client it is, and nothing else | Each client has a Unix socket of its own, and only the configured user may connect to it. |
 | The runner, of the broker | What to start, stop and allow | The runner's socket admits the broker's user alone. |
 | The gateway, of a call from a sandbox | Nothing but the user it came from | The runner gave each sandbox's front a user of its own and registered it with the gateway before the front started. A stranger's connection is closed unread. |
 | A tool, of the gateway | The headers that say which sandbox is calling | The tool's socket admits the gateway's user alone, and a sandbox's own copies of those headers never get that far. |
@@ -50,10 +50,10 @@ A useful way to read a design is to ask what each part's compromise would cost.
 | suppose an attacker controls | then they hold |
 |---|---|
 | **The code in a sandbox**<br>the expected case | That sandbox's disk, the hostnames on its current profile, and its grants within their limits. Not the host, not another sandbox, not a credential. |
-| **Your agent's tooling**<br>the client of the broker | That agent's sandboxes. It can choose among the profiles and grants the config names for that agent. It cannot write a new scope, raise a limit, reach another agent's sandboxes, or pass its group's budget. |
+| **Your agent's tooling**<br>a client of the broker | That client's sandboxes. It can choose among the profiles and grants the config names for that client. It cannot write a new scope, raise a limit, reach another client's sandboxes, or pass its group's budget. |
 | **A tool behind a capability** | Whatever that tool holds itself, and the trust of the sandboxes that call it. Nothing of the gateway's. |
 | **The gateway** | Every upstream credential: the GitHub App's key, and with it everything the App is installed on, at the App's own permissions. So where you install the App, and with what permissions, is the outer wall. |
-| **The broker** | Every agent's sandboxes, and the say over which sandbox holds which grant. The gateway still holds each grant to the menu's ceilings. So put nothing on the menu that the host's own services could not be trusted to hand out. |
+| **The broker** | Every client's sandboxes, and the say over which sandbox holds which grant. The gateway still holds each grant to the menu's ceilings. So put nothing on the menu that the host's own services could not be trusted to hand out. |
 | **The runner** | The host. It is root. |
 
 ## What is written down, and what never is
@@ -62,7 +62,7 @@ A useful way to read a design is to ask what each part's compromise would cost.
 
 The broker and the gateway each keep an audit in a database of their own, readable by root and that service's user. Rows are kept 30 days by default.
 
-The broker's holds what agents asked: creates, each command's arguments and how it ended, files moved, profile and grant changes, and each session's usage. The gateway's holds each capability call: who, which capability, the method and path, granted or refused and why, the status and the sizes.
+The broker's holds what clients asked: creates, each command's arguments and how it ended, files moved, profile and grant changes, and each session's usage. The gateway's holds each capability call: who, which capability, the method and path, granted or refused and why, the status and the sizes.
 
 ### The logs
 
@@ -114,7 +114,7 @@ These are the places where the walls are not. The complete lists are in [docs/ca
 - **An API route's body is not read.** A route is every operation its upstream serves at that method and path. One that posts a review can approve.
 - **Whether a branch is new is the caller's claim.** The gateway cannot see the remote ref; the code host checks the claim and refuses a false one.
 - **What a token can really do is the code host's word.** The gateway asks narrowly and refuses an answer that grants more than it asked. It cannot test the token.
-- **The day's quota is the agent's, shared by its sandboxes.** One of them can spend it for the others. The per-minute and in-flight counts start again when the gateway restarts.
+- **The day's quota is the client's, shared by its sandboxes.** One of them can spend it for the others. The per-minute and in-flight counts start again when the gateway restarts.
 
 ### Operations
 

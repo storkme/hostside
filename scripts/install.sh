@@ -506,14 +506,14 @@ install_clients_tmpfiles() {
 # Created once by scripts/install.sh and never overwritten. Apply changes with:
 #   systemd-tmpfiles --create /etc/tmpfiles.d/hostside-clients.conf
 #
-# One directory per unix-socket agent: owner hostside, group = that
-# agent's configured group, setgid so the socket inside takes the group. The
+# One directory per unix-socket client: owner hostside, group = that
+# client's configured group, setgid so the socket inside takes the group. The
 # socket itself is 0660, and the broker also checks the peer's uid. A client
 # whose jails must not see the broker's other sockets masks
 # /run/hostside and binds back its own directory only (a drop-in on
 # the client's unit, kept with the client's deployment).
 #
-# Uncomment and adapt one line per client agent:
+# Uncomment and adapt one line per client:
 #d /run/hostside/assistant  2750 hostside assistant-watch -
 EOF
     rm -f "$tmp"
@@ -547,11 +547,11 @@ install_cap_callers_tmpfiles() {
 # Created once by scripts/install.sh and never overwritten. Apply changes with:
 #   systemd-tmpfiles --create /etc/tmpfiles.d/hostside-gateway-callers.conf
 #
-# One directory per agent on the host that calls the gateway itself ([host_callers.<name>]
-# in its config): setgid, the agent's group, so the socket inside takes the group.
+# One directory per caller on the host that calls the gateway itself ([host_callers.<name>]
+# in its config): setgid, the caller's group, so the socket inside takes the group.
 # The gateway also checks the peer's uid.
 #
-# Uncomment and adapt for each host agent that calls hostside-gateway directly:
+# Uncomment and adapt for each host caller that calls hostside-gateway directly:
 #d /run/hostside-gateway/agents          0755 root   root    -
 #d /run/hostside-gateway/agents/agent-b  2750 hostside-gateway agent-b -
 EOF
@@ -800,9 +800,9 @@ config_step() {
        ${ROOT}/etc/hostside/runner.toml   (root:root, 0644)
        ${ROOT}/etc/hostside-gateway/config.toml           (optional; root:hostside-gateway, 0640, keys in ${ROOT}/etc/hostside-gateway/keys/ as hostside-gateway 0400)
      If enabling capabilities in runner.toml, set cap_service_uid to \`id -u hostside-gateway\`.
-     Add your client agent socket directories to ${ROOT}/etc/tmpfiles.d/hostside-clients.conf and run:
+     Add your client socket directories to ${ROOT}/etc/tmpfiles.d/hostside-clients.conf and run:
        sudo systemd-tmpfiles --create /etc/tmpfiles.d/hostside-clients.conf
-     If host agents call hostside-gateway directly, add their socket directories to ${ROOT}/etc/tmpfiles.d/hostside-gateway-callers.conf and run:
+     If host callers call hostside-gateway directly, add their socket directories to ${ROOT}/etc/tmpfiles.d/hostside-gateway-callers.conf and run:
        sudo systemd-tmpfiles --create /etc/tmpfiles.d/hostside-gateway-callers.conf
 
 EOF

@@ -4,7 +4,7 @@ A capability is one named thing the host will do for a sandbox: *fetch this repo
 
 ## The idea: a menu, a grant, a call
 
-You write a **menu**: every operation any sandbox could ever ask for, each with a ceiling on how often and how much. You give an agent **grants**: which entries of the menu its sandboxes hold, narrowed to particular repositories or tighter limits. A sandbox then makes **calls**, and for each one the gateway answers three questions and no others.
+You write a **menu**: every operation any sandbox could ever ask for, each with a ceiling on how often and how much. You give a client **grants**: which entries of the menu its sandboxes hold, narrowed to particular repositories or tighter limits. A sandbox then makes **calls**, and for each one the gateway answers three questions and no others.
 
 <figure class="figure">
   <svg viewBox="0 0 1000 270" role="img" aria-labelledby="cap-title cap-desc">
@@ -60,7 +60,7 @@ A sandbox with grants has a Unix socket at `$HOSTSIDE_CAP_SOCK`. It speaks plain
 
 ```sh
 curl --unix-socket "$HOSTSIDE_CAP_SOCK" http://cap/_grants
-{"caller": "vm", "agent": "mybot",
+{"caller": "vm", "client": "mybot",
  "sandbox": "sw-mybot-1", "session": "s-91",
  "capabilities": {
    "notes.read": {
@@ -93,12 +93,12 @@ git push origin HEAD:bot/fix-123
 
 ### When the answer is no
 
-A refusal by the gateway carries a header, `Capability-Refusal: <word>`, and the body `{"error": "<word>", "message": "…"}`. The words are a closed list, so an agent can act on them. A tool's own answer never carries that header.
+A refusal by the gateway carries a header, `Capability-Refusal: <word>`, and the body `{"error": "<word>", "message": "…"}`. The words are a closed list, so a client can act on them. A tool's own answer never carries that header.
 
 | word | status | meaning |
 |---|---|---|
 | `not_granted` | 403 | The capability is not on the menu, or this sandbox does not hold it. |
-| `scope` | 403 | A path, a repository or a branch outside what the grant reaches, or a pull request that was not made (or is not being opened) from the agent's own branches. |
+| `scope` | 403 | A path, a repository or a branch outside what the grant reaches, or a pull request that was not made (or is not being opened) from the client's own branches. |
 | `content` | 422 | The request body says something the capability does not take: a key it does not list, a value that is a list or an object, a value the capability does not allow, or an `@` where the menu asks for none. Change the body and try again. |
 | `bad_request` | 400, 404, 405, 408, 415 | A method, a query or a path the entry does not take, or a path that is not in plain form (no `%`, no `..`, no `//`). |
 | `too_large` | 413, 502 | A request body or an answer over its limit. |
@@ -211,7 +211,7 @@ auth = { kind = "bearer_file", file = "/etc/hostside-gateway/keys/example.token"
 
 ## Granting
 
-The menu says what exists. A grant gives one entry to one agent's sandboxes, and can only make it smaller.
+The menu says what exists. A grant gives one entry to one client's sandboxes, and can only make it smaller.
 
 ### In the broker's config
 
@@ -220,27 +220,27 @@ A grant has a `scope` and `limits`. For the GitHub kinds the scope must name the
 Limits may sit under the menu's ceiling. The gateway refuses a grant whose limit is above it: never clamped, never ignored. A misspelt key refuses the grant the same way, so a constraint is never silently off.
 
 ```toml
-[agents.mybot]
+[clients.mybot]
 grant_sets.reader = ["git.fetch"]
 grant_sets.author = ["git.fetch", "git.push", "github.pr"]
 default_grant_set = "reader"
 
-[agents.mybot.grants."git.fetch"]
+[clients.mybot.grants."git.fetch"]
 scope = { repos = ["acme/*"] }
 
-[agents.mybot.grants."git.push"]
+[clients.mybot.grants."git.push"]
 scope = { repos = ["acme/web"], branch_prefix = "bot/mybot/" }
 limits = { per_day = 20 }
 
-[agents.mybot.grants."github.pr"]
+[clients.mybot.grants."github.pr"]
 scope = { repos = ["acme/web"] }
 ```
 
 ### Per sandbox, by name
 
-Your tooling picks which of the agent's grants a sandbox holds when it creates it, and can change them while it runs. It chooses by name among what the config holds. It can never write a scope or a limit of its own.
+Your tooling picks which of the client's grants a sandbox holds when it creates it, and can change them while it runs. It chooses by name among what the config holds. It can never write a scope or a limit of its own.
 
-Depending on the agent's setting, a running sandbox's grants may only shrink, or may switch between the agent's named sets.
+Depending on the client's setting, a running sandbox's grants may only shrink, or may switch between the client's named sets.
 
 ```sh
 b -X POST http://broker/v1/sandboxes \
@@ -252,7 +252,7 @@ b -X PUT http://broker/v1/sandboxes/sw-mybot-1/grants \
 
 ### Taking them away
 
-Dropping a grant ends the calls that were using it. They are cut mid-stream, not left to finish. An operator can also revoke a sandbox from outside the agent: its network goes to none and its grants to nothing, and that sandbox can never be widened again.
+Dropping a grant ends the calls that were using it. They are cut mid-stream, not left to finish. An operator can also revoke a sandbox from outside the client: its network goes to none and its grants to nothing, and that sandbox can never be widened again.
 
 ```sh
 hostsided control ls
@@ -271,8 +271,8 @@ A tool is an HTTP/1.1 server on a Unix socket, in any language, in any repositor
 | header the gateway sets | value |
 |---|---|
 | `Capability-Name` | the capability called |
-| `Capability-Agent` | the agent |
-| `Capability-Caller` | `vm`, or `host` for an agent on the host |
+| `Capability-Client` | the client |
+| `Capability-Caller` | `vm`, or `host` for a client on the host |
 | `Capability-Sandbox` | the sandbox's name |
 | `Capability-Session` | its current session |
 | `Capability-Scope` | the grant's scope, as JSON; yours to interpret |
@@ -285,10 +285,10 @@ A sandbox cannot forge these. Its own `Capability-*` headers are stripped before
 |---|---|---|
 | `concurrent` | sandbox and capability | Calls in flight. Taken before a request body is read. |
 | `per_minute` | sandbox and capability | A sliding 60 seconds. |
-| `per_day` | agent and capability | The UTC day, kept in a database, so it survives a restart. Shared by the agent's sandboxes. A call refused before it is sent on spends none of it; one refused by the pull-request ownership rule has. |
+| `per_day` | client and capability | The UTC day, kept in a database, so it survives a restart. Shared by the client's sandboxes. A call refused before it is sent on spends none of it; one refused by the pull-request ownership rule has. |
 | `body_max_bytes`, `response_max_bytes` | call | A request over its size is refused. An answer over its size is broken off, so the caller sees a failed response and never a short one that looks whole. |
 
-Every call also ends 300 seconds after it began. Each one is written to a private audit on the host: who called, which capability, the method and path, whether it was granted or which word refused it, the status and the sizes. Never a query, a header or a byte of a body. `hostside-gateway audit` prints it; Prometheus metrics count requests and refusals by agent and capability.
+Every call also ends 300 seconds after it began. Each one is written to a private audit on the host: who called, which capability, the method and path, whether it was granted or which word refused it, the status and the sizes. Never a query, a header or a byte of a body. `hostside-gateway audit` prints it; Prometheus metrics count requests and refusals by client and capability.
 
 ## What to keep off the menu
 

@@ -3,7 +3,7 @@
 
 The service is `python3 -m http.server` on the guest's own loopback (127.0.0.1:8080), started detached by a command,
 serving a file under /work. The host reaches it through the broker: POST /v1/sandboxes/<name>/stream?port=8080 with
-`Connection: upgrade` and `Upgrade: hostside-stream` (sent here as `sb-stream`, its old name, until the next release) on the agent's socket answers 101, and from there the connection is raw
+`Connection: upgrade` and `Upgrade: hostside-stream` (sent here as `sb-stream`, its old name, until the next release) on the client's socket answers 101, and from there the connection is raw
 bytes both ways, one connection to the service. The recipe writes a plain HTTP/1.0 GET to it and reads the answer with
 a bound on the bytes (a stream is not byte-capped), then puts scripts/hostside_forward.py in front of the same service for an
 ordinary client. A second service, on another port, reads until EOF and answers with the count of bytes it read: the
@@ -51,7 +51,7 @@ while True:
 
 
 def open_stream(sb, query):
-    """POST /v1/sandboxes/<name>/stream?<query> on the agent's socket, as raw bytes (an upgrade is not for http.client):
+    """POST /v1/sandboxes/<name>/stream?<query> on the client's socket, as raw bytes (an upgrade is not for http.client):
     (the socket, the status, what came after the head)."""
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(30)

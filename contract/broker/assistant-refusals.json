@@ -1,12 +1,12 @@
 [
   {
     "request": {
-      "agent": "assistant",
       "body_json": {
         "networkPolicy": {
           "mode": "allow-all"
         }
       },
+      "client": "assistant",
       "listener": "unix",
       "method": "POST",
       "path": "/v1/sandboxes",
@@ -25,12 +25,12 @@
   },
   {
     "request": {
-      "agent": "assistant",
       "body_json": {
         "tags": {
           "owner": "chatbot-a"
         }
       },
+      "client": "assistant",
       "listener": "unix",
       "method": "POST",
       "path": "/v1/sandboxes",
@@ -49,10 +49,10 @@
   },
   {
     "request": {
-      "agent": "assistant",
       "body_json": {
         "task": "Web Stuff"
       },
+      "client": "assistant",
       "listener": "unix",
       "method": "POST",
       "path": "/v1/sandboxes",
@@ -71,10 +71,10 @@
   },
   {
     "request": {
-      "agent": "assistant",
       "body_json": {
         "profile": "allow-all"
       },
+      "client": "assistant",
       "listener": "unix",
       "method": "POST",
       "path": "/v1/sandboxes",
@@ -84,7 +84,7 @@
       "body_json": {
         "error": {
           "code": "broker_unknown_profile",
-          "message": "no profile \"allow-all\" for this agent"
+          "message": "no profile \"allow-all\" for this client"
         }
       },
       "content_type": "application/json",
@@ -93,13 +93,13 @@
   },
   {
     "request": {
-      "agent": "assistant",
       "body_json": {
         "env": {
           "A": "b"
         },
         "persistent": true
       },
+      "client": "assistant",
       "listener": "unix",
       "method": "POST",
       "path": "/v1/sandboxes",
@@ -118,7 +118,6 @@
   },
   {
     "request": {
-      "agent": "assistant",
       "body_json": {
         "source": {
           "tarball": {
@@ -126,6 +125,7 @@
           }
         }
       },
+      "client": "assistant",
       "listener": "unix",
       "method": "POST",
       "path": "/v1/sandboxes",
@@ -144,7 +144,6 @@
   },
   {
     "request": {
-      "agent": "assistant",
       "body_json": {
         "source": {
           "git": {
@@ -152,6 +151,7 @@
           }
         }
       },
+      "client": "assistant",
       "listener": "unix",
       "method": "POST",
       "path": "/v1/sandboxes",
@@ -170,10 +170,10 @@
   },
   {
     "request": {
-      "agent": "assistant",
       "body_json": {
         "vcpus": "two"
       },
+      "client": "assistant",
       "listener": "unix",
       "method": "POST",
       "path": "/v1/sandboxes",
@@ -192,10 +192,10 @@
   },
   {
     "request": {
-      "agent": "assistant",
       "body_json": {
         "vercel_api": "https://api.vercel.com"
       },
+      "client": "assistant",
       "listener": "unix",
       "method": "POST",
       "path": "/v1/sandboxes",
@@ -214,10 +214,10 @@
   },
   {
     "request": {
-      "agent": "assistant",
       "body_json": {
         "task": "web"
       },
+      "client": "assistant",
       "listener": "unix",
       "method": "POST",
       "path": "/v1/sandboxes",
@@ -250,10 +250,10 @@
   },
   {
     "request": {
-      "agent": "assistant",
       "body_json": {
         "profile": "deps-npm"
       },
+      "client": "assistant",
       "listener": "unix",
       "method": "PUT",
       "path": "/v1/sandboxes/sw-assistant-1/profile",
@@ -263,7 +263,7 @@
       "body_json": {
         "error": {
           "code": "broker_widen",
-          "message": "this agent may not move from profile deny-all to deps-npm"
+          "message": "this client may not move from profile deny-all to deps-npm"
         }
       },
       "content_type": "application/json",
@@ -272,10 +272,10 @@
   },
   {
     "request": {
-      "agent": "assistant",
       "body_json": {
         "mode": "deny-all"
       },
+      "client": "assistant",
       "listener": "unix",
       "method": "PUT",
       "path": "/v1/sandboxes/sw-assistant-1/profile",
@@ -294,13 +294,13 @@
   },
   {
     "request": {
-      "agent": "assistant",
       "body_json": {
         "args": [
           "<a made-up value with a secret's shape: sent, not recorded>"
         ],
         "command": "echo"
       },
+      "client": "assistant",
       "listener": "unix",
       "method": "POST",
       "path": "/v1/sandboxes/sw-assistant-1/commands",
@@ -319,8 +319,8 @@
   },
   {
     "request": {
-      "agent": "assistant",
       "body_b64": "H4sIAAAAAAAE/+2QQQqDQAxF5yieoGQyycQuSymllFJ6gtLSqoio6AgeX8GlKxezEPLJ6hN+8l/dhH9/CGMw8QSzPNHqwGwvw2Aso5AVFgQDAN4hrvajGEMfPl2SRMneQWhetO+T/eLZ/ejCmb9Kkd6OJdxthQ9X05Nb/5Iu3UEVfVEJKAEloAQ2EJgAJ7s4AQAIAAA=",
+      "client": "assistant",
       "listener": "unix",
       "method": "PUT",
       "path": "/v1/sandboxes/sw-assistant-1/files",
@@ -339,7 +339,7 @@
   },
   {
     "request": {
-      "agent": "assistant",
+      "client": "assistant",
       "listener": "unix",
       "method": "GET",
       "path": "/v1/sandboxes/sw-assistant-1/commands/c-99",
@@ -349,7 +349,7 @@
       "body_json": {
         "error": {
           "code": "broker_not_found",
-          "message": "no such command for this agent"
+          "message": "no such command for this client"
         }
       },
       "content_type": "application/json",
@@ -358,7 +358,7 @@
   },
   {
     "request": {
-      "agent": "assistant",
+      "client": "assistant",
       "listener": "unix",
       "method": "GET",
       "path": "/v1/sandboxes/sw-assistant-1/files",
@@ -377,7 +377,7 @@
   },
   {
     "request": {
-      "agent": "assistant",
+      "client": "assistant",
       "listener": "unix",
       "method": "GET",
       "path": "/v1/sandboxes/sw-assistant-99",
@@ -387,7 +387,7 @@
       "body_json": {
         "error": {
           "code": "broker_not_found",
-          "message": "no such sandbox for this agent"
+          "message": "no such sandbox for this client"
         }
       },
       "content_type": "application/json",
@@ -396,7 +396,7 @@
   },
   {
     "request": {
-      "agent": "assistant",
+      "client": "assistant",
       "listener": "unix",
       "method": "GET",
       "path": "/v1/sandboxes/not..valid",
@@ -415,7 +415,7 @@
   },
   {
     "request": {
-      "agent": "assistant",
+      "client": "assistant",
       "listener": "unix",
       "method": "GET",
       "path": "/v1/vms",
@@ -434,11 +434,11 @@
   },
   {
     "request": {
-      "agent": "assistant",
       "body_json": {
         "persistent": true,
         "task": "keep"
       },
+      "client": "assistant",
       "listener": "unix",
       "method": "POST",
       "path": "/v1/sandboxes",
@@ -471,7 +471,7 @@
   },
   {
     "request": {
-      "agent": "assistant",
+      "client": "assistant",
       "listener": "unix",
       "method": "POST",
       "path": "/v1/sandboxes/sw-assistant-2/stop",
@@ -511,7 +511,7 @@
   },
   {
     "request": {
-      "agent": "assistant",
+      "client": "assistant",
       "listener": "unix",
       "method": "GET",
       "path": "/v1/sandboxes/sw-assistant-2/commands",
@@ -527,10 +527,10 @@
   },
   {
     "request": {
-      "agent": "assistant",
       "body_json": {
         "command": "ls"
       },
+      "client": "assistant",
       "listener": "unix",
       "method": "POST",
       "path": "/v1/sandboxes/sw-assistant-2/commands",
@@ -549,7 +549,7 @@
   },
   {
     "request": {
-      "agent": "assistant",
+      "client": "assistant",
       "listener": "unix",
       "method": "GET",
       "path": "/v1/sandboxes/sw-assistant-2/commands/c-99/logs",
@@ -568,7 +568,7 @@
   },
   {
     "request": {
-      "agent": "assistant",
+      "client": "assistant",
       "listener": "unix",
       "method": "GET",
       "path": "/v1/sandboxes/sw-assistant-2/files",
@@ -589,7 +589,7 @@
   },
   {
     "request": {
-      "agent": "assistant",
+      "client": "assistant",
       "listener": "unix",
       "method": "POST",
       "path": "/v1/sandboxes/sw-assistant-2/stop",
@@ -629,7 +629,7 @@
   },
   {
     "request": {
-      "agent": "assistant",
+      "client": "assistant",
       "listener": "unix",
       "method": "POST",
       "path": "/v1/sandboxes/sw-assistant-2/resume",
@@ -662,7 +662,7 @@
   },
   {
     "request": {
-      "agent": "assistant",
+      "client": "assistant",
       "listener": "unix",
       "method": "DELETE",
       "path": "/v1/sandboxes/sw-assistant-2",
@@ -674,10 +674,10 @@
   },
   {
     "request": {
-      "agent": "assistant",
       "body_json": {
         "task": "damaged"
       },
+      "client": "assistant",
       "listener": "unix",
       "method": "POST",
       "path": "/v1/sandboxes",
@@ -710,7 +710,6 @@
   },
   {
     "request": {
-      "agent": "assistant",
       "body_json": {
         "args": [
           "test"
@@ -718,6 +717,7 @@
         "command": "npm",
         "detach": true
       },
+      "client": "assistant",
       "listener": "unix",
       "method": "POST",
       "path": "/v1/sandboxes/sw-assistant-3/commands",
@@ -736,8 +736,8 @@
   },
   {
     "request": {
-      "agent": "assistant",
       "body_b64": "H4sIAAAAAAAE/+2QMQqAMAxFO3uKnkDS2jTnCSKCgorVSby7Hdy6NkMhn0yf8Pi8g8eV56lf0r4ZoUBODKGg5/q/wTj0FBwheTAAEMlh8S9S3Oni01oRdgPQ5+0aWKkT1YAaUANqoLaBD1YRMsEACAAA",
+      "client": "assistant",
       "listener": "unix",
       "method": "PUT",
       "path": "/v1/sandboxes/sw-assistant-3/files",
@@ -756,10 +756,10 @@
   },
   {
     "request": {
-      "agent": "assistant",
       "body_json": {
         "command": "ls"
       },
+      "client": "assistant",
       "listener": "unix",
       "method": "POST",
       "path": "/v1/sandboxes/sw-assistant-3/commands",

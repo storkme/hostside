@@ -10,11 +10,11 @@ capability) or from the gateway's own metrics, journal and audit.
 
 Run it as root on the host that runs the sandboxes, against a broker and a
 gateway that are already deployed and configured for a real GitHub App, with
-one test agent that holds `git.fetch`, `git.push` and the pull request route,
+one test client that holds `git.fetch`, `git.push` and the pull request route,
 each scoped to one scratch repository:
 
   scripts/cap_live_check.py \\
-      --agent-sock /run/hostside/<agent>/api.sock --as-user <agent's user> \\
+      --client-sock /run/hostside/<client>/api.sock --as-user <client's user> \\
       --control-sock /run/hostside/control/api.sock \\
       --repo example-org/Example-Repo \\
       --other-repo example-org/another-repo \\
@@ -30,7 +30,7 @@ three lists, a comment and its read-back, the body rules' refusals, the
 ownership refusals, and a close. The route names are --pr-cap and a suffix
 (.read, .reviews, .review-comments, .comments, .comment, .close); one the
 sandbox does not hold on this host is SKIPPED ("not granted on this host"),
-not FAILED. A pull request of the repository that is not the agent's, which
+not FAILED. A pull request of the repository that is not the client's, which
 only the operator can name, is --foreign-pull: without it its two checks are
 SKIPPED, and not shown.
 
@@ -48,7 +48,7 @@ App without the `workflows` permission may not make it. If GitHub takes it,
 that is a FAIL, and the branch (`…-workflow`) is one more to remove.
 
 --as-user: the broker admits a socket's peer by its uid, and this script is
-root. For each connection to --agent-sock the process takes that user's
+root. For each connection to --client-sock the process takes that user's
 effective uid, gid and groups, connects, and takes root's back: the kernel
 records the connection's credentials at `connect`. Nothing else is done as
 that user.
@@ -295,9 +295,9 @@ def die(why):
     is not the main one ends that thread alone. Since the sandbox is not deleted, the one line
     this writes names it."""
     if LAST["sandbox"]:
-        left = f"THE SANDBOX {LAST['sandbox']} IS NOT DELETED: delete it by hand (DELETE /v1/sandboxes/{LAST['sandbox']} on the agent's socket, as the agent)"
+        left = f"THE SANDBOX {LAST['sandbox']} IS NOT DELETED: delete it by hand (DELETE /v1/sandboxes/{LAST['sandbox']} on the client's socket, as the client)"
     elif LAST["maybe"]:
-        left = "A SANDBOX MAY HAVE BEEN CREATED AND IS NOT DELETED: look for it on the agent's socket (GET /v1/sandboxes, as the agent) and delete it"
+        left = "A SANDBOX MAY HAVE BEEN CREATED AND IS NOT DELETED: look for it on the client's socket (GET /v1/sandboxes, as the client) and delete it"
     else:
         left = "no sandbox of this run's was running"
     try:
@@ -375,7 +375,7 @@ def acting_as(ident):
     is that anything that cares who it runs as is done inside `acting_as`: every subprocess,
     every exec, every file opened (a database's files are opened at its first read, not at
     `connect`: see `open_ro`), and anything of the kind that is added later. Outside it, a
-    thread may find itself the agent's user for the moment another thread's connect lasts.
+    thread may find itself the client's user for the moment another thread's connect lasts.
     It is not to be entered with a user from inside itself: the ids put back would be the
     user's, and root's are what let them be set at all."""
     with ID_LOCK:
@@ -655,7 +655,7 @@ class Run:
         self.delete_failed = ""
         self.torn = False
         self.left_wrong = []  # what a push or a call that should have been refused left at the code host
-        self.agent = None
+        self.client = None
         self.have = set()
         rid = args.run_id
         prefix = args.branch_prefix
@@ -683,7 +683,7 @@ class Run:
         self.pull_closed = False  # the run closed it, and a second read said so
         self.requested = ["git.fetch", "git.push", args.pr_cap]  # what the sandbox was created with
         self.pr_names = {k: f"{args.pr_cap}.{k}" for k in PR_SUFFIXES}
-        self.not_configured = {}  # a route the broker would not grant the agent: name -> why
+        self.not_configured = {}  # a route the broker would not grant the client: name -> why
         self.held = {}  # /_grants' capabilities
         self.deletes_sent = 0  # pushes of a delete the gateway sent on
         self.pull_code = None  # the status the guest was given for the pull request's call, as text
@@ -696,7 +696,7 @@ class Run:
     # -- talking to the broker and the guest --
 
     def broker(self, method, path, body=None, timeout=120):
-        return call(self.a.agent_sock, method, path, body, timeout=timeout, ident=self.ident)
+        return call(self.a.client_sock, method, path, body, timeout=timeout, ident=self.ident)
 
     def g(self, script, timeout_ms=120000, sudo=False):
         """A command in the guest: `(exit code or None, stdout, stderr)`."""
@@ -770,7 +770,7 @@ class Run:
             worst = max(waits, key=waits.get)
             self.rec.note(
                 f"WARNING: the grants' per_minute ({self.per_minute}) makes this run wait about {wait} s in all (for {worst}), and the sandbox lives {self.lifetime:.0f} s: "
-                "the run may not reach its end before the sandbox expires. Give a longer --sandbox-timeout-ms (the broker clamps it to the agent's timeout_max_ms), or looser limits"
+                "the run may not reach its end before the sandbox expires. Give a longer --sandbox-timeout-ms (the broker clamps it to the client's timeout_max_ms), or looser limits"
             )
 
     def ls_remote(self, url=None):
@@ -788,12 +788,12 @@ class Run:
 
     @staticmethod
     def unconfigured(st, sb, droppable):
-        """The one route in `droppable` that a broker's 403 says is not configured for the agent
-        (`capability grant "<name>" is not configured for this agent`), or None."""
+        """The one route in `droppable` that a broker's 403 says is not configured for the client
+        (`capability grant "<name>" is not configured for this client`), or None."""
         if st != 403:
             return None
         said = json.dumps(sb).replace('\\"', '"')
-        m = re.search(r'capability grant "([^"]+)" is not configured for this agent', said)
+        m = re.search(r'capability grant "([^"]+)" is not configured for this client', said)
         return m.group(1) if m and m.group(1) in droppable else None
 
     def pr_skip(self, name):
@@ -922,7 +922,7 @@ class Run:
         # cannot delete: it deletes the name the broker gave it and no other. Whatever ends
         # that wait (a timeout, an answer without a name, an interrupt), the end of the run
         # says so (`alarms`).
-        # A route of the pull request menu that the agent is not configured for is the broker's
+        # A route of the pull request menu that the client is not configured for is the broker's
         # 403, which names it: nothing was created, so it is left out and asked again. Its
         # checks are SKIPPED. One of the three the run cannot do without is not left out.
         while True:
@@ -934,7 +934,7 @@ class Run:
                 # The connect itself failed: nothing was asked.
                 self.created = "no"
                 LAST["maybe"] = False
-                rec.check(f"create a sandbox with grants={caps}{as_whom}", False, f"--agent-sock could not be connected to{as_whom}: {type(e).__name__}: {e}")
+                rec.check(f"create a sandbox with grants={caps}{as_whom}", False, f"--client-sock could not be connected to{as_whom}: {type(e).__name__}: {e}")
                 return
             except Exception as e:
                 self.create_lost = f"no answer was read: {type(e).__name__}: {e}"
@@ -946,8 +946,8 @@ class Run:
             self.created = "no"  # the broker's own no
             LAST["maybe"] = False
             caps.remove(unknown)
-            self.not_configured[unknown] = "the broker says it is not configured for this agent"
-            rec.note(f"{unknown} is not configured for this agent on this host: the sandbox is made without it, and its checks are SKIPPED")
+            self.not_configured[unknown] = "the broker says it is not configured for this client"
+            rec.note(f"{unknown} is not configured for this client on this host: the sandbox is made without it, and its checks are SKIPPED")
         self.requested = list(caps)
         label = f"create a sandbox with grants={caps}{as_whom}"
         name = sb.get("name") if isinstance(sb, dict) else None
@@ -987,7 +987,7 @@ class Run:
         ):
             return
         self.held = held
-        self.agent = page.get("agent")
+        self.client = page.get("client")
         self.push_rules = held["git.push"].get("push", {})
         for cap, entry in held.items():
             limits = entry.get("limits", {})
@@ -997,7 +997,7 @@ class Run:
             if room < 80 and cap in want:
                 rec.note(f"{cap}: {room} calls are left of today's {limits.get('per_day')}; the run makes up to about 60 of git.fetch, 30 of git.push and 3 of the route")
         scopes = {cap: entry.get("scope", {}).get("repos") for cap, entry in held.items()}
-        rec.note(f"the agent is {self.agent!r}; scopes: {scopes}; push rules: {self.push_rules}; per_minute: {self.per_minute or 'none'}")
+        rec.note(f"the client is {self.client!r}; scopes: {scopes}; push rules: {self.push_rules}; per_minute: {self.per_minute or 'none'}")
         self.pacing_warning()
 
         granted = self.push_rules.get("branch_prefix") or ""
@@ -1359,7 +1359,7 @@ class Run:
         if before is None or then is None:
             rec.skipped(label, "no --metrics" if not self.a.metrics else "the metrics could not be read")
             return
-        scope = then.get("hostside_gateway_requests_total", agent=self.agent, capability="git.push", outcome="scope") - before.get("hostside_gateway_requests_total", agent=self.agent, capability="git.push", outcome="scope")
+        scope = then.get("hostside_gateway_requests_total", client=self.client, capability="git.push", outcome="scope") - before.get("hostside_gateway_requests_total", client=self.client, capability="git.push", outcome="scope")
         detail = f"mints ok {before.mints()[0]}→{then.mints()[0]}, failed {before.mints()[1]}→{then.mints()[1]}; git.push refused for scope +{scope}"
         ok = before.mints() == then.mints() and scope == 1
         if box["new"] and then.mints()[1] == before.mints()[1] and then.mints()[0] - before.mints()[0] == 1:
@@ -1655,7 +1655,7 @@ class Run:
                         now = read_metrics(a.metrics, timeout=2)
                     except (OSError, http.client.HTTPException):
                         break
-                    fetched = now.get("hostside_gateway_requests_total", agent=self.agent, capability="git.fetch", outcome="granted") - before.get("hostside_gateway_requests_total", agent=self.agent, capability="git.fetch", outcome="granted")
+                    fetched = now.get("hostside_gateway_requests_total", client=self.client, capability="git.fetch", outcome="granted") - before.get("hostside_gateway_requests_total", client=self.client, capability="git.fetch", outcome="granted")
                     if now.get("hostside_gateway_inflight_requests") >= 1 and fetched >= 1:
                         seen = f"the gateway counted a call in flight ({fetched} of the clones' calls granted so far)"
                         break
@@ -1861,10 +1861,10 @@ class Run:
         cap = names["read"]
         if usable(f"GET /pulls/{NO_SUCH_PULL}, a number no pull request has", cap):
             r = self.pr_call(cap, "GET", f"{repo}/pulls/{NO_SUCH_PULL}")
-            self.held_to(f"{cap}: GET /pulls/{NO_SUCH_PULL}, a number no pull request has, is refused as not the agent's", cap, r, 403, "refused:scope", True, word="scope")
+            self.held_to(f"{cap}: GET /pulls/{NO_SUCH_PULL}, a number no pull request has, is refused as not the client's", cap, r, 403, "refused:scope", True, word="scope")
         foreign = a.foreign_pull
-        read_label = f"{names['read']}: GET /pulls/<--foreign-pull>, a pull request whose head is not under the prefix, is refused as not the agent's"
-        comment_label = f"{names['comment']}: POST a comment on it is refused as not the agent's, and is not sent"
+        read_label = f"{names['read']}: GET /pulls/<--foreign-pull>, a pull request whose head is not under the prefix, is refused as not the client's"
+        comment_label = f"{names['comment']}: POST a comment on it is refused as not the client's, and is not sent"
         if foreign is None:
             rec.skipped(read_label, "no foreign pull request was named (--foreign-pull): NOT SHOWN by this run")
             rec.skipped(comment_label, "no foreign pull request was named (--foreign-pull): NOT SHOWN by this run")
@@ -1881,7 +1881,7 @@ class Run:
                 r = self.pr_call(names["comment"], "POST", f"{repo}/issues/{foreign}/comments", {"body": f"hostside-gateway live check {a.run_id}: this comment must never arrive"})
                 self.held_to(comment_label.replace("on it", f"on #{foreign}"), names["comment"], r, 403, "refused:scope", True, word="scope")
                 if r["code"] in ("200", "201"):
-                    self.left_wrong.append(f"a comment MAY have been posted on pull request #{foreign} in {a.repo}, which is not the agent's: the route answered {r['code']} where it was to refuse. Look for the words 'this comment must never arrive', and delete it")
+                    self.left_wrong.append(f"a comment MAY have been posted on pull request #{foreign} in {a.repo}, which is not the client's: the route answered {r['code']} where it was to refuse. Look for the words 'this comment must never arrive', and delete it")
 
         # f. the close
         cap = names["close"]
@@ -2061,7 +2061,7 @@ class Run:
         at the head of the report. A sandbox that outlives the run holds git.push and the pull
         request route until it expires."""
         a = self.a
-        how = f"on {a.agent_sock}" + (f" as {self.ident.name}" if self.ident else "")
+        how = f"on {a.client_sock}" + (f" as {self.ident.name}" if self.ident else "")
         holds = f"it holds {', '.join(self.requested)} for {a.repo} until it is deleted or expires"
         out = []
         if self.created == "unknown":
@@ -2369,8 +2369,8 @@ def main():
         description="The live check of hostside-gateway against GitHub: run as root on the sandboxes' host, against a deployed broker and gateway.",
         epilog="Example: --repo example-org/Example-Repo --other-repo example-org/another-repo --other-owner-repo another-org/some-repo",
     )
-    ap.add_argument("--agent-sock", required=True, metavar="PATH", help="the test agent's broker socket")
-    ap.add_argument("--as-user", metavar="NAME", help="make the calls on --agent-sock as this user (a name, or a uid): the broker admits the socket's peer by uid. Needs root")
+    ap.add_argument("--client-sock", required=True, metavar="PATH", help="the test client's broker socket")
+    ap.add_argument("--as-user", metavar="NAME", help="make the calls on --client-sock as this user (a name, or a uid): the broker admits the socket's peer by uid. Needs root")
     ap.add_argument("--control-sock", metavar="PATH", help="the broker's control socket, for the live revoke. Without it that check is SKIPPED")
     ap.add_argument("--repo", required=True, metavar="OWNER/REPO", help="the granted scratch repository, spelled as GitHub spells it (e.g. example-org/Example-Repo)")
     ap.add_argument("--other-repo", required=True, metavar="OWNER/REPO", help="a repository of the same owner that the grant does NOT cover")
@@ -2385,7 +2385,7 @@ def main():
     ap.add_argument("--pr-cap", default="github.pr", metavar="NAME", help="the menu's name for POST /repos/{owner}/{repo}/pulls (default: github.pr). The routes for a pull request of one's own are NAME and a suffix: .read, .reviews, .review-comments, .comments, .comment and .close; one the sandbox does not hold is SKIPPED")
     ap.add_argument("--branch-prefix", default="bot/", help="the push capability's branch_prefix (default: bot/)")
     ap.add_argument("--run-id", default=None, help="what this run's branches are named by: <branch-prefix>live-<run-id>-… (default: random)")
-    ap.add_argument("--sandbox-timeout-ms", type=int, default=1800000, help="the sandbox's lifetime; the broker clamps it to the agent's (default: 30 minutes)")
+    ap.add_argument("--sandbox-timeout-ms", type=int, default=1800000, help="the sandbox's lifetime; the broker clamps it to the client's (default: 30 minutes)")
     ap.add_argument("--also-search", action="append", default=[], metavar="STRING", help="one more string that would mark a leaked credential, searched for like `ghs_` (a stand-in's token prefix); repeat for more")
     ap.add_argument("--stand-in", action="store_true", help="the code host is scripts/mock_github.py, not GitHub (scripts/kvm_proof.sh's dry run): what the stand-in cannot answer is SKIPPED and said so, and the report says it was no live check")
     ap.add_argument("--report", metavar="PATH", help="write a Markdown record of the run here")
@@ -2416,7 +2416,7 @@ def main():
     if args.metrics and urllib.parse.urlsplit(args.metrics).scheme != "http":
         ap.error("--metrics: an http:// URL (the gateway's listener is loopback, plain HTTP)")
     if args.as_user and os.geteuid() != 0:
-        ap.error("--as-user needs root: the script takes that user's uid for each connection to --agent-sock")
+        ap.error("--as-user needs root: the script takes that user's uid for each connection to --client-sock")
 
     rec = Record()
     rec.extra = list(args.also_search)

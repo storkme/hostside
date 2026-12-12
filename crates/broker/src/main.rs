@@ -79,7 +79,7 @@ async fn main() {
     if check {
         // Every listener's uid resolves as it would at start (a name that does
         // not would stop the start just the same), and the control socket is on
-        // no agent's uid unless `share_agent_uid` allows it (HS-38). Nothing is
+        // no client's uid unless `share_client_uid` allows it (HS-38). Nothing is
         // bound, no database opened, nothing dialled.
         let problems = cfg.host_problems();
         if !problems.is_empty() {
@@ -93,25 +93,25 @@ async fn main() {
         for line in old_names.iter().chain(cfg.check_config_warnings(&path).iter()) {
             eprintln!("hostsided: WARNING: {line}");
         }
-        println!("config OK: {path}: {} agent(s), {} runner(s)", cfg.agents.len(), cfg.runners.len());
+        println!("config OK: {path}: {} client(s), {} runner(s)", cfg.clients.len(), cfg.runners.len());
         for (name, r) in &cfg.runners {
             println!("runner {name}: {}", r.socket.display());
         }
         if let Some(c) = &cfg.control {
             println!("control: {}", c.listen.path.display());
         }
-        // The long calls every agent may hold, and their sum.
+        // The long calls every client may hold, and their sum.
         let each: Vec<String> = cfg
-            .agents
+            .clients
             .iter()
             .map(|(n, a)| format!("{n} {} ({} MiB mem, {} MiB disk, {} workspaces, runner {})", a.long_calls_max, a.mem_mib_max, a.disk_mib_max, cfg.workspaces_max(n), cfg.runner(n)))
             .collect();
-        let sum: usize = cfg.agents.values().map(|a| a.long_calls_max).sum();
-        println!("agents: {}; {sum} long calls in all", each.join(", "));
-        // Which grants each agent has (each that takes a named scope says
+        let sum: usize = cfg.clients.values().map(|a| a.long_calls_max).sum();
+        println!("clients: {}; {sum} long calls in all", each.join(", "));
+        // Which grants each client has (each that takes a named scope says
         // so), and that none reaches a sandbox unless a create names it or
-        // the agent's default set gives it.
-        for (name, a) in &cfg.agents {
+        // the client's default set gives it.
+        for (name, a) in &cfg.clients {
             if let Some(line) = a.grants_line(name) {
                 println!("{line}");
             }

@@ -57,9 +57,9 @@ async fn a_calls_id_reaches_the_runner_and_the_brokers_own_calls_carry_none() {
 async fn every_refusal_code_is_there_at_zero_from_the_start() {
     let h = start().await;
     let m = h.metrics().await;
-    for agent in ["assistant", "chatbot-a", "chatbot-b"] {
+    for client in ["assistant", "chatbot-a", "chatbot-b"] {
         for code in hostsided::error::CODES {
-            let series = format!("hostside_refusals_total{{agent=\"{agent}\",code=\"{code}\"}}");
+            let series = format!("hostside_refusals_total{{client=\"{client}\",code=\"{code}\"}}");
             assert_eq!(value(&m, &series), Some(0.0), "{series}\n{m}");
         }
     }
@@ -67,7 +67,7 @@ async fn every_refusal_code_is_there_at_zero_from_the_start() {
     let r = h.call("assistant", "GET", "/v1/sandboxes/sw-assistant-99", None).await;
     assert_eq!(r.status, 404);
     let m = h.metrics().await;
-    let series = format!("hostside_refusals_total{{agent=\"assistant\",code=\"{}\"}}", r.code());
+    let series = format!("hostside_refusals_total{{client=\"assistant\",code=\"{}\"}}", r.code());
     assert_eq!(value(&m, &series), Some(1.0), "{m}");
 }
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A check of the held-open local stack (HOSTSIDE_HOLD=1 scripts/kvm_proof.sh), made from the host.
 
-It drives the broker's API on the `dev` agent's socket with `curl --unix-socket`, as a consumer
+It drives the broker's API on the `dev` client's socket with `curl --unix-socket`, as a consumer
 would, through one persistent sandbox's life against the stand-in code host:
 
   create (grant_set read, persistent) -> clone -> stop -> resume (grant_set read) -> upload a file
@@ -118,7 +118,7 @@ class Check:
         return None
 
     def main(self):
-        ok, doc = self.api("status: the agent's grant sets", "GET", "/v1/status", 200)
+        ok, doc = self.api("status: the client's grant sets", "GET", "/v1/status", 200)
         if not ok or not isinstance(doc, dict):
             return
         sets = doc.get("grant_sets", {})

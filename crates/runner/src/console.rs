@@ -2,7 +2,7 @@
 //! the guest's serial port. It is **guest content** (a guest's root can write
 //! any bytes to its serial port): kept in `<state_dir>/vms/<id>/console.log`,
 //! root's 0600, its last `console_keep_bytes` only, never logged and never
-//! shipped, read with `cat -v`, and served to the sandbox's own agent alone
+//! shipped, read with `cat -v`, and served to the sandbox's own client alone
 //! (`GET /v1/vms/{id}/console`, through the broker). The runner reads the
 //! pipe as it comes and keeps the file from growing past twice the keep size,
 //! compacting it to its tail. The first compaction that drops bytes leaves

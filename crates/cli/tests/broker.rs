@@ -1,6 +1,6 @@
 //! `hostside` against the real broker, with the broker's own fake runner and
 //! fake guest agent behind it (crates/broker/tests/common): no KVM. Each test
-//! runs the built binary as a user would, on the agent's socket.
+//! runs the built binary as a user would, on the client's socket.
 
 #[path = "../../broker/tests/common/mod.rs"]
 #[allow(unused_imports)]
@@ -95,7 +95,7 @@ async fn sandboxes_commands_and_refusals() {
 
     let o = hs(&sock, &["status"]).await;
     assert_eq!(o.code, 0, "{o:?}");
-    assert!(o.stdout.contains("agent") && o.stdout.contains("assistant"), "{o:?}");
+    assert!(o.stdout.contains("client") && o.stdout.contains("assistant"), "{o:?}");
 
     let o = hs(&sock, &["new", "--task", "cli", "--profile", "deps-npm", "--keep", "--vcpus", "1", "--mem", "512M", "--timeout", "10m"]).await;
     assert_eq!(o.code, 0, "{o:?}");
@@ -158,7 +158,7 @@ async fn sandboxes_commands_and_refusals() {
     let o = hs(&sock, &["kill", &name, &long, "--signal", "KILL"]).await;
     assert_eq!(o.code, 0, "{o:?}");
 
-    // Profile (this agent only narrows), extend.
+    // Profile (this client only narrows), extend.
     let o = hs(&sock, &["profile", &name, "deny-all"]).await;
     assert_eq!(o.code, 0, "{o:?}");
     assert!(o.stdout.contains("profile deny-all"), "{o:?}");
@@ -168,7 +168,7 @@ async fn sandboxes_commands_and_refusals() {
     assert_eq!(o.code, 0, "{o:?}");
     assert!(o.stdout.contains("expires in"), "{o:?}");
     let o = hs(&sock, &["extend", &name]).await;
-    assert_eq!(o.code, 0, "with no duration, the agent's extend cap: {o:?}");
+    assert_eq!(o.code, 0, "with no duration, the client's extend cap: {o:?}");
 
     // A refusal: its code and message on one line, exit 1; --json also prints the body.
     let o = hs(&sock, &["profile", &name, "no-such-profile"]).await;
@@ -203,7 +203,7 @@ async fn new_says_when_the_sandbox_expires() {
     let sock = h.sock("assistant");
 
     // Without --timeout: the name alone on stdout, the expiry beside it on
-    // stderr (this agent's default is 5 min).
+    // stderr (this client's default is 5 min).
     let o = hs(&sock, &["new", "--task", "hint"]).await;
     assert_eq!(o.code, 0, "{o:?}");
     let name = o.stdout.trim().to_string();
@@ -322,8 +322,8 @@ async fn console_reads_the_sandboxs_console() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn new_hints_at_the_agents_timeout_default() {
-    // This agent's timeout_default_ms is 7m30s: the hint names it, not 5m.
+async fn new_hints_at_the_clients_timeout_default() {
+    // This client's timeout_default_ms is 7m30s: the hint names it, not 5m.
     let h = start_with(|s| {
         s.replace(
             "timeout_max_ms = 2700000",

@@ -1,5 +1,5 @@
 //! A sandbox's network counts (HS-59, SPEC.md *The network counts*, ADR-0010): the names its
-//! proxy granted and refused and its capabilities' counts, served to its own agent; a running
+//! proxy granted and refused and its capabilities' counts, served to its own client; a running
 //! session's live from the runner, then the last session's, and for `[logs] retention_secs`
 //! after the sandbox is deleted, from what its end kept on the row.
 
@@ -67,7 +67,7 @@ async fn the_network_counts_of_a_running_then_a_stopped_sandbox() {
     // A read changes nothing, and sends no notice.
     assert_eq!(h.status_of(&name), "stopped");
     assert!(h.notices("assistant").await.iter().all(|n| n["type"] != "stopped" || n["reason"] != "sweep"));
-    // Another agent's sandbox looks like none.
+    // Another client's sandbox looks like none.
     let r = h.call("chatbot-a", "GET", &network_path(&name), None).await;
     assert_eq!((r.status, r.code().as_str()), (404, "broker_not_found"));
     let r = h.call("assistant", "GET", &network_path("sw-assistant-999"), None).await;

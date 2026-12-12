@@ -22,7 +22,7 @@ protected_refs, EXACTLY refs/heads/main, refs/heads/master and then the comma-se
 default and never drops it); every grant of the broker's `dev` that names a repository names EXACTLY REPOS (one repository, or several
 separated by commas: the same list, in that order, on each) and no other, and
 every branch prefix in a grant of `dev` is PREFIX. A grant's `scope` may be a name instead of a table (`scope = "repo-write"`,
-the name of one of `dev`'s `[agents.dev.scopes.<name>]`): it is read as that table, and a name `dev` does not have is bad. Every
+the name of one of `dev`'s `[clients.dev.scopes.<name>]`): it is read as that table, and a name `dev` does not have is bad. Every
 table under `dev`'s scopes holds only repos and branch_prefix, and those are REPOS and PREFIX (a stray key, or another value, is bad
 and a table no grant names is bad). Each of the ten grants that name a repository is there, and its scope, resolved,
 holds exactly repos (git.fetch) or exactly repos and branch_prefix (the other nine); dev's other grants have no `scope` key at all.
@@ -38,16 +38,16 @@ description ends with "Upstream: the stack's stand-in."; with it, upstreams.mcp 
 and no ca_file, and jira.mcp's description ends with "Upstream: a service (HOSTSIDE_HOLD_MCP_BASE).".
 Every capability on the model upstream has the template's body_max_bytes and response_max_bytes (4 MiB for
 model.messages, 64 KiB for model.count_tokens).
-Without --session-max-ms, agents.dev.timeout_max_ms must be 1800000; with it, that number; extend_max_ms must be 300000 either way.
+Without --session-max-ms, clients.dev.timeout_max_ms must be 1800000; with it, that number; extend_max_ms must be 300000 either way.
 With --open-secs SECS: the deps-* profiles also carry open_secs = SECS and github does not.
-With --profiles NAMES (comma list, "" for none): [agents.dev] has profiles.<name> = { allow = [hosts] } for exactly those names, with
+With --profiles NAMES (comma list, "" for none): [clients.dev] has profiles.<name> = { allow = [hosts] } for exactly those names, with
 the closed set's hosts (github: github.com; deps-npm: registry.npmjs.org; deps-rust: index.crates.io, static.crates.io; deps-py:
 pypi.org, files.pythonhosted.org) and no other profile.
 With --file-profiles JSON (HOSTSIDE_HOLD_FILE_PROFILES: the profiles of HOSTSIDE_HOLD_PROFILES_FILE as the host checked them, the file
 itself never read here): each name of --profiles that is not of the closed set is taken from that JSON and must be in dev's profiles with EXACTLY the file's allow list and, only if the file
 gives one, its open_secs, and nothing else in it (--open-secs does not apply to it, whatever its name). Names of the closed set are as above.
-With --secret-env-allow NAMES (comma list): agents.dev.secret_env_allow is EXACTLY those names, in that order. Without the flag it must be absent.
-No other agent has a secret_env_allow either. Only field names are printed, never a value of the files.
+With --secret-env-allow NAMES (comma list): clients.dev.secret_env_allow is EXACTLY those names, in that order. Without the flag it must be absent.
+No other client has a secret_env_allow either. Only field names are printed, never a value of the files.
 With --runner-toml PATH SECS: the runner's [limits] max_lifetime_secs is SECS, and dev's timeout_max_ms is no more than it.
 With --gh: the descriptions of git.fetch and github.pr say "Repositories: a, b." before GH_WORD; [upstreams.gh] has exactly that app_id and that one installation, and none of api_base, git_base,
 allow_private, ca_file.
@@ -90,18 +90,18 @@ def dev_scope_bad(dev, repos, prefix):
     bad = []
     scopes = dev.get("scopes", {})
     if not isinstance(scopes, dict):
-        return ["agents.dev.scopes (a table of tables)"]
+        return ["clients.dev.scopes (a table of tables)"]
     for name, table in scopes.items():
         if not isinstance(table, dict):
-            bad.append(f"agents.dev.scopes.{name} (a table)")
+            bad.append(f"clients.dev.scopes.{name} (a table)")
             continue
         for key in table:
             if key not in ("repos", "branch_prefix"):
-                bad.append(f"agents.dev.scopes.{name}.{key} (not one this check knows)")
+                bad.append(f"clients.dev.scopes.{name}.{key} (not one this check knows)")
         if "repos" in table and table["repos"] != repos:
-            bad.append(f"agents.dev.scopes.{name}.repos (exactly the list given)")
+            bad.append(f"clients.dev.scopes.{name}.repos (exactly the list given)")
         if "branch_prefix" in table and table["branch_prefix"] != prefix:
-            bad.append(f"agents.dev.scopes.{name}.branch_prefix")
+            bad.append(f"clients.dev.scopes.{name}.branch_prefix")
     grants = dev.get("grants", {})
     used = set()
     for name in grants:
@@ -110,27 +110,27 @@ def dev_scope_bad(dev, repos, prefix):
             used.add(g["scope"])
         r = resolved_grant(dev, name)
         if r is None:
-            bad.append(f"agents.dev.grants.{name}.scope (a table, or the name of one of dev's scopes)")
+            bad.append(f"clients.dev.grants.{name}.scope (a table, or the name of one of dev's scopes)")
             continue
         scope = r.get("scope", {})
         if not isinstance(scope, dict):
-            bad.append(f"agents.dev.grants.{name}.scope (a table)")
+            bad.append(f"clients.dev.grants.{name}.scope (a table)")
             continue
         want = DEV_REPO_GRANTS.get(name, set())
         if not want and isinstance(g, dict) and "scope" in g:
-            bad.append(f"agents.dev.grants.{name}.scope (must be absent)")
+            bad.append(f"clients.dev.grants.{name}.scope (must be absent)")
         elif set(scope) != want:
-            bad.append(f"agents.dev.grants.{name}.scope (keys: exactly {', '.join(sorted(want)) or 'none'})")
+            bad.append(f"clients.dev.grants.{name}.scope (keys: exactly {', '.join(sorted(want)) or 'none'})")
         if "repos" in scope and scope["repos"] != repos:
-            bad.append(f"agents.dev.grants.{name}.scope.repos (exactly the list given)")
+            bad.append(f"clients.dev.grants.{name}.scope.repos (exactly the list given)")
         if "branch_prefix" in scope and scope["branch_prefix"] != prefix:
-            bad.append(f"agents.dev.grants.{name}.scope.branch_prefix")
+            bad.append(f"clients.dev.grants.{name}.scope.branch_prefix")
     for name in DEV_REPO_GRANTS:
         if name not in grants:
-            bad.append(f"agents.dev.grants.{name} (must be there)")
+            bad.append(f"clients.dev.grants.{name} (must be there)")
     for name in scopes:
         if name not in used:
-            bad.append(f"agents.dev.scopes.{name} (named by no grant)")
+            bad.append(f"clients.dev.scopes.{name} (named by no grant)")
     return bad
 
 
@@ -167,7 +167,7 @@ def main(argv):
     with open(br_path, "rb") as f:
         br = tomllib.load(f)
     bad = []
-    dev = br.get("agents", {}).get("dev", {})
+    dev = br.get("clients", {}).get("dev", {})
 
     def need(name, cond):
         if not cond:
@@ -219,7 +219,7 @@ def main(argv):
     need("host_callers (the gateway's host callers are dev alone)", list(gw_callers) == ["dev"])
     gw_grants = gw_callers.get("dev", {}).get("grants", {})
     if host_pr:
-        # HOSTSIDE_HOLD_HOST_PR=1: the host agent may also open a pull request, and nothing else of the code host. Its grant
+        # HOSTSIDE_HOLD_HOST_PR=1: the host caller may also open a pull request, and nothing else of the code host. Its grant
         # is a scope alone (no limits of its own), the list and the prefix given, and the one the broker's dev has.
         need("host_callers.dev.grants (the gateway's, with --host-pr: jira.mcp and github.pr, no other)", sorted(gw_grants) == ["github.pr", "jira.mcp"])
         need("host_callers.dev.grants.jira.mcp (the gateway's: no scope)", not (isinstance(gw_grants.get("jira.mcp"), dict) and "scope" in gw_grants["jira.mcp"]))
@@ -269,13 +269,13 @@ def main(argv):
         with open(runner[0], "rb") as f:
             lifetime = tomllib.load(f).get("limits", {}).get("max_lifetime_secs")
         need("runner limits.max_lifetime_secs (what the start pinned)", str(lifetime) == runner[1])
-        need("agents.dev.timeout_max_ms (inside the runner's max_lifetime_secs)",
+        need("clients.dev.timeout_max_ms (inside the runner's max_lifetime_secs)",
              isinstance(lifetime, int) and int(session_ms) <= lifetime * 1000)
     sets = dev.get("grant_sets", {})
     table = {"github": ["github.com"], "deps-npm": ["registry.npmjs.org"],
              "deps-rust": ["index.crates.io", "static.crates.io"], "deps-py": ["pypi.org", "files.pythonhosted.org"]}
     have = dev.get("profiles", {})
-    need("agents.dev.profiles (exactly the names asked)", sorted(have) == sorted(asked))
+    need("clients.dev.profiles (exactly the names asked)", sorted(have) == sorted(asked))
     from_file = {}
     if file_profiles is not None:
         from_file = json.loads(file_profiles)
@@ -286,23 +286,23 @@ def main(argv):
             want = {k: from_file[n][k] for k in ("allow", "open_secs") if k in from_file[n]}
         else:
             want = None
-        need(f"agents.dev.profiles.{n} (exactly its hosts, and nothing else in it)", want is not None and have.get(n) == want)
-    # HOSTSIDE_HOLD_SECRET_ENV_ALLOW: dev's list is exactly the names given, in order; without the switch there is none (and no other agent has one).
-    need("agents.dev.secret_env_allow (exactly the names asked, in order)" if secret_env is not None else "agents.dev.secret_env_allow (must be absent)",
+        need(f"clients.dev.profiles.{n} (exactly its hosts, and nothing else in it)", want is not None and have.get(n) == want)
+    # HOSTSIDE_HOLD_SECRET_ENV_ALLOW: dev's list is exactly the names given, in order; without the switch there is none (and no other client has one).
+    need("clients.dev.secret_env_allow (exactly the names asked, in order)" if secret_env is not None else "clients.dev.secret_env_allow (must be absent)",
          dev.get("secret_env_allow") == secret_env if secret_env is not None else "secret_env_allow" not in dev)
-    for other, oa in br.get("agents", {}).items():
+    for other, oa in br.get("clients", {}).items():
         if other != "dev" and isinstance(oa, dict) and "secret_env_allow" in oa:
-            need(f"agents.{other}.secret_env_allow (no other agent has one)", False)
+            need(f"clients.{other}.secret_env_allow (no other client has one)", False)
     # Counts: how many of dev's sandboxes run at once and how many it keeps are what was asked, or 2 and 2.
     # (The broker's keys are those of 2026-12-06: budgets, widen, _mib; kvm_proof.sh writes no old name, so the broker says no warning.)
     need("budgets.dev.max_running (what HOSTSIDE_HOLD_RUNNING_MAX asked, or 2)",
          br.get("budgets", {}).get("dev", {}).get("max_running") == running)
-    need("agents.dev.max_persistent (what HOSTSIDE_HOLD_KEPT_MAX asked, or 2)", dev.get("max_persistent") == kept)
-    need("agents.dev.workspaces_max (kept + running)", dev.get("workspaces_max") == kept + running)
+    need("clients.dev.max_persistent (what HOSTSIDE_HOLD_KEPT_MAX asked, or 2)", dev.get("max_persistent") == kept)
+    need("clients.dev.workspaces_max (kept + running)", dev.get("workspaces_max") == kept + running)
     # Sizes: dev's ceilings are what was asked, or absent (the broker's own defaults); the runner follows only when asked.
-    need("agents.dev.mem_mib_max (what HOSTSIDE_HOLD_MEM_MB_MAX asked, or not set)",
+    need("clients.dev.mem_mib_max (what HOSTSIDE_HOLD_MEM_MB_MAX asked, or not set)",
          (dev.get("mem_mib_max") == int(mem_max)) if mem_max else ("mem_mib_max" not in dev and "mem_mb_max" not in dev))
-    need("agents.dev.disk_mib_max (what HOSTSIDE_HOLD_DISK_MB_MAX asked, or not set)",
+    need("clients.dev.disk_mib_max (what HOSTSIDE_HOLD_DISK_MB_MAX asked, or not set)",
          (dev.get("disk_mib_max") == int(disk_max)) if disk_max else ("disk_mib_max" not in dev and "disk_mb_max" not in dev))
     if runner:
         with open(runner[0], "rb") as f:
@@ -320,23 +320,23 @@ def main(argv):
                 want["disks_max_bytes"] = disks
         for k in ("mem_budget_mib", "mem_mib_max", "disk_mib_max", "disks_max_bytes"):
             need(f"runner limits.{k} (what the sizes need: {want.get(k, 'not set')})", lim.get(k) == want.get(k))
-    need("agents.dev.widen (own-profiles)", dev.get("widen") == "own-profiles")
+    need("clients.dev.widen (own-profiles)", dev.get("widen") == "own-profiles")
     need("no old key name in the broker's config (the broker would warn)",
          not ({"cap_groups"} & br.keys()) and all(not ({"cap_group", "switch", "mem_mb_max", "mem_mb_default", "disk_mb_max", "disk_mb_default"} & a.keys())
-                                                       for a in br.get("agents", {}).values() if isinstance(a, dict)))
-    for other, oa in br.get("agents", {}).items():
+                                                       for a in br.get("clients", {}).values() if isinstance(a, dict)))
+    for other, oa in br.get("clients", {}).items():
         if other != "dev" and isinstance(oa, dict) and oa.get("profiles"):
-            need(f"agents.{other}.profiles (no other agent has a named profile)", False)
-    need("agents.dev.timeout_max_ms (what HOSTSIDE_HOLD_SESSION_MAX_SECS asked)", str(dev.get("timeout_max_ms")) == session_ms)
-    need("agents.dev.extend_max_ms (stays 300000)", dev.get("extend_max_ms") == 300000)
+            need(f"clients.{other}.profiles (no other client has a named profile)", False)
+    need("clients.dev.timeout_max_ms (what HOSTSIDE_HOLD_SESSION_MAX_SECS asked)", str(dev.get("timeout_max_ms")) == session_ms)
+    need("clients.dev.extend_max_ms (stays 300000)", dev.get("extend_max_ms") == 300000)
     writes = {"git.push", "github.pr", "github.pr.comment", "github.pr.close", "github.pr.update"}
     for sname in ("read", "think"):
         lst = sets.get(sname)
         if lst is not None:
-            need(f"agents.dev.grant_sets.{sname} (no git.push, no github.pr, .comment, .close or .update)",
+            need(f"clients.dev.grant_sets.{sname} (no git.push, no github.pr, .comment, .close or .update)",
                  isinstance(lst, list) and not (set(lst) & writes))
-    need("agents.dev.grant_sets.read (must be there)", "read" in sets)
-    need("agents.dev.grant_sets (think if and only if agent)", ("think" in sets) == ("agent" in sets))
+    need("clients.dev.grant_sets.read (must be there)", "read" in sets)
+    need("clients.dev.grant_sets (think if and only if agent)", ("think" in sets) == ("agent" in sets))
     bad.extend(dev_scope_bad(dev, repos, prefix))
     print("ok" if not bad else "bad: " + ", ".join(bad))
     return 0 if not bad else 1

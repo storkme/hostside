@@ -100,7 +100,7 @@ ceiling = { per_day = 200, per_minute = 10, concurrent = 2, body_max_bytes = 655
 #allow_headers = ["content-type", "accept", "x-github-api-version"]
 # The body rules (docs/cap.md, Body rules). The body is one JSON object with these top-level
 # keys and no other, each a string, a number or a boolean; and head is a branch under the
-# prefix, so a pull request is opened from the agent's own branches alone. A grant may narrow
+# prefix, so a pull request is opened from the client's own branches alone. A grant may narrow
 # the prefix with branch_prefix in its scope, as a push's does. A body the rules refuse is
 # refused "content" (422), or "scope" (403) for a head that is someone else's branch, and
 # never sent; one they pass is sent exactly as it came.
@@ -119,7 +119,7 @@ ceiling = { per_day = 200, per_minute = 10, concurrent = 2, body_max_bytes = 655
 # --- only if the pull request's head is a branch under github_pull_head_prefix in the
 # --- repository itself (a fork's branch of the same name is not one). Give the prefix of the
 # --- git.push above: the gateway does not tie the two. A grant may narrow it, with
-# --- branch_prefix in its scope, as a push's grant does: that is what holds two agents on one
+# --- branch_prefix in its scope, as a push's grant does: that is what holds two clients on one
 # --- menu apart. Each ceiling here says per_minute: a counted call is up to eight requests
 # --- to GitHub, and the check refuses a route of this kind whose ceiling in force has none (left
 # --- out of a ceiling that leaves another key out, it is the kind's default, 5 a minute for an
@@ -273,7 +273,7 @@ ceiling = { per_day = 200, per_minute = 10, concurrent = 2, body_max_bytes = 655
 #   anthropic-beta     the client's opt-ins to features; without it a CLI's calls that use one fail
 # (The gateway adds its own user-agent, and the key.) A query is refused unless its key is listed,
 # and Anthropic's CLI asks for POST /v1/messages?beta=true, so `beta` is. The ceilings are
-# per sandbox (concurrent, per_minute) and per agent (per_day), counting calls. body_max_bytes
+# per sandbox (concurrent, per_minute) and per client (per_day), counting calls. body_max_bytes
 # is a whole conversation in one request, read whole before it leaves (the front's cap is 16
 # MiB); response_max_bytes is the longest answer, in bytes of event stream.
 #[capabilities."model.messages"]
@@ -298,20 +298,20 @@ ceiling = { per_day = 200, per_minute = 10, concurrent = 2, body_max_bytes = 655
 #allow_query_keys = ["beta"]
 #ceiling = { per_day = 2000, per_minute = 30, concurrent = 2, body_max_bytes = 4194304, response_max_bytes = 65536 }
 
-# A grant of either (in the broker's [agents.<name>.grants], not here) has no scope.repos: an
+# A grant of either (in the broker's [clients.<name>.grants], not here) has no scope.repos: an
 # http upstream's calls name no repository, so a grant that lists some is refused when it is
 # registered. It may carry limits under the ceilings, and `scope = { <placeholder> = [...] }`
 # for a placeholder of the template, of which these two have none. A grant is all or none:
-#   [agents.coder.grants."model.messages"]
+#   [clients.coder.grants."model.messages"]
 #   limits = { per_day = 500 }
 
-# A guest's grants are not here: they are the broker's ([agents.<name>.grants] in its config),
+# A guest's grants are not here: they are the broker's ([clients.<name>.grants] in its config),
 # carried by the runner to register.sock. A grant names a capability of this menu; its limits
 # may be under a ceiling and never over one, and one over is refused, not clamped.
 # For the kinds above a grant must say which repositories it reaches, and the gateway holds it
 # to that:  scope = { repos = ["example-org/example-repo"] }   or a whole owner: ["example-org/*"]
 # A push's grant may also tighten the menu's policy:  scope = { repos = […], branch_prefix = "bot/agent-b/" }
-# The same key narrows a route's github_pull_head_prefix, so one scope serves an agent's push and
+# The same key narrows a route's github_pull_head_prefix, so one scope serves a client's push and
 # its pull requests.
 
 # --- Callers on the host that call the gateway themselves: a socket each, the peer's uid checked. ---

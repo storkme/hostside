@@ -49,7 +49,7 @@
 #                      sandbox-base:local); it needs python3, git, openssl,
 #                      curl and e2fsprogs, and need not be the guest's own
 #   HOSTSIDE_CLAUDE_BIN      a file: Anthropic's own CLI (a native executable). It goes
-#                      into a bundle (a read-only disk) of an agent of its own, and
+#                      into a bundle (a read-only disk) of a client of its own, and
 #                      is run in a guest there against the stand-in model API (phase
 #                      7 of the smoke test). Off by default; nothing reaches the
 #                      internet. (An upload by PUT /files would be refused: the broker
@@ -65,7 +65,7 @@
 #                      against (docs/cap.md, *A local stack to develop a consumer
 #                      against*). The stack is set up as usual (the same stand-in code
 #                      host, gateway menu and guest image), but the smoke test is not run:
-#                      one more agent, `dev`, is defined for the host's caller, and the
+#                      one more client, `dev`, is defined for the host's caller, and the
 #                      script stays up until it is stopped.
 #                        - its API socket is $HOSTSIDE_HOLD_DIR/dev/api.sock on the host, and the
 #                          caller is the host uid that ran the script (`id -u`): the broker
@@ -83,7 +83,7 @@
 #                          exists or on SIGTERM, tearing down as a run does (the container
 #                          goes; $HOSTSIDE_HOLD_DIR is left with what the run's stdout was
 #                          redirected to, and nothing else of the run's).
-#   HOSTSIDE_HOLD_MEM_MB_MAX, HOSTSIDE_HOLD_DISK_MB_MAX  with HOSTSIDE_HOLD: bigger sandboxes for the agent `dev`: its
+#   HOSTSIDE_HOLD_MEM_MB_MAX, HOSTSIDE_HOLD_DISK_MB_MAX  with HOSTSIDE_HOLD: bigger sandboxes for the client `dev`: its
 #                      mem_mib_max (whole MB, 1024 to 8192; the broker's default ceiling is 1024) and disk_mib_max
 #                      (4096 to 32768; default 4096). Each optional; set but empty is refused; unset leaves the
 #                      generated configs exactly as they were. A create still asks for the size it wants (its
@@ -93,14 +93,14 @@
 #                      costing its memory + 128 + 64 + 32), and disks_max_bytes (if over its 100 GiB default) to
 #                      admit four disks of the ceiling. A disk is a sparse file that grows in the container's
 #                      filesystem as the guest writes: the real limit is the disk under it, not what df says here.
-#   HOSTSIDE_HOLD_RUNNING_MAX, HOSTSIDE_HOLD_KEPT_MAX  with HOSTSIDE_HOLD: more sandboxes for the agent `dev`: how many run at once
+#   HOSTSIDE_HOLD_RUNNING_MAX, HOSTSIDE_HOLD_KEPT_MAX  with HOSTSIDE_HOLD: more sandboxes for the client `dev`: how many run at once
 #                      (2 to 4; the runner here has 4 slots) and how many it keeps as persistent workspaces, stopped
 #                      or running (2 to 16). Each optional; set but empty is refused; unset leaves the generated
 #                      configs exactly as they were (2 and 2). `dev`'s workspaces_max is the two summed. The runner
 #                      follows only when one is set: mem_budget_mib = running x (mem ceiling + 224), never under
 #                      3072, and disks_max_bytes to admit that many disks of the disk ceiling, if over 100 GiB.
 #                      Memory is real: four running guests of 4096 MB are 17 GB of the machine. Disks are sparse.
-#   HOSTSIDE_HOLD_PROFILES   with HOSTSIDE_HOLD: network profiles for the agent `dev`, which has only `deny-all` without
+#   HOSTSIDE_HOLD_PROFILES   with HOSTSIDE_HOLD: network profiles for the client `dev`, which has only `deny-all` without
 #                      this (the guest has no network device; every connection goes by name through a proxy
 #                      that holds the profile's list). A comma list, each at most once, from a CLOSED set,
 #                      (and, with HOSTSIDE_HOLD_PROFILES_FILE below, the profiles of that file),
@@ -112,7 +112,7 @@
 #                      Unset: none, as ever; set but empty is refused. No host name comes from the
 #                      environment: a host list comes only from the set above or from the file named by
 #                      HOSTSIDE_HOLD_PROFILES_FILE (the operator's own decision, a file they keep). They are written into
-#                      [agents.dev] only (it already has widen = "own-profiles": a client moves a sandbox
+#                      [clients.dev] only (it already has widen = "own-profiles": a client moves a sandbox
 #                      between them and deny-all with PUT /v1/sandboxes/<name>/profile, or names one in a
 #                      create, which a create's git source needs for its host). An allowlist with the
 #                      workspace present is MITIGATED, NOT CLOSED: anything that can reach an allowed host
@@ -132,7 +132,7 @@
 #                      Checked on the host by scripts/hold_inputs_check.py, which hands the container the listed profiles
 #                      as JSON (HOSTSIDE_HOLD_FILE_PROFILES): the file is read once, on the host, and not mounted.
 #                      HOSTSIDE_HOLD_PROFILE_OPEN_SECS still applies to the deps-* profiles of the set alone.
-#   HOSTSIDE_HOLD_SECRET_ENV_ALLOW  with HOSTSIDE_HOLD: NAME,NAME... become `secret_env_allow = [...]` on [agents.dev]: the broker's
+#   HOSTSIDE_HOLD_SECRET_ENV_ALLOW  with HOSTSIDE_HOLD: NAME,NAME... become `secret_env_allow = [...]` on [clients.dev]: the broker's
 #                      rules (1 to 16 names, each ^[A-Za-z_][A-Za-z0-9_]{0,63}$, case-sensitive, none twice). Unset: no line
 #                      (and the start checks there is none); set but empty is refused.
 #   HOSTSIDE_HOLD_BUNDLE_DIR  with HOSTSIDE_HOLD and HOSTSIDE_CLAUDE_BIN (refused without it): an absolute path (same characters
@@ -147,7 +147,7 @@
 #                      before the sweep's cut, in place of 900. Whole seconds, 301 to 86400 (the
 #                      broker's config refuses an open_secs that is not more than the 300 s warning).
 #                      Unset: 900; set but empty is refused. For a long agent run under a deps profile.
-#   HOSTSIDE_HOLD_SESSION_MAX_SECS  with HOSTSIDE_HOLD: the broker's ceiling on one session of the agent `dev`
+#   HOSTSIDE_HOLD_SESSION_MAX_SECS  with HOSTSIDE_HOLD: the broker's ceiling on one session of the client `dev`
 #                      (its timeout_max_ms), whole seconds, 60 to 86400, default 1800 (30 min); set but
 #                      empty is refused, not read as the default. A session is the time from a create or a
 #                      resume of a stopped sandbox to a stop or to its deadline; the ceiling is measured from the latest start,
@@ -180,14 +180,14 @@
 #   With HOSTSIDE_HOLD, MCP (streamable HTTP) is carried two ways (docs/cap.md, the same section;
 #   the capability names are this stack's own, not a recommended interface):
 #     - the HOST LEG: the host's caller calls the gateway directly, holding no upstream token.
-#       The gateway has a host agent `dev` (same uid as the broker's) on $HOSTSIDE_HOLD_DIR/dev/cap.sock,
+#       The gateway has a host caller `dev` (same uid as the broker's) on $HOSTSIDE_HOLD_DIR/dev/cap.sock,
 #       granted `jira.mcp`: POST and DELETE, to an `http` upstream that adds the bearer token.
 #       By default that upstream is scripts/mock_mcp.py on loopback in the container, with a
 #       token made at run time. HOSTSIDE_HOLD_MCP_BASE, HOSTSIDE_HOLD_MCP_PATH and HOSTSIDE_HOLD_MCP_TOKEN_FILE
 #       point it at a service instead, with no edit to this script (below).
 #     - the GUEST LEG: a guest calls a server the caller runs on the host. The gateway has a
 #       `backend` `tools.mcp` (GET, POST, DELETE, paths under /mcp) to $HOSTSIDE_HOLD_DIR/dev/tool.sock,
-#       and the broker's agent `dev` has it in the grant set `tools` (`read` and `work` are as
+#       and the broker's client `dev` has it in the grant set `tools` (`read` and `work` are as
 #       they were; a create that needs both names the grants out: {"grants": [...]}). Nothing
 #       need listen on tool.sock when the stack starts; a call is then `upstream_error`.
 #       The listener runs on the host as the invoking uid, and the gateway connects from the
@@ -200,7 +200,7 @@
 #                           also hold tools.mcp, so that a consumer that names its usual set gets
 #                           git and the host's MCP server in one sandbox. Unset, they are exactly
 #                           what they were, and `tools` (tools.mcp alone) is the way to it.
-#   HOSTSIDE_HOLD_HOST_PR         1 (or unset; nothing else is accepted): the gateway's host agent `dev` (the
+#   HOSTSIDE_HOLD_HOST_PR         1 (or unset; nothing else is accepted): the gateway's host caller `dev` (the
 #                           caller on the host, on $HOSTSIDE_HOLD_DIR/dev/cap.sock) also holds `github.pr`, so
 #                           that it can open a pull request itself: POST /call/github.pr/repos/<owner>/<repo>/pulls
 #                           over cap.sock. Its scope is the one the broker's `dev` gives a sandbox for
@@ -209,7 +209,7 @@
 #                           the pull request is then a REAL one). Nothing else of the code host: no
 #                           git.push, no comment, close or read. The push stays a sandbox's. Unset, the
 #                           host agent holds jira.mcp alone, as it always did.
-#   With HOSTSIDE_CLAUDE_BIN (a file, as above) and HOSTSIDE_HOLD, agent `dev` also has the bundle that holds the
+#   With HOSTSIDE_CLAUDE_BIN (a file, as above) and HOSTSIDE_HOLD, client `dev` also has the bundle that holds the
 #   CLI (/opt/bundle/claude in a guest), the grants model.messages and model.count_tokens, and two
 #   more grant sets: `agent` = work + tools.mcp + the two model grants, and `think` = read + tools.mcp + the two
 #   model grants (no git.push, no github.pr write: a workspace while the agent works; `agent` is for the push) (chosen so that one name gives a
@@ -226,7 +226,7 @@
 #                              separated by commas (no spaces, no duplicates in any case, no empty element: no leading, doubled or trailing comma), all of
 #                              that owner, each by the rule of the one. They all go into `repos` of every grant
 #                              of `dev` that names a repository, with the same prefix: any sandbox holding
-#                              git.push can push to each of them (a scope is one per capability and agent,
+#                              git.push can push to each of them (a scope is one per capability and client,
 #                              and a guest's git helper addresses git.fetch and git.push by name alone)
 #     HOSTSIDE_HOLD_GH_KEY_FILE      an absolute path of the App's private key, PEM, on the host (its path of
 #                              A-Z a-z 0-9 . _ / + - only, no . or .. component; a regular file, not a
@@ -236,7 +236,7 @@
 #                              into $HOSTSIDE_HOLD_DIR
 #     HOSTSIDE_HOLD_GH_BRANCH_PREFIX what a push and a pull request's head may begin with after refs/heads/,
 #                              default bot/ (the gateway's own rule for a prefix)
-#   The menu's `gh` upstream is then rewritten in place (the one the proof's other agents share too, not
+#   The menu's `gh` upstream is then rewritten in place (the one the proof's other clients share too, not
 #   run in a held stack): this App, this installation and this key, and GitHub's own api_base and git_base
 #   (the defaults), with no allow_private and no ca_file. `dev`'s git.fetch, git.push and github.pr* grants
 #   name HOSTSIDE_HOLD_GH_REPO and the prefix. A PUSH BY THE CONSUMER IS THEN A REAL PUSH, a pull request a real
@@ -534,7 +534,7 @@ PYEOF
     fi
 
     # The code host's repositories, made as its own uid:
-    #   test-org/test-repo   what the proof's agent is granted. Its default branch is `trunk`
+    #   test-org/test-repo   what the proof's client is granted. Its default branch is `trunk`
     #                        (three commits); `main` is another line, and there is a tag.
     #   test-org/big-repo    granted for fetch alone: 32 MiB that do not compress, a pack
     #                        larger than any body the gateway or a front holds whole.
@@ -723,14 +723,14 @@ socket = "/run/hostside-runner/api.sock"
 [control]
 listen = { kind = "unix", path = "/run/hostside/control/api.sock", uid = "root" }
 # Every listener here is root's (the container has one uid), so the control socket shares
-# the agents' uid: refused without this key (HS-38).
-share_agent_uid = true
+# the clients' uid: refused without this key (HS-38).
+share_client_uid = true
 
 [budgets.smoke]
 max_running = 4
 max_vcpus = 2
 
-[agents.nocap]
+[clients.nocap]
 budget = "smoke"
 listen = { kind = "unix", path = "/run/hostside/nocap/api.sock", uid = "root" }
 widen = "tighten-only"
@@ -742,7 +742,7 @@ disk_mib_default = 1024
 persistent_allowed = true
 max_persistent = 1
 
-[agents.captest]
+[clients.captest]
 budget = "smoke"
 listen = { kind = "unix", path = "/run/hostside/captest/api.sock", uid = "root" }
 widen = "own-profiles"
@@ -751,40 +751,40 @@ extend_max_ms = 300000
 mem_mib_default = 512
 disk_mib_default = 1024
 
-[agents.captest.grants.echo]
+[clients.captest.grants.echo]
 scope = { note = "from the broker's config" }
 limits = { per_day = 50 }
-[agents.captest.grants.slow]
-[agents.captest.grants."git.fetch"]
+[clients.captest.grants.slow]
+[clients.captest.grants."git.fetch"]
 scope = { repos = ["test-org/test-repo", "test-org/big-repo", "test-org/slow-repo", "test-org/empty-repo"] }
-[agents.captest.grants."git.push"]
+[clients.captest.grants."git.push"]
 scope = { repos = ["test-org/test-repo", "test-org/empty-repo"] }
-[agents.captest.grants."github.pr"]
+[clients.captest.grants."github.pr"]
 scope = { repos = ["test-org/test-repo"] }
-[agents.captest.grants."github.pr.read"]
+[clients.captest.grants."github.pr.read"]
 scope = { repos = ["test-org/test-repo"] }
-[agents.captest.grants."github.pr.reviews"]
+[clients.captest.grants."github.pr.reviews"]
 scope = { repos = ["test-org/test-repo"] }
-[agents.captest.grants."github.pr.review-comments"]
+[clients.captest.grants."github.pr.review-comments"]
 scope = { repos = ["test-org/test-repo"] }
-[agents.captest.grants."github.pr.comments"]
+[clients.captest.grants."github.pr.comments"]
 scope = { repos = ["test-org/test-repo"] }
-[agents.captest.grants."github.pr.comment"]
+[clients.captest.grants."github.pr.comment"]
 scope = { repos = ["test-org/test-repo"] }
-[agents.captest.grants."github.pr.close"]
+[clients.captest.grants."github.pr.close"]
 scope = { repos = ["test-org/test-repo"] }
 # A model API behind the gateway (docs/cap.md): two capabilities, no scope (an http upstream's
 # calls name no repository). The count_tokens grant holds the per-minute limit to 3, under its
 # ceiling's 60, for the proof of the ceiling.
-[agents.captest.grants."model.messages"]
-[agents.captest.grants."model.count_tokens"]
+[clients.captest.grants."model.messages"]
+[clients.captest.grants."model.count_tokens"]
 limits = { per_minute = 3 }
 # One grant narrowed, as a push's may be: this capability's own pull requests are those made
 # from bot/quiet/, though the menu's prefix is bot/.
-[agents.captest.grants."github.pr.comment.quiet"]
+[clients.captest.grants."github.pr.comment.quiet"]
 scope = { repos = ["test-org/test-repo"], branch_prefix = "bot/quiet/" }
 
-[agents.bundlebot]
+[clients.bundlebot]
 budget = "smoke"
 listen = { kind = "unix", path = "/run/hostside/bundlebot/api.sock", uid = "root" }
 widen = "tighten-only"
@@ -797,7 +797,7 @@ daemon_entrypoint = "/opt/bundle/daemon.py"
 
 # HS-58: its daemon prints and ends with status 3 (cap_smoke.py's Phase 3b); one persistent
 # sandbox, stopped and resumed, shows the daemon's log fresh at the second boot.
-[agents.daemonbot]
+[clients.daemonbot]
 budget = "smoke"
 listen = { kind = "unix", path = "/run/hostside/daemonbot/api.sock", uid = "root" }
 widen = "tighten-only"
@@ -811,13 +811,13 @@ bundle = "test-bundle"
 daemon_entrypoint = "/opt/bundle/daemon-exit.py"
 EOF
 
-    # HOSTSIDE_HOLD: the agent `dev` for the host's caller. Its socket is in $HOSTSIDE_HOLD_DIR (/hold
+    # HOSTSIDE_HOLD: the client `dev` for the host's caller. Its socket is in $HOSTSIDE_HOLD_DIR (/hold
     # here); the caller is the host uid that ran the script, HOSTSIDE_HOLD_UID, admitted by SO_PEERCRED
-    # like any agent's. Its grants are the proof's menu's, on test-org/test-repo.
+    # like any client's. Its grants are the proof's menu's, on test-org/test-repo.
     if [ -n "${HOSTSIDE_HOLD:-}" ]; then
         # The grant sets of `dev`. read and work are as documented; with HOSTSIDE_HOLD_TOOLS_IN_SETS=1 each also
         # holds tools.mcp. With HOSTSIDE_CLAUDE_BIN there is one more, `agent`: work + tools.mcp + the two model
-        # grants, and the agent has the bundle that holds the CLI.
+        # grants, and the client has the bundle that holds the CLI.
         # The code host `dev` is on: the stand-in's test-org/test-repo, or, with HOSTSIDE_HOLD_GH_*, GitHub's.
         GH_REPO=${HOSTSIDE_HOLD_GH_REPO:-test-org/test-repo}
         # One repository, or a comma-separated list (the host has checked it): `repos = ["a/b", "c/d"]`.
@@ -849,7 +849,7 @@ EOF
 max_running = ${HOSTSIDE_HOLD_RUNNING_MAX:-2}
 max_vcpus = 2
 
-[agents.dev]
+[clients.dev]
 budget = "dev"
 listen = { kind = "unix", path = "/hold/dev/api.sock", uid = $HOSTSIDE_HOLD_UID }
 widen = "own-profiles"
@@ -864,36 +864,36 @@ $dev_bundle
 $dev_secret_env
 grant_sets = { read = [$dev_read], work = [$dev_work], tools = ["tools.mcp"]$dev_agent_set }
 
-[agents.dev.grants."git.fetch"]
+[clients.dev.grants."git.fetch"]
 scope = "repo-read"
-[agents.dev.grants."git.push"]
+[clients.dev.grants."git.push"]
 scope = "repo-write"
-[agents.dev.grants."github.pr"]
+[clients.dev.grants."github.pr"]
 scope = "repo-write"
-[agents.dev.grants."github.pr.read"]
+[clients.dev.grants."github.pr.read"]
 scope = "repo-write"
-[agents.dev.grants."github.pr.reviews"]
+[clients.dev.grants."github.pr.reviews"]
 scope = "repo-write"
-[agents.dev.grants."github.pr.review-comments"]
+[clients.dev.grants."github.pr.review-comments"]
 scope = "repo-write"
-[agents.dev.grants."github.pr.comments"]
+[clients.dev.grants."github.pr.comments"]
 scope = "repo-write"
-[agents.dev.grants."github.pr.comment"]
+[clients.dev.grants."github.pr.comment"]
 scope = "repo-write"
-[agents.dev.grants."github.pr.close"]
+[clients.dev.grants."github.pr.close"]
 scope = "repo-write"
-[agents.dev.grants."github.pr.update"]
+[clients.dev.grants."github.pr.update"]
 scope = "repo-write"
 # The host's own MCP server behind the gateway's tools.mcp (below): a set of its own, so that
 # read and work mean what they always did. A create names one set or an explicit list, so a
 # guest that needs both says {"grants": ["git.fetch", ..., "tools.mcp"]}.
-[agents.dev.grants."tools.mcp"]
+[clients.dev.grants."tools.mcp"]
 # The named scopes the grants above name (the broker's scope = "<name>"): each value written once. repo-read is
 # git.fetch's (it holds repos only: git.fetch refuses a branch_prefix); repo-write is the other repository grants'
 # (repos and the prefix). This block is an unquoted heredoc: no backtick in it.
-[agents.dev.scopes.repo-read]
+[clients.dev.scopes.repo-read]
 repos = [$GH_REPOS_TOML]
-[agents.dev.scopes.repo-write]
+[clients.dev.scopes.repo-write]
 repos = [$GH_REPOS_TOML]
 branch_prefix = "$GH_PREFIX"
 EOF
@@ -905,7 +905,7 @@ EOF
             [ -z "${HOSTSIDE_HOLD_MEM_MB_MAX:-}" ] || echo "mem_mib_max = $HOSTSIDE_HOLD_MEM_MB_MAX" >> /tmp/dev-sizes.toml
             [ -z "${HOSTSIDE_HOLD_DISK_MB_MAX:-}" ] || echo "disk_mib_max = $HOSTSIDE_HOLD_DISK_MB_MAX" >> /tmp/dev-sizes.toml
             awk 'BEGIN { inside = 0 }
-                 /^\[/ { inside = ($0 == "[agents.dev]") }
+                 /^\[/ { inside = ($0 == "[clients.dev]") }
                  { print }
                  inside && $0 == "widen = \"own-profiles\"" { while ((getline l < "/tmp/dev-sizes.toml") > 0) print l }' \
                 /etc/hostside/config.toml > /tmp/config.toml.new
@@ -913,7 +913,7 @@ EOF
             rm -f /tmp/config.toml.new /tmp/dev-sizes.toml
         fi
         # HOSTSIDE_HOLD_PROFILES: network profiles for `dev`, from a CLOSED set (the host lists are the ones of deploy/config.toml's
-        # example and SPEC.md's table; no host name comes from the environment). Written into [agents.dev] only, after its
+        # example and SPEC.md's table; no host name comes from the environment). Written into [clients.dev] only, after its
         # `widen` line. Without the variable nothing is written: the file is what it always was.
         if [ -n "${HOSTSIDE_HOLD_PROFILES:-}" ]; then
             : > /tmp/dev-profiles.toml
@@ -945,7 +945,7 @@ print(line + " }")
                 fi
             done
             awk 'BEGIN { inside = 0 }
-                 /^\[/ { inside = ($0 == "[agents.dev]") }
+                 /^\[/ { inside = ($0 == "[clients.dev]") }
                  { print }
                  inside && $0 == "widen = \"own-profiles\"" { while ((getline l < "/tmp/dev-profiles.toml") > 0) print l }' \
                 /etc/hostside/config.toml > /tmp/config.toml.new
@@ -955,19 +955,19 @@ print(line + " }")
         # HOSTSIDE_CLAUDE_BIN: the CLI as a guest's client of the model route (the stand-in) and of tools.mcp.
         if [ -e /host/claude ]; then
             cat >> /etc/hostside/config.toml <<'EOF'
-[agents.dev.grants."model.messages"]
-[agents.dev.grants."model.count_tokens"]
+[clients.dev.grants."model.messages"]
+[clients.dev.grants."model.count_tokens"]
 EOF
         fi
         unset dev_read dev_work dev_agent_set dev_bundle dev_secret_env
     fi
 
-    # HOSTSIDE_CLAUDE_BIN: the agent that runs the CLI, with the bundle that holds it and the two model grants.
+    # HOSTSIDE_CLAUDE_BIN: the client that runs the CLI, with the bundle that holds it and the two model grants.
     if [ -e /host/claude ]; then
         mkdir -p /run/hostside/claudebot
         cat >> /etc/hostside/config.toml <<'EOF'
 
-[agents.claudebot]
+[clients.claudebot]
 budget = "smoke"
 listen = { kind = "unix", path = "/run/hostside/claudebot/api.sock", uid = "root" }
 widen = "tighten-only"
@@ -977,16 +977,16 @@ mem_mib_default = 1024
 disk_mib_default = 2048
 bundle = "claude-bundle"
 
-[agents.claudebot.grants."model.messages"]
-[agents.claudebot.grants."model.count_tokens"]
+[clients.claudebot.grants."model.messages"]
+[clients.claudebot.grants."model.count_tokens"]
 EOF
     fi
 
-    # HOSTSIDE_LIVE_CHECK: the agent scripts/cap_live_check.py makes its sandbox as. Its socket admits
-    # a uid that is not root's, as a deployed agent's does, so that the script's --as-user is
-    # run for real; its grants are what the live check asks of the test agent (and a fetch of the
+    # HOSTSIDE_LIVE_CHECK: the client scripts/cap_live_check.py makes its sandbox as. Its socket admits
+    # a uid that is not root's, as a deployed client's does, so that the script's --as-user is
+    # run for real; its grants are what the live check asks of the test client (and a fetch of the
     # slow repository, for a clone that lasts long enough to be cut). The socket's directory
-    # is the agent's group's, as a client line of hostside-clients.conf makes one; the socket
+    # is the client's group's, as a client line of hostside-clients.conf makes one; the socket
     # (0660) is given that group in run_live_check, since this container has no CAP_FSETID
     # to make the directory setgid with.
     HOSTSIDE_LIVE_UID=930003
@@ -996,7 +996,7 @@ EOF
         chmod 0750 /run/hostside/livecheck
         cat >> /etc/hostside/config.toml <<'EOF'
 
-[agents.livecheck]
+[clients.livecheck]
 budget = "smoke"
 listen = { kind = "unix", path = "/run/hostside/livecheck/api.sock", uid = 930003 }
 widen = "tighten-only"
@@ -1005,23 +1005,23 @@ extend_max_ms = 300000
 mem_mib_default = 512
 disk_mib_default = 1024
 
-[agents.livecheck.grants."git.fetch"]
+[clients.livecheck.grants."git.fetch"]
 scope = { repos = ["test-org/test-repo", "test-org/slow-repo"] }
-[agents.livecheck.grants."git.push"]
+[clients.livecheck.grants."git.push"]
 scope = { repos = ["test-org/test-repo"] }
-[agents.livecheck.grants."github.pr"]
+[clients.livecheck.grants."github.pr"]
 scope = { repos = ["test-org/test-repo"] }
-[agents.livecheck.grants."github.pr.read"]
+[clients.livecheck.grants."github.pr.read"]
 scope = { repos = ["test-org/test-repo"] }
-[agents.livecheck.grants."github.pr.reviews"]
+[clients.livecheck.grants."github.pr.reviews"]
 scope = { repos = ["test-org/test-repo"] }
-[agents.livecheck.grants."github.pr.review-comments"]
+[clients.livecheck.grants."github.pr.review-comments"]
 scope = { repos = ["test-org/test-repo"] }
-[agents.livecheck.grants."github.pr.comments"]
+[clients.livecheck.grants."github.pr.comments"]
 scope = { repos = ["test-org/test-repo"] }
-[agents.livecheck.grants."github.pr.comment"]
+[clients.livecheck.grants."github.pr.comment"]
 scope = { repos = ["test-org/test-repo"] }
-[agents.livecheck.grants."github.pr.close"]
+[clients.livecheck.grants."github.pr.close"]
 scope = { repos = ["test-org/test-repo"] }
 EOF
     fi
@@ -1257,11 +1257,11 @@ EOF
 
     # HOSTSIDE_HOLD: the gateway's side of the two MCP paths (docs/cap.md, *A local stack to develop a
     # consumer against*). The names are this stack's own, not a recommended interface.
-    #   host leg   agent `dev` here, the caller on the host: its socket /hold/dev/cap.sock, and
+    #   host leg   caller `dev` here, the caller on the host: its socket /hold/dev/cap.sock, and
     #              `jira.mcp`, one route (POST, and DELETE: a DELETE may carry a body, and
     #              this one carries none) to the `mcp` upstream, which holds the bearer token.
     #   guest leg  `tools.mcp`, a `backend` to /hold/dev/tool.sock, a server the host's caller
-    #              runs there; the broker's agent `dev` may grant it to a sandbox (set `tools`).
+    #              runs there; the broker's client `dev` may grant it to a sandbox (set `tools`).
     # Nothing need listen on tool.sock for the gateway to start: a call is then `upstream_error`.
     if [ -n "${HOSTSIDE_HOLD:-}" ]; then
         if [ -n "${HOSTSIDE_HOLD_MCP_BASE:-}" ]; then
@@ -1307,7 +1307,7 @@ allow_prefixes = ["/mcp"]
 ceiling = { per_day = 10000, per_minute = 600, concurrent = 4, body_max_bytes = 4194304, response_max_bytes = 8388608 }
 
 # The host's caller, admitted by SO_PEERCRED as the broker's dev is: the same uid. [host_callers.<name>]
-# is the name since 2026-12-06 (the old one, [agents.<name>], is still read, with a warning).
+# is the name since 2026-12-06 (the old one, [clients.<name>], is still read, with a warning).
 [host_callers.dev]
 listen = { path = "/hold/dev/cap.sock", uid = $HOSTSIDE_HOLD_UID }
 
@@ -1325,7 +1325,7 @@ EOF
         unset mcp_base mcp_private
         # The code host, in the menu's words (so that a check can ask the gateway), and, with HOSTSIDE_HOLD_GH_*,
         # GitHub itself in place of the stand-in: the one `gh` upstream the menu has, which the proof's other
-        # agents (not run in a held stack) share, is rewritten in place, so that the menu is as it was
+        # clients (not run in a held stack) share, is rewritten in place, so that the menu is as it was
         # in every other word. No api_base or git_base is left: the defaults are GitHub's own, and with no
         # allow_private nor ca_file the address rule, TLS and the public roots apply as for any real upstream.
         if [ -n "${HOSTSIDE_HOLD_GH_APP_ID:-}" ]; then
@@ -1569,14 +1569,14 @@ SHEOF
     claude_arg=()
     if [ -e /host/claude ]; then
         wait_ready hostsided "$BROKER_PID" 50 /run/hostside/claudebot/api.sock
-        claude_arg=(--claude-agent-sock /run/hostside/claudebot/api.sock)
+        claude_arg=(--claude-client-sock /run/hostside/claudebot/api.sock)
     fi
     python3 /host/scripts/cap_smoke.py \
         --sock /run/hostside/nocap/api.sock \
-        --cap-agent-sock /run/hostside/captest/api.sock \
+        --cap-client-sock /run/hostside/captest/api.sock \
         --control-sock /run/hostside/control/api.sock \
-        --bundle-agent-sock /run/hostside/bundlebot/api.sock \
-        --daemon-agent-sock /run/hostside/daemonbot/api.sock \
+        --bundle-client-sock /run/hostside/bundlebot/api.sock \
+        --daemon-client-sock /run/hostside/daemonbot/api.sock \
         --hostside-gateway-restart /tmp/hostside-gateway-start.sh \
         --mock-url "http://127.0.0.1:$MOCK_PORT" \
         --mock-root "$MOCK_HOME/repos" \
@@ -1603,8 +1603,8 @@ run_hold() {
     wait_ready hostsided "$BROKER_PID" 50 /hold/dev/api.sock
     # Until this chown the sockets are not open to anyone: the broker's and the gateway's listeners
     # themselves admit one uid alone, HOSTSIDE_HOLD_UID, by SO_PEERCRED on every accept (crates/broker/src/lib.rs,
-    # the `accept` that compares `c.uid()` with the agent's; crates/cap-gateway/src/lib.rs, the host
-    # agents' loop, `cred.uid() == uid`), and the directory is the caller's, group the gateway's, mode 0770.
+    # the `accept` that compares `c.uid()` with the client's; crates/cap-gateway/src/lib.rs, the host
+    # callers' loop, `cred.uid() == uid`), and the directory is the caller's, group the gateway's, mode 0770.
     # The chown is for the caller's own connect() to be allowed by the file's mode, not for its admission.
     chown "$HOSTSIDE_HOLD_UID" /hold/dev/api.sock
     chmod 0600 /hold/dev/api.sock
@@ -1641,7 +1641,7 @@ protected  refs/heads/main, refs/heads/master, ${HOSTSIDE_HOLD_PROTECTED_REFS//,
     if [ -e /host/claude ]; then
         sets_text="$sets_text
            think = read + tools.mcp + model.messages + model.count_tokens   (HOSTSIDE_CLAUDE_BIN: no git.push, no github.pr, comment, close or update: a workspace while the agent works)
-           agent = work + tools.mcp + model.messages + model.count_tokens   (HOSTSIDE_CLAUDE_BIN: agent dev has the bundle /opt/bundle/claude, the CLI;
+           agent = work + tools.mcp + model.messages + model.count_tokens   (HOSTSIDE_CLAUDE_BIN: client dev has the bundle /opt/bundle/claude, the CLI;
                    the model route is the one above; the stand-in also scripts a tool_use for a tool named *whoami and then echoes the tool_result)"
     fi
     grants_text="git.fetch git.push github.pr github.pr.read github.pr.reviews github.pr.review-comments
@@ -1655,12 +1655,12 @@ protected  refs/heads/main, refs/heads/master, ${HOSTSIDE_HOLD_PROTECTED_REFS//,
     fi
     local mcp_what="the stand-in, scripts/mock_mcp.py, on 127.0.0.1:$MCP_PORT in the container"
     [ -z "${HOSTSIDE_HOLD_MCP_BASE:-}" ] || mcp_what="$HOSTSIDE_HOLD_MCP_BASE (HOSTSIDE_HOLD_MCP_BASE; the token is the file of HOSTSIDE_HOLD_MCP_TOKEN_FILE)"
-    # HOSTSIDE_HOLD_HOST_PR=1: what else the host agent holds, said after the host leg's own lines (nothing is added when it is not set).
+    # HOSTSIDE_HOLD_HOST_PR=1: what else the host caller holds, said after the host leg's own lines (nothing is added when it is not set).
     local host_pr_text=""
     if [ "${HOSTSIDE_HOLD_HOST_PR:-}" = 1 ]; then
         local host_pr_repos=${HOSTSIDE_HOLD_GH_REPO:-test-org/test-repo}
         host_pr_text="
-the host agent also holds (HOSTSIDE_HOLD_HOST_PR=1; you call it on the gateway as above, over cap.sock):
+the host caller also holds (HOSTSIDE_HOLD_HOST_PR=1; you call it on the gateway as above, over cap.sock):
 capability github.pr: POST http://localhost/call/github.pr/repos/<owner>/<repo>/pulls opens a pull request
            scope: repos ${host_pr_repos//,/, }, a head under ${HOSTSIDE_HOLD_GH_BRANCH_PREFIX:-bot/} (what the broker's dev gives a sandbox for github.pr)
            and nothing else of the code host: no git.push, no github.pr.comment, .close or read. The push stays a sandbox's."
@@ -1669,7 +1669,7 @@ capability github.pr: POST http://localhost/call/github.pr/repos/<owner>/<repo>/
     cat <<EOF
 === HELD-OPEN STACK: up ===
 socket     $HOSTSIDE_HOLD_HOST_DIR/dev/api.sock   (the broker's API; the caller is uid $HOSTSIDE_HOLD_UID, by SO_PEERCRED)
-agent      dev   (budget dev: ${HOSTSIDE_HOLD_RUNNING_MAX:-2} running, 2 vCPUs each; $(( ${HOSTSIDE_HOLD_KEPT_MAX:-2} + ${HOSTSIDE_HOLD_RUNNING_MAX:-2} )) sandboxes, ${HOSTSIDE_HOLD_KEPT_MAX:-2} persistent; HOSTSIDE_HOLD_RUNNING_MAX, HOSTSIDE_HOLD_KEPT_MAX)
+client     dev   (budget dev: ${HOSTSIDE_HOLD_RUNNING_MAX:-2} running, 2 vCPUs each; $(( ${HOSTSIDE_HOLD_KEPT_MAX:-2} + ${HOSTSIDE_HOLD_RUNNING_MAX:-2} )) sandboxes, ${HOSTSIDE_HOLD_KEPT_MAX:-2} persistent; HOSTSIDE_HOLD_RUNNING_MAX, HOSTSIDE_HOLD_KEPT_MAX)
 sizes      dev's ceilings: ${HOSTSIDE_HOLD_MEM_MB_MAX:-1024} MB memory, ${HOSTSIDE_HOLD_DISK_MB_MAX:-4096} MB disk, 2 vCPUs (HOSTSIDE_HOLD_MEM_MB_MAX, HOSTSIDE_HOLD_DISK_MB_MAX; a create asks, its default stays 512 / 1024)
            a guest's disk is a sparse file: it grows in this container's filesystem as the guest writes, so the real limit is the host's disk under it, not df here
 session    the broker's ceiling is $((${HOSTSIDE_HOLD_SESSION_MS:-1800000} / 1000)) s from the latest create or resume (HOSTSIDE_HOLD_SESSION_MAX_SECS; timeout_max_ms);
@@ -1693,7 +1693,7 @@ capability jira.mcp: POST and DELETE http://localhost/call/jira.mcp$HOSTSIDE_HOL
 upstream   $mcp_what$host_pr_text
 MCP, the guest leg (a guest calls a server that you run on the host):
 capability tools.mcp: GET, POST and DELETE .../call/tools.mcp/mcp from a guest (under /mcp), which holds it by grant set tools;
-           your server is sent Capability-Agent (dev), Capability-Caller (vm), Capability-Sandbox, Capability-Session, Capability-Name,
+           your server is sent Capability-Client (dev), Capability-Caller (vm), Capability-Sandbox, Capability-Session, Capability-Name,
            and Capability-Scope when the grant has one (it has none here), and the caller's other headers but Authorization and the like
 gateway uid $HOSTSIDE_CAP_UID
 profiles   $profiles_text
@@ -1771,7 +1771,7 @@ SHEOF
     # shellcheck disable=SC2086
     PATH=/tmp/live-bin:$PATH python3 -I /host/scripts/cap_live_check.py \
         --stand-in \
-        --agent-sock /run/hostside/livecheck/api.sock \
+        --client-sock /run/hostside/livecheck/api.sock \
         --as-user "$HOSTSIDE_LIVE_UID" \
         --control-sock /run/hostside/control/api.sock \
         --repo test-org/test-repo \

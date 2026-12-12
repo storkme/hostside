@@ -42,9 +42,9 @@ pub mod cap {
     ];
 }
 
-/// The scope a cap has: the agent's own, or its cap group's.
+/// The scope a cap has: the client's own, or its cap group's.
 pub mod scope {
-    pub const AGENT: &str = "agent";
+    pub const CLIENT: &str = "client";
     pub const GROUP: &str = "group";
 }
 
@@ -120,7 +120,7 @@ impl std::ops::DerefMut for BrokerError {
 
 /// Every code a refused call carries, wherever it is made (here, `rules`,
 /// `api`, `control`), for `hostside_refusals_total`: each is there at
-/// 0 for every agent from the start, so a rule's `increase()` sees a code's
+/// 0 for every client from the start, so a rule's `increase()` sees a code's
 /// first refusal. `new` holds a new code to this list. `broker_stream_cap`
 /// is not one: it is a stream's last line, never a call's refusal, and
 /// `hostside_stream_truncated_total` counts it.
@@ -165,7 +165,7 @@ impl BrokerError {
             grant: None,
         }))
     }
-    /// An operator's stop holds the sandbox: the agent may neither resume nor
+    /// An operator's stop holds the sandbox: the client may neither resume nor
     /// delete it until the operator releases it.
     pub fn held() -> Self {
         Self::new(
@@ -174,7 +174,7 @@ impl BrokerError {
             "an operator stopped this sandbox and holds it; it can be resumed once the operator releases it",
         )
     }
-    /// The agent protected this sandbox: it may neither resume nor delete it until it
+    /// The client protected this sandbox: it may neither resume nor delete it until it
     /// unprotects it.
     pub fn protected(name: &str) -> Self {
         Self::new(
@@ -228,7 +228,7 @@ impl BrokerError {
         Self::new(
             StatusCode::NOT_FOUND,
             "broker_not_found",
-            format!("no such {what} for this agent"),
+            format!("no such {what} for this client"),
         )
     }
     /// `GET …/commands/daemon/logs` of a sandbox with no daemon log to read: none is
@@ -238,7 +238,7 @@ impl BrokerError {
         Self::new(
             StatusCode::NOT_FOUND,
             "broker_not_found",
-            "this sandbox has no daemon log: its agent has no daemon_entrypoint, or its guest's agent is from before the daemon's log",
+            "this sandbox has no daemon log: its client has no daemon_entrypoint, or its guest's agent is from before the daemon's log",
         )
     }
     pub fn no_such_file() -> Self {

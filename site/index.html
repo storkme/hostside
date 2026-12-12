@@ -765,7 +765,7 @@ sw-dev-2   stopped   deny-all  yes   bench</div>
       </div>
       <div class="caps">
         <p class="cap on" data-t="run">Runs in its own kernel. stdout and stderr stream back to yours; <code>run</code> exits with the command's status.</p>
-        <p class="cap" data-t="ls">List running and kept sandboxes across your agent, like <code>docker ps</code>. Use <code>show</code> for full limits and grants.</p>
+        <p class="cap" data-t="ls">List running and kept sandboxes across your client, like <code>docker ps</code>. Use <code>show</code> for full limits and grants.</p>
         <p class="cap" data-t="shell">An interactive shell in the sandbox, like <code>ssh</code>. <code>--sudo</code> for root.</p>
         <p class="cap" data-t="detach">Runs on after you hang up. Wait on it, read its logs or kill it, by id.</p>
         <p class="cap" data-t="cp">Files in as one tar.gz, directories and all. One file out.</p>
@@ -981,7 +981,7 @@ sw-dev-2   stopped   deny-all  yes   bench</div>
           </div>
           <p class="hb-cap">Your tooling: the <code>hostside</code> CLI, curl, anything that speaks HTTP over a socket.</p>
         </div>
-        <i class="hb-wire w1" aria-hidden="true"><span>a Unix socket per agent</span></i>
+        <i class="hb-wire w1" aria-hidden="true"><span>a Unix socket per client</span></i>
         <div class="hb-progs">
           <div class="bin up" tabindex="0"><b>hostsided</b><span>the API and the records</span>
             <div class="tip" role="tooltip">The <code>/v1</code> API your tooling calls. Caps, the usage ledger and the private audit, in SQLite; the sweep of orphaned and expired sandboxes. It dials nothing on the network. <a href="https://github.com/storkme/hostside/tree/main/crates/broker">The code</a></div>

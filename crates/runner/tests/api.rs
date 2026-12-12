@@ -1915,7 +1915,7 @@ async fn cap_lifecycle_grants_swap_restart_sync_eof_and_usage_caps() {
 
     // Cap-enabled guest takes cap_front_mem_mib (32 MiB) and registers slot BEFORE boot.
     let cap_body = format!(
-        r#"{{"id":"v-cap","vcpus":1,"mem_mib":256,"disk":{{"new_mib":32}},"deadline_ms":{deadline},"cap_enabled":true,"principal":{{"agent":"agent-b","sandbox":"sw-agent-b-1","session":"s-9"}},"grants":{{"git.push":{{"scope":{{"repo":"acme/app"}}}}}}}}"#
+        r#"{{"id":"v-cap","vcpus":1,"mem_mib":256,"disk":{{"new_mib":32}},"deadline_ms":{deadline},"cap_enabled":true,"principal":{{"client":"agent-b","sandbox":"sw-agent-b-1","session":"s-9"}},"grants":{{"git.push":{{"scope":{{"repo":"acme/app"}}}}}}}}"#
     );
     let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&cap_body), &[]);
     assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
@@ -1981,7 +1981,7 @@ async fn cap_lifecycle_grants_swap_restart_sync_eof_and_usage_caps() {
 
     // Start v-cap again, then stop it and verify a separate CapRegistry drop wipes active slots on EOF.
     let start_cap = format!(
-        r#"{{"vcpus":1,"mem_mib":256,"deadline_ms":{},"cap_enabled":true,"principal":{{"agent":"agent-b","sandbox":"sw-agent-b-1","session":"s-10"}},"grants":{{"git.push":{{}}}}}}"#,
+        r#"{{"vcpus":1,"mem_mib":256,"deadline_ms":{},"cap_enabled":true,"principal":{{"client":"agent-b","sandbox":"sw-agent-b-1","session":"s-10"}},"grants":{{"git.push":{{}}}}}}"#,
         now_ms() + 60_000
     );
     let (status, _, _) = http(&sock, "POST", "/v1/vms/v-cap/start", Some(&start_cap), &[]);
@@ -2005,7 +2005,7 @@ async fn cap_lifecycle_grants_swap_restart_sync_eof_and_usage_caps() {
     reg2.set(
         2,
         920002,
-        hostside_runner::cap::Principal { agent: "agent-b".into(), sandbox: "sw-agent-b-2".into(), session: "s-11".into() },
+        hostside_runner::cap::Principal { client: "agent-b".into(), sandbox: "sw-agent-b-2".into(), session: "s-11".into() },
         serde_json::json!({"git.push":{}}),
     )
     .await
@@ -2044,7 +2044,7 @@ async fn cap_menu_refusal_aborts_boot_and_slot_stays_or_cap_front_quarantine_cle
 
     // 1. Menu refusal on create aborts boot, leaves no dir, frees slot.
     let bad_create = format!(
-        r#"{{"id":"v-bad","vcpus":1,"mem_mib":256,"disk":{{"new_mib":32}},"deadline_ms":{},"cap_enabled":true,"principal":{{"agent":"a","sandbox":"s","session":"1"}},"grants":{{"bad.cap":{{}}}}}}"#,
+        r#"{{"id":"v-bad","vcpus":1,"mem_mib":256,"disk":{{"new_mib":32}},"deadline_ms":{},"cap_enabled":true,"principal":{{"client":"a","sandbox":"s","session":"1"}},"grants":{{"bad.cap":{{}}}}}}"#,
         now_ms() + 60_000
     );
     let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&bad_create), &[]);
@@ -2064,7 +2064,7 @@ async fn cap_menu_refusal_aborts_boot_and_slot_stays_or_cap_front_quarantine_cle
         b.ignore_kill = true;
     });
     let ok1 = format!(
-        r#"{{"id":"v-stuck-vm","vcpus":1,"mem_mib":256,"disk":{{"new_mib":32}},"deadline_ms":{},"cap_enabled":true,"principal":{{"agent":"a","sandbox":"s1","session":"1"}},"grants":{{"git.push":{{}}}}}}"#,
+        r#"{{"id":"v-stuck-vm","vcpus":1,"mem_mib":256,"disk":{{"new_mib":32}},"deadline_ms":{},"cap_enabled":true,"principal":{{"client":"a","sandbox":"s1","session":"1"}},"grants":{{"git.push":{{}}}}}}"#,
         now_ms() + 60_000
     );
     assert_eq!(http(&sock, "POST", "/v1/vms", Some(&ok1), &[]).0, 201);
@@ -2082,7 +2082,7 @@ async fn cap_menu_refusal_aborts_boot_and_slot_stays_or_cap_front_quarantine_cle
         b.cap_front_survives = true;
     });
     let ok2 = format!(
-        r#"{{"id":"v-stuck-cf","vcpus":1,"mem_mib":256,"disk":{{"new_mib":32}},"deadline_ms":{},"cap_enabled":true,"principal":{{"agent":"a","sandbox":"s2","session":"2"}},"grants":{{"git.push":{{}}}}}}"#,
+        r#"{{"id":"v-stuck-cf","vcpus":1,"mem_mib":256,"disk":{{"new_mib":32}},"deadline_ms":{},"cap_enabled":true,"principal":{{"client":"a","sandbox":"s2","session":"2"}},"grants":{{"git.push":{{}}}}}}"#,
         now_ms() + 60_000
     );
     assert_eq!(http(&sock, "POST", "/v1/vms", Some(&ok2), &[]).0, 201);
@@ -2100,7 +2100,7 @@ async fn cap_menu_refusal_aborts_boot_and_slot_stays_or_cap_front_quarantine_cle
         b.proxy_survives = true;
     });
     let ok3 = format!(
-        r#"{{"id":"v-stuck-px","vcpus":1,"mem_mib":256,"disk":{{"new_mib":32}},"deadline_ms":{},"cap_enabled":true,"principal":{{"agent":"a","sandbox":"s3","session":"3"}},"grants":{{"git.push":{{}}}}}}"#,
+        r#"{{"id":"v-stuck-px","vcpus":1,"mem_mib":256,"disk":{{"new_mib":32}},"deadline_ms":{},"cap_enabled":true,"principal":{{"client":"a","sandbox":"s3","session":"3"}},"grants":{{"git.push":{{}}}}}}"#,
         now_ms() + 60_000
     );
     assert_eq!(http(&sock, "POST", "/v1/vms", Some(&ok3), &[]).0, 201);
@@ -2139,7 +2139,7 @@ async fn a_refused_grant_is_answered_with_its_name_and_word_only_from_the_call_s
     limits.halt_ack_secs = 1;
     let (dir, rt, fake, server, sock) = setup_with_cap("cap-refused", limits, 2, reg_sock, front_sock);
     let dl = now_ms() + 60_000;
-    let principal = r#""principal":{"agent":"a","sandbox":"s","session":"1"}"#;
+    let principal = r#""principal":{"client":"a","sandbox":"s","session":"1"}"#;
     let create = |id: &str, grants: &str| {
         format!(r#"{{"id":"{id}","vcpus":1,"mem_mib":256,"disk":{{"new_mib":32}},"deadline_ms":{dl},"cap_enabled":true,{principal},"grants":{grants}}}"#)
     };
@@ -2218,7 +2218,7 @@ async fn end_clears_cap_registry_and_revokes_before_halt_grace() {
     // Guest ignores halt so `end()` spends 2 s in halt_grace before killing & finishing.
     fake.set(|b| b.ignore_halt = true);
     let body = format!(
-        r#"{{"id":"v-early","vcpus":1,"mem_mib":256,"disk":{{"new_mib":32}},"deadline_ms":{},"cap_enabled":true,"principal":{{"agent":"agent-a","sandbox":"sb-1","session":"s-1"}},"grants":{{"git.push":{{}}}}}}"#,
+        r#"{{"id":"v-early","vcpus":1,"mem_mib":256,"disk":{{"new_mib":32}},"deadline_ms":{},"cap_enabled":true,"principal":{{"client":"agent-a","sandbox":"sb-1","session":"s-1"}},"grants":{{"git.push":{{}}}}}}"#,
         now_ms() + 60_000
     );
     assert_eq!(http(&sock, "POST", "/v1/vms", Some(&body), &[]).0, 201);
@@ -2279,7 +2279,7 @@ async fn an_end_whose_clear_is_never_answered_says_its_counts_were_lost() {
 
     for (id, grants) in [("v-granted", r#"{"git.push":{}}"#), ("v-ungranted", "{}")] {
         let body = format!(
-            r#"{{"id":"{id}","vcpus":1,"mem_mib":256,"disk":{{"new_mib":32}},"deadline_ms":{},"cap_enabled":true,"principal":{{"agent":"agent-a","sandbox":"sb-1","session":"s-1"}},"grants":{grants}}}"#,
+            r#"{{"id":"{id}","vcpus":1,"mem_mib":256,"disk":{{"new_mib":32}},"deadline_ms":{},"cap_enabled":true,"principal":{{"client":"agent-a","sandbox":"sb-1","session":"s-1"}},"grants":{grants}}}"#,
             now_ms() + 60_000
         );
         assert_eq!(http(&sock, "POST", "/v1/vms", Some(&body), &[]).0, 201, "{id}");
@@ -2325,7 +2325,7 @@ async fn principal_validation_and_set_grants_revoke_semantics_and_f18() {
 
     // F-22: principal fields reject empty, CR/LF, whitespace, non-ASCII, and > 128 bytes.
     let overlong = "a".repeat(129);
-    for bad_agent in ["", "bad\nline", "bad\rline", "has space", "café", &overlong] {
+    for bad_client in ["", "bad\nline", "bad\rline", "has space", "café", &overlong] {
         let bad_body = serde_json::json!({
             "id": "v-pbad",
             "vcpus": 1,
@@ -2333,17 +2333,17 @@ async fn principal_validation_and_set_grants_revoke_semantics_and_f18() {
             "disk": { "new_mib": 32 },
             "deadline_ms": dl,
             "cap_enabled": true,
-            "principal": { "agent": bad_agent, "sandbox": "sb-1", "session": "s-1" },
+            "principal": { "client": bad_client, "sandbox": "sb-1", "session": "s-1" },
             "grants": {}
         })
         .to_string();
         let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&bad_body), &[]);
-        assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (400, "bad_request"), "{bad_agent:?}");
+        assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (400, "bad_request"), "{bad_client:?}");
     }
 
     // Create a valid cap-enabled guest with `git.push`.
     let ok_body = format!(
-        r#"{{"id":"v-g","vcpus":1,"mem_mib":256,"disk":{{"new_mib":32}},"deadline_ms":{dl},"cap_enabled":true,"principal":{{"agent":"agent-a","sandbox":"sb-1","session":"s-1"}},"grants":{{"git.push":{{"scope":"a"}}}}}}"#
+        r#"{{"id":"v-g","vcpus":1,"mem_mib":256,"disk":{{"new_mib":32}},"deadline_ms":{dl},"cap_enabled":true,"principal":{{"client":"agent-a","sandbox":"sb-1","session":"s-1"}},"grants":{{"git.push":{{"scope":"a"}}}}}}"#
     );
     assert_eq!(http(&sock, "POST", "/v1/vms", Some(&ok_body), &[]).0, 201);
     assert_eq!(fake.state.cap_revokes.load(Ordering::SeqCst), 0);
@@ -2404,7 +2404,7 @@ fn empty_grants_fast_path_works_without_cap_config() {
 
     // cap_enabled = true fails cleanly when runner has no cap_* configured: `no_capabilities`, its own code.
     let bad = format!(
-        r#"{{"id":"v-nocap","vcpus":1,"mem_mib":256,"disk":{{"new_mib":32}},"deadline_ms":{},"cap_enabled":true,"principal":{{"agent":"a","sandbox":"s","session":"1"}},"grants":{{"git.push":{{}}}}}}"#,
+        r#"{{"id":"v-nocap","vcpus":1,"mem_mib":256,"disk":{{"new_mib":32}},"deadline_ms":{},"cap_enabled":true,"principal":{{"client":"a","sandbox":"s","session":"1"}},"grants":{{"git.push":{{}}}}}}"#,
         now_ms() + 60_000
     );
     let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&bad), &[]);
@@ -2424,7 +2424,7 @@ fn empty_grants_fast_path_works_without_cap_config() {
 
     // The same of a `start`: the guest stays stopped, and nothing of the grants is the answer.
     let start = format!(
-        r#"{{"vcpus":1,"mem_mib":256,"deadline_ms":{},"cap_enabled":true,"principal":{{"agent":"a","sandbox":"s","session":"2"}},"grants":{{"git.push":{{}}}}}}"#,
+        r#"{{"vcpus":1,"mem_mib":256,"deadline_ms":{},"cap_enabled":true,"principal":{{"client":"a","sandbox":"s","session":"2"}},"grants":{{"git.push":{{}}}}}}"#,
         now_ms() + 60_000
     );
     let (status, _, body) = http(&sock, "POST", "/v1/vms/v-ok/start", Some(&start), &[]);

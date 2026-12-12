@@ -5,7 +5,7 @@
     python3 scripts/cli_live_check.py --dir "$HOSTSIDE_HOLD_DIR" [--bin target/release/hostside]
     touch "$HOSTSIDE_HOLD_DIR/stop"                                                              # ends the stack
 
-The client is agent `dev` on $HOSTSIDE_HOLD_DIR/dev/api.sock. The script makes one kept sandbox, drives each command and
+The client is client `dev` on $HOSTSIDE_HOLD_DIR/dev/api.sock. The script makes one kept sandbox, drives each command and
 checks what it printed and how it exited, then deletes the sandbox whatever happened. The shell is driven through a
 pseudo-terminal of the script's own (python's pty module), as a person's terminal would: it reads the prompt, asks
 `stty size`, resizes the terminal and asks again, interrupts a `sleep` with Ctrl-C, ends with `exit 3` and checks
@@ -252,7 +252,7 @@ def main():
         st, out, err = hs("--version")
         print(f"# {out.strip()} against {sock}", flush=True)
         st, out, err = hs("status")
-        check(st == 0 and "dev" in out, "status: the agent's caps and usage", err)
+        check(st == 0 and "dev" in out, "status: the client's caps and usage", err)
         st, out, err = hs("new", "--task", "cli-live", "--keep", "--grant-set", "read", "--timeout", "20m", "--mem", "1G")
         box = out.strip()
         check(st == 0 and box.startswith("sw-dev-"), "new: a kept sandbox with a grant set, its name printed", f"{st} {out} {err}")
@@ -359,7 +359,7 @@ def main():
         st, out, err = hs("extend", box, "5m")
         check(st == 0 and "expires in" in out, "extend", f"{st} {out} {err}")
         st, out, err = hs("extend", box)
-        check(st == 0 or "broker_quota" in err, "extend with no duration: the agent's extend cap", f"{st} {out} {err}")
+        check(st == 0 or "broker_quota" in err, "extend with no duration: the client's extend cap", f"{st} {out} {err}")
         st, out, err = hs("stop", box)
         check(st == 0 and out.startswith(f"{box} stopped") and "ran" in out, "stop: what the session used", f"{st} {out} {err}")
         st, out, err = hs("run", box, "--", "true")

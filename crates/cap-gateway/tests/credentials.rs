@@ -362,7 +362,7 @@ impl Rig {
 
     /// Registers this process's uid as slot 3, as the runner would a guest's front.
     async fn grant(&self, grants: Value) -> Result<u64, SetError> {
-        let principal = Principal { agent: "agent-a".into(), sandbox: "sw-agent-a-7".into(), session: "s-41".into() };
+        let principal = Principal { client: "agent-a".into(), sandbox: "sw-agent-a-7".into(), session: "s-41".into() };
         self.reg.set(3, uid(), principal, grants).await
     }
 
@@ -653,7 +653,7 @@ async fn only_the_menus_headers_and_the_gateways_credential_reach_an_api() {
 
     // What comes back: the answer, without a cookie and without a header that claims to be the gateway's.
     assert_eq!(r.header("x-hub"), Some("1"));
-    for gone in ["set-cookie", "capability-refusal", "capability_agent", "authorization", "proxy-authorization"] {
+    for gone in ["set-cookie", "capability-refusal", "capability_client", "authorization", "proxy-authorization"] {
         assert!(r.header(gone).is_none(), "{gone} came back to the caller");
     }
 
@@ -1250,9 +1250,9 @@ async fn no_token_jwt_or_secret_reaches_a_caller_the_audit_the_metrics_or_the_lo
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_agent_on_the_host_holds_these_kinds_by_the_configs_word() {
+async fn a_client_on_the_host_holds_these_kinds_by_the_configs_word() {
     let rig = Rig::new().await;
-    // No slot is registered: the agent's grants are config's, by its socket.
+    // No slot is registered: the client's grants are config's, by its socket.
     let sock = rig.dir.path().join("agent-h.sock");
     let ask = |method: &'static str, path: &'static str, body: Vec<u8>| {
         let sock = sock.clone();
@@ -1274,11 +1274,11 @@ async fn an_agent_on_the_host_holds_these_kinds_by_the_configs_word() {
     assert_eq!(rig.hub.seen().len(), before);
 
     let page = ask("GET", "/_grants", Vec::new()).await.json();
-    assert_eq!((page["caller"].as_str(), page["agent"].as_str()), (Some("host"), Some("agent-h")));
+    assert_eq!((page["caller"].as_str(), page["client"].as_str()), (Some("host"), Some("agent-h")));
     assert_eq!(page["capabilities"]["hub.pr"]["limits"]["per_day"], 5);
     assert_eq!(page["capabilities"]["git.push"]["push"]["branch_prefix"], "bot/host/");
 
-    // A config that grants an agent what the menu does not admit is no config.
+    // A config that grants a client what the menu does not admit is no config.
     let text = config_text(rig.dir.path(), &rig.hub.authority(), false);
     for (from, to) in [
         ("branch_prefix = \"bot/host/\"", "branch_prefix = \"feature/\""),

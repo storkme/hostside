@@ -165,6 +165,8 @@ impl<'h> Rec<'h> {
         let old: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         if old != Value::Array(self.steps) {
             let got = repo().join(format!("target/contract-broker-{name}.json"));
+            // target/ is not there when CARGO_TARGET_DIR is elsewhere (a self-hosted runner).
+            std::fs::create_dir_all(got.parent().unwrap()).unwrap();
             std::fs::write(&got, text).unwrap();
             panic!(
                 "contract/broker/{name}.json no longer matches the broker (this run: {}); if the change \

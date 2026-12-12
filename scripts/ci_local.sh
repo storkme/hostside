@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# What CI runs, run here: the scrub check, the changelog check, the
-# workspace's tests and the guest agent's static build, exactly the `run:`
-# steps of .github/workflows/scrub.yml and .github/workflows/test.yml.
+# What CI runs, run here: the scrub check, the workspace's tests and the
+# guest agent's static build, exactly the `run:` steps of
+# .github/workflows/test.yml.
 #
 #   scripts/ci_local.sh
 #
@@ -11,14 +11,17 @@
 # step's result. Paste that line into the pull request. A run on a tree with
 # uncommitted changes says so and is not a record of any commit.
 #
-# Before anything runs, the workflows' own `run:` steps are compared with
+# Before anything runs, the workflow's own `run:` steps are compared with
 # the list below, word for word, so this script cannot drift from CI
 # unnoticed: a step that CI runs and this script does not (or the reverse)
-# stops it. The one step not repeated is the toolchain set-up (SETUP below,
-# matched exactly): this script does not change your toolchain, it checks
-# that the musl target is installed and says how to add it if not. Only
-# `run:` lines are compared: keep `env:`, `container:` and the like out of
-# the two workflows, or carry them here too.
+# stops it. Four steps are not repeated, each matched exactly: the toolchain
+# set-up (SETUP below; this script does not change your toolchain, it checks
+# that the musl target is installed and says how to add it if not), and the
+# three steps that only make a CI run do less or mark it (CI_ONLY below:
+# reusing a merged pull request's passed run, skipping the Rust steps for a
+# docs-only change, and the `reusable` mark). This script runs every step, every time. Only `run:` lines are
+# compared: keep `env:`, `container:` and the like off the steps this script
+# runs, or carry them here too.
 #
 # It needs an x86_64 Linux host (the guest agent is built for
 # x86_64-unknown-linux-musl, as CI's runner builds it). The last line also
@@ -39,20 +42,25 @@ set -uo pipefail
 cd "$(dirname "$0")/.." || exit 2
 
 SETUP="rustup toolchain install stable --profile minimal && rustup target add x86_64-unknown-linux-musl"
+CI_ONLY=(
+  "python3 scripts/ci_reuse.py"
+  "scripts/ci_changes.sh"
+  "git rev-parse HEAD^{tree}"
+)
 STEPS=(
   "scripts/scrub.sh"
   "scripts/changelog_check.sh"
   "python3 scripts/site/build.py --check"
   "python3 -m unittest scripts/site/test_build.py"
-  "cargo test --workspace --locked"
+  "cargo test --workspace --locked --profile ci"
   "cargo build --release --locked -p hostside-agent --target x86_64-unknown-linux-musl"
 )
 
-# The workflows' steps, one command a line. A multi-line step (`run: |`) is
+# The workflow's steps, one command a line. A multi-line step (`run: |`) is
 # not something this comparison can read, so it stops the script.
 workflow_steps() {
   local f
-  for f in .github/workflows/scrub.yml .github/workflows/test.yml; do
+  for f in .github/workflows/test.yml; do
     [ -r "$f" ] || { echo "ci_local: cannot read $f" >&2; return 2; }
     if grep -Eq '^[[:space:]]*-?[[:space:]]*run:[[:space:]]*[|>]' "$f"; then
       echo "ci_local: $f has a multi-line run step; this script compares single-line steps only" >&2
@@ -63,10 +71,12 @@ workflow_steps() {
 }
 
 ci=$(workflow_steps) || exit 2
-ci=$(printf '%s\n' "$ci" | grep -vxF -- "$SETUP")
+skip=(-e "$SETUP")
+for s in "${CI_ONLY[@]}"; do skip+=(-e "$s"); done
+ci=$(printf '%s\n' "$ci" | grep -vxF "${skip[@]}")
 mine=$(printf '%s\n' "${STEPS[@]}")
 if [ "$ci" != "$mine" ]; then
-  echo "ci_local: the workflows' steps and this script's differ (compared word for word); update SETUP or STEPS in $0" >&2
+  echo "ci_local: the workflow's steps and this script's differ (compared word for word); update SETUP, CI_ONLY or STEPS in $0" >&2
   diff <(printf '%s\n' "$mine") <(printf '%s\n' "$ci") | sed 's/^/ci_local:   /' >&2
   exit 2
 fi

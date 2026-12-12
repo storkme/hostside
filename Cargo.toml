@@ -38,3 +38,12 @@ tracing-subscriber = { version = "0.3", default-features = false }
 
 [profile.release]
 lto = true
+
+# CI's test build (`cargo test --profile ci`, .github/workflows/test.yml and
+# scripts/ci_local.sh): the dev profile with line tables only, so a panic's
+# backtrace still names file and line, and no incremental build. Smaller and
+# quicker to build than full debug info, which CI never reads.
+[profile.ci]
+inherits = "dev"
+debug = "line-tables-only"
+incremental = false

@@ -18,7 +18,7 @@
 # commit, so the trailer in any of its commits covers the whole branch. On main itself, and on a branch
 # with nothing new, there is nothing to compare and it passes.
 #
-# CI checks out the whole history for it (fetch-depth: 0 in scrub.yml), so the
+# CI checks out the whole history for it (fetch-depth: 0 in test.yml), so the
 # base branch and the merge base are there. Run locally, it uses your
 # origin/main as last fetched.
 #

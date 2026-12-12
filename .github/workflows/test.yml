@@ -1,57 +1,97 @@
-# The workspace's tests, on every pull request and every push to main: what
-# a stack of pull requests is merged on. GitHub's runner is an unprivileged user, as the
-# tests expect (the gateway, the proxy and the capability front each refuse
-# root). The guest's agent is also built static (musl), as image/build.sh
-# builds it. Nothing here holds a secret.
-# A change to docs alone (docs/, site/, scrub/, Markdown) does not run it: no test
-# reads those, but docs/quickstart.md, which crates/broker/tests/examples.rs reads,
-# so it and examples/ still do. Add any doc a test comes to read.
+# CI, on every pull request and every push to main, in one job: the scrub
+# check (no real host, address, email or secret lands in the repository; see
+# scrub/README.md), the changelog check, the site build's check and tests,
+# then the workspace's tests and the guest agent's static (musl) build, as
+# image/build.sh builds it. One job, because each job is billed as at least a
+# whole minute and the scrub steps take seconds. The runner is an unprivileged
+# user, as the tests expect (the gateway, the proxy and the capability front
+# each refuse root). Nothing here holds a secret.
+#
+# scripts/ci_local.sh runs the same `run:` steps on a machine of your own, all
+# of them, every time; it checks first that its list is still this file's.
+# Three steps are CI's alone and only make a run do less, or mark it:
+#   - scripts/ci_changes.sh: a change to docs alone (docs/, site/, scrub/,
+#     scripts/site/, Markdown; not docs/quickstart.md, which
+#     crates/broker/tests/examples.rs reads, nor examples/) runs the scrub
+#     steps and skips the Rust ones. On a pull request it also says whether
+#     the merge being tested has exactly the head's tree.
+#   - `reusable`, the last step: on a pull request whose run ran the Rust
+#     steps on exactly its head's tree, it runs, after every other step
+#     passed. It prints that tree.
+#   - scripts/ci_reuse.py, on a push to main: when the commit's tree is exactly
+#     its merged pull request's last head, and that head's `test` job passed
+#     with `reusable`, the push run reuses that result and runs nothing else.
+#     It prints the line `ci_reuse: reused pr=… head=… tree=… run=… check_run=…`.
+#
+# A deploy check outside this repository reads these steps' names through
+# the API: "Run cargo test --workspace…", "Run cargo build --release --locked
+# -p hostside-agent…", "Run python3 scripts/ci_reuse.py" and `reusable`. It
+# fails closed on a rename, so say so to whoever runs deploys before renaming.
+#
+# Where it runs: the repository variable SB_RUNNER names a self-hosted
+# runner's label; unset, GitHub's ubuntu-latest. A self-hosted runner keeps its
+# own CARGO_TARGET_DIR and CARGO_HOME between runs, so nothing here assumes the
+# target dir is in the workspace, and the cache step runs on GitHub's runners
+# only. The tests build with the `ci` profile (Cargo.toml): the dev profile
+# with line tables only for debug info, and no incremental build.
 name: test
 on:
   push:
     branches: [main]
-    paths: # docs-only changes skip the Rust tests; scrub.yml still runs on every change
-      - '**'
-      - '!docs/**'
-      - '!site/**'
-      - '!scrub/**'
-      - '!scripts/site/**'
-      - '!**.md'
-      - 'docs/quickstart.md' # crates/broker/tests/examples.rs reads it
-      - 'examples/**'
   pull_request:
-    paths: # docs-only changes skip the Rust tests; scrub.yml still runs on every change
-      - '**'
-      - '!docs/**'
-      - '!site/**'
-      - '!scrub/**'
-      - '!scripts/site/**'
-      - '!**.md'
-      - 'docs/quickstart.md' # crates/broker/tests/examples.rs reads it
-      - 'examples/**'
 
 # A pull request's branch is tested once, by its pull_request run, not a
 # second time by a push run; a newer commit on it cancels the run still going
-# for the older one. Hosted CI may not run; scripts/ci_local.sh runs the
-# same steps on a machine of your own.
+# for the older one.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
+  pull-requests: read # ci_reuse.py: the pull request a commit was merged from
+  checks: read # ci_reuse.py: whether that pull request's head passed
+  actions: read # ci_reuse.py: whether that run marked its tree `reusable`
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.SB_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      - run: rustup toolchain install stable --profile minimal && rustup target add x86_64-unknown-linux-musl
-      # Cargo's registry and target dir, keyed on the toolchain and Cargo.lock. Only main
-      # saves it; a pull request reads main's. A stale cache can slow a run, never pass one.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          fetch-depth: 0 # the changelog check compares the branch with its base
+      - id: reuse
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci_reuse.py
+      - id: changes
+        if: steps.reuse.outputs.reuse != 'true'
+        run: scripts/ci_changes.sh
+      - if: steps.reuse.outputs.reuse != 'true'
+        run: scripts/scrub.sh
+      - if: steps.reuse.outputs.reuse != 'true'
+        run: scripts/changelog_check.sh
+      - if: steps.reuse.outputs.reuse != 'true'
+        run: python3 scripts/site/build.py --check
+      - if: steps.reuse.outputs.reuse != 'true'
+        run: python3 -m unittest scripts/site/test_build.py
+      - if: steps.changes.outputs.rust == 'true'
+        run: rustup toolchain install stable --profile minimal && rustup target add x86_64-unknown-linux-musl
+      # Cargo's registry and target dir, keyed on the toolchain and Cargo.lock,
+      # on GitHub's runners only. Only main saves it; a pull request reads
+      # main's. A stale cache can slow a run, never pass one.
+      - if: steps.changes.outputs.rust == 'true' && runner.environment == 'github-hosted'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo test --workspace --locked
-      - run: cargo build --release --locked -p hostside-agent --target x86_64-unknown-linux-musl
+      - if: steps.changes.outputs.rust == 'true'
+        run: cargo test --workspace --locked --profile ci
+      - if: steps.changes.outputs.rust == 'true'
+        run: cargo build --release --locked -p hostside-agent --target x86_64-unknown-linux-musl
+      # The mark scripts/ci_reuse.py looks for: every step above ran and passed
+      # on exactly this pull request head's tree. Keep it the last step.
+      - name: reusable
+        if: github.event_name == 'pull_request' && steps.changes.outputs.rust == 'true' && steps.changes.outputs.head_tested == 'true'
+        run: git rev-parse HEAD^{tree}

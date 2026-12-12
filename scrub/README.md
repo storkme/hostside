@@ -3,7 +3,7 @@
 No real host, address, email or secret, and no word from a maintainer's private list, is committed here.
 `scripts/scrub.sh` checks every tracked file (and, from the pre-commit hook,
 everything staged); CI runs it on every push and pull request
-([.github/workflows/scrub.yml](../.github/workflows/scrub.yml)). It is a bash script of five checks.
+([.github/workflows/test.yml](../.github/workflows/test.yml), the scrub steps). It is a bash script of five checks.
 
 | check | refuses | allows |
 |---|---|---|

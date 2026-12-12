@@ -42,11 +42,15 @@ scripts/ci_local.sh
 ```
 
 It runs what CI runs (the scrub check, the tests, the guest agent's static
-build) and checks first that its list of steps is still the workflows'. Its
+build) and checks first that its list of steps is still the workflow's. Its
 last line names the commit and gives each step's result; paste it into the
 pull request. A run on a tree with uncommitted changes says so and does not
 count. Hosted CI runs on pull requests and on `main` only. When it cannot run,
-that line is what the pull request is merged on.
+that line is what the pull request is merged on. CI itself does less where it
+safely can: a push to `main` whose files are exactly its merged pull request's
+last head, which passed, reuses that result (its log says `ci_reuse: reused`),
+and a change to docs alone skips the Rust steps. The top of
+`.github/workflows/test.yml` says how.
 
 In a hostside sandbox the script refuses to start (exit 2): the image's Rust
 toolchain is on the guest's read-only root and has no
@@ -82,7 +86,7 @@ the change it records. Rows from the changelog's first commit say
 "backfilled" until they are changed. Locally the page shows a placeholder and
 no commit column.
 
-`scripts/changelog_check.sh`, part of the scrub workflow and of
+`scripts/changelog_check.sh`, part of CI (`.github/workflows/test.yml`) and of
 `ci_local.sh`, holds you to it. It fails a branch that changes a file that
 defines an interface (its list is at the top of the script) without changing
 CHANGELOG.md. When the change is invisible to anyone building on hostside (a

@@ -1646,6 +1646,14 @@ sandboxes run at once (its group's <code>max_running</code>) and how many it kee
 When one is set the two rows above use it in place of their 2 and their 4: <code>mem_budget_mib</code> = running x (the memory
 ceiling, or 1024, + 224), never under 3072, and <code>disks_max_bytes</code> = ((kept + running) x the disk ceiling, or 4096, + 10240
 MiB), if over 100 GiB. Memory is real: four running guests of 4096 MB are about 17 GB of the machine.</p>
+<p><code>HOSTSIDE_HOLD_ENVIRONMENTS_MAX</code> (1 to 16) sets how many environments <code>dev</code> may keep (its <code>environments_max</code>; an environment is
+the disk of a stopped kept sandbox, saved by <code>PUT /v1/environments/{name}</code> as a starting point a create can name). <code>dev</code> is
+<code>persistent_allowed</code> already, which keeping one needs. It is optional; set but empty is refused, and so is 0 (leave it unset
+for none); unset leaves the generated configs exactly as they were, with no <code>environments_max</code>, so <code>dev</code> may keep none. What
+has to follow is written only when it is set: <code>dev</code>'s <code>workspaces_max</code> is kept + running + environments (an environment's
+disk counts in it, so a smaller figure would leave room for fewer sandboxes), and <code>disks_max_bytes</code> counts those disks too:
+((kept + running + environments) x the disk ceiling, or 4096, + 10240 MiB), if over 100 GiB. The start check asserts the
+key (or its absence) and the sum.</p>
 <p><code>state_reserve_bytes</code> (512 MiB of the state filesystem's free space) is not changed. The proof's other clients share the
 runner's budget but run when <code>dev</code> does not. A guest's disk is a sparse file that grows in the container's filesystem as
 the guest writes: its real limit is the disk under it, not what <code>df</code> says in the container.

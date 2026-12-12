@@ -1814,6 +1814,15 @@ When one is set the two rows above use it in place of their 2 and their 4: `mem_
 ceiling, or 1024, + 224), never under 3072, and `disks_max_bytes` = ((kept + running) x the disk ceiling, or 4096, + 10240
 MiB), if over 100 GiB. Memory is real: four running guests of 4096 MB are about 17 GB of the machine.
 
+`HOSTSIDE_HOLD_ENVIRONMENTS_MAX` (1 to 16) sets how many environments `dev` may keep (its `environments_max`; an environment is
+the disk of a stopped kept sandbox, saved by `PUT /v1/environments/{name}` as a starting point a create can name). `dev` is
+`persistent_allowed` already, which keeping one needs. It is optional; set but empty is refused, and so is 0 (leave it unset
+for none); unset leaves the generated configs exactly as they were, with no `environments_max`, so `dev` may keep none. What
+has to follow is written only when it is set: `dev`'s `workspaces_max` is kept + running + environments (an environment's
+disk counts in it, so a smaller figure would leave room for fewer sandboxes), and `disks_max_bytes` counts those disks too:
+((kept + running + environments) x the disk ceiling, or 4096, + 10240 MiB), if over 100 GiB. The start check asserts the
+key (or its absence) and the sum.
+
 `state_reserve_bytes` (512 MiB of the state filesystem's free space) is not changed. The proof's other clients share the
 runner's budget but run when `dev` does not. A guest's disk is a sparse file that grows in the container's filesystem as
 the guest writes: its real limit is the disk under it, not what `df` says in the container.

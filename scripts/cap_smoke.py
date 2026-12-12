@@ -84,6 +84,37 @@ Drives a running hostsided + hostside-runner across seven phases (the seventh op
           a recorder in the guest to say what it asks for, then through the
           relay and the gateway to the stand-in.
 
+  Phase 8 (--env-client-sock; HS-88, HS-90): environments, on real guests, through the broker's HTTP API
+          alone: a kept sandbox that ran commands, wrote files and installed a Debian package it
+          built (with its profile at deny-all) is stopped and saved by PUT /v1/environments/{name}; the
+          object in every key, its `base` the SHA-256 of the guest image file the proof printed
+          (--image-sha256); the sandbox gone and a second PUT of it refused; a create from the
+          environment (its files and package, its defaults, its disk size, its origin in the
+          sandbox object, the list and /v1/status); a grown copy (a larger disk_mib: a bigger
+          filesystem seen from the guest, the files still there; a smaller one refused); the
+          build's command logs on the disk and not served; a replacement (a new build; a sandbox
+          of the old build still works); an environment built on another (`from`); a delete (a
+          create from it refused, sandboxes made from it still run, the one built on it stale).
+  Phase 10 (--build-client-sock and --hostside-bin; HS-89, HS-90): the command-line client's
+          `hostside environment build` on real guests, as a client with one kept place and two
+          environments, with recipes made here and no network: a build that installs a package it
+          builds (exit 0, --json's object in every key, the recipe's digest made again here from
+          recipes.md, base the printed image hash, a sandbox made from it with the defaults and the
+          package, the recipe directory removed); --if-changed unchanged (no build, no sandbox) and
+          after one byte changed (a new build); a recipe built on another (`from`, made_from, stale
+          after the lower is rebuilt, --if-changed rebuilding it); a setup that fails (exit 3, the
+          object, the kept sandbox with the recipe's keep_failed, a second build refused by the
+          cap, `hostside rm`); a setup past the recipe's timeout; refusals before a sandbox exists
+          (an unknown profile, a timeout over the cap, an unknown key, no room); the way out of a failed
+          build (resume, logs, stop, environment save); a secret shape refused at the upload; a recipe
+          with a symlink, a hidden file and a 0640 file; SIGINT in the setup.
+  Phase 9 (--env-client-sock and --runner-image, the last thing the smoke test does): the image
+          file replaced under the running runner (a new file, so a new identity): an environment
+          built before it shows stale true once the sweep has read the runner's health again
+          (--env-stale-wait-secs, the sweep's own interval is not shortened), one built after
+          shows stale false, and its `base` is the SHA-256 of the replaced file; a create from the stale
+          one boots; and the original file is put back and shown to be the printed one.
+
 Run via `scripts/kvm_proof.sh` locally, or directly against a live broker:
   scripts/cap_smoke.py --sock /run/hostside/<client>/api.sock
 """
@@ -3347,6 +3378,1009 @@ def smoke_real_cli(cap_sock_path, model):
             safe_delete(cap_sock_path, name)
 
 
+ENV_KEYS = {"name", "build", "built_ms", "made_from", "base", "recipe", "disk_mib", "disk_used_bytes", "stale", "sandbox"}
+
+
+def err_code(body):
+    return body.get("error", {}).get("code") if isinstance(body, dict) and isinstance(body.get("error"), dict) else None
+
+
+def iso_ms(text):
+    """An RFC 3339 time as milliseconds since the epoch, or None."""
+    import datetime
+
+    try:
+        return int(datetime.datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp() * 1000)
+    except (AttributeError, ValueError):
+        return None
+
+
+def deb_source_targz():
+    """A one-file Debian package's source tree, `hs90pkg/`, as a tar.gz: DEBIAN/control and
+    usr/local/bin/hs90-hello, the modes dpkg-deb wants. Built here, so the proof needs no fixture file."""
+    import io
+    import tarfile
+
+    files = [
+        ("hs90pkg", None, 0o755),
+        ("hs90pkg/DEBIAN", None, 0o755),
+        (
+            "hs90pkg/DEBIAN/control",
+            b"Package: hs90-hello\nVersion: 1.0\nArchitecture: all\nMaintainer: proof <proof@example.org>\nDescription: a one-file package the proof builds in a guest\n",
+            0o644,
+        ),
+        ("hs90pkg/usr", None, 0o755),
+        ("hs90pkg/usr/local", None, 0o755),
+        ("hs90pkg/usr/local/bin", None, 0o755),
+        ("hs90pkg/usr/local/bin/hs90-hello", b"#!/bin/sh\necho hs90-hello-says-hi\n", 0o755),
+    ]
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        for name, data, mode in files:
+            info = tarfile.TarInfo(name)
+            info.mode = mode
+            info.mtime = 1796000000
+            if data is None:
+                info.type = tarfile.DIRTYPE
+                tar.addfile(info)
+            else:
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
+    return gzip.compress(buf.getvalue())
+
+
+def command_ids(sock_path, name):
+    st, body = call(sock_path, "GET", f"/v1/sandboxes/{name}/commands")
+    return [c["id"] for c in body.get("commands", [])] if st == 200 and isinstance(body, dict) else []
+
+
+def command_log(sock_path, name, cid):
+    """GET .../commands/{id}/logs: (status, stdout text, the body)."""
+    st, body = call(sock_path, "GET", f"/v1/sandboxes/{name}/commands/{cid}/logs")
+    out = "".join(l.get("data", "") for l in body if isinstance(l, dict) and l.get("stream") == "stdout") if isinstance(body, list) else ""
+    return st, out, body
+
+
+def fs_mib(sock_path, name):
+    """The size of the workspace's filesystem as the guest sees it, in MiB (stat -f /work), or None."""
+    code, out, err = guest(sock_path, name, "stat -f -c '%S %b' /work")
+    try:
+        size, blocks = out.split()
+        return int(size) * int(blocks) / 1048576
+    except ValueError:
+        return None
+
+
+def safe_delete_env(sock_path, name):
+    try:
+        call(sock_path, "DELETE", f"/v1/environments/{name}")
+    except Exception:
+        pass
+
+
+def sandbox_in(sock_path, name):
+    """The sandbox's object as GET /v1/sandboxes/{name} gives it, in the list and in /v1/status: (get, list entry, status entry)."""
+    st, one = call(sock_path, "GET", f"/v1/sandboxes/{name}")
+    st_l, listed = call(sock_path, "GET", "/v1/sandboxes")
+    st_s, status = call(sock_path, "GET", "/v1/status")
+    pick = lambda doc, key: next((x for x in doc.get(key, []) if x.get("name") == name), None) if isinstance(doc, dict) else None
+    return (one if st == 200 else None), pick(listed, "sandboxes"), pick(status, "sandboxes")
+
+
+def smoke_environments(sock_path, image_sha256):
+    import hashlib
+
+    print(f"\n=== Phase 8: environments, on real guests (HS-88, HS-90) ({sock_path}) ===", flush=True)
+    kept = []
+    made = []
+    E1, E2 = "kvm-base", "kvm-built-on"
+    recipe = hashlib.sha256(b"hs90 proof recipe").hexdigest()
+    defaults = {"profile": "deny-all", "vcpus": 2, "mem_mib": 640, "timeout_ms": 240000, "persistent": True, "snapshot_expiry_ms": 86400000}
+
+    def create(body):
+        st, sb = call(sock_path, "POST", "/v1/sandboxes", body, timeout=240)
+        if isinstance(sb, dict) and sb.get("name"):
+            kept.append(sb["name"])
+        return st, sb
+
+    def running(st, sb):
+        return st == 201 and isinstance(sb, dict) and sb.get("status") == "running"
+
+    try:
+        st, status = call(sock_path, "GET", "/v1/status")
+        check(
+            "the client may keep two environments and holds nothing: no environment, no workspace",
+            st == 200 and status["caps"].get("environments_max") == 2 and status["usage"].get("environments") == 0 and status["usage"].get("workspaces") == 0 and status["caps"].get("persistent_allowed") is True,
+            f"HTTP {st} caps={status.get('caps') if isinstance(status, dict) else status} usage={status.get('usage') if isinstance(status, dict) else ''}",
+        )
+
+        # --- The build: a kept sandbox that runs commands, writes files and installs a package it builds, with the network closed.
+        st, a = create({"task": "kvm-env-build", "persistent": True, "vcpus": 1, "mem_mib": 512, "disk_mib": 1024, "timeout_ms": 300000})
+        if not check("create the build's kept sandbox", running(st, a) and a.get("persistent") is True, f"HTTP {st} {a}"):
+            return
+        A = a["name"]
+        check("the build sandbox's network is closed (profile deny-all)", a.get("profile") == "deny-all", f"profile={a.get('profile')}")
+        code, out, err = guest(sock_path, A, "command -v dpkg-deb dpkg")
+        if not check("the guest image has dpkg-deb and dpkg", code == 0 and "dpkg-deb" in out, f"code={code} out={out!r} err={err!r}"):
+            return
+        st, b = put_files(sock_path, A, deb_source_targz())
+        check("upload the package's source tree (PUT /files)", st == 204, f"HTTP {st} {b}")
+        code, out, err = guest(sock_path, A, "cd /work/sandbox && dpkg-deb --root-owner-group --build hs90pkg hs90-hello_1.0_all.deb 2>&1 && ls -l hs90-hello_1.0_all.deb")
+        check("dpkg-deb builds the package in the guest", code == 0 and "hs90-hello_1.0_all.deb" in out, f"code={code} out={out!r} err={err!r}")
+        code, out, err = guest(sock_path, A, "dpkg -i /work/sandbox/hs90-hello_1.0_all.deb 2>&1", sudo=True)
+        check("dpkg -i installs it as root with the network closed", code == 0 and "Setting up hs90-hello" in out, f"code={code} out={out!r} err={err!r}")
+        code, out, err = guest(sock_path, A, "hs90-hello")
+        check("the installed program runs in the build sandbox", code == 0 and out == "hs90-hello-says-hi", f"code={code} out={out!r} err={err!r}")
+        code, out, err = guest(sock_path, A, "cd /work/sandbox && echo first > build.txt && dd if=/dev/urandom of=blob.bin bs=1M count=8 status=none && sha256sum blob.bin > blob.sha && cat blob.sha && echo build-log-marker-A")
+        check("the build writes its files (a note and 8 MiB of random bytes, hashed)", code == 0 and "build-log-marker-A" in out, f"code={code} out={out!r} err={err!r}")
+        blob_sha = out.split()[0] if out else ""
+        ids_a = command_ids(sock_path, A)
+        if not check("the build sandbox's list holds each command it ran, one id apiece", len(ids_a) == len(set(ids_a)) == 5, f"ids={ids_a} (the five commands the build ran)"):
+            return
+        st, sb = call(sock_path, "POST", f"/v1/sandboxes/{A}/stop")
+        check("stop the build sandbox (its workspace is kept)", st == 200 and sb.get("status") == "stopped" and sb.get("snapshot") is not None, f"HTTP {st} {sb}")
+
+        # --- The PUT.
+        before = time.time()
+        st, env = call(sock_path, "PUT", f"/v1/environments/{E1}", {"source": {"sandbox": A}, "recipe": recipe, "sandbox": defaults}, timeout=180)
+        if st in (200, 201):
+            made.append(E1)
+        if not check("PUT /v1/environments/{name} from the stopped kept sandbox is 201", st == 201 and isinstance(env, dict), f"HTTP {st} {env}"):
+            return
+        b1 = env.get("build")
+        check("the environment object has exactly the keys of the contract (no `from`: its sandbox was made from none)", set(env) == ENV_KEYS, f"keys={sorted(env)}")
+        check("name and build: the name it was made under, and a build number", env.get("name") == E1 and isinstance(b1, int) and b1 > 0, f"name={env.get('name')} build={b1}")
+        check("built_ms is the wall clock of the PUT", isinstance(env.get("built_ms"), int) and abs(env["built_ms"] - before * 1000) < 600000, f"built_ms={env.get('built_ms')} now_ms={int(before * 1000)}")
+        check("made_from names the sandbox it took", env.get("made_from") == A, f"made_from={env.get('made_from')}")
+        check(
+            "base is the SHA-256 of the guest image file the proof printed before it started (the runner hashed the file its jail linked)",
+            bool(image_sha256) and env.get("base") == image_sha256,
+            f"base={env.get('base')} printed={image_sha256}",
+        )
+        check("recipe is what the client gave", env.get("recipe") == recipe, f"recipe={env.get('recipe')}")
+        check("disk_mib is the workspace's size, 1024", env.get("disk_mib") == 1024, f"disk_mib={env.get('disk_mib')}")
+        check(
+            "disk_used_bytes is what the sparse disk held: more than the 8 MiB written, less than the disk's apparent size",
+            isinstance(env.get("disk_used_bytes"), int) and 8 * 1048576 < env["disk_used_bytes"] < 1024 * 1048576,
+            f"disk_used_bytes={env.get('disk_used_bytes')}",
+        )
+        check("stale is false: built on the image the runner has now", env.get("stale") is False, f"stale={env.get('stale')}")
+        check("sandbox holds the defaults as stored", env.get("sandbox") == defaults, f"sandbox={env.get('sandbox')}")
+        st, one = call(sock_path, "GET", f"/v1/environments/{E1}")
+        check("GET /v1/environments/{name} answers the same object", st == 200 and one == env, f"HTTP {st} {one}")
+        st, listed = call(sock_path, "GET", "/v1/environments")
+        check("GET /v1/environments lists it", st == 200 and listed == {"environments": [env]}, f"HTTP {st} {listed}")
+        st, status = call(sock_path, "GET", "/v1/status")
+        check(
+            "/v1/status counts one environment and one workspace (the build's disk became the environment's)",
+            st == 200 and status["usage"].get("environments") == 1 and status["usage"].get("workspaces") == 1 and status["caps"].get("environments_max") == 2,
+            f"usage={status.get('usage') if isinstance(status, dict) else status}",
+        )
+
+        # --- The sandbox it was made from is gone; the PUT of it again is refused.
+        st, text_a, last_a = console_of(sock_path, A)
+        text_a_before = text_a
+        check(
+            "its console is still served, with the kernel's boot and the agent's lines and {\"cut\": false} (as phase 1b requires): the guest is the environment's disk, and the runner has it (until its logs_until)",
+            st == 200 and "Linux version" in text_a and "hostside-agent:" in text_a and last_a == {"cut": False},
+            f"HTTP {st} {len(text_a)} bytes last={last_a}",
+        )
+        st, sb = call(sock_path, "GET", f"/v1/sandboxes/{A}")
+        check("the sandbox the environment was made from is gone: its name is broker_not_found", st == 404 and err_code(sb) == "broker_not_found", f"HTTP {st} {sb}")
+        st, sb = call(sock_path, "PUT", "/v1/environments/kvm-again", {"source": {"sandbox": A}})
+        if st in (200, 201):
+            made.append("kvm-again")
+        check("a second PUT naming it is broker_not_owner", st == 403 and err_code(sb) == "broker_not_owner", f"HTTP {st} {sb}")
+        st, again = call(sock_path, "GET", "/v1/environments/kvm-again")
+        st_l, listed = call(sock_path, "GET", "/v1/environments")
+        check(
+            "the refused PUT made nothing: its name is broker_not_found, and the list is still the one environment, at the same build",
+            st == 404 and err_code(again) == "broker_not_found" and st_l == 200 and listed == {"environments": [env]},
+            f"GET HTTP {st} {again}; list HTTP {st_l} {listed}",
+        )
+
+        # --- A create naming only the environment.
+        t0 = time.time()
+        st, b1sb = create({"source": {"environment": E1}})
+        if not check("a create naming only the environment boots", running(st, b1sb), f"HTTP {st} {b1sb}"):
+            return
+        B1 = b1sb["name"]
+        check(
+            "it takes the environment's defaults that a plain create would not give: 2 vCPUs (a plain create's is 1), 640 MiB (512), keeping (a plain create's is not)",
+            b1sb.get("vcpus") == 2 and b1sb.get("mem_mib") == 640 and b1sb.get("persistent") is True,
+            f"vcpus={b1sb.get('vcpus')} mem_mib={b1sb.get('mem_mib')} persistent={b1sb.get('persistent')}",
+        )
+        # The profile is deny-all by the environment's default and by a plain create's: the two cannot be told apart here (the proof's
+        # clients have no other profile), so this does not claim it was inherited.
+        check("its profile is deny-all", b1sb.get("profile") == "deny-all", f"profile={b1sb.get('profile')}")
+        code, out, err = guest(sock_path, B1, "nproc; awk '/MemTotal/ {print int($2 / 1024)}' /proc/meminfo")
+        mem_total = int(out.split()[1]) if code == 0 and len(out.split()) == 2 and out.split()[1].isdigit() else 0
+        check("inside the guest: 2 processors and the memory of 640 MiB, not 512", code == 0 and out.split()[:1] == ["2"] and 540 <= mem_total <= 660, f"out={out!r} err={err!r}")
+        life = (iso_ms(b1sb.get("expires_at")) or 0) - (iso_ms(b1sb.get("created_at")) or 0)
+        check("and its timeout (240 s, not the 300 s a create gets)", 200000 < life < 270000, f"expires_at - created_at = {life} ms")
+        check("and the environment's disk size (1024, not the client's default 512)", b1sb.get("disk_mib") == 1024, f"disk_mib={b1sb.get('disk_mib')}")
+        want_origin = {"name": E1, "build": b1}
+        check("its origin, the environment and the build, is in the sandbox object", b1sb.get("environment") == want_origin, f"environment={b1sb.get('environment')}")
+        one, listed, in_status = sandbox_in(sock_path, B1)
+        check(
+            "and in a show, in the list and in /v1/status",
+            all(x is not None and x.get("environment") == want_origin for x in (one, listed, in_status)),
+            f"show={one and one.get('environment')} list={listed and listed.get('environment')} status={in_status and in_status.get('environment')}",
+        )
+        code, out, err = guest(sock_path, B1, "cd /work/sandbox && cat build.txt && sha256sum blob.bin")
+        check("it has the build's files, byte for byte", code == 0 and out.splitlines() == ["first", f"{blob_sha}  blob.bin"] and len(blob_sha) == 64, f"code={code} out={out!r} err={err!r}")
+        code, out, err = guest(sock_path, B1, "hs90-hello; dpkg-query -W -f='${Status}' hs90-hello")
+        check(
+            "the package the build installed is installed: its program runs, dpkg knows it",
+            code == 0 and out.splitlines()[:1] == ["hs90-hello-says-hi"] and "install ok installed" in out,
+            f"code={code} out={out!r} err={err!r}",
+        )
+        code, out, err = guest(sock_path, B1, "curl -sS -m 20 -o /dev/null -w 'connect=%{http_connect}\\n' https://example.org; true")
+        check("and the network is closed here too: the proxy refuses the CONNECT (403)", code == 0 and out == "connect=403", f"code={code} out={out!r} err={err[-200:]!r}")
+
+        # --- The command logs: the disk carries the build's, the broker serves none of them.
+        cid_a = ids_a[0]
+        st, body = call(sock_path, "GET", f"/v1/sandboxes/{B1}/commands/{cid_a}")
+        check("the id of a command the build sandbox ran is broker_not_found in the new sandbox", st == 404 and err_code(body) == "broker_not_found", f"HTTP {st} {body}")
+        st, out_a, body = command_log(sock_path, B1, cid_a)
+        check("and so are its logs", st == 404 and err_code(body) == "broker_not_found" and "build-log-marker-A" not in out_a, f"HTTP {st} {body}")
+        code, out, err = guest(sock_path, B1, "ls /work/.sb/cmd", sudo=True)
+        check("the build's logs are on the disk: every command of the build has its directory", code == 0 and all(i in out.split() for i in ids_a), f"code={code} ids={ids_a} out={out!r} err={err!r}")
+        code, out, err = guest(sock_path, B1, "stat -c '%u %a' /work/.sb/cmd", sudo=True)
+        check("and they are root's (owner 0, mode 700)", code == 0 and out == "0 700", f"code={code} out={out!r} err={err!r}")
+        code, out, err = guest(sock_path, B1, "ls /work/.sb/cmd")
+        check("and the sandbox's own user cannot read them", code is not None and code != 0, f"code={code} out={out!r} err={err!r}")
+        code, out, err = guest(sock_path, B1, "echo b-own-marker")
+        ids_b = command_ids(sock_path, B1)
+        own = [i for i in ids_b if i not in ids_a]
+        st, out_b, body = command_log(sock_path, B1, own[0]) if own else (0, "", None)
+        check(
+            "a new command's log is its own, with a new id the build's never had",
+            code == 0 and len(own) >= 1 and set(ids_b).isdisjoint(ids_a) and st == 200 and "b-own-marker" in out_b and "build-log-marker-A" not in out_b,
+            f"ids_a={ids_a} ids_b={ids_b} HTTP {st} out={out_b!r}",
+        )
+
+        # --- Another sandbox made from the same environment does not see this one's changes.
+        code, out, err = guest(sock_path, B1, "cd /work/sandbox && echo changed-in-B1 > build.txt && echo only > b1-only.txt && rm blob.bin && cat build.txt")
+        check("this sandbox changes its disk: rewrites a note, adds a file, removes the 8 MiB file", code == 0 and out == "changed-in-B1", f"code={code} out={out!r} err={err!r}")
+
+        # --- The grown copy.
+        base_mib = fs_mib(sock_path, B1)
+        st, b2sb = create({"source": {"environment": E1}, "disk_mib": 2048})
+        if not check("a create from it with a larger disk_mib (2048) boots", running(st, b2sb) and b2sb.get("disk_mib") == 2048, f"HTTP {st} {b2sb}"):
+            return
+        B2 = b2sb["name"]
+        grown_mib = fs_mib(sock_path, B2)
+        check(
+            "the guest's filesystem is of that size: 2 GiB less ext4's own overhead, about twice the plain copy's",
+            grown_mib is not None and base_mib is not None and 1800 <= grown_mib <= 2048 and 850 <= base_mib <= 1024,
+            f"grown={grown_mib} MiB plain={base_mib} MiB",
+        )
+        code, out, err = guest(sock_path, B2, "cd /work/sandbox && cat build.txt && sha256sum blob.bin && hs90-hello; test -e b1-only.txt && echo B1-FILE-SEEN; true")
+        check(
+            "with the build's files still there, and nothing of the other sandbox's changes (the environment's disk is not written through)",
+            code == 0 and out.splitlines() == ["first", f"{blob_sha}  blob.bin", "hs90-hello-says-hi"],
+            f"code={code} out={out!r} err={err!r}",
+        )
+        st, sb = call(sock_path, "POST", f"/v1/sandboxes/{B2}/stop")
+        exp = iso_ms((sb.get("snapshot") or {}).get("expires_at")) if isinstance(sb, dict) else None
+        check(
+            "the environment's snapshot_expiry_ms is what the kept workspace gets (a day from the stop)",
+            st == 200 and exp is not None and abs(exp - (time.time() + 86400) * 1000) < 600000,
+            f"HTTP {st} snapshot={sb.get('snapshot') if isinstance(sb, dict) else sb}",
+        )
+        st, sb = call(sock_path, "POST", f"/v1/sandboxes/{B2}/resume", {}, timeout=240)
+        check("the grown copy resumes (a boot on a copy the runner grew)", st == 200 and isinstance(sb, dict) and sb.get("status") == "running" and sb.get("disk_mib") == 2048, f"HTTP {st} {sb}")
+        grown_after = fs_mib(sock_path, B2)
+        code, out, err = guest(sock_path, B2, "cd /work/sandbox && cat build.txt && hs90-hello")
+        check(
+            "and its filesystem is still of the grown size, with its files",
+            grown_after is not None and 1800 <= grown_after <= 2048 and code == 0 and out.splitlines() == ["first", "hs90-hello-says-hi"],
+            f"fs={grown_after} MiB code={code} out={out!r} err={err!r}",
+        )
+        st, sb = call(sock_path, "POST", "/v1/sandboxes", {"source": {"environment": E1}, "disk_mib": 512})
+        if isinstance(sb, dict) and sb.get("name"):
+            kept.append(sb["name"])
+        check("a create with a disk_mib below the environment's (512 < 1024) is broker_bad_request", st == 400 and err_code(sb) == "broker_bad_request", f"HTTP {st} {sb}")
+        st, sb = call(sock_path, "POST", "/v1/sandboxes", {"source": {"environment": E1}, "disk_mib": 4096})
+        if isinstance(sb, dict) and sb.get("name"):
+            kept.append(sb["name"])
+        check("and one over the client's disk cap (3072) is broker_quota, cap disk", st == 403 and err_code(sb) == "broker_quota" and find_key(sb, "cap") == "disk", f"HTTP {st} {sb}")
+        safe_delete(sock_path, B2)
+
+        # --- Replace: a second PUT of the name from another sandbox.
+        st, a2 = create({"task": "kvm-env-build-2", "persistent": True, "vcpus": 1, "mem_mib": 512, "disk_mib": 1024, "timeout_ms": 300000})
+        if not check("create a second build sandbox", running(st, a2), f"HTTP {st} {a2}"):
+            return
+        A2 = a2["name"]
+        code, out, err = guest(sock_path, A2, "cd /work/sandbox && echo second > build.txt && cat build.txt")
+        check("it writes a different note", code == 0 and out == "second", f"code={code} out={out!r} err={err!r}")
+        st, sb = call(sock_path, "POST", f"/v1/sandboxes/{A2}/stop")
+        check("stop it", st == 200 and sb.get("status") == "stopped", f"HTTP {st} {sb}")
+        st, env2 = call(sock_path, "PUT", f"/v1/environments/{E1}", {"source": {"sandbox": A2}}, timeout=180)
+        if not check("a second PUT of the same name from it is 200 (a replacement)", st == 200 and isinstance(env2, dict), f"HTTP {st} {env2}"):
+            return
+        b2 = env2.get("build")
+        check("the build number went up, and never back", isinstance(b2, int) and b2 > b1, f"b1={b1} b2={b2}")
+        check("made_from is the new sandbox; with none given, recipe is null and the defaults are {}", env2.get("made_from") == A2 and env2.get("recipe") is None and env2.get("sandbox") == {}, f"{env2}")
+        check("base is the image still", env2.get("base") == image_sha256, f"base={env2.get('base')}")
+        st, listed = call(sock_path, "GET", "/v1/environments")
+        check("the name is still one environment", st == 200 and [e.get("build") for e in listed.get("environments", [])] == [b2], f"HTTP {st} {listed}")
+        st, text_a, last_a = console_of(sock_path, A)
+        check(
+            "the first build sandbox's console is still served after its disk was replaced (the runner deleted it, keeping the console)",
+            st == 200 and "Linux version" in text_a and "hostside-agent:" in text_a and last_a == {"cut": False} and text_a == text_a_before,
+            f"HTTP {st} {len(text_a)} bytes (before {len(text_a_before)}) last={last_a} equal={text_a == text_a_before}",
+        )
+        st, sb = call(sock_path, "GET", f"/v1/sandboxes/{A2}")
+        check("and the second build sandbox is gone", st == 404 and err_code(sb) == "broker_not_found", f"HTTP {st} {sb}")
+        st, b3sb = create({"source": {"environment": E1}, "persistent": True})
+        if not check("a create after it boots", running(st, b3sb) and b3sb.get("environment") == {"name": E1, "build": b2}, f"HTTP {st} {b3sb}"):
+            return
+        B3 = b3sb["name"]
+        code, out, err = guest(sock_path, B3, "cat /work/sandbox/build.txt; test -e /work/sandbox/blob.bin && echo OLD-FILE; command -v hs90-hello || echo no-package")
+        check("it has the new disk's files and not the old disk's", code == 0 and out.splitlines() == ["second", "no-package"], f"code={code} out={out!r} err={err!r}")
+        code, out, err = guest(sock_path, B1, "cat /work/sandbox/build.txt; hs90-hello; test -e /work/sandbox/b1-only.txt && echo b1-only")
+        one, _, _ = sandbox_in(sock_path, B1)
+        check(
+            "the sandbox made from the old build still works, on the old disk, and still names the old build",
+            code == 0 and out.splitlines() == ["changed-in-B1", "hs90-hello-says-hi", "b1-only"] and one is not None and one.get("environment") == {"name": E1, "build": b1},
+            f"code={code} out={out!r} err={err!r} environment={one and one.get('environment')}",
+        )
+
+        # --- Built on another.
+        code, out, err = guest(sock_path, B3, "cd /work/sandbox && echo layer-two > layer2.txt && cat layer2.txt")
+        check("the sandbox made from the environment writes a second layer", code == 0 and out == "layer-two", f"code={code} out={out!r} err={err!r}")
+        st, sb = call(sock_path, "POST", f"/v1/sandboxes/{B3}/stop")
+        check("stop the sandbox made from the environment", st == 200 and sb.get("status") == "stopped", f"HTTP {st} {sb}")
+        st, sb = call(sock_path, "PUT", f"/v1/environments/{E1}", {"source": {"sandbox": B3}})
+        check("a sandbox made from an environment cannot be saved as that same environment: broker_bad_request", st == 400 and err_code(sb) == "broker_bad_request", f"HTTP {st} {sb}")
+        st, one = call(sock_path, "GET", f"/v1/environments/{E1}")
+        check("and the refused PUT changed nothing: the same build", st == 200 and one.get("build") == b2, f"HTTP {st} {one}")
+        st, e2 = call(sock_path, "PUT", f"/v1/environments/{E2}", {"source": {"sandbox": B3}}, timeout=180)
+        if st in (200, 201):
+            made.append(E2)
+        if not check("PUT it as a second environment is 201", st == 201 and isinstance(e2, dict), f"HTTP {st} {e2}"):
+            return
+        check("`from` is the environment it was made from, and the build it copied", e2.get("from") == {"name": E1, "build": b2} and e2.get("made_from") == B3, f"from={e2.get('from')} made_from={e2.get('made_from')}")
+        check("its keys are the contract's and `from`", set(e2) == ENV_KEYS | {"from"} and e2.get("base") == image_sha256 and e2.get("stale") is False, f"keys={sorted(e2)} base={e2.get('base')} stale={e2.get('stale')}")
+
+        # --- Delete.
+        st, sb = call(sock_path, "DELETE", f"/v1/environments/{E1}")
+        if st == 204:
+            made.remove(E1)
+        check("DELETE the first environment is 204", st == 204, f"HTTP {st} {sb}")
+        st, sb = call(sock_path, "GET", f"/v1/environments/{E1}")
+        check("it is broker_not_found afterwards", st == 404 and err_code(sb) == "broker_not_found", f"HTTP {st} {sb}")
+        st, sb = call(sock_path, "POST", "/v1/sandboxes", {"source": {"environment": E1}})
+        if isinstance(sb, dict) and sb.get("name"):
+            kept.append(sb["name"])
+        check("a create from it is broker_not_found", st == 404 and err_code(sb) == "broker_not_found", f"HTTP {st} {sb}")
+        code, out, err = guest(sock_path, B1, "cat /work/sandbox/build.txt; hs90-hello")
+        check("the sandbox already made from it still runs", code == 0 and out.splitlines() == ["changed-in-B1", "hs90-hello-says-hi"], f"code={code} out={out!r} err={err!r}")
+        st, text_a2, last_a2 = console_of(sock_path, A2)
+        check(
+            "the console of the sandbox the deleted environment's disk was made from is still served",
+            st == 200 and "Linux version" in text_a2 and "hostside-agent:" in text_a2 and last_a2 == {"cut": False},
+            f"HTTP {st} {len(text_a2)} bytes last={last_a2}",
+        )
+        st, one = call(sock_path, "GET", f"/v1/environments/{E2}")
+        check("the environment built on it is stale (it was built on one that is gone)", st == 200 and one.get("stale") is True and one.get("from") == {"name": E1, "build": b2}, f"HTTP {st} {one}")
+        st_b4, b4sb = create({"source": {"environment": E2}})
+        b4_ok = running(st_b4, b4sb)
+        check("a stale environment still serves creates", b4_ok and b4sb.get("environment") == {"name": E2, "build": e2.get("build")}, f"HTTP {st_b4} {b4sb}")
+        st, status = call(sock_path, "GET", "/v1/status")
+        check("/v1/status counts one environment again", st == 200 and status["usage"].get("environments") == 1, f"usage={status.get('usage') if isinstance(status, dict) else status}")
+        code, out, err = guest(sock_path, b4sb["name"], "cd /work/sandbox && cat build.txt layer2.txt") if b4_ok else (None, "", "no sandbox")
+        check("a sandbox made from the second environment has both layers: the first's file and the second's", code == 0 and out.splitlines() == ["second", "layer-two"], f"code={code} out={out!r} err={err!r}")
+        st, sb = call(sock_path, "DELETE", f"/v1/environments/{E2}")
+        if st == 204:
+            made.remove(E2)
+        code, out, err = guest(sock_path, b4sb["name"], "cat /work/sandbox/build.txt") if b4_ok else (None, "", "no sandbox")
+        check("deleting the second one too: 204, and the sandbox made from it still runs", st == 204 and code == 0 and out == "second", f"HTTP {st} code={code} out={out!r}")
+        st, sb = call(sock_path, "DELETE", f"/v1/environments/{E2}")
+        check("a delete of one that is gone is broker_not_found", st == 404 and err_code(sb) == "broker_not_found", f"HTTP {st} {sb}")
+    finally:
+        for n in kept:
+            safe_delete(sock_path, n)
+        for e in made:
+            safe_delete_env(sock_path, e)
+        st, status = call(sock_path, "GET", "/v1/status")
+        usage = status.get("usage", {}) if isinstance(status, dict) else {}
+        check(
+            "nothing of the phase is left: no environment, no workspace and no disk in the client's usage",
+            st == 200 and usage.get("environments") == 0 and usage.get("workspaces") == 0 and usage.get("disk_bytes") == 0,
+            f"HTTP {st} usage={usage}",
+        )
+
+
+def sha256_file(path):
+    got = subprocess.run(["sha256sum", path], check=True, capture_output=True, text=True).stdout
+    return got.split()[0]
+
+
+def smoke_environments_stale(sock_path, runner_image, image_sha256, wait_secs):
+    """R-54, from a real guest. It replaces the image file the runner boots from, so it is the last thing the smoke test does, and
+    it puts the original file back (the same inode) before it ends."""
+    print(f"\n=== Phase 9: an environment's stale, with the image replaced under the running runner ({sock_path}) ===", flush=True)
+    kept = []
+    made = []
+    OLD, NEW = "kvm-old", "kvm-new"
+    orig = runner_image + ".orig"
+    tmp = runner_image + ".new"
+    linked = False
+    replaced = False
+
+    def sandbox_for(task, write=None):
+        st, a = call(sock_path, "POST", "/v1/sandboxes", {"task": task, "persistent": True, "vcpus": 1, "mem_mib": 512, "disk_mib": 1024, "timeout_ms": 300000}, timeout=300)
+        if isinstance(a, dict) and a.get("name"):
+            kept.append(a["name"])
+        if not check(f"create the sandbox `{task}` (kept)", st == 201 and isinstance(a, dict) and a.get("status") == "running", f"HTTP {st} {a}"):
+            return None
+        if write:
+            code, out, err = guest(sock_path, a["name"], f"cd /work/sandbox && echo {write} > note.txt && cat note.txt")
+            if not check(f"`{task}` writes its note", code == 0 and out == write, f"code={code} out={out!r} err={err!r}"):
+                return None
+        return a["name"]
+
+    def save(env_name, box):
+        st, sb = call(sock_path, "POST", f"/v1/sandboxes/{box}/stop")
+        if not check(f"stop {box}", st == 200 and isinstance(sb, dict) and sb.get("status") == "stopped", f"HTTP {st} {sb}"):
+            return None
+        st, env = call(sock_path, "PUT", f"/v1/environments/{env_name}", {"source": {"sandbox": box}}, timeout=300)
+        if st in (200, 201):
+            made.append(env_name)
+        if not check(f"save it as `{env_name}`", st == 201 and isinstance(env, dict), f"HTTP {st} {env}"):
+            return None
+        return env
+
+    try:
+        st, status = call(sock_path, "GET", "/v1/status")
+        usage = status.get("usage", {}) if isinstance(status, dict) else {}
+        if not check("the first phase left nothing: no environment, no workspace", st == 200 and usage.get("environments") == 0 and usage.get("workspaces") == 0, f"HTTP {st} usage={usage}"):
+            return
+        box = sandbox_for("kvm-stale-old", write="old")
+        old = save(OLD, box) if box else None
+        if old is None:
+            return
+        if not check(
+            "before: built on the image the proof printed, and stale is false (the sweep has read the runner's health)",
+            old.get("base") == image_sha256 and old.get("stale") is False,
+            f"base={old.get('base')} printed={image_sha256} stale={old.get('stale')}",
+        ):
+            return
+
+        # A new file in the old one's place: a new inode, size and mtime, so a new identity; the bytes after the filesystem's end are not
+        # read by the guest. The original is kept as a hard link beside it and put back in the end, so what the runner holds afterwards is
+        # the file the proof printed. Written beside it (the same filesystem) and renamed over it.
+        os.link(runner_image, orig)
+        linked = True
+        subprocess.run(["cp", "--sparse=always", runner_image, tmp], check=True)
+        with open(tmp, "ab") as f:
+            f.write(b"\0" * 4096 + b"replaced by the proof\n")
+        os.chmod(tmp, 0o444)
+        os.replace(tmp, runner_image)
+        replaced = True
+        new_sha = sha256_file(runner_image)
+        check("the image file is replaced under the running runner: its SHA-256 is not the old base", new_sha != old.get("base"), f"new={new_sha} old={old.get('base')}")
+
+        # No boot between: the sweep's read of the runner's health is all that can have seen the new file (R-54).
+        deadline = time.monotonic() + wait_secs
+        got = None
+        while time.monotonic() < deadline:
+            st, got = call(sock_path, "GET", f"/v1/environments/{OLD}")
+            if st == 200 and got.get("stale") is not False:
+                break
+            time.sleep(5)
+        waited = wait_secs - (deadline - time.monotonic())
+        check(
+            f"with no boot between, once the sweep has read the runner's health again (waited {waited:.0f} s), the environment built before shows stale true",
+            isinstance(got, dict) and got.get("stale") is True and got.get("base") == old.get("base"),
+            f"{got}",
+        )
+
+        # A create from the stale environment: its copy boots on the new image, with the old overlay.
+        st, bsb = call(sock_path, "POST", "/v1/sandboxes", {"source": {"environment": OLD}}, timeout=300)
+        if isinstance(bsb, dict) and bsb.get("name"):
+            kept.append(bsb["name"])
+        ok = st == 201 and isinstance(bsb, dict) and bsb.get("status") == "running"
+        code, out, err = guest(sock_path, bsb["name"], "cat /work/sandbox/note.txt; uname -s") if ok else (None, "", "no sandbox")
+        check("a create from the stale environment boots on the replaced image and has the old disk's file", ok and code == 0 and out.splitlines() == ["old", "Linux"], f"HTTP {st} code={code} out={out!r} err={err!r}")
+        if ok:
+            safe_delete(sock_path, bsb["name"])
+
+        box = sandbox_for("kvm-stale-new", write="new")
+        new = save(NEW, box) if box else None
+        if new is None:
+            return
+        check("an environment built after: its base is the SHA-256 of the replaced file (the file its jail linked)", new.get("base") == new_sha, f"base={new.get('base')} file={new_sha}")
+        check("and it differs from the first one's", new.get("base") != old.get("base"), f"old={old.get('base')} new={new.get('base')}")
+        st, got_new = call(sock_path, "GET", f"/v1/environments/{NEW}")
+        check("and shows stale false", st == 200 and got_new.get("stale") is False and got_new.get("base") == new_sha, f"{got_new}")
+        st, listed = call(sock_path, "GET", "/v1/environments")
+        by = {e.get("name"): e for e in listed.get("environments", [])} if isinstance(listed, dict) else {}
+        check("the list says the same of both, and the older one's base is as it was", by.get(OLD, {}).get("stale") is True and by.get(NEW, {}).get("stale") is False and by.get(OLD, {}).get("base") == old.get("base"), f"{listed}")
+    finally:
+        for n in kept:
+            safe_delete(sock_path, n)
+        for e in made:
+            safe_delete_env(sock_path, e)
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        if replaced:
+            # The original is only ever put back when the file was replaced. A rename of two links to one inode is a no-op, so a
+            # link made and never replaced is unlinked instead.
+            os.replace(orig, runner_image)
+            got_sha = sha256_file(runner_image)
+            check("the runner's image file is put back, and is the file the proof printed", got_sha == image_sha256, f"sha256={got_sha} printed={image_sha256}")
+        elif linked:
+            try:
+                os.unlink(orig)
+            except FileNotFoundError:
+                pass
+        st, status = call(sock_path, "GET", "/v1/status")
+        usage = status.get("usage", {}) if isinstance(status, dict) else {}
+        check(
+            "nothing of phase 9 is left: no environment, no workspace, no disk in the client's usage",
+            st == 200 and usage.get("environments") == 0 and usage.get("workspaces") == 0 and usage.get("disk_bytes") == 0,
+            f"HTTP {st} usage={usage}",
+        )
+
+
+def recipe_digest(root):
+    """docs/recipes.md, *The digest*, made here again and independently of hostside: the entries of the directory (files, directories,
+    symlinks; the directory itself not), in the unsigned order of their paths' bytes, each as type, mode (2 bytes), path length (8),
+    path, content length (8), content. Returns (the hex digest, the number of entries)."""
+    import hashlib
+
+    entries = []
+    for base, dirs, files in os.walk(root, followlinks=False):
+        for name in dirs + files:
+            full = os.path.join(base, name)
+            rel = os.path.relpath(full, root).encode()
+            st = os.lstat(full)
+            if os.path.islink(full):
+                entries.append((rel, b"l", 0, os.readlink(full).encode()))
+            elif os.path.isdir(full):
+                entries.append((rel, b"d", st.st_mode & 0o777, b""))
+            else:
+                with open(full, "rb") as f:
+                    entries.append((rel, b"f", st.st_mode & 0o777, f.read()))
+    entries.sort(key=lambda e: e[0])
+    h = hashlib.sha256()
+    for rel, kind, mode, content in entries:
+        h.update(kind + mode.to_bytes(2, "big") + len(rel).to_bytes(8, "big") + rel + len(content).to_bytes(8, "big") + content)
+    return h.hexdigest(), len(entries)
+
+
+def write_recipe(root, files):
+    """A recipe directory: {path: (text or bytes, mode)}; every directory on the way is made with mode 0755."""
+    for rel, (data, mode) in files.items():
+        full = os.path.join(root, rel)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        if isinstance(data, tuple) and data[0] == "symlink":
+            if os.path.lexists(full):
+                os.unlink(full)
+            os.symlink(data[1], full)
+            continue
+        with open(full, "wb") as f:
+            f.write(data if isinstance(data, bytes) else data.encode())
+        os.chmod(full, mode)
+    for base, dirs, _ in os.walk(root):
+        for d in dirs:
+            os.chmod(os.path.join(base, d), 0o755)
+    os.chmod(root, 0o755)
+
+
+def recipe_toml(setup="setup.sh", profile="deny-all", build_extra="", sandbox=""):
+    return f'setup = "{setup}"\nprofile = "{profile}"\nvcpus = 1\nmem = "512M"\ndisk = "1G"\ntimeout = "5m"\nkeep_failed = "2h"\n{build_extra}\n[sandbox]\n{sandbox}'
+
+
+HELLO_SANDBOX = 'profile = "deny-all"\ngrants = []\nvcpus = 2\nmem = "640M"\ntimeout = "4m"\nkeep = "1d"\n'
+HELLO_DEFAULTS = {"profile": "deny-all", "grants": [], "vcpus": 2, "mem_mib": 640, "timeout_ms": 240000, "persistent": True, "snapshot_expiry_ms": 86400000}
+HELLO_SETUP = (
+    "#!/bin/sh\nset -eu\ncd /work/.recipe\n"
+    # What the upload must have carried into the guest: the hidden file, the 0640 mode, the relative symlink as a link.
+    'test "$(cat .hidden-note)" = "a hidden file"\n'
+    'test "$(stat -c %a files/private.conf)" = 640\n'
+    'test -L link-to-setup && test "$(readlink link-to-setup)" = setup.sh\n'
+    "dpkg-deb --root-owner-group --build pkg /work/hs90-recipe_1.0_all.deb\n"
+    "dpkg -i /work/hs90-recipe_1.0_all.deb\n"
+    "echo setup-says-hello-marker\n"
+    "mkdir -p /work/sandbox\necho built-by-recipe > /work/sandbox/recipe-note.txt\n"
+)
+HELLO_CONTROL = "Package: hs90-recipe\nVersion: 1.0\nArchitecture: all\nMaintainer: proof <proof@example.org>\nDescription: a one-file package a recipe builds in a guest\n"
+HELLO_BIN = "#!/bin/sh\necho hs90-recipe-hello\n"
+
+
+def hello_files(bin_text=HELLO_BIN):
+    return {
+        "recipe.toml": (recipe_toml(sandbox=HELLO_SANDBOX), 0o644),
+        "setup.sh": (HELLO_SETUP, 0o755),
+        "pkg/DEBIAN/control": (HELLO_CONTROL, 0o644),
+        "pkg/usr/local/bin/hs90-recipe-hello": (bin_text, 0o755),
+        # What a real upload must carry and the digest must frame: a hidden file, a file with a read bit off, a relative symlink.
+        ".hidden-note": ("a hidden file\n", 0o644),
+        "files/private.conf": ("mode 0640\n", 0o640),
+        "link-to-setup": (("symlink", "setup.sh"), 0o777),
+    }
+
+
+def smoke_environment_build(sock_path, hostside_bin, image_sha256):
+    """Phase 10 (HS-90, part 2): `hostside environment build` on real guests, as a client whose kept places are one (a failed build's
+    sandbox holds it). Each check says in a comment what it would catch."""
+    import shutil
+
+    print(f"\n=== Phase 10: hostside environment build, on real guests (HS-89, HS-90) ({sock_path}) ===", flush=True)
+    tmp = tempfile.mkdtemp(prefix="hs90-recipes-")
+    made = []
+    kept_by_us = []
+    t_phase = time.monotonic()
+
+    def hs(args, timeout=400):
+        p = subprocess.run([hostside_bin, "--sock", sock_path] + args, capture_output=True, text=True, timeout=timeout)
+        if "build" in args:
+            # The sandbox a build names (its building line, or the object's `kept`) is cleaned up at the end whatever the checks say.
+            named = building(p.stderr)[0]
+            if named and named not in kept_by_us:
+                kept_by_us.append(named)
+            try:
+                k = json.loads(p.stdout).get("kept")
+            except (ValueError, AttributeError):
+                k = None
+            if isinstance(k, str) and k not in kept_by_us:
+                kept_by_us.append(k)
+        if "build" in args and p.returncode != 0:
+            # A build that did not exit 0 prints everything it said, whole: a tail hid a broker 500 once.
+            print(f"     [hostside {' '.join(args)}: exit {p.returncode}]\n     stdout: {p.stdout!r}\n     stderr: {p.stderr!r}", flush=True)
+        return p.returncode, p.stdout, p.stderr
+
+    def count():
+        st, body = call(sock_path, "GET", "/v1/sandboxes")
+        return len(body.get("sandboxes", [])) if st == 200 and isinstance(body, dict) else -1
+
+    def env_of(name):
+        st, body = call(sock_path, "GET", f"/v1/environments/{name}")
+        return body if st == 200 else None
+
+    def building(err):
+        m = re.search(r"hostside: building \S+ in (\S+?)(?:, on (\S+))?\n", err)
+        return (m.group(1), m.group(2)) if m else (None, None)
+
+    def remove_kept(name, what):
+        # Each case that leaves a kept sandbox removes it, and says so by a check, before the next starts: the client's one kept place.
+        rc_rm, _, err_rm = hs(["rm", name]) if isinstance(name, str) else (1, "", "no sandbox name")
+        st_rm, body_rm = call(sock_path, "GET", f"/v1/sandboxes/{name}") if isinstance(name, str) else (0, {})
+        check(f"`hostside rm` removes {what} kept sandbox, so the next case has the kept place", rc_rm == 0 and st_rm == 404, f"rc={rc_rm} err={err_rm!r} GET HTTP {st_rm} {body_rm}")
+
+    def boot_env(env_name):
+        """A sandbox from the environment, tracked for clean-up. Returns (status, body, running)."""
+        st_b, sb_b = call(sock_path, "POST", "/v1/sandboxes", {"source": {"environment": env_name}, "persistent": False}, timeout=240)
+        if isinstance(sb_b, dict) and sb_b.get("name"):
+            kept_by_us.append(sb_b["name"])
+        return st_b, sb_b, st_b == 201 and isinstance(sb_b, dict) and sb_b.get("status") == "running"
+
+    def same(a, b):
+        # A count that could not be read (-1) is never the same as anything.
+        return a >= 0 and b >= 0 and a == b
+
+    def make(name, files):
+        d = os.path.join(tmp, name)
+        write_recipe(d, files)
+        return d
+
+    def jline(text):
+        try:
+            return json.loads(text)
+        except ValueError:
+            return None
+
+    try:
+        st, status = call(sock_path, "GET", "/v1/status")
+        usage = status.get("usage", {}) if isinstance(status, dict) else {}
+        if not check("the client holds nothing, may keep one sandbox and two environments", st == 200 and usage.get("workspaces") == 0 and status["caps"].get("max_persistent") == 1 and status["caps"].get("environments_max") == 2, f"HTTP {st} {status.get('caps') if isinstance(status, dict) else status} {usage}"):
+            return
+
+        # ---- 1. A build succeeds.
+        hello = make("hello", hello_files())
+        digest, entries = recipe_digest(hello)
+        n0 = count()
+        rc, out, err = hs(["--json", "environment", "build", "recipe-hello", hello])
+        made.append("recipe-hello")
+        obj = jline(out)
+        box, on = building(err)
+        # Catches: a nonzero exit, or stdout that is not the environment as the broker sent it (the PUT's answer).
+        if not check("a build succeeds: exit 0, and --json prints the environment object, with exactly the keys of the contract", rc == 0 and isinstance(obj, dict) and set(obj) == ENV_KEYS and isinstance(box, str), f"rc={rc} out={out!r} err={err!r}"):
+            return
+        obj = obj or {}
+        # Catches: a digest hostside computes differently from the page's (this one is made here, from the page, not by hostside).
+        check("its recipe is the digest the page defines, computed here again, and the line hostside printed names its first 12 hex and its entries", obj.get("recipe") == digest and f"hostside: recipe {digest[:12]}, {entries} entries" in err, f"recipe={obj.get('recipe')} want={digest} err={err[:200]!r}")
+        check("name, a build number, made_from the build's sandbox named on stderr, stale false", obj.get("name") == "recipe-hello" and isinstance(obj.get("build"), int) and obj.get("made_from") == box and obj.get("stale") is False, f"{obj} box={box}")
+        check("base is the SHA-256 of the image file the proof printed, and the disk is the recipe's 1 GiB (the client's default is 512 MiB)", obj.get("base") == image_sha256 and obj.get("disk_mib") == 1024, f"base={obj.get('base')} disk={obj.get('disk_mib')}")
+        check("the recipe's [sandbox] is the environment's defaults, as stored", obj.get("sandbox") == HELLO_DEFAULTS, f"sandbox={obj.get('sandbox')}")
+        check("the steps are on stderr: the script's own output (a marker it echoes, and what dpkg printed), `setup.sh exited 0`, the stop", "running setup.sh as root in /work" in err and "setup-says-hello-marker" in err and "Setting up hs90-recipe" in err and "hostside: setup.sh exited 0" in err and f"hostside: stopped {box}" in err, f"err={err}")
+        st, gone = call(sock_path, "GET", f"/v1/sandboxes/{box}")
+        check("the build's sandbox is gone (its disk is the environment's)", st == 404 and err_code(gone) == "broker_not_found", f"HTTP {st} {gone}")
+        st, got = call(sock_path, "GET", "/v1/environments/recipe-hello")
+        check("the environment exists, and is what --json printed", st == 200 and got == obj, f"HTTP {st} {got}")
+        st, sb, running = boot_env("recipe-hello")
+        check("a sandbox made from it boots, with the recipe's defaults (2 vCPUs, 640 MiB)", running and sb.get("vcpus") == 2 and sb.get("mem_mib") == 640, f"HTTP {st} {sb}")
+        code, o, e = guest(sock_path, sb["name"], "hs90-recipe-hello; cat /work/sandbox/recipe-note.txt; test -e /work/.recipe && echo RECIPE-DIR-STILL-THERE; dpkg-query -W -f='${Status}' hs90-recipe") if running else (None, "", "no sandbox")
+        check("it has what the setup made: the package it built and installed runs, its note is there, and the recipe directory is removed", code == 0 and o.splitlines() == ["hs90-recipe-hello", "built-by-recipe", "install ok installed"], f"code={code} out={o!r} err={e!r}")
+        if isinstance(sb, dict) and sb.get("name"):
+            safe_delete(sock_path, sb["name"])
+        build1 = obj.get("build")
+        if not check("the first build's number is an integer", isinstance(build1, int), f"{build1!r}"):
+            return
+
+        # ---- 2. --if-changed.
+        n1 = count()
+        if not check("a count of sandboxes can be read", n1 >= 0, f"{n1}"):
+            return
+        rc, out, err = hs(["environment", "build", "recipe-hello", hello, "--if-changed"])
+        # Catches: a rebuild when nothing changed (the build number moves, a sandbox is made), or another exit or line than the page's.
+        check("--if-changed with nothing changed: exit 0, `recipe-hello  build N  unchanged`, no `building` line", rc == 0 and out == f"recipe-hello  build {build1}  unchanged\n" and "hostside: building" not in err, f"rc={rc} out={out!r} err={err!r}")
+        check("and no sandbox was made, and the build number is the same", same(count(), n1) and (env_of("recipe-hello") or {}).get("build") == build1, f"count {n1}->{count()} env={env_of('recipe-hello')}")
+        files = hello_files(HELLO_BIN.replace("hello", "hellp"))
+        write_recipe(hello, files)
+        digest2, _ = recipe_digest(hello)
+        rc, out, err = hs(["environment", "build", "recipe-hello", hello, "--if-changed"])
+        e2 = env_of("recipe-hello") or {}
+        # Catches: --if-changed that does not see a one-byte change, or a new build that does not carry the new bytes.
+        check("with one byte of a file changed (hello -> hellp), --if-changed builds: exit 0, `replaced`, a higher build, the new digest", rc == 0 and out == f"recipe-hello  build {e2.get('build')}  replaced\n" and isinstance(e2.get("build"), int) and e2["build"] > build1 and e2.get("recipe") == digest2 != digest, f"rc={rc} out={out!r} err={err!r} env={e2}")
+        build2 = e2.get("build")
+        if not check("the rebuilt environment's number is an integer above the first", isinstance(build2, int) and build2 > build1, f"{build2!r}"):
+            return
+        st, sb, running = boot_env("recipe-hello")
+        check("a sandbox made after it boots on the new build", running and sb.get("environment") == {"name": "recipe-hello", "build": build2}, f"HTTP {st} {sb}")
+        code, o, e = guest(sock_path, sb["name"], "hs90-recipe-hello") if running else (None, "", "no sandbox")
+        check("and has the program as changed (it prints hellp)", code == 0 and o == "hs90-recipe-hellp", f"code={code} out={o!r} err={e!r}")
+        if isinstance(sb, dict) and sb.get("name"):
+            safe_delete(sock_path, sb["name"])
+
+        # ---- 3. A recipe built on another: from, made_from, stale, --if-changed.
+        upper = make("upper", {
+            "recipe.toml": ('from = "recipe-hello"\nsetup = "setup.sh"\nprofile = "deny-all"\ndisk = "1G"\ntimeout = "5m"\n\n[sandbox]\nprofile = "deny-all"\ngrants = []\n', 0o644),
+            "setup.sh": ("#!/bin/sh\nset -eu\necho upper > /work/sandbox/upper.txt\n", 0o755),
+        })
+        rc, out, err = hs(["--json", "environment", "build", "recipe-upper", upper])
+        made.append("recipe-upper")
+        up = jline(out) or {}
+        box, on = building(err)
+        # Catches: a `from` that is not the broker's record, a made_from of another sandbox, or a build that did not start from the lower disk.
+        if not check("a recipe with `from` builds: exit 0, `from` is the lower environment and the build it copied, made_from the build's sandbox", rc == 0 and up.get("from") == {"name": "recipe-hello", "build": build2} and up.get("made_from") == box and set(up) == ENV_KEYS | {"from"}, f"rc={rc} {up} box={box} err={err!r}"):
+            return
+        check("and says on which build it built: `on recipe-hello@N`", on == f"recipe-hello@{build2}", f"on={on}")
+        st, sb, running = boot_env("recipe-upper")
+        check("a sandbox made from it boots", running, f"HTTP {st} {sb}")
+        code, o, e = guest(sock_path, sb["name"], "cat /work/sandbox/upper.txt /work/sandbox/recipe-note.txt; hs90-recipe-hello; test -e /work/.recipe && echo RECIPE-DIR-STILL-THERE; true") if running else (None, "", "no sandbox")
+        check("with the lower environment's files and package and its own", code == 0 and o.splitlines() == ["upper", "built-by-recipe", "hs90-recipe-hellp"], f"code={code} out={o!r} err={e!r}")
+        if isinstance(sb, dict) and sb.get("name"):
+            safe_delete(sock_path, sb["name"])
+        up_build = up.get("build")
+        write_recipe(hello, hello_files(HELLO_BIN.replace("hello", "hellq")))
+        rc, out, err = hs(["environment", "build", "recipe-hello", hello])
+        build3 = (env_of("recipe-hello") or {}).get("build")
+        if not check("the lower is built again: exit 0, `replaced`", rc == 0 and out == f"recipe-hello  build {build3}  replaced\n" and isinstance(build3, int) and build3 > build2, f"rc={rc} out={out!r} err={err!r}"):
+            return
+        st, got = call(sock_path, "GET", "/v1/environments/recipe-upper")
+        check("the upper one is stale now, and still names the build it was made on", st == 200 and got.get("stale") is True and got.get("from") == {"name": "recipe-hello", "build": build2}, f"{got}")
+        n1 = count()
+        rc, out, err = hs(["environment", "build", "recipe-upper", upper, "--if-changed"])
+        gu = env_of("recipe-upper") or {}
+        # Catches: --if-changed treating a stale environment with an unchanged recipe as unchanged (the page says it builds it).
+        check("--if-changed with the upper recipe unchanged but its environment stale builds it: exit 0, `replaced`, built on the new lower build, no longer stale", rc == 0 and out == f"recipe-upper  build {gu.get('build')}  replaced\n" and isinstance(gu.get("build"), int) and isinstance(up_build, int) and gu.get("build") > up_build and gu.get("from") == {"name": "recipe-hello", "build": build3} and gu.get("stale") is False and same(count(), n1), f"rc={rc} out={out!r} err={err!r} {gu}")
+
+        # ---- 6a. Refusals before anything is created: the exit the page gives, and nothing made.
+        # From here the client holds both environments (2 of 2), so every build below is of an existing name, and each must leave that
+        # environment exactly as it was.
+        hello_env = env_of("recipe-hello")
+        refusals = [
+            ("an unknown profile", recipe_toml(profile="nonesuch"), 1, "recipe.toml: profile: nonesuch is not one of your profiles", "refused", "checks"),
+            ("a timeout over the client's cap (11m > 10m)", recipe_toml().replace('timeout = "5m"', 'timeout = "11m"'), 1, "recipe.toml: timeout: 11m is over your timeout_max_ms", "refused", "checks"),
+            ("a key that does not exist", recipe_toml(build_extra="bogus = 1"), 2, "recipe.toml: bogus: ", "recipe", "recipe"),
+        ]
+        for n, (label, toml, want_rc, want_line, want_outcome, want_step) in enumerate(refusals):
+            d = make(f"refuse-{n}", {"recipe.toml": (toml, 0o644), "setup.sh": ("#!/bin/sh\nexit 0\n", 0o755)})
+            before = count()
+            rc, out, err = hs(["--json", "environment", "build", "recipe-hello", d])
+            o = jline(out) or {}
+            # Catches: a refusal that comes late (after a sandbox was made), with another exit, or without the page's line.
+            check(
+                f"{label}: refused before anything is made: exit {want_rc}, the page's line, outcome {want_outcome}, step {want_step}, no sandbox made",
+                rc == want_rc and f"hostside: {want_line}" in err and o.get("outcome") == want_outcome and o.get("step") == want_step and o.get("kept") is None and same(count(), before) and env_of("recipe-hello") == hello_env,
+                f"rc={rc} out={out!r} err={err!r} count {before}->{count()}",
+            )
+        d = make("room", hello_files())
+        before = count()
+        rc, out, err = hs(["--json", "environment", "build", "recipe-third", d])
+        if rc == 0:
+            made.append("recipe-third")
+        o = jline(out) or {}
+        check(
+            "a third new environment when the client holds 2 of 2: refused before a guest boots (exit 1, the page's line), no sandbox made",
+            rc == 1 and "hostside: recipe-third would be a new environment, and you hold 2 of 2 (environments_max)" in err and o.get("outcome") == "refused" and o.get("step") == "checks" and same(count(), before) and env_of("recipe-third") is None,
+            f"rc={rc} out={out!r} err={err!r}",
+        )
+
+        # ---- 4. A setup that fails.
+        bad = make("bad", {"recipe.toml": (recipe_toml(), 0o644), "setup.sh": ("#!/bin/sh\necho first-line\necho last-line\nexit 3\n", 0o755)})
+        bad_digest, _ = recipe_digest(bad)
+        rc, out, err = hs(["--json", "environment", "build", "recipe-hello", bad])
+        o = jline(out) or {}
+        kept = o.get("kept")
+        if kept:
+            kept_by_us.append(kept)
+        # Catches: a wrong exit for a failed setup, or an object that lacks a key or names the wrong step, sandbox or command.
+        check(
+            "a setup that exits 3: hostside exits 3, and the object has every key: outcome failed, step setup, the digest, the kept sandbox, its command (exit_code 3, finished), the output's tail, no error, no lines",
+            rc == 3 and set(o) == {"outcome", "kept", "step", "recipe", "expires_at", "command", "output_tail", "error", "lines"} and o.get("outcome") == "failed" and o.get("step") == "setup" and o.get("recipe") == bad_digest and isinstance(kept, str) and isinstance((o.get("command") or {}).get("id"), str) and (o.get("command") or {}).get("exit_code") == 3 and (o.get("command") or {}).get("status") == "finished" and o.get("error") is None and o.get("lines") == [],
+            f"rc={rc} {out!r} err={err!r}",
+        )
+        check("its output_tail ends with the script's last line and holds the first", (o.get("output_tail") or "").endswith("last-line\n") and "first-line\n" in (o.get("output_tail") or ""), f"output_tail={o.get('output_tail')!r}")
+        check(
+            "stderr says it: `setup.sh exited 3`, the sandbox kept and stopped, and the four lines that say what to do with it",
+            "hostside: setup.sh exited 3" in err and f"hostside: the build failed; {kept} is kept, stopped (expires in " in err and f"hostside resume {kept}" in err and f"hostside environment save recipe-hello {kept}" in err and f"hostside rm {kept}" in err and f"hostside logs {kept} {(o.get('command') or {}).get('id')}" in err,
+            f"err={err!r}",
+        )
+        st, sbx = call(sock_path, "GET", f"/v1/sandboxes/{kept}") if kept else (0, {})
+        exp = iso_ms(o.get("expires_at"))
+        # Catches: a kept sandbox that is running, not kept, or kept for the default 24 h and not the recipe's keep_failed (2 h).
+        check(
+            "the kept sandbox is stopped and kept, with the recipe's keep_failed (2 h) as its expiry, the one the object gave",
+            st == 200 and sbx.get("status") == "stopped" and sbx.get("persistent") is True and (sbx.get("snapshot") or {}).get("expires_at") == o.get("expires_at") and exp is not None and abs(exp - (time.time() + 7200) * 1000) < 600000,
+            f"HTTP {st} {sbx}",
+        )
+        rc_ls, ls_out, ls_err = hs(["ls"])
+        check("and `hostside ls` lists it; the environment of that name is exactly as it was", rc_ls == 0 and isinstance(kept, str) and kept in ls_out and env_of("recipe-hello") == hello_env, f"rc={rc_ls} ls={ls_out!r} err={ls_err!r}")
+        # A second build while it is kept: the client has one kept place.
+        before = count()
+        write_recipe(hello, hello_files(HELLO_BIN.replace("hello", "hellr")))
+        rc, out, err = hs(["--json", "environment", "build", "recipe-hello", hello])
+        o2 = jline(out) or {}
+        # Catches: a build that goes past the client's max_persistent, or one that makes a sandbox and loses it.
+        check(
+            "a second build while that one is kept is refused by the broker's cap (max_persistent 1): exit 1, outcome refused, step create, error broker_quota, nothing made, the environment unchanged",
+            rc == 1 and o2.get("outcome") == "refused" and o2.get("step") == "create" and (o2.get("error") or {}).get("code") == "broker_quota" and (o2.get("error") or {}).get("cap") == "persistent" and o2.get("kept") is None and same(count(), before) and (env_of("recipe-hello") or {}).get("build") == build3,
+            f"rc={rc} {out!r} err={err!r}",
+        )
+
+        # The way out the page prints for a failed build, once: look at it (resume: the recipe directory is still on its disk), its log,
+        # then finish it by hand (stop, environment save). Catches a kept sandbox that does not resume, a disk without /work/.recipe, a
+        # log the broker does not serve for the failed command, or a save that does not take the kept sandbox. The save replaces
+        # recipe-upper (no new environment fits under environments_max), and a saved one has no recipe.
+        cmd_id = (o.get("command") or {}).get("id")
+        rc_r, out_r, err_r = hs(["resume", kept]) if isinstance(kept, str) else (1, "", "no sandbox")
+        code_g, out_g, err_g = guest(sock_path, kept, "ls /work/.recipe/setup.sh /work/.recipe/recipe.toml") if rc_r == 0 else (None, "", "not resumed")
+        check("the page's way out: `hostside resume` of the kept sandbox works and /work/.recipe is still on its disk", rc_r == 0 and code_g == 0 and out_g.split() == ["/work/.recipe/recipe.toml", "/work/.recipe/setup.sh"], f"resume rc={rc_r} err={err_r!r} guest={code_g} {out_g!r} {err_g!r}")
+        rc_l, out_l, err_l = hs(["logs", kept, cmd_id]) if isinstance(kept, str) and isinstance(cmd_id, str) else (1, "", "no ids")
+        cmd_exit = (o.get("command") or {}).get("exit_code")
+        # docs/cli.md, Output and exit status: `logs` exits with the command's exit status (the failed script's 3).
+        check("`hostside logs` gives the failed script's output (both of its lines) and exits with the script's own status", cmd_exit == 3 and rc_l == 3 and "first-line" in out_l and "last-line" in out_l, f"rc={rc_l} want={cmd_exit} out={out_l!r} err={err_l!r}")
+        rc_s, out_s, err_s = hs(["stop", kept]) if isinstance(kept, str) else (1, "", "no sandbox")
+        before_up = (env_of("recipe-upper") or {}).get("build")
+        rc_v, out_v, err_v = hs(["environment", "save", "recipe-upper", kept]) if rc_s == 0 else (1, "", "not stopped")
+        sv = env_of("recipe-upper") or {}
+        st_k, body_k = call(sock_path, "GET", f"/v1/sandboxes/{kept}") if isinstance(kept, str) else (0, {})
+        check(
+            "stop, then `hostside environment save recipe-upper SANDBOX` finishes it: a new build with no recipe, made from that sandbox, which is gone",
+            rc_s == 0 and rc_v == 0 and isinstance(sv.get("build"), int) and isinstance(before_up, int) and sv["build"] > before_up and sv.get("recipe") is None and sv.get("made_from") == kept and st_k == 404,
+            f"stop rc={rc_s} {err_s!r} save rc={rc_v} out={out_v!r} err={err_v!r} env={sv} sandbox HTTP {st_k}",
+        )
+        if isinstance(kept, str) and st_k != 404:
+            # The save did not take it: free the one kept place, so the later cases do not fail on broker_quota for the wrong reason.
+            safe_delete(sock_path, kept)
+
+        # ---- 4b. A recipe the broker's upload scan refuses: a secret shape in a file. The shape is made here, at run time.
+        token = "ghp" + "_" + ("Ab1Cd2Ef3G" * 4)[:36]
+        secret = make("secret", {**hello_files(), "files/config.json": ('{"note": "' + token + '"}\n', 0o644)})
+        rc, out, err = hs(["--json", "environment", "build", "recipe-hello", secret])
+        os_ = jline(out) or {}
+        kept = os_.get("kept")
+        # Catches: an upload scan that lets a secret shape into a build, a refusal that is not at the upload step, one that loses the
+        # sandbox (the page keeps it), or a message that does not name the file under .recipe/.
+        check(
+            "a file with a secret shape: refused at the upload (exit 1, outcome refused, step upload, broker_secret naming .recipe/files/config.json), the sandbox kept, the environment as it was",
+            rc == 1 and os_.get("outcome") == "refused" and os_.get("step") == "upload" and (os_.get("error") or {}).get("code") == "broker_secret" and ".recipe/files/config.json" in ((os_.get("error") or {}).get("message") or "") and isinstance(kept, str) and env_of("recipe-hello") == hello_env and token not in out and token not in err,
+            f"rc={rc} out={out!r} err={err!r}",
+        )
+        st_x, sb_x = call(sock_path, "GET", f"/v1/sandboxes/{kept}") if isinstance(kept, str) else (0, {})
+        check("the refused upload's sandbox is kept: stopped and persistent", st_x == 200 and sb_x.get("status") == "stopped" and sb_x.get("persistent") is True, f"HTTP {st_x} {sb_x}")
+        remove_kept(kept, "the refused upload's")
+
+        # ---- 5. A setup that outlives the recipe's timeout.
+        slow = make("slow", {"recipe.toml": (recipe_toml().replace('timeout = "5m"', 'timeout = "45s"'), 0o644), "setup.sh": ("#!/bin/sh\necho before-sleep\nsleep 300\n", 0o755)})
+        t0 = time.monotonic()
+        rc, out, err = hs(["--json", "environment", "build", "recipe-hello", slow])
+        took = time.monotonic() - t0
+        o = jline(out) or {}
+        kept = o.get("kept")
+        if kept:
+            kept_by_us.append(kept)
+        # Catches: a build that hangs past the session, or reports a timeout as success or as another step.
+        check(
+            f"a setup that outlives the recipe's timeout (45 s; the build took {took:.0f} s): exit 3, outcome failed, step setup, the command `lost` (after the script had started), no output tail (its log ended without an exit line), the sandbox kept and stopped",
+            rc == 3 and o.get("outcome") == "failed" and o.get("step") == "setup" and (o.get("command") or {}).get("status") == "lost" and isinstance(kept, str) and "before-sleep" in err and "was lost: the session ended under it" in err and o.get("output_tail") is None and 40 <= took < 150,
+            f"rc={rc} {out!r} err={err!r}",
+        )
+        st, sbx = call(sock_path, "GET", f"/v1/sandboxes/{kept}") if kept else (0, {})
+        check("and that sandbox is stopped, kept, and the environment is as it was", st == 200 and sbx.get("status") == "stopped" and sbx.get("persistent") is True and env_of("recipe-hello") == hello_env, f"HTTP {st} {sbx}")
+        remove_kept(kept, "the timed-out build's")
+
+        # ---- 7. SIGINT during the setup.
+        import select
+        import signal
+
+        sleepy = make("sleepy", {"recipe.toml": (recipe_toml(), 0o644), "setup.sh": ("#!/bin/sh\necho before-sleep\nsleep 120\n", 0o755)})
+        proc = subprocess.Popen([hostside_bin, "--sock", sock_path, "--json", "environment", "build", "recipe-hello", sleepy], stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+        seen = b""
+        saw_marker = False
+        out = err = ""
+        sig_took = None
+        try:
+            t0 = time.monotonic()
+            while time.monotonic() - t0 < 120:
+                r, _, _ = select.select([proc.stderr], [], [], 1)
+                if r:
+                    chunk = os.read(proc.stderr.fileno(), 4096)
+                    if chunk == b"":
+                        break
+                    seen += chunk
+                    if b"before-sleep" in seen:
+                        saw_marker = True
+                        break
+                if proc.poll() is not None:
+                    break
+            t_sig = time.monotonic()
+            if proc.poll() is None:
+                proc.send_signal(signal.SIGINT)
+            out_b, err_b = proc.communicate(timeout=120)
+            sig_took = time.monotonic() - t_sig
+            out = out_b.decode(errors="replace")
+            err = (seen + err_b).decode(errors="replace")
+        except subprocess.TimeoutExpired:
+            # The build did not end after the signal: the check below fails on it (no exit 130), and the process is killed.
+            err = seen.decode(errors="replace")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            n_seen = building(seen.decode(errors="replace"))[0]
+            if isinstance(n_seen, str) and n_seen not in kept_by_us:
+                kept_by_us.append(n_seen)
+        o = jline(out) or {}
+        kept = o.get("kept")
+        named = building(err)[0]
+        for n in (kept, named):
+            if isinstance(n, str) and n not in kept_by_us:
+                kept_by_us.append(n)
+        st, sbx = call(sock_path, "GET", f"/v1/sandboxes/{kept}") if isinstance(kept, str) else (0, {})
+        if proc.returncode != 130:
+            print(f"     [SIGINT case: exit {proc.returncode}]\n     stdout: {out!r}\n     stderr: {err!r}", flush=True)
+        # Catches: a build that does not stop on SIGINT (or is signalled before the script runs), an exit other than 130, an object that
+        # does not say interrupted at the setup step, or one whose fields are not the page's for a signal after the command started.
+        check(
+            "SIGINT once the script is running: exit 130 soon after, outcome interrupted, step setup, the sandbox kept and stopped, expires_at the sandbox's, no command or error or lines",
+            saw_marker and proc.returncode == 130 and sig_took is not None and sig_took < 60 and set(o) == {"outcome", "kept", "step", "recipe", "expires_at", "command", "output_tail", "error", "lines"} and o.get("outcome") == "interrupted" and o.get("step") == "setup" and isinstance(kept, str) and "hostside: interrupted" in err and o.get("error") is None and o.get("lines") == [] and o.get("command") is None and o.get("output_tail") is None and isinstance(o.get("expires_at"), str) and o.get("expires_at") == (sbx.get("snapshot") or {}).get("expires_at"),
+            f"saw_marker={saw_marker} rc={proc.returncode} sig_took={sig_took} {out!r} err={err!r}",
+        )
+        check("and that sandbox is stopped (not left running), kept, with the environment as it was", st == 200 and sbx.get("status") == "stopped" and sbx.get("persistent") is True and env_of("recipe-hello") == hello_env, f"HTTP {st} {sbx}")
+        remove_kept(kept, "the interrupted build's")
+        print(f"     phase 10 took {time.monotonic() - t_phase:.0f} s", flush=True)
+    finally:
+        for n in kept_by_us:
+            safe_delete(sock_path, n)
+        for e in made:
+            safe_delete_env(sock_path, e)
+        shutil.rmtree(tmp, ignore_errors=True)
+        st, status = call(sock_path, "GET", "/v1/status")
+        usage = status.get("usage", {}) if isinstance(status, dict) else {}
+        left = count()
+        check("nothing of the phase is left: no environment, no workspace, no disk in the client's usage, and no sandbox row of any state", st == 200 and usage.get("environments") == 0 and usage.get("workspaces") == 0 and usage.get("disk_bytes") == 0 and left == 0, f"HTTP {st} usage={usage} sandboxes listed={left}")
+
+
 def find_key(doc, key):
     """The first value under `key` anywhere in a JSON document."""
     if isinstance(doc, dict):
@@ -3379,6 +4413,12 @@ def main():
     ap.add_argument("--model-url", help="scripts/mock_model_api.py's address: runs Phase 6 (with --cap-client-sock, whose client holds model.messages and model.count_tokens), and needs --model-key-file and the --hostside-gateway-* arguments")
     ap.add_argument("--model-key-file", help="The stand-in model API's key (the gateway's), to search for where it must not be")
     ap.add_argument("--claude-client-sock", help="With --model-url: also Phase 7, Anthropic's own CLI (the file /opt/bundle/claude of this client's bundle) run in a guest against the stand-in; the client holds model.messages and model.count_tokens")
+    ap.add_argument("--env-client-sock", help="Client broker Unix socket whose client may keep environments (Phases 8 and 9, HS-90); needs --image-sha256 and --runner-image")
+    ap.add_argument("--build-client-sock", help="Client broker Unix socket whose client keeps one sandbox and two environments (Phase 10, HS-90): runs `hostside environment build`; needs --hostside-bin and --image-sha256")
+    ap.add_argument("--hostside-bin", help="The hostside command-line client, for Phase 10")
+    ap.add_argument("--image-sha256", help="With --env-client-sock: the SHA-256 of the guest image file the proof printed before it started (an environment's base must equal it)")
+    ap.add_argument("--runner-image", help="With --env-client-sock: the image file the runner boots from, which Phase 9 replaces (so it runs last)")
+    ap.add_argument("--env-stale-wait-secs", type=int, default=330, help="Phase 9: how long to wait for the sweep to read the runner's health again (the default interval is 120 s)")
     ap.add_argument("--hostside-gateway-log", help="The capability gateway's log file")
     ap.add_argument("--hostside-gateway-metrics", help="The capability gateway's metrics URL")
     ap.add_argument("--hostside-gateway-audit", help="A command that prints the capability gateway's audit (hostside-gateway audit --config ...), given its further arguments")
@@ -3386,6 +4426,12 @@ def main():
     ap.add_argument("--broker-log", help="The broker's log file: Phase 1b checks the console reached none of it")
     ap.add_argument("--runner-log", help="The runner's log file: Phase 1b checks the console reached none of it")
     args = ap.parse_args()
+    if args.build_client_sock and not (args.hostside_bin and args.image_sha256):
+        print("ERROR: --build-client-sock also needs --hostside-bin and --image-sha256", file=sys.stderr)
+        sys.exit(2)
+    if args.env_client_sock and not (args.image_sha256 and args.runner_image):
+        print("ERROR: --env-client-sock also needs --image-sha256 and --runner-image", file=sys.stderr)
+        sys.exit(2)
 
     smoke_no_caps_and_stream(args.sock)
     smoke_console_after_crash(args.sock, args.cap_client_sock, args.broker_log, args.runner_log)
@@ -3419,6 +4465,13 @@ def main():
         smoke_model_api(args.cap_client_sock, args.control_sock, Model(args.model_url, args.model_key_file), args.hostside_gateway_log, args.hostside_gateway_metrics, args.hostside_gateway_audit, args.broker_audit)
         if args.claude_client_sock:
             smoke_real_cli(args.claude_client_sock, Model(args.model_url, args.model_key_file))
+
+    if args.build_client_sock:
+        smoke_environment_build(args.build_client_sock, args.hostside_bin, args.image_sha256)
+    if args.env_client_sock:
+        smoke_environments(args.env_client_sock, args.image_sha256)
+        # The last of all: it replaces the image every later boot would use.
+        smoke_environments_stale(args.env_client_sock, args.runner_image, args.image_sha256, args.env_stale_wait_secs)
 
     still = len(known) - sum(known)
     print(f"\nSummary: {sum(results)}/{len(results)} checks passed" + (f"; {still} known failure(s), marked XFAIL above" if still else ""))

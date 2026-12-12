@@ -8,7 +8,7 @@ the name of each field that is not what it should be, one line. It prints no val
 secret in either of them (a secret is a path of a file).
 
     hold_menu_check.py GATEWAY_TOML BROKER_TOML GH_WORD MODEL_WORD PREFIX REPOS
-        [--gh APP_ID OWNER INSTALLATION_ID] [--model BASE PER_DAY] [--mcp-real BASE] [--session-max-ms MS] [--runner-toml PATH MAX_LIFETIME_SECS] [--profiles NAMES] [--file-profiles JSON] [--secret-env-allow NAMES] [--open-secs SECS] [--sizes MEM_MB DISK_MB] [--counts RUNNING KEPT] [--host-pr] [--protected-refs NAMES]
+        [--gh APP_ID OWNER INSTALLATION_ID] [--model BASE PER_DAY] [--mcp-real BASE] [--session-max-ms MS] [--runner-toml PATH MAX_LIFETIME_SECS] [--profiles NAMES] [--file-profiles JSON] [--secret-env-allow NAMES] [--open-secs SECS] [--sizes MEM_MB DISK_MB] [--counts RUNNING KEPT] [--environments N] [--host-pr] [--protected-refs NAMES]
 
 The six words are taken by position first, and only what follows them is read for the flags, one after the
 other (each at most once, each with exactly its words: a malformed interleaving is an error), so that a prefix
@@ -140,7 +140,7 @@ def main(argv):
     # The flags, one after the other, each at most once, each with exactly its words; anything else is an error.
     gh = model = mcp_real = None
     rest = list(argv[6:])
-    arity = {"--gh": 3, "--model": 2, "--mcp-real": 1, "--session-max-ms": 1, "--runner-toml": 2, "--profiles": 1, "--file-profiles": 1, "--secret-env-allow": 1, "--open-secs": 1, "--sizes": 2, "--counts": 2, "--host-pr": 0, "--protected-refs": 1}
+    arity = {"--gh": 3, "--model": 2, "--mcp-real": 1, "--session-max-ms": 1, "--runner-toml": 2, "--profiles": 1, "--file-profiles": 1, "--secret-env-allow": 1, "--open-secs": 1, "--sizes": 2, "--counts": 2, "--environments": 1, "--host-pr": 0, "--protected-refs": 1}
     seen = {}
     while rest:
         flag = rest.pop(0)
@@ -158,6 +158,10 @@ def main(argv):
     mem_max, disk_max = seen.get("--sizes", ["", ""])
     run_max, kept_max = seen.get("--counts", ["", ""])
     running, kept = int(run_max or 2), int(kept_max or 2)
+    # HOSTSIDE_HOLD_ENVIRONMENTS_MAX: how many environments dev may keep; "" is the switch not set (dev has no environments_max and its
+    # workspaces_max is as it was).
+    env_max = seen.get("--environments", [""])[0]
+    envs = int(env_max or 0)
     host_pr = "--host-pr" in seen
     # HOSTSIDE_HOLD_PROTECTED_REFS: what git.push must carry as protected_refs, the gateway's default two and then the names
     # given (said here and not taken from kvm_proof.sh's word, so that a list without main fails); None when the switch is not set.
@@ -298,7 +302,9 @@ def main(argv):
     need("budgets.dev.max_running (what HOSTSIDE_HOLD_RUNNING_MAX asked, or 2)",
          br.get("budgets", {}).get("dev", {}).get("max_running") == running)
     need("clients.dev.max_persistent (what HOSTSIDE_HOLD_KEPT_MAX asked, or 2)", dev.get("max_persistent") == kept)
-    need("clients.dev.workspaces_max (kept + running)", dev.get("workspaces_max") == kept + running)
+    need("clients.dev.workspaces_max (kept + running + environments)", dev.get("workspaces_max") == kept + running + envs)
+    need("clients.dev.environments_max (what HOSTSIDE_HOLD_ENVIRONMENTS_MAX asked, or not set)",
+         (dev.get("environments_max") == envs) if env_max else ("environments_max" not in dev))
     # Sizes: dev's ceilings are what was asked, or absent (the broker's own defaults); the runner follows only when asked.
     need("clients.dev.mem_mib_max (what HOSTSIDE_HOLD_MEM_MB_MAX asked, or not set)",
          (dev.get("mem_mib_max") == int(mem_max)) if mem_max else ("mem_mib_max" not in dev and "mem_mb_max" not in dev))
@@ -314,8 +320,8 @@ def main(argv):
             want["mem_mib_max"] = int(mem_max)
         if disk_max and int(disk_max) > 16384:
             want["disk_mib_max"] = int(disk_max)
-        if disk_max or run_max or kept_max:
-            disks = ((kept + running) * int(disk_max or 4096) + 10240) * 1048576
+        if disk_max or run_max or kept_max or env_max:
+            disks = ((kept + running + envs) * int(disk_max or 4096) + 10240) * 1048576
             if disks > 107374182400:
                 want["disks_max_bytes"] = disks
         for k in ("mem_budget_mib", "mem_mib_max", "disk_mib_max", "disks_max_bytes"):

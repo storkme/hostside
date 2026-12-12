@@ -11,7 +11,8 @@
 # its code host (as a third: a GitHub App's token mint, Git over smart HTTP by
 # `git http-backend`, the API's routes for pull requests), inside Docker with the runner unit's exact
 # nine capabilities and /dev/kvm, then executes
-# scripts/cap_smoke.py across its phases (the seventh only with HOSTSIDE_CLAUDE_BIN, below).
+# scripts/cap_smoke.py across its phases (the seventh only with HOSTSIDE_CLAUDE_BIN, below; the last three are the
+# environments' (HS-90), the command-line client's build among them: the last of all replaces the image file under the running runner, in the container's copy).
 #
 # No credential outlives the run: the App's key is made by `openssl genrsa`
 # inside the container and goes with it.
@@ -100,6 +101,14 @@
 #                      follows only when one is set: mem_budget_mib = running x (mem ceiling + 224), never under
 #                      3072, and disks_max_bytes to admit that many disks of the disk ceiling, if over 100 GiB.
 #                      Memory is real: four running guests of 4096 MB are 17 GB of the machine. Disks are sparse.
+#   HOSTSIDE_HOLD_ENVIRONMENTS_MAX  with HOSTSIDE_HOLD: how many environments the client `dev` may keep (its environments_max;
+#                      a whole number, 1 to 16, the range of HOSTSIDE_HOLD_KEPT_MAX). Optional; set but empty is refused, and so
+#                      is 0 (leave it unset for none); unset leaves the generated configs exactly as they were (no
+#                      environments_max, so none). `dev` is persistent_allowed already, which an environment needs. What has to
+#                      follow is written only when it is set: `dev`'s workspaces_max is kept + running + environments (an
+#                      environment's disk counts in it), and the runner's disks_max_bytes admits that many disks of the disk
+#                      ceiling (or 4096 MB), if over 100 GiB. Environments are the broker's: this makes them possible, nothing
+#                      more; there is no live check of them in the held stack.
 #   HOSTSIDE_HOLD_PROFILES   with HOSTSIDE_HOLD: network profiles for the client `dev`, which has only `deny-all` without
 #                      this (the guest has no network device; every connection goes by name through a proxy
 #                      that holds the profile's list). A comma list, each at most once, from a CLOSED set,
@@ -439,7 +448,7 @@ run_inner() {
              /run/hostside-runner /run/hostside-gateway /run/hostside-tool /opt/hostside-gateway /etc/hostside-gateway/keys /var/lib/hostside-gateway \
              /var/lib/mock-github/repos \
              /run/hostside/nocap /run/hostside/captest \
-             /run/hostside/bundlebot /run/hostside/daemonbot /run/hostside/control
+             /run/hostside/bundlebot /run/hostside/daemonbot /run/hostside/envbot /run/hostside/recipebot /run/hostside/control
 
     install -m 0755 -o 0 -g 0 /host/fc/firecracker-v1.18.0-x86_64 /opt/hostside-runner/firecracker
     install -m 0755 -o 0 -g 0 /host/fc/jailer-v1.18.0-x86_64 /opt/hostside-runner/jailer
@@ -448,6 +457,7 @@ run_inner() {
     install -m 0755 -o 0 -g 0 /host/bin/hostside-gateway-front /opt/hostside-runner/hostside-gateway-front
     install -m 0755 -o 0 -g 0 /host/bin/hostsided /opt/hostside/hostsided
     install -m 0755 -o 0 -g 0 /host/bin/hostside-check /opt/hostside/hostside-check
+    install -m 0755 -o 0 -g 0 /host/bin/hostside /opt/hostside/hostside
     install -m 0755 -o 0 -g 0 /host/bin/hostside-gateway /opt/hostside-gateway/hostside-gateway
 
     # The gateway, its tool and its code host run as uids of their own: the gateway refuses
@@ -489,6 +499,7 @@ PYEOF
     check_copy /opt/hostside-runner/hostside-gateway-front hostside-gateway-front
     check_copy /opt/hostside/hostsided hostsided
     check_copy /opt/hostside/hostside-check hostside-check
+    check_copy /opt/hostside/hostside hostside
     check_copy /opt/hostside-gateway/hostside-gateway hostside-gateway
     check_copy /var/lib/hostside-runner/images/vmlinux-6.18.62 vmlinux-6.18.62
     check_copy /var/lib/hostside-runner/images/sandbox-base.ext4 sandbox-base.ext4
@@ -690,10 +701,11 @@ EOF
     # HOSTSIDE_HOLD_RUNNING_MAX / HOSTSIDE_HOLD_KEPT_MAX: more of them. The budget is for as many guests as run at once (2 without the
     # variable) and the disks for as many as `dev` may hold (kept + running, 2 + 2 without them), each at the ceiling
     # asked or, without a size variable, at the broker's default (1024 MB, 4096 MB).
-    if [ -n "${HOSTSIDE_HOLD_MEM_MB_MAX:-}${HOSTSIDE_HOLD_DISK_MB_MAX:-}${HOSTSIDE_HOLD_RUNNING_MAX:-}${HOSTSIDE_HOLD_KEPT_MAX:-}" ]; then
+    if [ -n "${HOSTSIDE_HOLD_MEM_MB_MAX:-}${HOSTSIDE_HOLD_DISK_MB_MAX:-}${HOSTSIDE_HOLD_RUNNING_MAX:-}${HOSTSIDE_HOLD_KEPT_MAX:-}${HOSTSIDE_HOLD_ENVIRONMENTS_MAX:-}" ]; then
         : > /tmp/runner-sizes.toml
         hold_run=${HOSTSIDE_HOLD_RUNNING_MAX:-2}
-        hold_held=$(( ${HOSTSIDE_HOLD_KEPT_MAX:-2} + hold_run ))
+        # HOSTSIDE_HOLD_ENVIRONMENTS_MAX: an environment's disk counts in disks_max_bytes as every guest's does.
+        hold_held=$(( ${HOSTSIDE_HOLD_KEPT_MAX:-2} + hold_run + ${HOSTSIDE_HOLD_ENVIRONMENTS_MAX:-0} ))
         if [ -n "${HOSTSIDE_HOLD_MEM_MB_MAX:-}${HOSTSIDE_HOLD_RUNNING_MAX:-}" ]; then
             hold_budget=$((hold_run * (${HOSTSIDE_HOLD_MEM_MB_MAX:-1024} + 128 + 64 + 32)))
             [ "$hold_budget" -ge 3072 ] || hold_budget=3072
@@ -701,7 +713,7 @@ EOF
             echo "mem_budget_mib = $hold_budget" >> /tmp/runner-sizes.toml
             sed -i '/^mem_budget_mib = /d' /etc/hostside/runner.toml
         fi
-        if [ -n "${HOSTSIDE_HOLD_DISK_MB_MAX:-}${HOSTSIDE_HOLD_RUNNING_MAX:-}${HOSTSIDE_HOLD_KEPT_MAX:-}" ]; then
+        if [ -n "${HOSTSIDE_HOLD_DISK_MB_MAX:-}${HOSTSIDE_HOLD_RUNNING_MAX:-}${HOSTSIDE_HOLD_KEPT_MAX:-}${HOSTSIDE_HOLD_ENVIRONMENTS_MAX:-}" ]; then
             [ "${HOSTSIDE_HOLD_DISK_MB_MAX:-4096}" -le 16384 ] || echo "disk_mib_max = $HOSTSIDE_HOLD_DISK_MB_MAX" >> /tmp/runner-sizes.toml
             hold_disks=$(( (hold_held * ${HOSTSIDE_HOLD_DISK_MB_MAX:-4096} + 10240) * 1048576 ))
             [ "$hold_disks" -le 107374182400 ] || echo "disks_max_bytes = $hold_disks" >> /tmp/runner-sizes.toml
@@ -809,6 +821,41 @@ persistent_allowed = true
 max_persistent = 1
 bundle = "test-bundle"
 daemon_entrypoint = "/opt/bundle/daemon-exit.py"
+
+# HS-90: environments (cap_smoke.py's Phases 8 and 9). It keeps sandboxes and saves their disks as environments, and a
+# create from one may grow the disk (disk_mib_max is above the 2048 the proof asks for). Its caps are what the two
+# phases need and no more (two kept, two environments, three workspaces), and its default disk (512) is not the
+# size the proof builds at (1024), so a copy falling back to the default would show.
+[clients.envbot]
+budget = "smoke"
+listen = { kind = "unix", path = "/run/hostside/envbot/api.sock", uid = "root" }
+widen = "tighten-only"
+timeout_max_ms = 600000
+extend_max_ms = 300000
+mem_mib_default = 512
+disk_mib_default = 512
+disk_mib_max = 3072
+persistent_allowed = true
+max_persistent = 2
+environments_max = 2
+workspaces_max = 3
+
+# HS-90 part 2 (cap_smoke.py's Phase 10): the command-line client's `environment build` runs as this client. One kept place, so a
+# failed build's sandbox holds it and a second build is refused by the cap; two environments and three workspaces are what a build on
+# another peaks at (the two environments and the build's sandbox).
+[clients.recipebot]
+budget = "smoke"
+listen = { kind = "unix", path = "/run/hostside/recipebot/api.sock", uid = "root" }
+widen = "tighten-only"
+timeout_max_ms = 600000
+extend_max_ms = 300000
+mem_mib_default = 512
+disk_mib_default = 512
+disk_mib_max = 3072
+persistent_allowed = true
+max_persistent = 1
+environments_max = 2
+workspaces_max = 3
 EOF
 
     # HOSTSIDE_HOLD: the client `dev` for the host's caller. Its socket is in $HOSTSIDE_HOLD_DIR (/hold
@@ -843,6 +890,10 @@ EOF
             dev_agent_set="$dev_agent_set"', agent = ["git.fetch", "github.pr.read", "github.pr.reviews", "github.pr.review-comments", "github.pr.comments", "git.push", "github.pr", "github.pr.comment", "github.pr.close", "github.pr.update", "tools.mcp", "model.messages", "model.count_tokens"]'
             dev_bundle='bundle = "claude-bundle"'
         fi
+        # HOSTSIDE_HOLD_ENVIRONMENTS_MAX (the host has checked it: a whole number, 1 to 16): one line after workspaces_max, only when it
+        # is set (it carries its own newline, so that unset leaves the generated file byte for byte as it was).
+        dev_environments=""
+        [ -z "${HOSTSIDE_HOLD_ENVIRONMENTS_MAX:-}" ] || dev_environments=$'\nenvironments_max = '"$HOSTSIDE_HOLD_ENVIRONMENTS_MAX"
         cat >> /etc/hostside/config.toml <<EOF
 
 [budgets.dev]
@@ -859,7 +910,7 @@ mem_mib_default = 512
 disk_mib_default = 1024
 persistent_allowed = true
 max_persistent = ${HOSTSIDE_HOLD_KEPT_MAX:-2}
-workspaces_max = $(( ${HOSTSIDE_HOLD_KEPT_MAX:-2} + ${HOSTSIDE_HOLD_RUNNING_MAX:-2} ))
+workspaces_max = $(( ${HOSTSIDE_HOLD_KEPT_MAX:-2} + ${HOSTSIDE_HOLD_RUNNING_MAX:-2} + ${HOSTSIDE_HOLD_ENVIRONMENTS_MAX:-0} ))$dev_environments
 $dev_bundle
 $dev_secret_env
 grant_sets = { read = [$dev_read], work = [$dev_work], tools = ["tools.mcp"]$dev_agent_set }
@@ -1380,7 +1431,7 @@ EOF
         # What the seds above did, held: the generated files read as TOML, field by field (scripts/hold_menu_check.py).
         # A sed that matched nothing exits 0; this is what says so, and the stack does not start on it.
         menu_check=(/host/scripts/hold_menu_check.py /etc/hostside-gateway/config.toml /etc/hostside/config.toml "$gh_word" "$model_word" "$GH_PREFIX" "$GH_REPO")
-        menu_check+=(--sizes "${HOSTSIDE_HOLD_MEM_MB_MAX:-}" "${HOSTSIDE_HOLD_DISK_MB_MAX:-}" --counts "${HOSTSIDE_HOLD_RUNNING_MAX:-}" "${HOSTSIDE_HOLD_KEPT_MAX:-}")
+        menu_check+=(--sizes "${HOSTSIDE_HOLD_MEM_MB_MAX:-}" "${HOSTSIDE_HOLD_DISK_MB_MAX:-}" --counts "${HOSTSIDE_HOLD_RUNNING_MAX:-}" "${HOSTSIDE_HOLD_KEPT_MAX:-}" --environments "${HOSTSIDE_HOLD_ENVIRONMENTS_MAX:-}")
         menu_check+=(--profiles "${HOSTSIDE_HOLD_PROFILES:-}" --open-secs "${HOSTSIDE_HOLD_PROFILE_OPEN_SECS:-}")
         [ -z "${HOSTSIDE_HOLD_FILE_PROFILES:-}" ] || menu_check+=(--file-profiles "$HOSTSIDE_HOLD_FILE_PROFILES")
         [ -z "${HOSTSIDE_HOLD_SECRET_ENV_ALLOW:-}" ] || menu_check+=(--secret-env-allow "$HOSTSIDE_HOLD_SECRET_ENV_ALLOW")
@@ -1561,6 +1612,8 @@ SHEOF
         /run/hostside/captest/api.sock \
         /run/hostside/bundlebot/api.sock \
         /run/hostside/daemonbot/api.sock \
+        /run/hostside/envbot/api.sock \
+        /run/hostside/recipebot/api.sock \
         /run/hostside/control/api.sock
     if [ -n "${HOSTSIDE_HOLD:-}" ]; then
         run_hold
@@ -1577,6 +1630,11 @@ SHEOF
         --control-sock /run/hostside/control/api.sock \
         --bundle-client-sock /run/hostside/bundlebot/api.sock \
         --daemon-client-sock /run/hostside/daemonbot/api.sock \
+        --env-client-sock /run/hostside/envbot/api.sock \
+        --build-client-sock /run/hostside/recipebot/api.sock \
+        --hostside-bin /opt/hostside/hostside \
+        --image-sha256 "$(proof_printed sandbox-base.ext4)" \
+        --runner-image /var/lib/hostside-runner/images/sandbox-base.ext4 \
         --hostside-gateway-restart /tmp/hostside-gateway-start.sh \
         --mock-url "http://127.0.0.1:$MOCK_PORT" \
         --mock-root "$MOCK_HOME/repos" \
@@ -1591,6 +1649,10 @@ SHEOF
         --broker-audit /tmp/broker-audit.sh \
         --broker-log /tmp/broker.log \
         --runner-log /tmp/runner.log
+
+    # The runner's own copy of the image: phase 9 of the smoke replaces it and puts it back, and the files-unchanged check below only
+    # hashes the read-only host file. Before the live check boots from it, it must be the file the log printed.
+    check_copy /var/lib/hostside-runner/images/sandbox-base.ext4 sandbox-base.ext4
 
     if [ -n "${HOSTSIDE_LIVE_CHECK:-}" ]; then
         run_live_check
@@ -1670,7 +1732,8 @@ capability github.pr: POST http://localhost/call/github.pr/repos/<owner>/<repo>/
 === HELD-OPEN STACK: up ===
 socket     $HOSTSIDE_HOLD_HOST_DIR/dev/api.sock   (the broker's API; the caller is uid $HOSTSIDE_HOLD_UID, by SO_PEERCRED)
 client     dev   (budget dev: ${HOSTSIDE_HOLD_RUNNING_MAX:-2} running, 2 vCPUs each; $(( ${HOSTSIDE_HOLD_KEPT_MAX:-2} + ${HOSTSIDE_HOLD_RUNNING_MAX:-2} )) sandboxes, ${HOSTSIDE_HOLD_KEPT_MAX:-2} persistent; HOSTSIDE_HOLD_RUNNING_MAX, HOSTSIDE_HOLD_KEPT_MAX)
-sizes      dev's ceilings: ${HOSTSIDE_HOLD_MEM_MB_MAX:-1024} MB memory, ${HOSTSIDE_HOLD_DISK_MB_MAX:-4096} MB disk, 2 vCPUs (HOSTSIDE_HOLD_MEM_MB_MAX, HOSTSIDE_HOLD_DISK_MB_MAX; a create asks, its default stays 512 / 1024)
+${HOSTSIDE_HOLD_ENVIRONMENTS_MAX:+envs       dev may keep up to $HOSTSIDE_HOLD_ENVIRONMENTS_MAX environments, each the disk of a stopped sandbox saved as a starting point (HOSTSIDE_HOLD_ENVIRONMENTS_MAX)
+}sizes      dev's ceilings: ${HOSTSIDE_HOLD_MEM_MB_MAX:-1024} MB memory, ${HOSTSIDE_HOLD_DISK_MB_MAX:-4096} MB disk, 2 vCPUs (HOSTSIDE_HOLD_MEM_MB_MAX, HOSTSIDE_HOLD_DISK_MB_MAX; a create asks, its default stays 512 / 1024)
            a guest's disk is a sparse file: it grows in this container's filesystem as the guest writes, so the real limit is the host's disk under it, not df here
 session    the broker's ceiling is $((${HOSTSIDE_HOLD_SESSION_MS:-1800000} / 1000)) s from the latest create or resume (HOSTSIDE_HOLD_SESSION_MAX_SECS; timeout_max_ms);
            a create with no timeout_ms gets 300 s, so ask for the time you want; kept alive by extends of at most 300 s (extend_max_ms);
@@ -1817,7 +1880,8 @@ for req in \
     "$BIN_DIR/hostside-proxy" \
     "$BIN_DIR/hostside-gateway-front" \
     "$BIN_DIR/hostside-gateway" \
-    "$BIN_DIR/hostside-check"
+    "$BIN_DIR/hostside-check" \
+    "$BIN_DIR/hostside"
 do
     if [ ! -e "$req" ]; then
         echo "kvm_proof.sh: missing prerequisite: $req" >&2
@@ -1901,7 +1965,10 @@ if [ -n "${HOSTSIDE_HOLD:-}" ]; then
     # dev's counts: how many run at once (2 to 4: the runner's config here has 4 slots) and how many it keeps (2 to 16).
     HOLD_RUN=
     HOLD_KEPT=
-    for hold_v in RUNNING:RUN:2:4 KEPT:KEPT:2:16; do
+    # dev's environments_max: how many environments it may keep (1 to 16, as its kept sandboxes). 0 is refused with the empty
+    # value: unset is how to have none.
+    HOLD_ENVS=
+    for hold_v in RUNNING:RUN:2:4 KEPT:KEPT:2:16 ENVIRONMENTS:ENVS:1:16; do
         IFS=: read -r hold_k hold_to hold_lo hold_hi <<< "$hold_v"
         hold_name=HOSTSIDE_HOLD_${hold_k}_MAX
         if [ "${!hold_name+set}" = set ]; then
@@ -2236,7 +2303,7 @@ print("ok" if len(b) <= 16384 and first in (b"-----BEGIN RSA " + b"PRIVATE KEY--
     # The checked profiles of HOSTSIDE_HOLD_PROFILES_FILE go in as one JSON value; the file is not mounted.
     fp_args=()
     [ -z "$HOLD_FILE_PROFILES" ] || fp_args=(-e "HOSTSIDE_HOLD_FILE_PROFILES=$HOLD_FILE_PROFILES")
-    hold_args=(-v "$HOLD_DIR:/hold" --label "hostside-hold=$HOLD_DIR" -e "HOSTSIDE_HOLD_MAX_SECS=$HOLD_MAX" -e "HOSTSIDE_HOLD_SESSION_MS=$((HOLD_SESSION * 1000))" ${HOLD_PROFILES:+-e "HOSTSIDE_HOLD_PROFILES=$HOLD_PROFILES"} ${HOLD_OPEN:+-e "HOSTSIDE_HOLD_PROFILE_OPEN_SECS=$HOLD_OPEN"} ${fp_args[@]+"${fp_args[@]}"} ${HOLD_SECRET_ENV:+-e "HOSTSIDE_HOLD_SECRET_ENV_ALLOW=$HOLD_SECRET_ENV"} ${HOLD_BUNDLE_DIR:+-v "$HOLD_BUNDLE_DIR:/host/bundle-extra:ro" -e "HOSTSIDE_HOLD_BUNDLE_MB=$HOLD_BUNDLE_MB"} ${HOLD_MEM:+-e "HOSTSIDE_HOLD_MEM_MB_MAX=$HOLD_MEM"} ${HOLD_DISK:+-e "HOSTSIDE_HOLD_DISK_MB_MAX=$HOLD_DISK"} ${HOLD_RUN:+-e "HOSTSIDE_HOLD_RUNNING_MAX=$HOLD_RUN"} ${HOLD_KEPT:+-e "HOSTSIDE_HOLD_KEPT_MAX=$HOLD_KEPT"} -e HOSTSIDE_HOLD -e "HOSTSIDE_HOLD_HOST_DIR=$HOLD_DIR" -e "HOSTSIDE_HOLD_UID=$(id -u)" -e "HOSTSIDE_HOLD_PID=$$" -e "HOSTSIDE_HOLD_MCP_PATH=$MCP_PATH" ${mcp_args[@]+"${mcp_args[@]}"} ${gh_args[@]+"${gh_args[@]}"} ${model_args[@]+"${model_args[@]}"})
+    hold_args=(-v "$HOLD_DIR:/hold" --label "hostside-hold=$HOLD_DIR" -e "HOSTSIDE_HOLD_MAX_SECS=$HOLD_MAX" -e "HOSTSIDE_HOLD_SESSION_MS=$((HOLD_SESSION * 1000))" ${HOLD_PROFILES:+-e "HOSTSIDE_HOLD_PROFILES=$HOLD_PROFILES"} ${HOLD_OPEN:+-e "HOSTSIDE_HOLD_PROFILE_OPEN_SECS=$HOLD_OPEN"} ${fp_args[@]+"${fp_args[@]}"} ${HOLD_SECRET_ENV:+-e "HOSTSIDE_HOLD_SECRET_ENV_ALLOW=$HOLD_SECRET_ENV"} ${HOLD_BUNDLE_DIR:+-v "$HOLD_BUNDLE_DIR:/host/bundle-extra:ro" -e "HOSTSIDE_HOLD_BUNDLE_MB=$HOLD_BUNDLE_MB"} ${HOLD_MEM:+-e "HOSTSIDE_HOLD_MEM_MB_MAX=$HOLD_MEM"} ${HOLD_DISK:+-e "HOSTSIDE_HOLD_DISK_MB_MAX=$HOLD_DISK"} ${HOLD_RUN:+-e "HOSTSIDE_HOLD_RUNNING_MAX=$HOLD_RUN"} ${HOLD_KEPT:+-e "HOSTSIDE_HOLD_KEPT_MAX=$HOLD_KEPT"} ${HOLD_ENVS:+-e "HOSTSIDE_HOLD_ENVIRONMENTS_MAX=$HOLD_ENVS"} -e HOSTSIDE_HOLD -e "HOSTSIDE_HOLD_HOST_DIR=$HOLD_DIR" -e "HOSTSIDE_HOLD_UID=$(id -u)" -e "HOSTSIDE_HOLD_PID=$$" -e "HOSTSIDE_HOLD_MCP_PATH=$MCP_PATH" ${mcp_args[@]+"${mcp_args[@]}"} ${gh_args[@]+"${gh_args[@]}"} ${model_args[@]+"${model_args[@]}"})
     if [ -n "$hold_lc_set" ]; then LC_ALL=$hold_lc_was; else unset LC_ALL; fi
 fi
 

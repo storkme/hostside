@@ -1169,25 +1169,49 @@ async fn sandbox_op(
             let (_held, row) = locked(ctx, &row).await?;
             // The body was read before the turn came: a stop may have landed meanwhile.
             session(&row)?;
-            let left = lifetime_left(app, &row).await?;
-            let ms = ms.min(left);
-            // lifetime_left may have refreshed the expiry from the guest (a row from before
+            fill_legacy_times(app, &row).await?;
+            // The refresh above may have filled in the expiry from the guest (a row from before
             // the broker kept it): build the deadline from the stored one, not the stale read.
-            let expires = app.row(row.id)?.expires_ms.ok_or_else(BrokerError::internal)?;
+            let expires = app.row(row.id)?.expires_ms.ok_or_else(|| {
+                BrokerError::upstream("the runner didn't say when the session started or times out")
+            })?;
             // The guest's deadline passed before the sweep marked the row: the session has
             // ended. Ask the runner nothing: it would take the new deadline onto the ended
             // guest's record, which is not an extend.
             if expires <= now_ms() {
                 return Err(BrokerError::not_running(&row.name, "stopped"));
             }
+            // Only now the lifetime cap: a session past its end is not running, whatever room it had.
+            // At the cap, a guest that has ended or is ending (the sweep has not marked it) is also
+            // not running, which comes first: the runner is asked, on this path only.
+            let left = match lifetime_left(app, &row).await {
+                Ok(left) => left,
+                Err(e) => {
+                    // The read fails as any runner call does (a guest the runner no longer has is
+                    // broker_not_found, and its row is marked), so a quota is never said in its place.
+                    if let Some(id) = row.vm_id.as_deref() {
+                        let g = app
+                            .runner_of(&row)?
+                            .get(id)
+                            .await
+                            .map_err(|re| app.runner_err(&row, re, "a read of the session"))?;
+                        if g.state != "running" {
+                            return Err(BrokerError::not_running(&row.name, "stopped"));
+                        }
+                    }
+                    return Err(e);
+                }
+            };
+            let ms = ms.min(left);
             let deadline = expires + ms as i64;
             let r = meta
                 .timings
                 .timed("runner", app.runner_of(&row)?.deadline(row.vm_id.as_deref().unwrap_or(""), deadline))
                 .await;
             match r {
-                // The runner takes a deadline on a guest that has ended: that is not an extend.
-                Ok(g) if !g.running() => return Err(BrokerError::not_running(&row.name, "stopped")),
+                // The runner takes a deadline on a guest that has ended, or is ending: that is
+                // not an extend.
+                Ok(g) if g.state != "running" => return Err(BrokerError::not_running(&row.name, "stopped")),
                 Ok(g) => {
                     app.db().conn.execute(
                         "UPDATE sandboxes SET expires_ms = ?1 WHERE id = ?2",
@@ -2630,27 +2654,35 @@ fn session(row: &Row) -> Result<String, BrokerError> {
     }
 }
 
+/// A session from before the broker kept its start and expiry: reads the guest and records
+/// them. A guest that is not `running` (ended, or stopping) is `broker_not_running`, and
+/// nothing is recorded.
+async fn fill_legacy_times(app: &App, row: &Row) -> Result<(), BrokerError> {
+    if row.started_ms.is_some() && row.expires_ms.is_some() {
+        return Ok(());
+    }
+    let id = row.vm_id.clone().ok_or_else(BrokerError::internal)?;
+    let g = app
+        .runner_of(row)?
+        .get(&id)
+        .await
+        .map_err(|e| app.runner_err(row, e, "a read of the session"))?;
+    if g.state != "running" {
+        return Err(BrokerError::not_running(&row.name, "stopped"));
+    }
+    app.db().conn.execute(
+        "UPDATE sandboxes SET started_ms = ?1, expires_ms = ?2 WHERE id = ?3",
+        params![g.started_ms, g.deadline_ms, row.id],
+    )?;
+    Ok(())
+}
+
 /// How much longer the running session may be extended. A session's whole
 /// lifetime, from its start to its expiry across every extend, stays within
 /// the agent's `timeout_max_ms`; a resume starts a new session and a new
-/// lifetime. With no room left, `broker_quota` (`cap: lifetime`).
+/// lifetime. With no room left, `broker_quota` (`cap: lifetime`). The caller has run
+/// `fill_legacy_times` and checked the session has not already expired.
 async fn lifetime_left(app: &App, row: &Row) -> Result<u64, BrokerError> {
-    if row.started_ms.is_none() || row.expires_ms.is_none() {
-        // A session from before the broker kept its start: read the guest.
-        let id = row.vm_id.clone().ok_or_else(BrokerError::internal)?;
-        let g = app
-            .runner_of(row)?
-            .get(&id)
-            .await
-            .map_err(|e| app.runner_err(row, e, "a read of the session"))?;
-        if !g.running() {
-            return Err(BrokerError::not_running(&row.name, "stopped"));
-        }
-        app.db().conn.execute(
-            "UPDATE sandboxes SET started_ms = ?1, expires_ms = ?2 WHERE id = ?3",
-            params![g.started_ms, g.deadline_ms, row.id],
-        )?;
-    }
     let now = app.row(row.id)?;
     let (Some(start), Some(end)) = (now.started_ms, now.expires_ms) else {
         return Err(BrokerError::upstream(

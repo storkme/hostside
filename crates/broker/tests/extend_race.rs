@@ -133,3 +133,88 @@ async fn an_extend_of_a_legacy_row_whose_guest_ended_is_not_running_and_fills_no
         "the legacy read filled in the expiry"
     );
 }
+
+#[tokio::test]
+async fn an_expired_session_at_its_maximum_lifetime_is_not_running_not_a_lifetime_quota() {
+    // chatbot-a's timeout_max_ms is 600000. A session that was extended to it and has since
+    // passed its deadline (the sweep has not marked it) has ended: the lifetime cap must not
+    // answer first.
+    let h = start().await;
+    let name = h.create("chatbot-a", json!({"timeout_ms": 60_000})).await;
+    let past = common::fake_runner::now_ms() - 120_000;
+    h.db()
+        .execute(&format!("UPDATE sandboxes SET started_ms = {}, expires_ms = {past} WHERE name = '{name}'", past - 600_000), [])
+        .unwrap();
+    let deadlines = h.reqs_to("POST", "/deadline").len();
+    let r = h.call("chatbot-a", "POST", &sb(&name, "/extend"), Some(json!({"ms": 30_000}))).await;
+    assert_eq!(r.status, 409, "{}", r.json());
+    assert_eq!(r.code(), "broker_not_running", "{}", r.json());
+    assert_eq!(h.reqs_to("POST", "/deadline").len(), deadlines, "the runner was asked for a deadline");
+    assert_eq!(h.sql::<i64>(&format!("SELECT expires_ms FROM sandboxes WHERE name = '{name}'")), past, "the expiry moved");
+}
+
+#[tokio::test]
+async fn a_live_session_at_its_maximum_lifetime_still_gets_the_lifetime_quota() {
+    let h = start().await;
+    let name = h.create("chatbot-a", json!({"timeout_ms": 60_000})).await;
+    let now = common::fake_runner::now_ms();
+    h.db()
+        .execute(&format!("UPDATE sandboxes SET started_ms = {}, expires_ms = {} WHERE name = '{name}'", now - 590_000, now + 10_000), [])
+        .unwrap();
+    let r = h.call("chatbot-a", "POST", &sb(&name, "/extend"), Some(json!({"ms": 30_000}))).await;
+    assert_eq!(r.status, 403, "{}", r.json());
+    assert_eq!(r.code(), "broker_quota", "{}", r.json());
+    assert_eq!(r.json()["error"]["cap"], "lifetime", "{}", r.json());
+}
+
+#[tokio::test]
+async fn an_extend_of_a_stopping_guest_is_not_running_and_the_expiry_is_unchanged() {
+    // The guest is stopping: the runner would take a deadline on it, and the row would store it.
+    let h = start().await;
+    let name = h.create("chatbot-a", json!({"timeout_ms": 60_000})).await;
+    let was = h.sql::<i64>(&format!("SELECT expires_ms FROM sandboxes WHERE name = '{name}'"));
+    let vm = h.vm_id(&name);
+    h.fake.lock().unwrap().vms.get_mut(&vm).unwrap().state = "stopping".into();
+    let audited = extends_audited(&h);
+    let r = h.call("chatbot-a", "POST", &sb(&name, "/extend"), Some(json!({"ms": 30_000}))).await;
+    assert_eq!(r.status, 409, "{}", r.json());
+    assert_eq!(r.code(), "broker_not_running", "{}", r.json());
+    assert_eq!(extends_audited(&h), audited, "an extend that did not happen was audited");
+    assert_eq!(h.sql::<i64>(&format!("SELECT expires_ms FROM sandboxes WHERE name = '{name}'")), was, "the expiry moved");
+}
+
+#[tokio::test]
+async fn an_extend_at_its_maximum_lifetime_of_a_stopping_guest_is_not_running() {
+    // At the cap the broker would answer broker_quota without asking the runner; a guest that
+    // is ending is not running, and that answer comes first.
+    let h = start().await;
+    let name = h.create("chatbot-a", json!({"timeout_ms": 60_000})).await;
+    let now = common::fake_runner::now_ms();
+    h.db()
+        .execute(&format!("UPDATE sandboxes SET started_ms = {}, expires_ms = {} WHERE name = '{name}'", now - 590_000, now + 10_000), [])
+        .unwrap();
+    let vm = h.vm_id(&name);
+    h.fake.lock().unwrap().vms.get_mut(&vm).unwrap().state = "stopping".into();
+    let deadlines = h.reqs_to("POST", "/deadline").len();
+    let r = h.call("chatbot-a", "POST", &sb(&name, "/extend"), Some(json!({"ms": 30_000}))).await;
+    assert_eq!(r.status, 409, "{}", r.json());
+    assert_eq!(r.code(), "broker_not_running", "{}", r.json());
+    assert_eq!(h.reqs_to("POST", "/deadline").len(), deadlines, "the runner was asked for a deadline");
+}
+
+#[tokio::test]
+async fn an_extend_at_its_maximum_lifetime_of_a_guest_the_runner_lost_is_gone_not_a_quota() {
+    // At the cap the broker asks the runner before answering broker_quota; that read fails as
+    // any runner call does, so a guest the runner no longer has marks the row gone.
+    let h = start().await;
+    let name = h.create("chatbot-a", json!({"timeout_ms": 60_000})).await;
+    let now = common::fake_runner::now_ms();
+    h.db()
+        .execute(&format!("UPDATE sandboxes SET started_ms = {}, expires_ms = {} WHERE name = '{name}'", now - 590_000, now + 10_000), [])
+        .unwrap();
+    let vm = h.vm_id(&name);
+    h.fake.lock().unwrap().vms.remove(&vm);
+    let r = h.call("chatbot-a", "POST", &sb(&name, "/extend"), Some(json!({"ms": 30_000}))).await;
+    assert_ne!(r.code(), "broker_quota", "{}", r.json());
+    assert_eq!(h.status_of(&name), "gone", "{}", r.json());
+}

@@ -47,6 +47,7 @@ are added.
 
 | date | change |
 |---|---|
+| 2026-12-12 | A plain `scripts/install.sh` run on a host migrated from the old names now rewrites `/etc/tmpfiles.d/hostside-compat.conf` to this release's copy when the file differs, and runs `systemd-tmpfiles` on it, so the old `/run` paths become `L+` links as the 2026-12-11 release intended. It is printed as `refreshed` on a real run. A host with no such file gets none. ([docs/install.md](docs/install.md)) |
 | 2026-12-11 | New `POST /control/v1/sandboxes/{name}/unprotect` on the control socket, and `hostsided control unprotect <sandbox>`, lift an agent's protection of a sandbox. The sandbox is then under the normal rules, and the agent's `max_persistent` is not asked. ([SPEC.md](SPEC.md)) |
 | 2026-12-11 | The control socket's fleet list has `protected` beside `held`, and `hostsided control ls` and `hostsided ps` show it. ([SPEC.md](SPEC.md)) |
 | 2026-12-11 | New `hostside protect BOX` and `hostside unprotect BOX` protect a stopped kept sandbox as a template and lift it. `hostside ls` and `show` mark a protected sandbox, and `hostside status` shows `protected` beside the kept-sandbox limit. ([docs/cli.md](docs/cli.md)) |

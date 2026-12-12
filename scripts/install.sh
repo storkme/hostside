@@ -1521,6 +1521,30 @@ compat_initramfs_warning() {
         printf 'warning: the initramfs of the running kernel (%s) still carries the old tmpfiles snippets (etc/tmpfiles.d/sandbox-broker.conf or sb-cap.conf), from before the move. At boot it makes the old /run directories before the root'"'"'s snippets run. Rebuild it (sudo update-initramfs -u on Debian and Ubuntu), then reboot when you can. install.sh did not rebuild it.\n' "$img" >&2
     fi
 }
+# compat(HS-70): a host migrated before HS-70 has the old `L` snippet, and migrate_finish (the only
+# writer) does not run again once no old path is left. A plain install refreshes a snippet that is
+# there and differs from this release's copy, and makes none where there is none (a fresh install
+# that never migrated gets no compat links). Called only with no legacy path found: a run that
+# migrates leaves the snippet to migrate_finish, after the old paths are gone.
+compat_snippet_refresh() {
+    local src="${REPO_ROOT}/deploy/hostside-compat.tmpfiles.conf"
+    local dst="${ROOT}/etc/tmpfiles.d/hostside-compat.conf"
+    # A regular file only: a link, a directory or nothing is left as it is.
+    if [ ! -f "$dst" ] || [ -L "$dst" ] || cmp -s "$src" "$dst"; then
+        return 0
+    fi
+    if [ "$DRY_RUN" -eq 1 ]; then
+        printf '[dry-run] /etc/tmpfiles.d/hostside-compat.conf differs from this release: a real run refreshes it\n'
+    else
+        printf 'refreshed /etc/tmpfiles.d/hostside-compat.conf: it differed from this release'"'"'s copy (deploy/hostside-compat.tmpfiles.conf)\n'
+    fi
+    install_upgrade 0644 "$src" /etc/tmpfiles.d/hostside-compat.conf
+    if [ -n "$ROOT" ]; then
+        run_cmd systemd-tmpfiles --root "$ROOT" --create "$dst"
+    else
+        run_cmd systemd-tmpfiles --create /etc/tmpfiles.d/hostside-compat.conf
+    fi
+}
 # ---- end of compat(HS-36)
 
 run_install() {
@@ -1837,6 +1861,9 @@ run_install() {
     install_upgrade 0644 "${deploy_dir}/hostside-gateway.tmpfiles.conf" /etc/tmpfiles.d/hostside-gateway.conf
     install_clients_tmpfiles
     install_cap_callers_tmpfiles
+    if [ "${#LEGACY_FOUND[@]}" -eq 0 ]; then
+        compat_snippet_refresh
+    fi
 
     if [ -n "$ROOT" ]; then
         run_cmd systemd-tmpfiles --root "$ROOT" --create \

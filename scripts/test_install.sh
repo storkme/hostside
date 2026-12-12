@@ -2556,4 +2556,40 @@ else
     hs70_initramfs_case
 fi
 
+# 16e. HS-73: a plain install on a host migrated before HS-70 refreshes its compat snippet when the
+# snippet differs from deploy/'s copy (the old `L` lines), leaves an identical one alone (same inode and
+# mtime), and makes none where there is none. The old snippet is the pre-HS-70 one, put back by hand
+# over a migrated root, which has no legacy path left, so the plain install is the only writer.
+printf '== 16e. HS-73: a plain install refreshes an out-of-date compat snippet, leaves a current one, and makes none\n'
+COMPAT_REPO_COPY="${FAKE_REPO}/deploy/hostside-compat.tmpfiles.conf"
+COMPAT_OLD_SNIPPET="${TMP_DIR}/compat-old-snippet.conf"
+printf 'L /run/sandbox-broker - - - - hostside\nL /run/sb-cap - - - - hostside-gateway\nL /run/sb-runner - - - - hostside-runner\n' > "$COMPAT_OLD_SNIPPET"
+L="${TMP_DIR}/compat-refresh"
+make_legacy_stage "$L"
+"${FAKE_REPO}/scripts/install.sh" --root "$L" --cache "$FAKE_CACHE" --migrate > "${TMP_DIR}/compat-refresh-mig.out" 2>&1 \
+    || { cat "${TMP_DIR}/compat-refresh-mig.out" >&2; fail "--migrate failed for the HS-73 case"; }
+cmp -s "$COMPAT_REPO_COPY" "${L}/etc/tmpfiles.d/hostside-compat.conf" || fail "--migrate did not install the repo's compat snippet"
+# (1) An out-of-date snippet is refreshed to the repo's content, and the run says so.
+cp "$COMPAT_OLD_SNIPPET" "${L}/etc/tmpfiles.d/hostside-compat.conf"
+"${FAKE_REPO}/scripts/install.sh" --root "$L" --cache "$FAKE_CACHE" > "${TMP_DIR}/compat-refresh-old.out" 2>&1 \
+    || { cat "${TMP_DIR}/compat-refresh-old.out" >&2; fail "a plain install over an out-of-date compat snippet failed"; }
+cmp -s "$COMPAT_REPO_COPY" "${L}/etc/tmpfiles.d/hostside-compat.conf" || fail "a plain install did not refresh the out-of-date compat snippet"
+grep -Fq 'refreshed /etc/tmpfiles.d/hostside-compat.conf' "${TMP_DIR}/compat-refresh-old.out" || fail "the refresh printed no line"
+# (2) A current snippet is left alone: same inode (install_upgrade would replace the file), same mtime, no line.
+before=$(stat -c '%i %Y' "${L}/etc/tmpfiles.d/hostside-compat.conf")
+sleep 1
+"${FAKE_REPO}/scripts/install.sh" --root "$L" --cache "$FAKE_CACHE" > "${TMP_DIR}/compat-refresh-cur.out" 2>&1 \
+    || { cat "${TMP_DIR}/compat-refresh-cur.out" >&2; fail "a plain install over a current compat snippet failed"; }
+[ "$(stat -c '%i %Y' "${L}/etc/tmpfiles.d/hostside-compat.conf")" = "$before" ] || fail "a current compat snippet was rewritten"
+if grep -Fq 'refreshed /etc/tmpfiles.d/hostside-compat.conf' "${TMP_DIR}/compat-refresh-cur.out"; then fail "a current compat snippet was reported as refreshed"; fi
+# (3) No snippet: none is created by a plain install on a migrated root, nor on a fresh one.
+rm -f "${L}/etc/tmpfiles.d/hostside-compat.conf"
+"${FAKE_REPO}/scripts/install.sh" --root "$L" --cache "$FAKE_CACHE" > /dev/null 2>&1 || fail "a plain install with no compat snippet failed"
+assert_absent "${L}/etc/tmpfiles.d/hostside-compat.conf"
+F="${TMP_DIR}/compat-fresh"
+rm -rf "$F"
+"${FAKE_REPO}/scripts/install.sh" --root "$F" --cache "$FAKE_CACHE" > /dev/null 2>&1 || fail "a fresh install under --root failed"
+assert_absent "${F}/etc/tmpfiles.d/hostside-compat.conf"
+rm -rf "$L" "$F" "$COMPAT_OLD_SNIPPET"
+
 printf 'PASS: all install.sh checks passed\n'

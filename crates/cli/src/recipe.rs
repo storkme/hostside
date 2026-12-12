@@ -22,11 +22,60 @@ pub fn is_environment_name(s: &str) -> bool {
     (1..=40).contains(&b.len()) && b[0] != b'-' && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
 }
 
+/// The most profiles one list may name (the broker's `PROFILES_MAX`).
+const PROFILES_MAX: usize = 8;
+
+/// What a recipe names under `profile` (one name) or `profiles` (a list). A list of one is still
+/// a list: it is sent as `profiles`, as written. How many names, which twice and which may stand
+/// alone are the broker's to judge.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Profiles {
+    names: Vec<String>,
+    list: bool,
+}
+
+impl Profiles {
+    pub fn list(names: Vec<String>) -> Self {
+        Profiles { names, list: true }
+    }
+    /// The names, in the order the recipe gives them.
+    pub fn names(&self) -> &[String] {
+        &self.names
+    }
+    /// The key the recipe wrote them under, and the key they are sent under.
+    pub fn key(&self) -> &'static str {
+        if self.list {
+            "profiles"
+        } else {
+            "profile"
+        }
+    }
+    fn value(&self) -> Value {
+        if self.list {
+            json!(self.names)
+        } else {
+            json!(self.names.first())
+        }
+    }
+}
+
+impl From<&str> for Profiles {
+    fn from(s: &str) -> Self {
+        Profiles { names: vec![s.to_string()], list: false }
+    }
+}
+
+impl From<String> for Profiles {
+    fn from(s: String) -> Self {
+        Profiles { names: vec![s], list: false }
+    }
+}
+
 /// The build's own keys of `recipe.toml`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Recipe {
     pub setup: String,
-    pub profile: String,
+    pub profile: Profiles,
     pub grant_set: Option<String>,
     pub from: Option<String>,
     pub vcpus: Option<u64>,
@@ -42,7 +91,7 @@ pub struct Recipe {
 /// `[sandbox]`: the defaults of the sandboxes made from the environment.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Defaults {
-    pub profile: Option<String>,
+    pub profile: Option<Profiles>,
     pub grants: Option<Vec<String>>,
     pub grant_set: Option<String>,
     pub vcpus: Option<u64>,
@@ -479,7 +528,7 @@ fn parse(text: &str, name: &str, entries: &[Entry], unread: &[Vec<u8>]) -> Resul
     let mut p = Problems::default();
     let mut r = Recipe {
         setup: String::new(),
-        profile: String::new(),
+        profile: Profiles::default(),
         grant_set: None,
         from: None,
         vcpus: None,
@@ -490,8 +539,12 @@ fn parse(text: &str, name: &str, entries: &[Entry], unread: &[Vec<u8>]) -> Resul
         sandbox: Defaults::default(),
     };
     let (mut setup, mut profile) = (None, None);
+    // Check 1 of the broker: both keys in one table. Said once, after the table's keys; neither
+    // key's own shape is then judged.
+    let both = table.contains_key("profile") && table.contains_key("profiles");
     for (k, v) in &table {
         match k.as_str() {
+            "profile" | "profiles" if both => {}
             "setup" => setup = p.string(k, v, "a path inside the directory, such as \"setup.sh\""),
             "profile" => profile = p.string(k, v, "a profile of yours, such as \"deps-rust\""),
             "grant_set" => r.grant_set = p.string(k, v, "a grant set of yours, such as \"read\""),
@@ -509,9 +562,12 @@ fn parse(text: &str, name: &str, entries: &[Entry], unread: &[Vec<u8>]) -> Resul
                 Some(t) => r.sandbox = sandbox(t, &mut p),
                 None => p.add("sandbox", "a table, [sandbox]"),
             },
-            "profiles" => p.add(k, PROFILES),
+            "profiles" => r.profile = p.profiles(k, v).unwrap_or_default(),
             other => p.add(other, NOT_A_KEY),
         }
+    }
+    if both {
+        p.add("profiles", "give profile or profiles, not both");
     }
     match setup {
         None if !table.contains_key("setup") => p.add("setup", "required: a path inside the directory, such as \"setup.sh\""),
@@ -522,9 +578,11 @@ fn parse(text: &str, name: &str, entries: &[Entry], unread: &[Vec<u8>]) -> Resul
         },
     }
     match profile {
-        None if !table.contains_key("profile") => p.add("profile", "required: a profile of yours, such as \"deps-rust\""),
+        None if !table.contains_key("profile") && !table.contains_key("profiles") => {
+            p.add("profile", "required: a profile of yours, such as \"deps-rust\" (or profiles, a list of them)")
+        }
         None => {}
-        Some(s) => r.profile = s,
+        Some(s) => r.profile = s.into(),
     }
     if let Some(from) = &r.from {
         if !is_environment_name(from) {
@@ -540,14 +598,14 @@ fn parse(text: &str, name: &str, entries: &[Entry], unread: &[Vec<u8>]) -> Resul
     }
 }
 
-const PROFILES: &str = "not accepted yet: profiles that compose arrive later; name one profile";
-
 fn sandbox(t: &toml::Table, p: &mut Problems) -> Defaults {
     let mut d = Defaults::default();
+    let both = t.contains_key("profile") && t.contains_key("profiles");
     for (k, v) in t {
         let key = format!("sandbox.{k}");
         match k.as_str() {
-            "profile" => d.profile = p.string(&key, v, "a profile of yours, such as \"deps-rust\""),
+            "profile" | "profiles" if both => {}
+            "profile" => d.profile = p.string(&key, v, "a profile of yours, such as \"deps-rust\"").map(Profiles::from),
             "grants" => match v.as_array().map(|a| a.iter().map(|x| x.as_str().map(String::from)).collect::<Option<Vec<_>>>()) {
                 Some(Some(g)) => d.grants = Some(g),
                 _ => p.add(&key, "a list of strings, your grant names ([] for none)"),
@@ -565,9 +623,12 @@ fn sandbox(t: &toml::Table, p: &mut Problems) -> Defaults {
                 },
                 _ => p.add(&key, "false, true or a duration, such as \"7d\""),
             },
-            "profiles" => p.add(&key, PROFILES),
+            "profiles" => d.profile = p.profiles(&key, v),
             _ => p.add(&key, NOT_A_KEY),
         }
+    }
+    if both {
+        p.add("sandbox.profiles", "give sandbox.profile or sandbox.profiles, not both");
     }
     if d.grants.is_some() && d.grant_set.is_some() {
         p.add("sandbox.grants", "grants and grant_set are one choice: name one of them");
@@ -611,6 +672,29 @@ impl Problems {
                 None
             }
         }
+    }
+    /// Checks 2 of the broker, in its words without the subject, which the key path before them
+    /// is: an array of strings, one to eight of them, none twice. Nothing about the names.
+    fn profiles(&mut self, key: &str, v: &toml::Value) -> Option<Profiles> {
+        let not_names = "must be an array of profile names".to_string();
+        let Some(items) = v.as_array() else {
+            self.add(key, &not_names);
+            return None;
+        };
+        let Some(names) = items.iter().map(|x| x.as_str().map(String::from)).collect::<Option<Vec<_>>>() else {
+            self.add(key, &not_names);
+            return None;
+        };
+        if names.is_empty() || names.len() > PROFILES_MAX {
+            self.add(key, "names one to eight profiles");
+            return None;
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        if let Some(twice) = names.iter().find(|n| !seen.insert(n.as_str())) {
+            self.add(key, &format!("names {twice:?} twice"));
+            return None;
+        }
+        Some(Profiles::list(names))
     }
     fn vcpus(&mut self, key: &str, v: &toml::Value) -> Option<u64> {
         match v.as_integer() {
@@ -852,7 +936,8 @@ pub fn pack_entries(entries: &[Entry]) -> Result<Packed, String> {
 /// The create of the build's sandbox (step 4): only what the recipe gives, and never a task, env
 /// or narrow.
 pub fn create_body(r: &Recipe) -> Value {
-    let mut b = json!({"persistent": true, "snapshot_expiry_ms": r.keep_failed_ms, "profile": r.profile});
+    let mut b = json!({"persistent": true, "snapshot_expiry_ms": r.keep_failed_ms});
+    b[r.profile.key()] = r.profile.value();
     match &r.grant_set {
         Some(s) => b["grant_set"] = json!(s),
         None => b["grants"] = json!([]),
@@ -880,7 +965,7 @@ pub fn put_body(r: &Recipe, sandbox: &str, digest_hex: &str) -> Value {
     let d = &r.sandbox;
     let mut s = json!({});
     if let Some(v) = &d.profile {
-        s["profile"] = json!(v);
+        s[v.key()] = v.value();
     }
     if let Some(v) = &d.grants {
         s["grants"] = json!(v);
@@ -919,7 +1004,7 @@ pub fn save_line(name: &str, sandbox: &str, d: &Defaults) -> String {
         }
     };
     if let Some(p) = &d.profile {
-        opt("--profile", Some(p));
+        p.names().iter().for_each(|n| opt("--profile", Some(n)));
     }
     match &d.grants {
         Some(g) if g.is_empty() => opt("--no-grants", None),
@@ -1288,10 +1373,8 @@ mod tests {
             (with("[sandbox]\ngrants = [1]"), "recipe.toml: sandbox.grants: a list of strings, your grant names ([] for none)"),
             (with("[sandbox]\nkeep = 7"), "recipe.toml: sandbox.keep: false, true or a duration, such as \"7d\""),
             (with("[sandbox]\nkeep = \"0\""), "recipe.toml: sandbox.keep: \"0\": a duration must be more than zero"),
-            (with("profiles = [\"a\"]"), &format!("recipe.toml: profiles: {PROFILES}")),
-            (with("[sandbox]\nprofiles = [\"a\"]"), &format!("recipe.toml: sandbox.profiles: {PROFILES}")),
             ("profile = \"p\"\n".into(), "recipe.toml: setup: required: a path inside the directory, such as \"setup.sh\""),
-            ("setup = \"setup.sh\"\n".into(), "recipe.toml: profile: required: a profile of yours, such as \"deps-rust\""),
+            ("setup = \"setup.sh\"\n".into(), "recipe.toml: profile: required: a profile of yours, such as \"deps-rust\" (or profiles, a list of them)"),
             ("setup = 1\nprofile = \"p\"\n".into(), "recipe.toml: setup: a string, a path inside the directory, such as \"setup.sh\""),
         ] {
             assert_eq!(table(&toml), [want], "{toml}");
@@ -1398,6 +1481,10 @@ mod tests {
         // A word a shell would read is quoted.
         let odd = Defaults { profile: Some("a b'c".into()), ..Defaults::default() };
         assert_eq!(save_line("e", "b", &odd), "hostside environment save e b --profile 'a b'\\''c'");
+        // A `[sandbox]` list of one is finished by hand with one `--profile`: the default is then
+        // `profile`, where the recipe's was `profiles` (the one re-keying).
+        let lone = recipe("setup = \"setup.sh\"\nprofile = \"p\"\n[sandbox]\nprofiles = [\"q\"]\n");
+        assert_eq!(save_line("e", "b", &lone.sandbox), "hostside environment save e b --profile q");
     }
 
     // --- the walk and the read, against real directories (review K2 to K9) ---
@@ -1664,7 +1751,7 @@ mod tests {
         symlink("/etc/passwd", d.join("abs")).unwrap();
         assert_eq!(
             lines_of(&d),
-            ["DIR/abs: a symlink that leads out of the recipe directory", "recipe.toml: profile: required: a profile of yours, such as \"deps-rust\""]
+            ["DIR/abs: a symlink that leads out of the recipe directory", "recipe.toml: profile: required: a profile of yours, such as \"deps-rust\" (or profiles, a list of them)"]
         );
     }
 
@@ -1708,6 +1795,77 @@ mod tests {
         assert_eq!(last.len(), 2, "{last:?}");
         assert!(last[0].starts_with("recipe.toml: setup:"), "{last:?}");
         assert!(last[1].starts_with("recipe.toml: from:"), "{last:?}");
+    }
+
+    /// HS-87: `profiles`, at the top and in `[sandbox]`: the broker's own words for checks 1 and 2,
+    /// under the key's path, and nothing is asked of the broker.
+    #[test]
+    fn profile_lists_are_refused_in_the_brokers_words() {
+        let top = |extra: &str| format!("setup = \"setup.sh\"\n{extra}\n");
+        let sandbox = |extra: &str| format!("setup = \"setup.sh\"\nprofile = \"p\"\n[sandbox]\n{extra}\n");
+        let nine = r#"["a","b","c","d","e","f","g","h","i"]"#;
+        for (toml, want) in [
+            (top("profile = \"a\"\nprofiles = [\"a\"]"), "recipe.toml: profiles: give profile or profiles, not both"),
+            (top("profiles = \"a\""), "recipe.toml: profiles: must be an array of profile names"),
+            (top("profiles = [\"a\", 1]"), "recipe.toml: profiles: must be an array of profile names"),
+            (top("profiles = []"), "recipe.toml: profiles: names one to eight profiles"),
+            (top(&format!("profiles = {nine}")), "recipe.toml: profiles: names one to eight profiles"),
+            (top("profiles = [\"a\", \"b\", \"a\"]"), "recipe.toml: profiles: names \"a\" twice"),
+            (sandbox("profile = \"a\"\nprofiles = [\"a\"]"), "recipe.toml: sandbox.profiles: give sandbox.profile or sandbox.profiles, not both"),
+            (sandbox("profiles = \"a\""), "recipe.toml: sandbox.profiles: must be an array of profile names"),
+            (sandbox("profiles = [1]"), "recipe.toml: sandbox.profiles: must be an array of profile names"),
+            (sandbox("profiles = []"), "recipe.toml: sandbox.profiles: names one to eight profiles"),
+            (sandbox(&format!("profiles = {nine}")), "recipe.toml: sandbox.profiles: names one to eight profiles"),
+            (sandbox("profiles = [\"x\", \"x\"]"), "recipe.toml: sandbox.profiles: names \"x\" twice"),
+            // One of the two is required at the top, and a list of one is a list.
+            (top(""), "recipe.toml: profile: required: a profile of yours, such as \"deps-rust\" (or profiles, a list of them)"),
+        ] {
+            assert_eq!(table(&toml), [want], "{toml}");
+        }
+        // Eight is the most; a list of one and a list of two are fine.
+        for ok in ["profiles = [\"a\"]", "profiles = [\"a\", \"b\"]", "profiles = [\"a\",\"b\",\"c\",\"d\",\"e\",\"f\",\"g\",\"h\"]"] {
+            assert_eq!(table(&top(ok)), Vec::<String>::new(), "{ok}");
+            assert_eq!(table(&sandbox(ok)), Vec::<String>::new(), "{ok}");
+        }
+        // Names are not judged here: a stand-alone profile, an unknown one and a name that is no name pass.
+        assert_eq!(table(&top("profiles = [\"deny-all\", \"Not A Name\"]")), Vec::<String>::new());
+        // In step 1's order: the keys sorted, "both" where grants with grant_set is (after the table's keys).
+        let got = table("setup = \"setup.sh\"\nprofile = \"a\"\nprofiles = []\nvcpus = 0\n[sandbox]\nprofile = \"b\"\nprofiles = []\ndisk = \"1G\"\n");
+        assert_eq!(
+            got,
+            [
+                "recipe.toml: sandbox.disk: not a key of a recipe",
+                "recipe.toml: sandbox.profiles: give sandbox.profile or sandbox.profiles, not both",
+                "recipe.toml: vcpus: a whole number, 1 or more",
+                "recipe.toml: profiles: give profile or profiles, not both",
+            ]
+        );
+    }
+
+    /// HS-87: what is sent, as the recipe wrote it.
+    #[test]
+    fn profile_lists_are_sent_as_written() {
+        let one = recipe("setup = \"setup.sh\"\nprofile = \"p\"\n[sandbox]\nprofile = \"q\"\n");
+        assert_eq!(create_body(&one)["profile"], json!("p"));
+        assert!(create_body(&one).get("profiles").is_none());
+        assert_eq!(put_body(&one, "b", "d")["sandbox"]["profile"], json!("q"));
+        let two = recipe("setup = \"setup.sh\"\nprofiles = [\"github\", \"deps-rust\"]\n[sandbox]\nprofiles = [\"deps-rust\", \"github\"]\n");
+        let b = create_body(&two);
+        assert_eq!(b["profiles"], json!(["github", "deps-rust"]), "in the order given");
+        assert!(b.get("profile").is_none());
+        let p = put_body(&two, "b", "d");
+        assert_eq!(p["sandbox"]["profiles"], json!(["deps-rust", "github"]));
+        assert!(p["sandbox"].get("profile").is_none());
+        // A list of one is sent as a list.
+        let lone = recipe("setup = \"setup.sh\"\nprofiles = [\"p\"]\n[sandbox]\nprofiles = [\"q\"]\n");
+        assert_eq!(create_body(&lone)["profiles"], json!(["p"]));
+        assert!(create_body(&lone).get("profile").is_none());
+        assert_eq!(put_body(&lone, "b", "d")["sandbox"]["profiles"], json!(["q"]));
+        // The finish line names each with its own --profile.
+        assert_eq!(
+            save_line("e", "b", &two.sandbox),
+            "hostside environment save e b --profile deps-rust --profile github"
+        );
     }
 
     /// K8: `[sandbox]` not a table, and the wrong types.

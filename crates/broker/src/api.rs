@@ -7,6 +7,7 @@ use crate::config::Profile;
 use crate::db::{CmdRow, Row, LIVE, VISIBLE};
 use crate::error::{cap, BrokerError};
 use crate::narrow;
+use crate::profiles;
 use crate::rules::{self, printable};
 use crate::runner::{Guest, RunnerError};
 use crate::{agent, day, month, now, now_ms, rfc3339, rfc3339_ms, runner, App};
@@ -509,7 +510,7 @@ fn object(r: &Row, live: Option<&Live>, show_grants: bool) -> Value {
     });
     let expires = r.expires_ms.filter(|_| status == "running").map(ms);
     let mut o = json!({
-        "name": r.name, "task": r.task, "status": status, "profile": r.profile,
+        "name": r.name, "task": r.task, "status": status,
         "persistent": r.persistent, "vcpus": r.vcpus,
         "cwd": r.cwd.clone().unwrap_or_else(|| rules::SANDBOX_CWD.to_string()),
         "created_at": rfc3339(r.created), "last_used_at": rfc3339(r.last_used),
@@ -520,6 +521,8 @@ fn object(r: &Row, live: Option<&Live>, show_grants: bool) -> Value {
         "mem_mib": r.mem_mb, "disk_mib": r.disk_mb,
         "disk_used_bytes": live.and_then(|l| l.disk_used_bytes),
     });
+    // The stored list, by the key rule (SPEC.md, *Profiles that compose*).
+    o = profiles::with_keys(o, &profiles::decode(&r.profile));
     if show_grants {
         o["grants"] = json!(r.grant_names());
     }
@@ -781,7 +784,7 @@ async fn create(ctx: &Ctx, meta: &mut Meta, body: Body) -> Result<Response, Brok
             )));
         }
         // Judged against the record, as a `source.from` copy against its source.
-        rules::check_profile_switch(a, &env.profile, &plan.profile_name, false)?;
+        profiles::check_switch(a, &profiles::now(&app.cfg, &ctx.client, &env.profile), &plan.profiles, &plan.profile, false)?;
         let (env_grants, env_scopes) = (env.grant_names(), env.grant_scopes()?);
         rules::check_grant_switch_revoked(
             a,
@@ -831,7 +834,7 @@ async fn create(ctx: &Ctx, meta: &mut Meta, body: Body) -> Result<Response, Brok
                         "source.from must name a stopped sandbox: stop it first",
                     ));
                 }
-                rules::check_profile_switch(a, &src.profile, &plan.profile_name, src.revoked)?;
+                profiles::check_switch(a, &profiles::now(&app.cfg, &ctx.client, &src.profile), &plan.profiles, &plan.profile, src.revoked)?;
                 rules::check_grant_switch_revoked(
                     a,
                     &src.grant_names(),
@@ -864,7 +867,7 @@ async fn create(ctx: &Ctx, meta: &mut Meta, body: Body) -> Result<Response, Brok
             &ctx.client,
             plan.task.as_deref(),
             &sid,
-            &plan.profile_name,
+            &profiles::encode(&plan.profiles),
             plan.persistent,
             plan.vcpus,
             now(),
@@ -1035,24 +1038,27 @@ async fn create(ctx: &Ctx, meta: &mut Meta, body: Body) -> Result<Response, Brok
         }
     }
     let row = app.row(id)?;
-    info!(client = %ctx.client, sandbox = %name, profile = %plan.profile_name, persistent = plan.persistent, "created");
+    info!(client = %ctx.client, sandbox = %name, profile = %profiles::joined(&plan.profiles), persistent = plan.persistent, "created");
     if tainted && (plan.profile != Profile::DenyAll || a.has_egress_grant(&plan.grants)) {
         let how = if plan.profile != Profile::DenyAll {
             "created off deny-all from a tainted sandbox"
         } else {
             "created with egress grants from a tainted sandbox"
         };
-        app.tainted_open(&ctx.client, &name, &plan.profile_name, how);
+        app.tainted_open(&ctx.client, &name, &plan.profiles, how);
     }
     // The client hung up before it could hear the name, so its client can't
     // know this sandbox exists: deleted, rather than left to idle and (if
     // persistent) be kept. The lock is still held.
     let undone = meta.gone.load(Ordering::SeqCst);
     // What a client supplies as a string is cut (`audit::put`): the row is bounded.
-    let mut details = json!({
-        "profile": plan.profile_name, "persistent": plan.persistent, "vcpus": plan.vcpus,
-        "mem_mb": plan.mem_mb, "disk_mb": disk_mb, "timeout_ms": plan.timeout_ms,
-    });
+    let mut details = profiles::with_keys(
+        json!({
+            "persistent": plan.persistent, "vcpus": plan.vcpus,
+            "mem_mb": plan.mem_mb, "disk_mb": disk_mb, "timeout_ms": plan.timeout_ms,
+        }),
+        &plan.profiles,
+    );
     if let Some(o) = details.as_object_mut() {
         crate::audit::put_opt(o, "task", plan.task.as_deref());
         crate::audit::env_names(plan.env.keys(), o);
@@ -1337,14 +1343,22 @@ async fn sandbox_op(
         "profile" => {
             let (m, n) = read_json(body, false).await?;
             meta.bytes_in = n;
-            let name = match (m.len(), m.get("profile")) {
-                (1, Some(Value::String(s))) => s.clone(),
-                _ => return Err(BrokerError::bad("body must be {\"profile\": \"<name>\"}")),
+            // Checks 1 and 2 on the body, before the turn (SPEC.md, *Profiles that compose*):
+            // one of the two keys and nothing else.
+            let named = match profiles::parse(&m, "")? {
+                Some(named) if m.len() == 1 => named,
+                _ => {
+                    return Err(BrokerError::bad(
+                        "body must be {\"profile\": \"<name>\"} or {\"profiles\": [\"<name>\", ...]}",
+                    ))
+                }
             };
-            // Checked against the profile as it stands once this call's turn comes.
+            // Checked against the list as it stands once this call's turn comes.
             let (_held, row) = locked(ctx, &row).await?;
             session(&row)?;
-            let new = rules::check_profile_switch(a, &row.profile, &name, row.revoked)?;
+            let (list, new) = profiles::judge(a, &named)?;
+            let cur = profiles::now(&app.cfg, &ctx.client, &row.profile);
+            profiles::check_switch(a, &cur, &list, &new, row.revoked)?;
             let (names, any_name) = new.runner_names();
             let res = meta
                 .timings
@@ -1377,27 +1391,28 @@ async fn sandbox_op(
                         // Neither the swap nor the stop is known to have been made: the guest
                         // may run on with the list that was asked for while its row names
                         // the one before. Nothing in the row can say so; the operator is told.
-                        error!(sandbox = %row.name, row_profile = %row.profile, asked_profile = %name,
+                        error!(sandbox = %row.name, row_profile = %profiles::joined(&cur.list), asked_profile = %profiles::joined(&list),
                                "a profile change failed at the runner and the guest could not be stopped: its proxy may allow what the asked profile does while its row says the other; stop or revoke it by hand");
                     }
                 }
                 return Err(app.runner_err(&row, e, "a profile change"));
             }
             // The clock runs from when the network last left deny-all, and the
-            // limit it is held against is the new profile's own (`open_secs`, else
-            // the sweep's). A warning given under another limit is given again.
-            let same_limit = app.cfg.open_limit(&ctx.client, &row.profile) == app.cfg.open_limit(&ctx.client, &name);
+            // limit it is held against is the new list's own (the smallest of its
+            // profiles', `open_secs` else the sweep's). A warning given under
+            // another limit is given again.
+            let same_limit = cur.limit == profiles::limit(&app.cfg, &ctx.client, &list);
             let since = (new != Profile::DenyAll).then(|| row.net_since.unwrap_or_else(crate::now));
             app.db().conn.execute(
                 "UPDATE sandboxes SET profile = ?1, net_since = ?2,
                  net_warned = net_warned AND ?2 IS NOT NULL AND ?4
                  WHERE id = ?3",
-                params![name, since, row.id, same_limit],
+                params![profiles::encode(&list), since, row.id, same_limit],
             )?;
-            if row.tainted && !app.off_deny_all(&ctx.client, &row.profile) && since.is_some() {
-                app.tainted_open(&ctx.client, &row.name, &name, "moved off deny-all");
+            if row.tainted && !cur.off_deny_all() && since.is_some() {
+                app.tainted_open(&ctx.client, &row.name, &list, "moved off deny-all");
             }
-            audit(ctx, meta, kind::PROFILE, None, json!({"from": row.profile, "to": name}));
+            audit(ctx, meta, kind::PROFILE, None, Value::Object(profiles::change_keys(&cur.list, &list)));
             reply(app, row.id).await
         }
         "grants" => {
@@ -1471,7 +1486,7 @@ async fn sandbox_op(
             }
             app.db().set_grants_scoped(row.id, &next, &scopes)?;
             if row.tainted && !a.has_egress_grant(&cur) && a.has_egress_grant(&next) {
-                app.tainted_open(&ctx.client, &row.name, &row.profile, "added egress grant");
+                app.tainted_open(&ctx.client, &row.name, &profiles::decode(&row.profile), "added egress grant");
             }
             let mut details = json!({"from": cur, "to": next});
             if scopes != cur_scopes {
@@ -1481,7 +1496,7 @@ async fn sandbox_op(
             reply(app, row.id).await
         }
         "files_put" => {
-            if a.profile(&row.profile) == Some(Profile::AllowAll) {
+            if profiles::now(&app.cfg, &ctx.client, &row.profile).union == Profile::AllowAll {
                 return Err(BrokerError::refused(
                     "files can't be written while the network is allow-all",
                 ));
@@ -1513,11 +1528,11 @@ async fn sandbox_op(
             // sets, is outside it: a stop, a delete, a revoke or the sweep's cut never waits
             // on it, and an upload whose guest is taken away meanwhile fails as any call on a
             // guest that went. (A sandbox that is not allow-all here cannot become it: no
-            // switch widens to allow-all, `rules::check_profile_switch`.)
+            // switch widens to allow-all, `profiles::check_switch`.)
             let row = {
                 let (_held, row) = locked(ctx, &row).await?;
                 session(&row)?;
-                if a.profile(&row.profile) == Some(Profile::AllowAll) {
+                if profiles::now(&app.cfg, &ctx.client, &row.profile).union == Profile::AllowAll {
                     return Err(BrokerError::refused(
                         "files can't be written while the network is allow-all",
                     ));
@@ -1532,7 +1547,7 @@ async fn sandbox_op(
                         } else {
                             "an upload while holding an egress grant"
                         };
-                        app.tainted_open(&ctx.client, &row.name, &row.profile, how);
+                        app.tainted_open(&ctx.client, &row.name, &profiles::decode(&row.profile), how);
                     }
                 }
                 row
@@ -2587,11 +2602,10 @@ async fn resume(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Value>) -> 
         )?;
     }
     let t = now();
-    // The stored profile; one since removed from config falls back to deny-all.
-    let (pname, profile) = match a.profile(&row.profile) {
-        Some(p) => (row.profile.clone(), p),
-        None => ("deny-all".to_string(), Profile::DenyAll),
-    };
+    // The stored list, read now: one that would now fail the list's rules (a profile since
+    // removed from config, one that now stands alone, a union past 100) is deny-all, the whole
+    // list (SPEC.md, *A stored list, under the config as it is now*).
+    let (list, profile) = profiles::now(&app.cfg, &row.client, &row.profile).booted();
     let (names, any_name) = profile.runner_names();
     let already_running = row.status == "running";
     let cap_enabled = if already_running { row.cap_enabled } else { a.has_caps() };
@@ -2702,7 +2716,7 @@ async fn resume(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Value>) -> 
         db.conn.execute(
             "UPDATE sandboxes SET status = 'running', session_id = COALESCE(?1, session_id), profile = ?2, last_used = ?3,
              net_since = ?4, net_warned = ?5, started_ms = ?6, expires_ms = ?7, work = ?8 WHERE id = ?9",
-            params![sid, pname, t, since, warned, started_ms.or(started.started_ms), started.deadline_ms, started.work, row.id],
+            params![sid, profiles::encode(&list), t, since, warned, started_ms.or(started.started_ms), started.deadline_ms, started.work, row.id],
         )?;
         db.set_grants_scoped(row.id, &active_grants, &scopes)?;
     }
@@ -2713,10 +2727,10 @@ async fn resume(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Value>) -> 
         } else {
             "resumed with egress grants"
         };
-        app.tainted_open(&row.client, &row.name, &pname, how);
+        app.tainted_open(&row.client, &row.name, &list, how);
     }
-    info!(sandbox = %row.name, profile = %pname, "resumed");
-    let mut details = json!({"was": row.status, "profile": pname, "disk_mb": grow_to});
+    info!(sandbox = %row.name, profile = %profiles::joined(&list), "resumed");
+    let mut details = profiles::with_keys(json!({"was": row.status, "disk_mb": grow_to}), &list);
     if cap_enabled || !active_grants.is_empty() {
         details["grants"] = json!(active_grants);
     }

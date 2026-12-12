@@ -129,7 +129,10 @@ and one line, for scripts.
 ## Commands
 
 **`status`**: your client's profiles, grants and grant sets, caps and usage
-(environments among them: how many you hold, and the most you may).
+(environments among them: how many you hold, and the most you may). The
+profiles are the ones you may name, one alone or several together
+(`deny-all`, `allow-all` and a profile configured with a `mode` only alone:
+SPEC.md, *Profiles that compose*).
 
 ```sh
 hostside status
@@ -138,7 +141,9 @@ hostside status
 **`ls`**, **`show BOX`**: your sandboxes, or one in full. `ls -q` prints the
 names alone, one per line, for scripts and completions (`for b in $(hostside
 ls -q)`). `show` of a sandbox made from an environment has a line
-`environment  rust-base@7`: the environment and the build it copied.
+`environment  rust-base@7`: the environment and the build it copied. A
+sandbox on several profiles shows them joined by `+`, sorted, in `ls`'s
+`PROFILE` column and `show`'s `profile` line (`deps-rust+github`).
 
 ```sh
 hostside ls
@@ -151,7 +156,11 @@ hostside show sw-dev-1
 (`expires in 5m (--timeout to change)`), unless you gave `--timeout` or
 `--json`. `--task TEXT` (a label of yours: 1 to 32 of `a-z`,
 `0-9` and `-`, the broker's rule; hostside checks it, so any other is a usage
-error), `--profile NAME`, `--keep` (a
+error), `--profile NAME` (repeated: a sandbox on several profiles reaches
+every name any of them allows; at most eight, none twice, and `deny-all`,
+`allow-all` and any profile configured with a `mode` only alone: SPEC.md,
+*Profiles that compose*; one is sent as `profile`, several as `profiles`,
+and the broker judges them, exit 1 for a refusal), `--keep` (a
 persistent sandbox: its workspace is kept when it stops), `--no-keep` (not
 kept: `"persistent": false`, over an environment's default that keeps; not
 with `--keep` or `--keep-for`), `--keep-for
@@ -179,8 +188,8 @@ it, and some go together (SPEC.md, *A create from an environment*):
 `--keep`, `--no-keep` and `--keep-for` take nothing of the default's keeping,
 so `--keep-for` alone is a sandbox that is not kept, which the broker
 refuses (give `--keep --keep-for 2d`); any grant option takes nothing of the
-default's grants. `--disk` is at least the environment's size: a larger one
-grows the copy, a smaller one is `broker_bad_request`. An environment you do
+default's grants, and any `--profile` nothing of the default's profiles.
+`--disk` is at least the environment's size: a larger one grows the copy, a smaller one is `broker_bad_request`. An environment you do
 not have is `broker_not_found`.
 
 **`run BOX [OPTIONS] CMD [ARGS...]`**: runs a command and streams its stdout
@@ -297,15 +306,23 @@ hostside cp sw-dev-1:coverage/report.txt .
 hostside cp sw-dev-1:out.json - | jq .
 ```
 
-**`profile BOX PROFILE`**, **`grants BOX ...`**, **`extend BOX
-[DURATION]`**: a network profile (your client's rule decides which moves it
-allows), the capability grants (`--grant NAME`, repeated, or `--grant-set
-NAME`, or `--no-grants`), and the session's expiry (by `DURATION`, or with
-none given by your client's extend cap as `hostside status` shows it; clamped
-to the extend cap and to what is left of the session's lifetime).
+**`profile BOX PROFILE...`**, **`grants BOX ...`**, **`extend BOX
+[DURATION]`**: a network profile, or several together (your client's rule
+decides which moves it allows, a list judged by every name any of its
+profiles allows: SPEC.md, *Profiles that compose*; as for `new`, one is
+sent as `profile` and several as `profiles`, and the broker judges them,
+exit 1 for a refusal), the capability grants (`--grant NAME`, repeated, or
+`--grant-set NAME`, or `--no-grants`), and the session's expiry (by
+`DURATION`, or with none given by your client's extend cap as `hostside
+status` shows it; clamped to the extend cap and to what is left of the
+session's lifetime). Each prints one line, the sandbox as it now is
+(`sw-dev-1 running, profile deps-rust+github, expires in …`): its name,
+status, profile (several joined by `+`), grants and expiry. `resume`,
+`protect` and `unprotect` print the same line.
 
 ```sh
 hostside profile sw-dev-1 deny-all
+hostside profile sw-dev-1 deps-rust github
 hostside extend sw-dev-1 15m
 ```
 
@@ -347,7 +364,8 @@ spelled out because `--env` sets a variable.
   starting with a letter or a digit (the broker's rule; hostside checks it
   wherever it takes an environment's name, `new --environment` included, so
   any other is a usage error). The options are the defaults of the
-  sandboxes made from it, each sent only when given: `--profile NAME`,
+  sandboxes made from it, each sent only when given: `--profile NAME`
+  (repeated, as for `new`),
   `--grant NAME` (repeated) or `--grant-set NAME` or `--no-grants`, `--vcpus
   N`, `--mem SIZE`, `--timeout DURATION`, `--keep` and `--keep-for DURATION`.
   Without a grant option the sandboxes made from it get your client's
@@ -368,7 +386,8 @@ spelled out because `--env` sets a variable.
   environments`.
 - `show NAME` prints one as `key  value` lines: name, build, built, made
   from, built on, base image (its first 12 hex), recipe (its first 12 hex),
-  disk, stale, and one line per default (`default profile  deps-rust`).
+  disk, stale, and one line per default (`default profile  deps-rust`;
+  several joined by `+`, `default profile  deps-rust+github`).
 - `rm NAME` deletes it and its disk, and prints nothing. It waits for creates
   from it already under way. Sandboxes made from it keep their own disks.
 
@@ -429,10 +448,21 @@ create's answer ends `create`, and `upload` begins with it. In order:
    not TOML, each the one line of it; or else its keys', in the order of
    its keys' names, not the file's order (a TOML table is read sorted),
    with `[sandbox]`'s at the place of the key `sandbox` among them, in its
-   own keys' order (then `grants` with `grant_set`, if both are there); and
-   last those found once every key is read: `setup`
-   missing or off its rule, `profile` missing, `from` off its rule or the
-   name being built, in that order. Then one line,
+   own keys' order (then `profile` with `profiles`, then `grants` with
+   `grant_set`, if both are there); and last those found once every key is
+   read: first `profile` with `profiles` at the top, if both are there,
+   then `setup` missing or off its rule, neither `profile` nor `profiles`
+   given, `from` off its rule or the name being built, in that order.
+   `profiles`, at the top or in `[sandbox]`, is refused in the broker's own
+   words for a profile list (without the subject, which the key's path
+   before them already gives), when it is not an array
+   of strings (`recipe.toml: profiles: must be an array of profile
+   names`), is empty or names more than eight (`recipe.toml:
+   sandbox.profiles: names one to eight profiles`), names
+   one twice (`recipe.toml: profiles: names "github" twice`), or
+   stands with `profile` in one table (`recipe.toml: profiles: give profile
+   or profiles, not both`). Which names, and which of them may be together,
+   is not judged here. Then one line,
    `hostside: recipe 369b72807037, 4 entries, 1.2 KiB packed` (the digest's
    first 12 hex).
 2. **The environment as it is** (`read`). The socket is found here, after
@@ -458,9 +488,12 @@ create's answer ends `create`, and `upload` begins with it. In order:
    check that would judge a name an earlier check refused is not made (an
    unknown `grant_set` is not judged again under `widen`, nor an unknown
    `from` against `disk`):
-   - every profile the recipe names (`profile`, `sandbox.profile`) is one of
-     yours: `hostside: recipe.toml: profile: deps-rust is not one of your
-     profiles (deny-all, github)`;
+   - every profile the recipe names (`profile` or `profiles`, and
+     `sandbox.profile` or `sandbox.profiles`) is one of yours: `hostside:
+     recipe.toml: profile: deps-rust is not one of your profiles (deny-all,
+     github)`. For a list it is one line for the key, naming the first name
+     that is not yours, in the order given: `hostside: recipe.toml:
+     profiles: deps-go is not one of your profiles (deny-all, github)`;
    - every grant set it names (`grant_set`, `sandbox.grant_set`) is one of
      yours, and every grant of `sandbox.grants`: `hostside: recipe.toml:
      grant_set: push is not one of your grant sets (read)`, `hostside:
@@ -468,7 +501,9 @@ create's answer ends `create`, and `upload` begins with it. In order:
      (gh.read)` (`none` when you have none);
    - the build's profile is not one of `allow_all_profiles`, since an
      upload is refused under one: `hostside: recipe.toml: profile: open
-     allows every host, and the recipe's upload is refused under it`;
+     allows every host, and the recipe's upload is refused under it`. A
+     build list of one name (`profiles = ["open"]`) is judged the same way,
+     under `profiles`. A list of two or more is not judged here;
    - the sizes are within your caps, and the build's `timeout` too, which the
      broker would otherwise shorten: `hostside: recipe.toml: mem: 4 GiB is
      over your mem_mib_max (2 GiB)` (likewise `disk` and `disk_mib_max`,
@@ -506,16 +541,22 @@ create's answer ends `create`, and `upload` begins with it. In order:
    - the packed directory is within your upload cap: `hostside: the recipe
      directory packs to 40 MiB, over your upload cap (32 MiB)`.
 
-   Not checked here: `sandbox.profile` against the build's profile under
-   your `widen` rule. The broker judges it at the `PUT`, after the script
-   ran (*A refused `PUT`*, below; recipes.md, *`[sandbox]`*).
+   Not checked here: `sandbox.profile` or `sandbox.profiles` against the
+   build's profiles under your `widen` rule. The broker judges it at the
+   `PUT`, after the script ran (*A refused `PUT`*, below; recipes.md,
+   *`[sandbox]`*). Nor is anything the broker judges about a list of
+   profiles at the create: a profile that stands alone (`deny-all`,
+   `allow-all`, or one configured with a `mode`) named with another, or a
+   union of more than 100 names. That is step 4's refusal, with the broker's
+   own line (SPEC.md, *Profiles that compose*); hostside does not guess it.
 
    One more line is a note and not a failure: with `from` stale, `hostside:
    rust-base is stale, so rust-web will be too; build rust-base again, then
    rust-web, to clear it`. It is printed only when every check of step 3
    passed, and is never in `lines`.
 4. **The sandbox** (`create`). `POST /v1/sandboxes` with `persistent: true`;
-   `profile`; `grant_set`, or with none `"grants": []`; `vcpus`, `mem_mib`,
+   `profile`, or `profiles` as the recipe wrote it (a list of one is sent
+   as a list); `grant_set`, or with none `"grants": []`; `vcpus`, `mem_mib`,
    `disk_mib` and `timeout_ms` (the session's) where the recipe gives them;
    `source: {"environment": FROM}` with `from`; and `snapshot_expiry_ms`
    from `keep_failed` (24 hours when absent). A refusal is exit 1
@@ -626,7 +667,7 @@ create's answer ends `create`, and `upload` begins with it. In order:
    is read from a running sandbox, and it lives on the sandbox's disk, so it
    outlasts the stop. The `save` line carries `[sandbox]` as `save`'s
    options (`grants = []` is `--no-grants`, a duration `keep` is `--keep
-   --keep-for`). To finish
+   --keep-for`, and each profile of a list has its own `--profile`). To finish
    a build by hand, resume the sandbox, do what the script did not, remove
    `/work/.recipe`, stop it, and run that line; the environment then has no
    recipe digest, so `--if-changed` builds it again. Its expiry deletes a
@@ -634,7 +675,8 @@ create's answer ends `create`, and `upload` begins with it. In order:
 
 **A refused `PUT`.** The broker judges the defaults again, so the `PUT` can
 still be refused after a script that succeeded; this is where
-`sandbox.profile` is judged under your `widen` rule (`broker_widen`). The
+`sandbox.profile` or `sandbox.profiles` is judged under your `widen` rule
+(`broker_widen`). The
 refusal's line, then:
 
 - `broker_upstream` or `broker_internal`, exit 4 (`unknown`): the sandbox's disk may be
@@ -804,7 +846,8 @@ caps, which `hostside status` shows (`vcpus a sandbox`, `memory a sandbox`,
 memory or disk over them refused (`broker_quota`, exit 1). Fetch on a dependency
 profile, then move back to `deny-all` to build and test with the network closed
 (your client's rule decides which moves it allows; `tighten-only`, the default,
-only narrows, so create on the profile you need first):
+only narrows, so create on the profile you need first, or on all of them,
+`--profile github --profile deps-rust`, and narrow to one, then to `deny-all`):
 
 ```sh
 box=$(hostside new --task build --mem 4G --disk 8G --vcpus 2 --timeout 1h --profile deps-rust)

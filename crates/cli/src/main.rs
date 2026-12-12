@@ -276,6 +276,16 @@ fn own_command(list: &Value, from_ms: i64, to_ms: i64) -> Own {
     }
 }
 
+/// One profile is sent as `profile`, two or more as `profiles` in the order given; none is
+/// nothing. Their count, duplicates and which may stand alone are the broker's to refuse.
+fn profile_key(profiles: &[String]) -> Option<(&'static str, Value)> {
+    match profiles {
+        [] => None,
+        [one] => Some(("profile", json!(one))),
+        many => Some(("profiles", json!(many))),
+    }
+}
+
 /// A create's body: only what was given. Whatever is left out (sizes, the session's time, the
 /// profile, the grants) is the broker's to decide, from its config for this client.
 fn create_body(n: &New) -> Value {
@@ -283,8 +293,8 @@ fn create_body(n: &New) -> Value {
     if let Some(t) = &n.task {
         body["task"] = json!(t);
     }
-    if let Some(p) = &n.profile {
-        body["profile"] = json!(p);
+    if let Some(p) = profile_key(&n.profiles) {
+        body[p.0] = p.1;
     }
     if n.keep {
         body["persistent"] = json!(true);
@@ -331,8 +341,8 @@ fn create_body(n: &New) -> Value {
 /// at all when none was.
 fn environment_body(e: &EnvSave) -> Value {
     let mut defaults = json!({});
-    if let Some(p) = &e.profile {
-        defaults["profile"] = json!(p);
+    if let Some(p) = profile_key(&e.profiles) {
+        defaults[p.0] = p.1;
     }
     if let Some(sel) = &e.grants {
         grants_into(&mut defaults, sel);
@@ -623,8 +633,9 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
             };
             show!(Method::POST, sb(&name, "/extend"), Some(&json!({"ms": ms})), show::changed)
         }
-        Cmd::Profile { name, profile } => {
-            show!(Method::PUT, sb(&name, "/profile"), Some(&json!({"profile": profile})), show::changed)
+        Cmd::Profile { name, profiles } => {
+            let (key, value) = profile_key(&profiles).expect("a profile is required");
+            show!(Method::PUT, sb(&name, "/profile"), Some(&json!({key: value})), show::changed)
         }
         Cmd::Grants { name, sel } => {
             let mut body = json!({});
@@ -795,6 +806,21 @@ mod tests {
     use std::iter::once;
 
     #[test]
+    fn profiles_are_sent_as_one_or_a_list() {
+        let list = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let new = |v: &[&str]| New { profiles: list(v), ..Default::default() };
+        assert_eq!(create_body(&new(&[])), json!({}));
+        assert_eq!(create_body(&new(&["github"])), json!({"profile": "github"}));
+        // Two or more: `profiles`, in the order given, duplicates and all (the broker refuses those).
+        assert_eq!(create_body(&new(&["github", "deps-rust"])), json!({"profiles": ["github", "deps-rust"]}));
+        assert_eq!(create_body(&new(&["a", "a"])), json!({"profiles": ["a", "a"]}));
+        let save = |v: &[&str]| EnvSave { name: "n".into(), sandbox: "b".into(), profiles: list(v), ..Default::default() };
+        assert_eq!(environment_body(&save(&["github"]))["sandbox"], json!({"profile": "github"}));
+        assert_eq!(environment_body(&save(&["github", "deps-rust"]))["sandbox"], json!({"profiles": ["github", "deps-rust"]}));
+        assert_eq!(profile_key(&[]), None);
+    }
+
+    #[test]
     fn command_id_header_is_read_and_trimmed() {
         use hyper::header::{HeaderMap, HeaderValue};
         let mut h = HeaderMap::new();
@@ -848,7 +874,7 @@ mod tests {
         let save = EnvSave { name: "rust-base".into(), sandbox: "sw-dev-1".into(), ..EnvSave::default() };
         assert_eq!(environment_body(&save), json!({"source": {"sandbox": "sw-dev-1"}}));
         let save = EnvSave {
-            profile: Some("deps-rust".into()),
+            profiles: vec!["deps-rust".into()],
             grants: Some(GrantSel::None),
             vcpus: Some(2),
             mem_mib: Some(1536),

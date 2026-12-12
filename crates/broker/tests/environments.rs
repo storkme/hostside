@@ -204,7 +204,6 @@ async fn put_refusals_change_nothing() {
         ("assistant", "sandbox not an object", "e".into(), with(json!(5)), 400, "broker_bad_request"),
     ];
     for (k, v) in [
-        ("profiles", json!(["docs"])),
         ("disk_mib", json!(4096)),
         ("disk_mb", json!(4096)),
         ("mem_mb", json!(512)),
@@ -225,6 +224,10 @@ async fn put_refusals_change_nothing() {
         json!({"snapshot_expiry_ms": 0}),
         json!({"mem_mib": 0}),
         json!({"profile": 1}),
+        json!({"profiles": "docs"}),
+        json!({"profiles": []}),
+        json!({"profiles": ["docs", "docs"]}),
+        json!({"profile": "docs", "profiles": ["docs"]}),
         json!({"persistent": "yes"}),
         json!({"grants": "git.push"}),
         json!({"grants": [1]}),

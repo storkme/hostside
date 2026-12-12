@@ -5,7 +5,7 @@
 use crate::config::{ClientCfg, Config, Profile, Widen};
 use crate::error::{cap, BrokerError};
 use axum::http::StatusCode;
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 
@@ -65,7 +65,9 @@ pub fn resolve_path(cwd: Option<&str>, path: &str) -> String {
 /// the client, and what it remembers. The runner's body is built from it.
 #[derive(Debug)]
 pub struct CreatePlan {
-    pub profile_name: String,
+    /// The profiles it is on, sorted (`["deny-all"]` when the create names none).
+    pub profiles: Vec<String>,
+    /// Their union (SPEC.md, *Profiles that compose*).
     pub profile: Profile,
     pub persistent: bool,
     pub vcpus: i64,
@@ -138,6 +140,7 @@ pub struct CommandPlan {
 const CREATE_FIELDS: &[&str] = &[
     "task",
     "profile",
+    "profiles",
     "persistent",
     "vcpus",
     // The sizes have two names since 2026-12-06: `_mb` is the old one, kept
@@ -242,10 +245,11 @@ pub fn plan_create(
     if task.as_deref().is_some_and(|t| !valid_task(t)) {
         return Err(BrokerError::refused("task must match ^[a-z0-9-]{1,32}$"));
     }
-    let profile_name = opt_str(m, "profile")?.unwrap_or("deny-all").to_string();
-    let profile = a
-        .profile(&profile_name)
-        .ok_or_else(|| unknown_profile(&profile_name))?;
+    // Its profiles where it judged its one: checks 1 to 5 (SPEC.md, *Profiles that compose*).
+    let (profiles, profile) = match crate::profiles::parse(m, "")? {
+        Some(named) => crate::profiles::judge(a, &named)?,
+        None => (vec!["deny-all".to_string()], Profile::DenyAll),
+    };
     let persistent = opt_bool(m, "persistent")?.unwrap_or(false);
     if persistent && !a.persistent_allowed {
         return Err(BrokerError::refused(
@@ -305,7 +309,7 @@ pub fn plan_create(
         None => (None, None, None),
         Some(Value::Object(s)) if s.len() == 1 => match s.iter().next() {
             Some((k, Value::Object(g))) if k == "git" => {
-                (Some(git_source(g, &profile_name, &profile)?), None, None)
+                (Some(git_source(g, &profiles, &profile)?), None, None)
             }
             Some((k, Value::String(n))) if k == "from" && valid_id(n) => (None, Some(n.clone()), None),
             Some((k, Value::String(n))) if k == "environment" && valid_env_name(n) => (None, None, Some(n.clone())),
@@ -319,7 +323,7 @@ pub fn plan_create(
     };
     let scopes = crate::narrow::effective(a, &[], &grants, crate::narrow::parse(m)?, &Default::default())?;
     Ok(CreatePlan {
-        profile_name,
+        profiles,
         profile,
         persistent,
         vcpus,
@@ -351,7 +355,7 @@ pub fn valid_env_name(s: &str) -> bool {
 /// The fields of an environment's `sandbox` defaults: what a create from it takes when it
 /// does not say them itself. Nothing else is a default (a disk, an env, a task, a source, a
 /// narrow).
-pub const DEFAULT_FIELDS: &[&str] = &["profile", "grants", "grant_set", "vcpus", "mem_mib", "persistent", "snapshot_expiry_ms", "timeout_ms"];
+pub const DEFAULT_FIELDS: &[&str] = &["profile", "profiles", "grants", "grant_set", "vcpus", "mem_mib", "persistent", "snapshot_expiry_ms", "timeout_ms"];
 
 /// A `PUT /v1/environments/{name}` body after its own shape pass (check 1, before any lock).
 #[derive(Debug, Clone, PartialEq)]
@@ -399,9 +403,8 @@ pub fn parse_env_put(m: &Map<String, Value>) -> Result<EnvPut, BrokerError> {
         Some(v) if !v.as_u64().is_some_and(|n| n > 0) => Err(BrokerError::bad(format!("sandbox.{k} must be a positive integer"))),
         _ => Ok(()),
     };
-    if defaults.get("profile").is_some_and(|v| !v.is_string()) {
-        return Err(BrokerError::bad("sandbox.profile must be a string"));
-    }
+    // The profile keys at the profile's place: check 1 (both), then check 2 (the shape).
+    crate::profiles::parse(&defaults, "sandbox.")?;
     match defaults.get("grants") {
         Some(Value::Array(a)) if a.iter().all(Value::is_string) => {}
         None => {}
@@ -442,10 +445,11 @@ pub fn plan_defaults(
     row_scopes: &crate::narrow::Scopes,
 ) -> Result<Map<String, Value>, BrokerError> {
     let a = &cfg.clients[client];
-    let profile_name = opt_str(defaults, "profile")?;
-    if let Some(p) = profile_name {
-        a.profile(p).ok_or_else(|| unknown_profile(p))?;
-    }
+    // The profiles first: checks 3 to 5 of a list (SPEC.md, *Profiles that compose*).
+    let named = match crate::profiles::parse(defaults, "sandbox.")? {
+        Some(named) => Some(crate::profiles::judge(a, &named)?),
+        None => None,
+    };
     let persistent = opt_bool(defaults, "persistent")?;
     if persistent == Some(true) && !a.persistent_allowed {
         return Err(BrokerError::refused("persistence is not allowed for this client"));
@@ -466,7 +470,10 @@ pub fn plan_defaults(
         Some(sel) => sel,
         None => (a.default_grants(), a.default_grant_set.clone()),
     };
-    check_profile_switch(a, row_profile, profile_name.unwrap_or("deny-all"), false)?;
+    // Against the sandbox's last, read under the config as it is now; defaults that name none
+    // are `deny-all`, as a create that names none is.
+    let (list, union) = named.clone().unwrap_or_else(|| (vec!["deny-all".to_string()], Profile::DenyAll));
+    crate::profiles::check_switch(a, &crate::profiles::now(cfg, client, row_profile), &list, &union, false)?;
     // A default takes the configured scopes of its grants (it narrows nothing).
     let scopes = crate::narrow::Scopes::new();
     check_grant_switch_revoked(
@@ -478,6 +485,10 @@ pub fn plan_defaults(
         crate::narrow::widens(a, row_grants, row_scopes, &grants, &scopes),
     )?;
     let mut kept = defaults.clone();
+    // A list is kept sorted; the one key the `PUT` named, never both.
+    if let (Some((sorted, _)), true) = (&named, defaults.contains_key("profiles")) {
+        kept.insert("profiles".into(), json!(sorted));
+    }
     if let Some(v) = opt_clamped(defaults, "vcpus", cfg.budget(client).max_vcpus as u64)? {
         kept.insert("vcpus".into(), v.into());
     }
@@ -492,11 +503,11 @@ pub fn plan_defaults(
 }
 
 /// A create's body with an environment's defaults merged in (SPEC.md, *A create from an
-/// environment*): `{profile}`, `{grants, grant_set}` and `{persistent, snapshot_expiry_ms}`
+/// environment*): `{profile, profiles}`, `{grants, grant_set}` and `{persistent, snapshot_expiry_ms}`
 /// are each taken whole, and only when the body says none of the group; `vcpus`, `mem_mib`
 /// (said also as `mem_mb`) and `timeout_ms` one by one.
 pub fn apply_defaults(body: &mut Map<String, Value>, defaults: &Map<String, Value>) {
-    let groups: [&[&str]; 3] = [&["profile"], &["grants", "grant_set"], &["persistent", "snapshot_expiry_ms"]];
+    let groups: [&[&str]; 3] = [&["profile", "profiles"], &["grants", "grant_set"], &["persistent", "snapshot_expiry_ms"]];
     for group in groups {
         if group.iter().any(|k| body.contains_key(*k)) {
             continue;
@@ -591,7 +602,7 @@ fn opt_pos(m: &Map<String, Value>, old: &'static str, new: &'static str) -> Resu
 /// before a guest is booted, and says why.
 fn git_source(
     g: &Map<String, Value>,
-    profile_name: &str,
+    profiles: &[String],
     profile: &Profile,
 ) -> Result<GitSource, BrokerError> {
     if g.keys()
@@ -618,7 +629,8 @@ fn git_source(
     if !host_allowed(profile, &host) {
         return Err(BrokerError::refused(format!(
             "a git source must come from a host the create profile allows; \
-             profile {profile_name} doesn't allow {host}"
+             profile {} doesn't allow {host}",
+            crate::profiles::joined(profiles)
         )));
     }
     let depth = match g.get("depth") {
@@ -861,39 +873,6 @@ pub fn check_grant_narrow_only(
         ));
     }
     Ok(next_set_names.into_iter().map(String::from).collect())
-}
-
-/// May a sandbox under profile `cur` move to profile `new`, under this client's
-/// `widen` rule? Returns the new profile.
-pub fn check_switch(a: &ClientCfg, cur: &str, new: &str) -> Result<Profile, BrokerError> {
-    check_profile_switch(a, cur, new, false)
-}
-
-/// Like [`check_switch`], enforcing tighten-only when `revoked` is set (`F-7`).
-pub fn check_profile_switch(
-    a: &ClientCfg,
-    cur: &str,
-    new: &str,
-    revoked: bool,
-) -> Result<Profile, BrokerError> {
-    let next = a.profile(new).ok_or_else(|| unknown_profile(new))?;
-    let ok = match (revoked, a.widen) {
-        // A current profile since removed from config counts as deny-all.
-        (true, _) | (false, Widen::TightenOnly) => {
-            next.subset_of(&a.profile(cur).unwrap_or(Profile::DenyAll))
-        }
-        (false, Widen::OwnProfiles) => {
-            next == Profile::DenyAll || (next != Profile::AllowAll && new != "allow-all")
-        }
-    };
-    match ok {
-        true => Ok(next),
-        false => Err(BrokerError::new(
-            StatusCode::FORBIDDEN,
-            "broker_widen",
-            format!("this client may not move from profile {cur} to {new}"),
-        )),
-    }
 }
 
 /// The tested list of secret shapes (the assistant's client keeps the same list), full shapes
@@ -1154,6 +1133,33 @@ mod tests {
         assert_eq!(resolve_path(Some("/work/web"), "/vercel/sandbox/x"), "/work/sandbox/x");
     }
 
+    /// HS-87: a create names one profile or a list, judged where it judged its one: after the
+    /// unknown fields and `task`, before `persistent`; the git source's host against the union.
+    #[test]
+    fn create_names_its_profiles() {
+        let one = plan("assistant", json!({"profile": "docs"})).unwrap();
+        let listed = plan("assistant", json!({"profiles": ["docs"]})).unwrap();
+        assert_eq!((one.profiles.clone(), one.profile.clone()), (listed.profiles, listed.profile), "profile x is the list [x]");
+        assert_eq!(one.profiles, ["docs"]);
+        let two = plan("assistant", json!({"profiles": ["wild", "narrow"]})).unwrap();
+        assert_eq!(two.profiles, ["narrow", "wild"], "stored sorted");
+        assert_eq!(two.profile.runner_names(), (vec!["*.example.org".to_string(), "docs.rs".to_string(), "example.com".to_string()], false));
+        let code = |client: &str, v: Value| plan(client, v).unwrap_err();
+        assert_eq!(code("assistant", json!({"profiles": [], "x": 1})).code, "broker_refused", "an unknown field first");
+        assert_eq!(code("assistant", json!({"profiles": [], "task": "NO"})).code, "broker_refused", "the task before the profiles");
+        assert_eq!(code("bot", json!({"profiles": ["github", "github"], "persistent": true})).code, "broker_bad_request", "the profiles before persistent");
+        assert_eq!(code("bot", json!({"profiles": ["github", "nope"], "persistent": true})).code, "broker_unknown_profile");
+        assert_eq!(code("assistant", json!({"profile": "docs", "profiles": ["docs"]})).code, "broker_bad_request");
+        assert!(code("assistant", json!({"profiles": ["open", "docs"]})).message.contains("stands alone"));
+        // The git source's host: allowed by any member's entry; refused naming the list.
+        let git = |list: Value| json!({"profiles": list, "source": {"git": {"url": "https://docs.rs/o/r"}}});
+        assert!(plan("assistant", git(json!(["narrow", "wild"]))).is_ok());
+        let e = code("assistant", git(json!(["narrow"])));
+        assert_eq!((e.code, e.message.ends_with("profile narrow doesn't allow docs.rs")), ("broker_refused", true), "{}", e.message);
+        let e = code("assistant", json!({"profiles": ["narrow", "wild"], "source": {"git": {"url": "https://gitlab.com/o/r"}}}));
+        assert!(e.message.ends_with("profile narrow+wild doesn't allow gitlab.com"), "{}", e.message);
+    }
+
     #[test]
     fn create_forces_and_clamps() {
         let body = json!({"task": "web", "vcpus": 9, "timeout_ms": 99_999_999, "profile": "docs"});
@@ -1165,7 +1171,7 @@ mod tests {
         assert!(p.source_git.is_none() && p.source_from.is_none());
         let p = plan("assistant", json!({})).unwrap();
         assert_eq!(p.timeout_ms, 300_000);
-        assert_eq!(p.profile_name, "deny-all");
+        assert_eq!((p.profiles, p.profile), (vec!["deny-all".to_string()], Profile::DenyAll));
         assert_eq!(p.env.len(), 0);
         let p = plan("bot", json!({"vcpus": 2})).unwrap();
         assert_eq!(p.vcpus, 1, "the bot group's cap here is 1");
@@ -1669,28 +1675,34 @@ mod tests {
         assert!(s.check_targz(&tree(&[("src/config.json", &b"{}\n"[..])]), 1 << 20).is_ok());
     }
 
+    /// A move from one profile to another, as a profile change makes it: the new one named and
+    /// judged (check 3 first), then the switch rule against the current one read now.
+    fn check_switch(c: &Config, client: &str, cur: &str, new: &str, revoked: bool) -> Result<(), BrokerError> {
+        let a = &c.clients[client];
+        let (list, union) = crate::profiles::judge(a, &[new.to_string()])?;
+        crate::profiles::check_switch(a, &crate::profiles::now(c, client, cur), &list, &union, revoked)
+    }
+
     #[test]
     fn tighten_only() {
         let c = cfg();
-        let a = &c.clients["assistant"];
         for (cur, new) in [("deny-all", "deny-all"), ("narrow", "deny-all"), ("open", "deny-all"), ("docs", "narrow"), ("open", "narrow"), ("docs", "docs"), ("open", "docs"), ("open", "open")] {
-            assert!(check_switch(a, cur, new).is_ok(), "{cur} -> {new}");
+            assert!(check_switch(&c, "assistant", cur, new, false).is_ok(), "{cur} -> {new}");
         }
         for (cur, new) in [("deny-all", "narrow"), ("narrow", "docs"), ("docs", "open"), ("deny-all", "open")] {
-            assert_eq!(check_switch(a, cur, new).unwrap_err().code, "broker_widen", "{cur} -> {new}");
+            assert_eq!(check_switch(&c, "assistant", cur, new, false).unwrap_err().code, "broker_widen", "{cur} -> {new}");
         }
-        assert_eq!(check_switch(a, "deny-all", "nope").unwrap_err().code, "broker_unknown_profile");
+        assert_eq!(check_switch(&c, "assistant", "deny-all", "nope", false).unwrap_err().code, "broker_unknown_profile");
     }
 
     #[test]
     fn own_profiles() {
         let c = cfg();
-        let a = &c.clients["bot"];
         for (cur, new) in [("github", "deny-all"), ("deny-all", "deps-rust"), ("deps-rust", "github"), ("deny-all", "github")] {
-            assert!(check_switch(a, cur, new).is_ok(), "{cur} -> {new}");
+            assert!(check_switch(&c, "bot", cur, new, false).is_ok(), "{cur} -> {new}");
         }
-        assert_eq!(check_switch(a, "deny-all", "open").unwrap_err().code, "broker_widen", "never allow-all");
-        assert_eq!(check_switch(a, "deny-all", "docs").unwrap_err().code, "broker_unknown_profile");
+        assert_eq!(check_switch(&c, "bot", "deny-all", "open", false).unwrap_err().code, "broker_widen", "never allow-all");
+        assert_eq!(check_switch(&c, "bot", "deny-all", "docs", false).unwrap_err().code, "broker_unknown_profile");
     }
 
     #[test]
@@ -1853,11 +1865,8 @@ mod tests {
         );
 
         // Sticky revoke (F-7): OwnProfiles cannot widen profile or grants once revoked.
-        assert_eq!(
-            check_profile_switch(bot, "deny-all", "github", true).unwrap_err().code,
-            "broker_widen"
-        );
-        assert!(check_profile_switch(bot, "deny-all", "deny-all", true).is_ok());
+        assert_eq!(check_switch(&c, "bot", "deny-all", "github", true).unwrap_err().code, "broker_widen");
+        assert!(check_switch(&c, "bot", "deny-all", "deny-all", true).is_ok());
         assert_eq!(
             check_grant_switch_revoked(bot, &[], &["gh.read".into()], Some("read"), true, false)
                 .unwrap_err()
@@ -1939,6 +1948,35 @@ mod tests {
         assert_eq!(Value::Object(kept), json!({"persistent": true, "snapshot_expiry_ms": 604_800_000, "grants": []}));
     }
 
+    /// HS-87: check 3 with a list: its checks 3 to 5 first (before `persistent`), the switch
+    /// against the sandbox's last after the other defaults (so a memory over the cap is
+    /// `broker_quota` before a wider list is `broker_widen`); a list kept sorted, `profile` as
+    /// named.
+    #[test]
+    fn plan_defaults_with_lists() {
+        let c = cfg();
+        let scopes = crate::narrow::Scopes::new();
+        let plan = |client: &str, d: Value, row: &str| plan_defaults(&c, client, d.as_object().unwrap(), row, &[], &scopes);
+        let code = |client: &str, d: Value, row: &str| plan(client, d, row).unwrap_err().code;
+        let two = r#"["narrow","wild"]"#;
+        let kept = plan("assistant", json!({"profiles": ["wild", "narrow"]}), two).unwrap();
+        assert_eq!(Value::Object(kept), json!({"profiles": ["narrow", "wild"]}), "kept sorted");
+        let kept = plan("assistant", json!({"profile": "narrow"}), two).unwrap();
+        assert_eq!(Value::Object(kept), json!({"profile": "narrow"}), "the one key named");
+        assert_eq!(code("bot", json!({"profiles": ["github", "nope"], "persistent": true}), "github"), "broker_unknown_profile", "check 3 before persistent");
+        assert_eq!(code("bot", json!({"profiles": ["github", "deny-all"], "persistent": true}), "github"), "broker_bad_request", "check 4 before persistent");
+        let e = plan("assistant", json!({"profiles": ["docs", "wild"], "mem_mib": 999_999}), "deny-all").unwrap_err();
+        assert_eq!((e.code, e.cap.map(|c| c.0)), ("broker_quota", Some(cap::MEM)), "the memory before the switch");
+        assert_eq!(code("assistant", json!({"profiles": ["docs", "wild"]}), "docs"), "broker_widen", "wider than the sandbox's last");
+        assert!(plan("assistant", json!({"profiles": ["docs", "narrow"]}), "docs").is_ok(), "the same union");
+        assert!(plan("assistant", json!({"profile": "narrow"}), two).is_ok(), "within the sandbox's list");
+        assert!(plan("bot", json!({"profiles": ["deps-rust", "github"]}), "github").is_ok(), "own-profiles");
+        // The sandbox's last read now: a list that fell back is deny-all.
+        let gone = r#"["gone","narrow"]"#;
+        assert_eq!(code("assistant", json!({"profile": "narrow"}), gone), "broker_widen");
+        assert!(plan("assistant", json!({}), gone).is_ok(), "defaults that name none are deny-all");
+    }
+
     /// HS-88: a `PUT`'s body, the request alone (check 1), in SPEC's order.
     #[test]
     fn environment_put_shape() {
@@ -1960,16 +1998,28 @@ mod tests {
         }
         assert_eq!(code(json!({"source": {"sandbox": "s"}, "recipe": 5, "sandbox": {"disk_mib": 1}})), "broker_bad_request", "the recipe before the sandbox");
         assert_eq!(code(json!({"source": {"sandbox": "s"}, "sandbox": []})), "broker_bad_request");
-        for k in ["profiles", "disk_mib", "mem_mb", "disk_mb", "env", "task", "source", "narrow", "x"] {
+        for k in ["disk_mib", "mem_mb", "disk_mb", "env", "task", "source", "narrow", "x"] {
             assert_eq!(code(json!({"source": {"sandbox": "s"}, "sandbox": {k: 1, "vcpus": "x"}})), "broker_refused", "{k}: a key off the list before any value");
         }
         for bad in [
             json!({"vcpus": 0}), json!({"vcpus": "2"}), json!({"timeout_ms": -1}), json!({"snapshot_expiry_ms": 1.5}),
             json!({"mem_mib": 0}), json!({"grants": "x"}), json!({"grants": [1]}), json!({"grant_set": 1}),
             json!({"profile": 1}), json!({"persistent": "yes"}), json!({"grants": [], "grant_set": "x"}),
+            json!({"profiles": "a"}), json!({"profiles": []}), json!({"profiles": ["a", "a"]}), json!({"profile": "a", "profiles": ["a"]}),
         ] {
             assert_eq!(code(json!({"source": {"sandbox": "s"}, "sandbox": bad})), "broker_bad_request", "{bad}");
         }
+        // HS-87: the profile keys at the profile's place, check 1 (both) before check 2 (the
+        // shape of either), as at a create and a profile change.
+        let msg = |d: Value| p(json!({"source": {"sandbox": "s"}, "sandbox": d})).unwrap_err().message.clone();
+        assert_eq!(msg(json!({"profiles": 5, "vcpus": 0})), "sandbox.profiles must be an array of profile names");
+        assert_eq!(msg(json!({"profiles": ["a", "b", "c", "d", "e", "f", "g", "h", "i"]})), "sandbox.profiles names one to eight profiles");
+        for both in [json!({"profile": 5, "profiles": ["a"]}), json!({"profile": "a", "profiles": 5}), json!({"profile": "a", "profiles": ["a"]})] {
+            assert_eq!(msg(both.clone()), "give sandbox.profile or sandbox.profiles, not both", "{both}");
+        }
+        assert_eq!(msg(json!({"profile": "a", "profiles": ["a"], "grants": [], "grant_set": "x"})), "give sandbox.profile or sandbox.profiles, not both");
+        let ok = p(json!({"source": {"sandbox": "s"}, "sandbox": {"profiles": ["b", "a"]}})).unwrap();
+        assert_eq!(ok.defaults["profiles"], json!(["b", "a"]), "no name judged, nothing sorted yet");
     }
 
     #[test]

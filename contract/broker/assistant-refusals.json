@@ -238,6 +238,9 @@
         "name": "sw-assistant-1",
         "persistent": false,
         "profile": "deny-all",
+        "profiles": [
+          "deny-all"
+        ],
         "snapshot": null,
         "status": "running",
         "task": "web",
@@ -285,7 +288,7 @@
       "body_json": {
         "error": {
           "code": "broker_bad_request",
-          "message": "body must be {\"profile\": \"<name>\"}"
+          "message": "body must be {\"profile\": \"<name>\"} or {\"profiles\": [\"<name>\", ...]}"
         }
       },
       "content_type": "application/json",
@@ -459,6 +462,9 @@
         "name": "sw-assistant-2",
         "persistent": true,
         "profile": "deny-all",
+        "profiles": [
+          "deny-all"
+        ],
         "snapshot": null,
         "status": "running",
         "task": "keep",
@@ -491,6 +497,9 @@
         "name": "sw-assistant-2",
         "persistent": true,
         "profile": "deny-all",
+        "profiles": [
+          "deny-all"
+        ],
         "snapshot": {
           "expires_at": "2026-11-08T12:00:00Z",
           "size_bytes": 183500800
@@ -609,6 +618,9 @@
         "name": "sw-assistant-2",
         "persistent": true,
         "profile": "deny-all",
+        "profiles": [
+          "deny-all"
+        ],
         "snapshot": {
           "expires_at": "2026-11-08T12:00:00Z",
           "size_bytes": 183500800
@@ -650,6 +662,9 @@
         "name": "sw-assistant-2",
         "persistent": true,
         "profile": "deny-all",
+        "profiles": [
+          "deny-all"
+        ],
         "snapshot": null,
         "status": "running",
         "task": "keep",
@@ -698,6 +713,9 @@
         "name": "sw-assistant-3",
         "persistent": false,
         "profile": "deny-all",
+        "profiles": [
+          "deny-all"
+        ],
         "snapshot": null,
         "status": "running",
         "task": "damaged",

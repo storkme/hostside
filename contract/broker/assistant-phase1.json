@@ -29,6 +29,9 @@
         "name": "sw-assistant-1",
         "persistent": false,
         "profile": "deps-npm",
+        "profiles": [
+          "deps-npm"
+        ],
         "snapshot": null,
         "status": "running",
         "task": "web",
@@ -114,6 +117,9 @@
         "name": "sw-assistant-1",
         "persistent": false,
         "profile": "deny-all",
+        "profiles": [
+          "deny-all"
+        ],
         "snapshot": null,
         "status": "running",
         "task": "web",
@@ -255,6 +261,9 @@
             "name": "sw-assistant-1",
             "persistent": false,
             "profile": "deny-all",
+            "profiles": [
+              "deny-all"
+            ],
             "snapshot": null,
             "status": "running",
             "task": "web",
@@ -299,6 +308,9 @@
         "name": "sw-assistant-1",
         "persistent": false,
         "profile": "deny-all",
+        "profiles": [
+          "deny-all"
+        ],
         "snapshot": null,
         "status": "stopped",
         "task": "web",

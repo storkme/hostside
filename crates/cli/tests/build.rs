@@ -1453,6 +1453,107 @@ async fn a_failure_object_carries_the_digest_an_empty_tail_and_no_expiry() {
     assert!(o.stderr.contains("is kept, stopped (no expiry)"), "{o:?}");
 }
 
+/// HS-87: the build's own list of profiles. The create carries `profiles` in the order the
+/// recipe gives, and the guest is on the union's names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_top_list_of_two_is_sent_as_profiles_and_the_guest_gets_the_union() {
+    let h = with_environments(1).await;
+    let d = recipe("setup = \"setup.sh\"\nprofiles = [\"docs\", \"deps-npm\"]\n", &[]);
+    let (s, seen) = relay_rec(&h, vec![]);
+    let o = hs(&s, &["environment", "build", "rust-web", path(&d)]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let seen = seen.lock().unwrap();
+    let create = seen.iter().find(|(m, t, _)| m == "POST" && t == "/v1/sandboxes").unwrap_or_else(|| panic!("{seen:?}"));
+    let body: Value = serde_json::from_slice(&create.2).unwrap();
+    assert_eq!(body["profiles"], json!(["docs", "deps-npm"]), "in the order given: {body}");
+    assert!(body.get("profile").is_none(), "{body}");
+    drop(seen);
+    // The union of both allow lists was the guest's (the fake runner keeps what it was sent).
+    let names: Vec<Vec<String>> = h.fake.lock().unwrap().vms.values().map(|v| v.names.clone()).collect();
+    assert!(names.iter().any(|n| n == &["docs.rs", "registry.npmjs.org"]), "{names:?}");
+    // A list of one is still sent as a list.
+    let d = recipe("setup = \"setup.sh\"\nprofiles = [\"deps-npm\"]\n", &[]);
+    let (s, seen) = relay_rec(&h, vec![]);
+    let o = hs(&s, &["environment", "build", "rust-web", path(&d)]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let seen = seen.lock().unwrap();
+    let create = seen.iter().find(|(m, t, _)| m == "POST" && t == "/v1/sandboxes").unwrap_or_else(|| panic!("{seen:?}"));
+    let body: Value = serde_json::from_slice(&create.2).unwrap();
+    assert_eq!(body["profiles"], json!(["deps-npm"]), "{body}");
+}
+
+/// HS-87: `[sandbox] profiles`: the environment's defaults hold the list sorted, and a sandbox
+/// made from the environment is on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sandbox_list_of_two_is_the_environments_default() {
+    let h = with_environments(1).await;
+    let sock = h.sock("assistant");
+    let d = recipe("setup = \"setup.sh\"\nprofiles = [\"docs\", \"deps-npm\"]\n\n[sandbox]\nprofiles = [\"docs\", \"deps-npm\"]\ngrants = []\n", &[]);
+    let o = hs(&sock, &["environment", "build", "rust-web", path(&d)]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let o = hs(&sock, &["--json", "environment", "show", "rust-web"]).await;
+    let env = json_of(&o);
+    assert_eq!(env["sandbox"]["profiles"], json!(["deps-npm", "docs"]), "stored sorted: {env}");
+    assert!(env["sandbox"].get("profile").is_none(), "{env}");
+    let o = hs(&sock, &["environment", "show", "rust-web"]).await;
+    assert!(o.stdout.contains("default profile  deps-npm+docs\n"), "{o:?}");
+    let o = hs(&sock, &["new", "--environment", "rust-web", "--keep"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let name = o.stdout.trim().to_string();
+    let o = hs(&sock, &["--json", "show", &name]).await;
+    let v = json_of(&o);
+    assert_eq!(v["profiles"], json!(["deps-npm", "docs"]), "{v}");
+    let o = hs(&sock, &["show", &name]).await;
+    assert!(o.stdout.lines().any(|l| l.starts_with("profile") && l.ends_with("deps-npm+docs")), "{o:?}");
+}
+
+/// HS-87: what the broker judges at the create is its to refuse: exit 1, `refused`, step
+/// `create`, nothing made. hostside does not guess.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_the_broker_refuses_at_the_create_made_nothing() {
+    let h = with_environments(1).await;
+    let sock = h.sock("assistant");
+    for list in ["[\"deny-all\", \"docs\"]", "[\"open\", \"docs\"]"] {
+        let d = recipe(&format!("setup = \"setup.sh\"\nprofiles = {list}\n"), &[]);
+        let o = hs(&sock, &["--json", "environment", "build", "rust-web", path(&d)]).await;
+        let v = json_of(&o);
+        assert_eq!((o.code, v["outcome"].as_str(), v["step"].as_str(), v["kept"].clone()), (1, Some("refused"), Some("create"), Value::Null), "{list}: {o:?}");
+        assert_eq!(v["error"]["code"], json!("broker_bad_request"), "{list}: {v}");
+        assert_eq!(v.as_object().unwrap().len(), 9);
+        assert_eq!(h.fake.lock().unwrap().vms.len(), 0, "{list}: nothing was made");
+        let o = hs(&sock, &["environment", "build", "rust-web", path(&d)]).await;
+        assert!(o.code == 1 && o.stderr.contains("\nhostside: broker_bad_request: "), "{list}: {o:?}");
+    }
+    // The preflight refuses an allow-all list of ONE as it does `profile`, before anything.
+    let d = recipe("setup = \"setup.sh\"\nprofiles = [\"open\"]\n", &[]);
+    let o = hs(&sock, &["environment", "build", "rust-web", path(&d)]).await;
+    assert!(o.code == 1 && o.stderr.contains("hostside: recipe.toml: profiles: open allows every host, and the recipe's upload is refused under it"), "{o:?}");
+    // A name that is not the client's, in a list: the first, at the checks.
+    let d = recipe("setup = \"setup.sh\"\nprofiles = [\"docs\", \"nope\", \"nada\"]\n", &[]);
+    let o = hs(&sock, &["--json", "environment", "build", "rust-web", path(&d)]).await;
+    let v = json_of(&o);
+    assert_eq!((o.code, v["step"].as_str()), (1, Some("checks")), "{o:?}");
+    assert_eq!(v["lines"].as_array().unwrap().len(), 1, "{v}");
+    assert!(v["lines"][0].as_str().unwrap().starts_with("recipe.toml: profiles: nope is not one of your profiles ("), "{v}");
+}
+
+/// HS-87: a `[sandbox]` list the broker refuses at the `PUT` keeps the build's sandbox, and the
+/// finish line names each profile with its own `--profile`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_finish_line_names_each_profile_of_a_list() {
+    let h = with_environments(1).await;
+    let sock = h.sock("assistant");
+    let d = recipe("setup = \"setup.sh\"\nprofile = \"deps-npm\"\n\n[sandbox]\nprofiles = [\"docs\", \"deps-npm\"]\ngrants = []\n", &[]);
+    let o = hs(&sock, &["environment", "build", "rust-web", path(&d)]).await;
+    assert_eq!((o.code, o.stdout.as_str()), (1, ""), "{o:?}");
+    assert!(o.stderr.contains("broker_widen"), "{o:?}");
+    let name = o.stderr.lines().find_map(|l| l.strip_prefix("hostside: look at it:     hostside resume ")).unwrap_or_else(|| panic!("{o:?}")).trim().to_string();
+    assert!(
+        o.stderr.contains(&format!("hostside: finish it:      hostside environment save rust-web {name} --profile docs --profile deps-npm --no-grants")),
+        "{o:?}"
+    );
+}
+
 // ------------------------------------------------------------------ the shell review (N1 to N10)
 
 /// A recipe directory holding a sparse file of `gib` GiB: a read of it is long, and costs no disk.
@@ -1680,6 +1781,28 @@ async fn a_signal_at_the_end_of_the_checks_ends_there_and_creates_nothing() {
     assert_eq!((f.outcome, f.step, f.exit()), (Outcome::Interrupted, Step::Checks, 130), "{:?}", p.0);
     assert!(p.0.iter().any(|l| l == "interrupted; nothing was made"), "{:?}", p.0);
     assert_eq!(saw(&seen, "POST", "/v1/sandboxes"), 0, "nothing was created");
+}
+
+/// Step 1's `profiles` refusals through the binary: exit 2, one line each in `lines`, nothing
+/// asked of the broker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_malformed_profile_list_is_refused_at_step_1_with_exit_2() {
+    let h = with_environments(1).await;
+    let sock = h.sock("assistant");
+    for (toml, line) in [
+        ("setup = \"setup.sh\"\nprofiles = []\n", "recipe.toml: profiles: names one to eight profiles"),
+        ("setup = \"setup.sh\"\nprofiles = [\"docs\", \"docs\"]\n", "recipe.toml: profiles: names \"docs\" twice"),
+        ("setup = \"setup.sh\"\nprofiles = \"docs\"\n", "recipe.toml: profiles: must be an array of profile names"),
+        ("setup = \"setup.sh\"\nprofile = \"docs\"\nprofiles = [\"docs\"]\n", "recipe.toml: profiles: give profile or profiles, not both"),
+        ("setup = \"setup.sh\"\nprofile = \"docs\"\n[sandbox]\nprofiles = [\"a\", \"a\"]\n", "recipe.toml: sandbox.profiles: names \"a\" twice"),
+    ] {
+        let d = recipe(toml, &[]);
+        let o = hs(&sock, &["--json", "environment", "build", "rust-web", path(&d)]).await;
+        let v = json_of(&o);
+        assert_eq!((o.code, v["outcome"].as_str(), v["step"].as_str()), (2, Some("recipe"), Some("recipe")), "{toml}: {o:?}");
+        assert_eq!(v["lines"], json!([line]), "{toml}: {v}");
+        assert_eq!(h.fake.lock().unwrap().vms.len(), 0);
+    }
 }
 
 /// N12: a setup path with a newline is escaped in every line that names it.

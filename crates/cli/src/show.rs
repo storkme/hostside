@@ -92,6 +92,15 @@ fn dash(x: Option<String>) -> String {
     x.unwrap_or_else(|| "-".into())
 }
 
+/// A record's profiles as one word: `profiles` joined by `+` when it has them (two or more, the
+/// key rule), else `profile`; empty when it has neither.
+fn profile_text(v: &Value) -> String {
+    match v.get("profiles").and_then(Value::as_array) {
+        Some(a) if !a.is_empty() => a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("+"),
+        _ => s(v, "profile").into(),
+    }
+}
+
 fn mib(n: Option<u64>) -> Option<String> {
     n.map(|n| fmt_bytes(n * MIB))
 }
@@ -187,8 +196,9 @@ pub fn environment(e: &Value) -> String {
     add("stale", stale(e).into());
     if let Some(d) = e.get("sandbox").and_then(Value::as_object) {
         let dv = |k: &str| d.get(k).filter(|v| !v.is_null());
-        if let Some(p) = dv("profile").and_then(Value::as_str) {
-            add("default profile", p.into());
+        let listed = dv("profiles").is_some_and(|p| p.as_array().is_some_and(|a| !a.is_empty()));
+        if listed || dv("profile").and_then(Value::as_str).is_some() {
+            add("default profile", profile_text(&Value::Object(d.clone())));
         }
         if let Some(g) = names(dv("grants")) {
             add("default grants", g);
@@ -234,7 +244,7 @@ pub fn sandboxes(v: &Value) -> String {
         rows.push(vec![
             s(b, "name").into(),
             s(b, "status").into(),
-            s(b, "profile").into(),
+            profile_text(b),
             match (b.get("persistent").and_then(Value::as_bool) == Some(true), b.get("protected").and_then(Value::as_bool) == Some(true)) {
                 (_, true) => "protected",
                 (true, _) => "yes",
@@ -274,7 +284,7 @@ pub fn sandbox(b: &Value) -> String {
     if let Some(e) = environment_ref(b, "environment") {
         add("environment", e);
     }
-    add("profile", s(b, "profile").into());
+    add("profile", profile_text(b));
     if let Some(g) = names(b.get("grants")) {
         add("grants", g);
     }
@@ -355,7 +365,7 @@ pub fn stopped(b: &Value) -> String {
 
 /// `extend`, `profile`, `grants`, `resume`, `protect`, `unprotect`: the one line that changed.
 pub fn changed(b: &Value) -> String {
-    let mut parts = vec![format!("{} {}", s(b, "name"), s(b, "status")), format!("profile {}", s(b, "profile"))];
+    let mut parts = vec![format!("{} {}", s(b, "name"), s(b, "status")), format!("profile {}", profile_text(b))];
     if let Some(g) = names(b.get("grants")) {
         parts.push(format!("grants {g}"));
     }
@@ -563,11 +573,14 @@ mod tests {
         assert!(lines[0].starts_with("NAME"));
         assert!(lines[1].contains("sw-dev-1") && lines[1].contains("stopped") && lines[1].contains("yes"));
         assert!(lines[1].contains("1 GiB") && lines[1].contains("175 MiB/2 GiB") && lines[1].ends_with("suite"));
+        // A broker before lists answers `profile` alone: the profile column and line say it.
+        assert_eq!(lines[1].split_whitespace().nth(2), Some("deny-all"), "{t}");
         assert_eq!(sandboxes(&json!({"sandboxes": []})), "no sandboxes\n");
         assert_eq!(sandbox_names(&json!({"sandboxes": [b, {"name": "sw-dev-2"}]})), "sw-dev-1\nsw-dev-2\n");
         assert_eq!(sandbox_names(&json!({"sandboxes": []})), "");
 
         let d = sandbox(&b);
+        assert!(d.contains("profile    deny-all\n"), "{d}");
         assert!(d.contains("memory     1 GiB\n"), "{d}");
         assert!(d.contains("disk       2 GiB (175 MiB used)\n"), "{d}");
         assert!(d.contains("workspace  175 MiB, kept with no expiry\n"), "{d}");
@@ -650,5 +663,24 @@ mod tests {
         assert_eq!(line(&st(json!({"environments": 1}), json!({"environments_max": 2}))).as_deref(), Some("environments 1 of 2"));
         assert_eq!(line(&st(json!({"environments": 0}), json!({"environments_max": null}))).as_deref(), Some("environments 0 (none allowed)"));
         assert_eq!(line(&st(json!({}), json!({}))), None, "a broker that does not count them: no line");
+    }
+
+    #[test]
+    fn profiles_are_joined_by_plus_and_a_lone_profile_still_prints() {
+        let b = json!({"name": "sw-a-1", "status": "running", "profiles": ["deps-rust", "github"]});
+        assert_eq!(profile_text(&b), "deps-rust+github");
+        // The key rule: both keys for a list of one. `profiles` wins; the same name once.
+        assert_eq!(profile_text(&json!({"profile": "a", "profiles": ["a"]})), "a");
+        // Disagreeing keys (a broker never sends them): `profiles` wins.
+        assert_eq!(profile_text(&json!({"profiles": ["a", "b"], "profile": "x"})), "a+b");
+        assert!(changed(&b).starts_with("sw-a-1 running, profile deps-rust+github"));
+        // Only `profile`, as an older broker or a list of one answers.
+        let b = json!({"name": "sw-a-1", "status": "running", "profile": "github"});
+        assert_eq!(profile_text(&b), "github");
+        assert!(changed(&b).starts_with("sw-a-1 running, profile github"));
+        let e = json!({"name": "rust-base", "build": 1, "sandbox": {"profiles": ["deps-rust", "github"], "grants": []}});
+        assert!(environment(&e).contains("default profile  deps-rust+github\n"), "{}", environment(&e));
+        let e = json!({"name": "rust-base", "build": 1, "sandbox": {"profile": "deps-rust", "grants": []}});
+        assert!(environment(&e).contains("default profile  deps-rust\n"));
     }
 }

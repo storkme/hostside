@@ -16,6 +16,7 @@ use crate::audit::kind;
 use crate::config::Config;
 use crate::end;
 use crate::error::BrokerError;
+use crate::profiles;
 use crate::rules;
 use crate::{rfc3339, App, Row};
 use axum::body::Body;
@@ -153,11 +154,10 @@ async fn delete_environment(app: &Arc<App>, client: &str, name: &str, body: Body
 
 /// A sandbox as the control socket shows one.
 fn controlled(r: &Row) -> Value {
-    json!({
+    let o = json!({
         "name": r.name,
         "client": r.client,
         "status": r.status,
-        "profile": r.profile,
         "grants": r.grant_names(),
         "persistent": r.persistent,
         "tainted": r.tainted,
@@ -173,7 +173,9 @@ fn controlled(r: &Row) -> Value {
         "created": rfc3339(r.created),
         "last_used": rfc3339(r.last_used),
         "net_since": r.net_since.map(rfc3339),
-    })
+    });
+    // The stored list, by the key rule (SPEC.md, *Profiles that compose*).
+    profiles::with_keys(o, &profiles::decode(&r.profile))
 }
 
 /// A live revoke: the running guest's `hostside-proxy` slammed to deny-all (which
@@ -242,7 +244,7 @@ async fn revoke_running(app: &Arc<App>, row: &Row) -> Result<Response, BrokerErr
                 Some(&row.name),
                 kind::PROFILE,
                 None,
-                json!({"from": prev, "to": "deny-all", "by": "control"}),
+                revoked_to_deny_all(&prev),
             );
         }
         if !prev_grants.is_empty() {
@@ -255,20 +257,18 @@ async fn revoke_running(app: &Arc<App>, row: &Row) -> Result<Response, BrokerErr
             );
         }
         if prev != "deny-all" {
-            let body = json!({"type": "done", "action": "cut_network", "sandbox": row.name,
-                              "profile": "deny-all", "by": "control"});
-            app.notice(&row.client, body);
+            let body = json!({"type": "done", "action": "cut_network", "sandbox": row.name, "by": "control"});
+            app.notice(&row.client, deny_all_keys(body));
         } else if !prev_grants.is_empty() {
-            let body = json!({"type": "done", "action": "cut_grants", "sandbox": row.name,
-                              "profile": "deny-all", "by": "control"});
-            app.notice(&row.client, body);
+            let body = json!({"type": "done", "action": "cut_grants", "sandbox": row.name, "by": "control"});
+            app.notice(&row.client, deny_all_keys(body));
         }
         app.metrics.inc("hostside_control_actions_total", &[("action", "revoke")]);
         info!(client = %row.client, sandbox = %row.name, "revoked (network to deny-all)");
-        Ok(Json(json!({
+        Ok(Json(deny_all_keys(json!({
             "sandbox": row.name, "client": row.client, "status": "running",
-            "profile": "deny-all", "grants": [], "changed": changed, "stopped": false,
-        }))
+            "grants": [], "changed": changed, "stopped": false,
+        })))
         .into_response())
     } else {
         // Fail closed, as the sweep's cut is: no swap, no network/caps — persist the
@@ -293,10 +293,10 @@ async fn revoke_running(app: &Arc<App>, row: &Row) -> Result<Response, BrokerErr
             json!({"by": "control", "reason": "revoke_fallback"}),
         );
         app.metrics.inc("hostside_control_actions_total", &[("action", "revoke_stop")]);
-        Ok(Json(json!({
+        Ok(Json(deny_all_keys(json!({
             "sandbox": row.name, "client": row.client, "status": "stopped",
-            "profile": "deny-all", "grants": [], "changed": true, "stopped": true,
-        }))
+            "grants": [], "changed": true, "stopped": true,
+        })))
         .into_response())
     }
 }
@@ -316,7 +316,7 @@ async fn revoke_stopped(app: &Arc<App>, row: &Row) -> Result<Response, BrokerErr
                 Some(&row.name),
                 kind::PROFILE,
                 None,
-                json!({"from": prev, "to": "deny-all", "by": "control"}),
+                revoked_to_deny_all(&prev),
             );
         }
         if !prev_grants.is_empty() {
@@ -330,11 +330,25 @@ async fn revoke_stopped(app: &Arc<App>, row: &Row) -> Result<Response, BrokerErr
         }
         app.metrics.inc("hostside_control_actions_total", &[("action", "revoke")]);
     }
-    Ok(Json(json!({
+    Ok(Json(deny_all_keys(json!({
         "sandbox": row.name, "client": row.client, "status": row.status,
-        "profile": "deny-all", "grants": [], "changed": changed, "stopped": false,
-    }))
+        "grants": [], "changed": changed, "stopped": false,
+    })))
     .into_response())
+}
+
+/// A revoke's answer and notice name `deny-all`, the list the sandbox is on after it, by the
+/// key rule (SPEC.md, *Profiles that compose*).
+fn deny_all_keys(o: Value) -> Value {
+    profiles::with_keys(o, &["deny-all".to_string()])
+}
+
+/// A revoke's audit of the profile change: the stored list before, `deny-all` after, by the
+/// key rule, and `by: "control"`.
+fn revoked_to_deny_all(prev: &str) -> Value {
+    let mut d = profiles::change_keys(&profiles::decode(prev), &["deny-all".to_string()]);
+    d.insert("by".into(), json!("control"));
+    Value::Object(d)
 }
 
 /// An emergency stop: any running sandbox, from outside the client. A
@@ -809,7 +823,7 @@ fn ls_table(v: &Value) -> String {
                 clean(if r.get("client").is_some() { &r["client"] } else { &r["agent"] }),
                 clean(&r["name"]),
                 clean(&r["status"]),
-                clean(&r["profile"]),
+                crate::admin::clean(&profiles::shown(r, "profiles", "profile").unwrap_or_else(|| "-".into())),
                 flag(&r["persistent"]).into(),
                 flag(&r["tainted"]).into(),
                 flag(&r["held"]).into(),

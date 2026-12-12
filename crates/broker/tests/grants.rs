@@ -1203,10 +1203,10 @@ async fn grants_only_revoke_emits_cut_grants_notice() {
         .await;
     assert_eq!(r.status, 200);
     let notices = h.notices("assistant").await;
-    assert!(
-        notices.iter().any(|n| n["type"] == "done" && n["action"] == "cut_grants" && n["sandbox"] == name),
-        "{notices:?}"
-    );
+    let cut = notices.iter().find(|n| n["type"] == "done" && n["action"] == "cut_grants" && n["sandbox"] == name);
+    let cut = cut.unwrap_or_else(|| panic!("{notices:?}"));
+    // The key rule (HS-87): the one name and the list.
+    assert_eq!((cut["profile"].clone(), cut["profiles"].clone()), (json!("deny-all"), json!(["deny-all"])), "{cut}");
     assert!(
         !notices.iter().any(|n| n["action"] == "cut_network"),
         "{notices:?}"

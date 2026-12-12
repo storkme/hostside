@@ -100,7 +100,7 @@ The build's sandbox is kept, and the build exits 1 ([cli.md](cli.md),
 ```toml
 from        = "rust-base"     # optional: an environment of yours to build on
 setup       = "setup.sh"      # required: run as root in /work
-profile     = "deps-rust"     # required: the build's network
+profile     = "deps-rust"     # required: the build's network (or profiles = [...])
 # grant_set = "read"          # optional: the build's grants; none when absent
 vcpus       = 2
 mem         = "1536M"
@@ -109,7 +109,7 @@ timeout     = "20m"
 keep_failed = "24h"           # how long a failed build's sandbox is kept
 
 [sandbox]                     # the defaults of the sandboxes made from it
-profile     = "deps-rust"
+profile     = "deps-rust"     # or profiles = ["deps-rust", "github"]
 grants      = []              # or grant_set = "..."; absent: your default grant set
 mem         = "1536M"
 keep        = "7d"
@@ -126,7 +126,8 @@ environment*).
 | key | type | absent | sent as |
 |---|---|---|---|
 | `setup` | string: a path inside the directory | **required** | the command `/work/.recipe/<setup>`, with no arguments |
-| `profile` | string: one of your profiles | **required** | `profile` |
+| `profile` | string: one of your profiles | **one of the two is required** | `profile` |
+| `profiles` | array of one to eight strings: your profiles | **one of the two is required** | `profiles`, in the order given |
 | `grant_set` | string: one of your grant sets | no grants | `grant_set`; absent, `"grants": []` |
 | `from` | string: one of your environments | a fresh image | `source.environment` |
 | `vcpus` | integer, 1 or more | your client's, or `from`'s default | `vcpus` (clamped to your cap) |
@@ -140,13 +141,21 @@ environment*).
   reached through one: `link/setup.sh` where `link` is a symlink is no
   entry) with its owner's execute bit set, run directly, so it starts with a
   `#!` line.
-- **`profile`** is always stated: a build takes no network from the
-  environment beneath it (`R-53`). It may not be one of the profiles that
+- **`profile`** or `profiles` is always stated: a build takes no network
+  from the environment beneath it (`R-53`). `profile` may not be one of the profiles that
   allow every host (`allow_all_profiles` in your client's status), since an
   upload is refused under one (SPEC.md, *Network*); hostside checks it
   before a guest boots.
-  `profiles = [...]` arrives with profiles that compose (`R-50`); until then
-  it is refused.
+- **`profiles`** is the same key for a build on several profiles, whose
+  network is the union of their allow lists (SPEC.md, *Profiles that
+  compose*). Give `profile` or `profiles`, not both. A list names one to
+  eight profiles, none twice, and is sent as written, in the order given,
+  even a list of one. hostside checks that every name is one of yours, and
+  that a list of one is not an allow-all profile, before a guest boots. The
+  rest is the broker's, at the create: a profile that stands alone
+  (`deny-all`, `allow-all`, or one configured with a `mode`) named with
+  another, and a union of more than 100 names. That is a refusal,
+  `hostside: broker_bad_request: ...`, exit 1, and nothing is made.
 - **`grant_set`** absent means the build runs with no grants, whatever your
   client's default grant set and whatever the defaults of the environment
   beneath say.
@@ -178,6 +187,7 @@ environment*).
 | key | type | sent as |
 |---|---|---|
 | `profile` | string: one of your profiles | `profile` |
+| `profiles` | array of one to eight strings: your profiles | `profiles`, in the order given |
 | `grants` | array of strings: your grant names, `[]` for none | `grants` |
 | `grant_set` | string: one of your grant sets | `grant_set` |
 | `vcpus` | integer, 1 or more | `vcpus` |
@@ -198,15 +208,18 @@ environment*).
 - `mem` over your client's `mem_mib_max` is refused before a guest boots.
   `vcpus`, `timeout` and `keep`'s duration are clamped by the `PUT` to your
   client's caps and stored clamped, as a create's are.
-- `profile` is judged against the build's profile under your client's
-  `widen` rule by the broker at the `PUT`, **after the script ran**, not
+- `profile` (or `profiles`, not both) is judged against the build's profiles
+  under your client's `widen` rule by the broker at the `PUT`, **after the script ran**, not
   before a guest boots: under `tighten-only` its hosts must be within the
   build's (compared as the config writes them, so `*.example.org` covers
   itself and not `api.example.org`), and under `own-profiles` it may not
   allow every host (SPEC.md, *Network*). A refusal there (`broker_widen`)
   keeps the build's sandbox, and the printed `save` line, with another
-  `--profile`, finishes it ([cli.md](cli.md), *A refused `PUT`*).
-- `profiles = [...]` is refused until profiles compose (`R-50`).
+  `--profile` (one for each name of a list), finishes it ([cli.md](cli.md),
+  *A refused `PUT`*). The environment keeps the key the recipe named:
+  `profiles` stays a list, stored sorted, also when it names one profile,
+  and `hostside environment show` prints either as its one `default
+  profile` line (SPEC.md, *Environments*).
 
 ### `keep`
 
@@ -236,18 +249,23 @@ wrong>`, and exit 2. Nothing is accepted and ignored:
 - `setup` off its rule, not a regular-file entry of the walk, or not
   executable by its owner;
 - `grants` and `grant_set` together in `[sandbox]`;
-- `profiles`, at the top or in `[sandbox]`.
+- `profile` and `profiles` together in one table; `profiles` that is not an
+  array of strings, is empty, names more than eight or names one twice, in
+  the broker's words: `recipe.toml: profiles: names "github"
+  twice`.
 
 ## What is checked before a guest boots
 
 [cli.md](cli.md), *environment build*, step 3, lists them with what each
-prints: the names against your client's (`hostside status`), the build's
-profile against those that allow every host, the sizes and the build's
+prints: the names against your client's (`hostside status`, each profile of a
+list too), the build's profile, or a build list of one, against those that
+allow every host, the sizes and the build's
 `timeout` against its caps, `from` and its disk, whether your client may
 keep sandboxes and the room under `environments_max`, the grants of
 `[sandbox]` against the build's under your client's `widen` rule, and the
-upload's size. `[sandbox]`'s profile is not among them: the `PUT` judges
-it, after the script (*`[sandbox]`*, above). A recipe that passes them can
+upload's size. `[sandbox]`'s profiles are not judged against the build's: the `PUT`
+does, after the script (*`[sandbox]`*, above), and a list that cannot be
+joined is the broker's at the create. A recipe that passes them can
 still fail in its script, and the broker judges the environment `PUT` again
 at the end.
 
@@ -280,7 +298,8 @@ bridge, so `curl`, `git` and `apt` reach what the build's profile allows.
 - **The network closes at the profile's limit** (`K-93`): the sweep cuts a
   sandbox to `deny-all` once it has been off it for the profile's
   `open_secs`, or `[sweep].network_open_secs` (15 minutes by default;
-  SPEC.md, *Sweep*). A build that fetches for longer loses its network, and
+  SPEC.md, *Sweep*). A build on several profiles is held to the smallest of
+  their limits (SPEC.md, *Profiles that compose*). A build that fetches for longer loses its network, and
   under `tighten-only` its environment's sandboxes may then have no network.
   Ask your operator for a build profile whose limit covers the build.
 - **A recipe can be changed by whoever can change its directory** (`K-88`):

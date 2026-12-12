@@ -91,7 +91,7 @@ const TABLE: &[(&str, Io)] = &[
     (
         "ls",
         Io {
-            human: "a table of your sandboxes (name, status, profile, kept, vcpus, memory, disk, expiry, task), or `no sandboxes`; with -q, the names alone, one per line",
+            human: "a table of your sandboxes (name, status, profile (several joined by `+`), kept, vcpus, memory, disk, expiry, task), or `no sandboxes`; with -q, the names alone, one per line",
             json: "GET /v1/sandboxes: the broker's JSON as it came",
             ends: ORDINARY,
         },
@@ -99,7 +99,7 @@ const TABLE: &[(&str, Io)] = &[
     (
         "show",
         Io {
-            human: "one sandbox as `key  value` lines: sizes, profile, grants, times, its kept workspace",
+            human: "one sandbox as `key  value` lines: sizes, profile (several joined by `+`), grants, times, its kept workspace",
             json: "GET /v1/sandboxes/BOX: the broker's JSON as it came",
             ends: ORDINARY,
         },
@@ -166,7 +166,7 @@ const TABLE: &[(&str, Io)] = &[
     (
         "profile",
         Io {
-            human: "one line: `BOX status, profile P, grants G, expires in T`",
+            human: "one line: `BOX status, profile P, grants G, expires in T` (P is several profiles joined by `+` when there are several)",
             json: "the sandbox's JSON as the broker answered it",
             ends: ORDINARY,
         },
@@ -174,7 +174,7 @@ const TABLE: &[(&str, Io)] = &[
     (
         "grants",
         Io {
-            human: "one line: `BOX status, profile P, grants G, expires in T`",
+            human: "one line: `BOX status, profile P, grants G, expires in T` (P is several profiles joined by `+` when there are several)",
             json: "the sandbox's JSON as the broker answered it",
             ends: ORDINARY,
         },
@@ -182,7 +182,7 @@ const TABLE: &[(&str, Io)] = &[
     (
         "extend",
         Io {
-            human: "one line: `BOX status, profile P, grants G, expires in T`",
+            human: "one line: `BOX status, profile P, grants G, expires in T` (P is several profiles joined by `+` when there are several)",
             json: "the sandbox's JSON as the broker answered it",
             ends: ORDINARY,
         },
@@ -190,7 +190,7 @@ const TABLE: &[(&str, Io)] = &[
     (
         "resume",
         Io {
-            human: "one line: `BOX status, profile P, grants G, expires in T`",
+            human: "one line: `BOX status, profile P, grants G, expires in T` (P is several profiles joined by `+` when there are several)",
             json: "the sandbox's JSON as the broker answered it",
             ends: ORDINARY,
         },
@@ -198,7 +198,7 @@ const TABLE: &[(&str, Io)] = &[
     (
         "protect",
         Io {
-            human: "one line: `BOX status, profile P, protected`",
+            human: "one line: `BOX status, profile P, protected` (P is several profiles joined by `+` when there are several)",
             json: "the sandbox's JSON as the broker answered it",
             ends: ORDINARY,
         },
@@ -206,7 +206,7 @@ const TABLE: &[(&str, Io)] = &[
     (
         "unprotect",
         Io {
-            human: "one line: `BOX status, profile P`",
+            human: "one line: `BOX status, profile P` (P is several profiles joined by `+` when there are several)",
             json: "the sandbox's JSON as the broker answered it",
             ends: ORDINARY,
         },
@@ -262,7 +262,7 @@ const TABLE: &[(&str, Io)] = &[
     (
         "environment show",
         Io {
-            human: "one environment as `key  value` lines: build, built, made from, built on, base image, recipe, disk, stale, its defaults",
+            human: "one environment as `key  value` lines: build, built, made from, built on, base image, recipe, disk, stale, and one line per default (`default profile  P`, P several profiles joined by `+` when there are several)",
             json: "GET /v1/environments/NAME: the broker's JSON as it came",
             ends: ORDINARY,
         },
@@ -558,6 +558,17 @@ mod tests {
             c = &c["commands"][w];
         }
         c
+    }
+
+    /// Each command that prints a profile says in its own human line that several are joined by `+`.
+    #[test]
+    fn the_human_lines_of_profile_printers_say_plus() {
+        let doc = document(&mut crate::args::command());
+        let cmds = &doc["commands"];
+        for path in ["ls", "show", "profile", "grants", "extend", "resume", "protect", "unprotect", "environment show"] {
+            let human = entry(cmds, path)["stdout"]["human"].as_str().unwrap_or_else(|| panic!("{path}"));
+            assert!(human.contains('+'), "{path}: {human}");
+        }
     }
 
     #[test]

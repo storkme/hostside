@@ -229,6 +229,12 @@ fn word(s: &str) -> String {
     clean(&if plain { s.to_string() } else { format!("'{}'", s.replace('\'', r"'\''")) })
 }
 
+/// A record's list of profiles for people (SPEC.md, *Profiles that compose*): its names
+/// joined by `+`, or the one name of a row written before lists, cleaned.
+fn listed(d: &Value, list_key: &str, one_key: &str) -> String {
+    clean(&crate::profiles::shown(d, list_key, one_key).unwrap_or_else(|| "-".into()))
+}
+
 /// A JSON value as text, cleaned (a string without its quotes).
 fn text(v: &Value) -> String {
     match v {
@@ -281,7 +287,7 @@ fn what(r: &AuditRow) -> String {
                 format!("stream port {}", text(&d["port"]))
             }
         }
-        kind::PROFILE => format!("{} -> {}", text(&d["from"]), text(&d["to"])),
+        kind::PROFILE => format!("{} -> {}", listed(d, "from_profiles", "from"), listed(d, "to_profiles", "to")),
         kind::GRANTS => {
             let list = |v: &Value| {
                 let s = names(v);
@@ -296,7 +302,7 @@ fn what(r: &AuditRow) -> String {
         kind::CREATE => {
             let mut out = format!(
                 "profile {}, {}{} vcpu, {} MiB, disk {} MiB",
-                text(&d["profile"]),
+                listed(d, "profiles", "profile"),
                 if d["persistent"] == true { "persistent, " } else { "" },
                 text(&d["vcpus"]),
                 text(&d["mem_mb"]),
@@ -358,7 +364,7 @@ fn what(r: &AuditRow) -> String {
             if d["by"] == "control" { " (by control)" } else { "" }
         ),
         kind::RESUME => {
-            let mut out = format!("was {}, profile {}", text(&d["was"]), text(&d["profile"]));
+            let mut out = format!("was {}, profile {}", text(&d["was"]), listed(d, "profiles", "profile"));
             if let Some(mb) = d["disk_mb"].as_i64() {
                 out += &format!(", disk grown to {mb} MiB");
             }
@@ -555,7 +561,7 @@ pub fn ps_text(conn: &Connection, cfg: &Config, live: &BTreeMap<String, Result<B
         }
         let opt = |v: &Option<i64>| v.map(|x| x.to_string()).unwrap_or_else(|| "-".into());
         lines.push((
-            [clean(client), clean(name), shown_status, clean(profile), vcpus.to_string(), opt(mem), opt(disk), rfc3339(*last_used), runner_says],
+            [clean(client), clean(name), shown_status, clean(&crate::profiles::joined(&crate::profiles::decode(profile))), vcpus.to_string(), opt(mem), opt(disk), rfc3339(*last_used), runner_says],
             cmds,
         ));
     }

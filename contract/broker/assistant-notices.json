@@ -25,6 +25,9 @@
         "name": "sw-assistant-1",
         "persistent": false,
         "profile": "deny-all",
+        "profiles": [
+          "deny-all"
+        ],
         "snapshot": null,
         "status": "running",
         "task": "e2e",

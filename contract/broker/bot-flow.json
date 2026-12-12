@@ -34,6 +34,9 @@
         "name": "sw-chatbot-a-1",
         "persistent": true,
         "profile": "github",
+        "profiles": [
+          "github"
+        ],
         "snapshot": null,
         "status": "running",
         "task": "repo-read",
@@ -278,6 +281,9 @@
         "name": "sw-chatbot-a-1",
         "persistent": true,
         "profile": "deny-all",
+        "profiles": [
+          "deny-all"
+        ],
         "snapshot": null,
         "status": "running",
         "task": "repo-read",
@@ -314,6 +320,9 @@
         "name": "sw-chatbot-a-1",
         "persistent": true,
         "profile": "deps-rust",
+        "profiles": [
+          "deps-rust"
+        ],
         "snapshot": null,
         "status": "running",
         "task": "repo-read",
@@ -350,6 +359,9 @@
         "name": "sw-chatbot-a-1",
         "persistent": true,
         "profile": "deny-all",
+        "profiles": [
+          "deny-all"
+        ],
         "snapshot": null,
         "status": "running",
         "task": "repo-read",
@@ -404,6 +416,9 @@
         "name": "sw-chatbot-a-1",
         "persistent": true,
         "profile": "deny-all",
+        "profiles": [
+          "deny-all"
+        ],
         "snapshot": {
           "expires_at": "2026-11-08T12:00:00Z",
           "size_bytes": 183500816
@@ -444,6 +459,9 @@
         "name": "sw-chatbot-a-1",
         "persistent": true,
         "profile": "deny-all",
+        "profiles": [
+          "deny-all"
+        ],
         "snapshot": {
           "expires_at": "2026-11-08T12:00:00Z",
           "size_bytes": 183500816
@@ -504,6 +522,9 @@
         "name": "sw-chatbot-a-1",
         "persistent": true,
         "profile": "deny-all",
+        "profiles": [
+          "deny-all"
+        ],
         "snapshot": null,
         "status": "running",
         "task": "repo-read",
@@ -540,6 +561,9 @@
         "name": "sw-chatbot-a-1",
         "persistent": true,
         "profile": "deny-all",
+        "profiles": [
+          "deny-all"
+        ],
         "snapshot": null,
         "status": "running",
         "task": "repo-read",
@@ -591,6 +615,9 @@
             "name": "sw-chatbot-a-1",
             "persistent": true,
             "profile": "deny-all",
+            "profiles": [
+              "deny-all"
+            ],
             "snapshot": null,
             "status": "running",
             "task": "repo-read",
@@ -671,6 +698,91 @@
           "protected": 0,
           "workspaces": 0
         }
+      },
+      "content_type": "application/json",
+      "status": 200
+    }
+  },
+  {
+    "request": {
+      "body_json": {
+        "profiles": [
+          "github",
+          "deps-rust"
+        ],
+        "task": "two-profiles",
+        "timeout_ms": 600000
+      },
+      "client": "chatbot-a",
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "created_at": "2026-11-08T12:00:00Z",
+        "cwd": "/work/sandbox",
+        "disk_mb": 2048,
+        "disk_mib": 2048,
+        "disk_used_bytes": 183500800,
+        "expires_at": "2026-11-08T12:00:00Z",
+        "last_used_at": "2026-11-08T12:00:00Z",
+        "mem_available_bytes": 812851200,
+        "mem_mb": 512,
+        "mem_mib": 512,
+        "name": "sw-chatbot-a-2",
+        "persistent": false,
+        "profiles": [
+          "deps-rust",
+          "github"
+        ],
+        "snapshot": null,
+        "status": "running",
+        "task": "two-profiles",
+        "vcpus": 1,
+        "work_free_bytes": 1963982848
+      },
+      "content_type": "application/json",
+      "status": 201
+    }
+  },
+  {
+    "request": {
+      "body_json": {
+        "profiles": [
+          "github"
+        ]
+      },
+      "client": "chatbot-a",
+      "listener": "unix",
+      "method": "PUT",
+      "path": "/v1/sandboxes/sw-chatbot-a-2/profile",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "created_at": "2026-11-08T12:00:00Z",
+        "cwd": "/work/sandbox",
+        "disk_mb": 2048,
+        "disk_mib": 2048,
+        "disk_used_bytes": 183500800,
+        "expires_at": "2026-11-08T12:00:00Z",
+        "last_used_at": "2026-11-08T12:00:00Z",
+        "mem_available_bytes": 812851200,
+        "mem_mb": 512,
+        "mem_mib": 512,
+        "name": "sw-chatbot-a-2",
+        "persistent": false,
+        "profile": "github",
+        "profiles": [
+          "github"
+        ],
+        "snapshot": null,
+        "status": "running",
+        "task": "two-profiles",
+        "vcpus": 1,
+        "work_free_bytes": 1963982848
       },
       "content_type": "application/json",
       "status": 200

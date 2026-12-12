@@ -1381,3 +1381,60 @@ async fn environment_refusals_print_one_line() {
     let o = hs(&sock, &["environment", "show", "Rust_Base"]).await;
     assert!(o.code == 2 && o.stderr.contains("^[a-z0-9][a-z0-9-]{0,39}$"), "{o:?}");
 }
+
+/// A sandbox on a list of profiles: `new --profile` repeated, the listings joined by `+`, and
+/// `profile BOX NAME...`.
+#[tokio::test]
+async fn profile_lists_are_sent_and_printed_joined() {
+    let h = start().await;
+    let sock = h.sock("assistant");
+    let o = hs(&sock, &["new", "--keep", "--profile", "docs", "--profile", "deps-npm"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let name = o.stdout.trim().to_string();
+    let o = hs(&sock, &["ls"]).await;
+    let row = o.stdout.lines().find(|l| l.starts_with(&name)).unwrap_or_else(|| panic!("{o:?}"));
+    assert!(row.contains("deps-npm+docs"), "sorted and joined: {o:?}");
+    let o = hs(&sock, &["show", &name]).await;
+    assert!(o.stdout.lines().any(|l| l.starts_with("profile") && l.ends_with("deps-npm+docs")), "{o:?}");
+    // The same two, named in the other order: allowed, and printed joined.
+    let o = hs(&sock, &["profile", &name, "docs", "deps-npm"]).await;
+    assert!(o.code == 0 && o.stdout.starts_with(&format!("{name} running, profile deps-npm+docs, ")), "{o:?}");
+    // One name: a list of one, shown as `profile` alone.
+    let o = hs(&sock, &["profile", &name, "docs"]).await;
+    assert!(o.code == 0 && o.stdout.starts_with(&format!("{name} running, profile docs, ")), "{o:?}");
+    let o = hs(&sock, &["--json", "show", &name]).await;
+    let v: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(v["profile"], json!("docs"));
+    // None is a usage error.
+    let o = hs(&sock, &["profile", &name]).await;
+    assert_eq!(o.code, 2, "{o:?}");
+}
+
+/// A list the broker refuses reaches the person as its own refusal: exit 1, nothing made.
+#[tokio::test]
+async fn a_list_the_broker_refuses_is_exit_1_with_its_line() {
+    let h = start().await;
+    let sock = h.sock("assistant");
+    for args in [["new", "--profile", "docs", "--profile", "docs"], ["new", "--profile", "deny-all", "--profile", "docs"]] {
+        let o = hs(&sock, &args).await;
+        assert_eq!(o.code, 1, "{o:?}");
+        assert!(o.stderr.starts_with("hostside: broker_bad_request: "), "{o:?}");
+        assert_eq!(o.stdout, "");
+    }
+    assert_eq!(hs(&sock, &["ls"]).await.stdout, "no sandboxes\n");
+}
+
+/// No count is checked here: nine `--profile` are sent, and the broker's own line is the answer.
+#[tokio::test]
+async fn nine_profiles_are_sent_and_the_broker_refuses_them() {
+    let h = start().await;
+    let sock = h.sock("assistant");
+    let mut args = vec!["new"];
+    for _ in 0..9 {
+        args.extend(["--profile", "docs"]);
+    }
+    let o = hs(&sock, &args).await;
+    assert_eq!(o.code, 1, "{o:?}");
+    assert!(o.stderr.starts_with("hostside: broker_bad_request: ") && o.stderr.contains("names one to eight profiles"), "{o:?}");
+    assert_eq!(hs(&sock, &["ls"]).await.stdout, "no sandboxes\n");
+}

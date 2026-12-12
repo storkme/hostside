@@ -16,6 +16,7 @@ mod db;
 pub mod error;
 pub mod narrow;
 mod metrics;
+pub mod profiles;
 pub mod rules;
 pub mod runner;
 pub mod sweep;
@@ -664,10 +665,12 @@ impl App {
         Ok(())
     }
 
-    /// Does this profile of the client's let the network out? Anything but
-    /// deny-all does; so does a profile since removed from config.
-    pub(crate) fn off_deny_all(&self, client: &str, profile: &str) -> bool {
-        self.client(client).profile(profile) != Some(config::Profile::DenyAll)
+    /// Does a sandbox's stored list let the network out? Anything but deny-all
+    /// does; so does a list that now counts as deny-all (a profile since removed
+    /// from config, one that now stands alone): its running proxy keeps the
+    /// names it was given until a call hands it others.
+    pub(crate) fn off_deny_all(&self, client: &str, stored: &str) -> bool {
+        profiles::now(&self.cfg, client, stored).off_deny_all()
     }
 
     pub(crate) fn client_has_caps(&self, client: &str) -> bool {
@@ -683,8 +686,10 @@ impl App {
 
     /// A tainted sandbox (one holding an upload from its client) has started
     /// running off deny-all: the state `hostside_tainted_open` counts.
-    /// One line as it enters that state, with names and profiles only.
-    pub(crate) fn tainted_open(&self, client: &str, sandbox: &str, profile: &str, how: &str) {
+    /// One line as it enters that state, with names and profiles only (a list
+    /// joined by `+`).
+    pub(crate) fn tainted_open(&self, client: &str, sandbox: &str, list: &[String], how: &str) {
+        let profile = profiles::joined(list);
         warn!(client = %client, sandbox = %sandbox, profile = %profile, how, "a tainted sandbox is running off deny-all");
     }
 

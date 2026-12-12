@@ -534,13 +534,14 @@ fn eff_idle(app: &App, row: &Row) -> i64 {
     }
 }
 
-/// How long the network may stay open for this sandbox: its current
-/// profile's `open_secs` if it sets one, else the sweep's `network_open_secs`.
-/// Measured from `net_since`, which a switch between open profiles keeps, so
-/// the limit that applies is always the current profile's. A client or
+/// How long the network may stay open for this sandbox: the smallest of its
+/// current profiles' limits, each its `open_secs` if it sets one, else the
+/// sweep's `network_open_secs`, whether the list still passes or now counts as
+/// deny-all. Measured from `net_since`, which a switch between open lists
+/// keeps, so the limit that applies is always the current list's. A client or
 /// profile no longer in config gets the sweep's.
 fn eff_open(app: &App, row: &Row) -> i64 {
-    app.cfg.open_limit(&row.client, &row.profile)
+    crate::profiles::now(&app.cfg, &row.client, &row.profile).limit
 }
 
 async fn running(app: &Arc<App>, now: i64) {
@@ -591,7 +592,8 @@ async fn running(app: &Arc<App>, now: i64) {
                 );
                 act(app, "cut_network");
                 let body = json!({"type": "done", "action": "cut_network", "sandbox": row.name,
-                                  "profile": "deny-all", "open_min": open / 60});
+                                  "open_min": open / 60});
+                let body = crate::profiles::with_keys(body, &["deny-all".to_string()]);
                 app.notice(&row.client, body);
             } else {
                 error!(sandbox = %row.name, "could not cut the network to deny-all; stopping the guest instead");
@@ -611,7 +613,8 @@ async fn running(app: &Arc<App>, now: i64) {
             );
             let in_min = (limit - open + 59) / 60;
             let body = json!({"type": "warning", "action": "cut_network", "sandbox": row.name,
-                              "profile": row.profile, "open_min": open / 60, "in_min": in_min});
+                              "open_min": open / 60, "in_min": in_min});
+            let body = crate::profiles::with_keys(body, &crate::profiles::decode(&row.profile));
             app.notice(&row.client, body);
         }
     }
@@ -724,8 +727,9 @@ async fn persistent(app: &Arc<App>, now: i64) {
                 params![now, row.id],
             );
             let body = json!({"type": "reminder", "sandbox": row.name, "status": row.status,
-                              "profile": row.profile, "persistent": true,
+                              "persistent": true,
                               "unused_days": unused / 86_400, "age_days": (now - row.created) / 86_400});
+            let body = crate::profiles::with_keys(body, &crate::profiles::decode(&row.profile));
             app.notice(&row.client, body);
         }
     }

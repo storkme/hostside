@@ -173,7 +173,7 @@ The build's sandbox is kept, and the build exits 1 (<a href="cli.html">cli.md</a
 <h2 id="recipetoml"><code>recipe.toml</code></h2>
 <pre tabindex="0"><code class="language-toml"><span class="hl-key">from</span>        <span class="hl-punct">=</span> <span class="hl-string">"rust-base"</span>     <span class="hl-comment"># optional: an environment of yours to build on</span>
 <span class="hl-key">setup</span>       <span class="hl-punct">=</span> <span class="hl-string">"setup.sh"</span>      <span class="hl-comment"># required: run as root in /work</span>
-<span class="hl-key">profile</span>     <span class="hl-punct">=</span> <span class="hl-string">"deps-rust"</span>     <span class="hl-comment"># required: the build's network</span>
+<span class="hl-key">profile</span>     <span class="hl-punct">=</span> <span class="hl-string">"deps-rust"</span>     <span class="hl-comment"># required: the build's network (or profiles = [...])</span>
 <span class="hl-comment"># grant_set = "read"          # optional: the build's grants; none when absent</span>
 <span class="hl-key">vcpus</span>       <span class="hl-punct">=</span> <span class="hl-number">2</span>
 <span class="hl-key">mem</span>         <span class="hl-punct">=</span> <span class="hl-string">"1536M"</span>
@@ -182,7 +182,7 @@ The build's sandbox is kept, and the build exits 1 (<a href="cli.html">cli.md</a
 <span class="hl-key">keep_failed</span> <span class="hl-punct">=</span> <span class="hl-string">"24h"</span>           <span class="hl-comment"># how long a failed build's sandbox is kept</span>
 
 <span class="hl-section">[sandbox]</span>                     <span class="hl-comment"># the defaults of the sandboxes made from it</span>
-<span class="hl-key">profile</span>     <span class="hl-punct">=</span> <span class="hl-string">"deps-rust"</span>
+<span class="hl-key">profile</span>     <span class="hl-punct">=</span> <span class="hl-string">"deps-rust"</span>     <span class="hl-comment"># or profiles = ["deps-rust", "github"]</span>
 <span class="hl-key">grants</span>      <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-punct">]</span>              <span class="hl-comment"># or grant_set = "..."; absent: your default grant set</span>
 <span class="hl-key">mem</span>         <span class="hl-punct">=</span> <span class="hl-string">"1536M"</span>
 <span class="hl-key">keep</span>        <span class="hl-punct">=</span> <span class="hl-string">"7d"</span>
@@ -193,20 +193,28 @@ The build's sandbox is kept, and the build exits 1 (<a href="cli.html">cli.md</a
 is absent is not sent, so its value is your client's (its config) or, with
 <code>from</code>, the default of the environment beneath (SPEC.md, <em>A create from an
 environment</em>).</p>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th>key</th><th>type</th><th>absent</th><th>sent as</th></tr></thead><tbody><tr><td><code>setup</code></td><td>string: a path inside the directory</td><td><strong>required</strong></td><td>the command <code>/work/.recipe/&lt;setup&gt;</code>, with no arguments</td></tr><tr><td><code>profile</code></td><td>string: one of your profiles</td><td><strong>required</strong></td><td><code>profile</code></td></tr><tr><td><code>grant_set</code></td><td>string: one of your grant sets</td><td>no grants</td><td><code>grant_set</code>; absent, <code>"grants": []</code></td></tr><tr><td><code>from</code></td><td>string: one of your environments</td><td>a fresh image</td><td><code>source.environment</code></td></tr><tr><td><code>vcpus</code></td><td>integer, 1 or more</td><td>your client's, or <code>from</code>'s default</td><td><code>vcpus</code> (clamped to your cap)</td></tr><tr><td><code>mem</code></td><td>string: a size</td><td>your client's, or <code>from</code>'s default</td><td><code>mem_mib</code></td></tr><tr><td><code>disk</code></td><td>string: a size</td><td>your client's, or <code>from</code>'s disk size</td><td><code>disk_mib</code></td></tr><tr><td><code>timeout</code></td><td>string: a duration</td><td>your client's, or <code>from</code>'s default</td><td><code>timeout_ms</code> (the session's)</td></tr><tr><td><code>keep_failed</code></td><td>string: a duration</td><td><code>"24h"</code></td><td><code>snapshot_expiry_ms</code>, with <code>"persistent": true</code></td></tr></tbody></table></div>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>key</th><th>type</th><th>absent</th><th>sent as</th></tr></thead><tbody><tr><td><code>setup</code></td><td>string: a path inside the directory</td><td><strong>required</strong></td><td>the command <code>/work/.recipe/&lt;setup&gt;</code>, with no arguments</td></tr><tr><td><code>profile</code></td><td>string: one of your profiles</td><td><strong>one of the two is required</strong></td><td><code>profile</code></td></tr><tr><td><code>profiles</code></td><td>array of one to eight strings: your profiles</td><td><strong>one of the two is required</strong></td><td><code>profiles</code>, in the order given</td></tr><tr><td><code>grant_set</code></td><td>string: one of your grant sets</td><td>no grants</td><td><code>grant_set</code>; absent, <code>"grants": []</code></td></tr><tr><td><code>from</code></td><td>string: one of your environments</td><td>a fresh image</td><td><code>source.environment</code></td></tr><tr><td><code>vcpus</code></td><td>integer, 1 or more</td><td>your client's, or <code>from</code>'s default</td><td><code>vcpus</code> (clamped to your cap)</td></tr><tr><td><code>mem</code></td><td>string: a size</td><td>your client's, or <code>from</code>'s default</td><td><code>mem_mib</code></td></tr><tr><td><code>disk</code></td><td>string: a size</td><td>your client's, or <code>from</code>'s disk size</td><td><code>disk_mib</code></td></tr><tr><td><code>timeout</code></td><td>string: a duration</td><td>your client's, or <code>from</code>'s default</td><td><code>timeout_ms</code> (the session's)</td></tr><tr><td><code>keep_failed</code></td><td>string: a duration</td><td><code>"24h"</code></td><td><code>snapshot_expiry_ms</code>, with <code>"persistent": true</code></td></tr></tbody></table></div>
 <ul>
 <li><strong><code>setup</code></strong> is relative, its parts joined by <code>/</code>, none of them empty, <code>.</code>
 or <code>..</code>. It names a regular-file entry of the walk (not a symlink, and not
 reached through one: <code>link/setup.sh</code> where <code>link</code> is a symlink is no
 entry) with its owner's execute bit set, run directly, so it starts with a
 <code>#!</code> line.</li>
-<li><strong><code>profile</code></strong> is always stated: a build takes no network from the
-environment beneath it (<code>R-53</code>). It may not be one of the profiles that
+<li><strong><code>profile</code></strong> or <code>profiles</code> is always stated: a build takes no network
+from the environment beneath it (<code>R-53</code>). <code>profile</code> may not be one of the profiles that
 allow every host (<code>allow_all_profiles</code> in your client's status), since an
 upload is refused under one (SPEC.md, <em>Network</em>); hostside checks it
-before a guest boots.
-<code>profiles = [...]</code> arrives with profiles that compose (<code>R-50</code>); until then
-it is refused.</li>
+before a guest boots.</li>
+<li><strong><code>profiles</code></strong> is the same key for a build on several profiles, whose
+network is the union of their allow lists (SPEC.md, <em>Profiles that
+compose</em>). Give <code>profile</code> or <code>profiles</code>, not both. A list names one to
+eight profiles, none twice, and is sent as written, in the order given,
+even a list of one. hostside checks that every name is one of yours, and
+that a list of one is not an allow-all profile, before a guest boots. The
+rest is the broker's, at the create: a profile that stands alone
+(<code>deny-all</code>, <code>allow-all</code>, or one configured with a <code>mode</code>) named with
+another, and a union of more than 100 names. That is a refusal,
+<code>hostside: broker_bad_request: ...</code>, exit 1, and nothing is made.</li>
 <li><strong><code>grant_set</code></strong> absent means the build runs with no grants, whatever your
 client's default grant set and whatever the defaults of the environment
 beneath say.</li>
@@ -233,7 +241,7 @@ one lasts before the broker deletes it. The broker clamps it to its
 is sent only when given; with none, <code>"sandbox": {}</code>. A create from the
 environment that states a field gets its own (SPEC.md, <em>A create from an
 environment</em>).</p>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th>key</th><th>type</th><th>sent as</th></tr></thead><tbody><tr><td><code>profile</code></td><td>string: one of your profiles</td><td><code>profile</code></td></tr><tr><td><code>grants</code></td><td>array of strings: your grant names, <code>[]</code> for none</td><td><code>grants</code></td></tr><tr><td><code>grant_set</code></td><td>string: one of your grant sets</td><td><code>grant_set</code></td></tr><tr><td><code>vcpus</code></td><td>integer, 1 or more</td><td><code>vcpus</code></td></tr><tr><td><code>mem</code></td><td>string: a size</td><td><code>mem_mib</code></td></tr><tr><td><code>timeout</code></td><td>string: a duration</td><td><code>timeout_ms</code></td></tr><tr><td><code>keep</code></td><td><code>false</code>, <code>true</code> or a duration</td><td><em><code>keep</code></em>, below</td></tr></tbody></table></div>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>key</th><th>type</th><th>sent as</th></tr></thead><tbody><tr><td><code>profile</code></td><td>string: one of your profiles</td><td><code>profile</code></td></tr><tr><td><code>profiles</code></td><td>array of one to eight strings: your profiles</td><td><code>profiles</code>, in the order given</td></tr><tr><td><code>grants</code></td><td>array of strings: your grant names, <code>[]</code> for none</td><td><code>grants</code></td></tr><tr><td><code>grant_set</code></td><td>string: one of your grant sets</td><td><code>grant_set</code></td></tr><tr><td><code>vcpus</code></td><td>integer, 1 or more</td><td><code>vcpus</code></td></tr><tr><td><code>mem</code></td><td>string: a size</td><td><code>mem_mib</code></td></tr><tr><td><code>timeout</code></td><td>string: a duration</td><td><code>timeout_ms</code></td></tr><tr><td><code>keep</code></td><td><code>false</code>, <code>true</code> or a duration</td><td><em><code>keep</code></em>, below</td></tr></tbody></table></div>
 <ul>
 <li><code>grants</code> and <code>grant_set</code> together are refused. With neither, the
 sandboxes made from the environment get your client's <code>default_grant_set</code>,
@@ -248,15 +256,17 @@ script (SPEC.md, <em>Making one</em>). Both are refused as unknown keys.</li>
 <li><code>mem</code> over your client's <code>mem_mib_max</code> is refused before a guest boots.
 <code>vcpus</code>, <code>timeout</code> and <code>keep</code>'s duration are clamped by the <code>PUT</code> to your
 client's caps and stored clamped, as a create's are.</li>
-<li><code>profile</code> is judged against the build's profile under your client's
-<code>widen</code> rule by the broker at the <code>PUT</code>, <strong>after the script ran</strong>, not
+<li><code>profile</code> (or <code>profiles</code>, not both) is judged against the build's profiles
+under your client's <code>widen</code> rule by the broker at the <code>PUT</code>, <strong>after the script ran</strong>, not
 before a guest boots: under <code>tighten-only</code> its hosts must be within the
 build's (compared as the config writes them, so <code>*.example.org</code> covers
 itself and not <code>api.example.org</code>), and under <code>own-profiles</code> it may not
 allow every host (SPEC.md, <em>Network</em>). A refusal there (<code>broker_widen</code>)
 keeps the build's sandbox, and the printed <code>save</code> line, with another
-<code>--profile</code>, finishes it (<a href="cli.html">cli.md</a>, <em>A refused <code>PUT</code></em>).</li>
-<li><code>profiles = [...]</code> is refused until profiles compose (<code>R-50</code>).</li>
+<code>--profile</code> (one for each name of a list), finishes it (<a href="cli.html">cli.md</a>,
+<em>A refused <code>PUT</code></em>). The environment keeps the key the recipe named:
+<code>profiles</code> stays a list, stored sorted, also when it names one profile,
+and <code>hostside environment show</code> prints either as its one <code>default profile</code> line (SPEC.md, <em>Environments</em>).</li>
 </ul>
 <h3 id="keep"><code>keep</code></h3>
 <div class="table-wrap" tabindex="0"><table><thead><tr><th><code>keep</code></th><th>sent in <code>sandbox</code></th><th>a sandbox made from the environment</th></tr></thead><tbody><tr><td>absent, or <code>false</code></td><td>nothing</td><td>not kept (a create's own default)</td></tr><tr><td><code>true</code></td><td><code>"persistent": true</code></td><td>kept, with the expiry a kept create that names none gets (SPEC.md, <em>Limits</em>)</td></tr><tr><td>a duration, <code>"7d"</code></td><td><code>"persistent": true, "snapshot_expiry_ms": 604800000</code></td><td>kept, and deleted seven days after a stop (the <code>PUT</code> clamps it to the broker's most)</td></tr></tbody></table></div>
@@ -274,17 +284,21 @@ table other than <code>[sandbox]</code>: <code>recipe.toml: sandbox.disk: not a 
 <li><code>setup</code> off its rule, not a regular-file entry of the walk, or not
 executable by its owner;</li>
 <li><code>grants</code> and <code>grant_set</code> together in <code>[sandbox]</code>;</li>
-<li><code>profiles</code>, at the top or in <code>[sandbox]</code>.</li>
+<li><code>profile</code> and <code>profiles</code> together in one table; <code>profiles</code> that is not an
+array of strings, is empty, names more than eight or names one twice, in
+the broker's words: <code>recipe.toml: profiles: names "github" twice</code>.</li>
 </ul>
 <h2 id="what-is-checked-before-a-guest-boots">What is checked before a guest boots</h2>
 <p><a href="cli.html">cli.md</a>, <em>environment build</em>, step 3, lists them with what each
-prints: the names against your client's (<code>hostside status</code>), the build's
-profile against those that allow every host, the sizes and the build's
+prints: the names against your client's (<code>hostside status</code>, each profile of a
+list too), the build's profile, or a build list of one, against those that
+allow every host, the sizes and the build's
 <code>timeout</code> against its caps, <code>from</code> and its disk, whether your client may
 keep sandboxes and the room under <code>environments_max</code>, the grants of
 <code>[sandbox]</code> against the build's under your client's <code>widen</code> rule, and the
-upload's size. <code>[sandbox]</code>'s profile is not among them: the <code>PUT</code> judges
-it, after the script (<em><code>[sandbox]</code></em>, above). A recipe that passes them can
+upload's size. <code>[sandbox]</code>'s profiles are not judged against the build's: the <code>PUT</code>
+does, after the script (<em><code>[sandbox]</code></em>, above), and a list that cannot be
+joined is the broker's at the create. A recipe that passes them can
 still fail in its script, and the broker judges the environment <code>PUT</code> again
 at the end.</p>
 <h2 id="the-setup-script">The setup script</h2>
@@ -315,7 +329,8 @@ stop it before the script exits; the sandbox's stop ends what is left.</li>
 <li><strong>The network closes at the profile's limit</strong> (<code>K-93</code>): the sweep cuts a
 sandbox to <code>deny-all</code> once it has been off it for the profile's
 <code>open_secs</code>, or <code>[sweep].network_open_secs</code> (15 minutes by default;
-SPEC.md, <em>Sweep</em>). A build that fetches for longer loses its network, and
+SPEC.md, <em>Sweep</em>). A build on several profiles is held to the smallest of
+their limits (SPEC.md, <em>Profiles that compose</em>). A build that fetches for longer loses its network, and
 under <code>tighten-only</code> its environment's sandboxes may then have no network.
 Ask your operator for a build profile whose limit covers the build.</li>
 <li><strong>A recipe can be changed by whoever can change its directory</strong> (<code>K-88</code>):

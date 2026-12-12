@@ -25,6 +25,15 @@ Drives a running hostsided + hostside-runner across seven phases (the seventh op
           --broker-log and --runner-log, the name in neither log. (Phase 4
           reads a running session's capability counts, live from the gateway,
           and the same after its end.)
+  Phase 1e (--sock, with --broker-audit; HS-87): a sandbox on two profiles with no
+          name in common (the client's `github` and `deps-rust`): its object has
+          `profiles` sorted and no `profile`; in the guest a name of neither is refused
+          by the policy (CONNECT 403, not_allowed) and a name of either is not; with
+          HOSTSIDE_PROOF_REAL_NET=1 both are reached (CONNECT 200, granted); a change to
+          `github` alone is taken by the running proxy (the other profile's names now
+          refused, `github.com` still let through), a change back to two is
+          broker_widen (tighten-only), four malformed lists are refused, and the
+          audit holds the key rule's create row, one change row and the refusals' rows.
   Phase 2 (--cap-client-sock + --control-sock, against the real hostside-gateway with
           scripts/cap_tool.py behind it):
           guest curl --unix-socket "$HOSTSIDE_CAP_SOCK" -> vsock 1081 -> hostside-gateway-front
@@ -709,6 +718,256 @@ def smoke_network_counts(sock_path, other_sock_path=None, broker_log=None, runne
     finally:
         if name:
             safe_delete(sock_path, name)
+
+
+# Names the guest asks for in Phase 1e, and the profiles of the proof's `nocap` client (scripts/kvm_proof.sh).
+COMPOSE_GITHUB = "github.com"
+COMPOSE_INDEX = "index.crates.io"
+COMPOSE_STATIC = "static.crates.io"
+COMPOSE_OTHER = "registry.npmjs.org"  # a name of neither profile
+
+
+def compose_get(sock_path, name, host, path="/"):
+    """The guest asks for https://HOST/PATH: (the CONNECT code as an int or None, the whole of what came back)."""
+    code, out, err = guest(sock_path, name, f"curl -sS -m 20 -o /dev/null -w 'connect=%{{http_connect}}\\n' https://{host}{path}; true")
+    connects = [l[len("connect="):] for l in out.splitlines() if l.startswith("connect=")]
+    got = int(connects[-1]) if len(connects) == 1 and connects[0].isdigit() else None
+    return got, f"exit={code} out={out!r} err={err[-300:]!r}"
+
+
+# The words of a refusal that comes after the proxy's policy let the name through (crates/proxy/src/proxy.rs, `handshake`: the lookup,
+# the address rule, the connect; `handshake_timeout` counted with a name is after step 2 and so after the policy; crates/proxy/src/refusal.rs).
+AFTER_POLICY = {"no_answer", "lookup_timeout", "address_rule", "refused", "unreachable", "handshake_timeout"}
+
+
+def compose_read(sock_path, name):
+    """One read of the sandbox's network counts: (live is True, {host: (granted, {word: n})}, the answer). An entry that is not a
+    granted whole number with a refused object of whole numbers is left out, so what is missing fails the check that looks for it."""
+    st, net = network_of(sock_path, name)
+    names = net.get("names") if st == 200 else None
+    got = {}
+    if isinstance(names, dict):
+        for host, e in names.items():
+            if not isinstance(e, dict) or not isinstance(e.get("refused"), dict):
+                continue
+            nums = [e.get("granted")] + list(e["refused"].values())
+            if all(isinstance(n, int) and not isinstance(n, bool) and n >= 0 for n in nums):
+                got[host] = (e["granted"], dict(e["refused"]))
+    return st == 200 and net.get("live") is True, got, (st, net)
+
+
+def compose_total(counts):
+    return None if counts is None else counts[0] + sum(counts[1].values())
+
+
+def compose_not_allowed(counts):
+    return None if counts is None else counts[1].get("not_allowed", 0)
+
+
+# The CONNECT status the guest's bridge answers for each AFTER_POLICY word: the proxy's SOCKS reply (crates/proxy/src/refusal.rs `reply`:
+# 0x04 for no_answer, lookup_timeout, unreachable and handshake_timeout; 0x05 for refused; 0x02 for address_rule) as crates/agent/src/bridge.rs
+# `http_refusal` writes it (0x04 504, 0x05 502, 0x02 403).
+AFTER_POLICY_STATUS = {"no_answer": 504, "lookup_timeout": 504, "unreachable": 504, "handshake_timeout": 504, "refused": 502, "address_rule": 403}
+
+
+def compose_let_through(counts, connect, before):
+    """For a name a profile allows, one request since `before` (the counts then, or (0, {})): the policy let it through. Either a grant
+    (CONNECT 200, granted up by one, no refusal count changed), or no grant and exactly one refusal word up by one, a word of
+    AFTER_POLICY, with the CONNECT status that word maps to. A word before the policy (not_allowed, port, ...) cannot pass."""
+    if counts is None or before is None:
+        return False
+    words = set(counts[1]) | set(before[1])
+    ups = {w: counts[1].get(w, 0) - before[1].get(w, 0) for w in words}
+    ups = {w: n for w, n in ups.items() if n != 0}
+    if counts[0] - before[0] == 1:
+        return connect == 200 and not ups
+    if counts[0] != before[0] or len(ups) != 1:
+        return False
+    (word, n), = ups.items()
+    return n == 1 and AFTER_POLICY_STATUS.get(word) == connect
+
+
+def compose_error(body):
+    return body.get("error", {}).get("code") if isinstance(body, dict) and isinstance(body.get("error"), dict) else None
+
+
+def compose_audit(broker_audit, sandbox, want_profile_rows):
+    """The sandbox's audit rows (JSON lines), read again for a moment until `want_profile_rows` rows of kind `profile` are in."""
+    rows = []
+    for _ in range(50):
+        rb = subprocess.run([broker_audit, "--sandbox", sandbox, "--json"], capture_output=True, text=True, timeout=30)
+        rows = []
+        for line in rb.stdout.splitlines():
+            try:
+                rows.append(json.loads(line))
+            except ValueError:
+                pass
+        if sum(1 for r in rows if r.get("kind") == "profile") >= want_profile_rows or rb.returncode != 0:
+            break
+        time.sleep(0.1)
+    return rows, rb.returncode, rb.stderr
+
+
+def smoke_profiles_compose(sock_path, broker_audit):
+    print(f"\n=== Phase 1e: profiles that compose (HS-87) ({sock_path}) ===", flush=True)
+    real_net = os.environ.get("HOSTSIDE_PROOF_REAL_NET") == "1"
+    name = None
+    try:
+        # a. The create: a list of two profiles, shown sorted, under the list's key alone.
+        st, sb = call(sock_path, "POST", "/v1/sandboxes", {"task": "kvm-compose", "vcpus": 1, "timeout_ms": 300000, "profiles": ["github", "deps-rust"]})
+        if isinstance(sb, dict) and isinstance(sb.get("name"), str):
+            name = sb["name"]
+        # Catches: a create that ignores the list, keeps the caller's order, or shows the one-name key beside two names.
+        if not check(
+            "a. create on profiles [github, deps-rust]: 201 with a name, profiles sorted, and no `profile` key",
+            st == 201 and isinstance(sb, dict) and isinstance(sb.get("name"), str) and sb["name"] != "" and sb.get("profiles") == ["deps-rust", "github"] and "profile" not in sb,
+            f"HTTP {st} {sb}",
+        ):
+            return
+
+        # b. The policy: a name of neither profile is refused as not_allowed; a name of one is never so.
+        gh_code, gh_detail = compose_get(sock_path, name, COMPOSE_GITHUB)
+        ix_code, ix_detail = compose_get(sock_path, name, COMPOSE_INDEX, "/config.json")
+        np_code, np_detail = compose_get(sock_path, name, COMPOSE_OTHER)
+        live_b, names_b, net_b = compose_read(sock_path, name)
+        gh, ix, npm = (names_b.get(h) for h in (COMPOSE_GITHUB, COMPOSE_INDEX, COMPOSE_OTHER))
+        print(f"     github.com got CONNECT {gh_code}, counts {gh}; index.crates.io got CONNECT {ix_code}, counts {ix}", flush=True)
+        # Catches: counts of a stopped guest (the answer is 200 with live false then), read as if they were the running one's.
+        check("b. the network answer is 200 and live", live_b, f"{net_b}")
+        # Catches: a policy that lets a third name through (or refuses it under another word): refused by the policy, never granted.
+        check(
+            f"b. {COMPOSE_OTHER} (neither profile's): CONNECT 403, counted refused not_allowed once and never granted",
+            np_code == 403 and npm == (0, {"not_allowed": 1}),
+            f"CONNECT {np_code} counts {npm} {np_detail}",
+        )
+        # Catches: a name that one profile allows refused by the policy (not_allowed, port, policy_changed, ...). Each was granted (CONNECT
+        # 200 with a grant counted) or refused after the policy by one of AFTER_POLICY's words (no route out: the lookup or the connect),
+        # with no grant; one request was made, so the entry must exist with it counted (a missing entry or an empty one cannot pass).
+        for host, code, counts, detail in ((COMPOSE_GITHUB, gh_code, gh, gh_detail), (COMPOSE_INDEX, ix_code, ix, ix_detail)):
+            check(
+                f"b. {host} (one profile's): the policy let it through (granted, or refused after the policy), counted once",
+                compose_let_through(counts, code, (0, {})),
+                f"CONNECT {code} counts {counts} {detail}",
+            )
+
+        # c. The reach, only where the container has a route out.
+        if real_net:
+            # Catches: a union that reaches nothing in fact (the list not handed to the proxy as one).
+            check("c. github.com reached: CONNECT 200 and granted >= 1", gh_code == 200 and gh is not None and gh[0] >= 1, f"CONNECT {gh_code} counts {gh} {gh_detail}")
+            check("c. index.crates.io reached: CONNECT 200 and granted >= 1", ix_code == 200 and ix is not None and ix[0] >= 1, f"CONNECT {ix_code} counts {ix} {ix_detail}")
+        else:
+            print("     c. not made: reaching github.com and index.crates.io needs a route out of this container (HOSTSIDE_PROOF_REAL_NET=1 says it has one)", flush=True)
+
+        # d. A change to one of the two.
+        # (static.crates.io was not asked for in step b: its count before is none.)
+        before_ix = compose_not_allowed(ix) or 0
+        before_st = 0
+        before_gh_total = compose_total(gh) or 0
+        before_gh_granted = gh[0] if gh else 0
+        st, sb = call(sock_path, "PUT", f"/v1/sandboxes/{name}/profile", {"profiles": ["github"]})
+        # Catches: a list of one shown without the one-name key, or the other way round (the key rule: both, agreeing).
+        check(
+            "d. PUT profile {profiles: [github]}: 200, profile == github and profiles == [github]",
+            st == 200 and isinstance(sb, dict) and sb.get("profile") == "github" and sb.get("profiles") == ["github"],
+            f"HTTP {st} {sb}",
+        )
+
+        # e. The new list is the proxy's: the dropped profile's names are refused.
+        ix2_code, ix2_detail = compose_get(sock_path, name, COMPOSE_INDEX, "/config.json")
+        st2_code, st2_detail = compose_get(sock_path, name, COMPOSE_STATIC, "/")
+        gh2_code, gh2_detail = compose_get(sock_path, name, COMPOSE_GITHUB)
+        live_e, names_e, net_e = compose_read(sock_path, name)
+        ix2, st2, gh2 = (names_e.get(h) for h in (COMPOSE_INDEX, COMPOSE_STATIC, COMPOSE_GITHUB))
+        # Catches: counts of a stopped guest. (A guest restarted with its counts begun again is caught by the check below, which wants this
+        # request counted as one more than step b's total.)
+        check("e. the network answer is 200 and live", live_e, f"{net_e}")
+        print(f"     after the change: index.crates.io CONNECT {ix2_code} counts {ix2}; static.crates.io CONNECT {st2_code} counts {st2}; github.com CONNECT {gh2_code} counts {gh2}", flush=True)
+        # Catches: a swap the proxy did not take (the old union still in force), or a swap that dropped the wrong names.
+        check(
+            "e. index.crates.io and static.crates.io are CONNECT 403 now, each counted not_allowed once more",
+            ix2_code == 403 and st2_code == 403 and compose_not_allowed(ix2) == before_ix + 1 and compose_not_allowed(st2) == before_st + 1,
+            f"index CONNECT {ix2_code} counts {ix2} (was {before_ix}) {ix2_detail}; static CONNECT {st2_code} counts {st2} (was {before_st}) {st2_detail}",
+        )
+        # Catches: the swap cutting the profile that stayed (its new request refused by the policy), or a request that never reached the
+        # proxy (the total must be one more than step b's, so step b's own count cannot pass it) or one counted as a grant that was none.
+        check(
+            "e. github.com, the profile that stayed: this request counted once more, and the policy let it through",
+            gh is not None and gh2 is not None and compose_total(gh2) == before_gh_total + 1 and compose_let_through(gh2, gh2_code, gh),
+            f"CONNECT {gh2_code} counts {gh2} (before: {gh}) {gh2_detail}",
+        )
+        if real_net:
+            # Catches: a swap that cut the profile that stayed, where it can be seen to reach.
+            check("e. github.com still reached: CONNECT 200, granted up", gh2_code == 200 and gh2 is not None and gh2[0] > before_gh_granted, f"CONNECT {gh2_code} counts {gh2} (was granted {before_gh_granted}) {gh2_detail}")
+
+        # f. Back to two: wider than the current list, so a tighten-only client may not.
+        st, err = call(sock_path, "PUT", f"/v1/sandboxes/{name}/profile", {"profiles": ["github", "deps-rust"]})
+        st_row, row = call(sock_path, "GET", f"/v1/sandboxes/{name}")
+        # Catches: a widen allowed because the names are on the client's own list, or one that changed the row before it refused.
+        check(
+            "f. PUT profiles [github, deps-rust] under tighten-only: 403 broker_widen, and the sandbox is still [github]",
+            st == 403 and compose_error(err) == "broker_widen" and st_row == 200 and isinstance(row, dict) and row.get("profiles") == ["github"] and row.get("profile") == "github",
+            f"HTTP {st} {err}; then HTTP {st_row} {row}",
+        )
+
+        # g. The refused shapes, each leaving the sandbox as it was.
+        refused = (
+            ("a name twice", {"profiles": ["github", "github"]}, "broker_bad_request"),
+            ("both keys", {"profile": "github", "profiles": ["github"]}, "broker_bad_request"),
+            ("deny-all in a list with another", {"profiles": ["deny-all", "github"]}, "broker_bad_request"),
+            ("a name that is none of the client's", {"profiles": ["github", "no-such-profile"]}, "broker_unknown_profile"),
+        )
+        for what, body, code in refused:
+            st, err = call(sock_path, "PUT", f"/v1/sandboxes/{name}/profile", body)
+            st_row, row = call(sock_path, "GET", f"/v1/sandboxes/{name}")
+            # Catches: the shape accepted (merged, or one key ignored), the refusal under another code, or a change made before it.
+            check(
+                f"g. PUT {json.dumps(body)} ({what}): 400 {code}, the sandbox unchanged",
+                st == 400 and compose_error(err) == code and st_row == 200 and isinstance(row, dict) and row.get("profiles") == ["github"] and row.get("profile") == "github",
+                f"HTTP {st} {err}; then HTTP {st_row} {row}",
+            )
+
+        # h. The audit: the key rule, and the refused calls as rows that carry their code.
+        if broker_audit:
+            rows, audit_rc, audit_err = compose_audit(broker_audit, name, 6)
+            # Catches: an audit command that failed, which would else read as no rows.
+            check("h. the audit command exits 0", audit_rc == 0, f"exit {audit_rc} stderr {audit_err[-300:]!r}")
+            creates = [r for r in rows if r.get("kind") == "create"]
+            changes = [r for r in rows if r.get("kind") == "profile"]
+            cd = creates[0].get("details") if len(creates) == 1 and isinstance(creates[0].get("details"), dict) else None
+            # Catches: a create row with the one-name key, an unsorted list, or none.
+            check(
+                "h. the audit's create row has profiles [deps-rust, github] and no `profile` key",
+                cd is not None and cd.get("profiles") == ["deps-rust", "github"] and "profile" not in cd,
+                f"create rows: {creates}",
+            )
+            # SPEC.md, *Audit*: a refused call is kept as a row of its kind with {"refused": "<code>"}, so step f's and step g's refused PUTs
+            # leave `profile` rows too. A client's change row holds the key rule's keys alone (crates/broker/src/api.rs writes
+            # profiles::change_keys and nothing else), and a refusal's row holds `refused` alone, so each is compared whole.
+            details = [r.get("details") if isinstance(r.get("details"), dict) else {} for r in changes]
+            done = [d for d in details if "refused" not in d]
+            refs = [d for d in details if "refused" in d]
+            # Catches: a change row that keeps the old one-name keys, drops the list before it, carries another key, or is missing or twice.
+            check(
+                "h. exactly one `profile` row without `refused` (step d's), equal to {from_profiles [deps-rust, github], to github, to_profiles [github]}",
+                done == [{"from_profiles": ["deps-rust", "github"], "to": "github", "to_profiles": ["github"]}],
+                f"profile rows: {changes}",
+            )
+            # Catches: a refusal not audited, audited under another code or out of order, or audited as if it had changed the list.
+            check(
+                "h. the other `profile` rows are the refusals, in order, each {refused: code}: broker_widen, broker_bad_request x3, broker_unknown_profile",
+                refs == [{"refused": c} for c in ("broker_widen", "broker_bad_request", "broker_bad_request", "broker_bad_request", "broker_unknown_profile")],
+                f"profile rows: {changes}",
+            )
+        else:
+            print("     h. not made: no --broker-audit", flush=True)
+    finally:
+        # i. A failure must not leave a sandbox under the client the other phases use.
+        if name:
+            try:
+                st, _ = call(sock_path, "DELETE", f"/v1/sandboxes/{name}")
+                check("i. delete it", st == 204, f"HTTP {st}")
+            except Exception as e:
+                check("i. delete it", False, f"{type(e).__name__}: {e}")
 
 
 def daemon_logs_of(sock_path, name, query=""):
@@ -4437,6 +4696,7 @@ def main():
     smoke_console_after_crash(args.sock, args.cap_client_sock, args.broker_log, args.runner_log)
     smoke_console_across_resume(args.sock)
     smoke_network_counts(args.sock, args.cap_client_sock, args.broker_log, args.runner_log)
+    smoke_profiles_compose(args.sock, args.broker_audit)
     if args.cap_client_sock:
         if not args.control_sock:
             print("ERROR: --control-sock is required when --cap-client-sock is set", file=sys.stderr)

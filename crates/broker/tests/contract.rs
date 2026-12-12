@@ -431,6 +431,13 @@ async fn bot_flow() {
     rec.step(me, get("/v1/sandboxes")).await;
     rec.step(me, Req::new("DELETE", &sb(&name, ""))).await;
     rec.step(me, get("/v1/status")).await;
+    // A list of two (its network is the union of the two allow lists; the answer has `profiles`,
+    // sorted, and no `profile`), narrowed to a list of one (the answer has both keys). Recorded
+    // after every older step so that none of them changes.
+    let two = json!({"task": "two-profiles", "profiles": ["github", "deps-rust"], "timeout_ms": 600_000});
+    let r = rec.step(me, post("/v1/sandboxes", two)).await;
+    let name = r.json()["name"].as_str().unwrap().to_string();
+    rec.step(me, put(&sb(&name, "/profile"), json!({"profiles": ["github"]}))).await;
     rec.finish("bot-flow");
 }
 

@@ -27,6 +27,9 @@
         "name": "sw-chatbot-a-2",
         "persistent": true,
         "profile": "github",
+        "profiles": [
+          "github"
+        ],
         "snapshot": null,
         "status": "running",
         "task": "one",
@@ -162,6 +165,9 @@
         "name": "sw-chatbot-a-4",
         "persistent": false,
         "profile": "deny-all",
+        "profiles": [
+          "deny-all"
+        ],
         "snapshot": null,
         "status": "running",
         "task": "two",
@@ -218,6 +224,9 @@
         "name": "sw-chatbot-a-2",
         "persistent": true,
         "profile": "github",
+        "profiles": [
+          "github"
+        ],
         "snapshot": {
           "expires_at": "2026-11-08T12:00:00Z",
           "size_bytes": 183500800
@@ -751,6 +760,9 @@
         "name": "sw-chatbot-a-4",
         "persistent": false,
         "profile": "deny-all",
+        "profiles": [
+          "deny-all"
+        ],
         "snapshot": null,
         "status": "stopped",
         "task": "two",
@@ -835,6 +847,9 @@
         "name": "sw-chatbot-a-2",
         "persistent": true,
         "profile": "github",
+        "profiles": [
+          "github"
+        ],
         "snapshot": null,
         "status": "running",
         "task": "one",
@@ -867,6 +882,9 @@
         "name": "sw-chatbot-a-2",
         "persistent": true,
         "profile": "github",
+        "profiles": [
+          "github"
+        ],
         "snapshot": {
           "expires_at": "2026-11-08T12:00:00Z",
           "size_bytes": 183500800
@@ -952,6 +970,9 @@
         "name": "sw-chatbot-a-5",
         "persistent": false,
         "profile": "deny-all",
+        "profiles": [
+          "deny-all"
+        ],
         "snapshot": null,
         "status": "stopped",
         "task": "short",

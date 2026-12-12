@@ -62,6 +62,10 @@
 #                      either way. HOSTSIDE_LIVE_CHECK_ARGS: more arguments for it
 #                      (--delete-branches also starts the gateway again on a menu
 #                      whose git.push allows deletes)
+#   HOSTSIDE_PROOF_REAL_NET  set to 1: Phase 1e (profiles that compose) also requires that the guest reaches github.com and
+#                      index.crates.io through its proxy (CONNECT 200, counted granted). Needs a route out of the container to the
+#                      real internet. Without it the guest still asks for the two names (and does reach them where the container has a
+#                      route); only the checks that they were reached are left out, and the phase says so.
 #   HOSTSIDE_HOLD            set to 1: the held-open mode, a local stack to develop a consumer
 #                      against (docs/cap.md, *A local stack to develop a consumer
 #                      against*). The stack is set up as usual (the same stand-in code
@@ -857,6 +861,19 @@ max_persistent = 1
 environments_max = 2
 workspaces_max = 3
 EOF
+
+    # HS-87: two profiles with no name in common on [clients.nocap], for cap_smoke.py's Phase 1e (a sandbox on both, then on one).
+    # Only without HOSTSIDE_HOLD: scripts/hold_menu_check.py refuses a client other than `dev` that has profiles, and a held stack's
+    # config must be what it always was. They are a sub-table of nocap, named, appended after the heredoc above.
+    if [ -z "${HOSTSIDE_HOLD:-}" ]; then
+        cat >> /etc/hostside/config.toml <<'EOF'
+
+# HS-87: two profiles with no name in common on [clients.nocap], for cap_smoke.py's Phase 1e (a sandbox on both, then on one).
+[clients.nocap.profiles]
+github = { allow = ["github.com"] }
+deps-rust = { allow = ["index.crates.io", "static.crates.io"] }
+EOF
+    fi
 
     # HOSTSIDE_HOLD: the client `dev` for the host's caller. Its socket is in $HOSTSIDE_HOLD_DIR (/hold
     # here); the caller is the host uid that ran the script, HOSTSIDE_HOLD_UID, admitted by SO_PEERCRED
@@ -2332,6 +2349,7 @@ exec docker run --rm \
     -e HOSTSIDE_LIVE_CHECK_ARGS \
     -e HOSTSIDE_PROOF_FILES_UNDER \
     -e HOSTSIDE_PROOF_FILES_USED \
+    -e HOSTSIDE_PROOF_REAL_NET \
     --entrypoint bash \
     "$TAG" \
     /host/scripts/kvm_proof.sh --inner

@@ -182,13 +182,15 @@ pub struct NewOpts {
     task: Option<String>,
 
     #[arg(
-        long,
+        long = "profile",
         value_name = "NAME",
-        help = "a network profile (hostside status lists yours)",
-        long_help = "The sandbox's network profile, one of your client's. Left out: your \
-                     client's default."
+        help = "a network profile (hostside status lists yours); repeat it for several",
+        long_help = "The sandbox's network profile, one of your client's. Give the flag again \
+                     for several: the sandbox's network is the union of their allow lists, \
+                     and the broker refuses a list it cannot join. Left out: your client's \
+                     default."
     )]
-    profile: Option<String>,
+    profiles: Vec<String>,
 
     #[arg(
         long,
@@ -691,20 +693,23 @@ pub enum Commands {
     },
 
     #[command(
-        about = "Move the sandbox to another network profile",
+        about = "Move the sandbox to another network profile, or a list of them",
         long_about = "Moves the sandbox to another of your network profiles (`hostside \
-                      status` lists them). Your client's rule decides which moves it allows; \
-                      one it does not is a refusal, `hostside: broker_widen: ...`, exit 1.\n\
+                      status` lists them), or to a list of them: name several and its network \
+                      is the union of their allow lists. Your client's rule decides which \
+                      moves it allows; one it does not is a refusal, `hostside: \
+                      broker_widen: ...`, exit 1.\n\
                       \n\
-                      hostside profile sw-dev-1 deny-all",
+                      hostside profile sw-dev-1 deny-all\n\
+                      hostside profile sw-dev-1 github deps-rust",
         after_long_help = "Exit status: 0; 1 the broker refused, or could not be reached; 2 a \
                           usage error."
     )]
     Profile {
         #[arg(value_name = "BOX", help = "the sandbox")]
         name: String,
-        #[arg(value_name = "PROFILE", help = "a network profile of yours")]
-        profile: String,
+        #[arg(value_name = "PROFILE", num_args = 1.., required = true, help = "a network profile of yours; name several for their union")]
+        profiles: Vec<String>,
     },
 
     #[command(
@@ -1137,13 +1142,14 @@ pub struct EnvSaveOpts {
     pub sandbox: String,
 
     #[arg(
-        long,
+        long = "profile",
         value_name = "NAME",
-        help = "the default network profile of sandboxes made from it",
+        help = "the default network profile of sandboxes made from it; repeat it for several",
         long_help = "The network profile that sandboxes made from this environment get, one \
-                     of your client's. Left out: no default, and a create's own rules."
+                     of your client's. Give the flag again for several: their union is the \
+                     default network. Left out: no default, and a create's own rules."
     )]
-    pub profile: Option<String>,
+    pub profiles: Vec<String>,
 
     #[command(flatten)]
     pub grants: GrantArgs,
@@ -1203,7 +1209,7 @@ pub struct EnvSaveOpts {
 pub struct EnvSave {
     pub name: String,
     pub sandbox: String,
-    pub profile: Option<String>,
+    pub profiles: Vec<String>,
     pub grants: Option<GrantSel>,
     pub vcpus: Option<u64>,
     pub mem_mib: Option<u64>,
@@ -1214,8 +1220,8 @@ pub struct EnvSave {
 
 impl EnvSaveOpts {
     fn into_save(self) -> EnvSave {
-        let EnvSaveOpts { name, sandbox, profile, grants, vcpus, mem_mib, timeout_ms, keep, keep_for_ms } = self;
-        EnvSave { name, sandbox, profile, grants: grants.select(), vcpus, mem_mib, timeout_ms, keep, keep_for_ms }
+        let EnvSaveOpts { name, sandbox, profiles, grants, vcpus, mem_mib, timeout_ms, keep, keep_for_ms } = self;
+        EnvSave { name, sandbox, profiles, grants: grants.select(), vcpus, mem_mib, timeout_ms, keep, keep_for_ms }
     }
 }
 
@@ -1236,7 +1242,7 @@ pub enum Source {
 #[derive(Debug, Default, PartialEq)]
 pub struct New {
     pub task: Option<String>,
-    pub profile: Option<String>,
+    pub profiles: Vec<String>,
     pub keep: bool,
     pub no_keep: bool,
     pub keep_for_ms: Option<u64>,
@@ -1294,7 +1300,7 @@ pub enum Cmd {
     Network { name: String },
     Kill { name: String, id: String, signal: Option<i64> },
     Cp { from: Loc, to: Loc },
-    Profile { name: String, profile: String },
+    Profile { name: String, profiles: Vec<String> },
     Grants { name: String, sel: GrantSel },
     Extend { name: String, ms: Option<u64> },
     Resume { name: String, disk_mib: Option<u64>, grants: Option<GrantSel> },
@@ -1524,7 +1530,7 @@ impl Commands {
                 }
                 Cmd::Cp { from, to }
             }
-            Commands::Profile { name, profile } => Cmd::Profile { name, profile },
+            Commands::Profile { name, profiles } => Cmd::Profile { name, profiles },
             Commands::Grants { name, grants } => Cmd::Grants {
                 name,
                 sel: grants.select().expect("clap required one of the three"),
@@ -1579,7 +1585,7 @@ impl NewOpts {
     /// `--environment`, the one that came last wins; and `--rev` or `--depth` goes with `--git` alone, so beside a `--from`
     /// that wins it is a usage error, as it was.
     fn into_new(self, m: &ArgMatches, root: &mut Command) -> Result<New, clap::Error> {
-        let NewOpts { task, profile, keep, no_keep, keep_for_ms, vcpus, mem_mib, disk_mib, timeout_ms, grants, env, git, rev, depth, from, environment } =
+        let NewOpts { task, profiles, keep, no_keep, keep_for_ms, vcpus, mem_mib, disk_mib, timeout_ms, grants, env, git, rev, depth, from, environment } =
             self;
         // The source that came last wins: the last place each of the three was given.
         let last = |id: &str| m.indices_of(id).and_then(|mut i| i.next_back());
@@ -1595,7 +1601,7 @@ impl NewOpts {
             Some("environment") => environment.map(Source::Environment),
             _ => None,
         };
-        Ok(New { task, profile, keep, no_keep, keep_for_ms, vcpus, mem_mib, disk_mib, timeout_ms, grants: grants.select(), env, source })
+        Ok(New { task, profiles, keep, no_keep, keep_for_ms, vcpus, mem_mib, disk_mib, timeout_ms, grants: grants.select(), env, source })
     }
 }
 
@@ -1816,7 +1822,9 @@ mod tests {
         // (A task has the broker's shape, so the hyphenated value is a lowercase one.)
         assert_eq!(n("new --task -wip").task.as_deref(), Some("-wip"));
         assert_eq!(n("new --git https://example.com/r --rev -foo").source, Some(Source::Git { url: "https://example.com/r".into(), revision: Some("-foo".into()), depth: None }));
-        assert_eq!(n("new --profile --keep").profile.as_deref(), Some("--keep"));
+        assert_eq!(n("new --profile --keep").profiles, ["--keep"]);
+        // Repeated: the list in the order given.
+        assert_eq!(n("new --profile github --profile deps-rust").profiles, ["github", "deps-rust"]);
         let (g, c) = p("--sock -x ls").unwrap();
         assert_eq!((g.sock.as_deref(), c), (Some("-x"), Some(Cmd::Ls { quiet: false })));
         let (g, c) = p("--sock -- ls").unwrap();
@@ -2073,7 +2081,7 @@ mod tests {
             c,
             Cmd::New(New {
                 task: Some("t".into()),
-                profile: Some("deps-npm".into()),
+                profiles: vec!["deps-npm".into()],
                 keep: true,
                 no_keep: false,
                 keep_for_ms: Some(172_800_000),
@@ -2224,7 +2232,7 @@ mod tests {
             Cmd::EnvironmentSave(EnvSave {
                 name: "rust-base".into(),
                 sandbox: "sw-dev-1".into(),
-                profile: Some("deps-rust".into()),
+                profiles: vec!["deps-rust".into()],
                 grants: Some(GrantSel::None),
                 vcpus: Some(2),
                 mem_mib: Some(1536),
@@ -2277,7 +2285,15 @@ mod tests {
         assert_eq!(cmd("kill sw-a-1 c-2"), Cmd::Kill { name: "sw-a-1".into(), id: "c-2".into(), signal: None });
         assert!(err("kill sw-a-1 c-2 --signal FOO").contains("--signal"), "{}", err("kill sw-a-1 c-2 --signal FOO"));
         assert!(err("kill sw-a-1 c-2 --signal FOO").contains("a number 1-64"));
-        assert_eq!(cmd("profile sw-a-1 deny-all"), Cmd::Profile { name: "sw-a-1".into(), profile: "deny-all".into() });
+        assert_eq!(cmd("profile sw-a-1 deny-all"), Cmd::Profile { name: "sw-a-1".into(), profiles: vec!["deny-all".into()] });
+        match cmd("environment save e b --profile a --profile b") {
+            Cmd::EnvironmentSave(e) => assert_eq!(e.profiles, ["a", "b"]),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(cmd("profile sw-a-1 github deps-rust"), Cmd::Profile { name: "sw-a-1".into(), profiles: vec!["github".into(), "deps-rust".into()] });
+        // None is a usage error.
+        assert!(err("profile sw-a-1").contains("PROFILE"));
+        assert_eq!(p("profile sw-a-1").unwrap_err().exit_code(), 2);
         assert_eq!(cmd("extend sw-a-1"), Cmd::Extend { name: "sw-a-1".into(), ms: None });
         assert_eq!(cmd("extend sw-a-1 10m"), Cmd::Extend { name: "sw-a-1".into(), ms: Some(600_000) });
         assert!(err("extend sw-a-1 soon").contains("is not a duration"), "{}", err("extend sw-a-1 soon"));

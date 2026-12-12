@@ -138,6 +138,9 @@
         "name": "sw-chatbot-a-5",
         "persistent": true,
         "profile": "deny-all",
+        "profiles": [
+          "deny-all"
+        ],
         "snapshot": null,
         "status": "running",
         "task": "push",
@@ -174,6 +177,9 @@
         "name": "sw-chatbot-a-5",
         "persistent": true,
         "profile": "deny-all",
+        "profiles": [
+          "deny-all"
+        ],
         "snapshot": {
           "expires_at": "2026-11-08T12:00:00Z",
           "size_bytes": 183500800

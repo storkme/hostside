@@ -175,6 +175,7 @@ async fn a_revoke_the_runner_refuses_stops_the_guest() {
     let v = r.json();
     assert_eq!(v["status"], "stopped");
     assert_eq!(v["profile"], "deny-all");
+    assert_eq!(v["profiles"], json!(["deny-all"]), "the key rule (HS-87)");
     assert_eq!(v["changed"], true);
     assert_eq!(v["stopped"], true);
     // The swap went out and was refused; the guest is down all the same.

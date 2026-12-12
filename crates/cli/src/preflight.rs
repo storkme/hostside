@@ -4,7 +4,7 @@
 //! Lines are without their `hostside: `.
 
 use crate::api::fields;
-use crate::recipe::{Defaults, Recipe};
+use crate::recipe::{Defaults, Profiles, Recipe};
 use crate::units::{fmt_bytes, fmt_ms, MIB};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -63,12 +63,16 @@ pub fn check(r: &Recipe, name: &str, f: &Facts) -> Verdict {
 
     // 1. The profiles the recipe names are yours. (`[sandbox]`'s against the build's, under the
     // widen rule, is the PUT's to judge after the script.)
-    let profile_known = profiles.contains(&r.profile);
-    if !profile_known {
-        bad(&mut v, "profile", format!("{} is not one of your profiles ({})", r.profile, list(&profiles)));
-    }
-    if let Some(p) = r.sandbox.profile.as_ref().filter(|p| !profiles.contains(*p)) {
-        bad(&mut v, "sandbox.profile", format!("{p} is not one of your profiles ({})", list(&profiles)));
+    let unknown = |v: &mut Verdict, key: &str, named: &Profiles| -> bool {
+        let first = named.names().iter().find(|n| !profiles.contains(*n));
+        if let Some(n) = first {
+            bad(v, key, format!("{n} is not one of your profiles ({})", list(&profiles)));
+        }
+        first.is_none()
+    };
+    let profile_known = unknown(&mut v, r.profile.key(), &r.profile);
+    if let Some(p) = &r.sandbox.profile {
+        unknown(&mut v, &format!("sandbox.{}", p.key()), p);
     }
     // 2. Grant sets, and the grants of [sandbox].
     let build_set_known = r.grant_set.as_ref().is_none_or(|s| set_names.contains(s));
@@ -84,8 +88,11 @@ pub fn check(r: &Recipe, name: &str, f: &Facts) -> Verdict {
         bad(&mut v, "sandbox.grants", format!("{g} is not one of your grants ({})", list(&grants)));
     }
     // 3. An upload is refused under a profile that allows every host.
-    if profile_known && names(st, "allow_all_profiles").contains(&r.profile) {
-        bad(&mut v, "profile", format!("{} allows every host, and the recipe's upload is refused under it", r.profile));
+    // Only a build list of one: the union of two or more is the broker's to judge at the create.
+    if let [only] = r.profile.names() {
+        if profile_known && names(st, "allow_all_profiles").contains(only) {
+            bad(&mut v, r.profile.key(), format!("{only} allows every host, and the recipe's upload is refused under it"));
+        }
     }
     // 4. The sizes, and the timeout, within the caps.
     let caps = st.get("caps").cloned().unwrap_or(Value::Null);
@@ -499,5 +506,40 @@ mod tests {
         r.disk = Some(("1G".into(), 1024));
         let base = json!({"name": "rust-base", "disk_mb": 4096, "stale": false});
         assert_eq!(run(&r, &st, None, Some(&base), 0).problems, ["recipe.toml: disk: 1 GiB is below rust-base's disk (4 GiB)"]);
+    }
+
+    /// HS-87: a list of profiles, in the preflight.
+    #[test]
+    fn profile_lists() {
+        let st = status();
+        let list = |v: &[&str]| Profiles::list(v.iter().map(|s| s.to_string()).collect());
+        let all = list(&["deny-all", "deps-rust", "github", "open"]).names().join(", ");
+        // The first name that is not one of the client's, in the order given, one line a key.
+        let mut r = recipe();
+        r.profile = list(&["deps-rust", "nope", "also-nope"]);
+        r.sandbox.profile = Some(list(&["zzz", "github", "yyy"]));
+        assert_eq!(
+            lines(&r, &st),
+            [
+                format!("recipe.toml: profiles: nope is not one of your profiles ({all})"),
+                format!("recipe.toml: sandbox.profiles: zzz is not one of your profiles ({all})"),
+            ]
+        );
+        // A list of names that are all the client's passes, [sandbox]'s too.
+        r.profile = list(&["github", "deps-rust"]);
+        r.sandbox.profile = Some(list(&["deps-rust"]));
+        assert_eq!(lines(&r, &st), Vec::<String>::new());
+        // An allow-all profile alone in a list is refused as `profile` is, under `profiles`.
+        r.profile = list(&["open"]);
+        assert_eq!(lines(&r, &st), ["recipe.toml: profiles: open allows every host, and the recipe's upload is refused under it"]);
+        // With another name it is the broker's to judge at the create: not refused here. (Nor `deny-all`.)
+        r.profile = list(&["open", "github"]);
+        assert_eq!(lines(&r, &st), Vec::<String>::new());
+        r.profile = list(&["deny-all", "github"]);
+        assert_eq!(lines(&r, &st), Vec::<String>::new());
+        // An allow-all `[sandbox]` list is the PUT's, as `sandbox.profile` is.
+        r.profile = list(&["github"]);
+        r.sandbox.profile = Some(list(&["open"]));
+        assert_eq!(lines(&r, &st), Vec::<String>::new());
     }
 }

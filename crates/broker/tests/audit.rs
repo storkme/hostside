@@ -123,7 +123,7 @@ async fn every_kind_has_its_row_and_none_holds_output_contents_or_env_values() {
     let create = &of_kind(&h, "create")[0];
     assert_eq!(
         create.details,
-        json!({"profile": "github", "persistent": true, "vcpus": 1, "mem_mb": 1024, "disk_mb": 2048, "timeout_ms": 300000, "task": "t1",
+        json!({"profile": "github", "profiles": ["github"], "persistent": true, "vcpus": 1, "mem_mb": 1024, "disk_mb": 2048, "timeout_ms": 300000, "task": "t1",
                "env_names": [], "git": {"url": "https://github.com/o/r", "revision": "main", "depth": 1}, "from": null})
     );
     let assistant = &of_kind(&h, "create")[1];
@@ -144,12 +144,15 @@ async fn every_kind_has_its_row_and_none_holds_output_contents_or_env_values() {
 
     assert_eq!(of_kind(&h, "files_put")[0].details, json!({"path": "/work/sandbox/sub", "size": tree.len()}));
     assert_eq!(of_kind(&h, "files_get")[0].details, json!({"path": "/work/sandbox/sub/notes.txt", "size": 17}));
-    assert_eq!(of_kind(&h, "profile")[0].details, json!({"from": "github", "to": "deny-all"}));
+    assert_eq!(
+        of_kind(&h, "profile")[0].details,
+        json!({"from": "github", "from_profiles": ["github"], "to": "deny-all", "to_profiles": ["deny-all"]})
+    );
     let extend = &of_kind(&h, "extend")[0].details;
     assert_eq!((extend["asked_ms"].as_i64(), extend["ms"].as_i64()), (Some(90_000), Some(60_000)), "clamped to extend_max_ms");
     assert!(extend["expires_ms"].as_i64().is_some());
     assert_eq!(of_kind(&h, "stop")[0].details["was"], "running");
-    assert_eq!(of_kind(&h, "resume")[0].details, json!({"was": "stopped", "profile": "deny-all", "disk_mb": 4096}));
+    assert_eq!(of_kind(&h, "resume")[0].details, json!({"was": "stopped", "profile": "deny-all", "profiles": ["deny-all"], "disk_mb": 4096}));
     assert_eq!(of_kind(&h, "delete")[0].details, json!({"was": "running"}));
 
     // Nothing of the content: not in the audit, and (output, file contents, a

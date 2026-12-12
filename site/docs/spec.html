@@ -1316,6 +1316,10 @@ are separate clients, so
 each has its own listener, notices and attribution, and <code>chatbot-b</code>'s sandboxes
 stay separately sweepable. They share the <code>bot</code> budget.</p>
 <div class="table-wrap" tabindex="0"><table><thead><tr><th>budget</th><th>running</th><th>vCPUs per sandbox</th><th>active CPU per month</th><th>per day</th></tr></thead><tbody><tr><td><code>assistant</code></td><td>config (not capped by default)</td><td>≤ 2</td><td>not capped</td><td>not capped</td></tr><tr><td><code>bot</code></td><td>2</td><td>≤ 2</td><td><strong>150 min</strong></td><td><strong>30 min</strong></td></tr></tbody></table></div>
+<p>A budget's <code>max_vcpus</code> is 1 to 16, and 2 when absent. What a host allows is
+the runner's <code>limits.vcpus_max</code> (2 as installed, 16 at most): a create above
+it is the runner's refusal (below), and <code>hostside-check</code> reports a budget
+set above it.</p>
 <p>Per client: <code>mem_mib_max</code> and <code>mem_mib_default</code> (1024, 512; <code>mem_mb_*</code> before
 2026-12-06), <code>disk_mib_max</code>
 and <code>disk_mib_default</code> (4096, 2048; <code>disk_mb_*</code> before), <code>timeout_max_ms</code>

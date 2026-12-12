@@ -1506,7 +1506,7 @@ mod tests {
             CFG.replace("kind = \"unix\", path = \"/tmp/x/bot.sock\"", "kind = \"vsock\", path = \"/tmp/x/bot.sock\""),
             CFG.replace("uid = \"chatbot\"", "uid = \"chatbot\", allow_from = [\"127.0.0.1\"]"),
             CFG.replace("budget = \"bot\"", "budget = \"nobody\""),
-            CFG.replace("max_vcpus = 1", "max_vcpus = 4"),
+            CFG.replace("max_vcpus = 1", "max_vcpus = 17"),
             CFG.replace("kind = \"unix\", path", "kind = \"unix\", port = 1, path"),
             CFG.replace("widen = \"own-profiles\"", "widen = \"anything\""),
             // The Vercel days' keys, refused loudly.

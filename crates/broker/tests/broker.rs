@@ -1744,6 +1744,14 @@ async fn caps_are_checked_at_create_resume_and_cmd() {
         .await;
     assert_eq!((r.status, r.code().as_str(), r.json()["error"]["cap"].as_str()), (403, "broker_quota", Some("capacity")));
 
+    // A create asking for more vCPUs than the runner's limits.vcpus_max is the runner's `limit`: capacity (HS-93).
+    let h = start().await;
+    h.fake.lock().unwrap().limits.vcpus_max = 1;
+    let r = h
+        .call("assistant", "POST", "/v1/sandboxes", Some(json!({"vcpus": 2})))
+        .await;
+    assert_eq!((r.status, r.code().as_str(), r.json()["error"]["cap"].as_str()), (403, "broker_quota", Some("capacity")));
+
     // The client's workspaces: running or kept, `workspaces_max` (2 here,
     // under the assistant's running cap of 3): a kept one counts as a running one does.
     let h = start_with(|s| s.replace("max_persistent = 2\n", "max_persistent = 2\nworkspaces_max = 2\n")).await;

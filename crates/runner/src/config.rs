@@ -12,6 +12,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::linux;
 
+/// The most vCPUs `limits.vcpus_max` may be. hostsided's budgets may ask for
+/// as many (`hostsided::config::MAX_VCPUS`); hostside-check's test holds the
+/// two equal.
+pub const VCPUS_MAX_CEILING: u32 = 16;
+
 /// The defaults of `[limits]`, as docs/runner.md lists them.
 pub const DEFAULT_LIMITS: Limits = Limits {
     vcpus_max: 2,
@@ -501,8 +506,8 @@ impl Config {
                 }
             }
         }
-        if lim.vcpus_max == 0 || lim.vcpus_max > 16 {
-            problems.push(format!("limits.vcpus_max: {} (1 to 16)", lim.vcpus_max));
+        if lim.vcpus_max == 0 || lim.vcpus_max > VCPUS_MAX_CEILING {
+            problems.push(format!("limits.vcpus_max: {} (1 to {VCPUS_MAX_CEILING})", lim.vcpus_max));
         }
         if lim.mem_mib_max == 0 || lim.mem_mib_max > 1_048_576 {
             problems.push("limits.mem_mib_max: 1 to 1048576".into());

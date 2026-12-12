@@ -151,8 +151,15 @@ impl Default for Limits {
     }
 }
 
-/// The spec's hard ceiling on vCPUs per sandbox; a budget may set less.
-pub const MAX_VCPUS: i64 = 2;
+/// The most vCPUs a budget may allow a sandbox. Equal to the runner's
+/// `limits.vcpus_max` bound (`hostside_runner::config::VCPUS_MAX_CEILING`);
+/// hostside-check's test holds the two together. The runner's own setting
+/// decides what a host allows, and a budget above it is a finding.
+pub const MAX_VCPUS: i64 = 16;
+
+/// The vCPUs a budget allows when it sets none. The runner's `vcpus_max`
+/// defaults to the same number.
+pub const DEFAULT_MAX_VCPUS: i64 = 2;
 
 /// A budget: caps shared by every client whose `budget` names it. `None`
 /// means not capped.
@@ -173,14 +180,14 @@ impl Budget {
     /// a `[budgets.<name>]` with nothing in it.
     pub const NONE: Budget = Budget {
         max_running: None,
-        max_vcpus: MAX_VCPUS,
+        max_vcpus: DEFAULT_MAX_VCPUS,
         cpu_ms_month: None,
         cpu_ms_day: None,
     };
 }
 
 fn max_vcpus() -> i64 {
-    MAX_VCPUS
+    DEFAULT_MAX_VCPUS
 }
 
 /// Sweep thresholds, in seconds unless named otherwise. `interval_secs = 0`
@@ -1644,6 +1651,22 @@ mod tests {
     }
 
     #[test]
+    fn a_budgets_max_vcpus_is_one_to_the_ceiling_and_two_when_unset() {
+        let with = |line: &str| BASE.replacen("[runners.host1]", &format!("[budgets.assistant]\n{line}\n[runners.host1]"), 1);
+        assert_eq!(MAX_VCPUS, 16);
+        assert_eq!(DEFAULT_MAX_VCPUS, 2);
+        assert_eq!(Config::parse(&with("")).unwrap().budgets["assistant"].max_vcpus, 2);
+        for ok in ["max_vcpus = 1", "max_vcpus = 2", "max_vcpus = 16"] {
+            assert!(Config::parse(&with(ok)).is_ok(), "{ok}");
+        }
+        assert_eq!(Config::parse(&with("max_vcpus = 16")).unwrap().budgets["assistant"].max_vcpus, 16);
+        for bad in ["max_vcpus = 17", "max_vcpus = 0"] {
+            let e = Config::parse(&with(bad)).unwrap_err().to_string();
+            assert!(e.contains("max_vcpus must be 1..=16"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
     fn protected_max_defaults_to_four_and_adds_to_the_derived_workspaces_max() {
         let with = |extra: &str| BASE.replacen("[clients.assistant]\n", &format!("[clients.assistant]\n{extra}\n"), 1);
         let base = Config::parse(&with("")).unwrap();
@@ -1692,7 +1715,7 @@ mod tests {
             assert_eq!(alone.workspaces_max(a), 8);
         }
         assert_eq!(alone.budget("a").max_running, None);
-        assert_eq!(alone.budget("a").max_vcpus, MAX_VCPUS);
+        assert_eq!(alone.budget("a").max_vcpus, DEFAULT_MAX_VCPUS);
         // One of the two left on the budget: the other is not in it any more.
         let one = two_clients("").replacen("budget = \"g\"\n", "", 1);
         let one = Config::parse(&one).unwrap();

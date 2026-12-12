@@ -585,6 +585,16 @@ fn a_clients_sizes_fit_the_runner() {
 }
 
 #[test]
+fn the_broker_and_the_runner_agree_on_the_vcpus_ceiling() {
+    // A budget may ask for as many vCPUs as the runner's limits.vcpus_max may be (HS-93).
+    assert_eq!(
+        hostsided::config::MAX_VCPUS,
+        hostside_runner::config::VCPUS_MAX_CEILING as i64,
+        "hostsided::config::MAX_VCPUS and hostside_runner::config::VCPUS_MAX_CEILING must be the same number"
+    );
+}
+
+#[test]
 fn the_runners_lifetime_covers_the_longest_timeout() {
     // 8. One session, extends included: the client's timeout_max_ms against the runner's max_lifetime_secs.
     let hour = changed(

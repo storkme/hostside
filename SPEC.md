@@ -1449,6 +1449,11 @@ stay separately sweepable. They share the `bot` budget.
 | `assistant` | config (not capped by default) | ≤ 2 | not capped | not capped |
 | `bot` | 2 | ≤ 2 | **150 min** | **30 min** |
 
+A budget's `max_vcpus` is 1 to 16, and 2 when absent. What a host allows is
+the runner's `limits.vcpus_max` (2 as installed, 16 at most): a create above
+it is the runner's refusal (below), and `hostside-check` reports a budget
+set above it.
+
 Per client: `mem_mib_max` and `mem_mib_default` (1024, 512; `mem_mb_*` before
 2026-12-06), `disk_mib_max`
 and `disk_mib_default` (4096, 2048; `disk_mb_*` before), `timeout_max_ms`

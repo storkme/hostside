@@ -121,6 +121,14 @@ pub struct Meta {
     /// never in the API's guest object.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<u64>,
+    /// The hash of the image file the last boot's jail linked (docs/runner.md, *The image*);
+    /// null before HS-88, and for a boot whose image could not be hashed.
+    #[serde(default)]
+    pub image: Option<String>,
+    /// The guest's disk is an environment's starting point: it never boots again (docs/runner.md,
+    /// *Sealed guests*). Left out when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sealed: bool,
 }
 
 /// The API's guest object: the record and what the disk holds.
@@ -153,6 +161,8 @@ impl Meta {
             last_cpu_usec: None,
             slot: None,
             session: None,
+            image: None,
+            sealed: false,
         }
     }
 }

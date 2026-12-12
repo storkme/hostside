@@ -5,7 +5,7 @@
 //! list is `GET /v1/vms` on each runner. Safety actions never wait for an
 //! ack. There are no quota stops: caps refuse new work only.
 
-use crate::db::{Row, LIVE};
+use crate::db::{Env, Row, LIVE};
 use crate::{end, month, runner, App};
 
 use rusqlite::params;
@@ -71,6 +71,9 @@ async fn list(
         let health = health.and_then(Result::ok);
         if let Some(h) = &health {
             healths.insert(name.clone(), h.clone());
+            // The broker's reading of the runner's image (SPEC.md, *Stale*): a health that
+            // answers replaces it, with none when it names none; one that does not leaves it.
+            app.set_runner_image(name, h.image.clone());
         }
         runner_health(app, name, health.as_ref(), listed.as_ref().ok().map(Vec::as_slice));
         match listed {
@@ -231,6 +234,10 @@ async fn pass(app: &Arc<App>, now: i64) {
     );
     let (listed, answered, healths) = list(app).await;
     reconcile(app, &listed, &answered).await;
+    // The disks awaiting deletion: a replaced environment's old disk, a deleted one's, whose
+    // runner's delete has not yet answered 204 or not_found. The runners where one went have
+    // their health read again before the disk pressure is judged there.
+    let freed = owed_disks(app).await;
     // Stopped by any path and not persistent: nothing to resume, so delete.
     let leftovers = rows(app, "status = 'stopped' AND persistent = 0", []);
     for row in leftovers {
@@ -238,16 +245,44 @@ async fn pass(app: &Arc<App>, now: i64) {
     }
     running(app, now).await;
     persistent(app, now).await;
-    reclaim_disk(app, now, &healths).await;
+    reclaim_disk(app, now, &healths, &freed).await;
     notices(app, now);
 }
 
 async fn reconcile(app: &Arc<App>, listed: &HashMap<String, Seen>, answered: &HashSet<String>) {
-    let live = rows(app, LIVE, []);
-    // A held row whose guest the runner no longer had (`gone`) and now lists
-    // again is the operator's: not an orphan to delete.
-    let held_gone = rows(app, "held = 1 AND status = 'gone'", []);
-    let known: HashSet<String> = live.iter().chain(held_gone.iter()).filter_map(|r| r.vm_id.clone()).collect();
+    // Read under one hold of the table, so no environment's `PUT` commits between them: its
+    // one transaction moves a guest from a live row to an environment (and a replaced one's
+    // disk to `disks_to_delete`), and a guest read in neither would be taken for an orphan.
+    let (live, held_gone, envs, owed) = {
+        let db = app.db();
+        let read = (|| {
+            Ok::<_, rusqlite::Error>((
+                db.rows(LIVE, [])?,
+                // A held row whose guest the runner no longer had (`gone`) and now lists
+                // again is the operator's: not an orphan to delete.
+                db.rows("held = 1 AND status = 'gone'", [])?,
+                db.envs_all()?,
+                db.owed(None, None)?,
+            ))
+        })();
+        match read {
+            Ok(r) => r,
+            Err(e) => {
+                // Nothing is known, so nothing may be judged an orphan this pass.
+                error!(error = %e, "sweep: reading the table; reconcile left to the next pass");
+                return;
+            }
+        }
+    };
+    // An environment's disk, and a disk awaiting deletion, are known too (SPEC.md, *The sweep
+    // and the operator*): the orphan rule takes neither.
+    let known: HashSet<String> = live
+        .iter()
+        .chain(held_gone.iter())
+        .filter_map(|r| r.vm_id.clone())
+        .chain(envs.iter().map(|e| e.vm_id.clone()))
+        .chain(owed.iter().map(|o| o.vm_id.clone()))
+        .collect();
     let mut foreign = 0;
     let mut orphans = vec![];
     for (id, seen) in listed.iter().filter(|(id, _)| !known.contains(*id)) {
@@ -359,6 +394,100 @@ async fn reconcile(app: &Arc<App>, listed: &HashMap<String, Seen>, answered: &Ha
             app.after_stop(row).await;
         }
     }
+    for env in &envs {
+        if !app.runners_map().contains_key(&env.runner) {
+            error!(client = %env.client, environment = %env.name, runner = %env.runner,
+                   "an environment's runner is not in the config; its disk cannot be reached from here");
+            continue;
+        }
+        // Only a runner that answered says anything about its guests, and its list only
+        // nominates: absence is decided under the lock, by the runner's answer for that disk.
+        if answered.contains(&env.runner) && !listed.contains_key(&env.vm_id) {
+            env_gone(app, env).await;
+        }
+    }
+}
+
+/// An environment whose disk a runner that answered did not list (SPEC.md, *A disk gone*): a
+/// candidate only, since the list was read before the rows and a `PUT` that committed since
+/// makes an environment of a guest the list may not hold. Under the client's environments
+/// lock (30 s at most), read again (nothing unless its build is the one chosen), its runner is
+/// asked for that guest: only a `not_found` removes it, by its build; any other answer, or
+/// none, leaves it.
+async fn env_gone(app: &Arc<App>, env: &Env) {
+    let lock = app.env_lock(&env.client);
+    let Ok(_held) = tokio::time::timeout(LOCK_WAIT, lock.write_owned()).await else {
+        warn!(client = %env.client, environment = %env.name, "sweep: the client's environments are busy; a disk not listed is left to the next pass");
+        return;
+    };
+    let now = match app.db().env(&env.client, &env.name) {
+        Ok(Some(e)) if e.build == env.build => e,
+        Ok(_) => return,
+        Err(e) => {
+            error!(error = %e, "sweep: reading an environment");
+            return;
+        }
+    };
+    let Some(r) = app.runners_map().get(&now.runner) else { return };
+    match r.get(&now.vm_id).await {
+        Err(runner::RunnerError::Refused { status: 404, code, .. }) if code == "not_found" => {}
+        Ok(_) => return,
+        Err(e) => {
+            warn!(client = %env.client, environment = %env.name, error = ?e,
+                  "sweep: an environment's disk was not listed and its runner did not say it is gone; left");
+            return;
+        }
+    }
+    if matches!(app.db().remove_env_build(&now.client, &now.name, now.build), Ok(true)) {
+        warn!(client = %now.client, environment = %now.name, build = now.build,
+              "the runner no longer has this environment's disk; the environment is removed");
+        act(app, "environment_gone");
+        let body = json!({"type": "environment_deleted", "environment": now.name, "build": now.build, "reason": "sweep"});
+        app.notice(&now.client, body);
+    }
+}
+
+/// The disks awaiting deletion (`disks_to_delete`), deleted on their runners, each client's
+/// under its environments lock whole (30 s at most, else the next pass), so a `PUT`'s own
+/// step 2 and this pass never delete the same disk at once. A disk whose runner the config no
+/// longer has is left, with an error at each pass.
+async fn owed_disks(app: &Arc<App>) -> HashSet<String> {
+    let mut freed = HashSet::new();
+    let owed = match app.db().owed(None, None) {
+        Ok(o) => o,
+        Err(e) => {
+            error!(error = %e, "sweep: reading the disks awaiting deletion");
+            return freed;
+        }
+    };
+    let mut clients: Vec<String> = vec![];
+    for o in &owed {
+        if !app.runners_map().contains_key(&o.runner) {
+            error!(client = %o.client, disk = %o.vm_id, runner = %o.runner,
+                   "a disk awaiting deletion is on a runner the config no longer has; it cannot be deleted from here");
+            continue;
+        }
+        if !clients.contains(&o.client) {
+            clients.push(o.client.clone());
+        }
+    }
+    for client in clients {
+        let lock = app.env_lock(&client);
+        let Ok(_held) = tokio::time::timeout(LOCK_WAIT, lock.write_owned()).await else {
+            warn!(client = %client, "sweep: the client's environments are busy; its disks awaiting deletion are left to the next pass");
+            continue;
+        };
+        // Read again under the lock: a `PUT` before it may have deleted them.
+        let still = app.db().owed(Some(&client), None).unwrap_or_default();
+        for o in still.iter().filter(|o| app.runners_map().contains_key(&o.runner)) {
+            if app.settle_owed(&o.runner, &o.vm_id, o.logs_until).await {
+                act(app, "owed_disk_delete");
+                info!(client = %client, disk = %o.vm_id, "sweep: a disk awaiting deletion was deleted");
+                freed.insert(o.runner.clone());
+            }
+        }
+    }
+    freed
 }
 
 /// A guest on a runner with this database's tag and no live row: deleted, its session
@@ -602,13 +731,19 @@ async fn persistent(app: &Arc<App>, now: i64) {
     }
 }
 
-/// Disk pressure on a runner: its stopped, evictable persistent sandboxes,
-/// the protected ones last, least-recently-used first within each, are deleted until the pressure is relieved
-/// (or the pass's cap is hit). The thresholds are the runner's config, 0
-/// (the default) disabling the pass. The health figures are the sweep's
-/// own reads, re-read after every delete: a workspace's disk is a sparse
+/// A candidate of the disk-pressure pass: a kept sandbox, or an environment.
+enum Candidate {
+    Sandbox(Row),
+    Env(Env),
+}
+
+/// Disk pressure on a runner: its stopped, evictable persistent sandboxes, least recently
+/// used first, then its environments, least recently used first, then its protected
+/// sandboxes, are deleted until the pressure is relieved (or the pass's cap is hit). The
+/// thresholds are the runner's config, 0 (the default) disabling the pass. The health figures
+/// are the sweep's own reads, re-read after every delete: a workspace's disk is a sparse
 /// file, so a freed `disk_mb` is not freed bytes.
-async fn reclaim_disk(app: &Arc<App>, now: i64, healths: &HashMap<String, runner::Health>) {
+async fn reclaim_disk(app: &Arc<App>, now: i64, healths: &HashMap<String, runner::Health>, freed: &HashSet<String>) {
     let bytes = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
     for (name, rc) in &app.cfg.runners {
         let Some(h) = healths.get(name) else {
@@ -634,21 +769,60 @@ async fn reclaim_disk(app: &Arc<App>, now: i64, healths: &HashMap<String, runner
         if !need_free(free) && !need_disks(disks) {
             continue;
         }
-        let mut candidates = rows(
+        if freed.contains(name) {
+            // This pass's owed deletes freed space here since the health above: judged on a
+            // reading after them, or, with none, not at all this pass.
+            match app.runners_map()[name].health().await {
+                Ok(h) => {
+                    app.set_runner_image(name, h.image.clone());
+                    free = bytes(h.state_free_bytes);
+                    disks = bytes(h.disks_bytes);
+                }
+                Err(e) => {
+                    warn!(runner = %name, error = ?e,
+                          "sweep: the runner did not answer its health after its owed deletes; reclaim left to the next pass");
+                    continue;
+                }
+            }
+            if !need_free(free) && !need_disks(disks) {
+                continue;
+            }
+        }
+        let sandboxes = rows(
             app,
             "persistent = 1 AND status = 'stopped' AND runner = ?1",
             params![name],
         );
-        // Unprotected first, least recently used first among each: a protected sandbox (a
-        // template) goes only once every other candidate has.
-        candidates.sort_by_key(|row| (row.protected, row.last_used, row.id));
+        let envs: Vec<Env> = app
+            .db()
+            .envs_all()
+            .unwrap_or_else(|e| {
+                error!(error = %e, "sweep: reading the environments");
+                vec![]
+            })
+            .into_iter()
+            .filter(|e| &e.runner == name)
+            .collect();
+        // Unprotected sandboxes first, least recently used first; then the environments,
+        // least recently used first (`Env::last_use_ms`); a protected sandbox (a template) goes only once
+        // every other candidate has (SPEC.md, *Sweep*).
+        let mut candidates: Vec<((u8, i64, i64), Candidate)> = sandboxes
+            .into_iter()
+            .map(|r| ((if r.protected { 2 } else { 0 }, r.last_used, r.id), Candidate::Sandbox(r)))
+            .chain(envs.into_iter().map(|e| ((1, e.last_use_ms(), e.id), Candidate::Env(e))))
+            .collect();
+        candidates.sort_by_key(|(k, _)| *k);
         let mut deleted = 0;
-        for row in candidates {
+        for (_, candidate) in candidates {
             if deleted >= rc.disk_reclaim_max_per_sweep {
                 break;
             }
-            let fresh_enough = now - row.last_used >= rc.disk_reclaim_min_age_secs;
-            if !evictable(app, &row.client) || !fresh_enough {
+            let (client, fresh_enough) = match &candidate {
+                Candidate::Sandbox(row) => (&row.client, now - row.last_used >= rc.disk_reclaim_min_age_secs),
+                // From the later of its build and its last create, in whole seconds as `now`.
+                Candidate::Env(env) => (&env.client, now - env.last_use_secs() >= rc.disk_reclaim_min_age_secs),
+            };
+            if !evictable(app, client) || !fresh_enough {
                 continue;
             }
             // Relieved: stop reclaiming this runner. The triggers and the
@@ -662,55 +836,109 @@ async fn reclaim_disk(app: &Arc<App>, now: i64, healths: &HashMap<String, runner
             if !needed {
                 break;
             }
-            if row.held {
-                info!(sandbox = %row.name, runner = %name,
-                      "sweep: held by an operator, so disk pressure passes it over");
-                continue;
-            }
-            // Its place in the order was judged on this read: a protect since is not
-            // one the order allowed for, so the candidate is left for the next pass.
-            let was_protected = row.protected;
-            let Some((_held, row)) = hold(app, &row).await else {
-                continue;
+            let done = match candidate {
+                Candidate::Sandbox(row) => reclaim_sandbox(app, now, rc, name, row).await,
+                Candidate::Env(env) => reclaim_env(app, now, rc, env).await,
             };
-            let fresh_enough = now - row.last_used >= rc.disk_reclaim_min_age_secs;
-            if row.status != "stopped"
-                || row.protected != was_protected
-                || row.held
-                || !row.persistent
-                || !evictable(app, &row.client)
-                || !fresh_enough
-            {
+            if !done {
                 continue;
             }
-            match app.delete_row(&row, end::DELETE).await {
-                Ok(()) => {
-                    deleted += 1;
-                    act(app, "disk_pressure_delete");
-                    let body = json!({"type": "done", "action": "delete",
-                                      "reason": "disk_pressure", "sandbox": row.name,
-                                      "unused_days": (now - row.last_used) / 86_400});
-                    app.notice(&row.client, body);
-                    // The next candidate is judged on the space really freed.
-                    match app.runners_map()[name].health().await {
-                        Ok(h) => {
-                            free = bytes(h.state_free_bytes);
-                            disks = bytes(h.disks_bytes);
-                        }
-                        Err(e) => {
-                            warn!(runner = %name, error = ?e,
-                                  "sweep: the runner did not answer its health; reclaim left to the next pass");
-                            break;
-                        }
-                    }
+            deleted += 1;
+            // The next candidate is judged on the space really freed.
+            match app.runners_map()[name].health().await {
+                Ok(h) => {
+                    // Every health the sweep reads is its reading of the runner's image too.
+                    app.set_runner_image(name, h.image.clone());
+                    free = bytes(h.state_free_bytes);
+                    disks = bytes(h.disks_bytes);
                 }
                 Err(e) => {
-                    warn!(sandbox = %row.name, error = ?e,
-                          "sweep: the disk-pressure delete failed; the next candidate goes on");
+                    warn!(runner = %name, error = ?e,
+                          "sweep: the runner did not answer its health; reclaim left to the next pass");
+                    break;
                 }
             }
         }
     }
+}
+
+/// A kept sandbox chosen under disk pressure, deleted if it still is what it was chosen as.
+async fn reclaim_sandbox(app: &Arc<App>, now: i64, rc: &crate::config::RunnerCfg, name: &str, row: Row) -> bool {
+    if row.held {
+        info!(sandbox = %row.name, runner = %name,
+              "sweep: held by an operator, so disk pressure passes it over");
+        return false;
+    }
+    // Its place in the order was judged on this read: a protect since is not
+    // one the order allowed for, so the candidate is left for the next pass.
+    let was_protected = row.protected;
+    let Some((_held, row)) = hold(app, &row).await else {
+        return false;
+    };
+    let fresh_enough = now - row.last_used >= rc.disk_reclaim_min_age_secs;
+    if row.status != "stopped"
+        || row.protected != was_protected
+        || row.held
+        || !row.persistent
+        || !evictable(app, &row.client)
+        || !fresh_enough
+    {
+        return false;
+    }
+    match app.delete_row(&row, end::DELETE).await {
+        Ok(()) => {
+            act(app, "disk_pressure_delete");
+            let body = json!({"type": "done", "action": "delete",
+                              "reason": "disk_pressure", "sandbox": row.name,
+                              "unused_days": (now - row.last_used) / 86_400});
+            app.notice(&row.client, body);
+            true
+        }
+        Err(e) => {
+            warn!(sandbox = %row.name, error = ?e,
+                  "sweep: the disk-pressure delete failed; the next candidate goes on");
+            false
+        }
+    }
+}
+
+/// An environment chosen under disk pressure (SPEC.md, *Environments under disk pressure*):
+/// under its client's environments lock whole (30 s at most, else the next pass), read again,
+/// and deleted as its client's `DELETE` deletes it only if its build and its last create are
+/// those it was chosen by.
+async fn reclaim_env(app: &Arc<App>, now: i64, rc: &crate::config::RunnerCfg, env: Env) -> bool {
+    #[cfg(feature = "test-hooks")]
+    app.env_reclaim_gate().await;
+    let lock = app.env_lock(&env.client);
+    let Ok(_held) = tokio::time::timeout(LOCK_WAIT, lock.write_owned()).await else {
+        warn!(client = %env.client, environment = %env.name, "sweep: the client's environments are busy; left to the next pass");
+        return false;
+    };
+    let fresh = match app.db().env(&env.client, &env.name) {
+        Ok(Some(e)) if e.build == env.build && e.last_create_ms == env.last_create_ms => e,
+        Ok(_) => return false,
+        Err(e) => {
+            error!(error = %e, "sweep: reading an environment");
+            return false;
+        }
+    };
+    if !evictable(app, &fresh.client) || now - fresh.last_use_secs() < rc.disk_reclaim_min_age_secs {
+        return false;
+    }
+    let gone = match app.db().delete_env(&fresh.client, &fresh.name, crate::now_ms()) {
+        Ok(Some(e)) => e,
+        Ok(None) => return false,
+        Err(e) => {
+            error!(error = %e, "sweep: deleting an environment");
+            return false;
+        }
+    };
+    app.settle_owed(&gone.runner, &gone.vm_id, gone.logs_until).await;
+    act(app, "environment_delete");
+    info!(client = %gone.client, environment = %gone.name, build = gone.build, "sweep: an environment deleted under disk pressure");
+    let body = json!({"type": "environment_deleted", "environment": gone.name, "build": gone.build, "reason": "disk_pressure"});
+    app.notice(&gone.client, body);
+    true
 }
 
 /// Unacked notices older than a day: logged once each, and counted.

@@ -244,7 +244,11 @@ to one the same way before a frame is sent (<code>halt</code>, which reads <code
 first, is no exception: such a guest is ended by the grace and SIGKILL).
 So an image and a host of different builds fail at the create, never at
 the first frame one does not know; the runner logs the agent's <code>build</code> at
-the guest's <code>ready</code>, so the journal says which image a guest is of.</p>
+the guest's <code>ready</code>, so the journal says which image a guest is of. The
+guest object says it by content: <code>image</code>, the SHA-256 of the image file
+its jail linked (docs/runner.md, <em>The image</em>), which an environment keeps
+as its <code>base</code>, from the runner's answer to its seal (SPEC.md,
+<em>Environments</em>).</p>
 <h3 id="exec">exec</h3>
 <ul>
 <li><code>argv</code> is required (no NUL in any string); <code>cwd</code> is absolute, <code>/work</code> by

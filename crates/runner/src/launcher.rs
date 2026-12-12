@@ -26,6 +26,7 @@ use crate::cap::{self, CapFrontProcess, CapFrontSpec};
 use crate::cgroup::Cgroups;
 use crate::config::{Config, Slot};
 use crate::console;
+use crate::image::{Ident, Linked};
 use crate::jail::Jail;
 use crate::linux;
 use crate::proxy::{self, Counters, Policy, ProxyProcess};
@@ -53,6 +54,9 @@ pub struct BootRequest<'a> {
     pub cap_enabled: bool,
     /// The guest's console lock: the console's reader takes it for each write.
     pub console_lock: console::Lock,
+    /// The configured image file (`cfg.image`): the real launcher links what its own config
+    /// says; the fake one reads this for the identity it reports.
+    pub image: &'a Path,
     /// A create's boot: the console starts empty. A start's goes on after the last boot's.
     pub fresh_console: bool,
 }
@@ -77,6 +81,10 @@ pub struct Booted {
     pub boot_ms: u64,
     /// The workspace's outcome as the agent said it (`rw`, `ro` or `none`), a closed word.
     pub work: Option<&'static str>,
+    /// The image the jail linked, by identity: the runtime compares it with the one it hashed
+    /// and hashes the link again if they differ (docs/runner.md, *The image*). None when the
+    /// launcher could not read it: the runtime then goes by the configured path.
+    pub image: Option<Linked>,
 }
 
 /// A boot that failed: everything it made is removed before this comes back, unless its
@@ -269,6 +277,9 @@ impl RealLauncher {
             let _ = jail.remove();
             return Err(BootError::new(BootKind::Io, format!("the jail: {e}")));
         }
+        // The file the jail linked, by what `stat` says of the link: the inode the guest boots from.
+        let linked_path = jail.root.join("rootfs.ext4");
+        let linked_image = Ident::of(&linked_path).ok().map(|ident| Linked { ident, path: linked_path });
         let made = |kind, e: io::Error| {
             let _ = jail.remove();
             let _ = self.cg.remove(req.id);
@@ -498,6 +509,7 @@ impl RealLauncher {
             exit: exit_rx,
             console: Mutex::new(Some(console_task)),
             booted: None,
+            linked_image,
         };
         // 5. Readiness: the ready frame, retried until the limit.
         let deadline = Instant::now() + req.ready_timeout;
@@ -589,6 +601,8 @@ pub struct RealGuest {
     exit: watch::Receiver<Option<Option<ExitStatus>>>,
     console: Mutex<Option<tokio::task::JoinHandle<io::Result<()>>>>,
     pub booted: Option<BootedInfo>,
+    /// The image the jail linked (see `Booted::image`).
+    linked_image: Option<Linked>,
 }
 
 impl RealGuest {
@@ -702,7 +716,8 @@ pub struct BootedInfo {
 impl RealGuest {
     fn into_booted(self) -> Booted {
         let info = self.booted.unwrap_or(BootedInfo { started: Instant::now(), boot_ms: 0, work: None });
-        Booted { handle: Box::new(self), started: info.started, boot_ms: info.boot_ms, work: info.work }
+        let image = self.linked_image.clone();
+        Booted { handle: Box::new(self), started: info.started, boot_ms: info.boot_ms, work: info.work, image }
     }
 }
 
@@ -805,6 +820,12 @@ pub struct FakeBehaviours {
     pub agent_peer_pid: Option<u32>,
     /// The proxy never gave its counters (killed, or deaf to every question): the end has none.
     pub no_counters: bool,
+    /// The identity a boot reports for the image its jail linked, instead of the configured
+    /// file's own (an image replaced between its hash and its link).
+    pub linked_ident: Option<Ident>,
+    /// A file that is not the configured one is what the jail links: its identity and path are
+    /// reported (an image replaced after the link; the configured path is not the linked file).
+    pub linked_path: Option<PathBuf>,
 }
 
 /// A boot recorded by [`FakeLauncher`], for tests.
@@ -927,6 +948,10 @@ impl Launcher for FakeLauncher {
                 started: call_start,
                 boot_ms: call_start.elapsed().as_millis() as u64,
                 work: Some("rw"),
+                image: {
+                    let path = b.linked_path.clone().unwrap_or_else(|| req.image.to_path_buf());
+                    Ident::of(&path).ok().map(|i| Linked { ident: b.linked_ident.unwrap_or(i), path })
+                },
             })
         })
     }

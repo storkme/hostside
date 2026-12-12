@@ -219,6 +219,42 @@ const TABLE: &[(&str, Io)] = &[
     ),
     ("rm", Io { human: "nothing", json: "nothing (a 204 has no body)", ends: ORDINARY }),
     (
+        "environment",
+        Io {
+            human: "nothing of its own: a subcommand is required (save, ls, show, rm); each is a command below, under `commands`",
+            json: "nothing of its own",
+            ends: ORDINARY,
+        },
+    ),
+    (
+        "environment save",
+        Io {
+            human: "one line: the environment's name, its build and `made` or `replaced` (`rust-base  build 7  made`)",
+            json: "PUT /v1/environments/NAME: the environment's JSON as it came",
+            ends: ORDINARY,
+        },
+    ),
+    (
+        "environment ls",
+        Io {
+            human: "a table of your environments (name, build, disk, stale, built, from), or `no environments`",
+            json: "GET /v1/environments: the broker's JSON as it came",
+            ends: ORDINARY,
+        },
+    ),
+    (
+        "environment show",
+        Io {
+            human: "one environment as `key  value` lines: build, built, made from, built on, base image, recipe, disk, stale, its defaults",
+            json: "GET /v1/environments/NAME: the broker's JSON as it came",
+            ends: ORDINARY,
+        },
+    ),
+    (
+        "environment rm",
+        Io { human: "nothing", json: "nothing (a 204 has no body)", ends: ORDINARY },
+    ),
+    (
         "forward",
         Io {
             human: "nothing on stdout; each connection logged on stderr (`stream N: opened`, `closed`)",
@@ -342,7 +378,9 @@ fn put(m: &mut Map<String, Value>, key: &str, value: Value) -> Option<Value> {
     m.insert(key.to_string(), value)
 }
 
-/// One command of the tree, with its row.
+/// One command of the tree, with its row. `name` is its path: `new`, `environment save`. A
+/// command with subcommands lists them under `commands`, by their own names (the built-in
+/// `help` of a subcommand left out).
 fn command(sc: &mut Command, name: &str) -> Value {
     let io = io(name);
     let mut positionals = Vec::new();
@@ -362,7 +400,7 @@ fn command(sc: &mut Command, name: &str) -> Value {
             groups.push(group(sc, &mut g));
         }
     }
-    json!({
+    let mut doc = json!({
         "about": text(sc.get_about()),
         "usage": sc.render_usage().to_string(),
         "positionals": positionals,
@@ -370,7 +408,16 @@ fn command(sc: &mut Command, name: &str) -> Value {
         "groups": groups,
         "stdout": {"human": io.human, "json": io.json},
         "exit_codes": ends(io.ends),
-    })
+    });
+    let mut subs = Map::new();
+    for sub in sc.get_subcommands_mut().filter(|c| c.get_name() != "help" && name != "help") {
+        let sub_name = sub.get_name().to_string();
+        subs.insert(sub_name.clone(), command(sub, &format!("{name} {sub_name}")));
+    }
+    if !subs.is_empty() {
+        doc["commands"] = Value::Object(subs);
+    }
+    doc
 }
 
 /// A positional of the command `sc`: whether it takes everything after it (`run` and
@@ -470,15 +517,30 @@ fn text(s: Option<&clap::builder::StyledStr>) -> String {
 mod tests {
     use super::*;
 
-    /// Every command of the tree, at every depth except under the built-in `help`, which
-    /// repeats them for `help a b` paths.
-    fn every_command(c: &Command, out: &mut Vec<String>) {
+    /// Every command of the tree, by its path (`environment save`), at every depth except
+    /// under the built-in `help`, which repeats them for `help a b` paths; only the root's own
+    /// `help` is a command of the schema.
+    fn every_command(c: &Command, prefix: &str, out: &mut Vec<String>) {
         for sc in c.get_subcommands() {
-            out.push(sc.get_name().to_string());
+            if !prefix.is_empty() && sc.get_name() == "help" {
+                continue;
+            }
+            let path = if prefix.is_empty() { sc.get_name().to_string() } else { format!("{prefix} {}", sc.get_name()) };
+            out.push(path.clone());
             if sc.get_name() != "help" {
-                every_command(sc, out);
+                every_command(sc, &path, out);
             }
         }
+    }
+
+    /// The document's entry for a command's path.
+    fn entry<'a>(commands: &'a Value, path: &str) -> &'a Value {
+        let mut words = path.split(' ');
+        let mut c = &commands[words.next().expect("a name")];
+        for w in words {
+            c = &c["commands"][w];
+        }
+        c
     }
 
     #[test]
@@ -486,7 +548,7 @@ mod tests {
         let mut cmd = args::command();
         cmd.build();
         let mut names = Vec::new();
-        every_command(&cmd, &mut names);
+        every_command(&cmd, "", &mut names);
         for name in &names {
             assert!(find(name).is_some(), "schema: no row for the command {name:?}");
         }
@@ -519,23 +581,30 @@ mod tests {
             assert!(doc.get(key).is_some(), "{key}");
         }
         let mut names = Vec::new();
-        every_command(&cmd, &mut names);
+        every_command(&cmd, "", &mut names);
         let commands = doc["commands"].as_object().expect("an object by name");
         for name in &names {
-            let c = &commands[name.as_str()];
+            let c = entry(&doc["commands"], name);
             assert!(c["stdout"]["human"].is_string() && c["stdout"]["json"].is_string(), "{name}: {c}");
             assert!(c["exit_codes"].as_array().is_some_and(|e| !e.is_empty()), "{name}: {c}");
             assert!(c["groups"].is_array(), "{name}: {c}");
         }
-        // Every flag of every command, and every positional.
-        for sc in cmd.get_subcommands() {
-            let c = &commands[sc.get_name()];
+        // Every flag of every command, and every positional, the nested commands' too.
+        for path in &names {
+            let sc = path.split(' ').fold(&cmd, |c, w| c.find_subcommand(w).expect("a command of the tree"));
+            let c = entry(&doc["commands"], path);
             for a in sc.get_arguments() {
                 let list = if a.get_index().is_some() { &c["positionals"] } else { &c["flags"] };
                 let found = list.as_array().unwrap().iter().any(|f| f["long"] == json!(a.get_long()) && f["short"] == json!(a.get_short().map(|c| c.to_string())));
-                assert!(found, "{} {} is not in the schema", sc.get_name(), a.get_id().as_str());
+                assert!(found, "{path} {} is not in the schema", a.get_id().as_str());
             }
         }
+        // The environment commands are nested under their noun, with their own rows.
+        let save = entry(&doc["commands"], "environment save");
+        assert_eq!(save["positionals"].as_array().unwrap().iter().map(|p| p["name"].clone()).collect::<Vec<_>>(), vec![json!("NAME"), json!("BOX")]);
+        assert!(save["usage"].as_str().unwrap().starts_with("Usage: hostside environment save"), "{}", save["usage"]);
+        assert_eq!(commands["environment"]["commands"].as_object().unwrap().keys().collect::<Vec<_>>(), ["ls", "rm", "save", "show"]);
+        assert!(commands["ls"].get("commands").is_none(), "a command with no subcommands has no `commands`");
         // The rules a program needs are there, by long name.
         let new = &commands["new"];
         fn flag<'a>(c: &'a Value, long: &str) -> &'a Value {

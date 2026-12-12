@@ -1057,7 +1057,7 @@ async fn help_schema_completions_and_quiet_ls() {
     assert_eq!(doc["name"], json!("hostside"));
     assert!(doc["socket"]["rule"].as_array().is_some_and(|r| r.len() == 4), "{doc}");
     for c in ["ls", "show", "status", "new", "run", "cmds", "logs", "console", "kill", "cp", "profile", "grants", "extend", "resume", "protect", "unprotect", "stop",
-              "rm", "forward", "shell", "schema", "completions", "help"] {
+              "rm", "environment", "forward", "shell", "schema", "completions", "help"] {
         let c = &doc["commands"][c];
         assert!(c["stdout"]["human"].is_string() && c["stdout"]["json"].is_string(), "{c}");
         assert!(c["exit_codes"].as_array().is_some_and(|e| e[0]["code"] == json!(0) || e[0]["code"].is_null()), "{c}");
@@ -1151,4 +1151,233 @@ async fn protect_and_unprotect_read_as_one_line_and_show_in_the_listings() {
     assert!(o.stdout.lines().any(|l| l.starts_with(&name) && l.contains("yes")) && !o.stdout.contains("protected"), "{o:?}");
     let o = hs(&sock, &["rm", &name]).await;
     assert_eq!(o.code, 0, "{o:?}");
+}
+
+/// `start`, with the assistant allowed `n` environments (`environments_max`).
+async fn start_with_environments(n: u32) -> H {
+    start_with(|c| c.replacen("max_persistent = 2\n", &format!("max_persistent = 2\nenvironments_max = {n}\n"), 1)).await
+}
+
+/// A stopped kept sandbox of the client's: what an environment is made from.
+async fn stopped_kept(sock: &Path, task: &str) -> String {
+    let o = hs(sock, &["new", "--task", task, "--keep", "--profile", "deps-npm"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let name = o.stdout.trim().to_string();
+    let o = hs(sock, &["stop", &name]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    name
+}
+
+/// A line's words, one space apart: the columns' padding is not what is tested.
+fn words(line: &str) -> String {
+    line.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Seconds since the epoch of `YYYY-MM-DDTHH:MM:SS[.fff]Z`.
+fn utc_secs(t: &str) -> i64 {
+    let n = |r: std::ops::Range<usize>| t[r].parse::<i64>().unwrap_or_else(|_| panic!("{t:?}"));
+    let (y, m, d) = (n(0..4), n(5..7), n(8..10));
+    // Days from civil (Howard Hinnant's algorithm).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    days * 86400 + n(11..13) * 3600 + n(14..16) * 60 + n(17..19)
+}
+
+/// The build number in `NAME  build N  made|replaced`.
+fn saved_build(stdout: &str, name: &str, how: &str) -> u64 {
+    stdout
+        .strip_prefix(&format!("{name}  build "))
+        .and_then(|r| r.strip_suffix(&format!("  {how}\n")))
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("{stdout:?} is not `{name}  build N  {how}`"))
+}
+
+/// `environment save`, `ls`, `show` and `rm`: the one line a save prints, the table, the lines
+/// of `show`, `--json` as it came, and the `status` line.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn environment_save_ls_show_rm() {
+    let h = start_with_environments(2).await;
+    let sock = h.sock("assistant");
+
+    let o = hs(&sock, &["environment", "ls"]).await;
+    assert_eq!((o.code, o.stdout.as_str()), (0, "no environments\n"), "{o:?}");
+    let o = hs(&sock, &["status"]).await;
+    assert!(o.stdout.lines().any(|l| words(l) == "environments 0 of 2"), "{o:?}");
+
+    // A save: one line, made; the sandbox is gone.
+    let box1 = stopped_kept(&sock, "env-a").await;
+    let o = hs(&sock, &["environment", "save", "rust-base", &box1, "--profile", "deps-npm", "--no-grants", "--mem", "512M", "--timeout", "10m", "--keep"]).await;
+    assert_eq!((o.code, o.stderr.as_str()), (0, ""), "{o:?}");
+    let build1 = saved_build(&o.stdout, "rust-base", "made");
+    let o = hs(&sock, &["ls", "-q"]).await;
+    assert!(!o.stdout.lines().any(|l| l == box1), "the sandbox became the environment: {o:?}");
+
+    let o = hs(&sock, &["environment", "ls"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let rows: Vec<String> = o.stdout.lines().map(words).collect();
+    assert_eq!(rows.len(), 2, "{o:?}");
+    assert_eq!(rows[0], "NAME BUILD DISK STALE BUILT FROM", "{o:?}");
+    assert!(rows[1].starts_with(&format!("rust-base {build1} ")), "{o:?}");
+
+    let o = hs(&sock, &["environment", "show", "rust-base"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let lines: Vec<String> = o.stdout.lines().map(words).collect();
+    for want in [
+        "name rust-base".to_string(),
+        format!("build {build1}"),
+        format!("made from {box1}"),
+        "default profile deps-npm".into(),
+        "default grants (none)".into(),
+        "default memory 512 MiB".into(),
+        "default kept yes".into(),
+        "default timeout 10m".into(),
+    ] {
+        assert!(lines.contains(&want), "{want:?} in {o:?}");
+    }
+
+    // --json: the broker's own object, as it came.
+    let o = hs(&sock, &["--json", "environment", "show", "rust-base"]).await;
+    let v: Value = serde_json::from_str(&o.stdout).unwrap_or_else(|e| panic!("{e}: {o:?}"));
+    assert_eq!((v["name"].clone(), v["build"].clone(), v["made_from"].clone()), (json!("rust-base"), json!(build1), json!(box1)), "{o:?}");
+    assert_eq!((v["sandbox"]["mem_mib"].clone(), v["sandbox"]["persistent"].clone(), v["sandbox"]["grants"].clone()), (json!(512), json!(true), json!([])), "{o:?}");
+    let o = hs(&sock, &["--json", "environment", "ls"]).await;
+    let v: Value = serde_json::from_str(&o.stdout).unwrap_or_else(|e| panic!("{e}: {o:?}"));
+    assert_eq!(v["environments"][0]["name"], json!("rust-base"), "{o:?}");
+
+    // The same name again replaces it: a new build, `replaced`, and `--json` has the object.
+    let box2 = stopped_kept(&sock, "env-b").await;
+    let o = hs(&sock, &["environment", "save", "rust-base", &box2]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let build2 = saved_build(&o.stdout, "rust-base", "replaced");
+    assert!(build2 > build1, "{build1} then {build2}");
+    let box3 = stopped_kept(&sock, "env-c").await;
+    let o = hs(&sock, &["--json", "environment", "save", "second", &box3]).await;
+    let v: Value = serde_json::from_str(&o.stdout).unwrap_or_else(|e| panic!("{e}: {o:?}"));
+    assert_eq!((o.code, v["name"].clone(), v["made_from"].clone()), (0, json!("second"), json!(box3)), "{o:?}");
+    let o = hs(&sock, &["status"]).await;
+    assert!(o.stdout.lines().any(|l| words(l) == "environments 2 of 2"), "{o:?}");
+
+    // rm: nothing printed; gone from the list and from show.
+    for name in ["rust-base", "second"] {
+        let o = hs(&sock, &["environment", "rm", name]).await;
+        assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (0, "", ""), "{o:?}");
+    }
+    let o = hs(&sock, &["environment", "ls"]).await;
+    assert_eq!((o.code, o.stdout.as_str()), (0, "no environments\n"), "{o:?}");
+    let o = hs(&sock, &["environment", "show", "rust-base"]).await;
+    assert!(o.code == 1 && o.stderr.starts_with("hostside: broker_not_found: "), "{o:?}");
+}
+
+/// `new --environment`: a copy with the environment's defaults, named on its `show`; and
+/// `--no-keep`, a `"persistent": false` that is not kept and has no expiry whatever the default.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_from_an_environment_and_no_keep_over_a_keeping_default() {
+    let h = start_with_environments(2).await;
+    let sock = h.sock("assistant");
+    let src = stopped_kept(&sock, "env-src").await;
+    // A default that keeps, with an expiry of two days.
+    let o = hs(&sock, &["environment", "save", "keepy", &src, "--profile", "deps-npm", "--no-grants", "--keep", "--keep-for", "2d"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let build = saved_build(&o.stdout, "keepy", "made");
+
+    // With no flag: kept, by the default, and it says which environment and build it copied.
+    let o = hs(&sock, &["new", "--environment", "keepy"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let kept = o.stdout.trim().to_string();
+    let o = hs(&sock, &["--json", "show", &kept]).await;
+    let v: Value = serde_json::from_str(&o.stdout).unwrap_or_else(|e| panic!("{e}: {o:?}"));
+    assert_eq!((v["persistent"].clone(), v["profile"].clone()), (json!(true), json!("deps-npm")), "{o:?}");
+    assert_eq!(v["environment"], json!({"name": "keepy", "build": build}), "{o:?}");
+    let o = hs(&sock, &["show", &kept]).await;
+    assert!(o.stdout.lines().any(|l| words(l) == format!("environment keepy@{build}")), "{o:?}");
+    let o = hs(&sock, &["stop", &kept]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    // The environment's two days, not the config's own clamp: the workspace's expiry is now + 2d.
+    let o = hs(&sock, &["--json", "show", &kept]).await;
+    let v: Value = serde_json::from_str(&o.stdout).unwrap_or_else(|e| panic!("{e}: {o:?}"));
+    let at = utc_secs(v["snapshot"]["expires_at"].as_str().unwrap_or_else(|| panic!("{o:?}")));
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    assert!((at - (now + 2 * 86400)).abs() <= 60, "expires_at {at} is not now {now} + 2d: {o:?}");
+    let o = hs(&sock, &["rm", &kept]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+
+    // --no-keep: not kept, so nothing is left to expire; the environment is as it was.
+    let o = hs(&sock, &["new", "--environment", "keepy", "--no-keep"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let plain = o.stdout.trim().to_string();
+    let o = hs(&sock, &["--json", "show", &plain]).await;
+    let v: Value = serde_json::from_str(&o.stdout).unwrap_or_else(|e| panic!("{e}: {o:?}"));
+    assert_eq!(v["persistent"], json!(false), "{o:?}");
+    assert_eq!(v["environment"], json!({"name": "keepy", "build": build}), "{o:?}");
+    let o = hs(&sock, &["show", &plain]).await;
+    assert!(o.stdout.lines().any(|l| words(l) == "kept no"), "{o:?}");
+    let o = hs(&sock, &["stop", &plain]).await;
+    assert!(o.code == 0 && !o.stdout.contains("workspace kept"), "no workspace, so no expiry: {o:?}");
+
+    // --keep-for alone takes nothing of the default's keeping: a sandbox not kept, which is refused.
+    let o = hs(&sock, &["new", "--environment", "keepy", "--keep-for", "1d"]).await;
+    assert!(o.code == 1 && o.stderr.starts_with("hostside: broker_refused: "), "{o:?}");
+    // And with --keep it is kept for that long.
+    let o = hs(&sock, &["new", "--environment", "keepy", "--keep", "--keep-for", "1d"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    // An environment that is not there.
+    let o = hs(&sock, &["new", "--environment", "nosuch"]).await;
+    assert!(o.code == 1 && o.stderr.starts_with("hostside: broker_not_found: "), "{o:?}");
+}
+
+/// A refusal of the environment commands is one line on stderr, `hostside: CODE: message`,
+/// exit 1, whatever the code; `--json` adds the broker's body on stdout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn environment_refusals_print_one_line() {
+    let h = start_with_environments(1).await;
+    let sock = h.sock("assistant");
+    let one_line = |o: &Out, code: &str| {
+        assert!(o.code == 1 && o.stdout.is_empty(), "{o:?}");
+        assert!(o.stderr.starts_with(&format!("hostside: {code}: ")) && o.stderr.lines().count() == 1, "{code}: {o:?}");
+    };
+
+    // not_found: show and rm of a name that is not there.
+    one_line(&hs(&sock, &["environment", "show", "nosuch"]).await, "broker_not_found");
+    one_line(&hs(&sock, &["environment", "rm", "nosuch"]).await, "broker_not_found");
+
+    // not_owner: a sandbox that is not there, and one that is another client's.
+    one_line(&hs(&sock, &["environment", "save", "e1", "sw-assistant-999"]).await, "broker_not_owner");
+    let theirs = stopped_kept(&h.sock("chatbot-a"), "theirs").await;
+    one_line(&hs(&sock, &["environment", "save", "e1", &theirs]).await, "broker_not_owner");
+
+    // A sandbox that still runs is refused, and still runs.
+    let o = hs(&sock, &["new", "--task", "running", "--keep"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let running = o.stdout.trim().to_string();
+    one_line(&hs(&sock, &["environment", "save", "e1", &running]).await, "broker_refused");
+    let o = hs(&sock, &["--json", "show", &running]).await;
+    let v: Value = serde_json::from_str(&o.stdout).unwrap_or_else(|e| panic!("{e}: {o:?}"));
+    assert_eq!(v["status"], json!("running"), "{o:?}");
+    let o = hs(&sock, &["stop", &running]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+
+    // quota: the first fits the one environment this client may hold, the second does not.
+    let first = stopped_kept(&sock, "first").await;
+    let o = hs(&sock, &["environment", "save", "e1", &first]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let o = hs(&sock, &["environment", "save", "e2", &running]).await;
+    one_line(&o, "broker_quota");
+    assert!(o.stderr.contains("cap: environments"), "{o:?}");
+    // The refused sandbox is as it was: it still resumes.
+    let o = hs(&sock, &["resume", &running]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+
+    // --json: the one line stays on stderr, the broker's error body is on stdout as well.
+    let o = hs(&sock, &["--json", "environment", "show", "nosuch"]).await;
+    assert!(o.code == 1 && o.stderr.starts_with("hostside: broker_not_found: ") && o.stderr.lines().count() == 1, "{o:?}");
+    let v: Value = serde_json::from_str(&o.stdout).unwrap_or_else(|e| panic!("{e}: {o:?}"));
+    assert_eq!(v["error"]["code"], json!("broker_not_found"), "{o:?}");
+
+    // A name off the rule never leaves hostside: a usage error, 2.
+    let o = hs(&sock, &["environment", "show", "Rust_Base"]).await;
+    assert!(o.code == 2 && o.stderr.contains("^[a-z0-9][a-z0-9-]{0,39}$"), "{o:?}");
 }

@@ -2012,6 +2012,7 @@ async fn status_has_the_stable_keys() {
         [
             "cpu_ms",
             "disk_bytes",
+            "environments",
             "group_cpu_ms",
             "group_cpu_ms_today",
             "pool_cpu_ms",
@@ -2027,6 +2028,7 @@ async fn status_has_the_stable_keys() {
             "cpu_ms_month_pool",
             "disk_mb_max",
             "disk_mib_max",
+            "environments_max",
             "extend_max_ms",
             "max_persistent",
             "mem_mb_max",
@@ -2442,6 +2444,38 @@ fn check_config_validates_without_starting() {
     assert!(err.contains("persistent_unused_secs"), "{err}");
     // And a valid disk-pressure config is taken.
     let (code, out, err) = run(&runner_key("disk_reclaim_below_bytes = 100\ndisk_reclaim_max_per_sweep = 2\n"));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("config OK"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// HS-88: `environments_max` above 0 for a client that may not keep sandboxes fails
+/// `--check-config` (making one needs a kept sandbox); with persistence it is taken.
+#[test]
+fn check_config_refuses_environments_without_persistence() {
+    let dir = std::env::temp_dir().join(format!("sbx-check-env-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.toml");
+    let run = |text: &str| {
+        std::fs::write(&path, text).unwrap();
+        check_config(&path)
+    };
+    let base = base_config("/run/hostside-runner/api.sock", dir.to_str().unwrap(), 1000);
+    let without = base.replacen(
+        "persistent_allowed = true\nmax_persistent = 3",
+        "persistent_allowed = false\nmax_persistent = 0\nenvironments_max = 1",
+        1,
+    );
+    assert_ne!(without, base);
+    let (code, _, err) = run(&without);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("client chatbot-a: environments_max above 0 needs persistent_allowed"), "{err}");
+    let zero = without.replacen("environments_max = 1", "environments_max = 0", 1);
+    let (code, _, err) = run(&zero);
+    assert_eq!(code, Some(0), "0 is none, and needs nothing: {err}");
+    let with = base.replacen("persistent_allowed = true\nmax_persistent = 3", "persistent_allowed = true\nmax_persistent = 3\nenvironments_max = 2", 1);
+    let (code, out, err) = run(&with);
     assert_eq!(code, Some(0), "{err}");
     assert!(out.contains("config OK"), "{out}");
     let _ = std::fs::remove_dir_all(&dir);

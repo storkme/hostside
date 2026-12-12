@@ -633,6 +633,7 @@
           "cpu_ms_month_pool": null,
           "disk_mb_max": 8192,
           "disk_mib_max": 8192,
+          "environments_max": 0,
           "extend_max_ms": 600000,
           "max_persistent": 3,
           "mem_mb_max": 2048,
@@ -662,6 +663,7 @@
         "usage": {
           "cpu_ms": 2866,
           "disk_bytes": 0,
+          "environments": 0,
           "group_cpu_ms": 2866,
           "group_cpu_ms_today": 2866,
           "pool_cpu_ms": 2866,

@@ -135,7 +135,7 @@
       "body_json": {
         "error": {
           "code": "broker_refused",
-          "message": "source is {\"git\": {…}} or {\"from\": \"<sandbox>\"}"
+          "message": "source is {\"git\": {…}}, {\"from\": \"<sandbox>\"} or {\"environment\": \"<name>\"}"
         }
       },
       "content_type": "application/json",

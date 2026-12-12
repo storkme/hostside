@@ -28,16 +28,41 @@ use crate::error::{cap, grant_word, BrokerError};
 /// `last_end.usage.names` holds a proxy's 257 names (about 203 KiB each at
 /// the very most) fits many times over.
 const JSON_CAP: usize = 16 << 20;
-/// Any one call's limit. A create boots and a stop halts and waits for the
-/// grace: the runner's own limits for those are each under a minute. One call
-/// may take the runner longer than this: a create whose disk is a copy, which
-/// has 600 s there for the copy alone. The broker gives up on it here, fails
-/// the row and answers `broker_upstream`; a guest the runner goes on to make
-/// has no live row and is deleted by the sweep's orphan rule.
+/// Any one call's limit, over the whole of its exchange: the connection, the
+/// answer's head and its body (a runner that sends a head and stalls in the
+/// body is given up on here too, and whatever the call holds, a client's
+/// environments lock or a sandbox's turn, with it). A create boots and a stop
+/// halts and waits for the grace: the runner's own limits for those are each
+/// under a minute. One call may take the runner longer than this: a create
+/// whose disk is a copy, which has 600 s there for the copy alone. The broker
+/// gives up on it here, fails the row and answers `broker_upstream`; a guest
+/// the runner goes on to make has no live row and is deleted by the sweep's
+/// orphan rule. A console's body is a stream: its limit is per piece
+/// ([`Console::next`]), and only its head (or a refusal's body) is under this.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(180);
 /// `open` connects and upgrades immediately once the guest is up; fail fast on
 /// a stalled upgrade rather than holding a slot for three minutes.
 pub const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[cfg(feature = "test-hooks")]
+static CALL_OVERRIDE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// For tests only, and only where the `test-hooks` feature is on: shortens [`CALL_TIMEOUT`] to
+/// `ms` for every runner call of this process; 0 for its own length again.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn shorten_calls_for_tests(ms: u64) {
+    CALL_OVERRIDE_MS.store(ms, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// [`CALL_TIMEOUT`], or a test's shorter one.
+fn call_timeout() -> Duration {
+    #[cfg(feature = "test-hooks")]
+    if let ms @ 1.. = CALL_OVERRIDE_MS.load(std::sync::atomic::Ordering::SeqCst) {
+        return Duration::from_millis(ms).min(CALL_TIMEOUT);
+    }
+    CALL_TIMEOUT
+}
 
 /// The header that carries the `/v1` call's id to the runner
 /// (docs/runner.md, *The API*): the broker's own 16 hex, never a client's
@@ -72,6 +97,14 @@ pub struct Guest {
     /// `rw`, `ro` or `none`.
     pub work: Option<String>,
     pub last_end: Option<LastEnd>,
+    /// The image its last boot was from, as the runner names it (HS-88); null before its first
+    /// boot on a runner that reports one, and absent from an older runner.
+    #[serde(default)]
+    pub image: Option<String>,
+    /// An environment's `PUT` sealed it (`POST /v1/vms/{id}/seal`): it is never started again,
+    /// and only copied or deleted. Absent when not.
+    #[serde(default)]
+    pub sealed: bool,
 }
 
 impl Guest {
@@ -147,6 +180,10 @@ pub struct Health {
     /// Whether the runner's `/dev/kvm` is a character device; absent from a runner older than this field.
     #[serde(default)]
     pub kvm: Option<bool>,
+    /// The image a boot now would use (HS-88): the broker's reading of it, for an environment's
+    /// `stale`. Absent from an older runner, null when it has none to report.
+    #[serde(default)]
+    pub image: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -202,7 +239,7 @@ impl Runner {
     }
 
     /// One call, one connection: the request is built here, the answer read
-    /// whole (up to [`JSON_CAP`]).
+    /// whole (up to [`JSON_CAP`]), all of it within [`CALL_TIMEOUT`].
     pub async fn call(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Answer, RunnerError> {
         let mut req = Request::builder().method(method).uri(path).header("host", "runner");
         if let Some(id) = request_id() {
@@ -216,40 +253,37 @@ impl Runner {
             None => Full::new(Bytes::new()),
         };
         let req = req.body(full).map_err(|_| RunnerError::Unreachable("a request that does not build".into()))?;
-        let (_sender, resp) = self.roundtrip_timeout(req, CALL_TIMEOUT).await?;
-        let (status, headers, bytes) = read(resp).await?;
-        Ok((status, headers, bytes))
+        within(tokio::time::Instant::now() + call_timeout(), async {
+            let (sender, resp) = self.roundtrip(req).await?;
+            let answer = read(resp).await;
+            drop(sender);
+            answer
+        })
+        .await
     }
 
-    /// One connection: the request sent and its answer's head read. The
-    /// sender comes back with it and must outlive an upgrade (a dropped
-    /// sender ends the connection).
-    async fn roundtrip_timeout(
+    /// One connection: the request sent and its answer's head read, with no
+    /// limit of its own (the caller's [`within`] is the limit). The sender
+    /// comes back with it and must outlive an upgrade (a dropped sender ends
+    /// the connection).
+    async fn roundtrip(
         &self,
         req: Request<Full<Bytes>>,
-        timeout: Duration,
     ) -> Result<(http1::SendRequest<Full<Bytes>>, hyper::Response<Incoming>), RunnerError> {
-        let io = tokio::time::timeout(timeout, async {
-            let stream = tokio::net::UnixStream::connect(&self.socket).await.map_err(|e| {
-                RunnerError::Unreachable(format!("{}: {}", self.socket.display(), e.kind()))
-            })?;
-            let (mut sender, conn) = http1::handshake(TokioIo::new(stream))
-                .await
-                .map_err(|e| RunnerError::Unreachable(format!("the runner's socket: {e}")))?;
-            tokio::spawn(async move {
-                let _ = conn.with_upgrades().await;
-            });
-            let resp = sender
-                .send_request(req)
-                .await
-                .map_err(|e| RunnerError::Unreachable(format!("the runner did not answer: {e}")))?;
-            Ok((sender, resp))
-        })
-        .await;
-        match io {
-            Ok(r) => r,
-            Err(_) => Err(RunnerError::Unreachable("the runner did not answer in time".into())),
-        }
+        let stream = tokio::net::UnixStream::connect(&self.socket).await.map_err(|e| {
+            RunnerError::Unreachable(format!("{}: {}", self.socket.display(), e.kind()))
+        })?;
+        let (mut sender, conn) = http1::handshake(TokioIo::new(stream))
+            .await
+            .map_err(|e| RunnerError::Unreachable(format!("the runner's socket: {e}")))?;
+        tokio::spawn(async move {
+            let _ = conn.with_upgrades().await;
+        });
+        let resp = sender
+            .send_request(req)
+            .await
+            .map_err(|e| RunnerError::Unreachable(format!("the runner did not answer: {e}")))?;
+        Ok((sender, resp))
     }
 
     /// A call whose 2xx answer is JSON.
@@ -371,6 +405,22 @@ impl Runner {
             .await
     }
 
+    /// `POST /v1/vms/{id}/seal`, no body: the stopped guest is marked sealed (HS-88). Its one
+    /// success is a 200 whose guest says `"sealed": true` (SPEC.md, *Making one*, step 3): any
+    /// other answer, another 2xx or a guest not sealed, is `Unreachable` (an answer the broker
+    /// cannot use). The caller maps the answer itself (an environment's `PUT`, never `map_err`).
+    pub async fn seal(&self, id: &str) -> Result<Guest, RunnerError> {
+        let (status, _, bytes) = self.call(Method::POST, &format!("/v1/vms/{id}/seal"), None).await?;
+        if status.is_success() && status != StatusCode::OK {
+            return Err(RunnerError::Unreachable(format!("a seal answered {status}, not 200")));
+        }
+        let g: Guest = Self::parse(status, &bytes)?;
+        if !g.sealed {
+            return Err(RunnerError::Unreachable("a seal's answer whose guest is not sealed".into()));
+        }
+        Ok(g)
+    }
+
     /// `DELETE /v1/vms/{id}`: 204 (a 404 is as good). With `keep_until_ms`, the runner keeps
     /// the guest's console until then (`?keep_until_ms=`).
     pub async fn delete(&self, id: &str, keep_until_ms: Option<i64>) -> Result<(), RunnerError> {
@@ -383,6 +433,28 @@ impl Runner {
             return Ok(());
         }
         Err(Self::refusal(status, &bytes))
+    }
+
+    /// `DELETE /v1/vms/{id}` of an environment's disk (one owed, or the one a delete owes now):
+    /// `Ok` for the runner's 204 or its `not_found` (the code, not any 404) alone, the answers
+    /// that let the broker forget the debt (SPEC.md, *Environments*); anything else, another
+    /// 2xx included, is an `Err` and the disk stays owed. With `keep_until_ms` as [`Self::delete`].
+    pub async fn delete_disk(&self, id: &str, keep_until_ms: Option<i64>) -> Result<(), RunnerError> {
+        let path = match keep_until_ms {
+            Some(ms) => format!("/v1/vms/{id}?keep_until_ms={ms}"),
+            None => format!("/v1/vms/{id}"),
+        };
+        let (status, _, bytes) = self.call(Method::DELETE, &path, None).await?;
+        if status == StatusCode::NO_CONTENT {
+            return Ok(());
+        }
+        if status.is_success() {
+            return Err(RunnerError::Unreachable(format!("a delete answered {status}, not 204")));
+        }
+        match Self::refusal(status, &bytes) {
+            RunnerError::Refused { code, .. } if code == "not_found" => Ok(()),
+            e => Err(e),
+        }
     }
 
     /// `GET /v1/vms/{id}/console`, `?tail_bytes=N`: whether its start was dropped (the
@@ -400,10 +472,13 @@ impl Runner {
         let req = req
             .body(Full::new(Bytes::new()))
             .map_err(|_| RunnerError::Unreachable("a request that does not build".into()))?;
-        let (sender, resp) = self.roundtrip_timeout(req, CALL_TIMEOUT).await?;
+        // The head, and a refusal's body, within the call's limit; a console's own body is a
+        // stream, its limit per piece (`Console::next`).
+        let by = tokio::time::Instant::now() + call_timeout();
+        let (sender, resp) = within(by, self.roundtrip(req)).await?;
         let status = resp.status();
         if !status.is_success() {
-            let bytes = read_body(resp.into_body()).await?;
+            let bytes = within(by, read_body(resp.into_body())).await?;
             return Err(Self::refusal(status, &bytes));
         }
         let cut = match resp.headers().get(CONSOLE_CUT_HEADER).and_then(|v| v.to_str().ok()) {
@@ -437,10 +512,11 @@ impl Runner {
         let req = req
             .body(Full::new(Bytes::new()))
             .map_err(|_| RunnerError::Unreachable("a request that does not build".into()))?;
-        let (_sender, resp) = self.roundtrip_timeout(req, OPEN_TIMEOUT).await?;
+        let by = tokio::time::Instant::now() + OPEN_TIMEOUT;
+        let (_sender, resp) = within(by, self.roundtrip(req)).await?;
         if resp.status() != StatusCode::SWITCHING_PROTOCOLS {
             let status = resp.status();
-            let bytes = read_body(resp.into_body()).await?;
+            let bytes = within(by, read_body(resp.into_body())).await?;
             return Err(Self::refusal(status, &bytes));
         }
         // A client upgrades from the response, not the request. The sender
@@ -491,6 +567,13 @@ fn refused_grant(v: &Value) -> Option<(String, String)> {
             .map(String::from)
     };
     Some((field("grant")?, field("word")?))
+}
+
+/// `fut`, or `Unreachable` once `by` has passed: one deadline over a whole exchange.
+async fn within<T>(by: tokio::time::Instant, fut: impl std::future::Future<Output = Result<T, RunnerError>>) -> Result<T, RunnerError> {
+    tokio::time::timeout_at(by, fut)
+        .await
+        .unwrap_or_else(|_| Err(RunnerError::Unreachable("the runner did not answer in time".into())))
 }
 
 async fn read(resp: hyper::Response<Incoming>) -> Result<Answer, RunnerError> {

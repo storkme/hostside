@@ -60,6 +60,8 @@ pub struct CreateBody {
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum DiskBody {
+    // The two-key shape first: it is a grown copy, never a plain copy that drops `new_mib`.
+    GrownCopy { copy_of: String, new_mib: u32 },
     New { new_mib: u32 },
     Copy { copy_of: String },
 }
@@ -228,7 +230,7 @@ impl Drop for Waiter {
 }
 
 async fn health(State(rt): State<Shared>) -> R {
-    ok(rt.health())
+    ok(rt.health().await)
 }
 
 async fn list(State(rt): State<Shared>) -> R {
@@ -244,6 +246,7 @@ async fn create(State(rt): State<Shared>, body: Result<Json<CreateBody>, axum::e
     let disk = match b.disk {
         DiskBody::New { new_mib } => DiskSpec::New(new_mib),
         DiskBody::Copy { copy_of } => DiskSpec::CopyOf(copy_of),
+        DiskBody::GrownCopy { copy_of, new_mib } => DiskSpec::GrownCopyOf(copy_of, new_mib),
     };
     let req = CreateReq {
         id: b.id,
@@ -285,6 +288,17 @@ async fn stop(State(rt): State<Shared>, Path(id): Path<String>) -> R {
 async fn disk(State(rt): State<Shared>, Path(id): Path<String>, body: JR<DiskSizeBody>) -> R {
     let Json(b) = body.map_err(|e| ApiError::bad_request(format!("the body: {e}")))?;
     to_its_end(async move { ok(rt.grow_disk(&id, b.new_mib).await?) }).await
+}
+
+/// `POST /v1/vms/{id}/seal`: no body, or `{}`; any field is `bad_request`, before the turn.
+async fn seal(State(rt): State<Shared>, Path(id): Path<String>, body: Body) -> R {
+    // As every body here: at most `BODY_MAX`, and an error is the API's own `bad_request`.
+    let bytes = axum::body::to_bytes(body, BODY_MAX).await.map_err(|e| ApiError::bad_request(format!("the body: {e}")))?;
+    let empty = bytes.is_empty() || matches!(serde_json::from_slice::<serde_json::Value>(&bytes), Ok(serde_json::Value::Object(o)) if o.is_empty());
+    if !empty {
+        return Err(ApiError::bad_request("the body: seal takes no body, or {}"));
+    }
+    to_its_end(async move { ok(rt.seal(&id).await?) }).await
 }
 
 async fn deadline(State(rt): State<Shared>, Path(id): Path<String>, body: JR<DeadlineBody>) -> R {
@@ -455,6 +469,7 @@ pub fn router(rt: Shared) -> Router {
         .route("/v1/vms/{id}/stop", post(stop))
         .route("/v1/vms/{id}/deadline", post(deadline))
         .route("/v1/vms/{id}/disk", post(disk))
+        .route("/v1/vms/{id}/seal", post(seal))
         .route("/v1/vms/{id}/names", put(names))
         .route("/v1/vms/{id}/grants", put(grants))
         .route("/v1/vms/{id}/open", post(open))
@@ -537,4 +552,27 @@ pub async fn bind(cfg: &Config) -> std::io::Result<CheckedListener> {
     }
     tracing::info!(path = %path.display(), uid, "listening for the broker alone");
     Ok(CheckedListener { inner: listener, uid, refused: Arc::new(AtomicU64::new(0)) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(text: &str) -> Result<DiskBody, serde_json::Error> {
+        serde_json::from_str(text)
+    }
+
+    #[test]
+    fn disk_body_shapes() {
+        assert!(matches!(parse(r#"{"new_mib":64}"#), Ok(DiskBody::New { new_mib: 64 })));
+        assert!(matches!(parse(r#"{"copy_of":"a"}"#), Ok(DiskBody::Copy { .. })));
+        match parse(r#"{"copy_of":"a","new_mib":128}"#) {
+            Ok(DiskBody::GrownCopy { copy_of, new_mib }) => assert_eq!((copy_of.as_str(), new_mib), ("a", 128)),
+            _ => panic!("two keys are the grown copy, never a plain copy that drops new_mib"),
+        }
+        assert!(matches!(parse(r#"{"new_mib":128,"copy_of":"a"}"#), Ok(DiskBody::GrownCopy { .. })), "in either order");
+        for bad in [r#"{"copy_of":"a","new_mib":128,"x":1}"#, r#"{"new_mib":64,"x":1}"#, r#"{"copy_of":"a","x":1}"#, "{}", r#"{"copy_of":"a","new_mib":"b"}"#] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
 }

@@ -212,6 +212,11 @@ pub struct Vm {
     /// Its console's bytes as the runner keeps them, and whether its start was dropped.
     pub console: Vec<u8>,
     pub console_cut: bool,
+    /// HS-88: sealed by an environment's `PUT` (`POST /v1/vms/{id}/seal`): never started or
+    /// grown again; copied and deleted alone.
+    pub sealed: bool,
+    /// The image its last boot was from (the fake's `image` then); null before its first boot.
+    pub image: Option<String>,
 }
 
 /// A console a delete kept (`DELETE …?keep_until_ms=`): its bytes, its cut, until when.
@@ -232,13 +237,51 @@ impl Vm {
     }
 
     pub fn obj(&self, id: &str) -> Value {
-        json!({
+        let mut o = json!({
             "id": id, "state": self.state, "vcpus": self.vcpus, "mem_mib": self.mem_mib,
             "disk_size_bytes": self.disk_mib << 20, "disk_used_bytes": self.disk_used_bytes(),
             "session_start_ms": self.session_start_ms,
             "started_ms": self.started_ms, "deadline_ms": self.deadline_ms, "boot_ms": self.boot_ms,
-            "work": self.work, "last_end": self.last_end,
-        })
+            "work": self.work, "last_end": self.last_end, "image": self.image,
+        });
+        // As the runner's `meta.json`: `sealed` only when true.
+        if self.sealed {
+            o["sealed"] = json!(true);
+        }
+        o
+    }
+
+    /// A guest as a create makes one, before its boot.
+    pub fn made(vcpus: i64, mem_mib: i64, disk_mib: i64, disk_used_base: i64, ws: Workspace) -> Vm {
+        Vm {
+            state: "starting".into(),
+            vcpus,
+            mem_mib,
+            disk_mib,
+            fs_mib: 0,
+            session_start_ms: None,
+            started_ms: None,
+            deadline_ms: None,
+            boot_ms: None,
+            names: vec![],
+            any_name: false,
+            last_end: None,
+            work: String::new(),
+            disk_used_base,
+            ws,
+            tunnels: vec![],
+            daemon_entrypoint: None,
+            bundle: None,
+            cap_enabled: false,
+            principal: None,
+            grants: None,
+            next_caps: Value::Null,
+            next_counts_lost: false,
+            console: vec![],
+            console_cut: false,
+            sealed: false,
+            image: None,
+        }
     }
 }
 
@@ -393,7 +436,46 @@ pub struct Fake {
     pub console_piece: usize,
     /// Set: a console's body breaks off after its first piece.
     pub console_break: bool,
+    /// HS-88: the image the health names and each boot records on its guest; None leaves the
+    /// health's field null and the guest's `image` null.
+    pub image: Option<String>,
+    /// Set: the seal path answers 404 `not_found`, as a runner older than the seal does.
+    pub no_seal: bool,
+    /// Set: the next seal marks the guest sealed, then answers 500 `internal` (a lost answer).
+    pub seal_fails_after_marking: bool,
+    /// Set: the next seal answers this status and code, and seals nothing.
+    pub seal_error: Option<(u16, &'static str)>,
+    /// Guests left out of `GET /v1/vms`, but found by their own `GET`.
+    pub unlisted: std::collections::HashSet<String>,
+    /// The `GET /v1/vms/{id}` of these guests answers this status and code instead.
+    pub get_fails: BTreeMap<String, (u16, &'static str)>,
+    /// Set: every `POST /v1/vms` waits for a notification on it before it does anything;
+    /// `creates_held` counts those waiting.
+    pub hold_create: Option<std::sync::Arc<tokio::sync::Notify>>,
+    pub creates_held: usize,
+    /// Each hold is taken by the first request whose `"<METHOD> <path>?<query> <body>"`
+    /// contains its key: that request is applied at once, `reached` is notified, and its answer
+    /// is held until `open` is notified. The others are served.
+    pub holds: Vec<Hold>,
+    /// Set: the next request whose `"<METHOD> <path>?<query> <body>"` contains the key is
+    /// answered its status, its head and half its body, and the rest never comes (the
+    /// connection is held open): a runner that stalls in its answer's body.
+    pub stall_body: Option<String>,
     n: AtomicU64,
+}
+
+/// A request's answer held (`Fake::holds`).
+#[derive(Clone)]
+pub struct Hold {
+    pub key: String,
+    pub reached: Arc<tokio::sync::Notify>,
+    pub open: Arc<tokio::sync::Notify>,
+}
+
+impl Hold {
+    pub fn new(key: impl Into<String>) -> Hold {
+        Hold { key: key.into(), reached: Default::default(), open: Default::default() }
+    }
 }
 
 impl Default for Fake {
@@ -460,6 +542,16 @@ impl Default for Fake {
             kept: BTreeMap::new(),
             console_piece: 0,
             console_break: false,
+            image: None,
+            no_seal: false,
+            seal_fails_after_marking: false,
+            seal_error: None,
+            unlisted: Default::default(),
+            get_fails: BTreeMap::new(),
+            hold_create: None,
+            creates_held: 0,
+            holds: vec![],
+            stall_body: None,
             n: AtomicU64::new(0),
         }
     }
@@ -559,7 +651,10 @@ impl Fake {
         if deadline_ms > t + max {
             return Err(error(StatusCode::BAD_REQUEST, "too_long", &too_far(lim.max_lifetime_secs)));
         }
+        let image = self.image.clone();
         let vm = self.vms.get_mut(id).unwrap();
+        // As the runner: each boot records the image it booted from.
+        vm.image = image;
         for c in vm.ws.cmds.values_mut().filter(|c| c.running()) {
             c.exit = Some(json!({"exit_code": null, "lost": true, "ended_ms": t}));
         }
@@ -838,13 +933,39 @@ async fn handle(
     body: Bytes,
 ) -> Response {
     let key = format!("{method} {uri} {}", String::from_utf8_lossy(&body));
-    let delay = f.lock().unwrap().delay.iter().find(|(k, _)| key.contains(k.as_str())).map(|d| d.1);
+    let (delay, hold, stall) = {
+        let mut g = f.lock().unwrap();
+        let delay = g.delay.iter().find(|(k, _)| key.contains(k.as_str())).map(|d| d.1);
+        let hold = g.holds.iter().position(|h| key.contains(h.key.as_str())).map(|i| g.holds.remove(i));
+        let stall = g.stall_body.as_ref().is_some_and(|k| key.contains(k.as_str()));
+        if stall {
+            g.stall_body = None;
+        }
+        (delay, hold, stall)
+    };
     let r = answer(&f, method, uri, headers, body).await;
     let r = r.unwrap_or_else(|r| r);
     if let Some(ms) = delay {
         tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
     }
+    if let Some(h) = hold {
+        h.reached.notify_one();
+        h.open.notified().await;
+    }
+    if stall {
+        return stalled(r).await;
+    }
     r
+}
+
+/// The answer's status, its head and half its body; the rest never comes.
+async fn stalled(r: Response) -> Response {
+    let (mut parts, body) = r.into_parts();
+    let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap_or_default();
+    parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+    let half = bytes.slice(..bytes.len() / 2);
+    let s = futures_util::stream::once(async move { Ok::<_, std::io::Error>(half) }).chain(futures_util::stream::pending());
+    Response::from_parts(parts, axum::body::Body::from_stream(s))
 }
 
 fn request_id(headers: &HeaderMap) -> Option<String> {
@@ -897,9 +1018,25 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
             if let Some(kvm) = g.kvm {
                 body["kvm"] = json!(kvm);
             }
+            // As an older runner, which reports none: the key left out when the knob is unset.
+            if let Some(image) = &g.image {
+                body["image"] = json!(image);
+            }
             ok(body)
         }
         ("POST", ["v1", "vms"]) => {
+            let hold = {
+                let mut g = f.lock().unwrap();
+                let hold = g.hold_create.clone();
+                if hold.is_some() {
+                    g.creates_held += 1;
+                }
+                hold
+            };
+            if let Some(n) = hold {
+                n.notified().await;
+                f.lock().unwrap().creates_held -= 1;
+            }
             let id = jb["id"].as_str().unwrap_or("").to_string();
             if !valid_id(&id) {
                 return refuse(StatusCode::BAD_REQUEST, "bad_request", "the id must match ^[a-z0-9][a-z0-9-]{0,39}$");
@@ -916,86 +1053,74 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
                 if g.vms.contains_key(&id) {
                     return Err(error(StatusCode::CONFLICT, "exists", "a guest of this id exists"));
                 }
-                let disk_mib = match jb.get("disk") {
-                    Some(Value::Object(d)) => match (d.get("new_mib").and_then(Value::as_i64), d.get("copy_of").and_then(Value::as_str)) {
-                        (Some(n), None) => n,
-                        (None, Some(src)) => {
-                            let Some(src) = g.vms.get(src).filter(|v| v.state == "stopped") else {
-                                return Err(error(StatusCode::CONFLICT, "conflict", "copy_of must name a stopped guest"));
-                            };
-                            let vm = Vm {
-                                state: "starting".into(),
-                                vcpus,
-                                mem_mib,
-                                disk_mib: src.disk_mib,
-                                fs_mib: 0,
-                                session_start_ms: None,
-                                started_ms: None,
-                                deadline_ms: None,
-                                boot_ms: None,
-                                names: vec![],
-                                any_name: false,
-                                last_end: None,
-                                work: String::new(),
-                                disk_used_base: src.disk_used_base,
-                                ws: clone_ws(&src.ws),
-                                tunnels: vec![],
-                                daemon_entrypoint: None,
-                                bundle: None,
-                                cap_enabled: false,
-                                principal: None,
-                                grants: None,
-                                next_caps: Value::Null,
-                                next_counts_lost: false,
-                                console: vec![],
-                                console_cut: false,
-                            };
-                            // A copy holds the source's turn (its sparse file
-                            // is read), as the runner's `cp` does.
-                            g.vms.insert(id.clone(), vm);
-                            return Ok(());
-                        }
-                        _ => return Err(error(StatusCode::BAD_REQUEST, "bad_request", "disk is {\"new_mib\": n} or {\"copy_of\": \"<id>\"}")),
-                    },
-                    _ => return Err(error(StatusCode::BAD_REQUEST, "bad_request", "disk is required")),
+                // As the runner (docs/runner.md, `POST /v1/vms`; crates/runner/src/runtime.rs,
+                // `create`): a `disk` that is not exactly one of its three shapes is `bad_request`,
+                // with nothing made. Then the size: a new disk's and a grown copy's judged against
+                // `disk_mib_max` (`limit`), a copy's source looked up (`not_found`); then the
+                // room for that size, for every shape (`limit`); then, the source's turn held for
+                // the copy, a source not stopped (`conflict`) and one larger than a grown copy
+                // (`bad_request`).
+                let shape = || {
+                    error(
+                        StatusCode::BAD_REQUEST,
+                        "bad_request",
+                        "disk is {\"new_mib\": n}, {\"copy_of\": \"<id>\"} or {\"copy_of\": \"<id>\", \"new_mib\": n}",
+                    )
                 };
-                if disk_mib > g.limits.disk_mib_max || g.disks_bytes() + (disk_mib << 20) > g.limits.disks_max_bytes {
+                let Some(Value::Object(d)) = jb.get("disk") else {
+                    return Err(shape());
+                };
+                if d.is_empty() || d.keys().any(|k| k != "new_mib" && k != "copy_of") {
+                    return Err(shape());
+                }
+                let new_mib = match d.get("new_mib") {
+                    None => None,
+                    Some(v) => Some(v.as_u64().filter(|n| *n <= u64::from(u32::MAX)).ok_or_else(shape)? as i64),
+                };
+                let copy_of = match d.get("copy_of") {
+                    None => None,
+                    Some(v) => Some(v.as_str().ok_or_else(shape)?.to_string()),
+                };
+                let over_max = |n: i64| n > g.limits.disk_mib_max;
+                let disk_mib = match (new_mib, &copy_of) {
+                    (Some(0), _) => return Err(error(StatusCode::BAD_REQUEST, "bad_request", "disk.new_mib is at least 1")),
+                    (Some(n), _) if over_max(n) => {
+                        return Err(error(StatusCode::TOO_MANY_REQUESTS, "limit", "disk.new_mib over disk_mib_max"));
+                    }
+                    (n, Some(src)) => {
+                        if !valid_id(src) {
+                            return Err(error(StatusCode::BAD_REQUEST, "bad_request", "an id is ^[a-z0-9][a-z0-9-]{0,39}$"));
+                        }
+                        let Some(v) = g.vms.get(src) else {
+                            return Err(error(StatusCode::NOT_FOUND, "not_found", "copy_of names no guest"));
+                        };
+                        n.unwrap_or(v.disk_mib)
+                    }
+                    (Some(n), None) => n,
+                    (None, None) => return Err(shape()),
+                };
+                if g.disks_bytes() + (disk_mib << 20) > g.limits.disks_max_bytes {
                     return Err(error(StatusCode::TOO_MANY_REQUESTS, "limit", "over a limit of this runner"));
                 }
                 if g.free() - (disk_mib << 20) < g.limits.state_reserve_bytes {
                     return Err(error(StatusCode::TOO_MANY_REQUESTS, "limit", "the state filesystem is below its reserve"));
                 }
-                let base = g.disk_used_bytes;
-                g.vms.insert(
-                    id.clone(),
-                    Vm {
-                        state: "starting".into(),
-                        vcpus,
-                        mem_mib,
-                        disk_mib,
-                        fs_mib: 0,
-                        session_start_ms: None,
-                        started_ms: None,
-                        deadline_ms: None,
-                        boot_ms: None,
-                        names: vec![],
-                        any_name: false,
-                        last_end: None,
-                        work: String::new(),
-                        disk_used_base: base,
-                        ws: Workspace::default(),
-                        tunnels: vec![],
-                        daemon_entrypoint: None,
-                        bundle: None,
-                        cap_enabled: false,
-                        principal: None,
-                        grants: None,
-                        next_caps: Value::Null,
-                        next_counts_lost: false,
-                        console: vec![],
-                        console_cut: false,
-                    },
-                );
+                let vm = match &copy_of {
+                    Some(src) => {
+                        // A copy holds the source's turn (its sparse file is read), as the
+                        // runner's `cp` does; a sealed one copies.
+                        let src = &g.vms[src];
+                        if src.state != "stopped" {
+                            return Err(error(StatusCode::CONFLICT, "conflict", "copy_of must name a stopped guest"));
+                        }
+                        if disk_mib < src.disk_mib {
+                            return Err(error(StatusCode::BAD_REQUEST, "bad_request", "the copy is smaller than its source"));
+                        }
+                        Vm::made(vcpus, mem_mib, disk_mib, src.disk_used_base, clone_ws(&src.ws))
+                    }
+                    None => Vm::made(vcpus, mem_mib, disk_mib, g.disk_used_bytes, Workspace::default()),
+                };
+                g.vms.insert(id.clone(), vm);
                 Ok(())
             })();
             match made {
@@ -1005,23 +1130,66 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
         }
         ("GET", ["v1", "vms"]) => {
             let g = f.lock().unwrap();
-            ok(json!({"vms": g.vms.iter().map(|(id, v)| v.obj(id)).collect::<Vec<_>>()}))
+            ok(json!({"vms": g.vms.iter().filter(|(id, _)| !g.unlisted.contains(*id)).map(|(id, v)| v.obj(id)).collect::<Vec<_>>()}))
         }
-        ("GET", ["v1", "vms", id]) => match f.lock().unwrap().vms.get(*id) {
-            Some(vm) => ok(vm.obj(id)),
-            None => refuse(StatusCode::NOT_FOUND, "not_found", "no such guest"),
-        },
+        ("GET", ["v1", "vms", id]) => {
+            let g = f.lock().unwrap();
+            if let Some((st, code)) = g.get_fails.get(*id) {
+                return refuse(StatusCode::from_u16(*st).unwrap(), code, "the fake's GET of this guest fails");
+            }
+            match g.vms.get(*id) {
+                Some(vm) => ok(vm.obj(id)),
+                None => refuse(StatusCode::NOT_FOUND, "not_found", "no such guest"),
+            }
+        }
+        ("POST", ["v1", "vms", id, "seal"]) => {
+            // HS-88 (docs/runner.md, `POST /v1/vms/{id}/seal`): no body, or `{}`; any field is
+            // 400 before anything. A stopped guest is marked; one not stopped is `conflict`;
+            // sealing a sealed one is 200 as before.
+            let mut g = f.lock().unwrap();
+            if g.no_seal {
+                return refuse(StatusCode::NOT_FOUND, "not_found", "no such path");
+            }
+            if !(body.is_empty() || jb.as_object().is_some_and(|o| o.is_empty())) {
+                return refuse(StatusCode::BAD_REQUEST, "bad_request", "the seal takes no fields");
+            }
+            if let Some((st, code)) = g.seal_error.take() {
+                return refuse(StatusCode::from_u16(st).unwrap(), code, "the fake's seal fails");
+            }
+            let lost = std::mem::take(&mut g.seal_fails_after_marking);
+            let Some(vm) = g.vms.get_mut(*id) else {
+                return refuse(StatusCode::NOT_FOUND, "not_found", "no such guest");
+            };
+            if vm.state != "stopped" {
+                return refuse(StatusCode::CONFLICT, "conflict", "a stopped guest alone is sealed");
+            }
+            vm.sealed = true;
+            if lost {
+                return refuse(StatusCode::INTERNAL_SERVER_ERROR, "internal", "the answer was lost");
+            }
+            ok(vm.obj(id))
+        }
         ("POST", ["v1", "vms", id, "start"]) => {
             let vcpus = want_i64(&jb, "vcpus")?;
             let mem_mib = want_i64(&jb, "mem_mib")?;
             let (names, any_name) = want_names(&jb)?;
             let deadline_ms = want_i64(&jb, "deadline_ms")?;
             let boot_opts = want_boot_opts(&jb)?;
+            // As the runner (docs/runner.md, *Sealed guests*): the guest; then what is judged of
+            // the body alone (the sizes, a deadline already past), for a sealed guest as for any;
+            // then a guest not stopped, and a sealed one, are `conflict`; the rest at the boot.
             let checked: Result<(), Response> = {
                 let g = f.lock().unwrap();
+                let lim = &g.limits;
                 match g.vms.get(*id) {
                     None => Err(error(StatusCode::NOT_FOUND, "not_found", "no such guest")),
+                    Some(_) if vcpus <= 0 || mem_mib <= 0 => Err(error(StatusCode::BAD_REQUEST, "bad_request", "vcpus and mem_mib are at least 1")),
+                    Some(_) if vcpus > lim.vcpus_max || mem_mib > lim.mem_mib_max => {
+                        Err(error(StatusCode::TOO_MANY_REQUESTS, "limit", "over a limit of this runner"))
+                    }
+                    Some(_) if deadline_ms <= now_ms() => Err(error(StatusCode::BAD_REQUEST, "bad_request", "the deadline is in the past")),
                     Some(vm) if vm.state != "stopped" => Err(error(StatusCode::CONFLICT, "conflict", "the guest is not stopped")),
+                    Some(vm) if vm.sealed => Err(error(StatusCode::CONFLICT, "conflict", "the guest is sealed")),
                     Some(_) => Ok(()),
                 }
             };
@@ -1124,20 +1292,36 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
             ok(vm.obj(id))
         }
         ("POST", ["v1", "vms", id, "disk"]) => {
+            // As the runner (docs/runner.md, *Sealed guests*): the body's shape, the guest, then
+            // what is judged of the body alone (0 is `bad_request`, over `disk_mib_max` `limit`),
+            // for a sealed guest as for any; then a guest not stopped, and a sealed one, are
+            // `conflict`; then a shrink is `bad_request`, the same size no change, and the room.
             let mut g = f.lock().unwrap();
+            if jb.as_object().is_none_or(|o| o.len() != 1) {
+                return refuse(StatusCode::BAD_REQUEST, "bad_request", "the body is {\"new_mib\": n}");
+            }
             let new_mib = want_i64(&jb, "new_mib")?;
             let lim = g.limits.clone();
             let disks = g.disks_bytes();
             let Some(vm) = g.vms.get_mut(*id) else {
                 return refuse(StatusCode::NOT_FOUND, "not_found", "no such guest");
             };
+            if new_mib <= 0 {
+                return refuse(StatusCode::BAD_REQUEST, "bad_request", "new_mib is at least 1");
+            }
+            if new_mib > lim.disk_mib_max {
+                return refuse(StatusCode::TOO_MANY_REQUESTS, "limit", "new_mib over disk_mib_max");
+            }
             if vm.state != "stopped" {
                 return refuse(StatusCode::CONFLICT, "conflict", "a stopped guest's disk alone grows");
             }
-            if new_mib < vm.disk_mib {
-                return refuse(StatusCode::CONFLICT, "conflict", "a disk grows only");
+            if vm.sealed {
+                return refuse(StatusCode::CONFLICT, "conflict", "the guest is sealed");
             }
-            if new_mib > lim.disk_mib_max || disks - (vm.disk_mib << 20) + (new_mib << 20) > lim.disks_max_bytes {
+            if new_mib < vm.disk_mib {
+                return refuse(StatusCode::BAD_REQUEST, "bad_request", "a disk only grows");
+            }
+            if disks - (vm.disk_mib << 20) + (new_mib << 20) > lim.disks_max_bytes {
                 return refuse(StatusCode::TOO_MANY_REQUESTS, "limit", "over a limit of this runner");
             }
             vm.disk_mib = new_mib;

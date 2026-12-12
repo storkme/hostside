@@ -5,7 +5,7 @@
 
 pub mod fake_runner;
 #[allow(unused_imports)]
-pub use fake_runner::{Fake, FakeRef, FrameRec, Program, Recorded, Vm};
+pub use fake_runner::{Fake, FakeRef, FrameRec, Hold, Program, Recorded, Vm};
 
 use axum::body::Bytes;
 use axum::http::HeaderMap;

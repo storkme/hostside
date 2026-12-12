@@ -311,6 +311,9 @@ fn what(r: &AuditRow) -> String {
             if let Some(from) = d["from"].as_str() {
                 out += &format!(", from {}", clean(from));
             }
+            if let Some(env) = d.get("environment") {
+                out += &format!(", from environment {} build {}", text(&env["name"]), text(&env["build"]));
+            }
             let env = names(&d["env_names"]);
             if !env.is_empty() {
                 out += &format!(", env {env}");
@@ -335,6 +338,25 @@ fn what(r: &AuditRow) -> String {
             out
         }
         kind::RELEASE => format!("hold released{}", if d["by"] == "control" { " (by control)" } else { "" }),
+        kind::ENVIRONMENT_PUT => {
+            let mut out = format!("environment {} build {}", text(&d["environment"]), text(&d["build"]));
+            if let Some(old) = d.get("replaced") {
+                out += &format!(", replaced build {}", text(old));
+            }
+            if let Some(from) = d.get("from") {
+                out += &format!(", from {} build {}", text(&from["name"]), text(&from["build"]));
+            }
+            if d["recipe"] == true {
+                out += ", recipe";
+            }
+            out
+        }
+        kind::ENVIRONMENT_DELETE => format!(
+            "environment {} build {}{}",
+            text(&d["environment"]),
+            text(&d["build"]),
+            if d["by"] == "control" { " (by control)" } else { "" }
+        ),
         kind::RESUME => {
             let mut out = format!("was {}, profile {}", text(&d["was"]), text(&d["profile"]));
             if let Some(mb) = d["disk_mb"].as_i64() {
@@ -537,8 +559,59 @@ pub fn ps_text(conn: &Connection, cfg: &Config, live: &BTreeMap<String, Result<B
             cmds,
         ));
     }
+    // Under each client, after its sandboxes: its environments, then its disks awaiting
+    // deletion (SPEC.md, *The admin commands*). A database from before them has neither.
+    let mut after: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    if has_table(conn, "environments")? {
+        type Environment = (String, String, i64, i64, String, String);
+        let mut st = conn
+            .prepare("SELECT client, name, build, disk_mb, runner, vm_id FROM environments ORDER BY client, name")
+            .map_err(|e| e.to_string())?;
+        let envs: Vec<Environment> = st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<_, _>>()
+            .map_err(|e| e.to_string())?;
+        for (client, name, build, disk, runner, vm) in envs {
+            let runner_says = match live.get(&runner) {
+                Some(Ok(guests)) => match guests.get(&vm) {
+                    Some(g) => format!("{}, {} MiB used", if g.sealed { "sealed".to_string() } else { clean(&g.state) }, g.disk_used_bytes >> 20),
+                    None => "missing".into(),
+                },
+                Some(Err(_)) => "?".into(),
+                None => "-".into(),
+            };
+            after.entry(client.clone()).or_default().push(format!(
+                "  environment {}/{}  build {build}  {disk} MiB  {runner_says}",
+                clean(&client),
+                clean(&name)
+            ));
+        }
+    }
+    if has_table(conn, "disks_to_delete")? {
+        let mut st = conn
+            .prepare("SELECT client, vm_id, runner, since_ms FROM disks_to_delete ORDER BY client, since_ms, vm_id")
+            .map_err(|e| e.to_string())?;
+        let owed: Vec<(String, String, String, i64)> = st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<_, _>>()
+            .map_err(|e| e.to_string())?;
+        for (client, vm, runner, since) in owed {
+            after.entry(client.clone()).or_default().push(format!(
+                "  disk awaiting deletion {} on {}, for {}",
+                clean(&vm),
+                clean(&runner),
+                duration((now_ms - since).max(0))
+            ));
+        }
+    }
     if lines.is_empty() {
         out += "no sandboxes\n";
+        for l in after.values().flatten() {
+            out += l;
+            out.push('\n');
+        }
     } else {
         let width = |i: usize| lines.iter().map(|(l, _)| l[i].chars().count()).chain([head[i].len()]).max().unwrap_or(0);
         let w: Vec<usize> = (0..8).map(width).collect();
@@ -550,13 +623,33 @@ pub fn ps_text(conn: &Connection, cfg: &Config, live: &BTreeMap<String, Result<B
             s + &l[8] + "\n"
         };
         out += &row(&head);
-        for (l, cmds) in &lines {
+        // Rows come by client; a client's environment and disk lines follow its last row, and a
+        // client with none of its sandboxes listed has its lines in its place among them.
+        let flush = |out: &mut String, upto: Option<&str>, after: &mut BTreeMap<String, Vec<String>>| {
+            let due: Vec<String> = after.keys().filter(|c| upto.is_none_or(|u| c.as_str() < u)).cloned().collect();
+            for c in due {
+                for l in after.remove(&c).unwrap_or_default() {
+                    *out += &l;
+                    out.push('\n');
+                }
+            }
+        };
+        for (i, (client, (l, cmds))) in rows.iter().map(|r| &r.1).zip(&lines).enumerate() {
+            flush(&mut out, Some(client), &mut after);
             out += &row(l);
             for c in cmds {
                 out += c;
                 out.push('\n');
             }
+            let last = rows.get(i + 1).is_none_or(|n| &n.1 != client);
+            if last {
+                for l in after.remove(client).unwrap_or_default() {
+                    out += &l;
+                    out.push('\n');
+                }
+            }
         }
+        flush(&mut out, None, &mut after);
     }
     for name in cfg.runners.keys() {
         out += &match live.get(name) {

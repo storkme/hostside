@@ -51,6 +51,9 @@ pub enum DiskSpec {
     New(u32),
     /// A copy of a stopped guest's.
     CopyOf(String),
+    /// A copy of a stopped guest's, grown to so many MiB before the boot (HS-88): the disk is
+    /// admitted at that size, and a source larger than it is `bad_request`.
+    GrownCopyOf(String, u32),
 }
 
 #[derive(Clone, Debug)]
@@ -103,6 +106,8 @@ pub struct Health {
     pub mem_available_bytes: u64,
     /// Whether `/dev/kvm` is a character device: no sandbox starts without it.
     pub kvm: bool,
+    /// The hash of the image file now (docs/runner.md, *The image*), null when it cannot be hashed.
+    pub image: Option<String>,
 }
 
 pub struct Runtime {
@@ -119,6 +124,8 @@ pub struct Runtime {
     /// The pool of deleted guests' consoles (`kept.rs`): held by every keep, trim and read of
     /// it, so none of them crosses another.
     kept: Mutex<()>,
+    /// The image's hash and the identity it was made at (`image.rs`).
+    pub image: crate::image::ImageHash,
 }
 
 /// The slots (uids and CIDs) and the memory budget their holders have taken: one lock, so a
@@ -245,34 +252,64 @@ impl Guest {
         GuestView { meta, disk_used_bytes: self.disk_used_bytes() }
     }
 
-    /// Writes `meta.json` whole, by a rename. One write at a time per guest, the record read
-    /// under the same lock: whoever renames last renames the latest record. Each write has a
-    /// temporary file of its own.
-    pub fn persist(&self) {
-        let _one = self.persisting.lock().unwrap();
-        let meta = self.meta();
+    /// Writes `record` as `meta.json`, whole, by a rename of a temporary file of this write's
+    /// own (0600 from its first instant, whatever the umask: the record holds a session's
+    /// names). The caller holds `persisting`. A failed write removes its temporary file.
+    fn write_record(&self, record: &Meta) -> std::io::Result<()> {
         let n = PERSIST_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp = self.dir.join(format!(".meta.{}.{n}.json", std::process::id()));
-        let text = serde_json::to_vec_pretty(&meta).expect("meta.json serializes");
+        let text = serde_json::to_vec_pretty(record).expect("meta.json serializes");
         let write = || -> std::io::Result<()> {
             use std::io::Write as _;
             use std::os::unix::fs::OpenOptionsExt as _;
-            // 0600 from its first instant, whatever the umask: the record holds a session's names.
             let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
             f.write_all(&text)?;
             drop(f);
             std::fs::rename(&tmp, self.dir.join("meta.json"))
         };
-        if let Err(e) = write() {
+        let result = write();
+        if result.is_err() {
             let _ = std::fs::remove_file(&tmp);
+        }
+        result
+    }
+
+    /// Writes `meta.json` whole, by a rename. One write at a time per guest, the record read
+    /// under the same lock: whoever renames last renames the latest record. Each write has a
+    /// temporary file of its own. A failure is logged, and the caller goes on.
+    pub fn persist(&self) {
+        let _one = self.persisting.lock().unwrap();
+        let meta = self.meta();
+        if let Err(e) = self.write_record(&meta) {
             tracing::error!(id = %self.id, error = %e, "meta.json not written");
         }
+    }
+
+    /// The seal's write (docs/runner.md, *Sealed guests*): the record with `sealed` written
+    /// first, and only once that write has succeeded is the guest sealed in memory. Under the
+    /// same lock as `persist`, held to the end: a record written after this one is read from a
+    /// guest that is sealed, and one written before it was renamed before. A failure marks
+    /// nothing. A guest already sealed writes nothing.
+    pub fn seal_durably(&self, disk_size_bytes: u64) -> std::io::Result<()> {
+        let _one = self.persisting.lock().unwrap();
+        let mut record = self.meta();
+        if record.sealed {
+            return Ok(());
+        }
+        record.sealed = true;
+        record.disk_size_bytes = disk_size_bytes;
+        self.write_record(&record)?;
+        let mut m = self.meta.lock().unwrap();
+        m.sealed = true;
+        m.disk_size_bytes = disk_size_bytes;
+        Ok(())
     }
 }
 
 impl Runtime {
     /// The runtime over an empty state directory; `reconcile` finds what the last runner left.
     pub fn new(cfg: Arc<Config>, launcher: Arc<dyn Launcher>, cg: Option<Cgroups>) -> Arc<Runtime> {
+        let image_path = cfg.image.clone();
         let slots = Slots { holder: vec![None; cfg.slots as usize], cost: vec![0; cfg.slots as usize] };
         let cap_registry = cfg
             .cap_register_sock
@@ -287,6 +324,7 @@ impl Runtime {
             slots: Mutex::new(slots),
             reserved: std::sync::Mutex::new(0),
             kept: Mutex::new(()),
+            image: crate::image::ImageHash::new(image_path),
         })
     }
 
@@ -404,7 +442,8 @@ impl Runtime {
 
     // ---------------------------------------------------------------- health, list
 
-    pub fn health(&self) -> Health {
+    pub async fn health(&self) -> Health {
+        let image = self.image.current().await;
         let guests = self.guests();
         let running = guests.iter().filter(|g| g.state() != State::Stopped).count();
         let state_free = crate::linux::statfs_available(&self.cfg.state_dir).unwrap_or(0);
@@ -423,6 +462,7 @@ impl Runtime {
             disks_bytes: guests.iter().map(|g| g.meta().disk_size_bytes).sum(),
             mem_available_bytes: mem,
             kvm: crate::linux::kvm_present(),
+            image,
         }
     }
 
@@ -522,7 +562,7 @@ impl Runtime {
     }
 
     /// `cp --reflink=auto --sparse=always` of a stopped guest's disk, holding its turn for the copy.
-    async fn copy_disk(&self, source_id: &str, to: &Path) -> Result<u64, ApiError> {
+    async fn copy_disk(&self, source_id: &str, to: &Path, grow_to: Option<u64>) -> Result<u64, ApiError> {
         let src = self.get(source_id)?;
         let _turn = self.turn_of(&src).await?;
         if src.state() != State::Stopped {
@@ -533,7 +573,15 @@ impl Runtime {
             return Err(ApiError::conflict("a process of the source's last session survived SIGKILL: its disk is not copied until the runner restarts"));
         }
         let from = src.disk.clone();
-        let size = src.meta().disk_size_bytes;
+        // The file is the truth: a record can say less than it holds (a growth whose record
+        // write failed). Read under the source's turn, nothing else changes the file.
+        let mut size = std::fs::metadata(&from).map_err(|e| ApiError::internal(format!("the source's disk: {e}")))?.len();
+        if let Some(new_size) = grow_to {
+            // Judged before a byte is copied; a copy is never cut below the bytes it holds.
+            if size > new_size {
+                return Err(ApiError::bad_request(format!("the copy is smaller than its source: the source is {} MiB", size.div_ceil(1 << 20))));
+            }
+        }
         let mut cmd = tokio::process::Command::new("cp");
         cmd.arg("--reflink=auto").arg("--sparse=always").arg(&from).arg(to);
         cmd.kill_on_drop(true); // a copy that outlives its limit is killed, not left to fill the disk
@@ -543,6 +591,14 @@ impl Runtime {
             Ok(Ok(out)) => return Err(ApiError::internal(format!("cp ended {}: {}", out.status, String::from_utf8_lossy(&out.stderr).trim()))),
             Ok(Err(e)) => return Err(ApiError::internal(format!("cp: {e}"))),
             Err(_) => return Err(ApiError::internal("cp did not end within 600 s: killed")),
+        }
+        if let Some(new_size) = grow_to {
+            // Sparse truncate, before the boot: the record's size is the final one.
+            if new_size > size {
+                let f = std::fs::OpenOptions::new().write(true).open(to).map_err(|e| ApiError::internal(format!("the disk: {e}")))?;
+                f.set_len(new_size).map_err(|e| ApiError::internal(format!("the disk's size: {e}")))?;
+            }
+            size = new_size;
         }
         Jail::park_disk(to).map_err(|e| ApiError::internal(format!("the disk's mode: {e}")))?;
         Ok(size)
@@ -555,7 +611,8 @@ impl Runtime {
                 Self::make_blank_disk(to, size)?;
                 Ok(size)
             }
-            DiskSpec::CopyOf(src) => self.copy_disk(src, to).await,
+            DiskSpec::CopyOf(src) => self.copy_disk(src, to, None).await,
+            DiskSpec::GrownCopyOf(src, mib) => self.copy_disk(src, to, Some(*mib as u64 * 1024 * 1024)).await,
         }
     }
 
@@ -644,9 +701,11 @@ impl Runtime {
             bundle,
             cap_enabled,
             console_lock: guest.console_lock.clone(),
+            image: &self.cfg.image,
             fresh_console,
         };
         let booted = self.launcher.boot(req).await?;
+        let booted_image = booted.image.clone();
         let session = guest.meta().session.unwrap_or(0) + 1;
         let (deadline_tx, deadline_rx) = watch::channel(deadline);
         let (done_tx, done_rx) = watch::channel(false);
@@ -672,10 +731,37 @@ impl Runtime {
             m.work = booted.work.map(str::to_string);
             m.deadline_ms = Some(deadline_ms_of(deadline));
             m.last_cpu_usec = Some(0);
+            // The previous boot's image goes now: it is not this guest's, and the new one is
+            // set below, once its hash is known.
+            m.image = None;
         });
         *guest.live.lock().unwrap() = Some(live.clone());
         guest.persist();
         tokio::spawn(guest_task(self.clone(), guest.clone(), live, deadline_rx, done_rx));
+        // The guest's `image` is the hash of the file its jail linked: the kept hash when the
+        // link's identity is the one hashed, else the link hashed (`image.rs`). It is found
+        // after the deadline is armed and the record says `running`, so the wait for a hash
+        // delays nothing of the guest's enforcement; and it is waited for no longer than the
+        // deadline (a hash that is not done by then leaves `image` null, and goes on for the
+        // next boot). A launcher that could not say what it linked, or a file that cannot be
+        // hashed, leaves it null: never a guess from the configured path.
+        let image = match &booted_image {
+            Some(linked) => match tokio::time::timeout_at(deadline, self.image.of_linked(linked)).await {
+                Ok(hash) => hash,
+                Err(_) => {
+                    tracing::warn!(id = %guest.id, "the image's hash was not done by the guest's deadline: its image is null");
+                    None
+                }
+            },
+            None => {
+                tracing::warn!(id = %guest.id, "the launcher could not read the image its jail linked: the guest's image is null");
+                None
+            }
+        };
+        if image.is_some() {
+            guest.update(|m| m.image = image);
+            guest.persist();
+        }
         Ok(())
     }
 
@@ -732,6 +818,21 @@ impl Runtime {
                     return Err(ApiError::bad_request("an id is ^[a-z0-9][a-z0-9-]{0,39}$"));
                 }
                 self.get(src)?.meta().disk_size_bytes
+            }
+            DiskSpec::GrownCopyOf(src, mib) => {
+                if *mib == 0 {
+                    return Err(ApiError::bad_request("disk.new_mib is at least 1"));
+                }
+                if *mib > self.cfg.limits.disk_mib_max {
+                    return Err(ApiError::limit(format!("disk.new_mib over disk_mib_max ({})", self.cfg.limits.disk_mib_max)));
+                }
+                if !valid_id(src) {
+                    return Err(ApiError::bad_request("an id is ^[a-z0-9][a-z0-9-]{0,39}$"));
+                }
+                // A source that is not there is `not_found`, with nothing made; its size is
+                // judged under its turn, at the copy.
+                self.get(src)?;
+                *mib as u64 * 1024 * 1024
             }
         };
         let dir = self.cfg.state_dir.join("vms").join(&req.id);
@@ -916,6 +1017,11 @@ impl Runtime {
         match guest.state() {
             State::Stopped => {}
             State::Starting | State::Running | State::Stopping => return Err(ApiError::conflict(format!("the guest is {}", state_word(guest.state())))),
+        }
+        // Before anything judged against the guest (a deadline that passed in the wait, the
+        // lifetime, the slots): a sealed guest never starts again.
+        if guest.meta().sealed {
+            return Err(ApiError::conflict("the guest is sealed: it never starts again"));
         }
         if Instant::now() >= deadline {
             return Err(ApiError::bad_request("the deadline is in the past"));
@@ -1416,6 +1522,40 @@ impl Runtime {
     /// Step 3: grows a stopped guest's disk (a sparse truncate); never shrinks it. Within
     /// `disk_mib_max`, and the growth within `disks_max_bytes`. The guest's filesystem is
     /// grown by the agent at its next boot (engine.md: `resize2fs` when the device is larger).
+    /// `POST /v1/vms/{id}/seal` (HS-88, docs/runner.md *Sealed guests*): a stopped guest's
+    /// disk becomes a starting point that never boots again. Under the guest's turn; durable
+    /// or not done: the record is written with the mark first, and only a write that succeeded
+    /// marks the guest in memory and answers.
+    pub async fn seal(&self, id: &str) -> Result<GuestView, ApiError> {
+        let guest = self.get(id)?;
+        let _turn = self.turn_of(&guest).await?;
+        match guest.state() {
+            State::Stopped => {}
+            State::Starting | State::Running | State::Stopping => return Err(ApiError::conflict(format!("the guest is {}", state_word(guest.state())))),
+        }
+        if self.slot_kept_by(id) {
+            return Err(ApiError::conflict("a process of this guest's last session survived SIGKILL: it is not sealed until the runner restarts"));
+        }
+        if guest.meta().sealed {
+            return Ok(guest.view());
+        }
+        // The record is made to say what the file holds, in the same write: the broker takes an
+        // environment's size from this answer.
+        let real = match std::fs::metadata(&guest.disk) {
+            Ok(m) => m.len(),
+            Err(e) => {
+                tracing::error!(id, error = %e, "the disk's length could not be read: nothing is sealed");
+                return Err(ApiError::internal(format!("the disk: {e}")));
+            }
+        };
+        if let Err(e) = guest.seal_durably(real) {
+            tracing::error!(id, error = %e, "the seal's record was not written: nothing is sealed");
+            return Err(ApiError::internal(format!("the record: {e}")));
+        }
+        tracing::info!(id, "sealed");
+        Ok(guest.view())
+    }
+
     pub async fn grow_disk(&self, id: &str, new_mib: u32) -> Result<GuestView, ApiError> {
         let guest = self.get(id)?;
         if new_mib == 0 {
@@ -1428,6 +1568,9 @@ impl Runtime {
         match guest.state() {
             State::Stopped => {}
             State::Starting | State::Running | State::Stopping => return Err(ApiError::conflict(format!("the guest is {}", state_word(guest.state())))),
+        }
+        if guest.meta().sealed {
+            return Err(ApiError::conflict("the guest is sealed: its disk is not grown"));
         }
         if self.slot_kept_by(id) {
             // Stopped in the record, but a process of its last session lives and has the disk open.
@@ -1649,6 +1792,14 @@ impl Runtime {
             }
             if let Err(e) = Jail::park_disk(&disk) {
                 tracing::warn!(id, error = %e, "the disk was not taken back");
+            }
+            // A growth whose record could not be written leaves the file longer than the record:
+            // the file is the truth.
+            if let Ok(m) = std::fs::metadata(&disk) {
+                if m.len() > meta.disk_size_bytes {
+                    tracing::warn!(id, recorded = meta.disk_size_bytes, file = m.len(), "the disk is longer than its record says: the record takes the file's length");
+                    meta.disk_size_bytes = m.len();
+                }
             }
             let g = Guest::new(id, dir.clone(), meta);
             g.persist();
@@ -2128,6 +2279,59 @@ mod tests {
         assert_eq!(std::fs::metadata(&new.disk).unwrap().len(), 64 << 20, "its disk is untouched");
         assert!(rt.get("copy").is_err() && !dir.path().join("vms/copy").exists(), "the copy is undone");
         assert_eq!(rt.slots_free(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn linked_identity_differs_hash_again() {
+        // The jail links a file that is not the configured one (the configured image was replaced
+        // between its hash and its link): the guest's `image` is the hash of the linked file,
+        // and health's is the configured file's. A link whose identity is the one hashed takes
+        // the hash kept, with no hash made.
+        use sha2::{Digest, Sha256};
+        let hex = |b: &[u8]| -> String { Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect() };
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("image.ext4");
+        let linked = dir.path().join("linked.ext4");
+        std::fs::write(&image, b"image A").unwrap();
+        std::fs::write(&linked, b"the file the jail linked, which is another").unwrap();
+        let mut cfg = Config::for_tests(dir.path().join("state"), dir.path().join("api.sock"), Default::default());
+        cfg.image = image.clone();
+        cfg.slots = 4;
+        cfg.limits.mem_budget_mib = 1 << 20;
+        std::fs::create_dir_all(&cfg.state_dir).unwrap();
+        let fake = Arc::new(crate::launcher::FakeLauncher::new());
+        let rt = Runtime::new(Arc::new(cfg), fake.clone(), None);
+        rt.reconcile();
+        let req = |id: &str| CreateReq {
+            id: id.into(),
+            vcpus: 1,
+            mem_mib: 512,
+            disk: DiskSpec::New(8),
+            policy: Policy::default(),
+            deadline_ms: now_ms() + 60_000,
+            daemon_entrypoint: None,
+            bundle: None,
+            cap_enabled: false,
+            principal: None,
+            grants: serde_json::Value::Null,
+        };
+        let made = rt.image.made();
+        assert_eq!(rt.create(req("a")).await.unwrap().meta.image, Some(hex(b"image A")));
+        assert_eq!(rt.image.made(), made, "the identity held: the hash kept, none made");
+        fake.set(|b| b.linked_path = Some(linked.clone()));
+        assert_eq!(rt.create(req("b")).await.unwrap().meta.image, Some(hex(b"the file the jail linked, which is another")));
+        assert_eq!(rt.image.made(), made + 1, "hashed again at the boot, once");
+        // The configured file is replaced after that boot's image was chosen.
+        let other = dir.path().join("image.new");
+        std::fs::write(&other, b"image C, replaced afterwards").unwrap();
+        std::fs::rename(&other, &image).unwrap();
+        assert_eq!(rt.health().await.image, Some(hex(b"image C, replaced afterwards")), "health: the configured file's");
+        assert_eq!(rt.get("b").unwrap().meta().image, Some(hex(b"the file the jail linked, which is another")), "the guest: the linked file's");
+        // A launcher that cannot say what it linked: the guest's image is null, never a guess.
+        fake.set(|b| {
+            b.linked_path = Some(dir.path().join("not-there"));
+        });
+        assert_eq!(rt.create(req("c")).await.unwrap().meta.image, None);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

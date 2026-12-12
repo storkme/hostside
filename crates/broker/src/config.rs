@@ -285,6 +285,10 @@ pub struct ClientCfg {
     /// instead of against `max_persistent`. 4 when absent; 0 means the client cannot protect.
     #[serde(default = "default_protected_max")]
     pub protected_max: i64,
+    /// How many environments this client may hold (SPEC.md, *Environments*). Absent: 0, none.
+    /// Above 0 only with `persistent_allowed` (making one needs a kept sandbox): `validate`.
+    #[serde(default)]
+    pub environments_max: Option<u32>,
     /// A session's whole lifetime, extends included. 30 min when absent
     /// (2026-12-06).
     #[serde(default = "default_timeout_max_ms")]
@@ -545,6 +549,16 @@ impl ClientCfg {
     pub fn timeout_default(&self) -> u64 {
         self.timeout_default_ms
             .unwrap_or_else(|| self.timeout_max_ms.min(DEFAULT_CREATE_TIMEOUT_MS))
+    }
+
+    /// How many environments this client may hold: its `environments_max`, 0 when absent, and 0
+    /// for a client that may not keep sandboxes (SPEC.md, *Caps and accounting*).
+    pub fn environments_max(&self) -> i64 {
+        if self.persistent_allowed {
+            i64::from(self.environments_max.unwrap_or(0))
+        } else {
+            0
+        }
     }
 
     /// Sorted, deduplicated grant names from `default_grant_set` if configured, else empty.
@@ -1120,8 +1134,10 @@ impl Config {
             let a = &self.clients[client];
             // Protected sandboxes count against `protected_max`, not `max_persistent`, but
             // hold a disk all the same: the derived bound has room for both.
+            // An environment holds a disk too (SPEC.md, *Caps and accounting*).
             a.max_persistent
                 + if a.persistent_allowed { a.protected_max.max(0) } else { 0 }
+                + a.environments_max()
                 + self.budget(client).max_running.unwrap_or(UNCAPPED_RUNNING)
         })
     }
@@ -1240,6 +1256,11 @@ impl Config {
             if !a.persistent_allowed && a.max_persistent > 0 {
                 p.push(format!(
                     "client {name}: max_persistent set but persistence not allowed"
+                ));
+            }
+            if !a.persistent_allowed && a.environments_max.is_some_and(|n| n > 0) {
+                p.push(format!(
+                    "client {name}: environments_max above 0 needs persistent_allowed"
                 ));
             }
             for (what, max, default) in [
@@ -1685,6 +1706,27 @@ mod tests {
         let bad = Config::parse(&with("protected_max = -1")).unwrap_err().to_string();
         assert!(bad.contains("protected_max"), "{bad}");
         assert!(Config::parse(&with("protected_max = \"4\"")).is_err());
+    }
+
+    /// HS-88: `environments_max` is 0 when absent, adds to the derived `workspaces_max` for a
+    /// client that may keep sandboxes, and above 0 needs `persistent_allowed`.
+    #[test]
+    fn environments_max_needs_persistence() {
+        let with = |extra: &str| BASE.replacen("[clients.assistant]\n", &format!("[clients.assistant]\n{extra}\n"), 1);
+        let base = Config::parse(&with("persistent_allowed = true\nmax_persistent = 2")).unwrap();
+        assert_eq!(base.clients["assistant"].environments_max, None);
+        assert_eq!(base.clients["assistant"].environments_max(), 0, "absent: none");
+        assert_eq!(base.workspaces_max("assistant"), 2 + 4 + 8, "nothing added for none");
+        let two = Config::parse(&with("persistent_allowed = true\nmax_persistent = 2\nenvironments_max = 2")).unwrap();
+        assert_eq!(two.clients["assistant"].environments_max(), 2);
+        assert_eq!(two.workspaces_max("assistant"), 2 + 4 + 2 + 8, "kept + protected + environments + running");
+        let fixed = Config::parse(&with("persistent_allowed = true\nenvironments_max = 2\nworkspaces_max = 3")).unwrap();
+        assert_eq!(fixed.workspaces_max("assistant"), 3, "an explicit workspaces_max stays what it says");
+        let zero = Config::parse(&with("environments_max = 0")).unwrap();
+        assert_eq!(zero.clients["assistant"].environments_max(), 0, "0 without persistence is allowed");
+        let bad = Config::parse(&with("environments_max = 1")).unwrap_err().to_string();
+        assert!(bad.contains("client assistant: environments_max above 0 needs persistent_allowed"), "{bad}");
+        assert!(Config::parse(&with("persistent_allowed = true\nenvironments_max = -1")).is_err(), "never below 0");
     }
 
     #[test]

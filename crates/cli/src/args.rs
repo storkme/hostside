@@ -199,6 +199,16 @@ pub struct NewOpts {
     keep: bool,
 
     #[arg(
+        long = "no-keep",
+        conflicts_with_all = ["keep", "keep_for_ms"],
+        help = "not kept, whatever an environment's default says",
+        long_help = "Not a persistent sandbox: sends \"persistent\": false, so a sandbox made \
+                     from an environment whose default keeps is not kept, and has no expiry for \
+                     a workspace. Not with --keep or --keep-for."
+    )]
+    no_keep: bool,
+
+    #[arg(
         long = "keep-for",
         value_name = "DURATION",
         value_parser = duration_ms,
@@ -294,10 +304,25 @@ pub struct NewOpts {
         value_name = "BOX",
         help = "start from a copy of one of your stopped kept sandboxes",
         long_help = "The new sandbox starts from a copy of that sandbox's workspace, rather \
-                     than an empty one: one of yours, kept and stopped. Given with --git, the \
-                     one that comes last wins."
+                     than an empty one: one of yours, kept and stopped. Of --git, --from and \
+                     --environment, the one that comes last wins."
     )]
     from: Option<String>,
+
+    #[arg(
+        long,
+        value_name = "NAME",
+        value_parser = environment_name,
+        help = "start from a copy of one of your environments, with its defaults",
+        long_help = "The new sandbox starts from a copy of that environment's disk, with the \
+                     environment's defaults (profile, grants, sizes, keeping, timeout) for \
+                     everything you do not give. `hostside environment ls` lists yours. Of \
+                     --git, --from and --environment, the one that comes last wins. --disk is \
+                     at least the environment's size: a larger one grows the copy, a smaller \
+                     one is broker_bad_request. An environment you do not have is \
+                     broker_not_found."
+    )]
+    environment: Option<String>,
 }
 
 /// What `run` and `shell` take: the sandbox, and the options of the command to run there.
@@ -408,8 +433,8 @@ pub enum Commands {
                       that decides which profile moves it allows, its network profiles, its \
                       grants and grant sets, and its caps (how many sandboxes run at once, \
                       vCPUs, memory and disk a sandbox, the session's and the extend's \
-                      maximum, upload and output caps, kept and protected sandboxes) beside what it has \
-                      used. `hostside extend` with no duration takes the extend cap from \
+                      maximum, upload and output caps, kept and protected sandboxes, and how many \
+                      environments you hold and the most you may) beside what it has used. `hostside extend` with no duration takes the extend cap from \
                       here.\n\
                       \n\
                       hostside status",
@@ -433,8 +458,15 @@ pub enum Commands {
                       \n\
                       With --git, a public repository is cloned into /work/sandbox. With \
                       --from, the sandbox starts from a copy of one of your stopped kept \
-                      sandboxes. --grant, --grant-set and --no-grants are one choice; --rev \
-                      and --depth go with --git.",
+                      sandboxes. With --environment, it starts from a copy of one of your \
+                      environments (`hostside environment ls`), with that environment's \
+                      defaults for whatever you do not give; a flag you give replaces the \
+                      default for it. --keep, --no-keep and --keep-for take nothing of the \
+                      default's keeping, so --keep-for alone is a sandbox that is not kept, \
+                      which the broker refuses (give --keep --keep-for 2d); any grant option \
+                      takes nothing of the default's grants. Of --git, --from and \
+                      --environment, the one that comes last wins. --grant, --grant-set and \
+                      --no-grants are one choice; --rev and --depth go with --git.",
         after_long_help = "Exit status: 0, the name on stdout; 1 the broker refused (the \
                           running cap, an unknown profile, a failed clone), or could not be \
                           reached; 2 a usage error."
@@ -814,6 +846,28 @@ pub enum Commands {
     },
 
     #[command(
+        about = "Your environments: save a sandbox as one, list, show, remove",
+        long_about = "Your environments, each a named starting point for sandboxes: a \
+                      workspace disk with the defaults of the sandboxes made from it \
+                      (`hostside new --environment NAME`). The noun is spelled out because \
+                      `--env` sets a variable. `environment save NAME BOX` makes one from a \
+                      stopped kept sandbox, `environment ls` lists them, `environment show \
+                      NAME` prints one and `environment rm NAME` deletes it. Each has its own \
+                      help: `hostside environment save --eli5`.\n\
+                      \n\
+                      hostside environment save rust-base sw-dev-1\n\
+                      hostside environment ls\n\
+                      hostside new --environment rust-base",
+        after_long_help = "Exit status: 0; 1 the broker refused, or could not be reached; 2 a \
+                          usage error (no subcommand included).",
+        subcommand_required = true
+    )]
+    Environment {
+        #[command(subcommand)]
+        cmd: EnvCommands,
+    },
+
+    #[command(
         about = "A local listener that reaches a port or a socket in the sandbox",
         long_about = "A local listener whose every connection is a stream of its own to \
                       TARGET in the sandbox: a TCP port on the guest's loopback (neither \
@@ -952,6 +1006,180 @@ pub enum Commands {
     },
 }
 
+/// The commands under `environment`.
+#[derive(Subcommand, Debug, PartialEq)]
+pub enum EnvCommands {
+    #[command(
+        about = "Make an environment from a stopped kept sandbox, or replace one",
+        long_about = "Makes the environment NAME from BOX, a stopped kept sandbox of yours, or \
+                      replaces the one of that name. Nothing is copied: the sandbox's workspace \
+                      becomes the environment's disk, and the sandbox is deleted. The options \
+                      are the defaults of the sandboxes made from it, each sent only when \
+                      given; without a grant option they get your client's default grant set \
+                      (under `tighten-only`, from a sandbox with no grants, that can be \
+                      refused as broker_widen, and --no-grants is the way through). Prints one \
+                      line: the name, its build and whether it was made or replaced \
+                      (`rust-base  build 7  made`); with --json, the environment as it \
+                      came.\n\
+                      \n\
+                      hostside stop sw-dev-1\n\
+                      hostside environment save rust-base sw-dev-1 --profile deps-rust --no-grants --mem 1536M\n\
+                      \n\
+                      Watch for: a refusal other than broker_upstream or broker_internal \
+                      means this attempt sealed nothing, and the sandbox is as it was and \
+                      still resumes. broker_upstream and broker_internal mean the broker may \
+                      have sealed the sandbox's disk and not made the environment: such a \
+                      sandbox will not resume (broker_refused). Send `save` again to finish \
+                      it, or delete the sandbox (`hostside rm BOX`). If hostside loses the \
+                      answer, send it again too: once the first has landed it is \
+                      broker_not_owner (the sandbox is gone), and `hostside environment show \
+                      NAME` names the sandbox it was made from.",
+        after_long_help = "Exit status: 0; 1 the broker refused, or could not be reached; 2 a \
+                          usage error. stdout: one line (with --json, the environment as it \
+                          came)."
+    )]
+    Save(EnvSaveOpts),
+
+    #[command(
+        about = "Your environments: name, build, disk, stale, built, built on",
+        long_about = "Lists your environments, one line each: name, build, disk (used and \
+                      size), whether it is stale (`yes`, `no`, or `-` when the broker cannot \
+                      tell), when it was built, and what it was built on (`NAME@BUILD`). With \
+                      none, it says `no environments`.\n\
+                      \n\
+                      hostside environment ls",
+        after_long_help = "Exit status: 0; 1 the broker refused, or could not be reached; 2 a \
+                          usage error. stdout: the table (with --json, the broker's \
+                          `environments` list as it came)."
+    )]
+    Ls,
+
+    #[command(
+        about = "One environment in full: build, disk, base image, defaults",
+        long_about = "One environment, as `key  value` lines: name, build, built, made from, \
+                      built on, base image (its first 12 hex), recipe (its first 12 hex), disk, \
+                      stale, and one line per default (`default profile  deps-rust`).\n\
+                      \n\
+                      hostside environment show rust-base\n\
+                      \n\
+                      An environment you do not have is a refusal: `hostside: \
+                      broker_not_found: ...`, exit 1.",
+        after_long_help = "Exit status: 0; 1 the broker refused, or could not be reached; 2 a \
+                          usage error."
+    )]
+    Show {
+        #[arg(value_name = "NAME", value_parser = environment_name, help = "the environment")]
+        name: String,
+    },
+
+    #[command(
+        about = "Delete an environment and its disk",
+        long_about = "Deletes the environment and its disk, and prints nothing. It waits for \
+                      creates from it already under way. Sandboxes made from it keep their own \
+                      disks.\n\
+                      \n\
+                      hostside environment rm rust-base",
+        after_long_help = "Exit status: 0; 1 the broker refused (an environment you do not \
+                          have is broker_not_found), or could not be reached; 2 a usage error."
+    )]
+    Rm {
+        #[arg(value_name = "NAME", value_parser = environment_name, help = "the environment")]
+        name: String,
+    },
+}
+
+/// `environment save`'s arguments, as clap reads them.
+#[derive(Args, Debug, Default, PartialEq)]
+pub struct EnvSaveOpts {
+    #[arg(value_name = "NAME", value_parser = environment_name, help = "the environment: 1 to 40 of a-z, 0-9 and -")]
+    pub name: String,
+
+    #[arg(value_name = "BOX", help = "the sandbox to make it from (stopped, kept, yours)")]
+    pub sandbox: String,
+
+    #[arg(
+        long,
+        value_name = "NAME",
+        help = "the default network profile of sandboxes made from it",
+        long_help = "The network profile that sandboxes made from this environment get, one \
+                     of your client's. Left out: no default, and a create's own rules."
+    )]
+    pub profile: Option<String>,
+
+    #[command(flatten)]
+    pub grants: GrantArgs,
+
+    #[arg(
+        long,
+        value_name = "N",
+        value_parser = above_zero,
+        help = "the default vCPUs (clamped to the cap)",
+        long_help = "The default virtual CPUs of sandboxes made from it: a whole number above \
+                     zero, clamped to your client's cap for a sandbox."
+    )]
+    pub vcpus: Option<u64>,
+
+    #[arg(
+        long = "mem",
+        value_name = "SIZE",
+        value_parser = mib,
+        help = "the default memory, e.g. 1G (a bare number is MiB)",
+        long_help = "The default memory of sandboxes made from it. A size: 512M, 2G, 1.5GiB, \
+                     all 1024-based; a bare number is MiB. Refused when over your client's cap."
+    )]
+    pub mem_mib: Option<u64>,
+
+    #[arg(
+        long = "timeout",
+        value_name = "DURATION",
+        value_parser = duration_ms,
+        help = "the default session length, e.g. 30m (clamped to the cap)",
+        long_help = "The default session lifetime of sandboxes made from it. A duration: 90 \
+                     (seconds), 30m, 2h, 1h30m. Clamped to your client's cap."
+    )]
+    pub timeout_ms: Option<u64>,
+
+    #[arg(
+        long,
+        help = "sandboxes made from it are kept by default",
+        long_help = "Sandboxes made from this environment are persistent unless the create \
+                     says --no-keep."
+    )]
+    pub keep: bool,
+
+    #[arg(
+        long = "keep-for",
+        value_name = "DURATION",
+        value_parser = duration_ms,
+        help = "the default for how long a stopped kept workspace lasts",
+        long_help = "The default expiry of a stopped kept workspace of a sandbox made from it. \
+                     A duration: 6h, 2d. Clamped to what your client may have; refused without \
+                     --keep."
+    )]
+    pub keep_for_ms: Option<u64>,
+}
+
+/// `environment save`, checked: only what is given is sent.
+#[derive(Debug, Default, PartialEq)]
+pub struct EnvSave {
+    pub name: String,
+    pub sandbox: String,
+    pub profile: Option<String>,
+    pub grants: Option<GrantSel>,
+    pub vcpus: Option<u64>,
+    pub mem_mib: Option<u64>,
+    pub timeout_ms: Option<u64>,
+    pub keep: bool,
+    pub keep_for_ms: Option<u64>,
+}
+
+impl EnvSaveOpts {
+    fn into_save(self) -> EnvSave {
+        let EnvSaveOpts { name, sandbox, profile, grants, vcpus, mem_mib, timeout_ms, keep, keep_for_ms } = self;
+        EnvSave { name, sandbox, profile, grants: grants.select(), vcpus, mem_mib, timeout_ms, keep, keep_for_ms }
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub enum GrantSel {
     Grants(Vec<String>),
@@ -963,6 +1191,7 @@ pub enum GrantSel {
 pub enum Source {
     Git { url: String, revision: Option<String>, depth: Option<u64> },
     From(String),
+    Environment(String),
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -970,6 +1199,7 @@ pub struct New {
     pub task: Option<String>,
     pub profile: Option<String>,
     pub keep: bool,
+    pub no_keep: bool,
     pub keep_for_ms: Option<u64>,
     pub vcpus: Option<u64>,
     pub mem_mib: Option<u64>,
@@ -1033,6 +1263,10 @@ pub enum Cmd {
     Unprotect { name: String },
     Stop { name: String },
     Rm { name: String },
+    EnvironmentSave(EnvSave),
+    EnvironmentLs,
+    EnvironmentShow { name: String },
+    EnvironmentRm { name: String },
     Forward { name: String, target: Target, listen: Listen },
     Shell(Run),
     Schema,
@@ -1073,6 +1307,22 @@ fn task(s: &str) -> Result<String, String> {
         Ok(s.to_string())
     } else {
         Err("a label is 1 to 32 of a-z, 0-9 and - (the broker's rule: ^[a-z0-9-]{1,32}$)".into())
+    }
+}
+
+/// An environment's name as the broker accepts one (`^[a-z0-9][a-z0-9-]{0,39}$`): 1 to 40
+/// characters, each a lowercase letter, a digit or a hyphen, the first not a hyphen. Checked
+/// here too, wherever a name is taken, so a bad one is a usage error before anything is sent.
+fn is_environment_name(s: &str) -> bool {
+    let b = s.as_bytes();
+    (1..=40).contains(&b.len()) && b[0] != b'-' && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+}
+
+fn environment_name(s: &str) -> Result<String, String> {
+    if is_environment_name(s) {
+        Ok(s.to_string())
+    } else {
+        Err("an environment's name is 1 to 40 of a-z, 0-9 and -, starting with a letter or a digit (the broker's rule: ^[a-z0-9][a-z0-9-]{0,39}$)".into())
     }
 }
 
@@ -1156,6 +1406,7 @@ pub fn command() -> Command {
         cmd = cmd.mut_subcommand(command, |c| c.mut_arg(*flag, |a| a.requires(*needs)));
     }
     cmd = cmd.mut_subcommands(|c| c.help_template(TEMPLATE).args_override_self(true));
+    cmd = cmd.mut_subcommand("environment", |c| c.mut_subcommands(|c| c.help_template(TEMPLATE).args_override_self(true)));
     terse_help_flag(&mut cmd);
     cmd
 }
@@ -1245,6 +1496,12 @@ impl Commands {
             Commands::Unprotect { name } => Cmd::Unprotect { name },
             Commands::Stop { name } => Cmd::Stop { name },
             Commands::Rm { name } => Cmd::Rm { name },
+            Commands::Environment { cmd } => match cmd {
+                EnvCommands::Save(save) => Cmd::EnvironmentSave(save.into_save()),
+                EnvCommands::Ls => Cmd::EnvironmentLs,
+                EnvCommands::Show { name } => Cmd::EnvironmentShow { name },
+                EnvCommands::Rm { name } => Cmd::EnvironmentRm { name },
+            },
             Commands::Forward { name, target, listen_tcp, listen_unix } => {
                 let listen = match (listen_tcp, listen_unix) {
                     (Some(a), None) => Listen::Tcp(a),
@@ -1278,24 +1535,27 @@ impl Exec {
 }
 
 impl NewOpts {
-    /// [`New`], with the rule clap cannot see: given `--git` and `--from` both, the one that
-    /// came last wins; and `--rev` or `--depth` goes with `--git` alone, so beside a `--from`
+    /// [`New`], with the rule clap cannot see: given more than one of `--git`, `--from` and
+    /// `--environment`, the one that came last wins; and `--rev` or `--depth` goes with `--git` alone, so beside a `--from`
     /// that wins it is a usage error, as it was.
     fn into_new(self, m: &ArgMatches, root: &mut Command) -> Result<New, clap::Error> {
-        let NewOpts { task, profile, keep, keep_for_ms, vcpus, mem_mib, disk_mib, timeout_ms, grants, env, git, rev, depth, from } =
+        let NewOpts { task, profile, keep, no_keep, keep_for_ms, vcpus, mem_mib, disk_mib, timeout_ms, grants, env, git, rev, depth, from, environment } =
             self;
-        let last = |id: &str| m.indices_of(id).and_then(|mut i| i.next_back()).unwrap_or(0);
-        let git_wins = git.is_some() && from.as_ref().is_none_or(|_| last("git") > last("from"));
-        if !git_wins && (rev.is_some() || depth.is_some()) {
+        // The source that came last wins: the last place each of the three was given.
+        let last = |id: &str| m.indices_of(id).and_then(|mut i| i.next_back());
+        let mut given: Vec<(usize, &str)> = ["git", "from", "environment"].into_iter().filter_map(|id| last(id).map(|i| (i, id))).collect();
+        given.sort();
+        let winner = given.last().map(|(_, id)| *id);
+        if winner != Some("git") && (rev.is_some() || depth.is_some()) {
             return Err(usage(root, "new", ErrorKind::ArgumentConflict, "--rev and --depth go with --git"));
         }
-        let source = match (git, from) {
-            (Some(url), Some(_)) if git_wins => Some(Source::Git { url, revision: rev, depth }),
-            (Some(_), Some(from)) | (None, Some(from)) => Some(Source::From(from)),
-            (Some(url), None) => Some(Source::Git { url, revision: rev, depth }),
-            (None, None) => None,
+        let source = match winner {
+            Some("git") => git.map(|url| Source::Git { url, revision: rev, depth }),
+            Some("from") => from.map(Source::From),
+            Some("environment") => environment.map(Source::Environment),
+            _ => None,
         };
-        Ok(New { task, profile, keep, keep_for_ms, vcpus, mem_mib, disk_mib, timeout_ms, grants: grants.select(), env, source })
+        Ok(New { task, profile, keep, no_keep, keep_for_ms, vcpus, mem_mib, disk_mib, timeout_ms, grants: grants.select(), env, source })
     }
 }
 
@@ -1303,9 +1563,12 @@ impl NewOpts {
 
 /// The command words, clap's `help` among them: what tells [`normalise`] where the command
 /// word is. A test keeps the list equal to the tree.
+/// The words under `environment`, which `--eli5` and `help` must see past to reach their help.
+const ENVIRONMENT_COMMANDS: &[&str] = &["save", "ls", "show", "rm"];
+
 const COMMANDS: &[&str] = &[
     "ls", "show", "status", "new", "run", "cmds", "logs", "console", "network", "kill", "cp", "profile", "grants", "extend", "resume", "protect", "unprotect", "stop",
-    "rm", "forward", "shell", "schema", "completions", "help",
+    "rm", "environment", "forward", "shell", "schema", "completions", "help",
 ];
 
 /// `argv` (the program's name first) with `--eli5` where it prints the help meant: one before
@@ -1333,6 +1596,8 @@ pub fn normalise(argv: &[OsString]) -> Vec<OsString> {
                 None => (None, true),
                 Some(_) => (None, false),
             };
+            // `help environment save`: the word under `environment` is part of the command meant.
+            let under = meant.filter(|c| *c == "environment").and_then(|_| others.next()).filter(|a| a.to_str().is_some_and(|w| ENVIRONMENT_COMMANDS.contains(&w)));
             // A word that is no command (`help frob`) is clap's to refuse, as it was hostside's.
             if meant.is_none() && !alone {
                 words.to_vec()
@@ -1341,6 +1606,9 @@ pub fn normalise(argv: &[OsString]) -> Vec<OsString> {
                 if let Some(c) = meant {
                     out.push(c.clone());
                 }
+                if let Some(u) = under {
+                    out.push(u.clone());
+                }
                 out.push(if eli5 { "--eli5".into() } else { "--help".into() });
                 out
             }
@@ -1348,7 +1616,12 @@ pub fn normalise(argv: &[OsString]) -> Vec<OsString> {
         // Every `--eli5` before the command word goes; one stands just after it.
         Some(w) if !head.eli5.is_empty() => {
             let mut out: Vec<OsString> = words.iter().enumerate().filter(|(i, _)| !head.eli5.contains(i)).map(|(_, a)| a.clone()).collect();
-            out.insert(w - head.eli5.len() + 1, "--eli5".into());
+            let mut at = w - head.eli5.len() + 1;
+            // Under `environment`, the help meant is its subcommand's: past that word too.
+            if out[at - 1] == "environment" && out.get(at).and_then(|a| a.to_str()).is_some_and(|w| ENVIRONMENT_COMMANDS.contains(&w)) {
+                at += 1;
+            }
+            out.insert(at, "--eli5".into());
             out
         }
         Some(_) => words.to_vec(),
@@ -1762,6 +2035,7 @@ mod tests {
                 task: Some("t".into()),
                 profile: Some("deps-npm".into()),
                 keep: true,
+                no_keep: false,
                 keep_for_ms: Some(172_800_000),
                 vcpus: Some(2),
                 mem_mib: Some(1024),
@@ -1824,6 +2098,107 @@ mod tests {
         // The help says the rule, in both its forms.
         assert!(help("new -h").contains("a label of yours: 1 to 32 of a-z, 0-9 and -"), "{}", help("new -h"));
         assert!(help("new --eli5").contains("^[a-z0-9-]{1,32}$"), "{}", help("new --eli5"));
+    }
+
+    #[test]
+    fn new_environment_and_no_keep_parse() {
+        let new = |s: &str| match cmd(s) {
+            Cmd::New(n) => n,
+            c => panic!("{c:?}"),
+        };
+        // --no-keep: not with --keep or --keep-for, in either order.
+        assert!(new("new --no-keep").no_keep && !new("new --no-keep").keep);
+        for bad in ["new --no-keep --keep", "new --keep --no-keep", "new --no-keep --keep-for 2d", "new --keep-for 2d --no-keep"] {
+            assert!(err(bad).contains("cannot be used with"), "{bad}: {}", err(bad));
+        }
+        assert!(new("new --keep --keep-for 2d").keep);
+        // --environment: a source of its own, the last of the three wins.
+        assert_eq!(new("new --environment rust-base").source, Some(Source::Environment("rust-base".into())));
+        let git = || Some(Source::Git { url: "https://example.com/r".into(), revision: None, depth: None });
+        assert_eq!(new("new --git https://example.com/r --environment e").source, Some(Source::Environment("e".into())));
+        assert_eq!(new("new --environment e --git https://example.com/r").source, git());
+        assert_eq!(new("new --environment e --from b").source, Some(Source::From("b".into())));
+        assert_eq!(new("new --from b --environment e").source, Some(Source::Environment("e".into())));
+        assert_eq!(new("new --from b --git https://example.com/r --environment e --from c").source, Some(Source::From("c".into())));
+        assert_eq!(new("new --environment a --environment b").source, Some(Source::Environment("b".into())));
+        // --rev and --depth go with --git alone: a winning --environment leaves them an error.
+        assert!(err("new --git https://example.com/r --rev main --environment e").contains("--rev and --depth go with --git"));
+        assert_eq!(
+            new("new --environment e --git https://example.com/r --rev main").source,
+            Some(Source::Git { url: "https://example.com/r".into(), revision: Some("main".into()), depth: None })
+        );
+        // The name rule is the broker's: ^[a-z0-9][a-z0-9-]{0,39}$.
+        for good in ["a", "0", "rust-web", "a-", &"x".repeat(40)] {
+            assert!(is_environment_name(good), "{good}");
+            assert_eq!(new(&format!("new --environment {good}")).source, Some(Source::Environment(good.into())));
+        }
+        for bad in ["", "-a", "-", "A", "a_b", "a.b", "a b", "\u{e9}", &"x".repeat(41)] {
+            assert!(!is_environment_name(bad), "{bad:?}");
+        }
+        // And it is the broker's own rule: the same inputs through both, the same answers.
+        for s in ["a", "0", "rust-web", "a-", &"x".repeat(40), "", "-a", "-", "A", "a_b", "a.b", "a b", "\u{e9}", &"x".repeat(41), "a\n", "ab\0"] {
+            assert_eq!(is_environment_name(s), hostsided::rules::valid_env_name(s), "{s:?}");
+        }
+        for bad in ["new --environment Rust", "new --environment -x", "new --environment a_b", "environment show Rust", "environment rm a_b", "environment save Rust box"] {
+            let e = p(bad).expect_err(bad);
+            assert_eq!(e.exit_code(), 2, "{bad}");
+            let text = e.render().to_string();
+            assert!(text.contains("^[a-z0-9][a-z0-9-]{0,39}$") && text.contains("1 to 40"), "{bad}: {text}");
+        }
+        assert!(err("new --environment").contains("none was supplied"), "{}", err("new --environment"));
+    }
+
+    #[test]
+    fn environment_commands_parse() {
+        assert_eq!(cmd("environment ls"), Cmd::EnvironmentLs);
+        assert_eq!(cmd("environment show rust-base"), Cmd::EnvironmentShow { name: "rust-base".into() });
+        assert_eq!(cmd("environment rm rust-base"), Cmd::EnvironmentRm { name: "rust-base".into() });
+        assert_eq!(
+            cmd("environment save rust-base sw-dev-1"),
+            Cmd::EnvironmentSave(EnvSave { name: "rust-base".into(), sandbox: "sw-dev-1".into(), ..EnvSave::default() })
+        );
+        assert_eq!(
+            cmd("environment save rust-base sw-dev-1 --profile deps-rust --no-grants --vcpus 2 --mem 1536M --timeout 30m --keep --keep-for 7d"),
+            Cmd::EnvironmentSave(EnvSave {
+                name: "rust-base".into(),
+                sandbox: "sw-dev-1".into(),
+                profile: Some("deps-rust".into()),
+                grants: Some(GrantSel::None),
+                vcpus: Some(2),
+                mem_mib: Some(1536),
+                timeout_ms: Some(1_800_000),
+                keep: true,
+                keep_for_ms: Some(604_800_000),
+            })
+        );
+        // The grant options are one choice, as for new; a global is taken anywhere.
+        assert!(err("environment save e b --grant a --no-grants").contains("cannot be used with"));
+        let (g, c) = p("environment ls --json").unwrap();
+        assert_eq!((g.json, c), (true, Some(Cmd::EnvironmentLs)));
+        // A subcommand is needed, and a stranger is not one.
+        assert!(err("environment").contains("Usage: hostside environment"), "{}", err("environment"));
+        assert!(err("environment frob").contains("unrecognized subcommand"), "{}", err("environment frob"));
+        assert!(err("environment save e").contains("<BOX>"), "{}", err("environment save e"));
+        assert!(err("environment ls extra").contains("unexpected argument 'extra'"));
+        // Each has its help, terse and long, by `--eli5` anywhere and by `help`.
+        for (line, usage) in [
+            ("environment save --eli5", "Usage: hostside environment save"),
+            ("--eli5 environment save", "Usage: hostside environment save"),
+            ("help environment save", "Usage: hostside environment save"),
+            ("help environment save --eli5", "Usage: hostside environment save"),
+            ("--eli5 help environment ls", "Usage: hostside environment ls"),
+            ("environment --eli5", "Usage: hostside environment [OPTIONS] <COMMAND>"),
+            ("--eli5 environment", "Usage: hostside environment [OPTIONS] <COMMAND>"),
+            ("help environment", "Usage: hostside environment [OPTIONS] <COMMAND>"),
+        ] {
+            assert!(help(line).contains(usage), "{line}: {}", help(line));
+        }
+        let long = help("environment save --eli5");
+        assert_eq!(help("--eli5 environment save"), long);
+        assert_eq!(help("help environment save --eli5"), long);
+        assert!(long.contains("Exit status:") && long.contains("sealed nothing"), "{long}");
+        assert_ne!(help("environment save -h"), long, "terse is not long");
+        assert!(!help("environment save -h").contains("Exit status"));
     }
 
     #[test]

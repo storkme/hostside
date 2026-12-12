@@ -245,7 +245,11 @@ to one the same way before a frame is sent (`halt`, which reads `ready`
 first, is no exception: such a guest is ended by the grace and SIGKILL).
 So an image and a host of different builds fail at the create, never at
 the first frame one does not know; the runner logs the agent's `build` at
-the guest's `ready`, so the journal says which image a guest is of.
+the guest's `ready`, so the journal says which image a guest is of. The
+guest object says it by content: `image`, the SHA-256 of the image file
+its jail linked (docs/runner.md, *The image*), which an environment keeps
+as its `base`, from the runner's answer to its seal (SPEC.md,
+*Environments*).
 
 ### exec
 

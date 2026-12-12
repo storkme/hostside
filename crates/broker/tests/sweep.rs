@@ -66,6 +66,8 @@ fn stray_guest(f: &mut Fake, id: &str, state: &str) {
         next_counts_lost: false,
         console: vec![],
         console_cut: false,
+        sealed: false,
+        image: None,
     };
     f.vms.insert(id.into(), vm);
 }
@@ -225,6 +227,8 @@ impl Vm {
             next_counts_lost: self.next_counts_lost,
             console: self.console.clone(),
             console_cut: self.console_cut,
+            sealed: self.sealed,
+            image: self.image.clone(),
         }
     }
 }
@@ -1384,4 +1388,420 @@ async fn the_runner_kvm_gauge_is_1_or_0_and_absent_from_an_older_runner() {
     assert_eq!(gauge(&m, "hostside_runner_up", "host1"), Some(1), "{m}");
     let slots = gauge(&m, "hostside_runner_slots_free", "host1");
     assert!(slots.is_some(), "{m}");
+}
+
+// ---------------------------------------------------------------- HS-88: environments
+
+/// A kept sandbox of `client`'s made an environment by hand, as a `PUT`'s commit leaves it:
+/// the sandbox's row deleted, its stopped guest the environment's disk. Its guest's id.
+async fn env_by_hand(h: &H, client: &str, name: &str, build: i64) -> String {
+    let sandbox = h.create(client, json!({"persistent": true, "profile": "github"})).await;
+    h.stop(client, &sandbox).await;
+    let vm = h.vm_id(&sandbox);
+    h.sql_exec("UPDATE sandboxes SET status = 'deleted' WHERE name = ?1", rusqlite::params![sandbox]);
+    h.sql_exec(
+        "INSERT INTO environments (client, name, runner, vm_id, build, built_ms, made_from, disk_mb, defaults, profile)
+         VALUES (?1, ?2, 'host1', ?3, ?4, ?5, ?6, 2048, '{}', 'github')",
+        rusqlite::params![client, name, vm, build, hostsided::now_ms(), sandbox],
+    );
+    vm
+}
+
+/// A kept sandbox's guest owed a delete by hand (`disks_to_delete`), its row deleted.
+async fn owed_by_hand(h: &H, client: &str) -> String {
+    let sandbox = h.create(client, json!({"persistent": true, "profile": "github"})).await;
+    h.stop(client, &sandbox).await;
+    let vm = h.vm_id(&sandbox);
+    h.sql_exec("UPDATE sandboxes SET status = 'deleted' WHERE name = ?1", rusqlite::params![sandbox]);
+    h.sql_exec(
+        "INSERT INTO disks_to_delete (vm_id, client, runner, since_ms, logs_until) VALUES (?1, ?2, 'host1', ?3, NULL)",
+        rusqlite::params![vm, client, hostsided::now_ms()],
+    );
+    vm
+}
+
+/// HS-88, the riskiest rule: the sweep's orphan rule takes neither an environment's disk nor
+/// a disk awaiting deletion (SPEC.md, *The sweep and the operator*). A guest of this
+/// database's with no row at all is still an orphan.
+#[tokio::test]
+async fn orphan_rule_spares_environments() {
+    let h = start().await;
+    let env_vm = env_by_hand(&h, "chatbot-a", "rust", 1).await;
+    let owed_vm = owed_by_hand(&h, "chatbot-a").await;
+    // The owed disk's own delete fails this pass, so it stays on the runner, owed.
+    h.fake.lock().unwrap().fail_on = Some((format!("DELETE /v1/vms/{owed_vm} "), 500, json!({"error": {"code": "internal", "message": "busy"}})));
+    // A real orphan: a guest of this database's whose row is gone.
+    let lost = h.create("chatbot-a", json!({"persistent": true, "profile": "github"})).await;
+    h.stop("chatbot-a", &lost).await;
+    let lost_vm = h.vm_id(&lost);
+    h.sql_exec("DELETE FROM sandboxes WHERE name = ?1", rusqlite::params![lost]);
+    h.sweep(0).await;
+    h.sweep(0).await;
+    {
+        let f = h.fake.lock().unwrap();
+        assert!(f.vms.contains_key(&env_vm), "an environment's disk is never an orphan");
+        assert!(!f.vms.contains_key(&lost_vm), "a guest with no row is");
+        assert!(!f.vms.contains_key(&owed_vm), "the owed disk went by the owed pass's second try");
+    }
+    let m = h.metrics().await;
+    assert!(m.contains("hostside_orphans_total 1"), "only the row-less guest: {m}");
+    assert_eq!(actions(&m).get("orphan_delete"), Some(&1));
+    assert_eq!(actions(&m).get("owed_disk_delete"), Some(&1), "{m}");
+    // Its delete was the owed pass's: under its name, never the orphan rule's.
+    let dels: Vec<String> = h.reqs_to("DELETE", &format!("/v1/vms/{owed_vm}")).iter().map(|r| r.query.clone()).collect();
+    assert_eq!(dels.len(), 2, "one refused, one done: {dels:?}");
+    assert_eq!(h.sql::<i64>("SELECT COUNT(*) FROM disks_to_delete"), 0, "no longer owed");
+    assert_eq!(h.sql::<i64>("SELECT COUNT(*) FROM environments"), 1, "the environment stays");
+    assert!(h.notices("chatbot-a").await.iter().all(|n| n["type"] != "environment_deleted"));
+}
+
+/// HS-88: an environment whose disk its runner no longer has is removed, only on that
+/// runner's own `not_found` for that disk, asked under the lock: one notice, reason `sweep`,
+/// the metric `environment_gone`. One whose disk the list left out but whose `GET` finds it,
+/// or whose `GET` fails, is left.
+#[tokio::test]
+async fn an_environment_whose_disk_is_gone_is_removed() {
+    let h = start().await;
+    let gone = env_by_hand(&h, "chatbot-a", "gone", 1).await;
+    let flaky = env_by_hand(&h, "chatbot-a", "flaky", 2).await;
+    {
+        let mut f = h.fake.lock().unwrap();
+        f.vms.remove(&gone);
+        f.unlisted.insert(flaky.clone());
+        f.get_fails.insert(flaky.clone(), (500, "internal"));
+    }
+    h.sweep(0).await;
+    let left: Vec<String> = {
+        let db = rusqlite::Connection::open(h.dir.join("broker.db")).unwrap();
+        let mut st = db.prepare("SELECT name FROM environments ORDER BY name").unwrap();
+        st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+    };
+    assert_eq!(left, ["flaky"], "removed on not_found alone; a GET that failed leaves it");
+    assert_eq!(h.reqs_to("GET", &format!("/v1/vms/{gone}")).len(), 1, "asked for that disk");
+    assert_eq!(h.reqs_to("GET", &format!("/v1/vms/{flaky}")).len(), 1);
+    let ns = h.notices("chatbot-a").await;
+    let gone_ns: Vec<&Value> = ns.iter().filter(|n| n["type"] == "environment_deleted").collect();
+    assert_eq!(gone_ns.len(), 1, "{ns:?}");
+    let n = gone_ns[0];
+    assert_eq!((n["environment"].as_str(), n["build"].as_i64(), n["reason"].as_str()), (Some("gone"), Some(1), Some("sweep")));
+    assert!(n.get("sandbox").is_none() && n.get("logs_until").is_none(), "{n}");
+    let mut keys: Vec<&str> = n.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort();
+    assert_eq!(keys, ["at", "build", "environment", "id", "reason", "type"]);
+    assert_eq!(actions(&h.metrics().await).get("environment_gone"), Some(&1));
+    assert_eq!(h.sql::<i64>("SELECT COUNT(*) FROM disks_to_delete"), 0, "nothing owed: there is no disk");
+    assert_eq!(h.sql::<i64>("SELECT COUNT(*) FROM audit WHERE kind LIKE 'environment%'"), 0, "the sweep writes no audit row");
+    // A second pass sends nothing more.
+    h.sweep(0).await;
+    assert_eq!(h.notices("chatbot-a").await.iter().filter(|n| n["type"] == "environment_deleted").count(), 1);
+}
+
+/// HS-88: a disk the runner's list left out (a `PUT` committed after the list was read makes
+/// an environment of a guest the list may not hold) but whose own `GET` finds it is kept: the
+/// list nominates, the `GET` under the lock decides.
+#[tokio::test]
+async fn a_disk_left_out_of_the_list_is_kept() {
+    let h = start().await;
+    let vm = env_by_hand(&h, "chatbot-a", "rust", 1).await;
+    h.fake.lock().unwrap().unlisted.insert(vm.clone());
+    h.sweep(0).await;
+    assert_eq!(h.sql::<i64>("SELECT COUNT(*) FROM environments"), 1, "kept");
+    assert!(h.fake.lock().unwrap().vms.contains_key(&vm), "and its disk");
+    assert_eq!(h.reqs_to("GET", &format!("/v1/vms/{vm}")).len(), 1, "its GET decided");
+    assert!(h.notices("chatbot-a").await.iter().all(|n| n["type"] != "environment_deleted"));
+    assert_eq!(actions(&h.metrics().await).get("environment_gone"), None);
+    // Listed again: no GET at all.
+    h.fake.lock().unwrap().unlisted.clear();
+    h.sweep(0).await;
+    assert_eq!(h.reqs_to("GET", &format!("/v1/vms/{vm}")).len(), 1, "a listed disk is not asked about");
+}
+
+/// HS-88: an environment, and a disk awaiting deletion, on a runner the config no longer has
+/// are left as they are, the sweep going on (an error in the log at every pass).
+#[tokio::test]
+async fn a_runner_gone_from_the_config_leaves_environments_and_owed_disks() {
+    let h = start().await;
+    let vm = env_by_hand(&h, "chatbot-a", "rust", 1).await;
+    let owed = owed_by_hand(&h, "chatbot-a").await;
+    h.sql_exec("UPDATE environments SET runner = 'old-host'", []);
+    h.sql_exec("UPDATE disks_to_delete SET runner = 'old-host'", []);
+    h.fake.lock().unwrap().vms.remove(&vm);
+    h.sweep(0).await;
+    assert_eq!(h.sql::<i64>("SELECT COUNT(*) FROM environments"), 1, "not removed: its runner was never asked");
+    assert_eq!(h.sql::<i64>("SELECT COUNT(*) FROM disks_to_delete"), 1, "still owed");
+    assert!(h.reqs_to("DELETE", &format!("/v1/vms/{owed}")).is_empty());
+    assert!(h.reqs_to("GET", &format!("/v1/vms/{vm}")).is_empty());
+}
+
+/// Every client may hold three environments.
+fn env_cap(s: String) -> String {
+    s.replace("persistent_allowed = true\n", "persistent_allowed = true\nenvironments_max = 3\n")
+}
+
+/// An environment of `client`'s made through the API from a stopped kept sandbox of
+/// `disk_mb`: its guest's id.
+async fn env_by_put(h: &H, client: &str, name: &str, disk_mb: i64) -> String {
+    let s = h.create(client, json!({"persistent": true, "profile": "github", "disk_mb": disk_mb})).await;
+    h.stop(client, &s).await;
+    let r = h.call(client, "PUT", &format!("/v1/environments/{name}"), Some(json!({"source": {"sandbox": s}}))).await;
+    assert!(r.status == 201 || r.status == 200, "{}", String::from_utf8_lossy(&r.body));
+    h.vm_id(&s)
+}
+
+/// An environment's age, set in the table: built `built` seconds ago, last created from
+/// `created` seconds ago (none: never).
+fn env_aged(h: &H, name: &str, built: i64, created: Option<i64>) {
+    let now = hostsided::now_ms();
+    let n = h.sql_exec(
+        "UPDATE environments SET built_ms = ?1, last_create_ms = ?2 WHERE name = ?3",
+        rusqlite::params![now - built * 1000, created.map(|c| now - c * 1000), name],
+    );
+    assert_eq!(n, 1, "{name}");
+}
+
+/// Under the runner's disk-pressure trigger, for as long as the disks stay as they are.
+fn pressed(h: &H) {
+    let mut f = h.fake.lock().unwrap();
+    let disks: i64 = f.vms.values().map(|v| v.disk_mib << 20).sum();
+    f.limits.state_free_bytes = disks + GIB;
+}
+
+fn env_notices(ns: &[Value]) -> Vec<Value> {
+    ns.iter().filter(|n| n["type"] == "environment_deleted").cloned().collect()
+}
+
+/// R-51: the runner's delete of a replaced disk failed after the commit: the environment is
+/// made, and a later sweep deletes the old disk (keeping the build sandbox's console).
+#[tokio::test]
+async fn owed_disk_deleted_by_the_sweep() {
+    let h = start_with(env_cap).await;
+    let vm1 = env_by_put(&h, "chatbot-a", "e", 2048).await;
+    let logs: i64 = h.sql("SELECT logs_until FROM environments WHERE name = 'e'");
+    h.fake.lock().unwrap().fail_on = Some((format!("DELETE /v1/vms/{vm1}"), 500, json!({"error": {"code": "internal", "message": "no"}})));
+    env_by_put(&h, "chatbot-a", "e", 2048).await;
+    assert_eq!(h.sql::<i64>("SELECT COUNT(*) FROM disks_to_delete"), 1);
+    assert!(h.fake.lock().unwrap().vms.contains_key(&vm1));
+    h.sweep(0).await;
+    assert!(!h.fake.lock().unwrap().vms.contains_key(&vm1), "deleted by the sweep");
+    assert_eq!(h.sql::<i64>("SELECT COUNT(*) FROM disks_to_delete"), 0);
+    let q = h.reqs_to("DELETE", &format!("/v1/vms/{vm1}")).last().unwrap().query.clone();
+    assert_eq!(q, format!("keep_until_ms={}", logs * 1000));
+    assert_eq!(actions(&h.metrics().await).get("owed_disk_delete"), Some(&1));
+    assert_eq!(h.sql::<i64>("SELECT COUNT(*) FROM environments"), 1, "the environment stays");
+    h.sweep(0).await;
+    assert_eq!(h.reqs_to("DELETE", &format!("/v1/vms/{vm1}")).len(), 2, "asked once more, not again");
+}
+
+/// R-51: a sweep that chose an environment which a `PUT` replaces before the sweep has the lock
+/// deletes nothing: the second read, under the lock, finds another build.
+#[tokio::test]
+async fn disk_pressure_second_read_spares_a_replaced_environment() {
+    let h = start_with(|s| with_reclaim(env_cap(s), "disk_reclaim_below_bytes = 3221225472\ndisk_reclaim_min_age_secs = 0\n")).await;
+    env_by_put(&h, "chatbot-a", "e", 2048).await;
+    let build: i64 = h.sql("SELECT build FROM environments WHERE name = 'e'");
+    pressed(&h);
+    let (chosen, go) = (std::sync::Arc::new(tokio::sync::Notify::new()), std::sync::Arc::new(tokio::sync::Notify::new()));
+    h.app.gate_env_reclaim(chosen.clone(), go.clone());
+    let app = h.app.clone();
+    let sweep = tokio::spawn(async move { hostsided::sweep::run(&app, hostsided::now() + MIN).await });
+    tokio::time::timeout(Duration::from_secs(10), chosen.notified()).await.expect("the sweep chose the environment");
+    // The PUT replaces it while the sweep waits between its choice and the lock (the runner
+    // given room for its sandbox's create meanwhile; the sweep reads its health again only
+    // after a delete).
+    h.fake.lock().unwrap().limits.state_free_bytes = 100 * GIB;
+    let vm2 = env_by_put(&h, "chatbot-a", "e", 2048).await;
+    let build2: i64 = h.sql("SELECT build FROM environments WHERE name = 'e'");
+    assert!(build2 > build);
+    go.notify_one();
+    sweep.await.unwrap();
+    assert_eq!(h.sql::<i64>("SELECT build FROM environments WHERE name = 'e'"), build2, "the new build stays");
+    assert!(h.fake.lock().unwrap().vms.contains_key(&vm2));
+    assert!(env_notices(&h.notices("chatbot-a").await).is_empty());
+    assert_eq!(actions(&h.metrics().await).get("environment_delete").copied().unwrap_or(0), 0);
+}
+
+/// A client with `evictable = false` loses none of its environments; another's goes, after the
+/// unprotected stopped sandboxes, with its notice.
+#[tokio::test]
+async fn disk_pressure_spares_unevictable_environments() {
+    let h = start_with(|s| {
+        let at = s.find("[clients.chatbot-a]").unwrap();
+        let (head, tail) = s.split_at(at);
+        let s = format!("{head}{}", tail.replacen("max_persistent = 3\n", "max_persistent = 3\nevictable = false\n", 1));
+        with_reclaim(env_cap(s), "disk_reclaim_below_bytes = 3221225472\ndisk_reclaim_min_age_secs = 0\ndisk_reclaim_max_per_sweep = 1\n")
+    })
+    .await;
+    env_by_put(&h, "chatbot-a", "a", 2048).await;
+    env_by_put(&h, "chatbot-b", "b", 2048).await;
+    env_aged(&h, "a", 30 * DAY, None);
+    env_aged(&h, "b", 2 * DAY, None);
+    let k = h.create("chatbot-b", json!({"persistent": true, "profile": "github", "disk_mb": 2048})).await;
+    h.stop("chatbot-b", &k).await;
+    used_ago(&h, &k, HOUR);
+    pressed(&h);
+    h.sweep(MIN).await;
+    assert_eq!(h.status_of(&k), "deleted", "an unprotected stopped sandbox goes before any environment");
+    assert_eq!(h.sql::<i64>("SELECT COUNT(*) FROM environments"), 2);
+    pressed(&h);
+    h.sweep(MIN).await;
+    let left: Vec<String> = {
+        let db = h.db();
+        let mut st = db.prepare("SELECT name FROM environments ORDER BY name").unwrap();
+        st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+    };
+    assert_eq!(left, ["a"], "the unevictable client's stays, though the oldest");
+    let ns = env_notices(&h.notices("chatbot-b").await);
+    assert_eq!(ns.len(), 1);
+    assert_eq!((ns[0]["environment"].clone(), ns[0]["reason"].clone()), (json!("b"), json!("disk_pressure")));
+    assert!(ns[0]["build"].is_i64() && ns[0].get("sandbox").is_none() && ns[0].get("logs_until").is_none(), "{}", ns[0]);
+    pressed(&h);
+    h.sweep(MIN).await;
+    assert_eq!(h.sql::<i64>("SELECT COUNT(*) FROM environments"), 1);
+    assert!(env_notices(&h.notices("chatbot-a").await).is_empty());
+    let a = actions(&h.metrics().await);
+    assert_eq!((a.get("environment_delete"), a.get("disk_pressure_delete")), (Some(&1), Some(&1)));
+    assert_eq!(h.sql::<i64>("SELECT COUNT(*) FROM audit WHERE kind = 'environment_delete'"), 0, "the sweep writes no audit row");
+}
+
+/// Environments under disk pressure go least recently used first (the later of the build and
+/// the last create), before protected sandboxes; the minimum age counts from the same time.
+#[tokio::test]
+async fn disk_pressure_takes_the_least_recently_used_environment() {
+    let h = start_with(|s| {
+        with_reclaim(env_cap(s), "disk_reclaim_below_bytes = 3221225472\ndisk_reclaim_min_age_secs = 3600\ndisk_reclaim_max_per_sweep = 1\n")
+    })
+    .await;
+    env_by_put(&h, "chatbot-b", "used", 2048).await;
+    env_by_put(&h, "chatbot-b", "unused", 2048).await;
+    env_by_put(&h, "chatbot-b", "fresh", 2048).await;
+    // Built long ago, created from a day ago; built two days ago, never created from;
+    // built long ago, created from ten minutes ago (under the minimum age).
+    env_aged(&h, "used", 30 * DAY, Some(DAY));
+    env_aged(&h, "unused", 2 * DAY, None);
+    env_aged(&h, "fresh", 30 * DAY, Some(10 * MIN));
+    let p = h.create("chatbot-b", json!({"persistent": true, "profile": "github", "disk_mb": 2048})).await;
+    h.stop("chatbot-b", &p).await;
+    let r = h.call("chatbot-b", "PUT", &sb(&p, "/protected"), Some(json!({"protected": true}))).await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    used_ago(&h, &p, 90 * DAY);
+    let mut order = Vec::new();
+    for _ in 0..3 {
+        pressed(&h);
+        h.sweep(MIN).await;
+        let ns = env_notices(&h.notices("chatbot-b").await);
+        order = ns.iter().map(|n| n["environment"].as_str().unwrap().to_string()).collect();
+    }
+    assert_eq!(order, ["unused", "used"], "least recently used first; the fresh one spared");
+    assert_eq!(h.status_of(&p), "deleted", "the protected sandbox after the environments it could take");
+    assert_eq!(h.sql::<i64>("SELECT COUNT(*) FROM environments"), 1);
+}
+
+/// B101: the owed deletes come before the pressure is judged, and it is judged on a health read
+/// after them: a replaced disk's delete that relieves it leaves the current environment.
+#[tokio::test]
+async fn disk_pressure_judged_after_the_owed_deletes() {
+    let h = start_with(|s| with_reclaim(env_cap(s), "disks_reclaim_above_bytes = 3221225472\ndisk_reclaim_min_age_secs = 0\n")).await;
+    let vm1 = env_by_put(&h, "chatbot-a", "e", 2048).await;
+    h.fake.lock().unwrap().fail_on = Some((format!("DELETE /v1/vms/{vm1}"), 500, json!({"error": {"code": "internal", "message": "no"}})));
+    let vm2 = env_by_put(&h, "chatbot-a", "e", 2048).await;
+    assert_eq!(h.sql::<i64>("SELECT COUNT(*) FROM disks_to_delete"), 1);
+    h.sweep(MIN).await;
+    assert!(!h.fake.lock().unwrap().vms.contains_key(&vm1), "the owed disk deleted");
+    assert!(h.fake.lock().unwrap().vms.contains_key(&vm2), "the current one stays: the pressure was relieved");
+    assert_eq!(h.sql::<i64>("SELECT COUNT(*) FROM environments"), 1);
+    assert!(env_notices(&h.notices("chatbot-a").await).is_empty());
+    assert_eq!(actions(&h.metrics().await).get("environment_delete").copied().unwrap_or(0), 0);
+}
+
+/// B101: a runner whose health does not answer after its owed deletes has no reclamation in that
+/// pass, though the pressure stays.
+#[tokio::test]
+async fn no_reclaim_when_the_health_after_the_owed_deletes_fails() {
+    let h = start_with(|s| with_reclaim(env_cap(s), "disks_reclaim_above_bytes = 3221225472\ndisk_reclaim_min_age_secs = 0\n")).await;
+    let vm1 = env_by_put(&h, "chatbot-a", "e", 2048).await;
+    env_by_put(&h, "chatbot-a", "g", 2048).await;
+    h.fake.lock().unwrap().fail_on = Some((format!("DELETE /v1/vms/{vm1}"), 500, json!({"error": {"code": "internal", "message": "no"}})));
+    env_by_put(&h, "chatbot-a", "e", 2048).await;
+    let held = Hold::new(format!("DELETE /v1/vms/{vm1}"));
+    h.fake.lock().unwrap().holds.push(held.clone());
+    let app = h.app.clone();
+    let sweep = tokio::spawn(async move { hostsided::sweep::run(&app, hostsided::now() + MIN).await });
+    tokio::time::timeout(Duration::from_secs(10), held.reached.notified()).await.expect("the owed disk's delete");
+    h.fake.lock().unwrap().fail_on = Some(("GET /v1/health".into(), 500, json!({"error": {"code": "internal", "message": "no"}})));
+    held.open.notify_one();
+    sweep.await.unwrap();
+    assert!(!h.fake.lock().unwrap().vms.contains_key(&vm1));
+    assert_eq!(h.sql::<i64>("SELECT COUNT(*) FROM environments"), 2, "4 GiB left, but no reading to judge it by");
+    assert!(env_notices(&h.notices("chatbot-a").await).is_empty());
+}
+
+/// B109 (SPEC.md as of 1c4d99b, *Environments under disk pressure*): an environment's use is one
+/// time, the later of its build and its last create, for the order and the minimum age alike: one
+/// last created from before the clock stepped back is ordered by its build.
+#[tokio::test]
+async fn disk_pressure_orders_by_the_later_of_build_and_last_create() {
+    let h = start_with(|s| {
+        with_reclaim(env_cap(s), "disk_reclaim_below_bytes = 3221225472\ndisk_reclaim_min_age_secs = 3600\ndisk_reclaim_max_per_sweep = 1\n")
+    })
+    .await;
+    env_by_put(&h, "chatbot-b", "stepped", 2048).await;
+    env_by_put(&h, "chatbot-b", "plain", 2048).await;
+    env_aged(&h, "stepped", 10 * DAY, Some(20 * DAY));
+    env_aged(&h, "plain", 15 * DAY, None);
+    pressed(&h);
+    h.sweep(MIN).await;
+    let gone: Vec<Value> = env_notices(&h.notices("chatbot-b").await).iter().map(|n| n["environment"].clone()).collect();
+    assert_eq!(gone, [json!("plain")]);
+}
+
+/// R1: the minimum age is judged in one unit: an environment built late in the very second of the
+/// pass is not too fresh at a minimum age of 0, and goes before a protected sandbox.
+#[tokio::test]
+async fn disk_pressure_takes_an_environment_of_this_second() {
+    let h = start_with(|s| {
+        with_reclaim(env_cap(s), "disk_reclaim_below_bytes = 3221225472\ndisk_reclaim_min_age_secs = 0\ndisk_reclaim_max_per_sweep = 1\n")
+    })
+    .await;
+    env_by_put(&h, "chatbot-b", "e", 2048).await;
+    let p = h.create("chatbot-b", json!({"persistent": true, "profile": "github", "disk_mb": 2048})).await;
+    h.stop("chatbot-b", &p).await;
+    let r = h.call("chatbot-b", "PUT", &sb(&p, "/protected"), Some(json!({"protected": true}))).await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let now = hostsided::now();
+    h.sql_exec("UPDATE environments SET built_ms = ?1, last_create_ms = NULL WHERE name = 'e'", [now * 1000 + 999]);
+    h.sql_exec("UPDATE sandboxes SET last_used = ?1 WHERE name = ?2", rusqlite::params![now, p]);
+    pressed(&h);
+    hostsided::sweep::run(&h.app, now).await;
+    let gone: Vec<Value> = env_notices(&h.notices("chatbot-b").await).iter().map(|n| n["environment"].clone()).collect();
+    assert_eq!(gone, [json!("e")], "the environment, before the protected sandbox");
+    assert_eq!(h.status_of(&p), "stopped");
+}
+
+/// B109: every health the sweep reads is its reading of the runner's image, the one after a
+/// reclamation's delete too.
+#[tokio::test]
+async fn the_health_after_a_reclaim_is_the_image_read() {
+    let (a, b) = ("a".repeat(64), "b".repeat(64));
+    let h = start_with(|s| {
+        with_reclaim(env_cap(s), "disk_reclaim_below_bytes = 3221225472\ndisk_reclaim_min_age_secs = 0\ndisk_reclaim_max_per_sweep = 1\n")
+    })
+    .await;
+    h.fake.lock().unwrap().image = Some(a.clone());
+    env_by_put(&h, "chatbot-b", "old", 2048).await;
+    env_by_put(&h, "chatbot-b", "kept", 2048).await;
+    env_aged(&h, "old", 2 * DAY, None);
+    env_aged(&h, "kept", DAY, None);
+    pressed(&h);
+    let (chosen, go) = (std::sync::Arc::new(tokio::sync::Notify::new()), std::sync::Arc::new(tokio::sync::Notify::new()));
+    h.app.gate_env_reclaim(chosen.clone(), go.clone());
+    let app = h.app.clone();
+    let sweep = tokio::spawn(async move { hostsided::sweep::run(&app, hostsided::now() + MIN).await });
+    tokio::time::timeout(Duration::from_secs(10), chosen.notified()).await.expect("the sweep chose an environment");
+    h.fake.lock().unwrap().image = Some(b);
+    go.notify_one();
+    sweep.await.unwrap();
+    let gone: Vec<Value> = env_notices(&h.notices("chatbot-b").await).iter().map(|n| n["environment"].clone()).collect();
+    assert_eq!(gone, [json!("old")]);
+    let r = h.call("chatbot-b", "GET", "/v1/environments/kept", None).await;
+    assert_eq!((r.json()["base"].clone(), r.json()["stale"].clone()), (json!(a), json!(true)), "{}", String::from_utf8_lossy(&r.body));
 }

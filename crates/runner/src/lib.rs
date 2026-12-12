@@ -24,6 +24,7 @@ pub mod config;
 pub mod console;
 pub mod error;
 pub mod id;
+pub mod image;
 pub mod jail;
 pub mod kept;
 pub mod launcher;

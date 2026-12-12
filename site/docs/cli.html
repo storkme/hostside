@@ -173,11 +173,13 @@ elsewhere, or with <code>NO_COLOR</code> set (<code>CLICOLOR_FORCE</code> styles
 hostside's own error lines (<code>hostside: code: message ...</code>) are always plain
 and one line, for scripts.</p>
 <h2 id="commands">Commands</h2>
-<p><strong><code>status</code></strong>: your client's profiles, grants and grant sets, caps and usage.</p>
+<p><strong><code>status</code></strong>: your client's profiles, grants and grant sets, caps and usage
+(environments among them: how many you hold, and the most you may).</p>
 <pre tabindex="0"><code class="language-sh">hostside status
 </code></pre>
 <p><strong><code>ls</code></strong>, <strong><code>show BOX</code></strong>: your sandboxes, or one in full. <code>ls -q</code> prints the
-names alone, one per line, for scripts and completions (<code>for b in $(hostside ls -q)</code>).</p>
+names alone, one per line, for scripts and completions (<code>for b in $(hostside ls -q)</code>). <code>show</code> of a sandbox made from an environment has a line
+<code>environment  rust-base@7</code>: the environment and the build it copied.</p>
 <pre tabindex="0"><code class="language-sh">hostside ls
 hostside ls -q
 hostside show sw-dev-1
@@ -188,15 +190,31 @@ hostside show sw-dev-1
 <code>--json</code>. <code>--task TEXT</code> (a label of yours: 1 to 32 of <code>a-z</code>,
 <code>0-9</code> and <code>-</code>, the broker's rule; hostside checks it, so any other is a usage
 error), <code>--profile NAME</code>, <code>--keep</code> (a
-persistent sandbox: its workspace is kept when it stops), <code>--keep-for DURATION</code> (how long a stopped kept workspace lasts), <code>--vcpus N</code>, <code>--mem SIZE</code>, <code>--disk SIZE</code>, <code>--timeout DURATION</code> (the session's), <code>--grant NAME</code>
+persistent sandbox: its workspace is kept when it stops), <code>--no-keep</code> (not
+kept: <code>"persistent": false</code>, over an environment's default that keeps; not
+with <code>--keep</code> or <code>--keep-for</code>), <code>--keep-for DURATION</code> (how long a stopped kept workspace lasts), <code>--vcpus N</code>, <code>--mem SIZE</code>, <code>--disk SIZE</code>, <code>--timeout DURATION</code> (the session's), <code>--grant NAME</code>
 (repeated) or <code>--grant-set NAME</code> or <code>--no-grants</code>, <code>--env NAME=VALUE</code>
 (repeated), <code>--git URL [--rev REV] [--depth N]</code> (a public clone into
-<code>/work/sandbox</code>), <code>--from BOX</code> (a copy of a stopped kept sandbox). hostside
+<code>/work/sandbox</code>), <code>--from BOX</code> (a copy of a stopped kept sandbox),
+<code>--environment NAME</code> (a copy of one of your environments, with its defaults;
+below). Of <code>--git</code>, <code>--from</code> and <code>--environment</code>, the one that comes last
+wins. hostside
 sends only what you give: what you leave out (sizes, the session's time, the
-profile, the grants) comes from the broker's config for your client, and what
+profile, the grants) comes from the broker's config for your client, or from
+the environment's defaults, and what
 you give the broker may clamp (SPEC.md, <em>Limits</em>).</p>
 <pre tabindex="0"><code class="language-sh"><span class="hl-var">box</span><span class="hl-punct">=</span><span class="hl-punct">$(</span>hostside new --task review --keep --mem 2G --timeout 30m --grant-set work<span class="hl-punct">)</span>
+<span class="hl-var">box</span><span class="hl-punct">=</span><span class="hl-punct">$(</span>hostside new --environment rust-base --disk 12G<span class="hl-punct">)</span>
+<span class="hl-var">box</span><span class="hl-punct">=</span><span class="hl-punct">$(</span>hostside new --environment rust-base --no-keep<span class="hl-punct">)</span>
 </code></pre>
+<p>With <code>--environment</code>, a flag you give replaces the environment's default for
+it, and some go together (SPEC.md, <em>A create from an environment</em>):
+<code>--keep</code>, <code>--no-keep</code> and <code>--keep-for</code> take nothing of the default's keeping,
+so <code>--keep-for</code> alone is a sandbox that is not kept, which the broker
+refuses (give <code>--keep --keep-for 2d</code>); any grant option takes nothing of the
+default's grants. <code>--disk</code> is at least the environment's size: a larger one
+grows the copy, a smaller one is <code>broker_bad_request</code>. An environment you do
+not have is <code>broker_not_found</code>.</p>
 <p><strong><code>run BOX [OPTIONS] CMD [ARGS...]</code></strong>: runs a command and streams its stdout
 and stderr to yours as they come; exits with its exit status. Everything from
 the first word after <code>BOX</code> that is not an option belongs to the command (use
@@ -320,6 +338,49 @@ the one line <code>changed</code> prints, with <code>protected</code> at its end
 <pre tabindex="0"><code class="language-sh">hostside stop sw-dev-1 <span class="hl-punct">&amp;&amp;</span> hostside protect sw-dev-1
 hostside new --from sw-dev-1
 hostside unprotect sw-dev-1
+</code></pre>
+<p><strong><code>environment save NAME BOX [OPTIONS]</code></strong>, <strong><code>environment ls</code></strong>,
+<strong><code>environment show NAME</code></strong>, <strong><code>environment rm NAME</code></strong>: your environments, a
+named starting point for sandboxes (SPEC.md, <em>Environments</em>). The noun is
+spelled out because <code>--env</code> sets a variable.</p>
+<ul>
+<li><code>save</code> makes the environment <code>NAME</code> from <code>BOX</code>, a stopped kept sandbox of
+yours, or replaces the one of that name (<code>PUT /v1/environments/NAME</code>).
+Nothing is copied: the sandbox's workspace becomes the environment's disk,
+and the sandbox is deleted. <code>NAME</code> is 1 to 40 of <code>a-z</code>, <code>0-9</code> and <code>-</code>,
+starting with a letter or a digit (the broker's rule; hostside checks it
+wherever it takes an environment's name, <code>new --environment</code> included, so
+any other is a usage error). The options are the defaults of the
+sandboxes made from it, each sent only when given: <code>--profile NAME</code>,
+<code>--grant NAME</code> (repeated) or <code>--grant-set NAME</code> or <code>--no-grants</code>, <code>--vcpus N</code>, <code>--mem SIZE</code>, <code>--timeout DURATION</code>, <code>--keep</code> and <code>--keep-for DURATION</code>.
+Without a grant option the sandboxes made from it get your client's
+default grant set; under <code>tighten-only</code>, from a sandbox with no grants,
+that can be refused (<code>broker_widen</code>), and <code>--no-grants</code> is the way through.
+It prints one line, the name, its build and whether it was made or
+replaced (<code>rust-base  build 7  made</code>); with <code>--json</code>, the environment as it
+came. A refusal seals nothing and leaves the sandbox as it was, unless it
+is <code>broker_upstream</code> or <code>broker_internal</code>: then the broker may have sealed
+the sandbox's disk and not made the environment, and such a sandbox will
+not resume (<code>broker_refused</code>). Run <code>save</code> again to finish it, or delete
+the sandbox (<code>hostside rm BOX</code>). If hostside loses the answer, run <code>save</code>
+again too: once the first has landed it is <code>broker_not_owner</code> (the sandbox
+is gone), and <code>environment show NAME</code> names the sandbox it was made from.</li>
+<li><code>ls</code> lists them, one line each: name, build, disk (used and size), whether
+it is stale (<code>yes</code>, <code>no</code> or <code>-</code> when the broker cannot tell), when it was
+built, and what it was built on (<code>NAME@BUILD</code>). With none, it says <code>no environments</code>.</li>
+<li><code>show NAME</code> prints one as <code>key  value</code> lines: name, build, built, made
+from, built on, base image (its first 12 hex), recipe (its first 12 hex),
+disk, stale, and one line per default (<code>default profile  deps-rust</code>).</li>
+<li><code>rm NAME</code> deletes it and its disk, and prints nothing. It waits for creates
+from it already under way. Sandboxes made from it keep their own disks.</li>
+</ul>
+<p><code>show</code> and <code>rm</code> of a name you do not have are <code>broker_not_found</code>. Exit 0; 1
+the broker refused, or could not be reached; 2 a usage error.</p>
+<pre tabindex="0"><code class="language-sh">hostside stop sw-dev-1
+hostside environment save rust-base sw-dev-1 --profile deps-rust --no-grants --mem 1536M
+hostside environment ls
+hostside new --environment rust-base
+hostside environment rm rust-base
 </code></pre>
 <p><strong><code>forward BOX TARGET [--listen-tcp ADDR | --listen-unix PATH]</code></strong>: a local
 listener whose every connection is a stream of its own (<code>POST …/stream</code>) to

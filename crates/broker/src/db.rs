@@ -99,6 +99,44 @@ CREATE TABLE IF NOT EXISTS audit (
 );
 CREATE INDEX IF NOT EXISTS audit_at ON audit(at);
 CREATE INDEX IF NOT EXISTS audit_cmd ON audit(cmd);
+-- A client's environments (SPEC.md, *Environments*, HS-88): a named, sealed
+-- disk on a runner, the defaults a create from it takes, and the record of
+-- the sandbox it was made from. `build` comes from meta's `build_counter`,
+-- which never goes back.
+CREATE TABLE IF NOT EXISTS environments (
+    id              INTEGER PRIMARY KEY,
+    client          TEXT NOT NULL,
+    name            TEXT NOT NULL,
+    runner          TEXT NOT NULL,
+    vm_id           TEXT NOT NULL,
+    build           INTEGER NOT NULL,
+    built_ms        INTEGER NOT NULL,
+    made_from       TEXT NOT NULL,
+    from_name       TEXT,
+    from_build      INTEGER,
+    base            TEXT,
+    recipe          TEXT,
+    disk_mb         INTEGER NOT NULL,
+    disk_used_bytes INTEGER,
+    defaults        TEXT NOT NULL,
+    profile         TEXT NOT NULL,
+    grants          TEXT,
+    grant_scopes    TEXT,
+    tainted         INTEGER NOT NULL DEFAULT 0,
+    logs_until      INTEGER,
+    last_create_ms  INTEGER,
+    UNIQUE (client, name)
+);
+-- An environment's disk the broker owes its runner a delete of: the old disk
+-- of a replaced environment, or a deleted one's, until the runner's delete
+-- answers 204 or not_found. Counts against no cap of the client's.
+CREATE TABLE IF NOT EXISTS disks_to_delete (
+    vm_id      TEXT PRIMARY KEY,
+    client     TEXT NOT NULL,
+    runner     TEXT NOT NULL,
+    since_ms   INTEGER NOT NULL,
+    logs_until INTEGER
+);
 ";
 
 /// Columns of `sandboxes` and `commands` added since their first versions
@@ -123,6 +161,8 @@ const ADDED: &[(&str, &str, &str)] = &[
     ("sandboxes", "network", "TEXT"),
     ("sandboxes", "grant_scopes", "TEXT"),
     ("sandboxes", "protected", "INTEGER NOT NULL DEFAULT 0"),
+    ("sandboxes", "environment", "TEXT"),
+    ("sandboxes", "environment_build", "INTEGER"),
     ("commands", "status", "TEXT"),
     ("commands", "started_ms", "INTEGER"),
     ("commands", "ended_ms", "INTEGER"),
@@ -188,6 +228,10 @@ pub struct Row {
     /// neither resume nor delete it until it unprotects it; no time limit deletes it, and
     /// disk pressure reclaims it last (SPEC.md, *Protected sandboxes*).
     pub protected: bool,
+    /// The environment this sandbox was made from, and its build (HS-88): its origin, kept
+    /// after the environment is replaced or deleted.
+    pub environment: Option<String>,
+    pub environment_build: Option<i64>,
 }
 
 impl Row {
@@ -228,7 +272,8 @@ impl Row {
 const COLS: &str = "id, name, agent, task, session_id, profile, persistent, vcpus, created, last_used, \
                     status, net_since, net_warned, delete_warned, reminded, snapshot_size, \
                     snapshot_expires, cwd, expires_ms, started_ms, tainted, vm_id, runner, timeout_ms, \
-                    env, mem_mb, disk_mb, snapshot_expiry_ms, work, grants, cap_enabled, revoked, held, logs_until, grant_scopes, protected";
+                    env, mem_mb, disk_mb, snapshot_expiry_ms, work, grants, cap_enabled, revoked, held, logs_until, grant_scopes, protected, \
+                    environment, environment_build";
 
 fn row(r: &SqlRow) -> rusqlite::Result<Row> {
     Ok(Row {
@@ -268,7 +313,151 @@ fn row(r: &SqlRow) -> rusqlite::Result<Row> {
         logs_until: r.get(33)?,
         grant_scopes: r.get(34)?,
         protected: r.get(35)?,
+        environment: r.get(36)?,
+        environment_build: r.get(37)?,
     })
+}
+
+/// An environment's row (SPEC.md, *Environments*).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Env {
+    pub id: i64,
+    pub client: String,
+    pub name: String,
+    /// The runner its disk is on: the build sandbox's.
+    pub runner: String,
+    /// Its disk: the build sandbox's guest, sealed.
+    pub vm_id: String,
+    pub build: i64,
+    pub built_ms: i64,
+    /// The sandbox it was made from, by name.
+    pub made_from: String,
+    /// The environment that sandbox was made from, and its build then.
+    pub from_name: Option<String>,
+    pub from_build: Option<i64>,
+    /// The image the runner booted its build sandbox from, as the seal said; null when the
+    /// runner reported none.
+    pub base: Option<String>,
+    pub recipe: Option<String>,
+    pub disk_mb: i64,
+    pub disk_used_bytes: Option<i64>,
+    /// The `sandbox` defaults, as JSON (an object, `{}` for none), clamped as a create's.
+    pub defaults: String,
+    /// The build sandbox's profile and grants at the `PUT`: what a create from it is judged
+    /// against, as a `source.from` create against its source.
+    pub profile: String,
+    pub grants: Option<String>,
+    pub grant_scopes: Option<String>,
+    pub tainted: bool,
+    /// Unix s: the build sandbox's console is kept until then (its `logs_until`).
+    pub logs_until: Option<i64>,
+    /// Unix ms of the last create from it; null for none yet.
+    pub last_create_ms: Option<i64>,
+}
+
+impl Env {
+    /// The stored defaults, parsed (`{}` when unreadable: they were written by the broker).
+    pub fn defaults_map(&self) -> serde_json::Map<String, serde_json::Value> {
+        serde_json::from_str(&self.defaults).unwrap_or_default()
+    }
+
+    /// The record's grant names.
+    pub fn grant_names(&self) -> Vec<String> {
+        self.grants
+            .as_deref()
+            .and_then(|g| serde_json::from_str::<Vec<String>>(g).ok())
+            .unwrap_or_default()
+    }
+
+    /// The record's narrowed scopes; unreadable ones are `broker_internal`, never wider.
+    pub fn grant_scopes(&self) -> Result<crate::narrow::Scopes, crate::error::BrokerError> {
+        match self.grant_scopes.as_deref() {
+            None => Ok(Default::default()),
+            Some(g) => serde_json::from_str(g).map_err(|_| {
+                tracing::error!(environment = %self.name, client = %self.client, "the stored grant scopes are unreadable");
+                crate::error::BrokerError::internal()
+            }),
+        }
+    }
+
+    /// Its use (SPEC.md, *Environments under disk pressure*): the later of its build and its
+    /// last create, one time for the disk pressure's order and its minimum age.
+    pub fn last_use_ms(&self) -> i64 {
+        self.last_create_ms.unwrap_or(self.built_ms).max(self.built_ms)
+    }
+
+    /// [`Self::last_use_ms`] in whole Unix seconds, the unit of the sweep's clock: the minimum
+    /// age is judged in one unit, so one built earlier in the pass's own second is 0 s old.
+    pub fn last_use_secs(&self) -> i64 {
+        self.last_use_ms().div_euclid(1000)
+    }
+}
+
+const ECOLS: &str = "id, client, name, runner, vm_id, build, built_ms, made_from, from_name, from_build, base, \
+                     recipe, disk_mb, disk_used_bytes, defaults, profile, grants, grant_scopes, tainted, logs_until, \
+                     last_create_ms";
+
+fn env_row(r: &SqlRow) -> rusqlite::Result<Env> {
+    Ok(Env {
+        id: r.get(0)?,
+        client: r.get(1)?,
+        name: r.get(2)?,
+        runner: r.get(3)?,
+        vm_id: r.get(4)?,
+        build: r.get(5)?,
+        built_ms: r.get(6)?,
+        made_from: r.get(7)?,
+        from_name: r.get(8)?,
+        from_build: r.get(9)?,
+        base: r.get(10)?,
+        recipe: r.get(11)?,
+        disk_mb: r.get(12)?,
+        disk_used_bytes: r.get(13)?,
+        defaults: r.get(14)?,
+        profile: r.get(15)?,
+        grants: r.get(16)?,
+        grant_scopes: r.get(17)?,
+        tainted: r.get(18)?,
+        logs_until: r.get(19)?,
+        last_create_ms: r.get(20)?,
+    })
+}
+
+/// A disk awaiting deletion (`disks_to_delete`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Owed {
+    pub vm_id: String,
+    pub client: String,
+    pub runner: String,
+    pub since_ms: i64,
+    pub logs_until: Option<i64>,
+}
+
+fn owed_row(r: &SqlRow) -> rusqlite::Result<Owed> {
+    Ok(Owed { vm_id: r.get(0)?, client: r.get(1)?, runner: r.get(2)?, since_ms: r.get(3)?, logs_until: r.get(4)? })
+}
+
+/// What a `PUT` commits: the new environment's row but for its `build`, `logs_until` and
+/// `id`, which the commit gives it.
+#[derive(Debug, Clone)]
+pub struct NewEnv {
+    pub client: String,
+    pub name: String,
+    pub runner: String,
+    pub vm_id: String,
+    pub built_ms: i64,
+    pub made_from: String,
+    pub from_name: Option<String>,
+    pub from_build: Option<i64>,
+    pub base: Option<String>,
+    pub recipe: Option<String>,
+    pub disk_mb: i64,
+    pub disk_used_bytes: Option<i64>,
+    pub defaults: String,
+    pub profile: String,
+    pub grants: Option<String>,
+    pub grant_scopes: Option<String>,
+    pub tainted: bool,
 }
 
 /// A command as the table keeps it: the broker's record, which outlives the
@@ -324,6 +513,23 @@ pub struct Db {
     pub resuming: HashMap<i64, (String, i64)>,
     /// Open streams per row; a sandbox with any is not idle.
     pub inflight: HashMap<i64, u32>,
+    /// For the tests: the next `put_env` fails before its commit, and rolls back.
+    #[cfg(feature = "test-hooks")]
+    pub fail_env_commit: bool,
+    /// Set: the next read of an environment `put_env` has just written fails.
+    #[cfg(feature = "test-hooks")]
+    pub fail_env_readback: bool,
+}
+
+/// The next number of a counter in `meta`.
+fn bump_in(conn: &Connection, key: &str) -> rusqlite::Result<i64> {
+    let n: i64 = conn.query_row(
+        "SELECT CAST(value AS INTEGER) FROM meta WHERE key = ?1",
+        params![key],
+        |r| r.get(0),
+    )?;
+    conn.execute("UPDATE meta SET value = ?1 WHERE key = ?2", params![(n + 1).to_string(), key])?;
+    Ok(n + 1)
 }
 
 impl Db {
@@ -389,10 +595,19 @@ impl Db {
             "INSERT INTO meta (key, value) VALUES ('cmd_counter', '0') ON CONFLICT (key) DO NOTHING",
             [],
         )?;
+        // Environments' builds count on their own, from 1 (HS-88).
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('build_counter', '0') ON CONFLICT (key) DO NOTHING",
+            [],
+        )?;
         Ok(Db {
             conn,
             resuming: HashMap::new(),
             inflight: HashMap::new(),
+            #[cfg(feature = "test-hooks")]
+            fail_env_commit: false,
+            #[cfg(feature = "test-hooks")]
+            fail_env_readback: false,
         })
     }
 
@@ -417,16 +632,7 @@ impl Db {
     }
 
     fn bump(&mut self, key: &str) -> rusqlite::Result<i64> {
-        let n: i64 = self.conn.query_row(
-            "SELECT CAST(value AS INTEGER) FROM meta WHERE key = ?1",
-            params![key],
-            |r| r.get(0),
-        )?;
-        self.conn.execute(
-            "UPDATE meta SET value = ?1 WHERE key = ?2",
-            params![(n + 1).to_string(), key],
-        )?;
-        Ok(n + 1)
+        bump_in(&self.conn, key)
     }
 
     pub fn rows(&self, cond: &str, p: impl rusqlite::Params) -> rusqlite::Result<Vec<Row>> {
@@ -776,15 +982,193 @@ impl Db {
         Ok(())
     }
 
-    /// The client's sandboxes that hold a disk on a runner: running or kept.
+    /// The client's sandboxes that hold a disk on a runner (running or kept), and its
+    /// environments (SPEC.md, *Caps and accounting*). Disks awaiting deletion count in neither.
     pub fn workspaces(&self, client: &str) -> rusqlite::Result<i64> {
-        self.conn.query_row(
+        let sandboxes: i64 = self.conn.query_row(
             &format!(
                 "SELECT COUNT(*) FROM sandboxes WHERE {LIVE} AND vm_id IS NOT NULL AND agent = ?1"
             ),
             params![client],
             |r| r.get(0),
+        )?;
+        Ok(sandboxes + self.env_count(client)?)
+    }
+
+    // ------------------------------------------------------------ environments
+
+    /// The next build number: from a counter that never goes back (SPEC.md, *Stale*). A `PUT`'s
+    /// commit takes its own inside its transaction (`put_env`).
+    #[allow(dead_code)]
+    pub fn next_build(&mut self) -> rusqlite::Result<i64> {
+        self.bump("build_counter")
+    }
+
+    /// The client's environment by name.
+    pub fn env(&self, client: &str, name: &str) -> rusqlite::Result<Option<Env>> {
+        self.conn
+            .query_row(
+                &format!("SELECT {ECOLS} FROM environments WHERE client = ?1 AND name = ?2"),
+                params![client, name],
+                env_row,
+            )
+            .optional()
+    }
+
+    /// The client's environments, by name.
+    pub fn envs(&self, client: &str) -> rusqlite::Result<Vec<Env>> {
+        let mut st = self
+            .conn
+            .prepare(&format!("SELECT {ECOLS} FROM environments WHERE client = ?1 ORDER BY name"))?;
+        let rows = st.query_map(params![client], env_row)?.collect();
+        rows
+    }
+
+    /// Every environment, by client then name.
+    pub fn envs_all(&self) -> rusqlite::Result<Vec<Env>> {
+        let mut st = self
+            .conn
+            .prepare(&format!("SELECT {ECOLS} FROM environments ORDER BY client, name"))?;
+        let rows = st.query_map([], env_row)?.collect();
+        rows
+    }
+
+    /// How many environments the client holds.
+    pub fn env_count(&self, client: &str) -> rusqlite::Result<i64> {
+        self.conn.query_row(
+            "SELECT COUNT(*) FROM environments WHERE client = ?1",
+            params![client],
+            |r| r.get(0),
         )
+    }
+
+    /// The sizes of the client's environments' disks, in MiB, summed.
+    pub fn env_disk_mb(&self, client: &str) -> rusqlite::Result<i64> {
+        self.conn.query_row(
+            "SELECT COALESCE(SUM(disk_mb), 0) FROM environments WHERE client = ?1",
+            params![client],
+            |r| r.get(0),
+        )
+    }
+
+    /// A `PUT`'s commit, one transaction: the environment's row made or replaced (a new build,
+    /// no creates from it yet), the replaced one's disk owed to its runner, the build sandbox's
+    /// `logs_until` set as a delete sets it (once, to `logs_at` unless it has one), and the
+    /// build sandbox deleted (its guest is the environment's disk now). Returns the new row
+    /// and the one it replaced.
+    pub fn put_env(&mut self, new: &NewEnv, sandbox: i64, logs_at: i64, now_ms: i64) -> rusqlite::Result<(Env, Option<Env>)> {
+        let tx = self.conn.unchecked_transaction()?;
+        let old = self.env(&new.client, &new.name)?;
+        let build = bump_in(&self.conn, "build_counter")?;
+        let logs_until = self.logs_until(sandbox, logs_at)?;
+        self.conn.execute(
+            "INSERT INTO environments (client, name, runner, vm_id, build, built_ms, made_from, from_name, from_build,
+                                       base, recipe, disk_mb, disk_used_bytes, defaults, profile, grants, grant_scopes,
+                                       tainted, logs_until, last_create_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, NULL)
+             ON CONFLICT (client, name) DO UPDATE SET
+                 runner = excluded.runner, vm_id = excluded.vm_id, build = excluded.build,
+                 built_ms = excluded.built_ms, made_from = excluded.made_from, from_name = excluded.from_name,
+                 from_build = excluded.from_build, base = excluded.base, recipe = excluded.recipe,
+                 disk_mb = excluded.disk_mb, disk_used_bytes = excluded.disk_used_bytes,
+                 defaults = excluded.defaults, profile = excluded.profile, grants = excluded.grants,
+                 grant_scopes = excluded.grant_scopes, tainted = excluded.tainted,
+                 logs_until = excluded.logs_until, last_create_ms = NULL",
+            params![
+                new.client, new.name, new.runner, new.vm_id, build, new.built_ms, new.made_from, new.from_name,
+                new.from_build, new.base, new.recipe, new.disk_mb, new.disk_used_bytes, new.defaults, new.profile,
+                new.grants, new.grant_scopes, new.tainted, logs_until
+            ],
+        )?;
+        if let Some(old) = &old {
+            self.conn.execute(
+                "INSERT INTO disks_to_delete (vm_id, client, runner, since_ms, logs_until) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (vm_id) DO NOTHING",
+                params![old.vm_id, old.client, old.runner, now_ms, old.logs_until],
+            )?;
+        }
+        // Its own invariant, whatever the caller held: the build sandbox is there and stopped,
+        // else nothing is written (its disk is the environment's now, never owed).
+        let n = self.conn.execute("UPDATE sandboxes SET status = 'deleted' WHERE id = ?1 AND status = 'stopped'", params![sandbox])?;
+        if n != 1 {
+            return Err(rusqlite::Error::StatementChangedRows(n));
+        }
+        // The answer read inside the transaction: once it commits, nothing that can fail is
+        // left, so an `Err` here is always a `PUT` that changed nothing.
+        #[cfg(feature = "test-hooks")]
+        if std::mem::take(&mut self.fail_env_readback) {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let made = self.env(&new.client, &new.name)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        #[cfg(feature = "test-hooks")]
+        if std::mem::take(&mut self.fail_env_commit) {
+            // Dropped uncommitted: everything above rolls back.
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        tx.commit()?;
+        Ok((made, old))
+    }
+
+    /// A delete of the client's environment, one transaction: its row removed and its disk
+    /// owed to its runner (with the build sandbox's `logs_until`). None when it has none by
+    /// that name.
+    pub fn delete_env(&self, client: &str, name: &str, now_ms: i64) -> rusqlite::Result<Option<Env>> {
+        let tx = self.conn.unchecked_transaction()?;
+        let Some(env) = self.env(client, name)? else {
+            return Ok(None);
+        };
+        self.conn.execute("DELETE FROM environments WHERE id = ?1", params![env.id])?;
+        self.conn.execute(
+            "INSERT INTO disks_to_delete (vm_id, client, runner, since_ms, logs_until) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (vm_id) DO NOTHING",
+            params![env.vm_id, env.client, env.runner, now_ms, env.logs_until],
+        )?;
+        tx.commit()?;
+        Ok(Some(env))
+    }
+
+    /// The removal of an environment whose disk is gone (SPEC.md, *A disk gone*), in one
+    /// statement that names its build: true when it removed it. Nothing is owed: there is no disk.
+    pub fn remove_env_build(&self, client: &str, name: &str, build: i64) -> rusqlite::Result<bool> {
+        let n = self.conn.execute(
+            "DELETE FROM environments WHERE client = ?1 AND name = ?2 AND build = ?3",
+            params![client, name, build],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// A create from the environment, at `ms`.
+    pub fn set_last_create(&self, client: &str, name: &str, build: i64, ms: i64) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE environments SET last_create_ms = ?1 WHERE client = ?2 AND name = ?3 AND build = ?4",
+            params![ms, client, name, build],
+        )?;
+        Ok(())
+    }
+
+    /// The disks awaiting deletion: the client's, a runner's, or every one (oldest first).
+    pub fn owed(&self, client: Option<&str>, runner: Option<&str>) -> rusqlite::Result<Vec<Owed>> {
+        let mut st = self.conn.prepare(
+            "SELECT vm_id, client, runner, since_ms, logs_until FROM disks_to_delete
+             WHERE (?1 IS NULL OR client = ?1) AND (?2 IS NULL OR runner = ?2) ORDER BY since_ms, vm_id",
+        )?;
+        let rows = st.query_map(params![client, runner], owed_row)?.collect();
+        rows
+    }
+
+    /// A disk the runner deleted (or no longer had): no longer owed.
+    pub fn drop_owed(&self, vm_id: &str) -> rusqlite::Result<()> {
+        self.conn.execute("DELETE FROM disks_to_delete WHERE vm_id = ?1", params![vm_id])?;
+        Ok(())
+    }
+
+    /// A create from an environment: the new sandbox's origin.
+    pub fn set_origin(&self, id: i64, environment: &str, build: i64) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE sandboxes SET environment = ?1, environment_build = ?2 WHERE id = ?3",
+            params![environment, build, id],
+        )?;
+        Ok(())
     }
 
     /// Active CPU ms for `clients` over days starting with `prefix`
@@ -1070,6 +1454,100 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
         assert!(db.rows("1", []).unwrap()[0].tainted);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A build sandbox as a `PUT` finds one: kept and stopped.
+    fn stopped_sandbox(db: &Db, n: i64) -> i64 {
+        let id = db
+            .insert_starting("assistant", None, &format!("s-{n}"), "deny-all", true, 1, 0, &format!("v-x-{n}"), "r", 1000, "{}", 1024, 2048, 0, &[], false, false)
+            .unwrap()
+            .0;
+        db.conn.execute("UPDATE sandboxes SET status = 'stopped' WHERE id = ?1", params![id]).unwrap();
+        id
+    }
+
+    fn new_env(vm: &str) -> NewEnv {
+        NewEnv {
+            client: "assistant".into(),
+            name: "rust".into(),
+            runner: "r".into(),
+            vm_id: vm.into(),
+            built_ms: 5,
+            made_from: "sw-assistant-1".into(),
+            from_name: None,
+            from_build: None,
+            base: Some("img".into()),
+            recipe: None,
+            disk_mb: 2048,
+            disk_used_bytes: Some(7),
+            defaults: "{}".into(),
+            profile: "deny-all".into(),
+            grants: Some("[]".into()),
+            grant_scopes: None,
+            tainted: false,
+        }
+    }
+
+    /// R4: a `PUT`'s commit holds its own invariant: the sandbox it deletes is there and stopped,
+    /// else the transaction fails and nothing is written (never a live disk owed, never an
+    /// environment with no build sandbox).
+    #[test]
+    fn put_env_needs_its_stopped_sandbox() {
+        let mut db = Db::open(Path::new(":memory:")).unwrap();
+        let a = stopped_sandbox(&db, 1);
+        db.conn.execute("UPDATE sandboxes SET status = 'running' WHERE id = ?1", params![a]).unwrap();
+        assert!(db.put_env(&new_env("v-x-1"), a, 100, 1_000).is_err(), "a running one");
+        assert!(db.put_env(&new_env("v-x-9"), 999, 100, 1_000).is_err(), "none by that id");
+        assert_eq!(db.env_count("assistant").unwrap(), 0);
+        let row = db.one("id = ?1", params![a]).unwrap().unwrap();
+        assert_eq!((row.status.as_str(), row.logs_until), ("running", None), "rolled back whole");
+        db.conn.execute("UPDATE sandboxes SET status = 'stopped' WHERE id = ?1", params![a]).unwrap();
+        let (one, _) = db.put_env(&new_env("v-x-1"), a, 100, 1_000).unwrap();
+        // The same sandbox again, deleted now: its disk is the environment's, never owed.
+        assert!(db.put_env(&new_env("v-x-1"), a, 100, 2_000).is_err(), "a deleted one");
+        assert_eq!(db.env("assistant", "rust").unwrap().map(|e| e.build), Some(one.build));
+        assert!(db.owed(None, None).unwrap().is_empty());
+    }
+
+    /// HS-88: builds come from a counter that never goes back: a replacement takes a new one,
+    /// and a name deleted and made again does not take its old build back. A replacement's old
+    /// disk is owed, a delete's too, each with the build sandbox's `logs_until`; the build
+    /// sandboxes are deleted with their `logs_until` set once.
+    #[test]
+    fn builds_never_repeat() {
+        let mut db = Db::open(Path::new(":memory:")).unwrap();
+        let sandbox = stopped_sandbox;
+        let new = new_env;
+        let a = sandbox(&db, 1);
+        let (one, old) = db.put_env(&new("v-x-1"), a, 100, 1_000).unwrap();
+        assert_eq!((one.build, one.logs_until, old), (1, Some(100), None));
+        assert_eq!(db.one("id = ?1", params![a]).unwrap().unwrap().status, "deleted");
+        db.set_last_create("assistant", "rust", 1, 3_000).unwrap();
+        let b = sandbox(&db, 2);
+        db.conn.execute("UPDATE sandboxes SET logs_until = 50 WHERE id = ?1", params![b]).unwrap();
+        let (two, old) = db.put_env(&new("v-x-2"), b, 100, 2_000).unwrap();
+        assert_eq!((two.build, two.logs_until, two.last_create_ms), (2, Some(50), None), "a logs_until is set once; a new build has no creates");
+        assert_eq!(old.map(|o| (o.build, o.vm_id, o.last_create_ms)), Some((1, "v-x-1".into(), Some(3_000))));
+        assert_eq!(
+            db.owed(None, None).unwrap(),
+            vec![Owed { vm_id: "v-x-1".into(), client: "assistant".into(), runner: "r".into(), since_ms: 2_000, logs_until: Some(100) }]
+        );
+        let gone = db.delete_env("assistant", "rust", 4_000).unwrap().unwrap();
+        assert_eq!(gone.build, 2);
+        assert_eq!(db.env("assistant", "rust").unwrap(), None);
+        assert_eq!(db.owed(Some("assistant"), Some("r")).unwrap().len(), 2, "both disks owed");
+        assert_eq!(db.delete_env("assistant", "rust", 4_000).unwrap(), None, "nothing left to delete");
+        let c = sandbox(&db, 3);
+        let (three, old) = db.put_env(&new("v-x-3"), c, 100, 5_000).unwrap();
+        assert_eq!((three.build, old), (3, None), "the name made again takes a new build");
+        assert_eq!(db.next_build().unwrap(), 4, "the counter never goes back");
+        assert!(!db.remove_env_build("assistant", "rust", 2).unwrap(), "another build is left alone");
+        assert!(db.remove_env_build("assistant", "rust", 3).unwrap());
+        assert_eq!(db.env_count("assistant").unwrap(), 0);
+        let vms: Vec<String> = db.owed(None, None).unwrap().into_iter().map(|o| o.vm_id).collect();
+        assert_eq!(vms, ["v-x-1", "v-x-2"], "the owed disks, oldest first; the removed one's not (it had none)");
+        db.drop_owed("v-x-1").unwrap();
+        assert_eq!(db.owed(None, None).unwrap().len(), 1);
     }
 
     #[test]

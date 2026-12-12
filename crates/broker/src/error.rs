@@ -24,6 +24,8 @@ pub mod cap {
     pub const LONG_CALLS: &str = "long_calls";
     pub const DETACHED: &str = "detached";
     pub const CAPACITY: &str = "capacity";
+    /// The client holds `environments_max` environments, and a `PUT` names a new one (HS-88).
+    pub const ENVIRONMENTS: &str = "environments";
 
     /// Every word, as `/v1/status` lists them.
     pub const ALL: &[&str] = &[
@@ -39,6 +41,7 @@ pub mod cap {
         LONG_CALLS,
         DETACHED,
         CAPACITY,
+        ENVIRONMENTS,
     ];
 }
 

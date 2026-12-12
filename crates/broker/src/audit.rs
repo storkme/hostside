@@ -32,8 +32,29 @@ pub mod kind {
     pub const RELEASE: &str = "release";
     /// The client's protect or unprotect of a sandbox (`protected` says which).
     pub const PROTECT: &str = "protect";
+    /// An environment made or replaced (`PUT /v1/environments/{name}`, HS-88).
+    pub const ENVIRONMENT_PUT: &str = "environment_put";
+    /// An environment deleted by its client, or the operator (`by: "control"`).
+    pub const ENVIRONMENT_DELETE: &str = "environment_delete";
 
-    pub const ALL: [&str; 14] = [COMMAND, FILES_PUT, FILES_GET, PROFILE, GRANTS, CREATE, STOP, RESUME, DELETE, EXTEND, SESSION, STREAM, RELEASE, PROTECT];
+    pub const ALL: [&str; 16] = [
+        COMMAND,
+        FILES_PUT,
+        FILES_GET,
+        PROFILE,
+        GRANTS,
+        CREATE,
+        STOP,
+        RESUME,
+        DELETE,
+        EXTEND,
+        SESSION,
+        STREAM,
+        RELEASE,
+        PROTECT,
+        ENVIRONMENT_PUT,
+        ENVIRONMENT_DELETE,
+    ];
 }
 
 /// The kind of row a `/v1` call is kept under, by the broker's op: the
@@ -53,6 +74,8 @@ pub fn of_op(op: &str) -> Option<&'static str> {
         "files_get" => kind::FILES_GET,
         "cmd" => kind::COMMAND,
         "stream" => kind::STREAM,
+        "environment_put" => kind::ENVIRONMENT_PUT,
+        "environment_delete" => kind::ENVIRONMENT_DELETE,
         _ => return None,
     })
 }
@@ -551,7 +574,12 @@ mod tests {
         assert_eq!(of_op("stream"), Some(kind::STREAM));
         assert_eq!(of_op("grants"), Some(kind::GRANTS));
         assert_eq!(of_op("protected"), Some(kind::PROTECT));
-        for op in ["get", "list", "cmd_list", "cmd_get", "logs", "kill", "notices", "ack", "status", "unknown"] {
+        assert_eq!(of_op("environment_put"), Some(kind::ENVIRONMENT_PUT));
+        assert_eq!(of_op("environment_delete"), Some(kind::ENVIRONMENT_DELETE));
+        for op in [
+            "get", "list", "cmd_list", "cmd_get", "logs", "kill", "notices", "ack", "status", "environment_list",
+            "environment_get", "unknown",
+        ] {
             assert_eq!(of_op(op), None, "{op}");
         }
     }

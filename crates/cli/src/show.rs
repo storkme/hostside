@@ -2,7 +2,7 @@
 //! KiB/MiB/GiB, durations as 4m30s, times as how long ago or how soon.
 
 use crate::api::fields;
-use crate::units::{fmt_bytes, fmt_ms, when, MIB};
+use crate::units::{fmt_bytes, fmt_ms, fmt_rel, now_ms, when, MIB};
 use serde_json::Value;
 
 /// Rows as aligned columns, two spaces apart; the last column is not padded.
@@ -109,6 +109,112 @@ fn expiry(v: &Value) -> String {
     }
 }
 
+/// `NAME@BUILD`, from the `{"name", "build"}` of a sandbox's `environment` or an
+/// environment's `from`: the key `key` of `v`.
+fn environment_ref(v: &Value, key: &str) -> Option<String> {
+    let e = v.get(key)?;
+    Some(format!("{}@{}", e.get("name")?.as_str()?, e.get("build")?.as_u64()?))
+}
+
+/// `yes`, `no`, or `-` for an environment's `stale` (`null`: the broker cannot tell).
+fn stale(e: &Value) -> &'static str {
+    match e.get("stale").and_then(Value::as_bool) {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "-",
+    }
+}
+
+/// An environment's disk: its size, and how much of it is used when the broker says.
+fn environment_disk(e: &Value) -> String {
+    let size = u(e, "disk_mib").map(|m| fmt_bytes(m * MIB));
+    match (u(e, "disk_used_bytes"), size) {
+        (Some(used), Some(size)) => format!("{size} ({} used)", fmt_bytes(used)),
+        (None, size) => dash(size),
+        (Some(used), None) => format!("{} used", fmt_bytes(used)),
+    }
+}
+
+/// When it was built: how long ago, from `built_ms`.
+fn built(e: &Value) -> String {
+    dash(u(e, "built_ms").map(|t| fmt_rel(t as i64, now_ms())))
+}
+
+/// `PUT /v1/environments/NAME`'s answer as one line: `rust-base  build 7  made`, or
+/// `replaced` for the 200 (`made` is whether it was the 201).
+pub fn environment_saved(e: &Value, made: bool) -> String {
+    format!("{}  build {}  {}\n", s(e, "name"), u(e, "build").map(|b| b.to_string()).unwrap_or_else(|| "-".into()), if made { "made" } else { "replaced" })
+}
+
+/// `GET /v1/environments`.
+pub fn environments(v: &Value) -> String {
+    let list = v.get("environments").and_then(Value::as_array).cloned().unwrap_or_default();
+    if list.is_empty() {
+        return "no environments\n".into();
+    }
+    let mut rows = vec![["NAME", "BUILD", "DISK", "STALE", "BUILT", "FROM"].iter().map(|c| c.to_string()).collect::<Vec<_>>()];
+    for e in &list {
+        let disk = match (u(e, "disk_used_bytes"), u(e, "disk_mib")) {
+            (Some(used), Some(size)) => format!("{}/{}", fmt_bytes(used), fmt_bytes(size * MIB)),
+            (None, size) => dash(mib(size)),
+            (Some(used), None) => fmt_bytes(used),
+        };
+        rows.push(vec![
+            s(e, "name").into(),
+            dash(u(e, "build").map(|b| b.to_string())),
+            disk,
+            stale(e).into(),
+            built(e),
+            dash(environment_ref(e, "from")),
+        ]);
+    }
+    table(&rows)
+}
+
+/// One environment, as `key  value` lines: what it is, then one line per default.
+pub fn environment(e: &Value) -> String {
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut add = |k: &str, v: String| rows.push(vec![k.to_string(), v]);
+    let hex12 = |k: &str| dash(e.get(k).and_then(Value::as_str).map(|h| h.chars().take(12).collect::<String>()));
+    add("name", s(e, "name").into());
+    add("build", dash(u(e, "build").map(|b| b.to_string())));
+    add("built", built(e));
+    add("made from", dash(e.get("made_from").and_then(Value::as_str).map(String::from)));
+    add("built on", dash(environment_ref(e, "from")));
+    add("base image", hex12("base"));
+    add("recipe", hex12("recipe"));
+    add("disk", environment_disk(e));
+    add("stale", stale(e).into());
+    if let Some(d) = e.get("sandbox").and_then(Value::as_object) {
+        let dv = |k: &str| d.get(k).filter(|v| !v.is_null());
+        if let Some(p) = dv("profile").and_then(Value::as_str) {
+            add("default profile", p.into());
+        }
+        if let Some(g) = names(dv("grants")) {
+            add("default grants", g);
+        }
+        if let Some(g) = dv("grant_set").and_then(Value::as_str) {
+            add("default grant set", g.into());
+        }
+        if let Some(n) = dv("vcpus").and_then(Value::as_u64) {
+            add("default vcpus", n.to_string());
+        }
+        if let Some(m) = dv("mem_mib").and_then(Value::as_u64) {
+            add("default memory", fmt_bytes(m * MIB));
+        }
+        if let Some(k) = dv("persistent").and_then(Value::as_bool) {
+            add("default kept", if k { "yes" } else { "no" }.into());
+        }
+        if let Some(ms) = dv("snapshot_expiry_ms").and_then(Value::as_u64) {
+            add("default keep for", fmt_ms(ms));
+        }
+        if let Some(ms) = dv("timeout_ms").and_then(Value::as_u64) {
+            add("default timeout", fmt_ms(ms));
+        }
+    }
+    table(&rows)
+}
+
 /// `GET /v1/sandboxes`.
 pub fn sandboxes(v: &Value) -> String {
     let list = v.get("sandboxes").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -164,6 +270,9 @@ pub fn sandbox(b: &Value) -> String {
     add("status", s(b, "status").into());
     if !s(b, "task").is_empty() {
         add("task", s(b, "task").into());
+    }
+    if let Some(e) = environment_ref(b, "environment") {
+        add("environment", e);
     }
     add("profile", s(b, "profile").into());
     if let Some(g) = names(b.get("grants")) {
@@ -372,6 +481,17 @@ pub fn status(v: &Value) -> String {
             add("protected", of(u(&us, "protected").map(|n| n.to_string()), Some(max.to_string())));
         }
     }
+    // Only from a broker that counts them: `usage.environments` (and `caps.environments_max`,
+    // null for a client that may keep nothing).
+    if let Some(held) = u(&us, "environments") {
+        add(
+            "environments",
+            match u(&caps, "environments_max") {
+                Some(max) => format!("{held} of {max}"),
+                None => format!("{held} (none allowed)"),
+            },
+        );
+    }
     let n = v.get("sandboxes").and_then(Value::as_array).map(Vec::len).unwrap_or(0);
     add("sandboxes", n.to_string());
     table(&rows)
@@ -473,5 +593,62 @@ mod tests {
         let l: Vec<&str> = t.lines().collect();
         assert!(l[1].starts_with("c-2  finished  137") && l[1].contains("5s") && l[1].ends_with("SIGKILL,timed_out"), "{t}");
         assert!(l[2].starts_with("c-1  lost      -"), "{t}");
+    }
+
+    #[test]
+    fn environments_read_as_a_table_and_as_lines() {
+        let now = crate::units::now_ms();
+        let e = json!({"name": "rust-web", "build": 7, "built_ms": now - 3 * 3_600_000, "made_from": "sw-chatbot-a-12",
+            "from": {"name": "rust-base", "build": 4}, "base": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "recipe": null, "disk_mib": 8192, "disk_used_bytes": 3_649_999_872u64, "stale": false,
+            "sandbox": {"profile": "deps-rust", "grants": [], "vcpus": 2, "mem_mib": 1536, "persistent": true,
+                        "snapshot_expiry_ms": 604_800_000, "timeout_ms": 1_800_000}});
+        let bare = json!({"name": "b", "build": 1, "built_ms": now, "made_from": "sw-a-1", "base": null, "recipe": null,
+            "disk_mib": 1024, "disk_used_bytes": 0, "stale": null, "sandbox": {}});
+        let t = environments(&json!({"environments": [e.clone(), bare.clone()]}));
+        let l: Vec<&str> = t.lines().collect();
+        assert_eq!(l.len(), 3, "{t}");
+        assert!(l[0].starts_with("NAME") && l[0].contains("BUILD") && l[0].contains("DISK") && l[0].contains("STALE") && l[0].ends_with("FROM"), "{t}");
+        assert!(l[1].starts_with("rust-web") && l[1].contains("3.4 GiB/8 GiB") && l[1].contains(" no ") && l[1].ends_with("rust-base@4"), "{t}");
+        assert!(l[2].starts_with("b ") && l[2].contains(" - ") && l[2].ends_with(" -"), "stale unknown and built on nothing: {t}");
+        assert_eq!(environments(&json!({"environments": []})), "no environments\n");
+
+        let d = environment(&e);
+        for line in [
+            "name             rust-web\n",
+            "build            7\n",
+            "made from        sw-chatbot-a-12\n",
+            "built on         rust-base@4\n",
+            "base image       e3b0c44298fc\n",
+            "recipe           -\n",
+            "disk             8 GiB (3.4 GiB used)\n",
+            "stale            no\n",
+            "default profile  deps-rust\n",
+            "default grants   (none)\n",
+            "default vcpus    2\n",
+            "default memory   1.5 GiB\n",
+            "default kept     yes\n",
+            "default keep for 7d\n",
+            "default timeout  30m\n",
+        ] {
+            let norm = |x: &str| x.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(d.lines().any(|l| norm(l) == norm(line.trim_end())), "{line:?} in {d}");
+        }
+        let b = environment(&bare);
+        assert!(!b.contains("default") && b.contains("stale") && b.lines().any(|l| l.starts_with("built on") && l.ends_with(" -")), "{b}");
+        assert_eq!(environment_saved(&e, true), "rust-web  build 7  made\n");
+        assert_eq!(environment_saved(&e, false), "rust-web  build 7  replaced\n");
+    }
+
+    #[test]
+    fn a_sandbox_and_the_status_name_their_environments() {
+        let b = sandbox(&json!({"name": "sw-a-2", "profile": "deps-rust", "environment": {"name": "rust-base", "build": 7}}));
+        assert!(b.lines().any(|l| l.starts_with("environment ") && l.ends_with(" rust-base@7")), "{b}");
+        assert!(!sandbox(&json!({"name": "sw-a-2"})).contains("environment"));
+        let st = |us: Value, caps: Value| status(&json!({"client": "c", "usage": us, "caps": caps}));
+        let line = |t: &str| t.lines().find(|l| l.starts_with("environments")).map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "));
+        assert_eq!(line(&st(json!({"environments": 1}), json!({"environments_max": 2}))).as_deref(), Some("environments 1 of 2"));
+        assert_eq!(line(&st(json!({"environments": 0}), json!({"environments_max": null}))).as_deref(), Some("environments 0 (none allowed)"));
+        assert_eq!(line(&st(json!({}), json!({}))), None, "a broker that does not count them: no line");
     }
 }

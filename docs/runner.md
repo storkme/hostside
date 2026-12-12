@@ -674,12 +674,12 @@ runner still starts, and says so: a `warning:` line of `--check-config`, and
 a warning in the log at every start. On such a host guests writing their own
 disks can bring the filesystem to zero free; creates and growths are then
 refused (`limit`), and a record that cannot be written is an error in the
-log.
+log (a seal's is the seal's failure, *Sealed guests*).
 
 ### State, and the jail
 
 ```
-<state_dir>/vms/<id>/meta.json     the guest's record: sizes, times, the last end and its usage, the last CPU reading
+<state_dir>/vms/<id>/meta.json     the guest's record: sizes, times, the last end and its usage, the last CPU reading, the image its last boot ran on, whether it is sealed
 <state_dir>/vms/<id>/work.ext4     its workspace disk (sparse); root's 0600 while it is stopped
 <state_dir>/vms/<id>/console.log   the guest's serial console, its last console_keep_bytes: guest content, root's 0600
 <state_dir>/vms/<id>/console.cut   there when the console was cut to its tail, at any boot since the guest's create: empty, root's 0600
@@ -778,6 +778,71 @@ takes them and a sandbox without a console still has them. The proxy's stderr,
 too, is drained and counted (lines and bytes: what the log says of it), never
 kept.
 
+**The image** (HS-88). The runner hashes its `image` file (SHA-256, 64
+lowercase hex) when it starts, and keeps the hash with the file's identity
+then: its device, inode, size and mtime, read by `stat`. It reads the
+identity again each time it answers `GET /v1/health` and at each boot, and
+hashes the file again when the identity differs, so an image replaced under
+a running runner shows in the health's `image` at its next read, with no
+boot needed. A boot links the file into its jail anew (step 2, below); after
+linking, the runner compares the linked file's identity with the one it
+hashed and hashes again if they differ, so a guest's hash is of the file its
+jail links. That hash is the guest's `image` (*The API*), kept in
+`meta.json` from that boot until the next. One hash is made at a time,
+under a lock of its own, and a caller that finds the identity unchanged
+takes the hash kept. A file the runner cannot hash leaves `image` `null`, in
+the health and in a guest booted then, and the runner logs why; the boot
+goes on. A boot's deadline is enforced before the boot waits for a hash, and
+it waits no longer than that deadline: a guest whose hash is not known by
+then has `image` `null` for that session, and the hash, which goes on, is
+kept for the next boot. A guest's `image` is `null` too when the launcher
+cannot say which file its jail linked, and when the file that was read is
+not the one linked: a guest is never given the hash of another file.
+
+**Sealed guests** (HS-88). `POST /v1/vms/{id}/seal` makes a stopped guest's
+disk a starting point that never boots again (SPEC.md, *Environments*). The
+call takes the guest's turn, so it waits behind a start, a copy or a delete
+already queued for it, and seals only a guest that is stopped and whose
+process is gone: one running, starting or stopping, or one whose slot is
+kept for a process that survived its kill, is `conflict`. Sealing a sealed
+guest succeeds and changes nothing. The answer is the guest object, which
+carries the disk's size (`disk_size_bytes`), what it holds
+(`disk_used_bytes`) and the `image` of its last boot: the broker takes an
+environment's size and `base` from it, not from its own record. The size is
+the disk file's length, read under the turn: a growth whose record could not
+be written leaves a record smaller than its file, and the record written
+with the seal carries the file's length. The mark is
+`meta.json`'s `sealed`, and a seal is durable or did not happen: the runner
+writes the guest's record with the mark first, by the whole-file write and
+rename every record is written by (*State, and the jail*), and only once
+that write has succeeded does it hold the guest sealed and answer. A write
+that fails is `internal`, with nothing marked, so the guest is as it was and
+a seal sent again tries again. A guest already marked answers the same
+success and writes nothing. A runner that starts reads the mark with the
+record: a guest whose record on disk is sealed is sealed. From then
+the guest's `start` is `conflict` for good, and so is a growth of its disk
+(`POST /v1/vms/{id}/disk`); its `GET`, its listing, a copy of it (`copy_of`)
+and its delete work as for any stopped guest. Nothing takes the mark away: a
+sealed guest is deleted, never unsealed.
+
+At `start` and at `disk`, the order is: a body of the wrong shape is
+`bad_request` first; then what is judged of the body alone, before the
+guest's turn and for a sealed guest as for any (at `disk`, a `new_mib` of 0
+is `bad_request` and one over `disk_mib_max` `limit`; at `start`, the names,
+the sizes, the boot and capability options, and a deadline already past
+when the call came, `bad_request`); then, under the guest's turn, a guest
+that is not stopped is `conflict`, and a sealed one is `conflict`, before
+anything judged against the guest: at `disk`, a slot kept for a survivor
+(`conflict`), a size below the disk's (`bad_request`), the same size (no
+change) and the room for the growth (`limit`); at `start`, a deadline that
+passed while the call waited for the turn (`bad_request`), the lifetime
+(`too_long`), a slot kept for a survivor and a free slot. So a sealed guest
+asked to shrink, or to keep its size, is `conflict`, and so is a sealed
+guest's start whose deadline passed during its wait; one whose deadline had
+passed when it was asked is `bad_request`. The seal's own body is judged
+first too, before the turn: no body or `{}` is taken, and anything else is
+`bad_request`, whitespace alone and a body over the API's 64 KiB included.
+
 **Starting a guest**, in this order (with `--no-api` the guest boots the
 moment Firecracker starts, so everything is in place first; the jailer takes
 a chroot that already exists):
@@ -797,7 +862,9 @@ a chroot that already exists):
    every entry made through its directory's descriptor (`O_EXCL`, or
    `EEXIST`), so nothing a guest once put in a jail is ever built into. The
    jail's root, `0700`, the slot's uid's (`/dev` root's `0755`). In it: **hard links** of the
-   kernel (`/vmlinux`) and the image (`/rootfs.ext4`), root's 0444; a hard
+   kernel (`/vmlinux`) and the image (`/rootfs.ext4`), root's 0444, the
+   image's identity checked against its hash once it is linked (*The
+   image*, above); a hard
    link of the workspace disk (`/work.ext4`), the slot's uid's, 0600 (a hard
    link is the same inode, so the runner chowns it back to root 0600 when the
    guest ends); `/vm.json`, root's 0644. The
@@ -1015,7 +1082,9 @@ end), `runner_restart`. A task per running guest watches the process, the
 clock and the deadline, so a guest that ends on its own is `crash` even if
 nobody asks.
 
-**A runner that starts** finds what the last one left: every guest that was
+**A runner that starts** finds what the last one left: a record whose disk
+file is longer than it says takes the file's length (a growth whose record
+was not written; one line in the log); every guest that was
 `running` or `stopping` is marked stopped (`last_end.reason =
 "runner_restart"`, its usage the last CPU reading and the time since the
 session's start, no bytes, and `counts_lost: true`: its names and caps were
@@ -1115,13 +1184,14 @@ The entries are passed to the proxy as they are. `"any_name": true` stands for
 
 | call | body | does | answers |
 |---|---|---|---|
-| `GET /v1/health` | | | `{"version","running","slots_free","mem_budget_mib","mem_budget_free_mib","state_free_bytes","disks_bytes","mem_available_bytes","kvm"}`: `running` counts the guests not stopped; `mem_budget_free_mib` is `mem_budget_mib` less what the guests holding a slot take; `mem_available_bytes` is the lesser of the host's `MemAvailable` and the service cgroup's `memory.max` less `memory.current`; `kvm` is true when `/dev/kvm` is a character device (no sandbox starts without it) |
-| `POST /v1/vms` | `{"id","vcpus","mem_mib","disk":{"new_mib":n} or {"copy_of":"<id>"},"names":[…],"any_name":false,"deadline_ms"}`, and optionally `"principal":{"client","sandbox","session"}`, `"grants":{…}`, `"cap_enabled":false`, `"daemon_entrypoint":"/opt/bundle/…"`, `"bundle":"<name>"` | claims the id under the map's lock (of two creates of one id, one is `exists` and takes nothing), reserves the disk's bytes (so two creates at once cannot both pass `disks_max_bytes`; released on every failure) and takes a slot; makes the disk (sparse and blank, or a copy of a **stopped** guest's with `cp --reflink=auto --sparse=always`, **holding the source's turn** for the copy, 600 s at most, `cp` killed at the limit); with `cap_enabled`, registers the slot's principal and grants (`set`) and starts the capability front before the boot (a grant the service refuses is `grant_refused`; any other refused registration is `boot_failed`); boots, waits for `ready` | a deadline further than `max_lifetime_secs` from now is `too_long`, with nothing made; 201, the guest; on any failure everything made is removed, jail and cgroups too (`boot_failed`, 502), unless its process survives SIGKILL: then nothing of it is removed, its record (`starting`, its slot) kept for a restart, its slot taken, and a create of its id is `conflict` until a restart finds the process gone |
+| `GET /v1/health` | | | `{"version","running","slots_free","mem_budget_mib","mem_budget_free_mib","state_free_bytes","disks_bytes","mem_available_bytes","kvm","image"}`: `running` counts the guests not stopped; `image` is the hash of the image file as it is now (*The image*), `null` when it cannot be hashed; `mem_budget_free_mib` is `mem_budget_mib` less what the guests holding a slot take; `mem_available_bytes` is the lesser of the host's `MemAvailable` and the service cgroup's `memory.max` less `memory.current`; `kvm` is true when `/dev/kvm` is a character device (no sandbox starts without it) |
+| `POST /v1/vms` | `{"id","vcpus","mem_mib","disk":{"new_mib":n} or {"copy_of":"<id>"} or {"copy_of":"<id>","new_mib":n},"names":[…],"any_name":false,"deadline_ms"}`, and optionally `"principal":{"client","sandbox","session"}`, `"grants":{…}`, `"cap_enabled":false`, `"daemon_entrypoint":"/opt/bundle/…"`, `"bundle":"<name>"` | claims the id under the map's lock (of two creates of one id, one is `exists` and takes nothing), reserves the disk's bytes (so two creates at once cannot both pass `disks_max_bytes`; released on every failure) and takes a slot; makes the disk (sparse and blank, or a copy of a **stopped** guest's, sealed or not, with `cp --reflink=auto --sparse=always`, **holding the source's turn** for the copy, 600 s at most, `cp` killed at the limit); a copy with `new_mib` (HS-88, the **grown copy**) is admitted at that size (within `disk_mib_max`, else `limit`; its bytes reserved against `disks_max_bytes`), checked against the source's size under the source's turn (smaller is `bad_request`, the same size no growth; the size is the source's disk file's length, not its record's, and a plain copy is recorded and admitted at that length), grown by a sparse truncate once copied, before its first boot, and recorded at that size (`disk_size_bytes`); the agent grows the filesystem at that boot; with `cap_enabled`, registers the slot's principal and grants (`set`) and starts the capability front before the boot (a grant the service refuses is `grant_refused`; any other refused registration is `boot_failed`); boots, waits for `ready` | a `disk` that is not exactly one of its three shapes (another shape, or a key beyond them) is `bad_request`, with nothing made; a deadline further than `max_lifetime_secs` from now is `too_long`, with nothing made; a `copy_of` of an id with no guest is `not_found`, with nothing made (the broker reads it as an environment's disk gone: SPEC.md, *Environments*); 201, the guest; on any failure everything made is removed, jail and cgroups too (`boot_failed`, 502), unless its process survives SIGKILL: then nothing of it is removed, its record (`starting`, its slot) kept for a restart, its slot taken, and a create of its id is `conflict` until a restart finds the process gone |
 | `GET /v1/vms` | | | `{"vms":[guest…]}` |
 | `GET /v1/vms/{id}` | | | the guest |
-| `POST /v1/vms/{id}/start` | `{"vcpus","mem_mib","names","any_name","deadline_ms","principal","grants","cap_enabled","daemon_entrypoint","bundle"}` | boots a stopped guest on its disk, a session of its own (the record's `session_start_ms` is now, however old the create), and registers capability fields when enabled (a grant the service refuses is `grant_refused`) | the guest; a failed boot is `boot_failed` and the guest stays stopped, its disk kept; a deadline further than `max_lifetime_secs` from now is `too_long` |
+| `POST /v1/vms/{id}/start` | `{"vcpus","mem_mib","names","any_name","deadline_ms","principal","grants","cap_enabled","daemon_entrypoint","bundle"}` | boots a stopped guest on its disk, a session of its own (the record's `session_start_ms` is now, however old the create), and registers capability fields when enabled (a grant the service refuses is `grant_refused`) | the guest; a failed boot is `boot_failed` and the guest stays stopped, its disk kept; a deadline further than `max_lifetime_secs` from now is `too_long`; a sealed guest is `conflict` (*Sealed guests*, for where it sits among the checks) |
 | `POST /v1/vms/{id}/stop` | | ends it (*Ending a guest*); keeps the disk. A guest left `stopping` by an end that stopped half-way is taken up and ended | the guest, with `last_end`; `conflict` for a guest that is stopped or `starting` |
-| `POST /v1/vms/{id}/disk` | `{"new_mib"}` | step 3: grows a **stopped** guest's disk (a sparse truncate of `work.ext4`, the record's `disk_size_bytes` with it); within `disk_mib_max`, the growth within `disks_max_bytes`; the agent grows the filesystem at its next boot | the guest; a shrink is `bad_request`, a running guest `conflict`, the same size no change |
+| `POST /v1/vms/{id}/disk` | `{"new_mib"}` | step 3: grows a **stopped** guest's disk (a sparse truncate of `work.ext4`, the record's `disk_size_bytes` with it); within `disk_mib_max`, the growth within `disks_max_bytes`; the agent grows the filesystem at its next boot | the guest; a shrink is `bad_request`, a running guest `conflict`, a sealed one `conflict` (*Sealed guests*: before the size is compared, so a sealed guest's shrink is `conflict` too), the same size no change |
+| `POST /v1/vms/{id}/seal` | empty, or `{}` (any field is `bad_request`) | HS-88: under the guest's turn, marks a stopped guest whose process is gone `sealed` in its record, for good (*Sealed guests*) | the guest, with `"sealed": true` and its `disk_size_bytes`, `disk_used_bytes` and `image`, once the record with the mark is written; a record that cannot be written is `internal`, with nothing marked; sealing a sealed guest is the same answer and writes nothing; a guest running, `starting` or `stopping`, or one whose slot is kept for a survivor of SIGKILL, is `conflict`; `not_found` for an id with no guest (a runner from before HS-88 answers `not_found` for the path, whatever guest it holds) |
 | `POST /v1/vms/{id}/deadline` | `{"deadline_ms"}` | moves the deadline of a running guest (its task re-arms), decided under the guest's turn, which every end holds; a deadline that came while this held the turn is looked at again once the task has the turn, so the answer holds; a guest that is not running (`starting`, `stopping` or `stopped`) is `conflict` and nothing is kept, since a `start` sends its own; further than `max_lifetime_secs` after the session's start is `too_long` | the guest |
 | `PUT /v1/vms/{id}/names` | `{"names":[…],"any_name":false}` | the proxy's policy swapped (`{"op":"policy"}`, `ok` awaited); a guest that is not running is `conflict`; a swap the proxy does not confirm (no `ok` in its turn: 5 s from the later of its asking and the proxy's last answer, 30 s from its asking at most; another answer; the proxy gone) is `internal`, and the proxy is killed and the guest with it, normally an end as `crash` (*The proxy's process*) | the guest |
 | `PUT /v1/vms/{id}/grants` | `{"grants":{…}}` | replaces live capability grants, bumps the registration generation, and revokes the front when a grant is removed or changed | the guest; a stopped or capability-disabled guest is `conflict` |
@@ -1173,6 +1243,7 @@ The broker clamps a session to
 {"id":"v-12","state":"running","vcpus":1,"mem_mib":1024,
  "disk_size_bytes":4294967296,"disk_used_bytes":183500800,
  "session_start_ms":1764417600000,"started_ms":1764417600000,"deadline_ms":1764419400000,"boot_ms":1060,"work":"rw",
+ "image":"<64 hex>",
  "last_end":{"reason":"halt","at_ms":1764417000000,
              "usage":{"cpu_usec":3260000,"duration_ms":600000,"egress_bytes":1200,"ingress_bytes":88000,
                       "names":{"github.com":{"granted":3,"refused":{}},"pastebin.com":{"granted":0,"refused":{"not_allowed":1}}},
@@ -1183,7 +1254,11 @@ The broker clamps a session to
 is what the sparse file holds (`st_blocks × 512`). `session_start_ms` is
 when the current session was started, at the create or at a start:
 `max_lifetime_secs` is counted from it. `started_ms` is when its boot was
-done; `boot_ms` and `work` are its boot's.
+done; `boot_ms`, `work` and `image` are its boot's: `image` the hash of the
+image file its jail linked (*The image*), `null` for a guest whose last boot
+came before the runner recorded images, or whose image could not be hashed.
+A sealed guest also has `"sealed": true` (left out when false, as
+`counts_lost` is).
 `last_end` is `null` until a first session ends, and stays from the session
 before while a new one runs. **Usage of a session**: `cpu_usec` as above;
 `duration_ms` from the runner's monotonic clock, the jailer's start to the
@@ -1217,13 +1292,13 @@ proxy's stderr.
 ### Calls that change one guest take turns
 
 `create` (and a `copy_of`'s source), `start`, `stop`, `delete`, `deadline`,
-`names` and the deadline's own end are serialised per guest (a create's turn
+`names`, `disk`, `seal` and the deadline's own end are serialised per guest (a create's turn
 is taken before its id is visible); `open`, `GET`
 and other guests' calls are not held by them. The task that watches a session
 (may still be there after a stop) cannot end the next one: it ends only the
 session it watches. `open` on a guest that is not
 `running` is `conflict`; so are `stop` of a stopped guest and `start` of one
-that is not. Every wait inside a turn has its own limit (`halt_ack_secs`,
+that is not, or of one that is sealed. Every wait inside a turn has its own limit (`halt_ack_secs`,
 `halt_grace_secs`, 5 s for a SIGKILL to take, 5 s for the proxy's answers,
 `ready_timeout_secs`, 600 s for a copy), so a wedged agent cannot hold a
 guest's turn past its deadline: the deadline's own end takes the turn as soon

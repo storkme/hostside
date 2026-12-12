@@ -114,6 +114,15 @@ pub struct App {
     /// For the tests: a pause (ms) between a resume's check of the running cap and its claim.
     #[cfg(feature = "test-hooks")]
     resume_pause_ms: std::sync::atomic::AtomicU64,
+    /// Each client's environments lock (`env_lock`).
+    env_locks: Mutex<HashMap<String, Arc<tokio::sync::RwLock<()>>>>,
+    /// The image each runner's health named at the sweep's last read of it (`runner_image`):
+    /// absent until the first read, `None` for a runner that reports none.
+    images: Mutex<HashMap<String, Option<String>>>,
+    /// For the tests: the sweep's disk-pressure pass, having chosen an environment, says so on
+    /// the first and waits for the second before it takes the lock.
+    #[cfg(feature = "test-hooks")]
+    env_reclaim_gate: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
 }
 
 /// Per-sandbox locks by row id, each kept only while somebody holds or waits for it.
@@ -205,6 +214,118 @@ impl App {
             0 => {}
             ms => std::thread::sleep(Duration::from_millis(ms)),
         }
+    }
+
+    /// For the tests: the next disk-pressure pass that chooses an environment notifies
+    /// `chosen` and waits for `go` before it takes the client's environments lock.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn gate_env_reclaim(&self, chosen: Arc<Notify>, go: Arc<Notify>) {
+        *self.env_reclaim_gate.lock().unwrap_or_else(|e| e.into_inner()) = Some((chosen, go));
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub(crate) async fn env_reclaim_gate(&self) {
+        let gate = self.env_reclaim_gate.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some((chosen, go)) = gate {
+            chosen.notify_one();
+            go.notified().await;
+        }
+    }
+
+    /// For the tests: the next environment `PUT`'s commit fails, and rolls back whole.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn fail_next_environment_commit(&self) {
+        self.db().fail_env_commit = true;
+    }
+
+    /// For the tests: the next environment `PUT`'s read of the environment it wrote fails.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn fail_next_environment_readback(&self) {
+        self.db().fail_env_readback = true;
+    }
+
+    /// A client's environments lock (SPEC.md, *The environments lock*): a `PUT`, a `DELETE`,
+    /// the operator's delete and the sweep's removals take it whole; a create from one of the
+    /// client's environments takes it shared, from before it reads the environment until the
+    /// runner answers its create. tokio's `RwLock` is fair: a writer waiting holds back the
+    /// readers that come after it. Always taken before any sandbox's turn (`lock`).
+    pub(crate) fn env_lock(&self, client: &str) -> Arc<tokio::sync::RwLock<()>> {
+        let mut locks = self.env_locks.lock().unwrap_or_else(|e| e.into_inner());
+        locks.retain(|_, l| Arc::strong_count(l) > 1);
+        locks.entry(client.to_string()).or_default().clone()
+    }
+
+    /// The broker's reading of a runner's image: `None` when it has none (the sweep has not
+    /// read the runner's health since the broker started, or the runner reports none).
+    pub(crate) fn runner_image(&self, runner: &str) -> Option<String> {
+        self.images.lock().unwrap_or_else(|e| e.into_inner()).get(runner).cloned().flatten()
+    }
+
+    /// The sweep's reading of a runner's health: its image, or none, replaces the last.
+    pub(crate) fn set_runner_image(&self, runner: &str, image: Option<String>) {
+        self.images.lock().unwrap_or_else(|e| e.into_inner()).insert(runner.to_string(), image);
+    }
+
+    /// `DELETE /v1/vms/{vm_id}` of an environment's disk (or one awaiting deletion) on its
+    /// runner, the build sandbox's console kept while its `logs_until` is to come (F1). `Ok`
+    /// for a 204 or a `not_found` alone (`Runner::delete_disk`). A runner the config no longer
+    /// has is an `Err` (logged).
+    pub(crate) async fn delete_env_disk(&self, runner: &str, vm_id: &str, logs_until: Option<i64>) -> Result<(), runner::RunnerError> {
+        let Some(r) = self.runners.get(runner) else {
+            error!(runner = %runner, disk = %vm_id, "an environment's disk is on a runner the config no longer has; it cannot be deleted from here");
+            return Err(runner::RunnerError::Unreachable("its runner is not in the config".into()));
+        };
+        let keep = logs_until.filter(|s| *s > now()).map(|s| s.saturating_mul(1000));
+        r.delete_disk(vm_id, keep).await
+    }
+
+    /// The disk of an environment just deleted from the table (`Db::delete_env`), now owed:
+    /// its runner's delete, and the owed row gone on a 204 or `not_found`; left owed on
+    /// anything else, for the sweep or the client's next `PUT`.
+    pub(crate) async fn settle_owed(&self, runner: &str, vm_id: &str, logs_until: Option<i64>) -> bool {
+        match self.delete_env_disk(runner, vm_id, logs_until).await {
+            Ok(()) => {
+                if let Err(e) = self.db().drop_owed(vm_id) {
+                    error!(error = %e, disk = %vm_id, "a deleted disk is still owed in the table");
+                }
+                true
+            }
+            Err(e) => {
+                warn!(runner = %runner, disk = %vm_id, error = ?e, "an environment's disk was not deleted; it stays owed");
+                false
+            }
+        }
+    }
+
+    /// A delete of the client's environment, as its `DELETE` and the operator's make it: under
+    /// the client's environments lock whole (waiting for creates in flight from its
+    /// environments, and for a `PUT` or `DELETE` before it), the row read; none, or a client
+    /// the config does not have (the operator's: SPEC.md, *Control socket*), is
+    /// `broker_not_found`; one whose runner the config no longer has is `broker_upstream`, with
+    /// nothing changed. Then one transaction (the row gone, its disk owed), and its runner's
+    /// delete, the lock held until that is answered or given up on and the owed row settled.
+    /// With the deleted row, the time its runner's delete took (the caller's `runner` step).
+    pub(crate) async fn delete_environment(&self, client: &str, name: &str) -> Result<(db::Env, std::time::Duration), BrokerError> {
+        let lock = self.env_lock(client);
+        let _whole = lock.write_owned().await;
+        if !self.cfg.clients.contains_key(client) {
+            return Err(BrokerError::not_found("environment"));
+        }
+        let env = self.db().env(client, name)?.ok_or_else(|| BrokerError::not_found("environment"))?;
+        if !self.runners.contains_key(&env.runner) {
+            error!(client, environment = %name, runner = %env.runner, "an environment's runner is not in the config; its disk cannot be reached");
+            return Err(BrokerError::upstream("the environment's runner is not one the broker is configured with"));
+        }
+        let gone = self
+            .db()
+            .delete_env(client, name, now_ms())?
+            .ok_or_else(|| BrokerError::not_found("environment"))?;
+        let t = std::time::Instant::now();
+        self.settle_owed(&gone.runner, &gone.vm_id, gone.logs_until).await;
+        Ok((gone, t.elapsed()))
     }
 
     /// A slot for one long call of `client`'s: a call a client holds open as
@@ -1624,6 +1745,10 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
         stream_linger_ms: std::sync::atomic::AtomicU64::new(api::STREAM_LINGER_MS),
         #[cfg(feature = "test-hooks")]
         resume_pause_ms: std::sync::atomic::AtomicU64::new(0),
+        env_locks: Default::default(),
+        images: Default::default(),
+        #[cfg(feature = "test-hooks")]
+        env_reclaim_gate: Default::default(),
     });
     app.metrics.add("hostside_orphans_total", &[], 0);
     app.metrics.set("hostside_foreign_sandboxes", &[], 0);
@@ -1708,7 +1833,7 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
             warn!(uid, clients = %sharing.join(", "), "the control socket's uid is a client's uid too (share_client_uid = true): the processes of that uid may reach the control socket");
         }
         info!(socket = %path.display(), uid, "listening (control unix)");
-        for action in ["revoke", "revoke_stop", "stop", "release", "unprotect"] {
+        for action in ["revoke", "revoke_stop", "stop", "release", "unprotect", "environment_delete"] {
             app.metrics.add("hostside_control_actions_total", &[("action", action)], 0);
         }
         app.metrics.add("hostside_guest_ends_total", &[("reason", end::CONTROL)], 0);

@@ -39,6 +39,8 @@ libc.workspace = true
 # and holds no parser of a body; never `hostside-proto` (the request deserializers, the reader of
 # whole frames) and never `hostside-proxy`, which parses a guest's bytes.
 hostside-frame.workspace = true
+# The image's hash (src/image.rs).
+sha2 = "0.10"
 
 [dev-dependencies]
 tempfile = "3"

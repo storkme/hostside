@@ -81,6 +81,8 @@ pub struct CreatePlan {
     pub source_git: Option<GitSource>,
     /// `source: {"from": "<name>"}`: start from that sandbox's kept workspace.
     pub source_from: Option<String>,
+    /// `source: {"environment": "<name>"}`: a copy of that environment's disk (HS-88).
+    pub source_environment: Option<String>,
     /// Active capability grant names (`R-10`).
     pub grants: Vec<String>,
     /// Named grant set selected (or defaulted) on create, for `source.from` `own-profiles` checks.
@@ -294,24 +296,22 @@ pub fn plan_create(
         None => BTreeMap::new(),
         Some(env) => env_map(env, secrets, &[])?.0,
     };
-    let (source_git, source_from) = match m.get("source") {
-        None => (None, None),
+    // A `source.environment` of the wrong shape is judged by the create before this (api.rs);
+    // a `source` that is none of the three is told all three.
+    let source_shape = || {
+        BrokerError::refused("source is {\"git\": {…}}, {\"from\": \"<sandbox>\"} or {\"environment\": \"<name>\"}")
+    };
+    let (source_git, source_from, source_environment) = match m.get("source") {
+        None => (None, None, None),
         Some(Value::Object(s)) if s.len() == 1 => match s.iter().next() {
             Some((k, Value::Object(g))) if k == "git" => {
-                (Some(git_source(g, &profile_name, &profile)?), None)
+                (Some(git_source(g, &profile_name, &profile)?), None, None)
             }
-            Some((k, Value::String(n))) if k == "from" && valid_id(n) => (None, Some(n.clone())),
-            _ => {
-                return Err(BrokerError::refused(
-                    "source is {\"git\": {…}} or {\"from\": \"<sandbox>\"}",
-                ))
-            }
+            Some((k, Value::String(n))) if k == "from" && valid_id(n) => (None, Some(n.clone()), None),
+            Some((k, Value::String(n))) if k == "environment" && valid_env_name(n) => (None, None, Some(n.clone())),
+            _ => return Err(source_shape()),
         },
-        Some(_) => {
-            return Err(BrokerError::refused(
-                "source is {\"git\": {…}} or {\"from\": \"<sandbox>\"}",
-            ))
-        }
+        Some(_) => return Err(source_shape()),
     };
     let (grants, grant_set) = match parse_grant_selection(a, m)? {
         Some((g, gs)) => (g, gs),
@@ -331,10 +331,223 @@ pub fn plan_create(
         env,
         source_git,
         source_from,
+        source_environment,
         grants,
         grant_set,
         scopes,
     })
+}
+
+// ------------------------------------------------------------ environments (HS-88)
+
+/// An environment's name: `^[a-z0-9][a-z0-9-]{0,39}$` (SPEC.md, *Environments*).
+pub fn valid_env_name(s: &str) -> bool {
+    let b = s.as_bytes();
+    (1..=40).contains(&b.len())
+        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+}
+
+/// The fields of an environment's `sandbox` defaults: what a create from it takes when it
+/// does not say them itself. Nothing else is a default (a disk, an env, a task, a source, a
+/// narrow).
+pub const DEFAULT_FIELDS: &[&str] = &["profile", "grants", "grant_set", "vcpus", "mem_mib", "persistent", "snapshot_expiry_ms", "timeout_ms"];
+
+/// A `PUT /v1/environments/{name}` body after its own shape pass (check 1, before any lock).
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnvPut {
+    /// The sandbox it is made from, by name (`source.sandbox`).
+    pub sandbox: String,
+    pub recipe: Option<String>,
+    /// The `sandbox` defaults as sent, their shape checked; no name judged yet.
+    pub defaults: Map<String, Value>,
+}
+
+/// Check 1 of an environment's `PUT`, the request alone, in SPEC's order: a field not
+/// `source`, `recipe` or `sandbox` (refused); `source` not exactly `{"sandbox": "<id>"}`
+/// (refused, as a create's `source` of the wrong kind is); `recipe` not 64 lowercase hex or
+/// null (bad request); `sandbox` not an object (bad request); a key in it not a default's
+/// (refused); a value of a shape a create would refuse as malformed, or `grants` with
+/// `grant_set` (bad request). No name is judged here: [`plan_defaults`] judges them, under
+/// the lock.
+pub fn parse_env_put(m: &Map<String, Value>) -> Result<EnvPut, BrokerError> {
+    only(m, &["source", "recipe", "sandbox"])?;
+    let sandbox = match m.get("source") {
+        Some(Value::Object(s)) if s.len() == 1 => match s.get("sandbox") {
+            Some(Value::String(n)) if valid_id(n) => n.clone(),
+            _ => return Err(env_source_shape()),
+        },
+        _ => return Err(env_source_shape()),
+    };
+    let recipe = match m.get("recipe") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(r)) if r.len() == 64 && r.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) => Some(r.clone()),
+        Some(_) => return Err(BrokerError::bad("recipe must be 64 lowercase hex digits, or null")),
+    };
+    let defaults = match m.get("sandbox") {
+        None => Map::new(),
+        Some(Value::Object(d)) => d.clone(),
+        Some(_) => return Err(BrokerError::bad("sandbox must be an object")),
+    };
+    if let Some(k) = defaults.keys().find(|k| !DEFAULT_FIELDS.contains(&k.as_str())) {
+        return Err(BrokerError::refused(format!(
+            "sandbox.{k} is not a default an environment keeps; it keeps {}",
+            DEFAULT_FIELDS.join(", ")
+        )));
+    }
+    let pos = |k: &str| match defaults.get(k) {
+        Some(v) if !v.as_u64().is_some_and(|n| n > 0) => Err(BrokerError::bad(format!("sandbox.{k} must be a positive integer"))),
+        _ => Ok(()),
+    };
+    if defaults.get("profile").is_some_and(|v| !v.is_string()) {
+        return Err(BrokerError::bad("sandbox.profile must be a string"));
+    }
+    match defaults.get("grants") {
+        Some(Value::Array(a)) if a.iter().all(Value::is_string) => {}
+        None => {}
+        Some(_) => return Err(BrokerError::bad("sandbox.grants must be an array of capability names (strings)")),
+    }
+    if defaults.get("grant_set").is_some_and(|v| !v.is_string()) {
+        return Err(BrokerError::bad("sandbox.grant_set must be a string"));
+    }
+    pos("vcpus")?;
+    if defaults.get("mem_mib").is_some_and(|v| !v.as_i64().is_some_and(|n| n > 0)) {
+        return Err(BrokerError::bad("sandbox.mem_mib must be a positive integer"));
+    }
+    if defaults.get("persistent").is_some_and(|v| !v.is_boolean()) {
+        return Err(BrokerError::bad("sandbox.persistent must be a boolean"));
+    }
+    pos("snapshot_expiry_ms")?;
+    pos("timeout_ms")?;
+    if defaults.contains_key("grants") && defaults.contains_key("grant_set") {
+        return Err(BrokerError::bad("cannot combine grants with grant_set"));
+    }
+    Ok(EnvPut { sandbox, recipe, defaults })
+}
+
+fn env_source_shape() -> BrokerError {
+    BrokerError::refused("an environment's source is {\"sandbox\": \"<sandbox>\"}")
+}
+
+/// Check 3 of an environment's `PUT`: its defaults judged as a create of this client's
+/// would be, and against the sandbox it is made from (`profile`, `grants` and their scopes,
+/// as a `source.from` create against its source), in SPEC's order. The defaults to keep,
+/// `vcpus`, `timeout_ms` and `snapshot_expiry_ms` clamped as a create clamps them.
+pub fn plan_defaults(
+    cfg: &Config,
+    client: &str,
+    defaults: &Map<String, Value>,
+    row_profile: &str,
+    row_grants: &[String],
+    row_scopes: &crate::narrow::Scopes,
+) -> Result<Map<String, Value>, BrokerError> {
+    let a = &cfg.clients[client];
+    let profile_name = opt_str(defaults, "profile")?;
+    if let Some(p) = profile_name {
+        a.profile(p).ok_or_else(|| unknown_profile(p))?;
+    }
+    let persistent = opt_bool(defaults, "persistent")?;
+    if persistent == Some(true) && !a.persistent_allowed {
+        return Err(BrokerError::refused("persistence is not allowed for this client"));
+    }
+    if let Some(mem) = opt_pos(defaults, "mem_mb", "mem_mib")? {
+        if mem > a.mem_mib_max {
+            return Err(BrokerError::quota_cap(
+                format!("{mem} MiB of memory is over {client}'s mem_mib_max ({})", a.mem_mib_max),
+                cap::MEM,
+                None,
+            ));
+        }
+    }
+    if defaults.contains_key("snapshot_expiry_ms") && persistent != Some(true) {
+        return Err(BrokerError::refused("sandbox.snapshot_expiry_ms needs sandbox.persistent: true"));
+    }
+    let (grants, grant_set) = match parse_grant_selection(a, defaults)? {
+        Some(sel) => sel,
+        None => (a.default_grants(), a.default_grant_set.clone()),
+    };
+    check_profile_switch(a, row_profile, profile_name.unwrap_or("deny-all"), false)?;
+    // A default takes the configured scopes of its grants (it narrows nothing).
+    let scopes = crate::narrow::Scopes::new();
+    check_grant_switch_revoked(
+        a,
+        row_grants,
+        &grants,
+        grant_set.as_deref(),
+        false,
+        crate::narrow::widens(a, row_grants, row_scopes, &grants, &scopes),
+    )?;
+    let mut kept = defaults.clone();
+    if let Some(v) = opt_clamped(defaults, "vcpus", cfg.budget(client).max_vcpus as u64)? {
+        kept.insert("vcpus".into(), v.into());
+    }
+    if let Some(t) = opt_clamped(defaults, "timeout_ms", a.timeout_max_ms)? {
+        kept.insert("timeout_ms".into(), t.into());
+    }
+    let max = cfg.limits.snapshot_expiration_max_ms;
+    if let Some(e) = opt_clamped(defaults, "snapshot_expiry_ms", if max == 0 { i64::MAX as u64 } else { max })? {
+        kept.insert("snapshot_expiry_ms".into(), e.into());
+    }
+    Ok(kept)
+}
+
+/// A create's body with an environment's defaults merged in (SPEC.md, *A create from an
+/// environment*): `{profile}`, `{grants, grant_set}` and `{persistent, snapshot_expiry_ms}`
+/// are each taken whole, and only when the body says none of the group; `vcpus`, `mem_mib`
+/// (said also as `mem_mb`) and `timeout_ms` one by one.
+pub fn apply_defaults(body: &mut Map<String, Value>, defaults: &Map<String, Value>) {
+    let groups: [&[&str]; 3] = [&["profile"], &["grants", "grant_set"], &["persistent", "snapshot_expiry_ms"]];
+    for group in groups {
+        if group.iter().any(|k| body.contains_key(*k)) {
+            continue;
+        }
+        for k in group {
+            if let Some(v) = defaults.get(*k) {
+                body.insert(k.to_string(), v.clone());
+            }
+        }
+    }
+    for (k, also) in [("vcpus", None), ("mem_mib", Some("mem_mb")), ("timeout_ms", None)] {
+        if body.contains_key(k) || also.is_some_and(|a| body.contains_key(a)) {
+            continue;
+        }
+        if let Some(v) = defaults.get(k) {
+            body.insert(k.to_string(), v.clone());
+        }
+    }
+}
+
+/// An environment's `stale` (SPEC.md, *Stale*), computed as it is read: `true` when the
+/// environment it was built on is gone, has another build than it records, or is itself
+/// stale; else `null` when its `base` is null, there is no reading of its runner's image, or
+/// the one beneath is `null`; else whether its `base` differs from that image.
+///
+/// Walked, not recursed, so no chain is too deep for an answer: first down the chain to its
+/// bottom, each link checked (a broken one anywhere makes every environment above it `true`);
+/// then up from the bottom, where the first environment whose own judgement is not `false`
+/// decides (`true` or `null`), else `false`. Builds only go up, so a chain with every link
+/// current cannot loop; one that does (a table edited by hand) is `null`.
+pub fn stale(env: &crate::db::Env, lookup: &dyn Fn(&str) -> Option<crate::db::Env>, image: &dyn Fn(&str) -> Option<String>) -> Option<bool> {
+    let mut seen = std::collections::HashSet::new();
+    let mut chain = vec![env.clone()];
+    loop {
+        let at = chain.last().expect("never empty");
+        if !seen.insert(at.name.clone()) {
+            return None;
+        }
+        let Some(from) = at.from_name.clone() else { break };
+        match lookup(&from) {
+            None => return Some(true),
+            Some(f) if Some(f.build) != at.from_build => return Some(true),
+            Some(f) => chain.push(f),
+        }
+    }
+    // Its own judgement: its base against the image.
+    let own = |e: &crate::db::Env| match (e.base.as_deref(), image(&e.runner)) {
+        (Some(base), Some(now)) => Some(base != now),
+        _ => None,
+    };
+    chain.iter().rev().map(own).find(|j| *j != Some(false)).unwrap_or(Some(false))
 }
 
 /// A field of a body under either of its names: `None` when neither is
@@ -1656,5 +1869,168 @@ mod tests {
             Vec::<String>::new()
         );
     }
-}
 
+    /// HS-88: an environment's defaults go into a create by group: `{profile}`,
+    /// `{grants, grant_set}` and `{persistent, snapshot_expiry_ms}` whole, and only when the
+    /// body says none of the group; `vcpus`, `mem_mib` (said also as `mem_mb`) and
+    /// `timeout_ms` one by one.
+    #[test]
+    fn defaults_by_group() {
+        let d = json!({"profile": "github", "grant_set": "read", "persistent": true, "snapshot_expiry_ms": 5,
+                       "vcpus": 2, "mem_mib": 1536, "timeout_ms": 9});
+        let d = d.as_object().unwrap();
+        let merged = |body: Value| {
+            let mut b = body.as_object().unwrap().clone();
+            apply_defaults(&mut b, d);
+            Value::Object(b)
+        };
+        assert_eq!(merged(json!({})), Value::Object(d.clone()), "every default");
+        assert_eq!(
+            merged(json!({"persistent": false})),
+            json!({"profile": "github", "grant_set": "read", "persistent": false, "vcpus": 2, "mem_mib": 1536, "timeout_ms": 9}),
+            "persistent said: no keeping comes with it"
+        );
+        assert_eq!(merged(json!({"snapshot_expiry_ms": 7}))["persistent"], Value::Null, "the group is whole or none");
+        assert_eq!(merged(json!({"grants": []}))["grant_set"], Value::Null, "grants: [] over a default set");
+        assert_eq!(merged(json!({"grants": []}))["grants"], json!([]));
+        assert_eq!(merged(json!({"grant_set": "x"}))["grant_set"], json!("x"));
+        // A grant set stated over defaults that hold `grants`: the group is the body's, whole.
+        let mut b = json!({"grant_set": "x"}).as_object().unwrap().clone();
+        apply_defaults(&mut b, json!({"profile": "github", "grants": ["git.push"]}).as_object().unwrap());
+        assert_eq!(Value::Object(b), json!({"grant_set": "x", "profile": "github"}), "grant_set over default grants");
+        let mut b = json!({"grants": ["git.fetch"]}).as_object().unwrap().clone();
+        apply_defaults(&mut b, json!({"grants": ["git.push"], "grant_set": "read"}).as_object().unwrap());
+        assert_eq!(Value::Object(b), json!({"grants": ["git.fetch"]}), "grants over a default grants and grant_set");
+        let one = merged(json!({"mem_mb": 1024, "vcpus": 1, "profile": "deny-all"}));
+        assert_eq!((one["mem_mib"].clone(), one["mem_mb"].clone()), (Value::Null, json!(1024)), "mem_mb says the memory");
+        assert_eq!((one["vcpus"].clone(), one["timeout_ms"].clone(), one["profile"].clone()), (json!(1), json!(9), json!("deny-all")));
+        let mut b = Map::new();
+        apply_defaults(&mut b, &Map::new());
+        assert!(b.is_empty(), "no defaults, nothing taken");
+    }
+
+    /// HS-88 (R6): check 3, a `PUT`'s defaults judged as a create from the build sandbox's
+    /// state would be, in SPEC's order (*Environments*, check 3); what is kept is clamped.
+    #[test]
+    fn plan_defaults_in_order() {
+        let c = cfg();
+        let scopes = crate::narrow::Scopes::new();
+        let plan = |client: &str, d: Value| plan_defaults(&c, client, d.as_object().unwrap(), "deny-all", &[], &scopes);
+        let code = |client: &str, d: Value| plan(client, d).unwrap_err().code;
+        // Of two faults, the earlier check's code.
+        assert_eq!(code("bot", json!({"profile": "nope", "persistent": true})), "broker_unknown_profile");
+        assert_eq!(code("bot", json!({"persistent": true, "mem_mib": 999_999})), "broker_refused", "persistence before the memory");
+        let e = plan("assistant", json!({"mem_mib": 999_999, "snapshot_expiry_ms": 5})).unwrap_err();
+        assert_eq!((e.code, e.cap.map(|c| c.0)), ("broker_quota", Some(cap::MEM)), "the memory before the keeping");
+        assert_eq!(code("assistant", json!({"mem_mb": 999_999})), "broker_quota", "mem_mb says the memory");
+        assert_eq!(code("assistant", json!({"snapshot_expiry_ms": 5, "grants": "x"})), "broker_refused", "the keeping before the grants");
+        assert_eq!(code("assistant", json!({"grants": "x", "profile": "open"})), "broker_bad_request", "the grants' shape before the profile switch");
+        assert_eq!(code("assistant", json!({"grants": ["nope"], "profile": "open"})), "broker_widen");
+        assert_eq!(code("assistant", json!({"profile": "open"})), "broker_widen", "a widening switch from the build sandbox's profile");
+        assert_eq!(code("assistant", json!({"vcpus": 0, "profile": "open"})), "broker_widen", "the switches before the clamped sizes");
+        assert_eq!(code("assistant", json!({"vcpus": 0})), "broker_bad_request");
+        // Kept as given, clamped where a create would clamp.
+        let kept = plan("bot", json!({"vcpus": 9, "timeout_ms": 999_999_999, "profile": "github"})).unwrap();
+        assert_eq!(Value::Object(kept), json!({"vcpus": 1, "timeout_ms": 60_000, "profile": "github"}));
+        let kept = plan("assistant", json!({"persistent": true, "snapshot_expiry_ms": 999_999_999_999u64, "grants": []})).unwrap();
+        assert_eq!(Value::Object(kept), json!({"persistent": true, "snapshot_expiry_ms": 604_800_000, "grants": []}));
+    }
+
+    /// HS-88: a `PUT`'s body, the request alone (check 1), in SPEC's order.
+    #[test]
+    fn environment_put_shape() {
+        let p = |v: Value| parse_env_put(v.as_object().unwrap());
+        let code = |v: Value| p(v).unwrap_err().code;
+        let ok = p(json!({"source": {"sandbox": "sw-bot-1"}, "recipe": "a".repeat(64), "sandbox": {"profile": "nope", "grants": ["nope"]}})).unwrap();
+        assert_eq!((ok.sandbox.as_str(), ok.recipe.as_deref().map(str::len)), ("sw-bot-1", Some(64)));
+        assert_eq!(ok.defaults["profile"], "nope", "no name is judged here");
+        assert_eq!(p(json!({"source": {"sandbox": "s"}, "recipe": null})).unwrap().recipe, None);
+        for source in [json!(42), json!("x"), json!({}), json!({"from": "x"}), json!({"sandbox": 5}), json!({"sandbox": "a b"}), json!({"sandbox": "a", "from": "b"})] {
+            assert_eq!(code(json!({"source": source})), "broker_refused", "{source}");
+        }
+        assert_eq!(code(json!({})), "broker_refused", "source missing");
+        assert_eq!(code(json!({"source": {"sandbox": "s"}, "extra": 1})), "broker_refused");
+        assert_eq!(code(json!({"extra": 1, "recipe": 5})), "broker_refused", "an unknown field first");
+        assert_eq!(code(json!({"source": 1, "recipe": 5})), "broker_refused", "the source before the recipe");
+        for recipe in [json!("A".repeat(64)), json!("a".repeat(63)), json!(5), json!("g".repeat(64))] {
+            assert_eq!(code(json!({"source": {"sandbox": "s"}, "recipe": recipe})), "broker_bad_request");
+        }
+        assert_eq!(code(json!({"source": {"sandbox": "s"}, "recipe": 5, "sandbox": {"disk_mib": 1}})), "broker_bad_request", "the recipe before the sandbox");
+        assert_eq!(code(json!({"source": {"sandbox": "s"}, "sandbox": []})), "broker_bad_request");
+        for k in ["profiles", "disk_mib", "mem_mb", "disk_mb", "env", "task", "source", "narrow", "x"] {
+            assert_eq!(code(json!({"source": {"sandbox": "s"}, "sandbox": {k: 1, "vcpus": "x"}})), "broker_refused", "{k}: a key off the list before any value");
+        }
+        for bad in [
+            json!({"vcpus": 0}), json!({"vcpus": "2"}), json!({"timeout_ms": -1}), json!({"snapshot_expiry_ms": 1.5}),
+            json!({"mem_mib": 0}), json!({"grants": "x"}), json!({"grants": [1]}), json!({"grant_set": 1}),
+            json!({"profile": 1}), json!({"persistent": "yes"}), json!({"grants": [], "grant_set": "x"}),
+        ] {
+            assert_eq!(code(json!({"source": {"sandbox": "s"}, "sandbox": bad})), "broker_bad_request", "{bad}");
+        }
+    }
+
+    #[test]
+    fn environment_names() {
+        let forty = "a".repeat(40);
+        for good in ["a", "0", "rust-web", "a-", forty.as_str()] {
+            assert!(valid_env_name(good), "{good}");
+        }
+        let forty_one = "a".repeat(41);
+        for bad in ["", "-a", "A", "a_b", "a.b", "a b", forty_one.as_str()] {
+            assert!(!valid_env_name(bad), "{bad}");
+        }
+        assert_eq!(plan("assistant", json!({"source": {"environment": "rust"}})).unwrap().source_environment.as_deref(), Some("rust"));
+        assert_eq!(refused("assistant", json!({"source": {"environment": "Rust"}})), "broker_refused");
+    }
+
+    /// HS-88: `stale` in SPEC's three steps, down a chain.
+    #[test]
+    fn stale_in_its_three_steps() {
+        let env = |name: &str, build: i64, base: Option<&str>, from: Option<(&str, i64)>| crate::db::Env {
+            id: build,
+            client: "c".into(),
+            name: name.into(),
+            runner: "r".into(),
+            vm_id: format!("v-{build}"),
+            build,
+            built_ms: 0,
+            made_from: "s".into(),
+            from_name: from.map(|f| f.0.to_string()),
+            from_build: from.map(|f| f.1),
+            base: base.map(String::from),
+            recipe: None,
+            disk_mb: 1,
+            disk_used_bytes: None,
+            defaults: "{}".into(),
+            profile: "deny-all".into(),
+            grants: None,
+            grant_scopes: None,
+            tainted: false,
+            logs_until: None,
+            last_create_ms: None,
+        };
+        let some = |i: &str| -> Option<String> { Some(i.to_string()) };
+        let table = vec![env("base", 1, Some("img1"), None), env("mid", 3, Some("img1"), Some(("base", 1)))];
+        let lookup = |n: &str| table.iter().find(|e| e.name == n).cloned();
+        let img1 = |_: &str| some("img1");
+        let img2 = |_: &str| some("img2");
+        let none = |_: &str| None;
+        let top = env("top", 4, Some("img1"), Some(("mid", 3)));
+        assert_eq!(stale(&top, &lookup, &img1), Some(false));
+        assert_eq!(stale(&top, &lookup, &img2), Some(true), "the image moved");
+        assert_eq!(stale(&top, &lookup, &none), None, "no reading");
+        let other = env("top", 4, Some("img1"), Some(("mid", 2)));
+        assert_eq!(stale(&other, &lookup, &none), Some(true), "another build beneath, whatever the image");
+        let orphaned = env("top", 4, Some("img1"), Some(("gone", 2)));
+        assert_eq!(stale(&orphaned, &lookup, &none), Some(true), "the one beneath gone");
+        let null_base = env("top", 4, None, Some(("mid", 3)));
+        assert_eq!(stale(&null_base, &lookup, &img1), None);
+        let table2 = vec![env("base", 1, None, None), env("mid", 3, Some("img1"), Some(("base", 1)))];
+        let lookup2 = |n: &str| table2.iter().find(|e| e.name == n).cloned();
+        assert_eq!(stale(&top, &lookup2, &img1), None, "null beneath is null");
+        assert_eq!(stale(&top, &lookup2, &img2), None, "null beneath is null though the top's own base differs: step 2 before step 3");
+        let table3 = vec![env("base", 1, Some("old"), None), env("mid", 3, Some("img1"), Some(("base", 1)))];
+        let lookup3 = |n: &str| table3.iter().find(|e| e.name == n).cloned();
+        assert_eq!(stale(&top, &lookup3, &img1), Some(true), "staleness carries down a chain");
+    }
+}

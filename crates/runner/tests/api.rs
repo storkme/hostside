@@ -21,6 +21,11 @@ use hostside_runner::runtime::Runtime;
 use tokio::net::UnixStream;
 
 fn setup(name: &str, limits: Limits, slots: Option<u16>) -> (tempfile::TempDir, Arc<Runtime>, Arc<FakeLauncher>, tokio::task::JoinHandle<()>, PathBuf) {
+    setup_with(name, limits, slots, |_| {})
+}
+
+/// `setup`, with the config changed by `adjust` before the runtime is made (an image that is a file, say).
+fn setup_with(name: &str, limits: Limits, slots: Option<u16>, adjust: impl FnOnce(&mut Config)) -> (tempfile::TempDir, Arc<Runtime>, Arc<FakeLauncher>, tokio::task::JoinHandle<()>, PathBuf) {
     let dir = tempfile::Builder::new().prefix(&format!("hostside-runner-{name}-")).tempdir().unwrap();
     let state = dir.path().join("state");
     std::fs::create_dir_all(&state).unwrap();
@@ -33,6 +38,7 @@ fn setup(name: &str, limits: Limits, slots: Option<u16>) -> (tempfile::TempDir, 
     if cfg.limits.mem_budget_mib == Limits::default().mem_budget_mib {
         cfg.limits.mem_budget_mib = 1 << 20;
     }
+    adjust(&mut cfg);
     let cfg = Arc::new(cfg);
     let fake = Arc::new(FakeLauncher::new());
     let rt = Runtime::new(cfg, fake.clone() as Arc<dyn hostside_runner::launcher::Launcher>, None);
@@ -3039,4 +3045,773 @@ async fn a_restart_keeps_the_kept_consoles_in_their_time() {
     assert_eq!((read.bytes.as_slice(), read.cut), (&b"kept across"[..], false));
     assert_eq!(rt2.console("v-4", None).unwrap().bytes, b"died keeping");
     assert!(rt2.list().is_empty(), "a kept console is no guest");
+}
+
+
+// ------------------------------------------------------------------------------ HS-88: seal,
+// the grown copy, the image's hash (docs/runner.md: *Sealed guests*, *The image*, *The API*)
+
+fn code(body: &[u8]) -> String {
+    json(body)["error"]["code"].as_str().unwrap_or("").to_string()
+}
+
+fn post(sock: &Path, path: &str, body: Option<&str>) -> (u16, Vec<u8>) {
+    let (status, _, b) = http(sock, "POST", path, body, &[]);
+    (status, b)
+}
+
+/// A created and stopped guest.
+fn stopped(sock: &Path, id: &str) {
+    let (status, v) = create(sock, id, now_ms() + 60_000);
+    assert_eq!(status, 201, "{v}");
+    let (status, b) = post(sock, &format!("/v1/vms/{id}/stop"), None);
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&b));
+}
+
+fn seal(sock: &Path, id: &str) -> (u16, Vec<u8>) {
+    post(sock, &format!("/v1/vms/{id}/seal"), None)
+}
+
+fn copy_body(id: &str, disk: &str) -> String {
+    format!(r#"{{"id":"{id}","vcpus":1,"mem_mib":1024,"disk":{disk},"names":[],"any_name":false,"deadline_ms":{}}}"#, now_ms() + 60_000)
+}
+
+fn record_stamp(dir: &Path, id: &str) -> (std::time::SystemTime, u64) {
+    let m = std::fs::metadata(dir.join("state/vms").join(id).join("meta.json")).unwrap();
+    use std::os::unix::fs::MetadataExt;
+    (m.modified().unwrap(), m.ino())
+}
+
+/// A base image of some bytes in the test's directory, for `cfg.image`.
+fn write_image(dir: &Path, bytes: &[u8]) -> PathBuf {
+    let path = dir.join("image.ext4");
+    std::fs::write(&path, bytes).unwrap();
+    path
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A setup whose image is a file of `bytes`, in the test's own directory (it goes with it).
+fn setup_image(name: &str, bytes: &'static [u8]) -> (tempfile::TempDir, Arc<Runtime>, Arc<FakeLauncher>, tokio::task::JoinHandle<()>, PathBuf, PathBuf) {
+    let (dir, rt, fake, server, sock) = setup_with(name, Limits::default(), None, move |cfg| {
+        let image = write_image(cfg.state_dir.parent().unwrap(), bytes);
+        cfg.image = image;
+    });
+    let image = dir.path().join("image.ext4");
+    (dir, rt, fake, server, sock, image)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn seal_a_stopped_guest() {
+    let (dir, _rt, _fake, server, sock) = setup("seal", Limits::default(), None);
+    stopped(&sock, "g");
+    let (status, b) = seal(&sock, "g");
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&b));
+    let v = json(&b);
+    assert_eq!(v["sealed"], true);
+    assert_eq!(v["state"], "stopped");
+    assert_eq!(get(&sock, "g")["sealed"], true);
+    let (_, _, list) = http(&sock, "GET", "/v1/vms", None, &[]);
+    assert_eq!(json(&list)["vms"][0]["sealed"], true);
+    let text = std::fs::read_to_string(dir.path().join("state/vms/g/meta.json")).unwrap();
+    assert!(text.contains("\"sealed\": true"), "{text}");
+    // Sealed again: the same answer, and nothing written.
+    let before = record_stamp(dir.path(), "g");
+    std::thread::sleep(Duration::from_millis(30));
+    let (status, b2) = seal(&sock, "g");
+    assert_eq!(status, 200);
+    assert_eq!(json(&b2), v);
+    assert_eq!(record_stamp(dir.path(), "g"), before, "a seal of a sealed guest writes nothing");
+    // An unsealed guest's object leaves `sealed` out.
+    stopped(&sock, "h");
+    assert!(get(&sock, "h").get("sealed").is_none());
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn seal_refuses_a_running_guest() {
+    let (dir, _rt, _fake, server, sock) = setup("seal-running", Limits::default(), None);
+    let (status, _) = create(&sock, "g", now_ms() + 60_000);
+    assert_eq!(status, 201);
+    let (status, b) = seal(&sock, "g");
+    assert_eq!((status, code(&b)), (409, "conflict".to_string()));
+    assert!(get(&sock, "g").get("sealed").is_none());
+    assert!(!std::fs::read_to_string(dir.path().join("state/vms/g/meta.json")).unwrap().contains("sealed"));
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn seal_refuses_a_survivors_slot() {
+    let mut limits = Limits::default();
+    limits.halt_grace_secs = 1;
+    limits.halt_ack_secs = 1;
+    let (_dir, rt, fake, server, sock) = setup("seal-survivor", limits, Some(1));
+    fake.set(|b| {
+        b.ignore_halt = true;
+        b.ignore_kill = true;
+    });
+    let (status, _) = create(&sock, "g", now_ms() + 60_000);
+    assert_eq!(status, 201);
+    let (status, b) = post(&sock, "/v1/vms/g/stop", None);
+    assert_eq!(status, 200);
+    assert_eq!(json(&b)["state"], "stopped");
+    assert_eq!(rt.slots_held(), vec![Some("g".to_string())], "its slot is kept for the process that survived");
+    let (status, b) = seal(&sock, "g");
+    assert_eq!((status, code(&b)), (409, "conflict".to_string()));
+    assert!(get(&sock, "g").get("sealed").is_none());
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn seal_waits_behind_a_queued_start() {
+    let (_dir, _rt, fake, server, sock) = setup("seal-queued", Limits::default(), None);
+    stopped(&sock, "g");
+    fake.set(|b| b.boot_delay = Duration::from_millis(600));
+    let s2 = sock.clone();
+    let start = std::thread::spawn(move || post(&s2, "/v1/vms/g/start", Some(&start_body())));
+    // The start holds the turn once it is in its boot.
+    let t0 = Instant::now();
+    while get(&sock, "g")["state"] != "starting" {
+        assert!(t0.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let began = Instant::now();
+    let (status, b) = seal(&sock, "g");
+    assert_eq!((status, code(&b)), (409, "conflict".to_string()), "it answers after the boot, to a running guest");
+    assert!(began.elapsed() > Duration::from_millis(200), "it waited for the turn: {:?}", began.elapsed());
+    let (status, b) = start.join().unwrap();
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&b));
+    assert!(get(&sock, "g").get("sealed").is_none());
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sealed_guest_never_starts_again() {
+    let (dir, rt, _fake, server, sock) = setup("sealed-start", Limits::default(), None);
+    stopped(&sock, "g");
+    assert_eq!(seal(&sock, "g").0, 200);
+    let (status, b) = post(&sock, "/v1/vms/g/start", Some(&start_body()));
+    assert_eq!((status, code(&b)), (409, "conflict".to_string()));
+    let (status, b) = post(&sock, "/v1/vms/g/disk", Some(r#"{"new_mib":128}"#));
+    assert_eq!((status, code(&b)), (409, "conflict".to_string()), "its disk does not grow either");
+    assert_eq!(get(&sock, "g")["disk_size_bytes"], 64 << 20);
+    // A runner that restarts on the same state: still sealed, still never started.
+    server.abort();
+    let fake2 = Arc::new(FakeLauncher::new());
+    let rt2 = Runtime::new(rt.cfg.clone(), fake2 as Arc<dyn hostside_runner::launcher::Launcher>, None);
+    rt2.reconcile();
+    let sock2 = dir.path().join("api2.sock");
+    let listener = tokio::net::UnixListener::bind(&sock2).unwrap();
+    let router = api::router(rt2.clone());
+    let server2 = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let (status, b) = post(&sock2, "/v1/vms/g/start", Some(&start_body()));
+    assert_eq!((status, code(&b)), (409, "conflict".to_string()), "after a restart");
+    let (status, b) = post(&sock2, "/v1/vms/g/disk", Some(r#"{"new_mib":128}"#));
+    assert_eq!((status, code(&b)), (409, "conflict".to_string()));
+    server2.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sealed_guest_copies_and_deletes() {
+    let (dir, _rt, _fake, server, sock) = setup("sealed-copy", Limits::default(), None);
+    stopped(&sock, "g");
+    assert_eq!(seal(&sock, "g").0, 200);
+    let (status, b) = post(&sock, "/v1/vms", Some(&copy_body("c", r#"{"copy_of":"g"}"#)));
+    assert_eq!(status, 201, "{}", String::from_utf8_lossy(&b));
+    let v = json(&b);
+    assert!(v.get("sealed").is_none(), "the copy is not sealed: {v}");
+    assert_eq!(v["state"], "running");
+    let (status, _, _) = http(&sock, "DELETE", "/v1/vms/g", None, &[]);
+    assert_eq!(status, 204);
+    assert!(!dir.path().join("state/vms/g").exists());
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn seal_body_with_a_field_is_bad_request() {
+    let (_dir, _rt, _fake, server, sock) = setup("seal-body", Limits::default(), None);
+    stopped(&sock, "g");
+    for body in [r#"{"x":1}"#, r#"{"sealed":true}"#, "[]", "null", "{not json"] {
+        let (status, b) = post(&sock, "/v1/vms/g/seal", Some(body));
+        assert_eq!((status, code(&b)), (400, "bad_request".to_string()), "{body}");
+    }
+    assert!(get(&sock, "g").get("sealed").is_none(), "nothing was sealed");
+    // `{}` and no body are the same seal.
+    assert_eq!(post(&sock, "/v1/vms/g/seal", Some("{}")).0, 200);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn seal_body_is_judged_before_the_turn() {
+    // A bad body is 400 at once, though the guest's turn is held by a slow boot.
+    let (_dir, _rt, fake, server, sock) = setup("seal-body-early", Limits::default(), None);
+    stopped(&sock, "g");
+    fake.set(|b| b.boot_delay = Duration::from_millis(800));
+    let s2 = sock.clone();
+    let start = std::thread::spawn(move || post(&s2, "/v1/vms/g/start", Some(&start_body())));
+    let t0 = Instant::now();
+    while get(&sock, "g")["state"] != "starting" {
+        assert!(t0.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let began = Instant::now();
+    let (status, b) = post(&sock, "/v1/vms/g/seal", Some(r#"{"x":1}"#));
+    assert_eq!((status, code(&b)), (400, "bad_request".to_string()));
+    assert!(began.elapsed() < Duration::from_millis(400), "it did not wait for the turn: {:?}", began.elapsed());
+    assert_eq!(start.join().unwrap().0, 200);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn seal_of_no_guest_is_not_found() {
+    let (_dir, _rt, _fake, server, sock) = setup("seal-none", Limits::default(), None);
+    let (status, b) = seal(&sock, "nope");
+    assert_eq!((status, code(&b)), (404, "not_found".to_string()));
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn seal_answer_carries_size_used_and_image() {
+    let (dir, _rt, _fake, server, sock, image) = setup_image("seal-answer", b"an image of bytes");
+    stopped(&sock, "g");
+    // Something in the disk, so what it holds is not nothing.
+    let disk = dir.path().join("state/vms/g/work.ext4");
+    let mut f = std::fs::OpenOptions::new().write(true).open(&disk).unwrap();
+    f.write_all(&vec![7u8; 1 << 20]).unwrap();
+    drop(f);
+    let (status, b) = seal(&sock, "g");
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&b));
+    let v = json(&b);
+    assert_eq!(v["disk_size_bytes"], 64 << 20);
+    assert!(v["disk_used_bytes"].as_u64().unwrap() >= 1 << 20, "{v}");
+    assert_eq!(v["image"], sha256_hex(&std::fs::read(&image).unwrap()));
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sealed_guest_is_conflict_before_its_sizes() {
+    let mut limits = Limits::default();
+    limits.disk_mib_max = 256;
+    let (_dir, _rt, fake, server, sock) = setup("sealed-order", limits, None);
+    stopped(&sock, "g");
+    assert_eq!(seal(&sock, "g").0, 200);
+    for (body, what) in [(r#"{"new_mib":32}"#, "smaller"), (r#"{"new_mib":64}"#, "the same"), (r#"{"new_mib":128}"#, "larger")] {
+        let (status, b) = post(&sock, "/v1/vms/g/disk", Some(body));
+        assert_eq!((status, code(&b)), (409, "conflict".to_string()), "{what}");
+    }
+    // What is judged first stays first: the body's shape, then its sizes alone.
+    let (status, b) = post(&sock, "/v1/vms/g/disk", Some(r#"{"new_mib":"x"}"#));
+    assert_eq!((status, code(&b)), (400, "bad_request".to_string()));
+    let (status, b) = post(&sock, "/v1/vms/g/disk", Some(r#"{"new_mib":0}"#));
+    assert_eq!((status, code(&b)), (400, "bad_request".to_string()));
+    let (status, b) = post(&sock, "/v1/vms/g/disk", Some(r#"{"new_mib":1000}"#));
+    assert_eq!((status, code(&b)), (429, "limit".to_string()));
+    // A start whose deadline is already past when it is sent is `bad_request`, sealed or not.
+    let past = format!(r#"{{"vcpus":1,"mem_mib":512,"names":[],"any_name":false,"deadline_ms":{}}}"#, now_ms() - 1000);
+    let (status, b) = post(&sock, "/v1/vms/g/start", Some(&past));
+    assert_eq!((status, code(&b)), (400, "bad_request".to_string()));
+    let (status, b) = post(&sock, "/v1/vms/g/start", Some(r#"{"vcpus":1}"#));
+    assert_eq!((status, code(&b)), (400, "bad_request".to_string()), "a body of the wrong shape");
+    let (status, b) = post(&sock, "/v1/vms/g/start", Some(&start_body()));
+    assert_eq!((status, code(&b)), (409, "conflict".to_string()));
+    assert_eq!(fake.alive(), 0);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sealed_guests_start_whose_deadline_passes_in_the_wait() {
+    let (_dir, rt, _fake, server, sock) = setup("sealed-deadline-wait", Limits::default(), None);
+    stopped(&sock, "g");
+    stopped(&sock, "h");
+    assert_eq!(seal(&sock, "g").0, 200);
+    // Each guest's turn is held for 800 ms; a start with 300 ms to its deadline waits, and the
+    // deadline passes in the wait.
+    let held = [rt.get("g").unwrap(), rt.get("h").unwrap()];
+    let holders: Vec<_> = held
+        .into_iter()
+        .map(|guest| {
+            tokio::spawn(async move {
+                let _turn = guest.turn.lock().await;
+                tokio::time::sleep(Duration::from_millis(800)).await;
+            })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let short = format!(r#"{{"vcpus":1,"mem_mib":512,"names":[],"any_name":false,"deadline_ms":{}}}"#, now_ms() + 300);
+    let (s1, s2) = (sock.clone(), sock.clone());
+    let (b1, b2) = (short.clone(), short);
+    let sealed = std::thread::spawn(move || post(&s1, "/v1/vms/g/start", Some(&b1)));
+    let plain = std::thread::spawn(move || post(&s2, "/v1/vms/h/start", Some(&b2)));
+    let (status, b) = sealed.join().unwrap();
+    assert_eq!((status, code(&b)), (409, "conflict".to_string()), "a sealed guest's: conflict, not bad_request");
+    let (status, b) = plain.join().unwrap();
+    assert_eq!((status, code(&b)), (400, "bad_request".to_string()), "an unsealed guest's: the deadline, as before");
+    for h in holders {
+        h.await.unwrap();
+    }
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_seal_whose_record_cannot_be_written() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipped: root writes into a directory whatever its mode");
+        return;
+    }
+    let (dir, _rt, _fake, server, sock) = setup("seal-unwritable", Limits::default(), None);
+    stopped(&sock, "g");
+    let gdir = dir.path().join("state/vms/g");
+    let before = std::fs::read_to_string(gdir.join("meta.json")).unwrap();
+    std::fs::set_permissions(&gdir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let (status, b) = seal(&sock, "g");
+    assert_eq!((status, code(&b)), (500, "internal".to_string()), "{}", String::from_utf8_lossy(&b));
+    assert!(get(&sock, "g").get("sealed").is_none(), "nothing is marked in memory");
+    std::fs::set_permissions(&gdir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(std::fs::read_to_string(gdir.join("meta.json")).unwrap(), before, "the record on disk is as it was");
+    let strays: Vec<_> = std::fs::read_dir(&gdir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(".meta.")).collect();
+    assert!(strays.is_empty(), "no temporary file is left: {strays:?}");
+    // Unwritable again: a start still boots the guest, for it is not sealed.
+    std::fs::set_permissions(&gdir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let (status, b) = post(&sock, "/v1/vms/g/start", Some(&start_body()));
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&b));
+    std::fs::set_permissions(&gdir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let (status, _) = post(&sock, "/v1/vms/g/stop", None);
+    assert_eq!(status, 200);
+    // Writable again: the seal goes through.
+    let (status, b) = seal(&sock, "g");
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(get(&sock, "g")["sealed"], true);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_seal_survives_a_restart() {
+    let (dir, rt, _fake, server, sock) = setup("seal-restart", Limits::default(), None);
+    stopped(&sock, "g");
+    assert_eq!(seal(&sock, "g").0, 200);
+    server.abort();
+    // The same state directory, a runner that starts anew.
+    let rt2 = Runtime::new(rt.cfg.clone(), Arc::new(FakeLauncher::new()) as Arc<dyn hostside_runner::launcher::Launcher>, None);
+    rt2.reconcile();
+    let sock2 = dir.path().join("api2.sock");
+    let listener = tokio::net::UnixListener::bind(&sock2).unwrap();
+    let router = api::router(rt2.clone());
+    let server2 = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    assert_eq!(get(&sock2, "g")["sealed"], true, "read back with the record");
+    let (status, b) = post(&sock2, "/v1/vms/g/start", Some(&start_body()));
+    assert_eq!((status, code(&b)), (409, "conflict".to_string()));
+    let before = record_stamp(dir.path(), "g");
+    std::thread::sleep(Duration::from_millis(30));
+    let (status, b) = seal(&sock2, "g");
+    assert_eq!(status, 200);
+    assert_eq!(json(&b)["sealed"], true);
+    assert_eq!(record_stamp(dir.path(), "g"), before, "a sealed guest sealed again writes nothing");
+    server2.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn disk_shapes_are_closed() {
+    let (dir, rt, _fake, server, sock) = setup("disk-shapes", Limits::default(), None);
+    stopped(&sock, "src");
+    for disk in [
+        r#"{"copy_of":"src","new_mib":128,"x":1}"#,
+        r#"{"new_mib":128,"x":1}"#,
+        r#"{"copy_of":"src","x":1}"#,
+        r#"{}"#,
+        r#"{"copy_of":"src","new_mib":"big"}"#,
+    ] {
+        let (status, b) = post(&sock, "/v1/vms", Some(&copy_body("dst", disk)));
+        assert_eq!((status, code(&b)), (400, "bad_request".to_string()), "{disk}");
+        assert!(rt.get("dst").is_err() && !dir.path().join("state/vms/dst").exists(), "{disk}: nothing made");
+    }
+    // The two keys are the grown copy: never a plain copy that drops `new_mib`.
+    let (status, b) = post(&sock, "/v1/vms", Some(&copy_body("dst", r#"{"copy_of":"src","new_mib":128}"#)));
+    assert_eq!(status, 201, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(json(&b)["disk_size_bytes"], 128 << 20);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn copy_of_no_guest_is_not_found() {
+    let (dir, rt, _fake, server, sock) = setup("copy-none", Limits::default(), None);
+    for disk in [r#"{"copy_of":"nope"}"#, r#"{"copy_of":"nope","new_mib":128}"#] {
+        let (status, b) = post(&sock, "/v1/vms", Some(&copy_body("dst", disk)));
+        assert_eq!((status, code(&b)), (404, "not_found".to_string()), "{disk}");
+        assert!(rt.get("dst").is_err() && !dir.path().join("state/vms/dst").exists(), "{disk}: nothing made");
+    }
+    assert_eq!(health(&sock)["disks_bytes"], 0);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn grown_copy_admitted_and_recorded_at_new_mib() {
+    let (dir, _rt, _fake, server, sock) = setup("grown", Limits::default(), None);
+    stopped(&sock, "src");
+    let disk = dir.path().join("state/vms/src/work.ext4");
+    let mut f = std::fs::OpenOptions::new().write(true).open(&disk).unwrap();
+    use std::io::Seek;
+    f.seek(std::io::SeekFrom::Start(1 << 20)).unwrap();
+    f.write_all(b"the workspace's bytes").unwrap();
+    drop(f);
+    let (status, b) = post(&sock, "/v1/vms", Some(&copy_body("dst", r#"{"copy_of":"src","new_mib":200}"#)));
+    assert_eq!(status, 201, "{}", String::from_utf8_lossy(&b));
+    let v = json(&b);
+    assert_eq!(v["disk_size_bytes"], 200u64 << 20);
+    let dst = dir.path().join("state/vms/dst/work.ext4");
+    assert_eq!(std::fs::metadata(&dst).unwrap().len(), 200u64 << 20, "the file's length too");
+    let bytes = std::fs::read(&dst).unwrap();
+    assert_eq!(&bytes[(1 << 20)..(1 << 20) + 21], b"the workspace's bytes");
+    assert_eq!(get(&sock, "dst")["disk_size_bytes"], 200u64 << 20);
+    assert!(std::fs::read_to_string(dir.path().join("state/vms/dst/meta.json")).unwrap().contains(&format!("{}", 200u64 << 20)));
+    assert_eq!(health(&sock)["disks_bytes"], (64u64 << 20) + (200u64 << 20));
+    assert_eq!(get(&sock, "src")["disk_size_bytes"], 64 << 20, "the source is as it was");
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn grown_copy_smaller_than_source_is_bad_request() {
+    // Room for the 64 MiB source and one more 64 MiB: a refused grown copy must give back what
+    // it reserved, or the create that follows would not fit.
+    let mut limits = Limits::default();
+    limits.disks_max_bytes = 140 << 20;
+    let (dir, rt, _fake, server, sock) = setup("grown-smaller", limits, None);
+    stopped(&sock, "src");
+    for mib in [32, 63] {
+        let (status, b) = post(&sock, "/v1/vms", Some(&copy_body("dst", &format!(r#"{{"copy_of":"src","new_mib":{mib}}}"#))));
+        assert_eq!((status, code(&b)), (400, "bad_request".to_string()), "{mib} MiB: {}", String::from_utf8_lossy(&b));
+        assert!(rt.get("dst").is_err() && !dir.path().join("state/vms/dst").exists(), "nothing made");
+        assert_eq!(health(&sock)["disks_bytes"], 64 << 20);
+    }
+    let (status, b) = post(&sock, "/v1/vms", Some(&copy_body("dst", r#"{"copy_of":"src","new_mib":70}"#)));
+    assert_eq!(status, 201, "the reservation was released: {}", String::from_utf8_lossy(&b));
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn grown_copy_over_disk_mib_max_is_limit() {
+    let mut limits = Limits::default();
+    limits.disk_mib_max = 128;
+    let (dir, rt, _fake, server, sock) = setup("grown-max", limits, None);
+    stopped(&sock, "src");
+    let (status, b) = post(&sock, "/v1/vms", Some(&copy_body("dst", r#"{"copy_of":"src","new_mib":129}"#)));
+    assert_eq!((status, code(&b)), (429, "limit".to_string()));
+    assert!(rt.get("dst").is_err() && !dir.path().join("state/vms/dst").exists());
+    let (status, b) = post(&sock, "/v1/vms", Some(&copy_body("dst", r#"{"copy_of":"src","new_mib":0}"#)));
+    assert_eq!((status, code(&b)), (400, "bad_request".to_string()));
+    let (status, _) = post(&sock, "/v1/vms", Some(&copy_body("dst", r#"{"copy_of":"src","new_mib":128}"#)));
+    assert_eq!(status, 201, "the limit itself is allowed");
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn grown_copy_over_the_disks_cap_is_limit_at_the_final_size() {
+    // The reservation is at `new_mib`, not at the source's size.
+    let mut limits = Limits::default();
+    limits.disks_max_bytes = 200 << 20;
+    let (_dir, rt, _fake, server, sock) = setup("grown-cap", limits, None);
+    stopped(&sock, "src");
+    let (status, b) = post(&sock, "/v1/vms", Some(&copy_body("dst", r#"{"copy_of":"src","new_mib":160}"#)));
+    assert_eq!((status, code(&b)), (429, "limit".to_string()), "64 + 160 is over 200");
+    assert!(rt.get("dst").is_err());
+    let (status, _) = post(&sock, "/v1/vms", Some(&copy_body("dst", r#"{"copy_of":"src","new_mib":130}"#)));
+    assert_eq!(status, 201);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn grown_copy_same_size_is_no_growth() {
+    let (dir, _rt, _fake, server, sock) = setup("grown-same", Limits::default(), None);
+    stopped(&sock, "src");
+    let (status, b) = post(&sock, "/v1/vms", Some(&copy_body("dst", r#"{"copy_of":"src","new_mib":64}"#)));
+    assert_eq!(status, 201, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(json(&b)["disk_size_bytes"], 64 << 20);
+    assert_eq!(std::fs::metadata(dir.path().join("state/vms/dst/work.ext4")).unwrap().len(), 64 << 20);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn health_carries_the_image_hash() {
+    let (_dir, _rt, _fake, server, sock, image) = setup_image("health-image", b"the base image");
+    let h = health(&sock);
+    let hash = h["image"].as_str().expect("a hash");
+    assert_eq!(hash.len(), 64);
+    assert!(hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+    assert_eq!(hash, sha256_hex(&std::fs::read(&image).unwrap()));
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn health_rehashes_a_replaced_image() {
+    let (dir, rt, fake, server, sock, image) = setup_image("health-rehash", b"the first image");
+    let first = health(&sock)["image"].as_str().unwrap().to_string();
+    assert_eq!(first, sha256_hex(b"the first image"));
+    let made = rt.image.made();
+    assert_eq!(health(&sock)["image"], first.as_str());
+    assert_eq!(rt.image.made(), made, "an unchanged identity takes the hash kept");
+    // A new inode (written beside, renamed over).
+    let other = dir.path().join("image.new");
+    std::fs::write(&other, b"the second image").unwrap();
+    std::fs::rename(&other, &image).unwrap();
+    assert_eq!(health(&sock)["image"], sha256_hex(b"the second image").as_str());
+    // The same inode, other bytes of another size.
+    std::fs::write(&image, b"the third image, longer").unwrap();
+    assert_eq!(health(&sock)["image"], sha256_hex(b"the third image, longer").as_str());
+    // The same inode, the same size, another mtime.
+    let f = std::fs::OpenOptions::new().write(true).open(&image).unwrap();
+    use std::io::{Seek, Write as _};
+    let mut f2 = &f;
+    f2.seek(std::io::SeekFrom::Start(0)).unwrap();
+    f2.write_all(b"THE").unwrap();
+    f.set_modified(std::time::SystemTime::now() + Duration::from_secs(5)).unwrap();
+    drop(f);
+    let mut bytes = b"the third image, longer".to_vec();
+    bytes[..3].copy_from_slice(b"THE");
+    assert_eq!(health(&sock)["image"], sha256_hex(&bytes).as_str());
+    assert_eq!(fake.state.boots.lock().unwrap().len(), 0, "and no boot between");
+    assert_eq!(rt.image.made(), made + 3);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_hash_runs_at_a_time() {
+    let (dir, rt, _fake, server, sock, image) = setup_image("hash-one", b"small");
+    let made = rt.image.made();
+    // A file big enough for the hash to take a while, put in place under the image's name.
+    let big = dir.path().join("image.big");
+    std::fs::write(&big, vec![9u8; 24 << 20]).unwrap();
+    std::fs::rename(&big, &image).unwrap();
+    let barrier = Arc::new(std::sync::Barrier::new(8));
+    let threads: Vec<_> = (0..8)
+        .map(|_| {
+            let (sock, barrier) = (sock.clone(), barrier.clone());
+            std::thread::spawn(move || {
+                barrier.wait();
+                health(&sock)["image"].as_str().unwrap().to_string()
+            })
+        })
+        .collect();
+    let hashes: Vec<String> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+    assert!(hashes.iter().all(|h| *h == hashes[0]), "{hashes:?}");
+    assert_eq!(hashes[0], sha256_hex(&vec![9u8; 24 << 20]));
+    assert_eq!(rt.image.made(), made + 1, "eight reads at once, one hash");
+    assert_eq!(rt.image.most_at_once(), 1);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replaced_image_reaches_the_next_boot() {
+    let (dir, _rt, _fake, server, sock, image) = setup_image("image-boot", b"the first image");
+    let first = sha256_hex(b"the first image");
+    let (status, v) = create(&sock, "g", now_ms() + 60_000);
+    assert_eq!(status, 201, "{v}");
+    assert_eq!(v["image"], first.as_str());
+    let (status, _) = post(&sock, "/v1/vms/g/stop", None);
+    assert_eq!(status, 200);
+    let other = dir.path().join("image.new");
+    std::fs::write(&other, b"the second image").unwrap();
+    std::fs::rename(&other, &image).unwrap();
+    let second = sha256_hex(b"the second image");
+    // The start, with no health read between: the identity is checked at the boot.
+    let (status, b) = post(&sock, "/v1/vms/g/start", Some(&start_body()));
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(json(&b)["image"], second.as_str());
+    assert_eq!(get(&sock, "g")["image"], second.as_str());
+    let record = std::fs::read_to_string(dir.path().join("state/vms/g/meta.json")).unwrap();
+    assert!(record.contains(&second), "kept in meta.json: {record}");
+    // And a create after another replacement.
+    let other = dir.path().join("image.new");
+    std::fs::write(&other, b"the third image").unwrap();
+    std::fs::rename(&other, &image).unwrap();
+    let (status, v) = create(&sock, "h", now_ms() + 60_000);
+    assert_eq!(status, 201, "{v}");
+    assert_eq!(v["image"], sha256_hex(b"the third image").as_str());
+    assert_eq!(get(&sock, "g")["image"], second.as_str(), "a running guest keeps its boot's");
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unhashable_image_is_null_and_boots() {
+    // The configured image is not there (the default of the tests).
+    let (_dir, _rt, _fake, server, sock) = setup("image-null", Limits::default(), None);
+    assert!(health(&sock)["image"].is_null());
+    assert!(health(&sock).as_object().unwrap().contains_key("image"), "the key is there, null");
+    let (status, v) = create(&sock, "g", now_ms() + 60_000);
+    assert_eq!(status, 201, "{v}");
+    assert!(v["image"].is_null() && v.as_object().unwrap().contains_key("image"), "{v}");
+    let (status, _) = post(&sock, "/v1/vms/g/stop", None);
+    assert_eq!(status, 200);
+    let (status, b) = post(&sock, "/v1/vms/g/start", Some(&start_body()));
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&b));
+    assert!(json(&b)["image"].is_null());
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_image_that_cannot_be_read_is_null_and_boots() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipped: root reads a file whatever its mode");
+        return;
+    }
+    let (_dir, _rt, _fake, server, sock, image) = setup_image("image-unreadable", b"an image");
+    assert!(health(&sock)["image"].is_string());
+    std::fs::write(&image, b"another, and unreadable").unwrap();
+    std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o000)).unwrap();
+    assert!(health(&sock)["image"].is_null());
+    let (status, v) = create(&sock, "g", now_ms() + 60_000);
+    assert_eq!(status, 201, "{v}");
+    assert!(v["image"].is_null());
+    std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(health(&sock)["image"], sha256_hex(b"another, and unreadable").as_str(), "a file that can be read again is hashed again");
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_record_from_before_reads_image_null() {
+    // A `meta.json` of before HS-88: neither field. It loads, `image` null, no `sealed`.
+    let (dir, rt, _fake, server, sock) = setup("record-before", Limits::default(), None);
+    stopped(&sock, "g");
+    server.abort();
+    let path = dir.path().join("state/vms/g/meta.json");
+    let mut record: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let object = record.as_object_mut().unwrap();
+    object.remove("image");
+    object.remove("sealed");
+    std::fs::write(&path, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
+    let rt2 = Runtime::new(rt.cfg.clone(), Arc::new(FakeLauncher::new()) as Arc<dyn hostside_runner::launcher::Launcher>, None);
+    rt2.reconcile();
+    let sock2 = dir.path().join("api2.sock");
+    let listener = tokio::net::UnixListener::bind(&sock2).unwrap();
+    let router = api::router(rt2.clone());
+    let server2 = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let v = get(&sock2, "g");
+    assert!(v["image"].is_null() && v.as_object().unwrap().contains_key("image"), "{v}");
+    assert!(v.get("sealed").is_none(), "{v}");
+    let (status, b) = post(&sock2, "/v1/vms/g/start", Some(&start_body()));
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&b));
+    server2.abort();
+}
+
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_disk_file_longer_than_its_record_is_the_truth() {
+    // A growth whose record could not be written leaves the file longer than the record says.
+    // Seal, a grown copy and a plain copy go by the file under the source's turn.
+    let (dir, rt, _fake, server, sock) = setup("stale-size", Limits::default(), None);
+    stopped(&sock, "src");
+    let disk = dir.path().join("state/vms/src/work.ext4");
+    let f = std::fs::OpenOptions::new().write(true).open(&disk).unwrap();
+    f.set_len(160 << 20).unwrap();
+    use std::io::Seek;
+    let mut f = f;
+    f.seek(std::io::SeekFrom::Start(150 << 20)).unwrap();
+    f.write_all(b"a marker high in the disk").unwrap();
+    drop(f);
+    assert_eq!(get(&sock, "src")["disk_size_bytes"], 64 << 20, "the record is stale");
+    // A grown copy below the file's length is refused, nothing made.
+    let (status, b) = post(&sock, "/v1/vms", Some(&copy_body("low", r#"{"copy_of":"src","new_mib":128}"#)));
+    assert_eq!((status, code(&b)), (400, "bad_request".to_string()), "{}", String::from_utf8_lossy(&b));
+    assert!(rt.get("low").is_err() && !dir.path().join("state/vms/low").exists());
+    assert_eq!(health(&sock)["disks_bytes"], 64 << 20, "nothing left reserved or counted");
+    // The seal reports what the file holds, and writes it.
+    let (status, b) = seal(&sock, "src");
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(json(&b)["disk_size_bytes"], 160u64 << 20);
+    let record: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.path().join("state/vms/src/meta.json")).unwrap()).unwrap();
+    assert_eq!(record["disk_size_bytes"], 160u64 << 20);
+    // A grown copy between is refused; above it, it keeps the marker and carries its size.
+    let (status, b) = post(&sock, "/v1/vms", Some(&copy_body("low", r#"{"copy_of":"src","new_mib":150}"#)));
+    assert_eq!((status, code(&b)), (400, "bad_request".to_string()));
+    let (status, b) = post(&sock, "/v1/vms", Some(&copy_body("up", r#"{"copy_of":"src","new_mib":200}"#)));
+    assert_eq!(status, 201, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(json(&b)["disk_size_bytes"], 200u64 << 20);
+    let bytes = std::fs::read(dir.path().join("state/vms/up/work.ext4")).unwrap();
+    assert_eq!(&bytes[(150 << 20)..(150 << 20) + 25], b"a marker high in the disk");
+    // A plain copy is recorded at the file's length.
+    let (status, b) = post(&sock, "/v1/vms", Some(&copy_body("plain", r#"{"copy_of":"src"}"#)));
+    assert_eq!(status, 201, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(json(&b)["disk_size_bytes"], 160u64 << 20);
+    assert_eq!(std::fs::metadata(dir.path().join("state/vms/plain/work.ext4")).unwrap().len(), 160u64 << 20);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_takes_the_disk_files_length_when_it_is_longer_than_its_record() {
+    let (dir, rt, _fake, server, sock) = setup("stale-restart", Limits::default(), None);
+    stopped(&sock, "g");
+    server.abort();
+    let disk = dir.path().join("state/vms/g/work.ext4");
+    std::fs::OpenOptions::new().write(true).open(&disk).unwrap().set_len(160 << 20).unwrap();
+    let rt2 = Runtime::new(rt.cfg.clone(), Arc::new(FakeLauncher::new()) as Arc<dyn hostside_runner::launcher::Launcher>, None);
+    rt2.reconcile();
+    assert_eq!(rt2.get("g").unwrap().meta().disk_size_bytes, 160u64 << 20);
+    let record: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.path().join("state/vms/g/meta.json")).unwrap()).unwrap();
+    assert_eq!(record["disk_size_bytes"], 160u64 << 20);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_hash_read_never_lets_a_second_hash_start() {
+    let (dir, rt, _fake, server, _sock, image) = setup_image("hash-cancel", b"small");
+    let big = dir.path().join("image.big");
+    std::fs::write(&big, vec![5u8; 48 << 20]).unwrap();
+    std::fs::rename(&big, &image).unwrap();
+    let first = {
+        let rt = rt.clone();
+        tokio::spawn(async move { rt.image.current().await })
+    };
+    let t0 = Instant::now();
+    while rt.image.running() == 0 {
+        assert!(t0.elapsed() < Duration::from_secs(10), "the hash did not start");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    first.abort();
+    let _ = first.await;
+    let second = rt.image.current().await;
+    assert_eq!(second, Some(sha256_hex(&vec![5u8; 48 << 20])));
+    assert_eq!(rt.image.most_at_once(), 1, "never two readers at once");
+    assert_eq!(rt.image.running(), 0, "the count comes down when the work ends");
+    assert_eq!(rt.image.made(), 2, "the start's, and the one the cancelled read began and its successor took");
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_boot_waiting_on_the_image_hash_still_meets_its_deadline() {
+    let (dir, _rt, fake, server, sock, image) = setup_image("hash-deadline", b"small");
+    let big = dir.path().join("image.big");
+    std::fs::write(&big, vec![3u8; 96 << 20]).unwrap();
+    std::fs::rename(&big, &image).unwrap();
+    let asked = now_ms() + 400;
+    let (status, b) = post(&sock, "/v1/vms", Some(&create_body("g", asked)));
+    assert_eq!(status, 201, "{}", String::from_utf8_lossy(&b));
+    let v = json(&b);
+    let reported = v["deadline_ms"].as_i64().unwrap();
+    assert!((reported - asked).abs() < 150, "the deadline kept is the one asked for: asked {asked}, reported {reported}");
+    let ended = wait_state(&sock, "g", "stopped", Duration::from_secs(5)).await;
+    assert_eq!(ended["last_end"]["reason"], "deadline");
+    assert_eq!(fake.alive(), 0);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn seal_body_goes_through_the_apis_body_handling() {
+    let (_dir, _rt, _fake, server, sock) = setup("seal-body-shape", Limits::default(), None);
+    stopped(&sock, "g");
+    let big = " ".repeat(65 * 1024 + 1);
+    let (status, b) = post(&sock, "/v1/vms/g/seal", Some(&big));
+    assert_eq!((status, code(&b)), (400, "bad_request".to_string()), "an oversized body is the JSON error: {}", String::from_utf8_lossy(&b));
+    let (status, b) = post(&sock, "/v1/vms/g/seal", Some(" "));
+    assert_eq!((status, code(&b)), (400, "bad_request".to_string()), "whitespace alone is no JSON object");
+    assert!(get(&sock, "g").get("sealed").is_none());
+    assert_eq!(post(&sock, "/v1/vms/g/seal", Some("{}")).0, 200);
+    server.abort();
 }

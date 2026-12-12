@@ -1,0 +1,231 @@
+//! `/v1/environments` (SPEC.md, *Environments*, HS-88): a client's named, sealed disks, the
+//! defaults a create from one takes, and the record of the sandbox each was made from.
+//!
+//! Every call that changes a client's environments (`PUT`, `DELETE`, the operator's delete,
+//! the sweep's removals) holds the client's environments lock whole (`App::env_lock`) to its
+//! end; a create from one holds it shared until its runner answers. The lock is always taken
+//! before any sandbox's turn.
+
+use super::{audit, read_json, Ctx, Meta};
+use crate::audit::kind;
+use crate::db::{Env, NewEnv};
+use crate::error::{cap, scope, BrokerError};
+use crate::rules;
+use crate::runner::RunnerError;
+use crate::{now, now_ms, App};
+use axum::body::Body;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use rusqlite::params;
+use serde_json::{json, Map, Value};
+use tracing::{error, info};
+
+fn bad_name() -> BrokerError {
+    BrokerError::bad("an environment's name must match ^[a-z0-9][a-z0-9-]{0,39}$")
+}
+
+/// The environment object (SPEC.md, *The environment object*).
+pub(crate) fn object(app: &App, e: &Env) -> Value {
+    let lookup = |name: &str| app.db().env(&e.client, name).ok().flatten();
+    let image = |runner: &str| app.runner_image(runner);
+    let stale = rules::stale(e, &lookup, &image);
+    let mut o = json!({
+        "name": e.name,
+        "build": e.build,
+        "built_ms": e.built_ms,
+        "made_from": e.made_from,
+        "base": e.base,
+        "recipe": e.recipe,
+        "disk_mib": e.disk_mb,
+        "disk_used_bytes": e.disk_used_bytes,
+        "stale": stale,
+        "sandbox": Value::Object(e.defaults_map()),
+    });
+    if let Some(from) = &e.from_name {
+        o["from"] = json!({"name": from, "build": e.from_build});
+    }
+    o
+}
+
+/// A runner's failure of a call on an environment's disk (the seal, a delete owed): always
+/// `broker_upstream`, with the runner's status and code when it answered a refusal.
+pub(crate) fn upstream(e: RunnerError, what: &str) -> BrokerError {
+    match e {
+        RunnerError::Refused { status, code, .. } => BrokerError::runner_failed(status, &code, what),
+        RunnerError::Unreachable(_) => BrokerError::upstream(format!("the runner gave no answer the broker can use to {what}")),
+    }
+}
+
+/// `GET /v1/environments`: the caller's, by name. No lock, no runner call.
+pub(super) fn list(ctx: &Ctx) -> Result<Response, BrokerError> {
+    let envs = ctx.app.db().envs(&ctx.client)?;
+    let all: Vec<Value> = envs.iter().map(|e| object(&ctx.app, e)).collect();
+    Ok(Json(json!({"environments": all})).into_response())
+}
+
+/// `GET /v1/environments/{name}`.
+pub(super) fn get(ctx: &Ctx, name: &str) -> Result<Response, BrokerError> {
+    if !rules::valid_env_name(name) {
+        return Err(bad_name());
+    }
+    let env = ctx.app.db().env(&ctx.client, name)?.ok_or_else(|| BrokerError::not_found("environment"))?;
+    Ok(Json(object(&ctx.app, &env)).into_response())
+}
+
+/// `DELETE /v1/environments/{name}`: 204. A name off its rule is refused before the lock; the
+/// row is read under it.
+pub(super) async fn delete(ctx: &Ctx, meta: &mut Meta, name: &str) -> Result<Response, BrokerError> {
+    if !rules::valid_env_name(name) {
+        return Err(bad_name());
+    }
+    let (gone, took) = ctx.app.delete_environment(&ctx.client, name).await?;
+    meta.timings.add("runner", took);
+    info!(client = %ctx.client, environment = %name, build = gone.build, "environment deleted");
+    audit(ctx, meta, kind::ENVIRONMENT_DELETE, None, json!({"environment": gone.name, "build": gone.build}));
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// `PUT /v1/environments/{name}` (SPEC.md, *Making one*): the checks in their order, then
+/// the owed disks, the seal, one transaction, and the replaced disk's delete, all under the
+/// client's environments lock whole.
+pub(super) async fn put(ctx: &Ctx, meta: &mut Meta, name: &str, body: Body) -> Result<Response, BrokerError> {
+    let app = &ctx.app;
+    let client = &*ctx.client;
+    // Check 1, the request alone, before any lock.
+    if !rules::valid_env_name(name) {
+        return Err(bad_name());
+    }
+    let (m, n) = read_json(body, false).await?;
+    meta.bytes_in = n;
+    // A refusal's audit row names the sandbox only when it is the caller's (any state).
+    if let Some(s) = m.get("source").and_then(|s| s.get("sandbox")).and_then(Value::as_str).filter(|s| rules::valid_id(s)) {
+        if app.db().one("agent = ?1 AND name = ?2", params![client, s])?.is_some() {
+            meta.sandbox = Some(s.to_string());
+        }
+    }
+    let req = rules::parse_env_put(&m)?;
+
+    // Check 2, under the env lock whole, then the sandbox's turn, its row read again.
+    let lock = app.env_lock(client);
+    let _whole = lock.write_owned().await;
+    let kept = |r: &crate::db::Row| matches!(r.status.as_str(), "starting" | "running" | "stopped") && r.persistent && r.vm_id.is_some();
+    let not_owner = || BrokerError::not_owner("source.sandbox is not one of this client's kept sandboxes");
+    let found = app.db().one("agent = ?1 AND name = ?2", params![client, req.sandbox])?.filter(kept).ok_or_else(not_owner)?;
+    let turn = app.lock(found.id).await;
+    let row = app.row(found.id)?;
+    if !kept(&row) {
+        return Err(not_owner());
+    }
+    if row.held {
+        return Err(BrokerError::held());
+    }
+    if row.protected {
+        return Err(BrokerError::protected(&row.name));
+    }
+    if row.status != "stopped" {
+        return Err(BrokerError::refused(format!("{} is {}: stop it first; an environment is made from a stopped sandbox", row.name, row.status)));
+    }
+    if row.revoked {
+        return Err(BrokerError::refused(format!("{}'s grants were revoked by the operator; it cannot be made an environment", row.name)));
+    }
+    if row.environment.as_deref() == Some(name) {
+        return Err(BrokerError::bad(format!(
+            "{} was made from the environment {name}; an environment is not made from a sandbox of its own",
+            row.name
+        )));
+    }
+
+    // Check 3, the defaults.
+    let defaults = rules::plan_defaults(&app.cfg, client, &req.defaults, &row.profile, &row.grant_names(), &row.grant_scopes()?)?;
+
+    // Check 4, the quota: a new name only.
+    let replacing = app.db().env(client, name)?;
+    if replacing.is_none() {
+        let (held, max) = (app.db().env_count(client)?, app.client(client).environments_max());
+        if held >= max {
+            return Err(BrokerError::quota_cap(
+                format!("{client} holds {held} environments, its environments_max ({max}); replace or delete one"),
+                cap::ENVIRONMENTS,
+                Some(scope::CLIENT),
+            ));
+        }
+    }
+
+    // Step 2, the disks the client's earlier calls owe their runners: deleted first.
+    let owed = app.db().owed(Some(client), None)?;
+    for o in owed {
+        if !app.runners_map().contains_key(&o.runner) {
+            // Passed over: the sweep leaves it too, and logs it.
+            continue;
+        }
+        match meta.timings.timed("runner", app.delete_env_disk(&o.runner, &o.vm_id, o.logs_until)).await {
+            Ok(()) => app.db().drop_owed(&o.vm_id)?,
+            Err(e) => return Err(upstream(e, "the delete of a disk an earlier environment call left")),
+        }
+    }
+
+    // Step 3, the seal: its own three ways.
+    let runner = app.runner_of(&row)?;
+    let vm_id = row.vm_id.clone().ok_or_else(BrokerError::internal)?;
+    let sealed = match meta.timings.timed("runner", runner.seal(&vm_id)).await {
+        Ok(g) => g,
+        Err(RunnerError::Refused { code, .. }) if code == "conflict" => {
+            return Err(BrokerError::refused(format!(
+                "the runner has {}'s guest running or about to run; stop it and send the PUT again",
+                row.name
+            )));
+        }
+        Err(e) => return Err(upstream(e, "the seal")),
+    };
+
+    // Step 4, one transaction.
+    let new = NewEnv {
+        client: client.to_string(),
+        name: name.to_string(),
+        runner: row.runner.clone().ok_or_else(BrokerError::internal)?,
+        vm_id,
+        built_ms: now_ms(),
+        made_from: row.name.clone(),
+        from_name: row.environment.clone(),
+        from_build: row.environment_build,
+        base: sealed.image.clone(),
+        recipe: req.recipe.clone(),
+        disk_mb: sealed.disk_size_bytes >> 20,
+        disk_used_bytes: Some(sealed.disk_used_bytes),
+        defaults: Value::Object(defaults).to_string(),
+        profile: row.profile.clone(),
+        grants: row.grants.clone(),
+        grant_scopes: row.grant_scopes.clone(),
+        tainted: row.tainted,
+    };
+    let logs_at = now().saturating_add(i64::try_from(app.cfg.logs.retention_secs).unwrap_or(i64::MAX));
+    let (made, old) = app.db().put_env(&new, row.id, logs_at, now_ms()).map_err(|e| {
+        error!(error = %e, client, environment = %name, "an environment's commit failed after its seal; the guest is sealed");
+        BrokerError::internal()
+    })?;
+    drop(turn);
+    let answer = object(app, &made);
+
+    // Step 5, the replaced disk: deleted, or left owed.
+    if let Some(old) = &old {
+        meta.timings.timed("runner", app.settle_owed(&old.runner, &old.vm_id, old.logs_until)).await;
+    }
+    info!(client, environment = %name, build = made.build, sandbox = %row.name, replaced = ?old.as_ref().map(|o| o.build), "environment made");
+    meta.sandbox = Some(row.name.clone());
+    let mut details = Map::new();
+    details.insert("environment".into(), json!(name));
+    details.insert("build".into(), json!(made.build));
+    if let Some(old) = &old {
+        details.insert("replaced".into(), json!(old.build));
+    }
+    if let Some(from) = &made.from_name {
+        details.insert("from".into(), json!({"name": from, "build": made.from_build}));
+    }
+    if made.recipe.is_some() {
+        details.insert("recipe".into(), json!(true));
+    }
+    audit(ctx, meta, kind::ENVIRONMENT_PUT, None, Value::Object(details));
+    let status = if old.is_some() { StatusCode::OK } else { StatusCode::CREATED };
+    Ok((status, Json(answer)).into_response())
+}

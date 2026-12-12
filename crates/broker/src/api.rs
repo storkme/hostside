@@ -30,6 +30,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{watch, OwnedMutexGuard};
 use tracing::{error, info, warn};
 
+mod environments;
+
 const JSON_BODY_MAX: usize = 1 << 20;
 const TAIL: usize = 8192;
 /// The tail of git's stderr `broker_clone_failed` carries.
@@ -71,6 +73,12 @@ impl Timings {
         let out = f.await;
         *self.0.entry(step).or_default() += t.elapsed().as_millis();
         out
+    }
+
+    /// A step's time measured elsewhere (an environment's delete, whose runner call is inside
+    /// the lock the call waits for first).
+    fn add(&mut self, step: &'static str, d: std::time::Duration) {
+        *self.0.entry(step).or_default() += d.as_millis();
     }
 
     /// One call under two steps (a create's boot is a runner call too).
@@ -400,6 +408,22 @@ async fn dispatch(
             meta.op = "status";
             status(ctx).await
         }
+        (&Method::GET, ["v1", "environments"]) => {
+            meta.op = "environment_list";
+            environments::list(ctx)
+        }
+        (&Method::GET, ["v1", "environments", name]) => {
+            meta.op = "environment_get";
+            environments::get(ctx, name)
+        }
+        (&Method::PUT, ["v1", "environments", name]) => {
+            meta.op = "environment_put";
+            environments::put(ctx, meta, name, body).await
+        }
+        (&Method::DELETE, ["v1", "environments", name]) => {
+            meta.op = "environment_delete";
+            environments::delete(ctx, meta, name).await
+        }
         _ => Err(BrokerError::not_allowed()),
     }
 }
@@ -504,6 +528,10 @@ fn object(r: &Row, live: Option<&Live>, show_grants: bool) -> Value {
     }
     if r.protected {
         o["protected"] = json!(true);
+    }
+    // The environment it was made from, and its build then (HS-88).
+    if let Some(env) = &r.environment {
+        o["environment"] = json!({"name": env, "build": r.environment_build});
     }
     if let Some(l) = live {
         if status == "running" {
@@ -715,9 +743,55 @@ async fn create(ctx: &Ctx, meta: &mut Meta, body: Body) -> Result<Response, Brok
     let asked = Instant::now();
     let app = &ctx.app;
     let a = app.client(&ctx.client);
-    let (m, n) = read_json(body, true).await?;
+    let (mut m, n) = read_json(body, true).await?;
     meta.bytes_in = n;
+    // A create from an environment (SPEC.md, *A create from an environment*): its `source`
+    // alone first, then the client's environments lock shared, held until the runner answers
+    // the copy, then the environment read, its runner, its defaults merged by group.
+    let mut from_env: Option<(crate::db::Env, tokio::sync::OwnedRwLockReadGuard<()>)> = None;
+    if let Some(Value::Object(source)) = m.get("source") {
+        if source.contains_key("environment") {
+            let env_name = match source.get("environment").and_then(Value::as_str) {
+                Some(n) if source.len() == 1 && rules::valid_env_name(n) => n.to_string(),
+                _ => {
+                    return Err(BrokerError::refused(
+                        "source.environment is {\"environment\": \"<name>\"}, a name matching ^[a-z0-9][a-z0-9-]{0,39}$, alone",
+                    ))
+                }
+            };
+            let hold = app.env_lock(&ctx.client).read_owned().await;
+            let env = app.db().env(&ctx.client, &env_name)?.ok_or_else(|| BrokerError::not_found("environment"))?;
+            if env.runner != app.cfg.runner(&ctx.client) {
+                return Err(BrokerError::refused(
+                    "this environment's disk is on another host than the one this client's sandboxes now run on; a disk is not copied between hosts",
+                ));
+            }
+            rules::apply_defaults(&mut m, &env.defaults_map());
+            from_env = Some((env, hold));
+        }
+    }
+    let disk_stated = m.contains_key("disk_mb") || m.contains_key("disk_mib");
     let plan = rules::plan_create(&app.cfg, &ctx.client, &app.secrets, &m)?;
+    if let Some((env, _)) = &from_env {
+        // A copy is never smaller than its environment's disk.
+        if disk_stated && plan.disk_mb < env.disk_mb {
+            return Err(BrokerError::bad(format!(
+                "disk_mib {} is below the environment's disk ({} MiB); a copy is never smaller",
+                plan.disk_mb, env.disk_mb
+            )));
+        }
+        // Judged against the record, as a `source.from` copy against its source.
+        rules::check_profile_switch(a, &env.profile, &plan.profile_name, false)?;
+        let (env_grants, env_scopes) = (env.grant_names(), env.grant_scopes()?);
+        rules::check_grant_switch_revoked(
+            a,
+            &env_grants,
+            &plan.grants,
+            plan.grant_set.as_deref(),
+            false,
+            narrow::widens(a, &env_grants, &env_scopes, &plan.grants, &plan.scopes),
+        )?;
+    }
     let runner = app.runner(&ctx.client);
 
     let cap_enabled = a.has_caps();
@@ -769,7 +843,16 @@ async fn create(ctx: &Ctx, meta: &mut Meta, body: Body) -> Result<Response, Brok
                 )?;
                 (src.vm_id.clone(), src.tainted, src.revoked, src.disk_mb.unwrap_or(plan.disk_mb))
             }
-            None => (None, false, false, plan.disk_mb),
+            None => match &from_env {
+                // The copy is the environment's size, or larger when the create says so.
+                Some((env, _)) => (
+                    Some(env.vm_id.clone()),
+                    env.tainted,
+                    false,
+                    if disk_stated { plan.disk_mb.max(env.disk_mb) } else { env.disk_mb },
+                ),
+                None => (None, false, false, plan.disk_mb),
+            },
         };
         app.check_caps(&db, &ctx.client, plan.vcpus, plan.persistent)?;
         let n = db.next_id()?;
@@ -803,6 +886,10 @@ async fn create(ctx: &Ctx, meta: &mut Meta, body: Body) -> Result<Response, Brok
         if tainted {
             db.taint(id)?;
         }
+        if let Some((env, _)) = &from_env {
+            db.set_origin(id, &env.name, env.build)?;
+            db.set_last_create(&ctx.client, &env.name, env.build, now_ms())?;
+        }
         (id, name, vm_id, sid, copy_of, tainted, disk_mb)
     };
     meta.sandbox = Some(name.clone());
@@ -812,6 +899,8 @@ async fn create(ctx: &Ctx, meta: &mut Meta, body: Body) -> Result<Response, Brok
     // ready: 201 only once the guest runs.
     let (names, any_name) = plan.profile.runner_names();
     let disk = match &copy_of {
+        // A grown copy of an environment's disk: only when the create asks for more.
+        Some(src) if from_env.as_ref().is_some_and(|(env, _)| disk_mb > env.disk_mb) => json!({"copy_of": src, "new_mib": disk_mb}),
         Some(src) => json!({"copy_of": src}),
         None => json!({"new_mib": plan.disk_mb}),
     };
@@ -837,6 +926,23 @@ async fn create(ctx: &Ctx, meta: &mut Meta, body: Body) -> Result<Response, Brok
         .timed_both("runner", "boot", runner.create(&vm_id, plan.vcpus, plan.mem_mb, disk, &names, any_name, deadline_ms, guest_opts))
         .await;
     drop(src_held);
+    // The environment's disk gone from its runner (SPEC.md, *A disk gone*): the create removes
+    // it under its own shared hold, by the build it read, and is `broker_not_found`.
+    if let (Some((env, _)), Err(RunnerError::Refused { status: 404, code, .. })) = (&from_env, &made) {
+        if code == "not_found" {
+            app.db().set_status(id, "failed")?;
+            if app.db().remove_env_build(&ctx.client, &env.name, env.build)? {
+                warn!(client = %ctx.client, environment = %env.name, build = env.build, "the runner no longer has this environment's disk; the environment is removed");
+                let body = json!({"type": "environment_deleted", "environment": env.name, "build": env.build, "reason": "sweep"});
+                app.notice(&ctx.client, body);
+            }
+            return Err(BrokerError::not_found("environment"));
+        }
+    }
+    let origin = from_env.take().map(|(env, hold)| {
+        drop(hold);
+        (env.name, env.build)
+    });
     let row = app.row(id)?;
     let guest = match made {
         Ok(g) if g.running() => g,
@@ -959,6 +1065,9 @@ async fn create(ctx: &Ctx, meta: &mut Meta, body: Body) -> Result<Response, Brok
         });
         o.insert("git".into(), json!(git));
         crate::audit::put_opt(o, "from", plan.source_from.as_deref());
+        if let Some((env, build)) = &origin {
+            o.insert("environment".into(), json!({"name": env, "build": build}));
+        }
         if a.has_caps() || !plan.grants.is_empty() {
             o.insert("grants".into(), json!(plan.grants));
         }
@@ -2468,10 +2577,10 @@ async fn resume(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Value>) -> 
         }
     };
     if let Some(mb) = grow_to {
-        meta.timings
-            .timed("runner", runner.disk(&vm_id, mb))
-            .await
-            .map_err(|e| app.runner_err(&row, e, "a resume"))?;
+        let grown = meta.timings.timed("runner", runner.disk(&vm_id, mb)).await;
+        if let Err(e) = grown {
+            return Err(resume_refused(app, meta, &row, runner, &vm_id, e).await);
+        }
         app.db().conn.execute(
             "UPDATE sandboxes SET disk_mb = ?1 WHERE id = ?2",
             params![mb, row.id],
@@ -2567,14 +2676,18 @@ async fn resume(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Value>) -> 
             }),
             grants: cap_enabled.then(|| a.resolve_grants_json_with(&active_grants, &scopes)),
         };
-        meta.timings
+        let booted = meta
+            .timings
             .timed_both(
                 "runner",
                 "boot",
                 runner.start(&vm_id, row.vcpus, row.mem_mb.unwrap_or(1024), &names, any_name, deadline_ms, guest_opts),
             )
-            .await
-            .map_err(|e| app.runner_err(&row, e, "a resume"))?
+            .await;
+        match booted {
+            Ok(g) => g,
+            Err(e) => return Err(resume_refused(app, meta, &row, runner, &vm_id, e).await),
+        }
     };
     // A resume of a session already running keeps its network clock, so
     // resuming can't hold a network open past the sweep's limit.
@@ -2612,6 +2725,25 @@ async fn resume(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Value>) -> 
     }
     audit(ctx, meta, kind::RESUME, None, details);
     reply(app, row.id).await
+}
+
+/// A resume's growth or start the runner refused. Its `conflict` may be a guest an
+/// environment's `PUT` sealed and never committed (K-97): the guest is asked for, under the
+/// resume's turn, and only a guest that says `sealed` makes the resume `broker_refused`. Any
+/// other end of that ask leaves the conflict's own mapping (`broker_internal`); a `not_found`
+/// of the ask marks nothing gone.
+async fn resume_refused(app: &App, meta: &mut Meta, row: &Row, runner: &runner::Runner, vm_id: &str, e: RunnerError) -> BrokerError {
+    if matches!(&e, RunnerError::Refused { code, .. } if code == "conflict") {
+        if let Ok(g) = meta.timings.timed("runner", runner.get(vm_id)).await {
+            if g.sealed {
+                return BrokerError::refused(format!(
+                    "{}'s guest was sealed by an environment PUT that did not finish; send the PUT again, or delete the sandbox",
+                    row.name
+                ));
+            }
+        }
+    }
+    app.runner_err(row, e, "a resume")
 }
 
 /// A resume's place in `Db::resuming`, given up when this is dropped, however
@@ -3469,8 +3601,12 @@ async fn status(ctx: &Ctx) -> Result<Response, BrokerError> {
     let all: Vec<&str> = app.cfg.clients.keys().map(String::as_str).collect();
     let t = now();
     let (m, d) = (month(t), day(t));
-    let (rows, disk_bytes, workspaces, protected, cpu, group_cpu, today, pool) = {
+    let (rows, disk_bytes, workspaces, protected, cpu, group_cpu, today, pool, environments) = {
         let db = app.db();
+        // An environment holds a disk too: it counts in the workspaces and their bytes
+        // (SPEC.md, *Caps and accounting*); a disk awaiting deletion counts in neither.
+        let environments = db.env_count(client)?;
+        let env_bytes = db.env_disk_mb(client)? << 20;
         let rows = db.rows(&format!("agent = ?1 AND {VISIBLE}"), params![client])?;
         let workspaces = rows
             .iter()
@@ -3485,16 +3621,18 @@ async fn status(ctx: &Ctx) -> Result<Response, BrokerError> {
             .filter(|r| matches!(r.status.as_str(), "starting" | "running" | "stopped") && r.vm_id.is_some())
             .filter_map(|r| r.disk_mb)
             .map(|mb| mb << 20)
-            .sum();
+            .sum::<i64>()
+            + env_bytes;
         (
             rows,
             disk_bytes,
-            workspaces,
+            workspaces + environments as usize,
             protected,
             db.usage(&[client], &m)?,
             db.usage(&members, &m)?,
             db.usage(&members, &d)?,
             db.usage(&all, &m)?,
+            environments,
         )
     };
     let live = live_map(app.as_ref(), &rows).await;
@@ -3530,6 +3668,7 @@ async fn status(ctx: &Ctx) -> Result<Response, BrokerError> {
             "disk_bytes": disk_bytes,
             "workspaces": workspaces,
             "protected": protected,
+            "environments": environments,
         },
         "caps": {
             "cpu_ms_month": b.cpu_ms_month,
@@ -3551,6 +3690,7 @@ async fn status(ctx: &Ctx) -> Result<Response, BrokerError> {
             "mem_mib_max": a.mem_mib_max,
             "disk_mib_max": a.disk_mib_max,
             "workspaces_max": app.cfg.workspaces_max(client),
+            "environments_max": a.persistent_allowed.then(|| a.environments_max()),
         },
         "sandboxes": rows.iter().map(|r| object(r, live.get(&r.id), a.has_caps() || !r.grant_names().is_empty())).collect::<Vec<_>>(),
     }))
@@ -3608,6 +3748,8 @@ mod tests {
             logs_until: None,
             grant_scopes: None,
             protected: false,
+            environment: None,
+            environment_build: None,
         }
     }
 

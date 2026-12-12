@@ -63,6 +63,11 @@ async fn handle(State(app): State<Arc<App>>, method: Method, uri: Uri, body: Bod
             let (app, name) = (app.clone(), name.to_string());
             to_its_end(async move { stop(&app, &name, body).await }).await
         }
+        (Method::GET, ["control", "v1", "environments"]) => environments(&app),
+        (Method::DELETE, ["control", "v1", "environments", client, name]) => {
+            let (app, client, name) = (app.clone(), client.to_string(), name.to_string());
+            to_its_end(async move { delete_environment(&app, &client, &name, body).await }).await
+        }
         _ => Err(BrokerError::new(
             StatusCode::NOT_FOUND,
             "broker_not_found",
@@ -94,6 +99,56 @@ async fn list(app: &Arc<App>) -> Result<Response, BrokerError> {
     let rows = app.db().list_active_all()?;
     let all: Vec<Value> = rows.iter().map(controlled).collect();
     Ok(Json(json!({"sandboxes": all})).into_response())
+}
+
+/// Every client's environments, by client, then name: the table, nothing of the runner's.
+fn environments(app: &Arc<App>) -> Result<Response, BrokerError> {
+    let all: Vec<Value> = app
+        .db()
+        .envs_all()?
+        .iter()
+        .map(|e| {
+            json!({
+                "client": e.client,
+                "name": e.name,
+                "build": e.build,
+                "built_ms": e.built_ms,
+                "runner": e.runner,
+                "disk_mib": e.disk_mb,
+                "disk_used_bytes": e.disk_used_bytes,
+            })
+        })
+        .collect();
+    Ok(Json(json!({"environments": all})).into_response())
+}
+
+/// The operator's delete of a client's environment: as the client's own `DELETE`
+/// (`App::delete_environment`: the client's environments lock whole, the row read under it,
+/// one transaction, the runner's delete), with its notice, audit row and metric. Names off
+/// their rules are refused before any lock.
+async fn delete_environment(app: &Arc<App>, client: &str, name: &str, body: Body) -> Result<Response, BrokerError> {
+    no_fields(body).await?;
+    if !rules::valid_id(client) {
+        return Err(BrokerError::bad("client names must match ^[A-Za-z0-9_-]+$"));
+    }
+    if !rules::valid_env_name(name) {
+        return Err(BrokerError::bad("an environment's name must match ^[a-z0-9][a-z0-9-]{0,39}$"));
+    }
+    let (gone, _) = app.delete_environment(client, name).await?;
+    app.notice(
+        client,
+        json!({"type": "environment_deleted", "environment": gone.name, "build": gone.build, "reason": "control"}),
+    );
+    app.audit(
+        client,
+        None,
+        kind::ENVIRONMENT_DELETE,
+        None,
+        json!({"environment": gone.name, "build": gone.build, "by": "control"}),
+    );
+    app.metrics.inc("hostside_control_actions_total", &[("action", "environment_delete")]);
+    info!(client, environment = %name, build = gone.build, "environment deleted (control)");
+    Ok(Json(json!({"client": client, "environment": gone.name, "build": gone.build, "deleted": true})).into_response())
 }
 
 /// A sandbox as the control socket shows one.
@@ -518,7 +573,7 @@ fn set_revoked(app: &App, row: &Row) -> Result<(), BrokerError> {
 
 // -------------------------------------------------------------- the client
 
-pub const USAGE: &str = "usage: hostsided control ls [--config PATH | --socket PATH] [--json] | hostsided control revoke <sandbox> [--config PATH | --socket PATH] | hostsided control stop <sandbox> [--config PATH | --socket PATH] | hostsided control release <sandbox> [--config PATH | --socket PATH] | hostsided control unprotect <sandbox> [--config PATH | --socket PATH]";
+pub const USAGE: &str = "usage: hostsided control ls [--config PATH | --socket PATH] [--json] | hostsided control revoke <sandbox> [--config PATH | --socket PATH] | hostsided control stop <sandbox> [--config PATH | --socket PATH] | hostsided control release <sandbox> [--config PATH | --socket PATH] | hostsided control unprotect <sandbox> [--config PATH | --socket PATH] | hostsided control rm-environment <client>/<name> [--config PATH | --socket PATH]";
 
 
 /// `hostsided control`: the operator's client, over the control socket.
@@ -564,7 +619,25 @@ pub async fn cli(args: &[String]) -> Result<String, String> {
     match (cmd.as_str(), pos.as_slice()) {
         ("ls", []) => {
             let v = call(&path, Method::GET, "/control/v1/sandboxes", None).await?;
-            Ok(if json { format!("{v}\n") } else { ls_table(&v) })
+            let e = call(&path, Method::GET, "/control/v1/environments", None).await?;
+            Ok(if json {
+                format!("{}\n", json!({"sandboxes": v["sandboxes"], "environments": e["environments"]}))
+            } else {
+                ls_table(&v) + &envs_table(&e)
+            })
+        }
+        ("rm-environment", [whose]) => {
+            let Some((client, name)) = whose.split_once('/') else {
+                return Err(USAGE.into());
+            };
+            if !rules::valid_id(client) {
+                return Err("client names must match ^[A-Za-z0-9_-]+$".into());
+            }
+            if !rules::valid_env_name(name) {
+                return Err("environment names must match ^[a-z0-9][a-z0-9-]{0,39}$".into());
+            }
+            let v = call(&path, Method::DELETE, &format!("/control/v1/environments/{client}/{name}"), None).await?;
+            Ok(format!("deleted environment {client}/{name}, build {}\n", v["build"]))
         }
         ("revoke", [name]) | ("stop", [name]) | ("release", [name]) | ("unprotect", [name]) => {
             if !rules::valid_id(name) {
@@ -661,6 +734,58 @@ fn action_line(op: &str, v: &Value) -> String {
     }
 }
 
+/// Every client's environments as a table, after the sandboxes', only when there are any.
+fn envs_table(v: &Value) -> String {
+    let rows = v["environments"].as_array().cloned().unwrap_or_default();
+    if rows.is_empty() {
+        return String::new();
+    }
+    let clean = |v: &Value| crate::admin::clean(v.as_str().unwrap_or("-"));
+    let num = |v: &Value| v.as_i64().map(|n| n.to_string()).unwrap_or_else(|| "-".into());
+    let lines: Vec<Vec<String>> = rows
+        .iter()
+        .map(|r| {
+            vec![
+                clean(&r["client"]),
+                clean(&r["name"]),
+                num(&r["build"]),
+                r["built_ms"].as_i64().map(|ms| rfc3339(ms / 1000)).unwrap_or_else(|| "-".into()),
+                clean(&r["runner"]),
+                num(&r["disk_mib"]),
+                r["disk_used_bytes"].as_i64().map(|b| (b >> 20).to_string()).unwrap_or_else(|| "-".into()),
+            ]
+        })
+        .collect();
+    "\n".to_string() + &table(&["CLIENT", "ENVIRONMENT", "BUILD", "BUILT", "RUNNER", "DISK_MIB", "USED_MIB"], &lines)
+}
+
+/// Lines under a head, each column as wide as its widest cell; the last column unpadded.
+fn table(head: &[&str], lines: &[Vec<String>]) -> String {
+    let widths: Vec<usize> = (0..head.len())
+        .map(|i| {
+            lines
+                .iter()
+                .map(|l| l[i].chars().count())
+                .chain([head[i].len()])
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+    let row = |l: &[String]| {
+        let mut s = String::new();
+        for (i, c) in l.iter().enumerate().take(l.len() - 1) {
+            s += &format!("{c:w$}  ", w = widths[i]);
+        }
+        s + l.last().unwrap() + "\n"
+    };
+    let head: Vec<String> = head.iter().map(|h| h.to_string()).collect();
+    let mut out = String::new();
+    for l in std::iter::once(&head).chain(lines.iter()) {
+        out += &row(l);
+    }
+    out
+}
+
 /// The fleet as a table, for the person at the terminal: every string of a
 /// client's or a sandbox's is printed with its control characters escaped,
 /// as `admin` prints the audit's.
@@ -736,5 +861,29 @@ mod tests {
         assert_eq!(who(json!({"agent": "old", "name": "sw-old-1"})), "old");
         assert_eq!(who(json!({"client": "new", "name": "sw-new-1"})), "new");
         assert_eq!(who(json!({"client": "new", "agent": "old", "name": "sw-new-1"})), "new");
+    }
+
+    #[test]
+    fn the_environments_table_follows_only_when_there_are_any() {
+        assert_eq!(envs_table(&json!({"environments": []})), "");
+        let t = envs_table(&json!({"environments": [
+            {"client": "chatbot-a", "name": "rust-web", "build": 7, "built_ms": 1_797_066_720_000_i64,
+             "runner": "main", "disk_mib": 8192, "disk_used_bytes": 3_649_999_872_i64},
+            {"client": "x\u{1b}y", "name": "b", "build": 9, "built_ms": null, "runner": null,
+             "disk_mib": 64, "disk_used_bytes": null},
+        ]}));
+        let lines: Vec<&str> = t.lines().collect();
+        assert_eq!(lines[0], "", "a blank line after the sandboxes' table");
+        assert_eq!(
+            lines[1].split_whitespace().collect::<Vec<_>>(),
+            ["CLIENT", "ENVIRONMENT", "BUILD", "BUILT", "RUNNER", "DISK_MIB", "USED_MIB"]
+        );
+        assert_eq!(
+            lines[2].split_whitespace().collect::<Vec<_>>(),
+            ["chatbot-a", "rust-web", "7", &rfc3339(1_797_066_720), "main", "8192", "3480"]
+        );
+        let odd: Vec<&str> = lines[3].split_whitespace().collect();
+        assert!(!odd[0].contains('\u{1b}'), "control characters escaped: {odd:?}");
+        assert_eq!(&odd[1..], ["b", "9", "-", "-", "64", "-"]);
     }
 }

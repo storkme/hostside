@@ -120,6 +120,7 @@ widen = "tighten-only"         # which network-profile and grant changes it may 
 persistent_allowed = true
 max_persistent = 4
 # protected_max = 4                      # how many of its kept sandboxes it may protect as templates (SPEC.md, Protected sandboxes); they count here, not in max_persistent; 0: none
+# environments_max = 2                   # how many environments it may hold (SPEC.md, Environments); absent or 0: none; above 0 only with persistent_allowed
 # evictable = false                      # keep this client's workspaces out of disk-pressure reclamation
 # persistent_unused_secs = 0             # this client's own idle expiry, overriding [sweep]'s (0: never)
 timeout_max_ms = 2700000      # 45 min: a session's whole lifetime, extends included
@@ -132,7 +133,7 @@ mem_mib_max = 1024
 mem_mib_default = 512         # small by default, big when asked (the runner admits guests by memory budget)
 disk_mib_max = 4096
 disk_mib_default = 2048
-# workspaces_max = 16         # its sandboxes holding a disk, running or kept; default max_persistent + protected_max + the running cap (4 + 4 + 8 here)
+# workspaces_max = 16         # its sandboxes holding a disk, running or kept, and its environments; default max_persistent + protected_max + environments_max + the running cap (4 + 4 + 0 + 8 here)
 profiles.deps-npm = { allow = ["registry.npmjs.org"] }
 profiles.deps-e2e = { allow = ["archive.ubuntu.com", "security.ubuntu.com", "registry.npmjs.org"] }
 # A profile may keep the network open longer than [sweep] network_open_secs

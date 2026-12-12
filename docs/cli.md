@@ -124,7 +124,8 @@ and one line, for scripts.
 
 ## Commands
 
-**`status`**: your client's profiles, grants and grant sets, caps and usage.
+**`status`**: your client's profiles, grants and grant sets, caps and usage
+(environments among them: how many you hold, and the most you may).
 
 ```sh
 hostside status
@@ -132,7 +133,8 @@ hostside status
 
 **`ls`**, **`show BOX`**: your sandboxes, or one in full. `ls -q` prints the
 names alone, one per line, for scripts and completions (`for b in $(hostside
-ls -q)`).
+ls -q)`). `show` of a sandbox made from an environment has a line
+`environment  rust-base@7`: the environment and the build it copied.
 
 ```sh
 hostside ls
@@ -146,19 +148,36 @@ hostside show sw-dev-1
 `--json`. `--task TEXT` (a label of yours: 1 to 32 of `a-z`,
 `0-9` and `-`, the broker's rule; hostside checks it, so any other is a usage
 error), `--profile NAME`, `--keep` (a
-persistent sandbox: its workspace is kept when it stops), `--keep-for
+persistent sandbox: its workspace is kept when it stops), `--no-keep` (not
+kept: `"persistent": false`, over an environment's default that keeps; not
+with `--keep` or `--keep-for`), `--keep-for
 DURATION` (how long a stopped kept workspace lasts), `--vcpus N`, `--mem
 SIZE`, `--disk SIZE`, `--timeout DURATION` (the session's), `--grant NAME`
 (repeated) or `--grant-set NAME` or `--no-grants`, `--env NAME=VALUE`
 (repeated), `--git URL [--rev REV] [--depth N]` (a public clone into
-`/work/sandbox`), `--from BOX` (a copy of a stopped kept sandbox). hostside
+`/work/sandbox`), `--from BOX` (a copy of a stopped kept sandbox),
+`--environment NAME` (a copy of one of your environments, with its defaults;
+below). Of `--git`, `--from` and `--environment`, the one that comes last
+wins. hostside
 sends only what you give: what you leave out (sizes, the session's time, the
-profile, the grants) comes from the broker's config for your client, and what
+profile, the grants) comes from the broker's config for your client, or from
+the environment's defaults, and what
 you give the broker may clamp (SPEC.md, *Limits*).
 
 ```sh
 box=$(hostside new --task review --keep --mem 2G --timeout 30m --grant-set work)
+box=$(hostside new --environment rust-base --disk 12G)
+box=$(hostside new --environment rust-base --no-keep)
 ```
+
+With `--environment`, a flag you give replaces the environment's default for
+it, and some go together (SPEC.md, *A create from an environment*):
+`--keep`, `--no-keep` and `--keep-for` take nothing of the default's keeping,
+so `--keep-for` alone is a sandbox that is not kept, which the broker
+refuses (give `--keep --keep-for 2d`); any grant option takes nothing of the
+default's grants. `--disk` is at least the environment's size: a larger one
+grows the copy, a smaller one is `broker_bad_request`. An environment you do
+not have is `broker_not_found`.
 
 **`run BOX [OPTIONS] CMD [ARGS...]`**: runs a command and streams its stdout
 and stderr to yours as they come; exits with its exit status. Everything from
@@ -310,6 +329,54 @@ the one line `changed` prints, with `protected` at its end while it is.
 hostside stop sw-dev-1 && hostside protect sw-dev-1
 hostside new --from sw-dev-1
 hostside unprotect sw-dev-1
+```
+
+**`environment save NAME BOX [OPTIONS]`**, **`environment ls`**,
+**`environment show NAME`**, **`environment rm NAME`**: your environments, a
+named starting point for sandboxes (SPEC.md, *Environments*). The noun is
+spelled out because `--env` sets a variable.
+
+- `save` makes the environment `NAME` from `BOX`, a stopped kept sandbox of
+  yours, or replaces the one of that name (`PUT /v1/environments/NAME`).
+  Nothing is copied: the sandbox's workspace becomes the environment's disk,
+  and the sandbox is deleted. `NAME` is 1 to 40 of `a-z`, `0-9` and `-`,
+  starting with a letter or a digit (the broker's rule; hostside checks it
+  wherever it takes an environment's name, `new --environment` included, so
+  any other is a usage error). The options are the defaults of the
+  sandboxes made from it, each sent only when given: `--profile NAME`,
+  `--grant NAME` (repeated) or `--grant-set NAME` or `--no-grants`, `--vcpus
+  N`, `--mem SIZE`, `--timeout DURATION`, `--keep` and `--keep-for DURATION`.
+  Without a grant option the sandboxes made from it get your client's
+  default grant set; under `tighten-only`, from a sandbox with no grants,
+  that can be refused (`broker_widen`), and `--no-grants` is the way through.
+  It prints one line, the name, its build and whether it was made or
+  replaced (`rust-base  build 7  made`); with `--json`, the environment as it
+  came. A refusal seals nothing and leaves the sandbox as it was, unless it
+  is `broker_upstream` or `broker_internal`: then the broker may have sealed
+  the sandbox's disk and not made the environment, and such a sandbox will
+  not resume (`broker_refused`). Run `save` again to finish it, or delete
+  the sandbox (`hostside rm BOX`). If hostside loses the answer, run `save`
+  again too: once the first has landed it is `broker_not_owner` (the sandbox
+  is gone), and `environment show NAME` names the sandbox it was made from.
+- `ls` lists them, one line each: name, build, disk (used and size), whether
+  it is stale (`yes`, `no` or `-` when the broker cannot tell), when it was
+  built, and what it was built on (`NAME@BUILD`). With none, it says `no
+  environments`.
+- `show NAME` prints one as `key  value` lines: name, build, built, made
+  from, built on, base image (its first 12 hex), recipe (its first 12 hex),
+  disk, stale, and one line per default (`default profile  deps-rust`).
+- `rm NAME` deletes it and its disk, and prints nothing. It waits for creates
+  from it already under way. Sandboxes made from it keep their own disks.
+
+`show` and `rm` of a name you do not have are `broker_not_found`. Exit 0; 1
+the broker refused, or could not be reached; 2 a usage error.
+
+```sh
+hostside stop sw-dev-1
+hostside environment save rust-base sw-dev-1 --profile deps-rust --no-grants --mem 1536M
+hostside environment ls
+hostside new --environment rust-base
+hostside environment rm rust-base
 ```
 
 **`forward BOX TARGET [--listen-tcp ADDR | --listen-unix PATH]`**: a local

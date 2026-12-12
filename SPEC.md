@@ -74,7 +74,10 @@ the boot belongs to the session.
   - `protected` keeps a kept one from a resume, a delete or an expiry while
     still letting `source.from` copy it (*Protected sandboxes*).
   - It has no name or id of its own in the API. It is reached through its
-    sandbox, one workspace each, and it is deleted with its sandbox.
+    sandbox, one workspace each, and it is deleted with its sandbox, or
+    becomes an environment's disk (*Environments*).
+  - A sandbox made from an environment records which, and which build
+    (`environment`), for its life.
 - **A session** is one boot of the guest on the workspace, from a create or
   a resume to its end: a stop, a delete, the sweep's, its deadline, a crash
   or the runner's restart. Its id (`s-<n>`) is kept with its commands and in
@@ -95,6 +98,16 @@ the boot belongs to the session.
 Where the API names a sandbox for something that is its workspace's
 (`source.from`) or a session's (`/network`, a stop's `usage`), the text there
 says which.
+
+**An environment** is a fourth thing, and not a sandbox: a client's named
+starting point. It is a name, unique within its client, a disk the broker
+never starts, defaults for the sandboxes made from it, and a record of what
+it was built on and what its sandbox was allowed. A client makes one from a
+stopped kept sandbox, whose workspace becomes the environment's disk and
+whose row is marked deleted and kept, as any deleted sandbox's row is, and a
+create names it as its source. It has no session,
+does not expire and is sent no reminder; it lasts until its client, the
+operator or the sweep deletes it (*Environments*).
 
 ## Reference deployment
 
@@ -182,10 +195,14 @@ protocol*; the codec, type numbers, refusal words and bodies are the
   The runner never sees a client's name or a task, and no frame carries one
   (docs/engine.md: the guest knows no name of the broker's). Runner ids,
   sessions and the runner's name never reach a client.
-- **Every call has a limit** (180 s for one runner call; a create boots and
+- **Every call has a limit** (180 s for one runner call, from its
+  connection to the last byte of its answer; a console's stream, which
+  has no last byte to wait for, has it between one frame and the next; a
+  create boots and
   waits for the agent's `ready`, a stop waits for the halt's grace). One call
-  may take the runner longer than that: a create from `source.from`, whose
-  copy of the source's disk has 600 s on the runner. A copy and boot not done
+  may take the runner longer than that: a create from `source.from` or
+  `source.environment`, whose copy of the source's disk has 600 s on the
+  runner. A copy and boot not done
   in 180 s is a create the broker gives up on: `broker_upstream` (502), its
   row failed; whatever guest the runner goes on to make has no live row, and
   the sweep's orphan rule deletes it.
@@ -306,6 +323,10 @@ bodies noted.
 | GET | `/v1/sandboxes/{name}/console` | `?tail_bytes=N` | an ND-JSON stream of the sandbox's serial console, a snapshot; also of a deleted sandbox until its `logs_until` (see *The console*) |
 | GET | `/v1/sandboxes/{name}/network` | | `{"live", "names", "caps"}`: the names its session's proxy granted and refused and its capability calls, counted; also of a deleted sandbox until its `logs_until` (see *The network counts*) |
 | POST | `/v1/sandboxes/{name}/commands/{id}/kill` | optional `{"signal": n}` (15) | 204 |
+| PUT | `/v1/environments/{name}` | `{"source": {"sandbox": "<name>"}, "recipe": "<64 hex>", "sandbox": {defaults}}`; see *Environments* | the environment object, 201 when made, 200 when replaced |
+| GET | `/v1/environments` | | `{"environments": [environment…]}`, the caller's only |
+| GET | `/v1/environments/{name}` | | the environment object |
+| DELETE | `/v1/environments/{name}` | | 204; see *Environments* |
 | GET | `/v1/notices` | `?wait=<s>` | `{"notices": [notice…]}`, unacked ones for this listener (long-poll, at most 120 s) |
 | POST | `/v1/notices/{id}/ack` | | 204; ack once the notice is **durably recorded on the client's side** (see *Notices*) |
 | GET | `/v1/status` | | see below |
@@ -343,6 +364,12 @@ and the steps' times are kept as histograms (*Metrics*).
 A sandbox an operator holds (*Control socket*) also has `"held": true`; the
 field is left out otherwise. A sandbox its client protected (*Protected
 sandboxes*) also has `"protected": true`, left out otherwise in the same way.
+A sandbox made from an environment also has `"environment": {"name":
+"<environment>", "build": n}` for its life: the environment its create
+named and the build it copied, which stay as they were when that
+environment is built again or deleted (*Environments*). It is left out for
+any other sandbox, and is in the object wherever one appears: a create's
+answer, the list, a show and `/v1/status`.
 
 - `status` is `starting`, `running`, `stopped` or `gone`: the runner's
   `starting` is `starting`, its `running` and `stopping` are `running`, its
@@ -391,10 +418,18 @@ applies to sandbox objects nested in `/v1/status` and in the sandbox list.
 They are one field each, however named: both names of one in a body is
 `broker_bad_request` (400).
 
-`source` is either `{"git": {…}}` for a public repo, no credentials, on a
-host the create profile allows, cloned into `/work/sandbox` before the 201;
-or `{"from": "<one of the caller's own sandbox names>"}`, which starts from a
-copy of that sandbox's kept workspace. Anything else is refused.
+`source` is one of three: `{"git": {…}}` for a public repo, no credentials,
+on a host the create profile allows, cloned into `/work/sandbox` before the
+201; `{"from": "<one of the caller's own sandbox names>"}`, which starts from
+a copy of that sandbox's kept workspace; or `{"environment": "<one of the
+caller's environments>"}`, which starts from a copy of that environment's
+disk and takes its defaults (*Environments*, *A create from an
+environment*). Anything else is refused as a shape (`broker_refused`), never
+as a malformed body: a `source` that is not an object (`"source": 42`), two
+of them in one `source`, a `from` whose value is not a sandbox's name
+(`^[A-Za-z0-9_-]+$`, 128 at most), an `environment` whose value is not an
+environment's name (*Environments*). A clone into a copy is a command after
+the create.
 
 `grants` and `grant_set` are optional and mutually exclusive. They select
 configured grants for the client; inline scopes and limits are not accepted.
@@ -688,8 +723,9 @@ clients. Caps that don't apply are `null`, never a magic number.
     "group_cpu_ms_today": 30000,
     "pool_cpu_ms": 400000,
     "disk_bytes": 4294967296,
-    "workspaces": 2,
-    "protected": 1
+    "workspaces": 3,
+    "protected": 1,
+    "environments": 1
   },
   "caps": {
     "cpu_ms_month": null,
@@ -704,11 +740,12 @@ clients. Caps that don't apply are `null`, never a magic number.
     "persistent_allowed": true,
     "max_persistent": 3,
     "protected_max": 4,
+    "environments_max": 2,
     "mem_mb_max": 1024,
     "disk_mb_max": 4096,
     "mem_mib_max": 1024,
     "disk_mib_max": 4096,
-    "workspaces_max": 15
+    "workspaces_max": 17
   },
   "sandboxes": [
     {"name": "sw-assistant-17", "task": "suite", "status": "running",
@@ -724,10 +761,14 @@ clients. Caps that don't apply are `null`, never a magic number.
   value). `pool_cpu_ms` is every client's, together.
 - `usage.disk_bytes` is the client's workspaces' `disk_mb`, summed, in bytes,
   and `usage.workspaces` their count: its sandboxes that hold a disk on a
-  runner, running or kept. `usage.protected` is the count of its protected
-  sandboxes (*Protected sandboxes*), and `caps.protected_max` the most it
-  may protect: `null` for a client that may not keep sandboxes, as
-  `caps.max_persistent` is.
+  runner, running or kept, and its environments, each of which holds one.
+  `usage.protected` is the count of its protected sandboxes (*Protected
+  sandboxes*), and `caps.protected_max` the most it may protect: `null` for
+  a client that may not keep sandboxes, as `caps.max_persistent` is.
+  `usage.environments` is the count of its environments (*Environments*),
+  and `caps.environments_max` the most it may hold: 0 when its config sets
+  none, `null` for a client that may not keep sandboxes. A disk awaiting
+  deletion counts in none of them.
 - `caps.cpu_ms_month` and `caps.cpu_ms_day` apply to the group.
 - `caps.cpu_ms_month_pool` was Vercel Hobby's team-wide pool. A runner has
   none, so it is always `null` (the key stays, reserved).
@@ -759,20 +800,20 @@ which may name a path of its host's, stays in the broker's log).
 
 | code | HTTP | when |
 |---|---|---|
-| `broker_bad_request` | 400 | malformed JSON, a bad ID, a bad field type; a body the agent judged malformed (a path not under `/work`); a request's body that did not arrive within 60 s; a session or an extend longer than the host allows one session (the runner's `too_long`; the message names the host's most, so the client asks for less) |
+| `broker_bad_request` | 400 | malformed JSON, a bad ID, a bad field type; a body the agent judged malformed (a path not under `/work`); a request's body that did not arrive within 60 s; a session or an extend longer than the host allows one session (the runner's `too_long`; the message names the host's most, so the client asks for less); an environment's name off its rule in a path (in a create's `source` it is `broker_refused`), both keys of one pair in its defaults, an environment `PUT` whose sandbox was made from that environment, a create's `disk_mib` below its environment's (*Environments*) |
 | `broker_unknown_profile` | 400 | the profile isn't one of this client's |
-| `broker_refused` | 403 | a forbidden field or value (env on persistent, an unknown create field, a `source` that isn't git or from, …); an upload the agent refused whole (`reason`: `escape`, `unsupported_entry`) |
-| `broker_widen` | 403 | a profile change the client's `widen` rule doesn't allow |
+| `broker_refused` | 403 | a forbidden field or value (env on persistent, an unknown create field, a `source` that isn't one of git, from and environment, `42` included, a `source.from` or `source.environment` that is not a name, an unknown key in an environment's defaults, …); an upload the agent refused whole (`reason`: `escape`, `unsupported_entry`); an environment `PUT` whose sandbox is not stopped, in the table or on the runner, or was revoked; a create from an environment whose disk is on another runner than its client's now; a resume of a sandbox whose guest an unfinished environment `PUT` sealed (*Environments*) |
+| `broker_widen` | 403 | a profile change the client's `widen` rule doesn't allow; a create from an environment, or an environment's defaults, wider than its sandbox allows (*Environments*) |
 | `broker_quota` | 403 | a cap is reached; `cap` says which (below). Always 403, never 429. Most caps are budgets; `long_calls`, `detached` and `capacity` clear by themselves, so retry later rather than give up |
 | `broker_secret` | 403 | a secret shape in env, args or an upload |
-| `broker_not_owner` | 403 | a `source.from` that isn't the caller's persistent sandbox |
+| `broker_not_owner` | 403 | a `source.from`, or an environment `PUT`'s `source.sandbox`, that isn't the caller's persistent sandbox with a guest (none, another client's, one not kept, one deleted, `gone` or failed, one from before the runner) |
 | `broker_not_allowed` | 404 | an unknown endpoint |
 | `broker_no_such_file` | 404 | a file read of a path that doesn't exist in the sandbox |
-| `broker_not_found` | 404 | not the caller's sandbox or command (another client's looks the same as none); a sandbox with no daemon log, asked for `…/commands/daemon/logs`; a sandbox whose guest the runner no longer has (the row is then `gone`); a deleted sandbox's console or network counts past its `logs_until` (*The console*, *The network counts*) |
+| `broker_not_found` | 404 | not the caller's sandbox or command (another client's looks the same as none); a sandbox with no daemon log, asked for `…/commands/daemon/logs`; a sandbox whose guest the runner no longer has (the row is then `gone`); a deleted sandbox's console or network counts past its `logs_until` (*The console*, *The network counts*); not the caller's environment, at any call and as a create's `source.environment` (another client's looks the same as none); a create from an environment whose disk its runner no longer has (the environment is then removed) |
 | `broker_not_running` | 409 | a call that needs the guest, on a sandbox that isn't running; resume first |
 | `broker_grant_refused` | 409 | a grant the host refused at a create, at a live change of grants, or at a resume of a sandbox already running: `grant` is one of the grants that call sent (never a name it did not ask for), `word` the gateway's closed reason (`unknown_capability`, `bad_grant`, `bad_scope`, `scope_too_large`, `bad_limits`, `over_ceiling`) or `unavailable` (the runner has no capability setup: an operator's fix). The message carries a short gloss (*Capabilities*) |
-| `broker_held` | 409 | the client's resume or delete of a sandbox an operator's stop holds; it clears when the operator releases it (*Control socket*) |
-| `broker_protected` | 409 | the client's resume or delete of a sandbox it protected; it clears when the client unprotects it (*Protected sandboxes*). The message names the call and the CLI command that does |
+| `broker_held` | 409 | the client's resume or delete of a sandbox an operator's stop holds, a create whose `source.from` is one, or an environment `PUT` from one; it clears when the operator releases it (*Control socket*) |
+| `broker_protected` | 409 | the client's resume or delete of a sandbox it protected, or an environment `PUT` from one; it clears when the client unprotects it (*Protected sandboxes*). The message names the call and the CLI command that does |
 | `broker_conflict` | 409 | a running session was not booted with capabilities but a grant was added, or a control call races a starting sandbox |
 | `broker_not_a_file` | 409 | a file read of a directory, a device or a symlink (`reason`: `not_a_file`, `symlink`); a symlink is never followed |
 | `broker_workspace_unavailable` | 409 | the guest's workspace is `ro` or `none`: no upload, no detached command |
@@ -788,9 +829,11 @@ which may name a path of its host's, stays in the broker's log).
 
 `broker_quota`'s **`cap`** is a closed word: `running`, `persistent`,
 `workspaces`, `disk`, `mem`, `cpu_day`, `cpu_month`, `lifetime`,
-`long_calls`, `detached`, `capacity`, `protected`; `running`, `persistent`,
-`protected`, `workspaces`, `cpu_day` and `cpu_month` carry **`scope`**, `client` or
-`group`. `capacity`: the host has no room now (the runner's `limit`): wait.
+`long_calls`, `detached`, `capacity`, `protected`, `environments`;
+`running`, `persistent`, `protected`, `environments`, `workspaces`,
+`cpu_day` and `cpu_month` carry **`scope`**, `client` or `group`.
+`environments`: the client holds `environments_max` environments already,
+and the `PUT` names a new one (*Environments*). `capacity`: the host has no room now (the runner's `limit`): wait.
 `detached`: the guest already runs eight detached commands (a `/v1`
 detach is refused; an attached command at the limit runs as a plain exec
 instead, whose connection is its life). `disk` and `mem`: the size asked for is over
@@ -800,8 +843,9 @@ How the runner's and the agent's words map:
 
 | from | code | → `/v1` |
 |---|---|---|
-| runner | `bad_request`, `exists`, `conflict` | `broker_internal` (the broker built a bad call), logged; `conflict` on `open` or on an extend's deadline (the guest is not running) is `broker_not_running` |
-| runner | `not_found` | the row `gone` (with the sweep's notice), then `broker_not_found`. At a console read the row is left as it is: `broker_logs_gone` while its `logs_until` is to come, `broker_not_found` for a sandbox gone or deleted, else `broker_upstream` with the runner's 404 and `not_found` (a runner from before the console call answers every guest so; the sweep finds a guest that is really gone). At a network read likewise, except that within its `logs_until` the row's own copy answers, and a sandbox still `starting` has no counts yet |
+| runner | `bad_request`, `exists`, `conflict` | `broker_internal` (the broker built a bad call), logged; `conflict` on `open` or on an extend's deadline (the guest is not running) is `broker_not_running`; `conflict` on a resume's start or growth is `broker_refused` when a `GET` of the guest that follows answers and shows `"sealed": true`, and any other end of that `GET` (no answer, `not_found`, not sealed) leaves the `conflict` as this row maps it (*Environments*) |
+| runner | `not_found` | the row `gone` (with the sweep's notice), then `broker_not_found`. At a console read the row is left as it is: `broker_logs_gone` while its `logs_until` is to come, `broker_not_found` for a sandbox gone or deleted, else `broker_upstream` with the runner's 404 and `not_found` (a runner from before the console call answers every guest so; the sweep finds a guest that is really gone). At a network read likewise, except that within its `logs_until` the row's own copy answers, and a sandbox still `starting` has no counts yet. At a create from an environment (the copy's source is the environment's disk) the environment is removed, as the sweep removes one whose disk is gone (*Environments*), and the answer is `broker_not_found` |
+| runner | an answer to a seal that is not a success, and no answer (an environment `PUT`'s step 3, *Environments*; a 200 goes on to the commit) | a mapping of its own, and no other row applies: `conflict` (the guest runs, or its process survived its kill) is `broker_refused`, with nothing sealed; anything else, `not_found` and no answer included, is `broker_upstream` (`upstream_status` and `upstream_code` the runner's, null when it did not answer), with the row left as it is and never marked `gone` (a runner from before the seal answers `not_found` for the path whatever guest it holds), and the guest may be sealed |
 | runner | `limit` | `broker_quota`, `cap: "capacity"` |
 | runner | `too_long` (a deadline past the host's `max_lifetime_secs` after the session's start: a create's or a resume's, extends included) | `broker_bad_request`, "this host allows at most N min per session (the runner's max_lifetime_secs); ask a shorter --timeout or extend less"; of the runner's message only its number is read, for N |
 | runner | `grant_refused` (with `grant` and `word`), at a create, a live change of grants or a resume of a running sandbox, whose grants hold that name | `broker_grant_refused`, with the `grant` and the `word` |
@@ -841,7 +885,13 @@ How the runner's and the agent's words map:
   `disk_mib` over `disk_mib_max` (`cap: "mem"`, `"disk"`; `mem_mb` and
   `disk_mb` are the old names of the body's fields, kept for now), an upload over its
   cap (`broker_too_large`) and a reached budget (`broker_quota`). A resume's
-  `disk_mib` only grows a workspace (`broker_bad_request` otherwise).
+  `disk_mib` only grows a workspace (`broker_bad_request` otherwise), and so
+  does a create's from an environment: at least the environment's
+  `disk_mib` (*A create from an environment*). A size a create states is
+  judged against `disk_mib_max`; a copy's size that it takes from its
+  source is not: a `source.from` copy is its source's size, and a create
+  from an environment that states no `disk_mib` is the environment's, so a
+  cap lowered since refuses nothing already held.
 - **A session's lifetime is capped as a whole.** From its start to its
   expiry, across every extend, a session never runs longer than the client's
   `timeout_max_ms`. So `extend`'s `ms` is clamped to `extend_max_ms` and to
@@ -922,9 +972,12 @@ How the runner's and the agent's words map:
   event. The broker can't see a client that goes after that check, so a
   client that gave up on a create still looks at its list.
 - **Calls that change one sandbox take turns:** create, delete, stop,
-  resume, extend, profile, grants and protected. Each holds the sandbox's lock
+  resume, extend, profile, grants and protected, and an environment `PUT`
+  on its sandbox. Each holds the sandbox's lock
   from its first runner call to its last table write, and reads the sandbox
   again once it has the lock, since the call before it may have changed it.
+  A call that also takes its client's environments lock takes that one first
+  (*Environments*, *The environments lock*).
   A request body is read and checked before the lock is taken, so a slow
   client can't hold it. Streams never hold it. The sweep and the control
   socket take the same lock (see *Sweep*, *Control socket*). (The runner's
@@ -963,7 +1016,12 @@ request itself, and **always sets**:
   `mem_mib` (the create's `mem_mib`, `mem_mb` before 2026-12-06; default
   `mem_mib_default`, 512); `disk`: `{"new_mib":
   disk_mib}` (default `disk_mib_default`), or for `source.from`, `{"copy_of":
-  <the source's guest>}` (its size is the source's); the create profile's
+  <the source's guest>}` (its size is the source's), or for
+  `source.environment`, `{"copy_of": <the environment's guest>}` (on the
+  client's runner, which must be the environment's), with
+  `"new_mib": disk_mib` beside it only when the create's `disk_mib` is
+  larger than the environment's (the copy is grown to it before its first
+  boot; docs/runner.md, *The API*); the create profile's
   `names` (`allow-all` is `any_name`); `deadline_ms`, now plus the clamped
   `timeout_ms` (default `timeout_default_ms`, else the smaller of
   `timeout_max_ms` and 5 minutes).
@@ -986,8 +1044,9 @@ included when present. The session id is stored before the runner start call.
 ports, mounts, another image or another runner.
 
 **Refused in the body:** `env` on a persistent sandbox (it would sit in the
-kept workspace's record), a `source` that isn't `git` or `from`, git URLs
-with credentials, and git URLs on a host the create profile doesn't allow.
+kept workspace's record), a `source` that isn't one of `git`, `from` and
+`environment`, git URLs with credentials, and git URLs on a host the create
+profile doesn't allow.
 
 **Secret-shape check** on `env`, the command string, command `args` and
 uploaded tar contents. It refuses; it never strips. It is a default, there
@@ -1061,6 +1120,11 @@ is checked against the source sandbox's last profile under the client's
 switch rule, as if the source had switched to it (the client's `widen`
 setting). Taint travels with the
 copy.
+
+**Created from an environment:** `source: {"environment": "<name>"}` copies
+the environment's disk and takes the environment's defaults, and is judged
+as a `source.from` of the sandbox the environment was saved from would be
+(*Environments*, *A create from an environment*).
 
 **A git source's host must be one the create profile allows.** The guest
 clones through its proxy under that profile, so the proxy would refuse
@@ -1332,6 +1396,17 @@ capability grants are updated when the running session is narrowed. A resume
 of a running sandbox sets its names again and boots nothing; it keeps its
 session and its network clock.
 
+A resume of a sandbox whose guest an environment `PUT` sealed and did not
+commit (*Environments*) is `broker_refused`: the runner answers its growth or
+its start `conflict`, and the broker then reads the guest (`GET
+/v1/vms/{id}`); only an answer with `"sealed": true` makes the resume
+`broker_refused`, and any other end of that read (no answer, `not_found`,
+not sealed) leaves the `conflict` as *Refusals* maps it. The sandbox stays
+stopped and kept, and its row is as after any resume the runner refused:
+the call counted as a use (`last_used`), and, when the refusal came at the
+start, the new session id and `cap_enabled`, which a resume writes before
+it asks for the start, stay; nothing is restored.
+
 A resume in flight counts against the budget's `running` cap until its
 row says running: the cap is checked and the place claimed in one step, so
 resumes at once cannot pass it together. Its place is given up however the resume ends, whether it
@@ -1365,7 +1440,7 @@ sandbox take turns*) and judges the row once it has it.
   (`POST /control/v1/sandboxes/{name}/unprotect`, *Control socket*). Once
   unprotected the normal rules apply to it: its client may resume and delete
   it, the time limits and disk pressure reach it, and no expiry is restored.
-  The control socket still has no delete of its own. Lowering the client's
+  The control socket still has no delete of a sandbox. Lowering the client's
   `protected_max` or turning persistence off frees nothing: the protected
   sandboxes stay until unprotected. The client's own unprotect is held to its
   `max_persistent`, so with `max_persistent = 0` or `persistent_allowed =
@@ -1391,10 +1466,508 @@ sandbox take turns*) and judges the row once it has it.
   the sandbox is then one of the kept. A protected sandbox still holds a disk,
   so it counts against `workspaces_max` and the client's disk figures.
   `workspaces_max`, when it is derived, is `max_persistent` plus
-  `protected_max` plus the budget's running cap, for a client that may keep
-  sandboxes (`persistent_allowed`): the bound stays one that everything the
-  client can hold fits under. An explicit `workspaces_max` is as it says.
+  `protected_max` plus `environments_max` plus the budget's running cap, for
+  a client that may keep sandboxes (`persistent_allowed`): the bound stays
+  one that everything the client can hold fits under. An explicit `workspaces_max` is as it says.
 - Each call is in the audit (`protect`, *The audit*).
+
+## Environments
+
+*Since HS-88 (2026-12-12; proposal 0011, Stage 1).* An environment is a
+client's named starting point (*Sandbox, workspace, session*): a disk the
+broker never starts, defaults for the sandboxes made from it, and a record of
+what it was built on and of what its sandbox was allowed. A client makes one
+from one of its stopped kept sandboxes; nothing is copied, the sandbox's
+workspace becomes the environment's disk. A create names it with
+`source.environment`. A create that names no environment works as before.
+
+An environment belongs to one client. Its name matches
+`^[a-z0-9][a-z0-9-]{0,39}$` and is unique within the client: a name off that
+rule in a path is `broker_bad_request`, and in a create's
+`source.environment` it is `broker_refused`, as a `source.from` that is not
+a sandbox's name is (*Create*). Another client may hold the same name, and
+another client's environment answers as one that does not exist
+(`broker_not_found`) at every call. On the runner its disk is a sealed
+guest: the runner refuses its start for good, so nothing boots on it
+(docs/runner.md, *Sealed guests*). The broker's one use of it is as the
+source of a copy. Its disk is on one runner, the one its sandbox's guest was
+on, which the `PUT` records; a disk is never copied from one runner to
+another.
+
+The disk is the workspace whole, as the sandbox left it, and so it holds the
+logs the agent kept of that sandbox's commands (*Log retention*: they are on
+the workspace, root's). Every sandbox made from the environment starts with
+them on its disk: they count against its disk and against the agent's
+retention there, pruned as its own are, and a process running as root in
+that sandbox can read them. The broker serves none of them: a command's log
+is served to the sandbox whose command it is, and a command's id is the
+whole broker's, never used twice. What a build printed is therefore in every
+sandbox made from it; a build keeps secrets out of its output.
+
+**The environment object:**
+
+```json
+{"name": "rust-web", "build": 3, "built_ms": 1797066720000,
+ "made_from": "sw-chatbot-a-12",
+ "from": {"name": "rust-base", "build": 2},
+ "base": "<64 hex>", "recipe": "<64 hex>", "disk_mib": 8192,
+ "disk_used_bytes": 3649999872, "stale": false,
+ "sandbox": {"profile": "deps-rust", "mem_mib": 1536,
+             "persistent": true, "snapshot_expiry_ms": 604800000}}
+```
+
+- `build` is the number of the `PUT` that made it as it now is. Each
+  successful `PUT` gives the environment a new one, from a counter of the
+  broker's that never goes back (as command ids are), so a number is never
+  used twice, by any environment of any client, and a name deleted and made
+  again starts from a higher one.
+- `built_ms` is the wall clock at that `PUT`'s commit, in ms since the
+  epoch. Nothing decides an environment's identity or its staleness by it:
+  the clock can step back, and `build` is what tells two builds apart. The
+  sweep reads it for two things under disk pressure (*Sweep*): the order
+  among environments never created from, and, for every environment, the
+  minimum age (`disk_reclaim_min_age_secs`, counted from the later of its
+  last create and `built_ms`).
+- `made_from` is the name of the sandbox that `PUT` took. A sandbox's name is
+  never used again, so while this build is the current one, a client's own
+  sandbox's name here says that its `PUT` landed.
+- `from` is `{"name", "build"}` when the sandbox that `PUT` took was itself
+  made from an environment (the sandbox's `environment`, *The sandbox
+  object*): the broker's own record, never the client's word. It is left out
+  otherwise.
+- `base` is the hash of the image the sandbox's last boot ran on: the
+  `image` of the guest object the runner answers the seal with (docs/runner.md,
+  *The API*), or `null` when that boot came before the runner recorded one.
+  It is what the build ran on, not what the runner says later, and it
+  changes only with a new build.
+- `recipe` is the 64 lowercase hex the client gave, or `null`. The broker
+  stores and returns it and never checks it.
+- `disk_mib` is the disk's size, the `disk_size_bytes` of the guest object
+  the runner answers the seal with, in MiB (a new object, so it has no
+  `disk_mb` beside it). `disk_used_bytes` is that answer's: what its sparse
+  file held on the runner when the runner sealed it; a sealed disk does not
+  change. Both are the runner's record and not the sandbox's row, which a
+  resume the broker gave up on may have left behind the disk.
+- `stale` is `true`, `false` or `null` (*Stale*, below).
+- `sandbox` is its defaults as stored: the keys the `PUT` named, after the
+  `PUT` clamped them (`{}` when it named none).
+
+`GET /v1/environments` answers `{"environments": [environment…]}`, the
+caller's only, by name; `GET /v1/environments/{name}` answers one. Reads take
+no lock and make no runner call.
+
+### Making one: `PUT /v1/environments/{name}`
+
+```json
+{"source": {"sandbox": "sw-chatbot-a-12"},
+ "recipe": "<64 hex: the client's digest of what built it>",
+ "sandbox": {"profile": "deps-rust", "mem_mib": 1536,
+             "persistent": true, "snapshot_expiry_ms": 604800000}}
+```
+
+`source` is required and is an object of the one key `sandbox`, whose value
+is a sandbox's name (`^[A-Za-z0-9_-]+$`, 128 at most). Anything else
+(`"source": 42`, `{}`, `{"from": …}`, a name off that rule) is
+`broker_refused`, as a create's `source` of another shape is: a shape, never
+a malformed body. `recipe` is optional: 64 lowercase hex
+(`broker_bad_request` otherwise); `null` is the same as none. `sandbox` is
+optional (absent is `{}`). Any other field is refused as an unknown create
+field is (`broker_refused`).
+
+**Its defaults (`sandbox`).** The keys are `profile`; `grants` or
+`grant_set`; `vcpus`; `mem_mib`; `persistent`; `snapshot_expiry_ms`;
+`timeout_ms`; each of the type a create's field of that name has
+(`broker_bad_request` otherwise). No other: not `disk_mib` (the disk's size
+is the default), not `env`, `task`, `source` or `narrow`, not the old `_mb`
+names, and not `profiles`, which arrives with profiles that compose (proposal
+0011, `R-50`). Any other key is `broker_refused`, as an unknown create field
+is; `grants` with `grant_set` is `broker_bad_request`, as in a create. There
+is no `env` default because a create's `env` is refused on a persistent
+sandbox (*Create*), and an environment's record is kept longer than any
+sandbox's.
+
+The `PUT` judges of the defaults what cannot change from one create to the
+next without a change of config, so a default every create would be refused
+is refused here:
+
+- the names: a profile the client does not have is `broker_unknown_profile`,
+  a grant or a set it does not have is `broker_widen`, as at a create;
+- the rule a create from it will be judged by (*A create from an
+  environment*): the default profile against the sandbox's last, and the
+  default grants and their scopes against the sandbox's, under the client's
+  `widen`, as a `source.from` of that sandbox is (`broker_widen`). Defaults
+  that name neither `grants` nor `grant_set` are judged as the client's
+  `default_grant_set`, which is what a create that names none would get;
+  so under `tighten-only`, a sandbox with no grants and a client whose
+  default set is not empty needs `"grants": []` in the defaults;
+- sizes against the client's caps: `mem_mib` over `mem_mib_max` is
+  `broker_quota` (`cap: "mem"`); `persistent: true` for a client without
+  `persistent_allowed`, and `snapshot_expiry_ms` without `persistent: true`,
+  are `broker_refused`, as at a create;
+- durations and counts, clamped as a create's are (`vcpus`, `timeout_ms`,
+  `snapshot_expiry_ms`), and stored clamped.
+
+Admission is judged at each create and not here: kept and running places,
+budgets and the host's capacity.
+
+**Which sandbox.** `source.sandbox` must be one of the caller's kept
+sandboxes, as a `source.from` must:
+
+- none of that name, another client's, one not persistent, one deleted,
+  failed or `gone`, and one with no guest (a row from before the runner) are
+  all `broker_not_owner`, so no name leaks;
+- one an operator holds is `broker_held`, and one protected is
+  `broker_protected`;
+- one not stopped (`starting` or `running` in the table) is `broker_refused`,
+  and so is one the runner will not seal because its guest runs (the seal,
+  below); one an operator revoked is `broker_refused` too: the `revoked`
+  mark is sticky, and a new sandbox is the way to have grants again
+  (*Narrowing a grant's scope*);
+- one made from the environment `{name}` itself (its `environment.name`) is
+  `broker_bad_request`: an environment is not built on itself;
+- making a new name past `environments_max` is `broker_quota` with
+  `cap: "environments"`, scope `client`. A replacement adds none. Neither
+  is checked against `workspaces_max`: the sandbox's disk becomes the
+  environment's, so the count does not grow.
+
+**The checks, in order.** The first that fails is the answer:
+
+1. The request alone, before any lock: the path's `{name}` off its rule
+   (`broker_bad_request`); a body that is not a JSON object
+   (`broker_bad_request`); a field that is not one of the three
+   (`broker_refused`); `source` (`broker_refused`, above); `recipe`
+   (`broker_bad_request`); `sandbox` not an object (`broker_bad_request`),
+   then a key in it that is not one of the defaults (`broker_refused`), then
+   a key whose value a create's field of that name would refuse as
+   malformed (a wrong type, a `vcpus` of 0), or `grants` with `grant_set`
+   (`broker_bad_request`). Names are not judged here.
+2. The sandbox, under the lock and the sandbox's turn, its row read again:
+   not one of the caller's kept sandboxes with a guest (`broker_not_owner`);
+   held (`broker_held`); protected (`broker_protected`); `starting` or
+   `running` (`broker_refused`); revoked (`broker_refused`); made from the
+   environment `{name}` (`broker_bad_request`).
+3. The defaults: a profile the client does not have
+   (`broker_unknown_profile`); `persistent: true` without
+   `persistent_allowed` (`broker_refused`); `mem_mib` over `mem_mib_max`
+   (`broker_quota`, `cap: "mem"`); `snapshot_expiry_ms` without `persistent:
+   true` (`broker_refused`); a grant or a set the client does not have
+   (`broker_widen`); then the profile against the sandbox's last, then the
+   grants and their scopes against the sandbox's (`broker_widen`).
+4. The quota: a new name when the client holds `environments_max`
+   (`broker_quota`, `cap: "environments"`).
+
+Then the runner's two steps below, which can fail too: a disk awaiting
+deletion that will not go (step 2), and the seal (step 3).
+
+**Its steps.** Nothing is copied.
+
+1. The broker makes check 1, then takes the client's environments lock whole
+   (*The environments lock*), then the sandbox's turn (*Calls that change
+   one sandbox take turns*), reads the row again, and makes checks 2 to 4:
+   the lock is held whole, so the count cannot change before the commit,
+   and a refusal comes before anything is sealed.
+2. If a disk of the client's awaits deletion, whatever environment it was, it
+   asks the runner to delete each (docs/runner.md: a delete waits for the
+   guest's turn), with its console kept as the row awaiting deletion says
+   (*Consoles*, below); one on a runner the config no longer has is passed
+   over and stays awaiting deletion (*Sweep*). A runner that cannot, other
+   than because the disk is already gone (`not_found`), makes the `PUT`
+   `broker_upstream`, with the sandbox and the environment as they were; a
+   disk this step did delete stays deleted. So a `PUT` starts with none on a
+   runner the config has, and those do not pile up, with the sweep on or
+   off; one on a runner that has left the config waits for the sweep or the
+   operator.
+3. It seals the sandbox's guest (`POST /v1/vms/{id}/seal`, with no body).
+   The runner takes the guest's turn, so the seal waits behind a start, copy
+   or delete already queued, and seals only a stopped guest whose process is
+   gone. Its answer is the guest object, with `"sealed": true`, the disk's
+   size (`disk_size_bytes`), what it holds (`disk_used_bytes`) and the
+   `image` of its last boot. A sandbox whose own runner the config no
+   longer has cannot be sealed: the `PUT` is `broker_upstream`, as a call on
+   any such sandbox is, with nothing sealed (step 2 has by then run). The
+   seal's answers have a mapping of their
+   own, three ways, and the rows of *Refusals* for a runner's other answers
+   do not apply to it:
+   1. success (a `200` whose guest says `"sealed": true`, and no other
+      answer): on to step 4;
+   2. `conflict` (the guest runs, or its process survived its kill):
+      `broker_refused`, and nothing is sealed;
+   3. anything else, `not_found` and no answer included: `broker_upstream`,
+      and the guest **may be sealed** (*A failure*, below). The row is not
+      marked `gone`: a runner from before the seal answers `not_found` for a
+      path it does not have, whatever guest it holds, and the sweep, or the
+      sandbox's next call, finds a guest that is really gone.
+
+   Neither failure changes the sandbox's row or the environment.
+4. In one transaction, the commit: the environment's row, with a new
+   `build`, the sandbox's guest as its disk, its size and `base` from the
+   seal's answer, and what it keeps (below); the sandbox's row marked
+   deleted, its `logs_until` set as a delete sets it, and kept as any
+   deleted sandbox's row is (its console and its network counts until its
+   `logs_until`, *The console*); and a replaced environment's disk recorded
+   as awaiting deletion.
+5. After it, the runner deletes a replaced disk, its console kept as the
+   replaced environment's row says (*Consoles*, below). A delete that fails,
+   that cannot be sent (the disk's runner is no longer in the config), or
+   that outlasts the broker's call (it waits for the turn of a copy from that
+   disk the broker gave up on) leaves the disk awaiting deletion, for the
+   sweep or the client's next `PUT` (one on a runner that has left the
+   config waits for the sweep or the operator); the answer is the same.
+
+The `PUT` holds the environments lock whole from step 1 until step 5's
+delete has been answered or given up on (the broker's limit on one runner
+call) and what follows from it is written, and the sandbox's turn from step
+1 until the commit. So a second `PUT` or a `DELETE` of the client's waits
+for the whole of the first.
+
+The answer is the environment object, 201 when the `PUT` made it and 200
+when it replaced one.
+
+**What it keeps.** The environment records, from the sandbox as it stood at
+the commit: its last profile's name (not the hosts it held then), its grant
+names with their scopes (narrowed ones included), its taint, `from` (its
+`environment`), `made_from`, and its `logs_until`; and from the seal's
+answer, `base`, `disk_mib` and `disk_used_bytes`. The profile, the grants,
+the scopes and the taint are what a create from it is judged against.
+
+**Consoles.** The sandbox's console stays readable until its `logs_until`,
+as any deleted sandbox's (*The console*): its guest is the environment's
+disk, so the runner still has it. Every delete of an environment's disk (a
+replaced one at step 5, a client's or the operator's `DELETE`, the sweep's,
+and each retry of a disk awaiting deletion) is sent with `keep_until_ms`
+set to the `logs_until` of the sandbox that disk was made from, when that is
+still to come, as a delete of a sandbox is (docs/runner.md, *What a delete
+keeps*). The environment's row keeps that time, and so does a disk's row
+awaiting deletion.
+
+**A failure.** No failed `PUT` changes the environment, and a disk awaiting
+deletion that step 2 deleted stays deleted. What it leaves of the sandbox
+the answer says:
+
+- A refusal by a check (1 to 4), and the seal's `broker_refused`: the
+  attempt seals nothing and leaves the sandbox as it was (a held or
+  protected sandbox did not resume before it either, and one an earlier
+  uncertain seal left sealed stays sealed).
+- `broker_upstream` leaves the sandbox's row as it was, and the sandbox may
+  be sealed: the seal may have been made and its answer lost. (A
+  `not_found`, and step 2's failure, seal nothing, but a client cannot tell
+  them apart and need not.) A commit that fails after the seal succeeded
+  is `broker_internal`, as any failure of the broker's database is, and
+  leaves the sandbox sealed; so does a broker that stops between the seal
+  and the commit.
+
+A kept sandbox whose guest is sealed and whose `PUT` did not commit
+(`K-97`) is still the client's: a resume of it is `broker_refused`, since
+the runner refuses a sealed guest's start (*Resume*), and the message says
+to send the `PUT` again or delete the sandbox; a copy of it (`source.from`)
+works, and so does its delete. The `PUT` sent again finishes it, since
+sealing a sealed guest succeeds. A failure after the commit leaves at most a
+disk awaiting deletion.
+
+**Sent again.** The `PUT` is not idempotent, and it runs to its end when its
+client hangs up (*Other request rules*). A client that lost the answer sends
+it again: the second call waits for the lock behind the first, so it is
+answered once the first is done. If the first landed, the sandbox is deleted
+and the second is `broker_not_owner`; the environment's `made_from` then
+names the sandbox. If it did not, the second does the work, and sealing a
+sealed guest succeeds. A read alone settles nothing while the first call may
+still run.
+
+### Deleting one: `DELETE /v1/environments/{name}`
+
+A `{name}` off its rule is `broker_bad_request`, before any lock. The call
+then takes the client's environments lock whole, so it waits until the runner
+has answered the creates from it in flight, or the broker has given up on
+them, and until a `PUT` or `DELETE` before it has ended. Whether the
+environment is there is read under the lock: one the caller does not have, or
+one a call before it removed, is `broker_not_found`, after the wait. One whose
+disk is on a runner the config no longer has is `broker_upstream`, with the
+environment as it was, as a sandbox's delete on such a runner is (its guest
+cannot be reached from this broker). It then removes the row and records its
+disk as awaiting deletion (with the environment's `logs_until`), in one
+transaction, asks the runner to delete the disk with its console kept
+(*Consoles*, above), and answers 204. A delete that the runner refuses, or
+that outlasts the broker's call, leaves the disk awaiting deletion, as a
+`PUT`'s step 5 does; the answer is the same. It holds the lock until the
+runner's delete has been answered or given up on and what follows from it is
+written. Reads see the environment until the delete commits, and
+`broker_not_found` after. Sandboxes made from it, and environments built on
+it, hold their own disks and are not touched; those built on it are stale from
+then.
+
+### The environments lock
+
+Each client has one environments lock, which a call takes before any
+sandbox's turn. A create from an environment takes it shared, before its
+policy check and its row, and holds it until the runner has answered its
+create (the runner's one answer, after the copy and the boot) or the broker
+has given up on it, so a replacement lands wholly before it or wholly after
+it, and the disk it copies is the one whose record judged it. A `PUT` and a
+`DELETE` (the client's, the operator's, the sweep's), and the sweep's
+removal of an environment whose disk is gone, take it whole, and one
+waiting holds back the creates that come after it. A `PUT` or a `DELETE`
+holds it until its last runner call (a `PUT`'s step 5, a `DELETE`'s delete)
+has been answered or given up on and what follows from it is written, so a
+second waits for the whole of the first. Each holder is bounded (each of its
+runner calls by the broker's limit on one), so a wait is bounded by those in
+front of it, as a wait for a sandbox's turn is; neither has a limit or a
+word of its own. The sweep waits at most 30 s for it, as for a
+sandbox's lock, and leaves the environment to its next pass. Reads take no
+lock.
+
+### A create from an environment
+
+`source: {"environment": "<name>"}` in a create body (*Create*). A create
+whose `source` is an object with the key `environment` is a create from an
+environment.
+
+**The checks, in order.** The first that fails is the answer:
+
+1. The body, as any create's: not a JSON object is `broker_bad_request`.
+2. Its `source`, read before the rest of the body: an object of the one key
+   `environment` whose value is an environment's name, else
+   `broker_refused` (*Create*).
+3. Under the client's environments lock, shared: the environment. One the
+   caller does not have (none of that name, or another client's) is
+   `broker_not_found`. This differs on purpose from `source.from`'s
+   `broker_not_owner`: another client's environment looks the same as none.
+4. Its runner: the disk is on the runner its `PUT` recorded, and the create
+   is made on the client's runner. When the two differ (the operator changed
+   the client's `runner` since), the create is `broker_refused`, whether or
+   not the environment's runner is still in the config: a disk is not
+   copied from one runner to another. The message says the environment's
+   disk is on another host than the one this client's sandboxes now run on,
+   and names neither (runner names never reach a client).
+5. The defaults are taken (by group, below), and the body with them is
+   judged as any create's body is (*Create*, *Limits*): an unknown field
+   first (`broker_refused`), then field by field.
+6. A `disk_mib` the create states that is below the environment's:
+   `broker_bad_request`.
+7. Against the environment's record, as a `source.from` against its source:
+   the profile, then the grants and their scopes (`broker_widen`).
+8. The caps a create is held to, as for any create (`broker_quota`).
+
+Then its row is written, and the runner's create; a `not_found` for the copy
+means the environment's disk is gone, and is answered as *A disk gone*
+says (below).
+
+- **Defaults, by group.** `{profile}`, `{grants, grant_set}` and
+  `{persistent, snapshot_expiry_ms}` are each taken whole or not at all: a
+  create that states any key of a group takes nothing of that group from the
+  defaults. `vcpus`, `mem_mib` and `timeout_ms` are each taken or not by
+  itself. A create's old size names count as the new ones (`mem_mb` states
+  `mem_mib`). `env` has no default. So a create that states `"persistent":
+  false` takes neither `persistent` nor `snapshot_expiry_ms`, and one that
+  states `"grants": []` has no grant whatever the defaults name.
+- **The disk.** The workspace is a copy of the environment's disk (the
+  runner's `copy_of`), at the environment's `disk_mib`, or at the create's
+  `disk_mib` when that is larger: the runner admits the copy at that size,
+  grows it before its first boot, and the agent grows the filesystem at that
+  boot (docs/engine.md, *The boot*). A `disk_mib` below the environment's is
+  `broker_bad_request`, as a resume's shrink is, and one over the client's
+  `disk_mib_max` is `broker_quota` (`cap: "disk"`), as for any create. A
+  create that states none takes the environment's, which is not judged
+  against `disk_mib_max`, as a `source.from` copy's size is not (*Limits*).
+- **Judged.** The create is then judged as if it had stated every field but
+  the disk's size, which is judged only when the create states one (above):
+  clamped or refused as for any create, and against the environment by the
+  rules a `source.from` is judged by under the client's `widen`, as if the
+  sandbox the environment keeps were its source (*Created from another
+  sandbox*, *Narrowing a grant's scope*): its profile against that sandbox's
+  last, its grants and scopes against that sandbox's, and taint travelling
+  with the copy. Under `own-profiles` those rules allow a configured
+  `grant_set` and scopes within the configured ones; where they refuse, the
+  word is `broker_widen`. It is judged with the client's config as it stands
+  at the create: the environment keeps profile names, so an operator who
+  widens a profile widens it for every copy judged against it, and a kept
+  profile since removed from the config counts as `deny-all`, as at a resume
+  (*Resume*).
+- **Its turn.** The create takes its client's environments lock shared
+  (*The environments lock*), reads the environment, judges the create, writes
+  its row and the environment's last create, and holds the lock until the
+  runner has answered (*What the broker asks of the runner on create*) and,
+  when the answer is `not_found`, the environment is removed (*A disk
+  gone*).
+- **Its origin.** The sandbox records the environment's name and the build
+  it copied, and its object carries them as `environment` for its life
+  (*The sandbox object*). The audit's `create` row carries them too.
+
+### Stale
+
+`stale` is computed when it is read, in this order:
+
+1. `true` when the environment it was built on (`from`) is gone, has another
+   `build` than `from` records, or is itself `true`, whatever the image; so
+   staleness carries down a chain.
+2. Else `null` when its `base` is `null`, or the broker has no reading of its
+   runner's image (the sweep is off, it has not read the runner's health
+   since the broker started, or the runner is older and reports none), or the
+   one beneath it is `null`.
+3. Else `true` when its `base` differs from the runner's current `image`,
+   and `false` when not.
+
+The broker's reading of the runner's image is the `image` of the runner's
+health at the sweep's last read of it (*Sweep*), kept in memory. A stale
+environment still serves creates; the broker reports it and does nothing
+more. Builds come from a counter that never goes back, so a chain of `from`
+cannot loop back on itself with every build current, and reading it ends.
+
+### Caps and accounting
+
+- `environments_max` for each client (`[clients.<name>]`); absent, 0: the
+  client may hold none. Above 0 for a client without `persistent_allowed` is
+  refused at load (`--check-config` first), since making one needs a kept
+  sandbox.
+- An environment counts in `workspaces_max` and in nothing else: not in
+  `max_persistent`, not in `protected_max`. A derived `workspaces_max` adds
+  `environments_max` (*Budgets and caps*). On the runner its disk counts in
+  `disks_max_bytes`, as every guest's does. A disk awaiting deletion counts
+  against no cap of the client's.
+- `/v1/status` counts environments in `usage.environments`,
+  `usage.workspaces` and `usage.disk_bytes`, and gives `caps.environments_max`
+  (*`/v1/status`*).
+- Lowering `environments_max` below what a client holds, or turning
+  `persistent_allowed` off (with `environments_max` then 0), frees nothing,
+  as for protected sandboxes: what exists stays, serves creates and can be
+  deleted, and `usage.environments` shows the real count beside the cap. A
+  new name is then `broker_quota`; a replacement adds none and is made.
+- A sandbox being made into an environment holds one of the client's
+  `max_persistent` places until the `PUT` takes it.
+
+### The sweep and the operator
+
+An environment is not a sandbox: it does not expire, is sent no `reminder`,
+and is never idle. Under disk pressure, where the operator has turned
+reclaiming on, environments go after every unprotected kept workspace and
+before protected ones (*Sweep*), and the client gets a notice of the type
+`environment_deleted` (*Notices*). The sweep's orphan rule takes neither an
+environment's disk nor one awaiting deletion, and the sweep deletes disks
+awaiting deletion at each pass.
+
+**A disk gone.** An environment whose disk its runner no longer has is
+removed, as a sandbox whose guest its runner no longer has is marked `gone`;
+an environment has no `gone` state. Absence is decided under the lock, by
+the runner's answer for that one disk, never from the list a sweep's pass
+began with: a `PUT` that commits after the list was read makes an
+environment of a guest the list may not hold. So a disk that a runner which
+answered the list does not list is only a candidate. The sweep takes the
+client's environments lock whole (30 s at most, else the next pass), reads
+the environment again (nothing unless its `build` is the one it chose it
+by), and asks the runner for that guest by id (`GET /v1/vms/{id}`): only a
+`not_found` removes the environment, and any other answer, or none, leaves
+it. A create from it finds it so when the runner answers its copy `not_found`:
+the create removes it under its own shared hold, and is `broker_not_found`.
+Either removes the row in one statement that names its `build`, so the
+environment's place in `environments_max` and `workspaces_max` goes with it,
+and whichever removes it sends the client `environment_deleted` with the
+reason `sweep`, the reason of the `stopped` notice for a sandbox found gone.
+Nothing awaits deletion: there is no disk. Neither writes an
+`environment_delete` row (the create's own row is a refused create's).
+
+The operator names an environment `<client>/<name>`, since a name is unique
+only within a client. The control socket lists environments, and deletes one
+as its client's `DELETE` does (*Control socket*); `hostsided ps` lists them
+under their client (*The audit*, *The admin commands*).
 
 ## Persistence and reminders
 
@@ -1430,7 +2003,8 @@ new contract — `0` under the default config — from the first.
 For every persistent sandbox, the broker sends a `reminder` **at least
 daily** while it exists (the owner asked for reminders, at least daily, that a
 sandbox is still on). Every workspace, running or kept, counts against the
-client's `workspaces_max`.
+client's `workspaces_max`, and so does every environment's disk
+(*Environments*); an environment is sent no reminder.
 
 ## Budgets and caps
 
@@ -1459,10 +2033,14 @@ Per client: `mem_mib_max` and `mem_mib_default` (1024, 512; `mem_mb_*` before
 and `disk_mib_default` (4096, 2048; `disk_mb_*` before), `timeout_max_ms`
 (1800000 when absent, 30 min: a session's whole lifetime), `extend_max_ms`
 (600000 when absent, 10 min), `workspaces_max` (its sandboxes holding
-a disk, running or kept; default `max_persistent` plus `protected_max` (for a
-client with `persistent_allowed`) plus the budget's running cap, or 8 when the
-budget has none), `max_persistent`, `protected_max` (4 when absent; how many
-of its kept sandboxes the client may protect, *Protected sandboxes*; 0 or more),
+a disk, running or kept, and its environments; default `max_persistent` plus
+`protected_max` and `environments_max` (for a client with
+`persistent_allowed`) plus the budget's running cap, or 8 when the budget has
+none), `max_persistent`, `protected_max` (4 when absent; how many of its kept
+sandboxes the client may protect, *Protected sandboxes*; 0 or more),
+`environments_max` (0 when absent; how many environments the client may hold,
+*Environments*; 0 or more, and above 0 only with `persistent_allowed`,
+else `--check-config` and the start refuse the config),
 `long_calls_max`.
 All sizes are MiB, named `_mib` as the runner's are; `/v1` takes `mem_mib`
 and `disk_mib` (`mem_mb` and `disk_mb` kept for now).
@@ -1522,21 +2100,28 @@ error.
 Runs at start and every 2 minutes. Its list is `GET /v1/vms` on each runner;
 a runner that does not answer has not lost its guests, so its rows are left
 to the next pass. It reads each runner's `GET /v1/health` beside the list,
-for the metrics (*Metrics*).
+for the metrics (*Metrics*), and keeps its `image` in memory as the broker's
+reading of that runner's current image, which an environment's `stale` is
+read against (*Environments*, *Stale*). Each health that answers replaces
+the reading, with none when it carries no `image`; one that does not answer
+leaves the last reading as it was. A broker that starts has none until its
+first pass.
 
 | condition | action | notice |
 |---|---|---|
-| on a runner but not in the table, with this database's own tag (`v-<tag>-<digits>`) | delete it (a row the broker gave up on, whose guest still runs, is stopped and ledgered first); log at error level. The pass waits 30 s for the runner's answer to the delete, all orphans at once, and leaves a slower one to the next pass: the rows below, the cuts and the stops of other sandboxes are behind it | none; metric |
+| on a runner but not in the table, with this database's own tag (`v-<tag>-<digits>`): neither a live row's guest, nor an environment's disk, nor a disk awaiting deletion | delete it (a row the broker gave up on, whose guest still runs, is stopped and ledgered first); log at error level. The pass waits 30 s for the runner's answer to the delete, all orphans at once, and leaves a slower one to the next pass: the rows below, the cuts and the stops of other sandboxes are behind it | none; metric |
 | on a runner, not in the table, and NOT of this database's tag (another broker's, a fresh database's, a hand-run guest) | log once; never delete | none; metric (`hostside_foreign_sandboxes`) |
 | in the table but gone from its runner | mark gone | `stopped` (reason `sweep`) |
+| an environment whose disk its runner, which answered, does not list | a candidate only (*Environments*, *A disk gone*): its client's environments lock whole, waiting at most 30 s, else the next pass; read again, nothing unless its `build` is the one chosen; then `GET /v1/vms/{id}` of its disk, and only a `not_found` removes the environment (any other answer, or none, leaves it) | `environment_deleted` (reason `sweep`) |
 | running in the table, but the runner has it stopped (its deadline, a crash, the grace run out, the runner's restart) | ledger its `last_end.usage`; mark stopped; its running commands lost | `stopped`, reason `timeout` (`deadline`), `crash` (`crash`, `killed`) or `host_restart` (`runner_restart`) |
 | the broker's own row (stopped, or not live at all), but the runner runs its guest: a resume or create whose answer was never recorded | stop it and record its usage; a stopped row keeps it as its last session | none; metric |
 | idle 10 min | stop (a persistent one keeps its workspace) | `stopped` (reason `idle`, with `persistent`) |
 | stopped and not persistent (by any path: idle, timeout, the client's own stop) | delete it; a non-persistent sandbox has nothing to resume. Its console and its network counts are kept until its `logs_until` (*The console*, *The network counts*) | none |
 | off `deny-all` for 15 min (`[sweep].network_open_secs`, or the profile's own `open_secs` in its place) of **wall-clock** time since it last left `deny-all`, whatever the activity | switch to `deny-all` (`PUT …/names`; no readback); if the runner will not, stop it; stored grants are left alone | `warning` `network_warn_secs` (5 min) before, then `done` (action `cut_network`); `stopped` (reason `sweep`) for the stop |
 | persistent and unused past its effective `persistent_unused_secs` (the client's own, else `[sweep]`'s; 0 — the default — disables idle expiry), or stopped past its kept workspace's expiry; never one an operator holds (*Control socket*), nor one its client protected (*Protected sandboxes*) | delete it and its workspace; its console and its network counts are kept until its `logs_until` | `warning` a day before, then `done` (action `delete`, with `logs_until`) |
-| a runner under disk pressure (its `disk_reclaim_below_bytes` / `disks_reclaim_above_bytes`) | delete its stopped, evictable persistent sandboxes, least-recently-used first (the client's protected ones, *Protected sandboxes*, after every other), until the target (`disk_reclaim_target_bytes` / `disks_reclaim_target_bytes`, defaulting to the trigger) is reached, or the pass's `disk_reclaim_max_per_sweep` is hit; never one used more recently than `disk_reclaim_min_age_secs`, or of a client with `evictable = false`, or held by an operator (*Control socket*); the runner's health is read again after each delete, so the space really freed is what stops it | `done` (action `delete`, reason `disk_pressure`) |
-| persistent, any age | none | `reminder`, at least daily |
+| a disk awaiting deletion (an environment replaced or deleted whose runner did not delete its disk then) | delete it on its runner, its console kept until the row's `logs_until` when that is still to come (*Environments*, *Consoles*); the runner's `204` settles it, and its `not_found` (that code, not any 404) counts as deleted, while any other answer leaves the row for the next pass; one on a runner no longer in config is left, with an error in the log. The pass first takes the client's environments lock whole, waiting at most 30 s, else leaves it to the next pass | none |
+| a runner under disk pressure (its `disk_reclaim_below_bytes` / `disks_reclaim_above_bytes`) | delete its stopped, evictable persistent sandboxes, least-recently-used first, then its clients' environments, least recently used first (*Environments under disk pressure*, below), then the client's protected sandboxes (*Protected sandboxes*), until the target (`disk_reclaim_target_bytes` / `disks_reclaim_target_bytes`, defaulting to the trigger) is reached, or the pass's `disk_reclaim_max_per_sweep` is hit; never one used more recently than `disk_reclaim_min_age_secs`, or of a client with `evictable = false`, or held by an operator (*Control socket*); the runner's health is read again after each delete, so the space really freed is what stops it | `done` (action `delete`, reason `disk_pressure`) for a sandbox; `environment_deleted` (reason `disk_pressure`) for an environment |
+| persistent, any age | none | `reminder`, at least daily (never for an environment) |
 
 There is no snapshot pass: a kept workspace is the sandbox's, and goes with
 it.
@@ -1574,11 +2159,31 @@ notice is a `done` with `action: delete` and `reason:
 "disk_pressure"` — the same shape as a time delete, with the reason added.
 A row of a client no longer in config is judged by the defaults (the
 sweep's `persistent_unused_secs`, `evictable` true) — a config edit must
-never stop the sweep. A row whose runner is no longer in config is left as
-it is, with an error in the log at every pass: its guest cannot be reached
-from this broker (a call on it by its client is `broker_upstream`), and the
-runner's own deadline is what ends it. Each pass runs in a task of its own,
-so one that fails costs that pass, and the next runs at its time.
+never stop the sweep. A sandbox's row whose runner is no longer in config is
+left as it is, with an error in the log at every pass: its guest cannot be
+reached from this broker (a call on it by its client is `broker_upstream`),
+and the runner's own deadline is what ends it. An environment, and a disk
+awaiting deletion, on such a runner are left as they are too, with the same
+error: a create from that environment is `broker_refused` (its runner is
+not the client's), its `DELETE` is `broker_upstream`, and a `PUT`'s step 2
+passes over such a disk, which waits for the sweep or the operator
+(*Environments*). Each pass runs in a task of its own, so one that fails
+costs that pass, and the next runs at its time.
+
+**Environments under disk pressure** (*Environments*). They are candidates
+after every unprotected kept sandbox of the runner and before any protected
+one, and among themselves the least recently used goes first. An
+environment's use is one time, the later of its `built_ms` and its last
+create (kept on its row; a new build starts with none): so its last create,
+or its `built_ms` for one never created from, and never a time before its
+build where a clock stepped back between the two.
+`disk_reclaim_min_age_secs` counts from the same time. A client's `evictable = false` exempts its
+environments as it does its sandboxes; there is no hold on an environment.
+The pass takes the client's environments lock whole (30 s at most, else the
+next pass) and reads the environment again, and acts only if its `build` and
+its last create are those it chose it by; then it deletes it as the client's
+`DELETE` does, and sends `environment_deleted` (*Notices*). The health is
+read again after the delete, as after any.
 
 **A delete on a running sandbox** (the client's or the sweep's): the broker
 stops it first, so the stop's usage reaches the ledger, then deletes it.
@@ -1667,7 +2272,18 @@ notice is its own business.
     stop), `host_restart` (the runner restarted) or `control` (an operator's
     stop, or a revoke's fallback stop: *Control socket*);
     a `control` stop of a held sandbox has `"held": true`, and the field is
-    left out of every other `stopped` notice.
+    left out of every other `stopped` notice;
+  - `environment_deleted` (*Environments*), with no `sandbox`:
+    `environment` (its name), `build` (the build deleted) and a `reason` of
+    `disk_pressure` (the sweep's delete), `sweep` (its disk was gone from its
+    runner, found by the sweep or by a create from it: *A disk gone*) or
+    `control` (the operator's delete). A client's own `DELETE` sends none
+    (the client asked):
+
+    ```json
+    {"id": 418, "type": "environment_deleted", "environment": "rust-web",
+     "build": 3, "reason": "disk_pressure", "at": "2026-11-08T14:30:00Z"}
+    ```
 - Async command completion is a `done` with `action: cmd_finished`, `cmd`
   and `exit_code` (null for a command that was lost or never spawned).
 - `logs_until` (RFC 3339, UTC, as `at`): until when the sandbox's console
@@ -1678,9 +2294,9 @@ notice is its own business.
 - A client's own stop sends no notice (the client asked), unless the guest
   had already ended on its own.
 - `profile` is always the broker's profile name, never the runner's list.
-- **Fields are broker-made only:** IDs, times, counts, enums, exit codes. They
-  never carry command output, filenames, or anything else from inside a
-  sandbox.
+- **Fields are broker-made only:** IDs, times, counts, enums, exit codes,
+  and an environment's name, which its client chose. They never carry
+  command output, filenames, or anything else from inside a sandbox.
 - Kept in SQLite until acked, redelivered on every poll until then. IDs are
   stable, so redelivery is idempotent.
 - **A client acks once the notice is durably recorded on its side,** not when
@@ -1694,9 +2310,9 @@ notice is its own business.
 
 ## State (SQLite)
 
-- `meta`: this database's `tag` (6 hex, made once), and the two counters
+- `meta`: this database's `tag` (6 hex, made once), and the three counters
   that never go back (`counter` for guests and sessions, `cmd_counter` for
-  commands).
+  commands, `build_counter` for environments' builds).
 - `sandboxes`: rowid, name, client, `task` tag, `vm_id` (`v-<tag>-<n>`), its
   `runner`, `session_id` (`s-<n>`), profile, persistent, vcpus, `mem_mb`,
   `disk_mb`, created, last_used, status, the create's `timeout_ms` (a
@@ -1711,9 +2327,12 @@ notice is its own business.
   session's end; served once it is gone or deleted, until `logs_until`, and
   emptied by the sweep after; a `gone` row without a `logs_until` keeps it
   `[logs] retention_secs` after its `last_used`, as the row keeps no time of
-  its going gone, *The network counts*). A deleted sandbox's row
+  its going gone, *The network counts*), and `environment` and
+  `environment_build` (the environment a create from one named, and the
+  build it copied; null otherwise). A deleted sandbox's row
   stays (`deleted`); only its console and its network counts are served
-  from it.
+  from it. One whose workspace an environment's `PUT` took is deleted too,
+  and its `vm_id` is then the environment's disk.
   Columns added since the first version are added to an existing
   database when the broker opens it.
 - `commands`: the broker's record of every command (`c-<n>`) of a sandbox,
@@ -1727,6 +2346,20 @@ notice is its own business.
 - `usage`: per client per UTC day, active CPU ms, from ended sessions. Months
   are sums of days.
 - `notices`: id, client, created, acked, JSON body.
+- `environments` (*Environments*): one row per environment, unique by
+  `client` and `name`: its `runner` and `vm_id` (the sealed guest that is its
+  disk), `build`, `built_ms`, `made_from`, `from_name` and `from_build`,
+  `base`, `recipe`, `disk_mb` and `disk_used_bytes` (`base` and the two
+  sizes from the seal's answer), `defaults` (JSON, as stored), what its
+  sandbox had at the commit (`profile`, `grants` and `grant_scopes` as JSON,
+  as the sandbox's columns are, `tainted`, and `logs_until`, until when that
+  sandbox's console is kept), and `last_create_ms` (null until a create
+  names it). A delete, and a disk found gone, remove the row.
+- `disks_to_delete`: a disk the broker owes a delete (an environment's,
+  replaced or deleted, whose runner had not deleted it): `vm_id`, `client`,
+  `runner`, `since_ms`, and `logs_until` (the environment's, sent as each
+  try's `keep_until_ms` while it is still to come). Its row goes once the
+  runner has deleted the disk, or answered `not_found` for it.
 - `audit`: the private audit (*The audit*): id, `at` (unix ms), client,
   sandbox name, `kind`, `cmd` (a command's id, for its row) and JSON
   `details`. Pruned after `audit.retention_days`.
@@ -1781,7 +2414,7 @@ logs, a console, network counts), kills and notices are not kept:
 
 | `kind` | `details` |
 |---|---|
-| `create` | `profile`, `persistent`, `vcpus`, `mem_mb`, `disk_mb` (a copy's is its source's), `timeout_ms`, `task`, `env_names`, selected `grants`, `git` (`url`, `revision`, `depth`) or `from` (the source's name); `undone` when its client hung up and the broker deleted it |
+| `create` | `profile`, `persistent`, `vcpus`, `mem_mb`, `disk_mb` (a copy's is its source's, or the size it was grown to), `timeout_ms`, `task`, `env_names`, selected `grants`, `git` (`url`, `revision`, `depth`) or `from` (the source's name) or `environment` (`{"name", "build"}`: the environment and the build copied); `undone` when its client hung up and the broker deleted it |
 | `command` | `cmd` (`c-<n>`), `argv` (at most 4096 bytes in all, cut on a char boundary; then `argv_bytes`, its whole size, and `argv_truncated: true`), `cwd`, `root` (`sudo`), `env_names`, `detach`, `timeout_ms`; at its end, filled in by whoever records it (the stream, a wait, the watcher, a stop): `outcome` (`refused: <code>` for the agent's refusal, `unknown` when the exec was sent and its answer never came whole: it may have run), `ended_ms`, `duration_ms`, `exit_code`, `signal`, `oom`, `capped`, `log_full`, `lost` |
 | `files_put` | `path` (the directory it unpacked into), `size` (the tar.gz's bytes) |
 | `files_get` | `path`, `size` (the file's, as the agent gave it) |
@@ -1795,6 +2428,8 @@ logs, a console, network counts), kills and notices are not kept:
 | `session` | one per session whose end is ledgered (any end: a stop, a delete, the sweep's, a deadline or a crash it saw): `session`, `end` (the word of `hostside_guest_ends_total`), `runner_reason`, `usage` (as the stop's answer has it), `names`: the hostnames its proxy granted and refused, and `caps`: per-grant `{"granted": n, "refused": {"<word>": n}}` counters from the runner, each bounded to 256 names plus `"(others)"` (docs/runner.md, *The library*), and to 20 KiB (`names`) and 8 KiB (`caps`) of JSON: a list over that keeps the entries something was granted under first, then the refused-only ones while they fit, and adds the counts of the rest to `"(others)"`, so a guest that makes its proxy refuse many long names shortens that list and nothing else of the row. A session whose counts the host lost (*The network counts*), or whose end came with no usage, has `counts_lost: true` in place of `names` and `caps`, never a session that asked for nothing |
 | `grants` | a change of active grant names: `from`, `to`; a control revoke has `by: "control"` |
 | `stream` | the target `unix` path or `port`; never its bytes |
+| `environment_put` | an environment `PUT` (*Environments*), its row's `sandbox` the sandbox it took: `environment` (the name), `build` (the new one), `replaced` (the build it replaced, absent when it made one), `from` (`{"name", "build"}`, when it has one), `recipe: true` when the body gave a digest (never the digest); a refused one is kept as any refusal is (below): `{"refused": "<code>"}`, its `sandbox` the one the body named only when a sandbox of that name is the caller's |
+| `environment_delete` | an environment's delete, its row's `sandbox` null: `environment`, `build`; `by: "control"` for the operator's. A refused one of the client's is kept as any refusal is: `{"refused": "<code>"}`; one of the operator's that is refused writes none, as no refused control call does. The sweep's deletes (under disk pressure, or of an environment whose disk is gone) write none, as its deletes of sandboxes write none: its notice records it |
 
 - **Never kept**: command output, file contents, env values (their names
   alone), addresses, bytes of a tunnel. Of a session's names and caps, only
@@ -1844,7 +2479,10 @@ runner's list in `ps` answers the broker's uid alone.
   state, the deadline, the disk used; `missing`, or `?` when the runner did
   not answer), and a line per runner. A held sandbox whose guest is `gone` is
   in `hostsided control ls` and not here: this lists only the starting, running
-  and stopped ones.
+  and stopped ones. Under each client, after its sandboxes, a line per
+  environment: its name, build, disk size, and beside it what its runner's
+  list says of its disk (`sealed`, the disk used; `missing`, or `?`); and a
+  line per disk awaiting deletion, with its age.
 
 Every string of a client's or a guest's is printed with its control
 characters and bidirectional overrides escaped (`\u{1b}`), so a row cannot
@@ -1874,7 +2512,7 @@ share_client_uid = false   # the default; true: the uid may be a client's
 Its uid is the operator's or a dedicated warden account's, never a
 client's: the start and `--check-config` resolve every listener's uid and
 refuse a control socket whose uid is a client's, because whatever runs
-as that uid could then stop, revoke, release and unprotect every client's sandboxes
+as that uid could then stop, revoke, release and unprotect every client's sandboxes, and delete its environments
 (HS-38). `share_client_uid = true` allows it, for a machine where every
 listener runs as one uid (a desktop, a test); `--check-config` then warns
 and the start logs a warning, each naming the clients. `--check-config` also
@@ -1894,12 +2532,16 @@ exactly what it was.
 | `POST /control/v1/sandboxes/{name}/stop` | the emergency stop: any running sandbox, from outside the client. A non-persistent one is deleted by the stop, as any stop's is. With `stop_holds` (the default) a persistent one is also **held**: see below. A persistent sandbox that is already stopped is held as it lies (`changed: false`, `held: true`). The answer carries `held`. |
 | `POST /control/v1/sandboxes/{name}/unprotect` | the operator's override of a client's protect (*Protected sandboxes*): clears `protected` under the sandbox's turn, any client's, and the sandbox is then under the normal kept-sandbox rules again; no expiry is restored. The client's `max_persistent` is **not** asked, so a client left over it cannot keep another sandbox until it is under. As a release does for a held sandbox, it gives one that is past its unused days (`persistent_unused_secs` above 0) a full warning period from then, with the `warning` sent at once, rather than leaving it to an unwarned delete at the next sweep. The answer is `{"client", "sandbox", "status", "protected": false, "changed"}`, with `changed` true only if it was protected; an unprotected sandbox is a no-op (200, nothing written), an unknown name `broker_not_found` (404) and a deleted one `broker_conflict` (409), as the other calls. |
 | `POST /control/v1/sandboxes/{name}/release` | clears the hold. The answer is `{"client", "sandbox", "status", "held": false, "changed"}`, with `changed` true only if it was held. |
+| `GET /control/v1/environments` | every client's environments (*Environments*), by client and then name: `{"environments": [{"client", "name", "build", "built_ms", "runner", "disk_mib", "disk_used_bytes"}…]}` (a new list, so its size has the new name alone). Its defaults, its record and its `recipe` are its client's, and are not in it |
+| `DELETE /control/v1/environments/{client}/{name}` | the operator's delete of one environment, named `<client>/<name>` since a name is unique only within its client: as its client's `DELETE` does (*Environments*), under that client's environments lock, waiting for the creates from it in flight. The answer is `{"client", "environment", "build", "deleted": true}` (200), with the build it deleted; a `{client}` that is not a client's name (`^[A-Za-z0-9_-]+$`, 128 at most, as the config's rule) or a `{name}` off the environment rule is `400`, before any lock, and an environment that client does not hold, a client the config does not have included, `broker_not_found` (404), read under the lock after its wait. One whose disk is on a runner the config no longer has is `broker_upstream`, as for the client's `DELETE`. The disk's delete keeps its console as every delete of an environment's disk does (*Environments*, *Consoles*), and the call holds the client's environments lock until that delete is answered or given up on. The client is sent `environment_deleted` (reason `control`) |
 
 **The hold.** A sandbox held by a control stop is the operator's until the
 operator releases it. The client's `resume` and `delete` of it are refused
-with `broker_held` (409), and so is a create whose `source.from` is it (a copy
-would be a sandbox nobody holds); every other call on it behaves as on any
-stopped sandbox, and its object has `"held": true`. The sweep leaves it alone in
+with `broker_held` (409), and so are a create whose `source.from` is it (a copy
+would be a sandbox nobody holds) and an environment `PUT` whose
+`source.sandbox` is it (its disk would become an environment nobody holds);
+every other call on it behaves as on any stopped sandbox, and its object has
+`"held": true`. The sweep leaves it alone in
 every pass that could delete it (the persistent sandbox's idle and
 workspace-expiry limits, and disk pressure), and says so in its log, with the
 sandbox's name, once a pass; the orphan rule does not delete the guest of a
@@ -1928,7 +2570,8 @@ can release them. `hostsided ps` marks a held one `HELD`, and `audit`
 prints a control stop's `held` and a `release` row in words.
 
 A revoke, a stop, a release and an unprotect take the sandbox's turn as any change does, behind a
-call already mid-way on it; no such call's length is the guest's to set
+call already mid-way on it, and an environment's delete takes its client's
+environments lock, behind the creates from it in flight; no such call's length is the guest's to set
 (an upload's exchange with the agent is outside the turn), so they wait
 for the broker's and the runner's own bounded steps at most (the longest:
 a create's clone, `clone_secs`). Each runs to its end once begun, whether
@@ -1946,9 +2589,9 @@ had to come down to a stop).
 Everything the socket does is kept in the private audit (*The audit*) with
 `"by": "control"`: a `profile` row for a swap or a forced close, a `grants`
 row when stored grants were cut, and a `stop` row for a stop (`reason:
-"revoke_fallback"` when it was the fallback, `held: true` when the stop held the sandbox), a `release` row for a release that cleared a hold, and a `protect` row (`protected: false`, `was: true`) for an unprotect that changed one. The client hears the usual
-notice: `done` (action `cut_network` or `cut_grants`, `by: "control"`) or
-`stopped` (reason `control`).
+"revoke_fallback"` when it was the fallback, `held: true` when the stop held the sandbox), a `release` row for a release that cleared a hold, a `protect` row (`protected: false`, `was: true`) for an unprotect that changed one, and an `environment_delete` row for an environment's delete. The client hears the usual
+notice: `done` (action `cut_network` or `cut_grants`, `by: "control"`),
+`stopped` (reason `control`) or `environment_deleted` (reason `control`).
 
 **The operator's client.** `hostsided control` speaks for the person
 at the terminal, over that one socket:
@@ -1959,20 +2602,29 @@ hostsided control revoke <sandbox> [--config PATH | --socket PATH]
 hostsided control stop   <sandbox> [--config PATH | --socket PATH]
 hostsided control release <sandbox> [--config PATH | --socket PATH]
 hostsided control unprotect <sandbox> [--config PATH | --socket PATH]
+hostsided control rm-environment <client>/<name> [--config PATH | --socket PATH]
 ```
 
 The socket comes from `--socket`, else from `[control]` in `--config`
 (default `/etc/hostside/config.toml`; a config without it is told
 apart plainly). `ls` prints a table — every string of a client's or a
 sandbox's escaped, as `audit` prints its rows — or, with `--json`, the
-answer as it came. Anything from 400 up, or a socket that will not answer,
-is a non-zero exit with the reason on stderr.
+answer as it came. Since HS-88 it reads both lists: the table of sandboxes,
+then, when there are any, a table of environments (`CLIENT ENVIRONMENT BUILD
+BUILT RUNNER DISK_MIB USED_MIB`); with `--json`, one object with both answers'
+keys, `sandboxes` and `environments`. `rm-environment` takes one argument,
+`<client>/<name>`, and prints one line (`deleted environment
+<client>/<name>, build <n>`). Anything from 400 up, or a socket that will not
+answer, is a non-zero exit with the reason on stderr.
 
 ## Metrics
 
 Counters for requests by op and status, refusals by code, sweep actions
 (`persistent_delete`, `disk_pressure_delete` for the sweep's disk-pressure
-evictions, `idle_stop`, `cut_network`, …), orphans found, creates undone,
+evictions, `environment_delete` for an environment's, `environment_gone`
+for an environment whose disk its runner no longer had, `owed_disk_delete`
+for a disk awaiting deletion that it deleted, `idle_stop`, `cut_network`, …),
+orphans found, creates undone,
 streams cut at the cap, unacked and stale notices, and CPU ms per client
 this month.
 
@@ -2079,7 +2731,7 @@ not counted. A `warned` count is not a refusal and is not in it. No name is a la
 socket did (*Control socket*), at 0 from the start when `[control]` is
 configured: `revoke` (a swap to `deny-all`, or a stopped sandbox's stored
 profile forced closed), `revoke_stop` (a revoke whose swap the runner
-refused, and the fallback's stop), `stop` (the emergency stop, including one that only holds an already stopped sandbox), `release` (a hold cleared) and `unprotect` (a protect cleared).
+refused, and the fallback's stop), `stop` (the emergency stop, including one that only holds an already stopped sandbox), `release` (a hold cleared), `unprotect` (a protect cleared) and `environment_delete` (an environment deleted).
 
 `hostside_create_seconds{client}` is a histogram (`_bucket{le=…}`,
 `_sum`, `_count`; `le` 1, 2, 3, 5, 10, 30, 60 and `+Inf`) of a create's time
@@ -2128,6 +2780,40 @@ Every label is a closed word or a client's name.
     session's names, retention, the admin commands and their filters, the
     database's mode, and the three metrics beside it;
     `crates/broker/tests/audit_log.rs`: nothing it keeps reaches the log.
+  - `crates/broker/tests/environments.rs` (*Environments*): every refusal of
+    a `PUT` by its checks, and the seal's `broker_refused`, each sealing
+    nothing and leaving the sandbox as it was: a revoked
+    sandbox, one the runner has running while the table
+    has it stopped, one whose resume the runner has queued behind a copy, one
+    made from the environment it would replace, and defaults with no grants
+    from a sandbox with none by a `tighten-only` client whose default set is
+    not empty (the same `PUT` with `"grants": []` succeeds); a runner without
+    the seal call (`broker_upstream`, the row not `gone`); a seal whose
+    answer is lost after the guest was sealed, and a commit that fails after
+    the seal (`broker_upstream` and `broker_internal`; in each the sandbox
+    kept, its resume `broker_refused`, the `PUT` sent again makes the
+    environment); a `PUT`
+    and a `DELETE` held behind a create from the environment whose runner
+    answer is held, and what each create then copied and was judged by; the
+    replaced disk's delete made to fail (the sweep deletes it, or with the
+    sweep off the next `PUT` of any name does, and is `broker_upstream` while
+    it cannot); a lost answer sent again (`broker_not_owner`, `made_from`);
+    another client's environment `broker_not_found` at every call; the cap
+    and a lowered cap; a create's defaults by group and its judging against
+    the kept sandbox; the grown copy and a shrink refused; `stale` in its
+    three steps and down a chain; the origin in the object, the list and
+    `/v1/status`; the disk-pressure order, the second read and `evictable`;
+    the orphan rule; the control socket's list and delete; `--check-config`
+    refusing `environments_max` without `persistent_allowed`; each delete of
+    an environment's disk sent with its sandbox's `logs_until`, and that
+    sandbox's console read after the environment is replaced and deleted; an
+    environment whose disk is gone, found by the sweep and by a create; a
+    create from an environment on another runner than its client's; an
+    inherited size over a lowered `disk_mib_max`; the order of each list of
+    checks; a disk a sweep's list left out but its runner still holds,
+    kept; a `DELETE`'s name judged before its wait and the environment after
+    it; an environment, and a disk awaiting deletion, on a runner gone from
+    the config.
 - **Contract fixtures:** one JSON file per scenario. The file's top level is
   an **array** (not an object) of `{request: {method, path, query, body_json | body_b64}, response:
   {status, body_json | ndjson: [lines] | body_b64}}`. There are no auth

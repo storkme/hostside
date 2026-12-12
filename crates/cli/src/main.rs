@@ -13,7 +13,7 @@ mod term;
 mod units;
 
 use api::{fields, pct, sb, Client, Error};
-use args::{Cmd, CompletionShell, GrantSel, Global, Loc, New, Source};
+use args::{Cmd, CompletionShell, EnvSave, GrantSel, Global, Loc, New, Source};
 use hyper::Method;
 use ndjson::{Line, EXIT_FAILED};
 use serde_json::{json, Map, Value};
@@ -290,6 +290,8 @@ fn create_body(n: &New) -> Value {
     }
     if n.keep {
         body["persistent"] = json!(true);
+    } else if n.no_keep {
+        body["persistent"] = json!(false);
     }
     for (k, v) in [
         ("vcpus", n.vcpus),
@@ -320,9 +322,41 @@ fn create_body(n: &New) -> Value {
             body["source"] = json!({"git": git});
         }
         Some(Source::From(b)) => body["source"] = json!({"from": b}),
+        Some(Source::Environment(e)) => body["source"] = json!({"environment": e}),
         None => {}
     }
     body
+}
+
+/// `PUT /v1/environments/NAME`'s body: the source sandbox, and as `sandbox` only the defaults
+/// that were given (`--mem` is `mem_mib`, `--keep-for` `snapshot_expiry_ms`). No `sandbox` key
+/// at all when none was.
+fn environment_body(e: &EnvSave) -> Value {
+    let mut defaults = json!({});
+    if let Some(p) = &e.profile {
+        defaults["profile"] = json!(p);
+    }
+    if let Some(sel) = &e.grants {
+        grants_into(&mut defaults, sel);
+    }
+    if e.keep {
+        defaults["persistent"] = json!(true);
+    }
+    for (k, v) in [("vcpus", e.vcpus), ("mem_mib", e.mem_mib), ("timeout_ms", e.timeout_ms), ("snapshot_expiry_ms", e.keep_for_ms)] {
+        if let Some(v) = v {
+            defaults[k] = json!(v);
+        }
+    }
+    let mut body = json!({"source": {"sandbox": e.sandbox}});
+    if defaults.as_object().is_some_and(|d| !d.is_empty()) {
+        body["sandbox"] = defaults;
+    }
+    body
+}
+
+/// `/v1/environments/<name>`.
+fn env_path(name: &str) -> String {
+    format!("/v1/environments/{}", pct(name, false))
 }
 
 /// A resume's body: only what was given.
@@ -477,6 +511,29 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
         Cmd::Stop { name } => show!(Method::POST, sb(&name, "/stop"), None, show::stopped),
         Cmd::Rm { name } => {
             c.call(Method::DELETE, &sb(&name, ""), None).await?;
+            Ok(0)
+        }
+        Cmd::EnvironmentSave(e) => {
+            // 201 when the name was new, 200 when it replaced one.
+            let body = environment_body(&e);
+            let resp = c.send(Method::PUT, &env_path(&e.name), Some((bytes::Bytes::from(body.to_string()), "application/json"))).await?;
+            let status = resp.status();
+            let bytes = api::read_all(resp.into_body()).await?;
+            if !status.is_success() {
+                return Err(api::refusal(status.as_u16(), bytes));
+            }
+            if json_out {
+                raw(&bytes);
+            } else {
+                let v: Value = serde_json::from_slice(&bytes).map_err(|e| Error::other(format!("the broker's answer is not JSON: {e}")))?;
+                out(&show::environment_saved(&v, status.as_u16() == 201));
+            }
+            Ok(0)
+        }
+        Cmd::EnvironmentLs => show!(Method::GET, "/v1/environments", None, show::environments),
+        Cmd::EnvironmentShow { name } => show!(Method::GET, env_path(&name), None, show::environment),
+        Cmd::EnvironmentRm { name } => {
+            c.call(Method::DELETE, &env_path(&name), None).await?;
             Ok(0)
         }
         Cmd::Extend { name, ms } => {
@@ -709,21 +766,73 @@ mod tests {
         let n = New { grants: Some(GrantSel::Set("work".into())), ..New::default() };
         assert_eq!(create_body(&n), json!({"grant_set": "work"}));
         assert_eq!(resume_body(Some(8192), Some(&GrantSel::None)), json!({"disk_mb": 8192, "grants": []}));
+        // --no-keep is a false, sent: it overrides an environment's keeping default.
+        assert_eq!(create_body(&New { no_keep: true, ..New::default() }), json!({"persistent": false}));
+        assert_eq!(create_body(&New { keep: true, ..New::default() }), json!({"persistent": true}));
+        let n = New { source: Some(Source::Environment("rust-base".into())), disk_mib: Some(12288), no_keep: true, ..New::default() };
+        assert_eq!(create_body(&n), json!({"persistent": false, "disk_mb": 12288, "source": {"environment": "rust-base"}}));
+        // An environment's save: the source, and only the defaults that were given.
+        let save = EnvSave { name: "rust-base".into(), sandbox: "sw-dev-1".into(), ..EnvSave::default() };
+        assert_eq!(environment_body(&save), json!({"source": {"sandbox": "sw-dev-1"}}));
+        let save = EnvSave {
+            profile: Some("deps-rust".into()),
+            grants: Some(GrantSel::None),
+            vcpus: Some(2),
+            mem_mib: Some(1536),
+            timeout_ms: Some(1_800_000),
+            keep: true,
+            keep_for_ms: Some(604_800_000),
+            ..save
+        };
+        assert_eq!(
+            environment_body(&save),
+            json!({"source": {"sandbox": "sw-dev-1"},
+                   "sandbox": {"profile": "deps-rust", "grants": [], "vcpus": 2, "mem_mib": 1536, "persistent": true,
+                               "snapshot_expiry_ms": 604_800_000, "timeout_ms": 1_800_000}})
+        );
+        let save = EnvSave { name: "e".into(), sandbox: "b".into(), grants: Some(GrantSel::Set("work".into())), ..EnvSave::default() };
+        assert_eq!(environment_body(&save), json!({"source": {"sandbox": "b"}, "sandbox": {"grant_set": "work"}}));
+        assert_eq!(env_path("rust-base"), "/v1/environments/rust-base");
     }
 
     #[test]
     fn every_command_has_both_forms_of_help() {
-        // The tree as declared: the terse line beside the long text, for the schema too.
+        // The tree as declared: the terse line beside the long text, for the schema too. A
+        // command with subcommands (`environment`) has them each, at every depth.
+        fn check(c: &clap::Command, path: &str) {
+            assert!(c.get_about().is_some() && c.get_long_about().is_some(), "{path}");
+            assert!(c.get_after_long_help().is_some_and(|t| t.to_string().contains("Exit status:")), "{path}");
+            for a in c.get_arguments() {
+                assert!(a.get_help().is_some(), "{path} {}", a.get_id().as_str());
+            }
+            schema::io(path);
+            for sc in c.get_subcommands() {
+                check(sc, &format!("{path} {}", sc.get_name()));
+            }
+        }
         let tree = args::Cli::command();
         assert!(tree.get_about().is_some() && tree.get_long_about().is_some());
         for c in tree.get_subcommands() {
-            assert!(c.get_about().is_some() && c.get_long_about().is_some(), "{}", c.get_name());
-            assert!(c.get_after_long_help().is_some_and(|t| t.to_string().contains("Exit status:")), "{}", c.get_name());
-            for a in c.get_arguments() {
-                assert!(a.get_help().is_some(), "{} {}", c.get_name(), a.get_id().as_str());
-            }
-            schema::io(c.get_name());
+            check(c, c.get_name());
         }
+    }
+
+    #[test]
+    fn environment_commands_have_both_forms_of_help() {
+        // The nested commands are in the tree and in the check above: say it, so a rename of
+        // the noun cannot make that check pass by finding nothing.
+        let tree = args::Cli::command();
+        let env = tree.find_subcommand("environment").expect("environment");
+        let names: Vec<&str> = env.get_subcommands().map(|c| c.get_name()).collect();
+        assert_eq!(names, ["save", "ls", "show", "rm"]);
+        for c in env.get_subcommands() {
+            assert!(c.get_about().is_some() && c.get_long_about().is_some(), "environment {}", c.get_name());
+            assert!(c.get_after_long_help().is_some_and(|t| t.to_string().contains("Exit status:")), "environment {}", c.get_name());
+        }
+        let save = env.find_subcommand("save").unwrap().get_long_about().unwrap().to_string();
+        // What a refusal means for the sandbox, in the words of docs/cli.md.
+        assert!(save.contains("broker_upstream") && save.contains("broker_internal") && save.contains("sealed"), "{save}");
+        assert!(save.contains("sealed nothing") && save.contains("still resumes"), "{save}");
     }
 
     #[test]

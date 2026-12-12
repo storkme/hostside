@@ -994,3 +994,161 @@ async fn the_operators_client_unprotects() {
     assert_eq!(code, Some(1));
     assert!(err.contains("no such sandbox"), "{err}");
 }
+
+// ---------------------------------------------------------- environments (HS-88)
+
+fn env_cap(s: String) -> String {
+    s.replace("persistent_allowed = true\n", "persistent_allowed = true\nenvironments_max = 2\n")
+}
+
+/// An environment of `client`'s, made through its API from a stopped kept sandbox.
+async fn env_made(h: &H, client: &str, name: &str) -> Value {
+    let mut body = json!({"persistent": true});
+    if client != "assistant" {
+        body["profile"] = json!("github");
+    }
+    let s = h.create(client, body).await;
+    h.stop(client, &s).await;
+    let r = h.call(client, "PUT", &format!("/v1/environments/{name}"), Some(json!({"source": {"sandbox": s}}))).await;
+    assert!(r.status == 201 || r.status == 200, "{}", String::from_utf8_lossy(&r.body));
+    r.json()
+}
+
+fn env_ctl(rest: &str) -> String {
+    format!("/control/v1/environments{rest}")
+}
+
+/// The operator's list (every client's, by client then name) and delete (its 400s before any
+/// lock, its 404s, then as the client's `DELETE`, with the notice `control`, its audit row and
+/// metric).
+#[tokio::test]
+async fn control_environments_list_and_delete() {
+    let h = start_ctl_with(env_cap).await;
+    assert!(h.metrics().await.contains("hostside_control_actions_total{action=\"environment_delete\"} 0"));
+    let e = env_made(&h, "chatbot-a", "e").await;
+    let b = env_made(&h, "assistant", "b").await;
+    let a = env_made(&h, "assistant", "a").await;
+    let r = h.ctl("GET", &env_ctl(""), None).await;
+    assert_eq!(r.status, 200);
+    let list = r.json()["environments"].as_array().unwrap().clone();
+    let who: Vec<(String, String)> =
+        list.iter().map(|x| (x["client"].as_str().unwrap().into(), x["name"].as_str().unwrap().into())).collect();
+    assert_eq!(who, [("assistant".into(), "a".into()), ("assistant".into(), "b".into()), ("chatbot-a".into(), "e".into())]);
+    let mut keys: Vec<&str> = list[2].as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort();
+    assert_eq!(keys, ["build", "built_ms", "client", "disk_mib", "disk_used_bytes", "name", "runner"]);
+    assert_eq!(
+        (list[2]["build"].clone(), list[2]["built_ms"].clone(), list[2]["runner"].clone(), list[2]["disk_mib"].clone()),
+        (e["build"].clone(), e["built_ms"].clone(), json!("host1"), e["disk_mib"].clone())
+    );
+    // Refused: a body with fields, a client or a name off its rule, then none of that client's.
+    for (path, body, status, code) in [
+        (env_ctl("/chatbot-a/e"), Some(json!({"x": 1})), 400, "broker_bad_request"),
+        (env_ctl("/chat.bot/e"), None, 400, "broker_bad_request"),
+        (env_ctl("/chatbot-a/E"), None, 400, "broker_bad_request"),
+        (env_ctl("/chatbot-b/e"), None, 404, "broker_not_found"),
+        (env_ctl("/nobody/e"), None, 404, "broker_not_found"),
+        (env_ctl("/chatbot-a/f"), None, 404, "broker_not_found"),
+    ] {
+        let r = h.ctl("DELETE", &path, body).await;
+        assert_eq!((r.status, r.code()), (status, code.to_string()), "{path}: {}", String::from_utf8_lossy(&r.body));
+    }
+    let r = h.ctl("DELETE", &env_ctl("/chatbot-a/e"), Some(json!({}))).await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.json(), json!({"client": "chatbot-a", "environment": "e", "build": e["build"], "deleted": true}));
+    let ns: Vec<Value> = h.notices("chatbot-a").await.into_iter().filter(|n| n["type"] == "environment_deleted").collect();
+    assert_eq!(ns.len(), 1);
+    assert_eq!((ns[0]["environment"].clone(), ns[0]["build"].clone(), ns[0]["reason"].clone()), (json!("e"), e["build"].clone(), json!("control")));
+    assert!(ns[0].get("sandbox").is_none() && ns[0].get("logs_until").is_none() && ns[0]["at"].is_string(), "{}", ns[0]);
+    let (sandbox, details): (Option<String>, String) = h
+        .db()
+        .query_row("SELECT sandbox, details FROM audit WHERE kind = 'environment_delete' AND agent = 'chatbot-a'", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(sandbox, None);
+    assert_eq!(serde_json::from_str::<Value>(&details).unwrap(), json!({"environment": "e", "build": e["build"], "by": "control"}));
+    assert!(h.metrics().await.contains("hostside_control_actions_total{action=\"environment_delete\"} 1"));
+    assert_eq!(h.call("chatbot-a", "GET", "/v1/environments", None).await.json(), json!({"environments": []}));
+    let r = h.ctl("GET", &env_ctl(""), None).await;
+    assert_eq!(r.json()["environments"].as_array().unwrap().len(), 2);
+    assert!(h.notices("assistant").await.iter().all(|n| n["type"] != "environment_deleted"));
+    let _ = (a, b);
+}
+
+/// `hostsided control rm-environment <client>/<name>` and `ls` with environments, as the
+/// operator's process.
+#[tokio::test]
+async fn the_control_client_lists_and_deletes_environments() {
+    let h = start_ctl_with(env_cap).await;
+    let e = env_made(&h, "chatbot-a", "rust-web").await;
+    let sock = h.csock().display().to_string();
+    async fn run(args: &[&str]) -> (Option<i32>, String, String) {
+        let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_hostsided")).arg("control").args(args).output().await.unwrap();
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+    }
+    let (code, out, err) = run(&["ls", "--socket", &sock]).await;
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.starts_with("no sandboxes\n"), "{out}");
+    assert!(out.contains("CLIENT     ENVIRONMENT  BUILD") && out.contains("chatbot-a  rust-web"), "{out}");
+    let (code, out, err) = run(&["ls", "--socket", &sock, "--json"]).await;
+    assert_eq!(code, Some(0), "{err}");
+    let v: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!((v["sandboxes"].clone(), v["environments"][0]["name"].clone()), (json!([]), json!("rust-web")));
+    let (code, _, err) = run(&["rm-environment", "rust-web", "--socket", &sock]).await;
+    assert_eq!(code, Some(1), "a missing / is a usage error");
+    assert!(err.contains("usage"), "{err}");
+    let (code, out, err) = run(&["rm-environment", "chatbot-a/rust-web", "--socket", &sock]).await;
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(out, format!("deleted environment chatbot-a/rust-web, build {}\n", e["build"]));
+    let (code, _, err) = run(&["rm-environment", "chatbot-a/rust-web", "--socket", &sock]).await;
+    assert_eq!(code, Some(1));
+    assert!(err.contains("no such environment"), "{err}");
+    let (code, out, _) = run(&["ls", "--socket", &sock]).await;
+    assert_eq!((code, out.as_str()), (Some(0), "no sandboxes\n"));
+}
+
+/// `ps` lists environments and disks awaiting deletion under their client, after its sandboxes,
+/// with what the runner's list says; `audit` words the two kinds.
+#[tokio::test]
+async fn the_admin_shows_environments() {
+    let h = start_ctl_with(env_cap).await;
+    let e = env_made(&h, "chatbot-a", "rust-web").await;
+    let vm1: String = h.sql("SELECT vm_id FROM environments WHERE name = 'rust-web'");
+    h.fake.lock().unwrap().fail_on = Some((format!("DELETE /v1/vms/{vm1}"), 500, json!({"error": {"code": "internal", "message": "no"}})));
+    let e2 = env_made(&h, "chatbot-a", "rust-web").await;
+    let running = h.create("chatbot-a", json!({"profile": "github"})).await;
+    let other = h.create("chatbot-b", json!({"profile": "github"})).await;
+    let mut live = std::collections::BTreeMap::new();
+    let guests: std::collections::BTreeMap<String, hostsided::runner::Guest> = {
+        let f = h.fake.lock().unwrap();
+        f.vms.iter().map(|(id, v)| (id.clone(), serde_json::from_value(v.obj(id)).unwrap())).collect()
+    };
+    live.insert("host1".to_string(), Ok(guests));
+    let conn = rusqlite::Connection::open(h.dir.join("broker.db")).unwrap();
+    let out = hostsided::admin::ps_text(&conn, &h.app.cfg, &live, hostsided::now_ms()).unwrap();
+    let lines: Vec<&str> = out.lines().collect();
+    let at = |needle: &str| lines.iter().position(|l| l.contains(needle)).unwrap_or_else(|| panic!("{needle}: {out}"));
+    let env_line = lines[at("environment chatbot-a/rust-web")];
+    assert!(env_line.contains(&format!("build {}", e2["build"])) && env_line.contains("sealed"), "{env_line}");
+    let owed_line = lines[at("disk awaiting deletion")];
+    assert!(owed_line.contains(&vm1) && owed_line.contains("host1"), "{owed_line}");
+    assert!(at(&running) < at("environment chatbot-a/rust-web"), "after its client's sandboxes: {out}");
+    assert!(at("disk awaiting deletion") < at(&other), "before the next client's: {out}");
+    // A runner that did not answer: `?`; one whose list lacks the disk: `missing`.
+    let mut down = std::collections::BTreeMap::new();
+    down.insert("host1".to_string(), Err("down".to_string()));
+    let out = hostsided::admin::ps_text(&conn, &h.app.cfg, &down, hostsided::now_ms()).unwrap();
+    assert!(out.lines().any(|l| l.contains("environment chatbot-a/rust-web") && l.ends_with('?')), "{out}");
+    let mut empty = std::collections::BTreeMap::new();
+    empty.insert("host1".to_string(), Ok(Default::default()));
+    let out = hostsided::admin::ps_text(&conn, &h.app.cfg, &empty, hostsided::now_ms()).unwrap();
+    assert!(out.lines().any(|l| l.contains("environment chatbot-a/rust-web") && l.ends_with("missing")), "{out}");
+    // The audit's words.
+    h.ctl("DELETE", &env_ctl("/chatbot-a/rust-web"), None).await;
+    let rows = hostsided::admin::query(&conn, None, None, None, None).unwrap();
+    let t = hostsided::admin::table(&rows);
+    assert!(t.contains(&format!("environment rust-web build {}", e["build"])), "{t}");
+    assert!(t.contains(&format!("environment rust-web build {}, replaced build {}", e2["build"], e["build"])), "{t}");
+    assert!(t.contains(&format!("environment rust-web build {} (by control)", e2["build"])), "{t}");
+}

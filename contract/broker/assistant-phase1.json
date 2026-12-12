@@ -215,6 +215,7 @@
           "cpu_ms_month_pool": null,
           "disk_mb_max": 4096,
           "disk_mib_max": 4096,
+          "environments_max": 0,
           "extend_max_ms": 600000,
           "max_persistent": 2,
           "mem_mb_max": 1024,
@@ -263,6 +264,7 @@
         "usage": {
           "cpu_ms": 0,
           "disk_bytes": 2147483648,
+          "environments": 0,
           "group_cpu_ms": 0,
           "group_cpu_ms_today": 0,
           "pool_cpu_ms": 0,
@@ -348,6 +350,7 @@
           "cpu_ms_month_pool": null,
           "disk_mb_max": 4096,
           "disk_mib_max": 4096,
+          "environments_max": 0,
           "extend_max_ms": 600000,
           "max_persistent": 2,
           "mem_mb_max": 1024,
@@ -375,6 +378,7 @@
         "usage": {
           "cpu_ms": 1433,
           "disk_bytes": 0,
+          "environments": 0,
           "group_cpu_ms": 1433,
           "group_cpu_ms_today": 1433,
           "pool_cpu_ms": 1433,

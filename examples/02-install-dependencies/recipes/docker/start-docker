@@ -1,0 +1,22 @@
+#!/bin/sh
+# Starts Docker's daemon in a sandbox made from this environment, as root:
+#   hostside run BOX --sudo -- start-docker
+set -eu
+# cgroup2, which the guest does not mount by itself.
+mountpoint -q /sys/fs/cgroup || mount -t cgroup2 none /sys/fs/cgroup
+mkdir -p /work/docker-data
+# Docker's data on the workspace, and the guest's proxy for its pulls. The
+# daemon leaves this command's process group (setsid) and its output (a file),
+# so the command ends and the daemon runs on.
+HTTPS_PROXY=http://127.0.0.1:1080 setsid dockerd --data-root /work/docker-data \
+  >/work/dockerd.log 2>&1 </dev/null &
+i=0
+until docker info >/dev/null 2>&1; do
+  i=$((i + 1))
+  if [ "$i" -ge 30 ]; then
+    echo "start-docker: dockerd did not answer within 30 s; see /work/dockerd.log" >&2
+    exit 1
+  fi
+  sleep 1
+done
+echo "start-docker: dockerd runs; a container that needs the network: docker run --network host -e HTTPS_PROXY=http://127.0.0.1:1080 ..."

@@ -1,0 +1,2125 @@
+//! A recipe directory (docs/recipes.md): `recipe.toml`'s parser, the directory's checks, the
+//! digest that names it, the upload's tar.gz and the bodies it makes. Nothing here talks to the
+//! broker; the one I/O is the directory's read, which makes every file's bytes once, so that the
+//! digest and the upload come from the same read.
+
+use crate::units::{parse_duration_ms, parse_mib};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::ffi::OsStr;
+use std::fs;
+use std::io::Read;
+use std::os::unix::ffi::OsStrExt;
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Component, Path};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+/// An environment's name as the broker accepts one (`^[a-z0-9][a-z0-9-]{0,39}$`).
+pub fn is_environment_name(s: &str) -> bool {
+    let b = s.as_bytes();
+    (1..=40).contains(&b.len()) && b[0] != b'-' && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+}
+
+/// The build's own keys of `recipe.toml`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Recipe {
+    pub setup: String,
+    pub profile: String,
+    pub grant_set: Option<String>,
+    pub from: Option<String>,
+    pub vcpus: Option<u64>,
+    /// A size: the recipe's own string, and MiB.
+    pub mem: Option<(String, u64)>,
+    pub disk: Option<(String, u64)>,
+    /// A duration: the recipe's own string, and ms.
+    pub timeout: Option<(String, u64)>,
+    pub keep_failed_ms: u64,
+    pub sandbox: Defaults,
+}
+
+/// `[sandbox]`: the defaults of the sandboxes made from the environment.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Defaults {
+    pub profile: Option<String>,
+    pub grants: Option<Vec<String>>,
+    pub grant_set: Option<String>,
+    pub vcpus: Option<u64>,
+    pub mem: Option<(String, u64)>,
+    pub timeout: Option<(String, u64)>,
+    pub keep: Keep,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum Keep {
+    #[default]
+    No,
+    Yes,
+    /// The recipe's own string, and ms.
+    For(String, u64),
+}
+
+/// One entry of the directory: `kind` is `b'f'`, `b'd'` or `b'l'`; `mode` the nine permission
+/// bits (0 for a symlink); `path` relative, its parts joined by `/`; `content` a file's bytes or
+/// a symlink's target. `mtime` is the walk's, for the upload; the digest does not take it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Entry {
+    pub kind: u8,
+    pub mode: u16,
+    pub path: Vec<u8>,
+    pub content: Vec<u8>,
+    pub mtime: u64,
+}
+
+pub fn hex(d: &[u8; 32]) -> String {
+    d.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// What the directory read makes: the digest, the upload's tar.gz and the entries (a file's
+/// `content` is empty here: its bytes went into the hash and the archive as they were read).
+#[derive(Debug, Clone)]
+pub struct Packed {
+    pub digest: [u8; 32],
+    pub tar_gz: Vec<u8>,
+    pub entries: Vec<Entry>,
+}
+
+/// Reads the recipe in `dir` for the environment `name`: every problem of the directory and of
+/// `recipe.toml` as one line each, without `hostside: `, or the recipe and what was packed, in
+/// the digest's order. Each file is read once, in pieces, into the hash and the archive
+/// together, so memory is the packed size.
+pub fn read(dir: &Path, name: &str) -> Result<(Recipe, Packed), Vec<String>> {
+    read_with(dir, name, &|_| {})
+}
+
+/// [`read`] that stops when `cancel` is set: the flag is looked at at every entry of the walk
+/// and at every piece of a file (8 KiB at most), so a read of a huge file ends within one
+/// piece's time. `None` when it was cancelled, whatever it had found.
+pub fn read_cancellable(dir: &Path, name: &str, cancel: &Arc<AtomicBool>) -> Option<Result<(Recipe, Packed), Vec<String>>> {
+    let flag = cancel.clone();
+    let r = read_listing_with(dir, name, &|_| {}, &move |fd| list(fd, &flag), cancel);
+    (!cancel.load(Ordering::Relaxed)).then_some(r)
+}
+
+/// [`read`], with `between` called with a file's path after the walk has met it and before it
+/// is opened (a test changes it there).
+pub fn read_with(dir: &Path, name: &str, between: &dyn Fn(&Path)) -> Result<(Recipe, Packed), Vec<String>> {
+    let flag = Arc::new(AtomicBool::new(false));
+    let seen = flag.clone();
+    read_listing_with(dir, name, between, &move |fd| list(fd, &seen), &flag)
+}
+
+/// [`read_with`], with the directory listing a seam: a test makes one fail.
+fn read_listing_with(dir: &Path, name: &str, between: &dyn Fn(&Path), lister: &Lister, cancel: &Arc<AtomicBool>) -> Result<(Recipe, Packed), Vec<String>> {
+    // Every line is one physical line: control characters are escaped, and a backslash doubled.
+    read_lines(dir, name, between, lister, cancel).map_err(|lines| lines.iter().map(|l| escape(l)).collect())
+}
+
+/// `s` with each control character (below 0x20, and 0x7f) as `\n`, `\r`, `\t` or `\xNN`, and
+/// each backslash doubled, so the text says what the bytes were.
+pub fn escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn read_lines(dir: &Path, name: &str, between: &dyn Fn(&Path), lister: &Lister, cancel: &Arc<AtomicBool>) -> Result<(Recipe, Packed), Vec<String>> {
+    let mut t = tree(dir, between, lister, cancel)?;
+    let toml_node = t.nodes.iter().find(|e| e.path == b"recipe.toml");
+    let recipe = match toml_node {
+        Some(e) if e.kind == b'f' => match t.toml.take().map(String::from_utf8) {
+            Some(Ok(text)) => match parse(&text, name, &t.nodes, &t.unread) {
+                Ok(r) => Some(r),
+                Err(mut p) => {
+                    t.problems.append(&mut p);
+                    None
+                }
+            },
+            Some(Err(_)) => {
+                t.problems.push("recipe.toml: not UTF-8 text".into());
+                None
+            }
+            // Unread: its own problem is already said.
+            None => None,
+        },
+        _ => {
+            t.problems.push(format!("{}: not a regular file of the directory", display(&t.shown, Path::new("recipe.toml"))));
+            None
+        }
+    };
+    match (recipe, t.problems.is_empty()) {
+        (Some(r), true) => match t.sink.finish(t.nodes) {
+            Ok(p) => Ok((r, p)),
+            Err(e) => Err(vec![e]),
+        },
+        _ => Err(t.problems),
+    }
+}
+
+/// The directory walked and every file read once: what `recipe.toml` is parsed from.
+struct Tree {
+    shown: String,
+    nodes: Vec<Entry>,
+    sink: Sink,
+    toml: Option<Vec<u8>>,
+    problems: Vec<String>,
+    unread: Vec<Vec<u8>>,
+}
+
+type Lister = dyn Fn(RawFd) -> std::io::Result<Vec<Vec<u8>>>;
+
+fn tree(dir: &Path, between: &dyn Fn(&Path), lister: &Lister, cancel: &Arc<AtomicBool>) -> Result<Tree, Vec<String>> {
+    let mut shown = dir.display().to_string();
+    while shown.len() > 1 && shown.ends_with('/') {
+        shown.pop();
+    }
+    // The directory itself is followed, as `cp` follows the path it is given.
+    match fs::metadata(dir) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => return Err(vec![format!("{shown}: not a directory")]),
+        Err(e) => return Err(vec![format!("{shown}: {e}")]),
+    }
+    let root = match fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC).open(dir) {
+        Ok(f) => f,
+        // Nothing of it can be listed: that is the one line, and no `recipe.toml` is looked for.
+        Err(e) => return Err(vec![format!("{shown}: {e}")]),
+    };
+    // Each line is kept with its place in the walk (its order of meeting), so that the lines of
+    // reading a file come where the walk met the file.
+    let mut found: Vec<(usize, String)> = Vec::new();
+    let mut unread = Vec::new();
+    let mut seqs = std::collections::HashMap::new();
+    let (mut nodes, root_failed) = walk(&root, &shown, &mut found, &mut seqs, lister, cancel);
+    // `DIR` opened but its own listing failed: that is the one line, as for a `DIR` that did not open.
+    if root_failed {
+        return Err(found.into_iter().map(|(_, l)| l).collect());
+    }
+    nodes.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut sink = Sink::new().map_err(|e| vec![e])?;
+    sink.cancel = cancel.clone();
+    let mut toml: Option<Vec<u8>> = None;
+    for n in nodes.iter_mut() {
+        // Cancelled: the caller drops whatever this returns.
+        if cancel.load(Ordering::Relaxed) {
+            return Err(vec![]);
+        }
+        let at = display(&shown, Path::new(OsStr::from_bytes(&n.path)));
+        let seq = seqs.get(&n.path).copied().unwrap_or(usize::MAX);
+        match n.kind {
+            b'f' => {
+                between(&dir.join(OsStr::from_bytes(&n.path)));
+                let keep = (n.path == b"recipe.toml").then_some(&mut toml);
+                if let Err(why) = sink.file(&root, n, keep) {
+                    found.push((seq, format!("{at}: {why}")));
+                    unread.push(n.path.clone());
+                }
+            }
+            _ => {
+                if let Err(why) = sink.try_other(n) {
+                    found.push((seq, format!("{at}: {why}")));
+                }
+            }
+        }
+    }
+    found.sort_by_key(|(seq, _)| *seq);
+    let problems = found.into_iter().map(|(_, l)| l).collect();
+    Ok(Tree { shown, nodes, sink, toml, problems, unread })
+}
+
+/// Where a recipe.toml too big to be one stops being read into memory.
+const TOML_MAX: usize = 1 << 20;
+
+// --- the walk: by descriptors, never through a symlink, no recursion ---
+
+fn cstr(b: &[u8]) -> std::io::Result<std::ffi::CString> {
+    std::ffi::CString::new(b).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))
+}
+
+/// `openat(dir, name, flags)`: a name that is one path component, never followed if it is a link.
+fn open_at(dir: RawFd, name: &[u8], flags: i32) -> std::io::Result<OwnedFd> {
+    let c = cstr(name)?;
+    let fd = unsafe { libc::openat(dir, c.as_ptr(), flags | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+    if fd < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+}
+
+/// `rel` (parts joined by `/`) under `root`: each directory opened with `O_NOFOLLOW |
+/// O_DIRECTORY` from the one before, so a part that became a link is an error and not a way out.
+fn open_rel(root: RawFd, rel: &[u8], last: i32) -> std::io::Result<OwnedFd> {
+    let parts: Vec<&[u8]> = rel.split(|b| *b == b'/').collect();
+    let mut cur: Option<OwnedFd> = None;
+    for (i, p) in parts.iter().enumerate() {
+        let from = cur.as_ref().map_or(root, |f| f.as_raw_fd());
+        let flags = if i + 1 == parts.len() { last } else { libc::O_RDONLY | libc::O_DIRECTORY };
+        cur = Some(open_at(from, p, flags)?);
+    }
+    cur.ok_or_else(|| std::io::Error::from_raw_os_error(libc::EINVAL))
+}
+
+fn fstat(fd: RawFd) -> std::io::Result<libc::stat> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(st)
+    }
+}
+
+fn lstat_at(dir: RawFd, name: &[u8]) -> std::io::Result<libc::stat> {
+    let c = cstr(name)?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatat(dir, c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(st)
+    }
+}
+
+fn readlink_at(dir: RawFd, name: &[u8]) -> std::io::Result<Vec<u8>> {
+    let c = cstr(name)?;
+    let mut buf = vec![0u8; 4096];
+    loop {
+        let n = unsafe { libc::readlinkat(dir, c.as_ptr(), buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
+        if n < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if (n as usize) < buf.len() {
+            buf.truncate(n as usize);
+            return Ok(buf);
+        }
+        let more = buf.len() * 2;
+        buf.resize(more, 0);
+    }
+}
+
+/// The names in an open directory, read through a duplicate of `dir` (the one `closedir` closes,
+/// so `dir` stays open; the duplicate shares `dir`'s read offset, which is fine because each
+/// directory is listed once); an error part-way is an error, not a shorter list.
+///
+/// `cancel` is looked at at every entry: a flag set ends the listing with an error.
+fn list(dir: RawFd, cancel: &AtomicBool) -> std::io::Result<Vec<Vec<u8>>> {
+    let dup = unsafe { libc::fcntl(dir, libc::F_DUPFD_CLOEXEC, 0) };
+    if dup < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let d = unsafe { libc::fdopendir(dup) };
+    if d.is_null() {
+        let e = std::io::Error::last_os_error();
+        unsafe { libc::close(dup) };
+        return Err(e);
+    }
+    let mut names = Vec::new();
+    let result = loop {
+        unsafe { *libc::__errno_location() = 0 };
+        if cancel.load(Ordering::Relaxed) {
+            break Err(std::io::Error::other("cancelled"));
+        }
+        let ent = unsafe { libc::readdir(d) };
+        if ent.is_null() {
+            let errno = unsafe { *libc::__errno_location() };
+            break if errno == 0 { Ok(()) } else { Err(std::io::Error::from_raw_os_error(errno)) };
+        }
+        let name = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) }.to_bytes();
+        if name != b"." && name != b".." {
+            names.push(name.to_vec());
+        }
+    };
+    unsafe { libc::closedir(d) };
+    result?;
+    names.sort();
+    Ok(names)
+}
+
+enum Work {
+    /// A directory still to list: its path under the root.
+    Dir(Vec<u8>),
+    /// A name met in a listing, with what was found about it.
+    Kid(Vec<u8>, std::io::Result<(libc::stat, Vec<u8>)>),
+}
+
+/// The entries of the tree under `root` (a file's `content` empty), and a line for each thing
+/// that cannot be taken. A directory's name is followed by its own tree (pre-order), the lines
+/// in that order.
+fn walk(root: &fs::File, shown: &str, problems: &mut Vec<(usize, String)>, seqs: &mut std::collections::HashMap<Vec<u8>, usize>, lister: &Lister, cancel: &Arc<AtomicBool>) -> (Vec<Entry>, bool) {
+    let mut out = Vec::new();
+    let mut seq = 0usize;
+    let mut stack = vec![Work::Dir(Vec::new())];
+    while let Some(w) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            return (out, true);
+        }
+        seq += 1;
+        match w {
+            Work::Dir(rel) => {
+                let fd = if rel.is_empty() { root.as_fd().try_clone_to_owned() } else { open_rel(root.as_raw_fd(), &rel, libc::O_RDONLY | libc::O_DIRECTORY) };
+                let listed = fd.and_then(|fd| {
+                    let names = lister(fd.as_raw_fd())?;
+                    let kids: Vec<(Vec<u8>, std::io::Result<(libc::stat, Vec<u8>)>)> = names
+                        .into_iter()
+                        .take_while(|_| !cancel.load(Ordering::Relaxed))
+                        .map(|n| {
+                            let found = lstat_at(fd.as_raw_fd(), &n).and_then(|st| {
+                                let target = if st.st_mode & libc::S_IFMT == libc::S_IFLNK { readlink_at(fd.as_raw_fd(), &n)? } else { Vec::new() };
+                                Ok((st, target))
+                            });
+                            let mut path = rel.clone();
+                            if !path.is_empty() {
+                                path.push(b'/');
+                            }
+                            path.extend_from_slice(&n);
+                            (path, found)
+                        })
+                        .collect();
+                    Ok(kids)
+                });
+                match listed {
+                    Ok(kids) => {
+                        for (path, found) in kids.into_iter().rev() {
+                            stack.push(Work::Kid(path, found));
+                        }
+                    }
+                    Err(e) => {
+                        problems.push((seq, format!("{}: {e}", display(shown, Path::new(OsStr::from_bytes(&rel))))));
+                        if rel.is_empty() {
+                            return (out, true);
+                        }
+                    }
+                }
+            }
+            Work::Kid(path, found) => {
+                let at = display(shown, Path::new(OsStr::from_bytes(&path)));
+                seqs.insert(path.clone(), seq);
+                let (st, target) = match found {
+                    Ok(x) => x,
+                    Err(e) => {
+                        problems.push((seq, format!("{at}: {e}")));
+                        continue;
+                    }
+                };
+                let mtime = st.st_mtime.max(0) as u64;
+                let mode = (st.st_mode & 0o777) as u16;
+                match st.st_mode & libc::S_IFMT {
+                    libc::S_IFLNK => {
+                        let depth = path.iter().filter(|b| **b == b'/').count();
+                        if leads_out(Path::new(OsStr::from_bytes(&target)), depth) {
+                            problems.push((seq, format!("{at}: a symlink that leads out of the recipe directory")));
+                        }
+                        out.push(Entry { kind: b'l', mode: 0, path, content: target, mtime });
+                    }
+                    libc::S_IFDIR => {
+                        out.push(Entry { kind: b'd', mode, path: path.clone(), content: Vec::new(), mtime });
+                        stack.push(Work::Dir(path));
+                    }
+                    libc::S_IFREG => out.push(Entry { kind: b'f', mode, path, content: Vec::new(), mtime }),
+                    _ => problems.push((seq, format!("{at}: not a file, a directory or a symlink"))),
+                }
+            }
+        }
+    }
+    (out, false)
+}
+
+fn display(shown: &str, rel: &Path) -> String {
+    if rel.as_os_str().is_empty() {
+        shown.to_string()
+    } else if shown.ends_with('/') {
+        format!("{shown}{}", rel.display())
+    } else {
+        format!("{shown}/{}", rel.display())
+    }
+}
+
+/// Whether a symlink's target, followed lexically from a directory `start` levels under the
+/// recipe directory, is absolute or climbs above it at any point (the agent's own test,
+/// `tarput.rs`'s `climbs`, with the recipe directory for the destination).
+fn leads_out(target: &Path, start: usize) -> bool {
+    let mut depth = start;
+    for c in target.components() {
+        match c {
+            Component::Normal(_) => depth += 1,
+            Component::CurDir => {}
+            Component::RootDir | Component::Prefix(_) => return true,
+            Component::ParentDir => match depth.checked_sub(1) {
+                Some(d) => depth = d,
+                None => return true,
+            },
+        }
+    }
+    false
+}
+
+// --- recipe.toml ---
+
+const NOT_A_KEY: &str = "not a key of a recipe";
+
+fn parse(text: &str, name: &str, entries: &[Entry], unread: &[Vec<u8>]) -> Result<Recipe, Vec<String>> {
+    let table: toml::Table = match text.parse() {
+        Ok(t) => t,
+        Err(e) => {
+            let at = e.span().map(|s| {
+                let before = &text[..s.start.min(text.len())];
+                format!("line {}, column {}: ", before.matches('\n').count() + 1, before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1)
+            });
+            return Err(vec![format!("recipe.toml: {}{}", at.unwrap_or_default(), e.message())]);
+        }
+    };
+    let mut p = Problems::default();
+    let mut r = Recipe {
+        setup: String::new(),
+        profile: String::new(),
+        grant_set: None,
+        from: None,
+        vcpus: None,
+        mem: None,
+        disk: None,
+        timeout: None,
+        keep_failed_ms: 86_400_000,
+        sandbox: Defaults::default(),
+    };
+    let (mut setup, mut profile) = (None, None);
+    for (k, v) in &table {
+        match k.as_str() {
+            "setup" => setup = p.string(k, v, "a path inside the directory, such as \"setup.sh\""),
+            "profile" => profile = p.string(k, v, "a profile of yours, such as \"deps-rust\""),
+            "grant_set" => r.grant_set = p.string(k, v, "a grant set of yours, such as \"read\""),
+            "from" => r.from = p.string(k, v, "an environment of yours, such as \"rust-base\""),
+            "vcpus" => r.vcpus = p.vcpus(k, v),
+            "mem" => r.mem = p.size(k, v),
+            "disk" => r.disk = p.size(k, v),
+            "timeout" => r.timeout = p.duration(k, v),
+            "keep_failed" => {
+                if let Some((_, ms)) = p.duration(k, v) {
+                    r.keep_failed_ms = ms;
+                }
+            }
+            "sandbox" => match v.as_table() {
+                Some(t) => r.sandbox = sandbox(t, &mut p),
+                None => p.add("sandbox", "a table, [sandbox]"),
+            },
+            "profiles" => p.add(k, PROFILES),
+            other => p.add(other, NOT_A_KEY),
+        }
+    }
+    match setup {
+        None if !table.contains_key("setup") => p.add("setup", "required: a path inside the directory, such as \"setup.sh\""),
+        None => {}
+        Some(s) => match setup_path(&s, entries, unread) {
+            Ok(()) => r.setup = s,
+            Err(why) => p.add("setup", &why),
+        },
+    }
+    match profile {
+        None if !table.contains_key("profile") => p.add("profile", "required: a profile of yours, such as \"deps-rust\""),
+        None => {}
+        Some(s) => r.profile = s,
+    }
+    if let Some(from) = &r.from {
+        if !is_environment_name(from) {
+            p.add("from", "not an environment's name (1 to 40 of a-z, 0-9 and -, starting with a letter or a digit)");
+        } else if from == name {
+            p.add("from", "an environment is not built on itself");
+        }
+    }
+    if p.0.is_empty() {
+        Ok(r)
+    } else {
+        Err(p.0)
+    }
+}
+
+const PROFILES: &str = "not accepted yet: profiles that compose arrive later; name one profile";
+
+fn sandbox(t: &toml::Table, p: &mut Problems) -> Defaults {
+    let mut d = Defaults::default();
+    for (k, v) in t {
+        let key = format!("sandbox.{k}");
+        match k.as_str() {
+            "profile" => d.profile = p.string(&key, v, "a profile of yours, such as \"deps-rust\""),
+            "grants" => match v.as_array().map(|a| a.iter().map(|x| x.as_str().map(String::from)).collect::<Option<Vec<_>>>()) {
+                Some(Some(g)) => d.grants = Some(g),
+                _ => p.add(&key, "a list of strings, your grant names ([] for none)"),
+            },
+            "grant_set" => d.grant_set = p.string(&key, v, "a grant set of yours, such as \"read\""),
+            "vcpus" => d.vcpus = p.vcpus(&key, v),
+            "mem" => d.mem = p.size(&key, v),
+            "timeout" => d.timeout = p.duration(&key, v),
+            "keep" => match v {
+                toml::Value::Boolean(true) => d.keep = Keep::Yes,
+                toml::Value::Boolean(false) => d.keep = Keep::No,
+                toml::Value::String(s) => match parse_duration_ms(s) {
+                    Ok(ms) => d.keep = Keep::For(s.clone(), ms),
+                    Err(e) => p.add(&key, &e),
+                },
+                _ => p.add(&key, "false, true or a duration, such as \"7d\""),
+            },
+            "profiles" => p.add(&key, PROFILES),
+            _ => p.add(&key, NOT_A_KEY),
+        }
+    }
+    if d.grants.is_some() && d.grant_set.is_some() {
+        p.add("sandbox.grants", "grants and grant_set are one choice: name one of them");
+    }
+    d
+}
+
+/// `setup`: relative, its parts joined by `/`, none of them empty, `.` or `..`; a regular-file
+/// entry of the walk, with its owner's execute bit set.
+fn setup_path(s: &str, entries: &[Entry], unread: &[Vec<u8>]) -> Result<(), String> {
+    if s.is_empty() || s.starts_with('/') || s.split('/').any(|c| c.is_empty() || c == "." || c == "..") {
+        return Err("a path inside the directory, its parts joined by /, none empty, . or ..".into());
+    }
+    if unread.iter().any(|u| u == s.as_bytes()) {
+        return Ok(()); // already a problem of its own
+    }
+    match entries.iter().find(|e| e.path == s.as_bytes()) {
+        Some(e) if e.kind == b'f' => {
+            if e.mode & 0o100 == 0 {
+                Err(format!("{s} is not executable by its owner (chmod u+x)"))
+            } else {
+                Ok(())
+            }
+        }
+        _ => Err(format!("{s} is not a regular file of the directory (a symlink, or a path through one, is not)")),
+    }
+}
+
+#[derive(Default)]
+struct Problems(Vec<String>);
+
+impl Problems {
+    fn add(&mut self, key: &str, why: &str) {
+        self.0.push(format!("recipe.toml: {key}: {why}"));
+    }
+    fn string(&mut self, key: &str, v: &toml::Value, example: &str) -> Option<String> {
+        match v.as_str() {
+            Some(s) => Some(s.to_string()),
+            None => {
+                self.add(key, &format!("a string, {example}"));
+                None
+            }
+        }
+    }
+    fn vcpus(&mut self, key: &str, v: &toml::Value) -> Option<u64> {
+        match v.as_integer() {
+            Some(n) if n >= 1 => Some(n as u64),
+            _ => {
+                self.add(key, "a whole number, 1 or more");
+                None
+            }
+        }
+    }
+    fn size(&mut self, key: &str, v: &toml::Value) -> Option<(String, u64)> {
+        let Some(s) = v.as_str() else {
+            self.add(key, "a size is a string, such as \"1536M\"");
+            return None;
+        };
+        match parse_mib(s) {
+            Ok(n) => Some((s.to_string(), n)),
+            Err(e) => {
+                self.add(key, &e);
+                None
+            }
+        }
+    }
+    fn duration(&mut self, key: &str, v: &toml::Value) -> Option<(String, u64)> {
+        let Some(s) = v.as_str() else {
+            self.add(key, "a duration is a string, such as \"20m\"");
+            return None;
+        };
+        match parse_duration_ms(s) {
+            Ok(n) => Some((s.to_string(), n)),
+            Err(e) => {
+                self.add(key, &e);
+                None
+            }
+        }
+    }
+}
+
+// --- the upload ---
+
+// --- the digest and the upload, made together ---
+
+/// The hash and the archive of the same entries, fed one by one in the digest's order.
+struct Sink {
+    hash: Sha256,
+    tar: tar::Builder<flate2::write::GzEncoder<Vec<u8>>>,
+    /// Set from outside: the next piece of a file read fails and the read is dropped.
+    cancel: Arc<AtomicBool>,
+}
+
+fn tar_header(kind: tar::EntryType, mode: u32, mtime: u64, size: u64) -> tar::Header {
+    let mut h = tar::Header::new_gnu();
+    h.set_entry_type(kind);
+    h.set_mode(mode & 0o777);
+    h.set_mtime(mtime);
+    h.set_size(size);
+    h.set_uid(0);
+    h.set_gid(0);
+    h
+}
+
+/// Passes a file's bytes to the hash (and keeps the first `TOML_MAX` of one wanted whole), and
+/// counts them; a read's error is kept, to be told as the file's own.
+struct Tee<'a, R> {
+    cancel: &'a AtomicBool,
+    r: R,
+    hash: &'a mut Sha256,
+    n: u64,
+    keep: Option<&'a mut Vec<u8>>,
+    over: bool,
+    err: Option<std::io::Error>,
+}
+
+impl<R: Read> Read for Tee<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(std::io::Error::other("cancelled"));
+        }
+        match self.r.read(buf) {
+            Ok(n) => {
+                self.hash.update(&buf[..n]);
+                self.n += n as u64;
+                if let Some(k) = self.keep.as_mut() {
+                    if k.len() + n > TOML_MAX {
+                        self.over = true;
+                    } else {
+                        k.extend_from_slice(&buf[..n]);
+                    }
+                }
+                Ok(n)
+            }
+            Err(e) => {
+                // A read that std retries (interrupted) is not the file's error.
+                if e.kind() != std::io::ErrorKind::Interrupted {
+                    self.err = Some(std::io::Error::new(e.kind(), e.to_string()));
+                }
+                Err(e)
+            }
+        }
+    }
+}
+
+impl Sink {
+    fn new() -> Result<Sink, String> {
+        let mut s = Sink { hash: Sha256::new(), tar: tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default())), cancel: Arc::new(AtomicBool::new(false)) };
+        s.tar.follow_symlinks(false);
+        let now = crate::units::now_ms().max(0) as u64 / 1000;
+        let mut h = tar_header(tar::EntryType::Directory, 0o755, now, 0);
+        s.tar.append_data(&mut h, ".recipe/", std::io::empty()).map_err(|e| format!("the archive: {e}"))?;
+        Ok(s)
+    }
+
+    fn head(&mut self, e: &Entry, content_len: u64) {
+        self.hash.update([e.kind]);
+        self.hash.update(e.mode.to_be_bytes());
+        self.hash.update((e.path.len() as u64).to_be_bytes());
+        self.hash.update(&e.path);
+        self.hash.update(content_len.to_be_bytes());
+    }
+
+    fn at(e: &Entry, dir: bool) -> std::path::PathBuf {
+        let mut name = b".recipe/".to_vec();
+        name.extend_from_slice(&e.path);
+        if dir {
+            name.push(b'/');
+        }
+        Path::new(OsStr::from_bytes(&name)).to_path_buf()
+    }
+
+    fn try_other(&mut self, e: &Entry) -> Result<(), String> {
+        let fail = |err: std::io::Error| format!("the archive: {err}");
+        match e.kind {
+            b'd' => {
+                self.head(e, 0);
+                let mut h = tar_header(tar::EntryType::Directory, e.mode as u32, e.mtime, 0);
+                self.tar.append_data(&mut h, Self::at(e, true), std::io::empty()).map_err(fail)
+            }
+            b'l' => {
+                self.head(e, e.content.len() as u64);
+                self.hash.update(&e.content);
+                let mut h = tar_header(tar::EntryType::Symlink, 0o777, e.mtime, 0);
+                self.tar.append_link(&mut h, Self::at(e, false), Path::new(OsStr::from_bytes(&e.content))).map_err(fail)
+            }
+            _ => Err(format!("the archive: an entry of kind {}", e.kind)),
+        }
+    }
+
+    /// A file's bytes, from any reader, as many as `len`: the one path a real file and a test's
+    /// entry both take. `Err` says why the file was not taken.
+    fn from_reader(&mut self, e: &Entry, len: u64, r: &mut dyn Read, keep: Option<&mut Vec<u8>>) -> Result<bool, String> {
+        self.head(e, len);
+        let mut h = tar_header(tar::EntryType::Regular, e.mode as u32, e.mtime, len);
+        let mut tee = Tee { cancel: &self.cancel, r: r.take(len.saturating_add(1)), hash: &mut self.hash, n: 0, keep, over: false, err: None };
+        let res = self.tar.append_data(&mut h, Self::at(e, false), &mut tee);
+        if let Err(err) = res {
+            // The file's own read error first; then the archive's own; a file that gave fewer
+            // or more bytes than it had is changed.
+            if let Some(read) = tee.err.take() {
+                return Err(read.to_string());
+            }
+            return Err(format!("the archive: {err}"));
+        }
+        if tee.n != len {
+            return Err("changed while it was read; build again".into());
+        }
+        Ok(tee.over)
+    }
+
+    /// A file of the walk, opened under `root` without following a link, and taken whole.
+    fn file(&mut self, root: &fs::File, e: &mut Entry, keep: Option<&mut Option<Vec<u8>>>) -> Result<(), String> {
+        let changed = || "changed while it was read; build again".to_string();
+        let fd = match open_rel(root.as_raw_fd(), &e.path, libc::O_RDONLY | libc::O_NONBLOCK) {
+            Ok(fd) => fd,
+            // Not a link and not a directory any more: it is not what the walk met.
+            Err(err) if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR | libc::ENXIO)) => return Err(changed()),
+            Err(err) => return Err(err.to_string()),
+        };
+        let st = fstat(fd.as_raw_fd()).map_err(|err| err.to_string())?;
+        if st.st_mode & libc::S_IFMT != libc::S_IFREG {
+            return Err(changed());
+        }
+        // The mode that is hashed and packed is the opened file's, and the entry says the same.
+        e.mode = (st.st_mode & 0o777) as u16;
+        let size = st.st_size.max(0) as u64;
+        // A `recipe.toml` too big to hold is refused before a byte of it is read.
+        if keep.is_some() && size > TOML_MAX as u64 {
+            return Err(format!("too big for a recipe.toml (over {})", crate::units::fmt_bytes(TOML_MAX as u64)));
+        }
+        let mut f = fs::File::from(fd);
+        let mut buf = Vec::new();
+        let over = self.from_reader(e, size, &mut f, keep.as_ref().map(|_| &mut buf))?;
+        if let Some(k) = keep {
+            if over {
+                return Err(format!("too big for a recipe.toml (over {})", crate::units::fmt_bytes(TOML_MAX as u64)));
+            }
+            *k = Some(buf);
+        }
+        Ok(())
+    }
+
+    fn finish(self, entries: Vec<Entry>) -> Result<Packed, String> {
+        let digest: [u8; 32] = self.hash.finalize().into();
+        let gz = self.tar.into_inner().map_err(|e| format!("the archive: {e}"))?;
+        let tar_gz = gz.finish().map_err(|e| format!("the archive: {e}"))?;
+        Ok(Packed { digest, tar_gz, entries })
+    }
+}
+
+/// The digest of entries already in the order of their paths' bytes (*The digest*), with their
+/// bytes in `content`.
+pub fn digest_entries(entries: &[Entry]) -> Result<[u8; 32], String> {
+    pack_entries(entries).map(|p| p.digest)
+}
+
+/// The upload's tar.gz of entries with their bytes in `content`: a directory entry `.recipe`
+/// (0755), then every entry as `.recipe/<path>` in the digest's order. A file with its bytes, a
+/// directory, a symlink with its target; modes `& 0o777`; the entries' mtimes. The same code as
+/// a directory's read makes it with.
+pub fn pack(entries: &[Entry]) -> Result<Vec<u8>, String> {
+    pack_entries(entries).map(|p| p.tar_gz)
+}
+
+pub fn pack_entries(entries: &[Entry]) -> Result<Packed, String> {
+    let mut s = Sink::new()?;
+    for e in entries {
+        match e.kind {
+            b'f' => {
+                s.from_reader(e, e.content.len() as u64, &mut e.content.as_slice(), None)
+                    .map_err(|why| format!("{}: {why}", String::from_utf8_lossy(&e.path)))?;
+            }
+            _ => s.try_other(e).map_err(|why| format!("{}: {why}", String::from_utf8_lossy(&e.path)))?,
+        }
+    }
+    s.finish(entries.to_vec())
+}
+
+// --- the bodies ---
+
+/// The create of the build's sandbox (step 4): only what the recipe gives, and never a task, env
+/// or narrow.
+pub fn create_body(r: &Recipe) -> Value {
+    let mut b = json!({"persistent": true, "snapshot_expiry_ms": r.keep_failed_ms, "profile": r.profile});
+    match &r.grant_set {
+        Some(s) => b["grant_set"] = json!(s),
+        None => b["grants"] = json!([]),
+    }
+    if let Some(v) = r.vcpus {
+        b["vcpus"] = json!(v);
+    }
+    if let Some((_, v)) = &r.mem {
+        b["mem_mib"] = json!(v);
+    }
+    if let Some((_, v)) = &r.disk {
+        b["disk_mib"] = json!(v);
+    }
+    if let Some((_, v)) = &r.timeout {
+        b["timeout_ms"] = json!(v);
+    }
+    if let Some(f) = &r.from {
+        b["source"] = json!({"environment": f});
+    }
+    b
+}
+
+/// The environment `PUT` (step 6): `sandbox` is always sent, `{}` when `[sandbox]` gives nothing.
+pub fn put_body(r: &Recipe, sandbox: &str, digest_hex: &str) -> Value {
+    let d = &r.sandbox;
+    let mut s = json!({});
+    if let Some(v) = &d.profile {
+        s["profile"] = json!(v);
+    }
+    if let Some(v) = &d.grants {
+        s["grants"] = json!(v);
+    }
+    if let Some(v) = &d.grant_set {
+        s["grant_set"] = json!(v);
+    }
+    if let Some(v) = d.vcpus {
+        s["vcpus"] = json!(v);
+    }
+    if let Some((_, v)) = &d.mem {
+        s["mem_mib"] = json!(v);
+    }
+    if let Some((_, v)) = &d.timeout {
+        s["timeout_ms"] = json!(v);
+    }
+    match &d.keep {
+        Keep::No => {}
+        Keep::Yes => s["persistent"] = json!(true),
+        Keep::For(_, ms) => {
+            s["persistent"] = json!(true);
+            s["snapshot_expiry_ms"] = json!(ms);
+        }
+    }
+    json!({"source": {"sandbox": sandbox}, "recipe": digest_hex, "sandbox": s})
+}
+
+/// `hostside environment save NAME BOX` with `[sandbox]` as its options: the line that finishes
+/// a build by hand.
+pub fn save_line(name: &str, sandbox: &str, d: &Defaults) -> String {
+    let mut parts: Vec<String> = vec!["hostside".into(), "environment".into(), "save".into(), quote(name), quote(sandbox)];
+    let mut opt = |flag: &str, value: Option<&str>| {
+        parts.push(flag.into());
+        if let Some(v) = value {
+            parts.push(quote(v));
+        }
+    };
+    if let Some(p) = &d.profile {
+        opt("--profile", Some(p));
+    }
+    match &d.grants {
+        Some(g) if g.is_empty() => opt("--no-grants", None),
+        Some(g) => g.iter().for_each(|x| opt("--grant", Some(x))),
+        None => {}
+    }
+    if let Some(s) = &d.grant_set {
+        opt("--grant-set", Some(s));
+    }
+    if let Some(v) = d.vcpus {
+        opt("--vcpus", Some(&v.to_string()));
+    }
+    if let Some((s, _)) = &d.mem {
+        opt("--mem", Some(s));
+    }
+    if let Some((s, _)) = &d.timeout {
+        opt("--timeout", Some(s));
+    }
+    match &d.keep {
+        Keep::No => {}
+        Keep::Yes => opt("--keep", None),
+        Keep::For(s, _) => {
+            opt("--keep", None);
+            opt("--keep-for", Some(s));
+        }
+    }
+    parts.join(" ")
+}
+
+/// A word for a shell: as it is when it holds nothing a shell reads, else in single quotes.
+fn quote(s: &str) -> String {
+    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-:@%+=,/".contains(&b)) {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    fn f(path: &str, mode: u16, content: &str) -> Entry {
+        Entry { kind: b'f', mode, path: path.into(), content: content.into(), mtime: 0 }
+    }
+    fn d(path: &str, mode: u16) -> Entry {
+        Entry { kind: b'd', mode, path: path.into(), content: vec![], mtime: 0 }
+    }
+    fn l(path: &str, target: &str) -> Entry {
+        Entry { kind: b'l', mode: 0, path: path.into(), content: target.into(), mtime: 0 }
+    }
+    fn hx(es: &[Entry]) -> String {
+        hex(&digest_entries(es).unwrap())
+    }
+
+    const RECIPE: &str = "setup = \"setup.sh\"\nprofile = \"deps-apt\"\n";
+    const SETUP: &str = "#!/bin/sh\nset -e\napt-get install -y sqlite3\n";
+
+    /// The directories of V1 to V7, as entry lists.
+    fn vectors() -> Vec<(&'static str, Vec<Entry>, &'static str)> {
+        let v1 = |toml_mode: u16, setup_mode: u16, link: &str| {
+            vec![d("lib", 0o755), l("lib/run", link), f("recipe.toml", toml_mode, RECIPE), f("setup.sh", setup_mode, SETUP)]
+        };
+        vec![
+            ("V0", vec![], "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+            ("V1", v1(0o644, 0o755, "../setup.sh"), "369b72807037306b763f101e6e0ce70bc46cb04491998ee95ab0fabf559a2899"),
+            ("V2", v1(0o640, 0o755, "../setup.sh"), "32873de2fd4fbc4e7b1e00bef01fa6fd9e31006916db79b9239afd7047169cf1"),
+            ("V3", v1(0o644, 0o644, "../setup.sh"), "78177090d5d538e92519da42dafed25545314e0b0b343213a4034c39e6ae2a97"),
+            ("V4", v1(0o644, 0o755, "../recipe.toml"), "41ed729fafbd77ea638f1d1919c9125b299a6ca99acea5bb7ee1d5c87d977462"),
+            ("V5", vec![f("ab", 0o644, "c")], "b89861fc0c7ff205ee110f7db90dffda64ff8e5ed220e47cfe6519035774e6de"),
+            ("V6", vec![f("a", 0o644, "bc")], "b627a7c6c43bfafe360d6c6ff5fb7ebbe8401840a6fe4009c3e9734fc39a788f"),
+            ("V7", vec![d("a", 0o755), f("a-b", 0o644, "2\n"), f("a/b", 0o644, "1\n")], "286bd8e30dedfc5dc05a21d273365e72e7cfd5872bfe1b2298973450ee2eabb2"),
+        ]
+    }
+
+    #[test]
+    fn digest_vectors_from_entries() {
+        for (name, entries, want) in vectors() {
+            assert_eq!(hx(&entries), want, "{name}");
+        }
+        // The two entries the page writes out in bytes.
+        let mut h = Sha256::new();
+        h.update(hex_bytes("64 01 ed 00 00 00 00 00 00 00 03 6c 69 62 00 00 00 00 00 00 00 00"));
+        let by_hand: [u8; 32] = h.finalize().into();
+        assert_eq!(digest_entries(&[d("lib", 0o755)]).unwrap(), by_hand);
+        let mut h = Sha256::new();
+        h.update(hex_bytes("6c 00 00 00 00 00 00 00 00 00 07 6c 69 62 2f 72 75 6e 00 00 00 00 00 00 00 0b 2e 2e 2f 73 65 74 75 70 2e 73 68"));
+        let by_hand: [u8; 32] = h.finalize().into();
+        assert_eq!(digest_entries(&[l("lib/run", "../setup.sh")]).unwrap(), by_hand);
+    }
+
+    fn hex_bytes(s: &str) -> Vec<u8> {
+        s.split_whitespace().map(|b| u8::from_str_radix(b, 16).unwrap()).collect()
+    }
+
+    #[test]
+    fn digest_changes_with_mode_target_and_a_moved_byte() {
+        let v: std::collections::HashMap<_, _> = vectors().into_iter().map(|(n, e, _)| (n, hx(&e))).collect();
+        // A read bit, the execute bits, a target: each a digest of its own.
+        assert_ne!(v["V1"], v["V2"]);
+        assert_ne!(v["V1"], v["V3"]);
+        assert_ne!(v["V1"], v["V4"]);
+        assert_ne!(v["V2"], v["V3"]);
+        // A byte moved between a path and its content.
+        assert_ne!(v["V5"], v["V6"]);
+        // The type is in it: a file and a directory of one name and mode differ.
+        assert_ne!(hx(&[f("x", 0o755, "")]), hx(&[d("x", 0o755)]));
+        // A symlink to a path and a file holding that path as its bytes differ.
+        assert_ne!(hx(&[l("x", "y")]), hx(&[f("x", 0, "y")]));
+    }
+
+    #[test]
+    fn digest_order_is_by_path_bytes() {
+        // `a`, `a-b`, `a/b`: `-` is 0x2D and `/` is 0x2F.
+        let v7 = &vectors()[7].1;
+        assert_eq!(v7.iter().map(|e| String::from_utf8_lossy(&e.path).into_owned()).collect::<Vec<_>>(), ["a", "a-b", "a/b"]);
+        // The order of a walk that finishes a directory first gives another hash.
+        let depth_first = vec![d("a", 0o755), f("a/b", 0o644, "1\n"), f("a-b", 0o644, "2\n")];
+        assert_ne!(hx(&depth_first), hx(v7));
+        // Bytes, unsigned: 0xFF after 0x7F.
+        let mut high = f("a", 0o644, "");
+        high.path = vec![0xff];
+        let low = f("z", 0o644, "");
+        let mut sorted = vec![high.clone(), low.clone()];
+        sorted.sort_by(|a, b| a.path.cmp(&b.path));
+        assert_eq!(sorted[0].path, b"z");
+    }
+
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// A fresh scratch directory under TMPDIR, with umask 0 for the modes the test sets.
+    fn scratch() -> std::path::PathBuf {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let p = std::env::temp_dir().join(format!("recipe-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    fn put(dir: &Path, rel: &str, mode: u32, content: &str) {
+        let p = dir.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, content).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn mkdir(dir: &Path, rel: &str, mode: u32) {
+        fs::create_dir_all(dir.join(rel)).unwrap();
+        fs::set_permissions(dir.join(rel), fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// V1 on disk.
+    fn v1(dir: &Path, toml_mode: u32, setup_mode: u32, link: &str) {
+        put(dir, "recipe.toml", toml_mode, RECIPE);
+        put(dir, "setup.sh", setup_mode, SETUP);
+        mkdir(dir, "lib", 0o755);
+        symlink(link, dir.join("lib/run")).unwrap();
+    }
+
+    /// The digest of a directory as the walk and the read make it (the checks of `recipe.toml`
+    /// come after it).
+    fn dir_digest(dir: &Path) -> String {
+        let flag = Arc::new(AtomicBool::new(false));
+        let seen = flag.clone();
+        let t = tree(dir, &|_| {}, &move |fd| list(fd, &seen), &flag).unwrap();
+        assert!(t.problems.is_empty(), "{:?}", t.problems);
+        hex(&t.sink.finish(t.nodes).unwrap().digest)
+    }
+
+    #[test]
+    fn digest_vectors_from_a_directory() {
+        let want: std::collections::HashMap<_, _> = vectors().into_iter().map(|(n, _, h)| (n, h)).collect();
+        for (name, setup_mode, toml_mode, link) in [
+            ("V1", 0o755, 0o644, "../setup.sh"),
+            ("V2", 0o755, 0o640, "../setup.sh"),
+            ("V3", 0o644, 0o644, "../setup.sh"),
+            ("V4", 0o755, 0o644, "../recipe.toml"),
+        ] {
+            let dir = scratch();
+            v1(&dir, toml_mode, setup_mode, link);
+            // V3 has no executable setup: the digest is of the walk, which the checks come after.
+            assert_eq!(dir_digest(&dir), want[name], "{name}");
+        }
+        // V0, V5, V6 and V7.
+        assert_eq!(dir_digest(&scratch()), want["V0"]);
+        for (name, files) in [("V5", vec![("ab", "c")]), ("V6", vec![("a", "bc")])] {
+            let dir = scratch();
+            for (p, c) in files {
+                put(&dir, p, 0o644, c);
+            }
+            assert_eq!(dir_digest(&dir), want[name], "{name}");
+        }
+        let dir = scratch();
+        mkdir(&dir, "a", 0o755);
+        put(&dir, "a/b", 0o644, "1\n");
+        put(&dir, "a-b", 0o644, "2\n");
+        assert_eq!(dir_digest(&dir), want["V7"]);
+    }
+
+    #[test]
+    fn tree_refuses_a_fifo_and_links_that_leave() {
+        let base = scratch();
+        let dir = base.join("rust-web");
+        fs::create_dir(&dir).unwrap();
+        v1(&dir, 0o644, 0o755, "../setup.sh");
+        let shown = dir.display().to_string();
+        let one = |setup: &dyn Fn(&Path)| -> Vec<String> {
+            let d = scratch();
+            let d = d.join("rust-web");
+            fs::create_dir(&d).unwrap();
+            v1(&d, 0o644, 0o755, "../setup.sh");
+            setup(&d);
+            match read(&d, "rust-web") {
+                Ok(_) => vec![],
+                Err(p) => p.into_iter().map(|l| l.replace(&d.display().to_string(), "rust-web")).collect(),
+            }
+        };
+        assert!(read(&dir, "rust-web").is_ok(), "V1 is taken: {shown}");
+        let out = "a symlink that leads out of the recipe directory";
+        assert_eq!(one(&|d| symlink("/etc/passwd", d.join("abs")).unwrap()), [format!("rust-web/abs: {out}")]);
+        assert_eq!(one(&|d| symlink("../../x", d.join("up")).unwrap()), [format!("rust-web/up: {out}")]);
+        assert_eq!(one(&|d| { mkdir(d, "a", 0o755); symlink("../../x", d.join("a/up")).unwrap() }), [format!("rust-web/a/up: {out}")]);
+        // Lexically out, though on the host it lands inside.
+        assert_eq!(one(&|d| { mkdir(d, "a", 0o755); symlink("../../rust-web/setup.sh", d.join("a/b")).unwrap() }), [format!("rust-web/a/b: {out}")]);
+        // Climbing and coming back in is out too, once it is above the directory.
+        assert_eq!(one(&|d| symlink("../rust-web/setup.sh", d.join("x")).unwrap()), [format!("rust-web/x: {out}")]);
+        // Taken: a link that stays inside, however it gets there; and a dangling one.
+        assert!(one(&|d| symlink("lib/../setup.sh", d.join("ok")).unwrap()).is_empty());
+        assert!(one(&|d| symlink("nowhere", d.join("dangling")).unwrap()).is_empty());
+        // A fifo.
+        let fifo = |d: &Path| {
+            let c = std::ffi::CString::new(d.join("pipe").as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
+        };
+        assert_eq!(one(&fifo), ["rust-web/pipe: not a file, a directory or a symlink"]);
+        // A dangling link inside is hashed, as a link.
+        let d = scratch();
+        v1(&d, 0o644, 0o755, "../setup.sh");
+        symlink("nowhere", d.join("dangling")).unwrap();
+        let (_, es) = read(&d, "x").unwrap();
+        let e = es.entries.iter().find(|e| e.path == b"dangling").unwrap();
+        assert_eq!((e.kind, e.content.as_slice()), (b'l', b"nowhere".as_slice()));
+    }
+
+    #[test]
+    fn tree_regular_files_and_one_read() {
+        let msg = |r: Result<(Recipe, Packed), Vec<String>>| r.map(|_| ()).unwrap_err().join("\n");
+        // `recipe.toml` a symlink.
+        let d = scratch();
+        put(&d, "real.toml", 0o644, RECIPE);
+        put(&d, "setup.sh", 0o755, SETUP);
+        symlink("real.toml", d.join("recipe.toml")).unwrap();
+        assert!(msg(read(&d, "x")).contains("recipe.toml: not a regular file of the directory"));
+        // `setup` a symlink.
+        let d = scratch();
+        put(&d, "recipe.toml", 0o644, RECIPE);
+        put(&d, "real.sh", 0o755, SETUP);
+        symlink("real.sh", d.join("setup.sh")).unwrap();
+        assert!(msg(read(&d, "x")).contains("recipe.toml: setup: setup.sh is not a regular file of the directory"), "{}", msg(read(&d, "x")));
+        // `setup` under a symlinked directory.
+        let d = scratch();
+        put(&d, "recipe.toml", 0o644, "setup = \"bin/setup.sh\"\nprofile = \"p\"\n");
+        put(&d, "real/setup.sh", 0o755, SETUP);
+        symlink("real", d.join("bin")).unwrap();
+        assert!(msg(read(&d, "x")).contains("setup: bin/setup.sh is not a regular file"), "{}", msg(read(&d, "x")));
+        // A hard link is two files; a setuid file is hashed as its nine bits.
+        let d = scratch();
+        v1(&d, 0o644, 0o755, "../setup.sh");
+        fs::hard_link(d.join("setup.sh"), d.join("again.sh")).unwrap();
+        put(&d, "suid", 0o4755, "x");
+        let (_, es) = read(&d, "x").unwrap();
+        let find = |p: &str| es.entries.iter().find(|e| e.path == p.as_bytes()).unwrap().clone();
+        assert_eq!(find("again.sh").mode, find("setup.sh").mode);
+        assert_eq!(find("suid").mode, 0o755);
+        let d2 = scratch();
+        v1(&d2, 0o644, 0o755, "../setup.sh");
+        put(&d2, "again.sh", 0o755, SETUP);
+        put(&d2, "suid", 0o755, "x");
+        assert_eq!(es.digest, read(&d2, "x").unwrap().1.digest, "a hard link is a file of its own, and the setuid bit is not in the digest");
+        // Not a directory; a symlink to one is followed.
+        let d = scratch();
+        put(&d, "file", 0o644, "x");
+        assert_eq!(read(&d.join("file"), "x").map(|_| ()).unwrap_err(), [format!("{}/file: not a directory", d.display())]);
+        let r = scratch();
+        let real = r.join("real");
+        fs::create_dir(&real).unwrap();
+        v1(&real, 0o644, 0o755, "../setup.sh");
+        symlink("real", r.join("link")).unwrap();
+        assert!(read(&r.join("link"), "x").is_ok());
+    }
+
+    #[test]
+    fn pack_matches_the_entries() {
+        let d = scratch();
+        v1(&d, 0o644, 0o755, "../setup.sh");
+        put(&d, "files/nginx.conf", 0o600, "worker 1;\n");
+        let (_, packed) = read(&d, "x").unwrap();
+        let gz = packed.tar_gz.clone();
+        let es = packed.entries.clone();
+        let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(gz.as_slice()));
+        let mut seen = Vec::new();
+        for e in ar.entries().unwrap() {
+            let mut e = e.unwrap();
+            let path = e.path().unwrap().to_string_lossy().trim_end_matches('/').to_string();
+            let kind = e.header().entry_type();
+            let mode = e.header().mode().unwrap();
+            let target = e.link_name().unwrap().map(|t| t.to_string_lossy().into_owned());
+            let mut body = Vec::new();
+            e.read_to_end(&mut body).unwrap();
+            seen.push((path, kind, mode, target, body));
+        }
+        assert_eq!((seen[0].0.as_str(), seen[0].1, seen[0].2), (".recipe", tar::EntryType::Directory, 0o755));
+        assert_eq!(seen.len(), es.len() + 1);
+        for (got, want) in seen[1..].iter().zip(&es) {
+            assert_eq!(got.0, format!(".recipe/{}", String::from_utf8_lossy(&want.path)));
+            match want.kind {
+                b'f' => assert_eq!((got.1, got.2, &got.4), (tar::EntryType::Regular, want.mode as u32, &fs::read(d.join(String::from_utf8_lossy(&want.path).as_ref())).unwrap())),
+                b'd' => assert_eq!((got.1, got.2), (tar::EntryType::Directory, want.mode as u32)),
+                _ => assert_eq!((got.1, got.3.as_deref()), (tar::EntryType::Symlink, Some(String::from_utf8_lossy(&want.content).as_ref()))),
+            }
+        }
+        // Unpacked and walked again: the same digest.
+        let out = scratch();
+        let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(gz.as_slice()));
+        ar.set_preserve_permissions(true);
+        ar.unpack(&out).unwrap();
+        let (_, again) = read(&out.join(".recipe"), "x").unwrap();
+        // The root's own mode is fixed (0755) and not in the digest.
+        assert_eq!(again.digest, packed.digest);
+    }
+
+    fn table(toml: &str) -> Vec<String> {
+        let entries = [f("setup.sh", 0o755, "#!/bin/sh\n"), f("plain", 0o644, ""), l("link", "setup.sh"), d("dir", 0o755)];
+        match parse(toml, "rust-web", &entries, &[]) {
+            Ok(_) => vec![],
+            Err(p) => p,
+        }
+    }
+
+    #[test]
+    fn recipe_refusals() {
+        let ok = "setup = \"setup.sh\"\nprofile = \"p\"\n";
+        let with = |extra: &str| format!("{ok}{extra}\n");
+        for (toml, want) in [
+            (with("mem = 1536"), "recipe.toml: mem: a size is a string, such as \"1536M\""),
+            (with("disk = 8"), "recipe.toml: disk: a size is a string, such as \"1536M\""),
+            (with("timeout = 20"), "recipe.toml: timeout: a duration is a string, such as \"20m\""),
+            (with("keep_failed = true"), "recipe.toml: keep_failed: a duration is a string, such as \"20m\""),
+            (with("vcpus = 0"), "recipe.toml: vcpus: a whole number, 1 or more"),
+            (with("vcpus = \"2\""), "recipe.toml: vcpus: a whole number, 1 or more"),
+            (with("vcpus = -1"), "recipe.toml: vcpus: a whole number, 1 or more"),
+            (with("mem = \"0\""), "recipe.toml: mem: \"0\": a whole number of MiB, more than zero (examples: 512, 512M, 2G)"),
+            (with("mem = \"1.5M\""), "recipe.toml: mem: \"1.5M\": a whole number of MiB, more than zero (examples: 512, 512M, 2G)"),
+            (with("mem = \"lots\""), "recipe.toml: mem: \"lots\" is not a size (examples: 512M, 2G, 1.5GiB, 4096)"),
+            (with("timeout = \"0s\""), "recipe.toml: timeout: \"0s\": a duration must be more than zero"),
+            (with("timeout = \"soon\""), "recipe.toml: timeout: \"soon\" is not a duration (examples: 90, 30s, 5m, 1h30m, 500ms)"),
+            (with("frob = 1"), "recipe.toml: frob: not a key of a recipe"),
+            (with("[frob]\nx = 1"), "recipe.toml: frob: not a key of a recipe"),
+            (with("[sandbox]\ndisk = \"8G\""), "recipe.toml: sandbox.disk: not a key of a recipe"),
+            (with("[sandbox]\nenv = {}"), "recipe.toml: sandbox.env: not a key of a recipe"),
+            (with("from = \"Rust\""), "recipe.toml: from: not an environment's name (1 to 40 of a-z, 0-9 and -, starting with a letter or a digit)"),
+            (with("from = \"rust-web\""), "recipe.toml: from: an environment is not built on itself"),
+            (with("from = 3"), "recipe.toml: from: a string, an environment of yours, such as \"rust-base\""),
+            (with("[sandbox]\ngrants = []\ngrant_set = \"read\""), "recipe.toml: sandbox.grants: grants and grant_set are one choice: name one of them"),
+            (with("[sandbox]\ngrants = [1]"), "recipe.toml: sandbox.grants: a list of strings, your grant names ([] for none)"),
+            (with("[sandbox]\nkeep = 7"), "recipe.toml: sandbox.keep: false, true or a duration, such as \"7d\""),
+            (with("[sandbox]\nkeep = \"0\""), "recipe.toml: sandbox.keep: \"0\": a duration must be more than zero"),
+            (with("profiles = [\"a\"]"), &format!("recipe.toml: profiles: {PROFILES}")),
+            (with("[sandbox]\nprofiles = [\"a\"]"), &format!("recipe.toml: sandbox.profiles: {PROFILES}")),
+            ("profile = \"p\"\n".into(), "recipe.toml: setup: required: a path inside the directory, such as \"setup.sh\""),
+            ("setup = \"setup.sh\"\n".into(), "recipe.toml: profile: required: a profile of yours, such as \"deps-rust\""),
+            ("setup = 1\nprofile = \"p\"\n".into(), "recipe.toml: setup: a string, a path inside the directory, such as \"setup.sh\""),
+        ] {
+            assert_eq!(table(&toml), [want], "{toml}");
+        }
+        // setup: its rule, its entry, its owner's execute bit.
+        let rule = "a path inside the directory, its parts joined by /, none empty, . or ..";
+        for bad in ["", "/setup.sh", "./setup.sh", "a//b", "a/../setup.sh", "setup.sh/", "../x"] {
+            assert_eq!(table(&format!("setup = {bad:?}\nprofile = \"p\"\n")), [format!("recipe.toml: setup: {rule}")], "{bad}");
+        }
+        for (s, why) in [
+            ("plain", "plain is not executable by its owner (chmod u+x)"),
+            ("link", "link is not a regular file of the directory (a symlink, or a path through one, is not)"),
+            ("dir", "dir is not a regular file of the directory (a symlink, or a path through one, is not)"),
+            ("nope", "nope is not a regular file of the directory (a symlink, or a path through one, is not)"),
+        ] {
+            assert_eq!(table(&format!("setup = {s:?}\nprofile = \"p\"\n")), [format!("recipe.toml: setup: {why}")], "{s}");
+        }
+        // Several problems in one file: every line, in the keys' alphabetical order (a TOML table is read sorted).
+        let all = table("setup = \"setup.sh\"\nprofile = 1\nvcpus = 0\nmem = 5\nfrob = 1\n[sandbox]\ndisk = \"1G\"\n");
+        assert_eq!(all.len(), 5, "{all:?}");
+        // Not TOML: the parser's line and message.
+        let bad = table("setup = \n");
+        assert_eq!(bad.len(), 1);
+        assert!(bad[0].starts_with("recipe.toml: line 1, column "), "{bad:?}");
+    }
+
+    #[test]
+    fn recipe_reads_the_docs_example() {
+        let toml = "from = \"rust-base\"\nsetup = \"setup.sh\"\nprofile = \"deps-rust\"\nvcpus = 2\nmem = \"1536M\"\ndisk = \"8G\"\ntimeout = \"20m\"\nkeep_failed = \"24h\"\n\n[sandbox]\nprofile = \"deps-rust\"\ngrants = []\nmem = \"1536M\"\nkeep = \"7d\"\n";
+        let r = parse(toml, "rust-web", &[f("setup.sh", 0o755, "")], &[]).unwrap();
+        assert_eq!(r.from.as_deref(), Some("rust-base"));
+        assert_eq!((r.vcpus, r.mem.clone(), r.disk.clone(), r.timeout.clone()), (Some(2), Some(("1536M".into(), 1536)), Some(("8G".into(), 8192)), Some(("20m".into(), 1_200_000))));
+        assert_eq!(r.keep_failed_ms, 86_400_000);
+        assert_eq!(r.sandbox.keep, Keep::For("7d".into(), 604_800_000));
+        assert_eq!(r.sandbox.grants, Some(vec![]));
+    }
+
+    fn recipe(toml: &str) -> Recipe {
+        parse(toml, "rust-web", &[f("setup.sh", 0o755, "")], &[]).unwrap_or_else(|p| panic!("{p:?}"))
+    }
+
+    #[test]
+    fn recipe_maps_to_bodies() {
+        let docs = recipe("setup = \"setup.sh\"\nprofile = \"deps-rust\"\nmem = \"1536M\"\ndisk = \"8G\"\nvcpus = 2\ntimeout = \"20m\"\n[sandbox]\nprofile = \"deps-rust\"\ngrants = []\nmem = \"1536M\"\nkeep = \"7d\"\n");
+        assert_eq!(
+            create_body(&docs),
+            json!({"persistent": true, "snapshot_expiry_ms": 86_400_000, "profile": "deps-rust", "grants": [],
+                   "vcpus": 2, "mem_mib": 1536, "disk_mib": 8192, "timeout_ms": 1_200_000})
+        );
+        let digest = "369b72807037306b763f101e6e0ce70bc46cb04491998ee95ab0fabf559a2899";
+        assert_eq!(
+            put_body(&docs, "sw-dev-14", digest),
+            json!({"source": {"sandbox": "sw-dev-14"}, "recipe": digest,
+                   "sandbox": {"profile": "deps-rust", "grants": [], "mem_mib": 1536, "persistent": true, "snapshot_expiry_ms": 604_800_000}})
+        );
+        // A minimal recipe: nothing but what it states, `"grants": []`, and `"sandbox": {}`.
+        let min = recipe("setup = \"setup.sh\"\nprofile = \"p\"\n");
+        assert_eq!(create_body(&min), json!({"persistent": true, "snapshot_expiry_ms": 86_400_000, "profile": "p", "grants": []}));
+        assert_eq!(put_body(&min, "b", digest), json!({"source": {"sandbox": "b"}, "recipe": digest, "sandbox": {}}));
+        // `from`, and a grant set in place of `"grants": []`, never both; keep_failed in ms.
+        let from = recipe("setup = \"setup.sh\"\nprofile = \"p\"\nfrom = \"rust-base\"\ngrant_set = \"read\"\nkeep_failed = \"2h\"\n");
+        assert_eq!(
+            create_body(&from),
+            json!({"persistent": true, "snapshot_expiry_ms": 7_200_000, "profile": "p", "grant_set": "read", "source": {"environment": "rust-base"}})
+        );
+        // Each form of keep.
+        let keep = |k: &str| put_body(&recipe(&format!("setup = \"setup.sh\"\nprofile = \"p\"\n[sandbox]\nkeep = {k}\n")), "b", digest)["sandbox"].clone();
+        assert_eq!(keep("false"), json!({}));
+        assert_eq!(keep("true"), json!({"persistent": true}));
+        assert_eq!(keep("\"2d\""), json!({"persistent": true, "snapshot_expiry_ms": 172_800_000}));
+        let sets = put_body(&recipe("setup = \"setup.sh\"\nprofile = \"p\"\n[sandbox]\ngrant_set = \"read\"\nvcpus = 4\ntimeout = \"1h\"\n"), "b", digest);
+        assert_eq!(sets["sandbox"], json!({"grant_set": "read", "vcpus": 4, "timeout_ms": 3_600_000}));
+        for body in [create_body(&docs), create_body(&from)] {
+            for k in ["task", "env", "narrow"] {
+                assert!(body.get(k).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn save_line_carries_the_defaults() {
+        let docs = recipe("setup = \"setup.sh\"\nprofile = \"deps-rust\"\n[sandbox]\nprofile = \"deps-rust\"\ngrants = []\nmem = \"1536M\"\nkeep = \"7d\"\n");
+        assert_eq!(
+            save_line("rust-web", "sw-dev-14", &docs.sandbox),
+            "hostside environment save rust-web sw-dev-14 --profile deps-rust --no-grants --mem 1536M --keep --keep-for 7d"
+        );
+        let bare = Defaults::default();
+        assert_eq!(save_line("e", "b", &bare), "hostside environment save e b");
+        let all = Defaults {
+            profile: Some("p".into()),
+            grants: Some(vec!["gh.read".into(), "gh.write".into()]),
+            grant_set: None,
+            vcpus: Some(2),
+            mem: Some(("1.5GiB".into(), 1536)),
+            timeout: Some(("1h30m".into(), 5_400_000)),
+            keep: Keep::Yes,
+        };
+        assert_eq!(
+            save_line("e", "b", &all),
+            "hostside environment save e b --profile p --grant gh.read --grant gh.write --vcpus 2 --mem 1.5GiB --timeout 1h30m --keep"
+        );
+        let set = Defaults { grant_set: Some("read".into()), ..Defaults::default() };
+        assert_eq!(save_line("e", "b", &set), "hostside environment save e b --grant-set read");
+        // A word a shell would read is quoted.
+        let odd = Defaults { profile: Some("a b'c".into()), ..Defaults::default() };
+        assert_eq!(save_line("e", "b", &odd), "hostside environment save e b --profile 'a b'\\''c'");
+    }
+
+    // --- the walk and the read, against real directories (review K2 to K9) ---
+
+    fn root() -> bool {
+        unsafe { libc::geteuid() == 0 }
+    }
+
+    fn lines_of(d: &Path) -> Vec<String> {
+        match read(d, "x") {
+            Ok(_) => vec![],
+            Err(p) => p.into_iter().map(|l| l.replace(&d.display().to_string(), "DIR")).collect(),
+        }
+    }
+
+    fn outside(content: &str) -> std::path::PathBuf {
+        let o = scratch().join("outside");
+        fs::write(&o, content).unwrap();
+        o
+    }
+
+    /// K2: a file swapped for a symlink between the walk and the read is not followed.
+    #[test]
+    fn a_file_swapped_for_a_symlink_is_not_followed() {
+        let d = scratch();
+        v1(&d, 0o644, 0o755, "../setup.sh");
+        let secret = outside(&SETUP.to_uppercase());
+        let p = d.join("setup.sh");
+        let r = read_with(&d, "x", &|path| {
+            if path.ends_with("setup.sh") {
+                fs::remove_file(&p).unwrap();
+                symlink(&secret, &p).unwrap();
+            }
+        });
+        assert_eq!(r.map(|_| ()).unwrap_err(), [format!("{}/setup.sh: changed while it was read; build again", d.display())]);
+    }
+
+    /// K2: a file swapped for a FIFO does not block the read.
+    #[test]
+    fn a_file_swapped_for_a_fifo_does_not_block() {
+        let d = scratch();
+        v1(&d, 0o644, 0o755, "../setup.sh");
+        let p = d.join("setup.sh");
+        let r = read_with(&d, "x", &|path| {
+            if path.ends_with("setup.sh") {
+                fs::remove_file(&p).unwrap();
+                let c = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+                assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o755) }, 0);
+            }
+        });
+        assert_eq!(r.map(|_| ()).unwrap_err(), [format!("{}/setup.sh: changed while it was read; build again", d.display())]);
+    }
+
+    /// K2: a directory swapped for a symlink between the walk and the read is not descended.
+    #[test]
+    fn a_directory_swapped_for_a_symlink_is_not_descended() {
+        let d = scratch();
+        v1(&d, 0o644, 0o755, "../setup.sh");
+        put(&d, "sub/inner.txt", 0o644, "inside\n");
+        let out = scratch().join("elsewhere");
+        fs::create_dir(&out).unwrap();
+        fs::write(out.join("inner.txt"), "xnside\n").unwrap();
+        let sub = d.join("sub");
+        let moved = d.join("sub-moved-away");
+        let r = read_with(&d, "x", &|path| {
+            if path.ends_with("sub/inner.txt") {
+                fs::rename(&sub, &moved).unwrap();
+                symlink(&out, &sub).unwrap();
+            }
+        });
+        assert_eq!(r.map(|_| ()).unwrap_err(), [format!("{}/sub/inner.txt: changed while it was read; build again", d.display())]);
+    }
+
+    /// K3: the read takes the length from the handle: a file that grew, or came up short, while
+    /// it was read is "changed while it was read".
+    #[test]
+    fn a_file_that_grows_or_comes_up_short_is_changed_while_it_was_read() {
+        let e = f("a", 0o644, "");
+        let mut sink = Sink::new().unwrap();
+        let err = sink.from_reader(&e, 5, &mut std::io::Cursor::new(b"abcdefghij".to_vec()), None).unwrap_err();
+        assert_eq!(err, "changed while it was read; build again");
+        let mut sink = Sink::new().unwrap();
+        let err = sink.from_reader(&e, 5, &mut std::io::Cursor::new(b"abc".to_vec()), None).unwrap_err();
+        assert_eq!(err, "changed while it was read; build again");
+        let mut sink = Sink::new().unwrap();
+        assert_eq!(sink.from_reader(&e, 5, &mut std::io::Cursor::new(b"abcde".to_vec()), None), Ok(false));
+    }
+
+    /// K3: an unreadable file of a size no memory holds is its problem line, not an allocation.
+    #[test]
+    fn an_unreadable_sparse_file_is_a_line_and_not_an_abort() {
+        if root() {
+            return;
+        }
+        let d = scratch();
+        v1(&d, 0o644, 0o755, "../setup.sh");
+        put(&d, "big", 0o000, "");
+        fs::OpenOptions::new().write(true).open(d.join("big")).ok();
+        let f = fs::File::create(d.join("tmp-big")).unwrap();
+        f.set_len(1 << 40).unwrap();
+        drop(f);
+        fs::rename(d.join("tmp-big"), d.join("big")).unwrap();
+        fs::set_permissions(d.join("big"), fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(lines_of(&d), ["DIR/big: Permission denied (os error 13)"]);
+    }
+
+    fn peak_kib() -> u64 {
+        let s = fs::read_to_string("/proc/self/status").unwrap();
+        s.lines().find(|l| l.starts_with("VmHWM:")).and_then(|l| l.split_whitespace().nth(1)).and_then(|n| n.parse().ok()).unwrap()
+    }
+
+    /// K3, K7: a sparse file is read in pieces: memory is the packed size, not the file's.
+    #[test]
+    fn a_large_sparse_file_is_read_in_pieces() {
+        let d = scratch();
+        v1(&d, 0o644, 0o755, "../setup.sh");
+        let big = fs::File::create(d.join("big")).unwrap();
+        big.set_len(64 << 20).unwrap();
+        drop(big);
+        let before = peak_kib();
+        let (_, packed) = read(&d, "x").unwrap();
+        let grew = peak_kib().saturating_sub(before);
+        assert!(packed.tar_gz.len() < 8 << 20, "zeros pack small: {}", packed.tar_gz.len());
+        assert!(grew < 32 << 10, "peak memory grew by {grew} KiB for a 64 MiB file");
+    }
+
+    /// K4: an error part-way through a listing is an error, as `list` reports it (a directory
+    /// that cannot be opened is one too).
+    #[test]
+    fn an_unreadable_directory_is_one_line() {
+        if root() {
+            return;
+        }
+        let d = scratch();
+        v1(&d, 0o644, 0o755, "../setup.sh");
+        mkdir(&d, "locked", 0o000);
+        let got = lines_of(&d);
+        fs::set_permissions(d.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(got, ["DIR/locked: Permission denied (os error 13)"]);
+    }
+
+    /// K5: an unreadable `recipe.toml`, or DIR, is one line of its own.
+    #[test]
+    fn an_unreadable_recipe_toml_or_dir_is_one_line() {
+        if root() {
+            return;
+        }
+        let d = scratch();
+        v1(&d, 0o000, 0o755, "../setup.sh");
+        assert_eq!(lines_of(&d), ["DIR/recipe.toml: Permission denied (os error 13)"]);
+        let d = scratch();
+        v1(&d, 0o644, 0o755, "../setup.sh");
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o000)).unwrap();
+        let got = lines_of(&d);
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(got, ["DIR: Permission denied (os error 13)"]);
+    }
+
+    /// K6: a tree 1,500 deep is read on a small stack.
+    #[test]
+    fn a_deep_tree_does_not_use_the_call_stack() {
+        let d = scratch();
+        let mut deep = d.clone();
+        for _ in 0..1500 {
+            deep.push("a");
+        }
+        fs::create_dir_all(&deep).unwrap();
+        let got = std::thread::Builder::new().stack_size(512 << 10).spawn(move || lines_of(&d)).unwrap().join().unwrap();
+        assert_eq!(got, ["DIR/recipe.toml: not a regular file of the directory"]);
+    }
+
+    /// K9: a trailing slash on DIR does not double the slash in a line.
+    #[test]
+    fn a_trailing_slash_on_dir_is_not_doubled() {
+        let d = scratch();
+        v1(&d, 0o644, 0o755, "../setup.sh");
+        symlink("/etc/passwd", d.join("abs")).unwrap();
+        let with = std::path::PathBuf::from(format!("{}/", d.display()));
+        let p = read(&with, "x").map(|_| ()).unwrap_err();
+        assert_eq!(p, [format!("{}/abs: a symlink that leads out of the recipe directory", d.display())]);
+        let f = scratch().join("file");
+        fs::write(&f, "x").unwrap();
+        assert_eq!(read(&f, "x").map(|_| ()).unwrap_err(), [format!("{}: not a directory", f.display())]);
+    }
+
+    /// K8: what the walk takes from a real directory.
+    #[test]
+    fn the_walk_takes_odd_names_modes_and_loops() {
+        let d = scratch();
+        v1(&d, 0o644, 0o755, "../setup.sh");
+        put(&d, ".hidden", 0o600, "h");
+        put(&d, "empty", 0o644, "");
+        put(&d, "setgid", 0o2755, "g");
+        put(&d, "sticky-file", 0o1644, "t");
+        mkdir(&d, "sticky-dir", 0o1777);
+        let odd = std::ffi::OsStr::from_bytes(b"odd-\xff-name");
+        fs::write(d.join(odd), "o").unwrap();
+        mkdir(&d, "a", 0o755);
+        symlink("..", d.join("a/loop")).unwrap();
+        let sock = std::os::unix::net::UnixListener::bind(d.join("sock"));
+        let (_, packed) = match read(&d, "x") {
+            Ok(x) => x,
+            Err(p) => {
+                // The socket is refused; take it away and read again.
+                assert_eq!(p, [format!("{}/sock: not a file, a directory or a symlink", d.display())]);
+                drop(sock);
+                fs::remove_file(d.join("sock")).unwrap();
+                read(&d, "x").unwrap()
+            }
+        };
+        let get = |p: &[u8]| packed.entries.iter().find(|e| e.path == p).unwrap_or_else(|| panic!("{}", String::from_utf8_lossy(p)));
+        assert_eq!(get(b".hidden").mode, 0o600);
+        assert_eq!(get(b"empty").kind, b'f');
+        assert_eq!(get(b"setgid").mode, 0o755, "the setgid bit is not one of the nine");
+        assert_eq!(get(b"sticky-file").mode, 0o644);
+        assert_eq!(get(b"sticky-dir").mode, 0o777);
+        assert_eq!(get(b"odd-\xff-name").kind, b'f');
+        assert_eq!(get(b"a/loop").content, b"..");
+        // The loop is stored as a link and not followed: its digest is the same twice.
+        assert_eq!(read(&d, "x").unwrap().1.digest, packed.digest);
+    }
+
+    /// K8: a socket in the directory is refused.
+    #[test]
+    fn a_socket_is_refused() {
+        let d = scratch();
+        v1(&d, 0o644, 0o755, "../setup.sh");
+        let _s = std::os::unix::net::UnixListener::bind(d.join("sock")).unwrap();
+        assert_eq!(lines_of(&d), ["DIR/sock: not a file, a directory or a symlink"]);
+    }
+
+    /// K8: the mtimes are not in the digest.
+    #[test]
+    fn an_mtime_is_not_in_the_digest() {
+        let a = scratch();
+        v1(&a, 0o644, 0o755, "../setup.sh");
+        let b = scratch();
+        v1(&b, 0o644, 0o755, "../setup.sh");
+        let t = std::ffi::CString::new(b.join("setup.sh").as_os_str().as_bytes()).unwrap();
+        let times = [libc::timespec { tv_sec: 1_000_000, tv_nsec: 0 }, libc::timespec { tv_sec: 1_000_000, tv_nsec: 0 }];
+        assert_eq!(unsafe { libc::utimensat(libc::AT_FDCWD, t.as_ptr(), times.as_ptr(), 0) }, 0);
+        assert_eq!(read(&a, "x").unwrap().1.digest, read(&b, "x").unwrap().1.digest);
+    }
+
+    /// K8: `recipe.toml` missing, a directory, not UTF-8; DIR a file.
+    #[test]
+    fn recipe_toml_that_is_not_a_file_of_text() {
+        let nope = "DIR/recipe.toml: not a regular file of the directory";
+        let d = scratch();
+        put(&d, "setup.sh", 0o755, SETUP);
+        assert_eq!(lines_of(&d), [nope]);
+        let d = scratch();
+        put(&d, "setup.sh", 0o755, SETUP);
+        mkdir(&d, "recipe.toml", 0o755);
+        assert_eq!(lines_of(&d), [nope]);
+        let d = scratch();
+        put(&d, "setup.sh", 0o755, SETUP);
+        fs::write(d.join("recipe.toml"), b"setup = \"\xff\"").unwrap();
+        assert_eq!(lines_of(&d), ["recipe.toml: not UTF-8 text"]);
+        // The directory's own problems come before `recipe.toml`'s.
+        let d = scratch();
+        put(&d, "setup.sh", 0o755, SETUP);
+        put(&d, "recipe.toml", 0o644, "setup = \"setup.sh\"\n");
+        symlink("/etc/passwd", d.join("abs")).unwrap();
+        assert_eq!(
+            lines_of(&d),
+            ["DIR/abs: a symlink that leads out of the recipe directory", "recipe.toml: profile: required: a profile of yours, such as \"deps-rust\""]
+        );
+    }
+
+    /// K8: `setup`'s mode and place.
+    #[test]
+    fn setup_needs_its_owners_execute_bit_and_may_be_in_a_subdirectory() {
+        let d = scratch();
+        put(&d, "recipe.toml", 0o644, "setup = \"setup.sh\"\nprofile = \"p\"\n");
+        put(&d, "setup.sh", 0o655, SETUP);
+        assert_eq!(lines_of(&d), ["recipe.toml: setup: setup.sh is not executable by its owner (chmod u+x)"]);
+        let d = scratch();
+        put(&d, "recipe.toml", 0o644, "setup = \"scripts/setup.sh\"\nprofile = \"p\"\n");
+        put(&d, "scripts/setup.sh", 0o700, SETUP);
+        assert!(read(&d, "x").is_ok());
+        // Unreadable: its own line only.
+        if !root() {
+            let d = scratch();
+            put(&d, "recipe.toml", 0o644, "setup = \"setup.sh\"\nprofile = \"p\"\n");
+            put(&d, "setup.sh", 0o000, SETUP);
+            fs::set_permissions(d.join("setup.sh"), fs::Permissions::from_mode(0o000)).unwrap();
+            assert_eq!(lines_of(&d), ["DIR/setup.sh: Permission denied (os error 13)"]);
+        }
+    }
+
+    /// K8: the exact order of several problems.
+    #[test]
+    fn problems_come_in_the_walks_order_then_the_keys() {
+        let all = table("setup = \"setup.sh\"\nprofile = 1\nvcpus = 0\nmem = 5\nfrob = 1\n[sandbox]\ndisk = \"1G\"\n");
+        assert_eq!(
+            all,
+            [
+                "recipe.toml: frob: not a key of a recipe",
+                "recipe.toml: mem: a size is a string, such as \"1536M\"",
+                "recipe.toml: profile: a string, a profile of yours, such as \"deps-rust\"",
+                "recipe.toml: sandbox.disk: not a key of a recipe",
+                "recipe.toml: vcpus: a whole number, 1 or more",
+            ]
+        );
+        // After the keys: setup, then profile, then from.
+        let last = table("profile = \"p\"\nsetup = \"nope\"\nfrom = \"Bad\"\n");
+        assert_eq!(last.len(), 2, "{last:?}");
+        assert!(last[0].starts_with("recipe.toml: setup:"), "{last:?}");
+        assert!(last[1].starts_with("recipe.toml: from:"), "{last:?}");
+    }
+
+    /// K8: `[sandbox]` not a table, and the wrong types.
+    #[test]
+    fn sandbox_and_the_types() {
+        let ok = "setup = \"setup.sh\"\nprofile = \"p\"\n";
+        for (extra, want) in [
+            ("sandbox = 1", "recipe.toml: sandbox: a table, [sandbox]"),
+            ("[[sandbox]]\nmem = \"1G\"", "recipe.toml: sandbox: a table, [sandbox]"),
+            ("grant_set = 1", "recipe.toml: grant_set: a string, a grant set of yours, such as \"read\""),
+            ("[sandbox]\nprofile = 1", "recipe.toml: sandbox.profile: a string, a profile of yours, such as \"deps-rust\""),
+            ("[sandbox]\ngrant_set = 1", "recipe.toml: sandbox.grant_set: a string, a grant set of yours, such as \"read\""),
+            ("[sandbox]\nvcpus = \"2\"", "recipe.toml: sandbox.vcpus: a whole number, 1 or more"),
+            ("[sandbox]\nmem = 512", "recipe.toml: sandbox.mem: a size is a string, such as \"1536M\""),
+            ("[sandbox]\ntimeout = 5", "recipe.toml: sandbox.timeout: a duration is a string, such as \"20m\""),
+            ("[sandbox]\ngrants = \"x\"", "recipe.toml: sandbox.grants: a list of strings, your grant names ([] for none)"),
+            ("keep_failed = \"0s\"", "recipe.toml: keep_failed: \"0s\": a duration must be more than zero"),
+        ] {
+            assert_eq!(table(&format!("{ok}{extra}\n")), [want], "{extra}");
+        }
+        // Duplicate keys and tables are TOML's own refusal, with its line.
+        for dup in ["mem = \"1G\"\nmem = \"2G\"", "[sandbox]\nmem = \"1G\"\n[sandbox]\nmem = \"2G\""] {
+            let got = table(&format!("{ok}{dup}\n"));
+            assert_eq!(got.len(), 1, "{dup}");
+            assert!(got[0].starts_with("recipe.toml: line "), "{got:?}");
+        }
+    }
+
+    /// K8: an environment name's boundaries.
+    #[test]
+    fn environment_names() {
+        let ok = ["a", "0", "a-", "a-b", &"a".repeat(40), &format!("1{}", "-".repeat(39))];
+        for n in ok {
+            assert!(is_environment_name(n), "{n}");
+        }
+        for n in ["", "-a", &"a".repeat(41), "A", "a_b", "a b", "é"] {
+            assert!(!is_environment_name(n), "{n:?}");
+        }
+    }
+
+    /// K8: the tar: long paths and link targets, owner 0, no names, modes of nine bits, and what
+    /// the agent's validation takes (its own reader is `crates/agent`'s binary, not reachable from
+    /// this crate: these are its rules, applied to our archive).
+    #[test]
+    fn the_tar_is_what_the_agent_takes() {
+        let long_dir = "d".repeat(80);
+        let long_name = format!("{long_dir}/{}", "n".repeat(80));
+        let long_target = format!("{}/x", "t".repeat(150));
+        let es = vec![
+            d(&long_dir, 0o755),
+            f(&long_name, 0o4755, "body"),
+            l("a-link", &long_target),
+            f("recipe.toml", 0o644, RECIPE),
+        ];
+        let mut es = es;
+        es.sort_by(|a, b| a.path.cmp(&b.path));
+        let gz = pack(&es).unwrap();
+        let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(gz.as_slice()));
+        let mut n = 0;
+        for e in ar.entries().unwrap() {
+            let e = e.unwrap();
+            n += 1;
+            let h = e.header();
+            assert_eq!((h.uid().unwrap(), h.gid().unwrap()), (0, 0));
+            assert!(h.username().unwrap().unwrap_or("").is_empty() && h.groupname().unwrap().unwrap_or("").is_empty());
+            assert!(h.mode().unwrap() <= 0o777, "{:o}", h.mode().unwrap());
+            let path = e.path().unwrap().into_owned();
+            assert!(!path.is_absolute() && path.starts_with(".recipe"), "{path:?}");
+            assert!(path.components().all(|c| !matches!(c, Component::ParentDir)));
+            match h.entry_type() {
+                tar::EntryType::Regular | tar::EntryType::Directory => {}
+                tar::EntryType::Symlink => {
+                    let t = e.link_name().unwrap().unwrap().into_owned();
+                    assert_eq!(t, Path::new(&long_target), "a long target survives");
+                    assert!(!leads_out(&t, path.components().count() - 1));
+                }
+                other => panic!("{other:?} is not taken"),
+            }
+            if path.ends_with(&long_name) {
+                assert_eq!(e.header().mode().unwrap(), 0o755, "the setuid bit is dropped");
+            }
+        }
+        assert_eq!(n, es.len() + 1);
+    }
+
+    /// The line for a `recipe.toml` over the limit, whole.
+    #[test]
+    fn a_recipe_toml_over_a_mebibyte_is_one_line() {
+        let d = scratch().join("rust-web");
+        fs::create_dir(&d).unwrap();
+        let big = fs::File::create(d.join("recipe.toml")).unwrap();
+        big.set_len(2 << 20).unwrap();
+        drop(big);
+        assert_eq!(lines_of(&d), ["DIR/recipe.toml: too big for a recipe.toml (over 1 MiB)"]);
+        let got = read(&d, "x").map(|_| ()).unwrap_err();
+        assert_eq!(got, [format!("{}/recipe.toml: too big for a recipe.toml (over 1 MiB)", d.display())]);
+    }
+
+    /// `DIR` opens but its own listing fails: one line, and no `recipe.toml` line after it.
+    #[test]
+    fn a_failed_listing_of_dir_is_one_line() {
+        let d = scratch();
+        v1(&d, 0o644, 0o755, "../setup.sh");
+        let failing = |_: RawFd| -> std::io::Result<Vec<Vec<u8>>> { Err(std::io::Error::from_raw_os_error(libc::EIO)) };
+        let got = read_listing_with(&d, "x", &|_| {}, &failing, &Arc::new(AtomicBool::new(false))).map(|_| ()).unwrap_err();
+        assert_eq!(got, [format!("{}: Input/output error (os error 5)", d.display())]);
+        // A subdirectory's listing failing is its own line, and the rest is read.
+        mkdir(&d, "sub", 0o755);
+        put(&d, "sub/x", 0o644, "x");
+        let sub_fails = |fd: RawFd| -> std::io::Result<Vec<Vec<u8>>> {
+            let names = list(fd, &AtomicBool::new(false))?;
+            if names.iter().any(|n| n == b"x") { Err(std::io::Error::from_raw_os_error(libc::EIO)) } else { Ok(names) }
+        };
+        let got = read_listing_with(&d, "x", &|_| {}, &sub_fails, &Arc::new(AtomicBool::new(false))).map(|_| ()).unwrap_err();
+        assert_eq!(got, [format!("{}/sub: Input/output error (os error 5)", d.display())]);
+    }
+
+    /// K11: the lines of the directory are in the order of the walk, a file's read problems
+    /// where the walk met the file.
+    #[test]
+    fn the_directory_lines_come_in_the_walks_order() {
+        if root() {
+            return;
+        }
+        let d = scratch();
+        v1(&d, 0o644, 0o755, "../setup.sh");
+        put(&d, "a/unreadable", 0o000, "x");
+        let c = std::ffi::CString::new(d.join("z").as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
+        assert_eq!(lines_of(&d), ["DIR/a/unreadable: Permission denied (os error 13)", "DIR/z: not a file, a directory or a symlink"]);
+        let d = scratch();
+        v1(&d, 0o644, 0o755, "../setup.sh");
+        put(&d, "a/b", 0o000, "x");
+        put(&d, "a-b", 0o000, "x");
+        assert_eq!(lines_of(&d), ["DIR/a/b: Permission denied (os error 13)", "DIR/a-b: Permission denied (os error 13)"]);
+    }
+
+    /// K12: the mode that is hashed and packed is the opened file's; setup's check sees it too.
+    #[test]
+    fn a_chmod_between_the_walk_and_the_read_is_one_mode_everywhere() {
+        let d = scratch();
+        v1(&d, 0o644, 0o755, "../setup.sh");
+        let p = d.join("setup.sh");
+        let r = read_with(&d, "x", &|path| {
+            if path.ends_with("setup.sh") {
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+            }
+        });
+        assert_eq!(r.map(|_| ()).unwrap_err(), ["recipe.toml: setup: setup.sh is not executable by its owner (chmod u+x)"]);
+        // The other way: not executable when walked, executable when read: taken, as executable.
+        let d = scratch();
+        v1(&d, 0o644, 0o644, "../setup.sh");
+        let p = d.join("setup.sh");
+        let (_, packed) = read_with(&d, "x", &|path| {
+            if path.ends_with("setup.sh") {
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        })
+        .unwrap();
+        let entry = packed.entries.iter().find(|e| e.path == b"setup.sh").unwrap();
+        assert_eq!(entry.mode, 0o755);
+        let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(packed.tar_gz.as_slice()));
+        let mode = ar.entries().unwrap().map(|e| e.unwrap()).find(|e| e.path().unwrap().ends_with("setup.sh")).unwrap().header().mode().unwrap();
+        assert_eq!(mode, 0o755);
+        assert_eq!(packed.digest, read(&d, "x").unwrap().1.digest, "the digest is of that mode too");
+    }
+
+    fn big_toml(len: usize) -> std::path::PathBuf {
+        let d = scratch();
+        put(&d, "setup.sh", 0o755, SETUP);
+        let head = "setup = \"setup.sh\"\nprofile = \"p\"\n# ";
+        let pad = len - head.len() - 1;
+        fs::write(d.join("recipe.toml"), format!("{head}{}\n", "x".repeat(pad))).unwrap();
+        d
+    }
+
+    /// K13: a `recipe.toml` of exactly 1 MiB is taken, one byte over is refused, and a huge one
+    /// is refused without being read.
+    #[test]
+    fn recipe_toml_at_and_over_the_limit() {
+        assert!(read(&big_toml(1 << 20), "x").is_ok());
+        assert_eq!(lines_of(&big_toml((1 << 20) + 1)), ["DIR/recipe.toml: too big for a recipe.toml (over 1 MiB)"]);
+        let d = scratch();
+        put(&d, "setup.sh", 0o755, SETUP);
+        let f = fs::File::create(d.join("recipe.toml")).unwrap();
+        f.set_len(10 << 30).unwrap();
+        drop(f);
+        let t0 = std::time::Instant::now();
+        assert_eq!(lines_of(&d), ["DIR/recipe.toml: too big for a recipe.toml (over 1 MiB)"]);
+        assert!(t0.elapsed() < std::time::Duration::from_secs(2), "refused before it was read: {:?}", t0.elapsed());
+    }
+
+    /// N13: the cancel flag is looked at by the walk, by a directory's listing and between files,
+    /// each shown by what was not done once it is set: no timing, no signal.
+    #[test]
+    fn a_cancel_flag_stops_the_walk_the_listing_and_the_files() {
+        use std::sync::atomic::AtomicUsize;
+        let d = scratch();
+        put(&d, "recipe.toml", 0o644, RECIPE);
+        put(&d, "a", 0o644, "");
+        put(&d, "b", 0o644, "");
+        mkdir(&d, "sub", 0o755);
+        let set = Arc::new(AtomicBool::new(true));
+        // The walk: with the flag set at the start, no directory is listed.
+        let listed = Arc::new(AtomicUsize::new(0));
+        let n = listed.clone();
+        let counting = move |fd: RawFd| {
+            n.fetch_add(1, Ordering::SeqCst);
+            list(fd, &AtomicBool::new(false))
+        };
+        let _ = read_listing_with(&d, "x", &|_| {}, &counting, &set);
+        assert_eq!(listed.load(Ordering::SeqCst), 0, "the walk looked at the flag first");
+        let clear = Arc::new(AtomicBool::new(false));
+        let _ = read_listing_with(&d, "x", &|_| {}, &counting, &clear);
+        assert!(listed.load(Ordering::SeqCst) >= 2, "and lists when it is not set");
+        // The files: set while the first is about to be read, the second is not.
+        let flag = Arc::new(AtomicBool::new(false));
+        let met = AtomicUsize::new(0);
+        let (f2, seen) = (flag.clone(), flag.clone());
+        let between = |_: &Path| {
+            met.fetch_add(1, Ordering::SeqCst);
+            f2.store(true, Ordering::SeqCst);
+        };
+        let _ = read_listing_with(&d, "x", &between, &move |fd| list(fd, &seen), &flag);
+        assert_eq!(met.load(Ordering::SeqCst), 1, "no file is opened once the flag is set");
+        // One big directory: a flag set before the listing ends it, and a clear one lists all.
+        let big = scratch();
+        for i in 0..3000 {
+            fs::write(big.join(format!("f{i}")), "").unwrap();
+        }
+        let fd = fs::File::open(&big).unwrap();
+        assert_eq!(list(fd.as_raw_fd(), &AtomicBool::new(false)).unwrap().len(), 3000);
+        assert_eq!(list(fd.as_raw_fd(), &AtomicBool::new(true)).unwrap_err().to_string(), "cancelled");
+        // And through the reader: cancelled is `None`, whatever it found.
+        assert!(read_cancellable(&big, "x", &set).is_none());
+    }
+
+    /// The `read` calls this process has made (`syscr`). One `pread` of an open /proc/self/io
+    /// each time, so a call of this costs exactly one read, which a caller takes off.
+    fn syscr(f: &fs::File) -> u64 {
+        use std::os::unix::fs::FileExt;
+        let mut buf = [0u8; 512];
+        let n = f.read_at(&mut buf, 0).unwrap();
+        String::from_utf8_lossy(&buf[..n]).lines().find_map(|l| l.strip_prefix("syscr: ").and_then(|n| n.trim().parse().ok())).unwrap()
+    }
+
+    /// N7: a `recipe.toml` one byte over the limit is refused with no byte of it read, and one at
+    /// the limit is read. The count is the process's own, so the check runs alone in a child.
+    #[test]
+    fn an_oversized_recipe_toml_is_refused_with_no_bytes_read() {
+        const CHILD: &str = "HS_RCHAR_CHILD";
+        if let Ok(len) = std::env::var(CHILD) {
+            // Only `recipe.toml`: any other file of the directory is read too.
+            let d = scratch();
+            fs::write(d.join("recipe.toml"), vec![b'#'; len.parse().unwrap()]).unwrap();
+            let f = fs::File::open("/proc/self/io").unwrap();
+            let before = syscr(&f);
+            let got = lines_of(&d);
+            println!("\nREADS {} {got:?}", syscr(&f) - before - 1);
+            return;
+        }
+        let run = |len: usize| {
+            let o = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "recipe::tests::an_oversized_recipe_toml_is_refused_with_no_bytes_read", "--nocapture", "--test-threads=1"])
+                .env(CHILD, len.to_string())
+                .output()
+                .unwrap();
+            let out = String::from_utf8_lossy(&o.stdout).into_owned();
+            let line = out.lines().find(|l| l.starts_with("READS ")).unwrap_or_else(|| panic!("{out}")).to_string();
+            let n: u64 = line.split(' ').nth(1).unwrap().parse().unwrap();
+            (n, line)
+        };
+        let (over, line) = run((1 << 20) + 1);
+        assert!(line.contains("too big for a recipe.toml (over 1 MiB)"), "{line}");
+        assert_eq!(over, 0, "no read of it was made: {line}");
+        let (at, _) = run(1 << 20);
+        assert!(at > 0, "a file at the limit is read ({at})");
+    }
+
+    /// N6: the digest's order is the whole paths' bytes, unsigned, as the directory reader makes
+    /// it: `z` (0x7a) comes before a name that starts 0xff, and the digest is the one framed
+    /// here, apart from the code under test.
+    #[test]
+    fn the_readers_own_order_is_unsigned_bytes_and_its_digest_is_framed_as_the_page_says() {
+        let d = scratch();
+        put(&d, "recipe.toml", 0o644, RECIPE);
+        put(&d, "setup.sh", 0o755, SETUP);
+        put(&d, "z", 0o644, "zed\n");
+        // Names the display escapes: the digest is of the bytes, never of the escaped text.
+        put(&d, "n\nl", 0o644, "newline\n");
+        put(&d, "t\tb", 0o644, "tab\n");
+        put(&d, "b\\s", 0o644, "backslash\n");
+        let high = OsStr::from_bytes(b"\xffhigh");
+        fs::write(d.join(high), "hi\n").unwrap();
+        fs::set_permissions(d.join(high), fs::Permissions::from_mode(0o600)).unwrap();
+        let (_, packed) = read(&d, "x").unwrap();
+        let paths: Vec<&[u8]> = packed.entries.iter().map(|e| e.path.as_slice()).collect();
+        assert_eq!(paths, [&b"b\\s"[..], b"n\nl", b"recipe.toml", b"setup.sh", b"t\tb", b"z", b"\xffhigh"]);
+        // The page's framing: kind, mode (u16), path length (u64), path, content length (u64), content.
+        let mut h = Sha256::new();
+        for (path, mode, content) in [
+            (&b"b\\s"[..], 0o644u16, &b"backslash\n"[..]),
+            (b"n\nl", 0o644, b"newline\n"),
+            (b"recipe.toml", 0o644, RECIPE.as_bytes()),
+            (b"setup.sh", 0o755, SETUP.as_bytes()),
+            (b"t\tb", 0o644, b"tab\n"),
+            (b"z", 0o644, b"zed\n"),
+            (b"\xffhigh", 0o600, b"hi\n"),
+        ] {
+            h.update(b"f");
+            h.update(mode.to_be_bytes());
+            h.update((path.len() as u64).to_be_bytes());
+            h.update(path);
+            h.update((content.len() as u64).to_be_bytes());
+            h.update(content);
+        }
+        let want: [u8; 32] = h.finalize().into();
+        assert_eq!(packed.digest, want);
+    }
+
+    /// K14: a read that std retries is not a failure of the file.
+    #[test]
+    fn an_interrupted_read_that_is_retried_is_not_the_files_error() {
+        struct Flaky(Vec<u8>, bool);
+        impl Read for Flaky {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if !self.1 {
+                    self.1 = true;
+                    return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+                }
+                let n = buf.len().min(self.0.len());
+                buf[..n].copy_from_slice(&self.0[..n]);
+                self.0.drain(..n);
+                Ok(n)
+            }
+        }
+        let e = f("a", 0o644, "");
+        let mut sink = Sink::new().unwrap();
+        assert_eq!(sink.from_reader(&e, 5, &mut Flaky(b"abcde".to_vec(), false), None), Ok(false));
+        // A real error of the read is the file's.
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::from_raw_os_error(libc::EIO))
+            }
+        }
+        let mut sink = Sink::new().unwrap();
+        assert_eq!(sink.from_reader(&e, 5, &mut Broken, None), Err("Input/output error (os error 5)".to_string()));
+        // The archive's own refusal of an entry is the archive's, not "changed".
+        let bad = Entry { kind: b'f', mode: 0o644, path: b"a\0b".to_vec(), content: b"xx".to_vec(), mtime: 0 };
+        let err = pack_entries(&[bad]).unwrap_err();
+        assert!(err.starts_with("a\0b: ") && err.contains("nul"), "{err}");
+    }
+
+    /// K15, K16: an entry the archive refuses is an error, not a missing entry or a zero digest.
+    #[test]
+    fn an_entry_the_archive_refuses_is_an_error() {
+        // The line carries the path once: the caller names it (`DIR/path: ...`).
+        let bad = Entry { kind: b'd', mode: 0o755, path: b"a\0b".to_vec(), content: vec![], mtime: 0 };
+        let mut sink = Sink::new().unwrap();
+        let why = sink.try_other(&bad).unwrap_err();
+        assert!(why.starts_with("the archive: ") && !why.contains('\0'), "{why:?}");
+        let bad = Entry { kind: b'd', mode: 0o755, path: b"a\0b".to_vec(), content: vec![], mtime: 0 };
+        assert!(digest_entries(&[bad.clone()]).is_err());
+        assert!(pack(&[bad]).is_err());
+    }
+
+    /// K16: a DIR of `/` does not give `//`; the hook gets the path's own bytes; a non-UTF-8 name
+    /// and a non-UTF-8 link target are in the archive as they are.
+    #[test]
+    fn slashes_and_non_utf8_names_in_lines_and_in_the_archive() {
+        assert_eq!(display("/", Path::new("recipe.toml")), "/recipe.toml");
+        assert_eq!(display("/x", Path::new("recipe.toml")), "/x/recipe.toml");
+        let d = scratch();
+        v1(&d, 0o644, 0o755, "../setup.sh");
+        let odd = OsStr::from_bytes(b"odd-\xff-name");
+        fs::write(d.join(odd), "o").unwrap();
+        symlink(OsStr::from_bytes(b"odd-\xff-name"), d.join("to-odd")).unwrap();
+        let seen = std::cell::RefCell::new(Vec::new());
+        let (_, packed) = read_with(&d, "x", &|path| seen.borrow_mut().push(path.as_os_str().as_bytes().to_vec())).unwrap();
+        assert!(seen.borrow().iter().any(|p| p.ends_with(b"odd-\xff-name")), "the hook gets the real bytes");
+        let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(packed.tar_gz.as_slice()));
+        let mut names = Vec::new();
+        let mut target = None;
+        for e in ar.entries().unwrap() {
+            let e = e.unwrap();
+            names.push(e.path_bytes().into_owned());
+            if e.path_bytes().ends_with(b"to-odd") {
+                target = e.link_name_bytes().map(|t| t.into_owned());
+            }
+        }
+        assert!(names.iter().any(|n| n.ends_with(b"odd-\xff-name")), "the name is in the tar as it is");
+        assert_eq!(target.as_deref(), Some(b"odd-\xff-name".as_slice()));
+    }
+
+    /// The too-big line is a read problem like the others: at `recipe.toml`'s place in the walk.
+    #[test]
+    fn the_too_big_line_is_at_recipe_tomls_place_in_the_walk() {
+        if root() {
+            return;
+        }
+        let d = big_toml((1 << 20) + 1);
+        put(&d, "a/unreadable", 0o000, "x");
+        let c = std::ffi::CString::new(d.join("z").as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
+        assert_eq!(
+            lines_of(&d),
+            [
+                "DIR/a/unreadable: Permission denied (os error 13)",
+                "DIR/recipe.toml: too big for a recipe.toml (over 1 MiB)",
+                "DIR/z: not a file, a directory or a symlink",
+            ]
+        );
+    }
+}

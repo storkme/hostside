@@ -625,6 +625,7 @@
     },
     "response": {
       "body_json": {
+        "allow_all_profiles": [],
         "budget": "bot",
         "cap_group": "bot",
         "caps": {

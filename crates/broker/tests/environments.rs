@@ -1771,9 +1771,10 @@ async fn a_seal_answer_that_is_not_a_seal() {
     assert_eq!(put(&h, "assistant", "e", from(&s)).await.status, 201);
 }
 
-/// B106: a disk's debt is forgotten on the runner's 204 or its `not_found` (the code, not any
-/// 404) alone: a 404 of another code, or a 200, leaves it owed (the client's `DELETE` still
-/// 204), and a `PUT`'s step 2 is `broker_upstream` on one.
+/// B106, C2: a disk's debt is forgotten on the runner's 204, or a 404 with the code
+/// `not_found`, alone: a 404 of another code, the code on another status (a 500), or a 200
+/// leaves it owed (the client's `DELETE` still 204), and a `PUT`'s step 2 is
+/// `broker_upstream` on one.
 #[tokio::test]
 async fn only_a_204_or_not_found_settles_a_disk() {
     let h = start_with(envs(2)).await;
@@ -1785,7 +1786,8 @@ async fn only_a_204_or_not_found_settles_a_disk() {
     assert_eq!(h.call("assistant", "DELETE", &ep("e"), None).await.status, 204);
     assert_eq!(owed(&h), [vm.clone()]);
     assert!(h.fake.lock().unwrap().vms.contains_key(&vm));
-    for (status, body) in [(200, json!({})), (404, other())] {
+    let not_found = || json!({"error": {"code": "not_found", "message": "no"}});
+    for (status, body) in [(200, json!({})), (404, other()), (500, not_found())] {
         h.fake.lock().unwrap().fail_on = Some((format!("DELETE /v1/vms/{vm}"), status, body));
         h.sweep(0).await;
         assert_eq!(owed(&h), [vm.clone()], "{status}");
@@ -1795,9 +1797,9 @@ async fn only_a_204_or_not_found_settles_a_disk() {
     let r = put(&h, "assistant", "f", from(&s2)).await;
     assert_eq!(rc(&r), (502, "broker_upstream".into()), "{}", text(&r));
     assert_eq!(owed(&h), [vm.clone()]);
-    h.fake.lock().unwrap().fail_on = Some((format!("DELETE /v1/vms/{vm}"), 404, json!({"error": {"code": "not_found", "message": "no"}})));
+    h.fake.lock().unwrap().fail_on = Some((format!("DELETE /v1/vms/{vm}"), 404, not_found()));
     h.sweep(0).await;
-    assert!(owed(&h).is_empty(), "not_found settles it");
+    assert!(owed(&h).is_empty(), "a 404 not_found settles it");
 }
 
 /// The `runner` step of an answer's `Server-Timing`, in ms.

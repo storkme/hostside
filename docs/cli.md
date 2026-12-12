@@ -31,7 +31,8 @@ listener*). `hostside` takes the first of:
 3. `/run/hostside/$USER/api.sock`, if it exists.
 
 With none of them it says which to set, and exits 1 (an attached `run`, `logs` and
-`shell` exit 255 for it, as for any failure of theirs). Against a held stack
+`shell` exit 255 for it, as for any failure of theirs; `environment build`
+looks for it at its step 2, after the recipe). Against a held stack
 (`HOSTSIDE_HOLD=1 scripts/kvm_proof.sh`, [README.md](../README.md), *Try it*):
 
 ```sh
@@ -43,7 +44,9 @@ export HOSTSIDE_SOCK=$HOSTSIDE_HOLD_DIR/dev/api.sock
 Output is for a person by default: aligned columns, sizes in KiB, MiB and
 GiB, durations as `4m30s`, times as how long ago or how soon. `--json` prints
 the broker's JSON as it came instead (for `run`, `logs` and `console`, its
-ND-JSON lines), and on a refusal also prints the broker's error body on stdout.
+ND-JSON lines), and on a refusal also prints the broker's error body on stdout
+(`environment build` prints one object of its own for every failure but a
+usage error, *environment build*).
 
 A refusal is one line on stderr, the broker's code and message, with its
 extra fields and the HTTP status:
@@ -60,13 +63,14 @@ runner has no capability setup), and the message carries a short gloss.
 | exit | when |
 |---|---|
 | 0 | done |
-| 1 | the broker refused, or could not be reached: every command but an attached `run`, `logs` and `shell`, which exit 255 for it (`forward`: its listener could not be set up; `console`: also a stream that broke) |
-| 2 | a usage error |
+| 1 | the broker refused, or could not be reached: every command but an attached `run`, `logs` and `shell`, which exit 255 for it (`forward`: its listener could not be set up; `console`: also a stream that broke; `environment build`: 4 where what a create or the save did is not known, below) |
+| 2 | a usage error (`environment build`: also the recipe refused) |
 | the command's own | `run`, `logs` and `shell` exit with the command's exit status (`shell`: 128 + n for a command ended by signal n) |
 | 124 | `run` or `logs`: the command reached its timeout and was killed |
 | 127 | `run` or `logs`: the command could not be started (no exit code); `shell`: the image has no `/usr/local/bin/hostside-pty` |
+| 3, 4 | `environment build`: a command of the build ended without success (3), or what a create or the save did is not known (4); *environment build*, below |
 | 129, 131, 143 | `shell`: hostside itself was ended by SIGHUP (or the local terminal's input ended), SIGQUIT or SIGTERM, before the session opened or during it; the shell there was hung up |
-| 130 | `run`: interrupted by Ctrl-C (the command was sent SIGTERM); `shell`: ended by SIGINT, as above |
+| 130 | `run`: interrupted by Ctrl-C (the command was sent SIGTERM); `shell`: ended by SIGINT, as above; `environment build`: Ctrl-C, SIGTERM or SIGHUP |
 | 255 | an attached `run`, `logs` and `shell`: hostside, the broker or the stream failed (as ssh does): no socket, a refusal before the stream, an error line on the stream, a stream that broke; `shell` also when it disconnected (`~.`) |
 
 Durations are `90` (seconds), `500ms`, `30s`, `10m`, `2h`, `1h30m`, `2d`.
@@ -378,6 +382,396 @@ hostside environment ls
 hostside new --environment rust-base
 hostside environment rm rust-base
 ```
+
+**`environment build NAME DIR [--if-changed]`**: builds the environment
+`NAME` from the recipe in the directory `DIR`, in a sandbox of yours, and
+saves it as `save` does, with the recipe's digest: the format, its rules
+and the digest are [recipes.md](recipes.md). A
+build is ordinary calls and the environment `PUT`, so any client can make
+the same calls; nothing on the host reads the recipe. `NAME` follows `save`'s
+rule (a usage error otherwise). Each call is sent once, but for the reads
+that wait on a command (repeated until it has ended) and the `PUT` (*A lost
+answer*, below). A call whose connection to the broker could not be made
+was not sent, so the broker did nothing with it: its line is the one every
+command prints for it (`hostside: cannot connect to the broker at …`), and
+where it ends the build, it ends it as a refusal does, exit 1 (`refused`),
+at any step, the create and the `PUT` included. Only a create or a `PUT`
+that was sent and got no answer leaves what it did not known (exit 4,
+`unknown`). Each step below names the `step` the build is in while it
+runs, which a failure or a signal there reports (*What it prints*); the
+create's answer ends `create`, and `upload` begins with it. In order:
+
+1. **The recipe** (`recipe`). It walks `DIR`, then reads each file once,
+   in the order of the paths' bytes, into the digest and the directory
+   packed as step 5 sends it, together; then it parses and checks
+   `recipe.toml`, one of those files (recipes.md, *The directory*). What
+   the format refuses is one line each on stderr, every problem found, and
+   exit 2 (`recipe`), with nothing asked of the broker (the socket is not
+   even looked for). A `DIR` that is not a directory, or cannot be opened
+   or listed, is one line (`hostside: rust-web: not a directory`) and
+   nothing more. A
+   problem of the directory is `hostside: <DIR>/<path>:
+   <text>` (`hostside: rust-web/x: not a file, a directory or a symlink`),
+   one of `recipe.toml` `hostside: recipe.toml: <key>: <text>` (`hostside:
+   recipe.toml: mem: a size is a string, such as "1536M"`; a key of
+   `[sandbox]` is `sandbox.<key>`), and a `recipe.toml` that is not TOML
+   the one line `hostside: recipe.toml: line <n>, column <m>: <the parser's
+   message>`. The words after the key or the path are for a person, and not
+   part of the contract, but for hostside's own that recipes.md and this
+   page show (a system's error, such as a file that cannot be read, is the
+   system's words). The directory's problems come first, in the order of a
+   walk that visits each directory's names in byte order and goes into a
+   directory where it meets it; the problems of reading a file (one that
+   cannot be read, `changed while it was read; build again`, `too big for
+   a recipe.toml (over 1 MiB)`) are among them, at the file's place in
+   that walk, though the files are read after it. Then those of
+   `recipe.toml`: not a regular file of the directory, not UTF-8 text, or
+   not TOML, each the one line of it; or else its keys', in the order of
+   its keys' names, not the file's order (a TOML table is read sorted),
+   with `[sandbox]`'s at the place of the key `sandbox` among them, in its
+   own keys' order (then `grants` with `grant_set`, if both are there); and
+   last those found once every key is read: `setup`
+   missing or off its rule, `profile` missing, `from` off its rule or the
+   name being built, in that order. Then one line,
+   `hostside: recipe 369b72807037, 4 entries, 1.2 KiB packed` (the digest's
+   first 12 hex).
+2. **The environment as it is** (`read`). The socket is found here, after
+   step 1, as every command finds it (*The socket*): with none, the line
+   that says which to set, and exit 1 (`refused`, `step` `read`, `error`
+   `null`, `lines` `[]`). Then `GET /v1/environments/NAME`; none
+   of that name (`broker_not_found`) is a new one. With `--if-changed`, if it
+   exists, its `recipe` is this digest and its `stale` is `false`, it prints
+   `rust-web  build 7  unchanged` on stdout and exits 0. A `stale` of `true`
+   or `null` (the broker cannot tell) builds it.
+3. **Before a guest boots** (`read`, then `checks`). `GET /v1/status`. A
+   status without `allow_all_profiles` is a broker from before HS-89, and
+   hostside does not build on it: `hostside: the broker is too old to build
+   from a recipe (its status has no allow_all_profiles)`, exit 1 (`refused`,
+   at `checks`), checked before anything else is sent. Then, with `from`,
+   `GET /v1/environments/FROM` (whose `broker_not_found` is a check below,
+   not a refusal). A read of step 2 or 3 that the broker refused is its
+   line, and one not answered `hostside: the broker did not answer the read
+   of the environment` (`of the status`, `of the environment it is built
+   on`), each exit 1 (`refused`, at `read`). Then each check
+   that fails is one line on stderr, every one of them in this order, and
+   exit 1 (`refused`), with nothing made. A
+   check that would judge a name an earlier check refused is not made (an
+   unknown `grant_set` is not judged again under `widen`, nor an unknown
+   `from` against `disk`):
+   - every profile the recipe names (`profile`, `sandbox.profile`) is one of
+     yours: `hostside: recipe.toml: profile: deps-rust is not one of your
+     profiles (deny-all, github)`;
+   - every grant set it names (`grant_set`, `sandbox.grant_set`) is one of
+     yours, and every grant of `sandbox.grants`: `hostside: recipe.toml:
+     grant_set: push is not one of your grant sets (read)`, `hostside:
+     recipe.toml: sandbox.grants: gh.write is not one of your grants
+     (gh.read)` (`none` when you have none);
+   - the build's profile is not one of `allow_all_profiles`, since an
+     upload is refused under one: `hostside: recipe.toml: profile: open
+     allows every host, and the recipe's upload is refused under it`;
+   - the sizes are within your caps, and the build's `timeout` too, which the
+     broker would otherwise shorten: `hostside: recipe.toml: mem: 4 GiB is
+     over your mem_mib_max (2 GiB)` (likewise `disk` and `disk_mib_max`,
+     `sandbox.mem`), `hostside: recipe.toml: timeout: 2h is over your
+     timeout_max_ms (45m)`;
+   - with `from`: it is one of your environments, and `disk` is not below
+     its disk: `hostside: recipe.toml: from: rust-base is not one of your
+     environments`, `hostside: recipe.toml: disk: 4 GiB is below rust-base's
+     disk (8 GiB)`;
+   - your client may keep sandboxes: with `caps.environments_max` `null`
+     (`persistent_allowed` off) no build can run, for a new name or a
+     replacement, since its sandbox is a kept one: `hostside: your client
+     may not keep sandboxes, so it can build no environment`;
+   - a new name (step 2 found none) has room: `usage.environments` below
+     `caps.environments_max`. `hostside: rust-web would be a new
+     environment, and you hold 2 of 2 (environments_max)`, or with a cap of
+     0, `hostside: rust-web would be a new environment, and your client may
+     hold none (environments_max is 0)`. A replacement adds none and needs
+     no room, whatever the cap;
+   - the grants of `[sandbox]` pass your client's `widen` rule
+     (`profile_rule`) from the build's, as the `PUT` judges them (SPEC.md,
+     *Making one*). The build's are its `grant_set`'s, or none; the
+     defaults' are `sandbox.grants`, `sandbox.grant_set`'s, or with neither
+     your `default_grant_set`'s. Under `tighten-only` each default must be
+     one of the build's: `hostside: recipe.toml: sandbox.grants: under
+     tighten-only a sandbox made from it may hold only the build's grants,
+     and gh.read is not one (the build has none)`, or for none named,
+     `hostside: recipe.toml: [sandbox] names no grants, so a sandbox made
+     from it gets your default grant set read (gh.read), which the build
+     does not have: add grants = [] to [sandbox], or build with that set`.
+     Under `own-profiles` an explicit list must be empty or within the
+     build's: `hostside: recipe.toml: sandbox.grants: under own-profiles a
+     list of grants must be empty or within the build's; name a grant_set
+     instead`;
+   - the packed directory is within your upload cap: `hostside: the recipe
+     directory packs to 40 MiB, over your upload cap (32 MiB)`.
+
+   Not checked here: `sandbox.profile` against the build's profile under
+   your `widen` rule. The broker judges it at the `PUT`, after the script
+   ran (*A refused `PUT`*, below; recipes.md, *`[sandbox]`*).
+
+   One more line is a note and not a failure: with `from` stale, `hostside:
+   rust-base is stale, so rust-web will be too; build rust-base again, then
+   rust-web, to clear it`. It is printed only when every check of step 3
+   passed, and is never in `lines`.
+4. **The sandbox** (`create`). `POST /v1/sandboxes` with `persistent: true`;
+   `profile`; `grant_set`, or with none `"grants": []`; `vcpus`, `mem_mib`,
+   `disk_mib` and `timeout_ms` (the session's) where the recipe gives them;
+   `source: {"environment": FROM}` with `from`; and `snapshot_expiry_ms`
+   from `keep_failed` (24 hours when absent). A refusal is exit 1
+   (`refused`), with nothing made, and so is a create whose connection could
+   not be made. A create sent and not answered is exit 4
+   (`unknown`): a sandbox may
+   have been made (`hostside ls`; no build uses it, and it goes at its
+   expiry once it stops), and building again is the remedy. Then `hostside:
+   building rust-web in sw-dev-14`, and with `from`, `hostside: building
+   rust-web in sw-dev-14, on rust-base@7` (the build the create copied).
+5. **The script.** Every command of a build is `POST …/commands` with
+   `{"command", "args", "cwd": "/work", "sudo": true, "detach": true}` and no
+   `timeout_ms`: the session's `timeout` bounds it, and ends it `lost`.
+   hostside then reads it, `GET …/commands/ID?wait=20`, again until its
+   `status` is not `running`, and that object decides (step 6's rule).
+   - With `from`, first `rm` with `["-rf", "--", "/work/.recipe"]` (`upload`),
+     so a recipe directory the disk beneath holds does not merge with this
+     one.
+   - The upload (`upload`): `PUT …/files?cwd=/work`, one tar.gz whose
+     entries are under `.recipe/`. It is scanned as every upload is: a file
+     with a secret's shape is `broker_secret`, and its message names the
+     file under `.recipe/`, which is the recipe directory (`hostside:
+     broker_secret: upload contains a known secret shape (a GitHub token)
+     in .recipe/files/config.json; refused (nothing was stripped) [HTTP
+     403]`).
+   - `setup` (`setup`): the command `/work/.recipe/<setup>`, with no
+     arguments (`hostside: running setup.sh as root in /work (c-2)`). hostside
+     follows its log from the first byte, `GET …/commands/ID/logs`: the
+     script's stdout and stderr both go to hostside's stderr, as they come.
+     The read may end at the log's exit line, or early: a refusal of it
+     (`broker_not_running` once the session has ended), an `{"error"}` line,
+     your client's `stream_byte_cap`, or a break. An early end is said
+     (`hostside: the log is no longer followed (the output cap); waiting for
+     setup.sh to end`). However the read ended, the exit line included,
+     hostside then reads the command as above: the log's last line decides
+     nothing, since the broker's table may not have the end yet when the log
+     has it.
+6. **Success.** `setup`'s object has `status` `finished`, `exit_code` 0,
+   and neither `timed_out` nor `capped` (`hostside: setup.sh exited 0`).
+   Then it removes `/work/.recipe` (the same `rm`, `remove`), which must
+   succeed by the same rule; stops the sandbox (`POST …/stop`, `stop`),
+   whose answer must have `status` `stopped` (`hostside: stopped
+   sw-dev-14`); and sends the `PUT` (`put`) with `[sandbox]` as `sandbox`
+   and the digest as `recipe`. Its answer is the one line on stdout, as
+   `save`'s: `rust-web  build 8  made`, or `replaced`.
+7. **Failure.** Anything else in steps 5 and 6 fails the build, and no
+   `PUT` is sent. First a line for what failed:
+   - a command that ended without success, exit 3 (`failed`): the first of these that
+     holds of its object, for `setup` as shown and for an `rm` with
+     `removing /work/.recipe` in its place:
+     1. `status` `lost`: `hostside: setup.sh was lost: the session ended
+        under it (its timeout, a stop, or a crash: hostside console
+        sw-dev-14)`;
+     2. `timed_out`: `hostside: setup.sh reached its timeout` (hostside
+        sends none, so this holds only for a command the broker timed out
+        on its own);
+     3. `capped`: `hostside: setup.sh was killed at the agent's log cap (16
+        MiB)`;
+     4. a `signal`: `hostside: setup.sh was ended by SIGKILL`;
+     5. `exit_code` `null`: `hostside: setup.sh could not be started (the
+        agent could not fork it or open its pipes)`;
+     6. any other `exit_code`: `hostside: setup.sh exited 3`, and for
+        `setup` with 127 (not an `rm`), `(it, or a program it ran, could not
+        be run: is its #! line one the image can run?)`.
+
+     With `oom` set, `(the guest ran out of memory)` ends the line, and with
+     `log_full`, `(the workspace had no room for its log)`, whichever it is;
+   - a refusal of a call, exit 1 (`refused`): its line, as every command
+     prints one;
+   - a call with no answer, exit 1 (`refused`): `hostside: the broker did not answer
+     the upload` (or `the start of setup.sh`, `the wait on setup.sh`, `the
+     removal of /work/.recipe`, `the stop`); one whose connection could not
+     be made, exit 1 (`refused`), with that line. No environment was made
+     either way;
+   - the stop of step 6 answered with `status` `gone` (the runner no longer
+     has the guest), or refused `broker_not_found` (the guest found gone as
+     the stop ran, or the sandbox deleted: SPEC.md, *Refusals*), exit 1
+     (`refused`): `hostside: sw-dev-14 is gone; nothing is kept`, with `kept`
+     and `expires_at` `null`, and for `broker_not_found` that refusal in
+     `error`.
+
+   Then, unless the failure was step 6's stop, hostside stops the sandbox
+   (`POST …/stop`; a stop takes any state, so it is sent whether or not the
+   session still runs), and says what is left from its answer:
+
+   ```
+   hostside: the build failed; sw-dev-14 is kept, stopped (expires in 24h)
+   hostside: look at it:     hostside resume sw-dev-14
+   hostside: its log:        hostside resume sw-dev-14 && hostside logs sw-dev-14 c-2
+   hostside: finish it:      hostside environment save rust-web sw-dev-14 --profile deps-rust --no-grants --mem 1536M --keep --keep-for 7d
+   hostside: or delete it:   hostside rm sw-dev-14
+   ```
+
+   That is for `status` `stopped`, its expiry the answer's
+   `snapshot.expires_at` (`no expiry` when it has none). For `gone`, or a
+   refusal `broker_not_found`, which says the same of the sandbox, the
+   one line `hostside: the build failed, and sw-dev-14 is gone; nothing is
+   kept`, with `kept` and `expires_at` `null`; `error` stays the failure's.
+   For a stop refused otherwise, not answered, or whose connection could
+   not be made, this one or step 6's, the
+   first line is `hostside: the build failed; sw-dev-14 is kept, and may
+   still run: hostside stop sw-dev-14`, and the rest as above. Step 6's stop
+   answered `gone` or `broker_not_found` has its one line above and nothing
+   more. The exit is the failure's.
+
+   The `its log` line is there when the failure is a command's (exit 3), or
+   a signal came while `setup` ran, and names that command; a command's log
+   is read from a running sandbox, and it lives on the sandbox's disk, so it
+   outlasts the stop. The `save` line carries `[sandbox]` as `save`'s
+   options (`grants = []` is `--no-grants`, a duration `keep` is `--keep
+   --keep-for`). To finish
+   a build by hand, resume the sandbox, do what the script did not, remove
+   `/work/.recipe`, stop it, and run that line; the environment then has no
+   recipe digest, so `--if-changed` builds it again. Its expiry deletes a
+   kept sandbox you leave.
+
+**A refused `PUT`.** The broker judges the defaults again, so the `PUT` can
+still be refused after a script that succeeded; this is where
+`sandbox.profile` is judged under your `widen` rule (`broker_widen`). The
+refusal's line, then:
+
+- `broker_upstream` or `broker_internal`, exit 4 (`unknown`): the sandbox's disk may be
+  sealed without the environment made, and a sealed one will not resume
+  (`broker_refused`). `hostside: the environment may not be saved;
+  sw-dev-14 is kept, and its disk may be sealed`, then the `finish it`
+  line (the `PUT` sent again finishes it, since sealing a sealed guest
+  succeeds) and the `or delete it` line, with no `look at it` or `its log`.
+- `broker_not_owner`, exit 1 (`refused`): the sandbox is no longer a kept one of yours
+  with a guest. `hostside: the environment was not saved, and sw-dev-14 is
+  no longer yours to keep (hostside ls)`, and nothing more.
+- any other refusal, exit 1 (`refused`): it left the sandbox as it was (SPEC.md, *A
+  failure*). `hostside: the environment was not saved; sw-dev-14 is kept,
+  stopped (expires in 24h)`, its expiry from step 6's stop, and the other
+  lines of step 7.
+
+**A lost answer.** When the `PUT` gets no answer (its connection could not
+be made, or it closed before an answer), hostside sends it once more, with
+the same body. An answer that is not the environment (not a 200 or 201
+holding an object with its name and the build's recipe digest) is treated
+as no answer. The broker answers the second after the first has ended
+(SPEC.md, *Sent again*):
+
+- a made or replaced environment: the build landed now, and it prints the
+  line of step 6, exit 0;
+- `broker_not_owner`, when the first try was sent: the first may have
+  landed, which deletes the sandbox. hostside reads the environment (`GET /v1/environments/NAME`). If
+  its `made_from` is the build's sandbox, the build landed: the line of step
+  6 (`made` when step 2 found no environment of that name, else
+  `replaced`), exit 0. Anything else is exit 4 (`unknown`), with no claim
+  about the sandbox: for another `made_from`, or `broker_not_found`,
+  `hostside: the save may have landed, and the environment changed since:
+  hostside environment show rust-web`; for the `GET` refused, not answered,
+  or not connected, `hostside: the save may have landed (could not confirm
+  it: hostside environment show rust-web)`. Either way `error` is the
+  second `PUT`'s `broker_not_owner`, as the broker answered it: `outcome`
+  is what says the save is not known;
+- `broker_not_owner` when the first try could not connect, and any other
+  refusal: as *A refused `PUT`* says for it (for `broker_not_owner`, exit 1);
+- no answer either, with neither try's connection made: neither was
+  sent, so nothing was saved, exit 1 (`refused`), with the connection's
+  line, and the sandbox kept as for any other refusal (*A refused `PUT`*);
+- no answer either, with one try sent: exit 4 (`unknown`), with `hostside:
+  the broker did not answer the save twice; it may have landed: hostside
+  environment show rust-web names sw-dev-14 on its made from line if it
+  did`, then `hostside: if it did not, finish it:` with the `save` line.
+
+**Ctrl-C** (or SIGTERM, or SIGHUP), exit 130 (`interrupted`) each time.
+`outcome` alone says so: `step` keeps the step the build was in when the
+signal came, and `kept` says what may be left:
+
+- before the create is sent (`step` `recipe`, `read` or `checks`, `kept`
+  `null`): `hostside: interrupted; nothing was made`;
+- with the create sent and not answered (`step` `create`, `kept` `null`,
+  as not known): at once, `hostside: interrupted; a sandbox may have been
+  made (hostside ls)`;
+- from the create's answer until the `PUT` is sent (`step` `upload`,
+  `setup`, `remove` or `stop`): hostside sends `setup`
+  SIGTERM if it runs (`POST …/commands/ID/kill`, `{"signal": 15}`), waits
+  up to 3 s for its end (`?wait=3`), as `run` does, then stops the sandbox
+  as step 7 does and prints step 7's lines, with the first line
+  `hostside: interrupted` in place of the failure's; `kept` and
+  `expires_at` are step 7's, from the stop's answer;
+- with the `PUT` sent and not answered (`step` `put`, `kept` `null`, as
+  not known): at once, `hostside: interrupted
+  during the save, which runs to its end without hostside: hostside
+  environment show rust-web names sw-dev-14 on its made from line if it
+  landed`.
+
+So under `interrupted`, `step` `create` or `put` is a call in flight whose
+outcome is not known (`kept` `null`), a `step` before `create` is nothing
+made, and any other `step` has `kept` from the stop's answer. A signal once step 7's stop is under way, after a failure,
+exits 130 at once, with `hostside: interrupted; left as it is` and, with
+`--json`, the object as it stands then (`outcome` `interrupted`,
+`expires_at` `null`; `step`, `kept`, `command`, `output_tail` and `error`
+as the failure set them). A second signal exits 130 at once, with
+`hostside: interrupted again; left as it is` and the object as it stands
+then, likewise.
+
+**What it prints.** stdout has the one line of step 2 or step 6 and nothing
+else. stderr has hostside's lines, each starting `hostside: `, and the
+script's output between them; with `--json` too. With `--json`, stdout has
+instead, on success, the environment as the broker sent it (the `PUT`'s
+answer; the `GET`'s for `unchanged` and for a lost answer found landed),
+whose `name`, `build` and `recipe` (the digest) say which version it is.
+On every failure but a usage error it has one object, with every key
+always there:
+
+```json
+{"outcome": "failed", "kept": "sw-dev-14", "step": "setup",
+ "recipe": "369b72807037306b763f101e6e0ce70bc46cb04491998ee95ab0fabf559a2899",
+ "expires_at": "2026-12-13T16:20:00Z",
+ "command": {"id": "c-2", "status": "finished", "exit_code": 3, "…": "its object"},
+ "output_tail": "…the end of what the script printed…", "error": null, "lines": []}
+```
+
+| key | holds |
+|---|---|
+| `outcome` | the class of the failure, the exit's one to one: `refused` (1), `recipe` (2), `failed` (3), `unknown` (4), `interrupted` (130) |
+| `kept` | the build's sandbox when one was made and is kept, stopped or maybe still running; `null` when none was made, when it is gone (a stop answered `gone` or `broker_not_found`), and when it is not known: a create or a `PUT` sent and not answered, or a signal while one was in flight, and `broker_not_owner` on the `PUT` |
+| `step` | the step the build was in when it ended, or when a signal came: `recipe`, `read`, `checks`, `create`, `upload`, `setup`, `remove`, `stop` or `put`, as the steps above name them |
+| `recipe` | the digest, from the end of step 1; `null` at `recipe` |
+| `expires_at` | the kept sandbox's `snapshot.expires_at` from the stop's answer, as the API gives it; `null` when `kept` is `null`, the stop was not answered, not connected or refused, a signal came before its answer, or the snapshot has no expiry |
+| `command` | the object of the command that ended without success (`setup` or an `rm`), as its last read gave it; `null` otherwise: for a signal before any command ended so, and when a command's start or a wait on it was refused, not answered or not connected |
+| `output_tail` | for `setup` that ended without success: the end of its output as hostside followed it, at most 2 KiB (stdout and stderr together as they came, decoded as stream lines are, cut on a character), as a failed clone's `stderr_tail` is 2 KiB (SPEC.md, *Refusals*); `""` when it printed nothing. `null` for any other step, and whenever the log read ended early, without its `exit_code` line (its log is then the `its log` line's) |
+| `error` | the inner object of the refusal the build ended on, `{"code", "message", …}` as SPEC.md, *Refusals*, gives it (`error.code` is the code), whatever the `outcome`: for *A lost answer*'s `broker_not_owner`, that refusal, whatever the `GET` after it answered; `null` when the broker did not answer, or the connection could not be made, and for a failure that is not a refusal |
+| `lines` | for `recipe` and `checks`, the lines printed for them, each without its `hostside: ` (the too-old broker's line included); `[]` otherwise |
+
+The class is `outcome`'s, and the exit status says the same; neither needs
+a rule over the other keys. Within a class, the other keys say more:
+
+| `outcome` | exit | what it covers, and how the object tells them apart |
+|---|---|---|
+| `refused` | 1 | nothing was saved: a check failed or the broker is too old (`step` `checks`, `lines`); the broker refused (`error.code`); a call's connection could not be made, at any step, or a call other than the create and the `PUT` was not answered, or the sandbox went (`error` `null`, but for a stop's `broker_not_found`; `step` the call's). A sandbox made is in `kept`, or `null` when it is gone or no longer yours |
+| `recipe` | 2 | the recipe refused (`step` `recipe`, `lines`): nothing asked of the broker |
+| `failed` | 3 | a command of the build ended without success: `command` (`step` `setup`, or `upload` or `remove` for an `rm`), and for `setup` `output_tail`; the sandbox in `kept`, or `null` when it is gone |
+| `unknown` | 4 | whether a sandbox or the environment was made is not known: `step` `create` (sent, no answer) or `put` (`broker_upstream` or `broker_internal` in `error`; no answer to either try, one of them sent; or `broker_not_owner` in `error` with the environment not showing the build's sandbox). Building again with `--if-changed` settles it |
+| `interrupted` | 130 | a signal: `step` the step it came in, and `kept` as the Ctrl-C stages above give it |
+
+| exit (`outcome`) | when |
+|---|---|
+| 0 | made, replaced, or with `--if-changed` unchanged |
+| 1 (`refused`) | a check of step 3 failed, or the broker is too old; the broker refused, at any step but those of exit 4; a call's connection could not be made, at any step, the create and the `PUT` included (the `PUT` on both tries); a call other than the create and the `PUT` was not answered; or the sandbox went. Nothing was saved, and a sandbox made is kept and named, or said gone |
+| 2 (`recipe`) | a usage error (with no object), or the recipe refused (step 1): nothing asked of the broker |
+| 3 (`failed`) | a command of the build ended without success: `setup`, or a removal of `/work/.recipe`. The sandbox is kept and named, or said gone; with `--json`, the command's object, and for `setup` the output's tail |
+| 4 (`unknown`) | the outcome is not known: a create sent and not answered (one whose connection could not be made is exit 1), a `PUT` answered `broker_upstream` or `broker_internal`, a `PUT` not answered on either try with one of them sent, or answered `broker_not_owner` with the environment not showing the build's sandbox. Building again with `--if-changed`, or the printed `save` line, settles it |
+| 130 (`interrupted`) | a signal, as above |
+
+```sh
+hostside environment build rust-web ./env/rust-web
+hostside environment build rust-web ./env/rust-web --if-changed --json | jq .build
+```
+
+A build is a sandbox like any other: it runs behind the same wall, is
+ledgered to your client, takes one of your kept places until the `PUT`
+takes it (`max_persistent`), and must fit one session (`timeout`) and its
+profile's open limit (recipes.md, *The setup script*).
 
 **`forward BOX TARGET [--listen-tcp ADDR | --listen-unix PATH]`**: a local
 listener whose every connection is a stream of its own (`POST …/stream`) to

@@ -26,7 +26,7 @@ pub fn parse_duration_ms(s: &str) -> Result<u64, String> {
         let unit = &rest[..unit_len];
         rest = &rest[unit_len..];
         let ms = match unit {
-            "" if rest.is_empty() && total == 0.0 => 1000.0,
+            "" if rest.is_empty() && num_len == t.len() => 1000.0,
             "ms" => 1.0,
             "s" => 1000.0,
             "m" => 60_000.0,
@@ -212,7 +212,7 @@ mod tests {
         assert_eq!(parse_duration_ms("1.5h"), Ok(5_400_000));
         assert_eq!(parse_duration_ms("2d"), Ok(172_800_000));
         assert_eq!(parse_duration_ms("1m30s"), Ok(90_000));
-        for bad in ["", "m", "5x", "0", "0s", "-5m", "5 m", "1h30", "1.2.3s"] {
+        for bad in ["", "m", "5x", "0", "0s", "-5m", "5 m", "1h30", "1.2.3s", "0h90", "1m30", "2d5"] {
             assert!(parse_duration_ms(bad).is_err(), "{bad:?} parsed");
         }
     }

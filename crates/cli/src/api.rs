@@ -110,6 +110,7 @@ pub fn sb(name: &str, rest: &str) -> String {
     format!("/v1/sandboxes/{}{rest}", pct(name, false))
 }
 
+#[derive(Clone)]
 pub struct Client {
     pub sock: PathBuf,
 }

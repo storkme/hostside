@@ -1925,7 +1925,10 @@ mod tests {
         assert_eq!(code("assistant", json!({"mem_mb": 999_999})), "broker_quota", "mem_mb says the memory");
         assert_eq!(code("assistant", json!({"snapshot_expiry_ms": 5, "grants": "x"})), "broker_refused", "the keeping before the grants");
         assert_eq!(code("assistant", json!({"grants": "x", "profile": "open"})), "broker_bad_request", "the grants' shape before the profile switch");
-        assert_eq!(code("assistant", json!({"grants": ["nope"], "profile": "open"})), "broker_widen");
+        // Both refusals are broker_widen: the message tells which came first, the grant's.
+        let e = plan("assistant", json!({"grants": ["nope"], "profile": "open"})).unwrap_err();
+        assert_eq!(e.code, "broker_widen");
+        assert!(e.message.contains("\"nope\"") && !e.message.contains("profile"), "the unknown grant before the switch: {}", e.message);
         assert_eq!(code("assistant", json!({"profile": "open"})), "broker_widen", "a widening switch from the build sandbox's profile");
         assert_eq!(code("assistant", json!({"vcpus": 0, "profile": "open"})), "broker_widen", "the switches before the clamped sizes");
         assert_eq!(code("assistant", json!({"vcpus": 0})), "broker_bad_request");

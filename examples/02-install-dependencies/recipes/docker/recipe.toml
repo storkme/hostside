@@ -1,0 +1,45 @@
+# A recipe for `hostside environment build` (docs/recipes.md): an
+# environment with the distribution's Docker and Compose, and a script that
+# starts Docker's daemon in a sandbox made from it.
+#
+#   hostside environment build docker examples/02-install-dependencies/recipes/docker
+#   box=$(hostside new --environment docker)
+#   hostside run "$box" --sudo -- start-docker
+#   hostside run "$box" --sudo -- docker run --rm hello-world
+#
+# Run by hand on 2026-12-12 on a local stack with the real network (the proof itself has no
+# network and does not run it): the four commands above built it in about 13 s (547 MiB of a 1 GiB
+# disk, memory 512 MiB) and `docker run --rm hello-world` printed its greeting. What it relies
+# on, from Docker run by hand in a guest:
+# - nothing in the base image: the distribution's docker.io and
+#   docker-compose-v2 install under a profile that allows the Ubuntu archive;
+# - Docker's data on the workspace (--data-root /work/docker-data), since the
+#   guest's root is an overlay and an overlay on an overlay does not mount;
+# - the daemon given the guest's proxy (HTTPS_PROXY=http://127.0.0.1:1080) and
+#   cgroup2 mounted, both by the script that starts it (start-docker);
+# - a container that needs the network runs with --network host and the proxy
+#   set: one on a bridge does not reach the proxy;
+# - images pulled through the proxy under a profile that names the registries.
+#
+# The example's config.toml lacks what it needs, in the client's entry:
+#
+#   profiles.deps-apt = { allow = ["archive.ubuntu.com", "security.ubuntu.com"] }
+#   profiles.registries = { allow = ["registry-1.docker.io", "auth.docker.io",
+#     "production.cloudfront.docker.com", "ghcr.io", "pkg-containers.githubusercontent.com"] }
+#   persistent_allowed = true
+#   max_persistent = 1
+#   environments_max = 2
+#
+# The build's sandbox holds one of max_persistent until the save takes it. A
+# sandbox made from it moves from the build's profile to the registries',
+# which widen = "own-profiles" (the example's) allows. Under tighten-only a
+# sandbox's profile must be within the build's: build under one profile that
+# holds both lists instead. Give mem and disk as your images need.
+
+setup   = "setup.sh"
+profile = "deps-apt"       # the build's network: the archive, for apt
+timeout = "15m"
+
+[sandbox]
+profile = "registries"     # a sandbox made from it pulls images, and nothing else
+grants  = []

@@ -89,6 +89,11 @@ title = "Reference"
   source = "docs/cli.md"
 
   [[sections.pages]]
+  slug = "recipes"
+  title = "Recipes"
+  source = "docs/recipes.md"
+
+  [[sections.pages]]
   slug = "cap"
   title = "The capability gateway"
   source = "docs/cap.md"

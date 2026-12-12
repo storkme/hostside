@@ -74,6 +74,7 @@
 <ul>
 <li><a href="./spec.html" aria-current="page">API specification</a></li>
 <li><a href="./cli.html">Command-line client</a></li>
+<li><a href="./recipes.html">Recipes</a></li>
 <li><a href="./cap.html">The capability gateway</a></li>
 <li><a href="./changes.html">Changes</a></li>
 </ul>
@@ -703,6 +704,7 @@ clients. Caps that don't apply are <code>null</code>, never a magic number.</p>
   <span class="hl-key">"budget"</span><span class="hl-punct">:</span> <span class="hl-string">"assistant"</span><span class="hl-punct">,</span>
   <span class="hl-key">"profile_rule"</span><span class="hl-punct">:</span> <span class="hl-string">"tighten-only"</span><span class="hl-punct">,</span>
   <span class="hl-key">"profiles"</span><span class="hl-punct">:</span> <span class="hl-punct">[</span><span class="hl-string">"deny-all"</span><span class="hl-punct">,</span> <span class="hl-string">"deps-npm"</span><span class="hl-punct">,</span> <span class="hl-string">"deps-e2e"</span><span class="hl-punct">]</span><span class="hl-punct">,</span>
+  <span class="hl-key">"allow_all_profiles"</span><span class="hl-punct">:</span> <span class="hl-punct">[</span><span class="hl-punct">]</span><span class="hl-punct">,</span>
   <span class="hl-key">"grants"</span><span class="hl-punct">:</span> <span class="hl-punct">[</span><span class="hl-string">"gh.read"</span><span class="hl-punct">,</span> <span class="hl-string">"local.kv"</span><span class="hl-punct">]</span><span class="hl-punct">,</span>
   <span class="hl-key">"grant_sets"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span><span class="hl-key">"readonly"</span><span class="hl-punct">:</span> <span class="hl-punct">[</span><span class="hl-string">"gh.read"</span><span class="hl-punct">,</span> <span class="hl-string">"local.kv"</span><span class="hl-punct">]</span><span class="hl-punct">}</span><span class="hl-punct">,</span>
   <span class="hl-key">"default_grant_set"</span><span class="hl-punct">:</span> <span class="hl-string">"readonly"</span><span class="hl-punct">,</span>
@@ -768,6 +770,13 @@ is sorted; <code>grant_sets</code> maps each set's name to its sorted grant name
 <code>default_grant_set</code> is a set's name or <code>null</code>. A client with none
 configured has <code>[]</code>, <code>{}</code> and <code>null</code>. A consumer can check a name against
 them before a create that would otherwise be refused <code>broker_widen</code>.</li>
+<li><code>allow_all_profiles</code> (<em>since HS-89</em>; proposal 0011, <code>R-52</code>) lists, sorted,
+those of the client's profiles that allow every host (<code>{mode = "allow-all"}</code>), and is <code>[]</code> when none does. An upload is refused under such
+a profile (<em>Network</em>), so a client reads this key to refuse a build whose
+profile is one before it boots a guest, as <code>hostside environment build</code>
+does (docs/cli.md); a broker without the key is one from before it. It
+shows nothing a single upload would not, and nothing of a profile's
+hosts.</li>
 <li><strong>These spellings are the contract.</strong> The code uses exactly these names,
 not synonyms like <code>group_cpu_ms_day</code>, <code>switch</code> or <code>max_vcpus</code>. (The config
 keys they mirror are <code>mem_mib_max</code> and <code>disk_mib_max</code> since 2026-12-06;
@@ -1371,6 +1380,17 @@ that sandbox can read them. The broker serves none of them: a command's log
 is served to the sandbox whose command it is, and a command's id is the
 whole broker's, never used twice. What a build printed is therefore in every
 sandbox made from it; a build keeps secrets out of its output.</p>
+<p><strong>Building one is the client's</strong> (<em>since HS-89</em>; proposal 0011, <code>R-52</code>,
+<code>H-36</code>). <code>hostside environment build</code> (docs/cli.md) makes a kept sandbox,
+uploads a recipe directory to it, runs the recipe's script, stops the
+sandbox and sends the <code>PUT</code> below with the directory's digest as <code>recipe</code>
+(docs/recipes.md). Each step is an ordinary call, which any
+client can make itself: the broker reads no recipe, a recipe's files pass as
+any upload's do (the secret-shape check included), and following the
+script's log is the client's read of its own command. The recipe's parser,
+the digest and the build's steps are a library in <code>crates/cli</code> that the
+<code>hostside</code> binary calls (<code>R-52</code>), so a second front calls it rather than
+writing them again.</p>
 <p><strong>The environment object:</strong></p>
 <pre tabindex="0"><code class="language-json"><span class="hl-punct">{</span><span class="hl-key">"name"</span><span class="hl-punct">:</span> <span class="hl-string">"rust-web"</span><span class="hl-punct">,</span> <span class="hl-key">"build"</span><span class="hl-punct">:</span> <span class="hl-number">3</span><span class="hl-punct">,</span> <span class="hl-key">"built_ms"</span><span class="hl-punct">:</span> <span class="hl-number">1797066720000</span><span class="hl-punct">,</span>
  <span class="hl-key">"made_from"</span><span class="hl-punct">:</span> <span class="hl-string">"sw-chatbot-a-12"</span><span class="hl-punct">,</span>
@@ -1406,7 +1426,12 @@ otherwise.</li>
 It is what the build ran on, not what the runner says later, and it
 changes only with a new build.</li>
 <li><code>recipe</code> is the 64 lowercase hex the client gave, or <code>null</code>. The broker
-stores and returns it and never checks it.</li>
+stores and returns it and never checks it. <code>hostside environment build</code>
+sends the SHA-256 of its recipe directory, framed as
+docs/recipes.md says (<em>The digest</em>), so a client can tell
+whether an environment was built from a directory as it is now;
+<code>hostside environment save</code> sends none. It is the client's word, not the
+broker's (proposal 0011, <code>K-82</code>).</li>
 <li><code>disk_mib</code> is the disk's size, the <code>disk_size_bytes</code> of the guest object
 the runner answers the seal with, in MiB (a new object, so it has no
 <code>disk_mb</code> beside it). <code>disk_used_bytes</code> is that answer's: what its sparse
@@ -2504,6 +2529,20 @@ checks; a disk a sweep's list left out but its runner still holds,
 kept; a <code>DELETE</code>'s name judged before its wait and the environment after
 it; an environment, and a disk awaiting deletion, on a runner gone from
 the config.</li>
+<li><code>crates/cli/tests/build.rs</code> (<em>since HS-89</em>): <code>hostside environment build</code> (docs/cli.md) against the real broker and the fake runner: the
+calls of each step and their bodies, the digest sent as <code>recipe</code>,
+<code>--if-changed</code>, each check before a guest boots refusing with no create
+sent (an <code>allow-all</code> build profile by <code>allow_all_profiles</code>, and a
+status without the key), each failure after the create leaving the
+sandbox kept and stopped with no <code>PUT</code>, a refused <code>PUT</code>, a lost <code>PUT</code>
+answer sent again, a signal at each stage, the exit and the <code>--json</code>
+object of every path, and a build on another environment. By unit test
+in the library: the digest's vectors, the recipe's refusals
+(docs/recipes.md), and a command object's failure line in its order.
+<code>allow_all_profiles</code> in <code>crates/broker/tests/broker.rs</code>'s
+<code>status_has_the_stable_keys</code>, and the contract goldens that hold a
+status re-recorded. A build in a real guest is the proof's
+(<code>scripts/kvm_proof.sh</code>, HS-90).</li>
 </ul></li>
 <li><strong>Contract fixtures:</strong> one JSON file per scenario. The file's top level is
 an <strong>array</strong> (not an object) of <code>{request: {method, path, query, body_json | body_b64}, response: {status, body_json | ndjson: [lines] | body_b64}}</code>. There are no auth

@@ -51,9 +51,11 @@ const EVERY_END: &[(End, &str)] = &[
     ),
     USAGE,
     (Own, "run, logs and shell: the command's own exit status, 0 when it succeeded (for shell, 128 + n when the shell ended by signal n)"),
+    (Code(3), "environment build: a command of the build ended without success"),
+    (Code(4), "environment build: not known whether a sandbox or the environment was made"),
     (Code(EXIT_TIMED_OUT), "run or logs: the command reached its timeout and was killed"),
     (Code(EXIT_NOT_STARTED), "run or logs: the command could not be started (no exit code); shell: the sandbox's image has no /usr/local/bin/hostside-pty"),
-    (Code(EXIT_INTERRUPTED), "run: interrupted by Ctrl-C (the command was sent SIGTERM); shell: ended by SIGINT"),
+    (Code(EXIT_INTERRUPTED), "run: interrupted by Ctrl-C (the command was sent SIGTERM); shell: ended by SIGINT; environment build: Ctrl-C, SIGTERM or SIGHUP"),
     (Code(128 + libc::SIGHUP), "shell: ended by SIGHUP, or the local terminal's input ended"),
     (Code(128 + libc::SIGQUIT), "shell: ended by SIGQUIT"),
     (Code(128 + libc::SIGTERM), "shell: ended by SIGTERM"),
@@ -221,7 +223,7 @@ const TABLE: &[(&str, Io)] = &[
     (
         "environment",
         Io {
-            human: "nothing of its own: a subcommand is required (save, ls, show, rm); each is a command below, under `commands`",
+            human: "nothing of its own: a subcommand is required (save, build, ls, show, rm); each is a command below, under `commands`",
             json: "nothing of its own",
             ends: ORDINARY,
         },
@@ -232,6 +234,21 @@ const TABLE: &[(&str, Io)] = &[
             human: "one line: the environment's name, its build and `made` or `replaced` (`rust-base  build 7  made`)",
             json: "PUT /v1/environments/NAME: the environment's JSON as it came",
             ends: ORDINARY,
+        },
+    ),
+    (
+        "environment build",
+        Io {
+            human: "stdout: one line, the environment's name, its build and `made`, `replaced` or `unchanged` (`rust-web  build 8  made`); stderr: hostside's lines and the script's output",
+            json: "on success the environment as the broker sent it; on a failure one object with every key (outcome, kept, step, recipe, expires_at, command, output_tail, error, lines)",
+            ends: &[
+                (Code(0), "made, replaced, or with --if-changed unchanged"),
+                (Code(1), "a check of the build failed, or the broker is too old; the broker refused, or did not answer, before the save (a sandbox made is kept and named, or said gone)"),
+                (Code(2), "a usage error, or the recipe refused (nothing was asked of the broker)"),
+                (Code(3), "a command of the build ended without success (the sandbox is kept and named)"),
+                (Code(4), "not known whether a sandbox or the environment was made: a create or the save not answered, or the save answered broker_upstream or broker_internal"),
+                (Code(EXIT_INTERRUPTED), "Ctrl-C, SIGTERM or SIGHUP (a second one exits at once)"),
+            ],
         },
     ),
     (
@@ -603,7 +620,7 @@ mod tests {
         let save = entry(&doc["commands"], "environment save");
         assert_eq!(save["positionals"].as_array().unwrap().iter().map(|p| p["name"].clone()).collect::<Vec<_>>(), vec![json!("NAME"), json!("BOX")]);
         assert!(save["usage"].as_str().unwrap().starts_with("Usage: hostside environment save"), "{}", save["usage"]);
-        assert_eq!(commands["environment"]["commands"].as_object().unwrap().keys().collect::<Vec<_>>(), ["ls", "rm", "save", "show"]);
+        assert_eq!(commands["environment"]["commands"].as_object().unwrap().keys().collect::<Vec<_>>(), ["build", "ls", "rm", "save", "show"]);
         assert!(commands["ls"].get("commands").is_none(), "a command with no subcommands has no `commands`");
         // The rules a program needs are there, by long name.
         let new = &commands["new"];

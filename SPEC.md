@@ -714,6 +714,7 @@ clients. Caps that don't apply are `null`, never a magic number.
   "budget": "assistant",
   "profile_rule": "tighten-only",
   "profiles": ["deny-all", "deps-npm", "deps-e2e"],
+  "allow_all_profiles": [],
   "grants": ["gh.read", "local.kv"],
   "grant_sets": {"readonly": ["gh.read", "local.kv"]},
   "default_grant_set": "readonly",
@@ -779,6 +780,14 @@ clients. Caps that don't apply are `null`, never a magic number.
   `default_grant_set` is a set's name or `null`. A client with none
   configured has `[]`, `{}` and `null`. A consumer can check a name against
   them before a create that would otherwise be refused `broker_widen`.
+- `allow_all_profiles` (*since HS-89*; proposal 0011, `R-52`) lists, sorted,
+  those of the client's profiles that allow every host (`{mode =
+  "allow-all"}`), and is `[]` when none does. An upload is refused under such
+  a profile (*Network*), so a client reads this key to refuse a build whose
+  profile is one before it boots a guest, as `hostside environment build`
+  does (docs/cli.md); a broker without the key is one from before it. It
+  shows nothing a single upload would not, and nothing of a profile's
+  hosts.
 - **These spellings are the contract.** The code uses exactly these names,
   not synonyms like `group_cpu_ms_day`, `switch` or `max_vcpus`. (The config
   keys they mirror are `mem_mib_max` and `disk_mib_max` since 2026-12-06;
@@ -1504,6 +1513,18 @@ is served to the sandbox whose command it is, and a command's id is the
 whole broker's, never used twice. What a build printed is therefore in every
 sandbox made from it; a build keeps secrets out of its output.
 
+**Building one is the client's** (*since HS-89*; proposal 0011, `R-52`,
+`H-36`). `hostside environment build` (docs/cli.md) makes a kept sandbox,
+uploads a recipe directory to it, runs the recipe's script, stops the
+sandbox and sends the `PUT` below with the directory's digest as `recipe`
+(docs/recipes.md). Each step is an ordinary call, which any
+client can make itself: the broker reads no recipe, a recipe's files pass as
+any upload's do (the secret-shape check included), and following the
+script's log is the client's read of its own command. The recipe's parser,
+the digest and the build's steps are a library in `crates/cli` that the
+`hostside` binary calls (`R-52`), so a second front calls it rather than
+writing them again.
+
 **The environment object:**
 
 ```json
@@ -1541,7 +1562,12 @@ sandbox made from it; a build keeps secrets out of its output.
   It is what the build ran on, not what the runner says later, and it
   changes only with a new build.
 - `recipe` is the 64 lowercase hex the client gave, or `null`. The broker
-  stores and returns it and never checks it.
+  stores and returns it and never checks it. `hostside environment build`
+  sends the SHA-256 of its recipe directory, framed as
+  docs/recipes.md says (*The digest*), so a client can tell
+  whether an environment was built from a directory as it is now;
+  `hostside environment save` sends none. It is the client's word, not the
+  broker's (proposal 0011, `K-82`).
 - `disk_mib` is the disk's size, the `disk_size_bytes` of the guest object
   the runner answers the seal with, in MiB (a new object, so it has no
   `disk_mb` beside it). `disk_used_bytes` is that answer's: what its sparse
@@ -2814,6 +2840,21 @@ Every label is a closed word or a client's name.
     kept; a `DELETE`'s name judged before its wait and the environment after
     it; an environment, and a disk awaiting deletion, on a runner gone from
     the config.
+  - `crates/cli/tests/build.rs` (*since HS-89*): `hostside environment
+    build` (docs/cli.md) against the real broker and the fake runner: the
+    calls of each step and their bodies, the digest sent as `recipe`,
+    `--if-changed`, each check before a guest boots refusing with no create
+    sent (an `allow-all` build profile by `allow_all_profiles`, and a
+    status without the key), each failure after the create leaving the
+    sandbox kept and stopped with no `PUT`, a refused `PUT`, a lost `PUT`
+    answer sent again, a signal at each stage, the exit and the `--json`
+    object of every path, and a build on another environment. By unit test
+    in the library: the digest's vectors, the recipe's refusals
+    (docs/recipes.md), and a command object's failure line in its order.
+    `allow_all_profiles` in `crates/broker/tests/broker.rs`'s
+    `status_has_the_stable_keys`, and the contract goldens that hold a
+    status re-recorded. A build in a real guest is the proof's
+    (`scripts/kvm_proof.sh`, HS-90).
 - **Contract fixtures:** one JSON file per scenario. The file's top level is
   an **array** (not an object) of `{request: {method, path, query, body_json | body_b64}, response:
   {status, body_json | ndjson: [lines] | body_b64}}`. There are no auth

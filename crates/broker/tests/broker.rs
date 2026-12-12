@@ -1976,6 +1976,24 @@ async fn wrong_uid_is_refused() {
     assert_eq!(h.send("chatbot-a", &status).await.status, 200);
 }
 
+/// `allow_all_profiles` is the client's own profiles that allow every host: sorted, scoped to
+/// the client, and a wildcard allowlist is not one.
+#[tokio::test]
+async fn status_lists_each_clients_allow_all_profiles_sorted() {
+    let h = start_with(|c| {
+        c.replacen(
+            "profiles.open = { mode = \"allow-all\" }\n",
+            "profiles.open = { mode = \"allow-all\" }\nprofiles.anywhere = { mode = \"allow-all\" }\nprofiles.wild = { allow = [\"*.example.org\"] }\n",
+            1,
+        )
+    })
+    .await;
+    let s = h.call("assistant", "GET", "/v1/status", None).await.json();
+    assert_eq!(s["allow_all_profiles"], json!(["anywhere", "open"]));
+    let other = h.call("chatbot-b", "GET", "/v1/status", None).await.json();
+    assert_eq!(other["allow_all_profiles"], json!([]));
+}
+
 #[tokio::test]
 async fn status_has_the_stable_keys() {
     let h = start().await;
@@ -1994,6 +2012,7 @@ async fn status_has_the_stable_keys() {
     assert_eq!(
         keys(&s),
         [
+            "allow_all_profiles",
             "budget",
             "cap_group",
             "caps",
@@ -2007,6 +2026,8 @@ async fn status_has_the_stable_keys() {
             "usage"
         ]
     );
+    // The test config's assistant has one profile that allows every host: `open`.
+    assert_eq!(s["allow_all_profiles"], json!(["open"]));
     assert_eq!(
         keys(&s["usage"]),
         [

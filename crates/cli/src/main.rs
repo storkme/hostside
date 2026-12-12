@@ -1,16 +1,14 @@
 //! hostside: a command-line client for hostsided's `/v1` API
 //! (SPEC.md), on the caller's own Unix socket. docs/cli.md says how to use it.
 
-mod api;
 mod args;
-mod cp;
 mod forward;
-mod ndjson;
 mod schema;
 mod shell;
 mod show;
 mod term;
-mod units;
+
+use hostside_client::{api, cp, ndjson, units};
 
 use api::{fields, pct, sb, Client, Error};
 use args::{Cmd, CompletionShell, EnvSave, GrantSel, Global, Loc, New, Source};
@@ -451,7 +449,81 @@ async fn console_out(resp: hyper::Response<hyper::body::Incoming>, json_out: boo
 }
 
 /// One command, done. Its exit status.
+/// stderr as `environment build` writes it: hostside's lines, and the script's output between.
+struct Say;
+
+impl hostside_client::build::Progress for Say {
+    fn line(&mut self, s: &str) {
+        let _ = writeln!(std::io::stderr(), "hostside: {s}");
+    }
+    fn output(&mut self, _stream: &str, data: &str) {
+        let _ = std::io::stderr().write_all(data.as_bytes());
+    }
+}
+
+/// `environment build NAME DIR`: the library's build, with a signal's count for its two futures:
+/// Ctrl-C, SIGTERM and SIGHUP stop it once; a second ends it at once, left as it is.
+async fn environment_build(g: &Global, name: &str, dir: &std::path::Path, if_changed: bool, json_out: bool) -> i32 {
+    use hostside_client::build::{self, Failed, Outcome, Step};
+    use tokio::signal::unix::{signal, SignalKind};
+    let (tx, mut stop_rx) = tokio::sync::watch::channel(0u32);
+    let mut second_rx = tx.subscribe();
+    match (signal(SignalKind::interrupt()), signal(SignalKind::terminate()), signal(SignalKind::hangup())) {
+        (Ok(mut int), Ok(mut term), Ok(mut hup)) => {
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! { _ = int.recv() => {}, _ = term.recv() => {}, _ = hup.recv() => {} }
+                    tx.send_modify(|n| *n += 1);
+                }
+            });
+        }
+        _ => {
+            eprintln!("hostside: signals: cannot be listened to");
+            if json_out {
+                let mut f = Failed::start();
+                f.outcome = Outcome::Refused;
+                f.step = Step::Recipe;
+                f.lines = vec!["signals: cannot be listened to".into()];
+                raw(f.to_json().to_string().as_bytes());
+            }
+            return 1;
+        }
+    }
+    let req = build::Request { name, dir, if_changed };
+    let mut say = Say;
+    let stop = async move {
+        let _ = stop_rx.wait_for(|n| *n >= 1).await;
+    };
+    let again = async move {
+        let _ = second_rx.wait_for(|n| *n >= 2).await;
+    };
+    match build::build(|| socket(g).map(Client::new), &req, &mut say, stop, again).await {
+        Ok(done) => {
+            if json_out {
+                // The environment as the broker sent it.
+                raw(done.raw());
+            } else {
+                out(&format!("{}\n", done.line()));
+            }
+            0
+        }
+        Err(f) => {
+            for l in &f.stderr {
+                eprintln!("hostside: {l}");
+            }
+            if json_out {
+                raw(f.to_json().to_string().as_bytes());
+            }
+            f.exit() as i32
+        }
+    }
+}
+
 async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
+    // The build looks for the socket itself, after its recipe is read (docs/cli.md, step 2).
+    if let Cmd::EnvironmentBuild { name, dir, if_changed } = &cmd {
+        return Ok(environment_build(g, name, dir, *if_changed, g.json).await);
+    }
     let sock = socket(g).map_err(Error::other)?;
     let c = Client::new(&sock);
     let json_out = g.json;
@@ -532,6 +604,7 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
         }
         Cmd::EnvironmentLs => show!(Method::GET, "/v1/environments", None, show::environments),
         Cmd::EnvironmentShow { name } => show!(Method::GET, env_path(&name), None, show::environment),
+        Cmd::EnvironmentBuild { .. } => unreachable!("run's first lines take it"),
         Cmd::EnvironmentRm { name } => {
             c.call(Method::DELETE, &env_path(&name), None).await?;
             Ok(0)
@@ -824,7 +897,7 @@ mod tests {
         let tree = args::Cli::command();
         let env = tree.find_subcommand("environment").expect("environment");
         let names: Vec<&str> = env.get_subcommands().map(|c| c.get_name()).collect();
-        assert_eq!(names, ["save", "ls", "show", "rm"]);
+        assert_eq!(names, ["save", "build", "ls", "show", "rm"]);
         for c in env.get_subcommands() {
             assert!(c.get_about().is_some() && c.get_long_about().is_some(), "environment {}", c.get_name());
             assert!(c.get_after_long_help().is_some_and(|t| t.to_string().contains("Exit status:")), "environment {}", c.get_name());

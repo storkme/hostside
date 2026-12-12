@@ -1,0 +1,393 @@
+# Recipes
+
+*Since HS-89 (proposal 0011, `R-52` and `R-53`).* A recipe is a directory
+that says how to build an environment: a file `recipe.toml`, a setup script,
+and whatever else the script needs. `hostside environment build NAME DIR`
+builds it in a sandbox of your own and saves the result as the environment
+`NAME` ([cli.md](cli.md), *environment build*; SPEC.md, *Environments*).
+This page is the recipe's format, the rules it is held to and the digest
+that names it.
+
+A recipe is the command-line client's format. The broker reads none: the
+directory reaches the guest as any upload does, and the broker stores the
+digest the client gives and never checks it. A client that does not use
+`hostside` makes the same calls itself and may frame its own digest.
+
+## The directory
+
+```
+rust-web/
+  recipe.toml
+  setup.sh
+  files/nginx.conf
+```
+
+Everything under the directory goes up as one upload to `/work/.recipe` in
+the build's sandbox: hidden files included (there is no ignore file), the
+nine permission bits kept (the upload drops setuid, setgid and sticky),
+owned by the sandbox user, as [cli.md](cli.md)'s `cp` sends a directory.
+The script reads it there. After a successful script it is removed, so none
+of it is on the environment's disk unless the script copied it elsewhere.
+
+hostside walks the directory without following a symlink inside it, so its
+**entries** are the regular files, directories and symlinks the walk
+meets, each by its path. A symlink is an entry as a link, whether its
+target exists or not; a hard link is an entry by its path, as a file of its
+own, and nothing records that two paths share a file. After the walk, each
+file is read once, in the order of the paths' bytes, opened without
+following a link at any part of its path: the digest and the upload are
+made from that read, together.
+
+What hostside refuses before anything is made (exit 2, one line for each
+problem):
+
+Each line is one physical line, whatever the names in it: a control
+character (below 0x20, and 0x7f) is shown as `\n`, `\r`, `\t` or `\xNN`, and a
+backslash is shown doubled, so the text says exactly what the name was. The
+bytes hashed and packed are the name's own.
+
+- `DIR` is not a directory (a symlink to one is followed, as `cp` follows
+  the path it is given), or cannot be opened or listed: the one line, and
+  nothing more is looked at (`rust-web: not a directory`).
+- `recipe.toml` is not a regular-file entry of it (missing, a symlink, or
+  a directory): `rust-web/recipe.toml: not a regular file of the
+  directory`; or it is not UTF-8 text: `recipe.toml: not UTF-8 text`.
+- `recipe.toml` over 1 MiB: `rust-web/recipe.toml: too big for a
+  recipe.toml (over 1 MiB)`. It is the one file hostside holds whole, to
+  parse it, and this bounds what a recipe directory can make it hold.
+- An entry that is not a regular file, a directory or a symlink (a fifo, a
+  socket, a device): `rust-web/x: not a file, a directory or a symlink`.
+- A symlink whose target is absolute, or which, followed lexically from its
+  own directory, climbs above the recipe directory at any point (as an
+  upload's own check is made, docs/engine.md, *files_put*, but bounded by
+  the recipe directory rather than the upload's destination):
+  `rust-web/lib/run: a symlink that leads out of the recipe directory`.
+  Lexically means by the target's text alone, `..` by `..`, never by where
+  the host's filesystem would take it: `a/b` with the target
+  `../../rust-web/setup.sh` climbs out, though on the host it lands inside.
+- A file that changed between the walk and its read: its length as read
+  differs from its length when it was opened, it is no longer a regular
+  file, or a part of its path is no longer a directory (a link now):
+  `rust-web/setup.sh: changed while it was read; build again`.
+- A directory in `DIR` that cannot be opened or listed (its permissions,
+  gone or no longer a directory since the walk met it, or a listing that
+  failed part-way: none of its entries is then taken), a name the walk
+  cannot look at, or a file that cannot be opened or read (its
+  permissions, or gone): the path, then the system's error
+  (`rust-web/files: Permission denied (os error 13)`).
+
+The lines are `hostside: ` and the problem; the order they come in, and
+which of their words are the contract, are in [cli.md](cli.md),
+*environment build*, step 1.
+
+The directory has no size rule of its own (`recipe.toml` has the one
+above): the packed directory must fit your client's upload cap, below.
+
+What hostside refuses once it has read your client's status (exit 1, before
+a guest boots): the packed directory over your client's upload cap
+(`upload_max_bytes`, `hostside status`): `the recipe directory packs to 40
+MiB, over your upload cap (32 MiB)`.
+
+What the broker refuses once the guest has booted: the upload is scanned
+for secret shapes as every upload is, and a file with one is
+`broker_secret`, whose message names the file under `.recipe/` (`upload
+contains a known secret shape (a GitHub token) in .recipe/files/config.json`).
+The build's sandbox is kept, and the build exits 1 ([cli.md](cli.md),
+*environment build*). Take the secret out of the directory and build again.
+
+## `recipe.toml`
+
+```toml
+from        = "rust-base"     # optional: an environment of yours to build on
+setup       = "setup.sh"      # required: run as root in /work
+profile     = "deps-rust"     # required: the build's network
+# grant_set = "read"          # optional: the build's grants; none when absent
+vcpus       = 2
+mem         = "1536M"
+disk        = "8G"
+timeout     = "20m"
+keep_failed = "24h"           # how long a failed build's sandbox is kept
+
+[sandbox]                     # the defaults of the sandboxes made from it
+profile     = "deps-rust"
+grants      = []              # or grant_set = "..."; absent: your default grant set
+mem         = "1536M"
+keep        = "7d"
+```
+
+### The build's keys
+
+Each is sent in the create of the build's sandbox ([cli.md](cli.md),
+*environment build*, step 4) under the name in the last column. A key that
+is absent is not sent, so its value is your client's (its config) or, with
+`from`, the default of the environment beneath (SPEC.md, *A create from an
+environment*).
+
+| key | type | absent | sent as |
+|---|---|---|---|
+| `setup` | string: a path inside the directory | **required** | the command `/work/.recipe/<setup>`, with no arguments |
+| `profile` | string: one of your profiles | **required** | `profile` |
+| `grant_set` | string: one of your grant sets | no grants | `grant_set`; absent, `"grants": []` |
+| `from` | string: one of your environments | a fresh image | `source.environment` |
+| `vcpus` | integer, 1 or more | your client's, or `from`'s default | `vcpus` (clamped to your cap) |
+| `mem` | string: a size | your client's, or `from`'s default | `mem_mib` |
+| `disk` | string: a size | your client's, or `from`'s disk size | `disk_mib` |
+| `timeout` | string: a duration | your client's, or `from`'s default | `timeout_ms` (the session's) |
+| `keep_failed` | string: a duration | `"24h"` | `snapshot_expiry_ms`, with `"persistent": true` |
+
+- **`setup`** is relative, its parts joined by `/`, none of them empty, `.`
+  or `..`. It names a regular-file entry of the walk (not a symlink, and not
+  reached through one: `link/setup.sh` where `link` is a symlink is no
+  entry) with its owner's execute bit set, run directly, so it starts with a
+  `#!` line.
+- **`profile`** is always stated: a build takes no network from the
+  environment beneath it (`R-53`). It may not be one of the profiles that
+  allow every host (`allow_all_profiles` in your client's status), since an
+  upload is refused under one (SPEC.md, *Network*); hostside checks it
+  before a guest boots.
+  `profiles = [...]` arrives with profiles that compose (`R-50`); until then
+  it is refused.
+- **`grant_set`** absent means the build runs with no grants, whatever your
+  client's default grant set and whatever the defaults of the environment
+  beneath say.
+- **`from`** is an environment's name (1 to 40 of `a-z`, `0-9` and `-`,
+  starting with a letter or a digit), and not the name being built: an
+  environment is not built on itself. *Built on another*, below.
+- **Sizes** are as `--mem` and `--disk` take them ([cli.md](cli.md),
+  *Output and exit status*): `512M`, `2G`, `1.5GiB`, and a bare number is
+  MiB; a whole number of MiB, more than zero. Over your client's cap
+  (`mem_mib_max`, `disk_mib_max`) is refused before a guest boots.
+- **Durations** are as `--timeout` takes them: `90` (seconds), `30s`,
+  `10m`, `2h`, `1h30m`, `2d`; more than zero. The broker clamps them to your
+  client's caps, as at any create, so a `timeout` past `timeout_max_ms` would
+  give the build less time than it says: hostside refuses it before a guest
+  boots instead.
+- **`keep_failed`**: a build's sandbox is always kept (the environment is
+  made from a kept sandbox), and this is how long, after its stop, a failed
+  one lasts before the broker deletes it. The broker clamps it to its
+  `snapshot_expiration_max_ms` where that is set (SPEC.md, *Limits*).
+
+### `[sandbox]`: the defaults
+
+The defaults of the sandboxes made from the environment, sent as the
+`sandbox` object of the environment `PUT` (SPEC.md, *Making one*). Each key
+is sent only when given; with none, `"sandbox": {}`. A create from the
+environment that states a field gets its own (SPEC.md, *A create from an
+environment*).
+
+| key | type | sent as |
+|---|---|---|
+| `profile` | string: one of your profiles | `profile` |
+| `grants` | array of strings: your grant names, `[]` for none | `grants` |
+| `grant_set` | string: one of your grant sets | `grant_set` |
+| `vcpus` | integer, 1 or more | `vcpus` |
+| `mem` | string: a size | `mem_mib` |
+| `timeout` | string: a duration | `timeout_ms` |
+| `keep` | `false`, `true` or a duration | *`keep`*, below |
+
+- `grants` and `grant_set` together are refused. With neither, the
+  sandboxes made from the environment get your client's `default_grant_set`,
+  and that set is what the broker judges against the build's grants: under
+  `tighten-only`, a build with no grants by a client whose default set is
+  not empty needs `grants = []` here (hostside says so before a guest
+  boots).
+- No `disk`: a sandbox made from the environment has the environment's disk
+  size unless its create asks for more. No `env`: an environment's record is
+  kept, and a variable every sandbox needs is written to the disk by the
+  script (SPEC.md, *Making one*). Both are refused as unknown keys.
+- `mem` over your client's `mem_mib_max` is refused before a guest boots.
+  `vcpus`, `timeout` and `keep`'s duration are clamped by the `PUT` to your
+  client's caps and stored clamped, as a create's are.
+- `profile` is judged against the build's profile under your client's
+  `widen` rule by the broker at the `PUT`, **after the script ran**, not
+  before a guest boots: under `tighten-only` its hosts must be within the
+  build's (compared as the config writes them, so `*.example.org` covers
+  itself and not `api.example.org`), and under `own-profiles` it may not
+  allow every host (SPEC.md, *Network*). A refusal there (`broker_widen`)
+  keeps the build's sandbox, and the printed `save` line, with another
+  `--profile`, finishes it ([cli.md](cli.md), *A refused `PUT`*).
+- `profiles = [...]` is refused until profiles compose (`R-50`).
+
+### `keep`
+
+| `keep` | sent in `sandbox` | a sandbox made from the environment |
+|---|---|---|
+| absent, or `false` | nothing | not kept (a create's own default) |
+| `true` | `"persistent": true` | kept, with the expiry a kept create that names none gets (SPEC.md, *Limits*) |
+| a duration, `"7d"` | `"persistent": true, "snapshot_expiry_ms": 604800000` | kept, and deleted seven days after a stop (the `PUT` clamps it to the broker's most) |
+
+A create from the environment can still say otherwise: `hostside new
+--environment NAME --no-keep` is not kept, whatever `keep` says.
+
+### Anything else is refused
+
+hostside reads `recipe.toml` whole before it makes anything, and every
+problem is one line on stderr, `hostside: recipe.toml: <key>: <what is
+wrong>`, and exit 2. Nothing is accepted and ignored:
+
+- a file that is not TOML (the parser's line and message);
+- a key the tables above do not name, at the top or in `[sandbox]`, and a
+  table other than `[sandbox]`: `recipe.toml: sandbox.disk: not a key of a
+  recipe`;
+- a value of another type than its row says: `recipe.toml: mem: a size is a
+  string, such as "1536M"`;
+- a size or a duration that does not parse, or is zero; `vcpus` below 1;
+- `from` off the name rule, or the name being built;
+- `setup` off its rule, not a regular-file entry of the walk, or not
+  executable by its owner;
+- `grants` and `grant_set` together in `[sandbox]`;
+- `profiles`, at the top or in `[sandbox]`.
+
+## What is checked before a guest boots
+
+[cli.md](cli.md), *environment build*, step 3, lists them with what each
+prints: the names against your client's (`hostside status`), the build's
+profile against those that allow every host, the sizes and the build's
+`timeout` against its caps, `from` and its disk, whether your client may
+keep sandboxes and the room under `environments_max`, the grants of
+`[sandbox]` against the build's under your client's `widen` rule, and the
+upload's size. `[sandbox]`'s profile is not among them: the `PUT` judges
+it, after the script (*`[sandbox]`*, above). A recipe that passes them can
+still fail in its script, and the broker judges the environment `PUT` again
+at the end.
+
+## The setup script
+
+`setup` runs once, as root (uid 0), with `/work` as its working directory,
+as a detached command of the build's sandbox: `hostside cmds BOX` lists it,
+and its output is followed on your terminal. Its environment is a command's
+(docs/engine.md, *exec*): the proxy variables point at the guest's
+bridge, so `curl`, `git` and `apt` reach what the build's profile allows.
+
+- **Success** is an exit of 0, and not ended by the build's timeout, the
+  agent's log cap or the guest's end ([cli.md](cli.md), step 6). Anything
+  else fails the build, and the sandbox is kept for you to look at.
+- **What it writes is the environment.** The workspace, `/work`, becomes the
+  environment's disk, and so does what a package manager writes to the
+  image's own directories: a guest's changes to its root are kept on the
+  workspace (docs/engine.md, *Overlay drift*). `/work/sandbox` is where a
+  sandbox made from it starts.
+- **Do not log in from it** (`K-90`). A login made during a build is on the
+  disk of every sandbox made from it, and so is anything a command of the
+  build printed, the script's whole output among it: the agent keeps
+  commands' logs on the workspace (SPEC.md, *Log retention*), and an
+  environment's disk carries them into every sandbox made from it, where
+  root can read them (SPEC.md, *Environments*).
+- **A daemon it starts must not hold its output.** A command ends when its
+  output closes, so a daemon that keeps the script's stdout or stderr open
+  holds the build until its timeout. Send a daemon's output to a file, and
+  stop it before the script exits; the sandbox's stop ends what is left.
+- **The network closes at the profile's limit** (`K-93`): the sweep cuts a
+  sandbox to `deny-all` once it has been off it for the profile's
+  `open_secs`, or `[sweep].network_open_secs` (15 minutes by default;
+  SPEC.md, *Sweep*). A build that fetches for longer loses its network, and
+  under `tighten-only` its environment's sandboxes may then have no network.
+  Ask your operator for a build profile whose limit covers the build.
+- **A recipe can be changed by whoever can change its directory** (`K-88`):
+  building a branch's recipe gives that branch the build's profile and
+  grants.
+- **An upload taints** where your client's `uploads_taint` is on, the
+  default: the build's sandbox, its environment and every sandbox made from
+  it (`K-91`).
+
+## Built on another
+
+With `from`, the build's sandbox is a copy of that environment's disk (a
+create with `source.environment`), so the script finds what the one beneath
+installed. It takes from the one beneath its disk and the sizes the recipe
+leaves out (`vcpus`, `mem`, `timeout`), and never its network or its grants:
+the recipe states both. `disk` is at least the size of the one beneath (a
+smaller one is refused before a guest boots). The new environment's `from`
+is `{"name", "build"}` of the one it copied, the broker's own record.
+
+When the one beneath is built again or deleted, every environment on it
+reads `"stale": true` (SPEC.md, *Stale*), and `hostside environment build
+--if-changed` builds it again. A build on a stale environment is stale from
+the start; hostside says so before it boots, and builds it.
+
+## The digest
+
+The environment's `recipe` is the SHA-256 of the directory, as 64 lowercase
+hex. Two directories that differ in a path, a type, a mode, a file's bytes
+or a symlink's target never give the same input.
+
+**The entries** are the directory's entries (*The directory*, above), not
+the directory itself: each regular file, directory and symlink, hidden ones
+included, a symlink as a link (never followed, dangling or not), and each
+path of a hard link as a file of its own. A path is relative to the
+directory, its parts joined by `/`, with no `./` before it and no `/` after
+it, as the bytes the filesystem holds (no case or Unicode folding, and no
+decoding: a name need not be UTF-8). The entries are taken **in the
+unsigned order of their paths' bytes** (`0x00` lowest, `0xFF` highest,
+compared as whole paths, a shorter path first where one is the start of the
+other: `a`, `a-b`, `a/b`, since `-` is 0x2D and `/` is 0x2F), which is not
+the order of a walk that finishes one directory before the next.
+
+**Each entry** is, in this order:
+
+| field | bytes |
+|---|---|
+| type | 1: `f` (0x66) a regular file, `d` (0x64) a directory, `l` (0x6C) a symlink |
+| mode | 2, big-endian: the nine permission bits (`st_mode & 0o777`, the bits an upload keeps: setuid, setgid and sticky are not in it); 0 for a symlink |
+| path's length | 8, big-endian |
+| path | its bytes |
+| content's length | 8, big-endian |
+| content | a file's bytes, from the one read (*The directory*); a symlink's target as `readlink` gives it; nothing for a directory |
+
+There is no header and nothing between entries, and no limit of the
+digest's own on a file's size: the upload cap bounds the directory. The
+entry for a directory
+`lib` with mode `0755`:
+
+```
+64 01 ed 00 00 00 00 00 00 00 03 6c 69 62 00 00 00 00 00 00 00 00
+```
+
+and for `lib/run`, a symlink to `../setup.sh`:
+
+```
+6c 00 00 00 00 00 00 00 00 00 07 6c 69 62 2f 72 75 6e 00 00 00 00 00 00 00 0b 2e 2e 2f 73 65 74 75 70 2e 73 68
+```
+
+**Test vectors.** V1 is a directory of four entries: `recipe.toml`, mode
+`0644`, holding `setup = "setup.sh"` and `profile = "deps-apt"`, each line
+ended by a newline; `setup.sh`, mode `0755`, holding the three lines
+`#!/bin/sh`, `set -e` and `apt-get install -y sqlite3`, each ended by a
+newline; `lib`, a directory, mode `0755`; and `lib/run`, a symlink to
+`../setup.sh`.
+
+| | the directory | digest |
+|---|---|---|
+| V0 | empty | `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855` |
+| V1 | as above | `369b72807037306b763f101e6e0ce70bc46cb04491998ee95ab0fabf559a2899` |
+| V2 | V1 with `recipe.toml` at `0640` (a read bit off) | `32873de2fd4fbc4e7b1e00bef01fa6fd9e31006916db79b9239afd7047169cf1` |
+| V3 | V1 with `setup.sh` at `0644` (the execute bits off) | `78177090d5d538e92519da42dafed25545314e0b0b343213a4034c39e6ae2a97` |
+| V4 | V1 with `lib/run` a symlink to `../recipe.toml` | `41ed729fafbd77ea638f1d1919c9125b299a6ca99acea5bb7ee1d5c87d977462` |
+| V5 | one file `ab`, mode `0644`, holding `c` | `b89861fc0c7ff205ee110f7db90dffda64ff8e5ed220e47cfe6519035774e6de` |
+| V6 | one file `a`, mode `0644`, holding `bc` | `b627a7c6c43bfafe360d6c6ff5fb7ebbe8401840a6fe4009c3e9734fc39a788f` |
+| V7 | a directory `a` (`0755`) holding a file `b` (`0644`, `1` and a newline), and a file `a-b` (`0644`, `2` and a newline) | `286bd8e30dedfc5dc05a21d273365e72e7cfd5872bfe1b2298973450ee2eabb2` |
+
+V5 and V6 move a byte between a path and a file's content, and V7 holds the
+order. They were computed by a short script that frames each entry from a
+list written out by hand, and again by walking a real directory made with
+those modes, contents and links, and checked that the two agree; V5 and V6
+also by hand:
+
+```sh
+printf 'f\001\244\000\000\000\000\000\000\000\002ab\000\000\000\000\000\000\000\001c' | sha256sum
+printf 'f\001\244\000\000\000\000\000\000\000\001a\000\000\000\000\000\000\000\002bc' | sha256sum
+```
+
+## Examples
+
+[examples/02-install-dependencies/recipes/](../examples/02-install-dependencies/recipes/)
+holds two:
+
+- `sqlite3/`: installs one package from the Ubuntu archive, so a sandbox
+  made from it has `sqlite3` with its network closed. It needs a profile
+  that allows the archive and a client that may keep sandboxes, which the
+  example's `config.toml` does not have: its `recipe.toml` says what to
+  add. It has not been run by hostside's own proof yet.
+- `docker/`: installs the distribution's Docker and Compose, and a script
+  that starts the daemon in a sandbox made from it. It has not been run by
+  hostside's own proof yet; its comments say what it relies on.

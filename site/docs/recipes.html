@@ -1,0 +1,469 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Recipes · hostside</title>
+<meta name="description" content="Since HS-89 (proposal 0011, R-52 and R-53). A recipe is a directory that says how to build an environment: a file recipe.toml, a setup script, and">
+<link rel="canonical" href="https://hostside.dev/docs/recipes.html">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="hostside">
+<meta property="og:title" content="Recipes · hostside">
+<meta property="og:description" content="Since HS-89 (proposal 0011, R-52 and R-53). A recipe is a directory that says how to build an environment: a file recipe.toml, a setup script, and">
+<meta property="og:url" content="https://hostside.dev/docs/recipes.html">
+<meta property="og:image" content="https://hostside.dev/og.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="The hostside wordmark, split by a red wall. Host side: Holds the keys. Makes the rules. Sandbox side: MicroVMs run the code. And hold nothing.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="./docs.css">
+<script>document.documentElement.classList.add("js");</script>
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<header class="topbar">
+  <a class="wm" href="../index.html"><b>host</b><i>side</i></a>
+  <a class="crumb" href="./index.html">Docs</a>
+  <a class="out" href="https://github.com/storkme/hostside">GitHub</a>
+</header>
+<div class="nav-bar">
+  <button type="button" class="nav-toggle" aria-expanded="false" aria-controls="site-nav">Contents</button>
+</div>
+<div class="shell">
+  <nav class="sidebar" id="site-nav" aria-label="Documentation">
+<div class="nav-sec">
+<h2>Start</h2>
+<ul>
+<li><a href="./index.html">Overview</a></li>
+<li><a href="./install.html">Install</a></li>
+<li><a href="./quickstart.html">Quickstart</a></li>
+<li><a href="./run-it.html">Run it</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Concepts</h2>
+<ul>
+<li><a href="./channels.html">Ways out</a></li>
+<li><a href="./capabilities.html">Capabilities</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Guides</h2>
+<ul>
+<li><a href="./walkthroughs.html">Walkthroughs</a></li>
+<li><a href="./config-cookbook.html">Config cookbook</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Operate</h2>
+<ul>
+<li><a href="./config-map.html">Config map</a></li>
+<li><a href="./runner.html">The runner</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Security</h2>
+<ul>
+<li><a href="./security.html">Security model</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Reference</h2>
+<ul>
+<li><a href="./spec.html">API specification</a></li>
+<li><a href="./cli.html">Command-line client</a></li>
+<li><a href="./recipes.html" aria-current="page">Recipes</a></li>
+<li><a href="./cap.html">The capability gateway</a></li>
+<li><a href="./changes.html">Changes</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Internals</h2>
+<ul>
+<li><a href="./engine.html">Engine</a></li>
+<li><a href="./layout.html">Layout</a></li>
+</ul>
+</div>
+  </nav>
+  <main class="content" id="content">
+    <article class="doc">
+<aside class="alpha-note" role="note"><strong>Alpha docs.</strong> This is alpha software. These pages have not been thoroughly reviewed yet, and they will change. Read the <a href="./security.html#known-gaps">known gaps</a> before you rely on it, or <a href="https://github.com/storkme/hostside/issues/new/choose">send feedback</a>.</aside>
+<h1 id="recipes">Recipes</h1>
+<p><em>Since HS-89 (proposal 0011, <code>R-52</code> and <code>R-53</code>).</em> A recipe is a directory
+that says how to build an environment: a file <code>recipe.toml</code>, a setup script,
+and whatever else the script needs. <code>hostside environment build NAME DIR</code>
+builds it in a sandbox of your own and saves the result as the environment
+<code>NAME</code> (<a href="cli.html">cli.md</a>, <em>environment build</em>; SPEC.md, <em>Environments</em>).
+This page is the recipe's format, the rules it is held to and the digest
+that names it.</p>
+<p>A recipe is the command-line client's format. The broker reads none: the
+directory reaches the guest as any upload does, and the broker stores the
+digest the client gives and never checks it. A client that does not use
+<code>hostside</code> makes the same calls itself and may frame its own digest.</p>
+<h2 id="the-directory">The directory</h2>
+<pre tabindex="0"><code>rust-web/
+  recipe.toml
+  setup.sh
+  files/nginx.conf
+</code></pre>
+<p>Everything under the directory goes up as one upload to <code>/work/.recipe</code> in
+the build's sandbox: hidden files included (there is no ignore file), the
+nine permission bits kept (the upload drops setuid, setgid and sticky),
+owned by the sandbox user, as <a href="cli.html">cli.md</a>'s <code>cp</code> sends a directory.
+The script reads it there. After a successful script it is removed, so none
+of it is on the environment's disk unless the script copied it elsewhere.</p>
+<p>hostside walks the directory without following a symlink inside it, so its
+<strong>entries</strong> are the regular files, directories and symlinks the walk
+meets, each by its path. A symlink is an entry as a link, whether its
+target exists or not; a hard link is an entry by its path, as a file of its
+own, and nothing records that two paths share a file. After the walk, each
+file is read once, in the order of the paths' bytes, opened without
+following a link at any part of its path: the digest and the upload are
+made from that read, together.</p>
+<p>What hostside refuses before anything is made (exit 2, one line for each
+problem):</p>
+<p>Each line is one physical line, whatever the names in it: a control
+character (below 0x20, and 0x7f) is shown as <code>\n</code>, <code>\r</code>, <code>\t</code> or <code>\xNN</code>, and a
+backslash is shown doubled, so the text says exactly what the name was. The
+bytes hashed and packed are the name's own.</p>
+<ul>
+<li><code>DIR</code> is not a directory (a symlink to one is followed, as <code>cp</code> follows
+the path it is given), or cannot be opened or listed: the one line, and
+nothing more is looked at (<code>rust-web: not a directory</code>).</li>
+<li><code>recipe.toml</code> is not a regular-file entry of it (missing, a symlink, or
+a directory): <code>rust-web/recipe.toml: not a regular file of the directory</code>; or it is not UTF-8 text: <code>recipe.toml: not UTF-8 text</code>.</li>
+<li><code>recipe.toml</code> over 1 MiB: <code>rust-web/recipe.toml: too big for a recipe.toml (over 1 MiB)</code>. It is the one file hostside holds whole, to
+parse it, and this bounds what a recipe directory can make it hold.</li>
+<li>An entry that is not a regular file, a directory or a symlink (a fifo, a
+socket, a device): <code>rust-web/x: not a file, a directory or a symlink</code>.</li>
+<li>A symlink whose target is absolute, or which, followed lexically from its
+own directory, climbs above the recipe directory at any point (as an
+upload's own check is made, docs/engine.md, <em>files_put</em>, but bounded by
+the recipe directory rather than the upload's destination):
+<code>rust-web/lib/run: a symlink that leads out of the recipe directory</code>.
+Lexically means by the target's text alone, <code>..</code> by <code>..</code>, never by where
+the host's filesystem would take it: <code>a/b</code> with the target
+<code>../../rust-web/setup.sh</code> climbs out, though on the host it lands inside.</li>
+<li>A file that changed between the walk and its read: its length as read
+differs from its length when it was opened, it is no longer a regular
+file, or a part of its path is no longer a directory (a link now):
+<code>rust-web/setup.sh: changed while it was read; build again</code>.</li>
+<li>A directory in <code>DIR</code> that cannot be opened or listed (its permissions,
+gone or no longer a directory since the walk met it, or a listing that
+failed part-way: none of its entries is then taken), a name the walk
+cannot look at, or a file that cannot be opened or read (its
+permissions, or gone): the path, then the system's error
+(<code>rust-web/files: Permission denied (os error 13)</code>).</li>
+</ul>
+<p>The lines are <code>hostside: </code> and the problem; the order they come in, and
+which of their words are the contract, are in <a href="cli.html">cli.md</a>,
+<em>environment build</em>, step 1.</p>
+<p>The directory has no size rule of its own (<code>recipe.toml</code> has the one
+above): the packed directory must fit your client's upload cap, below.</p>
+<p>What hostside refuses once it has read your client's status (exit 1, before
+a guest boots): the packed directory over your client's upload cap
+(<code>upload_max_bytes</code>, <code>hostside status</code>): <code>the recipe directory packs to 40 MiB, over your upload cap (32 MiB)</code>.</p>
+<p>What the broker refuses once the guest has booted: the upload is scanned
+for secret shapes as every upload is, and a file with one is
+<code>broker_secret</code>, whose message names the file under <code>.recipe/</code> (<code>upload contains a known secret shape (a GitHub token) in .recipe/files/config.json</code>).
+The build's sandbox is kept, and the build exits 1 (<a href="cli.html">cli.md</a>,
+<em>environment build</em>). Take the secret out of the directory and build again.</p>
+<h2 id="recipetoml"><code>recipe.toml</code></h2>
+<pre tabindex="0"><code class="language-toml"><span class="hl-key">from</span>        <span class="hl-punct">=</span> <span class="hl-string">"rust-base"</span>     <span class="hl-comment"># optional: an environment of yours to build on</span>
+<span class="hl-key">setup</span>       <span class="hl-punct">=</span> <span class="hl-string">"setup.sh"</span>      <span class="hl-comment"># required: run as root in /work</span>
+<span class="hl-key">profile</span>     <span class="hl-punct">=</span> <span class="hl-string">"deps-rust"</span>     <span class="hl-comment"># required: the build's network</span>
+<span class="hl-comment"># grant_set = "read"          # optional: the build's grants; none when absent</span>
+<span class="hl-key">vcpus</span>       <span class="hl-punct">=</span> <span class="hl-number">2</span>
+<span class="hl-key">mem</span>         <span class="hl-punct">=</span> <span class="hl-string">"1536M"</span>
+<span class="hl-key">disk</span>        <span class="hl-punct">=</span> <span class="hl-string">"8G"</span>
+<span class="hl-key">timeout</span>     <span class="hl-punct">=</span> <span class="hl-string">"20m"</span>
+<span class="hl-key">keep_failed</span> <span class="hl-punct">=</span> <span class="hl-string">"24h"</span>           <span class="hl-comment"># how long a failed build's sandbox is kept</span>
+
+<span class="hl-section">[sandbox]</span>                     <span class="hl-comment"># the defaults of the sandboxes made from it</span>
+<span class="hl-key">profile</span>     <span class="hl-punct">=</span> <span class="hl-string">"deps-rust"</span>
+<span class="hl-key">grants</span>      <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-punct">]</span>              <span class="hl-comment"># or grant_set = "..."; absent: your default grant set</span>
+<span class="hl-key">mem</span>         <span class="hl-punct">=</span> <span class="hl-string">"1536M"</span>
+<span class="hl-key">keep</span>        <span class="hl-punct">=</span> <span class="hl-string">"7d"</span>
+</code></pre>
+<h3 id="the-builds-keys">The build's keys</h3>
+<p>Each is sent in the create of the build's sandbox (<a href="cli.html">cli.md</a>,
+<em>environment build</em>, step 4) under the name in the last column. A key that
+is absent is not sent, so its value is your client's (its config) or, with
+<code>from</code>, the default of the environment beneath (SPEC.md, <em>A create from an
+environment</em>).</p>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>key</th><th>type</th><th>absent</th><th>sent as</th></tr></thead><tbody><tr><td><code>setup</code></td><td>string: a path inside the directory</td><td><strong>required</strong></td><td>the command <code>/work/.recipe/&lt;setup&gt;</code>, with no arguments</td></tr><tr><td><code>profile</code></td><td>string: one of your profiles</td><td><strong>required</strong></td><td><code>profile</code></td></tr><tr><td><code>grant_set</code></td><td>string: one of your grant sets</td><td>no grants</td><td><code>grant_set</code>; absent, <code>"grants": []</code></td></tr><tr><td><code>from</code></td><td>string: one of your environments</td><td>a fresh image</td><td><code>source.environment</code></td></tr><tr><td><code>vcpus</code></td><td>integer, 1 or more</td><td>your client's, or <code>from</code>'s default</td><td><code>vcpus</code> (clamped to your cap)</td></tr><tr><td><code>mem</code></td><td>string: a size</td><td>your client's, or <code>from</code>'s default</td><td><code>mem_mib</code></td></tr><tr><td><code>disk</code></td><td>string: a size</td><td>your client's, or <code>from</code>'s disk size</td><td><code>disk_mib</code></td></tr><tr><td><code>timeout</code></td><td>string: a duration</td><td>your client's, or <code>from</code>'s default</td><td><code>timeout_ms</code> (the session's)</td></tr><tr><td><code>keep_failed</code></td><td>string: a duration</td><td><code>"24h"</code></td><td><code>snapshot_expiry_ms</code>, with <code>"persistent": true</code></td></tr></tbody></table></div>
+<ul>
+<li><strong><code>setup</code></strong> is relative, its parts joined by <code>/</code>, none of them empty, <code>.</code>
+or <code>..</code>. It names a regular-file entry of the walk (not a symlink, and not
+reached through one: <code>link/setup.sh</code> where <code>link</code> is a symlink is no
+entry) with its owner's execute bit set, run directly, so it starts with a
+<code>#!</code> line.</li>
+<li><strong><code>profile</code></strong> is always stated: a build takes no network from the
+environment beneath it (<code>R-53</code>). It may not be one of the profiles that
+allow every host (<code>allow_all_profiles</code> in your client's status), since an
+upload is refused under one (SPEC.md, <em>Network</em>); hostside checks it
+before a guest boots.
+<code>profiles = [...]</code> arrives with profiles that compose (<code>R-50</code>); until then
+it is refused.</li>
+<li><strong><code>grant_set</code></strong> absent means the build runs with no grants, whatever your
+client's default grant set and whatever the defaults of the environment
+beneath say.</li>
+<li><strong><code>from</code></strong> is an environment's name (1 to 40 of <code>a-z</code>, <code>0-9</code> and <code>-</code>,
+starting with a letter or a digit), and not the name being built: an
+environment is not built on itself. <em>Built on another</em>, below.</li>
+<li><strong>Sizes</strong> are as <code>--mem</code> and <code>--disk</code> take them (<a href="cli.html">cli.md</a>,
+<em>Output and exit status</em>): <code>512M</code>, <code>2G</code>, <code>1.5GiB</code>, and a bare number is
+MiB; a whole number of MiB, more than zero. Over your client's cap
+(<code>mem_mib_max</code>, <code>disk_mib_max</code>) is refused before a guest boots.</li>
+<li><strong>Durations</strong> are as <code>--timeout</code> takes them: <code>90</code> (seconds), <code>30s</code>,
+<code>10m</code>, <code>2h</code>, <code>1h30m</code>, <code>2d</code>; more than zero. The broker clamps them to your
+client's caps, as at any create, so a <code>timeout</code> past <code>timeout_max_ms</code> would
+give the build less time than it says: hostside refuses it before a guest
+boots instead.</li>
+<li><strong><code>keep_failed</code></strong>: a build's sandbox is always kept (the environment is
+made from a kept sandbox), and this is how long, after its stop, a failed
+one lasts before the broker deletes it. The broker clamps it to its
+<code>snapshot_expiration_max_ms</code> where that is set (SPEC.md, <em>Limits</em>).</li>
+</ul>
+<h3 id="sandbox-the-defaults"><code>[sandbox]</code>: the defaults</h3>
+<p>The defaults of the sandboxes made from the environment, sent as the
+<code>sandbox</code> object of the environment <code>PUT</code> (SPEC.md, <em>Making one</em>). Each key
+is sent only when given; with none, <code>"sandbox": {}</code>. A create from the
+environment that states a field gets its own (SPEC.md, <em>A create from an
+environment</em>).</p>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>key</th><th>type</th><th>sent as</th></tr></thead><tbody><tr><td><code>profile</code></td><td>string: one of your profiles</td><td><code>profile</code></td></tr><tr><td><code>grants</code></td><td>array of strings: your grant names, <code>[]</code> for none</td><td><code>grants</code></td></tr><tr><td><code>grant_set</code></td><td>string: one of your grant sets</td><td><code>grant_set</code></td></tr><tr><td><code>vcpus</code></td><td>integer, 1 or more</td><td><code>vcpus</code></td></tr><tr><td><code>mem</code></td><td>string: a size</td><td><code>mem_mib</code></td></tr><tr><td><code>timeout</code></td><td>string: a duration</td><td><code>timeout_ms</code></td></tr><tr><td><code>keep</code></td><td><code>false</code>, <code>true</code> or a duration</td><td><em><code>keep</code></em>, below</td></tr></tbody></table></div>
+<ul>
+<li><code>grants</code> and <code>grant_set</code> together are refused. With neither, the
+sandboxes made from the environment get your client's <code>default_grant_set</code>,
+and that set is what the broker judges against the build's grants: under
+<code>tighten-only</code>, a build with no grants by a client whose default set is
+not empty needs <code>grants = []</code> here (hostside says so before a guest
+boots).</li>
+<li>No <code>disk</code>: a sandbox made from the environment has the environment's disk
+size unless its create asks for more. No <code>env</code>: an environment's record is
+kept, and a variable every sandbox needs is written to the disk by the
+script (SPEC.md, <em>Making one</em>). Both are refused as unknown keys.</li>
+<li><code>mem</code> over your client's <code>mem_mib_max</code> is refused before a guest boots.
+<code>vcpus</code>, <code>timeout</code> and <code>keep</code>'s duration are clamped by the <code>PUT</code> to your
+client's caps and stored clamped, as a create's are.</li>
+<li><code>profile</code> is judged against the build's profile under your client's
+<code>widen</code> rule by the broker at the <code>PUT</code>, <strong>after the script ran</strong>, not
+before a guest boots: under <code>tighten-only</code> its hosts must be within the
+build's (compared as the config writes them, so <code>*.example.org</code> covers
+itself and not <code>api.example.org</code>), and under <code>own-profiles</code> it may not
+allow every host (SPEC.md, <em>Network</em>). A refusal there (<code>broker_widen</code>)
+keeps the build's sandbox, and the printed <code>save</code> line, with another
+<code>--profile</code>, finishes it (<a href="cli.html">cli.md</a>, <em>A refused <code>PUT</code></em>).</li>
+<li><code>profiles = [...]</code> is refused until profiles compose (<code>R-50</code>).</li>
+</ul>
+<h3 id="keep"><code>keep</code></h3>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th><code>keep</code></th><th>sent in <code>sandbox</code></th><th>a sandbox made from the environment</th></tr></thead><tbody><tr><td>absent, or <code>false</code></td><td>nothing</td><td>not kept (a create's own default)</td></tr><tr><td><code>true</code></td><td><code>"persistent": true</code></td><td>kept, with the expiry a kept create that names none gets (SPEC.md, <em>Limits</em>)</td></tr><tr><td>a duration, <code>"7d"</code></td><td><code>"persistent": true, "snapshot_expiry_ms": 604800000</code></td><td>kept, and deleted seven days after a stop (the <code>PUT</code> clamps it to the broker's most)</td></tr></tbody></table></div>
+<p>A create from the environment can still say otherwise: <code>hostside new --environment NAME --no-keep</code> is not kept, whatever <code>keep</code> says.</p>
+<h3 id="anything-else-is-refused">Anything else is refused</h3>
+<p>hostside reads <code>recipe.toml</code> whole before it makes anything, and every
+problem is one line on stderr, <code>hostside: recipe.toml: &lt;key&gt;: &lt;what is wrong&gt;</code>, and exit 2. Nothing is accepted and ignored:</p>
+<ul>
+<li>a file that is not TOML (the parser's line and message);</li>
+<li>a key the tables above do not name, at the top or in <code>[sandbox]</code>, and a
+table other than <code>[sandbox]</code>: <code>recipe.toml: sandbox.disk: not a key of a recipe</code>;</li>
+<li>a value of another type than its row says: <code>recipe.toml: mem: a size is a string, such as "1536M"</code>;</li>
+<li>a size or a duration that does not parse, or is zero; <code>vcpus</code> below 1;</li>
+<li><code>from</code> off the name rule, or the name being built;</li>
+<li><code>setup</code> off its rule, not a regular-file entry of the walk, or not
+executable by its owner;</li>
+<li><code>grants</code> and <code>grant_set</code> together in <code>[sandbox]</code>;</li>
+<li><code>profiles</code>, at the top or in <code>[sandbox]</code>.</li>
+</ul>
+<h2 id="what-is-checked-before-a-guest-boots">What is checked before a guest boots</h2>
+<p><a href="cli.html">cli.md</a>, <em>environment build</em>, step 3, lists them with what each
+prints: the names against your client's (<code>hostside status</code>), the build's
+profile against those that allow every host, the sizes and the build's
+<code>timeout</code> against its caps, <code>from</code> and its disk, whether your client may
+keep sandboxes and the room under <code>environments_max</code>, the grants of
+<code>[sandbox]</code> against the build's under your client's <code>widen</code> rule, and the
+upload's size. <code>[sandbox]</code>'s profile is not among them: the <code>PUT</code> judges
+it, after the script (<em><code>[sandbox]</code></em>, above). A recipe that passes them can
+still fail in its script, and the broker judges the environment <code>PUT</code> again
+at the end.</p>
+<h2 id="the-setup-script">The setup script</h2>
+<p><code>setup</code> runs once, as root (uid 0), with <code>/work</code> as its working directory,
+as a detached command of the build's sandbox: <code>hostside cmds BOX</code> lists it,
+and its output is followed on your terminal. Its environment is a command's
+(docs/engine.md, <em>exec</em>): the proxy variables point at the guest's
+bridge, so <code>curl</code>, <code>git</code> and <code>apt</code> reach what the build's profile allows.</p>
+<ul>
+<li><strong>Success</strong> is an exit of 0, and not ended by the build's timeout, the
+agent's log cap or the guest's end (<a href="cli.html">cli.md</a>, step 6). Anything
+else fails the build, and the sandbox is kept for you to look at.</li>
+<li><strong>What it writes is the environment.</strong> The workspace, <code>/work</code>, becomes the
+environment's disk, and so does what a package manager writes to the
+image's own directories: a guest's changes to its root are kept on the
+workspace (docs/engine.md, <em>Overlay drift</em>). <code>/work/sandbox</code> is where a
+sandbox made from it starts.</li>
+<li><strong>Do not log in from it</strong> (<code>K-90</code>). A login made during a build is on the
+disk of every sandbox made from it, and so is anything a command of the
+build printed, the script's whole output among it: the agent keeps
+commands' logs on the workspace (SPEC.md, <em>Log retention</em>), and an
+environment's disk carries them into every sandbox made from it, where
+root can read them (SPEC.md, <em>Environments</em>).</li>
+<li><strong>A daemon it starts must not hold its output.</strong> A command ends when its
+output closes, so a daemon that keeps the script's stdout or stderr open
+holds the build until its timeout. Send a daemon's output to a file, and
+stop it before the script exits; the sandbox's stop ends what is left.</li>
+<li><strong>The network closes at the profile's limit</strong> (<code>K-93</code>): the sweep cuts a
+sandbox to <code>deny-all</code> once it has been off it for the profile's
+<code>open_secs</code>, or <code>[sweep].network_open_secs</code> (15 minutes by default;
+SPEC.md, <em>Sweep</em>). A build that fetches for longer loses its network, and
+under <code>tighten-only</code> its environment's sandboxes may then have no network.
+Ask your operator for a build profile whose limit covers the build.</li>
+<li><strong>A recipe can be changed by whoever can change its directory</strong> (<code>K-88</code>):
+building a branch's recipe gives that branch the build's profile and
+grants.</li>
+<li><strong>An upload taints</strong> where your client's <code>uploads_taint</code> is on, the
+default: the build's sandbox, its environment and every sandbox made from
+it (<code>K-91</code>).</li>
+</ul>
+<h2 id="built-on-another">Built on another</h2>
+<p>With <code>from</code>, the build's sandbox is a copy of that environment's disk (a
+create with <code>source.environment</code>), so the script finds what the one beneath
+installed. It takes from the one beneath its disk and the sizes the recipe
+leaves out (<code>vcpus</code>, <code>mem</code>, <code>timeout</code>), and never its network or its grants:
+the recipe states both. <code>disk</code> is at least the size of the one beneath (a
+smaller one is refused before a guest boots). The new environment's <code>from</code>
+is <code>{"name", "build"}</code> of the one it copied, the broker's own record.</p>
+<p>When the one beneath is built again or deleted, every environment on it
+reads <code>"stale": true</code> (SPEC.md, <em>Stale</em>), and <code>hostside environment build --if-changed</code> builds it again. A build on a stale environment is stale from
+the start; hostside says so before it boots, and builds it.</p>
+<h2 id="the-digest">The digest</h2>
+<p>The environment's <code>recipe</code> is the SHA-256 of the directory, as 64 lowercase
+hex. Two directories that differ in a path, a type, a mode, a file's bytes
+or a symlink's target never give the same input.</p>
+<p><strong>The entries</strong> are the directory's entries (<em>The directory</em>, above), not
+the directory itself: each regular file, directory and symlink, hidden ones
+included, a symlink as a link (never followed, dangling or not), and each
+path of a hard link as a file of its own. A path is relative to the
+directory, its parts joined by <code>/</code>, with no <code>./</code> before it and no <code>/</code> after
+it, as the bytes the filesystem holds (no case or Unicode folding, and no
+decoding: a name need not be UTF-8). The entries are taken <strong>in the
+unsigned order of their paths' bytes</strong> (<code>0x00</code> lowest, <code>0xFF</code> highest,
+compared as whole paths, a shorter path first where one is the start of the
+other: <code>a</code>, <code>a-b</code>, <code>a/b</code>, since <code>-</code> is 0x2D and <code>/</code> is 0x2F), which is not
+the order of a walk that finishes one directory before the next.</p>
+<p><strong>Each entry</strong> is, in this order:</p>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>field</th><th>bytes</th></tr></thead><tbody><tr><td>type</td><td>1: <code>f</code> (0x66) a regular file, <code>d</code> (0x64) a directory, <code>l</code> (0x6C) a symlink</td></tr><tr><td>mode</td><td>2, big-endian: the nine permission bits (<code>st_mode &amp; 0o777</code>, the bits an upload keeps: setuid, setgid and sticky are not in it); 0 for a symlink</td></tr><tr><td>path's length</td><td>8, big-endian</td></tr><tr><td>path</td><td>its bytes</td></tr><tr><td>content's length</td><td>8, big-endian</td></tr><tr><td>content</td><td>a file's bytes, from the one read (<em>The directory</em>); a symlink's target as <code>readlink</code> gives it; nothing for a directory</td></tr></tbody></table></div>
+<p>There is no header and nothing between entries, and no limit of the
+digest's own on a file's size: the upload cap bounds the directory. The
+entry for a directory
+<code>lib</code> with mode <code>0755</code>:</p>
+<pre tabindex="0"><code>64 01 ed 00 00 00 00 00 00 00 03 6c 69 62 00 00 00 00 00 00 00 00
+</code></pre>
+<p>and for <code>lib/run</code>, a symlink to <code>../setup.sh</code>:</p>
+<pre tabindex="0"><code>6c 00 00 00 00 00 00 00 00 00 07 6c 69 62 2f 72 75 6e 00 00 00 00 00 00 00 0b 2e 2e 2f 73 65 74 75 70 2e 73 68
+</code></pre>
+<p><strong>Test vectors.</strong> V1 is a directory of four entries: <code>recipe.toml</code>, mode
+<code>0644</code>, holding <code>setup = "setup.sh"</code> and <code>profile = "deps-apt"</code>, each line
+ended by a newline; <code>setup.sh</code>, mode <code>0755</code>, holding the three lines
+<code>#!/bin/sh</code>, <code>set -e</code> and <code>apt-get install -y sqlite3</code>, each ended by a
+newline; <code>lib</code>, a directory, mode <code>0755</code>; and <code>lib/run</code>, a symlink to
+<code>../setup.sh</code>.</p>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th></th><th>the directory</th><th>digest</th></tr></thead><tbody><tr><td>V0</td><td>empty</td><td><code>e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855</code></td></tr><tr><td>V1</td><td>as above</td><td><code>369b72807037306b763f101e6e0ce70bc46cb04491998ee95ab0fabf559a2899</code></td></tr><tr><td>V2</td><td>V1 with <code>recipe.toml</code> at <code>0640</code> (a read bit off)</td><td><code>32873de2fd4fbc4e7b1e00bef01fa6fd9e31006916db79b9239afd7047169cf1</code></td></tr><tr><td>V3</td><td>V1 with <code>setup.sh</code> at <code>0644</code> (the execute bits off)</td><td><code>78177090d5d538e92519da42dafed25545314e0b0b343213a4034c39e6ae2a97</code></td></tr><tr><td>V4</td><td>V1 with <code>lib/run</code> a symlink to <code>../recipe.toml</code></td><td><code>41ed729fafbd77ea638f1d1919c9125b299a6ca99acea5bb7ee1d5c87d977462</code></td></tr><tr><td>V5</td><td>one file <code>ab</code>, mode <code>0644</code>, holding <code>c</code></td><td><code>b89861fc0c7ff205ee110f7db90dffda64ff8e5ed220e47cfe6519035774e6de</code></td></tr><tr><td>V6</td><td>one file <code>a</code>, mode <code>0644</code>, holding <code>bc</code></td><td><code>b627a7c6c43bfafe360d6c6ff5fb7ebbe8401840a6fe4009c3e9734fc39a788f</code></td></tr><tr><td>V7</td><td>a directory <code>a</code> (<code>0755</code>) holding a file <code>b</code> (<code>0644</code>, <code>1</code> and a newline), and a file <code>a-b</code> (<code>0644</code>, <code>2</code> and a newline)</td><td><code>286bd8e30dedfc5dc05a21d273365e72e7cfd5872bfe1b2298973450ee2eabb2</code></td></tr></tbody></table></div>
+<p>V5 and V6 move a byte between a path and a file's content, and V7 holds the
+order. They were computed by a short script that frames each entry from a
+list written out by hand, and again by walking a real directory made with
+those modes, contents and links, and checked that the two agree; V5 and V6
+also by hand:</p>
+<pre tabindex="0"><code class="language-sh">printf <span class="hl-string">'f\001\244\000\000\000\000\000\000\000\002ab\000\000\000\000\000\000\000\001c'</span> <span class="hl-punct">|</span> sha256sum
+printf <span class="hl-string">'f\001\244\000\000\000\000\000\000\000\001a\000\000\000\000\000\000\000\002bc'</span> <span class="hl-punct">|</span> sha256sum
+</code></pre>
+<h2 id="examples">Examples</h2>
+<p><a href="https://github.com/storkme/hostside/blob/main/examples/02-install-dependencies/recipes/">examples/02-install-dependencies/recipes/</a>
+holds two:</p>
+<ul>
+<li><code>sqlite3/</code>: installs one package from the Ubuntu archive, so a sandbox
+made from it has <code>sqlite3</code> with its network closed. It needs a profile
+that allows the archive and a client that may keep sandboxes, which the
+example's <code>config.toml</code> does not have: its <code>recipe.toml</code> says what to
+add. It has not been run by hostside's own proof yet.</li>
+<li><code>docker/</code>: installs the distribution's Docker and Compose, and a script
+that starts the daemon in a sandbox made from it. It has not been run by
+hostside's own proof yet; its comments say what it relies on.</li>
+</ul>
+      <nav class="pager" aria-label="Adjacent pages">
+        <a class="prev" href="./cli.html"><span>Previous</span><strong>← Command-line client</strong></a>
+        <a class="next" href="./cap.html"><span>Next</span><strong>The capability gateway →</strong></a>
+      </nav>
+      <footer class="doc-foot">
+        Source: <a href="https://github.com/storkme/hostside/blob/main/docs/recipes.md">docs/recipes.md</a>
+      </footer>
+    </article>
+  </main>
+  <aside class="toc" aria-label="On this page">
+<h2>On this page</h2>
+<ul>
+<li class="toc-2"><a href="#the-directory">The directory</a></li>
+<li class="toc-2"><a href="#recipetoml">recipe.toml</a></li>
+<li class="toc-3"><a href="#the-builds-keys">The build's keys</a></li>
+<li class="toc-3"><a href="#sandbox-the-defaults">[sandbox]: the defaults</a></li>
+<li class="toc-3"><a href="#keep">keep</a></li>
+<li class="toc-3"><a href="#anything-else-is-refused">Anything else is refused</a></li>
+<li class="toc-2"><a href="#what-is-checked-before-a-guest-boots">What is checked before a guest boots</a></li>
+<li class="toc-2"><a href="#the-setup-script">The setup script</a></li>
+<li class="toc-2"><a href="#built-on-another">Built on another</a></li>
+<li class="toc-2"><a href="#the-digest">The digest</a></li>
+<li class="toc-2"><a href="#examples">Examples</a></li>
+</ul>
+</aside>
+</div>
+<script>
+(function () {
+  var btn = document.querySelector(".nav-toggle");
+  var nav = document.getElementById("site-nav");
+  if (btn && nav) {
+    btn.addEventListener("click", function () {
+      var open = nav.classList.toggle("open");
+      btn.setAttribute("aria-expanded", open ? "true" : "false");
+    });
+    document.addEventListener("keydown", function (e) {
+      if (e.key === "Escape" && nav.classList.contains("open")) {
+        nav.classList.remove("open");
+        btn.setAttribute("aria-expanded", "false");
+        btn.focus();
+      }
+    });
+  }
+  var tocLinks = [].slice.call(document.querySelectorAll(".toc a[href^='#']"));
+  if (!tocLinks.length) return;
+  var targets = tocLinks.map(function (a) {
+    return { link: a, el: document.getElementById(a.getAttribute("href").slice(1)) };
+  }).filter(function (t) { return t.el; });
+  if (!targets.length) return;
+  function mark(active) {
+    targets.forEach(function (t) {
+      var on = t === active;
+      t.link.classList.toggle("active", on);
+      if (on) t.link.setAttribute("aria-current", "location");
+      else t.link.removeAttribute("aria-current");
+    });
+  }
+  function pick() {
+    var top = 96;
+    var cur = targets[0];
+    for (var i = 0; i < targets.length; i++) {
+      if (targets[i].el.getBoundingClientRect().top <= top) cur = targets[i];
+      else break;
+    }
+    mark(cur);
+  }
+  var ticking = false;
+  addEventListener("scroll", function () {
+    if (ticking) return;
+    ticking = true;
+    requestAnimationFrame(function () { ticking = false; pick(); });
+  }, { passive: true });
+  pick();
+})();
+</script>
+</body>
+</html>

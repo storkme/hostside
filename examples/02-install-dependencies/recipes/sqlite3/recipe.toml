@@ -1,0 +1,30 @@
+# A recipe for `hostside environment build` (docs/recipes.md): an
+# environment with sqlite3 from the Ubuntu archive, so a sandbox made from it
+# has sqlite3 with its network closed.
+#
+#   hostside environment build sqlite examples/02-install-dependencies/recipes/sqlite3
+#   box=$(hostside new --environment sqlite)
+#   hostside run "$box" -- sqlite3 --version
+#
+# Run by hand on 2026-12-12 on a local stack with the real network (the proof itself has no
+# network and does not run it): the three commands above built it in about 8 s (134 MiB of a 1 GiB
+# disk) and `sqlite3 --version` printed 3.45.1 in a sandbox whose fetches were refused (403).
+#
+# The example's config.toml lacks what it needs, in the client's entry: a
+# profile that allows the archive (the two hosts the image's apt is pointed
+# at, docs/engine.md), kept sandboxes with a place for the build's (it holds
+# one of max_persistent until the save takes it), and room for an
+# environment:
+#
+#   profiles.deps-apt = { allow = ["archive.ubuntu.com", "security.ubuntu.com"] }
+#   persistent_allowed = true
+#   max_persistent = 1
+#   environments_max = 2
+
+setup   = "setup.sh"
+profile = "deps-apt"     # the build's network: the archive, and nothing else
+timeout = "10m"
+
+[sandbox]
+profile = "deny-all"     # a sandbox made from it starts with no network
+grants  = []             # and no grants, whatever the client's default set

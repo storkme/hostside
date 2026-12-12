@@ -207,6 +207,7 @@
     },
     "response": {
       "body_json": {
+        "allow_all_profiles": [],
         "budget": "assistant",
         "cap_group": "assistant",
         "caps": {
@@ -342,6 +343,7 @@
     },
     "response": {
       "body_json": {
+        "allow_all_profiles": [],
         "budget": "assistant",
         "cap_group": "assistant",
         "caps": {

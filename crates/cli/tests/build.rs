@@ -1,0 +1,1707 @@
+//! `hostside environment build` against the real broker, with the broker's own fake runner and
+//! fake guest agent behind it (crates/broker/tests/common): no KVM. Each test runs the built
+//! binary on a recipe directory it writes, as a user would.
+
+#[path = "../../broker/tests/common/mod.rs"]
+#[allow(unused_imports)]
+mod common;
+
+use common::*;
+use serde_json::{json, Value};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+struct Out {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+impl std::fmt::Debug for Out {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "exit {}\n--- stdout\n{}--- stderr\n{}", self.code, self.stdout, self.stderr)
+    }
+}
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_hostside")
+}
+
+async fn hs(sock: &Path, args: &[&str]) -> Out {
+    let mut cmd = tokio::process::Command::new(bin());
+    cmd.arg("--sock").arg(sock).args(args).env_remove("HOSTSIDE_SOCK");
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let o = tokio::time::timeout(Duration::from_secs(60), cmd.spawn().expect("hostside runs").wait_with_output())
+        .await
+        .expect("hostside ended within a minute")
+        .unwrap();
+    Out {
+        code: o.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
+    }
+}
+
+fn program(h: &H, argv0: &str, p: Program) {
+    h.fake.lock().unwrap().programs.insert(argv0.into(), p);
+}
+
+async fn with_environments(n: u32) -> H {
+    let h = start_with(|c| c.replacen("max_persistent = 2\n", &format!("max_persistent = 2\nenvironments_max = {n}\n"), 1)).await;
+    // The fake's default program exits 3; the build's `rm` and its script succeed.
+    // A health that names an image, so an environment's `stale` is `false`, not `null`.
+    h.fake.lock().unwrap().image = Some("a".repeat(64));
+    h.sweep(0).await;
+    program(&h, "rm", Program::detached());
+    program(&h, "/work/.recipe/setup.sh", Program::detached());
+    h
+}
+
+static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// A recipe directory: `recipe.toml` as given, an executable `setup.sh`, and `files`.
+fn recipe(toml: &str, files: &[(&str, &str)]) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("build-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("recipe.toml"), toml).unwrap();
+    std::fs::write(dir.join("setup.sh"), "#!/bin/sh\nset -e\necho hi\n").unwrap();
+    std::fs::set_permissions(dir.join("setup.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    for (p, c) in files {
+        std::fs::create_dir_all(dir.join(p).parent().unwrap()).unwrap();
+        std::fs::write(dir.join(p), c).unwrap();
+    }
+    dir
+}
+
+const SIMPLE: &str = "setup = \"setup.sh\"\nprofile = \"deps-npm\"\n";
+
+fn path(d: &Path) -> &str {
+    d.to_str().unwrap()
+}
+
+fn json_of(o: &Out) -> Value {
+    serde_json::from_str(&o.stdout).unwrap_or_else(|e| panic!("{e}: {o:?}"))
+}
+
+/// The one line a build prints on stdout.
+fn built(stdout: &str, name: &str, how: &str) -> u64 {
+    stdout
+        .strip_prefix(&format!("{name}  build "))
+        .and_then(|r| r.strip_suffix(&format!("  {how}\n")))
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("{stdout:?} is not `{name}  build N  {how}`"))
+}
+
+/// The commands the broker sent the runner's guests, in order, as argv.
+fn commands(h: &H) -> Vec<Vec<String>> {
+    let g = h.fake.lock().unwrap();
+    let mut all: Vec<(String, Vec<String>)> = g.vms.values().flat_map(|v| v.ws.cmds.iter().map(|(id, c)| (id.clone(), c.argv.clone()))).collect();
+    all.sort();
+    all.into_iter().map(|(_, a)| a).collect()
+}
+
+/// A broker whose status has no `allow_all_profiles` is one from before this build's checks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn build_refuses_what_the_checks_refuse_before_anything_is_made() {
+    let h = with_environments(1).await;
+    let sock = h.sock("assistant");
+    let n_before = || h.fake.lock().unwrap().vms.len();
+
+    // A profile that is not yours, one that allows every host, a size over a cap: every line.
+    let d = recipe("setup = \"setup.sh\"\nprofile = \"deps-go\"\nmem = \"900G\"\n", &[]);
+    let o = hs(&sock, &["environment", "build", "rust-web", path(&d)]).await;
+    assert_eq!(o.code, 1, "{o:?}");
+    assert!(o.stderr.contains("hostside: recipe.toml: profile: deps-go is not one of your profiles ("), "{o:?}");
+    assert!(o.stderr.contains("hostside: recipe.toml: mem: 900 GiB is over your mem_mib_max ("), "{o:?}");
+    assert_eq!(o.stdout, "");
+    assert_eq!(n_before(), 0, "nothing was made");
+
+    let d = recipe("setup = \"setup.sh\"\nprofile = \"open\"\n", &[]);
+    let o = hs(&sock, &["environment", "build", "rust-web", path(&d)]).await;
+    assert_eq!(o.code, 1, "{o:?}");
+    assert!(o.stderr.contains("hostside: recipe.toml: profile: open allows every host, and the recipe's upload is refused under it"), "{o:?}");
+    // With --json: the object, every key, the lines without `hostside: `.
+    let o = hs(&sock, &["--json", "environment", "build", "rust-web", path(&d)]).await;
+    let v = json_of(&o);
+    assert_eq!((o.code, v["outcome"].as_str(), v["step"].as_str(), v["kept"].clone()), (1, Some("refused"), Some("checks"), Value::Null), "{o:?}");
+    assert_eq!(v["lines"], json!(["recipe.toml: profile: open allows every host, and the recipe's upload is refused under it"]));
+    assert_eq!(v.as_object().unwrap().len(), 9);
+    assert_eq!(n_before(), 0);
+
+    // A new name with no room: the cap is 1 and the client may hold one.
+    let none = start().await;
+    let d = recipe(SIMPLE, &[]);
+    let o = hs(&none.sock("assistant"), &["environment", "build", "rust-web", path(&d)]).await;
+    assert_eq!(o.code, 1, "{o:?}");
+    assert!(o.stderr.contains("rust-web would be a new environment, and your client may hold none (environments_max is 0)"), "{o:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn build_refuses_a_recipe_the_format_refuses_with_exit_2() {
+    let h = with_environments(1).await;
+    let sock = h.sock("assistant");
+    let d = recipe("setup = \"setup.sh\"\nprofile = \"deps-npm\"\nmem = 1536\nfrob = 1\n", &[]);
+    let o = hs(&sock, &["environment", "build", "rust-web", path(&d)]).await;
+    assert_eq!(o.code, 2, "{o:?}");
+    assert_eq!(
+        o.stderr,
+        "hostside: recipe.toml: frob: not a key of a recipe\nhostside: recipe.toml: mem: a size is a string, such as \"1536M\"\n",
+        "{o:?}"
+    );
+    assert_eq!(o.stdout, "");
+    let o = hs(&sock, &["--json", "environment", "build", "rust-web", path(&d)]).await;
+    let v = json_of(&o);
+    assert_eq!((o.code, v["outcome"].as_str(), v["step"].as_str()), (2, Some("recipe"), Some("recipe")), "{o:?}");
+    assert_eq!(v["recipe"], Value::Null);
+    assert_eq!(v["lines"].as_array().unwrap().len(), 2);
+    assert_eq!(h.fake.lock().unwrap().vms.len(), 0, "nothing asked of the broker that made anything");
+    // A directory that is not one.
+    let o = hs(&sock, &["environment", "build", "rust-web", "/nonexistent-recipe-dir"]).await;
+    assert_eq!(o.code, 2, "{o:?}");
+    assert!(o.stderr.starts_with("hostside: /nonexistent-recipe-dir: "), "{o:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn build_makes_then_replaces_and_if_changed_skips() {
+    let h = with_environments(1).await;
+    let sock = h.sock("assistant");
+    let d = recipe(SIMPLE, &[("files/conf", "x\n")]);
+    program(&h, "/work/.recipe/setup.sh", Program::Instant { stderr: vec![b"warn\n".to_vec()], stdout: vec![b"installing\n".to_vec()], exit: 0 });
+
+    let o = hs(&sock, &["environment", "build", "rust-web", path(&d)]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let b1 = built(&o.stdout, "rust-web", "made");
+    // stderr: hostside's lines, the script's output between them, in order.
+    let lines: Vec<&str> = o.stderr.lines().collect();
+    assert!(lines[0].starts_with("hostside: recipe ") && lines[0].contains(" entries, ") && lines[0].ends_with(" packed"), "{o:?}");
+    assert!(lines[1].starts_with("hostside: building rust-web in sw-assistant-"), "{o:?}");
+    assert!(lines[2].starts_with("hostside: running setup.sh as root in /work (c-"), "{o:?}");
+    assert!(o.stderr.contains("installing\n") && o.stderr.contains("warn\n"), "{o:?}");
+    assert!(o.stderr.contains("hostside: setup.sh exited 0\nhostside: stopped sw-assistant-"), "{o:?}");
+    let argvs = commands(&h);
+    assert!(argvs.iter().any(|a| a.first().map(String::as_str) == Some("/work/.recipe/setup.sh")), "{argvs:?}");
+    // The sandbox became the environment, and its recipe is the digest of the directory.
+    let o = hs(&sock, &["ls", "-q"]).await;
+    assert_eq!(o.stdout, "", "the sandbox is gone: {o:?}");
+    let o = hs(&sock, &["--json", "environment", "show", "rust-web"]).await;
+    let env = json_of(&o);
+    let digest = env["recipe"].as_str().unwrap().to_string();
+    assert_eq!(digest.len(), 64, "{env}");
+    assert_eq!(env["build"], json!(b1));
+
+    // The same directory with --if-changed: unchanged, nothing created.
+    let before = h.fake.lock().unwrap().vms.len();
+    let o = hs(&sock, &["environment", "build", "rust-web", path(&d), "--if-changed"]).await;
+    assert_eq!((o.code, o.stdout.as_str()), (0, format!("rust-web  build {b1}  unchanged\n").as_str()), "{o:?}");
+    assert_eq!(h.fake.lock().unwrap().vms.len(), before, "no create");
+    // --json: the environment as the GET gave it.
+    let o = hs(&sock, &["--json", "environment", "build", "rust-web", path(&d), "--if-changed"]).await;
+    assert_eq!(json_of(&o)["recipe"], json!(digest), "{o:?}");
+
+    // A changed mode is a changed recipe: built again, replaced.
+    std::fs::set_permissions(d.join("files/conf"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    let o = hs(&sock, &["environment", "build", "rust-web", path(&d), "--if-changed"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let b2 = built(&o.stdout, "rust-web", "replaced");
+    assert!(b2 > b1);
+    let o = hs(&sock, &["--json", "environment", "show", "rust-web"]).await;
+    assert_ne!(json_of(&o)["recipe"], json!(digest), "{o:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_script_that_fails_keeps_its_sandbox_and_says_how_to_go_on() {
+    let h = with_environments(1).await;
+    let sock = h.sock("assistant");
+    let d = recipe("setup = \"setup.sh\"\nprofile = \"deps-npm\"\nkeep_failed = \"2h\"\n\n[sandbox]\ngrants = []\nmem = \"512M\"\nkeep = \"7d\"\n", &[]);
+    program(&h, "/work/.recipe/setup.sh", Program::Instant { stderr: vec![b"E: no such package\n".to_vec()], stdout: vec![b"reading\n".to_vec()], exit: 3 });
+
+    let o = hs(&sock, &["environment", "build", "rust-web", path(&d)]).await;
+    assert_eq!((o.code, o.stdout.as_str()), (3, ""), "{o:?}");
+    assert!(o.stderr.contains("hostside: setup.sh exited 3\n"), "{o:?}");
+    let name = o.stderr.lines().find_map(|l| l.strip_prefix("hostside: look at it:     hostside resume ")).unwrap_or_else(|| panic!("{o:?}")).trim().to_string();
+    assert!(o.stderr.contains(&format!("hostside: the build failed; {name} is kept, stopped (expires ")), "{o:?}");
+    assert!(o.stderr.contains(&format!("hostside: its log:        hostside resume {name} && hostside logs {name} c-")), "{o:?}");
+    assert!(
+        o.stderr.contains(&format!("hostside: finish it:      hostside environment save rust-web {name} --no-grants --mem 512M --keep --keep-for 7d")),
+        "{o:?}"
+    );
+    assert!(o.stderr.contains(&format!("hostside: or delete it:   hostside rm {name}")), "{o:?}");
+    // It is kept, and stopped; no environment was made.
+    let o = hs(&sock, &["ls"]).await;
+    assert!(o.stdout.lines().any(|l| l.starts_with(&name) && l.contains("stopped")), "{o:?}");
+    let o = hs(&sock, &["environment", "ls"]).await;
+    assert_eq!(o.stdout, "no environments\n", "{o:?}");
+
+    // --json: one object, every key, the command's object and the end of the output.
+    let o = hs(&sock, &["--json", "environment", "build", "rust-web", path(&d)]).await;
+    assert_eq!(o.code, 3, "{o:?}");
+    let v = json_of(&o);
+    assert_eq!((v["outcome"].as_str(), v["step"].as_str()), (Some("failed"), Some("setup")), "{o:?}");
+    assert_eq!(v["command"]["exit_code"], json!(3));
+    assert!(v["kept"].as_str().unwrap().starts_with("sw-assistant-"), "{v}");
+    let tail = v["output_tail"].as_str().unwrap();
+    assert!(tail.contains("reading") && tail.contains("no such package"), "{v}");
+    assert_eq!(v["error"], Value::Null);
+    assert_eq!(v["lines"], json!([]));
+    assert_eq!(v.as_object().unwrap().len(), 9);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ctrl_c_during_the_script_stops_it_and_keeps_the_sandbox() {
+    let h = with_environments(1).await;
+    let sock = h.sock("assistant");
+    let d = recipe(SIMPLE, &[]);
+    program(&h, "/work/.recipe/setup.sh", Program::Never);
+    let child = tokio::process::Command::new(bin())
+        .arg("--sock")
+        .arg(&sock)
+        .args(["environment", "build", "rust-web", path(&d)])
+        .env_remove("HOSTSIDE_SOCK")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The script is running once the fake has it.
+    let t0 = std::time::Instant::now();
+    loop {
+        let running = {
+            let g = h.fake.lock().unwrap();
+            g.vms.values().any(|v| v.ws.cmds.values().any(|c| c.argv.first().map(String::as_str) == Some("/work/.recipe/setup.sh")))
+        };
+        if running {
+            break;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(30), "the script never started");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    unsafe { libc::kill(child.id().unwrap() as i32, libc::SIGINT) };
+    let o = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output()).await.unwrap().unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(130), "{err}");
+    assert!(err.contains("hostside: interrupted; sw-assistant-") && err.contains(" is kept, stopped ("), "{err}");
+    assert!(err.contains("hostside: its log:        hostside resume sw-assistant-"), "{err}");
+    assert!(err.contains("hostside: finish it:      hostside environment save rust-web sw-assistant-"), "{err}");
+    assert!(String::from_utf8_lossy(&o.stdout).is_empty());
+    let killed = {
+        let g = h.fake.lock().unwrap();
+        g.vms.values().any(|v| v.ws.cmds.values().any(|c| c.argv.first().map(String::as_str) == Some("/work/.recipe/setup.sh") && c.killed.is_some()))
+    };
+    assert!(killed, "the script was sent a signal: {err}");
+    let o = hs(&sock, &["environment", "ls"]).await;
+    assert_eq!(o.stdout, "no environments\n", "{o:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_build_on_another_environment_removes_the_recipe_the_disk_holds_first() {
+    let h = with_environments(2).await;
+    let sock = h.sock("assistant");
+    let base = recipe(SIMPLE, &[]);
+    let o = hs(&sock, &["environment", "build", "rust-base", path(&base)]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let d = recipe("setup = \"setup.sh\"\nprofile = \"deps-npm\"\nfrom = \"rust-base\"\n", &[]);
+    let o = hs(&sock, &["environment", "build", "rust-web", path(&d)]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    assert!(o.stderr.contains(", on rust-base@"), "{o:?}");
+    let argvs = commands(&h);
+    let rms = argvs.iter().filter(|a| a.first().map(String::as_str) == Some("rm")).count();
+    assert!(rms >= 3, "an rm before the upload and one after, for the second build: {argvs:?}");
+    let o = hs(&sock, &["--json", "environment", "show", "rust-web"]).await;
+    assert_eq!(json_of(&o)["from"]["name"], json!("rust-base"), "{o:?}");
+    // Itself is no base: refused by the format, with nothing asked.
+    let d = recipe("setup = \"setup.sh\"\nprofile = \"deps-npm\"\nfrom = \"rust-web\"\n", &[]);
+    let o = hs(&sock, &["environment", "build", "rust-web", path(&d)]).await;
+    assert_eq!(o.code, 2, "{o:?}");
+    assert!(o.stderr.contains("recipe.toml: from: an environment is not built on itself"), "{o:?}");
+}
+
+/// The broker judges `[sandbox]` again at the `PUT`: a default profile that widens past the
+/// build's is refused after the script ran, and the sandbox is kept for the person to finish.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_put_keeps_the_sandbox_as_it_was() {
+    let h = with_environments(1).await;
+    let sock = h.sock("assistant");
+    let d = recipe("setup = \"setup.sh\"\nprofile = \"deps-npm\"\n\n[sandbox]\nprofile = \"docs\"\ngrants = []\n", &[]);
+    let o = hs(&sock, &["environment", "build", "rust-web", path(&d)]).await;
+    assert_eq!((o.code, o.stdout.as_str()), (1, ""), "{o:?}");
+    assert!(o.stderr.contains("broker_widen"), "{o:?}");
+    let name = o.stderr.lines().find_map(|l| l.strip_prefix("hostside: look at it:     hostside resume ")).unwrap_or_else(|| panic!("{o:?}")).trim().to_string();
+    assert!(o.stderr.contains(&format!("hostside: the environment was not saved; {name} is kept, stopped (expires ")), "{o:?}");
+    assert!(o.stderr.contains(&format!("hostside: finish it:      hostside environment save rust-web {name} --profile docs --no-grants")), "{o:?}");
+    let o = hs(&sock, &["--json", "environment", "build", "rust-web", path(&d)]).await;
+    let v = json_of(&o);
+    assert_eq!((o.code, v["outcome"].as_str(), v["step"].as_str(), v["error"]["code"].as_str()), (1, Some("refused"), Some("put"), Some("broker_widen")), "{o:?}");
+    assert!(v["kept"].as_str().is_some() && v["expires_at"].as_str().is_some(), "{v}");
+    assert_eq!(hs(&sock, &["environment", "ls"]).await.stdout, "no environments\n");
+}
+
+/// A file with a secret's shape is refused at the upload, naming it under `.recipe/`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_secret_in_the_recipe_is_refused_at_the_upload_and_the_box_is_kept() {
+    let h = with_environments(1).await;
+    let sock = h.sock("assistant");
+    // A GitHub token's shape, from pieces.
+    let token = format!("{}_{}", "ghp", "a1B2".repeat(9));
+    let d = recipe(SIMPLE, &[("files/config.json", &format!("{{\"t\": \"{token}\"}}\n"))]);
+    let o = hs(&sock, &["--json", "environment", "build", "rust-web", path(&d)]).await;
+    let v = json_of(&o);
+    assert_eq!((o.code, v["outcome"].as_str(), v["step"].as_str(), v["error"]["code"].as_str()), (1, Some("refused"), Some("upload"), Some("broker_secret")), "{o:?}");
+    assert!(v["error"]["message"].as_str().unwrap().contains(".recipe/files/config.json"), "{v}");
+    assert!(v["kept"].as_str().is_some(), "the sandbox is kept: {v}");
+    assert!(!o.stderr.contains(&token) && !o.stdout.contains(&token), "the token is never echoed");
+}
+
+// ------------------------------------------------------------------ a relay, for lost answers
+
+/// What the relay does to the connection a rule matches.
+#[derive(Clone, Copy, Debug)]
+enum Do {
+    /// The request is forwarded and applied; its answer is dropped: the client sees the connection close.
+    DropAnswer,
+    /// The request is never forwarded; the connection closes.
+    DropBefore,
+    /// The request is forwarded after this many ms.
+    Hold(u64),
+    /// The relay stops listening (its socket goes) as this request is forwarded: the next
+    /// connection cannot be made.
+    Unlink,
+    /// `DropAnswer`, and the relay stops listening too.
+    DropAnswerThenUnlink,
+    /// The request is forwarded at once and applied; its answer is held this many ms (the
+    /// broker acted, the client waits).
+    HoldAnswer(u64),
+    /// The request is forwarded once the test sets this flag (30 s at most).
+    HoldUntil(&'static std::sync::atomic::AtomicBool),
+    /// The request is never forwarded: this status and JSON body answer it.
+    Canned(u16, &'static str),
+    /// The request is forwarded and applied; this status and body answer it instead.
+    Replace(u16, &'static str),
+}
+
+fn canned_answer(status: u16, body: &str) -> Vec<u8> {
+    format!("HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).into_bytes()
+}
+
+#[derive(Debug)]
+struct Rule {
+    method: &'static str,
+    /// Contained in the request target (path and query).
+    target: &'static str,
+    /// The matches let through before this rule acts.
+    skip: u32,
+    /// The times it acts.
+    times: u32,
+    what: Do,
+    seen: u32,
+}
+
+fn rule(method: &'static str, target: &'static str, skip: u32, times: u32, what: Do) -> Rule {
+    Rule { method, target, skip, times, what, seen: 0 }
+}
+
+/// A listener on a unix socket that forwards to the client's socket, and can hold or drop one
+/// answer by method and path. The CLI is pointed at it.
+fn relay(h: &H, rules: Vec<Rule>) -> PathBuf {
+    relay_rec(h, rules).0
+}
+
+/// A request the relay saw: method, target, body.
+type Seen = std::sync::Arc<std::sync::Mutex<Vec<(String, String, Vec<u8>)>>>;
+
+fn relay_rec(h: &H, rules: Vec<Rule>) -> (PathBuf, Seen) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let seen: Seen = Default::default();
+    let seen_out = seen.clone();
+    use tokio::net::{UnixListener, UnixStream};
+    let up = h.sock("assistant");
+    let sock = h.dir.join(format!("relay-{}.sock", N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)));
+    let _ = std::fs::remove_file(&sock);
+    let listener = UnixListener::bind(&sock).unwrap();
+    let rules = std::sync::Arc::new(std::sync::Mutex::new(rules));
+    let gone = sock.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut c, _)) = listener.accept().await else { return };
+            let (up, rules, gone, seen) = (up.clone(), rules.clone(), gone.clone(), seen.clone());
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match c.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+                // A JSON body is read whole so the test can see it (an upload's is only counted).
+                let text = String::from_utf8_lossy(&head).to_ascii_lowercase();
+                let want = text.split("content-length:").nth(1).and_then(|r| r.lines().next()).and_then(|n| n.trim().parse::<usize>().ok()).unwrap_or(0);
+                let at = head.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                if text.contains("application/json") {
+                    while head.len() - at < want {
+                        match c.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => head.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                }
+                let line = String::from_utf8_lossy(&head[..head.iter().position(|b| *b == b'\r').unwrap()]).into_owned();
+                let mut w = line.split(' ');
+                let (m, t) = (w.next().unwrap_or("").to_string(), w.next().unwrap_or("").to_string());
+                seen.lock().unwrap().push((m.clone(), t.clone(), head[at.min(head.len())..].to_vec()));
+                let act = {
+                    let mut rs = rules.lock().unwrap();
+                    let mut act = None;
+                    for r in rs.iter_mut().filter(|r| r.method == m && t.contains(r.target)) {
+                        r.seen += 1;
+                        if r.seen > r.skip && r.seen <= r.skip + r.times && act.is_none() {
+                            act = Some(r.what);
+                        }
+                    }
+                    act
+                };
+                if let Some(Do::DropBefore) = act {
+                    return;
+                }
+                if let Some(Do::Hold(ms)) = act {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                }
+                if let Some(Do::HoldUntil(flag)) = act {
+                    for _ in 0..1500 {
+                        if flag.load(std::sync::atomic::Ordering::SeqCst) {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }
+                if matches!(act, Some(Do::Unlink | Do::DropAnswerThenUnlink)) {
+                    let _ = std::fs::remove_file(&gone);
+                }
+                if let Some(Do::Canned(st, body)) = act {
+                    let _ = c.write_all(&canned_answer(st, body)).await;
+                    return;
+                }
+                let Ok(mut u) = UnixStream::connect(&up).await else { return };
+                if u.write_all(&head).await.is_err() {
+                    return;
+                }
+                if let Some(Do::HoldAnswer(ms)) = act {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                }
+                if let Some(Do::Replace(st, body)) = act {
+                    // The broker answers (it has acted); that answer is not passed on.
+                    let mut b = [0u8; 1];
+                    let _ = u.read(&mut b).await;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    let _ = c.write_all(&canned_answer(st, body)).await;
+                    return;
+                }
+                if matches!(act, Some(Do::DropAnswer | Do::DropAnswerThenUnlink)) {
+                    let (mut cr, _cw) = c.split();
+                    let (mut ur, mut uw) = u.split();
+                    // The request goes up whole; the first byte of the answer ends it.
+                    let forward = async { let _ = tokio::io::copy(&mut cr, &mut uw).await; };
+                    let first = async { let mut b = [0u8; 1]; let _ = ur.read(&mut b).await; };
+                    tokio::select! { _ = forward => { let mut b = [0u8; 1]; let _ = ur.read(&mut b).await; }, _ = first => {} }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    return;
+                }
+                let _ = tokio::io::copy_bidirectional(&mut c, &mut u).await;
+            });
+        }
+    });
+    (sock, seen_out)
+}
+
+/// A build through a relay with these rules: `(exit, stdout, stderr)` as `Out`.
+async fn via(h: &H, rules: Vec<Rule>, args: &[&str]) -> Out {
+    let s = relay(h, rules);
+    hs(&s, args).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_put_answer_lost_once_is_sent_again_and_found_landed() {
+    let h = with_environments(1).await;
+    let d = recipe(SIMPLE, &[]);
+    let o = via(&h, vec![rule("PUT", "/v1/environments/rust-web", 0, 1, Do::DropAnswer)], &["environment", "build", "rust-web", path(&d)]).await;
+    // The first landed (and took the sandbox); the second is broker_not_owner; the read finds made_from.
+    assert_eq!((o.code, o.stdout.as_str()), (0, "rust-web  build 1  made\n"), "{o:?}");
+    let o = hs(&h.sock("assistant"), &["--json", "environment", "show", "rust-web"]).await;
+    assert!(json_of(&o)["made_from"].as_str().is_some(), "{o:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_put_answer_lost_and_the_read_does_not_confirm_it_is_exit_4() {
+    let h = with_environments(1).await;
+    let d = recipe(SIMPLE, &[]);
+    // The first GET of the environment (step 2) passes; the one after the lost answer is dropped.
+    let rules = vec![rule("PUT", "/v1/environments/rust-web", 0, 1, Do::DropAnswer), rule("GET", "/v1/environments/rust-web", 1, 1, Do::DropBefore)];
+    let o = via(&h, rules, &["--json", "environment", "build", "rust-web", path(&d)]).await;
+    let v = json_of(&o);
+    assert_eq!((o.code, v["outcome"].as_str(), v["step"].as_str(), v["error"]["code"].as_str()), (4, Some("unknown"), Some("put"), Some("broker_not_owner")), "{o:?}");
+    assert!(o.stderr.contains("hostside: the save may have landed (could not confirm it: hostside environment show rust-web)"), "{o:?}");
+    assert_eq!(v["kept"], Value::Null);
+    assert_eq!(v["expires_at"], Value::Null, "no sandbox is kept, so no expiry: {v}");
+    // And a read that answers with another made_from is the same.
+    let h = with_environments(1).await;
+    let rules = vec![rule("PUT", "/v1/environments/rust-web", 0, 1, Do::DropAnswer)];
+    // Another build lands in between: not reproducible with one client; the dropped read above stands for it.
+    let _ = (h, rules);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_put_not_answered_twice_is_exit_4_with_the_save_line() {
+    let h = with_environments(1).await;
+    let d = recipe("setup = \"setup.sh\"\nprofile = \"deps-npm\"\n[sandbox]\ngrants = []\nmem = \"512M\"\n", &[]);
+    let (o, v, seen) = through(&h, vec![rule("PUT", "/v1/environments/rust-web", 0, 2, Do::DropAnswer)], &d).await;
+    assert_eq!((o.code, v["outcome"].as_str(), v["kept"].clone(), v["expires_at"].clone()), (4, Some("unknown"), Value::Null, Value::Null), "{o:?}");
+    // Exactly one more try, with the same body: never a third.
+    let puts: Vec<Vec<u8>> = seen.lock().unwrap().iter().filter(|(m, t, _)| m == "PUT" && t.contains("/v1/environments/rust-web")).map(|r| r.2.clone()).collect();
+    assert_eq!(puts.len(), 2, "{puts:?}");
+    assert_eq!(puts[0], puts[1], "the same body both times");
+    assert!(o.stderr.contains("hostside: the broker did not answer the save twice; it may have landed: hostside environment show rust-web names sw-assistant-"), "{o:?}");
+    assert!(o.stderr.contains("hostside: if it did not, finish it: hostside environment save rust-web sw-assistant-") && o.stderr.contains("--no-grants --mem 512M"), "{o:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_create_not_answered_is_exit_4_and_a_sandbox_may_exist() {
+    let h = with_environments(1).await;
+    let d = recipe(SIMPLE, &[]);
+    let o = via(&h, vec![rule("POST", "/v1/sandboxes", 0, 1, Do::DropAnswer)], &["--json", "environment", "build", "rust-web", path(&d)]).await;
+    let v = json_of(&o);
+    assert_eq!((o.code, v["outcome"].as_str(), v["step"].as_str(), v["kept"].clone(), v["error"].clone()), (4, Some("unknown"), Some("create"), Value::Null, Value::Null), "{o:?}");
+    assert!(o.stderr.contains("the create was sent and not answered: a sandbox may have been made (hostside ls"), "{o:?}");
+}
+
+/// A call not answered after the create: exit 1, the sandbox stopped and kept, no environment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn calls_not_answered_after_the_create_keep_the_sandbox() {
+    for (rules, step, said) in [
+        (vec![rule("PUT", "/files", 0, 1, Do::DropBefore)], "upload", "the broker did not answer the upload"),
+        (vec![rule("POST", "/commands", 0, 1, Do::DropBefore)], "setup", "the broker did not answer the start of setup.sh"),
+        (vec![rule("GET", "/commands/c-1?wait=", 0, 1, Do::DropBefore)], "setup", "the broker did not answer the wait on setup.sh"),
+    ] {
+        let h = with_environments(1).await;
+        let d = recipe(SIMPLE, &[]);
+        let o = via(&h, rules, &["--json", "environment", "build", "rust-web", path(&d)]).await;
+        let v = json_of(&o);
+        assert_eq!((o.code, v["outcome"].as_str(), v["step"].as_str(), v["error"].clone(), v["command"].clone()), (1, Some("refused"), Some(step), Value::Null, Value::Null), "{said}: {o:?}");
+        assert!(o.stderr.contains(said), "{said}: {o:?}");
+        assert!(v["kept"].as_str().is_some(), "{v}");
+        assert_eq!(hs(&h.sock("assistant"), &["environment", "ls"]).await.stdout, "no environments\n");
+    }
+}
+
+/// The stop of step 6 not answered: kept, and may still run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_not_answered_leaves_the_sandbox_possibly_running() {
+    let h = with_environments(1).await;
+    let d = recipe(SIMPLE, &[]);
+    let o = via(&h, vec![rule("POST", "/stop", 0, 1, Do::DropBefore)], &["--json", "environment", "build", "rust-web", path(&d)]).await;
+    let v = json_of(&o);
+    assert_eq!((o.code, v["outcome"].as_str(), v["step"].as_str(), v["expires_at"].clone()), (1, Some("refused"), Some("stop"), Value::Null), "{o:?}");
+    assert!(o.stderr.contains("hostside: the broker did not answer the stop"), "{o:?}");
+    let name = v["kept"].as_str().unwrap_or_else(|| panic!("{v}")).to_string();
+    assert!(o.stderr.contains(&format!("hostside: the build failed; {name} is kept, and may still run: hostside stop {name}")), "{o:?}");
+}
+
+/// The log read ends early: said, and the command's object decides.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_log_read_that_ends_early_does_not_decide_the_build() {
+    let h = with_environments(1).await;
+    let d = recipe(SIMPLE, &[]);
+    let o = via(&h, vec![rule("GET", "/logs", 0, 1, Do::DropBefore)], &["environment", "build", "rust-web", path(&d)]).await;
+    assert_eq!((o.code, o.stdout.as_str()), (0, "rust-web  build 1  made\n"), "{o:?}");
+    assert!(o.stderr.contains("hostside: the log is no longer followed (") && o.stderr.contains("); waiting for setup.sh to end"), "{o:?}");
+}
+
+/// The seal failing at the `PUT`: exit 4 with the may-be-sealed lines.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_put_that_may_have_sealed_the_disk_is_exit_4() {
+    let h = with_environments(1).await;
+    h.fake.lock().unwrap().seal_fails_after_marking = true;
+    let d = recipe("setup = \"setup.sh\"\nprofile = \"deps-npm\"\n[sandbox]\ngrants = []\n", &[]);
+    let o = hs(&h.sock("assistant"), &["--json", "environment", "build", "rust-web", path(&d)]).await;
+    let v = json_of(&o);
+    assert_eq!((o.code, v["outcome"].as_str(), v["step"].as_str()), (4, Some("unknown"), Some("put")), "{o:?}");
+    assert!(matches!(v["error"]["code"].as_str(), Some("broker_upstream" | "broker_internal")), "{v}");
+    h.fake.lock().unwrap().seal_fails_after_marking = true;
+    let o = hs(&h.sock("assistant"), &["environment", "build", "rust-web", path(&d)]).await;
+    assert_eq!(o.code, 4, "{o:?}");
+    assert!(o.stderr.contains("hostside: the environment may not be saved; sw-assistant-") && o.stderr.contains("is kept, and its disk may be sealed"), "{o:?}");
+    assert!(!o.stderr.contains("look at it:") && !o.stderr.contains("its log:"), "{o:?}");
+    assert!(o.stderr.contains("hostside: finish it:      hostside environment save rust-web ") && o.stderr.contains("hostside: or delete it:   hostside rm "), "{o:?}");
+}
+
+// ------------------------------------------------------------------ signals
+
+async fn spawn_build(sock: &Path, d: &Path) -> tokio::process::Child {
+    tokio::process::Command::new(bin())
+        .arg("--sock")
+        .arg(sock)
+        .args(["--json", "environment", "build", "rust-web", path(d)])
+        .env_remove("HOSTSIDE_SOCK")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+fn sig(child: &tokio::process::Child) {
+    unsafe { libc::kill(child.id().unwrap() as i32, libc::SIGINT) };
+}
+
+async fn ended(child: tokio::process::Child) -> (Option<i32>, Value, String) {
+    let o = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output()).await.unwrap().unwrap();
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    (o.status.code(), serde_json::from_str(&out).unwrap_or(Value::Null), String::from_utf8_lossy(&o.stderr).into_owned())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_signal_before_the_create_made_nothing() {
+    let h = with_environments(1).await;
+    let d = recipe(SIMPLE, &[]);
+    let (s, seen) = relay_rec(&h, vec![rule("GET", "/v1/status", 0, 1, Do::Hold(3000))]);
+    let c = spawn_build(&s, &d).await;
+    wait_seen(&seen, "GET", "/v1/status", 1).await;
+    sig(&c);
+    let (code, v, err) = ended(c).await;
+    assert_eq!(code, Some(130), "{err}");
+    assert!(err.contains("hostside: interrupted; nothing was made"), "{err}");
+    assert_eq!((v["outcome"].as_str(), v["kept"].clone()), (Some("interrupted"), Value::Null), "{v}");
+    assert_eq!(h.fake.lock().unwrap().vms.len(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_signal_with_the_create_in_flight_says_a_sandbox_may_exist() {
+    let h = with_environments(1).await;
+    let d = recipe(SIMPLE, &[]);
+    let (s, seen) = relay_rec(&h, vec![rule("POST", "/v1/sandboxes", 0, 1, Do::HoldAnswer(3000))]);
+    let c = spawn_build(&s, &d).await;
+    wait_seen(&seen, "POST", "/v1/sandboxes", 1).await;
+    sig(&c);
+    let (code, v, err) = ended(c).await;
+    assert_eq!(code, Some(130), "{err}");
+    assert!(err.contains("hostside: interrupted; a sandbox may have been made (hostside ls)"), "{err}");
+    assert_eq!((v["outcome"].as_str(), v["step"].as_str(), v["kept"].clone()), (Some("interrupted"), Some("create"), Value::Null), "{v}");
+    // The create was sent and applied: the sandbox exists (its boot may still be under way).
+    let t0 = std::time::Instant::now();
+    while h.fake.lock().unwrap().vms.len() != 1 {
+        assert!(t0.elapsed() < Duration::from_secs(20), "no sandbox was made");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(hs(&h.sock("assistant"), &["ls"]).await.stdout.contains("sw-assistant-"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_signal_with_the_put_in_flight_lets_it_run_to_its_end() {
+    let h = with_environments(1).await;
+    let d = recipe(SIMPLE, &[]);
+    let (s, seen) = relay_rec(&h, vec![rule("PUT", "/v1/environments/rust-web", 0, 1, Do::HoldAnswer(1500))]);
+    let c = spawn_build(&s, &d).await;
+    wait_seen(&seen, "PUT", "/v1/environments/rust-web", 1).await;
+    sig(&c);
+    let (code, v, err) = ended(c).await;
+    assert_eq!(code, Some(130), "{err}");
+    assert_eq!((v["outcome"].as_str(), v["step"].as_str(), v["kept"].clone()), (Some("interrupted"), Some("put"), Value::Null), "{v}");
+    assert!(err.contains("hostside: interrupted during the save, which runs to its end without hostside: hostside environment show rust-web names sw-assistant-"), "{err}");
+    // The PUT was sent and applied: the environment exists and its made_from names the sandbox.
+    let t0 = std::time::Instant::now();
+    let e = loop {
+        let o = hs(&h.sock("assistant"), &["--json", "environment", "show", "rust-web"]).await;
+        if o.code == 0 {
+            break json_of(&o);
+        }
+        assert!(t0.elapsed() < Duration::from_secs(20), "the save never landed: {o:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(err.contains(e["made_from"].as_str().unwrap_or("(none)")), "{err} / {e}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_signal_exits_at_once_with_the_object_as_it_stands() {
+    let h = with_environments(1).await;
+    let d = recipe(SIMPLE, &[]);
+    program(&h, "/work/.recipe/setup.sh", Program::Never);
+    // The stop after the interruption is held, so the second signal comes during it.
+    let s = relay(&h, vec![rule("POST", "/stop", 0, 1, Do::Hold(5000))]);
+    let c = spawn_build(&s, &d).await;
+    let t0 = std::time::Instant::now();
+    loop {
+        let running = h.fake.lock().unwrap().vms.values().any(|v| v.ws.cmds.values().any(|c| c.argv.first().map(String::as_str) == Some("/work/.recipe/setup.sh")));
+        if running {
+            break;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(20));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    sig(&c);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    sig(&c);
+    let (code, v, err) = ended(c).await;
+    assert_eq!(code, Some(130), "{err}");
+    assert!(err.contains("hostside: interrupted again; left as it is"), "{err}");
+    assert_eq!((v["outcome"].as_str(), v["step"].as_str(), v["expires_at"].clone()), (Some("interrupted"), Some("setup"), Value::Null), "{v}");
+    assert!(v["kept"].as_str().is_some(), "{v}");
+}
+
+/// The socket cannot be connected to: nothing was sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_that_cannot_be_made_is_exit_1() {
+    let d = recipe(SIMPLE, &[]);
+    let o = hs(Path::new("/nonexistent/api.sock"), &["--json", "environment", "build", "rust-web", path(&d)]).await;
+    let v = json_of(&o);
+    assert_eq!((o.code, v["outcome"].as_str(), v["step"].as_str(), v["kept"].clone()), (1, Some("refused"), Some("read"), Value::Null), "{o:?}");
+    assert!(o.stderr.contains("cannot connect to the broker at /nonexistent/api.sock"), "{o:?}");
+}
+
+/// The socket is looked for after the recipe: a bad recipe is exit 2 with none, and a good one
+/// with none is exit 1 at `read`, the object under --json.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_socket_is_looked_for_after_the_recipe() {
+    let run = |args: Vec<String>| async move {
+        let mut cmd = tokio::process::Command::new(bin());
+        cmd.args(&args).env_remove("HOSTSIDE_SOCK").env("USER", "").env("LOGNAME", "").env_remove("SUDO_USER");
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let o = cmd.spawn().unwrap().wait_with_output().await.unwrap();
+        Out { code: o.status.code().unwrap_or(-1), stdout: String::from_utf8_lossy(&o.stdout).into_owned(), stderr: String::from_utf8_lossy(&o.stderr).into_owned() }
+    };
+    let bad = recipe("frob = 1\n", &[]);
+    let o = run(vec!["environment".into(), "build".into(), "rust-web".into(), path(&bad).into()]).await;
+    assert_eq!(o.code, 2, "{o:?}");
+    assert!(!o.stderr.contains("socket"), "{o:?}");
+    // (A good recipe with no socket is the library's `find` failing; a test of it here would read the machine's own sockets.)
+}
+
+/// A file of the directory that cannot be read is a problem of the recipe: exit 2.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreadable_file_is_a_recipe_problem() {
+    if unsafe { libc::geteuid() } == 0 {
+        return; // root reads anything
+    }
+    let h = with_environments(1).await;
+    let d = recipe(SIMPLE, &[("files/secret.txt", "x")]);
+    std::fs::set_permissions(d.join("files/secret.txt"), std::fs::Permissions::from_mode(0o000)).unwrap();
+    let o = hs(&h.sock("assistant"), &["environment", "build", "rust-web", path(&d)]).await;
+    assert_eq!(o.code, 2, "{o:?}");
+    assert!(o.stderr.contains(&format!("hostside: {}/files/secret.txt: Permission denied (os error 13)", path(&d))), "{o:?}");
+    assert_eq!(h.fake.lock().unwrap().vms.len(), 0);
+}
+
+/// A signal once the stop of a failed build is under way ends it at once, as it stands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_signal_during_the_stop_of_a_failure_exits_at_once() {
+    let h = with_environments(1).await;
+    let d = recipe(SIMPLE, &[]);
+    program(&h, "/work/.recipe/setup.sh", Program::Instant { stderr: vec![], stdout: vec![b"x\n".to_vec()], exit: 3 });
+    let (s, seen) = relay_rec(&h, vec![rule("POST", "/stop", 0, 1, Do::Hold(5000))]);
+    let c = spawn_build(&s, &d).await;
+    wait_seen(&seen, "POST", "/stop", 1).await;
+    sig(&c);
+    let (code, v, err) = ended(c).await;
+    assert_eq!(code, Some(130), "{err}");
+    assert!(err.contains("hostside: interrupted; left as it is"), "{err}");
+    assert_eq!((v["outcome"].as_str(), v["step"].as_str(), v["expires_at"].clone()), (Some("interrupted"), Some("setup"), Value::Null), "{v}");
+    assert_eq!(v["command"]["exit_code"], json!(3), "{v}");
+}
+
+/// A failed script whose log read ended early has no `output_tail`: its log is the `its log` line's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_script_with_an_early_log_end_has_a_null_tail() {
+    let h = with_environments(1).await;
+    program(&h, "/work/.recipe/setup.sh", Program::Instant { stderr: vec![], stdout: vec![b"x\n".to_vec()], exit: 127 });
+    let d = recipe(SIMPLE, &[]);
+    let o = via(&h, vec![rule("GET", "/logs", 0, 1, Do::DropBefore)], &["--json", "environment", "build", "rust-web", path(&d)]).await;
+    let v = json_of(&o);
+    assert_eq!((o.code, v["outcome"].as_str(), v["output_tail"].clone()), (3, Some("failed"), Value::Null), "{o:?}");
+    assert!(o.stderr.contains("hostside: setup.sh exited 127 (it, or a program it ran, could not be run"), "{o:?}");
+}
+
+/// Each way the script or the removal can end without success: the line, exit 3, the step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_failure_of_a_command_of_the_build() {
+    for (argv0, prog, step, said) in [
+        ("/work/.recipe/setup.sh", Program::Signalled { stderr: b"killed\n".to_vec(), signal: "SIGKILL" }, "setup", "setup.sh was ended by SIGKILL"),
+        ("/work/.recipe/setup.sh", Program::SpawnFail, "setup", "setup.sh could not be started (the agent could not fork it or open its pipes)"),
+        ("rm", Program::Instant { stderr: vec![], stdout: vec![], exit: 1 }, "remove", "removing /work/.recipe exited 1"),
+    ] {
+        let h = with_environments(1).await;
+        program(&h, argv0, prog);
+        let d = recipe(SIMPLE, &[]);
+        let o = hs(&h.sock("assistant"), &["--json", "environment", "build", "rust-web", path(&d)]).await;
+        let v = json_of(&o);
+        assert_eq!((o.code, v["outcome"].as_str(), v["step"].as_str()), (3, Some("failed"), Some(step)), "{said}: {o:?}");
+        assert!(o.stderr.contains(&format!("hostside: {said}")), "{said}: {o:?}");
+        assert!(v["command"].is_object() && v["kept"].as_str().is_some(), "{v}");
+        if step == "remove" {
+            assert_eq!(v["output_tail"], Value::Null, "a removal's log is not read: {v}");
+        }
+        assert_eq!(hs(&h.sock("assistant"), &["environment", "ls"]).await.stdout, "no environments\n", "no PUT was sent");
+    }
+}
+
+/// A, then B on A, then A again: B reads stale, and `--if-changed` builds it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn if_changed_builds_a_stale_one() {
+    let h = with_environments(2).await;
+    let sock = h.sock("assistant");
+    let a = recipe(SIMPLE, &[]);
+    let b = recipe("setup = \"setup.sh\"\nprofile = \"deps-npm\"\nfrom = \"base\"\n", &[]);
+    assert_eq!(hs(&sock, &["environment", "build", "base", path(&a)]).await.code, 0);
+    assert_eq!(hs(&sock, &["environment", "build", "top", path(&b)]).await.code, 0);
+    let o = hs(&sock, &["environment", "build", "top", path(&b), "--if-changed"]).await;
+    assert!(o.stdout.ends_with("  unchanged\n"), "{o:?}");
+    // A again (a changed file makes it a new build): B is stale.
+    std::fs::write(a.join("extra"), "1").unwrap();
+    let o = hs(&sock, &["environment", "build", "base", path(&a)]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let o = hs(&sock, &["--json", "environment", "show", "top"]).await;
+    assert_eq!(json_of(&o)["stale"], json!(true), "{o:?}");
+    let o = hs(&sock, &["environment", "build", "top", path(&b), "--if-changed"]).await;
+    assert!(o.stdout.ends_with("  replaced\n"), "builds it: {o:?}");
+    assert!(o.stderr.contains(", on base@"), "{o:?}");
+}
+
+/// "X is stale" is a note: said when every check passed, not when one failed, and never one of
+/// the failure object's `lines`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_stale_note_is_said_only_when_the_checks_pass() {
+    let h = with_environments(3).await;
+    let sock = h.sock("assistant");
+    let a = recipe(SIMPLE, &[]);
+    let b = recipe("setup = \"setup.sh\"\nprofile = \"deps-npm\"\nfrom = \"base\"\n", &[]);
+    assert_eq!(hs(&sock, &["environment", "build", "base", path(&a)]).await.code, 0);
+    assert_eq!(hs(&sock, &["environment", "build", "mid", path(&b)]).await.code, 0);
+    std::fs::write(a.join("extra"), "1").unwrap();
+    assert_eq!(hs(&sock, &["environment", "build", "base", path(&a)]).await.code, 0); // mid is stale now
+    let note = "hostside: mid is stale, so top will be too; build mid again, then top, to clear it";
+    // Passing checks: the note is said.
+    let ok = recipe("setup = \"setup.sh\"\nprofile = \"deps-npm\"\nfrom = \"mid\"\n", &[]);
+    let o = hs(&sock, &["environment", "build", "top", path(&ok)]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    assert!(o.stderr.contains(note), "{o:?}");
+    // A failing check: no note, and not in `lines`.
+    let bad = recipe("setup = \"setup.sh\"\nprofile = \"deps-npm\"\nfrom = \"mid\"\nmem = \"900G\"\n", &[]);
+    let o = hs(&sock, &["--json", "environment", "build", "top2", path(&bad)]).await;
+    let v = json_of(&o);
+    assert_eq!((o.code, v["step"].as_str()), (1, Some("checks")), "{o:?}");
+    assert!(!o.stderr.contains("is stale"), "{o:?}");
+    assert!(!v["lines"].to_string().contains("stale"), "{v}");
+}
+
+// ------------------------------------------------------------------ the fake runner's own ends
+
+/// Waits until the fake has a command started with this argv[0] that has not ended.
+async fn running(h: &H, argv0: &str) {
+    let t0 = std::time::Instant::now();
+    loop {
+        if h.fake.lock().unwrap().vms.values().any(|v| v.ws.cmds.values().any(|c| c.argv.first().map(String::as_str) == Some(argv0) && c.exit.is_none())) {
+            return;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(20), "{argv0} never ran");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The guest ends on its own (a crash).
+fn crash(h: &H) {
+    let mut g = h.fake.lock().unwrap();
+    let id = g.vms.keys().next().cloned().expect("a guest");
+    g.crash(&id);
+}
+
+async fn build_json(h: &H, d: &Path) -> (Out, Value) {
+    let o = hs(&h.sock("assistant"), &["--json", "environment", "build", "rust-web", path(d)]).await;
+    let v = json_of(&o);
+    (o, v)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_oom_killer_and_the_log_cap_end_the_script_with_their_lines() {
+    let h = with_environments(1).await;
+    let d = recipe(SIMPLE, &[]);
+    // The fake's knob marks the command `oom` where its program ends with an exit code.
+    program(&h, "/work/.recipe/setup.sh", Program::Instant { stderr: vec![], stdout: vec![], exit: 1 });
+    h.fake.lock().unwrap().oom_next = true;
+    let (o, v) = build_json(&h, &d).await;
+    assert_eq!((o.code, v["outcome"].as_str(), v["step"].as_str()), (3, Some("failed"), Some("setup")), "{o:?}");
+    assert!(o.stderr.lines().any(|l| l.starts_with("hostside: setup.sh ") && l.ends_with("(the guest ran out of memory)")), "{o:?}");
+    assert_eq!(v["command"]["oom"], json!(true), "{v}");
+
+    let h = with_environments(1).await;
+    h.fake.lock().unwrap().capped_next = true;
+    let (o, v) = build_json(&h, &d).await;
+    assert_eq!((o.code, v["step"].as_str()), (3, Some("setup")), "{o:?}");
+    assert!(o.stderr.contains("hostside: setup.sh was killed at the agent's log cap (16 MiB)"), "{o:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guest_lost_during_the_script_is_lost_and_kept() {
+    let h = with_environments(1).await;
+    let d = recipe(SIMPLE, &[]);
+    program(&h, "/work/.recipe/setup.sh", Program::Never);
+    let hh = h.fake.clone();
+    let crasher = tokio::spawn({
+        let hs_ = hh.clone();
+        async move {
+            let t0 = std::time::Instant::now();
+            loop {
+                let up = hs_.lock().unwrap().vms.values().any(|v| v.ws.cmds.values().any(|c| c.argv.first().map(String::as_str) == Some("/work/.recipe/setup.sh") && c.exit.is_none()));
+                if up || t0.elapsed() > Duration::from_secs(20) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let mut g = hs_.lock().unwrap();
+            let id = g.vms.keys().next().cloned().unwrap();
+            g.crash(&id);
+        }
+    });
+    let (o, v) = build_json(&h, &d).await;
+    crasher.await.unwrap();
+    assert_eq!((o.code, v["outcome"].as_str(), v["step"].as_str()), (3, Some("failed"), Some("setup")), "{o:?}");
+    assert_eq!(v["command"]["status"], json!("lost"), "{v}");
+    assert!(o.stderr.contains("hostside: setup.sh was lost: the session ended under it (its timeout, a stop, or a crash: hostside console sw-assistant-"), "{o:?}");
+    assert!(v["kept"].as_str().is_some(), "{v}");
+    assert_eq!(hs(&h.sock("assistant"), &["environment", "ls"]).await.stdout, "no environments\n");
+}
+
+/// Setup succeeds and the guest is lost before the removal ends: no PUT, the sandbox kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_ended_before_the_removal_saves_nothing() {
+    let h = with_environments(1).await;
+    let d = recipe(SIMPLE, &[]);
+    program(&h, "rm", Program::Never);
+    let fake = h.fake.clone();
+    let crasher = tokio::spawn(async move {
+        let t0 = std::time::Instant::now();
+        loop {
+            let up = fake.lock().unwrap().vms.values().any(|v| v.ws.cmds.values().any(|c| c.argv.first().map(String::as_str) == Some("rm") && c.exit.is_none()));
+            if up || t0.elapsed() > Duration::from_secs(20) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut g = fake.lock().unwrap();
+        let id = g.vms.keys().next().cloned().unwrap();
+        g.crash(&id);
+    });
+    let (o, v) = build_json(&h, &d).await;
+    crasher.await.unwrap();
+    assert_eq!((o.code, v["outcome"].as_str(), v["step"].as_str()), (3, Some("failed"), Some("remove")), "{o:?}");
+    assert!(o.stderr.contains("hostside: removing /work/.recipe was lost: the session ended under it"), "{o:?}");
+    assert!(v["kept"].as_str().is_some(), "{v}");
+    assert_eq!(hs(&h.sock("assistant"), &["environment", "ls"]).await.stdout, "no environments\n", "no PUT was sent");
+}
+
+/// The stop of step 6 refused with some other code: kept, may still run, exit 1, no PUT.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_refused_with_another_code_keeps_the_sandbox_as_possibly_running() {
+    let h = with_environments(1).await;
+    let d = recipe(SIMPLE, &[]);
+    h.fake.lock().unwrap().fail_on = Some(("/stop".into(), 500, json!({"error": {"code": "internal", "message": "boom"}})));
+    let (o, v) = build_json(&h, &d).await;
+    assert_eq!((o.code, v["outcome"].as_str(), v["step"].as_str()), (1, Some("refused"), Some("stop")), "{o:?}");
+    assert!(v["error"]["code"].as_str().is_some(), "{v}");
+    let name = v["kept"].as_str().unwrap_or_else(|| panic!("{v}")).to_string();
+    assert!(o.stderr.contains(&format!("hostside: the build failed; {name} is kept, and may still run: hostside stop {name}")), "{o:?}");
+    assert_eq!(hs(&h.sock("assistant"), &["environment", "ls"]).await.stdout, "no environments\n");
+}
+
+/// The guest lost during the script, and then step 7's stop finds no sandbox: gone, nothing kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guest_lost_and_then_gone_at_the_failures_stop_keeps_nothing() {
+    let h = with_environments(1).await;
+    let d = recipe(SIMPLE, &[]);
+    program(&h, "/work/.recipe/setup.sh", Program::Never);
+    h.fake.lock().unwrap().fail_on = Some(("/stop".into(), 404, json!({"error": {"code": "not_found", "message": "no such vm"}})));
+    let fake = h.fake.clone();
+    let crasher = tokio::spawn(async move {
+        let t0 = std::time::Instant::now();
+        loop {
+            let up = fake.lock().unwrap().vms.values().any(|v| v.ws.cmds.values().any(|c| c.argv.first().map(String::as_str) == Some("/work/.recipe/setup.sh") && c.exit.is_none()));
+            if up || t0.elapsed() > Duration::from_secs(20) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut g = fake.lock().unwrap();
+        let id = g.vms.keys().next().cloned().unwrap();
+        g.crash(&id);
+    });
+    let (o, v) = build_json(&h, &d).await;
+    crasher.await.unwrap();
+    assert_eq!((o.code, v["outcome"].as_str(), v["kept"].clone(), v["expires_at"].clone()), (3, Some("failed"), Value::Null, Value::Null), "{o:?}");
+    assert!(o.stderr.contains("is gone; nothing is kept"), "{o:?}");
+    assert_eq!(v["command"]["status"], json!("lost"), "{v}");
+}
+
+// ------------------------------------------------------------------ connections not made
+
+/// A call whose connection could not be made was not sent: exit 1 at any step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_create_that_cannot_connect_made_nothing() {
+    let h = with_environments(1).await;
+    let d = recipe(SIMPLE, &[]);
+    let o = via(&h, vec![rule("GET", "/v1/status", 0, 1, Do::Unlink)], &["--json", "environment", "build", "rust-web", path(&d)]).await;
+    let v = json_of(&o);
+    assert_eq!((o.code, v["outcome"].as_str(), v["step"].as_str(), v["kept"].clone(), v["error"].clone()), (1, Some("refused"), Some("create"), Value::Null, Value::Null), "{o:?}");
+    assert!(o.stderr.contains("hostside: cannot connect to the broker at "), "{o:?}");
+    assert_eq!(h.fake.lock().unwrap().vms.len(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upload_that_cannot_connect_keeps_the_sandbox_that_may_still_run() {
+    let h = with_environments(1).await;
+    let d = recipe(SIMPLE, &[]);
+    let o = via(&h, vec![rule("POST", "/v1/sandboxes", 0, 1, Do::Unlink)], &["--json", "environment", "build", "rust-web", path(&d)]).await;
+    let v = json_of(&o);
+    assert_eq!((o.code, v["outcome"].as_str(), v["step"].as_str(), v["error"].clone(), v["command"].clone()), (1, Some("refused"), Some("upload"), Value::Null, Value::Null), "{o:?}");
+    let name = v["kept"].as_str().unwrap_or_else(|| panic!("{v}")).to_string();
+    assert!(o.stderr.contains("hostside: cannot connect to the broker at "), "{o:?}");
+    // The stop of step 7 could not connect either: the sandbox may still run.
+    assert!(o.stderr.contains(&format!("is kept, and may still run: hostside stop {name}")), "{o:?}");
+    assert_eq!(v["expires_at"], Value::Null);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_put_that_cannot_connect_on_either_try_saved_nothing() {
+    let h = with_environments(1).await;
+    let d = recipe(SIMPLE, &[]);
+    let o = via(&h, vec![rule("POST", "/stop", 0, 1, Do::Unlink)], &["--json", "environment", "build", "rust-web", path(&d)]).await;
+    let v = json_of(&o);
+    assert_eq!((o.code, v["outcome"].as_str(), v["step"].as_str(), v["error"].clone()), (1, Some("refused"), Some("put"), Value::Null), "{o:?}");
+    let name = v["kept"].as_str().unwrap_or_else(|| panic!("{v}")).to_string();
+    assert!(v["expires_at"].as_str().is_some(), "from step 6's stop: {v}");
+    assert!(o.stderr.contains("hostside: cannot connect to the broker at "), "{o:?}");
+    assert!(o.stderr.contains(&format!("hostside: the environment was not saved; {name} is kept, stopped (expires ")), "{o:?}");
+    let o = hs(&h.sock("assistant"), &["environment", "ls"]).await;
+    assert_eq!(o.stdout, "no environments\n", "{o:?}");
+}
+
+/// The first PUT sent and its answer lost, the second not connected: one try was sent, so exit 4.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_put_sent_and_lost_then_not_connected_is_exit_4() {
+    let h = with_environments(1).await;
+    let d = recipe(SIMPLE, &[]);
+    let o = via(&h, vec![rule("PUT", "/v1/environments/rust-web", 0, 1, Do::DropAnswerThenUnlink)], &["--json", "environment", "build", "rust-web", path(&d)]).await;
+    let v = json_of(&o);
+    assert_eq!((o.code, v["outcome"].as_str(), v["step"].as_str(), v["kept"].clone(), v["error"].clone()), (4, Some("unknown"), Some("put"), Value::Null, Value::Null), "{o:?}");
+    assert!(o.stderr.contains("hostside: the broker did not answer the save twice; it may have landed: hostside environment show rust-web names sw-assistant-"), "{o:?}");
+}
+
+/// The first PUT landed, its answer was lost, and another save replaced the environment before
+/// the read: a different `made_from`, exit 4.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_put_answer_and_another_made_from_is_exit_4() {
+    let h = with_environments(1).await;
+    let sock = h.sock("assistant");
+    let d = recipe(SIMPLE, &[]);
+    // The read after the lost answer is held, while the test saves the environment from another sandbox.
+    static RELEASE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let rules = vec![rule("PUT", "/v1/environments/rust-web", 0, 1, Do::DropAnswer), rule("GET", "/v1/environments/rust-web", 1, 1, Do::HoldUntil(&RELEASE))];
+    let s = relay(&h, rules);
+    let child = spawn_build(&s, &d).await;
+    let t0 = std::time::Instant::now();
+    loop {
+        if hs(&sock, &["environment", "ls"]).await.stdout.contains("rust-web") {
+            break;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(20));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let o = hs(&sock, &["new", "--task", "other", "--keep", "--profile", "deps-npm"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let other = o.stdout.trim().to_string();
+    assert_eq!(hs(&sock, &["stop", &other]).await.code, 0);
+    let o = hs(&sock, &["environment", "save", "rust-web", &other, "--profile", "deps-npm", "--no-grants"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    // The replacement is in: the build's read may go through.
+    RELEASE.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (code, v, err) = ended(child).await;
+    assert_eq!(code, Some(4), "{err}");
+    assert!(err.contains("hostside: the save may have landed, and the environment changed since: hostside environment show rust-web"), "{err}");
+    assert_eq!((v["outcome"].as_str(), v["step"].as_str(), v["error"]["code"].as_str(), v["kept"].clone()), (Some("unknown"), Some("put"), Some("broker_not_owner"), Value::Null), "{v}");
+}
+
+/// The script holds while the client's place for environments is filled through the API: the
+/// `PUT` is `broker_quota`, nothing is saved, the sandbox is kept and still resumes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_put_refused_for_the_quota_keeps_the_sandbox() {
+    let h = with_environments(1).await;
+    let sock = h.sock("assistant");
+    let d = recipe(SIMPLE, &[]);
+    program(&h, "/work/.recipe/setup.sh", Program::Held { stdout: b"working\n".to_vec(), exit: 0 });
+    let child = spawn_build(&sock, &d).await;
+    running(&h, "/work/.recipe/setup.sh").await;
+    // Fill the one place.
+    let o = hs(&sock, &["new", "--task", "filler", "--keep", "--profile", "deps-npm"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let filler = o.stdout.trim().to_string();
+    assert_eq!(hs(&sock, &["stop", &filler]).await.code, 0);
+    let o = hs(&sock, &["environment", "save", "other", &filler, "--profile", "deps-npm", "--no-grants"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    h.fake.lock().unwrap().release = true;
+    let (code, v, err) = ended(child).await;
+    assert_eq!(code, Some(1), "{err}");
+    assert_eq!((v["outcome"].as_str(), v["step"].as_str(), v["error"]["code"].as_str()), (Some("refused"), Some("put"), Some("broker_quota")), "{v}");
+    let name = v["kept"].as_str().unwrap_or_else(|| panic!("{v}")).to_string();
+    assert!(err.contains(&format!("hostside: the environment was not saved; {name} is kept, stopped (expires ")), "{err}");
+    let o = hs(&sock, &["resume", &name]).await;
+    assert_eq!(o.code, 0, "the sandbox still resumes: {o:?}");
+}
+
+// ------------------------------------------------------------------ what a build leaves and sends
+
+/// A failed rebuild leaves the existing environment at its build; the kept sandbox expires after
+/// `keep_failed`; and its log reads after a resume.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_rebuild_keeps_the_build_the_expiry_and_a_log_that_reads_after_resume() {
+    let h = with_environments(1).await;
+    let sock = h.sock("assistant");
+    let d = recipe(SIMPLE, &[]);
+    let o = hs(&sock, &["environment", "build", "rust-web", path(&d)]).await;
+    let b1 = built(&o.stdout, "rust-web", "made");
+    let again = recipe("setup = \"setup.sh\"\nprofile = \"deps-npm\"\nkeep_failed = \"2h\"\n", &[("more", "1")]);
+    program(&h, "/work/.recipe/setup.sh", Program::Instant { stderr: vec![], stdout: vec![b"the script said this\n".to_vec()], exit: 3 });
+    let o = hs(&sock, &["environment", "build", "rust-web", path(&again)]).await;
+    assert_eq!(o.code, 3, "{o:?}");
+    // keep_failed: the expiry is about two hours out.
+    let line = o.stderr.lines().find(|l| l.starts_with("hostside: the build failed;")).unwrap_or_else(|| panic!("{o:?}"));
+    assert!(line.contains("(expires in 1h5") || line.contains("(expires in 2h"), "{line}");
+    // The environment is as it was.
+    let o2 = hs(&sock, &["--json", "environment", "show", "rust-web"]).await;
+    assert_eq!(json_of(&o2)["build"], json!(b1), "{o2:?}");
+    // The kept sandbox resumes, and its log is there.
+    let name = o.stderr.lines().find_map(|l| l.strip_prefix("hostside: look at it:     hostside resume ")).unwrap().trim().to_string();
+    let id = o.stderr.lines().find_map(|l| l.split(&format!("hostside logs {name} ")).nth(1)).unwrap().trim().to_string();
+    assert_eq!(hs(&sock, &["resume", &name]).await.code, 0);
+    let o = hs(&sock, &["logs", &name, &id]).await;
+    assert!(o.stdout.contains("the script said this"), "{o:?}");
+}
+
+/// A build on another environment: the create names it as its source, keeps the sandbox, takes no
+/// grants, and the `rm` comes before the upload.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_create_body_of_a_build_on_another_environment() {
+    let h = with_environments(2).await;
+    let sock = h.sock("assistant");
+    let base = recipe(SIMPLE, &[]);
+    assert_eq!(hs(&sock, &["environment", "build", "base", path(&base)]).await.code, 0);
+    let d = recipe("setup = \"setup.sh\"\nprofile = \"deps-npm\"\nfrom = \"base\"\nkeep_failed = \"3h\"\n", &[]);
+    let (s, seen) = relay_rec(&h, vec![]);
+    let o = hs(&s, &["environment", "build", "top", path(&d)]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let seen = seen.lock().unwrap();
+    let create = seen.iter().find(|(m, t, _)| m == "POST" && t == "/v1/sandboxes").unwrap_or_else(|| panic!("{seen:?}"));
+    let body: Value = serde_json::from_slice(&create.2).unwrap();
+    assert_eq!(body["source"], json!({"environment": "base"}), "{body}");
+    assert_eq!(body["persistent"], json!(true));
+    assert_eq!(body["grants"], json!([]), "a recipe naming no grant set asks for none (the test config has no default grant set, so this does not show the default is overridden)");
+    assert_eq!(body["snapshot_expiry_ms"], json!(10_800_000));
+    assert!(body.get("task").is_none() && body.get("env").is_none(), "{body}");
+    // The removal of the recipe the disk beneath holds comes before the upload.
+    let at = |pred: &dyn Fn(&(String, String, Vec<u8>)) -> bool| seen.iter().position(pred).unwrap_or_else(|| panic!("{seen:?}"));
+    let rm1 = at(&|r| r.0 == "POST" && r.1.ends_with("/commands") && String::from_utf8_lossy(&r.2).contains("\"rm\""));
+    let up = at(&|r| r.0 == "PUT" && r.1.contains("/files?cwd=/work"));
+    assert!(rm1 < up, "{seen:?}");
+    drop(seen);
+    let o = hs(&sock, &["--json", "environment", "show", "top"]).await;
+    assert_eq!(json_of(&o)["made_from"].is_string(), true);
+}
+
+/// A signal while the script runs: SIGTERM (15) to it, then a wait of up to 3 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ctrl_c_sends_the_script_signal_15_and_waits_up_to_3_seconds() {
+    let h = with_environments(1).await;
+    let d = recipe(SIMPLE, &[]);
+    program(&h, "/work/.recipe/setup.sh", Program::Never);
+    let (s, seen) = relay_rec(&h, vec![]);
+    let c = spawn_build(&s, &d).await;
+    running(&h, "/work/.recipe/setup.sh").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    sig(&c);
+    let (code, _v, err) = ended(c).await;
+    assert_eq!(code, Some(130), "{err}");
+    let seen = seen.lock().unwrap();
+    let k = seen.iter().position(|r| r.0 == "POST" && r.1.ends_with("/kill")).unwrap_or_else(|| panic!("{seen:?}"));
+    assert_eq!(serde_json::from_slice::<Value>(&seen[k].2).unwrap(), json!({"signal": 15}));
+    assert!(seen[k + 1..].iter().any(|r| r.0 == "GET" && r.1.contains("?wait=3")), "{seen:?}");
+    let stop = seen.iter().position(|r| r.0 == "POST" && r.1.ends_with("/stop")).unwrap();
+    assert!(k < stop, "the stop comes after the kill");
+}
+
+// ------------------------------------------------------------------ review 2
+
+/// L1: a signal during step 6's stop is let finish, the `PUT` is not sent, and the build ends
+/// as step 7 does: step `stop`, the sandbox kept, the expiry from the stop's answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_signal_during_the_stop_of_the_save_ends_as_an_interrupted_failure() {
+    let h = with_environments(1).await;
+    let d = recipe(SIMPLE, &[]);
+    let (s, seen) = relay_rec(&h, vec![rule("POST", "/stop", 0, 1, Do::Hold(1500))]);
+    let c = spawn_build(&s, &d).await;
+    wait_seen(&seen, "POST", "/stop", 1).await;
+    sig(&c);
+    let (code, v, err) = ended(c).await;
+    assert_eq!(code, Some(130), "{err}");
+    assert_eq!((v["outcome"].as_str(), v["step"].as_str()), (Some("interrupted"), Some("stop")), "{v}");
+    assert!(v["kept"].as_str().is_some(), "{v}");
+    assert!(v["expires_at"].as_str().is_some(), "{v}");
+    assert!(err.contains("interrupted; ") && err.contains("is kept, stopped ("), "{err}");
+    assert!(!err.contains("environment show"), "{err}");
+    assert!(!seen.lock().unwrap().iter().any(|(m, t, _)| m == "PUT" && t.contains("/environments/")), "the PUT was sent");
+    assert!(h.fake.lock().unwrap().vms.len() == 1);
+}
+
+/// A signal at the read of the status, during the upload and during the removal: exit 130, the step where
+/// it came, and the sandbox kept and stopped once one was made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_signal_at_the_read_the_upload_and_the_removal() {
+    for (rules, method, target, nth, step, made) in [
+        (rule("GET", "/v1/status", 0, 1, Do::Hold(3000)), "GET", "/v1/status", 1, "read", false),
+        (rule("PUT", "/files", 0, 1, Do::Hold(3000)), "PUT", "/files", 1, "upload", true),
+        (rule("POST", "/commands", 1, 1, Do::Hold(3000)), "POST", "/commands", 2, "remove", true),
+    ] {
+        let h = with_environments(1).await;
+        let d = recipe(SIMPLE, &[]);
+        let (s, seen) = relay_rec(&h, vec![rules]);
+        let c = spawn_build(&s, &d).await;
+        wait_seen(&seen, method, target, nth).await;
+        sig(&c);
+        let (code, v, err) = ended(c).await;
+        assert_eq!(code, Some(130), "{step}: {err}");
+        assert_eq!((v["outcome"].as_str(), v["step"].as_str()), (Some("interrupted"), Some(step)), "{step}: {v}");
+        assert_eq!(v["kept"].as_str().is_some(), made, "{step}: {v}");
+        if made {
+            assert!(err.contains("is kept, stopped ("), "{step}: {err}");
+        } else {
+            assert!(err.contains("interrupted; nothing was made"), "{step}: {err}");
+        }
+    }
+}
+
+// ------------------------------------------------------------------ canned answers
+
+const NO: &str = r#"{"error":{"code":"broker_not_allowed","message":"not for you"}}"#;
+const NOT_FOUND: &str = r#"{"error":{"code":"broker_not_found","message":"no such thing"}}"#;
+const NOT_OWNER: &str = r#"{"error":{"code":"broker_not_owner","message":"not yours"}}"#;
+
+/// A build under `--json` through a relay with these rules: the output, the object and what
+/// the relay saw.
+async fn through(h: &H, rules: Vec<Rule>, d: &Path) -> (Out, Value, Seen) {
+    let (s, seen) = relay_rec(h, rules);
+    let o = hs(&s, &["--json", "environment", "build", "rust-web", path(d)]).await;
+    let v = json_of(&o);
+    (o, v, seen)
+}
+
+/// Waits until the relay has seen the `nth` (1-based) request of this method and target: the
+/// build is then in the call, and a signal now lands in it.
+async fn wait_seen(seen: &Seen, method: &str, target: &str, nth: usize) {
+    let t0 = std::time::Instant::now();
+    while saw(seen, method, target) < nth {
+        assert!(t0.elapsed() < Duration::from_secs(30), "the relay never saw {method} {target}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn saw(seen: &Seen, method: &str, target: &str) -> usize {
+    seen.lock().unwrap().iter().filter(|(m, t, _)| m == method && t.contains(target)).count()
+}
+
+/// A status with no `allow_all_profiles`: exit 1 at `checks`, the line in `lines`, nothing made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_broker_too_old_is_refused_at_the_checks_and_nothing_is_made() {
+    let h = with_environments(1).await;
+    let d = recipe(SIMPLE, &[]);
+    let (o, v, seen) = through(&h, vec![rule("GET", "/v1/status", 0, 1, Do::Canned(200, r#"{"profiles":[],"grants":[],"grant_sets":{},"caps":{},"usage":{}}"#))], &d).await;
+    assert_eq!((o.code, v["outcome"].as_str(), v["step"].as_str(), v["kept"].clone()), (1, Some("refused"), Some("checks"), Value::Null), "{o:?}");
+    assert_eq!(v["lines"], json!(["the broker is too old to build from a recipe (its status has no allow_all_profiles)"]), "{v}");
+    assert_eq!(saw(&seen, "POST", "/v1/sandboxes"), 0);
+    assert_eq!(h.fake.lock().unwrap().vms.len(), 0);
+}
+
+/// The broker refuses a call: exit 1 at its step, the refusal as `error`, and what is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_at_the_create_the_reads_and_the_stop() {
+    // (rule, step, whether a sandbox is kept, whether it may still run)
+    let rows: Vec<(Rule, &str, bool)> = vec![
+        (rule("POST", "/v1/sandboxes", 0, 1, Do::Canned(403, NO)), "create", false),
+        (rule("GET", "/v1/environments/rust-web", 0, 1, Do::Canned(403, NO)), "read", false),
+        (rule("GET", "/v1/status", 0, 1, Do::Canned(403, NO)), "read", false),
+        (rule("POST", "/stop", 0, 1, Do::Canned(409, r#"{"error":{"code":"broker_busy","message":"busy"}}"#)), "stop", true),
+    ];
+    for (r, step, kept) in rows {
+        let h = with_environments(1).await;
+        let d = recipe(SIMPLE, &[]);
+        let (o, v, _) = through(&h, vec![r], &d).await;
+        assert_eq!((o.code, v["outcome"].as_str(), v["step"].as_str()), (1, Some("refused"), Some(step)), "{step}: {o:?}");
+        assert_eq!(v["kept"].as_str().is_some(), kept, "{step}: {v}");
+        let code = if step == "stop" { "broker_busy" } else { "broker_not_allowed" };
+        assert_eq!(v["error"]["code"], json!(code), "{step}: {v}");
+        if !kept {
+            assert_eq!(h.fake.lock().unwrap().vms.len(), 0, "{step}");
+        }
+    }
+}
+
+/// The read of the environment `from` names is refused with another code than not_found.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_read_of_the_base_is_exit_1_at_read() {
+    let h = with_environments(2).await;
+    let base = recipe(SIMPLE, &[]);
+    assert_eq!(hs(&h.sock("assistant"), &["environment", "build", "rust-base", path(&base)]).await.code, 0);
+    let d = recipe("setup = \"setup.sh\"\nprofile = \"deps-npm\"\nfrom = \"rust-base\"\n", &[]);
+    let (o, v, _) = through(&h, vec![rule("GET", "/v1/environments/rust-base", 0, 1, Do::Canned(403, NO))], &d).await;
+    assert_eq!((o.code, v["outcome"].as_str(), v["step"].as_str(), v["kept"].clone()), (1, Some("refused"), Some("read"), Value::Null), "{o:?}");
+    assert_eq!(v["error"]["code"], json!("broker_not_allowed"), "{v}");
+}
+
+/// Step 6's stop says `gone`, or `broker_not_found`: one line, nothing kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn step_6s_stop_finding_the_sandbox_gone_keeps_nothing() {
+    for (r, error) in [
+        (Do::Canned(200, r#"{"status":"gone"}"#), false),
+        (Do::Canned(404, NOT_FOUND), true),
+    ] {
+        let h = with_environments(1).await;
+        let d = recipe(SIMPLE, &[]);
+        let (o, v, seen) = through(&h, vec![rule("POST", "/stop", 0, 1, r)], &d).await;
+        assert_eq!((o.code, v["outcome"].as_str(), v["step"].as_str(), v["kept"].clone(), v["expires_at"].clone()), (1, Some("refused"), Some("stop"), Value::Null, Value::Null), "{o:?}");
+        assert!(o.stderr.contains("is gone; nothing is kept"), "{o:?}");
+        assert_eq!(v["error"].is_object(), error, "{v}");
+        assert_eq!(saw(&seen, "PUT", "/v1/environments/"), 0);
+    }
+}
+
+/// The removal's start and its wait not answered: exit 1 at its step, the sandbox kept (the
+/// removal comes before the upload with `from`, after the script without).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_removals_start_and_wait_not_answered() {
+    for from in [true, false] {
+        for wait in [false, true] {
+            let h = with_environments(2).await;
+            if from {
+                let base = recipe(SIMPLE, &[]);
+                assert_eq!(hs(&h.sock("assistant"), &["environment", "build", "rust-base", path(&base)]).await.code, 0);
+            }
+            let d = recipe(if from { "setup = \"setup.sh\"\nprofile = \"deps-npm\"\nfrom = \"rust-base\"\n" } else { SIMPLE }, &[]);
+            // The base build made two commands (an rm, the script) in its own sandbox: a rule
+            // counts the relay's own traffic only, so the removal is its first (with `from`) or
+            // second (without) command.
+            let (target, skip) = if wait { ("?wait=", if from { 0 } else { 1 }) } else { ("/commands", if from { 0 } else { 1 }) };
+            let step = if from { "upload" } else { "remove" };
+            let (o, v, _) = through(&h, vec![rule(if wait { "GET" } else { "POST" }, target, skip, 1, Do::DropBefore)], &d).await;
+            assert_eq!((o.code, v["outcome"].as_str(), v["step"].as_str()), (1, Some("refused"), Some(step)), "from={from} wait={wait}: {o:?}");
+            assert!(v["kept"].as_str().is_some(), "{v}");
+            assert!(o.stderr.contains("did not answer"), "{o:?}");
+        }
+    }
+}
+
+/// `timed_out` and `capped` end a script with their lines. (A build sends no `timeout_ms` for
+/// its commands, so a real broker never reports `timed_out`: the answer is canned.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn timed_out_ends_the_script_with_its_line() {
+    let h = with_environments(1).await;
+    let d = recipe(SIMPLE, &[]);
+    let (o, v, seen) = through(&h, vec![rule("GET", "?wait=", 0, 1, Do::Replace(200, r#"{"id":"c-1","status":"finished","exit_code":137,"timed_out":true,"capped":false}"#))], &d).await;
+    assert_eq!((o.code, v["outcome"].as_str(), v["step"].as_str()), (3, Some("failed"), Some("setup")), "{o:?}");
+    assert!(o.stderr.contains("reached its timeout"), "{o:?}");
+    assert_eq!(v["command"]["timed_out"], json!(true), "{v}");
+    // No command of the build carries a timeout of its own.
+    assert!(seen.lock().unwrap().iter().filter(|(m, t, _)| m == "POST" && t.ends_with("/commands")).all(|(_, _, b)| !String::from_utf8_lossy(b).contains("timeout_ms")));
+}
+
+/// `broker_not_owner` on the first PUT: the sandbox is no longer the client's to keep.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn not_owner_on_the_first_put_try_is_exit_1_with_nothing_kept() {
+    let h = with_environments(1).await;
+    let d = recipe(SIMPLE, &[]);
+    let (o, v, seen) = through(&h, vec![rule("PUT", "/v1/environments/rust-web", 0, 1, Do::Canned(403, NOT_OWNER))], &d).await;
+    assert_eq!((o.code, v["outcome"].as_str(), v["step"].as_str(), v["kept"].clone()), (1, Some("refused"), Some("put"), Value::Null), "{o:?}");
+    assert!(o.stderr.contains("no longer yours to keep"), "{o:?}");
+    assert_eq!(v["error"]["code"], json!("broker_not_owner"), "{v}");
+    assert_eq!(v["expires_at"], Value::Null, "no sandbox is kept, so no expiry: {v}");
+    assert_eq!(saw(&seen, "PUT", "/v1/environments/rust-web"), 1, "not sent again");
+}
+
+/// The keys of a failure object nothing else reads: `recipe` is the directory's digest,
+/// `output_tail` is "" for a script that printed nothing, and `expires_at` is null for a kept
+/// sandbox with no expiry, said as `no expiry`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failure_object_carries_the_digest_an_empty_tail_and_no_expiry() {
+    let h = with_environments(1).await;
+    let d = recipe(SIMPLE, &[]);
+    program(&h, "/work/.recipe/setup.sh", Program::Instant { stderr: vec![], stdout: vec![], exit: 3 });
+    let (o, v, _) = through(&h, vec![rule("POST", "/stop", 0, 1, Do::Canned(200, r#"{"status":"stopped","snapshot":{"expires_at":null}}"#))], &d).await;
+    assert_eq!((o.code, v["outcome"].as_str(), v["step"].as_str()), (3, Some("failed"), Some("setup")), "{o:?}");
+    let (_, packed) = hostside_client::recipe::read(&d, "rust-web").unwrap();
+    assert_eq!(v["recipe"], json!(hostside_client::recipe::hex(&packed.digest)), "{v}");
+    assert_eq!(v["output_tail"], json!(""), "{v}");
+    assert_eq!(v["expires_at"], Value::Null, "{v}");
+    assert!(v["kept"].as_str().is_some(), "{v}");
+    assert!(o.stderr.contains("is kept, stopped (no expiry)"), "{o:?}");
+}
+
+// ------------------------------------------------------------------ the shell review (N1 to N10)
+
+/// A recipe directory holding a sparse file of `gib` GiB: a read of it is long, and costs no disk.
+fn sparse_recipe_mib(mib: u64) -> PathBuf {
+    let d = recipe(SIMPLE, &[]);
+    std::fs::File::create(d.join("big")).unwrap().set_len(mib << 20).unwrap();
+    d
+}
+
+fn sparse_recipe(gib: u64) -> PathBuf {
+    let d = recipe(SIMPLE, &[]);
+    std::fs::File::create(d.join("big")).unwrap().set_len(gib << 30).unwrap();
+    d
+}
+
+/// The bytes the process has asked `read` for so far (`rchar` of its /proc io file).
+fn rchar(pid: u32) -> u64 {
+    std::fs::read_to_string(format!("/proc/{pid}/io"))
+        .ok()
+        .and_then(|t| t.lines().find_map(|l| l.strip_prefix("rchar: ").and_then(|n| n.trim().parse().ok())))
+        .unwrap_or(0)
+}
+
+/// Spawns a build of `d` with no broker (the recipe is read first), and waits until it has read
+/// a few MiB: no fixed sleep.
+async fn spawn_reading(d: &Path) -> tokio::process::Child {
+    let mut cmd = tokio::process::Command::new(bin());
+    cmd.arg("--sock").arg("/nonexistent/api.sock").args(["--json", "environment", "build", "rust-web", path(d)]).env_remove("HOSTSIDE_SOCK");
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    let c = cmd.spawn().unwrap();
+    let pid = c.id().unwrap();
+    let t0 = std::time::Instant::now();
+    while rchar(pid) < 8 << 20 {
+        assert!(t0.elapsed() < Duration::from_secs(30), "the build never began to read the recipe");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    c
+}
+
+async fn ended_within(c: tokio::process::Child, secs: u64) -> (Option<i32>, Value, String) {
+    let o = tokio::time::timeout(Duration::from_secs(secs), c.wait_with_output()).await.expect("the build ended within the time").unwrap();
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    (o.status.code(), serde_json::from_str(&out).unwrap_or(Value::Null), String::from_utf8_lossy(&o.stderr).into_owned())
+}
+
+/// N1: a signal while the recipe is read ends the build within a piece's time: exit 130, step
+/// `recipe`, nothing made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_signal_while_the_recipe_is_read_ends_the_read() {
+    let d = sparse_recipe(16);
+    let c = spawn_reading(&d).await;
+    let t0 = std::time::Instant::now();
+    sig(&c);
+    let (code, v, err) = ended_within(c, 5).await;
+    assert_eq!(code, Some(130), "{err}");
+    assert!(err.contains("hostside: interrupted; nothing was made"), "{err}");
+    assert_eq!((v["outcome"].as_str(), v["step"].as_str(), v["kept"].clone()), (Some("interrupted"), Some("recipe"), Value::Null), "{v}");
+    assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+}
+
+/// N1: two different signals while it is read (two of one kind can merge into one): it ends,
+/// exit 130 at `recipe`. Which line ends it, the first's or the second's, is a race between
+/// the read's end and the second signal, and either is right.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_signal_while_the_recipe_is_read_ends_it_at_once() {
+    let d = sparse_recipe(16);
+    let c = spawn_reading(&d).await;
+    let t0 = std::time::Instant::now();
+    sig(&c);
+    unsafe { libc::kill(c.id().unwrap() as i32, libc::SIGTERM) };
+    let (code, v, err) = ended_within(c, 5).await;
+    assert_eq!(code, Some(130), "{err}");
+    assert_eq!((v["outcome"].as_str(), v["step"].as_str()), (Some("interrupted"), Some("recipe")), "{v}");
+    assert!(err.contains("hostside: interrupted; nothing was made") || err.contains("hostside: interrupted again; left as it is"), "{err}");
+    assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+}
+
+/// N15: the second-signal arm of `build()`, reached each time: both futures become ready once
+/// the process has read 8 MiB of the recipe. It answers with `interrupted again`, at `recipe`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn both_signals_while_the_recipe_is_read_reach_the_second_signals_arm() {
+    use hostside_client::build::{self, Outcome, Progress, Step};
+    struct Lines(Vec<String>);
+    impl Progress for Lines {
+        fn line(&mut self, s: &str) {
+            self.0.push(s.to_string());
+        }
+        fn output(&mut self, _: &str, _: &str) {}
+    }
+    let d = sparse_recipe(16);
+    // `stop` is pending, not ready with `again`: with both ready, whether the run's own end (the
+    // worker noticing the flag) or the second signal wins is a race inside one poll, so the arm
+    // is reached by the second signal alone; the first signal's end is the test above.
+    // `again` is ready at 8 MiB read. And when `build()` has returned the read has been told to
+    // end: the process's own `rchar` stops growing (two readings 50 ms apart are equal).
+    let start = rchar(std::process::id());
+    let past = move |mib: u64| async move {
+        while rchar(std::process::id()) < start + (mib << 20) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    };
+    let req = build::Request { name: "rust-web", dir: &d, if_changed: false };
+    let mut p = Lines(vec![]);
+    let t0 = std::time::Instant::now();
+    let r = build::build(|| Ok(hostside_client::api::Client::new("/nonexistent/api.sock")), &req, &mut p, std::future::pending(), past(8)).await;
+    let f = r.expect_err("it was interrupted");
+    assert_eq!((f.outcome, f.step, f.exit()), (Outcome::Interrupted, Step::Recipe, 130), "{:?}", p.0);
+    assert!(p.0.iter().any(|l| l == "interrupted again; left as it is"), "{:?}", p.0);
+    assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+    // Told to end: readings 50 ms apart stop growing. Reading /proc/self/io is itself a read of a
+    // few hundred bytes, so "equal" is "grew by less than 64 KiB"; a live read grows by MiB.
+    let mut last = rchar(std::process::id());
+    let limit = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let now = rchar(std::process::id());
+        if now - last < (64 << 10) {
+            break;
+        }
+        assert!(std::time::Instant::now() < limit, "the read of the recipe goes on after build() returned: {now} bytes");
+        last = now;
+    }
+}
+
+/// N3: a success answer to the `PUT` that is not the environment is no answer: sent once more,
+/// and a second such answer is exit 4 with the unanswered line. Never exit 0 on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_put_answer_that_is_not_the_environment_is_no_answer() {
+    for (status, body) in [(200u16, "{}"), (202, "null"), (200, r#"{"name":"another","recipe":"0"}"#), (200, "[]"), (204, "")] {
+        let h = with_environments(1).await;
+        let d = recipe(SIMPLE, &[]);
+        let (o, v, seen) = through(&h, vec![rule("PUT", "/v1/environments/rust-web", 0, 2, Do::Canned(status, body))], &d).await;
+        assert_eq!((o.code, v["outcome"].as_str(), v["step"].as_str(), v["kept"].clone(), v["expires_at"].clone()), (4, Some("unknown"), Some("put"), Value::Null, Value::Null), "{status} {body}: {o:?}");
+        assert!(o.stderr.contains("the broker did not answer the save twice"), "{status} {body}: {o:?}");
+        assert_eq!(saw(&seen, "PUT", "/v1/environments/rust-web"), 2, "{status} {body}");
+        let o = hs(&h.sock("assistant"), &["environment", "ls"]).await;
+        assert_eq!(o.stdout, "no environments\n", "nothing was saved: {o:?}");
+    }
+    // Once, and the real answer next: the save lands, and that answer is the one printed.
+    let h = with_environments(1).await;
+    let d = recipe(SIMPLE, &[]);
+    let (o, v, _) = through(&h, vec![rule("PUT", "/v1/environments/rust-web", 0, 1, Do::Canned(200, "{}"))], &d).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    assert_eq!(v["name"], json!("rust-web"), "{v}");
+}
+
+/// N4: a signal while the removal's wait is read is not a signal in the script: the removal is
+/// not killed, and no `its log` line names it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_signal_while_the_removal_is_waited_for_names_no_log_and_kills_nothing() {
+    let h = with_environments(1).await;
+    program(&h, "rm", Program::Never);
+    program(&h, "/work/.recipe/setup.sh", Program::Instant { stderr: vec![], stdout: vec![], exit: 0 });
+    let d = recipe(SIMPLE, &[]);
+    let (s, seen) = relay_rec(&h, vec![]);
+    let c = spawn_build(&s, &d).await;
+    // The first wait is the script's, the second the removal's.
+    wait_seen(&seen, "GET", "?wait=20", 2).await;
+    sig(&c);
+    let (code, v, err) = ended(c).await;
+    assert_eq!(code, Some(130), "{err}");
+    assert_eq!((v["outcome"].as_str(), v["step"].as_str()), (Some("interrupted"), Some("remove")), "{v}");
+    assert!(!err.contains("its log:"), "{err}");
+    assert_eq!(v["command"], Value::Null, "{v}");
+    assert_eq!(saw(&seen, "POST", "/kill"), 0, "only the script is sent a signal");
+    assert!(v["kept"].as_str().is_some(), "{v}");
+}
+
+/// N5: a name with a newline or another control character is one line, escaped, and a backslash
+/// is doubled so the text says what the name was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_with_control_characters_is_one_escaped_line() {
+    let d = recipe(SIMPLE, &[]);
+    for name in ["a\\b", "foo\nbar\x1b[0m", "tab\there\r", "del\x7f"] {
+        let c = std::ffi::CString::new(d.join(name).to_str().unwrap().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
+    }
+    let h = with_environments(1).await;
+    let o = hs(&h.sock("assistant"), &["--json", "environment", "build", "rust-web", path(&d)]).await;
+    let v = json_of(&o);
+    assert_eq!(o.code, 2, "{o:?}");
+    let dir = path(&d);
+    let want: Vec<String> = ["a\\\\b", "del\\x7f", "foo\\nbar\\x1b[0m", "tab\\there\\r"].iter().map(|n| format!("{dir}/{n}: not a file, a directory or a symlink")).collect();
+    assert_eq!(v["lines"], json!(want), "{v}");
+    assert_eq!(o.stderr.lines().count(), 4, "one physical line each: {o:?}");
+    for (l, w) in o.stderr.lines().zip(&want) {
+        assert_eq!(l, format!("hostside: {w}"));
+    }
+}
+
+/// N8: a signal that has come by the end of the checks ends the build there: step `checks`,
+/// nothing created. The stop is made ready by the progress line the checks end with (the stale
+/// note), so it is ready at that boundary and at no call before it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_signal_at_the_end_of_the_checks_ends_there_and_creates_nothing() {
+    use hostside_client::build::{self, Outcome, Progress, Step};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let h = with_environments(3).await;
+    let sock = h.sock("assistant");
+    let a = recipe(SIMPLE, &[]);
+    let b = recipe("setup = \"setup.sh\"\nprofile = \"deps-npm\"\nfrom = \"base\"\n", &[]);
+    assert_eq!(hs(&sock, &["environment", "build", "base", path(&a)]).await.code, 0);
+    assert_eq!(hs(&sock, &["environment", "build", "mid", path(&b)]).await.code, 0);
+    std::fs::write(a.join("extra"), "1").unwrap();
+    assert_eq!(hs(&sock, &["environment", "build", "base", path(&a)]).await.code, 0); // mid is stale now
+
+    static NOTE: AtomicBool = AtomicBool::new(false);
+    struct Lines(Vec<String>);
+    impl Progress for Lines {
+        fn line(&mut self, s: &str) {
+            if s.contains("is stale") {
+                NOTE.store(true, Ordering::SeqCst);
+            }
+            self.0.push(s.to_string());
+        }
+        fn output(&mut self, _: &str, _: &str) {}
+    }
+    let (relay_sock, seen) = relay_rec(&h, vec![]);
+    let top = recipe("setup = \"setup.sh\"\nprofile = \"deps-npm\"\nfrom = \"mid\"\n", &[]);
+    let req = build::Request { name: "top", dir: &top, if_changed: false };
+    let mut p = Lines(vec![]);
+    let stop = std::future::poll_fn(|_| if NOTE.load(Ordering::SeqCst) { std::task::Poll::Ready(()) } else { std::task::Poll::Pending });
+    let r = build::build(|| Ok(hostside_client::api::Client::new(&relay_sock)), &req, &mut p, stop, std::future::pending::<()>()).await;
+    let f = r.expect_err("a signal ended it");
+    assert_eq!((f.outcome, f.step, f.exit()), (Outcome::Interrupted, Step::Checks, 130), "{:?}", p.0);
+    assert!(p.0.iter().any(|l| l == "interrupted; nothing was made"), "{:?}", p.0);
+    assert_eq!(saw(&seen, "POST", "/v1/sandboxes"), 0, "nothing was created");
+}
+
+/// N12: a setup path with a newline is escaped in every line that names it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_setup_path_with_a_newline_is_one_escaped_line_in_every_progress_line() {
+    let h = with_environments(1).await;
+    program(&h, "/work/.recipe/setup\n.sh", Program::Instant { stderr: vec![], stdout: vec![], exit: 0 });
+    let d = recipe("setup = \"setup\\n.sh\"\nprofile = \"deps-npm\"\n", &[]);
+    std::fs::rename(d.join("setup.sh"), d.join("setup\n.sh")).unwrap();
+    let o = hs(&h.sock("assistant"), &["environment", "build", "rust-web", path(&d)]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    for l in o.stderr.lines() {
+        assert!(l.starts_with("hostside: "), "a physical line that is not a line of hostside's: {l:?} in {o:?}");
+    }
+    assert!(o.stderr.contains("hostside: running setup\\n.sh as root in /work (c-"), "{o:?}");
+    assert!(o.stderr.contains("hostside: setup\\n.sh exited 0\n"), "{o:?}");
+    // A failing one: the verdict line too.
+    program(&h, "/work/.recipe/setup\n.sh", Program::Instant { stderr: vec![], stdout: vec![], exit: 3 });
+    let o = hs(&h.sock("assistant"), &["environment", "build", "rust-web", path(&d)]).await;
+    assert_eq!(o.code, 3, "{o:?}");
+    for l in o.stderr.lines() {
+        assert!(l.starts_with("hostside: "), "{l:?} in {o:?}");
+    }
+    assert!(o.stderr.contains("hostside: setup\\n.sh exited 3"), "{o:?}");
+}

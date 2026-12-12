@@ -460,8 +460,10 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "tar",
  "tokio",
+ "toml",
  "tracing-subscriber",
 ]
 

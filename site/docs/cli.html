@@ -74,6 +74,7 @@
 <ul>
 <li><a href="./spec.html">API specification</a></li>
 <li><a href="./cli.html" aria-current="page">Command-line client</a></li>
+<li><a href="./recipes.html">Recipes</a></li>
 <li><a href="./cap.html">The capability gateway</a></li>
 <li><a href="./changes.html">Changes</a></li>
 </ul>
@@ -114,7 +115,8 @@ listener</em>). <code>hostside</code> takes the first of:</p>
 <li><code>/run/hostside/$USER/api.sock</code>, if it exists.</li>
 </ol>
 <p>With none of them it says which to set, and exits 1 (an attached <code>run</code>, <code>logs</code> and
-<code>shell</code> exit 255 for it, as for any failure of theirs). Against a held stack
+<code>shell</code> exit 255 for it, as for any failure of theirs; <code>environment build</code>
+looks for it at its step 2, after the recipe). Against a held stack
 (<code>HOSTSIDE_HOLD=1 scripts/kvm_proof.sh</code>, <a href="index.html">README.md</a>, <em>Try it</em>):</p>
 <pre tabindex="0"><code class="language-sh"><span class="hl-keyword">export</span> <span class="hl-var">HOSTSIDE_SOCK</span><span class="hl-punct">=</span><span class="hl-var">$HOSTSIDE_HOLD_DIR</span>/dev/api.sock
 </code></pre>
@@ -122,7 +124,9 @@ listener</em>). <code>hostside</code> takes the first of:</p>
 <p>Output is for a person by default: aligned columns, sizes in KiB, MiB and
 GiB, durations as <code>4m30s</code>, times as how long ago or how soon. <code>--json</code> prints
 the broker's JSON as it came instead (for <code>run</code>, <code>logs</code> and <code>console</code>, its
-ND-JSON lines), and on a refusal also prints the broker's error body on stdout.</p>
+ND-JSON lines), and on a refusal also prints the broker's error body on stdout
+(<code>environment build</code> prints one object of its own for every failure but a
+usage error, <em>environment build</em>).</p>
 <p>A refusal is one line on stderr, the broker's code and message, with its
 extra fields and the HTTP status:</p>
 <pre tabindex="0"><code>hostside: broker_quota: the client's running cap is reached (cap: running, scope: client) [HTTP 403]
@@ -131,7 +135,7 @@ hostside: broker_grant_refused: the grant "git.push" was refused: unknown_capabi
 <p>The second is a create whose grant the host's gateway refused: <code>grant</code> is
 one the create named, <code>word</code> the gateway's reason or <code>unavailable</code> (the
 runner has no capability setup), and the message carries a short gloss.</p>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th>exit</th><th>when</th></tr></thead><tbody><tr><td>0</td><td>done</td></tr><tr><td>1</td><td>the broker refused, or could not be reached: every command but an attached <code>run</code>, <code>logs</code> and <code>shell</code>, which exit 255 for it (<code>forward</code>: its listener could not be set up; <code>console</code>: also a stream that broke)</td></tr><tr><td>2</td><td>a usage error</td></tr><tr><td>the command's own</td><td><code>run</code>, <code>logs</code> and <code>shell</code> exit with the command's exit status (<code>shell</code>: 128 + n for a command ended by signal n)</td></tr><tr><td>124</td><td><code>run</code> or <code>logs</code>: the command reached its timeout and was killed</td></tr><tr><td>127</td><td><code>run</code> or <code>logs</code>: the command could not be started (no exit code); <code>shell</code>: the image has no <code>/usr/local/bin/hostside-pty</code></td></tr><tr><td>129, 131, 143</td><td><code>shell</code>: hostside itself was ended by SIGHUP (or the local terminal's input ended), SIGQUIT or SIGTERM, before the session opened or during it; the shell there was hung up</td></tr><tr><td>130</td><td><code>run</code>: interrupted by Ctrl-C (the command was sent SIGTERM); <code>shell</code>: ended by SIGINT, as above</td></tr><tr><td>255</td><td>an attached <code>run</code>, <code>logs</code> and <code>shell</code>: hostside, the broker or the stream failed (as ssh does): no socket, a refusal before the stream, an error line on the stream, a stream that broke; <code>shell</code> also when it disconnected (<code>~.</code>)</td></tr></tbody></table></div>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>exit</th><th>when</th></tr></thead><tbody><tr><td>0</td><td>done</td></tr><tr><td>1</td><td>the broker refused, or could not be reached: every command but an attached <code>run</code>, <code>logs</code> and <code>shell</code>, which exit 255 for it (<code>forward</code>: its listener could not be set up; <code>console</code>: also a stream that broke; <code>environment build</code>: 4 where what a create or the save did is not known, below)</td></tr><tr><td>2</td><td>a usage error (<code>environment build</code>: also the recipe refused)</td></tr><tr><td>the command's own</td><td><code>run</code>, <code>logs</code> and <code>shell</code> exit with the command's exit status (<code>shell</code>: 128 + n for a command ended by signal n)</td></tr><tr><td>124</td><td><code>run</code> or <code>logs</code>: the command reached its timeout and was killed</td></tr><tr><td>127</td><td><code>run</code> or <code>logs</code>: the command could not be started (no exit code); <code>shell</code>: the image has no <code>/usr/local/bin/hostside-pty</code></td></tr><tr><td>3, 4</td><td><code>environment build</code>: a command of the build ended without success (3), or what a create or the save did is not known (4); <em>environment build</em>, below</td></tr><tr><td>129, 131, 143</td><td><code>shell</code>: hostside itself was ended by SIGHUP (or the local terminal's input ended), SIGQUIT or SIGTERM, before the session opened or during it; the shell there was hung up</td></tr><tr><td>130</td><td><code>run</code>: interrupted by Ctrl-C (the command was sent SIGTERM); <code>shell</code>: ended by SIGINT, as above; <code>environment build</code>: Ctrl-C, SIGTERM or SIGHUP</td></tr><tr><td>255</td><td>an attached <code>run</code>, <code>logs</code> and <code>shell</code>: hostside, the broker or the stream failed (as ssh does): no socket, a refusal before the stream, an error line on the stream, a stream that broke; <code>shell</code> also when it disconnected (<code>~.</code>)</td></tr></tbody></table></div>
 <p>Durations are <code>90</code> (seconds), <code>500ms</code>, <code>30s</code>, <code>10m</code>, <code>2h</code>, <code>1h30m</code>, <code>2d</code>.
 Sizes are <code>512M</code>, <code>512MiB</code>, <code>2G</code>, <code>1.5GiB</code> (all 1024-based); for <code>--mem</code> and
 <code>--disk</code> a bare number is MiB. Sizes are shown in MiB and GiB.</p>
@@ -382,6 +386,305 @@ hostside environment ls
 hostside new --environment rust-base
 hostside environment rm rust-base
 </code></pre>
+<p><strong><code>environment build NAME DIR [--if-changed]</code></strong>: builds the environment
+<code>NAME</code> from the recipe in the directory <code>DIR</code>, in a sandbox of yours, and
+saves it as <code>save</code> does, with the recipe's digest: the format, its rules
+and the digest are <a href="recipes.html">recipes.md</a>. A
+build is ordinary calls and the environment <code>PUT</code>, so any client can make
+the same calls; nothing on the host reads the recipe. <code>NAME</code> follows <code>save</code>'s
+rule (a usage error otherwise). Each call is sent once, but for the reads
+that wait on a command (repeated until it has ended) and the <code>PUT</code> (<em>A lost
+answer</em>, below). A call whose connection to the broker could not be made
+was not sent, so the broker did nothing with it: its line is the one every
+command prints for it (<code>hostside: cannot connect to the broker at …</code>), and
+where it ends the build, it ends it as a refusal does, exit 1 (<code>refused</code>),
+at any step, the create and the <code>PUT</code> included. Only a create or a <code>PUT</code>
+that was sent and got no answer leaves what it did not known (exit 4,
+<code>unknown</code>). Each step below names the <code>step</code> the build is in while it
+runs, which a failure or a signal there reports (<em>What it prints</em>); the
+create's answer ends <code>create</code>, and <code>upload</code> begins with it. In order:</p>
+<ol>
+<li><p><strong>The recipe</strong> (<code>recipe</code>). It walks <code>DIR</code>, then reads each file once,
+in the order of the paths' bytes, into the digest and the directory
+packed as step 5 sends it, together; then it parses and checks
+<code>recipe.toml</code>, one of those files (recipes.md, <em>The directory</em>). What
+the format refuses is one line each on stderr, every problem found, and
+exit 2 (<code>recipe</code>), with nothing asked of the broker (the socket is not
+even looked for). A <code>DIR</code> that is not a directory, or cannot be opened
+or listed, is one line (<code>hostside: rust-web: not a directory</code>) and
+nothing more. A
+problem of the directory is <code>hostside: &lt;DIR&gt;/&lt;path&gt;: &lt;text&gt;</code> (<code>hostside: rust-web/x: not a file, a directory or a symlink</code>),
+one of <code>recipe.toml</code> <code>hostside: recipe.toml: &lt;key&gt;: &lt;text&gt;</code> (<code>hostside: recipe.toml: mem: a size is a string, such as "1536M"</code>; a key of
+<code>[sandbox]</code> is <code>sandbox.&lt;key&gt;</code>), and a <code>recipe.toml</code> that is not TOML
+the one line <code>hostside: recipe.toml: line &lt;n&gt;, column &lt;m&gt;: &lt;the parser's message&gt;</code>. The words after the key or the path are for a person, and not
+part of the contract, but for hostside's own that recipes.md and this
+page show (a system's error, such as a file that cannot be read, is the
+system's words). The directory's problems come first, in the order of a
+walk that visits each directory's names in byte order and goes into a
+directory where it meets it; the problems of reading a file (one that
+cannot be read, <code>changed while it was read; build again</code>, <code>too big for a recipe.toml (over 1 MiB)</code>) are among them, at the file's place in
+that walk, though the files are read after it. Then those of
+<code>recipe.toml</code>: not a regular file of the directory, not UTF-8 text, or
+not TOML, each the one line of it; or else its keys', in the order of
+its keys' names, not the file's order (a TOML table is read sorted),
+with <code>[sandbox]</code>'s at the place of the key <code>sandbox</code> among them, in its
+own keys' order (then <code>grants</code> with <code>grant_set</code>, if both are there); and
+last those found once every key is read: <code>setup</code>
+missing or off its rule, <code>profile</code> missing, <code>from</code> off its rule or the
+name being built, in that order. Then one line,
+<code>hostside: recipe 369b72807037, 4 entries, 1.2 KiB packed</code> (the digest's
+first 12 hex).</p></li>
+<li><p><strong>The environment as it is</strong> (<code>read</code>). The socket is found here, after
+step 1, as every command finds it (<em>The socket</em>): with none, the line
+that says which to set, and exit 1 (<code>refused</code>, <code>step</code> <code>read</code>, <code>error</code>
+<code>null</code>, <code>lines</code> <code>[]</code>). Then <code>GET /v1/environments/NAME</code>; none
+of that name (<code>broker_not_found</code>) is a new one. With <code>--if-changed</code>, if it
+exists, its <code>recipe</code> is this digest and its <code>stale</code> is <code>false</code>, it prints
+<code>rust-web  build 7  unchanged</code> on stdout and exits 0. A <code>stale</code> of <code>true</code>
+or <code>null</code> (the broker cannot tell) builds it.</p></li>
+<li><p><strong>Before a guest boots</strong> (<code>read</code>, then <code>checks</code>). <code>GET /v1/status</code>. A
+status without <code>allow_all_profiles</code> is a broker from before HS-89, and
+hostside does not build on it: <code>hostside: the broker is too old to build from a recipe (its status has no allow_all_profiles)</code>, exit 1 (<code>refused</code>,
+at <code>checks</code>), checked before anything else is sent. Then, with <code>from</code>,
+<code>GET /v1/environments/FROM</code> (whose <code>broker_not_found</code> is a check below,
+not a refusal). A read of step 2 or 3 that the broker refused is its
+line, and one not answered <code>hostside: the broker did not answer the read of the environment</code> (<code>of the status</code>, <code>of the environment it is built on</code>), each exit 1 (<code>refused</code>, at <code>read</code>). Then each check
+that fails is one line on stderr, every one of them in this order, and
+exit 1 (<code>refused</code>), with nothing made. A
+check that would judge a name an earlier check refused is not made (an
+unknown <code>grant_set</code> is not judged again under <code>widen</code>, nor an unknown
+<code>from</code> against <code>disk</code>):</p>
+<ul>
+<li>every profile the recipe names (<code>profile</code>, <code>sandbox.profile</code>) is one of
+yours: <code>hostside: recipe.toml: profile: deps-rust is not one of your profiles (deny-all, github)</code>;</li>
+<li>every grant set it names (<code>grant_set</code>, <code>sandbox.grant_set</code>) is one of
+yours, and every grant of <code>sandbox.grants</code>: <code>hostside: recipe.toml: grant_set: push is not one of your grant sets (read)</code>, <code>hostside: recipe.toml: sandbox.grants: gh.write is not one of your grants (gh.read)</code> (<code>none</code> when you have none);</li>
+<li>the build's profile is not one of <code>allow_all_profiles</code>, since an
+upload is refused under one: <code>hostside: recipe.toml: profile: open allows every host, and the recipe's upload is refused under it</code>;</li>
+<li>the sizes are within your caps, and the build's <code>timeout</code> too, which the
+broker would otherwise shorten: <code>hostside: recipe.toml: mem: 4 GiB is over your mem_mib_max (2 GiB)</code> (likewise <code>disk</code> and <code>disk_mib_max</code>,
+<code>sandbox.mem</code>), <code>hostside: recipe.toml: timeout: 2h is over your timeout_max_ms (45m)</code>;</li>
+<li>with <code>from</code>: it is one of your environments, and <code>disk</code> is not below
+its disk: <code>hostside: recipe.toml: from: rust-base is not one of your environments</code>, <code>hostside: recipe.toml: disk: 4 GiB is below rust-base's disk (8 GiB)</code>;</li>
+<li>your client may keep sandboxes: with <code>caps.environments_max</code> <code>null</code>
+(<code>persistent_allowed</code> off) no build can run, for a new name or a
+replacement, since its sandbox is a kept one: <code>hostside: your client may not keep sandboxes, so it can build no environment</code>;</li>
+<li>a new name (step 2 found none) has room: <code>usage.environments</code> below
+<code>caps.environments_max</code>. <code>hostside: rust-web would be a new environment, and you hold 2 of 2 (environments_max)</code>, or with a cap of
+0, <code>hostside: rust-web would be a new environment, and your client may hold none (environments_max is 0)</code>. A replacement adds none and needs
+no room, whatever the cap;</li>
+<li>the grants of <code>[sandbox]</code> pass your client's <code>widen</code> rule
+(<code>profile_rule</code>) from the build's, as the <code>PUT</code> judges them (SPEC.md,
+<em>Making one</em>). The build's are its <code>grant_set</code>'s, or none; the
+defaults' are <code>sandbox.grants</code>, <code>sandbox.grant_set</code>'s, or with neither
+your <code>default_grant_set</code>'s. Under <code>tighten-only</code> each default must be
+one of the build's: <code>hostside: recipe.toml: sandbox.grants: under tighten-only a sandbox made from it may hold only the build's grants, and gh.read is not one (the build has none)</code>, or for none named,
+<code>hostside: recipe.toml: [sandbox] names no grants, so a sandbox made from it gets your default grant set read (gh.read), which the build does not have: add grants = [] to [sandbox], or build with that set</code>.
+Under <code>own-profiles</code> an explicit list must be empty or within the
+build's: <code>hostside: recipe.toml: sandbox.grants: under own-profiles a list of grants must be empty or within the build's; name a grant_set instead</code>;</li>
+<li>the packed directory is within your upload cap: <code>hostside: the recipe directory packs to 40 MiB, over your upload cap (32 MiB)</code>.</li>
+</ul>
+<p>Not checked here: <code>sandbox.profile</code> against the build's profile under
+your <code>widen</code> rule. The broker judges it at the <code>PUT</code>, after the script
+ran (<em>A refused <code>PUT</code></em>, below; recipes.md, <em><code>[sandbox]</code></em>).</p>
+<p>One more line is a note and not a failure: with <code>from</code> stale, <code>hostside: rust-base is stale, so rust-web will be too; build rust-base again, then rust-web, to clear it</code>. It is printed only when every check of step 3
+passed, and is never in <code>lines</code>.</p></li>
+<li><p><strong>The sandbox</strong> (<code>create</code>). <code>POST /v1/sandboxes</code> with <code>persistent: true</code>;
+<code>profile</code>; <code>grant_set</code>, or with none <code>"grants": []</code>; <code>vcpus</code>, <code>mem_mib</code>,
+<code>disk_mib</code> and <code>timeout_ms</code> (the session's) where the recipe gives them;
+<code>source: {"environment": FROM}</code> with <code>from</code>; and <code>snapshot_expiry_ms</code>
+from <code>keep_failed</code> (24 hours when absent). A refusal is exit 1
+(<code>refused</code>), with nothing made, and so is a create whose connection could
+not be made. A create sent and not answered is exit 4
+(<code>unknown</code>): a sandbox may
+have been made (<code>hostside ls</code>; no build uses it, and it goes at its
+expiry once it stops), and building again is the remedy. Then <code>hostside: building rust-web in sw-dev-14</code>, and with <code>from</code>, <code>hostside: building rust-web in sw-dev-14, on rust-base@7</code> (the build the create copied).</p></li>
+<li><p><strong>The script.</strong> Every command of a build is <code>POST …/commands</code> with
+<code>{"command", "args", "cwd": "/work", "sudo": true, "detach": true}</code> and no
+<code>timeout_ms</code>: the session's <code>timeout</code> bounds it, and ends it <code>lost</code>.
+hostside then reads it, <code>GET …/commands/ID?wait=20</code>, again until its
+<code>status</code> is not <code>running</code>, and that object decides (step 6's rule).</p>
+<ul>
+<li>With <code>from</code>, first <code>rm</code> with <code>["-rf", "--", "/work/.recipe"]</code> (<code>upload</code>),
+so a recipe directory the disk beneath holds does not merge with this
+one.</li>
+<li>The upload (<code>upload</code>): <code>PUT …/files?cwd=/work</code>, one tar.gz whose
+entries are under <code>.recipe/</code>. It is scanned as every upload is: a file
+with a secret's shape is <code>broker_secret</code>, and its message names the
+file under <code>.recipe/</code>, which is the recipe directory (<code>hostside: broker_secret: upload contains a known secret shape (a GitHub token) in .recipe/files/config.json; refused (nothing was stripped) [HTTP 403]</code>).</li>
+<li><code>setup</code> (<code>setup</code>): the command <code>/work/.recipe/&lt;setup&gt;</code>, with no
+arguments (<code>hostside: running setup.sh as root in /work (c-2)</code>). hostside
+follows its log from the first byte, <code>GET …/commands/ID/logs</code>: the
+script's stdout and stderr both go to hostside's stderr, as they come.
+The read may end at the log's exit line, or early: a refusal of it
+(<code>broker_not_running</code> once the session has ended), an <code>{"error"}</code> line,
+your client's <code>stream_byte_cap</code>, or a break. An early end is said
+(<code>hostside: the log is no longer followed (the output cap); waiting for setup.sh to end</code>). However the read ended, the exit line included,
+hostside then reads the command as above: the log's last line decides
+nothing, since the broker's table may not have the end yet when the log
+has it.</li>
+</ul></li>
+<li><p><strong>Success.</strong> <code>setup</code>'s object has <code>status</code> <code>finished</code>, <code>exit_code</code> 0,
+and neither <code>timed_out</code> nor <code>capped</code> (<code>hostside: setup.sh exited 0</code>).
+Then it removes <code>/work/.recipe</code> (the same <code>rm</code>, <code>remove</code>), which must
+succeed by the same rule; stops the sandbox (<code>POST …/stop</code>, <code>stop</code>),
+whose answer must have <code>status</code> <code>stopped</code> (<code>hostside: stopped sw-dev-14</code>); and sends the <code>PUT</code> (<code>put</code>) with <code>[sandbox]</code> as <code>sandbox</code>
+and the digest as <code>recipe</code>. Its answer is the one line on stdout, as
+<code>save</code>'s: <code>rust-web  build 8  made</code>, or <code>replaced</code>.</p></li>
+<li><p><strong>Failure.</strong> Anything else in steps 5 and 6 fails the build, and no
+<code>PUT</code> is sent. First a line for what failed:</p>
+<ul>
+<li><p>a command that ended without success, exit 3 (<code>failed</code>): the first of these that
+holds of its object, for <code>setup</code> as shown and for an <code>rm</code> with
+<code>removing /work/.recipe</code> in its place:</p>
+<ol>
+<li><code>status</code> <code>lost</code>: <code>hostside: setup.sh was lost: the session ended under it (its timeout, a stop, or a crash: hostside console sw-dev-14)</code>;</li>
+<li><code>timed_out</code>: <code>hostside: setup.sh reached its timeout</code> (hostside
+sends none, so this holds only for a command the broker timed out
+on its own);</li>
+<li><code>capped</code>: <code>hostside: setup.sh was killed at the agent's log cap (16 MiB)</code>;</li>
+<li>a <code>signal</code>: <code>hostside: setup.sh was ended by SIGKILL</code>;</li>
+<li><code>exit_code</code> <code>null</code>: <code>hostside: setup.sh could not be started (the agent could not fork it or open its pipes)</code>;</li>
+<li>any other <code>exit_code</code>: <code>hostside: setup.sh exited 3</code>, and for
+<code>setup</code> with 127 (not an <code>rm</code>), <code>(it, or a program it ran, could not be run: is its #! line one the image can run?)</code>.</li>
+</ol>
+<p>With <code>oom</code> set, <code>(the guest ran out of memory)</code> ends the line, and with
+<code>log_full</code>, <code>(the workspace had no room for its log)</code>, whichever it is;</p></li>
+<li><p>a refusal of a call, exit 1 (<code>refused</code>): its line, as every command
+prints one;</p></li>
+<li><p>a call with no answer, exit 1 (<code>refused</code>): <code>hostside: the broker did not answer the upload</code> (or <code>the start of setup.sh</code>, <code>the wait on setup.sh</code>, <code>the removal of /work/.recipe</code>, <code>the stop</code>); one whose connection could not
+be made, exit 1 (<code>refused</code>), with that line. No environment was made
+either way;</p></li>
+<li><p>the stop of step 6 answered with <code>status</code> <code>gone</code> (the runner no longer
+has the guest), or refused <code>broker_not_found</code> (the guest found gone as
+the stop ran, or the sandbox deleted: SPEC.md, <em>Refusals</em>), exit 1
+(<code>refused</code>): <code>hostside: sw-dev-14 is gone; nothing is kept</code>, with <code>kept</code>
+and <code>expires_at</code> <code>null</code>, and for <code>broker_not_found</code> that refusal in
+<code>error</code>.</p></li>
+</ul>
+<p>Then, unless the failure was step 6's stop, hostside stops the sandbox
+(<code>POST …/stop</code>; a stop takes any state, so it is sent whether or not the
+session still runs), and says what is left from its answer:</p>
+<pre tabindex="0"><code>hostside: the build failed; sw-dev-14 is kept, stopped (expires in 24h)
+hostside: look at it:     hostside resume sw-dev-14
+hostside: its log:        hostside resume sw-dev-14 &amp;&amp; hostside logs sw-dev-14 c-2
+hostside: finish it:      hostside environment save rust-web sw-dev-14 --profile deps-rust --no-grants --mem 1536M --keep --keep-for 7d
+hostside: or delete it:   hostside rm sw-dev-14
+</code></pre>
+<p>That is for <code>status</code> <code>stopped</code>, its expiry the answer's
+<code>snapshot.expires_at</code> (<code>no expiry</code> when it has none). For <code>gone</code>, or a
+refusal <code>broker_not_found</code>, which says the same of the sandbox, the
+one line <code>hostside: the build failed, and sw-dev-14 is gone; nothing is kept</code>, with <code>kept</code> and <code>expires_at</code> <code>null</code>; <code>error</code> stays the failure's.
+For a stop refused otherwise, not answered, or whose connection could
+not be made, this one or step 6's, the
+first line is <code>hostside: the build failed; sw-dev-14 is kept, and may still run: hostside stop sw-dev-14</code>, and the rest as above. Step 6's stop
+answered <code>gone</code> or <code>broker_not_found</code> has its one line above and nothing
+more. The exit is the failure's.</p>
+<p>The <code>its log</code> line is there when the failure is a command's (exit 3), or
+a signal came while <code>setup</code> ran, and names that command; a command's log
+is read from a running sandbox, and it lives on the sandbox's disk, so it
+outlasts the stop. The <code>save</code> line carries <code>[sandbox]</code> as <code>save</code>'s
+options (<code>grants = []</code> is <code>--no-grants</code>, a duration <code>keep</code> is <code>--keep --keep-for</code>). To finish
+a build by hand, resume the sandbox, do what the script did not, remove
+<code>/work/.recipe</code>, stop it, and run that line; the environment then has no
+recipe digest, so <code>--if-changed</code> builds it again. Its expiry deletes a
+kept sandbox you leave.</p></li>
+</ol>
+<p><strong>A refused <code>PUT</code>.</strong> The broker judges the defaults again, so the <code>PUT</code> can
+still be refused after a script that succeeded; this is where
+<code>sandbox.profile</code> is judged under your <code>widen</code> rule (<code>broker_widen</code>). The
+refusal's line, then:</p>
+<ul>
+<li><code>broker_upstream</code> or <code>broker_internal</code>, exit 4 (<code>unknown</code>): the sandbox's disk may be
+sealed without the environment made, and a sealed one will not resume
+(<code>broker_refused</code>). <code>hostside: the environment may not be saved; sw-dev-14 is kept, and its disk may be sealed</code>, then the <code>finish it</code>
+line (the <code>PUT</code> sent again finishes it, since sealing a sealed guest
+succeeds) and the <code>or delete it</code> line, with no <code>look at it</code> or <code>its log</code>.</li>
+<li><code>broker_not_owner</code>, exit 1 (<code>refused</code>): the sandbox is no longer a kept one of yours
+with a guest. <code>hostside: the environment was not saved, and sw-dev-14 is no longer yours to keep (hostside ls)</code>, and nothing more.</li>
+<li>any other refusal, exit 1 (<code>refused</code>): it left the sandbox as it was (SPEC.md, <em>A
+failure</em>). <code>hostside: the environment was not saved; sw-dev-14 is kept, stopped (expires in 24h)</code>, its expiry from step 6's stop, and the other
+lines of step 7.</li>
+</ul>
+<p><strong>A lost answer.</strong> When the <code>PUT</code> gets no answer (its connection could not
+be made, or it closed before an answer), hostside sends it once more, with
+the same body. An answer that is not the environment (not a 200 or 201
+holding an object with its name and the build's recipe digest) is treated
+as no answer. The broker answers the second after the first has ended
+(SPEC.md, <em>Sent again</em>):</p>
+<ul>
+<li>a made or replaced environment: the build landed now, and it prints the
+line of step 6, exit 0;</li>
+<li><code>broker_not_owner</code>, when the first try was sent: the first may have
+landed, which deletes the sandbox. hostside reads the environment (<code>GET /v1/environments/NAME</code>). If
+its <code>made_from</code> is the build's sandbox, the build landed: the line of step
+6 (<code>made</code> when step 2 found no environment of that name, else
+<code>replaced</code>), exit 0. Anything else is exit 4 (<code>unknown</code>), with no claim
+about the sandbox: for another <code>made_from</code>, or <code>broker_not_found</code>,
+<code>hostside: the save may have landed, and the environment changed since: hostside environment show rust-web</code>; for the <code>GET</code> refused, not answered,
+or not connected, <code>hostside: the save may have landed (could not confirm it: hostside environment show rust-web)</code>. Either way <code>error</code> is the
+second <code>PUT</code>'s <code>broker_not_owner</code>, as the broker answered it: <code>outcome</code>
+is what says the save is not known;</li>
+<li><code>broker_not_owner</code> when the first try could not connect, and any other
+refusal: as <em>A refused <code>PUT</code></em> says for it (for <code>broker_not_owner</code>, exit 1);</li>
+<li>no answer either, with neither try's connection made: neither was
+sent, so nothing was saved, exit 1 (<code>refused</code>), with the connection's
+line, and the sandbox kept as for any other refusal (<em>A refused <code>PUT</code></em>);</li>
+<li>no answer either, with one try sent: exit 4 (<code>unknown</code>), with <code>hostside: the broker did not answer the save twice; it may have landed: hostside environment show rust-web names sw-dev-14 on its made from line if it did</code>, then <code>hostside: if it did not, finish it:</code> with the <code>save</code> line.</li>
+</ul>
+<p><strong>Ctrl-C</strong> (or SIGTERM, or SIGHUP), exit 130 (<code>interrupted</code>) each time.
+<code>outcome</code> alone says so: <code>step</code> keeps the step the build was in when the
+signal came, and <code>kept</code> says what may be left:</p>
+<ul>
+<li>before the create is sent (<code>step</code> <code>recipe</code>, <code>read</code> or <code>checks</code>, <code>kept</code>
+<code>null</code>): <code>hostside: interrupted; nothing was made</code>;</li>
+<li>with the create sent and not answered (<code>step</code> <code>create</code>, <code>kept</code> <code>null</code>,
+as not known): at once, <code>hostside: interrupted; a sandbox may have been made (hostside ls)</code>;</li>
+<li>from the create's answer until the <code>PUT</code> is sent (<code>step</code> <code>upload</code>,
+<code>setup</code>, <code>remove</code> or <code>stop</code>): hostside sends <code>setup</code>
+SIGTERM if it runs (<code>POST …/commands/ID/kill</code>, <code>{"signal": 15}</code>), waits
+up to 3 s for its end (<code>?wait=3</code>), as <code>run</code> does, then stops the sandbox
+as step 7 does and prints step 7's lines, with the first line
+<code>hostside: interrupted</code> in place of the failure's; <code>kept</code> and
+<code>expires_at</code> are step 7's, from the stop's answer;</li>
+<li>with the <code>PUT</code> sent and not answered (<code>step</code> <code>put</code>, <code>kept</code> <code>null</code>, as
+not known): at once, <code>hostside: interrupted during the save, which runs to its end without hostside: hostside environment show rust-web names sw-dev-14 on its made from line if it landed</code>.</li>
+</ul>
+<p>So under <code>interrupted</code>, <code>step</code> <code>create</code> or <code>put</code> is a call in flight whose
+outcome is not known (<code>kept</code> <code>null</code>), a <code>step</code> before <code>create</code> is nothing
+made, and any other <code>step</code> has <code>kept</code> from the stop's answer. A signal once step 7's stop is under way, after a failure,
+exits 130 at once, with <code>hostside: interrupted; left as it is</code> and, with
+<code>--json</code>, the object as it stands then (<code>outcome</code> <code>interrupted</code>,
+<code>expires_at</code> <code>null</code>; <code>step</code>, <code>kept</code>, <code>command</code>, <code>output_tail</code> and <code>error</code>
+as the failure set them). A second signal exits 130 at once, with
+<code>hostside: interrupted again; left as it is</code> and the object as it stands
+then, likewise.</p>
+<p><strong>What it prints.</strong> stdout has the one line of step 2 or step 6 and nothing
+else. stderr has hostside's lines, each starting <code>hostside: </code>, and the
+script's output between them; with <code>--json</code> too. With <code>--json</code>, stdout has
+instead, on success, the environment as the broker sent it (the <code>PUT</code>'s
+answer; the <code>GET</code>'s for <code>unchanged</code> and for a lost answer found landed),
+whose <code>name</code>, <code>build</code> and <code>recipe</code> (the digest) say which version it is.
+On every failure but a usage error it has one object, with every key
+always there:</p>
+<pre tabindex="0"><code class="language-json"><span class="hl-punct">{</span><span class="hl-key">"outcome"</span><span class="hl-punct">:</span> <span class="hl-string">"failed"</span><span class="hl-punct">,</span> <span class="hl-key">"kept"</span><span class="hl-punct">:</span> <span class="hl-string">"sw-dev-14"</span><span class="hl-punct">,</span> <span class="hl-key">"step"</span><span class="hl-punct">:</span> <span class="hl-string">"setup"</span><span class="hl-punct">,</span>
+ <span class="hl-key">"recipe"</span><span class="hl-punct">:</span> <span class="hl-string">"369b72807037306b763f101e6e0ce70bc46cb04491998ee95ab0fabf559a2899"</span><span class="hl-punct">,</span>
+ <span class="hl-key">"expires_at"</span><span class="hl-punct">:</span> <span class="hl-string">"2026-12-13T16:20:00Z"</span><span class="hl-punct">,</span>
+ <span class="hl-key">"command"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span><span class="hl-key">"id"</span><span class="hl-punct">:</span> <span class="hl-string">"c-2"</span><span class="hl-punct">,</span> <span class="hl-key">"status"</span><span class="hl-punct">:</span> <span class="hl-string">"finished"</span><span class="hl-punct">,</span> <span class="hl-key">"exit_code"</span><span class="hl-punct">:</span> <span class="hl-number">3</span><span class="hl-punct">,</span> <span class="hl-key">"…"</span><span class="hl-punct">:</span> <span class="hl-string">"its object"</span><span class="hl-punct">}</span><span class="hl-punct">,</span>
+ <span class="hl-key">"output_tail"</span><span class="hl-punct">:</span> <span class="hl-string">"…the end of what the script printed…"</span><span class="hl-punct">,</span> <span class="hl-key">"error"</span><span class="hl-punct">:</span> <span class="hl-keyword">null</span><span class="hl-punct">,</span> <span class="hl-key">"lines"</span><span class="hl-punct">:</span> <span class="hl-punct">[</span><span class="hl-punct">]</span><span class="hl-punct">}</span>
+</code></pre>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>key</th><th>holds</th></tr></thead><tbody><tr><td><code>outcome</code></td><td>the class of the failure, the exit's one to one: <code>refused</code> (1), <code>recipe</code> (2), <code>failed</code> (3), <code>unknown</code> (4), <code>interrupted</code> (130)</td></tr><tr><td><code>kept</code></td><td>the build's sandbox when one was made and is kept, stopped or maybe still running; <code>null</code> when none was made, when it is gone (a stop answered <code>gone</code> or <code>broker_not_found</code>), and when it is not known: a create or a <code>PUT</code> sent and not answered, or a signal while one was in flight, and <code>broker_not_owner</code> on the <code>PUT</code></td></tr><tr><td><code>step</code></td><td>the step the build was in when it ended, or when a signal came: <code>recipe</code>, <code>read</code>, <code>checks</code>, <code>create</code>, <code>upload</code>, <code>setup</code>, <code>remove</code>, <code>stop</code> or <code>put</code>, as the steps above name them</td></tr><tr><td><code>recipe</code></td><td>the digest, from the end of step 1; <code>null</code> at <code>recipe</code></td></tr><tr><td><code>expires_at</code></td><td>the kept sandbox's <code>snapshot.expires_at</code> from the stop's answer, as the API gives it; <code>null</code> when <code>kept</code> is <code>null</code>, the stop was not answered, not connected or refused, a signal came before its answer, or the snapshot has no expiry</td></tr><tr><td><code>command</code></td><td>the object of the command that ended without success (<code>setup</code> or an <code>rm</code>), as its last read gave it; <code>null</code> otherwise: for a signal before any command ended so, and when a command's start or a wait on it was refused, not answered or not connected</td></tr><tr><td><code>output_tail</code></td><td>for <code>setup</code> that ended without success: the end of its output as hostside followed it, at most 2 KiB (stdout and stderr together as they came, decoded as stream lines are, cut on a character), as a failed clone's <code>stderr_tail</code> is 2 KiB (SPEC.md, <em>Refusals</em>); <code>""</code> when it printed nothing. <code>null</code> for any other step, and whenever the log read ended early, without its <code>exit_code</code> line (its log is then the <code>its log</code> line's)</td></tr><tr><td><code>error</code></td><td>the inner object of the refusal the build ended on, <code>{"code", "message", …}</code> as SPEC.md, <em>Refusals</em>, gives it (<code>error.code</code> is the code), whatever the <code>outcome</code>: for <em>A lost answer</em>'s <code>broker_not_owner</code>, that refusal, whatever the <code>GET</code> after it answered; <code>null</code> when the broker did not answer, or the connection could not be made, and for a failure that is not a refusal</td></tr><tr><td><code>lines</code></td><td>for <code>recipe</code> and <code>checks</code>, the lines printed for them, each without its <code>hostside: </code> (the too-old broker's line included); <code>[]</code> otherwise</td></tr></tbody></table></div>
+<p>The class is <code>outcome</code>'s, and the exit status says the same; neither needs
+a rule over the other keys. Within a class, the other keys say more:</p>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th><code>outcome</code></th><th>exit</th><th>what it covers, and how the object tells them apart</th></tr></thead><tbody><tr><td><code>refused</code></td><td>1</td><td>nothing was saved: a check failed or the broker is too old (<code>step</code> <code>checks</code>, <code>lines</code>); the broker refused (<code>error.code</code>); a call's connection could not be made, at any step, or a call other than the create and the <code>PUT</code> was not answered, or the sandbox went (<code>error</code> <code>null</code>, but for a stop's <code>broker_not_found</code>; <code>step</code> the call's). A sandbox made is in <code>kept</code>, or <code>null</code> when it is gone or no longer yours</td></tr><tr><td><code>recipe</code></td><td>2</td><td>the recipe refused (<code>step</code> <code>recipe</code>, <code>lines</code>): nothing asked of the broker</td></tr><tr><td><code>failed</code></td><td>3</td><td>a command of the build ended without success: <code>command</code> (<code>step</code> <code>setup</code>, or <code>upload</code> or <code>remove</code> for an <code>rm</code>), and for <code>setup</code> <code>output_tail</code>; the sandbox in <code>kept</code>, or <code>null</code> when it is gone</td></tr><tr><td><code>unknown</code></td><td>4</td><td>whether a sandbox or the environment was made is not known: <code>step</code> <code>create</code> (sent, no answer) or <code>put</code> (<code>broker_upstream</code> or <code>broker_internal</code> in <code>error</code>; no answer to either try, one of them sent; or <code>broker_not_owner</code> in <code>error</code> with the environment not showing the build's sandbox). Building again with <code>--if-changed</code> settles it</td></tr><tr><td><code>interrupted</code></td><td>130</td><td>a signal: <code>step</code> the step it came in, and <code>kept</code> as the Ctrl-C stages above give it</td></tr></tbody></table></div>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>exit (<code>outcome</code>)</th><th>when</th></tr></thead><tbody><tr><td>0</td><td>made, replaced, or with <code>--if-changed</code> unchanged</td></tr><tr><td>1 (<code>refused</code>)</td><td>a check of step 3 failed, or the broker is too old; the broker refused, at any step but those of exit 4; a call's connection could not be made, at any step, the create and the <code>PUT</code> included (the <code>PUT</code> on both tries); a call other than the create and the <code>PUT</code> was not answered; or the sandbox went. Nothing was saved, and a sandbox made is kept and named, or said gone</td></tr><tr><td>2 (<code>recipe</code>)</td><td>a usage error (with no object), or the recipe refused (step 1): nothing asked of the broker</td></tr><tr><td>3 (<code>failed</code>)</td><td>a command of the build ended without success: <code>setup</code>, or a removal of <code>/work/.recipe</code>. The sandbox is kept and named, or said gone; with <code>--json</code>, the command's object, and for <code>setup</code> the output's tail</td></tr><tr><td>4 (<code>unknown</code>)</td><td>the outcome is not known: a create sent and not answered (one whose connection could not be made is exit 1), a <code>PUT</code> answered <code>broker_upstream</code> or <code>broker_internal</code>, a <code>PUT</code> not answered on either try with one of them sent, or answered <code>broker_not_owner</code> with the environment not showing the build's sandbox. Building again with <code>--if-changed</code>, or the printed <code>save</code> line, settles it</td></tr><tr><td>130 (<code>interrupted</code>)</td><td>a signal, as above</td></tr></tbody></table></div>
+<pre tabindex="0"><code class="language-sh">hostside environment build rust-web ./env/rust-web
+hostside environment build rust-web ./env/rust-web --if-changed --json <span class="hl-punct">|</span> jq .build
+</code></pre>
+<p>A build is a sandbox like any other: it runs behind the same wall, is
+ledgered to your client, takes one of your kept places until the <code>PUT</code>
+takes it (<code>max_persistent</code>), and must fit one session (<code>timeout</code>) and its
+profile's open limit (recipes.md, <em>The setup script</em>).</p>
 <p><strong><code>forward BOX TARGET [--listen-tcp ADDR | --listen-unix PATH]</code></strong>: a local
 listener whose every connection is a stream of its own (<code>POST …/stream</code>) to
 <code>TARGET</code> in the sandbox: a TCP port on the guest's loopback (neither 1080 nor
@@ -521,7 +824,7 @@ and the end of stdin is sent as one Ctrl-D.</li>
 </ul>
       <nav class="pager" aria-label="Adjacent pages">
         <a class="prev" href="./spec.html"><span>Previous</span><strong>← API specification</strong></a>
-        <a class="next" href="./cap.html"><span>Next</span><strong>The capability gateway →</strong></a>
+        <a class="next" href="./recipes.html"><span>Next</span><strong>Recipes →</strong></a>
       </nav>
       <footer class="doc-foot">
         Source: <a href="https://github.com/storkme/hostside/blob/main/docs/cli.md">docs/cli.md</a>

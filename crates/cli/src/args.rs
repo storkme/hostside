@@ -1041,6 +1041,45 @@ pub enum EnvCommands {
     Save(EnvSaveOpts),
 
     #[command(
+        about = "Build an environment from a recipe directory, in a sandbox of yours",
+        long_about = "Builds the environment NAME from the recipe in DIR (a recipe.toml, a setup \
+                      script and any files it uses) and saves it as `save` does, with the \
+                      recipe's digest. It makes a kept sandbox from the recipe's profile, \
+                      uploads DIR to /work/.recipe, runs its setup script there as root, and \
+                      follows the script's output on stderr. If the script ends 0 it removes \
+                      /work/.recipe, stops the sandbox and saves the environment from it. Prints \
+                      one line on stdout (`rust-web  build 8  made`, or `replaced`); with \
+                      --json, the environment as the broker sent it. A recipe is checked against \
+                      your client's limits before any guest boots, and a refused recipe prints \
+                      each problem on a line of its own and exits 2.\n\
+                      \n\
+                      hostside environment build rust-web ./env/rust-web\n\
+                      hostside environment build rust-web ./env/rust-web --if-changed --json | jq .build\n\
+                      \n\
+                      --if-changed builds nothing when the environment exists, was built from \
+                      this exact directory (its digest) and is not stale: it prints `rust-web  \
+                      build 7  unchanged`. Watch for: a build that fails keeps its sandbox, \
+                      stopped, and prints how to look at it, finish it by hand (`hostside \
+                      environment save ...`) or delete it. Ctrl-C stops the script (SIGTERM) and \
+                      keeps the sandbox the same way; a second Ctrl-C exits at once.",
+        after_long_help = "Exit status: 0 made, replaced, or unchanged; 1 a check failed or the \
+                          broker refused or did not answer before the save; 2 a usage error or a \
+                          refused recipe; 3 a command of the build ended without success; 4 not \
+                          known whether a sandbox or the environment was made (build again with \
+                          --if-changed); 130 interrupted. stdout: one line (with --json, the \
+                          environment, or on a failure one object with every key). stderr: \
+                          hostside's lines and the script's output."
+    )]
+    Build {
+        #[arg(value_name = "NAME", value_parser = environment_name, help = "the environment: 1 to 40 of a-z, 0-9 and -")]
+        name: String,
+        #[arg(value_name = "DIR", help = "the recipe directory (holds recipe.toml)")]
+        dir: std::path::PathBuf,
+        #[arg(long, help = "build nothing when the environment already has this recipe's digest and is not stale")]
+        if_changed: bool,
+    },
+
+    #[command(
         about = "Your environments: name, build, disk, stale, built, built on",
         long_about = "Lists your environments, one line each: name, build, disk (used and \
                       size), whether it is stale (`yes`, `no`, or `-` when the broker cannot \
@@ -1267,6 +1306,7 @@ pub enum Cmd {
     EnvironmentLs,
     EnvironmentShow { name: String },
     EnvironmentRm { name: String },
+    EnvironmentBuild { name: String, dir: std::path::PathBuf, if_changed: bool },
     Forward { name: String, target: Target, listen: Listen },
     Shell(Run),
     Schema,
@@ -1314,8 +1354,7 @@ fn task(s: &str) -> Result<String, String> {
 /// characters, each a lowercase letter, a digit or a hyphen, the first not a hyphen. Checked
 /// here too, wherever a name is taken, so a bad one is a usage error before anything is sent.
 fn is_environment_name(s: &str) -> bool {
-    let b = s.as_bytes();
-    (1..=40).contains(&b.len()) && b[0] != b'-' && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+    hostside_client::recipe::is_environment_name(s)
 }
 
 fn environment_name(s: &str) -> Result<String, String> {
@@ -1501,6 +1540,7 @@ impl Commands {
                 EnvCommands::Ls => Cmd::EnvironmentLs,
                 EnvCommands::Show { name } => Cmd::EnvironmentShow { name },
                 EnvCommands::Rm { name } => Cmd::EnvironmentRm { name },
+                EnvCommands::Build { name, dir, if_changed } => Cmd::EnvironmentBuild { name, dir, if_changed },
             },
             Commands::Forward { name, target, listen_tcp, listen_unix } => {
                 let listen = match (listen_tcp, listen_unix) {
@@ -1564,7 +1604,7 @@ impl NewOpts {
 /// The command words, clap's `help` among them: what tells [`normalise`] where the command
 /// word is. A test keeps the list equal to the tree.
 /// The words under `environment`, which `--eli5` and `help` must see past to reach their help.
-const ENVIRONMENT_COMMANDS: &[&str] = &["save", "ls", "show", "rm"];
+const ENVIRONMENT_COMMANDS: &[&str] = &["save", "build", "ls", "show", "rm"];
 
 const COMMANDS: &[&str] = &[
     "ls", "show", "status", "new", "run", "cmds", "logs", "console", "network", "kill", "cp", "profile", "grants", "extend", "resume", "protect", "unprotect", "stop",
@@ -2153,6 +2193,28 @@ mod tests {
         assert_eq!(cmd("environment ls"), Cmd::EnvironmentLs);
         assert_eq!(cmd("environment show rust-base"), Cmd::EnvironmentShow { name: "rust-base".into() });
         assert_eq!(cmd("environment rm rust-base"), Cmd::EnvironmentRm { name: "rust-base".into() });
+        assert_eq!(
+            cmd("environment build rust-web ./env/rust-web"),
+            Cmd::EnvironmentBuild { name: "rust-web".into(), dir: "./env/rust-web".into(), if_changed: false }
+        );
+        assert_eq!(
+            cmd("environment build rust-web env --if-changed"),
+            Cmd::EnvironmentBuild { name: "rust-web".into(), dir: "env".into(), if_changed: true }
+        );
+        assert!(err("environment build Rust env").contains("invalid value 'Rust'"));
+        assert!(err("environment build rust-web").contains("<DIR>"), "{}", err("environment build rust-web"));
+        assert!(err("environment build").contains("<NAME>"), "{}", err("environment build"));
+        assert_eq!(cmd("--json environment build rust-web env"), cmd("environment build rust-web env"));
+        for (line, usage) in [
+            ("environment build --eli5", "Usage: hostside environment build"),
+            ("--eli5 environment build", "Usage: hostside environment build"),
+            ("help environment build", "Usage: hostside environment build"),
+            ("help environment build --eli5", "Usage: hostside environment build"),
+        ] {
+            assert!(help(line).contains(usage), "{line}");
+        }
+        assert_eq!(help("--eli5 environment build"), help("environment build --eli5"));
+        assert_ne!(help("environment build -h"), help("environment build --eli5"));
         assert_eq!(
             cmd("environment save rust-base sw-dev-1"),
             Cmd::EnvironmentSave(EnvSave { name: "rust-base".into(), sandbox: "sw-dev-1".into(), ..EnvSave::default() })

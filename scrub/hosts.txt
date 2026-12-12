@@ -18,6 +18,10 @@ api.vercel.com         # SPEC.md and contract/: the recorded Vercel contract, it
 cdn.playwright.dev     # examples/02: a commented opt-in profile for Playwright's browsers, a public CDN
 binaries.prisma.sh     # examples/02: a commented opt-in profile for Prisma's engines, a public host
 pastebin.com           # SPEC.md: a profile example, a public host
+.docker.io             # examples/02/recipes/docker: the distribution's package docker.io, and Docker Hub's registry hosts in its profile
+production.cloudfront.docker.com # examples/02/recipes/docker: Docker Hub's download host in its profile
+ghcr.io                # examples/02/recipes/docker: GitHub's container registry in its profile
+pkg-containers.githubusercontent.com # examples/02/recipes/docker: GitHub's container registry's download host in its profile
 nodejs.org             # image/README.md: where the image's node comes from, public
 sh.rustup.rs           # image/Dockerfile: rustup's own install host, public
 static.rust-lang.org   # image/Dockerfile: the toolchain's host, public

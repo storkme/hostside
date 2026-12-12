@@ -3642,6 +3642,8 @@ async fn status(ctx: &Ctx) -> Result<Response, BrokerError> {
         crate::config::Widen::TightenOnly => "tighten-only",
         crate::config::Widen::OwnProfiles => "own-profiles",
     };
+    // The client's profiles that allow every host (BTreeMap keys: sorted). `deny-all` is none.
+    let allow_all: Vec<&String> = a.profiles.keys().filter(|n| a.profile(n) == Some(Profile::AllowAll)).collect();
     Ok(Json(json!({
         "client": client,
         // The stable key keeps its name; a client with no budget has none.
@@ -3650,6 +3652,7 @@ async fn status(ctx: &Ctx) -> Result<Response, BrokerError> {
         "budget": a.budget,
         "profile_rule": rule,
         "profiles": profiles,
+        "allow_all_profiles": allow_all,
         // Names only: a grant's scope and limits are the gateway's to show.
         // BTreeMap keys are sorted; a set's list is sorted and deduplicated.
         "grants": a.grants.keys().collect::<Vec<_>>(),

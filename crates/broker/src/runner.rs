@@ -436,7 +436,7 @@ impl Runner {
     }
 
     /// `DELETE /v1/vms/{id}` of an environment's disk (one owed, or the one a delete owes now):
-    /// `Ok` for the runner's 204 or its `not_found` (the code, not any 404) alone, the answers
+    /// `Ok` for the runner's 204 or a 404 with the code `not_found` alone, the answers
     /// that let the broker forget the debt (SPEC.md, *Environments*); anything else, another
     /// 2xx included, is an `Err` and the disk stays owed. With `keep_until_ms` as [`Self::delete`].
     pub async fn delete_disk(&self, id: &str, keep_until_ms: Option<i64>) -> Result<(), RunnerError> {
@@ -452,7 +452,9 @@ impl Runner {
             return Err(RunnerError::Unreachable(format!("a delete answered {status}, not 204")));
         }
         match Self::refusal(status, &bytes) {
-            RunnerError::Refused { code, .. } if code == "not_found" => Ok(()),
+            // A 404 with the code, as `sweep::env_gone` and a create's own check: the code on
+            // another status is no word that the disk is gone.
+            RunnerError::Refused { status: 404, code, .. } if code == "not_found" => Ok(()),
             e => Err(e),
         }
     }

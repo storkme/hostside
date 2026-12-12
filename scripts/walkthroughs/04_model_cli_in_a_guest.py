@@ -1,24 +1,24 @@
 #!/usr/bin/env python3
-"""Recipe 4: a model CLI in a deny-all guest, with the model API and the client's tools, and no key of its own.
+"""Walkthrough 4: a model CLI in a deny-all guest, with the model API and the client's tools, and no key of its own.
 
 The guest runs Anthropic's CLI (the stack's HOSTSIDE_CLAUDE_BIN) against the gateway: `model.messages` is a route to the
 model API, with the API key in a file only the gateway reads (the CLI is given a dummy), and `tools.mcp` is the client's
-own tool server (recipe 3). Here the model is the stack's stand-in, which scripts one tool call and then repeats the
-tool's answer. On a stack started with HOSTSIDE_HOLD_MODEL_* (a real model API) this recipe refuses to run (exit 2): it
+own tool server (walkthrough 3). Here the model is the stack's stand-in, which scripts one tool call and then repeats the
+tool's answer. On a stack started with HOSTSIDE_HOLD_MODEL_* (a real model API) this walkthrough refuses to run (exit 2): it
 asserts the stand-in's echo and would spend money.
-    python3 scripts/recipes/04_model_cli_in_a_guest.py --dir "$HOSTSIDE_HOLD_DIR"
-Needs the stack started with HOSTSIDE_CLAUDE_BIN=<the CLI's file>; without it the recipe says so and skips.
+    python3 scripts/walkthroughs/04_model_cli_in_a_guest.py --dir "$HOSTSIDE_HOLD_DIR"
+Needs the stack started with HOSTSIDE_CLAUDE_BIN=<the CLI's file>; without it the walkthrough says so and skips.
 """
 import json
-from rlib import GATEWAY_UID, STAND_IN_MODEL, ToolServer, expect, open_stack, say, skip
+from wlib import GATEWAY_UID, STAND_IN_MODEL, ToolServer, expect, open_stack, say, skip
 
 stack = open_stack()
 if "agent" not in stack.status()["grant_sets"]:
-    skip("this stack has no grant set `agent`: start it with HOSTSIDE_CLAUDE_BIN=<the CLI's file> (docs/recipes.md, recipe 4)")
+    skip("this stack has no grant set `agent`: start it with HOSTSIDE_CLAUDE_BIN=<the CLI's file> (docs/walkthroughs.md, walkthrough 4)")
 
 tools = ToolServer(stack.tool_sock, {"whoami": lambda arguments, who: "caller " + who["capability-caller"] + ", sandbox " + who["capability-sandbox"]}, [GATEWAY_UID])
 try:
-    with stack.sandbox(task="recipe-cli", grant_set="agent", mem_mb=1024, disk_mb=2048, vcpus=2, timeout_ms=900000) as sb:
+    with stack.sandbox(task="walkthrough-cli", grant_set="agent", mem_mb=1024, disk_mb=2048, vcpus=2, timeout_ms=900000) as sb:
         stack.only_stand_in(sb, "model.messages", STAND_IN_MODEL)
         say(f"grants: {sb.doc['grants']}")
         code, out, err = sb.run("mkdir -p /work/sandbox && cp /opt/bundle/claude /work/sandbox/claude && chmod 0755 /work/sandbox/claude && HOME=/home/sandbox /work/sandbox/claude --version", 180000)

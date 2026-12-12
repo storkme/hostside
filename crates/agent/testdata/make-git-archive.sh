@@ -3,7 +3,7 @@
 # is the pax global header git writes with the commit id, then a file whose own name is over
 # 100 bytes (ustar cannot split it, so git gives it a pax `x` header), an executable, a
 # symlink and a plain file. Dates and names are fixed, so a run
-# with the same git makes the same bytes; the fixture is committed, and this is its recipe.
+# with the same git makes the same bytes; the fixture is committed, and this is how it was made.
 set -eu
 out=$(cd "$(dirname "$0")" && pwd)/git-archive.tar
 tmp=$(mktemp -d)

@@ -52,7 +52,7 @@
 <div class="nav-sec">
 <h2>Guides</h2>
 <ul>
-<li><a href="./recipes.html">Recipes</a></li>
+<li><a href="./walkthroughs.html">Walkthroughs</a></li>
 <li><a href="./config-cookbook.html" aria-current="page">Config cookbook</a></li>
 </ul>
 </div>
@@ -94,7 +94,7 @@
 <a href="https://github.com/storkme/hostside/blob/main/deploy/">deploy/</a>. Every snippet is taken from deploy/ or from the
 stacks <code>scripts/kvm_proof.sh</code> writes, with example names in place of the
 proof's. <a href="config-map.html">config-map.md</a> says which values must agree across
-the files; <a href="recipes.html">recipes.md</a> shows the calls a client makes;
+the files; <a href="walkthroughs.html">walkthroughs.md</a> shows the calls a client makes;
 <a href="quickstart.html">quickstart.md</a> has four setups as complete, small files.</em></p>
 <p><strong>Checking.</strong> Each program checks its own file, and each check needs a
 different user:</p>
@@ -129,7 +129,7 @@ the four.</p>
 <span class="hl-key">profiles</span><span class="hl-punct">.</span><span class="hl-key">deps-npm</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">allow</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"registry.npmjs.org"</span><span class="hl-punct">]</span> <span class="hl-punct">}</span>
 <span class="hl-key">profiles</span><span class="hl-punct">.</span><span class="hl-key">deps-rust</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">allow</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"index.crates.io"</span><span class="hl-punct">,</span> <span class="hl-string">"static.crates.io"</span><span class="hl-punct">]</span><span class="hl-punct">,</span> <span class="hl-key">open_secs</span> <span class="hl-punct">=</span> <span class="hl-number">1800</span> <span class="hl-punct">}</span>
 </code></pre>
-<p><code>widen = "own-profiles"</code> lets a running sandbox move between <code>deny-all</code> and the client's own allowlist profiles (never to <code>allow-all</code>). With <code>tighten-only</code> (the default, which is the only option when no profile is given) a running sandbox can only narrow: to a subset of what it has, or to <code>deny-all</code>. After a control <code>revoke</code> a sandbox is held to <code>tighten-only</code> whatever the client's <code>widen</code>. A profile is open for <code>[sweep] network_open_secs</code> (900 in deploy/), or its own <code>open_secs</code> (60 to 86400, and more than <code>[sweep] network_warn_secs</code>). The sizes are recipe 6's, a build of 2 vCPUs, 4 GB and a 24 GB disk.</p>
+<p><code>widen = "own-profiles"</code> lets a running sandbox move between <code>deny-all</code> and the client's own allowlist profiles (never to <code>allow-all</code>). With <code>tighten-only</code> (the default, which is the only option when no profile is given) a running sandbox can only narrow: to a subset of what it has, or to <code>deny-all</code>. After a control <code>revoke</code> a sandbox is held to <code>tighten-only</code> whatever the client's <code>widen</code>. A profile is open for <code>[sweep] network_open_secs</code> (900 in deploy/), or its own <code>open_secs</code> (60 to 86400, and more than <code>[sweep] network_warn_secs</code>). The sizes are walkthrough 6's, a build of 2 vCPUs, 4 GB and a 24 GB disk.</p>
 <p><code>runner.toml</code>, <code>[limits]</code> (what <code>kvm_proof.sh</code> derives for two such guests at once, and four disks kept or running):</p>
 <pre tabindex="0"><code class="language-toml"><span class="hl-key">mem_mib_max</span> <span class="hl-punct">=</span> <span class="hl-number">4096</span>                 <span class="hl-comment"># the default is 2048</span>
 <span class="hl-key">mem_budget_mib</span> <span class="hl-punct">=</span> <span class="hl-number">8640</span>              <span class="hl-comment"># 2 x (4096 + 128 + 64 + 32)</span>
@@ -137,7 +137,7 @@ the four.</p>
 <span class="hl-key">disks_max_bytes</span> <span class="hl-punct">=</span> <span class="hl-number">113816633344</span>     <span class="hl-comment"># (4 x 24576 + 10240) MiB</span>
 </code></pre>
 <p><code>hostside-runner.service</code>: <code>MemoryMax=</code> must hold <code>mem_budget_mib</code> plus the runner's own; deploy/ leaves the runner 512 MiB, which makes 9152 MiB here (<code>MemoryMax=9G</code> is 9216).</p>
-<p><strong>Check it:</strong> the broker's and the runner's checks; the runner's says <code>warning:</code> when the state filesystem is smaller than <code>disks_max_bytes</code> and <code>state_reserve_bytes</code> together. <strong>Runnable:</strong> recipe 6 (<code>scripts/recipes/06_rust_build_in_a_window.py</code>).</p>
+<p><strong>Check it:</strong> the broker's and the runner's checks; the runner's says <code>warning:</code> when the state filesystem is smaller than <code>disks_max_bytes</code> and <code>state_reserve_bytes</code> together. <strong>Runnable:</strong> walkthrough 6 (<code>scripts/walkthroughs/06_rust_build_in_a_window.py</code>).</p>
 <h2 id="3-push-a-branch-to-one-repository-and-open-a-pull-request">3. Push a branch to one repository and open a pull request</h2>
 <p>A sandbox clones one repository, pushes branches under <code>bot/</code> and opens pull requests from them, with no credential in the guest.</p>
 <p><code>hostside-gateway.toml</code>:</p>
@@ -196,7 +196,7 @@ the four.</p>
 </code></pre>
 <p>A scope written once as <code>[clients.&lt;name&gt;.scopes.&lt;name&gt;]</code> is named by the grants that share it, saving a repeated table.</p>
 <p>A create names a set (<code>"grant_set": "work"</code>) or a list (<code>"grants": [...]</code>); with neither it gets <code>default_grant_set</code> if the client has one, else no grant. The gateway's unit and tmpfiles snippet go in as deploy/ has them.</p>
-<p><strong>Check it:</strong> all three checks. <strong>Runnable:</strong> recipe 1 (publish a branch) and recipe 5 (narrow while working, wider to publish).</p>
+<p><strong>Check it:</strong> all three checks. <strong>Runnable:</strong> walkthrough 1 (publish a branch) and walkthrough 5 (narrow while working, wider to publish).</p>
 <h2 id="4-a-model-cli-in-the-sandbox-its-key-on-the-host">4. A model CLI in the sandbox, its key on the host</h2>
 <p>A coding CLI runs in a <code>deny-all</code> guest; its model calls go through the gateway, which adds the key.</p>
 <p><code>hostside-gateway.toml</code>:</p>
@@ -227,7 +227,7 @@ the four.</p>
 <span class="hl-section">[clients.chatbot-a.grants."model.messages"]</span>
 </code></pre>
 <p>Grant <code>model.count_tokens</code> the same way if the menu has it. The grants have no scope: an <code>http</code> upstream's calls name no repository. Per command, the client starts <code>hostside-gateway-relay --port 18787</code> in the guest (the CLI speaks to a URL, not to <code>$HOSTSIDE_CAP_SOCK</code>) and runs the CLI with <code>ANTHROPIC_BASE_URL=http://127.0.0.1:18787/call/model.messages</code> and a dummy <code>ANTHROPIC_API_KEY</code>.</p>
-<p><strong>Check it:</strong> all three checks; the runner's reports the bundle's file. <strong>Runnable:</strong> recipe 4.</p>
+<p><strong>Check it:</strong> all three checks; the runner's reports the bundle's file. <strong>Runnable:</strong> walkthrough 4.</p>
 <h2 id="5-an-mcp-server-or-a-home-made-tool-as-a-capability">5. An MCP server, or a home-made tool, as a capability</h2>
 <p>A hosted MCP service is reached with a token only the gateway holds; a tool of the host's own is offered to sandboxes on a Unix socket.</p>
 <p><code>hostside-gateway.toml</code>:</p>
@@ -267,7 +267,7 @@ the four.</p>
 d /run/hostside-gateway/agents/chatbot-a  2750 hostside-gateway chatbot -
 </code></pre>
 <p>To give the tool to the client's sandboxes, add <code>[clients.chatbot-a.grants."tools.mcp"]</code> to config.toml (with the runner's <code>cap_service_uid = "hostside-gateway"</code> from setup 3).</p>
-<p><strong>Check it:</strong> the gateway's check (it judges the host caller's grants against the menu), and the broker's. <strong>Runnable:</strong> recipe 2 (a host caller and a hosted MCP service) and recipe 3 (a client's own tools in its sandboxes).</p>
+<p><strong>Check it:</strong> the gateway's check (it judges the host caller's grants against the menu), and the broker's. <strong>Runnable:</strong> walkthrough 2 (a host caller and a hosted MCP service) and walkthrough 3 (a client's own tools in its sandboxes).</p>
 <h2 id="6-a-second-client-with-different-limits">6. A second client with different limits</h2>
 <p>Another client, or another role of one client, with sizes, lifetimes and caps of its own.</p>
 <p><code>config.toml</code>:</p>
@@ -302,7 +302,7 @@ d /run/hostside-gateway/agents/chatbot-a  2750 hostside-gateway chatbot -
 <p>The uid is the operator's or a warden account's, never a client's (the broker refuses a client's uid unless <code>share_client_uid = true</code> is in <code>[control]</code>, for a machine where every listener runs as one uid), and the path is no client's. A stop deletes a non-persistent sandbox, as any stop does, and only a kept one can be held. To cut a running sandbox's network and keep it, use <code>revoke</code>: the guest stays up on <code>deny-all</code>, unless the runner refuses the change, and then it is stopped (a non-persistent one is deleted). With <code>stop_holds</code> (the default; <code>false</code> turns it off), a stop of a kept sandbox holds it: the client's resume and delete are refused with <code>broker_held</code> until <code>hostsided control release &lt;sandbox&gt;</code>, and the sweep does not delete it. <code>hostsided control ls|revoke &lt;sandbox&gt;|stop &lt;sandbox&gt;|release &lt;sandbox&gt;|unprotect &lt;sandbox&gt;</code> (the last lifts a client's protection of a template, so the client can resume and delete it again), run as that uid, finds the socket in the config (or <code>--socket PATH</code>).</p>
 <p><strong>Check it:</strong> the broker's check prints a <code>control: /run/hostside/control/api.sock</code> line.</p>
       <nav class="pager" aria-label="Adjacent pages">
-        <a class="prev" href="./recipes.html"><span>Previous</span><strong>← Recipes</strong></a>
+        <a class="prev" href="./walkthroughs.html"><span>Previous</span><strong>← Walkthroughs</strong></a>
         <a class="next" href="./config-map.html"><span>Next</span><strong>Config map →</strong></a>
       </nav>
       <footer class="doc-foot">

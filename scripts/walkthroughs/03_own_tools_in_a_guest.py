@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Recipe 3: a client offers its own tools to its sandboxes, and a guest uses them without reaching anything else.
+"""Walkthrough 3: a client offers its own tools to its sandboxes, and a guest uses them without reaching anything else.
 
 The client (this process) listens on `tool.sock`. The capability `tools.mcp` is a `backend` on that socket: a guest's
 call reaches it through the gateway, which stamps who is calling (Capability-* headers) and is the one peer the
 server admits. The guest holds the grant set `tools`, which is that capability and nothing else.
-    python3 scripts/recipes/03_own_tools_in_a_guest.py --dir "$HOSTSIDE_HOLD_DIR"
+    python3 scripts/walkthroughs/03_own_tools_in_a_guest.py --dir "$HOSTSIDE_HOLD_DIR"
 """
 import json
-from rlib import GATEWAY_UID, ToolServer, expect, failed, open_stack, request, rpc, say, sse_json
+from wlib import GATEWAY_UID, ToolServer, expect, failed, open_stack, request, rpc, say, sse_json
 
 stack = open_stack()
 
@@ -24,7 +24,7 @@ def whoami(arguments, who):
 
 tools = ToolServer(stack.tool_sock, {"greet": greet, "whoami": whoami}, allow_uids=[GATEWAY_UID])
 try:
-    with stack.sandbox(task="recipe-tools", grant_set="tools") as sb:
+    with stack.sandbox(task="walkthrough-tools", grant_set="tools") as sb:
         say(f"grants: {sb.doc['grants']}")
         mcp = lambda doc: sb.call("POST", "tools.mcp/mcp", doc, ["Accept: application/json, text/event-stream"])
 

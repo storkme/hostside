@@ -43,9 +43,9 @@ title = "Concepts"
 title = "Guides"
 
   [[sections.pages]]
-  slug = "recipes"
-  title = "Recipes"
-  source = "docs/recipes.md"
+  slug = "walkthroughs"
+  title = "Walkthroughs"
+  source = "docs/walkthroughs.md"
 
   [[sections.pages]]
   slug = "config-cookbook"

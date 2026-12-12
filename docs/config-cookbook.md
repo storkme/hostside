@@ -4,7 +4,7 @@
 [deploy/](../deploy/). Every snippet is taken from deploy/ or from the
 stacks `scripts/kvm_proof.sh` writes, with example names in place of the
 proof's. [config-map.md](config-map.md) says which values must agree across
-the files; [recipes.md](recipes.md) shows the calls a client makes;
+the files; [walkthroughs.md](walkthroughs.md) shows the calls a client makes;
 [quickstart.md](quickstart.md) has four setups as complete, small files.*
 
 **Checking.** Each program checks its own file, and each check needs a
@@ -59,7 +59,7 @@ profiles.deps-npm = { allow = ["registry.npmjs.org"] }
 profiles.deps-rust = { allow = ["index.crates.io", "static.crates.io"], open_secs = 1800 }
 ```
 
-`widen = "own-profiles"` lets a running sandbox move between `deny-all` and the client's own allowlist profiles (never to `allow-all`). With `tighten-only` (the default, which is the only option when no profile is given) a running sandbox can only narrow: to a subset of what it has, or to `deny-all`. After a control `revoke` a sandbox is held to `tighten-only` whatever the client's `widen`. A profile is open for `[sweep] network_open_secs` (900 in deploy/), or its own `open_secs` (60 to 86400, and more than `[sweep] network_warn_secs`). The sizes are recipe 6's, a build of 2 vCPUs, 4 GB and a 24 GB disk.
+`widen = "own-profiles"` lets a running sandbox move between `deny-all` and the client's own allowlist profiles (never to `allow-all`). With `tighten-only` (the default, which is the only option when no profile is given) a running sandbox can only narrow: to a subset of what it has, or to `deny-all`. After a control `revoke` a sandbox is held to `tighten-only` whatever the client's `widen`. A profile is open for `[sweep] network_open_secs` (900 in deploy/), or its own `open_secs` (60 to 86400, and more than `[sweep] network_warn_secs`). The sizes are walkthrough 6's, a build of 2 vCPUs, 4 GB and a 24 GB disk.
 
 `runner.toml`, `[limits]` (what `kvm_proof.sh` derives for two such guests at once, and four disks kept or running):
 ```toml
@@ -71,7 +71,7 @@ disks_max_bytes = 113816633344     # (4 x 24576 + 10240) MiB
 
 `hostside-runner.service`: `MemoryMax=` must hold `mem_budget_mib` plus the runner's own; deploy/ leaves the runner 512 MiB, which makes 9152 MiB here (`MemoryMax=9G` is 9216).
 
-**Check it:** the broker's and the runner's checks; the runner's says `warning:` when the state filesystem is smaller than `disks_max_bytes` and `state_reserve_bytes` together. **Runnable:** recipe 6 (`scripts/recipes/06_rust_build_in_a_window.py`).
+**Check it:** the broker's and the runner's checks; the runner's says `warning:` when the state filesystem is smaller than `disks_max_bytes` and `state_reserve_bytes` together. **Runnable:** walkthrough 6 (`scripts/walkthroughs/06_rust_build_in_a_window.py`).
 
 ## 3. Push a branch to one repository and open a pull request
 
@@ -144,7 +144,7 @@ A scope written once as `[clients.<name>.scopes.<name>]` is named by the grants 
 
 A create names a set (`"grant_set": "work"`) or a list (`"grants": [...]`); with neither it gets `default_grant_set` if the client has one, else no grant. The gateway's unit and tmpfiles snippet go in as deploy/ has them.
 
-**Check it:** all three checks. **Runnable:** recipe 1 (publish a branch) and recipe 5 (narrow while working, wider to publish).
+**Check it:** all three checks. **Runnable:** walkthrough 1 (publish a branch) and walkthrough 5 (narrow while working, wider to publish).
 
 ## 4. A model CLI in the sandbox, its key on the host
 
@@ -185,7 +185,7 @@ bundle = "claude-bundle"
 
 Grant `model.count_tokens` the same way if the menu has it. The grants have no scope: an `http` upstream's calls name no repository. Per command, the client starts `hostside-gateway-relay --port 18787` in the guest (the CLI speaks to a URL, not to `$HOSTSIDE_CAP_SOCK`) and runs the CLI with `ANTHROPIC_BASE_URL=http://127.0.0.1:18787/call/model.messages` and a dummy `ANTHROPIC_API_KEY`.
 
-**Check it:** all three checks; the runner's reports the bundle's file. **Runnable:** recipe 4.
+**Check it:** all three checks; the runner's reports the bundle's file. **Runnable:** walkthrough 4.
 
 ## 5. An MCP server, or a home-made tool, as a capability
 
@@ -234,7 +234,7 @@ d /run/hostside-gateway/agents/chatbot-a  2750 hostside-gateway chatbot -
 
 To give the tool to the client's sandboxes, add `[clients.chatbot-a.grants."tools.mcp"]` to config.toml (with the runner's `cap_service_uid = "hostside-gateway"` from setup 3).
 
-**Check it:** the gateway's check (it judges the host caller's grants against the menu), and the broker's. **Runnable:** recipe 2 (a host caller and a hosted MCP service) and recipe 3 (a client's own tools in its sandboxes).
+**Check it:** the gateway's check (it judges the host caller's grants against the menu), and the broker's. **Runnable:** walkthrough 2 (a host caller and a hosted MCP service) and walkthrough 3 (a client's own tools in its sandboxes).
 
 ## 6. A second client with different limits
 

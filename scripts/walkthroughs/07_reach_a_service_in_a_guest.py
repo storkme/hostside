@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""Recipe 7: a host program reaches a service that runs inside a sandbox, which may be hostile.
+"""Walkthrough 7: a host program reaches a service that runs inside a sandbox, which may be hostile.
 
 The service is `python3 -m http.server` on the guest's own loopback (127.0.0.1:8080), started detached by a command,
 serving a file under /work. The host reaches it through the broker: POST /v1/sandboxes/<name>/stream?port=8080 with
 `Connection: upgrade` and `Upgrade: hostside-stream` (sent here as `sb-stream`, its old name, until the next release) on the client's socket answers 101, and from there the connection is raw
-bytes both ways, one connection to the service. The recipe writes a plain HTTP/1.0 GET to it and reads the answer with
+bytes both ways, one connection to the service. The walkthrough writes a plain HTTP/1.0 GET to it and reads the answer with
 a bound on the bytes (a stream is not byte-capped), then puts scripts/hostside_forward.py in front of the same service for an
 ordinary client. A second service, on another port, reads until EOF and answers with the count of bytes it read: the
-client's half-close has to travel (the broker sends the guest a finish), so the recipe sends N bytes, ends its half,
+client's half-close has to travel (the broker sends the guest a finish), so the walkthrough sends N bytes, ends its half,
 and expects N back, directly and through the forwarder. The sandbox is on deny-all, the default profile, with no
 grants: the service has the sandbox's network, which is none.
-    python3 scripts/recipes/07_reach_a_service_in_a_guest.py --dir "$HOSTSIDE_HOLD_DIR"
+    python3 scripts/walkthroughs/07_reach_a_service_in_a_guest.py --dir "$HOSTSIDE_HOLD_DIR"
 """
 import json
 import os
@@ -21,7 +21,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from rlib import Unix, expect, open_stack, request, say
+from wlib import Unix, expect, open_stack, request, say
 
 stack = open_stack()
 PORT, TEXT, LIMIT = 8080, "hello from inside the sandbox\n", 65536   # LIMIT: the most this client reads of a service it does not trust
@@ -114,7 +114,7 @@ def stop(p):
         p.wait()
 
 
-with stack.sandbox(task="recipe-service") as sb:                 # deny-all, the default profile, and no grants: the service has neither
+with stack.sandbox(task="walkthrough-service") as sb:                 # deny-all, the default profile, and no grants: the service has neither
     try:
         code, _, err = sb.run(f"mkdir -p /work/www && echo '{TEXT.strip()}' > /work/www/index.html")
         expect(code == 0, "a file goes under /work, for the service to serve", err[-200:])

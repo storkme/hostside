@@ -270,7 +270,7 @@ box=$(sudo -u assistant hostside new --task pr --grant git.fetch --grant git.pus
 sudo -u assistant hostside run "$box" -- git clone cap::github/example-org/example-repo
 ```
 
-Recipe 1 in [recipes.md](recipes.md) runs the whole
+Walkthrough 1 in [walkthroughs.md](walkthroughs.md) runs the whole
 path, the refusals included.
 
 ## 4. A model CLI inside
@@ -328,7 +328,7 @@ turns the route on:
 
 The grant has no scope: the route names no repository. What the client sets
 for each command — the relay, the base URL, a dummy key — is in
-[config-cookbook.md](config-cookbook.md), setup 4; recipe 4 runs it.
+[config-cookbook.md](config-cookbook.md), setup 4; walkthrough 4 runs it.
 
 ```sh
 box=$(sudo -u assistant hostside new --task fix --grant model.messages)

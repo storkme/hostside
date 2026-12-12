@@ -1,13 +1,13 @@
-# Recipes: what the broker and its gateway do, by running them
+# Walkthroughs: what the broker and its gateway do, by running them
 
 Seven short scripts, each against a local stack that holds stand-ins for everything real: no service account, no key,
 no network. Each one shows one feature and what is refused, and by whom. The scripts are the page's
-source: [scripts/recipes/run_all.py](../scripts/recipes/run_all.py) runs six of them, checks the page against all seven, and fails if one stops passing, or
+source: [scripts/walkthroughs/run_all.py](../scripts/walkthroughs/run_all.py) runs six of them, checks the page against all seven, and fails if one stops passing, or
 if a script block below differs from its file. It is run by hand against a held stack; the prose between the blocks
-is not checked by anything. Recipe 6 is opt-in and apart: it makes real requests to the public crate registry,
+is not checked by anything. Walkthrough 6 is opt-in and apart: it makes real requests to the public crate registry,
 so `run_all.py` never runs it and it does nothing unless it is started on purpose.
 
-The names the recipes use (`jira.mcp`, `tools.mcp`, the grant sets `read`, `work`, `tools`, `think`, `agent`) are
+The names the walkthroughs use (`jira.mcp`, `tools.mcp`, the grant sets `read`, `work`, `tools`, `think`, `agent`) are
 the held stack's own, not a recommended interface; a deployment names its own. The held stack itself is described in
 [cap.md](cap.md) (*A local stack to develop a consumer against*).
 
@@ -17,34 +17,34 @@ You need the built binaries and the guest image (see the README), Docker, and `/
 terminal and leave it:
 
 ```
-mkdir -p "$HOME/recipes-stack"
-export HOSTSIDE_HOLD_DIR=$HOME/recipes-stack          # an existing directory of yours, with no dev/ in it
+mkdir -p "$HOME/walkthroughs-stack"
+export HOSTSIDE_HOLD_DIR=$HOME/walkthroughs-stack          # an existing directory of yours, with no dev/ in it
 HOSTSIDE_HOLD=1 scripts/kvm_proof.sh
 ```
 
 Run it from the repository root. It takes the binaries from `target/release` of the checkout (from
 `$CARGO_TARGET_DIR/release` if that is set) and the image from `image/out`; `HOSTSIDE_BIN_DIR` and `HOSTSIDE_IMAGE_DIR` name
 other places. Each of the three, where set, must be an absolute path (the directories are bind-mounted). `HOSTSIDE_HOLD_DIR` is an absolute path too, of the characters `A-Z a-z 0-9 . _ / + -` only. It prints
-`HELD-OPEN STACK: up` when it is ready, and stops when `touch $HOSTSIDE_HOLD_DIR/stop`. The recipes talk to
+`HELD-OPEN STACK: up` when it is ready, and stops when `touch $HOSTSIDE_HOLD_DIR/stop`. The walkthroughs talk to
 `$HOSTSIDE_HOLD_DIR/dev/api.sock` (the broker, as client `dev`), `dev/cap.sock` (the gateway, as the same caller) and
-`dev/tool.sock` (where a client offers its own tools). Run a recipe from the repository root, with the standard
+`dev/tool.sock` (where a client offers its own tools). Run a walkthrough from the repository root, with the standard
 library only:
 
 ```
-python3 scripts/recipes/01_publish_a_branch.py --dir "$HOSTSIDE_HOLD_DIR"
+python3 scripts/walkthroughs/01_publish_a_branch.py --dir "$HOSTSIDE_HOLD_DIR"
 ```
 
-or six of them together: `python3 scripts/recipes/run_all.py --dir "$HOSTSIDE_HOLD_DIR"`. Recipes 1, 2, 3, 5 and 7 need
-nothing more. Recipe 4 runs a model CLI in the guest, and needs the stack started with one more switch,
+or six of them together: `python3 scripts/walkthroughs/run_all.py --dir "$HOSTSIDE_HOLD_DIR"`. Walkthroughs 1, 2, 3, 5 and 7 need
+nothing more. Walkthrough 4 runs a model CLI in the guest, and needs the stack started with one more switch,
 `HOSTSIDE_CLAUDE_BIN=$(readlink -f "$(command -v claude)")` (Anthropic's CLI, a native executable; the link is resolved
-because the file itself goes on a disk); without it recipe 4 prints why and is skipped, and recipe 5 uses the
-sets `read` and `work` in place of `think` and `agent`. Only one recipe should run at a time against a stack, and
-each deletes the sandbox it made. They share one small client, [rlib.py](../scripts/recipes/rlib.py), that is harness, not reading material; a recipe
+because the file itself goes on a disk); without it walkthrough 4 prints why and is skipped, and walkthrough 5 uses the
+sets `read` and `work` in place of `think` and `agent`. Only one walkthrough should run at a time against a stack, and
+each deletes the sandbox it made. They share one small client, [wlib.py](../scripts/walkthroughs/wlib.py), that is harness, not reading material; a walkthrough
 reads without it.
 
-Recipes 1, 2 and 4 end by saying what it would take to put a real service behind the same capability. These are
-switches of the stack, not of the recipe; the recipes refuse to push, open pull requests, call a hosted service or
-call a model unless the gateway says the service behind is the stand-in (they exit 2), because a recipe is not a
+Walkthroughs 1, 2 and 4 end by saying what it would take to put a real service behind the same capability. These are
+switches of the stack, not of the walkthrough; the walkthroughs refuse to push, open pull requests, call a hosted service or
+call a model unless the gateway says the service behind is the stand-in (they exit 2), because a walkthrough is not a
 thing to run against a real repository.
 
 ## 1. A sandbox publishes a branch
@@ -59,20 +59,20 @@ which branches.
 <!-- script: 01_publish_a_branch.py -->
 ```python
 #!/usr/bin/env python3
-"""Recipe 1: a sandbox clones, commits, pushes a `bot/` branch and opens a pull request of its own.
+"""Walkthrough 1: a sandbox clones, commits, pushes a `bot/` branch and opens a pull request of its own.
 
 The sandbox is a Firecracker guest with no network and no credential. Everything it does to the code host goes
 through the gateway, which holds the GitHub App key and decides what a call may do: here, one repository and
 branches under `bot/`.
-    python3 scripts/recipes/01_publish_a_branch.py --dir "$HOSTSIDE_HOLD_DIR"
+    python3 scripts/walkthroughs/01_publish_a_branch.py --dir "$HOSTSIDE_HOLD_DIR"
 """
 import secrets
 import json
-from rlib import expect, failed, open_stack, refusal, say
+from wlib import expect, failed, open_stack, refusal, say
 
-REPO, BRANCH = "test-org/test-repo", "bot/recipe-" + secrets.token_hex(3)
+REPO, BRANCH = "test-org/test-repo", "bot/walkthrough-" + secrets.token_hex(3)
 stack = open_stack()
-with stack.sandbox(task="recipe-publish", grant_set="work") as sb:        # git.fetch, git.push, github.pr (and reads)
+with stack.sandbox(task="walkthrough-publish", grant_set="work") as sb:        # git.fetch, git.push, github.pr (and reads)
     stack.only_stand_in(sb)
     say(f"grants: {sb.doc['grants']}")
 
@@ -80,13 +80,13 @@ with stack.sandbox(task="recipe-publish", grant_set="work") as sb:        # git.
     expect(code == 0, "clone cap::github/" + REPO)
     default = out.strip()
 
-    code, out, _ = sb.run(f"""cd /work/sandbox/test-repo && git checkout -q -b {BRANCH} && echo hello > recipe.txt && git add recipe.txt &&
-        git -c user.name=recipe -c user.email=recipe@example.org commit -q -m 'a commit from recipe 1' &&
+    code, out, _ = sb.run(f"""cd /work/sandbox/test-repo && git checkout -q -b {BRANCH} && echo hello > walkthrough.txt && git add walkthrough.txt &&
+        git -c user.name=walkthrough -c user.email=walkthrough@example.org commit -q -m 'a commit from walkthrough 1' &&
         git push --porcelain --no-verify -- cap::github/{REPO} {BRANCH}:refs/heads/{BRANCH}""")
     expect(code == 0 and "[new branch]" in out, f"push {BRANCH}", out[-200:])
 
     status, _, body = sb.call("POST", f"github.pr/repos/{REPO}/pulls",
-                              {"title": "A pull request from recipe 1", "head": BRANCH, "base": default, "draft": True})
+                              {"title": "A pull request from walkthrough 1", "head": BRANCH, "base": default, "draft": True})
     expect(status == 201, "open a pull request through github.pr", f"{status} {body[:200]}")
     say("  -> " + json.loads(body)["html_url"] + " (the stand-in has no such page)")
 
@@ -111,7 +111,7 @@ never reached the code host (the push's listing of the remote's refs, which the 
 judges where a ref may move, not its history.
 
 **The real service.** `HOSTSIDE_HOLD_GH_*` (an App's id, an installation, a key file, one repository or up to four, and
-optionally a branch prefix) puts a real code host behind the same capabilities; this recipe will then refuse to run.
+optionally a branch prefix) puts a real code host behind the same capabilities; this walkthrough will then refuse to run.
 
 ## 2. A host caller uses a hosted MCP service, holding no credential
 
@@ -124,17 +124,17 @@ gateway reads; the caller sends none, and if it sends one of its own the gateway
 <!-- script: 02_hosted_mcp_service.py -->
 ```python
 #!/usr/bin/env python3
-"""Recipe 2: a host process uses a hosted MCP service through the gateway, holding no credential of the service's.
+"""Walkthrough 2: a host process uses a hosted MCP service through the gateway, holding no credential of the service's.
 
 The process on the host calls its own socket, `cap.sock`, as client `dev`. The capability `jira.mcp` is an
 `http_route` to the service; the gateway adds the bearer token, which is a file only it can read. Here the service
 is the stack's stand-in (scripts/mock_mcp.py). On a stack whose `jira.mcp` points at a real service (HOSTSIDE_HOLD_MCP_BASE)
-this recipe refuses to run (exit 2): it expects the stand-in's path and tools. The check for a real service is
+this walkthrough refuses to run (exit 2): it expects the stand-in's path and tools. The check for a real service is
 scripts/dev_stack_mcp_check.py --real-upstream.
-    python3 scripts/recipes/02_hosted_mcp_service.py --dir "$HOSTSIDE_HOLD_DIR"
+    python3 scripts/walkthroughs/02_hosted_mcp_service.py --dir "$HOSTSIDE_HOLD_DIR"
 """
 import json
-from rlib import STAND_IN_MCP, expect, open_stack, request, rpc, say, sse_json
+from wlib import STAND_IN_MCP, expect, open_stack, request, rpc, say, sse_json
 
 stack = open_stack()
 stack.only_stand_in(None, "jira.mcp", STAND_IN_MCP)          # asked of the gateway on the host's own socket, before any call
@@ -146,7 +146,7 @@ def call(doc=None, session=None, http="POST"):
     return request(stack.cap_sock, http, "/call/jira.mcp/v2/mcp", doc, headers)       # no Authorization header: none is held
 
 
-status, headers, body = call(rpc("initialize", 1, {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "recipe", "version": "0"}}))
+status, headers, body = call(rpc("initialize", 1, {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "walkthrough", "version": "0"}}))
 session = headers.get("mcp-session-id")
 expect(status == 200 and session, "initialize: a session id comes back", f"{status}")
 say("  server: " + sse_json(body)["result"]["serverInfo"]["name"])
@@ -181,7 +181,7 @@ expect(status in (200, 204), "DELETE ends the session", f"{status}")
 ```
 
 **What you see.** A session id, the stand-in's tools, and the echo of the call. The gateway added the `Authorization`
-header; nothing in the recipe holds it.
+header; nothing in the walkthrough holds it.
 
 **What is refused, and by whom.** A `GET` on the route, by the gateway, because the capability lists `POST` and
 `DELETE`; a capability this caller was not granted, by the gateway, `not_granted`.
@@ -190,7 +190,7 @@ header; nothing in the recipe holds it.
 at 300 seconds. Filtering tools is the server's job, or the caller's.
 
 **The real service.** `HOSTSIDE_HOLD_MCP_BASE`, `HOSTSIDE_HOLD_MCP_PATH` and `HOSTSIDE_HOLD_MCP_TOKEN_FILE` point `jira.mcp` at a
-hosted service with a token in a file. This recipe then refuses to run (exit 2), before it calls the service: it
+hosted service with a token in a file. This walkthrough then refuses to run (exit 2), before it calls the service: it
 expects the stand-in's path (`/v2/mcp`) and tools (`echo`, `whoami`).
 `scripts/dev_stack_mcp_check.py --real-upstream` is the check made for a real service.
 
@@ -205,15 +205,15 @@ calling (`Capability-Client`, `-Caller`, `-Name`, `-Sandbox`, `-Session`), and t
 <!-- script: 03_own_tools_in_a_guest.py -->
 ```python
 #!/usr/bin/env python3
-"""Recipe 3: a client offers its own tools to its sandboxes, and a guest uses them without reaching anything else.
+"""Walkthrough 3: a client offers its own tools to its sandboxes, and a guest uses them without reaching anything else.
 
 The client (this process) listens on `tool.sock`. The capability `tools.mcp` is a `backend` on that socket: a guest's
 call reaches it through the gateway, which stamps who is calling (Capability-* headers) and is the one peer the
 server admits. The guest holds the grant set `tools`, which is that capability and nothing else.
-    python3 scripts/recipes/03_own_tools_in_a_guest.py --dir "$HOSTSIDE_HOLD_DIR"
+    python3 scripts/walkthroughs/03_own_tools_in_a_guest.py --dir "$HOSTSIDE_HOLD_DIR"
 """
 import json
-from rlib import GATEWAY_UID, ToolServer, expect, failed, open_stack, request, rpc, say, sse_json
+from wlib import GATEWAY_UID, ToolServer, expect, failed, open_stack, request, rpc, say, sse_json
 
 stack = open_stack()
 
@@ -230,7 +230,7 @@ def whoami(arguments, who):
 
 tools = ToolServer(stack.tool_sock, {"greet": greet, "whoami": whoami}, allow_uids=[GATEWAY_UID])
 try:
-    with stack.sandbox(task="recipe-tools", grant_set="tools") as sb:
+    with stack.sandbox(task="walkthrough-tools", grant_set="tools") as sb:
         say(f"grants: {sb.doc['grants']}")
         mcp = lambda doc: sb.call("POST", "tools.mcp/mcp", doc, ["Accept: application/json, text/event-stream"])
 
@@ -260,7 +260,7 @@ finally:
 **What you see.** The guest lists the client's two tools, and the server prints what the gateway stamped on a call:
 this sandbox's name, never anything the guest wrote.
 
-**What is refused, and by whom.** The hosted service (recipe 2's), by the gateway: not in the guest's grants. The
+**What is refused, and by whom.** The hosted service (walkthrough 2's), by the gateway: not in the guest's grants. The
 internet, by the guest's profile: `deny-all`, so its proxy lets nothing out. Another process on the host that
 connects to `tool.sock`, by the client's own server, which reads the peer's uid from the socket and admits only the
 gateway.
@@ -272,35 +272,35 @@ check is the uid, which is what makes it safe, not the file. A server whose dire
 
 **What it shows.** Anthropic's CLI runs in a guest with no network. Its model API is the capability `model.messages`:
 a route to the API with the key in a file only the gateway reads (the CLI is given a dummy, because it insists on
-one). Its MCP tools are recipe 3's, over a small relay inside the guest (`hostside-gateway-relay`, a TCP port that forwards to the
+one). Its MCP tools are walkthrough 3's, over a small relay inside the guest (`hostside-gateway-relay`, a TCP port that forwards to the
 guest's socket) because the CLI speaks HTTP to a URL, not to a socket.
 
-**Start the stack:** with `HOSTSIDE_CLAUDE_BIN` (see *Before you start*). Without it the recipe prints a line that begins
+**Start the stack:** with `HOSTSIDE_CLAUDE_BIN` (see *Before you start*). Without it the walkthrough prints a line that begins
 ``SKIP this stack has no grant set `agent` `` and exits 3, which the runner counts as a skip.
 
 <!-- script: 04_model_cli_in_a_guest.py -->
 ```python
 #!/usr/bin/env python3
-"""Recipe 4: a model CLI in a deny-all guest, with the model API and the client's tools, and no key of its own.
+"""Walkthrough 4: a model CLI in a deny-all guest, with the model API and the client's tools, and no key of its own.
 
 The guest runs Anthropic's CLI (the stack's HOSTSIDE_CLAUDE_BIN) against the gateway: `model.messages` is a route to the
 model API, with the API key in a file only the gateway reads (the CLI is given a dummy), and `tools.mcp` is the client's
-own tool server (recipe 3). Here the model is the stack's stand-in, which scripts one tool call and then repeats the
-tool's answer. On a stack started with HOSTSIDE_HOLD_MODEL_* (a real model API) this recipe refuses to run (exit 2): it
+own tool server (walkthrough 3). Here the model is the stack's stand-in, which scripts one tool call and then repeats the
+tool's answer. On a stack started with HOSTSIDE_HOLD_MODEL_* (a real model API) this walkthrough refuses to run (exit 2): it
 asserts the stand-in's echo and would spend money.
-    python3 scripts/recipes/04_model_cli_in_a_guest.py --dir "$HOSTSIDE_HOLD_DIR"
-Needs the stack started with HOSTSIDE_CLAUDE_BIN=<the CLI's file>; without it the recipe says so and skips.
+    python3 scripts/walkthroughs/04_model_cli_in_a_guest.py --dir "$HOSTSIDE_HOLD_DIR"
+Needs the stack started with HOSTSIDE_CLAUDE_BIN=<the CLI's file>; without it the walkthrough says so and skips.
 """
 import json
-from rlib import GATEWAY_UID, STAND_IN_MODEL, ToolServer, expect, open_stack, say, skip
+from wlib import GATEWAY_UID, STAND_IN_MODEL, ToolServer, expect, open_stack, say, skip
 
 stack = open_stack()
 if "agent" not in stack.status()["grant_sets"]:
-    skip("this stack has no grant set `agent`: start it with HOSTSIDE_CLAUDE_BIN=<the CLI's file> (docs/recipes.md, recipe 4)")
+    skip("this stack has no grant set `agent`: start it with HOSTSIDE_CLAUDE_BIN=<the CLI's file> (docs/walkthroughs.md, walkthrough 4)")
 
 tools = ToolServer(stack.tool_sock, {"whoami": lambda arguments, who: "caller " + who["capability-caller"] + ", sandbox " + who["capability-sandbox"]}, [GATEWAY_UID])
 try:
-    with stack.sandbox(task="recipe-cli", grant_set="agent", mem_mb=1024, disk_mb=2048, vcpus=2, timeout_ms=900000) as sb:
+    with stack.sandbox(task="walkthrough-cli", grant_set="agent", mem_mb=1024, disk_mb=2048, vcpus=2, timeout_ms=900000) as sb:
         stack.only_stand_in(sb, "model.messages", STAND_IN_MODEL)
         say(f"grants: {sb.doc['grants']}")
         code, out, err = sb.run("mkdir -p /work/sandbox && cp /opt/bundle/claude /work/sandbox/claude && chmod 0755 /work/sandbox/claude && HOME=/home/sandbox /work/sandbox/claude --version", 180000)
@@ -334,10 +334,10 @@ profile. The guest never held a key.
 
 **Limits.** The gateway does not read a messages body, so it cannot hold a model to one name or tell a tool use from
 text: it counts calls and enforces body sizes. Say which model to use in the CLI's flags, and put the spend limit on the
-key. The recipe's model is a stand-in that scripts one tool use; it shows the plumbing, not a model.
+key. The walkthrough's model is a stand-in that scripts one tool use; it shows the plumbing, not a model.
 
 **The real service.** `HOSTSIDE_HOLD_MODEL_BASE`, `HOSTSIDE_HOLD_MODEL_KEY_FILE` and `HOSTSIDE_HOLD_MODEL_PER_DAY` put a real model API
-behind `model.messages`, with an API key in a file; this recipe will then refuse to run (exit 2), because it
+behind `model.messages`, with an API key in a file; this walkthrough will then refuse to run (exit 2), because it
 asserts the stand-in's scripted answer and would spend money. An API key is the one pattern shown here: do not run
 an agent that others can instruct on someone's personal or subscription credentials.
 
@@ -349,36 +349,36 @@ socket) widens that sandbox's grants with `PUT /v1/sandboxes/<name>/grants`, the
 narrows it again. What a sandbox may do is whatever its grant set is at that moment, set from outside.
 
 **Start the stack:** with `HOSTSIDE_CLAUDE_BIN`, the narrow set is `think` and the wide one `agent`; without it, `read` and `work`.
-The recipe prints which.
+The walkthrough prints which.
 
 <!-- script: 05_narrow_then_wide.py -->
 ```python
 #!/usr/bin/env python3
-"""Recipe 5: narrow while working, wider to publish.
+"""Walkthrough 5: narrow while working, wider to publish.
 
 A sandbox holds a small grant set while the client works in it: it can read the code host (and, on `think`, use the
 client's tools and the model), but cannot push or open a pull request. To publish, the client (the process that holds the broker's socket) widens the sandbox's
 grants with PUT /v1/sandboxes/<name>/grants, the sandbox pushes, and the client narrows it again. The sandbox never
 holds a credential, and what it may do is whatever the broker's grant sets say at that moment.
-    python3 scripts/recipes/05_narrow_then_wide.py --dir "$HOSTSIDE_HOLD_DIR"
+    python3 scripts/walkthroughs/05_narrow_then_wide.py --dir "$HOSTSIDE_HOLD_DIR"
 With HOSTSIDE_CLAUDE_BIN the narrow set is `think` (reads, the client's tools and the model) and the wide one `agent`; without it
-they are `read` and `work`. The recipe says which.
+they are `read` and `work`. The walkthrough says which.
 """
 import secrets
-from rlib import expect, failed, open_stack, refusal, say
+from wlib import expect, failed, open_stack, refusal, say
 
 stack = open_stack()
 sets = stack.status()["grant_sets"]
 narrow, wide = ("think", "agent") if "think" in sets else ("read", "work")
 say(f"narrow = {narrow}, wide = {wide}")
-REPO, BRANCH = "test-org/test-repo", "bot/recipe5-" + secrets.token_hex(3)
+REPO, BRANCH = "test-org/test-repo", "bot/walkthrough5-" + secrets.token_hex(3)
 PUSH = f"cd /work/sandbox/test-repo && git push --porcelain --no-verify -- cap::github/{REPO} HEAD:refs/heads/{BRANCH}"
 
-with stack.sandbox(task="recipe-narrow", grant_set=narrow) as sb:
+with stack.sandbox(task="walkthrough-narrow", grant_set=narrow) as sb:
     stack.only_stand_in(sb)
     expect("git.push" not in sb.doc["grants"], f"on {narrow} the sandbox holds no git.push", str(sb.doc["grants"]))
     code, _, err = sb.run(f"cd /work/sandbox && git clone -q cap::github/{REPO} && cd test-repo && echo work > notes.txt && git add notes.txt && "
-                          "git -c user.name=recipe -c user.email=recipe@example.org commit -q -m 'work done on the narrow set'")
+                          "git -c user.name=walkthrough -c user.email=walkthrough@example.org commit -q -m 'work done on the narrow set'")
     expect(code == 0, "it can still clone and commit locally", err[-200:])
 
     code, _, err = sb.run(PUSH)
@@ -416,14 +416,14 @@ the helper, still moves a branch under the prefix. A branch that must not be rew
 
 ## 6. A Rust build with a dependency window (opt-in: real network)
 
-**This recipe makes real requests**, from a guest through the stack's proxy, with no credential of any kind: a few
+**This walkthrough makes real requests**, from a guest through the stack's proxy, with no credential of any kind: a few
 to the public crate registry (`index.crates.io`, `static.crates.io`), to fetch one tiny crate. It is not part of
 `run_all.py`, and without `--real-network` it prints why and exits 3.
 
 **What it shows.** A sandbox the size of a real build (2 vCPUs, 4 GB, a 24 GB disk) starts on `deny-all`. The client
 opens the profile `deps-rust`, an allowlist of the registry's two hosts, with `PUT /v1/sandboxes/<name>/profile`; the
 guest runs `cargo fetch`; the client cuts the sandbox back to `deny-all`; the build and the program run offline.
-The program is built and run after the cut. What the recipe does not show, because its one crate has no build
+The program is built and run after the cut. What the walkthrough does not show, because its one crate has no build
 script: `cargo fetch` only downloads, so a dependency's build script would first run in the build, after the cut too.
 
 **Start the stack:** a stack of its own (stop the other first, or use another directory), with a profile and bigger
@@ -433,15 +433,15 @@ sandboxes:
 HOSTSIDE_HOLD_PROFILES=deps-rust HOSTSIDE_HOLD_PROFILE_OPEN_SECS=1800 HOSTSIDE_HOLD_MEM_MB_MAX=4096 HOSTSIDE_HOLD_DISK_MB_MAX=24576 HOSTSIDE_HOLD=1 scripts/kvm_proof.sh
 ```
 
-then `python3 scripts/recipes/06_rust_build_in_a_window.py --dir "$HOSTSIDE_HOLD_DIR" --real-network`. On a stack without
-these switches the recipe prints which are missing and exits 3. `HOSTSIDE_HOLD_PROFILE_OPEN_SECS` (301 to 86400; 900
-without it) is how long a sandbox may stay on a `deps-*` profile; the recipe needs seconds, a real project's fetch
+then `python3 scripts/walkthroughs/06_rust_build_in_a_window.py --dir "$HOSTSIDE_HOLD_DIR" --real-network`. On a stack without
+these switches the walkthrough prints which are missing and exits 3. `HOSTSIDE_HOLD_PROFILE_OPEN_SECS` (301 to 86400; 900
+without it) is how long a sandbox may stay on a `deps-*` profile; the walkthrough needs seconds, a real project's fetch
 may need the longer window. The two sizes are ceilings for the client `dev`; a create still asks for what it wants.
 
 <!-- script: 06_rust_build_in_a_window.py -->
 ```python
 #!/usr/bin/env python3
-"""Recipe 6 (opt-in): a Rust build in a guest, with the network open only while the dependencies are fetched.
+"""Walkthrough 6 (opt-in): a Rust build in a guest, with the network open only while the dependencies are fetched.
 
 THIS ONE MAKES REAL REQUESTS, from the guest through the stack's proxy, with no credential of any kind: a few to the
 public crate registry (index.crates.io, static.crates.io), to fetch one tiny crate. run_all.py never runs it, and it
@@ -450,20 +450,20 @@ does nothing without --real-network.
 A sandbox starts on `deny-all`. The client opens the profile `deps-rust` (an allowlist of the registry's two hosts),
 the guest runs `cargo fetch`, the client cuts the sandbox back to `deny-all`, and the build runs offline: what is
 compiled and run has no network.
-    python3 scripts/recipes/06_rust_build_in_a_window.py --dir "$HOSTSIDE_HOLD_DIR" --real-network
+    python3 scripts/walkthroughs/06_rust_build_in_a_window.py --dir "$HOSTSIDE_HOLD_DIR" --real-network
 Needs the stack started with HOSTSIDE_HOLD_PROFILES=deps-rust HOSTSIDE_HOLD_MEM_MB_MAX=4096 HOSTSIDE_HOLD_DISK_MB_MAX=24576 (see the
-page); without them the recipe says so and skips.
+page); without them the walkthrough says so and skips.
 """
 import json
-from rlib import expect, failed, open_stack, request, say, skip
+from wlib import expect, failed, open_stack, request, say, skip
 
 stack = open_stack()
 status = stack.status()
 caps = status["caps"]
 if "deps-rust" not in status["profiles"] or caps["mem_mb_max"] < 4096 or caps["disk_mb_max"] < 24576:
-    skip("this stack has no profile `deps-rust`, or only small sandboxes: start it with HOSTSIDE_HOLD_PROFILES=deps-rust HOSTSIDE_HOLD_MEM_MB_MAX=4096 HOSTSIDE_HOLD_DISK_MB_MAX=24576 (docs/recipes.md, recipe 6)")
+    skip("this stack has no profile `deps-rust`, or only small sandboxes: start it with HOSTSIDE_HOLD_PROFILES=deps-rust HOSTSIDE_HOLD_MEM_MB_MAX=4096 HOSTSIDE_HOLD_DISK_MB_MAX=24576 (docs/walkthroughs.md, walkthrough 6)")
 if not stack.real_network:
-    skip("this recipe makes real requests to the public crate registry: to run it, add --real-network")
+    skip("this walkthrough makes real requests to the public crate registry: to run it, add --real-network")
 
 REGISTRY = "curl -sS -m 20 -o /dev/null -I https://index.crates.io/config.json"
 TINY = "cd /work/sandbox/tiny && "
@@ -476,7 +476,7 @@ def profile(sb, name):                                        # the client moves
 
 
 # The size of a real build (2 vCPUs, 4 GB, a 24 GB disk), and no grant at all: this sandbox needs no capability.
-with stack.sandbox(task="recipe-build", vcpus=2, mem_mb=4096, disk_mb=24576, timeout_ms=900000) as sb:
+with stack.sandbox(task="walkthrough-build", vcpus=2, mem_mb=4096, disk_mb=24576, timeout_ms=900000) as sb:
     code, _, err = sb.run("""cd /work/sandbox && cargo new -q tiny && cd tiny && echo 'itoa = "=1.0.1"' >> Cargo.toml &&
         echo 'fn main() { println!("built offline: {}", itoa::Buffer::new().format(6 * 7)); }' > src/main.rs""")
     expect(code == 0, "a new project with one dependency, the crate itoa", err[-200:])
@@ -501,7 +501,7 @@ with stack.sandbox(task="recipe-build", vcpus=2, mem_mb=4096, disk_mb=24576, tim
     say("  " + out.strip().splitlines()[-1])
 
     say("\nwhat is refused, and by whom (the broker):")
-    over = {"task": "recipe-too-big", "profile": "deny-all", "mem_mb": caps["mem_mb_max"] + 1}
+    over = {"task": "walkthrough-too-big", "profile": "deny-all", "mem_mb": caps["mem_mb_max"] + 1}
     st, h, out = request(stack.api_sock, "POST", "/v1/sandboxes", over)
     if st == 201:
         request(stack.api_sock, "DELETE", "/v1/sandboxes/" + json.loads(out)["name"])
@@ -518,7 +518,7 @@ proxy: the guest has no network device, and the proxy holds the profile's list (
 clamped. A window that is left open, by the broker's sweep: it cuts the sandbox back to `deny-all` at its next pass
 (every 120 s) once the window's time is up, counted from when the sandbox left `deny-all`, whatever is running, with
 a `warning` notice five minutes before and a `done` (`cut_network`) after ([SPEC.md](../SPEC.md), *Notices*); the
-recipe closes its own window and does not wait for that.
+walkthrough closes its own window and does not wait for that.
 
 **Limits.** An allowlist is not a closed network: while the window is open, anything in the sandbox that can reach
 an allowed host could carry the workspace out to it, so open it for the fetch and for nothing else. A client cannot
@@ -532,11 +532,11 @@ deployment lists its own in the broker's config.
 **What it shows.** A service that runs inside the guest, started by a command with `detach: true` and listening on
 the guest's own loopback: `python3 -m http.server` on `127.0.0.1:8080`, serving a file under `/work`. Nothing outside
 the guest can reach that port, and the guest's network is `deny-all`. A program on the host reaches it through the
-broker: `POST /v1/sandboxes/<name>/stream?port=8080` with `Connection: upgrade` and `Upgrade: hostside-stream` (the recipe still sends `sb-stream`, its old name, so it works
+broker: `POST /v1/sandboxes/<name>/stream?port=8080` with `Connection: upgrade` and `Upgrade: hostside-stream` (the walkthrough still sends `sb-stream`, its old name, so it works
 with a broker of the last release too) on the
 client's socket answers `101`, and from there the connection is raw bytes in both ways, one connection to the service.
-The recipe writes a plain HTTP/1.0 request to it, ends its half, and reads the answer with a bound on the bytes.
-Then a second service, on another port, that reads until EOF and answers with the count of bytes it read: the recipe
+The walkthrough writes a plain HTTP/1.0 request to it, ends its half, and reads the answer with a bound on the bytes.
+Then a second service, on another port, that reads until EOF and answers with the count of bytes it read: the walkthrough
 sends N bytes, ends its half, and expects N back, which shows that the client's half-close reached the service (the
 broker sends the guest a finish). Then [scripts/hostside_forward.py](../scripts/hostside_forward.py) listens on a socket of its
 own and opens a stream per connection, so an ordinary client (curl, a browser, a database client) uses the service
@@ -549,18 +549,18 @@ the guest (bash's `/dev/tcp`), not with a stream: a stream to a port nothing lis
 <!-- script: 07_reach_a_service_in_a_guest.py -->
 ```python
 #!/usr/bin/env python3
-"""Recipe 7: a host program reaches a service that runs inside a sandbox, which may be hostile.
+"""Walkthrough 7: a host program reaches a service that runs inside a sandbox, which may be hostile.
 
 The service is `python3 -m http.server` on the guest's own loopback (127.0.0.1:8080), started detached by a command,
 serving a file under /work. The host reaches it through the broker: POST /v1/sandboxes/<name>/stream?port=8080 with
 `Connection: upgrade` and `Upgrade: hostside-stream` (sent here as `sb-stream`, its old name, until the next release) on the client's socket answers 101, and from there the connection is raw
-bytes both ways, one connection to the service. The recipe writes a plain HTTP/1.0 GET to it and reads the answer with
+bytes both ways, one connection to the service. The walkthrough writes a plain HTTP/1.0 GET to it and reads the answer with
 a bound on the bytes (a stream is not byte-capped), then puts scripts/hostside_forward.py in front of the same service for an
 ordinary client. A second service, on another port, reads until EOF and answers with the count of bytes it read: the
-client's half-close has to travel (the broker sends the guest a finish), so the recipe sends N bytes, ends its half,
+client's half-close has to travel (the broker sends the guest a finish), so the walkthrough sends N bytes, ends its half,
 and expects N back, directly and through the forwarder. The sandbox is on deny-all, the default profile, with no
 grants: the service has the sandbox's network, which is none.
-    python3 scripts/recipes/07_reach_a_service_in_a_guest.py --dir "$HOSTSIDE_HOLD_DIR"
+    python3 scripts/walkthroughs/07_reach_a_service_in_a_guest.py --dir "$HOSTSIDE_HOLD_DIR"
 """
 import json
 import os
@@ -571,7 +571,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from rlib import Unix, expect, open_stack, request, say
+from wlib import Unix, expect, open_stack, request, say
 
 stack = open_stack()
 PORT, TEXT, LIMIT = 8080, "hello from inside the sandbox\n", 65536   # LIMIT: the most this client reads of a service it does not trust
@@ -664,7 +664,7 @@ def stop(p):
         p.wait()
 
 
-with stack.sandbox(task="recipe-service") as sb:                 # deny-all, the default profile, and no grants: the service has neither
+with stack.sandbox(task="walkthrough-service") as sb:                 # deny-all, the default profile, and no grants: the service has neither
     try:
         code, _, err = sb.run(f"mkdir -p /work/www && echo '{TEXT.strip()}' > /work/www/index.html")
         expect(code == 0, "a file goes under /work, for the service to serve", err[-200:])
@@ -790,10 +790,10 @@ guest's agent alone: it is never a socket of the runner's or the capability gate
 runner's own API socket, `/run/hostside-runner/api.sock`, for every create and call, a stream included; that is the road,
 not the target). Each stream is one connection to the service and holds one of the client's `long_calls_max` slots
 while it is open, so a client closes what it opens. A stream is not byte-capped (`stream_byte_cap` is for command
-output and file reads), so a client of a service it does not trust bounds what it reads itself, as the recipe does.
+output and file reads), so a client of a service it does not trust bounds what it reads itself, as the walkthrough does.
 Bytes from the client touch `last_used`, at most once every 30 s; bytes from the guest do not, and an open stream is
 not a call in progress for the idle rule, so a stream to a service that is not itself a running command (a boot
-daemon's) does not keep its sandbox alive by its talk alone (the recipe's services are detached commands, which are
+daemon's) does not keep its sandbox alive by its talk alone (the walkthrough's services are detached commands, which are
 running commands, and do). When the client ends its half, the broker sends the guest a finish and waits up to 30 s
 for the guest's half to finish, then resets and closes both. The service has the sandbox's network profile and
 grants, and nothing more: a hostile one reaches what `deny-all` allows, which is nothing, and whatever the client
@@ -802,8 +802,8 @@ uploaded, and may call the sandbox's grants (this sandbox has none).
 ## To come
 
 - The real code host with a list of repositories (`HOSTSIDE_HOLD_GH_REPO` takes one, or up to four, separated by commas):
-  no recipe yet. It cannot run on the stand-in, and every repository of the list is pushable under the prefix by any
+  no walkthrough yet. It cannot run on the stand-in, and every repository of the list is pushable under the prefix by any
   sandbox that holds `git.push`.
-- A shared branch for several sessions: no recipe yet. The guest's git helper refuses an unforced non-fast-forward
-  push ([cap.md](cap.md), *Git*), so a stale session is told `fetch first` or `non-fast-forward`; a recipe can show
+- A shared branch for several sessions: no walkthrough yet. The guest's git helper refuses an unforced non-fast-forward
+  push ([cap.md](cap.md), *Git*), so a stale session is told `fetch first` or `non-fast-forward`; a walkthrough can show
   that, and must say that a forced push is not stopped by the gateway.

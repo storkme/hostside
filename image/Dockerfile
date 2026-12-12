@@ -328,6 +328,6 @@ COPY --chmod=0755 hostside-agent /usr/local/bin/hostside-agent
 COPY --chmod=0755 git-remote-cap /usr/local/bin/git-remote-cap
 COPY --chmod=0755 hostside-gateway-relay /usr/local/bin/hostside-gateway-relay
 COPY --chmod=0755 hostside-pty /usr/local/bin/hostside-pty
-# compat(HS-36): the runner boots init=/usr/local/bin/sb-agent, and a recipe may call
+# compat(HS-36): the runner boots init=/usr/local/bin/sb-agent, and a client's script may call
 # sb-cap-relay; both names stay, as links, until the release that removes the old names.
 RUN ln -s hostside-agent /usr/local/bin/sb-agent && ln -s hostside-gateway-relay /usr/local/bin/sb-cap-relay

@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""Recipe 2: a host process uses a hosted MCP service through the gateway, holding no credential of the service's.
+"""Walkthrough 2: a host process uses a hosted MCP service through the gateway, holding no credential of the service's.
 
 The process on the host calls its own socket, `cap.sock`, as client `dev`. The capability `jira.mcp` is an
 `http_route` to the service; the gateway adds the bearer token, which is a file only it can read. Here the service
 is the stack's stand-in (scripts/mock_mcp.py). On a stack whose `jira.mcp` points at a real service (HOSTSIDE_HOLD_MCP_BASE)
-this recipe refuses to run (exit 2): it expects the stand-in's path and tools. The check for a real service is
+this walkthrough refuses to run (exit 2): it expects the stand-in's path and tools. The check for a real service is
 scripts/dev_stack_mcp_check.py --real-upstream.
-    python3 scripts/recipes/02_hosted_mcp_service.py --dir "$HOSTSIDE_HOLD_DIR"
+    python3 scripts/walkthroughs/02_hosted_mcp_service.py --dir "$HOSTSIDE_HOLD_DIR"
 """
 import json
-from rlib import STAND_IN_MCP, expect, open_stack, request, rpc, say, sse_json
+from wlib import STAND_IN_MCP, expect, open_stack, request, rpc, say, sse_json
 
 stack = open_stack()
 stack.only_stand_in(None, "jira.mcp", STAND_IN_MCP)          # asked of the gateway on the host's own socket, before any call
@@ -21,7 +21,7 @@ def call(doc=None, session=None, http="POST"):
     return request(stack.cap_sock, http, "/call/jira.mcp/v2/mcp", doc, headers)       # no Authorization header: none is held
 
 
-status, headers, body = call(rpc("initialize", 1, {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "recipe", "version": "0"}}))
+status, headers, body = call(rpc("initialize", 1, {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "walkthrough", "version": "0"}}))
 session = headers.get("mcp-session-id")
 expect(status == 200 and session, "initialize: a session id comes back", f"{status}")
 say("  server: " + sse_json(body)["result"]["serverInfo"]["name"])

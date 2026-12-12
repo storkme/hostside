@@ -1,9 +1,9 @@
-"""A tiny client for the held stack, for the recipes in docs/recipes.md. Standard library only.
+"""A tiny client for the held stack, for the walkthroughs in docs/walkthroughs.md. Standard library only.
 
-Not reading material: a recipe reads top to bottom without this. What is here is what any client
+Not reading material: a walkthrough reads top to bottom without this. What is here is what any client
 would write once: HTTP over a unix socket, a sandbox that is deleted when the block ends, a command in
 a guest, a call to a capability from a guest, a few lines that say `ok` or stop, and a small MCP server
-for a recipe to offer tools with.
+for a walkthrough to offer tools with.
 """
 import contextlib
 import http.client
@@ -22,7 +22,7 @@ GATEWAY_UID = 930000  # the gateway's uid in the held stack's container: what a 
 STAND_IN_CODE_HOST = "Code host: the stack's stand-in."
 STAND_IN_MODEL = "Model: the stack's stand-in."
 STAND_IN_MCP = "Upstream: the stack's stand-in."
-SKIPPED = 3  # a recipe's exit code for "this stack cannot run me" (the runner counts it as not a failure)
+SKIPPED = 3  # a walkthrough's exit code for "this stack cannot run me" (the runner counts it as not a failure)
 
 
 class Unix(http.client.HTTPConnection):
@@ -56,7 +56,7 @@ def say(text):
 
 
 def expect(cond, what, detail=""):
-    """`ok  <what>`, or `FAIL <what>` and the recipe stops with exit 1."""
+    """`ok  <what>`, or `FAIL <what>` and the walkthrough stops with exit 1."""
     print(("ok   " if cond else "FAIL ") + what + (f"  ({detail})" if detail and not cond else ""), flush=True)
     if not cond:
         sys.exit(1)
@@ -64,7 +64,7 @@ def expect(cond, what, detail=""):
 
 def failed(code):
     """A command that ran in the guest and exited non-zero. `None` is a command that never ran or never ended (the
-    broker did not answer 200, or sent no exit code): that is not a refusal, and no recipe counts it as one."""
+    broker did not answer 200, or sent no exit code): that is not a refusal, and no walkthrough counts it as one."""
     return isinstance(code, int) and code != 0
 
 
@@ -137,8 +137,8 @@ class Stack:
             request(self.api_sock, "DELETE", f"/v1/sandboxes/{sb.name}")
 
     def only_stand_in(self, sb, capability="git.fetch", word=STAND_IN_CODE_HOST):
-        """Stops the recipe unless the gateway itself says (GET /_grants, from the guest, or from the host's own socket
-        when `sb` is None) that this capability is on the stack's stand-in: the recipes push, open pull requests, call a
+        """Stops the walkthrough unless the gateway itself says (GET /_grants, from the guest, or from the host's own socket
+        when `sb` is None) that this capability is on the stack's stand-in: the walkthroughs push, open pull requests, call a
         hosted service and call a model, which only the stand-in may be sent."""
         if sb is None:
             so = request(self.cap_sock, "GET", "/_grants")[2]
@@ -149,11 +149,11 @@ class Stack:
         except (ValueError, KeyError, TypeError):
             d = ""
         if not (isinstance(d, str) and d.endswith(word)):
-            say(f"{capability} is not on the stack's stand-in (or the gateway did not say): this recipe would spend, publish or call a real service, so it stops here")
+            say(f"{capability} is not on the stack's stand-in (or the gateway did not say): this walkthrough would spend, publish or call a real service, so it stops here")
             sys.exit(2)
 
 
-# ---- a small MCP server to offer tools with (recipes 3 and 4) -------------------------------------------
+# ---- a small MCP server to offer tools with (walkthroughs 3 and 4) -------------------------------------------
 
 class ToolServer:
     """An MCP server (streamable HTTP, JSON replies) on a unix socket, for the gateway to forward to. `tools` is
@@ -178,7 +178,7 @@ class ToolServer:
                     return self.reply(403, {"error": "peer uid not admitted"})
                 m, p, rid = body.get("method"), body.get("params") or {}, body.get("id")
                 if m == "initialize":
-                    res = {"protocolVersion": "2025-03-26", "capabilities": {"tools": {}}, "serverInfo": {"name": "recipe-tools", "version": "0"}}
+                    res = {"protocolVersion": "2025-03-26", "capabilities": {"tools": {}}, "serverInfo": {"name": "walkthrough-tools", "version": "0"}}
                 elif m == "tools/list":
                     res = {"tools": [{"name": n, "description": f.__doc__ or n, "inputSchema": {"type": "object", "properties": {}}} for n, f in outer.tools.items()]}
                 elif m == "tools/call":
@@ -192,7 +192,7 @@ class ToolServer:
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(data)))
-                self.send_header("Mcp-Session-Id", "recipe-session")
+                self.send_header("Mcp-Session-Id", "walkthrough-session")
                 self.end_headers()
                 self.wfile.write(data)
 
@@ -200,7 +200,7 @@ class ToolServer:
             daemon_threads = True
 
         if os.path.lexists(path):
-            say(f"{path} exists: a server of yours may be on it; the recipe will not replace it")
+            say(f"{path} exists: a server of yours may be on it; the walkthrough will not replace it")
             sys.exit(2)
         self.server = Server(path, Handler)
         os.chmod(path, 0o666)  # the gateway connects as another uid; the directory is the wall, SO_PEERCRED the check
@@ -230,12 +230,12 @@ def sse_json(body):
 
 
 def open_stack():
-    """The stack named by --dir (default $HOSTSIDE_HOLD_DIR), the first thing every recipe does."""
+    """The stack named by --dir (default $HOSTSIDE_HOLD_DIR), the first thing every walkthrough does."""
     import argparse
     ap = argparse.ArgumentParser()
     # compat(HS-36): SB_HOLD_DIR is the old name of HOSTSIDE_HOLD_DIR; read second
     ap.add_argument("--dir", default=(os.environ.get("HOSTSIDE_HOLD_DIR") or os.environ.get("SB_HOLD_DIR", "")), help="the stack's HOSTSIDE_HOLD_DIR")
-    ap.add_argument("--real-network", action="store_true", help="recipe 6 only: yes, make real requests to the public crate registry")
+    ap.add_argument("--real-network", action="store_true", help="walkthrough 6 only: yes, make real requests to the public crate registry")
     a = ap.parse_args()
     stack = Stack(a.dir)
     stack.real_network = a.real_network

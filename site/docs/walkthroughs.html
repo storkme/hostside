@@ -3,14 +3,14 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Recipes · hostside</title>
+<title>Walkthroughs · hostside</title>
 <meta name="description" content="Seven short scripts, each against a local stack that holds stand-ins for everything real: no service account, no key, no network. Each one shows one">
-<link rel="canonical" href="https://hostside.dev/docs/recipes.html">
+<link rel="canonical" href="https://hostside.dev/docs/walkthroughs.html">
 <meta property="og:type" content="article">
 <meta property="og:site_name" content="hostside">
-<meta property="og:title" content="Recipes · hostside">
+<meta property="og:title" content="Walkthroughs · hostside">
 <meta property="og:description" content="Seven short scripts, each against a local stack that holds stand-ins for everything real: no service account, no key, no network. Each one shows one">
-<meta property="og:url" content="https://hostside.dev/docs/recipes.html">
+<meta property="og:url" content="https://hostside.dev/docs/walkthroughs.html">
 <meta property="og:image" content="https://hostside.dev/og.png">
 <meta property="og:image:type" content="image/png">
 <meta property="og:image:width" content="1200">
@@ -52,7 +52,7 @@
 <div class="nav-sec">
 <h2>Guides</h2>
 <ul>
-<li><a href="./recipes.html" aria-current="page">Recipes</a></li>
+<li><a href="./walkthroughs.html" aria-current="page">Walkthroughs</a></li>
 <li><a href="./config-cookbook.html">Config cookbook</a></li>
 </ul>
 </div>
@@ -89,42 +89,42 @@
   <main class="content" id="content">
     <article class="doc">
 <aside class="alpha-note" role="note"><strong>Alpha docs.</strong> This is alpha software. These pages have not been thoroughly reviewed yet, and they will change. Read the <a href="./security.html#known-gaps">known gaps</a> before you rely on it, or <a href="https://github.com/storkme/hostside/issues/new/choose">send feedback</a>.</aside>
-<h1 id="recipes-what-the-broker-and-its-gateway-do-by-running-them">Recipes: what the broker and its gateway do, by running them</h1>
+<h1 id="walkthroughs-what-the-broker-and-its-gateway-do-by-running-them">Walkthroughs: what the broker and its gateway do, by running them</h1>
 <p>Seven short scripts, each against a local stack that holds stand-ins for everything real: no service account, no key,
 no network. Each one shows one feature and what is refused, and by whom. The scripts are the page's
-source: <a href="https://github.com/storkme/hostside/blob/main/scripts/recipes/run_all.py">scripts/recipes/run_all.py</a> runs six of them, checks the page against all seven, and fails if one stops passing, or
+source: <a href="https://github.com/storkme/hostside/blob/main/scripts/walkthroughs/run_all.py">scripts/walkthroughs/run_all.py</a> runs six of them, checks the page against all seven, and fails if one stops passing, or
 if a script block below differs from its file. It is run by hand against a held stack; the prose between the blocks
-is not checked by anything. Recipe 6 is opt-in and apart: it makes real requests to the public crate registry,
+is not checked by anything. Walkthrough 6 is opt-in and apart: it makes real requests to the public crate registry,
 so <code>run_all.py</code> never runs it and it does nothing unless it is started on purpose.</p>
-<p>The names the recipes use (<code>jira.mcp</code>, <code>tools.mcp</code>, the grant sets <code>read</code>, <code>work</code>, <code>tools</code>, <code>think</code>, <code>agent</code>) are
+<p>The names the walkthroughs use (<code>jira.mcp</code>, <code>tools.mcp</code>, the grant sets <code>read</code>, <code>work</code>, <code>tools</code>, <code>think</code>, <code>agent</code>) are
 the held stack's own, not a recommended interface; a deployment names its own. The held stack itself is described in
 <a href="cap.html">cap.md</a> (<em>A local stack to develop a consumer against</em>).</p>
 <h2 id="before-you-start">Before you start</h2>
 <p>You need the built binaries and the guest image (see the README), Docker, and <code>/dev/kvm</code>. Start the stack in one
 terminal and leave it:</p>
-<pre tabindex="0"><code class="language-sh">mkdir -p <span class="hl-string">"</span><span class="hl-var">$HOME</span><span class="hl-string">/recipes-stack"</span>
-<span class="hl-keyword">export</span> <span class="hl-var">HOSTSIDE_HOLD_DIR</span><span class="hl-punct">=</span><span class="hl-var">$HOME</span>/recipes-stack          <span class="hl-comment"># an existing directory of yours, with no dev/ in it</span>
+<pre tabindex="0"><code class="language-sh">mkdir -p <span class="hl-string">"</span><span class="hl-var">$HOME</span><span class="hl-string">/walkthroughs-stack"</span>
+<span class="hl-keyword">export</span> <span class="hl-var">HOSTSIDE_HOLD_DIR</span><span class="hl-punct">=</span><span class="hl-var">$HOME</span>/walkthroughs-stack          <span class="hl-comment"># an existing directory of yours, with no dev/ in it</span>
 <span class="hl-var">HOSTSIDE_HOLD</span><span class="hl-punct">=</span><span class="hl-number">1</span> scripts/kvm_proof.sh
 </code></pre>
 <p>Run it from the repository root. It takes the binaries from <code>target/release</code> of the checkout (from
 <code>$CARGO_TARGET_DIR/release</code> if that is set) and the image from <code>image/out</code>; <code>HOSTSIDE_BIN_DIR</code> and <code>HOSTSIDE_IMAGE_DIR</code> name
 other places. Each of the three, where set, must be an absolute path (the directories are bind-mounted). <code>HOSTSIDE_HOLD_DIR</code> is an absolute path too, of the characters <code>A-Z a-z 0-9 . _ / + -</code> only. It prints
-<code>HELD-OPEN STACK: up</code> when it is ready, and stops when <code>touch $HOSTSIDE_HOLD_DIR/stop</code>. The recipes talk to
+<code>HELD-OPEN STACK: up</code> when it is ready, and stops when <code>touch $HOSTSIDE_HOLD_DIR/stop</code>. The walkthroughs talk to
 <code>$HOSTSIDE_HOLD_DIR/dev/api.sock</code> (the broker, as client <code>dev</code>), <code>dev/cap.sock</code> (the gateway, as the same caller) and
-<code>dev/tool.sock</code> (where a client offers its own tools). Run a recipe from the repository root, with the standard
+<code>dev/tool.sock</code> (where a client offers its own tools). Run a walkthrough from the repository root, with the standard
 library only:</p>
-<pre tabindex="0"><code class="language-sh">python3 scripts/recipes/01_publish_a_branch.py --dir <span class="hl-string">"</span><span class="hl-var">$HOSTSIDE_HOLD_DIR</span><span class="hl-string">"</span>
+<pre tabindex="0"><code class="language-sh">python3 scripts/walkthroughs/01_publish_a_branch.py --dir <span class="hl-string">"</span><span class="hl-var">$HOSTSIDE_HOLD_DIR</span><span class="hl-string">"</span>
 </code></pre>
-<p>or six of them together: <code>python3 scripts/recipes/run_all.py --dir "$HOSTSIDE_HOLD_DIR"</code>. Recipes 1, 2, 3, 5 and 7 need
-nothing more. Recipe 4 runs a model CLI in the guest, and needs the stack started with one more switch,
+<p>or six of them together: <code>python3 scripts/walkthroughs/run_all.py --dir "$HOSTSIDE_HOLD_DIR"</code>. Walkthroughs 1, 2, 3, 5 and 7 need
+nothing more. Walkthrough 4 runs a model CLI in the guest, and needs the stack started with one more switch,
 <code>HOSTSIDE_CLAUDE_BIN=$(readlink -f "$(command -v claude)")</code> (Anthropic's CLI, a native executable; the link is resolved
-because the file itself goes on a disk); without it recipe 4 prints why and is skipped, and recipe 5 uses the
-sets <code>read</code> and <code>work</code> in place of <code>think</code> and <code>agent</code>. Only one recipe should run at a time against a stack, and
-each deletes the sandbox it made. They share one small client, <a href="https://github.com/storkme/hostside/blob/main/scripts/recipes/rlib.py">rlib.py</a>, that is harness, not reading material; a recipe
+because the file itself goes on a disk); without it walkthrough 4 prints why and is skipped, and walkthrough 5 uses the
+sets <code>read</code> and <code>work</code> in place of <code>think</code> and <code>agent</code>. Only one walkthrough should run at a time against a stack, and
+each deletes the sandbox it made. They share one small client, <a href="https://github.com/storkme/hostside/blob/main/scripts/walkthroughs/wlib.py">wlib.py</a>, that is harness, not reading material; a walkthrough
 reads without it.</p>
-<p>Recipes 1, 2 and 4 end by saying what it would take to put a real service behind the same capability. These are
-switches of the stack, not of the recipe; the recipes refuse to push, open pull requests, call a hosted service or
-call a model unless the gateway says the service behind is the stand-in (they exit 2), because a recipe is not a
+<p>Walkthroughs 1, 2 and 4 end by saying what it would take to put a real service behind the same capability. These are
+switches of the stack, not of the walkthrough; the walkthroughs refuse to push, open pull requests, call a hosted service or
+call a model unless the gateway says the service behind is the stand-in (they exit 2), because a walkthrough is not a
 thing to run against a real repository.</p>
 <h2 id="1-a-sandbox-publishes-a-branch">1. A sandbox publishes a branch</h2>
 <p><strong>What it shows.</strong> A sandbox is a Firecracker guest with no network and no credential. It clones a repository,
@@ -134,20 +134,20 @@ which branches.</p>
 <p><strong>Start the stack:</strong> as above.</p>
 <!-- script: 01_publish_a_branch.py -->
 <pre tabindex="0"><code class="language-python"><span class="hl-comment">#!/usr/bin/env python3</span>
-<span class="hl-string">"""Recipe 1: a sandbox clones, commits, pushes a `bot/` branch and opens a pull request of its own.
+<span class="hl-string">"""Walkthrough 1: a sandbox clones, commits, pushes a `bot/` branch and opens a pull request of its own.
 
 The sandbox is a Firecracker guest with no network and no credential. Everything it does to the code host goes
 through the gateway, which holds the GitHub App key and decides what a call may do: here, one repository and
 branches under `bot/`.
-    python3 scripts/recipes/01_publish_a_branch.py --dir "$HOSTSIDE_HOLD_DIR"
+    python3 scripts/walkthroughs/01_publish_a_branch.py --dir "$HOSTSIDE_HOLD_DIR"
 """</span>
 <span class="hl-keyword">import</span> secrets
 <span class="hl-keyword">import</span> json
-<span class="hl-keyword">from</span> rlib <span class="hl-keyword">import</span> expect<span class="hl-punct">,</span> failed<span class="hl-punct">,</span> open_stack<span class="hl-punct">,</span> refusal<span class="hl-punct">,</span> say
+<span class="hl-keyword">from</span> wlib <span class="hl-keyword">import</span> expect<span class="hl-punct">,</span> failed<span class="hl-punct">,</span> open_stack<span class="hl-punct">,</span> refusal<span class="hl-punct">,</span> say
 
-REPO<span class="hl-punct">,</span> BRANCH <span class="hl-punct">=</span> <span class="hl-string">"test-org/test-repo"</span><span class="hl-punct">,</span> <span class="hl-string">"bot/recipe-"</span> <span class="hl-punct">+</span> secrets<span class="hl-punct">.</span>token_hex<span class="hl-punct">(</span><span class="hl-number">3</span><span class="hl-punct">)</span>
+REPO<span class="hl-punct">,</span> BRANCH <span class="hl-punct">=</span> <span class="hl-string">"test-org/test-repo"</span><span class="hl-punct">,</span> <span class="hl-string">"bot/walkthrough-"</span> <span class="hl-punct">+</span> secrets<span class="hl-punct">.</span>token_hex<span class="hl-punct">(</span><span class="hl-number">3</span><span class="hl-punct">)</span>
 stack <span class="hl-punct">=</span> open_stack<span class="hl-punct">(</span><span class="hl-punct">)</span>
-<span class="hl-keyword">with</span> stack<span class="hl-punct">.</span>sandbox<span class="hl-punct">(</span>task<span class="hl-punct">=</span><span class="hl-string">"recipe-publish"</span><span class="hl-punct">,</span> grant_set<span class="hl-punct">=</span><span class="hl-string">"work"</span><span class="hl-punct">)</span> <span class="hl-keyword">as</span> sb<span class="hl-punct">:</span>        <span class="hl-comment"># git.fetch, git.push, github.pr (and reads)</span>
+<span class="hl-keyword">with</span> stack<span class="hl-punct">.</span>sandbox<span class="hl-punct">(</span>task<span class="hl-punct">=</span><span class="hl-string">"walkthrough-publish"</span><span class="hl-punct">,</span> grant_set<span class="hl-punct">=</span><span class="hl-string">"work"</span><span class="hl-punct">)</span> <span class="hl-keyword">as</span> sb<span class="hl-punct">:</span>        <span class="hl-comment"># git.fetch, git.push, github.pr (and reads)</span>
     stack<span class="hl-punct">.</span>only_stand_in<span class="hl-punct">(</span>sb<span class="hl-punct">)</span>
     say<span class="hl-punct">(</span><span class="hl-string">f"grants: {sb.doc['grants']}"</span><span class="hl-punct">)</span>
 
@@ -155,13 +155,13 @@ stack <span class="hl-punct">=</span> open_stack<span class="hl-punct">(</span><
     expect<span class="hl-punct">(</span>code <span class="hl-punct">==</span> <span class="hl-number">0</span><span class="hl-punct">,</span> <span class="hl-string">"clone cap::github/"</span> <span class="hl-punct">+</span> REPO<span class="hl-punct">)</span>
     default <span class="hl-punct">=</span> out<span class="hl-punct">.</span>strip<span class="hl-punct">(</span><span class="hl-punct">)</span>
 
-    code<span class="hl-punct">,</span> out<span class="hl-punct">,</span> _ <span class="hl-punct">=</span> sb<span class="hl-punct">.</span>run<span class="hl-punct">(</span><span class="hl-string">f"""cd /work/sandbox/test-repo &amp;&amp; git checkout -q -b {BRANCH} &amp;&amp; echo hello &gt; recipe.txt &amp;&amp; git add recipe.txt &amp;&amp;
-        git -c user.name=recipe -c user.email=recipe@example.org commit -q -m 'a commit from recipe 1' &amp;&amp;
+    code<span class="hl-punct">,</span> out<span class="hl-punct">,</span> _ <span class="hl-punct">=</span> sb<span class="hl-punct">.</span>run<span class="hl-punct">(</span><span class="hl-string">f"""cd /work/sandbox/test-repo &amp;&amp; git checkout -q -b {BRANCH} &amp;&amp; echo hello &gt; walkthrough.txt &amp;&amp; git add walkthrough.txt &amp;&amp;
+        git -c user.name=walkthrough -c user.email=walkthrough@example.org commit -q -m 'a commit from walkthrough 1' &amp;&amp;
         git push --porcelain --no-verify -- cap::github/{REPO} {BRANCH}:refs/heads/{BRANCH}"""</span><span class="hl-punct">)</span>
     expect<span class="hl-punct">(</span>code <span class="hl-punct">==</span> <span class="hl-number">0</span> <span class="hl-keyword">and</span> <span class="hl-string">"[new branch]"</span> <span class="hl-keyword">in</span> out<span class="hl-punct">,</span> <span class="hl-string">f"push {BRANCH}"</span><span class="hl-punct">,</span> out<span class="hl-punct">[</span><span class="hl-punct">-</span><span class="hl-number">200</span><span class="hl-punct">:</span><span class="hl-punct">]</span><span class="hl-punct">)</span>
 
     status<span class="hl-punct">,</span> _<span class="hl-punct">,</span> body <span class="hl-punct">=</span> sb<span class="hl-punct">.</span>call<span class="hl-punct">(</span><span class="hl-string">"POST"</span><span class="hl-punct">,</span> <span class="hl-string">f"github.pr/repos/{REPO}/pulls"</span><span class="hl-punct">,</span>
-                              <span class="hl-punct">{</span><span class="hl-string">"title"</span><span class="hl-punct">:</span> <span class="hl-string">"A pull request from recipe 1"</span><span class="hl-punct">,</span> <span class="hl-string">"head"</span><span class="hl-punct">:</span> BRANCH<span class="hl-punct">,</span> <span class="hl-string">"base"</span><span class="hl-punct">:</span> default<span class="hl-punct">,</span> <span class="hl-string">"draft"</span><span class="hl-punct">:</span> <span class="hl-keyword">True</span><span class="hl-punct">}</span><span class="hl-punct">)</span>
+                              <span class="hl-punct">{</span><span class="hl-string">"title"</span><span class="hl-punct">:</span> <span class="hl-string">"A pull request from walkthrough 1"</span><span class="hl-punct">,</span> <span class="hl-string">"head"</span><span class="hl-punct">:</span> BRANCH<span class="hl-punct">,</span> <span class="hl-string">"base"</span><span class="hl-punct">:</span> default<span class="hl-punct">,</span> <span class="hl-string">"draft"</span><span class="hl-punct">:</span> <span class="hl-keyword">True</span><span class="hl-punct">}</span><span class="hl-punct">)</span>
     expect<span class="hl-punct">(</span>status <span class="hl-punct">==</span> <span class="hl-number">201</span><span class="hl-punct">,</span> <span class="hl-string">"open a pull request through github.pr"</span><span class="hl-punct">,</span> <span class="hl-string">f"{status} {body[:200]}"</span><span class="hl-punct">)</span>
     say<span class="hl-punct">(</span><span class="hl-string">"  -&gt; "</span> <span class="hl-punct">+</span> json<span class="hl-punct">.</span>loads<span class="hl-punct">(</span>body<span class="hl-punct">)</span><span class="hl-punct">[</span><span class="hl-string">"html_url"</span><span class="hl-punct">]</span> <span class="hl-punct">+</span> <span class="hl-string">" (the stand-in has no such page)"</span><span class="hl-punct">)</span>
 
@@ -182,7 +182,7 @@ never reached the code host (the push's listing of the remote's refs, which the 
 <p><strong>Limits.</strong> The stand-in's pull requests have GitHub's shape in the fields that matter, not all its fields. The gateway
 judges where a ref may move, not its history.</p>
 <p><strong>The real service.</strong> <code>HOSTSIDE_HOLD_GH_*</code> (an App's id, an installation, a key file, one repository or up to four, and
-optionally a branch prefix) puts a real code host behind the same capabilities; this recipe will then refuse to run.</p>
+optionally a branch prefix) puts a real code host behind the same capabilities; this walkthrough will then refuse to run.</p>
 <h2 id="2-a-host-caller-uses-a-hosted-mcp-service-holding-no-credential">2. A host caller uses a hosted MCP service, holding no credential</h2>
 <p><strong>What it shows.</strong> A process on the host, the caller, calls a hosted service speaking MCP (the streamable-HTTP
 transport) through the gateway: initialize, <code>tools/list</code>, one <code>tools/call</code>. The service's bearer token is a file only the
@@ -190,17 +190,17 @@ gateway reads; the caller sends none, and if it sends one of its own the gateway
 <p><strong>Start the stack:</strong> as above (the stand-in is <code>scripts/mock_mcp.py</code>).</p>
 <!-- script: 02_hosted_mcp_service.py -->
 <pre tabindex="0"><code class="language-python"><span class="hl-comment">#!/usr/bin/env python3</span>
-<span class="hl-string">"""Recipe 2: a host process uses a hosted MCP service through the gateway, holding no credential of the service's.
+<span class="hl-string">"""Walkthrough 2: a host process uses a hosted MCP service through the gateway, holding no credential of the service's.
 
 The process on the host calls its own socket, `cap.sock`, as client `dev`. The capability `jira.mcp` is an
 `http_route` to the service; the gateway adds the bearer token, which is a file only it can read. Here the service
 is the stack's stand-in (scripts/mock_mcp.py). On a stack whose `jira.mcp` points at a real service (HOSTSIDE_HOLD_MCP_BASE)
-this recipe refuses to run (exit 2): it expects the stand-in's path and tools. The check for a real service is
+this walkthrough refuses to run (exit 2): it expects the stand-in's path and tools. The check for a real service is
 scripts/dev_stack_mcp_check.py --real-upstream.
-    python3 scripts/recipes/02_hosted_mcp_service.py --dir "$HOSTSIDE_HOLD_DIR"
+    python3 scripts/walkthroughs/02_hosted_mcp_service.py --dir "$HOSTSIDE_HOLD_DIR"
 """</span>
 <span class="hl-keyword">import</span> json
-<span class="hl-keyword">from</span> rlib <span class="hl-keyword">import</span> STAND_IN_MCP<span class="hl-punct">,</span> expect<span class="hl-punct">,</span> open_stack<span class="hl-punct">,</span> request<span class="hl-punct">,</span> rpc<span class="hl-punct">,</span> say<span class="hl-punct">,</span> sse_json
+<span class="hl-keyword">from</span> wlib <span class="hl-keyword">import</span> STAND_IN_MCP<span class="hl-punct">,</span> expect<span class="hl-punct">,</span> open_stack<span class="hl-punct">,</span> request<span class="hl-punct">,</span> rpc<span class="hl-punct">,</span> say<span class="hl-punct">,</span> sse_json
 
 stack <span class="hl-punct">=</span> open_stack<span class="hl-punct">(</span><span class="hl-punct">)</span>
 stack<span class="hl-punct">.</span>only_stand_in<span class="hl-punct">(</span><span class="hl-keyword">None</span><span class="hl-punct">,</span> <span class="hl-string">"jira.mcp"</span><span class="hl-punct">,</span> STAND_IN_MCP<span class="hl-punct">)</span>          <span class="hl-comment"># asked of the gateway on the host's own socket, before any call</span>
@@ -212,7 +212,7 @@ ASK <span class="hl-punct">=</span> <span class="hl-punct">{</span><span class="
     <span class="hl-keyword">return</span> request<span class="hl-punct">(</span>stack<span class="hl-punct">.</span>cap_sock<span class="hl-punct">,</span> http<span class="hl-punct">,</span> <span class="hl-string">"/call/jira.mcp/v2/mcp"</span><span class="hl-punct">,</span> doc<span class="hl-punct">,</span> headers<span class="hl-punct">)</span>       <span class="hl-comment"># no Authorization header: none is held</span>
 
 
-status<span class="hl-punct">,</span> headers<span class="hl-punct">,</span> body <span class="hl-punct">=</span> call<span class="hl-punct">(</span>rpc<span class="hl-punct">(</span><span class="hl-string">"initialize"</span><span class="hl-punct">,</span> <span class="hl-number">1</span><span class="hl-punct">,</span> <span class="hl-punct">{</span><span class="hl-string">"protocolVersion"</span><span class="hl-punct">:</span> <span class="hl-string">"2025-03-26"</span><span class="hl-punct">,</span> <span class="hl-string">"capabilities"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span><span class="hl-punct">}</span><span class="hl-punct">,</span> <span class="hl-string">"clientInfo"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span><span class="hl-string">"name"</span><span class="hl-punct">:</span> <span class="hl-string">"recipe"</span><span class="hl-punct">,</span> <span class="hl-string">"version"</span><span class="hl-punct">:</span> <span class="hl-string">"0"</span><span class="hl-punct">}</span><span class="hl-punct">}</span><span class="hl-punct">)</span><span class="hl-punct">)</span>
+status<span class="hl-punct">,</span> headers<span class="hl-punct">,</span> body <span class="hl-punct">=</span> call<span class="hl-punct">(</span>rpc<span class="hl-punct">(</span><span class="hl-string">"initialize"</span><span class="hl-punct">,</span> <span class="hl-number">1</span><span class="hl-punct">,</span> <span class="hl-punct">{</span><span class="hl-string">"protocolVersion"</span><span class="hl-punct">:</span> <span class="hl-string">"2025-03-26"</span><span class="hl-punct">,</span> <span class="hl-string">"capabilities"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span><span class="hl-punct">}</span><span class="hl-punct">,</span> <span class="hl-string">"clientInfo"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span><span class="hl-string">"name"</span><span class="hl-punct">:</span> <span class="hl-string">"walkthrough"</span><span class="hl-punct">,</span> <span class="hl-string">"version"</span><span class="hl-punct">:</span> <span class="hl-string">"0"</span><span class="hl-punct">}</span><span class="hl-punct">}</span><span class="hl-punct">)</span><span class="hl-punct">)</span>
 session <span class="hl-punct">=</span> headers<span class="hl-punct">.</span>get<span class="hl-punct">(</span><span class="hl-string">"mcp-session-id"</span><span class="hl-punct">)</span>
 expect<span class="hl-punct">(</span>status <span class="hl-punct">==</span> <span class="hl-number">200</span> <span class="hl-keyword">and</span> session<span class="hl-punct">,</span> <span class="hl-string">"initialize: a session id comes back"</span><span class="hl-punct">,</span> <span class="hl-string">f"{status}"</span><span class="hl-punct">)</span>
 say<span class="hl-punct">(</span><span class="hl-string">"  server: "</span> <span class="hl-punct">+</span> sse_json<span class="hl-punct">(</span>body<span class="hl-punct">)</span><span class="hl-punct">[</span><span class="hl-string">"result"</span><span class="hl-punct">]</span><span class="hl-punct">[</span><span class="hl-string">"serverInfo"</span><span class="hl-punct">]</span><span class="hl-punct">[</span><span class="hl-string">"name"</span><span class="hl-punct">]</span><span class="hl-punct">)</span>
@@ -246,13 +246,13 @@ status<span class="hl-punct">,</span> _<span class="hl-punct">,</span> _ <span c
 expect<span class="hl-punct">(</span>status <span class="hl-keyword">in</span> <span class="hl-punct">(</span><span class="hl-number">200</span><span class="hl-punct">,</span> <span class="hl-number">204</span><span class="hl-punct">)</span><span class="hl-punct">,</span> <span class="hl-string">"DELETE ends the session"</span><span class="hl-punct">,</span> <span class="hl-string">f"{status}"</span><span class="hl-punct">)</span>
 </code></pre>
 <p><strong>What you see.</strong> A session id, the stand-in's tools, and the echo of the call. The gateway added the <code>Authorization</code>
-header; nothing in the recipe holds it.</p>
+header; nothing in the walkthrough holds it.</p>
 <p><strong>What is refused, and by whom.</strong> A <code>GET</code> on the route, by the gateway, because the capability lists <code>POST</code> and
 <code>DELETE</code>; a capability this caller was not granted, by the gateway, <code>not_granted</code>.</p>
 <p><strong>Limits.</strong> The gateway does not read MCP: it carries bytes, counts calls (not tokens or money), and cuts a call
 at 300 seconds. Filtering tools is the server's job, or the caller's.</p>
 <p><strong>The real service.</strong> <code>HOSTSIDE_HOLD_MCP_BASE</code>, <code>HOSTSIDE_HOLD_MCP_PATH</code> and <code>HOSTSIDE_HOLD_MCP_TOKEN_FILE</code> point <code>jira.mcp</code> at a
-hosted service with a token in a file. This recipe then refuses to run (exit 2), before it calls the service: it
+hosted service with a token in a file. This walkthrough then refuses to run (exit 2), before it calls the service: it
 expects the stand-in's path (<code>/v2/mcp</code>) and tools (<code>echo</code>, <code>whoami</code>).
 <code>scripts/dev_stack_mcp_check.py --real-upstream</code> is the check made for a real service.</p>
 <h2 id="3-a-client-offers-its-own-tools-to-its-sandboxes">3. A client offers its own tools to its sandboxes</h2>
@@ -262,15 +262,15 @@ calling (<code>Capability-Client</code>, <code>-Caller</code>, <code>-Name</code
 <p><strong>Start the stack:</strong> as above.</p>
 <!-- script: 03_own_tools_in_a_guest.py -->
 <pre tabindex="0"><code class="language-python"><span class="hl-comment">#!/usr/bin/env python3</span>
-<span class="hl-string">"""Recipe 3: a client offers its own tools to its sandboxes, and a guest uses them without reaching anything else.
+<span class="hl-string">"""Walkthrough 3: a client offers its own tools to its sandboxes, and a guest uses them without reaching anything else.
 
 The client (this process) listens on `tool.sock`. The capability `tools.mcp` is a `backend` on that socket: a guest's
 call reaches it through the gateway, which stamps who is calling (Capability-* headers) and is the one peer the
 server admits. The guest holds the grant set `tools`, which is that capability and nothing else.
-    python3 scripts/recipes/03_own_tools_in_a_guest.py --dir "$HOSTSIDE_HOLD_DIR"
+    python3 scripts/walkthroughs/03_own_tools_in_a_guest.py --dir "$HOSTSIDE_HOLD_DIR"
 """</span>
 <span class="hl-keyword">import</span> json
-<span class="hl-keyword">from</span> rlib <span class="hl-keyword">import</span> GATEWAY_UID<span class="hl-punct">,</span> ToolServer<span class="hl-punct">,</span> expect<span class="hl-punct">,</span> failed<span class="hl-punct">,</span> open_stack<span class="hl-punct">,</span> request<span class="hl-punct">,</span> rpc<span class="hl-punct">,</span> say<span class="hl-punct">,</span> sse_json
+<span class="hl-keyword">from</span> wlib <span class="hl-keyword">import</span> GATEWAY_UID<span class="hl-punct">,</span> ToolServer<span class="hl-punct">,</span> expect<span class="hl-punct">,</span> failed<span class="hl-punct">,</span> open_stack<span class="hl-punct">,</span> request<span class="hl-punct">,</span> rpc<span class="hl-punct">,</span> say<span class="hl-punct">,</span> sse_json
 
 stack <span class="hl-punct">=</span> open_stack<span class="hl-punct">(</span><span class="hl-punct">)</span>
 
@@ -287,7 +287,7 @@ stack <span class="hl-punct">=</span> open_stack<span class="hl-punct">(</span><
 
 tools <span class="hl-punct">=</span> ToolServer<span class="hl-punct">(</span>stack<span class="hl-punct">.</span>tool_sock<span class="hl-punct">,</span> <span class="hl-punct">{</span><span class="hl-string">"greet"</span><span class="hl-punct">:</span> greet<span class="hl-punct">,</span> <span class="hl-string">"whoami"</span><span class="hl-punct">:</span> whoami<span class="hl-punct">}</span><span class="hl-punct">,</span> allow_uids<span class="hl-punct">=</span><span class="hl-punct">[</span>GATEWAY_UID<span class="hl-punct">]</span><span class="hl-punct">)</span>
 <span class="hl-keyword">try</span><span class="hl-punct">:</span>
-    <span class="hl-keyword">with</span> stack<span class="hl-punct">.</span>sandbox<span class="hl-punct">(</span>task<span class="hl-punct">=</span><span class="hl-string">"recipe-tools"</span><span class="hl-punct">,</span> grant_set<span class="hl-punct">=</span><span class="hl-string">"tools"</span><span class="hl-punct">)</span> <span class="hl-keyword">as</span> sb<span class="hl-punct">:</span>
+    <span class="hl-keyword">with</span> stack<span class="hl-punct">.</span>sandbox<span class="hl-punct">(</span>task<span class="hl-punct">=</span><span class="hl-string">"walkthrough-tools"</span><span class="hl-punct">,</span> grant_set<span class="hl-punct">=</span><span class="hl-string">"tools"</span><span class="hl-punct">)</span> <span class="hl-keyword">as</span> sb<span class="hl-punct">:</span>
         say<span class="hl-punct">(</span><span class="hl-string">f"grants: {sb.doc['grants']}"</span><span class="hl-punct">)</span>
         mcp <span class="hl-punct">=</span> <span class="hl-keyword">lambda</span> doc<span class="hl-punct">:</span> sb<span class="hl-punct">.</span>call<span class="hl-punct">(</span><span class="hl-string">"POST"</span><span class="hl-punct">,</span> <span class="hl-string">"tools.mcp/mcp"</span><span class="hl-punct">,</span> doc<span class="hl-punct">,</span> <span class="hl-punct">[</span><span class="hl-string">"Accept: application/json, text/event-stream"</span><span class="hl-punct">]</span><span class="hl-punct">)</span>
 
@@ -315,7 +315,7 @@ tools <span class="hl-punct">=</span> ToolServer<span class="hl-punct">(</span>s
 </code></pre>
 <p><strong>What you see.</strong> The guest lists the client's two tools, and the server prints what the gateway stamped on a call:
 this sandbox's name, never anything the guest wrote.</p>
-<p><strong>What is refused, and by whom.</strong> The hosted service (recipe 2's), by the gateway: not in the guest's grants. The
+<p><strong>What is refused, and by whom.</strong> The hosted service (walkthrough 2's), by the gateway: not in the guest's grants. The
 internet, by the guest's profile: <code>deny-all</code>, so its proxy lets nothing out. Another process on the host that
 connects to <code>tool.sock</code>, by the client's own server, which reads the peer's uid from the socket and admits only the
 gateway.</p>
@@ -324,32 +324,32 @@ check is the uid, which is what makes it safe, not the file. A server whose dire
 <h2 id="4-a-model-cli-in-a-deny-all-guest">4. A model CLI in a deny-all guest</h2>
 <p><strong>What it shows.</strong> Anthropic's CLI runs in a guest with no network. Its model API is the capability <code>model.messages</code>:
 a route to the API with the key in a file only the gateway reads (the CLI is given a dummy, because it insists on
-one). Its MCP tools are recipe 3's, over a small relay inside the guest (<code>hostside-gateway-relay</code>, a TCP port that forwards to the
+one). Its MCP tools are walkthrough 3's, over a small relay inside the guest (<code>hostside-gateway-relay</code>, a TCP port that forwards to the
 guest's socket) because the CLI speaks HTTP to a URL, not to a socket.</p>
-<p><strong>Start the stack:</strong> with <code>HOSTSIDE_CLAUDE_BIN</code> (see <em>Before you start</em>). Without it the recipe prints a line that begins
+<p><strong>Start the stack:</strong> with <code>HOSTSIDE_CLAUDE_BIN</code> (see <em>Before you start</em>). Without it the walkthrough prints a line that begins
 <code>SKIP this stack has no grant set `agent` </code> and exits 3, which the runner counts as a skip.</p>
 <!-- script: 04_model_cli_in_a_guest.py -->
 <pre tabindex="0"><code class="language-python"><span class="hl-comment">#!/usr/bin/env python3</span>
-<span class="hl-string">"""Recipe 4: a model CLI in a deny-all guest, with the model API and the client's tools, and no key of its own.
+<span class="hl-string">"""Walkthrough 4: a model CLI in a deny-all guest, with the model API and the client's tools, and no key of its own.
 
 The guest runs Anthropic's CLI (the stack's HOSTSIDE_CLAUDE_BIN) against the gateway: `model.messages` is a route to the
 model API, with the API key in a file only the gateway reads (the CLI is given a dummy), and `tools.mcp` is the client's
-own tool server (recipe 3). Here the model is the stack's stand-in, which scripts one tool call and then repeats the
-tool's answer. On a stack started with HOSTSIDE_HOLD_MODEL_* (a real model API) this recipe refuses to run (exit 2): it
+own tool server (walkthrough 3). Here the model is the stack's stand-in, which scripts one tool call and then repeats the
+tool's answer. On a stack started with HOSTSIDE_HOLD_MODEL_* (a real model API) this walkthrough refuses to run (exit 2): it
 asserts the stand-in's echo and would spend money.
-    python3 scripts/recipes/04_model_cli_in_a_guest.py --dir "$HOSTSIDE_HOLD_DIR"
-Needs the stack started with HOSTSIDE_CLAUDE_BIN=&lt;the CLI's file&gt;; without it the recipe says so and skips.
+    python3 scripts/walkthroughs/04_model_cli_in_a_guest.py --dir "$HOSTSIDE_HOLD_DIR"
+Needs the stack started with HOSTSIDE_CLAUDE_BIN=&lt;the CLI's file&gt;; without it the walkthrough says so and skips.
 """</span>
 <span class="hl-keyword">import</span> json
-<span class="hl-keyword">from</span> rlib <span class="hl-keyword">import</span> GATEWAY_UID<span class="hl-punct">,</span> STAND_IN_MODEL<span class="hl-punct">,</span> ToolServer<span class="hl-punct">,</span> expect<span class="hl-punct">,</span> open_stack<span class="hl-punct">,</span> say<span class="hl-punct">,</span> skip
+<span class="hl-keyword">from</span> wlib <span class="hl-keyword">import</span> GATEWAY_UID<span class="hl-punct">,</span> STAND_IN_MODEL<span class="hl-punct">,</span> ToolServer<span class="hl-punct">,</span> expect<span class="hl-punct">,</span> open_stack<span class="hl-punct">,</span> say<span class="hl-punct">,</span> skip
 
 stack <span class="hl-punct">=</span> open_stack<span class="hl-punct">(</span><span class="hl-punct">)</span>
 <span class="hl-keyword">if</span> <span class="hl-string">"agent"</span> <span class="hl-keyword">not</span> <span class="hl-keyword">in</span> stack<span class="hl-punct">.</span>status<span class="hl-punct">(</span><span class="hl-punct">)</span><span class="hl-punct">[</span><span class="hl-string">"grant_sets"</span><span class="hl-punct">]</span><span class="hl-punct">:</span>
-    skip<span class="hl-punct">(</span><span class="hl-string">"this stack has no grant set `agent`: start it with HOSTSIDE_CLAUDE_BIN=&lt;the CLI's file&gt; (docs/recipes.md, recipe 4)"</span><span class="hl-punct">)</span>
+    skip<span class="hl-punct">(</span><span class="hl-string">"this stack has no grant set `agent`: start it with HOSTSIDE_CLAUDE_BIN=&lt;the CLI's file&gt; (docs/walkthroughs.md, walkthrough 4)"</span><span class="hl-punct">)</span>
 
 tools <span class="hl-punct">=</span> ToolServer<span class="hl-punct">(</span>stack<span class="hl-punct">.</span>tool_sock<span class="hl-punct">,</span> <span class="hl-punct">{</span><span class="hl-string">"whoami"</span><span class="hl-punct">:</span> <span class="hl-keyword">lambda</span> arguments<span class="hl-punct">,</span> who<span class="hl-punct">:</span> <span class="hl-string">"caller "</span> <span class="hl-punct">+</span> who<span class="hl-punct">[</span><span class="hl-string">"capability-caller"</span><span class="hl-punct">]</span> <span class="hl-punct">+</span> <span class="hl-string">", sandbox "</span> <span class="hl-punct">+</span> who<span class="hl-punct">[</span><span class="hl-string">"capability-sandbox"</span><span class="hl-punct">]</span><span class="hl-punct">}</span><span class="hl-punct">,</span> <span class="hl-punct">[</span>GATEWAY_UID<span class="hl-punct">]</span><span class="hl-punct">)</span>
 <span class="hl-keyword">try</span><span class="hl-punct">:</span>
-    <span class="hl-keyword">with</span> stack<span class="hl-punct">.</span>sandbox<span class="hl-punct">(</span>task<span class="hl-punct">=</span><span class="hl-string">"recipe-cli"</span><span class="hl-punct">,</span> grant_set<span class="hl-punct">=</span><span class="hl-string">"agent"</span><span class="hl-punct">,</span> mem_mb<span class="hl-punct">=</span><span class="hl-number">1024</span><span class="hl-punct">,</span> disk_mb<span class="hl-punct">=</span><span class="hl-number">2048</span><span class="hl-punct">,</span> vcpus<span class="hl-punct">=</span><span class="hl-number">2</span><span class="hl-punct">,</span> timeout_ms<span class="hl-punct">=</span><span class="hl-number">900000</span><span class="hl-punct">)</span> <span class="hl-keyword">as</span> sb<span class="hl-punct">:</span>
+    <span class="hl-keyword">with</span> stack<span class="hl-punct">.</span>sandbox<span class="hl-punct">(</span>task<span class="hl-punct">=</span><span class="hl-string">"walkthrough-cli"</span><span class="hl-punct">,</span> grant_set<span class="hl-punct">=</span><span class="hl-string">"agent"</span><span class="hl-punct">,</span> mem_mb<span class="hl-punct">=</span><span class="hl-number">1024</span><span class="hl-punct">,</span> disk_mb<span class="hl-punct">=</span><span class="hl-number">2048</span><span class="hl-punct">,</span> vcpus<span class="hl-punct">=</span><span class="hl-number">2</span><span class="hl-punct">,</span> timeout_ms<span class="hl-punct">=</span><span class="hl-number">900000</span><span class="hl-punct">)</span> <span class="hl-keyword">as</span> sb<span class="hl-punct">:</span>
         stack<span class="hl-punct">.</span>only_stand_in<span class="hl-punct">(</span>sb<span class="hl-punct">,</span> <span class="hl-string">"model.messages"</span><span class="hl-punct">,</span> STAND_IN_MODEL<span class="hl-punct">)</span>
         say<span class="hl-punct">(</span><span class="hl-string">f"grants: {sb.doc['grants']}"</span><span class="hl-punct">)</span>
         code<span class="hl-punct">,</span> out<span class="hl-punct">,</span> err <span class="hl-punct">=</span> sb<span class="hl-punct">.</span>run<span class="hl-punct">(</span><span class="hl-string">"mkdir -p /work/sandbox &amp;&amp; cp /opt/bundle/claude /work/sandbox/claude &amp;&amp; chmod 0755 /work/sandbox/claude &amp;&amp; HOME=/home/sandbox /work/sandbox/claude --version"</span><span class="hl-punct">,</span> <span class="hl-number">180000</span><span class="hl-punct">)</span>
@@ -380,9 +380,9 @@ prints it, and the client's server saw the call arrive from the gateway.</p>
 profile. The guest never held a key.</p>
 <p><strong>Limits.</strong> The gateway does not read a messages body, so it cannot hold a model to one name or tell a tool use from
 text: it counts calls and enforces body sizes. Say which model to use in the CLI's flags, and put the spend limit on the
-key. The recipe's model is a stand-in that scripts one tool use; it shows the plumbing, not a model.</p>
+key. The walkthrough's model is a stand-in that scripts one tool use; it shows the plumbing, not a model.</p>
 <p><strong>The real service.</strong> <code>HOSTSIDE_HOLD_MODEL_BASE</code>, <code>HOSTSIDE_HOLD_MODEL_KEY_FILE</code> and <code>HOSTSIDE_HOLD_MODEL_PER_DAY</code> put a real model API
-behind <code>model.messages</code>, with an API key in a file; this recipe will then refuse to run (exit 2), because it
+behind <code>model.messages</code>, with an API key in a file; this walkthrough will then refuse to run (exit 2), because it
 asserts the stand-in's scripted answer and would spend money. An API key is the one pattern shown here: do not run
 an agent that others can instruct on someone's personal or subscription credentials.</p>
 <h2 id="5-narrow-while-working-wider-to-publish">5. Narrow while working, wider to publish</h2>
@@ -391,34 +391,34 @@ use the client's tools and the model), but cannot push or open a pull request. W
 socket) widens that sandbox's grants with <code>PUT /v1/sandboxes/&lt;name&gt;/grants</code>, the sandbox pushes, and the client
 narrows it again. What a sandbox may do is whatever its grant set is at that moment, set from outside.</p>
 <p><strong>Start the stack:</strong> with <code>HOSTSIDE_CLAUDE_BIN</code>, the narrow set is <code>think</code> and the wide one <code>agent</code>; without it, <code>read</code> and <code>work</code>.
-The recipe prints which.</p>
+The walkthrough prints which.</p>
 <!-- script: 05_narrow_then_wide.py -->
 <pre tabindex="0"><code class="language-python"><span class="hl-comment">#!/usr/bin/env python3</span>
-<span class="hl-string">"""Recipe 5: narrow while working, wider to publish.
+<span class="hl-string">"""Walkthrough 5: narrow while working, wider to publish.
 
 A sandbox holds a small grant set while the client works in it: it can read the code host (and, on `think`, use the
 client's tools and the model), but cannot push or open a pull request. To publish, the client (the process that holds the broker's socket) widens the sandbox's
 grants with PUT /v1/sandboxes/&lt;name&gt;/grants, the sandbox pushes, and the client narrows it again. The sandbox never
 holds a credential, and what it may do is whatever the broker's grant sets say at that moment.
-    python3 scripts/recipes/05_narrow_then_wide.py --dir "$HOSTSIDE_HOLD_DIR"
+    python3 scripts/walkthroughs/05_narrow_then_wide.py --dir "$HOSTSIDE_HOLD_DIR"
 With HOSTSIDE_CLAUDE_BIN the narrow set is `think` (reads, the client's tools and the model) and the wide one `agent`; without it
-they are `read` and `work`. The recipe says which.
+they are `read` and `work`. The walkthrough says which.
 """</span>
 <span class="hl-keyword">import</span> secrets
-<span class="hl-keyword">from</span> rlib <span class="hl-keyword">import</span> expect<span class="hl-punct">,</span> failed<span class="hl-punct">,</span> open_stack<span class="hl-punct">,</span> refusal<span class="hl-punct">,</span> say
+<span class="hl-keyword">from</span> wlib <span class="hl-keyword">import</span> expect<span class="hl-punct">,</span> failed<span class="hl-punct">,</span> open_stack<span class="hl-punct">,</span> refusal<span class="hl-punct">,</span> say
 
 stack <span class="hl-punct">=</span> open_stack<span class="hl-punct">(</span><span class="hl-punct">)</span>
 sets <span class="hl-punct">=</span> stack<span class="hl-punct">.</span>status<span class="hl-punct">(</span><span class="hl-punct">)</span><span class="hl-punct">[</span><span class="hl-string">"grant_sets"</span><span class="hl-punct">]</span>
 narrow<span class="hl-punct">,</span> wide <span class="hl-punct">=</span> <span class="hl-punct">(</span><span class="hl-string">"think"</span><span class="hl-punct">,</span> <span class="hl-string">"agent"</span><span class="hl-punct">)</span> <span class="hl-keyword">if</span> <span class="hl-string">"think"</span> <span class="hl-keyword">in</span> sets <span class="hl-keyword">else</span> <span class="hl-punct">(</span><span class="hl-string">"read"</span><span class="hl-punct">,</span> <span class="hl-string">"work"</span><span class="hl-punct">)</span>
 say<span class="hl-punct">(</span><span class="hl-string">f"narrow = {narrow}, wide = {wide}"</span><span class="hl-punct">)</span>
-REPO<span class="hl-punct">,</span> BRANCH <span class="hl-punct">=</span> <span class="hl-string">"test-org/test-repo"</span><span class="hl-punct">,</span> <span class="hl-string">"bot/recipe5-"</span> <span class="hl-punct">+</span> secrets<span class="hl-punct">.</span>token_hex<span class="hl-punct">(</span><span class="hl-number">3</span><span class="hl-punct">)</span>
+REPO<span class="hl-punct">,</span> BRANCH <span class="hl-punct">=</span> <span class="hl-string">"test-org/test-repo"</span><span class="hl-punct">,</span> <span class="hl-string">"bot/walkthrough5-"</span> <span class="hl-punct">+</span> secrets<span class="hl-punct">.</span>token_hex<span class="hl-punct">(</span><span class="hl-number">3</span><span class="hl-punct">)</span>
 PUSH <span class="hl-punct">=</span> <span class="hl-string">f"cd /work/sandbox/test-repo &amp;&amp; git push --porcelain --no-verify -- cap::github/{REPO} HEAD:refs/heads/{BRANCH}"</span>
 
-<span class="hl-keyword">with</span> stack<span class="hl-punct">.</span>sandbox<span class="hl-punct">(</span>task<span class="hl-punct">=</span><span class="hl-string">"recipe-narrow"</span><span class="hl-punct">,</span> grant_set<span class="hl-punct">=</span>narrow<span class="hl-punct">)</span> <span class="hl-keyword">as</span> sb<span class="hl-punct">:</span>
+<span class="hl-keyword">with</span> stack<span class="hl-punct">.</span>sandbox<span class="hl-punct">(</span>task<span class="hl-punct">=</span><span class="hl-string">"walkthrough-narrow"</span><span class="hl-punct">,</span> grant_set<span class="hl-punct">=</span>narrow<span class="hl-punct">)</span> <span class="hl-keyword">as</span> sb<span class="hl-punct">:</span>
     stack<span class="hl-punct">.</span>only_stand_in<span class="hl-punct">(</span>sb<span class="hl-punct">)</span>
     expect<span class="hl-punct">(</span><span class="hl-string">"git.push"</span> <span class="hl-keyword">not</span> <span class="hl-keyword">in</span> sb<span class="hl-punct">.</span>doc<span class="hl-punct">[</span><span class="hl-string">"grants"</span><span class="hl-punct">]</span><span class="hl-punct">,</span> <span class="hl-string">f"on {narrow} the sandbox holds no git.push"</span><span class="hl-punct">,</span> str<span class="hl-punct">(</span>sb<span class="hl-punct">.</span>doc<span class="hl-punct">[</span><span class="hl-string">"grants"</span><span class="hl-punct">]</span><span class="hl-punct">)</span><span class="hl-punct">)</span>
     code<span class="hl-punct">,</span> _<span class="hl-punct">,</span> err <span class="hl-punct">=</span> sb<span class="hl-punct">.</span>run<span class="hl-punct">(</span><span class="hl-string">f"cd /work/sandbox &amp;&amp; git clone -q cap::github/{REPO} &amp;&amp; cd test-repo &amp;&amp; echo work &gt; notes.txt &amp;&amp; git add notes.txt &amp;&amp; "</span>
-                          <span class="hl-string">"git -c user.name=recipe -c user.email=recipe@example.org commit -q -m 'work done on the narrow set'"</span><span class="hl-punct">)</span>
+                          <span class="hl-string">"git -c user.name=walkthrough -c user.email=walkthrough@example.org commit -q -m 'work done on the narrow set'"</span><span class="hl-punct">)</span>
     expect<span class="hl-punct">(</span>code <span class="hl-punct">==</span> <span class="hl-number">0</span><span class="hl-punct">,</span> <span class="hl-string">"it can still clone and commit locally"</span><span class="hl-punct">,</span> err<span class="hl-punct">[</span><span class="hl-punct">-</span><span class="hl-number">200</span><span class="hl-punct">:</span><span class="hl-punct">]</span><span class="hl-punct">)</span>
 
     code<span class="hl-punct">,</span> _<span class="hl-punct">,</span> err <span class="hl-punct">=</span> sb<span class="hl-punct">.</span>run<span class="hl-punct">(</span>PUSH<span class="hl-punct">)</span>
@@ -451,25 +451,25 @@ guest's git helper refuses an unforced push that is not a fast-forward, as Git d
 honest client: the gateway judges where a ref may move, not its history, so a forced push, or a client that is not
 the helper, still moves a branch under the prefix. A branch that must not be rewound is protected at the code host.</p>
 <h2 id="6-a-rust-build-with-a-dependency-window-opt-in-real-network">6. A Rust build with a dependency window (opt-in: real network)</h2>
-<p><strong>This recipe makes real requests</strong>, from a guest through the stack's proxy, with no credential of any kind: a few
+<p><strong>This walkthrough makes real requests</strong>, from a guest through the stack's proxy, with no credential of any kind: a few
 to the public crate registry (<code>index.crates.io</code>, <code>static.crates.io</code>), to fetch one tiny crate. It is not part of
 <code>run_all.py</code>, and without <code>--real-network</code> it prints why and exits 3.</p>
 <p><strong>What it shows.</strong> A sandbox the size of a real build (2 vCPUs, 4 GB, a 24 GB disk) starts on <code>deny-all</code>. The client
 opens the profile <code>deps-rust</code>, an allowlist of the registry's two hosts, with <code>PUT /v1/sandboxes/&lt;name&gt;/profile</code>; the
 guest runs <code>cargo fetch</code>; the client cuts the sandbox back to <code>deny-all</code>; the build and the program run offline.
-The program is built and run after the cut. What the recipe does not show, because its one crate has no build
+The program is built and run after the cut. What the walkthrough does not show, because its one crate has no build
 script: <code>cargo fetch</code> only downloads, so a dependency's build script would first run in the build, after the cut too.</p>
 <p><strong>Start the stack:</strong> a stack of its own (stop the other first, or use another directory), with a profile and bigger
 sandboxes:</p>
 <pre tabindex="0"><code class="language-sh"><span class="hl-var">HOSTSIDE_HOLD_PROFILES</span><span class="hl-punct">=</span>deps-rust <span class="hl-var">HOSTSIDE_HOLD_PROFILE_OPEN_SECS</span><span class="hl-punct">=</span><span class="hl-number">1800</span> <span class="hl-var">HOSTSIDE_HOLD_MEM_MB_MAX</span><span class="hl-punct">=</span><span class="hl-number">4096</span> <span class="hl-var">HOSTSIDE_HOLD_DISK_MB_MAX</span><span class="hl-punct">=</span><span class="hl-number">24576</span> <span class="hl-var">HOSTSIDE_HOLD</span><span class="hl-punct">=</span><span class="hl-number">1</span> scripts/kvm_proof.sh
 </code></pre>
-<p>then <code>python3 scripts/recipes/06_rust_build_in_a_window.py --dir "$HOSTSIDE_HOLD_DIR" --real-network</code>. On a stack without
-these switches the recipe prints which are missing and exits 3. <code>HOSTSIDE_HOLD_PROFILE_OPEN_SECS</code> (301 to 86400; 900
-without it) is how long a sandbox may stay on a <code>deps-*</code> profile; the recipe needs seconds, a real project's fetch
+<p>then <code>python3 scripts/walkthroughs/06_rust_build_in_a_window.py --dir "$HOSTSIDE_HOLD_DIR" --real-network</code>. On a stack without
+these switches the walkthrough prints which are missing and exits 3. <code>HOSTSIDE_HOLD_PROFILE_OPEN_SECS</code> (301 to 86400; 900
+without it) is how long a sandbox may stay on a <code>deps-*</code> profile; the walkthrough needs seconds, a real project's fetch
 may need the longer window. The two sizes are ceilings for the client <code>dev</code>; a create still asks for what it wants.</p>
 <!-- script: 06_rust_build_in_a_window.py -->
 <pre tabindex="0"><code class="language-python"><span class="hl-comment">#!/usr/bin/env python3</span>
-<span class="hl-string">"""Recipe 6 (opt-in): a Rust build in a guest, with the network open only while the dependencies are fetched.
+<span class="hl-string">"""Walkthrough 6 (opt-in): a Rust build in a guest, with the network open only while the dependencies are fetched.
 
 THIS ONE MAKES REAL REQUESTS, from the guest through the stack's proxy, with no credential of any kind: a few to the
 public crate registry (index.crates.io, static.crates.io), to fetch one tiny crate. run_all.py never runs it, and it
@@ -478,20 +478,20 @@ does nothing without --real-network.
 A sandbox starts on `deny-all`. The client opens the profile `deps-rust` (an allowlist of the registry's two hosts),
 the guest runs `cargo fetch`, the client cuts the sandbox back to `deny-all`, and the build runs offline: what is
 compiled and run has no network.
-    python3 scripts/recipes/06_rust_build_in_a_window.py --dir "$HOSTSIDE_HOLD_DIR" --real-network
+    python3 scripts/walkthroughs/06_rust_build_in_a_window.py --dir "$HOSTSIDE_HOLD_DIR" --real-network
 Needs the stack started with HOSTSIDE_HOLD_PROFILES=deps-rust HOSTSIDE_HOLD_MEM_MB_MAX=4096 HOSTSIDE_HOLD_DISK_MB_MAX=24576 (see the
-page); without them the recipe says so and skips.
+page); without them the walkthrough says so and skips.
 """</span>
 <span class="hl-keyword">import</span> json
-<span class="hl-keyword">from</span> rlib <span class="hl-keyword">import</span> expect<span class="hl-punct">,</span> failed<span class="hl-punct">,</span> open_stack<span class="hl-punct">,</span> request<span class="hl-punct">,</span> say<span class="hl-punct">,</span> skip
+<span class="hl-keyword">from</span> wlib <span class="hl-keyword">import</span> expect<span class="hl-punct">,</span> failed<span class="hl-punct">,</span> open_stack<span class="hl-punct">,</span> request<span class="hl-punct">,</span> say<span class="hl-punct">,</span> skip
 
 stack <span class="hl-punct">=</span> open_stack<span class="hl-punct">(</span><span class="hl-punct">)</span>
 status <span class="hl-punct">=</span> stack<span class="hl-punct">.</span>status<span class="hl-punct">(</span><span class="hl-punct">)</span>
 caps <span class="hl-punct">=</span> status<span class="hl-punct">[</span><span class="hl-string">"caps"</span><span class="hl-punct">]</span>
 <span class="hl-keyword">if</span> <span class="hl-string">"deps-rust"</span> <span class="hl-keyword">not</span> <span class="hl-keyword">in</span> status<span class="hl-punct">[</span><span class="hl-string">"profiles"</span><span class="hl-punct">]</span> <span class="hl-keyword">or</span> caps<span class="hl-punct">[</span><span class="hl-string">"mem_mb_max"</span><span class="hl-punct">]</span> <span class="hl-punct">&lt;</span> <span class="hl-number">4096</span> <span class="hl-keyword">or</span> caps<span class="hl-punct">[</span><span class="hl-string">"disk_mb_max"</span><span class="hl-punct">]</span> <span class="hl-punct">&lt;</span> <span class="hl-number">24576</span><span class="hl-punct">:</span>
-    skip<span class="hl-punct">(</span><span class="hl-string">"this stack has no profile `deps-rust`, or only small sandboxes: start it with HOSTSIDE_HOLD_PROFILES=deps-rust HOSTSIDE_HOLD_MEM_MB_MAX=4096 HOSTSIDE_HOLD_DISK_MB_MAX=24576 (docs/recipes.md, recipe 6)"</span><span class="hl-punct">)</span>
+    skip<span class="hl-punct">(</span><span class="hl-string">"this stack has no profile `deps-rust`, or only small sandboxes: start it with HOSTSIDE_HOLD_PROFILES=deps-rust HOSTSIDE_HOLD_MEM_MB_MAX=4096 HOSTSIDE_HOLD_DISK_MB_MAX=24576 (docs/walkthroughs.md, walkthrough 6)"</span><span class="hl-punct">)</span>
 <span class="hl-keyword">if</span> <span class="hl-keyword">not</span> stack<span class="hl-punct">.</span>real_network<span class="hl-punct">:</span>
-    skip<span class="hl-punct">(</span><span class="hl-string">"this recipe makes real requests to the public crate registry: to run it, add --real-network"</span><span class="hl-punct">)</span>
+    skip<span class="hl-punct">(</span><span class="hl-string">"this walkthrough makes real requests to the public crate registry: to run it, add --real-network"</span><span class="hl-punct">)</span>
 
 REGISTRY <span class="hl-punct">=</span> <span class="hl-string">"curl -sS -m 20 -o /dev/null -I https://index.crates.io/config.json"</span>
 TINY <span class="hl-punct">=</span> <span class="hl-string">"cd /work/sandbox/tiny &amp;&amp; "</span>
@@ -504,7 +504,7 @@ NO <span class="hl-punct">=</span> <span class="hl-string">"response 403"</span>
 
 
 <span class="hl-comment"># The size of a real build (2 vCPUs, 4 GB, a 24 GB disk), and no grant at all: this sandbox needs no capability.</span>
-<span class="hl-keyword">with</span> stack<span class="hl-punct">.</span>sandbox<span class="hl-punct">(</span>task<span class="hl-punct">=</span><span class="hl-string">"recipe-build"</span><span class="hl-punct">,</span> vcpus<span class="hl-punct">=</span><span class="hl-number">2</span><span class="hl-punct">,</span> mem_mb<span class="hl-punct">=</span><span class="hl-number">4096</span><span class="hl-punct">,</span> disk_mb<span class="hl-punct">=</span><span class="hl-number">24576</span><span class="hl-punct">,</span> timeout_ms<span class="hl-punct">=</span><span class="hl-number">900000</span><span class="hl-punct">)</span> <span class="hl-keyword">as</span> sb<span class="hl-punct">:</span>
+<span class="hl-keyword">with</span> stack<span class="hl-punct">.</span>sandbox<span class="hl-punct">(</span>task<span class="hl-punct">=</span><span class="hl-string">"walkthrough-build"</span><span class="hl-punct">,</span> vcpus<span class="hl-punct">=</span><span class="hl-number">2</span><span class="hl-punct">,</span> mem_mb<span class="hl-punct">=</span><span class="hl-number">4096</span><span class="hl-punct">,</span> disk_mb<span class="hl-punct">=</span><span class="hl-number">24576</span><span class="hl-punct">,</span> timeout_ms<span class="hl-punct">=</span><span class="hl-number">900000</span><span class="hl-punct">)</span> <span class="hl-keyword">as</span> sb<span class="hl-punct">:</span>
     code<span class="hl-punct">,</span> _<span class="hl-punct">,</span> err <span class="hl-punct">=</span> sb<span class="hl-punct">.</span>run<span class="hl-punct">(</span><span class="hl-string">"""cd /work/sandbox &amp;&amp; cargo new -q tiny &amp;&amp; cd tiny &amp;&amp; echo 'itoa = "=1.0.1"' &gt;&gt; Cargo.toml &amp;&amp;
         echo 'fn main() { println!("built offline: {}", itoa::Buffer::new().format(6 * 7)); }' &gt; src/main.rs"""</span><span class="hl-punct">)</span>
     expect<span class="hl-punct">(</span>code <span class="hl-punct">==</span> <span class="hl-number">0</span><span class="hl-punct">,</span> <span class="hl-string">"a new project with one dependency, the crate itoa"</span><span class="hl-punct">,</span> err<span class="hl-punct">[</span><span class="hl-punct">-</span><span class="hl-number">200</span><span class="hl-punct">:</span><span class="hl-punct">]</span><span class="hl-punct">)</span>
@@ -529,7 +529,7 @@ NO <span class="hl-punct">=</span> <span class="hl-string">"response 403"</span>
     say<span class="hl-punct">(</span><span class="hl-string">"  "</span> <span class="hl-punct">+</span> out<span class="hl-punct">.</span>strip<span class="hl-punct">(</span><span class="hl-punct">)</span><span class="hl-punct">.</span>splitlines<span class="hl-punct">(</span><span class="hl-punct">)</span><span class="hl-punct">[</span><span class="hl-punct">-</span><span class="hl-number">1</span><span class="hl-punct">]</span><span class="hl-punct">)</span>
 
     say<span class="hl-punct">(</span><span class="hl-string">"\nwhat is refused, and by whom (the broker):"</span><span class="hl-punct">)</span>
-    over <span class="hl-punct">=</span> <span class="hl-punct">{</span><span class="hl-string">"task"</span><span class="hl-punct">:</span> <span class="hl-string">"recipe-too-big"</span><span class="hl-punct">,</span> <span class="hl-string">"profile"</span><span class="hl-punct">:</span> <span class="hl-string">"deny-all"</span><span class="hl-punct">,</span> <span class="hl-string">"mem_mb"</span><span class="hl-punct">:</span> caps<span class="hl-punct">[</span><span class="hl-string">"mem_mb_max"</span><span class="hl-punct">]</span> <span class="hl-punct">+</span> <span class="hl-number">1</span><span class="hl-punct">}</span>
+    over <span class="hl-punct">=</span> <span class="hl-punct">{</span><span class="hl-string">"task"</span><span class="hl-punct">:</span> <span class="hl-string">"walkthrough-too-big"</span><span class="hl-punct">,</span> <span class="hl-string">"profile"</span><span class="hl-punct">:</span> <span class="hl-string">"deny-all"</span><span class="hl-punct">,</span> <span class="hl-string">"mem_mb"</span><span class="hl-punct">:</span> caps<span class="hl-punct">[</span><span class="hl-string">"mem_mb_max"</span><span class="hl-punct">]</span> <span class="hl-punct">+</span> <span class="hl-number">1</span><span class="hl-punct">}</span>
     st<span class="hl-punct">,</span> h<span class="hl-punct">,</span> out <span class="hl-punct">=</span> request<span class="hl-punct">(</span>stack<span class="hl-punct">.</span>api_sock<span class="hl-punct">,</span> <span class="hl-string">"POST"</span><span class="hl-punct">,</span> <span class="hl-string">"/v1/sandboxes"</span><span class="hl-punct">,</span> over<span class="hl-punct">)</span>
     <span class="hl-keyword">if</span> st <span class="hl-punct">==</span> <span class="hl-number">201</span><span class="hl-punct">:</span>
         request<span class="hl-punct">(</span>stack<span class="hl-punct">.</span>api_sock<span class="hl-punct">,</span> <span class="hl-string">"DELETE"</span><span class="hl-punct">,</span> <span class="hl-string">"/v1/sandboxes/"</span> <span class="hl-punct">+</span> json<span class="hl-punct">.</span>loads<span class="hl-punct">(</span>out<span class="hl-punct">)</span><span class="hl-punct">[</span><span class="hl-string">"name"</span><span class="hl-punct">]</span><span class="hl-punct">)</span>
@@ -544,7 +544,7 @@ proxy: the guest has no network device, and the proxy holds the profile's list (
 clamped. A window that is left open, by the broker's sweep: it cuts the sandbox back to <code>deny-all</code> at its next pass
 (every 120 s) once the window's time is up, counted from when the sandbox left <code>deny-all</code>, whatever is running, with
 a <code>warning</code> notice five minutes before and a <code>done</code> (<code>cut_network</code>) after (<a href="spec.html">SPEC.md</a>, <em>Notices</em>); the
-recipe closes its own window and does not wait for that.</p>
+walkthrough closes its own window and does not wait for that.</p>
 <p><strong>Limits.</strong> An allowlist is not a closed network: while the window is open, anything in the sandbox that can reach
 an allowed host could carry the workspace out to it, so open it for the fetch and for nothing else. A client cannot
 renew a window, only cut it and open it again. Two guests may run at once, so the stack writes the runner a memory
@@ -555,11 +555,11 @@ deployment lists its own in the broker's config.</p>
 <p><strong>What it shows.</strong> A service that runs inside the guest, started by a command with <code>detach: true</code> and listening on
 the guest's own loopback: <code>python3 -m http.server</code> on <code>127.0.0.1:8080</code>, serving a file under <code>/work</code>. Nothing outside
 the guest can reach that port, and the guest's network is <code>deny-all</code>. A program on the host reaches it through the
-broker: <code>POST /v1/sandboxes/&lt;name&gt;/stream?port=8080</code> with <code>Connection: upgrade</code> and <code>Upgrade: hostside-stream</code> (the recipe still sends <code>sb-stream</code>, its old name, so it works
+broker: <code>POST /v1/sandboxes/&lt;name&gt;/stream?port=8080</code> with <code>Connection: upgrade</code> and <code>Upgrade: hostside-stream</code> (the walkthrough still sends <code>sb-stream</code>, its old name, so it works
 with a broker of the last release too) on the
 client's socket answers <code>101</code>, and from there the connection is raw bytes in both ways, one connection to the service.
-The recipe writes a plain HTTP/1.0 request to it, ends its half, and reads the answer with a bound on the bytes.
-Then a second service, on another port, that reads until EOF and answers with the count of bytes it read: the recipe
+The walkthrough writes a plain HTTP/1.0 request to it, ends its half, and reads the answer with a bound on the bytes.
+Then a second service, on another port, that reads until EOF and answers with the count of bytes it read: the walkthrough
 sends N bytes, ends its half, and expects N back, which shows that the client's half-close reached the service (the
 broker sends the guest a finish). Then <a href="https://github.com/storkme/hostside/blob/main/scripts/hostside_forward.py">scripts/hostside_forward.py</a> listens on a socket of its
 own and opens a stream per connection, so an ordinary client (curl, a browser, a database client) uses the service
@@ -569,18 +569,18 @@ the guest (bash's <code>/dev/tcp</code>), not with a stream: a stream to a port 
 <p><strong>Start the stack:</strong> as above.</p>
 <!-- script: 07_reach_a_service_in_a_guest.py -->
 <pre tabindex="0"><code class="language-python"><span class="hl-comment">#!/usr/bin/env python3</span>
-<span class="hl-string">"""Recipe 7: a host program reaches a service that runs inside a sandbox, which may be hostile.
+<span class="hl-string">"""Walkthrough 7: a host program reaches a service that runs inside a sandbox, which may be hostile.
 
 The service is `python3 -m http.server` on the guest's own loopback (127.0.0.1:8080), started detached by a command,
 serving a file under /work. The host reaches it through the broker: POST /v1/sandboxes/&lt;name&gt;/stream?port=8080 with
 `Connection: upgrade` and `Upgrade: hostside-stream` (sent here as `sb-stream`, its old name, until the next release) on the client's socket answers 101, and from there the connection is raw
-bytes both ways, one connection to the service. The recipe writes a plain HTTP/1.0 GET to it and reads the answer with
+bytes both ways, one connection to the service. The walkthrough writes a plain HTTP/1.0 GET to it and reads the answer with
 a bound on the bytes (a stream is not byte-capped), then puts scripts/hostside_forward.py in front of the same service for an
 ordinary client. A second service, on another port, reads until EOF and answers with the count of bytes it read: the
-client's half-close has to travel (the broker sends the guest a finish), so the recipe sends N bytes, ends its half,
+client's half-close has to travel (the broker sends the guest a finish), so the walkthrough sends N bytes, ends its half,
 and expects N back, directly and through the forwarder. The sandbox is on deny-all, the default profile, with no
 grants: the service has the sandbox's network, which is none.
-    python3 scripts/recipes/07_reach_a_service_in_a_guest.py --dir "$HOSTSIDE_HOLD_DIR"
+    python3 scripts/walkthroughs/07_reach_a_service_in_a_guest.py --dir "$HOSTSIDE_HOLD_DIR"
 """</span>
 <span class="hl-keyword">import</span> json
 <span class="hl-keyword">import</span> os
@@ -591,7 +591,7 @@ grants: the service has the sandbox's network, which is none.
 <span class="hl-keyword">import</span> sys
 <span class="hl-keyword">import</span> tempfile
 <span class="hl-keyword">import</span> time
-<span class="hl-keyword">from</span> rlib <span class="hl-keyword">import</span> Unix<span class="hl-punct">,</span> expect<span class="hl-punct">,</span> open_stack<span class="hl-punct">,</span> request<span class="hl-punct">,</span> say
+<span class="hl-keyword">from</span> wlib <span class="hl-keyword">import</span> Unix<span class="hl-punct">,</span> expect<span class="hl-punct">,</span> open_stack<span class="hl-punct">,</span> request<span class="hl-punct">,</span> say
 
 stack <span class="hl-punct">=</span> open_stack<span class="hl-punct">(</span><span class="hl-punct">)</span>
 PORT<span class="hl-punct">,</span> TEXT<span class="hl-punct">,</span> LIMIT <span class="hl-punct">=</span> <span class="hl-number">8080</span><span class="hl-punct">,</span> <span class="hl-string">"hello from inside the sandbox\n"</span><span class="hl-punct">,</span> <span class="hl-number">65536</span>   <span class="hl-comment"># LIMIT: the most this client reads of a service it does not trust</span>
@@ -684,7 +684,7 @@ while True:
         p<span class="hl-punct">.</span>wait<span class="hl-punct">(</span><span class="hl-punct">)</span>
 
 
-<span class="hl-keyword">with</span> stack<span class="hl-punct">.</span>sandbox<span class="hl-punct">(</span>task<span class="hl-punct">=</span><span class="hl-string">"recipe-service"</span><span class="hl-punct">)</span> <span class="hl-keyword">as</span> sb<span class="hl-punct">:</span>                 <span class="hl-comment"># deny-all, the default profile, and no grants: the service has neither</span>
+<span class="hl-keyword">with</span> stack<span class="hl-punct">.</span>sandbox<span class="hl-punct">(</span>task<span class="hl-punct">=</span><span class="hl-string">"walkthrough-service"</span><span class="hl-punct">)</span> <span class="hl-keyword">as</span> sb<span class="hl-punct">:</span>                 <span class="hl-comment"># deny-all, the default profile, and no grants: the service has neither</span>
     <span class="hl-keyword">try</span><span class="hl-punct">:</span>
         code<span class="hl-punct">,</span> _<span class="hl-punct">,</span> err <span class="hl-punct">=</span> sb<span class="hl-punct">.</span>run<span class="hl-punct">(</span><span class="hl-string">f"mkdir -p /work/www &amp;&amp; echo '{TEXT.strip()}' &gt; /work/www/index.html"</span><span class="hl-punct">)</span>
         expect<span class="hl-punct">(</span>code <span class="hl-punct">==</span> <span class="hl-number">0</span><span class="hl-punct">,</span> <span class="hl-string">"a file goes under /work, for the service to serve"</span><span class="hl-punct">,</span> err<span class="hl-punct">[</span><span class="hl-punct">-</span><span class="hl-number">200</span><span class="hl-punct">:</span><span class="hl-punct">]</span><span class="hl-punct">)</span>
@@ -807,10 +807,10 @@ guest's agent alone: it is never a socket of the runner's or the capability gate
 runner's own API socket, <code>/run/hostside-runner/api.sock</code>, for every create and call, a stream included; that is the road,
 not the target). Each stream is one connection to the service and holds one of the client's <code>long_calls_max</code> slots
 while it is open, so a client closes what it opens. A stream is not byte-capped (<code>stream_byte_cap</code> is for command
-output and file reads), so a client of a service it does not trust bounds what it reads itself, as the recipe does.
+output and file reads), so a client of a service it does not trust bounds what it reads itself, as the walkthrough does.
 Bytes from the client touch <code>last_used</code>, at most once every 30 s; bytes from the guest do not, and an open stream is
 not a call in progress for the idle rule, so a stream to a service that is not itself a running command (a boot
-daemon's) does not keep its sandbox alive by its talk alone (the recipe's services are detached commands, which are
+daemon's) does not keep its sandbox alive by its talk alone (the walkthrough's services are detached commands, which are
 running commands, and do). When the client ends its half, the broker sends the guest a finish and waits up to 30 s
 for the guest's half to finish, then resets and closes both. The service has the sandbox's network profile and
 grants, and nothing more: a hostile one reaches what <code>deny-all</code> allows, which is nothing, and whatever the client
@@ -818,10 +818,10 @@ uploaded, and may call the sandbox's grants (this sandbox has none).</p>
 <h2 id="to-come">To come</h2>
 <ul>
 <li>The real code host with a list of repositories (<code>HOSTSIDE_HOLD_GH_REPO</code> takes one, or up to four, separated by commas):
-no recipe yet. It cannot run on the stand-in, and every repository of the list is pushable under the prefix by any
+no walkthrough yet. It cannot run on the stand-in, and every repository of the list is pushable under the prefix by any
 sandbox that holds <code>git.push</code>.</li>
-<li>A shared branch for several sessions: no recipe yet. The guest's git helper refuses an unforced non-fast-forward
-push (<a href="cap.html">cap.md</a>, <em>Git</em>), so a stale session is told <code>fetch first</code> or <code>non-fast-forward</code>; a recipe can show
+<li>A shared branch for several sessions: no walkthrough yet. The guest's git helper refuses an unforced non-fast-forward
+push (<a href="cap.html">cap.md</a>, <em>Git</em>), so a stale session is told <code>fetch first</code> or <code>non-fast-forward</code>; a walkthrough can show
 that, and must say that a forced push is not stopped by the gateway.</li>
 </ul>
       <nav class="pager" aria-label="Adjacent pages">
@@ -829,7 +829,7 @@ that, and must say that a forced push is not stopped by the gateway.</li>
         <a class="next" href="./config-cookbook.html"><span>Next</span><strong>Config cookbook →</strong></a>
       </nav>
       <footer class="doc-foot">
-        Source: <a href="https://github.com/storkme/hostside/blob/main/docs/recipes.md">docs/recipes.md</a>
+        Source: <a href="https://github.com/storkme/hostside/blob/main/docs/walkthroughs.md">docs/walkthroughs.md</a>
       </footer>
     </article>
   </main>

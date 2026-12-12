@@ -52,7 +52,7 @@
 <div class="nav-sec">
 <h2>Guides</h2>
 <ul>
-<li><a href="./recipes.html">Recipes</a></li>
+<li><a href="./walkthroughs.html">Walkthroughs</a></li>
 <li><a href="./config-cookbook.html">Config cookbook</a></li>
 </ul>
 </div>
@@ -314,7 +314,7 @@ this client has no <code>default_grant_set</code>.</p>
 <pre tabindex="0"><code class="language-sh"><span class="hl-var">box</span><span class="hl-punct">=</span><span class="hl-punct">$(</span>sudo -u assistant hostside new --task pr --grant git.fetch --grant git.push --grant github.pr<span class="hl-punct">)</span>
 sudo -u assistant hostside run <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span> -- git clone cap::github/example-org/example-repo
 </code></pre>
-<p>Recipe 1 in <a href="recipes.html">recipes.md</a> runs the whole
+<p>Walkthrough 1 in <a href="walkthroughs.html">walkthroughs.md</a> runs the whole
 path, the refusals included.</p>
 <h2 id="4-a-model-cli-inside">4. A model CLI inside</h2>
 <p>A coding CLI runs in the sandbox with the network at <code>deny-all</code>. Its model
@@ -358,7 +358,7 @@ turns the route on:</p>
 </code></pre>
 <p>The grant has no scope: the route names no repository. What the client sets
 for each command — the relay, the base URL, a dummy key — is in
-<a href="config-cookbook.html">config-cookbook.md</a>, setup 4; recipe 4 runs it.</p>
+<a href="config-cookbook.html">config-cookbook.md</a>, setup 4; walkthrough 4 runs it.</p>
 <pre tabindex="0"><code class="language-sh"><span class="hl-var">box</span><span class="hl-punct">=</span><span class="hl-punct">$(</span>sudo -u assistant hostside new --task fix --grant model.messages<span class="hl-punct">)</span>
 sudo -u assistant hostside run <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span> -- sh -c <span class="hl-string">'cp /opt/bundle/claude /work/sandbox/claude &amp;&amp; chmod 0755 /work/sandbox/claude &amp;&amp; HOME=/home/sandbox /work/sandbox/claude --version'</span>
 sudo -u assistant hostside rm <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span>

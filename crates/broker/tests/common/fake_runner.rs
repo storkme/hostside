@@ -1068,10 +1068,13 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
             let Some(vm) = g.vms.get_mut(*id) else {
                 return refuse(StatusCode::NOT_FOUND, "not_found", "no such guest");
             };
-            // As the real runner: a deadline is taken on a guest that has ended too, and kept in
-            // its record (runtime.rs `set_deadline`); the broker must not count on a refusal.
+            // As the real runner (runtime.rs `set_deadline`): a deadline in the past first, then
+            // only a running guest's deadline moves, and nothing is kept on any other.
             if deadline_ms <= t {
                 return refuse(StatusCode::BAD_REQUEST, "bad_request", "the deadline is in the past");
+            }
+            if vm.state != "running" {
+                return refuse(StatusCode::CONFLICT, "conflict", &format!("the guest is {}", vm.state));
             }
             // From the session's own start, as the runner's `check_lifetime`
             // (`session_start_ms`, falling back to the boot's end).

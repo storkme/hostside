@@ -220,6 +220,13 @@ async fn create_stop_start_delete() {
     assert_eq!(rt.slots_held(), vec![None, None]);
     let (status, _, body) = http(&sock, "POST", "/v1/vms/v-1/stop", None, &[]);
     assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (409, "conflict"));
+    // a stopped guest's deadline does not move: refused, and nothing kept in its record
+    let kept = get(&sock, "v-1")["deadline_ms"].clone();
+    let other = kept.as_i64().unwrap() + 60_000;
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-1/deadline", Some(&format!(r#"{{"deadline_ms":{other}}}"#)), &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (409, "conflict"));
+    assert!(String::from_utf8_lossy(&body).contains("the guest is stopped"), "{}", String::from_utf8_lossy(&body));
+    assert_eq!(get(&sock, "v-1")["deadline_ms"], kept, "a refused deadline was kept");
 
     // list
     let (status, _, body) = http(&sock, "GET", "/v1/vms", None, &[]);
@@ -2700,6 +2707,19 @@ async fn a_stop_ends_a_session_whose_stop_stopped_half_way() {
     assert_eq!((v["state"].as_str().unwrap(), v["last_end"]["reason"].as_str().unwrap()), ("stopped", "killed"), "{v}");
     wait_slots(&rt, &[None, None]).await;
     assert_eq!((fake.alive(), fake.state.finishes.load(Ordering::SeqCst)), (0, 1));
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stopping_guest_s_deadline_does_not_move() {
+    let (_dir, _rt, _fake, server, sock) = a_stop_that_stopped_half_way("half-stop-move", now_ms() + 60_000).await;
+    let kept = get(&sock, "v-1")["deadline_ms"].clone();
+    let other = kept.as_i64().unwrap() + 60_000;
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-1/deadline", Some(&format!(r#"{{"deadline_ms":{other}}}"#)), &[]);
+    assert_eq!(status, 409, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(json(&body)["error"]["code"], "conflict");
+    assert!(String::from_utf8_lossy(&body).contains("the guest is stopping"), "{}", String::from_utf8_lossy(&body));
+    assert_eq!(get(&sock, "v-1")["deadline_ms"], kept, "a refused deadline was kept");
     server.abort();
 }
 

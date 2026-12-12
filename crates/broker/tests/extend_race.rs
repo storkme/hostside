@@ -72,8 +72,8 @@ async fn an_extend_whose_sandbox_is_stopped_while_its_body_arrives_is_not_runnin
 #[tokio::test]
 async fn an_extend_of_a_guest_that_ended_under_the_broker_is_not_running() {
     // The guest ends (its runner crashed it) before the broker's sweep has seen it: the row
-    // still says running, and the runner takes the deadline all the same (the guest's record
-    // keeps it), so the broker's own check on the answer is what refuses.
+    // still says running, and the runner refuses the deadline (conflict: the guest is not
+    // running), which the broker answers as not running.
     let h = start().await;
     let name = h.create("chatbot-a", json!({"timeout_ms": 60_000})).await;
     let was = h.sql::<i64>("SELECT expires_ms FROM sandboxes");
@@ -169,7 +169,7 @@ async fn a_live_session_at_its_maximum_lifetime_still_gets_the_lifetime_quota() 
 
 #[tokio::test]
 async fn an_extend_of_a_stopping_guest_is_not_running_and_the_expiry_is_unchanged() {
-    // The guest is stopping: the runner would take a deadline on it, and the row would store it.
+    // The guest is stopping: the runner refuses the deadline, and neither side stores it.
     let h = start().await;
     let name = h.create("chatbot-a", json!({"timeout_ms": 60_000})).await;
     let was = h.sql::<i64>(&format!("SELECT expires_ms FROM sandboxes WHERE name = '{name}'"));
@@ -181,6 +181,8 @@ async fn an_extend_of_a_stopping_guest_is_not_running_and_the_expiry_is_unchange
     assert_eq!(r.code(), "broker_not_running", "{}", r.json());
     assert_eq!(extends_audited(&h), audited, "an extend that did not happen was audited");
     assert_eq!(h.sql::<i64>(&format!("SELECT expires_ms FROM sandboxes WHERE name = '{name}'")), was, "the expiry moved");
+    // The runner refused it too: its own record kept the deadline it had.
+    assert_eq!(h.fake.lock().unwrap().vms[&vm].deadline_ms, Some(was), "the runner kept a refused deadline");
 }
 
 #[tokio::test]

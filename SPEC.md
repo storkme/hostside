@@ -793,7 +793,7 @@ How the runner's and the agent's words map:
 
 | from | code | → `/v1` |
 |---|---|---|
-| runner | `bad_request`, `exists`, `conflict` | `broker_internal` (the broker built a bad call), logged; `conflict` on `open` (the guest is not running) is `broker_not_running` |
+| runner | `bad_request`, `exists`, `conflict` | `broker_internal` (the broker built a bad call), logged; `conflict` on `open` or on an extend's deadline (the guest is not running) is `broker_not_running` |
 | runner | `not_found` | the row `gone` (with the sweep's notice), then `broker_not_found`. At a console read the row is left as it is: `broker_logs_gone` while its `logs_until` is to come, `broker_not_found` for a sandbox gone or deleted, else `broker_upstream` with the runner's 404 and `not_found` (a runner from before the console call answers every guest so; the sweep finds a guest that is really gone). At a network read likewise, except that within its `logs_until` the row's own copy answers, and a sandbox still `starting` has no counts yet |
 | runner | `limit` | `broker_quota`, `cap: "capacity"` |
 | runner | `too_long` (a deadline past the host's `max_lifetime_secs` after the session's start: a create's or a resume's, extends included) | `broker_bad_request`, "this host allows at most N min per session (the runner's max_lifetime_secs); ask a shorter --timeout or extend less"; of the runner's message only its number is read, for N |

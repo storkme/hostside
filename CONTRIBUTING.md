@@ -4,6 +4,23 @@ hostside is alpha and maintained by one person, so a review or a reply
 may be slow. Open an issue before a large change, so that the work is not
 wasted on a design that does not fit.
 
+## Simple, honest contracts
+
+hostside is something to build on, and that is much easier when what it
+promises is simple and easy to reason about. This holds for every contract it
+offers: the HTTP API, the config, the CLI and what a guest sees, and the
+routes between its own parts, such as the runner's API.
+
+- A request that will not be acted on is refused, with a reason. It is not
+  accepted and then ignored, stored where nothing uses it, or done in part.
+- One situation gets one answer, whichever way it is reached.
+- The documents say what the code does. Where they differ, one of them is a
+  bug.
+
+When a fix can be made at the caller or as a cleaner contract at the source,
+prefer the contract. If that is not worth doing now, open an issue for it
+rather than leaving it as it is.
+
 ## Tests
 
 ```sh

@@ -1160,7 +1160,12 @@ impl Runtime {
     /// The task's and the deadline's way in: takes the turn, ends the guest if it runs. Says
     /// so when it did (the log's word for what happened) and stays silent when another call
     /// had ended the guest already.
-    async fn end_if_running(&self, guest: &Arc<Guest>, live: &Arc<Live>, trigger: Trigger) {
+    ///
+    /// False only when the trigger is the deadline and, with the turn in hand, the session is
+    /// still the guest's live one and its deadline no longer past: a `set_deadline` that held
+    /// the turn when the old one came moved it, and its answer holds. The task waits on for the
+    /// new one. An end that stopped half-way (the session in `ending`) is finished regardless.
+    async fn end_if_running(&self, guest: &Arc<Guest>, live: &Arc<Live>, trigger: Trigger) -> bool {
         // The turn alone, not `turn_of`: the session is the check here, and a live session is
         // ended (H-7) whatever the map holds.
         let _turn = guest.turn.lock().await;
@@ -1170,7 +1175,11 @@ impl Runtime {
         // and the deadline (H-7) and the process's own end finish what it began.
         let current = guest.live().or_else(|| guest.ending());
         if !current.as_ref().map(|l| Arc::ptr_eq(l, live)).unwrap_or(false) {
-            return;
+            return true;
+        }
+        let still_live = guest.live().is_some_and(|l| Arc::ptr_eq(&l, live));
+        if trigger == Trigger::Deadline && still_live && *live.deadline.borrow() > Instant::now() {
+            return false;
         }
         {
             if trigger == Trigger::Crash {
@@ -1178,6 +1187,7 @@ impl Runtime {
             }
             self.end(guest, trigger).await;
         }
+        true
     }
 
     pub async fn stop(&self, id: &str) -> Result<GuestView, ApiError> {
@@ -1387,6 +1397,12 @@ impl Runtime {
         let guest = self.get(id)?;
         let at = Self::deadline_at(deadline_ms)?;
         let _turn = self.turn_of(&guest).await?;
+        // Only a running guest's deadline moves. Every end (a stop, a delete, the deadline, a
+        // crash) holds the turn, so the state cannot change under this call; any other state is
+        // refused and nothing is kept: a start sends its own deadline.
+        if guest.state() != State::Running {
+            return Err(ApiError::conflict(format!("the guest is {}", state_word(guest.state()))));
+        }
         self.check_lifetime(deadline_ms, guest.meta().session_start_ms)?;
         guest.update(|m| m.deadline_ms = Some(deadline_ms));
         guest.persist();
@@ -1766,8 +1782,11 @@ async fn guest_task(rt: Arc<Runtime>, guest: Arc<Guest>, live: Arc<Live>, mut de
                 let now = Instant::now();
                 if now >= deadline {
                     tracing::info!(id = %guest.id, "the deadline came");
-                    rt.end_if_running(&guest, &live, Trigger::Deadline).await;
-                    return;
+                    if rt.end_if_running(&guest, &live, Trigger::Deadline).await {
+                        return;
+                    }
+                    tracing::info!(id = %guest.id, "the deadline had moved while it waited for the turn");
+                    continue;
                 }
                 if now >= next_sample {
                     if let Some(cpu) = live.handle.cpu_usec() {
@@ -1947,6 +1966,92 @@ mod tests {
         assert_eq!(watcher.join().unwrap(), 0, "a growth was counted, then not, then counted again");
         assert_eq!(*rt.reserved.lock().unwrap(), 0);
         assert_eq!(rt.disks_bytes(), 2000 << 20);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_deadline_moved_while_the_old_one_waited_for_the_turn_holds() {
+        // The old deadline comes while a `set_deadline` holds the guest's turn. That call is
+        // answered with the new deadline, so the task, once the turn is its own, must not end
+        // the guest; the new deadline still does.
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Arc::new(Config::for_tests(dir.path().to_path_buf(), dir.path().join("api.sock"), Default::default()));
+        let rt = Runtime::new(cfg, Arc::new(crate::launcher::FakeLauncher::new()), None);
+        rt.reconcile();
+        let req = CreateReq {
+            id: "g".into(),
+            vcpus: 1,
+            mem_mib: 512,
+            disk: DiskSpec::New(64),
+            policy: Policy::default(),
+            deadline_ms: now_ms() + 600,
+            daemon_entrypoint: None,
+            bundle: None,
+            cap_enabled: false,
+            principal: None,
+            grants: serde_json::Value::Null,
+        };
+        rt.create(req).await.unwrap();
+        let guest = rt.get("g").unwrap();
+        let held = guest.turn.lock().await;
+        // The old deadline passes; the task waits for the turn.
+        tokio::time::sleep(Duration::from_millis(1_200)).await;
+        assert_eq!(guest.state(), State::Running);
+        // What `set_deadline` does with the turn in hand.
+        let later = now_ms() + 60_000;
+        guest.update(|m| m.deadline_ms = Some(later));
+        let _ = guest.live().unwrap().deadline.send(Runtime::deadline_at(later).unwrap());
+        drop(held);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(guest.state(), State::Running, "ended on a deadline that had moved");
+        // The task waits on: the new deadline, moved near, ends it.
+        rt.set_deadline("g", now_ms() + 300).await.unwrap();
+        let t0 = Instant::now();
+        while guest.state() != State::Stopped {
+            assert!(t0.elapsed() < Duration::from_secs(15), "the new deadline did not end it");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(serde_json::to_value(guest.view()).unwrap()["last_end"]["reason"], "deadline");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_moved_deadline_does_not_leave_an_end_that_stopped_half_way_waiting() {
+        // As above, but before the task has the turn a stop begins and stops half-way: the
+        // session is in `ending`, the record `stopping`. The task finishes that end at once
+        // (H-7), however far the deadline moved.
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Arc::new(Config::for_tests(dir.path().to_path_buf(), dir.path().join("api.sock"), Default::default()));
+        let rt = Runtime::new(cfg, Arc::new(crate::launcher::FakeLauncher::new()), None);
+        rt.reconcile();
+        let req = CreateReq {
+            id: "g".into(),
+            vcpus: 1,
+            mem_mib: 512,
+            disk: DiskSpec::New(64),
+            policy: Policy::default(),
+            deadline_ms: now_ms() + 600,
+            daemon_entrypoint: None,
+            bundle: None,
+            cap_enabled: false,
+            principal: None,
+            grants: serde_json::Value::Null,
+        };
+        rt.create(req).await.unwrap();
+        let guest = rt.get("g").unwrap();
+        let held = guest.turn.lock().await;
+        tokio::time::sleep(Duration::from_millis(1_200)).await;
+        let later = now_ms() + 60_000;
+        guest.update(|m| m.deadline_ms = Some(later));
+        let live = guest.live().unwrap();
+        let _ = live.deadline.send(Runtime::deadline_at(later).unwrap());
+        // What `end` does first, and a stop cut off there leaves.
+        *guest.ending.lock().unwrap() = Some((guest.live.lock().unwrap().take().unwrap(), None));
+        guest.update(|m| m.state = State::Stopping);
+        drop(held);
+        let t0 = Instant::now();
+        while guest.state() != State::Stopped {
+            assert!(t0.elapsed() < Duration::from_secs(15), "the end that stopped half-way was left until the moved deadline");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

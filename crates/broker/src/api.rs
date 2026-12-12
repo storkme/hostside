@@ -1176,8 +1176,8 @@ async fn sandbox_op(
                 BrokerError::upstream("the runner didn't say when the session started or times out")
             })?;
             // The guest's deadline passed before the sweep marked the row: the session has
-            // ended. Ask the runner nothing: it would take the new deadline onto the ended
-            // guest's record, which is not an extend.
+            // ended, or is ending, whatever the runner has done about it yet, and an extend does
+            // not bring it back. Ask the runner nothing.
             if expires <= now_ms() {
                 return Err(BrokerError::not_running(&row.name, "stopped"));
             }
@@ -1209,15 +1209,17 @@ async fn sandbox_op(
                 .timed("runner", app.runner_of(&row)?.deadline(row.vm_id.as_deref().unwrap_or(""), deadline))
                 .await;
             match r {
-                // The runner takes a deadline on a guest that has ended, or is ending: that is
-                // not an extend.
-                Ok(g) if g.state != "running" => return Err(BrokerError::not_running(&row.name, "stopped")),
                 Ok(g) => {
                     app.db().conn.execute(
                         "UPDATE sandboxes SET expires_ms = ?1 WHERE id = ?2",
                         params![g.deadline_ms, row.id],
                     )?;
                     audit(ctx, meta, kind::EXTEND, None, json!({"asked_ms": asked, "ms": ms, "expires_ms": g.deadline_ms}));
+                }
+                // The runner moves only a running guest's deadline (docs/runner.md): a guest that
+                // has ended, or is ending, is not running.
+                Err(RunnerError::Refused { code, .. }) if code == "conflict" => {
+                    return Err(BrokerError::not_running(&row.name, "stopped"))
                 }
                 Err(e) => return Err(app.runner_err(&row, e, "an extend")),
             }

@@ -78,7 +78,8 @@ image itself (`build.sh`): the files must keep their owners (setuid
 The kernel's command line, as the runner writes it:
 
 ```
-console=ttyS0 reboot=k panic=1 ro root=/dev/vda init=/usr/local/bin/sb-agent
+console=ttyS0 reboot=k panic=1 i8042.noaux i8042.nomux i8042.dumbkbd
+ro root=/dev/vda init=/usr/local/bin/sb-agent
 sb.work=/dev/vdb sb.port=2500 sb.proxy=1080 sb.bridge=127.0.0.1:1080 sb.cid=2
 sb.cap=1081 sb.bundle=/dev/vdc sb.daemon=/opt/bundle/agent-daemon
 ```
@@ -94,6 +95,12 @@ sb.cap=1081 sb.bundle=/dev/vdc sb.daemon=/opt/bundle/agent-daemon
 | `sb.cap` | | the host capability front's vsock port; the guest listener is `/run/hostside/cap.sock` |
 | `sb.bundle` | | an absolute block device mounted read-only at `/opt/bundle` |
 | `sb.daemon` | | an absolute entrypoint launched once at boot as uid 1000 |
+
+The three `i8042.*` words are the kernel's own, and those of Firecracker's default command line. Without them a boot
+measured on a nested machine spends 0.4 to 0.5 s between finding the keyboard controller's keyboard port
+and registering the keyboard; `i8042.dumbkbd` alone (the kernel only reads from the keyboard) takes that away, and
+`i8042.noaux` and `i8042.nomux` skip a mouse port and a multiplexer the controller does not have. `reboot=k` does not
+depend on them: the reset is a write to the controller's port.
 
 Every key is also read as `hostside.<name>` (`hostside.work`, ...), which wins when both are given. The runner of this
 release still passes the `sb.*` names and `init=/usr/local/bin/sb-agent` (in the image, `sb-agent` is a link to

@@ -77,7 +77,13 @@ pub fn boot_args_with(opts: &BootOpts) -> String {
     // compat(HS-36): the init path and the `sb.*` keys are the old names; an image of the last release knows only these,
     // and the agent of this one reads both (`hostside-agent` is in the image, `sb-agent` a link to it). Switch to
     // `init=/usr/local/bin/hostside-agent` and `hostside.*` when compat goes.
-    let mut parts: Vec<String> = "console=ttyS0 reboot=k panic=1 ro root=/dev/vda init=/usr/local/bin/sb-agent \
+    // The three `i8042.*` words are those of Firecracker's own default command line. Measured on a nested machine,
+    // a boot without them spends 0.4 to 0.5 s between finding the controller's keyboard port and registering the
+    // keyboard, and `i8042.dumbkbd` alone (the kernel only reads from the keyboard) takes that away; `noaux` and
+    // `nomux` skip a mouse port and a multiplexer that Firecracker's controller does not have.
+    // `reboot=k` does not depend on them: the reset is a write to the controller's port.
+    let mut parts: Vec<String> = "console=ttyS0 reboot=k panic=1 i8042.noaux i8042.nomux i8042.dumbkbd \
+         ro root=/dev/vda init=/usr/local/bin/sb-agent \
          sb.work=/dev/vdb sb.port=2500 sb.proxy=1080 sb.bridge=127.0.0.1:1080 sb.cid=2"
         .split_whitespace()
         .map(str::to_string)
@@ -144,7 +150,7 @@ mod tests {
         assert!(v.get("logger").is_none());
         assert_eq!(
             boot_args(),
-            "console=ttyS0 reboot=k panic=1 ro root=/dev/vda init=/usr/local/bin/sb-agent sb.work=/dev/vdb sb.port=2500 sb.proxy=1080 sb.bridge=127.0.0.1:1080 sb.cid=2"
+            "console=ttyS0 reboot=k panic=1 i8042.noaux i8042.nomux i8042.dumbkbd ro root=/dev/vda init=/usr/local/bin/sb-agent sb.work=/dev/vdb sb.port=2500 sb.proxy=1080 sb.bridge=127.0.0.1:1080 sb.cid=2"
         );
     }
 
@@ -159,7 +165,7 @@ mod tests {
         let args = boot_args_with(&opts);
         assert_eq!(
             args,
-            "console=ttyS0 reboot=k panic=1 ro root=/dev/vda init=/usr/local/bin/sb-agent sb.work=/dev/vdb sb.port=2500 sb.proxy=1080 sb.bridge=127.0.0.1:1080 sb.cid=2 sb.bundle=/dev/vdc sb.daemon=/opt/bundle/bot-daemon sb.cap=1081"
+            "console=ttyS0 reboot=k panic=1 i8042.noaux i8042.nomux i8042.dumbkbd ro root=/dev/vda init=/usr/local/bin/sb-agent sb.work=/dev/vdb sb.port=2500 sb.proxy=1080 sb.bridge=127.0.0.1:1080 sb.cid=2 sb.bundle=/dev/vdc sb.daemon=/opt/bundle/bot-daemon sb.cap=1081"
         );
         let vm = vm_config_with(slot, 1, 1024, &opts);
         let v: serde_json::Value = serde_json::from_str(&to_json(&vm)).unwrap();

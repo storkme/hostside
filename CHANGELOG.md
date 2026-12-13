@@ -90,6 +90,7 @@ are added.
 
 | date | change |
 |---|---|
+| 2026-12-13 | A sandbox starts sooner. The guest kernel's command line gains `i8042.noaux i8042.nomux i8042.dumbkbd`, the words of Firecracker's own default command line: without them the kernel spends 0.4 to 0.5 s of a boot setting up a keyboard (measured on a nested development machine, where a resume went from 1.32 s to 0.90 s). ([docs/engine.md](docs/engine.md)) |
 | 2026-12-10 | The daemon an agent's `daemon_entrypoint` starts at boot now has its stdout and stderr kept in a log on the workspace, up to 16 MiB and fresh at each boot. Its end is one console line: `daemon exited: status N` or `daemon exited: killed by signal N`. ([docs/engine.md](docs/engine.md)) |
 | 2026-12-09 | The guest agent now passes over a pax global header (type `g`, which `git archive` writes first) in an upload, so a `git archive` tar unpacks as its tree. The header's keywords are not applied. ([docs/engine.md](docs/engine.md)) |
 | 2026-12-08 | A request body over a capability route's ceiling now reaches the guest as the gateway's `413`, not a `502` from the capability front. |

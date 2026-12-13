@@ -131,11 +131,17 @@ image itself (<code>build.sh</code>): the files must keep their owners (setuid
 <code>sudo</code>, <code>shadow</code>), which only root can untar.</p>
 <h2 id="the-boot">The boot</h2>
 <p>The kernel's command line, as the runner writes it:</p>
-<pre tabindex="0"><code>console=ttyS0 reboot=k panic=1 ro root=/dev/vda init=/usr/local/bin/sb-agent
+<pre tabindex="0"><code>console=ttyS0 reboot=k panic=1 i8042.noaux i8042.nomux i8042.dumbkbd
+ro root=/dev/vda init=/usr/local/bin/sb-agent
 sb.work=/dev/vdb sb.port=2500 sb.proxy=1080 sb.bridge=127.0.0.1:1080 sb.cid=2
 sb.cap=1081 sb.bundle=/dev/vdc sb.daemon=/opt/bundle/agent-daemon
 </code></pre>
 <div class="table-wrap" tabindex="0"><table><thead><tr><th>key</th><th>default</th><th>meaning</th></tr></thead><tbody><tr><td><code>sb.work</code></td><td><code>/dev/vdb</code></td><td>the workspace disk</td></tr><tr><td><code>sb.port</code></td><td><code>2500</code></td><td>the vsock port the agent listens on</td></tr><tr><td><code>sb.proxy</code></td><td><code>1080</code></td><td>the vsock port of the host's proxy, at CID <code>sb.cid</code></td></tr><tr><td><code>sb.cid</code></td><td><code>2</code></td><td>the host's CID: the only peer the agent obeys</td></tr><tr><td><code>sb.bridge</code></td><td><code>127.0.0.1:1080</code></td><td>where the bridge listens; loopback alone</td></tr><tr><td><code>sb.no_bridge</code></td><td></td><td>no bridge</td></tr><tr><td><code>sb.cap</code></td><td></td><td>the host capability front's vsock port; the guest listener is <code>/run/hostside/cap.sock</code></td></tr><tr><td><code>sb.bundle</code></td><td></td><td>an absolute block device mounted read-only at <code>/opt/bundle</code></td></tr><tr><td><code>sb.daemon</code></td><td></td><td>an absolute entrypoint launched once at boot as uid 1000</td></tr></tbody></table></div>
+<p>The three <code>i8042.*</code> words are the kernel's own, and those of Firecracker's default command line. Without them a boot
+measured on a nested machine spends 0.4 to 0.5 s between finding the keyboard controller's keyboard port
+and registering the keyboard; <code>i8042.dumbkbd</code> alone (the kernel only reads from the keyboard) takes that away, and
+<code>i8042.noaux</code> and <code>i8042.nomux</code> skip a mouse port and a multiplexer the controller does not have. <code>reboot=k</code> does not
+depend on them: the reset is a write to the controller's port.</p>
 <p>Every key is also read as <code>hostside.&lt;name&gt;</code> (<code>hostside.work</code>, ...), which wins when both are given. The runner of this
 release still passes the <code>sb.*</code> names and <code>init=/usr/local/bin/sb-agent</code> (in the image, <code>sb-agent</code> is a link to
 <code>hostside-agent</code>), so that an image of the last release boots too; both go in the release after the rename.</p>

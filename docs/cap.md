@@ -1308,6 +1308,255 @@ through the real front and gateway:
 - **Load**: one stream at a time, a few calls.
 - **The real CLI in CI, or beyond one turn.** The default proof does not run it (it is the operator's copy). A session with tool calls, a long conversation (a body nearer the 4 MiB ceiling), `count_tokens`, and the CLI's behaviour on a refusal, a `429` or a cut stream, were not run. Another CLI or SDK may ask for other query keys, headers and paths: the menu is where to read them off, and `--check-config` and the refusals above say which.
 
+## Any client that takes a base URL
+
+The model section above is one case of something general. A guest has no
+network and no key; a client in it needs only two settings, a **base URL** and a
+**dummy key**, and its calls then go through the gateway like any other. Nothing
+in the gateway is made for a model API: it is an `http` upstream, an `auth`
+that holds the real key, and an `http_route` for each call. So **an API whose
+client lets you set the base URL can work through the gateway with the client
+unmodified**, if the client also meets the list below (*Does a client
+qualify?*), and every call is still judged as *A call* says: the
+route, the method, `allow_headers`, `allow_query_keys`, the body rules, the
+ceilings and the grant. There is no CA and no TLS interception in the guest: the
+client speaks plain HTTP to `127.0.0.1` (the relay) and the gateway speaks TLS
+to the provider.
+
+### The pattern
+
+1. An `http` upstream for the provider, with an `auth` that carries the key
+   from a file of the gateway's own: `bearer_file` (`Authorization: Bearer …`),
+   `header_file` (a header of its choosing, as `x-api-key`) or `basic_file`
+   (*Upstreams*, above).
+2. One `http_route` capability for each call the client makes, with the
+   headers it needs in `allow_headers`.
+3. In the guest, the relay (`hostside-gateway-relay --port 8787`), and the
+   client's base URL set to `http://127.0.0.1:8787/call/<capability>[/prefix]`,
+   with any dummy value for its key. The client sends the dummy as it would the
+   key; the gateway never passes it on (an `Authorization` header never goes,
+   and the credential's own header cannot be on `allow_headers`) and puts the real
+   key on the call.
+
+**How the client's path joins the base URL.** A client appends its route to its
+base URL, and the gateway reads `/call/<capability>/<rest>`, where `<rest>` must
+match the capability's `path_template` whole. In the model case the base URL is
+`/call/model.messages`, the SDK appends `/v1/messages`, and the capability's
+template is `/v1/messages`. If a client's base URL is meant to end in `/v1` (as
+OpenAI's SDKs have it) and the client appends only `/chat/completions`, the base
+URL is `/call/<capability>/v1` and the template is still the whole path the
+provider has, `/v1/chat/completions`. So: **template = the provider's whole
+path, less any path the upstream's `base` already has; base URL =
+`/call/<capability>` + the part of the template the client does not add.** The
+gateway matches `<rest>` against the template first and only then puts the
+`base`'s path in front (`crates/cap-gateway/src/plan.rs:264`): with
+`base = "https://example.com/api"`, the template `/v1/chat` and a client that
+appends `/chat`, the guest's base URL is `/call/<capability>/v1` and the
+provider is sent `/api/v1/chat`. The example below has a `base` with no path.
+
+### Does a client qualify?
+
+It can only if all of this is so, and then the limits in *What does not
+work*, below, still apply (several routes through one base URL, a compressed
+request body, a cookie session):
+
+- it has a base URL or endpoint setting (a flag, an environment variable or a
+  constructor argument), and accepts `http://127.0.0.1:<port>`;
+- it sends its key as a header (`Authorization: Bearer`, or a named header) or as
+  basic auth on every call, and the API does not need the key for anything else
+  (a signature, a login that hands back a cookie);
+- the routes it calls are known and few, and each is one method and one path of
+  the plain form (*A call*, step 3: no `%`, no `//`, no trailing `/`);
+- it sends no more headers than the provider needs, or what it sends beyond them
+  is of no use to the provider (see the next section: a header not on the list
+  is dropped, not refused).
+
+### What does not work
+
+- **A client with a fixed hostname**, one that has no base URL setting and
+  calls `the provider's hostname` itself. A guest at `deny-all` has no
+  route to the name, and the gateway cannot be put in its place without
+  intercepting TLS, which this design does not do.
+- **A client that signs its requests with the secret**, as AWS's SigV4 does.
+  The signature covers the request (its host, path and headers) and is made in
+  the guest with the key the guest holds. The gateway attaches a header from a
+  file and does not re-sign, and a dummy key makes a wrong signature, which the
+  provider refuses. Putting the real key in the guest for it defeats the point.
+- **A call to a route the capability does not list**: it is refused by the
+  gateway, and never reaches the provider. Once the checks every call gets
+  have passed (a plain path, a capability the menu has, a grant for it: *A
+  call*), the route's own begin with the method
+  (`crates/cap-gateway/src/plan.rs:170`): a method the entry does not take is
+  `bad_request` 405; a `GET` or `HEAD` with a body is `bad_request` 400
+  next (`crates/cap-gateway/src/plan.rs:176`); and a path outside the template,
+  past those two, is `scope` 403. A client
+  whose normal work includes calls the menu does not hold (a start-up probe,
+  `GET /v1/models`, a call to count tokens) sees those fail; whether it carries
+  on is that client's.
+- **One base URL is one capability.** `/call/<capability>` names one entry, and
+  an entry is **one operation**: its methods and one `path_template`. A client
+  that calls several routes (chat, then embeddings, then a list of models)
+  through one base URL gets the one the entry lists, and the others are
+  refused. The menu has no entry that lists several paths and attaches a
+  credential: `allow_prefixes` is a `backend`'s, and a `backend` is a tool of
+  the operator's, not an upstream with a key. There are two ways: the client is
+  given a base URL for each route, where it takes one for each (separate
+  settings for chat and embeddings, say), each naming its own capability; or a
+  template with a `{placeholder}` (one segment of `[A-Za-z0-9._-]`), such as
+  `/v1/{resource}`, takes every route of that shape, and then the operator has
+  decided that any such route may be asked, with the credential. The first is
+  the narrow one. Nothing groups capabilities under one base URL.
+- **A client that keeps a session in a cookie.** No cookie goes either way: a
+  caller's `Cookie` can't be on `allow_headers`, and a provider's `Set-Cookie`
+  is taken off every answer before the caller sees it
+  (`crates/cap-gateway/src/backend.rs:164`, used for every call at
+  `crates/cap-gateway/src/serve.rs:733`). An API that logs a client in and
+  then wants the cookie back does not work this way; one that takes the key
+  on every call does.
+- **A client that refuses a plain `http://` base URL**: none was found. The
+  official `openai` Python SDK takes one (below), and so does Anthropic's CLI. A
+  client that insists on `https://` for its base URL cannot be used, since the
+  relay speaks plain HTTP; it was not looked for beyond these two.
+- **A request body in a coding the gateway will not pass**: `Content-Encoding`
+  and `Transfer-Encoding` cannot be on `allow_headers` (`--check-config`
+  refuses them, with `connection`, `keep-alive`, `te`, `trailer`, `upgrade` and
+  any `proxy-*`; `crates/cap-gateway/src/config.rs:718`), so they never go on. A
+  client that compresses its request bodies would have the header that says so
+  dropped, and the provider would be sent the bytes without it (not tried); one
+  that does not is fine.
+- **Streaming and long calls** are as in the model section: an answer is relayed
+  as it arrives, and a call is cut 300 s after it began.
+- **The guest's proxy settings.** The guest's environment has
+  `ALL_PROXY=socks5h://127.0.0.1:1080` and `NO_PROXY=localhost,127.0.0.1,…`
+  (*engine.md*). `127.0.0.1` is excluded, yet a client may fail on the *kind* of proxy alone.
+  Seen with `openai` 3.68.0 (on `httpx2` 2.18.1): `OpenAI()` raised
+  `ImportError: Using SOCKS proxy, but the 'socksio' package is not installed`
+  and made no call, until `socksio` was installed beside it.
+
+### A header the capability does not list is dropped, not refused
+
+`allow_headers` is the caller's headers that go on; **no other does**
+(`crates/cap-gateway/src/plan.rs:201-206`: a loop over `allow_headers` copies
+those headers from the request into a new header map, and `User-Agent` is then
+set to `hostside-gateway`; the names `--check-config` refuses are
+`never_forwarded` in `crates/cap-gateway/src/config.rs:718`). An ordinary header
+that is not on the list is left behind, and the call is made without it if
+the rest of the checks pass. Leaving it behind is not a refusal and is not
+logged as one. (A `Capability-*` header is not ordinary: the gateway refuses
+a call that carries one before anything else, `crates/cap-gateway/src/serve.rs:446`.) A client's own `Authorization` is never on the list, so it
+is dropped the same way, and the gateway's `auth` is what the provider sees.
+Only a name `--check-config` refuses (`authorization`, `cookie`, `host`,
+`user-agent`, hop-by-hop headers, and the rest of *Upstreams*' list) is an
+error, and that is when the menu is read, not when a call is made.
+
+So `allow_headers` lists what the *provider* needs, not what the client
+sends. The `x-stainless-*` headers the OpenAI SDK sends (a telemetry of the
+SDK's language, version and platform) are not needed by the API, and dropping
+them changes nothing the call needs.
+
+### A worked example: an OpenAI-compatible chat API
+
+The API: `POST /v1/chat/completions`, `Authorization: Bearer <key>`. The
+client: the official `openai` Python SDK, as it is.
+
+What the SDK sends (`openai` 3.68.0, read off a recorder, with its base URL
+and key from the environment): `accept: application/json`, `content-type:
+application/json`, `authorization: Bearer <the key it was given>`, `user-agent`,
+`accept-encoding`, `connection`, `content-length`, and `x-stainless-arch`,
+`-async`, `-lang`, `-os`, `-package-version`, `-read-timeout`, `-retry-count`,
+`-runtime` and `-runtime-version`. The API needs the first two, so those are
+`allow_headers`:
+
+```toml
+[upstreams.chat]
+kind = "http"
+base = "https://api.openai.com"
+auth = { kind = "bearer_file", file = "/etc/hostside-gateway/keys/chat.key" }
+timeout_secs = 120
+
+[capabilities."chat.completions"]
+kind = "http_route"
+upstream = "chat"
+description = "A chat completion: POST /call/chat.completions/v1/chat/completions"
+methods = ["POST"]
+path_template = "/v1/chat/completions"
+allow_headers = ["content-type", "accept"]
+ceiling = { per_day = 200, per_minute = 30, concurrent = 4, body_max_bytes = 1048576, response_max_bytes = 4194304 }
+```
+
+and a grant (no `scope.repos`, as for the model API above):
+
+```toml
+[clients.coder.grants."chat.completions"]
+limits = { per_day = 100 }
+```
+
+The key file is the gateway's own (`0400`, owned by the gateway's user). In the
+guest:
+
+```
+setsid hostside-gateway-relay --port 8787 > /work/relay.log 2>&1 < /dev/null &
+OPENAI_BASE_URL=http://127.0.0.1:8787/call/chat.completions/v1 \
+OPENAI_API_KEY=any-dummy-value python3 your_script.py
+```
+
+The SDK appends `/chat/completions` to the base URL, so the call is
+`POST /call/chat.completions/v1/chat/completions`, and `<rest>` is
+`/v1/chat/completions`, the template. The SDK's other routes are refused:
+`client.models.list()` (`GET /v1/models`) is `bad_request` 405 and
+`client.embeddings.create(...)` (`POST /v1/embeddings`) is `scope` 403, as the
+section above says, and a second capability for each route the guest should have,
+each with its own grant, is how it is given them. Another provider that speaks the
+same API (a local server, or a hosted one) is the same entry with another `base`;
+a plain-HTTP or private address needs `allow_private = true`, as *Upstreams*
+says. The same pattern serves a client that sends the key as `basic_file` or as
+a named header (`header_file`).
+
+What the operator takes on is the model API's list, above: whoever holds the grant
+can spend the key, the prompts leave for the provider even at `deny-all`, one call
+is cut at 300 s, and a request body is held whole.
+
+### What was proven for the chat example
+
+A one-off run on 2026-12-13, **not a `scripts/kvm_proof.sh` phase**: nothing of
+it is run again by the proof or by CI. A held stack (`HOSTSIDE_HOLD=1
+scripts/kvm_proof.sh`, from the tree at `5e35642`, and a guest image built on 2026-12-13) with one thing added by hand
+in its container, since the held stack's menu has no such entry: the `chat`
+upstream and `chat.completions` capability above (with `base =
+"http://127.0.0.1:19480"` and `allow_private = true`, where the doc's has the
+provider's), a stand-in on that port that answers `/v1/chat/completions`, records every
+header it hears and requires `Authorization: Bearer <the key of the gateway's file>`,
+and a grant of it to the held client `dev`. In a real Firecracker guest at
+`deny-all`, with the relay started as above and `openai` 3.68.0 (installed from
+wheels copied in, with `socksio`), unmodified:
+
+- **The call**: `client.chat.completions.create(...)` returned a parsed
+  `ChatCompletion` (`id` `chatcmpl-standin-1`, content `hello from the
+  stand-in`, `total_tokens` 12): the gateway's audit row is `granted`, `200`, 71
+  bytes in, 303 out.
+- **The key**: the stand-in heard `Authorization: Bearer <the key from the
+  gateway's file>` and **never the guest's dummy key**, in a header or in the
+  body.
+- **The headers**: of the SDK's, the stand-in heard `content-type:
+  application/json` and `accept: application/json`, `user-agent:
+  hostside-gateway`, `content-length` and `host`, and **no `x-stainless-*`**, no
+  `accept-encoding` and no `connection`: dropped, with the call a `200`.
+- **Refusals**: `client.models.list()` was `bad_request` 405, and
+  `client.embeddings.create(...)` was `scope` 403, each with its
+  `Capability-Refusal`; `curl` of `POST /v1/embeddings` and of `GET
+  /v1/chat/completions` the same two words. The stand-in heard one request in
+  all, the chat call: refused calls never reached it. The audit has a row for
+  each (one `granted`, the rest `refused:scope` or `refused:bad_request`), and
+  `hostside network` counts them (`granted 1`, `bad_request 3`, `scope 3`
+  over two runs of the refusals).
+
+**Not shown:** a real provider (its TLS, its answers, its errors, a stream), the
+`openai` SDK's streaming (`stream=True`) or its retries on a refusal or a `429`,
+any other client or SDK, and the hold's own broker: its config was changed by
+hand and the broker started again beside the stopped one, for the grant (so the
+stack's own checks were not run on this menu). The client's settings and the
+refusals are what the run shows.
+
 ## Counters, the audit, metrics, logs
 
 **Counters.** A slot's `clear` answers `{"<capability>":{"granted":n,

@@ -35,3 +35,4 @@ clients.dev           # scripts/kvm_proof.sh, hold_menu_check.py: the TOML table
 budgets.dev            # scripts/kvm_proof.sh and scripts/hold_menu_check.py: the budget that agent's sandboxes count in, `[budgets.dev]` since 2026-12-06 (`[cap_groups.dev]` before; a key path, not a host)
 www.w3.org             # site/favicon.svg: the SVG namespace, a name and never fetched
 openfontlicense.org    # site/fonts/OFL.txt: the font licence names its own home
+api.openai.com        # docs/cap.md: the chat example's upstream (a public provider)

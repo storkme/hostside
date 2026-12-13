@@ -1165,6 +1165,225 @@ HTTP/1.1 to an upstream, one connection a call, and forwards no
 <li><strong>Load</strong>: one stream at a time, a few calls.</li>
 <li><strong>The real CLI in CI, or beyond one turn.</strong> The default proof does not run it (it is the operator's copy). A session with tool calls, a long conversation (a body nearer the 4 MiB ceiling), <code>count_tokens</code>, and the CLI's behaviour on a refusal, a <code>429</code> or a cut stream, were not run. Another CLI or SDK may ask for other query keys, headers and paths: the menu is where to read them off, and <code>--check-config</code> and the refusals above say which.</li>
 </ul>
+<h2 id="any-client-that-takes-a-base-url">Any client that takes a base URL</h2>
+<p>The model section above is one case of something general. A guest has no
+network and no key; a client in it needs only two settings, a <strong>base URL</strong> and a
+<strong>dummy key</strong>, and its calls then go through the gateway like any other. Nothing
+in the gateway is made for a model API: it is an <code>http</code> upstream, an <code>auth</code>
+that holds the real key, and an <code>http_route</code> for each call. So <strong>an API whose
+client lets you set the base URL can work through the gateway with the client
+unmodified</strong>, if the client also meets the list below (<em>Does a client
+qualify?</em>), and every call is still judged as <em>A call</em> says: the
+route, the method, <code>allow_headers</code>, <code>allow_query_keys</code>, the body rules, the
+ceilings and the grant. There is no CA and no TLS interception in the guest: the
+client speaks plain HTTP to <code>127.0.0.1</code> (the relay) and the gateway speaks TLS
+to the provider.</p>
+<h3 id="the-pattern">The pattern</h3>
+<ol>
+<li>An <code>http</code> upstream for the provider, with an <code>auth</code> that carries the key
+from a file of the gateway's own: <code>bearer_file</code> (<code>Authorization: Bearer …</code>),
+<code>header_file</code> (a header of its choosing, as <code>x-api-key</code>) or <code>basic_file</code>
+(<em>Upstreams</em>, above).</li>
+<li>One <code>http_route</code> capability for each call the client makes, with the
+headers it needs in <code>allow_headers</code>.</li>
+<li>In the guest, the relay (<code>hostside-gateway-relay --port 8787</code>), and the
+client's base URL set to <code>http://127.0.0.1:8787/call/&lt;capability&gt;[/prefix]</code>,
+with any dummy value for its key. The client sends the dummy as it would the
+key; the gateway never passes it on (an <code>Authorization</code> header never goes,
+and the credential's own header cannot be on <code>allow_headers</code>) and puts the real
+key on the call.</li>
+</ol>
+<p><strong>How the client's path joins the base URL.</strong> A client appends its route to its
+base URL, and the gateway reads <code>/call/&lt;capability&gt;/&lt;rest&gt;</code>, where <code>&lt;rest&gt;</code> must
+match the capability's <code>path_template</code> whole. In the model case the base URL is
+<code>/call/model.messages</code>, the SDK appends <code>/v1/messages</code>, and the capability's
+template is <code>/v1/messages</code>. If a client's base URL is meant to end in <code>/v1</code> (as
+OpenAI's SDKs have it) and the client appends only <code>/chat/completions</code>, the base
+URL is <code>/call/&lt;capability&gt;/v1</code> and the template is still the whole path the
+provider has, <code>/v1/chat/completions</code>. So: <strong>template = the provider's whole
+path, less any path the upstream's <code>base</code> already has; base URL =
+<code>/call/&lt;capability&gt;</code> + the part of the template the client does not add.</strong> The
+gateway matches <code>&lt;rest&gt;</code> against the template first and only then puts the
+<code>base</code>'s path in front (<code>crates/cap-gateway/src/plan.rs:264</code>): with
+<code>base = "https://example.com/api"</code>, the template <code>/v1/chat</code> and a client that
+appends <code>/chat</code>, the guest's base URL is <code>/call/&lt;capability&gt;/v1</code> and the
+provider is sent <code>/api/v1/chat</code>. The example below has a <code>base</code> with no path.</p>
+<h3 id="does-a-client-qualify">Does a client qualify?</h3>
+<p>It can only if all of this is so, and then the limits in <em>What does not
+work</em>, below, still apply (several routes through one base URL, a compressed
+request body, a cookie session):</p>
+<ul>
+<li>it has a base URL or endpoint setting (a flag, an environment variable or a
+constructor argument), and accepts <code>http://127.0.0.1:&lt;port&gt;</code>;</li>
+<li>it sends its key as a header (<code>Authorization: Bearer</code>, or a named header) or as
+basic auth on every call, and the API does not need the key for anything else
+(a signature, a login that hands back a cookie);</li>
+<li>the routes it calls are known and few, and each is one method and one path of
+the plain form (<em>A call</em>, step 3: no <code>%</code>, no <code>//</code>, no trailing <code>/</code>);</li>
+<li>it sends no more headers than the provider needs, or what it sends beyond them
+is of no use to the provider (see the next section: a header not on the list
+is dropped, not refused).</li>
+</ul>
+<h3 id="what-does-not-work">What does not work</h3>
+<ul>
+<li><strong>A client with a fixed hostname</strong>, one that has no base URL setting and
+calls <code>the provider's hostname</code> itself. A guest at <code>deny-all</code> has no
+route to the name, and the gateway cannot be put in its place without
+intercepting TLS, which this design does not do.</li>
+<li><strong>A client that signs its requests with the secret</strong>, as AWS's SigV4 does.
+The signature covers the request (its host, path and headers) and is made in
+the guest with the key the guest holds. The gateway attaches a header from a
+file and does not re-sign, and a dummy key makes a wrong signature, which the
+provider refuses. Putting the real key in the guest for it defeats the point.</li>
+<li><strong>A call to a route the capability does not list</strong>: it is refused by the
+gateway, and never reaches the provider. Once the checks every call gets
+have passed (a plain path, a capability the menu has, a grant for it: <em>A
+call</em>), the route's own begin with the method
+(<code>crates/cap-gateway/src/plan.rs:170</code>): a method the entry does not take is
+<code>bad_request</code> 405; a <code>GET</code> or <code>HEAD</code> with a body is <code>bad_request</code> 400
+next (<code>crates/cap-gateway/src/plan.rs:176</code>); and a path outside the template,
+past those two, is <code>scope</code> 403. A client
+whose normal work includes calls the menu does not hold (a start-up probe,
+<code>GET /v1/models</code>, a call to count tokens) sees those fail; whether it carries
+on is that client's.</li>
+<li><strong>One base URL is one capability.</strong> <code>/call/&lt;capability&gt;</code> names one entry, and
+an entry is <strong>one operation</strong>: its methods and one <code>path_template</code>. A client
+that calls several routes (chat, then embeddings, then a list of models)
+through one base URL gets the one the entry lists, and the others are
+refused. The menu has no entry that lists several paths and attaches a
+credential: <code>allow_prefixes</code> is a <code>backend</code>'s, and a <code>backend</code> is a tool of
+the operator's, not an upstream with a key. There are two ways: the client is
+given a base URL for each route, where it takes one for each (separate
+settings for chat and embeddings, say), each naming its own capability; or a
+template with a <code>{placeholder}</code> (one segment of <code>[A-Za-z0-9._-]</code>), such as
+<code>/v1/{resource}</code>, takes every route of that shape, and then the operator has
+decided that any such route may be asked, with the credential. The first is
+the narrow one. Nothing groups capabilities under one base URL.</li>
+<li><strong>A client that keeps a session in a cookie.</strong> No cookie goes either way: a
+caller's <code>Cookie</code> can't be on <code>allow_headers</code>, and a provider's <code>Set-Cookie</code>
+is taken off every answer before the caller sees it
+(<code>crates/cap-gateway/src/backend.rs:164</code>, used for every call at
+<code>crates/cap-gateway/src/serve.rs:733</code>). An API that logs a client in and
+then wants the cookie back does not work this way; one that takes the key
+on every call does.</li>
+<li><strong>A client that refuses a plain <code>http://</code> base URL</strong>: none was found. The
+official <code>openai</code> Python SDK takes one (below), and so does Anthropic's CLI. A
+client that insists on <code>https://</code> for its base URL cannot be used, since the
+relay speaks plain HTTP; it was not looked for beyond these two.</li>
+<li><strong>A request body in a coding the gateway will not pass</strong>: <code>Content-Encoding</code>
+and <code>Transfer-Encoding</code> cannot be on <code>allow_headers</code> (<code>--check-config</code>
+refuses them, with <code>connection</code>, <code>keep-alive</code>, <code>te</code>, <code>trailer</code>, <code>upgrade</code> and
+any <code>proxy-*</code>; <code>crates/cap-gateway/src/config.rs:718</code>), so they never go on. A
+client that compresses its request bodies would have the header that says so
+dropped, and the provider would be sent the bytes without it (not tried); one
+that does not is fine.</li>
+<li><strong>Streaming and long calls</strong> are as in the model section: an answer is relayed
+as it arrives, and a call is cut 300 s after it began.</li>
+<li><strong>The guest's proxy settings.</strong> The guest's environment has
+<code>ALL_PROXY=socks5h://127.0.0.1:1080</code> and <code>NO_PROXY=localhost,127.0.0.1,…</code>
+(<em>engine.md</em>). <code>127.0.0.1</code> is excluded, yet a client may fail on the <em>kind</em> of proxy alone.
+Seen with <code>openai</code> 3.68.0 (on <code>httpx2</code> 2.18.1): <code>OpenAI()</code> raised
+<code>ImportError: Using SOCKS proxy, but the 'socksio' package is not installed</code>
+and made no call, until <code>socksio</code> was installed beside it.</li>
+</ul>
+<h3 id="a-header-the-capability-does-not-list-is-dropped-not-refused">A header the capability does not list is dropped, not refused</h3>
+<p><code>allow_headers</code> is the caller's headers that go on; <strong>no other does</strong>
+(<code>crates/cap-gateway/src/plan.rs:201-206</code>: a loop over <code>allow_headers</code> copies
+those headers from the request into a new header map, and <code>User-Agent</code> is then
+set to <code>hostside-gateway</code>; the names <code>--check-config</code> refuses are
+<code>never_forwarded</code> in <code>crates/cap-gateway/src/config.rs:718</code>). An ordinary header
+that is not on the list is left behind, and the call is made without it if
+the rest of the checks pass. Leaving it behind is not a refusal and is not
+logged as one. (A <code>Capability-*</code> header is not ordinary: the gateway refuses
+a call that carries one before anything else, <code>crates/cap-gateway/src/serve.rs:446</code>.) A client's own <code>Authorization</code> is never on the list, so it
+is dropped the same way, and the gateway's <code>auth</code> is what the provider sees.
+Only a name <code>--check-config</code> refuses (<code>authorization</code>, <code>cookie</code>, <code>host</code>,
+<code>user-agent</code>, hop-by-hop headers, and the rest of <em>Upstreams</em>' list) is an
+error, and that is when the menu is read, not when a call is made.</p>
+<p>So <code>allow_headers</code> lists what the <em>provider</em> needs, not what the client
+sends. The <code>x-stainless-*</code> headers the OpenAI SDK sends (a telemetry of the
+SDK's language, version and platform) are not needed by the API, and dropping
+them changes nothing the call needs.</p>
+<h3 id="a-worked-example-an-openai-compatible-chat-api">A worked example: an OpenAI-compatible chat API</h3>
+<p>The API: <code>POST /v1/chat/completions</code>, <code>Authorization: Bearer &lt;key&gt;</code>. The
+client: the official <code>openai</code> Python SDK, as it is.</p>
+<p>What the SDK sends (<code>openai</code> 3.68.0, read off a recorder, with its base URL
+and key from the environment): <code>accept: application/json</code>, <code>content-type: application/json</code>, <code>authorization: Bearer &lt;the key it was given&gt;</code>, <code>user-agent</code>,
+<code>accept-encoding</code>, <code>connection</code>, <code>content-length</code>, and <code>x-stainless-arch</code>,
+<code>-async</code>, <code>-lang</code>, <code>-os</code>, <code>-package-version</code>, <code>-read-timeout</code>, <code>-retry-count</code>,
+<code>-runtime</code> and <code>-runtime-version</code>. The API needs the first two, so those are
+<code>allow_headers</code>:</p>
+<pre tabindex="0"><code class="language-toml"><span class="hl-section">[upstreams.chat]</span>
+<span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"http"</span>
+<span class="hl-key">base</span> <span class="hl-punct">=</span> <span class="hl-string">"https://api.openai.com"</span>
+<span class="hl-key">auth</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"bearer_file"</span><span class="hl-punct">,</span> <span class="hl-key">file</span> <span class="hl-punct">=</span> <span class="hl-string">"/etc/hostside-gateway/keys/chat.key"</span> <span class="hl-punct">}</span>
+<span class="hl-key">timeout_secs</span> <span class="hl-punct">=</span> <span class="hl-number">120</span>
+
+<span class="hl-section">[capabilities."chat.completions"]</span>
+<span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"http_route"</span>
+<span class="hl-key">upstream</span> <span class="hl-punct">=</span> <span class="hl-string">"chat"</span>
+<span class="hl-key">description</span> <span class="hl-punct">=</span> <span class="hl-string">"A chat completion: POST /call/chat.completions/v1/chat/completions"</span>
+<span class="hl-key">methods</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"POST"</span><span class="hl-punct">]</span>
+<span class="hl-key">path_template</span> <span class="hl-punct">=</span> <span class="hl-string">"/v1/chat/completions"</span>
+<span class="hl-key">allow_headers</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"content-type"</span><span class="hl-punct">,</span> <span class="hl-string">"accept"</span><span class="hl-punct">]</span>
+<span class="hl-key">ceiling</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">per_day</span> <span class="hl-punct">=</span> <span class="hl-number">200</span><span class="hl-punct">,</span> <span class="hl-key">per_minute</span> <span class="hl-punct">=</span> <span class="hl-number">30</span><span class="hl-punct">,</span> <span class="hl-key">concurrent</span> <span class="hl-punct">=</span> <span class="hl-number">4</span><span class="hl-punct">,</span> <span class="hl-key">body_max_bytes</span> <span class="hl-punct">=</span> <span class="hl-number">1048576</span><span class="hl-punct">,</span> <span class="hl-key">response_max_bytes</span> <span class="hl-punct">=</span> <span class="hl-number">4194304</span> <span class="hl-punct">}</span>
+</code></pre>
+<p>and a grant (no <code>scope.repos</code>, as for the model API above):</p>
+<pre tabindex="0"><code class="language-toml"><span class="hl-section">[clients.coder.grants."chat.completions"]</span>
+<span class="hl-key">limits</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">per_day</span> <span class="hl-punct">=</span> <span class="hl-number">100</span> <span class="hl-punct">}</span>
+</code></pre>
+<p>The key file is the gateway's own (<code>0400</code>, owned by the gateway's user). In the
+guest:</p>
+<pre tabindex="0"><code class="language-sh">setsid hostside-gateway-relay --port <span class="hl-number">8787</span> <span class="hl-punct">&gt;</span> /work/relay.log <span class="hl-punct">2&gt;&amp;1</span> <span class="hl-punct">&lt;</span> /dev/null <span class="hl-punct">&amp;</span>
+<span class="hl-var">OPENAI_BASE_URL</span><span class="hl-punct">=</span>http://127.0.0.1:8787/call/chat.completions/v1 <span class="hl-punct">\</span>
+<span class="hl-var">OPENAI_API_KEY</span><span class="hl-punct">=</span>any-dummy-value python3 your_script.py
+</code></pre>
+<p>The SDK appends <code>/chat/completions</code> to the base URL, so the call is
+<code>POST /call/chat.completions/v1/chat/completions</code>, and <code>&lt;rest&gt;</code> is
+<code>/v1/chat/completions</code>, the template. The SDK's other routes are refused:
+<code>client.models.list()</code> (<code>GET /v1/models</code>) is <code>bad_request</code> 405 and
+<code>client.embeddings.create(...)</code> (<code>POST /v1/embeddings</code>) is <code>scope</code> 403, as the
+section above says, and a second capability for each route the guest should have,
+each with its own grant, is how it is given them. Another provider that speaks the
+same API (a local server, or a hosted one) is the same entry with another <code>base</code>;
+a plain-HTTP or private address needs <code>allow_private = true</code>, as <em>Upstreams</em>
+says. The same pattern serves a client that sends the key as <code>basic_file</code> or as
+a named header (<code>header_file</code>).</p>
+<p>What the operator takes on is the model API's list, above: whoever holds the grant
+can spend the key, the prompts leave for the provider even at <code>deny-all</code>, one call
+is cut at 300 s, and a request body is held whole.</p>
+<h3 id="what-was-proven-for-the-chat-example">What was proven for the chat example</h3>
+<p>A one-off run on 2026-12-13, <strong>not a <code>scripts/kvm_proof.sh</code> phase</strong>: nothing of
+it is run again by the proof or by CI. A held stack (<code>HOSTSIDE_HOLD=1 scripts/kvm_proof.sh</code>, from the tree at <code>5e35642</code>, and a guest image built on 2026-12-13) with one thing added by hand
+in its container, since the held stack's menu has no such entry: the <code>chat</code>
+upstream and <code>chat.completions</code> capability above (with <code>base = "http://127.0.0.1:19480"</code> and <code>allow_private = true</code>, where the doc's has the
+provider's), a stand-in on that port that answers <code>/v1/chat/completions</code>, records every
+header it hears and requires <code>Authorization: Bearer &lt;the key of the gateway's file&gt;</code>,
+and a grant of it to the held client <code>dev</code>. In a real Firecracker guest at
+<code>deny-all</code>, with the relay started as above and <code>openai</code> 3.68.0 (installed from
+wheels copied in, with <code>socksio</code>), unmodified:</p>
+<ul>
+<li><strong>The call</strong>: <code>client.chat.completions.create(...)</code> returned a parsed
+<code>ChatCompletion</code> (<code>id</code> <code>chatcmpl-standin-1</code>, content <code>hello from the stand-in</code>, <code>total_tokens</code> 12): the gateway's audit row is <code>granted</code>, <code>200</code>, 71
+bytes in, 303 out.</li>
+<li><strong>The key</strong>: the stand-in heard <code>Authorization: Bearer &lt;the key from the gateway's file&gt;</code> and <strong>never the guest's dummy key</strong>, in a header or in the
+body.</li>
+<li><strong>The headers</strong>: of the SDK's, the stand-in heard <code>content-type: application/json</code> and <code>accept: application/json</code>, <code>user-agent: hostside-gateway</code>, <code>content-length</code> and <code>host</code>, and <strong>no <code>x-stainless-*</code></strong>, no
+<code>accept-encoding</code> and no <code>connection</code>: dropped, with the call a <code>200</code>.</li>
+<li><strong>Refusals</strong>: <code>client.models.list()</code> was <code>bad_request</code> 405, and
+<code>client.embeddings.create(...)</code> was <code>scope</code> 403, each with its
+<code>Capability-Refusal</code>; <code>curl</code> of <code>POST /v1/embeddings</code> and of <code>GET /v1/chat/completions</code> the same two words. The stand-in heard one request in
+all, the chat call: refused calls never reached it. The audit has a row for
+each (one <code>granted</code>, the rest <code>refused:scope</code> or <code>refused:bad_request</code>), and
+<code>hostside network</code> counts them (<code>granted 1</code>, <code>bad_request 3</code>, <code>scope 3</code>
+over two runs of the refusals).</li>
+</ul>
+<p><strong>Not shown:</strong> a real provider (its TLS, its answers, its errors, a stream), the
+<code>openai</code> SDK's streaming (<code>stream=True</code>) or its retries on a refusal or a <code>429</code>,
+any other client or SDK, and the hold's own broker: its config was changed by
+hand and the broker started again beside the stopped one, for the grant (so the
+stack's own checks were not run on this menu). The client's settings and the
+refusals are what the run shows.</p>
 <h2 id="counters-the-audit-metrics-logs">Counters, the audit, metrics, logs</h2>
 <p><strong>Counters.</strong> A slot's <code>clear</code> answers <code>{"&lt;capability&gt;":{"granted":n, "refused":{"&lt;word&gt;":n}}}</code>, which the runner carries to the broker's
 private audit as the session's <code>usage.caps</code>; <code>counts</code> answers the same
@@ -2184,6 +2403,13 @@ cannot have body rules at all, and is then not read at all.</li>
 <li class="toc-3"><a href="#the-menu-entry">The menu entry</a></li>
 <li class="toc-3"><a href="#the-clients-settings">The client's settings</a></li>
 <li class="toc-3"><a href="#what-was-proven-for-the-model-relay">What was proven for the model relay</a></li>
+<li class="toc-2"><a href="#any-client-that-takes-a-base-url">Any client that takes a base URL</a></li>
+<li class="toc-3"><a href="#the-pattern">The pattern</a></li>
+<li class="toc-3"><a href="#does-a-client-qualify">Does a client qualify?</a></li>
+<li class="toc-3"><a href="#what-does-not-work">What does not work</a></li>
+<li class="toc-3"><a href="#a-header-the-capability-does-not-list-is-dropped-not-refused">A header the capability does not list is dropped, not refused</a></li>
+<li class="toc-3"><a href="#a-worked-example-an-openai-compatible-chat-api">A worked example: an OpenAI-compatible chat API</a></li>
+<li class="toc-3"><a href="#what-was-proven-for-the-chat-example">What was proven for the chat example</a></li>
 <li class="toc-2"><a href="#counters-the-audit-metrics-logs">Counters, the audit, metrics, logs</a></li>
 <li class="toc-2"><a href="#running-it">Running it</a></li>
 <li class="toc-2"><a href="#what-was-proven">What was proven</a></li>

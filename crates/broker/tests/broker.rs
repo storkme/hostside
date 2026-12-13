@@ -1004,8 +1004,8 @@ async fn tighten_only_for_assistant() {
 #[tokio::test]
 async fn own_profiles_for_the_bot() {
     let h = start_with(|s| s.replace(
-        "profiles.deps-py = { allow = [\"pypi.org\", \"files.pythonhosted.org\"] }",
-        "profiles.deps-py = { allow = [\"pypi.org\", \"files.pythonhosted.org\"] }\nprofiles.open = { mode = \"allow-all\" }",
+        "profiles = [\"github\", \"deps-npm\", \"deps-rust\", \"deps-py\"]",
+        "profiles = [\"github\", \"deps-npm\", \"deps-rust\", \"deps-py\", \"open\"]",
     ))
     .await;
     let name = h.create("chatbot-a", json!({"profile": "github"})).await;
@@ -1984,15 +1984,13 @@ async fn wrong_uid_is_refused() {
 #[tokio::test]
 async fn status_lists_each_clients_allow_all_profiles_sorted() {
     let h = start_with(|c| {
-        c.replacen(
-            "profiles.open = { mode = \"allow-all\" }\n",
-            "profiles.open = { mode = \"allow-all\" }\nprofiles.anywhere = { mode = \"allow-all\" }\nprofiles.wild = { allow = [\"*.example.org\"] }\n",
-            1,
-        )
+        c.replacen("[clients.assistant]\n", "[profiles.anywhere]\nmode = \"allow-all\"\n[profiles.wild]\nallow = [\"*.example.org\"]\n[clients.assistant]\n", 1)
+            .replace("profiles = [\"deps-npm\", \"deps-e2e\", \"docs\", \"open\"]", "profiles = [\"deps-npm\", \"deps-e2e\", \"docs\", \"open\", \"anywhere\", \"wild\"]")
     })
     .await;
     let s = h.call("assistant", "GET", "/v1/status", None).await.json();
     assert_eq!(s["allow_all_profiles"], json!(["anywhere", "open"]));
+    assert_eq!(s["profiles"], json!(["deny-all", "anywhere", "deps-e2e", "deps-npm", "docs", "open", "wild"]));
     let other = h.call("chatbot-b", "GET", "/v1/status", None).await.json();
     assert_eq!(other["allow_all_profiles"], json!([]));
 }

@@ -49,6 +49,9 @@ pub struct Config {
     /// shares. `[cap_groups.<name>]` is the table's old name.
     #[serde(default, alias = "cap_groups")]
     pub budgets: BTreeMap<String, Budget>,
+    /// Network profiles, defined once for every client that may name them.
+    #[serde(default)]
+    pub profiles: BTreeMap<String, ProfileCfg>,
     /// The configured identities, by name. `[agents.<name>]` is the table's old
     /// name (HS-86: an agent is a client, and the guest's program keeps the
     /// name `agent`).
@@ -319,7 +322,11 @@ pub struct ClientCfg {
     /// may keep sandboxes) plus the budget's running cap (8, the runner's default
     /// slots, when the budget has none, as a client without one has).
     pub workspaces_max: Option<i64>,
-    #[serde(default)]
+    /// Names as written by this client. Resolved bodies stay in `profiles` so
+    /// existing consumers keep their established representation.
+    #[serde(default, rename = "profiles")]
+    pub profile_names: Vec<String>,
+    #[serde(skip)]
     pub profiles: BTreeMap<String, ProfileCfg>,
     /// Env names whose values a command's `env` may carry past the
     /// secret-shape check (SPEC.md *Secret-shape check*). Exact,
@@ -676,6 +683,11 @@ fn old_names_in(root: &toml::Table) -> (Vec<OldName>, Vec<String>) {
             for (name, value) in clients {
                 // A client that is not a table is the parse's to refuse.
                 let toml::Value::Table(client) = value else { continue };
+                if matches!(client.get("profiles"), Some(toml::Value::Table(_))) {
+                    problems.push(format!(
+                        "client {name}: profiles is a list of names; define each profile once under [profiles.<name>] at the top of the file"
+                    ));
+                }
                 for n in OldName::CLIENT {
                     match (client.contains_key(n.old), client.contains_key(n.new)) {
                         (true, true) => problems.push(both(&format!("client {name}: "), &n)),
@@ -1026,6 +1038,7 @@ impl Config {
         }
         let mut cfg: Config = toml::from_str(text).map_err(|e| vec![e.to_string()])?;
         cfg.old_names = old_names;
+        cfg.resolve_profiles();
         cfg.resolve_scopes();
         let problems = cfg.validate();
         if problems.is_empty() {
@@ -1063,6 +1076,19 @@ impl Config {
                     g.scope_name = Some(name);
                 }
             }
+        }
+    }
+
+    /// Puts each client's named profiles in its established resolved map.
+    /// Unknown names remain absent for `validate` to report by client and name.
+    fn resolve_profiles(&mut self) {
+        let definitions = self.profiles.clone();
+        for client in self.clients.values_mut() {
+            client.profiles = client
+                .profile_names
+                .iter()
+                .filter_map(|name| definitions.get(name).cloned().map(|profile| (name.clone(), profile)))
+                .collect();
         }
     }
 
@@ -1185,6 +1211,20 @@ impl Config {
                 p.push(format!("budget {name}: max_vcpus must be 1..={MAX_VCPUS}"));
             }
         }
+        for (name, profile) in &self.profiles {
+            if name == "deny-all" {
+                p.push("profile deny-all: deny-all is built in".into());
+            }
+            if !id(name) {
+                p.push(format!("profile {name:?}: bad profile name"));
+            }
+            if profile.open_secs.is_some_and(|n| n <= self.sweep.network_warn_secs) {
+                p.push(format!(
+                    "profile {name}: open_secs must be more than sweep.network_warn_secs ({}), or the warning would come before the network opened",
+                    self.sweep.network_warn_secs
+                ));
+            }
+        }
         // Listener path -> the first client that has it.
         let mut listeners: BTreeMap<String, &str> = BTreeMap::new();
         for (name, a) in &self.clients {
@@ -1211,18 +1251,21 @@ impl Config {
                     listeners.insert(key, name.as_str());
                 }
             }
-            if a.profiles.contains_key("deny-all") {
-                p.push(format!("client {name}: deny-all is built in"));
-            }
-            for pn in a.profiles.keys().filter(|pn| !id(pn)) {
-                p.push(format!("client {name}: bad profile name {pn:?}"));
-            }
-            for (pname, pr) in &a.profiles {
-                if pr.open_secs.is_some_and(|n| n <= self.sweep.network_warn_secs) {
-                    p.push(format!(
-                        "client {name}: profile {pname}: open_secs must be more than sweep.network_warn_secs ({}), or the warning would come before the network opened",
-                        self.sweep.network_warn_secs
-                    ));
+            let mut seen_profiles = BTreeSet::new();
+            let mut said_duplicate = BTreeSet::new();
+            for profile in &a.profile_names {
+                if profile == "deny-all" {
+                    p.push(format!("client {name}: deny-all is built in"));
+                    continue;
+                }
+                if !seen_profiles.insert(profile) {
+                    if said_duplicate.insert(profile) {
+                        p.push(format!("client {name}: profile {profile:?} listed twice"));
+                    }
+                    continue;
+                }
+                if !self.profiles.contains_key(profile) {
+                    p.push(format!("client {name}: no profile {profile:?}"));
                 }
             }
             if a.secret_env_allow.len() > 16 {
@@ -2292,7 +2335,17 @@ mod tests {
 
     #[test]
     fn profile_open_secs_is_validated_and_defaults_to_the_sweeps() {
-        let with = |p: &str| format!("{BASE}\nprofiles.p = {p}\n");
+        let with = |p: &str| {
+            let body = p
+                .trim()
+                .trim_start_matches('{')
+                .trim_end_matches('}')
+                .replace(", open_secs", "\nopen_secs");
+            let text = BASE
+                .replacen("[runners.host1]", &format!("[profiles.p]\n{body}\n[runners.host1]"), 1)
+                .replace("[clients.assistant]", "[clients.assistant]\nprofiles = [\"p\"]");
+            text
+        };
         let cfg = Config::parse(&with("{ allow = [\"a.example\"], open_secs = 14400 }")).unwrap();
         assert_eq!(cfg.open_limit("assistant", "p"), 14_400);
         assert_eq!(cfg.clients["assistant"].profile("p").unwrap().runner_names().0, ["a.example"]);
@@ -2313,8 +2366,71 @@ mod tests {
         assert!(Config::parse(&with("{ mode = \"allow-all\", open_secs = 3600 }")).is_err());
         assert!(Config::parse(&with("{ mode = \"deny-all\", open_secs = 3600 }")).is_err());
         // The warning relation is read from the sweep's own setting.
-        let short = format!("{BASE}\nprofiles.p = {{ allow = [\"a.example\"], open_secs = 100 }}\n[sweep]\nnetwork_warn_secs = 60\n");
+        let short = format!("{}\nprofiles = [\"p\"]", BASE.replacen("[runners.host1]", "[profiles.p]\nallow = [\"a.example\"]\nopen_secs = 100\n[sweep]\nnetwork_warn_secs = 60\n[runners.host1]", 1));
         assert!(Config::parse(&short).is_ok());
+    }
+
+    #[test]
+    fn shared_profiles_are_loaded_once_and_client_lists_are_checked() {
+        const OLD: &str = "client assistant: profiles is a list of names; define each profile once under [profiles.<name>] at the top of the file";
+        for old in [
+            "[clients.assistant.profiles.p]\nallow = [\"a.example\"]",
+            "[clients.assistant]\nprofiles.p = { allow = [\"a.example\"] }",
+            "[clients.assistant]\nprofiles = { p = { allow = [\"a.example\"] } }",
+            "[clients.assistant.profiles]",
+        ] {
+            let text = if old.starts_with("[clients.assistant]") {
+                BASE.replacen("[clients.assistant]", old, 1)
+            } else {
+                format!("{BASE}\n{old}")
+            };
+            assert_eq!(Config::parse_all(&text).unwrap_err(), [OLD], "{old}");
+        }
+        let agents = BASE.replacen("[clients.assistant]", "[agents.assistant]\nprofiles = {}", 1);
+        assert_eq!(Config::parse_all(&agents).unwrap_err(), [OLD]);
+
+        let shared = BASE.replacen("[runners.host1]", "[profiles.p]\nallow = [\"a.example\"]\n[runners.host1]", 1).replacen("[clients.assistant]", "[clients.assistant]\nprofiles = [\"p\"]", 1);
+        let cfg = Config::parse(&shared).unwrap();
+        assert!(cfg.clients["assistant"].profile("p").is_some());
+        let no_profiles = Config::parse(BASE).unwrap();
+        assert!(no_profiles.clients["assistant"].profiles.is_empty());
+        let two = BASE.replacen("[runners.host1]", "[profiles.p]\nallow = [\"a.example\"]\n[profiles.q]\nallow = [\"b.example\"]\n[runners.host1]", 1).replace("[clients.assistant]", "[clients.assistant]\nprofiles = [\"p\"]");
+        let one_of_two = Config::parse(&two).unwrap();
+        assert!(one_of_two.clients["assistant"].profile("p").is_some());
+        assert!(one_of_two.clients["assistant"].profile("q").is_none());
+        assert_eq!(one_of_two.clients["assistant"].profile("deny-all"), Some(Profile::DenyAll));
+        assert_eq!(no_profiles.clients["assistant"].profile("deny-all"), Some(Profile::DenyAll));
+        let empty = Config::parse(&BASE.replace("[clients.assistant]", "[clients.assistant]\nprofiles = []")).unwrap();
+        assert!(empty.clients["assistant"].profiles.is_empty());
+        assert_eq!(empty.clients["assistant"].profile("deny-all"), Some(Profile::DenyAll));
+        let unused = Config::parse(&BASE.replacen("[runners.host1]", "[profiles.unused]\nallow = [\"a.example\"]\n[runners.host1]", 1)).unwrap();
+        assert!(unused.check_config_warnings("/config.toml").is_empty());
+        assert!(unused.old_names.is_empty());
+        let listed = |list: &str| BASE.replacen("[runners.host1]", "[profiles.p]\nallow = [\"a.example\"]\n[runners.host1]", 1).replace("[clients.assistant]", &format!("[clients.assistant]\nprofiles = {list}"));
+        assert_eq!(Config::parse_all(&listed("[\"missing\"]")).unwrap_err(), ["client assistant: no profile \"missing\""]);
+        assert_eq!(Config::parse_all(&listed("[\"p\", \"p\"]")).unwrap_err(), ["client assistant: profile \"p\" listed twice"]);
+        assert_eq!(Config::parse_all(&listed("[\"deny-all\"]")).unwrap_err(), ["client assistant: deny-all is built in"]);
+        assert_eq!(Config::parse_all(&listed("[\"p\", \"p\", \"p\"]")).unwrap_err(), ["client assistant: profile \"p\" listed twice"]);
+        assert_eq!(Config::parse_all(&listed("[\"nope\", \"nope\"]")).unwrap_err(), ["client assistant: no profile \"nope\"", "client assistant: profile \"nope\" listed twice"]);
+        assert_eq!(Config::parse_all(&listed("[\"deny-all\", \"deny-all\"]")).unwrap_err(), ["client assistant: deny-all is built in", "client assistant: deny-all is built in"]);
+        for value in ["[\"p\", 5]", "\"p\""] {
+            let problems = Config::parse_all(&listed(value)).unwrap_err();
+            assert!(problems[0].contains("invalid type") && (problems[0].contains("expected a string") || problems[0].contains("expected a sequence")), "{value}: {problems:?}");
+            assert!(!problems[0].contains("expected a map"), "{value}: {problems:?}");
+        }
+        let top_level_not_table = BASE.replacen("[runners.host1]", "profiles = [\"p\"]\n[runners.host1]", 1);
+        assert!(Config::parse_all(&top_level_not_table).is_err());
+        let shared_two = two_clients("[profiles.p]\nallow = [\"a.example\"]").replace("[clients.a]", "[clients.a]\nprofiles = [\"p\"]").replace("[clients.b]", "[clients.b]\nprofiles = [\"p\"]");
+        let both = Config::parse(&shared_two).unwrap();
+        assert!(both.clients["a"].profile("p").is_some());
+        assert_eq!(both.clients["a"].profile("p"), both.clients["b"].profile("p"));
+        for body in ["allow = [\"a.example\"]\nopen_secs = 59", "allow = [\"a.example\"]\nopen_secs = 300"] {
+            let problems = Config::parse_all(&BASE.replacen("[runners.host1]", &format!("[profiles.p]\n{body}\n[runners.host1]"), 1)).unwrap_err();
+            assert!(problems.iter().all(|p| (p.contains("profile p") || p.contains("[profiles.p]")) && !p.contains("client")), "{body}: {problems:?}");
+        }
+        assert!(Config::parse(&BASE.replacen("[runners.host1]", "[profiles.deny-all]\nmode = \"deny-all\"\n[runners.host1]", 1)).unwrap_err().contains("profile deny-all: deny-all is built in"));
+        let invalid_name = BASE.replacen("[runners.host1]", "[profiles.\"bad name\"]\nallow = [\"a.example\"]\n[runners.host1]", 1).replacen("[clients.assistant]", "[clients.assistant]\nprofiles = [\"bad name\"]", 1);
+        assert_eq!(Config::parse_all(&invalid_name).unwrap_err(), ["profile \"bad name\": bad profile name"]);
     }
 
     /// A config with clients named `a` and `b` on one budget, and `extra`

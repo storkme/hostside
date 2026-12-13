@@ -116,17 +116,26 @@ There is no network card in the guest. Programs in it use the usual proxy settin
 
 ### Profiles
 
-A profile is a named list of hostnames, written per client in the broker's config. `deny-all` always exists and allows nothing, DNS included. A sandbox is created under one profile and can be moved to another while it runs.
+A profile is a named list of hostnames, defined once at the top of the broker's config as `[profiles.<name>]`. A client names the profiles it may use with `profiles = ["<name>", ...]`. `deny-all` always exists and allows nothing, DNS included. A sandbox is created under one profile and can be moved to another while it runs. No key or an empty list gives the client `deny-all` alone; an unknown or duplicate name, or `deny-all` in the list, is a load error. A top-level profile that no client lists is allowed silently. The old per-client table and map forms are refused with `client x: profiles is a list of names; define each profile once under [profiles.<name>] at the top of the file` (x is the client's name).
 
 When a profile changes, **open connections the new list does not allow are closed**, not left to drain.
 
 ```toml
+[profiles.github]
+allow = ["github.com"]
+
+[profiles.deps-npm]
+allow = ["registry.npmjs.org"]
+
+[profiles.deps-py]
+allow = ["pypi.org", "files.pythonhosted.org"]
+
+[profiles.deps-rust]
+allow = ["index.crates.io", "static.crates.io"]
+
 [clients.mybot]
-switch = "own-profiles"
-profiles.github    = { allow = ["github.com"] }
-profiles.deps-npm  = { allow = ["registry.npmjs.org"] }
-profiles.deps-py   = { allow = ["pypi.org", "files.pythonhosted.org"] }
-profiles.deps-rust = { allow = ["index.crates.io", "static.crates.io"] }
+widen = "own-profiles"
+profiles = ["github", "deps-npm", "deps-py", "deps-rust"]
 ```
 
 ### What the proxy enforces

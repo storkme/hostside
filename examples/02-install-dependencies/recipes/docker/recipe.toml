@@ -21,11 +21,18 @@
 #   set: one on a bridge does not reach the proxy;
 # - images pulled through the proxy under a profile that names the registries.
 #
-# The example's config.toml lacks what it needs, in the client's entry:
+# The example's config.toml lacks what it needs: define both profiles once at
+# the top level and list their names in the client's profiles array:
 #
-#   profiles.deps-apt = { allow = ["archive.ubuntu.com", "security.ubuntu.com"] }
-#   profiles.registries = { allow = ["registry-1.docker.io", "auth.docker.io",
-#     "production.cloudfront.docker.com", "ghcr.io", "pkg-containers.githubusercontent.com"] }
+#   [profiles.deps-apt]
+#   allow = ["archive.ubuntu.com", "security.ubuntu.com"]
+#
+#   [profiles.registries]
+#   allow = ["registry-1.docker.io", "auth.docker.io",
+#     "production.cloudfront.docker.com", "ghcr.io", "pkg-containers.githubusercontent.com"]
+#
+#   [clients.assistant]
+#   profiles = ["deps-apt", "registries"]
 #   persistent_allowed = true
 #   max_persistent = 1
 #   environments_max = 2

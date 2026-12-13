@@ -10,13 +10,18 @@
 # network and does not run it): the three commands above built it in about 8 s (134 MiB of a 1 GiB
 # disk) and `sqlite3 --version` printed 3.45.1 in a sandbox whose fetches were refused (403).
 #
-# The example's config.toml lacks what it needs, in the client's entry: a
-# profile that allows the archive (the two hosts the image's apt is pointed
-# at, docs/engine.md), kept sandboxes with a place for the build's (it holds
-# one of max_persistent until the save takes it), and room for an
-# environment:
+# The example's config.toml lacks what it needs: define this profile once at
+# the top level, then list it by name in the client's profiles array. It
+# allows the archive (the two hosts the image's apt is pointed at,
+# docs/engine.md). The client also needs kept sandboxes with a place for the
+# build's (it holds one of max_persistent until the save takes it), and room
+# for an environment:
 #
-#   profiles.deps-apt = { allow = ["archive.ubuntu.com", "security.ubuntu.com"] }
+#   [profiles.deps-apt]
+#   allow = ["archive.ubuntu.com", "security.ubuntu.com"]
+#
+#   [clients.assistant]
+#   profiles = ["deps-apt"]
 #   persistent_allowed = true
 #   max_persistent = 1
 #   environments_max = 2

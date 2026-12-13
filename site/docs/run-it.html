@@ -247,6 +247,9 @@ cat <span class="hl-punct">&gt;</span> /tmp/sb/config.toml <span class="hl-punct
 <span class="hl-string">[sweep]</span>
 <span class="hl-string">interval_secs = 0</span>
 <span class="hl-string">[budgets.mybot]</span>
+<span class="hl-string">[profiles.deps-npm]</span>
+<span class="hl-string">allow = ["registry.npmjs.org"]</span>
+
 <span class="hl-string">[clients.mybot]</span>
 <span class="hl-string">budget = "mybot"</span>
 <span class="hl-string">listen = { kind = "unix", path = "/tmp/sb/mybot/api.sock", uid = $(id -u) }</span>
@@ -254,7 +257,7 @@ cat <span class="hl-punct">&gt;</span> /tmp/sb/config.toml <span class="hl-punct
 <span class="hl-string">max_persistent = 2</span>
 <span class="hl-string">timeout_max_ms = 600000</span>
 <span class="hl-string">extend_max_ms = 60000</span>
-<span class="hl-string">profiles.deps-npm = { allow = ["registry.npmjs.org"] }</span>
+<span class="hl-string">profiles = ["deps-npm"]</span>
 <span class="hl-punct">EOF</span>
 target/release/hostsided --check-config /tmp/sb/config.toml
 target/release/hostsided --config /tmp/sb/config.toml <span class="hl-punct">&amp;</span>

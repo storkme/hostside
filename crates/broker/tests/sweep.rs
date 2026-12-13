@@ -661,8 +661,8 @@ async fn the_network_clock_is_wall_clock_since_leaving_deny_all() {
 /// `deps-npm` may stay open four hours; every other profile keeps `[sweep]`'s 15 minutes.
 fn long_npm(s: String) -> String {
     s.replace("idle_secs = 600", "idle_secs = 99999").replace(
-        r#"profiles.deps-npm = { allow = ["registry.npmjs.org"] }"#,
-        r#"profiles.deps-npm = { allow = ["registry.npmjs.org"], open_secs = 14400 }"#,
+        "[profiles.deps-npm]\nallow = [\"registry.npmjs.org\"]",
+        "[profiles.deps-npm]\nallow = [\"registry.npmjs.org\"]\nopen_secs = 14400",
     )
 }
 
@@ -692,12 +692,7 @@ async fn a_profile_may_keep_the_network_open_longer() {
 
 #[tokio::test]
 async fn a_switch_between_open_profiles_is_held_to_the_new_profiles_limit() {
-    let h = start_with(|s| long_npm(s).replace(
-        r#"profiles.docs = { allow = ["registry.npmjs.org", "docs.rs"] }"#,
-        r#"profiles.docs = { allow = ["registry.npmjs.org", "docs.rs"] }
-widen = "own-profiles""#,
-    ))
-    .await;
+    let h = start_with(|s| docs_and_npm(s)).await;
     let set = |p: &str| Some(json!({"profile": p}));
     let name = h.create("assistant", json!({"profile": "docs"})).await;
     // Open 14 minutes on a 15-minute profile, then onto the four-hour one:
@@ -716,12 +711,7 @@ widen = "own-profiles""#,
 
 #[tokio::test]
 async fn a_warning_given_under_one_limit_is_given_again_under_another() {
-    let h = start_with(|s| long_npm(s).replace(
-        r#"profiles.docs = { allow = ["registry.npmjs.org", "docs.rs"] }"#,
-        r#"profiles.docs = { allow = ["registry.npmjs.org", "docs.rs"] }
-widen = "own-profiles""#,
-    ))
-    .await;
+    let h = start_with(|s| docs_and_npm(s)).await;
     let name = h.create("assistant", json!({"profile": "docs"})).await;
     h.db().execute("UPDATE sandboxes SET net_since = net_since - 700", []).unwrap();
     h.sweep(0).await;
@@ -743,24 +733,26 @@ widen = "own-profiles""#,
 /// `docs` as the base config has it, `deps-npm` four hours, and the assistant may switch between
 /// them (`own-profiles`), as the test above does.
 fn docs_and_npm(s: String) -> String {
-    long_npm(s).replace(
-        r#"profiles.docs = { allow = ["registry.npmjs.org", "docs.rs"] }"#,
-        r#"profiles.docs = { allow = ["registry.npmjs.org", "docs.rs"] }
-widen = "own-profiles""#,
-    )
+    long_npm(s).replacen("[clients.assistant]\n", "[clients.assistant]\nwiden = \"own-profiles\"\n", 1)
 }
 
-const DOCS: &str = r#"profiles.docs = { allow = ["registry.npmjs.org", "docs.rs"] }"#;
+const DOCS: &str = "[profiles.docs]\nallow = [\"registry.npmjs.org\", \"docs.rs\"]";
 
 /// `docs` with an `open_secs` of its own.
 fn docs_open(secs: i64) -> String {
-    format!(r#"profiles.docs = {{ allow = ["registry.npmjs.org", "docs.rs"], open_secs = {secs} }}"#)
+    format!("[profiles.docs]\nallow = [\"registry.npmjs.org\", \"docs.rs\"]\nopen_secs = {secs}")
 }
 
 /// `from` replaced by `to` in a config, which must hold it.
 fn replace_once(text: String, from: &str, to: &str) -> String {
     assert!(text.contains(from), "{from} is not in the config");
-    text.replace(from, to)
+    let mut out = text.replace(from, to);
+    if to.is_empty() {
+        if let Some(name) = from.strip_prefix("[profiles.").and_then(|n| n.split(']').next()) {
+            out = out.replace(&format!(", \"{name}\""), "").replace(&format!("\"{name}\", "), "");
+        }
+    }
+    out
 }
 
 /// A limit lengthened by a config edit and a restart: a warning given under the old limit is

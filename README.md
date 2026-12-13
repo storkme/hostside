@@ -260,6 +260,9 @@ socket = "/tmp/sb/runner.sock"
 [sweep]
 interval_secs = 0
 [budgets.mybot]
+[profiles.deps-npm]
+allow = ["registry.npmjs.org"]
+
 [clients.mybot]
 budget = "mybot"
 listen = { kind = "unix", path = "/tmp/sb/mybot/api.sock", uid = $(id -u) }
@@ -267,7 +270,7 @@ persistent_allowed = true
 max_persistent = 2
 timeout_max_ms = 600000
 extend_max_ms = 60000
-profiles.deps-npm = { allow = ["registry.npmjs.org"] }
+profiles = ["deps-npm"]
 EOF
 target/release/hostsided --check-config /tmp/sb/config.toml
 target/release/hostsided --config /tmp/sb/config.toml &

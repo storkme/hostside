@@ -77,6 +77,13 @@ modes the checks insist on:
 /etc/hostside-gateway/keys/*                hostside-gateway:hostside-gateway       0400   its credentials, made by hand
 ```
 
+For broker profiles, define each `[profiles.<name>]` table once at the top of
+`config.toml`; a `[clients.<name>]` selects names with `profiles = ["<name>",
+...]`. No key or an empty list gives that client built-in `deny-all` alone.
+An unknown or duplicate name, or `deny-all` in the list, is a load error; an
+unused top-level profile is allowed silently. The former per-client profile
+table and map forms are refused with `client x: profiles is a list of names; define each profile once under [profiles.<name>] at the top of the file` (x is the client's name).
+
 With capabilities, `cap_service_uid` in runner.toml is `id -u hostside-gateway`: the
 user is given its uid at the first install, by `systemd-sysusers`. The
 runner's check also judges the jail's files, the kernel and the image, at

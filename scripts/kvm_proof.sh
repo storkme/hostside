@@ -878,15 +878,24 @@ EOF
 
     # HS-87: two profiles with no name in common on [clients.nocap], for cap_smoke.py's Phase 1e (a sandbox on both, then on one).
     # Only without HOSTSIDE_HOLD: scripts/hold_menu_check.py refuses a client other than `dev` that has profiles, and a held stack's
-    # config must be what it always was. They are a sub-table of nocap, named, appended after the heredoc above.
+    # config must be what it always was. Their definitions are shared at the
+    # top level and nocap lists their names.
     if [ -z "${HOSTSIDE_HOLD:-}" ]; then
         cat >> /etc/hostside/config.toml <<'EOF'
 
 # HS-87: two profiles with no name in common on [clients.nocap], for cap_smoke.py's Phase 1e (a sandbox on both, then on one).
-[clients.nocap.profiles]
-github = { allow = ["github.com"] }
-deps-rust = { allow = ["index.crates.io", "static.crates.io"] }
+[profiles.github]
+allow = ["github.com"]
+[profiles.deps-rust]
+allow = ["index.crates.io", "static.crates.io"]
 EOF
+        awk 'BEGIN { inside = 0 }
+             /^\[/ { inside = ($0 == "[clients.nocap]") }
+             { print }
+             inside && $0 == "widen = \"tighten-only\"" { print "profiles = [\"github\", \"deps-rust\"]" }' \
+            /etc/hostside/config.toml > /tmp/config.toml.new
+        cat /tmp/config.toml.new > /etc/hostside/config.toml
+        rm -f /tmp/config.toml.new
     fi
 
     # HOSTSIDE_HOLD: the client `dev` for the host's caller. Its socket is in $HOSTSIDE_HOLD_DIR (/hold
@@ -995,10 +1004,19 @@ EOF
             rm -f /tmp/config.toml.new /tmp/dev-sizes.toml
         fi
         # HOSTSIDE_HOLD_PROFILES: network profiles for `dev`, from a CLOSED set (the host lists are the ones of deploy/config.toml's
-        # example and SPEC.md's table; no host name comes from the environment). Written into [clients.dev] only, after its
-        # `widen` line. Without the variable nothing is written: the file is what it always was.
+        # example and SPEC.md's table; no host name comes from the environment). The client gets a name list and each
+        # profile is defined once at the top level. Without the variable nothing is written: the file is what it always was.
         if [ -n "${HOSTSIDE_HOLD_PROFILES:-}" ]; then
             : > /tmp/dev-profiles.toml
+            : > /tmp/dev-profile-defs.toml
+            printf 'profiles = [' >> /tmp/dev-profiles.toml
+            first_profile=1
+            for hold_p in $(printf %s "$HOSTSIDE_HOLD_PROFILES" | tr , ' '); do
+                [ "$first_profile" = 1 ] || printf ', ' >> /tmp/dev-profiles.toml
+                printf '"%s"' "$hold_p" >> /tmp/dev-profiles.toml
+                first_profile=0
+            done
+            printf ']\n' >> /tmp/dev-profiles.toml
             for hold_p in $(printf %s "$HOSTSIDE_HOLD_PROFILES" | tr , ' '); do
                 case "$hold_p" in
                     github)    hold_hosts='"github.com"' ;;
@@ -1010,18 +1028,18 @@ EOF
                 hold_open=
                 case "$hold_p" in deps-npm|deps-rust|deps-py) [ -z "${HOSTSIDE_HOLD_PROFILE_OPEN_SECS:-}" ] || hold_open=", open_secs = $HOSTSIDE_HOLD_PROFILE_OPEN_SECS" ;; esac
                 if [ -n "$hold_hosts" ]; then
-                    echo "profiles.$hold_p = { allow = [$hold_hosts]$hold_open }" >> /tmp/dev-profiles.toml
+                    printf '[profiles.%s]\nallow = [%s]\n%s\n' "$hold_p" "$hold_hosts" "${hold_open#, }" >> /tmp/dev-profile-defs.toml
                 elif [ -n "${HOSTSIDE_HOLD_FILE_PROFILES:-}" ]; then
                     # A profile of HOSTSIDE_HOLD_PROFILES_FILE, as the host checked it (strict host names, open_secs 301..86400)
                     # and passed it, as JSON in HOSTSIDE_HOLD_FILE_PROFILES: the file itself is not read here.
                     python3 -I -c '
 import json, os, sys
 t = json.loads(os.environ["HOSTSIDE_HOLD_FILE_PROFILES"])[sys.argv[1]]
-line = "profiles." + sys.argv[1] + " = { allow = [" + ", ".join(json.dumps(h) for h in t["allow"]) + "]"
+line = "[profiles." + sys.argv[1] + "]\nallow = [" + ", ".join(json.dumps(h) for h in t["allow"]) + "]"
 if "open_secs" in t:
-    line += ", open_secs = " + str(int(t["open_secs"]))
-print(line + " }")
-' "$hold_p" >> /tmp/dev-profiles.toml || { echo "kvm_proof.sh: HOSTSIDE_HOLD_PROFILES: no profile $hold_p" >&2; exit 1; }
+    line += "\nopen_secs = " + str(int(t["open_secs"]))
+print(line)
+' "$hold_p" >> /tmp/dev-profile-defs.toml || { echo "kvm_proof.sh: HOSTSIDE_HOLD_PROFILES: no profile $hold_p" >&2; exit 1; }
                 else
                     echo "kvm_proof.sh: HOSTSIDE_HOLD_PROFILES: no profile $hold_p" >&2; exit 1
                 fi
@@ -1032,7 +1050,11 @@ print(line + " }")
                  inside && $0 == "widen = \"own-profiles\"" { while ((getline l < "/tmp/dev-profiles.toml") > 0) print l }' \
                 /etc/hostside/config.toml > /tmp/config.toml.new
             cat /tmp/config.toml.new > /etc/hostside/config.toml
-            rm -f /tmp/config.toml.new /tmp/dev-profiles.toml
+            awk 'BEGIN { inside = 0 }
+                 $0 == "[clients.dev]" { while ((getline l < "/tmp/dev-profile-defs.toml") > 0) print l }
+                 { print }' /etc/hostside/config.toml > /tmp/config.toml.new
+            cat /tmp/config.toml.new > /etc/hostside/config.toml
+            rm -f /tmp/config.toml.new /tmp/dev-profiles.toml /tmp/dev-profile-defs.toml
         fi
         # HOSTSIDE_CLAUDE_BIN: the CLI as a guest's client of the model route (the stand-in) and of tools.mcp.
         if [ -e /host/claude ]; then

@@ -195,11 +195,14 @@ fn real_config(s: String) -> String {
         .replace(
             "timeout_max_ms = 600000\nextend_max_ms = 60000",
             "timeout_max_ms = 1800000\nextend_max_ms = 600000",
+        )
+        .replace(
+            "profiles = [\"deps-npm\", \"deps-e2e\", \"docs\", \"open\"]",
+            "profiles = [\"deps-npm\", \"deps-e2e\"]",
         );
-    let real = |l: &&str| !l.starts_with("profiles.docs") && !l.starts_with("profiles.open");
     // `uploads_secret_check` is off by default; it is on here so the refusals fixture keeps the
     // wire shape of an upload refused for a secret shape, which a client with it on will meet.
-    upload_check_on("assistant")(s.lines().filter(real).collect::<Vec<_>>().join("\n"))
+    upload_check_on("assistant")(s)
 }
 
 async fn real_broker() -> H {

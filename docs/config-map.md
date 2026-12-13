@@ -204,7 +204,23 @@ The runner's check enforces one rule of its own here: `mem_budget_mib` must hold
 
 **widen** (`switch` before 2026-12-06). config.toml's per-client `widen`: which network profile a running sandbox may change to. `tighten-only` (the default): a new allow list within the current one. `own-profiles`: any of the client's own profiles, either way, never `allow-all`. A change the rule refuses is `broker_widen`. Unrelated to the sweep's cut to `deny-all` and to the control socket's `stop`.
 
-**profile.** A broker client's named network allowlist, config.toml's `profiles.<name> = { allow = [...], open_secs = … }`, or `mode = "allow-all"`. `deny-all` is built in and is what a create gets when it names none. The runner's proxy receives only the names; the gateway has no profiles.
+**profile.** A broker network allowlist, defined once at the top of
+config.toml as `[profiles.<name>]`. Its body is either `allow` (optionally
+with `open_secs`) or `mode = "deny-all"` / `mode = "allow-all"`; a profile
+named `deny-all` itself is forbidden, but a differently named `mode =
+"deny-all"` profile is valid. A client selects only names with
+`profiles = ["<name>", ...]`. Every selected name must be defined, no name
+may be selected twice by one client, and
+`deny-all` may not be selected;
+these are load errors naming the client and profile name. The top-level
+`[profiles]` table is optional; if absent or empty, any listed name is the
+same unknown-name load error. Omitting the client `profiles` key, or setting
+an empty list, gives it
+`deny-all` alone. Top-level profile definitions are validated even when no
+client lists them: names match `^[A-Za-z0-9_-]{1,128}$`, and `open_secs` on
+an allow-list profile is 60 through 86400 and above
+`[sweep].network_warn_secs`. An unused definition is allowed silently. The old
+per-client table and map forms are refused at load with `client x: profiles is a list of names; define each profile once under [profiles.<name>] at the top of the file` (x is the client's name). Status remains the client's own: `deny-all` first, then its listed names sorted. The runner's proxy receives only the names; the gateway has no profiles.
 
 **grant.** A capability given to someone. In config.toml, `[clients.<name>.grants."<cap>"]` (`scope`, `limits`, and `egress`, which stays in the broker) is for that client's guests: the runner registers it for each guest, and the gateway judges it then. In hostside-gateway.toml, `[host_callers.<name>.grants."<cap>"]` (`scope`, `limits`) is for a host caller, judged when the file is loaded. Either way it names a capability on the menu.
 

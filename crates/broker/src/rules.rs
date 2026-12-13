@@ -1101,6 +1101,18 @@ mod tests {
         [budgets.bot]
         max_running = 2
         max_vcpus = 1
+        [profiles.docs]
+        allow = ["example.com", "docs.rs"]
+        [profiles.narrow]
+        allow = ["example.com"]
+        [profiles.wild]
+        allow = ["*.example.org", "Docs.RS"]
+        [profiles.open]
+        mode = "allow-all"
+        [profiles.github]
+        allow = ["github.com"]
+        [profiles.deps-rust]
+        allow = ["index.crates.io", "static.crates.io"]
         [clients.assistant]
         budget = "assistant"
         listen = { kind = "unix", path = "/tmp/x/assistant.sock", uid = 1 }
@@ -1108,10 +1120,7 @@ mod tests {
         max_persistent = 2
         timeout_max_ms = 600000
         extend_max_ms = 60000
-        profiles.docs = { allow = ["example.com", "docs.rs"] }
-        profiles.narrow = { allow = ["example.com"] }
-        profiles.wild = { allow = ["*.example.org", "Docs.RS"] }
-        profiles.open = { mode = "allow-all" }
+        profiles = ["docs", "narrow", "wild", "open"]
         [clients.bot]
         budget = "bot"
         listen = { kind = "unix", path = "/tmp/x/bot.sock", uid = "chatbot" }
@@ -1119,9 +1128,7 @@ mod tests {
         widen = "own-profiles"
         timeout_max_ms = 60000
         extend_max_ms = 60000
-        profiles.github = { allow = ["github.com"] }
-        profiles.deps-rust = { allow = ["index.crates.io", "static.crates.io"] }
-        profiles.open = { mode = "allow-all" }
+        profiles = ["github", "deps-rust", "open"]
     "#;
 
     fn cfg() -> Config {
@@ -1797,7 +1804,7 @@ mod tests {
     #[test]
     fn config_rejects() {
         let bad = [
-            CFG.replace("profiles.open = { mode = \"allow-all\" }\n        [clients.bot]", "profiles.deny-all = { mode = \"allow-all\" }\n        [clients.bot]"),
+            CFG.replace("[profiles.open]\n        mode = \"allow-all\"", "[profiles.deny-all]\n        mode = \"allow-all\""),
             format!("metrics_listen = \"0.0.0.0:9\"\n{CFG}"),
             // Unix is the only kind of listener, one per client.
             CFG.replace("/tmp/x/bot.sock", "/tmp/x/assistant.sock"),

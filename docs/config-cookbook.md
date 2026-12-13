@@ -50,16 +50,23 @@ d /run/hostside/assistant  2750 hostside assistant-watch -
 
 A sandbox may open the network to a registry's hosts for a while, then goes back to `deny-all`; sized for a real Rust build.
 
-`config.toml`, in the client's table:
+`config.toml`, with profiles defined at the top and named by the client:
 ```toml
+[profiles.deps-npm]
+allow = ["registry.npmjs.org"]
+
+[profiles.deps-rust]
+allow = ["index.crates.io", "static.crates.io"]
+open_secs = 1800
+
+[clients.assistant]
 widen = "own-profiles"
 mem_mib_max = 4096
 disk_mib_max = 24576
-profiles.deps-npm = { allow = ["registry.npmjs.org"] }
-profiles.deps-rust = { allow = ["index.crates.io", "static.crates.io"], open_secs = 1800 }
+profiles = ["deps-npm", "deps-rust"]
 ```
 
-`widen = "own-profiles"` lets a running sandbox move between `deny-all` and the client's own allowlist profiles (never to `allow-all`). With `tighten-only` (the default, which is the only option when no profile is given) a running sandbox can only narrow: to a subset of what it has, or to `deny-all`. After a control `revoke` a sandbox is held to `tighten-only` whatever the client's `widen`. A profile is open for `[sweep] network_open_secs` (900 in deploy/), or its own `open_secs` (60 to 86400, and more than `[sweep] network_warn_secs`). The sizes are walkthrough 6's, a build of 2 vCPUs, 4 GB and a 24 GB disk.
+`widen = "own-profiles"` lets a running sandbox move between `deny-all` and the client's own listed allowlist profiles (never to `allow-all`). With `tighten-only` (the default, which is the only option when no profile is given) a running sandbox can only narrow: to a subset of what it has, or to `deny-all`. After a control `revoke` a sandbox is held to `tighten-only` whatever the client's `widen`. A profile is open for `[sweep] network_open_secs` (900 in deploy/), or its own `open_secs` (60 to 86400, and more than `[sweep].network_warn_secs`). A missing `profiles` key or an empty list gives `deny-all` alone. A listed name must be defined once under `[profiles.<name>]`; an unknown name, a duplicate, or `deny-all` in the list is a load error. The old per-client table and map forms are refused: `client x: profiles is a list of names; define each profile once under [profiles.<name>] at the top of the file` (x is the client's name). The sizes are walkthrough 6's, a build of 2 vCPUs, 4 GB and a 24 GB disk.
 
 `runner.toml`, `[limits]` (what `kvm_proof.sh` derives for two such guests at once, and four disks kept or running):
 ```toml
@@ -256,7 +263,7 @@ mem_mib_max = 1536
 disk_mib_max = 8192
 ```
 
-Caps live on the group, shared by every client that names it; sizes, lifetimes and profiles are each client's own. Two clients may share a uid (deploy/'s `chatbot-a` and `chatbot-b`): the broker tells them apart by the socket. The runner's `mem_mib_max` and `disk_mib_max` must cover the new maxima (config-map.md).
+Caps live on the group, shared by every client that names it; sizes, lifetimes and each client's list of top-level profiles are its own. Two clients may share a uid (deploy/'s `chatbot-a` and `chatbot-b`): the broker tells them apart by the socket. The runner's `mem_mib_max` and `disk_mib_max` must cover the new maxima (config-map.md).
 
 `/etc/tmpfiles.d/hostside-clients.conf`:
 ```

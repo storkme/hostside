@@ -108,6 +108,21 @@ max_vcpus = 2
 cpu_ms_month = 9000000        # 150 min
 cpu_ms_day = 1800000          # 30 min, UTC days
 
+[profiles.github]
+allow = ["github.com"]
+[profiles.deps-npm]
+allow = ["registry.npmjs.org"]
+[profiles.deps-e2e]
+allow = ["archive.ubuntu.com", "security.ubuntu.com", "registry.npmjs.org"]
+[profiles.deps-rust]
+allow = ["index.crates.io", "static.crates.io"]
+[profiles.deps-py]
+allow = ["pypi.org", "files.pythonhosted.org"]
+# A model API profile can be defined here, then listed by a client below.
+# [profiles.model-api]
+# allow = ["api.example.com"]
+# open_secs = 14400
+
 [clients.assistant]
 budget = "assistant"
 # The directory is made by tmpfiles.d with group assistant-watch (setgid); only
@@ -134,12 +149,8 @@ mem_mib_default = 512         # small by default, big when asked (the runner adm
 disk_mib_max = 4096
 disk_mib_default = 2048
 # workspaces_max = 16         # its sandboxes holding a disk, running or kept, and its environments; default max_persistent + protected_max + environments_max + the running cap (4 + 4 + 0 + 8 here)
-profiles.deps-npm = { allow = ["registry.npmjs.org"] }
-profiles.deps-e2e = { allow = ["archive.ubuntu.com", "security.ubuntu.com", "registry.npmjs.org"] }
-# A profile may keep the network open longer than [sweep] network_open_secs
-# (60..=86400, and more than network_warn_secs); the warning still comes
-# network_warn_secs before the cut. Absent: the sweep's value.
-# profiles.model-api = { allow = ["api.example.com"], open_secs = 14400 }
+profiles = ["deps-npm", "deps-e2e"]
+# See the commented [profiles.model-api] definition above for another profile.
 # Env names whose values a command's env may carry past the secret-shape check
 # (a command's env alone: not args, the command, uploads or a create's env).
 # Exact, case-sensitive, at most 16. Everything in that sandbox can read the
@@ -174,10 +185,7 @@ mem_mib_default = 512
 disk_mib_max = 8192
 workspaces_max = 4            # 3 kept + the group's running cap is 6, held to 4
 uploads_taint = false         # it uploads a small work log to every workspace, so taint would mark them all
-profiles.github = { allow = ["github.com"] }   # also the hosts a git source may come from
-profiles.deps-npm = { allow = ["registry.npmjs.org"] }
-profiles.deps-rust = { allow = ["index.crates.io", "static.crates.io"] }
-profiles.deps-py = { allow = ["pypi.org", "files.pythonhosted.org"] }
+profiles = ["github", "deps-npm", "deps-rust", "deps-py"]
 
 [clients.chatbot-b]
 budget = "shared"
@@ -195,10 +203,7 @@ mem_mib_default = 512
 disk_mib_max = 8192
 workspaces_max = 4
 uploads_taint = false         # it uploads a small work log to every workspace, so taint would mark them all
-profiles.github = { allow = ["github.com"] }
-profiles.deps-npm = { allow = ["registry.npmjs.org"] }
-profiles.deps-rust = { allow = ["index.crates.io", "static.crates.io"] }
-profiles.deps-py = { allow = ["pypi.org", "files.pythonhosted.org"] }
+profiles = ["github", "deps-npm", "deps-rust", "deps-py"]
 
 # Capabilities (SPEC.md, *Capabilities*; docs/cap.md): a client's grants, by
 # capability name, each with the `scope` and `limits` the gateway judges. A

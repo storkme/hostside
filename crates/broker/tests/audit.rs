@@ -675,10 +675,7 @@ async fn a_prune_leaves_nothing_of_the_rows_in_the_write_ahead_log() {
 async fn an_exempt_env_value_is_never_kept_or_echoed_and_the_row_names_it() {
     // chatbot-a lists the name; the assistant does not.
     let h = start_with(|s| {
-        s.replace(
-            "profiles.github = { allow = [\"github.com\"] }",
-            "secret_env_allow = [\"MODEL_KEY\"]\nprofiles.github = { allow = [\"github.com\"] }",
-        )
+        s.replacen("[clients.chatbot-a]\n", "[clients.chatbot-a]\nsecret_env_allow = [\"MODEL_KEY\"]\n", 1)
     })
     .await;
     // Built from pieces: no literal secret shape sits in the repo.
@@ -724,10 +721,7 @@ async fn an_exempt_env_value_is_never_kept_or_echoed_and_the_row_names_it() {
 }
 
 fn listing_bot(s: String) -> String {
-    s.replace(
-        "profiles.github = { allow = [\"github.com\"] }",
-        "secret_env_allow = [\"MODEL_KEY\"]\nprofiles.github = { allow = [\"github.com\"] }",
-    )
+    s.replacen("[clients.chatbot-a]\n", "[clients.chatbot-a]\nsecret_env_allow = [\"MODEL_KEY\"]\n", 1)
 }
 
 #[tokio::test]

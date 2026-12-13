@@ -731,7 +731,7 @@ clients. Caps that don't apply are `null`, never a magic number.
   "cap_group": "assistant",
   "budget": "assistant",
   "profile_rule": "tighten-only",
-  "profiles": ["deny-all", "deps-npm", "deps-e2e"],
+  "profiles": ["deny-all", "deps-e2e", "deps-npm"],
   "allow_all_profiles": [],
   "grants": ["gh.read", "local.kv"],
   "grant_sets": {"readonly": ["gh.read", "local.kv"]},
@@ -789,8 +789,8 @@ clients. Caps that don't apply are `null`, never a magic number.
   and `caps.environments_max` the most it may hold: 0 when its config sets
   none, `null` for a client that may not keep sandboxes. A disk awaiting
   deletion counts in none of them.
-- `profiles` is the client's own: the names of its configured profiles,
-  `deny-all` first, which a sandbox's list may name (*Profiles that
+- `profiles` is the client's own: `deny-all` first, then its listed profile
+  names sorted by name, which a sandbox's list may name (*Profiles that
   compose*). It is not a sandbox's list: each object in `sandboxes` carries
   its own `profiles`, as every sandbox object does.
 - `caps.cpu_ms_month` and `caps.cpu_ms_day` apply to the group.
@@ -1384,7 +1384,8 @@ stream to them and exposes none of them to `/v1` clients:
 
 ## Network
 
-Profiles are named in config, per client. Each is `deny-all`, `allow-all`, or
+Profiles are defined once at the top of config as `[profiles.<name>]`, and
+selected by name per client. Each is `deny-all`, `allow-all`, or
 a domain allowlist. A sandbox is on one of them, or on a list of several
 whose names the proxy takes together (*Profiles that compose*, below).
 **The proxy's list is the policy**: a guest has no
@@ -1545,7 +1546,7 @@ So a change from `github` to `github` and `deps-rust` is audited `{"from":
 "github", "from_profiles": ["github"], "to_profiles": ["deps-rust",
 "github"]}`, and the change back `{"from_profiles": ["deps-rust", "github"],
 "to": "github", "to_profiles": ["github"]}`. Two things that name profiles
-are not such records: `/v1/status`'s own `profiles`, the client's configured
+are not such records: `/v1/status`'s own `profiles`, the client's listed
 names (*`/v1/status`*), and an environment's defaults, which are part of a
 create's body and keep the one key their `PUT` named (*Environments*). The
 admin commands and the CLI print a list as its names joined by `+`
@@ -1599,11 +1600,12 @@ a sandbox on a removed profile (*Metrics*).
 
 **The limit.** A sandbox off `deny-all` on a list is held to the smallest of
 its profiles' limits, one rule whether its stored list still passes or now
-counts as `deny-all` (above): a profile the config still has gives its
-`open_secs`, or `[sweep].network_open_secs` when it has none; a profile the
-config no longer has counts as one without `open_secs`; and a profile that
-now stands alone by its `mode` gives `network_open_secs` too, since a
-profile with a `mode` carries no `open_secs` (the config refuses one). So
+counts as `deny-all` (above): a profile gives its `open_secs` when the client
+still lists it and its top-level definition sets `open_secs`; otherwise (it
+sets none, the client no longer lists it, or it is gone from the config), it
+uses `[sweep].network_open_secs`. A profile that now stands alone by its
+`mode` uses `network_open_secs` too, since a profile with a `mode` carries no
+`open_secs` (the config refuses one). So
 with `[sweep].network_open_secs = 900`, a list of `p` (`open_secs = 120`)
 and `q` (`open_secs = 1800`) is held to 120, and still to 120 once `q` is
 removed or given a `mode`. Composing never lengthens a limit, and nor does a
@@ -2339,6 +2341,68 @@ else `--check-config` and the start refuse the config),
 All sizes are MiB, named `_mib` as the runner's are; `/v1` takes `mem_mib`
 and `disk_mib` (`mem_mb` and `disk_mb` kept for now).
 
+**Profile configuration.** The top-level `[profiles]` table is optional; if
+absent, it is empty. A profile is defined once at the top of the broker's
+config as `[profiles.<name>]`. TOML's equivalent root spellings, such as
+`[profiles]` with `y = {...}`, `profiles.y = {...}`, and
+`profiles = { y = {...} }`, define the same table. TOML refuses a repeated
+top-level profile definition as a duplicate key before profile validation.
+
+Every top-level profile, whether or not any client lists it, is validated
+once here. Its name must match `^[A-Za-z0-9_-]{1,128}$` and must not be
+`deny-all`. Its body is either `mode = "deny-all"` or
+`mode = "allow-all"`, with no `allow` or `open_secs`, or a non-empty `allow`
+array of non-empty entries whose characters are ASCII letters, digits, `.`,
+`-` or `*` after lowercasing, with optional `open_secs`. `mode` and `allow`
+cannot be combined, and no other body keys are accepted. A profile named
+`deny-all` is forbidden; `mode = "deny-all"` under another valid name remains
+allowed. `open_secs`, when set on an allow-list profile, must be 60 through
+86400 seconds and more than `[sweep].network_warn_secs`; a mode profile
+cannot have `open_secs`. `open_secs` says how long a sandbox on that profile
+may stay off `deny-all` before the sweep's cut, in place of
+`[sweep].network_open_secs`; a profile without it, `allow-all`, and
+`deny-all` use the sweep's value. A sandbox on a list uses the smallest of
+its profiles' limits (*Profiles that compose*, *The limit*).
+
+Errors from `Config::validate`-style checks on a top-level profile—the name
+rule, `deny-all`, and `open_secs` not above `[sweep].network_warn_secs`—name
+the profile and no client. A bad body (an unknown key, wrong type, `mode`
+with `allow`, a bad `open_secs` range, or a bad domain) is refused as today,
+with the loader's existing message for it: a TOML error pointing at the
+offending line.
+
+A client names the profiles it may use with `profiles = ["<name>", ...]`;
+this is an array of names, not a table. No `profiles` key, or an empty list,
+gives the client built-in `deny-all` alone. For each entry of a non-empty list
+in order, `deny-all` gives one `deny-all` error naming the client and `deny-all`, and
+nothing more for that entry; otherwise, a name already seen in this list gives one duplicate error
+naming the client and that name and nothing more for that entry; otherwise, a
+name absent from the top-level table gives one unknown-name error naming the
+client and name. A name repeated more than twice gives one duplicate error, said once. Thus `["nope", "nope"]` gives one unknown-name and one
+duplicate error, while `["deny-all", "deny-all"]` gives two `deny-all`
+errors. A client that lists a top-level profile whose own definition is
+invalid gets no extra error for it; that definition is reported once at the
+top level. The array order does not affect status:
+`/v1/status` lists `deny-all` first, then the client's listed names sorted.
+
+The former per-client profile forms are refused at load: a
+`[clients.x.profiles.y]` table, `profiles.y = {...}` under a client, and
+`profiles = { y = {...} }`. Before typed config parsing, the loader checks the
+parsed TOML table, as it does for `old_names_in`; it reports this refusal once
+per offending client even when several profile entries are present, and
+other client keys do not mask it. Any table value at
+`clients.<name>.profiles`, including `{}` and `[clients.<name>.profiles]`,
+gets the refusal. A value that is neither a table nor an array (for example,
+a string) gets the normal TOML type error. The same rule applies under the
+accepted legacy `[agents.<name>]` spelling, and the error still says
+`client <name>:`. The exact error is `client x: profiles is a list of names; define each profile once under [profiles.<name>] at the top of the file` (x is the client's name). There is no alias or fallback for the old forms.
+
+No unused top-level profile is an error; it produces no `--check-config`
+warning and no startup log. The `/v1` API, CLI, `allow_all_profiles`,
+environments, recipes, and audit rows are unchanged. `tighten-only` and
+`own-profiles` keep their existing meanings over the client's listed names
+and `deny-all`.
+
 **Client configuration.** `[clients.<name>]` may set `idle_secs` (non-negative;
 0 disables that client's idle stop) and `timeout_default_ms` (1 through
 `timeout_max_ms`). `daemon_entrypoint` must be an absolute, printable
@@ -2356,14 +2420,7 @@ stored grants, the runner, the gateway, `/v1`) sees the table as though it
 were written on the grant. `grant_sets` names must be ordinary
 client ids and may contain only configured grants. `default_grant_set` must
 name one of those sets. `secret_env_allow` and `uploads_secret_check` are
-described under *Secret-shape check*. A profile written with an allow list
-may set `open_secs` (60 through
-86400, and more than `[sweep].network_warn_secs`): how long a sandbox on it
-may stay off `deny-all` before the sweep's cut, in place of
-`[sweep].network_open_secs`. A profile without it, `allow-all`, and
-`deny-all` use the sweep's. A sandbox on a list of profiles is held to the
-smallest of theirs, a profile since removed counting as one without it
-(*Profiles that compose*, *The limit*). Invalid values, unknown grant references, a
+described under *Secret-shape check*. Invalid values, unknown grant references, a
 scope name that is not one of the client's and unknown keys are refused by
 `--check-config`, which also prints, for each client with grants, one line
 naming them (a grant that takes a named scope says so:

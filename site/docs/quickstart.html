@@ -206,16 +206,25 @@ out; one side is <code>BOX:PATH</code>. <code>rm</code> deletes the sandbox and 
 <p>The sandbox may open the network to a registry's hosts, and the broker
 closes it again.</p>
 <p><code>examples/02-install-dependencies/config.toml</code> adds:</p>
-<pre tabindex="0"><code class="language-toml"><span class="hl-key">widen</span> <span class="hl-punct">=</span> <span class="hl-string">"own-profiles"</span>
-<span class="hl-key">profiles</span><span class="hl-punct">.</span><span class="hl-key">deps-npm</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">allow</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"registry.npmjs.org"</span><span class="hl-punct">]</span> <span class="hl-punct">}</span>
+<pre tabindex="0"><code class="language-toml"><span class="hl-section">[profiles.deps-npm]</span>
+<span class="hl-key">allow</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"registry.npmjs.org"</span><span class="hl-punct">]</span>
+
+<span class="hl-section">[clients.assistant]</span>
+<span class="hl-key">budget</span> <span class="hl-punct">=</span> <span class="hl-string">"default"</span>
+<span class="hl-key">listen</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">path</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/hostside/assistant/api.sock"</span><span class="hl-punct">,</span> <span class="hl-key">uid</span> <span class="hl-punct">=</span> <span class="hl-string">"assistant"</span> <span class="hl-punct">}</span>
+<span class="hl-key">timeout_default_ms</span> <span class="hl-punct">=</span> <span class="hl-number">300000</span>   <span class="hl-comment"># 5 min: a create without --timeout; at most timeout_max_ms</span>
+<span class="hl-key">widen</span> <span class="hl-punct">=</span> <span class="hl-string">"own-profiles"</span>
+<span class="hl-key">profiles</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"deps-npm"</span><span class="hl-punct">]</span>
 </code></pre>
 <ul>
-<li><code>profiles.&lt;name&gt;</code>: a named list of hosts. The proxy on the host lets the guest reach these and refuses every other.</li>
+<li><code>[profiles.&lt;name&gt;]</code>: a named list of hosts, defined once at the top of the file. The proxy on the host lets the guest reach these and refuses every other.</li>
+<li><code>profiles = ["&lt;name&gt;", ...]</code>: the names this client may use. An unknown or duplicate name, or <code>deny-all</code> in the list, is a load error. No key or an empty list means <code>deny-all</code> alone. The former per-client table and map forms are refused with <code>client x: profiles is a list of names; define each profile once under [profiles.&lt;name&gt;] at the top of the file</code> (x is the client's name).</li>
 <li><code>widen = "own-profiles"</code>: a running sandbox may move between <code>deny-all</code> and the client's own profiles. The default, <code>tighten-only</code>, lets it only narrow.</li>
 </ul>
 <p>The file also carries commented profiles other installs asked for
 (Playwright's browser CDN, Prisma's engines, a rustup toolchain), each with
-the why of its being opt-in: uncomment the ones your projects need.</p>
+the why of its being opt-in: uncomment the ones your projects need, then add
+each name to the client's <code>profiles</code> list too.</p>
 <p>Nothing else changes: the runner's file is the same. An opened profile is
 cut back to <code>deny-all</code> after 900 s (<code>[sweep] network_open_secs</code>), or after
 the profile's own <code>open_secs</code>.</p>

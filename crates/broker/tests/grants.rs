@@ -147,10 +147,7 @@ async fn empty_grants_fast_path_omits_v1_field_and_runner_cap_fields() {
 async fn create_subsetting_defaults_refusals_and_exact_principal_stamping() {
     let _ = logs();
     let h = start_with(|s| {
-        with_caps_config(s).replace(
-            "profiles.open = { mode = \"allow-all\" }",
-            "profiles.open = { mode = \"allow-all\" }\ndefault_grant_set = \"readonly\"",
-        )
+        with_caps_config(s).replacen("[clients.assistant]\n", "[clients.assistant]\ndefault_grant_set = \"readonly\"\n", 1)
     })
     .await;
 
@@ -549,10 +546,7 @@ async fn control_revoke_cuts_both_and_resume_never_widens() {
 async fn source_from_respects_grant_switch_rules() {
     let _ = logs();
     let h = start_with(|s| {
-        with_caps_config(s).replace(
-            "profiles.open = { mode = \"allow-all\" }",
-            "profiles.open = { mode = \"allow-all\" }\ndefault_grant_set = \"full\"",
-        )
+        with_caps_config(s).replacen("[clients.assistant]\n", "[clients.assistant]\ndefault_grant_set = \"full\"\n", 1)
     })
     .await;
 

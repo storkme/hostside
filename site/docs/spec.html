@@ -720,7 +720,7 @@ clients. Caps that don't apply are <code>null</code>, never a magic number.</p>
   <span class="hl-key">"cap_group"</span><span class="hl-punct">:</span> <span class="hl-string">"assistant"</span><span class="hl-punct">,</span>
   <span class="hl-key">"budget"</span><span class="hl-punct">:</span> <span class="hl-string">"assistant"</span><span class="hl-punct">,</span>
   <span class="hl-key">"profile_rule"</span><span class="hl-punct">:</span> <span class="hl-string">"tighten-only"</span><span class="hl-punct">,</span>
-  <span class="hl-key">"profiles"</span><span class="hl-punct">:</span> <span class="hl-punct">[</span><span class="hl-string">"deny-all"</span><span class="hl-punct">,</span> <span class="hl-string">"deps-npm"</span><span class="hl-punct">,</span> <span class="hl-string">"deps-e2e"</span><span class="hl-punct">]</span><span class="hl-punct">,</span>
+  <span class="hl-key">"profiles"</span><span class="hl-punct">:</span> <span class="hl-punct">[</span><span class="hl-string">"deny-all"</span><span class="hl-punct">,</span> <span class="hl-string">"deps-e2e"</span><span class="hl-punct">,</span> <span class="hl-string">"deps-npm"</span><span class="hl-punct">]</span><span class="hl-punct">,</span>
   <span class="hl-key">"allow_all_profiles"</span><span class="hl-punct">:</span> <span class="hl-punct">[</span><span class="hl-punct">]</span><span class="hl-punct">,</span>
   <span class="hl-key">"grants"</span><span class="hl-punct">:</span> <span class="hl-punct">[</span><span class="hl-string">"gh.read"</span><span class="hl-punct">,</span> <span class="hl-string">"local.kv"</span><span class="hl-punct">]</span><span class="hl-punct">,</span>
   <span class="hl-key">"grant_sets"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span><span class="hl-key">"readonly"</span><span class="hl-punct">:</span> <span class="hl-punct">[</span><span class="hl-string">"gh.read"</span><span class="hl-punct">,</span> <span class="hl-string">"local.kv"</span><span class="hl-punct">]</span><span class="hl-punct">}</span><span class="hl-punct">,</span>
@@ -778,8 +778,8 @@ a client that may not keep sandboxes, as <code>caps.max_persistent</code> is.
 and <code>caps.environments_max</code> the most it may hold: 0 when its config sets
 none, <code>null</code> for a client that may not keep sandboxes. A disk awaiting
 deletion counts in none of them.</li>
-<li><code>profiles</code> is the client's own: the names of its configured profiles,
-<code>deny-all</code> first, which a sandbox's list may name (<em>Profiles that
+<li><code>profiles</code> is the client's own: <code>deny-all</code> first, then its listed profile
+names sorted by name, which a sandbox's list may name (<em>Profiles that
 compose</em>). It is not a sandbox's list: each object in <code>sandboxes</code> carries
 its own <code>profiles</code>, as every sandbox object does.</li>
 <li><code>caps.cpu_ms_month</code> and <code>caps.cpu_ms_day</code> apply to the group.</li>
@@ -1280,7 +1280,8 @@ kept in its audit/event record, not its contents.</p>
 stream to them and exposes none of them to <code>/v1</code> clients:</p>
 <div class="table-wrap" tabindex="0"><table><thead><tr><th>frame</th><th>direction</th><th>meaning</th></tr></thead><tbody><tr><td><code>TUNNEL_DATA</code></td><td>both</td><td>stream bytes</td></tr><tr><td><code>TUNNEL_FIN</code></td><td>both</td><td>one half has ended</td></tr><tr><td><code>TUNNEL_RST</code></td><td>broker to guest</td><td>abort the tunnel</td></tr></tbody></table></div>
 <h2 id="network">Network</h2>
-<p>Profiles are named in config, per client. Each is <code>deny-all</code>, <code>allow-all</code>, or
+<p>Profiles are defined once at the top of config as <code>[profiles.&lt;name&gt;]</code>, and
+selected by name per client. Each is <code>deny-all</code>, <code>allow-all</code>, or
 a domain allowlist. A sandbox is on one of them, or on a list of several
 whose names the proxy takes together (<em>Profiles that compose</em>, below).
 <strong>The proxy's list is the policy</strong>: a guest has no
@@ -1408,7 +1409,7 @@ never disagree. So a client that never names two sees every key it saw
 before, with the value it had, and the list beside it. The pairs:</p>
 <div class="table-wrap" tabindex="0"><table><thead><tr><th>record</th><th>the list, always</th><th>the one name, when the list has one</th></tr></thead><tbody><tr><td>the sandbox object, wherever it appears (<em>The sandbox object</em>)</td><td><code>profiles</code></td><td><code>profile</code></td></tr><tr><td>a notice that names one: <code>warning</code> and <code>done</code> of <code>cut_network</code>, <code>done</code> of <code>cut_grants</code>, <code>reminder</code> (<em>Notices</em>)</td><td><code>profiles</code></td><td><code>profile</code></td></tr><tr><td>the audit's <code>create</code> and <code>resume</code> rows (<em>The audit</em>)</td><td><code>profiles</code></td><td><code>profile</code></td></tr><tr><td>the audit's <code>profile</code> row, a change: the list before it, and after it</td><td><code>from_profiles</code>, <code>to_profiles</code></td><td><code>from</code>, <code>to</code></td></tr><tr><td>the control socket's fleet list, and a revoke's answer (<em>Control socket</em>)</td><td><code>profiles</code></td><td><code>profile</code></td></tr></tbody></table></div>
 <p>So a change from <code>github</code> to <code>github</code> and <code>deps-rust</code> is audited <code>{"from": "github", "from_profiles": ["github"], "to_profiles": ["deps-rust", "github"]}</code>, and the change back <code>{"from_profiles": ["deps-rust", "github"], "to": "github", "to_profiles": ["github"]}</code>. Two things that name profiles
-are not such records: <code>/v1/status</code>'s own <code>profiles</code>, the client's configured
+are not such records: <code>/v1/status</code>'s own <code>profiles</code>, the client's listed
 names (<em><code>/v1/status</code></em>), and an environment's defaults, which are part of a
 create's body and keep the one key their <code>PUT</code> named (<em>Environments</em>). The
 admin commands and the CLI print a list as its names joined by <code>+</code>
@@ -1458,11 +1459,12 @@ cut, revoke or stop (nothing hands a running proxy a changed config), and
 a sandbox on a removed profile (<em>Metrics</em>).</p>
 <p><strong>The limit.</strong> A sandbox off <code>deny-all</code> on a list is held to the smallest of
 its profiles' limits, one rule whether its stored list still passes or now
-counts as <code>deny-all</code> (above): a profile the config still has gives its
-<code>open_secs</code>, or <code>[sweep].network_open_secs</code> when it has none; a profile the
-config no longer has counts as one without <code>open_secs</code>; and a profile that
-now stands alone by its <code>mode</code> gives <code>network_open_secs</code> too, since a
-profile with a <code>mode</code> carries no <code>open_secs</code> (the config refuses one). So
+counts as <code>deny-all</code> (above): a profile gives its <code>open_secs</code> when the client
+still lists it and its top-level definition sets <code>open_secs</code>; otherwise (it
+sets none, the client no longer lists it, or it is gone from the config), it
+uses <code>[sweep].network_open_secs</code>. A profile that now stands alone by its
+<code>mode</code> uses <code>network_open_secs</code> too, since a profile with a <code>mode</code> carries no
+<code>open_secs</code> (the config refuses one). So
 with <code>[sweep].network_open_secs = 900</code>, a list of <code>p</code> (<code>open_secs = 120</code>)
 and <code>q</code> (<code>open_secs = 1800</code>) is held to 120, and still to 120 once <code>q</code> is
 removed or given a <code>mode</code>. Composing never lengthens a limit, and nor does a
@@ -2136,6 +2138,62 @@ else <code>--check-config</code> and the start refuse the config),
 <code>long_calls_max</code>.
 All sizes are MiB, named <code>_mib</code> as the runner's are; <code>/v1</code> takes <code>mem_mib</code>
 and <code>disk_mib</code> (<code>mem_mb</code> and <code>disk_mb</code> kept for now).</p>
+<p><strong>Profile configuration.</strong> The top-level <code>[profiles]</code> table is optional; if
+absent, it is empty. A profile is defined once at the top of the broker's
+config as <code>[profiles.&lt;name&gt;]</code>. TOML's equivalent root spellings, such as
+<code>[profiles]</code> with <code>y = {...}</code>, <code>profiles.y = {...}</code>, and
+<code>profiles = { y = {...} }</code>, define the same table. TOML refuses a repeated
+top-level profile definition as a duplicate key before profile validation.</p>
+<p>Every top-level profile, whether or not any client lists it, is validated
+once here. Its name must match <code>^[A-Za-z0-9_-]{1,128}$</code> and must not be
+<code>deny-all</code>. Its body is either <code>mode = "deny-all"</code> or
+<code>mode = "allow-all"</code>, with no <code>allow</code> or <code>open_secs</code>, or a non-empty <code>allow</code>
+array of non-empty entries whose characters are ASCII letters, digits, <code>.</code>,
+<code>-</code> or <code>*</code> after lowercasing, with optional <code>open_secs</code>. <code>mode</code> and <code>allow</code>
+cannot be combined, and no other body keys are accepted. A profile named
+<code>deny-all</code> is forbidden; <code>mode = "deny-all"</code> under another valid name remains
+allowed. <code>open_secs</code>, when set on an allow-list profile, must be 60 through
+86400 seconds and more than <code>[sweep].network_warn_secs</code>; a mode profile
+cannot have <code>open_secs</code>. <code>open_secs</code> says how long a sandbox on that profile
+may stay off <code>deny-all</code> before the sweep's cut, in place of
+<code>[sweep].network_open_secs</code>; a profile without it, <code>allow-all</code>, and
+<code>deny-all</code> use the sweep's value. A sandbox on a list uses the smallest of
+its profiles' limits (<em>Profiles that compose</em>, <em>The limit</em>).</p>
+<p>Errors from <code>Config::validate</code>-style checks on a top-level profile—the name
+rule, <code>deny-all</code>, and <code>open_secs</code> not above <code>[sweep].network_warn_secs</code>—name
+the profile and no client. A bad body (an unknown key, wrong type, <code>mode</code>
+with <code>allow</code>, a bad <code>open_secs</code> range, or a bad domain) is refused as today,
+with the loader's existing message for it: a TOML error pointing at the
+offending line.</p>
+<p>A client names the profiles it may use with <code>profiles = ["&lt;name&gt;", ...]</code>;
+this is an array of names, not a table. No <code>profiles</code> key, or an empty list,
+gives the client built-in <code>deny-all</code> alone. For each entry of a non-empty list
+in order, <code>deny-all</code> gives one <code>deny-all</code> error naming the client and <code>deny-all</code>, and
+nothing more for that entry; otherwise, a name already seen in this list gives one duplicate error
+naming the client and that name and nothing more for that entry; otherwise, a
+name absent from the top-level table gives one unknown-name error naming the
+client and name. A name repeated more than twice gives one duplicate error, said once. Thus <code>["nope", "nope"]</code> gives one unknown-name and one
+duplicate error, while <code>["deny-all", "deny-all"]</code> gives two <code>deny-all</code>
+errors. A client that lists a top-level profile whose own definition is
+invalid gets no extra error for it; that definition is reported once at the
+top level. The array order does not affect status:
+<code>/v1/status</code> lists <code>deny-all</code> first, then the client's listed names sorted.</p>
+<p>The former per-client profile forms are refused at load: a
+<code>[clients.x.profiles.y]</code> table, <code>profiles.y = {...}</code> under a client, and
+<code>profiles = { y = {...} }</code>. Before typed config parsing, the loader checks the
+parsed TOML table, as it does for <code>old_names_in</code>; it reports this refusal once
+per offending client even when several profile entries are present, and
+other client keys do not mask it. Any table value at
+<code>clients.&lt;name&gt;.profiles</code>, including <code>{}</code> and <code>[clients.&lt;name&gt;.profiles]</code>,
+gets the refusal. A value that is neither a table nor an array (for example,
+a string) gets the normal TOML type error. The same rule applies under the
+accepted legacy <code>[agents.&lt;name&gt;]</code> spelling, and the error still says
+<code>client &lt;name&gt;:</code>. The exact error is <code>client x: profiles is a list of names; define each profile once under [profiles.&lt;name&gt;] at the top of the file</code> (x is the client's name). There is no alias or fallback for the old forms.</p>
+<p>No unused top-level profile is an error; it produces no <code>--check-config</code>
+warning and no startup log. The <code>/v1</code> API, CLI, <code>allow_all_profiles</code>,
+environments, recipes, and audit rows are unchanged. <code>tighten-only</code> and
+<code>own-profiles</code> keep their existing meanings over the client's listed names
+and <code>deny-all</code>.</p>
 <p><strong>Client configuration.</strong> <code>[clients.&lt;name&gt;]</code> may set <code>idle_secs</code> (non-negative;
 0 disables that client's idle stop) and <code>timeout_default_ms</code> (1 through
 <code>timeout_max_ms</code>). <code>daemon_entrypoint</code> must be an absolute, printable
@@ -2153,14 +2211,7 @@ stored grants, the runner, the gateway, <code>/v1</code>) sees the table as thou
 were written on the grant. <code>grant_sets</code> names must be ordinary
 client ids and may contain only configured grants. <code>default_grant_set</code> must
 name one of those sets. <code>secret_env_allow</code> and <code>uploads_secret_check</code> are
-described under <em>Secret-shape check</em>. A profile written with an allow list
-may set <code>open_secs</code> (60 through
-86400, and more than <code>[sweep].network_warn_secs</code>): how long a sandbox on it
-may stay off <code>deny-all</code> before the sweep's cut, in place of
-<code>[sweep].network_open_secs</code>. A profile without it, <code>allow-all</code>, and
-<code>deny-all</code> use the sweep's. A sandbox on a list of profiles is held to the
-smallest of theirs, a profile since removed counting as one without it
-(<em>Profiles that compose</em>, <em>The limit</em>). Invalid values, unknown grant references, a
+described under <em>Secret-shape check</em>. Invalid values, unknown grant references, a
 scope name that is not one of the client's and unknown keys are refused by
 <code>--check-config</code>, which also prints, for each client with grants, one line
 naming them (a grant that takes a named scope says so:

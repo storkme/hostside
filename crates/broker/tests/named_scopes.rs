@@ -183,11 +183,7 @@ fn pr_config(base: &str, named: bool) -> String {
         format!("[clients.assistant.grants.\"{cap}\"]\n{scope}\n{extra}\n")
     };
     let was = base.to_string();
-    let base = base.replacen(
-        "profiles.open = { mode = \"allow-all\" }\n",
-        "profiles.open = { mode = \"allow-all\" }\ndefault_grant_set = \"pr\"\n",
-        1,
-    );
+    let base = base.replacen("[clients.assistant]\n", "[clients.assistant]\ndefault_grant_set = \"pr\"\n", 1);
     assert_ne!(base, was, "the default set went under the client");
     format!(
         "{}\n{scopes}{}{}{}[clients.assistant.grant_sets]\npr = [\"git.fetch\", \"git.push\", \"github.pr\"]\nread = [\"git.fetch\"]\n",

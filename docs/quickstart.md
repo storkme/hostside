@@ -142,16 +142,25 @@ closes it again.
 
 `examples/02-install-dependencies/config.toml` adds:
 ```toml
+[profiles.deps-npm]
+allow = ["registry.npmjs.org"]
+
+[clients.assistant]
+budget = "default"
+listen = { path = "/run/hostside/assistant/api.sock", uid = "assistant" }
+timeout_default_ms = 300000   # 5 min: a create without --timeout; at most timeout_max_ms
 widen = "own-profiles"
-profiles.deps-npm = { allow = ["registry.npmjs.org"] }
+profiles = ["deps-npm"]
 ```
 
-- `profiles.<name>`: a named list of hosts. The proxy on the host lets the guest reach these and refuses every other.
+- `[profiles.<name>]`: a named list of hosts, defined once at the top of the file. The proxy on the host lets the guest reach these and refuses every other.
+- `profiles = ["<name>", ...]`: the names this client may use. An unknown or duplicate name, or `deny-all` in the list, is a load error. No key or an empty list means `deny-all` alone. The former per-client table and map forms are refused with `client x: profiles is a list of names; define each profile once under [profiles.<name>] at the top of the file` (x is the client's name).
 - `widen = "own-profiles"`: a running sandbox may move between `deny-all` and the client's own profiles. The default, `tighten-only`, lets it only narrow.
 
 The file also carries commented profiles other installs asked for
 (Playwright's browser CDN, Prisma's engines, a rustup toolchain), each with
-the why of its being opt-in: uncomment the ones your projects need.
+the why of its being opt-in: uncomment the ones your projects need, then add
+each name to the client's `profiles` list too.
 
 Nothing else changes: the runner's file is the same. An opened profile is
 cut back to `deny-all` after 900 s (`[sweep] network_open_secs`), or after

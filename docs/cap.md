@@ -2081,8 +2081,10 @@ The start check asserts `dev`'s two ceilings (or their absence) and the four run
 
 Without more, `dev` has the one profile `deny-all` (a guest has no network device: every connection goes by name through
 its proxy, which holds the profile's list, and `deny-all` allows nothing, DNS included). `HOSTSIDE_HOLD_PROFILES`, a comma
-list of names from a **closed set**, adds profiles of those names to `[clients.dev]` and to nothing else, with the host
-lists of `deploy/config.toml`'s example and SPEC.md's table of the profiles agreed so far:
+list of names from a **closed set**, defines those profiles once as top-level
+`[profiles.<name>]` tables and lists their names for `[clients.dev]` and for
+no other client, with the host lists of `deploy/config.toml`'s example and
+SPEC.md's table of the profiles agreed so far:
 
 | name | allows |
 |---|---|
@@ -2095,7 +2097,14 @@ No host name comes from the environment. A host list comes only from the closed 
 `HOSTSIDE_HOLD_PROFILES_FILE` (below), which is the operator's own decision, a file they keep. The value is checked on
 the host before Docker: its whole characters first, then each name against the set (and the file's profiles), no
 duplicate, no empty element, at most the four of the set, or twenty with a file (its sixteen profiles and the four);
-unset is none, as ever, and **set but empty is refused**. `dev` has `widen = "own-profiles"` (`switch` before
+unset is none, as ever, and **set but empty is refused**. The broker's
+config loader validates every top-level profile, including unused ones; it
+allows an unused definition without a load error, `--check-config` warning or
+startup log, and refuses the former per-client table and map forms with
+`client x: profiles is a list of names; define each profile once under [profiles.<name>] at the top of the file` (x is the client's name).
+In the generated broker config, a client with no selected names has `deny-all`
+alone; it may not select `deny-all`, an unknown name, or a name twice. `dev`
+has `widen = "own-profiles"` (`switch` before
 2026-12-06), so a client puts a
 sandbox on one of them, and back to `deny-all`, with `PUT /v1/sandboxes/<name>/profile` `{"profile": "github"}` (or
 names it in a create, which a create's `source.git` needs: its host must be on the create profile); `GET /v1/status`
@@ -2148,7 +2157,9 @@ proxy's list. `open_secs` is a whole number, 301 to 86400 (more than the sweep's
 if it does nothing: `HOSTSIDE_HOLD_PROFILES` must name at least one of its profiles, and a name that is neither in the set nor
 in the file is refused, as an unknown name always was. The file is read once, on the host, where it is checked: the container
 is handed the listed profiles as that check passed them (JSON in `HOSTSIDE_HOLD_FILE_PROFILES`), never the file. The start then
-checks that `dev` has each file profile with exactly the file's `allow` and `open_secs`, and nothing else in it.
+checks that each file profile is a top-level definition with exactly the
+file's `allow` and `open_secs`, and nothing else in it, and that `dev` lists
+exactly the selected names.
 
 `HOSTSIDE_HOLD_SECRET_ENV_ALLOW=NAME,NAME` writes `secret_env_allow = ["NAME", ...]` on `[clients.dev]`: the names a
 command's `env` may carry a secret under. The broker's rules hold on the host: 1 to 16 names, each
@@ -2390,7 +2401,10 @@ limits, descriptions), the nine prefixes, the descriptions, no `repos`, `tag_pre
 `allow_delete` or `protected_refs` on a `gh` capability (with `HOSTSIDE_HOLD_PROTECTED_REFS`: `protected_refs` on `git.push` and on no other, exactly `refs/heads/main`, `refs/heads/master` and then the names given, in that order), `dev`'s repository grants, exactly the list given and in its order, in the broker's grants, `dev`'s `timeout_max_ms` (what
 `HOSTSIDE_HOLD_SESSION_MAX_SECS` asked, and no more than the runner's pinned `max_lifetime_secs`) and `extend_max_ms` (300000), that
 pin itself in the runner's config, the
-`dev`'s profiles (exactly the names of `HOSTSIDE_HOLD_PROFILES`, each with exactly its hosts, those of a file profile as the file says, and no other), `dev`'s `secret_env_allow` (exactly `HOSTSIDE_HOLD_SECRET_ENV_ALLOW`, or absent), the
+`dev`'s listed profiles (exactly the names of `HOSTSIDE_HOLD_PROFILES`, each
+with exactly its top-level hosts, those of a file profile as the file says,
+and no other), `dev`'s `secret_env_allow` (exactly
+`HOSTSIDE_HOLD_SECRET_ENV_ALLOW`, or absent), the
 sets `read` (which must be there) and `think` free of `git.push` and the writing `github.pr` grants and `think` there if and only
 if `agent` is, and the gateway's one host caller holding `jira.mcp` alone (with `HOSTSIDE_HOLD_HOST_PR=1`: `jira.mcp` and
 `github.pr` and no other, the second a scope alone, with exactly the repository list and the prefix, and equal to the

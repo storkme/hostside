@@ -5,12 +5,15 @@ socket = "/run/hostside-runner/api.sock"
 
 [budgets.default]
 
+[profiles.deps-npm]
+allow = ["registry.npmjs.org"]
+
 [clients.assistant]
 budget = "default"
 listen = { path = "/run/hostside/assistant/api.sock", uid = "assistant" }
 timeout_default_ms = 300000   # 5 min: a create without --timeout; at most timeout_max_ms
 widen = "own-profiles"
-profiles.deps-npm = { allow = ["registry.npmjs.org"] }
+profiles = ["deps-npm"]
 bundle = "claude-bundle"
 
 [clients.assistant.scopes.pr]

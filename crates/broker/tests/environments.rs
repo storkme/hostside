@@ -1160,18 +1160,18 @@ async fn create_judged_by_the_config_at_the_create() {
     let r = create_from(&h, "assistant", "e", json!({"profile": "deps-npm"})).await;
     assert_eq!(r.status, 201, "deps-npm is within docs: {}", text(&r));
     h.stop("assistant", r.json()["name"].as_str().unwrap()).await;
-    let npm = "profiles.deps-npm = { allow = [\"registry.npmjs.org\"] }";
+    let npm = "[profiles.deps-npm]\nallow = [\"registry.npmjs.org\"]";
     let _wider = restart(&h, |t| {
         assert!(t.contains(npm));
-        t.replacen(npm, "profiles.deps-npm = { allow = [\"registry.npmjs.org\", \"elsewhere.example\"] }", 1)
+        t.replacen(npm, "[profiles.deps-npm]\nallow = [\"registry.npmjs.org\", \"elsewhere.example\"]", 1)
     })
     .await;
     let r = create_from(&h, "assistant", "e", json!({"profile": "deps-npm"})).await;
     assert_eq!(rc(&r), (403, "broker_widen".into()), "widened since: {}", text(&r));
-    let docs = "profiles.docs = { allow = [\"registry.npmjs.org\", \"docs.rs\"] }";
+    let docs = "[profiles.docs]\nallow = [\"registry.npmjs.org\", \"docs.rs\"]";
     let _removed = restart(&h, |t| {
         assert!(t.contains(docs));
-        t.replacen(docs, "", 1)
+        t.replacen(docs, "", 1).replace(", \"docs\"", "")
     })
     .await;
     let r = create_from(&h, "assistant", "e", json!({"profile": "deps-npm"})).await;

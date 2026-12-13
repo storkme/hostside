@@ -46,10 +46,7 @@ mem_mib_max = 2048
 disk_mib_max = 8192
 timeout_max_ms = 600000
 extend_max_ms = 60000
-profiles.github = {{ allow = ["github.com"] }}
-profiles.deps-npm = {{ allow = ["registry.npmjs.org"] }}
-profiles.deps-rust = {{ allow = ["index.crates.io", "static.crates.io"] }}
-profiles.deps-py = {{ allow = ["pypi.org", "files.pythonhosted.org"] }}
+profiles = ["github", "deps-npm", "deps-rust", "deps-py"]
 "#
         )
     };
@@ -81,6 +78,21 @@ delete_delay_ms = 0
 [budgets.assistant]
 max_running = 3
 
+[profiles.github]
+allow = ["github.com"]
+[profiles.deps-npm]
+allow = ["registry.npmjs.org"]
+[profiles.deps-rust]
+allow = ["index.crates.io", "static.crates.io"]
+[profiles.deps-py]
+allow = ["pypi.org", "files.pythonhosted.org"]
+[profiles.deps-e2e]
+allow = ["archive.ubuntu.com", "security.ubuntu.com", "registry.npmjs.org"]
+[profiles.docs]
+allow = ["registry.npmjs.org", "docs.rs"]
+[profiles.open]
+mode = "allow-all"
+
 [budgets.bot]
 max_running = 2
 max_vcpus = 2
@@ -94,10 +106,7 @@ persistent_allowed = true
 max_persistent = 2
 timeout_max_ms = 2700000
 extend_max_ms = 600000
-profiles.deps-npm = {{ allow = ["registry.npmjs.org"] }}
-profiles.deps-e2e = {{ allow = ["archive.ubuntu.com", "security.ubuntu.com", "registry.npmjs.org"] }}
-profiles.docs = {{ allow = ["registry.npmjs.org", "docs.rs"] }}
-profiles.open = {{ mode = "allow-all" }}
+profiles = ["deps-npm", "deps-e2e", "docs", "open"]
 {}{}"#,
         bot("chatbot-a"),
         bot("chatbot-b"),

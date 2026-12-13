@@ -1880,14 +1880,23 @@ The start check asserts <code>dev</code>'s two ceilings (or their absence) and t
 <h4 id="network-profiles-in-the-held-stack">Network profiles in the held stack</h4>
 <p>Without more, <code>dev</code> has the one profile <code>deny-all</code> (a guest has no network device: every connection goes by name through
 its proxy, which holds the profile's list, and <code>deny-all</code> allows nothing, DNS included). <code>HOSTSIDE_HOLD_PROFILES</code>, a comma
-list of names from a <strong>closed set</strong>, adds profiles of those names to <code>[clients.dev]</code> and to nothing else, with the host
-lists of <code>deploy/config.toml</code>'s example and SPEC.md's table of the profiles agreed so far:</p>
+list of names from a <strong>closed set</strong>, defines those profiles once as top-level
+<code>[profiles.&lt;name&gt;]</code> tables and lists their names for <code>[clients.dev]</code> and for
+no other client, with the host lists of <code>deploy/config.toml</code>'s example and
+SPEC.md's table of the profiles agreed so far:</p>
 <div class="table-wrap" tabindex="0"><table><thead><tr><th>name</th><th>allows</th></tr></thead><tbody><tr><td><code>github</code></td><td><code>github.com</code></td></tr><tr><td><code>deps-npm</code></td><td><code>registry.npmjs.org</code></td></tr><tr><td><code>deps-rust</code></td><td><code>index.crates.io</code>, <code>static.crates.io</code></td></tr><tr><td><code>deps-py</code></td><td><code>pypi.org</code>, <code>files.pythonhosted.org</code></td></tr></tbody></table></div>
 <p>No host name comes from the environment. A host list comes only from the closed set above or from the file named by
 <code>HOSTSIDE_HOLD_PROFILES_FILE</code> (below), which is the operator's own decision, a file they keep. The value is checked on
 the host before Docker: its whole characters first, then each name against the set (and the file's profiles), no
 duplicate, no empty element, at most the four of the set, or twenty with a file (its sixteen profiles and the four);
-unset is none, as ever, and <strong>set but empty is refused</strong>. <code>dev</code> has <code>widen = "own-profiles"</code> (<code>switch</code> before
+unset is none, as ever, and <strong>set but empty is refused</strong>. The broker's
+config loader validates every top-level profile, including unused ones; it
+allows an unused definition without a load error, <code>--check-config</code> warning or
+startup log, and refuses the former per-client table and map forms with
+<code>client x: profiles is a list of names; define each profile once under [profiles.&lt;name&gt;] at the top of the file</code> (x is the client's name).
+In the generated broker config, a client with no selected names has <code>deny-all</code>
+alone; it may not select <code>deny-all</code>, an unknown name, or a name twice. <code>dev</code>
+has <code>widen = "own-profiles"</code> (<code>switch</code> before
 2026-12-06), so a client puts a
 sandbox on one of them, and back to <code>deny-all</code>, with <code>PUT /v1/sandboxes/&lt;name&gt;/profile</code> <code>{"profile": "github"}</code> (or
 names it in a create, which a create's <code>source.git</code> needs: its host must be on the create profile); <code>GET /v1/status</code>
@@ -1936,7 +1945,9 @@ proxy's list. <code>open_secs</code> is a whole number, 301 to 86400 (more than 
 if it does nothing: <code>HOSTSIDE_HOLD_PROFILES</code> must name at least one of its profiles, and a name that is neither in the set nor
 in the file is refused, as an unknown name always was. The file is read once, on the host, where it is checked: the container
 is handed the listed profiles as that check passed them (JSON in <code>HOSTSIDE_HOLD_FILE_PROFILES</code>), never the file. The start then
-checks that <code>dev</code> has each file profile with exactly the file's <code>allow</code> and <code>open_secs</code>, and nothing else in it.</p>
+checks that each file profile is a top-level definition with exactly the
+file's <code>allow</code> and <code>open_secs</code>, and nothing else in it, and that <code>dev</code> lists
+exactly the selected names.</p>
 <p><code>HOSTSIDE_HOLD_SECRET_ENV_ALLOW=NAME,NAME</code> writes <code>secret_env_allow = ["NAME", ...]</code> on <code>[clients.dev]</code>: the names a
 command's <code>env</code> may carry a secret under. The broker's rules hold on the host: 1 to 16 names, each
 <code>^[A-Za-z_][A-Za-z0-9_]{0,63}$</code>, case-sensitive, none twice; set but empty is refused. Unset, <code>dev</code> has no
@@ -2124,7 +2135,10 @@ limits, descriptions), the nine prefixes, the descriptions, no <code>repos</code
 <code>allow_delete</code> or <code>protected_refs</code> on a <code>gh</code> capability (with <code>HOSTSIDE_HOLD_PROTECTED_REFS</code>: <code>protected_refs</code> on <code>git.push</code> and on no other, exactly <code>refs/heads/main</code>, <code>refs/heads/master</code> and then the names given, in that order), <code>dev</code>'s repository grants, exactly the list given and in its order, in the broker's grants, <code>dev</code>'s <code>timeout_max_ms</code> (what
 <code>HOSTSIDE_HOLD_SESSION_MAX_SECS</code> asked, and no more than the runner's pinned <code>max_lifetime_secs</code>) and <code>extend_max_ms</code> (300000), that
 pin itself in the runner's config, the
-<code>dev</code>'s profiles (exactly the names of <code>HOSTSIDE_HOLD_PROFILES</code>, each with exactly its hosts, those of a file profile as the file says, and no other), <code>dev</code>'s <code>secret_env_allow</code> (exactly <code>HOSTSIDE_HOLD_SECRET_ENV_ALLOW</code>, or absent), the
+<code>dev</code>'s listed profiles (exactly the names of <code>HOSTSIDE_HOLD_PROFILES</code>, each
+with exactly its top-level hosts, those of a file profile as the file says,
+and no other), <code>dev</code>'s <code>secret_env_allow</code> (exactly
+<code>HOSTSIDE_HOLD_SECRET_ENV_ALLOW</code>, or absent), the
 sets <code>read</code> (which must be there) and <code>think</code> free of <code>git.push</code> and the writing <code>github.pr</code> grants and <code>think</code> there if and only
 if <code>agent</code> is, and the gateway's one host caller holding <code>jira.mcp</code> alone (with <code>HOSTSIDE_HOLD_HOST_PR=1</code>: <code>jira.mcp</code> and
 <code>github.pr</code> and no other, the second a scope alone, with exactly the repository list and the prefix, and equal to the

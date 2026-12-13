@@ -11,9 +11,9 @@ use serde_json::{json, Value};
 const MIN: i64 = 60;
 const SLACK: i64 = 30;
 
-const GITHUB: &str = r#"profiles.github = { allow = ["github.com"] }"#;
-const DEPS_RUST: &str = r#"profiles.deps-rust = { allow = ["index.crates.io", "static.crates.io"] }"#;
-const DOCS: &str = r#"profiles.docs = { allow = ["registry.npmjs.org", "docs.rs"] }"#;
+const GITHUB: &str = "[profiles.github]\nallow = [\"github.com\"]";
+const DEPS_RUST: &str = "[profiles.deps-rust]\nallow = [\"index.crates.io\", \"static.crates.io\"]";
+const DOCS: &str = "[profiles.docs]\nallow = [\"registry.npmjs.org\", \"docs.rs\"]";
 
 fn sb(name: &str, rest: &str) -> String {
     format!("/v1/sandboxes/{name}{rest}")
@@ -40,9 +40,14 @@ fn roomy(s: String) -> String {
         .replace("max_persistent = 3\n", "max_persistent = 20\n")
 }
 
-/// chatbot-a's block gains lines, right under its header.
-fn bot_a_has(s: String, extra: &str) -> String {
-    let t = s.replacen("[clients.chatbot-a]\n", &format!("[clients.chatbot-a]\n{extra}\n"), 1);
+/// Adds top-level profile definitions and explicit profile names to chatbot-a.
+fn bot_a_has(s: String, extra: &str, additions: &[&str]) -> String {
+    let mut t = s.replacen("[clients.chatbot-a]\n", &format!("{extra}\n[clients.chatbot-a]\n"), 1);
+    if !additions.is_empty() {
+        let existing = "profiles = [\"github\", \"deps-npm\", \"deps-rust\", \"deps-py\"]";
+        let names = additions.iter().map(|n| format!("\"{n}\"")).collect::<Vec<_>>().join(", ");
+        t = t.replacen(existing, &format!("profiles = [\"github\", \"deps-npm\", \"deps-rust\", \"deps-py\", {names}]"), 1);
+    }
     assert_ne!(t, s);
     t
 }
@@ -60,7 +65,13 @@ fn envs(s: String) -> String {
 /// `from` replaced by `to`, which must be there.
 fn swap(s: String, from: &str, to: &str) -> String {
     assert!(s.contains(from), "{from}");
-    s.replace(from, to)
+    let mut out = s.replace(from, to);
+    if to.is_empty() {
+        if let Some(name) = from.strip_prefix("[profiles.").and_then(|n| n.split(']').next()) {
+            out = out.replace(&format!(", \"{name}\""), "").replace(&format!("\"{name}\", "), "");
+        }
+    }
+    out
 }
 
 fn hosts(from: usize, to: usize) -> String {
@@ -179,18 +190,19 @@ async fn a_create_names_one_profile_or_several() {
 /// Checks 1 to 5 on a create, each refused with its code; the first that applies wins.
 #[tokio::test]
 async fn a_create_refuses_a_list_by_its_checks_in_order() {
-    let nine: String = (1..=9).map(|i| format!("profiles.p{i} = {{ allow = [\"p{i}.example\"] }}\n")).collect();
+    let nine: String = (1..=9).map(|i| format!("[profiles.p{i}]\nallow = [\"p{i}.example\"]\n")).collect();
     let h = start_with(|s| {
         bot_a_has(
             roomy(s),
             &format!(
-                "profiles.shut = {{ mode = \"deny-all\" }}\nprofiles.allow-all = {{ allow = [\"example.com\"] }}\n{nine}\
-                 profiles.a60 = {{ allow = [{}] }}\nprofiles.b60 = {{ allow = [{}] }}\nprofiles.c60 = {{ allow = [{}] }}\nprofiles.big = {{ allow = [{}] }}",
+                "[profiles.shut]\nmode = \"deny-all\"\n[profiles.allow-all]\nallow = [\"example.com\"]\n{nine}\
+                 [profiles.a60]\nallow = [{}]\n[profiles.b60]\nallow = [{}]\n[profiles.c60]\nallow = [{}]\n[profiles.big]\nallow = [{}]",
                 hosts(0, 60),
                 hosts(60, 120),
                 hosts(40, 100),
                 hosts(0, 150),
             ),
+            &["shut", "allow-all", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9", "a60", "b60", "c60", "big"],
         )
     })
     .await;
@@ -292,11 +304,16 @@ async fn a_profile_change_checks_in_order() {
 #[tokio::test]
 async fn the_switch_rule_under_tighten_only() {
     let h = start_with(|s| {
-        roomy(s).replacen(
-            "max_persistent = 20\n",
-            "max_persistent = 20\nprofiles.wild = { allow = [\"*.example.org\"] }\nprofiles.one = { allow = [\"a.example.org\"] }\n",
-            1,
-        )
+        roomy(s)
+            .replacen(
+                "[clients.assistant]\n",
+                "[profiles.wild]\nallow = [\"*.example.org\"]\n[profiles.one]\nallow = [\"a.example.org\"]\n[clients.assistant]\n",
+                1,
+            )
+            .replace(
+                "profiles = [\"deps-npm\", \"deps-e2e\", \"docs\", \"open\"]",
+                "profiles = [\"deps-npm\", \"deps-e2e\", \"docs\", \"open\", \"wild\", \"one\"]",
+            )
     })
     .await;
     // Each from a fresh sandbox, stopped (so deleted) after, to stay inside the runner's room.
@@ -339,7 +356,7 @@ async fn the_switch_rule_under_tighten_only() {
 /// only tightens.
 #[tokio::test]
 async fn the_switch_rule_under_own_profiles_and_revoked() {
-    let h = start_with(|s| bot_a_has(roomy(s), "profiles.open = { mode = \"allow-all\" }\nprofiles.allow-all = { mode = \"deny-all\" }")).await;
+    let h = start_with(|s| bot_a_has(roomy(s), "[profiles.allow-all]\nmode = \"deny-all\"", &["allow-all", "open"])).await;
     let name = h.create("chatbot-a", json!({"profiles": ["github"]})).await;
     for to in [json!(["deps-rust", "github"]), json!(["github"]), json!(["deps-npm", "deps-py"])] {
         let r = set(&h, "chatbot-a", &name, json!({"profiles": to})).await;
@@ -405,7 +422,7 @@ async fn copies_and_git_sources_against_lists() {
 /// carries its name and the list; on two, the list alone.
 #[tokio::test]
 async fn a_lists_limit_is_its_smallest() {
-    let h = start_with(|s| swap(roomy(s), GITHUB, r#"profiles.github = { allow = ["github.com"], open_secs = 600 }"#)).await;
+    let h = start_with(|s| swap(roomy(s), GITHUB, "[profiles.github]\nallow = [\"github.com\"]\nopen_secs = 600")).await;
     let two = h.create("chatbot-a", json!({"profiles": ["github", "deps-rust"]})).await;
     let one = h.create("chatbot-a", json!({"profiles": ["deps-rust"]})).await;
     let gh = h.create("chatbot-b", json!({"profile": "github"})).await;
@@ -433,7 +450,7 @@ async fn a_lists_limit_is_its_smallest() {
 
 #[tokio::test]
 async fn a_move_off_a_list_keeps_the_clock_and_warns_again() {
-    let h = start_with(|s| swap(roomy(s), GITHUB, r#"profiles.github = { allow = ["github.com"], open_secs = 600 }"#)).await;
+    let h = start_with(|s| swap(roomy(s), GITHUB, "[profiles.github]\nallow = [\"github.com\"]\nopen_secs = 600")).await;
     let name = h.create("chatbot-a", json!({"profiles": ["github", "deps-rust"]})).await;
     opened_ago(&h, &name, 400);
     h.sweep(0).await;
@@ -455,14 +472,14 @@ async fn a_move_off_a_list_keeps_the_clock_and_warns_again() {
 async fn a_fallen_back_lists_limit_is_still_its_smallest() {
     const WARN: i64 = 60;
     const SLACK: i64 = 10;
-    let p = r#"profiles.github = { allow = ["github.com"], open_secs = 120 }"#;
-    let q = r#"profiles.deps-rust = { allow = ["index.crates.io", "static.crates.io"], open_secs = 1800 }"#;
+    let p = "[profiles.github]\nallow = [\"github.com\"]\nopen_secs = 120";
+    let q = "[profiles.deps-rust]\nallow = [\"index.crates.io\", \"static.crates.io\"]\nopen_secs = 1800";
     let base = move |s: String| swap(swap(swap(roomy(s), "network_warn_secs = 300", "network_warn_secs = 60"), GITHUB, p), DEPS_RUST, q);
     // (the config after, the limit it is cut at)
     let cases: [(&str, Box<dyn Fn(String) -> String>, i64); 4] = [
         ("as it was", Box::new(|t| t), 120),
         ("q removed", Box::new(move |t| swap(t, q, "")), 120),
-        ("q now deny-all", Box::new(move |t| swap(t, q, "profiles.deps-rust = { mode = \"deny-all\" }")), 120),
+        ("q now deny-all", Box::new(move |t| swap(t, q, "[profiles.deps-rust]\nmode = \"deny-all\"")), 120),
         ("p removed", Box::new(move |t| swap(t, p, "")), 900),
     ];
     for (what, tweak, limit) in cases {
@@ -572,7 +589,7 @@ async fn a_list_whose_member_is_now_allow_all_is_deny_all() {
     let to_copy = kept_on(&h, "assistant", list.clone()).await;
     let to_save = kept_on(&h, "assistant", list.clone()).await;
     let running = h.create("assistant", json!({"profiles": list})).await;
-    let _again = restart(&h, |t| swap(t, DOCS, "profiles.docs = { mode = \"allow-all\" }")).await;
+    let _again = restart(&h, |t| swap(t, DOCS, "[profiles.docs]\nmode = \"allow-all\"")).await;
     // The resume boots on deny-all.
     let r = h.call("assistant", "POST", &sb(&to_resume, "/resume"), None).await;
     assert_eq!(r.status, 200, "{}", text(&r));
@@ -603,9 +620,9 @@ async fn a_list_whose_member_is_now_allow_all_is_deny_all() {
 /// what it was given) and is cut at its list's limit.
 #[tokio::test]
 async fn a_list_now_invalid_is_deny_all_but_still_counted_and_cut() {
-    let p = r#"profiles.github = { allow = ["github.com"], open_secs = 600 }"#;
-    let grown = format!("profiles.deps-rust = {{ allow = [{}] }}", hosts(0, 100));
-    for (what, after) in [("deps-rust now deny-all", "profiles.deps-rust = { mode = \"deny-all\" }".to_string()), ("the union now 101", grown)] {
+    let p = "[profiles.github]\nallow = [\"github.com\"]\nopen_secs = 600";
+    let grown = format!("[profiles.deps-rust]\nallow = [{}]", hosts(0, 100));
+    for (what, after) in [("deps-rust now deny-all", "[profiles.deps-rust]\nmode = \"deny-all\"".to_string()), ("the union now 101", grown)] {
         let h = start_with(|s| swap(roomy(s), GITHUB, p)).await;
         let stopped = kept_on(&h, "chatbot-a", json!(["deps-rust", "github"])).await;
         let running = h.create("chatbot-a", json!({"profiles": ["deps-rust", "github"]})).await;
@@ -685,7 +702,7 @@ async fn a_reminder_names_the_list() {
 /// or now `mode = "allow-all"`): judged against `deny-all` under `tighten-only`.
 #[tokio::test]
 async fn a_create_from_an_environment_whose_list_fell_back() {
-    for (what, after) in [("removed", ""), ("now allow-all", "profiles.deps-rust = { mode = \"allow-all\" }")] {
+    for (what, after) in [("removed", ""), ("now allow-all", "[profiles.deps-rust]\nmode = \"allow-all\"")] {
         let h = start_with(|s| envs(bot_a_tight(roomy(s)))).await;
         let src = kept_on(&h, "chatbot-a", json!(["deps-rust", "github"])).await;
         let r = h.call("chatbot-a", "PUT", "/v1/environments/e", Some(json!({"source": {"sandbox": src}}))).await;
@@ -705,7 +722,7 @@ async fn a_create_from_an_environment_whose_list_fell_back() {
 #[tokio::test]
 async fn a_move_with_the_same_limit_keeps_the_warning_and_a_close_clears_the_clock() {
     let h = start_with(|s| {
-        bot_a_has(swap(roomy(s), GITHUB, r#"profiles.github = { allow = ["github.com"], open_secs = 600 }"#), "profiles.shut = { mode = \"deny-all\" }")
+        bot_a_has(swap(roomy(s), GITHUB, "[profiles.github]\nallow = [\"github.com\"]\nopen_secs = 600"), "[profiles.shut]\nmode = \"deny-all\"", &["shut"])
     })
     .await;
     let warned = |name: String| {

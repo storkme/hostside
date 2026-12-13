@@ -40,7 +40,7 @@ Every capability on the model upstream has the template's body_max_bytes and res
 model.messages, 64 KiB for model.count_tokens).
 Without --session-max-ms, clients.dev.timeout_max_ms must be 1800000; with it, that number; extend_max_ms must be 300000 either way.
 With --open-secs SECS: the deps-* profiles also carry open_secs = SECS and github does not.
-With --profiles NAMES (comma list, "" for none): [clients.dev] has profiles.<name> = { allow = [hosts] } for exactly those names, with
+With --profiles NAMES (comma list, "" for none): [clients.dev] has profiles = [names] and the top-level [profiles.<name>] tables hold exactly those hosts, with
 the closed set's hosts (github: github.com; deps-npm: registry.npmjs.org; deps-rust: index.crates.io, static.crates.io; deps-py:
 pypi.org, files.pythonhosted.org) and no other profile.
 With --file-profiles JSON (HOSTSIDE_HOLD_FILE_PROFILES: the profiles of HOSTSIDE_HOLD_PROFILES_FILE as the host checked them, the file
@@ -278,8 +278,10 @@ def main(argv):
     sets = dev.get("grant_sets", {})
     table = {"github": ["github.com"], "deps-npm": ["registry.npmjs.org"],
              "deps-rust": ["index.crates.io", "static.crates.io"], "deps-py": ["pypi.org", "files.pythonhosted.org"]}
-    have = dev.get("profiles", {})
-    need("clients.dev.profiles (exactly the names asked)", sorted(have) == sorted(asked))
+    have = br.get("profiles", {})
+    listed = dev.get("profiles", [])
+    need("clients.dev.profiles (exactly the names asked)", isinstance(listed, list) and sorted(listed) == sorted(asked))
+    need("profiles (exactly the names asked)", isinstance(have, dict) and sorted(have) == sorted(asked))
     from_file = {}
     if file_profiles is not None:
         from_file = json.loads(file_profiles)
@@ -290,7 +292,7 @@ def main(argv):
             want = {k: from_file[n][k] for k in ("allow", "open_secs") if k in from_file[n]}
         else:
             want = None
-        need(f"clients.dev.profiles.{n} (exactly its hosts, and nothing else in it)", want is not None and have.get(n) == want)
+        need(f"profiles.{n} (exactly its hosts, and nothing else in it)", want is not None and have.get(n) == want)
     # HOSTSIDE_HOLD_SECRET_ENV_ALLOW: dev's list is exactly the names given, in order; without the switch there is none (and no other client has one).
     need("clients.dev.secret_env_allow (exactly the names asked, in order)" if secret_env is not None else "clients.dev.secret_env_allow (must be absent)",
          dev.get("secret_env_allow") == secret_env if secret_env is not None else "secret_env_allow" not in dev)

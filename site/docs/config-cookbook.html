@@ -123,14 +123,21 @@ the four.</p>
 <p><strong>Check it:</strong> the broker's and the runner's checks.</p>
 <h2 id="2-dependency-installs">2. Dependency installs</h2>
 <p>A sandbox may open the network to a registry's hosts for a while, then goes back to <code>deny-all</code>; sized for a real Rust build.</p>
-<p><code>config.toml</code>, in the client's table:</p>
-<pre tabindex="0"><code class="language-toml"><span class="hl-key">widen</span> <span class="hl-punct">=</span> <span class="hl-string">"own-profiles"</span>
+<p><code>config.toml</code>, with profiles defined at the top and named by the client:</p>
+<pre tabindex="0"><code class="language-toml"><span class="hl-section">[profiles.deps-npm]</span>
+<span class="hl-key">allow</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"registry.npmjs.org"</span><span class="hl-punct">]</span>
+
+<span class="hl-section">[profiles.deps-rust]</span>
+<span class="hl-key">allow</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"index.crates.io"</span><span class="hl-punct">,</span> <span class="hl-string">"static.crates.io"</span><span class="hl-punct">]</span>
+<span class="hl-key">open_secs</span> <span class="hl-punct">=</span> <span class="hl-number">1800</span>
+
+<span class="hl-section">[clients.assistant]</span>
+<span class="hl-key">widen</span> <span class="hl-punct">=</span> <span class="hl-string">"own-profiles"</span>
 <span class="hl-key">mem_mib_max</span> <span class="hl-punct">=</span> <span class="hl-number">4096</span>
 <span class="hl-key">disk_mib_max</span> <span class="hl-punct">=</span> <span class="hl-number">24576</span>
-<span class="hl-key">profiles</span><span class="hl-punct">.</span><span class="hl-key">deps-npm</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">allow</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"registry.npmjs.org"</span><span class="hl-punct">]</span> <span class="hl-punct">}</span>
-<span class="hl-key">profiles</span><span class="hl-punct">.</span><span class="hl-key">deps-rust</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">allow</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"index.crates.io"</span><span class="hl-punct">,</span> <span class="hl-string">"static.crates.io"</span><span class="hl-punct">]</span><span class="hl-punct">,</span> <span class="hl-key">open_secs</span> <span class="hl-punct">=</span> <span class="hl-number">1800</span> <span class="hl-punct">}</span>
+<span class="hl-key">profiles</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"deps-npm"</span><span class="hl-punct">,</span> <span class="hl-string">"deps-rust"</span><span class="hl-punct">]</span>
 </code></pre>
-<p><code>widen = "own-profiles"</code> lets a running sandbox move between <code>deny-all</code> and the client's own allowlist profiles (never to <code>allow-all</code>). With <code>tighten-only</code> (the default, which is the only option when no profile is given) a running sandbox can only narrow: to a subset of what it has, or to <code>deny-all</code>. After a control <code>revoke</code> a sandbox is held to <code>tighten-only</code> whatever the client's <code>widen</code>. A profile is open for <code>[sweep] network_open_secs</code> (900 in deploy/), or its own <code>open_secs</code> (60 to 86400, and more than <code>[sweep] network_warn_secs</code>). The sizes are walkthrough 6's, a build of 2 vCPUs, 4 GB and a 24 GB disk.</p>
+<p><code>widen = "own-profiles"</code> lets a running sandbox move between <code>deny-all</code> and the client's own listed allowlist profiles (never to <code>allow-all</code>). With <code>tighten-only</code> (the default, which is the only option when no profile is given) a running sandbox can only narrow: to a subset of what it has, or to <code>deny-all</code>. After a control <code>revoke</code> a sandbox is held to <code>tighten-only</code> whatever the client's <code>widen</code>. A profile is open for <code>[sweep] network_open_secs</code> (900 in deploy/), or its own <code>open_secs</code> (60 to 86400, and more than <code>[sweep].network_warn_secs</code>). A missing <code>profiles</code> key or an empty list gives <code>deny-all</code> alone. A listed name must be defined once under <code>[profiles.&lt;name&gt;]</code>; an unknown name, a duplicate, or <code>deny-all</code> in the list is a load error. The old per-client table and map forms are refused: <code>client x: profiles is a list of names; define each profile once under [profiles.&lt;name&gt;] at the top of the file</code> (x is the client's name). The sizes are walkthrough 6's, a build of 2 vCPUs, 4 GB and a 24 GB disk.</p>
 <p><code>runner.toml</code>, <code>[limits]</code> (what <code>kvm_proof.sh</code> derives for two such guests at once, and four disks kept or running):</p>
 <pre tabindex="0"><code class="language-toml"><span class="hl-key">mem_mib_max</span> <span class="hl-punct">=</span> <span class="hl-number">4096</span>                 <span class="hl-comment"># the default is 2048</span>
 <span class="hl-key">mem_budget_mib</span> <span class="hl-punct">=</span> <span class="hl-number">8640</span>              <span class="hl-comment"># 2 x (4096 + 128 + 64 + 32)</span>
@@ -285,7 +292,7 @@ d /run/hostside-gateway/agents/chatbot-a  2750 hostside-gateway chatbot -
 <span class="hl-key">mem_mib_max</span> <span class="hl-punct">=</span> <span class="hl-number">1536</span>
 <span class="hl-key">disk_mib_max</span> <span class="hl-punct">=</span> <span class="hl-number">8192</span>
 </code></pre>
-<p>Caps live on the group, shared by every client that names it; sizes, lifetimes and profiles are each client's own. Two clients may share a uid (deploy/'s <code>chatbot-a</code> and <code>chatbot-b</code>): the broker tells them apart by the socket. The runner's <code>mem_mib_max</code> and <code>disk_mib_max</code> must cover the new maxima (config-map.md).</p>
+<p>Caps live on the group, shared by every client that names it; sizes, lifetimes and each client's list of top-level profiles are its own. Two clients may share a uid (deploy/'s <code>chatbot-a</code> and <code>chatbot-b</code>): the broker tells them apart by the socket. The runner's <code>mem_mib_max</code> and <code>disk_mib_max</code> must cover the new maxima (config-map.md).</p>
 <p><code>/etc/tmpfiles.d/hostside-clients.conf</code>:</p>
 <pre tabindex="0"><code>d /run/hostside/chatbot-a  2750 hostside chatbot -
 </code></pre>

@@ -297,24 +297,33 @@ mod tests {
         socket = "/run/hostside-runner/api.sock"
         [sweep]
         network_open_secs = 900
+        [profiles.github]
+        allow = ["github.com"]
+        open_secs = 600
+        [profiles.deps-rust]
+        allow = ["index.crates.io", "static.crates.io"]
+        [profiles.deps-npm]
+        allow = ["registry.npmjs.org"]
+        [profiles.both]
+        allow = ["github.com", "registry.npmjs.org"]
+        open_secs = 1800
+        [profiles.open]
+        mode = "allow-all"
+        [profiles.shut]
+        mode = "deny-all"
+        [profiles.allow-all]
+        allow = ["example.com"]
+        [profiles.wild]
+        allow = ["*.example.org"]
+        [profiles.one]
+        allow = ["a.example.org"]
         [clients.bot]
         listen = { kind = "unix", path = "/tmp/x/bot.sock", uid = 1 }
         widen = "own-profiles"
-        profiles.github = { allow = ["github.com"], open_secs = 600 }
-        profiles.deps-rust = { allow = ["index.crates.io", "static.crates.io"] }
-        profiles.deps-npm = { allow = ["registry.npmjs.org"] }
-        profiles.both = { allow = ["github.com", "registry.npmjs.org"], open_secs = 1800 }
-        profiles.open = { mode = "allow-all" }
-        profiles.shut = { mode = "deny-all" }
-        profiles.allow-all = { allow = ["example.com"] }
+        profiles = ["github", "deps-rust", "deps-npm", "both", "open", "shut", "allow-all"]
         [clients.tight]
         listen = { kind = "unix", path = "/tmp/x/tight.sock", uid = 2 }
-        profiles.github = { allow = ["github.com"] }
-        profiles.deps-rust = { allow = ["index.crates.io", "static.crates.io"] }
-        profiles.deps-npm = { allow = ["registry.npmjs.org"] }
-        profiles.shut = { mode = "deny-all" }
-        profiles.wild = { allow = ["*.example.org"] }
-        profiles.one = { allow = ["a.example.org"] }
+        profiles = ["github", "deps-rust", "deps-npm", "shut", "wild", "one"]
     "#;
 
     fn cfg() -> Config {
@@ -387,9 +396,7 @@ mod tests {
     fn a_union_past_one_hundred() {
         let names = |from: usize, to: usize| (from..to).map(|i| format!("\"h{i}.example\"")).collect::<Vec<_>>().join(", ");
         let text = format!(
-            "{CFG}\n        [clients.wide]\n        listen = {{ kind = \"unix\", path = \"/tmp/x/wide.sock\", uid = 3 }}\n        \
-             profiles.a = {{ allow = [{}] }}\n        profiles.b = {{ allow = [{}] }}\n        profiles.c = {{ allow = [{}] }}\n        \
-             profiles.big = {{ allow = [{}] }}\n        profiles.star = {{ allow = [\"*.example.org\", {}] }}\n",
+            "{CFG}\n        [profiles.a]\n        allow = [{}]\n        [profiles.b]\n        allow = [{}]\n        [profiles.c]\n        allow = [{}]\n        [profiles.big]\n        allow = [{}]\n        [profiles.star]\n        allow = [\"*.example.org\", {}]\n        [clients.wide]\n        listen = {{ kind = \"unix\", path = \"/tmp/x/wide.sock\", uid = 3 }}\n        profiles = [\"a\", \"b\", \"c\", \"big\", \"star\"]\n",
             names(0, 60),
             names(60, 120),
             names(20, 80),
@@ -429,27 +436,37 @@ mod tests {
         assert_eq!(joined(&empty.list), "[]", "never an empty name in people's output");
         assert_eq!(now(&c, "gone", "github").fell_back, true, "a client no longer in the config");
         // Under a changed config: the member removed, now allow-all, now deny-all, a union past 100.
-        let changed = |from: &str, to: &str| Config::parse(&CFG.replacen(from, to, 1)).unwrap();
-        let removed = changed("profiles.deps-rust = { allow = [\"index.crates.io\", \"static.crates.io\"] }", "");
+        let changed = |from: &str, to: &str| {
+            let from = from.replace('\n', "\n        ");
+            let to = to.replace('\n', "\n        ");
+            let mut text = CFG.replacen(&from, &to, 1);
+            if to.is_empty() {
+                if let Some(name) = from.strip_prefix("[profiles.").and_then(|n| n.split(']').next()) {
+                    text = text.replace(&format!(", \"{name}\""), "").replace(&format!("\"{name}\", "), "");
+                }
+            }
+            Config::parse(&text).unwrap()
+        };
+        let removed = changed("[profiles.deps-rust]\nallow = [\"index.crates.io\", \"static.crates.io\"]", "");
         let fb = now(&removed, "bot", r#"["deps-rust","github"]"#);
         assert_eq!((fb.fell_back, fb.union.clone(), fb.limit), (true, Profile::DenyAll, 600), "the limit stays the smallest");
         assert!(fb.off_deny_all(), "its running proxy keeps what it was given");
         assert_eq!(fb.booted(), (l(&["deny-all"]), Profile::DenyAll));
         assert_eq!(fb.list, l(&["deps-rust", "github"]), "the list as stored");
-        let wide = changed("profiles.deps-rust = { allow = [\"index.crates.io\", \"static.crates.io\"] }", "profiles.deps-rust = { mode = \"allow-all\" }");
+        let wide = changed("[profiles.deps-rust]\nallow = [\"index.crates.io\", \"static.crates.io\"]", "[profiles.deps-rust]\nmode = \"allow-all\"");
         let fb = now(&wide, "bot", r#"["deps-rust","github"]"#);
         assert_eq!((fb.fell_back, fb.union, fb.limit), (true, Profile::DenyAll, 600), "never read as allow-all");
         assert_eq!(now(&wide, "bot", "deps-rust").union, Profile::AllowAll, "one alone is what it is");
-        let shut = changed("profiles.github = { allow = [\"github.com\"], open_secs = 600 }", "profiles.github = { mode = \"deny-all\" }");
+        let shut = changed("[profiles.github]\nallow = [\"github.com\"]\nopen_secs = 600", "[profiles.github]\nmode = \"deny-all\"");
         let fb = now(&shut, "bot", r#"["deps-rust","github"]"#);
         assert_eq!((fb.fell_back, fb.limit), (true, 900), "github gave the limit: with a mode it gives the sweep's");
         let many = (0..100).map(|i| format!("\"h{i}.example\"")).collect::<Vec<_>>().join(", ");
-        let grown = changed("profiles.deps-npm = { allow = [\"registry.npmjs.org\"] }", &format!("profiles.deps-npm = {{ allow = [{many}] }}"));
+        let grown = changed("[profiles.deps-npm]\nallow = [\"registry.npmjs.org\"]", &format!("[profiles.deps-npm]\nallow = [{many}]"));
         let fb = now(&grown, "bot", r#"["deps-npm","github"]"#);
         assert_eq!((fb.fell_back, fb.limit), (true, 600), "101 names now");
         assert_eq!(now(&grown, "bot", "deps-npm").fell_back, false, "one alone is not counted");
         // H2: the smallest whether it passes or falls back; only the member that set it lengthens it.
-        let gone_github = changed("profiles.github = { allow = [\"github.com\"], open_secs = 600 }", "");
+        let gone_github = changed("[profiles.github]\nallow = [\"github.com\"]\nopen_secs = 600", "");
         assert_eq!(now(&gone_github, "bot", r#"["both","github"]"#).limit, 900, "the one that set it removed: the sweep's");
         assert_eq!(now(&c, "bot", r#"["both","github"]"#).limit, 600);
         assert_eq!(limit(&c, "bot", &l(&["both", "deps-rust"])), 900);
@@ -492,7 +509,7 @@ mod tests {
         }
         assert_eq!(go("bot", "github", &["open"], false).unwrap_err().code, "broker_widen");
         assert_eq!(go("bot", "github", &["allow-all"], false).unwrap_err().code, "broker_widen", "named allow-all with a list");
-        let named = Config::parse(&CFG.replace("profiles.allow-all = { allow = [\"example.com\"] }", "profiles.allow-all = { mode = \"deny-all\" }")).unwrap();
+        let named = Config::parse(&CFG.replace("[profiles.allow-all]\n        allow = [\"example.com\"]", "[profiles.allow-all]\n        mode = \"deny-all\"")).unwrap();
         let a = &named.clients["bot"];
         let (new, union) = judge(a, &l(&["allow-all"])).unwrap();
         assert!(check_switch(a, &now(&named, "bot", "github"), &new, &union, false).is_ok(), "named allow-all, configured deny-all");
@@ -500,7 +517,11 @@ mod tests {
         assert_eq!(go("bot", "github", &["deps-rust", "github"], true).unwrap_err().code, "broker_widen");
         assert!(go("bot", two, &["github"], true).is_ok());
         // A current list that fell back is deny-all: only deny-all, or a profile of that mode.
-        let removed = Config::parse(&CFG.replace("profiles.deps-rust = { allow = [\"index.crates.io\", \"static.crates.io\"] }", "")).unwrap();
+        let removed = Config::parse(&CFG
+            .replace("[profiles.deps-rust]\n        allow = [\"index.crates.io\", \"static.crates.io\"]", "")
+            .replace(", \"deps-rust\"", "")
+            .replace("\"deps-rust\", ", ""))
+        .unwrap();
         let a = &removed.clients["tight"];
         let cur = now(&removed, "tight", two);
         let (new, union) = judge(a, &l(&["github"])).unwrap();

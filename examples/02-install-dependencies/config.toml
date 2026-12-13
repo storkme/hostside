@@ -5,31 +5,38 @@ socket = "/run/hostside-runner/api.sock"
 
 [budgets.default]
 
+[profiles.deps-npm]
+allow = ["registry.npmjs.org"]
+
 [clients.assistant]
 budget = "default"
 listen = { path = "/run/hostside/assistant/api.sock", uid = "assistant" }
 timeout_default_ms = 300000   # 5 min: a create without --timeout; at most timeout_max_ms
 widen = "own-profiles"
-profiles.deps-npm = { allow = ["registry.npmjs.org"] }
+profiles = ["deps-npm"]
 
 # Opt-in profiles, commented out. Some installs fetch more than a registry
 # serves. Each host added is one more place a sandbox can send to, and most of
 # these sit behind a CDN that other sites share, so none is on by default:
-# uncomment the ones your projects need, and switch to it for the install.
+# uncomment the ones your projects need (and add its name to the client's
+# `profiles` list), and switch to it for the install.
 # A switch replaces the whole list, so each profile carries the registry too.
 # Each host below was asked for, and refused, in a field test (2026-12-06).
 #
 # Playwright's browsers (`npx playwright install chromium` was the one tried;
 # `--with-deps` also wants apt's hosts):
-# profiles.deps-npm-playwright = { allow = ["registry.npmjs.org", "cdn.playwright.dev"] }
+# [profiles.deps-npm-playwright]
+# allow = ["registry.npmjs.org", "cdn.playwright.dev"]
 #
 # Prisma 7's engines (in the test `npx prisma generate` fetched its schema
 # engine), unless PRISMA_ENGINES_MIRROR points at a mirror of your own:
-# profiles.deps-npm-prisma = { allow = ["registry.npmjs.org", "binaries.prisma.sh"] }
+# [profiles.deps-npm-prisma]
+# allow = ["registry.npmjs.org", "binaries.prisma.sh"]
 #
 # A Rust toolchain other than the image's, one a project's
 # rust-toolchain.toml pins, installed by rustup (with the crates as well):
-# profiles.deps-rust-toolchain = { allow = ["index.crates.io", "static.crates.io", "static.rust-lang.org"] }
+# [profiles.deps-rust-toolchain]
+# allow = ["index.crates.io", "static.crates.io", "static.rust-lang.org"]
 #
 # Install scripts: the image's npm (11.19) skips a package's install scripts
 # unless they are allowed, so a download in one does not happen by itself.

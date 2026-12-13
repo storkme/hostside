@@ -120,6 +120,8 @@ struct Shared {
     stopping: AtomicBool,
     stop_tx: watch::Sender<bool>,
     stop_rx: watch::Receiver<bool>,
+    /// How long a finished exchange waits for the guest's end ([`LINGER_TIMEOUT`]; a test shortens it).
+    linger: Duration,
 }
 
 struct TunnelTable {
@@ -128,7 +130,7 @@ struct TunnelTable {
 }
 
 impl Shared {
-    fn new(front: PathBuf) -> Arc<Self> {
+    fn new(front: PathBuf, linger: Duration) -> Arc<Self> {
         let (stop_tx, stop_rx) = watch::channel(false);
         Arc::new(Shared {
             front,
@@ -139,6 +141,7 @@ impl Shared {
             stopping: AtomicBool::new(false),
             stop_tx,
             stop_rx,
+            linger,
         })
     }
 
@@ -192,9 +195,13 @@ pub struct CapFront {
 impl CapFront {
     /// Starts serving `listener` (`fd 3` in production) forwarding requests to `front`.
     pub fn from_listener(listener: StdUnixListener, front: PathBuf) -> io::Result<Self> {
+        Self::from_listener_with_linger(listener, front, LINGER_TIMEOUT)
+    }
+
+    fn from_listener_with_linger(listener: StdUnixListener, front: PathBuf, linger: Duration) -> io::Result<Self> {
         listener.set_nonblocking(true)?;
         let listener = UnixListener::from_std(listener)?;
-        let shared = Shared::new(front);
+        let shared = Shared::new(front, linger);
         let s2 = Arc::clone(&shared);
         let accept_task = tokio::spawn(accept_loop(listener, s2));
         Ok(CapFront { shared, accept_task })
@@ -369,7 +376,7 @@ async fn run_tunnel(guest: UnixStream, shared: &Arc<Shared>, handle: &Arc<Tunnel
             break;
         }
         if down.is_none() && http_fut.is_none() && linger.is_none() {
-            linger = Some(Box::pin(tokio::time::sleep(LINGER_TIMEOUT)));
+            linger = Some(Box::pin(tokio::time::sleep(shared.linger)));
         }
         let next = PollTunnel {
             stop: &mut stop,
@@ -426,10 +433,12 @@ async fn run_tunnel(guest: UnixStream, shared: &Arc<Shared>, handle: &Arc<Tunnel
                     break;
                 }
                 UpEnd::BridgeClosed => {
+                    // The exchange is over on this side (hyper closed its end) but the guest may
+                    // still be sending the body it was refused. Go on reading and dropping it, until
+                    // the guest's own end (or the linger bound): closing the socket now, with the
+                    // guest's frames unread, resets the guest's side of the hop, and an answer still
+                    // in transit to it can be lost (HS-82).
                     up = Some(Box::pin(drain_guest_frames(reader)));
-                    if down.is_none() && http_fut.is_none() {
-                        break;
-                    }
                 }
             },
             TunnelNext::Down(end) => {
@@ -523,24 +532,28 @@ impl<S: Future<Output = ()>> Future for PollTunnel<'_, S> {
         if this.stop.as_mut().poll(cx).is_ready() {
             return Poll::Ready(TunnelNext::Stop);
         }
+        // The linger is polled before the work that can spend tokio's cooperative budget (a guest flooding
+        // frames keeps `up` ready at every poll): a timer polled after it would be starved past its deadline.
+        if let Some(linger) = this.linger.as_mut() {
+            if linger.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(TunnelNext::Linger);
+            }
+        }
         if let Some(http) = this.http.as_mut() {
             if let Poll::Ready(res) = http.as_mut().poll(cx) {
                 return Poll::Ready(TunnelNext::Http(res));
             }
         }
-        if let Some(up) = this.up.as_mut() {
-            if let Poll::Ready(x) = up.as_mut().poll(cx) {
-                return Poll::Ready(TunnelNext::Up(x));
-            }
-        }
+        // `down` before `up`: a guest flooding frames keeps `up` ready, and `down` polled after it would be
+        // starved, the exchange never finished and the linger never armed.
         if let Some(down) = this.down.as_mut() {
             if let Poll::Ready(x) = down.as_mut().poll(cx) {
                 return Poll::Ready(TunnelNext::Down(x));
             }
         }
-        if let Some(linger) = this.linger.as_mut() {
-            if linger.as_mut().poll(cx).is_ready() {
-                return Poll::Ready(TunnelNext::Linger);
+        if let Some(up) = this.up.as_mut() {
+            if let Poll::Ready(x) = up.as_mut().poll(cx) {
+                return Poll::Ready(TunnelNext::Up(x));
             }
         }
         Poll::Pending
@@ -612,6 +625,8 @@ async fn uplink(
 /// Drains valid `TUNNEL_DATA` frames sent by a guest after `hyper` already closed
 /// `server_io` (for example on an early `413`/`4xx` response to a `> 64 KiB` upload),
 /// so `downlink` can finish delivering the error response without tripping `BadFrame`.
+/// It also goes on after `downlink` has finished: until the guest's FIN, close or reset, or
+/// the `LINGER_TIMEOUT` bound, so the front never closes on a guest with frames unread (HS-82).
 async fn drain_guest_frames(mut guest: UnixStream) -> (UpEnd, UnixStream) {
     let mut buf = vec![0u8; hostside_frame::DATA_MAX];
     loop {
@@ -1673,7 +1688,7 @@ mod tests {
             }
         });
 
-        let shared = Shared::new(front_sock);
+        let shared = Shared::new(front_sock, LINGER_TIMEOUT);
         let (mut guest_client, guest_server) = UnixStream::pair().unwrap();
         write_frame(
             &mut guest_client,
@@ -2156,6 +2171,179 @@ mod tests {
             srv.await.unwrap();
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// HS-82: the front has answered early (the whole answer and its FIN are with the guest) while the
+    /// guest is still sending the body it was refused. The front must not hang up on the guest then: it
+    /// keeps reading and dropping what the guest sends until the guest's FIN, so that closing its end
+    /// never resets the guest while the answer may still be unread in transit (the vsock hop). Seen in the
+    /// KVM proof as `curl: (52) Empty reply`: every failing tunnel had ended with the answer sent and the
+    /// guest still sending.
+    #[tokio::test]
+    async fn the_front_does_not_hang_up_on_a_guest_still_sending_after_an_early_answer() {
+        let dir = temp_dir("hs82-keep");
+        let front_sock = dir.join("front.sock");
+        let guest_sock = dir.join("v.sock_1081");
+        let upstream_listener = UnixListener::bind(&front_sock).unwrap();
+        let srv = tokio::spawn(async move {
+            let (s, _) = upstream_listener.accept().await.unwrap();
+            let service = service_fn(|_req: Request<Incoming>| async {
+                let body = "the request body is over this capability's limit";
+                Ok::<_, std::convert::Infallible>(
+                    Response::builder()
+                        .status(StatusCode::PAYLOAD_TOO_LARGE)
+                        .header("capability-refusal", "too_large")
+                        .header("content-length", body.len())
+                        .body(Full::new(Bytes::from(body)))
+                        .unwrap(),
+                )
+            });
+            let _ = hyper::server::conn::http1::Builder::new().keep_alive(false).serve_connection(TokioIo::new(s), service).await;
+        });
+        let listener = StdUnixListener::bind(&guest_sock).unwrap();
+        let front = CapFront::from_listener(listener, front_sock).unwrap();
+        let mut g = UnixStream::connect(&guest_sock).await.unwrap();
+        let len = 70000;
+        let head = format!("POST /call/github.pr/a/b/pulls HTTP/1.1\r\nHost: cap\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n");
+        write_frame(&mut g, ty::TUNNEL_DATA, head.as_bytes()).await;
+        write_frame(&mut g, ty::TUNNEL_DATA, &vec![b'x'; 16 * 1024]).await;
+        // The whole answer and the front's end arrive while the guest has more to send.
+        let (resp, fin) = tokio::time::timeout(Duration::from_secs(20), read_all_frames(&mut g)).await.expect("answered");
+        let text = String::from_utf8_lossy(&resp).to_string();
+        assert!(text.starts_with("HTTP/1.1 413") && fin, "{text}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // The rest of the body, then the guest's own end: the front must still be listening to all of it.
+        for i in 0..3 {
+            assert!(try_frame(&mut g, ty::TUNNEL_DATA, &vec![b'x'; 16 * 1024]).await, "chunk {i}: the front hung up on a guest still sending");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(try_frame(&mut g, ty::TUNNEL_FIN, &[]).await, "the guest's FIN: the front hung up");
+        // After the guest's FIN the front ends it: the stream is at its end, with nothing left to read.
+        let mut rest = Vec::new();
+        let r = tokio::time::timeout(Duration::from_secs(10), g.read_to_end(&mut rest)).await.expect("the front closed after the guest's FIN");
+        assert!(r.is_ok() && rest.is_empty(), "{r:?} {rest:?}");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while front.counters().tunnels_open != 0 {
+            assert!(tokio::time::Instant::now() < deadline, "tunnels_open did not return to 0");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(front.counters().bad_frame, 0, "a drained upload is not a bad frame");
+        front.shutdown().await;
+        srv.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// HS-82: a guest that floods valid `TUNNEL_DATA` frames, many to a write, after the early answer and
+    /// its FIN, and never sends its own FIN, must still be let go at the linger bound. Under such a flood
+    /// the drain is ready at every poll and spends tokio's whole cooperative budget, so a linger timer
+    /// polled after it never fires: the front polls it first.
+    #[tokio::test]
+    async fn a_guest_flooding_batched_frames_after_an_early_answer_is_let_go_at_the_linger_bound() {
+        use std::io::{Read as _, Write as _};
+        let dir = temp_dir("hs82-batch");
+        let front_sock = dir.join("front.sock");
+        let guest_sock = dir.join("v.sock_1081");
+        let upstream_listener = UnixListener::bind(&front_sock).unwrap();
+        let srv = tokio::spawn(async move {
+            let (s, _) = upstream_listener.accept().await.unwrap();
+            let service = service_fn(|_req: Request<Incoming>| async {
+                Ok::<_, std::convert::Infallible>(
+                    Response::builder().status(StatusCode::PAYLOAD_TOO_LARGE).header("capability-refusal", "too_large").header("content-length", 2).body(Full::new(Bytes::from("no"))).unwrap(),
+                )
+            });
+            let _ = hyper::server::conn::http1::Builder::new().keep_alive(false).serve_connection(TokioIo::new(s), service).await;
+        });
+        let listener = StdUnixListener::bind(&guest_sock).unwrap();
+        let linger = Duration::from_secs(1);
+        let front = CapFront::from_listener_with_linger(listener, front_sock, linger).unwrap();
+        let gs = guest_sock.clone();
+        // The guest is a thread of its own on a blocking socket, as a guest is a process of its own.
+        let guest = std::thread::spawn(move || {
+            let mut g = std::os::unix::net::UnixStream::connect(&gs).unwrap();
+            g.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+            let head = "POST /call/x/y HTTP/1.1\r\nHost: cap\r\nContent-Length: 70000\r\nConnection: close\r\n\r\n";
+            let mut v = hostside_frame::head(head.len() + 1).to_vec();
+            v.push(ty::TUNNEL_DATA);
+            v.extend_from_slice(head.as_bytes());
+            g.write_all(&v).unwrap();
+            let mut buf = [0u8; 4096];
+            let mut got = Vec::new();
+            while !got.windows(5).any(|w| w == [0, 0, 0, 1, ty::TUNNEL_FIN]) {
+                let n = g.read(&mut buf).unwrap();
+                assert!(n > 0);
+                got.extend_from_slice(&buf[..n]);
+            }
+            let t0 = std::time::Instant::now();
+            // 8192 valid frames of one byte to a write, and never a FIN.
+            let one = [0u8, 0, 0, 2, ty::TUNNEL_DATA, b'x'];
+            let batch: Vec<u8> = one.iter().copied().cycle().take(one.len() * 8192).collect();
+            loop {
+                if g.write_all(&batch).is_err() {
+                    return Some(t0.elapsed());
+                }
+                if t0.elapsed() > Duration::from_secs(10) {
+                    return None;
+                }
+            }
+        });
+        let let_go = tokio::task::spawn_blocking(move || guest.join().unwrap()).await.unwrap();
+        let after = let_go.expect("the front never let the flooding guest go (10 s, a linger of 1 s)");
+        assert!(after + Duration::from_millis(200) >= linger && after < Duration::from_secs(5), "let go after {after:?}, the linger is {linger:?}");
+        front.shutdown().await;
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// HS-82: the same flood, started at once after the request head, before the answer is read. The
+    /// answer is still being delivered while the guest floods, so `up` must not starve `down`: if it
+    /// did, the exchange would never be finished and the linger never armed.
+    #[tokio::test]
+    async fn a_guest_flooding_from_the_request_head_is_let_go_at_the_linger_bound() {
+        use std::io::Write as _;
+        let dir = temp_dir("hs82-imm");
+        let front_sock = dir.join("front.sock");
+        let guest_sock = dir.join("v.sock_1081");
+        let upstream_listener = UnixListener::bind(&front_sock).unwrap();
+        let srv = tokio::spawn(async move {
+            let (s, _) = upstream_listener.accept().await.unwrap();
+            let service = service_fn(|_req: Request<Incoming>| async {
+                Ok::<_, std::convert::Infallible>(
+                    Response::builder().status(StatusCode::PAYLOAD_TOO_LARGE).header("capability-refusal", "too_large").header("content-length", 2).body(Full::new(Bytes::from("no"))).unwrap(),
+                )
+            });
+            let _ = hyper::server::conn::http1::Builder::new().keep_alive(false).serve_connection(TokioIo::new(s), service).await;
+        });
+        let listener = StdUnixListener::bind(&guest_sock).unwrap();
+        let linger = Duration::from_secs(1);
+        let front = CapFront::from_listener_with_linger(listener, front_sock, linger).unwrap();
+        let gs = guest_sock.clone();
+        let guest = std::thread::spawn(move || {
+            let mut g = std::os::unix::net::UnixStream::connect(&gs).unwrap();
+            g.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+            let head = "POST /call/x/y HTTP/1.1\r\nHost: cap\r\nContent-Length: 70000\r\nConnection: close\r\n\r\n";
+            let mut v = hostside_frame::head(head.len() + 1).to_vec();
+            v.push(ty::TUNNEL_DATA);
+            v.extend_from_slice(head.as_bytes());
+            let t0 = std::time::Instant::now();
+            g.write_all(&v).unwrap();
+            // At once, with 8192 valid frames of one byte to a write, never reading and never a FIN.
+            let one = [0u8, 0, 0, 2, ty::TUNNEL_DATA, b'x'];
+            let batch: Vec<u8> = one.iter().copied().cycle().take(one.len() * 8192).collect();
+            loop {
+                if g.write_all(&batch).is_err() {
+                    return Some(t0.elapsed());
+                }
+                if t0.elapsed() > Duration::from_secs(10) {
+                    return None;
+                }
+            }
+        });
+        let let_go = tokio::task::spawn_blocking(move || guest.join().unwrap()).await.unwrap();
+        let after = let_go.expect("the front never let the flooding guest go (10 s, a linger of 1 s)");
+        assert!(after + Duration::from_millis(200) >= linger && after < Duration::from_secs(5), "let go after {after:?}, the linger is {linger:?}");
+        front.shutdown().await;
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The early-answer allowance is for an answer that was sent: a gateway that takes the

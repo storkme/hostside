@@ -1133,7 +1133,7 @@ is, so the menu, the grant and the ceilings apply as they always do.
 
 **Limits that remain.**
 
-- After an early answer a client may keep its connection slot for up to the drain bound (30 s), so a guest process that opens `--max-conns` such connections can keep the guest's other processes out of the relay for that long. This hurts only the same guest: the relay serves one sandbox, and the gateway is not involved (its own per-sandbox limits are unchanged).
+- After an early answer a client may keep its connection slot for up to the drain bound (30 s), so a guest process that opens `--max-conns` such connections can keep the guest's other processes out of the relay for that long. This hurts only the same guest: the relay serves one sandbox, and the gateway is not involved (its own per-sandbox limits are unchanged). A direct caller of `/run/hostside/cap.sock` (or of the vsock) is bounded by the front, not the relay: after an early answer the guest's front keeps one of the guest's 64 tunnel slots while it reads and drops the rest of the upload, until the guest's end or at most 30 s (the front's linger), without the relay's 32 MiB and 5 s limits. That too hurts only that guest.
 - When the gateway's side ends with a reset in the middle of an answer, the relay ends the client's side with an ordinary close, not a reset. The gateway frames every answer, a `Content-Length` or chunks, and cuts one by breaking the connection (*Bodies and answers*, above: "An answer must be framed", "A cut breaks the connection"), so a client sees a cut answer by its framing and not by the close. A client that trusts a close alone would take a cut answer for a whole one.
 
 ### The menu entry

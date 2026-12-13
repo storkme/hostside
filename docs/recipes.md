@@ -426,9 +426,11 @@ from it builds and tests this workspace with no network.
   skeleton of the workspace, and leaves Cargo's settings in Cargo's own
   config. `cargo test --workspace --locked` in a sandbox made from it then
   compiles the workspace's own crates and nothing else.
-- It has been run by hand in a guest, step by step, on 2026-12-13: not by
-  `hostside environment build`, and not by hostside's own proof. On 2 vCPUs
-  the script took about 70 s. With the network then closed, the workspace
-  built in 26 s and its tests in about two minutes, all 1569 tests passed,
-  and the whole took 2.4 GiB of an 8 GiB disk, with about 1 GiB of the
-  guest's memory in use at the most.
+- It was built by `hostside environment build` on 2026-12-13, in 68 s on
+  2 vCPUs, to 0.9 GiB of its 8 GiB disk. In a sandbox made from that
+  environment the workspace built in about 25 s, compiling its own 11 crates
+  and nothing else, and `cargo test --workspace --locked` passed all 1569
+  tests with nothing downloaded, in 2.4 GiB of the disk. The same steps made
+  by hand on the `deny-all` profile gave the same result, with about 1 GiB of
+  the guest's memory in use at the most. It is not part of hostside's own
+  proof.

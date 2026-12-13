@@ -420,12 +420,14 @@ and not at every commit.</li>
 skeleton of the workspace, and leaves Cargo's settings in Cargo's own
 config. <code>cargo test --workspace --locked</code> in a sandbox made from it then
 compiles the workspace's own crates and nothing else.</li>
-<li>It has been run by hand in a guest, step by step, on 2026-12-13: not by
-<code>hostside environment build</code>, and not by hostside's own proof. On 2 vCPUs
-the script took about 70 s. With the network then closed, the workspace
-built in 26 s and its tests in about two minutes, all 1569 tests passed,
-and the whole took 2.4 GiB of an 8 GiB disk, with about 1 GiB of the
-guest's memory in use at the most.</li>
+<li>It was built by <code>hostside environment build</code> on 2026-12-13, in 68 s on
+2 vCPUs, to 0.9 GiB of its 8 GiB disk. In a sandbox made from that
+environment the workspace built in about 25 s, compiling its own 11 crates
+and nothing else, and <code>cargo test --workspace --locked</code> passed all 1569
+tests with nothing downloaded, in 2.4 GiB of the disk. The same steps made
+by hand on the <code>deny-all</code> profile gave the same result, with about 1 GiB of
+the guest's memory in use at the most. It is not part of hostside's own
+proof.</li>
 </ul>
       <nav class="pager" aria-label="Adjacent pages">
         <a class="prev" href="./cli.html"><span>Previous</span><strong>← Command-line client</strong></a>

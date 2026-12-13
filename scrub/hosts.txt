@@ -6,7 +6,9 @@
 github.com             # Cargo.lock: the crates index's source; SPEC.md, README.md and docs/: this repository's and git examples' own address
 api.github.com        # docs/cap.md: the fork example's upstream, GitHub's public API
 hostside.dev           # site/index.html and site/docs/*.html (canonical, og:url) and their generator and tests: the site's own public origin (https://hostside.dev/)
-e2b.dev                 # site/index.html: the comparison table cites a public sandbox provider's docs (https://e2b.dev/docs/sandbox/internet-access)
+vercel.com             # site/index.html: the comparison table cites Vercel Sandbox's public docs (https://vercel.com/docs/sandbox)
+code.claude.com        # site/index.html: the comparison section cites Claude Code's public docs (claude-code-on-the-web, cloud-environments, self-hosted-environments under https://code.claude.com/docs/en/)
+amazonaws.com          # site/index.html: the comparison quotes Claude Code on the web's default allow list, which holds *.amazonaws.com
 crates.io-index        # Cargo.lock: the registry index's name inside the source ids, not a host
 .crates.io             # SPEC.md's hosts table and deploy/config.toml: the deps-rust profile, a public registry
 registry.npmjs.org     # deploy/config.toml: the deps-npm profile, a public registry

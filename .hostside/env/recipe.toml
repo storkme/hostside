@@ -1,0 +1,36 @@
+# This repository's build environment (docs/recipes.md is the format): a
+# sandbox made from it builds and tests the workspace with no network.
+#
+# The directory to build is this one plus `deps/`: every Cargo.toml and
+# Cargo.lock of the repository, at the paths they have in it. The setup
+# script builds the dependencies from those manifests alone, so the
+# environment changes when a dependency does and not with every commit:
+#
+#   d=$(mktemp -d) && cp -R .hostside/env/. "$d" && mkdir "$d/deps" &&
+#   git ls-files -z -- Cargo.toml Cargo.lock '*/Cargo.toml' '*/Cargo.lock' |
+#     xargs -0 cp --parents -t "$d/deps" -- &&
+#   hostside environment build hostside "$d" --if-changed
+#
+# (from the top of a checkout, with GNU cp).
+#
+# The build needs a profile that reaches crates.io's index and its downloads
+# (index.crates.io and static.crates.io) and nothing else. setup.sh says what
+# the build leaves on the disk and why.
+setup       = "setup.sh"
+profile     = "deps-rust"
+vcpus       = 2
+mem         = "4G"
+disk        = "8G"
+timeout     = "30m"
+keep_failed = "1h"
+
+# A sandbox made from it has no network and no grants unless its create names
+# them: everything a build needs is on the disk, and the build had no grants.
+# A guest that built and tested the workspace with nothing else running had
+# about 1 GiB of its memory in use at the most; 4G leaves room for a tool
+# that runs beside Cargo in the same sandbox.
+[sandbox]
+profile = "deny-all"
+grants  = []
+vcpus   = 2
+mem     = "4G"

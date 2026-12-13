@@ -414,3 +414,21 @@ holds two:
 - `docker/`: installs the distribution's Docker and Compose, and a script
   that starts the daemon in a sandbox made from it. It has not been run by
   hostside's own proof yet; its comments say what it relies on.
+
+[.hostside/env/](../.hostside/env/) is this repository's own: a sandbox made
+from it builds and tests this workspace with no network.
+
+- Its directory is built with the repository's `Cargo.toml` and `Cargo.lock`
+  files beside it and none of its sources (`recipe.toml` says how). So its
+  digest, and with `--if-changed` its build, changes when a dependency does
+  and not at every commit.
+- `setup.sh` fetches every crate the lock file names, builds them through a
+  skeleton of the workspace, and leaves Cargo's settings in Cargo's own
+  config. `cargo test --workspace --locked` in a sandbox made from it then
+  compiles the workspace's own crates and nothing else.
+- It has been run by hand in a guest, step by step, on 2026-12-13: not by
+  `hostside environment build`, and not by hostside's own proof. On 2 vCPUs
+  the script took about 70 s. With the network then closed, the workspace
+  built in 26 s and its tests in about two minutes, all 1569 tests passed,
+  and the whole took 2.4 GiB of an 8 GiB disk, with about 1 GiB of the
+  guest's memory in use at the most.

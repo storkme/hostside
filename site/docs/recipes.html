@@ -409,6 +409,24 @@ add. It has not been run by hostside's own proof yet.</li>
 that starts the daemon in a sandbox made from it. It has not been run by
 hostside's own proof yet; its comments say what it relies on.</li>
 </ul>
+<p><a href="https://github.com/storkme/hostside/blob/main/.hostside/env/">.hostside/env/</a> is this repository's own: a sandbox made
+from it builds and tests this workspace with no network.</p>
+<ul>
+<li>Its directory is built with the repository's <code>Cargo.toml</code> and <code>Cargo.lock</code>
+files beside it and none of its sources (<code>recipe.toml</code> says how). So its
+digest, and with <code>--if-changed</code> its build, changes when a dependency does
+and not at every commit.</li>
+<li><code>setup.sh</code> fetches every crate the lock file names, builds them through a
+skeleton of the workspace, and leaves Cargo's settings in Cargo's own
+config. <code>cargo test --workspace --locked</code> in a sandbox made from it then
+compiles the workspace's own crates and nothing else.</li>
+<li>It has been run by hand in a guest, step by step, on 2026-12-13: not by
+<code>hostside environment build</code>, and not by hostside's own proof. On 2 vCPUs
+the script took about 70 s. With the network then closed, the workspace
+built in 26 s and its tests in about two minutes, all 1569 tests passed,
+and the whole took 2.4 GiB of an 8 GiB disk, with about 1 GiB of the
+guest's memory in use at the most.</li>
+</ul>
       <nav class="pager" aria-label="Adjacent pages">
         <a class="prev" href="./cli.html"><span>Previous</span><strong>← Command-line client</strong></a>
         <a class="next" href="./cap.html"><span>Next</span><strong>The capability gateway →</strong></a>

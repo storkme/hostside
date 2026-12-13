@@ -1125,6 +1125,7 @@ def smoke_caps_and_revoke(cap_sock_path, control_sock_path, restart_cmd=None):
             st == 200
             and set(held) == {"echo", "slow"}
             and held.get("echo", {}).get("limits", {}).get("per_day") == 50
+            and held.get("echo", {}).get("limits", {}).get("max_secs") == 600
             and held.get("echo", {}).get("used_today") == 1
             and page.get("sandbox") == name,
             f"out={out!r}",
@@ -3076,8 +3077,8 @@ def smoke_own_pulls(cap_sock_path, mock, gw_audit, broker_audit, gw_metrics=None
 # --- Phase 6: a model API behind the gateway (docs/cap.md, "A model API behind the gateway") ---
 
 # The proof's menu for it (scripts/kvm_proof.sh): an `http` upstream whose `x-api-key` is the
-# gateway's own, the stand-in model API (scripts/mock_model_api.py) behind it, and two
-# capabilities as deploy/hostside-gateway.toml has them, with smaller ceilings.
+# gateway's own, the stand-in model API (scripts/mock_model_api.py) behind it, and its
+# messages and count_tokens routes plus two messages routes with short and long call ceilings.
 MODEL = "model.messages"
 COUNT = "model.count_tokens"
 RELAY_PORT = 8787
@@ -3096,7 +3097,7 @@ STREAM_CLIENT = r"""
 import hashlib, http.client, json, sys, time
 port, body_file, out_file, path = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
 body = open(body_file, "rb").read()
-c = http.client.HTTPConnection("127.0.0.1", port, timeout=120)
+c = http.client.HTTPConnection("127.0.0.1", port, timeout=int(sys.argv[7]) if len(sys.argv) > 7 else 120)
 t0 = time.monotonic()
 done = {"error": None}
 raw, buf, events = b"", b"", []
@@ -3146,13 +3147,15 @@ def b64(text):
     return base64.b64encode(text.encode()).decode()
 
 
-def smoke_model_api(cap_sock_path, control_sock_path, model, gw_log, gw_metrics, gw_audit, broker_audit):
+def smoke_model_api(cap_sock_path, control_sock_path, model, gw_log, gw_metrics, gw_audit, broker_audit, long_call=False):
     print(f"\n=== Phase 6: a model API behind the gateway, from a guest at deny-all ({cap_sock_path}) ===", flush=True)
     name = other = None
     try:
-        st, sb = call(cap_sock_path, "POST", "/v1/sandboxes", {"task": "kvm-model", "vcpus": 1, "timeout_ms": 420000, "grants": [MODEL, COUNT]})
+        proof_timeout_ms = 600000 if long_call else 420000
+        timed_caps = ["model.messages.short", "model.messages.long"]
+        st, sb = call(cap_sock_path, "POST", "/v1/sandboxes", {"task": "kvm-model", "vcpus": 1, "timeout_ms": proof_timeout_ms, "grants": [MODEL, COUNT, *timed_caps]})
         if not check(
-            f"create a sandbox at profile deny-all with grants=['{MODEL}','{COUNT}']",
+            f"create a sandbox at profile deny-all with grants=['{MODEL}','{COUNT}',{timed_caps}] and timeout_ms={proof_timeout_ms}",
             st == 201 and isinstance(sb, dict) and sb.get("status") == "running" and sb.get("profile") == "deny-all",
             f"HTTP {st} {sb}",
         ):
@@ -3260,6 +3263,86 @@ def smoke_model_api(cap_sock_path, control_sock_path, model, gw_log, gw_metrics,
             span >= 4000 and len(arrivals) == len(sent_ms) and spread >= 0.5 * span and apart >= (len(arrivals) - 1) // 2 and arrivals[0] < 0.5 * span,
             f"span={span} spread={spread} apart={apart} first={arrivals[:1]} arrivals={arrivals}",
         )
+
+        # Two additional capabilities share this route and upstream but carry different call
+        # ceilings. Both requests originate in the guest and cross its relay and the front.
+        timed_body = lambda lines, gap: json.dumps({"model": "mock-model", "stream": True,
+            "max_tokens": lines, "mock_stream_lines": lines, "mock_event_gap_ms": gap,
+            "messages": [{"role": "user", "content": "say hi"}]})
+        for label, cap, lines, gap, client_timeout in (
+            ("short", "model.messages.short", 10, 1000, 20),
+            ("long", "model.messages.long", 10, 1000, 20),
+        ):
+            req = b64(timed_body(lines, gap))
+            sent_before = len(model.requests(path="/v1/messages", proof_lines=lines, proof_gap_ms=gap))
+            code, out, err = g(
+                f"cd /work/m; printf %s '{req}' | base64 -d > {label}.req; "
+                f"python3 client.py {RELAY_PORT} {label}.req {label}.sse /call/{cap}/v1/messages "
+                f"{ANTHROPIC_VERSION} '{ANTHROPIC_BETA}' {client_timeout}",
+                timeout_ms=30000,
+            )
+            tally.append((cap, ""))
+            client = next((json.loads(line[7:]) for line in out.splitlines() if line.startswith("client=")), {})
+            sent = model.requests(path="/v1/messages", proof_lines=lines, proof_gap_ms=gap)[sent_before:]
+            for _ in range(150):
+                if len(sent) == 1 and sent[0].get("done"):
+                    break
+                time.sleep(0.1)
+                sent = model.requests(path="/v1/messages", proof_lines=lines, proof_gap_ms=gap)[sent_before:]
+            # The short response must be cut after its head while deltas are still arriving.
+            if label == "short":
+                check(
+                    "guest: model.messages.short (5 s) cuts a flowing stream after its head",
+                    code == 0 and client.get("status") == 200 and client.get("error") is not None
+                    and 1 <= len(client.get("events", [])) < 13
+                    and len(sent) == 1 and sent[0].get("aborted") and not sent[0].get("complete"),
+                    f"client={client} sent={[(e.get('done'), e.get('aborted'), e.get('complete')) for e in sent]} err={err!r}",
+                )
+            else:
+                check(
+                    "guest: the same stream through model.messages.long (400 s) arrives whole",
+                    code == 0 and client.get("status") == 200 and client.get("error") is None
+                    and bool(client.get("events")) and client["events"][-1][0] == "message_stop"
+                    and len(sent) == 1 and sent[0].get("complete")
+                    and client.get("sha256") == sent[0].get("stream_sha256"),
+                    f"client={client} sent={[(e.get('done'), e.get('aborted'), e.get('complete')) for e in sent]} err={err!r}",
+                )
+                code, out, err = g(
+                    "cd /work/m; python3 -c 'a=open(\"short.sse\",\"rb\").read(); b=open(\"long.sse\",\"rb\").read(); print(\"prefix=\" + str(0 < len(a) < len(b) and b.startswith(a)).lower())'",
+                )
+                check("guest: the nonempty cut stream is a strict byte-for-byte prefix of the same answer through the larger ceiling", code == 0 and fields(out).get("prefix") == "true", f"out={out!r} err={err!r}")
+
+        if long_call:
+            body = b64(timed_body(70, 5000))
+            sent_before = len(model.requests(path="/v1/messages", proof_lines=70, proof_gap_ms=5000))
+            host_t0 = time.monotonic()
+            code, out, err = g(
+                f"cd /work/m; printf %s '{body}' | base64 -d > long-call.req; "
+                f"python3 client.py {RELAY_PORT} long-call.req long-call.sse /call/model.messages.long/v1/messages "
+                f"{ANTHROPIC_VERSION} '{ANTHROPIC_BETA}' 390",
+                timeout_ms=395000,
+            )
+            host_elapsed = time.monotonic() - host_t0
+            tally.append(("model.messages.long", ""))
+            client = next((json.loads(line[7:]) for line in out.splitlines() if line.startswith("client=")), {})
+            sent = model.requests(path="/v1/messages", proof_lines=70, proof_gap_ms=5000)[sent_before:]
+            for _ in range(150):
+                if len(sent) == 1 and sent[0].get("done"):
+                    break
+                time.sleep(0.1)
+                sent = model.requests(path="/v1/messages", proof_lines=70, proof_gap_ms=5000)[sent_before:]
+            times = [t for _, t in client.get("events", [])]
+            # The guest's clock ran about 5% slow against the host's in the first run (326 s of guest time for
+            # the 345 s the stand-in slept), so the full length is the host's own elapsed time; the guest's span
+            # need only be past the 300 s the gateway used to allow.
+            check(
+                "HOSTSIDE_PROOF_LONG_CALL: guest's 345 s stream through relay, front and gateway arrives whole",
+                code == 0 and client.get("status") == 200 and client.get("error") is None
+                and bool(client.get("events")) and client["events"][-1][0] == "message_stop" and len(times) >= 73
+                and host_elapsed >= 340 and times[-1] - times[0] >= 300000 and len(sent) == 1 and sent[0].get("complete")
+                and client.get("sha256") == sent[0].get("stream_sha256"),
+                f"host_elapsed={host_elapsed:.1f}s client={client} sent={[(e.get('done'), e.get('aborted'), e.get('complete')) for e in sent]} err={err!r}",
+            )
 
         # --- what the stand-in saw ---
         want_values = {"anthropic-version": ANTHROPIC_VERSION, "anthropic-beta": ANTHROPIC_BETA}
@@ -3420,10 +3503,12 @@ def smoke_model_api(cap_sock_path, control_sock_path, model, gw_log, gw_metrics,
             other = None
         time.sleep(0.2)
         after_refusals = model.requests(path="/v1/messages")
+        expected_calls = 9 + int(long_call)  # 2 original streams + 2 ceiling streams + optional long stream + 2 plain + 3 counts
+        expected_messages = 6 + int(long_call)  # two original + two ceiling streams + optional long stream + two plain
         check(
-            "none of the refused calls reached the stand-in: it was asked for exactly the seven calls that were granted (two streams, two plain calls, three counts), and saw ?beta=true on one",
-            len(model.requests()) - seen0 == 7
-            and len(after_refusals) - sum(1 for r in model.requests()[:seen0] if r["path"] == "/v1/messages") == 4
+            f"none of the refused calls reached the stand-in: it was asked for exactly {expected_calls} granted calls (four regular streams, {int(long_call)} optional long stream, two plain calls, three counts), and saw ?beta=true on one",
+            len(model.requests()) - seen0 == expected_calls
+            and len(after_refusals) - sum(1 for r in model.requests()[:seen0] if r["path"] == "/v1/messages") == expected_messages
             and [r.get("query") for r in model.requests()[seen0:] if r["path"] == "/v1/messages"].count("beta=true") == 1,
             f"asked={len(model.requests()) - seen0} messages={len(after_refusals)} paths={[(r['method'], r['path']) for r in model.requests()[seen0:]]}",
         )
@@ -4703,6 +4788,7 @@ def main():
     ap.add_argument("--mock-tokens", help="The mock's --token-file")
     ap.add_argument("--model-url", help="scripts/mock_model_api.py's address: runs Phase 6 (with --cap-client-sock, whose client holds model.messages and model.count_tokens), and needs --model-key-file and the --hostside-gateway-* arguments")
     ap.add_argument("--model-key-file", help="The stand-in model API's key (the gateway's), to search for where it must not be")
+    ap.add_argument("--long-call", action="store_true", help="Phase 6: stream 70 lines 5 s apart through model.messages.long (about 345 s)")
     ap.add_argument("--claude-client-sock", help="With --model-url: also Phase 7, Anthropic's own CLI (the file /opt/bundle/claude of this client's bundle) run in a guest against the stand-in; the client holds model.messages and model.count_tokens")
     ap.add_argument("--env-client-sock", help="Client broker Unix socket whose client may keep environments (Phases 8 and 9, HS-90); needs --image-sha256 and --runner-image")
     ap.add_argument("--build-client-sock", help="Client broker Unix socket whose client keeps one sandbox and two environments (Phase 10, HS-90): runs `hostside environment build`; needs --hostside-bin and --image-sha256")
@@ -4754,7 +4840,7 @@ def main():
         if missing:
             print("ERROR: --model-url also needs --" + ", --".join(n.replace("_", "-") for n in missing), file=sys.stderr)
             sys.exit(2)
-        smoke_model_api(args.cap_client_sock, args.control_sock, Model(args.model_url, args.model_key_file), args.hostside_gateway_log, args.hostside_gateway_metrics, args.hostside_gateway_audit, args.broker_audit)
+        smoke_model_api(args.cap_client_sock, args.control_sock, Model(args.model_url, args.model_key_file), args.hostside_gateway_log, args.hostside_gateway_metrics, args.hostside_gateway_audit, args.broker_audit, args.long_call)
         if args.claude_client_sock:
             smoke_real_cli(args.claude_client_sock, Model(args.model_url, args.model_key_file))
 

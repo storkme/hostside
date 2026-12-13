@@ -288,7 +288,7 @@ A sandbox cannot forge these. Its own `Capability-*` headers are stripped before
 | `per_day` | client and capability | The UTC day, kept in a database, so it survives a restart. Shared by the client's sandboxes. A call refused before it is sent on spends none of it; one refused by the pull-request ownership rule has. |
 | `body_max_bytes`, `response_max_bytes` | call | A request over its size is refused. An answer over its size is broken off, so the caller sees a failed response and never a short one that looks whole. |
 
-Every call also ends 300 seconds after it began. Each one is written to a private audit on the host: who called, which capability, the method and path, whether it was granted or which word refused it, the status and the sizes. Never a query, a header or a byte of a body. `hostside-gateway audit` prints it; Prometheus metrics count requests and refusals by client and capability.
+Every call ends at its capability ceiling's `max_secs` after it began, 600 seconds when left out. Each one is written to a private audit on the host: who called, which capability, the method and path, whether it was granted or which word refused it, the status and the sizes. Never a query, a header or a byte of a body. `hostside-gateway audit` prints it; Prometheus metrics count requests and refusals by client and capability.
 
 ## What to keep off the menu
 

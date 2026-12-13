@@ -251,7 +251,7 @@ header; nothing in the walkthrough holds it.</p>
 <p><strong>What is refused, and by whom.</strong> A <code>GET</code> on the route, by the gateway, because the capability lists <code>POST</code> and
 <code>DELETE</code>; a capability this caller was not granted, by the gateway, <code>not_granted</code>.</p>
 <p><strong>Limits.</strong> The gateway does not read MCP: it carries bytes, counts calls (not tokens or money), and cuts a call
-at 300 seconds. Filtering tools is the server's job, or the caller's.</p>
+at its capability ceiling's <code>max_secs</code> (600 seconds when left out). Filtering tools is the server's job, or the caller's.</p>
 <p><strong>The real service.</strong> <code>HOSTSIDE_HOLD_MCP_BASE</code>, <code>HOSTSIDE_HOLD_MCP_PATH</code> and <code>HOSTSIDE_HOLD_MCP_TOKEN_FILE</code> point <code>jira.mcp</code> at a
 hosted service with a token in a file. This walkthrough then refuses to run (exit 2), before it calls the service: it
 expects the stand-in's path (<code>/v2/mcp</code>) and tools (<code>echo</code>, <code>whoami</code>).

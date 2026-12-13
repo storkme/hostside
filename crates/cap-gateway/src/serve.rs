@@ -72,8 +72,6 @@ pub type RespBody = BoxBody<Bytes, BoxError>;
 const HEADERS_MAX: usize = 64;
 const HEADER_BUF_MAX: usize = 16 << 10;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
-/// The longest one exchange may take, head to last byte.
-pub const EXCHANGE_MAX: Duration = Duration::from_secs(300);
 /// The most connections one uid may hold on `front.sock`: a front has 16
 /// calls in flight at most, so this is room, and a front that was taken
 /// cannot crowd the others out.
@@ -421,6 +419,7 @@ impl Gateway {
 /// Judges one request and answers it.
 pub async fn handle(gw: Arc<Gateway>, caller: Caller, req: Request<Incoming>, kill: Arc<tokio::sync::watch::Sender<bool>>) -> Response<RespBody> {
     let started = Instant::now();
+    let started_tokio = tokio::time::Instant::now();
     let method = req.method().clone();
 
     // 1. Who.
@@ -512,7 +511,7 @@ pub async fn handle(gw: Arc<Gateway>, caller: Caller, req: Request<Incoming>, ki
 
     // 7. The body.
     let mut cancel = held.cancel.subscribe();
-    let deadline = tokio::time::Instant::from_std(started + EXCHANGE_MAX);
+    let deadline = started_tokio + Duration::from_secs(entry.ceiling().max_secs);
     let (_, incoming) = req.into_parts();
     let sent = Arc::new(AtomicU64::new(0));
 

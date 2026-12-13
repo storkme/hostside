@@ -39,6 +39,7 @@ rustls-pki-types = { version = "1", features = ["std"] }
 hostside-addr = { path = "../addr" }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3"
 # The runner's own registration client, so the tests speak register.sock as the runner does.
 # The other direction never holds: the runner links nothing of this crate (H-8).

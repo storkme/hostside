@@ -23,3 +23,6 @@ hyper = { workspace = true, features = ["http1", "server", "client"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 http-body-util.workspace = true
 bytes = "1"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

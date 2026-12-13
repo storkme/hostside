@@ -252,8 +252,8 @@ ceiling = { per_day = 200, per_minute = 10, concurrent = 2, body_max_bytes = 655
 #   * The prompts, and everything a CLI puts in them (files it read, command output), leave
 #     for the provider, even at the profile deny-all: this is a way out the profile does not
 #     close. Grant it to the sandboxes whose contents may go to that provider.
-# One call is cut 300 s after it began, a long answer's stream with it (the gateway's limit,
-# not this entry's), and an answer is cut at response_max_bytes.
+# One call is cut at this capability's max_secs after it began (600 s when left out), and an
+# answer is cut at response_max_bytes.
 # Use an API key. A subscription login (an OAuth token) is not for this: Anthropic's terms
 # do not allow routing a subscription's credentials through another service.
 #
@@ -284,7 +284,7 @@ ceiling = { per_day = 200, per_minute = 10, concurrent = 2, body_max_bytes = 655
 #path_template = "/v1/messages"
 #allow_headers = ["content-type", "accept", "anthropic-version", "anthropic-beta"]
 #allow_query_keys = ["beta"]
-#ceiling = { per_day = 2000, per_minute = 30, concurrent = 4, body_max_bytes = 4194304, response_max_bytes = 16777216 }
+#ceiling = { per_day = 2000, per_minute = 30, concurrent = 4, body_max_bytes = 4194304, response_max_bytes = 16777216, max_secs = 1800 }
 
 # Counting the tokens of a prompt before sending it: optional for a CLI, and a call of its
 # own, so it has its own entry and its own ceilings (a grant of one is not a grant of the other).

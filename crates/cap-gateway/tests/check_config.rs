@@ -77,9 +77,9 @@ fn lines(bytes: &[u8]) -> Vec<String> {
 /// Three ceilings, as the check prints them: the kind's whole, one key given
 /// and the rest of the kind's, and one written whole.
 const CEILINGS: [&str; 3] = [
-    "capabilities.\"notes.read\": ceiling in force: per_day = 200, per_minute = 10, concurrent = 2, body_max_bytes = 65536, response_max_bytes = 1048576; from the backend default: per_day, per_minute, concurrent, body_max_bytes, response_max_bytes",
-    "capabilities.\"notes.whole\": ceiling in force: per_day = 7, per_minute = 3, concurrent = 1, body_max_bytes = 5, response_max_bytes = 6; from the backend default: none",
-    "capabilities.\"notes.write\": ceiling in force: per_day = 50, per_minute = 10, concurrent = 2, body_max_bytes = 65536, response_max_bytes = 1048576; from the backend default: per_minute, concurrent, body_max_bytes, response_max_bytes",
+    "capabilities.\"notes.read\": ceiling in force: per_day = 200, per_minute = 10, concurrent = 2, body_max_bytes = 65536, response_max_bytes = 1048576, max_secs = 600; from the backend default: per_day, per_minute, concurrent, body_max_bytes, response_max_bytes, max_secs",
+    "capabilities.\"notes.whole\": ceiling in force: per_day = 7, per_minute = 3, concurrent = 1, body_max_bytes = 5, response_max_bytes = 6, max_secs = 600; from the backend default: max_secs",
+    "capabilities.\"notes.write\": ceiling in force: per_day = 50, per_minute = 10, concurrent = 2, body_max_bytes = 65536, response_max_bytes = 1048576, max_secs = 600; from the backend default: per_minute, concurrent, body_max_bytes, response_max_bytes, max_secs",
 ];
 const PULL_WARNING: &str = "hostside-gateway: WARNING: capabilities.hub.pr creates pull requests (POST .../pulls) without github_pull_head_key: a caller may open one from any branch of the repository";
 const OK: &str = "ok: 3 capabilities, 1 upstreams, 1 host callers";
@@ -173,11 +173,11 @@ listen = {{ path = "{d}/agents/a.sock", uid = {} }}
     assert_eq!(
         lines(&out.stdout),
         [
-            "capabilities.\"api.read\": ceiling in force: per_day = 50, per_minute = 1, concurrent = 2, body_max_bytes = 65536, response_max_bytes = 1048576; from the http_route default: per_day, concurrent, body_max_bytes, response_max_bytes",
-            "capabilities.\"git.fetch\": ceiling in force: per_day = 200, per_minute = 20, concurrent = 4, body_max_bytes = 2097152, response_max_bytes = 268435456; from the git_fetch default: per_day, per_minute, concurrent, body_max_bytes, response_max_bytes",
-            "capabilities.\"git.push\": ceiling in force: per_day = 100, per_minute = 10, concurrent = 2, pack_max_bytes = 1024, response_max_bytes = 1048576; from the git_push default: per_day, per_minute, concurrent, response_max_bytes",
-            "capabilities.\"hub.pr\": ceiling in force: per_day = 7, per_minute = 3, concurrent = 1, body_max_bytes = 5, response_max_bytes = 6; from the http_route default: none",
-            "capabilities.\"tool.call\": ceiling in force: per_day = 200, per_minute = 10, concurrent = 2, body_max_bytes = 65536, response_max_bytes = 1048576; from the backend default: per_day, per_minute, concurrent, body_max_bytes, response_max_bytes",
+            "capabilities.\"api.read\": ceiling in force: per_day = 50, per_minute = 1, concurrent = 2, body_max_bytes = 65536, response_max_bytes = 1048576, max_secs = 600; from the http_route default: per_day, concurrent, body_max_bytes, response_max_bytes, max_secs",
+            "capabilities.\"git.fetch\": ceiling in force: per_day = 200, per_minute = 20, concurrent = 4, body_max_bytes = 2097152, response_max_bytes = 268435456, max_secs = 600; from the git_fetch default: per_day, per_minute, concurrent, body_max_bytes, response_max_bytes, max_secs",
+            "capabilities.\"git.push\": ceiling in force: per_day = 100, per_minute = 10, concurrent = 2, pack_max_bytes = 1024, response_max_bytes = 1048576, max_secs = 600; from the git_push default: per_day, per_minute, concurrent, response_max_bytes, max_secs",
+            "capabilities.\"hub.pr\": ceiling in force: per_day = 7, per_minute = 3, concurrent = 1, body_max_bytes = 5, response_max_bytes = 6, max_secs = 600; from the http_route default: max_secs",
+            "capabilities.\"tool.call\": ceiling in force: per_day = 200, per_minute = 10, concurrent = 2, body_max_bytes = 65536, response_max_bytes = 1048576, max_secs = 600; from the backend default: per_day, per_minute, concurrent, body_max_bytes, response_max_bytes, max_secs",
             "ok: 5 capabilities, 3 upstreams, 1 host callers",
         ]
     );
@@ -196,9 +196,9 @@ fn a_config_with_both_names_is_refused_in_one_line_naming_both() {
 }
 
 #[test]
-fn check_config_says_none_for_a_ceiling_written_whole_as_before() {
+fn check_config_reports_max_secs_defaulted_for_a_legacy_ceiling() {
     // A config written before 2026-12-06: the four keys that were required then, and no
-    // per_minute. It means what it meant: no minute's limit, nothing taken from the default,
+    // per_minute. It means what it meant: no minute's limit; max_secs takes today's default,
     // and a grant may set a per_minute above the kind's 10.
     let dir = tempfile::tempdir().unwrap();
     let caller = "[host_callers.a.grants.\"notes.old\"]\nlimits = { per_minute = 30 }\n";
@@ -211,7 +211,7 @@ fn check_config_says_none_for_a_ceiling_written_whole_as_before() {
     assert_eq!(
         lines(&out.stdout),
         [
-            "capabilities.\"notes.old\": ceiling in force: per_day = 500, per_minute = none, concurrent = 4, body_max_bytes = 1, response_max_bytes = 65536; from the backend default: none",
+            "capabilities.\"notes.old\": ceiling in force: per_day = 500, per_minute = none, concurrent = 4, body_max_bytes = 1, response_max_bytes = 65536, max_secs = 600; from the backend default: max_secs",
             CEILINGS[0],
             CEILINGS[1],
             CEILINGS[2],
@@ -225,6 +225,20 @@ fn check_config_says_none_for_a_ceiling_written_whole_as_before() {
     let out = check(&file);
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(lines(&out.stderr), ["hostside-gateway: host_callers.a.grants.\"notes.old\": over_ceiling"]);
+}
+
+#[test]
+fn check_config_reports_none_when_all_six_ceiling_keys_are_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut text = config(dir.path(), "host_callers", "");
+    text = text.replace(
+        "ceiling = { per_day = 7, per_minute = 3, concurrent = 1, body_max_bytes = 5, response_max_bytes = 6 }",
+        "ceiling = { per_day = 7, per_minute = 3, concurrent = 1, body_max_bytes = 5, response_max_bytes = 6, max_secs = 9 }",
+    );
+    let file = written(dir.path(), &text);
+    let out = check(&file);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(lines(&out.stdout).contains(&"capabilities.\"notes.whole\": ceiling in force: per_day = 7, per_minute = 3, concurrent = 1, body_max_bytes = 5, response_max_bytes = 6, max_secs = 9; from the backend default: none".to_string()));
 }
 
 #[test]

@@ -26,6 +26,9 @@ It speaks as much of Anthropic's Messages API as a coding-agent CLI's
         follows it.
       Either way the answer's headers `x-mock-anthropic-version` and
       `x-mock-anthropic-beta` say what was received.
+      The proof may set `mock_stream_lines` (1 to 1000) and
+      `mock_event_gap_ms` (0 to 30000) to stream one text delta per line at a
+      chosen interval; these fields are only for the stand-in's proof mode.
   * `POST /v1/messages/count_tokens`: the same key rule; `{"input_tokens": N}`.
   * Every other request is `404` and recorded as unexpected: a proof that
     must show a path never reached it looks there.
@@ -226,6 +229,12 @@ class Handler(BaseHTTPRequestHandler):
                 },
                 self.echo_headers(),
             )
+        proof_lines = doc.get("mock_stream_lines")
+        if doc.get("stream") is True and isinstance(proof_lines, int) and not isinstance(proof_lines, bool) and 1 <= proof_lines <= 1000:
+            gap_ms = doc.get("mock_event_gap_ms", 300)
+            if not isinstance(gap_ms, int) or isinstance(gap_ms, bool) or not 0 <= gap_ms <= 30000:
+                return self.reply(entry, 400, {"type": "error", "error": {"type": "invalid_request_error", "message": "mock_event_gap_ms must be 0 to 30000"}})
+            return self.stream_lines(entry, doc, proof_lines, gap_ms, seen)
         self.stream(entry, doc, tokens, seen)
 
     def scripted(self, doc):
@@ -291,7 +300,27 @@ class Handler(BaseHTTPRequestHandler):
         ]
         return self.send_events(entry, events)
 
-    def send_events(self, entry, events):
+    def stream_lines(self, entry, doc, lines, gap_ms, seen):
+        message = {"id": "msg_mock", "type": "message", "role": "assistant", "model": doc.get("model", "mock"), "content": [], "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 12, "output_tokens": lines}}
+        events = [
+            ("message_start", {"type": "message_start", "message": message}),
+            ("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        ]
+        for i in range(lines):
+            text = seen if i == 0 else f"line {i}"
+            events.append(("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}))
+        events += [
+            ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+            ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": lines}}),
+            ("message_stop", {"type": "message_stop"}),
+        ]
+        gaps = [0] * len(events)
+        for i in range(3, 2 + lines):
+            gaps[i] = gap_ms
+        STATE.note(entry, proof_lines=lines, proof_gap_ms=gap_ms)
+        return self.send_events(entry, events, gaps_ms=gaps)
+
+    def send_events(self, entry, events, gaps_ms=None):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
@@ -305,7 +334,9 @@ class Handler(BaseHTTPRequestHandler):
         total = 0
         begun = entry["started"]
         for i, (name, data) in enumerate(events):
-            if i:
+            if gaps_ms is not None and gaps_ms[i]:
+                time.sleep(gaps_ms[i] / 1000.0)
+            elif gaps_ms is None and i:
                 time.sleep(STATE.gap)
             raw = sse(name, data)
             self.wfile.write(b"%x\r\n" % len(raw) + raw + b"\r\n")

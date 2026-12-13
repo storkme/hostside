@@ -187,7 +187,7 @@ header; nothing in the walkthrough holds it.
 `DELETE`; a capability this caller was not granted, by the gateway, `not_granted`.
 
 **Limits.** The gateway does not read MCP: it carries bytes, counts calls (not tokens or money), and cuts a call
-at 300 seconds. Filtering tools is the server's job, or the caller's.
+at its capability ceiling's `max_secs` (600 seconds when left out). Filtering tools is the server's job, or the caller's.
 
 **The real service.** `HOSTSIDE_HOLD_MCP_BASE`, `HOSTSIDE_HOLD_MCP_PATH` and `HOSTSIDE_HOLD_MCP_TOKEN_FILE` point `jira.mcp` at a
 hosted service with a token in a file. This walkthrough then refuses to run (exit 2), before it calls the service: it

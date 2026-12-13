@@ -482,7 +482,8 @@ capabilities gets no front.</p>
 <code>front.sock</code>, a fresh connection for each request; the gateway listening
 there is <code>hostside-gateway</code> (<a href="cap.html">cap.md</a>).
 It accepts at most 64 headers and a 16 KiB header buffer, reads
-the request head for 30 s, limits bodies to 16 MiB and each request to 300 s,
+the request head for 30 s, limits bodies to 16 MiB and each request to 3630 s
+(the gateway's capability-specific <code>max_secs</code> is the bound that counts),
 allows 16 requests in flight, and gives the upstream 5 s to connect. It
 strips every guest <code>Capability-*</code> header, case-insensitively and treating
 underscores as hyphens, plus hop-by-hop headers. It refuses HTTP/1.0 and

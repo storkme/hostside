@@ -95,18 +95,18 @@ Every capability:
 | `kind` | `backend`, `http_route`, `git_fetch` or `git_push` |
 | `upstream` | one of `[upstreams.*]`, of a kind this capability's kind goes with |
 | `description` | optional, 512 bytes: one line for a caller that asks what it holds |
-| `ceiling` | optional, and every key of it optional (the owner's decision, 2026-12-06): a key left out is its **kind's default** (the table below), so a capability with no `ceiling` holds its kind's, and `ceiling = { per_day = 50 }` holds 50 a day and the default of the rest. The keys: `per_day`, `per_minute`, `concurrent`, `body_max_bytes` (at most 16 MiB, the front's own cap; `pack_max_bytes` is the same key by a push's name), `response_max_bytes` (at most 1 GiB): none zero. An operator may lower or raise any key, one at a time. `--check-config` prints, per capability, the ceiling in force and the keys that took the default. **A config written before that decision keeps its meaning:** a ceiling that gives the four keys that were required then (`per_day`, `concurrent`, `body_max_bytes`, `response_max_bytes`) and leaves `per_minute` out has no minute's limit, as it had none. In any other ceiling, `per_minute` left out is the kind's number |
+| `ceiling` | optional, and every key of it optional (the owner's decision, 2026-12-06): a key left out is its **kind's default** (the table below), so a capability with no `ceiling` holds its kind's, and `ceiling = { per_day = 50 }` holds 50 a day and the default of the rest. The keys: `per_day`, `per_minute`, `concurrent`, `body_max_bytes` (at most 16 MiB, the front's own cap; `pack_max_bytes` is the same key by a push's name), `response_max_bytes` (at most 1 GiB), `max_secs` (1 to 3600): none zero. `max_secs` is the longest one call may take, from the gateway reading its head to the last byte of its answer; left out it is 600 seconds for every kind. An operator may lower or raise any key, one at a time. `--check-config` prints, per capability, the ceiling in force and the keys that took the default. **A config written before that decision keeps its meaning:** a ceiling that gives the four keys that were required then (`per_day`, `concurrent`, `body_max_bytes`, `response_max_bytes`) and leaves `per_minute` out has no minute's limit, as it had none. In any other ceiling, `per_minute` left out is the kind's number |
 
 **Each kind's default ceiling.** The owner chose these numbers as the defaults (2026-12-06): strict rates, and sizes a tool can work with. A default is a security limit, never "unlimited". [deploy/hostside-gateway.toml](../deploy/hostside-gateway.toml) writes each of its ceilings whole; its numbers are its own.
 
-| kind | `per_day` | `per_minute` | `concurrent` | `body_max_bytes` | `response_max_bytes` |
-|---|---|---|---|---|---|
-| `backend` | 200 | 10 | 2 | 65536 | 1048576 |
-| `http_route` | 50 | 5 | 2 | 65536 | 1048576 |
-| `git_push` | 100 | 10 | 2 | 16777216 (`pack_max_bytes`) | 1048576 |
-| `git_fetch` | 200 | 20 | 4 | 2097152 | 268435456 |
+| kind | `per_day` | `per_minute` | `concurrent` | `body_max_bytes` | `response_max_bytes` | `max_secs` |
+|---|---|---|---|---|---|---|
+| `backend` | 200 | 10 | 2 | 65536 | 1048576 | 600 |
+| `http_route` | 50 | 5 | 2 | 65536 | 1048576 | 600 |
+| `git_push` | 100 | 10 | 2 | 16777216 (`pack_max_bytes`) | 1048576 | 600 |
+| `git_fetch` | 200 | 20 | 4 | 2097152 | 268435456 | 600 |
 
-A ceiling that leaves `per_minute` out, and is not one of those written whole as before, therefore has a minute's limit. `hostside-gateway --check-config` says it in one line per capability, after its rules hold and before the `ok:` line: `capabilities."<name>": ceiling in force: per_day = 50, per_minute = 5, concurrent = 2, body_max_bytes = 65536, response_max_bytes = 1048576; from the http_route default: per_day, per_minute, concurrent, body_max_bytes, response_max_bytes` (a push's key is named `pack_max_bytes`; `none` when nothing took the default, and `per_minute = none` for a ceiling written whole as before 2026-12-06, without it).
+A ceiling that leaves `per_minute` out, and is not one of those written whole as before, therefore has a minute's limit. `hostside-gateway --check-config` says it in one line per capability, after its rules hold and before the `ok:` line: `capabilities."<name>": ceiling in force: per_day = 50, per_minute = 5, concurrent = 2, body_max_bytes = 65536, response_max_bytes = 1048576, max_secs = 600; from the http_route default: per_day, per_minute, concurrent, body_max_bytes, response_max_bytes, max_secs` (a push's key is named `pack_max_bytes`; `none` when nothing took the default, and `per_minute = none` for a ceiling written whole as before 2026-12-06, without it).
 
 `kind = "backend"` (upstream: `unix`): a call to a tool on this host.
 
@@ -337,6 +337,8 @@ capability of the menu.
 
 - **`limits`**: any of `per_day`, `per_minute`, `concurrent`,
   `body_max_bytes`, `response_max_bytes`. One left out is the ceiling's.
+  `max_secs` is a capability ceiling, not a grant limit: a grant that names it is refused.
+  `GET /_grants` shows it in each capability's `limits` object, with these five: the ceiling's number, in force for that sandbox's calls.
   One above its ceiling, or zero, or a key the gateway does not know,
   refuses the grant: never clamped, never ignored (`P-17`).
 - **`scope`**: a JSON object, at most 4 KiB as compact ASCII JSON. What it
@@ -493,7 +495,7 @@ policy in force.
 {"caller":"vm","client":"agent-b","sandbox":"sw-agent-b-17","session":"s-91",
  "capabilities":{"notes.read":{"kind":"backend","description":"…","call":"/call/notes.read",
    "methods":["GET"],"paths":["/notes"],"query":["q"],
-   "limits":{"per_day":2000,"per_minute":60,"concurrent":4,"body_max_bytes":1024,"response_max_bytes":1048576},
+   "limits":{"per_day":2000,"per_minute":60,"concurrent":4,"body_max_bytes":1024,"response_max_bytes":1048576,"max_secs":600},
    "used_today":12,"scope":{}}}}
 ```
 
@@ -562,12 +564,12 @@ two lists together. (`budget` is the broker's too; nothing says it yet.)
   `Transfer-Encoding` (`chunked, x`, `gzip, chunked`, the header twice),
   with a `Content-Length` or without: an HTTP client reads such a body
   to the connection's end. Nothing is ever upgraded.
-- **An answer is cut** at `response_max_bytes`, when its grant goes, and
-  300 s after the request began, whether or not its caller is still reading
+- **An answer is cut** at `response_max_bytes`, when its grant goes, and at
+  its capability ceiling's `max_secs` after the request began (600 s when left out), whether or not its caller is still reading
   it: a caller that stops reading is cut by the connection's end, not by the
   next byte it asks for. The wait for an answer's head (and for a second one
   after a `401`, and the waits and answers for a token minted a moment ago,
-  *Upstreams*) is inside those 300 s. A cut breaks the connection: the
+  *Upstreams*) is inside that call time. A cut breaks the connection: the
   caller sees a broken response, never a short one that looks finished.
 - **`response_max_bytes` is the answer's size, head and body.** The
   headers that go back to the caller are counted first, by the bytes of
@@ -875,7 +877,8 @@ one that waited for GitHub. A caller that times its refusals can still
 tell the two; nothing here hides that.
 
 The question is part of its call and no call of its own. It has no row in
-the audit and no count; it is inside the call's 300 seconds; a revoke ends
+the audit and no count; it is inside the capability's `max_secs` (600 seconds
+when left out); a revoke ends
 a call that is waiting on it; and what GitHub answers to it goes no
 further than the gateway: not to the caller, the audit or a log.
 
@@ -1124,7 +1127,7 @@ is, so the menu, the grant and the ceilings apply as they always do.
 | address | `127.0.0.1` and nothing else: there is no option to change it. Any process in the guest can use it, as any can open the socket (and holds the guest's grants either way) |
 | streaming | each read is written at once; nothing waits to fill a buffer |
 | `--max-conns` | connections at once: 32 by default, at most 64 (the socket's own limit). One over is closed unanswered and logged |
-| `--idle-secs` | a connection that moved no byte either way for this long is closed: 330 by default (1 to 3600), more than the 300 s the gateway allows a call, so the gateway cuts a call first |
+| `--idle-secs` | a connection that moved no byte either way for this long is closed: 330 by default (1 to 3600). On a longer call it bounds silence; it does not bound a call that continues to move bytes |
 | one call a connection | the gateway answers a guest's connection once and closes it. The answer has then been written whole, and the relay sends the client its end (a FIN, never a reset): a client that keeps connections alive sees it and dials again. A client still sending (a body over its limit is refused at its head) has the rest read and dropped, for at most 32 MiB, 30 s in all and 5 s between two reads, so it can finish and read the whole answer; then the connection is closed. A client that half-closes after its request still gets its answer |
 | stop | `SIGTERM` or `SIGINT`: no new connection; both sides of every open one are shut at once, whatever is still arriving; the process waits at most 1 s for its workers, and exits `0` |
 | output | one line to stdout when it listens, and lines to stderr for a connection that could not be made or that a limit ended. Never a byte of what is relayed |
@@ -1188,11 +1191,13 @@ limits = { per_day = 500 }
   (files it read, command output), **even at the profile `deny-all`**. The
   profile closes the guest's network and this is not the guest's network.
   Grant it to the sandboxes whose contents may go to that provider.
-- **One call is cut 300 s after it began**, a stream with it (*Bodies and
+- **One call is cut at its capability's `max_secs`** (600 s when left out),
+  a stream with it (*Bodies and
   answers*): a model call that thinks and writes for longer than that is
   cut, and the CLI sees a broken stream. An answer is cut at
-  `response_max_bytes` too. Both are the gateway's limits, and a ceiling
-  can lower the second and never raise the first.
+  `response_max_bytes` too. Both are gateway limits. The ceiling's
+  `max_secs` may raise or lower the call time within 1 to 3600 seconds;
+  `response_max_bytes` still limits the answer's size.
 - **A request body is read whole** before it leaves (the credential is
   attached to it), so `body_max_bytes` is a conversation in one request:
   4 MiB in the example (the front's cap is 16 MiB) and it is held in
@@ -1297,7 +1302,7 @@ through the real front and gateway:
 
 - **A real provider**, its TLS, its HTTP stack's framing of a stream, its
   `429` and `529` answers and its `retry-after`, a call longer than the
-  gateway's 300 s (it is cut: the CLI's behaviour on a cut stream is not
+  capability's `max_secs` (it is cut: the CLI's behaviour on a cut stream is not
   seen), and what the provider's bills look like against the key's limit.
 - **SSE through a real provider's HTTP stack**: the stand-in writes
   `Transfer-Encoding: chunked` one event a chunk and the gateway's
@@ -1425,7 +1430,8 @@ request body, a cookie session):
   dropped, and the provider would be sent the bytes without it (not tried); one
   that does not is fine.
 - **Streaming and long calls** are as in the model section: an answer is relayed
-  as it arrives, and a call is cut 300 s after it began.
+  as it arrives, and a call is cut at its capability's `max_secs` (600 s when
+  left out).
 - **The guest's proxy settings.** The guest's environment has
   `ALL_PROXY=socks5h://127.0.0.1:1080` and `NO_PROXY=localhost,127.0.0.1,…`
   (*engine.md*). `127.0.0.1` is excluded, yet a client may fail on the *kind* of proxy alone.
@@ -1514,7 +1520,8 @@ a named header (`header_file`).
 
 What the operator takes on is the model API's list, above: whoever holds the grant
 can spend the key, the prompts leave for the provider even at `deny-all`, one call
-is cut at 300 s, and a request body is held whole.
+is cut at its capability's `max_secs` (600 s when left out), and a request
+body is held whole.
 
 ### What was proven for the chat example
 
@@ -1583,7 +1590,7 @@ whose caller hung up before one came), and `end` says how that answer
 ended. **A call that was sent and then refused before any of its answer
 was passed on is a `refused:<word>` row with `end = "refused"`**, not a
 `granted` one: `refused:upstream_timeout` (no head within the upstream's
-`timeout_secs`, or within the call's 300 s), `refused:revoked` (the grant
+`timeout_secs`, or within the capability's `max_secs`, 600 s when left out), `refused:revoked` (the grant
 went while the head was awaited), `refused:upstream_error` (the
 connection failed after the request left, or the answer was not framed)
 and `refused:too_large` with status `502` (the answer said it was over
@@ -2198,7 +2205,8 @@ deployment names its own.
 `mcp-protocol-version`, and **no other** (*The menu*): a caller's `Authorization` is not refused, it
 is not sent, and the upstream sees the gateway's bearer alone. A `DELETE` carries no body here,
 which a route allows (only `GET` and `HEAD` are refused one). `GET`, which an MCP client would use
-to open a stream of the server's own, is not on the route: it would be cut at 300 s in any case.
+to open a stream of the server's own, is not on the route: it would be cut at the capability's
+`max_secs` (600 s when left out) in any case.
 The stand-in has a `mock_log` tool (`tools/call`, not listed by `tools/list`) so that a caller who
 reaches it only through the gateway can read its log of what it was sent.
 
@@ -2256,7 +2264,7 @@ ignored:
 | `HOSTSIDE_HOLD_MCP_TOKEN_FILE` | an absolute path of a file on the host holding the bearer token, one line. A regular file, not a link, its path of the characters `A-Z a-z 0-9 . _ / + -` only (no spaces, no `.` or `..` component). Its content is held to the gateway's rule for a secret: printable ASCII, the whole file at most 64 KiB (`secret.rs`'s own limit), at most one line ending, at its end. **The stack mounts your file read-only into the container**, so the container's root can read it, and installs a 0400 copy for the gateway's uid; a file open to group or other on the host is warned of, not refused. It is never printed and never copied into `$HOSTSIDE_HOLD_DIR` |
 
 *What a consumer meets of the gateway* (each is *A call*, *Bodies and answers* and *Upstreams*,
-above, made concrete): a call is **cut 300 s after it began**, a stream that is still going included; an answer
+above, made concrete): a call is **cut at its capability's `max_secs`** (600 s when left out), a stream that is still going included; an answer
 must say its length or be chunked, and one that ends with its connection is `upstream_error`;
 a request body is **read whole** before it is sent on (a route's always, a backend's when it is
 chunked), and a route's is at most 4 MiB here, an answer at most 8 MiB; a call's connection to
@@ -2533,7 +2541,8 @@ Of the kinds that carry a credential:
   itself, whatever the caller said.)
 - **Bodies held whole share one 64 MiB**, all callers together, and one
   caller holds a quarter at most. A caller can keep its quarter for as
-  long as its bodies take to arrive (300 s at most). Four callers doing
+  long as its bodies take to arrive (the capability's `max_secs`, 600 s
+  when left out, at most). Four callers doing
   that together leave no room, and others are then refused
   (`concurrency`) until one frees.
 - **An `http_route`'s body is not read unless its entry sets body

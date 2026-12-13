@@ -75,6 +75,9 @@ async fn tool_answer(req: Request<Incoming>) -> Result<Response<BoxBody<Bytes, I
     if path == "/slow" {
         return Ok(chunks(600, 5, Some(Duration::from_millis(50))));
     }
+    if path == "/very_slow" {
+        return Ok(chunks(1400, 5, Some(Duration::from_millis(500))));
+    }
     if path == "/big/chunked" {
         return Ok(chunks(64, 1024, None));
     }
@@ -179,6 +182,11 @@ socket = "DIR/odd.sock"
 kind = "unix"
 socket = "DIR/absent.sock"
 
+[upstreams.nohead]
+kind = "unix"
+socket = "DIR/tool.sock"
+timeout_secs = 60
+
 [capabilities."tool.echo"]
 kind = "backend"
 upstream = "tool"
@@ -222,6 +230,34 @@ upstream = "absent"
 methods = ["GET"]
 allow_prefixes = ["/"]
 ceiling = { per_day = 10, per_minute = 1000, concurrent = 1, body_max_bytes = 1, response_max_bytes = 100 }
+
+[capabilities."tool.cut"]
+kind = "backend"
+upstream = "tool"
+methods = ["GET"]
+allow_prefixes = ["/slow"]
+ceiling = { per_day = 100, per_minute = 1000, concurrent = 1, body_max_bytes = 1, response_max_bytes = 100000, max_secs = 2 }
+
+[capabilities."tool.whole"]
+kind = "backend"
+upstream = "tool"
+methods = ["GET"]
+allow_prefixes = ["/slow"]
+ceiling = { per_day = 100, per_minute = 1000, concurrent = 1, body_max_bytes = 1, response_max_bytes = 100000, max_secs = 40 }
+
+[capabilities."tool.defaulted"]
+kind = "backend"
+upstream = "tool"
+methods = ["GET"]
+allow_prefixes = ["/very_slow"]
+ceiling = { per_day = 100, per_minute = 1000, concurrent = 1, body_max_bytes = 1, response_max_bytes = 100000 }
+
+[capabilities."tool.nohead"]
+kind = "backend"
+upstream = "nohead"
+methods = ["GET"]
+allow_prefixes = ["/hang"]
+ceiling = { per_day = 100, per_minute = 1000, concurrent = 1, body_max_bytes = 1, response_max_bytes = 1000, max_secs = 2 }
 "#;
 
 impl Rig {
@@ -326,6 +362,124 @@ async fn a_call_reaches_its_tool_as_the_gateway_says_who_it_is() {
     rig.grant(json!({"tool.small": {}})).await.unwrap();
     assert_eq!(rig.get("/call/tool.small").await.json()["target"], "/");
     assert!(rig.get("/call/tool.small").await.json()["headers"].get("capability-scope").is_none(), "an empty scope sends no header");
+}
+
+async fn call_without_test_timeout(sock: &Path, req: &[u8]) -> Reply {
+    let mut stream = UnixStream::connect(sock).await.unwrap();
+    stream.write_all(req).await.unwrap();
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw).await;
+    parse(&raw)
+}
+
+async fn call_streaming_without_test_timeout(sock: &Path, req: &[u8], chunks: tokio::sync::mpsc::UnboundedSender<Vec<u8>>) -> Reply {
+    let mut stream = UnixStream::connect(sock).await.unwrap();
+    stream.write_all(req).await.unwrap();
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match stream.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => { raw.extend_from_slice(&buf[..n]); let _ = chunks.send(buf[..n].to_vec()); }
+        }
+    }
+    parse(&raw)
+}
+
+async fn wait_for_response_body(chunks: &mut tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>) {
+    // Busy-yield, never park: a parked test task lets paused time jump to the next timer while the
+    // real socket I/O is still on its way, which would fire the deadline under test too early.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut raw = Vec::new();
+    loop {
+        while let Ok(chunk) = chunks.try_recv() { raw.extend_from_slice(&chunk); }
+        if let Some(head_end) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
+            if raw.len() > head_end + 4 { return; }
+        }
+        assert!(Instant::now() < deadline, "never: the response body bytes");
+        tokio::task::yield_now().await;
+    }
+}
+
+async fn until_real(what: &str, mut ok: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !ok() {
+        assert!(Instant::now() < deadline, "never: {what}");
+        tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn capability_call_deadlines_cut_streams_at_the_ceiling_and_default_to_600() {
+    let rig = Rig::new().await;
+    rig.grant(json!({
+        "tool.cut": {}, "tool.whole": {}, "tool.defaulted": {}, "tool.nohead": {}
+    })).await.unwrap();
+    let front = rig.front();
+
+    let baseline = SEEN.lock().unwrap().iter().filter(|p| p.as_str() == "/slow").count();
+    let (short_tx, mut short_rx) = tokio::sync::mpsc::unbounded_channel();
+    let short = tokio::spawn({ let front = front.clone(); async move {
+        call_streaming_without_test_timeout(&front, &request("GET", "/call/tool.cut/slow", &[], b""), short_tx).await
+    }});
+    until_real("the short capability reached its streaming tool", || SEEN.lock().unwrap().iter().filter(|p| p.as_str() == "/slow").count() > baseline).await;
+    wait_for_response_body(&mut short_rx).await;
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let cut = short.await.unwrap();
+    assert_eq!(cut.status, 200);
+    assert!(!cut.whole, "the small ceiling must break the active stream");
+    assert!(!cut.body.is_empty(), "the ceiling must cut after delivering stream bytes");
+
+    let baseline = SEEN.lock().unwrap().iter().filter(|p| p.as_str() == "/slow").count();
+    let (long_tx, mut long_rx) = tokio::sync::mpsc::unbounded_channel();
+    let long = tokio::spawn({ let front = front.clone(); async move {
+        call_streaming_without_test_timeout(&front, &request("GET", "/call/tool.whole/slow", &[], b""), long_tx).await
+    }});
+    until_real("the larger capability reached its streaming tool", || SEEN.lock().unwrap().iter().filter(|p| p.as_str() == "/slow").count() > baseline).await;
+    wait_for_response_body(&mut long_rx).await;
+    tokio::time::advance(Duration::from_secs(31)).await;
+    let whole = long.await.unwrap();
+    assert_eq!(whole.status, 200);
+    assert!(whole.whole, "the larger ceiling must deliver the whole same stream");
+
+    let baseline = SEEN.lock().unwrap().iter().filter(|p| p.as_str() == "/hang").count();
+    let no_head = tokio::spawn({ let front = front.clone(); async move {
+        call_without_test_timeout(&front, &request("GET", "/call/tool.nohead/hang", &[], b"")).await
+    }});
+    until_real("the no-head capability reached /hang", || SEEN.lock().unwrap().iter().filter(|p| p.as_str() == "/hang").count() > baseline).await;
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let no_head = no_head.await.unwrap();
+    assert_eq!(no_head.refusal(), (504, "upstream_timeout"));
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let defaulted = tokio::spawn({ let front = front.clone(); async move {
+        call_streaming_without_test_timeout(&front, &request("GET", "/call/tool.defaulted/very_slow", &[], b""), tx).await
+    }});
+    until_real("the defaulted capability reached its streaming tool", || tool_saw("/very_slow")).await;
+    wait_for_response_body(&mut rx).await;
+    tokio::time::advance(Duration::from_secs(300)).await;
+    for _ in 0..5 { tokio::task::yield_now().await; }
+    while rx.try_recv().is_ok() {}
+    assert!(!defaulted.is_finished(), "a capability without the key must run past 300 seconds");
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let mut bytes_after_300 = 0;
+    for _ in 0..5 { tokio::task::yield_now().await; }
+    while let Ok(chunk) = rx.try_recv() { bytes_after_300 += chunk.len(); }
+    assert!(bytes_after_300 > 0, "the stream must deliver bytes after 300 seconds");
+    assert!(!defaulted.is_finished(), "the defaulted stream must still be live before 600 seconds");
+    tokio::time::advance(Duration::from_secs(299)).await;
+    let default_cut = defaulted.await.unwrap();
+    assert_eq!(default_cut.status, 200);
+    assert!(!default_cut.whole, "the absent key cuts at 600 seconds while streaming");
+
+    rig.gateway().store.flush().await;
+    let rows = hostside_gateway::store::read(&rig.cfg.db_path, &hostside_gateway::store::Query { limit: 100, ..Default::default() }).unwrap();
+    let cut_row = rows.iter().find(|row| row.capability == "tool.cut").unwrap();
+    assert_eq!((cut_row.outcome.as_str(), cut_row.end), ("granted", "timeout"));
+    let default_row = rows.iter().find(|row| row.capability == "tool.defaulted").unwrap();
+    assert_eq!((default_row.outcome.as_str(), default_row.end), ("granted", "timeout"));
+    let timeout_row = rows.iter().find(|row| row.capability == "tool.nohead").unwrap();
+    assert_eq!(timeout_row.outcome, "refused:upstream_timeout");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -710,6 +864,16 @@ grants = {{ "tool.echo" = {{}} }}
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grants_shows_the_capabilitys_max_secs_with_the_key_set_and_left_out() {
+    let rig = Rig::new().await;
+    rig.grant(json!({"tool.echo": {}, "tool.cut": {}})).await.unwrap();
+    let page = rig.get("/_grants").await.json();
+    assert_eq!(page["capabilities"]["tool.echo"]["limits"]["max_secs"], 600, "left out: the kind's default");
+    assert_eq!(page["capabilities"]["tool.cut"]["limits"]["max_secs"], 2, "set: the ceiling's number");
+    assert!(rig.grant(json!({"tool.echo": {"limits": {"max_secs": 5}}})).await.is_err(), "shown, not settable");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_caller_can_ask_what_it_holds() {
     let rig = Rig::new().await;
     rig.grant(json!({"tool.echo": {"scope": {"repos": ["a/b"]}, "limits": {"per_day": 7}}})).await.unwrap();
@@ -724,7 +888,7 @@ async fn a_caller_can_ask_what_it_holds() {
     assert_eq!(cap["paths"], json!(["/echo", "/forge", "/hang", "/big"]));
     assert_eq!(cap["query"], json!(["q"]));
     // The grant sets the day; the rest is the ceiling's.
-    assert_eq!(cap["limits"], json!({"per_day": 7, "per_minute": 1000, "concurrent": 8, "body_max_bytes": 1024, "response_max_bytes": 1048576}));
+    assert_eq!(cap["limits"], json!({"per_day": 7, "per_minute": 1000, "concurrent": 8, "body_max_bytes": 1024, "response_max_bytes": 1048576, "max_secs": 600}));
     assert_eq!(cap["scope"], json!({"repos": ["a/b"]}));
     assert_eq!(page["capabilities"].as_object().unwrap().len(), 1, "what it holds, not the menu");
 }

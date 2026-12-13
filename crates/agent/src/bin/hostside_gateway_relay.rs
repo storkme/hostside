@@ -21,9 +21,9 @@
 //!   upstream sends it.
 //! * **Limits.** At most `--max-conns` connections at once (default 32, at most
 //!   64, the socket's own limit): one over is closed unanswered. A connection
-//!   that has moved no byte either way for `--idle-secs` (default 330, which is
-//!   more than the gateway's 300 s ceiling on one call, so the gateway cuts a
-//!   call first) is closed.
+//!   that has moved no byte either way for `--idle-secs` (default 330) is closed.
+//!   This bounds silence: a call that keeps moving bytes is not cut by it; the gateway's
+//!   per-capability `max_secs` decides the call's length.
 //! * **One call a connection.** The gateway answers a guest's connection once
 //!   and closes it. When it does, the answer has been written whole to the
 //!   client, which is then sent its end (a FIN, not a reset), so a client that
@@ -58,7 +58,7 @@ const DEFAULT_SOCK: &str = "/run/hostside/cap.sock";
 /// The agent's own limit on connections to that socket (`crates/agent/src/cap.rs`).
 const MAX_CONNS_LIMIT: usize = 64;
 const DEFAULT_MAX_CONNS: usize = 32;
-/// The gateway ends a call 300 s after it began; a little more than that is never the relay's cut.
+/// Bounds silence on a connection; the gateway's per-capability max_secs decides call length.
 const DEFAULT_IDLE_SECS: u64 = 330;
 const MAX_IDLE_SECS: u64 = 3600;
 /// How often a waiting read looks at the stop flag and the idle clock.

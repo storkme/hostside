@@ -2060,7 +2060,7 @@ async fn a_caller_sees_the_kinds_that_carry_a_credential_in_what_it_holds() {
     assert_eq!(pr["headers"], json!(["content-type", "accept"]));
     assert_eq!(pr["query"], json!(["state", "per_page"]));
     // The grant sets the day; the minute, the concurrency and the sizes are the ceiling's.
-    assert_eq!(pr["limits"], json!({"per_day": 7, "per_minute": 1000, "concurrent": 8, "body_max_bytes": 65536, "response_max_bytes": 1048576}));
+    assert_eq!(pr["limits"], json!({"per_day": 7, "per_minute": 1000, "concurrent": 8, "body_max_bytes": 65536, "response_max_bytes": 1048576, "max_secs": 600}));
     assert_eq!(pr["scope"], json!({"repos": ["example-org/one"]}));
     assert_eq!(pr["used_today"], 0);
 

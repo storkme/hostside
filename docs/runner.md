@@ -462,7 +462,8 @@ The front accepts at most 64 framed guest tunnels and forwards HTTP/1.1 to
 `front.sock`, a fresh connection for each request; the gateway listening
 there is `hostside-gateway` ([cap.md](cap.md)).
 It accepts at most 64 headers and a 16 KiB header buffer, reads
-the request head for 30 s, limits bodies to 16 MiB and each request to 300 s,
+the request head for 30 s, limits bodies to 16 MiB and each request to 3630 s
+(the gateway's capability-specific `max_secs` is the bound that counts),
 allows 16 requests in flight, and gives the upstream 5 s to connect. It
 strips every guest `Capability-*` header, case-insensitively and treating
 underscores as hyphens, plus hop-by-hop headers. It refuses HTTP/1.0 and

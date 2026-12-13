@@ -260,6 +260,9 @@ fn a_grants_limits_pass_the_gateways_judgement() {
     );
     let got = findings(&unknown, RUNNER, GATEWAY);
     assert_eq!(got, [format!("{}bad_limits: per_week = 1 is not a limit the gateway takes (an unknown key, or a number under 1)", at(&format!("{g}per_week")))]);
+    let max_secs = changed(BROKER, GRANT, &format!("{GRANT}\nlimits = {{ max_secs = 60 }}"));
+    let got = findings(&max_secs, RUNNER, GATEWAY);
+    assert_eq!(got, [format!("{}bad_limits: max_secs = 60 is not a limit the gateway takes (an unknown key, or a number under 1)", at(&format!("{g}max_secs")))]);
     // A ceiling the menu leaves out is the kind's, and the judge holds the grant to it.
     let bare = changed(GATEWAY, "ceiling = { per_day = 10, concurrent = 1, pack_max_bytes = 1048576, response_max_bytes = 65536 }\n", "");
     let at_kind = changed(

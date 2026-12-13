@@ -3,7 +3,8 @@
 //! Serves `fd 3` (`v.sock_1081`), unwraps framed guest tunnels
 //! (`hostside_frame::ty::TUNNEL_DATA`/`FIN`/`RST`), parses and bounds HTTP/1.1
 //! (`max_headers = 64`, `max_buf_size = 16 KiB`, `header_read_timeout = 30 s`,
-//! `BODY_MAX = 16 MiB`, `REQ_TIMEOUT = 300 s`), strips every guest-supplied header with
+//! `BODY_MAX = 16 MiB`, `REQ_TIMEOUT = 3630 s`; the gateway's ceiling decides
+//! the call's actual maximum), strips every guest-supplied header with
 //! `capability` anywhere in its name, and forwards each request over a fresh Unix socket
 //! connection to `--front` so `SO_PEERCRED.uid` is checked on every call.
 //!
@@ -56,7 +57,7 @@ pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maximum HTTP request body size (16 MiB).
 pub const BODY_MAX: usize = 16 << 20;
 /// Maximum wall-clock duration of one capability HTTP request (head + body).
-pub const REQ_TIMEOUT: Duration = Duration::from_secs(300);
+pub const REQ_TIMEOUT: Duration = Duration::from_secs(3630);
 /// Connect timeout to `--front`.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Write-idle timeout when writing response frames to the guest tunnel.
@@ -1559,6 +1560,43 @@ mod tests {
         assert!(text.contains("chunk1") && text.contains("-chunk2"), "{text}");
         assert_eq!(front.counters().upstream_err, 0);
 
+        front.shutdown().await;
+        srv.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_longer_than_300_seconds_is_not_cut_by_the_front() {
+        let dir = temp_dir("long-call");
+        let front_sock = dir.join("front.sock");
+        let guest_sock = dir.join("v.sock_1081");
+        let upstream_listener = UnixListener::bind(&front_sock).unwrap();
+        let started = Arc::new(Notify::new());
+        let started_server = Arc::clone(&started);
+        let release = Arc::new(Notify::new());
+        let release_server = Arc::clone(&release);
+        let srv = tokio::spawn(async move {
+            let (mut s, _) = upstream_listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await;
+            started_server.notify_one();
+            release_server.notified().await;
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await.unwrap();
+        });
+        let listener = StdUnixListener::bind(&guest_sock).unwrap();
+        let front = CapFront::from_listener(listener, front_sock).unwrap();
+        let mut guest = UnixStream::connect(&guest_sock).await.unwrap();
+        write_frame(&mut guest, ty::TUNNEL_DATA, b"GET /call/long HTTP/1.1\r\nHost: cap\r\nConnection: close\r\n\r\n").await;
+        write_frame(&mut guest, ty::TUNNEL_FIN, &[]).await;
+        started.notified().await;
+        let response = tokio::spawn(async move { read_all_frames(&mut guest).await });
+        tokio::time::advance(Duration::from_secs(301)).await;
+        for _ in 0..5 { tokio::task::yield_now().await; }
+        assert!(!response.is_finished(), "the front must not time out a call at 300 seconds");
+        release.notify_one();
+        let (bytes, got_fin) = response.await.unwrap();
+        assert!(got_fin);
+        assert!(String::from_utf8(bytes).unwrap().starts_with("HTTP/1.1 200 OK\r\n"));
         front.shutdown().await;
         srv.await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);

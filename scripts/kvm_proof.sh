@@ -67,6 +67,8 @@
 #                      index.crates.io through its proxy (CONNECT 200, counted granted). Needs a route out of the container to the
 #                      real internet. Without it the guest still asks for the two names (and does reach them where the container has a
 #                      route); only the checks that they were reached are left out, and the phase says so.
+#   HOSTSIDE_PROOF_LONG_CALL set to 1: Phase 6 also sends a 345 s streamed answer (one line every 5 s)
+#                      from a guest through the relay, front and gateway under max_secs = 400; adds about 6 minutes.
 #   HOSTSIDE_PROOF_STATE_DIR  an absolute path to a directory on the host: the runner's state (its images, jails and every
 #                      guest disk: /var/lib/hostside-runner in the container) is kept on that directory's filesystem and
 #                      not in the container's own. For running the proof, or a held stack, on a filesystem to be tried
@@ -802,8 +804,8 @@ scope = { repos = ["test-org/test-repo"] }
 [clients.captest.grants."github.pr.close"]
 scope = { repos = ["test-org/test-repo"] }
 # A model API behind the gateway (docs/cap.md): two capabilities, no scope (an http upstream's
-# calls name no repository). The count_tokens grant holds the per-minute limit to 3, under its
-# ceiling's 60, for the proof of the ceiling.
+# calls name no repository). The count_tokens grant holds
+# the per-minute limit to 3, under its ceiling's 60, for the proof of the ceiling.
 [clients.captest.grants."model.messages"]
 [clients.captest.grants."model.count_tokens"]
 limits = { per_minute = 3 }
@@ -875,6 +877,14 @@ max_persistent = 1
 environments_max = 2
 workspaces_max = 3
 EOF
+    # Phase 6's call-time capabilities (max_secs 5 and 400). Only without HOSTSIDE_HOLD:
+    # scripts/hold_menu_check.py requires every capability on the model upstream to be one it knows.
+    if [ -z "${HOSTSIDE_HOLD:-}" ]; then
+        cat >> /etc/hostside/config.toml <<'EOF'
+[clients.captest.grants."model.messages.short"]
+[clients.captest.grants."model.messages.long"]
+EOF
+    fi
 
     # HS-87: two profiles with no name in common on [clients.nocap], for cap_smoke.py's Phase 1e (a sandbox on both, then on one).
     # Only without HOSTSIDE_HOLD: scripts/hold_menu_check.py refuses a client other than `dev` that has profiles, and a held stack's
@@ -1314,8 +1324,8 @@ body_keys = ["title", "body"]
 ceiling = { per_day = 100, per_minute = 60, concurrent = 2, body_max_bytes = 65536, response_max_bytes = 65536 }
 
 # A model API, as deploy/hostside-gateway.toml has one: scripts/mock_model_api.py on loopback, plain HTTP
-# (allow_private), and the gateway's key in x-api-key. The ceilings are the example's, but for
-# the day's and the response's (smaller here), and for count_tokens' body (64 KiB).
+# (allow_private), and the gateway's key in x-api-key. The main capabilities use the example's
+# ceilings, but for the day's and the response's (smaller here), and for count_tokens' body (64 KiB).
 [upstreams.model]
 kind = "http"
 base = "http://127.0.0.1:19476"
@@ -1358,6 +1368,26 @@ methods = ["GET"]
 allow_prefixes = ["/live"]
 ceiling = { per_day = 100, concurrent = 2, body_max_bytes = 1, response_max_bytes = 1048576 }
 EOF
+    if [ -z "${HOSTSIDE_HOLD:-}" ]; then
+        cat >> /etc/hostside-gateway/config.toml <<'EOF'
+
+[capabilities."model.messages.short"]
+kind = "http_route"
+upstream = "model"
+methods = ["POST"]
+path_template = "/v1/messages"
+allow_headers = ["content-type", "accept", "anthropic-version", "anthropic-beta"]
+ceiling = { max_secs = 5 }
+
+[capabilities."model.messages.long"]
+kind = "http_route"
+upstream = "model"
+methods = ["POST"]
+path_template = "/v1/messages"
+allow_headers = ["content-type", "accept", "anthropic-version", "anthropic-beta"]
+ceiling = { max_secs = 400 }
+EOF
+    fi
 
     # HOSTSIDE_HOLD: the gateway's side of the two MCP paths (docs/cap.md, *A local stack to develop a
     # consumer against*). The names are this stack's own, not a recommended interface.
@@ -1673,6 +1703,8 @@ SHEOF
         return 0
     fi
     claude_arg=()
+    proof_long_arg=()
+    [ "${HOSTSIDE_PROOF_LONG_CALL:-}" != 1 ] || proof_long_arg=(--long-call)
     if [ -e /host/claude ]; then
         wait_ready hostsided "$BROKER_PID" 50 /run/hostside/claudebot/api.sock
         claude_arg=(--claude-client-sock /run/hostside/claudebot/api.sock)
@@ -1695,6 +1727,7 @@ SHEOF
         --mock-tokens "$MOCK_HOME/tokens.json" \
         --model-url "http://127.0.0.1:$MODEL_PORT" \
         --model-key-file "$MOCK_HOME/model.key" \
+        "${proof_long_arg[@]}" \
         "${claude_arg[@]}" \
         --hostside-gateway-log /tmp/cap.log \
         --hostside-gateway-metrics http://127.0.0.1:19474/metrics \
@@ -2422,6 +2455,7 @@ exec docker run --rm \
     -e HOSTSIDE_PROOF_FILES_UNDER \
     -e HOSTSIDE_PROOF_FILES_USED \
     -e HOSTSIDE_PROOF_REAL_NET \
+    -e HOSTSIDE_PROOF_LONG_CALL \
     --entrypoint bash \
     "$TAG" \
     /host/scripts/kvm_proof.sh --inner

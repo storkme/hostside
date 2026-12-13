@@ -206,6 +206,20 @@ async fn start_inner(tweak: impl FnOnce(String) -> String, control: bool, contro
     }
 }
 
+/// A second broker on the first one's database and sockets, on its config as tweaked (the
+/// file `start` wrote, changed by `tweak`). Its listeners replace the first one's socket
+/// files, so `h.call` reaches it; `h.sweep` still runs the first one, so sweep with
+/// `sweep_on` on the returned broker.
+pub async fn restart(h: &H, tweak: impl FnOnce(String) -> String) -> hostsided::Running {
+    let text = tweak(std::fs::read_to_string(&h.config).unwrap());
+    hostsided::start(Config::parse(&text).unwrap()).await.unwrap()
+}
+
+/// One sweep pass of a broker from `restart`, at the wall clock plus `offset_secs`.
+pub async fn sweep_on(r: &hostsided::Running, offset_secs: i64) {
+    hostsided::sweep::run(&r.app, hostsided::now() + offset_secs).await;
+}
+
 pub struct Resp {
     pub status: u16,
     pub headers: HeaderMap,

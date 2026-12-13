@@ -1397,17 +1397,17 @@ async fn sandbox_op(
                 }
                 return Err(app.runner_err(&row, e, "a profile change"));
             }
-            // The clock runs from when the network last left deny-all, and the
-            // limit it is held against is the new list's own (the smallest of its
-            // profiles', `open_secs` else the sweep's). A warning given under
-            // another limit is given again.
-            let same_limit = cur.limit == profiles::limit(&app.cfg, &ctx.client, &list);
+            // The clock runs from when the network last left deny-all. The limit it is
+            // held against is the sweep's to read from the new list (the smallest of its
+            // profiles', `open_secs` else the sweep's), and the warning stays as it was
+            // while the network is open: the sweep gives it again when the limit it was
+            // given under is not the one in force. Deny-all clears it.
             let since = (new != Profile::DenyAll).then(|| row.net_since.unwrap_or_else(crate::now));
             app.db().conn.execute(
                 "UPDATE sandboxes SET profile = ?1, net_since = ?2,
-                 net_warned = net_warned AND ?2 IS NOT NULL AND ?4
+                 net_warned = CASE WHEN ?2 IS NULL THEN 0 ELSE net_warned END
                  WHERE id = ?3",
-                params![profiles::encode(&list), since, row.id, same_limit],
+                params![profiles::encode(&list), since, row.id],
             )?;
             if row.tainted && !cur.off_deny_all() && since.is_some() {
                 app.tainted_open(&ctx.client, &row.name, &list, "moved off deny-all");
@@ -2704,12 +2704,13 @@ async fn resume(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Value>) -> 
         }
     };
     // A resume of a session already running keeps its network clock, so
-    // resuming can't hold a network open past the sweep's limit.
+    // resuming can't hold a network open past the sweep's limit. It keeps the
+    // warning too, which the sweep then judges against the limit in force.
     let same = already_running;
     let (since, warned) = match (profile == Profile::DenyAll, same) {
-        (true, _) => (None, false),
+        (true, _) => (None, 0),
         (false, true) => (Some(row.net_since.unwrap_or(t)), row.net_warned),
-        (false, false) => (Some(t), false),
+        (false, false) => (Some(t), 0),
     };
     {
         let db = app.db();
@@ -3741,7 +3742,7 @@ mod tests {
             last_used: 0,
             status: status.into(),
             net_since: None,
-            net_warned: false,
+            net_warned: 0,
             delete_warned: false,
             reminded: 0,
             snapshot_size: None,

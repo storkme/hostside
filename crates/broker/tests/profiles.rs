@@ -120,16 +120,6 @@ async fn notices_of(h: &H, client: &str, name: &str) -> (Vec<String>, Vec<Value>
     (kinds, ns)
 }
 
-/// A second broker on the first one's database and sockets, on its config as tweaked.
-async fn restart(h: &H, tweak: impl FnOnce(String) -> String) -> hostsided::Running {
-    let text = tweak(std::fs::read_to_string(&h.config).unwrap());
-    hostsided::start(hostsided::config::Config::parse(&text).unwrap()).await.unwrap()
-}
-
-async fn sweep_on(r: &hostsided::Running, offset_secs: i64) {
-    hostsided::sweep::run(&r.app, hostsided::now() + offset_secs).await;
-}
-
 async fn metrics_of(r: &hostsided::Running) -> String {
     let io = tokio::net::TcpStream::connect(r.metrics_addr.unwrap()).await.unwrap();
     let resp = send(io, &Req::new("GET", "/metrics")).await.unwrap();
@@ -449,9 +439,9 @@ async fn a_move_off_a_list_keeps_the_clock_and_warns_again() {
     h.sweep(0).await;
     assert_eq!(notices_of(&h, "chatbot-a", &name).await.0, ["warning/cut_network"]);
     let (since, warned) = net(&h, &name);
-    assert_eq!(warned, 1);
+    assert_eq!(warned, 600, "warned under the list's limit, github's 600");
     assert_eq!(set(&h, "chatbot-a", &name, json!({"profiles": ["deps-rust"]})).await.status, 200);
-    assert_eq!(net(&h, &name), (since, 0), "the same clock; the warning to give again");
+    assert_eq!(net(&h, &name), (since, 600), "the same clock; the warning kept under the limit it was given under");
     h.sweep(0).await;
     assert_eq!(notices_of(&h, "chatbot-a", &name).await.0.len(), 1, "400s of 900");
     h.sweep(3 * MIN + SLACK).await;
@@ -496,7 +486,7 @@ async fn a_fallen_back_lists_limit_is_still_its_smallest() {
     assert_eq!(notices_of(&h, "chatbot-a", &name).await.0, ["warning/cut_network"]);
     let since = net(&h, &name).0;
     assert_eq!(set(&h, "chatbot-a", &name, json!({"profiles": ["deps-rust"]})).await.status, 200);
-    assert_eq!(net(&h, &name), (since, 0));
+    assert_eq!(net(&h, &name), (since, 120), "the same clock; the warning kept under p's 120 s");
     h.sweep(0).await;
     assert_eq!(notices_of(&h, "chatbot-a", &name).await.0.len(), 1, "100s of 1800");
     h.sweep(1800 - WARN - 100 + SLACK).await;
@@ -558,7 +548,7 @@ async fn a_running_resume_on_a_list_keeps_its_union_and_clock() {
     h.sweep(0).await;
     assert_eq!(notices_of(&h, "chatbot-a", &name).await.0, ["warning/cut_network"]);
     let clock = net(&h, &name);
-    assert_eq!(clock.1, 1);
+    assert_eq!(clock.1, 900, "warned under the list's limit, the sweep's 900");
     let r = h.call("chatbot-a", "POST", &sb(&name, "/resume"), None).await;
     assert_eq!(r.status, 200, "{}", text(&r));
     assert_eq!(last_names(&h), json!({"names": ["github.com", "index.crates.io", "static.crates.io"], "any_name": false}));
@@ -724,7 +714,7 @@ async fn a_move_with_the_same_limit_keeps_the_warning_and_a_close_clears_the_clo
             opened_ago(h, &name, 400);
             h.sweep(0).await;
             assert_eq!(notices_of(h, "chatbot-a", &name).await.0, ["warning/cut_network"]);
-            assert_eq!(net(h, &name).1, 1);
+            assert_eq!(net(h, &name).1, 600, "warned under the list's limit, github's 600");
             name
         }
     };

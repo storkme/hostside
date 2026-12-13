@@ -2382,10 +2382,16 @@ against is always the **current** profile's: its `open_secs`, else
 since removed from the config counting as one without `open_secs`, whether
 or not the list now counts as `deny-all` (*Profiles that compose*, *The
 limit*). A switch to a profile or a list with a
-shorter limit can therefore cut at the next sweep, and a warning already
-given under another limit is given again under the new one. A resume of a
-running sandbox keeps the clock, unless its profiles fall back to `deny-all`
-(*Resume*).
+shorter limit can therefore cut at the next sweep. The broker keeps the limit
+the last warning was given under (`net_warned`, 0 for none), and warns again
+when the clock is inside the warning period of the limit in force and that
+limit is not the stored one. So a warning already given under another limit
+is given again under the new one, however the limit changed: by a switch, or
+by a restart on a config whose profile's `open_secs` was edited, whose
+`[sweep].network_open_secs` was changed, or whose profile was removed. A
+switch between open profiles keeps the warning while the network stays open.
+A resume of a running sandbox keeps the clock, unless its profiles fall back
+to `deny-all` (*Resume*), and keeps the warning with it.
 
 **Disk pressure** is judged on the runner's own health figures, the two
 the sweep already reads beside its list (`state_free_bytes`, `disks_bytes`);

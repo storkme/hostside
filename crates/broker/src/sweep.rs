@@ -605,11 +605,13 @@ async fn running(app: &Arc<App>, now: i64) {
                     app.after_stop(&row).await;
                 }
             }
-        } else if open >= limit - s.network_warn_secs && !row.net_warned {
+        } else if open >= limit - s.network_warn_secs && row.net_warned != limit {
+            // The limit this warning is given under is stored: a warning given under another
+            // limit (the profile's changed, or its list's) is not this one.
             exec(
                 app,
-                "UPDATE sandboxes SET net_warned = 1 WHERE id = ?1",
-                params![row.id],
+                "UPDATE sandboxes SET net_warned = ?2 WHERE id = ?1",
+                params![row.id, limit],
             );
             let in_min = (limit - open + 59) / 60;
             let body = json!({"type": "warning", "action": "cut_network", "sandbox": row.name,

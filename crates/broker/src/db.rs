@@ -197,7 +197,8 @@ pub struct Row {
     pub last_used: i64,
     pub status: String,
     pub net_since: Option<i64>,
-    pub net_warned: bool,
+    /// The limit, in seconds, the last warning was given under; 0 for none.
+    pub net_warned: i64,
     pub delete_warned: bool,
     pub reminded: i64,
     pub snapshot_size: Option<i64>,

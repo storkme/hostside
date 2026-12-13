@@ -729,9 +729,218 @@ widen = "own-profiles""#,
     ack_all(&h, "assistant").await;
     let r = h.call("assistant", "PUT", &sb(&name, "/profile"), Some(json!({"profile": "deps-npm"}))).await;
     assert_eq!(r.status, 200);
-    assert_eq!(h.sql::<i64>("SELECT net_warned FROM sandboxes"), 0);
+    assert_eq!(h.sql::<i64>("SELECT net_warned FROM sandboxes"), 900, "kept: the warning was given under 900 s");
     h.sweep(MIN).await;
     assert!(h.notices("assistant").await.is_empty(), "far from the four-hour cut");
+    // Back inside deps-npm's warning period (warned from 14100 s open of its 14400 s): the stored
+    // limit is docs', 900, so the warning under deps-npm's limit is given again.
+    h.db().execute("UPDATE sandboxes SET net_since = net_since - 13400", []).unwrap();
+    h.sweep(SLACK).await;
+    assert_eq!(kinds(&h.notices("assistant").await), ["warning/cut_network"]);
+    assert_eq!(h.sql::<i64>("SELECT net_warned FROM sandboxes"), 4 * 3600, "now the warning under deps-npm's limit");
+}
+
+/// `docs` as the base config has it, `deps-npm` four hours, and the assistant may switch between
+/// them (`own-profiles`), as the test above does.
+fn docs_and_npm(s: String) -> String {
+    long_npm(s).replace(
+        r#"profiles.docs = { allow = ["registry.npmjs.org", "docs.rs"] }"#,
+        r#"profiles.docs = { allow = ["registry.npmjs.org", "docs.rs"] }
+widen = "own-profiles""#,
+    )
+}
+
+const DOCS: &str = r#"profiles.docs = { allow = ["registry.npmjs.org", "docs.rs"] }"#;
+
+/// `docs` with an `open_secs` of its own.
+fn docs_open(secs: i64) -> String {
+    format!(r#"profiles.docs = {{ allow = ["registry.npmjs.org", "docs.rs"], open_secs = {secs} }}"#)
+}
+
+/// `from` replaced by `to` in a config, which must hold it.
+fn replace_once(text: String, from: &str, to: &str) -> String {
+    assert!(text.contains(from), "{from} is not in the config");
+    text.replace(from, to)
+}
+
+/// A limit lengthened by a config edit and a restart: a warning given under the old limit is
+/// not the warning for the new one, so the new limit's warning period gets its own.
+#[tokio::test]
+async fn a_limit_lengthened_by_an_edited_profile_is_warned_again() {
+    let h = start_with(docs_and_npm).await;
+    let name = h.create("assistant", json!({"profile": "docs"})).await;
+    h.sql_exec("UPDATE sandboxes SET net_since = net_since - 700", []);
+    h.sweep(0).await;
+    assert_eq!(kinds(&h.notices("assistant").await), ["warning/cut_network"]);
+    // Restarted with docs held for 1800 s: the warning period starts at 1500 s open.
+    let again = restart(&h, |t| replace_once(t, DOCS, &docs_open(1800))).await;
+    h.sql_exec("UPDATE sandboxes SET net_since = net_since - 830", []);
+    sweep_on(&again, 0).await;
+    let ns = h.notices("assistant").await;
+    assert_eq!(kinds(&ns), ["warning/cut_network", "warning/cut_network"]);
+    assert_eq!(ns[1]["sandbox"], name.as_str());
+    assert_eq!((ns[1]["open_min"].as_i64(), ns[1]["in_min"].as_i64()), (Some(25), Some(5)));
+}
+
+/// The same on a list: its limit is the smallest of its profiles', so lengthening `docs` lengthens it.
+#[tokio::test]
+async fn a_limit_lengthened_by_an_edited_member_of_a_list_is_warned_again() {
+    let h = start_with(docs_and_npm).await;
+    let name = h.create("assistant", json!({"profiles": ["docs", "deps-npm"]})).await;
+    h.sql_exec("UPDATE sandboxes SET net_since = net_since - 700", []);
+    h.sweep(0).await;
+    assert_eq!(kinds(&h.notices("assistant").await), ["warning/cut_network"]);
+    let again = restart(&h, |t| replace_once(t, DOCS, &docs_open(1800))).await;
+    h.sql_exec("UPDATE sandboxes SET net_since = net_since - 830", []);
+    sweep_on(&again, 0).await;
+    let ns = h.notices("assistant").await;
+    assert_eq!(kinds(&ns), ["warning/cut_network", "warning/cut_network"]);
+    assert_eq!(ns[1]["sandbox"], name.as_str());
+    assert_eq!((ns[1]["open_min"].as_i64(), ns[1]["in_min"].as_i64()), (Some(25), Some(5)));
+}
+
+/// A profile removed from the config by a restart: its sandbox's limit falls back to the sweep's
+/// 900 s (the profile counts as one without `open_secs`), so the warning given under 600 s is
+/// given again at 600 s open.
+#[tokio::test]
+async fn a_limit_lengthened_by_a_removed_profile_is_warned_again() {
+    let h = start_with(|s| docs_and_npm(s).replace(DOCS, &docs_open(600))).await;
+    let name = h.create("assistant", json!({"profile": "docs"})).await;
+    h.sql_exec("UPDATE sandboxes SET net_since = net_since - 350", []);
+    h.sweep(0).await;
+    assert_eq!(kinds(&h.notices("assistant").await), ["warning/cut_network"]);
+    let again = restart(&h, |t| replace_once(t, &docs_open(600), "")).await;
+    h.sql_exec("UPDATE sandboxes SET net_since = net_since - 280", []);
+    sweep_on(&again, 0).await;
+    let ns = h.notices("assistant").await;
+    assert_eq!(kinds(&ns), ["warning/cut_network", "warning/cut_network"]);
+    assert_eq!(ns[1]["sandbox"], name.as_str());
+    assert_eq!((ns[1]["open_min"].as_i64(), ns[1]["in_min"].as_i64()), (Some(10), Some(5)));
+}
+
+/// The same for a list: `docs` removed from ["docs", "deps-npm"] falls the list back to 900 s.
+#[tokio::test]
+async fn a_limit_lengthened_by_a_removed_member_of_a_list_is_warned_again() {
+    let h = start_with(|s| docs_and_npm(s).replace(DOCS, &docs_open(600))).await;
+    let name = h.create("assistant", json!({"profiles": ["docs", "deps-npm"]})).await;
+    h.sql_exec("UPDATE sandboxes SET net_since = net_since - 350", []);
+    h.sweep(0).await;
+    assert_eq!(kinds(&h.notices("assistant").await), ["warning/cut_network"]);
+    let again = restart(&h, |t| replace_once(t, &docs_open(600), "")).await;
+    h.sql_exec("UPDATE sandboxes SET net_since = net_since - 280", []);
+    sweep_on(&again, 0).await;
+    let ns = h.notices("assistant").await;
+    assert_eq!(kinds(&ns), ["warning/cut_network", "warning/cut_network"]);
+    assert_eq!(ns[1]["sandbox"], name.as_str());
+    assert_eq!((ns[1]["open_min"].as_i64(), ns[1]["in_min"].as_i64()), (Some(10), Some(5)));
+}
+
+/// A limit shortened by a config edit: the clock is already past the new limit, so the next sweep
+/// cuts the network (SPEC.md, *The network clock and profile limits*), and no second warning is given.
+#[tokio::test]
+async fn a_limit_shortened_by_a_config_edit_cuts_at_the_next_sweep() {
+    let h = start_with(docs_and_npm).await;
+    let name = h.create("assistant", json!({"profile": "docs"})).await;
+    h.sql_exec("UPDATE sandboxes SET net_since = net_since - 700", []);
+    h.sweep(0).await;
+    assert_eq!(kinds(&h.notices("assistant").await), ["warning/cut_network"]);
+    let again = restart(&h, |t| replace_once(t, DOCS, &docs_open(600))).await;
+    sweep_on(&again, 0).await;
+    assert_eq!(kinds(&h.notices("assistant").await), ["warning/cut_network", "done/cut_network"]);
+    assert_eq!(h.on_runner(&name).1, Vec::<String>::new());
+}
+
+/// A resume after a restart on a config that lengthened a profile's limit keeps the stored limit
+/// (a resume takes no profile: it re-reads the stored list), so the warning given under the old
+/// limit is not the one for the new: the sweep gives the warning under the new limit again.
+#[tokio::test]
+async fn a_resume_after_a_restart_keeps_the_stored_limit_and_warns_under_the_new_one() {
+    let h = start_with(docs_and_npm).await;
+    let name = h.create("assistant", json!({"profile": "docs", "persistent": true})).await;
+    let sid = h.sid(&name);
+    h.sql_exec("UPDATE sandboxes SET net_since = net_since - 700", []);
+    h.sweep(0).await;
+    assert_eq!(kinds(&h.notices("assistant").await), ["warning/cut_network"]);
+    let again = restart(&h, |t| replace_once(t, DOCS, &docs_open(1800))).await;
+    let r = h.call("assistant", "POST", &sb(&name, "/resume"), None).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(h.sid(&name), sid, "already running: the same session");
+    assert_eq!(h.sql::<i64>("SELECT net_warned FROM sandboxes"), 900, "the resume keeps the stored limit");
+    h.sql_exec("UPDATE sandboxes SET net_since = net_since - 830", []);
+    sweep_on(&again, 0).await;
+    assert_eq!(kinds(&h.notices("assistant").await), ["warning/cut_network", "warning/cut_network"]);
+}
+
+/// A limit shortened by a config edit into its warning period, the network still inside the new
+/// limit: the warning given under the old limit is not the one for the new, so it is given again.
+/// Warned under 1800 s (from 1500 s); restarted at 1680 s (warning from 1380 s); the clock at 1550 s
+/// is 170 s into the new period and 130 s short of the cut.
+#[tokio::test]
+async fn a_limit_shortened_by_a_config_edit_into_its_warning_period_is_warned_again() {
+    let h = start_with(|s| docs_and_npm(s).replace(DOCS, &docs_open(1800))).await;
+    let name = h.create("assistant", json!({"profile": "docs"})).await;
+    h.sql_exec("UPDATE sandboxes SET net_since = net_since - 1530", []);
+    h.sweep(0).await;
+    assert_eq!(kinds(&h.notices("assistant").await), ["warning/cut_network"]);
+    let again = restart(&h, |t| replace_once(t, &docs_open(1800), &docs_open(1680))).await;
+    h.sql_exec("UPDATE sandboxes SET net_since = net_since - 20", []);
+    sweep_on(&again, 0).await;
+    let ns = h.notices("assistant").await;
+    assert_eq!(kinds(&ns), ["warning/cut_network", "warning/cut_network"]);
+    assert_eq!(ns[1]["sandbox"], name.as_str());
+    assert_eq!((ns[1]["open_min"].as_i64(), ns[1]["in_min"].as_i64()), (Some(25), Some(3)));
+    assert_eq!(h.sql::<i64>("SELECT net_warned FROM sandboxes"), 1680);
+}
+
+/// `[sweep].network_open_secs` edited at a restart, for a sandbox on a profile with no `open_secs`
+/// of its own: the limit it is held against is the sweep's, so a warning under 900 s is given
+/// again under 1800 s, inside its warning period (from 1500 s, the clock at 1530 s).
+#[tokio::test]
+async fn a_sweep_network_open_secs_lengthened_at_a_restart_is_warned_again() {
+    let h = start_with(docs_and_npm).await;
+    let name = h.create("assistant", json!({"profile": "docs"})).await;
+    h.sql_exec("UPDATE sandboxes SET net_since = net_since - 700", []);
+    h.sweep(0).await;
+    assert_eq!(kinds(&h.notices("assistant").await), ["warning/cut_network"]);
+    let again = restart(&h, |t| replace_once(t, "network_open_secs = 900", "network_open_secs = 1800")).await;
+    h.sql_exec("UPDATE sandboxes SET net_since = net_since - 830", []);
+    sweep_on(&again, 0).await;
+    let ns = h.notices("assistant").await;
+    assert_eq!(kinds(&ns), ["warning/cut_network", "warning/cut_network"]);
+    assert_eq!(ns[1]["sandbox"], name.as_str());
+    assert_eq!((ns[1]["open_min"].as_i64(), ns[1]["in_min"].as_i64()), (Some(25), Some(5)));
+    assert_eq!(h.sql::<i64>("SELECT net_warned FROM sandboxes"), 1800);
+}
+
+/// A row an older release left with `net_warned = 1` (the flag), open and inside its warning
+/// period: one warning at the next sweep, under its limit, and no more while it stays so.
+#[tokio::test]
+async fn a_row_warned_under_an_older_release_is_warned_once_under_its_limit() {
+    let h = start_with(docs_and_npm).await;
+    h.create("assistant", json!({"profile": "docs"})).await;
+    h.sql_exec("UPDATE sandboxes SET net_since = net_since - 700, net_warned = 1", []);
+    h.sweep(0).await;
+    assert_eq!(kinds(&h.notices("assistant").await), ["warning/cut_network"]);
+    assert_eq!(h.sql::<i64>("SELECT net_warned FROM sandboxes"), 900);
+    h.sweep(MIN).await;
+    assert_eq!(kinds(&h.notices("assistant").await), ["warning/cut_network"], "no second warning");
+}
+
+/// Switched away and back inside the first limit's warning period: the first warning still says
+/// the truth (the network has been open since then), so no second one is given.
+#[tokio::test]
+async fn a_switch_away_and_back_keeps_the_warning_given_under_the_first_limit() {
+    let h = start_with(docs_and_npm).await;
+    let set = |p: &str| Some(json!({"profile": p}));
+    let name = h.create("assistant", json!({"profile": "docs"})).await;
+    h.sql_exec("UPDATE sandboxes SET net_since = net_since - 700", []);
+    h.sweep(0).await;
+    assert_eq!(kinds(&h.notices("assistant").await), ["warning/cut_network"]);
+    assert_eq!(h.call("assistant", "PUT", &sb(&name, "/profile"), set("deps-npm")).await.status, 200);
+    assert_eq!(h.call("assistant", "PUT", &sb(&name, "/profile"), set("docs")).await.status, 200);
+    h.sweep(MIN).await;
+    assert_eq!(kinds(&h.notices("assistant").await), ["warning/cut_network"], "no second warning inside the first period");
+    assert_eq!(h.sql::<i64>("SELECT net_warned FROM sandboxes"), 900, "the warning given under 900 s");
 }
 
 #[tokio::test]
@@ -750,7 +959,7 @@ async fn resuming_a_running_sandbox_keeps_the_network_clock() {
     assert_eq!(r.status, 200);
     assert_eq!(h.sid(&name), sid, "already running: the same session");
     assert!(h.reqs_to("POST", "/start").is_empty(), "nothing booted");
-    assert_eq!(h.sql::<i64>("SELECT net_warned FROM sandboxes"), 1);
+    assert_eq!(h.sql::<i64>("SELECT net_warned FROM sandboxes"), 900, "the warning given under 900 s, kept");
     h.sweep(MIN + SLACK).await;
     assert_eq!(
         kinds(&h.notices("assistant").await),

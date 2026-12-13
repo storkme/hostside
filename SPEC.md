@@ -837,7 +837,7 @@ which may name a path of its host's, stays in the broker's log).
 | `broker_refused` | 403 | a forbidden field or value (env on persistent, an unknown create field, a `source` that isn't one of git, from and environment, `42` included, a `source.from` or `source.environment` that is not a name, an unknown key in an environment's defaults, …); an upload the agent refused whole (`reason`: `escape`, `unsupported_entry`); an environment `PUT` whose sandbox is not stopped, in the table or on the runner, or was revoked; a create from an environment whose disk is on another runner than its client's now; a resume of a sandbox whose guest an unfinished environment `PUT` sealed (*Environments*) |
 | `broker_widen` | 403 | a profile change the client's `widen` rule doesn't allow, a list's judged by its union (*Profiles that compose*); a create from an environment, or an environment's defaults, wider than its sandbox allows (*Environments*) |
 | `broker_quota` | 403 | a cap is reached; `cap` says which (below). Always 403, never 429. Most caps are budgets; `long_calls`, `detached` and `capacity` clear by themselves, so retry later rather than give up |
-| `broker_secret` | 403 | a secret shape in env, args or an upload |
+| `broker_secret` | 403 | a secret shape in env or args, or in an upload from a client whose `uploads_secret_check` is on |
 | `broker_not_owner` | 403 | a `source.from`, or an environment `PUT`'s `source.sandbox`, that isn't the caller's persistent sandbox with a guest (none, another client's, one not kept, one deleted, `gone` or failed, one from before the runner) |
 | `broker_not_allowed` | 404 | an unknown endpoint |
 | `broker_no_such_file` | 404 | a file read of a path that doesn't exist in the sandbox |
@@ -1081,11 +1081,13 @@ kept workspace's record), a `source` that isn't one of `git`, `from` and
 `environment`, git URLs with credentials, and git URLs on a host none of the
 create's profiles allows.
 
-**Secret-shape check** on `env`, the command string, command `args` and
-uploaded tar contents. It refuses; it never strips. It is a default, there
-to stop a token being put in a sandbox by mistake, and an operator can relax
-it per client, by name, for one place only (*Naming an env variable exempt*,
-below).
+**Secret-shape check** on `env`, the command string and command `args`,
+and, for a client that has it on, uploaded tar contents. It refuses; it
+never strips. It is there to stop a token being put in a sandbox by mistake,
+and an operator sets it per client in two places, each by its own setting:
+one command's `env` can be exempted by name (*Naming an env variable
+exempt*), and a client's uploads are refused only when that is switched on
+(*The check on uploads*), both below.
 
 - **Full shapes, not prefixes.** Each pattern is anchored with its real
   length and alphabet. A bare prefix like `sk-` would refuse
@@ -1093,9 +1095,10 @@ below).
   a client's tested list, and adds the shape of the broker tokens of the TCP days (`sbk_` and 43 base64url characters):
   none is made or accepted any more, but a host may still hold old ones,
   and no ordinary text has the shape.
-- **Uploads:** to scan an upload, the broker gunzips it with a cap on the
-  **decompressed** size as well as the 32 MiB upload size, so a gzip bomb is
-  refused rather than expanded.
+- **Uploads:** every upload is scanned, whichever way its client's
+  `uploads_secret_check` is set. To scan one, the broker gunzips it with a
+  cap on the **decompressed** size as well as the 32 MiB upload size, so a
+  gzip bomb is refused rather than expanded.
 - **What a refusal says:** the kind of secret by a plain name ("a GitHub
   token", "a private key", "credentials in a URL", an operator's own pattern
   as "a pattern from secret_patterns_extra"), and for an upload the path of
@@ -1119,8 +1122,9 @@ sandbox on the one profile it is for.
   Names are exact and case-sensitive. A value under a name that is not listed
   is checked as before.
 - **What is not:** every other env name; the command string; its `args`;
-  uploads; and a create's `env` (which is still refused on a persistent
-  sandbox). Another client's list does not count: the list is the calling
+  uploads (their own setting is *The check on uploads*, below); and a
+  create's `env` (which is still refused on a persistent sandbox). Another
+  client's list does not count: the list is the calling
   client's own.
 - **What the broker keeps:** the broker does not store or echo a value from
   the **request**: it is passed to the guest and nowhere else. No database
@@ -1146,6 +1150,55 @@ sandbox on the one profile it is for.
   echoes the value, or writes it down, keeps it in its output and logs. Keep the profile
   the command runs under as narrow as the work allows, and give it an
   `open_secs` only as long as the work needs.
+
+**The check on uploads.** Every upload (`PUT …/files`) is scanned for
+secret shapes. Whether one that holds a shape is refused is its client's
+`[clients.<name>] uploads_secret_check`, and by default it is not: what a
+client puts in its own workspace is the client's. A whole repository often
+holds a made-up credential in a test fixture or a page of documentation (a
+URL with a password on `example.com`, `Bearer your-token-here`), the check
+cannot tell it from a real one, and one such line would refuse the whole
+upload.
+
+- **Off (`false`, the default):** an upload is not refused for a secret
+  shape. Nothing is stripped either: the files go in as they were sent, and
+  the upload's audit row names what the scan found (*What the broker keeps*,
+  below).
+- **On (`true`):** an upload that holds a secret shape is refused with
+  `broker_secret` before the guest is asked, so none of it is written
+  (*What a refusal says*, above). The use is a client whose uploads should
+  never hold a credential, where a refusal catches a mistake before it is in
+  a workspace.
+- **Either way:** the upload's size cap, the refusal of a body that is not a
+  gzip stream, the cap on what it unpacks to, and the refusal while the
+  sandbox's network is allow-all are the same. The check on a command
+  string, its `args`, its `env` and a create's `env` does not read this
+  setting: those are refused for every client. Another client's setting
+  does not count: it is the calling client's own.
+- **What the broker keeps:** when an upload that holds a secret shape is
+  taken (204), its audit row (`files_put`) has
+  `secret_shape`, the kind by the plain name a refusal would have given it,
+  and `secret_shape_file`, the path of the file it is in as the tar has it,
+  when the tar's headers place it in one and a refusal would have shown the
+  name (not one that is not text, holds a control or an invisible
+  character, is over 1024 bytes, or has a secret shape in it: that name
+  would be the value). They name the first shape found, not every one, and
+  never a byte of the value. An upload with no secret shape has neither
+  key. `hostsided audit` prints both on the upload's line (`put
+  /work/sandbox (2048 bytes), holding a GitHub token in src/config.json`).
+  A refused upload has the row every refused call has, its code alone. So
+  has an upload that fails after the scan (the guest refuses the tar, or
+  goes away), though the guest may have written part of it.
+- **Validated at load** (`--check-config`): `true` or `false`. Absent (the
+  default) is `false`.
+- **What off means for a credential.** hostside's protection of a credential
+  is that the broker places none in a sandbox. It does not stop a client
+  sending one. A real credential in an upload is in the sandbox's workspace.
+  Everything in that sandbox can read it, and it can leave by any open
+  profile and by anything else the sandbox may reach. It stays for as long
+  as the workspace is kept, and it is in every sandbox and environment made
+  from that workspace. Switch the check on for a client that should be
+  stopped, and keep a client's profiles as narrow as its work allows.
 
 **Created from another sandbox:** `source: {"from": "<name>"}` is allowed
 only when `<name>` is one of the **caller's own** persistent sandboxes, with
@@ -1712,7 +1765,8 @@ uploads a recipe directory to it, runs the recipe's script, stops the
 sandbox and sends the `PUT` below with the directory's digest as `recipe`
 (docs/recipes.md). Each step is an ordinary call, which any
 client can make itself: the broker reads no recipe, a recipe's files pass as
-any upload's do (the secret-shape check included), and following the
+any upload's do (the secret-shape scan included, and the refusal where the
+client's `uploads_secret_check` is on), and following the
 script's log is the client's read of its own command. The recipe's parser,
 the digest and the build's steps are a library in `crates/cli` that the
 `hostside` binary calls (`R-52`), so a second front calls it rather than
@@ -2301,8 +2355,9 @@ is resolved when the config is loaded, so everything past the config (the
 stored grants, the runner, the gateway, `/v1`) sees the table as though it
 were written on the grant. `grant_sets` names must be ordinary
 client ids and may contain only configured grants. `default_grant_set` must
-name one of those sets. `secret_env_allow` is described under *Secret-shape
-check*. A profile written with an allow list may set `open_secs` (60 through
+name one of those sets. `secret_env_allow` and `uploads_secret_check` are
+described under *Secret-shape check*. A profile written with an allow list
+may set `open_secs` (60 through
 86400, and more than `[sweep].network_warn_secs`): how long a sandbox on it
 may stay off `deny-all` before the sweep's cut, in place of
 `[sweep].network_open_secs`. A profile without it, `allow-all`, and
@@ -2680,7 +2735,7 @@ logs, a console, network counts), kills and notices are not kept:
 |---|---|
 | `create` | `profiles` and `profile`, by the key rule (*Profiles that compose*), `persistent`, `vcpus`, `mem_mb`, `disk_mb` (a copy's is its source's, or the size it was grown to), `timeout_ms`, `task`, `env_names`, selected `grants`, `git` (`url`, `revision`, `depth`) or `from` (the source's name) or `environment` (`{"name", "build"}`: the environment and the build copied); `undone` when its client hung up and the broker deleted it |
 | `command` | `cmd` (`c-<n>`), `argv` (at most 4096 bytes in all, cut on a char boundary; then `argv_bytes`, its whole size, and `argv_truncated: true`), `cwd`, `root` (`sudo`), `env_names`, `detach`, `timeout_ms`; at its end, filled in by whoever records it (the stream, a wait, the watcher, a stop): `outcome` (`refused: <code>` for the agent's refusal, `unknown` when the exec was sent and its answer never came whole: it may have run), `ended_ms`, `duration_ms`, `exit_code`, `signal`, `oom`, `capped`, `log_full`, `lost` |
-| `files_put` | `path` (the directory it unpacked into), `size` (the tar.gz's bytes) |
+| `files_put` | `path` (the directory it unpacked into), `size` (the tar.gz's bytes); `secret_shape` and, when the file is known, `secret_shape_file`, for an upload taken with a secret shape in it (*The check on uploads*) |
 | `files_get` | `path`, `size` (the file's, as the agent gave it) |
 | `profile` | the profiles before and after, by the key rule: `from_profiles` and `to_profiles` always, `from` and `to` beside them for a side of one name (*Profiles that compose*); a control revoke has `by: "control"` |
 | `extend` | `asked_ms`, `ms` (as clamped), `expires_ms` |
@@ -2712,9 +2767,12 @@ logs, a console, network counts), kills and notices are not kept:
   `<key>_truncated: true` beside it when cut; and no row's details exceed 32
   KiB. The 1 MiB body of a request is no longer the size of a row.
 - **Limitations.** Only the top-level command is kept: `bash -lc "<string>"`
-  keeps the string, not what it spawns. Anything secret-shaped in what the
-  *Secret-shape check* reads (`env`, the command string, `args`, an upload's
-  contents) is refused before it is stored. The check does not read the
+  keeps the string, not what it spawns. Anything secret-shaped in a
+  command's `env`, its string or its `args`, or in a create's `env`, is
+  refused before it is stored. An upload's contents are never stored: its
+  row keeps the kind of a secret shape found in it and, when it can be
+  shown, its file, never the value (*The check on uploads*). The check does
+  not read the
   other strings a row keeps (a git URL's path and query and its `revision`,
   a `cwd`, a file's or an upload's `path`, a stream's `unix` path): a secret
   put in one of those is stored as given, as anything subtler than a shape

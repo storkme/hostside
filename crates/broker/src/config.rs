@@ -330,6 +330,11 @@ pub struct ClientCfg {
     /// *State*). Recorded only; nothing is refused on it.
     #[serde(default = "yes")]
     pub uploads_taint: bool,
+    /// Whether an upload from this client is refused when it holds a secret
+    /// shape (SPEC.md, *Secret-shape check*). Off (the default): taken, and
+    /// the upload's audit row names the first shape found. On: refused.
+    #[serde(default)]
+    pub uploads_secret_check: bool,
     /// How many calls this client may hold open at once that last as long as
     /// a command runs or its reader reads: an attached command's stream, a
     /// `wait=true` or `wait=<s>` status while it waits, a logs stream, a
@@ -2272,6 +2277,17 @@ mod tests {
         }
         let sixteen: Vec<String> = (0..16).map(|i| format!("\"N{i}\"")).collect();
         assert!(Config::parse(&format!("{BASE}\nsecret_env_allow = [{}]\n", sixteen.join(", "))).is_ok());
+    }
+
+    #[test]
+    fn uploads_secret_check_is_a_bool_off_by_default() {
+        assert!(!Config::parse(BASE).unwrap().clients["assistant"].uploads_secret_check);
+        let on = Config::parse(&format!("{BASE}\nuploads_secret_check = true\n")).unwrap();
+        assert!(on.clients["assistant"].uploads_secret_check);
+        let off = Config::parse(&format!("{BASE}\nuploads_secret_check = false\n")).unwrap();
+        assert!(!off.clients["assistant"].uploads_secret_check);
+        let err = Config::parse(&format!("{BASE}\nuploads_secret_check = \"no\"\n")).unwrap_err();
+        assert!(err.contains("uploads_secret_check"), "{err}");
     }
 
     #[test]

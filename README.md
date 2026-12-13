@@ -6,9 +6,13 @@ hostside gives each client a Firecracker microVM of its own, on a Linux
 host you run. Here a *client* is one identity of the broker: your tooling,
 with a Unix socket of its own (`hostside-agent`, the program that is PID 1 in
 every guest, is not that). The machine has a disk and a toolchain and nothing worth
-stealing: no network card and, by default, no token or key. (An operator can
-deliberately let named environment variables of a command carry a credential
-into a guest, with `secret_env_allow`; SPEC.md describes it.) Data can reach
+stealing: no network card and, by default, no token or key. (The broker puts
+none there, and refuses a command whose arguments or environment hold a
+credential's shape. An operator can deliberately let named environment
+variables of a command carry a credential into a guest, with
+`secret_env_allow`. What a client uploads is taken as sent, and an operator
+can have uploads that hold a credential's shape refused, with
+`uploads_secret_check`; SPEC.md describes both.) Data can reach
 anything beyond the host in exactly three ways, and each one is a process on
 the host that checks, limits and records what goes through. The runner also
 keeps each guest's serial console in a file on the host, readable by root
@@ -302,8 +306,9 @@ Nothing in a request can move it to another client's sandboxes or caps.
   unit sees only its own directory (a drop-in on the client's units).
 - There is no TCP listener. An earlier version had one, with a bearer token
   each; a config with `kind = "tcp"` is refused by `--check-config`. The
-  secret-shape check still refuses those tokens' shape (`sbk_` and 43
-  base64url characters) in uploads, args and env.
+  secret-shape check still knows those tokens' shape (`sbk_` and 43
+  base64url characters): it is refused in args and env, and in an upload
+  from a client whose `uploads_secret_check` is on.
 
 ## Capabilities
 

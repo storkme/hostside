@@ -141,6 +141,16 @@ pub async fn start() -> H {
     start_with(|s| s).await
 }
 
+/// A config tweak: `uploads_secret_check = true` on one client, whose uploads are then refused
+/// for a secret shape. Every other client keeps the default (taken, and named in the audit).
+pub fn upload_check_on(client: &'static str) -> impl FnOnce(String) -> String {
+    move |s| {
+        let head = format!("[clients.{client}]\n");
+        assert_eq!(s.matches(&head).count(), 1, "{client}");
+        s.replacen(&head, &format!("{head}uploads_secret_check = true\n"), 1)
+    }
+}
+
 pub async fn start_with(tweak: impl FnOnce(String) -> String) -> H {
     start_inner(tweak, false, "").await
 }

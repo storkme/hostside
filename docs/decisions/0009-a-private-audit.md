@@ -65,9 +65,14 @@ of what was asked, kept somewhere a sandbox's content can't spread from.
 
 - Only the **top-level command** is recorded: `bash -lc "<string>"`
   records the string, not what it spawns.
-- Anything secret-shaped is already refused by the broker (env, args,
-  uploads) and so never stored; anything subtler would be, which is why the
-  audit stays on the host, in a file of the broker's, and expires.
+- Anything secret-shaped in env or args is already refused by the broker
+  and so never stored; anything subtler would be, which is why the
+  audit stays on the host, in a file of the broker's, and expires. (An
+  upload's contents are never stored. Since 2026-12-13 an upload is no
+  longer refused for a secret shape unless its client's
+  `uploads_secret_check` is on, and the row of one taken with a shape in it
+  keeps the shape's kind and, when it can be shown, its file, never the
+  value: SPEC.md, *The check on uploads*.)
 - Hostnames now rest on the host: in the audit for 30 days, and in the
   runner's record of a guest (`meta.json`, root's) until its next end or
   its delete. Root on the host can read both (not in scope, §3).

@@ -45,7 +45,8 @@ fn gauge(metrics: &str, client: &str) -> Option<i64> {
 
 #[tokio::test]
 async fn an_upload_taints_for_good_and_a_snapshot_carries_it() {
-    let h = start().await;
+    // With the upload check on, so there is a refused upload to show.
+    let h = start_with(upload_check_on("assistant")).await;
     let name = h
         .create("assistant", json!({"profile": "deps-npm", "persistent": true}))
         .await;

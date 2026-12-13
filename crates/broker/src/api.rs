@@ -1520,9 +1520,19 @@ async fn sandbox_op(
                 data.clone(),
                 app.cfg.limits.upload_unpacked_max_bytes,
             );
-            tokio::task::spawn_blocking(move || app2.secrets.check_targz(&d, cap))
-                .await
-                .map_err(|_| BrokerError::internal())??;
+            // By default an upload is taken with a secret shape in it, and its audit row names
+            // the first one found; a client with `uploads_secret_check` on is refused. The
+            // other checks are the same for both.
+            let check = a.uploads_secret_check;
+            let found: Option<rules::FoundShape> = tokio::task::spawn_blocking(move || {
+                if check {
+                    app2.secrets.check_targz(&d, cap).map(|()| None)
+                } else {
+                    app2.secrets.scan_targz(&d, cap)
+                }
+            })
+            .await
+            .map_err(|_| BrokerError::internal())??;
             // The body is in and checked. The sandbox's own turn is held only to judge the row
             // and record the taint. The exchange with the guest's agent, whose pace the guest
             // sets, is outside it: a stop, a delete, a revoke or the sweep's cut never waits
@@ -1577,7 +1587,16 @@ async fn sandbox_op(
             }).await;
             match r {
                 Ok(_) => {
-                    audit(ctx, meta, kind::FILES_PUT, None, { let mut d = serde_json::Map::new(); crate::audit::put(&mut d, "path", &put.path); d.insert("size".into(), json!(data.len())); Value::Object(d) });
+                    let mut d = serde_json::Map::new();
+                    crate::audit::put(&mut d, "path", &put.path);
+                    d.insert("size".into(), json!(data.len()));
+                    if let Some(f) = &found {
+                        crate::audit::put(&mut d, "secret_shape", &f.shape);
+                        if let Some(file) = &f.file {
+                            crate::audit::put(&mut d, "secret_shape_file", file);
+                        }
+                    }
+                    audit(ctx, meta, kind::FILES_PUT, None, Value::Object(d));
                     Ok(StatusCode::NO_CONTENT.into_response())
                 }
                 Err(e) => Err(e),

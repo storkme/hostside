@@ -169,7 +169,8 @@ async fn every_kind_has_its_row_and_none_holds_output_contents_or_env_values() {
 
 #[tokio::test]
 async fn a_refused_call_is_kept_by_its_code_alone() {
-    let h = start().await;
+    // Its uploads are refused for a secret shape: off by default.
+    let h = start_with(upload_check_on("chatbot-b")).await;
     let me = "chatbot-b";
     let name = h.create(me, json!({"profile": "github"})).await;
     let secret = a_secret();
@@ -793,5 +794,77 @@ async fn the_other_env_rules_still_apply_to_a_listed_name() {
         if !env.to_string().contains(&key) {
             assert_eq!(listed.status, unlisted.status, "{env:.60}");
         }
+    }
+}
+
+/// chatbot-a keeps the default (`uploads_secret_check` off); chatbot-b has it on.
+#[tokio::test]
+async fn an_upload_with_a_shape_is_taken_by_default_and_its_row_names_it() {
+    let h = start_with(upload_check_on("chatbot-b")).await;
+    let off = h.create("chatbot-a", json!({"profile": "deps-npm"})).await;
+    let on = h.create("chatbot-b", json!({"profile": "deps-npm"})).await;
+    let secret = a_secret();
+    let sent = format!("{{\"token\": \"{secret}\"}}\n");
+    let tree = targz(&[("package.json", &b"{}\n"[..]), ("src/config.json", sent.as_bytes())]);
+    // Taken from the client that keeps the default: as it was sent, nothing stripped, and the
+    // sandbox is tainted as by any upload.
+    let r = h.send("chatbot-a", &Req::new("PUT", &sb(&off, "/files")).gzip(tree.clone())).await;
+    assert_eq!(r.status, 204, "{}", String::from_utf8_lossy(&r.body));
+    {
+        let vm = h.vm_id(&off);
+        let f = h.fake.lock().unwrap();
+        assert_eq!(f.vms[&vm].ws.files["/work/sandbox/src/config.json"], sent.as_bytes(), "the guest has the file as sent");
+    }
+    assert!(h.sql::<bool>(&format!("SELECT tainted FROM sandboxes WHERE name = '{off}'")), "an upload taints");
+    let puts = of_kind(&h, "files_put");
+    let row = puts.iter().find(|r| r.client == "chatbot-a").expect("a files_put row");
+    assert_eq!(row.details["secret_shape"], json!("a GitHub token"));
+    assert_eq!(row.details["secret_shape_file"], json!("src/config.json"));
+    assert!(row.details.get("path").is_some() && row.details["size"].is_u64(), "{}", row.details);
+    assert!(!row.details.to_string().contains(&secret), "never the value");
+    // The same body from the client with the check on is refused, and its row is the code alone.
+    let r = h.send("chatbot-b", &Req::new("PUT", &sb(&on, "/files")).gzip(tree)).await;
+    assert_eq!((r.status, r.code().as_str()), (403, "broker_secret"));
+    assert!(r.json()["error"]["message"].as_str().unwrap().contains("(a GitHub token) in src/config.json"));
+    let refused = of_kind(&h, "files_put").into_iter().filter(|r| r.client == "chatbot-b").collect::<Vec<_>>();
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0].details, json!({"refused": "broker_secret"}));
+    assert!(!h.sql::<bool>(&format!("SELECT tainted FROM sandboxes WHERE name = '{on}'")), "a refused upload does not");
+    // A clean tar from the client that keeps the default: neither key.
+    let r = h
+        .send("chatbot-a", &Req::new("PUT", &sb(&off, "/files")).gzip(targz(&[("README.md", &b"fine\n"[..])])))
+        .await;
+    assert_eq!(r.status, 204, "{}", String::from_utf8_lossy(&r.body));
+    let clean = of_kind(&h, "files_put").into_iter().filter(|r| r.client == "chatbot-a").collect::<Vec<_>>();
+    assert_eq!(clean.len(), 2);
+    assert!(clean[1].details.get("secret_shape").is_none() && clean[1].details.get("secret_shape_file").is_none());
+    // A shape with no file to name (it is an entry's own name, which would be the value):
+    // the kind alone, and no file key at all.
+    let named = targz(&[(secret.as_str(), &b"{}\n"[..])]);
+    let r = h.send("chatbot-a", &Req::new("PUT", &sb(&off, "/files")).gzip(named)).await;
+    assert_eq!(r.status, 204, "{}", String::from_utf8_lossy(&r.body));
+    let rows = of_kind(&h, "files_put").into_iter().filter(|r| r.client == "chatbot-a").collect::<Vec<_>>();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[2].details["secret_shape"], json!("a GitHub token"));
+    assert!(rows[2].details.get("secret_shape_file").is_none(), "{}", rows[2].details);
+    assert!(!rows[2].details.to_string().contains(&secret), "never the value");
+    // Not gzip: refused, whatever the check.
+    let r = h.send("chatbot-a", &Req::new("PUT", &sb(&off, "/files")).gzip(b"not gzip".to_vec())).await;
+    assert_eq!((r.status, r.code().as_str()), (400, "broker_bad_request"));
+}
+
+#[tokio::test]
+async fn the_upload_default_does_not_lift_the_check_on_a_command() {
+    let h = start().await;
+    let name = h.create("chatbot-a", json!({"profile": "deps-npm"})).await;
+    // The secret in a command's args is refused, though the same client's uploads are not.
+    let r = h
+        .call("chatbot-a", "POST", &sb(&name, "/commands"), Some(json!({"command": "agent", "args": [a_secret()]})))
+        .await;
+    assert_eq!((r.status, r.code().as_str()), (403, "broker_secret"));
+    // And so is one in the command string, and one in its env.
+    for body in [json!({"command": a_secret()}), json!({"command": "agent", "env": {"TOKEN": a_secret()}})] {
+        let r = h.call("chatbot-a", "POST", &sb(&name, "/commands"), Some(body)).await;
+        assert_eq!((r.status, r.code().as_str()), (403, "broker_secret"));
     }
 }

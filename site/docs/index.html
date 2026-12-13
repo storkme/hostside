@@ -96,9 +96,13 @@
 host you run. Here a <em>client</em> is one identity of the broker: your tooling,
 with a Unix socket of its own (<code>hostside-agent</code>, the program that is PID 1 in
 every guest, is not that). The machine has a disk and a toolchain and nothing worth
-stealing: no network card and, by default, no token or key. (An operator can
-deliberately let named environment variables of a command carry a credential
-into a guest, with <code>secret_env_allow</code>; SPEC.md describes it.) Data can reach
+stealing: no network card and, by default, no token or key. (The broker puts
+none there, and refuses a command whose arguments or environment hold a
+credential's shape. An operator can deliberately let named environment
+variables of a command carry a credential into a guest, with
+<code>secret_env_allow</code>. What a client uploads is taken as sent, and an operator
+can have uploads that hold a credential's shape refused, with
+<code>uploads_secret_check</code>; SPEC.md describes both.) Data can reach
 anything beyond the host in exactly three ways, and each one is a process on
 the host that checks, limits and records what goes through. The runner also
 keeps each guest's serial console in a file on the host, readable by root

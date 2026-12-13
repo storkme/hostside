@@ -88,8 +88,12 @@ a guest boots): the packed directory over your client's upload cap
 (`upload_max_bytes`, `hostside status`): `the recipe directory packs to 40
 MiB, over your upload cap (32 MiB)`.
 
-What the broker refuses once the guest has booted: the upload is scanned
-for secret shapes as every upload is, and a file with one is
+What the broker may refuse once the guest has booted: the upload is scanned
+for secret shapes as every upload is. By default it is taken as it is, and
+its audit row names the kind of a shape found in it and, when it can be
+shown, the file. For a
+client whose `uploads_secret_check` is on (SPEC.md, *The check on
+uploads*), a file with one is
 `broker_secret`, whose message names the file under `.recipe/` (`upload
 contains a known secret shape (a GitHub token) in .recipe/files/config.json`).
 The build's sandbox is kept, and the build exits 1 ([cli.md](cli.md),

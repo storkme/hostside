@@ -53,8 +53,9 @@
 #                      into a bundle (a read-only disk) of a client of its own, and
 #                      is run in a guest there against the stand-in model API (phase
 #                      7 of the smoke test). Off by default; nothing reaches the
-#                      internet. (An upload by PUT /files would be refused: the broker
-#                      refuses what looks like a secret, and such a file holds some.)
+#                      internet. (A bundle, and not an upload by PUT /files: the file
+#                      is the operator's, and it holds text that looks like a secret,
+#                      which a client with uploads_secret_check on is refused.)
 #   HOSTSIDE_LIVE_CHECK      set to 1: after the smoke test, the dry run of
 #                      scripts/cap_live_check.py (the live check)
 #                      against this same stack, the stand-in in GitHub's
@@ -846,8 +847,10 @@ workspaces_max = 3
 
 # HS-90 part 2 (cap_smoke.py's Phase 10): the command-line client's `environment build` runs as this client. One kept place, so a
 # failed build's sandbox holds it and a second build is refused by the cap; two environments and three workspaces are what a build on
-# another peaks at (the two environments and the build's sandbox).
+# another peaks at (the two environments and the build's sandbox). Its uploads are refused for a secret shape (off by default), so
+# Phase 10's case 4b has a refused recipe upload to show.
 [clients.recipebot]
+uploads_secret_check = true
 budget = "smoke"
 listen = { kind = "unix", path = "/run/hostside/recipebot/api.sock", uid = "root" }
 widen = "tighten-only"

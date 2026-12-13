@@ -278,7 +278,17 @@ fn what(r: &AuditRow) -> String {
             }
             out
         }
-        kind::FILES_PUT => format!("put {} ({} bytes)", text(&d["path"]), text(&d["size"])),
+        kind::FILES_PUT => {
+            let mut out = format!("put {} ({} bytes)", text(&d["path"]), text(&d["size"]));
+            // Taken with a secret shape in it (its client's `uploads_secret_check` is off, the default).
+            if let Some(shape) = d.get("secret_shape") {
+                out += &format!(", holding {}", text(shape));
+                if let Some(file) = d.get("secret_shape_file") {
+                    out += &format!(" in {}", text(file));
+                }
+            }
+            out
+        }
         kind::FILES_GET => format!("get {} ({} bytes)", text(&d["path"]), text(&d["size"])),
         kind::STREAM => {
             if let Some(u) = d.get("unix").filter(|v| !v.is_null()) {
@@ -748,6 +758,30 @@ mod tests {
         assert_eq!(what(&mk(json!({"protected": true, "was": false}))), "protected");
         assert_eq!(what(&mk(json!({"protected": false, "was": true}))), "unprotected");
         assert_eq!(what(&mk(json!({"protected": false, "was": true, "by": "control"}))), "unprotected (by control)");
+    }
+
+    #[test]
+    fn what_says_what_an_upload_held() {
+        let mk = |details: Value| AuditRow {
+            id: 1,
+            at: 0,
+            client: "bot".into(),
+            sandbox: Some("sw-bot-1".into()),
+            kind: kind::FILES_PUT.into(),
+            details,
+        };
+        assert_eq!(what(&mk(json!({"path": "/work/sandbox", "size": 2048}))), "put /work/sandbox (2048 bytes)");
+        assert_eq!(
+            what(&mk(json!({"path": "/work/sandbox", "size": 2048, "secret_shape": "a GitHub token", "secret_shape_file": "src/config.json"}))),
+            "put /work/sandbox (2048 bytes), holding a GitHub token in src/config.json"
+        );
+        // No file to name: the kind alone. A file's name is a client's string, and is escaped.
+        assert_eq!(
+            what(&mk(json!({"path": "/work", "size": 9, "secret_shape": "an AWS key"}))),
+            "put /work (9 bytes), holding an AWS key"
+        );
+        let odd = what(&mk(json!({"path": "/work", "size": 9, "secret_shape": "an AWS key", "secret_shape_file": "a\u{202e}b"})));
+        assert!(!odd.contains('\u{202e}'), "{odd:?}");
     }
 
     #[test]

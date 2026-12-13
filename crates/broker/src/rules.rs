@@ -1003,25 +1003,50 @@ fn invisible(c: char) -> bool {
     )
 }
 
+/// The first secret shape a scan of an upload found: its plain name, and the
+/// file it is in when the tar's headers place it in one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoundShape {
+    pub shape: String,
+    pub file: Option<String>,
+}
+
 impl Secrets {
     /// Scan a tar.gz upload without holding it unpacked: 1 MiB windows with an
     /// overlap, so a token split across reads is still seen. Refuses past `cap`
     /// decompressed bytes, so a gzip bomb is never expanded. The tar's entries
     /// are followed through the same windows, so the refusal can name the file
-    /// the shape is in (`tar_entries`).
+    /// the shape is in (`tar_entries`). For a client whose
+    /// `uploads_secret_check` is on.
     pub fn check_targz(&self, gz: &[u8], cap: u64) -> Result<(), BrokerError> {
+        self.scan(gz, cap, true).map(|_| ())
+    }
+
+    /// `check_targz` for a client whose `uploads_secret_check` is off (the
+    /// default): nothing is refused for a shape. The first one found is returned for the audit,
+    /// and the stream is still read to its end so the gzip and unpacked-size
+    /// refusals are unchanged.
+    pub fn scan_targz(&self, gz: &[u8], cap: u64) -> Result<Option<FoundShape>, BrokerError> {
+        self.scan(gz, cap, false)
+    }
+
+    /// The scan behind both. With `refuse`, the first match is refused at once.
+    /// Without it, the first match is remembered and the stream is read on
+    /// without matching again.
+    fn scan(&self, gz: &[u8], cap: u64, refuse: bool) -> Result<Option<FoundShape>, BrokerError> {
         const WIN: usize = 1 << 20;
         const OVERLAP: usize = 4096;
         let mut dec = flate2::read::MultiGzDecoder::new(gz);
         let mut buf = vec![0u8; WIN + OVERLAP];
         let (mut keep, mut total) = (0usize, 0u64);
         let mut entries = crate::tar_entries::Entries::new();
+        let mut found: Option<FoundShape> = None;
         loop {
             let n = dec
                 .read(&mut buf[keep..])
                 .map_err(|_| BrokerError::bad("upload is not a valid gzip stream"))?;
             if n == 0 {
-                return Ok(());
+                return Ok(found);
             }
             total += n as u64;
             if total > cap {
@@ -1035,9 +1060,17 @@ impl Secrets {
             let start = total - end as u64;
             entries.feed(&buf[keep..end]);
             entries.forget_before(start);
-            if let Some(m) = self.all.find(&buf[..end]) {
-                let file = entries.file_at(start + m.start() as u64).and_then(|n| self.shown(n));
-                return Err(self.refusal(&buf[..end], "upload", file));
+            if found.is_none() {
+                if let Some(m) = self.all.find(&buf[..end]) {
+                    let file = entries.file_at(start + m.start() as u64).and_then(|n| self.shown(n));
+                    if refuse {
+                        return Err(self.refusal(&buf[..end], "upload", file));
+                    }
+                    let shape = self
+                        .leftmost(&buf[..end])
+                        .map_or_else(|| "a secret shape".to_string(), |s| s.name.clone());
+                    found = Some(FoundShape { shape, file: file.map(str::to_string) });
+                }
             }
             keep = end.min(OVERLAP);
             buf.copy_within(end - keep..end, 0);
@@ -1673,6 +1706,46 @@ mod tests {
         assert_eq!(e.message, format!("upload contains a known secret shape (an AWS key){REFUSED}"));
         // A tar.gz with no shape is taken, as before.
         assert!(s.check_targz(&tree(&[("src/config.json", &b"{}\n"[..])]), 1 << 20).is_ok());
+    }
+
+    #[test]
+    fn scan_targz_finds_the_first_shape_and_names_its_file() {
+        let s = secrets();
+        let ghp = join(&["gh", "p_", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"]);
+        // A clean tar: nothing found.
+        assert_eq!(s.scan_targz(&tree(&[("README.md", &b"fine\n"[..])]), 1 << 20).unwrap(), None);
+        // A shape in a named file: its plain name, the same one the refusal uses.
+        let t = tree(&[("package.json", &b"{}\n"[..]), ("src/config.json", format!("{{\"token\": \"{ghp}\"}}\n").as_bytes())]);
+        assert_eq!(
+            s.scan_targz(&t, 1 << 20).unwrap(),
+            Some(FoundShape { shape: "a GitHub token".into(), file: Some("src/config.json".into()) })
+        );
+        // Not a tar: the shape is found, and no file is named.
+        let aws = join(&["AK", "IA", "IOSFODNN7EXAMPLE "]);
+        assert_eq!(
+            s.scan_targz(&gz(format!("aws={aws}").as_bytes()), 1 << 20).unwrap(),
+            Some(FoundShape { shape: "an AWS key".into(), file: None })
+        );
+        // Two files each holding a shape: the first one's file, in the archive's order.
+        let t = tree(&[("b.json", ghp.as_bytes()), ("a.json", ghp.as_bytes())]);
+        assert_eq!(s.scan_targz(&t, 1 << 20).unwrap().unwrap().file.as_deref(), Some("b.json"));
+        // The same across reads: a shape, more than a window of other bytes, then a shape
+        // in a later file. The first is the one kept.
+        let t = tree(&[("first.json", ghp.as_bytes()), ("pad", &vec![b'.'; 3 << 20][..]), ("last.json", ghp.as_bytes())]);
+        assert_eq!(s.scan_targz(&t, 8 << 20).unwrap().unwrap().file.as_deref(), Some("first.json"));
+        // A shape near the start, then more than the cap: the cap still applies.
+        // The shape is in the first read, which is well inside the cap.
+        let t = tree(&[("f", ghp.as_bytes()), ("g", &vec![0u8; 4 << 20][..])]);
+        assert_eq!(s.scan_targz(&t, 2 << 20).unwrap_err().code, "broker_too_large");
+        // check_targz on the same input still refuses at the shape, as before.
+        assert_eq!(s.check_targz(&t, 2 << 20).unwrap_err().code, "broker_secret");
+        // Not gzip: refused as before.
+        assert_eq!(s.scan_targz(b"not gzip", 1 << 20).unwrap_err().code, "broker_bad_request");
+        // A whole gzip member holding a shape, then bytes that are no gzip stream: the scan
+        // reads on past the shape, so the broken stream is still refused.
+        let mut broken = gz(format!("aws={aws}").as_bytes());
+        broken.extend_from_slice(b"not a second gzip member");
+        assert_eq!(s.scan_targz(&broken, 1 << 20).unwrap_err().code, "broker_bad_request");
     }
 
     /// A move from one profile to another, as a profile change makes it: the new one named and

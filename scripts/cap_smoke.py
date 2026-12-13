@@ -3600,8 +3600,8 @@ def smoke_real_cli(cap_sock_path, model):
         def g(script, **kw):
             return guest(cap_sock_path, name, script, **kw)
 
-        # The CLI is a file of the client's bundle, a read-only disk at /opt/bundle (the operator's: the broker
-        # refuses an upload that holds what looks like a secret, and a native CLI's file does).
+        # The CLI is a file of the client's bundle, a read-only disk at /opt/bundle (the operator's; and a native
+        # CLI's file holds what looks like a secret, which a client with uploads_secret_check on cannot upload).
         code, out, err = g("ls -l /opt/bundle/claude | awk '{print \"size=\" $5}'; mount | grep ' /opt/bundle ' | head -n 1")
         print(f"     bundle: {out!r}", flush=True)
         cwd = "/work/sandbox"
@@ -4563,7 +4563,8 @@ def smoke_environment_build(sock_path, hostside_bin, image_sha256):
             # The save did not take it: free the one kept place, so the later cases do not fail on broker_quota for the wrong reason.
             safe_delete(sock_path, kept)
 
-        # ---- 4b. A recipe the broker's upload scan refuses: a secret shape in a file. The shape is made here, at run time.
+        # ---- 4b. A recipe the broker's upload scan refuses: a secret shape in a file, from a client whose uploads_secret_check is on
+        # (this phase's client has it on in scripts/kvm_proof.sh; it is off by default). The shape is made here, at run time.
         token = "ghp" + "_" + ("Ab1Cd2Ef3G" * 4)[:36]
         secret = make("secret", {**hello_files(), "files/config.json": ('{"note": "' + token + '"}\n', 0o644)})
         rc, out, err = hs(["--json", "environment", "build", "recipe-hello", secret])

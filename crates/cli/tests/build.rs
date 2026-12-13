@@ -49,7 +49,12 @@ fn program(h: &H, argv0: &str, p: Program) {
 }
 
 async fn with_environments(n: u32) -> H {
-    let h = start_with(|c| c.replacen("max_persistent = 2\n", &format!("max_persistent = 2\nenvironments_max = {n}\n"), 1)).await;
+    with_environments_and(n, |c| c).await
+}
+
+/// `with_environments`, with one more change to the config.
+async fn with_environments_and(n: u32, more: impl FnOnce(String) -> String) -> H {
+    let h = start_with(|c| more(c.replacen("max_persistent = 2\n", &format!("max_persistent = 2\nenvironments_max = {n}\n"), 1))).await;
     // The fake's default program exits 3; the build's `rm` and its script succeed.
     // A health that names an image, so an environment's `stale` is `false`, not `null`.
     h.fake.lock().unwrap().image = Some("a".repeat(64));
@@ -339,10 +344,11 @@ async fn a_refused_put_keeps_the_sandbox_as_it_was() {
     assert_eq!(hs(&sock, &["environment", "ls"]).await.stdout, "no environments\n");
 }
 
-/// A file with a secret's shape is refused at the upload, naming it under `.recipe/`.
+/// For a client whose `uploads_secret_check` is on, a file with a secret's shape is refused at
+/// the upload, naming it under `.recipe/`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_secret_in_the_recipe_is_refused_at_the_upload_and_the_box_is_kept() {
-    let h = with_environments(1).await;
+    let h = with_environments_and(1, upload_check_on("assistant")).await;
     let sock = h.sock("assistant");
     // A GitHub token's shape, from pieces.
     let token = format!("{}_{}", "ghp", "a1B2".repeat(9));

@@ -549,7 +549,9 @@ hostside then reads it, <code>GET …/commands/ID?wait=20</code>, again until it
 so a recipe directory the disk beneath holds does not merge with this
 one.</li>
 <li>The upload (<code>upload</code>): <code>PUT …/files?cwd=/work</code>, one tar.gz whose
-entries are under <code>.recipe/</code>. It is scanned as every upload is: a file
+entries are under <code>.recipe/</code>. It is scanned as every upload is. For a
+client whose <code>uploads_secret_check</code> is on (SPEC.md, <em>The check on
+uploads</em>; it is off by default), a file
 with a secret's shape is <code>broker_secret</code>, and its message names the
 file under <code>.recipe/</code>, which is the recipe directory (<code>hostside: broker_secret: upload contains a known secret shape (a GitHub token) in .recipe/files/config.json; refused (nothing was stripped) [HTTP 403]</code>).</li>
 <li><code>setup</code> (<code>setup</code>): the command <code>/work/.recipe/&lt;setup&gt;</code>, with no

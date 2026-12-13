@@ -183,7 +183,7 @@ The sandbox user has passwordless `sudo`. That is deliberate: the boundary is th
 
 ### What goes in is checked
 
-By default, uploads, command arguments and environment variables that contain something shaped like a well-known credential are refused, so a token is not placed in a sandbox by mistake. An operator can list environment variable names per client, `secret_env_allow`, whose values a command may carry. Everything in that sandbox can read such a value and it can leave by any open profile, so its protection is the key's own spend limit and revocation.
+By default, command arguments and environment variables that contain something shaped like a well-known credential are refused, so a token is not placed in a sandbox by mistake. An operator can list environment variable names per client, `secret_env_allow`, whose values a command may carry. Everything in that sandbox can read such a value and it can leave by any open profile, so its protection is the key's own spend limit and revocation. Uploads are scanned for the same shapes and taken as sent: a repository's test fixtures and documentation often hold made-up credentials, which the check cannot tell from real ones. The first shape found is written into the upload's audit row, and an operator can have one client's uploads refused instead, `uploads_secret_check = true`.
 
 ### What is kept about it
 

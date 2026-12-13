@@ -6,7 +6,8 @@
 //! A request is recorded as sent, except a string in its query or JSON body
 //! with a secret's shape (the refusal scenarios send a made-up token), which
 //! is recorded as [`SECRET_SENT`]: a file holding a token's shape is refused in
-//! an upload, so the repository could not be uploaded to a sandbox (HS-32).
+//! an upload from a client whose `uploads_secret_check` is on, so the
+//! repository could not be uploaded to such a client's sandbox (HS-32).
 //! The test still sends the token, and the refusal it gets is recorded in
 //! full. A client that replays a recorded request sends its own made-up value
 //! there. A binary body (`body_b64`, an upload) is kept whole: base64 can
@@ -196,7 +197,9 @@ fn real_config(s: String) -> String {
             "timeout_max_ms = 1800000\nextend_max_ms = 600000",
         );
     let real = |l: &&str| !l.starts_with("profiles.docs") && !l.starts_with("profiles.open");
-    s.lines().filter(real).collect::<Vec<_>>().join("\n")
+    // `uploads_secret_check` is off by default; it is on here so the refusals fixture keeps the
+    // wire shape of an upload refused for a secret shape, which a client with it on will meet.
+    upload_check_on("assistant")(s.lines().filter(real).collect::<Vec<_>>().join("\n"))
 }
 
 async fn real_broker() -> H {

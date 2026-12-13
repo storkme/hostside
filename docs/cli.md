@@ -580,7 +580,9 @@ create's answer ends `create`, and `upload` begins with it. In order:
      so a recipe directory the disk beneath holds does not merge with this
      one.
    - The upload (`upload`): `PUT …/files?cwd=/work`, one tar.gz whose
-     entries are under `.recipe/`. It is scanned as every upload is: a file
+     entries are under `.recipe/`. It is scanned as every upload is. For a
+     client whose `uploads_secret_check` is on (SPEC.md, *The check on
+     uploads*; it is off by default), a file
      with a secret's shape is `broker_secret`, and its message names the
      file under `.recipe/`, which is the recipe directory (`hostside:
      broker_secret: upload contains a known secret shape (a GitHub token)

@@ -7,7 +7,7 @@ The design assumes that **the code in a sandbox is hostile**. Not buggy: steered
 | the code in a sandbox cannot | because |
 |---|---|
 | **Reach the host or another sandbox** | It runs in a virtual machine of its own, with a disk of its own and no network device. Its only links to the host are virtual sockets answered by three processes that parse everything and trust nothing it says. |
-| **Get hold of a credential** | By default none is placed in it (an operator may exempt named environment variables of a command, and then owns that key's risk). Upstream credentials live in one process on the host, and tokens that process mints are used there and never returned. The Firecracker proof ends by searching the guest's files and processes, and the gateway's log, metrics and audit, for any token: there is none. |
+| **Get hold of a credential** | By default the broker places none in it (an operator may exempt named environment variables of a command, and then owns that key's risk; what a client uploads is taken as sent, and an operator may have uploads that hold text shaped like a credential refused). Upstream credentials live in one process on the host, and tokens that process mints are used there and never returned. The Firecracker proof ends by searching the guest's files and processes, and the gateway's log, metrics and audit, for any token: there is none. |
 | **Reach an address you did not allow** | Connections are asked for by hostname and matched against the sandbox's list on the host. Every address a name resolves to must be public: a name that points at your LAN or the host itself is refused even when it is on the list. |
 | **Pass as another sandbox or client** | Identity is never something a caller says. It is which socket a connection arrived on and which user the kernel reports at the other end. Each sandbox's helpers run as a user of their own; headers that claim an identity are stripped, and refused if they arrive anyway. |
 | **Use more than its share** | CPUs, memory, disk and lifetime are fixed from outside. Every capability has limits in flight, per minute and per day, and clients share CPU budgets you set. |
@@ -49,7 +49,7 @@ A useful way to read a design is to ask what each part's compromise would cost.
 
 | suppose an attacker controls | then they hold |
 |---|---|
-| **The code in a sandbox**<br>the expected case | That sandbox's disk, the hostnames on its current profile, and its grants within their limits. Not the host, not another sandbox, not a credential. |
+| **The code in a sandbox**<br>the expected case | That sandbox's disk, the hostnames on its current profile, and its grants within their limits. Not the host, not another sandbox, not a credential of the host's. |
 | **Your agent's tooling**<br>a client of the broker | That client's sandboxes. It can choose among the profiles and grants the config names for that client. It cannot write a new scope, raise a limit, reach another client's sandboxes, or pass its group's budget. |
 | **A tool behind a capability** | Whatever that tool holds itself, and the trust of the sandboxes that call it. Nothing of the gateway's. |
 | **The gateway** | Every upstream credential: the GitHub App's key, and with it everything the App is installed on, at the App's own permissions. So where you install the App, and with what permissions, is the outer wall. |

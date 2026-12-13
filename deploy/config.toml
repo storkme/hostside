@@ -145,6 +145,13 @@ profiles.deps-e2e = { allow = ["archive.ubuntu.com", "security.ubuntu.com", "reg
 # Exact, case-sensitive, at most 16. Everything in that sandbox can read the
 # value; protect it with the key's own spend limit and revocation (SPEC.md).
 # secret_env_allow = ["MODEL_API_KEY"]
+# Whether this client's uploads are refused when they hold a secret's shape
+# (the default: false). By default an upload is taken as sent and the first
+# shape found is written into its audit row: a repository's test fixtures and
+# docs examples often hold made-up credentials. true refuses such an upload
+# (broker_secret), for a client whose uploads should never hold a credential
+# (SPEC.md, *The check on uploads*).
+# uploads_secret_check = true
 # No allow-all profile for the assistant.
 
 # Two clients, sharing a uid and a budget: the broker tells

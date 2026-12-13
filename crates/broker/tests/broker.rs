@@ -1049,7 +1049,8 @@ async fn own_profiles_for_the_bot() {
 
 #[tokio::test]
 async fn files_round_trip_and_rules() {
-    let h = start().await;
+    // The secret-shape rule is on for this client's uploads: it is off by default.
+    let h = start_with(upload_check_on("assistant")).await;
     let open = h.create("assistant", json!({"profile": "open"})).await;
     let up = targz(&[("package.json", &b"{}\n"[..])]);
     let put = |name: &str, q: &str| sb(name, &format!("/files{q}"));
@@ -1215,7 +1216,7 @@ async fn a_git_archive_upload_is_taken() {
 
 #[tokio::test]
 async fn an_upload_with_a_secret_names_the_file_and_the_shape() {
-    let h = start().await;
+    let h = start_with(upload_check_on("assistant")).await;
     let name = h.create("assistant", json!({"profile": "deps-npm"})).await;
     let put = sb(&name, "/files");
     // A secret in a nested file: the refusal says which file and which kind of

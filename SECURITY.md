@@ -25,6 +25,11 @@ not, though a better way to close one is welcome as an issue.
   live in one process on the host. An operator can deliberately let named
   environment variables of a command carry a credential into a guest
   (`secret_env_allow`, SPEC.md), and then owns that key's risk ([site/security.html](site/security.html), *What a sandbox cannot do*).
+  It does not stop a client uploading one: an upload is taken as sent, and
+  its audit row names a credential's shape found in it. An operator can have
+  a client's uploads that hold a credential's shape refused instead
+  (`uploads_secret_check`, SPEC.md). A credential a client uploads is in
+  that sandbox's workspace.
 - It defends one client's sandboxes from another client: identity is the Unix
   socket a caller connects to, as the kernel reports it, so there is no key
   to leak ([site/security.html](site/security.html), *The boundary*).

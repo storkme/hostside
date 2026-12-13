@@ -67,6 +67,15 @@
 #                      index.crates.io through its proxy (CONNECT 200, counted granted). Needs a route out of the container to the
 #                      real internet. Without it the guest still asks for the two names (and does reach them where the container has a
 #                      route); only the checks that they were reached are left out, and the phase says so.
+#   HOSTSIDE_PROOF_STATE_DIR  an absolute path to a directory on the host: the runner's state (its images, jails and every
+#                      guest disk: /var/lib/hostside-runner in the container) is kept on that directory's filesystem and
+#                      not in the container's own. For running the proof, or a held stack, on a filesystem to be tried
+#                      (one that clones a copy, for example). The run gets a new directory of its own there,
+#                      proof-<UTC time>-<pid>, which docker makes as root; its name is printed at the start. It is
+#                      LEFT THERE afterwards with what the run wrote, root's files: this script removes nothing from the
+#                      directory given. The path holds only the characters A-Z a-z 0-9 . _ / + - (no spaces) and no
+#                      . or .. or empty (//) component. The inner script prints the filesystem type it found, set or
+#                      not.
 #   HOSTSIDE_HOLD            set to 1: the held-open mode, a local stack to develop a consumer
 #                      against (docs/cap.md, *A local stack to develop a consumer
 #                      against*). The stack is set up as usual (the same stand-in code
@@ -454,6 +463,8 @@ run_inner() {
              /var/lib/mock-github/repos \
              /run/hostside/nocap /run/hostside/captest \
              /run/hostside/bundlebot /run/hostside/daemonbot /run/hostside/envbot /run/hostside/recipebot /run/hostside/control
+    state_fs=$(stat -f -c %T /var/lib/hostside-runner 2>/dev/null) || state_fs="unknown (stat -f failed)"
+    echo "proof: the runner's state is on a filesystem of type $state_fs"
 
     install -m 0755 -o 0 -g 0 /host/fc/firecracker-v1.18.0-x86_64 /opt/hostside-runner/firecracker
     install -m 0755 -o 0 -g 0 /host/fc/jailer-v1.18.0-x86_64 /opt/hostside-runner/jailer
@@ -2327,6 +2338,41 @@ print("ok" if len(b) <= 16384 and first in (b"-----BEGIN RSA " + b"PRIVATE KEY--
     if [ -n "$hold_lc_set" ]; then LC_ALL=$hold_lc_was; else unset LC_ALL; fi
 fi
 
+# HOSTSIDE_PROOF_STATE_DIR: the runner's state on a directory of the host's (the header says why and what is left).
+# The character check runs under LC_ALL=C, as HOSTSIDE_HOLD_DIR's does: a range in a pattern follows the locale otherwise.
+state_dir_chars_ok() {
+    local LC_ALL=C
+    case "$1" in
+        *[!A-Za-z0-9._/+-]*) return 1 ;;
+    esac
+    return 0
+}
+state_args=()
+if [ -n "${HOSTSIDE_PROOF_STATE_DIR:-}" ]; then
+    case "$HOSTSIDE_PROOF_STATE_DIR" in
+        /*) ;;
+        *) echo "kvm_proof.sh: HOSTSIDE_PROOF_STATE_DIR must be an absolute path to a directory (got '$HOSTSIDE_PROOF_STATE_DIR')" >&2; exit 1 ;;
+    esac
+    if ! state_dir_chars_ok "$HOSTSIDE_PROOF_STATE_DIR"; then
+        echo "kvm_proof.sh: HOSTSIDE_PROOF_STATE_DIR may hold only the characters A-Z a-z 0-9 . _ / + - (no spaces)" >&2; exit 1
+    fi
+    case "/$HOSTSIDE_PROOF_STATE_DIR/" in
+        */./*|*/../*) echo "kvm_proof.sh: HOSTSIDE_PROOF_STATE_DIR may hold no . or .. component" >&2; exit 1 ;;
+    esac
+    case "$HOSTSIDE_PROOF_STATE_DIR" in
+        *//*) echo "kvm_proof.sh: HOSTSIDE_PROOF_STATE_DIR may hold no empty component (//)" >&2; exit 1 ;;
+    esac
+    if [ ! -d "$HOSTSIDE_PROOF_STATE_DIR" ]; then
+        echo "kvm_proof.sh: HOSTSIDE_PROOF_STATE_DIR is not a directory: $HOSTSIDE_PROOF_STATE_DIR" >&2; exit 1
+    fi
+    state_run="${HOSTSIDE_PROOF_STATE_DIR%/}/proof-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+    if [ -e "$state_run" ] || [ -L "$state_run" ]; then
+        echo "kvm_proof.sh: $state_run exists already: nothing of another run's is written over" >&2; exit 1
+    fi
+    echo "kvm_proof.sh: the runner's state for this run is kept in $state_run (left there afterwards, root's files)"
+    state_args=(-v "$state_run:/var/lib/hostside-runner")
+fi
+
 exec docker run --rm \
     --cgroupns=private \
     --security-opt seccomp=unconfined \
@@ -2348,6 +2394,7 @@ exec docker run --rm \
     -v "$ROOT/scripts:/host/scripts:ro" \
     ${HOSTSIDE_CLAUDE_BIN:+-v "$HOSTSIDE_CLAUDE_BIN:/host/claude:ro"} \
     ${hold_args[@]+"${hold_args[@]}"} \
+    ${state_args[@]+"${state_args[@]}"} \
     -e HOSTSIDE_LIVE_CHECK \
     -e HOSTSIDE_LIVE_CHECK_ARGS \
     -e HOSTSIDE_PROOF_FILES_UNDER \

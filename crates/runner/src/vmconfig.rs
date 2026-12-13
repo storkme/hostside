@@ -82,7 +82,12 @@ pub fn boot_args_with(opts: &BootOpts) -> String {
     // keyboard, and `i8042.dumbkbd` alone (the kernel only reads from the keyboard) takes that away; `noaux` and
     // `nomux` skip a mouse port and a multiplexer that Firecracker's controller does not have.
     // `reboot=k` does not depend on them: the reset is a write to the controller's port.
-    let mut parts: Vec<String> = "console=ttyS0 reboot=k panic=1 i8042.noaux i8042.nomux i8042.dumbkbd \
+    //
+    // `loglevel=5`: the kernel writes only its warnings and worse to the console. Every byte written there leaves
+    // the VM (the serial port is emulated), and the boot's information lines, some 290 of them, were about half a
+    // second of a boot on a nested machine. They are in the guest's own `dmesg` while it runs. `quiet` (errors and
+    // worse) measured 0.02 s faster and would hide the kernel's warnings as well.
+    let mut parts: Vec<String> = "console=ttyS0 loglevel=5 reboot=k panic=1 i8042.noaux i8042.nomux i8042.dumbkbd \
          ro root=/dev/vda init=/usr/local/bin/sb-agent \
          sb.work=/dev/vdb sb.port=2500 sb.proxy=1080 sb.bridge=127.0.0.1:1080 sb.cid=2"
         .split_whitespace()
@@ -150,7 +155,7 @@ mod tests {
         assert!(v.get("logger").is_none());
         assert_eq!(
             boot_args(),
-            "console=ttyS0 reboot=k panic=1 i8042.noaux i8042.nomux i8042.dumbkbd ro root=/dev/vda init=/usr/local/bin/sb-agent sb.work=/dev/vdb sb.port=2500 sb.proxy=1080 sb.bridge=127.0.0.1:1080 sb.cid=2"
+            "console=ttyS0 loglevel=5 reboot=k panic=1 i8042.noaux i8042.nomux i8042.dumbkbd ro root=/dev/vda init=/usr/local/bin/sb-agent sb.work=/dev/vdb sb.port=2500 sb.proxy=1080 sb.bridge=127.0.0.1:1080 sb.cid=2"
         );
     }
 
@@ -165,7 +170,7 @@ mod tests {
         let args = boot_args_with(&opts);
         assert_eq!(
             args,
-            "console=ttyS0 reboot=k panic=1 i8042.noaux i8042.nomux i8042.dumbkbd ro root=/dev/vda init=/usr/local/bin/sb-agent sb.work=/dev/vdb sb.port=2500 sb.proxy=1080 sb.bridge=127.0.0.1:1080 sb.cid=2 sb.bundle=/dev/vdc sb.daemon=/opt/bundle/bot-daemon sb.cap=1081"
+            "console=ttyS0 loglevel=5 reboot=k panic=1 i8042.noaux i8042.nomux i8042.dumbkbd ro root=/dev/vda init=/usr/local/bin/sb-agent sb.work=/dev/vdb sb.port=2500 sb.proxy=1080 sb.bridge=127.0.0.1:1080 sb.cid=2 sb.bundle=/dev/vdc sb.daemon=/opt/bundle/bot-daemon sb.cap=1081"
         );
         let vm = vm_config_with(slot, 1, 1024, &opts);
         let v: serde_json::Value = serde_json::from_str(&to_json(&vm)).unwrap();

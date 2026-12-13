@@ -564,7 +564,10 @@ read as they ended.
 
 *Since HS-57 (2026-12-09).* `GET /v1/sandboxes/{name}/console` is the
 sandbox's serial console as the host keeps it: what the guest's kernel and
-init wrote to it, the boot's lines and a crash's last words. The runner
+init wrote to it, the boot's lines and a crash's last words. The kernel
+writes its warnings and errors there, not its boot's information lines (it
+boots at `loglevel=5`; those lines are in the guest's own `dmesg` while it
+runs). The runner
 keeps the most recent `console_keep_bytes` of it (1 MiB; docs/runner.md),
 and that is all a read can have. It is the guest's content: served to the
 sandbox's own client alone, never logged (by the broker or the runner),
@@ -573,7 +576,7 @@ boot daemon to it as one line (`daemon exited: status 3`, or `killed by signal 9
 never a byte of its output.
 
 ```
-{"stream": "console", "data": "[    0.000000] Linux version 6.1.141 …\n"}
+{"stream": "console", "data": "hostside-agent: [+44 ms] listening on vsock port 2500; ready\n"}
 {"stream": "console", "data": "Kernel panic - not syncing: sysrq triggered crash\n"}
 {"cut": true}
 ```

@@ -563,14 +563,17 @@ read as they ended.</p>
 <h3 id="the-console">The console</h3>
 <p><em>Since HS-57 (2026-12-09).</em> <code>GET /v1/sandboxes/{name}/console</code> is the
 sandbox's serial console as the host keeps it: what the guest's kernel and
-init wrote to it, the boot's lines and a crash's last words. The runner
+init wrote to it, the boot's lines and a crash's last words. The kernel
+writes its warnings and errors there, not its boot's information lines (it
+boots at <code>loglevel=5</code>; those lines are in the guest's own <code>dmesg</code> while it
+runs). The runner
 keeps the most recent <code>console_keep_bytes</code> of it (1 MiB; docs/runner.md),
 and that is all a read can have. It is the guest's content: served to the
 sandbox's own client alone, never logged (by the broker or the runner),
 never in a notice, never in the audit. The guest's agent writes the end of the
 boot daemon to it as one line (<code>daemon exited: status 3</code>, or <code>killed by signal 9</code>),
 never a byte of its output.</p>
-<pre tabindex="0"><code class="language-json"><span class="hl-punct">{</span><span class="hl-key">"stream"</span><span class="hl-punct">:</span> <span class="hl-string">"console"</span><span class="hl-punct">,</span> <span class="hl-key">"data"</span><span class="hl-punct">:</span> <span class="hl-string">"[    0.000000] Linux version 6.1.141 …\n"</span><span class="hl-punct">}</span>
+<pre tabindex="0"><code class="language-json"><span class="hl-punct">{</span><span class="hl-key">"stream"</span><span class="hl-punct">:</span> <span class="hl-string">"console"</span><span class="hl-punct">,</span> <span class="hl-key">"data"</span><span class="hl-punct">:</span> <span class="hl-string">"hostside-agent: [+44 ms] listening on vsock port 2500; ready\n"</span><span class="hl-punct">}</span>
 <span class="hl-punct">{</span><span class="hl-key">"stream"</span><span class="hl-punct">:</span> <span class="hl-string">"console"</span><span class="hl-punct">,</span> <span class="hl-key">"data"</span><span class="hl-punct">:</span> <span class="hl-string">"Kernel panic - not syncing: sysrq triggered crash\n"</span><span class="hl-punct">}</span>
 <span class="hl-punct">{</span><span class="hl-key">"cut"</span><span class="hl-punct">:</span> <span class="hl-keyword">true</span><span class="hl-punct">}</span>
 </code></pre>

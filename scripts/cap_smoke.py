@@ -478,8 +478,8 @@ def smoke_console_after_crash(sock_path, other_sock_path=None, broker_log=None, 
 
         st, text, last = console_of(sock_path, name)
         check(
-            "its console while it runs: the kernel's boot and the agent's lines, then {\"cut\": false}",
-            st == 200 and "Linux version" in text and "hostside-agent:" in text and last == {"cut": False},
+            "its console while it runs: the agent's lines and none of the kernel's boot information (it boots at loglevel=5), then {\"cut\": false}",
+            st == 200 and "Linux version" not in text and "hostside-agent:" in text and last == {"cut": False},
             f"HTTP {st} last={last} bytes={len(text)}",
         )
         st, tail, last = console_of(sock_path, name, "tail_bytes=64")
@@ -495,6 +495,37 @@ def smoke_console_after_crash(sock_path, other_sock_path=None, broker_log=None, 
                 st == 404 and isinstance(err, dict) and err.get("error", {}).get("code") == "broker_not_found",
                 f"HTTP {st} {err}",
             )
+
+        # The level itself, by three kernel messages the guest's root writes: a warning, an information line, a
+        # warning. The console takes the warnings; once the second is there, the information line would have been
+        # written before it. All of it is in the guest's own log, for its ordinary user.
+        code, _, err = guest(
+            sock_path,
+            name,
+            "echo '<4>hostside-proof: a warning' > /dev/kmsg && echo '<6>hostside-proof: information' > /dev/kmsg"
+            " && echo '<4>hostside-proof: the last warning' > /dev/kmsg",
+            sudo=True,
+        )
+        for _ in range(50):
+            st, leveled, last = console_of(sock_path, name)
+            if st != 200 or "hostside-proof: the last warning" in leveled:
+                break
+            time.sleep(0.1)
+        check(
+            "kernel messages at the warning level reach the console, and one at the information level does not",
+            code == 0
+            and st == 200
+            and "hostside-proof: a warning" in leveled
+            and "hostside-proof: the last warning" in leveled
+            and "hostside-proof: information" not in leveled,
+            f"exit {code} err={err!r} HTTP {st} last={last}",
+        )
+        code, out, err = guest(sock_path, name, "dmesg | grep -q 'Linux version' && dmesg | grep -q 'hostside-proof: information'")
+        check(
+            "the guest's own dmesg, read by its ordinary user, has the kernel's first boot line and the information message",
+            code == 0,
+            f"exit {code} out={out!r} err={err!r}",
+        )
 
         # Its own root crashes the kernel, a second after the detached command's answer.
         st, d = call(
@@ -589,7 +620,7 @@ def smoke_console_across_resume(sock_path):
         boots = BOOT_LINE.findall(text)
         check(
             "its console begins with the runner's boot line, one of them",
-            st == 200 and text.startswith("hostside-runner: boot at ") and len(boots) == 1 and "Linux version" in text,
+            st == 200 and text.startswith("hostside-runner: boot at ") and len(boots) == 1 and "hostside-agent:" in text,
             f"HTTP {st} last={last} boots={boots} starts={text[:60]!r}",
         )
 
@@ -628,11 +659,11 @@ def smoke_console_across_resume(sock_path):
         st, text, last = console_of(sock_path, name)
         marks = [m.start() for m in BOOT_LINE.finditer(text)]
         panic = text.find("sysrq triggered crash")
-        second_boot = text.find("Linux version", marks[1]) if len(marks) == 2 else -1
+        second_boot = text.find("hostside-agent:", marks[1]) if len(marks) == 2 else -1
         check(
             "its console after the resume: the panic, then the runner's second boot line, then the new boot",
             st == 200 and len(marks) == 2 and 0 <= panic < marks[1] < second_boot and last == {"cut": False},
-            f"HTTP {st} last={last} boot_lines_at={marks} panic_at={panic} second_linux_at={second_boot}",
+            f"HTTP {st} last={last} boot_lines_at={marks} panic_at={panic} second_agent_at={second_boot}",
         )
     finally:
         if name:
@@ -3820,8 +3851,8 @@ def smoke_environments(sock_path, image_sha256):
         st, text_a, last_a = console_of(sock_path, A)
         text_a_before = text_a
         check(
-            "its console is still served, with the kernel's boot and the agent's lines and {\"cut\": false} (as phase 1b requires): the guest is the environment's disk, and the runner has it (until its logs_until)",
-            st == 200 and "Linux version" in text_a and "hostside-agent:" in text_a and last_a == {"cut": False},
+            "its console is still served, with the agent's lines and {\"cut\": false} (as phase 1b requires): the guest is the environment's disk, and the runner has it (until its logs_until)",
+            st == 200 and "hostside-agent:" in text_a and last_a == {"cut": False},
             f"HTTP {st} {len(text_a)} bytes last={last_a}",
         )
         st, sb = call(sock_path, "GET", f"/v1/sandboxes/{A}")
@@ -3968,7 +3999,7 @@ def smoke_environments(sock_path, image_sha256):
         st, text_a, last_a = console_of(sock_path, A)
         check(
             "the first build sandbox's console is still served after its disk was replaced (the runner deleted it, keeping the console)",
-            st == 200 and "Linux version" in text_a and "hostside-agent:" in text_a and last_a == {"cut": False} and text_a == text_a_before,
+            st == 200 and "hostside-agent:" in text_a and last_a == {"cut": False} and text_a == text_a_before,
             f"HTTP {st} {len(text_a)} bytes (before {len(text_a_before)}) last={last_a} equal={text_a == text_a_before}",
         )
         st, sb = call(sock_path, "GET", f"/v1/sandboxes/{A2}")
@@ -4020,7 +4051,7 @@ def smoke_environments(sock_path, image_sha256):
         st, text_a2, last_a2 = console_of(sock_path, A2)
         check(
             "the console of the sandbox the deleted environment's disk was made from is still served",
-            st == 200 and "Linux version" in text_a2 and "hostside-agent:" in text_a2 and last_a2 == {"cut": False},
+            st == 200 and "hostside-agent:" in text_a2 and last_a2 == {"cut": False},
             f"HTTP {st} {len(text_a2)} bytes last={last_a2}",
         )
         st, one = call(sock_path, "GET", f"/v1/environments/{E2}")

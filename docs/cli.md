@@ -237,7 +237,7 @@ hostside kill sw-dev-1 "$id" --signal INT
 ```
 
 **`console BOX [--tail SIZE]`**: the sandbox's serial console, as the host
-keeps it: the kernel's and the boot's lines, and a crash's last words, across
+keeps it: the kernel's warnings and errors, the boot's lines, and a crash's last words, across
 a persistent sandbox's resumes (each boot begun by a line
 `hostside-runner: boot at <time>`). It is read once, not followed: at most the most recent part the host keeps (1 MiB
 by default), or its last `SIZE` bytes. It answers while the sandbox runs,

@@ -131,7 +131,7 @@ image itself (<code>build.sh</code>): the files must keep their owners (setuid
 <code>sudo</code>, <code>shadow</code>), which only root can untar.</p>
 <h2 id="the-boot">The boot</h2>
 <p>The kernel's command line, as the runner writes it:</p>
-<pre tabindex="0"><code>console=ttyS0 reboot=k panic=1 i8042.noaux i8042.nomux i8042.dumbkbd
+<pre tabindex="0"><code>console=ttyS0 loglevel=5 reboot=k panic=1 i8042.noaux i8042.nomux i8042.dumbkbd
 ro root=/dev/vda init=/usr/local/bin/sb-agent
 sb.work=/dev/vdb sb.port=2500 sb.proxy=1080 sb.bridge=127.0.0.1:1080 sb.cid=2
 sb.cap=1081 sb.bundle=/dev/vdc sb.daemon=/opt/bundle/agent-daemon
@@ -142,6 +142,16 @@ measured on a nested machine spends 0.4 to 0.5 s between finding the keyboard co
 and registering the keyboard; <code>i8042.dumbkbd</code> alone (the kernel only reads from the keyboard) takes that away, and
 <code>i8042.noaux</code> and <code>i8042.nomux</code> skip a mouse port and a multiplexer the controller does not have. <code>reboot=k</code> does not
 depend on them: the reset is a write to the controller's port.</p>
+<p><code>loglevel=5</code> has the kernel write only its warnings and worse to the console. Every byte written there leaves the VM
+(the serial port is emulated), and the boot's information lines, some 290 of them, were about half a second of a boot
+on a nested machine. They are in the guest's own <code>dmesg</code> while it runs, for its ordinary user too. A panic is written
+whatever the level.</p>
+<p>A boot that goes well still writes about ten kernel lines, and none of them means a fault. On the machine this was
+measured on they were two <code>PCI:</code> lines (a guest has no PCI bus), <code>check access for rdinit=/init failed: -2, ignoring</code>
+(the kernel looks for an initramfs's <code>/init</code> before it mounts the root, and there is none), and the host CPU's
+firmware and mitigation warnings. What the level costs is the trace of a kernel that hangs before it runs init: the
+console then holds the warnings and no line saying how far the boot got, and there is no guest to read <code>dmesg</code> in. In
+a guest that runs, its root can raise the level (<code>dmesg -n 7</code>).</p>
 <p>Every key is also read as <code>hostside.&lt;name&gt;</code> (<code>hostside.work</code>, ...), which wins when both are given. The runner of this
 release still passes the <code>sb.*</code> names and <code>init=/usr/local/bin/sb-agent</code> (in the image, <code>sb-agent</code> is a link to
 <code>hostside-agent</code>), so that an image of the last release boots too; both go in the release after the rename.</p>
@@ -213,6 +223,10 @@ cannot outlive its agent.</p>
 Firecracker process to <code>ready</code> <strong>0.95 to 1.39 s</strong> (cold caches are the
 slow end); Firecracker RSS at <code>ready</code> 74 MB; <code>halt</code> to the process's exit
 64 to 118 ms, exit code 0.</p>
+<p>The kernel's command line has since gained the three <code>i8042.*</code> words and <code>loglevel=5</code>. On the same kind of machine
+on 2026-12-13 (1 vCPU, 512 MiB): kernel to init 0.18 s (one boot, from the guest's <code>dmesg</code>; the console no longer
+holds that line). A resume through the broker, request to answer, took 1.32 s before the two, about 0.9 s with the
+<code>i8042.*</code> words and 0.36 s with both (medians of ten, each step timed in turns against the one before it).</p>
 <h2 id="the-protocol">The protocol</h2>
 <p>One vsock port (<code>sb.port</code>), one connection per operation. The agent
 <strong>obeys the host alone</strong>: a connection from any CID but <code>sb.cid</code> is closed

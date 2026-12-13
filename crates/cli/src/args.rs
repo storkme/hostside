@@ -578,8 +578,8 @@ pub enum Commands {
 
     #[command(
         about = "The sandbox's serial console: what its kernel and boot wrote, kept by the host",
-        long_about = "The sandbox's serial console as the host keeps it: the kernel's and the \
-                      boot's lines, and a crash's last words. Its most recent part, at most \
+        long_about = "The sandbox's serial console as the host keeps it: the kernel's warnings and \
+                      errors, the boot's lines, and a crash's last words. Its most recent part, at most \
                       what the host keeps of one (console_keep_bytes), or its last SIZE bytes \
                       (`--tail 4K`). It is read once, not followed. It answers while the \
                       sandbox runs, while it is stopped, and for a while after it ends and is \

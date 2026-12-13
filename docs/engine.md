@@ -78,7 +78,7 @@ image itself (`build.sh`): the files must keep their owners (setuid
 The kernel's command line, as the runner writes it:
 
 ```
-console=ttyS0 reboot=k panic=1 i8042.noaux i8042.nomux i8042.dumbkbd
+console=ttyS0 loglevel=5 reboot=k panic=1 i8042.noaux i8042.nomux i8042.dumbkbd
 ro root=/dev/vda init=/usr/local/bin/sb-agent
 sb.work=/dev/vdb sb.port=2500 sb.proxy=1080 sb.bridge=127.0.0.1:1080 sb.cid=2
 sb.cap=1081 sb.bundle=/dev/vdc sb.daemon=/opt/bundle/agent-daemon
@@ -101,6 +101,18 @@ measured on a nested machine spends 0.4 to 0.5 s between finding the keyboard co
 and registering the keyboard; `i8042.dumbkbd` alone (the kernel only reads from the keyboard) takes that away, and
 `i8042.noaux` and `i8042.nomux` skip a mouse port and a multiplexer the controller does not have. `reboot=k` does not
 depend on them: the reset is a write to the controller's port.
+
+`loglevel=5` has the kernel write only its warnings and worse to the console. Every byte written there leaves the VM
+(the serial port is emulated), and the boot's information lines, some 290 of them, were about half a second of a boot
+on a nested machine. They are in the guest's own `dmesg` while it runs, for its ordinary user too. A panic is written
+whatever the level.
+
+A boot that goes well still writes about ten kernel lines, and none of them means a fault. On the machine this was
+measured on they were two `PCI:` lines (a guest has no PCI bus), `check access for rdinit=/init failed: -2, ignoring`
+(the kernel looks for an initramfs's `/init` before it mounts the root, and there is none), and the host CPU's
+firmware and mitigation warnings. What the level costs is the trace of a kernel that hangs before it runs init: the
+console then holds the warnings and no line saying how far the boot got, and there is no guest to read `dmesg` in. In
+a guest that runs, its root can raise the level (`dmesg -n 7`).
 
 Every key is also read as `hostside.<name>` (`hostside.work`, ...), which wins when both are given. The runner of this
 release still passes the `sb.*` names and `init=/usr/local/bin/sb-agent` (in the image, `sb-agent` is a link to
@@ -175,6 +187,11 @@ cannot outlive its agent.
 Firecracker process to `ready` **0.95 to 1.39 s** (cold caches are the
 slow end); Firecracker RSS at `ready` 74 MB; `halt` to the process's exit
 64 to 118 ms, exit code 0.
+
+The kernel's command line has since gained the three `i8042.*` words and `loglevel=5`. On the same kind of machine
+on 2026-12-13 (1 vCPU, 512 MiB): kernel to init 0.18 s (one boot, from the guest's `dmesg`; the console no longer
+holds that line). A resume through the broker, request to answer, took 1.32 s before the two, about 0.9 s with the
+`i8042.*` words and 0.36 s with both (medians of ten, each step timed in turns against the one before it).
 
 ## The protocol
 

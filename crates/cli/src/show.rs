@@ -110,9 +110,12 @@ fn names(v: Option<&Value>) -> Option<String> {
     Some(if a.is_empty() { "(none)".into() } else { a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ") })
 }
 
-/// `in 4m30s` for a running sandbox's expiry, `-` for none.
+/// When this sandbox next goes away by itself, as `in 4m30s`, or `-` for never: the session's
+/// `expires_at` when it has one (a running sandbox stops then), else the kept disk's
+/// `snapshot.expires_at` (a kept, stopped sandbox is deleted then).
 fn expiry(v: &Value) -> String {
-    match v.get("expires_at").and_then(Value::as_str) {
+    let t = v.get("expires_at").and_then(Value::as_str).or_else(|| v.get("snapshot")?.get("expires_at")?.as_str());
+    match t {
         Some(t) => when(t),
         None => "-".into(),
     }
@@ -663,6 +666,36 @@ mod tests {
         assert_eq!(line(&st(json!({"environments": 1}), json!({"environments_max": 2}))).as_deref(), Some("environments 1 of 2"));
         assert_eq!(line(&st(json!({"environments": 0}), json!({"environments_max": null}))).as_deref(), Some("environments 0 (none allowed)"));
         assert_eq!(line(&st(json!({}), json!({}))), None, "a broker that does not count them: no line");
+    }
+
+    #[test]
+    fn ls_expires_is_the_sessions_expiry_else_the_kept_disks_else_none() {
+        let soon = "2099-01-01T00:00:00Z";
+        // A running sandbox: the session's expiry.
+        let running = json!({"name": "sw-a-1", "status": "running", "expires_at": soon,
+            "snapshot": null});
+        assert_eq!(expiry(&running), when(soon), "running: the session's expiry");
+        // A kept, stopped sandbox: no session expiry, the kept disk's. This is the bug.
+        let kept = json!({"name": "sw-dev-4", "status": "stopped", "persistent": true, "expires_at": null,
+            "snapshot": {"size_bytes": 1024u64, "expires_at": soon}});
+        assert_eq!(expiry(&kept), when(soon), "kept and stopped: the kept disk's expiry");
+        // A kept, stopped sandbox whose disk has no expiry: `-`.
+        let kept_forever = json!({"name": "sw-dev-5", "status": "stopped", "persistent": true,
+            "expires_at": null, "snapshot": {"size_bytes": 1024u64, "expires_at": null}});
+        assert_eq!(expiry(&kept_forever), "-");
+        // A stopped sandbox with no snapshot object: `-`.
+        let no_snapshot = json!({"name": "sw-dev-6", "status": "stopped", "expires_at": null});
+        assert_eq!(expiry(&no_snapshot), "-");
+        let no_snapshot_key = json!({"name": "sw-dev-6", "status": "stopped", "expires_at": null, "snapshot": null});
+        assert_eq!(expiry(&no_snapshot_key), "-");
+        // Both set (the broker does not send that): the session's wins.
+        let both = json!({"name": "sw-a-2", "status": "running", "expires_at": soon,
+            "snapshot": {"size_bytes": 1024u64, "expires_at": "2098-01-01T00:00:00Z"}});
+        assert_eq!(expiry(&both), when(soon), "both set: the session's expiry");
+        // The table's EXPIRES cell is the same value: the kept row shows its disk's expiry.
+        let t = sandboxes(&json!({"sandboxes": [kept.clone()]}));
+        let cell = t.lines().nth(1).unwrap();
+        assert!(cell.contains(&when(soon)), "{t}");
     }
 
     #[test]

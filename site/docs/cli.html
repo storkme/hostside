@@ -188,7 +188,11 @@ SPEC.md, <em>Profiles that compose</em>).</p>
 names alone, one per line, for scripts and completions (<code>for b in $(hostside ls -q)</code>). <code>show</code> of a sandbox made from an environment has a line
 <code>environment  rust-base@7</code>: the environment and the build it copied. A
 sandbox on several profiles shows them joined by <code>+</code>, sorted, in <code>ls</code>'s
-<code>PROFILE</code> column and <code>show</code>'s <code>profile</code> line (<code>deps-rust+github</code>).</p>
+<code>PROFILE</code> column and <code>show</code>'s <code>profile</code> line (<code>deps-rust+github</code>).
+<code>ls</code>'s <code>EXPIRES</code> is when the sandbox next goes away by itself: a running one
+stops then, and a kept, stopped one is deleted then (its kept disk's expiry).
+<code>-</code> means it has no expiry; a kept disk with none can still be reclaimed
+under disk pressure (SPEC.md, <em>Sweep</em>).</p>
 <pre tabindex="0"><code class="language-sh">hostside ls
 hostside ls -q
 hostside show sw-dev-1

@@ -144,6 +144,10 @@ ls -q)`). `show` of a sandbox made from an environment has a line
 `environment  rust-base@7`: the environment and the build it copied. A
 sandbox on several profiles shows them joined by `+`, sorted, in `ls`'s
 `PROFILE` column and `show`'s `profile` line (`deps-rust+github`).
+`ls`'s `EXPIRES` is when the sandbox next goes away by itself: a running one
+stops then, and a kept, stopped one is deleted then (its kept disk's expiry).
+`-` means it has no expiry; a kept disk with none can still be reclaimed
+under disk pressure (SPEC.md, *Sweep*).
 
 ```sh
 hostside ls

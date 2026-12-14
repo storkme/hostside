@@ -774,11 +774,13 @@ use tokio::io::AsyncReadExt as _;
 
 const HELPER_BIN: &str = "/usr/local/bin/hostside-pty";
 
+#[cfg(target_os = "linux")]
 fn pty_bin() -> &'static str {
     env!("CARGO_BIN_EXE_hostside-pty")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg(target_os = "linux")]
 async fn a_shell_through_the_broker() {
     let h = start().await;
     let sock = h.sock("assistant");

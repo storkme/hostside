@@ -1630,6 +1630,7 @@ fn sparse_recipe(gib: u64) -> PathBuf {
 }
 
 /// The bytes the process has asked `read` for so far (`rchar` of its /proc io file).
+#[cfg(target_os = "linux")]
 fn rchar(pid: u32) -> u64 {
     std::fs::read_to_string(format!("/proc/{pid}/io"))
         .ok()
@@ -1639,6 +1640,7 @@ fn rchar(pid: u32) -> u64 {
 
 /// Spawns a build of `d` with no broker (the recipe is read first), and waits until it has read
 /// a few MiB: no fixed sleep.
+#[cfg(target_os = "linux")]
 async fn spawn_reading(d: &Path) -> tokio::process::Child {
     let mut cmd = tokio::process::Command::new(bin());
     cmd.arg("--sock").arg("/nonexistent/api.sock").args(["--json", "environment", "build", "rust-web", path(d)]).env_remove("HOSTSIDE_SOCK");
@@ -1653,6 +1655,7 @@ async fn spawn_reading(d: &Path) -> tokio::process::Child {
     c
 }
 
+#[cfg(target_os = "linux")]
 async fn ended_within(c: tokio::process::Child, secs: u64) -> (Option<i32>, Value, String) {
     let o = tokio::time::timeout(Duration::from_secs(secs), c.wait_with_output()).await.expect("the build ended within the time").unwrap();
     let out = String::from_utf8_lossy(&o.stdout).into_owned();
@@ -1662,6 +1665,7 @@ async fn ended_within(c: tokio::process::Child, secs: u64) -> (Option<i32>, Valu
 /// N1: a signal while the recipe is read ends the build within a piece's time: exit 130, step
 /// `recipe`, nothing made.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg(target_os = "linux")]
 async fn a_signal_while_the_recipe_is_read_ends_the_read() {
     let d = sparse_recipe(16);
     let c = spawn_reading(&d).await;
@@ -1678,6 +1682,7 @@ async fn a_signal_while_the_recipe_is_read_ends_the_read() {
 /// exit 130 at `recipe`. Which line ends it, the first's or the second's, is a race between
 /// the read's end and the second signal, and either is right.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg(target_os = "linux")]
 async fn a_second_signal_while_the_recipe_is_read_ends_it_at_once() {
     let d = sparse_recipe(16);
     let c = spawn_reading(&d).await;
@@ -1694,6 +1699,7 @@ async fn a_second_signal_while_the_recipe_is_read_ends_it_at_once() {
 /// N15: the second-signal arm of `build()`, reached each time: both futures become ready once
 /// the process has read 8 MiB of the recipe. It answers with `interrupted again`, at `recipe`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg(target_os = "linux")]
 async fn both_signals_while_the_recipe_is_read_reach_the_second_signals_arm() {
     use hostside_client::build::{self, Outcome, Progress, Step};
     struct Lines(Vec<String>);

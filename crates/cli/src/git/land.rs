@@ -905,6 +905,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn lock_retries_interruption() {
         const CHILD: &str = "HS_LAND_FLOCK_TEST";
         static SIGNALED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

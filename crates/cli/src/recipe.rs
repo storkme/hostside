@@ -354,6 +354,16 @@ fn readlink_at(dir: RawFd, name: &[u8]) -> std::io::Result<Vec<u8>> {
     }
 }
 
+/// The calling thread's `errno`: glibc/musl call it `__errno_location`, macOS `__error`.
+#[cfg(target_os = "linux")]
+unsafe fn errno_ptr() -> *mut libc::c_int {
+    unsafe { libc::__errno_location() }
+}
+#[cfg(target_os = "macos")]
+unsafe fn errno_ptr() -> *mut libc::c_int {
+    unsafe { libc::__error() }
+}
+
 /// The names in an open directory, read through a duplicate of `dir` (the one `closedir` closes,
 /// so `dir` stays open; the duplicate shares `dir`'s read offset, which is fine because each
 /// directory is listed once); an error part-way is an error, not a shorter list.
@@ -372,13 +382,13 @@ fn list(dir: RawFd, cancel: &AtomicBool) -> std::io::Result<Vec<Vec<u8>>> {
     }
     let mut names = Vec::new();
     let result = loop {
-        unsafe { *libc::__errno_location() = 0 };
+        unsafe { *errno_ptr() = 0 };
         if cancel.load(Ordering::Relaxed) {
             break Err(std::io::Error::other("cancelled"));
         }
         let ent = unsafe { libc::readdir(d) };
         if ent.is_null() {
-            let errno = unsafe { *libc::__errno_location() };
+            let errno = unsafe { *errno_ptr() };
             break if errno == 0 { Ok(()) } else { Err(std::io::Error::from_raw_os_error(errno)) };
         }
         let name = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) }.to_bytes();
@@ -1591,6 +1601,7 @@ mod tests {
         assert_eq!(lines_of(&d), ["DIR/big: Permission denied (os error 13)"]);
     }
 
+    #[cfg(target_os = "linux")]
     fn peak_kib() -> u64 {
         let s = fs::read_to_string("/proc/self/status").unwrap();
         s.lines().find(|l| l.starts_with("VmHWM:")).and_then(|l| l.split_whitespace().nth(1)).and_then(|n| n.parse().ok()).unwrap()
@@ -1598,6 +1609,7 @@ mod tests {
 
     /// K3, K7: a sparse file is read in pieces: memory is the packed size, not the file's.
     #[test]
+    #[cfg(target_os = "linux")]
     fn a_large_sparse_file_is_read_in_pieces() {
         let d = scratch();
         v1(&d, 0o644, 0o755, "../setup.sh");
@@ -2105,6 +2117,7 @@ mod tests {
 
     /// The `read` calls this process has made (`syscr`). One `pread` of an open /proc/self/io
     /// each time, so a call of this costs exactly one read, which a caller takes off.
+    #[cfg(target_os = "linux")]
     fn syscr(f: &fs::File) -> u64 {
         use std::os::unix::fs::FileExt;
         let mut buf = [0u8; 512];
@@ -2115,6 +2128,7 @@ mod tests {
     /// N7: a `recipe.toml` one byte over the limit is refused with no byte of it read, and one at
     /// the limit is read. The count is the process's own, so the check runs alone in a child.
     #[test]
+    #[cfg(target_os = "linux")]
     fn an_oversized_recipe_toml_is_refused_with_no_bytes_read() {
         const CHILD: &str = "HS_RCHAR_CHILD";
         if let Ok(len) = std::env::var(CHILD) {

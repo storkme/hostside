@@ -1,6 +1,8 @@
 //! Direct integration tests for the `hostside-pty` binary: PTY shell relay,
 //! window resize, exit status, letting go of the terminal, timeouts, and stop
-//! signals.
+//! signals. The helper runs in the Linux sandbox image, so these tests are Linux-only.
+
+#![cfg(target_os = "linux")]
 
 #[path = "../src/frame.rs"]
 mod frame;

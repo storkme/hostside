@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# What CI runs, run here: the scrub check, the workspace's tests and the
-# guest agent's static build, exactly the `run:` steps of
+# What CI runs, run here: the scrub check, the workspace's tests, the
+# guest agent's static build and the macOS compile check, exactly the `run:` steps of
 # .github/workflows/test.yml.
 #
 #   scripts/ci_local.sh
@@ -16,7 +16,7 @@
 # unnoticed: a step that CI runs and this script does not (or the reverse)
 # stops it. Four steps are not repeated, each matched exactly: the toolchain
 # set-up (SETUP below; this script does not change your toolchain, it checks
-# that the musl target is installed and says how to add it if not), and the
+# that the musl and macOS targets are installed and says how to add it if not), and the
 # three steps that only make a CI run do less or mark it (CI_ONLY below:
 # reusing a merged pull request's passed run, skipping the Rust steps for a
 # docs-only change, and the `reusable` mark). This script runs every step, every time. Only `run:` lines are
@@ -41,7 +41,7 @@ set -uo pipefail
 
 cd "$(dirname "$0")/.." || exit 2
 
-SETUP="rustup toolchain install stable --profile minimal && rustup target add x86_64-unknown-linux-musl"
+SETUP="rustup toolchain install stable --profile minimal && rustup target add x86_64-unknown-linux-musl aarch64-apple-darwin"
 CI_ONLY=(
   "python3 scripts/ci_reuse.py"
   "scripts/ci_changes.sh"
@@ -54,6 +54,7 @@ STEPS=(
   "python3 -m unittest scripts/site/test_build.py"
   "cargo test --workspace --locked --profile ci"
   "cargo build --release --locked -p hostside-agent --target x86_64-unknown-linux-musl"
+  "cargo check -p hostside --target aarch64-apple-darwin --locked"
 )
 
 # The workflow's steps, one command a line. A multi-line step (`run: |`) is
@@ -85,10 +86,12 @@ if [ "$(id -u)" = 0 ]; then
   echo "ci_local: run as an unprivileged user (the gateway, the proxy and the capability front refuse root)" >&2
   exit 2
 fi
-if ! rustup target list --installed 2>/dev/null | grep -qx 'x86_64-unknown-linux-musl'; then
-  echo "ci_local: the musl target is not installed: rustup target add x86_64-unknown-linux-musl" >&2
-  exit 2
-fi
+for t in x86_64-unknown-linux-musl aarch64-apple-darwin; do
+  if ! rustup target list --installed 2>/dev/null | grep -qx "$t"; then
+    echo "ci_local: the $t target is not installed: rustup target add $t" >&2
+    exit 2
+  fi
+done
 
 commit=$(git rev-parse HEAD 2>/dev/null) || { echo "ci_local: not a git checkout" >&2; exit 2; }
 state() {

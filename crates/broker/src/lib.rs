@@ -124,6 +124,10 @@ pub struct App {
     /// Wait queue re-check interval (30 s unless a test sets it).
     #[cfg(feature = "test-hooks")]
     wait_recheck_ms: std::sync::atomic::AtomicU64,
+    /// The sweep's wait for its network reads before an idle stop
+    /// (`sweep::NETWORK_READ_WAIT` unless a test sets it).
+    #[cfg(feature = "test-hooks")]
+    network_read_ms: std::sync::atomic::AtomicU64,
     /// Pause one first queue admission for the lost-wake integration test.
     #[cfg(feature = "test-hooks")]
     wait_join_gate: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
@@ -132,6 +136,10 @@ pub struct App {
     /// The image each runner's health named at the sweep's last read of it (`runner_image`):
     /// absent until the first read, `None` for a runner that reports none.
     images: Mutex<HashMap<String, Option<String>>>,
+    /// The sweep's memory of each running session's network counts, by session id: the total
+    /// it saw at its last look before an idle stop (`sweep::looks`, HS-140). In memory alone,
+    /// pruned to the sessions the table has running.
+    counts_seen: Mutex<HashMap<String, u64>>,
     /// For the tests: the sweep's disk-pressure pass, having chosen an environment, says so on
     /// the first and waits for the second before it takes the lock.
     #[cfg(feature = "test-hooks")]
@@ -276,6 +284,14 @@ impl App {
         self.wait_recheck_ms.store(d.as_millis() as u64, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// For the tests: how long the sweep waits for its network reads before an idle
+    /// stop (`sweep::NETWORK_READ_WAIT`, 10 s, otherwise: a constant, no config key).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn set_network_read_wait(&self, d: Duration) {
+        self.network_read_ms.store(d.as_millis() as u64, std::sync::atomic::Ordering::SeqCst);
+    }
+
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub fn gate_wait_join(&self, reached: Arc<Notify>, release: Arc<Notify>) {
@@ -298,6 +314,15 @@ impl App {
         }
         #[cfg(not(feature = "test-hooks"))]
         WAIT_RECHECK_INTERVAL
+    }
+
+    pub(crate) fn network_read_wait(&self) -> Duration {
+        #[cfg(feature = "test-hooks")]
+        {
+            return Duration::from_millis(self.network_read_ms.load(std::sync::atomic::Ordering::SeqCst));
+        }
+        #[cfg(not(feature = "test-hooks"))]
+        sweep::NETWORK_READ_WAIT
     }
 
     #[cfg(feature = "test-hooks")]
@@ -359,6 +384,22 @@ impl App {
     /// The sweep's reading of a runner's health: its image, or none, replaces the last.
     pub(crate) fn set_runner_image(&self, runner: &str, image: Option<String>) {
         self.images.lock().unwrap_or_else(|e| e.into_inner()).insert(runner.to_string(), image);
+    }
+
+    /// The sweep's last look at a session's network counts (HS-140): `total` is kept as the
+    /// one seen now for session `sid`, and whether it rose since the last look. A first look
+    /// (the broker's start was since) has none to compare with, and a total above zero is a
+    /// rise then: an agent that used the network across the broker's restart is never stopped
+    /// by it, and one whose session used none is stopped as before.
+    pub(crate) fn note_counts_seen(&self, sid: &str, total: u64) -> bool {
+        let mut seen = self.counts_seen.lock().unwrap_or_else(|e| e.into_inner());
+        let last = seen.insert(sid.to_string(), total);
+        total > last.unwrap_or(0)
+    }
+
+    /// The sweep forgets the sessions it looked at that the table no longer has running.
+    pub(crate) fn forget_counts_seen_but(&self, running: &HashSet<String>) {
+        self.counts_seen.lock().unwrap_or_else(|e| e.into_inner()).retain(|sid, _| running.contains(sid));
     }
 
     /// `DELETE /v1/vms/{vm_id}` of an environment's disk (or one awaiting deletion) on its
@@ -532,6 +573,19 @@ impl App {
     pub(crate) fn touch(&self, id: i64) {
         if let Err(e) = self.db().touch(id, now()) {
             error!(error = %e, "touch");
+        }
+    }
+
+    /// The sweep's touch from a network read (`sweep::look`), for the session it read: nothing
+    /// once the row has stopped or taken another session meanwhile (`Db::touch_session`).
+    /// Whether the row was touched.
+    pub(crate) fn touch_session(&self, id: i64, sid: &str) -> bool {
+        match self.db().touch_session(id, sid, now()) {
+            Ok(done) => done,
+            Err(e) => {
+                error!(error = %e, "touch");
+                false
+            }
         }
     }
 
@@ -1941,9 +1995,12 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
         #[cfg(feature = "test-hooks")]
         wait_recheck_ms: std::sync::atomic::AtomicU64::new(30_000),
         #[cfg(feature = "test-hooks")]
+        network_read_ms: std::sync::atomic::AtomicU64::new(sweep::NETWORK_READ_WAIT.as_millis() as u64),
+        #[cfg(feature = "test-hooks")]
         wait_join_gate: Default::default(),
         env_locks: Default::default(),
         images: Default::default(),
+        counts_seen: Default::default(),
         #[cfg(feature = "test-hooks")]
         env_reclaim_gate: Default::default(),
     });

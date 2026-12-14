@@ -938,6 +938,18 @@ impl Db {
         Ok(())
     }
 
+    /// A touch for one session of a sandbox, made only while the row still runs it (the
+    /// sweep's touch from a network read, made under no row lock): `false` when the row stopped
+    /// or took another session meanwhile, and nothing was changed.
+    pub fn touch_session(&self, id: i64, sid: &str, now: i64) -> rusqlite::Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE sandboxes SET last_used = ?1, delete_warned = 0
+             WHERE id = ?2 AND session_id = ?3 AND status = 'running'",
+            params![now, id, sid],
+        )?;
+        Ok(n == 1)
+    }
+
     /// Running sandboxes and their vCPUs among `clients` (all if `None`),
     /// counting resumes in flight.
     pub fn active(&self, clients: Option<&[&str]>) -> rusqlite::Result<(i64, i64)> {

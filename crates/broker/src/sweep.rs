@@ -9,7 +9,7 @@ use crate::db::{Env, Row, LIVE};
 use crate::{end, month, runner, App};
 
 use rusqlite::params;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -254,7 +254,7 @@ async fn pass(app: &Arc<App>, now: i64) {
     for row in leftovers {
         app.after_stop(&row).await;
     }
-    running(app, now).await;
+    running(app, now, &answered).await;
     persistent(app, now).await;
     reclaim_disk(app, now, &healths, &freed).await;
     notices(app, now);
@@ -539,6 +539,143 @@ fn busy(app: &App, row: &Row) -> bool {
     app.db().running_count(row.id).unwrap_or(0) > 0
 }
 
+/// The use the broker does not see, as the runner's network counts of a running session give
+/// it (HS-140; the proxy's names too since the owner's decision of 2026-12-14, ~16:35Z): every
+/// network count the host keeps for the session, the proxy's names and the capability calls,
+/// granted and refused alike. The accepted cost: a process that keeps polling holds its
+/// sandbox to its deadline (SPEC.md, *Idle*).
+fn network_activity(n: &runner::Network) -> u64 {
+    summed(&n.caps) + summed(&n.names)
+}
+
+/// Every count of a counts list: the grants and the refusals. (A `warned` map, where a list
+/// has one, is a grant the name check let through under `log`, so already among the grants.)
+/// Whatever is not a whole count is 0: the list is the guest's choosing, read as the audit
+/// reads it.
+fn summed(counts: &Value) -> u64 {
+    granted(counts) + refused(counts)
+}
+
+/// The `granted` of every name of a counts list, summed.
+fn granted(counts: &Value) -> u64 {
+    counts
+        .as_object()
+        .map_or(0, |all| all.values().map(|c| c.get("granted").and_then(Value::as_u64).unwrap_or(0)).fold(0, u64::saturating_add))
+}
+
+/// Every refusal of a counts list, over its names and their words, summed.
+fn refused(counts: &Value) -> u64 {
+    counts
+        .as_object()
+        .map_or(0, |all| {
+            all.values()
+                .filter_map(|c| c.get("refused").and_then(Value::as_object))
+                .flat_map(|words| words.values().filter_map(Value::as_u64))
+                .fold(0, u64::saturating_add)
+        })
+}
+
+/// How long the sweep gives its network reads before the idle stops: one budget for them all
+/// in a pass (not one each), a short wait of its own and not the runner call's limit
+/// (`runner::CALL_TIMEOUT`, 180 s), since stalled reads must not hold up the stops and cuts
+/// behind it. A read not finished when it ends is given up on: no touch, its sandbox decided
+/// as before, and the log says once how many did not finish. (A constant, no config key; a
+/// test may shorten it: `App::set_network_read_wait`.)
+pub(crate) const NETWORK_READ_WAIT: Duration = Duration::from_secs(10);
+
+/// The sweep's looks at the network counts, at the start of the pass and before the idle stops
+/// (`running`): of every running row that is idle by its `last_used` (`eff_idle`), busy or not.
+/// A count that rose since the last look touches the row at once, busy or not, and logs it
+/// there: the touch is made when the rise is seen, not when the row's turn comes (a rise seen
+/// while a command runs is kept, though the row be busy then), and a touched row is no longer
+/// idle when the loop reads it under its lock, so it is not stopped, its network's deadline
+/// still checked there. The reads go at once, every candidate asked (there is no limit in
+/// flight: the candidates are bounded by the running sandboxes, and each then gets its read
+/// within the one `network_read_wait` all of them share, so none is stopped unread; a runner is
+/// asked about each of its idle guests whether or not one read stalls, its read being per
+/// guest), under no row lock. A read not finished when the budget ends is given up on (no
+/// touch; the row is decided as before). The counts are read at the start of the pass (SPEC.md,
+/// *Idle*): one that was flat at its read and rises while other reads wait is stopped all the
+/// same, as any idle rule may be.
+async fn looks(app: &Arc<App>, now: i64, running: &[Row], answered: &HashSet<String>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // Each candidate owned: a read holds its row, the app and `answered`, nothing borrowed
+    // from the list under a fresh lifetime (which the pass's `Send` check cannot see past).
+    let idle: Vec<Row> = running
+        .iter()
+        .filter(|row| {
+            let idle_secs = eff_idle(app, row);
+            idle_secs > 0 && now - row.last_used >= idle_secs
+        })
+        .cloned()
+        .collect();
+    let total = idle.len();
+    // How many reads came back, for the line that says how many did not.
+    let finished = Arc::new(AtomicUsize::new(0));
+    let by = tokio::time::Instant::now() + app.network_read_wait();
+    // All at once: of many reads a pass waits for the slowest within its one budget, not for
+    // their sum, and no candidate waits behind another for a place.
+    let reads = idle.into_iter().map(|row| {
+        let finished = finished.clone();
+        async move {
+            look(app, &row, answered).await;
+            finished.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let all = tokio::time::timeout_at(by, futures_util::future::join_all(reads)).await.is_ok();
+    let gave_up = if all { 0 } else { total - finished.load(Ordering::SeqCst) };
+    if gave_up > 0 {
+        warn!(reads = gave_up, of = total, wait_ms = app.network_read_wait().as_millis() as u64,
+              "sweep: network reads before the idle stops did not finish within the sweep's wait; those sandboxes are decided as before");
+    }
+}
+
+/// One read, of one sandbox's session: whether a sandbox about to be idle-stopped did work
+/// the broker does not see (HS-140). The runner is asked for the session's network counts, and
+/// any count that rose since the last look (`App::note_counts_seen`, kept per session in
+/// memory) is use: the row is touched here and now. The total seen is kept as the last look,
+/// risen or not. A boot daemon merely alive is not counted: a wedged one would hold its guest
+/// to its deadline. A runner that did not answer its list is not asked (`list` logged it). A
+/// row with no session or no guest to ask is not asked either, unlogged: there was nothing to
+/// ask. A read the runner refuses, or whose counts are not the running session's or were
+/// lost, says so in the log, one line per read, and the row is left to the loop as before.
+///
+/// The touch is for the session read (`App::touch_session`: one statement, on the row only
+/// while it still runs that session). The read waits on the runner under no row lock, and a
+/// late answer must touch neither a row that stopped meanwhile nor the new session of one that
+/// stopped and resumed: its `last_used` stays, and its `delete_warned` is not reset.
+async fn look(app: &App, row: &Row, answered: &HashSet<String>) {
+    let (Some(sid), Some(vm)) = (row.session_id.as_deref(), row.vm_id.as_deref()) else {
+        return;
+    };
+    let Some(r) = row.runner.as_deref().and_then(|name| app.runners_map().get(name)) else {
+        return;
+    };
+    if !answered.contains(&r.name) {
+        return;
+    }
+    match r.network(vm).await {
+        Ok(n) if n.live && !n.counts_lost => {
+            let total = network_activity(&n);
+            if app.note_counts_seen(sid, total) {
+                if app.touch_session(row.id, sid) {
+                    info!(sandbox = %row.name, counts = total, "sweep: network activity since the last look; touched, not stopped for idle");
+                } else {
+                    info!(sandbox = %row.name, counts = total, "sweep: network activity since the last look, but the row no longer runs the session read; not touched");
+                }
+            }
+        }
+        Ok(n) => {
+            warn!(sandbox = %row.name, live = n.live, counts_lost = n.counts_lost,
+                  "sweep: the runner's network counts are not the running session's; the idle stop goes on");
+        }
+        Err(e) => {
+            warn!(sandbox = %row.name, error = ?e,
+                  "sweep: the runner did not answer a network read before an idle stop; stopped as before");
+        }
+    }
+}
+
 /// The client's own idle stop threshold, else the sweep's. A client no longer
 /// in config gets the sweep's; `<= 0` disables idle stop for that sandbox.
 fn eff_idle(app: &App, row: &Row) -> i64 {
@@ -558,9 +695,18 @@ fn eff_open(app: &App, row: &Row) -> i64 {
     crate::profiles::now(&app.cfg, &row.client, &row.profile).limit
 }
 
-async fn running(app: &Arc<App>, now: i64) {
+async fn running(app: &Arc<App>, now: i64, answered: &HashSet<String>) {
     let s = &app.cfg.sweep;
     let running = rows(app, "status = 'running'", []);
+    // The sweep's memory of a session's network counts (`looks`) goes with the session.
+    let sessions: HashSet<String> = running.iter().filter_map(|r| r.session_id.clone()).collect();
+    app.forget_counts_seen_but(&sessions);
+    // The reads first, at the start of the pass and under no row lock. A rise touches its row
+    // at once, busy or not, so a touched row is no longer idle when the loop reads it under
+    // `hold`, and is not stopped. The loop is the idle rule itself, as before HS-140, and
+    // needs nothing from the reads: a row whose read did not finish or said nothing is idle
+    // as it was, and stopped as before.
+    looks(app, now, &running, answered).await;
     for row in running {
         let idle_secs = eff_idle(app, &row);
         let idle = idle_secs > 0 && now - row.last_used >= idle_secs;

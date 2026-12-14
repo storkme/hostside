@@ -17,8 +17,10 @@ fn network_path(name: &str) -> String {
 fn set_counts(h: &H, name: &str, names: Value, caps: Value) {
     let vm = h.vm_id(name);
     let mut f = h.fake.lock().unwrap();
-    f.names = names;
-    f.vms.get_mut(&vm).unwrap().next_caps = caps;
+    f.names = names.clone();
+    let vm = f.vms.get_mut(&vm).unwrap();
+    vm.next_names = names;
+    vm.next_caps = caps;
 }
 
 fn kept_network(h: &H, name: &str) -> Option<String> {

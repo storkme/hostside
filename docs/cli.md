@@ -208,6 +208,18 @@ environment keep default, `new --env NAME=VALUE` makes a throwaway and says
 so on stderr. `--keep --env` is sent and refused by the broker. Disk pressure
 can delete a kept workspace sooner (SPEC.md, *Sweep*).
 
+The idle stop comes when nothing has used the sandbox for `idle_secs` (10
+minutes in the example config; a client may have its own, and 0 turns the
+stop off). Use is a call you make on it by name, a command of its that runs,
+an upload, a `forward` or `shell` stream of its that moves (bytes either
+way), and the network its guest uses: every name the proxy grants or
+refuses and every capability call, as the host counts them. Before an idle
+stop the broker reads those counts and leaves a sandbox whose counts rose
+alone for another `idle_secs`; a process that keeps polling therefore holds
+its sandbox to its deadline. A boot daemon that is merely alive is not use,
+so a guest with one and nothing else is stopped at its idle time (SPEC.md,
+*Idle*).
+
 With `--environment`, a flag you give replaces the environment's default for
 it, and some go together (SPEC.md, *A create from an environment*):
 `--keep [DURATION]` and `--no-keep` take nothing of the default's keeping;
@@ -1352,7 +1364,8 @@ What it costs and what to know:
 - **The shell lasts as long as the sandbox's session**: at its expiry the
   guest stops, and the shell with it. `hostside extend` moves the expiry.
   The idle stop does not end it: the helper is a running command, and a
-  sandbox with one is not idle (SPEC.md, *Idle*).
+  sandbox with one is not idle (SPEC.md, *Idle*); what the shell sends and
+  receives on its stream is use too.
 - A `--timeout` is the helper's command's: at it the helper is killed, and
   the shell is hung up (SIGHUP, as when a terminal closes; a program that
   ignores SIGHUP runs on until the session ends).

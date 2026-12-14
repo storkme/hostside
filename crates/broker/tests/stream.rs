@@ -6,8 +6,6 @@
 mod common;
 use common::*;
 
-/// Headroom past a sweep threshold, so a clock step back under load cannot leave it uncrossed.
-const SLACK: i64 = 30;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -544,10 +542,75 @@ async fn client_closed_stream_with_silent_guest_releases_long_call_slot() {
     srv.join().unwrap();
 }
 
-/// F-9: Guest-to-client bytes on `/stream` do not refresh `last_used` (only
-/// client-to-guest bytes count as use), so a noisy guest cannot defeat `idle_secs`.
+/// HS-140: guest→client bytes on `/stream` refresh `last_used` too, under the relay's one
+/// 30 s throttle (F-9, which kept them from it, is taken back): the broker does not see what
+/// crosses a stream, so a stream that moves is use, whichever way the bytes go.
 #[tokio::test]
-async fn guest_bytes_alone_do_not_refresh_last_used() {
+async fn guest_bytes_refresh_last_used_too() {
+    let h = start().await;
+    let name = h.create("assistant", json!({"persistent": true})).await;
+
+    let tcp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = tcp_listener.local_addr().unwrap().port();
+    let (send_tx, send_rx) = std::sync::mpsc::channel::<()>();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let srv = std::thread::spawn(move || {
+        let (mut s, _) = tcp_listener.accept().unwrap();
+        for _ in 0..2 {
+            let _ = send_rx.recv();
+            let _ = s.write_all(b"noisy-guest");
+        }
+        let _ = done_rx.recv();
+    });
+
+    let mut s = open_stream(&h, "assistant", &sb(&name, &format!("/stream?port={port}"))).await;
+    let mut buf = [0u8; 11];
+
+    // Backdate last_used by 500s, then have the guest push bytes with zero client writes.
+    let stale = hostsided::now() - 500;
+    h.sql_exec(
+        "UPDATE sandboxes SET last_used = ?1 WHERE name = ?2",
+        rusqlite::params![stale, &name],
+    );
+    send_tx.send(()).unwrap();
+    s.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"noisy-guest");
+    let after_guest_bytes: i64 =
+        h.sql(&format!("SELECT last_used FROM sandboxes WHERE name = '{name}'"));
+    assert!(
+        after_guest_bytes > stale,
+        "guest→client bytes refresh last_used ({after_guest_bytes} > {stale})"
+    );
+
+    // So a stream whose guest sends is use: nine minutes on the sandbox is not idle, where
+    // the backdated row would have had it stopped.
+    h.sweep(9 * 60).await;
+    assert_eq!(h.status_of(&name), "running", "not idle since the guest's bytes");
+
+    // Within 30 s, more guest bytes are throttled, as the client's are: one touch a stream,
+    // whichever way the bytes went.
+    h.sql_exec(
+        "UPDATE sandboxes SET last_used = ?1 WHERE name = ?2",
+        rusqlite::params![stale, &name],
+    );
+    send_tx.send(()).unwrap();
+    s.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"noisy-guest");
+    let throttled: i64 =
+        h.sql(&format!("SELECT last_used FROM sandboxes WHERE name = '{name}'"));
+    assert_eq!(throttled, stale, "the same 30 s throttle");
+
+    let _ = done_tx.send(());
+    srv.join().unwrap();
+}
+
+/// The sweep decides an idle stop on the row as it stands once its read of the runner's counts
+/// is over, not on the row it listed before (HS-140, round 3): a `/stream`'s touch takes no lock
+/// (Q-35), so bytes that cross while the read waits move `last_used` before the sweep takes the
+/// row's lock, and the row it reads under it is no longer idle: not stopped (round 5: the read
+/// is made under no row lock, before the loop that holds each row).
+#[tokio::test]
+async fn guest_bytes_during_the_sweeps_network_read_keep_an_idle_sandbox_running() {
     let h = start().await;
     let name = h.create("assistant", json!({"persistent": true})).await;
 
@@ -561,30 +624,34 @@ async fn guest_bytes_alone_do_not_refresh_last_used() {
         let _ = s.write_all(b"noisy-guest");
         let _ = done_rx.recv();
     });
-
     let mut s = open_stream(&h, "assistant", &sb(&name, &format!("/stream?port={port}"))).await;
 
-    // Backdate last_used by 500s, then have the guest push bytes with zero client writes.
-    let stale = hostsided::now() - 500;
+    // Idle by its row, 700 s unused; the sweep's read of its counts is held at the runner until
+    // the guest has sent.
     h.sql_exec(
         "UPDATE sandboxes SET last_used = ?1 WHERE name = ?2",
-        rusqlite::params![stale, &name],
+        rusqlite::params![hostsided::now() - 700, &name],
     );
+    let held = Hold::new(format!("GET /v1/vms/{}/network", h.vm_id(&name)));
+    h.fake.lock().unwrap().holds.push(held.clone());
+    let app = h.app.clone();
+    let sweep = tokio::spawn(async move { hostsided::sweep::run(&app, hostsided::now()).await });
+    tokio::time::timeout(Duration::from_secs(10), held.reached.notified()).await.expect("the sweep's read of the counts");
+
+    // The guest sends while the sweep waits on the runner: a touch that takes no lock.
     send_tx.send(()).unwrap();
     let mut buf = [0u8; 11];
     s.read_exact(&mut buf).await.unwrap();
     assert_eq!(&buf, b"noisy-guest");
+    let last: i64 = h.sql(&format!("SELECT last_used FROM sandboxes WHERE name = '{name}'"));
+    assert!(hostsided::now() - last < 600, "touched while the sweep waits on the runner: no lock");
 
-    let after_guest_bytes: i64 =
-        h.sql(&format!("SELECT last_used FROM sandboxes WHERE name = '{name}'"));
-    assert_eq!(
-        after_guest_bytes, stale,
-        "guest->client bytes must not refresh last_used"
-    );
-
-    // Sweeping past idle_secs (500 + 130 > 600) stops the guest despite its output.
-    h.sweep(100 + SLACK).await;
-    assert_eq!(h.status_of(&name), "stopped");
+    // The read answers (nothing crossed the proxy: no keep for activity), and the sweep takes
+    // the row's lock and reads it as it stands now: not idle, so not stopped.
+    held.open.notify_one();
+    tokio::time::timeout(Duration::from_secs(10), sweep).await.unwrap().unwrap();
+    assert_eq!(h.status_of(&name), "running", "not stopped on the stale row");
+    assert!(h.notices("assistant").await.is_empty(), "no idle stop");
 
     let _ = done_tx.send(());
     srv.join().unwrap();

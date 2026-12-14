@@ -288,8 +288,11 @@ async fn network_reads_the_sandboxs_counts() {
     {
         let vm = h.vm_id(&name);
         let mut f = h.fake.lock().unwrap();
-        f.names = json!({"registry.npmjs.org": {"granted": 41, "refused": {}}, "(others)": {"granted": 0, "refused": {"not_allowed": 12}}});
-        f.vms.get_mut(&vm).unwrap().next_caps = json!({"github.pr": {"granted": 2, "refused": {"too_large": 1}}});
+        let names = json!({"registry.npmjs.org": {"granted": 41, "refused": {}}, "(others)": {"granted": 0, "refused": {"not_allowed": 12}}});
+        f.names = names.clone();
+        let vm = f.vms.get_mut(&vm).unwrap();
+        vm.next_names = names;
+        vm.next_caps = json!({"github.pr": {"granted": 2, "refused": {"too_large": 1}}});
     }
     let o = hs(&sock, &["network", &name]).await;
     assert_eq!(

@@ -723,7 +723,9 @@ and bounds, but read from the runner, never from the audit:
   `op="network"`, and like every read it is not audited. A read of a
   sandbox the runner has is a use of it (`last_used`, as every call by
   name); one of a sandbox gone or deleted is not, nor is a console read of
-  one.
+  one. The broker reads them for itself too: the sweep, before an idle stop,
+  counts a running session's `names` and `caps` (*Idle*), which is why a
+  sandbox's network use keeps it from that stop.
 
 **The runner and the agent stay inside.** Every identifier is validated
 before use. Paths are rebuilt from the broker's own table, never from
@@ -1484,8 +1486,11 @@ other guest calls are, except the agent's `io_error` in answer to the connect (t
 target would not connect), which is `broker_upstream` (502).
 
 The stream takes one `long_calls_max` slot, is not a sandbox busy call, and is
-not subject to `stream_byte_cap`. Client-to-guest bytes touch `last_used` at
-most once every 30 seconds. When the client ends its half, the broker sends a
+not subject to `stream_byte_cap`. Its bytes touch `last_used`, at most once
+every 30 seconds whichever way they went (since HS-140, 2026-12-14: the
+broker does not see what crosses a stream, and a stream that moves is use;
+before, only the client's bytes did). When the client ends its half, the
+broker sends a
 stream finish and waits up to 30 seconds for the guest half to finish; it then
 sends a reset and closes both halves. The stream's target and byte counts are
 kept in its audit/event record, not its contents.
@@ -2591,7 +2596,8 @@ reading of that runner's current image, which an environment's `stale` is
 read against (*Environments*, *Stale*). Each health that answers replaces
 the reading, with none when it carries no `image`; one that does not answer
 leaves the last reading as it was. A broker that starts has none until its
-first pass.
+first pass. Before an idle stop it reads the sandbox's `GET /v1/vms/{id}/network`
+(*Idle*).
 
 | condition | action | notice |
 |---|---|---|
@@ -2601,7 +2607,7 @@ first pass.
 | an environment whose disk its runner, which answered, does not list | a candidate only (*Environments*, *A disk gone*): its client's environments lock whole, waiting at most 30 s, else the next pass; read again, nothing unless its `build` is the one chosen; then `GET /v1/vms/{id}` of its disk, and only a `not_found` removes the environment (any other answer, or none, leaves it) | `environment_deleted` (reason `sweep`) |
 | running in the table, but the runner has it stopped (its deadline, a crash, the grace run out, the runner's restart) | ledger its `last_end.usage`; mark stopped; its running commands lost | `stopped`, reason `timeout` (`deadline`), `crash` (`crash`, `killed`) or `host_restart` (`runner_restart`) |
 | the broker's own row (stopped, or not live at all), but the runner runs its guest: a resume or create whose answer was never recorded | stop it and record its usage; a stopped row keeps it as its last session | none; metric |
-| idle 10 min | stop (a persistent one keeps its workspace) | `stopped` (reason `idle`, with `persistent`) |
+| idle 10 min (*Idle*: no broker call open, no running command, and no network count risen since the sweep's last look) | stop (a persistent one keeps its workspace) | `stopped` (reason `idle`, with `persistent`) |
 | stopped and not persistent (by any path: idle, timeout, the client's own stop) | delete it; a non-persistent sandbox has nothing to resume. Its console and its network counts are kept until its `logs_until` (*The console*, *The network counts*) | none |
 | off `deny-all` for 15 min (`[sweep].network_open_secs`, or the profile's own `open_secs` in its place; on a list, the smallest of its profiles', a profile since removed from the config counting as one without `open_secs`) of **wall-clock** time since it last left `deny-all`, whatever the activity | switch to `deny-all` (`PUT …/names`; no readback); if the runner will not, stop it; stored grants are left alone | `warning` `network_warn_secs` (5 min) before, then `done` (action `cut_network`); `stopped` (reason `sweep`) for the stop |
 | persistent and unused past its effective `persistent_unused_secs` (the client's own, else `[sweep]`'s; 0 — the default — disables idle expiry), or stopped past its kept workspace's expiry; never one an operator holds (*Control socket*), nor one its client protected (*Protected sandboxes*) | delete it and its workspace; its console and its network counts are kept until its `logs_until` | `warning` a day before, then `done` (action `delete`, with `logs_until`) |
@@ -2616,7 +2622,10 @@ it.
 every call its client makes on a sandbox by name moves it: a status read and
 a call that is then refused included, not only a create, a resume, a
 command or an upload. (Not a console read or a network read of a sandbox
-gone or deleted: those read what it left.) A client that reads its stopped workspaces' status
+gone or deleted: those read what it left.) So does a `/stream` that moves:
+its bytes, whichever way they go, touch it at most once every 30 seconds
+(*Stream*), and so does the sweep when it finds that a sandbox used the
+network since it last looked (*Idle*). A client that reads its stopped workspaces' status
 often enough therefore keeps them from ever being "unused" or the least
 recently used; `evictable` and the reclaim's order are no defence against
 a client that wants its workspaces kept.
@@ -2705,9 +2714,59 @@ workspace is kept until its client deletes it, unless config opts
 in. **Safety actions never
 wait for an ack.**
 
-**Idle means no broker call open on it AND no running command.** A client's
+**Idle means no broker call open on it AND no running command AND no
+work the broker does not see** (since HS-140, 2026-12-14). A client's
 async job (one may take 15–30 minutes) makes no broker calls while it
-runs, so counting only calls would kill it mid-run.
+runs, so counting only calls would kill it mid-run. What the broker does not
+see is:
+
+- **Network use the host counts** (*The network counts*): the sweep,
+  before it stops a sandbox for idle, reads the session's network counts
+  from the runner (`GET /v1/vms/{id}/network`, as a client's
+  `GET …/network` does) and adds up every count it keeps for the session:
+  the proxy's names and the capability calls through the gateway
+  (*Capabilities*), granted and refused alike. Any of them rising since
+  the sweep's last look at that session is use: the row is touched
+  (`last_used`) and the stop is left to its next idle time. The totals are
+  kept in memory, per session, and go with the session (a resume starts
+  from nothing); a broker that has just started has none, and a first
+  look at a total above zero is a rise, so an agent that used the network
+  across the broker's restart is never stopped by it, while a session that
+  used none is stopped as before. The proxy's traffic counts since the
+  owner's decision of 2026-12-14 (the capability calls alone until then):
+  the accepted cost is that a process that keeps polling, for a registry,
+  a remote or an API, holds its sandbox to its deadline. A boot daemon
+  merely being alive is not counted (a wedged one would hold its guest to
+  its deadline).
+- **Bytes on a `/stream`, either way** (*Stream*): they touch `last_used`,
+  at most once every 30 seconds.
+
+A runner that does not answer the read, or whose counts were lost or are
+not the running session's, says nothing: the sandbox is stopped as before,
+and the log says so. A runner that did not answer its list is not asked.
+The counts are read at the start of the pass, before the sweep takes any
+row's lock: every running sandbox that is idle by its `last_used`, busy or
+not, is read at once with the others (there is no limit in flight: the
+candidates are bounded by the running sandboxes, so none waits behind
+another for a place and none is stopped unread), and all the reads together
+are given 10 seconds, no longer (not the runner call's limit: a stalled read
+must not hold up every stop and cut behind it). A read that does not come in
+time is given up on: no touch, and that sandbox is stopped as before; one
+line in the log says how many did not finish. The other sandboxes on its
+runner are unaffected, the runner's read being per guest. A rise touches its
+row at once, busy or not (a rise seen while a command runs is kept the
+same), by one statement on the row only while it still runs the session
+that was read: an answer that comes after the row has stopped, or stopped
+and resumed into a new session, touches neither the stopped row nor the new
+session (its `last_used` and `delete_warned` stay). A touched row is no
+longer idle when the sweep comes to it under its lock, as the stop that may
+follow is: it is not stopped, and a row no longer running then is left
+alone, its network's deadline included. A sandbox whose counts were flat at
+its read and rise while other reads wait is stopped all the same, as any
+idle rule may be: it takes a sandbox idle for its whole idle time to start
+its network in those few seconds, and a kept sandbox resumes. A sandbox kept
+for its network use is still held to its network's deadline in that pass
+(*Sweep*).
 
 The idle threshold is the client's `idle_secs` when set; otherwise
 `[sweep].idle_secs`.

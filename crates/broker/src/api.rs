@@ -44,7 +44,8 @@ const CMD_WAIT_MAX: u64 = 20;
 const PONG_TIMEOUT: Duration = Duration::from_secs(2);
 /// Maximum `sun_path` length on Linux (`sizeof(sockaddr_un.sun_path) - 1`).
 const UNIX_PATH_MAX: usize = 107;
-/// Minimum interval between `last_used` database updates driven by `/stream` client I/O (`Q-35`, `F-9`).
+/// Minimum interval between `last_used` database updates driven by `/stream` I/O, either way
+/// (`Q-35`; guest→client bytes count too since HS-140, which took back `F-9`).
 const STREAM_TOUCH_INTERVAL: Duration = Duration::from_secs(30);
 /// Default half-close linger timeout (ms) for `/stream` once the client closes (`F-8`).
 pub(crate) const STREAM_LINGER_MS: u64 = 30_000;
@@ -1987,7 +1988,8 @@ async fn stream(
         details.insert("port".into(), json!(p));
     }
     audit(ctx, meta, kind::STREAM, None, Value::Object(details));
-    // Q-35: touch on open, never hold busy() (`begin_use`), never cap bytes.
+    // Q-35: touch on open, never hold busy() (`begin_use`), never cap bytes. Bytes either way
+    // touch too, in the relay (`maybe_touch`): HS-140.
     app.touch(row.id);
     drop(body);
 
@@ -2034,6 +2036,9 @@ impl Drop for StreamFinish {
     }
 }
 
+/// A `/stream`'s I/O touches the row's `last_used`, at most once every `STREAM_TOUCH_INTERVAL`
+/// whichever way the bytes went (HS-140): a stream that moves is use, as a client that sends
+/// is, and a guest that keeps sending keeps its sandbox from the idle stop.
 fn maybe_touch(app: &App, row_id: i64, last_touch: &std::sync::Mutex<Option<Instant>>) {
     let now = Instant::now();
     let should_touch = {
@@ -2257,6 +2262,8 @@ async fn relay_stream(
 
     let down = {
         let bytes_out = bytes_out.clone();
+        let app = app.clone();
+        let last_touch = last_touch.clone();
         async move {
             let _down_done = SendTrueOnDrop(down_done_tx);
             enum Ev {
@@ -2293,6 +2300,8 @@ async fn relay_stream(
                             break;
                         }
                         bytes_out.fetch_add(payload.len() as u64, Ordering::Relaxed);
+                        // The guest's bytes are use too (HS-140), under the relay's one throttle.
+                        maybe_touch(&app, row_id, &last_touch);
                         let written = tokio::select! {
                             r = client_w.write_all(&payload) => r,
                             _ = kill_down.notified() => break,

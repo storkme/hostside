@@ -206,6 +206,10 @@ pub struct Vm {
     pub principal: Option<Value>,
     pub grants: Option<Value>,
     pub next_caps: Value,
+    /// The proxy's counts of the running guest so far, as `GET …/network` answers them live
+    /// (`{}` until a test says the guest used its network: HS-140's sweep keeps a sandbox whose
+    /// counts rose from an idle stop, so every idle-stop test relies on this empty default).
+    pub next_names: Value,
     /// Its session's end says its counts were lost (HS-59: a proxy that never gave them, a
     /// clear the gateway never acked), the names and caps it has kept as they are.
     pub next_counts_lost: bool,
@@ -276,6 +280,7 @@ impl Vm {
             principal: None,
             grants: None,
             next_caps: Value::Null,
+            next_names: json!({}),
             next_counts_lost: false,
             console: vec![],
             console_cut: false,
@@ -342,8 +347,9 @@ pub struct Fake {
     pub duration_ms: i64,
     pub ingress_bytes: i64,
     pub egress_bytes: i64,
-    /// The hostnames the session's proxy granted and refused, as the runner's
-    /// `last_end.usage.names` carries them (for the broker's audit alone).
+    /// The hostnames the session's proxy granted and refused over the whole session, as the
+    /// runner's `last_end.usage.names` carries them (the audit's, at the end: a running guest's
+    /// live answer is its `Vm::next_names`).
     pub names: Value,
     /// What each guest's disk holds before anything is written.
     pub disk_used_bytes: i64,
@@ -1385,15 +1391,15 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
             Ok(StatusCode::NO_CONTENT.into_response())
         }
         ("GET", ["v1", "vms", id, "network"]) => {
-            // HS-59: a running session's counts now (the fake's names, the guest's next caps),
-            // else the last session's.
+            // HS-59: a running session's counts now (the guest's next names and caps), else the
+            // last session's (the fake's names, kept at its end).
             let g = f.lock().unwrap();
             let Some(vm) = g.vms.get(*id) else {
                 return refuse(StatusCode::NOT_FOUND, "not_found", "no such guest");
             };
             let or_empty = |v: &Value| if v.is_null() { json!({}) } else { v.clone() };
             let body = if vm.state == "running" {
-                json!({"live": true, "names": or_empty(&g.names), "caps": or_empty(&vm.next_caps)})
+                json!({"live": true, "names": or_empty(&vm.next_names), "caps": or_empty(&vm.next_caps)})
             } else {
                 let usage = vm.last_end.as_ref().map(|e| e["usage"].clone()).unwrap_or(Value::Null);
                 let mut b = json!({"live": false, "names": or_empty(&usage["names"]), "caps": or_empty(&usage["caps"])});

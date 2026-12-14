@@ -63,6 +63,7 @@ fn stray_guest(f: &mut Fake, id: &str, state: &str) {
         principal: None,
         grants: None,
         next_caps: Value::Null,
+        next_names: Value::Null,
         next_counts_lost: false,
         console: vec![],
         console_cut: false,
@@ -224,6 +225,7 @@ impl Vm {
             principal: self.principal.clone(),
             grants: self.grants.clone(),
             next_caps: self.next_caps.clone(),
+            next_names: self.next_names.clone(),
             next_counts_lost: self.next_counts_lost,
             console: self.console.clone(),
             console_cut: self.console_cut,
@@ -535,6 +537,447 @@ async fn idle_sandboxes_are_stopped() {
     assert_eq!(h.status_of(&kept), "stopped");
     let r = h.call("assistant", "GET", &sb(&kept, ""), None).await;
     assert_eq!(r.json()["snapshot"]["size_bytes"], 183500800);
+}
+
+/// HS-140: the network a sandbox's guest uses is use the broker does not see: the proxy's
+/// names and the capability calls, granted and refused alike. Before an idle stop the sweep
+/// asks the runner for the session's network counts, and a total that rose since its last
+/// look is a touch. The fake's guest reports capability calls as its caps, granted and
+/// `too_large`-refused, and proxy traffic as its names, granted and `not_in_names`-refused.
+fn set_caps(h: &H, name: &str, granted: u64, refused: u64) {
+    let vm = h.vm_id(name);
+    h.fake.lock().unwrap().vms.get_mut(&vm).unwrap().next_caps = json!({
+        "github.pr": {"granted": granted, "refused": {"too_large": refused}},
+    });
+}
+
+fn set_names(h: &H, name: &str, granted: u64, refused: u64) {
+    let vm = h.vm_id(name);
+    h.fake.lock().unwrap().vms.get_mut(&vm).unwrap().next_names = json!({
+        "registry.npmjs.org": {"granted": granted, "refused": {"not_in_names": refused}},
+    });
+}
+
+/// `last_used` back far enough that the next sweep finds the sandbox idle.
+fn backdate(h: &H, name: &str) {
+    h.sql_exec(
+        "UPDATE sandboxes SET last_used = ?1 WHERE name = ?2",
+        rusqlite::params![hostsided::now() - 700, name],
+    );
+}
+
+/// Whether the row's `last_used` is within the idle time: a touch moved it.
+fn touched(h: &H, name: &str) -> bool {
+    let last: i64 = h.sql(&format!("SELECT last_used FROM sandboxes WHERE name = '{name}'"));
+    hostsided::now() - last < 600
+}
+
+#[tokio::test]
+async fn network_activity_since_the_last_look_keeps_an_idle_sandbox_running() {
+    let h = start().await;
+    let calling = h.create("assistant", json!({"persistent": true})).await;
+    let quiet = h.create("assistant", json!({"persistent": true})).await;
+    set_caps(&h, &calling, 2, 1);
+    backdate(&h, &calling);
+    backdate(&h, &quiet);
+    let looks = h.reqs_to("GET", "/network").len();
+    h.sweep(0).await;
+    // The first look finds a session that has called a capability: a rise from the nothing a
+    // broker that has just started knows (as after a restart, below). Touched, not stopped.
+    // A session that used no network is idle as before. Both are asked: the sweep cannot know
+    // which made calls without asking.
+    assert_eq!(h.status_of(&calling), "running");
+    assert!(touched(&h, &calling), "touched for its calls");
+    assert_eq!(h.status_of(&quiet), "stopped", "no network activity: idle as before");
+    assert_eq!(h.reqs_to("GET", "/network").len(), looks + 2, "asked about each about to be stopped");
+    let ns = h.notices("assistant").await;
+    assert_eq!(kinds(&ns), ["stopped/idle"]);
+    assert_eq!(ns[0]["sandbox"], quiet.as_str());
+
+    // The count rose between passes (a refusal is a call too): touched again, not stopped.
+    set_caps(&h, &calling, 3, 2);
+    backdate(&h, &calling);
+    h.sweep(0).await;
+    assert_eq!(h.status_of(&calling), "running");
+    assert!(touched(&h, &calling), "touched again");
+    assert_eq!(h.reqs_to("GET", "/network").len(), looks + 3);
+    assert_eq!(kinds(&h.notices("assistant").await), ["stopped/idle"]);
+
+    // The count did not rise: idle, stopped, as before.
+    backdate(&h, &calling);
+    h.sweep(0).await;
+    assert_eq!(h.status_of(&calling), "stopped");
+    assert_eq!(h.reqs_to("GET", "/network").len(), looks + 4);
+    let ns = h.notices("assistant").await;
+    assert_eq!(kinds(&ns), ["stopped/idle", "stopped/idle"]);
+    assert_eq!(ns[1]["sandbox"], calling.as_str());
+}
+
+/// The proxy's traffic counts too (the owner's decision of 2026-12-14, after the capability
+/// calls did): a sandbox whose guest only polls through the proxy, with no capability call,
+/// is kept while its names' counts rise, refusals included, and stopped once they hold still.
+#[tokio::test]
+async fn proxy_traffic_alone_since_the_last_look_keeps_an_idle_sandbox_running() {
+    let h = start().await;
+    let polling = h.create("assistant", json!({"persistent": true})).await;
+    let quiet = h.create("assistant", json!({"persistent": true})).await;
+    set_caps(&h, &polling, 0, 0);
+    set_names(&h, &polling, 1, 0);
+    backdate(&h, &polling);
+    backdate(&h, &quiet);
+    let looks = h.reqs_to("GET", "/network").len();
+    h.sweep(0).await;
+    assert_eq!(h.status_of(&polling), "running", "a name granted: use");
+    assert!(touched(&h, &polling));
+    assert_eq!(h.status_of(&quiet), "stopped", "nothing crossed the proxy: idle as before");
+    assert_eq!(h.reqs_to("GET", "/network").len(), looks + 2);
+    assert_eq!(kinds(&h.notices("assistant").await), ["stopped/idle"]);
+
+    // Only a refused name more (a guest asking for what its profile does not allow): a rise too.
+    set_names(&h, &polling, 1, 2);
+    backdate(&h, &polling);
+    h.sweep(0).await;
+    assert_eq!(h.status_of(&polling), "running", "refused names count too");
+    assert!(touched(&h, &polling), "touched again");
+    assert_eq!(h.reqs_to("GET", "/network").len(), looks + 3);
+    assert_eq!(kinds(&h.notices("assistant").await), ["stopped/idle"]);
+
+    // The names held still and no capability was called: idle, stopped.
+    backdate(&h, &polling);
+    h.sweep(0).await;
+    assert_eq!(h.status_of(&polling), "stopped");
+    assert_eq!(h.reqs_to("GET", "/network").len(), looks + 4);
+    assert_eq!(kinds(&h.notices("assistant").await), ["stopped/idle", "stopped/idle"]);
+}
+
+/// A broker that starts again knows nothing of the totals it saw: its first look at a session
+/// that used the network is a rise, so an agent calling across the restart is never stopped by
+/// it, where the broker that went would have stopped it; the look after that judges as before.
+#[tokio::test]
+async fn a_restarted_brokers_first_look_at_a_session_with_activity_is_a_rise() {
+    let h = start().await;
+    let calling = h.create("assistant", json!({"persistent": true})).await;
+    set_caps(&h, &calling, 4, 0);
+    backdate(&h, &calling);
+    h.sweep(0).await;
+    assert_eq!(h.status_of(&calling), "running", "the first look");
+    let again = restart(&h, |s| s).await;
+    backdate(&h, &calling);
+    sweep_on(&again, 0).await;
+    assert_eq!(h.status_of(&calling), "running", "the same count, but a broker that never saw it: a rise");
+    assert!(touched(&h, &calling));
+    backdate(&h, &calling);
+    sweep_on(&again, 0).await;
+    assert_eq!(h.status_of(&calling), "stopped", "not risen since its own last look");
+    assert_eq!(kinds(&h.notices("assistant").await), ["stopped/idle"]);
+}
+
+/// A runner that will not say a sandbox's counts: the idle stop goes on as before, and says so
+/// in the log.
+#[tokio::test]
+async fn an_idle_sandbox_whose_runner_will_not_say_its_counts_is_stopped_as_before() {
+    let h = start().await;
+    let calling = h.create("assistant", json!({"persistent": true})).await;
+    set_caps(&h, &calling, 2, 1);
+    backdate(&h, &calling);
+    h.fake
+        .lock()
+        .unwrap()
+        .fail_on = Some(("/network".into(), 500, json!({"error": {"code": "internal", "message": "down"}})));
+    h.sweep(0).await;
+    assert_eq!(h.status_of(&calling), "stopped");
+    assert_eq!(kinds(&h.notices("assistant").await), ["stopped/idle"]);
+    assert_eq!(h.reqs_to("GET", "/network").len(), 1, "asked, and refused");
+}
+
+/// A sandbox kept for its network use is held to its network's deadline all the same (round 3:
+/// the keep used to skip the rest of the pass for it, so with `idle_secs` no longer than the
+/// sweep's interval a polling sandbox's network was never cut): in the same pass, one past its
+/// open limit is cut and one inside the warning window is warned, neither stopped for idle.
+#[tokio::test]
+async fn a_sandbox_kept_for_its_network_use_is_held_to_its_network_deadline() {
+    let h = start_with(|s| docs_and_npm(s).replace("idle_secs = 99999", "idle_secs = 60")).await;
+    let cut = h.create("assistant", json!({"profile": "docs", "persistent": true})).await;
+    let warn = h.create("assistant", json!({"profile": "docs", "persistent": true})).await;
+    for (name, back) in [(&cut, 15 * MIN + SLACK), (&warn, 700)] {
+        set_caps(&h, name, 2, 0);
+        backdate(&h, name);
+        h.sql_exec("UPDATE sandboxes SET net_since = net_since - ?1 WHERE name = ?2", rusqlite::params![back, name]);
+    }
+    h.sweep(0).await;
+    let ns = h.notices("assistant").await;
+    let mut got = kinds(&ns);
+    got.sort();
+    assert_eq!(got, ["done/cut_network", "warning/cut_network"], "both in the pass that kept them");
+    for n in &ns {
+        assert!(n["sandbox"] == cut.as_str() || n["sandbox"] == warn.as_str());
+    }
+    assert_eq!(h.status_of(&cut), "running", "kept for activity, not stopped for idle");
+    assert_eq!(h.status_of(&warn), "running");
+    assert_eq!(h.on_runner(&cut).1, Vec::<String>::new(), "the one past its limit: cut");
+    assert_eq!(h.on_runner(&warn).1.len(), 2, "the one inside the window: still open");
+    assert!(touched(&h, &cut) && touched(&h, &warn), "both touched for their calls");
+}
+
+/// The sweep's reads of the counts before an idle stop have one budget, a short wait of their own
+/// (10 s; 300 ms here, set for the test), not the runner call's 180 s: a read whose answer
+/// stalls past it is given up on and that sandbox is stopped as before, while the other
+/// candidates' reads, made at once with it, are answered in the same pass (round 5: the reads
+/// go at once; until round 4 the next candidate on the runner was not asked at all; round 6:
+/// one budget for them all, not one each).
+#[tokio::test]
+async fn a_network_read_that_stalls_is_given_up_on_within_the_sweeps_own_wait() {
+    let h = start().await;
+    let stalled = h.create("assistant", json!({"persistent": true})).await;
+    let next = h.create("assistant", json!({"persistent": true})).await;
+    backdate(&h, &stalled);
+    backdate(&h, &next);
+    h.app.set_network_read_wait(Duration::from_millis(300));
+    let vm = h.vm_id(&stalled);
+    // The stalled one's read: the status and head, half the body, and the rest never comes.
+    h.fake.lock().unwrap().stall_body = Some(format!("GET /v1/vms/{vm}/network"));
+    let started = std::time::Instant::now();
+    h.sweep(0).await;
+    let took = started.elapsed();
+    assert!(took >= Duration::from_millis(300), "waited out its own wait: {took:?}");
+    assert!(took < Duration::from_secs(5), "not the runner call's 180 s limit: {took:?}");
+    assert_eq!(h.status_of(&stalled), "stopped", "a stalled read: stopped as before");
+    assert_eq!(h.status_of(&next), "stopped", "and the next candidate handled in the same pass");
+    let mut got = kinds(&h.notices("assistant").await);
+    got.sort();
+    assert_eq!(got, ["stopped/idle", "stopped/idle"]);
+    assert_eq!(h.reqs_to("GET", "/network").len(), 2, "both asked, at once: neither waits for the other");
+}
+
+/// A row that stops running while the sweep's read waits (gone, stopped or deleted by a path
+/// that takes no lock) is left alone (round 4; since round 5 the read is made under no row lock,
+/// and the row is read under `hold()` once the reads are over): no idle stop, and no network
+/// warning or cut either, though its open network would otherwise be due in this pass.
+#[tokio::test]
+async fn a_row_no_longer_running_after_the_read_is_left_alone() {
+    let h = start().await;
+    let name = h.create("assistant", json!({"profile": "docs", "persistent": true})).await;
+    backdate(&h, &name);
+    // Its network is past its limit: a cut would be due in this pass.
+    h.sql_exec(
+        "UPDATE sandboxes SET net_since = net_since - ?1 WHERE name = ?2",
+        rusqlite::params![15 * MIN + SLACK, &name],
+    );
+    let held = Hold::new(format!("GET /v1/vms/{}/network", h.vm_id(&name)));
+    h.fake.lock().unwrap().holds.push(held.clone());
+    let names_calls = h.reqs_to("PUT", "/names").len();
+    let app = h.app.clone();
+    let sweep = tokio::spawn(async move { hostsided::sweep::run(&app, hostsided::now()).await });
+    tokio::time::timeout(Duration::from_secs(10), held.reached.notified()).await.expect("the sweep's read of the counts");
+    // Gone while the read waits.
+    h.sql_exec("UPDATE sandboxes SET status = 'gone' WHERE name = ?1", rusqlite::params![&name]);
+    held.open.notify_one();
+    tokio::time::timeout(Duration::from_secs(10), sweep).await.unwrap().unwrap();
+    assert_eq!(h.status_of(&name), "gone");
+    assert_eq!(h.reqs_to("PUT", "/names").len(), names_calls, "its network is not cut");
+    assert_eq!(h.on_runner(&name).1.len(), 2, "still open on the runner");
+    assert!(h.notices("assistant").await.is_empty(), "no notice: neither stopped nor cut");
+}
+
+/// Three idle candidates on one runner whose reads stall past the wait, and a fourth on it whose
+/// counts rise (round 5; it replaces `a_stalled_runner_is_asked_once_a_pass`, whose skip of a
+/// stalled runner stopped that runner's active guests too, the runner's read being per guest):
+/// the reads go at once within one budget (round 6), so the pass takes about one wait, not
+/// three; the fourth is asked all the same, and kept and touched; the three are stopped as
+/// before.
+#[tokio::test]
+async fn stalled_reads_take_one_wait_and_the_active_guest_beside_them_is_kept() {
+    let h = start_with(|s| {
+        s.replace("max_running = 3\n", "max_running = 5\n").replace("max_persistent = 2\n", "max_persistent = 4\n")
+    })
+    .await;
+    let mut stalled = vec![];
+    for _ in 0..3 {
+        stalled.push(h.create("assistant", json!({"persistent": true})).await);
+    }
+    let calling = h.create("assistant", json!({"persistent": true})).await;
+    set_caps(&h, &calling, 2, 0);
+    for name in stalled.iter().chain([&calling]) {
+        backdate(&h, name);
+    }
+    h.app.set_network_read_wait(Duration::from_millis(1000));
+    // Each of the three: its read reaches the runner, which holds its answer until the sweep
+    // has given up on it.
+    let mut holds = vec![];
+    for name in &stalled {
+        let held = Hold::new(format!("GET /v1/vms/{}/network", h.vm_id(name)));
+        h.fake.lock().unwrap().holds.push(held.clone());
+        holds.push(held);
+    }
+    let looks = h.reqs_to("GET", "/network").len();
+    let started = std::time::Instant::now();
+    h.sweep(0).await;
+    let took = started.elapsed();
+    assert!(took >= Duration::from_millis(1000), "one wait: {took:?}");
+    assert!(took < Duration::from_millis(2500), "one wait for the three, not one each: {took:?}");
+    for (name, held) in stalled.iter().zip(&holds) {
+        assert_eq!(h.status_of(name), "stopped", "its read stalled: stopped as before");
+        held.open.notify_one();
+    }
+    assert_eq!(h.status_of(&calling), "running", "asked all the same, and kept for its counts");
+    assert!(touched(&h, &calling));
+    assert_eq!(h.reqs_to("GET", "/network").len(), looks + 4, "each of the four asked once");
+    assert_eq!(kinds(&h.notices("assistant").await), ["stopped/idle"; 3]);
+}
+
+/// More stalled reads than the sweep ever had in flight at once (round 7: no limit in flight
+/// any more, since round 6's 64 would have left the candidates behind it unread, and stopped
+/// them), and an active sandbox listed after them all: every candidate is asked, the active one
+/// is kept and touched, the stalled ones are stopped as before, and the pass takes about one
+/// wait, the one budget all the reads share.
+#[tokio::test]
+async fn every_candidate_is_read_whatever_the_stalled_reads_before_it() {
+    let h = start_with(|s| {
+        s.replace("max_running = 3\n", "max_running = 80\n").replace("max_persistent = 2\n", "max_persistent = 80\n")
+    })
+    .await;
+    // Room for them all at the runner: its slots and its disks.
+    {
+        let mut fake = h.fake.lock().unwrap();
+        fake.limits.slots = 80;
+        fake.limits.disks_max_bytes = 1 << 40;
+        fake.limits.state_free_bytes = 1 << 40;
+    }
+    let mut stalled = vec![];
+    for _ in 0..70 {
+        stalled.push(h.create("assistant", json!({"persistent": true})).await);
+    }
+    // Created last, so listed last: behind every stalled read.
+    let calling = h.create("assistant", json!({"persistent": true})).await;
+    set_caps(&h, &calling, 2, 0);
+    for name in stalled.iter().chain([&calling]) {
+        backdate(&h, name);
+    }
+    h.app.set_network_read_wait(Duration::from_millis(1000));
+    let mut holds = vec![];
+    for name in &stalled {
+        let held = Hold::new(format!("GET /v1/vms/{}/network", h.vm_id(name)));
+        h.fake.lock().unwrap().holds.push(held.clone());
+        holds.push(held);
+    }
+    let looks = h.reqs_to("GET", "/network").len();
+    let started = std::time::Instant::now();
+    h.sweep(0).await;
+    let took = started.elapsed();
+    assert!(took >= Duration::from_millis(1000), "one wait: {took:?}");
+    assert!(took < Duration::from_millis(3000), "one budget for them all, not one each: {took:?}");
+    for (name, held) in stalled.iter().zip(&holds) {
+        assert_eq!(h.status_of(name), "stopped", "its read did not finish: stopped as before");
+        held.open.notify_one();
+    }
+    assert_eq!(h.status_of(&calling), "running", "listed last, read all the same, and kept for its counts");
+    assert!(touched(&h, &calling));
+    assert_eq!(h.reqs_to("GET", "/network").len(), looks + 71, "every candidate asked");
+    assert_eq!(kinds(&h.notices("assistant").await), ["stopped/idle"; 70]);
+}
+
+/// The touch from a read is for the session read, and only while the row still runs it (round 7;
+/// the review's finding 2 of round 6: the read waits under no row lock, and a late answer touched
+/// the row by its id alone). The rising reads of three rows are held at the runner. Meanwhile one
+/// row is stopped and another stopped and resumed into a new session; `last_used` and
+/// `delete_warned` of both are then set by hand, so that a touch (to now, to 0) would show. On
+/// release the third row, still running the session it read, is touched; the other two are not.
+#[tokio::test]
+async fn a_late_rising_read_touches_neither_a_stopped_row_nor_a_new_session() {
+    let h = start().await;
+    let stopped = h.create("assistant", json!({"persistent": true})).await;
+    let resumed = h.create("assistant", json!({"persistent": true})).await;
+    let running = h.create("assistant", json!({})).await;
+    let mut holds = vec![];
+    for name in [&stopped, &resumed, &running] {
+        set_caps(&h, name, 2, 0);
+        backdate(&h, name);
+        let held = Hold::new(format!("GET /v1/vms/{}/network", h.vm_id(name)));
+        h.fake.lock().unwrap().holds.push(held.clone());
+        holds.push(held);
+    }
+    let app = h.app.clone();
+    let sweep = tokio::spawn(async move { hostsided::sweep::run(&app, hostsided::now()).await });
+    for held in &holds {
+        tokio::time::timeout(Duration::from_secs(10), held.reached.notified()).await.expect("the sweep's read of the counts");
+    }
+    // Meanwhile: one row stopped, another stopped and resumed into a new session. (The runner
+    // computed each held answer before the hold: a live rise, of the session that ran then.)
+    h.stop("assistant", &stopped).await;
+    h.stop("assistant", &resumed).await;
+    let r = h.call("assistant", "POST", &sb(&resumed, "/resume"), None).await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    // Set by hand after the stops' own touches, so that one more would show.
+    let stale = hostsided::now() - 100;
+    for name in [&stopped, &resumed] {
+        h.sql_exec(
+            "UPDATE sandboxes SET last_used = ?1, delete_warned = 1 WHERE name = ?2",
+            rusqlite::params![stale, name],
+        );
+    }
+    for held in &holds {
+        held.open.notify_one();
+    }
+    tokio::time::timeout(Duration::from_secs(10), sweep).await.unwrap().unwrap();
+    for name in [&stopped, &resumed] {
+        let (last, warned): (i64, i64) = h
+            .db()
+            .query_row("SELECT last_used, delete_warned FROM sandboxes WHERE name = ?1", rusqlite::params![name], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((last, warned), (stale, 1), "{name}: a late answer touched a row no longer running the session read");
+    }
+    assert_eq!(h.status_of(&stopped), "stopped");
+    assert_eq!(h.status_of(&resumed), "running");
+    assert!(touched(&h, &running), "still running the session it read: touched");
+    assert_eq!(h.status_of(&running), "running", "and so not stopped");
+    assert_eq!(h.reqs_to("GET", "/network").len(), 3, "each asked once");
+}
+
+/// A rise seen while the row is busy is kept (round 6; the review's finding 2: the round-5 loop
+/// touched only a row idle and not busy at its turn, and discarded the rise otherwise). The
+/// touch is made when the read sees it, busy or not: a detached command runs, the sweep reads a
+/// rise and moves `last_used` though the row is busy; once the command has ended, the next pass
+/// finds the row within `idle_secs` of that touch and does not stop it; one past it, with the
+/// counts flat, does.
+#[tokio::test]
+async fn a_rise_seen_while_busy_touches_the_row_and_keeps_it_from_the_next_idle_stop() {
+    let h = start().await;
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    // A detached command that runs until the test lets it go: the row is busy meanwhile.
+    h.fake.lock().unwrap().programs.insert(
+        "held".into(),
+        Program::Held { stdout: b"working\n".to_vec(), exit: 0 },
+    );
+    let r = h
+        .call("assistant", "POST", &sb(&name, "/commands"), Some(json!({"command": "held", "detach": true})))
+        .await;
+    let id = r.json()["id"].as_str().unwrap().to_string();
+    set_caps(&h, &name, 2, 0);
+    backdate(&h, &name);
+    h.sweep(0).await;
+    assert!(touched(&h, &name), "touched for its calls, though a command runs");
+    let touch: i64 = h.sql(&format!("SELECT last_used FROM sandboxes WHERE name = '{name}'"));
+    assert_eq!(h.status_of(&name), "running");
+    assert!(h.notices("assistant").await.is_empty(), "busy: not stopped, and nothing else");
+
+    // The command ends. Its end touches the row too (the watcher's): that touch is set aside
+    // here, that the next pass judge the read's alone.
+    h.fake.lock().unwrap().release = true;
+    let running = format!("SELECT COUNT(*) FROM commands WHERE id = '{id}' AND status = 'running'");
+    h.until("the command's end", |h| h.sql::<i64>(&running) == 0).await;
+    h.sql_exec("UPDATE sandboxes SET last_used = ?1 WHERE name = ?2", rusqlite::params![touch, &name]);
+    h.sweep(0).await;
+    assert_eq!(h.status_of(&name), "running", "within idle_secs of the touch: not stopped");
+    // (The command's end has its own notice, `cmd_finished`.)
+    assert!(h.notices("assistant").await.iter().all(|n| n["type"] != "stopped"), "no idle stop");
+
+    // Past the touch, the counts flat (the same two): idle, stopped as before.
+    backdate(&h, &name);
+    h.sweep(0).await;
+    assert_eq!(h.status_of(&name), "stopped");
+    assert!(kinds(&h.notices("assistant").await).contains(&"stopped/idle".to_string()));
 }
 
 #[tokio::test]

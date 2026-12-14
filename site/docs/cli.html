@@ -242,6 +242,17 @@ session ends. <code>--env</code> is refused on kept sandboxes, so with no explic
 environment keep default, <code>new --env NAME=VALUE</code> makes a throwaway and says
 so on stderr. <code>--keep --env</code> is sent and refused by the broker. Disk pressure
 can delete a kept workspace sooner (SPEC.md, <em>Sweep</em>).</p>
+<p>The idle stop comes when nothing has used the sandbox for <code>idle_secs</code> (10
+minutes in the example config; a client may have its own, and 0 turns the
+stop off). Use is a call you make on it by name, a command of its that runs,
+an upload, a <code>forward</code> or <code>shell</code> stream of its that moves (bytes either
+way), and the network its guest uses: every name the proxy grants or
+refuses and every capability call, as the host counts them. Before an idle
+stop the broker reads those counts and leaves a sandbox whose counts rose
+alone for another <code>idle_secs</code>; a process that keeps polling therefore holds
+its sandbox to its deadline. A boot daemon that is merely alive is not use,
+so a guest with one and nothing else is stopped at its idle time (SPEC.md,
+<em>Idle</em>).</p>
 <p>With <code>--environment</code>, a flag you give replaces the environment's default for
 it, and some go together (SPEC.md, <em>A create from an environment</em>):
 <code>--keep [DURATION]</code> and <code>--no-keep</code> take nothing of the default's keeping;
@@ -1144,7 +1155,8 @@ caller of the socket can already run any command there.</li>
 <li><strong>The shell lasts as long as the sandbox's session</strong>: at its expiry the
 guest stops, and the shell with it. <code>hostside extend</code> moves the expiry.
 The idle stop does not end it: the helper is a running command, and a
-sandbox with one is not idle (SPEC.md, <em>Idle</em>).</li>
+sandbox with one is not idle (SPEC.md, <em>Idle</em>); what the shell sends and
+receives on its stream is use too.</li>
 <li>A <code>--timeout</code> is the helper's command's: at it the helper is killed, and
 the shell is hung up (SIGHUP, as when a terminal closes; a program that
 ignores SIGHUP runs on until the session ends).</li>

@@ -1224,6 +1224,60 @@ async fn the_create_body_of_a_build_on_another_environment() {
     assert_eq!(json_of(&o)["made_from"].is_string(), true);
 }
 
+/// `--wait` belongs only to the build sandbox's create; an ordinary build remains unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn build_wait_is_sent_only_on_its_create() {
+    let h = with_environments(2).await;
+    let d = recipe(SIMPLE, &[]);
+    let (s, seen) = relay_rec(&h, vec![]);
+    let o = hs(&s, &["environment", "build", "with-wait", path(&d), "--wait", "10m"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let seen = seen.lock().unwrap();
+    let creates = seen.iter().filter(|(m, t, _)| m == "POST" && t == "/v1/sandboxes").collect::<Vec<_>>();
+    assert_eq!(creates.len(), 1, "{seen:?}");
+    assert_eq!(serde_json::from_slice::<Value>(&creates[0].2).unwrap()["wait_ms"], json!(600_000));
+    assert!(seen.iter().filter(|(m, _, _)| m == "POST").filter_map(|(_, _, b)| serde_json::from_slice::<Value>(b).ok()).skip(1).all(|b| b.get("wait_ms").is_none()), "{seen:?}");
+    drop(seen);
+
+    let (s, seen) = relay_rec(&h, vec![]);
+    let o = hs(&s, &["environment", "build", "without-wait", path(&d)]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let seen = seen.lock().unwrap();
+    let create = seen.iter().find(|(m, t, _)| m == "POST" && t == "/v1/sandboxes").unwrap_or_else(|| panic!("{seen:?}"));
+    assert!(serde_json::from_slice::<Value>(&create.2).unwrap().get("wait_ms").is_none());
+}
+
+/// A long-waiting build create says how to inspect its queueing exactly once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn build_wait_notice_is_delayed_once_and_only_with_wait() {
+    const NOTICE: &str = "hostside: this call may be waiting for room; hostside status shows it";
+    let notices = |o: &Out| o.stderr.lines().filter(|line| *line == NOTICE).count();
+    let h = with_environments(3).await;
+    let d = recipe(SIMPLE, &[]);
+
+    let o = via(
+        &h,
+        vec![rule("POST", "/v1/sandboxes", 0, 1, Do::HoldAnswer(2500))],
+        &["environment", "build", "delayed", path(&d), "--wait", "10m"],
+    )
+    .await;
+    assert_eq!(o.code, 0, "{o:?}");
+    assert_eq!(notices(&o), 1, "{o:?}");
+
+    let o = via(&h, vec![], &["environment", "build", "immediate", path(&d), "--wait", "10m"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    assert_eq!(notices(&o), 0, "{o:?}");
+
+    let o = via(
+        &h,
+        vec![rule("POST", "/v1/sandboxes", 0, 1, Do::HoldAnswer(2500))],
+        &["environment", "build", "without-wait", path(&d)],
+    )
+    .await;
+    assert_eq!(o.code, 0, "{o:?}");
+    assert_eq!(notices(&o), 0, "{o:?}");
+}
+
 /// A signal while the script runs: SIGTERM (15) to it, then a wait of up to 3 s.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ctrl_c_sends_the_script_signal_15_and_waits_up_to_3_seconds() {
@@ -1661,7 +1715,7 @@ async fn both_signals_while_the_recipe_is_read_reach_the_second_signals_arm() {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
     };
-    let req = build::Request { name: "rust-web", dir: &d, if_changed: false };
+    let req = build::Request { name: "rust-web", dir: &d, if_changed: false, wait_ms: None };
     let mut p = Lines(vec![]);
     let t0 = std::time::Instant::now();
     let r = build::build(|| Ok(hostside_client::api::Client::new("/nonexistent/api.sock")), &req, &mut p, std::future::pending(), past(8)).await;
@@ -1779,7 +1833,7 @@ async fn a_signal_at_the_end_of_the_checks_ends_there_and_creates_nothing() {
     }
     let (relay_sock, seen) = relay_rec(&h, vec![]);
     let top = recipe("setup = \"setup.sh\"\nprofile = \"deps-npm\"\nfrom = \"mid\"\n", &[]);
-    let req = build::Request { name: "top", dir: &top, if_changed: false };
+    let req = build::Request { name: "top", dir: &top, if_changed: false, wait_ms: None };
     let mut p = Lines(vec![]);
     let stop = std::future::poll_fn(|_| if NOTE.load(Ordering::SeqCst) { std::task::Poll::Ready(()) } else { std::task::Poll::Pending });
     let r = build::build(|| Ok(hostside_client::api::Client::new(&relay_sock)), &req, &mut p, stop, std::future::pending::<()>()).await;

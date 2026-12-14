@@ -271,9 +271,9 @@ async fn ids_names_and_limits() {
         (create_body("Bad", now_ms() + 60_000), "bad_request"),
         (r#"{"id":"v-2","vcpus":0,"mem_mib":1024,"disk":{"new_mib":64},"names":[],"any_name":false,"deadline_ms":99999999999999}"#.to_string(), "bad_request"), // the deadline: in the past is checked first? no: sizes first
 
-        (format!(r#"{{"id":"v-2","vcpus":2,"mem_mib":1024,"disk":{{"new_mib":64}},"names":[],"any_name":false,"deadline_ms":{}}}"#, soon), "limit"),
-        (format!(r#"{{"id":"v-2","vcpus":1,"mem_mib":2048,"disk":{{"new_mib":64}},"names":[],"any_name":false,"deadline_ms":{}}}"#, soon), "limit"),
-        (format!(r#"{{"id":"v-2","vcpus":1,"mem_mib":1024,"disk":{{"new_mib":256}},"names":[],"any_name":false,"deadline_ms":{}}}"#, soon), "limit"),
+        (format!(r#"{{"id":"v-2","vcpus":2,"mem_mib":1024,"disk":{{"new_mib":64}},"names":[],"any_name":false,"deadline_ms":{}}}"#, soon), "too_big"),
+        (format!(r#"{{"id":"v-2","vcpus":1,"mem_mib":2048,"disk":{{"new_mib":64}},"names":[],"any_name":false,"deadline_ms":{}}}"#, soon), "too_big"),
+        (format!(r#"{{"id":"v-2","vcpus":1,"mem_mib":1024,"disk":{{"new_mib":256}},"names":[],"any_name":false,"deadline_ms":{}}}"#, soon), "too_big"),
         (format!(r#"{{"id":"v-2","vcpus":1,"mem_mib":1024,"disk":{{"new_mib":64}},"names":["NoDot"],"any_name":false,"deadline_ms":{}}}"#, soon), "bad_request"),
         (format!(r#"{{"id":"v-2","vcpus":1,"mem_mib":1024,"disk":{{"new_mib":64}},"names":["127.0.0.1"],"any_name":false,"deadline_ms":{}}}"#, soon), "bad_request"),
         (format!(r#"{{"id":"v-2","vcpus":1,"mem_mib":1024,"disk":{{"copy_of":"nope"}},"names":[],"any_name":false,"deadline_ms":{}}}"#, now_ms() + 60_000), "not_found"),
@@ -282,6 +282,9 @@ async fn ids_names_and_limits() {
         let (status, _, resp) = http(&sock, "POST", "/v1/vms", Some(&body), &[]);
         let text = String::from_utf8_lossy(&resp).to_string();
         assert_eq!(json(&resp)["error"]["code"].as_str().unwrap(), code, "{body}: {text}");
+        if code == "too_big" {
+            assert_eq!(status, 400, "{body}: {text}");
+        }
         assert_ne!(status, 201);
     }
     assert_eq!(rt.list().len(), 0, "nothing was made");
@@ -303,6 +306,13 @@ async fn the_reserve_and_the_disks_sum() {
     assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (429, "limit"), "two 64 MiB disks are over 100 MiB");
     let (status, _, _) = http(&sock, "DELETE", "/v1/vms/v-1", None, &[]);
     assert_eq!(status, 204);
+
+    let mut limits = Limits::default();
+    limits.disks_max_bytes = 100 << 20;
+    let (_dir, _rt, _fake, _server, sock) = setup("single-disk-over-total", limits, None);
+    let body = create_body("v-1", now_ms() + 60_000).replace("\"new_mib\":64", "\"new_mib\":128");
+    let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&body), &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (400, "too_big"));
 
     let mut limits = Limits::default();
     limits.state_reserve_bytes = 1 << 50;
@@ -1370,10 +1380,15 @@ async fn a_stopped_guest_s_disk_grows_and_never_shrinks() {
     let (status, _, body) = http(&sock, "POST", "/v1/vms/g/disk", Some(r#"{"new_mib":64}"#), &[]);
     assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (400, "bad_request"), "never a shrink");
     let (status, _, body) = http(&sock, "POST", "/v1/vms/g/disk", Some(r#"{"new_mib":512}"#), &[]);
-    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (429, "limit"), "over disk_mib_max");
-    // 128 MiB held, 200 MiB at most: 250 MiB is over (within disk_mib_max of 256).
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (400, "too_big"), "over disk_mib_max");
+    let (status, _) = create(&sock, "h", now_ms() + 60_000);
+    assert_eq!(status, 201);
+    // This resulting disk alone exceeds disks_max_bytes.
     let (status, _, body) = http(&sock, "POST", "/v1/vms/g/disk", Some(r#"{"new_mib":250}"#), &[]);
-    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (429, "limit"), "over disks_max_bytes");
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (400, "too_big"), "one disk over disks_max_bytes");
+    // 128 MiB plus another guest's 64 MiB: 190 MiB is within the per-disk total but the sum is not.
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/g/disk", Some(r#"{"new_mib":190}"#), &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (429, "limit"), "aggregate disks_max_bytes");
     let (status, _, _) = http(&sock, "POST", "/v1/vms/g/start", Some(&format!(r#"{{"vcpus":1,"mem_mib":512,"names":[],"any_name":false,"deadline_ms":{}}}"#, now_ms() + 60_000)), &[]);
     assert_eq!(status, 200);
     let (_, _, body) = http(&sock, "GET", "/v1/vms/g", None, &[]);
@@ -1557,6 +1572,49 @@ fn health(sock: &Path) -> serde_json::Value {
 fn refused_for_memory(status: u16, v: &serde_json::Value) {
     assert_eq!((status, v["error"]["code"].as_str().unwrap()), (429, "limit"), "{v}");
     assert!(v["error"]["message"].as_str().unwrap().contains("memory budget"), "{v}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_guest_over_the_whole_memory_budget_is_too_big() {
+    let budget = cost(512) - 1;
+    let (_dir, _rt, _fake, _server, sock) = setup("single-guest-over-budget", limits_with_budget(budget, 512), Some(4));
+    let (status, v) = create_mem(&sock, "g-1", 512);
+    assert_eq!((status, v["error"]["code"].as_str().unwrap()), (400, "too_big"), "{v}");
+    assert!(v["error"]["message"].as_str().unwrap().contains("mem_budget_mib"), "{v}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_over_size_maxima_is_too_big_and_at_the_maxima_is_admitted() {
+    let mut limits = Limits::default();
+    limits.vcpus_max = 1;
+    limits.mem_mib_max = 512;
+    let (_dir, _rt, _fake, _server, sock) = setup("start-size-maxima", limits, Some(4));
+    let (status, _) = create_mem(&sock, "g", 256);
+    assert_eq!(status, 201);
+    assert_eq!(post(&sock, "/v1/vms/g/stop", None).0, 200);
+    for (vcpus, mem_mib, max) in [(2, 256, "vcpus_max"), (1, 1024, "mem_mib_max")] {
+        let body = format!(r#"{{"vcpus":{vcpus},"mem_mib":{mem_mib},"names":[],"any_name":false,"deadline_ms":{}}}"#, now_ms() + 60_000);
+        let (status, b) = post(&sock, "/v1/vms/g/start", Some(&body));
+        assert_eq!((status, code(&b)), (400, "too_big".to_string()), "{max}: {}", String::from_utf8_lossy(&b));
+        assert!(String::from_utf8_lossy(&b).contains(max));
+        assert_eq!(get(&sock, "g")["state"], "stopped");
+    }
+    let body = format!(r#"{{"vcpus":1,"mem_mib":512,"names":[],"any_name":false,"deadline_ms":{}}}"#, now_ms() + 60_000);
+    assert_eq!(post(&sock, "/v1/vms/g/start", Some(&body)).0, 200, "the maxima themselves are accepted");
+
+    let mut limits = Limits::default();
+    limits.mem_budget_mib = cost(512) as u32 - 1;
+    limits.mem_mib_max = 512;
+    let (_dir, _rt, _fake, _server, sock) = setup("start-budget-max", limits, Some(4));
+    let (status, _) = create_mem(&sock, "g", 256);
+    assert_eq!(status, 201);
+    assert_eq!(post(&sock, "/v1/vms/g/stop", None).0, 200);
+    let body = format!(r#"{{"vcpus":1,"mem_mib":512,"names":[],"any_name":false,"deadline_ms":{}}}"#, now_ms() + 60_000);
+    let (status, b) = post(&sock, "/v1/vms/g/start", Some(&body));
+    assert_eq!((status, code(&b)), (400, "too_big".to_string()), "a guest whose cost exceeds the whole budget");
+    assert!(String::from_utf8_lossy(&b).contains("mem_budget_mib"));
+    let body = format!(r#"{{"vcpus":1,"mem_mib":256,"names":[],"any_name":false,"deadline_ms":{}}}"#, now_ms() + 60_000);
+    assert_eq!(post(&sock, "/v1/vms/g/start", Some(&body)).0, 200, "a guest whose cost fits is admitted");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3310,7 +3368,7 @@ async fn a_sealed_guest_is_conflict_before_its_sizes() {
     let (status, b) = post(&sock, "/v1/vms/g/disk", Some(r#"{"new_mib":0}"#));
     assert_eq!((status, code(&b)), (400, "bad_request".to_string()));
     let (status, b) = post(&sock, "/v1/vms/g/disk", Some(r#"{"new_mib":1000}"#));
-    assert_eq!((status, code(&b)), (429, "limit".to_string()));
+    assert_eq!((status, code(&b)), (400, "too_big".to_string()));
     // A start whose deadline is already past when it is sent is `bad_request`, sealed or not.
     let past = format!(r#"{{"vcpus":1,"mem_mib":512,"names":[],"any_name":false,"deadline_ms":{}}}"#, now_ms() - 1000);
     let (status, b) = post(&sock, "/v1/vms/g/start", Some(&past));
@@ -3496,18 +3554,40 @@ async fn grown_copy_smaller_than_source_is_bad_request() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn grown_copy_over_disk_mib_max_is_limit() {
+async fn grown_copy_over_disk_mib_max_is_too_big() {
     let mut limits = Limits::default();
     limits.disk_mib_max = 128;
     let (dir, rt, _fake, server, sock) = setup("grown-max", limits, None);
     stopped(&sock, "src");
     let (status, b) = post(&sock, "/v1/vms", Some(&copy_body("dst", r#"{"copy_of":"src","new_mib":129}"#)));
-    assert_eq!((status, code(&b)), (429, "limit".to_string()));
+    assert_eq!((status, code(&b)), (400, "too_big".to_string()));
     assert!(rt.get("dst").is_err() && !dir.path().join("state/vms/dst").exists());
     let (status, b) = post(&sock, "/v1/vms", Some(&copy_body("dst", r#"{"copy_of":"src","new_mib":0}"#)));
     assert_eq!((status, code(&b)), (400, "bad_request".to_string()));
     let (status, _) = post(&sock, "/v1/vms", Some(&copy_body("dst", r#"{"copy_of":"src","new_mib":128}"#)));
     assert_eq!(status, 201, "the limit itself is allowed");
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn plain_and_grown_copies_over_disks_max_bytes_are_too_big() {
+    let mut limits = Limits::default();
+    limits.disks_max_bytes = 100 << 20;
+    let (dir, rt, _fake, server, sock) = setup("copy-over-disks-total", limits, None);
+    let (status, b) = post(&sock, "/v1/vms", Some(&copy_body("src", r#"{"new_mib":32}"#)));
+    assert_eq!(status, 201, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(post(&sock, "/v1/vms/src/stop", None).0, 200);
+
+    // The file grew without its record being updated; copying it makes one disk exceed the pool.
+    let source_disk = dir.path().join("state/vms/src/work.ext4");
+    std::fs::OpenOptions::new().write(true).open(&source_disk).unwrap().set_len(128 << 20).unwrap();
+    let (status, b) = post(&sock, "/v1/vms", Some(&copy_body("plain", r#"{"copy_of":"src"}"#)));
+    assert_eq!((status, code(&b)), (400, "too_big".to_string()), "a plain copy's actual disk size");
+    assert!(rt.get("plain").is_err());
+
+    let (status, b) = post(&sock, "/v1/vms", Some(&copy_body("grown", r#"{"copy_of":"src","new_mib":128}"#)));
+    assert_eq!((status, code(&b)), (400, "too_big".to_string()), "a grown copy's resulting disk size");
+    assert!(rt.get("grown").is_err());
     server.abort();
 }
 

@@ -175,6 +175,7 @@ async fn stop_stray(app: &App, row: &Row, seen: &Seen) -> bool {
                     );
                 }
                 act(app, "stray_stop");
+                app.capacity_freed(&seen.runner);
                 true
             }
             Err(e) => {
@@ -227,11 +228,21 @@ async fn pass(app: &Arc<App>, now: i64) {
     }
     // A create the broker never heard back from is failed; if its guest
     // exists on a runner, the orphan rule below deletes it.
-    exec(
-        app,
+    let stale = match app.db().conn.execute(
         "UPDATE sandboxes SET status = 'failed' WHERE status = 'starting' AND created <= ?1",
         params![now - app.cfg.sweep.starting_stale_secs],
-    );
+    ) {
+        Ok(n) => n,
+        Err(e) => {
+            error!(error = %e, "sweep: writing the table");
+            0
+        }
+    };
+    if stale > 0 {
+        for client in app.cfg.clients.keys() {
+            app.room_freed(client);
+        }
+    }
     let (listed, answered, healths) = list(app).await;
     reconcile(app, &listed, &answered).await;
     // The disks awaiting deletion: a replaced environment's old disk, a deleted one's, whose
@@ -323,6 +334,7 @@ async fn reconcile(app: &Arc<App>, listed: &HashMap<String, Seen>, answered: &Ha
             match r.stop(&seen.guest.id).await {
                 Ok(_) => {
                     act(app, "stray_stop");
+                    app.capacity_freed(&seen.runner);
                     info!(sandbox = %row.name, "sweep: a held sandbox's guest ran again on its runner; stopped, and kept");
                 }
                 Err(e) => warn!(sandbox = %row.name, error = ?e, "sweep: could not stop a held sandbox's guest; the next pass retries"),
@@ -353,6 +365,7 @@ async fn reconcile(app: &Arc<App>, listed: &HashMap<String, Seen>, answered: &Ha
             if now.status == "running" {
                 app.count_end(end::GONE, None);
             }
+            app.room_freed_by(&now.client, now.runner.as_deref(), None);
             act(app, "gone");
             let body = json!({"type": "stopped", "reason": "sweep", "sandbox": row.name,
                               "persistent": row.persistent});
@@ -507,6 +520,7 @@ async fn orphan(app: &Arc<App>, id: &str, seen: &Seen) {
         None => false,
     };
     if deleted {
+        app.capacity_freed(&seen.runner);
         if seen.guest.running() && !stopped {
             // The runner ended it with its delete.
             app.count_end(end::STRAY, None);

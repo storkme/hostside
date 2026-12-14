@@ -637,9 +637,12 @@ nothing. `--check-config` ends with what is in force, each marked: `capabilities
 that survived SIGKILL) takes `mem_mib + vmm_overhead_mib + proxy_mem_mib`, and
 `cap_front_mem_mib` when capabilities are enabled, MiB of
 the budget: what its two cgroups may use. A create or start is admitted while
-the sum over every such guest, itself included, is within `mem_budget_mib`;
-otherwise it is `limit` (429) with a message saying what it needs and what is
-free (the broker's `capacity`). A slot is taken and given back with its share,
+the guest's own cost is no more than `mem_budget_mib` and the sum over every
+such guest, itself included, is within that budget. A guest whose own cost is
+over the whole budget is `too_big` (400); one that could fit on an empty host
+but does not fit with the guests now holding slots is `limit` (429), with a
+message saying what it needs and what is free (the broker's `capacity`). A
+slot is taken and given back with its share,
 at the create, the start, the undo of a failed boot, the end, and the restart's
 reconciliation: a slot kept for a process that survived SIGKILL keeps its share
 too, at the memory its record says (the most a guest may ask where it says
@@ -829,15 +832,19 @@ sealed guest is deleted, never unsealed.
 At `start` and at `disk`, the order is: a body of the wrong shape is
 `bad_request` first; then what is judged of the body alone, before the
 guest's turn and for a sealed guest as for any (at `disk`, a `new_mib` of 0
-is `bad_request` and one over `disk_mib_max` `limit`; at `start`, the names,
-the sizes, the boot and capability options, and a deadline already past
-when the call came, `bad_request`); then, under the guest's turn, a guest
+is `bad_request` and one over `disk_mib_max` `too_big`; at `start`, the names,
+a `vcpus` or `mem_mib` of 0, the boot and capability options, and a deadline
+already past when the call came, `bad_request`, and `vcpus` over `vcpus_max`
+or `mem_mib` over `mem_mib_max` `too_big`); then, under the guest's turn, a guest
 that is not stopped is `conflict`, and a sealed one is `conflict`, before
 anything judged against the guest: at `disk`, a slot kept for a survivor
 (`conflict`), a size below the disk's (`bad_request`), the same size (no
-change) and the room for the growth (`limit`); at `start`, a deadline that
+change) and the room for the growth (`too_big` if the resulting disk exceeds
+`disks_max_bytes`, else `limit`); at `start`, a deadline that
 passed while the call waited for the turn (`bad_request`), the lifetime
-(`too_long`), a slot kept for a survivor and a free slot. So a sealed guest
+(`too_long`), a slot kept for a survivor (`conflict`), and a free slot and
+memory budget (`too_big` if the guest's own cost exceeds `mem_budget_mib`,
+else `limit`). So a sealed guest
 asked to shrink, or to keep its size, is `conflict`, and so is a sealed
 guest's start whose deadline passed during its wait; one whose deadline had
 passed when it was asked is `bad_request`. The seal's own body is judged
@@ -1152,8 +1159,10 @@ unit's `KillMode=control-group`).
 Errors are `{"error":{"code","message"}}`, with a closed `code`:
 `bad_request` (400), `not_found` (404), `exists` (409), `conflict` (409: the
 guest is in the wrong state), `too_long` (400: a deadline further than
-`max_lifetime_secs` after the session's start), `limit` (429: no slot, no
-memory budget, over a limit, or the state filesystem below its reserve),
+`max_lifetime_secs` after the session's start), `too_big` (400: the guest
+would not fit on this host even if it ran nothing else), `limit` (429: room
+that can clear: no slot, no memory budget, the state filesystem below its
+reserve, or aggregate disk room),
 `boot_failed` (502), `internal` (500),
 and two about grants, since HS-9: `no_capabilities` (400: `cap_enabled` was
 asked of a runner with no capability setup, its `cap_*` keys missing) and
@@ -1167,6 +1176,15 @@ its cause in the log alone, and the gateway's own sentence is never passed
 on. The runner's log keeps the word alone, as the gateway logs it;
 a path that is not the API's, or a method it does not take there, is
 `not_found`.
+
+`too_big` is used for vCPUs over `vcpus_max`, memory over `mem_mib_max`, a
+new, copied-grown or grown disk over `disk_mib_max`, a guest whose own memory
+cost is over the whole memory budget, and a disk over `disks_max_bytes`.
+The answer names the maximum it exceeds. `limit` means the same request
+could fit if this host ran nothing else. The state filesystem below its
+reserve stays `limit`. A broker maps `too_big` to `broker_bad_request`,
+naming the host maximum; a broker paired with an older runner still receives
+`limit` for these cases and maps it to `broker_quota`, `cap: "capacity"`.
 
 An `id` is the broker's, opaque to the runner: `^[a-z0-9][a-z0-9-]{0,39}$`
 (in a body or a path, elsewhere `bad_request`). An entry of `names` is what
@@ -1186,12 +1204,12 @@ The entries are passed to the proxy as they are. `"any_name": true` stands for
 | call | body | does | answers |
 |---|---|---|---|
 | `GET /v1/health` | | | `{"version","running","slots_free","mem_budget_mib","mem_budget_free_mib","state_free_bytes","disks_bytes","mem_available_bytes","kvm","image"}`: `running` counts the guests not stopped; `image` is the hash of the image file as it is now (*The image*), `null` when it cannot be hashed; `mem_budget_free_mib` is `mem_budget_mib` less what the guests holding a slot take; `mem_available_bytes` is the lesser of the host's `MemAvailable` and the service cgroup's `memory.max` less `memory.current`; `kvm` is true when `/dev/kvm` is a character device (no sandbox starts without it) |
-| `POST /v1/vms` | `{"id","vcpus","mem_mib","disk":{"new_mib":n} or {"copy_of":"<id>"} or {"copy_of":"<id>","new_mib":n},"names":[…],"any_name":false,"deadline_ms"}`, and optionally `"principal":{"client","sandbox","session"}`, `"grants":{…}`, `"cap_enabled":false`, `"daemon_entrypoint":"/opt/bundle/…"`, `"bundle":"<name>"` | claims the id under the map's lock (of two creates of one id, one is `exists` and takes nothing), reserves the disk's bytes (so two creates at once cannot both pass `disks_max_bytes`; released on every failure) and takes a slot; makes the disk (sparse and blank, or a copy of a **stopped** guest's, sealed or not, with `cp --reflink=auto --sparse=always`, **holding the source's turn** for the copy, 600 s at most, `cp` killed at the limit); a copy with `new_mib` (HS-88, the **grown copy**) is admitted at that size (within `disk_mib_max`, else `limit`; its bytes reserved against `disks_max_bytes`), checked against the source's size under the source's turn (smaller is `bad_request`, the same size no growth; the size is the source's disk file's length, not its record's, and a plain copy is recorded and admitted at that length), grown by a sparse truncate once copied, before its first boot, and recorded at that size (`disk_size_bytes`); the agent grows the filesystem at that boot; with `cap_enabled`, registers the slot's principal and grants (`set`) and starts the capability front before the boot (a grant the service refuses is `grant_refused`; any other refused registration is `boot_failed`); boots, waits for `ready` | a `disk` that is not exactly one of its three shapes (another shape, or a key beyond them) is `bad_request`, with nothing made; a deadline further than `max_lifetime_secs` from now is `too_long`, with nothing made; a `copy_of` of an id with no guest is `not_found`, with nothing made (the broker reads it as an environment's disk gone: SPEC.md, *Environments*); 201, the guest; on any failure everything made is removed, jail and cgroups too (`boot_failed`, 502), unless its process survives SIGKILL: then nothing of it is removed, its record (`starting`, its slot) kept for a restart, its slot taken, and a create of its id is `conflict` until a restart finds the process gone |
+| `POST /v1/vms` | `{"id","vcpus","mem_mib","disk":{"new_mib":n} or {"copy_of":"<id>"} or {"copy_of":"<id>","new_mib":n},"names":[…],"any_name":false,"deadline_ms"}`, and optionally `"principal":{"client","sandbox","session"}`, `"grants":{…}`, `"cap_enabled":false`, `"daemon_entrypoint":"/opt/bundle/…"`, `"bundle":"<name>"` | claims the id under the map's lock (of two creates of one id, one is `exists` and takes nothing), reserves the disk's bytes (so two creates at once cannot both pass `disks_max_bytes`; released on every failure) and takes a slot; makes the disk (sparse and blank, or a copy of a **stopped** guest's, sealed or not, with `cp --reflink=auto --sparse=always`, **holding the source's turn** for the copy, 600 s at most, `cp` killed at the limit); a copy with `new_mib` (HS-88, the **grown copy**) is admitted at that size (within `disk_mib_max`, else `too_big`; its bytes reserved against `disks_max_bytes`, with a single disk over that maximum `too_big` and aggregate disk bytes over it `limit`), checked against the source's size under the source's turn (smaller is `bad_request`, the same size no growth; the size is the source's disk file's length, not its record's, and a plain copy is recorded and admitted at that length), grown by a sparse truncate once copied, before its first boot, and recorded at that size (`disk_size_bytes`); the agent grows the filesystem at that boot; with `cap_enabled`, registers the slot's principal and grants (`set`) and starts the capability front before the boot (a grant the service refuses is `grant_refused`; any other refused registration is `boot_failed`); boots, waits for `ready` | a `disk` that is not exactly one of its three shapes (another shape, or a key beyond them) is `bad_request`, with nothing made; a deadline further than `max_lifetime_secs` from now is `too_long`, with nothing made; a `copy_of` of an id with no guest is `not_found`, with nothing made (the broker reads it as an environment's disk gone: SPEC.md, *Environments*); 201, the guest; on any failure everything made is removed, jail and cgroups too (`boot_failed`, 502), unless its process survives SIGKILL: then nothing of it is removed, its record (`starting`, its slot) kept for a restart, its slot taken, and a create of its id is `conflict` until a restart finds the process gone |
 | `GET /v1/vms` | | | `{"vms":[guest…]}` |
 | `GET /v1/vms/{id}` | | | the guest |
 | `POST /v1/vms/{id}/start` | `{"vcpus","mem_mib","names","any_name","deadline_ms","principal","grants","cap_enabled","daemon_entrypoint","bundle"}` | boots a stopped guest on its disk, a session of its own (the record's `session_start_ms` is now, however old the create), and registers capability fields when enabled (a grant the service refuses is `grant_refused`) | the guest; a failed boot is `boot_failed` and the guest stays stopped, its disk kept; a deadline further than `max_lifetime_secs` from now is `too_long`; a sealed guest is `conflict` (*Sealed guests*, for where it sits among the checks) |
 | `POST /v1/vms/{id}/stop` | | ends it (*Ending a guest*); keeps the disk. A guest left `stopping` by an end that stopped half-way is taken up and ended | the guest, with `last_end`; `conflict` for a guest that is stopped or `starting` |
-| `POST /v1/vms/{id}/disk` | `{"new_mib"}` | step 3: grows a **stopped** guest's disk (a sparse truncate of `work.ext4`, the record's `disk_size_bytes` with it); within `disk_mib_max`, the growth within `disks_max_bytes`; the agent grows the filesystem at its next boot | the guest; a shrink is `bad_request`, a running guest `conflict`, a sealed one `conflict` (*Sealed guests*: before the size is compared, so a sealed guest's shrink is `conflict` too), the same size no change |
+| `POST /v1/vms/{id}/disk` | `{"new_mib"}` | step 3: grows a **stopped** guest's disk (a sparse truncate of `work.ext4`, the record's `disk_size_bytes` with it); within `disk_mib_max`, the growth within `disks_max_bytes`; the agent grows the filesystem at its next boot | the guest; a shrink is `bad_request`, a running guest `conflict`, a sealed one `conflict` (*Sealed guests*: before the size is compared, so a sealed guest's shrink is `conflict` too), the same size no change; a requested disk over `disk_mib_max` or a resulting disk over `disks_max_bytes` is `too_big`; aggregate disk bytes over `disks_max_bytes` is `limit` |
 | `POST /v1/vms/{id}/seal` | empty, or `{}` (any field is `bad_request`) | HS-88: under the guest's turn, marks a stopped guest whose process is gone `sealed` in its record, for good (*Sealed guests*) | the guest, with `"sealed": true` and its `disk_size_bytes`, `disk_used_bytes` and `image`, once the record with the mark is written; a record that cannot be written is `internal`, with nothing marked; sealing a sealed guest is the same answer and writes nothing; a guest running, `starting` or `stopping`, or one whose slot is kept for a survivor of SIGKILL, is `conflict`; `not_found` for an id with no guest (a runner from before HS-88 answers `not_found` for the path, whatever guest it holds) |
 | `POST /v1/vms/{id}/deadline` | `{"deadline_ms"}` | moves the deadline of a running guest (its task re-arms), decided under the guest's turn, which every end holds; a deadline that came while this held the turn is looked at again once the task has the turn, so the answer holds; a guest that is not running (`starting`, `stopping` or `stopped`) is `conflict` and nothing is kept, since a `start` sends its own; further than `max_lifetime_secs` after the session's start is `too_long` | the guest |
 | `PUT /v1/vms/{id}/names` | `{"names":[…],"any_name":false}` | the proxy's policy swapped (`{"op":"policy"}`, `ok` awaited); a guest that is not running is `conflict`; a swap the proxy does not confirm (no `ok` in its turn: 5 s from the later of its asking and the proxy's last answer, 30 s from its asking at most; another answer; the proxy gone) is `internal`, and the proxy is killed and the guest with it, normally an end as `crash` (*The proxy's process*) | the guest |

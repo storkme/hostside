@@ -156,6 +156,7 @@ const CREATE_FIELDS: &[&str] = &[
     "grants",
     "grant_set",
     "narrow",
+    "wait_ms",
 ];
 const COMMAND_FIELDS: &[&str] = &[
     "command",

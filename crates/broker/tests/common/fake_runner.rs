@@ -637,11 +637,18 @@ impl Fake {
     ) -> Result<(), Response> {
         let t = now_ms();
         let lim = self.limits.clone();
+        if vcpus > lim.vcpus_max {
+            return Err(error(StatusCode::BAD_REQUEST, "too_big", &format!("vcpus over vcpus_max ({})", lim.vcpus_max)));
+        }
+        if mem_mib > lim.mem_mib_max {
+            return Err(error(StatusCode::BAD_REQUEST, "too_big", &format!("mem_mib over mem_mib_max ({})", lim.mem_mib_max)));
+        }
+        let cost = mem_mib + 192;
+        if cost > 3584 {
+            return Err(error(StatusCode::BAD_REQUEST, "too_big", &format!("a guest of {mem_mib} MiB takes {cost} MiB with its overheads, over mem_budget_mib (3584)")));
+        }
         if self.vms.values().filter(|v| v.running()).count() >= lim.slots {
             return Err(error(StatusCode::TOO_MANY_REQUESTS, "limit", "no slot free"));
-        }
-        if vcpus > lim.vcpus_max || mem_mib > lim.mem_mib_max {
-            return Err(error(StatusCode::TOO_MANY_REQUESTS, "limit", "over a limit of this runner"));
         }
         // As the runner: a session starts at each boot, and runs at most `max_lifetime_secs` from it.
         let max = lim.max_lifetime_secs * 1000;
@@ -1046,6 +1053,17 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
             let (names, any_name) = want_names(&jb)?;
             let deadline_ms = want_i64(&jb, "deadline_ms")?;
             let boot_opts = want_boot_opts(&jb)?;
+            if vcpus <= 0 || mem_mib <= 0 {
+                return refuse(StatusCode::BAD_REQUEST, "bad_request", "vcpus and mem_mib are at least 1");
+            }
+            if vcpus > f.lock().unwrap().limits.vcpus_max {
+                let max = f.lock().unwrap().limits.vcpus_max;
+                return refuse(StatusCode::BAD_REQUEST, "too_big", &format!("vcpus over vcpus_max ({max})"));
+            }
+            if mem_mib > f.lock().unwrap().limits.mem_mib_max {
+                let max = f.lock().unwrap().limits.mem_mib_max;
+                return refuse(StatusCode::BAD_REQUEST, "too_big", &format!("mem_mib over mem_mib_max ({max})"));
+            }
             // Everything under the lock, and no await while it is held: the
             // guest is made (its disk new or a copy), then booted.
             let made: Result<(), Response> = (|| {
@@ -1056,10 +1074,10 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
                 // As the runner (docs/runner.md, `POST /v1/vms`; crates/runner/src/runtime.rs,
                 // `create`): a `disk` that is not exactly one of its three shapes is `bad_request`,
                 // with nothing made. Then the size: a new disk's and a grown copy's judged against
-                // `disk_mib_max` (`limit`), a copy's source looked up (`not_found`); then the
-                // room for that size, for every shape (`limit`); then, the source's turn held for
-                // the copy, a source not stopped (`conflict`) and one larger than a grown copy
-                // (`bad_request`).
+                // `disk_mib_max` (`too_big`), a copy's source looked up (`not_found`); then the
+                // room for that size (a single disk over `disks_max_bytes` is `too_big`, an
+                // aggregate over it `limit`); then the source's turn held for the copy, a source
+                // not stopped (`conflict`) and one larger than a grown copy (`bad_request`).
                 let shape = || {
                     error(
                         StatusCode::BAD_REQUEST,
@@ -1085,7 +1103,7 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
                 let disk_mib = match (new_mib, &copy_of) {
                     (Some(0), _) => return Err(error(StatusCode::BAD_REQUEST, "bad_request", "disk.new_mib is at least 1")),
                     (Some(n), _) if over_max(n) => {
-                        return Err(error(StatusCode::TOO_MANY_REQUESTS, "limit", "disk.new_mib over disk_mib_max"));
+                        return Err(error(StatusCode::BAD_REQUEST, "too_big", &format!("disk.new_mib over disk_mib_max ({})", g.limits.disk_mib_max)));
                     }
                     (n, Some(src)) => {
                         if !valid_id(src) {
@@ -1099,6 +1117,9 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
                     (Some(n), None) => n,
                     (None, None) => return Err(shape()),
                 };
+                if (disk_mib << 20) > g.limits.disks_max_bytes {
+                    return Err(error(StatusCode::BAD_REQUEST, "too_big", &format!("a disk of {} bytes is over disks_max_bytes ({})", disk_mib << 20, g.limits.disks_max_bytes)));
+                }
                 if g.disks_bytes() + (disk_mib << 20) > g.limits.disks_max_bytes {
                     return Err(error(StatusCode::TOO_MANY_REQUESTS, "limit", "over a limit of this runner"));
                 }
@@ -1125,7 +1146,13 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
             })();
             match made {
                 Err(r) => Ok(r),
-                Ok(()) => boot_or_fail(f, &id, vcpus, mem_mib, names, any_name, deadline_ms, boot_opts).await,
+                Ok(()) => {
+                    let result = boot_or_fail(f, &id, vcpus, mem_mib, names, any_name, deadline_ms, boot_opts).await;
+                    if result.is_err() {
+                        f.lock().unwrap().vms.remove(&id);
+                    }
+                    result
+                }
             }
         }
         ("GET", ["v1", "vms"]) => {
@@ -1184,9 +1211,8 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
                 match g.vms.get(*id) {
                     None => Err(error(StatusCode::NOT_FOUND, "not_found", "no such guest")),
                     Some(_) if vcpus <= 0 || mem_mib <= 0 => Err(error(StatusCode::BAD_REQUEST, "bad_request", "vcpus and mem_mib are at least 1")),
-                    Some(_) if vcpus > lim.vcpus_max || mem_mib > lim.mem_mib_max => {
-                        Err(error(StatusCode::TOO_MANY_REQUESTS, "limit", "over a limit of this runner"))
-                    }
+                    Some(_) if vcpus > lim.vcpus_max => Err(error(StatusCode::BAD_REQUEST, "too_big", &format!("vcpus over vcpus_max ({})", lim.vcpus_max))),
+                    Some(_) if mem_mib > lim.mem_mib_max => Err(error(StatusCode::BAD_REQUEST, "too_big", &format!("mem_mib over mem_mib_max ({})", lim.mem_mib_max))),
                     Some(_) if deadline_ms <= now_ms() => Err(error(StatusCode::BAD_REQUEST, "bad_request", "the deadline is in the past")),
                     Some(vm) if vm.state != "stopped" => Err(error(StatusCode::CONFLICT, "conflict", "the guest is not stopped")),
                     Some(vm) if vm.sealed => Err(error(StatusCode::CONFLICT, "conflict", "the guest is sealed")),
@@ -1299,7 +1325,7 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
         }
         ("POST", ["v1", "vms", id, "disk"]) => {
             // As the runner (docs/runner.md, *Sealed guests*): the body's shape, the guest, then
-            // what is judged of the body alone (0 is `bad_request`, over `disk_mib_max` `limit`),
+            // what is judged of the body alone (0 is `bad_request`, over `disk_mib_max` `too_big`),
             // for a sealed guest as for any; then a guest not stopped, and a sealed one, are
             // `conflict`; then a shrink is `bad_request`, the same size no change, and the room.
             let mut g = f.lock().unwrap();
@@ -1316,7 +1342,7 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
                 return refuse(StatusCode::BAD_REQUEST, "bad_request", "new_mib is at least 1");
             }
             if new_mib > lim.disk_mib_max {
-                return refuse(StatusCode::TOO_MANY_REQUESTS, "limit", "new_mib over disk_mib_max");
+                return refuse(StatusCode::BAD_REQUEST, "too_big", &format!("new_mib over disk_mib_max ({})", lim.disk_mib_max));
             }
             if vm.state != "stopped" {
                 return refuse(StatusCode::CONFLICT, "conflict", "a stopped guest's disk alone grows");
@@ -1326,6 +1352,12 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
             }
             if new_mib < vm.disk_mib {
                 return refuse(StatusCode::BAD_REQUEST, "bad_request", "a disk only grows");
+            }
+            if new_mib == vm.disk_mib {
+                return ok(vm.obj(id));
+            }
+            if (new_mib << 20) > lim.disks_max_bytes {
+                return refuse(StatusCode::BAD_REQUEST, "too_big", &format!("a disk of {} bytes is over disks_max_bytes ({})", new_mib << 20, lim.disks_max_bytes));
             }
             if disks - (vm.disk_mib << 20) + (new_mib << 20) > lim.disks_max_bytes {
                 return refuse(StatusCode::TOO_MANY_REQUESTS, "limit", "over a limit of this runner");

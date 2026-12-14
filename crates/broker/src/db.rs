@@ -904,6 +904,16 @@ impl Db {
         Ok(())
     }
 
+    /// A wait-enabled create that the runner refused for capacity was only
+    /// an admission probe; its allocated row must not be client-visible.
+    pub fn discard_failed_create(&self, id: i64) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE sandboxes SET status = 'deleted' WHERE id = ?1 AND status = 'failed'",
+            params![id],
+        )?;
+        Ok(())
+    }
+
     /// running -> stopped, once per session. Returns whether this call made the
     /// transition, so usage is recorded exactly once whoever notices the stop.
     /// With `hold`, the operator's hold is set in the same statement.

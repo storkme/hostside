@@ -2,6 +2,9 @@
 //! a consumer's code in Rust) share. The transport to the broker, the copy of files, the
 //! sizes and durations, and the steps of an environment build.
 
+/// The line a call that may be waiting for room prints on stderr after 2 s (with `hostside: `).
+pub const WAITING_FOR_ROOM: &str = "this call may be waiting for room; hostside status shows it";
+
 pub mod api;
 pub mod cp;
 pub mod ndjson;

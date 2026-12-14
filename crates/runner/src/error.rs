@@ -40,6 +40,9 @@ impl ApiError {
     pub fn too_long(message: impl Into<String>) -> ApiError {
         ApiError { status: StatusCode::BAD_REQUEST, code: "too_long", message: message.into(), grant: None }
     }
+    pub fn too_big(message: impl Into<String>) -> ApiError {
+        ApiError { status: StatusCode::BAD_REQUEST, code: "too_big", message: message.into(), grant: None }
+    }
     pub fn not_found(message: impl Into<String>) -> ApiError {
         Self::new(StatusCode::NOT_FOUND, "not_found", message)
     }
@@ -107,6 +110,14 @@ mod tests {
         assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
         let bytes = axum::body::to_bytes(r.into_body(), 4096).await.unwrap();
         assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(), serde_json::json!({"error": {"code": "limit", "message": "no slot free"}}));
+    }
+
+    #[tokio::test]
+    async fn too_big_is_a_bad_request_with_its_code() {
+        let r = ApiError::too_big("vcpus over vcpus_max (2)").into_response();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(r.into_body(), 4096).await.unwrap();
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(), serde_json::json!({"error": {"code": "too_big", "message": "vcpus over vcpus_max (2)"}}));
     }
 
     #[tokio::test]

@@ -368,6 +368,10 @@ impl Runtime {
         let mut slots = self.slots.lock().unwrap();
         let budget = self.cfg.limits.mem_budget_mib as u64;
         let used: u64 = slots.cost.iter().sum();
+        if cost > budget {
+            // The broker reads `over <key> (<N>)` from the message; keep that shape.
+            return Err(ApiError::too_big(format!("a guest of {mem_mib} MiB takes {cost} MiB with its overheads, over mem_budget_mib ({budget})")));
+        }
         if used + cost > budget {
             return Err(ApiError::limit(format!(
                 "no memory budget: a guest of {mem_mib} MiB takes {cost} MiB with its overheads, {} of {budget} MiB are free",
@@ -503,10 +507,12 @@ impl Runtime {
             return Err(ApiError::bad_request("vcpus and mem_mib are at least 1"));
         }
         if vcpus > self.cfg.limits.vcpus_max {
-            return Err(ApiError::limit(format!("vcpus over vcpus_max ({})", self.cfg.limits.vcpus_max)));
+            // The broker reads `over <key> (<N>)` from the message; keep that shape.
+            return Err(ApiError::too_big(format!("vcpus over vcpus_max ({})", self.cfg.limits.vcpus_max)));
         }
         if mem_mib > self.cfg.limits.mem_mib_max {
-            return Err(ApiError::limit(format!("mem_mib over mem_mib_max ({})", self.cfg.limits.mem_mib_max)));
+            // The broker reads `over <key> (<N>)` from the message; keep that shape.
+            return Err(ApiError::too_big(format!("mem_mib over mem_mib_max ({})", self.cfg.limits.mem_mib_max)));
         }
         Ok(())
     }
@@ -520,19 +526,23 @@ impl Runtime {
         Ok(())
     }
 
-    /// `state_reserve_bytes` and `disks_max_bytes`, for a disk of `size` more; the size is
-    /// reserved until the guest is in the map (`unreserve`) or the create is undone.
-    fn check_space(&self, size: u64) -> Result<(), ApiError> {
+    /// `state_reserve_bytes` and `disks_max_bytes`; `delta` is reserved until the guest is in the
+    /// map (`unreserve`) or the create is undone, and `disk_size` is the whole disk being judged.
+    fn check_space(&self, delta: u64, disk_size: u64) -> Result<(), ApiError> {
+        if disk_size > self.cfg.limits.disks_max_bytes {
+            // The broker reads `over <key> (<N>)` from the message; keep that shape.
+            return Err(ApiError::too_big(format!("a disk of {disk_size} bytes is over disks_max_bytes ({})", self.cfg.limits.disks_max_bytes)));
+        }
         let free = crate::linux::statfs_available(&self.cfg.state_dir).map_err(|e| ApiError::internal(format!("the state filesystem: {e}")))?;
         if free < self.cfg.limits.state_reserve_bytes {
             return Err(ApiError::limit(format!("the state filesystem has {free} bytes free, under its reserve")));
         }
         let mut reserved = self.reserved.lock().unwrap();
-        let sum = self.disks_bytes() + *reserved + size;
+        let sum = self.disks_bytes() + *reserved + delta;
         if sum > self.cfg.limits.disks_max_bytes {
             return Err(ApiError::limit(format!("the disks would hold {sum} bytes, over disks_max_bytes")));
         }
-        *reserved += size;
+        *reserved += delta;
         Ok(())
     }
 
@@ -809,7 +819,8 @@ impl Runtime {
                     return Err(ApiError::bad_request("disk.new_mib is at least 1"));
                 }
                 if *mib > self.cfg.limits.disk_mib_max {
-                    return Err(ApiError::limit(format!("disk.new_mib over disk_mib_max ({})", self.cfg.limits.disk_mib_max)));
+                    // The broker reads `over <key> (<N>)` from the message; keep that shape.
+                    return Err(ApiError::too_big(format!("disk.new_mib over disk_mib_max ({})", self.cfg.limits.disk_mib_max)));
                 }
                 *mib as u64 * 1024 * 1024
             }
@@ -824,7 +835,8 @@ impl Runtime {
                     return Err(ApiError::bad_request("disk.new_mib is at least 1"));
                 }
                 if *mib > self.cfg.limits.disk_mib_max {
-                    return Err(ApiError::limit(format!("disk.new_mib over disk_mib_max ({})", self.cfg.limits.disk_mib_max)));
+                    // The broker reads `over <key> (<N>)` from the message; keep that shape.
+                    return Err(ApiError::too_big(format!("disk.new_mib over disk_mib_max ({})", self.cfg.limits.disk_mib_max)));
                 }
                 if !valid_id(src) {
                     return Err(ApiError::bad_request("an id is ^[a-z0-9][a-z0-9-]{0,39}$"));
@@ -845,7 +857,7 @@ impl Runtime {
         // no session knows that the call which set it is gone (`clear_unfinished_start`).
         let _turn = guest.turn.try_lock().expect("a new guest's turn is free");
         // The disk's bytes, reserved until the guest is in the map, where they are counted.
-        self.check_space(size)?;
+        self.check_space(size, size)?;
         // The id is claimed under the pool's lock, taken first and held to the claim (its order
         // everywhere: pool, then map). Every create takes it, so creates are one at a time from
         // the checks to the claim: of two creates of one id, one is `exists` and takes nothing,
@@ -932,7 +944,7 @@ impl Runtime {
             // again under the source's turn: the record and the disks' sum take the size copied,
             // and the growth is checked against `disks_max_bytes` as a reservation of its own.
             if made > size {
-                if let Err(e) = self.check_space(made - size) {
+                if let Err(e) = self.check_space(made - size, made) {
                     undo(self, Some(slot), true);
                     return Err(e);
                 }
@@ -1562,7 +1574,8 @@ impl Runtime {
             return Err(ApiError::bad_request("new_mib is at least 1"));
         }
         if new_mib > self.cfg.limits.disk_mib_max {
-            return Err(ApiError::limit(format!("new_mib over disk_mib_max ({})", self.cfg.limits.disk_mib_max)));
+            // The broker reads `over <key> (<N>)` from the message; keep that shape.
+            return Err(ApiError::too_big(format!("new_mib over disk_mib_max ({})", self.cfg.limits.disk_mib_max)));
         }
         let _turn = self.turn_of(&guest).await?;
         match guest.state() {
@@ -1584,7 +1597,7 @@ impl Runtime {
         if new_size == old_size {
             return Ok(guest.view());
         }
-        self.check_space(new_size - old_size)?;
+        self.check_space(new_size - old_size, new_size)?;
         let grow = (|| -> std::io::Result<()> {
             let f = std::fs::OpenOptions::new().write(true).open(&guest.disk)?;
             f.set_len(new_size)?;

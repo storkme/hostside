@@ -227,7 +227,8 @@ hold open. Counted, one slot each:
 - a logs stream;
 - a file read;
 - a console read (*The console*);
-- a network read the runner answers (*The network counts*).
+- a network read the runner answers (*The network counts*);
+- a create or resume once it has to wait for room (*Waiting for room*).
 
 **Not counted**: the broker's own calls (a command's watcher, a timeout's
 kill, the sweep), so nothing a client holds can make its network cut or an
@@ -235,22 +236,26 @@ idle stop wait. (Nor can what it holds elsewhere: a sandbox's lock is never
 held across a wait whose length a guest or a client decides, *Calls that
 change one sandbox take turns*; a sandbox has at most eight watchers; and a
 socket is served at most 256 connections at once, *What a client can hold
-open*.) Each slot is taken before the runner or the agent is asked,
-and given back when the call ends, however it ends. One past the cap is
+open*.) Each slot is taken before the runner or the agent is asked, except
+that a create or resume carrying `wait_ms` takes no slot if it never waits
+and takes one only when it first has to wait for room; each is given back
+when the call ends, however it ends. One past the cap is
 refused at once with `broker_quota` (`cap: "long_calls"`), never queued: it
-clears as the client's own long calls end, so retry later rather than give
-up. `hostside_long_calls{client}` shows the slots in use;
+clears as the client's own long calls end. `hostside_long_calls{client}` shows the slots in use;
 `hostsided --check-config` prints every client's cap and their sum.
 
 **When the client hangs up** (2026-11-14; step 3):
 
 - **A call that only reads is dropped**: a wait, or a logs stream, a file
-  read, a console read or a network read whose answer has not started
-  yet. Its connection to the
-  agent closes and the slot is back at once. The broker logs
-  `broker_client_gone`. A wait changes nothing: the command runs on, and its
-  watcher still records its end (and sends the `done` notice of a detached
+  read, a console read or a network read whose answer has not started yet.
+  Its connection to the agent closes and the slot is back at once. The broker
+  logs `broker_client_gone`. A wait changes nothing: the command runs on, and
+  its watcher still records its end (and sends the `done` notice of a detached
   one).
+- **A create or resume waiting for room with no attempt under way is dropped
+  at once** when its client hangs up. Its place in the queue and its
+  long-call slot are freed, the broker logs `broker_client_gone`, and it
+  wakes the next head.
 - **A stream already under way ends with its connection**, and its slot is
   back at once. A `/stream` toward a guest that has stopped reading is
   waited for while its client is there (a reader may pause): the broker
@@ -263,8 +268,10 @@ up. `hostside_long_calls{client}` shows the slots in use;
   would not be seen, and from then a frame the guest does not take within
   30 s ends the stream. **An attached command runs on**
   (every command is the agent's to keep), and its watcher records its end.
-- **A call that changes something is not dropped**: an attached command
-  being started, a create, a resume. It runs to its end and is recorded.
+- **A call that changes something is not dropped once an attempt is under
+  way**: an attached command being started, a create or resume attempt. It
+  runs to its end and is recorded. A create that succeeds after its client
+  has gone is deleted as today (*Other request rules*).
 
 So a caller that times out and retries cannot fill its own cap with
 orphans.
@@ -308,7 +315,7 @@ bodies noted.
 | GET | `/v1/sandboxes/{name}` | | the sandbox object |
 | DELETE | `/v1/sandboxes/{name}` | | 204; stops it first if it's running (its usage ledgered), and removes its workspace; `broker_held` (409) while an operator holds it (*Control socket*); `broker_protected` (409) while it is protected (*Protected sandboxes*) |
 | POST | `/v1/sandboxes/{name}/stop` | | the sandbox object plus `usage` for the session just stopped: `{"active_cpu_ms", "duration_ms", "ingress_bytes", "egress_bytes"}` (null fields if nothing ran); a persistent one keeps its workspace |
-| POST | `/v1/sandboxes/{name}/resume` | optional `{"disk_mib": n}` (`disk_mb`, the old name, kept for now), and `{"grants": ["<name>"…]}` or `{"grant_set": "<name>"}` (a selection of the stored grants; see *Resume*), and `narrow` (see *Narrowing a grant's scope*) | the sandbox object, booted on its kept workspace (see *Resume*); `broker_held` (409) while an operator holds it (*Control socket*); `broker_protected` (409) while it is protected (*Protected sandboxes*) |
+| POST | `/v1/sandboxes/{name}/resume` | optional `{"disk_mib": n}` (`disk_mb`, the old name, kept for now), and `{"grants": ["<name>"…]}` or `{"grant_set": "<name>"}` (a selection of the stored grants; see *Resume*), `wait_ms` (see *Waiting for room*), and `narrow` (see *Narrowing a grant's scope*) | the sandbox object, booted on its kept workspace (see *Resume*); `broker_held` (409) while an operator holds it (*Control socket*); `broker_protected` (409) while it is protected (*Protected sandboxes*) |
 | POST | `/v1/sandboxes/{name}/extend` | `{"ms": n}` | the sandbox object; clamped, and refused once the session has reached its maximum lifetime (see *Limits*) |
 | PUT | `/v1/sandboxes/{name}/profile` | `{"profile": "<name>"}` or `{"profiles": ["<name>"…]}` | the sandbox object; see *Network*, *Profiles that compose* |
 | PUT | `/v1/sandboxes/{name}/grants` | `{"grants": ["<name>"…]}` or `{"grant_set": "<name>"}`, and optionally `narrow` (see *Narrowing a grant's scope*) | the sandbox object; see *Capabilities* |
@@ -414,7 +421,7 @@ applies to sandbox objects nested in `/v1/status` and in the sandbox list.
 ```json
 {"task": "suite", "profile": "deps-npm", "persistent": false, "vcpus": 1,
  "mem_mib": 1024, "disk_mib": 2048,
- "timeout_ms": 600000, "snapshot_expiry_ms": 604800000,
+ "timeout_ms": 600000, "snapshot_expiry_ms": 604800000, "wait_ms": 600000,
  "grants": ["docs.search"],
  "env": {"CI": "1"},
  "source": {"git": {"url": "https://github.com/o/r", "depth": 1, "revision": "main"}}}
@@ -455,6 +462,9 @@ used on resume, with removed config grants dropped; a resume body may select
 only a subset.
 
 `narrow` is optional (HS-64): see *Narrowing a grant's scope*.
+
+`wait_ms` is optional: a whole number from 1 to 3600000. See *Waiting
+for room*.
 
 **Commands** body:
 
@@ -750,7 +760,7 @@ clients. Caps that don't apply are `null`, never a magic number.
     "cpu_ms_month": null,
     "cpu_ms_day": null,
     "cpu_ms_month_pool": null,
-    "running": null,
+    "running": 2,
     "vcpus_per_sandbox": 2,
     "timeout_max_ms": 2700000,
     "extend_max_ms": 900000,
@@ -766,9 +776,23 @@ clients. Caps that don't apply are `null`, never a magic number.
     "disk_mib_max": 4096,
     "workspaces_max": 17
   },
+  "waiting": [
+    {"kind": "create", "waits_for": "running",
+     "arrived_at": "2026-12-14T12:00:00Z",
+     "wait_until": "2026-12-14T12:10:00Z", "ahead": 1},
+    {"kind": "resume", "sandbox": "sw-assistant-12", "waits_for": "capacity",
+     "arrived_at": "2026-12-14T12:00:00Z",
+     "wait_until": "2026-12-14T12:10:00Z", "ahead": 0}
+  ],
   "sandboxes": [
     {"name": "sw-assistant-17", "task": "suite", "status": "running",
      "profile": "deny-all", "profiles": ["deny-all"], "persistent": false,
+     "…": "the sandbox object"},
+    {"name": "sw-assistant-18", "task": "suite", "status": "running",
+     "profile": "deny-all", "profiles": ["deny-all"], "persistent": false,
+     "…": "the sandbox object"},
+    {"name": "sw-assistant-12", "task": "suite", "status": "stopped",
+     "profile": "deny-all", "profiles": ["deny-all"], "persistent": true,
      "…": "the sandbox object"}
   ]
 }
@@ -811,6 +835,16 @@ clients. Caps that don't apply are `null`, never a magic number.
   does (docs/cli.md); a broker without the key is one from before it. It
   shows nothing a single upload would not, and nothing of a profile's
   hosts.
+- `waiting` is this client's calls waiting for room. Each has `kind`
+  (`"create"` or `"resume"`); `sandbox` on a resume only; `waits_for`
+  (`"running"` or `"capacity"`); `arrived_at`, when the broker accepted the
+  call and therefore the time that orders the queue; `wait_until`,
+  `arrived_at` plus `wait_ms`; and `ahead`, the number already before it in
+  that queue, including other clients but naming none of them. `arrived_at`
+  and `wait_until` are strings in the format `created_at` and `expires_at`
+  use: absolute times in this API are `*_at`/`*_until` strings, and `*_ms`
+  are durations. They are not Unix-millisecond numbers. It is `[]` when the
+  client has none.
 - **These spellings are the contract.** The code uses exactly these names,
   not synonyms like `group_cpu_ms_day`, `switch` or `max_vcpus`. (The config
   keys they mirror are `mem_mib_max` and `disk_mib_max` since 2026-12-06;
@@ -832,11 +866,11 @@ which may name a path of its host's, stays in the broker's log).
 
 | code | HTTP | when |
 |---|---|---|
-| `broker_bad_request` | 400 | malformed JSON, a bad ID, a bad field type; a body the agent judged malformed (a path not under `/work`); a request's body that did not arrive within 60 s; a session or an extend longer than the host allows one session (the runner's `too_long`; the message names the host's most, so the client asks for less); an environment's name off its rule in a path (in a create's `source` it is `broker_refused`), both keys of one pair in its defaults, an environment `PUT` whose sandbox was made from that environment, a create's `disk_mib` below its environment's (*Environments*); `profile` with `profiles`, a `profiles` that is not one to eight names with none twice, a profile that stands alone named with another, a list whose union holds more than 100 names (*Profiles that compose*) |
+| `broker_bad_request` | 400 | malformed JSON, a bad ID, a bad field type; a create or resume `wait_ms` that is not a whole number from 1 to 3600000; a body the agent judged malformed (a path not under `/work`); a request's body that did not arrive within 60 s; a session or an extend longer than the host allows one session (the runner's `too_long`; the message names the host's most, so the client asks for less); a guest over a host maximum (the runner's `too_big`; its message names that maximum); an environment's name off its rule in a path (in a create's `source` it is `broker_refused`), both keys of one pair in its defaults, an environment `PUT` whose sandbox was made from that environment, a create's `disk_mib` below its environment's (*Environments*); `profile` with `profiles`, a `profiles` that is not one to eight names with none twice, a profile that stands alone named with another, a list whose union holds more than 100 names (*Profiles that compose*) |
 | `broker_unknown_profile` | 400 | a profile it names, alone or in a list, isn't one of this client's |
 | `broker_refused` | 403 | a forbidden field or value (env on persistent, an unknown create field, a `source` that isn't one of git, from and environment, `42` included, a `source.from` or `source.environment` that is not a name, an unknown key in an environment's defaults, …); an upload the agent refused whole (`reason`: `escape`, `unsupported_entry`); an environment `PUT` whose sandbox is not stopped, in the table or on the runner, or was revoked; a create from an environment whose disk is on another runner than its client's now; a resume of a sandbox whose guest an unfinished environment `PUT` sealed (*Environments*) |
 | `broker_widen` | 403 | a profile change the client's `widen` rule doesn't allow, a list's judged by its union (*Profiles that compose*); a create from an environment, or an environment's defaults, wider than its sandbox allows (*Environments*) |
-| `broker_quota` | 403 | a cap is reached; `cap` says which (below). Always 403, never 429. Most caps are budgets; `long_calls`, `detached` and `capacity` clear by themselves, so retry later rather than give up |
+| `broker_quota` | 403 | a cap is reached; `cap` says which (below). Always 403, never 429. A create or resume without `wait_ms` is refused at once when its room is unavailable; one with it may wait only for `running` or `capacity` room, as below |
 | `broker_secret` | 403 | a secret shape in env or args, or in an upload from a client whose `uploads_secret_check` is on |
 | `broker_not_owner` | 403 | a `source.from`, or an environment `PUT`'s `source.sandbox`, that isn't the caller's persistent sandbox with a guest (none, another client's, one not kept, one deleted, `gone` or failed, one from before the runner) |
 | `broker_not_allowed` | 404 | an unknown endpoint |
@@ -855,7 +889,7 @@ which may name a path of its host's, stays in the broker's log).
 | `broker_upstream` | 502 | the runner failed or did not answer, or the guest closed a connection mid-call: `upstream_status` and `upstream_code` are the runner's (null when it did not answer), save one case in the runner-mapping table below: a grant refused at a resume that boots reads `502`, `boot_failed`, as before HS-9. Nothing is mirrored any more: always 502 |
 | `broker_disk_full` | 507 | the workspace had no room for an upload |
 | `broker_internal` | 500 | a broker bug (or a call the runner refused as badly built) |
-| `broker_client_gone` | 499 (nobody receives it) | the client hung up while a call that only reads was still waiting, so the call was dropped (*Long calls*). It exists for the broker's log and `hostside_refusals_total`. |
+| `broker_client_gone` | 499 (nobody receives it) | the client hung up while a call that only reads, or a create or resume waiting for room, was still waiting, so the call was dropped (*Long calls*, *Waiting for room*). It exists for the broker's log and `hostside_refusals_total`. |
 | `broker_stream_cap` | (none; a stream line) | the last line of a command or logs stream that hit `stream_byte_cap`, or of a command whose log reached the agent's cap. A command's own stream kills the command; a logs read ends and leaves the command running. See *Byte caps on streams*. |
 | `broker_resume_policy` | 409 | **reserved, never sent** since step 3: a resume's network needs no readback, as the proxy's list is the policy |
 
@@ -878,7 +912,8 @@ How the runner's and the agent's words map:
 | runner | `bad_request`, `exists`, `conflict` | `broker_internal` (the broker built a bad call), logged; `conflict` on `open` or on an extend's deadline (the guest is not running) is `broker_not_running`; `conflict` on a resume's start or growth is `broker_refused` when a `GET` of the guest that follows answers and shows `"sealed": true`, and any other end of that `GET` (no answer, `not_found`, not sealed) leaves the `conflict` as this row maps it (*Environments*) |
 | runner | `not_found` | the row `gone` (with the sweep's notice), then `broker_not_found`. At a console read the row is left as it is: `broker_logs_gone` while its `logs_until` is to come, `broker_not_found` for a sandbox gone or deleted, else `broker_upstream` with the runner's 404 and `not_found` (a runner from before the console call answers every guest so; the sweep finds a guest that is really gone). At a network read likewise, except that within its `logs_until` the row's own copy answers, and a sandbox still `starting` has no counts yet. At a create from an environment (the copy's source is the environment's disk) the environment is removed, as the sweep removes one whose disk is gone (*Environments*), and the answer is `broker_not_found` |
 | runner | an answer to a seal that is not a success, and no answer (an environment `PUT`'s step 3, *Environments*; a 200 goes on to the commit) | a mapping of its own, and no other row applies: `conflict` (the guest runs, or its process survived its kill) is `broker_refused`, with nothing sealed; anything else, `not_found` and no answer included, is `broker_upstream` (`upstream_status` and `upstream_code` the runner's, null when it did not answer), with the row left as it is and never marked `gone` (a runner from before the seal answers `not_found` for the path whatever guest it holds), and the guest may be sealed |
-| runner | `limit` | `broker_quota`, `cap: "capacity"` |
+| runner | `limit` | `broker_quota`, `cap: "capacity"`; it means the guest could fit on an empty host, but does not fit now |
+| runner | `too_big` (any call reaching the runner: create, copy, resume or disk growth) | `broker_bad_request`; the broker builds its own message naming the host maximum the request exceeds, and does not pass on the runner's message. An older runner still sends `limit` for these cases, which maps to `broker_quota`, `cap: "capacity"` |
 | runner | `too_long` (a deadline past the host's `max_lifetime_secs` after the session's start: a create's or a resume's, extends included) | `broker_bad_request`, "this host allows at most N min per session (the runner's max_lifetime_secs); ask a shorter --timeout or extend less"; of the runner's message only its number is read, for N |
 | runner | `grant_refused` (with `grant` and `word`), at a create, a live change of grants or a resume of a running sandbox, whose grants hold that name | `broker_grant_refused`, with the `grant` and the `word` |
 | runner | `no_capabilities`, at a create with grants | `broker_grant_refused`, the create's first grant and `word: "unavailable"` |
@@ -899,6 +934,70 @@ How the runner's and the agent's words map:
 | agent | `spawn` | the command's exit (`exit_code` null, `status: finished`), not a refusal |
 | agent | `io_error`, `bad_frame` | `broker_internal` |
 | agent | `unknown_frame` | `broker_internal`, its message saying the image's agent refused a frame the broker sent (with the type's number, if the agent's message names one; nothing else the agent says is repeated): most often the two are not of one build (rebuild the image, deploy both from one commit). An agent whose `ready` is of another protocol version is refused the same way before a frame is sent |
+
+### Waiting for room
+
+`POST /v1/sandboxes` and `POST /v1/sandboxes/{name}/resume` may carry
+`wait_ms`, a whole number from 1 to 3600000. Anything else, including
+zero, a negative number, a number over that limit, a string or a fraction,
+is `broker_bad_request`: `wait_ms must be a whole number from 1 to
+3600000`. Without `wait_ms`, a call never waits; when no call is waiting
+ahead of it, its admission is unchanged.
+
+Only a create or resume that would be refused with `broker_quota`,
+`cap: "running"` or `cap: "capacity"`, waits. Every other refusal answers at
+once. There is one `running` queue for each budget (the refusal's
+`scope: "group"`) and one `capacity` queue for each runner. A client with no
+budget has no running cap and therefore never waits for one.
+
+The broker assigns each accepted call an arrival number. A queue is strictly
+in that order, and only its head tries for room. While anyone waits, a later
+call that needs that room does not pass them: with `wait_ms` it joins the
+queue; without it it is refused at once with the same `broker_quota` and the message
+`other calls are waiting for one of this budget's running places; send wait_ms
+to wait with them` for `running`, or `other calls are waiting for room on this
+host; send wait_ms to wait with them` for `capacity`. A head that does not fit
+remains the head. Time is measured on a monotonic clock.
+
+Before it waits, and again when it gets room, the call is judged from its
+first step with the current config, environment, source sandbox and resume
+sandbox. It holds no environment shared lock, source-sandbox turn,
+resume-sandbox turn or `resuming` claim while it waits. It can therefore
+receive any refusal a new call would receive after it gets room. A create
+attempt carrying `wait_ms` that the runner refuses for room leaves nothing a
+client can see (no sandbox in `/v1/status` or `GET /v1/sandboxes`),
+whether it goes on waiting or its time is up; a call without `wait_ms` leaves
+what it leaves today. A resume refused for room remains stopped and resumable.
+Disk growth already made by an earlier attempt of that resume stays made;
+later attempts skip the growth and still re-check the rest of the resume.
+
+A create or resume takes a long-call slot only when it first has to wait; one
+that never waits takes none. The slot is given back when the call ends,
+however it ends. With no slot free, it is refused at once with
+`broker_quota`, `cap: "long_calls"` (*Long calls*).
+
+When `wait_ms` ends, the call answers with the last `broker_quota` it was
+waiting on, with the same `cap` and `scope` as a call that did not wait, and
+the message `waited N s and this budget still has no running place free` for
+`running`, or `waited N s and this host still has no room` for `capacity`,
+where N is the whole seconds waited, rounded to the nearest whole second. An
+attempt already under way at that deadline finishes and supplies the call's
+answer. Closing the client's connection while it waits (no attempt under way)
+drops it at once, frees its place in the queue and its long-call slot, logs
+`broker_client_gone`, and wakes the next head. During an attempt already
+under way nothing changes from a call without `wait_ms`: it is not dropped,
+and a create that succeeds after the client has gone is deleted (*Other
+request rules*).
+
+A stop, delete, guest found gone or halted by the sweep, failed create,
+failed or finished resume (its `resuming` claim), or stale `starting` row
+changed to `failed` wakes the head of the queue whose room it could free. A
+waiter leaving for any reason wakes the next head. The broker also re-checks
+each head slowly, no faster than every five seconds. A call arms its wake-up
+before checking for room (and a head is already in the queue before its
+check), so a wake-up between finding no room and waiting is not lost. A broker restart drops
+waiting connections; a client that still wants room asks again and joins the
+back.
 
 ### Limits: clamped or refused
 
@@ -943,7 +1042,7 @@ How the runner's and the agent's words map:
   sandbox from before the broker kept a session's start, whose extends it
   counts from the boot's end.
 - **Long calls past `long_calls_max` are refused** with `broker_quota`, at
-  once and before the agent is asked (see *Long calls*).
+  once when a slot would be taken (see *Long calls*).
 - **Log retention** (step 3): the agent keeps the logs of the **64** most
   recent commands and at most **256 MiB** of finished commands' logs, on the
   workspace (so they count against its disk), and prunes the oldest
@@ -992,10 +1091,12 @@ How the runner's and the agent's words map:
 - `cwd` and `path` must be printable ASCII; `/vercel` paths are taken as
   `/work` ones (*The sandbox object*).
 - JSON bodies are capped at 1 MiB.
-- **A call runs to its end** even if the client hangs up. Each request runs
-  in its own task, so a call that has changed something on the runner always
-  goes on to record it in the table. (A hang-up still ends a stream; the
-  command runs on.)
+- **A call runs to its end** even if the client hangs up, once its attempt is
+  under way. A create or resume still waiting for room (with no attempt under
+  way) is dropped at once and logs `broker_client_gone`; once an attempt is under way, it runs to its
+  end. Each request runs in its own task, so a call that has changed
+  something on the runner always goes on to record it in the table. (A
+  hang-up still ends a stream; the command runs on.)
 - **A create whose client hung up is undone.** If the client has gone by the
   time the sandbox is running, nobody heard its name, so the broker deletes
   it (stopping it first, as any delete does) rather than leave it to idle
@@ -1005,9 +1106,11 @@ How the runner's and the agent's words map:
   client that gave up on a create still looks at its list.
 - **Calls that change one sandbox take turns:** create, delete, stop,
   resume, extend, profile, grants and protected, and an environment `PUT`
-  on its sandbox. Each holds the sandbox's lock
-  from its first runner call to its last table write, and reads the sandbox
-  again once it has the lock, since the call before it may have changed it.
+  on its sandbox. Each holds the sandbox's lock for each attempt (from its
+  first runner call to its last table write or that attempt's end), and reads
+  the sandbox again once it has the lock, since the call before it may have
+  changed it. A resume waiting for room releases the lock between attempts
+  and holds no `resuming` claim (*Waiting for room*).
   A call that also takes its client's environments lock takes that one first
   (*Environments*, *The environments lock*).
   A request body is read and checked before the lock is taken, so a slow
@@ -1075,6 +1178,9 @@ included when present. The session id is stored before the runner start call.
 
 **The broker never asks for** anything else: `/v1` has no way to ask for
 ports, mounts, another image or another runner.
+
+A create body may also carry `wait_ms` (*Waiting for room*). It is broker
+admission control only: it is not sent to the runner.
 
 **Refused in the body:** `env` on a persistent sandbox (it would sit in the
 kept workspace's record), a `source` that isn't one of `git`, `from` and
@@ -1644,6 +1750,8 @@ stop. The broker:
    now plus the create's `timeout_ms`, capped at `timeout_max_ms`;
 3. answers once the guest runs.
 
+The body may independently include `"wait_ms": n` (*Waiting for room*).
+
 There is no readback of the network: the proxy's list is the policy (0003,
 section 3), so `broker_resume_policy` has no cause left. The runner's stored
 capability grants are updated when the running session is narrowed. A resume
@@ -1664,10 +1772,14 @@ the call counted as a use (`last_used`), and, when the refusal came at the
 start, the new session id and `cap_enabled`, which a resume writes before
 it asks for the start, stay; nothing is restored.
 
-A resume in flight counts against the budget's `running` cap until its
+A resume attempt in flight counts against the budget's `running` cap until its
 row says running: the cap is checked and the place claimed in one step, so
-resumes at once cannot pass it together. Its place is given up however the resume ends, whether it
-succeeds, fails or the client hangs up.
+resumes at once cannot pass it together. It holds its sandbox turn and
+`resuming` claim for that attempt only, never while waiting for room; its
+place and claim are released between attempts and when the resume ends.
+
+`wait_ms` is as for create (*Waiting for room*). It is not part of a
+sandbox's stored state.
 
 ## Protected sandboxes
 
@@ -2090,10 +2202,11 @@ then.
 
 Each client has one environments lock, which a call takes before any
 sandbox's turn. A create from an environment takes it shared, before its
-policy check and its row, and holds it until the runner has answered its
-create (the runner's one answer, after the copy and the boot) or the broker
-has given up on it, so a replacement lands wholly before it or wholly after
-it, and the disk it copies is the one whose record judged it. A `PUT` and a
+policy check and its row, and holds it for each attempt until the runner has
+answered its create (the runner's one answer, after the copy and the boot) or
+the broker has given up on that attempt, never while waiting for room, so a
+replacement lands wholly before it or wholly after it, and the disk it copies
+is the one whose record judged it. A `PUT` and a
 `DELETE` (the client's, the operator's, the sweep's), and the sweep's
 removal of an environment whose disk is gone, take it whole, and one
 waiting holds back the creates that come after it. A `PUT` or a `DELETE`
@@ -2178,12 +2291,12 @@ says (below).
   (*Resume*), and so does a kept list that would now fail the list's rules,
   the whole list (*Profiles that compose*, *A stored list, under the config
   as it is now*).
-- **Its turn.** The create takes its client's environments lock shared
-  (*The environments lock*), reads the environment, judges the create, writes
-  its row and the environment's last create, and holds the lock until the
-  runner has answered (*What the broker asks of the runner on create*) and,
-  when the answer is `not_found`, the environment is removed (*A disk
-  gone*).
+- **Its turn.** For each attempt, never while waiting for room, the create
+  takes its client's environments lock shared (*The environments lock*),
+  reads the environment, judges the create, writes its row and the
+  environment's last create, and holds the lock until the runner has answered
+  (*What the broker asks of the runner on create*) and, when the answer is
+  `not_found`, the environment is removed (*A disk gone*).
 - **Its origin.** The sandbox records the environment's name and the build
   it copied, and its object carries them as `environment` for its life
   (*The sandbox object*). The audit's `create` row carries them too.
@@ -2435,9 +2548,12 @@ error.
   A single Rust build can take several CPU minutes.
 - The broker knows clients, not a client's users or channels: a limit per
   user or per channel is the client's to keep.
-- The runner's own limits apply on top (its slots, the most vCPUs, memory
-  and disk a guest may have, the sum of every guest's disk, the state
-  filesystem's reserve): its refusal is `broker_quota`, `cap: "capacity"`.
+- The runner's own limits apply on top. Room that can clear (slots, current
+  memory budget, aggregate disk bytes, or the state filesystem's reserve) is
+  `broker_quota`, `cap: "capacity"`; a request that could not fit on an
+  otherwise empty host (`vcpus_max`, `mem_mib_max`, `disk_mib_max`, one
+  guest over the whole memory budget, or one disk over `disks_max_bytes`) is
+  `broker_bad_request` (*Refusals*).
 - The ledger sums each ended session's CPU: the runner's
   `last_end.usage.cpu_usec / 1000`, read from the stop's answer (or the
   sweep's list, for a session that ended on its own).
@@ -3054,6 +3170,9 @@ computes it with the other per-client gauges.
 
 `hostside_long_calls{client}` is a gauge: the client's long calls open
 now, out of its `long_calls_max` (*Long calls*). It is read when `/metrics` is.
+
+`hostside_waiting_calls{client,cap}` is a gauge: creates and resumes waiting
+for room now, by client and `cap` (`running` or `capacity`).
 
 `hostside_foreign_sandboxes` counts the guests on a runner that are
 not of this database's tag.

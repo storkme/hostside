@@ -34,6 +34,7 @@ test-hooks = []
 
 [dev-dependencies]
 hostsided = { path = ".", features = ["test-hooks"] }
+tokio = { workspace = true, features = ["test-util"] }
 hyper = { workspace = true, features = ["server", "http1"] }
 tar.workspace = true
 base64 = "0.22"

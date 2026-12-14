@@ -309,6 +309,11 @@ async fn runner_errors_are_wrapped_never_raw() {
     assert_eq!((r.status, r.code().as_str()), (403, "broker_quota"));
     assert_eq!(r.json()["error"]["cap"], "capacity");
 
+    h.fake.lock().unwrap().fail_next = Some((400, json!({"error": {"code": "too_big", "message": "vcpus over vcpus_max (2)"}})));
+    let r = h.call("assistant", "POST", "/v1/sandboxes", Some(json!({}))).await;
+    assert_eq!((r.status, r.code().as_str()), (400, "broker_bad_request"));
+    assert_eq!(r.json()["error"]["message"], "this host allows at most 2 vCPUs (the runner's vcpus_max)");
+
     // More time than the host gives one session (the runner's `max_lifetime_secs`, two minutes
     // of the fake's here): the client's to shorten, said with the most. Nothing moved.
     let name = h.create("assistant", json!({})).await;
@@ -1747,13 +1752,14 @@ async fn caps_are_checked_at_create_resume_and_cmd() {
         .await;
     assert_eq!((r.status, r.code().as_str(), r.json()["error"]["cap"].as_str()), (403, "broker_quota", Some("capacity")));
 
-    // A create asking for more vCPUs than the runner's limits.vcpus_max is the runner's `limit`: capacity (HS-93).
+    // A create asking for more vCPUs than the runner's limits.vcpus_max is the runner's `too_big`: a bad request naming the maximum (HS-129).
     let h = start().await;
     h.fake.lock().unwrap().limits.vcpus_max = 1;
     let r = h
         .call("assistant", "POST", "/v1/sandboxes", Some(json!({"vcpus": 2})))
         .await;
-    assert_eq!((r.status, r.code().as_str(), r.json()["error"]["cap"].as_str()), (403, "broker_quota", Some("capacity")));
+    assert_eq!((r.status, r.code().as_str(), r.json()["error"]["cap"].as_str()), (400, "broker_bad_request", None));
+    assert!(r.json()["error"]["message"].as_str().unwrap().contains("vcpus_max"));
 
     // The client's workspaces: running or kept, `workspaces_max` (2 here,
     // under the assistant's running cap of 3): a kept one counts as a running one does.
@@ -2024,7 +2030,8 @@ async fn status_has_the_stable_keys() {
             "profile_rule",
             "profiles",
             "sandboxes",
-            "usage"
+            "usage",
+            "waiting"
         ]
     );
     // The test config's assistant has one profile that allows every host: `open`.

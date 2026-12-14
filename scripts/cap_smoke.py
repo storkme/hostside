@@ -3,7 +3,7 @@
 capability gateway of Proposal 0005 (`R-21`) and the two rules of Proposal
 0006 (`R-22`, `R-23`).
 
-Drives a running hostsided + hostside-runner across seven phases (the seventh optional):
+Drives a running hostsided + hostside-runner across eleven phases (the seventh optional):
   Phase 1 (--sock): no-caps boot (G-15), git-remote-cap presence, inbound
           POST /v1/sandboxes/{name}/stream round-trip + half-close, H-13 refusals.
   Phase 1b (--sock; HS-57): a non-persistent guest crashed by its own root
@@ -117,6 +117,8 @@ Drives a running hostsided + hostside-runner across seven phases (the seventh op
           (an unknown profile, a timeout over the cap, an unknown key, no room); the way out of a failed
           build (resume, logs, stop, environment save); a secret shape refused at the upload; a recipe
           with a symlink, a hidden file and a 0640 file; SIGINT in the setup.
+  Phase 11 (--wait-client-sock; HS-129): waiting for a budget's running place and
+          the runner's capacity, including timeout and a disconnected waiter, on real guests.
   Phase 9 (--env-client-sock and --runner-image, the last thing the smoke test does): the image
           file replaced under the running runner (a new file, so a new identity): an environment
           built before it shows stale true once the sweep has read the runner's health again
@@ -3842,6 +3844,195 @@ def sandbox_in(sock_path, name):
     return (one if st == 200 else None), pick(listed, "sandboxes"), pick(status, "sandboxes")
 
 
+def smoke_waiting_for_room(sock_path, fill_sock_path):
+    """Phase 11: the waiting queue is observable only while real guests hold room."""
+    print(f"\n=== Phase 11: waiting for room, on real guests (HS-129) ({sock_path}) ===", flush=True)
+    wait_threads = []
+    waitbot_names = []
+    fill_names = []
+
+    def status():
+        st, body = call(sock_path, "GET", "/v1/status")
+        return st, body if isinstance(body, dict) else {}
+
+    def sandboxes(path=sock_path):
+        st, body = call(path, "GET", "/v1/sandboxes")
+        return st, body.get("sandboxes", []) if isinstance(body, dict) else []
+
+    def live_names(listed):
+        # A stopped sandbox is deleted by the broker a moment (delete_delay_ms, 2 s) after its stop: only the running ones count.
+        return [x.get("name") for x in listed if x.get("status") in ("running", "starting")]
+
+    def wait_for(predicate, timeout):
+        end = time.monotonic() + timeout
+        last = None
+        while time.monotonic() < end:
+            try:
+                last = status()
+                if predicate(*last):
+                    return True, last
+            except Exception as exc:
+                last = exc
+            time.sleep(0.1)
+        return False, last
+
+    def start_wait(body, key):
+        answer = {}
+
+        def worker():
+            try:
+                answer["result"] = call(sock_path, "POST", "/v1/sandboxes", body, timeout=int(body.get("wait_ms", 0) / 1000) + 180)
+            except Exception as exc:
+                answer["exception"] = repr(exc)
+
+        thread = threading.Thread(target=worker, name=f"hs129-{key}")
+        thread.start()
+        wait_threads.append(thread)
+        return thread, answer
+
+    def waiting_is(st, body, waits_for):
+        waiting = body.get("waiting") if isinstance(body, dict) else None
+        return st == 200 and isinstance(waiting, list) and len(waiting) == 1 and waiting[0].get("waits_for") == waits_for
+
+    def refusal(body):
+        error = body.get("error") if isinstance(body, dict) else None
+        return error if isinstance(error, dict) else {}
+
+    try:
+        st, a = call(sock_path, "POST", "/v1/sandboxes", {"task": "kvm-wait-a"}, timeout=180)
+        if isinstance(a, dict) and a.get("name"):
+            waitbot_names.append(a["name"])
+        if not check("waiting: create A plain and running", st == 201 and isinstance(a, dict) and a.get("status") == "running", f"HTTP {st} {a}"):
+            return
+        A = a["name"]
+        st, initial = status()
+        check(
+            "waiting: A leaves no waiter and takes the budget's one running place",
+            st == 200 and initial.get("waiting") == [] and initial.get("caps", {}).get("running") == 1,
+            f"HTTP {st} waiting={initial.get('waiting')} caps={initial.get('caps')}",
+        )
+
+        b_thread, b_answer = start_wait({"task": "kvm-wait-b", "wait_ms": 120000}, "running")
+        queued, queued_status = wait_for(lambda st, body: waiting_is(st, body, "running"), 20)
+        st_q, body_q = queued_status if isinstance(queued_status, tuple) else (None, {})
+        waiting = body_q.get("waiting", []) if isinstance(body_q, dict) else []
+        row = waiting[0] if len(waiting) == 1 and isinstance(waiting[0], dict) else {}
+        check(
+            "waiting: B queues for the running place with its RFC 3339 bounds and does not return",
+            queued and row.get("kind") == "create" and row.get("waits_for") == "running" and row.get("ahead") == 0
+            and isinstance(row.get("arrived_at"), str) and row["arrived_at"].endswith("Z")
+            and isinstance(row.get("wait_until"), str) and row["wait_until"].endswith("Z")
+            and row["wait_until"] > row["arrived_at"] and b_thread.is_alive(),
+            f"HTTP {st_q} waiting={waiting} returned={b_answer}",
+        )
+        st_l, listed = sandboxes()
+        check("waiting: B has no sandbox row while it waits", st_l == 200 and [x.get("name") for x in listed] == [A], f"HTTP {st_l} sandboxes={listed}")
+
+        st, c = call(sock_path, "POST", "/v1/sandboxes", {"task": "kvm-wait-c"})
+        c_error = refusal(c)
+        check(
+            "waiting: a plain C is refused behind B and makes no sandbox",
+            st == 403 and err_code(c) == "broker_quota" and c_error.get("cap") == "running"
+            and "send wait_ms" in c_error.get("message", "") and not any(x.get("name") != A for x in sandboxes()[1]),
+            f"HTTP {st} {c}",
+        )
+
+        stopped_at = time.monotonic()
+        st, stopped = call(sock_path, "POST", f"/v1/sandboxes/{A}/stop", timeout=120)
+        check("waiting: stop A frees the budget place", st == 200, f"HTTP {st} {stopped}")
+        b_thread.join(90)
+        b_result = b_answer.get("result")
+        st_b, b = b_result if isinstance(b_result, tuple) else (None, None)
+        if isinstance(b, dict) and b.get("name"):
+            waitbot_names.append(b["name"])
+        B = b.get("name") if isinstance(b, dict) else None
+        st_after, after = status()
+        st_l, listed = sandboxes()
+        check(
+            "waiting: B becomes the sole running sandbox within 90 host-monotonic seconds",
+            not b_thread.is_alive() and time.monotonic() - stopped_at <= 90 and st_b == 201 and isinstance(b, dict) and b.get("status") == "running"
+            and st_after == 200 and after.get("waiting") == [] and st_l == 200 and live_names(listed) == [B],
+            f"elapsed={time.monotonic() - stopped_at:.3f}s B={b_result} waiting={after.get('waiting')} sandboxes={listed}",
+        )
+        if not B:
+            return
+
+        started = time.monotonic()
+        st, d = call(sock_path, "POST", "/v1/sandboxes", {"task": "kvm-wait-d", "wait_ms": 6000}, timeout=40)
+        elapsed = time.monotonic() - started
+        st_l, listed = sandboxes()
+        st_after, after = status()
+        d_error = refusal(d)
+        check(
+            "waiting: D times out on running room after the host-monotonic wait and leaves nothing",
+            st == 403 and err_code(d) == "broker_quota" and d_error.get("cap") == "running" and d_error.get("scope") == "group"
+            and d_error.get("message", "").startswith("waited ") and "budget still has no running place free" in d_error.get("message", "")
+            and 5 <= elapsed <= 30 and st_l == 200 and live_names(listed) == [B] and st_after == 200 and after.get("waiting") == [],
+            f"elapsed={elapsed:.3f}s HTTP {st} {d} sandboxes={listed} waiting={after.get('waiting')}",
+        )
+
+        raw = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        raw.settimeout(20)
+        payload = json.dumps({"task": "kvm-wait-gone", "wait_ms": 120000}).encode("utf-8")
+        try:
+            raw.connect(sock_path)
+            raw.sendall(b"POST /v1/sandboxes HTTP/1.1\r\nHost: broker\r\nContent-Type: application/json\r\nContent-Length: " + str(len(payload)).encode() + b"\r\n\r\n" + payload)
+            queued, queued_status = wait_for(lambda st, body: waiting_is(st, body, "running"), 20)
+        finally:
+            raw.close()
+        drained, drained_status = wait_for(lambda st, body: st == 200 and body.get("waiting") == [], 15)
+        st_l, listed = sandboxes()
+        check(
+            "waiting: closing a raw waiting client removes it promptly and makes no sandbox",
+            queued and drained and st_l == 200 and live_names(listed) == [B],
+            f"queued={queued_status} drained={drained_status} sandboxes={listed}",
+        )
+
+        st, stopped = call(sock_path, "POST", f"/v1/sandboxes/{B}/stop", timeout=120)
+        if not check("waiting: stop B before the capacity checks", st == 200, f"HTTP {st} {stopped}"):
+            return
+        # Not proved here: a guest over the runner's per-guest maximum is a broker_bad_request (rule 11). hostside-check refuses a
+        # config whose client may ask for more than the runner's mem_mib_max, vcpus_max or disk_mib_max, so no client of this
+        # proof can reach that refusal; the runner's and the broker's tests do (crates/runner/tests/api.rs, crates/broker/tests/broker.rs).
+        for n in range(4):
+            st, guest = call(fill_sock_path, "POST", "/v1/sandboxes", {"task": f"kvm-capacity-{n}"}, timeout=180)
+            if isinstance(guest, dict) and guest.get("name"):
+                fill_names.append(guest["name"])
+            if not check(f"waiting: fill runner capacity with small guest {n + 1}/4", st == 201 and isinstance(guest, dict) and guest.get("status") == "running", f"HTTP {st} {guest}"):
+                return
+        capacity_thread, capacity_answer = start_wait({"task": "kvm-wait-capacity", "wait_ms": 120000}, "capacity")
+        queued, queued_status = wait_for(lambda st, body: waiting_is(st, body, "capacity"), 20)
+        st_q, body_q = queued_status if isinstance(queued_status, tuple) else (None, {})
+        capacity_waiting = body_q.get("waiting", []) if isinstance(body_q, dict) else []
+        check("waiting: a full four-slot runner queues a waitbot create for capacity", queued and capacity_waiting[0].get("waits_for") == "capacity" and capacity_thread.is_alive(), f"HTTP {st_q} waiting={capacity_waiting} returned={capacity_answer}")
+        freed = fill_names[-1]
+        st, stopped = call(fill_sock_path, "POST", f"/v1/sandboxes/{freed}/stop", timeout=120)
+        check("waiting: stopping one capacity guest frees a runner slot", st == 200, f"HTTP {st} {stopped}")
+        capacity_thread.join(90)
+        capacity_result = capacity_answer.get("result")
+        st_cap, cap = capacity_result if isinstance(capacity_result, tuple) else (None, None)
+        if isinstance(cap, dict) and cap.get("name"):
+            waitbot_names.append(cap["name"])
+        check("waiting: the capacity waiter is served after the guest stops", not capacity_thread.is_alive() and st_cap == 201 and isinstance(cap, dict) and cap.get("status") == "running", f"answer={capacity_answer}")
+    finally:
+        # Four no-capability 512 MiB guests cost 4 * (512 + 128 + 64) = 2816 MiB, under
+        # this proof runner's 3072 MiB budget, and exactly fill its four slots.
+        # A waiter woken by a delete would make a sandbox the lists below do not know: end the holders first, wait for every
+        # waiter's call to end, then delete whatever is left on either client, by what the broker lists.
+        for name in fill_names:
+            safe_delete(fill_sock_path, name)
+        for name in waitbot_names:
+            safe_delete(sock_path, name)
+        for thread in wait_threads:
+            thread.join(200)
+        for path in (sock_path, fill_sock_path):
+            for left in sandboxes(path)[1]:
+                safe_delete(path, left.get("name"))
+        st, final = status()
+        st_fill, fill_left = sandboxes(fill_sock_path)
+        check("waiting: cleanup leaves no waitbot waiter or sandbox and no capacity filler", st == 200 and final.get("waiting") == [] and not sandboxes()[1] and st_fill == 200 and not fill_left, f"waitbot={final} fillers={fill_left}")
+
+
 def smoke_environments(sock_path, image_sha256):
     import hashlib
 
@@ -4792,6 +4983,7 @@ def main():
     ap.add_argument("--claude-client-sock", help="With --model-url: also Phase 7, Anthropic's own CLI (the file /opt/bundle/claude of this client's bundle) run in a guest against the stand-in; the client holds model.messages and model.count_tokens")
     ap.add_argument("--env-client-sock", help="Client broker Unix socket whose client may keep environments (Phases 8 and 9, HS-90); needs --image-sha256 and --runner-image")
     ap.add_argument("--build-client-sock", help="Client broker Unix socket whose client keeps one sandbox and two environments (Phase 10, HS-90): runs `hostside environment build`; needs --hostside-bin and --image-sha256")
+    ap.add_argument("--wait-client-sock", help="Client broker Unix socket on a one-running-place budget (Phase 11, HS-129): proves waiting for running room and runner capacity")
     ap.add_argument("--hostside-bin", help="The hostside command-line client, for Phase 10")
     ap.add_argument("--image-sha256", help="With --env-client-sock: the SHA-256 of the guest image file the proof printed before it started (an environment's base must equal it)")
     ap.add_argument("--runner-image", help="With --env-client-sock: the image file the runner boots from, which Phase 9 replaces (so it runs last)")
@@ -4848,6 +5040,9 @@ def main():
         smoke_environment_build(args.build_client_sock, args.hostside_bin, args.image_sha256)
     if args.env_client_sock:
         smoke_environments(args.env_client_sock, args.image_sha256)
+    if args.wait_client_sock:
+        smoke_waiting_for_room(args.wait_client_sock, args.sock)
+    if args.env_client_sock:
         # The last of all: it replaces the image every later boot would use.
         smoke_environments_stale(args.env_client_sock, args.runner_image, args.image_sha256, args.env_stale_wait_secs)
 

@@ -11,8 +11,8 @@
 # its code host (as a third: a GitHub App's token mint, Git over smart HTTP by
 # `git http-backend`, the API's routes for pull requests), inside Docker with the runner unit's exact
 # nine capabilities and /dev/kvm, then executes
-# scripts/cap_smoke.py across its phases (the seventh only with HOSTSIDE_CLAUDE_BIN, below; the last three are the
-# environments' (HS-90), the command-line client's build among them: the last of all replaces the image file under the running runner, in the container's copy).
+# scripts/cap_smoke.py across its phases (the seventh only with HOSTSIDE_CLAUDE_BIN, below; the last four include
+# environments (HS-90), the command-line client's build and waiting for room (HS-129): the last of all replaces the image file under the running runner, in the container's copy).
 #
 # No credential outlives the run: the App's key is made by `openssl genrsa`
 # inside the container and goes with it.
@@ -464,7 +464,7 @@ run_inner() {
              /run/hostside-runner /run/hostside-gateway /run/hostside-tool /opt/hostside-gateway /etc/hostside-gateway/keys /var/lib/hostside-gateway \
              /var/lib/mock-github/repos \
              /run/hostside/nocap /run/hostside/captest \
-             /run/hostside/bundlebot /run/hostside/daemonbot /run/hostside/envbot /run/hostside/recipebot /run/hostside/control
+             /run/hostside/bundlebot /run/hostside/daemonbot /run/hostside/envbot /run/hostside/recipebot /run/hostside/waitbot /run/hostside/control
     state_fs=$(stat -f -c %T /var/lib/hostside-runner 2>/dev/null) || state_fs="unknown (stat -f failed)"
     echo "proof: the runner's state is on a filesystem of type $state_fs"
 
@@ -760,6 +760,9 @@ share_client_uid = true
 max_running = 4
 max_vcpus = 2
 
+[budgets.waiting]
+max_running = 1
+
 [clients.nocap]
 budget = "smoke"
 listen = { kind = "unix", path = "/run/hostside/nocap/api.sock", uid = "root" }
@@ -857,6 +860,20 @@ persistent_allowed = true
 max_persistent = 2
 environments_max = 2
 workspaces_max = 3
+
+# HS-129 (cap_smoke.py's Phase 11): one running place makes the broker's
+# running queue observable.
+[clients.waitbot]
+budget = "waiting"
+listen = { kind = "unix", path = "/run/hostside/waitbot/api.sock", uid = "root" }
+widen = "tighten-only"
+timeout_max_ms = 600000
+extend_max_ms = 300000
+mem_mib_default = 512
+disk_mib_default = 512
+# A stopped guest still holds its workspace for delete_delay_ms (2 s) after its stop, and the waiter it frees
+# makes a new one at once: room for both.
+workspaces_max = 2
 
 # HS-90 part 2 (cap_smoke.py's Phase 10): the command-line client's `environment build` runs as this client. One kept place, so a
 # failed build's sandbox holds it and a second build is refused by the cap; two environments and three workspaces are what a build on
@@ -1697,6 +1714,7 @@ SHEOF
         /run/hostside/daemonbot/api.sock \
         /run/hostside/envbot/api.sock \
         /run/hostside/recipebot/api.sock \
+        /run/hostside/waitbot/api.sock \
         /run/hostside/control/api.sock
     if [ -n "${HOSTSIDE_HOLD:-}" ]; then
         run_hold
@@ -1717,6 +1735,7 @@ SHEOF
         --daemon-client-sock /run/hostside/daemonbot/api.sock \
         --env-client-sock /run/hostside/envbot/api.sock \
         --build-client-sock /run/hostside/recipebot/api.sock \
+        --wait-client-sock /run/hostside/waitbot/api.sock \
         --hostside-bin /opt/hostside/hostside \
         --image-sha256 "$(proof_printed sandbox-base.ext4)" \
         --runner-image /var/lib/hostside-runner/images/sandbox-base.ext4 \

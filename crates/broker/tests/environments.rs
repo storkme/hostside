@@ -1902,9 +1902,7 @@ async fn stale_down_a_deep_chain() {
     assert_eq!(stale("c300").await, Value::Null, "a loop ends");
 }
 
-/// B113: a create from an environment the runner has no room to copy is what a runner's `limit`
-/// is anywhere: `broker_quota`, `cap: "capacity"`; so is a grown copy over the runner's
-/// `disk_mib_max`.
+/// B113: temporary disk room remains capacity; host maxima map to a bad request.
 #[tokio::test]
 async fn a_copy_without_room_is_capacity() {
     let h = start_with(envs(2)).await;
@@ -1925,10 +1923,16 @@ async fn a_copy_without_room_is_capacity() {
     h.fake.lock().unwrap().limits = Default::default();
     h.fake.lock().unwrap().limits.disk_mib_max = 4096;
     let r = create_from(&h, "chatbot-a", "e", json!({"disk_mib": 6144})).await;
-    assert_eq!(rc(&r), (403, "broker_quota".into()), "a grown copy: {}", text(&r));
-    assert_eq!(r.json()["error"]["cap"], "capacity");
+    assert_eq!(rc(&r), (400, "broker_bad_request".into()), "a grown copy: {}", text(&r));
+    assert!(r.json()["error"]["message"].as_str().unwrap().contains("disk_mib_max"));
     h.fake.lock().unwrap().limits = Default::default();
     assert_eq!(create_from(&h, "chatbot-a", "e", json!({"disk_mib": 6144})).await.status, 201);
+
+    let resume_guest = kept(&h, "chatbot-a", json!({})).await;
+    h.fake.lock().unwrap().limits.vcpus_max = 0;
+    let r = resume(&h, "chatbot-a", &resume_guest).await;
+    assert_eq!(rc(&r), (400, "broker_bad_request".into()), "a resume start: {}", text(&r));
+    assert!(r.json()["error"]["message"].as_str().unwrap().contains("vcpus_max"));
 }
 
 /// A request straight to the fake runner: its status and error code.
@@ -1941,9 +1945,9 @@ async fn to_fake(h: &H, method: &str, path: &str, body: Value) -> (u16, String) 
 /// B113, R2, R3, R5: the fake runner judges as the runner does (docs/runner.md, `POST /v1/vms`,
 /// *Sealed guests*). A create's `disk` that is not exactly one of its three shapes, or whose
 /// `new_mib` is 0, is `bad_request` (before a missing source's `not_found`); a grown copy past
-/// `disk_mib_max` is `limit`. At `disk` and `start`, what is judged of the body alone comes
+/// `disk_mib_max` is `too_big`. At `disk` and `start`, what is judged of the body alone comes
 /// before the guest's state and its seal, and a shrink is `bad_request`. So a resume that grows a
-/// sealed guest past the runner's `disk_mib_max` is `broker_quota`, not K-97's refusal.
+/// sealed guest past the runner's `disk_mib_max` is `broker_bad_request`, not K-97's refusal.
 #[tokio::test]
 async fn the_fake_judges_disks_as_the_runner() {
     let h = start_with(envs(2)).await;
@@ -1972,9 +1976,25 @@ async fn the_fake_judges_disks_as_the_runner() {
     ] {
         assert_eq!(to_fake(&h, "POST", "/v1/vms", create(disk.clone())).await, (400, "bad_request".into()), "{disk}");
     }
+    {
+        let mut f = h.fake.lock().unwrap();
+        f.limits.vcpus_max = 0;
+        f.limits.state_free_bytes = 0;
+    }
+    assert_eq!(to_fake(&h, "POST", "/v1/vms", create(json!({"new_mib": 64}))).await, (400, "too_big".into()), "size maxima precede disk room");
+    assert!(!h.fake.lock().unwrap().vms.contains_key("v-shape-1"), "the refused create inserted nothing");
+    {
+        let mut f = h.fake.lock().unwrap();
+        f.limits = Default::default();
+        f.limits.max_lifetime_secs = 1;
+    }
+    let long = create(json!({"new_mib": 64}));
+    assert_eq!(to_fake(&h, "POST", "/v1/vms", long).await, (400, "too_long".into()));
+    assert!(!h.fake.lock().unwrap().vms.contains_key("v-shape-1"), "a refused boot leaves no phantom create");
+    h.fake.lock().unwrap().limits = Default::default();
     assert_eq!(
         to_fake(&h, "POST", "/v1/vms", create(json!({"copy_of": vm, "new_mib": 999_999}))).await,
-        (429, "limit".into()),
+        (400, "too_big".into()),
         "a grown copy past disk_mib_max"
     );
     assert!(!h.fake.lock().unwrap().vms.contains_key("v-shape-1"));
@@ -1982,12 +2002,15 @@ async fn the_fake_judges_disks_as_the_runner() {
     let other = kept(&h, "chatbot-a", json!({"disk_mib": 2048})).await;
     let disk_of = |v: &str| format!("/v1/vms/{v}/disk");
     assert_eq!(to_fake(&h, "POST", &disk_of(&h.vm_id(&other)), json!({"new_mib": 1024})).await, (400, "bad_request".into()));
+    h.fake.lock().unwrap().limits.disks_max_bytes = 1024 << 20;
+    assert_eq!(to_fake(&h, "POST", &disk_of(&h.vm_id(&other)), json!({"new_mib": 2048})).await, (200, "".into()), "same size is unchanged even if the total is now lower");
+    h.fake.lock().unwrap().limits = Default::default();
     // A sealed guest: the body's own faults before the seal, at disk and at start.
     h.fake.lock().unwrap().vms.get_mut(&vm).unwrap().sealed = true;
     for (body, want) in [
         (json!({"new_mib": 0}), (400, "bad_request")),
         (json!({"new_mib": -1}), (400, "bad_request")),
-        (json!({"new_mib": 999_999}), (429, "limit")),
+        (json!({"new_mib": 999_999}), (400, "too_big")),
         (json!({"new_mib": 1024}), (409, "conflict")),
         (json!({"new_mib": 4096}), (409, "conflict")),
     ] {
@@ -1997,16 +2020,16 @@ async fn the_fake_judges_disks_as_the_runner() {
     let later = hostsided::now_ms() + 60_000;
     for (body, want) in [
         (start(1, 512, hostsided::now_ms() - 1), (400, "bad_request")),
-        (start(99, 512, later), (429, "limit")),
-        (start(1, 999_999, later), (429, "limit")),
+        (start(99, 512, later), (400, "too_big")),
+        (start(1, 999_999, later), (400, "too_big")),
         (start(1, 512, later), (409, "conflict")),
     ] {
         assert_eq!(to_fake(&h, "POST", &format!("/v1/vms/{vm}/start"), body.clone()).await, (want.0, want.1.to_string()), "start {body}");
     }
     h.fake.lock().unwrap().limits.disk_mib_max = 4096;
     let r = h.call("chatbot-a", "POST", &sb(&s, "/resume"), Some(json!({"disk_mib": 6144}))).await;
-    assert_eq!(rc(&r), (403, "broker_quota".into()), "{}", text(&r));
-    assert_eq!(r.json()["error"]["cap"], "capacity");
+    assert_eq!(rc(&r), (400, "broker_bad_request".into()), "{}", text(&r));
+    assert!(r.json()["error"]["message"].as_str().unwrap().contains("disk_mib_max"));
 }
 
 /// B114: a `source` of none of its three shapes is `broker_refused`, its message naming all three.

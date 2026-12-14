@@ -22,6 +22,7 @@ pub struct Request<'a> {
     pub name: &'a str,
     pub dir: &'a Path,
     pub if_changed: bool,
+    pub wait_ms: Option<u64>,
 }
 
 /// Where a person is told what happens. Lines are without any `hostside: ` prefix: the front
@@ -374,6 +375,27 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// As `g`, but the build's create alone can wait for room. Tokio's sleep is monotonic.
+    async fn g_create<T>(&mut self, wait_ms: Option<u64>, f: impl Future<Output = T>) -> Result<T, Signalled> {
+        if wait_ms.is_none() || self.stopped {
+            return self.g(f).await;
+        }
+        tokio::pin!(f);
+        tokio::select! {
+            biased;
+            r = &mut f => Ok(r),
+            _ = &mut self.stop => { self.stopped = true; Err(Signalled) }
+            _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {
+                self.p.line(crate::WAITING_FOR_ROOM);
+                tokio::select! {
+                    biased;
+                    r = &mut f => Ok(r),
+                    _ = &mut self.stop => { self.stopped = true; Err(Signalled) }
+                }
+            }
+        }
+    }
+
     /// Whether a signal has already come (without waiting for one).
     async fn signalled_now(&mut self) -> bool {
         if self.stopped {
@@ -536,8 +558,11 @@ impl<'a> Ctx<'a> {
         // 4. The sandbox.
         self.at(Step::Create);
         self.create_sent = true;
-        let body = recipe::create_body(&r);
-        let created = match self.g(c.json(Method::POST, "/v1/sandboxes", Some(&body))).await {
+        let mut body = recipe::create_body(&r);
+        if let Some(ms) = req.wait_ms {
+            body["wait_ms"] = json!(ms);
+        }
+        let created = match self.g_create(req.wait_ms, c.json(Method::POST, "/v1/sandboxes", Some(&body))).await {
             Err(Signalled) => return Err(self.signalled_early()),
             Ok(Ok((v, _))) => v,
             Ok(Err(e)) => {

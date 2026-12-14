@@ -280,7 +280,8 @@
           "pool_cpu_ms": 0,
           "protected": 0,
           "workspaces": 1
-        }
+        },
+        "waiting": []
       },
       "content_type": "application/json",
       "status": 200
@@ -398,7 +399,8 @@
           "pool_cpu_ms": 1433,
           "protected": 0,
           "workspaces": 0
-        }
+        },
+        "waiting": []
       },
       "content_type": "application/json",
       "status": 200

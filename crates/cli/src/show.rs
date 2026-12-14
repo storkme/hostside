@@ -505,6 +505,22 @@ pub fn status(v: &Value) -> String {
             },
         );
     }
+    // An older broker has no `waiting` key. An empty list is deliberately silent.
+    if let Some(waiting) = v.get("waiting").and_then(Value::as_array) {
+        for call in waiting {
+            let kind = call.get("kind").and_then(Value::as_str).unwrap_or("-");
+            let sandbox = call.get("sandbox").and_then(Value::as_str);
+            let label = match sandbox {
+                Some(sandbox) => format!("waiting {kind} {sandbox}"),
+                None => format!("waiting {kind}"),
+            };
+            let waits_for = call.get("waits_for").and_then(Value::as_str).unwrap_or("-");
+            let arrived = call.get("arrived_at").and_then(Value::as_str).unwrap_or("-");
+            let until = call.get("wait_until").and_then(Value::as_str).unwrap_or("-");
+            let ahead = call.get("ahead").and_then(Value::as_u64).map(|n| n.to_string()).unwrap_or_else(|| "-".into());
+            add(&label, format!("for {waits_for}; arrived {arrived}; deadline {until}; {ahead} ahead"));
+        }
+    }
     let n = v.get("sandboxes").and_then(Value::as_array).map(Vec::len).unwrap_or(0);
     add("sandboxes", n.to_string());
     table(&rows)
@@ -520,6 +536,19 @@ mod tests {
         assert_eq!(row(serde_json::json!({"agent": "old"})), "client old");
         assert_eq!(row(serde_json::json!({"client": "new"})), "client new");
         assert_eq!(row(serde_json::json!({"client": "new", "agent": "old"})), "client new");
+    }
+
+    #[test]
+    fn status_prints_waiting_calls_and_omits_an_empty_or_old_key() {
+        let calls = json!({"waiting": [
+            {"kind": "create", "waits_for": "running", "arrived_at": "2026-12-14T12:00:00Z", "wait_until": "2026-12-14T12:10:00Z", "ahead": 0},
+            {"kind": "resume", "sandbox": "sw-c-1", "waits_for": "capacity", "arrived_at": "2026-12-14T12:01:00Z", "wait_until": "2026-12-14T12:11:00Z", "ahead": 2}
+        ]});
+        let printed = status(&calls);
+        assert!(printed.contains("waiting create") && printed.contains("for running") && printed.contains("0 ahead"), "{printed}");
+        assert!(printed.contains("waiting resume sw-c-1") && printed.contains("for capacity") && printed.contains("2 ahead"), "{printed}");
+        assert!(!status(&json!({"waiting": []})).contains("waiting"));
+        assert!(!status(&json!({})).contains("waiting"));
     }
     use serde_json::json;
 

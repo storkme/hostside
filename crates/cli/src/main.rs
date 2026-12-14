@@ -16,6 +16,7 @@ use hyper::Method;
 use ndjson::{Line, EXIT_FAILED};
 use serde_json::{json, Map, Value};
 use std::ffi::OsString;
+use std::future::Future;
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -91,6 +92,23 @@ pub(crate) const EXIT_INTERRUPTED: i32 = 130;
 
 /// The response header naming the command a `POST …/commands` call started.
 const COMMAND_ID_HEADER: &str = "broker-command-id";
+use hostside_client::WAITING_FOR_ROOM;
+
+/// Await a create or resume. The timer is Tokio's monotonic clock, rather than a wall-clock
+/// timestamp which can step while the broker waits.
+async fn wait_for_room<T>(wait_ms: Option<u64>, notice: impl FnOnce(), call: impl Future<Output = T>) -> T {
+    let Some(_) = wait_ms else {
+        return call.await;
+    };
+    tokio::pin!(call);
+    tokio::select! {
+        r = &mut call => r,
+        _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {
+            notice();
+            call.await
+        }
+    }
+}
 
 fn command_id(headers: &hyper::HeaderMap) -> Option<String> {
     headers
@@ -307,6 +325,7 @@ fn create_body(n: &New) -> Value {
         (fields::DISK, n.disk_mib),
         ("timeout_ms", n.timeout_ms),
         ("snapshot_expiry_ms", n.keep_for_ms),
+        ("wait_ms", n.wait_ms),
     ] {
         if let Some(v) = v {
             body[k] = json!(v);
@@ -368,13 +387,16 @@ fn env_path(name: &str) -> String {
 }
 
 /// A resume's body: only what was given.
-fn resume_body(disk_mib: Option<u64>, grants: Option<&GrantSel>) -> Value {
+fn resume_body(disk_mib: Option<u64>, wait_ms: Option<u64>, grants: Option<&GrantSel>) -> Value {
     let mut body = json!({});
     if let Some(d) = disk_mib {
         body[fields::DISK] = json!(d);
     }
     if let Some(sel) = grants {
         grants_into(&mut body, sel);
+    }
+    if let Some(ms) = wait_ms {
+        body["wait_ms"] = json!(ms);
     }
     body
 }
@@ -473,7 +495,7 @@ impl hostside_client::build::Progress for Say {
 
 /// `environment build NAME DIR`: the library's build, with a signal's count for its two futures:
 /// Ctrl-C, SIGTERM and SIGHUP stop it once; a second ends it at once, left as it is.
-async fn environment_build(g: &Global, name: &str, dir: &std::path::Path, if_changed: bool, json_out: bool) -> i32 {
+async fn environment_build(g: &Global, name: &str, dir: &std::path::Path, if_changed: bool, wait_ms: Option<u64>, json_out: bool) -> i32 {
     use hostside_client::build::{self, Failed, Outcome, Step};
     use tokio::signal::unix::{signal, SignalKind};
     let (tx, mut stop_rx) = tokio::sync::watch::channel(0u32);
@@ -499,7 +521,7 @@ async fn environment_build(g: &Global, name: &str, dir: &std::path::Path, if_cha
             return 1;
         }
     }
-    let req = build::Request { name, dir, if_changed };
+    let req = build::Request { name, dir, if_changed, wait_ms };
     let mut say = Say;
     let stop = async move {
         let _ = stop_rx.wait_for(|n| *n >= 1).await;
@@ -531,8 +553,8 @@ async fn environment_build(g: &Global, name: &str, dir: &std::path::Path, if_cha
 
 async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
     // The build looks for the socket itself, after its recipe is read (docs/cli.md, step 2).
-    if let Cmd::EnvironmentBuild { name, dir, if_changed } = &cmd {
-        return Ok(environment_build(g, name, dir, *if_changed, g.json).await);
+    if let Cmd::EnvironmentBuild { name, dir, if_changed, wait_ms } = &cmd {
+        return Ok(environment_build(g, name, dir, *if_changed, *wait_ms, g.json).await);
     }
     let sock = socket(g).map_err(Error::other)?;
     let c = Client::new(&sock);
@@ -567,7 +589,7 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
         Cmd::Network { name } => show!(Method::GET, sb(&name, "/network"), None, show::network),
         Cmd::New(n) => {
             let body = create_body(&n);
-            let (v, bytes) = c.json(Method::POST, "/v1/sandboxes", Some(&body)).await?;
+            let (v, bytes) = wait_for_room(n.wait_ms, || eprintln!("hostside: {WAITING_FOR_ROOM}"), c.json(Method::POST, "/v1/sandboxes", Some(&body))).await?;
             if json_out {
                 raw(&bytes);
             } else {
@@ -642,9 +664,15 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
             grants_into(&mut body, &sel);
             show!(Method::PUT, sb(&name, "/grants"), Some(&body), show::changed)
         }
-        Cmd::Resume { name, disk_mib, grants } => {
-            let body = resume_body(disk_mib, grants.as_ref());
-            show!(Method::POST, sb(&name, "/resume"), Some(&body), show::changed)
+        Cmd::Resume { name, disk_mib, wait_ms, grants } => {
+            let body = resume_body(disk_mib, wait_ms, grants.as_ref());
+            let (v, bytes) = wait_for_room(wait_ms, || eprintln!("hostside: {WAITING_FOR_ROOM}"), c.json(Method::POST, &sb(&name, "/resume"), Some(&body))).await?;
+            if json_out {
+                raw(&bytes);
+            } else {
+                out(&show::changed(&v));
+            }
+            Ok(0)
         }
         Cmd::Cmds { name, id: None } => show!(Method::GET, sb(&name, "/commands"), None, show::commands),
         Cmd::Cmds { name, id: Some(id) } => {
@@ -805,6 +833,55 @@ mod tests {
     use clap::CommandFactory;
     use std::iter::once;
 
+    #[tokio::test(start_paused = true)]
+    async fn wait_notice_is_delayed_once_and_preserves_the_answer() {
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+        let notices = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&notices);
+        let delayed = tokio::spawn(async move {
+            wait_for_room(Some(10_000), move || { count.fetch_add(1, Ordering::SeqCst); }, async {
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                "delayed answer"
+            }).await
+        });
+        tokio::task::yield_now().await;
+        tokio::time::advance(std::time::Duration::from_millis(1999)).await;
+        assert_eq!(notices.load(Ordering::SeqCst), 0);
+        tokio::time::advance(std::time::Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(notices.load(Ordering::SeqCst), 1);
+        tokio::time::advance(std::time::Duration::from_secs(8)).await;
+        assert_eq!(delayed.await.unwrap(), "delayed answer");
+        assert_eq!(notices.load(Ordering::SeqCst), 1);
+
+        let notices = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&notices);
+        let answered_at_1500_ms = tokio::spawn(async move {
+            wait_for_room(Some(10_000), move || { count.fetch_add(1, Ordering::SeqCst); }, async {
+                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                "early answer"
+            }).await
+        });
+        tokio::task::yield_now().await;
+        tokio::time::advance(std::time::Duration::from_millis(1500)).await;
+        assert_eq!(answered_at_1500_ms.await.unwrap(), "early answer");
+        assert_eq!(notices.load(Ordering::SeqCst), 0);
+
+        let notices = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&notices);
+        let without_wait = tokio::spawn(async move {
+            wait_for_room(None, move || { count.fetch_add(1, Ordering::SeqCst); }, async {
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                "no-wait answer"
+            }).await
+        });
+        tokio::task::yield_now().await;
+        tokio::time::advance(std::time::Duration::from_secs(10)).await;
+        assert_eq!(without_wait.await.unwrap(), "no-wait answer");
+        assert_eq!(notices.load(Ordering::SeqCst), 0);
+    }
+
     #[test]
     fn profiles_are_sent_as_one_or_a_list() {
         let list = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -859,12 +936,15 @@ mod tests {
     #[test]
     fn bodies_carry_only_what_was_given() {
         assert_eq!(create_body(&New::default()), json!({}));
-        assert_eq!(resume_body(None, None), json!({}));
+        assert_eq!(resume_body(None, None, None), json!({}));
         let n = New { mem_mib: Some(512), disk_mib: Some(2048), timeout_ms: Some(1_800_000), ..New::default() };
         assert_eq!(create_body(&n), json!({"mem_mb": 512, "disk_mb": 2048, "timeout_ms": 1_800_000}));
         let n = New { grants: Some(GrantSel::Set("work".into())), ..New::default() };
         assert_eq!(create_body(&n), json!({"grant_set": "work"}));
-        assert_eq!(resume_body(Some(8192), Some(&GrantSel::None)), json!({"disk_mb": 8192, "grants": []}));
+        assert_eq!(resume_body(Some(8192), None, Some(&GrantSel::None)), json!({"disk_mb": 8192, "grants": []}));
+        let n = New { wait_ms: Some(600_000), ..New::default() };
+        assert_eq!(create_body(&n), json!({"wait_ms": 600_000}));
+        assert_eq!(resume_body(None, Some(90_000), None), json!({"wait_ms": 90_000}));
         // --no-keep is a false, sent: it overrides an environment's keeping default.
         assert_eq!(create_body(&New { no_keep: true, ..New::default() }), json!({"persistent": false}));
         assert_eq!(create_body(&New { keep: true, ..New::default() }), json!({"persistent": true}));

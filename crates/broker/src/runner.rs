@@ -603,8 +603,8 @@ async fn read_body(body: Incoming) -> Result<Bytes, RunnerError> {
 /// The broker's refusal for a runner call that failed (the table in
 /// SPEC.md, *Refusals*): `bad_request`, `exists` and `conflict`
 /// are the broker's own fault and say so in the log; `limit` is the host's
-/// room; `too_long` is a deadline past the host's `max_lifetime_secs` after the
-/// session's start, which the caller can only fix by asking for less;
+/// room; `too_big` is a request over a host maximum; `too_long` is a deadline past the host's
+/// `max_lifetime_secs` after the session's start, which the caller can only fix by asking for less;
 /// `not_found` is the caller's (`App::runner_err`: the row is `gone`); the rest
 /// is `broker_upstream`, always 502. A grant the runner or the gateway refused
 /// is the client's to know only for a create that asked for it
@@ -640,6 +640,10 @@ pub fn map_err(e: RunnerError, what: &str) -> BrokerError {
                 warn!(runner_status = status, code = %code, message = %message, what, "the runner refused a deadline past its max_lifetime_secs");
                 BrokerError::bad(too_long_message(&message))
             }
+            "too_big" => {
+                warn!(runner_status = status, code = %code, message = %message, what, "the runner refused a guest over a host maximum");
+                BrokerError::bad(too_big_message(&message))
+            }
             "grant_refused" => {
                 // Only a create's client learns of a refused grant (`map_create_err`). At any
                 // other call the answer is the runner's of before HS-9, `boot_failed` (502), so
@@ -664,6 +668,24 @@ pub fn map_err(e: RunnerError, what: &str) -> BrokerError {
 fn lifetime_secs_in(message: &str) -> Option<u64> {
     let digits = message.strip_prefix("no deadline further than ")?.strip_suffix(" s after the session's start")?;
     digits.parse().ok()
+}
+
+fn too_big_message(message: &str) -> String {
+    for (key, template) in [
+        ("vcpus_max", "this host allows at most {max} vCPUs (the runner's vcpus_max)"),
+        ("mem_mib_max", "this host allows at most {max} MiB of guest memory (the runner's mem_mib_max)"),
+        ("disk_mib_max", "this host allows at most {max} MiB per disk (the runner's disk_mib_max)"),
+        ("mem_budget_mib", "this host allows at most {max} MiB of memory including overheads (the runner's mem_budget_mib)"),
+        ("disks_max_bytes", "this host allows at most {max} bytes of disk in total (the runner's disks_max_bytes)"),
+    ] {
+        let marker = format!("over {key} (");
+        if let Some(max) = message.rsplit_once(&marker)
+            .and_then(|(_, tail)| tail.strip_suffix(')'))
+            .and_then(|n| n.parse::<u64>().ok()) {
+            return template.replace("{max}", &max.to_string());
+        }
+    }
+    "this host has a maximum lower than the request (the runner's limits)".into()
 }
 
 /// What a client can do about a `too_long`: ask for a shorter session. The host's most is said
@@ -963,6 +985,33 @@ mod map_err_tests {
         assert!(out.contains("no slot free: 8 of 8 taken"), "{out}");
         // The fields by name: a bare "429" is also in a timestamp's microseconds now and then.
         assert!(out.contains("runner_status=429") && out.contains("code=limit") && out.contains("a create"), "{out}");
+    }
+
+    #[test]
+    fn each_runner_too_big_key_names_its_maximum_without_runner_words() {
+        for (key, said, expected) in [
+            ("vcpus_max", "vcpus over vcpus_max (2)", "this host allows at most 2 vCPUs (the runner's vcpus_max)"),
+            ("mem_mib_max", "mem_mib over mem_mib_max (2048)", "this host allows at most 2048 MiB of guest memory (the runner's mem_mib_max)"),
+            ("disk_mib_max", "disk.new_mib over disk_mib_max (4096)", "this host allows at most 4096 MiB per disk (the runner's disk_mib_max)"),
+            ("mem_budget_mib", "a guest takes more than the budget, over mem_budget_mib (3584)", "this host allows at most 3584 MiB of memory including overheads (the runner's mem_budget_mib)"),
+            ("disks_max_bytes", "a disk of 209715200 bytes is over disks_max_bytes (104857600)", "this host allows at most 104857600 bytes of disk in total (the runner's disks_max_bytes)"),
+        ] {
+            let said = said.to_string();
+            let e = map_err(RunnerError::Refused { status: 400, code: "too_big".into(), message: said.clone(), grant: None }, "a create");
+            assert_eq!((e.status, e.code), (StatusCode::BAD_REQUEST, "broker_bad_request"), "{key}");
+            assert_eq!(e.message, expected, "{key}");
+            assert!(e.message.contains(expected.split_whitespace().nth(5).unwrap()), "the host maximum appears: {key}");
+            assert!(!e.message.contains(&said), "runner words must not reach the client: {key}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_runner_too_big_message_does_not_leak_a_host_path() {
+        let said = "the host path /run/private is over a limit that this broker does not know";
+        let e = map_err(RunnerError::Refused { status: 400, code: "too_big".into(), message: said.into(), grant: None }, "a create");
+        assert_eq!((e.status, e.code), (StatusCode::BAD_REQUEST, "broker_bad_request"));
+        assert_eq!(e.message, "this host has a maximum lower than the request (the runner's limits)");
+        assert!(!e.message.contains("/run/private") && !e.message.contains("host path"));
     }
 
     #[test]

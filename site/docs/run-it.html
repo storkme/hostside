@@ -142,7 +142,8 @@ the refusals scenario, which uses 4 KiB upload and stream caps so
 a client so the refusal past <code>long_calls_max</code> does, and a small CPU budget,
 so every <code>cap</code> word a client can meet is in it. Between them the files hold
 every refusal code but <code>broker_internal</code> and <code>broker_client_gone</code> (which no
-client ever receives: it is logged when a client hangs up on a read), and
+client ever receives: it is logged when a client hangs up on a read or while
+a create or resume waits for room), and
 <code>broker_resume_policy</code>, reserved and never sent. The files are golden: a run that differs fails, and leaves what it
 got in <code>target/contract-broker-&lt;name&gt;.json</code>. After an intended change:</p>
 <pre tabindex="0"><code class="language-sh"><span class="hl-var">UPDATE_CONTRACT</span><span class="hl-punct">=</span><span class="hl-number">1</span> cargo test -p hostsided --test contract

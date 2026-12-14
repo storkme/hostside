@@ -21,6 +21,7 @@ pub mod rules;
 pub mod runner;
 pub mod sweep;
 mod tar_entries;
+mod waiting;
 
 use crate::config::{ClientCfg, Config};
 use crate::db::{CmdRow, Db, Row, VISIBLE};
@@ -40,6 +41,9 @@ use std::time::Duration;
 use tokio::net::{TcpListener, UnixListener, UnixStream};
 use tokio::sync::Notify;
 use tracing::{error, info, warn};
+
+#[cfg_attr(feature = "test-hooks", allow(dead_code))]
+const WAIT_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Why a session ended, as `hostside_guest_ends_total{reason}` counts
 /// it: closed words, nothing of a sandbox's own. The runner's own word for an
@@ -112,9 +116,17 @@ pub struct App {
     ends_due: Mutex<HashSet<(i64, String)>>,
     /// Half-close linger timeout (ms) for `/stream` once the client closes (`F-8`).
     stream_linger_ms: std::sync::atomic::AtomicU64,
+    /// Live create/resume room queues. This mutex is never held across an await.
+    pub(crate) waiting: waiting::Queues,
     /// For the tests: a pause (ms) between a resume's check of the running cap and its claim.
     #[cfg(feature = "test-hooks")]
     resume_pause_ms: std::sync::atomic::AtomicU64,
+    /// Wait queue re-check interval (30 s unless a test sets it).
+    #[cfg(feature = "test-hooks")]
+    wait_recheck_ms: std::sync::atomic::AtomicU64,
+    /// Pause one first queue admission for the lost-wake integration test.
+    #[cfg(feature = "test-hooks")]
+    wait_join_gate: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
     /// Each client's environments lock (`env_lock`).
     env_locks: Mutex<HashMap<String, Arc<tokio::sync::RwLock<()>>>>,
     /// The image each runner's health named at the sweep's last read of it (`runner_image`):
@@ -173,6 +185,55 @@ impl App {
         &self.runners[self.cfg.runner(client)]
     }
 
+    /// Wake the queues whose room a stopped/gone/failed sandbox might free.
+    pub(crate) fn room_freed(&self, client: &str) {
+        self.room_freed_by(client, None, None);
+    }
+
+    /// As `room_freed`, for an event that a waiting call's own attempt caused: that call
+    /// (`by`, its arrival number) is not woken by it.
+    pub(crate) fn room_freed_by(&self, client: &str, runner: Option<&str>, by: Option<u64>) {
+        // A row of a client the config no longer has frees room nobody can queue on by name;
+        // the heads' slow re-check finds what it freed on a runner.
+        if self.cfg.clients.contains_key(client) {
+            let budget = self.cfg.budget_name(client);
+            self.waiting.wake_head(&waiting::WaitFor::Running(budget.to_string()), by);
+        }
+        if let Some(runner) = runner.or_else(|| self.cfg.clients.contains_key(client).then(|| self.cfg.runner(client))) {
+            self.waiting.wake_head(&waiting::WaitFor::Capacity(runner.to_string()), by);
+        }
+    }
+
+    pub(crate) fn capacity_freed(&self, runner: &str) {
+        self.waiting.wake_head(&waiting::WaitFor::Capacity(runner.to_string()), None);
+    }
+
+    /// Number of live room waiters, exposed for deterministic broker tests.
+    #[doc(hidden)]
+    pub fn waiting_calls(&self) -> usize {
+        self.waiting.len()
+    }
+
+    fn queue_blocks(&self, key: waiting::WaitFor, arrival: u64) -> bool {
+        self.waiting.has_older(&key, arrival)
+    }
+
+    fn waiting_room_error(&self, cap: &'static str) -> BrokerError {
+        if cap == error::cap::RUNNING {
+            BrokerError::quota_cap(
+                "other calls are waiting for one of this budget's running places; send wait_ms to wait with them",
+                cap,
+                Some(error::scope::GROUP),
+            )
+        } else {
+            BrokerError::quota_cap(
+                "other calls are waiting for room on this host; send wait_ms to wait with them",
+                cap,
+                None,
+            )
+        }
+    }
+
     /// The runner a row's guest is on (a row from before the broker moved onto the runner has none).
     /// A row may name a runner the config no longer has (an operator's edit): its guest cannot be
     /// reached from here, which is an error of that row's call and never a panic, the sweep's
@@ -207,6 +268,36 @@ impl App {
     #[doc(hidden)]
     pub fn pause_resumes_before_their_claim(&self, d: Duration) {
         self.resume_pause_ms.store(d.as_millis() as u64, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn set_wait_recheck_interval(&self, d: Duration) {
+        self.wait_recheck_ms.store(d.as_millis() as u64, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn gate_wait_join(&self, reached: Arc<Notify>, release: Arc<Notify>) {
+        *self.wait_join_gate.lock().unwrap_or_else(|e| e.into_inner()) = Some((reached, release));
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub(crate) async fn wait_join_gate(&self) {
+        let gate = self.wait_join_gate.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some((reached, release)) = gate {
+            reached.notify_one();
+            release.notified().await;
+        }
+    }
+
+    pub(crate) fn wait_recheck_interval(&self) -> Duration {
+        #[cfg(feature = "test-hooks")]
+        {
+            return Duration::from_millis(self.wait_recheck_ms.load(std::sync::atomic::Ordering::SeqCst));
+        }
+        #[cfg(not(feature = "test-hooks"))]
+        WAIT_RECHECK_INTERVAL
     }
 
     #[cfg(feature = "test-hooks")]
@@ -292,6 +383,7 @@ impl App {
                 if let Err(e) = self.db().drop_owed(vm_id) {
                     error!(error = %e, disk = %vm_id, "a deleted disk is still owed in the table");
                 }
+                self.capacity_freed(runner);
                 true
             }
             Err(e) => {
@@ -366,6 +458,21 @@ impl App {
                 &[("client", client.as_str())],
                 open as i64,
             );
+        }
+    }
+
+    /// The creates and resumes waiting for room, per client and per `cap`, as a gauge (every
+    /// client and both caps always present, 0 when none); set when /metrics is read.
+    fn note_waiting_calls(&self) {
+        let counts = self.waiting.counts();
+        for client in self.long.keys() {
+            for cap in [error::cap::RUNNING, error::cap::CAPACITY] {
+                self.metrics.set(
+                    "hostside_waiting_calls",
+                    &[("client", client.as_str()), ("cap", cap)],
+                    counts.get(&(client.clone(), cap)).copied().unwrap_or(0),
+                );
+            }
         }
     }
 
@@ -553,11 +660,17 @@ impl App {
         client: &str,
         _vcpus: i64,
         new_persistent: bool,
+        arrival: u64,
     ) -> Result<(), BrokerError> {
         use error::{cap, scope};
         let (b, name) = (self.cfg.budget(client), self.cfg.budget_name(client));
+        let running_waiting = b.max_running.is_some()
+            && self.queue_blocks(waiting::WaitFor::Running(name.to_string()), arrival);
         let (running, _) = db.active(Some(&self.cfg.budget_clients(client)))?;
         if let Some(max) = b.max_running.filter(|m| running >= *m) {
+            if running_waiting {
+                return Err(self.waiting_room_error(cap::RUNNING));
+            }
             return Err(BrokerError::quota_cap(
                 format!("cap group {name} has {running} running sandboxes; the cap is {max}"),
                 cap::RUNNING,
@@ -579,6 +692,12 @@ impl App {
                 cap::WORKSPACES,
                 Some(scope::CLIENT),
             ));
+        }
+        if running_waiting {
+            return Err(self.waiting_room_error(cap::RUNNING));
+        }
+        if self.queue_blocks(waiting::WaitFor::Capacity(self.cfg.runner(client).to_string()), arrival) {
+            return Err(self.waiting_room_error(cap::CAPACITY));
         }
         Ok(())
     }
@@ -628,18 +747,30 @@ impl App {
 
     /// Caps for a resume: the running count and the CPU budgets (a resume
     /// adds no workspace).
-    pub(crate) fn check_resume_caps(&self, db: &Db, client: &str) -> Result<(), BrokerError> {
+    pub(crate) fn check_resume_caps(&self, db: &Db, client: &str, runner: &str, arrival: u64) -> Result<(), BrokerError> {
         use error::{cap, scope};
         let (b, name) = (self.cfg.budget(client), self.cfg.budget_name(client));
+        let running_waiting = b.max_running.is_some()
+            && self.queue_blocks(waiting::WaitFor::Running(name.to_string()), arrival);
         let (running, _) = db.active(Some(&self.cfg.budget_clients(client)))?;
         if let Some(max) = b.max_running.filter(|m| running >= *m) {
+            if running_waiting {
+                return Err(self.waiting_room_error(cap::RUNNING));
+            }
             return Err(BrokerError::quota_cap(
                 format!("cap group {name} has {running} running sandboxes; the cap is {max}"),
                 cap::RUNNING,
                 Some(scope::GROUP),
             ));
         }
-        self.check_cpu(db, client)
+        self.check_cpu(db, client)?;
+        if running_waiting {
+            return Err(self.waiting_room_error(cap::RUNNING));
+        }
+        if self.queue_blocks(waiting::WaitFor::Capacity(runner.to_string()), arrival) {
+            return Err(self.waiting_room_error(cap::CAPACITY));
+        }
+        Ok(())
     }
 
     /// The cap group's active-CPU caps, against the ledger of ended sessions.
@@ -836,6 +967,7 @@ impl App {
                 drop(db);
                 self.cmd_ended.notify_waiters();
                 self.count_end(cause, guest);
+                self.room_freed_by(&row.client, row.runner.as_deref(), None);
                 true
             }
             Ok(false) => false,
@@ -951,6 +1083,7 @@ impl App {
             self.count_end(end::GONE, None);
         }
         if marked == 1 {
+            self.room_freed_by(&row.client, row.runner.as_deref(), None);
             warn!(sandbox = %row.name, "the runner no longer has this sandbox's guest; it is gone");
             let body = json!({"type": "stopped", "reason": "sweep", "sandbox": row.name, "persistent": row.persistent});
             self.notice(&row.client, body);
@@ -1026,6 +1159,9 @@ impl App {
         }
         if self.delete_guest(row, self.keep_until_ms(row, end::STOP)).await {
             let _ = self.db().set_status(row.id, "deleted");
+            if let Some(runner) = row.runner.as_deref() {
+                self.capacity_freed(runner);
+            }
             info!(sandbox = %row.name, "deleted after its stop (not persistent)");
         }
     }
@@ -1070,6 +1206,7 @@ impl App {
             .await
             .map_err(|e| self.runner_err(row, e, "a delete"))?;
         self.db().set_status(row.id, "deleted")?;
+        self.room_freed_by(&row.client, row.runner.as_deref(), None);
         Ok(())
     }
 
@@ -1779,8 +1916,13 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
         ends_due: Mutex::new(HashSet::new()),
         long,
         stream_linger_ms: std::sync::atomic::AtomicU64::new(api::STREAM_LINGER_MS),
+        waiting: Default::default(),
         #[cfg(feature = "test-hooks")]
         resume_pause_ms: std::sync::atomic::AtomicU64::new(0),
+        #[cfg(feature = "test-hooks")]
+        wait_recheck_ms: std::sync::atomic::AtomicU64::new(30_000),
+        #[cfg(feature = "test-hooks")]
+        wait_join_gate: Default::default(),
         env_locks: Default::default(),
         images: Default::default(),
         #[cfg(feature = "test-hooks")]
@@ -1889,6 +2031,7 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
             "/metrics",
             get(move || async move {
                 m.note_long_calls();
+                m.note_waiting_calls();
                 m.metrics.render()
             }),
         );

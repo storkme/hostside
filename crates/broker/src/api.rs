@@ -126,6 +126,17 @@ struct Meta {
     /// The call's audit row is written (ADR-0009): a refusal after it adds
     /// none.
     audited: bool,
+    /// The call's place in a room queue, while it has one (see `waiting::Entry::stage`).
+    queue_entry: Option<Arc<crate::waiting::Entry>>,
+}
+
+impl Meta {
+    /// The attempt has got to `stage`: it no longer waits for what that stage has taken.
+    fn admit(&self, app: &App, stage: u8) {
+        if let Some(entry) = &self.queue_entry {
+            app.waiting.admit(entry, stage);
+        }
+    }
 }
 
 /// The call's audit row (ADR-0009, `crate::audit`), written by its handler
@@ -231,6 +242,7 @@ async fn serve(
         timings: Timings::default(),
         request_id,
         audited: false,
+        queue_entry: None,
     };
     let began = Instant::now();
     let res = crate::REQUEST_ID
@@ -742,6 +754,144 @@ async fn abandon(app: &App, row: &Row, why: &str) {
 }
 
 async fn create(ctx: &Ctx, meta: &mut Meta, body: Body) -> Result<Response, BrokerError> {
+    let (mut m, bytes) = read_json(body, true).await?;
+    let wait_ms = parse_wait_ms(&m)?;
+    m.remove("wait_ms");
+    meta.bytes_in = bytes;
+    let payload = serde_json::to_vec(&Value::Object(m)).map_err(|_| BrokerError::internal())?;
+    let arrived = tokio::time::Instant::now();
+    let arrived_wall = std::time::SystemTime::now();
+    let deadline = wait_ms.map(|ms| arrived + Duration::from_millis(ms));
+    let arrival = ctx.app.waiting.arrival();
+    let mut place: Option<crate::waiting::QueuePlace<'_>> = None;
+    let mut _slot = None;
+    let mut newly_queued = false;
+    loop {
+        if let Some(p) = &place {
+            p.entry.stage.store(0, Ordering::SeqCst);
+            meta.queue_entry = Some(p.entry.clone());
+        }
+        let body = Body::from(payload.clone());
+        let result = create_attempt(ctx, meta, body, arrival, wait_ms.is_some()).await;
+        meta.bytes_in = bytes;
+        let Err(e) = result else {
+            return result;
+        };
+        let Some((cap, scope)) = e.cap else {
+            return Err(e);
+        };
+        if !matches!(cap, crate::error::cap::RUNNING | crate::error::cap::CAPACITY) || wait_ms.is_none() {
+            return Err(e);
+        }
+        let key = if cap == crate::error::cap::RUNNING {
+            crate::waiting::WaitFor::Running(ctx.app.cfg.budget_name(&ctx.client).to_string())
+        } else {
+            crate::waiting::WaitFor::Capacity(ctx.app.cfg.runner(&ctx.client).to_string())
+        };
+        if meta.gone.load(Ordering::SeqCst) {
+            return Err(BrokerError::client_gone());
+        }
+        if tokio::time::Instant::now() >= deadline.expect("wait_ms supplied") {
+            return Err(waiting_refusal(cap, scope, arrived.elapsed(), true));
+        }
+        if _slot.is_none() {
+            _slot = Some(ctx.app.long_call(&ctx.client)?);
+        }
+        if let Some(p) = place.as_mut() {
+            if p.entry.waits_for != key {
+                p.move_to(key.clone());
+                newly_queued = true;
+            }
+        } else {
+            #[cfg(feature = "test-hooks")]
+            ctx.app.wait_join_gate().await;
+            let entry = ctx.app.waiting.join(
+                arrival,
+                &ctx.client,
+                crate::waiting::Kind::Create,
+                key.clone(),
+                arrived,
+                arrived_wall,
+                deadline.expect("wait_ms supplied"),
+            );
+            place = Some(crate::waiting::QueuePlace::new(&ctx.app.waiting, entry));
+            newly_queued = true;
+        }
+        let place_ref = place.as_ref().expect("queue place");
+        if tokio::time::Instant::now() >= place_ref.entry.wait_until {
+            return Err(waiting_refusal(cap, scope, arrived.elapsed(), true));
+        }
+        // The call is in its queue before it checks whether it may try again.
+        // A wake delivered during this check is retained by Notify's permit.
+        if std::mem::take(&mut newly_queued) && ctx.app.waiting.is_head(&key, arrival) {
+            continue;
+        }
+        match wait_for_room(&place_ref.entry, ctx.app.waiting.is_head(&key, arrival), ctx.app.wait_recheck_interval(), meta.hangup.clone()).await {
+            RoomWake::Deadline => return Err(waiting_refusal(cap, scope, arrived.elapsed(), true)),
+            RoomWake::Gone => return Err(BrokerError::client_gone()),
+            RoomWake::Notified | RoomWake::Recheck => continue,
+        }
+    }
+}
+
+fn parse_wait_ms(m: &Map<String, Value>) -> Result<Option<u64>, BrokerError> {
+    match m.get("wait_ms") {
+        None => Ok(None),
+        Some(v) => match v.as_u64().filter(|n| (1..=3_600_000).contains(n)) {
+            Some(n) => Ok(Some(n)),
+            None => Err(BrokerError::bad("wait_ms must be a whole number from 1 to 3600000")),
+        },
+    }
+}
+
+fn waiting_refusal(cap: &'static str, scope: Option<&'static str>, elapsed: Duration, timed_out: bool) -> BrokerError {
+    let rounded = (elapsed.as_secs_f64()).round() as u64;
+    let msg = if timed_out {
+        if cap == crate::error::cap::RUNNING {
+            format!("waited {rounded} s and this budget still has no running place free")
+        } else {
+            format!("waited {rounded} s and this host still has no room")
+        }
+    } else if cap == crate::error::cap::RUNNING {
+        "other calls are waiting for one of this budget's running places; send wait_ms to wait with them".to_string()
+    } else {
+        "other calls are waiting for room on this host; send wait_ms to wait with them".to_string()
+    };
+    BrokerError::quota_cap(msg, cap, scope)
+}
+
+enum RoomWake {
+    Notified,
+    Deadline,
+    Gone,
+    Recheck,
+}
+
+async fn wait_for_room(entry: &Arc<crate::waiting::Entry>, head: bool, recheck: Duration, hangup: watch::Receiver<()>) -> RoomWake {
+    let wake = entry.wake.notified();
+    tokio::pin!(wake);
+    wake.as_mut().enable();
+    let mut hangup = hangup;
+    if head {
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(entry.wait_until) => RoomWake::Deadline,
+            _ = async { while hangup.changed().await.is_ok() {} } => RoomWake::Gone,
+            _ = &mut wake => RoomWake::Notified,
+            _ = tokio::time::sleep(recheck) => RoomWake::Recheck,
+        }
+    } else {
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(entry.wait_until) => RoomWake::Deadline,
+            _ = async { while hangup.changed().await.is_ok() {} } => RoomWake::Gone,
+            _ = &mut wake => RoomWake::Notified,
+        }
+    }
+}
+
+async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, waiting: bool) -> Result<Response, BrokerError> {
+    meta.sandbox = None;
     // `hostside_create_seconds`: from here to the guest running.
     let asked = Instant::now();
     let app = &ctx.app;
@@ -857,7 +1007,7 @@ async fn create(ctx: &Ctx, meta: &mut Meta, body: Body) -> Result<Response, Brok
                 None => (None, false, false, plan.disk_mb),
             },
         };
-        app.check_caps(&db, &ctx.client, plan.vcpus, plan.persistent)?;
+        app.check_caps(&db, &ctx.client, plan.vcpus, plan.persistent, arrival)?;
         let n = db.next_id()?;
         let vm_id = format!("v-{}-{n}", db.tag());
         let s = db.next_id()?;
@@ -896,6 +1046,8 @@ async fn create(ctx: &Ctx, meta: &mut Meta, body: Body) -> Result<Response, Brok
         (id, name, vm_id, sid, copy_of, tainted, disk_mb)
     };
     meta.sandbox = Some(name.clone());
+    // The budget's running place is taken (a `starting` row counts): this call no longer waits for it.
+    meta.admit(app, 1);
     let _held = app.lock(id).await;
 
     // The runner makes the disk and boots, and answers once the agent said
@@ -934,6 +1086,7 @@ async fn create(ctx: &Ctx, meta: &mut Meta, body: Body) -> Result<Response, Brok
     if let (Some((env, _)), Err(RunnerError::Refused { status: 404, code, .. })) = (&from_env, &made) {
         if code == "not_found" {
             app.db().set_status(id, "failed")?;
+            app.room_freed_by(&ctx.client, Some(&runner.name), Some(arrival));
             if app.db().remove_env_build(&ctx.client, &env.name, env.build)? {
                 warn!(client = %ctx.client, environment = %env.name, build = env.build, "the runner no longer has this environment's disk; the environment is removed");
                 let body = json!({"type": "environment_deleted", "environment": env.name, "build": env.build, "reason": "sweep"});
@@ -948,14 +1101,31 @@ async fn create(ctx: &Ctx, meta: &mut Meta, body: Body) -> Result<Response, Brok
     });
     let row = app.row(id)?;
     let guest = match made {
-        Ok(g) if g.running() => g,
+        Ok(g) if g.running() => {
+            // The runner has room for it: nothing is waited for any more, whatever the clone does.
+            meta.admit(app, 2);
+            g
+        }
         Ok(_) => {
             app.db().set_status(id, "failed")?;
+            app.room_freed_by(&ctx.client, row.runner.as_deref(), Some(arrival));
             abandon(app, &row, "the runner made the guest but it is not running").await;
             return Err(BrokerError::upstream("the runner made the sandbox's guest but it is not running"));
         }
         Err(e) => {
             app.db().set_status(id, "failed")?;
+            if waiting && matches!(&e, RunnerError::Refused { code, .. } if code == "limit") {
+                app.db().discard_failed_create(id)?;
+                meta.sandbox = None;
+                // The probe row held one of the budget's running places while the runner was asked:
+                // calls waiting for that place are woken now, whatever this call does next.
+                if app.cfg.clients.contains_key(&*ctx.client) {
+                    let budget = app.cfg.budget_name(&ctx.client).to_string();
+                    app.waiting.wake_head(&crate::waiting::WaitFor::Running(budget), Some(arrival));
+                }
+            } else {
+                app.room_freed_by(&ctx.client, row.runner.as_deref(), Some(arrival));
+            }
             return Err(runner::map_create_err(e, &ctx.client, &name, &plan.grants, &runner.name));
         }
     };
@@ -1145,6 +1315,18 @@ async fn sandbox_op(
         return network(ctx, meta, name).await;
     }
     let app = &ctx.app;
+    if meta.op == "resume" {
+        // Validate wait_ms with the request body before looking up or touching
+        // the sandbox, and re-read that row for every later attempt.
+        let (mut m, n) = read_json(body, true).await?;
+        meta.bytes_in = n;
+        let wait_ms = parse_wait_ms(&m)?;
+        m.remove("wait_ms");
+        let row = app.own(&ctx.client, name)?;
+        meta.sandbox = Some(row.name.clone());
+        app.touch(row.id);
+        return resume_wait(ctx, meta, row, m, wait_ms).await;
+    }
     let row = app.own(&ctx.client, name)?;
     meta.sandbox = Some(row.name.clone());
     app.touch(row.id);
@@ -1250,14 +1432,6 @@ async fn sandbox_op(
             }
             audit(ctx, meta, kind::PROTECT, None, json!({"protected": on, "was": row.protected}));
             return reply(app, row.id).await;
-        }
-        "resume" => {
-            // Its body is read before the turn is taken, as every call's is: a client that
-            // sends none cannot hold the sandbox's lock.
-            let (m, n) = read_json(body, true).await?;
-            meta.bytes_in = n;
-            let (_held, row) = locked(ctx, &row).await?;
-            return resume(ctx, meta, row, m).await;
         }
         _ => {}
     }
@@ -2520,7 +2694,92 @@ async fn command_get(
     Ok(Json(command_object(&c)).into_response())
 }
 
-async fn resume(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Value>) -> Result<Response, BrokerError> {
+async fn resume_wait(
+    ctx: &Ctx,
+    meta: &mut Meta,
+    initial: Row,
+    mut m: Map<String, Value>,
+    wait_ms: Option<u64>,
+) -> Result<Response, BrokerError> {
+    let arrived = tokio::time::Instant::now();
+    let arrived_wall = std::time::SystemTime::now();
+    let deadline = wait_ms.map(|ms| arrived + Duration::from_millis(ms));
+    let arrival = ctx.app.waiting.arrival();
+    let mut place: Option<crate::waiting::QueuePlace<'_>> = None;
+    let mut _slot = None;
+    let mut newly_queued = false;
+    let mut grew_disk: Option<i64> = None;
+    let mut row = initial;
+    loop {
+        if let Some(p) = &place {
+            p.entry.stage.store(0, Ordering::SeqCst);
+            meta.queue_entry = Some(p.entry.clone());
+        }
+        let result = {
+            let (_held, fresh) = locked(ctx, &row).await?;
+            row = fresh;
+            resume_attempt(ctx, meta, row.clone(), m.clone(), arrival, wait_ms.is_some(), &mut grew_disk).await
+        };
+        let Err(e) = result else { return result };
+        let Some((cap, scope)) = e.cap else { return Err(e) };
+        if !matches!(cap, crate::error::cap::RUNNING | crate::error::cap::CAPACITY) || wait_ms.is_none() {
+            return Err(e);
+        }
+        if cap == crate::error::cap::CAPACITY && grew_disk.is_some() {
+            // Growth is durable even when start has no room. The next attempt
+            // must skip the same disk request instead of trying to grow twice.
+            if let Some(k) = if m.contains_key("disk_mib") { Some("disk_mib") } else if m.contains_key("disk_mb") { Some("disk_mb") } else { None } {
+                if let Some(wanted) = m.get(k).and_then(Value::as_i64) {
+                    let _ = wanted;
+                    m.remove(k);
+                }
+            }
+        }
+        let key = if cap == crate::error::cap::RUNNING {
+            crate::waiting::WaitFor::Running(ctx.app.cfg.budget_name(&ctx.client).to_string())
+        } else {
+            crate::waiting::WaitFor::Capacity(row.runner.clone().unwrap_or_else(|| ctx.app.cfg.runner(&ctx.client).to_string()))
+        };
+        if meta.gone.load(Ordering::SeqCst) {
+            return Err(BrokerError::client_gone());
+        }
+        if tokio::time::Instant::now() >= deadline.expect("wait_ms supplied") {
+            return Err(waiting_refusal(cap, scope, arrived.elapsed(), true));
+        }
+        if _slot.is_none() {
+            _slot = Some(ctx.app.long_call(&ctx.client)?);
+        }
+        if let Some(p) = place.as_mut() {
+            if p.entry.waits_for != key {
+                p.move_to(key.clone());
+                newly_queued = true;
+            }
+        } else {
+            #[cfg(feature = "test-hooks")]
+            ctx.app.wait_join_gate().await;
+            let entry = ctx.app.waiting.join(
+                arrival,
+                &ctx.client,
+                crate::waiting::Kind::Resume(row.name.clone()),
+                key.clone(), arrived, arrived_wall, deadline.expect("wait_ms supplied"),
+            );
+            place = Some(crate::waiting::QueuePlace::new(&ctx.app.waiting, entry));
+            newly_queued = true;
+        }
+        let place_ref = place.as_ref().expect("queue place");
+        if tokio::time::Instant::now() >= place_ref.entry.wait_until { return Err(waiting_refusal(cap, scope, arrived.elapsed(), true)); }
+        if std::mem::take(&mut newly_queued) && ctx.app.waiting.is_head(&key, arrival) {
+            continue;
+        }
+        match wait_for_room(&place_ref.entry, ctx.app.waiting.is_head(&key, arrival), ctx.app.wait_recheck_interval(), meta.hangup.clone()).await {
+            RoomWake::Deadline => return Err(waiting_refusal(cap, scope, arrived.elapsed(), true)),
+            RoomWake::Gone => return Err(BrokerError::client_gone()),
+            RoomWake::Notified | RoomWake::Recheck => continue,
+        }
+    }
+}
+
+async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Value>, arrival: u64, waiting: bool, grew_disk: &mut Option<i64>) -> Result<Response, BrokerError> {
     let app = &ctx.app;
     if row.held {
         return Err(BrokerError::held());
@@ -2596,29 +2855,36 @@ async fn resume(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Value>) -> 
         }
     };
     // A resume in flight counts against the caps until its row says running.
-    let slot = match row.status.as_str() {
+    let mut slot = match row.status.as_str() {
         "running" => None,
         _ => {
             // Checked and claimed under one guard: between the two, another resume (or a
             // create) of the same cap group would pass the same check.
             let mut db = app.db();
-            app.check_resume_caps(&db, &row.client)?;
+            app.check_resume_caps(&db, &row.client, row.runner.as_deref().unwrap_or(&runner.name), arrival)?;
             #[cfg(feature = "test-hooks")]
             app.resume_pause();
             db.resuming.insert(row.id, (row.client.clone(), row.vcpus));
             drop(db);
-            Some(Resuming(app, row.id))
+            meta.admit(app, 1);
+            Some(Resuming(app, row.id, arrival, row.runner.clone(), false, true))
         }
     };
     if let Some(mb) = grow_to {
         let grown = meta.timings.timed("runner", runner.disk(&vm_id, mb)).await;
         if let Err(e) = grown {
+            if waiting && matches!(&e, RunnerError::Refused { code, .. } if code == "limit") {
+                if let Some(slot) = slot.as_mut() {
+                    slot.5 = false;
+                }
+            }
             return Err(resume_refused(app, meta, &row, runner, &vm_id, e).await);
         }
         app.db().conn.execute(
             "UPDATE sandboxes SET disk_mb = ?1 WHERE id = ?2",
             params![mb, row.id],
         )?;
+        *grew_disk = Some(mb);
     }
     let t = now();
     // The stored list, read now: one that would now fail the list's rules (a profile since
@@ -2719,7 +2985,14 @@ async fn resume(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Value>) -> 
             .await;
         match booted {
             Ok(g) => g,
-            Err(e) => return Err(resume_refused(app, meta, &row, runner, &vm_id, e).await),
+            Err(e) => {
+                if waiting && matches!(&e, RunnerError::Refused { code, .. } if code == "limit") {
+                        if let Some(slot) = slot.as_mut() {
+                        slot.5 = false;
+                    }
+                }
+                return Err(resume_refused(app, meta, &row, runner, &vm_id, e).await);
+            }
         }
     };
     // A resume of a session already running keeps its network clock, so
@@ -2732,13 +3005,20 @@ async fn resume(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Value>) -> 
         (false, false) => (Some(t), 0),
     };
     {
-        let db = app.db();
+        let mut db = app.db();
         db.conn.execute(
             "UPDATE sandboxes SET status = 'running', session_id = COALESCE(?1, session_id), profile = ?2, last_used = ?3,
              net_since = ?4, net_warned = ?5, started_ms = ?6, expires_ms = ?7, work = ?8 WHERE id = ?9",
             params![sid, profiles::encode(&list), t, since, warned, started_ms.or(started.started_ms), started.deadline_ms, started.work, row.id],
         )?;
         db.set_grants_scoped(row.id, &active_grants, &scopes)?;
+        // The claim ends in the same guard that makes the row `running`: the cap never counts
+        // this sandbox twice, so no waiter judges a place taken that is only being handed over.
+        db.resuming.remove(&row.id);
+    }
+    meta.admit(app, 2);
+    if let Some(slot) = slot.as_mut() {
+        slot.4 = true;
     }
     drop(slot);
     if row.tainted && !same && (profile != Profile::DenyAll || a.has_egress_grant(&active_grants)) {
@@ -2750,7 +3030,7 @@ async fn resume(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Value>) -> 
         app.tainted_open(&row.client, &row.name, &list, how);
     }
     info!(sandbox = %row.name, profile = %profiles::joined(&list), "resumed");
-    let mut details = profiles::with_keys(json!({"was": row.status, "disk_mb": grow_to}), &list);
+    let mut details = profiles::with_keys(json!({"was": row.status, "disk_mb": grow_to.or(*grew_disk)}), &list);
     if cap_enabled || !active_grants.is_empty() {
         details["grants"] = json!(active_grants);
     }
@@ -2782,11 +3062,22 @@ async fn resume_refused(app: &App, meta: &mut Meta, row: &Row, runner: &runner::
 
 /// A resume's place in `Db::resuming`, given up when this is dropped, however
 /// the resume ends (an error, a panic, or its row written).
-struct Resuming<'a>(&'a App, i64);
+struct Resuming<'a>(&'a App, i64, u64, Option<String>, bool, bool);
 
 impl Drop for Resuming<'_> {
     fn drop(&mut self) {
-        self.0.db().resuming.remove(&self.1);
+        let client = {
+            let mut db = self.0.db();
+            db.resuming.remove(&self.1).map(|(client, _)| client)
+        };
+        if let (Some(client), false) = (client, self.4) {
+            if self.5 {
+                self.0.room_freed_by(&client, self.3.as_deref(), Some(self.2));
+            } else if self.0.cfg.clients.contains_key(&client) {
+                let budget = self.0.cfg.budget_name(&client);
+                self.0.waiting.wake_head(&crate::waiting::WaitFor::Running(budget.to_string()), Some(self.2));
+            }
+        }
     }
 }
 
@@ -3729,9 +4020,39 @@ async fn status(ctx: &Ctx) -> Result<Response, BrokerError> {
             "workspaces_max": app.cfg.workspaces_max(client),
             "environments_max": a.persistent_allowed.then(|| a.environments_max()),
         },
+        "waiting": waiting_calls(app, client),
         "sandboxes": rows.iter().map(|r| object(r, live.get(&r.id), a.has_caps() || !r.grant_names().is_empty())).collect::<Vec<_>>(),
     }))
     .into_response())
+}
+
+/// `GET /v1/status`'s `waiting`: the client's own creates and resumes waiting for room, in
+/// the order they arrived, each with how many calls are ahead of it in its queue.
+fn waiting_calls(app: &App, client: &str) -> Vec<Value> {
+    let at = |t: std::time::SystemTime| {
+        rfc3339(t.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64))
+    };
+    app.waiting
+        .of_client(client)
+        .into_iter()
+        .map(|(e, ahead)| {
+            // `wait_until` is the arrival plus `wait_ms` (kept on the monotonic clock).
+            let wait = e.wait_until.saturating_duration_since(e.arrived_at);
+            let mut o = Map::new();
+            match &e.kind {
+                crate::waiting::Kind::Create => o.insert("kind".into(), json!("create")),
+                crate::waiting::Kind::Resume(name) => {
+                    o.insert("kind".into(), json!("resume"));
+                    o.insert("sandbox".into(), json!(name))
+                }
+            };
+            o.insert("waits_for".into(), json!(e.waits_for.cap()));
+            o.insert("arrived_at".into(), json!(at(e.arrived_wall)));
+            o.insert("wait_until".into(), json!(at(e.arrived_wall + wait)));
+            o.insert("ahead".into(), json!(ahead));
+            Value::Object(o)
+        })
+        .collect()
 }
 
 #[cfg(test)]

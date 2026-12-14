@@ -261,6 +261,15 @@ pub struct NewOpts {
     )]
     timeout_ms: Option<u64>,
 
+    #[arg(
+        long = "wait",
+        value_name = "DURATION",
+        value_parser = wait_ms,
+        help = "wait for running or host-capacity room",
+        long_help = "Wait for running or host-capacity room: a duration as for --timeout, at most 1h. If the broker has not answered after two seconds, hostside says that the call may be waiting and that hostside status shows it."
+    )]
+    wait_ms: Option<u64>,
+
     #[command(flatten)]
     grants: GrantArgs,
 
@@ -778,6 +787,14 @@ pub enum Commands {
                          `new --disk`, a bare number in MiB."
         )]
         disk_mib: Option<u64>,
+        #[arg(
+            long = "wait",
+            value_name = "DURATION",
+            value_parser = wait_ms,
+            help = "wait for running or host-capacity room",
+            long_help = "Wait for running or host-capacity room: a duration as for --timeout, at most 1h. If the broker has not answered after two seconds, hostside says that the call may be waiting and that hostside status shows it."
+        )]
+        wait_ms: Option<u64>,
         #[command(flatten)]
         grants: GrantArgs,
     },
@@ -1082,6 +1099,14 @@ pub enum EnvCommands {
         dir: std::path::PathBuf,
         #[arg(long, help = "build nothing when the environment already has this recipe's digest and is not stale")]
         if_changed: bool,
+        #[arg(
+            long = "wait",
+            value_name = "DURATION",
+            value_parser = wait_ms,
+            help = "wait for running or host-capacity room",
+            long_help = "Wait for room for the build sandbox: a duration as for --timeout, at most 1h. If its create has not answered after two seconds, hostside says that the call may be waiting and that hostside status shows it."
+        )]
+        wait_ms: Option<u64>,
     },
 
     #[command(
@@ -1250,6 +1275,7 @@ pub struct New {
     pub mem_mib: Option<u64>,
     pub disk_mib: Option<u64>,
     pub timeout_ms: Option<u64>,
+    pub wait_ms: Option<u64>,
     pub grants: Option<GrantSel>,
     pub env: Vec<(String, String)>,
     pub source: Option<Source>,
@@ -1303,7 +1329,7 @@ pub enum Cmd {
     Profile { name: String, profiles: Vec<String> },
     Grants { name: String, sel: GrantSel },
     Extend { name: String, ms: Option<u64> },
-    Resume { name: String, disk_mib: Option<u64>, grants: Option<GrantSel> },
+    Resume { name: String, disk_mib: Option<u64>, wait_ms: Option<u64>, grants: Option<GrantSel> },
     Protect { name: String },
     Unprotect { name: String },
     Stop { name: String },
@@ -1312,7 +1338,7 @@ pub enum Cmd {
     EnvironmentLs,
     EnvironmentShow { name: String },
     EnvironmentRm { name: String },
-    EnvironmentBuild { name: String, dir: std::path::PathBuf, if_changed: bool },
+    EnvironmentBuild { name: String, dir: std::path::PathBuf, if_changed: bool, wait_ms: Option<u64> },
     Forward { name: String, target: Target, listen: Listen },
     Shell(Run),
     Schema,
@@ -1324,6 +1350,18 @@ pub enum Cmd {
 /// A duration in milliseconds, as [`parse_duration_ms`] reads it.
 fn duration_ms(s: &str) -> Result<u64, String> {
     parse_duration_ms(s)
+}
+
+/// `wait_ms` is deliberately checked here as well as by the broker: an impossible wait is a
+/// usage error and never opens a request.
+fn wait_ms(s: &str) -> Result<u64, String> {
+    duration_ms(s).and_then(|ms| {
+        if (1..=3_600_000).contains(&ms) {
+            Ok(ms)
+        } else {
+            Err("wait_ms must be a whole number from 1 to 3600000".into())
+        }
+    })
 }
 
 /// A size in whole MiB, as [`parse_mib`] reads it.
@@ -1536,7 +1574,7 @@ impl Commands {
                 sel: grants.select().expect("clap required one of the three"),
             },
             Commands::Extend { name, ms } => Cmd::Extend { name, ms },
-            Commands::Resume { name, disk_mib, grants } => Cmd::Resume { name, disk_mib, grants: grants.select() },
+            Commands::Resume { name, disk_mib, wait_ms, grants } => Cmd::Resume { name, disk_mib, wait_ms, grants: grants.select() },
             Commands::Protect { name } => Cmd::Protect { name },
             Commands::Unprotect { name } => Cmd::Unprotect { name },
             Commands::Stop { name } => Cmd::Stop { name },
@@ -1546,7 +1584,7 @@ impl Commands {
                 EnvCommands::Ls => Cmd::EnvironmentLs,
                 EnvCommands::Show { name } => Cmd::EnvironmentShow { name },
                 EnvCommands::Rm { name } => Cmd::EnvironmentRm { name },
-                EnvCommands::Build { name, dir, if_changed } => Cmd::EnvironmentBuild { name, dir, if_changed },
+                EnvCommands::Build { name, dir, if_changed, wait_ms } => Cmd::EnvironmentBuild { name, dir, if_changed, wait_ms },
             },
             Commands::Forward { name, target, listen_tcp, listen_unix } => {
                 let listen = match (listen_tcp, listen_unix) {
@@ -1585,7 +1623,7 @@ impl NewOpts {
     /// `--environment`, the one that came last wins; and `--rev` or `--depth` goes with `--git` alone, so beside a `--from`
     /// that wins it is a usage error, as it was.
     fn into_new(self, m: &ArgMatches, root: &mut Command) -> Result<New, clap::Error> {
-        let NewOpts { task, profiles, keep, no_keep, keep_for_ms, vcpus, mem_mib, disk_mib, timeout_ms, grants, env, git, rev, depth, from, environment } =
+        let NewOpts { task, profiles, keep, no_keep, keep_for_ms, vcpus, mem_mib, disk_mib, timeout_ms, wait_ms, grants, env, git, rev, depth, from, environment } =
             self;
         // The source that came last wins: the last place each of the three was given.
         let last = |id: &str| m.indices_of(id).and_then(|mut i| i.next_back());
@@ -1601,7 +1639,7 @@ impl NewOpts {
             Some("environment") => environment.map(Source::Environment),
             _ => None,
         };
-        Ok(New { task, profiles, keep, no_keep, keep_for_ms, vcpus, mem_mib, disk_mib, timeout_ms, grants: grants.select(), env, source })
+        Ok(New { task, profiles, keep, no_keep, keep_for_ms, vcpus, mem_mib, disk_mib, timeout_ms, wait_ms, grants: grants.select(), env, source })
     }
 }
 
@@ -2089,6 +2127,7 @@ mod tests {
                 mem_mib: Some(1024),
                 disk_mib: Some(4096),
                 timeout_ms: Some(1_800_000),
+                wait_ms: None,
                 grants: Some(GrantSel::Set("work".into())),
                 env: vec![("CI".into(), "1".into())],
                 source: Some(Source::Git { url: "https://example.com/r".into(), revision: Some("main".into()), depth: Some(1) }),
@@ -2116,6 +2155,15 @@ mod tests {
         assert!(err("new --vcpus 0").contains("a whole number above zero"), "{}", err("new --vcpus 0"));
         assert!(err("new --mem 100K").contains("a whole number of MiB"), "{}", err("new --mem 100K"));
         assert!(err("new --keep-for soon").contains("is not a duration"), "{}", err("new --keep-for soon"));
+        for (word, ms) in [("10m", 600_000), ("90s", 90_000), ("1h", 3_600_000)] {
+            match cmd(&format!("new --wait {word}")) {
+                Cmd::New(n) => assert_eq!(n.wait_ms, Some(ms)),
+                c => panic!("{c:?}"),
+            }
+        }
+        assert!(err("new --wait 0").contains("a duration must be more than zero"));
+        assert!(err("new --wait 2h").contains("wait_ms must be a whole number from 1 to 3600000"));
+        assert!(err("new --wait soon").contains("is not a duration"));
         assert!(err("new extra").contains("unexpected argument 'extra'"));
     }
 
@@ -2203,11 +2251,15 @@ mod tests {
         assert_eq!(cmd("environment rm rust-base"), Cmd::EnvironmentRm { name: "rust-base".into() });
         assert_eq!(
             cmd("environment build rust-web ./env/rust-web"),
-            Cmd::EnvironmentBuild { name: "rust-web".into(), dir: "./env/rust-web".into(), if_changed: false }
+            Cmd::EnvironmentBuild { name: "rust-web".into(), dir: "./env/rust-web".into(), if_changed: false, wait_ms: None }
         );
         assert_eq!(
             cmd("environment build rust-web env --if-changed"),
-            Cmd::EnvironmentBuild { name: "rust-web".into(), dir: "env".into(), if_changed: true }
+            Cmd::EnvironmentBuild { name: "rust-web".into(), dir: "env".into(), if_changed: true, wait_ms: None }
+        );
+        assert_eq!(
+            cmd("environment build rust-web env --wait 1h"),
+            Cmd::EnvironmentBuild { name: "rust-web".into(), dir: "env".into(), if_changed: false, wait_ms: Some(3_600_000) }
         );
         assert!(err("environment build Rust env").contains("invalid value 'Rust'"));
         assert!(err("environment build rust-web").contains("<DIR>"), "{}", err("environment build rust-web"));
@@ -2297,8 +2349,9 @@ mod tests {
         assert_eq!(cmd("extend sw-a-1"), Cmd::Extend { name: "sw-a-1".into(), ms: None });
         assert_eq!(cmd("extend sw-a-1 10m"), Cmd::Extend { name: "sw-a-1".into(), ms: Some(600_000) });
         assert!(err("extend sw-a-1 soon").contains("is not a duration"), "{}", err("extend sw-a-1 soon"));
-        assert_eq!(cmd("resume sw-a-1 --disk 8G"), Cmd::Resume { name: "sw-a-1".into(), disk_mib: Some(8192), grants: None });
-        assert_eq!(cmd("resume sw-a-1 --grant a"), Cmd::Resume { name: "sw-a-1".into(), disk_mib: None, grants: Some(GrantSel::Grants(vec!["a".into()])) });
+        assert_eq!(cmd("resume sw-a-1 --disk 8G"), Cmd::Resume { name: "sw-a-1".into(), disk_mib: Some(8192), wait_ms: None, grants: None });
+        assert_eq!(cmd("resume sw-a-1 --grant a"), Cmd::Resume { name: "sw-a-1".into(), disk_mib: None, wait_ms: None, grants: Some(GrantSel::Grants(vec!["a".into()])) });
+        assert_eq!(cmd("resume sw-a-1 --wait 90s"), Cmd::Resume { name: "sw-a-1".into(), disk_mib: None, wait_ms: Some(90_000), grants: None });
         assert_eq!(cmd("grants sw-a-1 --no-grants"), Cmd::Grants { name: "sw-a-1".into(), sel: GrantSel::None });
         assert!(err("grants sw-a-1").contains("--grant"), "{}", err("grants sw-a-1"));
         assert!(err("grants sw-a-1").contains("Usage: hostside grants"), "{}", err("grants sw-a-1"));

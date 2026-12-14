@@ -181,7 +181,9 @@ and one line, for scripts.</p>
 (environments among them: how many you hold, and the most you may). The
 profiles are the ones you may name, one alone or several together
 (<code>deny-all</code>, <code>allow-all</code> and a profile configured with a <code>mode</code> only alone:
-SPEC.md, <em>Profiles that compose</em>).</p>
+SPEC.md, <em>Profiles that compose</em>). It also prints your waiting creates and
+resumes (with the sandbox name for a resume), what room each waits for, its
+arrival time, wait deadline and how many calls are ahead of it.</p>
 <pre tabindex="0"><code class="language-sh">hostside status
 </code></pre>
 <p><strong><code>ls</code></strong>, <strong><code>show BOX</code></strong>: your sandboxes, or one in full. <code>ls -q</code> prints the
@@ -209,7 +211,8 @@ every name any of them allows; at most eight, none twice, and <code>deny-all</co
 and the broker judges them, exit 1 for a refusal), <code>--keep</code> (a
 persistent sandbox: its workspace is kept when it stops), <code>--no-keep</code> (not
 kept: <code>"persistent": false</code>, over an environment's default that keeps; not
-with <code>--keep</code> or <code>--keep-for</code>), <code>--keep-for DURATION</code> (how long a stopped kept workspace lasts), <code>--vcpus N</code>, <code>--mem SIZE</code>, <code>--disk SIZE</code>, <code>--timeout DURATION</code> (the session's), <code>--grant NAME</code>
+with <code>--keep</code> or <code>--keep-for</code>), <code>--keep-for DURATION</code> (how long a stopped kept workspace lasts), <code>--vcpus N</code>, <code>--mem SIZE</code>, <code>--disk SIZE</code>, <code>--timeout DURATION</code> (the session's), <code>--wait DURATION</code>
+(wait for room), <code>--grant NAME</code>
 (repeated) or <code>--grant-set NAME</code> or <code>--no-grants</code>, <code>--env NAME=VALUE</code>
 (repeated), <code>--git URL [--rev REV] [--depth N]</code> (a public clone into
 <code>/work/sandbox</code>), <code>--from BOX</code> (a copy of a stopped kept sandbox),
@@ -220,6 +223,9 @@ sends only what you give: what you leave out (sizes, the session's time, the
 profile, the grants) comes from the broker's config for your client, or from
 the environment's defaults, and what
 you give the broker may clamp (SPEC.md, <em>Limits</em>).</p>
+<p><code>--wait</code> has the same duration syntax as <code>--timeout</code> and asks the broker to
+wait for running or host-capacity room. If no answer has come after two
+seconds, hostside writes <code>hostside: this call may be waiting for room; hostside status shows it</code> on stderr. It does not wait for any other refusal.</p>
 <pre tabindex="0"><code class="language-sh"><span class="hl-var">box</span><span class="hl-punct">=</span><span class="hl-punct">$(</span>hostside new --task review --keep --mem 2G --timeout 30m --grant-set work<span class="hl-punct">)</span>
 <span class="hl-var">box</span><span class="hl-punct">=</span><span class="hl-punct">$(</span>hostside new --environment rust-base --disk 12G<span class="hl-punct">)</span>
 <span class="hl-var">box</span><span class="hl-punct">=</span><span class="hl-punct">$(</span>hostside new --environment rust-base --no-keep<span class="hl-punct">)</span>
@@ -346,7 +352,8 @@ hostside extend sw-dev-1 15m
 </code></pre>
 <p><strong><code>stop BOX</code></strong>, <strong><code>resume BOX</code></strong>, <strong><code>rm BOX</code></strong>: stop it (it prints what the
 session used; a kept sandbox keeps its workspace, and a sandbox that is not
-kept is gone), boot a kept one again (<code>--disk SIZE</code> grows it; the grant
+kept is gone), boot a kept one again (<code>--disk SIZE</code> grows it; <code>--wait DURATION</code> waits for running or capacity room with the same syntax and
+two-second stderr line as <code>new --wait</code>; the grant
 options select among those it had), and delete it with its workspace.</p>
 <pre tabindex="0"><code class="language-sh">hostside stop sw-dev-1 <span class="hl-punct">&amp;&amp;</span> hostside resume sw-dev-1
 hostside rm sw-dev-1
@@ -409,7 +416,7 @@ hostside environment ls
 hostside new --environment rust-base
 hostside environment rm rust-base
 </code></pre>
-<p><strong><code>environment build NAME DIR [--if-changed]</code></strong>: builds the environment
+<p><strong><code>environment build NAME DIR [--if-changed] [--wait DURATION]</code></strong>: builds the environment
 <code>NAME</code> from the recipe in the directory <code>DIR</code>, in a sandbox of yours, and
 saves it as <code>save</code> does, with the recipe's digest: the format, its rules
 and the digest are <a href="recipes.html">recipes.md</a>. A
@@ -533,7 +540,9 @@ passed, and is never in <code>lines</code>.</p></li>
 as a list); <code>grant_set</code>, or with none <code>"grants": []</code>; <code>vcpus</code>, <code>mem_mib</code>,
 <code>disk_mib</code> and <code>timeout_ms</code> (the session's) where the recipe gives them;
 <code>source: {"environment": FROM}</code> with <code>from</code>; and <code>snapshot_expiry_ms</code>
-from <code>keep_failed</code> (24 hours when absent). A refusal is exit 1
+from <code>keep_failed</code> (24 hours when absent), and <code>wait_ms</code> when
+<code>--wait DURATION</code> is given (same syntax and two-second stderr line as
+<code>new --wait</code>). A refusal is exit 1
 (<code>refused</code>), with nothing made, and so is a create whose connection could
 not be made. A create sent and not answered is exit 4
 (<code>unknown</code>): a sandbox may

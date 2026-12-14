@@ -160,7 +160,10 @@ pub(super) async fn put(ctx: &Ctx, meta: &mut Meta, name: &str, body: Body) -> R
             continue;
         }
         match meta.timings.timed("runner", app.delete_env_disk(&o.runner, &o.vm_id, o.logs_until)).await {
-            Ok(()) => app.db().drop_owed(&o.vm_id)?,
+            Ok(()) => {
+                app.db().drop_owed(&o.vm_id)?;
+                app.capacity_freed(&o.runner);
+            }
             Err(e) => return Err(upstream(e, "the delete of a disk an earlier environment call left")),
         }
     }

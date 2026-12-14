@@ -242,6 +242,7 @@
           "deny-all"
         ],
         "snapshot": null,
+        "snapshot_expiry_ms": null,
         "status": "running",
         "task": "web",
         "vcpus": 1,
@@ -466,6 +467,7 @@
           "deny-all"
         ],
         "snapshot": null,
+        "snapshot_expiry_ms": 604800000,
         "status": "running",
         "task": "keep",
         "vcpus": 1,
@@ -504,6 +506,7 @@
           "expires_at": "2026-11-08T12:00:00Z",
           "size_bytes": 183500800
         },
+        "snapshot_expiry_ms": 604800000,
         "status": "stopped",
         "task": "keep",
         "usage": {
@@ -625,6 +628,7 @@
           "expires_at": "2026-11-08T12:00:00Z",
           "size_bytes": 183500800
         },
+        "snapshot_expiry_ms": 604800000,
         "status": "stopped",
         "task": "keep",
         "usage": {
@@ -666,6 +670,7 @@
           "deny-all"
         ],
         "snapshot": null,
+        "snapshot_expiry_ms": 604800000,
         "status": "running",
         "task": "keep",
         "vcpus": 1,
@@ -717,6 +722,7 @@
           "deny-all"
         ],
         "snapshot": null,
+        "snapshot_expiry_ms": null,
         "status": "running",
         "task": "damaged",
         "vcpus": 1,

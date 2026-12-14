@@ -392,7 +392,7 @@ and the steps' times are kept as histograms (<em>Metrics</em>).</p>
  <span class="hl-key">"mem_mib"</span><span class="hl-punct">:</span> <span class="hl-number">512</span><span class="hl-punct">,</span> <span class="hl-key">"disk_mib"</span><span class="hl-punct">:</span> <span class="hl-number">2048</span><span class="hl-punct">,</span> <span class="hl-key">"mem_mb"</span><span class="hl-punct">:</span> <span class="hl-number">512</span><span class="hl-punct">,</span> <span class="hl-key">"disk_mb"</span><span class="hl-punct">:</span> <span class="hl-number">2048</span><span class="hl-punct">,</span> <span class="hl-key">"disk_used_bytes"</span><span class="hl-punct">:</span> <span class="hl-number">183500800</span><span class="hl-punct">,</span>
  <span class="hl-key">"work_free_bytes"</span><span class="hl-punct">:</span> <span class="hl-number">1963982848</span><span class="hl-punct">,</span> <span class="hl-key">"mem_available_bytes"</span><span class="hl-punct">:</span> <span class="hl-number">390000000</span><span class="hl-punct">,</span>
  <span class="hl-key">"created_at"</span><span class="hl-punct">:</span> <span class="hl-string">"…"</span><span class="hl-punct">,</span> <span class="hl-key">"last_used_at"</span><span class="hl-punct">:</span> <span class="hl-string">"…"</span><span class="hl-punct">,</span> <span class="hl-key">"expires_at"</span><span class="hl-punct">:</span> <span class="hl-string">"…"</span><span class="hl-punct">,</span>
- <span class="hl-key">"snapshot"</span><span class="hl-punct">:</span> <span class="hl-keyword">null</span><span class="hl-punct">}</span>
+ <span class="hl-key">"snapshot"</span><span class="hl-punct">:</span> <span class="hl-keyword">null</span><span class="hl-punct">,</span> <span class="hl-key">"snapshot_expiry_ms"</span><span class="hl-punct">:</span> <span class="hl-keyword">null</span><span class="hl-punct">}</span>
 </code></pre>
 <p>A sandbox an operator holds (<em>Control socket</em>) also has <code>"held": true</code>; the
 field is left out otherwise. A sandbox its client protected (<em>Protected
@@ -428,7 +428,10 @@ holds on the runner. While it runs, <code>work_free_bytes</code> and
 <code>mem_available_bytes</code> are the agent's (its <code>pong</code>), absent when it does
 not answer within 2 s (a list asks all its running guests at once, so
 silent ones cost it 2 s together, not each).</li>
-<li><code>snapshot</code> is <code>{"size_bytes", "expires_at"}</code> for a stopped persistent
+<li><code>snapshot_expiry_ms</code> is the effective kept-workspace duration from the create,
+stored after the broker clamps it (<code>0</code> means no expiry; <code>null</code> when the
+sandbox is not kept). <code>snapshot</code> is
+<code>{"size_bytes", "expires_at"}</code> for a stopped persistent
 sandbox: <strong>its kept workspace</strong>, with no id (no id of the runner's reaches
 a client). <code>size_bytes</code> is the runner's <code>disk_used_bytes</code>; <code>expires_at</code> is
 the stop's time plus <code>snapshot_expiry_ms</code>, moved at every stop. The sweep
@@ -920,13 +923,15 @@ back.</p>
 <ul>
 <li><strong>Durations and counts are clamped</strong> to the client's caps: <code>timeout_ms</code>,
 <code>extend</code>'s <code>ms</code>, <code>snapshot_expiry_ms</code> and <code>vcpus</code>. The response shows the
-effective value (in <code>expires_at</code>, <code>vcpus</code> and <code>snapshot</code>). Clamping only
+effective value in <code>expires_at</code>, <code>vcpus</code>, <code>snapshot</code> and <code>snapshot_expiry_ms</code>.
+<code>snapshot_expiry_ms</code> is null for a sandbox not kept. Clamping only
 ever narrows, so it can't widen anything. Both clients asked for it.
 <code>?wait=&lt;s&gt;</code> is clamped to 1..20. <code>snapshot_expiry_ms</code> is clamped to
-<code>snapshot_expiration_max_ms</code> (7 days at most in the example config) — but
-its default is <strong>0: no expiry at all</strong>. Then a persistent create without
-an explicit <code>snapshot_expiry_ms</code> gets none (<code>snapshot.expires_at</code> null),
-and one that asks is kept as asked, with nothing to clamp to. A kept
+<code>snapshot_expiration_max_ms</code> (7 days at most in the example config) — and
+an omitted expiry takes that maximum, which is 0 (no expiry) only when the
+configured maximum is 0. Then a persistent create without
+an explicit <code>snapshot_expiry_ms</code> gets that maximum, and one that asks is
+clamped to it. A kept
 workspace is then deleted only when disk pressure reclaims it (<em>Sweep</em>)
 — or at the expiry its create asked for, if any.</li>
 <li><strong>Sizes and budgets are refused:</strong> <code>mem_mib</code> over <code>mem_mib_max</code> and
@@ -2182,6 +2187,10 @@ only within a client. The control socket lists environments, and deletes one
 as its client's <code>DELETE</code> does (<em>Control socket</em>); <code>hostsided ps</code> lists them
 under their client (<em>The audit</em>, <em>The admin commands</em>).</p>
 <h2 id="persistence-and-reminders">Persistence and reminders</h2>
+<p>Each recorded session end emits one structured broker <code>stopped</code> log line with
+the runner's original <code>reason</code> and <code>cause</code>, where <code>cause</code> is the closed
+vocabulary used by <code>hostside_guest_ends_total</code> (the same value as
+<code>App::end_reason</code>). This covers broker-initiated and runner-initiated ends.</p>
 <p>Persistence is the requester's choice per sandbox, within its socket's
 allowance:</p>
 <div class="table-wrap" tabindex="0"><table><thead><tr><th>client</th><th>persistent allowed</th><th>max persistent sandboxes</th></tr></thead><tbody><tr><td>assistant</td><td><strong>yes</strong> (the owner, 2026-11-08)</td><td>config</td></tr><tr><td>bot (<code>chatbot-a</code>, <code>chatbot-b</code>)</td><td><strong>yes</strong> (the owner, 2026-11-08)</td><td>3 each</td></tr></tbody></table></div>

@@ -57,30 +57,23 @@ async fn hs(sock: &Path, args: &[&str]) -> Out {
     hs_in(sock, args, b"").await
 }
 
-/// Seconds in the hint `new` prints (`expires in 4m59s (--timeout to change)`):
-/// the duration's shape is `units::fmt_ms`'s.
-fn hint_secs(stderr: &str) -> u64 {
-    let d = stderr
-        .trim()
-        .strip_prefix("expires in ")
-        .and_then(|t| t.strip_suffix(" (--timeout to change)"))
+/// Seconds in `session ends in …`, as printed with `units::when`.
+fn session_secs(stderr: &str) -> u64 {
+    let duration = stderr
+        .lines()
+        .nth(1)
+        .and_then(|line| line.strip_prefix("session ends in "))
         .unwrap_or_else(|| panic!("{stderr:?}"));
     let (mut n, mut total) = (0u64, 0u64);
-    for c in d.chars() {
+    for c in duration.chars() {
         match c {
             '0'..='9' => n = n * 10 + u64::from(c as u8 - b'0'),
-            'm' => {
-                total += n * 60;
-                n = 0;
-            }
-            's' => {
-                total += n;
-                n = 0;
-            }
-            _ => panic!("{d:?} is not a printed duration"),
+            'm' => { total += n * 60; n = 0; }
+            's' => { total += n; n = 0; }
+            _ => panic!("{duration:?} is not a printed duration"),
         }
     }
-    assert_eq!(n, 0, "{d:?}");
+    assert_eq!(n, 0, "{duration:?}");
     total
 }
 
@@ -198,21 +191,22 @@ async fn sandboxes_commands_and_refusals() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn new_says_when_the_sandbox_expires() {
+async fn new_keeps_for_one_day_by_default_and_reports_both_effective_times() {
     let h = start().await;
     let sock = h.sock("assistant");
 
-    // Without --timeout: the name alone on stdout, the expiry beside it on
-    // stderr (this client's default is 5 min).
-    let o = hs(&sock, &["new", "--task", "hint"]).await;
+    let o = hs(&sock, &["new"]).await;
     assert_eq!(o.code, 0, "{o:?}");
     let name = o.stdout.trim().to_string();
     assert!(name.starts_with("sw-assistant-"), "{o:?}");
     assert_eq!(o.stdout, format!("{name}\n"), "{o:?}");
-    assert_eq!(o.stderr.lines().count(), 1, "{o:?}");
-    let dur = hint_secs(&o.stderr);
-    // expires_at is whole seconds and the create takes time: just under 5m.
-    assert!((290..=300).contains(&dur), "{o:?}");
+    assert_eq!(o.stderr.lines().count(), 2, "{o:?}");
+    assert!(o.stderr.lines().next().unwrap().contains("kept; workspace expires 1d after it stops"), "{o:?}");
+    assert!(o.stderr.lines().nth(1).unwrap().starts_with("session ends in "), "{o:?}");
+    let o = hs(&sock, &["--json", "show", &name]).await;
+    let v: Value = serde_json::from_str(&o.stdout).unwrap_or_else(|e| panic!("{e}: {o:?}"));
+    assert_eq!(v["snapshot_expiry_ms"], json!(86_400_000), "{o:?}");
+    let _ = hs(&sock, &["rm", &name]).await;
 
     // --json: the broker's answer as it came, the expiry in it; nothing added.
     let o = hs(&sock, &["--json", "new", "--task", "hint-json"]).await;
@@ -221,10 +215,59 @@ async fn new_says_when_the_sandbox_expires() {
     let v: Value = serde_json::from_str(&o.stdout).unwrap_or_else(|e| panic!("{e}: {o:?}"));
     assert!(v["expires_at"].is_string(), "{o:?}");
 
-    // With --timeout: no hint, the caller chose.
+    // The timeout is always reported alongside the keep behavior.
     let o = hs(&sock, &["new", "--task", "own-timeout", "--timeout", "10m"]).await;
     assert_eq!(o.code, 0, "{o:?}");
-    assert_eq!(o.stderr, "", "{o:?}");
+    assert_eq!(o.stderr.lines().count(), 2, "{o:?}");
+    assert!(o.stderr.lines().nth(1).unwrap().starts_with("session ends in "), "{o:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_without_persistence_permission_is_a_throwaway() {
+    let h = start_with(|s| s.replace("persistent_allowed = true\nmax_persistent = 2", "persistent_allowed = false\nmax_persistent = 0")).await;
+    let sock = h.sock("assistant");
+    let o = hs(&sock, &["new"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    assert_eq!(o.stderr.lines().count(), 2, "{o:?}");
+    assert_eq!(o.stderr.lines().next().unwrap(), "this client may not keep sandboxes, so it is not kept: deleted when it stops (an idle stop can come before the session ends)");
+    assert!(o.stderr.lines().nth(1).unwrap().starts_with("session ends in "), "{o:?}");
+    let name = o.stdout.trim();
+    let show = hs(&sock, &["--json", "show", name]).await;
+    let v: Value = serde_json::from_str(&show.stdout).unwrap_or_else(|e| panic!("{e}: {show:?}"));
+    assert_eq!(v["persistent"], json!(false), "{show:?}");
+    assert!(v["snapshot_expiry_ms"].is_null(), "{show:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_env_without_a_keep_default_is_a_throwaway_and_keep_is_refused() {
+    let h = start().await;
+    let sock = h.sock("assistant");
+    let o = hs(&sock, &["new", "--env", "CI=1"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    assert!(o.stderr.lines().next().unwrap().starts_with("not kept (--env is refused on kept sandboxes): deleted when it stops"), "{o:?}");
+    let name = o.stdout.trim();
+    let show = hs(&sock, &["--json", "show", name]).await;
+    let v: Value = serde_json::from_str(&show.stdout).unwrap_or_else(|e| panic!("{e}: {show:?}"));
+    assert_eq!(v["persistent"], json!(false), "{show:?}");
+
+    let o = hs(&sock, &["new", "--env", "CI=1", "--keep"]).await;
+    assert_eq!(o.code, 1, "{o:?}");
+    assert!(o.stderr.contains("env is refused on persistent sandboxes"), "{o:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_persistent_cap_suggests_rm_or_no_keep() {
+    let h = start().await;
+    let sock = h.sock("assistant");
+    for _ in 0..2 {
+        let o = hs(&sock, &["new", "--keep"]).await;
+        assert_eq!(o.code, 0, "{o:?}");
+    }
+    let o = hs(&sock, &["new"]).await;
+    assert_eq!(o.code, 1, "{o:?}");
+    let error_at = o.stderr.find("broker_quota").expect("broker refusal");
+    let hint_at = o.stderr.find("hostside: hint: hostside rm a kept sandbox, or retry with --no-keep").expect("persistent cap hint");
+    assert!(o.stderr.contains("cap: persistent") && hint_at > error_at, "{o:?}");
 }
 
 /// `network`: whose session the counts are, then the names and the capabilities as columns;
@@ -335,9 +378,9 @@ async fn new_hints_at_the_clients_timeout_default() {
 
     let o = hs(&sock, &["new", "--task", "hint-default"]).await;
     assert_eq!(o.code, 0, "{o:?}");
-    let dur = hint_secs(&o.stderr);
-    // expires_at is whole seconds and the create takes time: just under 7m30s.
-    assert!((440..=450).contains(&dur), "{o:?}");
+    assert_eq!(o.stderr.lines().count(), 2, "{o:?}");
+    assert!(o.stderr.lines().nth(1).unwrap().starts_with("session ends in "), "{o:?}");
+    assert!((440..=450).contains(&session_secs(&o.stderr)), "{o:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1081,7 +1124,9 @@ async fn help_schema_completions_and_quiet_ls() {
     assert_eq!(flag(new, "rev")["requires"], json!(["git"]));
     assert_eq!(flag(new, "grant")["conflicts"], json!(["grant-set", "no-grants"]));
     assert_eq!(flag(new, "grant")["repeated"], json!(true));
-    assert_eq!(flag(new, "keep")["default"], Value::Null, "a flag has no default");
+    assert_eq!(flag(new, "task")["default"], Value::Null, "a flag has no default");
+    // --keep's default is the CLI's own, with its conditions (HS-136).
+    assert!(flag(new, "keep")["default"].as_str().is_some_and(|d| d.starts_with("1d when")), "{}", flag(new, "keep"));
     assert_eq!(flag(&doc["commands"]["kill"], "signal")["default"], json!("TERM"));
     assert_eq!(flag(&doc["commands"]["ls"], "json")["conflicts"], json!(["quiet"]), "a conflict is on both sides");
     assert_eq!(doc["commands"]["completions"]["positionals"][0]["name"], json!("SHELL"));
@@ -1282,7 +1327,7 @@ async fn new_from_an_environment_and_no_keep_over_a_keeping_default() {
     let sock = h.sock("assistant");
     let src = stopped_kept(&sock, "env-src").await;
     // A default that keeps, with an expiry of two days.
-    let o = hs(&sock, &["environment", "save", "keepy", &src, "--profile", "deps-npm", "--no-grants", "--keep", "--keep-for", "2d"]).await;
+    let o = hs(&sock, &["environment", "save", "keepy", &src, "--profile", "deps-npm", "--no-grants", "--keep", "2d"]).await;
     assert_eq!(o.code, 0, "{o:?}");
     let build = saved_build(&o.stdout, "keepy", "made");
 
@@ -1320,11 +1365,8 @@ async fn new_from_an_environment_and_no_keep_over_a_keeping_default() {
     let o = hs(&sock, &["stop", &plain]).await;
     assert!(o.code == 0 && !o.stdout.contains("workspace kept"), "no workspace, so no expiry: {o:?}");
 
-    // --keep-for alone takes nothing of the default's keeping: a sandbox not kept, which is refused.
-    let o = hs(&sock, &["new", "--environment", "keepy", "--keep-for", "1d"]).await;
-    assert!(o.code == 1 && o.stderr.starts_with("hostside: broker_refused: "), "{o:?}");
-    // And with --keep it is kept for that long.
-    let o = hs(&sock, &["new", "--environment", "keepy", "--keep", "--keep-for", "1d"]).await;
+    // A duration on --keep overrides the environment's default.
+    let o = hs(&sock, &["new", "--environment", "keepy", "--keep", "1d"]).await;
     assert_eq!(o.code, 0, "{o:?}");
     // An environment that is not there.
     let o = hs(&sock, &["new", "--environment", "nosuch"]).await;

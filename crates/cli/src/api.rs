@@ -37,6 +37,11 @@ impl Error {
             _ => None,
         }
     }
+
+    /// Whether this refusal carries the named structured quota cap.
+    pub fn has_cap(&self, cap: &str) -> bool {
+        matches!(self, Error::Broker { extra, .. } if extra.iter().any(|(k, v)| k == "cap" && v == cap))
+    }
 }
 
 impl fmt::Display for Error {
@@ -337,5 +342,25 @@ mod tests {
         assert_eq!(fields::read(&json!({"disk_mib": null, "disk_mb": 4096}), fields::DISK_READ), Some(4096));
         assert_eq!(fields::read_str(&json!({"budget": null, "cap_group": null}), fields::BUDGET_READ), None);
         assert_eq!(fields::read(&json!({}), fields::MEM_READ), None);
+    }
+
+    #[test]
+    fn persistent_quota_hint_uses_the_structured_cap() {
+        let e = Error::Broker {
+            status: 403,
+            code: "broker_quota".into(),
+            message: "message wording may change".into(),
+            extra: vec![("cap".into(), "persistent".into())],
+            raw: Bytes::new(),
+        };
+        assert!(e.has_cap("persistent"));
+        let other = Error::Broker {
+            status: 403,
+            code: "broker_quota".into(),
+            message: "persistent quota mentioned here".into(),
+            extra: vec![("cap".into(), "running".into())],
+            raw: Bytes::new(),
+        };
+        assert!(!other.has_cap("persistent"));
     }
 }

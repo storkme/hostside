@@ -33,6 +33,7 @@
           "deps-npm"
         ],
         "snapshot": null,
+        "snapshot_expiry_ms": null,
         "status": "running",
         "task": "web",
         "vcpus": 2,
@@ -121,6 +122,7 @@
           "deny-all"
         ],
         "snapshot": null,
+        "snapshot_expiry_ms": null,
         "status": "running",
         "task": "web",
         "vcpus": 2,
@@ -265,6 +267,7 @@
               "deny-all"
             ],
             "snapshot": null,
+            "snapshot_expiry_ms": null,
             "status": "running",
             "task": "web",
             "vcpus": 2,
@@ -313,6 +316,7 @@
           "deny-all"
         ],
         "snapshot": null,
+        "snapshot_expiry_ms": null,
         "status": "stopped",
         "task": "web",
         "usage": {

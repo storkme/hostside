@@ -167,7 +167,7 @@ async fn stop_stray(app: &App, row: &Row, seen: &Seen) -> bool {
                 if !app.stopped(row, &sid, Some(&g), end::STRAY) {
                     // Not running per the table: the usage is ledgered (and
                     // its audit row written), and the end counted, anyway.
-                    app.count_end(end::STRAY, Some(&g));
+                    app.count_end(end::STRAY, Some(&g), Some(&row.name), None);
                     app.session_ended(&app.db(), row, &sid, end::STRAY, Some(&g));
                     let _ = app.db().conn.execute(
                         "UPDATE sandboxes SET snapshot_size = COALESCE(?1, snapshot_size) WHERE id = ?2",
@@ -363,7 +363,7 @@ async fn reconcile(app: &Arc<App>, listed: &HashMap<String, Seen>, answered: &Ha
                 params![row.id],
             );
             if now.status == "running" {
-                app.count_end(end::GONE, None);
+                app.count_end(end::GONE, None, Some(&now.name), None);
             }
             app.room_freed_by(&now.client, now.runner.as_deref(), None);
             act(app, "gone");
@@ -523,7 +523,7 @@ async fn orphan(app: &Arc<App>, id: &str, seen: &Seen) {
         app.capacity_freed(&seen.runner);
         if seen.guest.running() && !stopped {
             // The runner ended it with its delete.
-            app.count_end(end::STRAY, None);
+            app.count_end(end::STRAY, None, None, Some(id));
         }
         act(app, "orphan_delete");
     } else {

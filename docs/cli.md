@@ -97,7 +97,7 @@ the exit codes, the duration and size syntax, the root's own flag (`-V`)
 beside the global ones (`--sock`, `--json`, `-h`/`--help`, `--eli5`), and for every command its description, its
 positionals (name, required, repeated, whether it takes everything after it,
 its possible values, its default) and its flags (long, short, value name,
-repeated, possible values, conflicts, requires, default), the groups that are
+`optional_value`, repeated, possible values, conflicts, requires, default), the groups that are
 a rule (`grants`: one of its three ways), what stdout carries without
 `--json` and with it, and its exit codes. A conflict is listed on both of its
 flags; a default is `null` for a flag, and for an option the broker's to
@@ -160,19 +160,22 @@ hostside show sw-dev-1
 ```
 
 **`new`**: creates a sandbox, waits until it runs, and prints its name, so
-`box=$(hostside new)` works. It says on stderr when the sandbox ends
-(`expires in 5m (--timeout to change)`), unless you gave `--timeout` or
-`--json`. `--task TEXT` (a label of yours: 1 to 32 of `a-z`,
+`box=$(hostside new)` works. Unless `--json` is given, it prints two short lines on stderr: whether the
+workspace is kept and its effective expiry after stopping, then when the
+session ends. `--task TEXT` (a label of yours: 1 to 32 of `a-z`,
 `0-9` and `-`, the broker's rule; hostside checks it, so any other is a usage
 error), `--profile NAME` (repeated: a sandbox on several profiles reaches
 every name any of them allows; at most eight, none twice, and `deny-all`,
 `allow-all` and any profile configured with a `mode` only alone: SPEC.md,
 *Profiles that compose*; one is sent as `profile`, several as `profiles`,
-and the broker judges them, exit 1 for a refusal), `--keep` (a
-persistent sandbox: its workspace is kept when it stops), `--no-keep` (not
+and the broker judges them, exit 1 for a refusal), `--keep [DURATION]` (`keep
+D` means the sandbox is disposable: its workspace is deleted D after its last
+stop; it stops at most the idle time after its last use. There is no hard
+maximum lifetime. Bare `--keep` keeps it with the longest expiry the broker
+allows (`snapshot_expiration_max_ms`); there is no time expiry only when that
+limit is 0), `--no-keep` (not
 kept: `"persistent": false`, over an environment's default that keeps; not
-with `--keep` or `--keep-for`), `--keep-for
-DURATION` (how long a stopped kept workspace lasts), `--vcpus N`, `--mem
+with `--keep`), `--vcpus N`, `--mem
 SIZE`, `--disk SIZE`, `--timeout DURATION` (the session's), `--wait DURATION`
 (wait for room), `--grant NAME`
 (repeated) or `--grant-set NAME` or `--no-grants`, `--env NAME=VALUE`
@@ -197,11 +200,20 @@ box=$(hostside new --environment rust-base --disk 12G)
 box=$(hostside new --environment rust-base --no-keep)
 ```
 
+With no keep flag and no environment keep default, `new` keeps for 1d by
+default when the client may keep and `--env` is absent. Use `--no-keep` for a
+throwaway; it is deleted when it stops, and an idle stop can come before the
+session ends. `--env` is refused on kept sandboxes, so with no explicit or
+environment keep default, `new --env NAME=VALUE` makes a throwaway and says
+so on stderr. `--keep --env` is sent and refused by the broker. Disk pressure
+can delete a kept workspace sooner (SPEC.md, *Sweep*).
+
 With `--environment`, a flag you give replaces the environment's default for
 it, and some go together (SPEC.md, *A create from an environment*):
-`--keep`, `--no-keep` and `--keep-for` take nothing of the default's keeping,
-so `--keep-for` alone is a sandbox that is not kept, which the broker
-refuses (give `--keep --keep-for 2d`); any grant option takes nothing of the
+`--keep [DURATION]` and `--no-keep` take nothing of the default's keeping;
+bare `--keep` gets the broker's longest expiry allowed (`snapshot_expiration_max_ms`,
+no expiry only when that is 0); `--keep DURATION` has the disposable-workspace
+meaning above. Any grant option takes nothing of the
 default's grants, and any `--profile` nothing of the default's profiles.
 `--disk` is at least the environment's size: a larger one grows the copy, a smaller one is `broker_bad_request`. An environment you do
 not have is `broker_not_found`.
@@ -383,7 +395,7 @@ spelled out because `--env` sets a variable.
   sandboxes made from it, each sent only when given: `--profile NAME`
   (repeated, as for `new`),
   `--grant NAME` (repeated) or `--grant-set NAME` or `--no-grants`, `--vcpus
-  N`, `--mem SIZE`, `--timeout DURATION`, `--keep` and `--keep-for DURATION`.
+  N`, `--mem SIZE`, `--timeout DURATION`, `--keep [DURATION]`.
   Without a grant option the sandboxes made from it get your client's
   default grant set; under `tighten-only`, from a sandbox with no grants,
   that can be refused (`broker_widen`), and `--no-grants` is the way through.
@@ -666,7 +678,7 @@ create's answer ends `create`, and `upload` begins with it. In order:
    hostside: the build failed; sw-dev-14 is kept, stopped (expires in 24h)
    hostside: look at it:     hostside resume sw-dev-14
    hostside: its log:        hostside resume sw-dev-14 && hostside logs sw-dev-14 c-2
-   hostside: finish it:      hostside environment save rust-web sw-dev-14 --profile deps-rust --no-grants --mem 1536M --keep --keep-for 7d
+   hostside: finish it:      hostside environment save rust-web sw-dev-14 --profile deps-rust --no-grants --mem 1536M --keep 7d
    hostside: or delete it:   hostside rm sw-dev-14
    ```
 
@@ -687,7 +699,7 @@ create's answer ends `create`, and `upload` begins with it. In order:
    is read from a running sandbox, and it lives on the sandbox's disk, so it
    outlasts the stop. The `save` line carries `[sandbox]` as `save`'s
    options (`grants = []` is `--no-grants`, a duration `keep` is `--keep
-   --keep-for`, and each profile of a list has its own `--profile`). To finish
+   DURATION`, and each profile of a list has its own `--profile`). To finish
    a build by hand, resume the sandbox, do what the script did not, remove
    `/work/.recipe`, stop it, and run that line; the environment then has no
    recipe digest, so `--if-changed` builds it again. Its expiry deletes a

@@ -29,6 +29,7 @@
           "deny-all"
         ],
         "snapshot": null,
+        "snapshot_expiry_ms": null,
         "status": "running",
         "task": "e2e",
         "vcpus": 1,

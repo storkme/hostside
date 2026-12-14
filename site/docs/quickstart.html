@@ -197,8 +197,10 @@ sudo -u assistant hostside cp <span class="hl-string">"</span><span class="hl-va
 sudo -u assistant hostside rm <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span>
 </code></pre>
 <p><code>new</code> puts the sandbox's name on stdout, one line, so <code>box=$(hostside new …)</code>
-holds it. Without <code>--timeout</code> or <code>--json</code> it says on stderr too, one line,
-when the sandbox ends (<code>expires in 4m59s (--timeout to change)</code>). <code>run</code>
+holds it. Unless <code>--json</code> is given, it prints two stderr lines: whether the
+workspace is kept and its effective expiry after stopping, then when the
+session ends. A client that may not keep sandboxes gets a throwaway and an
+explanatory first line. <code>run</code>
 streams the command's output as it comes and exits with the
 command's own status. <code>cp</code> takes a file or a directory in and brings a file
 out; one side is <code>BOX:PATH</code>. <code>rm</code> deletes the sandbox and its workspace.</p>

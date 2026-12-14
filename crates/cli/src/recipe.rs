@@ -1037,8 +1037,7 @@ pub fn save_line(name: &str, sandbox: &str, d: &Defaults) -> String {
         Keep::No => {}
         Keep::Yes => opt("--keep", None),
         Keep::For(s, _) => {
-            opt("--keep", None);
-            opt("--keep-for", Some(s));
+            opt("--keep", Some(s));
         }
     }
     parts.join(" ")
@@ -1469,7 +1468,7 @@ mod tests {
         let docs = recipe("setup = \"setup.sh\"\nprofile = \"deps-rust\"\n[sandbox]\nprofile = \"deps-rust\"\ngrants = []\nmem = \"1536M\"\nkeep = \"7d\"\n");
         assert_eq!(
             save_line("rust-web", "sw-dev-14", &docs.sandbox),
-            "hostside environment save rust-web sw-dev-14 --profile deps-rust --no-grants --mem 1536M --keep --keep-for 7d"
+            "hostside environment save rust-web sw-dev-14 --profile deps-rust --no-grants --mem 1536M --keep 7d"
         );
         let bare = Defaults::default();
         assert_eq!(save_line("e", "b", &bare), "hostside environment save e b");

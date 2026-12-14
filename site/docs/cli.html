@@ -155,7 +155,7 @@ the exit codes, the duration and size syntax, the root's own flag (<code>-V</cod
 beside the global ones (<code>--sock</code>, <code>--json</code>, <code>-h</code>/<code>--help</code>, <code>--eli5</code>), and for every command its description, its
 positionals (name, required, repeated, whether it takes everything after it,
 its possible values, its default) and its flags (long, short, value name,
-repeated, possible values, conflicts, requires, default), the groups that are
+<code>optional_value</code>, repeated, possible values, conflicts, requires, default), the groups that are
 a rule (<code>grants</code>: one of its three ways), what stdout carries without
 <code>--json</code> and with it, and its exit codes. A conflict is listed on both of its
 flags; a default is <code>null</code> for a flag, and for an option the broker's to
@@ -202,18 +202,21 @@ hostside ls -q
 hostside show sw-dev-1
 </code></pre>
 <p><strong><code>new</code></strong>: creates a sandbox, waits until it runs, and prints its name, so
-<code>box=$(hostside new)</code> works. It says on stderr when the sandbox ends
-(<code>expires in 5m (--timeout to change)</code>), unless you gave <code>--timeout</code> or
-<code>--json</code>. <code>--task TEXT</code> (a label of yours: 1 to 32 of <code>a-z</code>,
+<code>box=$(hostside new)</code> works. Unless <code>--json</code> is given, it prints two short lines on stderr: whether the
+workspace is kept and its effective expiry after stopping, then when the
+session ends. <code>--task TEXT</code> (a label of yours: 1 to 32 of <code>a-z</code>,
 <code>0-9</code> and <code>-</code>, the broker's rule; hostside checks it, so any other is a usage
 error), <code>--profile NAME</code> (repeated: a sandbox on several profiles reaches
 every name any of them allows; at most eight, none twice, and <code>deny-all</code>,
 <code>allow-all</code> and any profile configured with a <code>mode</code> only alone: SPEC.md,
 <em>Profiles that compose</em>; one is sent as <code>profile</code>, several as <code>profiles</code>,
-and the broker judges them, exit 1 for a refusal), <code>--keep</code> (a
-persistent sandbox: its workspace is kept when it stops), <code>--no-keep</code> (not
+and the broker judges them, exit 1 for a refusal), <code>--keep [DURATION]</code> (<code>keep D</code> means the sandbox is disposable: its workspace is deleted D after its last
+stop; it stops at most the idle time after its last use. There is no hard
+maximum lifetime. Bare <code>--keep</code> keeps it with the longest expiry the broker
+allows (<code>snapshot_expiration_max_ms</code>); there is no time expiry only when that
+limit is 0), <code>--no-keep</code> (not
 kept: <code>"persistent": false</code>, over an environment's default that keeps; not
-with <code>--keep</code> or <code>--keep-for</code>), <code>--keep-for DURATION</code> (how long a stopped kept workspace lasts), <code>--vcpus N</code>, <code>--mem SIZE</code>, <code>--disk SIZE</code>, <code>--timeout DURATION</code> (the session's), <code>--wait DURATION</code>
+with <code>--keep</code>), <code>--vcpus N</code>, <code>--mem SIZE</code>, <code>--disk SIZE</code>, <code>--timeout DURATION</code> (the session's), <code>--wait DURATION</code>
 (wait for room), <code>--grant NAME</code>
 (repeated) or <code>--grant-set NAME</code> or <code>--no-grants</code>, <code>--env NAME=VALUE</code>
 (repeated), <code>--git URL [--rev REV] [--depth N]</code> (a public clone into
@@ -232,11 +235,19 @@ seconds, hostside writes <code>hostside: this call may be waiting for room; host
 <span class="hl-var">box</span><span class="hl-punct">=</span><span class="hl-punct">$(</span>hostside new --environment rust-base --disk 12G<span class="hl-punct">)</span>
 <span class="hl-var">box</span><span class="hl-punct">=</span><span class="hl-punct">$(</span>hostside new --environment rust-base --no-keep<span class="hl-punct">)</span>
 </code></pre>
+<p>With no keep flag and no environment keep default, <code>new</code> keeps for 1d by
+default when the client may keep and <code>--env</code> is absent. Use <code>--no-keep</code> for a
+throwaway; it is deleted when it stops, and an idle stop can come before the
+session ends. <code>--env</code> is refused on kept sandboxes, so with no explicit or
+environment keep default, <code>new --env NAME=VALUE</code> makes a throwaway and says
+so on stderr. <code>--keep --env</code> is sent and refused by the broker. Disk pressure
+can delete a kept workspace sooner (SPEC.md, <em>Sweep</em>).</p>
 <p>With <code>--environment</code>, a flag you give replaces the environment's default for
 it, and some go together (SPEC.md, <em>A create from an environment</em>):
-<code>--keep</code>, <code>--no-keep</code> and <code>--keep-for</code> take nothing of the default's keeping,
-so <code>--keep-for</code> alone is a sandbox that is not kept, which the broker
-refuses (give <code>--keep --keep-for 2d</code>); any grant option takes nothing of the
+<code>--keep [DURATION]</code> and <code>--no-keep</code> take nothing of the default's keeping;
+bare <code>--keep</code> gets the broker's longest expiry allowed (<code>snapshot_expiration_max_ms</code>,
+no expiry only when that is 0); <code>--keep DURATION</code> has the disposable-workspace
+meaning above. Any grant option takes nothing of the
 default's grants, and any <code>--profile</code> nothing of the default's profiles.
 <code>--disk</code> is at least the environment's size: a larger one grows the copy, a smaller one is <code>broker_bad_request</code>. An environment you do
 not have is <code>broker_not_found</code>.</p>
@@ -387,7 +398,7 @@ wherever it takes an environment's name, <code>new --environment</code> included
 any other is a usage error). The options are the defaults of the
 sandboxes made from it, each sent only when given: <code>--profile NAME</code>
 (repeated, as for <code>new</code>),
-<code>--grant NAME</code> (repeated) or <code>--grant-set NAME</code> or <code>--no-grants</code>, <code>--vcpus N</code>, <code>--mem SIZE</code>, <code>--timeout DURATION</code>, <code>--keep</code> and <code>--keep-for DURATION</code>.
+<code>--grant NAME</code> (repeated) or <code>--grant-set NAME</code> or <code>--no-grants</code>, <code>--vcpus N</code>, <code>--mem SIZE</code>, <code>--timeout DURATION</code>, <code>--keep [DURATION]</code>.
 Without a grant option the sandboxes made from it get your client's
 default grant set; under <code>tighten-only</code>, from a sandbox with no grants,
 that can be refused (<code>broker_widen</code>), and <code>--no-grants</code> is the way through.
@@ -621,7 +632,7 @@ session still runs), and says what is left from its answer:</p>
 <pre tabindex="0"><code>hostside: the build failed; sw-dev-14 is kept, stopped (expires in 24h)
 hostside: look at it:     hostside resume sw-dev-14
 hostside: its log:        hostside resume sw-dev-14 &amp;&amp; hostside logs sw-dev-14 c-2
-hostside: finish it:      hostside environment save rust-web sw-dev-14 --profile deps-rust --no-grants --mem 1536M --keep --keep-for 7d
+hostside: finish it:      hostside environment save rust-web sw-dev-14 --profile deps-rust --no-grants --mem 1536M --keep 7d
 hostside: or delete it:   hostside rm sw-dev-14
 </code></pre>
 <p>That is for <code>status</code> <code>stopped</code>, its expiry the answer's
@@ -637,7 +648,7 @@ more. The exit is the failure's.</p>
 a signal came while <code>setup</code> ran, and names that command; a command's log
 is read from a running sandbox, and it lives on the sandbox's disk, so it
 outlasts the stop. The <code>save</code> line carries <code>[sandbox]</code> as <code>save</code>'s
-options (<code>grants = []</code> is <code>--no-grants</code>, a duration <code>keep</code> is <code>--keep --keep-for</code>, and each profile of a list has its own <code>--profile</code>). To finish
+options (<code>grants = []</code> is <code>--no-grants</code>, a duration <code>keep</code> is <code>--keep DURATION</code>, and each profile of a list has its own <code>--profile</code>). To finish
 a build by hand, resume the sandbox, do what the script did not, remove
 <code>/work/.recipe</code>, stop it, and run that line; the environment then has no
 recipe digest, so <code>--if-changed</code> builds it again. Its expiry deletes a

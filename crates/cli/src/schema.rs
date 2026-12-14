@@ -70,6 +70,7 @@ const EVERY_END: &[(End, &str)] = &[
 /// the code chooses): (command, argument by clap's id, the default), as [`args::REQUIRES`]
 /// is. Where the broker decides (`run --cwd`, `--timeout`), there is no entry: null.
 const DEFAULTS: &[(&str, &str, &str)] = &[
+    ("new", "keep", "1d when no keep flag, no environment keeping default, the client may keep, and --env is absent; otherwise not applied"),
     ("kill", "signal", "TERM"),
     ("forward", "listen_tcp", "127.0.0.1, and TARGET's port, when TARGET is a port"),
     ("extend", "ms", "the client's extend cap, as /v1/status names it"),
@@ -525,6 +526,7 @@ fn flag(sc: &Command, a: &Arg, path: &str) -> Value {
         // The name of the value an option takes; a flag takes none.
         "value": if a.get_action().takes_values() { a.get_value_names().and_then(|v| v.first()).map(|s| s.to_string()) } else { None },
         "takes_value": a.get_action().takes_values(),
+        "optional_value": a.get_action().takes_values() && a.get_num_args().is_some_and(|r| r.min_values() == 0),
         "repeated": matches!(a.get_action(), clap::ArgAction::Append),
         "possible_values": possible_values(a),
         "conflicts": conflicts,
@@ -719,9 +721,10 @@ mod tests {
         assert_eq!(flag(forward, "listen-unix")["conflicts"], json!(["listen-tcp"]));
         assert_eq!(flag(new, "grant")["repeated"], json!(true));
         assert_eq!(flag(new, "rev")["requires"], json!(["git"]));
-        assert_eq!(flag(new, "keep")["takes_value"], json!(false));
-        assert_eq!(flag(new, "keep")["value"], Value::Null, "a flag takes no value");
-        assert_eq!(flag(new, "keep")["default"], Value::Null, "and has no default");
+        assert_eq!(flag(new, "keep")["takes_value"], json!(true));
+        assert_eq!(flag(new, "keep")["value"], json!("DURATION"));
+        assert_eq!(flag(new, "keep")["optional_value"], json!(true));
+        assert_eq!(flag(new, "keep")["default"], json!("1d when no keep flag, no environment keeping default, the client may keep, and --env is absent; otherwise not applied"));
         assert_eq!(flag(new, "mem")["value"], json!("SIZE"));
         // The defaults are hostside's own, where it applies one; the broker's, where it decides.
         assert_eq!(flag(&commands["kill"], "signal")["default"], json!("TERM"));

@@ -314,8 +314,11 @@ fn create_body(n: &New) -> Value {
     if let Some(p) = profile_key(&n.profiles) {
         body[p.0] = p.1;
     }
-    if n.keep {
+    if let Some(expiry) = n.keep {
         body["persistent"] = json!(true);
+        if expiry > 0 {
+            body["snapshot_expiry_ms"] = json!(expiry);
+        }
     } else if n.no_keep {
         body["persistent"] = json!(false);
     }
@@ -324,7 +327,6 @@ fn create_body(n: &New) -> Value {
         (fields::MEM, n.mem_mib),
         (fields::DISK, n.disk_mib),
         ("timeout_ms", n.timeout_ms),
-        ("snapshot_expiry_ms", n.keep_for_ms),
         ("wait_ms", n.wait_ms),
     ] {
         if let Some(v) = v {
@@ -356,7 +358,7 @@ fn create_body(n: &New) -> Value {
 }
 
 /// `PUT /v1/environments/NAME`'s body: the source sandbox, and as `sandbox` only the defaults
-/// that were given (`--mem` is `mem_mib`, `--keep-for` `snapshot_expiry_ms`). No `sandbox` key
+/// that were given (`--mem` is `mem_mib`, `--keep DURATION` is `snapshot_expiry_ms`). No `sandbox` key
 /// at all when none was.
 fn environment_body(e: &EnvSave) -> Value {
     let mut defaults = json!({});
@@ -366,10 +368,13 @@ fn environment_body(e: &EnvSave) -> Value {
     if let Some(sel) = &e.grants {
         grants_into(&mut defaults, sel);
     }
-    if e.keep {
+    if let Some(expiry) = e.keep {
         defaults["persistent"] = json!(true);
+        if expiry > 0 {
+            defaults["snapshot_expiry_ms"] = json!(expiry);
+        }
     }
-    for (k, v) in [("vcpus", e.vcpus), ("mem_mib", e.mem_mib), ("timeout_ms", e.timeout_ms), ("snapshot_expiry_ms", e.keep_for_ms)] {
+    for (k, v) in [("vcpus", e.vcpus), ("mem_mib", e.mem_mib), ("timeout_ms", e.timeout_ms)] {
         if let Some(v) = v {
             defaults[k] = json!(v);
         }
@@ -673,20 +678,59 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
         Cmd::Show { name } => show!(Method::GET, sb(&name, ""), None, show::sandbox),
         Cmd::Network { name } => show!(Method::GET, sb(&name, "/network"), None, show::network),
         Cmd::New(n) => {
+            let mut n = n;
+            let (env_has_keep_default, env_default_keeps) = if n.keep.is_none() && !n.no_keep {
+                if let Some(Source::Environment(name)) = &n.source {
+                    let (env, _) = c.json(Method::GET, &env_path(name), None).await?;
+                    let sandbox = env.get("sandbox").and_then(Value::as_object);
+                    (
+                        sandbox.is_some_and(|s| s.contains_key("persistent") || s.contains_key("snapshot_expiry_ms")),
+                        sandbox.is_some_and(|s| s.get("persistent").and_then(Value::as_bool) == Some(true) || s.contains_key("snapshot_expiry_ms")),
+                    )
+                } else { (false, false) }
+            } else { (true, true) };
+            let mut default_not_allowed = false;
+            let mut env_throwaway = !n.env.is_empty() && n.keep.is_none() && !n.no_keep && !env_default_keeps;
+            if n.keep.is_none() && !n.no_keep && !env_has_keep_default {
+                if !n.env.is_empty() {
+                    n.no_keep = true;
+                    env_throwaway = true;
+                } else {
+                    let (status, _) = c.json(Method::GET, "/v1/status", None).await?;
+                    if status.pointer("/caps/persistent_allowed").and_then(Value::as_bool) == Some(true) {
+                        n.keep = Some(86_400_000);
+                    } else {
+                        n.no_keep = true;
+                        default_not_allowed = true;
+                    }
+                }
+            }
             let body = create_body(&n);
-            let (v, bytes) = wait_for_room(n.wait_ms, || eprintln!("hostside: {WAITING_FOR_ROOM}"), c.json(Method::POST, "/v1/sandboxes", Some(&body))).await?;
+            let (v, bytes) = match wait_for_room(n.wait_ms, || eprintln!("hostside: {WAITING_FOR_ROOM}"), c.json(Method::POST, "/v1/sandboxes", Some(&body))).await {
+                Ok(answer) => answer,
+                Err(e) => return Err(e),
+            };
             if json_out {
                 raw(&bytes);
             } else {
                 let name = v.get("name").and_then(Value::as_str).unwrap_or("");
                 out(&format!("{name}\n"));
-                // A create without --timeout ends when the client's default says
-                // so (5 min unless timeout_default_ms sets another): say when,
-                // on stderr, so stdout stays the name alone.
-                if n.timeout_ms.is_none() {
-                    if let Some(t) = v.get("expires_at").and_then(Value::as_str) {
-                        eprintln!("expires {} (--timeout to change)", units::when(t));
+                let kept = v.get("persistent").and_then(Value::as_bool).unwrap_or(false);
+                let keep_line = if kept {
+                    match v.get("snapshot_expiry_ms").and_then(Value::as_u64) {
+                        Some(0) | None => "kept; workspace has no expiry after it stops".to_string(),
+                        Some(ms) => format!("kept; workspace expires {} after it stops", units::fmt_ms(ms)),
                     }
+                } else { "not kept; deleted when it stops (an idle stop can come before the session ends)".into() };
+                let end_line = v.get("expires_at").and_then(Value::as_str)
+                    .map(|t| format!("session ends {}", units::when(t)))
+                    .unwrap_or_else(|| "session end is not in the broker's answer".into());
+                if default_not_allowed {
+                    eprintln!("this client may not keep sandboxes, so it is not kept: deleted when it stops (an idle stop can come before the session ends)\n{end_line}");
+                } else if env_throwaway {
+                    eprintln!("not kept (--env is refused on kept sandboxes): deleted when it stops (an idle stop can come before the session ends)\n{end_line}");
+                } else {
+                    eprintln!("{keep_line}\n{end_line}");
                 }
             }
             Ok(0)
@@ -896,6 +940,8 @@ fn main() {
             std::process::exit(failed);
         }
     };
+    // The cap hint names `new`'s own flag, so only `new` prints it.
+    let is_new = matches!(cmd, Cmd::New(_));
     let code = match rt.block_on(run(&g, cmd)) {
         Ok(code) => code,
         Err(e) => {
@@ -904,6 +950,9 @@ fn main() {
                 raw(body);
             }
             eprintln!("hostside: {e}");
+            if is_new && e.has_cap("persistent") {
+                eprintln!("hostside: hint: hostside rm a kept sandbox, or retry with --no-keep");
+            }
             failed
         }
     };
@@ -1032,7 +1081,7 @@ mod tests {
         assert_eq!(resume_body(None, Some(90_000), None), json!({"wait_ms": 90_000}));
         // --no-keep is a false, sent: it overrides an environment's keeping default.
         assert_eq!(create_body(&New { no_keep: true, ..New::default() }), json!({"persistent": false}));
-        assert_eq!(create_body(&New { keep: true, ..New::default() }), json!({"persistent": true}));
+        assert_eq!(create_body(&New { keep: Some(0), ..New::default() }), json!({"persistent": true}));
         let n = New { source: Some(Source::Environment("rust-base".into())), disk_mib: Some(12288), no_keep: true, ..New::default() };
         assert_eq!(create_body(&n), json!({"persistent": false, "disk_mb": 12288, "source": {"environment": "rust-base"}}));
         // An environment's save: the source, and only the defaults that were given.
@@ -1044,8 +1093,7 @@ mod tests {
             vcpus: Some(2),
             mem_mib: Some(1536),
             timeout_ms: Some(1_800_000),
-            keep: true,
-            keep_for_ms: Some(604_800_000),
+            keep: Some(604_800_000),
             ..save
         };
         assert_eq!(

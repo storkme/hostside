@@ -230,7 +230,7 @@ async fn a_script_that_fails_keeps_its_sandbox_and_says_how_to_go_on() {
     assert!(o.stderr.contains(&format!("hostside: the build failed; {name} is kept, stopped (expires ")), "{o:?}");
     assert!(o.stderr.contains(&format!("hostside: its log:        hostside resume {name} && hostside logs {name} c-")), "{o:?}");
     assert!(
-        o.stderr.contains(&format!("hostside: finish it:      hostside environment save rust-web {name} --no-grants --mem 512M --keep --keep-for 7d")),
+        o.stderr.contains(&format!("hostside: finish it:      hostside environment save rust-web {name} --no-grants --mem 512M --keep 7d")),
         "{o:?}"
     );
     assert!(o.stderr.contains(&format!("hostside: or delete it:   hostside rm {name}")), "{o:?}");

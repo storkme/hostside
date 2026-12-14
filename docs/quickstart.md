@@ -129,8 +129,10 @@ sudo -u assistant hostside rm "$box"
 ```
 
 `new` puts the sandbox's name on stdout, one line, so `box=$(hostside new …)`
-holds it. Without `--timeout` or `--json` it says on stderr too, one line,
-when the sandbox ends (`expires in 4m59s (--timeout to change)`). `run`
+holds it. Unless `--json` is given, it prints two stderr lines: whether the
+workspace is kept and its effective expiry after stopping, then when the
+session ends. A client that may not keep sandboxes gets a throwaway and an
+explanatory first line. `run`
 streams the command's output as it comes and exits with the
 command's own status. `cp` takes a file or a directory in and brings a file
 out; one side is `BOX:PATH`. `rm` deletes the sandbox and its workspace.

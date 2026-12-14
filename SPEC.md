@@ -367,7 +367,7 @@ and the steps' times are kept as histograms (*Metrics*).
  "mem_mib": 512, "disk_mib": 2048, "mem_mb": 512, "disk_mb": 2048, "disk_used_bytes": 183500800,
  "work_free_bytes": 1963982848, "mem_available_bytes": 390000000,
  "created_at": "…", "last_used_at": "…", "expires_at": "…",
- "snapshot": null}
+ "snapshot": null, "snapshot_expiry_ms": null}
 ```
 
 A sandbox an operator holds (*Control socket*) also has `"held": true`; the
@@ -405,7 +405,10 @@ answer, the list, a show and `/v1/status`.
   `mem_available_bytes` are the agent's (its `pong`), absent when it does
   not answer within 2 s (a list asks all its running guests at once, so
   silent ones cost it 2 s together, not each).
-- `snapshot` is `{"size_bytes", "expires_at"}` for a stopped persistent
+- `snapshot_expiry_ms` is the effective kept-workspace duration from the create,
+  stored after the broker clamps it (`0` means no expiry; `null` when the
+  sandbox is not kept). `snapshot` is
+  `{"size_bytes", "expires_at"}` for a stopped persistent
   sandbox: **its kept workspace**, with no id (no id of the runner's reaches
   a client). `size_bytes` is the runner's `disk_used_bytes`; `expires_at` is
   the stop's time plus `snapshot_expiry_ms`, moved at every stop. The sweep
@@ -1003,13 +1006,15 @@ back.
 
 - **Durations and counts are clamped** to the client's caps: `timeout_ms`,
   `extend`'s `ms`, `snapshot_expiry_ms` and `vcpus`. The response shows the
-  effective value (in `expires_at`, `vcpus` and `snapshot`). Clamping only
+  effective value in `expires_at`, `vcpus`, `snapshot` and `snapshot_expiry_ms`.
+  `snapshot_expiry_ms` is null for a sandbox not kept. Clamping only
   ever narrows, so it can't widen anything. Both clients asked for it.
   `?wait=<s>` is clamped to 1..20. `snapshot_expiry_ms` is clamped to
-  `snapshot_expiration_max_ms` (7 days at most in the example config) — but
-  its default is **0: no expiry at all**. Then a persistent create without
-  an explicit `snapshot_expiry_ms` gets none (`snapshot.expires_at` null),
-  and one that asks is kept as asked, with nothing to clamp to. A kept
+  `snapshot_expiration_max_ms` (7 days at most in the example config) — and
+  an omitted expiry takes that maximum, which is 0 (no expiry) only when the
+  configured maximum is 0. Then a persistent create without
+  an explicit `snapshot_expiry_ms` gets that maximum, and one that asks is
+  clamped to it. A kept
   workspace is then deleted only when disk pressure reclaims it (*Sweep*)
   — or at the expiry its create asked for, if any.
 - **Sizes and budgets are refused:** `mem_mib` over `mem_mib_max` and
@@ -2384,6 +2389,11 @@ as its client's `DELETE` does (*Control socket*); `hostsided ps` lists them
 under their client (*The audit*, *The admin commands*).
 
 ## Persistence and reminders
+
+Each recorded session end emits one structured broker `stopped` log line with
+the runner's original `reason` and `cause`, where `cause` is the closed
+vocabulary used by `hostside_guest_ends_total` (the same value as
+`App::end_reason`). This covers broker-initiated and runner-initiated ends.
 
 Persistence is the requester's choice per sandbox, within its socket's
 allowance:

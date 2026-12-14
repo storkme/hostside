@@ -31,6 +31,7 @@
           "github"
         ],
         "snapshot": null,
+        "snapshot_expiry_ms": 604800000,
         "status": "running",
         "task": "one",
         "vcpus": 1,
@@ -169,6 +170,7 @@
           "deny-all"
         ],
         "snapshot": null,
+        "snapshot_expiry_ms": null,
         "status": "running",
         "task": "two",
         "vcpus": 1,
@@ -231,6 +233,7 @@
           "expires_at": "2026-11-08T12:00:00Z",
           "size_bytes": 183500800
         },
+        "snapshot_expiry_ms": 604800000,
         "status": "stopped",
         "task": "one",
         "usage": {
@@ -764,6 +767,7 @@
           "deny-all"
         ],
         "snapshot": null,
+        "snapshot_expiry_ms": null,
         "status": "stopped",
         "task": "two",
         "usage": {
@@ -851,6 +855,7 @@
           "github"
         ],
         "snapshot": null,
+        "snapshot_expiry_ms": 604800000,
         "status": "running",
         "task": "one",
         "vcpus": 1,
@@ -889,6 +894,7 @@
           "expires_at": "2026-11-08T12:00:00Z",
           "size_bytes": 183500800
         },
+        "snapshot_expiry_ms": 604800000,
         "status": "stopped",
         "task": "one",
         "usage": {
@@ -974,6 +980,7 @@
           "deny-all"
         ],
         "snapshot": null,
+        "snapshot_expiry_ms": null,
         "status": "stopped",
         "task": "short",
         "usage": {

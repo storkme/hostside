@@ -17,7 +17,7 @@ fn lines(r: &Resp) -> Vec<Value> {
 /// The sandbox object of a running guest: the agent's `pong` fields included.
 /// The sizes are there under both their names (`_mib` since 2026-12-06, `_mb`
 /// the old one).
-const RUNNING_KEYS: [&str; 19] = [
+const RUNNING_KEYS: [&str; 20] = [
     "created_at",
     "cwd",
     "disk_mb",
@@ -33,6 +33,7 @@ const RUNNING_KEYS: [&str; 19] = [
     "profile",
     "profiles",
     "snapshot",
+    "snapshot_expiry_ms",
     "status",
     "task",
     "vcpus",
@@ -40,7 +41,7 @@ const RUNNING_KEYS: [&str; 19] = [
 ];
 
 /// The sandbox object of a stopped or gone one.
-const KEYS: [&str; 17] = [
+const KEYS: [&str; 18] = [
     "created_at",
     "cwd",
     "disk_mb",
@@ -55,6 +56,7 @@ const KEYS: [&str; 17] = [
     "profile",
     "profiles",
     "snapshot",
+    "snapshot_expiry_ms",
     "status",
     "task",
     "vcpus",

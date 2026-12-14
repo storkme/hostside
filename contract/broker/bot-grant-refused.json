@@ -142,6 +142,7 @@
           "deny-all"
         ],
         "snapshot": null,
+        "snapshot_expiry_ms": 604800000,
         "status": "running",
         "task": "push",
         "vcpus": 1,
@@ -184,6 +185,7 @@
           "expires_at": "2026-11-08T12:00:00Z",
           "size_bytes": 183500800
         },
+        "snapshot_expiry_ms": 604800000,
         "status": "stopped",
         "task": "push",
         "usage": {

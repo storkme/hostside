@@ -914,10 +914,30 @@ impl App {
         }
     }
 
-    /// A session's end, counted once: `hostside_guest_ends_total`.
-    pub(crate) fn count_end(&self, cause: &'static str, guest: Option<&runner::Guest>) {
+    /// The structured line paired with every counted session end. `reason` keeps the runner's
+    /// word when it supplied one; `cause` is the closed end vocabulary used by the metric.
+    fn log_stopped(sandbox: Option<&str>, guest_id: Option<&str>, cause: &'static str, guest: Option<&runner::Guest>) {
+        let reason = guest
+            .and_then(|g| g.last_end.as_ref())
+            .map(|e| e.reason.as_str())
+            .unwrap_or("halt");
+        let cause = Self::end_reason(cause, guest);
+        if let Some(sandbox) = sandbox {
+            info!(sandbox, reason, cause, "stopped");
+        } else if let Some(guest_id) = guest_id {
+            info!(guest = guest_id, reason, cause, "stopped");
+        } else if let Some(guest) = guest {
+            info!(guest = %guest.id, reason, cause, "stopped");
+        } else {
+            info!(reason, cause, "stopped");
+        }
+    }
+
+    /// A session's end, counted and logged once: `hostside_guest_ends_total`.
+    pub(crate) fn count_end(&self, cause: &'static str, guest: Option<&runner::Guest>, sandbox: Option<&str>, guest_id: Option<&str>) {
         let reason = Self::end_reason(cause, guest);
         self.metrics.inc("hostside_guest_ends_total", &[("reason", reason)]);
+        Self::log_stopped(sandbox, guest_id, cause, guest);
     }
 
     /// A guest the runner says ended (a stop, a deadline, a crash): the row
@@ -966,7 +986,7 @@ impl App {
                 );
                 drop(db);
                 self.cmd_ended.notify_waiters();
-                self.count_end(cause, guest);
+                self.count_end(cause, guest, Some(&row.name), None);
                 self.room_freed_by(&row.client, row.runner.as_deref(), None);
                 true
             }
@@ -1029,9 +1049,7 @@ impl App {
         };
         let sid = row.session_id.clone().unwrap_or_default();
         let reason = guest.last_end.as_ref().map(|e| e.reason.clone());
-        if self.stopped_held(row, &sid, Some(&guest), cause, hold) {
-            info!(sandbox = %row.name, reason = reason.as_deref().unwrap_or("halt"), "stopped");
-        }
+        self.stopped_held(row, &sid, Some(&guest), cause, hold);
         let usage = Self::usage_json(&guest.last_end.as_ref().and_then(|e| e.usage.clone()));
         Ok((usage, reason, guest))
     }
@@ -1080,7 +1098,7 @@ impl App {
             (ran, marked)
         };
         if ran == 1 {
-            self.count_end(end::GONE, None);
+            self.count_end(end::GONE, None, Some(&row.name), None);
         }
         if marked == 1 {
             self.room_freed_by(&row.client, row.runner.as_deref(), None);
@@ -2100,5 +2118,41 @@ mod tests {
         assert_eq!(super::signal_num("SIGTERM"), Some(15));
         assert_eq!(super::signal_name(32), None);
         assert_eq!(super::signal_num("SIGSYS"), Some(31));
+    }
+
+    #[test]
+    fn stopped_log_captures_broker_and_runner_ends_once_with_closed_causes() {
+        assert_eq!(super::App::end_reason(super::end::STOP, None), super::end::STOP);
+        let guest = super::runner::Guest {
+            id: "v-1".into(), state: "stopped".into(), vcpus: 1, mem_mib: 1,
+            disk_size_bytes: 1, disk_used_bytes: 1, started_ms: None, deadline_ms: None,
+            boot_ms: None, work: None,
+            last_end: Some(super::runner::LastEnd { reason: "deadline".into(), at_ms: 0, usage: None }),
+            image: None, sealed: false,
+        };
+        assert_eq!(super::App::end_reason(super::end::HALT, Some(&guest)), super::end::TIMEOUT);
+
+        #[derive(Clone, Default)]
+        struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let sink = Sink::default();
+        let writer = sink.clone();
+        let subscriber = tracing_subscriber::fmt().with_writer(move || writer.clone()).with_ansi(false).finish();
+        // A broker halt has no runner end; a runner deadline carries its raw reason while the
+        // logged cause is the same closed word used by the counter.
+        tracing::subscriber::with_default(subscriber, || {
+            super::App::log_stopped(Some("broker-ended"), None, super::end::STOP, None);
+            super::App::log_stopped(Some("runner-ended"), None, super::end::HALT, Some(&guest));
+        });
+        let lines = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        assert!(lines.contains("stopped sandbox=\"broker-ended\" reason=\"halt\" cause=\"stop\""), "{lines}");
+        assert!(lines.contains("stopped sandbox=\"runner-ended\" reason=\"deadline\" cause=\"timeout\""), "{lines}");
+        assert_eq!(lines.lines().count(), 2, "{lines}");
     }
 }

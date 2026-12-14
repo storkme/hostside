@@ -194,32 +194,25 @@ pub struct NewOpts {
 
     #[arg(
         long,
-        help = "keep its workspace when it stops (a persistent sandbox)",
-        long_help = "A persistent sandbox: when it stops, its workspace is kept for \
-                     --keep-for, and `hostside resume BOX` boots it again."
+        value_name = "DURATION",
+        value_parser = duration_ms,
+        help = "keep its workspace (optionally for a duration after it stops)",
+        long_help = "A persistent sandbox: when it stops, its workspace is kept. With no \
+                     duration, it gets the longest expiry the broker allows (`snapshot_expiration_max_ms`; \
+                     no expiry only when that is 0); with a duration, it is deleted that long \
+                     after its last stop. `hostside resume BOX` boots it again."
     )]
-    keep: bool,
+    keep: Option<Option<u64>>,
 
     #[arg(
         long = "no-keep",
-        conflicts_with_all = ["keep", "keep_for_ms"],
+        conflicts_with = "keep",
         help = "not kept, whatever an environment's default says",
         long_help = "Not a persistent sandbox: sends \"persistent\": false, so a sandbox made \
                      from an environment whose default keeps is not kept, and has no expiry for \
-                     a workspace. Not with --keep or --keep-for."
+                     a workspace. Not with --keep."
     )]
     no_keep: bool,
-
-    #[arg(
-        long = "keep-for",
-        value_name = "DURATION",
-        value_parser = duration_ms,
-        help = "how long a stopped kept workspace lasts (clamped to the cap)",
-        long_help = "For a kept sandbox: how long its workspace lasts once it has stopped, \
-                     before the broker deletes it. Clamped to what your client may have. A \
-                     duration: 6h, 2d."
-    )]
-    keep_for_ms: Option<u64>,
 
     #[arg(
         long,
@@ -457,9 +450,10 @@ pub enum Commands {
     #[command(
         about = "Create a sandbox and print its name",
         long_about = "Creates a sandbox, waits until it runs, and prints its name, so \
-                      `box=$(hostside new)` works. Without --timeout or --json, it also \
-                      says on stderr when the sandbox ends (`expires in 4m59s (--timeout \
-                      to change)`). What you leave out (sizes, the session's \
+                      `box=$(hostside new)` works. Unless --json is given, it also \
+                      says on stderr whether its workspace is kept and for how long after it \
+                      stops, then when its session ends. `--json` suppresses these lines. \
+                      What you leave out (sizes, the session's \
                       time, the profile, the grants) comes from the broker's config for your \
                       client, and what you give, the broker may clamp to your caps (`hostside \
                       status`).\n\
@@ -472,9 +466,12 @@ pub enum Commands {
                       sandboxes. With --environment, it starts from a copy of one of your \
                       environments (`hostside environment ls`), with that environment's \
                       defaults for whatever you do not give; a flag you give replaces the \
-                      default for it. --keep, --no-keep and --keep-for take nothing of the \
-                      default's keeping, so --keep-for alone is a sandbox that is not kept, \
-                      which the broker refuses (give --keep --keep-for 2d); any grant option \
+                      default for it. --keep and --no-keep take nothing of the \
+                      default's keeping; --keep may take a duration, and bare --keep gets the \
+                      longest expiry allowed by the broker (`snapshot_expiration_max_ms`; no \
+                      expiry only when that is 0). `--env` needs a sandbox not kept, so with \
+                      no explicit or environment keep default it is a throwaway; --keep with \
+                      --env is refused by the broker. Any grant option \
                       takes nothing of the default's grants. Of --git, --from and \
                       --environment, the one that comes last wins. --grant, --grant-set and \
                       --no-grants are one choice; --rev and --depth go with --git.",
@@ -1375,22 +1372,13 @@ pub struct EnvSaveOpts {
 
     #[arg(
         long,
+        value_name = "DURATION",
+        value_parser = duration_ms,
         help = "sandboxes made from it are kept by default",
         long_help = "Sandboxes made from this environment are persistent unless the create \
                      says --no-keep."
     )]
-    pub keep: bool,
-
-    #[arg(
-        long = "keep-for",
-        value_name = "DURATION",
-        value_parser = duration_ms,
-        help = "the default for how long a stopped kept workspace lasts",
-        long_help = "The default expiry of a stopped kept workspace of a sandbox made from it. \
-                     A duration: 6h, 2d. Clamped to what your client may have; refused without \
-                     --keep."
-    )]
-    pub keep_for_ms: Option<u64>,
+    pub keep: Option<Option<u64>>,
 }
 
 /// `environment save`, checked: only what is given is sent.
@@ -1403,14 +1391,13 @@ pub struct EnvSave {
     pub vcpus: Option<u64>,
     pub mem_mib: Option<u64>,
     pub timeout_ms: Option<u64>,
-    pub keep: bool,
-    pub keep_for_ms: Option<u64>,
+    pub keep: Option<u64>,
 }
 
 impl EnvSaveOpts {
     fn into_save(self) -> EnvSave {
-        let EnvSaveOpts { name, sandbox, profiles, grants, vcpus, mem_mib, timeout_ms, keep, keep_for_ms } = self;
-        EnvSave { name, sandbox, profiles, grants: grants.select(), vcpus, mem_mib, timeout_ms, keep, keep_for_ms }
+        let EnvSaveOpts { name, sandbox, profiles, grants, vcpus, mem_mib, timeout_ms, keep } = self;
+        EnvSave { name, sandbox, profiles, grants: grants.select(), vcpus, mem_mib, timeout_ms, keep: keep_of(keep) }
     }
 }
 
@@ -1432,9 +1419,8 @@ pub enum Source {
 pub struct New {
     pub task: Option<String>,
     pub profiles: Vec<String>,
-    pub keep: bool,
+    pub keep: Option<u64>,
     pub no_keep: bool,
-    pub keep_for_ms: Option<u64>,
     pub vcpus: Option<u64>,
     pub mem_mib: Option<u64>,
     pub disk_mib: Option<u64>,
@@ -1537,6 +1523,11 @@ pub enum Cmd {
 /// A duration in milliseconds, as [`parse_duration_ms`] reads it.
 fn duration_ms(s: &str) -> Result<u64, String> {
     parse_duration_ms(s)
+}
+
+/// `--keep` alone or `--keep DURATION`, as the parsed `New`/`EnvSave` carry it: 0 for bare.
+fn keep_of(k: Option<Option<u64>>) -> Option<u64> {
+    k.map(|d| d.unwrap_or(0))
 }
 
 /// `wait_ms` is deliberately checked here as well as by the broker: an impossible wait is a
@@ -1694,7 +1685,13 @@ pub fn command() -> Command {
 /// `--sock --`), for every option, as the hand-written parser read them. A flag takes none, so
 /// it never swallows the word after it.
 fn next_word_is_the_value(cmd: &mut Command) {
-    *cmd = std::mem::take(cmd).mut_args(|a| if !a.is_positional() && a.get_action().takes_values() { a.allow_hyphen_values(true) } else { a });
+    *cmd = std::mem::take(cmd).mut_args(|a| {
+        if !a.is_positional() && a.get_action().takes_values() && a.get_id() != "keep" {
+            a.allow_hyphen_values(true)
+        } else {
+            a
+        }
+    });
     for sc in cmd.get_subcommands_mut() {
         next_word_is_the_value(sc);
     }
@@ -1826,7 +1823,7 @@ impl NewOpts {
     /// `--environment`, the one that came last wins; and `--rev` or `--depth` goes with `--git` alone, so beside a `--from`
     /// that wins it is a usage error, as it was.
     fn into_new(self, m: &ArgMatches, root: &mut Command) -> Result<New, clap::Error> {
-        let NewOpts { task, profiles, keep, no_keep, keep_for_ms, vcpus, mem_mib, disk_mib, timeout_ms, wait_ms, grants, env, git, rev, depth, from, environment } =
+        let NewOpts { task, profiles, keep, no_keep, vcpus, mem_mib, disk_mib, timeout_ms, wait_ms, grants, env, git, rev, depth, from, environment } =
             self;
         // The source that came last wins: the last place each of the three was given.
         let last = |id: &str| m.indices_of(id).and_then(|mut i| i.next_back());
@@ -1842,7 +1839,7 @@ impl NewOpts {
             Some("environment") => environment.map(Source::Environment),
             _ => None,
         };
-        Ok(New { task, profiles, keep, no_keep, keep_for_ms, vcpus, mem_mib, disk_mib, timeout_ms, wait_ms, grants: grants.select(), env, source })
+        Ok(New { task, profiles, keep: keep_of(keep), no_keep, vcpus, mem_mib, disk_mib, timeout_ms, wait_ms, grants: grants.select(), env, source })
     }
 }
 
@@ -2019,7 +2016,7 @@ mod tests {
         let (g, c) = p("--json --json --sock /c ls").unwrap();
         assert_eq!((g.json, g.sock.as_deref(), c), (true, Some("/c"), Some(Cmd::Ls { quiet: false })));
         match cmd("new --mem 512M --mem 1G --keep --keep --git https://example.com/a --git https://example.com/b") {
-            Cmd::New(n) => assert_eq!((n.mem_mib, n.keep), (Some(1024), true), "{n:?}"),
+            Cmd::New(n) => assert_eq!((n.mem_mib, n.keep), (Some(1024), Some(0)), "{n:?}"),
             c => panic!("{c:?}"),
         }
         match cmd("new --git https://example.com/b --git https://example.com/a --rev main") {
@@ -2062,8 +2059,7 @@ mod tests {
     }
 
     #[test]
-    fn an_options_value_is_the_next_word_hyphens_included() {
-        // For every option, the next word is its value, as the hand-written parser read it.
+    fn options_values_take_the_next_word_except_optional_keep_duration() {
         let n = |s: &str| match cmd(s) {
             Cmd::New(n) => n,
             c => panic!("{c:?}"),
@@ -2072,6 +2068,11 @@ mod tests {
         assert_eq!(n("new --task -wip").task.as_deref(), Some("-wip"));
         assert_eq!(n("new --git https://example.com/r --rev -foo").source, Some(Source::Git { url: "https://example.com/r".into(), revision: Some("-foo".into()), depth: None }));
         assert_eq!(n("new --profile --keep").profiles, ["--keep"]);
+        assert_eq!(n("new --keep --task t").keep, Some(0));
+        // Bare, at the end, with `=`, and nothing else stands for bare (no sentinel word).
+        assert_eq!(n("new --keep").keep, Some(0));
+        assert_eq!(n("new --keep=2d").keep, Some(172_800_000));
+        assert!(err("new --keep __bare_keep__").contains("is not a duration"), "{}", err("new --keep __bare_keep__"));
         // Repeated: the list in the order given.
         assert_eq!(n("new --profile github --profile deps-rust").profiles, ["github", "deps-rust"]);
         let (g, c) = p("--sock -x ls").unwrap();
@@ -2092,7 +2093,7 @@ mod tests {
         assert!(err("new --vcpus -1").contains("a whole number above zero"), "{}", err("new --vcpus -1"));
         assert!(err("kill sw-a-1 c-1 --signal -9").contains("a number 1-64"));
         assert!(err("new --env -A=1").contains("NAME=VALUE"));
-        // A flag takes none, so the word after it is not swallowed: it is an error, as it was.
+        // Bare keep does not swallow the next option; a hyphenated duration is refused clearly.
         assert!(err("new --keep -x").contains("unexpected argument '-x'"), "{}", err("new --keep -x"));
         assert!(err("run sw-a-1 --sudo --detach-x ls").contains("unexpected argument"), "{}", err("run sw-a-1 --sudo --detach-x ls"));
         match cmd("run sw-a-1 --sudo --json --detach -- ls") {
@@ -2106,7 +2107,7 @@ mod tests {
         // Every option of the tree has it, and nothing else does.
         fn check(c: &Command) {
             for a in c.get_arguments() {
-                assert_eq!(a.is_allow_hyphen_values_set(), !a.is_positional() && a.get_action().takes_values(), "{} {}", c.get_name(), a.get_id().as_str());
+                assert_eq!(a.is_allow_hyphen_values_set(), !a.is_positional() && a.get_action().takes_values() && a.get_id() != "keep", "{} {}", c.get_name(), a.get_id().as_str());
             }
             for sc in c.get_subcommands() {
                 check(sc);
@@ -2325,15 +2326,14 @@ mod tests {
 
     #[test]
     fn new_and_its_options() {
-        let c = cmd("new --task t --profile deps-npm --keep --keep-for 2d --vcpus 2 --mem 1G --disk 4096 --timeout 30m --grant-set work --env CI=1 --git https://example.com/r --rev main --depth 1");
+        let c = cmd("new --task t --profile deps-npm --vcpus 2 --mem 1G --disk 4096 --timeout 30m --grant-set work --env CI=1 --git https://example.com/r --rev main --depth 1");
         assert_eq!(
             c,
             Cmd::New(New {
                 task: Some("t".into()),
                 profiles: vec!["deps-npm".into()],
-                keep: true,
+                keep: None,
                 no_keep: false,
-                keep_for_ms: Some(172_800_000),
                 vcpus: Some(2),
                 mem_mib: Some(1024),
                 disk_mib: Some(4096),
@@ -2365,7 +2365,7 @@ mod tests {
         assert!(err("new --depth 1").contains("--git <URL>"));
         assert!(err("new --vcpus 0").contains("a whole number above zero"), "{}", err("new --vcpus 0"));
         assert!(err("new --mem 100K").contains("a whole number of MiB"), "{}", err("new --mem 100K"));
-        assert!(err("new --keep-for soon").contains("is not a duration"), "{}", err("new --keep-for soon"));
+        assert!(err("new --keep soon").contains("is not a duration"), "{}", err("new --keep soon"));
         for (word, ms) in [("10m", 600_000), ("90s", 90_000), ("1h", 3_600_000)] {
             match cmd(&format!("new --wait {word}")) {
                 Cmd::New(n) => assert_eq!(n.wait_ms, Some(ms)),
@@ -2413,12 +2413,13 @@ mod tests {
             Cmd::New(n) => n,
             c => panic!("{c:?}"),
         };
-        // --no-keep: not with --keep or --keep-for, in either order.
-        assert!(new("new --no-keep").no_keep && !new("new --no-keep").keep);
-        for bad in ["new --no-keep --keep", "new --keep --no-keep", "new --no-keep --keep-for 2d", "new --keep-for 2d --no-keep"] {
+        // --no-keep: not with --keep, in either order.
+        assert!(new("new --no-keep").no_keep && new("new --no-keep").keep.is_none());
+        for bad in ["new --no-keep --keep", "new --keep --no-keep", "new --no-keep --keep 2d", "new --keep 2d --no-keep"] {
             assert!(err(bad).contains("cannot be used with"), "{bad}: {}", err(bad));
         }
-        assert!(new("new --keep --keep-for 2d").keep);
+        assert_eq!(new("new --keep 2d").keep, Some(172_800_000));
+        assert_eq!(new("new --keep --task t").keep, Some(0));
         // --environment: a source of its own, the last of the three wins.
         assert_eq!(new("new --environment rust-base").source, Some(Source::Environment("rust-base".into())));
         let git = || Some(Source::Git { url: "https://example.com/r".into(), revision: None, depth: None });
@@ -2491,7 +2492,7 @@ mod tests {
             Cmd::EnvironmentSave(EnvSave { name: "rust-base".into(), sandbox: "sw-dev-1".into(), ..EnvSave::default() })
         );
         assert_eq!(
-            cmd("environment save rust-base sw-dev-1 --profile deps-rust --no-grants --vcpus 2 --mem 1536M --timeout 30m --keep --keep-for 7d"),
+            cmd("environment save rust-base sw-dev-1 --profile deps-rust --no-grants --vcpus 2 --mem 1536M --timeout 30m --keep 7d"),
             Cmd::EnvironmentSave(EnvSave {
                 name: "rust-base".into(),
                 sandbox: "sw-dev-1".into(),
@@ -2500,10 +2501,11 @@ mod tests {
                 vcpus: Some(2),
                 mem_mib: Some(1536),
                 timeout_ms: Some(1_800_000),
-                keep: true,
-                keep_for_ms: Some(604_800_000),
+                keep: Some(604_800_000),
             })
         );
+        let bad_keep = err("environment save --keep rust-base sw-dev-1");
+        assert!(bad_keep.contains("rust-base") && bad_keep.contains("not a duration"), "{bad_keep}");
         // The grant options are one choice, as for new; a global is taken anywhere.
         assert!(err("environment save e b --grant a --no-grants").contains("cannot be used with"));
         let (g, c) = p("environment ls --json").unwrap();

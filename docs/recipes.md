@@ -229,8 +229,8 @@ environment*).
 
 | `keep` | sent in `sandbox` | a sandbox made from the environment |
 |---|---|---|
-| absent, or `false` | nothing | not kept (a create's own default) |
-| `true` | `"persistent": true` | kept, with the expiry a kept create that names none gets (SPEC.md, *Limits*) |
+| absent, or `false` | nothing | not kept by the broker's environment defaults; `hostside new --environment NAME` keeps for 1d by default when the client may keep and `--env` is absent |
+| `true` | `"persistent": true` | kept, with the longest expiry the broker allows when no duration is named (SPEC.md, *Limits*) |
 | a duration, `"7d"` | `"persistent": true, "snapshot_expiry_ms": 604800000` | kept, and deleted seven days after a stop (the `PUT` clamps it to the broker's most) |
 
 A create from the environment can still say otherwise: `hostside new

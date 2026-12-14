@@ -527,6 +527,7 @@ fn object(r: &Row, live: Option<&Live>, show_grants: bool) -> Value {
         "cwd": r.cwd.clone().unwrap_or_else(|| rules::SANDBOX_CWD.to_string()),
         "created_at": rfc3339(r.created), "last_used_at": rfc3339(r.last_used),
         "expires_at": expires, "snapshot": snapshot,
+        "snapshot_expiry_ms": r.persistent.then_some(r.snapshot_expiry_ms.unwrap_or(0)),
         // The sizes under both names: `_mib` since 2026-12-06, `_mb` the old
         // one, kept for now (SPEC.md, *The sandbox object*).
         "mem_mb": r.mem_mb, "disk_mb": r.disk_mb,

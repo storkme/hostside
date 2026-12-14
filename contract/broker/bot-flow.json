@@ -38,6 +38,7 @@
           "github"
         ],
         "snapshot": null,
+        "snapshot_expiry_ms": 604800000,
         "status": "running",
         "task": "repo-read",
         "vcpus": 1,
@@ -285,6 +286,7 @@
           "deny-all"
         ],
         "snapshot": null,
+        "snapshot_expiry_ms": 604800000,
         "status": "running",
         "task": "repo-read",
         "vcpus": 1,
@@ -324,6 +326,7 @@
           "deps-rust"
         ],
         "snapshot": null,
+        "snapshot_expiry_ms": 604800000,
         "status": "running",
         "task": "repo-read",
         "vcpus": 1,
@@ -363,6 +366,7 @@
           "deny-all"
         ],
         "snapshot": null,
+        "snapshot_expiry_ms": 604800000,
         "status": "running",
         "task": "repo-read",
         "vcpus": 1,
@@ -423,6 +427,7 @@
           "expires_at": "2026-11-08T12:00:00Z",
           "size_bytes": 183500816
         },
+        "snapshot_expiry_ms": 604800000,
         "status": "stopped",
         "task": "repo-read",
         "usage": {
@@ -466,6 +471,7 @@
           "expires_at": "2026-11-08T12:00:00Z",
           "size_bytes": 183500816
         },
+        "snapshot_expiry_ms": 604800000,
         "status": "stopped",
         "task": "repo-read",
         "vcpus": 1
@@ -526,6 +532,7 @@
           "deny-all"
         ],
         "snapshot": null,
+        "snapshot_expiry_ms": 604800000,
         "status": "running",
         "task": "repo-read",
         "vcpus": 1,
@@ -565,6 +572,7 @@
           "deny-all"
         ],
         "snapshot": null,
+        "snapshot_expiry_ms": 604800000,
         "status": "running",
         "task": "repo-read",
         "vcpus": 1,
@@ -619,6 +627,7 @@
               "deny-all"
             ],
             "snapshot": null,
+            "snapshot_expiry_ms": 604800000,
             "status": "running",
             "task": "repo-read",
             "vcpus": 1,
@@ -739,6 +748,7 @@
           "github"
         ],
         "snapshot": null,
+        "snapshot_expiry_ms": null,
         "status": "running",
         "task": "two-profiles",
         "vcpus": 1,
@@ -780,6 +790,7 @@
           "github"
         ],
         "snapshot": null,
+        "snapshot_expiry_ms": null,
         "status": "running",
         "task": "two-profiles",
         "vcpus": 1,

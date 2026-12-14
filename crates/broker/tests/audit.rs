@@ -431,16 +431,17 @@ async fn commands_are_counted_once_by_how_they_ended() {
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     let m = h.metrics().await;
     let count = |o: &str| metric(&m, &format!("hostside_commands_total{{client=\"{me}\",outcome=\"{o}\"}}"));
-    let got: Vec<(&str, Option<i64>)> = ["ok", "nonzero", "signal", "oom", "capped", "lost", "spawn_failed"].iter().map(|o| (*o, count(o))).collect();
+    let got: Vec<(&str, Option<i64>)> = ["ok", "nonzero", "signal", "oom", "lost", "spawn_failed"].iter().map(|o| (*o, count(o))).collect();
     assert_eq!(
         got,
-        [("ok", Some(1)), ("nonzero", Some(1)), ("signal", Some(1)), ("oom", Some(1)), ("capped", Some(1)), ("lost", Some(2)), ("spawn_failed", Some(1))],
+        [("ok", Some(2)), ("nonzero", Some(1)), ("signal", Some(1)), ("oom", Some(1)), ("lost", Some(2)), ("spawn_failed", Some(1))],
         "{m}"
     );
     assert_eq!(metric(&m, "hostside_commands_total{client=\"assistant\",outcome=\"ok\"}"), Some(0), "every word from the start");
+    assert_eq!(metric(&m, &format!("hostside_commands_capped_total{{client=\"{me}\"}}")), Some(1));
     // And each command's row says the same.
     let outcomes: Vec<String> = of_kind(&h, "command").iter().map(|r| r.details["outcome"].as_str().unwrap_or("?").to_string()).collect();
-    assert_eq!(outcomes, ["ok", "nonzero", "spawn_failed", "oom", "capped", "signal", "lost", "lost"]);
+    assert_eq!(outcomes, ["ok", "nonzero", "spawn_failed", "oom", "ok", "signal", "lost", "lost"]);
 }
 
 #[tokio::test]

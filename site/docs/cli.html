@@ -255,8 +255,7 @@ not have is <code>broker_not_found</code>.</p>
 and stderr to yours as they come; exits with its exit status. Everything from
 the first word after <code>BOX</code> that is not an option belongs to the command (use
 <code>--</code> before a command that starts with <code>-</code>). <code>--cwd DIR</code>, <code>--env NAME=VALUE</code>, <code>--sudo</code>, <code>--timeout DURATION</code>, <code>--detach</code> (prints the
-command's id). A stream that ends in an error line (<code>broker_stream_cap</code>) or a
-timeout says so on stderr and exits non-zero. A refusal before the stream
+command's id). At the output cap, <code>run</code> says on stderr that output past the cap was not kept, waits for the command, and exits with its status. A stream that ends in an error line or a timeout says so on stderr and exits non-zero. A refusal before the stream
 (<code>broker_not_running</code>, as an HTTP error answer) is one line on stderr and
 exit 255.</p>
 <pre tabindex="0"><code class="language-sh">hostside run sw-dev-1 -- npm test
@@ -277,7 +276,9 @@ stops it.</p>
 <p><strong><code>cmds BOX [ID]</code></strong>, <strong><code>logs BOX ID [--tail SIZE]</code></strong>, <strong><code>kill BOX ID [--signal SIG]</code></strong>: the sandbox's commands (newest first), one of them, its
 output (followed while it runs; it exits with the command's status when the
 command ends, as <code>run</code> does), and a signal
-(<code>TERM</code> by default; a number or a name).</p>
+(<code>TERM</code> by default; a number or a name). When the agent cut the command log,
+<code>logs</code> reports that output past the cap was not kept and returns the command's
+status; the logs read's own stream cap still ends the read with an error.</p>
 <pre tabindex="0"><code class="language-sh"><span class="hl-var">id</span><span class="hl-punct">=</span><span class="hl-punct">$(</span>hostside run sw-dev-1 --detach -- make -j2<span class="hl-punct">)</span>
 hostside logs sw-dev-1 <span class="hl-string">"</span><span class="hl-var">$id</span><span class="hl-string">"</span> --tail 4K
 hostside kill sw-dev-1 <span class="hl-string">"</span><span class="hl-var">$id</span><span class="hl-string">"</span> --signal INT
@@ -586,10 +587,11 @@ your client's <code>stream_byte_cap</code>, or a break. An early end is said
 (<code>hostside: the log is no longer followed (the output cap); waiting for setup.sh to end</code>). However the read ended, the exit line included,
 hostside then reads the command as above: the log's last line decides
 nothing, since the broker's table may not have the end yet when the log
-has it.</li>
+has it. If the agent log reached its cap, the exit line says <code>capped</code>
+and hostside reports that later output was not kept.</li>
 </ul></li>
 <li><p><strong>Success.</strong> <code>setup</code>'s object has <code>status</code> <code>finished</code>, <code>exit_code</code> 0,
-and neither <code>timed_out</code> nor <code>capped</code> (<code>hostside: setup.sh exited 0</code>).
+and no <code>timed_out</code> (<code>hostside: setup.sh exited 0</code>).
 Then it removes <code>/work/.recipe</code> (the same <code>rm</code>, <code>remove</code>), which must
 succeed by the same rule; stops the sandbox (<code>POST …/stop</code>, <code>stop</code>),
 whose answer must have <code>status</code> <code>stopped</code> (<code>hostside: stopped sw-dev-14</code>); and sends the <code>PUT</code> (<code>put</code>) with <code>[sandbox]</code> as <code>sandbox</code>
@@ -606,7 +608,6 @@ holds of its object, for <code>setup</code> as shown and for an <code>rm</code> 
 <li><code>timed_out</code>: <code>hostside: setup.sh reached its timeout</code> (hostside
 sends none, so this holds only for a command the broker timed out
 on its own);</li>
-<li><code>capped</code>: <code>hostside: setup.sh was killed at the agent's log cap (16 MiB)</code>;</li>
 <li>a <code>signal</code>: <code>hostside: setup.sh was ended by SIGKILL</code>;</li>
 <li><code>exit_code</code> <code>null</code>: <code>hostside: setup.sh could not be started (the agent could not fork it or open its pipes)</code>;</li>
 <li>any other <code>exit_code</code>: <code>hostside: setup.sh exited 3</code>, and for

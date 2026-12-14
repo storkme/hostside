@@ -5,6 +5,7 @@
 | **Status** | In two parts. **Detach: Accepted** (the owner, 2026-11-29): a detached command is the guest agent's to keep. **Every command detached: Accepted** (the owner, 2026-11-29: "ok, fine. i'm not sure i understand enough about this"; the coordinator's design, step 3, explained to the owner the same day as running every command as if under `nohup`, its output in a log on the workspace): every `/v1` command runs detached in the guest, and an attached one at the eight-detached limit falls back to a plain exec |
 | **Recorded** | 2026-11-29, by Claude (Opus 5.5), from the build; the owner's words as written |
 | **Built** | both parts, in the first build of the engine, merged 2026-11-29 |
+| **Amended by** | HS-138 (2026-12-14, the owner's decision): a command whose log reaches its 16 MiB cap is no longer killed. Logging stops, the command runs on, and its record says `capped`. See CHANGELOG.md. |
 
 ## Context
 

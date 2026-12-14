@@ -428,8 +428,8 @@ status keys and the refusal codes. In short:
   `{"error"}`. A command that still ran when its `timeout_ms` passed says
   `"timed_out": true` there and on its object, whatever then wrote its end
   (one whose main process had exited, its output held open by a child, has
-  that process's own exit code). At `stream_byte_cap` the last line is `broker_stream_cap` and
-  the command is killed. With `detach: true` the answer is
+  that process's own exit code). At `stream_byte_cap` output stops being forwarded; the
+  command continues and its exit line says `"capped": true`. With `detach: true` the answer is
   `{"id","status":"running"}` and a `done` notice (`cmd_finished`) follows.
   A file read past the cap is aborted. The guest keeps the logs of its 64
   most recent commands (256 MiB at most); older logs are `broker_logs_gone`.

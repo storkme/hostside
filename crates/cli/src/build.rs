@@ -743,7 +743,10 @@ impl<'a> Ctx<'a> {
                 };
                 match end {
                     Err(Signalled) => return Err(self.interrupted_kept(Some((b.to_string(), id.clone())), Some(id.clone())).await),
-                    Ok(End::Exit { .. }) => complete = true,
+                    Ok(End::Exit { capped, .. }) => {
+                        complete = !capped;
+                        if capped { self.say("the command's log reached its cap; output past the cap was not kept"); }
+                    },
                     Ok(End::Error { code, .. }) if code == "broker_stream_cap" => {
                         self.say(&format!("the log is no longer followed (the output cap); waiting for {label} to end"))
                     }
@@ -1115,21 +1118,19 @@ pub fn tail_of(s: &str) -> String {
     s[at..].to_string()
 }
 
-/// A command object's verdict: `None` for a success (`finished`, exit 0, neither timed out nor
-/// capped); else the line for the first of these that holds.
+/// A command object's verdict: `None` for a success (`finished`, exit 0, not
+/// timed out); else the line for the first of these that holds.
 pub fn verdict(o: &Value, label: &str, sandbox: &str, is_setup: bool) -> Option<String> {
     let flag = |k: &str| o.get(k).and_then(Value::as_bool).unwrap_or(false);
     let status = o.get("status").and_then(Value::as_str).unwrap_or("");
     let code = o.get("exit_code").and_then(Value::as_i64);
-    if status == "finished" && code == Some(0) && !flag("timed_out") && !flag("capped") {
+    if status == "finished" && code == Some(0) && !flag("timed_out") {
         return None;
     }
     let mut line = if status == "lost" {
         format!("{label} was lost: the session ended under it (its timeout, a stop, or a crash: hostside console {sandbox})")
     } else if flag("timed_out") {
         format!("{label} reached its timeout")
-    } else if flag("capped") {
-        format!("{label} was killed at the agent's log cap (16 MiB)")
     } else if let Some(sig) = o.get("signal").and_then(Value::as_str).filter(|s| !s.is_empty()) {
         format!("{label} was ended by {sig}")
     } else {
@@ -1161,7 +1162,7 @@ mod tests {
         assert!(v(json!({"status": "finished", "exit_code": 127})).unwrap().starts_with("setup.sh exited 127 ("));
         assert_eq!(verdict(&json!({"status": "finished", "exit_code": 127}), "removing /work/.recipe", "b", false).unwrap(), "removing /work/.recipe exited 127");
         assert_eq!(v(json!({"status": "finished", "exit_code": 0, "timed_out": true})).unwrap(), "setup.sh reached its timeout");
-        assert_eq!(v(json!({"status": "finished", "exit_code": 0, "capped": true})).unwrap(), "setup.sh was killed at the agent's log cap (16 MiB)");
+        assert_eq!(v(json!({"status": "finished", "exit_code": 0, "capped": true})), None);
         assert_eq!(v(json!({"status": "finished", "exit_code": 137, "signal": "SIGKILL"})).unwrap(), "setup.sh was ended by SIGKILL");
         assert!(v(json!({"status": "lost"})).unwrap().starts_with("setup.sh was lost: the session ended under it"));
         assert_eq!(v(json!({"status": "finished", "exit_code": null})).unwrap(), "setup.sh could not be started (the agent could not fork it or open its pipes)");

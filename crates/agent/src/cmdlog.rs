@@ -37,8 +37,8 @@ pub const HEADER: usize = 5;
 /// frame's worth at a time, so a record is never more than one frame.
 pub const RECORD_MAX: usize = hostside_proto::frame::DATA_MAX;
 /// The most output a detached command's log holds, stdout and stderr
-/// together (`LOG_MAX`; the broker's `stream_byte_cap`). At it the command
-/// is killed and its exit says `capped`.
+/// together (`LOG_MAX`; the broker's `stream_byte_cap`). At it logging stops
+/// and the command runs on; its exit says `capped`.
 pub const LOG_MAX: u64 = 16 << 20;
 /// What a reader reads from the file at a time.
 const BUF: usize = 256 << 10;
@@ -77,7 +77,7 @@ pub enum Outcome {
     /// Its record is in the log.
     Wrote,
     /// Its record filled the log to its cap: nothing more is written, and
-    /// the command is to be killed.
+    /// the process continues.
     Capped,
     /// The disk had no room: nothing more is written, and the process whose output it is goes on.
     Full,
@@ -88,6 +88,7 @@ pub enum Outcome {
 /// The one writer of a command's log.
 pub struct Writer {
     file: File,
+    cap: u64,
     buf: Vec<u8>,
     out_bytes: u64,
     file_len: u64,
@@ -99,7 +100,14 @@ pub struct Writer {
 impl Writer {
     pub fn new(file: File) -> Writer {
         let buf = vec![0; HEADER + RECORD_MAX];
-        Writer { file, buf, out_bytes: 0, file_len: 0, stopped: false, capped: false, log_full: false }
+        Writer { file, cap: LOG_MAX, buf, out_bytes: 0, file_len: 0, stopped: false, capped: false, log_full: false }
+    }
+
+    #[cfg(test)]
+    pub fn with_cap(file: File, cap: u64) -> Writer {
+        let mut writer = Self::new(file);
+        writer.cap = cap;
+        writer
     }
 
     /// The output bytes in the log so far.
@@ -138,7 +146,7 @@ impl Writer {
         if self.stopped {
             return Ok(Outcome::Stopped);
         }
-        let take = (part.len() as u64).min(LOG_MAX - self.out_bytes) as usize;
+        let take = (part.len() as u64).min(self.cap - self.out_bytes) as usize;
         if take == 0 {
             return Ok(Outcome::Wrote);
         }
@@ -157,7 +165,7 @@ impl Writer {
         }
         self.out_bytes += take as u64;
         self.file_len += end as u64;
-        if self.out_bytes >= LOG_MAX {
+        if self.out_bytes >= self.cap {
             self.capped = true;
             self.stopped = true;
             return Ok(Outcome::Capped);

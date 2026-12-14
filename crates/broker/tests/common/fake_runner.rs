@@ -123,7 +123,7 @@ pub struct Cmd {
     pub wake: Arc<(Mutex<bool>, Condvar)>,
     /// The command was oom-killed (the knob `oom_next`).
     pub oom: bool,
-    /// Its log reached the agent's cap and it was killed (the knob `capped_next`).
+    /// Its log reached the agent's cap (the knob `capped_next`).
     pub capped: bool,
 }
 
@@ -416,7 +416,7 @@ pub struct Fake {
     /// Set: the next command is oom-killed while it runs (`oom: true`).
     pub oom_next: bool,
     /// Set: the next detached command ends as one whose log reached the
-    /// agent's cap (`capped: true`, killed by `SIGKILL`).
+    /// agent's cap (`capped: true`) with its own exit.
     pub capped_next: bool,
     /// Set: the default program's `é` is split across two frames.
     pub split_utf8: bool,

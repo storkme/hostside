@@ -602,6 +602,7 @@ impl App {
                 }
                 let o = audit::outcome_of(&c);
                 self.metrics.inc("hostside_commands_total", &[("client", client.as_str()), ("outcome", o)]);
+                if c.capped { self.metrics.inc("hostside_commands_capped_total", &[("client", client.as_str())]); }
             }
             Ok(None) => {}
             Err(e) => error!(error = %e, cmd = %id, "a command's end was not read back"),
@@ -1962,6 +1963,7 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
         for code in error::CODES {
             app.metrics.add("hostside_refusals_total", &[("client", a), ("code", code)], 0);
         }
+        app.metrics.add("hostside_commands_capped_total", &[("client", a)], 0);
         for o in outcome::ALL {
             app.metrics.add("hostside_commands_total", &[("client", a), ("outcome", o)], 0);
         }

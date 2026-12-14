@@ -333,6 +333,7 @@ impl ApiSandbox {
         }
         let Collected { stdout, stderr, .. } = out;
         match end {
+            End::Exit { capped: true, .. } => Err(Error::Unanswered(ApiError::other(format!("{what}: output past the cap was not kept")))),
             End::Exit { code: Some(c), timed_out: false, .. } => Ok(Exit { code: c as i32, stdout, stderr }),
             End::Exit { timed_out: true, .. } => Err(Error::other(format!("{what} reached its timeout in the sandbox"))),
             End::Exit { code: None, .. } => Err(Error::other(format!("{what} could not be started in the sandbox"))),

@@ -436,7 +436,7 @@ may say the cause, never content. The log on the console says the code.
 | a request's strings | no NUL; a path ≤ 4096 bytes |
 | the bridge | 64 connections at once (past it, closed as accepted); a handshake ≤ 10 s; an HTTP head ≤ 16 KiB; a name ≤ 253 bytes |
 | a command's stdin | 4 MiB held unread; past it the connection ends |
-| a detached command | 8 running at once; its log 16 MiB of output (at it the command is killed); 64 commands' directories kept, and 256 MiB of finished logs |
+| a detached command | 8 running at once; its log 16 MiB of output (at it logging stops and the command runs on); 64 commands' directories kept, and 256 MiB of finished logs |
 | a command's start and end | `started_ms` and `ended_ms` are the guest's wall clock; `oom` is read of `/proc/vmstat` between them |
 | an `error` message | 256 bytes |
 
@@ -513,9 +513,8 @@ before anything is kept and writes no exit file.
 
 **The log is capped at 16 MiB** of output (`LOG_MAX`, the broker's
 `stream_byte_cap`): the record that reaches the cap is cut to fit, so a
-capped log holds exactly 16 MiB; then the command's process group is killed
-(`SIGKILL`), and its exit says `capped`. The kill asked for before the pid is
-known waits for it, as a host's signal does. A disk that fills stops the logging,
+capped log holds exactly 16 MiB; logging stops, the command runs on, and its
+exit says `capped`. A disk that fills stops the logging,
 not the command (`log_full`); with the disk still full its exit file may
 find no room either (the console says so), and the next boot then finds the
 command `lost`.
@@ -631,8 +630,7 @@ forgets it. What it prints is kept:
 workspace has no room (`ENOSPC`, `EDQUOT`) or a write fails, nothing more is
 written and the console says so once; the agent goes on taking the daemon's
 output from its pipes and drops it, so a daemon that writes more than the log
-holds is not blocked on a full pipe, and is not killed at the cap as a command
-is. The log's length is what a reader may read to, as a command's.
+holds is not blocked on a full pipe. Commands follow the same rule. The log's length is what a reader may read to, as a command's.
 
 **The daemon's end is the reaper's status, not its pipes' ends.** A process
 the daemon started may keep its stdout or stderr open after it has exited
@@ -647,8 +645,8 @@ output may be cut if it is not logged within that half second. A command keeps i
 **Reading it** is the command log's read: `attach {"id": "daemon"}`, with
 `offset` or `tail` as for a command, answered `attached`, then `stdout` and
 `stderr` frames from there, live while the daemon runs, then `exit` when it
-ends (with its `exit_code` and, for a signal, `signal`; never `capped`, since
-nothing is killed). No new frame type: an agent from before the daemon's log
+ends (with its `exit_code` and, for a signal, `signal`; the daemon does not
+report `capped`). No new frame type: an agent from before the daemon's log
 answers `no_such_command`, as does one with no daemon (none configured, or
 the log not made). **`daemon` is reserved**: a detached `exec` with that id is
 `bad_request` ("the id is reserved for the daemon's log"), and the broker's
@@ -786,8 +784,7 @@ The bridge logs counts and the proxy's reply codes, never a name.
   there, a frame waits for the guest, and the broker reads the client on, holding up to 1 MiB
   of its bytes in all (that frame included), so as to see the client go. Once the client has closed or hung up, or has more
   than that waiting (it is then read no more), a frame has the stream's linger (30 s). A plain exec has no
-  id to keep and ends with the dropped connection; what streams has the bound of its kind (a command's own timeout, the stream's cap,
-  the client hanging up). No frame names a sandbox or a command other than the connection's own:
+  id to keep and ends with the dropped connection; what streams has the bound of its kind (a command's own timeout or the client hanging up). No frame names a sandbox or a command other than the connection's own:
   the broker holds both, and a frame's content never addresses another.
 - The staging tree an upload is unpacked into is the guest's own filesystem, which a guest's
   root can change under the agent: a refusal of an upload that the agent calls the upload's

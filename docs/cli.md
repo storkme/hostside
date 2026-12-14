@@ -223,8 +223,7 @@ and stderr to yours as they come; exits with its exit status. Everything from
 the first word after `BOX` that is not an option belongs to the command (use
 `--` before a command that starts with `-`). `--cwd DIR`, `--env
 NAME=VALUE`, `--sudo`, `--timeout DURATION`, `--detach` (prints the
-command's id). A stream that ends in an error line (`broker_stream_cap`) or a
-timeout says so on stderr and exits non-zero. A refusal before the stream
+command's id). At the output cap, `run` says on stderr that output past the cap was not kept, waits for the command, and exits with its status. A stream that ends in an error line or a timeout says so on stderr and exits non-zero. A refusal before the stream
 (`broker_not_running`, as an HTTP error answer) is one line on stderr and
 exit 255.
 
@@ -250,7 +249,9 @@ stops it.
 [--signal SIG]`**: the sandbox's commands (newest first), one of them, its
 output (followed while it runs; it exits with the command's status when the
 command ends, as `run` does), and a signal
-(`TERM` by default; a number or a name).
+(`TERM` by default; a number or a name). When the agent cut the command log,
+`logs` reports that output past the cap was not kept and returns the command's
+status; the logs read's own stream cap still ends the read with an error.
 
 ```sh
 id=$(hostside run sw-dev-1 --detach -- make -j2)
@@ -625,9 +626,10 @@ create's answer ends `create`, and `upload` begins with it. In order:
      setup.sh to end`). However the read ended, the exit line included,
      hostside then reads the command as above: the log's last line decides
      nothing, since the broker's table may not have the end yet when the log
-     has it.
+     has it. If the agent log reached its cap, the exit line says `capped`
+     and hostside reports that later output was not kept.
 6. **Success.** `setup`'s object has `status` `finished`, `exit_code` 0,
-   and neither `timed_out` nor `capped` (`hostside: setup.sh exited 0`).
+   and no `timed_out` (`hostside: setup.sh exited 0`).
    Then it removes `/work/.recipe` (the same `rm`, `remove`), which must
    succeed by the same rule; stops the sandbox (`POST …/stop`, `stop`),
    whose answer must have `status` `stopped` (`hostside: stopped
@@ -645,12 +647,10 @@ create's answer ends `create`, and `upload` begins with it. In order:
      2. `timed_out`: `hostside: setup.sh reached its timeout` (hostside
         sends none, so this holds only for a command the broker timed out
         on its own);
-     3. `capped`: `hostside: setup.sh was killed at the agent's log cap (16
-        MiB)`;
-     4. a `signal`: `hostside: setup.sh was ended by SIGKILL`;
-     5. `exit_code` `null`: `hostside: setup.sh could not be started (the
+     3. a `signal`: `hostside: setup.sh was ended by SIGKILL`;
+     4. `exit_code` `null`: `hostside: setup.sh could not be started (the
         agent could not fork it or open its pipes)`;
-     6. any other `exit_code`: `hostside: setup.sh exited 3`, and for
+     5. any other `exit_code`: `hostside: setup.sh exited 3`, and for
         `setup` with 127 (not an `rm`), `(it, or a program it ran, could not
         be run: is its #! line one the image can run?)`.
 

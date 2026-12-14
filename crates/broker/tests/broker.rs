@@ -477,29 +477,82 @@ async fn commands_stream_in_the_brokers_lines() {
 }
 
 #[tokio::test]
-async fn the_stream_cap_cuts_and_kills() {
+async fn the_stream_cap_cuts_output_and_command_exits() {
+    use http_body_util::{BodyExt, Full};
+    use hyper::body::Bytes;
+    use hyper_util::rt::TokioIo;
+    use std::time::Duration;
     let h = start().await;
     let name = h.create("assistant", json!({})).await;
-    h.fake.lock().unwrap().stdout_bytes = 10_000;
-    let r = h
-        .call(
-            "assistant",
-            "POST",
-            &sb(&name, "/commands"),
-            Some(json!({"command": "yes"})),
-        )
-        .await;
-    let ls = lines(&r);
-    assert!(r.body.len() < 4096 + 200, "{}", r.body.len());
-    assert_eq!(ls.last().unwrap()["error"]["code"], "broker_stream_cap");
-    assert!(ls.iter().all(|l| l.get("exit_code").is_none()));
-    let kill = h.frames_to("cmd_kill");
-    assert_eq!(kill.len(), 1, "the command was killed in the guest");
-    assert_eq!(kill[0].body["signal"], "SIGTERM");
-    assert!(h
-        .metrics()
-        .await
-        .contains("hostside_stream_truncated_total{client=\"assistant\",op=\"cmd\"} 1"));
+    h.fake.lock().unwrap().programs.insert("held".into(), Program::Held { stdout: vec![b'a'; 2000], exit: 0 });
+    let io = tokio::net::UnixStream::connect(h.sock("assistant")).await.unwrap();
+    let (mut client, conn) = hyper::client::conn::http1::handshake(TokioIo::new(io)).await.unwrap();
+    tokio::spawn(conn);
+    let request = hyper::Request::builder().method("POST").uri(sb(&name, "/commands"))
+        .header("host", "broker").header("content-type", "application/json")
+        .body(Full::new(Bytes::from(json!({"command":"held"}).to_string()))).unwrap();
+    let response = client.send_request(request).await.unwrap();
+    assert_eq!(response.status(), 200);
+    let id = response.headers()["broker-command-id"].to_str().unwrap().to_string();
+    let mut body = response.into_body();
+    let first = tokio::time::timeout(Duration::from_secs(5), body.frame()).await.unwrap().unwrap().unwrap().into_data().unwrap();
+    let first: Value = serde_json::from_slice(&first).unwrap();
+    assert_eq!(first["stream"], "stdout");
+    assert_eq!(first["data"], "a".repeat(2000));
+    let add = |bytes: Vec<u8>| {
+        let mut fake = h.fake.lock().unwrap();
+        let cmd = fake.vms.values_mut().find_map(|v| v.ws.cmds.get_mut(&id)).unwrap();
+        cmd.bytes += bytes.len() as u64;
+        cmd.log.push((hostside_proto::proto::ty::STDOUT, bytes));
+        cmd.wake.1.notify_all();
+    };
+    add(vec![b'b'; 1000]);
+    let second = tokio::time::timeout(Duration::from_secs(5), body.frame()).await.unwrap().unwrap().unwrap().into_data().unwrap();
+    let second: Value = serde_json::from_slice(&second).unwrap();
+    assert_eq!(second["stream"], "stdout");
+    assert_eq!(second["data"], "b".repeat(1000));
+    add(vec![b'x'; 1500]);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if h.metrics().await.contains("hostside_stream_truncated_total{client=\"assistant\",op=\"cmd\"} 1") { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    add(vec![b'c'; 50]);
+    assert!(tokio::time::timeout(Duration::from_millis(800), body.frame()).await.is_err(), "no output or exit while held");
+    let object = h.call("assistant", "GET", &sb(&name, &format!("/commands/{id}")), None).await.json();
+    assert_eq!(object["status"], "running");
+    assert!(h.frames_to("cmd_kill").is_empty());
+    assert!(h.frames_to("kill").is_empty());
+    h.fake.lock().unwrap().release = true;
+    let remaining = tokio::time::timeout(Duration::from_secs(5), body.collect()).await.unwrap().unwrap().to_bytes();
+    let lines: Vec<Value> = String::from_utf8_lossy(&remaining).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["exit_code"], 0);
+    assert_eq!(lines[0]["capped"], true);
+    let object = h.call("assistant", "GET", &sb(&name, &format!("/commands/{id}")), None).await.json();
+    assert_eq!((object["exit_code"].as_i64(), object["capped"].as_bool()), (Some(0), Some(false)));
+}
+
+#[tokio::test]
+async fn agent_log_cap_gives_exit_on_command_stream_and_logs_read() {
+    let h = start().await;
+    let name = h.create("assistant", json!({})).await;
+    h.fake.lock().unwrap().programs.insert("short".into(), Program::Instant { stdout: vec![b"kept".to_vec()], stderr: vec![], exit: 0 });
+    h.fake.lock().unwrap().capped_next = true;
+    let response = h.call("assistant", "POST", &sb(&name, "/commands"), Some(json!({"command": "short"}))).await;
+    let id = response.headers["broker-command-id"].to_str().unwrap();
+    let end = lines(&response).last().unwrap().clone();
+    assert_eq!((end["exit_code"].as_i64(), end["capped"].as_bool()), (Some(0), Some(true)));
+    let read = h.call("assistant", "GET", &sb(&name, &format!("/commands/{id}/logs")), None).await;
+    let end = lines(&read).last().unwrap().clone();
+    assert_eq!((end["exit_code"].as_i64(), end["capped"].as_bool()), (Some(0), Some(true)));
+    assert!(h.metrics().await.contains("hostside_stream_truncated_total{client=\"assistant\",op=\"cmd\"} 1"));
+    h.fake.lock().unwrap().programs.insert("large".into(), Program::Instant { stdout: vec![vec![b'x'; 10_000]], stderr: vec![], exit: 0 });
+    h.fake.lock().unwrap().capped_next = true;
+    let both = h.call("assistant", "POST", &sb(&name, "/commands"), Some(json!({"command": "large"}))).await;
+    assert_eq!(lines(&both).last().unwrap()["capped"], true);
+    assert!(h.metrics().await.contains("hostside_stream_truncated_total{client=\"assistant\",op=\"cmd\"} 2"));
 }
 
 #[tokio::test]

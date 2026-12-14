@@ -928,7 +928,7 @@ async fn build_json(h: &H, d: &Path) -> (Out, Value) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_oom_killer_and_the_log_cap_end_the_script_with_their_lines() {
+async fn the_oom_killer_fails_and_the_log_cap_preserves_the_scripts_exit() {
     let h = with_environments(1).await;
     let d = recipe(SIMPLE, &[]);
     // The fake's knob marks the command `oom` where its program ends with an exit code.
@@ -940,10 +940,13 @@ async fn the_oom_killer_and_the_log_cap_end_the_script_with_their_lines() {
     assert_eq!(v["command"]["oom"], json!(true), "{v}");
 
     let h = with_environments(1).await;
+    program(&h, "/work/.recipe/setup.sh", Program::Instant { stderr: vec![], stdout: vec![], exit: 0 });
     h.fake.lock().unwrap().capped_next = true;
-    let (o, v) = build_json(&h, &d).await;
-    assert_eq!((o.code, v["step"].as_str()), (3, Some("setup")), "{o:?}");
-    assert!(o.stderr.contains("hostside: setup.sh was killed at the agent's log cap (16 MiB)"), "{o:?}");
+    let o = hs(&h.sock("assistant"), &["environment", "build", "rust-web", path(&d)]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    built(&o.stdout, "rust-web", "made");
+    assert!(o.stderr.contains("setup.sh exited 0"), "{o:?}");
+    assert!(o.stderr.contains("output past the cap was not kept"), "{o:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

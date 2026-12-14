@@ -557,8 +557,7 @@ async fn bot_refusals() {
     ));
     rec.step(me, post(&sb(&two, "/extend"), json!({"ms": 60_000})))
         .await;
-    // Output past the stream cap (4 KiB in this scenario): the marker line,
-    // and the command killed.
+    // Output past the stream cap (4 KiB in this scenario): a capped exit line.
     h.fake.lock().unwrap().stdout_bytes = 10_000;
     rec.step(me, post(&sb(&two, "/commands"), json!({"command": "yes"})),
     )

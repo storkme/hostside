@@ -3632,7 +3632,7 @@ fn take_text(carry: &mut Vec<u8>, payload: &[u8]) -> String {
 /// Only the envelope is made here; the data passes through unread.
 struct Lines {
     agent: Agent,
-    /// The sandbox and the command, for the kill at the cap and the record.
+    /// The sandbox and the command, for timeouts and the record.
     app: Arc<App>,
     client_name: Arc<str>,
     sandbox: String,
@@ -3641,8 +3641,9 @@ struct Lines {
     carry: [Vec<u8>; 2],
     out: VecDeque<Bytes>,
     done: bool,
-    /// The next line would pass the cap: cut and kill before it is sent.
+    /// The next line would pass the cap.
     pending_cap: bool,
+    stream_capped: bool,
     cap: u64,
     started: Instant,
     fin: Finish,
@@ -3673,7 +3674,7 @@ impl Lines {
     /// to the stream's next frame. A line that would pass the cap is not
     /// sent: the stream is cut there.
     fn output(&mut self, stream: &'static str, payload: &[u8]) {
-        if self.pending_cap || self.done {
+        if self.pending_cap || self.stream_capped || self.done {
             return;
         }
         let i = usize::from(stream == "stderr");
@@ -3682,7 +3683,7 @@ impl Lines {
     }
 
     fn line(&mut self, stream: &str, text: &str) {
-        if text.is_empty() {
+        if text.is_empty() || self.pending_cap || self.stream_capped {
             return;
         }
         let l = nd(&json!({"stream": stream, "data": text}));
@@ -3706,29 +3707,19 @@ impl Lines {
         }
     }
 
-    /// One line saying why. Only a command's own stream (`POST …/commands`) kills
-    /// the command at the cap; a logs read, of a command or of the daemon, ends the
-    /// read and leaves what it reads running.
-    async fn capped(&mut self) {
-        let (app, sb) = (self.app.clone(), self.sandbox.clone());
+    /// A logs read ends at the cap; a command stream keeps draining until exit.
+    fn capped(&mut self) {
         let l = [("client", &*self.client_name), ("op", self.fin.op)];
-        app.metrics.inc("hostside_stream_truncated_total", &l);
-        // A log is a read of what the guest keeps, not a command: nothing is killed,
-        // the read alone ends. The daemon's log says so by name.
-        if matches!(self.kind, Kind::Logs) || self.cid == proto::DAEMON_ID {
-            let msg = if self.cid == proto::DAEMON_ID {
-                warn!(sandbox = %sb, cap = self.cap, "the daemon's log read cut at the byte cap; the read ends, the daemon is not touched");
-                format!("output cut at {} bytes; the read ended (the daemon was not touched)", self.cap)
-            } else {
-                warn!(sandbox = %sb, cap = self.cap, "a logs read cut at the byte cap; the read ends, the command is not touched");
-                format!("output cut at {} bytes; the read ended (the command was not touched)", self.cap)
-            };
-            return self.last(json!({"error": {"code": "broker_stream_cap", "message": msg}}));
+        self.app.metrics.inc("hostside_stream_truncated_total", &l);
+        if matches!(self.kind, Kind::Logs) {
+            let who = if self.cid == proto::DAEMON_ID { "the daemon" } else { "the command" };
+            warn!(sandbox = %self.sandbox, cap = self.cap, "a logs read was cut at the byte cap");
+            let msg = format!("output cut at {} bytes; the read ended ({who} was not touched)", self.cap);
+            self.last(json!({"error": {"code": "broker_stream_cap", "message": msg}}));
+        } else {
+            warn!(sandbox = %self.sandbox, cap = self.cap, "command output stopped at the byte cap; the command continues");
+            self.stream_capped = true;
         }
-        warn!(sandbox = %sb, cap = self.cap, "output cut at the byte cap; killing the command");
-        self.kill_now("SIGTERM").await;
-        let msg = format!("output cut at {} bytes; the command was killed", self.cap);
-        self.last(json!({"error": {"code": "broker_stream_cap", "message": msg}}));
     }
 
     fn plain(&self) -> bool {
@@ -3756,6 +3747,14 @@ impl Lines {
         }
     }
 
+    /// Count an agent log cut once for a command stream, unless its own cap already did.
+    fn agent_capped(&self, capped: bool) {
+        if capped && !self.stream_capped && matches!(self.kind, Kind::Cmd { .. }) {
+            let l = [("client", &*self.client_name), ("op", self.fin.op)];
+            self.app.metrics.inc("hostside_stream_truncated_total", &l);
+        }
+    }
+
     /// The agent's `exit`: the last line, and the record.
     async fn exited(&mut self, payload: &[u8]) {
         self.flush_carry();
@@ -3770,16 +3769,11 @@ impl Lines {
             self.app.touch(self.fin.row_id);
         }
         if self.pending_cap {
-            // The last of the output passed the cap.
             self.pending_cap = false;
-            return self.capped().await;
+            self.capped();
+            if self.done { return; }
         }
-        if capped {
-            let l = [("client", &*self.client_name), ("op", self.fin.op)];
-            self.app.metrics.inc("hostside_stream_truncated_total", &l);
-            let msg = "the command's log reached its cap; the command was killed";
-            return self.last(json!({"error": {"code": "broker_stream_cap", "message": msg}}));
-        }
+        self.agent_capped(capped);
         // A command's stream: the time it was followed; a logs read: the
         // command's own, as the table has it.
         let c = self.app.db().command_on(&self.cid, self.fin.row_id).ok().flatten();
@@ -3788,7 +3782,9 @@ impl Lines {
             Kind::Logs => c.as_ref().and_then(|c| Some(c.ended_ms? - c.started_ms?)),
         };
         self.fin.exit = code;
-        self.last(exit_line(c.as_ref(), code, d));
+        let mut line = exit_line(c.as_ref(), code, d);
+        if self.stream_capped || capped { line["capped"] = json!(true); }
+        self.last(line);
     }
 
     /// The connection ended without an `exit`: a plain exec's command died
@@ -3797,6 +3793,11 @@ impl Lines {
     /// or an error line.
     async fn gone(&mut self) {
         self.flush_carry();
+        if self.pending_cap {
+            self.pending_cap = false;
+            self.capped();
+            if self.done { return; }
+        }
         if self.plain() {
             self.app.end_command(&self.cid, None, None, false, false, false, true);
             return self.fail(BrokerError::upstream("the sandbox's guest closed the connection before the command ended"));
@@ -3805,8 +3806,11 @@ impl Lines {
         match c {
             Some(c) if c.status == "finished" => {
                 let d = c.ended_ms.zip(c.started_ms).map(|(e, s)| e - s);
+                self.agent_capped(c.capped);
                 self.fin.exit = c.exit_code;
-                self.last(exit_line(Some(&c), c.exit_code, d));
+                let mut line = exit_line(Some(&c), c.exit_code, d);
+                if self.stream_capped || c.capped { line["capped"] = json!(true); }
+                self.last(line);
             }
             _ => self.fail(BrokerError::upstream(
                 "the sandbox's guest closed the connection before the command ended",
@@ -3844,6 +3848,7 @@ fn lines(
         out: VecDeque::new(),
         done: false,
         pending_cap: false,
+        stream_capped: false,
         cap: ctx.app.cfg.limits.stream_byte_cap,
         started: Instant::now(),
         fin,
@@ -3861,7 +3866,7 @@ fn lines(
             }
             if st.pending_cap {
                 st.pending_cap = false;
-                st.capped().await;
+                st.capped();
                 continue;
             }
             let sleep = async {

@@ -204,8 +204,6 @@ struct Inner {
     pid: Option<libc::pid_t>,
     /// Set once the exit file is written (or read at boot): the command is finished.
     finished: Option<Exit>,
-    /// The log reached its cap before the pid was known: the parent kills for it.
-    kill_pending: bool,
     /// The host signalled before the pid was known: the parent signals.
     signal_pending: Option<i32>,
     /// The start was undone before anything ran: the writer ends without an exit file.
@@ -246,7 +244,6 @@ impl Cmd {
             inner: Mutex::new(Inner {
                 pid: None,
                 finished: None,
-                kill_pending: false,
                 signal_pending: None,
                 aborted: false,
                 oom_kills_at_start: None,
@@ -308,12 +305,11 @@ impl Cmd {
     }
 
     /// The command runs: what was asked of it before the pid was known
-    /// (the cap's kill, a signal of the host's) is done now.
+    /// (a signal of the host's) is done now.
     fn set_pid(&self, pid: libc::pid_t) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.pid = Some(pid);
-        let sig = if inner.kill_pending { Some(libc::SIGKILL) } else { inner.signal_pending };
-        inner.kill_pending = false;
+        let sig = inner.signal_pending;
         inner.signal_pending = None;
         if let Some(sig) = sig {
             unsafe {
@@ -337,17 +333,6 @@ impl Cmd {
             None => inner.signal_pending = Some(sig),
         }
         true
-    }
-
-    /// The writer's kill at the cap.
-    fn kill_at_cap(&self) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        match inner.pid {
-            Some(pid) => unsafe {
-                libc::kill(-pid, libc::SIGKILL);
-            },
-            None => inner.kill_pending = true,
-        }
     }
 
     /// The guest's `oom_kill` count as the command starts.
@@ -1236,8 +1221,7 @@ fn reader_thread(pipe: RawFd, stream: u8, tx: SyncSender<Chunk>) -> io::Result<s
 }
 
 /// What the one writer does with what the pipes' readers send, until both
-/// streams have ended: the records in order; at the cap `on_cap` (a command is
-/// killed, the daemon is not); a disk without room or a failed write ends the
+/// streams have ended: the records in order; at the cap `on_cap` is called; a disk without room or a failed write ends the
 /// *logging*, and the chunks go on being taken, so a pipe is never left full
 /// under the process that fills it. `write` puts a chunk in the log and gives
 /// its outcome with the log's counts, or `None` when the log takes no more. `what` names the
@@ -1290,10 +1274,7 @@ fn writer_thread(cmd: Arc<Cmd>, mut log: Writer, dir: OwnedFd, rx: Receiver<Chun
         &rx,
         "a detached command's",
         "the command",
-        || {
-            crate::log!("a detached command's log reached its cap of {LOG_MAX} bytes; its process group is killed");
-            cmd.kill_at_cap();
-        },
+        || crate::log!("a detached command's log reached its cap of {LOG_MAX} bytes; logging stopped, the command goes on"),
         |s, b| {
             let r = log.write(s, b);
             Some((r, log.out_bytes(), log.file_len()))
@@ -2262,7 +2243,7 @@ mod tests {
         live.set_pid(4_194_304);
         {
             let inner = live.inner.lock().unwrap();
-            assert_eq!((inner.pid, inner.signal_pending, inner.kill_pending), (Some(4_194_304), None, false), "delivered at once, once the pid is known");
+            assert_eq!((inner.pid, inner.signal_pending), (Some(4_194_304), None), "delivered at once, once the pid is known");
         }
         live.finish(Exit::lost(3), false);
         assert!(!live.signal(libc::SIGKILL));
@@ -2358,6 +2339,39 @@ mod tests {
         assert_eq!(md.permissions().mode() & 0o777, 0o600);
         std::fs::remove_dir_all(&path).unwrap();
     }
+    #[test]
+    fn detached_command_continues_after_log_cap() {
+        let _not_halting = HALT_STATE.read().unwrap_or_else(|e| e.into_inner());
+        let (path, dir) = scratch();
+        let cmd = Registry::new().reserve("cap", 1).unwrap();
+        cmd.set_dir(dir.try_clone().unwrap());
+        let log = File::from(open_beneath(dir.as_raw_fd(), LOG, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC, 0o600).unwrap());
+        use std::os::unix::process::CommandExt;
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "head -c 100000 /dev/zero; echo continued > marker; exit 0"])
+            .current_dir(&path).process_group(0).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+        cmd.set_pid(child.id().try_into().unwrap());
+        let out = child.stdout.take().unwrap().into_raw_fd();
+        let err = child.stderr.take().unwrap().into_raw_fd();
+        let (tx, rx) = sync_channel::<Chunk>(8);
+        let (status_tx, status_rx) = sync_channel::<i32>(1);
+        let kept = Arc::clone(&cmd);
+        let writer = std::thread::spawn(move || writer_thread(kept, Writer::with_cap(log, 128), dir, rx, status_rx));
+        reader_thread(out, STDOUT, tx.clone()).unwrap();
+        reader_thread(err, STDERR, tx).unwrap();
+        let status = child.wait().unwrap();
+        use std::os::unix::process::ExitStatusExt;
+        status_tx.send(status.into_raw()).unwrap();
+        joined(writer);
+        assert_eq!(std::fs::read_to_string(path.join("marker")).unwrap(), "continued\n");
+        let exit = cmd.exit().unwrap();
+        assert_eq!((exit.exit_code, exit.capped), (Some(0), Some(true)));
+        assert_eq!(cmd.bytes().unwrap(), 128);
+        let disk: Exit = serde_json::from_slice(&std::fs::read(path.join("exit")).unwrap()).unwrap();
+        assert_eq!(disk, exit);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
     #[test]
     fn the_halt_leaves_the_exit_to_the_next_boot() {
         let _alone = HALT_STATE.write().unwrap_or_else(|e| e.into_inner());
@@ -2476,7 +2490,7 @@ mod tests {
                 cmd.exit().unwrap()
             }
         });
-        // It is no command: its end does not say the log was capped (that is a kill's mark).
+        // It is no command: its end does not say the log was capped (the daemon is not a command).
         assert_eq!((done.exit_code, done.capped, done.log_full), (Some(0), None, None));
         assert_eq!(cmd.bytes().unwrap(), LOG_MAX);
         std::fs::remove_dir_all(&path).unwrap();

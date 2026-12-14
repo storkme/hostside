@@ -15,7 +15,7 @@ pub enum Line {
     Console { data: String },
     /// A console's last line: whether its start was dropped.
     Cut { cut: bool },
-    Exit { code: Option<i64>, duration_ms: Option<u64>, timed_out: bool },
+    Exit { code: Option<i64>, duration_ms: Option<u64>, timed_out: bool, capped: bool },
     Error { code: String, message: String },
     /// A line of a shape this client does not know: passed over.
     Other,
@@ -43,6 +43,7 @@ pub fn parse(line: &[u8]) -> Line {
             code: v.get("exit_code").and_then(Value::as_i64),
             duration_ms: v.get("duration_ms").and_then(Value::as_u64),
             timed_out: v.get("timed_out").and_then(Value::as_bool).unwrap_or(false),
+            capped: v.get("capped").and_then(Value::as_bool).unwrap_or(false),
         };
     }
     Line::Other
@@ -78,7 +79,7 @@ impl Splitter {
 /// How a stream ended.
 #[derive(Debug, PartialEq)]
 pub enum End {
-    Exit { code: Option<i64>, duration_ms: Option<u64>, timed_out: bool },
+    Exit { code: Option<i64>, duration_ms: Option<u64>, timed_out: bool, capped: bool },
     Error { code: String, message: String },
     /// A console's last line.
     Cut(bool),
@@ -94,15 +95,15 @@ pub const EXIT_FAILED: i32 = 255;
 /// stderr, if anything.
 pub fn outcome(end: &End) -> (i32, Option<String>) {
     match end {
-        End::Exit { code: Some(c), timed_out: false, .. } => {
-            (if (0..=255).contains(c) { *c as i32 } else { EXIT_FAILED }, None)
+        End::Exit { code: Some(c), timed_out: false, capped, .. } => {
+            (if (0..=255).contains(c) { *c as i32 } else { EXIT_FAILED }, capped.then(|| "output past the cap was not kept".into()))
         }
-        End::Exit { code, timed_out: true, .. } => {
+        End::Exit { code, timed_out: true, capped, .. } => {
             let code = code.map(|c| c.to_string()).unwrap_or_else(|| "none".into());
-            (EXIT_TIMED_OUT, Some(format!("the command reached its timeout and was killed (its exit code: {code})")))
+            (EXIT_TIMED_OUT, Some(format!("the command reached its timeout and was killed (its exit code: {code}){}", if *capped { "; output past the cap was not kept" } else { "" })))
         }
-        End::Exit { code: None, .. } => {
-            (EXIT_NOT_STARTED, Some("the command could not be started in the sandbox (no exit code)".into()))
+        End::Exit { code: None, capped, .. } => {
+            (EXIT_NOT_STARTED, Some(format!("the command could not be started in the sandbox (no exit code){}", if *capped { "; output past the cap was not kept" } else { "" })))
         }
         End::Error { code, message } => (EXIT_FAILED, Some(format!("{code}: {message}"))),
         // No command's stream ends so: one that does is no command's.
@@ -124,7 +125,7 @@ pub async fn follow(body: hyper::body::Incoming, mut each: impl FnMut(&Line, &[u
         let l = parse(&raw);
         each(&l, &raw);
         match l {
-            Line::Exit { code, duration_ms, timed_out } => *end = Some(End::Exit { code, duration_ms, timed_out }),
+            Line::Exit { code, duration_ms, timed_out, capped } => *end = Some(End::Exit { code, duration_ms, timed_out, capped }),
             Line::Error { code, message } => *end = Some(End::Error { code, message }),
             Line::Cut { cut } => *end = Some(End::Cut(cut)),
             _ => {}
@@ -161,15 +162,15 @@ mod tests {
         assert_eq!(parse(br#"{"stream":"stderr","data":"\u00e9"}"#), Line::Out { stderr: true, data: "\u{e9}".into() });
         assert_eq!(
             parse(br#"{"exit_code":3,"duration_ms":12}"#),
-            Line::Exit { code: Some(3), duration_ms: Some(12), timed_out: false }
+            Line::Exit { code: Some(3), duration_ms: Some(12), timed_out: false, capped: false }
         );
         assert_eq!(
             parse(br#"{"exit_code":137,"duration_ms":5000,"timed_out":true}"#),
-            Line::Exit { code: Some(137), duration_ms: Some(5000), timed_out: true }
+            Line::Exit { code: Some(137), duration_ms: Some(5000), timed_out: true, capped: false }
         );
         assert_eq!(
             parse(br#"{"exit_code":null,"duration_ms":1}"#),
-            Line::Exit { code: None, duration_ms: Some(1), timed_out: false }
+            Line::Exit { code: None, duration_ms: Some(1), timed_out: false, capped: false }
         );
         assert_eq!(
             parse(br#"{"error":{"code":"broker_stream_cap","message":"the stream reached its cap"}}"#),
@@ -196,9 +197,13 @@ mod tests {
 
     #[test]
     fn outcomes() {
-        let exit = |c: Option<i64>, t: bool| End::Exit { code: c, duration_ms: Some(1), timed_out: t };
+        let exit = |c: Option<i64>, t: bool| End::Exit { code: c, duration_ms: Some(1), timed_out: t, capped: false };
         assert_eq!(outcome(&exit(Some(0), false)), (0, None));
         assert_eq!(outcome(&exit(Some(3), false)), (3, None));
+        let capped = End::Exit { code: Some(3), duration_ms: Some(1), timed_out: false, capped: true };
+        assert_eq!(outcome(&capped), (3, Some("output past the cap was not kept".into())));
+        let timed_capped = End::Exit { code: Some(137), duration_ms: Some(1), timed_out: true, capped: true };
+        assert!(outcome(&timed_capped).1.unwrap().contains("output past the cap was not kept"));
         assert_eq!(outcome(&exit(Some(137), false)), (137, None));
         assert_eq!(outcome(&exit(Some(300), false)).0, EXIT_FAILED);
         let (st, msg) = outcome(&exit(Some(137), true));

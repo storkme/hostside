@@ -504,7 +504,7 @@ fn run_program(f: FakeRef, vm: String, at: At) {
             b["oom"] = serde_json::json!(true);
         }
         if with_cmd(&f, &vm, &at, |c| c.capped).unwrap_or(false) {
-            b = serde_json::json!({ "exit_code": 137, "signal": "SIGKILL", "capped": true, "ended_ms": t });
+            b["capped"] = serde_json::json!(true);
         }
         b
     };

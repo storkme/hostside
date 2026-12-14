@@ -91,14 +91,12 @@ pub mod outcome {
     pub const SIGNAL: &str = "signal";
     /// The guest's OOM killer killed while it ran.
     pub const OOM: &str = "oom";
-    /// Its log reached the agent's cap, and it was killed.
-    pub const CAPPED: &str = "capped";
     /// The guest ended under it, or its record could not be had.
     pub const LOST: &str = "lost";
     /// The agent could not spawn it.
     pub const SPAWN_FAILED: &str = "spawn_failed";
 
-    pub const ALL: [&str; 7] = [OK, NONZERO, SIGNAL, OOM, CAPPED, LOST, SPAWN_FAILED];
+    pub const ALL: [&str; 6] = [OK, NONZERO, SIGNAL, OOM, LOST, SPAWN_FAILED];
 }
 
 /// The proxy's refusal words, closed (docs/runner.md, *Refusal words*): the
@@ -151,15 +149,13 @@ pub const OTHERS: &str = "(others)";
 pub const NAMES_MAX: usize = 257;
 
 /// A command's end, by the table's record: the first that holds of lost,
-/// oom, capped, a signal, an exit code (0 or not); none of them is a command
+/// oom, a signal, an exit code (0 or not); none of them is a command
 /// the agent could not spawn.
 pub fn outcome_of(c: &CmdRow) -> &'static str {
     if c.status == "lost" {
         outcome::LOST
     } else if c.oom {
         outcome::OOM
-    } else if c.capped {
-        outcome::CAPPED
     } else if c.signal.is_some() {
         outcome::SIGNAL
     } else {
@@ -476,7 +472,8 @@ mod tests {
         assert_eq!(outcome_of(&cmd("finished", Some(3), None, false, false)), outcome::NONZERO);
         assert_eq!(outcome_of(&cmd("finished", Some(137), Some("SIGKILL"), false, false)), outcome::SIGNAL);
         assert_eq!(outcome_of(&cmd("finished", Some(137), Some("SIGKILL"), true, false)), outcome::OOM);
-        assert_eq!(outcome_of(&cmd("finished", Some(143), Some("SIGTERM"), false, true)), outcome::CAPPED);
+        assert_eq!(outcome_of(&cmd("finished", Some(0), None, false, true)), outcome::OK);
+        assert_eq!(outcome_of(&cmd("finished", Some(143), Some("SIGTERM"), false, true)), outcome::SIGNAL);
         assert_eq!(outcome_of(&cmd("lost", None, None, false, false)), outcome::LOST);
         assert_eq!(outcome_of(&cmd("finished", None, None, false, false)), outcome::SPAWN_FAILED);
         let end = command_end(&cmd("finished", Some(3), None, false, false));

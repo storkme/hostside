@@ -123,11 +123,12 @@ async fn sandboxes_commands_and_refusals() {
     let lines: Vec<Value> = o.stdout.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     assert_eq!(lines.last().unwrap()["exit_code"], json!(3), "{o:?}");
 
-    // Past the stream's byte cap (4 KiB here): the error line, said, and 255.
+    // Past the stream's byte cap (4 KiB here): a warning and the command's exit.
     program(&h, "loud", Program::Instant { stderr: vec![], stdout: vec![vec![b'x'; 8192]], exit: 0 });
     let o = hs(&sock, &["run", &name, "loud"]).await;
-    assert_eq!(o.code, 255, "{o:?}");
-    assert!(o.stderr.contains("broker_stream_cap"), "{o:?}");
+    assert_eq!(o.code, 0, "{o:?}");
+    assert_eq!(o.stderr.lines().count(), 1, "{o:?}");
+    assert!(o.stderr.contains("output past the cap was not kept"), "{o:?}");
 
     // A command that reaches its timeout: said, and 124.
     program(&h, "forever", Program::Never);
@@ -144,6 +145,12 @@ async fn sandboxes_commands_and_refusals() {
     assert!(o.stdout.starts_with("ID") && o.stdout.contains(&id), "{o:?}");
     let o = hs(&sock, &["logs", &name, &id]).await;
     assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (3, "to stdout\n", "to stderr\n"), "{o:?}");
+    h.fake.lock().unwrap().capped_next = true;
+    let capped = hs(&sock, &["run", &name, "--detach", "prog"]).await;
+    let capped_id = capped.stdout.trim();
+    let capped_log = hs(&sock, &["logs", &name, capped_id]).await;
+    assert_eq!(capped_log.code, 3, "{capped_log:?}");
+    assert!(capped_log.stderr.contains("output past the cap was not kept"), "{capped_log:?}");
     let o = hs(&sock, &["cmds", &name, &id]).await;
     assert!(o.stdout.contains("exit code") && o.stdout.contains('3'), "{o:?}");
     let o = hs(&sock, &["run", &name, "--detach", "forever"]).await;

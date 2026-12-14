@@ -508,10 +508,10 @@ shapes:
 ```
 
 The last line is always either `{"exit_code", "duration_ms"}` or
-`{"error": {…}}` (for example `broker_stream_cap`). A stream that ends
+`{"error": {…}}`. A stream that ends
 without one of them broke. The exit line of a command that reached its
 `timeout_ms` has `"timed_out": true` besides (the key is there only when
-true; its meaning is the command object's, below). With `detach: true`, the response is
+true; its meaning is the command object's, below). The exit line has `"capped": true` when this stream's output was cut by either the broker stream cap or the agent log cap. On a command object, `capped` instead means its agent log was cut; a broker stream cap alone does not set it. With `detach: true`, the response is
 `{"id", "status": "running"}`, and the broker sends a `done` notice
 (action `cmd_finished`) when it ends. `GET …/commands/{id}/logs` uses the
 same line shapes: from the first byte, or the last `tail_bytes`; while the
@@ -549,7 +549,7 @@ or an escape sequence: a client joins lines before it strips.
 `finished`, `lost` (the guest ended under it, or its record could not be
 had). `exit_code` is null while it runs, when it is lost, and when the
 agent could not spawn it; a signal's exit is 128 + n, with `signal` its
-name. `capped`: its log reached the agent's 16 MiB cap and it was killed;
+name. `capped`: its log reached the agent's 16 MiB cap and later output was not kept; the command continues and its exit is its own;
 `log_full`: the workspace had no room for more of its log; `oom`: the
 guest's OOM killer killed while it ran. An ended command's object has
 `"timed_out": true` besides, only when true: the command was still running,
@@ -893,7 +893,7 @@ which may name a path of its host's, stays in the broker's log).
 | `broker_disk_full` | 507 | the workspace had no room for an upload |
 | `broker_internal` | 500 | a broker bug (or a call the runner refused as badly built) |
 | `broker_client_gone` | 499 (nobody receives it) | the client hung up while a call that only reads, or a create or resume waiting for room, was still waiting, so the call was dropped (*Long calls*, *Waiting for room*). It exists for the broker's log and `hostside_refusals_total`. |
-| `broker_stream_cap` | (none; a stream line) | the last line of a command or logs stream that hit `stream_byte_cap`, or of a command whose log reached the agent's cap. A command's own stream kills the command; a logs read ends and leaves the command running. See *Byte caps on streams*. |
+| `broker_stream_cap` | (none; a stream line) | the last line of a logs read that hit `stream_byte_cap`. The read ends and leaves the command running. See *Byte caps on streams*. |
 | `broker_resume_policy` | 409 | **reserved, never sent** since step 3: a resume's network needs no readback, as the proxy's list is the policy |
 
 `broker_quota`'s **`cap`** is a closed word: `running`, `persistent`,
@@ -1052,7 +1052,7 @@ back.
   recent commands and at most **256 MiB** of finished commands' logs, on the
   workspace (so they count against its disk), and prunes the oldest
   finished ones past either. A command's log holds at most 16 MiB of
-  output, at which the command is killed (`capped`). The table keeps every
+  output; at the cap logging stops (`capped`) and the command continues. The table keeps every
   command's object for the life of its sandbox; the logs of a pruned
   command are `broker_logs_gone` (410).
 - **Console retention** (HS-57): a sandbox's console is served for `[logs]
@@ -1076,15 +1076,16 @@ back.
 
 ### Byte caps on streams
 
-- **Command output and logs (ND-JSON):** at `stream_byte_cap`, the broker
-  writes one final line, `{"error":{"code":"broker_stream_cap","message":…}}`,
-  and ends the stream. On a command's own stream (`POST …/commands`, attached)
-  it also **kills the command** in the guest. A logs read (`GET
-  …/commands/{id}/logs`, or the daemon's log) ends the read and leaves the
-  command running. No `exit_code` line arrives either way, so clients treat the
-  marker as a failed read or command. A command whose log reached the agent's
-  own cap (16 MiB, the default `stream_byte_cap`) still ends the command, as
-  before.
+- **Command output (ND-JSON):** when the next output line would exceed
+  `stream_byte_cap`, the broker stops forwarding output and keeps reading until
+  the command ends. The command is not signalled. Its final exit line has
+  `"capped": true` when the stream cap or the agent's log cap was reached;
+  its exit code is the command's own. The cap counts encoded ND-JSON output
+  lines; the final exit line is sent beyond it.
+- **Logs reads (ND-JSON):** at `stream_byte_cap`, the broker ends the read
+  with `{"error":{"code":"broker_stream_cap","message":…}}` and leaves
+  the command or daemon running. A read of a command whose agent log reached
+  its cap ends with its exit line and `"capped": true`.
 - **A console** is not held to `stream_byte_cap`: it is at most the
   runner's `console_keep_bytes`.
 - **File reads:** over the cap, the response body is aborted mid-transfer, so
@@ -3239,9 +3240,9 @@ word wins: a stop that finds the guest ended by its deadline is a
 `hostside_commands_total{client,outcome}` counts each command's end
 once, whoever records it first (its stream, a wait, the watcher, a stop),
 by a closed `outcome`, every one at 0 for every client from the start: the
-first that holds of `lost` (the guest ended under it), `oom`, `capped`,
+first that holds of `lost` (the guest ended under it), `oom`,
 `signal` (a kill, a timeout), then `ok` (exit 0) or `nonzero`, and
-`spawn_failed` (the agent could not spawn it).
+`spawn_failed` (the agent could not spawn it). `hostside_commands_capped_total{client}` counts commands whose agent log reached its cap, once at their end, independently of their outcome. `hostside_stream_truncated_total{client,op="cmd"}` counts a cut command stream once whether the broker stream cap or agent log cap cut it.
 
 `hostside_proxy_refusals_total{client,word}` sums the refusals in each
 ledgered session's names (*The audit*) by the proxy's closed refusal word

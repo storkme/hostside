@@ -418,10 +418,9 @@
       "content_type": "application/x-ndjson",
       "ndjson": [
         {
-          "error": {
-            "code": "broker_stream_cap",
-            "message": "output cut at 4096 bytes; the command was killed"
-          }
+          "capped": true,
+          "duration_ms": 12,
+          "exit_code": 3
         }
       ],
       "status": 200

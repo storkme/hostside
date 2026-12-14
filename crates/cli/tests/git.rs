@@ -124,14 +124,13 @@ async fn a_long_stdout_comes_back_whole_over_the_api() {
     assert_eq!(e.stdout.len(), 24 * 64 * 1024 + 8);
     assert!(e.stdout.as_bytes().starts_with(&[b'a'; 64 << 10]) && e.stdout.ends_with("the end\n"), "{} bytes", e.stdout.len());
     assert_eq!(e.stdout.as_bytes()[23 * 64 * 1024], b'x', "the last frame's byte");
-    // Over the broker's cap: the broker kills the command and says so on the stream; the
-    // call is one sent and not answered, with the broker's words.
+    // Over the broker's cap: the command finishes, but the answer is incomplete.
     let over: Vec<Vec<u8>> = vec![vec![b'z'; 64 << 10]; 65];
     program(&h, "git", Program::Instant { stderr: vec![], stdout: over, exit: 0 });
     let r = sb.git(&["rev-list", "--all"])
         .await;
     match r {
-        Err(Error::Unanswered(e)) => assert!(e.to_string().contains("broker_stream_cap"), "{e}"),
+        Err(Error::Unanswered(e)) => assert!(e.to_string().contains("output past the cap was not kept"), "{e}"),
         other => panic!("{other:?}"),
     }
 }

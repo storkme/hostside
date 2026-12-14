@@ -108,6 +108,8 @@ Every capability:
 
 A ceiling that leaves `per_minute` out, and is not one of those written whole as before, therefore has a minute's limit. `hostside-gateway --check-config` says it in one line per capability, after its rules hold and before the `ok:` line: `capabilities."<name>": ceiling in force: per_day = 50, per_minute = 5, concurrent = 2, body_max_bytes = 65536, response_max_bytes = 1048576, max_secs = 600; from the http_route default: per_day, per_minute, concurrent, body_max_bytes, response_max_bytes, max_secs` (a push's key is named `pack_max_bytes`; `none` when nothing took the default, and `per_minute = none` for a ceiling written whole as before 2026-12-06, without it).
 
+**Whose count each limit is.** `per_day` is one number for the client and the capability: every sandbox of the client spends it, so jobs run side by side use up one day together. `concurrent` and `per_minute` are counted for each sandbox by itself. The table under *Limits* below says where each is kept.
+
 `kind = "backend"` (upstream: `unix`): a call to a tool on this host.
 
 | key | |
@@ -586,7 +588,7 @@ two lists together. (`budget` is the broker's too; nothing says it yet.)
 |---|---|---|---|
 | `concurrent` | sandbox (by name) and capability; host caller and capability | memory | taken before a request body is read |
 | `per_minute` | the same | memory | a sliding 60 s. A call these two limits refuse is not counted, nor one refused before them (a body whose `Content-Length` is over its limit); one that passes them and is refused later (a chunked body over its limit, a push that names a ref it may not write) is. Keyed by the sandbox's name, not its session: stopping and resuming does not start a new minute |
-| `per_day` | **client** and capability | `daily_usage` in the database | the UTC day. Read and raised in one step by the store's one thread, last of all before the call is sent on; a store that cannot answer refuses |
+| `per_day` | **client** and capability | `daily_usage` in the database | the UTC day. Read and raised in one step by the store's one thread, last of all before the call is sent on; a store that cannot answer refuses, with the same `quota` answer, and says so in the log (*A day's count that could not be taken*, below) |
 
 A restart of the gateway forgets the first two and keeps the third
 (`K-22`). **The day counts calls the gateway set out to send**: a request
@@ -1628,7 +1630,7 @@ its day's unit, refused or not: there are no more of those in a day than
 8192 rows waiting to be written, or the database refusing the write) is
 an error in the log, `audit rows were not kept`, with a closed `reason`
 (`queue_full`, `write_failed`) and how many, at most one line every ten
-seconds; there is no metric for it yet. `hostside-gateway audit
+seconds; there is no metric for it yet. **A day's count that could not be taken** (the store's queue full, the database refusing the write, or the store's thread gone) refuses the call with `quota`, the answer a used-up day gets, so the caller cannot tell the two apart. The log can: an error line, `a day's count could not be taken, and the call was refused as if its day were used up`, with a closed `reason` (`queue_full`, `write_failed`, `store_gone`), the `client` and `capability` of the call that made the line due (names from the config), and how many since the last line and since the start, at most one line every ten seconds for each reason. A day that is used up writes no such line. `hostside-gateway audit
 --config PATH [--client A] [--sandbox S] [--hours N] [--limit N]` prints
 the rows, control characters escaped.
 

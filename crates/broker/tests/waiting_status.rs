@@ -75,8 +75,17 @@ async fn a_claimed_running_place_wakes_the_next_waiter_and_is_not_status_waiting
     h.fake.lock().unwrap().limits.slots = 2;
     h.stop("chatbot-b", &occupant).await;
 
-    let waiting = waiting_of(&h, "assistant").await;
-    assert!(!waiting.iter().any(|w| w["kind"] == "create"), "a claimed running place is not waiting: {waiting:?}");
+    // The stop only wakes the head. It is listed as waiting until its own
+    // attempt has had the runner make its guest, which is after the stop has
+    // answered: so the listing is read until the call is gone from it, not
+    // once. (Read once, it failed when the machine was busy.)
+    let mut waiting = waiting_of(&h, "assistant").await;
+    let until = tokio::time::Instant::now() + Duration::from_secs(5);
+    while waiting.iter().any(|w| w["kind"] == "create") && tokio::time::Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        waiting = waiting_of(&h, "assistant").await;
+    }
+    assert!(!waiting.iter().any(|w| w["kind"] == "create"), "a call that has its place is not waiting: {waiting:?}");
     assert_eq!(first.await.unwrap().status, 201);
     let served = tokio::time::timeout(Duration::from_secs(2), second).await.unwrap().unwrap();
     assert_eq!(served.status, 201, "the capacity tail must be woken when the admitted head leaves its order");

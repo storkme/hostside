@@ -118,20 +118,33 @@ impl Lost {
     /// through here, and a log that is slow to take a line must hold up the
     /// one call that writes it and no other.
     fn one(&self) {
-        let total = self.total.fetch_add(1, Ordering::Relaxed) + 1;
-        let due = {
-            let mut unsaid = self.unsaid.lock().unwrap_or_else(|e| e.into_inner());
-            unsaid.0 += 1;
-            if unsaid.1.is_none_or(|at| at.elapsed() >= LOST_LINE_EVERY) {
-                let lost = unsaid.0;
-                *unsaid = (0, Some(Instant::now()));
-                Some(lost)
-            } else {
-                None
-            }
-        };
-        if let Some(lost) = due {
+        if let Some((lost, total)) = self.count() {
             tracing::error!(reason = self.reason, lost, total, "{}", self.what);
+        }
+    }
+
+    /// [`Lost::one`], with whose call it was on the line. Both are names
+    /// from the operator's own config, never a guest's words. A line is due
+    /// at most once every [`LOST_LINE_EVERY`], so it names the call that
+    /// made it due; the others since the last line are in `lost` alone.
+    fn one_for(&self, client: &str, capability: &str) {
+        if let Some((lost, total)) = self.count() {
+            tracing::error!(reason = self.reason, client, capability, lost, total, "{}", self.what);
+        }
+    }
+
+    /// Counts one, and says whether a line is due: how many since the last
+    /// line, and how many since the start.
+    fn count(&self) -> Option<(u64, u64)> {
+        let total = self.total.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut unsaid = self.unsaid.lock().unwrap_or_else(|e| e.into_inner());
+        unsaid.0 += 1;
+        if unsaid.1.is_none_or(|at| at.elapsed() >= LOST_LINE_EVERY) {
+            let lost = unsaid.0;
+            *unsaid = (0, Some(Instant::now()));
+            Some((lost, total))
+        } else {
+            None
         }
     }
 
@@ -144,8 +157,16 @@ impl Lost {
     }
 }
 
+/// Which of [`Store::lost_takes`] a failed take is counted in.
+const TAKE_QUEUE: usize = 0;
+const TAKE_WRITE: usize = 1;
+const TAKE_GONE: usize = 2;
+
 const ROWS_LOST: &str = "audit rows were not kept";
 const UNIT_LOST: &str = "a unit of a day's count, taken for a caller that left before the call was sent, was not given back";
+/// The caller is told `quota`, the word it is told when its day is used up:
+/// the count fails closed. This line is how an operator tells the two apart.
+const TAKE_LOST: &str = "a day's count could not be taken, and the call was refused as if its day were used up";
 
 #[derive(Clone)]
 pub struct Store {
@@ -158,6 +179,10 @@ pub struct Store {
     lost_write: Arc<Lost>,
     /// Units that could not be given back.
     lost_units: Arc<Lost>,
+    /// Calls refused because their day's unit could not be taken, though the
+    /// day was not known to be used up: the queue was full, the database did
+    /// not take the write, or the store's thread was gone.
+    lost_takes: [Arc<Lost>; 3],
 }
 
 /// A day's unit asked for and not yet heard of. Dropped unheard (its caller
@@ -222,15 +247,18 @@ impl Store {
         let conn = open_private(path)?;
         let (tx, rx) = mpsc::sync_channel::<Cmd>(QUEUE);
         let (lost_queue, lost_write, lost_units) = (Lost::new(ROWS_LOST, "queue_full"), Lost::new(ROWS_LOST, "write_failed"), Lost::new(UNIT_LOST, "store_failed"));
-        let (write, units) = (Arc::clone(&lost_write), Arc::clone(&lost_units));
-        std::thread::Builder::new().name("hostside-gateway-store".into()).spawn(move || run(conn, rx, &write, &units))?;
-        let store = Store { tx, retention_days, refusals: Default::default(), lost_queue, lost_write, lost_units };
+        let lost_takes = [Lost::new(TAKE_LOST, "queue_full"), Lost::new(TAKE_LOST, "write_failed"), Lost::new(TAKE_LOST, "store_gone")];
+        let (write, units, take_write) = (Arc::clone(&lost_write), Arc::clone(&lost_units), Arc::clone(&lost_takes[TAKE_WRITE]));
+        std::thread::Builder::new().name("hostside-gateway-store".into()).spawn(move || run(conn, rx, &write, &units, &take_write))?;
+        let store = Store { tx, retention_days, refusals: Default::default(), lost_queue, lost_write, lost_units, lost_takes };
         store.prune();
         Ok(store)
     }
 
     /// Takes one unit of `client`'s day for `cap` if fewer than `limit` are
-    /// taken. A store that cannot answer refuses: the quota fails closed.
+    /// taken. A store that cannot answer refuses: the quota fails closed, and
+    /// an error line says the refusal was the store's fault and not the
+    /// day's limit ([`TAKE_LOST`]).
     ///
     /// `true` is a unit taken and heard of. A caller that drops this future
     /// before it answers has taken nothing: a unit the store had already
@@ -242,11 +270,22 @@ impl Store {
         }
         let day = today();
         let (reply, rx) = oneshot::channel();
-        if self.tx.try_send(Cmd::Take { day, client: client.into(), cap: cap.into(), limit, reply }).is_err() {
+        if let Err(e) = self.tx.try_send(Cmd::Take { day, client: client.into(), cap: cap.into(), limit, reply }) {
+            let why = if matches!(e, mpsc::TrySendError::Full(_)) { TAKE_QUEUE } else { TAKE_GONE };
+            self.lost_takes[why].one_for(client, cap);
             return false;
         }
         let mut asked = Taking { store: self, rx, day, client, cap, heard: false };
-        let took = (&mut asked.rx).await.unwrap_or(false);
+        // No answer at all is the store's thread gone with the question in
+        // its queue. An answer of `false` is the limit, or a write the
+        // thread has already said failed.
+        let took = match (&mut asked.rx).await {
+            Ok(took) => took,
+            Err(_) => {
+                self.lost_takes[TAKE_GONE].one_for(client, cap);
+                false
+            }
+        };
         asked.heard = true;
         took
     }
@@ -339,7 +378,7 @@ impl Store {
         if self.tx.send(Cmd::Flush(reply)).is_ok() {
             let _ = rx.blocking_recv();
         }
-        for lost in [&self.lost_queue, &self.lost_write, &self.lost_units] {
+        for lost in [&self.lost_queue, &self.lost_write, &self.lost_units].into_iter().chain(&self.lost_takes) {
             lost.say_the_rest();
         }
     }
@@ -352,7 +391,7 @@ fn give_back(conn: &Connection, day: i64, client: &str, cap: &str, lost: &Lost) 
     }
 }
 
-fn run(conn: Connection, rx: mpsc::Receiver<Cmd>, lost_write: &Lost, lost_units: &Lost) {
+fn run(conn: Connection, rx: mpsc::Receiver<Cmd>, lost_write: &Lost, lost_units: &Lost, lost_take: &Lost) {
     for cmd in rx {
         match cmd {
             Cmd::Take { day, client, cap, limit, reply } => {
@@ -363,7 +402,10 @@ fn run(conn: Connection, rx: mpsc::Receiver<Cmd>, lost_write: &Lost, lost_units:
                         params![day, client, cap, limit.min(i64::MAX as u64) as i64],
                     )
                     .map(|n| n == 1)
-                    .unwrap_or(false);
+                    .unwrap_or_else(|_| {
+                        lost_take.one_for(&client, &cap);
+                        false
+                    });
                 // Nobody to tell: the caller hung up while this was asked, so the
                 // call was never sent and nothing will say the unit was taken.
                 if reply.send(took).is_err() && took {
@@ -676,6 +718,58 @@ mod tests {
         let seen = seen.lock().unwrap();
         assert!(seen.len() >= 2 && seen.iter().all(|free| *free), "{seen:?}");
         assert_eq!(lost.total.load(Ordering::Relaxed), 2);
+    }
+
+    /// A day's count the database does not take refuses the call as a
+    /// used-up day does, and is counted as the store's fault. A day that is
+    /// used up is not.
+    #[tokio::test]
+    async fn a_count_the_database_did_not_take_is_counted_as_the_stores_fault() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.db");
+        let store = Store::open(&path, 30).unwrap();
+        let faults = |s: &Store| s.lost_takes.iter().map(|l| l.total.load(Ordering::Relaxed)).collect::<Vec<_>>();
+        assert!(store.take("agent-a", "a.read", 1).await);
+        assert!(!store.take("agent-a", "a.read", 1).await, "the day is used up");
+        assert!(!store.take("agent-a", "zero", 0).await, "a limit of none");
+        assert_eq!(faults(&store), [0, 0, 0], "a used-up day is no fault of the store");
+
+        Connection::open(&path).unwrap().execute_batch("DROP TABLE daily_usage").unwrap();
+        assert!(!store.take("agent-b", "a.read", 5).await, "the count fails closed");
+        assert_eq!(faults(&store)[TAKE_WRITE], 1);
+        assert_eq!(faults(&store), [0, 1, 0]);
+    }
+
+    #[test]
+    fn the_line_for_a_count_not_taken_names_the_client_and_the_capability() {
+        #[derive(Clone, Default)]
+        struct Lines(Arc<Mutex<Vec<u8>>>);
+        impl io::Write for Lines {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (lines, lost) = (Lines::default(), Lost::new(TAKE_LOST, "write_failed"));
+        let out = lines.clone();
+        let log = tracing_subscriber::fmt().with_ansi(false).with_writer(move || out.clone()).finish();
+        tracing::subscriber::with_default(log, || {
+            lost.one_for("agent-a", "model.messages"); // The first is a line.
+            lost.one_for("agent-b", "a.read"); // The next, within the ten seconds, is counted only,
+            lost.say_the_rest(); // and is said at the end, by its count.
+        });
+        let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+        let said: Vec<&str> = text.lines().collect();
+        assert_eq!(said.len(), 2, "{text}");
+        for want in ["ERROR", TAKE_LOST, "reason=\"write_failed\"", "client=\"agent-a\"", "capability=\"model.messages\"", "lost=1", "total=1"] {
+            assert!(said[0].contains(want), "{want}: {text}");
+        }
+        assert!(said[1].contains("lost=1") && said[1].contains("total=2") && !said[1].contains("agent-b"), "{text}");
     }
 
     /// A blocking task that does not return (a lookup the resolver never

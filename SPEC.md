@@ -321,7 +321,7 @@ bodies noted.
 | PUT | `/v1/sandboxes/{name}/grants` | `{"grants": ["<name>"…]}` or `{"grant_set": "<name>"}`, and optionally `narrow` (see *Narrowing a grant's scope*) | the sandbox object; see *Capabilities* |
 | PUT | `/v1/sandboxes/{name}/protected` | `{"protected": true}` or `{"protected": false}` | the sandbox object; see *Protected sandboxes* |
 | PUT | `/v1/sandboxes/{name}/files?cwd=<dir>` | tar.gz body, ≤ 32 MiB: directories, regular files and symlinks that stay inside (`git archive`'s own tar is taken; docs/engine.md, *files_put*) | 204; refused while the profile is allow-all |
-| GET | `/v1/sandboxes/{name}/files?path=<p>&cwd=<dir>` | | the file's bytes (`application/octet-stream`) |
+| GET | `/v1/sandboxes/{name}/files?path=<p>&cwd=<dir>` | | the file's bytes (`application/octet-stream`). A file over 64 MiB is refused before a byte with `broker_too_large` (413). A smaller one that is over `stream_byte_cap` (16 MiB by default) has its body aborted mid-transfer (*Byte caps on streams*) |
 | POST | `/v1/sandboxes/{name}/commands` | see *Commands* | an ND-JSON stream, or `{"id", "status"}` when `detach` |
 | POST | `/v1/sandboxes/{name}/stream` | `Upgrade: hostside-stream`; `?unix=<path>` or `?port=<n>` | 101 and a raw bidirectional byte stream; see *Stream* |
 | GET | `/v1/sandboxes/{name}/commands` | | `{"commands": [command…]}`, newest first |
@@ -1204,7 +1204,11 @@ exempt*), and a client's uploads are refused only when that is switched on
 - **Uploads:** every upload is scanned, whichever way its client's
   `uploads_secret_check` is set. To scan one, the broker gunzips it with a
   cap on the **decompressed** size as well as the 32 MiB upload size, so a
-  gzip bomb is refused rather than expanded.
+  gzip bomb is refused rather than expanded. The scan reads the unpacked
+  tar as bytes: each file's contents and the names in the tar's headers. It
+  does not open a file that is itself compressed or encoded (a zip, a
+  `tar.gz` inside the upload, base64 text), so a shape inside one is not
+  seen.
 - **What a refusal says:** the kind of secret by a plain name ("a GitHub
   token", "a private key", "credentials in a URL", an operator's own pattern
   as "a pattern from secret_patterns_extra"), and for an upload the path of

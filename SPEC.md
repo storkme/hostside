@@ -1269,6 +1269,7 @@ holds a made-up credential in a test fixture or a page of documentation (a
 URL with a password on `example.com`, `Bearer your-token-here`), the check
 cannot tell it from a real one, and one such line would refuse the whole
 upload.
+The scan reads each file's bytes as uploaded; it does not unpack compressed or packed content within a file.
 
 - **Off (`false`, the default):** an upload is not refused for a secret
   shape. Nothing is stripped either: the files go in as they were sent, and

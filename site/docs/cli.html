@@ -126,7 +126,9 @@ GiB, durations as <code>4m30s</code>, times as how long ago or how soon. <code>-
 the broker's JSON as it came instead (for <code>run</code>, <code>logs</code> and <code>console</code>, its
 ND-JSON lines), and on a refusal also prints the broker's error body on stdout
 (<code>environment build</code> prints one object of its own for every failure but a
-usage error, <em>environment build</em>).</p>
+usage error, <em>environment build</em>; <code>git push</code> and <code>git fetch</code> print one of
+their own on success too, and a broker's refusal is still the broker's own
+answer, <em>git push</em>).</p>
 <p>A refusal is one line on stderr, the broker's code and message, with its
 extra fields and the HTTP status:</p>
 <pre tabindex="0"><code>hostside: broker_quota: the client's running cap is reached (cap: running, scope: client) [HTTP 403]
@@ -135,7 +137,7 @@ hostside: broker_grant_refused: the grant "git.push" was refused: unknown_capabi
 <p>The second is a create whose grant the host's gateway refused: <code>grant</code> is
 one the create named, <code>word</code> the gateway's reason or <code>unavailable</code> (the
 runner has no capability setup), and the message carries a short gloss.</p>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th>exit</th><th>when</th></tr></thead><tbody><tr><td>0</td><td>done</td></tr><tr><td>1</td><td>the broker refused, or could not be reached: every command but an attached <code>run</code>, <code>logs</code> and <code>shell</code>, which exit 255 for it (<code>forward</code>: its listener could not be set up; <code>console</code>: also a stream that broke; <code>environment build</code>: 4 where what a create or the save did is not known, below)</td></tr><tr><td>2</td><td>a usage error (<code>environment build</code>: also the recipe refused)</td></tr><tr><td>the command's own</td><td><code>run</code>, <code>logs</code> and <code>shell</code> exit with the command's exit status (<code>shell</code>: 128 + n for a command ended by signal n)</td></tr><tr><td>124</td><td><code>run</code> or <code>logs</code>: the command reached its timeout and was killed</td></tr><tr><td>127</td><td><code>run</code> or <code>logs</code>: the command could not be started (no exit code); <code>shell</code>: the image has no <code>/usr/local/bin/hostside-pty</code></td></tr><tr><td>3, 4</td><td><code>environment build</code>: a command of the build ended without success (3), or what a create or the save did is not known (4); <em>environment build</em>, below</td></tr><tr><td>129, 131, 143</td><td><code>shell</code>: hostside itself was ended by SIGHUP (or the local terminal's input ended), SIGQUIT or SIGTERM, before the session opened or during it; the shell there was hung up</td></tr><tr><td>130</td><td><code>run</code>: interrupted by Ctrl-C (the command was sent SIGTERM); <code>shell</code>: ended by SIGINT, as above; <code>environment build</code>: Ctrl-C, SIGTERM or SIGHUP</td></tr><tr><td>255</td><td>an attached <code>run</code>, <code>logs</code> and <code>shell</code>: hostside, the broker or the stream failed (as ssh does): no socket, a refusal before the stream, an error line on the stream, a stream that broke; <code>shell</code> also when it disconnected (<code>~.</code>)</td></tr></tbody></table></div>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>exit</th><th>when</th></tr></thead><tbody><tr><td>0</td><td>done</td></tr><tr><td>1</td><td>the broker refused, or could not be reached: every command but an attached <code>run</code>, <code>logs</code> and <code>shell</code>, which exit 255 for it (<code>forward</code>: its listener could not be set up; <code>console</code>: also a stream that broke; <code>environment build</code>: 4 where what a create or the save did is not known, below; <code>git push</code> and <code>git fetch</code>: also a refusal of hostside's own, <em>git push</em>, below)</td></tr><tr><td>2</td><td>a usage error (<code>environment build</code>: also the recipe refused; <code>git push</code>: <code>--history</code> out of range)</td></tr><tr><td>the command's own</td><td><code>run</code>, <code>logs</code> and <code>shell</code> exit with the command's exit status (<code>shell</code>: 128 + n for a command ended by signal n)</td></tr><tr><td>124</td><td><code>run</code> or <code>logs</code>: the command reached its timeout and was killed</td></tr><tr><td>127</td><td><code>run</code> or <code>logs</code>: the command could not be started (no exit code); <code>shell</code>: the image has no <code>/usr/local/bin/hostside-pty</code></td></tr><tr><td>3, 4</td><td><code>environment build</code>: a command of the build ended without success (3), or what a create or the save did is not known (4); <em>environment build</em>, below. <code>git push</code> and <code>git fetch</code>: git failed, locally or in the sandbox, with the end of its output (3); <code>git push</code>: a call was sent and not answered once anything may have changed (the upload, the update), so what the sandbox holds is not known (4), and the line says how to look, <code>hostside run BOX git -C /work/sandbox log -1</code>; <code>git fetch</code> never exits 4; <em>git push</em>, below</td></tr><tr><td>129, 131, 143</td><td><code>shell</code>: hostside itself was ended by SIGHUP (or the local terminal's input ended), SIGQUIT or SIGTERM, before the session opened or during it; the shell there was hung up</td></tr><tr><td>130</td><td><code>run</code>: interrupted by Ctrl-C (the command was sent SIGTERM); <code>shell</code>: ended by SIGINT, as above; <code>environment build</code>: Ctrl-C, SIGTERM or SIGHUP; <code>git push</code> and <code>git fetch</code>: Ctrl-C, SIGTERM or SIGHUP, stopped between two of their steps (a second ends at once)</td></tr><tr><td>255</td><td>an attached <code>run</code>, <code>logs</code> and <code>shell</code>: hostside, the broker or the stream failed (as ssh does): no socket, a refusal before the stream, an error line on the stream, a stream that broke; <code>shell</code> also when it disconnected (<code>~.</code>)</td></tr></tbody></table></div>
 <p>Durations are <code>90</code> (seconds), <code>500ms</code>, <code>30s</code>, <code>10m</code>, <code>2h</code>, <code>1h30m</code>, <code>2d</code>.
 Sizes are <code>512M</code>, <code>512MiB</code>, <code>2G</code>, <code>1.5GiB</code> (all 1024-based); for <code>--mem</code> and
 <code>--disk</code> a bare number is MiB. Sizes are shown in MiB and GiB.</p>
@@ -737,6 +739,272 @@ hostside environment build rust-web ./env/rust-web --if-changed --json <span cla
 ledgered to your client, takes one of your kept places until the <code>PUT</code>
 takes it (<code>max_persistent</code>), and must fit one session (<code>timeout</code>) and its
 profile's open limit (recipes.md, <em>The setup script</em>).</p>
+<p><strong><code>git push BOX [&lt;refspec&gt;]</code></strong>, <strong><code>git fetch BOX [&lt;refspec&gt;]</code></strong>: the
+sandbox's <code>/work/sandbox</code> as a git remote. <code>push</code> puts a commit of your local
+repository into a branch of the sandbox's repository; <code>fetch</code> brings one of
+the sandbox's branches back into a local branch of yours. Each does what
+the git command of its name does, and where git refuses, it refuses with
+git's reason and says what to do instead; what git can do and these cannot
+(a forced push, a delete, a tag) is refused by name, never done another
+way, and nothing is accepted and then ignored. <code>-C PATH</code> sits on <code>git</code>, as
+<code>git -C PATH</code> does: the local repository, where its <code>.git</code> is or a
+directory under it (a linked worktree works, and a bare one); without it,
+the repository of the current directory, and a directory outside any
+repository is refused. The socket is looked for first, as for every
+command. Neither command touches your working tree, index or <code>HEAD</code>, and
+no hook runs on either side: every git they run, yours and the sandbox's,
+has <code>core.hooksPath=/dev/null</code>, and yours also with none of your global or
+system configuration and none of your <code>GIT_*</code> variables. A fetch writes
+nothing in the sandbox: no ref, no index, no object, no file; what it needs
+there it does in a temporary directory under <code>/tmp</code>, removed afterwards.
+Both need git 2.32 or later on both sides and refuse an older one by name.
+<code>BOX</code> is one of your running sandboxes, and the broker's refusals are
+passed on as every command does (<em>Output and exit status</em>).</p>
+<pre tabindex="0"><code class="language-sh"><span class="hl-var">box</span><span class="hl-punct">=</span><span class="hl-punct">$(</span>hostside new --task review<span class="hl-punct">)</span>
+hostside git push <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span>              <span class="hl-comment"># the current branch, under its own name, into a new sandbox</span>
+hostside run <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span> -- sh -c <span class="hl-string">'cd /work/sandbox &amp;&amp; echo fixed &gt; fix.txt &amp;&amp; git add -A &amp;&amp; git commit -q -m "fix"'</span>
+hostside git fetch <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span>             <span class="hl-comment"># the sandbox's HEAD into hostside/$box</span>
+git log -p main..hostside/<span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span>      <span class="hl-comment"># what the agent committed</span>
+hostside cp notes.md <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span>:/work/sandbox/
+hostside git fetch <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span> --uncommitted   <span class="hl-comment"># notes.md too, uncommitted, as one commit on top</span>
+</code></pre>
+<h3 id="git-push">git push</h3>
+<p><code>hostside git push BOX [&lt;refspec&gt;] [--history N] [--json]</code> puts one commit
+of your local repository into a branch of the sandbox's repository at
+<code>/work/sandbox</code>, as <code>git push</code> does with the sandbox as the remote. The
+checks on your side come first (git's version, the repository, the
+refspec), so nothing is sent while one fails; then the sandbox's, before
+anything is uploaded; the update itself is made by git, in the sandbox.
+The local working tree's uncommitted changes are not pushed and not
+mentioned.</p>
+<p>The refspec is git's <code>[&lt;src&gt;][:&lt;dst&gt;]</code>. With none, git's
+<code>push.default=current</code>: the current branch, under its own name.</p>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>refspec</th><th>the commit</th><th>the branch in the sandbox</th></tr></thead><tbody><tr><td>nothing, or <code>HEAD</code></td><td><code>HEAD</code></td><td>the current branch's name. A detached <code>HEAD</code>, or one on a branch with no commit yet, is refused: <code>hostside git push BOX HEAD:&lt;branch&gt;</code> pushes it</td></tr><tr><td>a local branch, as <code>feature</code> or <code>refs/heads/feature</code></td><td>that branch</td><td>the same name</td></tr><tr><td>a name that is more than one ref (<code>dup</code>, a branch and a tag), with <code>:&lt;dst&gt;</code> or without</td><td>refused, as git: "<code>dup</code> matches more than one ref (refs/tags/dup, refs/heads/dup)"</td><td></td></tr><tr><td>a tag, a remote-tracking ref, a commit id, <code>HEAD~2</code>, any other rev alone</td><td></td><td>refused without <code>:&lt;dst&gt;</code>: "<code>v1</code> is a tag: tags are not pushed; <code>v1:&lt;branch&gt;</code> pushes its commit to a sandbox branch"; "<code>origin/main</code> is a remote-tracking ref, not a branch: give a destination, <code>origin/main:&lt;branch&gt;</code>"; "<code>HEAD~1</code> is not a branch here: give a destination, <code>HEAD~1:&lt;branch&gt;</code>"</td></tr><tr><td><code>&lt;src&gt;:&lt;dst&gt;</code></td><td><code>&lt;src&gt;</code> peeled to a commit, an annotated tag included (a tree or a blob is refused: "<code>HEAD^{tree}</code> is not a commit in the local repository")</td><td><code>&lt;dst&gt;</code>, a branch name or <code>refs/heads/&lt;name&gt;</code>; anything else under <code>refs/</code> is refused (<code>main:refs/tags/x</code>); the name is judged as <code>git check-ref-format refs/heads/&lt;name&gt;</code> judges it, so <code>@{-1}</code>, <code>a..b</code> and <code>x.lock</code> are refused, not expanded</td></tr><tr><td><code>:&lt;dst&gt;</code>, git's delete</td><td>refused: "<code>:main</code> would delete the sandbox's branch main: hostside does not delete branches there"</td><td></td></tr><tr><td><code>+&lt;src&gt;:&lt;dst&gt;</code>, <code>-f</code> or <code>--force</code></td><td>refused, before anything is sent: "a forced push is not supported: it would discard the sandbox's commits"</td><td></td></tr></tbody></table></div>
+<p>An empty refspec, or one with whitespace around it, is refused, as git
+refuses it; <code>main:</code> alone names no sandbox branch and is refused too.</p>
+<p>What is in <code>/work/sandbox</code> decides what happens, and is checked before
+anything is uploaded:</p>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th><code>/work/sandbox</code></th><th>result</th></tr></thead><tbody><tr><td>missing, or an empty directory</td><td>a <strong>first push</strong>: a new repository, <code>&lt;dst&gt;</code> its only branch, checked out, at the commit, with <code>--history N</code> commits behind it (shallow; the output says so and gives N)</td></tr><tr><td>not empty and no <code>.git</code></td><td>refused: "<code>/work/sandbox</code> is not empty and holds no repository", as <code>git clone</code> refuses it</td></tr><tr><td><code>.git</code> a file (a linked worktree's or a submodule's) or no repository, a bare repository, or a SHA-256 repository</td><td>refused, saying which</td></tr><tr><td>in a merge, a rebase (or an <code>am</code>), a cherry-pick, a revert or a bisect</td><td>refused, naming it: "the sandbox's repository is in a merge (MERGE_HEAD): end it there first, <code>hostside run BOX git -C /work/sandbox status</code>"</td></tr><tr><td><code>&lt;dst&gt;</code> at a commit your repository lacks, or one the pushed commit does not descend from</td><td>refused, as git's "fetch first": "the sandbox's <code>main</code> is at 1a2b3c4, a commit the local repository lacks: fetch first (<code>hostside git fetch BOX</code>)", or "<code>4d5e6f7</code> is not a fast-forward of the sandbox's <code>main</code> (its tip 1a2b3c4): fetch first (<code>hostside git fetch BOX</code>)"</td></tr><tr><td><code>&lt;dst&gt;</code> checked out there, and a tracked file changed, staged or not</td><td>refused: "<code>main</code> is checked out in /work/sandbox and 2 tracked files changed (staged or not): commit or stash them there first; nothing was changed". Untracked files do not count here</td></tr><tr><td><code>&lt;dst&gt;</code> checked out in a linked worktree of the sandbox's repository</td><td>refused: "<code>main</code> is checked out in a linked worktree of the sandbox's repository (PATH): hostside does not update a linked worktree"</td></tr><tr><td><code>&lt;dst&gt;</code> at the commit already</td><td>nothing changes: <code>Everything up-to-date</code>, exit 0</td></tr><tr><td><code>&lt;dst&gt;</code> missing (a new branch), or an ancestor of the commit</td><td>the update</td></tr></tbody></table></div>
+<p>The update, into a repository that is there: what the sandbox lacks of the
+commit's history is bundled (<code>&lt;commit&gt; --not &lt;bases&gt;</code>, the bases every tip
+of the sandbox's refs and every commit of its <code>.git/shallow</code> that your
+repository has), in a temporary repository outside yours, so a commit no
+ref names can be sent. The bundle goes up to a temporary path under <code>/tmp</code>
+in the sandbox, is fetched there into a temporary ref, and the branch is
+moved by git itself there (<code>git push . &lt;tmp-ref&gt;:refs/heads/&lt;dst&gt;</code>, under
+<code>receive.denyCurrentBranch=updateInstead</code>); then the temporary ref and
+file go. A commit the sandbox has already is not bundled. A shallow sandbox
+(one a first push made) cannot take a commit whose history forks beyond its
+boundary: refused, "the sandbox's history does not reach far enough for
+this commit: fetch first (<code>hostside git fetch</code>), or push a commit it
+reaches", nothing changed. As git does, an untracked file the update
+would overwrite refuses it, nothing changed, with git's own line
+(<code>Untracked working tree file 'new.txt' would be overwritten by merge</code>),
+and an ignored file at a path the update brings is replaced. A branch the
+sandbox's <code>HEAD</code> is on is checked out there and then; a new branch is made
+and not checked out, unless the sandbox's <code>HEAD</code> is unborn and names it (as
+<code>git init</code> leaves it), which git then checks out. The output's last line
+says which branch the sandbox has checked out, or that its <code>HEAD</code> is
+detached.</p>
+<p><code>--history N</code> is the first push's: 0 to 10000, 20 by default, as git's
+<code>--depth N+1</code>, so <code>0</code> is the commit alone. Given on a push into an
+existing repository it is refused, not ignored: "<code>--history</code> is for a first
+push, into an empty /work/sandbox: the sandbox's repository exists
+already". Out of range is a usage error.</p>
+<p>The first push: a shallow repository of the commit, made locally in a
+temporary bare repository fetched from yours, its <code>HEAD</code> on the branch;
+only its <code>.git</code> goes up, as one tar.gz (<code>PUT …/files</code>, as <code>cp</code> uploads),
+then the checkout in the sandbox (<code>git reset --hard</code>). No submodule content
+and no LFS object goes up, only git's objects: the sandbox has the gitlinks
+and the pointer files. A tarball over
+your client's upload cap (<code>hostside status</code>; the broker's hard cap is 32
+MiB) is refused before a byte, with the size: "the first 20 commits of the
+repository pack to 40 MiB, over your upload cap of 32 MiB: try a smaller
+<code>--history</code>". It is not retried with less history. An update's bundle is
+held to the same cap, the same way ("what the sandbox lacks of the commit's
+history packs to 3 MiB, over your upload cap of 1 MiB").</p>
+<p><strong>What it prints.</strong> Progress and the result are on stderr, in git's
+manner: <code>To BOX</code>, then <code> * [new branch]      main -&gt; main</code>,
+<code>   1a2b3c4..5d6e7f8  main -&gt; main</code> or <code>Everything up-to-date</code>, then
+<code>BOX has main checked out</code> or <code>HEAD is detached in BOX</code>; a first push
+says too <code>made a shallow repository in /work/sandbox with 20 commits of history</code>. A refusal is a <code>hostside: </code> line, and when the sandbox's git
+refuses the update, git's own lines follow it (<code>! [remote rejected]</code>,
+<code>error:</code>, <code>remote: error:</code>). Nothing is on stdout. With <code>--json</code>, stdout
+has one object instead, on success and on every failure but a usage
+error; stderr is empty. A socket that cannot be reached prints nothing on
+stdout:</p>
+<pre tabindex="0"><code class="language-json"><span class="hl-punct">{</span><span class="hl-key">"outcome"</span><span class="hl-punct">:</span> <span class="hl-string">"done"</span><span class="hl-punct">,</span> <span class="hl-key">"commit"</span><span class="hl-punct">:</span> <span class="hl-string">"…"</span><span class="hl-punct">,</span> <span class="hl-key">"branch"</span><span class="hl-punct">:</span> <span class="hl-string">"main"</span><span class="hl-punct">,</span> <span class="hl-key">"old"</span><span class="hl-punct">:</span> <span class="hl-keyword">null</span><span class="hl-punct">,</span> <span class="hl-key">"new"</span><span class="hl-punct">:</span> <span class="hl-string">"…"</span><span class="hl-punct">,</span>
+ <span class="hl-key">"new_branch"</span><span class="hl-punct">:</span> <span class="hl-keyword">true</span><span class="hl-punct">,</span> <span class="hl-key">"forced"</span><span class="hl-punct">:</span> <span class="hl-keyword">false</span><span class="hl-punct">,</span> <span class="hl-key">"up_to_date"</span><span class="hl-punct">:</span> <span class="hl-keyword">false</span><span class="hl-punct">,</span> <span class="hl-key">"uncommitted_files"</span><span class="hl-punct">:</span> <span class="hl-keyword">null</span><span class="hl-punct">,</span>
+ <span class="hl-key">"checked_out"</span><span class="hl-punct">:</span> <span class="hl-keyword">true</span><span class="hl-punct">,</span> <span class="hl-key">"shallow_depth"</span><span class="hl-punct">:</span> <span class="hl-number">20</span><span class="hl-punct">}</span>
+</code></pre>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>key</th><th>holds</th></tr></thead><tbody><tr><td><code>outcome</code></td><td><code>done</code>, or the failure's class, one to one with the exit: <code>refused</code> (1), <code>failed</code> (3), <code>unknown</code> (4), <code>interrupted</code> (130)</td></tr><tr><td><code>commit</code>, <code>branch</code></td><td>the commit pushed, and the sandbox's branch without <code>refs/heads/</code>; <code>null</code> when a check of yours refused before they were known</td></tr><tr><td><code>old</code>, <code>new</code></td><td>the branch's tip before (<code>null</code> when there was none) and after; <code>new</code> is <code>null</code> on a failure</td></tr><tr><td><code>new_branch</code>, <code>up_to_date</code>, <code>checked_out</code>, <code>shallow_depth</code></td><td>whether the branch was made, whether it was at the commit already, whether the sandbox's <code>HEAD</code> is on it after the push, and the first push's <code>--history</code> (<code>null</code> otherwise); <code>null</code> on a failure</td></tr><tr><td><code>forced</code></td><td>always <code>false</code>: a push is never forced</td></tr><tr><td><code>uncommitted_files</code></td><td>the tracked files changed on the checked-out branch, when that refused the push; <code>null</code> otherwise</td></tr><tr><td><code>lines</code>, <code>tail</code>, <code>error</code></td><td>on a failure: what was said on stderr, without <code>hostside: </code>; the end of the sandbox's git output when it refused or failed; and <code>null</code> always, since a broker's refusal is never this object but the broker's own answer on stdout, as every command's</td></tr></tbody></table></div>
+<p>Exit 0 pushed, or already up to date; 1 refused (a check of hostside's,
+git's in the sandbox, or the broker's), or the broker could not be
+reached; 2 a usage error; 3 git failed, in the sandbox or locally, with the
+end of its output; 4 a call sent and not answered once anything may have
+changed (the upload, the update), so what the sandbox holds is not known:
+the line says how to look, <code>hostside run BOX git -C /work/sandbox log -1</code>
+shows its <code>HEAD</code>; 130 Ctrl-C, SIGTERM or SIGHUP, which stops it between two
+of its steps, removes the sandbox's temporary ref and file while the
+sandbox can be reached, and lets an update under way finish, its upload
+and its push, so the sandbox is not left half-changed (a second signal
+ends at once).</p>
+<h3 id="git-fetch">git fetch</h3>
+<p><code>hostside git fetch BOX [&lt;refspec&gt;] [--force] [--uncommitted] [--json]</code>
+brings the sandbox's branch into a local branch of yours, as <code>git fetch BOX &lt;src&gt;:&lt;dst&gt;</code> does with the sandbox as the remote. It writes nothing in
+the sandbox, and works on a running sandbox with an agent at work: every
+git it runs there is a read that takes no lock (<code>--no-optional-locks</code>, so
+an agent's <code>git add</code> at that moment does not fail on <code>index.lock</code>), and
+what it needs there it does in a temporary directory under <code>/tmp</code>, removed
+at every end. Locally, the objects reach your repository only after
+<code>git index-pack --strict</code> has checked them in a quarantine, and the branch
+is created or moved in one ref transaction, or not at all.</p>
+<p>The refspec is git's <code>[+][&lt;src&gt;][:&lt;dst&gt;]</code>: <code>&lt;src&gt;</code> a branch of the
+sandbox, <code>&lt;dst&gt;</code> a local branch, each by name or as <code>refs/heads/&lt;name&gt;</code>.
+With none, the sandbox's <code>HEAD</code> into <code>hostside/&lt;box&gt;</code>.</p>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>refspec</th><th>from the sandbox</th><th>into, locally</th></tr></thead><tbody><tr><td>nothing, or <code>HEAD</code></td><td>its <code>HEAD</code>: the tip of the branch checked out there, or the commit a detached <code>HEAD</code> is on</td><td><code>hostside/&lt;box&gt;</code></td></tr><tr><td><code>feature</code></td><td>that branch</td><td><code>hostside/&lt;box&gt;</code></td></tr><tr><td><code>feature:from-box</code>, <code>feature:refs/heads/x/y</code></td><td>that branch</td><td><code>from-box</code>, <code>x/y</code></td></tr><tr><td><code>:from-box</code>, <code>HEAD:from-box</code></td><td>its <code>HEAD</code></td><td><code>from-box</code></td></tr><tr><td>a leading <code>+</code> on any of these, or <code>--force</code></td><td></td><td><code>&lt;dst&gt;</code> is moved even when it is not a fast-forward</td></tr></tbody></table></div>
+<p>There is no <code>--branch</code>: <code>git clone --branch</code> names the remote's branch,
+the opposite of what it would name here, and the refspec says both sides
+without that trap. A tag or any other ref that is not a branch is refused
+on either side (<code>refs/tags/v1</code>), a name that is not a branch name as
+<code>git check-ref-format</code> judges it (<code>a..b</code>, <code>x.lock</code>) is refused, and <code>main:</code>
+alone names no local branch. A <code>&lt;dst&gt;</code> that is a symbolic ref is checked
+before anything is asked of the sandbox; the rest of its rows as the branch
+is landed, before anything is moved.</p>
+<p>What is in <code>/work/sandbox</code>, read once first:</p>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th><code>/work/sandbox</code></th><th>result</th></tr></thead><tbody><tr><td>missing, empty, or not a repository</td><td>refused: "no repository at /work/sandbox in BOX"</td></tr><tr><td><code>.git</code> a file, a bare repository, or SHA-256</td><td>refused, saying which</td></tr><tr><td>a git older than 2.32, or none hostside can run</td><td>refused: "the sandbox's git 2.31 is too old: hostside git needs 2.32 or later"</td></tr><tr><td><code>HEAD</code> unborn, no commit yet</td><td>refused: "the sandbox's repository has no commits", with <code>--uncommitted</code> as well</td></tr><tr><td><code>&lt;src&gt;</code> not a branch there</td><td>refused: "the sandbox's repository has no branch <code>other</code>"</td></tr></tbody></table></div>
+<p>The local branch <code>&lt;dst&gt;</code>, where the first row that holds wins, as git's:</p>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>local <code>&lt;dst&gt;</code></th><th>result</th></tr></thead><tbody><tr><td>checked out in any worktree of the local repository, or one a rebase or a bisect in a worktree has reserved</td><td>refused, as git: "refusing to fetch into branch 'main' checked out at PATH"</td></tr><tr><td>a symbolic ref, or a name that conflicts (a branch <code>hostside</code> blocks <code>hostside/&lt;box&gt;</code>)</td><td>refused, with git's reason: "<code>refs/heads/sym</code> is a symbolic ref"</td></tr><tr><td>does not exist</td><td>created</td></tr><tr><td>an ancestor of the fetched commit</td><td>fast-forwarded</td></tr><tr><td>at the fetched commit</td><td>nothing changes: <code>up to date</code>, exit 0</td></tr><tr><td>not an ancestor</td><td>refused: "'apart' would lose commits: --force replaces it, or fetch into another branch"; with <code>+</code> or <code>--force</code>, moved, and the output says <code>(forced update)</code> with the old tip</td></tr></tbody></table></div>
+<p><strong>Uncommitted work.</strong> Without <code>--uncommitted</code>, commits only. If the
+sandbox has uncommitted changes, a line on stderr says so before the fetch's
+own lines, <code>BOX has uncommitted changes in 4 files, not fetched (`--uncommitted` takes them)</code>,
+and <code>--json</code> carries the count in <code>uncommitted_files</code>. The count is of
+files, untracked directories expanded and ignored files not counted, as
+<code>git status --porcelain -uall</code> lists them whatever the sandbox's own
+<code>status.showUntrackedFiles</code> says. With <code>--uncommitted</code> and a clean working
+tree, the same as without. With it and changes, one commit is made on top
+of the fetched commit, of the working tree as <code>git add -A</code> would stage it:
+untracked files that are not ignored included, ignored ones not, a nested
+repository as a gitlink, and a tracked file that is ignored afterwards
+kept, not deleted. It is made with nothing written under <code>/work/sandbox</code>:
+a copy of the sandbox's index is added to, the objects go to a temporary
+object directory with the sandbox's as an alternate, and the tree is
+committed on top. Its author and committer are <code>hostside &lt;hostside@localhost&gt;</code>, both dates the fetched commit's committer date, and
+its message <code>hostside: uncommitted work in BOX</code>, so the same work fetched
+twice gives the same commit and the second fetch is <code>up to date</code>. The
+output's last line says it: <code>hostside: BOX's uncommitted changes, 4 files, are the commit 9f1e2d3 on top of 1a2b3c4</code>. It is refused while the
+sandbox's repository is in a merge, a rebase, a cherry-pick or a revert
+("finish or abort it there first"), when its index has unmerged paths, and
+for an <code>&lt;src&gt;</code> other than the branch checked out there (or <code>HEAD</code>), since
+the working tree is that branch's. Once the sandbox commits more, a later
+fetch into the same <code>&lt;dst&gt;</code> is not a fast-forward; where <code>&lt;dst&gt;</code>'s tip is
+one of hostside's snapshots, which the sandbox's history does not contain,
+the refusal says so: "<code>hostside/BOX</code> ends in hostside's snapshot of
+uncommitted work, which the sandbox's history does not contain: <code>--force</code>
+replaces it". Nothing is replaced on its own.</p>
+<p><strong>What is sent.</strong> The sandbox lists the fetched commit's history (at most
+10,000 commits; more is refused, "<code>main</code> in BOX has over 10,000 commits of
+history, more than hostside looks through to find what this repository
+already has"), and the bases are the commits of it your repository has,
+each with a child it lacks (all of them, not one: a merge can have
+several). The bundle is <code>&lt;commit&gt; --not &lt;bases&gt;</code>, made in a temporary bare
+repository outside <code>/work/sandbox</code> whose objects reach the sandbox's. With
+no base, the whole history is bundled when the sandbox's repository is not
+shallow, as git fetches unrelated histories; when it is shallow (one a
+first push made, into a local repository that shares nothing with it),
+refused: "the sandbox's history shares no commit with this repository and
+is shallow, so it cannot be sent whole". A commit your repository has
+already is not bundled: the branch alone is moved. One bundle is at most
+64 MiB, the most one read from a sandbox takes (<code>GET …/files</code>); over it,
+refused with the size, "what the sandbox has of <code>main</code>'s history packs to
+70 MiB, over the 64 MiB one read from a sandbox takes", before it is read.</p>
+<p><strong>Landing.</strong> hostside reads the bundle's header itself (a v2 bundle, one
+ref, <code>HEAD</code>, with its prerequisites listed), and never fetches from it:
+the pack goes through <code>git index-pack --strict --fix-thin</code> into a
+quarantine directory under your repository's <code>objects</code>, with your objects
+as an alternate; the commit's history is checked whole down to the
+prerequisites; then one ref transaction (<code>git update-ref</code>) creates or
+moves the branch and takes the pack in, or leaves no ref changed and no
+object. A bundle that is not one, whose <code>HEAD</code> is not the commit asked
+for, or whose pack fails the check is refused, with nothing left; a
+quarantine left by a killed run is swept by the next fetch. The
+transaction is never cut in two: a signal while it runs is seen after it.</p>
+<p><strong>What it prints.</strong> On stderr, in git's manner, after the line on
+uncommitted files when there is one: <code>From BOX</code>, then
+<code> * [new branch]      main -&gt; hostside/BOX</code>,
+<code>   1a2b3c4..5d6e7f8  main -&gt; hostside/BOX</code>,
+<code> + 1a2b3c4...9f1e2d3  main -&gt; from-box (forced update)</code> or
+<code> = [up to date]      main -&gt; hostside/BOX</code>; then the line of a snapshot,
+when there is one. Nothing is on stdout. With
+<code>--json</code>, stdout has one object instead, on success and on every failure
+but a usage error:</p>
+<pre tabindex="0"><code class="language-json"><span class="hl-punct">{</span><span class="hl-key">"outcome"</span><span class="hl-punct">:</span> <span class="hl-string">"done"</span><span class="hl-punct">,</span> <span class="hl-key">"commit"</span><span class="hl-punct">:</span> <span class="hl-string">"…"</span><span class="hl-punct">,</span> <span class="hl-key">"branch"</span><span class="hl-punct">:</span> <span class="hl-string">"main"</span><span class="hl-punct">,</span> <span class="hl-key">"old"</span><span class="hl-punct">:</span> <span class="hl-keyword">null</span><span class="hl-punct">,</span> <span class="hl-key">"new"</span><span class="hl-punct">:</span> <span class="hl-string">"…"</span><span class="hl-punct">,</span>
+ <span class="hl-key">"new_branch"</span><span class="hl-punct">:</span> <span class="hl-keyword">true</span><span class="hl-punct">,</span> <span class="hl-key">"forced"</span><span class="hl-punct">:</span> <span class="hl-keyword">false</span><span class="hl-punct">,</span> <span class="hl-key">"up_to_date"</span><span class="hl-punct">:</span> <span class="hl-keyword">false</span><span class="hl-punct">,</span> <span class="hl-key">"uncommitted_files"</span><span class="hl-punct">:</span> <span class="hl-number">4</span><span class="hl-punct">}</span>
+</code></pre>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>key</th><th>holds</th></tr></thead><tbody><tr><td><code>outcome</code></td><td><code>done</code>, or the failure's class, one to one with the exit: <code>refused</code> (1), <code>failed</code> (3), <code>interrupted</code> (130)</td></tr><tr><td><code>commit</code></td><td>the commit <code>&lt;dst&gt;</code> is at: the sandbox's tip, or the snapshot of its uncommitted work</td></tr><tr><td><code>branch</code></td><td>the sandbox's branch as the refspec named it (<code>HEAD</code> when its <code>HEAD</code> is detached)</td></tr><tr><td><code>old</code>, <code>new</code></td><td>the local branch's tip before (<code>null</code> when there was none) and after; <code>new</code> is <code>null</code> on a failure</td></tr><tr><td><code>new_branch</code>, <code>forced</code>, <code>up_to_date</code></td><td>whether the branch was made, moved though it was not a fast-forward, or was at the commit already; <code>null</code> on a failure</td></tr><tr><td><code>uncommitted_files</code></td><td>the files changed or untracked in the sandbox, taken or not</td></tr><tr><td><code>lines</code>, <code>tail</code>, <code>error</code></td><td>on a failure: what was said on stderr, without <code>hostside: </code>; the end of git's output when it failed in the sandbox; and <code>null</code>, since a broker's refusal is the broker's own answer on stdout, as every command's</td></tr></tbody></table></div>
+<p>Exit 0 fetched, or already up to date; 1 refused (a check of hostside's,
+git's in the sandbox, or the broker's), or the broker could not be
+reached; 2 a usage error; 3 git failed, in the sandbox or locally, with the
+end of its output; 130 Ctrl-C, SIGTERM or SIGHUP, which stops it between two
+of its steps, removes its temporary directory in the sandbox while the
+sandbox can be reached (for at most 20 seconds), leaves no local ref
+changed unless a landing under way commits (a first signal lets it finish
+and says what it did; a second ends at once and says how to check). Never 4: a
+fetch changes nothing in the sandbox, and moves the local branch only
+after the bundle is whole, so a call sent and not answered is 1, and its
+line says that nothing in the sandbox's repository was changed and that a
+temporary directory of hostside's may be left under <code>/tmp</code>.</p>
+<h3 id="what-differs-from-git-and-the-limits">What differs from git, and the limits</h3>
+<p>Each does what the git command of its name does; where it does not, that
+is deliberate, and refused rather than done another way:</p>
+<ul>
+<li>No force and no delete on a push: <code>+&lt;src&gt;:&lt;dst&gt;</code>, <code>-f</code>/<code>--force</code> and
+<code>:&lt;dst&gt;</code> are refused with the reason. (<code>-f</code>/<code>--force</code> on a fetch is git's
+own: it lets <code>&lt;dst&gt;</code> move when it is not a fast-forward.)</li>
+<li>No tags: a tag is not pushed by its name, where git pushes the tag;
+<code>&lt;tag&gt;:&lt;branch&gt;</code> pushes its commit to a branch. A fetch takes branches on
+both sides, not tags.</li>
+<li>A tag or a remote-tracking ref as <code>&lt;src&gt;</code> without <code>:&lt;dst&gt;</code> is refused,
+where git would push the tag or make <code>refs/heads/origin/main</code> in the
+remote: the line asks for a destination.</li>
+<li>A fetch takes a refspec, not <code>--branch</code>.</li>
+<li><code>--uncommitted</code>, which git has no form of, and its snapshot commit: made
+by hostside, deterministic (author and committer <code>hostside</code>, dates from
+the fetched commit), so the same work fetched twice is up to date, and
+never written in the sandbox.</li>
+<li>What untracked and ignored files in the sandbox do on a push, as git's
+own: an untracked file the update would overwrite refuses it, nothing
+changed; an ignored file at a path the update brings is replaced.</li>
+<li><code>--history N</code> on a first push, which makes the sandbox's repository
+shallow (git's <code>--depth</code> has no form here); a later push is refused when
+the commit's history forks beyond that boundary.</li>
+<li>No hook runs on either side, whatever either repository has: not yours
+(<code>pre-push</code>), not the sandbox's (<code>pre-receive</code>, <code>update</code>, <code>post-receive</code>,
+the checkout's).</li>
+<li>Nothing in the sandbox is changed by a fetch, and nothing of yours by
+either: your working tree, index and <code>HEAD</code> stay as they are, and a
+local branch a fetch moves is never one you have checked out.</li>
+</ul>
+<p>The limits:</p>
+<ul>
+<li>In: the first push's tar.gz and an update's bundle are each at most your
+client's upload cap (<code>hostside status</code>, <code>caps.upload_max_bytes</code>; the
+broker's hard cap, 32 MiB, when it names none). Over it, refused before
+a byte, with the size and, for a first push, the way out, "try a smaller
+<code>--history</code>".</li>
+<li>Out: a fetch's bundle is at most 64 MiB, the most one read from a
+sandbox takes (<code>GET …/files</code>). Over it, refused with the size, before it
+is read.</li>
+<li>History: a fetch lists at most 10,000 commits of the sandbox's history to
+find what your repository has; more is refused. <code>--history</code> takes 0 to
+10000, 20 by default.</li>
+<li>Git: 2.32 or later on both sides, refused below with the version found
+("git 2.31 is too old: hostside git needs 2.32 or later"; the sandbox's
+the same, with "the sandbox's"). SHA-256 repositories, yours or the
+sandbox's, are refused: "the local repository uses sha256: not supported
+yet", "the sandbox's repository uses sha256, not sha1: not supported
+yet".</li>
+</ul>
 <p><strong><code>forward BOX TARGET [--listen-tcp ADDR | --listen-unix PATH]</code></strong>: a local
 listener whose every connection is a stream of its own (<code>POST …/stream</code>) to
 <code>TARGET</code> in the sandbox: a TCP port on the guest's loopback (neither 1080 nor
@@ -892,6 +1160,9 @@ and the end of stdin is sent as one Ctrl-D.</li>
 <li class="toc-2"><a href="#output-and-exit-status">Output and exit status</a></li>
 <li class="toc-2"><a href="#help-the-schema-completions">Help, the schema, completions</a></li>
 <li class="toc-2"><a href="#commands">Commands</a></li>
+<li class="toc-3"><a href="#git-push">git push</a></li>
+<li class="toc-3"><a href="#git-fetch">git fetch</a></li>
+<li class="toc-3"><a href="#what-differs-from-git-and-the-limits">What differs from git, and the limits</a></li>
 <li class="toc-2"><a href="#a-build-in-a-sandbox">A build in a sandbox</a></li>
 <li class="toc-2"><a href="#the-shell">The shell</a></li>
 </ul>

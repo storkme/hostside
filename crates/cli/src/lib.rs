@@ -12,3 +12,4 @@ pub mod units;
 pub mod recipe;
 pub mod preflight;
 pub mod build;
+pub mod git;

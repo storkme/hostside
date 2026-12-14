@@ -890,6 +890,42 @@ pub enum Commands {
     },
 
     #[command(
+        about = "Push to a sandbox's repository, or fetch from it",
+        long_about = "A sandbox's `/work/sandbox` as a git remote: `git push BOX` pushes a \
+                      commit of your local repository into a branch of the sandbox's \
+                      repository, and `git fetch BOX` brings one of its branches back into \
+                      yours. The local checks come first (the repository, the refspec), so \
+                      nothing is sent while one fails; then the sandbox's, before anything is \
+                      uploaded. `-C PATH` is the local repository (else the current \
+                      directory), as git's own. Each has its own help: `hostside git push \
+                      --eli5`.\n\
+                      \n\
+                      hostside git push sw-dev-1\n\
+                      hostside git -C ~/src push sw-dev-1 feature\n\
+                      hostside git fetch sw-dev-1",
+        after_long_help = "Exit status: 0 done, or already up to date; 1 refused (a check of \
+                          hostside's, git's in the sandbox, or the broker's), or the broker \
+                          could not be reached; 2 a usage error (no subcommand included); 3 git \
+                          failed, in the sandbox or here; 4 (push only) a call was sent and not \
+                          answered once anything may have changed; 130 Ctrl-C, SIGTERM or \
+                          SIGHUP. Each subcommand's help says more.",
+        subcommand_required = true
+    )]
+    Git {
+        #[arg(
+            short = 'C',
+            value_name = "PATH",
+            help = "the local repository (default: the current directory)",
+            long_help = "The local repository, as `git -C PATH`: where its `.git` is, or a \
+                         directory under it. The current directory when left out."
+        )]
+        dir: Option<std::path::PathBuf>,
+
+        #[command(subcommand)]
+        cmd: GitCommands,
+    },
+
+    #[command(
         about = "A local listener that reaches a port or a socket in the sandbox",
         long_about = "A local listener whose every connection is a stream of its own to \
                       TARGET in the sandbox: a TCP port on the guest's loopback (neither \
@@ -1025,6 +1061,134 @@ pub enum Commands {
     Completions {
         #[arg(value_name = "SHELL", help = "bash, zsh, fish, elvish or powershell")]
         shell: CompletionShell,
+    },
+}
+
+/// The commands under `git`.
+#[derive(Subcommand, Debug, PartialEq)]
+pub enum GitCommands {
+    #[command(
+        about = "Push a commit of the local repository into a branch of the sandbox's",
+        long_about = "Pushes `[SRC[:DST]]` of the local repository into the sandbox's \
+                      repository at /work/sandbox. Nothing, or `HEAD`: the current branch, \
+                      under its own name. A branch: under its own name. `<src>:<branch>`: \
+                      anything git resolves to a commit, into `branch` of the sandbox. A \
+                      branch checked out there is moved and checked out there and then; one \
+                      the sandbox's HEAD is not on is moved alone. A first push (no \
+                      repository at /work/sandbox, or an empty one) puts a shallow repository \
+                      made locally there, with `--history N` commits behind the tip (20 by \
+                      default), and checks the branch out.\n\
+                      \n\
+                      hostside git push sw-dev-1\n\
+                      hostside git push sw-dev-1 feature\n\
+                      hostside git push sw-dev-1 --history 5\n\
+                      hostside git -C ~/src push sw-dev-1 HEAD:refs/heads/wip\n\
+                      \n\
+                      Watch for: what would overwrite the sandbox's working tree (a modified \
+                      tracked file, an untracked file in the way), a push that is not a \
+                      fast-forward, and a repository in a merge or a rebase are refused, \
+                      nothing changed. A forced push (-f) is refused too: it would discard the \
+                      sandbox's commits (`hostside git fetch` brings them back first). An \
+                      upload over your client's upload cap (`hostside status`) is refused \
+                      before a byte is sent. No hook runs, on either side.",
+        after_long_help = "Exit status: 0 pushed, or already up to date; 1 refused (a check \
+                          of hostside's, git's in the sandbox, or the broker's), or the broker \
+                          could not be reached; 2 a usage error; 3 git failed, in the sandbox or here; \
+                          4 a call was sent and not answered once anything may have changed \
+                          (look in the sandbox before you try again); 130 Ctrl-C, SIGTERM or \
+                          SIGHUP."
+    )]
+    Push {
+        #[arg(value_name = "BOX", help = "the sandbox")]
+        name: String,
+        #[arg(
+            value_name = "REFSPEC",
+            help = "what to push: a branch, or SRC:BRANCH with SRC any commit (default: HEAD to its branch)",
+            long_help = "What to push, as `git push` reads it: nothing or `HEAD` (the current \
+                         branch, under its own name), a local branch (under its own name, \
+                         `refs/heads/<name>` too), or `<src>:<branch>`, where `<src>` is anything \
+                         git resolves to a commit and `<branch>` names a branch of the sandbox's \
+                         repository. An empty refspec, or one with whitespace around it, is \
+                         refused, as git refuses it."
+        )]
+        refspec: Option<String>,
+        #[arg(
+            short = 'f',
+            long,
+            help = "refused: a forced push would discard the sandbox's commits",
+            long_help = "Refused before anything is sent: a forced push would discard the \
+                         sandbox's commits. `hostside git fetch` brings them back, then push."
+        )]
+        force: bool,
+        #[arg(
+            long,
+            value_name = "N",
+            value_parser = history,
+            help = "the history a first push carries: N commits behind the tip (default 20)",
+            long_help = "How many commits behind the tip a first push carries, as a shallow \
+                         repository: 0 to 10000, 20 by default. Only a first push has it: \
+                         with a repository already in the sandbox it is refused."
+        )]
+        history: Option<u32>,
+    },
+
+    #[command(
+        about = "Fetch a branch of the sandbox's repository into a local branch",
+        long_about = "Brings the sandbox's branch into a local one, as `git fetch BOX \
+                      [+][SRC[:DST]]` reads it: alone, the sandbox's HEAD into \
+                      `hostside/BOX`; `<branch>` into `hostside/BOX`; `<branch>:<local>` into \
+                      the local branch `<local>`. `+` or --force moves it even when it is not \
+                      a fast-forward. With --uncommitted, the files changed or untracked in \
+                      the sandbox come as one commit on top of the branch, made by hostside \
+                      there and in no directory of the sandbox's. Nothing in the sandbox is \
+                      written, at any step.\n\
+                      \n\
+                      hostside git fetch sw-dev-1\n\
+                      hostside git fetch sw-dev-1 --uncommitted\n\
+                      hostside git -C ~/src fetch sw-dev-1 feature:from-box\n\
+                      \n\
+                      Watch for: what is not a repository at /work/sandbox, a branch that is \
+                      not there, a local branch that is checked out, a fetch that is not a \
+                      fast-forward, and with --uncommitted a merge or a rebase in progress in \
+                      the sandbox, are refused, nothing changed. A bundle over 64 MiB is \
+                      refused before it is read. No hook runs, on either side.",
+        after_long_help = "Exit status: 0 fetched, or already up to date; 1 refused (a check \
+                          of hostside's, git's in the sandbox, or the broker's), or the broker \
+                          could not be reached; 2 a usage error; 3 git failed, in the sandbox or here; \
+                          130 Ctrl-C, SIGTERM or SIGHUP."
+    )]
+    Fetch {
+        #[arg(value_name = "BOX", help = "the sandbox")]
+        name: String,
+        #[arg(
+            value_name = "REFSPEC",
+            help = "what to fetch: [+][SRC][:DST], the sandbox's branch and the local one",
+            long_help = "What to fetch, as `git fetch` reads it: nothing (the sandbox's HEAD \
+                         into `hostside/BOX`), `<branch>`, or `<branch>:<local>`; a leading \
+                         `+` (or --force) moves the local branch even when it is not a \
+                         fast-forward."
+        )]
+        refspec: Option<String>,
+        #[arg(
+            long,
+            short = 'f',
+            help = "move the local branch even when it is not a fast-forward",
+            long_help = "The local branch is moved even when what is fetched is not a \
+                         fast-forward of it (as a refspec's leading `+`)."
+        )]
+        force: bool,
+        #[arg(
+            long,
+            help = "the sandbox's uncommitted changes too, as one commit on top",
+            long_help = "The sandbox's working tree as `git add -A` would stage it (untracked \
+                         files included, ignored ones not) becomes one commit on top of the \
+                         branch, authored by hostside and dated as the branch's tip: the same \
+                         work gives the same commit, so a second fetch is up to date. Refused \
+                         when a merge, a rebase, a cherry-pick or a revert is in progress \
+                         there, or its index has unmerged paths; with a `<branch>` other than \
+                         the one checked out in the sandbox. Nothing is written in the sandbox."
+        )]
+        uncommitted: bool,
     },
 }
 
@@ -1292,6 +1456,27 @@ pub struct Run {
     pub argv: Vec<String>,
 }
 
+/// `git [-C PATH] push BOX [REFSPEC]`: what the library's push takes. `dir` is `-C PATH`,
+/// else the current directory, as given (the push makes it absolute).
+#[derive(Debug, PartialEq)]
+pub struct GitPush {
+    pub name: String,
+    pub dir: std::path::PathBuf,
+    pub refspec: Option<String>,
+    pub history: Option<u32>,
+    pub force: bool,
+}
+
+/// `git [-C PATH] fetch BOX [REFSPEC]`.
+#[derive(Debug, PartialEq)]
+pub struct GitFetch {
+    pub name: String,
+    pub dir: std::path::PathBuf,
+    pub refspec: Option<String>,
+    pub force: bool,
+    pub uncommitted: bool,
+}
+
 /// One side of a copy: a local path (`-` is stdin or stdout) or `BOX:PATH`.
 #[derive(Debug, PartialEq, Clone)]
 pub enum Loc {
@@ -1339,6 +1524,8 @@ pub enum Cmd {
     EnvironmentShow { name: String },
     EnvironmentRm { name: String },
     EnvironmentBuild { name: String, dir: std::path::PathBuf, if_changed: bool, wait_ms: Option<u64> },
+    GitPush(GitPush),
+    GitFetch(GitFetch),
     Forward { name: String, target: Target, listen: Listen },
     Shell(Run),
     Schema,
@@ -1372,6 +1559,14 @@ fn mib(s: &str) -> Result<u64, String> {
 /// A size in bytes (`logs --tail`), as [`parse_size`] reads it.
 fn size(s: &str) -> Result<u64, String> {
     parse_size(s, 1)
+}
+
+/// `git push --history N`: 0 to 10000 (SCOPE.md), as the push checks it too.
+fn history(s: &str) -> Result<u32, String> {
+    match s.parse::<u32>() {
+        Ok(n) if n <= hostside_client::git::push::MAX_HISTORY => Ok(n),
+        _ => Err(format!("a whole number from 0 to {}", hostside_client::git::push::MAX_HISTORY)),
+    }
 }
 
 fn above_zero(s: &str) -> Result<u64, String> {
@@ -1490,6 +1685,7 @@ pub fn command() -> Command {
     }
     cmd = cmd.mut_subcommands(|c| c.help_template(TEMPLATE).args_override_self(true));
     cmd = cmd.mut_subcommand("environment", |c| c.mut_subcommands(|c| c.help_template(TEMPLATE).args_override_self(true)));
+    cmd = cmd.mut_subcommand("git", |c| c.mut_subcommands(|c| c.help_template(TEMPLATE).args_override_self(true)));
     terse_help_flag(&mut cmd);
     cmd
 }
@@ -1586,6 +1782,13 @@ impl Commands {
                 EnvCommands::Rm { name } => Cmd::EnvironmentRm { name },
                 EnvCommands::Build { name, dir, if_changed, wait_ms } => Cmd::EnvironmentBuild { name, dir, if_changed, wait_ms },
             },
+            Commands::Git { dir, cmd } => {
+                let dir = dir.unwrap_or_else(|| ".".into());
+                match cmd {
+                    GitCommands::Push { name, refspec, history, force } => Cmd::GitPush(GitPush { name, dir, refspec, history, force }),
+                    GitCommands::Fetch { name, refspec, force, uncommitted } => Cmd::GitFetch(GitFetch { name, dir, refspec, force, uncommitted }),
+                }
+            }
             Commands::Forward { name, target, listen_tcp, listen_unix } => {
                 let listen = match (listen_tcp, listen_unix) {
                     (Some(a), None) => Listen::Tcp(a),
@@ -1649,10 +1852,12 @@ impl NewOpts {
 /// word is. A test keeps the list equal to the tree.
 /// The words under `environment`, which `--eli5` and `help` must see past to reach their help.
 const ENVIRONMENT_COMMANDS: &[&str] = &["save", "build", "ls", "show", "rm"];
+/// The words under `git`, for the same.
+const GIT_COMMANDS: &[&str] = &["push", "fetch"];
 
 const COMMANDS: &[&str] = &[
     "ls", "show", "status", "new", "run", "cmds", "logs", "console", "network", "kill", "cp", "profile", "grants", "extend", "resume", "protect", "unprotect", "stop",
-    "rm", "environment", "forward", "shell", "schema", "completions", "help",
+    "rm", "environment", "git", "forward", "shell", "schema", "completions", "help",
 ];
 
 /// `argv` (the program's name first) with `--eli5` where it prints the help meant: one before
@@ -1680,8 +1885,11 @@ pub fn normalise(argv: &[OsString]) -> Vec<OsString> {
                 None => (None, true),
                 Some(_) => (None, false),
             };
-            // `help environment save`: the word under `environment` is part of the command meant.
-            let under = meant.filter(|c| *c == "environment").and_then(|_| others.next()).filter(|a| a.to_str().is_some_and(|w| ENVIRONMENT_COMMANDS.contains(&w)));
+            // `help environment save`, `help git push`: the word under the noun is part of the command meant.
+            let mut under = |noun: &str, words: &[&str]| {
+                meant.filter(|c| *c == noun).and_then(|_| others.next()).filter(|a| a.to_str().is_some_and(|w| words.contains(&w)))
+            };
+            let under = under("environment", ENVIRONMENT_COMMANDS).or_else(|| under("git", GIT_COMMANDS));
             // A word that is no command (`help frob`) is clap's to refuse, as it was hostside's.
             if meant.is_none() && !alone {
                 words.to_vec()
@@ -1702,7 +1910,10 @@ pub fn normalise(argv: &[OsString]) -> Vec<OsString> {
             let mut out: Vec<OsString> = words.iter().enumerate().filter(|(i, _)| !head.eli5.contains(i)).map(|(_, a)| a.clone()).collect();
             let mut at = w - head.eli5.len() + 1;
             // Under `environment`, the help meant is its subcommand's: past that word too.
-            if out[at - 1] == "environment" && out.get(at).and_then(|a| a.to_str()).is_some_and(|w| ENVIRONMENT_COMMANDS.contains(&w)) {
+            let next = out.get(at).and_then(|a| a.to_str());
+            if (out[at - 1] == "environment" && next.is_some_and(|w| ENVIRONMENT_COMMANDS.contains(&w)))
+                || (out[at - 1] == "git" && next.is_some_and(|w| GIT_COMMANDS.contains(&w)))
+            {
                 at += 1;
             }
             out.insert(at, "--eli5".into());
@@ -2365,6 +2576,71 @@ mod tests {
         assert!(err("logs sw-a-1 c-2 --tail soon").contains("is not a size"), "{}", err("logs sw-a-1 c-2 --tail soon"));
         assert!(err("console sw-a-1 --tail soon").contains("is not a size"), "{}", err("console sw-a-1 --tail soon"));
         assert!(err("cp").contains("<SRC> <DST>"), "{}", err("cp"));
+    }
+
+    #[test]
+    fn git_commands_parse() {
+        use std::path::PathBuf;
+        let push = |s: &str| match cmd(s) {
+            Cmd::GitPush(p) => p,
+            c => panic!("{c:?}"),
+        };
+        assert_eq!(push("git push sw-a-1"), GitPush { name: "sw-a-1".into(), dir: ".".into(), refspec: None, history: None, force: false });
+        assert_eq!(push("git push sw-a-1 HEAD"), GitPush { refspec: Some("HEAD".into()), ..push("git push sw-a-1") });
+        assert_eq!(
+            push("git -C ~/src push sw-a-1 feature:refs/heads/wip --history 3 -f"),
+            GitPush { name: "sw-a-1".into(), dir: PathBuf::from("~/src"), refspec: Some("feature:refs/heads/wip".into()), history: Some(3), force: true }
+        );
+        // The current directory as given, relative or absolute: the push makes it absolute.
+        assert_eq!(push("git -C /abs push sw-a-1").dir, PathBuf::from("/abs"));
+        assert_eq!(push("git -C ../r push sw-a-1").dir, PathBuf::from("../r"));
+        // --history: 0 to 10000, the edges included; anything else is a usage error naming the range.
+        assert_eq!(push("git push sw-a-1 --history 0").history, Some(0));
+        assert_eq!(push("git push sw-a-1 --history 10000").history, Some(10000));
+        for bad in ["10001", "-1", "x"] {
+            let e = err(&format!("git push sw-a-1 --history {bad}"));
+            assert!(e.contains("a whole number from 0 to 10000") && e.contains("try '--help'"), "{bad}: {e}");
+        }
+        // BOX is needed; a second positional, or an option after it that is none, is clap's error.
+        assert!(err("git push").contains("--help"), "{}", err("git push"));
+        assert!(err("git push sw-a-1 main extra").contains("unexpected argument 'extra'"), "{}", err("git push sw-a-1 main extra"));
+        // Globals as everywhere: before or after the command words.
+        let (g, c) = p("--sock /s --json git push sw-a-1").unwrap();
+        assert_eq!((g.sock.as_deref(), g.json), (Some("/s"), true));
+        assert!(matches!(c, Some(Cmd::GitPush(_))));
+        let fetch = |s: &str| match cmd(s) {
+            Cmd::GitFetch(f) => f,
+            c => panic!("{c:?}"),
+        };
+        assert_eq!(fetch("git fetch sw-a-1"), GitFetch { name: "sw-a-1".into(), dir: ".".into(), refspec: None, force: false, uncommitted: false });
+        assert_eq!(fetch("git -C r fetch sw-a-1 +main:from-box"), GitFetch { name: "sw-a-1".into(), dir: "r".into(), refspec: Some("+main:from-box".into()), force: false, uncommitted: false });
+        assert_eq!(fetch("git fetch sw-a-1 main --force --uncommitted"), GitFetch { name: "sw-a-1".into(), dir: ".".into(), refspec: Some("main".into()), force: true, uncommitted: true });
+        assert!(fetch("git fetch sw-a-1 -f").force);
+        assert!(help("git fetch -h").contains("-f, --force"));
+        assert_eq!(fetch("git fetch sw-a-1 --uncommitted").uncommitted, true);
+        assert!(err("git fetch").contains("--help"), "{}", err("git fetch"));
+        // The noun alone, or an unknown word under it: a usage error.
+        let e = err("git");
+        assert!(e.contains("Usage: hostside git [OPTIONS] <COMMAND>"), "{e}");
+        assert!(!err("git frob").contains("a similar subcommand"), "{}", err("git frob"));
+        // The help of each, terse and long, through the noun and `help`.
+        for args in ["git push -h", "git push --help", "help git push", "git -h", "help git", "git fetch --help", "help git fetch"] {
+            let h = help(args);
+            assert!(!h.contains("Exit status"), "{args}: the long form leaked: {h}");
+        }
+        assert!(help("git push -h").contains("Usage: hostside git push [OPTIONS] <BOX> [REFSPEC]"), "{}", help("git push -h"));
+        assert!(help("git -h").contains("-C <PATH>"), "{}", help("git -h"));
+        for args in ["git push --eli5", "--eli5 git push", "help git push --eli5", "--json --eli5 git push"] {
+            let h = help(args);
+            assert!(h.contains("Usage: hostside git push") && h.contains("Exit status: 0 pushed, or already up to date"), "{args}: {h}");
+            assert!(h.contains("would discard the sandbox's commits"), "{args}: {h}");
+        }
+        assert!(help("git --eli5").contains("Usage: hostside git [OPTIONS] <COMMAND>"), "{}", help("git --eli5"));
+        assert!(help("help --eli5 git").contains("Exit status: 0 done, or already up to date") && help("help --eli5 git").contains("130 Ctrl-C"), "{}", help("help --eli5 git"));
+        assert!(help("git fetch --eli5").contains("Exit status: 0 fetched, or already up to date"), "{}", help("git fetch --eli5"));
+        // -C's value is the next word, whatever it looks like; a flag takes none.
+        assert_eq!(push("git -C --json push sw-a-1").dir, PathBuf::from("--json"));
+        assert!(err("git push sw-a-1 -f -x").contains("unexpected argument '-x'"), "{}", err("git push sw-a-1 -f -x"));
     }
 
     #[test]

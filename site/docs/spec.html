@@ -1173,7 +1173,8 @@ client puts in its own workspace is the client's. A whole repository often
 holds a made-up credential in a test fixture or a page of documentation (a
 URL with a password on <code>example.com</code>, <code>Bearer your-token-here</code>), the check
 cannot tell it from a real one, and one such line would refuse the whole
-upload.</p>
+upload.
+The scan reads each file's bytes as uploaded; it does not unpack compressed or packed content within a file.</p>
 <ul>
 <li><strong>Off (<code>false</code>, the default):</strong> an upload is not refused for a secret
 shape. Nothing is stripped either: the files go in as they were sent, and

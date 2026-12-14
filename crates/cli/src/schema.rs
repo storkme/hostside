@@ -51,11 +51,11 @@ const EVERY_END: &[(End, &str)] = &[
     ),
     USAGE,
     (Own, "run, logs and shell: the command's own exit status, 0 when it succeeded (for shell, 128 + n when the shell ended by signal n)"),
-    (Code(3), "environment build: a command of the build ended without success"),
-    (Code(4), "environment build: not known whether a sandbox or the environment was made"),
+    (Code(3), "environment build: a command of the build ended without success; git push and git fetch: git failed, in the sandbox or locally"),
+    (Code(4), "environment build: not known whether a sandbox or the environment was made; git push: a call was sent and not answered, once anything may have changed"),
     (Code(EXIT_TIMED_OUT), "run or logs: the command reached its timeout and was killed"),
     (Code(EXIT_NOT_STARTED), "run or logs: the command could not be started (no exit code); shell: the sandbox's image has no /usr/local/bin/hostside-pty"),
-    (Code(EXIT_INTERRUPTED), "run: interrupted by Ctrl-C (the command was sent SIGTERM); shell: ended by SIGINT; environment build: Ctrl-C, SIGTERM or SIGHUP"),
+    (Code(EXIT_INTERRUPTED), "run: interrupted by Ctrl-C (the command was sent SIGTERM); shell: ended by SIGINT; environment build, git push and git fetch: Ctrl-C, SIGTERM or SIGHUP"),
     (Code(128 + libc::SIGHUP), "shell: ended by SIGHUP, or the local terminal's input ended"),
     (Code(128 + libc::SIGQUIT), "shell: ended by SIGQUIT"),
     (Code(128 + libc::SIGTERM), "shell: ended by SIGTERM"),
@@ -74,6 +74,8 @@ const DEFAULTS: &[(&str, &str, &str)] = &[
     ("forward", "listen_tcp", "127.0.0.1, and TARGET's port, when TARGET is a port"),
     ("extend", "ms", "the client's extend cap, as /v1/status names it"),
     ("shell", "argv", "bash -l"),
+    ("git", "dir", "the current directory"),
+    ("git push", "history", "20"),
 ];
 
 /// The table: by command name, as clap names it. A command of the tree with no row here is a
@@ -272,6 +274,43 @@ const TABLE: &[(&str, Io)] = &[
         Io { human: "nothing", json: "nothing (a 204 has no body)", ends: ORDINARY },
     ),
     (
+        "git",
+        Io {
+            human: "nothing of its own: a subcommand is required (push, fetch); each is a command below, under `commands`",
+            json: "nothing of its own",
+            ends: ORDINARY,
+        },
+    ),
+    (
+        "git push",
+        Io {
+            human: "stderr as git prints a push (`To BOX`, the range or `Everything up-to-date`, then what BOX has checked out); nothing on stdout",
+            json: "one object with every key (outcome, commit, branch, old, new, new_branch, forced, up_to_date, uncommitted_files, checked_out, shallow_depth), on success and on a failure alike (a failure's has `lines` and `tail` too; its `error` is always null: a broker's refusal is never folded into this object, it is the broker's own answer on stdout as every command's, and a socket that cannot be connected prints nothing on stdout)",
+            ends: &[
+                (Code(0), "pushed, or already up to date"),
+                (Code(EXIT_REFUSED), "refused (a check of hostside's, git's in the sandbox, or the broker's), or the broker could not be reached"),
+                USAGE,
+                (Code(3), "git failed, in the sandbox or locally"),
+                (Code(4), "a call was sent and not answered, once anything may have changed"),
+                (Code(EXIT_INTERRUPTED), "Ctrl-C, SIGTERM or SIGHUP (a second one exits at once)"),
+            ],
+        },
+    ),
+    (
+        "git fetch",
+        Io {
+            human: "stderr as git prints a fetch (`From BOX`, then `[new branch]`, the range, `(forced update)` or `[up to date]`; a note on uncommitted files, and one line when they were taken as a commit); nothing on stdout",
+            json: "one object with every key (outcome, commit, branch, old, new, new_branch, forced, up_to_date, uncommitted_files), on success and on a failure alike (a failure's has `lines` and `tail` too; its `error` is always null: a broker's refusal is never folded into this object, it is the broker's own answer on stdout as every command's, and a socket that cannot be connected prints nothing on stdout)",
+            ends: &[
+                (Code(0), "fetched, or already up to date"),
+                (Code(EXIT_REFUSED), "refused (a check of hostside's, git's in the sandbox, or the broker's), or the broker could not be reached"),
+                USAGE,
+                (Code(3), "git failed, in the sandbox or locally"),
+                (Code(EXIT_INTERRUPTED), "Ctrl-C, SIGTERM or SIGHUP (a second one exits at once)"),
+            ],
+        },
+    ),
+    (
         "forward",
         Io {
             human: "nothing on stdout; each connection logged on stderr (`stream N: opened`, `closed`)",
@@ -379,8 +418,8 @@ pub fn document(cmd: &mut Command) -> Value {
         }),
     );
     // The root's flags: those every command takes, and its own (-h/--help, -V/--version).
-    put(&mut top, "flags", Value::Array(cmd.get_arguments().filter(|a| !a.is_global_set()).map(|a| flag(cmd, a)).collect()));
-    let globals: Vec<Value> = cmd.get_arguments().filter(|a| a.is_global_set()).map(|a| flag(cmd, a)).collect();
+    put(&mut top, "flags", Value::Array(cmd.get_arguments().filter(|a| !a.is_global_set()).map(|a| flag(cmd, a, "")).collect()));
+    let globals: Vec<Value> = cmd.get_arguments().filter(|a| a.is_global_set()).map(|a| flag(cmd, a, "")).collect();
     put(&mut top, "global_flags", Value::Array(globals));
     let mut commands = Map::new();
     for sc in cmd.get_subcommands_mut() {
@@ -404,9 +443,9 @@ fn command(sc: &mut Command, name: &str) -> Value {
     let mut flags = Vec::new();
     for a in sc.get_arguments() {
         if a.get_index().is_some() {
-            positionals.push(positional(sc, a));
+            positionals.push(positional(name, a));
         } else {
-            flags.push(flag(sc, a));
+            flags.push(flag(sc, a, name));
         }
     }
     // The groups that are a rule: one of their args required, or one alone. (The derive makes a
@@ -437,17 +476,17 @@ fn command(sc: &mut Command, name: &str) -> Value {
     doc
 }
 
-/// A positional of the command `sc`: whether it takes everything after it (`run` and
+/// A positional of the command at `path`: whether it takes everything after it (`run` and
 /// `shell`'s CMD, `--` included), the values it takes when they are a fixed set, and the
 /// default hostside applies when it is left out.
-fn positional(sc: &Command, a: &Arg) -> Value {
+fn positional(path: &str, a: &Arg) -> Value {
     json!({
         "name": a.get_value_names().and_then(|v| v.first()).map(|s| s.to_string()).unwrap_or_else(|| a.get_id().as_str().to_string()),
         "required": a.is_required_set(),
         "repeated": a.get_num_args().is_some_and(|n| n.max_values() > 1),
         "trailing": a.is_trailing_var_arg_set(),
         "possible_values": possible_values(a),
-        "default": default(sc, a),
+        "default": default(path, a),
         "help": text(a.get_help()),
     })
 }
@@ -469,7 +508,7 @@ fn group(sc: &Command, g: &mut clap::ArgGroup) -> Value {
 /// A flag (or option) of the command `sc`: clap names them by id, a program reads the long
 /// name, so conflicts are read back as that. A conflict is one relation: it is listed on
 /// both sides, whichever declared it.
-fn flag(sc: &Command, a: &Arg) -> Value {
+fn flag(sc: &Command, a: &Arg, path: &str) -> Value {
     let long = |a: &Arg| a.get_long().map(str::to_string);
     let mut conflicts: Vec<String> = sc.get_arg_conflicts_with(a).into_iter().filter_map(long).collect();
     conflicts.extend(sc.get_arguments().filter(|b| sc.get_arg_conflicts_with(b).contains(&a)).filter_map(long));
@@ -490,7 +529,7 @@ fn flag(sc: &Command, a: &Arg) -> Value {
         "possible_values": possible_values(a),
         "conflicts": conflicts,
         "requires": requires,
-        "default": default(sc, a),
+        "default": default(path, a),
         "global": a.is_global_set(),
         "help": text(a.get_help()),
     })
@@ -499,7 +538,7 @@ fn flag(sc: &Command, a: &Arg) -> Value {
 /// What is used when the argument is left out: null for a flag (there is nothing to default
 /// to), clap's own default when it has one, else the one hostside applies ([`DEFAULTS`]),
 /// else null: the broker's to decide, as the help says.
-fn default(sc: &Command, a: &Arg) -> Value {
+fn default(path: &str, a: &Arg) -> Value {
     if !a.get_action().takes_values() {
         return Value::Null;
     }
@@ -507,7 +546,7 @@ fn default(sc: &Command, a: &Arg) -> Value {
     if !values.is_empty() {
         return json!(values.join(","));
     }
-    match DEFAULTS.iter().find(|(c, id, _)| *c == sc.get_name() && *id == a.get_id().as_str()) {
+    match DEFAULTS.iter().find(|(c, id, _)| *c == path && *id == a.get_id().as_str()) {
         Some((_, _, d)) => json!(d),
         None => Value::Null,
     }
@@ -569,6 +608,39 @@ mod tests {
             let human = entry(cmds, path)["stdout"]["human"].as_str().unwrap_or_else(|| panic!("{path}"));
             assert!(human.contains('+'), "{path}: {human}");
         }
+    }
+
+    #[test]
+    fn the_git_commands_are_nested_with_their_rows() {
+        let doc = document(&mut crate::args::command());
+        let git = &doc["commands"]["git"];
+        assert_eq!(git["commands"].as_object().unwrap().keys().collect::<Vec<_>>(), ["fetch", "push"]);
+        let push = entry(&doc["commands"], "git push");
+        assert_eq!(push["positionals"].as_array().unwrap().iter().map(|p| p["name"].clone()).collect::<Vec<_>>(), vec![json!("BOX"), json!("REFSPEC")]);
+        assert_eq!(push["positionals"][1]["required"], json!(false));
+        fn flag<'a>(c: &'a Value, long: &str) -> &'a Value {
+            c["flags"].as_array().unwrap().iter().find(|f| f["long"] == long).unwrap_or_else(|| panic!("{long}"))
+        }
+        assert_eq!(flag(push, "history")["default"], json!("20"));
+        assert_eq!(flag(push, "history")["value"], json!("N"));
+        assert_eq!(flag(push, "force")["takes_value"], json!(false));
+        // The exits of docs/cli.md's *Both commands* and push's own.
+        let codes: Vec<Value> = push["exit_codes"].as_array().unwrap().iter().map(|e| e["code"].clone()).collect();
+        assert_eq!(codes, vec![json!(0), json!(1), json!(2), json!(3), json!(4), json!(130)]);
+        assert!(push["usage"].as_str().unwrap().starts_with("Usage: hostside git push"), "{}", push["usage"]);
+        // The exits of docs/cli.md's *Both commands* and fetch's own (nothing in the sandbox
+        // changes, so a call not answered is 1, never 4).
+        let fetch = entry(&doc["commands"], "git fetch");
+        let codes: Vec<Value> = fetch["exit_codes"].as_array().unwrap().iter().map(|e| e["code"].clone()).collect();
+        assert_eq!(codes, vec![json!(0), json!(1), json!(2), json!(3), json!(130)]);
+        assert_eq!(flag(fetch, "force")["takes_value"], json!(false));
+        assert_eq!(flag(fetch, "uncommitted")["takes_value"], json!(false));
+        assert_eq!(fetch["positionals"].as_array().unwrap().iter().map(|p| p["name"].clone()).collect::<Vec<_>>(), vec![json!("BOX"), json!("REFSPEC")]);
+        assert!(fetch["usage"].as_str().unwrap().starts_with("Usage: hostside git fetch"), "{}", fetch["usage"]);
+        // -C is the noun's own, with the current directory as its default; not among a command's.
+        let c: Vec<&Value> = git["flags"].as_array().unwrap().iter().filter(|f| f["short"] == json!("C")).collect();
+        assert_eq!((c.len(), c[0]["default"].clone()), (1, json!("the current directory")));
+        assert!(push["flags"].as_array().unwrap().iter().all(|f| f["short"] != json!("C")));
     }
 
     #[test]

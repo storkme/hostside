@@ -11,7 +11,7 @@ mod term;
 use hostside_client::{api, cp, ndjson, units};
 
 use api::{fields, pct, sb, Client, Error};
-use args::{Cmd, CompletionShell, EnvSave, GrantSel, Global, Loc, New, Source};
+use args::{Cmd, CompletionShell, EnvSave, GitFetch, GitPush, GrantSel, Global, Loc, New, Source};
 use hyper::Method;
 use ndjson::{Line, EXIT_FAILED};
 use serde_json::{json, Map, Value};
@@ -551,10 +551,95 @@ async fn environment_build(g: &Global, name: &str, dir: &std::path::Path, if_cha
     }
 }
 
+/// `git push`: the library's push, with a signal's count for its two futures, as the build's:
+/// Ctrl-C, SIGTERM and SIGHUP stop it once, between two of its steps; a second ends it at
+/// once, left as it is. The broker's refusal is passed on, as every command does; the socket
+/// is looked for first, as for every command but the build.
+async fn git_push(g: &Global, p: &GitPush, json_out: bool) -> Result<i32, Error> {
+    use hostside_client::git::push::{self, Request};
+    use tokio::signal::unix::{signal, SignalKind};
+    let (tx, mut stop_rx) = tokio::sync::watch::channel(0u32);
+    let mut second_rx = tx.subscribe();
+    match (signal(SignalKind::interrupt()), signal(SignalKind::terminate()), signal(SignalKind::hangup())) {
+        (Ok(mut int), Ok(mut term), Ok(mut hup)) => {
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! { _ = int.recv() => {}, _ = term.recv() => {}, _ = hup.recv() => {} }
+                    tx.send_modify(|n| *n += 1);
+                }
+            });
+        }
+        _ => {
+            eprintln!("hostside: signals: cannot be listened to");
+            if json_out {
+                let mut f = push::Failed::default();
+                f.lines = vec!["signals: cannot be listened to".into()];
+                raw(f.to_json().to_string().as_bytes());
+            }
+            return Ok(EXIT_REFUSED);
+        }
+    }
+    let req = Request { name: &p.name, dir: &p.dir, refspec: p.refspec.as_deref(), history: p.history, force: p.force };
+    let c = Client::new(&socket(g).map_err(Error::other)?);
+    // Pinned: the push polls them by `&mut` between its steps.
+    let stop = Box::pin(async move {
+        let _ = stop_rx.wait_for(|n| *n >= 1).await;
+    });
+    let again = Box::pin(async move {
+        let _ = second_rx.wait_for(|n| *n >= 2).await;
+    });
+    push::run(&c, &req, json_out, stop, again).await
+}
+
+/// `git fetch`: the library's fetch, with a signal's count for its two futures, as the push's.
+async fn git_fetch(g: &Global, f: &GitFetch, json_out: bool) -> Result<i32, Error> {
+    use hostside_client::git::fetch::{self, Failed, Request};
+    use tokio::signal::unix::{signal, SignalKind};
+    let (tx, mut stop_rx) = tokio::sync::watch::channel(0u32);
+    let mut second_rx = tx.subscribe();
+    match (signal(SignalKind::interrupt()), signal(SignalKind::terminate()), signal(SignalKind::hangup())) {
+        (Ok(mut int), Ok(mut term), Ok(mut hup)) => {
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! { _ = int.recv() => {}, _ = term.recv() => {}, _ = hup.recv() => {} }
+                    tx.send_modify(|n| *n += 1);
+                }
+            });
+        }
+        _ => {
+            eprintln!("hostside: signals: cannot be listened to");
+            if json_out {
+                let mut f = Failed::default();
+                f.lines = vec!["signals: cannot be listened to".into()];
+                raw(f.to_json().to_string().as_bytes());
+            }
+            return Ok(EXIT_REFUSED);
+        }
+    }
+    let req = Request { name: &f.name, dir: &f.dir, refspec: f.refspec.as_deref(), force: f.force, uncommitted: f.uncommitted };
+    let c = Client::new(&socket(g).map_err(Error::other)?);
+    // Pinned: the fetch polls them by `&mut` between its steps.
+    let stop = Box::pin(async move {
+        let _ = stop_rx.wait_for(|n| *n >= 1).await;
+    });
+    let again = Box::pin(async move {
+        let _ = second_rx.wait_for(|n| *n >= 2).await;
+    });
+    fetch::run(&c, &req, json_out, stop, again).await
+}
+
 async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
     // The build looks for the socket itself, after its recipe is read (docs/cli.md, step 2).
     if let Cmd::EnvironmentBuild { name, dir, if_changed, wait_ms } = &cmd {
         return Ok(environment_build(g, name, dir, *if_changed, *wait_ms, g.json).await);
+    }
+    // The fetch and the push: their own exit statuses, with a signal's count.
+    if let Cmd::GitFetch(f) = &cmd {
+        return git_fetch(g, f, g.json).await;
+    }
+    // The push: its own exit statuses, with a signal's count.
+    if let Cmd::GitPush(p) = &cmd {
+        return git_push(g, p, g.json).await;
     }
     let sock = socket(g).map_err(Error::other)?;
     let c = Client::new(&sock);
@@ -636,7 +721,7 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
         }
         Cmd::EnvironmentLs => show!(Method::GET, "/v1/environments", None, show::environments),
         Cmd::EnvironmentShow { name } => show!(Method::GET, env_path(&name), None, show::environment),
-        Cmd::EnvironmentBuild { .. } => unreachable!("run's first lines take it"),
+        Cmd::EnvironmentBuild { .. } | Cmd::GitPush(_) | Cmd::GitFetch(_) => unreachable!("run's first lines take them"),
         Cmd::EnvironmentRm { name } => {
             c.call(Method::DELETE, &env_path(&name), None).await?;
             Ok(0)
@@ -1012,6 +1097,27 @@ mod tests {
         // What a refusal means for the sandbox, in the words of docs/cli.md.
         assert!(save.contains("broker_upstream") && save.contains("broker_internal") && save.contains("sealed"), "{save}");
         assert!(save.contains("sealed nothing") && save.contains("still resumes"), "{save}");
+    }
+
+    #[test]
+    fn git_commands_have_both_forms_of_help() {
+        // Nested as `environment`'s are: in the tree, and in the check above; said here so a
+        // rename cannot make that check pass by finding nothing.
+        let tree = args::Cli::command();
+        let git = tree.find_subcommand("git").expect("git");
+        let names: Vec<&str> = git.get_subcommands().map(|c| c.get_name()).collect();
+        assert_eq!(names, ["push", "fetch"]);
+        for c in git.get_subcommands() {
+            assert!(c.get_about().is_some() && c.get_long_about().is_some(), "git {}", c.get_name());
+            assert!(c.get_after_long_help().is_some_and(|t| t.to_string().contains("Exit status:")), "git {}", c.get_name());
+        }
+        let push = git.find_subcommand("push").unwrap();
+        let long = push.get_long_about().unwrap().to_string();
+        // What is refused, in the words of docs/cli.md; and the first push's history.
+        assert!(long.contains("fast-forward") && long.contains("would discard the sandbox's commits") && long.contains("--history"), "{long}");
+        // -C is the noun's own, read before its command word, as git reads it.
+        assert!(git.get_arguments().any(|a| a.get_short() == Some('C') && !a.is_global_set()));
+        assert!(!push.get_arguments().any(|a| a.get_short() == Some('C')));
     }
 
     #[test]

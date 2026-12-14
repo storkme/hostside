@@ -28,6 +28,7 @@ the code does. Where a spec and the code disagree, that is a finding.
 | [config-map.md](config-map.md) | **the files of [deploy/](../deploy/)**: which value in one must equal which in another, what happens when it does not, which of them `hostside-check` reports, capacity worked through, and the words with more than one meaning |
 | [install.md](install.md) | **from a checkout to a running host**: build, `sudo scripts/install.sh`, the configs and the clients' socket lines, `--check`, `hostside-check`, start; what the script installs and never touches, upgrading, uninstalling |
 | [quickstart.md](quickstart.md) | **the config, from nothing**: four setups, each one idea more than the last, as complete files in [examples/](../examples/) that a test loads |
+| [remote.md](remote.md) | **from another machine**: a client's socket forwarded over SSH, who you are on the host, keeping the forward up, and what a TLS front would have to do |
 | [config-cookbook.md](config-cookbook.md) | **seven common setups**: the lines each adds to the files of deploy/, and how to check them |
 | [decisions/](decisions/) | **why**: one record per choice, and what was rejected |
 | [README.md](../README.md) | what it is, the requirements, building, testing and trying it |

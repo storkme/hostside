@@ -766,6 +766,66 @@ async fn a_connection_that_cannot_be_made_is_exit_1() {
     assert!(o.stderr.contains("cannot connect to the broker at /nonexistent/api.sock"), "{o:?}");
 }
 
+/// A short directory under /tmp: a socket path is limited to about 100 bytes, and
+/// `std::env::temp_dir()` may follow a long `$TMPDIR`.
+fn short_dir(tag: &str) -> PathBuf {
+    let dir = PathBuf::from("/tmp").join(format!("hs-cli-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// A socket file nobody listens on: bind one and drop it, so the file stays behind. The message
+/// keeps its exit and its first line, and names both causes of a refused socket file (HS-133).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stale_socket_names_the_tunnel_and_the_broker() {
+    let dir = short_dir("stale");
+    let sock = dir.join("api.sock");
+    drop(std::os::unix::net::UnixListener::bind(&sock).unwrap());
+    let o = hs(&sock, &["status"]).await;
+    assert_eq!(o.code, 1, "{o:?}");
+    let lines: Vec<&str> = o.stderr.lines().collect();
+    assert_eq!(lines.first().copied().unwrap_or_default(), format!("hostside: cannot connect to the broker at {}: {} (pass --sock PATH or set HOSTSIDE_SOCK)", sock.display(), std::io::Error::from_raw_os_error(libc::ECONNREFUSED)), "{o:?}");
+    assert_eq!(lines.get(1).copied().unwrap_or_default(), "  nothing is listening on this socket: if it is forwarded over SSH, the tunnel may have ended (start it again); on the host itself, check that hostsided is running", "{o:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The path is connected to as given; its printed form has its doubled separators collapsed (HS-133).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_doubled_slash_in_the_socket_path_prints_as_one() {
+    let dir = short_dir("slash");
+    let sock = dir.join("api.sock");
+    drop(std::os::unix::net::UnixListener::bind(&sock).unwrap());
+    let doubled = format!("{}//api.sock", dir.display());
+    let o = hs(Path::new(&doubled), &["status"]).await;
+    assert_eq!(o.code, 1, "{o:?}");
+    assert!(o.stderr.lines().next().is_some_and(|l| l.starts_with(&format!("hostside: cannot connect to the broker at {}:", sock.display()))), "{o:?}");
+    assert!(!o.stderr.contains("//"), "{o:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A path that is not there is not a stale socket: the one line, with no hint (HS-133).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_socket_path_that_is_not_there_keeps_the_one_line() {
+    let o = hs(Path::new("/nonexistent/hs133.sock"), &["status"]).await;
+    assert_eq!(o.code, 1, "{o:?}");
+    assert!(o.stderr.contains("cannot connect to the broker at /nonexistent/hs133.sock"), "{o:?}");
+    assert!(!o.stderr.contains("nothing is listening"), "{o:?}");
+}
+
+/// A regular file at the path is not a stale socket: the one line, with no hint (HS-133).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_regular_file_at_the_socket_path_keeps_the_one_line() {
+    let dir = short_dir("file");
+    let sock = dir.join("api.sock");
+    std::fs::write(&sock, b"not a socket").unwrap();
+    let o = hs(&sock, &["status"]).await;
+    assert_eq!(o.code, 1, "{o:?}");
+    assert!(o.stderr.contains(&format!("cannot connect to the broker at {}", sock.display())), "{o:?}");
+    assert!(!o.stderr.contains("nothing is listening"), "{o:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The socket is looked for after the recipe: a bad recipe is exit 2 with none, and a good one
 /// with none is exit 1 at `read`, the object under --json.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

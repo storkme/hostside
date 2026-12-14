@@ -39,6 +39,13 @@ looks for it at its step 2, after the recipe). Against a held stack
 export HOSTSIDE_SOCK=$HOSTSIDE_HOLD_DIR/dev/api.sock
 ```
 
+From another machine, `$HOSTSIDE_SOCK` names a socket forwarded over SSH
+([remote.md](remote.md)). A forward that has ended leaves its socket file
+behind, so when the file is there and nothing listens on it, the
+`cannot connect to the broker` message has a second line that says so and
+names the two likely causes: the tunnel has ended, or `hostsided` is not
+running.
+
 ## Output and exit status
 
 Output is for a person by default: aligned columns, sizes in KiB, MiB and

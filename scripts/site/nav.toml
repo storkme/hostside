@@ -52,6 +52,11 @@ title = "Guides"
   title = "Config cookbook"
   source = "docs/config-cookbook.md"
 
+  [[sections.pages]]
+  slug = "remote"
+  title = "From another machine"
+  source = "docs/remote.md"
+
 [[sections]]
 title = "Operate"
 

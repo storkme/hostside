@@ -1229,7 +1229,7 @@ mod tests {
         Bad::of(api::refusal(403, Bytes::from(format!(r#"{{"error":{{"code":"{code}","message":"m"}}}}"#))))
     }
     fn no_connection() -> Bad {
-        Bad::of(Error::Connect { sock: "/x".into(), err: std::io::Error::other("no") })
+        Bad::of(Error::Connect { sock: "/x".into(), err: std::io::Error::other("no"), stale: false })
     }
     fn no_answer() -> Bad {
         Bad::of(Error::other("closed"))

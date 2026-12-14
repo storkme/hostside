@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>From another machine · hostside</title>
+<meta name="description" content="The broker listens on Unix sockets and nowhere else, and a client&#x27;s socket is its identity (README.md, Identity is the listener). To use a host from">
+<link rel="canonical" href="https://hostside.dev/docs/remote.html">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="hostside">
+<meta property="og:title" content="From another machine · hostside">
+<meta property="og:description" content="The broker listens on Unix sockets and nowhere else, and a client&#x27;s socket is its identity (README.md, Identity is the listener). To use a host from">
+<meta property="og:url" content="https://hostside.dev/docs/remote.html">
+<meta property="og:image" content="https://hostside.dev/og.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="The hostside wordmark, split by a red wall. Host side: Holds the keys. Makes the rules. Sandbox side: MicroVMs run the code. And hold nothing.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="./docs.css">
+<script>document.documentElement.classList.add("js");</script>
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<header class="topbar">
+  <a class="wm" href="../index.html"><b>host</b><i>side</i></a>
+  <a class="crumb" href="./index.html">Docs</a>
+  <a class="out" href="https://github.com/storkme/hostside">GitHub</a>
+</header>
+<div class="nav-bar">
+  <button type="button" class="nav-toggle" aria-expanded="false" aria-controls="site-nav">Contents</button>
+</div>
+<div class="shell">
+  <nav class="sidebar" id="site-nav" aria-label="Documentation">
+<div class="nav-sec">
+<h2>Start</h2>
+<ul>
+<li><a href="./index.html">Overview</a></li>
+<li><a href="./install.html">Install</a></li>
+<li><a href="./quickstart.html">Quickstart</a></li>
+<li><a href="./run-it.html">Run it</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Concepts</h2>
+<ul>
+<li><a href="./channels.html">Ways out</a></li>
+<li><a href="./capabilities.html">Capabilities</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Guides</h2>
+<ul>
+<li><a href="./walkthroughs.html">Walkthroughs</a></li>
+<li><a href="./config-cookbook.html">Config cookbook</a></li>
+<li><a href="./remote.html" aria-current="page">From another machine</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Operate</h2>
+<ul>
+<li><a href="./config-map.html">Config map</a></li>
+<li><a href="./runner.html">The runner</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Security</h2>
+<ul>
+<li><a href="./security.html">Security model</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Reference</h2>
+<ul>
+<li><a href="./spec.html">API specification</a></li>
+<li><a href="./cli.html">Command-line client</a></li>
+<li><a href="./recipes.html">Recipes</a></li>
+<li><a href="./cap.html">The capability gateway</a></li>
+<li><a href="./changes.html">Changes</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Internals</h2>
+<ul>
+<li><a href="./engine.html">Engine</a></li>
+<li><a href="./layout.html">Layout</a></li>
+</ul>
+</div>
+  </nav>
+  <main class="content" id="content">
+    <article class="doc">
+<aside class="alpha-note" role="note"><strong>Alpha docs.</strong> This is alpha software. These pages have not been thoroughly reviewed yet, and they will change. Read the <a href="./security.html#known-gaps">known gaps</a> before you rely on it, or <a href="https://github.com/storkme/hostside/issues/new/choose">send feedback</a>.</aside>
+<h1 id="using-a-host-from-another-machine">Using a host from another machine</h1>
+<p><em>The broker listens on Unix sockets and nowhere else, and a client's socket
+is its identity (<a href="index.html">README.md</a>, <em>Identity is the listener</em>). To
+use a host from another machine, forward the client's socket over SSH. No
+port of hostside's is opened, the host's config does not change, and the
+only way in is an SSH login as the client's user.</em></p>
+<h2 id="the-forward">The forward</h2>
+<p>On the other machine, with <code>hostside</code> installed there (<a href="cli.html">cli.md</a>,
+<em>Install</em>):</p>
+<pre tabindex="0"><code class="language-sh">ssh -N <span class="hl-punct">\</span>
+    -o ServerAliveInterval=30 -o ServerAliveCountMax=3 <span class="hl-punct">\</span>
+    -o ExitOnForwardFailure=yes -o StreamLocalBindUnlink=yes <span class="hl-punct">\</span>
+    -L <span class="hl-string">"</span><span class="hl-var">$XDG_RUNTIME_DIR</span><span class="hl-string">/hostside.sock:/run/hostside/proj/api.sock"</span> proj@box.example.com
+</code></pre>
+<p>It stays in the foreground. In another terminal:</p>
+<pre tabindex="0"><code class="language-sh"><span class="hl-keyword">export</span> <span class="hl-var">HOSTSIDE_SOCK</span><span class="hl-punct">=</span><span class="hl-var">$XDG_RUNTIME_DIR</span>/hostside.sock
+hostside status
+</code></pre>
+<p><code>proj</code> is the Linux user the client's socket is for, and
+<code>/run/hostside/proj/api.sock</code> is that client's <code>listen</code> path in the broker's
+config. What each option is for:</p>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>option</th><th>why</th></tr></thead><tbody><tr><td><code>ServerAliveInterval=30</code>, <code>ServerAliveCountMax=3</code></td><td>ssh asks the host every 30 s whether it is there, and exits after three unanswered asks. Without them a link that has gone silent keeps a forward that carries nothing.</td></tr><tr><td><code>ExitOnForwardFailure=yes</code></td><td>ssh exits if it cannot make the local socket, where it would otherwise stay up without one.</td></tr><tr><td><code>StreamLocalBindUnlink=yes</code></td><td>ssh removes a socket file an earlier ssh left at that path before it makes its own.</td></tr></tbody></table></div>
+<p>ssh makes the local socket with mode 0600. Leave it so, and keep it in a
+directory of your own: whoever can connect to that file is the client.</p>
+<p>The host needs nothing new: an SSH login for the client's user, and an sshd
+that allows socket forwarding (<code>AllowStreamLocalForwarding</code>, which is on
+unless it was turned off). Whatever that sshd accepts as a login for the
+client's user is a way in as the client: a key, and a password too where the
+host allows them. If keys are meant to be the only way, turn password logins
+off there (<code>PasswordAuthentication no</code>).</p>
+<h2 id="who-you-are-on-the-host">Who you are on the host</h2>
+<p>The broker lets only the client's configured uid connect, and it reads that
+uid from the connection. Through a forward, the connection is made on the
+host by sshd, as the user you logged in as. So log in as the client's user:
+a login as anyone else is refused at the socket.</p>
+<p>Everyone who can log in as that user is the same client. hostside does not
+tell them apart: they see the same sandboxes and environments, spend the
+same budget and hold the same grants, and its records name the client, not
+the person. Two people on one project are two lines in that user's
+<code>authorized_keys</code>, and taking a line out takes that person's way in away.
+A sandbox one of them left running is there for the other, files and warm
+build included.</p>
+<h2 id="what-works-through-it">What works through it</h2>
+<p>Everything <code>hostside</code> does is a request on that one socket, the shell's and
+the forward's byte streams among them. These have been run through a forward:
+<code>status</code>, <code>new</code>, <code>ls</code>, <code>run</code>, <code>shell</code>, <code>cp</code> in both directions, <code>forward</code>,
+<code>stop</code>, <code>resume</code>, <code>grants</code>, <code>network</code>, <code>git push</code>, <code>git fetch</code> and
+<code>environment build</code>.</p>
+<ul>
+<li><code>hostside forward</code> listens on the machine <code>hostside</code> runs on. A service in
+a sandbox on the host appears on your own loopback.</li>
+<li>A program of your own that speaks the API (<a href="spec.html">SPEC.md</a>) takes
+the same socket path.</li>
+<li>A call costs the SSH connection's round trip on top of its own time. From
+a desktop to a cloud box in the same country, <code>hostside status</code> took
+0.15 s.</li>
+</ul>
+<h2 id="keeping-it-up">Keeping it up</h2>
+<p>A forward that has ended leaves its socket file behind. The path is still
+there, nothing listens on it, and every command fails. <code>hostside</code> says which
+case it found:</p>
+<pre tabindex="0"><code>hostside: cannot connect to the broker at /run/user/1000/hostside.sock: Connection refused (os error 111) (pass --sock PATH or set HOSTSIDE_SOCK)
+  nothing is listening on this socket: if it is forwarded over SSH, the tunnel may have ended (start it again); on the host itself, check that hostsided is running
+</code></pre>
+<p>A forward started by hand is restarted by nothing, and ours have ended
+unnoticed: three in one day of use, the cause not found. Run it under
+something that starts it again. A systemd user unit does:</p>
+<pre tabindex="0"><code class="language-ini"># ~/.config/systemd/user/hostside-tunnel.service
+[Unit]
+Description=SSH forward of a hostside client's socket
+
+[Service]
+ExecStart=/usr/bin/ssh -N \
+    -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+    -o ExitOnForwardFailure=yes -o StreamLocalBindUnlink=yes \
+    -L %t/hostside.sock:/run/hostside/proj/api.sock proj@box.example.com
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+</code></pre>
+<pre tabindex="0"><code class="language-sh">systemctl --user daemon-reload
+systemctl --user enable --now hostside-tunnel
+<span class="hl-keyword">export</span> <span class="hl-var">HOSTSIDE_SOCK</span><span class="hl-punct">=</span><span class="hl-var">$XDG_RUNTIME_DIR</span>/hostside.sock
+</code></pre>
+<p><code>%t</code> is the user's runtime directory, <code>$XDG_RUNTIME_DIR</code>. The unit has no
+terminal to ask on, so the key must work without a passphrase prompt and the
+host's key must already be in <code>known_hosts</code>: log in once by hand first.</p>
+<p>With the unit, both ways a forward ends are covered. When the ssh process
+dies, systemd starts another after <code>RestartSec</code>, and that one replaces the
+socket file. When the link goes silent, ssh exits after its three unanswered
+asks (90 s with the options above) and is started again the same way.</p>
+<h2 id="a-tls-front">A TLS front</h2>
+<p>We have not run this; it is here for what it would have to do. The broker
+speaks HTTP/1.1 on the socket, so a reverse proxy that terminates TLS could
+stand in front of it for programs that speak the API. <code>hostside</code> itself
+takes a socket path and nothing else.</p>
+<ul>
+<li><strong>It must run as the client's uid.</strong> The broker sees the proxy as the
+caller, and refuses any other uid.</li>
+<li><strong>It must demand a client certificate, and accept only the callers you
+mean.</strong> There is no token: without a certificate anyone who reaches the
+port is the client, and with one, so is anyone whose certificate it
+accepts.</li>
+<li>It must pass HTTP upgrades through: <code>POST /v1/sandboxes/{name}/stream</code>
+answers 101 and carries raw bytes both ways (<a href="spec.html">SPEC.md</a>,
+<em>Stream</em>).</li>
+</ul>
+<h2 id="what-was-run-and-what-was-not">What was run, and what was not</h2>
+<ul>
+<li><strong>A cloud box</strong> (nested virtualization), used from a desktop for a day
+through hand-started forwards, by two keys into one user: <code>status</code>, <code>new</code>,
+<code>ls</code>, <code>run</code>, <code>resume</code>, <code>grants</code>, <code>network</code>, <code>git push</code>, <code>git fetch</code> and
+<code>environment build</code>.</li>
+<li><strong>One machine through an SSH server on its loopback</strong>, the forward under a
+transient systemd user unit with the options above: <code>status</code>, <code>new</code>,
+<code>run</code>, <code>cp</code> both ways, <code>shell</code>, <code>forward</code> and <code>stop</code>. With the ssh process
+killed, the socket file stayed, <code>hostside</code> printed <code>Connection refused</code>,
+and the unit had the forward working again after <code>RestartSec</code>. With the
+server's side of the session frozen and <code>ServerAliveInterval=5</code>, ssh gave
+up after 15 s and was started again.</li>
+<li><strong>Not run:</strong> the unit file above from disk (<code>systemd-analyze verify</code>
+passes it, and the same options ran as a transient unit); a Mac as the
+other machine (<code>hostside</code> compiles for macOS and has not been run there);
+the TLS front.</li>
+</ul>
+      <nav class="pager" aria-label="Adjacent pages">
+        <a class="prev" href="./config-cookbook.html"><span>Previous</span><strong>← Config cookbook</strong></a>
+        <a class="next" href="./config-map.html"><span>Next</span><strong>Config map →</strong></a>
+      </nav>
+      <footer class="doc-foot">
+        Source: <a href="https://github.com/storkme/hostside/blob/main/docs/remote.md">docs/remote.md</a>
+      </footer>
+    </article>
+  </main>
+  <aside class="toc" aria-label="On this page">
+<h2>On this page</h2>
+<ul>
+<li class="toc-2"><a href="#the-forward">The forward</a></li>
+<li class="toc-2"><a href="#who-you-are-on-the-host">Who you are on the host</a></li>
+<li class="toc-2"><a href="#what-works-through-it">What works through it</a></li>
+<li class="toc-2"><a href="#keeping-it-up">Keeping it up</a></li>
+<li class="toc-2"><a href="#a-tls-front">A TLS front</a></li>
+<li class="toc-2"><a href="#what-was-run-and-what-was-not">What was run, and what was not</a></li>
+</ul>
+</aside>
+</div>
+<script>
+(function () {
+  var btn = document.querySelector(".nav-toggle");
+  var nav = document.getElementById("site-nav");
+  if (btn && nav) {
+    btn.addEventListener("click", function () {
+      var open = nav.classList.toggle("open");
+      btn.setAttribute("aria-expanded", open ? "true" : "false");
+    });
+    document.addEventListener("keydown", function (e) {
+      if (e.key === "Escape" && nav.classList.contains("open")) {
+        nav.classList.remove("open");
+        btn.setAttribute("aria-expanded", "false");
+        btn.focus();
+      }
+    });
+  }
+  var tocLinks = [].slice.call(document.querySelectorAll(".toc a[href^='#']"));
+  if (!tocLinks.length) return;
+  var targets = tocLinks.map(function (a) {
+    return { link: a, el: document.getElementById(a.getAttribute("href").slice(1)) };
+  }).filter(function (t) { return t.el; });
+  if (!targets.length) return;
+  function mark(active) {
+    targets.forEach(function (t) {
+      var on = t === active;
+      t.link.classList.toggle("active", on);
+      if (on) t.link.setAttribute("aria-current", "location");
+      else t.link.removeAttribute("aria-current");
+    });
+  }
+  function pick() {
+    var top = 96;
+    var cur = targets[0];
+    for (var i = 0; i < targets.length; i++) {
+      if (targets[i].el.getBoundingClientRect().top <= top) cur = targets[i];
+      else break;
+    }
+    mark(cur);
+  }
+  var ticking = false;
+  addEventListener("scroll", function () {
+    if (ticking) return;
+    ticking = true;
+    requestAnimationFrame(function () { ticking = false; pick(); });
+  }, { passive: true });
+  pick();
+})();
+</script>
+</body>
+</html>

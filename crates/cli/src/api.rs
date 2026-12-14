@@ -9,6 +9,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde_json::Value;
 use std::fmt;
+use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use tokio::net::UnixStream;
 
@@ -17,8 +18,9 @@ const ANSWER_MAX: usize = 16 << 20;
 
 #[derive(Debug)]
 pub enum Error {
-    /// The socket did not take the connection.
-    Connect { sock: PathBuf, err: std::io::Error },
+    /// The socket did not take the connection. `stale` marks a socket file that
+    /// is there and refused: nothing listens on it any more.
+    Connect { sock: PathBuf, err: std::io::Error, stale: bool },
     /// The broker answered with a refusal: `{"error": {"code", "message", ...}}`.
     Broker { status: u16, code: String, message: String, extra: Vec<(String, String)>, raw: Bytes },
     /// Anything else: a broken connection, an answer that does not read.
@@ -47,11 +49,20 @@ impl Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::Connect { sock, err } => write!(
-                f,
-                "cannot connect to the broker at {}: {err} (pass --sock PATH or set HOSTSIDE_SOCK)",
-                sock.display()
-            ),
+            Error::Connect { sock, err, stale } => {
+                // The printed path has its doubled separators collapsed: one built from
+                // `$XDG_RUNTIME_DIR` and a name often carries one, and a person reads this.
+                write!(
+                    f,
+                    "cannot connect to the broker at {}: {err} (pass --sock PATH or set HOSTSIDE_SOCK)",
+                    sock.components().collect::<PathBuf>().display()
+                )?;
+                if *stale {
+                    // Decided where the error was built (`Client::connect`): Display does not touch the filesystem.
+                    write!(f, "\n  nothing is listening on this socket: if it is forwarded over SSH, the tunnel may have ended (start it again); on the host itself, check that hostsided is running")?;
+                }
+                Ok(())
+            }
             Error::Broker { status, code, message, extra, .. } => {
                 write!(f, "{code}: {message}")?;
                 let inline: Vec<String> =
@@ -126,7 +137,14 @@ impl Client {
     }
 
     async fn connect(&self) -> Result<UnixStream, Error> {
-        UnixStream::connect(&self.sock).await.map_err(|err| Error::Connect { sock: self.sock.clone(), err })
+        UnixStream::connect(&self.sock).await.map_err(|err| {
+            // A socket file that refuses is one whose listener is gone: an ssh tunnel that
+            // has ended, or a broker that is not running (HS-133). A missing path, a regular
+            // file, a permission denial do not get the hint.
+            let stale = err.kind() == std::io::ErrorKind::ConnectionRefused
+                && std::fs::metadata(&self.sock).is_ok_and(|m| m.file_type().is_socket());
+            Error::Connect { sock: self.sock.clone(), err, stale }
+        })
     }
 
     /// One request; the answer whatever its status, its body unread.
@@ -308,6 +326,19 @@ mod tests {
             e.to_string(),
             "broker_grant_refused: the grant \"git.push\" was refused: unknown_capability (not on this host's menu) (grant: git.push, word: unknown_capability) [HTTP 409]"
         );
+    }
+
+    /// A stale socket's connect error prints the path with its doubled separators collapsed and
+    /// a second line naming both causes; not stale, the one line as before (HS-133).
+    #[test]
+    fn a_stale_socket_connect_prints_the_second_line() {
+        // The error as a real connect gives it, number and all; the number is the platform's.
+        let refused = || std::io::Error::from_raw_os_error(libc::ECONNREFUSED);
+        let first = format!("cannot connect to the broker at /run/user/1000/bob.sock: {} (pass --sock PATH or set HOSTSIDE_SOCK)", refused());
+        let e = Error::Connect { sock: "/run/user/1000//bob.sock".into(), err: refused(), stale: true };
+        assert_eq!(e.to_string(), format!("{first}\n  nothing is listening on this socket: if it is forwarded over SSH, the tunnel may have ended (start it again); on the host itself, check that hostsided is running"));
+        let e = Error::Connect { sock: "/run/user/1000//bob.sock".into(), err: refused(), stale: false };
+        assert_eq!(e.to_string(), first);
     }
 
     #[test]

@@ -24,7 +24,8 @@ and `/etc/tmpfiles.d/hostside-gateway-callers.conf` for a host caller of the gat
 are yours to make.
 [config-cookbook.md](config-cookbook.md) has more setups, as additions to
 deploy/'s fuller files, and [config-map.md](config-map.md) says which values
-must agree across the files.
+must agree across the files. Using a host from another machine, through an
+SSH forward of a client's socket, is [remote.md](remote.md)'s.
 
 Once the files are in place, before the units start, run `hostside-check`,
 as root (`sudo hostside-check`; `sudo scripts/install.sh --check` runs it

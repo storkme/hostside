@@ -54,6 +54,7 @@
 <ul>
 <li><a href="./walkthroughs.html">Walkthroughs</a></li>
 <li><a href="./config-cookbook.html">Config cookbook</a></li>
+<li><a href="./remote.html">From another machine</a></li>
 </ul>
 </div>
 <div class="nav-sec">
@@ -108,7 +109,8 @@ and <code>/etc/tmpfiles.d/hostside-gateway-callers.conf</code> for a host caller
 are yours to make.
 <a href="config-cookbook.html">config-cookbook.md</a> has more setups, as additions to
 deploy/'s fuller files, and <a href="config-map.html">config-map.md</a> says which values
-must agree across the files.</p>
+must agree across the files. Using a host from another machine, through an
+SSH forward of a client's socket, is <a href="remote.html">remote.md</a>'s.</p>
 <p>Once the files are in place, before the units start, run <code>hostside-check</code>,
 as root (<code>sudo hostside-check</code>; <code>sudo scripts/install.sh --check</code> runs it
 after the three programs' own checks, and an install ends with it). Each

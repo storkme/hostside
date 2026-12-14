@@ -54,6 +54,7 @@
 <ul>
 <li><a href="./walkthroughs.html">Walkthroughs</a></li>
 <li><a href="./config-cookbook.html">Config cookbook</a></li>
+<li><a href="./remote.html">From another machine</a></li>
 </ul>
 </div>
 <div class="nav-sec">
@@ -120,6 +121,12 @@ looks for it at its step 2, after the recipe). Against a held stack
 (<code>HOSTSIDE_HOLD=1 scripts/kvm_proof.sh</code>, <a href="index.html">README.md</a>, <em>Try it</em>):</p>
 <pre tabindex="0"><code class="language-sh"><span class="hl-keyword">export</span> <span class="hl-var">HOSTSIDE_SOCK</span><span class="hl-punct">=</span><span class="hl-var">$HOSTSIDE_HOLD_DIR</span>/dev/api.sock
 </code></pre>
+<p>From another machine, <code>$HOSTSIDE_SOCK</code> names a socket forwarded over SSH
+(<a href="remote.html">remote.md</a>). A forward that has ended leaves its socket file
+behind, so when the file is there and nothing listens on it, the
+<code>cannot connect to the broker</code> message has a second line that says so and
+names the two likely causes: the tunnel has ended, or <code>hostsided</code> is not
+running.</p>
 <h2 id="output-and-exit-status">Output and exit status</h2>
 <p>Output is for a person by default: aligned columns, sizes in KiB, MiB and
 GiB, durations as <code>4m30s</code>, times as how long ago or how soon. <code>--json</code> prints

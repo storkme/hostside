@@ -67,6 +67,11 @@
 #                      index.crates.io through its proxy (CONNECT 200, counted granted). Needs a route out of the container to the
 #                      real internet. Without it the guest still asks for the two names (and does reach them where the container has a
 #                      route); only the checks that they were reached are left out, and the phase says so.
+#   HOSTSIDE_PROOF_GIT_URL    an https URL of a public repository on github.com whose default branch has three commits or more: Phase 1f
+#                      (HS-125) creates a sandbox from the commit behind its tip, two deep, and reads HEAD in the guest. The stand-in
+#                      code host cannot serve it (a create's clone goes through the proxy to a public host; the stand-in is reached
+#                      only through the gateway), so this names a real one, and needs HOSTSIDE_PROOF_REAL_NET=1's route. Unset, the
+#                      phase says so and makes no check.
 #   HOSTSIDE_PROOF_LONG_CALL set to 1: Phase 6 also sends a 345 s streamed answer (one line every 5 s)
 #                      from a guest through the relay, front and gateway under max_secs = 400; adds about 6 minutes.
 #   HOSTSIDE_PROOF_STATE_DIR  an absolute path to a directory on the host: the runner's state (its images, jails and every
@@ -2474,6 +2479,7 @@ exec docker run --rm \
     -e HOSTSIDE_PROOF_FILES_UNDER \
     -e HOSTSIDE_PROOF_FILES_USED \
     -e HOSTSIDE_PROOF_REAL_NET \
+    -e HOSTSIDE_PROOF_GIT_URL \
     -e HOSTSIDE_PROOF_LONG_CALL \
     --entrypoint bash \
     "$TAG" \

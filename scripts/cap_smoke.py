@@ -34,6 +34,16 @@ Drives a running hostsided + hostside-runner across eleven phases (the seventh o
           refused, `github.com` still let through), a change back to two is
           broker_widen (tighten-only), four malformed lists are refused, and the
           audit holds the key rule's create row, one change row and the refusals' rows.
+  Phase 1f (--sock; HS-125): a create from a commit id that is not the tip, two deep
+          (HOSTSIDE_PROOF_GIT_URL, a public https repository on github.com: the stand-in
+          code host is reached only through the gateway, never by a create's clone; with
+          HOSTSIDE_PROOF_REAL_NET=1's route): in the guest HEAD is that commit,
+          detached, two deep (the commits there: it and its parents, both of a merge's;
+          the shallow boundary right behind them) and the tip absent, the tree clean
+          and origin set, its fetch refspec too; an abbreviated id (one that is no
+          branch's or tag's name) and a commit the server lacks are
+          broker_clone_failed, the first saying a full id works. Without the URL
+          the phase says so and makes no check.
   Phase 2 (--cap-client-sock + --control-sock, against the real hostside-gateway with
           scripts/cap_tool.py behind it):
           guest curl --unix-socket "$HOSTSIDE_CAP_SOCK" -> vsock 1081 -> hostside-gateway-front
@@ -138,6 +148,8 @@ import http.client
 import json
 import os
 import re
+import shlex
+import shutil
 import socket
 import subprocess
 import sys
@@ -1001,6 +1013,196 @@ def smoke_profiles_compose(sock_path, broker_audit):
                 check("i. delete it", st == 204, f"HTTP {st}")
             except Exception as e:
                 check("i. delete it", False, f"{type(e).__name__}: {e}")
+
+
+def commit_id(s):
+    """A full commit id as git prints one: 40 hex digits (64 in a sha256 repository)."""
+    return isinstance(s, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", s) is not None
+
+
+# What `git remote add` gives a remote, and what a create from a commit must leave in `origin`:
+# the fetch refspec of a clone of every branch.
+CLONE_FETCH_REFSPEC = "+refs/heads/*:refs/remotes/origin/*"
+
+
+def commit_checkout_shell(dir, tip):
+    """What Phase 1f runs where a create made a repository from a commit (`dir`), as one line
+    for `bash -c`: `key=value` lines, judged by commit_checkout_ok(). `tip` is the tip's full id
+    (commit_id(): so it goes into a shell as it is). Whether a commit is there is read off
+    git's own word for it (`present` or `absent`), never off an exit status: an absent
+    object ends `cat-file -e` with 128 (`<id>^{commit}`) or with 1 (the id alone), and
+    `rev-parse --verify -q <id>` answers 0 for any well-made id, there or not."""
+    return (
+        f"cd {shlex.quote(dir)}; "
+        "echo head=$(git rev-parse HEAD); "
+        "git symbolic-ref -q HEAD >/dev/null 2>&1 && echo detached=no || echo detached=yes; "
+        "echo parents=$(git rev-parse HEAD^@ | sort | tr '\\n' ' '); "
+        "echo count=$(git rev-list --count HEAD); "
+        "echo shallow=$(sort .git/shallow 2>/dev/null | tr '\\n' ' '); "
+        f"git cat-file -e '{tip}^{{commit}}' 2>/dev/null && echo tip=present || echo tip=absent; "
+        "echo status=$(git status --porcelain | wc -l); "
+        "echo origin=$(git config remote.origin.url); "
+        "echo fetch=$(git config --get-all remote.origin.fetch | tr '\\n' ' '); "
+        "echo refs=$(git for-each-ref | wc -l)"
+    )
+
+
+def commit_checkout_ok(got, behind, parents, url):
+    """Whether the `fields()` of commit_checkout_shell()'s output are a repository made from
+    `behind`, two deep, as `git fetch --depth 2` leaves it: `HEAD` that commit, detached; the
+    commits there, it and its parents (`parents`: one, or both of a merge's, so three for a
+    merge) and none behind them, the shallow boundary right there (`.git/shallow` is those
+    parents); the tip absent; the working tree clean; `origin` as a clone sets it, its fetch
+    refspec too (CLONE_FETCH_REFSPEC); no ref (no branch was made)."""
+    return (
+        got.get("head") == behind
+        and got.get("detached") == "yes"
+        and got.get("parents") == " ".join(sorted(parents))
+        and got.get("count") == str(1 + len(parents))
+        and got.get("shallow") == " ".join(sorted(parents))
+        and got.get("tip") == "absent"
+        and got.get("status") == "0"
+        and got.get("origin") == url
+        and got.get("fetch") == CLONE_FETCH_REFSPEC
+        and got.get("refs") == "0"
+    )
+
+
+def smoke_create_from_commit(sock_path):
+    """HS-125: a create whose `source.git.revision` is a commit id that is not the tip.
+
+    The broker's own tests send the create's git steps to a fake guest; this is the same
+    create on a real guest. It needs a repository the guest's proxy can reach: a public https
+    URL on a host the `github` profile allows, so on github.com, given as
+    HOSTSIDE_PROOF_GIT_URL (the stand-in code host cannot serve it: it is reached only through
+    the capability gateway, and the proxy's address rule refuses the host's own addresses).
+    Without it the phase says so and makes no check."""
+    print(f"\n=== Phase 1f: a create from a commit id (HS-125) ({sock_path}) ===", flush=True)
+    url = os.environ.get("HOSTSIDE_PROOF_GIT_URL") or ""
+    names = []
+    try:
+        if not url:
+            print("     not made: HOSTSIDE_PROOF_GIT_URL is unset (a public https repository on github.com, with HOSTSIDE_PROOF_REAL_NET=1's route out of the container); the stand-in code host is reached only through the gateway, never by a create's clone", flush=True)
+            return
+        # Catches: a URL the broker would refuse for its host (so the phase fails for its own reason, not the create's).
+        if not check("a. HOSTSIDE_PROOF_GIT_URL is an https URL on github.com", url.startswith("https://github.com/") and "@" not in url and ":" not in url[len("https://github.com/") :], url):
+            return
+        # a. A commit that is not the tip: the one behind the default branch's, a merge or not, and
+        #    that commit's parents, which a fetch two deep reaches besides the commit itself. Both
+        #    read off the proof's own clone of the repository, on this host: bare, the default
+        #    branch alone, three deep (the tip, the commit behind it and that commit's parents:
+        #    all this phase reads), so that a large repository costs the proof little.
+        tmp = tempfile.mkdtemp(prefix="proof-git-")
+        try:
+            r = subprocess.run(["git", "clone", "-q", "--bare", "--single-branch", "--depth", "3", url, tmp], capture_output=True, text=True, timeout=600)
+            if r.returncode != 0:
+                check("a. the proof's own host clones the repository bare", False, f"exit {r.returncode} {r.stderr[-300:]!r}")
+                return
+            # Every branch and tag the repository advertises: the names a create's `clone --branch`
+            # finds, so the abbreviated id of d. below must be none of them (a branch or a tag may
+            # well be called like the first digits of a commit's id).
+            ls = subprocess.run(["git", "ls-remote", "--heads", "--tags", url], capture_output=True, text=True, timeout=120)
+
+            def rev(*args):
+                """`git rev-parse` in that clone: the ids it prints, or None when git refuses the revision."""
+                r = subprocess.run(["git", "--git-dir", tmp, "rev-parse", *args], capture_output=True, text=True, timeout=60)
+                return r.stdout.split() if r.returncode == 0 else None
+
+            tip, behind, parents = rev("HEAD"), rev("HEAD~1"), rev("HEAD~1^@")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        tip = tip[0] if tip else None
+        behind = behind[0] if behind else None
+        parents = parents or []
+        advertised = {line.split("\t", 1)[1].strip() for line in ls.stdout.splitlines() if "\t" in line} if ls.returncode == 0 else None
+        # Catches: a repository whose default branch is too short for the depth (a tip, the one behind it, and a parent of that one),
+        # or an id that is not a full one (the tip's goes into the guest's shell).
+        if not check("a. the default branch has a tip, a commit behind it and a parent of that one, full ids", commit_id(tip) and commit_id(behind) and bool(parents) and all(commit_id(p) for p in parents), f"tip={tip} behind={behind} parents={parents}"):
+            return
+
+        # Catches: a repository whose branches and tags could not be listed (then no abbreviated id can be chosen
+        # that is surely no name), or one whose every length of it is the name of a branch or a tag.
+        short = None
+        if advertised is not None:
+            short = next((behind[:n] for n in range(7, 40) if f"refs/heads/{behind[:n]}" not in advertised and f"refs/tags/{behind[:n]}" not in advertised), None)
+        if not check(
+            "a. an abbreviated id of the commit behind the tip that is no branch's or tag's name",
+            short is not None,
+            f"{short} ({len(advertised or ())} names advertised)" if advertised is not None else f"ls-remote exit {ls.returncode} {ls.stderr[-300:]!r}",
+        ):
+            return
+
+        def create(revision, depth=None):
+            """The create of a git source at `revision`. Its sandbox is kept for the end whatever it
+            answers: one that should have failed and did not must not stay."""
+            source = {"url": url, "revision": revision}
+            if depth is not None:
+                source["depth"] = depth
+            st, body = call(sock_path, "POST", "/v1/sandboxes", {"task": "kvm-commit", "vcpus": 1, "timeout_ms": 300000, "profile": "github", "source": {"git": source}}, timeout=300)
+            if isinstance(body, dict) and isinstance(body.get("name"), str):
+                names.append(body["name"])
+            return st, body
+
+        # b. The create, at the commit behind the tip, two deep.
+        st, sb = create(behind, 2)
+        # Catches: the create refused or failed (the id given to `clone --branch`), or answered before the guest's git was done.
+        if not check(
+            "b. create with source.git.revision = the commit behind the tip, depth 2: 201, running",
+            st == 201 and isinstance(sb, dict) and isinstance(sb.get("name"), str) and sb.get("status") == "running",
+            f"HTTP {st} {sb}",
+        ):
+            return
+        name = sb["name"]
+
+        # c. In the guest: HEAD is that commit, detached; two deep, so the commits there are it and
+        #    its parents (both of a merge's) and the shallow boundary is right behind them; the tip
+        #    is absent; the tree is the commit's; origin as a clone sets it, its fetch refspec included.
+        st, out, err, last = run_cmd(sock_path, name, GUEST_GIT + commit_checkout_shell("/work/sandbox", tip), timeout_ms=60000)
+        got = fields(out)
+        # Catches: a clone --branch of the id (HEAD elsewhere, a branch made), the depth not kept (the tip present, more history than two deep)
+        # or not reached (no parent there), a boundary that is not the depth's, a tree that is not the commit's, or origin
+        # unset or without its fetch refspec.
+        check(
+            "c. in the guest: HEAD is that commit, detached; 2 deep (it and its parents, 3 commits for a merge), the shallow boundary there, the tip's absent; the tree clean; origin set with its fetch refspec; no ref",
+            st == 200 and commit_checkout_ok(got, behind, parents, url),
+            f"HTTP {st} got={got} want head={behind} parents={parents} origin={url} err={err[-300:]!r}",
+        )
+
+        # d. An abbreviated id, no branch's or tag's name: taken as a name, git finds none, and the refusal says a full id works.
+        st, body = create(short)
+        e = body.get("error") if isinstance(body, dict) else None
+        # Catches: a short id taken as a commit (the four steps: the server's `not our ref`, not the clone's `not found`),
+        # a refusal without the way out, or a create that succeeded: a name was found after all (it is deleted at the end).
+        check(
+            f"d. create with the abbreviated id {short} (no branch's or tag's name): 422 broker_clone_failed, exit_code 128, and the message says a full id works",
+            st == 422
+            and isinstance(e, dict)
+            and e.get("code") == "broker_clone_failed"
+            and e.get("exit_code") == 128
+            and "full id" in str(e.get("message"))
+            and "not found" in str(e.get("stderr_tail")),
+            f"HTTP {st} {body}",
+        )
+
+        # e. A commit the server does not have: the fetch's refusal ends the create. What is held to is the broker's:
+        #    its status and code, git's exit code, and the server's "not our ref" (github.com's words,
+        #    as seen on 2026-12-15): git exits 128 for an unreachable proxy too, which must not pass here.
+        st, body = create("0" * 40)
+        e = body.get("error") if isinstance(body, dict) else None
+        check(
+            "e. create with a commit the server does not have: 422 broker_clone_failed, exit_code 128 with the server's 'not our ref'",
+            st == 422 and isinstance(e, dict) and e.get("code") == "broker_clone_failed" and e.get("exit_code") == 128
+            and "not our ref" in str(e.get("stderr_tail")),
+            f"HTTP {st} {body}",
+        )
+    finally:
+        # A failure must not leave a sandbox under the client the other phases use.
+        for name in names:
+            try:
+                st, _ = call(sock_path, "DELETE", f"/v1/sandboxes/{name}")
+                check("f. delete it", st == 204, f"HTTP {st}")
+            except Exception as e:
+                check("f. delete it", False, f"{type(e).__name__}: {e}")
 
 
 def daemon_logs_of(sock_path, name, query=""):
@@ -5007,6 +5209,7 @@ def main():
     smoke_console_across_resume(args.sock)
     smoke_network_counts(args.sock, args.cap_client_sock, args.broker_log, args.runner_log)
     smoke_profiles_compose(args.sock, args.broker_audit)
+    smoke_create_from_commit(args.sock)
     if args.cap_client_sock:
         if not args.control_sock:
             print("ERROR: --control-sock is required when --cap-client-sock is set", file=sys.stderr)

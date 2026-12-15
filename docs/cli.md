@@ -207,6 +207,26 @@ box=$(hostside new --environment rust-base --disk 12G)
 box=$(hostside new --environment rust-base --no-keep)
 ```
 
+`--git URL` clones a public repository into `/work/sandbox` before the
+first command, `--depth N` commits deep (1 by default, so shallow). `--rev
+REV` is what is checked out: a branch or a tag by its name, or a commit by
+its full id (40 hex digits, or 64 in a sha256 repository), which is fetched
+at that depth and checked out detached, with no branch made. An
+abbreviated id cannot be fetched: `--rev 55b4163` is taken as a name, and
+when no branch or tag has it, the refusal says a full id works. A branch or
+tag whose *name* is 40 or 64 hex digits is taken as a commit id instead,
+and the create fails as for a commit the server does not have. `hostside
+git fetch` reads a sandbox made from a commit by its `HEAD` (the first row
+of its table below), and `hostside git push` puts branches into it as into
+any sandbox, its `HEAD` staying detached (the output says so); as a shallow
+sandbox like one a first push made, both refuse a history it does not
+reach. A sha256 one both refuse by name.
+
+```sh
+box=$(hostside new --git https://github.com/o/r --rev 55b41638296db59e2f36d0d6465fe1897be33ac5 --depth 50)
+hostside run "$box" -- git -C /work/sandbox rev-parse HEAD
+```
+
 With no keep flag and no environment keep default, `new` keeps for 1d by
 default when the client may keep and `--env` is absent. Use `--no-keep` for a
 throwaway; it is deleted when it stops, and an idle stop can come before the
@@ -949,10 +969,10 @@ in the sandbox, is fetched there into a temporary ref, and the branch is
 moved by git itself there (`git push . <tmp-ref>:refs/heads/<dst>`, under
 `receive.denyCurrentBranch=updateInstead`); then the temporary ref and
 file go. A commit the sandbox has already is not bundled. A shallow sandbox
-(one a first push made) cannot take a commit whose history forks beyond its
-boundary: refused, "the sandbox's history does not reach far enough for
-this commit: fetch first (`hostside git fetch`), or push a commit it
-reaches", nothing changed. As git does, an untracked file the update
+(one a first push or a create from `--git` made) cannot take a commit whose
+history forks beyond its boundary: refused, "the sandbox's history does not
+reach far enough for this commit: fetch first (`hostside git fetch`), or
+push a commit it reaches", nothing changed. As git does, an untracked file the update
 would overwrite refuses it, nothing changed, with git's own line
 (`Untracked working tree file 'new.txt' would be overwritten by merge`),
 and an ignored file at a path the update brings is replaced. A branch the
@@ -1040,7 +1060,7 @@ With none, the sandbox's `HEAD` into `hostside/<box>`.
 
 | refspec | from the sandbox | into, locally |
 |---|---|---|
-| nothing, or `HEAD` | its `HEAD`: the tip of the branch checked out there, or the commit a detached `HEAD` is on | `hostside/<box>` |
+| nothing, or `HEAD` | its `HEAD`: the tip of the branch checked out there, or the commit a detached `HEAD` is on (one a create from `--rev <commit id>` left: that commit) | `hostside/<box>` |
 | `feature` | that branch | `hostside/<box>` |
 | `feature:from-box`, `feature:refs/heads/x/y` | that branch | `from-box`, `x/y` |
 | `:from-box`, `HEAD:from-box` | its `HEAD` | `from-box` |
@@ -1115,9 +1135,9 @@ several). The bundle is `<commit> --not <bases>`, made in a temporary bare
 repository outside `/work/sandbox` whose objects reach the sandbox's. With
 no base, the whole history is bundled when the sandbox's repository is not
 shallow, as git fetches unrelated histories; when it is shallow (one a
-first push made, into a local repository that shares nothing with it),
-refused: "the sandbox's history shares no commit with this repository and
-is shallow, so it cannot be sent whole". A commit your repository has
+first push or a create from `--git` made, into a local repository that
+shares nothing with it), refused: "the sandbox's history shares no commit
+with this repository and is shallow, so it cannot be sent whole". A commit your repository has
 already is not bundled: the branch alone is moved. One bundle is at most
 64 MiB, the most one read from a sandbox takes (`GET …/files`); over it,
 refused with the size, "what the sandbox has of `main`'s history packs to

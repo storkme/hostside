@@ -1169,18 +1169,33 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
         }
     }
     if let Some(git) = &plan.source_git {
-        let exec = proto::Exec {
-            argv: git.argv(rules::SANDBOX_CWD),
-            env: Default::default(),
-            cwd: rules::WORK.into(),
-            uid: 1000,
-            id: None,
-            detach: false,
+        // One budget for every step (the clone alone, or the four of a commit id: `GitSource::steps`),
+        // so a create from a commit takes no longer than one from a branch.
+        let until = Instant::now() + Duration::from_secs(app.cfg.limits.clone_secs);
+        // A step's answer when the budget before it was spent: as one that ran out of it.
+        let spent = || {
+            Ok(PlainExit { code: None, signal: None, spawn_failed: false, stdout_tail: vec![], stderr_tail: vec![], timed_out: true })
         };
-        let r = meta
-            .timings
-            .timed("clone", exec_plain(app, &row, exec, Duration::from_secs(app.cfg.limits.clone_secs)))
-            .await;
+        let mut r = spent();
+        for argv in git.steps(rules::SANDBOX_CWD) {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                r = spent();
+                break;
+            }
+            let exec = proto::Exec {
+                argv,
+                env: Default::default(),
+                cwd: rules::WORK.into(),
+                uid: 1000,
+                id: None,
+                detach: false,
+            };
+            r = meta.timings.timed("clone", exec_plain(app, &row, exec, left)).await;
+            if !matches!(&r, Ok(c) if c.code == Some(0)) {
+                break;
+            }
+        }
         let failed = |code: Option<i64>, tail: Vec<u8>| {
             // Git's words from the guest, bounded as before and blanked as every guest text is.
             let stderr_tail = {
@@ -1191,7 +1206,13 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
                 }
                 crate::agent::shown_lines(&text[from..])
             };
-            BrokerError::clone_failed(code, stderr_tail)
+            let mut e = BrokerError::clone_failed(code, stderr_tail);
+            // A revision shaped like a short commit id was cloned as a name, and git found
+            // none (its own exit): say what a commit takes.
+            if let (Some(128), Some(hint)) = (code, git.revision.as_deref().and_then(rules::abbreviated_hint)) {
+                e.message = format!("{}; {hint}", e.message);
+            }
+            e
         };
         match r {
             Ok(c) if c.code == Some(0) => {}

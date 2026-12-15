@@ -288,8 +288,12 @@ pub struct NewOpts {
     #[arg(
         long,
         value_name = "REV",
-        help = "the branch, tag or commit to check out (needs --git)",
-        long_help = "What the clone checks out: a branch, a tag or a commit. Only with --git."
+        help = "the branch, tag or commit (by its full id) to check out (needs --git)",
+        long_help = "What the clone checks out: a branch, a tag, or a commit by its full id (40 hex \
+                     digits, 64 in a sha256 repository), which is fetched --depth deep and checked \
+                     out detached, with no branch made. An abbreviated id cannot be fetched: it is \
+                     taken as a branch or a tag's name, and a name of 40 or 64 hex digits as a \
+                     commit id. Only with --git."
     )]
     rev: Option<String>,
 

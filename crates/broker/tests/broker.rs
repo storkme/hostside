@@ -2030,6 +2030,134 @@ async fn a_clone_ended_by_a_signal_has_the_signals_exit_code() {
     );
 }
 
+/// The git execs the broker sent one guest, in order.
+fn git_execs(h: &H, name: &str) -> Vec<Value> {
+    let vm = h.vm_id(name);
+    h.frames_to("exec").into_iter().filter(|f| f.vm == vm && f.body["argv"][0] == "git").map(|f| f.body).collect()
+}
+
+const SHA1: &str = "0123456789abcdef0123456789abcdef01234567";
+const SHA256: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+/// HS-125: a `revision` that is a full commit id (40 hex digits, 64 in a sha256 repository) is
+/// never given to `clone --branch`, which takes none. The guest makes the repository in four
+/// steps, each the clone's own exec (the sandbox user, in `/work`, no env of the client's):
+/// `init` (`--object-format=sha256` for 64 digits), the remote `origin` as a clone sets it,
+/// one fetch of that commit at the depth, and `switch --detach` to it, with nothing of the
+/// client's where git reads an option. (`tests/git_commit.rs` runs them with a real git.)
+#[tokio::test]
+async fn a_commit_id_is_fetched_and_checked_out_in_the_guest() {
+    let h = start().await;
+    for (n, (id, depth, init)) in [(SHA1, "3", vec!["init"]), (SHA256, "1", vec!["init", "--object-format", "sha256"])].into_iter().enumerate() {
+        let body = json!({"profile": "github", "source": {"git": {"url": "https://github.com/o/r", "revision": id, "depth": depth.parse::<u64>().unwrap()}}});
+        let r = h.call("chatbot-a", "POST", "/v1/sandboxes", Some(body)).await;
+        assert_eq!(r.status, 201, "{}", r.json());
+        let name = format!("sw-chatbot-a-{}", n + 1);
+        assert_eq!((r.json()["name"].as_str(), h.status_of(&name).as_str()), (Some(name.as_str()), "running"));
+        assert!(r.headers.get("server-timing").is_some_and(|v| v.to_str().unwrap().contains("clone;dur=")), "{:?}", r.headers.get("server-timing"));
+        let exec = |step: &[&str]| json!({"argv": step, "env": {}, "cwd": "/work", "uid": 1000});
+        let mut first = vec!["git", "-C", "/work/sandbox"];
+        first.extend(init);
+        assert_eq!(
+            git_execs(&h, &name),
+            vec![
+                exec(&first),
+                exec(&["git", "-C", "/work/sandbox", "remote", "add", "--", "origin", "https://github.com/o/r"]),
+                exec(&["git", "-C", "/work/sandbox", "fetch", "--depth", depth, "--no-recurse-submodules", "--", "origin", id]),
+                exec(&["git", "-C", "/work/sandbox", "switch", "--detach", "--", id]),
+            ],
+            "{id}"
+        );
+        if n == 0 {
+            // The client's running cap is two: room for the third create.
+            h.stop("chatbot-a", &name).await;
+        }
+    }
+    // A name is cloned as before: one step, `--branch` and all.
+    h.create("chatbot-a", json!({"profile": "github", "source": {"git": {"url": "https://github.com/o/r", "revision": "v1.0"}}})).await;
+    assert_eq!(git_execs(&h, "sw-chatbot-a-3")[0]["argv"], json!(["git", "clone", "--depth", "1", "--no-recurse-submodules", "--branch", "v1.0", "--", "https://github.com/o/r", "/work/sandbox"]));
+}
+
+/// HS-125: a commit the server does not give (it has no such commit, or will not fetch by id)
+/// is `broker_clone_failed` with git's own words, as a clone's failure: the steps before it
+/// ran, the one after never does, and the sandbox is stopped, deleted and ledgered, keeping
+/// nothing. A step that runs out of `clone_secs` (one budget for the four) is the same answer
+/// with no exit code.
+#[tokio::test]
+async fn a_commit_id_that_is_not_fetched_is_a_clone_failed_with_nothing_left() {
+    let h = start_with(|c| c.replacen("[limits]\n", "[limits]\nclone_secs = 1\n", 1)).await;
+    let not_ours = || {
+        Program::Instant {
+            stderr: vec![b"fatal: remote error: upload-pack: not our ref 0123456789abcdef0123456789abcdef01234567\n".to_vec()],
+            stdout: vec![],
+            exit: 128,
+        }
+    };
+    h.fake.lock().unwrap().programs.insert("git -C /work/sandbox fetch".into(), not_ours());
+    for (n, program) in ["not ours", "out of time"].into_iter().enumerate() {
+        if program == "out of time" {
+            // The fetch never ends: the one budget of the four steps runs out on it.
+            let mut f = h.fake.lock().unwrap();
+            f.programs.insert("git -C /work/sandbox fetch".into(), Program::Held { stdout: vec![], exit: 0 });
+        }
+        let body = json!({"profile": "github", "source": {"git": {"url": "https://github.com/o/r", "revision": SHA1, "depth": 2}}});
+        let r = h.call("chatbot-a", "POST", "/v1/sandboxes", Some(body)).await;
+        assert_eq!((r.status, r.code().as_str()), (422, "broker_clone_failed"), "{program}: {}", r.json());
+        assert_eq!(r.json()["error"]["message"], "git clone failed in the sandbox");
+        let e = &r.json()["error"];
+        if program == "not ours" {
+            assert_eq!((e["exit_code"].as_i64(), e["stderr_tail"].as_str()), (Some(128), Some("fatal: remote error: upload-pack: not our ref 0123456789abcdef0123456789abcdef01234567\n")));
+        } else {
+            assert_eq!((e["exit_code"].as_i64(), e["stderr_tail"].as_str()), (None, Some("")), "a step out of time");
+        }
+        let name = format!("sw-chatbot-a-{}", n + 1);
+        let steps = git_execs(&h, &name);
+        assert_eq!(steps.len(), 3, "{program}: init, the remote and the fetch; no switch");
+        assert_eq!(steps[2]["argv"], json!(["git", "-C", "/work/sandbox", "fetch", "--depth", "2", "--no-recurse-submodules", "--", "origin", SHA1]));
+        // Stopped (ledgered) and deleted, as a failed clone is: its console kept nothing.
+        assert_eq!(h.status_of(&name), "deleted");
+        assert_eq!(h.reqs_to("POST", "/stop").len(), n + 1, "ledgered before the delete");
+        assert!(h.fake.lock().unwrap().kept.is_empty(), "no console of it is kept");
+    }
+    let m = h.metrics().await;
+    assert!(m.contains("hostside_guest_ends_total{reason=\"create_failed\"} 2"), "{m}");
+}
+
+/// HS-125: an abbreviated commit id cannot be told from a branch or a tag's name by its shape
+/// (`20261214` is a tag's name as much as a commit's), so it is cloned as a name. A name that
+/// is there is cloned; one that is not is git's own refusal, and the message then says a commit
+/// is taken by its full id. Any other missing name keeps the message it had.
+#[tokio::test]
+async fn an_abbreviated_commit_id_is_cloned_as_a_name_and_the_refusal_names_the_way_out() {
+    let h = start().await;
+    h.create("chatbot-a", json!({"profile": "github", "source": {"git": {"url": "https://github.com/o/r", "revision": "20261214"}}})).await;
+    assert_eq!(git_execs(&h, "sw-chatbot-a-1")[0]["argv"][6], "20261214", "a name that is there: cloned");
+    h.fake.lock().unwrap().programs.insert(
+        "git clone".into(),
+        Program::Instant {
+            stderr: vec![b"fatal: Remote branch 55b4163 not found in upstream origin\n".to_vec()],
+            stdout: vec![],
+            exit: 128,
+        },
+    );
+    for (i, (rev, message)) in [
+        ("55b4163", "git clone failed in the sandbox; source.git.revision looks like an abbreviated commit id, which git cannot fetch: give the commit's full id (40 hex digits, or 64 in a sha256 repository), or a branch or a tag by its name"),
+        ("20261214", "git clone failed in the sandbox; source.git.revision looks like an abbreviated commit id, which git cannot fetch: give the commit's full id (40 hex digits, or 64 in a sha256 repository), or a branch or a tag by its name"),
+        ("main", "git clone failed in the sandbox"),
+        ("v1.2", "git clone failed in the sandbox"),
+        ("deadbeef-dead-beef", "git clone failed in the sandbox"),
+        ("abc", "git clone failed in the sandbox"),
+    ]
+    .into_iter().enumerate() {
+        let body = json!({"profile": "github", "source": {"git": {"url": "https://github.com/o/r", "revision": rev}}});
+        let r = h.call("chatbot-a", "POST", "/v1/sandboxes", Some(body)).await;
+        assert_eq!((r.status, r.code().as_str()), (422, "broker_clone_failed"), "{rev}: {}", r.json());
+        assert_eq!(r.json()["error"]["message"], message, "{rev}");
+        assert_eq!(r.json()["error"]["exit_code"], 128);
+        assert_eq!(h.status_of(&format!("sw-chatbot-a-{}", i + 2)), "deleted");
+    }
+}
+
 #[tokio::test]
 async fn wrong_uid_is_refused() {
     let uid = unsafe { libc::getuid() };

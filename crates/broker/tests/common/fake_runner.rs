@@ -369,7 +369,9 @@ pub struct Fake {
     pub sleep_unit_ms: u64,
     /// Set: every `Program::Held` command ends.
     pub release: bool,
-    /// Programs by `argv[0]`, over the built-in ones.
+    /// Programs by `argv[0]`, over the built-in ones; or by the start of the command line (its
+    /// words joined by spaces, cut at a word's end: `git -C /work/sandbox fetch` is the fetch of
+    /// a create from a commit id, not its other steps). Of the keys that match, the longest wins.
     pub programs: BTreeMap<String, Program>,
     /// The most commands' directories the agent keeps (64 on the real one).
     pub keep_cmds: usize,
@@ -700,9 +702,25 @@ impl Fake {
     }
 
     fn program(&self, argv: &[String]) -> Program {
-        if let Some(p) = argv.first().and_then(|a| self.programs.get(a)) {
-            return p.clone();
+        let line = argv.join(" ");
+        let scripted = self
+            .programs
+            .iter()
+            .filter(|(k, _)| line.as_str() == k.as_str() || line.starts_with(&format!("{k} ")))
+            .max_by_key(|(k, _)| k.len())
+            .map(|(_, p)| p.clone());
+        if let Some(p) = scripted {
+            return p;
         }
+        // The create's git: the clone of no revision or a name, and the four steps a full
+        // commit id takes (`hostsided::rules::GitSource::steps`), each a clone's success.
+        let create_git = |argv: &[String]| {
+            argv.first().map(String::as_str) == Some("git")
+                && (argv.get(1).map(String::as_str) == Some("clone")
+                    || (argv.get(1).map(String::as_str) == Some("-C")
+                        && argv.get(2).map(String::as_str) == Some("/work/sandbox")
+                        && matches!(argv.get(3).map(String::as_str), Some("init" | "remote" | "fetch" | "switch"))))
+        };
         match argv.first().map(String::as_str) {
             // A command a test needs to find still running, however slow the machine: it ends
             // when it is killed. A numbered sleep is for a test that waits for the end.
@@ -712,7 +730,7 @@ impl Fake {
                 stdout: b"detached\n".to_vec(),
                 exit: 0,
             },
-            Some("git") if argv.get(1).map(String::as_str) == Some("clone") => {
+            Some("git") if create_git(argv) => {
                 Program::Instant { stderr: vec![], stdout: vec![b"Cloning into '/work/sandbox'...\n".to_vec()], exit: 0 }
             }
             Some("mkdir") => Program::Instant { stderr: vec![], stdout: vec![], exit: 0 },

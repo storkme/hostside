@@ -445,7 +445,9 @@ is on `deny-all`. The create judges them where it judged its profile: after
 
 `source` is one of three: `{"git": {…}}` for a public repo, no credentials,
 on a host one of the create's profiles allows, cloned into `/work/sandbox` before the
-201; `{"from": "<one of the caller's own sandbox names>"}`, which starts from
+201 (its `revision`: a branch or a tag by its name, or a commit by its full id,
+*What the broker asks of the runner on create*); `{"from": "<one of the
+caller's own sandbox names>"}`, which starts from
 a copy of that sandbox's kept workspace; or `{"environment": "<one of the
 caller's environments>"}`, which starts from a copy of that environment's
 disk and takes its defaults (*Environments*, *A create from an
@@ -890,7 +892,7 @@ which may name a path of its host's, stays in the broker's log).
 | `broker_workspace_unavailable` | 409 | the guest's workspace is `ro` or `none`: no upload, no detached command |
 | `broker_logs_gone` | 410 | the logs of a command the agent no longer keeps (see *Limits*); its object stays. The console of a sandbox that ended, which the host dropped before its `logs_until` (*The console*); the network counts of one whose end kept none, or whose counts the host lost (a runner's restart, a proxy or a gateway that never gave them) (*The network counts*) |
 | `broker_too_large` | 413 | a JSON body over 1 MiB, an upload over 32 MiB, one that unpacks past its cap, a file over the agent's 64 MiB |
-| `broker_clone_failed` | 422 | a create's `git clone` failed or ran out of `clone_secs`: git's `exit_code` (128 + the signal's number if a signal ended it, as every command's) and `stderr_tail` (its last 2 KiB of stderr, the caller's own content returned to the caller, never logged); the sandbox is stopped and deleted, its usage ledgered |
+| `broker_clone_failed` | 422 | a create's `git clone` failed or ran out of `clone_secs` (for a `revision` that is a commit id, one of the four git steps in its place, under the one `clone_secs`: *What the broker asks of the runner on create*): git's `exit_code` (128 + the signal's number if a signal ended it, as every command's) and `stderr_tail` (its last 2 KiB of stderr, the caller's own content returned to the caller, never logged); the sandbox is stopped and deleted, its usage ledgered. When git's exit is 128 and the `revision` is shaped like an abbreviated commit id (4 to 63 hex digits), which git cannot fetch and was taken as a branch or a tag's name, the message says so and that a commit is given by its full id |
 | `broker_upstream` | 502 | the runner failed or did not answer, or the guest closed a connection mid-call: `upstream_status` and `upstream_code` are the runner's (null when it did not answer), save one case in the runner-mapping table below: a grant refused at a resume that boots reads `502`, `boot_failed`, as before HS-9. Nothing is mirrored any more: always 502 |
 | `broker_disk_full` | 507 | the workspace had no room for an upload |
 | `broker_internal` | 500 | a broker bug (or a call the runner refused as badly built) |
@@ -1170,10 +1172,34 @@ request itself, and **always sets**:
   `timeout_ms` (default `timeout_default_ms`, else the smaller of
   `timeout_max_ms` and 5 minutes).
 - Then, over `open`, as the sandbox user: `mkdir -p /work/sandbox`, and for
-  `source.git`, `git clone --depth <depth, default 1> --no-recurse-submodules
-  [--branch <revision>] -- <url> /work/sandbox`, a plain exec under the
+  `source.git` the clone of `revision` into it, plain execs under the
   create's profiles (the guest reaches the git host through its proxy),
-  bounded by `clone_secs` (120). These are the broker's own steps: no
+  bounded by `clone_secs` (120) in all, one `clone` step of `Server-Timing`:
+  - `revision` none, or a branch or a tag's name (anything but a full commit
+    id's shape, 40 or 64 hex digits: `55b4163` is a name, as a tag may be
+    called so): `git clone --depth <depth, default 1> --no-recurse-submodules
+    [--branch <revision>] -- <url> /work/sandbox`;
+  - `revision` a full commit id (40 hex digits, or 64 for a sha256
+    repository), which `clone --branch` never takes: four execs in order,
+    `git -C /work/sandbox init` (with `--object-format=sha256` for 64
+    digits), `git -C /work/sandbox remote add -- origin <url>` (`origin` as
+    a clone sets it, with the fetch refspec of a clone of every branch),
+    `git -C /work/sandbox fetch --depth <depth> --no-recurse-submodules --
+    origin <id>` and `git -C /work/sandbox switch --detach -- <id>`. What
+    is in `/work/sandbox` is what a shallow clone of that commit gives:
+    `HEAD` on it, detached (no branch is made), `<depth>` commits of history
+    (`.git/shallow`), the working tree the commit's, no tag, no submodule.
+    A branch or a tag whose *name* has a full id's shape is taken as the id,
+    and the create fails as for a commit the server does not have. The first
+    step that fails is the clone's failure (`broker_clone_failed`, git's
+    exit code and words: `not our ref <id>` for a commit the server does not
+    give, `mismatched algorithms` for a 40-digit id of a sha256 repository
+    or a 64-digit one of a sha1 repository); the steps after it do not run.
+    `hostside git fetch` reads such a sandbox by its `HEAD` and `hostside
+    git push` puts branches into it as into any sandbox, its `HEAD` staying
+    detached; a sha256 one both refuse by name (docs/cli.md, *git fetch*,
+    *git push*).
+  These are the broker's own steps: no
   command id, nothing in the command list. The agent's environment gives git
   no terminal prompt and no LFS smudge (docs/engine.md).
 - 201 once all that is done. A failure of any of it stops and deletes the

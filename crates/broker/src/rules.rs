@@ -97,11 +97,50 @@ pub struct CreatePlan {
 pub struct GitSource {
     pub url: String,
     pub depth: u64,
+    /// `source.git.revision` as it was sent: nothing, a branch or tag's name, or a
+    /// full commit id ([`is_commit_id`]).
     pub revision: Option<String>,
 }
 
+/// A full commit id: 40 hex digits (sha1) or 64 (a sha256 repository), in either case.
+/// `clone --branch` never takes one, so the create fetches that commit instead ([`GitSource::steps`]).
+pub fn is_commit_id(r: &str) -> bool {
+    (r.len() == 40 || r.len() == 64) && r.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The object format a full commit id is made in, as `git init --object-format` names it:
+/// a 64-digit id can only be a sha256 repository's commit, and the repository made for it
+/// must be of the same format or the fetch refuses ("mismatched algorithms").
+fn object_format(id: &str) -> Option<&'static str> {
+    (id.len() == 64).then_some("sha256")
+}
+
+/// Shaped like an abbreviated commit id and like nothing else git names: 4 to 63 hex
+/// digits (git abbreviates no shorter than 4), not a full one. A branch or a tag may
+/// still be called that (`20261214` is a tag's name as much as a commit's), so it is
+/// cloned as a name; when git finds no such name, the refusal says a full id works
+/// ([`abbreviated_hint`]).
+fn looks_abbreviated(r: &str) -> bool {
+    (4..64).contains(&r.len()) && !is_commit_id(r) && r.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// What a failed clone says of a revision that looks like an abbreviated commit id: git
+/// cannot fetch by a short id, and a full one is checked out (HS-125).
+pub fn abbreviated_hint(r: &str) -> Option<&'static str> {
+    looks_abbreviated(r).then_some(
+        "source.git.revision looks like an abbreviated commit id, which git cannot fetch: \
+         give the commit's full id (40 hex digits, or 64 in a sha256 repository), or a branch or a tag by its name",
+    )
+}
+
 impl GitSource {
-    /// `git clone --depth <depth> --no-recurse-submodules [--branch <rev>] -- <url> <dir>`.
+    /// The revision as a full commit id, when it is one.
+    pub fn commit_id(&self) -> Option<&str> {
+        self.revision.as_deref().filter(|r| is_commit_id(r))
+    }
+
+    /// `git clone --depth <depth> --no-recurse-submodules [--branch <rev>] -- <url> <dir>`:
+    /// the one step of a create whose revision is none, or a branch or a tag's name.
     pub fn argv(&self, dir: &str) -> Vec<String> {
         let mut argv = vec![
             "git".to_string(),
@@ -118,6 +157,46 @@ impl GitSource {
         argv.push(self.url.clone());
         argv.push(dir.to_string());
         argv
+    }
+
+    /// The git commands the create runs in the guest, in order, each a plain exec as the
+    /// clone runs (`/work`, the sandbox user, no env of the client's), under one `clone_secs`:
+    /// the clone alone, or for a full commit id, which `clone --branch` never takes,
+    ///
+    /// - `git init` (`--object-format=sha256` for a 64-digit id: a sha256 repository's);
+    /// - `git remote add -- origin <url>`: `origin` as a clone sets it, with the fetch
+    ///   refspec of a clone of every branch (`+refs/heads/*:refs/remotes/origin/*`), so a
+    ///   later `git fetch` there gets the branches as a full clone would;
+    /// - `git fetch --depth <depth> --no-recurse-submodules -- origin <id>`: that commit and
+    ///   `<depth> - 1` behind it, shallow (`.git/shallow`), no tag (none was named), no
+    ///   submodule (as the clone's `--no-recurse-submodules`);
+    /// - `git switch --detach -- <id>`: HEAD on that commit, detached (no branch is made:
+    ///   the name would be the client's to choose). The working tree is the commit's.
+    ///
+    /// Nothing of the client's can be read as an option: the id is hex and the url is
+    /// `https://` (both judged in [`git_source`]), and each stands after git's `--`. The first
+    /// that fails ends the create (`broker_clone_failed`, git's words and exit code), as a
+    /// clone's failure does; `tests/git_commit.rs` runs them with a real git.
+    pub fn steps(&self, dir: &str) -> Vec<Vec<String>> {
+        let Some(id) = self.commit_id() else {
+            return vec![self.argv(dir)];
+        };
+        let git = |rest: &[&str]| -> Vec<String> {
+            let mut a = vec!["git".to_string(), "-C".to_string(), dir.to_string()];
+            a.extend(rest.iter().map(|s| s.to_string()));
+            a
+        };
+        let mut init = vec!["init"];
+        if let Some(f) = object_format(id) {
+            init.extend(["--object-format", f]);
+        }
+        let depth = self.depth.to_string();
+        vec![
+            git(&init),
+            git(&["remote", "add", "--", "origin", &self.url]),
+            git(&["fetch", "--depth", &depth, "--no-recurse-submodules", "--", "origin", id]),
+            git(&["switch", "--detach", "--", id]),
+        ]
     }
 }
 
@@ -1318,6 +1397,57 @@ mod tests {
         let p = plan("assistant", json!({"source": {"from": "sw-assistant-3"}})).unwrap();
         assert_eq!(p.source_from.as_deref(), Some("sw-assistant-3"));
         assert!(p.source_git.is_none());
+    }
+
+    /// HS-125: a revision that is a full commit id is not a `clone --branch`: the guest makes
+    /// the repository in four steps. A branch or a tag whose name is 40 hex digits is taken
+    /// as the id (git's own answer comes back when no commit has it); anything shorter that
+    /// looks like a short id is a name, cloned as one, and only a failed clone says a full id
+    /// works.
+    #[test]
+    fn a_commit_id_is_fetched_in_four_steps_and_a_short_one_is_a_name() {
+        const ID: &str = "0123456789abcdef0123456789abcdef01234567";
+        const ID256: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let git = |rev: &str, depth: Value| json!({"profile": "github", "source": {"git": {"url": "https://github.com/o/r", "revision": rev, "depth": depth}}});
+        let upper = ID.to_uppercase();
+        for (id, depth, init) in [
+            (ID, json!(3), vec!["git", "-C", "/work/sandbox", "init"]),
+            (ID256, json!(1), vec!["git", "-C", "/work/sandbox", "init", "--object-format", "sha256"]),
+            (upper.as_str(), json!(2), vec!["git", "-C", "/work/sandbox", "init"]),
+        ] {
+            let g = plan("bot", git(id, depth.clone())).unwrap().source_git.unwrap();
+            assert_eq!(g.commit_id(), Some(id));
+            let depth = depth.to_string();
+            assert_eq!(
+                g.steps("/work/sandbox"),
+                vec![
+                    init,
+                    vec!["git", "-C", "/work/sandbox", "remote", "add", "--", "origin", "https://github.com/o/r"],
+                    vec!["git", "-C", "/work/sandbox", "fetch", "--depth", &depth, "--no-recurse-submodules", "--", "origin", id],
+                    vec!["git", "-C", "/work/sandbox", "switch", "--detach", "--", id],
+                ],
+                "{id}"
+            );
+        }
+        let (long39, long63, long65) = ("f".repeat(39), "f".repeat(63), "f".repeat(65));
+        for name in ["main", "v1.0", "release/1.2", "55b4163", "20261214", "deadbeef", "abc", "cafe", "123456789012345678901234567890123456789", long65.as_str()] {
+            let g = plan("bot", git(name, json!(2))).unwrap().source_git.unwrap();
+            assert_eq!(g.commit_id(), None, "{name}: a name");
+            assert_eq!(g.steps("/work/sandbox").len(), 1, "{name}: one step, the clone");
+            assert_eq!(g.argv("/work/sandbox")[6], name, "sent as `--branch`");
+        }
+        // The shape rule comes first: a full id passes it, as a name does.
+        for bad in ["", "a b", "a\tb", "a:b", "x.y~", &"x".repeat(201)] {
+            assert_eq!(refused("bot", git(bad, json!(1))), "broker_bad_request", "{bad:?}");
+        }
+        // What a failed clone says of a revision that looks like a short id: a full id works.
+        const HINT: &str = "source.git.revision looks like an abbreviated commit id, which git cannot fetch: give the commit's full id (40 hex digits, or 64 in a sha256 repository), or a branch or a tag by its name";
+        for short in ["55b4163", "20261214", "dead", "DEADBEEF", long39.as_str(), long63.as_str()] {
+            assert_eq!(abbreviated_hint(short), Some(HINT), "{short}");
+        }
+        for not in ["abc", "v1.0", "main", "release/1.2", "deadbeef-dead", ID, ID256, "", long65.as_str()] {
+            assert_eq!(abbreviated_hint(not), None, "{not}");
+        }
     }
 
     #[test]

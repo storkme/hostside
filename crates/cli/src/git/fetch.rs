@@ -1761,6 +1761,81 @@ mod tests {
         drop(t2);
     }
 
+    /// A sandbox made by `hostside new --git UP --rev <commit id> --depth N` (HS-125): the
+    /// broker's own steps (`hostsided::rules::GitSource::steps`), run by a real git from
+    /// `local` at `commit`. HEAD is on the commit, detached; the repository is shallow and
+    /// holds no ref.
+    fn sandbox_from_commit(sb: &LocalSandbox, local: &Path, commit: &str, depth: u64) {
+        std::fs::create_dir_all(sb.work_dir()).unwrap();
+        let source = hostsided::rules::GitSource { url: format!("file://{}", local.display()), depth, revision: Some(commit.to_string()) };
+        for argv in source.steps(sb.work_dir().to_str().unwrap()) {
+            let out = Command::new(&argv[0]).args(&argv[1..]).env_clear().env("PATH", std::env::var_os("PATH").unwrap()).env("HOME", "/nonexistent").env("GIT_CONFIG_NOSYSTEM", "1").output().unwrap();
+            assert!(out.status.success(), "{argv:?}: {}", String::from_utf8_lossy(&out.stderr));
+        }
+    }
+
+    /// HS-125: a sandbox made from a commit id (shallow, no ref, HEAD detached on the commit)
+    /// is fetched as any sandbox is: by `HEAD`, into `hostside/<box>`, with the shallow
+    /// boundary as the base the local repository has. A sha256 one is refused by name, as any.
+    #[tokio::test]
+    async fn a_sandbox_made_from_a_commit_id_is_fetched_by_its_detached_head() {
+        let (t, repo) = local_repo(5);
+        let sb = LocalSandbox::new().unwrap();
+        let c3 = ok_git(&repo.dir, &["rev-parse", "main~2"]);
+        sandbox_from_commit(&sb, &repo.dir, &c3, 2);
+        assert_eq!(sb_git(&sb, &["rev-list", "--count", "HEAD"]), "2");
+        // HEAD's commit, under `HEAD`'s name; the shallow boundary (main~3) is the base.
+        let d = ok(fetch(&sb, &repo.dir, None, false, false).await, "from a commit id");
+        assert_eq!((d.commit.as_str(), d.branch.as_str(), d.old.as_deref(), d.new.as_str()), (c3.as_str(), "HEAD", None, c3.as_str()));
+        assert!((d.new_branch, d.forced, d.up_to_date) == (true, false, false), "{d:?}");
+        assert_eq!(d.lines("sw-test-1", "hostside/sw-test-1"), ["From sw-test-1", " * [new branch]      HEAD -> hostside/sw-test-1"]);
+        assert_eq!(ok_git(&repo.dir, &["rev-parse", "hostside/sw-test-1"]), c3);
+        assert_eq!(ok_git(&repo.dir, &["show", "hostside/sw-test-1:f2"]), "content 2");
+        assert_eq!(ok_git(&repo.dir, &["rev-parse", "--is-shallow-repository"]), "false");
+        // Again: up to date. The sandbox commits on its detached HEAD: a fast-forward.
+        let d = ok(fetch(&sb, &repo.dir, None, false, false).await, "again");
+        assert!(d.up_to_date && d.branch == "HEAD", "{d:?}");
+        sb_commit(&sb, "s1");
+        let new = sb_git(&sb, &["rev-parse", "HEAD"]);
+        let d = ok(fetch(&sb, &repo.dir, None, false, false).await, "after a commit");
+        assert_eq!((d.old.as_deref(), d.new.as_str(), d.branch.as_str()), (Some(c3.as_str()), new.as_str(), "HEAD"));
+        assert_eq!(d.lines("sw-test-1", "hostside/sw-test-1"), vec!["From sw-test-1".to_string(), format!("   {}..{}  HEAD -> hostside/sw-test-1", &c3[..7], &new[..7])]);
+        assert_eq!(ok_git(&repo.dir, &["show", "hostside/sw-test-1:s1.txt"]), "s1");
+        // The working tree of a detached HEAD is HEAD's: `--uncommitted` is for it.
+        std::fs::write(sb.work_dir().join("wip.txt"), "wip\n").unwrap();
+        let d = ok(fetch(&sb, &repo.dir, None, false, true).await, "with the work");
+        assert_eq!((d.uncommitted_files, d.snapshot_of.as_deref()), (1, Some(new.as_str())));
+        assert_eq!(ok_git(&repo.dir, &["show", &format!("{}:wip.txt", d.commit)]), "wip");
+        // A local repository that shares nothing with the shallow one: refused, as any shallow one is.
+        let (t2, other) = local_repo(1);
+        let f = refused(fetch(&sb, &other.dir, None, false, false).await, "nothing in common");
+        assert!(f.lines[0].contains("the sandbox's history shares no commit with this repository and is shallow, so it cannot be sent whole"), "{:?}", f.lines);
+        // Nothing was written in the sandbox: no ref, HEAD where it was, its work tree as it was left.
+        assert_eq!(sb_git(&sb, &["for-each-ref"]), "");
+        assert_eq!(sb_git(&sb, &["rev-parse", "HEAD"]), new);
+        assert!(sb.work_dir().join("wip.txt").is_file());
+        no_leftovers(&sb);
+        // A sandbox made from a 64-digit id is a sha256 repository: refused by name, as any.
+        let t3 = TempDir::new("up").unwrap();
+        let up = t3.path().join("up");
+        std::fs::create_dir_all(&up).unwrap();
+        ok_git(&up, &["init", "-q", "-b", "main", "--object-format=sha256"]);
+        std::fs::write(up.join("f0"), "content 0\n").unwrap();
+        commit(&up, "one");
+        let id = ok_git(&up, &["rev-parse", "HEAD"]);
+        assert_eq!(id.len(), 64);
+        let sb2 = LocalSandbox::new().unwrap();
+        sandbox_from_commit(&sb2, &up, &id, 1);
+        assert_eq!(sb_git(&sb2, &["rev-parse", "--show-object-format"]), "sha256");
+        let f = refused(fetch(&sb2, &repo.dir, None, false, false).await, "sha256");
+        assert!(f.lines[0].contains("sha256"), "{:?}", f.lines);
+        sb.remove();
+        sb2.remove();
+        drop(t);
+        drop(t2);
+        drop(t3);
+    }
+
     #[tokio::test]
     async fn a_sandbox_sharing_nothing_but_not_shallow_is_sent_whole() {
         let t = TempDir::new("other").unwrap();

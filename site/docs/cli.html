@@ -242,6 +242,21 @@ seconds, hostside writes <code>hostside: this call may be waiting for room; host
 <span class="hl-var">box</span><span class="hl-punct">=</span><span class="hl-punct">$(</span>hostside new --environment rust-base --disk 12G<span class="hl-punct">)</span>
 <span class="hl-var">box</span><span class="hl-punct">=</span><span class="hl-punct">$(</span>hostside new --environment rust-base --no-keep<span class="hl-punct">)</span>
 </code></pre>
+<p><code>--git URL</code> clones a public repository into <code>/work/sandbox</code> before the
+first command, <code>--depth N</code> commits deep (1 by default, so shallow). <code>--rev REV</code> is what is checked out: a branch or a tag by its name, or a commit by
+its full id (40 hex digits, or 64 in a sha256 repository), which is fetched
+at that depth and checked out detached, with no branch made. An
+abbreviated id cannot be fetched: <code>--rev 55b4163</code> is taken as a name, and
+when no branch or tag has it, the refusal says a full id works. A branch or
+tag whose <em>name</em> is 40 or 64 hex digits is taken as a commit id instead,
+and the create fails as for a commit the server does not have. <code>hostside git fetch</code> reads a sandbox made from a commit by its <code>HEAD</code> (the first row
+of its table below), and <code>hostside git push</code> puts branches into it as into
+any sandbox, its <code>HEAD</code> staying detached (the output says so); as a shallow
+sandbox like one a first push made, both refuse a history it does not
+reach. A sha256 one both refuse by name.</p>
+<pre tabindex="0"><code class="language-sh"><span class="hl-var">box</span><span class="hl-punct">=</span><span class="hl-punct">$(</span>hostside new --git https://github.com/o/r --rev 55b41638296db59e2f36d0d6465fe1897be33ac5 --depth <span class="hl-number">50</span><span class="hl-punct">)</span>
+hostside run <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span> -- git -C /work/sandbox rev-parse HEAD
+</code></pre>
 <p>With no keep flag and no environment keep default, <code>new</code> keeps for 1d by
 default when the client may keep and <code>--env</code> is absent. Use <code>--no-keep</code> for a
 throwaway; it is deleted when it stops, and an idle stop can come before the
@@ -824,10 +839,10 @@ in the sandbox, is fetched there into a temporary ref, and the branch is
 moved by git itself there (<code>git push . &lt;tmp-ref&gt;:refs/heads/&lt;dst&gt;</code>, under
 <code>receive.denyCurrentBranch=updateInstead</code>); then the temporary ref and
 file go. A commit the sandbox has already is not bundled. A shallow sandbox
-(one a first push made) cannot take a commit whose history forks beyond its
-boundary: refused, "the sandbox's history does not reach far enough for
-this commit: fetch first (<code>hostside git fetch</code>), or push a commit it
-reaches", nothing changed. As git does, an untracked file the update
+(one a first push or a create from <code>--git</code> made) cannot take a commit whose
+history forks beyond its boundary: refused, "the sandbox's history does not
+reach far enough for this commit: fetch first (<code>hostside git fetch</code>), or
+push a commit it reaches", nothing changed. As git does, an untracked file the update
 would overwrite refuses it, nothing changed, with git's own line
 (<code>Untracked working tree file 'new.txt' would be overwritten by merge</code>),
 and an ignored file at a path the update brings is replaced. A branch the
@@ -892,7 +907,7 @@ is created or moved in one ref transaction, or not at all.</p>
 <p>The refspec is git's <code>[+][&lt;src&gt;][:&lt;dst&gt;]</code>: <code>&lt;src&gt;</code> a branch of the
 sandbox, <code>&lt;dst&gt;</code> a local branch, each by name or as <code>refs/heads/&lt;name&gt;</code>.
 With none, the sandbox's <code>HEAD</code> into <code>hostside/&lt;box&gt;</code>.</p>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th>refspec</th><th>from the sandbox</th><th>into, locally</th></tr></thead><tbody><tr><td>nothing, or <code>HEAD</code></td><td>its <code>HEAD</code>: the tip of the branch checked out there, or the commit a detached <code>HEAD</code> is on</td><td><code>hostside/&lt;box&gt;</code></td></tr><tr><td><code>feature</code></td><td>that branch</td><td><code>hostside/&lt;box&gt;</code></td></tr><tr><td><code>feature:from-box</code>, <code>feature:refs/heads/x/y</code></td><td>that branch</td><td><code>from-box</code>, <code>x/y</code></td></tr><tr><td><code>:from-box</code>, <code>HEAD:from-box</code></td><td>its <code>HEAD</code></td><td><code>from-box</code></td></tr><tr><td>a leading <code>+</code> on any of these, or <code>--force</code></td><td></td><td><code>&lt;dst&gt;</code> is moved even when it is not a fast-forward</td></tr></tbody></table></div>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>refspec</th><th>from the sandbox</th><th>into, locally</th></tr></thead><tbody><tr><td>nothing, or <code>HEAD</code></td><td>its <code>HEAD</code>: the tip of the branch checked out there, or the commit a detached <code>HEAD</code> is on (one a create from <code>--rev &lt;commit id&gt;</code> left: that commit)</td><td><code>hostside/&lt;box&gt;</code></td></tr><tr><td><code>feature</code></td><td>that branch</td><td><code>hostside/&lt;box&gt;</code></td></tr><tr><td><code>feature:from-box</code>, <code>feature:refs/heads/x/y</code></td><td>that branch</td><td><code>from-box</code>, <code>x/y</code></td></tr><tr><td><code>:from-box</code>, <code>HEAD:from-box</code></td><td>its <code>HEAD</code></td><td><code>from-box</code></td></tr><tr><td>a leading <code>+</code> on any of these, or <code>--force</code></td><td></td><td><code>&lt;dst&gt;</code> is moved even when it is not a fast-forward</td></tr></tbody></table></div>
 <p>There is no <code>--branch</code>: <code>git clone --branch</code> names the remote's branch,
 the opposite of what it would name here, and the refspec says both sides
 without that trap. A tag or any other ref that is not a branch is refused
@@ -941,9 +956,9 @@ several). The bundle is <code>&lt;commit&gt; --not &lt;bases&gt;</code>, made in
 repository outside <code>/work/sandbox</code> whose objects reach the sandbox's. With
 no base, the whole history is bundled when the sandbox's repository is not
 shallow, as git fetches unrelated histories; when it is shallow (one a
-first push made, into a local repository that shares nothing with it),
-refused: "the sandbox's history shares no commit with this repository and
-is shallow, so it cannot be sent whole". A commit your repository has
+first push or a create from <code>--git</code> made, into a local repository that
+shares nothing with it), refused: "the sandbox's history shares no commit
+with this repository and is shallow, so it cannot be sent whole". A commit your repository has
 already is not bundled: the branch alone is moved. One bundle is at most
 64 MiB, the most one read from a sandbox takes (<code>GET …/files</code>); over it,
 refused with the size, "what the sandbox has of <code>main</code>'s history packs to

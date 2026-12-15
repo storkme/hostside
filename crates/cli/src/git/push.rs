@@ -1369,6 +1369,64 @@ mod tests {
         drop(t);
     }
 
+    /// A sandbox made by `hostside new --git UP --rev <commit id> --depth N` (HS-125): the
+    /// broker's own steps (`hostsided::rules::GitSource::steps`), run by a real git from
+    /// `local` at `commit`. HEAD is on the commit, detached; the repository is shallow and
+    /// holds no ref.
+    fn sandbox_from_commit(sb: &LocalSandbox, local: &Path, commit: &str, depth: u64) {
+        std::fs::create_dir_all(sb.work_dir()).unwrap();
+        let source = hostsided::rules::GitSource { url: format!("file://{}", local.display()), depth, revision: Some(commit.to_string()) };
+        for argv in source.steps(sb.work_dir().to_str().unwrap()) {
+            let out = Command::new(&argv[0]).args(&argv[1..]).env_clear().env("PATH", std::env::var_os("PATH").unwrap()).env("HOME", "/nonexistent").env("GIT_CONFIG_NOSYSTEM", "1").output().unwrap();
+            assert!(out.status.success(), "{argv:?}: {}", String::from_utf8_lossy(&out.stderr));
+        }
+    }
+
+    /// HS-125: a sandbox made from a commit id (shallow, no ref, HEAD detached on the commit)
+    /// gets pushes as any sandbox does: a branch by name is made and not checked out, said so,
+    /// and HEAD stays on the commit. A sha256 one is refused by name, as any.
+    #[tokio::test]
+    async fn a_sandbox_made_from_a_commit_id_gets_pushes_to_branches_and_keeps_its_detached_head() {
+        let (t, repo) = local_repo(4);
+        let sb = LocalSandbox::new().unwrap();
+        let c1 = ok(&repo.dir, &["rev-parse", "main~2"]).trim().to_string();
+        sandbox_from_commit(&sb, &repo.dir, &c1, 2);
+        // A branch by name: made, not checked out, and said so; the working tree stays the commit's.
+        let d = push(&sb, &repo, Some("main:fix"), None).await.unwrap();
+        assert!(d.new_branch && !d.checked_out && d.old.is_none() && d.head_branch.is_none() && d.shallow_depth.is_none(), "{d:?}");
+        assert_eq!(sb_git(&sb, &["rev-parse", "fix"]).trim(), repo.run(["rev-parse", "main"]).unwrap().trim());
+        assert_eq!(d.lines("sw-test-1", "main", sb.work_dir()), vec!["To sw-test-1", " * [new branch]      main -> fix", "HEAD is detached in sw-test-1"]);
+        assert_eq!(sb_git(&sb, &["rev-parse", "HEAD"]).trim(), c1, "HEAD stays on the commit");
+        assert!(sb.work_dir().join("f0").is_file() && !sb.work_dir().join("f2").exists(), "the working tree is the commit's");
+        // The shallow boundary is a base the local repository has: one commit more lands.
+        let d = push(&sb, &repo, Some("main~1:older"), None).await.unwrap();
+        assert!(d.new_branch && !d.checked_out, "{d:?}");
+        assert_eq!(sb_git(&sb, &["rev-parse", "older"]).trim(), repo.run(["rev-parse", "main~1"]).unwrap().trim());
+        assert_eq!(sb_git(&sb, &["rev-list", "--count", "older"]).trim(), "3", "the boundary, one behind it, and the pushed commit");
+        // Up to date.
+        let d = push(&sb, &repo, Some("main:fix"), None).await.unwrap();
+        assert!(d.up_to_date);
+        no_leftovers(&sb);
+        // A sandbox made from a 64-digit id is a sha256 repository: refused by name, as any.
+        let t2 = TempDir::new("up").unwrap();
+        let up = t2.path().join("up");
+        std::fs::create_dir_all(&up).unwrap();
+        ok(&up, &["init", "-q", "-b", "main", "--object-format=sha256"]);
+        std::fs::write(up.join("f0"), "content 0\n").unwrap();
+        commit(&up, "one");
+        let id = ok(&up, &["rev-parse", "HEAD"]).trim().to_string();
+        assert_eq!(id.len(), 64);
+        let sb2 = LocalSandbox::new().unwrap();
+        sandbox_from_commit(&sb2, &up, &id, 1);
+        assert_eq!(sb_git(&sb2, &["rev-parse", "--show-object-format"]).trim(), "sha256");
+        let f = push(&sb2, &repo, Some("main:fix"), None).await.err().unwrap();
+        assert!(f.lines[0].contains("sha256"), "{:?}", f.lines);
+        sb.remove();
+        sb2.remove();
+        drop(t);
+        drop(t2);
+    }
+
     #[tokio::test]
     async fn an_unborn_head_naming_the_branch_gets_it_checked_out() {
         let (t, repo) = local_repo(3);

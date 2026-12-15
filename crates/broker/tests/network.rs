@@ -144,7 +144,7 @@ async fn a_deleted_sandbox_s_network_counts_are_served_until_its_logs_until() {
     h.sweep(0).await;
     assert!(kept_network(&h, &name).is_some());
     // Past its logs_until: none, and the next sweep drops what was kept.
-    h.sql_exec("UPDATE sandboxes SET logs_until = ?1 WHERE name = ?2", rusqlite::params![hostsided::now() - 1, name]);
+    h.sql_exec("UPDATE sandboxes SET logs_until = ?1 WHERE name = ?2", rusqlite::params![hostsided::now() - 60_000, name]);
     let r = h.call("assistant", "GET", &network_path(&name), None).await;
     assert_eq!((r.status, r.code().as_str()), (404, "broker_not_found"));
     h.sweep(0).await;
@@ -171,7 +171,7 @@ async fn a_gone_sandbox_kept_no_counts() {
     h.call("assistant", "GET", &format!("/v1/sandboxes/{name}/console"), None).await;
     let used: i64 = h.db().query_row("SELECT last_used FROM sandboxes WHERE name = ?1", [&name], |r| r.get(0)).unwrap();
     assert_eq!(used, 1000);
-    h.sql_exec("UPDATE sandboxes SET logs_until = ?1 WHERE name = ?2", rusqlite::params![hostsided::now() - 1, name]);
+    h.sql_exec("UPDATE sandboxes SET logs_until = ?1 WHERE name = ?2", rusqlite::params![hostsided::now() - 60_000, name]);
     let r = h.call("assistant", "GET", &network_path(&name), None).await;
     assert_eq!((r.status, r.code().as_str()), (404, "broker_not_found"));
 }

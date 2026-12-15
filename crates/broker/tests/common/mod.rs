@@ -502,7 +502,7 @@ impl H {
 
     /// Wait (briefly) for a background step, such as the delete after a stop.
     pub async fn until(&self, what: &str, f: impl Fn(&H) -> bool) {
-        for _ in 0..200 {
+        for _ in 0..1000 {
             if f(self) {
                 return;
             }

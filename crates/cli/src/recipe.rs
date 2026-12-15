@@ -1610,6 +1610,17 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn a_large_sparse_file_is_read_in_pieces() {
+        const CHILD: &str = "HOSTSIDE_SPARSE_MEMORY_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "recipe::tests::a_large_sparse_file_is_read_in_pieces", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "memory test child failed:\n{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            assert!(String::from_utf8_lossy(&output.stdout).contains("running 1 test"), "memory test child did not run the test");
+            return;
+        }
         let d = scratch();
         v1(&d, 0o644, 0o755, "../setup.sh");
         let big = fs::File::create(d.join("big")).unwrap();

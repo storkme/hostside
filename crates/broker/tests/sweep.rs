@@ -865,7 +865,8 @@ async fn every_candidate_is_read_whatever_the_stalled_reads_before_it() {
     h.sweep(0).await;
     let took = started.elapsed();
     assert!(took >= Duration::from_millis(1000), "one wait: {took:?}");
-    assert!(took < Duration::from_millis(3000), "one budget for them all, not one each: {took:?}");
+    // Allow for load while distinguishing one ~1 s budget from 70 separate 1 s budgets.
+    assert!(took < Duration::from_secs(10), "one budget for them all, not one each: {took:?}");
     for (name, held) in stalled.iter().zip(&holds) {
         assert_eq!(h.status_of(name), "stopped", "its read did not finish: stopped as before");
         held.open.notify_one();

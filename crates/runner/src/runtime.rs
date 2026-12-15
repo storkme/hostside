@@ -698,6 +698,7 @@ impl Runtime {
         principal: Option<Principal>,
         grants: serde_json::Value,
         fresh_console: bool,
+        new_workspace: bool,
     ) -> Result<(), crate::launcher::BootError> {
         let req = BootRequest {
             id: &guest.id,
@@ -713,6 +714,7 @@ impl Runtime {
             console_lock: guest.console_lock.clone(),
             image: &self.cfg.image,
             fresh_console,
+            new_workspace,
         };
         let booted = self.launcher.boot(req).await?;
         let booted_image = booted.image.clone();
@@ -989,6 +991,7 @@ impl Runtime {
                 principal,
                 grants,
                 true, // a create's boot: the console starts empty
+                matches!(req.disk, DiskSpec::New(_)),
             )
             .await;
         if booted.is_err() && req.cap_enabled {
@@ -1091,6 +1094,7 @@ impl Runtime {
                 principal,
                 grants,
                 false, // a start's: the console goes on after the earlier boots'
+                false,
             )
             .await;
         if booted.is_err() && req.cap_enabled {
@@ -2216,6 +2220,26 @@ mod tests {
             assert!(t0.elapsed() < Duration::from_secs(15), "the end that stopped half-way was left until the moved deadline");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn only_new_disk_create_marks_the_boot() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Arc::new(Config::for_tests(dir.path().to_path_buf(), dir.path().join("api.sock"), Default::default()));
+        let launcher = Arc::new(crate::launcher::FakeLauncher::new());
+        let rt = Runtime::new(cfg, launcher.clone(), None);
+        rt.reconcile();
+        let deadline_ms = now_ms() + 60_000;
+        let create = |id: &str, disk| CreateReq { id: id.into(), vcpus: 1, mem_mib: 512, disk, policy: Policy::default(), deadline_ms, daemon_entrypoint: None, bundle: None, cap_enabled: false, principal: None, grants: serde_json::Value::Null };
+        rt.create(create("src", DiskSpec::New(64))).await.unwrap();
+        rt.stop("src").await.unwrap();
+        rt.create(create("copy", DiskSpec::CopyOf("src".into()))).await.unwrap();
+        rt.stop("copy").await.unwrap();
+        rt.create(create("grown", DiskSpec::GrownCopyOf("src".into(), 128))).await.unwrap();
+        rt.stop("grown").await.unwrap();
+        rt.start("src", StartReq { vcpus: 1, mem_mib: 512, policy: Policy::default(), deadline_ms, daemon_entrypoint: None, bundle: None, cap_enabled: false, principal: None, grants: serde_json::Value::Null }).await.unwrap();
+        let boots = launcher.state.boots.lock().unwrap();
+        assert_eq!(boots.iter().map(|b| b.new_workspace).collect::<Vec<_>>(), [true, false, false, false]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

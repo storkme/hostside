@@ -11,6 +11,7 @@
 //! | `sb.cid` | `2` | the host's CID, the only peer the agent obeys |
 //! | `sb.bridge` | `127.0.0.1:1080` | where the bridge listens, loopback only |
 //! | `sb.no_bridge` | | the bridge is not started |
+//! | `sb.new_workspace` | | bare word: the runner made a zero-filled workspace for this create |
 //! | `sb.cap` | | optional vsock port of the host's capability front (`1081`) |
 //! | `sb.bundle` | | optional read-only bundle block device mounted at `/opt/bundle` |
 //! | `sb.daemon` | | optional daemon entrypoint launched at boot as the sandbox user (uid 1000) |
@@ -26,6 +27,7 @@ use std::net::SocketAddr;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
     pub work_dev: String,
+    pub new_workspace: bool,
     pub port: u32,
     pub proxy_port: u32,
     pub host_cid: u32,
@@ -39,6 +41,7 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             work_dev: "/dev/vdb".to_string(),
+            new_workspace: false,
             port: 2500,
             proxy_port: 1080,
             host_cid: 2,
@@ -80,6 +83,10 @@ pub fn parse(cmdline: &str) -> Result<Config, String> {
         })
         .collect();
     for word in words.iter().map(String::as_str) {
+        if word == "sb.new_workspace" {
+            cfg.new_workspace = true;
+            continue;
+        }
         if word == "sb.no_bridge" {
             bridge_off = true;
             continue;
@@ -152,6 +159,13 @@ fn port(value: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_workspace_signal() {
+        assert!(parse("sb.new_workspace").unwrap().new_workspace);
+        assert!(!parse("").unwrap().new_workspace);
+        assert!(parse("sb.new_workspace=1").is_err());
+    }
 
     #[test]
     fn defaults_with_nothing_of_ours() {

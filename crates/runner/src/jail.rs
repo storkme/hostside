@@ -192,6 +192,7 @@ mod tests {
         let jail = Jail::new(&state, "v-2");
         let slot = Slot { n: 0, vm_uid: 0, proxy_uid: 0, cap_uid: Some(0), cid: 3 };
         let opts = vmconfig::BootOpts {
+            new_workspace: false,
             daemon_entrypoint: Some("/opt/bundle/bot-daemon".into()),
             bundle: true,
             cap_enabled: true,

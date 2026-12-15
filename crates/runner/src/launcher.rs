@@ -59,6 +59,7 @@ pub struct BootRequest<'a> {
     pub image: &'a Path,
     /// A create's boot: the console starts empty. A start's goes on after the last boot's.
     pub fresh_console: bool,
+    pub new_workspace: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -272,6 +273,7 @@ impl RealLauncher {
             daemon_entrypoint: req.daemon_entrypoint.clone(),
             bundle: req.bundle.is_some(),
             cap_enabled: req.cap_enabled,
+            new_workspace: req.new_workspace,
         };
         if let Err(e) = jail.build(&cfg.kernel, &cfg.image, req.disk, req.bundle, req.slot, req.vcpus, req.mem_mib, &boot_opts) {
             let _ = jail.remove();
@@ -836,6 +838,7 @@ pub struct RecordedBoot {
     pub bundle: Option<PathBuf>,
     pub cap_enabled: bool,
     pub fresh_console: bool,
+    pub new_workspace: bool,
 }
 
 /// What the fake launcher and its guests share.
@@ -925,6 +928,7 @@ impl Launcher for FakeLauncher {
                 bundle: req.bundle.map(Path::to_path_buf),
                 cap_enabled: req.cap_enabled,
                 fresh_console: req.fresh_console,
+                new_workspace: req.new_workspace,
             });
             let b = self.state.behaviours.lock().unwrap().clone();
             tokio::time::sleep(b.boot_delay).await;

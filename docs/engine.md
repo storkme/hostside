@@ -92,6 +92,7 @@ sb.cap=1081 sb.bundle=/dev/vdc sb.daemon=/opt/bundle/agent-daemon
 | `sb.cid` | `2` | the host's CID: the only peer the agent obeys |
 | `sb.bridge` | `127.0.0.1:1080` | where the bridge listens; loopback alone |
 | `sb.no_bridge` | | no bridge |
+| `sb.new_workspace` | | bare word: the runner made this disk zero-filled for this create |
 | `sb.cap` | | the host capability front's vsock port; the guest listener is `/run/hostside/cap.sock` |
 | `sb.bundle` | | an absolute block device mounted read-only at `/opt/bundle` |
 | `sb.daemon` | | an absolute entrypoint launched once at boot as uid 1000 |
@@ -128,7 +129,11 @@ As PID 1, with no systemd, in order (each step timed on the console):
 3. **The workspace** (the check is the guest's, on the
    guest's kernel; the runner treats the disk as bytes):
    - a disk with no ext magic at byte 1080 is **blank**: `mke2fs -t ext4`
-     formats it;
+     formats it; only when `sb.new_workspace` is present does it pass
+     `-E lazy_journal_init=1` to leave journal blocks unzeroed. The runner sends
+     that bare word only on a new disk's create, never on a copy, grown copy
+     or resume. Older agents ignore the bare word; older runners omit it,
+     so a newer agent initializes the journal normally;
    - otherwise `e2fsck -p`; exit ≥ 4 → `e2fsck -f -y`; exit ≥ 4 still → the
      disk is mounted **read-only** if it mounts at all; a damaged disk is
      **never reformatted**;

@@ -54,6 +54,7 @@ pub struct BootOpts {
     pub daemon_entrypoint: Option<String>,
     pub bundle: bool,
     pub cap_enabled: bool,
+    pub new_workspace: bool,
 }
 
 /// Validates a guest daemon entrypoint path: absolute, `<= 256` bytes,
@@ -93,6 +94,9 @@ pub fn boot_args_with(opts: &BootOpts) -> String {
         .split_whitespace()
         .map(str::to_string)
         .collect();
+    if opts.new_workspace {
+        parts.push("sb.new_workspace".to_string());
+    }
     if opts.bundle {
         parts.push("sb.bundle=/dev/vdc".to_string());
     }
@@ -140,6 +144,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn new_workspace_word_is_bare_and_opt_in() {
+        assert!(!boot_args().contains("sb.new_workspace"));
+        let args = boot_args_with(&BootOpts { new_workspace: true, ..BootOpts::default() });
+        assert!(args.split_whitespace().any(|w| w == "sb.new_workspace"));
+    }
+
+    #[test]
     fn the_shape_of_vm_json() {
         let slot = Slot { n: 1, vm_uid: 900001, proxy_uid: 910001, cap_uid: None, cid: 4 };
         let text = to_json(&vm_config(slot, 1, 1024));
@@ -163,6 +174,7 @@ mod tests {
     fn boot_opts_extend_boot_args_and_drives() {
         let slot = Slot { n: 2, vm_uid: 900002, proxy_uid: 910002, cap_uid: Some(920002), cid: 5 };
         let opts = BootOpts {
+            new_workspace: false,
             daemon_entrypoint: Some("/opt/bundle/bot-daemon".into()),
             bundle: true,
             cap_enabled: true,
@@ -185,7 +197,7 @@ mod tests {
         assert!(!valid_daemon_entrypoint("/opt/bundle/bot daemon"));
         assert!(!valid_daemon_entrypoint("/opt/../bot"));
         assert!(!valid_daemon_entrypoint("/opt/bundle/bot\"daemon"), "a quote would take the next arguments into the value");
-        assert!(!boot_args_with(&BootOpts { daemon_entrypoint: Some("/opt/bundle/bot-daemon".into()), bundle: true, cap_enabled: true }).contains('"'));
+        assert!(!boot_args_with(&BootOpts { daemon_entrypoint: Some("/opt/bundle/bot-daemon".into()), bundle: true, cap_enabled: true, new_workspace: false }).contains('"'));
         assert!(!valid_daemon_entrypoint(&format!("/{}", "a".repeat(256))));
     }
 }

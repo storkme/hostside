@@ -113,6 +113,7 @@ are added.
 
 | date | change |
 |---|---|
+| 2026-12-14 | The runner passes the bare kernel word `sb.new_workspace` on a new blank workspace's create; the agent can leave its journal blocks unzeroed on that boot. Initial allocated disk use can be lower, including in environments copied from that workspace. ([docs/engine.md](docs/engine.md), [docs/runner.md](docs/runner.md)) |
 | 2026-12-13 | `GET /_grants` shows `max_secs` in each capability's `limits` object, with the five it showed: the capability ceiling's number, the longest one call of it may take (600 when the ceiling leaves it out). It is shown, not settable: a grant's `limits` that names it is refused. ([docs/cap.md](docs/cap.md)) |
 | 2026-12-13 | A sandbox starts sooner. The guest kernel's command line gains `i8042.noaux i8042.nomux i8042.dumbkbd`, the words of Firecracker's own default command line: without them the kernel spends 0.4 to 0.5 s of a boot setting up a keyboard (measured on a nested development machine, where a resume went from 1.32 s to 0.90 s). ([docs/engine.md](docs/engine.md)) |
 | 2026-12-10 | The daemon an agent's `daemon_entrypoint` starts at boot now has its stdout and stderr kept in a log on the workspace, up to 16 MiB and fresh at each boot. Its end is one console line: `daemon exited: status N` or `daemon exited: killed by signal N`. ([docs/engine.md](docs/engine.md)) |

@@ -6,7 +6,9 @@
 //! 2. The kernel's command line read; the agent's keys parsed.
 //! 3. **The workspace**: `e2fsck -p` on the disk the command line names,
 //!    then `e2fsck -p -y` if errors were left, then the mount at `/work`.
-//!    A blank disk is formatted; a damaged one is never reformatted, and is
+//!    A blank disk is formatted (its journal left unwritten only when the
+//!    command line says `sb.new_workspace`: the runner made the disk in this
+//!    create, so it is zeros); a damaged one is never reformatted, and is
 //!    mounted read-only if it mounts at all. The check is the guest's, on
 //!    the guest's own kernel: the host never parses a disk (the review's
 //!    F-1, wall H-8). Then a device larger than the filesystem on it (the
@@ -85,7 +87,7 @@ pub fn boot() -> ! {
     if let Err(e) = mount("none", "/mnt", "tmpfs", 0, "mode=0755,size=64m") {
         fail(format!("no tmpfs over /mnt for the boot's mount points: {e}"));
     }
-    let (work, _fresh) = workspace(&cfg.work_dev);
+    let (work, _fresh) = workspace(&cfg.work_dev, cfg.new_workspace);
     log!("workspace: {}", work.as_str());
 
     // 4. The writable root.
@@ -241,10 +243,20 @@ fn fail(why: String) -> ! {
     crate::halt::reboot()
 }
 
+fn mkfs_args(dev: &str, new_workspace: bool) -> Vec<&str> {
+    let mut args = vec!["/usr/sbin/mke2fs", "-q", "-t", "ext4", "-F"];
+    if new_workspace {
+        args.extend(["-E", "lazy_journal_init=1"]);
+    }
+    args.push(dev);
+    args
+}
+
 /// The workspace disk: checked by the guest's own `e2fsck`, formatted if
-/// blank, mounted at [`WS_MOUNT`]. Also: whether it was formatted now (its
-/// root is then the sandbox user's).
-fn workspace(dev: &str) -> (Work, bool) {
+/// blank, mounted at [`WS_MOUNT`]. `new_workspace` (the runner made the disk in
+/// this create) lets the format leave the journal unwritten. Also: whether it
+/// was formatted now (its root is then the sandbox user's).
+fn workspace(dev: &str, new_workspace: bool) -> (Work, bool) {
     mkdir(WS_MOUNT, 0o755);
     if std::fs::File::open(dev).is_err() {
         log!("workspace: {dev} cannot be opened: {}; commands run on the image alone", std::io::Error::last_os_error());
@@ -267,7 +279,7 @@ fn workspace(dev: &str) -> (Work, bool) {
         }
         Ok(false) => {
             log!("workspace: blank; mkfs.ext4");
-            if run(&["/usr/sbin/mke2fs", "-q", "-t", "ext4", "-F", dev]) != 0 {
+            if run(&mkfs_args(dev, new_workspace)) != 0 {
                 log!("workspace: mkfs failed");
                 return (Work::None, false);
             }
@@ -676,5 +688,14 @@ mod tests {
         assert!(std::fs::symlink_metadata(&target).unwrap().is_dir());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod lazy_journal_tests {
+    #[test]
+    fn only_new_workspace_skips_journal_zeroing() {
+        assert!(super::mkfs_args("/dev/test", true).contains(&"lazy_journal_init=1"));
+        assert!(!super::mkfs_args("/dev/test", false).contains(&"lazy_journal_init=1"));
     }
 }

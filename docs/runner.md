@@ -669,7 +669,10 @@ validates, prints what it found, and starts nothing.
 **The disks and the state filesystem.** Disks are sparse and admitted by
 their sizes: `disks_max_bytes` bounds the sum of the sizes, and
 `state_reserve_bytes` is asked of the filesystem's free space at a create and
-at a growth alone. Nothing stops a guest from filling the disk it was
+at a growth alone. A new blank disk's first format leaves the journal blocks
+unallocated until written, so its `disk_used_bytes` and the filesystem space
+used can initially be lower; environments copied from it can reflect that too.
+The free-space check sees the actual filesystem free space. Nothing stops a guest from filling the disk it was
 admitted with, so the two limits protect the host only when the state
 filesystem holds at least `disks_max_bytes + state_reserve_bytes`: give the
 state directory a filesystem of its own of that size, or lower

@@ -1151,8 +1151,10 @@ pub enum GitCommands {
                       Watch for: what is not a repository at /work/sandbox, a branch that is \
                       not there, a local branch that is checked out, a fetch that is not a \
                       fast-forward, and with --uncommitted a merge or a rebase in progress in \
-                      the sandbox, are refused, nothing changed. A bundle over 64 MiB is \
-                      refused before it is read. No hook runs, on either side.",
+                      the sandbox, are refused, nothing changed. A bundle over the most one \
+                      read from a sandbox takes on this broker (your client's \
+                      `stream_byte_cap`, `hostside status`; 64 MiB at most) is refused before it \
+                      is read. No hook runs, on either side.",
         after_long_help = "Exit status: 0 fetched, or already up to date; 1 refused (a check \
                           of hostside's, git's in the sandbox, or the broker's), or the broker \
                           could not be reached; 2 a usage error; 3 git failed, in the sandbox or here; \

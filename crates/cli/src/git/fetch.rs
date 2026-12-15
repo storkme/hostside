@@ -15,7 +15,9 @@
 //!
 //! Then the bases: the commits of the fetched one's history this repository has, with a child
 //! it lacks. The sandbox bundles `<commit> --not <bases>` in a temporary bare repository whose
-//! one ref is `HEAD`; the bundle is read back (at most 64 MiB), and landed as `land()` does:
+//! one ref is `HEAD`; the bundle is read back (at most the smaller of 64 MiB and the broker's
+//! `stream_byte_cap`, [`Sandbox::read_cap`]: over it, refused before it is read, since the
+//! broker aborts a file's body past its own cap), and landed as `land()` does:
 //! checked in a quarantine, the local branch created or moved in one ref transaction. The
 //! commit already here: no bundle at all.
 //!
@@ -201,8 +203,6 @@ struct St<'a> {
     in_sandbox: Option<PathBuf>,
     /// The bundle on this machine, removed at every end.
     local: Option<TempDir>,
-    /// The most one read from the sandbox is ([`GET_MAX`]); smaller in a test.
-    get_max: u64,
     #[cfg(test)]
     /// The bases the last bundle named, for the tests.
     seen_prerequisites: Option<usize>,
@@ -417,18 +417,20 @@ impl<'a> St<'a> {
             return Err(self.refuse("the sandbox's history shares no commit with this repository and is shallow, so it cannot be sent whole"));
         }
 
-        // 5. The bundle, made in the sandbox's temporary directory and read back.
+        // 5. The most one read takes, from the broker's status, before the bundle is made; then
+        //    the bundle, made in the sandbox's temporary directory, its size against that limit
+        //    before a byte of it is read, and read back.
+        let cap = match self.call("the read of the broker's status", self.sb.read_cap(), stop).await {
+            Ok(Some(c)) => c,
+            Ok(None) => return Err(self.refuse(STATUS_NAMES_NO_CAP)),
+            Err(f) => return Err(f),
+        };
         let size = match self.bundle(&facts, &commit, &bases, snapshot_of.is_some(), stop).await {
             Ok(s) => s,
             Err(f) => return Err(f),
         };
-        if size > self.get_max {
-            return Err(self.refuse(format!(
-                "what the sandbox has of `{}`'s history packs to {}, over the {} one read from a sandbox takes",
-                facts.src_name,
-                crate::units::fmt_bytes(size),
-                crate::units::fmt_bytes(self.get_max)
-            )));
+        if size > cap {
+            return Err(self.refuse(over_cap(&facts.src_name, size, cap)));
         }
         let tmp = match TempDir::new("fetch").map_err(|e| self.fail(e)) {
             Ok(t) => t,
@@ -632,6 +634,33 @@ impl<'a> St<'a> {
 /// stderr as the fetch goes, then its lines; or the one object on stdout with `--json`.
 fn short(s: &str) -> &str {
     s.get(..7).unwrap_or(s)
+}
+
+/// A broker's status that names no `caps.stream_byte_cap`: the most one read takes is not
+/// known, so the bundle is not read (a status that cannot be read at all is a call's error, as
+/// every call's is).
+const STATUS_NAMES_NO_CAP: &str = "the broker's status names no `caps.stream_byte_cap`, so the most one read from a sandbox takes is not known: the bundle is not read, and nothing in this repository is changed";
+
+/// The refusal of a bundle over `cap`, the most one read from a sandbox takes ([`Sandbox::read_cap`]):
+/// the size, the limit and where it comes from, and the way out. Under [`GET_MAX`] the limit is
+/// the broker's own `stream_byte_cap`, which its operator can raise; at it, nothing can. Sizes
+/// are rounded (`16 MiB`) unless both would round alike, as a byte over a cap does: exact
+/// bytes then, since "16 MiB over the 16 MiB" names no difference.
+fn over_cap(src: &str, size: u64, cap: u64) -> String {
+    let exact = crate::units::fmt_bytes(size) == crate::units::fmt_bytes(cap);
+    let limit = if exact { format!("{} bytes ({})", thousands(cap), crate::units::fmt_bytes(cap)) } else { crate::units::fmt_bytes(cap) };
+    let packed = format!(
+        "what the sandbox has of `{src}`'s history packs to {}, over the {limit} one read from a sandbox takes",
+        if exact { format!("{} bytes", thousands(size)) } else { crate::units::fmt_bytes(size) }
+    );
+    if cap < GET_MAX {
+        format!(
+            "{packed} on this broker (its `stream_byte_cap`, `hostside status`; {} at most): fetch into a repository that has more of this history, or ask for the cap to be raised",
+            crate::units::fmt_bytes(GET_MAX)
+        )
+    } else {
+        format!("{packed}: fetch into a repository that has more of this history")
+    }
 }
 
 fn valid_oid(s: &str) -> bool {
@@ -1020,7 +1049,14 @@ pub async fn run<F: Gate + Send, A: Gate + Send>(c: &Client, req: &Request<'_>, 
 }
 
 /// As [`run`], over any sandbox (the tests').
-pub async fn run_with<F: Gate, A: Gate>(sb: &dyn Sandbox, req: &Request<'_>, json_out: bool, mut stop: F, mut again: A) -> Result<i32, api::Error> {
+pub async fn run_with<F: Gate, A: Gate>(sb: &dyn Sandbox, req: &Request<'_>, json_out: bool, stop: F, again: A) -> Result<i32, api::Error> {
+    run_into(sb, req, json_out, stop, again, &mut raw).await
+}
+
+/// As [`run_with`], with what `--json` prints on stdout given to `emit` instead: a test
+/// cannot capture another's stdout, and the lines of a refusal are in the object.
+#[doc(hidden)]
+pub async fn run_into<F: Gate, A: Gate>(sb: &dyn Sandbox, req: &Request<'_>, json_out: bool, mut stop: F, mut again: A, emit: &mut dyn FnMut(&[u8])) -> Result<i32, api::Error> {
     let mut st = St {
         sb,
         name: req.name,
@@ -1034,7 +1070,6 @@ pub async fn run_with<F: Gate, A: Gate>(sb: &dyn Sandbox, req: &Request<'_>, jso
         again_fired: false,
         in_sandbox: None,
         local: None,
-        get_max: GET_MAX,
         #[cfg(test)]
         seen_prerequisites: None,
         f: Failed::default(),
@@ -1047,7 +1082,7 @@ pub async fn run_with<F: Gate, A: Gate>(sb: &dyn Sandbox, req: &Request<'_>, jso
     match r {
         Ok(d) => {
             if json_out {
-                raw(&d.to_json().to_string().into_bytes());
+                emit(&d.to_json().to_string().into_bytes());
             } else {
                 for l in d.lines(name, &dst) {
                     st.p.plain(&l);
@@ -1063,7 +1098,7 @@ pub async fn run_with<F: Gate, A: Gate>(sb: &dyn Sandbox, req: &Request<'_>, jso
                 note_interrupt(&mut f, &mut st.p);
             }
             if json_out {
-                raw(&f.to_json().to_string().into_bytes());
+                emit(&f.to_json().to_string().into_bytes());
             }
             Ok(f.exit())
         }
@@ -1211,7 +1246,6 @@ mod tests {
         again_fired: false,
             in_sandbox: None,
             local: None,
-            get_max: GET_MAX,
             seen_prerequisites: None,
             f: Failed::default(),
         }
@@ -1638,7 +1672,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_bundle_over_the_limit_is_refused_with_its_size() {
+    async fn a_bundle_over_the_brokers_cap_is_refused_before_it_is_read() {
         let (t, repo) = local_repo(1);
         // 3 MiB of what git cannot shrink (an xorshift's low bytes).
         let mut rnd = vec![0u8; 3 << 20];
@@ -1653,16 +1687,54 @@ mod tests {
         sandbox_repo(&sb, &repo.dir);
         std::fs::write(sb.work_dir().join("big.bin"), &rnd).unwrap();
         sb_commit(&sb, "big");
-        let mut s = st(&sb, &repo.dir, None, false, false);
-        s.get_max = 1 << 20;
-        let r = s.go(&mut std::future::pending(), &mut std::future::pending()).await;
-        s.clean_sandbox(&mut std::future::pending()).await;
-        let f = refused(Ok(r), "over the limit");
-        assert!(f.lines[0].contains("packs to 3 MiB, over the 1 MiB one read from a sandbox takes"), "{:?}", f.lines);
+        // The broker's `stream_byte_cap`, under the agent's 64 MiB: the limit is that, and the
+        // refusal names it, where it comes from and the way out, before the bundle is read.
+        sb.set_stream_cap(Some(1 << 20));
+        let f = refused(fetch(&sb, &repo.dir, None, false, false).await, "over the broker's cap");
+        assert!(
+            f.lines[0].contains("what the sandbox has of `main`'s history packs to 3 MiB, over the 1 MiB one read from a sandbox takes on this broker (its `stream_byte_cap`, `hostside status`; 64 MiB at most): fetch into a repository that has more of this history, or ask for the cap to be raised"),
+            "{:?}",
+            f.lines
+        );
+        assert_eq!(f.to_json()["outcome"], "refused");
+        assert!(!local::run(&repo.dir, ["rev-parse", "--verify", "-q", "refs/heads/hostside/sw-test-1"]).is_ok(), "no ref is left");
+        // The probe, the history, the status, the bundle and the removal of its directory: the
+        // bundle itself is never read (a read of it would be the broker's broken transfer).
+        assert_eq!(sb.calls(), 5);
+        no_leftovers(&sb);
+        // A status that names no cap: not known, so not read, with nothing changed here.
+        sb.set_stream_cap(None);
+        sb.reset_calls();
+        let f = refused(fetch(&sb, &repo.dir, None, false, false).await, "no cap in the status");
+        assert!(f.lines[0].contains("the broker's status names no `caps.stream_byte_cap`, so the most one read from a sandbox takes is not known: the bundle is not read, and nothing in this repository is changed"), "{:?}", f.lines);
+        assert_eq!(sb.calls(), 4, "the probe, the history, the status and the removal: no bundle is made");
         assert!(!local::run(&repo.dir, ["rev-parse", "--verify", "-q", "refs/heads/hostside/sw-test-1"]).is_ok());
-        // The default is the 64 MiB of every read from a sandbox.
+        no_leftovers(&sb);
+        // The agent's 64 MiB, which `GET_MAX` is: the limit is named as the most one read
+        // takes, with the way out that is left.
+        assert!(over_cap("main", 70 << 20, GET_MAX).contains("packs to 70 MiB, over the 64 MiB one read from a sandbox takes: fetch into a repository that has more of this history"));
         assert_eq!(GET_MAX, 64 << 20);
-        ok(fetch(&sb, &repo.dir, None, false, false).await, "under the limit");
+        // A byte over a cap rounds to the same size as the cap: the bytes are exact then, so
+        // the refusal names a difference (not "16 MiB over the 16 MiB").
+        assert!(
+            over_cap("main", (16 << 20) + 1, 16 << 20).contains(
+                "packs to 16,777,217 bytes, over the 16,777,216 bytes (16 MiB) one read from a sandbox takes on this broker (its `stream_byte_cap`, `hostside status`; 64 MiB at most): fetch into a repository that has more of this history, or ask for the cap to be raised"
+            ),
+            "{}",
+            over_cap("main", (16 << 20) + 1, 16 << 20)
+        );
+        assert!(over_cap("main", GET_MAX + 1, GET_MAX).contains("packs to 67,108,865 bytes, over the 67,108,864 bytes (64 MiB) one read from a sandbox takes: fetch into a repository"));
+        assert!(over_cap("main", 3 << 20, 1 << 20).contains("packs to 3 MiB, over the 1 MiB one read"), "sizes that round apart stay rounded");
+        // A broker at or over it: the bundle is fetched, as under the default 16 MiB.
+        sb.set_stream_cap(Some(GET_MAX));
+        sb.reset_calls();
+        ok(fetch(&sb, &repo.dir, None, false, false).await, "at the agent's cap");
+        assert_eq!(sb.calls(), 6, "the probe, the history, the status, the bundle, the read and the removal");
+        let sb2 = LocalSandbox::new().unwrap();
+        sandbox_repo(&sb2, &repo.dir);
+        std::fs::write(sb2.work_dir().join("big.bin"), &rnd).unwrap();
+        sb_commit(&sb2, "big");
+        ok(fetch(&sb2, &repo.dir, Some("main:from-default"), false, false).await, "under the default");
         no_leftovers(&sb);
         drop(t);
     }
@@ -1859,10 +1931,11 @@ mod tests {
     #[tokio::test]
     async fn a_signal_stops_it_and_nothing_is_left() {
         let (t, repo) = local_repo(2);
-        // After the probe, before and while the bundle is made: 130 and no ref. The directory is
-        // removed for certain when the probe's answer was read (the stop came during the history
-        // listing); a signal during the probe itself may leave it, as docs/cli.md says.
-        for (calls, clean) in [(1u64, false), (2, true), (3, false)] {
+        // After the probe, before the status is read and while the bundle is made: 130 and no ref.
+        // The directory is removed for certain when the probe's answer was read (the stop came
+        // during the history listing); a signal during the probe itself may leave it, as
+        // docs/cli.md says.
+        for (calls, clean) in [(1u64, false), (2, true), (3, false), (4, false)] {
             let sb = LocalSandbox::new().unwrap();
             sandbox_repo(&sb, &repo.dir);
             sb_commit(&sb, "s1");
@@ -1887,7 +1960,7 @@ mod tests {
         let head = sb_git(&sb, &["rev-parse", "HEAD"]);
         let sbs = &sb;
         let stop = Box::pin(async move {
-            while sbs.calls() < 4 {
+            while sbs.calls() < 5 {
                 tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             }
         });
@@ -1922,10 +1995,17 @@ mod tests {
         sb.leave_unanswered(&[1]);
         let f = refused(fetch(&sb, &repo.dir, None, false, false).await, "probe unanswered");
         assert!(f.lines[0].contains("the broker did not answer the read of the sandbox's repository") && f.lines[0].contains("nothing in the sandbox's repository was changed, and a temporary directory of hostside's may be left under"), "{:?}", f.lines);
+        // The status: the limit of a read is not known, so nothing more is done; the directory
+        // may be left, and the line says where.
+        sb.reset_calls();
+        sb.leave_unanswered(&[3]);
+        let f = refused(fetch(&sb, &repo.dir, None, false, false).await, "status unanswered");
+        assert!(f.lines[0].contains("the broker did not answer the read of the broker's status") && f.lines[0].contains("nothing in the sandbox's repository was changed, and a temporary directory of hostside's may be left under"), "{:?}", f.lines);
+        assert!(!local::run(&repo.dir, ["rev-parse", "--verify", "-q", "refs/heads/hostside/sw-test-1"]).is_ok());
         // The bundle: the temporary directory may be left, and the fetch says where; the local
         // branch is not made.
         sb.reset_calls();
-        sb.leave_unanswered(&[3]);
+        sb.leave_unanswered(&[4]);
         let f = refused(fetch(&sb, &repo.dir, None, false, false).await, "bundle unanswered");
         assert!(f.lines[0].contains("the broker did not answer the making of the bundle") && f.lines[0].contains("nothing in the sandbox's repository was changed, and a temporary directory of hostside's may be left under"), "{:?}", f.lines);
         assert!(!local::run(&repo.dir, ["rev-parse", "--verify", "-q", "refs/heads/hostside/sw-test-1"]).is_ok());

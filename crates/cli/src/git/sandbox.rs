@@ -19,6 +19,11 @@
 //! not be connected: exit 1), a call sent and not answered ([`Error::Unanswered`]: the guest
 //! closed the connection, the broker's `broker_upstream` or `broker_internal`, an answer that
 //! broke off: exit 4 once anything may have changed) and the rest ([`Error::Other`]: exit 3).
+//!
+//! Two caps are read from the broker's status (`GET /v1/status`): an upload's
+//! ([`Sandbox::upload_cap`]) and a read's ([`Sandbox::read_cap`]). The broker aborts a file's
+//! body past its `stream_byte_cap` (SPEC.md, *Byte caps on streams*), lower than the agent's
+//! own 64 MiB by default, so a file read whole is refused over it before a byte.
 
 use crate::api::{self, pct, sb, Client, Error as ApiError};
 use bytes::Bytes;
@@ -102,11 +107,17 @@ pub trait Sandbox {
     fn put_tar(&self, dir: &Path, tgz: Vec<u8>) -> BoxFuture<'_, Result<(), Error>>;
     /// Writes one file at `path`.
     fn put_file(&self, path: &Path, bytes: Vec<u8>) -> BoxFuture<'_, Result<(), Error>>;
-    /// Reads one file.
+    /// Reads one file. Over [`Sandbox::read_cap`] the broker aborts the body (it never
+    /// answers a short file that looks whole): an error, never a cut.
     fn get_file(&self, path: &Path) -> BoxFuture<'_, Result<Vec<u8>, Error>>;
     /// The most one upload may be: the client's cap as the broker's status gives it
     /// (`caps.upload_max_bytes`), the broker's hard cap when it names none.
     fn upload_cap(&self) -> BoxFuture<'_, Result<u64, Error>>;
+    /// The most one read from a sandbox takes whole: the client's cap as the broker's status
+    /// gives it (`caps.stream_byte_cap`: past it the broker aborts a file's body), at most the
+    /// agent's own [`GET_MAX`]. `Ok(None)` when the status names none: the limit is not known,
+    /// and the caller refuses rather than reads.
+    fn read_cap(&self) -> BoxFuture<'_, Result<Option<u64>, Error>>;
     /// [`git`] in the work directory, with [`git_env`]: every git run of these commands.
     fn git(&self, args: &[&str]) -> BoxFuture<'_, Result<Exit, Error>> {
         let work = self.work_dir().to_path_buf();
@@ -255,8 +266,10 @@ pub const GET_MAX: u64 = 64 << 20;
 pub const HARD_UPLOAD_CAP: u64 = 32 << 20;
 
 /// The most stdout one command's answer is read whole to (the broker's `stream_byte_cap`, 16
-/// MiB by default: past it the broker kills the command and says so). Past it here, the read
-/// is an error, never a cut: a list of commits read in part would be acted on as whole.
+/// MiB by default: past it the broker stops forwarding output and, since HS-138, keeps
+/// reading until the command ends, saying `"capped": true` on its exit line). Past it here,
+/// the read is an error, never a cut: a list of commits read in part would be acted on as
+/// whole.
 pub const OUT_MAX: usize = 16 << 20;
 
 impl ApiSandbox {
@@ -387,6 +400,18 @@ fn keep_tail(s: &mut String) {
     }
 }
 
+impl ApiSandbox {
+    /// The broker's status, as a call's errors are read: a refusal (or a socket that could
+    /// not be connected) is the broker's; anything else was sent and not answered.
+    async fn status(&self) -> Result<serde_json::Value, Error> {
+        let (v, _) = self.c.json(hyper::Method::GET, "/v1/status", None).await.map_err(|e| match e {
+            e @ (ApiError::Connect { .. } | ApiError::Broker { .. }) => Error::Broker(e),
+            other => Error::Unanswered(other),
+        })?;
+        Ok(v)
+    }
+}
+
 impl Sandbox for ApiSandbox {
     fn work_dir(&self) -> &Path {
         &self.work
@@ -480,11 +505,17 @@ impl Sandbox for ApiSandbox {
 
     fn upload_cap(&self) -> BoxFuture<'_, Result<u64, Error>> {
         Box::pin(async move {
-            let (v, _) = self.c.json(hyper::Method::GET, "/v1/status", None).await.map_err(|e| match e {
-                e @ (ApiError::Connect { .. } | ApiError::Broker { .. }) => Error::Broker(e),
-                other => Error::Unanswered(other),
-            })?;
+            let v = self.status().await?;
             Ok(v.pointer("/caps/upload_max_bytes").and_then(serde_json::Value::as_u64).filter(|n| *n > 0).unwrap_or(HARD_UPLOAD_CAP))
+        })
+    }
+
+    fn read_cap(&self) -> BoxFuture<'_, Result<Option<u64>, Error>> {
+        Box::pin(async move {
+            let v = self.status().await?;
+            // A cap of 0 or less, or not a whole number, is none: the status's caps that do not
+            // apply are null (SPEC.md, `/v1/status`), and no read takes nothing.
+            Ok(v.pointer("/caps/stream_byte_cap").and_then(serde_json::Value::as_u64).filter(|n| *n > 0).map(|n| n.min(GET_MAX)))
         })
     }
 }
@@ -536,6 +567,9 @@ pub struct LocalSandbox {
     /// What a command's `PATH` is: the caller's, else this.
     path: std::sync::Mutex<Option<std::ffi::OsString>>,
     cap: AtomicU64,
+    /// What the broker's status says of `stream_byte_cap`: the broker's default (config.rs,
+    /// which `OUT_MAX` mirrors) until a test sets it, `None` for a status that names none.
+    stream_cap: std::sync::Mutex<Option<u64>>,
     uploads: AtomicU64,
     calls: AtomicU64,
     /// The calls (counted from 1) whose answer never comes.
@@ -573,6 +607,7 @@ impl LocalSandbox {
             root,
             path: std::sync::Mutex::new(None),
             cap: AtomicU64::new(cap),
+            stream_cap: std::sync::Mutex::new(Some(OUT_MAX as u64)),
             uploads: AtomicU64::new(0),
             calls: AtomicU64::new(0),
             unanswered: std::sync::Mutex::new(vec![]),
@@ -582,6 +617,12 @@ impl LocalSandbox {
 
     pub fn set_cap(&self, cap: u64) {
         self.cap.store(cap, Ordering::Relaxed);
+    }
+
+    /// What the broker's status says of `stream_byte_cap`: `Some(n)`, or `None` for a status
+    /// that names none. A file read whole over it is a broken transfer, as the broker's.
+    pub fn set_stream_cap(&self, cap: Option<u64>) {
+        *self.stream_cap.lock().unwrap() = cap;
     }
 
     /// The uploads made so far.
@@ -724,9 +765,15 @@ impl Sandbox for LocalSandbox {
             return Box::pin(async { Err(Error::Unanswered(ApiError::other("sent, not answered"))) });
         }
         let path = path.to_path_buf();
+        let cap = *self.stream_cap.lock().unwrap();
         Box::pin(async move {
             let mut out = Vec::new();
             std::fs::File::open(&path).map_err(|e| Error::other(format!("{}: {e}", path.display())))?.read_to_end(&mut out).map_err(|e| Error::other(format!("{}: {e}", path.display())))?;
+            // As the broker's: past its `stream_byte_cap` the body is aborted, so the read is a
+            // call not answered, never a cut that looks whole.
+            if let Some(cap) = cap.filter(|cap| out.len() as u64 > *cap) {
+                return Err(Error::Unanswered(ApiError::other(format!("the file's transfer broke off: byte cap reached ({} over {})", crate::units::fmt_bytes(out.len() as u64), crate::units::fmt_bytes(cap)))));
+            }
             Ok(out)
         })
     }
@@ -736,6 +783,14 @@ impl Sandbox for LocalSandbox {
             return Box::pin(async { Err(Error::Unanswered(ApiError::other("sent, not answered"))) });
         }
         let cap = self.cap.load(Ordering::Relaxed);
+        Box::pin(async move { Ok(cap) })
+    }
+
+    fn read_cap(&self) -> BoxFuture<'_, Result<Option<u64>, Error>> {
+        if self.tick() {
+            return Box::pin(async { Err(Error::Unanswered(ApiError::other("sent, not answered"))) });
+        }
+        let cap = *self.stream_cap.lock().unwrap();
         Box::pin(async move { Ok(cap) })
     }
 }

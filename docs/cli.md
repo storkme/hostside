@@ -1139,9 +1139,19 @@ first push or a create from `--git` made, into a local repository that
 shares nothing with it), refused: "the sandbox's history shares no commit
 with this repository and is shallow, so it cannot be sent whole". A commit your repository has
 already is not bundled: the branch alone is moved. One bundle is at most
-64 MiB, the most one read from a sandbox takes (`GET …/files`); over it,
-refused with the size, "what the sandbox has of `main`'s history packs to
-70 MiB, over the 64 MiB one read from a sandbox takes", before it is read.
+the most one read from a sandbox takes on this broker: the smaller of
+64 MiB (the agent's own limit on a file read) and your client's
+`stream_byte_cap` (`hostside status`, `caps.stream_byte_cap`; 16 MiB by
+default), read from the status before the bundle is made. Over it, refused
+with the size, before it is read: "what the sandbox has of `main`'s
+history packs to 70 MiB, over the 64 MiB one read from a sandbox takes",
+or, when the limit is the broker's cap, "…packs to 20 MiB, over the 16 MiB
+one read from a sandbox takes on this broker (its `stream_byte_cap`,
+`hostside status`; 64 MiB at most): fetch into a repository that has more
+of this history, or ask for the cap to be raised". (Sizes that would round
+to the same are given in bytes.) A status that names no `stream_byte_cap`
+refuses the fetch as well: the most one read takes is not known, and a
+transfer the broker cuts is not told apart from a broken one.
 
 **Landing.** hostside reads the bundle's header itself (a v2 bundle, one
 ref, `HEAD`, with its prerequisites listed), and never fetches from it:
@@ -1232,9 +1242,11 @@ The limits:
   broker's hard cap, 32 MiB, when it names none). Over it, refused before
   a byte, with the size and, for a first push, the way out, "try a smaller
   `--history`".
-- Out: a fetch's bundle is at most 64 MiB, the most one read from a
-  sandbox takes (`GET …/files`). Over it, refused with the size, before it
-  is read.
+- Out: a fetch's bundle is at most the most one read from a sandbox takes
+  on this broker: the smaller of 64 MiB and your client's `stream_byte_cap`
+  (`hostside status`, `caps.stream_byte_cap`; 16 MiB by default). Over it,
+  refused with the size, before it is read; a status that names no cap
+  refuses the fetch too.
 - History: a fetch lists at most 10,000 commits of the sandbox's history to
   find what your repository has; more is refused. `--history` takes 0 to
   10000, 20 by default.

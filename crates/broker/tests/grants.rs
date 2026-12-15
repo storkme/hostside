@@ -57,10 +57,10 @@ fn with_caps_config(base: String) -> String {
         "{base}\n\
         [clients.assistant.grants.\"gh.read\"]\n\
         scope = {{ repos = [\"org/repo\"] }}\n\
-        limits = {{ rpm = 30 }}\n\
+        limits = {{ per_day = 30 }}\n\
         [clients.assistant.grants.\"gh.write\"]\n\
         scope = {{ repos = [\"org/repo\"] }}\n\
-        limits = {{ rpm = 5 }}\n\
+        limits = {{ per_day = 5 }}\n\
         [clients.assistant.grants.\"local.kv\"]\n\
         egress = false\n\
         scope = {{ prefix = \"tmp/\" }}\n\
@@ -177,7 +177,7 @@ async fn create_subsetting_defaults_refusals_and_exact_principal_stamping() {
         assert_eq!(
             vm.grants,
             Some(json!({
-                "gh.read": {"scope": {"repos": ["org/repo"]}, "limits": {"rpm": 30}},
+                "gh.read": {"scope": {"repos": ["org/repo"]}, "limits": {"per_day": 30}},
                 "local.kv": {"scope": {"prefix": "tmp/"}, "limits": {}},
             }))
         );
@@ -260,7 +260,7 @@ async fn put_grants_under_tighten_only_and_own_profiles() {
     assert_eq!(
         h.fake.lock().unwrap().vms[&h.vm_id(&name)].grants,
         Some(json!({
-            "gh.read": {"scope": {"repos": ["org/repo"]}, "limits": {"rpm": 30}},
+            "gh.read": {"scope": {"repos": ["org/repo"]}, "limits": {"per_day": 30}},
             "local.kv": {"scope": {"prefix": "tmp/"}, "limits": {}},
         }))
     );
@@ -616,7 +616,7 @@ async fn sweep_network_open_secs_cuts_1080_without_touching_1081_grants() {
     assert_eq!(grants_of(&h, &name), vec!["gh.read"]);
     assert_eq!(
         h.fake.lock().unwrap().vms[&vm_id].grants,
-        Some(json!({"gh.read": {"scope": {"repos": ["org/repo"]}, "limits": {"rpm": 30}}}))
+        Some(json!({"gh.read": {"scope": {"repos": ["org/repo"]}, "limits": {"per_day": 30}}}))
     );
 }
 
@@ -1279,7 +1279,7 @@ async fn status_lists_this_clients_grant_names_and_nothing_else() {
     );
     // Names only, and nothing of another client's.
     let text = s.to_string();
-    for leak in ["org/repo", "rpm", "scope", "limits", "prefix", "docs.search", "org/bot"] {
+    for leak in ["org/repo", "per_day", "scope", "limits", "prefix", "docs.search", "org/bot"] {
         assert!(!text.contains(leak), "{leak} in {text}");
     }
     let b = h.call("chatbot-a", "GET", "/v1/status", None).await.json();

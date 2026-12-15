@@ -218,7 +218,8 @@ fn every_grant_is_on_the_menu() {
 
 #[test]
 fn a_grants_limits_pass_the_gateways_judgement() {
-    // 2. Over the ceiling, under 1, and a key that is no limit: the gateway's word, each key judged alone.
+    // 2. Over the ceiling, and under 1: the gateway's word, each key judged alone. A key that is no
+    // limit is the broker's own refusal now, when the config is loaded (below).
     let g = "clients.coder.grants.\"git.push\".limits.";
     let over = changed(
         BROKER,
@@ -252,17 +253,23 @@ fn a_grants_limits_pass_the_gateways_judgement() {
     );
     let got = findings(&zero, RUNNER, GATEWAY);
     assert_eq!(got, [format!("{}bad_limits: per_day = 0 is not a limit the gateway takes (an unknown key, or a number under 1)", at(&format!("{g}per_day")))]);
-    // An unknown key alone: the limit beside it passes.
-    let unknown = changed(
-        BROKER,
-        GRANT,
-        &format!("{GRANT}\nlimits = {{ per_week = 1, per_day = 5 }}"),
-    );
-    let got = findings(&unknown, RUNNER, GATEWAY);
-    assert_eq!(got, [format!("{}bad_limits: per_week = 1 is not a limit the gateway takes (an unknown key, or a number under 1)", at(&format!("{g}per_week")))]);
-    let max_secs = changed(BROKER, GRANT, &format!("{GRANT}\nlimits = {{ max_secs = 60 }}"));
-    let got = findings(&max_secs, RUNNER, GATEWAY);
-    assert_eq!(got, [format!("{}bad_limits: max_secs = 60 is not a limit the gateway takes (an unknown key, or a number under 1)", at(&format!("{g}max_secs")))]);
+    // An unknown key is the broker's own to refuse, since HS-120: it reads a grant's `limits` by
+    // the gateway's type when the config is loaded, so such a config does not load and never
+    // reaches `check`. The gateway's word for it at the registration is held to the broker's
+    // refusal by tests/grant_limits.rs, which reads both types together.
+    for (key, value) in [("per_week", "1"), ("max_secs", "60")] {
+        let unknown = changed(
+            BROKER,
+            GRANT,
+            &format!("{GRANT}\nlimits = {{ {key} = {value}, per_day = 5 }}"),
+        );
+        assert_eq!(
+            BrokerConfig::parse_all(&unknown).unwrap_err(),
+            [format!(
+                "client coder: grant \"git.push\" limits: unknown key \"{key}\": the gateway takes per_day, per_minute, concurrent, body_max_bytes, response_max_bytes alone"
+            )]
+        );
+    }
     // A ceiling the menu leaves out is the kind's, and the judge holds the grant to it.
     let bare = changed(GATEWAY, "ceiling = { per_day = 10, concurrent = 1, pack_max_bytes = 1048576, response_max_bytes = 65536 }\n", "");
     let at_kind = changed(

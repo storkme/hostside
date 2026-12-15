@@ -259,7 +259,9 @@ fn grants(a: &ClientCfg, client: &str, gateway: Option<&GatewayConfig>, findings
         // kind's rules of its scope, so a limit's word there is the limit's, and the empty scope's
         // own refusal (a git grant with no repositories) says the limits passed.
         let scope = entry.judge(&json!({ "scope": g.scope })).err();
-        let limits = match entry.judge(&json!({ "scope": {}, "limits": g.limits })) {
+        // The limits as the runner gets them: the table's JSON form, which is what the gateway judges.
+        let limits_json = g.limits.json();
+        let limits = match entry.judge(&json!({ "scope": {}, "limits": limits_json })) {
             Err(e @ (GrantError::BadLimits | GrantError::OverCeiling)) => Some(e),
             _ => None,
         };
@@ -267,7 +269,7 @@ fn grants(a: &ClientCfg, client: &str, gateway: Option<&GatewayConfig>, findings
             findings.push(scope_finding(client, cap, entry, &g.scope, e));
         }
         if let Some(e) = limits {
-            findings.extend(limit_findings(client, cap, entry, &g.limits, e));
+            findings.extend(limit_findings(client, cap, entry, &limits_json, e));
         }
         if scope.is_none() && limits.is_none() {
             // Neither field alone: the grant as a whole, a shape the broker's file cannot write.

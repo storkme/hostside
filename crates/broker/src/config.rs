@@ -14,6 +14,18 @@
 //! is replaced by that table when the config is loaded
 //! ([`Config::resolve_scopes`]), so everything past the config sees exactly
 //! what it would had the table been written on the grant.
+//!
+//! A grant's `limits` is read by the gateway's keys and types when the config
+//! is loaded ([`GrantLimits`]; HS-120): the broker still keeps the table as
+//! written and forwards it untouched, but a key the gateway does not know, or
+//! a value that is not a whole number, is refused by `--check-config` and at
+//! the start instead of by the gateway at the first create. The reading is
+//! on the table as TOML wrote it ([`GrantLimitsTable`]), where `nan`, `inf` and a
+//! datetime are still themselves: as JSON each would be `null`, which the
+//! gateway reads as a limit left out. A `limits` that is not a table (an
+//! array, whose items the gateway reads as the keys in order) is refused
+//! too. (What the gateway makes of a registration is not this ticket's to
+//! change: the config files refuse, the runner's word is read as it was.)
 
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -405,13 +417,160 @@ pub struct GrantCfg {
     /// all that remains of the name: `--check-config`'s grants line says it.
     #[serde(skip)]
     pub scope_name: Option<String>,
-    /// Opaque JSON limits forwarded untouched to the capability service (`G-11`).
-    #[serde(default = "empty_obj")]
-    pub limits: serde_json::Value,
+    /// A grant's limits, as the config writes them and as the capability service
+    /// takes them (`G-11`): [`GrantLimitsTable`]. Read by [`GrantLimits`] when the config
+    /// is loaded, so the table has the gateway's keys and whole-number values;
+    /// whether a value is under 1 or over the capability's ceiling is the
+    /// gateway's to say, which reads the menu.
+    #[serde(default = "empty_limits")]
+    pub limits: GrantLimitsTable,
 }
 
 fn empty_obj() -> serde_json::Value {
     serde_json::json!({})
+}
+
+fn empty_limits() -> GrantLimitsTable {
+    GrantLimitsTable(toml::Value::Table(Default::default()))
+}
+
+/// A grant's `limits`: the table as the config writes it, a TOML value, in which
+/// a float that is not finite (`nan`, `inf`) and a datetime are still
+/// themselves. JSON, the form the runner and the gateway take, has no number
+/// for either: serde alone turns such a float into `null`, which the gateway
+/// reads as a limit left out, and the capability's ceiling applies in its
+/// place (HS-120, its review). So the table is kept as written until
+/// [`GrantLimits::problems`] has read it, when the config is loaded, and its
+/// JSON form ([`GrantLimitsTable::json`]) is made for a sandbox's grants only after that.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct GrantLimitsTable(toml::Value);
+
+impl GrantLimitsTable {
+    /// Whether the config gives a table: [`Config::validate`] refuses one that is
+    /// not.
+    fn is_table(&self) -> bool {
+        self.0.is_table()
+    }
+
+    /// The table as written, for [`GrantLimits::problems`].
+    fn written(&self) -> &toml::Value {
+        &self.0
+    }
+
+    /// The JSON form, what the runner registers and the gateway judges: each
+    /// value as JSON has it. A float that is not finite and a datetime would be
+    /// `null` here, and neither is: `Config::validate` refuses both, on the table
+    /// as written, before a grant is ever resolved.
+    pub fn json(&self) -> serde_json::Value {
+        json_of(&self.0)
+    }
+}
+
+/// A TOML value as JSON.
+fn json_of(v: &toml::Value) -> serde_json::Value {
+    match v {
+        toml::Value::String(s) => s.clone().into(),
+        toml::Value::Integer(i) => (*i).into(),
+        toml::Value::Float(f) => serde_json::Number::from_f64(*f)
+            .map_or(serde_json::Value::Null, serde_json::Value::Number),
+        toml::Value::Boolean(b) => (*b).into(),
+        toml::Value::Datetime(_) => serde_json::Value::Null,
+        toml::Value::Array(a) => a.iter().map(json_of).collect(),
+        toml::Value::Table(t) => t.iter().map(|(k, v)| (k.clone(), json_of(v))).collect(),
+    }
+}
+
+/// A limit's value for a problem line: as it was written where JSON has no way
+/// to show it (`nan`, `inf`, `-inf`, a datetime), and as JSON shows it otherwise
+/// (`"5"`, `1.5`, `[1]`, `{"a":1}`, `true`).
+fn shown(v: &toml::Value) -> String {
+    match v {
+        toml::Value::Float(f) if f.is_nan() => "nan".to_string(),
+        toml::Value::Float(f) if f.is_infinite() => {
+            if *f > 0.0 { "inf".to_string() } else { "-inf".to_string() }
+        }
+        toml::Value::Datetime(d) => d.to_string(),
+        other => serde_json::to_string(other).expect("a TOML value serializes as JSON"),
+    }
+}
+
+/// A grant's `limits` as the gateway takes them: the five keys docs/cap.md
+/// lists (*Grants*), each a whole number, and no other key. This is the mirror
+/// of the gateway's own type (`Limits`, crates/cap-gateway/src/config.rs),
+/// which judges a grant when the runner registers it: the two are one type
+/// in two crates, and a test of crates/check (tests/grant_limits.rs) fails
+/// when they differ. The gateway's is the authority; change both together.
+///
+/// The broker reads each grant's `limits` by it when the config is loaded
+/// ([`Config::validate`], on the table as written, [`GrantLimitsTable`]), so a key the
+/// gateway does not know or a value that is not a whole number is refused by
+/// `--check-config` and at the start, naming the client, the grant and the
+/// key (HS-120). Before, such a table loaded, and the gateway refused the
+/// grant at the first create (`bad_limits`). A TOML float that is not finite
+/// (`nan`, `inf`) and a datetime are refused there too, and a `limits` that is
+/// not a table: as JSON the first two are `null`, which the gateway's type
+/// reads as a limit left out, and an array's items it reads as the keys in
+/// order, so the ceiling's number would apply in place of what the operator
+/// wrote. What
+/// a whole number *is* the broker does not judge, as it does not read the
+/// gateway's menu: a limit under 1, or over its capability's ceiling, is the
+/// gateway's refusal at the registration (`bad_limits`, `over_ceiling`) and
+/// hostside-check's before that, as it was.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GrantLimits {
+    #[serde(default)]
+    pub per_day: Option<u64>,
+    #[serde(default)]
+    pub per_minute: Option<u64>,
+    #[serde(default)]
+    pub concurrent: Option<u32>,
+    #[serde(default)]
+    pub body_max_bytes: Option<u64>,
+    #[serde(default)]
+    pub response_max_bytes: Option<u64>,
+}
+
+impl GrantLimits {
+    /// The keys, in the order docs/cap.md lists them.
+    pub const KEYS: [&'static str; 5] =
+        ["per_day", "per_minute", "concurrent", "body_max_bytes", "response_max_bytes"];
+
+    /// What is wrong with a grant's `limits`, one line per key at fault, each
+    /// for `--check-config` and the start: `client <name>: grant "<cap>"
+    /// limits: ...`. The table is read as written, key by key, each alone, so
+    /// that every key at fault is named and no other is: an unknown key, with
+    /// the keys the gateway takes; a value the gateway does not take
+    /// ([`Self::refusal`]). `limits` is a table here ([`Config::validate`]
+    /// refuses one that is not, before this is asked).
+    fn problems(client: &str, cap: &str, limits: &toml::Value) -> Vec<String> {
+        let at = format!("client {client}: grant {cap:?} limits: ");
+        let mut p = Vec::new();
+        for (key, value) in limits.as_table().expect("validated: limits is a table") {
+            if !Self::KEYS.contains(&key.as_str()) {
+                p.push(format!("{at}unknown key {key:?}: the gateway takes {} alone", Self::KEYS.join(", ")));
+            } else if let Some(why) = Self::refusal(key, value) {
+                p.push(format!("{at}{key} = {}: {why}", shown(value)));
+            }
+        }
+        p
+    }
+
+    /// Why the gateway does not take `value` under `key`, when it does not: the
+    /// value is no whole number (a float, `nan` and `inf` among them; a datetime;
+    /// a string, a bool, an array or a table; a negative integer), or it is one
+    /// past the key's range (`concurrent` over u32::MAX), which is this type's
+    /// to say. A whole number in range is the gateway's to judge against the
+    /// ceiling, not refused here.
+    fn refusal(key: &str, value: &toml::Value) -> Option<&'static str> {
+        match value.as_integer() {
+            Some(i) if i >= 0 => match serde_json::from_value::<GrantLimits>(serde_json::json!({ key: i })) {
+                Ok(_) => None,
+                Err(_) => Some("is more than the gateway takes"),
+            },
+            _ => Some("a limit is a whole number"),
+        }
+    }
 }
 
 /// Capability name check: `1..=64` ASCII bytes, starting with `[a-z0-9]`, rest `[a-z0-9._-]`.
@@ -546,7 +705,7 @@ impl ClientCfg {
                     name.clone(),
                     serde_json::json!({
                         "scope": scopes.get(name).unwrap_or(&g.scope),
-                        "limits": g.limits,
+                        "limits": g.limits.json(),
                     }),
                 );
             }
@@ -1408,10 +1567,16 @@ impl Config {
                         }
                     }
                 }
-                if !g.limits.is_object() {
+                if !g.limits.is_table() {
                     p.push(format!(
                         "client {name}: grant {cap_name:?} limits must be a table/object"
                     ));
+                } else {
+                    // The gateway's keys and whole-number values, read on the table as written,
+                    // so that a typo, a float (nan and inf included) or a datetime is refused
+                    // here and not by the gateway at the first create (HS-120); a value is the
+                    // gateway's.
+                    p.extend(GrantLimits::problems(name, cap_name, g.limits.written()));
                 }
             }
             for (set_name, caps) in &a.grant_sets {
@@ -1958,7 +2123,7 @@ mod tests {
             default_grant_set = \"read\"\n\
             [clients.assistant.grants.\"gh.read\"]\n\
             scope = {{ repos = [\"org/repo\"] }}\n\
-            limits = {{ rpm = 60 }}\n\
+            limits = {{ per_day = 60 }}\n\
             [clients.assistant.grants.\"local.kv\"]\n\
             egress = false\n"
         ))
@@ -1974,7 +2139,7 @@ mod tests {
         assert_eq!(
             a.resolve_grants_json(&["gh.read".into(), "local.kv".into(), "missing".into()]),
             serde_json::json!({
-                "gh.read": {"scope": {"repos": ["org/repo"]}, "limits": {"rpm": 60}},
+                "gh.read": {"scope": {"repos": ["org/repo"]}, "limits": {"per_day": 60}},
                 "local.kv": {"scope": {}, "limits": {}},
             })
         );
@@ -2025,7 +2190,7 @@ mod tests {
         format!(
             "{base}\n{scopes}\
              [clients.assistant.grants.\"git.fetch\"]\n{fetch}\n\
-             [clients.assistant.grants.\"git.push\"]\n{push}\nlimits = {{ rpm = 5 }}\n\
+             [clients.assistant.grants.\"git.push\"]\n{push}\nlimits = {{ per_day = 5 }}\n\
              [clients.assistant.grants.\"github.pr\"]\n{pr}\negress = false\n"
         )
     }
@@ -2038,7 +2203,7 @@ mod tests {
     fn pr_json(picked: &[&str]) -> serde_json::Value {
         let all = serde_json::json!({
             "git.fetch": {"scope": {"repos": ["example-org/example-repo"]}, "limits": {}},
-            "git.push": {"scope": {"repos": ["example-org/example-repo"], "branch_prefix": "bot/"}, "limits": {"rpm": 5}},
+            "git.push": {"scope": {"repos": ["example-org/example-repo"], "branch_prefix": "bot/"}, "limits": {"per_day": 5}},
             "github.pr": {"scope": {"repos": ["example-org/example-repo"], "branch_prefix": "bot/"}, "limits": {}},
         });
         let mut map = serde_json::Map::new();
@@ -2291,7 +2456,7 @@ mod tests {
         // What each grant sends is the table on it, key for key.
         assert_eq!(
             a.resolve_grants_json(&names(&["git.push"])),
-            serde_json::json!({"git.push": {"scope": {"repos": ["example-org/example-repo"], "branch_prefix": "bot/"}, "limits": {"rpm": 5}}})
+            serde_json::json!({"git.push": {"scope": {"repos": ["example-org/example-repo"], "branch_prefix": "bot/"}, "limits": {"per_day": 5}}})
         );
         let bare = Config::parse(BASE).unwrap();
         assert!(bare.clients["assistant"].scopes.is_empty());
@@ -2534,5 +2699,218 @@ mod tests {
             problem_lines("/c.toml", &two),
             "/c.toml: one\nhostsided: /c.toml: two\n  more of two"
         );
+    }
+
+    /// HS-120: a grant's `limits` is read by the gateway's keys and value
+    /// types ([`GrantLimits`]) when the config is loaded, so a typo or a
+    /// wrong type is refused here, naming the client, the grant and the key.
+    /// A value (0, or over a ceiling the broker does not read) is the gateway's.
+    mod grant_limits {
+        use super::*;
+
+        /// `assistant` with one grant, `chat.completions`, whose table is `grant`:
+        /// the grant's lines, or a table of another name that starts with `[`.
+        /// The grant's table comes after the client's own lines, as it is written.
+        fn with(grant: &str) -> String {
+            with_client("", grant)
+        }
+
+        /// [`with`], with `keys` of the client's own under `[clients.assistant]`.
+        fn with_client(keys: &str, grant: &str) -> String {
+            let grant = if grant.starts_with('[') {
+                format!("{grant}\n")
+            } else {
+                format!("[clients.assistant.grants.\"chat.completions\"]\n{grant}\n")
+            };
+            format!("{}\n{keys}\n{grant}", BASE.trim_end_matches('\n'))
+        }
+
+        /// `Config::parse_all`'s lines for `grant`, each without its fixed start.
+        fn lines(grant: &str) -> Vec<String> {
+            let start = "client assistant: grant \"chat.completions\" limits: ";
+            let all = Config::parse_all(&with(grant)).unwrap_err();
+            assert!(all.iter().all(|l| l.starts_with(start)), "{all:#?}");
+            all.into_iter().map(|l| l[start.len()..].to_string()).collect()
+        }
+
+        const KEYS: &str = "the gateway takes per_day, per_minute, concurrent, body_max_bytes, response_max_bytes alone";
+
+        #[test]
+        fn the_five_keys_are_taken_kept_and_forwarded_as_written() {
+            assert_eq!(GrantLimits::KEYS, ["per_day", "per_minute", "concurrent", "body_max_bytes", "response_max_bytes"]);
+            let all = "{ per_day = 1, per_minute = 2, concurrent = 3, body_max_bytes = 4, response_max_bytes = 5 }";
+            let cfg = Config::parse(&with(&format!("limits = {all}"))).unwrap();
+            let g = &cfg.clients["assistant"].grants["chat.completions"];
+            assert_eq!(g.limits.json(), serde_json::json!({"per_day": 1, "per_minute": 2, "concurrent": 3, "body_max_bytes": 4, "response_max_bytes": 5}));
+            assert_eq!(
+                cfg.clients["assistant"].resolve_grants_json(&["chat.completions".into()]),
+                serde_json::json!({"chat.completions": {"scope": {}, "limits": {"per_day": 1, "per_minute": 2, "concurrent": 3, "body_max_bytes": 4, "response_max_bytes": 5}}})
+            );
+            // Each alone, and none; the type's whole range, 0 included: a value is the gateway's to judge.
+            for ok in [
+                "limits = {}",
+                "limits = { per_day = 0 }",
+                "limits = { per_minute = 1 }",
+                "limits = { concurrent = 4294967295 }",
+                "limits = { body_max_bytes = 9223372036854775807 }",
+                "limits = { response_max_bytes = 1 }",
+            ] {
+                assert!(Config::parse(&with(ok)).is_ok(), "{ok}");
+            }
+            // Left out: the empty table, as before.
+            assert_eq!(Config::parse(&with("egress = false")).unwrap().clients["assistant"].grants["chat.completions"].limits.json(), serde_json::json!({}));
+        }
+
+        #[test]
+        fn an_unknown_key_is_refused_with_the_keys_the_gateway_takes() {
+            assert_eq!(lines("limits = { bogus = 1 }"), [format!("unknown key \"bogus\": {KEYS}")]);
+            // The seen case, beside a good key that is not said.
+            assert_eq!(lines("limits = { per_day = 100, bogus = 1 }"), [format!("unknown key \"bogus\": {KEYS}")]);
+            // A ceiling's key is not a grant's: `max_secs` is never a grant's to set, and a push's
+            // ceiling says `pack_max_bytes` where its grant says `body_max_bytes`.
+            for (key, value) in [("max_secs", "60"), ("pack_max_bytes", "1024"), ("Per_Day", "1"), ("per_week", "100"), ("rpm", "60")] {
+                assert_eq!(lines(&format!("limits = {{ {key} = {value} }}")), [format!("unknown key \"{key}\": {KEYS}")], "{key}");
+            }
+            // Several at fault: one line each, in the order the table is kept; the good ones are not said.
+            assert_eq!(
+                lines("limits = { per_day = 5, zzz = 1, max_secs = 60, per_minute = 2, aaa = 3 }"),
+                [
+                    format!("unknown key \"aaa\": {KEYS}"),
+                    format!("unknown key \"max_secs\": {KEYS}"),
+                    format!("unknown key \"zzz\": {KEYS}"),
+                ],
+                "sorted, as the table is"
+            );
+        }
+
+        #[test]
+        fn a_value_that_is_not_a_whole_number_is_refused_naming_the_key() {
+            // (the key, the value as written, the value as the line shows it)
+            for (key, value, shown) in [
+                ("per_day", "\"5\"", "\"5\""),
+                ("per_day", "-1", "-1"),
+                ("per_day", "1.5", "1.5"),
+                ("per_day", "1.0", "1.0"),
+                ("per_day", "true", "true"),
+                ("per_day", "[1]", "[1]"),
+                ("per_day", "{ a = 1 }", "{\"a\":1}"),
+                ("per_day", "\"\"", "\"\""),
+                // A float that is not finite, in TOML's spellings, and a datetime in its forms:
+                // shown as written, as JSON has no way to show them.
+                ("per_day", "nan", "nan"),
+                ("per_day", "+nan", "nan"),
+                ("per_day", "inf", "inf"),
+                ("per_day", "+inf", "inf"),
+                ("per_day", "-inf", "-inf"),
+                ("per_day", "1979-05-27", "1979-05-27"),
+                ("per_day", "1979-05-27 07:32:00", "1979-05-27T07:32:00"),
+                ("per_day", "1979-05-27T00:32:00.999999-07:00", "1979-05-27T00:32:00.999999-07:00"),
+                ("per_day", "07:32:00", "07:32:00"),
+                ("per_minute", "\"10\"", "\"10\""),
+                ("per_minute", "inf", "inf"),
+                ("concurrent", "-2", "-2"),
+                ("body_max_bytes", "1.5", "1.5"),
+                ("response_max_bytes", "false", "false"),
+            ] {
+                assert_eq!(
+                    lines(&format!("limits = {{ {key} = {value} }}")),
+                    [format!("{key} = {shown}: a limit is a whole number")],
+                    "{key} = {value}"
+                );
+            }
+            // A whole number past what the type has room for: `concurrent` is the one key with 32 bits.
+            assert_eq!(lines("limits = { concurrent = 4294967296 }"), ["concurrent = 4294967296: is more than the gateway takes".to_string()]);
+            assert!(Config::parse(&with("limits = { per_day = 4294967296 }")).is_ok(), "the other keys take 64 bits");
+            // Beside an unknown key and a good one: each key at fault one line, nothing of the others.
+            assert_eq!(
+                lines("limits = { per_day = 5, bogus = 1, concurrent = \"3\" }"),
+                [
+                    format!("unknown key \"bogus\": {KEYS}"),
+                    "concurrent = \"3\": a limit is a whole number".to_string(),
+                ],
+                "sorted, as the table is"
+            );
+        }
+
+        /// The review of HS-120: `per_day = nan` passed `--check-config`, as the
+        /// TOML float became JSON `null`, which the gateway's type reads as a
+        /// limit left out, and the capability's ceiling applied in its place.
+        /// The reading is now on the table as TOML wrote it ([`GrantLimitsTable`]),
+        /// where `nan` and `inf` are still themselves; the JSON form is made after.
+        #[test]
+        fn a_float_that_is_not_finite_is_refused_before_it_becomes_a_limit_left_out() {
+            // What JSON alone makes of it: the limits left out, which the gateway's type takes,
+            // as it takes a registration that says so (not this ticket's to change).
+            let trap = GrantLimitsTable(toml::from_str("per_day = nan\nper_minute = inf\nconcurrent = 5\n").unwrap());
+            assert_eq!(trap.json(), serde_json::json!({"per_day": null, "per_minute": null, "concurrent": 5}));
+            assert!(serde_json::from_value::<GrantLimits>(trap.json()).is_ok(), "the gateway's type reads `null` as absent: the ceiling's number would apply");
+            // The broker refuses it, naming each key, as written.
+            assert_eq!(
+                lines("limits = { per_day = nan, per_minute = inf, concurrent = 5 }"),
+                ["per_day = nan: a limit is a whole number".to_string(), "per_minute = inf: a limit is a whole number".to_string()]
+            );
+            // Wherever the limits are written: a sub-table of the grant, and under the old
+            // name of the clients (alone, as it must be).
+            for sub in [
+                with("[clients.assistant.grants.\"chat.completions\".limits]\nper_day = -inf\n"),
+                with("[clients.assistant.grants.\"chat.completions\".limits]\nper_day = -inf\n").replace("[clients.assistant", "[agents.assistant"),
+            ] {
+                assert_eq!(
+                    Config::parse_all(&sub).unwrap_err(),
+                    ["client assistant: grant \"chat.completions\" limits: per_day = -inf: a limit is a whole number".to_string()],
+                    "{sub}"
+                );
+            }
+            // A table that passes has a JSON form with every value it wrote, so no `null`
+            // reaches the runner; and the table as written is kept as written.
+            let g = &Config::parse(&with("limits = { per_day = 5, concurrent = 1 }")).unwrap().clients["assistant"].grants["chat.completions"];
+            assert_eq!(g.limits.json(), serde_json::json!({"per_day": 5, "concurrent": 1}));
+            assert_eq!(g.limits.written(), &toml::from_str::<toml::Value>("per_day = 5\nconcurrent = 1\n").unwrap());
+        }
+
+        #[test]
+        fn each_client_and_grant_is_named_and_the_old_table_name_too() {
+            let two = two_clients(
+                "[clients.a.grants.\"x.y\"]\nlimits = { per_day = \"1\" }\n\
+                 [clients.a.grants.\"x.z\"]\nlimits = { good = 1 }\n\
+                 [clients.b.grants.\"x.y\"]\nlimits = { concurrent = 1.5 }\n\
+                 [clients.b.grants.\"x.ok\"]\nlimits = { per_day = 1 }\n",
+            );
+            let all = Config::parse_all(&two).unwrap_err();
+            assert_eq!(
+                all,
+                [
+                    "client a: grant \"x.y\" limits: per_day = \"1\": a limit is a whole number".to_string(),
+                    "client a: grant \"x.z\" limits: unknown key \"good\": the gateway takes per_day, per_minute, concurrent, body_max_bytes, response_max_bytes alone".to_string(),
+                    "client b: grant \"x.y\" limits: concurrent = 1.5: a limit is a whole number".to_string(),
+                ]
+            );
+            // The old table name of the clients, alone: the same line, saying "client".
+            let old = with("limits = { bogus = 1 }").replace("[clients.assistant", "[agents.assistant");
+            assert!(old.contains("[agents.assistant.grants.\"chat.completions\"]"), "{old}");
+            assert_eq!(
+                Config::parse_all(&old).unwrap_err(),
+                ["client assistant: grant \"chat.completions\" limits: unknown key \"bogus\": the gateway takes per_day, per_minute, concurrent, body_max_bytes, response_max_bytes alone".to_string()]
+            );
+            // A grant that takes a named scope: the scope resolves, and the limits are still read.
+            let named = with_client("scopes.repo = { repos = [\"o/r\"] }", "scope = \"repo\"\nlimits = { bogus = 1 }");
+            assert!(Config::parse_all(&named).unwrap_err()[0].contains("unknown key \"bogus\""), "{named}");
+            let cfg = Config::parse(&named.replacen("bogus = 1", "per_day = 1", 1)).unwrap();
+            let g = &cfg.clients["assistant"].grants["chat.completions"];
+            assert_eq!((g.scope_name.as_deref(), &g.scope, g.limits.json()), (Some("repo"), &serde_json::json!({"repos": ["o/r"]}), serde_json::json!({"per_day": 1})));
+            // Beside a scope at fault: both are said, the scope's rule and the limits'.
+            let both = with("scope = \"nope\"\nlimits = { bogus = 1 }");
+            assert_eq!(Config::parse_all(&both).unwrap_err().len(), 2, "the scope's line and the limits'");
+            // A limits that is no table: as before, one line, and no key is looked for. The
+            // recheck's array among them, whose items the gateway's type reads as the keys in
+            // order (HS-120): the broker never asks the type, the line says "table".
+            for not_a_table in ["limits = [nan, 1, 1, 1, 1]", "limits = [1, 2, 3, 4, 5]", "limits = [1, 2]", "limits = \"x\"", "limits = 5", "limits = true", "limits = 1979-05-27"] {
+                assert_eq!(
+                    Config::parse_all(&with(not_a_table)).unwrap_err(),
+                    ["client assistant: grant \"chat.completions\" limits must be a table/object".to_string()],
+                    "{not_a_table}"
+                );
+            }
+        }
     }
 }

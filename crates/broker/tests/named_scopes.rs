@@ -67,7 +67,7 @@ fn with_named_scopes(base: &str) -> String {
          scope = \"repo\"\n\
          [clients.assistant.grants.\"git.push\"]\n\
          scope = \"repo\"\n\
-         limits = {{ rpm = 5 }}\n\
+         limits = {{ per_day = 5 }}\n\
          [clients.assistant.grants.\"github.pr\"]\n\
          scope = \"repo\"\n\
          [clients.chatbot-a.grants.\"github.pr\"]\n\
@@ -189,7 +189,7 @@ fn pr_config(base: &str, named: bool) -> String {
         "{}\n{scopes}{}{}{}[clients.assistant.grant_sets]\npr = [\"git.fetch\", \"git.push\", \"github.pr\"]\nread = [\"git.fetch\"]\n",
         base.trim_end_matches('\n'),
         grant("git.fetch", ""),
-        grant("git.push", "limits = { rpm = 5 }"),
+        grant("git.push", "limits = { per_day = 5 }"),
         grant("github.pr", "egress = false"),
     )
 }
@@ -203,7 +203,7 @@ fn runner_grants(h: &H, name: &str) -> Option<Value> {
 async fn the_runner_and_v1_see_a_named_scope_as_the_inline_table() {
     let want = json!({
         "git.fetch": {"scope": {"repos": ["example-org/example-repo"], "branch_prefix": "bot/"}, "limits": {}},
-        "git.push": {"scope": {"repos": ["example-org/example-repo"], "branch_prefix": "bot/"}, "limits": {"rpm": 5}},
+        "git.push": {"scope": {"repos": ["example-org/example-repo"], "branch_prefix": "bot/"}, "limits": {"per_day": 5}},
         "github.pr": {"scope": {"repos": ["example-org/example-repo"], "branch_prefix": "bot/"}, "limits": {}},
     });
     for named in [false, true] {

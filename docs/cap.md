@@ -85,7 +85,7 @@ rule below at once and binds nothing.
 | `[audit]` `retention_days` | 30 |
 | `[upstreams.<name>]` | where calls go, and the one place a credential is named: *Upstreams*, below |
 | `[capabilities."<name>"]` | below |
-| `[host_callers.<name>]` | a caller on the host: `listen = { path, uid }`, and `[host_callers.<name>.grants."<capability>"]`. Named `[agents.<name>]` until 2026-12-06: the old name is still read, with one warning (`<file>: `agents` is now `host_callers`; the old name is accepted for now`, at the check and once in the log at the start); a config that gives both is refused, naming both |
+| `[host_callers.<name>]` | a caller on the host: `listen = { path, uid }`, and `[host_callers.<name>.grants."<capability>"]`, each grant's `limits` a table of whole numbers as TOML writes them (`nan`, `inf`, a datetime, or an array in its place, refused by `--check-config` naming the key, since 2026-12-15). Named `[agents.<name>]` until 2026-12-06: the old name is still read, with one warning (`<file>: `agents` is now `host_callers`; the old name is accepted for now`, at the check and once in the log at the start); a config that gives both is refused, naming both |
 
 Every capability:
 
@@ -339,10 +339,21 @@ capability of the menu.
 
 - **`limits`**: any of `per_day`, `per_minute`, `concurrent`,
   `body_max_bytes`, `response_max_bytes`. One left out is the ceiling's.
+  As the runner registers it, the object is read as serde reads the type: a
+  key given as `null` is left out (the ceiling's number), and an array's items
+  would be read as the keys in order, `per_day` first — which the config files
+  refuse before it comes to that (below and *The menu*), so no such grant
+  reaches the runner.
   `max_secs` is a capability ceiling, not a grant limit: a grant that names it is refused.
   `GET /_grants` shows it in each capability's `limits` object, with these five: the ceiling's number, in force for that sandbox's calls.
   One above its ceiling, or zero, or a key the gateway does not know,
-  refuses the grant: never clamped, never ignored (`P-17`).
+  refuses the grant: never clamped, never ignored (`P-17`). In the broker's
+  config.toml, a grant's `limits` with a key the gateway does not know, or
+  a value that is not a whole number, is refused earlier, by `hostsided
+  --check-config` and at its start, naming the client, the grant and the key
+  ([config-map.md](config-map.md)); a zero and a value above the ceiling
+  are the gateway's alone, when the grant is registered, and
+  `hostside-check`'s before that.
 - **`scope`**: a JSON object, at most 4 KiB as compact ASCII JSON. What it
   means depends on the kind:
   - **`backend`**: the gateway does not read it. It is handed to the tool

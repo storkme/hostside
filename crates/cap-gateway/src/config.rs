@@ -919,6 +919,9 @@ impl Config {
         Self::from_table(root, Path::new(""))
     }
 
+    /// What is said of a host caller's `limits` that is not a table (HS-120's recheck).
+    const NOT_A_TABLE: &str = "a table, as TOML writes one: an array is not taken, its items would be read as the keys in order";
+
     /// The tables of a config read whole: the old names taken first, then the struct,
     /// then the rules. `file` names the config in what is said of it (nothing, for one
     /// read from text).
@@ -936,6 +939,35 @@ impl Config {
                     return Err(vec![at(format!(
                         "capabilities.{name:?}.ceiling.max_secs: expected a whole number from 1 to 3600"
                     ))]);
+                }
+            }
+        }
+        // A host caller's grant limits, as TOML wrote them (the ceiling rule's
+        // neighbour; HS-120's review and recheck): a table, and in it a whole
+        // number. The struct below sees only the JSON: a float that is not
+        // finite (`nan`, `inf`) or a datetime is `null` there, a limit left out;
+        // an array's items are read as the keys in order, and `[nan, 1, 1, 1,
+        // 1]` as a `per_day` left out. Either way the ceiling's number applied
+        // in place of what was written, so both are refused here, where the
+        // value is still itself. (What the runner registers is the runner's to
+        // send: the reading of it is not this ticket's, and is as it was.)
+        if let Some(callers) = root.get("host_callers").and_then(toml::Value::as_table) {
+            for (name, caller) in callers {
+                let Some(grants) = caller.get("grants").and_then(toml::Value::as_table) else {
+                    continue;
+                };
+                for (cap, grant) in grants {
+                    let Some(limits) = grant.get("limits") else {
+                        continue;
+                    };
+                    let Some(limits) = limits.as_table() else {
+                        return Err(vec![at(format!("host_callers.{name}.grants.{cap:?}.limits: {}", Self::NOT_A_TABLE))]);
+                    };
+                    if let Some((key, _)) = limits.iter().find(|(_, v)| !v.is_integer()) {
+                        return Err(vec![at(format!(
+                            "host_callers.{name}.grants.{cap:?}.limits.{key}: a limit is a whole number, as TOML writes one (a float, nan and inf among them, or a datetime, is not: as JSON it would be a limit left out)"
+                        ))]);
+                    }
                 }
             }
         }
@@ -2544,6 +2576,87 @@ path_template = "/items"
                 "capabilities.\"tool.call\": ceiling in force: per_day = 50, per_minute = 10, concurrent = 2, body_max_bytes = 65536, response_max_bytes = 1048576, max_secs = 600; from the backend default: per_minute, concurrent, body_max_bytes, response_max_bytes, max_secs",
             ]
         );
+    }
+
+    #[test]
+    fn a_host_callers_limit_is_a_whole_number_as_toml_writes_it() {
+        // HS-120's review: `nan` is a TOML float, and as JSON it is `null`, which `Limits`
+        // reads as a limit left out, and the ceiling applies in its place. Refused where the
+        // value is still TOML's, naming the caller, the grant and the key.
+        const CALLER: &str = "[host_callers.a]\nlisten = { path = \"/run/hostside-gateway/a.sock\", uid = 1000 }\n[host_callers.a.grants.\"notes.read\"]\nlimits = { {} }\n";
+        for (limits, key) in [
+            ("per_day = nan", "per_day"),
+            ("per_day = inf", "per_day"),
+            ("per_day = -inf", "per_day"),
+            ("per_day = 1979-05-27", "per_day"),
+            ("per_day = 1.5", "per_day"),
+            ("per_day = 5, per_minute = nan", "per_minute"),
+            ("per_day = \"5\"", "per_day"),
+        ] {
+            assert_eq!(
+                problems(&CALLER.replacen("{}", limits, 1)),
+                format!("host_callers.a.grants.\"notes.read\".limits.{key}: a limit is a whole number, as TOML writes one (a float, nan and inf among them, or a datetime, is not: as JSON it would be a limit left out)"),
+                "{limits}"
+            );
+        }
+        // The old table name is read the same.
+        assert!(problems(&CALLER.replacen("{}", "per_day = nan", 1).replacen("[host_callers.a]", "[agents.a]", 1).replace("[host_callers.a.grants", "[agents.a.grants"))
+            .starts_with("host_callers.a.grants.\"notes.read\".limits.per_day: a limit is a whole number"));
+        // A whole number is the judge's, as before: 0 is under 1.
+        assert_eq!(problems(&CALLER.replacen("{}", "per_day = 0", 1)), "host_callers.a.grants.\"notes.read\": bad_limits");
+        // What TOML's `nan` is as JSON, and what the type makes of it: a limit left out, taken
+        // with the ceiling's number. That reading of a registration is as it always was (the
+        // rule of this ticket: the config files refuse, the runner's word is not judged here),
+        // and is the reason the value is refused where it is still TOML's.
+        let trap: serde_json::Value = toml::from_str::<toml::Value>("limits = { per_day = nan }").unwrap()["limits"].clone().try_into().unwrap();
+        assert_eq!(trap, json!({"per_day": null}));
+        assert!(serde_json::from_value::<Limits>(trap.clone()).is_ok());
+        let notes = &Config::parse(BASE).unwrap().capabilities["notes.read"];
+        assert_eq!(notes.judge(&json!({"limits": trap})).unwrap().limits.per_day, 100, "the ceiling's number, in its place");
+    }
+
+    #[test]
+    fn a_limits_that_is_not_a_table_is_refused_by_the_config() {
+        // HS-120's recheck: `limits = [nan, 1, 1, 1, 1]` loaded. serde's form of a struct reads a
+        // sequence as the keys in order, and the `nan`, as JSON `null`, as a `per_day` left out:
+        // the ceiling's number applied in place of the array's first item. Refused where the
+        // value is still TOML's, naming the caller, the grant and the key. (The type that reads
+        // a registration is as it was: `Limits`, serde's derive.)
+        const CALLER: &str = "[host_callers.a]\nlisten = { path = \"/run/hostside-gateway/a.sock\", uid = 1000 }\n[host_callers.a.grants.\"notes.read\"]\nlimits = {}\n";
+        const NOT_A_TABLE: &str = "a table, as TOML writes one: an array is not taken, its items would be read as the keys in order";
+        for limits in ["[nan, 1, 1, 1, 1]", "[1, 2, 3, 4, 5]", "[1]", "[]", "5", "\"x\"", "true", "1979-05-27"] {
+            assert_eq!(
+                problems(&CALLER.replacen("{}", limits, 1)),
+                format!("host_callers.a.grants.\"notes.read\".limits: {NOT_A_TABLE}"),
+                "{limits}"
+            );
+        }
+        // The old table name is read the same.
+        assert_eq!(
+            problems(&CALLER.replacen("{}", "[nan, 1, 1, 1, 1]", 1).replacen("[host_callers.a]", "[agents.a]", 1).replace("[host_callers.a.grants", "[agents.a.grants")),
+            format!("host_callers.a.grants.\"notes.read\".limits: {NOT_A_TABLE}")
+        );
+        // A table of whole numbers is taken, and a whole number is the judge's.
+        assert_eq!(problems(&CALLER.replacen("{}", "{ per_day = 50 }", 1)), "");
+        assert_eq!(problems(&CALLER.replacen("{}", "{ per_day = 0 }", 1)), "host_callers.a.grants.\"notes.read\": bad_limits");
+    }
+
+    #[test]
+    fn a_registration_with_a_limit_given_as_null_reads_it_as_left_out() {
+        // The rule of HS-120: what the gateway does with a JSON registration from the runner is
+        // as on main. A limit given as `null` was read as omitted there, the ceiling's number in
+        // its place, and is still (a round of this ticket refused it as `bad_limits`: reverted).
+        let cfg = Config::parse(BASE).unwrap();
+        let notes = &cfg.capabilities["notes.read"];
+        let g = notes.judge(&json!({"limits": {"per_day": null}})).unwrap();
+        assert_eq!((g.limits.per_day, g.limits.per_minute, g.limits.concurrent), (100, Some(10), 2));
+        let g = notes.judge(&json!({"limits": {"per_day": null, "per_minute": 1}})).unwrap();
+        assert_eq!((g.limits.per_day, g.limits.per_minute), (100, Some(1)));
+        let g = notes.judge(&json!({"limits": {"per_day": null, "per_minute": null, "concurrent": null, "body_max_bytes": null, "response_max_bytes": null}})).unwrap();
+        assert_eq!(g.limits, notes.ceiling().judge(&json!({})).unwrap().limits);
+        // The type, as on main: `Option<u64>`'s reading of `null` is `None`.
+        assert_eq!(serde_json::from_value::<Limits>(json!({"per_day": null})).unwrap(), Limits { per_day: None, ..Limits::default() });
+        assert_eq!(serde_json::from_value::<Limits>(json!({"per_day": 5, "per_minute": null})).unwrap(), Limits { per_day: Some(5), per_minute: None, ..Limits::default() });
     }
 
     #[test]

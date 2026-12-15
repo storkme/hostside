@@ -1357,8 +1357,17 @@ Grants are opaque names configured per client. The broker resolves a selected
 name to its configured `scope` and `limits` and sends that object to the
 runner, which registers it with the capability gateway
 ([docs/cap.md](docs/cap.md)): what a grant's name means, and what its scope
-and limits may be, are the gateway's menu's to say, and the broker reads
-neither. A grant's `scope` is written as a table, or as the name of one of
+may be, are the gateway's menu's to say, and the broker reads neither. A
+grant's `limits` the broker reads for its keys and value types alone, as the
+gateway takes them (since 2026-12-15): any other key, or a value that is not a
+whole number (a TOML `nan` or `inf` among them), is refused by `hostsided --check-config` and at the start,
+naming the client, the grant and the key, and a `limits` that is not a table
+(an array, whose items the gateway's reading would take as the keys in order)
+as well (*Client configuration*). What a
+value is the broker does not judge, as it does not read the menu: a limit
+under 1, or over its capability's ceiling, is the gateway's refusal when the
+grant is registered, and `hostside-check`'s before that. A grant's `scope` is
+written as a table, or as the name of one of
 the client's `[clients.<name>.scopes.<scope>]` tables (a named scope, since
 2026-12-06): the broker puts the table in the name's place when the config
 is loaded, so the runner and the gateway see what they would had it been
@@ -2543,9 +2552,32 @@ and `deny-all`.
 non-whitespace ASCII path of at most 256 bytes with no `..` and no double
 quote. `bundle` must
 match `^[a-z0-9][a-z0-9-]{0,39}$`. `grants` is a table of names matching
-`^[a-z0-9][a-z0-9._-]{0,63}$`; each grant's `limits` must be a TOML table
-and `egress` defaults to true. A grant's `scope` is a TOML table, or a
-string naming one of the client's `scopes` (`[clients.<name>.scopes.<scope>]`,
+`^[a-z0-9][a-z0-9._-]{0,63}$`; each grant's `limits` must be a TOML table of
+the keys the gateway takes (`per_day`, `per_minute`, `concurrent`,
+`body_max_bytes`, `response_max_bytes`; docs/cap.md, *Grants*), each a whole
+number, and no other key: `--check-config` refuses any other, one line per
+key at fault, and the start stops on the same lines (`client <name>: grant
+"<cap>" limits: unknown key "per_week": the gateway takes per_day,
+per_minute, concurrent, body_max_bytes, response_max_bytes alone`; `client
+<name>: grant "<cap>" limits: per_day = "5": a limit is a whole number`). A
+float is not a whole number, `nan` and `inf` included, nor is a datetime
+(`per_day = nan: a limit is a whole number`): the limits are read as TOML
+wrote them, since JSON has no number for those, and the gateway would read
+the `null` they become as a limit left out, with the capability's ceiling in
+its place. A `limits` that is not a table is refused
+as such (`client <name>: grant "<cap>" limits must be a table/object`),
+before any key is looked for: the gateway's reading of a grant takes an
+array's items as the keys in order (`limits = [nan, 1, 1, 1, 1]` was
+`per_day` left out, the ceiling's in its place), and hostside-gateway.toml's
+host-caller grants are refused for the same, by the gateway's own check. What
+the gateway makes of a registration from the runner is not changed by this
+work (a limit given as `null` is read as left out, as before).
+Whether a value is under 1, or over the capability's ceiling, the broker
+does not judge, as it does not read the menu: the gateway refuses the grant
+when it is registered (`bad_limits`, `over_ceiling`), which `hostside-check`
+reports before anything starts. `egress` defaults to true. A grant's `scope`
+is a TOML table, or a string naming one of the client's `scopes`
+(`[clients.<name>.scopes.<scope>]`,
 since 2026-12-06): a scope that several grants take is written once there,
 as a table of the shape an inline scope takes (the broker reads no key of
 it), and each grant names it. A scope's name is under the grant's rule, and

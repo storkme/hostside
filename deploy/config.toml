@@ -207,6 +207,10 @@ profiles = ["github", "deps-npm", "deps-rust", "deps-py"]
 
 # Capabilities (SPEC.md, *Capabilities*; docs/cap.md): a client's grants, by
 # capability name, each with the `scope` and `limits` the gateway judges. A
+# grant's `limits` is a table naming per_day, per_minute, concurrent,
+# body_max_bytes or response_max_bytes, each a whole number: another key,
+# another kind of value, or an array in its place, --check-config refuses. Whether a value is under the gateway's
+# ceiling is hostside-check's, as the broker does not read the menu. A
 # scope that several grants take is written once, under
 # [clients.<name>.scopes.<scope>], and named by each grant: the broker puts the
 # table in where the name is when the config is loaded, so the runner and the

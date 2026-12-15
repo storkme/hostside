@@ -169,7 +169,7 @@ hostside show sw-dev-1
 **`new`**: creates a sandbox, waits until it runs, and prints its name, so
 `box=$(hostside new)` works. Unless `--json` is given, it prints two short lines on stderr: whether the
 workspace is kept and its effective expiry after stopping, then when the
-session ends. `--task TEXT` (a label of yours: 1 to 32 of `a-z`,
+session ends. `--task TEXT` (a label of yours: 1 to 64 of `a-z`,
 `0-9` and `-`, the broker's rule; hostside checks it, so any other is a usage
 error), `--profile NAME` (repeated: a sandbox on several profiles reaches
 every name any of them allows; at most eight, none twice, and `deny-all`,

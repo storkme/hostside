@@ -18,7 +18,7 @@ pub fn valid_id(s: &str) -> bool {
 
 /// The one client tag allowed besides the forced `owner`.
 pub fn valid_task(s: &str) -> bool {
-    (1..=32).contains(&s.len())
+    (1..=64).contains(&s.len())
         && s.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
@@ -323,7 +323,7 @@ pub fn plan_create(
     only(m, CREATE_FIELDS)?;
     let task = opt_str(m, "task")?.map(String::from);
     if task.as_deref().is_some_and(|t| !valid_task(t)) {
-        return Err(BrokerError::refused("task must match ^[a-z0-9-]{1,32}$"));
+        return Err(BrokerError::refused("task must match ^[a-z0-9-]{1,64}$"));
     }
     // Its profiles where it judged its one: checks 1 to 5 (SPEC.md, *Profiles that compose*).
     let (profiles, profile) = match crate::profiles::parse(m, "")? {
@@ -1230,8 +1230,8 @@ mod tests {
         for bad in ["", "a/b", "..", "a b", "a%2f", "é", &"x".repeat(129)] {
             assert!(!valid_id(bad), "{bad:?}");
         }
-        assert!(valid_task("web") && valid_task("e2e-run-2"));
-        for bad in ["", "Web", "a_b", "a b", &"x".repeat(33)] {
+        assert!(valid_task("web") && valid_task("e2e-run-2") && valid_task(&"x".repeat(64)));
+        for bad in ["", "Web", "a_b", "a b", &"x".repeat(65)] {
             assert!(!valid_task(bad), "{bad:?}");
         }
     }

@@ -1038,7 +1038,7 @@ async fn the_socket_rule_and_usage() {
     // A task outside the broker's rule is a usage error here, before anything is sent (the
     // broker would refuse it with exit 1): the rule on stderr, exit 2, and no sandbox made.
     let o = hs(&sock, &["new", "--task", "Not OK"]).await;
-    assert!(o.code == 2 && o.stderr.contains("--task <TEXT>") && o.stderr.contains("^[a-z0-9-]{1,32}$") && o.stderr.contains("try '--help'"), "{o:?}");
+    assert!(o.code == 2 && o.stderr.contains("--task <TEXT>") && o.stderr.contains("^[a-z0-9-]{1,64}$") && o.stderr.contains("try '--help'"), "{o:?}");
     let o = hs(&sock, &["ls"]).await;
     assert_eq!(o.stdout, "no sandboxes\n", "{o:?}");
 }
@@ -1070,9 +1070,9 @@ async fn help_schema_completions_and_quiet_ls() {
     assert_eq!((o.code, o.stdout.as_str()), (0, "hostside 0.1.0\n"), "{o:?}");
     // The help of new says what a task is, and logs' says how it ends, in both forms.
     let o = hs(&sock, &["new", "--help"]).await;
-    assert!(o.stdout.lines().any(|l| l.starts_with("      --task <TEXT>") && l.contains("1 to 32 of a-z, 0-9 and -")), "{o:?}");
+    assert!(o.stdout.lines().any(|l| l.starts_with("      --task <TEXT>") && l.contains("1 to 64 of a-z, 0-9 and -")), "{o:?}");
     let o = hs(&sock, &["new", "--eli5"]).await;
-    assert!(o.stdout.contains("^[a-z0-9-]{1,32}$"), "{o:?}");
+    assert!(o.stdout.contains("^[a-z0-9-]{1,64}$"), "{o:?}");
     for args in [vec!["logs", "--help"], vec!["logs", "--eli5"]] {
         let o = hs(&sock, &args).await;
         assert!(o.code == 0 && o.stdout.contains("exits with the command's status when it ends"), "{args:?}: {o:?}");

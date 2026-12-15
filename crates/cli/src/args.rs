@@ -174,9 +174,9 @@ pub struct NewOpts {
         long,
         value_name = "TEXT",
         value_parser = task,
-        help = "a label of yours: 1 to 32 of a-z, 0-9 and -",
-        long_help = "A label of yours, shown by ls and show. Nothing turns on it. 1 to 32 characters, each a \
-                     lowercase letter, a digit or a hyphen (the broker's rule: ^[a-z0-9-]{1,32}$), as review \
+        help = "a label of yours: 1 to 64 of a-z, 0-9 and -",
+        long_help = "A label of yours, shown by ls and show. Nothing turns on it. 1 to 64 characters, each a \
+                     lowercase letter, a digit or a hyphen (the broker's rule: ^[a-z0-9-]{1,64}$), as review \
                      or e2e-run-2. Anything else is a usage error here, before anything is sent."
     )]
     task: Option<String>,
@@ -1571,10 +1571,10 @@ fn above_zero(s: &str) -> Result<u64, String> {
 }
 
 /// A task as the broker accepts one (crates/broker/src/rules.rs, `valid_task`, whose refusal
-/// words the rule `^[a-z0-9-]{1,32}$`): 1 to 32 characters, each a lowercase letter, a digit or
+/// words the rule `^[a-z0-9-]{1,64}$`): 1 to 64 characters, each a lowercase letter, a digit or
 /// a hyphen. Checked here too, so that a bad one is a usage error before anything is sent.
 fn is_task(s: &str) -> bool {
-    (1..=32).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 /// `new --task`, with the broker's rule: the error says it.
@@ -1582,7 +1582,7 @@ fn task(s: &str) -> Result<String, String> {
     if is_task(s) {
         Ok(s.to_string())
     } else {
-        Err("a label is 1 to 32 of a-z, 0-9 and - (the broker's rule: ^[a-z0-9-]{1,32}$)".into())
+        Err("a label is 1 to 64 of a-z, 0-9 and - (the broker's rule: ^[a-z0-9-]{1,64}$)".into())
     }
 }
 
@@ -2387,9 +2387,9 @@ mod tests {
     #[test]
     fn a_task_has_the_brokers_shape_or_is_a_usage_error() {
         // What the broker accepts, it accepts here too: the edge of the rule included (one
-        // character, a hyphen alone, 32 characters).
+        // character, a hyphen alone, 64 characters).
         let with = |task: &str| parse(&mut command(), ["hostside", "new", "--task", task]);
-        for good in ["review", "e2e-run-2", "-", "0", &"x".repeat(32)] {
+        for good in ["review", "e2e-run-2", "-", "0", &"x".repeat(64)] {
             match with(good).unwrap().1 {
                 Some(Cmd::New(n)) => assert_eq!(n.task.as_deref(), Some(good), "{good:?}"),
                 c => panic!("{c:?}"),
@@ -2397,20 +2397,20 @@ mod tests {
         }
         // Anything else is refused here, before anything is sent: a usage error (exit 2, as
         // clap's other bad values) whose line says the broker's rule, and the way to the help.
-        for bad in ["", "Not OK", "a b", "a_b", "a.b", "\u{e9}", &"x".repeat(33)] {
+        for bad in ["", "Not OK", "a b", "a_b", "a.b", "\u{e9}", &"x".repeat(65)] {
             let e = with(bad).unwrap_err();
             let text = e.render().to_string();
             assert_eq!((e.kind(), e.exit_code()), (ErrorKind::ValueValidation, 2), "{bad:?}");
-            assert!(text.contains("--task <TEXT>") && text.contains("1 to 32 of a-z, 0-9 and -") && text.contains("^[a-z0-9-]{1,32}$"), "{bad:?}: {text}");
+            assert!(text.contains("--task <TEXT>") && text.contains("1 to 64 of a-z, 0-9 and -") && text.contains("^[a-z0-9-]{1,64}$"), "{bad:?}: {text}");
             assert!(text.contains("try '--help'"), "{bad:?}: {text}");
         }
         // The rule is the broker's own: what it accepts, this accepts.
-        for s in ["web", "e2e-run-2", "-", "0", &"x".repeat(32), "", "Web", "a_b", "a b", "\u{e9}", &"x".repeat(33)] {
+        for s in ["web", "e2e-run-2", "-", "0", &"x".repeat(64), "", "Web", "a_b", "a b", "\u{e9}", &"x".repeat(65)] {
             assert_eq!(is_task(s), hostsided::rules::valid_task(s), "{s:?}");
         }
         // The help says the rule, in both its forms.
-        assert!(help("new -h").contains("a label of yours: 1 to 32 of a-z, 0-9 and -"), "{}", help("new -h"));
-        assert!(help("new --eli5").contains("^[a-z0-9-]{1,32}$"), "{}", help("new --eli5"));
+        assert!(help("new -h").contains("a label of yours: 1 to 64 of a-z, 0-9 and -"), "{}", help("new -h"));
+        assert!(help("new --eli5").contains("^[a-z0-9-]{1,64}$"), "{}", help("new --eli5"));
     }
 
     #[test]

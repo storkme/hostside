@@ -1492,3 +1492,63 @@ async fn nine_profiles_are_sent_and_the_broker_refuses_them() {
     assert!(o.stderr.starts_with("hostside: broker_bad_request: ") && o.stderr.contains("names one to eight profiles"), "{o:?}");
     assert_eq!(hs(&sock, &["ls"]).await.stdout, "no sandboxes\n");
 }
+
+/// A trusted client that may name its own hosts: `new --allow` and `profile --allow` are sent as
+/// `allow`, the listings carry them after the profiles, `show` has an `allow` line, `status`
+/// says `own hosts  yes`; a `profile` change with no `--allow` says what it took away.
+#[tokio::test]
+async fn own_hosts_are_sent_printed_and_a_change_that_drops_them_says_so() {
+    let h = start_with(|s| {
+        let s = s.replacen("[clients.assistant]\n", "[clients.assistant]\ntrusted = true\n", 1);
+        s.replacen("profiles = [\"deps-npm\", \"deps-e2e\", \"docs\", \"open\"]\n", "", 1)
+    })
+    .await;
+    let sock = h.sock("assistant");
+    let o = hs(&sock, &["status"]).await;
+    assert!(o.stdout.lines().any(|l| l.starts_with("own hosts") && l.ends_with("yes")), "{o:?}");
+    let o = hs(&sock, &["new", "--keep", "--profile", "docs", "--allow", "api.example.com", "--allow", "B.example.com"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let name = o.stdout.trim().to_string();
+    let o = hs(&sock, &["ls"]).await;
+    let row = o.stdout.lines().find(|l| l.starts_with(&name)).unwrap_or_else(|| panic!("{o:?}"));
+    assert!(row.contains("docs+api.example.com+b.example.com"), "{o:?}");
+    let o = hs(&sock, &["show", &name]).await;
+    assert!(o.stdout.lines().any(|l| l.starts_with("allow") && l.ends_with("api.example.com, b.example.com")), "{o:?}");
+    assert!(o.stdout.lines().any(|l| l.starts_with("profile") && l.ends_with("docs+api.example.com+b.example.com")), "{o:?}");
+    // `--allow` alone is deny-all and those hosts; the line shows the sandbox as it now is.
+    let o = hs(&sock, &["profile", &name, "--allow", "c.example.com"]).await;
+    assert!(o.code == 0 && o.stdout.starts_with(&format!("{name} running, profile deny-all+c.example.com, ")), "{o:?}");
+    assert_eq!(o.stderr, "", "it kept hosts of its own: nothing was taken away");
+    // A change with no `--allow` takes them away, and says so on a second line on stderr.
+    let o = hs(&sock, &["profile", &name, "docs"]).await;
+    assert!(o.code == 0 && o.stdout.starts_with(&format!("{name} running, profile docs, ")), "{o:?}");
+    assert_eq!(o.stderr, format!("hostside: {name} no longer has hosts of its own (c.example.com); give --allow to keep them\n"), "{o:?}");
+    // With none to lose it says nothing.
+    let o = hs(&sock, &["profile", &name, "deny-all"]).await;
+    assert!(o.code == 0 && o.stderr.is_empty(), "{o:?}");
+    // The broker's own refusal reaches the person: a bad entry, exit 1.
+    let o = hs(&sock, &["profile", &name, "--allow", "localhost"]).await;
+    assert_eq!(o.code, 1, "{o:?}");
+    assert!(o.stderr.starts_with("hostside: broker_bad_request: ") && o.stderr.contains("(no_dot)"), "{o:?}");
+    // `profile BOX` with neither is a usage error.
+    assert_eq!(hs(&sock, &["profile", &name]).await.code, 2);
+}
+
+/// A client whose profiles are written, or without the key, is refused by the broker, exit 1,
+/// and `status` says which.
+#[tokio::test]
+async fn a_client_that_may_not_name_its_own_is_refused_and_status_says_so() {
+    let h = start_with(|s| s.replacen("[clients.assistant]\n", "[clients.assistant]\ntrusted = true\n", 1)).await;
+    let sock = h.sock("assistant");
+    let o = hs(&sock, &["status"]).await;
+    assert!(o.stdout.lines().any(|l| l.starts_with("own hosts") && l.ends_with("no (profiles written)")), "{o:?}");
+    let o = hs(&sock, &["new", "--allow", "api.example.com"]).await;
+    assert_eq!(o.code, 1, "{o:?}");
+    assert!(o.stderr.starts_with("hostside: broker_refused: ") && o.stderr.contains("written in its config"), "{o:?}");
+    assert_eq!(hs(&sock, &["ls"]).await.stdout, "no sandboxes\n");
+    let h = start().await;
+    let o = hs(&h.sock("assistant"), &["status"]).await;
+    assert!(o.stdout.lines().all(|l| !l.starts_with("own hosts")), "a client without the key: no line: {o:?}");
+    let o = hs(&h.sock("assistant"), &["new", "--allow", "api.example.com"]).await;
+    assert!(o.code == 1 && o.stderr.contains("only a trusted client"), "{o:?}");
+}

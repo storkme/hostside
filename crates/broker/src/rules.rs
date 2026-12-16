@@ -67,7 +67,10 @@ pub fn resolve_path(cwd: Option<&str>, path: &str) -> String {
 pub struct CreatePlan {
     /// The profiles it is on, sorted (`["deny-all"]` when the create names none).
     pub profiles: Vec<String>,
-    /// Their union (SPEC.md, *Profiles that compose*).
+    /// The sandbox's own host names (`allow`, SPEC.md, *A client's own hosts*): lowercased,
+    /// sorted, once; empty for none.
+    pub names: Vec<String>,
+    /// The union of its profiles and its names (SPEC.md, *Profiles that compose*).
     pub profile: Profile,
     pub persistent: bool,
     pub vcpus: i64,
@@ -227,6 +230,7 @@ const CREATE_FIELDS: &[&str] = &[
     "task",
     "profile",
     "profiles",
+    crate::profiles::ALLOW,
     "persistent",
     "vcpus",
     // The sizes have two names since 2026-12-06: `_mb` is the old one, kept
@@ -389,6 +393,23 @@ fn env_map(
     Ok((out, used))
 }
 
+/// The network a body states, checks 1 to 5 of *Profiles that compose* with the client's own
+/// names (`allow`) taken in: the profiles sorted, the names, and their union. `None` when the
+/// body states neither profile keys nor `allow`. A body with `allow` and no profile key has
+/// `deny-all` as its profiles, as a create that names none has. `prefix` is for a message
+/// (`sandbox.` for an environment's defaults).
+pub fn judge_network(a: &ClientCfg, m: &Map<String, Value>, prefix: &str) -> Result<Option<(Vec<String>, Vec<String>, Profile)>, BrokerError> {
+    let named = crate::profiles::parse(m, prefix)?;
+    let names = crate::profiles::parse_allow(a, m, prefix)?;
+    let named = match (named, names.is_empty()) {
+        (None, true) => return Ok(None),
+        (None, false) => vec!["deny-all".to_string()],
+        (Some(named), _) => named,
+    };
+    let (sorted, union) = crate::profiles::judge(a, &named, &names)?;
+    Ok(Some((sorted, names, union)))
+}
+
 pub fn plan_create(
     cfg: &Config,
     client: &str,
@@ -402,10 +423,7 @@ pub fn plan_create(
         return Err(BrokerError::refused("task must match ^[a-z0-9-]{1,64}$"));
     }
     // Its profiles where it judged its one: checks 1 to 5 (SPEC.md, *Profiles that compose*).
-    let (profiles, profile) = match crate::profiles::parse(m, "")? {
-        Some(named) => crate::profiles::judge(a, &named)?,
-        None => (vec!["deny-all".to_string()], Profile::DenyAll),
-    };
+    let (profiles, names, profile) = judge_network(a, m, "")?.unwrap_or_else(|| (vec!["deny-all".to_string()], Vec::new(), Profile::DenyAll));
     let persistent = opt_bool(m, "persistent")?.unwrap_or(false);
     if persistent && !a.persistent_allowed {
         return Err(BrokerError::refused(
@@ -455,7 +473,7 @@ pub fn plan_create(
         None => (None, None, None),
         Some(Value::Object(s)) if s.len() == 1 => match s.iter().next() {
             Some((k, Value::Object(g))) if k == "git" => {
-                (Some(git_source(g, &profiles, &profile)?), None, None)
+                (Some(git_source(g, &profiles, &names, &profile)?), None, None)
             }
             Some((k, Value::String(n))) if k == "from" && valid_id(n) => (None, Some(n.clone()), None),
             Some((k, Value::String(n))) if k == "environment" && valid_env_name(n) => (None, None, Some(n.clone())),
@@ -471,6 +489,7 @@ pub fn plan_create(
     let limits = crate::sandbox_limits::effective(a, &[], &grants, crate::sandbox_limits::parse(m)?, &Default::default())?;
     Ok(CreatePlan {
         profiles,
+        names,
         profile,
         persistent,
         vcpus,
@@ -504,7 +523,7 @@ pub fn valid_env_name(s: &str) -> bool {
 /// The fields of an environment's `sandbox` defaults: what a create from it takes when it
 /// does not say them itself. Nothing else is a default (a disk, an env, a task, a source, a
 /// narrow).
-pub const DEFAULT_FIELDS: &[&str] = &["profile", "profiles", "grants", "grant_set", "vcpus", "mem_mib", "persistent", "snapshot_expiry_ms", "timeout_ms"];
+pub const DEFAULT_FIELDS: &[&str] = &["profile", "profiles", crate::profiles::ALLOW, "grants", "grant_set", "vcpus", "mem_mib", "persistent", "snapshot_expiry_ms", "timeout_ms"];
 
 /// A `PUT /v1/environments/{name}` body after its own shape pass (check 1, before any lock).
 #[derive(Debug, Clone, PartialEq)]
@@ -523,7 +542,7 @@ pub struct EnvPut {
 /// (refused); a value of a shape a create would refuse as malformed, or `grants` with
 /// `grant_set` (bad request). No name is judged here: [`plan_defaults`] judges them, under
 /// the lock.
-pub fn parse_env_put(m: &Map<String, Value>) -> Result<EnvPut, BrokerError> {
+pub fn parse_env_put(a: &ClientCfg, m: &Map<String, Value>) -> Result<EnvPut, BrokerError> {
     only(m, &["source", "recipe", "sandbox"])?;
     let sandbox = match m.get("source") {
         Some(Value::Object(s)) if s.len() == 1 => match s.get("sandbox") {
@@ -554,6 +573,7 @@ pub fn parse_env_put(m: &Map<String, Value>) -> Result<EnvPut, BrokerError> {
     };
     // The profile keys at the profile's place: check 1 (both), then check 2 (the shape).
     crate::profiles::parse(&defaults, "sandbox.")?;
+    crate::profiles::parse_allow(a, &defaults, "sandbox.")?;
     match defaults.get("grants") {
         Some(Value::Array(a)) if a.iter().all(Value::is_string) => {}
         None => {}
@@ -590,10 +610,11 @@ pub fn plan_defaults(
     client: &str,
     defaults: &Map<String, Value>,
     row_profile: &str,
+    row_allow: Option<&str>,
     row_grants: &[String],
     row_scopes: &crate::narrow::Scopes,
 ) -> Result<Map<String, Value>, BrokerError> {
-    plan_defaults_judged(cfg, client, defaults, row_profile, row_grants, row_scopes).map(|(kept, _)| kept)
+    plan_defaults_judged(cfg, client, defaults, row_profile, row_allow, row_grants, row_scopes).map(|(kept, _)| kept)
 }
 
 /// [`plan_defaults`], and whether the defaults are wider than the sandbox, which a trusted
@@ -604,15 +625,13 @@ pub fn plan_defaults_judged(
     client: &str,
     defaults: &Map<String, Value>,
     row_profile: &str,
+    row_allow: Option<&str>,
     row_grants: &[String],
     row_scopes: &crate::narrow::Scopes,
 ) -> Result<(Map<String, Value>, bool), BrokerError> {
     let a = &cfg.clients[client];
     // The profiles first: checks 3 to 5 of a list (SPEC.md, *Profiles that compose*).
-    let named = match crate::profiles::parse(defaults, "sandbox.")? {
-        Some(named) => Some(crate::profiles::judge(a, &named)?),
-        None => None,
-    };
+    let named = judge_network(a, defaults, "sandbox.")?;
     let persistent = opt_bool(defaults, "persistent")?;
     if persistent == Some(true) && !a.persistent_allowed {
         return Err(BrokerError::refused("persistence is not allowed for this client"));
@@ -629,8 +648,8 @@ pub fn plan_defaults_judged(
     };
     // Against the sandbox's last, read under the config as it is now; defaults that name none
     // are `deny-all`, as a create that names none is.
-    let (list, union) = named.clone().unwrap_or_else(|| (vec!["deny-all".to_string()], Profile::DenyAll));
-    let mut widened = crate::profiles::judge_switch(a, &crate::profiles::now(cfg, client, row_profile), &list, &union, false)?;
+    let (list, names, union) = named.clone().unwrap_or_else(|| (vec!["deny-all".to_string()], Vec::new(), Profile::DenyAll));
+    let mut widened = crate::profiles::judge_switch(a, &crate::profiles::now(cfg, client, row_profile, row_allow), &list, &names, &union, false)?;
     // A default takes the configured scopes of its grants (it narrows nothing).
     let scopes = crate::narrow::Scopes::new();
     widened |= judge_grant_switch(
@@ -644,8 +663,14 @@ pub fn plan_defaults_judged(
     .1;
     let mut kept = defaults.clone();
     // A list is kept sorted; the one key the `PUT` named, never both.
-    if let (Some((sorted, _)), true) = (&named, defaults.contains_key("profiles")) {
+    if let (Some((sorted, _, _)), true) = (&named, defaults.contains_key("profiles")) {
         kept.insert("profiles".into(), json!(sorted));
+    }
+    // The names kept are the names judged: lowercased, sorted, once.
+    if let Some((_, names, _)) = &named {
+        if !names.is_empty() {
+            kept.insert(crate::profiles::ALLOW.into(), json!(names));
+        }
     }
     if let Some(v) = opt_vcpus(cfg, client, defaults)? {
         kept.insert("vcpus".into(), v.into());
@@ -665,7 +690,7 @@ pub fn plan_defaults_judged(
 /// are each taken whole, and only when the body says none of the group; `vcpus`, `mem_mib`
 /// (said also as `mem_mb`) and `timeout_ms` one by one.
 pub fn apply_defaults(body: &mut Map<String, Value>, defaults: &Map<String, Value>) {
-    let groups: [&[&str]; 3] = [&["profile", "profiles"], &["grants", "grant_set"], &["persistent", "snapshot_expiry_ms"]];
+    let groups: [&[&str]; 3] = [&["profile", "profiles", crate::profiles::ALLOW], &["grants", "grant_set"], &["persistent", "snapshot_expiry_ms"]];
     for group in groups {
         if group.iter().any(|k| body.contains_key(*k)) {
             continue;
@@ -761,6 +786,7 @@ fn opt_pos(m: &Map<String, Value>, old: &'static str, new: &'static str) -> Resu
 fn git_source(
     g: &Map<String, Value>,
     profiles: &[String],
+    names: &[String],
     profile: &Profile,
 ) -> Result<GitSource, BrokerError> {
     if g.keys()
@@ -784,6 +810,13 @@ fn git_source(
              percent-encoding or trailing dot",
         )
     })?;
+    if !host_allowed(profile, &host) && !names.is_empty() {
+        // The network as the switch rule's message names it: profiles joined by `+`, then the names.
+        return Err(BrokerError::refused(format!(
+            "a git source must come from a host the create's network allows; {} doesn't allow {host}",
+            crate::profiles::network_text(profiles, names)
+        )));
+    }
     if !host_allowed(profile, &host) {
         return Err(BrokerError::refused(format!(
             "a git source must come from a host the create profile allows; \
@@ -2159,8 +2192,8 @@ mod tests {
     /// judged (check 3 first), then the switch rule against the current one read now.
     fn check_switch(c: &Config, client: &str, cur: &str, new: &str, revoked: bool) -> Result<(), BrokerError> {
         let a = &c.clients[client];
-        let (list, union) = crate::profiles::judge(a, &[new.to_string()])?;
-        crate::profiles::check_switch(a, &crate::profiles::now(c, client, cur), &list, &union, revoked)
+        let (list, union) = crate::profiles::judge(a, &[new.to_string()], &[])?;
+        crate::profiles::check_switch(a, &crate::profiles::now(c, client, cur, None), &list, &[], &union, revoked)
     }
 
     #[test]
@@ -2404,7 +2437,7 @@ mod tests {
     fn plan_defaults_in_order() {
         let c = cfg();
         let scopes = crate::narrow::Scopes::new();
-        let plan = |client: &str, d: Value| plan_defaults(&c, client, d.as_object().unwrap(), "deny-all", &[], &scopes);
+        let plan = |client: &str, d: Value| plan_defaults(&c, client, d.as_object().unwrap(), "deny-all", None, &[], &scopes);
         let code = |client: &str, d: Value| plan(client, d).unwrap_err().code;
         // Of two faults, the earlier check's code.
         assert_eq!(code("bot", json!({"profile": "nope", "persistent": true})), "broker_unknown_profile");
@@ -2436,7 +2469,7 @@ mod tests {
     fn plan_defaults_with_lists() {
         let c = cfg();
         let scopes = crate::narrow::Scopes::new();
-        let plan = |client: &str, d: Value, row: &str| plan_defaults(&c, client, d.as_object().unwrap(), row, &[], &scopes);
+        let plan = |client: &str, d: Value, row: &str| plan_defaults(&c, client, d.as_object().unwrap(), row, None, &[], &scopes);
         let code = |client: &str, d: Value, row: &str| plan(client, d, row).unwrap_err().code;
         let two = r#"["narrow","wild"]"#;
         let kept = plan("assistant", json!({"profiles": ["wild", "narrow"]}), two).unwrap();
@@ -2460,7 +2493,8 @@ mod tests {
     /// HS-88: a `PUT`'s body, the request alone (check 1), in SPEC's order.
     #[test]
     fn environment_put_shape() {
-        let p = |v: Value| parse_env_put(v.as_object().unwrap());
+        let c = cfg();
+        let p = |v: Value| parse_env_put(&c.clients["assistant"], v.as_object().unwrap());
         let code = |v: Value| p(v).unwrap_err().code;
         let ok = p(json!({"source": {"sandbox": "sw-bot-1"}, "recipe": "a".repeat(64), "sandbox": {"profile": "nope", "grants": ["nope"]}})).unwrap();
         assert_eq!((ok.sandbox.as_str(), ok.recipe.as_deref().map(str::len)), ("sw-bot-1", Some(64)));
@@ -2536,6 +2570,7 @@ mod tests {
             disk_used_bytes: None,
             defaults: "{}".into(),
             profile: "deny-all".into(),
+            allow: None,
             grants: None,
             grant_scopes: None,
             tainted: false,
@@ -2648,7 +2683,7 @@ mod tests {
     #[test]
     fn an_environments_defaults_for_a_trusted_client_are_not_clamped_and_hold_the_ceilings() {
         let c = Config::parse(TRUSTED).unwrap();
-        let put = |client: &str, d: Value| plan_defaults(&c, client, d.as_object().unwrap(), "deny-all", &[], &Default::default());
+        let put = |client: &str, d: Value| plan_defaults(&c, client, d.as_object().unwrap(), "deny-all", None, &[], &Default::default());
         let kept = put("free", json!({"vcpus": 16, "mem_mib": 4096, "timeout_ms": 90_000_000})).unwrap();
         assert_eq!((kept["vcpus"].as_u64(), kept["mem_mib"].as_u64(), kept["timeout_ms"].as_u64()), (Some(16), Some(4096), Some(90_000_000)));
         assert_eq!(put("free", json!({"vcpus": 17})).unwrap_err().code, "broker_bad_request");

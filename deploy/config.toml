@@ -118,6 +118,10 @@ allow = ["archive.ubuntu.com", "security.ubuntu.com", "registry.npmjs.org"]
 allow = ["index.crates.io", "static.crates.io"]
 [profiles.deps-py]
 allow = ["pypi.org", "files.pythonhosted.org"]
+# Each entry is a host name (letters, digits and hyphens in labels, at least
+# one dot, no trailing dot, a last label that does not begin with a digit) or
+# *. and one: the runner's proxy takes no other, so the broker refuses any
+# other at load.
 # A model API profile can be defined here, then listed by a client below.
 # [profiles.model-api]
 # allow = ["api.example.com"]
@@ -213,7 +217,10 @@ profiles = ["github", "deps-npm", "deps-rust", "deps-py"]
 # disk_mib_max and max_lifetime_secs; size those to the machine first) or
 # none (its kept sandboxes, environments and workspaces are not counted; the
 # runner's disk reservation bounds them). It may use every profile above but
-# an allow-all one, and keep sandboxes. With no widen written, its changes
+# an allow-all one, and keep sandboxes. With no profiles written it may also
+# name public hosts of its own for a sandbox, a create's or a change's
+# "allow" (SPEC.md, *A client's own hosts*); write profiles to hold it to
+# those. With no widen written, its changes
 # of a sandbox's network or grants are not judged (written, widen holds as
 # for any client), and a secret shape in its commands is recorded in the
 # audit, not refused. What it may never do: widen a sandbox the operator

@@ -104,7 +104,7 @@ pub(super) async fn put(ctx: &Ctx, meta: &mut Meta, name: &str, body: Body) -> R
             meta.sandbox = Some(s.to_string());
         }
     }
-    let req = rules::parse_env_put(&m)?;
+    let req = rules::parse_env_put(app.client(client), &m)?;
 
     // Check 2, under the env lock whole, then the sandbox's turn, its row read again.
     let lock = app.env_lock(client);
@@ -137,7 +137,7 @@ pub(super) async fn put(ctx: &Ctx, meta: &mut Meta, name: &str, body: Body) -> R
     }
 
     // Check 3, the defaults.
-    let (defaults, widened) = rules::plan_defaults_judged(&app.cfg, client, &req.defaults, &row.profile, &row.grant_names(), &row.grant_scopes()?)?;
+    let (defaults, widened) = rules::plan_defaults_judged(&app.cfg, client, &req.defaults, &row.profile, row.allow.as_deref(), &row.grant_names(), &row.grant_scopes()?)?;
 
     // Check 4, the quota: a new name only.
     let replacing = app.db().env(client, name)?;
@@ -183,6 +183,9 @@ pub(super) async fn put(ctx: &Ctx, meta: &mut Meta, name: &str, body: Body) -> R
         Err(e) => return Err(upstream(e, "the seal")),
     };
 
+    // The defaults' own names, for the audit row (host names, not secrets).
+    let default_names = defaults.get(crate::profiles::ALLOW).cloned();
+
     // Step 4, one transaction.
     let new = NewEnv {
         client: client.to_string(),
@@ -199,6 +202,7 @@ pub(super) async fn put(ctx: &Ctx, meta: &mut Meta, name: &str, body: Body) -> R
         disk_used_bytes: Some(sealed.disk_used_bytes),
         defaults: Value::Object(defaults).to_string(),
         profile: row.profile.clone(),
+        allow: row.allow.clone(),
         grants: row.grants.clone(),
         grant_scopes: row.grant_scopes.clone(),
         tainted: row.tainted,
@@ -225,6 +229,9 @@ pub(super) async fn put(ctx: &Ctx, meta: &mut Meta, name: &str, body: Body) -> R
     }
     if let Some(from) = &made.from_name {
         details.insert("from".into(), json!({"name": from, "build": made.from_build}));
+    }
+    if let Some(names) = default_names {
+        details.insert(crate::profiles::ALLOW.into(), names);
     }
     if made.recipe.is_some() {
         details.insert("recipe".into(), json!(true));

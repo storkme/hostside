@@ -60,6 +60,12 @@ fn has_table(conn: &Connection, name: &str) -> Result<bool, String> {
         .map_err(|e| e.to_string())
 }
 
+/// Does `table` have `col`? A database not yet opened by the broker of this version lacks the
+/// columns added since (`hostsided ps` reads the file as it is).
+fn has_column(conn: &Connection, table: &str, col: &str) -> bool {
+    conn.query_row("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2", params![table, col], |_| Ok(())).is_ok()
+}
+
 /// Flags and their values; `--json` takes none.
 fn flags(args: &[String], takes: &[&str], usage: &str) -> Result<BTreeMap<String, String>, String> {
     let mut out = BTreeMap::new();
@@ -235,6 +241,17 @@ fn listed(d: &Value, list_key: &str, one_key: &str) -> String {
     clean(&crate::profiles::shown(d, list_key, one_key).unwrap_or_else(|| "-".into()))
 }
 
+/// [`listed`], and the sandbox's own names (`allow_key`) after the profiles, when the record has any.
+fn listed_net(d: &Value, list_key: &str, one_key: &str, allow_key: &str) -> String {
+    let mut out = listed(d, list_key, one_key);
+    if let Some(names) = d.get(allow_key).and_then(Value::as_array) {
+        for n in names {
+            out += &format!("+{}", clean(n.as_str().unwrap_or("?")));
+        }
+    }
+    out
+}
+
 /// A JSON value as text, cleaned (a string without its quotes).
 fn text(v: &Value) -> String {
     match v {
@@ -315,7 +332,7 @@ fn what_base(r: &AuditRow) -> String {
                 format!("stream port {}", text(&d["port"]))
             }
         }
-        kind::PROFILE => format!("{} -> {}", listed(d, "from_profiles", "from"), listed(d, "to_profiles", "to")),
+        kind::PROFILE => format!("{} -> {}", listed_net(d, "from_profiles", "from", "from_allow"), listed_net(d, "to_profiles", "to", "to_allow")),
         kind::GRANTS => {
             let list = |v: &Value| {
                 let s = names(v);
@@ -330,7 +347,7 @@ fn what_base(r: &AuditRow) -> String {
         kind::CREATE => {
             let mut out = format!(
                 "profile {}, {}{} vcpu, {} MiB, disk {} MiB",
-                listed(d, "profiles", "profile"),
+                listed_net(d, "profiles", "profile", "allow"),
                 if d["persistent"] == true { "persistent, " } else { "" },
                 text(&d["vcpus"]),
                 text(&d["mem_mb"]),
@@ -392,7 +409,7 @@ fn what_base(r: &AuditRow) -> String {
             if d["by"] == "control" { " (by control)" } else { "" }
         ),
         kind::RESUME => {
-            let mut out = format!("was {}, profile {}", text(&d["was"]), listed(d, "profiles", "profile"));
+            let mut out = format!("was {}, profile {}", text(&d["was"]), listed_net(d, "profiles", "profile", "allow"));
             if let Some(mb) = d["disk_mb"].as_i64() {
                 out += &format!(", disk grown to {mb} MiB");
             }
@@ -520,15 +537,16 @@ pub async fn ps(args: &[String], now_ms: i64) -> Result<String, String> {
 
 /// `ps`'s text, from the table and the runners' lists as they came.
 pub fn ps_text(conn: &Connection, cfg: &Config, live: &BTreeMap<String, Result<BTreeMap<String, runner::Guest>, String>>, now_ms: i64) -> Result<String, String> {
-    type Sandbox = (i64, String, String, String, String, bool, i64, Option<i64>, Option<i64>, i64, Option<String>, Option<String>);
+    type Sandbox = (i64, String, String, String, String, bool, i64, Option<i64>, Option<i64>, i64, Option<String>, Option<String>, Option<String>);
+    let allow_col = if has_column(conn, "sandboxes", "names") { "names" } else { "NULL" };
     let mut st = conn
-        .prepare(
-            "SELECT id, agent, name, status, profile, persistent, vcpus, mem_mb, disk_mb, last_used, vm_id, runner
-             FROM sandboxes WHERE status IN ('starting','running','stopped') ORDER BY agent, id",
-        )
+        .prepare(&format!(
+            "SELECT id, agent, name, status, profile, persistent, vcpus, mem_mb, disk_mb, last_used, vm_id, runner, {allow_col}
+             FROM sandboxes WHERE status IN ('starting','running','stopped') ORDER BY agent, id"
+        ))
         .map_err(|e| e.to_string())?;
     let rows: Vec<Sandbox> = st
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?)))
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?)))
         .map_err(|e| e.to_string())?
         .collect::<Result<_, _>>()
         .map_err(|e| e.to_string())?;
@@ -536,7 +554,7 @@ pub fn ps_text(conn: &Connection, cfg: &Config, live: &BTreeMap<String, Result<B
     let mut out = String::new();
     let head = ["CLIENT", "SANDBOX", "STATUS", "PROFILE", "VCPUS", "MEM_MB", "DISK_MB", "LAST USED", "ON ITS RUNNER"].map(String::from);
     let mut lines: Vec<([String; 9], Vec<String>)> = Vec::new();
-    for (id, client, name, status, profile, persistent, vcpus, mem, disk, last_used, vm, on) in &rows {
+    for (id, client, name, status, profile, persistent, vcpus, mem, disk, last_used, vm, on, allow) in &rows {
         let runner_says = match (on.as_deref().and_then(|r| live.get(r)), vm) {
             (Some(Ok(guests)), Some(vm)) => match guests.get(vm) {
                 Some(g) => {
@@ -589,7 +607,7 @@ pub fn ps_text(conn: &Connection, cfg: &Config, live: &BTreeMap<String, Result<B
         }
         let opt = |v: &Option<i64>| v.map(|x| x.to_string()).unwrap_or_else(|| "-".into());
         lines.push((
-            [clean(client), clean(name), shown_status, clean(&crate::profiles::joined(&crate::profiles::decode(profile))), vcpus.to_string(), opt(mem), opt(disk), rfc3339(*last_used), runner_says],
+            [clean(client), clean(name), shown_status, clean(&crate::profiles::network_text(&crate::profiles::decode(profile), &crate::profiles::decode_names(allow.as_deref()))), vcpus.to_string(), opt(mem), opt(disk), rfc3339(*last_used), runner_says],
             cmds,
         ));
     }

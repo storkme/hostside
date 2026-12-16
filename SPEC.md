@@ -327,7 +327,7 @@ bodies noted.
 | POST | `/v1/sandboxes/{name}/stop` | | the sandbox object plus `usage` for the session just stopped: `{"active_cpu_ms", "duration_ms", "ingress_bytes", "egress_bytes"}` (null fields if nothing ran); a persistent one keeps its workspace |
 | POST | `/v1/sandboxes/{name}/resume` | optional `{"disk_mib": n}` (`disk_mb`, the old name, kept for now), and `{"grants": ["<name>"…]}` or `{"grant_set": "<name>"}` (a selection of the stored grants; see *Resume*; a trusted client with no `widen` excepted: *Trusted clients*), `wait_ms` (see *Waiting for room*), `narrow` (see *Narrowing a grant's scope*) and `limits` (see *Limits for one sandbox*) | the sandbox object, booted on its kept workspace (see *Resume*); `broker_held` (409) while an operator holds it (*Control socket*); `broker_protected` (409) while it is protected (*Protected sandboxes*) |
 | POST | `/v1/sandboxes/{name}/extend` | `{"ms": n}` | the sandbox object; clamped, and refused once the session has reached its maximum lifetime (see *Limits*) |
-| PUT | `/v1/sandboxes/{name}/profile` | `{"profile": "<name>"}` or `{"profiles": ["<name>"…]}` | the sandbox object; see *Network*, *Profiles that compose* |
+| PUT | `/v1/sandboxes/{name}/profile` | `{"profile": "<name>"}` or `{"profiles": ["<name>"…]}`, and for a client that may name its own, `"allow": ["<host>"…]` beside or in place of them (the body states the whole network) | the sandbox object; see *Network*, *Profiles that compose*, *A client's own hosts* |
 | PUT | `/v1/sandboxes/{name}/grants` | `{"grants": ["<name>"…]}` or `{"grant_set": "<name>"}`, and optionally `narrow` (see *Narrowing a grant's scope*) and `limits` (see *Limits for one sandbox*) | the sandbox object; see *Capabilities* |
 | PUT | `/v1/sandboxes/{name}/protected` | `{"protected": true}` or `{"protected": false}` | the sandbox object; see *Protected sandboxes* |
 | PUT | `/v1/sandboxes/{name}/files?cwd=<dir>` | tar.gz body, ≤ 32 MiB: directories, regular files and symlinks that stay inside (`git archive`'s own tar is taken; docs/engine.md, *files_put*) | 204; refused while the profile is allow-all |
@@ -401,6 +401,11 @@ answer, the list, a show and `/v1/status`.
   (*Profiles that compose*, *The key rule*). So a sandbox on one profile
   shows both, as `"profile": "deny-all", "profiles": ["deny-all"]`, and one
   on two shows `"profiles": ["deps-rust", "github"]` alone.
+- `allow` is the sandbox's own host names, sorted, when it has any (*A
+  client's own hosts*), and left out when it has none: `"profiles":
+  ["github"], "profile": "github", "allow": ["api.example.com"]` reaches
+  both, and `"profiles": ["deny-all"], "profile": "deny-all", "allow":
+  ["api.example.com"]` reaches that host alone.
 - `cwd` is **`/work/sandbox`** (it was `/vercel/sandbox`, and `/vercel` has
   been seen). Clients read it from every answer. A path a client sends that
   starts with `/vercel/sandbox` or `/vercel` (`cwd=` on files, `path=`, a
@@ -451,7 +456,9 @@ any of them allows (*Network*, *Profiles that compose*, which gives the
 list's rules and their refusals in order). `"profile": "x"` is the list
 `["x"]`. Both in one body is `broker_bad_request`. With neither, the sandbox
 is on `deny-all`. The create judges them where it judged its profile: after
-`task` and before `persistent`.
+`task` and before `persistent`. A trusted client may also give `allow`, host
+hosts of its own beside them or in place of them, judged with them there
+(*A client's own hosts*); from any other client `allow` is `broker_refused`.
 
 `source` is one of three: `{"git": {…}}` for a public repo, no credentials,
 on a host one of the create's profiles allows, cloned into `/work/sandbox` before the
@@ -753,9 +760,11 @@ the runner: planned, not done). When the provider changes, only the inside chang
 
 Clients depend on these keys, so they don't change without a note to both
 clients. Caps that don't apply are `null`, never a magic number. A trusted
-client's answer (*Trusted clients*) adds `"trusted": true`, and leaves out
+client's answer (*Trusted clients*) adds `"trusted": true` and
+`own_hosts` (whether it may name hosts of its own, *A client's
+own hosts*), and leaves out
 `profile_rule` and each cap it has no limit of its own for; a client without
-the key has no `trusted` key and every key below, as before.
+the key has neither key and every key below, as before.
 
 ```json
 {
@@ -900,9 +909,9 @@ which may name a path of its host's, stays in the broker's log).
 
 | code | HTTP | when |
 |---|---|---|
-| `broker_bad_request` | 400 | malformed JSON, a bad ID, a bad field type; a create or resume `wait_ms` that is not a whole number from 1 to 3600000; a body the agent judged malformed (a path not under `/work`); a trusted client's `vcpus`, `mem_mib`, `disk_mib`, `timeout_ms` or extend `ms` past any runner's ceiling (*Trusted clients*: the message names the ceiling); a request's body that did not arrive within 60 s; a session or an extend longer than the host allows one session (the runner's `too_long`; the message names the host's most, so the client asks for less); a guest over a host maximum (the runner's `too_big`; its message names that maximum); an environment's name off its rule in a path (in a create's `source` it is `broker_refused`), both keys of one pair in its defaults, an environment `PUT` whose sandbox was made from that environment, a create's `disk_mib` below its environment's (*Environments*); `profile` with `profiles`, a `profiles` that is not one to eight names with none twice, a profile that stands alone named with another, a list whose union holds more than 100 names (*Profiles that compose*) |
+| `broker_bad_request` | 400 | malformed JSON, a bad ID, a bad field type; a create or resume `wait_ms` that is not a whole number from 1 to 3600000; a body the agent judged malformed (a path not under `/work`); a trusted client's `vcpus`, `mem_mib`, `disk_mib`, `timeout_ms` or extend `ms` past any runner's ceiling (*Trusted clients*: the message names the ceiling); a request's body that did not arrive within 60 s; a session or an extend longer than the host allows one session (the runner's `too_long`; the message names the host's most, so the client asks for less); a guest over a host maximum (the runner's `too_big`; its message names that maximum); an environment's name off its rule in a path (in a create's `source` it is `broker_refused`), both keys of one pair in its defaults, an environment `PUT` whose sandbox was made from that environment, a create's `disk_mib` below its environment's (*Environments*); `profile` with `profiles`, a `profiles` that is not one to eight names with none twice, a profile that stands alone named with another, a list whose union holds more than 100 names (*Profiles that compose*); an `allow` that is not an array of one or more strings, an entry of it that is not a host name or a `*.` entry (the message names the rule's word), a profile that allows every host named with `allow`, a union of profiles and names of more than 100 (*A client's own hosts*) |
 | `broker_unknown_profile` | 400 | a profile it names, alone or in a list, isn't one of this client's |
-| `broker_refused` | 403 | a forbidden field or value (env on persistent, an unknown create field, a `source` that isn't one of git, from and environment, `42` included, a `source.from` or `source.environment` that is not a name, an unknown key in an environment's defaults, …); an upload the agent refused whole (`reason`: `escape`, `unsupported_entry`); an environment `PUT` whose sandbox is not stopped, in the table or on the runner, or was revoked; a create from an environment whose disk is on another runner than its client's now; a resume of a sandbox whose guest an unfinished environment `PUT` sealed (*Environments*) |
+| `broker_refused` | 403 | a forbidden field or value (env on persistent, an unknown create field, a `source` that isn't one of git, from and environment, `42` included, a `source.from` or `source.environment` that is not a name, an unknown key in an environment's defaults, …); an upload the agent refused whole (`reason`: `escape`, `unsupported_entry`); an environment `PUT` whose sandbox is not stopped, in the table or on the runner, or was revoked; a create from an environment whose disk is on another runner than its client's now; a resume of a sandbox whose guest an unfinished environment `PUT` sealed (*Environments*); `allow` from a client that may not name its own hosts (one without the key, or a trusted one whose config writes `profiles`), in a create, a profile change or an environment's defaults (*A client's own hosts*) |
 | `broker_widen` | 403 | (for a trusted client with no `widen`, only a grant not configured, a `narrow` past the configured scope, and any widening of a sandbox the operator revoked: *Trusted clients*) a profile change the client's `widen` rule doesn't allow, a list's judged by its union (*Profiles that compose*); a create from an environment, or an environment's defaults, wider than its sandbox allows (*Environments*) |
 | `broker_quota` | 403 | a cap is reached; `cap` says which (below). Always 403, never 429. A create or resume without `wait_ms` is refused at once when its room is unavailable; one with it may wait only for `running` or `capacity` room, as below |
 | `broker_secret` | 403 | a secret shape in env or args, or in an upload from a client whose `uploads_secret_check` is on; never the first two for a trusted client, whose shapes are recorded (*Trusted clients*) |
@@ -1391,7 +1400,10 @@ setting; a list by its union, *Profiles that compose*). Taint travels with the
 copy. A copy starts **without its source's `limits`**: a sandbox's own limits
 (*Limits for one sandbox*) do not travel, so a copy of a sandbox held to two
 calls a minute has the client's numbers unless its own request states
-`limits` again.
+`limits` again. The network is the create's own: a copy of a sandbox with hosts of
+its own has none unless its request states them (`allow`), and those it states
+are judged against the source's profiles and names together (*A client's own
+hosts*).
 
 **Created from an environment:** `source: {"environment": "<name>"}` copies
 the environment's disk and takes the environment's defaults, and is judged
@@ -1405,7 +1417,8 @@ why.
 
 - The host must match an entry of the profile's domain list exactly,
   ignoring case; on a list of profiles, an entry of any of them (their
-  union, *Profiles that compose*). An entry `*.example.org` is read as a suffix: it matches
+  union, *Profiles that compose*), and a sandbox's own hosts among them
+  (*A client's own hosts*). An entry `*.example.org` is read as a suffix: it matches
   any host ending in `.example.org`, but not `example.org` itself.
 - `deny-all` allows no host, so it allows no git source. `allow-all` allows
   any host.
@@ -1801,7 +1814,9 @@ environment's defaults (*Environments*) take `"profile": "<name>"` or
 profile **stands alone** when it is `deny-all`, when it is configured with a
 `mode` (`"deny-all"` or `"allow-all"`) whatever its name, or when its name
 is `allow-all`: it is judged by what it is, so a profile that allows every
-host cannot join a list under a name of its own. The checks, in order; the
+host cannot join a list under a name of its own. A trusted client may also
+state hosts of its own beside the profiles, under `allow`; the checks
+below take them in as *A client's own hosts* says. The checks, in order; the
 first that fails is the answer:
 
 1. Both `profile` and `profiles`: `broker_bad_request`, as both names of one
@@ -1836,7 +1851,8 @@ environment). A profile change is a call that needs the guest, as an extend
 and a grants change are, and takes the same order: a sandbox not running
 when the call comes is `broker_not_running`, before its body is read; then
 1 and 2 on its body, before the sandbox's turn (the body is one of the two
-keys and nothing else, else `broker_bad_request`); then, under the turn,
+keys and nothing else, else `broker_bad_request`; with `allow`, one of the
+two, `allow`, or both: *A client's own hosts*); then, under the turn,
 the row read again, and a sandbox that stopped meanwhile is
 `broker_not_running`; then 3 to 6. An environment's `PUT` makes 1 and 2 at
 its check 1, and at its check 3 makes 3 to 5 first (its unknown-profile
@@ -1852,13 +1868,13 @@ under the key it had before lists, only when the list has one name. The two
 never disagree. So a client that never names two sees every key it saw
 before, with the value it had, and the list beside it. The pairs:
 
-| record | the list, always | the one name, when the list has one |
-|---|---|---|
-| the sandbox object, wherever it appears (*The sandbox object*) | `profiles` | `profile` |
-| a notice that names one: `warning` and `done` of `cut_network`, `done` of `cut_grants`, `reminder` (*Notices*) | `profiles` | `profile` |
-| the audit's `create` and `resume` rows (*The audit*) | `profiles` | `profile` |
-| the audit's `profile` row, a change: the list before it, and after it | `from_profiles`, `to_profiles` | `from`, `to` |
-| the control socket's fleet list, and a revoke's answer (*Control socket*) | `profiles` | `profile` |
+| record | the list, always | the one name, when the list has one | the sandbox's own hosts, when it has any (*A client's own hosts*) |
+|---|---|---|---|
+| the sandbox object, wherever it appears (*The sandbox object*) | `profiles` | `profile` | `allow` |
+| a notice that names one: `warning` and `done` of `cut_network`, `done` of `cut_grants`, `reminder` (*Notices*) | `profiles` | `profile` | `allow` (a `done` names `deny-all` and never has it) |
+| the audit's `create` and `resume` rows (*The audit*) | `profiles` | `profile` | `allow` |
+| the audit's `profile` row, a change: the list before it, and after it | `from_profiles`, `to_profiles` | `from`, `to` | `from_allow`, `to_allow`, each for a side that has names |
+| the control socket's fleet list, and a revoke's answer (*Control socket*) | `profiles` | `profile` | `allow` (a revoke's answer names `deny-all` and never has it) |
 
 So a change from `github` to `github` and `deps-rust` is audited `{"from":
 "github", "from_profiles": ["github"], "to_profiles": ["deps-rust",
@@ -1946,6 +1962,192 @@ through is as before (`tls_name_check`, above). Uploads are refused under
 `allow-all` as before; a list of two or more never holds it, since one that
 would is `deny-all` (above).
 
+### A client's own hosts
+
+*Since HS-157 (proposal 0014, `R-76`).* A trusted client (*Trusted clients*)
+may give a sandbox host names that no profile lists, under `"allow": ["<name>",
+…]` beside `profile` or `profiles`, in a create body, a profile change (`PUT
+/v1/sandboxes/{name}/profile`) and an environment's defaults
+(*Environments*). One rule covers the rest: **a sandbox's own hosts are one
+more list in its union, kept by value with the sandbox.** The broker hands the
+runner the union of its profiles and its hosts as one list, and the proxy
+does not know which name came from where.
+
+**Who may.** A client may name its own when it is trusted and its config does
+not write `profiles`: a written list is the operator's bound on it (proposal
+0014). `/v1/status` says which as `own_hosts` (*Trusted clients*,
+*What it shows*). From any other client a body that has the key `allow`,
+whatever its value, is `broker_refused`, before its shape is judged and before
+anything is made:
+
+- a client without the key: `only a trusted client may name its own hosts
+  (allow); a profile from the operator that allows them would do`;
+- a trusted client whose config writes `profiles`: `this client's profiles
+  are written in its config, so it may not name its own hosts (allow); a
+  profile from the operator that allows them would do`.
+
+**The hosts.** `allow` is an array of one or more strings. Each is lowercased
+and must then be an entry as a profile's `allow` takes one (*Budgets and caps*,
+*Profile configuration*): a host name in labels of 1 to 63 ASCII
+letters, digits and hyphens with no hyphen at either end of a label, with at
+least one dot, no trailing dot and a last label that does not begin with a
+digit; or `*.` and such a name; the whole entry, `*.` included, at most 253
+bytes. This is the rule the runner holds every entry of a proxy's list to
+(docs/runner.md, *The proxy*), and it is one function, which the runner, the
+broker and hostside all call, so a name the broker takes is one the proxy
+takes. A name given twice is one, as in a profile. An `allow` that is not an
+array of strings, or is empty, is `broker_bad_request` (`allow must be an
+array of one or more host names`), and so is an entry off the rule, with the
+rule's closed word for why: `allow: "<entry>" is not a host name or a *.
+entry (<word>)`, the word one of `length_or_ascii`, `wildcard`,
+`trailing_dot`, `address_literal` (an address, or a last label that begins
+with a digit), `no_dot`, `label` or `case_or_character`. Never a 500.
+
+**The checks.** The checks of *Profiles that compose* take the hosts in, in
+the same places and order:
+
+1. both `profile` and `profiles`, as before;
+2. the shape of the profile keys, as before; then `allow`: from a client that
+   may not name its own, `broker_refused` (above); then its shape and its
+   entries, `broker_bad_request`;
+3. each profile one of the client's, as before;
+4. a profile that stands alone, named with another profile, as before; or
+   one that allows every host (one configured `mode = "allow-all"`, or one
+   named `allow-all` that is not configured `mode = "deny-all"`: the
+   predicate the switch rule uses) named with `allow`: `broker_bad_request`, `<name> allows
+   every host: it cannot be named with hosts of the client's own`.
+   `deny-all`, and a profile configured `mode = "deny-all"`, stand alone
+   among profiles but may be named with `allow`: their union is empty, so with
+   names the network is the hosts alone. A body that names `allow` and
+   neither profile key has `deny-all` as its profiles, as a create that names
+   no profile has. So `allow-all`, and any profile configured `mode =
+   "allow-all"`, are never beside hosts, and no request can state "every
+   host" by hosts: `*` alone, or `*.` and a name with no dot, is off the rule;
+5. the union: with `allow`, the union of its profiles and its hosts is counted
+   whatever the number of profiles, a list of one included, and over 100 names
+   is `broker_bad_request` (`these profiles and hosts allow N names together,
+   over 100`). A name a profile also holds is counted once;
+6. the switch rule, over the union (below).
+
+**Stored and shown.** The hosts are stored with the sandbox, lowercased,
+sorted, each once. The sandbox object has `"allow": […]` when the sandbox has
+hosts of its own, and no key `allow` when it has none, so a sandbox without
+hosts shows what it showed before, and a client without the key, which can
+give none, sees no new key anywhere. Every record of *The key rule*'s table that carries a
+sandbox's profiles carries its names the same way, under `allow`, when it has
+any: the sandbox object, a `warning` of `cut_network`, a `reminder`, the
+audit's `create` and `resume` rows, the control socket's fleet list. The
+audit's `profile` row has `from_allow` and `to_allow`, each when that side has
+hosts. A `done` of `cut_network` and a revoke's answer name `deny-all` and no
+hosts, the network after them (below).
+
+Where a network is printed for people (`hostsided ps`'s `PROFILE` column,
+`hostsided control ls`'s table, `hostsided audit`'s lines, the CLI's `ls`,
+`show`'s `profile` line and the one line a change prints), it is its profiles
+joined by `+`, then its hosts, each after a `+`: `github+api.example.com`,
+`deny-all+api.example.com`. A profile's name holds no dot and a host name
+holds one, so the two cannot be confused. It is never cut: a sandbox with
+many hosts has a wide cell, and every name is in it. The control socket's fleet list has `net_since`, `null` on a
+network of `deny-all` alone: a network of hosts is off `deny-all`, so it has a
+time there.
+
+**A change states the whole network.** `PUT …/profile` takes one profile key,
+`allow`, or both, and nothing else (`broker_bad_request` otherwise, before the
+sandbox's turn, as before). What the body states replaces the sandbox's
+profiles and its hosts together, as a create states both:
+
+- `{"profile": "deps-rust", "allow": ["api.example.com"]}` is that profile
+  and that name;
+- `{"allow": ["api.example.com"]}` is `deny-all` and that name;
+- a body with no `allow` leaves the sandbox no hosts of its own: `{"profile":
+  "deny-all"}` closes everything, hosts included, and `{"profile":
+  "github"}` from a sandbox on `github` and two hosts drops the hosts.
+
+So a client that may not name its own (one that lost the key, or whose
+config now writes `profiles`) can still drop hosts a sandbox holds, with a
+change that has no `allow`.
+
+**The switch rule over hosts.** Where a call has a network to judge against
+(a change, a `source.from`, a create from an environment, an environment's
+defaults: check 6 of *Profiles that compose*), the rule reads over the union,
+hosts included. Its refusal is `broker_widen` as before, and its message names
+both networks, each as its profiles joined by `+` and then its hosts
+(`this client may not move from deps-rust+api.example.com to
+deps-rust+api.example.com+cdn.example.com`):
+
+- under `tighten-only`, and on any sandbox the operator revoked, every name of
+  the new union must be a name of the current union, compared as written (a
+  name the current list holds by a profile may be kept as a name, and the
+  reverse);
+- under `own-profiles`, the new profiles are judged as before, and each new
+  name must be a name of the current union: a name the client writes is not
+  one of the operator's profiles, so `own-profiles` never adds one;
+- a trusted client with no `widen` is not judged, save on a revoked sandbox,
+  and its row has `widened: true` when `tighten-only` would have refused
+  (*Trusted clients*).
+
+**A stored network, under the config as it is now.** The rule of *A stored
+list* reads over the profiles and the hosts together: a sandbox's (or a
+`source.from`'s, or an environment's kept) profiles and hosts count as
+`deny-all`, the whole network, hosts included, when the profiles would now
+fail check 3 or 4, when profiles and hosts together now hold more than 100
+names, or when there are hosts and the client may no longer name its own (its
+key taken off, or `profiles` written since). Everything that section says of
+a list that counts as `deny-all` then holds: a resume boots on `deny-all`, and
+the sandbox's profiles become `["deny-all"]` and its hosts none; the switch
+rule takes `deny-all` as the current network. A name cannot be removed from
+the config as a profile can, so a network falls back for its hosts only when
+its client may no longer name its own (above).
+
+**The window.** A sandbox's own hosts take the host's window,
+`[sweep].network_open_secs`, and its warning, as a profile with no `open_secs`
+does: a sandbox with hosts is held to the smallest of its profiles' limits
+and `network_open_secs` (*The limit*), on the clock that runs from when its
+network last left `deny-all`. A profile whose `open_secs` is longer, named
+beside hosts, is held to `network_open_secs`; named alone it keeps its own
+(proposal 0014, `K-134`). A network of hosts alone is off `deny-all`: it
+starts the clock, counts in `hostside_tainted_open`, and a tainted sandbox
+moved to it is logged, as for any allowlist.
+
+**What clears them.** The sweep's cut at the end of the window and an
+operator's revoke set a sandbox's profiles to `deny-all` and clear its hosts,
+in the same write. A stop does not. A resume keeps them, and boots on its
+profiles and its hosts, unless its network now counts as `deny-all` (above).
+**A copy** (`source.from`, *Created from another sandbox*) has the network
+its own create states, profiles and hosts, as for profiles before: nothing of
+the source's network is taken without being stated, so **a copy of a sandbox
+with hosts of its own has none unless its request states them**. What the
+copy takes of its source's is its judging: it is judged against the source's
+union with the source's hosts, by the switch rule above, so a copy under
+`tighten-only` may state the source's hosts and no other. The source's hosts
+are judged as stored, unless its client may no longer name its own, when its
+whole network counts as `deny-all` (above). (Proposal 0014's `R-76` says "a
+copy takes its source's"; this is the reading the lead settled on
+2026-12-16: a copy states its network, and is judged against its source's.)
+
+**A create from an environment** is not a copy in this: it takes the
+environment's network defaults, profiles and hosts, whole, when it states
+none of `profile`, `profiles` and `allow`, and none of them when it states
+any (*A create from an environment*, *Defaults, by group*). Either way it is
+then judged against the network the environment keeps, its sandbox's last
+profiles and hosts, as above.
+
+**A git source** (*A git source's host*) may be on one of the hosts: its host
+must be allowed by the union, hosts included, and the refusal
+(`broker_refused`) names the network as the switch rule's message does (`a git
+source must come from a host the create's network allows; deny-all+api.example.com
+doesn't allow github.com`).
+
+**What a name reaches.** What any allowlist entry reaches, and no more: the
+proxy's address rule, which has no switch, refuses a name whose addresses are
+not public (a name that resolves to a private address is refused at the
+connect, with the proxy's word for it), and `tls_name_check` holds a
+connection to the name it was granted for, as for a profile's entry. An
+upload is not refused under hosts, as under any allowlist; `allow-all` cannot
+be stated by hosts (check 4). A name a caller opens is open to everything in
+that sandbox, and to any credential the caller let into a command's `env`
+(proposal 0014, `K-127`).
+
 ## Resume
 
 Resume is explicit: `POST /v1/sandboxes/{name}/resume`. Only a persistent
@@ -1956,8 +2158,10 @@ stop. The broker:
    (`POST /v1/vms/{id}/disk`: grow only, within `disk_mib_max`; the agent
    grows the filesystem at the next boot);
 2. boots the guest on its kept workspace (`POST …/start`) with the row's
-   vcpus and memory, its **current profiles**, their union, as the proxy's
-   names (a profile since removed from config falls back to `deny-all`, and
+   vcpus and memory, its **current profiles** and its own hosts (*A
+   client's own hosts*), their union, as the proxy's
+   names (a profile since removed from config falls back to `deny-all`, the
+   names with it, and
    so does a stored list that would now fail the list's rules, the whole
    list: the sandbox's list is `deny-all` from then, *Profiles that
    compose*), the stored grants
@@ -2179,7 +2383,7 @@ optional (absent is `{}`). Any other field is refused as an unknown create
 field is (`broker_refused`).
 
 **Its defaults (`sandbox`).** The keys are `profile` or `profiles`;
-`grants` or `grant_set`; `vcpus`; `mem_mib`; `persistent`;
+`allow` (below); `grants` or `grant_set`; `vcpus`; `mem_mib`; `persistent`;
 `snapshot_expiry_ms`; `timeout_ms`; each of the type a create's field of
 that name has (`broker_bad_request` otherwise). No other: not `disk_mib` (the
 disk's size is the default), not `env`, `task`, `source`, `narrow` or `limits`, and
@@ -2193,7 +2397,18 @@ defaults keep the one key their `PUT` named, with its value (a list sorted
 by name), and give it back so: they are a fragment of a create's body, not
 a record of a sandbox, so the key rule of *Profiles that compose* does not
 add the other. `profiles` arrived with profiles that compose (proposal 0011,
-Stage 4); before it, the key was refused as unknown. There
+Stage 4); before it, the key was refused as unknown.
+
+`allow` (*since HS-158*, proposal 0014, `R-78`) is a default too: host names
+of the client's own, as a create's `allow` (*A client's own hosts*), beside
+`profile` or `profiles` or in place of them. It is taken from a client that
+may name its own and refused, `broker_refused` with the words of *Who may*,
+from any other, whatever the sandbox. That holds for this call whoever makes
+it: `hostside environment build`, `hostside environment save`, or any client
+by hand. Defaults with `allow` and no profile key have `deny-all` as their
+profiles, as a create with them has. The defaults keep it as the names
+judged, lowercased, sorted and each once, and give it back so; the
+environment's `GET` shows it in `sandbox`. There
 is no `env` default because a create's `env` is refused on a persistent
 sandbox (*Create*), and an environment's record is kept longer than any
 sandbox's.
@@ -2205,11 +2420,13 @@ is refused here:
 - the names: a profile the client does not have is `broker_unknown_profile`,
   a grant or a set it does not have is `broker_widen`, as at a create; a
   list's other rules (a profile that stands alone with another, a union of
-  more than 100 names) as at a create;
+  more than 100 names) as at a create, `allow` with them (a profile that
+  stands alone beside names, a union with the names of more than 100: *A
+  client's own hosts*);
 - the rule a create from it will be judged by (*A create from an
-  environment*): the default profiles against the sandbox's last (a list by
-  its union; defaults that name none are `deny-all`, as a create that names
-  none is), and the
+  environment*): the default profiles and names against the sandbox's last
+  network, its profiles and names (a list by its union; defaults that name
+  none are `deny-all`, as a create that names none is), and the
   default grants and their scopes against the sandbox's, under the client's
   `widen`, as a `source.from` of that sandbox is (`broker_widen`). Defaults
   that name neither `grants` nor `grant_set` are judged as the client's
@@ -2257,7 +2474,10 @@ sandboxes, as a `source.from` must:
    a key whose value a create's field of that name would refuse as
    malformed (a wrong type, a `vcpus` of 0, a `profiles` that is not one to
    eight names with none twice), or `profile` with `profiles`, or `grants`
-   with `grant_set` (`broker_bad_request`). Names are not judged here.
+   with `grant_set` (`broker_bad_request`). An `allow` is judged here at the
+   profile keys' place, after them: from a client that may not name its own,
+   `broker_refused`; then its shape and each entry, `broker_bad_request` (*A
+   client's own hosts*). Profile names are not judged here.
 2. The sandbox, under the lock and the sandbox's turn, its row read again:
    not one of the caller's kept sandboxes with a guest (`broker_not_owner`);
    held (`broker_held`); protected (`broker_protected`); `starting` or
@@ -2265,13 +2485,14 @@ sandboxes, as a `source.from` must:
    environment `{name}` (`broker_bad_request`).
 3. The defaults: a profile the client does not have, alone or in a list
    (`broker_unknown_profile`); a profile that stands alone in a list with
-   another, then a list whose union holds more than 100 names
-   (`broker_bad_request`); `persistent: true` without
+   another, or one that allows every host beside `allow`, then a union,
+   names included, of more than 100
+   names (`broker_bad_request`); `persistent: true` without
    `persistent_allowed` (`broker_refused`); `mem_mib` over `mem_mib_max`
    (`broker_quota`, `cap: "mem"`); `snapshot_expiry_ms` without `persistent:
    true` (`broker_refused`); a grant or a set the client does not have
-   (`broker_widen`); then the profiles against the sandbox's last, then the
-   grants and their scopes against the sandbox's (`broker_widen`).
+   (`broker_widen`); then the profiles and names against the sandbox's last,
+   then the grants and their scopes against the sandbox's (`broker_widen`).
 4. The quota: a new name when the client holds `environments_max`
    (`broker_quota`, `cap: "environments"`).
 
@@ -2344,11 +2565,15 @@ when it replaced one.
 
 **What it keeps.** The environment records, from the sandbox as it stood at
 the commit: its last profiles' names (not the hosts they held then; one
-name, or a list, *Profiles that compose*), its grant
+name, or a list, *Profiles that compose*), its own hosts (`allow`, *A
+client's own hosts*: the hosts themselves, since they are their own
+record), its grant
 names with their scopes (narrowed ones included), its taint, `from` (its
 `environment`), `made_from`, and its `logs_until`; and from the seal's
-answer, `base`, `disk_mib` and `disk_used_bytes`. The profiles, the grants,
-the scopes and the taint are what a create from it is judged against.
+answer, `base`, `disk_mib` and `disk_used_bytes`. The profiles, the names,
+the grants, the scopes and the taint are what a create from it is judged
+against. The kept profiles and names are not shown (as before for the
+profiles); the defaults are.
 
 **Consoles.** The sandbox's console stays readable until its `logs_until`,
 as any deleted sandbox's (*The console*): its guest is the environment's
@@ -2472,7 +2697,8 @@ Then its row is written, and the runner's create; a `not_found` for the copy
 means the environment's disk is gone, and is answered as *A disk gone*
 says (below).
 
-- **Defaults, by group.** `{profile, profiles}`, `{grants, grant_set}` and
+- **Defaults, by group.** `{profile, profiles, allow}` (the network: since
+  HS-158 `allow` is one of it), `{grants, grant_set}` and
   `{persistent, snapshot_expiry_ms}` are each taken whole or not at all: a
   create that states any key of a group takes nothing of that group from the
   defaults. So a create that states `profile` over defaults that name
@@ -2481,7 +2707,16 @@ says (below).
   itself. A create's old size names count as the new ones (`mem_mb` states
   `mem_mib`). `env` has no default. So a create that states `"persistent":
   false` takes neither `persistent` nor `snapshot_expiry_ms`, and one that
-  states `"grants": []` has no grant whatever the defaults name.
+  states `"grants": []` has no grant whatever the defaults name. A create
+  that states any of `profile`, `profiles` and `allow` states its whole
+  network and takes none of the environment's: `"profile": "deny-all"`
+  reaches nothing, whatever names the defaults hold, and `"allow": [...]`
+  alone is `deny-all` and those names, without the default profiles. A
+  create that states none of the three takes the defaults' network whole,
+  names included, and is then judged as if it had stated them: from a client
+  that may no longer name its own, defaults with `allow` make every such
+  create `broker_refused` (*A client's own hosts*, *Who may*); a create that
+  states its network goes through.
 - **The disk.** The workspace is a copy of the environment's disk (the
   runner's `copy_of`), at the environment's `disk_mib`, or at the create's
   `disk_mib` when that is larger: the runner admits the copy at that size,
@@ -2690,8 +2925,18 @@ Every top-level profile, whether or not any client lists it, is validated
 once here. Its name must match `^[A-Za-z0-9_-]{1,128}$` and must not be
 `deny-all`. Its body is either `mode = "deny-all"` or
 `mode = "allow-all"`, with no `allow` or `open_secs`, or a non-empty `allow`
-array of non-empty entries whose characters are ASCII letters, digits, `.`,
-`-` or `*` after lowercasing, with optional `open_secs`. `mode` and `allow`
+array of entries, with optional `open_secs`. Each entry is lowercased and must
+then be a host name in labels of 1 to 63 ASCII letters, digits and hyphens
+with no hyphen at either end of a label, with at least one dot, no trailing
+dot and a last label that does not begin with a digit; or `*.` and such a
+name; the whole entry, `*.` included, at most 253 bytes. That is the rule the runner holds every entry of a proxy's list
+to (docs/runner.md, *The proxy*), and the one a client's own hosts are judged
+by (*A client's own hosts*). Before HS-157 the broker took any entry of ASCII
+letters, digits, `.`, `-` and `*`, and an entry the runner refuses (such as
+`localhost` or `192.0.2.7`) loaded and made every create on its profile
+`broker_internal`; it is now refused at load, naming the profile, the entry
+and the rule's word (*A client's own hosts*), and `hostsided --check-config`
+says so first. `mode` and `allow`
 cannot be combined, and no other body keys are accepted. A profile named
 `deny-all` is forbidden; `mode = "deny-all"` under another valid name remains
 allowed. `open_secs`, when set on an allow-list profile, must be 60 through
@@ -2838,7 +3083,7 @@ none. A limit that is written holds as it does for any client.
 | `extend_max_ms` | no limit on one extend; the session's whole length still holds | 600000 (10 min) |
 | `max_persistent`, `protected_max`, `environments_max`, `workspaces_max` | no count: the runner's `disks_max_bytes` and `state_reserve_bytes` bound its disks | 0, 4, 0, derived (above) |
 | `persistent_allowed` | `true` (written `false`, it keeps nothing: `max_persistent`, `protected_max` and `environments_max` are `null` as for any client that keeps nothing, and `workspaces_max` is shown when written and left out when not) | `false` |
-| `profiles` | every profile the config defines except one with `mode = "allow-all"` (such a profile is still the client's when listed by name) | `deny-all` alone |
+| `profiles` | every profile the config defines except one with `mode = "allow-all"` (such a profile is still the client's when listed by name), and hosts of its own beside them (`allow`, *A client's own hosts*); with `profiles` written, the list written and no hosts of its own | `deny-all` alone, and no hosts of its own |
 | `widen` | no rule: its changes are not judged (below) | `tighten-only` |
 
 - **The host's limit is the runner's, and the runner judges it.** The broker
@@ -2979,7 +3224,11 @@ has the kind's default as before.
 
 **What it shows.**
 - `GET /v1/status` has `"trusted": true` for a trusted client, and no
-  `trusted` key for one without it. It leaves out `profile_rule` unless
+  `trusted` key for one without it. A trusted client's answer also has
+  `own_hosts` (*since HS-157*): `true` when it may name hosts of
+  its own (`allow`, *A client's own hosts*), `false` when its config writes
+  `profiles`; a client without the key has no `own_hosts` key, and
+  may name none. It leaves out `profile_rule` unless
   `widen` is written, and leaves out of `caps` each cap the client has none of its own: `vcpus_per_sandbox`
   (unless its budget states `max_vcpus`), `mem_mib_max` and `mem_mb_max`,
   `disk_mib_max` and `disk_mb_max`, `timeout_max_ms`, `extend_max_ms`,
@@ -3002,9 +3251,12 @@ grants lines, one line per trusted client names each limit of the table
 above with its source, a written one with its number:
 
 ```
-client foreman: trusted: vcpus the runner's vcpus_max, mem the runner's mem_mib_max, disk the runner's disk_mib_max, session the runner's max_lifetime_secs, extend no limit, kept sandboxes no count, protected no count, environments no count, workspaces no count, profiles every one but allow-all (deps-npm, deps-rust, github), widen not judged, secret shapes recorded and not refused
-client bot: trusted: vcpus 2 (budget shared), mem 2048 MiB (written), disk the runner's disk_mib_max, session 3600000 ms (written), extend no limit, kept sandboxes 3 (written), protected no count, environments no count, workspaces no count, profiles github, deps-npm (written), widen tighten-only (written), secret shapes recorded and not refused
+client foreman: trusted: vcpus the runner's vcpus_max, mem the runner's mem_mib_max, disk the runner's disk_mib_max, session the runner's max_lifetime_secs, extend no limit, kept sandboxes no count, protected no count, environments no count, workspaces no count, profiles every one but allow-all (deps-npm, deps-rust, github), own hosts yes, widen not judged, secret shapes recorded and not refused
+client bot: trusted: vcpus 2 (budget shared), mem 2048 MiB (written), disk the runner's disk_mib_max, session 3600000 ms (written), extend no limit, kept sandboxes 3 (written), protected no count, environments no count, workspaces no count, profiles github, deps-npm (written), own hosts no (profiles written), widen tighten-only (written), secret shapes recorded and not refused
 ```
+
+`own hosts` (*since HS-157*) says whether the client may name hosts of
+its own (*A client's own hosts*): `yes`, or `no (profiles written)`.
 
 A trusted client with `persistent_allowed = false` written says `kept
 sandboxes none (persistent_allowed false, written)` and no protected or
@@ -3036,7 +3288,10 @@ installed) against a monthly CPU budget; with no running cap on its budget
 it can hold every slot. With no `widen` written, a sandbox born narrow no
 longer stays narrow: the client may open its network again, or widen its
 grants, after it closed them, and it may move any sandbox to an allow-all
-profile its config lists. The trust rests on someone reading the audit.
+profile its config lists. With no `profiles` written it may open a sandbox
+to any public host by name (*A client's own hosts*), and a name it opens is
+open to everything in that sandbox (proposal 0014, `K-127`). The trust rests
+on someone reading the audit, whose rows carry the names.
 
 ## Sweep
 
@@ -3061,7 +3316,7 @@ first pass. Before an idle stop it reads the sandbox's `GET /v1/vms/{id}/network
 | the broker's own row (stopped, or not live at all), but the runner runs its guest: a resume or create whose answer was never recorded | stop it and record its usage; a stopped row keeps it as its last session | none; metric |
 | idle 10 min (*Idle*: no broker call open, no running command, and no network count risen since the sweep's last look) | stop (a persistent one keeps its workspace) | `stopped` (reason `idle`, with `persistent`) |
 | stopped and not persistent (by any path: idle, timeout, the client's own stop) | delete it; a non-persistent sandbox has nothing to resume. Its console and its network counts are kept until its `logs_until` (*The console*, *The network counts*) | none |
-| off `deny-all` for 15 min (`[sweep].network_open_secs`, or the profile's own `open_secs` in its place; on a list, the smallest of its profiles', a profile since removed from the config counting as one without `open_secs`) of **wall-clock** time since it last left `deny-all`, whatever the activity | switch to `deny-all` (`PUT …/names`; no readback); if the runner will not, stop it; stored grants are left alone | `warning` `network_warn_secs` (5 min) before, then `done` (action `cut_network`); `stopped` (reason `sweep`) for the stop |
+| off `deny-all` for 15 min (`[sweep].network_open_secs`, or the profile's own `open_secs` in its place; on a list, the smallest of its profiles', a profile since removed from the config counting as one without `open_secs`, and a sandbox's own hosts as one without it: *A client's own hosts*) of **wall-clock** time since it last left `deny-all`, whatever the activity | switch to `deny-all` (`PUT …/names`; no readback), its own hosts cleared; if the runner will not, stop it; stored grants are left alone | `warning` `network_warn_secs` (5 min) before, then `done` (action `cut_network`); `stopped` (reason `sweep`) for the stop |
 | persistent and unused past its effective `persistent_unused_secs` (the client's own, else `[sweep]`'s; 0 — the default — disables idle expiry), or stopped past its kept workspace's expiry; never one an operator holds (*Control socket*), nor one its client protected (*Protected sandboxes*) | delete it and its workspace; its console and its network counts are kept until its `logs_until` | `warning` a day before, then `done` (action `delete`, with `logs_until`) |
 | a disk awaiting deletion (an environment replaced or deleted whose runner did not delete its disk then) | delete it on its runner, its console kept until the row's `logs_until` when that is still to come (*Environments*, *Consoles*); the runner's `204` settles it, and its `not_found` (that code, not any 404) counts as deleted, while any other answer leaves the row for the next pass; one on a runner no longer in config is left, with an error in the log. The pass first takes the client's environments lock whole, waiting at most 30 s, else leaves it to the next pass | none |
 | a runner under disk pressure (its `disk_reclaim_below_bytes` / `disks_reclaim_above_bytes`) | delete its stopped, evictable persistent sandboxes, least-recently-used first, then its clients' environments, least recently used first (*Environments under disk pressure*, below), then the client's protected sandboxes (*Protected sandboxes*), until the target (`disk_reclaim_target_bytes` / `disks_reclaim_target_bytes`, defaulting to the trigger) is reached, or the pass's `disk_reclaim_max_per_sweep` is hit; never one used more recently than `disk_reclaim_min_age_secs`, or of a client with `evictable = false`, or held by an operator (*Control socket*); the runner's health is read again after each delete, so the space really freed is what stops it | `done` (action `delete`, reason `disk_pressure`) for a sandbox; `environment_deleted` (reason `disk_pressure`) for an environment |
@@ -3332,7 +3587,9 @@ notice is its own business.
   as text for a list of one, as before lists, and a JSON array of the names,
   sorted, for a list of two or more; a name never begins with `[`, so the
   two cannot be taken for each other, and a row from before lists needs no
-  change), persistent, vcpus, `mem_mb`,
+  change), `names` (its own host names, *A client's own hosts*: a JSON array,
+  sorted, or null for none, which every row from before HS-157 is),
+  persistent, vcpus, `mem_mb`,
   `disk_mb`, created, last_used, status, the create's `timeout_ms` (a
   resume's lifetime) and `env` (JSON, under every command's), `work` (the
   workspace as the agent found it at the last boot), `snapshot_*` (the kept
@@ -3372,7 +3629,7 @@ notice is its own business.
   `base`, `recipe`, `disk_mb` and `disk_used_bytes` (`base` and the two
   sizes from the seal's answer), `defaults` (JSON, as stored), what its
   sandbox had at the commit (`profile`, its profiles as the sandbox's column
-  holds them, `grants` and `grant_scopes` as JSON,
+  holds them, `names` as the sandbox's column holds them, `grants` and `grant_scopes` as JSON,
   as the sandbox's columns are (not its `grant_limits`: an environment keeps
   no limits, *Limits for one sandbox*), `tainted`, and `logs_until`, until when that
   sandbox's console is kept), and `last_create_ms` (null until a create
@@ -3436,21 +3693,21 @@ logs, a console, network counts), kills and notices are not kept:
 
 | `kind` | `details` |
 |---|---|
-| `create` | `profiles` and `profile`, by the key rule (*Profiles that compose*), `persistent`, `vcpus`, `mem_mb`, `disk_mb` (a copy's is its source's, or the size it was grown to), `timeout_ms`, `task`, `env_names`, selected `grants`, `limits` (by grant, when the create gave any: *Limits for one sandbox*), `git` (`url`, `revision`, `depth`) or `from` (the source's name) or `environment` (`{"name", "build"}`: the environment and the build copied); `undone` when its client hung up and the broker deleted it; for a trusted client, `widened: true` for a copy or a create from an environment wider than its source (with no `widen`), and `secret_shape`, `secret_shape_in: "env"` and `secret_shape_env` for a shape in its `env` (*Trusted clients*, below the table) |
+| `create` | `profiles` and `profile`, by the key rule (*Profiles that compose*), and `allow`, the sandbox's own hosts, when it has any (*A client's own hosts*), `persistent`, `vcpus`, `mem_mb`, `disk_mb` (a copy's is its source's, or the size it was grown to), `timeout_ms`, `task`, `env_names`, selected `grants`, `limits` (by grant, when the create gave any: *Limits for one sandbox*), `git` (`url`, `revision`, `depth`) or `from` (the source's name) or `environment` (`{"name", "build"}`: the environment and the build copied); `undone` when its client hung up and the broker deleted it; for a trusted client, `widened: true` for a copy or a create from an environment wider than its source (with no `widen`), and `secret_shape`, `secret_shape_in: "env"` and `secret_shape_env` for a shape in its `env` (*Trusted clients*, below the table) |
 | `command` | `cmd` (`c-<n>`), `argv` (at most 4096 bytes in all, cut on a char boundary; then `argv_bytes`, its whole size, and `argv_truncated: true`), `cwd`, `root` (`sudo`), `env_names`, `detach`, `timeout_ms`; for a trusted client's command with a secret shape, `secret_shape`, `secret_shape_in` and, for `env`, `secret_shape_env`, with each matching span of `argv` written `[secret]` (below the table); at its end, filled in by whoever records it (the stream, a wait, the watcher, a stop): `outcome` (`refused: <code>` for the agent's refusal, `unknown` when the exec was sent and its answer never came whole: it may have run), `ended_ms`, `duration_ms`, `exit_code`, `signal`, `oom`, `capped`, `log_full`, `lost` |
 | `files_put` | `path` (the directory it unpacked into), `size` (the tar.gz's bytes); `secret_shape` and, when the file is known, `secret_shape_file`, for an upload taken with a secret shape in it (*The check on uploads*) |
 | `files_get` | `path`, `size` (the file's, as the agent gave it) |
-| `profile` | the profiles before and after, by the key rule: `from_profiles` and `to_profiles` always, `from` and `to` beside them for a side of one name (*Profiles that compose*); a control revoke has `by: "control"`; a change of a trusted client with no `widen` that `tighten-only` would have refused has `widened: true` |
+| `profile` | the profiles before and after, by the key rule: `from_profiles` and `to_profiles` always, `from` and `to` beside them for a side of one name (*Profiles that compose*), and `from_allow` and `to_allow`, the sandbox's own hosts before and after, each for a side that has any (*A client's own hosts*); a control revoke's row has the names before as `from_allow` and none after; a control revoke has `by: "control"`; a change of a trusted client with no `widen` that `tighten-only` would have refused has `widened: true` |
 | `extend` | `asked_ms`, `ms` (as clamped), `expires_ms` |
 | `stop` | `was` (its status), `session` (the one it stopped, if any); a control stop has `by: "control"`, and `held: true` when it held the sandbox |
 | `protect` | `protected` (the value asked), `was` (the value it had), `by: "control"` for the operator's unprotect; a refused one has `refused` and the code, as any refusal's row |
 | `release` | `by: "control"`: the operator cleared a hold (written only if it was held) |
-| `resume` | `was`, `profiles` and `profile` by the key rule (the ones it runs under: `deny-all` for a profile since removed or a stored list that now counts as `deny-all`), `disk_mb` (a growth, if any); `grants` (the names) when the resume named grants; `limits` (the sandbox's stored limits by grant) when they changed (*Limits for one sandbox*); a resume of a trusted client with no `widen`, with grants or scopes wider than the stored ones, has `widened: true` |
+| `resume` | `was`, `profiles` and `profile` by the key rule (the ones it runs under: `deny-all` for a profile since removed or a stored list that now counts as `deny-all`), `allow`, the names it runs under, when it has any, `disk_mb` (a growth, if any); `grants` (the names) when the resume named grants; `limits` (the sandbox's stored limits by grant) when they changed (*Limits for one sandbox*); a resume of a trusted client with no `widen`, with grants or scopes wider than the stored ones, has `widened: true` |
 | `delete` | `was` |
 | `session` | one per session whose end is ledgered (any end: a stop, a delete, the sweep's, a deadline or a crash it saw): `session`, `end` (the word of `hostside_guest_ends_total`), `runner_reason`, `usage` (as the stop's answer has it), `names`: the hostnames its proxy granted and refused, and `caps`: per-grant `{"granted": n, "refused": {"<word>": n}}` counters from the runner, each bounded to 256 names plus `"(others)"` (docs/runner.md, *The library*), and to 20 KiB (`names`) and 8 KiB (`caps`) of JSON: a list over that keeps the entries something was granted under first, then the refused-only ones while they fit, and adds the counts of the rest to `"(others)"`, so a guest that makes its proxy refuse many long names shortens that list and nothing else of the row. A session whose counts the host lost (*The network counts*), or whose end came with no usage, has `counts_lost: true` in place of `names` and `caps`, never a session that asked for nothing |
 | `grants` | a change of active grant names: `from`, `to`; `limits` (the sandbox's stored limits by grant) when they changed (*Limits for one sandbox*); a control revoke has `by: "control"`; a change of a trusted client with no `widen` that `tighten-only` would have refused (more names, or a wider scope) has `widened: true` |
 | `stream` | the target `unix` path or `port`; never its bytes |
-| `environment_put` | an environment `PUT` (*Environments*), its row's `sandbox` the sandbox it took: `environment` (the name), `build` (the new one), `replaced` (the build it replaced, absent when it made one), `from` (`{"name", "build"}`, when it has one), `recipe: true` when the body gave a digest (never the digest); `widened: true` for defaults wider than its sandbox from a trusted client with no `widen`; a refused one is kept as any refusal is (below): `{"refused": "<code>"}`, its `sandbox` the one the body named only when a sandbox of that name is the caller's |
+| `environment_put` | an environment `PUT` (*Environments*), its row's `sandbox` the sandbox it took: `environment` (the name), `build` (the new one), `replaced` (the build it replaced, absent when it made one), `from` (`{"name", "build"}`, when it has one), `recipe: true` when the body gave a digest (never the digest); `allow`, the defaults' names, when they have any (*since HS-158*); `widened: true` for defaults wider than its sandbox from a trusted client with no `widen`; a refused one is kept as any refusal is (below): `{"refused": "<code>"}`, its `sandbox` the one the body named only when a sandbox of that name is the caller's |
 | `environment_delete` | an environment's delete, its row's `sandbox` null: `environment`, `build`; `by: "control"` for the operator's. A refused one of the client's is kept as any refusal is: `{"refused": "<code>"}`; one of the operator's that is refused writes none, as no refused control call does. The sweep's deletes (under disk pressure, or of an environment whose disk is gone) write none, as its deletes of sandboxes write none: its notice records it |
 
 - **Never kept**: command output, file contents, env values (their names
@@ -3514,10 +3771,12 @@ runner's list in `ps` answers the broker's uid alone.
   (`<n>` and `s`, `m`, `h`, `d` or `w`) or a UTC time (`2026-11-29`,
   `2026-11-29T14:00`, `…:SS`, a space for the `T`, a `Z` taken). A list
   of profiles is printed as its names joined by `+`, where one name was
-  (`profile deps-rust+github`; a change `github -> deps-rust+github`).
+  (`profile deps-rust+github`; a change `github -> deps-rust+github`), and
+  a sandbox's own hosts after them, each after a `+` (`profile
+  github+api.example.com`; a change `github+api.example.com -> github`).
 - `hostsided ps [--config PATH]`: every client's sandboxes that hold a
   guest (starting, running, stopped and kept), with status, profile (a
-  list joined by `+`), vCPUs,
+  list joined by `+`, then its own hosts each after a `+`), vCPUs,
   sizes and last use, and under each its running commands with their age
   and argv (from the audit); beside each, what its runner's list says (its
   state, the deadline, the disk used; `missing`, or `?` when the runner did
@@ -3571,7 +3830,7 @@ exactly what it was.
 
 | call | what it does |
 |---|---|
-| `GET /control/v1/sandboxes` | the fleet: every client's sandboxes that are not deleted, newest first, with name, client, status, `profiles` and `profile` (by the key rule of *Profiles that compose*), `grants`, `persistent`, `tainted`, `revoked`, `held`, `protected`, runner, `mem_mb`, `disk_mb` (`mem_mib` and `disk_mib` beside them, the same value, as in every sandbox object), `created`, `last_used`, and `net_since` (null on `deny-all` or stopped); a held `gone` one is not in `hostsided ps` |
+| `GET /control/v1/sandboxes` | the fleet: every client's sandboxes that are not deleted, newest first, with name, client, status, `profiles` and `profile` (by the key rule of *Profiles that compose*), `grants`, `persistent`, `tainted`, `revoked`, `held`, `protected`, runner, `mem_mb`, `disk_mb` (`mem_mib` and `disk_mib` beside them, the same value, as in every sandbox object), `created`, `last_used`, `allow` when it has hosts of its own (*A client's own hosts*), and `net_since` (null on `deny-all` alone or stopped); a held `gone` one is not in `hostsided ps` |
 | `POST /control/v1/sandboxes/{name}/revoke` | network and capabilities revoked. A running sandbox: its proxy list is swapped to `deny-all` and its grants to `{}`; the network swap kills open tunnels and the grant swap cuts capability streams. A stopped one: its stored profiles are forced to `deny-all` (a list of one) and its stored grants to `[]`, so the next resume starts shut. If either runner update fails, the guest is stopped instead (fail closed). The `revoked` mark is sticky. |
 | `POST /control/v1/sandboxes/{name}/stop` | the emergency stop: any running sandbox, from outside the client. A non-persistent one is deleted by the stop, as any stop's is. With `stop_holds` (the default) a persistent one is also **held**: see below. A persistent sandbox that is already stopped is held as it lies (`changed: false`, `held: true`). The answer carries `held`. |
 | `POST /control/v1/sandboxes/{name}/unprotect` | the operator's override of a client's protect (*Protected sandboxes*): clears `protected` under the sandbox's turn, any client's, and the sandbox is then under the normal kept-sandbox rules again; no expiry is restored. The client's `max_persistent` is **not** asked, so a client left over it cannot keep another sandbox until it is under. As a release does for a held sandbox, it gives one that is past its unused days (`persistent_unused_secs` above 0) a full warning period from then, with the `warning` sent at once, rather than leaving it to an unwarned delete at the next sweep. The answer is `{"client", "sandbox", "status", "protected": false, "changed"}`, with `changed` true only if it was protected; an unprotected sandbox is a no-op (200, nothing written), an unknown name `broker_not_found` (404) and a deleted one `broker_conflict` (409), as the other calls. |
@@ -3627,7 +3886,8 @@ the broker's own shapes: `400` for a name that is not a sandbox's, `404`
 for one that is none, `409` for a deleted one (its name is spent) or one
 still starting (`retry`), `502` when the runner refused the swap and the
 fallback could not stop the guest either. A revoke's answer carries
-`changed` (whether the profiles moved) and `stopped` (whether the fallback
+`changed` (whether the profiles moved, or the sandbox's own hosts were
+cleared: a sandbox on `deny-all` and names is `changed: true`) and `stopped` (whether the fallback
 had to come down to a stop), and the sandbox's profiles after it by the key
 rule (*Profiles that compose*): `"profile": "deny-all", "profiles":
 ["deny-all"]`.
@@ -3655,7 +3915,7 @@ The socket comes from `--socket`, else from `[control]` in `--config`
 (default `/etc/hostside/config.toml`; a config without it is told
 apart plainly). `ls` prints a table — every string of a client's or a
 sandbox's escaped, as `audit` prints its rows, a list of profiles joined by
-`+` — or, with `--json`, the answer as it came. Since HS-88 it reads both lists: the table of sandboxes,
+`+`, then the sandbox's own hosts, each after a `+` (*A client's own hosts*) — or, with `--json`, the answer as it came. Since HS-88 it reads both lists: the table of sandboxes,
 then, when there are any, a table of environments (`CLIENT ENVIRONMENT BUILD
 BUILT RUNNER DISK_MIB USED_MIB`); with `--json`, one object with both answers'
 keys, `sandboxes` and `environments`. `rm-environment` takes one argument,

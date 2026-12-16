@@ -464,6 +464,15 @@ run_inner() {
     echo $$ > /sys/fs/cgroup/init/cgroup.procs
     echo "+cpu +memory +pids" > /sys/fs/cgroup/cgroup.subtree_control
 
+    # HS-157 (cap_smoke.py's Phase 14): a public-looking name that resolves to loopback, the host's own, so a guest's request for a
+    # trusted client's own name is refused by the proxy's address rule (no switch) and not by its policy. The proxy resolves
+    # through the system's resolver, which reads this file first. Not for a held stack: its container is the host's tool.
+    if [ -z "${HOSTSIDE_HOLD:-}" ]; then
+        # Both spellings: the proxy looks up the name with a trailing dot (docs/runner.md, step 4), and glibc's files
+        # module matches a dotted query only against a dotted entry on some versions (2.39: checked 2026-12-16).
+        printf '127.0.0.1 private.proof.example.com private.proof.example.com.\n' >> /etc/hosts
+    fi
+
     mkdir -p /opt/hostside-runner /opt/hostside /etc/hostside \
              /var/lib/hostside-runner/images /var/lib/hostside \
              /run/hostside-runner /run/hostside-gateway /run/hostside-tool /opt/hostside-gateway /etc/hostside-gateway/keys /var/lib/hostside-gateway \

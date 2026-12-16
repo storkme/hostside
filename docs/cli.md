@@ -153,6 +153,11 @@ runner's maximum, which the broker does not show; a create over it is
 refused, naming it; the operator's runner.toml `[limits]` holds it), `no limit` for `extend at most`, and for the counts
 `yes` (`kept sandboxes`), `N (no cap)` (`workspaces`, `protected`,
 `environments`). A limit its config writes is printed as for any client.
+It also prints `own hosts  yes` when the client may name hosts of its
+own (`--allow`, below; SPEC.md, *A client's own hosts*), and `own hosts  no
+(profiles written)` when its config writes `profiles` (from the status's
+`own_hosts`; a broker from before HS-157 sends none, and then no
+`own hosts` line is printed).
 
 ```sh
 hostside status
@@ -163,7 +168,11 @@ names alone, one per line, for scripts and completions (`for b in $(hostside
 ls -q)`). `show` of a sandbox made from an environment has a line
 `environment  rust-base@7`: the environment and the build it copied. A
 sandbox on several profiles shows them joined by `+`, sorted, in `ls`'s
-`PROFILE` column and `show`'s `profile` line (`deps-rust+github`).
+`PROFILE` column and `show`'s `profile` line (`deps-rust+github`). A
+sandbox with hosts of its own (`--allow`) has them after its profiles
+there, each after a `+` (`github+api.example.com`,
+`deny-all+api.example.com`): a profile's name has no dot and a host name
+has one, so the two read apart. `show` also has an `allow` line with the hosts alone, joined by `, `.
 `ls`'s `EXPIRES` is when the sandbox next goes away by itself: a running one
 stops then, and a kept, stopped one is deleted then (its kept disk's expiry).
 `-` means it has no expiry; a kept disk with none can still be reclaimed
@@ -184,7 +193,12 @@ error), `--profile NAME` (repeated: a sandbox on several profiles reaches
 every name any of them allows; at most eight, none twice, and `deny-all`,
 `allow-all` and any profile configured with a `mode` only alone: SPEC.md,
 *Profiles that compose*; one is sent as `profile`, several as `profiles`,
-and the broker judges them, exit 1 for a refusal), `--keep [DURATION]` (`keep
+and the broker judges them, exit 1 for a refusal), `--allow HOST` (repeated:
+hosts of your own the sandbox may reach beside its profiles, or alone
+with no `--profile`, sent as `allow`; only a trusted client whose config
+does not write `profiles` may, `hostside status` says so as `own hosts`,
+and the broker refuses any other, exit 1: SPEC.md, *A client's own
+hosts*), `--keep [DURATION]` (`keep
 D` means the sandbox is disposable: its workspace is deleted D after its last
 stop; it stops at most the idle time after its last use. There is no hard
 maximum lifetime. Bare `--keep` keeps it with the longest expiry the broker
@@ -262,7 +276,8 @@ it, and some go together (SPEC.md, *A create from an environment*):
 bare `--keep` gets the broker's longest expiry allowed (`snapshot_expiration_max_ms`,
 no expiry only when that is 0); `--keep DURATION` has the disposable-workspace
 meaning above. Any grant option takes nothing of the
-default's grants, and any `--profile` nothing of the default's profiles.
+default's grants, and any `--profile` or `--allow` nothing of the default's
+network (its profiles and its hosts go together).
 `--disk` is at least the environment's size: a larger one grows the copy, a smaller one is `broker_bad_request`. An environment you do
 not have is `broker_not_found`.
 
@@ -381,12 +396,16 @@ hostside cp sw-dev-1:coverage/report.txt .
 hostside cp sw-dev-1:out.json - | jq .
 ```
 
-**`profile BOX PROFILE...`**, **`grants BOX ...`**, **`extend BOX
-[DURATION]`**: a network profile, or several together (your client's rule
-decides which moves it allows, a list judged by every name any of its
-profiles allows: SPEC.md, *Profiles that compose*; as for `new`, one is
-sent as `profile` and several as `profiles`, and the broker judges them,
-exit 1 for a refusal), the capability grants (`--grant NAME`, repeated, or
+**`profile BOX [PROFILE...] [--allow HOST...]`**, **`grants BOX ...`**,
+**`extend BOX [DURATION]`**: a network profile, or several together (your
+client's rule decides which moves it allows, a list judged by every name any
+of its profiles allows: SPEC.md, *Profiles that compose*; as for `new`, one
+is sent as `profile` and several as `profiles`, and the broker judges them,
+exit 1 for a refusal), with hosts of your own as `new --allow` takes
+them (at least one `PROFILE` or one `--allow`; `--allow` alone is `deny-all`
+and those hosts). A change states the sandbox's whole network: `profile` without
+`--allow` leaves it no hosts of its own, so `hostside profile BOX
+deny-all` closes everything; the capability grants (`--grant NAME`, repeated, or
 `--grant-set NAME`, or `--no-grants`), and the session's expiry (by
 `DURATION`, or with none given by your client's extend cap as `hostside
 status` shows it; clamped to the extend cap and to what is left of the
@@ -394,12 +413,17 @@ session's lifetime). A trusted client with no extend cap of its own gives a
 `DURATION` (with none, hostside says the status names no extend cap), and
 one past the host's session length is refused, naming it. Each prints one line, the sandbox as it now is
 (`sw-dev-1 running, profile deps-rust+github, expires in …`): its name,
-status, profile (several joined by `+`), grants and expiry. `resume`,
+status, profile (several joined by `+`, then its own hosts, each after
+a `+`), grants and expiry. When a `profile` change without `--allow` took
+away hosts the sandbox had, a second line on stderr says so:
+`hostside: sw-dev-1 no longer has hosts of its own (api.example.com); give
+--allow to keep them`. `resume`,
 `protect` and `unprotect` print the same line.
 
 ```sh
 hostside profile sw-dev-1 deny-all
 hostside profile sw-dev-1 deps-rust github
+hostside profile sw-dev-1 github --allow api.example.com
 hostside extend sw-dev-1 15m
 ```
 
@@ -444,7 +468,9 @@ spelled out because `--env` sets a variable.
   wherever it takes an environment's name, `new --environment` included, so
   any other is a usage error). The options are the defaults of the
   sandboxes made from it, each sent only when given: `--profile NAME`
-  (repeated, as for `new`),
+  (repeated, as for `new`), `--allow HOST` (repeated, as for `new`: the
+  defaults' own hosts, refused by the broker for a client that may not
+  name its own, whoever runs `save`),
   `--grant NAME` (repeated) or `--grant-set NAME` or `--no-grants`, `--vcpus
   N`, `--mem SIZE`, `--timeout DURATION`, `--keep [DURATION]`.
   Without a grant option the sandboxes made from it get your client's
@@ -466,7 +492,8 @@ spelled out because `--env` sets a variable.
 - `show NAME` prints one as `key  value` lines: name, build, built, made
   from, built on, base image (its first 12 hex), recipe (its first 12 hex),
   disk, stale, and one line per default (`default profile  deps-rust`;
-  several joined by `+`, `default profile  deps-rust+github`).
+  several joined by `+`, `default profile  deps-rust+github`; the hosts
+  joined by `, `, `default allow  api.example.com, cdn.example.com`).
 - `rm NAME` deletes it and its disk, and prints nothing. It waits for creates
   from it already under way. Sandboxes made from it keep their own disks.
 
@@ -530,8 +557,14 @@ create's answer ends `create`, and `upload` begins with it. In order:
    own keys' order (then `profile` with `profiles`, then `grants` with
    `grant_set`, if both are there); and last those found once every key is
    read: first `profile` with `profiles` at the top, if both are there,
-   then `setup` missing or off its rule, neither `profile` nor `profiles`
-   given, `from` off its rule or the name being built, in that order.
+   then `setup` missing or off its rule, none of `profile`, `profiles` and
+   `allow` given, `from` off its rule or the name being built, in that
+   order. `allow`, at the top or in `[sandbox]`, is refused when it is not
+   an array of strings or is empty (`recipe.toml: allow: must be an array of
+   one or more host names`), and for its first entry that is not a host
+   name or a `*.` entry by the broker's rule, in the broker's words
+   (`recipe.toml: sandbox.allow: "localhost" is not a host name or a *.
+   entry (no_dot)`; recipes.md, *Anything else is refused*).
    `profiles`, at the top or in `[sandbox]`, is refused in the broker's own
    words for a profile list (without the subject, which the key's path
    before them already gives), when it is not an array
@@ -624,7 +657,15 @@ create's answer ends `create`, and `upload` begins with it. In order:
      `widen` written) this is not checked: the broker does not judge its
      defaults against the build's;
    - the packed directory is within your upload cap: `hostside: the recipe
-     directory packs to 40 MiB, over your upload cap (32 MiB)`.
+     directory packs to 40 MiB, over your upload cap (32 MiB)`;
+   - a recipe that lists `allow`, at either level, is from a client that may
+     name its own hosts: your status has `own_hosts` `true`
+     (`hostside status`: `own hosts  yes`). Otherwise one line for each key
+     that lists them, naming the hosts: `hostside: recipe.toml: allow: your
+     client may not name its own hosts (index.crates.io, static.crates.io);
+     a profile from the operator that allows them would do` (and
+     `sandbox.allow`). The broker would refuse the create, or the `PUT`
+     after the script, all the same (SPEC.md, *A client's own hosts*).
 
    Not checked here: `sandbox.profile` or `sandbox.profiles` against the
    build's profiles under your `widen` rule. The broker judges it at the
@@ -639,9 +680,22 @@ create's answer ends `create`, and `upload` begins with it. In order:
    rust-base is stale, so rust-web will be too; build rust-base again, then
    rust-web, to clear it`. It is printed only when every check of step 3
    passed, and is never in `lines`.
+
+   Then, when the recipe lists `allow` at either level, and before anything
+   is created, two lines say which hosts the recipe opens: `hostside: the
+   build opens these hosts beside its profiles: index.crates.io,
+   static.crates.io` and `hostside: sandboxes made from it open these hosts
+   beside their profiles: api.example.com`, each `none` for a level that
+   lists none. The hosts are the recipe's own, in the order written; the
+   profiles' hosts are the operator's and are not listed. A recipe is the
+   project's text, and the build is where you adopt it (proposal 0014,
+   `K-133`): read these lines, or `recipe_hosts` in the `--json` object,
+   below, before you build a recipe you did not write. Neither line is
+   printed when the recipe lists no `allow`, nor with `--if-changed` when
+   step 2 found it unchanged.
 4. **The sandbox** (`create`). `POST /v1/sandboxes` with `persistent: true`;
    `profile`, or `profiles` as the recipe wrote it (a list of one is sent
-   as a list); `grant_set`, or with none `"grants": []`; `vcpus`, `mem_mib`,
+   as a list), and `allow` when the recipe lists it; `grant_set`, or with none `"grants": []`; `vcpus`, `mem_mib`,
    `disk_mib` and `timeout_ms` (the session's) where the recipe gives them;
    `source: {"environment": FROM}` with `from`; and `snapshot_expiry_ms`
    from `keep_failed` (24 hours when absent), and `wait_ms` when
@@ -755,7 +809,8 @@ create's answer ends `create`, and `upload` begins with it. In order:
    is read from a running sandbox, and it lives on the sandbox's disk, so it
    outlasts the stop. The `save` line carries `[sandbox]` as `save`'s
    options (`grants = []` is `--no-grants`, a duration `keep` is `--keep
-   DURATION`, and each profile of a list has its own `--profile`). To finish
+   DURATION`, each profile of a list has its own `--profile`, and each host
+   of `allow` its own `--allow`). To finish
    a build by hand, resume the sandbox, do what the script did not, remove
    `/work/.recipe`, stop it, and run that line; the environment then has no
    recipe digest, so `--if-changed` builds it again. Its expiry deletes a
@@ -849,7 +904,8 @@ else. stderr has hostside's lines, each starting `hostside: `, and the
 script's output between them; with `--json` too. With `--json`, stdout has
 instead, on success, the environment as the broker sent it (the `PUT`'s
 answer; the `GET`'s for `unchanged` and for a lost answer found landed),
-whose `name`, `build` and `recipe` (the digest) say which version it is.
+whose `name`, `build` and `recipe` (the digest) say which version it is,
+with one key of hostside's own added, `recipe_hosts` (below).
 On every failure but a usage error it has one object, with every key
 always there:
 
@@ -858,7 +914,8 @@ always there:
  "recipe": "369b72807037306b763f101e6e0ce70bc46cb04491998ee95ab0fabf559a2899",
  "expires_at": "2026-12-13T16:20:00Z",
  "command": {"id": "c-2", "status": "finished", "exit_code": 3, "…": "its object"},
- "output_tail": "…the end of what the script printed…", "error": null, "lines": []}
+ "output_tail": "…the end of what the script printed…", "error": null, "lines": [],
+ "recipe_hosts": {"build": ["index.crates.io"], "sandbox": []}}
 ```
 
 | key | holds |
@@ -872,6 +929,7 @@ always there:
 | `output_tail` | for `setup` that ended without success: the end of its output as hostside followed it, at most 2 KiB (stdout and stderr together as they came, decoded as stream lines are, cut on a character), as a failed clone's `stderr_tail` is 2 KiB (SPEC.md, *Refusals*); `""` when it printed nothing. `null` for any other step, and whenever the log read ended early, without its `exit_code` line (its log is then the `its log` line's) |
 | `error` | the inner object of the refusal the build ended on, `{"code", "message", …}` as SPEC.md, *Refusals*, gives it (`error.code` is the code), whatever the `outcome`: for *A lost answer*'s `broker_not_owner`, that refusal, whatever the `GET` after it answered; `null` when the broker did not answer, or the connection could not be made, and for a failure that is not a refusal |
 | `lines` | for `recipe` and `checks`, the lines printed for them, each without its `hostside: ` (the too-old broker's line included); `[]` otherwise |
+| `recipe_hosts` | *since HS-158*: the hosts the recipe lists under `allow`, `{"build": […], "sandbox": […]}`, each as written, in the recipe's order, and `[]` for a level that lists none; read from the recipe before anything is made, so they are the recipe's own and not the build sandbox's last network. `null` when the recipe was not read whole (`outcome` `recipe`, and a signal during step 1). On success the environment object carries the same key |
 
 The class is `outcome`'s, and the exit status says the same; neither needs
 a rule over the other keys. Within a class, the other keys say more:

@@ -304,6 +304,28 @@ fn profile_key(profiles: &[String]) -> Option<(&'static str, Value)> {
     }
 }
 
+/// The body of a profile change: the profiles as for a create, and `allow` when hosts are given.
+/// With `--allow` alone it is `{"allow": [...]}`.
+fn profile_body(profiles: &[String], allow: &[String]) -> Value {
+    let mut body = json!({});
+    if let Some((k, v)) = profile_key(profiles) {
+        body[k] = v;
+    }
+    if !allow.is_empty() {
+        body["allow"] = json!(allow);
+    }
+    body
+}
+
+/// The host names of its own that a sandbox has now, or none when it has none or the read does
+/// not answer.
+async fn own_hosts_of(c: &Client, name: &str) -> Vec<String> {
+    match c.json(Method::GET, &sb(name, ""), None).await {
+        Ok((v, _)) => v.get("allow").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default(),
+        Err(_) => Vec::new(),
+    }
+}
+
 /// A create's body: only what was given. Whatever is left out (sizes, the session's time, the
 /// profile, the grants) is the broker's to decide, from its config for this client.
 fn create_body(n: &New) -> Value {
@@ -313,6 +335,9 @@ fn create_body(n: &New) -> Value {
     }
     if let Some(p) = profile_key(&n.profiles) {
         body[p.0] = p.1;
+    }
+    if !n.allow.is_empty() {
+        body["allow"] = json!(n.allow);
     }
     if let Some(expiry) = n.keep {
         body["persistent"] = json!(true);
@@ -364,6 +389,9 @@ fn environment_body(e: &EnvSave) -> Value {
     let mut defaults = json!({});
     if let Some(p) = profile_key(&e.profiles) {
         defaults[p.0] = p.1;
+    }
+    if !e.allow.is_empty() {
+        defaults[hostside_client::recipe::ALLOW_KEY] = json!(e.allow);
     }
     if let Some(sel) = &e.grants {
         grants_into(&mut defaults, sel);
@@ -784,9 +812,22 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
             };
             show!(Method::POST, sb(&name, "/extend"), Some(&json!({"ms": ms})), show::changed)
         }
-        Cmd::Profile { name, profiles } => {
-            let (key, value) = profile_key(&profiles).expect("a profile is required");
-            show!(Method::PUT, sb(&name, "/profile"), Some(&json!({key: value})), show::changed)
+        Cmd::Profile { name, profiles, allow } => {
+            let body = profile_body(&profiles, &allow);
+            // A change states the whole network: without `--allow` it takes away any host names
+            // the sandbox has of its own. Say so, when it did (advisory: read before the change,
+            // and nothing is said if that read does not answer).
+            let had = if allow.is_empty() { own_hosts_of(&c, &name).await } else { Vec::new() };
+            let (v, bytes) = c.json(Method::PUT, &sb(&name, "/profile"), Some(&body)).await?;
+            if json_out {
+                raw(&bytes);
+            } else {
+                out(&show::changed(&v));
+            }
+            if !had.is_empty() {
+                eprintln!("hostside: {name} no longer has hosts of its own ({}); give --allow to keep them", had.join(", "));
+            }
+            Ok(0)
         }
         Cmd::Grants { name, sel } => {
             let mut body = json!({});
@@ -1025,10 +1066,27 @@ mod tests {
         // Two or more: `profiles`, in the order given, duplicates and all (the broker refuses those).
         assert_eq!(create_body(&new(&["github", "deps-rust"])), json!({"profiles": ["github", "deps-rust"]}));
         assert_eq!(create_body(&new(&["a", "a"])), json!({"profiles": ["a", "a"]}));
+        // Host names of its own: `allow`, beside the profiles or alone.
+        let mut with = new(&["github"]);
+        with.allow = vec!["api.example.com".into()];
+        assert_eq!(create_body(&with), json!({"profile": "github", "allow": ["api.example.com"]}));
+        let mut alone = new(&[]);
+        alone.allow = vec!["a.example.com".into(), "b.example.com".into()];
+        assert_eq!(create_body(&alone), json!({"allow": ["a.example.com", "b.example.com"]}));
+        let s = |l: &[&str]| l.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(profile_body(&s(&["github"]), &[]), json!({"profile": "github"}));
+        assert_eq!(profile_body(&s(&["github", "deps-rust"]), &s(&["a.example.com"])), json!({"profiles": ["github", "deps-rust"], "allow": ["a.example.com"]}));
+        assert_eq!(profile_body(&[], &s(&["a.example.com"])), json!({"allow": ["a.example.com"]}), "--allow alone");
         let save = |v: &[&str]| EnvSave { name: "n".into(), sandbox: "b".into(), profiles: list(v), ..Default::default() };
         assert_eq!(environment_body(&save(&["github"]))["sandbox"], json!({"profile": "github"}));
         assert_eq!(environment_body(&save(&["github", "deps-rust"]))["sandbox"], json!({"profiles": ["github", "deps-rust"]}));
         assert_eq!(profile_key(&[]), None);
+        // HS-158: `--allow` is `sandbox.allow`, beside profiles or alone; nothing sent when none.
+        let own = EnvSave { allow: s(&["a.example.com", "b.example.com"]), ..save(&[]) };
+        assert_eq!(environment_body(&own)["sandbox"], json!({"allow": ["a.example.com", "b.example.com"]}));
+        let both = EnvSave { allow: s(&["a.example.com"]), ..save(&["github"]) };
+        assert_eq!(environment_body(&both)["sandbox"], json!({"profile": "github", "allow": ["a.example.com"]}));
+        assert!(environment_body(&save(&[])).get("sandbox").is_none());
     }
 
     #[test]

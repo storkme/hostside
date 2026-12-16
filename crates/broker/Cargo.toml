@@ -25,6 +25,7 @@ sha2 = "0.10"
 hyper = { workspace = true, features = ["client", "http1", "server"] }
 hyper-util = { workspace = true, features = ["tokio", "service"] }
 http-body-util.workspace = true
+hostside-frame.workspace = true
 hostside-proto.workspace = true
 
 [features]

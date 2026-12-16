@@ -44,6 +44,16 @@ impl Env {
     fn of(value: Value, raw: Bytes) -> Env {
         Env { value, raw }
     }
+
+    /// The environment with hostside's own key `recipe_hosts` added (docs/cli.md, `--json`): the
+    /// bytes are then the object re-written with it, and no longer the broker's own.
+    fn with_hosts(mut self, hosts: &Value) -> Env {
+        if let Some(o) = self.value.as_object_mut() {
+            o.insert("recipe_hosts".into(), hosts.clone());
+            self.raw = Bytes::from(self.value.to_string());
+        }
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -159,6 +169,8 @@ pub struct Failed {
     pub lines: Vec<String>,
     /// Step 7's lines (or a refused or lost `PUT`'s), each without any `hostside: ` prefix.
     pub stderr: Vec<String>,
+    /// The hosts the recipe lists (`recipe::hosts`); `None` until the recipe is read whole.
+    pub recipe_hosts: Option<Value>,
 }
 
 impl Failed {
@@ -174,6 +186,7 @@ impl Failed {
             error: None,
             lines: vec![],
             stderr: vec![],
+            recipe_hosts: None,
         }
     }
 
@@ -182,7 +195,7 @@ impl Failed {
         json!({
             "outcome": self.outcome.word(), "kept": self.kept, "step": self.step.word(), "recipe": self.recipe,
             "expires_at": self.expires_at, "command": self.command, "output_tail": self.output_tail,
-            "error": self.error, "lines": self.lines,
+            "error": self.error, "lines": self.lines, "recipe_hosts": self.recipe_hosts,
         })
     }
 
@@ -490,6 +503,8 @@ impl<'a> Ctx<'a> {
         self.say(&format!("recipe {}, {} entries, {} packed", &digest[..12], entries.len(), fmt_bytes(packed.len() as u64)));
         self.at(Step::Read);
         self.recipe = Some(r.clone());
+        self.st.recipe_hosts = Some(recipe::hosts(&r));
+        self.sync();
         // 2. The socket is looked for here, after the recipe.
         match find() {
             Ok(c) => self.c = c,
@@ -509,7 +524,7 @@ impl<'a> Ctx<'a> {
         };
         if let (true, Some((e, raw))) = (req.if_changed, &existing) {
             if e.get("recipe").and_then(Value::as_str) == Some(digest.as_str()) && e.get("stale").and_then(Value::as_bool) == Some(false) {
-                return Ok(Done::Unchanged(Env::of(e.clone(), raw.clone())));
+                return Ok(Done::Unchanged(Env::of(e.clone(), raw.clone()).with_hosts(&recipe::hosts(&r))));
             }
         }
         let existing = existing.map(|(v, _)| v);
@@ -551,6 +566,13 @@ impl<'a> Ctx<'a> {
             return Err(self.done(Outcome::Refused, Step::Checks));
         }
 
+        // The hosts the recipe opens, said before anything is made; a level that lists none says
+        // `none`. Only when the recipe lists some.
+        if !r.allow.is_empty() || r.sandbox.allow.as_ref().is_some_and(|a| !a.is_empty()) {
+            let said = |h: &[String]| if h.is_empty() { "none".to_string() } else { h.join(", ") };
+            self.say(&format!("the build opens these hosts beside its profiles: {}", said(&r.allow)));
+            self.say(&format!("sandboxes made from it open these hosts beside their profiles: {}", said(r.sandbox.allow.as_deref().unwrap_or_default())));
+        }
         // A signal that came during the checks ends here: nothing was made.
         if self.signalled_now().await {
             return Err(self.interrupted_alone("interrupted; nothing was made"));
@@ -834,7 +856,7 @@ impl<'a> Ctx<'a> {
             let bad = match answer {
                 Ok((status, env, raw)) => {
                     self.put_sent = false;
-                    let env = Env::of(env, raw);
+                    let env = Env::of(env, raw).with_hosts(&recipe::hosts(r));
                     return Ok(if status == 201 { Done::Made(env) } else { Done::Replaced(env) });
                 }
                 Err(bad) => bad,
@@ -846,7 +868,7 @@ impl<'a> Ctx<'a> {
                     Err(Signalled) => return Err(self.signalled_early()),
                     Ok(Ok((e, raw))) if e.get("made_from").and_then(Value::as_str) == Some(b) => {
                         self.put_sent = false;
-                        let e = Env::of(e, raw);
+                        let e = Env::of(e, raw).with_hosts(&recipe::hosts(r));
                         return Ok(if existed { Done::Replaced(e) } else { Done::Made(e) });
                     }
                     Ok(Ok(_)) => {
@@ -1187,7 +1209,7 @@ mod tests {
         assert_eq!(
             f.to_json(),
             json!({"outcome": "refused", "kept": null, "step": "recipe", "recipe": null, "expires_at": null,
-                   "command": null, "output_tail": null, "error": null, "lines": []})
+                   "command": null, "output_tail": null, "error": null, "lines": [], "recipe_hosts": null})
         );
         f.outcome = Outcome::Failed;
         f.step = Step::Setup;
@@ -1198,7 +1220,9 @@ mod tests {
         let j = f.to_json();
         assert_eq!((j["outcome"].as_str(), j["step"].as_str(), j["kept"].as_str()), (Some("failed"), Some("setup"), Some("sw-dev-14")));
         assert_eq!(f.exit(), 3);
-        assert_eq!(j.as_object().unwrap().len(), 9);
+        assert_eq!(j.as_object().unwrap().len(), 10);
+        f.recipe_hosts = Some(json!({"build": ["a.example.com"], "sandbox": []}));
+        assert_eq!(f.to_json()["recipe_hosts"], json!({"build": ["a.example.com"], "sandbox": []}));
         assert_eq!(Step::Put.word(), "put");
     }
 
@@ -1266,6 +1290,12 @@ mod tests {
         assert_eq!(Done::Made(e.clone()).line(), "rust-web  build 7  made");
         assert_eq!(Done::Replaced(e.clone()).line(), "rust-web  build 7  replaced");
         assert_eq!(Done::Unchanged(e).line(), "rust-web  build 7  unchanged");
+        // HS-158: the success object carries `recipe_hosts`, in the value and in the bytes.
+        let hosts = json!({"build": ["a.example.com"], "sandbox": []});
+        let d = Done::Made(Env::of(json!({"name": "rust-web", "build": 7}), Bytes::from_static(b"{}")).with_hosts(&hosts));
+        assert_eq!(d.environment()["recipe_hosts"], hosts);
+        assert_eq!(serde_json::from_slice::<Value>(d.raw()).unwrap()["recipe_hosts"], hosts);
+        assert_eq!(d.line(), "rust-web  build 7  made");
     }
 }
 

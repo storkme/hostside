@@ -706,7 +706,7 @@ fn eff_idle(app: &App, row: &Row) -> i64 {
 /// keeps, so the limit that applies is always the current list's. A client or
 /// profile no longer in config gets the sweep's.
 fn eff_open(app: &App, row: &Row) -> i64 {
-    crate::profiles::now(&app.cfg, &row.client, &row.profile).limit
+    crate::profiles::now(&app.cfg, &row.client, &row.profile, row.allow.as_deref()).limit
 }
 
 async fn running(app: &Arc<App>, now: i64, answered: &HashSet<String>) {
@@ -761,13 +761,13 @@ async fn running(app: &Arc<App>, now: i64, answered: &HashSet<String>) {
             if cut {
                 exec(
                     app,
-                    "UPDATE sandboxes SET profile = 'deny-all', net_since = NULL, net_warned = 0 WHERE id = ?1",
+                    "UPDATE sandboxes SET profile = 'deny-all', names = NULL, net_since = NULL, net_warned = 0 WHERE id = ?1",
                     params![row.id],
                 );
                 act(app, "cut_network");
                 let body = json!({"type": "done", "action": "cut_network", "sandbox": row.name,
                                   "open_min": open / 60});
-                let body = crate::profiles::with_keys(body, &["deny-all".to_string()]);
+                let body = crate::profiles::with_keys(body, &["deny-all".to_string()], &[]);
                 app.notice(&row.client, body);
             } else {
                 error!(sandbox = %row.name, "could not cut the network to deny-all; stopping the guest instead");
@@ -790,7 +790,7 @@ async fn running(app: &Arc<App>, now: i64, answered: &HashSet<String>) {
             let in_min = (limit - open + 59) / 60;
             let body = json!({"type": "warning", "action": "cut_network", "sandbox": row.name,
                               "open_min": open / 60, "in_min": in_min});
-            let body = crate::profiles::with_keys(body, &crate::profiles::decode(&row.profile));
+            let body = crate::profiles::with_keys(body, &crate::profiles::decode(&row.profile), &crate::profiles::decode_names(row.allow.as_deref()));
             app.notice(&row.client, body);
         }
     }
@@ -905,7 +905,7 @@ async fn persistent(app: &Arc<App>, now: i64) {
             let body = json!({"type": "reminder", "sandbox": row.name, "status": row.status,
                               "persistent": true,
                               "unused_days": unused / 86_400, "age_days": (now - row.created) / 86_400});
-            let body = crate::profiles::with_keys(body, &crate::profiles::decode(&row.profile));
+            let body = crate::profiles::with_keys(body, &crate::profiles::decode(&row.profile), &crate::profiles::decode_names(row.allow.as_deref()));
             app.notice(&row.client, body);
         }
     }
@@ -1162,7 +1162,7 @@ fn notices(app: &App, now: i64) {
             .map(|rs| {
                 rs.iter()
                     .filter(|r| {
-                        app.off_deny_all(client, &r.profile)
+                        app.off_deny_all(client, &r.profile, r.allow.as_deref())
                             || app.has_egress_grant(client, &r.grant_names())
                     })
                     .count()

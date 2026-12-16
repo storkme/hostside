@@ -199,14 +199,22 @@ for says where the limit is instead of a number: <code>the host's</code> for <co
 runner's maximum, which the broker does not show; a create over it is
 refused, naming it; the operator's runner.toml <code>[limits]</code> holds it), <code>no limit</code> for <code>extend at most</code>, and for the counts
 <code>yes</code> (<code>kept sandboxes</code>), <code>N (no cap)</code> (<code>workspaces</code>, <code>protected</code>,
-<code>environments</code>). A limit its config writes is printed as for any client.</p>
+<code>environments</code>). A limit its config writes is printed as for any client.
+It also prints <code>own hosts  yes</code> when the client may name hosts of its
+own (<code>--allow</code>, below; SPEC.md, <em>A client's own hosts</em>), and <code>own hosts  no (profiles written)</code> when its config writes <code>profiles</code> (from the status's
+<code>own_hosts</code>; a broker from before HS-157 sends none, and then no
+<code>own hosts</code> line is printed).</p>
 <pre tabindex="0"><code class="language-sh">hostside status
 </code></pre>
 <p><strong><code>ls</code></strong>, <strong><code>show BOX</code></strong>: your sandboxes, or one in full. <code>ls -q</code> prints the
 names alone, one per line, for scripts and completions (<code>for b in $(hostside ls -q)</code>). <code>show</code> of a sandbox made from an environment has a line
 <code>environment  rust-base@7</code>: the environment and the build it copied. A
 sandbox on several profiles shows them joined by <code>+</code>, sorted, in <code>ls</code>'s
-<code>PROFILE</code> column and <code>show</code>'s <code>profile</code> line (<code>deps-rust+github</code>).
+<code>PROFILE</code> column and <code>show</code>'s <code>profile</code> line (<code>deps-rust+github</code>). A
+sandbox with hosts of its own (<code>--allow</code>) has them after its profiles
+there, each after a <code>+</code> (<code>github+api.example.com</code>,
+<code>deny-all+api.example.com</code>): a profile's name has no dot and a host name
+has one, so the two read apart. <code>show</code> also has an <code>allow</code> line with the hosts alone, joined by <code>, </code>.
 <code>ls</code>'s <code>EXPIRES</code> is when the sandbox next goes away by itself: a running one
 stops then, and a kept, stopped one is deleted then (its kept disk's expiry).
 <code>-</code> means it has no expiry; a kept disk with none can still be reclaimed
@@ -224,7 +232,12 @@ error), <code>--profile NAME</code> (repeated: a sandbox on several profiles rea
 every name any of them allows; at most eight, none twice, and <code>deny-all</code>,
 <code>allow-all</code> and any profile configured with a <code>mode</code> only alone: SPEC.md,
 <em>Profiles that compose</em>; one is sent as <code>profile</code>, several as <code>profiles</code>,
-and the broker judges them, exit 1 for a refusal), <code>--keep [DURATION]</code> (<code>keep D</code> means the sandbox is disposable: its workspace is deleted D after its last
+and the broker judges them, exit 1 for a refusal), <code>--allow HOST</code> (repeated:
+hosts of your own the sandbox may reach beside its profiles, or alone
+with no <code>--profile</code>, sent as <code>allow</code>; only a trusted client whose config
+does not write <code>profiles</code> may, <code>hostside status</code> says so as <code>own hosts</code>,
+and the broker refuses any other, exit 1: SPEC.md, <em>A client's own
+hosts</em>), <code>--keep [DURATION]</code> (<code>keep D</code> means the sandbox is disposable: its workspace is deleted D after its last
 stop; it stops at most the idle time after its last use. There is no hard
 maximum lifetime. Bare <code>--keep</code> keeps it with the longest expiry the broker
 allows (<code>snapshot_expiration_max_ms</code>); there is no time expiry only when that
@@ -288,7 +301,8 @@ it, and some go together (SPEC.md, <em>A create from an environment</em>):
 bare <code>--keep</code> gets the broker's longest expiry allowed (<code>snapshot_expiration_max_ms</code>,
 no expiry only when that is 0); <code>--keep DURATION</code> has the disposable-workspace
 meaning above. Any grant option takes nothing of the
-default's grants, and any <code>--profile</code> nothing of the default's profiles.
+default's grants, and any <code>--profile</code> or <code>--allow</code> nothing of the default's
+network (its profiles and its hosts go together).
 <code>--disk</code> is at least the environment's size: a larger one grows the copy, a smaller one is <code>broker_bad_request</code>. An environment you do
 not have is <code>broker_not_found</code>.</p>
 <p><strong><code>run BOX [OPTIONS] CMD [ARGS...]</code></strong>: runs a command and streams its stdout
@@ -389,21 +403,29 @@ short file behind.</li>
 hostside cp sw-dev-1:coverage/report.txt .
 hostside cp sw-dev-1:out.json - <span class="hl-punct">|</span> jq .
 </code></pre>
-<p><strong><code>profile BOX PROFILE...</code></strong>, <strong><code>grants BOX ...</code></strong>, <strong><code>extend BOX [DURATION]</code></strong>: a network profile, or several together (your client's rule
-decides which moves it allows, a list judged by every name any of its
-profiles allows: SPEC.md, <em>Profiles that compose</em>; as for <code>new</code>, one is
-sent as <code>profile</code> and several as <code>profiles</code>, and the broker judges them,
-exit 1 for a refusal), the capability grants (<code>--grant NAME</code>, repeated, or
+<p><strong><code>profile BOX [PROFILE...] [--allow HOST...]</code></strong>, <strong><code>grants BOX ...</code></strong>,
+<strong><code>extend BOX [DURATION]</code></strong>: a network profile, or several together (your
+client's rule decides which moves it allows, a list judged by every name any
+of its profiles allows: SPEC.md, <em>Profiles that compose</em>; as for <code>new</code>, one
+is sent as <code>profile</code> and several as <code>profiles</code>, and the broker judges them,
+exit 1 for a refusal), with hosts of your own as <code>new --allow</code> takes
+them (at least one <code>PROFILE</code> or one <code>--allow</code>; <code>--allow</code> alone is <code>deny-all</code>
+and those hosts). A change states the sandbox's whole network: <code>profile</code> without
+<code>--allow</code> leaves it no hosts of its own, so <code>hostside profile BOX deny-all</code> closes everything; the capability grants (<code>--grant NAME</code>, repeated, or
 <code>--grant-set NAME</code>, or <code>--no-grants</code>), and the session's expiry (by
 <code>DURATION</code>, or with none given by your client's extend cap as <code>hostside status</code> shows it; clamped to the extend cap and to what is left of the
 session's lifetime). A trusted client with no extend cap of its own gives a
 <code>DURATION</code> (with none, hostside says the status names no extend cap), and
 one past the host's session length is refused, naming it. Each prints one line, the sandbox as it now is
 (<code>sw-dev-1 running, profile deps-rust+github, expires in …</code>): its name,
-status, profile (several joined by <code>+</code>), grants and expiry. <code>resume</code>,
+status, profile (several joined by <code>+</code>, then its own hosts, each after
+a <code>+</code>), grants and expiry. When a <code>profile</code> change without <code>--allow</code> took
+away hosts the sandbox had, a second line on stderr says so:
+<code>hostside: sw-dev-1 no longer has hosts of its own (api.example.com); give --allow to keep them</code>. <code>resume</code>,
 <code>protect</code> and <code>unprotect</code> print the same line.</p>
 <pre tabindex="0"><code class="language-sh">hostside profile sw-dev-1 deny-all
 hostside profile sw-dev-1 deps-rust github
+hostside profile sw-dev-1 github --allow api.example.com
 hostside extend sw-dev-1 15m
 </code></pre>
 <p><strong><code>stop BOX</code></strong>, <strong><code>resume BOX</code></strong>, <strong><code>rm BOX</code></strong>: stop it (it prints what the
@@ -440,7 +462,9 @@ starting with a letter or a digit (the broker's rule; hostside checks it
 wherever it takes an environment's name, <code>new --environment</code> included, so
 any other is a usage error). The options are the defaults of the
 sandboxes made from it, each sent only when given: <code>--profile NAME</code>
-(repeated, as for <code>new</code>),
+(repeated, as for <code>new</code>), <code>--allow HOST</code> (repeated, as for <code>new</code>: the
+defaults' own hosts, refused by the broker for a client that may not
+name its own, whoever runs <code>save</code>),
 <code>--grant NAME</code> (repeated) or <code>--grant-set NAME</code> or <code>--no-grants</code>, <code>--vcpus N</code>, <code>--mem SIZE</code>, <code>--timeout DURATION</code>, <code>--keep [DURATION]</code>.
 Without a grant option the sandboxes made from it get your client's
 default grant set; under <code>tighten-only</code>, from a sandbox with no grants,
@@ -460,7 +484,8 @@ built, and what it was built on (<code>NAME@BUILD</code>). With none, it says <c
 <li><code>show NAME</code> prints one as <code>key  value</code> lines: name, build, built, made
 from, built on, base image (its first 12 hex), recipe (its first 12 hex),
 disk, stale, and one line per default (<code>default profile  deps-rust</code>;
-several joined by <code>+</code>, <code>default profile  deps-rust+github</code>).</li>
+several joined by <code>+</code>, <code>default profile  deps-rust+github</code>; the hosts
+joined by <code>, </code>, <code>default allow  api.example.com, cdn.example.com</code>).</li>
 <li><code>rm NAME</code> deletes it and its disk, and prints nothing. It waits for creates
 from it already under way. Sandboxes made from it keep their own disks.</li>
 </ul>
@@ -517,8 +542,12 @@ with <code>[sandbox]</code>'s at the place of the key <code>sandbox</code> among
 own keys' order (then <code>profile</code> with <code>profiles</code>, then <code>grants</code> with
 <code>grant_set</code>, if both are there); and last those found once every key is
 read: first <code>profile</code> with <code>profiles</code> at the top, if both are there,
-then <code>setup</code> missing or off its rule, neither <code>profile</code> nor <code>profiles</code>
-given, <code>from</code> off its rule or the name being built, in that order.
+then <code>setup</code> missing or off its rule, none of <code>profile</code>, <code>profiles</code> and
+<code>allow</code> given, <code>from</code> off its rule or the name being built, in that
+order. <code>allow</code>, at the top or in <code>[sandbox]</code>, is refused when it is not
+an array of strings or is empty (<code>recipe.toml: allow: must be an array of one or more host names</code>), and for its first entry that is not a host
+name or a <code>*.</code> entry by the broker's rule, in the broker's words
+(<code>recipe.toml: sandbox.allow: "localhost" is not a host name or a *. entry (no_dot)</code>; recipes.md, <em>Anything else is refused</em>).
 <code>profiles</code>, at the top or in <code>[sandbox]</code>, is refused in the broker's own
 words for a profile list (without the subject, which the key's path
 before them already gives), when it is not an array
@@ -585,7 +614,13 @@ Under <code>own-profiles</code> an explicit list must be empty or within the
 build's: <code>hostside: recipe.toml: sandbox.grants: under own-profiles a list of grants must be empty or within the build's; name a grant_set instead</code>. For a trusted client with no <code>profile_rule</code> in its status (no
 <code>widen</code> written) this is not checked: the broker does not judge its
 defaults against the build's;</li>
-<li>the packed directory is within your upload cap: <code>hostside: the recipe directory packs to 40 MiB, over your upload cap (32 MiB)</code>.</li>
+<li>the packed directory is within your upload cap: <code>hostside: the recipe directory packs to 40 MiB, over your upload cap (32 MiB)</code>;</li>
+<li>a recipe that lists <code>allow</code>, at either level, is from a client that may
+name its own hosts: your status has <code>own_hosts</code> <code>true</code>
+(<code>hostside status</code>: <code>own hosts  yes</code>). Otherwise one line for each key
+that lists them, naming the hosts: <code>hostside: recipe.toml: allow: your client may not name its own hosts (index.crates.io, static.crates.io); a profile from the operator that allows them would do</code> (and
+<code>sandbox.allow</code>). The broker would refuse the create, or the <code>PUT</code>
+after the script, all the same (SPEC.md, <em>A client's own hosts</em>).</li>
 </ul>
 <p>Not checked here: <code>sandbox.profile</code> or <code>sandbox.profiles</code> against the
 build's profiles under your <code>widen</code> rule. The broker judges it at the
@@ -596,10 +631,19 @@ profiles at the create: a profile that stands alone (<code>deny-all</code>,
 union of more than 100 names. That is step 4's refusal, with the broker's
 own line (SPEC.md, <em>Profiles that compose</em>); hostside does not guess it.</p>
 <p>One more line is a note and not a failure: with <code>from</code> stale, <code>hostside: rust-base is stale, so rust-web will be too; build rust-base again, then rust-web, to clear it</code>. It is printed only when every check of step 3
-passed, and is never in <code>lines</code>.</p></li>
+passed, and is never in <code>lines</code>.</p>
+<p>Then, when the recipe lists <code>allow</code> at either level, and before anything
+is created, two lines say which hosts the recipe opens: <code>hostside: the build opens these hosts beside its profiles: index.crates.io, static.crates.io</code> and <code>hostside: sandboxes made from it open these hosts beside their profiles: api.example.com</code>, each <code>none</code> for a level that
+lists none. The hosts are the recipe's own, in the order written; the
+profiles' hosts are the operator's and are not listed. A recipe is the
+project's text, and the build is where you adopt it (proposal 0014,
+<code>K-133</code>): read these lines, or <code>recipe_hosts</code> in the <code>--json</code> object,
+below, before you build a recipe you did not write. Neither line is
+printed when the recipe lists no <code>allow</code>, nor with <code>--if-changed</code> when
+step 2 found it unchanged.</p></li>
 <li><p><strong>The sandbox</strong> (<code>create</code>). <code>POST /v1/sandboxes</code> with <code>persistent: true</code>;
 <code>profile</code>, or <code>profiles</code> as the recipe wrote it (a list of one is sent
-as a list); <code>grant_set</code>, or with none <code>"grants": []</code>; <code>vcpus</code>, <code>mem_mib</code>,
+as a list), and <code>allow</code> when the recipe lists it; <code>grant_set</code>, or with none <code>"grants": []</code>; <code>vcpus</code>, <code>mem_mib</code>,
 <code>disk_mib</code> and <code>timeout_ms</code> (the session's) where the recipe gives them;
 <code>source: {"environment": FROM}</code> with <code>from</code>; and <code>snapshot_expiry_ms</code>
 from <code>keep_failed</code> (24 hours when absent), and <code>wait_ms</code> when
@@ -697,7 +741,8 @@ more. The exit is the failure's.</p>
 a signal came while <code>setup</code> ran, and names that command; a command's log
 is read from a running sandbox, and it lives on the sandbox's disk, so it
 outlasts the stop. The <code>save</code> line carries <code>[sandbox]</code> as <code>save</code>'s
-options (<code>grants = []</code> is <code>--no-grants</code>, a duration <code>keep</code> is <code>--keep DURATION</code>, and each profile of a list has its own <code>--profile</code>). To finish
+options (<code>grants = []</code> is <code>--no-grants</code>, a duration <code>keep</code> is <code>--keep DURATION</code>, each profile of a list has its own <code>--profile</code>, and each host
+of <code>allow</code> its own <code>--allow</code>). To finish
 a build by hand, resume the sandbox, do what the script did not, remove
 <code>/work/.recipe</code>, stop it, and run that line; the environment then has no
 recipe digest, so <code>--if-changed</code> builds it again. Its expiry deletes a
@@ -778,16 +823,18 @@ else. stderr has hostside's lines, each starting <code>hostside: </code>, and th
 script's output between them; with <code>--json</code> too. With <code>--json</code>, stdout has
 instead, on success, the environment as the broker sent it (the <code>PUT</code>'s
 answer; the <code>GET</code>'s for <code>unchanged</code> and for a lost answer found landed),
-whose <code>name</code>, <code>build</code> and <code>recipe</code> (the digest) say which version it is.
+whose <code>name</code>, <code>build</code> and <code>recipe</code> (the digest) say which version it is,
+with one key of hostside's own added, <code>recipe_hosts</code> (below).
 On every failure but a usage error it has one object, with every key
 always there:</p>
 <pre tabindex="0"><code class="language-json"><span class="hl-punct">{</span><span class="hl-key">"outcome"</span><span class="hl-punct">:</span> <span class="hl-string">"failed"</span><span class="hl-punct">,</span> <span class="hl-key">"kept"</span><span class="hl-punct">:</span> <span class="hl-string">"sw-dev-14"</span><span class="hl-punct">,</span> <span class="hl-key">"step"</span><span class="hl-punct">:</span> <span class="hl-string">"setup"</span><span class="hl-punct">,</span>
  <span class="hl-key">"recipe"</span><span class="hl-punct">:</span> <span class="hl-string">"369b72807037306b763f101e6e0ce70bc46cb04491998ee95ab0fabf559a2899"</span><span class="hl-punct">,</span>
  <span class="hl-key">"expires_at"</span><span class="hl-punct">:</span> <span class="hl-string">"2026-12-13T16:20:00Z"</span><span class="hl-punct">,</span>
  <span class="hl-key">"command"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span><span class="hl-key">"id"</span><span class="hl-punct">:</span> <span class="hl-string">"c-2"</span><span class="hl-punct">,</span> <span class="hl-key">"status"</span><span class="hl-punct">:</span> <span class="hl-string">"finished"</span><span class="hl-punct">,</span> <span class="hl-key">"exit_code"</span><span class="hl-punct">:</span> <span class="hl-number">3</span><span class="hl-punct">,</span> <span class="hl-key">"…"</span><span class="hl-punct">:</span> <span class="hl-string">"its object"</span><span class="hl-punct">}</span><span class="hl-punct">,</span>
- <span class="hl-key">"output_tail"</span><span class="hl-punct">:</span> <span class="hl-string">"…the end of what the script printed…"</span><span class="hl-punct">,</span> <span class="hl-key">"error"</span><span class="hl-punct">:</span> <span class="hl-keyword">null</span><span class="hl-punct">,</span> <span class="hl-key">"lines"</span><span class="hl-punct">:</span> <span class="hl-punct">[</span><span class="hl-punct">]</span><span class="hl-punct">}</span>
+ <span class="hl-key">"output_tail"</span><span class="hl-punct">:</span> <span class="hl-string">"…the end of what the script printed…"</span><span class="hl-punct">,</span> <span class="hl-key">"error"</span><span class="hl-punct">:</span> <span class="hl-keyword">null</span><span class="hl-punct">,</span> <span class="hl-key">"lines"</span><span class="hl-punct">:</span> <span class="hl-punct">[</span><span class="hl-punct">]</span><span class="hl-punct">,</span>
+ <span class="hl-key">"recipe_hosts"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span><span class="hl-key">"build"</span><span class="hl-punct">:</span> <span class="hl-punct">[</span><span class="hl-string">"index.crates.io"</span><span class="hl-punct">]</span><span class="hl-punct">,</span> <span class="hl-key">"sandbox"</span><span class="hl-punct">:</span> <span class="hl-punct">[</span><span class="hl-punct">]</span><span class="hl-punct">}</span><span class="hl-punct">}</span>
 </code></pre>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th>key</th><th>holds</th></tr></thead><tbody><tr><td><code>outcome</code></td><td>the class of the failure, the exit's one to one: <code>refused</code> (1), <code>recipe</code> (2), <code>failed</code> (3), <code>unknown</code> (4), <code>interrupted</code> (130)</td></tr><tr><td><code>kept</code></td><td>the build's sandbox when one was made and is kept, stopped or maybe still running; <code>null</code> when none was made, when it is gone (a stop answered <code>gone</code> or <code>broker_not_found</code>), and when it is not known: a create or a <code>PUT</code> sent and not answered, or a signal while one was in flight, and <code>broker_not_owner</code> on the <code>PUT</code></td></tr><tr><td><code>step</code></td><td>the step the build was in when it ended, or when a signal came: <code>recipe</code>, <code>read</code>, <code>checks</code>, <code>create</code>, <code>upload</code>, <code>setup</code>, <code>remove</code>, <code>stop</code> or <code>put</code>, as the steps above name them</td></tr><tr><td><code>recipe</code></td><td>the digest, from the end of step 1; <code>null</code> at <code>recipe</code></td></tr><tr><td><code>expires_at</code></td><td>the kept sandbox's <code>snapshot.expires_at</code> from the stop's answer, as the API gives it; <code>null</code> when <code>kept</code> is <code>null</code>, the stop was not answered, not connected or refused, a signal came before its answer, or the snapshot has no expiry</td></tr><tr><td><code>command</code></td><td>the object of the command that ended without success (<code>setup</code> or an <code>rm</code>), as its last read gave it; <code>null</code> otherwise: for a signal before any command ended so, and when a command's start or a wait on it was refused, not answered or not connected</td></tr><tr><td><code>output_tail</code></td><td>for <code>setup</code> that ended without success: the end of its output as hostside followed it, at most 2 KiB (stdout and stderr together as they came, decoded as stream lines are, cut on a character), as a failed clone's <code>stderr_tail</code> is 2 KiB (SPEC.md, <em>Refusals</em>); <code>""</code> when it printed nothing. <code>null</code> for any other step, and whenever the log read ended early, without its <code>exit_code</code> line (its log is then the <code>its log</code> line's)</td></tr><tr><td><code>error</code></td><td>the inner object of the refusal the build ended on, <code>{"code", "message", …}</code> as SPEC.md, <em>Refusals</em>, gives it (<code>error.code</code> is the code), whatever the <code>outcome</code>: for <em>A lost answer</em>'s <code>broker_not_owner</code>, that refusal, whatever the <code>GET</code> after it answered; <code>null</code> when the broker did not answer, or the connection could not be made, and for a failure that is not a refusal</td></tr><tr><td><code>lines</code></td><td>for <code>recipe</code> and <code>checks</code>, the lines printed for them, each without its <code>hostside: </code> (the too-old broker's line included); <code>[]</code> otherwise</td></tr></tbody></table></div>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>key</th><th>holds</th></tr></thead><tbody><tr><td><code>outcome</code></td><td>the class of the failure, the exit's one to one: <code>refused</code> (1), <code>recipe</code> (2), <code>failed</code> (3), <code>unknown</code> (4), <code>interrupted</code> (130)</td></tr><tr><td><code>kept</code></td><td>the build's sandbox when one was made and is kept, stopped or maybe still running; <code>null</code> when none was made, when it is gone (a stop answered <code>gone</code> or <code>broker_not_found</code>), and when it is not known: a create or a <code>PUT</code> sent and not answered, or a signal while one was in flight, and <code>broker_not_owner</code> on the <code>PUT</code></td></tr><tr><td><code>step</code></td><td>the step the build was in when it ended, or when a signal came: <code>recipe</code>, <code>read</code>, <code>checks</code>, <code>create</code>, <code>upload</code>, <code>setup</code>, <code>remove</code>, <code>stop</code> or <code>put</code>, as the steps above name them</td></tr><tr><td><code>recipe</code></td><td>the digest, from the end of step 1; <code>null</code> at <code>recipe</code></td></tr><tr><td><code>expires_at</code></td><td>the kept sandbox's <code>snapshot.expires_at</code> from the stop's answer, as the API gives it; <code>null</code> when <code>kept</code> is <code>null</code>, the stop was not answered, not connected or refused, a signal came before its answer, or the snapshot has no expiry</td></tr><tr><td><code>command</code></td><td>the object of the command that ended without success (<code>setup</code> or an <code>rm</code>), as its last read gave it; <code>null</code> otherwise: for a signal before any command ended so, and when a command's start or a wait on it was refused, not answered or not connected</td></tr><tr><td><code>output_tail</code></td><td>for <code>setup</code> that ended without success: the end of its output as hostside followed it, at most 2 KiB (stdout and stderr together as they came, decoded as stream lines are, cut on a character), as a failed clone's <code>stderr_tail</code> is 2 KiB (SPEC.md, <em>Refusals</em>); <code>""</code> when it printed nothing. <code>null</code> for any other step, and whenever the log read ended early, without its <code>exit_code</code> line (its log is then the <code>its log</code> line's)</td></tr><tr><td><code>error</code></td><td>the inner object of the refusal the build ended on, <code>{"code", "message", …}</code> as SPEC.md, <em>Refusals</em>, gives it (<code>error.code</code> is the code), whatever the <code>outcome</code>: for <em>A lost answer</em>'s <code>broker_not_owner</code>, that refusal, whatever the <code>GET</code> after it answered; <code>null</code> when the broker did not answer, or the connection could not be made, and for a failure that is not a refusal</td></tr><tr><td><code>lines</code></td><td>for <code>recipe</code> and <code>checks</code>, the lines printed for them, each without its <code>hostside: </code> (the too-old broker's line included); <code>[]</code> otherwise</td></tr><tr><td><code>recipe_hosts</code></td><td><em>since HS-158</em>: the hosts the recipe lists under <code>allow</code>, <code>{"build": […], "sandbox": […]}</code>, each as written, in the recipe's order, and <code>[]</code> for a level that lists none; read from the recipe before anything is made, so they are the recipe's own and not the build sandbox's last network. <code>null</code> when the recipe was not read whole (<code>outcome</code> <code>recipe</code>, and a signal during step 1). On success the environment object carries the same key</td></tr></tbody></table></div>
 <p>The class is <code>outcome</code>'s, and the exit status says the same; neither needs
 a rule over the other keys. Within a class, the other keys say more:</p>
 <div class="table-wrap" tabindex="0"><table><thead><tr><th><code>outcome</code></th><th>exit</th><th>what it covers, and how the object tells them apart</th></tr></thead><tbody><tr><td><code>refused</code></td><td>1</td><td>nothing was saved: a check failed or the broker is too old (<code>step</code> <code>checks</code>, <code>lines</code>); the broker refused (<code>error.code</code>); a call's connection could not be made, at any step, or a call other than the create and the <code>PUT</code> was not answered, or the sandbox went (<code>error</code> <code>null</code>, but for a stop's <code>broker_not_found</code>; <code>step</code> the call's). A sandbox made is in <code>kept</code>, or <code>null</code> when it is gone or no longer yours</td></tr><tr><td><code>recipe</code></td><td>2</td><td>the recipe refused (<code>step</code> <code>recipe</code>, <code>lines</code>): nothing asked of the broker</td></tr><tr><td><code>failed</code></td><td>3</td><td>a command of the build ended without success: <code>command</code> (<code>step</code> <code>setup</code>, or <code>upload</code> or <code>remove</code> for an <code>rm</code>), and for <code>setup</code> <code>output_tail</code>; the sandbox in <code>kept</code>, or <code>null</code> when it is gone</td></tr><tr><td><code>unknown</code></td><td>4</td><td>whether a sandbox or the environment was made is not known: <code>step</code> <code>create</code> (sent, no answer) or <code>put</code> (<code>broker_upstream</code> or <code>broker_internal</code> in <code>error</code>; no answer to either try, one of them sent; or <code>broker_not_owner</code> in <code>error</code> with the environment not showing the build's sandbox). Building again with <code>--if-changed</code> settles it</td></tr><tr><td><code>interrupted</code></td><td>130</td><td>a signal: <code>step</code> the step it came in, and <code>kept</code> as the Ctrl-C stages above give it</td></tr></tbody></table></div>

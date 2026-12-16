@@ -22,6 +22,10 @@ pub fn is_environment_name(s: &str) -> bool {
     (1..=40).contains(&b.len()) && b[0] != b'-' && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
 }
 
+/// The recipe's key, and the request field, for a client's own host names (SPEC.md, *A client's
+/// own names*). The broker has the same word in one constant; a rename is this line and its.
+pub const ALLOW_KEY: &str = "allow";
+
 /// The most profiles one list may name (the broker's `PROFILES_MAX`).
 const PROFILES_MAX: usize = 8;
 
@@ -41,6 +45,10 @@ impl Profiles {
     /// The names, in the order the recipe gives them.
     pub fn names(&self) -> &[String] {
         &self.names
+    }
+    /// No profile named: a recipe that states `allow` alone.
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty()
     }
     /// The key the recipe wrote them under, and the key they are sent under.
     pub fn key(&self) -> &'static str {
@@ -75,7 +83,10 @@ impl From<String> for Profiles {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Recipe {
     pub setup: String,
+    /// The build's profiles; empty when the recipe states `allow` alone.
     pub profile: Profiles,
+    /// The build's own host names (`allow`, HS-158), as written; empty when it lists none.
+    pub allow: Vec<String>,
     pub grant_set: Option<String>,
     pub from: Option<String>,
     pub vcpus: Option<u64>,
@@ -92,6 +103,8 @@ pub struct Recipe {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Defaults {
     pub profile: Option<Profiles>,
+    /// `[sandbox] allow`: the environment's default host names, as written; `None` when absent.
+    pub allow: Option<Vec<String>>,
     pub grants: Option<Vec<String>>,
     pub grant_set: Option<String>,
     pub vcpus: Option<u64>,
@@ -539,6 +552,7 @@ fn parse(text: &str, name: &str, entries: &[Entry], unread: &[Vec<u8>]) -> Resul
     let mut r = Recipe {
         setup: String::new(),
         profile: Profiles::default(),
+        allow: Vec::new(),
         grant_set: None,
         from: None,
         vcpus: None,
@@ -549,6 +563,7 @@ fn parse(text: &str, name: &str, entries: &[Entry], unread: &[Vec<u8>]) -> Resul
         sandbox: Defaults::default(),
     };
     let (mut setup, mut profile) = (None, None);
+    let mut allow_given = false;
     // Check 1 of the broker: both keys in one table. Said once, after the table's keys; neither
     // key's own shape is then judged.
     let both = table.contains_key("profile") && table.contains_key("profiles");
@@ -573,6 +588,10 @@ fn parse(text: &str, name: &str, entries: &[Entry], unread: &[Vec<u8>]) -> Resul
                 None => p.add("sandbox", "a table, [sandbox]"),
             },
             "profiles" => r.profile = p.profiles(k, v).unwrap_or_default(),
+            ALLOW_KEY => {
+                allow_given = true;
+                r.allow = p.allow(k, v).unwrap_or_default();
+            }
             other => p.add(other, NOT_A_KEY),
         }
     }
@@ -588,8 +607,8 @@ fn parse(text: &str, name: &str, entries: &[Entry], unread: &[Vec<u8>]) -> Resul
         },
     }
     match profile {
-        None if !table.contains_key("profile") && !table.contains_key("profiles") => {
-            p.add("profile", "required: a profile of yours, such as \"deps-rust\" (or profiles, a list of them)")
+        None if !table.contains_key("profile") && !table.contains_key("profiles") && !allow_given => {
+            p.add("profile", "required: a profile of yours, such as \"deps-rust\" (or profiles, a list of them, or allow, a list of host names)")
         }
         None => {}
         Some(s) => r.profile = s.into(),
@@ -634,6 +653,7 @@ fn sandbox(t: &toml::Table, p: &mut Problems) -> Defaults {
                 _ => p.add(&key, "false, true or a duration, such as \"7d\""),
             },
             "profiles" => d.profile = p.profiles(&key, v),
+            ALLOW_KEY => d.allow = p.allow(&key, v),
             _ => p.add(&key, NOT_A_KEY),
         }
     }
@@ -705,6 +725,37 @@ impl Problems {
             return None;
         }
         Some(Profiles::list(names))
+    }
+    /// `allow`: an array of one or more strings, each a host name or a `*.` entry by the one rule
+    /// (`hostside_frame::names::name_fault`, which the broker and the runner use), judged
+    /// lowercased as the broker judges it; kept as written. Only the first bad entry is said.
+    fn allow(&mut self, key: &str, v: &toml::Value) -> Option<Vec<String>> {
+        let not_names = "must be an array of one or more host names";
+        let Some(items) = v.as_array() else {
+            self.add(key, not_names);
+            return None;
+        };
+        let Some(names) = items.iter().map(|x| x.as_str().map(String::from)).collect::<Option<Vec<_>>>() else {
+            self.add(key, not_names);
+            return None;
+        };
+        if names.is_empty() {
+            self.add(key, not_names);
+            return None;
+        }
+        for n in &names {
+            let lower = n.to_ascii_lowercase();
+            if let Some(word) = hostside_frame::names::name_fault(&lower) {
+                // As the broker shows it: lowercased, cut at 80 characters, then `...`.
+                let mut shown = format!("{:?}", lower.chars().take(80).collect::<String>());
+                if lower.chars().count() > 80 {
+                    shown.push_str("...");
+                }
+                self.add(key, &format!("{shown} is not a host name or a *. entry ({word})"));
+                return None;
+            }
+        }
+        Some(names)
     }
     fn vcpus(&mut self, key: &str, v: &toml::Value) -> Option<u64> {
         match v.as_integer() {
@@ -943,11 +994,22 @@ pub fn pack_entries(entries: &[Entry]) -> Result<Packed, String> {
 
 // --- the bodies ---
 
+/// The hosts the recipe lists, `{"build": [...], "sandbox": [...]}`, each as written, in the
+/// recipe's order, `[]` for a level that lists none (`recipe_hosts` of `--json`).
+pub fn hosts(r: &Recipe) -> Value {
+    json!({"build": r.allow, "sandbox": r.sandbox.allow.clone().unwrap_or_default()})
+}
+
 /// The create of the build's sandbox (step 4): only what the recipe gives, and never a task, env
 /// or narrow.
 pub fn create_body(r: &Recipe) -> Value {
     let mut b = json!({"persistent": true, "snapshot_expiry_ms": r.keep_failed_ms});
-    b[r.profile.key()] = r.profile.value();
+    if !r.profile.is_empty() {
+        b[r.profile.key()] = r.profile.value();
+    }
+    if !r.allow.is_empty() {
+        b[ALLOW_KEY] = json!(r.allow);
+    }
     match &r.grant_set {
         Some(s) => b["grant_set"] = json!(s),
         None => b["grants"] = json!([]),
@@ -976,6 +1038,9 @@ pub fn put_body(r: &Recipe, sandbox: &str, digest_hex: &str) -> Value {
     let mut s = json!({});
     if let Some(v) = &d.profile {
         s[v.key()] = v.value();
+    }
+    if let Some(v) = &d.allow {
+        s[ALLOW_KEY] = json!(v);
     }
     if let Some(v) = &d.grants {
         s["grants"] = json!(v);
@@ -1015,6 +1080,9 @@ pub fn save_line(name: &str, sandbox: &str, d: &Defaults) -> String {
     };
     if let Some(p) = &d.profile {
         p.names().iter().for_each(|n| opt("--profile", Some(n)));
+    }
+    if let Some(a) = &d.allow {
+        a.iter().for_each(|n| opt("--allow", Some(n)));
     }
     match &d.grants {
         Some(g) if g.is_empty() => opt("--no-grants", None),
@@ -1383,7 +1451,7 @@ mod tests {
             (with("[sandbox]\nkeep = 7"), "recipe.toml: sandbox.keep: false, true or a duration, such as \"7d\""),
             (with("[sandbox]\nkeep = \"0\""), "recipe.toml: sandbox.keep: \"0\": a duration must be more than zero"),
             ("profile = \"p\"\n".into(), "recipe.toml: setup: required: a path inside the directory, such as \"setup.sh\""),
-            ("setup = \"setup.sh\"\n".into(), "recipe.toml: profile: required: a profile of yours, such as \"deps-rust\" (or profiles, a list of them)"),
+            ("setup = \"setup.sh\"\n".into(), "recipe.toml: profile: required: a profile of yours, such as \"deps-rust\" (or profiles, a list of them, or allow, a list of host names)"),
             ("setup = 1\nprofile = \"p\"\n".into(), "recipe.toml: setup: a string, a path inside the directory, such as \"setup.sh\""),
         ] {
             assert_eq!(table(&toml), [want], "{toml}");
@@ -1474,6 +1542,7 @@ mod tests {
         assert_eq!(save_line("e", "b", &bare), "hostside environment save e b");
         let all = Defaults {
             profile: Some("p".into()),
+            allow: None,
             grants: Some(vec!["gh.read".into(), "gh.write".into()]),
             grant_set: None,
             vcpus: Some(2),
@@ -1773,7 +1842,7 @@ mod tests {
         symlink("/etc/passwd", d.join("abs")).unwrap();
         assert_eq!(
             lines_of(&d),
-            ["DIR/abs: a symlink that leads out of the recipe directory", "recipe.toml: profile: required: a profile of yours, such as \"deps-rust\" (or profiles, a list of them)"]
+            ["DIR/abs: a symlink that leads out of the recipe directory", "recipe.toml: profile: required: a profile of yours, such as \"deps-rust\" (or profiles, a list of them, or allow, a list of host names)"]
         );
     }
 
@@ -1840,7 +1909,7 @@ mod tests {
             (sandbox(&format!("profiles = {nine}")), "recipe.toml: sandbox.profiles: names one to eight profiles"),
             (sandbox("profiles = [\"x\", \"x\"]"), "recipe.toml: sandbox.profiles: names \"x\" twice"),
             // One of the two is required at the top, and a list of one is a list.
-            (top(""), "recipe.toml: profile: required: a profile of yours, such as \"deps-rust\" (or profiles, a list of them)"),
+            (top(""), "recipe.toml: profile: required: a profile of yours, such as \"deps-rust\" (or profiles, a list of them, or allow, a list of host names)"),
         ] {
             assert_eq!(table(&toml), [want], "{toml}");
         }
@@ -1888,6 +1957,78 @@ mod tests {
             save_line("e", "b", &two.sandbox),
             "hostside environment save e b --profile deps-rust --profile github"
         );
+    }
+
+    /// HS-158: `allow` at both levels: its shape, the one rule's words, and the three-way "required".
+    #[test]
+    fn allow_is_refused_in_the_brokers_words() {
+        let top = |extra: &str| format!("setup = \"setup.sh\"\n{extra}\n");
+        let sandbox = |extra: &str| format!("setup = \"setup.sh\"\nprofile = \"p\"\n[sandbox]\n{extra}\n");
+        let shape = "must be an array of one or more host names";
+        for (toml, want) in [
+            (top("allow = \"a.example.com\""), format!("recipe.toml: allow: {shape}")),
+            (top("allow = [1]"), format!("recipe.toml: allow: {shape}")),
+            (top("allow = []"), format!("recipe.toml: allow: {shape}")),
+            (sandbox("allow = \"a.example.com\""), format!("recipe.toml: sandbox.allow: {shape}")),
+            (sandbox("allow = []"), format!("recipe.toml: sandbox.allow: {shape}")),
+            (top("allow = [\"a.example.com\", \"localhost\", \"bad host\"]"), "recipe.toml: allow: \"localhost\" is not a host name or a *. entry (no_dot)".into()),
+            (sandbox("allow = [\"*.*.example.com\"]"), "recipe.toml: sandbox.allow: \"*.*.example.com\" is not a host name or a *. entry (wildcard)".into()),
+            (top("allow = [\"a.example.com.\"]"), "recipe.toml: allow: \"a.example.com.\" is not a host name or a *. entry (trailing_dot)".into()),
+            (top("allow = [\"a.example.1com\"]"), "recipe.toml: allow: \"a.example.1com\" is not a host name or a *. entry (address_literal)".into()),
+            (top("allow = [\"\"]"), "recipe.toml: allow: \"\" is not a host name or a *. entry (length_or_ascii)".into()),
+            (sandbox("allow = [\"a.example.com\", \"[::1]\"]"), "recipe.toml: sandbox.allow: \"[::1]\" is not a host name or a *. entry (address_literal)".into()),
+        ] {
+            assert_eq!(table(&toml), [want.as_str()], "{toml}");
+        }
+        // The entry is shown as the broker shows it: lowercased, and cut at 80 characters.
+        assert_eq!(table(&top("allow = [\"LocalHost\"]")), ["recipe.toml: allow: \"localhost\" is not a host name or a *. entry (no_dot)"]);
+        let long = "x".repeat(300);
+        assert_eq!(
+            table(&sandbox(&format!("allow = [\"{long}\"]"))),
+            [format!("recipe.toml: sandbox.allow: \"{}\"... is not a host name or a *. entry (length_or_ascii)", "x".repeat(80))]
+        );
+        // Good ones, each level: lowercased for the judging, kept as written (the broker lowercases).
+        for ok in ["allow = [\"a.example.com\"]", "allow = [\"*.example.com\", \"b.example.com\"]", "allow = [\"API.Example.com\"]"] {
+            assert_eq!(table(&top(ok)), Vec::<String>::new(), "{ok}");
+            assert_eq!(table(&sandbox(ok)), Vec::<String>::new(), "{ok}");
+        }
+        // One of the three is enough at the top; none is the one required line.
+        assert_eq!(table(&top("allow = [\"a.example.com\"]")), Vec::<String>::new(), "allow alone is a network");
+        assert_eq!(table(&top("")), ["recipe.toml: profile: required: a profile of yours, such as \"deps-rust\" (or profiles, a list of them, or allow, a list of host names)"]);
+        // A bad `allow` is its own line and not also "required".
+        assert_eq!(table(&top("allow = []")), [format!("recipe.toml: allow: {shape}")]);
+        // Not the first of the problems: in the keys' order, the table's keys sorted.
+        assert_eq!(
+            table(&top("allow = [\"x\"]\nvcpus = 0")),
+            ["recipe.toml: allow: \"x\" is not a host name or a *. entry (no_dot)", "recipe.toml: vcpus: a whole number, 1 or more"]
+        );
+    }
+
+    /// HS-158: what is sent: `allow` as written, alone or beside a profile, and the finish line.
+    #[test]
+    fn allow_is_sent_as_written() {
+        let both = recipe("setup = \"setup.sh\"\nprofile = \"p\"\nallow = [\"b.example.com\", \"A.example.com\"]\n[sandbox]\nprofiles = [\"q\"]\nallow = [\"c.example.com\"]\n");
+        let b = create_body(&both);
+        assert_eq!((b["profile"].clone(), b["allow"].clone()), (json!("p"), json!(["b.example.com", "A.example.com"])), "in the order written");
+        let p = put_body(&both, "b", "d");
+        assert_eq!(p["sandbox"]["allow"], json!(["c.example.com"]));
+        assert_eq!(p["sandbox"]["profiles"], json!(["q"]));
+        assert_eq!(save_line("e", "b", &both.sandbox), "hostside environment save e b --profile q --allow c.example.com");
+        // Alone at the top: no profile key at all, and no `[sandbox]` allow when it lists none.
+        let alone = recipe("setup = \"setup.sh\"\nallow = [\"a.example.com\"]\n");
+        let b = create_body(&alone);
+        assert_eq!(b["allow"], json!(["a.example.com"]));
+        assert!(b.get("profile").is_none() && b.get("profiles").is_none(), "{b}");
+        assert!(put_body(&alone, "b", "d")["sandbox"].get("allow").is_none());
+        assert_eq!(save_line("e", "b", &alone.sandbox), "hostside environment save e b");
+        // `[sandbox]` alone, many: one --allow each, after the profiles.
+        let own = recipe("setup = \"setup.sh\"\nprofile = \"p\"\n[sandbox]\nallow = [\"a.example.com\", \"*.b.example.com\"]\n");
+        assert!(create_body(&own).get("allow").is_none(), "none listed at the top: none sent");
+        assert_eq!(save_line("e", "b", &own.sandbox), "hostside environment save e b --allow a.example.com --allow '*.b.example.com'");
+        // The hosts of the `--json` answer, as written, `[]` for a level that lists none.
+        assert_eq!(hosts(&both), json!({"build": ["b.example.com", "A.example.com"], "sandbox": ["c.example.com"]}));
+        assert_eq!(hosts(&alone), json!({"build": ["a.example.com"], "sandbox": []}));
+        assert_eq!(hosts(&recipe("setup = \"setup.sh\"\nprofile = \"p\"\n")), json!({"build": [], "sandbox": []}));
     }
 
     /// K8: `[sandbox]` not a table, and the wrong types.

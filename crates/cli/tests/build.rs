@@ -133,7 +133,7 @@ async fn build_refuses_what_the_checks_refuse_before_anything_is_made() {
     let v = json_of(&o);
     assert_eq!((o.code, v["outcome"].as_str(), v["step"].as_str(), v["kept"].clone()), (1, Some("refused"), Some("checks"), Value::Null), "{o:?}");
     assert_eq!(v["lines"], json!(["recipe.toml: profile: open allows every host, and the recipe's upload is refused under it"]));
-    assert_eq!(v.as_object().unwrap().len(), 9);
+    assert_eq!(v.as_object().unwrap().len(), 10);
     assert_eq!(n_before(), 0);
 
     // A new name with no room: the cap is 1 and the client may hold one.
@@ -251,7 +251,7 @@ async fn a_script_that_fails_keeps_its_sandbox_and_says_how_to_go_on() {
     assert!(tail.contains("reading") && tail.contains("no such package"), "{v}");
     assert_eq!(v["error"], Value::Null);
     assert_eq!(v["lines"], json!([]));
-    assert_eq!(v.as_object().unwrap().len(), 9);
+    assert_eq!(v.as_object().unwrap().len(), 10);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1642,7 +1642,7 @@ async fn a_list_the_broker_refuses_at_the_create_made_nothing() {
         let v = json_of(&o);
         assert_eq!((o.code, v["outcome"].as_str(), v["step"].as_str(), v["kept"].clone()), (1, Some("refused"), Some("create"), Value::Null), "{list}: {o:?}");
         assert_eq!(v["error"]["code"], json!("broker_bad_request"), "{list}: {v}");
-        assert_eq!(v.as_object().unwrap().len(), 9);
+        assert_eq!(v.as_object().unwrap().len(), 10);
         assert_eq!(h.fake.lock().unwrap().vms.len(), 0, "{list}: nothing was made");
         let o = hs(&sock, &["environment", "build", "rust-web", path(&d)]).await;
         assert!(o.code == 1 && o.stderr.contains("\nhostside: broker_bad_request: "), "{list}: {o:?}");
@@ -1956,4 +1956,227 @@ async fn a_setup_path_with_a_newline_is_one_escaped_line_in_every_progress_line(
         assert!(l.starts_with("hostside: "), "{l:?} in {o:?}");
     }
     assert!(o.stderr.contains("hostside: setup\\n.sh exited 3"), "{o:?}");
+}
+
+// ------------------------------------------------------------------ HS-158: a recipe's own hosts
+
+/// `assistant` trusted, its `profiles` unwritten: it may name its own hosts (`own_hosts`).
+fn trusted(c: String) -> String {
+    c.replacen("[clients.assistant]\n", "[clients.assistant]\ntrusted = true\n", 1).replacen("profiles = [\"deps-npm\", \"deps-e2e\", \"docs\", \"open\"]\n", "", 1)
+}
+
+/// `assistant` trusted with its `profiles` written: the written list is its bound.
+fn trusted_written(c: String) -> String {
+    c.replacen("[clients.assistant]\n", "[clients.assistant]\ntrusted = true\n", 1)
+}
+
+const OWN: &str = "setup = \"setup.sh\"\nallow = [\"index.crates.io\", \"static.crates.io\"]\n\n[sandbox]\nallow = [\"api.example.com\"]\n";
+
+/// `environment show`'s `default allow` line, whatever its padding.
+fn has_allow_line(o: &Out, hosts: &str) -> bool {
+    o.stdout.lines().any(|l| l.strip_prefix("default allow").is_some_and(|r| r.trim() == hosts))
+}
+
+fn body_of(seen: &Seen, method: &str, target: &str) -> Value {
+    let seen = seen.lock().unwrap();
+    let r = seen.iter().find(|(m, t, _)| m == method && t.starts_with(target)).unwrap_or_else(|| panic!("no {method} {target}: {seen:?}"));
+    serde_json::from_slice(&r.2).unwrap()
+}
+
+/// `allow` alone at the top and in `[sandbox]`: the create and the `PUT` carry them, the record
+/// shows them, the two lines come before the create, and `--json` has `recipe_hosts`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recipe_with_allow_alone_sends_it_and_says_the_hosts_before_the_create() {
+    let h = with_environments_and(2, trusted).await;
+    let sock = h.sock("assistant");
+    let d = recipe(OWN, &[]);
+    let (s, seen) = relay_rec(&h, vec![]);
+    let o = hs(&s, &["environment", "build", "rust-web", path(&d)]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let build_line = "hostside: the build opens these hosts beside its profiles: index.crates.io, static.crates.io\n";
+    let sandbox_line = "hostside: sandboxes made from it open these hosts beside their profiles: api.example.com\n";
+    let (a, b) = (o.stderr.find(build_line).unwrap_or_else(|| panic!("{o:?}")), o.stderr.find(sandbox_line).unwrap_or_else(|| panic!("{o:?}")));
+    let building = o.stderr.find("hostside: building rust-web in ").unwrap();
+    assert!(a < b && b < building, "the two lines, in order, before the create: {o:?}");
+    // The create carries `allow` and no profile; the PUT carries `sandbox.allow`.
+    let create = body_of(&seen, "POST", "/v1/sandboxes");
+    assert_eq!(create["allow"], json!(["index.crates.io", "static.crates.io"]), "{create}");
+    assert!(create.get("profile").is_none() && create.get("profiles").is_none(), "{create}");
+    let put = body_of(&seen, "PUT", "/v1/environments/rust-web");
+    assert_eq!(put["sandbox"]["allow"], json!(["api.example.com"]), "{put}");
+    // The record keeps them and `show` prints them.
+    let o = hs(&sock, &["--json", "environment", "show", "rust-web"]).await;
+    assert_eq!(json_of(&o)["sandbox"]["allow"], json!(["api.example.com"]), "{o:?}");
+    let o = hs(&sock, &["environment", "show", "rust-web"]).await;
+    assert!(has_allow_line(&o, "api.example.com"), "{o:?}");
+    // `--json`: the environment, plus the recipe's own hosts; `unchanged` too.
+    let hosts = json!({"build": ["index.crates.io", "static.crates.io"], "sandbox": ["api.example.com"]});
+    let o = hs(&sock, &["--json", "environment", "build", "rust-web", path(&d)]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let v = json_of(&o);
+    assert_eq!((v["name"].as_str(), v["recipe_hosts"].clone()), (Some("rust-web"), hosts.clone()), "{o:?}");
+    let o = hs(&sock, &["--json", "environment", "build", "rust-web", path(&d), "--if-changed"]).await;
+    assert_eq!(json_of(&o)["recipe_hosts"], hosts, "unchanged: {o:?}");
+    let o = hs(&sock, &["environment", "build", "rust-web", path(&d), "--if-changed"]).await;
+    assert!(o.stdout.ends_with("  unchanged\n") && !o.stderr.contains("these hosts"), "unchanged says nothing of hosts: {o:?}");
+    // An edit to `allow` is a changed recipe: built again, replaced.
+    std::fs::write(d.join("recipe.toml"), OWN.replace("static.crates.io", "other.crates.io")).unwrap();
+    let o = hs(&sock, &["environment", "build", "rust-web", path(&d), "--if-changed"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    built(&o.stdout, "rust-web", "replaced");
+    assert!(o.stderr.contains("these hosts beside its profiles: index.crates.io, other.crates.io\n"), "{o:?}");
+}
+
+/// A level that lists none says `none`; a recipe that lists none at all says nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_hosts_lines_say_none_for_a_level_and_nothing_without_allow() {
+    let h = with_environments_and(3, trusted).await;
+    let sock = h.sock("assistant");
+    let d = recipe("setup = \"setup.sh\"\nprofile = \"deps-npm\"\nallow = [\"a.example.com\"]\n", &[]);
+    let o = hs(&sock, &["environment", "build", "e1", path(&d)]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    assert!(o.stderr.contains("hostside: the build opens these hosts beside its profiles: a.example.com\nhostside: sandboxes made from it open these hosts beside their profiles: none\n"), "{o:?}");
+    let d = recipe("setup = \"setup.sh\"\nprofile = \"deps-npm\"\n[sandbox]\nallow = [\"b.example.com\"]\n", &[]);
+    let o = hs(&sock, &["environment", "build", "e2", path(&d)]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    assert!(o.stderr.contains("beside its profiles: none\nhostside: sandboxes made from it open these hosts beside their profiles: b.example.com\n"), "{o:?}");
+    let d = recipe(SIMPLE, &[]);
+    let o = hs(&sock, &["--json", "environment", "build", "e3", path(&d)]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    assert!(!o.stderr.contains("these hosts"), "{o:?}");
+    assert_eq!(json_of(&o)["recipe_hosts"], json!({"build": [], "sandbox": []}), "{o:?}");
+}
+
+/// `recipe_hosts` on every failure: a refused check, a failed script; `null` where the recipe
+/// was not read whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recipe_hosts_is_in_every_failure_and_null_when_the_recipe_was_not_read() {
+    let h = with_environments_and(2, trusted).await;
+    let sock = h.sock("assistant");
+    let hosts = json!({"build": ["index.crates.io", "static.crates.io"], "sandbox": ["api.example.com"]});
+    // A check refuses (a size over a cap): hosts of the recipe, and the lines are not said.
+    let d = recipe("setup = \"setup.sh\"\nallow = [\"index.crates.io\", \"static.crates.io\"]\nfrom = \"ghost\"\n", &[]);
+    let o = hs(&sock, &["--json", "environment", "build", "e", path(&d)]).await;
+    let v = json_of(&o);
+    assert_eq!((o.code, v["step"].as_str()), (1, Some("checks")), "{o:?}");
+    assert_eq!(v["recipe_hosts"], json!({"build": ["index.crates.io", "static.crates.io"], "sandbox": []}), "{v}");
+    assert_eq!(v.as_object().unwrap().len(), 10);
+    assert!(!o.stderr.contains("these hosts"), "a refused check opens nothing: {o:?}");
+    // A script that fails.
+    program(&h, "/work/.recipe/setup.sh", Program::Instant { stderr: vec![], stdout: vec![], exit: 3 });
+    let d = recipe(OWN, &[]);
+    let o = hs(&sock, &["--json", "environment", "build", "e", path(&d)]).await;
+    let v = json_of(&o);
+    assert_eq!((o.code, v["outcome"].as_str()), (3, Some("failed")), "{o:?}");
+    assert_eq!(v["recipe_hosts"], hosts, "{v}");
+    // The finish-it line carries each host of `[sandbox] allow`.
+    let name = v["kept"].as_str().unwrap().to_string();
+    let o = hs(&sock, &["environment", "build", "e", path(&d)]).await;
+    assert!(o.stderr.lines().any(|l| l.starts_with("hostside: finish it:      hostside environment save e sw-assistant-") && l.ends_with(" --allow api.example.com")), "{name}: {o:?}");
+    assert!(o.stderr.contains(" --allow api.example.com\n"), "{o:?}");
+    // The recipe's own problems: null.
+    let d = recipe("setup = \"setup.sh\"\nallow = []\n", &[]);
+    let o = hs(&sock, &["--json", "environment", "build", "e", path(&d)]).await;
+    let v = json_of(&o);
+    assert_eq!((o.code, v["outcome"].as_str()), (2, Some("recipe")), "{o:?}");
+    assert_eq!(v["recipe_hosts"], Value::Null, "{v}");
+    assert_eq!(v.as_object().unwrap().len(), 10);
+}
+
+/// A client that may not name its own hosts: no key at all, and a trusted client with `profiles`
+/// written. Refused at step 3 naming the hosts, exit 1, nothing made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_may_not_name_hosts_is_refused_before_a_guest_boots() {
+    for (tag, h) in [("no key", with_environments(2).await), ("profiles written", with_environments_and(2, trusted_written).await)] {
+        let sock = h.sock("assistant");
+        let d = recipe("setup = \"setup.sh\"\nprofile = \"deps-npm\"\nallow = [\"index.crates.io\", \"static.crates.io\"]\n[sandbox]\nallow = [\"api.example.com\"]\n", &[]);
+        let o = hs(&sock, &["environment", "build", "rust-web", path(&d)]).await;
+        assert_eq!(o.code, 1, "{tag}: {o:?}");
+        let lines: Vec<&str> = o.stderr.lines().filter(|l| !l.starts_with("hostside: recipe ")).collect();
+        assert_eq!(
+            lines,
+            [
+                "hostside: recipe.toml: allow: your client may not name its own hosts (index.crates.io, static.crates.io); a profile from the operator that allows them would do",
+                "hostside: recipe.toml: sandbox.allow: your client may not name its own hosts (api.example.com); a profile from the operator that allows them would do",
+            ],
+            "{tag}"
+        );
+        assert_eq!(h.fake.lock().unwrap().vms.len(), 0, "{tag}: nothing was made");
+        let o = hs(&sock, &["--json", "environment", "build", "rust-web", path(&d)]).await;
+        let v = json_of(&o);
+        assert_eq!((v["outcome"].as_str(), v["step"].as_str(), v["kept"].clone()), (Some("refused"), Some("checks"), Value::Null), "{tag}: {o:?}");
+        assert_eq!(v["lines"].as_array().unwrap().len(), 2, "{v}");
+        assert_eq!(v["recipe_hosts"]["build"], json!(["index.crates.io", "static.crates.io"]), "{v}");
+        // The same recipe without `allow` builds.
+        let d = recipe(SIMPLE, &[]);
+        let o = hs(&sock, &["environment", "build", "rust-web", path(&d)]).await;
+        assert_eq!(o.code, 0, "{tag}: {o:?}");
+    }
+}
+
+/// Each shape the format refuses, exit 2, nothing asked of the broker that makes anything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recipe_whose_allow_has_the_wrong_shape_is_exit_2() {
+    let h = with_environments_and(1, trusted).await;
+    let sock = h.sock("assistant");
+    for (toml, want) in [
+        ("setup = \"setup.sh\"\nallow = \"a.example.com\"\n", "recipe.toml: allow: must be an array of one or more host names"),
+        ("setup = \"setup.sh\"\nallow = []\n", "recipe.toml: allow: must be an array of one or more host names"),
+        ("setup = \"setup.sh\"\nprofile = \"deps-npm\"\n[sandbox]\nallow = []\n", "recipe.toml: sandbox.allow: must be an array of one or more host names"),
+        ("setup = \"setup.sh\"\nallow = [\"localhost\"]\n", "recipe.toml: allow: \"localhost\" is not a host name or a *. entry (no_dot)"),
+        ("setup = \"setup.sh\"\nprofile = \"deps-npm\"\n[sandbox]\nallow = [\"a.example.com\", \"*.*.x.com\"]\n", "recipe.toml: sandbox.allow: \"*.*.x.com\" is not a host name or a *. entry (wildcard)"),
+        ("setup = \"setup.sh\"\n", "recipe.toml: profile: required: a profile of yours, such as \"deps-rust\" (or profiles, a list of them, or allow, a list of host names)"),
+    ] {
+        let d = recipe(toml, &[]);
+        let o = hs(&sock, &["environment", "build", "rust-web", path(&d)]).await;
+        assert_eq!((o.code, o.stderr.as_str()), (2, format!("hostside: {want}\n").as_str()), "{toml}: {o:?}");
+    }
+    assert_eq!(h.fake.lock().unwrap().vms.len(), 0);
+}
+
+/// `environment save --allow`: sent as `sandbox.allow`; the broker's refusal for a client without
+/// the key; the finish-it line of a failed build carries it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn environment_save_allow_is_sent_and_refused_for_a_client_without_the_key() {
+    for own in [true, false] {
+        let h = if own { with_environments_and(2, trusted).await } else { with_environments(2).await };
+        let sock = h.sock("assistant");
+        // A failed build keeps a stopped sandbox to save by hand.
+        program(&h, "/work/.recipe/setup.sh", Program::Instant { stderr: vec![], stdout: vec![], exit: 3 });
+        let d = recipe(SIMPLE, &[]);
+        let o = hs(&sock, &["--json", "environment", "build", "e", path(&d)]).await;
+        let name = json_of(&o)["kept"].as_str().unwrap_or_else(|| panic!("{o:?}")).to_string();
+        let (s, seen) = relay_rec(&h, vec![]);
+        let o = hs(&s, &["environment", "save", "e", &name, "--profile", "deps-npm", "--allow", "a.example.com", "--allow", "b.example.com"]).await;
+        let sent = body_of(&seen, "PUT", "/v1/environments/e");
+        assert_eq!(sent["sandbox"]["allow"], json!(["a.example.com", "b.example.com"]), "{sent}");
+        if own {
+            assert_eq!(o.code, 0, "{o:?}");
+            let o = hs(&sock, &["environment", "show", "e"]).await;
+            assert!(has_allow_line(&o, "a.example.com, b.example.com"), "{o:?}");
+        } else {
+            assert_eq!(o.code, 1, "{o:?}");
+            assert!(o.stderr.contains("broker_refused"), "{o:?}");
+            let o = hs(&sock, &["environment", "ls"]).await;
+            assert_eq!(o.stdout, "no environments\n", "a refusal makes nothing: {o:?}");
+        }
+    }
+}
+
+/// A create from the built environment: stating a profile states the whole network and takes none
+/// of the environment's names; stating nothing takes them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_create_from_the_environment_takes_its_names_whole_or_not_at_all() {
+    let h = with_environments_and(2, trusted).await;
+    let sock = h.sock("assistant");
+    let d = recipe("setup = \"setup.sh\"\nprofile = \"deps-npm\"\n[sandbox]\nallow = [\"api.example.com\"]\n", &[]);
+    assert_eq!(hs(&sock, &["environment", "build", "e", path(&d)]).await.code, 0);
+    let o = hs(&sock, &["--json", "new", "--environment", "e"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    assert_eq!(json_of(&o)["allow"], json!(["api.example.com"]), "states nothing: the names of the defaults {o:?}");
+    let o = hs(&sock, &["--json", "new", "--environment", "e", "--profile", "deny-all"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let v = json_of(&o);
+    assert!(v.get("allow").map_or(true, |a| a.as_array().is_some_and(|a| a.is_empty())), "deny-all gets no names: {v}");
+    assert_eq!(v["profile"], json!("deny-all"), "{v}");
 }

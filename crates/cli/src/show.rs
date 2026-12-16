@@ -101,6 +101,18 @@ fn profile_text(v: &Value) -> String {
     }
 }
 
+/// A sandbox's network as one word: its profiles ([`profile_text`]), then its own host names
+/// (`allow`), each after a `+`: `github+api.example.com`. A profile's name has no dot and a host
+/// name has one, so the two read apart (docs/cli.md).
+fn network_text(v: &Value) -> String {
+    let mut out = profile_text(v);
+    for n in v.get("allow").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+        out.push('+');
+        out.push_str(n);
+    }
+    out
+}
+
 fn mib(n: Option<u64>) -> Option<String> {
     n.map(|n| fmt_bytes(n * MIB))
 }
@@ -203,6 +215,9 @@ pub fn environment(e: &Value) -> String {
         if listed || dv("profile").and_then(Value::as_str).is_some() {
             add("default profile", profile_text(&Value::Object(d.clone())));
         }
+        if dv("allow").is_some_and(|a| a.as_array().is_some_and(|a| !a.is_empty())) {
+            add("default allow", names(dv("allow")).unwrap_or_default());
+        }
         if let Some(g) = names(dv("grants")) {
             add("default grants", g);
         }
@@ -247,7 +262,7 @@ pub fn sandboxes(v: &Value) -> String {
         rows.push(vec![
             s(b, "name").into(),
             s(b, "status").into(),
-            profile_text(b),
+            network_text(b),
             match (b.get("persistent").and_then(Value::as_bool) == Some(true), b.get("protected").and_then(Value::as_bool) == Some(true)) {
                 (_, true) => "protected",
                 (true, _) => "yes",
@@ -287,7 +302,10 @@ pub fn sandbox(b: &Value) -> String {
     if let Some(e) = environment_ref(b, "environment") {
         add("environment", e);
     }
-    add("profile", profile_text(b));
+    add("profile", network_text(b));
+    if let Some(a) = b.get("allow").filter(|a| a.as_array().is_some_and(|a| !a.is_empty())) {
+        add("allow", names(Some(a)).unwrap_or_default());
+    }
     if let Some(g) = names(b.get("grants")) {
         add("grants", g);
     }
@@ -368,7 +386,7 @@ pub fn stopped(b: &Value) -> String {
 
 /// `extend`, `profile`, `grants`, `resume`, `protect`, `unprotect`: the one line that changed.
 pub fn changed(b: &Value) -> String {
-    let mut parts = vec![format!("{} {}", s(b, "name"), s(b, "status")), format!("profile {}", profile_text(b))];
+    let mut parts = vec![format!("{} {}", s(b, "name"), s(b, "status")), format!("profile {}", network_text(b))];
     if let Some(g) = names(b.get("grants")) {
         parts.push(format!("grants {g}"));
     }
@@ -461,6 +479,13 @@ pub fn status(v: &Value) -> String {
         add("profile rule", s(v, "profile_rule").into());
     }
     add("profiles", dash(names(v.get("profiles"))));
+    // Whether the client may name host names of its own (`--allow`); a broker from before that
+    // sends no key, and then no line.
+    match v.get("own_hosts").and_then(Value::as_bool) {
+        Some(true) => add("own hosts", "yes".into()),
+        Some(false) => add("own hosts", "no (profiles written)".into()),
+        None => {}
+    }
     add("grants", dash(names(v.get("grants"))));
     if let Some(sets) = v.get("grant_sets").and_then(Value::as_object) {
         for (name, g) in sets {
@@ -809,10 +834,37 @@ mod tests {
         // Only `profile`, as an older broker or a list of one answers.
         let b = json!({"name": "sw-a-1", "status": "running", "profile": "github"});
         assert_eq!(profile_text(&b), "github");
+        // Own host names follow the profiles, each after a `+`, in the lines that show a sandbox.
+        let own = json!({"name": "sw-a-1", "status": "running", "profile": "github", "profiles": ["github"], "allow": ["api.example.com", "b.example.com"]});
+        assert_eq!(network_text(&own), "github+api.example.com+b.example.com");
+        assert_eq!(network_text(&json!({"profiles": ["deny-all"], "allow": ["a.example.com"]})), "deny-all+a.example.com");
+        assert_eq!(network_text(&b), "github", "a sandbox with none shows as it did");
+        assert!(changed(&own).starts_with("sw-a-1 running, profile github+api.example.com+b.example.com"), "{}", changed(&own));
+        let one = sandbox(&own);
+        assert!(one.lines().any(|l| l.starts_with("allow") && l.ends_with("api.example.com, b.example.com")), "{one}");
+        assert!(sandbox(&b).lines().all(|l| !l.starts_with("allow")), "no line for none");
+        let list = sandboxes(&json!({"sandboxes": [own]}));
+        assert!(list.contains("github+api.example.com+b.example.com"), "{list}");
+        // `status`: whether the client may name its own.
+        let st = |own: Value| status(&json!({"client": "c", "trusted": true, "profiles": ["deny-all"], "own_hosts": own, "usage": {}, "caps": {}}));
+        assert!(st(json!(true)).lines().any(|l| l.starts_with("own hosts") && l.ends_with("yes")), "{}", st(json!(true)));
+        assert!(st(json!(false)).lines().any(|l| l.starts_with("own hosts") && l.ends_with("no (profiles written)")));
+        assert!(status(&json!({"client": "c", "profiles": [], "usage": {}, "caps": {}})).lines().all(|l| !l.starts_with("own hosts")), "a broker without the key says nothing");
         assert!(changed(&b).starts_with("sw-a-1 running, profile github"));
         let e = json!({"name": "rust-base", "build": 1, "sandbox": {"profiles": ["deps-rust", "github"], "grants": []}});
         assert!(environment(&e).contains("default profile  deps-rust+github\n"), "{}", environment(&e));
         let e = json!({"name": "rust-base", "build": 1, "sandbox": {"profile": "deps-rust", "grants": []}});
         assert!(environment(&e).contains("default profile  deps-rust\n"));
+        // HS-158: the defaults' own hosts, joined by `, `, after the profile line; none, no line.
+        let e = json!({"name": "e", "build": 1, "sandbox": {"profile": "deps-rust", "allow": ["a.example.com", "b.example.com"], "grants": []}});
+        let t = environment(&e);
+        let rows: Vec<Vec<&str>> = t.lines().map(|l| l.split_whitespace().collect()).collect();
+        let at = rows.iter().position(|r| r[..2] == ["default", "profile"]).unwrap();
+        assert_eq!(rows[at + 1], ["default", "allow", "a.example.com,", "b.example.com"], "{t}");
+        let e = json!({"name": "e", "build": 1, "sandbox": {"allow": ["a.example.com"]}});
+        let t = environment(&e);
+        assert!(t.lines().any(|l| l.starts_with("default allow") && l.ends_with("  a.example.com")) && !t.contains("default profile"), "{t}");
+        let e = json!({"name": "e", "build": 1, "sandbox": {"allow": [], "grants": []}});
+        assert!(!environment(&e).contains("default allow"));
     }
 }

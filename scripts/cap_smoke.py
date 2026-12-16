@@ -140,6 +140,17 @@ Drives a running hostsided + hostside-runner across thirteen phases (the seventh
           ceiling writes no per_day, none refused for a trusted client and the 201st refused `quota` for a client without the
           key; `limits` on a create lowering one sandbox's per_minute and not its sibling's; one over the grant's, and one
           over the gateway's ceiling, refused (409) with no sandbox left; a change kept, then removed by null; the audit row.
+  Phase 14 (--trusted-client-sock with --hostside-bin; HS-157, HS-158): a client's own hosts (`allow`), from real
+          guests: status's own_hosts; a create with allow from a client without the key refused, nothing made; a
+          trusted client's sandbox on names alone lets a named host through the policy, refuses one it did not name
+          (not_allowed) and refuses a named host whose address is private (address_rule, from the container's /etc/hosts);
+          with HOSTSIDE_PROOF_REAL_NET=1 a named host reached; the audit's create row; a change without allow drops the names
+          (the proxy refuses them), one with allow opens them, the profile rows' from_allow/to_allow; a resume keeps them;
+          `hostside environment build` of a recipe with allow and no profile (stderr names the hosts before the create,
+          --json's recipe_hosts, the build's guest let through to its host and refused another, the defaults' allow); a
+          create from it stating no network gets the [sandbox] names, one stating profile deny-all none; --if-changed after
+          an edit to allow builds again; the recipe from a client without the key refused before a guest, naming the hosts;
+          `environment save --allow` by hand from it refused. Phase 10's checks take hostside's recipe_hosts key in.
   Phase 9 (--env-client-sock and --runner-image, the last thing the smoke test does): the image
           file replaced under the running runner (a new file, so a new identity): an environment
           built before it shows stale true once the sweep has read the runner's health again
@@ -5175,7 +5186,7 @@ def smoke_environment_build(sock_path, hostside_bin, image_sha256):
         obj = jline(out)
         box, on = building(err)
         # Catches: a nonzero exit, or stdout that is not the environment as the broker sent it (the PUT's answer).
-        if not check("a build succeeds: exit 0, and --json prints the environment object, with exactly the keys of the contract", rc == 0 and isinstance(obj, dict) and set(obj) == ENV_KEYS and isinstance(box, str), f"rc={rc} out={out!r} err={err!r}"):
+        if not check("a build succeeds: exit 0, and --json prints the environment object, with exactly the keys of the contract", rc == 0 and isinstance(obj, dict) and set(obj) == ENV_KEYS | {"recipe_hosts"} and obj.get("recipe_hosts") == {"build": [], "sandbox": []} and isinstance(box, str), f"rc={rc} out={out!r} err={err!r}"):
             return
         obj = obj or {}
         # Catches: a digest hostside computes differently from the page's (this one is made here, from the page, not by hostside).
@@ -5187,7 +5198,8 @@ def smoke_environment_build(sock_path, hostside_bin, image_sha256):
         st, gone = call(sock_path, "GET", f"/v1/sandboxes/{box}")
         check("the build's sandbox is gone (its disk is the environment's)", st == 404 and err_code(gone) == "broker_not_found", f"HTTP {st} {gone}")
         st, got = call(sock_path, "GET", "/v1/environments/recipe-hello")
-        check("the environment exists, and is what --json printed", st == 200 and got == obj, f"HTTP {st} {got}")
+        # The --json object is the broker's environment with hostside's own `recipe_hosts` added (HS-158).
+        check("the environment exists, and is what --json printed (less hostside's recipe_hosts)", st == 200 and got == {k: v for k, v in obj.items() if k != "recipe_hosts"}, f"HTTP {st} {got}")
         st, sb, running = boot_env("recipe-hello")
         check("a sandbox made from it boots, with the recipe's defaults (2 vCPUs, 640 MiB)", running and sb.get("vcpus") == 2 and sb.get("mem_mib") == 640, f"HTTP {st} {sb}")
         code, o, e = guest(sock_path, sb["name"], "hs90-recipe-hello; cat /work/sandbox/recipe-note.txt; test -e /work/.recipe && echo RECIPE-DIR-STILL-THERE; dpkg-query -W -f='${Status}' hs90-recipe") if running else (None, "", "no sandbox")
@@ -5233,7 +5245,7 @@ def smoke_environment_build(sock_path, hostside_bin, image_sha256):
         up = jline(out) or {}
         box, on = building(err)
         # Catches: a `from` that is not the broker's record, a made_from of another sandbox, or a build that did not start from the lower disk.
-        if not check("a recipe with `from` builds: exit 0, `from` is the lower environment and the build it copied, made_from the build's sandbox", rc == 0 and up.get("from") == {"name": "recipe-hello", "build": build2} and up.get("made_from") == box and set(up) == ENV_KEYS | {"from"}, f"rc={rc} {up} box={box} err={err!r}"):
+        if not check("a recipe with `from` builds: exit 0, `from` is the lower environment and the build it copied, made_from the build's sandbox", rc == 0 and up.get("from") == {"name": "recipe-hello", "build": build2} and up.get("made_from") == box and set(up) == ENV_KEYS | {"from", "recipe_hosts"}, f"rc={rc} {up} box={box} err={err!r}"):
             return
         check("and says on which build it built: `on recipe-hello@N`", on == f"recipe-hello@{build2}", f"on={on}")
         st, sb, running = boot_env("recipe-upper")
@@ -5299,7 +5311,7 @@ def smoke_environment_build(sock_path, hostside_bin, image_sha256):
         # Catches: a wrong exit for a failed setup, or an object that lacks a key or names the wrong step, sandbox or command.
         check(
             "a setup that exits 3: hostside exits 3, and the object has every key: outcome failed, step setup, the digest, the kept sandbox, its command (exit_code 3, finished), the output's tail, no error, no lines",
-            rc == 3 and set(o) == {"outcome", "kept", "step", "recipe", "expires_at", "command", "output_tail", "error", "lines"} and o.get("outcome") == "failed" and o.get("step") == "setup" and o.get("recipe") == bad_digest and isinstance(kept, str) and isinstance((o.get("command") or {}).get("id"), str) and (o.get("command") or {}).get("exit_code") == 3 and (o.get("command") or {}).get("status") == "finished" and o.get("error") is None and o.get("lines") == [],
+            rc == 3 and set(o) == {"outcome", "kept", "step", "recipe", "expires_at", "command", "output_tail", "error", "lines", "recipe_hosts"} and o.get("outcome") == "failed" and o.get("step") == "setup" and o.get("recipe") == bad_digest and isinstance(kept, str) and isinstance((o.get("command") or {}).get("id"), str) and (o.get("command") or {}).get("exit_code") == 3 and (o.get("command") or {}).get("status") == "finished" and o.get("error") is None and o.get("lines") == [],
             f"rc={rc} {out!r} err={err!r}",
         )
         check("its output_tail ends with the script's last line and holds the first", (o.get("output_tail") or "").endswith("last-line\n") and "first-line\n" in (o.get("output_tail") or ""), f"output_tail={o.get('output_tail')!r}")
@@ -5447,7 +5459,7 @@ def smoke_environment_build(sock_path, hostside_bin, image_sha256):
         # does not say interrupted at the setup step, or one whose fields are not the page's for a signal after the command started.
         check(
             "SIGINT once the script is running: exit 130 soon after, outcome interrupted, step setup, the sandbox kept and stopped, expires_at the sandbox's, no command or error or lines",
-            saw_marker and proc.returncode == 130 and sig_took is not None and sig_took < 60 and set(o) == {"outcome", "kept", "step", "recipe", "expires_at", "command", "output_tail", "error", "lines"} and o.get("outcome") == "interrupted" and o.get("step") == "setup" and isinstance(kept, str) and "hostside: interrupted" in err and o.get("error") is None and o.get("lines") == [] and o.get("command") is None and o.get("output_tail") is None and isinstance(o.get("expires_at"), str) and o.get("expires_at") == (sbx.get("snapshot") or {}).get("expires_at"),
+            saw_marker and proc.returncode == 130 and sig_took is not None and sig_took < 60 and set(o) == {"outcome", "kept", "step", "recipe", "expires_at", "command", "output_tail", "error", "lines", "recipe_hosts"} and o.get("outcome") == "interrupted" and o.get("step") == "setup" and isinstance(kept, str) and "hostside: interrupted" in err and o.get("error") is None and o.get("lines") == [] and o.get("command") is None and o.get("output_tail") is None and isinstance(o.get("expires_at"), str) and o.get("expires_at") == (sbx.get("snapshot") or {}).get("expires_at"),
             f"saw_marker={saw_marker} rc={proc.returncode} sig_took={sig_took} {out!r} err={err!r}",
         )
         check("and that sandbox is stopped (not left running), kept, with the environment as it was", st == 200 and sbx.get("status") == "stopped" and sbx.get("persistent") is True and env_of("recipe-hello") == hello_env, f"HTTP {st} {sbx}")
@@ -5463,6 +5475,261 @@ def smoke_environment_build(sock_path, hostside_bin, image_sha256):
         usage = status.get("usage", {}) if isinstance(status, dict) else {}
         left = count()
         check("nothing of the phase is left: no environment, no workspace, no disk in the client's usage, and no sandbox row of any state", st == 200 and usage.get("environments") == 0 and usage.get("workspaces") == 0 and usage.get("disk_bytes") == 0 and left == 0, f"HTTP {st} usage={usage} sandboxes listed={left}")
+
+
+OWN_A = "own-a.proof.example.com"      # named by the trusted client: the policy lets it through (no DNS answers it: no_answer)
+OWN_B = "own-b.proof.example.com"      # named nowhere: refused by the policy, not_allowed
+OWN_C = "own-c.proof.example.com"      # a recipe's [sandbox] name
+OWN_D = "own-d.proof.example.com"      # added to the recipe, for --if-changed
+OWN_PRIVATE = "private.proof.example.com"  # kvm_proof.sh writes it into the container's /etc/hosts at 127.0.0.1
+
+
+def smoke_own_names(trusted_sock, plain_sock, hostside_bin, broker_audit):
+    """Phase 14 (HS-157, HS-158; proposal 0014 R-76, R-78): a trusted client's own hosts (`allow`), from a real guest,
+    and a recipe's. The proof's container has no route out by default, so "reaches" is the policy's word, as Phase 1e reads it:
+    a name the policy lets through is granted, or refused after the policy (here `no_answer`: no DNS answers it); a name it
+    does not allow is `not_allowed`. A name that resolves to a private address is refused by the address rule (`address_rule`),
+    from the container's /etc/hosts. Each check says in a comment what it would catch."""
+    print(f"\n=== Phase 14: a client's own hosts (HS-157, HS-158) ({trusted_sock}) ===", flush=True)
+    real_net = os.environ.get("HOSTSIDE_PROOF_REAL_NET") == "1"
+    boxes = []
+    envs = []
+    tmp = tempfile.mkdtemp(prefix="hs158-recipes-")
+
+    def create(sock, body):
+        st, sb = call(sock, "POST", "/v1/sandboxes", body, timeout=240)
+        if isinstance(sb, dict) and isinstance(sb.get("name"), str):
+            boxes.append((sock, sb["name"]))
+        return st, sb
+
+    def count(sock):
+        st, body = call(sock, "GET", "/v1/sandboxes")
+        return len(body.get("sandboxes", [])) if st == 200 and isinstance(body, dict) else -1
+
+    def reach(name, host, before=None):
+        """(CONNECT code, the host's counts after, the detail) for one request from the guest."""
+        code, detail = compose_get(trusted_sock, name, host)
+        _, names, _ = compose_read(trusted_sock, name)
+        return code, names.get(host), detail
+
+    def let_through(name, host):
+        _, before_names, _ = compose_read(trusted_sock, name)
+        before = before_names.get(host) or (0, {})
+        code, after, detail = reach(name, host)
+        return compose_let_through(after, code, before), f"CONNECT {code} counts {after} (before {before}) {detail}"
+
+    def not_allowed(name, host):
+        _, before_names, _ = compose_read(trusted_sock, name)
+        before = compose_not_allowed(before_names.get(host)) or 0
+        code, after, detail = reach(name, host)
+        return code == 403 and compose_not_allowed(after) == before + 1 and (after or (0,))[0] == 0, f"CONNECT {code} counts {after} (not_allowed before {before}) {detail}"
+
+    def audit_rows(sandbox):
+        rb = subprocess.run([broker_audit, "--sandbox", sandbox, "--json"], capture_output=True, text=True, timeout=30)
+        rows = []
+        for line in rb.stdout.splitlines():
+            try:
+                rows.append(json.loads(line))
+            except ValueError:
+                pass
+        return rows, rb.returncode
+
+    def hs(sock, args, timeout=400):
+        p = subprocess.run([hostside_bin, "--sock", sock] + args, capture_output=True, text=True, timeout=timeout)
+        if p.returncode != 0:
+            print(f"     [hostside {' '.join(args)}: exit {p.returncode}]\n     stdout: {p.stdout!r}\n     stderr: {p.stderr!r}", flush=True)
+        return p.returncode, p.stdout, p.stderr
+
+    def building(err):
+        m = re.search(r"hostside: building \S+ in (\S+?)(?:, on \S+)?\n", err)
+        return m.group(1) if m else None
+
+    try:
+        # ---- a. Who may: the status of each client.
+        st, status = call(trusted_sock, "GET", "/v1/status")
+        st2, plain = call(plain_sock, "GET", "/v1/status")
+        # Catches: a trusted client with no profiles written told it may not, or a client without the key shown the new key.
+        check("a. status: the trusted client has own_hosts true; the client without the key has no own_hosts key",
+              st == 200 and isinstance(status, dict) and status.get("own_hosts") is True
+              and st2 == 200 and isinstance(plain, dict) and "own_hosts" not in plain,
+              f"trusted HTTP {st} own_hosts={status.get('own_hosts') if isinstance(status, dict) else status}; plain HTTP {st2} keys={sorted(plain) if isinstance(plain, dict) else plain}")
+
+        # ---- b. R-76: the same request from a client without the key is refused before a guest boots.
+        n0 = count(plain_sock)
+        st, err = create(plain_sock, {"task": "own-names-plain", "timeout_ms": 120000, "allow": [OWN_A]})
+        # Catches: a client without the key whose names are taken, ignored (a 201), or refused after a guest was made.
+        check("b. a create with allow from a client without the key: 403 broker_refused, the contract's words, and no sandbox was made",
+              st == 403 and compose_error(err) == "broker_refused" and "only a trusted client may name its own hosts" in str((err or {}).get("error", {}).get("message", "")) and count(plain_sock) == n0 >= 0,
+              f"HTTP {st} {err} count {n0} -> {count(plain_sock)}")
+
+        # ---- c. R-76: a trusted client's sandbox on names alone.
+        st, sb = create(trusted_sock, {"task": "own-names", "vcpus": 1, "timeout_ms": 600000, "allow": [OWN_PRIVATE, OWN_A.upper()]})
+        name = sb.get("name") if isinstance(sb, dict) else None
+        # Catches: names not stored as the contract says (lowercased, sorted), or names alone not on deny-all.
+        if not check("c. create {allow: [private, OWN-A upper-cased]}: 201, profiles [deny-all], allow lowercased and sorted",
+                     st == 201 and isinstance(name, str) and sb.get("profiles") == ["deny-all"] and sb.get("allow") == sorted([OWN_A, OWN_PRIVATE]),
+                     f"HTTP {st} {sb}"):
+            return
+        ok, detail = let_through(name, OWN_A)
+        # Catches: a name the sandbox named that the proxy was not given (refused not_allowed).
+        check(f"c. from the guest, {OWN_A} (named, no profile lists it): the policy lets it through", ok, detail)
+        ok, detail = not_allowed(name, OWN_B)
+        # Catches: a policy that lets everything through once names are given.
+        check(f"c. from the guest, {OWN_B} (named nowhere): CONNECT 403, not_allowed, never granted", ok, detail)
+        code, counts, detail = reach(name, OWN_PRIVATE)
+        # Catches: names that bypass the proxy's address rule (a private address reached), or a private name refused by the policy
+        # rather than by the address rule (which would not show the rule holds).
+        check(f"c. from the guest, {OWN_PRIVATE} (named, resolves to 127.0.0.1): CONNECT 403, refused address_rule once, never granted",
+              code == 403 and counts is not None and counts[0] == 0 and counts[1].get("address_rule") == 1 and "not_allowed" not in counts[1],
+              f"CONNECT {code} counts {counts} {detail}")
+        if real_net:
+            st_r, sb_r = create(trusted_sock, {"task": "own-names-real", "vcpus": 1, "timeout_ms": 300000, "allow": ["example.com"]})
+            code_r, detail_r = compose_get(trusted_sock, sb_r.get("name"), "example.com") if st_r == 201 else (None, f"HTTP {st_r} {sb_r}")
+            # Catches: a name let through by the policy that the proxy does not in fact connect to.
+            check("c. with a route out: a sandbox on allow [example.com] reaches it, CONNECT 200", code_r == 200, detail_r)
+        else:
+            print("     c. a real reach not made: it needs a route out of this container (HOSTSIDE_PROOF_REAL_NET=1)", flush=True)
+
+        # ---- d. The audit's create row carries the names.
+        rows, rc = audit_rows(name)
+        cd = [r.get("details") for r in rows if r.get("kind") == "create"]
+        # Catches: names the audit does not keep, so nobody reading it sees what was opened.
+        check("d. the audit's create row has allow [own-a, private] and profiles [deny-all]",
+              rc == 0 and len(cd) == 1 and isinstance(cd[0], dict) and cd[0].get("allow") == sorted([OWN_A, OWN_PRIVATE]) and cd[0].get("profiles") == ["deny-all"],
+              f"exit {rc} create rows {cd}")
+
+        # ---- e. A change states the whole network: a profile alone drops the names.
+        st, sb = call(trusted_sock, "PUT", f"/v1/sandboxes/{name}/profile", {"profile": "github"})
+        # Catches: a change that keeps names it did not state, or shows them after.
+        check("e. PUT profile {profile: github}: 200, profiles [github], no allow", st == 200 and isinstance(sb, dict) and sb.get("profiles") == ["github"] and "allow" not in sb, f"HTTP {st} {sb}")
+        ok, detail = not_allowed(name, OWN_A)
+        # Catches: a proxy still holding the dropped names (the row and the proxy disagree).
+        check(f"e. from the guest, {OWN_A} is now refused not_allowed", ok, detail)
+        st, sb = call(trusted_sock, "PUT", f"/v1/sandboxes/{name}/profile", {"profile": "github", "allow": [OWN_B]})
+        check("e. PUT {profile: github, allow: [own-b]}: 200, allow [own-b]", st == 200 and isinstance(sb, dict) and sb.get("allow") == [OWN_B], f"HTTP {st} {sb}")
+        ok, detail = let_through(name, OWN_B)
+        # Catches: names given in a change that never reach the proxy.
+        check(f"e. from the guest, {OWN_B} is now let through", ok, detail)
+        rows, rc = audit_rows(name)
+        ch = [r.get("details") for r in rows if r.get("kind") == "profile" and isinstance(r.get("details"), dict) and "refused" not in r["details"]]
+        # Catches: a change row that loses the names before or after.
+        check("e. the audit's two profile rows: the first has from_allow [own-a, private] and no to_allow, the second to_allow [own-b]",
+              len(ch) == 2 and ch[0].get("from_allow") == sorted([OWN_A, OWN_PRIVATE]) and "to_allow" not in ch[0] and ch[1].get("to_allow") == [OWN_B] and "from_allow" not in ch[1],
+              f"profile rows {ch}")
+
+        # ---- f. A resume keeps them.
+        st, sb = create(trusted_sock, {"task": "own-names-kept", "vcpus": 1, "timeout_ms": 600000, "persistent": True, "allow": [OWN_C]})
+        kept = sb.get("name") if isinstance(sb, dict) else None
+        st_s, _ = call(trusted_sock, "POST", f"/v1/sandboxes/{kept}/stop") if st == 201 else (0, None)
+        st_r, sb_r = call(trusted_sock, "POST", f"/v1/sandboxes/{kept}/resume", {}, timeout=240) if st_s == 200 else (0, None)
+        # Catches: names a resume does not hand the new guest's proxy, or does not keep on the row.
+        if check("f. a kept sandbox on allow [own-c], stopped and resumed: 200, still allow [own-c]", st_r == 200 and isinstance(sb_r, dict) and sb_r.get("allow") == [OWN_C], f"create HTTP {st}, stop {st_s}, resume {st_r} {sb_r}"):
+            ok, detail = let_through(kept, OWN_C)
+            check(f"f. from the resumed guest, {OWN_C} is let through", ok, detail)
+
+        # The runner's memory takes about six guests of 512 MiB: those of c to f go before the builds.
+        for sock, b in boxes:
+            safe_delete(sock, b)
+        boxes.clear()
+
+        # ---- g. R-78: an environment built from a recipe that names hosts and no profile.
+        rdir = os.path.join(tmp, "own-names")
+        setup = ("#!/bin/sh\n"
+                 f"curl -sS -m 20 -o /dev/null -w 'own-a-connect=%{{http_connect}}\\n' https://{OWN_A}/ || true\n"
+                 f"curl -sS -m 20 -o /dev/null -w 'own-b-connect=%{{http_connect}}\\n' https://{OWN_B}/ || true\n"
+                 "exit 0\n")
+        toml = (f'setup = "setup.sh"\nallow = ["{OWN_A}"]\nvcpus = 1\nmem = "512M"\ndisk = "1G"\ntimeout = "5m"\nkeep_failed = "2h"\n'
+                f'\n[sandbox]\nallow = ["{OWN_C}"]\n')
+        write_recipe(rdir, {"recipe.toml": (toml, 0o644), "setup.sh": (setup, 0o755)})
+        rc, out, err = hs(trusted_sock, ["--json", "environment", "build", "own-names", rdir])
+        envs.append("own-names")
+        try:
+            obj = json.loads(out)
+        except ValueError:
+            obj = None
+        box = building(err)
+        if isinstance(box, str):
+            boxes.append((trusted_sock, box))  # a failed build keeps its sandbox (keep_failed): deleted at the end
+        # Catches: a recipe with names and no profile refused, or a build that does not end in an environment.
+        if not check("g. `hostside environment build` of a recipe with allow and no profile: exit 0, an environment", rc == 0 and isinstance(obj, dict) and obj.get("name") == "own-names" and isinstance(box, str), f"rc={rc} out={out!r} err={err!r}"):
+            return
+        line_b = f"hostside: the build opens these hosts beside its profiles: {OWN_A}"
+        line_s = f"hostside: sandboxes made from it open these hosts beside their profiles: {OWN_C}"
+        at_b, at_s, at_create = err.find(line_b), err.find(line_s), err.find("hostside: building ")
+        # Catches: hosts a person adopts without being told, or told only after the guest was made.
+        check("g. stderr names the build's hosts and the sandboxes' hosts, both before the create's `building` line",
+              0 <= at_b < at_create and 0 <= at_s < at_create, f"err={err!r}")
+        # Catches: a --json answer without the recipe's hosts, or with the build sandbox's network in their place.
+        check("g. --json carries recipe_hosts {build: [own-a], sandbox: [own-c]}, and the environment's defaults allow [own-c]",
+              obj.get("recipe_hosts") == {"build": [OWN_A], "sandbox": [OWN_C]} and (obj.get("sandbox") or {}).get("allow") == [OWN_C],
+              f"recipe_hosts={obj.get('recipe_hosts')} sandbox={obj.get('sandbox')}")
+        # The build's sandbox is deleted (its disk is the environment's); its last session's counts are served until its logs_until.
+        st, net = network_of(trusted_sock, box)
+        names = net.get("names") if isinstance(net, dict) else None
+        a_counts = names.get(OWN_A) if isinstance(names, dict) else None
+        b_counts = names.get(OWN_B) if isinstance(names, dict) else None
+        # Catches: a build that never had its recipe's host (refused not_allowed), or one that reached a host the recipe did not list.
+        check("g. the build's guest asked for own-a, let through by the policy (not not_allowed), and own-b, refused not_allowed",
+              st == 200 and isinstance(a_counts, dict) and a_counts.get("refused", {}).get("not_allowed", 0) == 0
+              and (a_counts.get("granted", 0) + sum(a_counts.get("refused", {}).values())) >= 1
+              and isinstance(b_counts, dict) and b_counts.get("refused", {}).get("not_allowed", 0) >= 1 and b_counts.get("granted", 0) == 0,
+              f"HTTP {st} own-a {a_counts} own-b {b_counts} (setup printed: {[l for l in err.splitlines() if 'connect=' in l]})")
+
+        # ---- h. Sandboxes made from it: the defaults' network, whole or not at all.
+        st, sb = create(trusted_sock, {"source": {"environment": "own-names"}, "persistent": False, "timeout_ms": 300000})
+        made = sb.get("name") if isinstance(sb, dict) else None
+        # Catches: a create stating no network that does not take the [sandbox] names.
+        if check("h. a create from it stating no network: 201, profiles [deny-all], allow [own-c]", st == 201 and sb.get("profiles") == ["deny-all"] and sb.get("allow") == [OWN_C], f"HTTP {st} {sb}"):
+            ok, detail = let_through(made, OWN_C)
+            check(f"h. from that guest, {OWN_C} is let through", ok, detail)
+            ok, detail = not_allowed(made, OWN_A)
+            # Catches: the build's names leaking into the sandboxes made from it.
+            check(f"h. from that guest, {OWN_A} (the build's, not the defaults') is refused not_allowed", ok, detail)
+        st, sb = create(trusted_sock, {"source": {"environment": "own-names"}, "persistent": False, "timeout_ms": 300000, "profile": "deny-all"})
+        made2 = sb.get("name") if isinstance(sb, dict) else None
+        # Catches: defaults' names taken beside a network the create stated (the group not taken whole or not at all).
+        if check("h. a create from it stating profile deny-all: 201, no allow", st == 201 and sb.get("profiles") == ["deny-all"] and "allow" not in sb, f"HTTP {st} {sb}"):
+            ok, detail = not_allowed(made2, OWN_C)
+            check(f"h. from that guest, {OWN_C} is refused not_allowed: it reaches nothing", ok, detail)
+
+        for sock, b in boxes:
+            safe_delete(sock, b)
+        boxes.clear()
+
+        # ---- i. --if-changed builds again after an edit to the list.
+        rc, out, err = hs(trusted_sock, ["environment", "build", "own-names", rdir, "--if-changed"])
+        check("i. --if-changed with the recipe as it was: unchanged", rc == 0 and out.endswith("unchanged\n"), f"rc={rc} out={out!r}")
+        write_recipe(rdir, {"recipe.toml": (toml.replace(f'allow = ["{OWN_A}"]', f'allow = ["{OWN_A}", "{OWN_D}"]', 1), 0o644)})
+        rc, out, err = hs(trusted_sock, ["--json", "environment", "build", "own-names", rdir, "--if-changed"])
+        try:
+            obj2 = json.loads(out)
+        except ValueError:
+            obj2 = None
+        for kept in (building(err), (obj2 or {}).get("kept") if isinstance(obj2, dict) else None):
+            if isinstance(kept, str):
+                boxes.append((trusted_sock, kept))
+        # Catches: a list edit the digest does not see, so a routine --if-changed keeps the old network.
+        check("i. after adding own-d to allow, --if-changed builds again: a higher build, recipe_hosts.build [own-a, own-d]",
+              rc == 0 and isinstance(obj2, dict) and isinstance(obj2.get("build"), int) and obj2["build"] > obj.get("build", 0)
+              and obj2.get("recipe_hosts", {}).get("build") == [OWN_A, OWN_D], f"rc={rc} out={out!r} err={err[-600:]!r}")
+
+        # ---- j. R-78: the same recipe from a client without the key is refused before a guest boots, naming the hosts.
+        n0 = count(plain_sock)
+        rc, out, err = hs(plain_sock, ["environment", "build", "own-names-plain", rdir])
+        # Catches: a client without the key that gets a build started, or a refusal that does not say which hosts.
+        check("j. the recipe built by a client without the key: exit 1, the check names the hosts, no sandbox made",
+              rc == 1 and "may not name its own hosts" in err and "a profile from the operator that allows them would do" in err and OWN_A in err and OWN_C in err and "hostside: building" not in err and count(plain_sock) == n0 >= 0,
+              f"rc={rc} err={err!r} count {n0} -> {count(plain_sock)}")
+        rc, out, err = hs(plain_sock, ["environment", "save", "own-names-plain", "sw-none-1", "--allow", OWN_A])
+        # Catches: an environment's names taken from a client without the key when it calls the PUT by hand.
+        check("j. `environment save --allow` by hand from a client without the key: exit 1, broker_refused",
+              rc == 1 and "broker_refused" in err, f"rc={rc} err={err!r}")
+    finally:
+        for sock, b in boxes:
+            safe_delete(sock, b)
+        for e in envs:
+            safe_delete_env(trusted_sock, e)
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def find_key(doc, key):
@@ -5572,6 +5839,8 @@ def main():
             print("ERROR: --trusted-cap-client-sock also needs --cap-client-sock and --broker-audit", file=sys.stderr)
             sys.exit(2)
         smoke_sandbox_limits(args.trusted_cap_client_sock, args.cap_client_sock, args.broker_audit)
+    if args.trusted_client_sock and args.hostside_bin:
+        smoke_own_names(args.trusted_client_sock, args.sock, args.hostside_bin, args.broker_audit)
     if args.env_client_sock:
         # The last of all: it replaces the image every later boot would use.
         smoke_environments_stale(args.env_client_sock, args.runner_image, args.image_sha256, args.env_stale_wait_secs)

@@ -17,6 +17,8 @@
 //! [`FRAME_MAX`] whole; a longer one, or a zero one, is a fault of the
 //! connection ([`Bad`]).
 
+pub mod names;
+
 use std::io::{self, Write};
 
 /// The most bytes in one frame, type byte included.

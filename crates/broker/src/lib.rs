@@ -863,8 +863,8 @@ impl App {
     /// does; so does a list that now counts as deny-all (a profile since removed
     /// from config, one that now stands alone): its running proxy keeps the
     /// names it was given until a call hands it others.
-    pub(crate) fn off_deny_all(&self, client: &str, stored: &str) -> bool {
-        profiles::now(&self.cfg, client, stored).off_deny_all()
+    pub(crate) fn off_deny_all(&self, client: &str, stored: &str, allow: Option<&str>) -> bool {
+        profiles::now(&self.cfg, client, stored, allow).off_deny_all()
     }
 
     pub(crate) fn client_has_caps(&self, client: &str) -> bool {
@@ -882,8 +882,9 @@ impl App {
     /// running off deny-all: the state `hostside_tainted_open` counts.
     /// One line as it enters that state, with names and profiles only (a list
     /// joined by `+`).
-    pub(crate) fn tainted_open(&self, client: &str, sandbox: &str, list: &[String], how: &str) {
-        let profile = profiles::joined(list);
+    pub(crate) fn tainted_open(&self, client: &str, sandbox: &str, list: &[String], names: &[String], how: &str) {
+        // The profiles, then the sandbox's own names (host names, not secrets).
+        let profile = profiles::network_text(list, names);
         warn!(client = %client, sandbox = %sandbox, profile = %profile, how, "a tainted sandbox is running off deny-all");
     }
 

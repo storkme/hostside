@@ -86,7 +86,7 @@ const TABLE: &[(&str, Io)] = &[
     (
         "status",
         Io {
-            human: "your client as `key  value` lines: budget, profile rule, profiles, grants, grant sets, caps and usage",
+            human: "your client as `key  value` lines: budget, profile rule, profiles, own hosts, grants, grant sets, caps and usage",
             json: "GET /v1/status: the broker's JSON as it came",
             ends: ORDINARY,
         },
@@ -94,7 +94,7 @@ const TABLE: &[(&str, Io)] = &[
     (
         "ls",
         Io {
-            human: "a table of your sandboxes (name, status, profile (several joined by `+`), kept, vcpus, memory, disk, expiry, task), or `no sandboxes`; with -q, the names alone, one per line",
+            human: "a table of your sandboxes (name, status, profile (several joined by `+`, then its own host names, each after a `+`), kept, vcpus, memory, disk, expiry, task), or `no sandboxes`; with -q, the names alone, one per line",
             json: "GET /v1/sandboxes: the broker's JSON as it came",
             ends: ORDINARY,
         },
@@ -102,7 +102,7 @@ const TABLE: &[(&str, Io)] = &[
     (
         "show",
         Io {
-            human: "one sandbox as `key  value` lines: sizes, profile (several joined by `+`), grants, times, its kept workspace",
+            human: "one sandbox as `key  value` lines: sizes, profile (several joined by `+`, then its own host names, each after a `+`), grants, times, its kept workspace",
             json: "GET /v1/sandboxes/BOX: the broker's JSON as it came",
             ends: ORDINARY,
         },
@@ -169,7 +169,7 @@ const TABLE: &[(&str, Io)] = &[
     (
         "profile",
         Io {
-            human: "one line: `BOX status, profile P, grants G, expires in T` (P is several profiles joined by `+` when there are several)",
+            human: "one line: `BOX status, profile P, grants G, expires in T` (P is several profiles joined by `+` when there are several, then its own host names, each after a `+`)",
             json: "the sandbox's JSON as the broker answered it",
             ends: ORDINARY,
         },
@@ -177,7 +177,7 @@ const TABLE: &[(&str, Io)] = &[
     (
         "grants",
         Io {
-            human: "one line: `BOX status, profile P, grants G, expires in T` (P is several profiles joined by `+` when there are several)",
+            human: "one line: `BOX status, profile P, grants G, expires in T` (P is several profiles joined by `+` when there are several, then its own host names, each after a `+`)",
             json: "the sandbox's JSON as the broker answered it",
             ends: ORDINARY,
         },
@@ -185,7 +185,7 @@ const TABLE: &[(&str, Io)] = &[
     (
         "extend",
         Io {
-            human: "one line: `BOX status, profile P, grants G, expires in T` (P is several profiles joined by `+` when there are several)",
+            human: "one line: `BOX status, profile P, grants G, expires in T` (P is several profiles joined by `+` when there are several, then its own host names, each after a `+`)",
             json: "the sandbox's JSON as the broker answered it",
             ends: ORDINARY,
         },
@@ -193,7 +193,7 @@ const TABLE: &[(&str, Io)] = &[
     (
         "resume",
         Io {
-            human: "one line: `BOX status, profile P, grants G, expires in T` (P is several profiles joined by `+` when there are several)",
+            human: "one line: `BOX status, profile P, grants G, expires in T` (P is several profiles joined by `+` when there are several, then its own host names, each after a `+`)",
             json: "the sandbox's JSON as the broker answered it",
             ends: ORDINARY,
         },
@@ -201,7 +201,7 @@ const TABLE: &[(&str, Io)] = &[
     (
         "protect",
         Io {
-            human: "one line: `BOX status, profile P, protected` (P is several profiles joined by `+` when there are several)",
+            human: "one line: `BOX status, profile P, protected` (P is several profiles joined by `+` when there are several, then its own host names, each after a `+`)",
             json: "the sandbox's JSON as the broker answered it",
             ends: ORDINARY,
         },
@@ -209,7 +209,7 @@ const TABLE: &[(&str, Io)] = &[
     (
         "unprotect",
         Io {
-            human: "one line: `BOX status, profile P` (P is several profiles joined by `+` when there are several)",
+            human: "one line: `BOX status, profile P` (P is several profiles joined by `+` when there are several, then its own host names, each after a `+`)",
             json: "the sandbox's JSON as the broker answered it",
             ends: ORDINARY,
         },
@@ -243,7 +243,7 @@ const TABLE: &[(&str, Io)] = &[
         "environment build",
         Io {
             human: "stdout: one line, the environment's name, its build and `made`, `replaced` or `unchanged` (`rust-web  build 8  made`); stderr: hostside's lines and the script's output",
-            json: "on success the environment as the broker sent it; on a failure one object with every key (outcome, kept, step, recipe, expires_at, command, output_tail, error, lines)",
+            json: "on success the environment as the broker sent it, with one key of hostside's own added, recipe_hosts; on a failure one object with every key (outcome, kept, step, recipe, expires_at, command, output_tail, error, lines, recipe_hosts)",
             ends: &[
                 (Code(0), "made, replaced, or with --if-changed unchanged"),
                 (Code(1), "a check of the build failed, or the broker is too old; the broker refused, or did not answer, before the save (a sandbox made is kept and named, or said gone)"),
@@ -265,7 +265,7 @@ const TABLE: &[(&str, Io)] = &[
     (
         "environment show",
         Io {
-            human: "one environment as `key  value` lines: build, built, made from, built on, base image, recipe, disk, stale, and one line per default (`default profile  P`, P several profiles joined by `+` when there are several)",
+            human: "one environment as `key  value` lines: build, built, made from, built on, base image, recipe, disk, stale, and one line per default (`default profile  P`, P several profiles joined by `+` when there are several; `default allow  H`, its own host names joined by `, `)",
             json: "GET /v1/environments/NAME: the broker's JSON as it came",
             ends: ORDINARY,
         },

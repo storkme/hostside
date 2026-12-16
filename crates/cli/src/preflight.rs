@@ -4,7 +4,7 @@
 //! Lines are without their `hostside: `.
 
 use crate::api::fields;
-use crate::recipe::{Defaults, Profiles, Recipe};
+use crate::recipe::{Defaults, Profiles, Recipe, ALLOW_KEY};
 use crate::units::{fmt_bytes, fmt_ms, MIB};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -157,6 +157,18 @@ pub fn check(r: &Recipe, name: &str, f: &Facts) -> Verdict {
             v.problems.push(format!("the recipe directory packs to {}, over your upload cap ({})", fmt_bytes(f.packed_bytes), fmt_bytes(cap)));
         }
     }
+    // 10. A recipe that lists `allow`, at either level, is from a client that may name its own
+    // hosts (`own_hosts` in its status, HS-157). Anything but `true` (a broker without the
+    // key included) refuses, one line for each key, naming the hosts.
+    if st.get("own_hosts").and_then(Value::as_bool) != Some(true) {
+        let mut refuse = |key: &str, hosts: &[String]| {
+            if !hosts.is_empty() {
+                bad(&mut v, key, format!("your client may not name its own hosts ({}); a profile from the operator that allows them would do", hosts.join(", ")));
+            }
+        };
+        refuse(ALLOW_KEY, &r.allow);
+        refuse(&format!("sandbox.{ALLOW_KEY}"), r.sandbox.allow.as_deref().unwrap_or_default());
+    }
     v
 }
 
@@ -234,6 +246,7 @@ mod tests {
         Recipe {
             setup: "setup.sh".into(),
             profile: "deps-rust".into(),
+            allow: Vec::new(),
             grant_set: None,
             from: None,
             vcpus: None,
@@ -251,6 +264,42 @@ mod tests {
 
     fn lines(r: &Recipe, st: &Value) -> Vec<String> {
         run(r, st, None, None, 0).problems
+    }
+
+    /// HS-158: a recipe's `allow` needs a client that may name its own hosts, one line a key.
+    #[test]
+    fn a_recipe_that_lists_hosts_needs_own_hosts() {
+        let mut st = status();
+        let mut r = recipe();
+        // None listed: nothing is asked of the status, whatever it says.
+        assert!(lines(&r, &st).is_empty());
+        r.allow = vec!["index.crates.io".into(), "static.crates.io".into()];
+        r.sandbox.allow = Some(vec!["api.example.com".into()]);
+        let refused = vec![
+            "recipe.toml: allow: your client may not name its own hosts (index.crates.io, static.crates.io); a profile from the operator that allows them would do".to_string(),
+            "recipe.toml: sandbox.allow: your client may not name its own hosts (api.example.com); a profile from the operator that allows them would do".to_string(),
+        ];
+        // The key missing (an older broker), false (profiles written), and not a boolean.
+        assert_eq!(lines(&r, &st), refused, "no key");
+        for no in [json!(false), json!(null), json!("yes")] {
+            st["own_hosts"] = no;
+            assert_eq!(lines(&r, &st), refused);
+        }
+        st["own_hosts"] = json!(true);
+        assert!(lines(&r, &st).is_empty());
+        // One level alone is one line.
+        st["own_hosts"] = json!(false);
+        r.sandbox.allow = None;
+        assert_eq!(lines(&r, &st), refused[..1]);
+        r.allow.clear();
+        r.sandbox.allow = Some(vec!["api.example.com".into()]);
+        assert_eq!(lines(&r, &st), refused[1..]);
+        // `allow` alone: no profile named, none looked up.
+        r.profile = Profiles::default();
+        r.allow = vec!["index.crates.io".into()];
+        r.sandbox.allow = None;
+        st["own_hosts"] = json!(true);
+        assert!(lines(&r, &st).is_empty());
     }
 
     #[test]

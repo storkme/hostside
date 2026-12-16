@@ -773,6 +773,13 @@ impl ClientCfg {
         (!self.trusted || self.written.widen).then_some(self.widen)
     }
 
+    /// May this client name host names of its own (`allow`, SPEC.md, *A client's own hosts*)?
+    /// A trusted client whose config does not write `profiles`. The one place the condition is
+    /// written: a written `profiles` is the operator's bound.
+    pub fn may_name_own(&self) -> bool {
+        self.trusted && !self.written.profiles
+    }
+
     /// `deny-all` always exists; everything else comes from config.
     pub fn profile(&self, name: &str) -> Option<Profile> {
         if name == "deny-all" {
@@ -941,6 +948,7 @@ impl Config {
             let names: Vec<&str> = a.profiles.keys().map(String::as_str).collect();
             format!("profiles every one but allow-all ({})", if names.is_empty() { "none".to_string() } else { names.join(", ") })
         });
+        parts.push(if a.may_name_own() { "own hosts yes".to_string() } else { "own hosts no (profiles written)".to_string() });
         parts.push(match a.widen_rule() {
             None => "widen not judged".to_string(),
             Some(Widen::TightenOnly) => "widen tighten-only (written)".to_string(),
@@ -1311,11 +1319,10 @@ impl TryFrom<RawProfile> for Profile {
                 let mut set = BTreeSet::new();
                 for d in list {
                     let d = d.to_ascii_lowercase();
-                    let ok = !d.is_empty()
-                        && d.bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b".-*".contains(&b));
-                    if !ok {
-                        return Err(format!("bad domain {d:?}"));
+                    // The one entry rule, the runner's (HS-157): an entry it would refuse
+                    // is refused at load, not at every create.
+                    if let Some(why) = entry_fault(&d) {
+                        return Err(format!("bad domain {d:?} ({why})"));
                     }
                     set.insert(d);
                 }
@@ -1326,6 +1333,13 @@ impl TryFrom<RawProfile> for Profile {
             ),
         }
     }
+}
+
+/// Why a host-name entry is off the rule the runner holds every policy entry to (`None`: it is
+/// one): a profile's `allow` entry (lowercased first) and a client's own names (`allow`, HS-157)
+/// are judged by this one function, so the two cannot drift. The word is closed.
+pub fn entry_fault(lowercased: &str) -> Option<&'static str> {
+    hostside_frame::names::name_fault(lowercased)
 }
 
 impl Profile {

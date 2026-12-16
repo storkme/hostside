@@ -164,6 +164,10 @@ const ADDED: &[(&str, &str, &str)] = &[
     ("sandboxes", "environment", "TEXT"),
     ("sandboxes", "environment_build", "INTEGER"),
     ("sandboxes", "grant_limits", "TEXT"),
+    // A sandbox's own host names (HS-157): a JSON array, NULL for none.
+    ("sandboxes", "names", "TEXT"),
+    // An environment's kept names: its build sandbox's last, judged at the PUT (HS-157).
+    ("environments", "names", "TEXT"),
     ("commands", "status", "TEXT"),
     ("commands", "started_ms", "INTEGER"),
     ("commands", "ended_ms", "INTEGER"),
@@ -192,6 +196,8 @@ pub struct Row {
     pub task: Option<String>,
     pub session_id: Option<String>,
     pub profile: String,
+    /// The sandbox's own host names (HS-157; the column `names`, the key `allow`): a JSON array; NULL for none ([`crate::profiles::decode_names`]).
+    pub allow: Option<String>,
     pub persistent: bool,
     pub vcpus: i64,
     pub created: i64,
@@ -295,7 +301,7 @@ const COLS: &str = "id, name, agent, task, session_id, profile, persistent, vcpu
                     status, net_since, net_warned, delete_warned, reminded, snapshot_size, \
                     snapshot_expires, cwd, expires_ms, started_ms, tainted, vm_id, runner, timeout_ms, \
                     env, mem_mb, disk_mb, snapshot_expiry_ms, work, grants, cap_enabled, revoked, held, logs_until, grant_scopes, protected, \
-                    environment, environment_build, grant_limits";
+                    environment, environment_build, grant_limits, names";
 
 fn row(r: &SqlRow) -> rusqlite::Result<Row> {
     Ok(Row {
@@ -338,6 +344,7 @@ fn row(r: &SqlRow) -> rusqlite::Result<Row> {
         environment: r.get(36)?,
         environment_build: r.get(37)?,
         grant_limits: r.get(38)?,
+        allow: r.get(39)?,
     })
 }
 
@@ -369,6 +376,8 @@ pub struct Env {
     /// The build sandbox's profile and grants at the `PUT`: what a create from it is judged
     /// against, as a `source.from` create against its source.
     pub profile: String,
+    /// The build sandbox's own names at the `PUT` (a JSON array; NULL for none), kept as its profile is.
+    pub allow: Option<String>,
     pub grants: Option<String>,
     pub grant_scopes: Option<String>,
     pub tainted: bool,
@@ -418,7 +427,7 @@ impl Env {
 
 const ECOLS: &str = "id, client, name, runner, vm_id, build, built_ms, made_from, from_name, from_build, base, \
                      recipe, disk_mb, disk_used_bytes, defaults, profile, grants, grant_scopes, tainted, logs_until, \
-                     last_create_ms";
+                     last_create_ms, names";
 
 fn env_row(r: &SqlRow) -> rusqlite::Result<Env> {
     Ok(Env {
@@ -443,6 +452,7 @@ fn env_row(r: &SqlRow) -> rusqlite::Result<Env> {
         tainted: r.get(18)?,
         logs_until: r.get(19)?,
         last_create_ms: r.get(20)?,
+        allow: r.get(21)?,
     })
 }
 
@@ -478,6 +488,7 @@ pub struct NewEnv {
     pub disk_used_bytes: Option<i64>,
     pub defaults: String,
     pub profile: String,
+    pub allow: Option<String>,
     pub grants: Option<String>,
     pub grant_scopes: Option<String>,
     pub tainted: bool,
@@ -734,6 +745,7 @@ impl Db {
         task: Option<&str>,
         session_id: &str,
         profile: &str,
+        allow: Option<&str>,
         persistent: bool,
         vcpus: i64,
         now: i64,
@@ -754,10 +766,10 @@ impl Db {
         let env: Option<&str> = (env != "{}").then_some(env);
         self.conn.execute(
             "INSERT INTO sandboxes (agent, task, session_id, profile, persistent, vcpus, created, last_used, status, reminded,
-                                    vm_id, runner, timeout_ms, env, mem_mb, disk_mb, snapshot_expiry_ms, grants, cap_enabled, revoked)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, 'starting', ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                                    vm_id, runner, timeout_ms, env, mem_mb, disk_mb, snapshot_expiry_ms, grants, cap_enabled, revoked, names)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, 'starting', ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             params![client, task, session_id, profile, persistent, vcpus, now, vm_id, runner, timeout_ms, env,
-                    mem_mb, disk_mb, snapshot_expiry_ms, grants_json, cap_enabled, revoked],
+                    mem_mb, disk_mb, snapshot_expiry_ms, grants_json, cap_enabled, revoked, allow],
         )?;
         let id = self.conn.last_insert_rowid();
         let name = format!("sw-{client}-{id}");
@@ -1182,8 +1194,8 @@ impl Db {
         self.conn.execute(
             "INSERT INTO environments (client, name, runner, vm_id, build, built_ms, made_from, from_name, from_build,
                                        base, recipe, disk_mb, disk_used_bytes, defaults, profile, grants, grant_scopes,
-                                       tainted, logs_until, last_create_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, NULL)
+                                       tainted, logs_until, last_create_ms, names)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, NULL, ?20)
              ON CONFLICT (client, name) DO UPDATE SET
                  runner = excluded.runner, vm_id = excluded.vm_id, build = excluded.build,
                  built_ms = excluded.built_ms, made_from = excluded.made_from, from_name = excluded.from_name,
@@ -1191,11 +1203,11 @@ impl Db {
                  disk_mb = excluded.disk_mb, disk_used_bytes = excluded.disk_used_bytes,
                  defaults = excluded.defaults, profile = excluded.profile, grants = excluded.grants,
                  grant_scopes = excluded.grant_scopes, tainted = excluded.tainted,
-                 logs_until = excluded.logs_until, last_create_ms = NULL",
+                 logs_until = excluded.logs_until, last_create_ms = NULL, names = excluded.names",
             params![
                 new.client, new.name, new.runner, new.vm_id, build, new.built_ms, new.made_from, new.from_name,
                 new.from_build, new.base, new.recipe, new.disk_mb, new.disk_used_bytes, new.defaults, new.profile,
-                new.grants, new.grant_scopes, new.tainted, logs_until
+                new.grants, new.grant_scopes, new.tainted, logs_until, new.allow
             ],
         )?;
         if let Some(old) = &old {
@@ -1579,7 +1591,7 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
     /// A build sandbox as a `PUT` finds one: kept and stopped.
     fn stopped_sandbox(db: &Db, n: i64) -> i64 {
         let id = db
-            .insert_starting("assistant", None, &format!("s-{n}"), "deny-all", true, 1, 0, &format!("v-x-{n}"), "r", 1000, "{}", 1024, 2048, 0, &[], false, false)
+            .insert_starting("assistant", None, &format!("s-{n}"), "deny-all", None, true, 1, 0, &format!("v-x-{n}"), "r", 1000, "{}", 1024, 2048, 0, &[], false, false)
             .unwrap()
             .0;
         db.conn.execute("UPDATE sandboxes SET status = 'stopped' WHERE id = ?1", params![id]).unwrap();
@@ -1602,6 +1614,7 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
             disk_used_bytes: Some(7),
             defaults: "{}".into(),
             profile: "deny-all".into(),
+            allow: None,
             grants: Some("[]".into()),
             grant_scopes: None,
             tainted: false,
@@ -1679,6 +1692,7 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
             None,
             "s-3",
             "deny-all",
+            None,
             false,
             1,
             0,
@@ -1750,7 +1764,7 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
         assert!(!db.wal_owed.load(Relaxed), "a fresh open truncates");
         let tag = db.tag();
         let (id, _) = db
-            .insert_starting("bot", None, "s-1", "deny-all", false, 1, crate::now(), &format!("v-{tag}-1"), "r", 60000, r#"{"PROBE":"wal-owed-value"}"#, 512, 2048, 0, &[], false, false)
+            .insert_starting("bot", None, "s-1", "deny-all", None, false, 1, crate::now(), &format!("v-{tag}-1"), "r", 60000, r#"{"PROBE":"wal-owed-value"}"#, 512, 2048, 0, &[], false, false)
             .unwrap();
         let reader = Connection::open(&path).unwrap();
         reader.execute_batch("BEGIN").unwrap();
@@ -1791,7 +1805,7 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
         let now = crate::now();
         let seven = |client: &str, persistent: bool| {
             let (_, name) = db
-                .insert_starting(client, None, "s-1", "deny-all", persistent, 1, now, &format!("v-{tag}-{client}"), "r", 60000, "{}", 1024, 2048, 604800000, &[], false, false)
+                .insert_starting(client, None, "s-1", "deny-all", None, persistent, 1, now, &format!("v-{tag}-{client}"), "r", 60000, "{}", 1024, 2048, 604800000, &[], false, false)
                 .unwrap();
             db.conn
                 .execute(
@@ -1805,7 +1819,7 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
         let implicit = seven("assistant", true);
         let asked = seven("bot", true);
         let (_, plain) = db
-            .insert_starting("assistant", None, "s-2", "deny-all", false, 1, now, &format!("v-{tag}-np"), "r", 60000, "{}", 1024, 2048, 604800000, &[], false, false)
+            .insert_starting("assistant", None, "s-2", "deny-all", None, false, 1, now, &format!("v-{tag}-np"), "r", 60000, "{}", 1024, 2048, 604800000, &[], false, false)
             .unwrap();
         // An explicit ask under the old clamp: three days, kept.
         db.conn

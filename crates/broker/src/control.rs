@@ -175,7 +175,7 @@ fn controlled(r: &Row) -> Value {
         "net_since": r.net_since.map(rfc3339),
     });
     // The stored list, by the key rule (SPEC.md, *Profiles that compose*).
-    profiles::with_keys(o, &profiles::decode(&r.profile))
+    profiles::with_keys(o, &profiles::decode(&r.profile), &profiles::decode_names(r.allow.as_deref()))
 }
 
 /// A live revoke: the running guest's `hostside-proxy` slammed to deny-all (which
@@ -208,6 +208,7 @@ async fn revoke(app: &Arc<App>, name: &str, body: Body) -> Result<Response, Brok
 /// The running half of a revoke.
 async fn revoke_running(app: &Arc<App>, row: &Row) -> Result<Response, BrokerError> {
     let prev = row.profile.clone();
+    let prev_allow = row.allow.clone();
     let prev_grants = row.grant_names();
     let vm_id = row.vm_id.as_deref().unwrap_or("");
     let runner = row.runner.as_deref().and_then(|r| app.runners_map().get(r));
@@ -237,14 +238,14 @@ async fn revoke_running(app: &Arc<App>, row: &Row) -> Result<Response, BrokerErr
     };
     if cut_net && cut_caps {
         set_revoked(app, row)?;
-        let changed = prev != "deny-all" || !prev_grants.is_empty() || !row.revoked;
+        let changed = prev != "deny-all" || prev_allow.is_some() || !prev_grants.is_empty() || !row.revoked;
         if changed {
             app.audit(
                 &row.client,
                 Some(&row.name),
                 kind::PROFILE,
                 None,
-                revoked_to_deny_all(&prev),
+                revoked_to_deny_all(&prev, prev_allow.as_deref()),
             );
         }
         if !prev_grants.is_empty() {
@@ -256,7 +257,7 @@ async fn revoke_running(app: &Arc<App>, row: &Row) -> Result<Response, BrokerErr
                 json!({"from": prev_grants, "to": [], "by": "control"}),
             );
         }
-        if prev != "deny-all" {
+        if prev != "deny-all" || prev_allow.is_some() {
             let body = json!({"type": "done", "action": "cut_network", "sandbox": row.name, "by": "control"});
             app.notice(&row.client, deny_all_keys(body));
         } else if !prev_grants.is_empty() {
@@ -306,17 +307,18 @@ async fn revoke_running(app: &Arc<App>, row: &Row) -> Result<Response, BrokerErr
 /// next resume boots shut. One already closed is a no-op, whatever the state was.
 async fn revoke_stopped(app: &Arc<App>, row: &Row) -> Result<Response, BrokerError> {
     let prev = row.profile.clone();
+    let prev_allow = row.allow.clone();
     let prev_grants = row.grant_names();
-    let changed = prev != "deny-all" || !prev_grants.is_empty() || !row.revoked;
+    let changed = prev != "deny-all" || prev_allow.is_some() || !prev_grants.is_empty() || !row.revoked;
     if changed {
         set_revoked(app, row)?;
-        if prev != "deny-all" {
+        if prev != "deny-all" || prev_allow.is_some() {
             app.audit(
                 &row.client,
                 Some(&row.name),
                 kind::PROFILE,
                 None,
-                revoked_to_deny_all(&prev),
+                revoked_to_deny_all(&prev, prev_allow.as_deref()),
             );
         }
         if !prev_grants.is_empty() {
@@ -340,13 +342,13 @@ async fn revoke_stopped(app: &Arc<App>, row: &Row) -> Result<Response, BrokerErr
 /// A revoke's answer and notice name `deny-all`, the list the sandbox is on after it, by the
 /// key rule (SPEC.md, *Profiles that compose*).
 fn deny_all_keys(o: Value) -> Value {
-    profiles::with_keys(o, &["deny-all".to_string()])
+    profiles::with_keys(o, &["deny-all".to_string()], &[])
 }
 
 /// A revoke's audit of the profile change: the stored list before, `deny-all` after, by the
 /// key rule, and `by: "control"`.
-fn revoked_to_deny_all(prev: &str) -> Value {
-    let mut d = profiles::change_keys(&profiles::decode(prev), &["deny-all".to_string()]);
+fn revoked_to_deny_all(prev: &str, prev_allow: Option<&str>) -> Value {
+    let mut d = profiles::change_keys(&profiles::decode(prev), &profiles::decode_names(prev_allow), &["deny-all".to_string()], &[]);
     d.insert("by".into(), json!("control"));
     Value::Object(d)
 }
@@ -578,7 +580,7 @@ fn is_deleted(row: &Row) -> BrokerError {
 fn set_revoked(app: &App, row: &Row) -> Result<(), BrokerError> {
     let db = app.db();
     db.conn.execute(
-        "UPDATE sandboxes SET profile = 'deny-all', net_since = NULL, net_warned = 0, revoked = 1 WHERE id = ?1",
+        "UPDATE sandboxes SET profile = 'deny-all', names = NULL, net_since = NULL, net_warned = 0, revoked = 1 WHERE id = ?1",
         params![row.id],
     )?;
     db.set_grants(row.id, &[])?;
@@ -823,7 +825,13 @@ fn ls_table(v: &Value) -> String {
                 clean(if r.get("client").is_some() { &r["client"] } else { &r["agent"] }),
                 clean(&r["name"]),
                 clean(&r["status"]),
-                crate::admin::clean(&profiles::shown(r, "profiles", "profile").unwrap_or_else(|| "-".into())),
+                crate::admin::clean(&{
+                    let mut shown = profiles::shown(r, "profiles", "profile").unwrap_or_else(|| "-".into());
+                    for n in r.get("allow").and_then(Value::as_array).into_iter().flatten() {
+                        shown += &format!("+{}", n.as_str().unwrap_or("?"));
+                    }
+                    shown
+                }),
                 flag(&r["persistent"]).into(),
                 flag(&r["tainted"]).into(),
                 flag(&r["held"]).into(),

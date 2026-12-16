@@ -104,7 +104,8 @@ The build's sandbox is kept, and the build exits 1 ([cli.md](cli.md),
 ```toml
 from        = "rust-base"     # optional: an environment of yours to build on
 setup       = "setup.sh"      # required: run as root in /work
-profile     = "deps-rust"     # required: the build's network (or profiles = [...])
+profile     = "deps-rust"     # the build's network (or profiles = [...]), or allow, or both
+# allow     = ["index.crates.io", "static.crates.io"]  # a trusted client's own hosts
 # grant_set = "read"          # optional: the build's grants; none when absent
 vcpus       = 2
 mem         = "1536M"
@@ -114,6 +115,7 @@ keep_failed = "24h"           # how long a failed build's sandbox is kept
 
 [sandbox]                     # the defaults of the sandboxes made from it
 profile     = "deps-rust"     # or profiles = ["deps-rust", "github"]
+# allow     = ["api.example.com"]  # a trusted client's own hosts, beside or in place of a profile
 grants      = []              # or grant_set = "..."; absent: your default grant set
 mem         = "1536M"
 keep        = "7d"
@@ -130,8 +132,9 @@ environment*).
 | key | type | absent | sent as |
 |---|---|---|---|
 | `setup` | string: a path inside the directory | **required** | the command `/work/.recipe/<setup>`, with no arguments |
-| `profile` | string: one of your profiles | **one of the two is required** | `profile` |
-| `profiles` | array of one to eight strings: your profiles | **one of the two is required** | `profiles`, in the order given |
+| `profile` | string: one of your profiles | **one of the three is required** | `profile` |
+| `profiles` | array of one to eight strings: your profiles | **one of the three is required** | `profiles`, in the order given |
+| `allow` | array of one or more strings: host names | **one of the three is required** | `allow`, as written (*since HS-158*) |
 | `grant_set` | string: one of your grant sets | no grants | `grant_set`; absent, `"grants": []` |
 | `from` | string: one of your environments | a fresh image | `source.environment` |
 | `vcpus` | integer, 1 or more | your client's, or `from`'s default | `vcpus` (clamped to your cap) |
@@ -145,8 +148,8 @@ environment*).
   reached through one: `link/setup.sh` where `link` is a symlink is no
   entry) with its owner's execute bit set, run directly, so it starts with a
   `#!` line.
-- **`profile`** or `profiles` is always stated: a build takes no network
-  from the environment beneath it (`R-53`). `profile` may not be one of the profiles that
+- **`profile`**, `profiles` or `allow` is always stated: a build takes no
+  network from the environment beneath it (`R-53`). `profile` may not be one of the profiles that
   allow every host (`allow_all_profiles` in your client's status), since an
   upload is refused under one (SPEC.md, *Network*); hostside checks it
   before a guest boots.
@@ -160,6 +163,23 @@ environment*).
   (`deny-all`, `allow-all`, or one configured with a `mode`) named with
   another, and a union of more than 100 names. That is a refusal,
   `hostside: broker_bad_request: ...`, exit 1, and nothing is made.
+- **`allow`** lists hosts the build's sandbox may reach beside its
+  profiles, or alone (SPEC.md, *A client's own hosts*): the project's own
+  word for what it fetches from, where a profile's hosts are in the
+  operator's config. Only a client that may name its own hosts can use it:
+  a trusted client whose config does not write `profiles` (`hostside
+  status` prints `own hosts  yes`). For any other client hostside refuses
+  the recipe before a guest boots, naming the hosts (*What is checked
+  before a guest boots*). Each is a host name, or `*.` and one, lowercased,
+  by the broker's rule, which hostside also holds them to when it reads the
+  recipe (*Anything else is refused*).
+  `allow` alone is the hosts alone (with `deny-all` as the profiles);
+  beside `profile` or `profiles` the build reaches what both allow
+  together. The hosts get the host's window for an open network,
+  `[sweep] network_open_secs` (15 minutes in the example config), and a
+  profile's own longer `open_secs` beside them is held to it: a build that
+  needs its hosts for longer names a profile from the operator alone
+  (proposal 0014, `K-134`).
 - **`grant_set`** absent means the build runs with no grants, whatever your
   client's default grant set and whatever the defaults of the environment
   beneath say.
@@ -192,6 +212,7 @@ environment*).
 |---|---|---|
 | `profile` | string: one of your profiles | `profile` |
 | `profiles` | array of one to eight strings: your profiles | `profiles`, in the order given |
+| `allow` | array of one or more strings: host names | `allow` |
 | `grants` | array of strings: your grant names, `[]` for none | `grants` |
 | `grant_set` | string: one of your grant sets | `grant_set` |
 | `vcpus` | integer, 1 or more | `vcpus` |
@@ -224,6 +245,15 @@ environment*).
   `profiles` stays a list, stored sorted, also when it names one profile,
   and `hostside environment show` prints either as its one `default
   profile` line (SPEC.md, *Environments*).
+- `allow` gives the sandboxes made from the environment hosts of their
+  own, as the top-level key gives the build's (above), and is refused before
+  a guest boots for a client that may not name its own. `profile`,
+  `profiles` and `allow` are one group (SPEC.md, *A create from an
+  environment*): a create that states any of them states its whole network
+  and takes none of these, so `hostside new --environment NAME --profile
+  deny-all` reaches nothing whatever `allow` lists. Under a `widen` rule the
+  `PUT` judges the hosts with the profiles, against the build's network, as
+  above. `hostside environment show` prints them as a `default allow` line.
 
 ### `keep`
 
@@ -256,7 +286,14 @@ wrong>`, and exit 2. Nothing is accepted and ignored:
 - `profile` and `profiles` together in one table; `profiles` that is not an
   array of strings, is empty, names more than eight or names one twice, in
   the broker's words: `recipe.toml: profiles: names "github"
-  twice`.
+  twice`;
+- `allow` that is not an array of strings, or is empty: `recipe.toml:
+  allow: must be an array of one or more host names`; an entry that is not
+  a host name or a `*.` entry by the broker's rule (SPEC.md, *A client's
+  own hosts*; hostside holds it to the same rule, from the same code):
+  `recipe.toml: allow: "localhost" is not a host name or a *. entry (no_dot)`, in the
+  broker's words. `sandbox.allow` likewise. Whether your client may name
+  hosts at all is checked before a guest boots, below.
 
 ## What is checked before a guest boots
 
@@ -267,7 +304,8 @@ allow every host, the sizes and the build's
 `timeout` against its caps, `from` and its disk, whether your client may
 keep sandboxes and the room under `environments_max`, the grants of
 `[sandbox]` against the build's under your client's `widen` rule, and the
-upload's size. `[sandbox]`'s profiles are not judged against the build's: the `PUT`
+upload's size, and, when the recipe lists `allow` at either level, that
+your client may name its own hosts. `[sandbox]`'s profiles are not judged against the build's: the `PUT`
 does, after the script (*`[sandbox]`*, above), and a list that cannot be
 joined is the broker's at the create. A recipe that passes them can
 still fail in its script, and the broker judges the environment `PUT` again

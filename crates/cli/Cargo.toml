@@ -35,6 +35,7 @@ libc.workspace = true
 tar.workspace = true
 flate2.workspace = true
 toml.workspace = true
+hostside-frame.workspace = true
 sha2 = "0.10"
 
 # The integration test runs the real broker against the broker's own fake runner

@@ -45,7 +45,7 @@ async fn the_sandbox_over_the_api_runs_and_moves_files() {
     assert_eq!((e.code, e.stdout.as_str(), e.stderr.as_str()), (0, "git version 2.43.0\n", ""), "{e:?}");
     let asked = |argv0: &str| {
         let frames = h.frames_to("exec");
-        frames.iter().filter(|f| f.body["argv"][0] == argv0).map(|f| f.body.clone()).last().unwrap_or_else(|| panic!("no exec of {argv0}"))
+        frames.iter().filter(|f| f.body["argv"][0] == argv0).map(|f| f.body.clone()).next_back().unwrap_or_else(|| panic!("no exec of {argv0}"))
     };
     let exec = asked("git");
     assert_eq!(exec["argv"], json!(["git", "--no-optional-locks", "-c", "core.hooksPath=/dev/null", "-C", "/work/sandbox", "--version"]));
@@ -154,7 +154,7 @@ async fn fetch_through_the_broker_lands_the_advertised_commit() {
     let commit = git(&["rev-parse", "HEAD"]);
     let h = start().await;
     let name = h.create("assistant", json!({})).await;
-    let sb = ApiSandbox::new(Client::new(&h.sock("assistant")), &name);
+    let sb = ApiSandbox::new(Client::new(h.sock("assistant")), &name);
     let facts = format!("asked \nversion 2.43\nformat sha1\nhead branch refs/heads/main\nsrc {commit}\ncheckedout yes\ndate 1700000000 +0000\ndirty 0\nunmerged 0\nshallow none\nobjects /work/sandbox/.git/objects\nindex /work/sandbox/.git/index\n");
     program(&h, "sh", Program::Instant { stderr: vec![], stdout: vec![facts.into_bytes()], exit: 0 });
     let req = fetch::Request { name: &name, dir, refspec: None, force: false, uncommitted: false };
@@ -197,13 +197,13 @@ fn status_stand_in(sock: PathBuf, answer: Option<(&'static str, &'static str)>) 
 async fn read_cap_is_the_statuss_stream_cap_at_most_the_agents_64_mib() {
     let h = start().await;
     let name = h.create("assistant", json!({})).await;
-    let sb = ApiSandbox::new(Client::new(&h.sock("assistant")), &name);
+    let sb = ApiSandbox::new(Client::new(h.sock("assistant")), &name);
     let status = h.call("assistant", "GET", "/v1/status", None).await.json();
     assert_eq!(status["caps"]["stream_byte_cap"], 4096, "{status}");
     assert_eq!(sb.read_cap().await.unwrap(), Some(4096));
     let h = start_with(|s| s.replace("stream_byte_cap = 4096", "stream_byte_cap = 134217728")).await;
     let name = h.create("assistant", json!({})).await;
-    let sb = ApiSandbox::new(Client::new(&h.sock("assistant")), &name);
+    let sb = ApiSandbox::new(Client::new(h.sock("assistant")), &name);
     let status = h.call("assistant", "GET", "/v1/status", None).await.json();
     assert_eq!(status["caps"]["stream_byte_cap"], 134_217_728, "{status}");
     assert_eq!(sb.read_cap().await.unwrap(), Some(64 << 20));
@@ -292,7 +292,7 @@ async fn a_bundle_over_the_brokers_stream_cap_is_refused_before_it_is_read() {
     git(&["-c", "user.name=test", "-c", "user.email=test@localhost", "commit", "--allow-empty", "-qm", "initial"]);
     let h = start().await;
     let name = h.create("assistant", json!({})).await;
-    let sb = ApiSandbox::new(Client::new(&h.sock("assistant")), &name);
+    let sb = ApiSandbox::new(Client::new(h.sock("assistant")), &name);
     let status = h.call("assistant", "GET", "/v1/status", None).await.json();
     assert_eq!(status["caps"]["stream_byte_cap"], 4096, "{status}");
     assert_eq!(sb.read_cap().await.unwrap(), Some(4096));

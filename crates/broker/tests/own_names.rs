@@ -130,7 +130,7 @@ async fn only_a_trusted_client_with_no_written_profiles_may_name_its_own() {
         let r = h
             .call(client, "PUT", "/v1/environments/e", Some(json!({"source": {"sandbox": name}, "sandbox": {"allow": ["api.example.com"]}})))
             .await;
-        assert_eq!((rc(&r), msg(&r)), ((403, "broker_refused".into()), format!("{}", why.replace("(allow)", "(sandbox.allow)"))), "{client}: an environment");
+        assert_eq!((rc(&r), msg(&r)), ((403, "broker_refused".into()), why.replace("(allow)", "(sandbox.allow)").to_string()), "{client}: an environment");
         // Nothing of the feature is in what the client sees.
         let o = object(&h, client, &name).await;
         assert!(o.get("allow").is_none(), "{o}");

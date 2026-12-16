@@ -284,7 +284,7 @@ mod tests {
     }
 
     fn err(r: &(std::path::PathBuf, LocalRepo), arg: Option<&str>) -> String {
-        parse_push(&r.1, arg, false).err().expect("refused")
+        parse_push(&r.1, arg, false).expect_err("refused")
     }
 
     #[test]
@@ -392,7 +392,7 @@ mod tests {
         assert_eq!(parse_fetch(&r.1, Some("refs/heads/main"), false).unwrap(), Fetch { force: false, src: Some("main".into()), dst: None });
         assert_eq!(parse_fetch(&r.1, Some("+main:refs/heads/x/y"), false).unwrap(), Fetch { force: true, src: Some("main".into()), dst: Some("x/y".into()) });
         assert_eq!(parse_fetch(&r.1, Some("refs/heads/main:refs/heads/x/y"), false).unwrap(), Fetch { force: false, src: Some("main".into()), dst: Some("x/y".into()) });
-        assert_eq!(parse_fetch(&r.1, Some("main"), true).unwrap().force, true);
+        assert!(parse_fetch(&r.1, Some("main"), true).unwrap().force);
         // `HEAD` is the sandbox's head, not a branch; `:dst` asks for it too, as git's fetch.
         assert_eq!(parse_fetch(&r.1, Some("HEAD"), false).unwrap(), Fetch { force: false, src: None, dst: None });
         assert_eq!(parse_fetch(&r.1, Some("HEAD:x"), false).unwrap(), Fetch { force: false, src: None, dst: Some("x".into()) });

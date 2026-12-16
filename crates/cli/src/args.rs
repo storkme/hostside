@@ -2686,7 +2686,7 @@ mod tests {
         assert_eq!(fetch("git fetch sw-a-1 main --force --uncommitted"), GitFetch { name: "sw-a-1".into(), dir: ".".into(), refspec: Some("main".into()), force: true, uncommitted: true });
         assert!(fetch("git fetch sw-a-1 -f").force);
         assert!(help("git fetch -h").contains("-f, --force"));
-        assert_eq!(fetch("git fetch sw-a-1 --uncommitted").uncommitted, true);
+        assert!(fetch("git fetch sw-a-1 --uncommitted").uncommitted);
         assert!(err("git fetch").contains("--help"), "{}", err("git fetch"));
         // The noun alone, or an unknown word under it: a usage error.
         let e = err("git");

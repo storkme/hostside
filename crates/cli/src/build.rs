@@ -1171,6 +1171,27 @@ pub fn verdict(o: &Value, label: &str, sandbox: &str, is_setup: bool) -> Option<
     Some(line)
 }
 
+/// `POST …/stop`, read as the build reads it: stopped (with its expiry), gone, or may still run.
+async fn stop_call(c: Client, b: &str) -> (BoxState, Option<Value>, String) {
+    match c.json(Method::POST, &sb(b, "/stop"), None).await {
+        Ok((v, _)) => match v.get("status").and_then(Value::as_str) {
+            Some("stopped") => (BoxState::Stopped(v.pointer("/snapshot/expires_at").and_then(Value::as_str).map(String::from)), None, String::new()),
+            Some("gone") => (BoxState::Gone, None, String::new()),
+            other => (BoxState::MayRun, None, format!("{b} did not stop (its status is {})", other.unwrap_or("not given"))),
+        },
+        // No such sandbox of yours any more: as `gone`, nothing is kept.
+        Err(e @ Error::Broker { .. }) if e.code() == Some("broker_not_found") => {
+            let inner = Bad::of(e).inner();
+            (BoxState::Gone, inner, String::new())
+        }
+        Err(e) => {
+            let bad = Bad::of(e);
+            let line = bad.line("the stop");
+            (BoxState::MayRun, bad.inner(), line)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1296,26 +1317,5 @@ mod tests {
         assert_eq!(d.environment()["recipe_hosts"], hosts);
         assert_eq!(serde_json::from_slice::<Value>(d.raw()).unwrap()["recipe_hosts"], hosts);
         assert_eq!(d.line(), "rust-web  build 7  made");
-    }
-}
-
-/// `POST …/stop`, read as the build reads it: stopped (with its expiry), gone, or may still run.
-async fn stop_call(c: Client, b: &str) -> (BoxState, Option<Value>, String) {
-    match c.json(Method::POST, &sb(b, "/stop"), None).await {
-        Ok((v, _)) => match v.get("status").and_then(Value::as_str) {
-            Some("stopped") => (BoxState::Stopped(v.pointer("/snapshot/expires_at").and_then(Value::as_str).map(String::from)), None, String::new()),
-            Some("gone") => (BoxState::Gone, None, String::new()),
-            other => (BoxState::MayRun, None, format!("{b} did not stop (its status is {})", other.unwrap_or("not given"))),
-        },
-        // No such sandbox of yours any more: as `gone`, nothing is kept.
-        Err(e @ Error::Broker { .. }) if e.code() == Some("broker_not_found") => {
-            let inner = Bad::of(e).inner();
-            (BoxState::Gone, inner, String::new())
-        }
-        Err(e) => {
-            let bad = Bad::of(e);
-            let line = bad.line("the stop");
-            (BoxState::MayRun, bad.inner(), line)
-        }
     }
 }

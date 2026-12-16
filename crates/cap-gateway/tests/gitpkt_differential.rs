@@ -221,10 +221,10 @@ fn generate(r: &mut Rng, rig: &Rig) -> Vec<u8> {
         }
         body.extend(pkt(&line));
         if r.next(25) == 0 {
-            body.extend_from_slice(*r.pick(&[b"0001".as_slice(), b"0004", b"0000"]));
+            body.extend_from_slice(r.pick(&[b"0001".as_slice(), b"0004", b"0000"]));
         }
     }
-    body.extend_from_slice(*r.pick(&[b"0000".as_slice(), b"0000", b"0000", b"0001", b"0002"]));
+    body.extend_from_slice(r.pick(&[b"0000".as_slice(), b"0000", b"0000", b"0001", b"0002"]));
     match r.next(6) {
         0 => {}
         1 => {

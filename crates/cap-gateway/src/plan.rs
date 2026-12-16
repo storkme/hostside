@@ -1126,7 +1126,7 @@ ceiling = { per_day = 1, per_minute = 1, concurrent = 1, body_max_bytes = 1, res
     async fn a_repeat_goes_out_with_the_token_in_hand_whatever_became_of_the_cache_during_the_wait() {
         let long = Duration::from_millis(400);
         for question in [false, true] {
-            let hub = code_host(move |n| if n == 0 { reply(404, NOT_FOUND) } else if n == 1 { reply(404, NOT_FOUND) } else { reply(200, if question { own_pull() } else { "the refs".to_string() }) }).await;
+            let hub = code_host(move |n| if n <= 1 { reply(404, NOT_FOUND) } else { reply(200, if question { own_pull() } else { "the refs".to_string() }) }).await;
             let now = Arc::new(AtomicU64::new(T0));
             let t = Fresh::new(&hub, &now, &[long, long]);
             let emptied = async {

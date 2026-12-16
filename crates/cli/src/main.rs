@@ -1,3 +1,5 @@
+#![allow(clippy::result_large_err)] // the same `Failed` the library carries; see crates/cli/src/lib.rs
+
 //! hostside: a command-line client for hostsided's `/v1` API
 //! (SPEC.md), on the caller's own Unix socket. docs/cli.md says how to use it.
 
@@ -605,8 +607,7 @@ async fn git_push(g: &Global, p: &GitPush, json_out: bool) -> Result<i32, Error>
         _ => {
             eprintln!("hostside: signals: cannot be listened to");
             if json_out {
-                let mut f = push::Failed::default();
-                f.lines = vec!["signals: cannot be listened to".into()];
+                let f = push::Failed { lines: vec!["signals: cannot be listened to".into()], ..Default::default() };
                 raw(f.to_json().to_string().as_bytes());
             }
             return Ok(EXIT_REFUSED);
@@ -642,8 +643,7 @@ async fn git_fetch(g: &Global, f: &GitFetch, json_out: bool) -> Result<i32, Erro
         _ => {
             eprintln!("hostside: signals: cannot be listened to");
             if json_out {
-                let mut f = Failed::default();
-                f.lines = vec!["signals: cannot be listened to".into()];
+                let f = Failed { lines: vec!["signals: cannot be listened to".into()], ..Default::default() };
                 raw(f.to_json().to_string().as_bytes());
             }
             return Ok(EXIT_REFUSED);

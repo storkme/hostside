@@ -582,7 +582,7 @@ mod tests {
         let empty = n("[]");
         assert_eq!((empty.list.clone(), empty.fell_back, empty.union.clone(), empty.limit), (l(&["[]"]), true, Profile::DenyAll, 900));
         assert_eq!(joined(&empty.list), "[]", "never an empty name in people's output");
-        assert_eq!(now(&c, "gone", "github", None).fell_back, true, "a client no longer in the config");
+        assert!(now(&c, "gone", "github", None).fell_back, "a client no longer in the config");
         // Under a changed config: the member removed, now allow-all, now deny-all, a union past 100.
         let changed = |from: &str, to: &str| {
             let from = from.replace('\n', "\n        ");
@@ -612,7 +612,7 @@ mod tests {
         let grown = changed("[profiles.deps-npm]\nallow = [\"registry.npmjs.org\"]", &format!("[profiles.deps-npm]\nallow = [{many}]"));
         let fb = now(&grown, "bot", r#"["deps-npm","github"]"#, None);
         assert_eq!((fb.fell_back, fb.limit), (true, 600), "101 names now");
-        assert_eq!(now(&grown, "bot", "deps-npm", None).fell_back, false, "one alone is not counted");
+        assert!(!now(&grown, "bot", "deps-npm", None).fell_back, "one alone is not counted");
         // H2: the smallest whether it passes or falls back; only the member that set it lengthens it.
         let gone_github = changed("[profiles.github]\nallow = [\"github.com\"]\nopen_secs = 600", "");
         assert_eq!(now(&gone_github, "bot", r#"["both","github"]"#, None).limit, 900, "the one that set it removed: the sweep's");

@@ -439,6 +439,7 @@ fn walk(root: &fs::File, shown: &str, problems: &mut Vec<(usize, String)>, seqs:
                 let fd = if rel.is_empty() { root.as_fd().try_clone_to_owned() } else { open_rel(root.as_raw_fd(), &rel, libc::O_RDONLY | libc::O_DIRECTORY) };
                 let listed = fd.and_then(|fd| {
                     let names = lister(fd.as_raw_fd())?;
+                    #[allow(clippy::type_complexity)]
                     let kids: Vec<(Vec<u8>, std::io::Result<(libc::stat, Vec<u8>)>)> = names
                         .into_iter()
                         .take_while(|_| !cancel.load(Ordering::Relaxed))
@@ -905,6 +906,7 @@ impl Sink {
 
     /// A file's bytes, from any reader, as many as `len`: the one path a real file and a test's
     /// entry both take. `Err` says why the file was not taken.
+    #[allow(clippy::wrong_self_convention)] // the name says from which reader, not the constructor convention clippy expects
     fn from_reader(&mut self, e: &Entry, len: u64, r: &mut dyn Read, keep: Option<&mut Vec<u8>>) -> Result<bool, String> {
         self.head(e, len);
         let mut h = tar_header(tar::EntryType::Regular, e.mode as u32, e.mtime, len);
@@ -1206,7 +1208,7 @@ mod tests {
         let mut high = f("a", 0o644, "");
         high.path = vec![0xff];
         let low = f("z", 0o644, "");
-        let mut sorted = vec![high.clone(), low.clone()];
+        let mut sorted = [high.clone(), low.clone()];
         sorted.sort_by(|a, b| a.path.cmp(&b.path));
         assert_eq!(sorted[0].path, b"z");
     }
@@ -2394,7 +2396,7 @@ mod tests {
         let why = sink.try_other(&bad).unwrap_err();
         assert!(why.starts_with("the archive: ") && !why.contains('\0'), "{why:?}");
         let bad = Entry { kind: b'd', mode: 0o755, path: b"a\0b".to_vec(), content: vec![], mtime: 0 };
-        assert!(digest_entries(&[bad.clone()]).is_err());
+        assert!(digest_entries(std::slice::from_ref(&bad)).is_err());
         assert!(pack(&[bad]).is_err());
     }
 

@@ -79,7 +79,7 @@ jobs:
       - if: steps.reuse.outputs.reuse != 'true'
         run: python3 -m unittest scripts/site/test_build.py
       - if: steps.changes.outputs.rust == 'true'
-        run: rustup toolchain install stable --profile minimal && rustup target add x86_64-unknown-linux-musl aarch64-apple-darwin
+        run: rustup toolchain install stable --profile minimal --component clippy && rustup target add x86_64-unknown-linux-musl aarch64-apple-darwin
       # Cargo's registry and target dir, keyed on the toolchain and Cargo.lock,
       # on GitHub's runners only. Only main saves it; a pull request reads
       # main's. A stale cache can slow a run, never pass one.
@@ -87,6 +87,8 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - if: steps.changes.outputs.rust == 'true'
+        run: cargo clippy --workspace --locked --all-targets -- -D warnings
       - if: steps.changes.outputs.rust == 'true'
         run: cargo test --workspace --locked --profile ci
       - if: steps.changes.outputs.rust == 'true'

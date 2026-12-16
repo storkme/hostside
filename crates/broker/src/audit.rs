@@ -545,7 +545,7 @@ mod tests {
         // No count is lost: the rest are under `(others)`, with what it held.
         assert_eq!(kept[OTHERS], json!({"granted": 1, "refused": {"not_allowed": 10 + (254 - shown)}}));
         // A row of both lists at their bounds, with its other fields, is under the last bound.
-        assert!(NAMES_BYTES_MAX + CAPS_BYTES_MAX + 1024 <= DETAILS_MAX);
+        const _: () = assert!(NAMES_BYTES_MAX + CAPS_BYTES_MAX + 1024 <= DETAILS_MAX);
     }
 
     #[test]

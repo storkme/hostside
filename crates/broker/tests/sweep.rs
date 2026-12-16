@@ -1136,7 +1136,7 @@ async fn a_profile_may_keep_the_network_open_longer() {
 
 #[tokio::test]
 async fn a_switch_between_open_profiles_is_held_to_the_new_profiles_limit() {
-    let h = start_with(|s| docs_and_npm(s)).await;
+    let h = start_with(docs_and_npm).await;
     let set = |p: &str| Some(json!({"profile": p}));
     let name = h.create("assistant", json!({"profile": "docs"})).await;
     // Open 14 minutes on a 15-minute profile, then onto the four-hour one:
@@ -1155,7 +1155,7 @@ async fn a_switch_between_open_profiles_is_held_to_the_new_profiles_limit() {
 
 #[tokio::test]
 async fn a_warning_given_under_one_limit_is_given_again_under_another() {
-    let h = start_with(|s| docs_and_npm(s)).await;
+    let h = start_with(docs_and_npm).await;
     let name = h.create("assistant", json!({"profile": "docs"})).await;
     h.db().execute("UPDATE sandboxes SET net_since = net_since - 700", []).unwrap();
     h.sweep(0).await;

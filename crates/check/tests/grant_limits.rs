@@ -105,10 +105,10 @@ fn the_two_readings_take_the_same_values_for_each_key() {
                 if b.is_ok() { "takes it" } else { "refuses it" },
                 if g.is_ok() { "takes it" } else { "refuses it" }
             );
-            if b.is_ok() {
+            if let Ok(b) = b {
                 both_take += 1;
                 // Taken alike, and as the same numbers: field for field, in the type's order.
-                let (b, g) = (b.unwrap(), g.unwrap());
+                let g = g.unwrap();
                 assert_eq!(
                     json!([b.per_day, b.per_minute, b.concurrent, b.body_max_bytes, b.response_max_bytes]),
                     json!([g.per_day, g.per_minute, g.concurrent, g.body_max_bytes, g.response_max_bytes]),
@@ -196,7 +196,7 @@ fn what_the_broker_takes_the_gateway_judges_and_the_rest_is_theirs() {
         ("{ per_day = \"5\" }", "client coder: grant \"git.push\" limits: per_day = \"5\": a limit is a whole number".to_string(), "bad_limits"),
         ("{ concurrent = 1.5 }", "client coder: grant \"git.push\" limits: concurrent = 1.5: a limit is a whole number".to_string(), "bad_limits"),
     ] {
-        assert_eq!(broker_text(limits).unwrap_err(), [line.clone()], "{limits}: the broker refuses it at load");
+        assert_eq!(broker_text(limits).unwrap_err(), std::slice::from_ref(&line), "{limits}: the broker refuses it at load");
         assert_eq!(
             push.judge(&json!({"scope": scope, "limits": limits_of(limits)})).unwrap_err(),
             GrantError::BadLimits,

@@ -143,6 +143,35 @@ impl LocalRepo {
     }
 }
 
+pub fn has_commits(repo: &LocalRepo, shas: &[String]) -> Result<HashSet<String>, String> {
+    if shas.is_empty() {
+        return Ok(HashSet::new());
+    }
+    use std::io::Write;
+    let mut c = git(&repo.dir);
+    c.args(["cat-file", "--batch-check=%(objectname) %(objecttype)"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let mut child = c.spawn().map_err(|e| format!("could not run git: {e}"))?;
+    let out = std::thread::scope(|s| {
+        let mut sin = child.stdin.take().unwrap();
+        s.spawn(move || {
+            for sha in shas {
+                if writeln!(sin, "{sha}").is_err() {
+                    break;
+                }
+            }
+        });
+        // The writer's handle closes with its thread; git then sees the end of its input.
+        child.wait_with_output().map_err(|e| format!("git cat-file: {e}"))
+    })?;
+    if !out.status.success() {
+        return Err(format!("git cat-file --batch-check ended with {}: {}", out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stderr).trim_end()));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| {
+        let (sha, kind) = l.split_once(' ')?;
+        (kind == "commit").then(|| sha.to_string())
+    }).collect())
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -182,33 +211,4 @@ mod tests {
         assert!(!e.success());
         std::fs::remove_dir_all(&t).unwrap();
     }
-}
-
-pub fn has_commits(repo: &LocalRepo, shas: &[String]) -> Result<HashSet<String>, String> {
-    if shas.is_empty() {
-        return Ok(HashSet::new());
-    }
-    use std::io::Write;
-    let mut c = git(&repo.dir);
-    c.args(["cat-file", "--batch-check=%(objectname) %(objecttype)"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
-    let mut child = c.spawn().map_err(|e| format!("could not run git: {e}"))?;
-    let out = std::thread::scope(|s| {
-        let mut sin = child.stdin.take().unwrap();
-        s.spawn(move || {
-            for sha in shas {
-                if writeln!(sin, "{sha}").is_err() {
-                    break;
-                }
-            }
-        });
-        // The writer's handle closes with its thread; git then sees the end of its input.
-        child.wait_with_output().map_err(|e| format!("git cat-file: {e}"))
-    })?;
-    if !out.status.success() {
-        return Err(format!("git cat-file --batch-check ended with {}: {}", out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stderr).trim_end()));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| {
-        let (sha, kind) = l.split_once(' ')?;
-        (kind == "commit").then(|| sha.to_string())
-    }).collect())
 }

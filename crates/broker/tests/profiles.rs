@@ -476,6 +476,7 @@ async fn a_fallen_back_lists_limit_is_still_its_smallest() {
     let q = "[profiles.deps-rust]\nallow = [\"index.crates.io\", \"static.crates.io\"]\nopen_secs = 1800";
     let base = move |s: String| swap(swap(swap(roomy(s), "network_warn_secs = 300", "network_warn_secs = 60"), GITHUB, p), DEPS_RUST, q);
     // (the config after, the limit it is cut at)
+    #[allow(clippy::type_complexity)]
     let cases: [(&str, Box<dyn Fn(String) -> String>, i64); 4] = [
         ("as it was", Box::new(|t| t), 120),
         ("q removed", Box::new(move |t| swap(t, q, "")), 120),

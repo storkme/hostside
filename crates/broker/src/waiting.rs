@@ -94,6 +94,7 @@ impl Queues {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn join(
         &self,
         arrival: u64,

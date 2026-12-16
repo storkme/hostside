@@ -1475,7 +1475,7 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
 
 /// A query's whole number, as the runner's queries take one.
 fn query_i64(uri: &Uri, name: &str) -> Result<Option<i64>, Response> {
-    for pair in uri.query().unwrap_or("").split('&').filter(|p| !p.is_empty()) {
+    if let Some(pair) = uri.query().unwrap_or("").split('&').find(|p| !p.is_empty()) {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
         if k != name {
             return Err(error(StatusCode::BAD_REQUEST, "bad_request", "an unknown query"));

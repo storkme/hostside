@@ -692,7 +692,7 @@ async fn owed_disk_deleted_by_the_next_put() {
     fail(&h);
     let r = put(&h, "assistant", "e", from(&s2)).await;
     assert_eq!(r.status, 200, "the answer does not change: {}", text(&r));
-    assert_eq!(owed(&h), [vm1.clone()]);
+    assert_eq!(owed(&h), std::slice::from_ref(&vm1));
     assert!(h.fake.lock().unwrap().vms.contains_key(&vm1));
     // The next PUT, of another name, cannot delete it: 502, nothing of its own done.
     let s3 = kept(&h, "assistant", json!({})).await;
@@ -704,7 +704,7 @@ async fn owed_disk_deleted_by_the_next_put() {
     assert_eq!(row(&h, &s3), before);
     assert!(!sealed(&h, &s3));
     assert!(h.reqs_to("POST", &format!("/v1/vms/{}/seal", h.vm_id(&s3))).is_empty(), "no seal asked");
-    assert_eq!(owed(&h), [vm1.clone()]);
+    assert_eq!(owed(&h), std::slice::from_ref(&vm1));
     // Then it can: the owed disk goes first, then the PUT is made.
     let r = put(&h, "assistant", "f", from(&s3)).await;
     assert_eq!(r.status, 201, "{}", text(&r));
@@ -1376,7 +1376,7 @@ async fn deletes_keep_the_build_sandboxs_console() {
     let s5 = kept(&h, "assistant", json!({})).await;
     h.fake.lock().unwrap().fail_on = Some((format!("DELETE /v1/vms/{vm4}"), 500, json!({"error": {"code": "internal", "message": "no"}})));
     made(&h, "assistant", "g", from(&s5)).await;
-    assert_eq!(owed(&h), [vm4.clone()]);
+    assert_eq!(owed(&h), std::slice::from_ref(&vm4));
     let s6 = kept(&h, "assistant", json!({})).await;
     made(&h, "assistant", "h", from(&s6)).await;
     assert_eq!(keep(&h, &vm4), format!("keep_until_ms={}", until(&h, &s4) * 1000));
@@ -1678,7 +1678,7 @@ async fn a_runner_gone_from_the_config() {
     let s3 = kept(&h, "chatbot-a", json!({})).await;
     h.fake.lock().unwrap().fail_on = Some((format!("DELETE /v1/vms/{vm2}"), 500, json!({"error": {"code": "internal", "message": "no"}})));
     made(&h, "chatbot-a", "g", from(&s3)).await;
-    assert_eq!(owed(&h), [vm2.clone()]);
+    assert_eq!(owed(&h), std::slice::from_ref(&vm2));
     let (_f2, sock2) = start_fake().await;
     let again = restart(&h, |t| {
         let t = host2(&sock2, true)(t);
@@ -1699,7 +1699,7 @@ async fn a_runner_gone_from_the_config() {
     let s4 = kept(&h, "chatbot-a", json!({})).await;
     let r = put(&h, "chatbot-a", "n", from(&s4)).await;
     assert_eq!(r.status, 201, "{}", text(&r));
-    assert_eq!(owed(&h), [vm2.clone()]);
+    assert_eq!(owed(&h), std::slice::from_ref(&vm2));
     hostsided::sweep::run(&again.app, hostsided::now()).await;
     assert_eq!(owed(&h), [vm2]);
     assert_eq!(names(&h, "chatbot-a").await, ["e", "g", "n"]);
@@ -1739,7 +1739,7 @@ async fn a_put_whose_read_back_fails_changes_nothing() {
     assert_eq!(rc(&r), (500, "broker_internal".into()), "{}", text(&r));
     assert_eq!(env_count(&h), 0, "nothing committed");
     assert_eq!(row(&h, &s1), before);
-    assert_eq!(made(&h, "assistant", "e", from(&s1)).await["build"].is_i64(), true);
+    assert!(made(&h, "assistant", "e", from(&s1)).await["build"].is_i64());
     let build: i64 = h.sql("SELECT build FROM environments WHERE name = 'e'");
     let s2 = kept(&h, "assistant", json!({})).await;
     let before = row(&h, &s2);
@@ -1787,19 +1787,19 @@ async fn only_a_204_or_not_found_settles_a_disk() {
     let other = || json!({"error": {"code": "other", "message": "no"}});
     h.fake.lock().unwrap().fail_on = Some((format!("DELETE /v1/vms/{vm}"), 404, other()));
     assert_eq!(h.call("assistant", "DELETE", &ep("e"), None).await.status, 204);
-    assert_eq!(owed(&h), [vm.clone()]);
+    assert_eq!(owed(&h), std::slice::from_ref(&vm));
     assert!(h.fake.lock().unwrap().vms.contains_key(&vm));
     let not_found = || json!({"error": {"code": "not_found", "message": "no"}});
     for (status, body) in [(200, json!({})), (404, other()), (500, not_found())] {
         h.fake.lock().unwrap().fail_on = Some((format!("DELETE /v1/vms/{vm}"), status, body));
         h.sweep(0).await;
-        assert_eq!(owed(&h), [vm.clone()], "{status}");
+        assert_eq!(owed(&h), std::slice::from_ref(&vm), "{status}");
     }
     let s2 = kept(&h, "assistant", json!({})).await;
     h.fake.lock().unwrap().fail_on = Some((format!("DELETE /v1/vms/{vm}"), 404, other()));
     let r = put(&h, "assistant", "f", from(&s2)).await;
     assert_eq!(rc(&r), (502, "broker_upstream".into()), "{}", text(&r));
-    assert_eq!(owed(&h), [vm.clone()]);
+    assert_eq!(owed(&h), std::slice::from_ref(&vm));
     h.fake.lock().unwrap().fail_on = Some((format!("DELETE /v1/vms/{vm}"), 404, not_found()));
     h.sweep(0).await;
     assert!(owed(&h).is_empty(), "a 404 not_found settles it");
@@ -1836,7 +1836,7 @@ async fn environment_calls_time_their_runner_calls() {
     h.fake.lock().unwrap().fail_on = Some((format!("DELETE /v1/vms/{vm2}"), 500, json!({"error": {"code": "internal", "message": "no"}})));
     h.fake.lock().unwrap().delay = vec![];
     assert_eq!(h.call("assistant", "DELETE", &ep("e"), None).await.status, 204);
-    assert_eq!(owed(&h), [vm2.clone()]);
+    assert_eq!(owed(&h), std::slice::from_ref(&vm2));
     let s3 = kept(&h, "assistant", json!({})).await;
     h.fake.lock().unwrap().delay = vec![(format!("DELETE /v1/vms/{vm2}"), 300)];
     let r = put(&h, "assistant", "f", from(&s3)).await;

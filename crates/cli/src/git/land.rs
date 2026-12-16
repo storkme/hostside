@@ -371,7 +371,7 @@ thread_local! { static LOSE_COMMIT_REPLY: std::cell::Cell<bool> = const { std::c
 #[cfg(test)]
 thread_local! { static MOVE_AFTER_COMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 fn lose_commit_reply() -> bool {
-    #[cfg(test)] { return LOSE_COMMIT_REPLY.with(|flag| flag.replace(false)); }
+    #[cfg(test)] { LOSE_COMMIT_REPLY.with(|flag| flag.replace(false))}
     #[cfg(not(test))] { false }
 }
 
@@ -998,6 +998,7 @@ mod tests {
         assert!(!failure("prepare ref transaction", killed).refused);
     }
 
+    #[allow(clippy::zombie_processes)] // the child is killed by the test; it is not meant to be waited on
     #[test]
     fn killed_client_closes_update_ref_stdin_and_releases_lock() {
         const CHILD: &str = "HS_LAND_KILL_TEST_REPO";

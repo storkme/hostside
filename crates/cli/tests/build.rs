@@ -974,13 +974,6 @@ async fn running(h: &H, argv0: &str) {
     }
 }
 
-/// The guest ends on its own (a crash).
-fn crash(h: &H) {
-    let mut g = h.fake.lock().unwrap();
-    let id = g.vms.keys().next().cloned().expect("a guest");
-    g.crash(&id);
-}
-
 async fn build_json(h: &H, d: &Path) -> (Out, Value) {
     let o = hs(&h.sock("assistant"), &["--json", "environment", "build", "rust-web", path(d)]).await;
     let v = json_of(&o);
@@ -1259,6 +1252,7 @@ async fn a_failed_rebuild_keeps_the_build_the_expiry_and_a_log_that_reads_after_
 
 /// A build on another environment: the create names it as its source, keeps the sandbox, takes no
 /// grants, and the `rm` comes before the upload.
+#[allow(clippy::await_holding_lock)] // the guard is dropped before every await; clippy cannot see the drop
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_create_body_of_a_build_on_another_environment() {
     let h = with_environments(2).await;
@@ -1278,16 +1272,18 @@ async fn the_create_body_of_a_build_on_another_environment() {
     assert_eq!(body["snapshot_expiry_ms"], json!(10_800_000));
     assert!(body.get("task").is_none() && body.get("env").is_none(), "{body}");
     // The removal of the recipe the disk beneath holds comes before the upload.
+    #[allow(clippy::type_complexity)]
     let at = |pred: &dyn Fn(&(String, String, Vec<u8>)) -> bool| seen.iter().position(pred).unwrap_or_else(|| panic!("{seen:?}"));
     let rm1 = at(&|r| r.0 == "POST" && r.1.ends_with("/commands") && String::from_utf8_lossy(&r.2).contains("\"rm\""));
     let up = at(&|r| r.0 == "PUT" && r.1.contains("/files?cwd=/work"));
     assert!(rm1 < up, "{seen:?}");
     drop(seen);
     let o = hs(&sock, &["--json", "environment", "show", "top"]).await;
-    assert_eq!(json_of(&o)["made_from"].is_string(), true);
+    assert!(json_of(&o)["made_from"].is_string());
 }
 
 /// `--wait` belongs only to the build sandbox's create; an ordinary build remains unchanged.
+#[allow(clippy::await_holding_lock)] // the guard is dropped before every await; clippy cannot see the drop
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn build_wait_is_sent_only_on_its_create() {
     let h = with_environments(2).await;
@@ -1578,6 +1574,7 @@ async fn a_failure_object_carries_the_digest_an_empty_tail_and_no_expiry() {
 
 /// HS-87: the build's own list of profiles. The create carries `profiles` in the order the
 /// recipe gives, and the guest is on the union's names.
+#[allow(clippy::await_holding_lock)] // the guard is dropped before every await; clippy cannot see the drop
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_top_list_of_two_is_sent_as_profiles_and_the_guest_gets_the_union() {
     let h = with_environments(1).await;
@@ -1678,13 +1675,6 @@ async fn the_finish_line_names_each_profile_of_a_list() {
 }
 
 // ------------------------------------------------------------------ the shell review (N1 to N10)
-
-/// A recipe directory holding a sparse file of `gib` GiB: a read of it is long, and costs no disk.
-fn sparse_recipe_mib(mib: u64) -> PathBuf {
-    let d = recipe(SIMPLE, &[]);
-    std::fs::File::create(d.join("big")).unwrap().set_len(mib << 20).unwrap();
-    d
-}
 
 fn sparse_recipe(gib: u64) -> PathBuf {
     let d = recipe(SIMPLE, &[]);
@@ -2177,6 +2167,6 @@ async fn a_create_from_the_environment_takes_its_names_whole_or_not_at_all() {
     let o = hs(&sock, &["--json", "new", "--environment", "e", "--profile", "deny-all"]).await;
     assert_eq!(o.code, 0, "{o:?}");
     let v = json_of(&o);
-    assert!(v.get("allow").map_or(true, |a| a.as_array().is_some_and(|a| a.is_empty())), "deny-all gets no names: {v}");
+    assert!(v.get("allow").is_none_or(|a| a.as_array().is_some_and(|a| a.is_empty())), "deny-all gets no names: {v}");
     assert_eq!(v["profile"], json!("deny-all"), "{v}");
 }

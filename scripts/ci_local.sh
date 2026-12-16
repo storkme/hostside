@@ -41,7 +41,7 @@ set -uo pipefail
 
 cd "$(dirname "$0")/.." || exit 2
 
-SETUP="rustup toolchain install stable --profile minimal && rustup target add x86_64-unknown-linux-musl aarch64-apple-darwin"
+SETUP="rustup toolchain install stable --profile minimal --component clippy && rustup target add x86_64-unknown-linux-musl aarch64-apple-darwin"
 CI_ONLY=(
   "python3 scripts/ci_reuse.py"
   "scripts/ci_changes.sh"
@@ -52,6 +52,7 @@ STEPS=(
   "scripts/changelog_check.sh"
   "python3 scripts/site/build.py --check"
   "python3 -m unittest scripts/site/test_build.py"
+  "cargo clippy --workspace --locked --all-targets -- -D warnings"
   "cargo test --workspace --locked --profile ci"
   "cargo build --release --locked -p hostside-agent --target x86_64-unknown-linux-musl"
   "cargo check -p hostside --target aarch64-apple-darwin --locked"

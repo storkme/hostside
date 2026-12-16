@@ -195,7 +195,7 @@ fn a_64_digit_id_makes_a_sha256_repository_and_fetches_from_one() {
     // A 40-digit id is a sha1 repository's: against a sha256 one, git refuses by name and
     // nothing is checked out.
     let sb = sandbox(&tmp.path().join("sha1"));
-    let e = create(&sb, &up, &"0123456789abcdef0123456789abcdef01234567".to_string(), 1).unwrap_err();
+    let e = create(&sb, &up, "0123456789abcdef0123456789abcdef01234567", 1).unwrap_err();
     assert_eq!((e.0, e.1.contains("mismatched algorithms: client sha1; server sha256")), (Some(128), true), "{}", e.1);
     assert_ne!(try_git(&sb, &["rev-parse", "--verify", "-q", "HEAD"]).0, Some(0));
 }

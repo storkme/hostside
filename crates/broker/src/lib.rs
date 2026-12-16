@@ -311,7 +311,7 @@ impl App {
     pub(crate) fn wait_recheck_interval(&self) -> Duration {
         #[cfg(feature = "test-hooks")]
         {
-            return Duration::from_millis(self.wait_recheck_ms.load(std::sync::atomic::Ordering::SeqCst));
+            Duration::from_millis(self.wait_recheck_ms.load(std::sync::atomic::Ordering::SeqCst))
         }
         #[cfg(not(feature = "test-hooks"))]
         WAIT_RECHECK_INTERVAL
@@ -320,7 +320,7 @@ impl App {
     pub(crate) fn network_read_wait(&self) -> Duration {
         #[cfg(feature = "test-hooks")]
         {
-            return Duration::from_millis(self.network_read_ms.load(std::sync::atomic::Ordering::SeqCst));
+            Duration::from_millis(self.network_read_ms.load(std::sync::atomic::Ordering::SeqCst))
         }
         #[cfg(not(feature = "test-hooks"))]
         sweep::NETWORK_READ_WAIT
@@ -682,11 +682,10 @@ impl App {
         // A sandbox that has ended for good is told until when its console is served: a
         // non-persistent one's `stopped` (it is deleted next), and any `done` of a delete.
         // A persistent one's `stopped` says nothing: its console lives as long as it does.
-        let ends = match (body["type"].as_str(), body["action"].as_str()) {
-            (Some("stopped"), _) => true,
-            (Some("done"), Some("delete")) => true,
-            _ => false,
-        };
+        let ends = matches!(
+            (body["type"].as_str(), body["action"].as_str()),
+            (Some("stopped"), _) | (Some("done"), Some("delete"))
+        );
         if ends {
             let row = body["sandbox"]
                 .as_str()

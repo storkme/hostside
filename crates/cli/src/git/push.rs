@@ -1112,7 +1112,7 @@ mod tests {
                 }
                 _ => std::os::unix::fs::symlink("/nowhere-at-all", &w).unwrap(),
             }
-            let f = push(&sb, &repo, None, None).await.err().expect("refused");
+            let f = push(&sb, &repo, None, None).await.expect_err("refused");
             assert_eq!(f.exit(), 1, "{word}: {:?}", f.lines);
             assert!(f.lines[0].contains(word), "{word}: {:?}", f.lines);
             assert_eq!(sb.uploads(), 0, "nothing was uploaded");
@@ -2042,7 +2042,7 @@ mod tests {
         let head = repo.run(["rev-parse", "HEAD"]).unwrap().trim().to_string();
         let base = repo.run(["rev-parse", "HEAD~2"]).unwrap().trim().to_string();
         let tmp = TempDir::new("bundle").unwrap();
-        let b = make_bundle(&repo.dir, &head, &[base.clone()], tmp.path()).unwrap();
+        let b = make_bundle(&repo.dir, &head, std::slice::from_ref(&base), tmp.path()).unwrap();
         let text = String::from_utf8_lossy(&b[..b.len().min(400)]).into_owned();
         assert!(text.starts_with("# v2 git bundle") && text.contains(&format!("-{base} ")) && text.contains(&format!("{head} HEAD")), "{text}");
         let h = crate::git::bundle::bundle_header(&b[..]).unwrap();

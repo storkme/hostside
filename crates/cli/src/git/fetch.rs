@@ -561,6 +561,7 @@ impl<'a> St<'a> {
     }
 
     /// `land()`, never cut by a signal; its refusals are hostside's lines.
+    #[allow(clippy::too_many_arguments)]
     async fn land<F: Gate, A: Gate>(&mut self, repo: &LocalRepo, bundle: Option<&Path>, commit: &str, dirty: u64, snapshot_of: Option<String>, stop: &mut F, again: &mut A) -> Result<Done, Failed> {
         let (path, commit, dst) = (bundle.map(Path::to_path_buf), commit.to_string(), self.dst.clone());
         let force = self.force;
@@ -672,7 +673,7 @@ fn thousands(n: u64) -> String {
     let mut out = String::new();
     let len = s.len();
     for (i, c) in s.chars().enumerate() {
-        if i > 0 && (len - i) % 3 == 0 {
+        if i > 0 && (len - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);
@@ -1510,12 +1511,12 @@ mod tests {
         std::fs::write(sb2.work_dir().join(".gitignore"), "kept.log\n").unwrap();
         sb_commit(&sb2, "ignore");
         std::fs::write(sb2.work_dir().join("kept.log"), "second\n").unwrap();
-        let d = ok(fetch(&sb2, &repo2_of(&repo).dir.as_path(), Some("main:kept-branch"), false, true).await, "tracked but ignored");
+        let d = ok(fetch(&sb2, repo2_of(&repo).dir.as_path(), Some("main:kept-branch"), false, true).await, "tracked but ignored");
         assert_eq!(d.uncommitted_files, 1);
-        assert_eq!(ok_git(&repo2_of(&repo).dir.as_path(), &["show", &format!("{}:kept.log", d.commit)]), "second");
+        assert_eq!(ok_git(repo2_of(&repo).dir.as_path(), &["show", &format!("{}:kept.log", d.commit)]), "second");
         // `--uncommitted` with another `<src>` than the one checked out: refused.
         sb_git(&sb2, &["checkout", "-q", "-b", "side", "main~1"]);
-        let f = refused(fetch(&sb2, &repo2_of(&repo).dir.as_path(), Some("main:other"), false, true).await, "other src");
+        let f = refused(fetch(&sb2, repo2_of(&repo).dir.as_path(), Some("main:other"), false, true).await, "other src");
         assert!(f.lines[0].contains("`--uncommitted` takes the working tree, which is `side`'s (`side` is what sw-test-1 has checked out), not `main`'s: fetch `side`, or HEAD"), "{:?}", f.lines);
         sb.remove();
         sb2.remove();

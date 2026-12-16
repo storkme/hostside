@@ -71,7 +71,7 @@ pub fn parse(cmdline: &str) -> Result<Config, String> {
         .filter_map(|w| {
             let key = w.split_once('=').map_or(w, |(k, _)| k);
             if let Some(rest) = key.strip_prefix("hostside.") {
-                return Some(w.replacen("hostside.", "sb.", 1)).filter(|_| !rest.is_empty());
+                return (!rest.is_empty()).then_some(w.replacen("hostside.", "sb.", 1));
             }
             if let Some(rest) = key.strip_prefix("sb.") {
                 let new = format!("hostside.{rest}");

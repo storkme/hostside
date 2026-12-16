@@ -311,6 +311,7 @@ fn lookup(number: &str) -> String {
 
 /// Each route under the ownership rule: its capability, its method, its
 /// path for a pull request's number, and a body it takes.
+#[allow(clippy::type_complexity)]
 fn routes() -> Vec<(&'static str, &'static str, fn(&str) -> String, &'static [u8])> {
     vec![
         ("pr.read", "GET", |n| format!("/repos/{REPO}/pulls/{n}"), b""),

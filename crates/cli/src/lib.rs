@@ -1,3 +1,5 @@
+#![allow(clippy::result_large_err)] // `Failed` is the CLI's user-facing error: it carries the lines a caller reads, and boxing it would touch every `?`
+
 //! hostside's client library: what the `hostside` command and any other front (an MCP server,
 //! a consumer's code in Rust) share. The transport to the broker, the copy of files, the
 //! sizes and durations, and the steps of an environment build.

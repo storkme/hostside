@@ -567,8 +567,8 @@ mod tests {
         }
         assert_eq!(memo.known().heads.len(), MEMO_MAX);
         assert_eq!(memo.known().order.len(), MEMO_MAX);
-        assert!(memo.known().heads.get(&("hub".to_string(), "example-org/one".to_string(), 1)).is_none(), "the oldest went first");
-        assert!(memo.known().heads.get(&("hub".to_string(), "example-org/one".to_string(), MEMO_MAX as u64 + 10)).is_some());
+        assert!(!memo.known().heads.contains_key(&("hub".to_string(), "example-org/one".to_string(), 1)), "the oldest went first");
+        assert!(memo.known().heads.contains_key(&("hub".to_string(), "example-org/one".to_string(), MEMO_MAX as u64 + 10)));
         // One forgotten over and over takes one place.
         for _ in 0..50 {
             memo.forget_at(&pull("hub", "example-org/one", MEMO_MAX as u64 + 10, "bot/"), memo.begin(now));

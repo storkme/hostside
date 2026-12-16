@@ -476,8 +476,8 @@ mod tests {
             t.sync(1, vec![], &m);
             let r = t.set(1, raw(trusted_slot(trusted, grants)), &m);
             r.map(|_| {
-                let l = granted(&t, 920000, "none.written").map(|h| h.grant.limits).or_else(|| granted(&t, 920000, "day.written").map(|h| h.grant.limits)).unwrap();
-                l
+                
+                granted(&t, 920000, "none.written").map(|h| h.grant.limits).or_else(|| granted(&t, 920000, "day.written").map(|h| h.grant.limits)).unwrap()
             })
         };
         // No daily number written: the kind's default (200) for anyone else, none for a trusted slot.

@@ -398,6 +398,7 @@ fn env_map(
 /// body states neither profile keys nor `allow`. A body with `allow` and no profile key has
 /// `deny-all` as its profiles, as a create that names none has. `prefix` is for a message
 /// (`sandbox.` for an environment's defaults).
+#[allow(clippy::type_complexity)] // the composed network the caller wants: its profiles, its names, and the union
 pub fn judge_network(a: &ClientCfg, m: &Map<String, Value>, prefix: &str) -> Result<Option<(Vec<String>, Vec<String>, Profile)>, BrokerError> {
     let named = crate::profiles::parse(m, prefix)?;
     let names = crate::profiles::parse_allow(a, m, prefix)?;
@@ -2578,7 +2579,7 @@ mod tests {
             last_create_ms: None,
         };
         let some = |i: &str| -> Option<String> { Some(i.to_string()) };
-        let table = vec![env("base", 1, Some("img1"), None), env("mid", 3, Some("img1"), Some(("base", 1)))];
+        let table = [env("base", 1, Some("img1"), None), env("mid", 3, Some("img1"), Some(("base", 1)))];
         let lookup = |n: &str| table.iter().find(|e| e.name == n).cloned();
         let img1 = |_: &str| some("img1");
         let img2 = |_: &str| some("img2");
@@ -2593,11 +2594,11 @@ mod tests {
         assert_eq!(stale(&orphaned, &lookup, &none), Some(true), "the one beneath gone");
         let null_base = env("top", 4, None, Some(("mid", 3)));
         assert_eq!(stale(&null_base, &lookup, &img1), None);
-        let table2 = vec![env("base", 1, None, None), env("mid", 3, Some("img1"), Some(("base", 1)))];
+        let table2 = [env("base", 1, None, None), env("mid", 3, Some("img1"), Some(("base", 1)))];
         let lookup2 = |n: &str| table2.iter().find(|e| e.name == n).cloned();
         assert_eq!(stale(&top, &lookup2, &img1), None, "null beneath is null");
         assert_eq!(stale(&top, &lookup2, &img2), None, "null beneath is null though the top's own base differs: step 2 before step 3");
-        let table3 = vec![env("base", 1, Some("old"), None), env("mid", 3, Some("img1"), Some(("base", 1)))];
+        let table3 = [env("base", 1, Some("old"), None), env("mid", 3, Some("img1"), Some(("base", 1)))];
         let lookup3 = |n: &str| table3.iter().find(|e| e.name == n).cloned();
         assert_eq!(stale(&top, &lookup3, &img1), Some(true), "staleness carries down a chain");
     }

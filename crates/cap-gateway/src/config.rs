@@ -200,6 +200,7 @@ impl Auth {
 /// A capability of the menu.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[allow(clippy::large_enum_variant)] // the menu mirrors the config's shapes; boxing the large variant would ripple through every match
 pub enum Capability {
     /// A call to a tool on this host, the caller's identity stamped on it.
     Backend {
@@ -1456,6 +1457,7 @@ fn body_key(k: &str) -> bool {
 /// what makes a body one the gateway reads, so every other rule needs it;
 /// a rule about a key it does not list is a menu that contradicts itself;
 /// and no rule goes with a method that carries no body.
+#[allow(clippy::too_many_arguments)]
 fn check_body_rules(bad: &mut Vec<String>, at: &str, methods: &[String], keys: Option<&[String]>, no_mentions: Option<&[String]>, values: &BTreeMap<String, Vec<String>>, require: Option<&[String]>, head_key: Option<&str>) {
     if keys.is_none() && no_mentions.is_none() && values.is_empty() && require.is_none() && head_key.is_none() {
         return;

@@ -124,7 +124,7 @@ pub trait Sandbox {
         let argv = git(&work, args);
         let env = git_env(&work);
         let fut = self.run(argv, env);
-        Box::pin(async move { fut.await })
+        Box::pin(fut)
     }
 }
 
@@ -333,10 +333,7 @@ impl ApiSandbox {
         use crate::ndjson::{self, End, Line};
         let resp = self.c.open(hyper::Method::POST, &sb(&self.name, "/commands"), Some(&body)).await.map_err(sent)?;
         let mut out = Collected::default();
-        let end = ndjson::follow(resp.into_body(), |l, _| match l {
-            Line::Out { stderr, data } => out.push(*stderr, data),
-            _ => {}
-        })
+        let end = ndjson::follow(resp.into_body(), |l, _| if let Line::Out { stderr, data } = l { out.push(*stderr, data) })
         .await;
         if out.over {
             return Err(Error::Unanswered(ApiError::other(format!(

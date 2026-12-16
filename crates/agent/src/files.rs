@@ -241,6 +241,9 @@ impl<R: Read> Read for Capped<R> {
 /// `mode` is a file's when it is made (`O_CREAT`).
 pub(crate) fn open_beneath(dir: RawFd, name: &std::ffi::CStr, flags: libc::c_int, mode: libc::mode_t) -> io::Result<OwnedFd> {
     let how = OpenHow { flags: flags as u64, mode: mode as u64, resolve: RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS };
+    // SAFETY: `how` is the `#[repr(C)]` `struct open_how` the kernel reads,
+    // passed with its size; `dir` is an open descriptor and `name` a live C
+    // string for the call.
     let fd = unsafe {
         libc::syscall(libc::SYS_openat2, dir, name.as_ptr(), &how as *const OpenHow, std::mem::size_of::<OpenHow>())
     };

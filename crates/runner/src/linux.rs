@@ -193,6 +193,9 @@ pub fn resolve_uid(name: &str) -> io::Result<u32> {
         return Ok(n);
     }
     let cname = CString::new(name).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a NUL in the user name"))?;
+    // SAFETY: `getpwnam_r` fills `pw` and points its string fields into `buf`,
+    // both live past the call (a `buf` too small for the entry is ERANGE,
+    // never a read past it); `out` is set to `pw` or to null.
     let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
     let mut buf = vec![0u8; 4096];
     let mut out: *mut libc::passwd = std::ptr::null_mut();
@@ -223,6 +226,9 @@ pub fn nofile_for_child() -> io::Result<(u64, u64)> {
 
 /// The gid of the user `resolve_uid` names: its primary group.
 pub fn resolve_gid(name: &str, uid: u32) -> io::Result<u32> {
+    // SAFETY: as `resolve_uid` above: `pw` and `buf` outlive the call,
+    // `getpwuid_r` points `pw`'s strings into `buf`, and `out` is set to `pw`
+    // or to null.
     let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
     let mut buf = vec![0u8; 4096];
     let mut out: *mut libc::passwd = std::ptr::null_mut();
@@ -301,6 +307,11 @@ impl ProxyDrop {
         Ok(())
     }
 
+    /// # Safety
+    ///
+    /// Called from `apply`, in the forked child before its exec alone, where
+    /// it neither allocates nor takes a lock; `self.cgroup_procs` is the
+    /// runner's own cgroup file.
     unsafe fn join_cgroup(&self) -> io::Result<()> {
         let fd = libc::open(self.cgroup_procs.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
         if fd < 0 {
@@ -319,6 +330,11 @@ impl ProxyDrop {
         Ok(())
     }
 
+    /// # Safety
+    ///
+    /// Called from `apply`, in the forked child before its exec alone, where
+    /// it neither allocates nor takes a lock. It lowers the child to the
+    /// guest's uid and gid; anywhere else it costs the runner its privilege.
     unsafe fn drop_privileges(&self) -> io::Result<()> {
         for cap in 0..=self.cap_last_cap {
             if libc::prctl(libc::PR_CAPBSET_DROP, cap as libc::c_ulong, 0, 0, 0) < 0 {
@@ -351,6 +367,9 @@ impl ProxyDrop {
         }
         let hdr = CapHeader { version: 0x20080522 /* _LINUX_CAPABILITY_VERSION_3 */, pid: 0 };
         let data = [CapData { effective: 0, permitted: 0, inheritable: 0 }, CapData { effective: 0, permitted: 0, inheritable: 0 }];
+        // SAFETY: `hdr` and `data` are the `#[repr(C)]` shapes `capset` reads,
+        // `data` holds the two sets version 3 is defined with, and this runs in
+        // the single-threaded child `apply` was made for.
         if libc::syscall(libc::SYS_capset, &hdr as *const CapHeader, data.as_ptr()) < 0 {
             return Err(io::Error::last_os_error());
         }

@@ -53,6 +53,7 @@ STEPS=(
   "python3 scripts/site/build.py --check"
   "python3 -m unittest scripts/site/test_build.py"
   "cargo clippy --workspace --locked --all-targets -- -D warnings"
+  "python3 scripts/unsafe_ratchet.py"
   "cargo test --workspace --locked --profile ci"
   "cargo build --release --locked -p hostside-agent --target x86_64-unknown-linux-musl"
   "cargo check -p hostside --target aarch64-apple-darwin --locked"

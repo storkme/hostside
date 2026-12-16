@@ -90,6 +90,8 @@ jobs:
       - if: steps.changes.outputs.rust == 'true'
         run: cargo clippy --workspace --locked --all-targets -- -D warnings
       - if: steps.changes.outputs.rust == 'true'
+        run: python3 scripts/unsafe_ratchet.py
+      - if: steps.changes.outputs.rust == 'true'
         run: cargo test --workspace --locked --profile ci
       - if: steps.changes.outputs.rust == 'true'
         run: cargo build --release --locked -p hostside-agent --target x86_64-unknown-linux-musl

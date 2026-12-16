@@ -547,6 +547,12 @@ pub(crate) static NO_CLOSE_RANGE: std::sync::atomic::AtomicBool = std::sync::ato
 /// kernel has it (5.9) and a filter lets it through; else each one up to the
 /// `RLIMIT_NOFILE` soft limit (at most 1 << 20), so a failure of the call never
 /// leaves a descriptor to a child. Raw syscalls only: safe in a fork child.
+///
+/// # Safety
+///
+/// For the forked child before its exec, or an already single-threaded path:
+/// it allocates nothing and takes no lock. `first`..=`last` are descriptors
+/// the caller is willing to have closed.
 pub(crate) unsafe fn close_fds(first: u32, last: u32) {
     #[cfg(test)]
     let skip = NO_CLOSE_RANGE.load(std::sync::atomic::Ordering::Relaxed);
@@ -587,6 +593,12 @@ impl ChildPlan {
     /// failure before exec is said on stderr as a shell would write it, and
     /// the exit is 127 (1 for the cwd, 126 for privilege drop). Only syscalls
     /// and stack buffers here: no lock, no allocation.
+    ///
+    /// # Safety
+    ///
+    /// Runs in the forked child, before its exec alone: no allocation and no
+    /// lock, which is what makes it callable there. The stream descriptors
+    /// passed in are the child's to take.
     pub(crate) unsafe fn exec_with_status(
         &self,
         stdin_r: i32,
@@ -674,6 +686,10 @@ impl ChildPlan {
     }
 }
 
+/// # Safety
+///
+/// Called only from the fork child (after an exec or setup step failed), where
+/// raw `write` and a stack buffer are the only things used: no allocation, no lock.
 unsafe fn fail_child(status_w: Option<i32>, prefix: &[u8], code: libc::c_int) -> ! {
     let e = io::Error::last_os_error();
     let errno = e.raw_os_error().unwrap_or(libc::EIO);
@@ -687,6 +703,11 @@ unsafe fn fail_child(status_w: Option<i32>, prefix: &[u8], code: libc::c_int) ->
 
 /// Writes `prefix` and the error's code on fd 2, into a stack buffer: no
 /// allocation, no lock (the child is after a fork).
+///
+/// # Safety
+///
+/// Called only from the fork child, where `write` to a descriptor the child
+/// already holds and a stack buffer are the only things used.
 unsafe fn report(fd: i32, prefix: &[u8], e: &io::Error) {
     let mut buf = [0u8; 1024];
     let mut n = 0;

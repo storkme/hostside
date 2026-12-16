@@ -2035,12 +2035,11 @@ mod tests {
 
     /// A pair of sockets as the agent and the host have them.
     fn pair() -> (Arc<Conn>, Stream, Stream) {
-        let mut fds = [0i32; 2];
-        // Close-on-exec: a process another test starts (the daemon test's `sleep 5`) must not
-        // inherit the host's end, or the host's going is not seen until that process ends.
-        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0, fds.as_mut_ptr()) }, 0);
-        let (conn, reader) = Conn::new(Stream::from_raw(fds[0])).unwrap();
-        (conn, reader, Stream::from_raw(fds[1]))
+        // Close-on-exec: `Stream::pair` sets it, so a process another test starts (the daemon
+        // test's `sleep 5`) does not inherit the host's end, and the host's going is seen.
+        let (agent, host) = Stream::pair().unwrap();
+        let (conn, reader) = Conn::new(agent).unwrap();
+        (conn, reader, host)
     }
 
     /// The frames from the host's side, to its end (the exit, or a close).

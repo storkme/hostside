@@ -86,10 +86,13 @@ impl Stream {
         Ok(addr.svm_cid)
     }
 
-    /// A stream over a descriptor of a test's (a socketpair's).
+    /// A connected pair of streams, as `socketpair(2)` with `SOCK_CLOEXEC`: for a test that
+    /// wants the agent's `Stream` over one end.
     #[cfg(test)]
-    pub(crate) fn from_raw(fd: std::os::fd::RawFd) -> Stream {
-        Stream { fd: unsafe { OwnedFd::from_raw_fd(fd) } }
+    pub(crate) fn pair() -> io::Result<(Stream, Stream)> {
+        use std::os::unix::net::UnixStream;
+        let (a, b) = UnixStream::pair()?;
+        Ok((Stream { fd: a.into() }, Stream { fd: b.into() }))
     }
 
     /// Another handle on the same socket, for a thread of its own.

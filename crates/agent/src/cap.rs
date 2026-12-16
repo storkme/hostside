@@ -8,9 +8,8 @@
 //! `(sb.cid, sb.cap)` itself. Whatever runs in a guest holds that guest's grants (ADR-0004;
 //! proposal 0004's in-guest user split, H-14, was withdrawn on 2026-12-01).
 
-use std::ffi::CString;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -118,59 +117,24 @@ where
     crate::log!("cap: connection {n} ended");
 }
 
-/// Removes any stale socket at `path`, binds a `0600` Unix stream listener (initial node
-/// permissions are governed by `init`'s umask, then explicitly set via `chown`/`chmod` after
-/// `bind`), and sets owner `uid:gid` and mode `0600`.
+/// Removes any stale socket at `path`, binds a `0600` Unix stream listener, and sets its owner
+/// `uid:gid` and mode `0600`. `UnixListener::bind` makes the node under the process umask; the
+/// owner and mode are set on the path once it exists. The kernel backlog is `std`'s (128);
+/// `CONNECTIONS` bounds what the accept loop holds open, not what may wait to be accepted.
 fn bind_cap_socket(path: &Path, uid: u32, gid: u32) -> io::Result<UnixListener> {
     match std::fs::remove_file(path) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    let bytes = path.as_os_str().as_encoded_bytes();
-    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-    if bytes.is_empty() || bytes.len() >= addr.sun_path.len() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "cap socket path too long"));
-    }
-    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
-    for (dst, &src) in addr.sun_path.iter_mut().zip(bytes.iter()) {
-        *dst = src as libc::c_char;
-    }
-    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let sock = unsafe { OwnedFd::from_raw_fd(fd) };
-    if unsafe { libc::fchmod(sock.as_raw_fd(), 0o600) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let addr_len = std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1;
-    let rc = unsafe {
-        libc::bind(
-            sock.as_raw_fd(),
-            &addr as *const libc::sockaddr_un as *const libc::sockaddr,
-            addr_len as libc::socklen_t,
-        )
-    };
-    if rc < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if unsafe { libc::listen(sock.as_raw_fd(), CONNECTIONS as libc::c_int) } < 0 {
-        let _ = std::fs::remove_file(path);
-        return Err(io::Error::last_os_error());
-    }
-    let cpath = CString::new(bytes).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "cap socket path holds NUL"))?;
-    if unsafe { libc::chown(cpath.as_ptr(), uid, gid) } < 0 {
-        let e = io::Error::last_os_error();
+    let listener = UnixListener::bind(path)?;
+    let set = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .and_then(|_| std::os::unix::fs::chown(path, Some(uid), Some(gid)));
+    if let Err(e) = set {
         let _ = std::fs::remove_file(path);
         return Err(e);
     }
-    if unsafe { libc::chmod(cpath.as_ptr(), 0o600) } < 0 {
-        let e = io::Error::last_os_error();
-        let _ = std::fs::remove_file(path);
-        return Err(e);
-    }
-    Ok(UnixListener::from(sock))
+    Ok(listener)
 }
 
 #[cfg(test)]
@@ -209,12 +173,9 @@ mod tests {
 
         let (host_tx, host_rx) = mpsc::channel::<Stream>();
         let dial = Arc::new(move || {
-            let mut fds = [0i32; 2];
-            if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0, fds.as_mut_ptr()) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            host_tx.send(Stream::from_raw(fds[1])).map_err(io::Error::other)?;
-            Ok(Stream::from_raw(fds[0]))
+            let (client, host) = Stream::pair()?;
+            host_tx.send(host).map_err(io::Error::other)?;
+            Ok(client)
         });
 
         let cap = Cap::start_with(&sock_path, uid, gid, dial).unwrap();

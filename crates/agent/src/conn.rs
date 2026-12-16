@@ -97,10 +97,9 @@ mod tests {
     /// a character's boundary; then the reader finds the connection gone.
     #[test]
     fn a_refusal_is_one_error_frame() {
-        let mut fds = [0i32; 2];
-        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0, fds.as_mut_ptr()) }, 0);
-        let (conn, _reader) = Conn::new(Stream::from_raw(fds[0])).unwrap();
-        let mut host = Stream::from_raw(fds[1]);
+        let (agent, host_end) = Stream::pair().unwrap();
+        let (conn, _reader) = Conn::new(agent).unwrap();
+        let mut host = host_end;
         conn.refuse(code::ESCAPE, "3 entries");
         conn.refuse(code::IO_ERROR, format!("{}é", "x".repeat(MESSAGE_MAX - 1)));
         conn.close();

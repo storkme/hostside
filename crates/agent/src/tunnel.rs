@@ -149,10 +149,9 @@ mod tests {
 
     #[test]
     fn fin_then_rst_or_eof_tears_down_peer() {
-        let mut host_fds = [0i32; 2];
-        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0, host_fds.as_mut_ptr()) }, 0);
-        let (conn, reader) = Conn::new(Stream::from_raw(host_fds[0])).unwrap();
-        let mut host = Stream::from_raw(host_fds[1]);
+        let (agent, host_end) = Stream::pair().unwrap();
+        let (conn, reader) = Conn::new(agent).unwrap();
+        let mut host = host_end;
 
         let (peer_a, mut peer_b) = UnixStream::pair().unwrap();
         let t = std::thread::spawn(move || {

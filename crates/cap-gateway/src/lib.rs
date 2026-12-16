@@ -13,7 +13,7 @@
 //! Three more kinds have no tool behind them: the gateway itself reaches
 //! an upstream over the network and attaches a credential that only it
 //! holds (`net`, `outbound`, `github`). `http_route` is one operation of an
-//! HTTP API; `git_fetch` and `git_push` are Git's two exchanges with one
+//! HTTP API; `http_api` is every path under a prefix of one; `git_fetch` and `git_push` are Git's two exchanges with one
 //! repository, a push judged ref by ref before a byte of it is sent on
 //! (`plan`, `gitpkt`). For these the gateway enforces the grant's scope
 //! itself (`scope`).

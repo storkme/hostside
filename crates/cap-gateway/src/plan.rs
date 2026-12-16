@@ -11,6 +11,9 @@
 //!
 //! - **`backend`**: a tool on a Unix socket. The caller's headers go on,
 //!   minus the ones that claim or steer; the caller's identity is stamped on.
+//! - **`http_api`**: every path under a prefix of an HTTP API. `backend`'s
+//!   matching of paths and query, `http_route`'s headers and credential, and no
+//!   identity stamps.
 //! - **`http_route`**: one operation of an HTTP API. The path matches a
 //!   template segment for segment; only the menu's `allow_headers` go on.
 //!   Two rules a menu entry may add (proposal 0006): what its body may say
@@ -114,6 +117,20 @@ pub struct Asked<'a> {
     pub headers: &'a HeaderMap,
 }
 
+/// The caller's headers that go on, and the gateway's own `user-agent`: no other
+/// header of the caller's leaves.
+fn listed_headers(allow_headers: &[String], asked: &HeaderMap) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    for name in allow_headers {
+        let Ok(name) = HeaderName::from_bytes(name.as_bytes()) else { continue };
+        for v in asked.get_all(&name) {
+            headers.append(name.clone(), v.clone());
+        }
+    }
+    headers.insert(USER_AGENT, HeaderValue::from_static("hostside-gateway"));
+    headers
+}
+
 fn with_query(mut path: String, query: Option<&str>) -> String {
     if let Some(q) = query.filter(|q| !q.is_empty()) {
         path.push('?');
@@ -166,6 +183,39 @@ pub fn plan(net: &Net, upstreams: &BTreeMap<String, Upstream>, entry: &Capabilit
                 target: asked.rest.to_string(),
             })
         }
+        Capability::HttpApi { upstream, methods, allow_prefixes, allow_query, allow_query_keys, allow_headers, .. } => {
+            if !methods.iter().any(|m| m == asked.method.as_str()) {
+                return Err(METHOD);
+            }
+            if matches!(*asked.method, Method::GET | Method::HEAD) && framed_body(asked.headers) {
+                return Err(NO_BODY);
+            }
+            if !path::prefix_allows(allow_prefixes, asked.rest) {
+                return Err(OUTSIDE);
+            }
+            if !path::query_allowed(asked.query, *allow_query, allow_query_keys) {
+                return Err(QUERY);
+            }
+            // No placeholder, repository or head prefix is ever held: a grant that has
+            // any is not obeyed in part (it is refused when it is registered).
+            if !matches!(&grant.rules, Rules::Route { repos: None, placeholders, head_prefix: None } if placeholders.is_empty()) {
+                return Err(NOT_YOURS);
+            }
+            let Some(up) = net.http.get(upstream) else {
+                return Err(backend::UPSTREAM_ERROR);
+            };
+            let path = if asked.rest.is_empty() { "/" } else { asked.rest };
+            Ok(Plan {
+                dest: Dest::Http(Arc::clone(up)),
+                path_and_query: with_query(format!("{}{path}", up.target.base().prefix), asked.query),
+                headers: listed_headers(allow_headers, asked.headers),
+                whole: true,
+                push: None,
+                body: BodyRules::default(),
+                pull: None,
+                target: asked.rest.to_string(),
+            })
+        }
         Capability::HttpRoute { upstream, methods, path_template, github_owner_placeholder, github_repo_placeholder, permissions, allow_headers, allow_query_keys, .. } => {
             if !methods.iter().any(|m| m == asked.method.as_str()) {
                 return Err(METHOD);
@@ -197,14 +247,7 @@ pub fn plan(net: &Net, upstreams: &BTreeMap<String, Upstream>, entry: &Capabilit
                     return Err(NOT_YOURS);
                 }
             }
-            let mut headers = HeaderMap::new();
-            for name in allow_headers {
-                let Ok(name) = HeaderName::from_bytes(name.as_bytes()) else { continue };
-                for v in asked.headers.get_all(&name) {
-                    headers.append(name.clone(), v.clone());
-                }
-            }
-            headers.insert(USER_AGENT, HeaderValue::from_static("hostside-gateway"));
+            let mut headers = listed_headers(allow_headers, asked.headers);
             // A body under rules is judged as JSON, so it leaves as JSON: the type
             // is the gateway's word and not the caller's, or a caller could have an
             // upstream read as a form what was judged as an object.
@@ -690,6 +733,21 @@ methods = ["GET"]
 path_template = "/items/{id}"
 allow_query_keys = ["q"]
 ceiling = { per_day = 1, concurrent = 1, body_max_bytes = 1, response_max_bytes = 1 }
+[capabilities."api.all"]
+kind = "http_api"
+upstream = "api"
+methods = ["GET", "POST"]
+allow_prefixes = ["/v1", "/open/x"]
+allow_query_keys = ["q"]
+allow_headers = ["accept"]
+ceiling = { per_day = 1, concurrent = 1, body_max_bytes = 1, response_max_bytes = 1 }
+[capabilities."api.any"]
+kind = "http_api"
+upstream = "api"
+methods = ["GET"]
+allow_prefixes = ["/"]
+allow_query = true
+ceiling = { per_day = 1, concurrent = 1, body_max_bytes = 1, response_max_bytes = 1 }
 [capabilities."hub.push"]
 kind = "git_push"
 upstream = "hub"
@@ -769,6 +827,60 @@ ceiling = { per_day = 1, concurrent = 1, body_max_bytes = 1, response_max_bytes 
         assert_eq!(planned.path_and_query, "/items/7?q=1");
         // A grant cannot be registered so (`scope::route_rules`). If one were held, it is not half obeyed.
         grant.rules = Rules::Route { repos: RepoSet::parse(&["example-org/one"]), placeholders: BTreeMap::new(), head_prefix: None };
+        assert_eq!(word(plan(&net, &cfg.upstreams, entry, &grant, &asked, &[])), Some(NOT_YOURS));
+    }
+
+    #[test]
+    fn an_http_api_sends_what_is_under_a_prefix_with_the_listed_headers_and_no_stamps() {
+        let (cfg, net) = rig();
+        let entry = &cfg.capabilities["api.all"];
+        let grant = entry.judge(&json!({})).unwrap();
+        let guest = headers(&[("accept", "text/plain"), ("content-type", "application/json"), ("authorization", "Bearer x"), ("x-other", "1")]);
+        let stamps = [("capability-client", "agent-a".to_string())];
+        let ask = |method: &Method, rest: &'static str, query: Option<&'static str>, h: &HeaderMap| plan(&net, &cfg.upstreams, entry, &grant, &Asked { method, rest, query, headers: h }, &stamps);
+        let Ok(p) = ask(&Method::GET, "/v1/a/b", Some("q=1"), &guest) else { panic!("refused") };
+        assert_eq!(p.path_and_query, "/v1/a/b?q=1");
+        assert_eq!(p.target, "/v1/a/b");
+        let names: Vec<&str> = p.headers.keys().map(|n| n.as_str()).collect();
+        assert_eq!(p.headers.len(), 2, "{names:?}");
+        assert_eq!(p.headers["accept"], "text/plain");
+        assert_eq!(p.headers["user-agent"], "hostside-gateway");
+        assert!(p.whole && p.push.is_none() && p.pull.is_none() && !p.body.any());
+        // A prefix is whole segments; `/open/x` is two.
+        assert!(ask(&Method::GET, "/v1", None, &guest).is_ok());
+        assert!(ask(&Method::GET, "/open/x/y", None, &guest).is_ok());
+        for outside in ["/v10", "/v1x/a", "/open", "/open/xy", "/other", "", "/"] {
+            assert_eq!(word(ask(&Method::GET, outside, None, &guest)), Some(OUTSIDE), "{outside}");
+        }
+        assert_eq!(word(ask(&Method::DELETE, "/v1/a", None, &guest)), Some(METHOD));
+        assert_eq!(word(ask(&Method::GET, "/v1/a", Some("admin=1"), &guest)), Some(QUERY));
+        assert_eq!(word(ask(&Method::GET, "/v1/a", Some("q=1;q=2"), &guest)), Some(QUERY));
+        assert_eq!(word(ask(&Method::GET, "/v1/a", None, &headers(&[("content-length", "3")]))), Some(NO_BODY));
+        assert_eq!(word(ask(&Method::GET, "/v1/a", None, &headers(&[("transfer-encoding", "chunked")]))), Some(NO_BODY));
+        // A body on another method goes on unjudged.
+        assert!(ask(&Method::POST, "/v1/a", None, &headers(&[("content-length", "3")])).is_ok());
+
+        // A prefix of "/" is every path, any query when the menu says so; an empty rest is "/".
+        let entry = &cfg.capabilities["api.any"];
+        let grant = entry.judge(&json!({})).unwrap();
+        let ask = |rest: &'static str, query: Option<&'static str>| plan(&net, &cfg.upstreams, entry, &grant, &Asked { method: &Method::GET, rest, query, headers: &guest }, &stamps);
+        let Ok(p) = ask("", Some("a=1&b=2")) else { panic!("refused") };
+        assert_eq!(p.path_and_query, "/?a=1&b=2");
+        assert_eq!(p.headers.len(), 1, "no header of the caller's is listed");
+        assert!(ask("/any/thing", None).is_ok());
+    }
+
+    #[test]
+    fn an_http_api_that_is_held_with_a_scope_is_not_obeyed_in_part() {
+        let (cfg, net) = rig();
+        let entry = &cfg.capabilities["api.all"];
+        let mut grant = entry.judge(&json!({})).unwrap();
+        let none = headers(&[]);
+        let asked = Asked { method: &Method::GET, rest: "/v1/a", query: None, headers: &none };
+        assert!(plan(&net, &cfg.upstreams, entry, &grant, &asked, &[]).is_ok());
+        grant.rules = Rules::Route { repos: RepoSet::parse(&["example-org/one"]), placeholders: BTreeMap::new(), head_prefix: None };
+        assert_eq!(word(plan(&net, &cfg.upstreams, entry, &grant, &asked, &[])), Some(NOT_YOURS));
+        grant.rules = Rules::Free;
         assert_eq!(word(plan(&net, &cfg.upstreams, entry, &grant, &asked, &[])), Some(NOT_YOURS));
     }
 

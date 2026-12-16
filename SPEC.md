@@ -3195,7 +3195,7 @@ lines, its metrics, or the audit, which keeps the names alone.
 trusted client's sandboxes a capability's `per_day` is the number the menu's
 ceiling writes for it, or the client's grant `limits`, the lower where both
 do; where neither writes one there is none: the kind's default (200 a day
-for a `backend`, 50 for an `http_route`, 100 for a `git_push`, 200 for a
+for a `backend`, 50 for an `http_route` or an `http_api`, 100 for a `git_push`, 200 for a
 `git_fetch`; docs/cap.md, *Each kind's default ceiling*) does not apply to
 it. That key alone: every other key of a ceiling keeps the kind's default
 for every client, `per_minute` among them (it bounds one guest, and the

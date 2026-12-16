@@ -182,6 +182,32 @@ fn configs_that_agree_give_nothing() {
 }
 
 #[test]
+fn a_grant_of_an_http_api_is_judged_like_any_other() {
+    let gateway_text = format!(
+        "{GATEWAY_HEAD}[upstreams.web]\nkind = \"http\"\nbase = \"https://api.example.com/v1\"\n\
+         [capabilities.jira]\nkind = \"http_api\"\nupstream = \"web\"\nmethods = [\"GET\"]\nallow_prefixes = [\"/\"]\nceiling = {{ per_day = 10 }}\n"
+    );
+    let grant = |body: &str| changed(BROKER, GRANT, &format!("[clients.coder.grants.jira]\n{body}"));
+    // On the menu, and inside its ceiling.
+    for body in ["", "limits = { per_day = 10 }", "scope = {}\nlimits = { per_day = 3 }"] {
+        let got = findings(&grant(body), RUNNER, &gateway_text);
+        assert!(got.is_empty(), "{body:?}: {got:#?}");
+    }
+    // Over the ceiling: the gateway's word, for the key.
+    let got = findings(&grant("limits = { per_day = 11 }"), RUNNER, &gateway_text);
+    assert_eq!(got.len(), 1, "{got:#?}");
+    assert!(got[0].starts_with(&at("clients.coder.grants.\"jira\".limits.per_day")) && got[0].contains("over_ceiling"), "{got:#?}");
+    // A scope: this kind has none to take.
+    let got = findings(&grant("scope = { repos = [\"example-org/one\"] }"), RUNNER, &gateway_text);
+    assert_eq!(got.len(), 1, "{got:#?}");
+    assert!(got[0].starts_with(&at("clients.coder.grants.\"jira\".scope.repos")) && got[0].contains("bad_scope: the gateway does not take this scope for a http_api capability"), "{got:#?}");
+    // A name not on the menu.
+    let got = findings(&changed(&grant(""), "grants.jira", "grants.jirra"), RUNNER, &gateway_text);
+    assert_eq!(got.len(), 1, "{got:#?}");
+    assert!(got[0].contains("not on the gateway's menu (has: jira)"), "{got:#?}");
+}
+
+#[test]
 fn every_grant_is_on_the_menu() {
     // 1. A name the menu does not have, in the broker's own spelling of it.
     let typo = changed(

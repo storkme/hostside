@@ -26,7 +26,7 @@ A call that passes is carried out in one of two ways, by the capability's
 - **`backend`**: it goes on to a tool with the caller's identity stamped
   on it. What the call *means* is the tool's to decide, and any credential
   it needs is the tool's own.
-- **`http_route`, `git_fetch`, `git_push`**: there is no tool. The gateway
+- **`http_route`, `http_api`, `git_fetch`, `git_push`**: there is no tool. The gateway
   itself reaches an upstream over the network and attaches a credential
   that only it holds: a static secret, or a GitHub App token minted for
   the one repository the call names. For these the gateway enforces the
@@ -92,7 +92,7 @@ Every capability:
 | key | |
 |---|---|
 | name | `^[a-z0-9][a-z0-9._-]{0,63}$`: the broker's rule for a grant's name, which it must match |
-| `kind` | `backend`, `http_route`, `git_fetch` or `git_push` |
+| `kind` | `backend`, `http_route`, `http_api`, `git_fetch` or `git_push` |
 | `upstream` | one of `[upstreams.*]`, of a kind this capability's kind goes with |
 | `description` | optional, 512 bytes: one line for a caller that asks what it holds |
 | `ceiling` | optional, and every key of it optional (the owner's decision, 2026-12-06): a key left out is its **kind's default** (the table below), so a capability with no `ceiling` holds its kind's, and `ceiling = { per_day = 50 }` holds 50 a day and the default of the rest. The keys: `per_day`, `per_minute`, `concurrent`, `body_max_bytes` (at most 16 MiB, the front's own cap; `pack_max_bytes` is the same key by a push's name), `response_max_bytes` (at most 1 GiB), `max_secs` (1 to 3600): none zero. `max_secs` is the longest one call may take, from the gateway reading its head to the last byte of its answer; left out it is 600 seconds for every kind. An operator may lower or raise any key, one at a time. `--check-config` prints, per capability, the ceiling in force and the keys that took the default. **A config written before that decision keeps its meaning:** a ceiling that gives the four keys that were required then (`per_day`, `concurrent`, `body_max_bytes`, `response_max_bytes`) and leaves `per_minute` out has no minute's limit, as it had none. In any other ceiling, `per_minute` left out is the kind's number |
@@ -103,6 +103,7 @@ Every capability:
 |---|---|---|---|---|---|---|
 | `backend` | 200 | 10 | 2 | 65536 | 1048576 | 600 |
 | `http_route` | 50 | 5 | 2 | 65536 | 1048576 | 600 |
+| `http_api` | 50 | 5 | 2 | 65536 | 1048576 | 600 |
 | `git_push` | 100 | 10 | 2 | 16777216 (`pack_max_bytes`) | 1048576 | 600 |
 | `git_fetch` | 200 | 20 | 4 | 2097152 | 268435456 | 600 |
 
@@ -135,6 +136,58 @@ of an HTTP API.
 | `github_pull_placeholder` | the ownership rule: which placeholder names a pull request. Taken only where the template begins `/repos/{owner}/{repo}/pulls/{p}` or `/repos/{owner}/{repo}/issues/{p}`, `{owner}` and `{repo}` being the two GitHub placeholders above and `{p}` this one: anywhere else the number is not a pull request's (`…/issues/comments/{id}` is a comment's). The `permissions` must hold `pull_requests`, at either level (the rule asks GitHub with the capability's own token), and **the ceiling in force must have a `per_minute`** (*Limits*): given, or the kind's default. Only a ceiling written whole as before 2026-12-06, with the four keys once required and no `per_minute`, has none, and the check refuses it here (`ceiling.per_minute: required with github_pull_placeholder`), as it always did |
 | `github_pull_head_key` | which key of the body names the head of a new pull request: one of `body_keys`. A `POST` route whose template ends `/pulls` on a `github_app` upstream without it lets a caller open a pull request from any branch of the repository: allowed, and `--check-config` and the start both warn |
 | `body_keys`, `no_mentions`, `body_values`, `body_require` | optional: the body rules (same section), each off unless set. `body_keys = ["body"]`: the body is a JSON object with these top-level keys and no other, each value a string, a number or a boolean. `no_mentions = ["body"]`: these keys' values hold no `@`. `body_values = { state = ["closed"] }`: the strings this key may be (1 to 32 of them, 256 bytes each at most). `body_require = ["organization"]`: these keys must be in the body. A key is `[A-Za-z0-9_-]{1,64}`, named once; a list is not empty. **`body_keys` is required by the others** (and by `github_pull_head_key`), which name only keys it lists. **Never on a capability whose methods include `GET` or `HEAD`**, which carry no body |
+
+`kind = "http_api"` (upstream: `http`): **every path under a prefix** of an
+HTTP API (HS-164, 2026-12-16). A `backend`'s matching of paths and query, and
+an `http_route`'s headers and credential, in one entry.
+
+```toml
+[capabilities.jira]
+kind = "http_api"
+upstream = "jira"
+methods = ["GET"]
+allow_prefixes = ["/"]
+allow_query = true
+```
+
+| key | |
+|---|---|
+| `upstream` | required, of kind `http`. A `github_app` upstream is refused (the gateway mints that token itself, one repository at a time: use an `http_route`), and so is a `unix` one (a tool on this host is a `backend`) |
+| `methods` | as above; at least one |
+| `allow_prefixes` | required, at least one; exactly a `backend`'s: whole segments, `/read` admits `/read` and `/read/x` and never `/readme`, and `"/"` is every path |
+| `allow_query` / `allow_query_keys` | exactly a `backend`'s. Default: a query is refused |
+| `allow_headers` | exactly an `http_route`'s: the caller's headers that go on, and no other, none of the names an `http_route` refuses |
+| `description`, `ceiling` | as every kind; the default ceiling is an `http_route`'s |
+
+Nothing else: no body rules, no `permissions`, no `repos`, no `github_*` key
+(each is an unknown key, refused). A grant of it takes **no `scope`** (a key in
+one is `bad_scope`, as for an `http_route` whose template has no placeholder),
+and `limits` as any grant does.
+
+A call is `/call/<name>/<rest>`. It is refused unsent when its method is not
+listed, when it is a `GET` or a `HEAD` with a body, when `<rest>` is under no
+prefix (an empty `<rest>` is `/`), or when its query is not the menu's. It goes
+on as an `http_route`'s does: the upstream `base`'s path in front of `<rest>`,
+the upstream's `auth` in place of any credential of the caller's, `user-agent:
+hostside-gateway`, the listed headers and no other, **no identity stamps**
+(those are a `backend`'s alone), and a body on any other method as it comes: its
+`content-type` goes on only if `allow_headers` lists it. The answer comes back as
+an `http_route`'s, under the same limits.
+
+**What it gives up against an `http_route`.** An `http_route` names one
+operation, so a guest can do that and nothing else with the credential. An
+`http_api` names a *part of the API*, and what the credential can do within it
+is the **key's own scope at the provider**, not the menu's: the gateway does not
+know the API's operations, it does not read a body, and it cannot tell a read
+from a destructive call on one path. Use it where the API's own token is already
+narrow (a read-only key, a key for one project) and one `http_route` per call
+would be many entries for no added safety; keep an `http_route`, with body
+rules, where the menu must be the boundary. `methods` is the one lever the
+menu keeps, and it holds the HTTP method and nothing more: with `["GET"]` no
+`POST`, `PUT`, `PATCH` or `DELETE` is sent, whatever the key could do. That
+makes a reader only of an API whose `GET`s change nothing. One that acts on a
+`GET` (a `/jobs/123/delete`) is still open to the guest, so there the key's own
+scope, or an `http_route`, is what holds it.
 
 `kind = "git_fetch"` and `kind = "git_push"` (upstream: `github_app`): Git
 over HTTP with one repository (*Git*, below).
@@ -1467,9 +1520,12 @@ request body, a cookie session):
   an entry is **one operation**: its methods and one `path_template`. A client
   that calls several routes (chat, then embeddings, then a list of models)
   through one base URL gets the one the entry lists, and the others are
-  refused. The menu has no entry that lists several paths and attaches a
-  credential: `allow_prefixes` is a `backend`'s, and a `backend` is a tool of
-  the operator's, not an upstream with a key. There are two ways: the client is
+  refused. An `http_route` is one operation. An **`http_api`** is the entry that
+  lists several paths and attaches a credential: `allow_prefixes = ["/"]` on one
+  capability, and the client's one base URL reaches every path of the API, with
+  the key's own scope as the only limit within it (*The menu*, `http_api`). That
+  is the answer where the key is already narrow; where it is not, there are two
+  other ways: the client is
   given a base URL for each route, where it takes one for each (separate
   settings for chat and embeddings, say), each naming its own capability; or a
   template with a `{placeholder}` (one segment of `[A-Za-z0-9._-]`), such as

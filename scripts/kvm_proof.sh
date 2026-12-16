@@ -916,6 +916,8 @@ EOF
         cat >> /etc/hostside/config.toml <<'EOF'
 [clients.captest.grants."model.messages.short"]
 [clients.captest.grants."model.messages.long"]
+# HS-164: an http_api on the model upstream (Phase 6's last calls).
+[clients.captest.grants."model.api"]
 EOF
     fi
 
@@ -1454,6 +1456,17 @@ methods = ["POST"]
 path_template = "/v1/messages"
 allow_headers = ["content-type", "accept", "anthropic-version", "anthropic-beta"]
 ceiling = { max_secs = 400 }
+
+# HS-164: every path under /v1/messages of the model API, POST alone (an http_api: a prefix, not a template), no query.
+# Phase 6 calls it for the credential, the prefix's whole segments and the refusals.
+[capabilities."model.api"]
+kind = "http_api"
+upstream = "model"
+description = "Everything under /v1/messages of the model API: POST only."
+methods = ["POST"]
+allow_prefixes = ["/v1/messages"]
+allow_headers = ["content-type", "accept", "anthropic-version", "anthropic-beta"]
+ceiling = { per_day = 200, per_minute = 30, concurrent = 2, body_max_bytes = 65536, response_max_bytes = 65536 }
 EOF
     fi
 

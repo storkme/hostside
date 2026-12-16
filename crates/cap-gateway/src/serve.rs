@@ -348,6 +348,12 @@ impl Gateway {
                     cap["paths"] = json!(allow_prefixes);
                     cap["query"] = if *allow_query { json!(true) } else if allow_query_keys.is_empty() { json!(false) } else { json!(allow_query_keys) };
                 }
+                Capability::HttpApi { methods, allow_prefixes, allow_query, allow_query_keys, allow_headers, .. } => {
+                    cap["methods"] = json!(methods);
+                    cap["paths"] = json!(allow_prefixes);
+                    cap["headers"] = json!(allow_headers);
+                    cap["query"] = if *allow_query { json!(true) } else if allow_query_keys.is_empty() { json!(false) } else { json!(allow_query_keys) };
+                }
                 Capability::HttpRoute {
                     methods,
                     path_template,

@@ -217,6 +217,24 @@ allow_headers = ["content-type"]
 allow_query_keys = ["q"]
 ceiling = { per_day = 1000, per_minute = 1000, concurrent = 8, body_max_bytes = 65536, response_max_bytes = 1048576 }
 
+[capabilities."plain.api"]
+kind = "http_api"
+upstream = "plain-bearer"
+description = "Everything under /items and /read of a static API."
+methods = ["GET", "POST"]
+allow_prefixes = ["/items", "/read"]
+allow_query_keys = ["q"]
+allow_headers = ["content-type"]
+ceiling = { per_day = 1000, per_minute = 1000, concurrent = 8, body_max_bytes = 65536, response_max_bytes = 1048576 }
+
+[capabilities."plain.api.any"]
+kind = "http_api"
+upstream = "plain-header"
+methods = ["GET"]
+allow_prefixes = ["/"]
+allow_query = true
+ceiling = { per_day = 1000, per_minute = 1000, concurrent = 8, body_max_bytes = 65536, response_max_bytes = 1048576 }
+
 [capabilities."plain.header"]
 kind = "http_route"
 upstream = "plain-header"
@@ -749,6 +767,85 @@ async fn a_static_credential_is_attached_in_each_of_its_three_forms() {
     assert_eq!(calls[2].names(), ["authorization", "host", "user-agent"]);
     assert_eq!(calls[2].header("authorization"), Some(format!("Basic {}", b64(&user_pass())).as_str()));
     assert!(rig.hub.mints().is_empty(), "a static credential asks no mint");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_http_api_is_every_path_under_its_prefixes_with_the_credential_and_the_listed_headers_alone() {
+    let rig = Rig::new().await;
+    rig.grant(json!({"plain.api": {}, "plain.api.any": {}})).await.unwrap();
+    let guest = [("Authorization", "Bearer the-guests-own"), ("X-Api-Key", "the-guests-own"), ("Cookie", "c=1"), ("Content-Type", "text/plain"), ("Accept", "*/*"), ("X-Capability-Client", "forged")];
+
+    // Under a prefix, whole segments: the credential in place of the guest's, the listed header
+    // alone, the query as it came, and none of the identity stamps a tool is sent.
+    let r = rig.send("GET", "/call/plain.api/items/book/7/deep?q=a%20b", &guest, b"").await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let r = rig.send("GET", "/call/plain.api/read", &[], b"").await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    // A body on another method goes on unjudged, its type only because the menu lists it.
+    let r = rig.send("POST", "/call/plain.api/items", &[("Content-Type", "text/plain"), ("Accept", "*/*")], b"hello").await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let r = rig.send("POST", "/call/plain.api/items", &[("Accept", "*/*")], b"hello").await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    // The other upstream's own form of credential, and any path and query.
+    let r = rig.send("GET", "/call/plain.api.any/anything/at/all?x=1&y=2", &guest, b"").await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let r = rig.send("GET", "/call/plain.api.any", &[], b"").await;
+    assert_eq!(r.status, 200, "{}", r.text());
+
+    let calls = rig.hub.calls();
+    assert_eq!(calls.len(), 6);
+    assert_eq!(calls[0].target(), "/static/items/book/7/deep?q=a%20b");
+    assert_eq!(calls[0].names(), ["authorization", "content-type", "host", "user-agent"]);
+    assert_eq!(calls[0].header("authorization"), Some(format!("Bearer {BEARER}").as_str()));
+    assert_eq!(calls[0].header("content-type"), Some("text/plain"));
+    assert_eq!(calls[0].header("user-agent"), Some("hostside-gateway"));
+    assert_eq!(calls[1].target(), "/static/read");
+    assert_eq!(calls[2].target(), "/static/items");
+    assert_eq!(calls[2].names(), ["authorization", "content-length", "content-type", "host", "user-agent"]);
+    assert_eq!(calls[2].body, b"hello");
+    assert_eq!(calls[3].names(), ["authorization", "content-length", "host", "user-agent"], "a content type goes on only if the menu lists it");
+    assert_eq!(calls[4].target(), "/static/anything/at/all?x=1&y=2");
+    assert_eq!(calls[4].names(), ["host", "user-agent", "x-api-key"]);
+    assert_eq!(calls[4].header("x-api-key"), Some(API_KEY));
+    assert_eq!(calls[5].target(), "/static/");
+    assert!(rig.hub.mints().is_empty(), "a static credential asks no mint");
+    let seen = rig.hub.seen().len();
+
+    // Outside every prefix, never sent: another segment, a prefix of a segment, a parent.
+    for path in ["/call/plain.api/other", "/call/plain.api/itemsx", "/call/plain.api/item", "/call/plain.api/", "/call/plain.api", "/call/plain.api/read2/x"] {
+        let want = if path == "/call/plain.api/" { (400, "bad_request") } else { (403, "scope") };
+        assert_eq!(rig.get(path).await.refusal(), want, "{path}");
+    }
+    assert_eq!(rig.get("/call/plain.api/items/../other").await.refusal(), (400, "bad_request"));
+    assert_eq!(rig.get("/call/plain.api/items%2f..%2f..%2fother").await.refusal(), (400, "bad_request"));
+    // A method that is not listed.
+    assert_eq!(rig.send("DELETE", "/call/plain.api/items/1", &[], b"").await.refusal(), (405, "bad_request"));
+    assert_eq!(rig.send("POST", "/call/plain.api.any/x", &[], b"").await.refusal(), (405, "bad_request"));
+    // A query that is not the menu's: a key not listed, and (with keys) a second separator.
+    assert_eq!(rig.get("/call/plain.api/items?admin=1").await.refusal(), (400, "bad_request"));
+    assert_eq!(rig.get("/call/plain.api/items?q=1&admin=1").await.refusal(), (400, "bad_request"));
+    assert_eq!(rig.get("/call/plain.api/items?q=1;admin=1").await.refusal(), (400, "bad_request"));
+    assert_eq!(rig.get("/call/plain.api/items?q=1").await.status, 200);
+    // A body on a GET or HEAD.
+    assert_eq!(rig.send("GET", "/call/plain.api/items", &[], b"{\"smuggled\":true}").await.refusal(), (400, "bad_request"));
+    assert_eq!(rig.send("GET", "/call/plain.api/items", &[("Transfer-Encoding", "chunked")], b"1\r\nx\r\n0\r\n\r\n").await.refusal(), (400, "bad_request"));
+    assert_eq!(rig.hub.seen().len(), seen + 1, "a refused call reached the upstream");
+
+    // A grant takes no scope, and limits as any grant.
+    for scope in [json!({"repos": ["example-org/one"]}), json!({"prefixes": ["/items"]}), json!({"id": ["1"]})] {
+        let r = rig.grant(json!({"plain.api": {"scope": scope}})).await;
+        assert!(r.is_err_and(|e| e.to_string().contains("bad_scope")), "registered with {scope}");
+    }
+    assert!(rig.grant(json!({"plain.api": {"scope": {}, "limits": {"per_day": 3}}})).await.is_ok());
+    assert!(rig.grant(json!({"plain.api": {"limits": {"per_day": 1001}}})).await.is_err_and(|e| e.to_string().contains("over_ceiling")));
+    rig.grant(json!({"plain.api": {"limits": {"per_day": 3}}})).await.unwrap();
+
+    // `/_grants` shows it as it shows a backend.
+    let page = rig.get("/_grants").await.json();
+    let cap = &page["capabilities"]["plain.api"];
+    assert_eq!(cap["kind"], "http_api");
+    assert_eq!((cap["methods"].clone(), cap["paths"].clone(), cap["headers"].clone(), cap["query"].clone()), (json!(["GET", "POST"]), json!(["/items", "/read"]), json!(["content-type"]), json!(["q"])));
+    assert_eq!(cap["limits"]["per_day"], 3);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

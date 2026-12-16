@@ -222,6 +222,28 @@ pub enum Capability {
         #[serde(default)]
         ceiling: CeilingSpec,
     },
+    /// Every path under a prefix of an HTTP API, the gateway's credential
+    /// attached and the caller's never: `http_route`'s treatment of headers
+    /// and the credential, `backend`'s matching of paths. The boundary is
+    /// the API key's own scope, not the menu's.
+    HttpApi {
+        upstream: String,
+        #[serde(default)]
+        description: Option<String>,
+        methods: Vec<String>,
+        /// As a `backend`'s: whole segments, `"/"` is every path.
+        allow_prefixes: Vec<String>,
+        /// As a `backend`'s: any query passes. Off by default.
+        #[serde(default)]
+        allow_query: bool,
+        #[serde(default)]
+        allow_query_keys: Vec<String>,
+        /// As an `http_route`'s: the caller's headers that go on. No other does.
+        #[serde(default)]
+        allow_headers: Vec<String>,
+        #[serde(default)]
+        ceiling: CeilingSpec,
+    },
     /// One operation of an HTTP API: a path template, with the gateway's
     /// credential attached and the caller's never.
     HttpRoute {
@@ -325,6 +347,7 @@ pub enum Capability {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CapKind {
     Backend,
+    HttpApi,
     HttpRoute,
     GitPush,
     GitFetch,
@@ -334,6 +357,7 @@ impl CapKind {
     pub fn name(self) -> &'static str {
         match self {
             CapKind::Backend => "backend",
+            CapKind::HttpApi => "http_api",
             CapKind::HttpRoute => "http_route",
             CapKind::GitPush => "git_push",
             CapKind::GitFetch => "git_fetch",
@@ -348,7 +372,7 @@ impl CapKind {
     pub fn default_ceiling(self) -> Ceiling {
         match self {
             CapKind::Backend => Ceiling { per_day: 200, per_minute: Some(10), concurrent: 2, body_max_bytes: 64 << 10, response_max_bytes: 1 << 20, max_secs: 600 },
-            CapKind::HttpRoute => Ceiling { per_day: 50, per_minute: Some(5), concurrent: 2, body_max_bytes: 64 << 10, response_max_bytes: 1 << 20, max_secs: 600 },
+            CapKind::HttpApi | CapKind::HttpRoute => Ceiling { per_day: 50, per_minute: Some(5), concurrent: 2, body_max_bytes: 64 << 10, response_max_bytes: 1 << 20, max_secs: 600 },
             CapKind::GitPush => Ceiling { per_day: 100, per_minute: Some(10), concurrent: 2, body_max_bytes: 16 << 20, response_max_bytes: 1 << 20, max_secs: 600 },
             CapKind::GitFetch => Ceiling { per_day: 200, per_minute: Some(20), concurrent: 4, body_max_bytes: 2 << 20, response_max_bytes: 256 << 20, max_secs: 600 },
         }
@@ -766,6 +790,7 @@ impl Capability {
     pub fn kind(&self) -> CapKind {
         match self {
             Capability::Backend { .. } => CapKind::Backend,
+            Capability::HttpApi { .. } => CapKind::HttpApi,
             Capability::HttpRoute { .. } => CapKind::HttpRoute,
             Capability::GitPush { .. } => CapKind::GitPush,
             Capability::GitFetch { .. } => CapKind::GitFetch,
@@ -776,6 +801,7 @@ impl Capability {
     pub fn ceiling_spec(&self) -> &CeilingSpec {
         match self {
             Capability::Backend { ceiling, .. }
+            | Capability::HttpApi { ceiling, .. }
             | Capability::HttpRoute { ceiling, .. }
             | Capability::GitPush { ceiling, .. }
             | Capability::GitFetch { ceiling, .. } => ceiling,
@@ -794,13 +820,14 @@ impl Capability {
 
     pub fn upstream(&self) -> &str {
         match self {
-            Capability::Backend { upstream, .. } | Capability::HttpRoute { upstream, .. } | Capability::GitPush { upstream, .. } | Capability::GitFetch { upstream, .. } => upstream,
+            Capability::Backend { upstream, .. } | Capability::HttpApi { upstream, .. } | Capability::HttpRoute { upstream, .. } | Capability::GitPush { upstream, .. } | Capability::GitFetch { upstream, .. } => upstream,
         }
     }
 
     pub fn description(&self) -> Option<&str> {
         match self {
             Capability::Backend { description, .. }
+            | Capability::HttpApi { description, .. }
             | Capability::HttpRoute { description, .. }
             | Capability::GitPush { description, .. }
             | Capability::GitFetch { description, .. } => description.as_deref(),
@@ -810,7 +837,7 @@ impl Capability {
     /// The menu's own `repos`, as a ceiling on a grant's.
     pub fn repos_ceiling(&self) -> Option<RepoSet> {
         match self {
-            Capability::Backend { .. } => None,
+            Capability::Backend { .. } | Capability::HttpApi { .. } => None,
             Capability::HttpRoute { repos, .. } | Capability::GitPush { repos, .. } | Capability::GitFetch { repos, .. } => repos.as_deref().and_then(RepoSet::parse),
         }
     }
@@ -894,6 +921,9 @@ impl Capability {
         let ceiling = self.repos_ceiling();
         judged.rules = match self {
             Capability::Backend { .. } => Rules::Free,
+            // No placeholder, no repository, no head prefix: any key of a scope is refused,
+            // as for an `http_route` on an `http` upstream with a template of none.
+            Capability::HttpApi { .. } => scope::route_rules(&judged.scope, &[], false, None, None)?,
             Capability::HttpRoute { path_template, github_repo_placeholder, .. } => {
                 let names = Template::parse(path_template).map(|t| t.placeholders()).unwrap_or_default();
                 scope::route_rules(&judged.scope, &names, github_repo_placeholder.is_some(), ceiling.as_ref(), self.head_prefix())?
@@ -1192,6 +1222,17 @@ impl Config {
                 bad.push(format!("{at}.ceiling.max_secs: 1 to 3600"));
             }
             match cap {
+                Capability::HttpApi { methods, allow_prefixes, allow_query, allow_query_keys, allow_headers, .. } => {
+                    match upstream {
+                        Some(Upstream::Http { auth, .. }) => check_header_not_credential(&mut bad, &at, allow_headers, auth.as_ref()),
+                        Some(Upstream::GithubApp { .. }) => bad.push(format!("{at}.upstream: an http_api's upstream is of kind \"http\": the gateway mints a github_app's token itself, for one repository at a time, so it is reached by an http_route")),
+                        Some(Upstream::Unix { .. }) => bad.push(format!("{at}.upstream: an http_api's upstream is of kind \"http\": a tool on this host is a backend")),
+                        None => {}
+                    }
+                    check_methods(&mut bad, &at, methods);
+                    check_prefixes_and_query(&mut bad, &at, allow_prefixes, *allow_query, allow_query_keys);
+                    check_allow_headers(&mut bad, &at, allow_headers);
+                }
                 Capability::Backend { methods, allow_prefixes, allow_query, allow_query_keys, .. } => {
                     // A tool is believed because its socket admits the gateway's uid alone
                     // (`A-16`). Nothing reached over TCP can check that, so a tool is a
@@ -1200,18 +1241,7 @@ impl Config {
                         bad.push(format!("{at}.upstream: a backend's upstream is of kind \"unix\""));
                     }
                     check_methods(&mut bad, &at, methods);
-                    if allow_prefixes.is_empty() {
-                        bad.push(format!("{at}.allow_prefixes: at least one (\"/\" is every path)"));
-                    }
-                    for p in allow_prefixes {
-                        if p != "/" && !path::canonical(p) {
-                            bad.push(format!("{at}.allow_prefixes: {p:?} is not \"/\" or a plain path of whole segments"));
-                        }
-                    }
-                    if *allow_query && !allow_query_keys.is_empty() {
-                        bad.push(format!("{at}: allow_query and allow_query_keys are one or the other"));
-                    }
-                    check_query_keys(&mut bad, &at, allow_query_keys);
+                    check_prefixes_and_query(&mut bad, &at, allow_prefixes, *allow_query, allow_query_keys);
                 }
                 Capability::HttpRoute {
                     methods,
@@ -1247,12 +1277,7 @@ impl Config {
                             Vec::new()
                         }
                     };
-                    for h in allow_headers {
-                        let token = !h.is_empty() && h.len() <= 64 && h.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-                        if !token || never_forwarded(h) {
-                            bad.push(format!("{at}.allow_headers: {h:?} is not a lowercase header a caller may send on"));
-                        }
-                    }
+                    check_allow_headers(&mut bad, &at, allow_headers);
                     for (key, value) in [("github_owner_placeholder", github_owner_placeholder), ("github_repo_placeholder", github_repo_placeholder)] {
                         if value.as_ref().is_some_and(|v| !names.contains(v)) {
                             bad.push(format!("{at}.{key}: not a placeholder of the template"));
@@ -1329,11 +1354,7 @@ impl Config {
                             }
                             // The gateway's value would win at the send, so this is safe; it is
                             // also a menu that says a caller may set the credential's own header.
-                            if let Some(Auth::HeaderFile { header, .. }) = auth {
-                                if allow_headers.iter().any(|h| h.eq_ignore_ascii_case(header)) {
-                                    bad.push(format!("{at}.allow_headers: {header:?} is the header the upstream's credential goes in"));
-                                }
-                            }
+                            check_header_not_credential(&mut bad, &at, allow_headers, auth.as_ref());
                         }
                         Some(Upstream::Unix { .. }) => bad.push(format!("{at}.upstream: an http_route's upstream is of kind \"http\" or \"github_app\"")),
                         None => {}
@@ -1438,6 +1459,42 @@ fn check_methods(bad: &mut Vec<String>, at: &str, methods: &[String]) {
             bad.push(format!("{at}.methods: {m:?} is not one of {METHODS:?}"));
         }
     }
+}
+
+/// A caller's header that may go on: a lowercase token, and not one a caller never sends.
+fn check_allow_headers(bad: &mut Vec<String>, at: &str, allow_headers: &[String]) {
+    for h in allow_headers {
+        let token = !h.is_empty() && h.len() <= 64 && h.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+        if !token || never_forwarded(h) {
+            bad.push(format!("{at}.allow_headers: {h:?} is not a lowercase header a caller may send on"));
+        }
+    }
+}
+
+/// The gateway's value would win at the send, so this is safe; it is also a menu
+/// that says a caller may set the credential's own header.
+fn check_header_not_credential(bad: &mut Vec<String>, at: &str, allow_headers: &[String], auth: Option<&Auth>) {
+    if let Some(Auth::HeaderFile { header, .. }) = auth {
+        if allow_headers.iter().any(|h| h.eq_ignore_ascii_case(header)) {
+            bad.push(format!("{at}.allow_headers: {header:?} is the header the upstream's credential goes in"));
+        }
+    }
+}
+
+/// The paths and the query a `backend` or an `http_api` admits.
+fn check_prefixes_and_query(bad: &mut Vec<String>, at: &str, allow_prefixes: &[String], allow_query: bool, allow_query_keys: &[String]) {
+    if allow_prefixes.is_empty() {
+        bad.push(format!("{at}.allow_prefixes: at least one (\"/\" is every path)"));
+    }
+    for p in allow_prefixes {
+        if p != "/" && !path::canonical(p) {
+            bad.push(format!("{at}.allow_prefixes: {p:?} is not \"/\" or a plain path of whole segments"));
+        }
+    }
+    if allow_query && !allow_query_keys.is_empty() {
+        bad.push(format!("{at}: allow_query and allow_query_keys are one or the other"));
+    }
+    check_query_keys(bad, at, allow_query_keys);
 }
 
 fn check_query_keys(bad: &mut Vec<String>, at: &str, keys: &[String]) {
@@ -1951,6 +2008,88 @@ ceiling = { per_day = 10, concurrent = 1, body_max_bytes = 65536, response_max_b
         assert_eq!(app_problems("installations = { \"example-org\" = 7 }", "installations = { \"example-org\" = 7, \"other-org\" = 8 }"), "");
     }
 
+    /// An `http_api` on an `http` upstream, with `extra` keys; the rest of the config is `BASE`.
+    fn api_problems(upstream: &str, extra: &str) -> String {
+        problems(&format!(
+            "[upstreams.api]\nkind = \"http\"\nbase = \"https://api.example.com/v1\"\nauth = {{ kind = \"header_file\", header = \"x-api-key\", file = \"/etc/hostside-gateway/keys/api\" }}\n\
+             [capabilities.jira]\nkind = \"http_api\"\nupstream = \"{upstream}\"\n{extra}"
+        ))
+    }
+
+    #[test]
+    fn an_http_api_is_judged_as_a_backends_paths_and_a_routes_headers() {
+        let ok = "methods = [\"GET\"]\nallow_prefixes = [\"/\"]\nallow_query = true\n";
+        assert_eq!(api_problems("api", ok), "");
+        assert_eq!(api_problems("api", &format!("{ok}description = \"Reads.\"\nallow_headers = [\"accept\"]\nceiling = {{ per_day = 5 }}")), "");
+        // Its ceiling when it writes none is an http_route's.
+        let cfg = Config::parse(&format!(
+            "{BASE}\n[upstreams.api]\nkind = \"http\"\nbase = \"https://api.example.com\"\n[capabilities.jira]\nkind = \"http_api\"\nupstream = \"api\"\n{ok}"
+        ))
+        .unwrap();
+        assert_eq!(cfg.capabilities["jira"].kind(), CapKind::HttpApi);
+        assert_eq!(cfg.capabilities["jira"].ceiling(), CapKind::HttpRoute.default_ceiling());
+        assert_eq!(CapKind::HttpApi.name(), "http_api");
+
+        let wrong = |upstream: &str, extra: &str, needle: &str| {
+            let p = api_problems(upstream, extra);
+            assert!(p.contains(needle), "{extra:?} on {upstream}: wanted {needle:?}, got {p:?}");
+        };
+        // The upstream: `http` alone, each other kind with its reason.
+        wrong("notes", ok, "an http_api's upstream is of kind \"http\": a tool on this host is a backend");
+        wrong("nope", ok, "no upstream");
+        let hub = |extra: &str| {
+            problems(&format!(
+                "[upstreams.gh]\nkind = \"github_app\"\napp_id = 1\ninstallations = {{ \"example-org\" = 7 }}\nprivate_key_file = \"/etc/hostside-gateway/keys/app.pem\"\n[capabilities.j]\nkind = \"http_api\"\nupstream = \"gh\"\n{extra}"
+            ))
+        };
+        let p = hub(ok);
+        assert!(p.contains("the gateway mints a github_app's token itself, for one repository at a time, so it is reached by an http_route"), "{p}");
+        // What a backend and a route refuse, refused by name.
+        wrong("api", "allow_prefixes = [\"/\"]", "methods"); // missing: a parse error naming the key
+        wrong("api", "methods = []\nallow_prefixes = [\"/\"]", "methods: at least one");
+        wrong("api", "methods = [\"get\"]\nallow_prefixes = [\"/\"]", "is not one of");
+        wrong("api", "methods = [\"GET\"]", "allow_prefixes");
+        wrong("api", "methods = [\"GET\"]\nallow_prefixes = []", "allow_prefixes: at least one");
+        for bad in ["/a/", "a", "/a/../b", "/a//b", "/a%2fb"] {
+            wrong("api", &format!("methods = [\"GET\"]\nallow_prefixes = [{bad:?}]"), "plain path");
+        }
+        wrong("api", &format!("{ok}allow_query_keys = [\"q\"]"), "one or the other");
+        wrong("api", "methods = [\"GET\"]\nallow_prefixes = [\"/\"]\nallow_query_keys = [\"q%\"]", "allow_query_keys");
+        for h in ["authorization", "cookie", "x-forwarded-for", "Content-Type", "host", "x-http-method-override", "user-agent", "x-capability-client"] {
+            wrong("api", &format!("{ok}allow_headers = [{h:?}]"), "allow_headers");
+        }
+        wrong("api", &format!("{ok}allow_headers = [\"x-api-key\"]"), "is the header the upstream's credential goes in");
+        // No body rules, permissions, repos or github keys: unknown keys.
+        for key in [
+            "body_keys = [\"a\"]",
+            "no_mentions = [\"a\"]",
+            "body_require = [\"a\"]",
+            "permissions = { issues = \"read\" }",
+            "repos = [\"example-org/one\"]",
+            "path_template = \"/a\"",
+            "github_repo_placeholder = \"repo\"",
+            "scope = {}",
+            "allow_methods = [\"GET\"]",
+        ] {
+            wrong("api", &format!("{ok}{key}"), "unknown field");
+        }
+    }
+
+    #[test]
+    fn an_http_apis_grant_takes_no_scope_and_limits_as_any_grant() {
+        let cfg = Config::parse(&format!(
+            "{BASE}\n[upstreams.api]\nkind = \"http\"\nbase = \"https://api.example.com\"\n[capabilities.jira]\nkind = \"http_api\"\nupstream = \"api\"\nmethods = [\"GET\"]\nallow_prefixes = [\"/\"]\nceiling = {{ per_day = 10 }}"
+        ))
+        .unwrap();
+        let cap = &cfg.capabilities["jira"];
+        assert_eq!(cap.judge(&json!({})).unwrap().limits.per_day, Some(10));
+        assert_eq!(cap.judge(&json!({"scope": {}, "limits": {"per_day": 3}})).unwrap().limits.per_day, Some(3));
+        assert_eq!(cap.judge(&json!({"limits": {"per_day": 11}})), Err(GrantError::OverCeiling));
+        for scope in [json!({"repos": ["example-org/one"]}), json!({"prefixes": ["/a"]}), json!({"branch_prefix": "bot/"})] {
+            assert_eq!(cap.judge(&json!({"scope": scope})), Err(GrantError::BadScope), "{scope}");
+        }
+    }
+
     #[test]
     fn a_route_never_writes_contents() {
         let p = app_problems("permissions = { pull_requests = \"write\" }", "permissions = { pull_requests = \"write\", contents = \"write\" }");
@@ -2362,8 +2501,9 @@ path_template = "/items"
 
     /// The owner's table (docs/cap.md, *Each kind's default ceiling*; the decision of
     /// 2026-12-06): a kind, and its five numbers as a ceiling is written.
-    const DEFAULTS: [(CapKind, u64, u64, u32, u64, u64); 4] = [
+    const DEFAULTS: [(CapKind, u64, u64, u32, u64, u64); 5] = [
         (CapKind::Backend, 200, 10, 2, 65536, 1048576),
+        (CapKind::HttpApi, 50, 5, 2, 65536, 1048576),
         (CapKind::HttpRoute, 50, 5, 2, 65536, 1048576),
         (CapKind::GitPush, 100, 10, 2, 16777216, 1048576),
         (CapKind::GitFetch, 200, 20, 4, 2097152, 268435456),

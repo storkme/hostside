@@ -3307,6 +3307,7 @@ def smoke_own_pulls(cap_sock_path, mock, gw_audit, broker_audit, gw_metrics=None
 # messages and count_tokens routes plus two messages routes with short and long call ceilings.
 MODEL = "model.messages"
 COUNT = "model.count_tokens"
+API = "model.api"  # an http_api: every path under /v1/messages (HS-164)
 RELAY_PORT = 8787
 MODEL_BASE = f"http://127.0.0.1:{RELAY_PORT}/call/{MODEL}"
 ANTHROPIC_VERSION = "2023-06-01"
@@ -3378,7 +3379,7 @@ def smoke_model_api(cap_sock_path, control_sock_path, model, gw_log, gw_metrics,
     name = other = None
     try:
         proof_timeout_ms = 600000 if long_call else 420000
-        timed_caps = ["model.messages.short", "model.messages.long"]
+        timed_caps = ["model.messages.short", "model.messages.long", API]
         st, sb = call(cap_sock_path, "POST", "/v1/sandboxes", {"task": "kvm-model", "vcpus": 1, "timeout_ms": proof_timeout_ms, "grants": [MODEL, COUNT, *timed_caps]})
         if not check(
             f"create a sandbox at profile deny-all with grants=['{MODEL}','{COUNT}',{timed_caps}] and timeout_ms={proof_timeout_ms}",
@@ -3737,6 +3738,29 @@ def smoke_model_api(cap_sock_path, control_sock_path, model, gw_log, gw_metrics,
             and len(after_refusals) - sum(1 for r in model.requests()[:seen0] if r["path"] == "/v1/messages") == expected_messages
             and [r.get("query") for r in model.requests()[seen0:] if r["path"] == "/v1/messages"].count("beta=true") == 1,
             f"asked={len(model.requests()) - seen0} messages={len(after_refusals)} paths={[(r['method'], r['path']) for r in model.requests()[seen0:]]}",
+        )
+
+        # --- an http_api: a prefix of the same upstream (HS-164) ---
+        api_asked = [
+            ("api_ok", "POST", f"/call/{API}/v1/messages/count_tokens", count_body),
+            ("api_out", "POST", f"/call/{API}/v1/models", plain_body),
+            ("api_seg", "POST", f"/call/{API}/v1/messagesx", plain_body),
+            ("api_get", "GET", f"/call/{API}/v1/messages/count_tokens", None),
+            ("api_query", "POST", f"/call/{API}/v1/messages/count_tokens?debug=1", count_body),
+        ]
+        api = relay_calls(g, api_asked)
+        tally += [(API, ""), (API, "scope"), (API, "scope"), (API, "bad_request"), (API, "bad_request")]
+        time.sleep(0.2)
+        api_seen = [r for r in model.requests()[seen0:] if r["path"] == "/v1/messages/count_tokens"]
+        check(
+            "an http_api: a call under its prefix (POST /v1/messages/count_tokens) reaches the stand-in with the gateway's key and none of the guest's, and answers its count",
+            api["api_ok"][:2] == ("200", "") and api["api_ok"][2] == '{"input_tokens": 14}' and len(api_seen) == 4 and api_seen[-1]["x_api_key"] == "gateway" and api_seen[-1]["authorization"] is False,
+            f"{ {k: v[:2] for k, v in api.items()} } seen={len(api_seen)}",
+        )
+        check(
+            "an http_api refuses what is not under its prefix (/v1/models, and /v1/messagesx, which is not a whole segment) as scope 403, a method it does not list (GET) as bad_request 405, and a query it does not allow as bad_request 400, none of them sent on",
+            api["api_out"][:2] == ("403", "scope") and api["api_seg"][:2] == ("403", "scope") and api["api_get"][:2] == ("405", "bad_request") and api["api_query"][:2] == ("400", "bad_request") and len(api_seen) == 4,
+            f"{ {k: v[:2] for k, v in api.items()} } seen={len(api_seen)}",
         )
 
         # --- a revoke cuts a stream in flight ---

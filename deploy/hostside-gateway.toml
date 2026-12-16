@@ -298,6 +298,25 @@ ceiling = { per_day = 200, per_minute = 10, concurrent = 2, body_max_bytes = 655
 #allow_query_keys = ["beta"]
 #ceiling = { per_day = 2000, per_minute = 30, concurrent = 2, body_max_bytes = 4194304, response_max_bytes = 65536 }
 
+# Every path under a prefix of an API whose own key is already narrow (HS-164, docs/cap.md, The
+# menu): a backend's prefixes and query, a route's headers and credential, no identity stamps. The
+# key's own scope at the provider is the boundary inside the prefix, not this menu: methods = ["GET"]
+# is what keeps it a reader. No body rules and no scope in a grant of it.
+#[upstreams.jira]
+#kind = "http"
+#base = "https://jira.example.com/rest/api/3"
+#auth = { kind = "basic_file", file = "/etc/hostside-gateway/keys/jira" }
+#
+#[capabilities.jira]
+#kind = "http_api"
+#upstream = "jira"
+#description = "Read Jira: GET /call/jira/issue/<key>"
+#methods = ["GET"]
+#allow_prefixes = ["/"]                 # or ["/issue", "/search"]: whole segments
+#allow_query = true                     # or allow_query_keys = ["fields", "jql"]
+#allow_headers = ["accept"]
+#ceiling = { per_day = 500, per_minute = 30, concurrent = 2, body_max_bytes = 65536, response_max_bytes = 1048576 }
+
 # A grant of either (in the broker's [clients.<name>.grants], not here) has no scope.repos: an
 # http upstream's calls name no repository, so a grant that lists some is refused when it is
 # registered. It may carry limits under the ceilings, and `scope = { <placeholder> = [...] }`

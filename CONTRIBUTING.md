@@ -82,8 +82,9 @@ python3 scripts/unsafe_ratchet.py
 `clippy ... -D warnings` fails on any warning clippy or rustc gives, in the
 shipped code and its tests. The tree says a pattern is deliberate with
 `#[allow(clippy::lint)]` and a word on why, as `too_many_arguments` already
-does in places. Run it against the toolchain CI uses (stable) before pushing:
-a lint new in a newer clippy is still a failure.
+does in places. `rust-toolchain.toml` pins the toolchain, so the clippy you
+run in the checkout is the one CI runs: a newer clippy's lints arrive when
+that file moves, and with a pull request that clears them.
 
 `unsafe_ratchet.py` is the unsafe ratchet: every `unsafe` the branch *adds* —
 a block, `unsafe fn`/`impl`/`extern`/`trait` — must carry a `// SAFETY:` (or

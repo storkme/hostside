@@ -101,10 +101,12 @@ runner runs as root (Firecracker's jailer needs it: it chroots and drops
 privileges before starting Firecracker) and gives each guest and each
 proxy a uid of its own.</li>
 <li>Docker, to build the guest image and to run the live proof.</li>
-<li>Rust, stable, with the <code>x86_64-unknown-linux-musl</code> target for <code>hostside-agent</code>
-(<code>rustup target add x86_64-unknown-linux-musl</code>). The workspace uses edition
-2021 and pins no minimum version: CI builds with the current stable
-toolchain, and the tree has been built with 1.94.</li>
+<li>Rust 1.100.1, through rustup: <code>rust-toolchain.toml</code> pins it, and rustup
+installs it at the first <code>cargo</code> in the checkout. Add the
+<code>x86_64-unknown-linux-musl</code> target for <code>hostside-agent</code>
+(<code>rustup target add x86_64-unknown-linux-musl</code>). CI, a release and the
+guest image all build with that one version; the workspace uses edition
+2021.</li>
 <li><code>image/fetch-kernel.sh</code> downloads Firecracker's CI kernel 6.18.62 (28 MB)
 from <code>s3.amazonaws.com</code>, checked against a SHA-256 pinned in the script,
 and Firecracker v1.18.0 from its GitHub release, checked against the
@@ -116,7 +118,7 @@ a sparse 4 GiB file). The tests leave small directories behind in the temp
 directory (<code>$TMPDIR</code>, else <code>/tmp</code>).</li>
 </ul>
 <p>What each activity needs:</p>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th>activity</th><th>needs</th></tr></thead><tbody><tr><td><code>cargo test --workspace --locked</code></td><td>Rust stable and a C linker; no KVM, docker or network at run time</td></tr><tr><td><code>image/fetch-kernel.sh</code></td><td><code>curl</code>, <code>sha256sum</code>, <code>sed</code>, <code>grep</code>, <code>tar</code>, network access to the two hosts above</td></tr><tr><td><code>image/build.sh</code></td><td>docker; cargo with the musl target (it builds <code>hostside-agent</code> and three helpers, <code>git-remote-cap</code>, <code>hostside-gateway-relay</code> and <code>hostside-pty</code>, static); <code>strip</code>; <code>taskset</code>; <code>git</code> (it stamps the build with the commit); network access for the docker build, which installs Ubuntu packages and downloads Rust and Node; root inside a container, which docker gives</td></tr><tr><td><code>scripts/kvm_proof.sh</code></td><td>the above done first; <code>/dev/kvm</code>, cgroups v2; a user who can run docker, who need not be able to open the device (docker's daemon, as root, gives it to the container). The container it starts runs the image <code>image/build.sh</code> tagged <code>sandbox-base:local</code> (or <code>HOSTSIDE_IMAGE_TAG</code>), which holds the Python 3, Git, OpenSSL, curl and e2fsprogs the script needs; the script builds and pulls nothing itself</td></tr></tbody></table></div>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>activity</th><th>needs</th></tr></thead><tbody><tr><td><code>cargo test --workspace --locked</code></td><td>the pinned Rust (through rustup) and a C linker; no KVM, docker or network at run time</td></tr><tr><td><code>image/fetch-kernel.sh</code></td><td><code>curl</code>, <code>sha256sum</code>, <code>sed</code>, <code>grep</code>, <code>tar</code>, network access to the two hosts above</td></tr><tr><td><code>image/build.sh</code></td><td>docker; cargo with the musl target (it builds <code>hostside-agent</code> and three helpers, <code>git-remote-cap</code>, <code>hostside-gateway-relay</code> and <code>hostside-pty</code>, static); <code>strip</code>; <code>taskset</code>; <code>git</code> (it stamps the build with the commit); network access for the docker build, which installs Ubuntu packages and downloads Rust and Node; root inside a container, which docker gives</td></tr><tr><td><code>scripts/kvm_proof.sh</code></td><td>the above done first; <code>/dev/kvm</code>, cgroups v2; a user who can run docker, who need not be able to open the device (docker's daemon, as root, gives it to the container). The container it starts runs the image <code>image/build.sh</code> tagged <code>sandbox-base:local</code> (or <code>HOSTSIDE_IMAGE_TAG</code>), which holds the Python 3, Git, OpenSSL, curl and e2fsprogs the script needs; the script builds and pulls nothing itself</td></tr></tbody></table></div>
 <h2 id="build-and-test">Build and test</h2>
 <pre tabindex="0"><code class="language-sh">cargo build --release --locked
 cargo test --workspace --locked

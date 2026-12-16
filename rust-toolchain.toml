@@ -1,0 +1,19 @@
+# The Rust this workspace is built, linted and tested with: on a developer's
+# machine, in CI, for a release, and in a sandbox made from the guest image
+# (image/Dockerfile's RUST_VERSION, which scripts/toolchain_check.sh holds
+# equal to this). rustup reads this file in any directory of the checkout.
+#
+# A version, never a channel: CI fails on any clippy warning, and a moving
+# `stable` would bring new lints, and new binaries, with no change here. And a
+# sandbox has no network to fetch a toolchain with: it has this one.
+#
+# The components are the two the guest image installs, so a sandbox has them
+# already. No `targets`: a sandbox holds the host's target alone and could not
+# fetch another. CI and README add the two cross targets by name.
+#
+# To move it: change this, image/Dockerfile's RUST_VERSION and the README's
+# line together, and build the guest image again.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

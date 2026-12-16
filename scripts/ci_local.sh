@@ -25,8 +25,8 @@
 #
 # It needs an x86_64 Linux host (the guest agent is built for
 # x86_64-unknown-linux-musl, as CI's runner builds it). The last line also
-# gives the host's machine and the rustc version, since CI's is the stable
-# toolchain of the day.
+# gives the host's machine and the rustc version: rust-toolchain.toml pins
+# it, here and in CI.
 #
 # Run it as an unprivileged user, like the tests (see CONTRIBUTING.md). The
 # tests make Unix sockets and jail paths under the temporary directory, and
@@ -41,7 +41,7 @@ set -uo pipefail
 
 cd "$(dirname "$0")/.." || exit 2
 
-SETUP="rustup toolchain install stable --profile minimal --component clippy && rustup target add x86_64-unknown-linux-musl aarch64-apple-darwin"
+SETUP="rustup toolchain install && rustup target add x86_64-unknown-linux-musl aarch64-apple-darwin"
 CI_ONLY=(
   "python3 scripts/ci_reuse.py"
   "scripts/ci_changes.sh"
@@ -50,6 +50,7 @@ CI_ONLY=(
 STEPS=(
   "scripts/scrub.sh"
   "scripts/changelog_check.sh"
+  "scripts/toolchain_check.sh"
   "python3 scripts/site/build.py --check"
   "python3 -m unittest scripts/site/test_build.py"
   "cargo clippy --workspace --locked --all-targets -- -D warnings"

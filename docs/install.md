@@ -14,7 +14,8 @@ Ubuntu 24.04 VM: install, `--check`, enable, a sandbox, an upgrade,
 
 ## 1. The short path
 
-**What you need.** To build, README's *Requirements*: Docker; Rust stable
+**What you need.** To build, README's *Requirements*: Docker; rustup (the
+checkout pins its Rust in `rust-toolchain.toml`)
 with the musl target (`rustup target add x86_64-unknown-linux-musl`);
 `curl`, `sha256sum`, `sed`, `grep`, `tar`, `strip`, `taskset`, `git`; network
 to `s3.amazonaws.com`, `github.com` and the image's docker build; about
